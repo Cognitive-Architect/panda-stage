@@ -1,3 +1,5 @@
+import { QuickSceneDraftList } from './QuickSceneDraftList';
+import { joinQuickSceneDrafts, readQuickSceneDrafts, rebaseQuickSceneDirectives, type QuickSceneDraft } from './quickSceneDraft';
 import { GenesisScriptUpdatePanel } from './GenesisScriptUpdatePanel';
 import { useContext, useEffect, useMemo, useRef, useState } from 'react';
 import '../../styles/features/shots/wf03-auto-scene.css';
@@ -11,6 +13,8 @@ import {
   listUsableCharacterCandidates,
   listUsablePropCandidates,
   parseScriptPerformanceInput,
+  parseScriptSceneInput,
+  type SceneBlockOverrides,
   planScriptPerformance,
   type AudioAsset,
   type PlannedScriptDialogueRow,
@@ -42,6 +46,26 @@ export interface AutoScenePanelProps {
   panelVisible?: boolean;
   /** The formal editor playback owner is preparing or playing. */
   playbackActive?: boolean;
+  quick?: boolean;
+  onDraftPresence?: (present: boolean) => void;
+}
+
+function retainQuickSceneChoices(before: string, after: string, choice: SceneBlockOverrides): SceneBlockOverrides {
+  const previous = parseScriptSceneInput(before).blocks[0];
+  const next = parseScriptSceneInput(after).blocks[0];
+  const remap = <T,>(oldItems: readonly { index: number; name: string }[], items: readonly { index: number; name: string }[], overrides: Readonly<Record<number, T>> | undefined) =>
+    Object.fromEntries(items.flatMap(item => {
+      const matches = oldItems.filter(old => old.name === item.name);
+      const selected = matches.length === 1 && items.filter(other => other.name === item.name).length === 1
+        ? overrides?.[matches[0]!.index] : undefined;
+      return selected === undefined ? [] : [[item.index, selected]];
+    }));
+  return {
+    included: choice.included,
+    background: previous?.backgroundName === next?.backgroundName ? choice.background : undefined,
+    cast: remap(previous?.cast ?? [], next?.cast ?? [], choice.cast),
+    props: remap(previous?.props ?? [], next?.props ?? [], choice.props),
+  };
 }
 
 function uniqueSceneIndices(blocks: readonly SceneDraftBlock[]): Map<string, number | null> {
@@ -172,6 +196,8 @@ export function AutoScenePanel({
   active = true,
   panelVisible = true,
   playbackActive = false,
+  quick = false,
+  onDraftPresence,
 }: AutoScenePanelProps): React.JSX.Element {
   const project = snapshot?.project ?? null;
   const genesis = useContext(GenesisScriptContext);
@@ -180,6 +206,14 @@ export function AutoScenePanel({
   const mounted = useRef(false);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   const [rawInput, setRawInput] = useState('');
+  const [drafts, setDrafts] = useState<readonly QuickSceneDraft[]>([]);
+  const [activeDraftId, setActiveDraftId] = useState<string | null>(null);
+  const [textMode, setTextMode] = useState(false);
+  const [confirmDiscard, setConfirmDiscard] = useState(false);
+  const [previewRequested, setPreviewRequested] = useState(false);
+  const nextQuickId = useRef(0);
+  const createQuickId = () => `quick-${++nextQuickId.current}`;
+  const selectedDraftId = drafts.some(row => row.id === activeDraftId) ? activeDraftId : drafts[0]?.id ?? null;
   const [sceneOverrides, setSceneOverrides] = useState<ScenePlanOverrides>({});
   const [audioOverrideState, setAudioOverrideState] = useState<{
     sessionKey: string;
@@ -250,10 +284,10 @@ export function AutoScenePanel({
   // Plan once per inputKey, pinning the plan to the project snapshot that
   // generated it so external project/reference mutations trigger stale-plan guard.
   const activePlan: ScriptPerformancePlan | null = useMemo(() => {
-    if (updateMode || !project || !rawInput.trim()) {
+    if ((quick && (!active || !panelVisible || playbackActive)) || updateMode || !project || !rawInput.trim()) {
       return null;
     }
-    if (pinnedEntry && pinnedEntry.key === inputKey) {
+    if (pinnedEntry && pinnedEntry.key === inputKey && (!quick || pinnedEntry.revision === snapshot?.revision)) {
       return pinnedEntry.plan;
     }
     if (genesis) return null;
@@ -279,7 +313,7 @@ export function AutoScenePanel({
     pinnedEntry,
     project,
     rawInput,
-    sceneOverrides, updateMode,
+    sceneOverrides, updateMode, quick, active, panelVisible, playbackActive, snapshot?.revision,
   ]);
 
   useEffect(() => {
@@ -310,7 +344,7 @@ export function AutoScenePanel({
         return { sessionKey: projectSessionKey, entries: pruned };
       });
     }
-    if (!genesis && pinnedEntry?.key !== inputKey) {
+    if (!genesis && (pinnedEntry?.key !== inputKey || (quick && pinnedEntry.revision !== snapshot?.revision))) {
       setPinnedEntry({
         key: inputKey,
         plan: activePlan,
@@ -329,7 +363,7 @@ export function AutoScenePanel({
   ]);
 
   useEffect(() => {
-    if (updateMode || !genesis || !snapshot || projectInstanceId === null || !rawInput.trim() || pinnedEntry?.key === inputKey) return;
+    if ((quick && (!active || !panelVisible || playbackActive)) || updateMode || !genesis || !snapshot || projectInstanceId === null || !rawInput.trim() || (pinnedEntry?.key === inputKey && (!quick || pinnedEntry.revision === snapshot.revision))) return;
     let live = true;
     const timer = window.setTimeout(() => {
       void genesis.plan({
@@ -350,7 +384,7 @@ export function AutoScenePanel({
     }, 120);
     return () => { live = false; window.clearTimeout(timer); };
   }, [activeSpeechOptions, audioOverrides, excludedDirectiveIds, extendShotForPerformance, genesis, inputKey,
-    pinnedEntry?.key, projectInstanceId, rawInput, sceneOverrides, snapshot, updateMode]);
+    pinnedEntry?.key, pinnedEntry?.revision, projectInstanceId, rawInput, sceneOverrides, snapshot, updateMode, quick, active, panelVisible, playbackActive]);
 
   const staleCheck = useMemo(() => {
     if (!project || !activePlan) return { stale: false };
@@ -378,7 +412,29 @@ export function AutoScenePanel({
     ? '播放中暂不能生成，暂停后会恢复预览。'
     : '资源面板未显示，展开后会自动恢复预览。';
 
+  const changeDrafts = (next: readonly QuickSceneDraft[], text = joinQuickSceneDrafts(next)) => {
+    const previous = new Map(drafts.map((row, index) => [row.id, index + 1]));
+    setSceneOverrides(current => Object.fromEntries(next.flatMap((row, index) => {
+      const oldIndex = previous.get(row.id);
+      const choice = oldIndex === undefined ? undefined : current[oldIndex];
+      if (!choice) return [];
+      const old = drafts[oldIndex! - 1]!;
+      return [[index + 1, old.text === row.text ? choice : retainQuickSceneChoices(old.text, row.text, choice)]];
+    })));
+    setDrafts(next);
+    onDraftPresence?.(next.length > 0);
+    setRawInput(text);
+    setPinnedEntry(null);
+    setExcludedDirectiveIds([]);
+    setSelectedPreviewIndex(null);
+    setErrorMessage('');
+  };
+
   const handleInputChange = (nextText: string): void => {
+    if (quick) {
+      changeDrafts(readQuickSceneDrafts(nextText, drafts, createQuickId), nextText);
+      return;
+    }
     if (
       project && activePlan && nextText !== rawInput &&
       (Object.keys(sceneOverrides).length > 0 || excludedDirectiveIds.length > 0)
@@ -490,19 +546,21 @@ export function AutoScenePanel({
 
   const effectivePreviewBlock: ScriptPerformanceBlockSummary | null = useMemo(() => {
     if (applicableBlocks.length === 0) return null;
-    if (selectedPreviewIndex !== null) {
+    const selectedIndex = quick && selectedDraftId ? drafts.findIndex(row => row.id === selectedDraftId) + 1 : selectedPreviewIndex;
+    if (selectedIndex !== null) {
       const matched = applicableBlocks.find(
-        (b) => b.scene.blockIndex === selectedPreviewIndex,
+        (b) => b.scene.blockIndex === selectedIndex,
       );
       if (matched) return matched;
     }
-    return applicableBlocks[0] ?? null;
-  }, [applicableBlocks, selectedPreviewIndex]);
+    return quick && selectedIndex ? null : applicableBlocks[0] ?? null;
+  }, [applicableBlocks, drafts, quick, selectedDraftId, selectedPreviewIndex]);
 
   // Sync read-only preview to the main canvas without mutating EditorProjectStore.
   useEffect(() => {
     if (
       workspaceSuspended ||
+      (quick && !previewRequested) ||
       !activePlan ||
       !activePlan.candidateProject ||
       !effectivePreviewBlock?.scene.createdShotId ||
@@ -526,6 +584,7 @@ export function AutoScenePanel({
     applicableBlocks,
     effectivePreviewBlock,
     staleCheck.stale,
+    quick, previewRequested,
     workspaceSuspended,
   ]);
 
@@ -537,8 +596,22 @@ export function AutoScenePanel({
   }, []);
 
   const handleCancel = (): void => {
+    if (quick && drafts.length && !confirmDiscard) {
+      setConfirmDiscard(true);
+      return;
+    }
+    if (quick) changeDrafts([]);
+    setConfirmDiscard(false);
+    setPreviewRequested(false);
     scenePreviewStore.clear();
     onBack();
+  };
+
+  const finishQuickBatch = (blocks: readonly ScriptPerformanceBlockSummary[]) => {
+    if (!quick) return;
+    const generated = new Set(blocks.filter(row => row.scene.applicable).map(row => row.scene.blockIndex));
+    changeDrafts(rebaseQuickSceneDirectives(drafts, drafts.filter((_, index) => !generated.has(index + 1))));
+    setPreviewRequested(false);
   };
 
   const handleConfirm = async (): Promise<void> => {
@@ -561,6 +634,7 @@ export function AutoScenePanel({
           if (!mounted.current) return false;
           scenePreviewStore.clear();
           shotStore.select(shotId);
+          finishQuickBatch(activePlan.blocks);
           onBack();
           return true;
         });
@@ -582,19 +656,29 @@ export function AutoScenePanel({
     scenePreviewStore.clear();
     // Capture the applied result, not the earlier preview: a re-plan can hand
     // back fresh dialogue/event IDs that the preview never saw.
-    dialoguePerformanceLinkStore.capture(
-      result.project.id,
-      result.performances,
-      result.project,
-    );
     const isScriptMode = activePlan.parsed.hasDialogueOrPerformance;
     const label = isScriptMode
       ? `剧本表演生成（${result.createdShotIds.length} 镜头 / ${result.scheduledDialogueCount} 对白 / ${result.readyPerformanceCount} 动作）`
       : result.createdShotIds.length > 1
         ? `自动布景（${result.createdShotIds.length} 个镜头）`
         : `自动布景：${result.blocks.find((b) => b.scene.applicable)?.scene.shotName ?? '新镜头'}`;
-    editorProjectStore.editProject(() => result.project, label);
+    try {
+      if (editorProjectStore.getProjectInstanceId() !== projectInstanceId || editorProjectStore.getSnapshot() !== currentSnapshot) {
+        setErrorMessage('工程已变更，草稿已保留。');
+        return;
+      }
+      editorProjectStore.editProject(() => result.project, label);
+    } catch (error) {
+      setErrorMessage(error instanceof Error ? error.message : '生成失败，草稿已保留。');
+      return;
+    }
+    dialoguePerformanceLinkStore.capture(
+      result.project.id,
+      result.performances,
+      result.project,
+    );
     shotStore.select(result.firstShotId);
+    finishQuickBatch(result.blocks);
     onBack();
   };
 
@@ -622,10 +706,19 @@ export function AutoScenePanel({
 
   return (
     <section
-      aria-label="自动布景与剧本表演"
+      aria-label={quick ? '快速创作' : '自动布景与剧本表演'}
       className="auto-scene-panel"
       data-testid="auto-scene-panel"
     >
+      {quick && <div className="auto-scene-toolbar-actions" aria-label="创作方式">
+        <button type="button" className="auto-scene-secondary-btn" aria-pressed={!textMode} onClick={() => setTextMode(false)}>可视化</button>
+        <button type="button" className="auto-scene-secondary-btn" aria-pressed={textMode} onClick={() => setTextMode(true)}>剧本文本</button>
+      </div>}
+      {quick && !textMode && <QuickSceneDraftList rows={drafts} selectedId={selectedDraftId}
+        disabled={!snapshot || submitting || workspaceSuspended} formalNames={project?.shots.map(shot => shot.name) ?? []}
+        included={index => sceneOverrides[index]?.included !== false} createId={createQuickId}
+        onInclude={(index, included) => updateBlockOverride(index, current => ({ ...current, included }))}
+        onChange={changeDrafts} onSelect={setActiveDraftId} />}
       <div className="auto-scene-toolbar">
         <div className="auto-scene-toolbar-actions">
           {genesis && Boolean(project?.genesisScriptSources?.length) && <button className="auto-scene-secondary-btn" type="button"
@@ -634,7 +727,7 @@ export function AutoScenePanel({
             className="auto-scene-secondary-btn"
             data-testid="auto-scene-fill-example"
             disabled={!snapshot}
-            onClick={() => handleInputChange(buildExampleTemplate(project))}
+            onClick={() => { setTextMode(true); handleInputChange(quick && rawInput.trim() ? `${rawInput}\n---\n${buildExampleTemplate(project)}` : buildExampleTemplate(project)); }}
             type="button"
           >
             填入示例
@@ -643,9 +736,7 @@ export function AutoScenePanel({
             className="auto-scene-secondary-btn"
             data-testid="auto-scene-fill-script-example"
             disabled={!snapshot}
-            onClick={() =>
-              handleInputChange(buildScriptPerformanceExample(project))
-            }
+            onClick={() => { setTextMode(true); handleInputChange(quick && rawInput.trim() ? `${rawInput}\n---\n${buildScriptPerformanceExample(project)}` : buildScriptPerformanceExample(project)); }}
             type="button"
           >
             剧本示例
@@ -665,9 +756,23 @@ export function AutoScenePanel({
       <textarea
         aria-label="布景或剧本结构化文本"
         className="auto-scene-input"
+        hidden={quick && !textMode}
         data-testid="auto-scene-input"
         disabled={!snapshot}
         onChange={(event) => handleInputChange(event.target.value)}
+        onPaste={event => {
+          if (!quick) return;
+          const pasted = event.clipboardData.getData('text/plain');
+          if (!/^\s*镜头\s*[:：]/mu.test(pasted)) return;
+          event.preventDefault();
+          const field = event.currentTarget;
+          const replace = field.selectionStart === 0 && field.selectionEnd === rawInput.length;
+          if (replace && rawInput.trim() && !window.confirm('以粘贴的剧本替换所有草稿？取消则追加。')) {
+            handleInputChange(`${rawInput}\n---\n${pasted}`);
+            return;
+          }
+          handleInputChange(!replace && rawInput.trim() ? `${rawInput}\n---\n${pasted}` : pasted);
+        }}
         placeholder={
           '镜头：排练室开场\n背景：排练室\n道具：圆凳\n出场：小明、小红[整图]\n站位：双人对话\n对白：\n小明：你好。\n表演：\n1｜抖动\n---\n镜头：第二镜头\n...'
         }
@@ -678,7 +783,7 @@ export function AutoScenePanel({
       {parseIssues.length > 0 ? (
         <ul className="auto-scene-issues" data-testid="auto-scene-parse-issues">
           {parseIssues.map((issue, idx) => (
-            <li key={`${issue.code}-${idx}`}>{issue.message}</li>
+            <li key={`${issue.code}-${idx}`}>{issue.lineNumber ? `第 ${issue.lineNumber} 行：` : ''}{issue.message}</li>
           ))}
         </ul>
       ) : null}
@@ -757,7 +862,13 @@ export function AutoScenePanel({
                     className="auto-scene-preview-trigger"
                     data-testid={`auto-scene-preview-${block.blockIndex}`}
                     disabled={!block.applicable}
-                    onClick={() => setSelectedPreviewIndex(block.blockIndex)}
+                    onClick={() => {
+                      setSelectedPreviewIndex(block.blockIndex);
+                      if (quick) {
+                        setActiveDraftId(drafts[block.blockIndex - 1]?.id ?? null);
+                        setPreviewRequested(true);
+                      }
+                    }}
                     type="button"
                   >
                     <strong>{block.shotName || `镜头 ${block.blockIndex}`}</strong>
@@ -1113,7 +1224,19 @@ export function AutoScenePanel({
         </p>
       ) : null}
 
+      {quick && activePlan && drafts.length > 0 && <details className="auto-scene-count">
+        <summary>本次生成范围</summary>
+        <ul>{drafts.map((row, index) => {
+          const block = activePlan.blocks.find(entry => entry.scene.blockIndex === index + 1);
+          return <li key={row.id}>{block?.scene.shotName ?? `草稿 ${index + 1}`}：{
+            block?.scene.applicable ? '生成' : '保留草稿'
+          }</li>;
+        })}</ul>
+      </details>}
       <div className="auto-scene-actions">
+        {quick && effectivePreviewBlock && <button type="button" className="auto-scene-secondary-btn"
+          disabled={!canConfirm} aria-pressed={previewRequested}
+          onClick={() => setPreviewRequested(value => !value)}>{previewRequested ? '结束预览' : '预览当前草稿'}</button>}
         {genesis && activePlan?.candidateProject && effectivePreviewBlock?.scene.createdShotId ? (
           <button className="auto-scene-secondary-btn" type="button" disabled={!canConfirm}
             onClick={() => {
@@ -1142,8 +1265,9 @@ export function AutoScenePanel({
           onClick={handleCancel}
           type="button"
         >
-          取消
+          {confirmDiscard ? '丢弃草稿' : '取消'}
         </button>
+        {confirmDiscard && <button type="button" className="auto-scene-secondary-btn" onClick={() => setConfirmDiscard(false)}>继续创作</button>}
       </div>
     </section>
   );

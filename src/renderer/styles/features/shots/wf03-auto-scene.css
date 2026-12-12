@@ -204,3 +204,18 @@
   background: transparent;
   color: inherit;
 }
+
+.auto-scene-input[hidden] { display: none; }
+.quick-scene-drafts { display: grid; gap: 6px; }
+.quick-scene-draft-list { list-style: none; margin: 0; padding: 0; }
+.quick-scene-draft-list li, .quick-scene-fields, .quick-scene-fields label {
+  display: flex; align-items: center; gap: 6px; min-width: 0;
+}
+.quick-scene-draft-list li {
+  min-height: 28px; border-bottom: 1px solid var(--ui-color-separator);
+}
+.quick-scene-draft-list li[aria-current='true'] { background: var(--ui-color-selected-surface); }
+.quick-scene-draft-list .auto-scene-preview-trigger { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.quick-scene-draft-list button svg, .quick-scene-drafts > button svg { vertical-align: middle; }
+.quick-scene-fields { flex-wrap: wrap; }
+.quick-scene-fields input { min-width: 0; max-width: 11ch; }

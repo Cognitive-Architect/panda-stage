@@ -913,6 +913,8 @@ export function ShotManager({
     }
   };
 
+  const [quickDraftInstance, setQuickDraftInstance] = useState<number | null>(null);
+
   return (
     <section
       className="shot-manager"
@@ -951,15 +953,7 @@ export function ShotManager({
           presentation={presentation === 'docked' ? 'default' : presentation}
           suggestedName={nextAvailableShotName(project?.shots ?? [])}
         />
-      ) : view === 'auto-scene' ? (
-        <AutoScenePanel
-          active={active}
-          onBack={() => onViewChange('list')}
-          panelVisible={panelVisible}
-          playbackActive={playbackActive}
-          snapshot={snapshot}
-        />
-      ) : (
+      ) : view === 'auto-scene' ? null : (
         <div className="shot-workspace">
           <ShotList
             disabled={!snapshot}
@@ -1087,6 +1081,14 @@ export function ShotManager({
               shot={selectedShot}
             />
           )}
+        </div>
+      )}
+      {snapshot && (view === 'auto-scene' || quickDraftInstance === projectInstanceId) && (
+        <div hidden={view !== 'auto-scene'}>
+          <AutoScenePanel key={projectInstanceId} quick active={active && view === 'auto-scene'}
+            onBack={() => onViewChange('list')} onDraftPresence={present => setQuickDraftInstance(present ? projectInstanceId : null)}
+            panelVisible={panelVisible} playbackActive={playbackActive}
+            snapshot={snapshot} />
         </div>
       )}
       {status ? (
