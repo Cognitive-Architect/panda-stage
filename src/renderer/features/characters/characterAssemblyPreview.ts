@@ -370,8 +370,8 @@ export function calculateAssemblyFitViewportTransform(
   };
 }
 
-export const ASSEMBLY_CAMERA_MIN_SCALE = 0.05;
-export const ASSEMBLY_CAMERA_MAX_SCALE = 4;
+const ASSEMBLY_CAMERA_MIN_SCALE = 0.05;
+const ASSEMBLY_CAMERA_MAX_SCALE = 4;
 
 function cameraTransformWith(
   transform: ViewportTransform,

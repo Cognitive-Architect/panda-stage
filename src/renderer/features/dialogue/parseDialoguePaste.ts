@@ -69,7 +69,7 @@ const FULL_WIDTH_COLON = '：';
 const ASCII_COLON = ':';
 
 /** The one fixed narration keyword accepted by batch authoring. */
-export const NARRATOR_PASTE_KEYWORD = '旁白';
+const NARRATOR_PASTE_KEYWORD = '旁白';
 
 function findFirstSeparator(line: string): number {
   const full = line.indexOf(FULL_WIDTH_COLON);

@@ -31,7 +31,7 @@ export interface ResolveTimelineSnapOptions {
   readonly isLegal?: (candidate: TimelineSnapCandidate) => boolean;
 }
 
-export const DEFAULT_TIMELINE_SNAP_THRESHOLD_PX = 8;
+const DEFAULT_TIMELINE_SNAP_THRESHOLD_PX = 8;
 
 function snapKindPriority(kind: TimelineSnapKind): number {
   switch (kind) {

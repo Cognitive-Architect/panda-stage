@@ -12,7 +12,7 @@ export const WORKBENCH_TITLES = {
 
 export type WorkbenchPanel = keyof typeof WORKBENCH_TITLES;
 export const WORKBENCH_PANELS = Object.keys(WORKBENCH_TITLES) as WorkbenchPanel[];
-export const WORKBENCH_LAYOUT_KEY = 'panda-stage:editor-workbench:v1';
+const WORKBENCH_LAYOUT_KEY = 'panda-stage:editor-workbench:v1';
 
 const panelId = z.enum(WORKBENCH_PANELS);
 const foldState = z.object({

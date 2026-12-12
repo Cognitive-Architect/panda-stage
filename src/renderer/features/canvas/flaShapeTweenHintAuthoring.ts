@@ -21,11 +21,11 @@ import {
  */
 
 /** Screen-space pick radius for vertex snapping. */
-export const FLA_SHAPE_TWEEN_HINT_PICK_RADIUS_PX = 10;
+const FLA_SHAPE_TWEEN_HINT_PICK_RADIUS_PX = 10;
 /** Coarse samples per cubic segment before the local t refinement. */
-export const FLA_SHAPE_TWEEN_HINT_SEGMENT_SAMPLES = 8;
+const FLA_SHAPE_TWEEN_HINT_SEGMENT_SAMPLES = 8;
 /** Upper bound on rendered anchor dots per pose (large shapes stay usable). */
-export const FLA_SHAPE_TWEEN_HINT_MAX_RENDERED_ANCHORS = 256;
+const FLA_SHAPE_TWEEN_HINT_MAX_RENDERED_ANCHORS = 256;
 
 export type FlaShapeTweenHintSide = 'from' | 'to';
 

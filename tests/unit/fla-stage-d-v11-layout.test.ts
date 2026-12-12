@@ -7,7 +7,7 @@ const snapshot = readFileSync(
   'utf8',
 );
 const workbench = readFileSync(
-  'src/renderer/fla-import/FlaRenderWorkbench.tsx',
+  'src/renderer/fla-import/FlaUnifiedWorkbench.tsx',
   'utf8',
 );
 const session = readFileSync(
@@ -20,7 +20,7 @@ const c03Verifier = readFileSync('scripts/verify-issue775-c03.cjs', 'utf8');
 
 describe('Issue #775 C03 preserves the Stage D render runners in one workbench', () => {
   it('replaces persistent route tabs while keeping the shared snapshot and sequence previews', () => {
-    expect(workbench).toContain('组合素材');
+    expect(workbench).toContain('fla-c03-workbench');
     expect(session).toContain('FLA 导入工作台');
     expect(session).toContain('<FlaUnifiedWorkbench');
     expect(session).toContain('<FlaStaticSnapshotReview');
@@ -30,7 +30,6 @@ describe('Issue #775 C03 preserves the Stage D render runners in one workbench',
     expect(session).not.toContain('data-testid="fla-workbench-tab-compositions"');
     expect(session).not.toContain('data-testid="fla-workbench-tab-source-assets"');
     expect(session).not.toContain('fla-render-mode-tabs');
-    expect(workbench).toContain('<span> · 只读</span>');
     expect(session).not.toContain('fla-review-zero-raster-summary');
     expect(snapshot).toContain('data-testid="fla-snapshot-target-search"');
     expect(snapshot).toContain('data-testid="fla-snapshot-target-count"');

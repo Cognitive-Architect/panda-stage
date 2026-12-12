@@ -62,10 +62,10 @@ export const MAX_OPTIONAL_PREVIEW_IMAGE_READS = 2;
 export const MAX_NEXT_SHOT_PREVIEW_IMAGE_READS = 1;
 /** Caps queued speculative work; exact current requirements are never dropped. */
 export const MAX_QUEUED_OPTIONAL_PREVIEW_IMAGES = 64;
-export const MAX_ACTIVE_PREVIEW_CANDIDATE_CACHE = 16;
+const MAX_ACTIVE_PREVIEW_CANDIDATE_CACHE = 16;
 export const MAX_NEXT_PREVIEW_IMAGE_CACHE = 8;
 /** Idle optional originals are bounded by unique content entries and source bytes. */
-export const MAX_RETAINED_PREVIEW_CANDIDATE_ENTRIES = 64;
+const MAX_RETAINED_PREVIEW_CANDIDATE_ENTRIES = 64;
 export const MAX_RETAINED_PREVIEW_CANDIDATE_BYTES = 64 * 1024 * 1024;
 
 export interface ProductPreviewImageSessionDiagnostics {

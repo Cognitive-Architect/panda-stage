@@ -611,7 +611,6 @@ describe('Issue #553 SER-06 B14/B15 compatibility and closure contract', () => {
     const dialogueInspector = read('src/renderer/features/dialogue/DialogueInspector.tsx');
     const audioClip = read('src/renderer/features/timeline/AudioClip.tsx');
     const flaSession = read('src/renderer/fla-import/FlaCompatibilityReviewSession.tsx');
-    const flaWorkbench = read('src/renderer/fla-import/FlaRenderWorkbench.tsx');
     const flaSnapshot = read('src/renderer/fla-import/FlaStaticSnapshotReview.tsx');
     const editorShell = read('src/renderer/shell/EditorShell.tsx');
     const timelineDock = read('src/renderer/features/timeline/TimelineDock.tsx');
@@ -623,7 +622,6 @@ describe('Issue #553 SER-06 B14/B15 compatibility and closure contract', () => {
     expect(flaSession).toContain('<FlaStaticSnapshotReview');
     expect(flaSession).toContain('<FlaFrameSequenceReview');
     expect(flaSession).not.toContain('<FlaRenderWorkbench');
-    expect(flaWorkbench).toContain('fla-render-workbench');
     expect(flaSnapshot).toContain('fla-snapshot-review');
     expect(editorShell).toContain('data-testid="editor-body"');
     expect(timelineDock).not.toContain('timeline-task-tray');

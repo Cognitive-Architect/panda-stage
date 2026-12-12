@@ -1,4 +1,4 @@
-export const ASSET_LIBRARY_PAGE_SIZE = 8;
+const ASSET_LIBRARY_PAGE_SIZE = 8;
 
 export function assetLibraryPageCount(entryCount: number): number {
   return Math.max(1, Math.ceil(entryCount / ASSET_LIBRARY_PAGE_SIZE));

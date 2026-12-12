@@ -114,7 +114,7 @@ PR 快照与源码入口分别见 [E02]、[E04]；原始行号来自 [E03]。本
 | **O16 图层属性控件** | `features/properties/LayerPositionPanel.tsx`<br>`features/properties/LayerTransformPanel.tsx`<br>`features/properties/LayerBackgroundControl.tsx`<br>其余见结构化台账 | `.layer-position-*`、`.layer-transform-*`、`.layer-background-*`<br>S01、S06、S08、S11 | `styles/features/properties/` | B；[E12] [E20] [E25] [E27] [E30] |
 | **O17 动作预设** | `features/actions/ActionPresetPanel.tsx`<br>`features/actions/PresetParameterForm.tsx` | `.action-preset-*`<br>S11 | `styles/features/actions/` | B；[E06] [E30] [E42] |
 | **O18 撤销重做/历史控件** | `features/editor/HistoryControls.tsx`<br>`features/editor/useHistoryShortcuts.ts` | `.history-controls`<br>S01 | `styles/features/editor/history/` | B；[E09] [E20] |
-| **O19 FLA 审查与渲染工作台** | `fla-import/FlaCompatibilityReviewSession.tsx`<br>`fla-import/FlaRenderWorkbench.tsx`<br>`fla-import/FlaStaticSnapshotReview.tsx`<br>其余见结构化台账 | `.fla-review-*`、`.fla-render-*`、`.fla-snapshot-*`<br>S01、S02、S03、S04、S13 | `styles/features/fla-import/` | B；[E08] [E20] [E21] [E22] [E03] [E32] |
+| **O19 FLA 审查与渲染工作台** | `fla-import/FlaCompatibilityReviewSession.tsx`<br>`fla-import/FlaUnifiedWorkbench.tsx`<br>`fla-import/FlaStaticSnapshotReview.tsx`<br>其余见结构化台账 | `.fla-review-*`、`.fla-render-*`、`.fla-snapshot-*`<br>S01、S02、S03、S04、S13 | `styles/features/fla-import/` | B；[E08] [E20] [E21] [E22] [E03] [E32] |
 | **O20 预览与调试/验收表面** | `App.tsx`<br>`shell/ProductPreviewOverlay.tsx`<br>`stage/StagePreview.tsx` | `.gate-preview-overlay`、`.debug-probe-surface`、`.app-header`<br>S01、S05 | `styles/shell/preview/ + styles/legacy/probes/` | A/B；[E07] [E20] [E56] [E49] |
 
 ### 3.1 各模块边界说明

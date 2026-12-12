@@ -4,7 +4,7 @@ import { editorProjectStore } from '../../stores/EditorProjectStore';
 import type { CreativeToolId } from '../tools/creativeToolCatalog';
 import { shotStore } from '../../stores/shotStore';
 
-export const ACTION_PRESET_DRAG = 'application/x-pandastage-action-preset';
+const ACTION_PRESET_DRAG = 'application/x-pandastage-action-preset';
 export type ActionScope = { shotId: string; instanceId: number };
 export type StageHit = { point: Point; layerId?: string };
 export type RequestStagePick = (kind: 'point' | 'layer', apply: (hit: StageHit) => void) => void;
