@@ -158,6 +158,16 @@ with `PANDA_R01_PHASE`. For each follow-up, set `PANDA_R01_PREVIOUS_RUN`
 to the scratch path printed by the preceding successful run, using the same output parent.
 The follow-up copies the previous run's saved layout storage and leaves that run unchanged.
 
+
+- `pnpm verify:project-center` checks the actual project launcher and Windows folder chooser;
+  the project lifecycle integration suite independently covers relocation, identity and recovery.
+- `pnpm verify:docked-shots` exercises the real resource panel, normal/narrow pane, Shot
+  commands and saved project. Both verifiers create disposable run folders.
+- `pnpm verify:preview-long-audio` checks two long WAV assets, bounded native decode,
+  pause and cross-shot timing in formal Preview. It does not certify speaker quality or
+  pressure limits on the Owner's machine. Gate A, FLA original-sample acceptance and
+  remaining Owner UAT are separate.
+
 ## Secure asset import development
 
 Keep external file paths inside Main. Renderer code may only use the frozen

@@ -638,11 +638,7 @@ export function RightInspector({
   const inspectorHeading = (
     <div className={`right-inspector-heading${dockTitleVisible ? ' right-inspector-heading-has-dock-title' : ''}`}>
       <h2 className={dockTitleVisible ? 'sr-only' : undefined} id="right-inspector-heading" tabIndex={-1}>
-        {dialogueMode
-          ? '编辑字幕'
-          : dialogueMode
-            ? '字幕'
-            : '属性'}
+        {dialogueMode ? '编辑字幕' : '属性'}
       </h2>
       {currentShot && !dialogueMode ? (
         <button type="button" data-ui-button data-ui-variant="secondary"

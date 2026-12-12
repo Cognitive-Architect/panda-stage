@@ -1844,7 +1844,6 @@ export function TimelineDock({
                   }}
                   data-current-time={ui.currentTimeMs}
                 >
-                  {!<span className="timeline-playhead-handle" />}
                 </div>
               ) : null}
             </div>

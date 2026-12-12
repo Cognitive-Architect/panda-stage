@@ -50,15 +50,21 @@ if (scenario === 'long-wav') {
     header.writeUInt32LE(rate, 24); header.writeUInt32LE(rate * 4, 28);
     header.writeUInt16LE(4, 32); header.writeUInt16LE(16, 34);
     header.write('data', 36); header.writeUInt32LE(frames * 4, 40);
-    const second = Buffer.alloc(rate * 4);
-    for (let i = 0; i < rate; i++) {
-      const sample = Math.round(Math.sin(2 * Math.PI * frequency * i / rate) * 768);
-      second.writeInt16LE(sample, i * 4); second.writeInt16LE(sample, i * 4 + 2);
-    }
+    // A robust PCM identity survives native resampling; each fixture and its
+    // 0s, 10s and 20s chunks have distinct values in both channels.
+    const seconds = [1, 2, 3].map(chunk => {
+      const data = Buffer.alloc(rate * 4);
+      const tag = (rate === 48_000 ? 1 : -1) * chunk * 4_096;
+      for (let i = 0; i < rate; i++) {
+        const sample = tag + Math.round(Math.sin(2 * Math.PI * frequency * i / rate) * 768);
+        data.writeInt16LE(sample, i * 4); data.writeInt16LE(sample, i * 4 + 2);
+      }
+      return data;
+    });
     const fd = fs.openSync(absolutePath, 'wx');
     try {
       fs.writeFileSync(fd, header);
-      for (let i = 0; i < durationMs / 1_000; i++) fs.writeFileSync(fd, second);
+      for (let i = 0; i < durationMs / 1_000; i++) fs.writeFileSync(fd, seconds[Math.min(2, Math.floor(i / 10))]);
     } finally {
       fs.closeSync(fd);
     }
@@ -125,6 +131,12 @@ async function observeNativeAudio() {
       timeMs: Number(document.querySelector('[data-testid="product-preview-overlay"]')?.dataset.previewProjectTime),
       warning: document.querySelector('[data-testid="product-preview-audio-warning"]')?.textContent ?? null,
     });
+    const signature = buffer => {
+      const samples = buffer.getChannelData(0);
+      const middle = samples.length >> 1;
+      const window = samples.subarray(middle, middle + 1024);
+      return Math.round(window.reduce((sum, value) => sum + value, 0) / window.length * 8);
+    };
     const originalDecode = AudioContext.prototype.decodeAudioData;
     AudioContext.prototype.decodeAudioData = async function (...args) {
       const buffer = await originalDecode.apply(this, args);
@@ -137,7 +149,9 @@ async function observeNativeAudio() {
       const start = source.start.bind(source);
       source.start = (...args) => {
         start(...args);
-        audio.started.push({ duration: source.buffer?.duration, when: args[0] });
+        audio.started.push({
+          tag: signature(source.buffer), when: args[0], offset: args[1], duration: args[2],
+        });
         audio.active.add(source);
       };
       const stop = source.stop.bind(source);
@@ -158,16 +172,27 @@ async function verifyLongWave(before) {
   const read = (filter, name, ...args) => waitFor(filter, name, 250, ...args);
   await waitFor(() => Boolean(document.querySelector('[data-testid="product-preview-play-pause"]:enabled')), 'play enabled');
   if ((await js(() => document.querySelector('[data-testid="product-preview-overlay"]').dataset.previewPlaying)) !== 'true') await clickPlay();
-  await read(() => window.r06NativeAudio().started.length >= 2, 'both legal long WAV sources start');
+  await read(() => {
+    const tags = window.r06NativeAudio().started.map(entry => entry.tag);
+    return tags.includes(1) && tags.includes(-1);
+  }, 'the distinct first chunks of both long WAV sources start');
   await read(() => {
     const state = window.r06NativeAudio();
-    return state.timeMs >= 10_100 && state.started.length >= 4;
+    const tags = state.started.map(entry => entry.tag);
+    return state.timeMs >= 10_100 && tags.includes(2) && tags.includes(-2);
   }, 'both streamed WAV sources cross the first chunk boundary');
   const boundary = await status();
   assert.equal(boundary.warning, null);
   assert(boundary.decoded.length >= 4);
   assert(boundary.decoded.every(entry => entry.duration <= 10.1 && entry.channels === 2),
     'Chromium decoded bounded stereo slices rather than two entire 150-second sources');
+  const [a, b, aNext, bNext] = [1, -1, 2, -2].map(tag => boundary.started.find(entry => entry.tag === tag));
+  const origin = source => source.when - source.offset;
+  assert(Math.abs(origin(a) - origin(b)) < 0.2, 'the two sources share an audio clock');
+  for (const [first, next] of [[a, aNext], [b, bNext]]) {
+    assert(Math.abs(origin(next) - origin(first) - 10) < 0.2, 'the next chunk retains the source-time origin');
+    assert(Math.abs(next.when - first.when - first.duration) < 0.2, 'native starts do not leave a substantial boundary gap or overlap');
+  }
 
   await clickPlay();
   await read(() => document.querySelector('[data-testid="product-preview-overlay"]').dataset.previewPlaying === 'false' &&
@@ -180,9 +205,12 @@ async function verifyLongWave(before) {
   await read(() => window.r06NativeAudio().timeMs === 12_000, 'paused seek selects the next shot');
   const paused = await status();
   await clickPlay();
-  await read(count => window.r06NativeAudio().started.length > count &&
-    window.r06NativeAudio().timeMs > 12_000, 'next shot plays after seeking', paused.started.length);
-  assert.equal((await status()).warning, null);
+  await read(count => window.r06NativeAudio().started.slice(count).some(entry => entry.tag === -3) &&
+    window.r06NativeAudio().timeMs > 12_000, 'next shot uses source B at its authored 20-second offset', paused.started.length);
+  const nextShot = await status();
+  assert.equal(nextShot.warning, null);
+  assert(nextShot.started.slice(paused.started.length).every(entry => entry.tag === -3),
+    'the handoff does not replay a source from the previous shot');
 
   await js(() => document.querySelector('[data-testid="product-preview-close"]').click());
   await read(() => window.r06NativeAudio().active === 0 &&
