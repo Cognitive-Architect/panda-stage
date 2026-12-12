@@ -28,13 +28,18 @@ const SceneProp = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('image'), assetId: Id }).strict(),
   z.object({ kind: z.literal('animation'), animationId: Id }).strict(),
 ]);
+const ScenePoint = z.object({ x: z.number().finite(), y: z.number().finite() }).strict();
 export const GenesisSceneOverridesSchema = z.record(RowIndex, z.object({
   included: z.boolean().optional(),
+  templateId: Id.optional(),
   shotName: Name.optional(),
   durationMs: Ms.optional(),
   background: z.union([z.literal('skip'), SceneBackground]).optional(),
   cast: z.record(RowIndex, z.union([z.literal('skip'), z.object({ characterId: Id, expressionId: Id.optional() }).strict()])).optional(),
   props: z.record(RowIndex, z.union([z.literal('skip'), SceneProp])).optional(),
+  castPositions: z.record(RowIndex, ScenePoint).optional(),
+  propPositions: z.record(RowIndex, ScenePoint).optional(),
+  stance: z.string().max(1000).optional(),
 }).strict());
 const AudioOverride = z.object({
   audioAssetId: Id.nullable().optional(),
@@ -61,10 +66,12 @@ const DraftRow = z.object({
 
 export const GenesisScriptPlanRequestSchema = AssetImportProjectRequestSchema.extend({
   openInstanceId: z.number().int().positive(),
-  script: z.string().trim().min(1).max(32000),
+  script: z.string().max(32000).refine(script => Boolean(script.trim()), '剧本不能为空。'),
   defaultDurationMs: Ms.optional(),
   speechPace: z.number().min(0.5).max(2).optional(),
   extendShotForPerformance: z.boolean().optional(),
+  pendingUnvoiced: z.boolean().optional(),
+  retainInvalidHeaderDrafts: z.boolean().optional(),
   scene: GenesisSceneOverridesSchema.optional(),
   audioByDraftRowId: z.record(RowId, AudioOverride).optional(),
   dialogueDurationByDraftRowId: z.record(RowId, Ms.min(1)).optional(),
@@ -72,8 +79,11 @@ export const GenesisScriptPlanRequestSchema = AssetImportProjectRequestSchema.ex
   dialogueDurationByOrdinal: z.record(RowIndex, Ms.min(1)).optional(),
   excludedDirectiveIds: z.array(RowId).max(1024).optional(),
   previousDialogueRows: z.array(DraftRow).max(4000).optional(),
+  previousDialogueRowsAreMapped: z.boolean().optional(),
   update: GenesisScriptUpdateRequestSchema.optional(),
-}).strict();
+}).strict().transform(request => request.retainInvalidHeaderDrafts
+  // Quick draft bindings address actual source lines, including leading blanks.
+  ? request : { ...request, script: request.script.trim() });
 
 export const GenesisScriptCommitRequestSchema = AssetImportProjectRequestSchema.extend({
   openInstanceId: z.number().int().positive(),

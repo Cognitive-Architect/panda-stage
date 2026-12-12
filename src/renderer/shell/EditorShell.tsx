@@ -2479,7 +2479,7 @@ export function EditorShell({
       async plan(request) {
         return window.pandaStage.assets.planGenesisScript(request);
       },
-      async commit(request, label, present) {
+      async commit(request, label, present, settled) {
         session.assertNoControllerTransition();
         return genesisCreate.startScript(request, async snapshot => {
           const response = await session.syncAutosave(snapshot);
@@ -2487,7 +2487,7 @@ export function EditorShell({
           session.assertNoControllerTransition();
         }, payload => window.pandaStage.assets.commitGenesisScript(payload),
         label, (id, project) => !productPreviewOpenRef.current && present(id, project),
-        result => dialoguePerformanceLinkStore.capture(result.project.id, result.performanceLinks, result.project));
+        result => dialoguePerformanceLinkStore.capture(result.project.id, result.performanceLinks, result.project), settled);
       },
       async chooseAppearance(request) {
         session.assertNoControllerTransition();

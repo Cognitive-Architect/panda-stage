@@ -21,6 +21,7 @@ interface PendingCreate {
   verify: (reply: Extract<Reply, { ok: true }>) => boolean;
   present: (reply: Extract<Reply, { ok: true }>) => boolean;
   accepted?: (reply: Extract<Reply, { ok: true }>) => void;
+  settled?: (reply: Reply) => void;
   label: string;
   createdMessage: string;
 }
@@ -75,6 +76,7 @@ export class GenesisActorCreationController {
     invoke: (request: GenesisScriptCommitRequest) => Promise<GenesisScriptCommitResponse>,
     label: string, present: (shotId: string, project: Capture['project']) => boolean,
     accepted?: (result: Extract<GenesisScriptCommitResponse, { ok: true }>) => void,
+    settled?: (result: GenesisScriptCommitResponse) => void,
   ): Promise<GenesisScriptCommitResponse> {
     if (this.pending) return { ok: false, message: '另一次操作尚未结算。' };
     const snapshot = this.store.getSnapshot();
@@ -90,6 +92,7 @@ export class GenesisActorCreationController {
         result.createdShotIds.every(id => result.project.shots.some(shot => shot.id === id)),
       present: result => 'firstShotId' in result && result.project.shots.some(shot => shot.id === result.firstShotId) && present(result.firstShotId, result.project),
       accepted: result => { if ('firstShotId' in result) accepted?.(result); },
+      settled: result => { if (!result.ok || 'firstShotId' in result) settled?.(result); },
     }, snapshot, sync, '正在生成作品…');
     if (!reply.ok || 'firstShotId' in reply) return reply;
     return { ok: false, uncertain: true, message: '无法确认作品是否已保存，请查询同一操作。' };
@@ -191,6 +194,7 @@ export class GenesisActorCreationController {
     if (!response.ok) {
       if (response.uncertain) return false;
       this.finish(pending, 'failed', response.message);
+      this.notifySettled(pending, response);
       return true;
     }
     const request = pending.request;
@@ -201,6 +205,7 @@ export class GenesisActorCreationController {
       this.store.releaseProjectOperationLease(pending.lease);
       this.pending = null;
       this.publish({ kind: 'idle' });
+      this.notifySettled(pending, response);
       return true;
     }
     if (response.operationId !== pending.operationId ||
@@ -215,11 +220,16 @@ export class GenesisActorCreationController {
     this.pending = null;
     let surfaced = false;
     try { pending.accepted?.(response); } catch { /* result is already saved */ }
+    this.notifySettled(pending, response);
     try { surfaced = present && pending.present(response); } catch { /* result is already saved */ }
     this.publish(surfaced ? { kind: 'idle' } : {
       kind: 'created', openInstanceId: request.openInstanceId, message: pending.createdMessage,
     });
     return true;
+  }
+
+  private notifySettled(pending: PendingCreate, response: Reply): void {
+    try { pending.settled?.(response); } catch { /* settlement is already final */ }
   }
 
   private finish(pending: PendingCreate, kind: 'failed', message: string): void {
