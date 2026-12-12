@@ -100,21 +100,7 @@ while dirty must remain blocked. After `project.open`, compare Main's returned,
 resolved root with the current root before calling `autosave.track`; this second
 check is required for `.` and `..` path aliases.
 
-Run Day 13 verification:
-
-```powershell
-pnpm typecheck
-pnpm lint
-pnpm test:unit
-pnpm test:integration
-pnpm build
-pnpm verify:day13
-```
-
-`verify:day13` launches the built Electron renderer, verifies the frozen
-autosave/recovery API surface and absence of `window.require`, renders a
-candidate with project name and timestamp, and writes evidence under
-`docs/evidence/day-13/`.
+Run the focused integration test with `pnpm exec vitest run --config vitest.integration.config.ts tests/integration/recovery-lifecycle.test.ts`.
 
 ## Recent projects and close-guard development
 
@@ -140,22 +126,7 @@ candidate with project name and timestamp, and writes evidence under
   allow close. A cleanup failure must keep the window open.
 - Run shutdown cleanup on `will-quit`, not before the dirty close decision.
 
-Day 14 verification:
-
-```powershell
-pnpm typecheck
-pnpm lint
-pnpm test:unit
-pnpm test:integration
-pnpm build
-pnpm verify:day13
-pnpm verify:day14
-```
-
-`verify:day14` renders available and missing recent projects in a real Electron
-window, reopens an available entry through the frozen Preload API, verifies the
-relocation/remove actions and close-choice labels, and writes evidence under
-`docs/evidence/day-14/`.
+Run the focused integration test with `pnpm exec vitest run --config vitest.integration.config.ts tests/integration/day14-lifecycle.test.ts`.
 
 ## M1 project lifecycle gate
 
@@ -167,8 +138,6 @@ pnpm lint
 pnpm test:unit
 pnpm test:integration
 pnpm build
-pnpm verify:day13
-pnpm verify:day14
 pnpm verify:m1
 ```
 
@@ -223,22 +192,13 @@ and metadata refresh backfills it for older Assets; only the project-owned copy
 is hashed. Day 16 imports still fabricate no audio duration: the Day 17
 metadata workflow supplies `durationMs` from FFprobe.
 
-Generate the small synthetic fixtures and run Day 16 verification with:
+Generate the synthetic fixtures locally with the pinned FFmpeg binary and run
+the asset import integration test:
 
 ```powershell
 pnpm assets:generate-day16-fixtures
-pnpm typecheck
-pnpm lint
-pnpm test:unit
-pnpm test:integration
-pnpm build
-pnpm verify:day16
+pnpm exec vitest run --config vitest.integration.config.ts tests/integration/asset-import.test.ts
 ```
-
-The fixtures are generated locally by the pinned FFmpeg development binary and
-contain no third-party media. `verify:day16` launches the built Electron UI,
-checks the constrained Preload surface and visible import result, then writes
-`docs/evidence/day-16/results.json` and `asset-import.png`.
 
 ## Day 17 media metadata verification
 

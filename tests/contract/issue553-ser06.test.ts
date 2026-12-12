@@ -549,16 +549,10 @@ describe('Issue #553 SER-06 B14/B15 compatibility and closure contract', () => {
       expect(imports.filter((candidate) => candidate === expectedImport)).toHaveLength(1);
     }
 
-    const retainedImports = [
+    const removedImports = [
       './styles/legacy-slices/05-asset-library-stage-sequence--between-shots-create.css',
       './styles/legacy-slices/05-asset-library-stage-sequence--after-shot-create.css',
       './styles/legacy-slices/07-portrait-assets-inspector-start-after-assets.css',
-    ];
-    for (const retained of retainedImports) {
-      expect(imports.filter((candidate) => candidate === retained)).toHaveLength(1);
-    }
-
-    const removedImports = [
       './styles/legacy-slices/06-canvas-portrait-foundation--before-product-preview.css',
       './styles/legacy-slices/07-portrait-assets-inspector-start-after-timeline.css',
       './styles/legacy-slices/08-inspector-portrait-dialogue-after-timeline.css',

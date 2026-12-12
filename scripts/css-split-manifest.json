@@ -3558,7 +3558,7 @@
         "startLine": 9303,
         "endLine": 9303
       },
-      "targetPath": "src/renderer/styles/legacy-slices/05-asset-library-stage-sequence--between-shots-create.css"
+      "blankLine": true
     },
     {
       "id": "S05-R03",
@@ -3567,7 +3567,7 @@
         "startLine": 9349,
         "endLine": 9349
       },
-      "targetPath": "src/renderer/styles/legacy-slices/05-asset-library-stage-sequence--after-shot-create.css"
+      "blankLine": true
     },
     {
       "id": "S07-R04",
@@ -3576,7 +3576,7 @@
         "startLine": 13578,
         "endLine": 13578
       },
-      "targetPath": "src/renderer/styles/legacy-slices/07-portrait-assets-inspector-start-after-assets.css"
+      "blankLine": true
     }
   ],
   "coverage": {

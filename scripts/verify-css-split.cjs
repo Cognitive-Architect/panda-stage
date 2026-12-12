@@ -1008,6 +1008,13 @@ function orderedSourceParts(baseline, slice, relocations) {
       return;
     }
     usedRemainders.add(part.id);
+    if (part.blankLine) {
+      if (rangeText(baseline, startLine, endLine) !== '\n') {
+        fail(part.id + ' must be exactly one blank line');
+      }
+      parts.push({ kind: 'blank-line', range: part.sourceRange });
+      return;
+    }
     verifyExactSourceFile(baseline, part.targetPath, part.sourceRange, part.id);
     parts.push({
       kind: 'remainder',
@@ -1063,14 +1070,15 @@ function verifyExtraction(baseline, scan) {
     slice,
     parts: orderedSourceParts(baseline, slice, relocations),
   }));
-  const expectedImports = [
+  const importOrder = [
     ...baseImports,
     ...sourcePartsBySlice.flatMap(({ parts }) =>
       parts
         .filter((part) => part.kind !== 'semantic-continuation')
-        .map((part) => entryImportPath(entryPath, part.path)),
+        .map((part) => part.kind === 'blank-line' ? null : entryImportPath(entryPath, part.path)),
     ),
   ];
+  const expectedImports = importOrder.filter((path) => path !== null);
   if (actualImports.length !== expectedImports.length) {
     fail(`Production entry import count mismatch: expected ${expectedImports.length}, got ${actualImports.length}`);
   }
@@ -1102,6 +1110,7 @@ function verifyExtraction(baseline, scan) {
   const sliceTexts = [];
   for (const { slice, parts } of sourcePartsBySlice) {
     const sourceTexts = parts.map((part) => {
+      if (part.kind === 'blank-line') return '\n';
       const targetPath = part.targetPath ?? part.path;
       const targetAbsolute = targetPath ? join(repoRoot, targetPath) : null;
       if (!targetAbsolute || !existsSync(targetAbsolute)) return '';
@@ -1121,7 +1130,7 @@ function verifyExtraction(baseline, scan) {
       expectedSha256: sha256(expected),
       actualSha256: sha256(actual),
       exact: actual === expected,
-      partPaths: parts.map((part) => part.path),
+      partPaths: parts.map((part) => part.path).filter(Boolean),
       remainderPaths: parts.filter((part) => part.kind === 'remainder').map((part) => part.path),
     });
   }
@@ -1136,9 +1145,11 @@ function verifyExtraction(baseline, scan) {
       }
       return normalize(readFileSync(absolute, 'utf8'));
     });
+  // Preserve the original separators without importing empty stylesheets.
+  let sourceIndex = 0;
   const reconstructed =
     rangeText(baseline, 1, 2) +
-    importedSources.join('') +
+    importOrder.slice(baseImports.length).map((path) => path === null ? '\n' : importedSources[sourceIndex++]).join('') +
     body;
   if (reconstructed !== baseline) {
     fail('Logical source reconstruction from the real production entry is not byte-equivalent to the pinned baseline');
