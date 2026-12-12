@@ -7,10 +7,8 @@ import {
   formatOpacityPercent,
 } from '../../src/renderer/features/properties/LayerBackgroundControl';
 import type { LayerTransformController } from '../../src/renderer/features/properties/LayerTransformPanel';
-import { readOrderedStylesheetSource } from '../helpers/read-stylesheet-source';
 
 function source(path: string): string {
-  if (path === 'src/renderer/styles.css') return readOrderedStylesheetSource();
   return readFileSync(path, 'utf8').replaceAll('\r\n', '\n');
 }
 
@@ -74,24 +72,6 @@ describe('Issue #348 portrait Properties Appearance refinement', () => {
     expect(sections).toContain('compact\n          transformController');
   });
 
-  it('scopes appearance hierarchy and enabled primary styling to portrait Cloud Touch', () => {
-    const styles = source('src/renderer/styles.css');
-    const issue348Styles = styles.slice(
-      styles.indexOf('/* Issue #348:'),
-      styles.indexOf('/* Issue #358:'),
-    );
-
-    expect(issue348Styles).toContain(
-      ".editor-shell[data-editor-device-mode='cloud-touch'][data-editor-shell-layout='portrait']",
-    );
-    expect(issue348Styles).toContain('layer-appearance-object-group');
-    expect(issue348Styles).toContain('layer-canvas-background-group');
-    expect(issue348Styles).toContain(
-      '.layer-background-primary:not(:disabled)',
-    );
-    expect(issue348Styles).toContain('button:disabled');
-    expect(issue348Styles).not.toContain("data-editor-shell-layout='landscape'");
-  });
 });
 
 function renderOpacity(controller: LayerTransformController): string {

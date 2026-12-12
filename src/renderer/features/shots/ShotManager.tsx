@@ -62,11 +62,10 @@ export interface ShotManagerProps {
   snapshot: EditorProjectSnapshot | null;
   view?: ShotWorkspaceView;
   onViewChange?: (view: ShotWorkspaceView) => void;
-  /** Portrait shell keeps the dock's concise 镜头 heading as the visible identity. */
+  /** The host owns the visible heading when the list is docked. */
   hideHeading?: boolean;
   /** Compact list in the desktop dock; legacy presentations retain their consumers. */
   presentation?: ShotManagerPresentation;
-  /** Presentation-only seam for the selected Shot detail surface. */
   /** The Shot activity is the visible resource activity. */
   active?: boolean;
   /** The hosting workbench panel is visible (not closed or folded). */
