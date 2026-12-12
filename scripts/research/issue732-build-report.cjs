@@ -5,7 +5,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 
 const BASELINE = "1e7091c4b34e4ff8b7d77bc5c10015b6e37f0c9f";
-const OUTPUT_DIR = path.resolve(__dirname, "../../docs/research");
+const OUTPUT_DIR = path.resolve(__dirname, "../../dist/verification/issue-732");
 
 function readJson(filePath) {
   return JSON.parse(fs.readFileSync(filePath, "utf8"));

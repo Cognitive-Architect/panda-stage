@@ -7,8 +7,8 @@ This evidence records two separate findings for `D:\表情合集\新人物\蓝�
 | Evidence | Image |
 | --- | --- |
 | Source opened in Adobe Animate, Scene 1 | ![Blue-haired source in Animate](animate-source-reference.png) |
-| Product Scene frame 0 after the change | ![Product Scene preview](product-scene-preview.png) |
-| Product preview of the complete `com809` root, frame 0 | ![Complete com809 root preview](product-com809-root-preview.png) |
+| Product Scene frame 0 after the change | [Product Scene preview](https://github.com/Cognitive-Architect/panda-stage/blob/9ae1a883ecd45c73aa78a0f6d57c7e71425c1c15/docs/evidence/issue-757-bluehair/product-scene-preview.png) |
+| Product preview of the complete `com809` root, frame 0 | [Complete com809 root preview](https://github.com/Cognitive-Architect/panda-stage/blob/9ae1a883ecd45c73aa78a0f6d57c7e71425c1c15/docs/evidence/issue-757-bluehair/product-com809-root-preview.png) |
 
 The source reference is an agent-captured Animate view. The two product images were rendered through the formal Main-process FLA import, snapshot catalog, preview, and hidden-renderer rasterization path. They are evidence for owner review; the owner has not yet recorded HUMAN VISUAL PASS.
 

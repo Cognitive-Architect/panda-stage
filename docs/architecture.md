@@ -307,8 +307,24 @@ Current budgets and supported archive forms are defined by the shared FLA
 contract and Main preflight, not by historical receipts. Any parser/ZIP
 tolerance change needs a focused security review and regression tests for
 ambiguous archives, traversal, XML references and resource limits; no
-filename or sample exceptions. The initial vendored parser lineage was
-`lifeart/fla-viewer@048000ccab67469980b8dedd1fc2b65a02d2b164`; do not equate
-that historical pin with the separately reviewed playback evaluator revision.
-Keep the local parser closure bounded and record provenance and license
-changes in the [third-party notices](THIRD_PARTY_NOTICES.md) before upgrades.
+filename or sample exceptions.
+
+Keep the vendored parser and its parser-only dependencies bounded and pinned.
+Parser and parser-runtime updates are explicit and reviewable: use a concrete
+upstream commit and exact runtime dependency versions, never a floating URL,
+range, automatic update, or unreviewed lockfile refresh. Review the complete
+parser-core diff against the previous pin and record the reasons and exact
+diff for local modifications. Run the real-sample compatibility verifier
+(`pnpm verify:issue260-slice4`), including all 158 bitmap identities and
+representative PNG, JPEG and alpha evidence. Refresh the parser-only
+dependency inventory and vulnerability audit, and update the
+[packaged notice](../resources/licenses/FLA-PARSER-NOTICE.txt) when package
+identity, provenance or licensing changes. Do not adopt the upstream viewer,
+player, exporter or application shell as part of a parser update.
+
+The packaged notice owns the parser pin, attribution and explicit #250
+residual-risk decision. It is separate from the [third-party notices'
+playback evaluator provenance](THIRD_PARTY_NOTICES.md#lifeartfla-viewer).
+The parser closure does not establish the product's support limits:
+the current Main, parser and formal import contracts define supported content
+and failure handling, not the original V1 raster-only release policy.

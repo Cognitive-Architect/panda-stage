@@ -24,9 +24,9 @@ Panda generated contact sheets from the actual full FLAs. The source hashes rema
 
 | Full FLA | Rendered candidates | Unsupported | Contact sheet |
 | --- | ---: | ---: | --- |
-| 汉服修仙女.fla | 23 | 12 | [Panda contact sheet](panda-hanfu-contact-sheet.png) |
-| 青绫修仙女（四视角）.fla | 46 | 22 | [Panda contact sheet](panda-qingling-contact-sheet.png) |
-| 修仙男.fla | 28 | 18 | [Panda contact sheet](panda-male-contact-sheet.png) |
+| 汉服修仙女.fla | 23 | 12 | [Panda contact sheet](https://github.com/Cognitive-Architect/panda-stage/blob/9ae1a883ecd45c73aa78a0f6d57c7e71425c1c15/docs/evidence/issue-745/panda-hanfu-contact-sheet.png) |
+| 青绫修仙女（四视角）.fla | 46 | 22 | [Panda contact sheet](https://github.com/Cognitive-Architect/panda-stage/blob/9ae1a883ecd45c73aa78a0f6d57c7e71425c1c15/docs/evidence/issue-745/panda-qingling-contact-sheet.png) |
+| 修仙男.fla | 28 | 18 | [Panda contact sheet](https://github.com/Cognitive-Architect/panda-stage/blob/9ae1a883ecd45c73aa78a0f6d57c7e71425c1c15/docs/evidence/issue-745/panda-male-contact-sheet.png) |
 
 The target-specific Animate oracle entries are `CAPTURE_FAILED`: Animate could not find the requested library items `修仙女-cilisucai.com2`, `元件 2`, and `白发修仙男-cilisucai.com4` by exact name. Existing Animate screenshots show the historical control, not these target Shapes. The currently open Animate document had unsaved state; it was left untouched.
 

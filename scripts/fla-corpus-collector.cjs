@@ -15,7 +15,7 @@
  *
  * Usage:
  *   node scripts/fla-corpus-collector.cjs --root "D:\\表情合集" \
- *                                        --out docs/research/fla-corpus-manifest.json
+ *                                        --out dist/verification/fla-corpus-manifest.json
  */
 
 'use strict';

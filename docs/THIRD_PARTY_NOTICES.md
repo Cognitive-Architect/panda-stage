@@ -14,6 +14,11 @@ compatibility relationship belong here.
 - Panda implementation:
   `src/shared/fla-graphic-playback.ts`
 
+The Graphic playback revision above is separate from the initially vendored
+parser pin. The [packaged parser notice](../resources/licenses/FLA-PARSER-NOTICE.txt)
+records the parser provenance, exact dependency pins, and the separate
+`LICENSE_INTENT_ONLY` status accepted under Issue #250.
+
 ### What Panda reuses
 
 Panda's `evaluateFlaGraphicFrame()` follows the behavior of fla-viewer's

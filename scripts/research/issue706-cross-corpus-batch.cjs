@@ -8,7 +8,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const ROOT = path.resolve(__dirname, '..', '..');
-const REPORT_PATH = path.join(ROOT, 'docs/research/issue-706-cross-corpus-generalization.json');
+const REPORT_PATH = path.join(ROOT, 'dist/verification/issue-706/issue-706-cross-corpus-generalization.json');
 const C3_MANIFEST_PATH = path.join(ROOT, 'docs/research/fla-v1.5-c3-compatibility-recovery.json');
 const ELECTRON_PROBE = path.join(ROOT, 'scripts/research/issue706-cross-corpus-electron-probe.cjs');
 const CORE = require('./issue706-cross-corpus-core.cjs');
