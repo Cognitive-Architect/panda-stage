@@ -146,6 +146,14 @@ export type PerformanceParseIssueCode =
   | 'PERFORMANCE_INVALID_TIMING'
   | 'PERFORMANCE_INVALID_CAMERA_PRESET';
 
+export type PerformanceTargetSlot = { readonly kind: 'cast' | 'prop'; readonly index: number };
+
+function parsePerformanceTarget(value: string): PerformanceTargetSlot | undefined {
+  const match = /^(角色|道具)([1-9]\d*)$/u.exec(value);
+  if (!match || !Number.isSafeInteger(Number(match[2]))) return undefined;
+  return { kind: match[1] === '角色' ? 'cast' : 'prop', index: Number(match[2]) - 1 };
+}
+
 export interface ParsedPerformanceDirective {
   /** Stable deterministic directive identifier for per-row UI/CLI overrides. */
   readonly directiveId: string;
@@ -154,6 +162,9 @@ export interface ParsedPerformanceDirective {
   readonly raw: string;
   /** 1-based global dialogue ordinal (null if malformed before ordinal). */
   readonly dialogueOrdinal: number | null;
+  readonly shotTimeMs?: number;
+  readonly targetSlot?: PerformanceTargetSlot;
+  readonly recipeBindings?: Readonly<Record<string, string | null>>;
   readonly actionLabel: string;
   readonly action: PerformanceDirectiveAction | null;
   readonly anchor: PerformanceTimeAnchor;
@@ -433,18 +444,13 @@ function parsePerformanceDirectiveLine(
     );
   }
 
-  if (!/^\d+$/u.test(parts[0])) {
-    return makeIssue(
-      'PERFORMANCE_MALFORMED',
-      `第 ${line.lineNumber} 行表演指令第一列必须是正整数对白序号。`,
-    );
-  }
-  const dialogueOrdinal = Number(parts[0]);
-  if (!Number.isSafeInteger(dialogueOrdinal) || dialogueOrdinal < 1) {
-    return makeIssue(
-      'PERFORMANCE_MALFORMED',
-      `第 ${line.lineNumber} 行对白序号「${parts[0]}」无效。`,
-    );
+  const independent = /^镜头时间\s*=\s*(.+)$/u.exec(parts[0]);
+  const shotTimeMs = independent ? parseSignedMs(independent[1]!) : null;
+  const dialogueOrdinal = /^\d+$/u.test(parts[0]) ? Number(parts[0]) : null;
+  if (independent ? shotTimeMs === null || shotTimeMs < 0
+    : dialogueOrdinal === null || !Number.isSafeInteger(dialogueOrdinal) || dialogueOrdinal < 1) {
+    return makeIssue('PERFORMANCE_MALFORMED',
+      `第 ${line.lineNumber} 行需要正整数对白序号或「镜头时间=毫秒」。`);
   }
 
   const actionLabel = parts[1];
@@ -465,6 +471,8 @@ function parsePerformanceDirectiveLine(
   let offsetMs = 0;
   let durationMs: number | undefined;
   const actionTokens: string[] = [];
+  let targetSlot: PerformanceTargetSlot | undefined;
+  const recipeBindings: Record<string, string | null> = {};
 
   for (const token of parts.slice(2)) {
     if (!token) continue;
@@ -472,6 +480,17 @@ function parsePerformanceDirectiveLine(
     if (eqIndex > 0) {
       const key = token.slice(0, eqIndex).trim().toLowerCase();
       const val = token.slice(eqIndex + 1).trim();
+      if (key === '目标') {
+        targetSlot = parsePerformanceTarget(val);
+        if (!targetSlot) return makeIssue('PERFORMANCE_EMPTY_TARGET', `第 ${line.lineNumber} 行目标须为「角色1」或「道具1」等镜头对象。`);
+        continue;
+      }
+      if (key === '绑定') {
+        const [step, slot] = val.split(':');
+        if (!step || !slot || !/^[\w-]+$/u.test(step) || !/^[\w-]+$/u.test(slot)) return makeIssue('PERFORMANCE_EMPTY_TARGET', `第 ${line.lineNumber} 行配方绑定无效。`);
+        recipeBindings[step] = slot === 'skip' ? null : slot;
+        continue;
+      }
       if (key === '锚点' || key === 'anchor') {
         if (val === '起点' || val === '开头' || val.toLowerCase() === 'start') {
           anchor = 'start';
@@ -543,6 +562,9 @@ function parsePerformanceDirectiveLine(
     action,
     anchor,
     offsetMs,
+    ...(shotTimeMs !== null ? { shotTimeMs } : {}),
+    ...(targetSlot ? { targetSlot } : {}),
+    ...(Object.keys(recipeBindings).length ? { recipeBindings } : {}),
     ...(durationMs !== undefined ? { durationMs } : {}),
   };
 

@@ -69,6 +69,7 @@ export const GenesisScriptPlanRequestSchema = AssetImportProjectRequestSchema.ex
   defaultDurationMs: Ms.optional(),
   speechPace: z.number().min(0.5).max(2).optional(),
   extendShotForPerformance: z.boolean().optional(),
+  pendingUnvoiced: z.boolean().optional(),
   scene: GenesisSceneOverridesSchema.optional(),
   audioByDraftRowId: z.record(RowId, AudioOverride).optional(),
   dialogueDurationByDraftRowId: z.record(RowId, Ms.min(1)).optional(),

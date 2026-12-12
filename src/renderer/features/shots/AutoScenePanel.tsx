@@ -1,9 +1,11 @@
+import { AssetAudioPreview } from '../assets/AssetAudioPreview';
+import { QuickScenePerformance } from './QuickScenePerformance';
 import { QuickSceneResourcePicker } from './QuickSceneResourcePicker';
 import { applyQuickSceneBatch } from './quickScenePlacement';
 import { QuickSceneDraftList } from './QuickSceneDraftList';
 import { changeQuickSceneField, joinQuickSceneDrafts, readQuickSceneDrafts, rebaseQuickSceneDirectives, type QuickSceneDraft } from './quickSceneDraft';
 import { GenesisScriptUpdatePanel } from './GenesisScriptUpdatePanel';
-import { useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import '../../styles/features/shots/wf03-auto-scene.css';
 import {
   applyScriptPerformancePlan,
@@ -214,6 +216,8 @@ export function AutoScenePanel({
   const [drafts, setDrafts] = useState<readonly QuickSceneDraft[]>([]);
   const [activeDraftId, setActiveDraftId] = useState<string | null>(null);
   const [textMode, setTextMode] = useState(false);
+  const [auditionRow, setAuditionRow] = useState<string | null>(null);
+  const closeAudition = useCallback(() => setAuditionRow(null), []);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const [previewRequested, setPreviewRequested] = useState(false);
   const nextQuickId = useRef(0);
@@ -301,6 +305,7 @@ export function AutoScenePanel({
       createDraftRowId: nextDraftRowIdRef.current,
       overrides: {
         scene: sceneOverrides,
+        pendingUnvoiced: quick,
         audioByDraftRowId: audioOverrides,
         dialogueDurationByDraftRowId: activeSpeechOptions?.durations,
         excludedDirectiveIds,
@@ -373,7 +378,7 @@ export function AutoScenePanel({
     const timer = window.setTimeout(() => {
       void genesis.plan({
         projectRoot: snapshot.projectRoot, project: snapshot.project, baseRevision: snapshot.revision,
-        openInstanceId: projectInstanceId, script: rawInput, scene: sceneOverrides,
+        openInstanceId: projectInstanceId, script: rawInput, scene: sceneOverrides, pendingUnvoiced: quick,
         previousDialogueRows: [...previousDialogueRowsRef.current],
         audioByDraftRowId: { ...audioOverrides }, dialogueDurationByDraftRowId: activeSpeechOptions?.durations,
         speechPace: activeSpeechOptions?.pace, extendShotForPerformance,
@@ -499,13 +504,14 @@ export function AutoScenePanel({
     draftRowId: string,
     audioAssetId: string | null,
     speakerKey: string,
+    sourceRange?: { readonly sourceStartMs?: number; readonly sourceEndMs?: number },
   ): void => {
     setErrorMessage('');
     setAudioOverrideState((current) => ({
       sessionKey: projectSessionKey,
       entries: {
         ...(current.sessionKey === projectSessionKey ? current.entries : {}),
-        [draftRowId]: { audioAssetId, speakerKey },
+        [draftRowId]: { audioAssetId, speakerKey, ...sourceRange },
       },
     }));
   };
@@ -709,6 +715,12 @@ export function AutoScenePanel({
     const previous = row.text.match(new RegExp(`^\\s*${field}\\s*[:：]([^\\r\\n]*)`, 'mu'))?.[1]?.trim();
     const joined = previous && !/^(无|空|没有|none|empty|-)$/iu.test(previous) ? `${previous}、${value}` : value;
     changeDrafts(drafts.map(item => item.id === row.id ? { ...item, text: changeQuickSceneField(row.text, field, joined) } : item));
+  };
+
+  const appendQuickSection = (index: number, section: '对白' | '表演', text: string) => {
+    const row = drafts[index - 1];
+    if (!row) return;
+    changeDrafts(drafts.map(item => item.id === row.id ? { ...item, text: `${item.text.trimEnd()}\n${section}：\n${text}` } : item));
   };
 
   const handleRefreshStale = (): void => {
@@ -1016,7 +1028,7 @@ export function AutoScenePanel({
                                 ...usableCharacters.flatMap(candidate => {
                                   const character = project?.characters.find(item => item.id === candidate.characterId);
                                   return [{ value: JSON.stringify([candidate.characterId, null]), label: candidate.name,
-                                    assetId: character?.expressions[0]?.assetId ?? undefined },
+                                    assetId: character?.expressions?.[0]?.assetId ?? undefined },
                                     ...(character?.expressions ?? []).map(expression => ({
                                       value: JSON.stringify([candidate.characterId, expression.id]), label: `${candidate.name} · ${expression.name}`,
                                       assetId: expression.assetId ?? undefined,
@@ -1146,6 +1158,10 @@ export function AutoScenePanel({
                   </div>
                 ) : null}
 
+                {quick && !textMode && project && <QuickScenePerformance
+                  key={drafts[block.blockIndex - 1]?.id} block={blockSummary} project={activePlan.candidateProject ?? project}
+                  disabled={workspaceSuspended || submitting || !block.applicable}
+                  onAppend={(section, text) => appendQuickSection(block.blockIndex, section, text)} />}
                 {blockSummary.dialogues.length > 0 ? (
                   <div className="auto-scene-row-group">
                     <span className="auto-scene-row-label">对白与配音</span>
@@ -1162,6 +1178,9 @@ export function AutoScenePanel({
                               ? { characterId: dialogueRow.characterId }
                               : {}),
                           });
+                          const audio = readyAudioAssets.find(asset => asset.id === dialogueRow.audioMatch?.audioAssetId);
+                          const rangeStart = dialogueRow.audioMatch?.sourceStartMs ?? 0;
+                          const rangeEnd = dialogueRow.audioMatch?.sourceEndMs ?? audio?.durationMs ?? 0;
                           return (
                             <div
                               className={`auto-scene-script-row${dialogueRow.status !== 'scheduled' ? ' is-warning' : ''}`}
@@ -1206,15 +1225,43 @@ export function AutoScenePanel({
                                   dialogueRow.startMs !== null &&
                                   dialogueRow.endMs !== null
                                     ? `${(dialogueRow.startMs / 1000).toFixed(2)}–${(dialogueRow.endMs / 1000).toFixed(2)}s${dialogueRow.audioClipId ? '' : ' · 待配音'}`
-                                    : '未就绪'}
+                                    : dialogueRow.dialogueId ? '待安排' : '未就绪'}
                                 </span>
                               </div>
-                              {dialogueRow.status === 'scheduled' && !dialogueRow.audioClipId &&
-                                dialogueRow.startMs !== null && dialogueRow.endMs !== null && (
+                              {quick && audio && snapshot && <details>
+                                <summary>配音范围与试听</summary>
+                                <div className="quick-scene-fields">
+                                  {(['sourceStartMs', 'sourceEndMs'] as const).map(field => <label key={field}>
+                                    {field === 'sourceStartMs' ? '起点（ms）' : '终点（ms）'}
+                                    <input type="number" min={0} max={audio.durationMs} step={1}
+                                      disabled={workspaceSuspended || submitting} key={field === 'sourceStartMs' ? rangeStart : rangeEnd}
+                                      defaultValue={field === 'sourceStartMs' ? rangeStart : rangeEnd}
+                                      onBlur={event => {
+                                        const value = event.currentTarget.valueAsNumber;
+                                        const start = field === 'sourceStartMs' ? value : rangeStart;
+                                        const end = field === 'sourceEndMs' ? value : rangeEnd;
+                                        if (!Number.isSafeInteger(value) || start < 0 || end <= start || end > audio.durationMs) {
+                                          event.currentTarget.value = String(field === 'sourceStartMs' ? rangeStart : rangeEnd);
+                                          return;
+                                        }
+                                        if (start === rangeStart && end === rangeEnd) return;
+                                        closeAudition();
+                                        updateAudioOverride(dialogueRow.draftRowId, audio.id, rowSpeakerKey, { sourceStartMs: start, sourceEndMs: end });
+                                      }} />
+                                  </label>)}
+                                  <button type="button" className="auto-scene-secondary-btn" disabled={workspaceSuspended || submitting}
+                                    onClick={() => setAuditionRow(dialogueRow.draftRowId)}>试听该段</button>
+                                </div>
+                                {!workspaceSuspended && auditionRow === dialogueRow.draftRowId &&
+                                  <AssetAudioPreview key={`${audio.id}:${rangeStart}:${rangeEnd}`}
+                                    projectRoot={snapshot.projectRoot} assetId={audio.id} name={audio.name} sha256={audio.sha256}
+                                    startMs={rangeStart} endMs={rangeEnd} onClose={closeAudition} />}
+                              </details>}
+                              {!dialogueRow.audioClipId && (dialogueRow.status === 'scheduled' || (quick && dialogueRow.dialogueId)) && (
                                   <label className="auto-scene-option-row">对白时长（ms）
                                     <input type="number" min={1} step={1}
                                       aria-label={`第 ${dialogueRow.ordinal} 句对白时长（毫秒）`}
-                                      placeholder={String(dialogueRow.endMs - dialogueRow.startMs)}
+                                      placeholder={dialogueRow.startMs !== null && dialogueRow.endMs !== null ? String(dialogueRow.endMs - dialogueRow.startMs) : '留空则待安排'}
                                       value={activeSpeechOptions?.durations[dialogueRow.draftRowId] ?? ''}
                                       onChange={({ currentTarget }) => {
                                         const durations = { ...activeSpeechOptions?.durations };
@@ -1247,6 +1294,12 @@ export function AutoScenePanel({
                         const isExcluded = excludedDirectiveIds.includes(
                           perfRow.directiveId,
                         );
+                        const overlaps = perfRow.issueCode === 'PROPERTY_CONFLICT'
+                          ? blockSummary.performances.filter(other => other.status === 'ready' && other.property === perfRow.property &&
+                            other.layerId === perfRow.layerId && other.startMs !== null && other.endMs !== null &&
+                            perfRow.startMs !== null && perfRow.endMs !== null &&
+                            other.startMs < perfRow.endMs && perfRow.startMs < other.endMs)
+                          : [];
                         return (
                           <div
                             className={`auto-scene-script-row${perfRow.status === 'issue' ? ' is-warning' : ''}`}
@@ -1266,7 +1319,7 @@ export function AutoScenePanel({
                                   type="checkbox"
                                 />
                                 <span>
-                                  #{perfRow.dialogueOrdinal ?? '?'} ·{' '}
+                                  {perfRow.dialogueOrdinal === null ? '镜头时间' : `#${perfRow.dialogueOrdinal}`} ·{' '}
                                   {perfRow.actionLabel || perfRow.raw}
                                 </span>
                               </label>
@@ -1287,6 +1340,10 @@ export function AutoScenePanel({
                                   ? '基础关键帧保留原位。' : '基础帧或与已有关键帧共用的位置保留原位。'}
                               </span>
                             ) : null}
+                            {quick && overlaps.length > 0 && <button type="button" className="auto-scene-secondary-btn"
+                              disabled={workspaceSuspended || submitting}
+                              onClick={() => setExcludedDirectiveIds(current => [...new Set([...current, ...overlaps.map(row => row.directiveId)])])}
+                            >替换重叠的草稿动作</button>}
                             {perfRow.issueMessage ? (
                               <span className="auto-scene-row-issue">
                                 {perfRow.issueMessage}

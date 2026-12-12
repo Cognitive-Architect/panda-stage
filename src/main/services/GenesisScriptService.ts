@@ -126,7 +126,7 @@ export class GenesisScriptService {
         extendShotForPerformance: request.extendShotForPerformance,
         bindSpeakerInstances: true,
         createDraftRowId: randomUUID,
-        overrides: { scene: request.scene, audioByDraftRowId: request.audioByDraftRowId,
+        overrides: { scene: request.scene, pendingUnvoiced: request.pendingUnvoiced, audioByDraftRowId: request.audioByDraftRowId,
           dialogueDurationByDraftRowId: request.dialogueDurationByDraftRowId, excludedDirectiveIds: request.excludedDirectiveIds },
       };
       // Both CLI ordinal options and UI stable row options feed the same planning seam.

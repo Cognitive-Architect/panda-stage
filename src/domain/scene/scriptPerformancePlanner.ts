@@ -10,7 +10,6 @@ import {
   type CreatePresetEventsParams,
 } from '../actions';
 import {
-  DIALOGUE_SPEAKER_NARRATOR,
   ProjectSchema,
   type AudioAsset,
   type Character,
@@ -86,6 +85,8 @@ export interface ScriptDialogueAudioOverride {
 
 export interface ScriptPerformanceOverrides {
   readonly scene?: ScenePlanOverrides;
+  /** Quick workspace: valid lines without a voice or explicit duration enter the formal pending lane. */
+  readonly pendingUnvoiced?: boolean;
   /** Explicit subtitle duration in ms, only for rows without audio. */
   readonly dialogueDurationByDraftRowId?: Readonly<Record<string, number>>;
   /** Per stable `draftRowId` manual audio pick / source range. */
@@ -518,11 +519,9 @@ export function planScriptPerformance(
     options.createDraftRowId,
   );
   const draftRowIdByOrdinal = new Map<number, string>();
-  const draftLineByOrdinal = new Map<number, ScriptDialogueDraftLine>();
   parsed.dialogues.forEach((line, index) => {
     const draftRow = reconciledDraftRows[index]!;
     draftRowIdByOrdinal.set(line.ordinal, draftRow.draftRowId);
-    draftLineByOrdinal.set(line.ordinal, line);
   });
 
   // Step 2: Audio matching (WF-01) — preserve confirmed audioAssetId, formal
@@ -727,26 +726,26 @@ export function planScriptPerformance(
       }
 
       const match = audioMatchByDraftRowId.get(draftRowId) ?? null;
-      if (!match?.ready && !canScheduleUnvoicedDialogue(match)) {
+      const explicitTiming = overrides.dialogueDurationByDraftRowId?.[draftRowId] !== undefined;
+      if (!match?.ready && (overrides.pendingUnvoiced ? !explicitTiming : !canScheduleUnvoicedDialogue(match))) {
+        let formalId: string | null = null;
+        if (overrides.pendingUnvoiced) {
+          const rawSpeaker = line.raw.split(/[:：]/u, 1)[0] ?? line.speakerName;
+          const slots = validSpeakerSlots(line.blockIndex, rawSpeaker).filter(slot => slot.characterId === line.characterId);
+          candidate = dialogueService.createMany(candidate, { shotId, pointTimeMs: 0, lines: [{
+            text: line.text, speakerType: line.speakerType, characterId: line.characterId,
+            ...(line.characterId ? { speakerLayerId: slots.length === 1 ? slots[0]!.layerId : null } : {}),
+          }] });
+          formalId = candidate.shots.find(shot => shot.id === shotId)?.dialogues.at(-1)?.id ?? null;
+          if (formalId) dialogueIdByDraftRowId[draftRowId] = formalId;
+        }
         const row: PlannedScriptDialogueRow = {
-          draftRowId,
-          ordinal: line.ordinal,
-          blockIndex,
-          sourceLineNumber: line.sourceLineNumber,
-          speakerName: line.speakerName,
-          speakerType: line.speakerType,
-          ...(line.characterId ? { characterId: line.characterId } : {}),
-          text: line.text,
-          status: 'draft-unready',
-          shotId,
-          dialogueId: null,
-          audioClipId: null,
-          audioMatch: match,
-          startMs: null,
-          endMs: null,
-          issueCode: match?.issue ?? 'AUDIO_NOT_FOUND',
-          issueMessage:
-            match?.issueMessage ??
+          draftRowId, ordinal: line.ordinal, blockIndex, sourceLineNumber: line.sourceLineNumber,
+          speakerName: line.speakerName, speakerType: line.speakerType, ...(line.characterId ? { characterId: line.characterId } : {}),
+          text: line.text, status: 'draft-unready', shotId, dialogueId: formalId, audioClipId: null,
+          audioMatch: match, startMs: null, endMs: null,
+          issueCode: formalId ? null : match?.issue ?? 'AUDIO_NOT_FOUND',
+          issueMessage: formalId ? '保留为正式待安排对白。' : match?.issueMessage ??
             `第 ${line.ordinal} 句缺少就绪配音，保留为草稿（不阻断其他就绪台词）。`,
         };
         plannedDialogues.push(row);
@@ -936,45 +935,35 @@ export function planScriptPerformance(
       });
     };
 
-    if (directive.parseIssue || !directive.action || directive.dialogueOrdinal === null) {
-      pushIssue(
-        'PARSE_ISSUE',
-        directive.parseIssue?.message ?? `第 ${directive.sourceLineNumber} 行表演指令无法解析。`,
-      );
+    const independent = directive.shotTimeMs !== undefined;
+    const timingLabel = independent ? '独立表演' : `第 ${directive.dialogueOrdinal} 句`;
+    if (directive.parseIssue || !directive.action || (!independent && directive.dialogueOrdinal === null)) {
+      pushIssue('PARSE_ISSUE', directive.parseIssue?.message ?? `第 ${directive.sourceLineNumber} 行表演指令无法解析。`);
       continue;
     }
-
-    if (!targetDialogue || targetDialogue.status !== 'scheduled' || !targetDialogue.shotId || !targetDialogue.dialogueId || targetDialogue.startMs === null || targetDialogue.endMs === null) {
-      const hasRawLine = draftLineByOrdinal.has(directive.dialogueOrdinal);
-      pushIssue(
-        'DIALOGUE_UNRESOLVED',
-        hasRawLine
-          ? `第 ${directive.dialogueOrdinal} 句对白尚未排轴（缺少就绪配音或镜头未生成），表演「${directive.actionLabel}」已跳过。`
-          : `第 ${directive.dialogueOrdinal} 句对白不存在，表演「${directive.actionLabel}」无法锚定。`,
-      );
+    if (!independent && (!targetDialogue || targetDialogue.status !== 'scheduled' || !targetDialogue.shotId ||
+      !targetDialogue.dialogueId || targetDialogue.startMs === null || targetDialogue.endMs === null)) {
+      pushIssue('DIALOGUE_UNRESOLVED', `${timingLabel}尚未排入时间轴，可先安排对白、改用镜头时间或跳过此动作。`);
       continue;
     }
-
-    if (targetDialogue.blockIndex !== directive.blockIndex) {
-      pushIssue(
-        'DIALOGUE_BLOCK_MISMATCH',
-        `第 ${directive.dialogueOrdinal} 句对白属于第 ${targetDialogue.blockIndex} 镜头，与当前第 ${directive.blockIndex} 镜头不匹配。`,
-      );
+    if (!independent && targetDialogue?.blockIndex !== directive.blockIndex) {
+      pushIssue('DIALOGUE_BLOCK_MISMATCH',
+        `${timingLabel}对白属于第 ${targetDialogue?.blockIndex} 镜头，与当前第 ${directive.blockIndex} 镜头不匹配。`);
       continue;
     }
-
     const sceneBlock = sceneBlockByIndex.get(directive.blockIndex);
-    if (!candidate || !sceneBlock || !sceneBlock.createdShotId) {
-      pushIssue(
-        'TARGET_LAYER_UNRESOLVED',
-        `第 ${directive.blockIndex} 镜头未生成，无法应用表演「${directive.actionLabel}」。`,
-      );
+    if (!candidate || !sceneBlock?.createdShotId) {
+      pushIssue('TARGET_LAYER_UNRESOLVED', `第 ${directive.blockIndex} 镜头未生成，无法应用表演「${directive.actionLabel}」。`);
       continue;
     }
+    const targetShotId = sceneBlock.createdShotId;
+    const anchorBaseMs = directive.shotTimeMs ?? (directive.anchor === 'end' ? targetDialogue!.endMs! : targetDialogue!.startMs!);
+    const resolveSlot = (slot: NonNullable<ParsedPerformanceDirective['targetSlot']>) =>
+      (slot.kind === 'cast' ? sceneBlock.cast : sceneBlock.props).find(item => item.index === slot.index)?.layerId ?? null;
 
     if (directive.action === 'camera-motion') {
       const cameraShot = candidate.shots.find(
-        (entry) => entry.id === targetDialogue.shotId,
+        (entry) => entry.id === targetShotId,
       );
       if (!cameraShot) {
         pushIssue(
@@ -983,8 +972,6 @@ export function planScriptPerformance(
         );
         continue;
       }
-      const anchorBaseMs =
-        directive.anchor === 'end' ? targetDialogue.endMs! : targetDialogue.startMs!;
       const cameraStartMs = anchorBaseMs + directive.offsetMs;
       const cameraDurationMs =
         directive.durationMs ?? DEFAULT_CAMERA_PRESET_DURATION_MS;
@@ -992,7 +979,7 @@ export function planScriptPerformance(
       if (cameraStartMs < 0) {
         pushIssue(
           'OUT_OF_SHOT_BOUNDS',
-          `第 ${directive.dialogueOrdinal} 句的运镜起点 ${cameraStartMs}ms 小于 0ms。`,
+          `${timingLabel}的运镜起点 ${cameraStartMs}ms 小于 0ms。`,
           { shotId: cameraShot.id, startMs: cameraStartMs, endMs: requestedEndMs },
         );
         continue;
@@ -1061,7 +1048,7 @@ export function planScriptPerformance(
         if (cameraNeedsExtension && !extendShotForPerformance) {
           pushIssue(
             'OUT_OF_SHOT_BOUNDS',
-            `第 ${directive.dialogueOrdinal} 句的运镜时段 ${presetPlan.startTimeMs}–${presetPlan.rangeEndMs}ms 超出镜头「${sceneBlock.shotName}」时长 ${cameraShot.durationMs}ms；可确认延长镜头至 ${requiredShotDurationMs}ms 或跳过此行。`,
+            `${timingLabel}的运镜时段 ${presetPlan.startTimeMs}–${presetPlan.rangeEndMs}ms 超出镜头「${sceneBlock.shotName}」时长 ${cameraShot.durationMs}ms；可确认延长镜头至 ${requiredShotDurationMs}ms 或跳过此行。`,
             {
               shotId: cameraShot.id,
               startMs: presetPlan.startTimeMs,
@@ -1081,6 +1068,12 @@ export function planScriptPerformance(
         // Apply the **snapped** span, never the raw request: re-planning 2800ms
         // +600ms against a shot that was only grown to the snapped 3375ms end
         // would look out of bounds even though the real keys fit.
+        const existingKeys = new Set(cameraShot.camera?.keys.map(key => key.timeMs));
+        if (presetPlan.keysToWrite.some(key => key.timeMs !== 0 && existingKeys.has(key.timeMs))) {
+          pushIssue('PROPERTY_CONFLICT', '运镜关键帧与已有动作重叠，保留已有动作。',
+            { shotId: cameraShot.id, startMs: presetPlan.startTimeMs, endMs: presetPlan.rangeEndMs, property: 'camera' });
+          continue;
+        }
         const applied = applyCameraMotionPreset(
           cameraTargetProject,
           cameraShot.id,
@@ -1115,7 +1108,7 @@ export function planScriptPerformance(
           raw: directive.raw,
           dialogueOrdinal: directive.dialogueOrdinal,
           draftRowId: resolvedDraftRowId,
-          dialogueId: targetDialogue.dialogueId,
+          dialogueId: targetDialogue?.dialogueId ?? null,
           shotId: cameraShot.id,
           shotName: sceneBlock.shotName ?? null,
           layerId: null,
@@ -1142,55 +1135,35 @@ export function planScriptPerformance(
           'CAMERA_PRESET_FAILED',
           error instanceof Error
             ? error.message
-            : `第 ${directive.dialogueOrdinal} 句运镜失败。`,
+            : `${timingLabel}运镜失败。`,
           { shotId: cameraShot.id, startMs: cameraStartMs, endMs: cameraStartMs + cameraDurationMs },
         );
       }
       continue;
     }
 
-    if (
-      targetDialogue.speakerType === DIALOGUE_SPEAKER_NARRATOR ||
-      !targetDialogue.characterId
-    ) {
-      pushIssue(
-        'TARGET_LAYER_UNRESOLVED',
-        `第 ${directive.dialogueOrdinal} 句为旁白，没有角色图层可应用「${directive.actionLabel}」。`,
-      );
+    const shot = candidate.shots.find(entry => entry.id === targetShotId);
+    const speaker = shot?.dialogues.find(dialogue => dialogue.id === targetDialogue?.dialogueId);
+    const speakerSlots = targetDialogue?.characterId ? sceneBlock.castLayerIdsByCharacterId[targetDialogue.characterId] ?? [] : [];
+    const layerId = directive.targetSlot ? resolveSlot(directive.targetSlot)
+      : speaker?.speakerLayerId !== undefined ? speaker.speakerLayerId : speakerSlots[0] ?? null;
+    const layer = shot?.layers.find(item => item.id === layerId);
+    if (!layerId || !shot || !layer) {
+      pushIssue('TARGET_LAYER_UNRESOLVED', `${timingLabel}缺少可用的舞台对象，无法应用「${directive.actionLabel}」。`);
       continue;
     }
-
-    const characterId = targetDialogue.characterId;
-    const layerIds = sceneBlock.castLayerIdsByCharacterId[characterId] ?? [];
-    const shot = candidate.shots.find((s) => s.id === targetDialogue.shotId);
-    const formalSpeaker = shot?.dialogues.find(dialogue => dialogue.id === targetDialogue.dialogueId);
-    const layerId = formalSpeaker?.speakerLayerId !== undefined
-      ? formalSpeaker.speakerLayerId : layerIds[0] ?? null;
-    if (!layerId) {
-      pushIssue(
-        'TARGET_LAYER_UNRESOLVED',
-        `第 ${directive.dialogueOrdinal} 句角色「${targetDialogue.speakerName}」未在镜头「${sceneBlock.shotName}」出场，无法应用「${directive.actionLabel}」。`,
-      );
-      continue;
-    }
-
-    const character = candidate.characters.find((c) => c.id === characterId);
-    if (!shot || !character) {
-      pushIssue(
-        'TARGET_LAYER_UNRESOLVED',
-        `镜头或角色「${targetDialogue.speakerName}」在候选工程中不可用。`,
-        { layerId },
-      );
-      continue;
-    }
-
-    const anchorBaseMs =
-      directive.anchor === 'end' ? targetDialogue.endMs : targetDialogue.startMs;
+    const characterId = layer.source.kind === 'character' ? layer.source.characterId : null;
+    const character = candidate.characters.find(entry => entry.id === characterId);
+    const targetName = character?.name ?? layer.name;
     const startMs = anchorBaseMs + directive.offsetMs;
 
     // Resolve action-specific target + duration
     if (directive.action === 'character-action') {
       const query = normalizeLookupName(directive.characterActionName ?? '');
+      if (!character) {
+        pushIssue('TARGET_LAYER_UNRESOLVED', '角色动作只支持角色实例。', { layerId });
+        continue;
+      }
       const actions = character.actions ?? [];
       const matchedAction =
         actions.find((a) => a.id === directive.characterActionName) ??
@@ -1212,20 +1185,20 @@ export function planScriptPerformance(
       if (startMs < 0) {
         pushIssue(
           'OUT_OF_SHOT_BOUNDS',
-          `第 ${directive.dialogueOrdinal} 句角色动作「${matchedAction.name}」起点 ${startMs}ms 小于 0ms。`,
+          `${timingLabel}角色动作「${matchedAction.name}」起点 ${startMs}ms 小于 0ms。`,
           { layerId, property: 'character-action', startMs, endMs },
         );
         continue;
       }
 
+      let targetProject = candidate;
       if (endMs > shot.durationMs) {
         if (extendShotForPerformance) {
-          candidate = shotService.setDuration(candidate, shot.id, endMs);
-          extendedForPerformanceByBlock.add(directive.blockIndex);
+          targetProject = shotService.setDuration(candidate, shot.id, endMs);
         } else {
           pushIssue(
             'OUT_OF_SHOT_BOUNDS',
-            `镜头「${shot.name}」时长 ${shot.durationMs}ms，第 ${directive.dialogueOrdinal} 句角色动作「${matchedAction.name}」（${startMs}–${endMs}ms）超出镜头边界；可确认延长镜头至 ${endMs}ms 或跳过此行。`,
+            `镜头「${shot.name}」时长 ${shot.durationMs}ms，${timingLabel}角色动作「${matchedAction.name}」（${startMs}–${endMs}ms）超出镜头边界；可确认延长镜头至 ${endMs}ms 或跳过此行。`,
             {
               layerId,
               property: 'character-action',
@@ -1238,7 +1211,7 @@ export function planScriptPerformance(
         }
       }
 
-      const currentShot = candidate.shots.find((s) => s.id === shot.id)!;
+      const currentShot = targetProject.shots.find((s) => s.id === shot.id)!;
       const conflict = findPropertyOverlap(
         currentShot.timelineEvents,
         layerId,
@@ -1249,7 +1222,7 @@ export function planScriptPerformance(
       if (conflict) {
         pushIssue(
           'PROPERTY_CONFLICT',
-          `镜头「${shot.name}」第 ${directive.dialogueOrdinal} 句角色「${character.name}」的${PROPERTY_LABELS['character-action']}在 ${startMs}–${endMs}ms 与已有动作冲突，保留已有动作。`,
+          `镜头「${shot.name}」${timingLabel}角色「${character.name}」的${PROPERTY_LABELS['character-action']}在 ${startMs}–${endMs}ms 与已有动作冲突，保留已有动作。`,
           { layerId, property: 'character-action', startMs, endMs },
         );
         continue;
@@ -1258,12 +1231,13 @@ export function planScriptPerformance(
       try {
         const beforeIds = new Set(currentShot.timelineEvents.map((e) => e.id));
         candidate = upsertCharacterActionEvent(
-          candidate,
+          targetProject,
           shot.id,
           layerId,
           { actionId: matchedAction.id, startMs, endMs },
           createId,
         );
+        if (endMs > shot.durationMs) extendedForPerformanceByBlock.add(directive.blockIndex);
         const afterShot = candidate.shots.find((s) => s.id === shot.id)!;
         const createdIds = afterShot.timelineEvents
           .filter((e) => !beforeIds.has(e.id))
@@ -1275,12 +1249,12 @@ export function planScriptPerformance(
           raw: directive.raw,
           dialogueOrdinal: directive.dialogueOrdinal,
           draftRowId: resolvedDraftRowId,
-          dialogueId: targetDialogue.dialogueId,
+          dialogueId: targetDialogue?.dialogueId ?? null,
           shotId: shot.id,
           shotName: shot.name,
           layerId,
           characterId,
-          speakerName: character.name,
+          speakerName: targetName,
           action: directive.action,
           actionLabel: `${PERFORMANCE_ACTION_LABELS[directive.action]}：${matchedAction.name}`,
           property: 'character-action',
@@ -1296,8 +1270,8 @@ export function planScriptPerformance(
         pushIssue(
           'VALIDATION_FAILED',
           error instanceof Error
-            ? `第 ${directive.dialogueOrdinal} 句角色动作应用失败：${error.message}`
-            : `第 ${directive.dialogueOrdinal} 句角色动作应用失败。`,
+            ? `${timingLabel}角色动作应用失败：${error.message}`
+            : `${timingLabel}角色动作应用失败。`,
           { layerId, property: 'character-action', startMs, endMs },
         );
       }
@@ -1325,7 +1299,10 @@ export function planScriptPerformance(
         shot.id,
         layerId,
         matchedRecipe.id,
-        overrides.recipeBindingsByDirectiveId?.[directive.directiveId],
+        {
+          ...overrides.recipeBindingsByDirectiveId?.[directive.directiveId],
+          ...directive.recipeBindings,
+        },
       );
       for (const step of matchedRecipe.steps) {
         if (step.kind === 'motion' && bindings[step.id] !== null) {
@@ -1358,7 +1335,7 @@ export function planScriptPerformance(
       if (startMs < 0) {
         pushIssue(
           'OUT_OF_SHOT_BOUNDS',
-          `第 ${directive.dialogueOrdinal} 句操作配方「${matchedRecipe.name}」起点 ${startMs}ms 小于 0ms。`,
+          `${timingLabel}操作配方「${matchedRecipe.name}」起点 ${startMs}ms 小于 0ms。`,
           { layerId, property: 'action-recipe', startMs, endMs },
         );
         continue;
@@ -1368,7 +1345,7 @@ export function planScriptPerformance(
       if (needsExtension && !extendShotForPerformance) {
         pushIssue(
           'OUT_OF_SHOT_BOUNDS',
-          `镜头「${shot.name}」时长 ${shot.durationMs}ms，第 ${directive.dialogueOrdinal} 句配方「${matchedRecipe.name}」（${rangeStartMs}–${endMs}ms）超出镜头边界；可确认延长镜头至 ${requiredEndMs}ms 或跳过此行。`,
+          `镜头「${shot.name}」时长 ${shot.durationMs}ms，${timingLabel}配方「${matchedRecipe.name}」（${rangeStartMs}–${endMs}ms）超出镜头边界；可确认延长镜头至 ${requiredEndMs}ms 或跳过此行。`,
           {
             layerId,
             property: 'action-recipe',
@@ -1425,12 +1402,12 @@ export function planScriptPerformance(
           raw: directive.raw,
           dialogueOrdinal: directive.dialogueOrdinal,
           draftRowId: resolvedDraftRowId,
-          dialogueId: targetDialogue.dialogueId,
+          dialogueId: targetDialogue?.dialogueId ?? null,
           shotId: shot.id,
           shotName: shot.name,
           layerId,
           characterId,
-          speakerName: character.name,
+          speakerName: targetName,
           action: directive.action,
           actionLabel: `${PERFORMANCE_ACTION_LABELS[directive.action]}：${matchedRecipe.name}`,
           recipeId: matchedRecipe.id,
@@ -1449,8 +1426,8 @@ export function planScriptPerformance(
         pushIssue(
           'VALIDATION_FAILED',
           error instanceof Error
-            ? `第 ${directive.dialogueOrdinal} 句配方「${matchedRecipe.name}」应用失败：${error.message}`
-            : `第 ${directive.dialogueOrdinal} 句配方「${matchedRecipe.name}」应用失败。`,
+            ? `${timingLabel}配方「${matchedRecipe.name}」应用失败：${error.message}`
+            : `${timingLabel}配方「${matchedRecipe.name}」应用失败。`,
           { layerId, property: 'action-recipe', startMs: rangeStartMs, endMs },
         );
       }
@@ -1466,6 +1443,10 @@ export function planScriptPerformance(
 
     let expressionId: string | undefined;
     if (directive.action === 'expression') {
+      if (!character) {
+        pushIssue('TARGET_LAYER_UNRESOLVED', '表情动作只支持角色实例。', { layerId, property });
+        continue;
+      }
       if (character.mode === 'adaptive-parts' && !character.faceBinding) {
         pushIssue(
           'EXPRESSION_NOT_FOUND',
@@ -1495,20 +1476,20 @@ export function planScriptPerformance(
     if (startMs < 0) {
       pushIssue(
         'OUT_OF_SHOT_BOUNDS',
-        `第 ${directive.dialogueOrdinal} 句「${directive.actionLabel}」起点 ${startMs}ms 小于 0ms。`,
+        `${timingLabel}「${directive.actionLabel}」起点 ${startMs}ms 小于 0ms。`,
         { layerId, property, startMs, endMs },
       );
       continue;
     }
 
+    let targetProject = candidate;
     if (endMs > shot.durationMs) {
       if (extendShotForPerformance) {
-        candidate = shotService.setDuration(candidate, shot.id, endMs);
-        extendedForPerformanceByBlock.add(directive.blockIndex);
+        targetProject = shotService.setDuration(candidate, shot.id, endMs);
       } else {
         pushIssue(
           'OUT_OF_SHOT_BOUNDS',
-          `镜头「${shot.name}」时长 ${shot.durationMs}ms，第 ${directive.dialogueOrdinal} 句「${directive.actionLabel}」（${startMs}–${endMs}ms）超出镜头边界；可确认延长镜头至 ${endMs}ms 或跳过此行。`,
+          `镜头「${shot.name}」时长 ${shot.durationMs}ms，${timingLabel}「${directive.actionLabel}」（${startMs}–${endMs}ms）超出镜头边界；可确认延长镜头至 ${endMs}ms 或跳过此行。`,
           {
             layerId,
             property,
@@ -1521,7 +1502,7 @@ export function planScriptPerformance(
       }
     }
 
-    const currentShot = candidate.shots.find((s) => s.id === shot.id)!;
+    const currentShot = targetProject.shots.find((s) => s.id === shot.id)!;
     const conflict = findPropertyOverlap(
       currentShot.timelineEvents,
       layerId,
@@ -1532,7 +1513,7 @@ export function planScriptPerformance(
     if (conflict) {
       pushIssue(
         'PROPERTY_CONFLICT',
-        `镜头「${shot.name}」第 ${directive.dialogueOrdinal} 句角色「${character.name}」的${PROPERTY_LABELS[property] ?? property}在 ${startMs}–${endMs}ms 与已有动作重叠，保留已有动作。`,
+        `镜头「${shot.name}」${timingLabel}「${targetName}」的${PROPERTY_LABELS[property] ?? property}在 ${startMs}–${endMs}ms 与已有动作重叠，保留已有动作。`,
         { layerId, property, startMs, endMs },
       );
       continue;
@@ -1555,7 +1536,7 @@ export function planScriptPerformance(
     let events: TimelineEvent[];
     try {
       events = createPresetEvents(
-        candidate,
+        targetProject,
         shot.id,
         layerId,
         presetId,
@@ -1566,15 +1547,15 @@ export function planScriptPerformance(
       pushIssue(
         'VALIDATION_FAILED',
         error instanceof Error
-          ? `第 ${directive.dialogueOrdinal} 句「${directive.actionLabel}」生成失败：${error.message}`
-          : `第 ${directive.dialogueOrdinal} 句「${directive.actionLabel}」生成失败。`,
+          ? `${timingLabel}「${directive.actionLabel}」生成失败：${error.message}`
+          : `${timingLabel}「${directive.actionLabel}」生成失败。`,
         { layerId, property, startMs, endMs },
       );
       continue;
     }
 
     const validation = validatePresetApplication(
-      candidate,
+      targetProject,
       shot.id,
       layerId,
       events,
@@ -1582,13 +1563,14 @@ export function planScriptPerformance(
     if (!validation.ok) {
       pushIssue(
         'VALIDATION_FAILED',
-        `第 ${directive.dialogueOrdinal} 句「${directive.actionLabel}」校验未通过：${validation.errors.join('；')}`,
+        `${timingLabel}「${directive.actionLabel}」校验未通过：${validation.errors.join('；')}`,
         { layerId, property, startMs, endMs },
       );
       continue;
     }
 
-    candidate = applyPresetEvents(candidate, shot.id, events);
+    candidate = applyPresetEvents(targetProject, shot.id, events);
+    if (endMs > shot.durationMs) extendedForPerformanceByBlock.add(directive.blockIndex);
     plannedPerformances.push({
       directiveId: directive.directiveId,
       blockIndex: directive.blockIndex,
@@ -1596,12 +1578,12 @@ export function planScriptPerformance(
       raw: directive.raw,
       dialogueOrdinal: directive.dialogueOrdinal,
       draftRowId: resolvedDraftRowId,
-      dialogueId: targetDialogue.dialogueId,
+      dialogueId: targetDialogue?.dialogueId ?? null,
       shotId: shot.id,
       shotName: shot.name,
       layerId,
       characterId,
-      speakerName: character.name,
+      speakerName: targetName,
       action: directive.action,
       actionLabel: directive.actionLabel,
       property,
@@ -1655,7 +1637,7 @@ export function planScriptPerformance(
     (d) => d.status === 'scheduled',
   ).length;
   const unreadyDialogueCount = plannedDialogues.filter(
-    (d) => d.status === 'draft-unready' || d.status === 'parse-issue',
+    (d) => (d.status === 'draft-unready' && !d.dialogueId) || d.status === 'parse-issue',
   ).length;
   const readyPerformanceCount = plannedPerformances.filter(
     (p) => p.status === 'ready',
