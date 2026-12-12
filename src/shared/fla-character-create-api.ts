@@ -182,7 +182,6 @@ export const FlaCharacterCreateStatusResponseSchema = z.discriminatedUnion('stat
   }).strict(),
 ]);
 
-export type FlaCharacterCreateConfirmation = z.infer<typeof FlaCharacterCreateConfirmationSchema>;
 export type FlaCharacterCreateRequest = z.infer<typeof FlaCharacterCreateRequestSchema>;
 export type FlaCharacterCreateResultIdentity = z.infer<typeof FlaCharacterCreateResultIdentitySchema>;
 export type FlaCharacterCreateResult = z.infer<typeof FlaCharacterCreateResultSchema>;

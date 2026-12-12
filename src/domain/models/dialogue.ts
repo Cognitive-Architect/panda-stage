@@ -172,10 +172,3 @@ export const DialogueV22Schema = z
 export const DialogueSchema = DialogueV22Schema;
 
 export type Dialogue = z.infer<typeof DialogueSchema>;
-export type CharacterDialogue = Dialogue & {
-  characterId: string;
-  voiceProfileId: string;
-};
-export type NarratorDialogue = Dialogue & {
-  speakerType: typeof DIALOGUE_SPEAKER_NARRATOR;
-};

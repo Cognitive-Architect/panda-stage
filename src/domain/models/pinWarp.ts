@@ -47,7 +47,6 @@ export const PinWarpPoseSchema = z.strictObject({
   timeMs: FiniteNumberSchema.int().nonnegative(),
   pins: z.array(PinWarpPointSchema).max(PIN_WARP_MAX_PINS),
 });
-export type PinWarpPose = z.infer<typeof PinWarpPoseSchema>;
 
 /**
  * Load-tolerant reader used by the persisted `Layer` schema. It validates shape,

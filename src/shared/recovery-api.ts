@@ -138,20 +138,12 @@ export const RecoveryDiscardResponseSchema = z.discriminatedUnion('ok', [
 export const AutosaveErrorEventSchema = RecoveryErrorSchema;
 
 export type RecoveryErrorCode = z.infer<typeof RecoveryErrorCodeSchema>;
-export type RecoveryEnvelope = z.infer<typeof RecoveryEnvelopeSchema>;
 export type RecoveryCandidate = z.infer<typeof RecoveryCandidateSchema>;
 export type AutosaveTrackRequest = z.infer<
   typeof AutosaveTrackRequestSchema
 >;
 export type AutosaveUpdateRequest = z.infer<
   typeof AutosaveUpdateRequestSchema
->;
-export type AutosaveStopRequest = z.infer<typeof AutosaveStopRequestSchema>;
-export type RecoveryDetectRequest = z.infer<
-  typeof RecoveryDetectRequestSchema
->;
-export type RecoverySelectionRequest = z.infer<
-  typeof RecoverySelectionRequestSchema
 >;
 export type RecoveryError = z.infer<typeof RecoveryErrorSchema>;
 export type RecoveryAcknowledgeResponse = z.infer<

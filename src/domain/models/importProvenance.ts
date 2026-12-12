@@ -24,7 +24,3 @@ export const ResourceImportProvenanceSchema = z
     actionIdMap: z.record(IdSchema, IdSchema).optional(),
   })
   .strict();
-
-export type ResourceImportProvenance = z.infer<
-  typeof ResourceImportProvenanceSchema
->;

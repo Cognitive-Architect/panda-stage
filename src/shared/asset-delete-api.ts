@@ -91,4 +91,3 @@ export type AssetDeleteResponse = z.infer<
 export type AssetDeleteErrorCode = z.infer<
   typeof AssetDeleteErrorCodeSchema
 >;
-export type AssetReferenceDto = z.infer<typeof AssetReferenceSchema>;

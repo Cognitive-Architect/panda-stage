@@ -353,10 +353,6 @@ export const FlaGraphicNodeIdentityAliasesV1Schema = z
     }
   });
 
-export type FlaGraphicNodeIdentityAliases = z.infer<
-  typeof FlaGraphicNodeIdentityAliasesV1Schema
->;
-
 export const FlaGraphicStructureV1Schema = z
   .object({
     version: z.literal(1),
@@ -493,13 +489,9 @@ export const FlaGraphicStructureV1Schema = z
 
 export type FlaGraphicStructure = z.infer<typeof FlaGraphicStructureSchema>;
 
-export const FlaStructureMatrixSchema = FlaStructureMatrixV1Schema;
-export const FlaStructureClipPathSchema = FlaStructureClipPathV1Schema;
-export const FlaGraphicStructureNodeSchema = FlaGraphicStructureNodeV1Schema;
 export const FlaGraphicStructureLayerSchema = FlaGraphicStructureLayerV1Schema;
 export const FlaGraphicStructureFrameSchema = FlaGraphicStructureFrameV1Schema;
 export const FlaGraphicNestedSymbolDefinitionSchema = FlaGraphicNestedSymbolDefinitionV1Schema;
-export const FlaGraphicNodeIdentityAliasesSchema = FlaGraphicNodeIdentityAliasesV1Schema;
 export const FlaGraphicStructureSchema = FlaGraphicStructureV1Schema;
 
 export interface ReconstructedFlaStructureNode {
@@ -558,14 +550,6 @@ export function resolveFlaGraphicStructureFrame(
   );
   if (!authored || authored.holdFromOrdinal !== undefined) return null;
   return { frame: authored, authoredOrdinal: authored.ordinal };
-}
-
-/** Authored content ordinal for an exposure cell; `null` when unresolvable. */
-export function resolveFlaGraphicAuthoredFrameOrdinal(
-  structure: Pick<FlaGraphicStructure, 'frames'>,
-  frameOrdinal: number,
-): number | null {
-  return resolveFlaGraphicStructureFrame(structure, frameOrdinal)?.authoredOrdinal ?? null;
 }
 
 /**

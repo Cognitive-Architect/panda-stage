@@ -145,10 +145,6 @@ function targetDisplayName(
   return part?.displayName ?? '部件';
 }
 
-export function collectLayerSummaryKeyTimes(layer: Layer, shot: Shot): number[] {
-  return collectLayerSummaryKeyTimesFromEvents(layer, shot.timelineEvents);
-}
-
 function collectLayerSummaryKeyTimesFromEvents(layer: Layer, events: readonly TimelineEvent[]): number[] {
   const timeKeys = new Set<number>(layerCompositeKeyTimes(layer));
   for (const track of layer.shotMotion?.tracks ?? []) {

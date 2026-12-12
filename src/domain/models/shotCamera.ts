@@ -55,4 +55,3 @@ export type ShotCameraMode = z.infer<typeof ShotCameraModeSchema>;
 export type ShotCameraKey = z.infer<typeof ShotCameraKeySchema>;
 export type ShotCameraOverride = z.infer<typeof ShotCameraOverrideSchema>;
 export type ShotCameraAutoFraming = z.infer<typeof ShotCameraAutoFramingSchema>;
-export type ShotCamera = z.infer<typeof ShotCameraSchema>;

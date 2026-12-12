@@ -426,7 +426,6 @@ export type FlaFrameSequenceCommitRequest = z.infer<typeof FlaFrameSequenceCommi
 export type FlaFrameSequenceCommitItem = z.infer<typeof FlaFrameSequenceCommitItemSchema>;
 export type FlaFrameSequenceCommitResult = z.infer<typeof FlaFrameSequenceCommitResultSchema>;
 export type FlaFrameSequenceCommitErrorCode = z.infer<typeof FlaFrameSequenceCommitErrorCodeSchema>;
-export type FlaFrameSequenceCommitError = z.infer<typeof FlaFrameSequenceCommitErrorSchema>;
 export type FlaFrameSequenceCommitResponse = z.infer<typeof FlaFrameSequenceCommitResponseSchema>;
 export type FlaFrameSequenceCancelRequest = z.infer<typeof FlaFrameSequenceCancelRequestSchema>;
 export type FlaFrameSequenceCancelResponse = z.infer<typeof FlaFrameSequenceCancelResponseSchema>;

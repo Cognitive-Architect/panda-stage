@@ -282,17 +282,6 @@ export function validCoverageMaskTargets(
     .map((layer) => ({ layer, selected: current.has(layer.id) }));
 }
 
-/** Resolved mask Layer for one ordinary target Layer, if any. */
-export function resolveMaskLayerForTarget(
-  shot: Pick<Shot, 'layers'>,
-  targetLayerId: string,
-): Layer | null {
-  const resolution = resolveShotCoverageMasks(shot);
-  const maskLayerId = resolution.maskLayerIdByTarget.get(targetLayerId);
-  if (!maskLayerId) return null;
-  return shot.layers.find((layer) => layer.id === maskLayerId) ?? null;
-}
-
 /**
  * Projects resolved relations onto evaluated Layers. Layers that do not
  * participate keep their identity so downstream memoization is unaffected.

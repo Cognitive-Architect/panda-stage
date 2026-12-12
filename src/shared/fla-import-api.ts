@@ -525,13 +525,11 @@ export const FlaWorkerErrorSchema = z
   .strict();
 
 export type FlaImportErrorCode = z.infer<typeof FlaImportErrorCodeSchema>;
-export type FlaRecoveryClassifierState = z.infer<typeof FlaRecoveryClassifierStateSchema>;
 export type FlaInspectionTrace = z.infer<typeof FlaInspectionTraceSchema>;
 export type AnimationImportIR = z.infer<typeof AnimationImportIRSchema>;
 export type FlaInspectionIR = z.infer<typeof FlaInspectionIRSchema>;
 export type FlaRasterPreviewResponse = z.infer<typeof FlaRasterPreviewResponseSchema>;
 export type FlaInspectionResponse = z.infer<typeof FlaInspectionResponseSchema>;
-export type FlaInspectRequest = z.infer<typeof FlaInspectRequestSchema>;
 export type FlaInspectionStarted = z.infer<typeof FlaInspectionStartedSchema>;
 export type FlaCancelRequest = z.infer<typeof FlaCancelRequestSchema>;
 export type FlaCancelResponse = z.infer<typeof FlaCancelResponseSchema>;
@@ -544,13 +542,5 @@ export type FlaWorkerStartRequest = z.infer<typeof FlaWorkerStartRequestSchema>;
 export type FlaWorkerProgress = z.infer<typeof FlaWorkerProgressSchema>;
 export type FlaWorkerResult = z.infer<typeof FlaWorkerResultSchema>;
 export type FlaWorkerError = z.infer<typeof FlaWorkerErrorSchema>;
-export type FlaDiagnosticCategory = z.infer<typeof FlaDiagnosticCategorySchema>;
 export type FlaDiagnostic = z.infer<typeof FlaDiagnosticSchema>;
 export type FlaStructuralSummary = z.infer<typeof FlaStructuralSummaryIRSchema>;
-export type FlaFrameSoundSync = z.infer<typeof FlaFrameSoundSyncSchema>;
-export type FlaFrameSoundLoopMode = z.infer<typeof FlaFrameSoundLoopModeSchema>;
-export type FlaFrameSoundIR = z.infer<typeof FlaFrameSoundIRSchema>;
-export type FlaSymbolPlaybackMode = z.infer<typeof FlaSymbolPlaybackModeSchema>;
-export type FlaSymbolType = z.infer<typeof FlaSymbolTypeSchema>;
-export type FlaSymbolInstancePlacementIR = z.infer<typeof FlaSymbolInstancePlacementIRSchema>;
-export type FlaSymbolTimelineIR = z.infer<typeof FlaSymbolTimelineIRSchema>;

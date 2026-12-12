@@ -2,7 +2,6 @@ import {
   CHARACTER_ACTION_SOURCE_MAX_RATE,
   CHARACTER_ACTION_SOURCE_MIN_RATE,
 } from './constants';
-import { evaluateAnimationTrackAtTime } from './evaluate-animation-core';
 import type { LayeredCharacterAction } from './models/character';
 import type { CharacterActionEvent } from './models/timeline-event';
 import {
@@ -313,23 +312,6 @@ export function resolveShotTimeForCharacterActionSource(
   return { shotTimeMs, loopIndex };
 }
 
-/** Every visible Shot occurrence of one source time inside the event. */
-export function characterActionSourceShotTimes(
-  event: Pick<CharacterActionEvent, 'startMs' | 'endMs'>,
-  mapping: CharacterActionSourceMapping,
-  sourceTimeMs: number,
-): CharacterActionSourceShotTime[] {
-  const times: CharacterActionSourceShotTime[] = [];
-  const limit = mapping.loop
-    ? Math.ceil((event.endMs - event.startMs) / mapping.passDurationMs) + 1
-    : 1;
-  for (let loopIndex = 0; loopIndex < Math.max(1, limit); loopIndex += 1) {
-    const resolved = resolveShotTimeForCharacterActionSource(event, mapping, sourceTimeMs, loopIndex);
-    if (resolved) times.push(resolved);
-  }
-  return times;
-}
-
 /** Sorted distinct source frame times that carry a key for `partId` inside `mapping`. */
 export function characterActionSourceKeyFrameTimes(
   action: LayeredCharacterAction,
@@ -493,12 +475,4 @@ export function previewCharacterActionSourceKeyGroupShift(input: {
     previewSourceFrameTimesByOrigin: previewSource,
     previewShotTimesByOrigin: previewShot,
   };
-}
-
-/** Evaluate one source-local property track through the shared core evaluator. */
-export function evaluateCharacterActionSourceTrack(
-  track: LayeredCharacterAction['tracks'][number],
-  sourceTimeMs: number,
-): number {
-  return evaluateAnimationTrackAtTime(track, Math.max(0, Math.round(sourceTimeMs)));
 }

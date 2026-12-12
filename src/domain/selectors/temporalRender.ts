@@ -606,20 +606,6 @@ function clearHeadGroupMotion(evaluatedShot: EvaluatedShot): EvaluatedShot {
   };
 }
 
-/**
- * Applies one deterministic motion to the resolved visible occurrence owned by
- * the active Dialogue. Ambiguous duplicate Character occurrences stay neutral.
- */
-export function projectShotHeadMotion(
-  project: Project,
-  shot: Shot,
-  evaluatedShot: EvaluatedShot,
-  activeDialogueId?: string | null,
-): EvaluatedShot {
-  const active = resolveFrameDialoguePerformance(project, shot, evaluatedShot, activeDialogueId);
-  return projectResolvedHeadMotion(project, evaluatedShot, active);
-}
-
 function projectResolvedHeadMotion(
   project: Project,
   evaluatedShot: EvaluatedShot,

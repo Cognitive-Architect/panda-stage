@@ -21,7 +21,6 @@ const PRODUCT_SURFACE_FILES = [
   'src/renderer/features/shots/ShotThumbnailPlaceholder.tsx',
   'src/renderer/features/canvas/CanvasStage.tsx',
   'src/renderer/features/canvas/CanvasToolbar.tsx',
-  'src/renderer/features/properties/LayerPositionPanel.tsx',
   'src/renderer/features/properties/LayerTransformPanel.tsx',
   'src/renderer/features/properties/LayerOrderControls.tsx',
   'src/renderer/features/editor/HistoryControls.tsx',

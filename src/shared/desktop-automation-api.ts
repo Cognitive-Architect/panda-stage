@@ -129,4 +129,3 @@ export type DesktopAutomationRendererResponse = z.infer<typeof DesktopAutomation
 export type DesktopAutomationResult = z.infer<typeof DesktopAutomationResultSchema>;
 export type DesktopAutomationStatus = z.infer<typeof DesktopAutomationStatusSchema>;
 export type DesktopAutomationEdit = z.infer<typeof EditSchema>;
-export type DesktopAutomationSession = z.infer<typeof SessionSchema>;

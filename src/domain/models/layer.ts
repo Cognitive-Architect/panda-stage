@@ -27,14 +27,6 @@ export const AssetLayerSourceSchema = z
   })
   .strict();
 
-export const CharacterLayerSourceSchema = z
-  .object({
-    kind: z.literal('character'),
-    characterId: IdSchema,
-    expressionId: IdSchema,
-  })
-  .strict();
-
 /** Adaptive Parts layers may reference a Character without an Expression. */
 const CharacterLayerSourceWithOptionalExpressionSchema = z
   .object({

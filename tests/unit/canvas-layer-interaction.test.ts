@@ -13,7 +13,7 @@ import { SelectableLayer } from '../../src/renderer/features/canvas/SelectableLa
 import { CanvasToolbar } from '../../src/renderer/features/canvas/CanvasToolbar';
 import { isViewportChromePointerTarget } from '../../src/renderer/features/canvas/CanvasViewport';
 import { mapClientPointToLayerPosition } from '../../src/renderer/features/canvas/useCanvasDrop';
-import { parseLayerPositionDraft } from '../../src/renderer/features/properties/LayerPositionPanel';
+import { parseLayerTransformDraft } from '../../src/renderer/features/properties/LayerTransformPanel';
 
 describe('canvas drop coordinate mapping', () => {
   it.each([
@@ -183,8 +183,16 @@ describe('CanvasStage permanent guide contract', () => {
 });
 
 describe('layer position input', () => {
+  const parsePosition = (x: string, y: string) => {
+    const transform = parseLayerTransformDraft(
+      { x, y, scale: '1', rotationDeg: '0', opacity: '1' },
+      false,
+    );
+    return { x: transform.x, y: transform.y };
+  };
+
   it('accepts finite decimal coordinates', () => {
-    expect(parseLayerPositionDraft(' 10.5 ', '20.25')).toEqual({
+    expect(parsePosition(' 10.5 ', '20.25')).toEqual({
       x: 10.5,
       y: 20.25,
     });
@@ -197,7 +205,7 @@ describe('layer position input', () => {
     ['Infinity', '20'],
     ['10', '-Infinity'],
   ])('rejects empty and non-finite drafts', (x, y) => {
-    expect(() => parseLayerPositionDraft(x, y)).toThrow();
+    expect(() => parsePosition(x, y)).toThrow();
   });
 });
 

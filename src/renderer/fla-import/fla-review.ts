@@ -155,16 +155,6 @@ export function compatibilityCounts(
   return counts;
 }
 
-export function compatibilityWarnings(
-  ir: FlaInspectionIR,
-): FlaInspectionIR['compatibility'] {
-  return ir.compatibility.filter((entry) =>
-    entry.status === 'degraded' ||
-    entry.status === 'unsupported' ||
-    entry.status === 'unknown',
-  );
-}
-
 export function createFlaRasterSelectionIntent(
   ir: FlaInspectionIR,
   sessionId: string,

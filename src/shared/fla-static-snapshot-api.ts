@@ -188,9 +188,6 @@ export const FlaRenderableTargetCatalogResponseSchema = z.union([
     })
     .strict(),
 ]);
-export type FlaRenderableTargetCatalogRequest = z.infer<
-  typeof FlaRenderableTargetCatalogRequestSchema
->;
 export type FlaRenderableTargetCatalogResponse = z.infer<
   typeof FlaRenderableTargetCatalogResponseSchema
 >;
@@ -417,18 +414,14 @@ export const FlaStaticSnapshotCancelResponseSchema = z
   .strict();
 
 // ---- Type exports ----
-export type FlaRenderTargetKind = z.infer<typeof FlaRenderTargetKindSchema>;
 export type FlaRenderTarget = z.infer<typeof FlaRenderTargetSchema>;
 export type FlaRenderableTargetCatalogEntry = z.infer<typeof FlaRenderableTargetCatalogEntrySchema>;
 export type FlaRenderableTargetCatalogRole = z.infer<typeof FlaRenderableTargetCatalogRoleSchema>;
-export type FlaRenderableTargetCatalog = z.infer<typeof FlaRenderableTargetCatalogSchema>;
 export type FlaStaticSnapshotPreviewRequest = z.infer<typeof FlaStaticSnapshotPreviewRequestSchema>;
 export type FlaStaticSnapshotPreviewSuccess = z.infer<typeof FlaStaticSnapshotPreviewSuccessSchema>;
 export type FlaStaticSnapshotPreviewErrorCode = z.infer<typeof FlaStaticSnapshotPreviewErrorCodeSchema>;
-export type FlaStaticSnapshotPreviewError = z.infer<typeof FlaStaticSnapshotPreviewErrorSchema>;
 export type FlaStaticSnapshotPreviewResponse = z.infer<typeof FlaStaticSnapshotPreviewResponseSchema>;
 export type FlaStaticSnapshotCommitRequest = z.infer<typeof FlaStaticSnapshotCommitRequestSchema>;
-export type FlaStaticSnapshotCommitResult = z.infer<typeof FlaStaticSnapshotCommitResultSchema>;
 export type FlaStaticSnapshotCommitErrorCode = z.infer<typeof FlaStaticSnapshotCommitErrorCodeSchema>;
 export type FlaStaticSnapshotCommitError = z.infer<typeof FlaStaticSnapshotCommitErrorSchema>;
 export type FlaStaticSnapshotCommitResponse = z.infer<typeof FlaStaticSnapshotCommitResponseSchema>;

@@ -71,7 +71,4 @@ export const ExportAudioMixPlanSchema = z
   });
 
 export type ExportAudioClipInput = z.infer<typeof ExportAudioClipInputSchema>;
-export type ExportAudioMixPlanClip = z.infer<
-  typeof ExportAudioMixPlanClipSchema
->;
 export type ExportAudioMixPlan = z.infer<typeof ExportAudioMixPlanSchema>;

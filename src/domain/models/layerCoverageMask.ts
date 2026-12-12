@@ -26,7 +26,3 @@ export const LayerCoverageMaskTargetsSchema = z
     (targetIds) => new Set(targetIds).size === targetIds.length,
     '遮罩目标图层不能重复。',
   );
-
-export type LayerCoverageMaskTargets = z.infer<
-  typeof LayerCoverageMaskTargetsSchema
->;

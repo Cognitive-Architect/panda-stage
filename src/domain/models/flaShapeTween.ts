@@ -183,7 +183,6 @@ const FlaShapeTweenTrackV1Schema = z
 export type FlaShapeTweenTrack = z.infer<typeof FlaShapeTweenTrackV1Schema>;
 
 export const FlaShapeTweenTrackSchema = FlaShapeTweenTrackV1Schema;
-export const FlaShapeTweenTargetSchema = FlaShapeTweenTargetV1Schema;
 
 /**
  * True when the region currently authored for a tween's source frame still

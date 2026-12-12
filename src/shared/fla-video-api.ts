@@ -73,5 +73,4 @@ export const FlaVideoImportResponseSchema = z.discriminatedUnion('ok', [
 
 export type FlaVideoImportErrorCode = z.infer<typeof FlaVideoImportErrorCodeSchema>;
 export type FlaVideoImportRequest = z.infer<typeof FlaVideoImportRequestSchema>;
-export type FlaVideoImportError = z.infer<typeof FlaVideoImportErrorSchema>;
 export type FlaVideoImportResponse = z.infer<typeof FlaVideoImportResponseSchema>;

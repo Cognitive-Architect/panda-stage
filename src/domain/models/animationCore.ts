@@ -218,7 +218,6 @@ export type AnimationBezier = z.infer<typeof AnimationBezierSchema>;
 export type AnimationCurve = z.infer<typeof AnimationCurveSchema>;
 export type AnimationKey = z.infer<typeof AnimationKeySchema>;
 export type AnimationTrack = z.infer<typeof AnimationTrackSchema>;
-export type CharacterPartAnimationTrack = AnimationTrack & { target: CharacterPartTargetRef };
 export type TargetLocalPivot = z.infer<typeof TargetLocalPivotSchema>;
 export type CharacterPartTargetBasis = z.infer<typeof CharacterPartTargetBasisSchema>;
 export type LayerTargetBasis = z.infer<typeof LayerTargetBasisSchema>;

@@ -501,15 +501,6 @@ export type ExportPreparationResponse =
       issues: ExportPreparationIssue[];
     }
   | { status: 'CANCELLED'; attemptId: string };
-export type ExportPreparationCancelRequest = z.infer<
-  typeof ExportPreparationCancelRequestSchema
->;
 export type ExportPreparationDiscardRequest = z.infer<
   typeof ExportPreparationDiscardRequestSchema
->;
-export type ExportPreparationSnapshotStatusRequest = z.infer<
-  typeof ExportPreparationSnapshotStatusRequestSchema
->;
-export type ExportPreparationSnapshotStatusResponse = z.infer<
-  typeof ExportPreparationSnapshotStatusResponseSchema
 >;

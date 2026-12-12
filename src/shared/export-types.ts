@@ -284,9 +284,6 @@ export type ExportLoadFormalRequest = Omit<
   z.infer<typeof ExportLoadFormalRequestSchema>,
   'project'
 > & { project: Project };
-export type ExportLoadFormalMedia = z.infer<
-  typeof ExportLoadFormalMediaSchema
->;
 export type ExportFormalLoaded = z.infer<typeof ExportFormalLoadedSchema>;
 export type ExportProbeLoaded = z.infer<typeof ExportProbeLoadedSchema>;
 export type ExportRenderFrameRequest = z.infer<
@@ -303,14 +300,7 @@ export type FullProbeExportRequest = z.infer<
   typeof FullProbeExportRequestSchema
 >;
 export type ExportStartResponse = z.infer<typeof ExportStartResponseSchema>;
-export type ExportCancelRequest = z.infer<typeof ExportCancelRequestSchema>;
 export type ExportCancelResponse = z.infer<typeof ExportCancelResponseSchema>;
-export type ExportRevealOutputRequest = z.infer<
-  typeof ExportRevealOutputRequestSchema
->;
-export type ExportRevealOutputResponse = z.infer<
-  typeof ExportRevealOutputResponseSchema
->;
 export type ExportJobUpdate = z.infer<typeof ExportJobUpdateSchema>;
 
 export interface FrameScheduleEntry {

@@ -83,14 +83,6 @@ export interface FlaStaticSnapshotCommitFaultInjector {
   beforeProjectSave?(project: Project): void | Promise<void>;
 }
 
-export interface FlaStaticSnapshotCommitOperation {
-  project: Project;
-  baseRevision: number;
-  savedRevision: number;
-  projectChanged: boolean;
-  result: import('../../shared/fla-static-snapshot-api').FlaStaticSnapshotCommitResult;
-}
-
 interface CommitErrorDetails extends ErrorOptions {
   currentProject?: Project;
   currentRevision?: number;

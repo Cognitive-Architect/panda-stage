@@ -26,30 +26,6 @@ export interface GraphicExposureSpan {
 }
 
 /**
- * Compute visible cell column range for culling large exposure timelines.
- * Adapted from Flare `timeline_cells.rs` (1796982, BSD-3-Clause).
- */
-export function computeVisibleExposureRange(
-  totalFrames: number,
-  scrollLeftPx: number,
-  viewportWidthPx: number,
-  cellWidthPx: number,
-  overscan = 4,
-): { readonly start: number; readonly end: number } {
-  if (totalFrames <= 0 || cellWidthPx <= 0) return { start: 0, end: 0 };
-  if (!Number.isFinite(viewportWidthPx) || viewportWidthPx <= 0) {
-    return { start: 0, end: totalFrames };
-  }
-  const safeScroll = Math.max(0, scrollLeftPx);
-  const start = Math.max(0, Math.floor(safeScroll / cellWidthPx) - overscan);
-  const end = Math.min(
-    totalFrames,
-    Math.ceil((safeScroll + viewportWidthPx) / cellWidthPx) + overscan,
-  );
-  return { start, end: Math.max(start, end) };
-}
-
-/**
  * Project formal `NativeGraphicExposureFrameInfo[]` into contiguous exposure spans
  * and per-cell rendering metadata (authored keyframe dot, blank hollow circle,
  * held exposure bar, and span end cap).
