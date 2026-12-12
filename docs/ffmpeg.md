@@ -27,3 +27,5 @@ pnpm dev
 ## 来源与许可证
 
 仓库不直接提交 FFmpeg 二进制。安装包使用未修改的独立程序；包版本、上游源码、许可证和发布验证来源记录在 [安装包媒体工具声明](../resources/licenses/FFMPEG-NOTICE.txt) 与 [锁文件](../pnpm-lock.yaml)。换用其他构建前需核对编码能力、发行许可及再分发义务。
+
+Windows 发行验证使用现有 `pnpm verify:gate-a`，核对打包应用、实际画面和媒体、取消清理及文件保护；生成记录位于 `dist/verification/gate-a/`。历史回执仅供追溯，不代替当前发行验证或 [#814 的实机验收边界](https://github.com/Cognitive-Architect/panda-stage/issues/814)。
