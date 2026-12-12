@@ -1,5 +1,7 @@
+import { QuickSceneResourcePicker } from './QuickSceneResourcePicker';
+import { applyQuickSceneBatch } from './quickScenePlacement';
 import { QuickSceneDraftList } from './QuickSceneDraftList';
-import { joinQuickSceneDrafts, readQuickSceneDrafts, rebaseQuickSceneDirectives, type QuickSceneDraft } from './quickSceneDraft';
+import { changeQuickSceneField, joinQuickSceneDrafts, readQuickSceneDrafts, rebaseQuickSceneDirectives, type QuickSceneDraft } from './quickSceneDraft';
 import { GenesisScriptUpdatePanel } from './GenesisScriptUpdatePanel';
 import { useContext, useEffect, useMemo, useRef, useState } from 'react';
 import '../../styles/features/shots/wf03-auto-scene.css';
@@ -65,6 +67,9 @@ function retainQuickSceneChoices(before: string, after: string, choice: SceneBlo
     background: previous?.backgroundName === next?.backgroundName ? choice.background : undefined,
     cast: remap(previous?.cast ?? [], next?.cast ?? [], choice.cast),
     props: remap(previous?.props ?? [], next?.props ?? [], choice.props),
+    castPositions: remap(previous?.cast ?? [], next?.cast ?? [], choice.castPositions),
+    propPositions: remap(previous?.props ?? [], next?.props ?? [], choice.propPositions),
+    stance: previous?.stance.raw === next?.stance.raw ? choice.stance : undefined,
   };
 }
 
@@ -578,6 +583,21 @@ export function AutoScenePanel({
       previewShotName: effectivePreviewBlock.scene.shotName,
       shotIndex: Math.max(0, shotIndex),
       shotCount: applicableBlocks.length,
+      placeLayer: quick ? (layerId, x, y) => {
+        if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+        const block = effectivePreviewBlock.scene;
+        const cast = block.cast.find(item => item.layerId === layerId);
+        const prop = block.props.find(item => item.layerId === layerId);
+        if (!cast && !prop) return;
+        setSceneOverrides(current => {
+          const choice = current[block.blockIndex];
+          return { ...current, [block.blockIndex]: {
+            ...choice,
+            ...(cast ? { castPositions: { ...choice?.castPositions, [cast.index]: { x, y } } }
+              : { propPositions: { ...choice?.propPositions, [prop!.index]: { x, y } } }),
+          } };
+        });
+      } : undefined,
     });
   }, [
     activePlan,
@@ -680,6 +700,15 @@ export function AutoScenePanel({
     shotStore.select(result.firstShotId);
     finishQuickBatch(result.blocks);
     onBack();
+  };
+
+  const appendSceneItem = (index: number, field: '出场' | '道具', name: string) => {
+    const row = drafts[index - 1];
+    const value = name.trim();
+    if (!row || !value) return;
+    const previous = row.text.match(new RegExp(`^\\s*${field}\\s*[:：]([^\\r\\n]*)`, 'mu'))?.[1]?.trim();
+    const joined = previous && !/^(无|空|没有|none|empty|-)$/iu.test(previous) ? `${previous}、${value}` : value;
+    changeDrafts(drafts.map(item => item.id === row.id ? { ...item, text: changeQuickSceneField(row.text, field, joined) } : item));
   };
 
   const handleRefreshStale = (): void => {
@@ -828,7 +857,7 @@ export function AutoScenePanel({
       )}
       {activePlan && activePlan.blocks.length > 0 ? (
         <div className="auto-scene-blocks" data-testid="auto-scene-blocks">
-          {activePlan.blocks.map((blockSummary) => {
+          {activePlan.blocks.filter(entry => !quick || textMode || drafts[entry.scene.blockIndex - 1]?.id === selectedDraftId).map((blockSummary) => {
             const block = blockSummary.scene;
             const isPreviewing =
               effectivePreviewBlock?.scene.blockIndex === block.blockIndex;
@@ -837,6 +866,27 @@ export function AutoScenePanel({
               block.background.status === 'missing' ||
               block.background.status === 'unusable';
 
+            const selectedShot = activePlan.candidateProject?.shots.find(shot => shot.id === block.createdShotId);
+            const thumbId = (kind: string, id: string) => kind === 'image' ? id : project?.animations.find(animation => animation.id === id)?.frames[0]?.assetId ?? undefined;
+            const bind = (slot: 'background' | 'cast' | 'props', index = 0) =>
+              setSceneOverrides(current => applyQuickSceneBatch(drafts, current, block.blockIndex, slot, index));
+            const placement = (slot: 'castPositions' | 'propPositions', index: number, layerId: string | null) => {
+              const layer = selectedShot?.layers.find(item => item.id === layerId);
+              if (!quick || !layer) return null;
+              const point = sceneOverrides[block.blockIndex]?.[slot]?.[index] ?? { x: layer.x, y: layer.y };
+              return <div className="quick-scene-fields">
+                {(['x', 'y'] as const).map(axis => <label key={axis}>{axis.toUpperCase()}
+                  <input aria-label={`${layer.name} ${axis.toUpperCase()}`} type="number" step="any" disabled={workspaceSuspended || submitting}
+                    key={point[axis]} defaultValue={point[axis]} onBlur={event => {
+                      const value = event.currentTarget.valueAsNumber;
+                      if (!Number.isFinite(value)) { event.currentTarget.value = String(point[axis]); return; }
+                      if (value !== point[axis]) updateBlockOverride(block.blockIndex, current => ({
+                        ...current, [slot]: { ...current?.[slot], [index]: { ...point, [axis]: value } },
+                      }));
+                    }} /></label>)}
+              </div>;
+            };
+            const resourceProps = project && snapshot ? { project, projectRoot: snapshot.projectRoot, disabled: workspaceSuspended || submitting } : null;
             return (
               <div
                 className={`auto-scene-block${isPreviewing ? ' is-previewing' : ''}${block.applicable ? '' : ' is-unavailable'}`}
@@ -882,7 +932,17 @@ export function AutoScenePanel({
 
                 <div className="auto-scene-row">
                   <span className="auto-scene-row-label">背景</span>
-                  {bgNeedsPick ? (
+                  {quick && resourceProps ? <QuickSceneResourcePicker {...resourceProps} label="背景"
+                    selected={sceneOverrides[block.blockIndex]?.background === undefined ? 'auto' : encodeBackgroundRef(block.background.selectedRef)}
+                    options={[{ value: 'auto', label: `自动（${block.background.selectedName ?? '空背景'}）` },
+                      { value: 'empty', label: '空背景' }, ...usableBackgrounds.map(item => ({
+                        value: encodeBackgroundRef(item.ref), label: item.name, assetId: thumbId(item.kind, item.id),
+                      }))]}
+                    onChoose={value => updateBlockOverride(block.blockIndex, current => ({
+                      ...current, background: value === 'auto' ? undefined : decodeBackgroundRef(value),
+                    }))}
+                    onBatch={block.draft.backgroundName ? () => bind('background') : undefined} />
+                  : bgNeedsPick ? (
                     <select
                       aria-label={`镜头 ${block.blockIndex} 背景选择`}
                       data-testid={`auto-scene-bg-select-${block.blockIndex}`}
@@ -917,6 +977,24 @@ export function AutoScenePanel({
                   )}
                 </div>
 
+                {quick && <div className="quick-scene-fields">
+                  <label>站位 <select value={sceneOverrides[block.blockIndex]?.stance ?? ''} disabled={workspaceSuspended || submitting}
+                    onChange={event => {
+                      const stance = event.currentTarget.value || undefined;
+                      updateBlockOverride(block.blockIndex, current => ({ ...current, stance, castPositions: undefined, propPositions: undefined }));
+                    }}>
+                    <option value="">保留草稿站位</option>
+                    {['双人对话', '居中', '左', '右', '均分'].map(stance => <option key={stance}>{stance}</option>)}
+                  </select></label>
+                  {(['出场', '道具'] as const).map(field => <form key={field} onSubmit={event => {
+                    event.preventDefault();
+                    const data = new FormData(event.currentTarget);
+                    appendSceneItem(block.blockIndex, field, String(data.get('name') ?? ''));
+                    event.currentTarget.reset();
+                  }}><input required name="name" disabled={workspaceSuspended || submitting} aria-label={`添加${field}名称`} />
+                    <button type="submit" className="auto-scene-secondary-btn" disabled={workspaceSuspended || submitting}>添加{field}</button>
+                  </form>)}
+                </div>}
                 {block.cast.length > 0 ? (
                   <div className="auto-scene-row-group">
                     <span className="auto-scene-row-label">出场</span>
@@ -929,7 +1007,29 @@ export function AutoScenePanel({
                         return (
                           <div className="auto-scene-item" key={castItem.index}>
                             <span>{castItem.match.queryName}</span>
-                            {needsPick ? (
+                            {quick && resourceProps ? <QuickSceneResourcePicker {...resourceProps} label={`角色 ${castItem.match.queryName}`}
+                              selected={(() => {
+                                const choice = sceneOverrides[block.blockIndex]?.cast?.[castItem.index];
+                                return choice === undefined || choice === 'skip' ? choice ?? 'auto' : JSON.stringify([choice.characterId, choice.expressionId ?? null]);
+                              })()}
+                              options={[{ value: 'auto', label: `自动（${castItem.match.selectedName ?? '待匹配'}）` }, { value: 'skip', label: '跳过角色' },
+                                ...usableCharacters.flatMap(candidate => {
+                                  const character = project?.characters.find(item => item.id === candidate.characterId);
+                                  return [{ value: JSON.stringify([candidate.characterId, null]), label: candidate.name,
+                                    assetId: character?.expressions[0]?.assetId ?? undefined },
+                                    ...(character?.expressions ?? []).map(expression => ({
+                                      value: JSON.stringify([candidate.characterId, expression.id]), label: `${candidate.name} · ${expression.name}`,
+                                      assetId: expression.assetId ?? undefined,
+                                    }))];
+                                })]}
+                              onChoose={value => {
+                                const selection: [string, string | null] | null = value === 'auto' || value === 'skip' ? null : JSON.parse(value);
+                                updateBlockOverride(block.blockIndex, current => ({
+                                  ...current, cast: withChoice(current?.cast, castItem.index,
+                                    selection ? { characterId: selection[0], ...(selection[1] ? { expressionId: selection[1] } : {}) } : value === 'auto' ? undefined : 'skip'),
+                                }));
+                              }} onBatch={() => bind('cast', castItem.index)} />
+                            : needsPick ? (
                               <select
                                 aria-label={`镜头 ${block.blockIndex} 角色 ${castItem.match.queryName} 选择`}
                                 data-testid={`auto-scene-cast-select-${block.blockIndex}-${castItem.index}`}
@@ -973,6 +1073,7 @@ export function AutoScenePanel({
                                   : castItem.match.selectedName}
                               </span>
                             )}
+                            {placement('castPositions', castItem.index, castItem.layerId)}
                           </div>
                         );
                       })}
@@ -992,7 +1093,14 @@ export function AutoScenePanel({
                         return (
                           <div className="auto-scene-item" key={propItem.index}>
                             <span>{propItem.match.queryName}</span>
-                            {needsPick ? (
+                            {quick && resourceProps ? <QuickSceneResourcePicker {...resourceProps} label={`道具 ${propItem.match.queryName}`}
+                              selected={sceneOverrides[block.blockIndex]?.props?.[propItem.index] === undefined ? 'auto' : encodePropRef(propItem.match.selectedRef)}
+                              options={[{ value: 'auto', label: `自动（${propItem.match.selectedName ?? '待匹配'}）` }, { value: 'skip', label: '跳过道具' },
+                                ...usableProps.map(item => ({ value: encodePropRef(item.ref), label: item.name, assetId: thumbId(item.kind, item.id) }))]}
+                              onChoose={value => updateBlockOverride(block.blockIndex, current => ({
+                                ...current, props: withChoice(current?.props, propItem.index, value === 'auto' ? undefined : decodePropRef(value)),
+                              }))} onBatch={() => bind('props', propItem.index)} />
+                            : needsPick ? (
                               <select
                                 aria-label={`镜头 ${block.blockIndex} 道具 ${propItem.match.queryName} 选择`}
                                 data-testid={`auto-scene-prop-select-${block.blockIndex}-${propItem.index}`}
@@ -1030,6 +1138,7 @@ export function AutoScenePanel({
                                   : propItem.match.selectedName}
                               </span>
                             )}
+                            {placement('propPositions', propItem.index, propItem.layerId)}
                           </div>
                         );
                       })}

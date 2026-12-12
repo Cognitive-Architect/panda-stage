@@ -28,6 +28,7 @@ const SceneProp = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('image'), assetId: Id }).strict(),
   z.object({ kind: z.literal('animation'), animationId: Id }).strict(),
 ]);
+const ScenePoint = z.object({ x: z.number().finite(), y: z.number().finite() }).strict();
 export const GenesisSceneOverridesSchema = z.record(RowIndex, z.object({
   included: z.boolean().optional(),
   shotName: Name.optional(),
@@ -35,6 +36,9 @@ export const GenesisSceneOverridesSchema = z.record(RowIndex, z.object({
   background: z.union([z.literal('skip'), SceneBackground]).optional(),
   cast: z.record(RowIndex, z.union([z.literal('skip'), z.object({ characterId: Id, expressionId: Id.optional() }).strict()])).optional(),
   props: z.record(RowIndex, z.union([z.literal('skip'), SceneProp])).optional(),
+  castPositions: z.record(RowIndex, ScenePoint).optional(),
+  propPositions: z.record(RowIndex, ScenePoint).optional(),
+  stance: z.string().max(1000).optional(),
 }).strict());
 const AudioOverride = z.object({
   audioAssetId: Id.nullable().optional(),

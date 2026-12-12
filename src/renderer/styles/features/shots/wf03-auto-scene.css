@@ -219,3 +219,7 @@
 .quick-scene-draft-list button svg, .quick-scene-drafts > button svg { vertical-align: middle; }
 .quick-scene-fields { flex-wrap: wrap; }
 .quick-scene-fields input { min-width: 0; max-width: 11ch; }
+.quick-scene-resource-picker { min-width: 0; }
+.quick-scene-resource-options { max-height: 200px; overflow: auto; list-style: none; padding: 0; margin: 4px 0; }
+.quick-scene-resource-options button { display: flex; gap: 6px; align-items: center; }
+.quick-scene-resource-options img { object-fit: contain; }

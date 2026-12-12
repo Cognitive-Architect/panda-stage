@@ -14,6 +14,7 @@ import { LayerService } from '../services/LayerService';
 import { ShotService } from '../services/ShotService';
 import {
   parseStructuredSceneBlocks,
+  parseSceneStance,
   type ParseStructuredSceneOptions,
   type SceneDraftBlock,
   type SceneManualPoint,
@@ -43,6 +44,10 @@ export interface SceneBlockOverrides {
     >
   >;
   readonly props?: Readonly<Record<number, ScenePropRef | 'skip'>>;
+  readonly castPositions?: Readonly<Record<number, SceneManualPoint>>;
+  readonly propPositions?: Readonly<Record<number, SceneManualPoint>>;
+  /** Explicit GUI preset choice; when present it replaces textual coordinates. */
+  readonly stance?: string;
 }
 
 /** Overrides are indexed against the scene input of this planning request. */
@@ -438,8 +443,13 @@ export function planAutoScenes(
   let skippedCount = 0;
   let blockedCount = 0;
 
-  for (const draft of draftBlocks) {
-    const blockOverride = overrides[draft.index];
+  for (const sourceDraft of draftBlocks) {
+    const blockOverride = overrides[sourceDraft.index];
+    const draft = blockOverride?.stance === undefined ? sourceDraft : {
+      ...sourceDraft, stance: parseSceneStance(blockOverride.stance),
+      cast: sourceDraft.cast.map(entry => ({ ...entry, explicitPosition: undefined })),
+      props: sourceDraft.props.map(entry => ({ ...entry, explicitPosition: undefined })),
+    };
     const included = blockOverride?.included ?? true;
     const shotName = (blockOverride?.shotName ?? draft.shotName).trim();
     const durationMs = blockOverride?.durationMs ?? draft.durationMs;
@@ -471,7 +481,7 @@ export function planAutoScenes(
         blockOverride?.cast?.[entry.index],
       );
       const explicitPosition =
-        entry.explicitPosition ?? draft.stance.explicitPositions?.[idx];
+        blockOverride?.castPositions?.[entry.index] ?? entry.explicitPosition ?? draft.stance.explicitPositions?.[idx];
       if (match.message && match.status !== 'skipped') {
         issues.push({
           severity: 'warning',
@@ -506,11 +516,8 @@ export function planAutoScenes(
           message: match.message,
         });
       }
-      return {
-        index: entry.index,
-        match,
-        ...(entry.explicitPosition ? { explicitPosition: entry.explicitPosition } : {}),
-      };
+      const explicitPosition = blockOverride?.propPositions?.[entry.index] ?? entry.explicitPosition;
+      return { index: entry.index, match, ...(explicitPosition ? { explicitPosition } : {}) };
     });
 
     if (!included) {
@@ -943,6 +950,8 @@ export function applyAutoScenePlan(
       background: block.background.selectedRef,
       cast: castOverrides,
       props: propOverrides,
+      castPositions: Object.fromEntries(block.cast.flatMap(item => item.explicitPosition ? [[item.index, item.explicitPosition]] : [])),
+      propPositions: Object.fromEntries(block.props.flatMap(item => item.explicitPosition ? [[item.index, item.explicitPosition]] : [])),
     };
   }
 
