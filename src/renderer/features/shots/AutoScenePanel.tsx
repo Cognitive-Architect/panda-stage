@@ -68,16 +68,18 @@ function retainQuickSceneChoices(before: string, after: string, choice: SceneBlo
         ? overrides?.[matches[0]!.index] : undefined;
       return selected === undefined ? [] : [[item.index, selected]];
     }));
-  const sameTemplateSlots = (old: readonly { name: string }[], current: readonly { name: string }[] | undefined) =>
-    previous?.templateName === next?.templateName && old.every((item, index) => item.name === current?.[index]?.name);
+  const sameSlots = <T,>(old: readonly T[], current: readonly T[] | undefined) =>
+    previous?.templateName === next?.templateName &&
+    (previous?.templateName ? old.every((item, index) => JSON.stringify(item) === JSON.stringify(current?.[index])) :
+      JSON.stringify(old) === JSON.stringify(current));
   return {
     included: choice.included,
     templateId: previous?.templateName === next?.templateName ? choice.templateId : undefined,
     background: previous?.backgroundName === next?.backgroundName ? choice.background : undefined,
-    cast: previous?.templateName && sameTemplateSlots(previous.cast, next?.cast) ? choice.cast : remap(previous?.cast ?? [], next?.cast ?? [], choice.cast),
-    props: previous?.templateName && sameTemplateSlots(previous.props, next?.props) ? choice.props : remap(previous?.props ?? [], next?.props ?? [], choice.props),
-    castPositions: previous?.templateName && sameTemplateSlots(previous.cast, next?.cast) ? choice.castPositions : remap(previous?.cast ?? [], next?.cast ?? [], choice.castPositions),
-    propPositions: previous?.templateName && sameTemplateSlots(previous.props, next?.props) ? choice.propPositions : remap(previous?.props ?? [], next?.props ?? [], choice.propPositions),
+    cast: sameSlots(previous?.cast ?? [], next?.cast) ? choice.cast : remap(previous?.cast ?? [], next?.cast ?? [], choice.cast),
+    props: sameSlots(previous?.props ?? [], next?.props) ? choice.props : remap(previous?.props ?? [], next?.props ?? [], choice.props),
+    castPositions: sameSlots(previous?.cast ?? [], next?.cast) ? choice.castPositions : remap(previous?.cast ?? [], next?.cast ?? [], choice.castPositions),
+    propPositions: sameSlots(previous?.props ?? [], next?.props) ? choice.propPositions : remap(previous?.props ?? [], next?.props ?? [], choice.propPositions),
     stance: previous?.stance.raw === next?.stance.raw ? choice.stance : undefined,
   };
 }
@@ -433,10 +435,11 @@ export function AutoScenePanel({
     ? '播放中暂不能生成，暂停后会恢复预览。'
     : '资源面板未显示，展开后会自动恢复预览。';
 
-  const changeDrafts = (next: readonly QuickSceneDraft[], text = joinQuickSceneDrafts(next)) => {
+  const changeDrafts = (next: readonly QuickSceneDraft[], text = joinQuickSceneDrafts(next),
+    clone?: { readonly sourceId: string; readonly draftId: string }) => {
     const previous = new Map(drafts.map((row, index) => [row.id, index + 1]));
     setSceneOverrides(current => Object.fromEntries(next.flatMap((row, index) => {
-      const oldIndex = previous.get(row.id);
+      const oldIndex = previous.get(clone && clone.draftId === row.id ? clone.sourceId : row.id);
       const choice = oldIndex === undefined ? undefined : current[oldIndex];
       if (!choice) return [];
       const old = drafts[oldIndex! - 1]!;
@@ -837,7 +840,7 @@ export function AutoScenePanel({
         disabled={!snapshot || submitting || workspaceSuspended} formalNames={project?.shots.map(shot => shot.name) ?? []}
         included={index => sceneOverrides[index]?.included !== false} createId={createQuickId}
         onInclude={(index, included) => updateBlockOverride(index, current => ({ ...current, included }))}
-        onChange={changeDrafts} onSelect={setActiveDraftId} />}
+        onChange={(rows, clone) => changeDrafts(rows, undefined, clone)} onSelect={setActiveDraftId} />}
       <div className="auto-scene-toolbar">
         <div className="auto-scene-toolbar-actions">
           {genesis && Boolean(project?.genesisScriptSources?.length) && <button className="auto-scene-secondary-btn" type="button"

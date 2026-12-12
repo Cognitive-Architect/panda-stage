@@ -35,6 +35,18 @@ it('previews without writing and commits the included subset once while retainin
     await act(async () => buttonText('新增草稿镜头')!.click());
     await click('input[aria-label="纳入 新镜头 2"]');
     await act(async () => buttonText('新镜头')!.click());
+    await click('button[aria-label^="背景："]');
+    await act(async () => buttonText('背景')!.click());
+    await click('button[aria-label="复制草稿"]');
+    await act(async () => buttonText('预览当前草稿')!.click());
+    const copied = scenePreviewStore.getSnapshot();
+    expect(copied?.previewShotName).toBe('新镜头 副本');
+    const copyShot = copied?.previewProject.shots.find(shot => shot.id === copied.previewShotId);
+    expect(copyShot?.backgroundLayerId).not.toBeNull();
+    expect(copyShot?.layers.find(layer => layer.id === copyShot.backgroundLayerId)?.source).toMatchObject({ kind: 'asset' });
+    await act(async () => buttonText('结束预览')!.click());
+    await click('button[aria-label="删除草稿"]');
+    await act(async () => buttonText('新镜头')!.click());
     await act(async () => buttonText('预览当前草稿')!.click());
     expect(scenePreviewStore.getSnapshot()?.previewShotName).toBe('新镜头');
     expect(editorProjectStore.getSnapshot()?.revision).toBe(0);

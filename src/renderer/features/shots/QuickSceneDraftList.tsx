@@ -11,7 +11,7 @@ interface Props {
   readonly included: (index: number) => boolean;
   readonly onInclude: (index: number, value: boolean) => void;
   readonly onSelect: (id: string) => void;
-  readonly onChange: (rows: readonly QuickSceneDraft[]) => void;
+  readonly onChange: (rows: readonly QuickSceneDraft[], clone?: { readonly sourceId: string; readonly draftId: string }) => void;
   readonly createId: () => string;
 }
 
@@ -24,7 +24,8 @@ export function QuickSceneDraftList({ rows, selectedId, disabled, formalNames, i
   const draft = drafts[selectedIndex];
   const insert = (text: string, index: number, sourceId?: string) => {
     const row = { id: createId(), text };
-    onChange(rebaseQuickSceneDirectives(rows, [...rows.slice(0, index), row, ...rows.slice(index)], sourceId ? { sourceId, draftId: row.id } : undefined));
+    const clone = sourceId ? { sourceId, draftId: row.id } : undefined;
+    onChange(rebaseQuickSceneDirectives(rows, [...rows.slice(0, index), row, ...rows.slice(index)], clone), clone);
     onSelect(row.id);
   };
 
