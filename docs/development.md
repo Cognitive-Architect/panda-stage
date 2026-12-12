@@ -221,3 +221,16 @@ inspection. The verifier records per-asset elapsed time and Main-process RSS.
 Thumbnail decode memory belongs primarily to the FFmpeg child process; the
 40,000,000-pixel header preflight prevents oversized inputs from starting that
 decode.
+
+## FLA parser compatibility
+
+Before changing the parser pin or runtime, run the real-sample compatibility verifier with the original, authorized 158-bitmap FLA fixture (156 placements, 2 library-only images). The fixture is external to Git. Its identity is pinned by SHA-256 in the [corpus manifest](research/fla-corpus-manifest.json) as `fla-84682edcd49b8fcc`. On Windows PowerShell:
+
+```powershell
+$env:PANDA_STAGE_FLA_ACCEPTANCE_SOURCE = 'D:\path\to\the-158-bitmap-sample.fla'
+pnpm verify:fla-compatibility
+```
+
+The verifier uses real Electron and the built parser/import APIs. It cancels an isolated inspection without writing, verifies all decoded bitmap identities, checks JPEG-origin and transparent data, imports all 158 in one saved revision, then ends the session and reopens the Project to check assets and thumbnails. The FLA is read-only. Each run writes its receipt and disposable Project under a fresh directory in ignored `dist/verification/fla-compatibility`; set `PANDA_STAGE_FLA_ACCEPTANCE_ROOT` to an authorized external directory if needed.
+
+Run the current `pnpm verify:issue396-stage-d` and `pnpm verify:r06-fla` checks for the unified workbench and Creator flows. The old raster review scripts are historical; do not restore obsolete controls. For transaction failure injection and journal recovery use `tests/unit/fla-asset-commit.test.ts` and `tests/unit/fla-import-recovery.test.ts`. If the external sample or Windows is unavailable, record that evidence as pending. Only for a generated test fixture, append `--synthetic-smoke` to the command; that receipt is marked separately and does not satisfy original-sample or Owner UAT verification.

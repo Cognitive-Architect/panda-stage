@@ -315,8 +315,8 @@ upstream commit and exact runtime dependency versions, never a floating URL,
 range, automatic update, or unreviewed lockfile refresh. Review the complete
 parser-core diff against the previous pin and record the reasons and exact
 diff for local modifications. Run the real-sample compatibility verifier
-(`pnpm verify:issue260-slice4`), including all 158 bitmap identities and
-representative PNG, JPEG and alpha evidence. Refresh the parser-only
+(`pnpm verify:fla-compatibility`; see the [sample and verification instructions](development.md#fla-parser-compatibility)), including all 158 bitmap identities and
+representative PNG, JPEG-origin and alpha evidence. Refresh the parser-only
 dependency inventory and vulnerability audit, and update the
 [packaged notice](../resources/licenses/FLA-PARSER-NOTICE.txt) when package
 identity, provenance or licensing changes. Do not adopt the upstream viewer,

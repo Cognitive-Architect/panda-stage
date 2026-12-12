@@ -38,9 +38,11 @@ describe('Issue #260 Slice 4 adoption boundary', () => {
     ]);
     expect(packageJson.dependencies.jszip).toBe('3.10.1');
     expect(packageJson.dependencies.pako).toBe('1.0.11');
-    expect(packageJson.scripts['verify:issue260-slice4']).toBe(
-      'pnpm build && electron scripts/verify-issue260-slice4.cjs',
+    expect(packageJson.scripts['verify:fla-compatibility']).toBe(
+      'pnpm build && electron scripts/verify-fla-compatibility.cjs',
     );
+    expect(policy).toContain('pnpm verify:fla-compatibility');
+    expect(policy).not.toContain('pnpm verify:issue260-slice4');
     expect(electronBuilder).toContain('from: resources/licenses');
     expect(electronBuilder).toContain('to: licenses');
   });
