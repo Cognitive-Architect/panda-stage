@@ -1,10 +1,10 @@
+const { openProjectCenter } = require('./lib/verification-menus.cjs');
 const { PROJECT_SCHEMA_VERSION } = require('../dist-electron/domain/constants.js');
 const { app, ipcMain } = require('electron');
 const { execFileSync } = require('node:child_process');
 const { deflateSync } = require('node:zlib');
 const { mkdirSync, writeFileSync } = require('node:fs');
 const path = require('node:path');
-const { createMainWindow } = require('../dist-electron/main/windows/main-window.js');
 const { IPC_CHANNELS } = require('../dist-electron/shared/ipc/channels.js');
 const {
   detectSchemaVersion,
@@ -15,7 +15,7 @@ const exampleProject = require('../demo-project/project-v1.example.json');
 // Bounded S06 proof: exercise the production ShotThumbnail component through
 // the real Electron renderer and read pixels back from its actual DOM <img>.
 // All fixture inputs and screenshots remain outside the repository.
-const acceptanceRoot = 'D:\\PandaStage-Acceptance\\issue608-shot-thumbnail';
+const acceptanceRoot = process.env.PANDA_R06_ACCEPTANCE_ROOT ?? 'D:\\PandaStage-Acceptance\\issue608-shot-thumbnail';
 const runId = new Date().toISOString().replace(/[:.]/gu, '-');
 const runRoot = path.join(acceptanceRoot, `run-${runId}`);
 const evidenceRoot = path.join(runRoot, 'evidence');
@@ -58,6 +58,7 @@ const canvasReadEvidence = [];
 let activeProject = null;
 let bridgeProject = null;
 let lastOpenedRoot = null;
+let chooserRoot = null;
 let missingThumbnailAssetId = null;
 let windowRef = null;
 
@@ -306,6 +307,7 @@ function documentFor(root, project) {
 }
 
 function register(channel, handler) {
+  ipcMain.removeHandler(channel);
   ipcMain.handle(channel, handler);
   channels.push(channel);
 }
@@ -327,7 +329,8 @@ function registerAcceptanceHandlers() {
   const assetBytes = new Map();
   register(IPC_CHANNELS.PROJECT_CHOOSE_DIRECTORY, () => ({
     ok: true,
-    status: 'cancelled',
+    status: 'selected',
+    projectRoot: chooserRoot,
   }));
   register(IPC_CHANNELS.PROJECT_OPEN, (_event, request) => {
     const project = projectForRoot(request.projectRoot);
@@ -461,24 +464,12 @@ function registerAcceptanceHandlers() {
 }
 
 function configureElectronPaths() {
-  for (const [name, directory] of [
-    ['userData', userDataRoot],
-    ['sessionData', path.join(userDataRoot, 'session-data')],
-    ['temp', path.join(runRoot, 'temp')],
-    ['logs', path.join(runRoot, 'logs')],
-    ['crashDumps', path.join(runRoot, 'crash-dumps')],
-  ]) {
-    mkdirSync(directory, { recursive: true });
-    try {
-      app.setPath(name, directory);
-    } catch {
-      // Some Electron path keys are immutable after readiness.
-    }
-  }
+  mkdirSync(userDataRoot, { recursive: true });
+  process.env.VITE_DEV_SERVER_URL = '';
+  app.setPath('userData', userDataRoot);
 }
 
-async function newWindow() {
-  const window = await createMainWindow({ show: true });
+async function newWindow(window) {
   window.setSize(1600, 1050);
   window.show();
   window.focus();
@@ -486,41 +477,32 @@ async function newWindow() {
   return window;
 }
 
-async function setProjectRootInput(window, root) {
-  await waitForDom(
-    window,
-    `document.querySelector('[data-testid="project-center-screen"] .recovery-open-row input')`,
-    'Project Center did not render its open-project input.',
+async function openFixtureFromProjectCenter(window, root) {
+  chooserRoot = root;
+  await waitForDom(window,
+    `document.querySelector('[data-testid="project-center-screen"] [data-testid="open-project"]:enabled')?.checkVisibility({ visibilityProperty: true })`,
+    'Project Center did not show its Open Project action.');
+  await window.webContents.executeJavaScript(
+    `document.querySelector('[data-testid="project-center-screen"] [data-testid="open-project"]').click()`,
   );
-  await window.webContents.executeJavaScript(`(() => {
-    const input = document.querySelector('[data-testid="project-center-screen"] .recovery-open-row input');
-    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
-    setter.call(input, ${JSON.stringify(root)});
-    input.dispatchEvent(new Event('input', { bubbles: true }));
-    document.querySelector('[data-testid="project-center-screen"] .recovery-open-row button').click();
-  })()`);
-  await waitForDom(
-    window,
+  await waitForDom(window,
     `document.querySelector('[data-testid="editor-layout"]')`,
-    'Synthetic project did not open in the real editor.',
-  );
+    'Synthetic project did not open in the real editor.');
 }
 
 async function ensureShotsActivity(window) {
-  await window.webContents.executeJavaScript(`(() => {
-    const dock = document.querySelector('[data-testid="resource-activity-dock"]');
-    const open = dock?.dataset.resourceDrawerOpen === 'true';
-    if (dock?.dataset.activeActivity !== 'shots' || !open) {
-      const shotsRail = document.querySelector('[data-testid="resource-activity-rail-shots"]');
-      const shotsTab = document.querySelector('[data-testid="resource-activity-tabs"] [data-activity="shots"]');
-      (shotsRail ?? shotsTab)?.click();
-    }
-  })()`);
-  await waitForDom(
-    window,
-    `document.querySelector('[data-testid="resource-activity-dock"]')?.dataset.activeActivity === 'shots' && document.querySelector('[data-testid="resource-activity-dock"]')?.dataset.resourceDrawerOpen === 'true' && document.querySelector('[data-testid="shot-manager"]')`,
-    'Shots activity did not visibly open its production Shot manager.',
+  const panel = '.workbench-panel-slot:not([hidden]) [data-workbench-panel="assets"]';
+  const tab = panel + ' [data-testid="resource-activity-tabs"] [data-activity="shots"]';
+  await waitForDom(window,
+    `document.querySelector(${JSON.stringify(tab)})?.checkVisibility({ visibilityProperty: true })`,
+    'The Dockview resource panel did not show the Shots tab.');
+  await window.webContents.executeJavaScript(
+    `document.querySelector(${JSON.stringify(tab)}).click()`,
   );
+  const shots = panel + ' [data-testid="resource-activity-dock"][data-active-activity="shots"] [data-testid="shot-manager"]';
+  await waitForDom(window,
+    `document.querySelector(${JSON.stringify(shots)})?.checkVisibility({ visibilityProperty: true })`,
+    'Shots activity did not visibly open its production Shot manager.');
 }
 
 async function openProject(window) {
@@ -528,28 +510,8 @@ async function openProject(window) {
     const editorOpen = await window.webContents.executeJavaScript(
       `Boolean(document.querySelector('[data-testid="editor-layout"]'))`,
     );
-    if (editorOpen) {
-      await window.webContents.executeJavaScript(`(() => {
-        const drawer = document.querySelector('[data-testid="quick-action-drawer"]');
-        if (drawer?.dataset.expanded !== 'true') {
-          drawer?.querySelector('[data-testid="quick-action-drawer-handle"]')?.click();
-        }
-      })()`);
-      await waitForDom(
-        window,
-        `document.querySelector('[data-testid="quick-action-drawer"]')?.dataset.expanded === 'true'`,
-        'Quick Action Drawer did not open for the project refresh.',
-      );
-      await window.webContents.executeJavaScript(
-        `document.querySelector('[data-testid="quick-action-home"]')?.click()`,
-      );
-      await waitForDom(
-        window,
-        `document.querySelector('[data-testid="project-center-screen"]')`,
-        'Project Center did not open for the project refresh.',
-      );
-    }
-    await setProjectRootInput(window, root);
+    if (editorOpen) await openProjectCenter(window);
+    await openFixtureFromProjectCenter(window, root);
     await ensureShotsActivity(window);
     await waitForDom(
       window,
@@ -650,16 +612,13 @@ async function readThumbnailState(window) {
       nodes: nodes.map(read),
       revision: Number(document.querySelector('[data-testid="shot-manager"] .shot-manager-heading span')?.dataset.projectRevision ?? NaN),
       shell: {
-        mode: document.querySelector('.editor-layout')?.dataset.shellMode ?? '',
-        workspace: document.querySelector('.editor-layout')?.dataset.activeWorkspace ?? '',
-        resourceSlotHidden: document.querySelector('[data-workspace-owner="resources"]')?.hidden ?? null,
         dock: (() => {
           const dock = document.querySelector('[data-testid="resource-activity-dock"]');
           const surface = dock?.querySelector('.resource-activity-surface');
           const style = surface ? getComputedStyle(surface) : null;
           return {
             activity: dock?.dataset.activeActivity ?? '',
-            drawerOpen: dock?.dataset.resourceDrawerOpen ?? '',
+            docked: Boolean(dock?.closest('.workbench-panel-slot:not([hidden])')),
             className: dock?.className ?? '',
             surfaceVisibility: style?.visibility ?? '',
             surfaceDisplay: style?.display ?? '',
@@ -703,6 +662,20 @@ function closeWindow(window) {
   if (window && !window.isDestroyed()) window.destroy();
 }
 
+async function startFixtureEditor(registerHandlers) {
+  return new Promise((resolve, reject) => {
+    app.once('browser-window-created', (_event, window) => {
+      try {
+        registerHandlers();
+        window.webContents.once('did-finish-load', () => resolve(window));
+      } catch (error) {
+        reject(error);
+      }
+    });
+    require('../dist-electron/main/index.js');
+  });
+}
+
 async function run() {
   mkdirSync(evidenceRoot, { recursive: true });
   mkdirSync(projectRoot, { recursive: true });
@@ -723,12 +696,11 @@ async function run() {
   const bodyReplacementProject = withBody(initialProject, IDS.bodyB);
   const missingBodyProject = withBody(initialProject, IDS.bodyMissing);
   const missingFaceProject = withMissingFace(initialProject);
-  registerAcceptanceHandlers();
-  await app.whenReady();
   configureElectronPaths();
+  const window = await startFixtureEditor(registerAcceptanceHandlers);
   const screenshots = [];
   try {
-    windowRef = await newWindow();
+    windowRef = await newWindow(window);
     await openProject(windowRef);
     await waitForThumbnailStatus(windowRef, 'ready');
     const initial = await readThumbnailState(windowRef);
@@ -791,14 +763,26 @@ async function run() {
     assert(faceRetry.nodes[0].fingerprint === missingFaceFingerprint, 'Face retry changed the failed visual input fingerprint.');
     screenshots.push(await capture(windowRef, 'face-retry-ready.png'));
 
-    const countFor = (assetId, status) => thumbnailReadEvidence.filter(
-      (entry) => entry.assetId === assetId && entry.status === status,
-    ).length;
-    assert(countFor(IDS.bodyA, 'ready') === 1, 'Base Body thumbnail was not deduplicated by the shared product cache.');
-    assert(countFor(IDS.bodyB, 'ready') === 1, 'Replacement Body thumbnail was not read exactly once.');
-    assert(countFor(IDS.bodyMissing, 'missing') === 1 && countFor(IDS.bodyMissing, 'ready') === 1, 'Failed Body was cached as ready or did not retry the same asset.');
-    assert(countFor(IDS.faceMissing, 'missing') === 1 && countFor(IDS.faceMissing, 'ready') === 1, 'Failed Face was cached as ready or did not retry the same asset.');
-    assert(thumbnailReadEvidence.every((entry) => entry.projectRoot === projectRoot), 'Thumbnail cache evidence crossed project roots.');
+    // The formal asset browser can read the same backend thumbnails while a
+    // Project opens. Verify cache stability within the mounted Shots session
+    // instead of counting unrelated reads across all Project Center switches.
+    const actualReads = (assetId, status) => thumbnailReadEvidence.filter(
+      (entry) => entry.projectRoot === projectRoot && entry.assetId === assetId && entry.status === status,
+    );
+    for (const id of [IDS.bodyA, IDS.bodyB]) {
+      assert(actualReads(id, 'ready').length > 0, 'the renderer did not read the base/replacement Body');
+    }
+    for (const id of [IDS.bodyMissing, IDS.faceMissing]) {
+      const missing = actualReads(id, 'missing').at(-1);
+      const ready = actualReads(id, 'ready').at(-1);
+      assert(missing && ready && missing.sha256 === ready.sha256 &&
+        thumbnailReadEvidence.indexOf(missing) < thumbnailReadEvidence.indexOf(ready),
+      'the same image identity did not recover after a missing response');
+    }
+    assert(thumbnailReadEvidence.every((entry) =>
+      [projectRoot, bridgeProjectRoot].includes(entry.projectRoot)), 'unexpected thumbnail project root');
+    // Exact deduplication/isolation for Shot-only requests is covered in
+    // shot-thumbnail-composite.test.ts, without asset-browser IPC traffic.
     assert(canvasReadEvidence.some((entry) => entry.assetId === IDS.bodyA), 'The actual editor did not load the fixture through the Main canvas-image boundary.');
 
     return {
