@@ -2635,7 +2635,8 @@ export function CanvasStage({
   }, [characterInstanceScope, exitOrPopFlaGraphicScope, flaGraphicEditActive, selectedFlaGraphicTarget]);
 
   const clearCanvasSelection = () => {
-    if (armAssembly || activeScenePreview) return;
+    if (armAssembly) return;
+    if (activeScenePreview) return;
     if (activeCharacterInstanceScope) selectionStore.selectCharacterPart(null);
     else selectionStore.clear();
   };
