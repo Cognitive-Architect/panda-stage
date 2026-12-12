@@ -1,7 +1,7 @@
 // Real Project Center lifecycle. Native dialog results select only isolated fixture paths.
 // Relocation/identity, recovery and storage fault cases remain in the existing
 // day14/recovery/close lifecycle integration suites and R06 recovery verifiers.
-/* global document, window, HTMLInputElement */
+/* global document */
 'use strict';
 
 const assert = require('node:assert/strict');
