@@ -20,17 +20,12 @@ import {
   isMenuOrModalKeyboardTarget,
 } from '../../ui/keyboard';
 import { AutoScenePanel } from './AutoScenePanel';
-import {
-  SHOT_CREATE_DEFAULT_DURATION_MS,
-  ShotCreateForm,
-} from './ShotCreateForm';
-import { ShotEditor } from './ShotEditor';
+import { SHOT_CREATE_DEFAULT_DURATION_MS } from './shotCreateDuration';
 import {
   ShotInlineCreateRow,
   type ShotInlineCreateDraft,
 } from './ShotInlineCreateRow';
 import { nextAvailableShotName, ShotList } from './ShotList';
-import { ShotQuickActions } from './ShotQuickActions';
 import {
   buildShotObjectCommands,
   type ShotObjectCommand,
@@ -55,8 +50,7 @@ import {
   type ShotTemplateDialogMode,
 } from './ShotTemplateDialog';
 
-export type ShotWorkspaceView = 'list' | 'create' | 'auto-scene';
-export type ShotManagerPresentation = 'default' | 'landscape' | 'docked';
+export type ShotWorkspaceView = 'list' | 'auto-scene';
 
 export interface ShotManagerProps {
   snapshot: EditorProjectSnapshot | null;
@@ -64,8 +58,6 @@ export interface ShotManagerProps {
   onViewChange?: (view: ShotWorkspaceView) => void;
   /** The host owns the visible heading when the list is docked. */
   hideHeading?: boolean;
-  /** Compact list in the desktop dock; legacy presentations retain their consumers. */
-  presentation?: ShotManagerPresentation;
   /** The Shot activity is the visible resource activity. */
   active?: boolean;
   /** The hosting workbench panel is visible (not closed or folded). */
@@ -108,7 +100,6 @@ export function ShotManager({
   view = 'list',
   onViewChange = () => undefined,
   hideHeading = false,
-  presentation = 'default',
   active = true,
   panelVisible = true,
   playbackActive = false,
@@ -143,17 +134,10 @@ export function ShotManager({
   const shotOrderSignature = (project?.shots ?? [])
     .map((shot) => shot.id)
     .join('\u0000');
-  const compactList = presentation === 'landscape' || presentation === 'docked';
-  const objectMenu = presentation === 'docked';
   const effectiveSelectedId =
     project?.shots.some((shot) => shot.id === selectedShotId)
       ? selectedShotId
       : project?.shots[0]?.id ?? null;
-  const selectedIndex =
-    project?.shots.findIndex((shot) => shot.id === effectiveSelectedId) ??
-    -1;
-  const selectedShot =
-    selectedIndex >= 0 ? project?.shots[selectedIndex] ?? null : null;
   const shotById = (shotId: string | null | undefined): Shot | null =>
     (shotId && project?.shots.find((shot) => shot.id === shotId)) || null;
   const objectEditShot = objectEdit ? shotById(objectEdit.shotId) : null;
@@ -224,7 +208,7 @@ export function ShotManager({
     if (!session) return;
     const currentOrder = (project?.shots ?? []).map((shot) => shot.id);
     if (
-      !objectMenu ||
+
       view !== 'list' ||
       !active ||
       !panelVisible ||
@@ -236,7 +220,7 @@ export function ShotManager({
       clearDragSession();
     }
   }, [
-    objectMenu,
+
     view,
     active,
     panelVisible,
@@ -336,11 +320,6 @@ export function ShotManager({
     }
   };
 
-  const createShot = (name: string, durationMs: number): boolean => {
-    const next = mutate(() => shotStore.create({ name, durationMs }));
-    return next !== null;
-  };
-
   const duplicateShot = (
     shotId: string,
     options: DuplicateShotOptions = {},
@@ -404,22 +383,6 @@ export function ShotManager({
       if (neighbor) focusShotRow(neighbor);
       else focusCreateTrigger();
     }
-  };
-
-  const renameShot = (shotId: string, name: string): boolean => {
-    if (!shotById(shotId)) {
-      setStatus('该镜头已不在当前项目中。');
-      return false;
-    }
-    return mutate(() => shotStore.rename(shotId, name)) !== null;
-  };
-
-  const setShotDuration = (shotId: string, durationMs: number): boolean => {
-    if (!shotById(shotId)) {
-      setStatus('该镜头已不在当前项目中。');
-      return false;
-    }
-    return mutate(() => shotStore.setDuration(shotId, durationMs)) !== null;
   };
 
   const commitInlineCreate = (
@@ -636,7 +599,7 @@ export function ShotManager({
   };
 
   const handleDragStartShot = (shotId: string): boolean => {
-    if (!objectMenu || view !== 'list' || !active || !panelVisible || playbackActive) {
+    if (view !== 'list' || !active || !panelVisible || playbackActive) {
       clearDragSession();
       return false;
     }
@@ -666,7 +629,7 @@ export function ShotManager({
     const session = dragSessionRef.current;
     if (
       !session ||
-      !objectMenu ||
+
       view !== 'list' ||
       !active ||
       !panelVisible ||
@@ -734,7 +697,7 @@ export function ShotManager({
   ): void => {
     const session = dragSessionRef.current;
     clearDragSession();
-    if (!objectMenu || view !== 'list' || !active || !panelVisible || playbackActive) {
+    if (view !== 'list' || !active || !panelVisible || playbackActive) {
       return;
     }
     const plan = validateShotReorderCommit(
@@ -754,7 +717,7 @@ export function ShotManager({
     index: number,
   ): void => {
     if (
-      !objectMenu ||
+
       !active ||
       !panelVisible ||
       playbackActive ||
@@ -803,32 +766,6 @@ export function ShotManager({
       event.stopPropagation();
       removeShot(shot.id, { focusNeighbor: true });
     }
-  };
-
-  const duplicateSelectedShot = (): void => {
-    if (selectedShot) duplicateShot(selectedShot.id);
-  };
-
-  const duplicateSelectedShotStructure = (
-    includeNonDialogueAudio = false,
-  ): void => {
-    if (!selectedShot) return;
-    duplicateShot(selectedShot.id, {
-      mode: 'structure-only',
-      includeNonDialogueAudio,
-    });
-  };
-
-  const removeSelectedShot = (): void => {
-    if (selectedShot) removeShot(selectedShot.id);
-  };
-
-  const renameSelectedShot = (name: string): void => {
-    if (selectedShot) renameShot(selectedShot.id, name);
-  };
-
-  const setSelectedShotDuration = (durationMs: number): void => {
-    if (selectedShot) setShotDuration(selectedShot.id, durationMs);
   };
 
   /**
@@ -916,7 +853,6 @@ export function ShotManager({
       className="shot-manager"
       aria-label={hideHeading ? '镜头' : undefined}
       aria-labelledby={hideHeading ? undefined : 'shot-manager-heading'}
-      data-shot-presentation={presentation}
       data-testid="shot-manager"
     >
       <div
@@ -940,20 +876,12 @@ export function ShotManager({
           </span>
         </div>
       </div>
-      {view === 'create' ? (
-        <ShotCreateForm
-          disabled={!snapshot}
-          onBack={() => onViewChange('list')}
-          onCreate={createShot}
-          presentation={presentation === 'docked' ? 'default' : presentation}
-          suggestedName={nextAvailableShotName(project?.shots ?? [])}
-        />
-      ) : view === 'auto-scene' ? null : (
+      {view === 'auto-scene' ? null : (
         <div className="shot-workspace">
           <ShotList
             disabled={!snapshot}
             inlineCreateSlot={
-              objectMenu &&
+
               inlineCreate &&
               inlineCreate.projectInstanceId === projectInstanceId ? (
                 <ShotInlineCreateRow
@@ -975,7 +903,7 @@ export function ShotManager({
               ) : undefined
             }
             inlineEdit={
-              objectMenu &&
+
               objectEdit &&
               objectEditShot &&
               objectEdit.projectInstanceId === projectInstanceId
@@ -1007,14 +935,13 @@ export function ShotManager({
                 shotStore.rename(shotId, name),
               );
             }}
-            onCreate={createShot}
-            dragDisabled={objectMenu ? !snapshot || playbackActive : false}
-            dragPreview={objectMenu ? dragPreview : null}
-            onDragEndShot={objectMenu ? clearDragSession : undefined}
-            onDragLeaveList={objectMenu ? handleDragLeaveList : undefined}
-            onDragOverShot={objectMenu ? handleDragOverShot : undefined}
-            onDragStartShot={objectMenu ? handleDragStartShot : undefined}
-            onDropShotEdge={objectMenu ? handleDropShotEdge : undefined}
+            dragDisabled={!snapshot || playbackActive}
+            dragPreview={dragPreview}
+            onDragEndShot={clearDragSession}
+            onDragLeaveList={handleDragLeaveList}
+            onDragOverShot={handleDragOverShot}
+            onDragStartShot={handleDragStartShot}
+            onDropShotEdge={handleDropShotEdge}
             onInlineEditDraftChange={(shotId, patch) => {
               setObjectEdit((current) =>
                 current && current.shotId === shotId
@@ -1022,60 +949,16 @@ export function ShotManager({
                   : current,
               );
             }}
-            onMove={(shotId, targetIndex) => {
-              mutate(() => shotStore.move(shotId, targetIndex));
-            }}
-            onRowKeyDown={objectMenu ? handleRowKeyDown : undefined}
+            onRowKeyDown={handleRowKeyDown}
             onSelect={(shotId) => shotStore.select(shotId)}
-            onStartInlineEdit={objectMenu ? openObjectEditor : undefined}
-            objectCommandsFor={objectMenu ? objectCommandsFor : undefined}
+            onStartInlineEdit={openObjectEditor}
+            objectCommandsFor={objectCommandsFor}
             project={project}
             projectRoot={snapshot?.projectRoot}
             selectedShotId={effectiveSelectedId}
-            selectedActions={
-              presentation === 'landscape' && selectedShot ? (
-                <ShotQuickActions
-                  disabled={!snapshot}
-                  index={selectedIndex}
-                  onDuplicate={duplicateSelectedShot}
-                  onDuplicateStructure={duplicateSelectedShotStructure}
-                  onCreateFromTemplate={() =>
-                    openTemplateRequest('create', null)
-                  }
-                  onRemove={removeSelectedShot}
-                  onRename={renameSelectedShot}
-                  onSaveTemplate={() =>
-                    openTemplateRequest('save', selectedShot.id)
-                  }
-                  onSetDuration={setSelectedShotDuration}
-                  shot={selectedShot}
-                />
-              ) : undefined
-            }
-            compactDuration={compactList}
             showHeading={!hideHeading}
-            showCreateForm={false}
             shots={project?.shots ?? []}
           />
-          {compactList ? null : (
-            <ShotEditor
-              disabled={!snapshot}
-              index={selectedIndex}
-              key={selectedShot?.id ?? 'empty'}
-              onDuplicate={duplicateSelectedShot}
-              onDuplicateStructure={duplicateSelectedShotStructure}
-              onCreateFromTemplate={() => openTemplateRequest('create', null)}
-              onRemove={removeSelectedShot}
-              onRename={renameSelectedShot}
-              onSaveTemplate={() =>
-                openTemplateRequest('save', selectedShot?.id ?? null)
-              }
-              onSetDuration={setSelectedShotDuration}
-              project={project}
-              projectRoot={snapshot?.projectRoot}
-              shot={selectedShot}
-            />
-          )}
         </div>
       )}
       {snapshot && (view === 'auto-scene' || quickDraftInstance === projectInstanceId) && (

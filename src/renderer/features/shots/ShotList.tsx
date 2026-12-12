@@ -1,6 +1,5 @@
 import type { DragEvent, KeyboardEvent, ReactNode } from 'react';
 import type { Project, Shot } from '../../../domain';
-import { ShotCreateForm } from './ShotCreateForm';
 import { ShotListItem, type ShotInlineEditDraft } from './ShotListItem';
 import type {
   ShotObjectCommand,
@@ -44,16 +43,10 @@ export interface ShotListProps {
   projectRoot?: string;
   selectedShotId: string | null;
   shots: readonly Shot[];
-  onCreate: (name: string, durationMs: number) => boolean;
-  onMove: (shotId: string, targetIndex: number) => void;
   onSelect: (shotId: string) => void;
-  onBack?: () => void;
-  showCreateForm?: boolean;
   showHeading?: boolean;
-  selectedActions?: ReactNode;
-  compactDuration?: boolean;
   /** Docked list: gives every row its own target-bound object commands. */
-  objectCommandsFor?: (shot: Shot, index: number) => readonly ShotObjectCommand[];
+  objectCommandsFor: (shot: Shot, index: number) => readonly ShotObjectCommand[];
   /** Docked list: compact inline creation draft row rendered at top of list. */
   inlineCreateSlot?: ReactNode;
   /** Docked list: active inline row edit state, owned by ShotManager. */
@@ -91,14 +84,8 @@ export function ShotList({
   projectRoot,
   selectedShotId,
   shots,
-  onCreate,
-  onMove,
   onSelect,
-  onBack = () => undefined,
-  showCreateForm = true,
   showHeading = true,
-  selectedActions,
-  compactDuration = false,
   objectCommandsFor,
   inlineCreateSlot,
   inlineEdit = null,
@@ -116,7 +103,6 @@ export function ShotList({
   onCancelInlineEdit,
   onRowKeyDown,
 }: ShotListProps): React.JSX.Element {
-  const suggestedName = nextAvailableShotName(shots);
 
   const handleListDragOver = (event: DragEvent<HTMLOListElement>): void => {
     if (!onDragOverShot) return;
@@ -156,7 +142,7 @@ export function ShotList({
     <aside
       aria-label={showHeading ? undefined : '镜头列表'}
       className="shot-list"
-      data-shot-list-keyboard-scope={objectCommandsFor ? 'true' : undefined}
+      data-shot-list-keyboard-scope="true"
       data-testid="shot-list-view"
     >
       <div
@@ -171,19 +157,12 @@ export function ShotList({
       </div>
       {inlineCreateSlot}
       {shots.length === 0 ? (
-        objectCommandsFor ? (
           <p
             className="shot-list-empty shot-list-empty-compact"
             data-testid="shot-list-empty"
           >
             暂无镜头，点击 + 新建
           </p>
-        ) : (
-          <div className="shot-list-empty">
-            <strong>还没有镜头</strong>
-            <p>先新建一个吧。</p>
-          </div>
-        )
       ) : (
         <ol
           onDragLeave={(event) => {
@@ -216,7 +195,6 @@ export function ShotList({
               onCommitInlineRename={onCommitInlineRename}
               onDragEndShot={onDragEndShot}
               onDragStartShot={onDragStartShot}
-              onDropShot={onMove}
               onInlineEditDraftChange={onInlineEditDraftChange}
               onRowKeyDown={onRowKeyDown}
               onSelect={onSelect}
@@ -224,24 +202,12 @@ export function ShotList({
               selected={shot.id === selectedShotId}
               project={project}
               projectRoot={projectRoot}
-              selectedActions={
-                shot.id === selectedShotId ? selectedActions : undefined
-              }
               shot={shot}
-              compactDuration={compactDuration}
-              objectCommands={objectCommandsFor?.(shot, index)}
+              objectCommands={objectCommandsFor(shot, index)}
             />
           ))}
         </ol>
       )}
-      {showCreateForm ? (
-        <ShotCreateForm
-          disabled={disabled}
-          onBack={onBack}
-          onCreate={onCreate}
-          suggestedName={suggestedName}
-        />
-      ) : null}
     </aside>
   );
 }

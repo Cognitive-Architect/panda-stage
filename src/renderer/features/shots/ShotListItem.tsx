@@ -1,14 +1,11 @@
 import {
   useEffect,
   useRef,
-  useState,
   type DragEvent,
   type KeyboardEvent,
-  type ReactNode,
 } from 'react';
 import type { Project, Shot } from '../../../domain';
 import { isImeComposingEvent } from '../../ui/keyboard';
-import { formatShotDuration, formatCompactShotDuration } from './ShotEditor';
 import { ShotObjectContextMenu, ShotObjectMenuTrigger } from './ShotObjectMenu';
 import { ShotThumbnail } from './ShotThumbnailView';
 import type {
@@ -42,12 +39,9 @@ export interface ShotListItemProps {
   projectRoot?: string;
   selected: boolean;
   shot: Shot;
-  onDropShot: (shotId: string, targetIndex: number) => void;
   onSelect: (shotId: string) => void;
-  selectedActions?: ReactNode;
-  compactDuration?: boolean;
   /** Docked list: every row owns the shared object commands, more and right-click. */
-  objectCommands?: readonly ShotObjectCommand[];
+  objectCommands: readonly ShotObjectCommand[];
   /** Docked list: active in-place editor draft for this row, owned by ShotManager. */
   inlineEditDraft?: ShotInlineEditDraft | null;
   /** Docked list: local drag state & insertion-edge preview owned by ShotManager. */
@@ -281,10 +275,7 @@ export function ShotListItem({
   projectRoot,
   selected,
   shot,
-  onDropShot,
   onSelect,
-  selectedActions,
-  compactDuration = false,
   objectCommands,
   inlineEditDraft = null,
   dragDisabled = false,
@@ -299,16 +290,13 @@ export function ShotListItem({
   onCancelInlineEdit,
   onRowKeyDown,
 }: ShotListItemProps): React.JSX.Element {
-  const [localDragging, setLocalDragging] = useState(false);
   const rowElement = useRef<HTMLLIElement>(null);
   const focusableRowRef = useRef<HTMLDivElement>(null);
   const dragStartBlockedRef = useRef(false);
 
-  const isDocked = Boolean(objectCommands);
-  const isEditing = isDocked && inlineEditDraft !== null;
+  const isEditing = inlineEditDraft !== null;
   const inlineError = isEditing ? inlineEditDraft.error : null;
-  const controlledDrag = Boolean(onDragStartShot && onDragEndShot);
-  const dragging = controlledDrag ? Boolean(isDragging) : localDragging;
+  const dragging = Boolean(isDragging);
 
   useEffect(() => {
     dragStartBlockedRef.current = false;
@@ -329,38 +317,19 @@ export function ShotListItem({
       event.preventDefault();
       return;
     }
-    if (controlledDrag) {
-      if (!onDragStartShot?.(shot.id)) {
-        event.preventDefault();
-        return;
-      }
-    } else {
-      setLocalDragging(true);
+    if (!onDragStartShot?.(shot.id)) {
+      event.preventDefault();
+      return;
     }
     event.dataTransfer.effectAllowed = 'move';
     event.dataTransfer.setData(SHOT_DRAG_TYPE, shot.id);
   };
-  const legacyDrop = (event: DragEvent<HTMLLIElement>): void => {
-    event.preventDefault();
-    setLocalDragging(false);
-    const sourceId = event.dataTransfer.getData(SHOT_DRAG_TYPE);
-    if (sourceId) onDropShot(sourceId, index);
-  };
   const endDrag = (): void => {
     dragStartBlockedRef.current = false;
-    if (controlledDrag) {
-      onDragEndShot?.();
-    } else {
-      setLocalDragging(false);
-    }
+    onDragEndShot?.();
   };
 
-  const durationText = isDocked
-    ? formatLosslessShotDuration(shot.durationMs)
-    : compactDuration
-      ? formatCompactShotDuration(shot.durationMs)
-      : formatShotDuration(shot.durationMs);
-
+  const durationText = formatLosslessShotDuration(shot.durationMs);
   const row = (
     <li
       className={`${selected ? 'shot-list-item shot-list-item-selected' : 'shot-list-item'}${dragging ? ' shot-list-item-dragging' : ''}${isEditing ? ' shot-list-item-editing' : ''}`}
@@ -369,10 +338,8 @@ export function ShotListItem({
       data-shot-id={shot.id}
       data-shot-dragging={dragging ? 'true' : undefined}
       draggable={!disabled && !dragDisabled && !isEditing}
-      onDragOver={controlledDrag ? undefined : (event) => event.preventDefault()}
       onDragStart={startDrag}
       onDragEnd={endDrag}
-      onDrop={controlledDrag ? undefined : legacyDrop}
       onMouseDownCapture={(event) => recordPointerOrigin(event.target)}
       onMouseUpCapture={clearPointerOrigin}
       onPointerCancelCapture={clearPointerOrigin}
@@ -380,124 +347,90 @@ export function ShotListItem({
       onPointerUpCapture={clearPointerOrigin}
       ref={rowElement}
     >
-      {isDocked ? (
-        <div
-          aria-current={selected ? 'true' : undefined}
-          aria-label={`镜头 ${index + 1}：${shot.name}`}
-          className="shot-list-item-main"
-          data-shot-row-focusable="true"
+      <div
+        aria-current={selected ? 'true' : undefined}
+        aria-label={`镜头 ${index + 1}：${shot.name}`}
+        className="shot-list-item-main"
+        data-shot-row-focusable="true"
+        onClick={(event) => {
+          if (disabled || isEditing) return;
+          const target = event.target as HTMLElement | null;
+          if (
+            target?.closest(
+              'button, input, form, [data-shot-inline-editor="true"], [data-shot-name-edit-zone="true"]',
+            )
+          ) {
+            return;
+          }
+          onSelect(shot.id);
+        }}
+        onKeyDown={(event) => {
+          if (isEditing) return;
+          onRowKeyDown?.(event, shot, index);
+        }}
+        ref={focusableRowRef}
+        role="group"
+        tabIndex={disabled ? -1 : 0}
+      >
+        <span className="shot-list-item-order" aria-label={`序号 ${index + 1}`}>
+          {String(index + 1).padStart(2, '0')}
+        </span>
+        <ShotThumbnail
+          showIndex={false}
+          index={index}
+          name={shot.name}
+          project={project}
+          projectRoot={projectRoot}
+          shot={shot}
+        />
+        <span
+          className="shot-list-item-details"
+          data-shot-name-edit-zone="true"
           onClick={(event) => {
             if (disabled || isEditing) return;
-            const target = event.target as HTMLElement | null;
-            if (
-              target?.closest(
-                'button, input, form, [data-shot-inline-editor="true"], [data-shot-name-edit-zone="true"]',
-              )
-            ) {
-              return;
-            }
-            onSelect(shot.id);
+            event.stopPropagation();
+            focusableRowRef.current?.focus();
           }}
-          onKeyDown={(event) => {
-            if (isEditing) return;
-            onRowKeyDown?.(event, shot, index);
+          onDoubleClick={(event) => {
+            if (disabled) return;
+            event.stopPropagation();
+            onStartInlineEdit?.(shot.id, 'rename');
           }}
-          ref={focusableRowRef}
-          role="group"
-          tabIndex={disabled ? -1 : 0}
         >
-          <span className="shot-list-item-order" aria-label={`序号 ${index + 1}`}>
-            {String(index + 1).padStart(2, '0')}
-          </span>
-          <ShotThumbnail
-            showIndex={false}
-            index={index}
-            name={shot.name}
-            project={project}
-            projectRoot={projectRoot}
-            shot={shot}
-          />
-          <span
-            className="shot-list-item-details"
-            data-shot-name-edit-zone="true"
-            onClick={(event) => {
-              if (disabled || isEditing) return;
-              event.stopPropagation();
-              focusableRowRef.current?.focus();
-            }}
-            onDoubleClick={(event) => {
-              if (disabled) return;
-              event.stopPropagation();
-              onStartInlineEdit?.(shot.id, 'rename');
-            }}
+          <strong
+            data-testid="shot-inline-name-trigger"
+            title={shot.name}
           >
-            <strong
-              data-testid="shot-inline-name-trigger"
-              title={shot.name}
-            >
-              {shot.name}
-            </strong>
-          </span>
-          <button
-            aria-label={`修改镜头 ${shot.name} 时长（${durationText}）`}
-            className="shot-list-item-duration shot-list-item-duration-button"
-            data-testid="shot-inline-duration-trigger"
-            disabled={disabled}
-            onClick={(event) => {
-              event.stopPropagation();
-              onStartInlineEdit?.(shot.id, 'duration');
-            }}
-            onDoubleClick={(event) => event.stopPropagation()}
-            title={`点击编辑时长（${durationText}）`}
-            type="button"
-          >
-            {durationText}
-          </button>
-        </div>
-      ) : (
+            {shot.name}
+          </strong>
+        </span>
         <button
-          className="shot-list-item-main"
-          aria-current={selected ? 'true' : undefined}
+          aria-label={`修改镜头 ${shot.name} 时长（${durationText}）`}
+          className="shot-list-item-duration shot-list-item-duration-button"
+          data-testid="shot-inline-duration-trigger"
           disabled={disabled}
-          onClick={() => onSelect(shot.id)}
+          onClick={(event) => {
+            event.stopPropagation();
+            onStartInlineEdit?.(shot.id, 'duration');
+          }}
+          onDoubleClick={(event) => event.stopPropagation()}
+          title={`点击编辑时长（${durationText}）`}
           type="button"
         >
-          <span className="shot-list-item-order" aria-label={`序号 ${index + 1}`}>
-            {String(index + 1).padStart(2, '0')}
-          </span>
-          <ShotThumbnail
-            showIndex={false}
-            index={index}
-            name={shot.name}
-            project={project}
-            projectRoot={projectRoot}
-            shot={shot}
-          />
-          <span className="shot-list-item-details">
-            <strong title={shot.name}>{shot.name}</strong>
-          </span>
-          <span className="shot-list-item-duration" title={durationText}>
-            {durationText}
-          </span>
+          {durationText}
         </button>
-      )}
+      </div>
       <div
         className="shot-list-item-actions-slot"
-        data-shot-object-menu={objectCommands ? 'true' : undefined}
+        data-shot-object-menu="true"
         data-testid="shot-action-slot"
       >
         <span className="shot-drag-handle" aria-label="拖拽排序">
           <GripVertical aria-hidden="true" className="ui-icon" focusable="false" size={18} />
         </span>
-        {objectCommands ? (
-          <div className="shot-list-item-actions" data-testid="shot-row-object-menu">
-            <ShotObjectMenuTrigger commands={objectCommands} disabled={disabled} />
-          </div>
-        ) : selected && selectedActions ? (
-          <div className="shot-list-item-actions" data-testid="shot-selected-actions">
-            {selectedActions}
-          </div>
-        ) : null}
+        <div className="shot-list-item-actions" data-testid="shot-row-object-menu">
+          <ShotObjectMenuTrigger commands={objectCommands} disabled={disabled} />
+        </div>
       </div>
       {isEditing ? (
         <div className="shot-inline-editor-strip">
@@ -537,8 +470,6 @@ export function ShotListItem({
       ) : null}
     </li>
   );
-
-  if (!objectCommands) return row;
 
   return (
     <ShotObjectContextMenu

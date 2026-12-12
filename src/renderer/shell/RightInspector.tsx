@@ -85,9 +85,7 @@ import { GraphicFacePreview } from '../features/characters/GraphicFacePicker';
 import { DialogueInspector } from '../features/dialogue/DialogueInspector';
 import { TimelineKeyframeInspector } from '../features/properties/TimelineKeyframeInspector';
 import { Button, DecorativeIcon, IconButton } from '../ui';
-import { isNarrowViewport, useNarrowViewport } from './ResourceActivityDock';
 import { PortraitPropertiesSections, type InspectorPropertyGroups } from './PortraitPropertiesSections';
-import type { EditorShellLayoutMode } from './shellMode';
 import * as Menu from '@radix-ui/react-dropdown-menu';
 import {
   ArrowLeft,
@@ -97,7 +95,6 @@ import {
   MoreHorizontal,
   PinOff,
   SlidersHorizontal,
-  SquareDashedMousePointer,
   UserRound,
   X,
 } from 'lucide-react';
@@ -105,8 +102,6 @@ import {
 // Issue 109's existing Electron receipt measures the right column by this
 // stable selector. Keep the selector as a non-visual alias on the real
 // inspector so the receipt can migrate without introducing a second surface.
-const LEGACY_REGION_TEST_ID = ['right-inspector', 'placeholder'].join('-');
-const INSPECTOR_DRAWER_FOCUS_FALLBACK_DELAY_MS = 150;
 
 export type RightInspectorSelectionState =
   | 'empty'
@@ -128,7 +123,7 @@ export interface RightInspectorLayerSummary {
   partVisualKind?: 'image' | 'fla-graphic';
 }
 
-function getPortraitLayerTypeLabel(typeLabel: string): string {
+function getInspectorLayerTypeLabel(typeLabel: string): string {
   switch (typeLabel) {
     case '角色图层':
       return '角色';
@@ -280,58 +275,6 @@ function useRightInspectorThumbnail(
   return thumbnail;
 }
 
-export type RightInspectorEmptyStatePresentation = 'portrait' | 'landscape';
-
-export interface RightInspectorEmptyStateProps {
-  /** Reuse the same authoritative empty-selection projection per shell. */
-  presentation?: RightInspectorEmptyStatePresentation;
-}
-
-/**
- * Presentation-only guide for an empty Properties selection. Selection
- * remains owned by selectionStore; this component deliberately has no state
- * or event handlers of its own.
- */
-export function RightInspectorEmptyState({
-  presentation = 'portrait',
-}: RightInspectorEmptyStateProps = {}): React.JSX.Element {
-  const landscape = presentation === 'landscape';
-
-  return (
-    <section
-      aria-describedby="right-inspector-empty-state-description"
-      aria-labelledby="right-inspector-empty-state-title"
-      aria-live="polite"
-      className={`right-inspector-selection right-inspector-selection-empty${
-        landscape ? ' right-inspector-selection-empty-landscape' : ''
-      }`}
-      data-selection-state="empty"
-      data-empty-state-presentation={presentation}
-      data-testid="right-inspector-selection"
-    >
-      <div
-        className="right-inspector-empty-state-content"
-        data-testid="right-inspector-empty-state"
-      >
-        <div
-          aria-hidden="true"
-          className="right-inspector-empty-state-icon"
-        >
-          <DecorativeIcon
-            icon={SquareDashedMousePointer}
-            size={32}
-            strokeWidth={1.8}
-          />
-        </div>
-        <div className="right-inspector-empty-state-copy">
-          <h3 className="sr-only" id="right-inspector-empty-state-title">未选择对象</h3>
-          <p id="right-inspector-empty-state-description">在画布或图层列表中选择对象。</p>
-        </div>
-      </div>
-    </section>
-  );
-}
-
 export function getRightInspectorSelection(
   snapshot: EditorProjectSnapshot | null,
   currentShotId: string | null,
@@ -397,27 +340,13 @@ export function focusLayerParentBinding(): void {
 }
 
 export interface RightInspectorProps {
-  shellMode?: EditorShellLayoutMode;
-  /** Optional compact presentation for a portrait Canvas-context sheet. */
-  compact?: boolean;
-  /** Keep the single dialogue inspector out of the hidden Timeline slot. */
-  dialogueSelectionVisible?: boolean;
-  /** Optional controlled drawer state for a portrait Canvas-context sheet. */
-  drawerOpen?: boolean;
-  onDrawerOpenChange?(open: boolean): void;
-  /** Render only the existing Inspector content inside RightWorkspace. */
-  embedded?: boolean;
   layerListDocked?: boolean;
   editingSuspended?: boolean;
+  onClose?(): void;
 }
 
 export function RightInspector({
-  shellMode,
-  compact,
-  dialogueSelectionVisible = true,
-  drawerOpen: requestedDrawerOpen,
-  onDrawerOpenChange,
-  embedded = false,
+  onClose,
   layerListDocked = false,
   editingSuspended = false,
 }: RightInspectorProps = {}): React.JSX.Element {
@@ -450,7 +379,6 @@ export function RightInspector({
   useEffect(() => {
     if (selectedLayerId || selectedDialogueId || selectedAudioClipId) shotStore.selectCameraKey(null);
   }, [selectedLayerId, selectedDialogueId, selectedAudioClipId]);
-  const landscapePresentation = shellMode === 'landscape';
   const selectedNodeId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedCharacterNodeId);
   const selectedPartId = adaptivePartIdForNodeId(selectedNodeId);
   const instanceEditScope = useSyncExternalStore(selectionStore.subscribe, selectionStore.getCharacterInstanceEditScope);
@@ -458,16 +386,7 @@ export function RightInspector({
   const selectedBoneId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedBoneId);
   const selectedActionId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedCharacterActionId);
   const motionUi = useTimelineUi();
-  const compactPresentation = compact === true || landscapePresentation;
-  const compactSections = compactPresentation;
-  const dialogueMode = Boolean(
-    selectedDialogueId && dialogueSelectionVisible,
-  );
-  const inspectorModeLabel = dialogueMode
-    ? landscapePresentation
-      ? '编辑字幕'
-      : '字幕'
-    : '属性';
+  const dialogueMode = Boolean(selectedDialogueId);
   const selection = getRightInspectorSelection(
     snapshot,
     currentShotId,
@@ -482,10 +401,8 @@ export function RightInspector({
       currentShotId,
       selection.layer.id,
     );
-  const portraitEmptyState =
-    compact === true && !dialogueMode && selection.state === 'empty';
   const landscapeEmptyState =
-    landscapePresentation && !dialogueMode && selection.state === 'empty';
+    !dialogueMode && selection.state === 'empty';
   const backgroundLayerId =
     snapshot?.project.shots.find((candidate) => candidate.id === currentShotId)
       ?.backgroundLayerId ?? '';
@@ -538,24 +455,24 @@ export function RightInspector({
   );
   const structuredSelection = useStructuredGraphicSelection();
   const nestedPartGraphicActive = Boolean(structuredSelection.scope && structuredSelection.target?.partOccurrence);
-  const ordinaryImage = embedded && compactPresentation && selection.state !== 'background' &&
+  const ordinaryImage = selection.state !== 'background' &&
     selection.layer?.source.kind === 'asset' && layerSummary.asset?.kind === 'image';
   const source = selection.layer?.source;
   const graphicDefinition = source?.kind === 'animation'
     ? snapshot?.project.animations.find(animation => animation.id === source.animationId)
     : undefined;
   const graphicSelected = Boolean(graphicDefinition && isFlaGraphicDefinition(graphicDefinition));
-  const graphicInstance = Boolean(embedded && compactPresentation && !structuredSelection.scope && graphicSelected);
+  const graphicInstance = Boolean(!structuredSelection.scope && graphicSelected);
   const characterSelected = selection.layer?.source.kind === 'character';
-  const dockedCharacter = embedded && characterSelected;
+  const dockedCharacter = characterSelected;
   const dockedPart = dockedCharacter && selectedNode?.role !== 'root' ? selectedNode : undefined;
   type DockedGroupTarget = 'image' | 'graphic' | 'animation' | 'character' | 'background';
   const dockedGroupTarget: DockedGroupTarget | null =
     ordinaryImage ? 'image'
-    : embedded && compactPresentation && graphicSelected ? 'graphic'
-    : embedded && compactPresentation && source?.kind === 'animation' ? 'animation'
-    : embedded && compactPresentation && selection.state === 'background' ? 'background'
-    : dockedCharacter && compactPresentation && !selectedBoneId && !dockedPart ? 'character'
+    : graphicSelected ? 'graphic'
+    : source?.kind === 'animation' ? 'animation'
+    : selection.state === 'background' ? 'background'
+    : dockedCharacter && !selectedBoneId && !dockedPart ? 'character'
     : null;
   const compactTarget = ordinaryImage ? 'image' : graphicInstance ? 'graphic' : null;
   const [groupsByTarget, setGroupsByTarget] = useState<
@@ -574,54 +491,23 @@ export function RightInspector({
       return groups[group] === open ? previous : { ...previous, [target]: { ...groups, [group]: open } };
     });
   };
-  const selectionTypeLabel = compact
-    ? getPortraitLayerTypeLabel(layerSummary.typeLabel)
-    : landscapePresentation
-      ? selection.state === 'background'
-        ? '背景'
-        : getPortraitLayerTypeLabel(layerSummary.typeLabel)
-      : layerSummary.typeLabel;
+  const selectionTypeLabel = selection.state === 'background'
+    ? '背景'
+    : getInspectorLayerTypeLabel(layerSummary.typeLabel);
   const selectionThumbnail = useRightInspectorThumbnail(
     snapshot,
     layerSummary.asset,
   );
 
-  // Issue 192: reuse the same narrow seam as the left resource workspace so the
-  // two edges collapse symmetrically instead of inventing a second breakpoint.
-  const narrowMode =
-    compact === undefined
-      ? shellMode === undefined
-        ? 'auto'
-        : shellMode === 'landscape'
-          ? 'compact'
-          : 'expanded'
-      : compact
-        ? 'compact'
-        : 'expanded';
-  const narrow = useNarrowViewport(narrowMode);
-  const [internalDrawerOpen, setInternalDrawerOpen] = useState(() =>
-    shellMode === undefined ? !isNarrowViewport() : !narrow,
-  );
-  const drawerOpen = requestedDrawerOpen ?? internalDrawerOpen;
-
-  const setDrawerOpen = (open: boolean): void => {
-    if (requestedDrawerOpen === undefined) {
-      setInternalDrawerOpen(open);
-    }
-    onDrawerOpenChange?.(open);
-  };
-
   const audioClip = currentShot?.audioClips.find(clip => clip.id === selectedAudioClipId && (clip.role === 'bgm' || clip.role === 'sfx'));
   const cameraMode = Boolean(currentShot && !selectedLayerId && (selectedCameraKeyTime !== null || selectedCameraOverrideId));
   type DockedScrollContext = 'image' | 'graphic' | 'animation' | 'character' | 'background' | 'part' | 'bone' | 'dialogue' | 'audio' | 'camera';
-  const scrollContext: DockedScrollContext | null = !embedded ? null
-    : dialogueMode ? 'dialogue'
+  const scrollContext: DockedScrollContext | null = dialogueMode ? 'dialogue'
     : audioClip ? 'audio'
     : cameraMode ? 'camera'
     : dockedCharacter && selectedBoneId ? 'bone'
     : dockedPart ? 'part'
     : dockedGroupTarget;
-  const railRef = useRef<HTMLButtonElement>(null);
   const drawerRef = useRef<HTMLDivElement>(null);
   const propertiesScrollTop = useRef<Record<DockedScrollContext, number>>({
     image: 0, graphic: 0, animation: 0, character: 0, background: 0, part: 0, bone: 0, dialogue: 0, audio: 0, camera: 0,
@@ -629,53 +515,6 @@ export function RightInspector({
   useLayoutEffect(() => {
     if (scrollContext && drawerRef.current) drawerRef.current.scrollTop = propertiesScrollTop.current[scrollContext];
   }, [scrollContext]);
-  const prevDrawerOpenRef = useRef(drawerOpen);
-
-  useEffect(() => {
-    if (embedded) return undefined;
-    if (requestedDrawerOpen === undefined) {
-      setInternalDrawerOpen(!narrow);
-    }
-  }, [embedded, narrow, requestedDrawerOpen]);
-
-  useEffect(() => {
-    if (embedded) return undefined;
-    if (!narrow) return undefined;
-    const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape') setDrawerOpen(false);
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [embedded, narrow]);
-
-  // V-194-02: keep keyboard focus inside the open drawer, and return it to the
-  // rail trigger when the drawer closes. The trigger is hidden while open, so
-  // without this, focus would strand on a visibility:hidden element.
-  useEffect(() => {
-    if (embedded) return;
-    if (!narrow) return;
-    let focusTimer: number | undefined;
-    if (drawerOpen && !prevDrawerOpenRef.current) {
-      drawerRef.current?.focus();
-      const drawer = drawerRef.current;
-      // The drawer becomes visible through a short CSS transition in the same
-      // commit as this effect. If the browser still observes its pre-transition
-      // hidden state, retry after the transition so focus does not fall through
-      // to document.body.
-      if (drawer && document.activeElement !== drawer) {
-        focusTimer = window.setTimeout(() => {
-          if (drawerOpen && drawerRef.current === drawer) drawer.focus();
-        }, INSPECTOR_DRAWER_FOCUS_FALLBACK_DELAY_MS);
-      }
-    } else if (!drawerOpen && prevDrawerOpenRef.current) {
-      railRef.current?.focus();
-    }
-    prevDrawerOpenRef.current = drawerOpen;
-    return () => {
-      if (focusTimer !== undefined) window.clearTimeout(focusTimer);
-    };
-  }, [drawerOpen, embedded, narrow]);
-
   const [createControlError, setCreateControlError] = useState('');
   const [graphicPreviewOpen, setGraphicPreviewOpen] = useState(false);
   const [graphicStructureOpen, setGraphicStructureOpen] = useState(false);
@@ -795,11 +634,11 @@ export function RightInspector({
   };
   // The workbench Properties tab already names this panel. Leave the heading
   // available to the inspector landmark and its focus routing.
-  const dockTitleVisible = embedded && layerListDocked && !dialogueMode;
+  const dockTitleVisible = layerListDocked && !dialogueMode;
   const inspectorHeading = (
     <div className={`right-inspector-heading${dockTitleVisible ? ' right-inspector-heading-has-dock-title' : ''}`}>
       <h2 className={dockTitleVisible ? 'sr-only' : undefined} id="right-inspector-heading" tabIndex={-1}>
-        {dialogueMode && landscapePresentation
+        {dialogueMode
           ? '编辑字幕'
           : dialogueMode
             ? '字幕'
@@ -817,13 +656,12 @@ export function RightInspector({
           }}>新建控制层</button>
       ) : null}
       {createControlError ? <span role="alert">{createControlError}</span> : null}
-      {(!embedded || onDrawerOpenChange) && (compact || landscapePresentation) &&
-      (!dialogueMode || landscapePresentation) ? (
+      {onClose ? (
         <button
           aria-label="关闭属性"
           className="right-inspector-heading-close"
           data-testid="inspector-inline-close"
-          onClick={() => setDrawerOpen(false)}
+          onClick={onClose}
           title="关闭属性"
           type="button"
         >
@@ -837,14 +675,10 @@ export function RightInspector({
     </div>
   );
 
-  const inspectorSelection = embedded && selection.state === 'empty' ? (
+  const inspectorSelection = selection.state === 'empty' ? (
     <p className="right-inspector-docked-empty" data-testid="right-inspector-empty-state">
       在画布或图层列表中选择对象。
     </p>
-  ) : portraitEmptyState ? (
-    <RightInspectorEmptyState />
-  ) : landscapeEmptyState ? (
-    <RightInspectorEmptyState presentation="landscape" />
   ) : (
     <section
       aria-live="polite"
@@ -857,31 +691,21 @@ export function RightInspector({
           className="right-inspector-selection-summary"
           data-testid="right-inspector-selection-summary"
         >
-          {structuredSelection.target && !embedded ? null : <div className="right-inspector-selection-thumbnail">
+          <div className="right-inspector-selection-thumbnail">
             {layerSummary.graphicSource ? (
               <GraphicFacePreview source={layerSummary.graphicSource} label={selection.layer.name} />
             ) : selectionThumbnail?.status === 'ready' ? (
               <img alt="" src={selectionThumbnail.dataUrl} />
-            ) : embedded ? (
-              <DecorativeIcon size={16} icon={graphicInstance ? Layers3
+            ) : <DecorativeIcon size={16} icon={graphicInstance ? Layers3
                 : selection.layer.source.kind === 'character' ? UserRound
                 : selection.layer.source.kind === 'control' ? SlidersHorizontal
-                : ImageIcon} />
-            ) : (
-              <span aria-hidden="true">
-                {selectionThumbnail?.status === 'loading'
-                  ? '加载中'
-                  : layerSummary.typeLabel === '角色图层'
-                    ? '角色'
-                    : '图片'}
-              </span>
-            )}
-          </div>}
+                : ImageIcon} />}
+          </div>
           <div className="right-inspector-selection-copy" title={selection.layer.name}>
             <strong>{selection.layer.name}</strong>
             <span>{selectionTypeLabel}</span>
           </div>
-          {embedded && !structuredSelection.scope && selection.state !== 'background' ? (
+          {!structuredSelection.scope && selection.state !== 'background' ? (
             <div className="right-inspector-selection-menu">
               <Menu.Root onOpenChange={open => { if (open) openedObjectMenuScope.current = objectMenuScope; }}>
                 <Menu.Trigger asChild>
@@ -941,7 +765,7 @@ export function RightInspector({
           {selection.message}
         </span>
       )}
-      {selection.layer && !structuredSelection.target && selection.message && (!embedded || selection.state !== 'selected') ? (
+      {selection.layer && !structuredSelection.target && selection.message && (selection.state !== 'selected') ? (
         <span
           className="right-inspector-selection-message"
           data-testid="right-inspector-selection-message"
@@ -1014,9 +838,7 @@ export function RightInspector({
     <>
       <LayerTransformPanel
         backgroundLayerSelected={selection.state === 'background'}
-        compact={compact}
-        showResetTransform={Boolean(compact) || landscapePresentation}
-        showLockControl={!layerListDocked && !compact && !landscapePresentation}
+        showResetTransform
       />
       {parentControl}
       {snapshot && currentShot && selection.layer ? (
@@ -1032,7 +854,7 @@ export function RightInspector({
       <LayerOrderControls
         organizationDocked={layerListDocked}
         backgroundLayerSelected={selection.state === 'background'}
-        showLockControl={Boolean(compact) || landscapePresentation}
+        showLockControl
       />
     </>
   );
@@ -1220,7 +1042,7 @@ export function RightInspector({
         </section>
       ) : (
         <>
-          {embedded && structuredSelection.target ? (
+          {structuredSelection.target ? (
             <>
               {inspectorSelection}
               <details
@@ -1245,15 +1067,13 @@ export function RightInspector({
       ))}
       {(() => {
         const dockedGraphicLayout = Boolean(
-          layerInspectorActive && embedded &&
+          layerInspectorActive &&
             graphicDefinition &&
             isFlaGraphicDefinition(graphicDefinition) &&
             !landscapeEmptyState &&
             !selectedBone &&
             !(showMotionInspector && motionNode && motionPanelInput && motionTargetKey) &&
-            selectedNode?.motion !== null &&
-            !portraitEmptyState &&
-            compactPresentation,
+            selectedNode?.motion !== null,
         );
         const graphicPropertiesSections = (
           <PortraitPropertiesSections
@@ -1266,7 +1086,7 @@ export function RightInspector({
               <ImageTransformKeyControl snapshot={snapshot} shot={currentShot} layer={selection.layer}
                 timeMs={motionUi.currentTimeMs} suspended={editingSuspended} />
             ) : null}
-            editingSuspended={Boolean(embedded) && editingSuspended}
+            editingSuspended={editingSuspended}
             onGroupToggle={dockedGroupTarget ? rememberGroup : undefined}
             parentControl={parentControl && <>
               {parentControl}
@@ -1274,7 +1094,7 @@ export function RightInspector({
                 key={currentShot.id + ':' + selection.layer.id} layer={selection.layer} shot={currentShot} snapshot={snapshot} />}
             </>}
             layerListDocked={layerListDocked}
-            presentation={landscapePresentation ? 'landscape' : 'portrait'}
+            presentation="landscape"
           />
         );
         return (
@@ -1285,7 +1105,6 @@ export function RightInspector({
             data-testid={dockedGraphicLayout ? 'right-inspector-graphic-body' : undefined}
           >
             {layerInspectorActive && <div className="right-inspector-graphic-properties">
-              {!compactPresentation ? effectsControl : null}
               {landscapeEmptyState ? null : (
                 selectedBone ? null : (
                 nestedPartGraphicActive ? null :
@@ -1304,44 +1123,7 @@ export function RightInspector({
                   </details>
                 ) : (
                 selectedNode?.motion === null ? null : <>
-                  {!portraitEmptyState && compactPresentation ? (
-                    graphicPropertiesSections
-                  ) : (
-                    <>
-                      {!portraitEmptyState && compactSections ? (
-                        <div className="right-inspector-compact-sections">
-                          <details
-                            className="right-inspector-section right-inspector-transform-section"
-                            data-testid="right-inspector-transform-section"
-                            open
-                          >
-                            <summary>变换</summary>
-                            {transformPanel}
-                          </details>
-                          <details
-                            className="right-inspector-section"
-                            data-testid="right-inspector-appearance-section"
-                          >
-                            <summary>外观</summary>
-                            {backgroundPanel}
-                          </details>
-                          <details
-                            className="right-inspector-section"
-                            data-testid="right-inspector-layer-section"
-                          >
-                            <summary>图层</summary>
-                            {orderPanel}
-                          </details>
-                        </div>
-                      ) : !portraitEmptyState ? (
-                        <>
-                          {backgroundPanel}
-                          {transformPanel}
-                          {orderPanel}
-                        </>
-                      ) : null}
-                    </>
-                  )}
+                  {graphicPropertiesSections}
                 </>
                 )
                 )
@@ -1418,19 +1200,13 @@ export function RightInspector({
   // stable mount below this switch while a Graphic target is pinned.
   const inspectorContent = dialogueMode ? (
     <>
-      {landscapePresentation ? inspectorHeading : null}
+      {inspectorHeading}
       <DialogueInspector
         key={JSON.stringify([projectInstance, currentShotId, selectedDialogueId])}
         dialogueId={selectedDialogueId!}
-        docked={embedded && landscapePresentation}
+        docked
         readOnly={editingSuspended}
-        presentation={
-          landscapePresentation
-            ? 'landscape'
-            : compact
-              ? 'properties'
-              : 'inspector'
-        }
+        presentation="landscape"
       />
     </>
   ) : audioClip && snapshot && currentShot ? (
@@ -1457,7 +1233,7 @@ export function RightInspector({
       {inspectorHeading}
       <BatchPropertyControls snapshot={snapshot} shotId={currentShot.id}
         ids={selectedLayerIds} primaryId={selectedLayerId} timeMs={motionUi.currentTimeMs}
-        autoKey={motionUi.layerMotionAutoKey} suspended={editingSuspended || (!embedded && !drawerOpen)} />
+        autoKey={motionUi.layerMotionAutoKey} suspended={editingSuspended} />
       {!layerListDocked && <ShotLayerListPanel onFocusParentBinding={focusLayerParentBinding} />}
       {batchLayerControls}
     </>
@@ -1473,112 +1249,30 @@ export function RightInspector({
     </>
   );
 
-  if (embedded) {
-    return (
-      <aside
-        aria-labelledby="right-inspector-heading"
-        className="right-inspector right-inspector-compact right-inspector-drawer-open right-inspector-embedded"
-        data-background-layer-id={backgroundLayerId}
-        data-drawer-open="true"
-        data-inspector-mode={dialogueMode ? 'subtitle' : 'properties'}
-        data-presentation="embedded"
-        data-selected-layer-id={selectedLayerId ?? ''}
-        data-selection-state={batchMode ? 'multiple' : selection.state}
-        data-testid="right-inspector"
-      >
-        <span
-          aria-hidden="true"
-          className="right-inspector-measurement-hook"
-          data-testid={LEGACY_REGION_TEST_ID}
-        />
-        <div
-          className="right-inspector-drawer right-inspector-drawer-embedded"
-          data-ordinary-image={ordinaryImage || undefined}
-          data-graphic-instance={graphicInstance || undefined}
-          data-compact-inspector={dockedGroupTarget || undefined}
-          ref={drawerRef}
-          onScroll={scrollContext ? event => { propertiesScrollTop.current[scrollContext] = event.currentTarget.scrollTop; } : undefined}
-          data-testid="right-inspector-drawer"
-          id="right-inspector-drawer"
-        >
-          <InspectorNumericFields.Provider value={true}>{inspectorContent}{inspectorBody}</InspectorNumericFields.Provider>
-        </div>
-      </aside>
-    );
-  }
-
   return (
     <aside
       aria-labelledby="right-inspector-heading"
-      className={`right-inspector${narrow ? ' right-inspector-compact' : ''}${
-        drawerOpen ? ' right-inspector-drawer-open' : ''
-      }`}
+      className="right-inspector right-inspector-compact right-inspector-drawer-open right-inspector-embedded"
       data-background-layer-id={backgroundLayerId}
-      data-drawer-open={drawerOpen}
+      data-drawer-open="true"
       data-inspector-mode={dialogueMode ? 'subtitle' : 'properties'}
-      data-narrow={narrow ? 'true' : 'false'}
-      data-presentation={
-        landscapePresentation
-          ? 'landscape'
-          : compact
-            ? 'compact'
-            : 'default'
-      }
+      data-presentation="embedded"
       data-selected-layer-id={selectedLayerId ?? ''}
       data-selection-state={batchMode ? 'multiple' : selection.state}
       data-testid="right-inspector"
     >
-      <span
-        aria-hidden="true"
-        className="right-inspector-measurement-hook"
-        data-testid={LEGACY_REGION_TEST_ID}
-      />
-      {narrow ? (
-        <>
-          <button
-            ref={railRef}
-            aria-controls="right-inspector-drawer"
-            aria-expanded={drawerOpen}
-            aria-label={
-              drawerOpen
-                ? `收起${inspectorModeLabel}`
-                : `打开${inspectorModeLabel}`
-            }
-            className="inspector-rail-handle"
-            data-testid="inspector-rail-handle"
-            onClick={() => setDrawerOpen(!drawerOpen)}
-            type="button"
-          >
-            <DecorativeIcon
-              className="inspector-rail-icon"
-              icon={SlidersHorizontal}
-              size={18}
-              strokeWidth={1.9}
-            />
-            <strong className="inspector-rail-label">
-              {dialogueMode ? '字幕' : '属性'}
-            </strong>
-            <span
-              aria-hidden="true"
-              className="inspector-rail-chevron"
-            >
-              {drawerOpen ? '›' : '‹'}
-            </span>
-          </button>
-          <div
-            ref={drawerRef}
-            tabIndex={-1}
-            className="right-inspector-drawer"
-            data-testid="right-inspector-drawer"
-            id="right-inspector-drawer"
-          >
-            {inspectorContent}
-            {inspectorBody}
-          </div>
-        </>
-      ) : (
-        <>{inspectorContent}{inspectorBody}</>
-      )}
+      <div
+        className="right-inspector-drawer right-inspector-drawer-embedded"
+        data-ordinary-image={ordinaryImage || undefined}
+        data-graphic-instance={graphicInstance || undefined}
+        data-compact-inspector={dockedGroupTarget || undefined}
+        ref={drawerRef}
+        onScroll={scrollContext ? event => { propertiesScrollTop.current[scrollContext] = event.currentTarget.scrollTop; } : undefined}
+        data-testid="right-inspector-drawer"
+        id="right-inspector-drawer"
+      >
+        <InspectorNumericFields.Provider value={true}>{inspectorContent}{inspectorBody}</InspectorNumericFields.Provider>
+      </div>
     </aside>
   );
 }

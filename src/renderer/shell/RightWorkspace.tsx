@@ -10,7 +10,6 @@ import {
 } from 'react';
 import {
   MessageCircleMore,
-  SlidersHorizontal,
   Video,
   Wrench,
   type LucideIcon,
@@ -26,12 +25,11 @@ import type { Project } from '../../domain';
 export type RightActivity = 'subtitles' | 'properties' | 'tools';
 
 const RIGHT_ACTIVITIES: readonly {
-  id: RightActivity;
+  id: Exclude<RightActivity, 'properties'>;
   label: string;
   icon: LucideIcon;
 }[] = [
   { id: 'subtitles', label: '对白', icon: MessageCircleMore },
-  { id: 'properties', label: '属性', icon: SlidersHorizontal },
   { id: 'tools', label: '工具', icon: Wrench },
 ];
 
@@ -43,7 +41,6 @@ export function getNextRightActivity(
 }
 
 export interface RightWorkspaceHandle {
-  openPropertiesIfIdle(): void;
   closeForPropertyFocus(): void;
 }
 
@@ -51,7 +48,6 @@ export interface RightWorkspaceProps {
   ref?: Ref<RightWorkspaceHandle>;
   children?: ReactNode;
   autoCameraEnabled: boolean;
-  docked?: boolean;
   panelVisible?: boolean;
   dialogueAuditionEnabled?: boolean;
   /** Clears the suspended subtitle draft when the open project instance changes. */
@@ -65,7 +61,6 @@ export function RightWorkspace({
   ref,
   children,
   autoCameraEnabled,
-  docked = false,
   panelVisible = true,
   dialogueAuditionEnabled = true,
   projectInstanceId = null,
@@ -92,7 +87,6 @@ export function RightWorkspace({
   }, [cancelDrag]);
 
   useImperativeHandle(ref, () => ({
-    openPropertiesIfIdle: () => setActiveActivity((current) => current ?? 'properties'),
     closeForPropertyFocus() {
       if (!activeActivity) return;
       skipTriggerFocus.current = true;
@@ -140,7 +134,7 @@ export function RightWorkspace({
     >
       <div
         ref={surfaceRef}
-        aria-label={`${RIGHT_ACTIVITIES.find((item) => item.id === activeActivity)?.label ?? ''}工作区`}
+        aria-label={`${activeActivity === 'properties' ? '属性' : RIGHT_ACTIVITIES.find((item) => item.id === activeActivity)?.label ?? ''}工作区`}
         className="right-workspace-surface"
         data-active-activity={activeActivity ?? 'none'}
         data-testid="right-workspace-surface"
@@ -168,14 +162,7 @@ export function RightWorkspace({
           </div>
         ) : null}
         {activeActivity === 'properties' ? (
-          <RightInspector
-            drawerOpen
-            embedded
-            onDrawerOpenChange={(open) => {
-              if (!open) closeSurface();
-            }}
-            shellMode="landscape"
-          />
+          <RightInspector onClose={closeSurface} editingSuspended={!panelVisible || !dialogueAuditionEnabled} />
         ) : activeActivity === 'tools' ? (
           <ProjectToolsDrawer
             onClose={closeSurface}
@@ -190,7 +177,7 @@ export function RightWorkspace({
           className="right-activity-rail"
           data-testid="right-activity-rail"
         >
-          {RIGHT_ACTIVITIES.filter(({ id }) => !docked || id !== 'properties').map((activity) => {
+          {RIGHT_ACTIVITIES.map((activity) => {
             const active = activity.id === activeActivity;
             return (
               <button

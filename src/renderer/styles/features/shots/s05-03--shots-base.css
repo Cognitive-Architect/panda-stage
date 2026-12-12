@@ -13,8 +13,6 @@
 .shot-manager-heading,
 .shot-manager-heading > div:last-child,
 .shot-list-heading,
-.shot-editor-heading,
-.shot-editor-actions,
 .shot-fields label > span,
 .shot-entity-summary,
 .shot-entity-summary > div {
@@ -23,14 +21,12 @@
 }
 
 .shot-manager-heading,
-.shot-list-heading,
-.shot-editor-heading {
+.shot-list-heading {
   justify-content: space-between;
 }
 
 .shot-manager-heading h2,
-.shot-list-heading h3,
-.shot-editor-heading h3 {
+.shot-list-heading h3 {
   margin: 0;
 }
 
@@ -45,9 +41,7 @@
   font-size: 11px;
 }
 
-.shot-manager-heading button,
-.shot-editor button,
-.shot-create-form button {
+.shot-manager-heading button {
   padding: 8px 11px;
 }
 
@@ -58,8 +52,7 @@
   gap: 12px;
 }
 
-.shot-list,
-.shot-editor {
+.shot-list {
   min-width: 0;
   padding: 14px;
   border: 1px solid rgb(255 255 255 / 9%);
@@ -169,8 +162,7 @@
   font-size: 8px;
 }
 
-.shot-list-empty,
-.shot-editor-empty {
+.shot-list-empty {
   display: grid;
   min-height: 170px;
   color: #8fa096;
@@ -179,8 +171,7 @@
   text-align: center;
 }
 
-.shot-list-empty p,
-.shot-editor-empty p {
+.shot-list-empty p {
   max-width: 360px;
   margin: 0;
   font-size: 11px;
@@ -243,18 +234,11 @@
   color: #708078;
 }
 
-.shot-create-form,
 .shot-fields {
   display: grid;
   gap: 9px;
 }
 
-.shot-create-form {
-  padding-top: 12px;
-  border-top: 1px solid rgb(255 255 255 / 8%);
-}
-
-.shot-create-form label,
 .shot-fields label {
   display: grid;
   color: #93a49a;
@@ -262,7 +246,6 @@
   font-size: 10px;
 }
 
-.shot-create-form input,
 .shot-fields input {
   width: 100%;
   min-width: 0;
@@ -274,13 +257,6 @@
   font: inherit;
 }
 
-.shot-editor {
-  display: grid;
-  align-content: start;
-  gap: 14px;
-}
-
-.shot-editor-actions,
 .shot-fields label > span {
   gap: 8px;
 }
@@ -295,26 +271,10 @@
   min-height: 44px;
 }
 
-.shot-editor-actions {
-  flex-wrap: wrap;
-  justify-content: flex-end;
-}
-
 .shot-delete-button {
   border-color: rgb(232 126 112 / 35%);
   color: #ffd7d2;
   background: rgb(124 46 37 / 44%);
-}
-
-.shot-editor-body {
-  display: grid;
-  grid-template-columns: minmax(190px, 0.8fr) minmax(260px, 1.2fr);
-  gap: 14px;
-}
-
-.shot-editor-body > .shot-thumbnail,
-.shot-editor-body > .shot-thumbnail-placeholder {
-  min-height: 210px;
 }
 
 .shot-fields label > span input {

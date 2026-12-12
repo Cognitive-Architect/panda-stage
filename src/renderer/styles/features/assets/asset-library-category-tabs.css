@@ -80,32 +80,3 @@
     white-space: nowrap;
   }
 }
-
-@media (min-width: 901px) {
-  .editor-layout[data-shell-mode='landscape']
-    .resource-activity-dock-landscape[data-active-activity='assets']
-    .asset-library[data-asset-library-presentation='landscape']
-    .asset-category-tabs {
-    display: flex;
-    min-width: 0;
-    width: auto;
-    flex: 0 0 auto;
-    flex-direction: row;
-    gap: 6px;
-    overflow-x: auto;
-    overflow-y: hidden;
-  }
-
-  .editor-layout[data-shell-mode='landscape']
-    .resource-activity-dock-landscape[data-active-activity='assets']
-    .asset-library[data-asset-library-presentation='landscape']
-    .asset-category-tabs button {
-    min-width: max-content;
-    min-height: 44px;
-    padding: 6px 10px;
-    flex: 1 0 max-content;
-    gap: 8px;
-    justify-content: space-between;
-    white-space: nowrap;
-  }
-}

@@ -4,7 +4,7 @@ import { isImeComposingEvent } from '../../ui/keyboard';
 import {
   SHOT_CREATE_DEFAULT_DURATION_MS,
   SHOT_CREATE_DURATION_PRESETS_MS,
-} from './ShotCreateForm';
+} from './shotCreateDuration';
 import { parseStrictShotDurationMs } from './shotObjectEditing';
 
 export interface ShotInlineCreateDraft {
