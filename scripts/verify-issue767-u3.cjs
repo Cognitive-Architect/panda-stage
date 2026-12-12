@@ -1769,7 +1769,7 @@ async function main() {
   runtime.runRoot = join(runtime.acceptanceRoot, `run-${runtime.runId}`);
   runtime.userData = join(runtime.runRoot, 'electron-user-data');
   runtime.projectParent = join(runtime.acceptanceRoot, 'projects');
-  runtime.repoEvidenceDir = join(runtime.repositoryRoot, 'docs', 'evidence', 'issue-767-u3', `run-${runtime.runId}`);
+  runtime.repoEvidenceDir = join(runtime.repositoryRoot, 'dist', 'verification', 'issue-767-u3', `run-${runtime.runId}`);
   for (const directory of [runtime.runRoot, runtime.userData, runtime.projectParent, runtime.repoEvidenceDir]) mkdirSync(directory, { recursive: true });
   runtime.sourcePaths = {
     bluehair: findSample(sourceRoot, '蓝发修仙女.fla'),

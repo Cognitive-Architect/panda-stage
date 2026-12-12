@@ -50,23 +50,8 @@ describe('EditorShell Stage 2-B composition contract', () => {
     expect(styles).toMatch(/\.workbench-timeline \.timeline-ruler\s*\{[^}]*position: sticky;/u);
   });
 
-  it('retains the recorded legacy Electron selector contracts', () => {
-    const issue102Receipt = readSource('scripts/verify-issue102-task4.cjs');
-    const issue109Receipt = readSource(
-      'scripts/verify-issue109-resource-workspace.cjs',
-    );
+  it('lets the retained Day24 Electron diagnostic exit explicitly', () => {
     const day24Receipt = readSource('scripts/verify-day24.cjs');
-
-    expect(issue102Receipt).toContain('editorMinimumHeight');
-    for (const receipt of [issue102Receipt, issue109Receipt]) {
-      expect(receipt).toContain(
-        "bottom: box('[data-testid=\"bottom-workspace\"]')",
-      );
-      expect(receipt).toContain('assertCompactBottom');
-      expect(receipt).toContain('scrollWidth <= sample.historyMetrics.clientWidth + 1');
-      expect(receipt).toContain('app.exit(exitCode)');
-      expect(receipt).not.toContain('bottom-workspace-placeholder');
-    }
     expect(day24Receipt).toContain('.then(() => app.exit(0))');
     expect(day24Receipt).not.toContain('.then(() => app.quit())');
   });
@@ -399,8 +384,8 @@ describe('EditorShell Stage 2-B composition contract', () => {
     expect(quickActions).not.toContain('editorProjectStore');
     expect(thumbnail).not.toContain('画布预览将在后续版本提供');
     expect(styles).toContain('shot-list-item-selected');
-    expect(styles).toContain('shot-quick-actions');
-    expect(styles).toContain('.right-workspace-surface');
+    const dockedStyles = readSource('src/renderer/styles/shell/layout/editor-workbench.css');
+    expect(dockedStyles).toContain('.workbench-properties .right-workspace-surface');
     expect(styles).not.toContain('shot-list-item-context');
   });
 });

@@ -73,7 +73,6 @@ describe('Issue #363 landscape Asset Library presentation', () => {
   it('scopes the visual polish to landscape without changing the existing owners', () => {
     const dock = source('src/renderer/shell/ResourceActivityDock.tsx');
     const library = source('src/renderer/features/assets/AssetLibrary.tsx');
-    const styles = source('src/renderer/styles.css');
 
     expect(dock).toContain('showLandscapeAssetActionGroup');
     expect(dock).toContain("data-resource-action-group=");
@@ -83,10 +82,5 @@ describe('Issue #363 landscape Asset Library presentation', () => {
     expect(library).toContain('const usageApplies = compactImport ? workbenchUsageApplies : true;');
     expect(library).toContain("filterAssetLibraryItems(items, searchQuery, usageApplies ? usageFilter : 'all')");
     expect(library).toContain('paginateAssetLibraryEntries(visibleItems, currentPage)');
-    expect(styles).toContain("data-asset-library-presentation='landscape'");
-    expect(styles).toContain('background: #0b120e;');
-    expect(styles).toContain('.asset-card-audio-placeholder::before');
-    expect(styles).toContain('.asset-card-selected::after');
-    expect(styles).toContain('.asset-library-pagination');
   });
 });

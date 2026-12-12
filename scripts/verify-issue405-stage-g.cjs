@@ -1096,7 +1096,6 @@ async function main() {
            'scripts/verify-issue396-stage-d.cjs',
            'scripts/verify-issue399-stage-e.cjs',
            'package.json',
-          'scripts/verification-manifest.json',
         ],
         STAGE_G_BASELINE_READ: true,
         STAGE_G_DOC_PR: '#404',

@@ -44,18 +44,4 @@ describe('Issue #338 portrait Properties refinement', () => {
     expect(transform).not.toContain('setProject');
   });
 
-  it('scopes the flattened hierarchy and touch controls to Cloud Touch portrait', () => {
-    const styles = source('src/renderer/styles/shell/right-workspace/s08-03--portrait-properties-flatten.css');
-    const issue338Styles = styles.slice(styles.indexOf('/* Issue #338:'));
-
-    expect(issue338Styles).toContain(
-      ".editor-shell[data-editor-device-mode='cloud-touch'][data-editor-shell-layout='portrait']",
-    );
-    expect(issue338Styles).toContain('border: 0;');
-    expect(issue338Styles).toContain('min-height: 44px;');
-    expect(issue338Styles).toContain('.right-inspector-heading-close');
-    expect(issue338Styles).toContain('.layer-transform-stepper');
-    expect(issue338Styles).toContain("content: '›';");
-    expect(issue338Styles).not.toContain("data-editor-shell-layout='landscape'");
-  });
 });

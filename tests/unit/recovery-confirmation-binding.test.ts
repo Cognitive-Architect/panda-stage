@@ -13,7 +13,10 @@ import {
   EditorProjectStore,
   editorProjectStore,
 } from '../../src/renderer/stores/EditorProjectStore';
+import { selectionStore } from '../../src/renderer/stores/selectionStore';
+import { shotStore } from '../../src/renderer/stores/shotStore';
 import type { ProjectSessionApi } from '../../src/renderer/features/recovery/ProjectSessionController';
+import type { ProjectOperationResponse, ProjectSaveRequest } from '../../src/shared/project-api';
 import type { RecoveryCandidate } from '../../src/shared/recovery-api';
 
 const PROJECT_A_ROOT = 'D:\\projects\\r09-a.pandastage';
@@ -162,7 +165,10 @@ function createWindowMock(options: {
           },
         };
       }),
-      save: vi.fn(async () => ({ ok: true as const })),
+      save: vi.fn(async ({ project, projectRoot }: ProjectSaveRequest): Promise<ProjectOperationResponse> => ({
+        ok: true,
+        value: { project, projectRoot, projectFilePath: `${projectRoot}/project.json`, migrated: false, sourceVersion: PROJECT_SCHEMA_VERSION },
+      })),
     },
     assets: {
       choose: vi.fn(),
@@ -279,7 +285,80 @@ describe('Recovery confirmation target binding in EditorShell (#1611 R09)', () =
     container?.remove();
     container = null;
     editorProjectStore.clear();
+    selectionStore.clear();
     delete (window as { pandaStage?: unknown }).pandaStage;
+  });
+
+  it('#1690 preserves editing through Project Center and retries a failed save-and-close', async () => {
+    const { pandaStage } = createWindowMock({
+      openProject: () => PROJECT_A,
+      detectCandidate: () => null,
+    });
+    (window as { pandaStage?: unknown }).pandaStage = pandaStage;
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(createElement(EditorShell));
+      await flushMicrotasks();
+    });
+    const byTestId = (id: string) => document.querySelector<HTMLElement>(`[data-testid="${id}"]`);
+    const click = async (id: string) => {
+      const element = byTestId(id);
+      expect(element, id).not.toBeNull();
+      await act(async () => {
+        element!.click();
+        await flushMicrotasks(12);
+      });
+    };
+    await click('open-project');
+    const shot = PROJECT_A.shots[0]!;
+    const layer = shot.layers.find((candidate) => candidate.id !== shot.backgroundLayerId)!;
+    await act(async () => {
+      shotStore.select(shot.id);
+      selectionStore.select(layer.id);
+      editorProjectStore.updateProject({ ...PROJECT_A, name: 'Unsaved roundtrip' }, 'Rename project');
+      await flushMicrotasks();
+    });
+    const snapshot = editorProjectStore.getSnapshot();
+    const history = editorProjectStore.history.getSnapshot();
+    expect(snapshot?.dirty).toBe(true);
+    expect(history.undoCount).toBe(1);
+    expect(selectionStore.getSelectedLayerId()).toBe(layer.id);
+    const openFileMenu = async () => {
+      const menu = byTestId('workbench-file-menu');
+      expect(menu).not.toBeNull();
+      await act(async () => {
+        menu!.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+        await flushMicrotasks();
+      });
+    };
+    await openFileMenu();
+    await click('quick-action-home');
+    expect(byTestId('project-center-current-project')?.textContent).toContain('Unsaved roundtrip');
+    await click('return-to-editor');
+    expect(byTestId('editor-body')).not.toBeNull();
+    expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+    expect(editorProjectStore.history.getSnapshot()).toEqual(history);
+    expect(shotStore.getCurrentShotId()).toBe(shot.id);
+    expect(selectionStore.getSelectedLayerId()).toBe(layer.id);
+    expect(pandaStage.project.open).toHaveBeenCalledOnce();
+
+    pandaStage.project.save.mockResolvedValueOnce({
+      ok: false, error: { code: 'SAVE_FAILED', message: '测试磁盘写入失败', projectRoot: PROJECT_A_ROOT },
+    });
+    await openFileMenu();
+    await click('quick-action-close');
+    await click('close-confirm-save');
+    expect(byTestId('close-confirm-status')?.textContent).toContain('测试磁盘写入失败');
+    expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+    expect(editorProjectStore.history.getSnapshot()).toEqual(history);
+
+    await click('close-confirm-save');
+    expect(pandaStage.project.save).toHaveBeenCalledTimes(2);
+    expect(editorProjectStore.getSnapshot()).toBeNull();
+    expect(byTestId('close-confirm-dialog')).toBeNull();
+    expect(byTestId('project-center-current-project')).toBeNull();
   });
 
   it('auto-invalidates dirty overwrite confirmation on edit or candidate switch in real EditorShell and executes only for stable target', async () => {

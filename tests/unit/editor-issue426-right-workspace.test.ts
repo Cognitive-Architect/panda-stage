@@ -49,14 +49,14 @@ describe('Issue #426 unified Right Workspace R1', () => {
 
   it('keeps embedded Properties scrolling inside the docked surface', () => {
     const workspace = source('src/renderer/shell/RightWorkspace.tsx');
-    const styles = source('src/renderer/styles.css');
+    const styles = source('src/renderer/styles/shell/layout/editor-workbench.css');
 
     expect(workspace).toContain("data-active-activity={activeActivity ?? 'none'}");
     expect(styles).toMatch(
-      /\.right-workspace-surface\[data-active-activity='properties'\]\s*\{\s*overflow-y:\s*hidden;/u,
+      /\.workbench-properties \.right-workspace-surface\s*\{[^}]*overflow:\s*auto;/u,
     );
     expect(styles).toMatch(
-      /\.right-inspector-drawer-embedded\s*\{[\s\S]*?height:\s*100%;[\s\S]*?min-height:\s*0;[\s\S]*?overflow-y:\s*auto;/u,
+      /\.workbench-properties :is\(\.right-inspector-embedded, \.right-inspector-drawer-embedded\)\s*\{[^}]*overflow:\s*auto;/u,
     );
   });
 
@@ -92,29 +92,6 @@ describe('Issue #426 unified Right Workspace R1', () => {
     expect(verifiers[2]).not.toContain('inspector-rail-handle');
     expect(verifiers[2]).toContain(
       "if (details instanceof HTMLDetailsElement) details.open = true;",
-    );
-
-    const task2Verifier = source('scripts/verify-issue102-task2.cjs');
-    expect(task2Verifier).toContain('right-activity-rail-properties');
-    expect(task2Verifier).toContain("dataset.activeActivity === 'none'");
-    expect(task2Verifier).not.toContain('inspector-rail-handle');
-
-    for (const path of [
-      'scripts/verify-issue102-task4.cjs',
-      'scripts/verify-issue109-resource-workspace.cjs',
-    ]) {
-      const layoutVerifier = source(path);
-      expect(layoutVerifier).toContain(
-        "rightRail: box('[data-testid=\"right-activity-rail\"]')",
-      );
-      expect(layoutVerifier).not.toContain('inspector-rail-handle');
-      expect(layoutVerifier).not.toContain('right-inspector-placeholder');
-    }
-    const resourceVerifier = source(
-      'scripts/verify-issue109-resource-workspace.cjs',
-    );
-    expect(resourceVerifier).toContain(
-      'sample.bottom.height >= 162 && sample.bottom.height <= 300',
     );
   });
 });

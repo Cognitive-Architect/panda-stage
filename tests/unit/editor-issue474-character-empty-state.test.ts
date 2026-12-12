@@ -59,7 +59,6 @@ describe('Issue #475/#478 landscape Character empty state', () => {
     const list = source(
       'src/renderer/features/characters/CharacterList.tsx',
     );
-    const styles = source('src/renderer/styles.css');
 
     expect(dock).toContain('character-list-landscape');
     expect(list).toContain("presentation === 'landscape' && mode === 'list'");
@@ -73,16 +72,5 @@ describe('Issue #475/#478 landscape Character empty state', () => {
     expect(list).not.toContain('src="/character-empty-angry.png"');
     expect(list).toContain('normalAssetId !== angryAssetId');
     expect(list).toContain('onCreate({');
-    expect(styles).toContain(
-      "data-resource-header-layout='character-list-landscape'",
-    );
-    expect(styles).not.toContain('.character-empty-state-anchor');
-    expect(styles).toContain('.character-empty-state-bridge');
-    expect(styles).toContain('.character-empty-state-examples');
-    expect(styles).toContain('.character-empty-state-example img');
-    expect(styles).toContain('max-width: 360px');
-    expect(styles).toContain('width: 116px');
-    expect(styles).toContain('object-fit: contain');
-    expect(styles).not.toContain('character-empty-state button');
   });
 });

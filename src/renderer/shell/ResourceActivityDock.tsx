@@ -46,7 +46,6 @@ import {
 } from '../features/characters/characterAssemblyPreview';
 import { ShotManager } from '../features/shots/ShotManager';
 import type {
-  ShotEditorPresentation,
   ShotWorkspaceView,
 } from '../features/shots/ShotManager';
 import {
@@ -122,8 +121,6 @@ export interface ResourceActivityDockProps {
   flaCharacterRecoveryBusy?: boolean;
   onFlaCharacterImportStart?(): void;
   onFlaCharacterCommitStateChange?(committing: boolean): void;
-  /** Hide redundant section labels only for portrait resource surfaces. */
-  hideSectionLabels?: boolean;
 }
 
 const ACTIVITIES: readonly {
@@ -203,7 +200,6 @@ export function ResourceActivityDock({
   flaCharacterRecoveryBusy,
   onFlaCharacterImportStart,
   onFlaCharacterCommitStateChange,
-  hideSectionLabels = false,
 }: ResourceActivityDockProps): React.JSX.Element {
   const landscapePresentation = presentation === 'landscape';
   const [internalActivity, setInternalActivity] =
@@ -465,14 +461,7 @@ export function ResourceActivityDock({
         '资源';
   const hideAssetBrowserHeading =
     activeActivity === 'assets' && assetView === 'browser';
-  const hideLocalActivityTabs =
-    landscapePresentation ||
-    (hideSectionLabels &&
-      (activeActivity === 'shots' || activeActivity === 'assets'));
-  const hidePortraitAssetsChrome =
-    hideSectionLabels && activeActivity === 'assets';
-  const showPortraitAssetActionGroup =
-    hidePortraitAssetsChrome && assetView === 'browser';
+  const hideLocalActivityTabs = landscapePresentation;
   const showLandscapeAssetActionGroup =
     (landscapePresentation || docked) &&
     activeActivity === 'assets' &&
@@ -512,10 +501,6 @@ export function ResourceActivityDock({
     landscapePresentation &&
     activeActivity === 'characters' &&
     characterView === 'create';
-  const hidePortraitShotChrome =
-    hideSectionLabels && activeActivity === 'shots' && !landscapePresentation;
-  const shotEditorPresentation: ShotEditorPresentation =
-    hidePortraitShotChrome ? 'portrait' : 'default';
 
   const startImport = (kind: 'files' | 'fla' | 'project') => {
     if (flaCharacterImportCommittingRef.current) return;
@@ -621,7 +606,6 @@ export function ResourceActivityDock({
   return (
     <section
       aria-label={
-        hidePortraitShotChrome ||
         collapseLandscapeCharacterDetailHeader ||
         useDirectLandscapeShotWorkspaceLabel ||
         useDirectCharacterWorkspaceLabel ||
@@ -630,7 +614,6 @@ export function ResourceActivityDock({
           : undefined
       }
       aria-labelledby={
-        hidePortraitShotChrome ||
         collapseLandscapeCharacterDetailHeader ||
         useDirectLandscapeShotWorkspaceLabel ||
         useDirectCharacterWorkspaceLabel ||
@@ -753,12 +736,11 @@ export function ResourceActivityDock({
                   : undefined
             }
           >
-            {hidePortraitShotChrome ||
-            hideAssetBrowserHeading ||
+            {hideAssetBrowserHeading ||
             useDirectLandscapeShotWorkspaceLabel ||
             useDirectCharacterWorkspaceLabel ? null : (
               <div>
-                {hideSectionLabels || landscapePresentation ? (
+                {landscapePresentation ? (
                   <h2 id="resource-activity-heading">{activeLabel}</h2>
                 ) : (
                   <h2 id="resource-activity-heading">{activeLabel}工作区</h2>
@@ -776,9 +758,7 @@ export function ResourceActivityDock({
                         ? 'character-list-landscape'
                       : landscapeShotHeaderLayout
                         ? landscapeShotHeaderLayout
-                        : showPortraitAssetActionGroup
-                          ? 'asset-browser-portrait'
-                          : undefined
+                        : undefined
               }
             >
               {showCharacterCreateModeSelector ? (
@@ -796,9 +776,7 @@ export function ResourceActivityDock({
                     data-resource-action-layout={
                       showLandscapeAssetActionGroup
                         ? 'asset-browser-landscape'
-                        : showPortraitAssetActionGroup
-                          ? 'asset-browser'
-                          : undefined
+                        : undefined
                     }
                     data-testid="resource-primary-action"
                     disabled={flaCharacterImportCommitting}
@@ -863,35 +841,7 @@ export function ResourceActivityDock({
                   </button>
                 </>
               ) : null}
-              {showPortraitAssetActionGroup ? (
-                <>
-                  <button
-                    aria-label="导入 FLA"
-                    className="resource-activity-fla-action"
-                    data-resource-action="assets-import-fla"
-                    data-testid="resource-asset-import-fla"
-                    disabled={flaCharacterImportCommitting}
-                    onClick={() => startImport('fla')}
-                    type="button"
-                  >
-                    <DecorativeIcon icon={FileArchive} size={18} />
-                    <span>导入 FLA</span>
-                  </button>
-                  <button
-                    aria-label="从其他工程导入"
-                    className="resource-activity-fla-action"
-                    data-resource-action="assets-import-project"
-                    data-testid="resource-asset-import-project"
-                    disabled={flaCharacterImportCommitting}
-                    onClick={() => startImport('project')}
-                    type="button"
-                  >
-                    <DecorativeIcon icon={FolderInput} size={18} />
-                    <span>从其他工程导入</span>
-                  </button>
-                </>
-              ) : null}
-              {docked || hidePortraitAssetsChrome || hidePortraitShotChrome ? null : (
+              {docked ? null : (
                 <button
                   aria-label="关闭资源工作区"
                   className={`resource-activity-close${showCharacterCreateModeSelector ? ' resource-activity-create-close' : ''}`}
@@ -972,17 +922,11 @@ export function ResourceActivityDock({
                 onCreateCharacterFromGraphic={onCreateCharacterFromGraphic}
                 onGraphicCharacterCreated={handleGraphicCharacterCreated}
                 onViewChange={setAssetView}
-                presentation={
-                  landscapePresentation
-                    ? 'landscape'
-                    : hidePortraitAssetsChrome
-                      ? 'portrait'
-                      : 'default'
-                }
+                presentation={landscapePresentation ? 'landscape' : 'default'}
                 snapshot={snapshot}
                 view={assetView}
                 showFlaAction={
-                  !docked && !hidePortraitAssetsChrome && !landscapePresentation
+                  !docked && !landscapePresentation
                 }
               />
               </div>
@@ -1003,7 +947,6 @@ export function ResourceActivityDock({
                     docked ? 'docked' : landscapePresentation ? 'landscape' : 'default'
                   }
                   inlineCreateRequestToken={shotInlineCreateRequest}
-                  shotEditorPresentation={shotEditorPresentation}
                   snapshot={snapshot}
                   templateCreateRequestToken={shotTemplateCreateRequest}
                   view={shotView}

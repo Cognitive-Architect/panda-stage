@@ -18,15 +18,13 @@ describe('Issue #331 landscape resource drawers', () => {
     expect(dock).toContain('presentation?: ResourceActivityPresentation');
     expect(dock).toContain('resource-activity-rail');
     expect(dock).toContain('data-testid="resource-activity-rail"');
-    expect(dock).toContain('landscapePresentation ||');
+    expect(dock).toContain('const hideLocalActivityTabs = landscapePresentation;');
     expect(dock).toContain('{hideLocalActivityTabs ? null : (');
     expect(dock).not.toContain('auxiliaryContent');
     expect(dock).not.toContain('showCompatibility');
     expect(dock).not.toContain('resource-activity-auxiliary');
     expect(dock).not.toContain('resource-activity-secondary-tools');
-    expect(left).toContain(
-      "presentation={shellMode === 'landscape' ? 'landscape' : 'default'}",
-    );
+    expect(left).not.toContain('shellMode');
   });
 
   it('keeps Shot, Asset and Character behavior on their existing owners', () => {
@@ -64,18 +62,6 @@ describe('Issue #331 landscape resource drawers', () => {
   it('limits landscape changes to presentation and keeps navigation project-neutral', () => {
     const dock = source('src/renderer/shell/ResourceActivityDock.tsx');
     const left = source('src/renderer/shell/LeftWorkspace.tsx');
-    const styles = source('src/renderer/styles.css');
-    const scope =
-      ".editor-layout[data-shell-mode='landscape']\n  .resource-activity-dock-landscape";
-
-    expect(styles).toContain(`${scope}\n  .resource-activity-rail`);
-    expect(styles).toContain(`${scope}\n  .resource-activity-surface`);
-    expect(styles).toContain('left: 64px;');
-    expect(styles).toContain(`${scope}\n  .resource-activity-tabs`);
-    expect(styles).toContain('display: none;');
-    expect(styles).toContain(`${scope}\n  .resource-activity-body`);
-    expect(styles).toContain('overflow: visible;');
-    expect(styles).not.toContain('resource-activity-secondary-tools');
     expect(dock).not.toContain('updateProject');
     expect(left).not.toContain('editorProjectStore.updateProject');
   });

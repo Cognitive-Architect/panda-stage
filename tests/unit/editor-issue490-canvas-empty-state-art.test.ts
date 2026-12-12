@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 
@@ -6,21 +5,13 @@ function source(path: string): string {
   return readFileSync(path, 'utf8').replaceAll('\r\n', '\n');
 }
 
-function sha256(path: string): string {
-  return createHash('sha256').update(readFileSync(path)).digest('hex');
-}
-
 describe('Issue #490 Canvas empty-state artwork', () => {
   const canvas = source('src/renderer/features/canvas/CanvasStage.tsx');
 
-  it('keeps the maintainer PNG in the reference and renderer asset locations', () => {
-    expect(existsSync('docs/design/huabu.png')).toBe(true);
+  it('keeps a valid PNG at the canonical renderer asset path', () => {
     expect(
       existsSync('src/renderer/features/canvas/assets/canvas-empty-state.png'),
     ).toBe(true);
-    expect(sha256('src/renderer/features/canvas/assets/canvas-empty-state.png')).toBe(
-      sha256('docs/design/huabu.png'),
-    );
     expect(
       readFileSync('src/renderer/features/canvas/assets/canvas-empty-state.png')
         .subarray(0, 8),

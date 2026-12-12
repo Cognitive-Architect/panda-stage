@@ -69,20 +69,4 @@ describe('Issue #358 portrait Properties dialogue inspector', () => {
     expect(dialogue).toContain('dialogueStore.remove');
   });
 
-  it('limits the visual recomposition to Cloud Touch portrait Properties', () => {
-    const issue358 = source('src/renderer/styles/features/dialogue/properties/s09-02--portrait-properties-precision.css');
-
-    expect(issue358).toContain(
-      ".editor-shell[data-editor-device-mode='cloud-touch'][data-editor-shell-layout='portrait']",
-    );
-    expect(issue358).toContain(
-      ".editor-layout[data-active-workspace='properties']",
-    );
-    expect(issue358).toContain('.dialogue-inspector-properties');
-    expect(issue358).toContain('var(--ui-color-surface-work)');
-    expect(issue358).toContain('min-height: 48px;');
-    expect(issue358).toContain('dialogue-properties-actions');
-    expect(issue358).toContain('rgb(124 46 37 / 28%)');
-    expect(issue358).not.toContain("data-editor-shell-layout='landscape'");
-  });
 });

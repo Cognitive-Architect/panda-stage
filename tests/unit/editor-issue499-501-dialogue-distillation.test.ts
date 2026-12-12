@@ -5,7 +5,6 @@ import { describe, expect, it } from 'vitest';
 import exampleProject from '../../demo-project/project-v1.example.json';
 import { migrateProject } from '../../src/domain';
 import { CharacterIdentityPicker } from '../../src/renderer/features/characters/CharacterIdentity';
-import { readOrderedStylesheetSource } from '../helpers/read-stylesheet-source';
 
 function source(path: string): string {
   return readFileSync(path, 'utf8').replaceAll('\r\n', '\n');
@@ -16,7 +15,6 @@ describe('Issue #499–#501 New Dialogue Cut 2 distillation', () => {
   const identity = source(
     'src/renderer/features/characters/CharacterIdentity.tsx',
   );
-  const styles = readOrderedStylesheetSource();
 
   it('uses one concise unbound Character prompt only in the right workspace', () => {
     const project = migrateProject(exampleProject);
@@ -60,25 +58,13 @@ describe('Issue #499–#501 New Dialogue Cut 2 distillation', () => {
     expect(sheet).toContain('onClick={handleCloseAuthoring}');
   });
 
-  it('aligns the right-workspace CTA while preserving validation semantics', () => {
+  it('exposes the workspace CTA with validation and accessible copy', () => {
     const ctaStart = sheet.indexOf('data-testid="dialogue-add"');
     const ctaEnd = sheet.indexOf('</button>', ctaStart);
     const cta = sheet.slice(ctaStart, ctaEnd);
-    const issue501Styles = styles.slice(styles.lastIndexOf('/* Issue #501:'));
 
     expect(cta).toContain('disabled={!canAdd}');
     expect(cta).toContain('CirclePlus');
     expect(cta).toContain("rightWorkspace ? '创建字幕' : '新增字幕'");
-    expect(issue501Styles).toContain('position: sticky');
-    expect(issue501Styles).toContain('min-height: 52px;');
-    expect(issue501Styles).toContain('width: 100%;');
-    expect(issue501Styles).toContain('display: inline-flex;');
-    expect(issue501Styles).toContain(
-      'background: var(--ui-color-action-primary, #8ed9a2);',
-    );
-    expect(issue501Styles).toContain(
-      '.dialogue-authoring-submit:disabled',
-    );
-    expect(issue501Styles).toContain('background: #122018;');
   });
 });

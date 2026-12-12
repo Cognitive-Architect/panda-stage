@@ -1,13 +1,9 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { readOrderedStylesheetSource } from '../helpers/read-stylesheet-source';
 
 function source(path: string): string {
   return readFileSync(path, 'utf8').replaceAll('\r\n', '\n');
 }
-
-const LANDSCAPE_SCOPE =
-  ".editor-shell[data-editor-device-mode='cloud-touch'][data-editor-shell-layout='landscape']";
 
 function landscapeDialogueSource(dialogue: string): string {
   const start = dialogue.indexOf('if (landscapePresentation)');
@@ -80,24 +76,6 @@ describe('Issue #388 Stage C.1 landscape subtitle Properties polish', () => {
     expect(landscape).not.toContain('updateProject');
     expect(landscape).not.toContain('new DialogueSelectionStore');
     expect(landscape).not.toContain('new DialogueAuthoringDraft');
-  });
-
-  it('scopes density, touch, timecode and secondary-danger styling to Stage C.1', () => {
-    const styles = readOrderedStylesheetSource();
-    const stageC1 = styles.slice(styles.lastIndexOf('/* Issue #388:'));
-
-    expect(stageC1).toContain(LANDSCAPE_SCOPE);
-    expect(stageC1).toContain(
-      '.right-inspector-drawer:has(> .dialogue-inspector-landscape-properties)',
-    );
-    expect(stageC1).toContain('resize: none;');
-    expect(stageC1).toContain('color: transparent;');
-    expect(stageC1).toContain('caret-color: var(--ui-color-accent);');
-    expect(stageC1).toContain('min-height: var(--ui-touch-icon);');
-    expect(stageC1).toContain('background: transparent;');
-    expect(stageC1).not.toContain("data-editor-shell-layout='portrait'");
-    expect(stageC1).not.toContain("data-editor-shell-layout='desktop'");
-    expect(stageC1).not.toContain('rgb(124 46 37 / 28%)');
   });
 
   it('keeps the single inspector, selection, timing and drawer owners', () => {

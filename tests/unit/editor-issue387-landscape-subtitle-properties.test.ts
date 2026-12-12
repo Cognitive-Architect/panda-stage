@@ -7,9 +7,6 @@ function source(path: string): string {
   return readFileSync(path, 'utf8').replaceAll('\r\n', '\n');
 }
 
-const LANDSCAPE_SCOPE =
-  ".editor-shell[data-editor-device-mode='cloud-touch'][data-editor-shell-layout='landscape']";
-
 function landscapeDialogueSource(dialogue: string): string {
   const start = dialogue.indexOf('if (landscapePresentation)');
   const end = dialogue.indexOf(
@@ -108,46 +105,17 @@ describe('Issue #387 landscape subtitle Properties polish', () => {
     expect(landscape).not.toContain('lipSync');
   });
 
-  it('bounds copy and keeps the narrow drawer as the one scroll owner', () => {
-    const styles = source('src/renderer/styles.css');
-    const stageC = styles.slice(styles.lastIndexOf('/* Issue #387:'));
-
-    expect(stageC).toContain(LANDSCAPE_SCOPE);
-    expect(stageC).toContain(
-      '.right-inspector-drawer:has(> .dialogue-inspector-landscape-properties)',
-    );
-    expect(stageC).toContain('min-height: 88px;');
-    expect(stageC).toContain('max-height: 136px;');
-    expect(stageC).toContain('overflow-y: auto;');
-    expect(stageC).toContain(
-      'grid-template-columns: repeat(2, minmax(0, 1fr));',
-    );
-    expect(stageC).toContain('min-height: 44px;');
-    expect(stageC).toContain('dialogue-properties-actions');
-    expect(stageC).toContain('rgb(124 46 37 / 28%)');
-    expect(stageC).not.toContain("data-editor-shell-layout='portrait'");
-    expect(stageC).not.toContain("data-editor-shell-layout='desktop'");
-  });
-
   it('reads current shot/dialogue truth and preserves existing landscape regressions', () => {
     const inspector = source('src/renderer/shell/RightInspector.tsx');
     const dialogue = source(
       'src/renderer/features/dialogue/DialogueInspector.tsx',
     );
-    const styles = source('src/renderer/styles.css');
 
     expect(inspector).toContain('shotStore.getCurrentShotId');
     expect(inspector).toContain('dialogueSelectionStore.getSelectedDialogueId');
     expect(dialogue).toContain('shotStore.getCurrentShotId');
     expect(dialogue).toContain(
       'dialogue?.id, dialogue?.text, dialogue?.startMs, dialogue?.endMs',
-    );
-    expect(styles).toContain(
-      ".editor-shell[data-editor-device-mode='cloud-touch'][data-editor-shell-layout='portrait']",
-    );
-    expect(styles).toContain('.dialogue-inspector-properties');
-    expect(styles).toContain(
-      ".editor-layout[data-shell-mode='landscape']\n  .right-inspector-drawer",
     );
   });
 });

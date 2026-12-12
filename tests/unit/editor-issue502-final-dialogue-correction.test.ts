@@ -5,7 +5,6 @@ import { describe, expect, it } from 'vitest';
 import exampleProject from '../../demo-project/project-v1.example.json';
 import { migrateProject } from '../../src/domain';
 import { CharacterIdentityPicker } from '../../src/renderer/features/characters/CharacterIdentity';
-import { readOrderedStylesheetSource } from '../helpers/read-stylesheet-source';
 
 function source(path: string): string {
   return readFileSync(path, 'utf8').replaceAll('\r\n', '\n');
@@ -13,13 +12,6 @@ function source(path: string): string {
 
 describe('Issue #502 final A07 New Dialogue correction', () => {
   const sheet = source('src/renderer/features/dialogue/DialogueSheet.tsx');
-  const styles = readOrderedStylesheetSource();
-  const issue502Start = styles.lastIndexOf('/* Issue #502:');
-  const nextIssueStart = styles.indexOf('/* Issue #', issue502Start + 1);
-  const issue502Styles = styles.slice(
-    issue502Start,
-    nextIssueStart === -1 ? undefined : nextIssueStart,
-  );
 
   it('uses 当前绑定 only for the selected Character in the right workspace', () => {
     const project = migrateProject(exampleProject);
@@ -49,7 +41,7 @@ describe('Issue #502 final A07 New Dialogue correction', () => {
     expect(sheet).toContain('handleAdd();');
   });
 
-  it('insets the whole header, removes the dark footer strip, and uses filled triangles', () => {
+  it('keeps the character picker disclosure state visible and decorative', () => {
     const project = migrateProject(exampleProject);
     const character = project.characters[0]!;
     const collapsedMarkup = renderToStaticMarkup(
@@ -71,11 +63,6 @@ describe('Issue #502 final A07 New Dialogue correction', () => {
       }),
     );
 
-    expect(issue502Styles).toContain('padding: 20px;');
-    expect(issue502Styles).toContain('background: #122018;');
-    expect(issue502Styles).not.toContain('linear-gradient(');
-    expect(issue502Styles).toContain('width: 18px;');
-    expect(issue502Styles).toContain('height: 18px;');
     expect(collapsedMarkup).toContain('aria-hidden="true"');
     expect(collapsedMarkup).toContain('>▼</span>');
     expect(collapsedMarkup).not.toContain('>▲</span>');
@@ -83,11 +70,8 @@ describe('Issue #502 final A07 New Dialogue correction', () => {
     expect(expandedMarkup).not.toContain('>▼</span>');
   });
 
-  it('keeps CTA eligibility and the accepted sticky 52px geometry unchanged', () => {
+  it('preserves the primary action eligibility and submit handler', () => {
     expect(sheet).toContain('disabled={!canAdd}');
     expect(sheet).toContain('onClick={handleAdd}');
-    expect(styles).toContain('position: sticky');
-    expect(styles).toContain('min-height: 52px;');
-    expect(styles).toContain('width: 100%;');
   });
 });

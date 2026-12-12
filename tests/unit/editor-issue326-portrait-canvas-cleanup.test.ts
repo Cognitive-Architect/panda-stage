@@ -32,9 +32,6 @@ describe('Issue #326 portrait Canvas cleanup', () => {
     expect(canvasWorkspace).not.toContain('flaGroupEditTarget');
     expect(canvasWorkspace).not.toContain('onClearFlaGroupEditTarget');
     expect(resourceDock).toContain('<ShotManager');
-    expect(resourceDock).toContain('hideSectionLabels?: boolean');
-    expect(resourceDock).toContain('hideSectionLabels = false');
-    expect(resourceDock).toContain('hideSectionLabels || landscapePresentation ?');
     expect(resourceDock).not.toContain('<p className="eyebrow">编辑资源</p>');
     expect(resourceDock).toContain(
       '<h2 id="resource-activity-heading">{activeLabel}工作区</h2>',
@@ -43,24 +40,16 @@ describe('Issue #326 portrait Canvas cleanup', () => {
       '<h2 id="resource-activity-heading">{activeLabel}</h2>',
     );
     const leftWorkspace = source('src/renderer/shell/LeftWorkspace.tsx');
-    expect(leftWorkspace).toContain(
-      "hideSectionLabels={shellMode === 'portrait'}",
-    );
+    expect(leftWorkspace).not.toContain('hideSectionLabels');
+    expect(resourceDock).not.toContain('hideSectionLabels');
   });
 
   it('removes portrait-only Canvas headings without changing the landscape heading path', () => {
     const canvas = source('src/renderer/features/canvas/CanvasStage.tsx');
-    const styles = source('src/renderer/styles.css');
 
     expect(canvas).toContain('showHeading?: boolean');
     expect(canvas).toContain("aria-label={showHeading ? undefined : '画布'}");
     expect(canvas).toContain('镜头画布');
     expect(canvas).toContain('shot ? shot.name : \'未选择镜头\'');
-    expect(styles).not.toContain('portrait-canvas-context-actions');
-    expect(styles).toContain(
-      'grid-template-rows: max-content max-content;',
-    );
-    expect(styles).toContain('align-content: start;');
-    expect(styles).toContain('height: min(48vh, 480px);');
   });
 });

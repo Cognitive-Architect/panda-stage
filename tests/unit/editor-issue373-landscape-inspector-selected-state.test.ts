@@ -1,6 +1,5 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { readOrderedStylesheetSource } from '../helpers/read-stylesheet-source';
 
 function source(path: string): string {
   return readFileSync(path, 'utf8').replaceAll('\r\n', '\n');
@@ -84,8 +83,6 @@ describe('Issue #373 Cloud Touch landscape selected-object inspector', () => {
 
   it('aligns the landscape header while retaining focus-return and the Stage A handle', () => {
     const inspector = source('src/renderer/shell/RightInspector.tsx');
-    const styles = readOrderedStylesheetSource();
-    const issue373 = styles.slice(styles.lastIndexOf('/* Issue #373:'));
 
     expect(inspector).toContain(
       '{(!embedded || onDrawerOpenChange) && (compact || landscapePresentation) &&\n      (!dialogueMode || landscapePresentation) ? (',
@@ -93,16 +90,5 @@ describe('Issue #373 Cloud Touch landscape selected-object inspector', () => {
     expect(inspector).toContain('data-testid="inspector-inline-close"');
     expect(inspector).toContain('railRef.current?.focus()');
     expect(inspector).not.toContain('inspector-drawer-close');
-    expect(issue373).toContain(
-      ".editor-shell[data-editor-device-mode='cloud-touch'][data-editor-shell-layout='landscape']",
-    );
-    expect(issue373).toContain('right-inspector-heading');
-    expect(issue373).toContain('display: flex;');
-    expect(issue373).toContain('right-inspector-heading-close');
-    const fieldStyles = source('src/renderer/ui/numericField.css');
-    expect(fieldStyles).toContain(".editor-shell[data-editor-device-mode='cloud-touch'] .ui-numeric-field > :is(button, input)");
-    expect(fieldStyles).toContain('min-height: 44px;');
-    expect(issue373).toContain('layer-transform-primary-action');
-    expect(issue373).toContain('min-height: 44px;');
   });
 });

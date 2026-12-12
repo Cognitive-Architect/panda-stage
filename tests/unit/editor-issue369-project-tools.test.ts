@@ -13,7 +13,6 @@ describe('Issue #369 landscape Project Tools launcher', () => {
     const dock = source('src/renderer/shell/ResourceActivityDock.tsx');
     const right = source('src/renderer/shell/RightWorkspace.tsx');
     const drawer = source('src/renderer/shell/ProjectToolsDrawer.tsx');
-    const styles = source('src/renderer/styles.css');
 
     expect(left).not.toContain('<ProjectToolsDrawer');
     expect(left).not.toContain('<details');
@@ -24,8 +23,6 @@ describe('Issue #369 landscape Project Tools launcher', () => {
     expect(drawer).toContain('data-testid="project-tools-drawer"');
     expect(drawer).toContain('data-testid="project-tools-close"');
     expect(drawer).not.toContain('presentation="compact"');
-    expect(styles).toContain('Issue #426 R1');
-    expect(styles).toContain("grid-template-rows: repeat(3, minmax(72px, 1fr));");
   });
 
   it('keeps the home view task-focused and the ActionPreset owner second-level', () => {

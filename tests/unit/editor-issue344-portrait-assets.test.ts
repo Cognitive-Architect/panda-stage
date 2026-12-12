@@ -26,14 +26,7 @@ describe('Issue #344 portrait Assets density and reachability', () => {
   });
 
   it('uses a denser two-column card treatment and an aligned action row', () => {
-    const styles = source('src/renderer/styles.css');
     const dock = source('src/renderer/shell/ResourceActivityDock.tsx');
-
-    expect(styles).toContain('aspect-ratio: 16 / 10;');
-    expect(styles).toContain('.asset-card-context {\n  display: none;');
-    expect(styles).toContain("grid-template-columns: repeat(2, minmax(0, 1fr));");
-    expect(styles).toContain('.resource-activity-fla-action');
-    expect(styles).toContain('grid-column: 2;\n  grid-row: 2;');
     expect(dock).toContain('data-testid="resource-asset-import-fla"');
   });
 

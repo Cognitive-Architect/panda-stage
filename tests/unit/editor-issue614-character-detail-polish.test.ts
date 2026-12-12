@@ -224,16 +224,11 @@ describe('Issue #614 Character Detail polish', () => {
   it('labels the scale as whole-character initial size and gives the stepper breathing room', () => {
     const markup = detailMarkup({ composite: true });
     const settings = markup.slice(markup.indexOf('data-workspace="settings"'));
-    const styles = readOrderedStylesheetSource();
 
     expect(settings).toContain('初始角色大小');
     expect(settings).toContain('水平翻转');
     expect(settings).not.toContain('放入镜头时');
     expect(settings).not.toContain('只影响之后新放入镜头的角色');
-    expect(styles).toContain(
-      'grid-template-columns: 40px minmax(52px, 1fr) 40px;',
-    );
-    expect(styles).toContain('column-gap: 10px;');
   });
 });
 

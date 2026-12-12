@@ -14,16 +14,15 @@ describe('Issue #328 portrait Assets cleanup', () => {
     );
   });
 
-  it('keeps one ResourceActivityDock and routes portrait Assets through its owners', () => {
+  it('keeps the docked Asset Library connected to its search, import and detail owners', () => {
     const dock = source('src/renderer/shell/ResourceActivityDock.tsx');
     const assets = source('src/renderer/features/assets/AssetLibrary.tsx');
     const imports = source(
       'src/renderer/features/assets/AssetImportPanel.tsx',
     );
 
-    expect(dock).toContain(
-      "(activeActivity === 'shots' || activeActivity === 'assets')",
-    );
+    expect(dock).toContain('<AssetLibrary');
+    expect(dock).toContain('compactImport={docked}');
     expect(dock).toContain('hideHeading={hideLocalActivityTabs}');
     expect(assets).toContain('searchQuery');
     expect(assets).toContain('filterAssetLibraryItems');

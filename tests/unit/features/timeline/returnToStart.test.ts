@@ -9,7 +9,6 @@ import { positionAuthoringSessionStore } from '../../../../src/renderer/stores/p
 import { selectionStore } from '../../../../src/renderer/stores/selectionStore';
 import { shotStore } from '../../../../src/renderer/stores/shotStore';
 import { buildProject, IDS } from '../../domain/testProject';
-import { readOrderedStylesheetSource } from '../../../helpers/read-stylesheet-source';
 
 describe('Issue #637 Timeline return to start', () => {
   it('seeks through the Timeline owner, resets real scroll, and preserves editing context', () => {
@@ -160,9 +159,9 @@ describe('Issue #637 Timeline return to start', () => {
     expect(editorProjectStore.history.getSnapshot()).toBe(beforeHistory);
   });
 
-  it('exposes one touch-sized toolbar action beside the timecode', () => {
+  it('exposes the accessible desktop toolbar action beside the timecode', () => {
     const source = readFileSync('src/renderer/features/timeline/TimelineDock.tsx', 'utf8');
-    const styles = readOrderedStylesheetSource();
+    expect(source.match(/data-testid="timeline-return-to-start"/gu)).toHaveLength(1);
     expect(source.indexOf('data-testid="timeline-return-to-start"'))
       .toBeGreaterThan(source.indexOf('data-testid="timeline-timecode"'));
     expect(source.indexOf('data-testid="timeline-return-to-start"'))
@@ -172,7 +171,5 @@ describe('Issue #637 Timeline return to start', () => {
     expect(source).toContain('onClick={() => timelineUiStore.returnToStart(durationMs)}');
     expect(source).toContain('return bindTimelineRulerScroll(scrollRef.current);');
     expect(source).toContain('return timelineUiStore.subscribe(reconcile);');
-    expect(styles).toContain('.timeline-toolbar .timeline-return-to-start');
-    expect(styles).toContain('flex-basis: 44px;');
   });
 });

@@ -99,24 +99,4 @@ describe('Issue #353 portrait Timeline State C', () => {
     expect(sheet).toContain('dialogueStore.arrange');
   });
 
-  it('uses one flat portrait surface without an internal scroll owner', () => {
-    const styles = source('src/renderer/styles.css');
-    const issue353Start = styles.indexOf('/* Issue #353:');
-    const issue353End = styles.indexOf('/* Issue #358:', issue353Start);
-    const issue353 = styles.slice(
-      issue353Start,
-      issue353End < 0 ? undefined : issue353End,
-    );
-    const portraitScope =
-      ".editor-shell[data-editor-device-mode='cloud-touch'][data-editor-shell-layout='portrait']";
-
-    expect(issue353).toContain(portraitScope);
-    expect(issue353).toContain('.dialogue-timeline-apply-timing');
-    expect(issue353).toContain('.dialogue-inspector-timeline');
-    expect(issue353).toContain('.dialogue-timing-footer');
-    expect(issue353).toContain('.dialogue-editor-error');
-    expect(issue353).toContain('.dialogue-delete');
-    expect(issue353).not.toContain('overflow-y');
-    expect(issue353).not.toContain('overflow: auto');
-  });
 });

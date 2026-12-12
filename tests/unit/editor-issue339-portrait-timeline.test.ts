@@ -65,18 +65,4 @@ describe('Issue #339 portrait Timeline subtitle task surface', () => {
     expect(inspector).toContain('dialogue-inspector-delete');
   });
 
-  it('scopes the flatter portrait hierarchy and compact empty audio lane', () => {
-    const styles = source('src/renderer/styles.css');
-    const portraitScope =
-      ".editor-shell[data-editor-device-mode='cloud-touch'][data-editor-shell-layout='portrait']";
-    const issue339 = styles.slice(styles.indexOf('/* Issue #339:'));
-
-    expect(issue339).toContain(portraitScope);
-    expect(issue339).toContain('.timeline-audio-lane.is-empty');
-    expect(issue339).toContain('.timeline-audio-lane.has-clips');
-    expect(issue339).toContain('.dialogue-untimed-queue');
-    expect(styles).toContain('.dialogue-authoring-shell');
-    expect(issue339).toContain('.timeline-subtitle-empty');
-    expect(issue339).toContain('border: 0;');
-  });
 });

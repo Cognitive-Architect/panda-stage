@@ -34,7 +34,7 @@ describe('Issue #329 portrait Properties first pass', () => {
     const transform = source(
       'src/renderer/features/properties/LayerTransformPanel.tsx',
     );
-    const styles = source('src/renderer/styles.css');
+    const styles = source('src/renderer/styles/shell/layout/editor-workbench.css');
 
     expect(inspector).toContain('<summary>变换</summary>');
     expect(inspector).toContain('<summary>外观</summary>');
@@ -43,17 +43,15 @@ describe('Issue #329 portrait Properties first pass', () => {
     expect(inspector).toContain('compact={compact}');
     expect(transform).toContain('compact?: boolean');
     expect(transform).toContain('data-compact={String(compact)}');
-    expect(styles).toContain('right-inspector-compact-sections');
-    expect(styles).toContain('grid-template-columns: repeat(2, minmax(0, 1fr));');
-    expect(styles).toContain('overflow: visible;');
+    expect(styles).toMatch(/\.workbench-properties \.right-inspector-compact-sections\s*\{[^}]*display: grid;/u);
   });
 
-  it('removes only portrait Assets title/close chrome while retaining the owner path', () => {
+  it('retains the resource close path without portrait-only chrome', () => {
     const dock = source('src/renderer/shell/ResourceActivityDock.tsx');
     const styles = source('src/renderer/styles.css');
 
-    expect(dock).toContain('hidePortraitAssetsChrome');
-    expect(dock).toContain('docked || hidePortraitAssetsChrome || hidePortraitShotChrome ? null :');
+    expect(dock).not.toContain('hidePortraitAssetsChrome');
+    expect(dock).toContain('docked ? null :');
     expect(dock).toContain('id="resource-activity-heading"');
     expect(dock).toContain('setAssetReviewCloseRequest');
     expect(styles).toContain(

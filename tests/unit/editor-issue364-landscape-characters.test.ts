@@ -151,21 +151,4 @@ describe('Issue #364 Cloud Touch landscape Character workspace', () => {
     );
   });
 
-  it('scopes Character workbench styling to landscape presentation', () => {
-    const styles = source('src/renderer/styles.css');
-    const scope =
-      ".resource-activity-dock-landscape[data-active-activity='characters']";
-
-    expect(styles).toContain(scope);
-    expect(styles).toContain(
-      ".character-manager[data-character-presentation='landscape']",
-    );
-    expect(styles).toContain('.character-list-avatar');
-    expect(styles).toContain('.character-detail-avatar');
-    expect(styles).toContain('.character-expression-visual-list');
-    expect(styles).toContain('.character-scale-stepper');
-    expect(styles).toContain('.character-flip-switch');
-    expect(styles).toContain('.character-mouth-state');
-    expect(styles).toContain('.character-danger-zone');
-  });
 });

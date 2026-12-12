@@ -1,9 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { readOrderedStylesheetSource } from '../helpers/read-stylesheet-source';
 
 function source(path: string): string {
-  if (path === 'src/renderer/styles.css') return readOrderedStylesheetSource();
   return readFileSync(path, 'utf8').replaceAll('\r\n', '\n');
 }
 
@@ -68,18 +66,4 @@ describe('Issue #428 Right Subtitle Workspace R2', () => {
     expect(timeline).not.toContain('timeline-task-tray');
   });
 
-  it('bounds the queue and authoring content inside the right surface', () => {
-    const styles = source('src/renderer/styles.css');
-    const start = styles.indexOf('/* Issue #428 R2:');
-    const r2 = styles.slice(start, styles.indexOf('@media (max-width: 1050px)', start));
-
-    expect(start).toBeGreaterThanOrEqual(0);
-    expect(r2).toContain('.dialogue-sheet-right-workspace');
-    expect(r2).toContain('.dialogue-untimed-queue');
-    expect(r2).toContain('.dialogue-authoring-shell');
-    expect(r2).toContain('overflow-y: auto;');
-    expect(r2).toContain('overscroll-behavior: contain;');
-    expect(r2).not.toContain('.editor-layout {');
-    expect(r2).not.toContain('.editor-body {');
-  });
 });

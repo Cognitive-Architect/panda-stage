@@ -56,22 +56,4 @@ describe('Issue #349 portrait Properties Layer refinement', () => {
     expect(sections).toContain('compact\n          showLockControl');
   });
 
-  it('scopes the hierarchy redesign to compact Cloud Touch portrait', () => {
-    const styles = source('src/renderer/styles/features/properties/s08-12--portrait-appearance.css');
-    const issue349Styles = styles.slice(styles.indexOf('/* Issue #349:'));
-
-    expect(issue349Styles).toContain(
-      ".editor-shell[data-editor-device-mode='cloud-touch'][data-editor-shell-layout='portrait']",
-    );
-    expect(issue349Styles).toContain(
-      ".layer-order-controls[data-compact='true']",
-    );
-    expect(issue349Styles).toContain(
-      'grid-template-columns: repeat(2, minmax(0, 1fr));',
-    );
-    expect(issue349Styles).toContain('layer-order-protected-state');
-    expect(issue349Styles).toContain('layer-order-danger-zone');
-    expect(issue349Styles).toContain('min-height: 44px;');
-    expect(issue349Styles).not.toContain("data-editor-shell-layout='landscape'");
-  });
 });

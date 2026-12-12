@@ -65,34 +65,16 @@ describe('Issue #341 Cloud Touch portrait Shot inspector', () => {
     expect(editor).toContain('SHOT_MIN_DURATION_MS');
   });
 
-  it('routes the presentation seam without changing Shot mutation ownership', () => {
+  it('retains the Shot mutation owners after removing the unused portrait presentation', () => {
     const manager = source('src/renderer/features/shots/ShotManager.tsx');
     const dock = source('src/renderer/shell/ResourceActivityDock.tsx');
-    const styles = source('src/renderer/styles.css');
-    const scope =
-      ".editor-shell[data-editor-device-mode='cloud-touch'][data-editor-shell-layout='portrait']\n  .resource-activity-dock[data-active-activity='shots']\n  .shot-manager[data-shot-editor-presentation='portrait']";
 
-    expect(manager).toContain(
-      "export type ShotEditorPresentation = 'default' | 'portrait';",
-    );
-    expect(manager).toContain('shotEditorPresentation?: ShotEditorPresentation');
-    expect(manager).toContain('data-shot-editor-presentation={shotEditorPresentation}');
+    expect(dock).not.toContain('shotEditorPresentation');
     // S02 (#1555) keeps the same shotStore mutation owner, now addressed by an
     // explicit target id instead of the implicit selected Shot.
     expect(manager).toContain('shotStore.duplicate(shotId, options, selection)');
     expect(manager).toContain('shotStore.remove(shotId)');
     expect(manager).toContain('shotStore.rename(shotId, name)');
     expect(manager).toContain('shotStore.setDuration(shotId, durationMs)');
-    expect(dock).toContain(
-      "const shotEditorPresentation: ShotEditorPresentation =",
-    );
-    expect(dock).toContain('shotEditorPresentation={shotEditorPresentation}');
-    expect(styles).toContain(`${scope}\n  .shot-editor`);
-    expect(styles).toContain('aspect-ratio: 16 / 9;');
-    expect(styles).toContain(
-      'grid-template-columns: minmax(180px, 0.78fr) minmax(0, 1.22fr);',
-    );
-    expect(styles).toContain('@media (max-width: 720px)');
-    expect(styles).toContain('grid-template-columns: minmax(0, 1fr);');
   });
 });

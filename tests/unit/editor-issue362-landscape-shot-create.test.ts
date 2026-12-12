@@ -101,7 +101,6 @@ describe('Issue #362 landscape Shot quick-create', () => {
     const create = source('src/renderer/features/shots/ShotCreateForm.tsx');
     const manager = source('src/renderer/features/shots/ShotManager.tsx');
     const dock = source('src/renderer/shell/ResourceActivityDock.tsx');
-    const styles = source('src/renderer/styles.css');
 
     expect(create).toContain('onClick={() => selectPreset(presetMs)}');
     expect(create).toContain('if (onCreate(name, landscapeDurationMs)) onBack();');
@@ -110,11 +109,5 @@ describe('Issue #362 landscape Shot quick-create', () => {
     expect(dock).toContain(
       "data-resource-shot-view={activeActivity === 'shots' ? shotView : undefined}",
     );
-    expect(styles).toContain(
-      ".resource-activity-dock-landscape[data-resource-shot-view='create']",
-    );
-    expect(styles).toContain('.shot-create-duration-stepper');
-    expect(styles).toContain('.shot-create-preset-selected');
-    expect(styles).toContain('.shot-create-primary-action');
   });
 });

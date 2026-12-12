@@ -1,6 +1,5 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { readOrderedStylesheetSource } from '../helpers/read-stylesheet-source';
 
 function source(path: string): string {
   return readFileSync(path, 'utf8').replaceAll('\r\n', '\n');
@@ -149,25 +148,5 @@ describe('Issue #443 Subtitle UI Correction 01 — pending list inline selection
     // reused as the no-explicit-start / first-legal-gap route).
     expect(sheet).toContain('integerFrameSpanMs()');
     expect(service).toContain('arrange(');
-  });
-
-  it('styles the inline action row locally and only touches the selected card surface', () => {
-    const styles = readOrderedStylesheetSource();
-    const start = styles.indexOf('/* Issue #443 Correction 01:');
-    expect(start).toBeGreaterThanOrEqual(0);
-    const block = styles.slice(start);
-    // Local additions scoped to the cloud-touch shell.
-    expect(block).toContain('.dialogue-untimed-action-info');
-    expect(block).toContain('.dialogue-untimed-action-hint');
-    expect(block).toContain(
-      "[data-editor-device-mode='cloud-touch']",
-    );
-    // No repo-wide CSS cleanup. The new block stays additive and scoped.
-    expect(block).not.toMatch(/\.editor-layout\s*\{/u);
-    expect(block).not.toMatch(/\.editor-body\s*\{/u);
-    // Legacy drag-affordance label rule is removed alongside the markup
-    // that referenced it; the affordance now relies on the grip icon
-    // alone.
-    expect(styles).not.toContain('.dialogue-untimed-cancel');
   });
 });

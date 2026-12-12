@@ -11,7 +11,6 @@ import {
 } from '../../src/domain';
 import { CharacterEditor } from '../../src/renderer/features/characters/CharacterEditor';
 import type { ThumbnailState } from '../../src/renderer/features/assets/AssetCard';
-import { readOrderedStylesheetSource } from '../helpers/read-stylesheet-source';
 import { asExpressionCharacter } from '../helpers/characterAssertions';
 
 const noop = () => undefined;
@@ -109,24 +108,6 @@ describe('Issue #526 Character Settings visual polish', () => {
   it('scopes the header, rename, badge, transform, and mouth layout rules', () => {
     const editor = source(
       'src/renderer/features/characters/CharacterEditor.tsx',
-    );
-    const styles = readOrderedStylesheetSource();
-    const polishStart = styles.indexOf('/* Issue #526:');
-    const polish = styles.slice(polishStart);
-
-    expect(polishStart).toBeGreaterThanOrEqual(0);
-    expect(polish).toContain('padding: 8px 0 0;');
-    expect(polish).toContain('border-bottom: 0;');
-    expect(polish).toContain('background: #0b140e;');
-    expect(polish).toContain('color-scheme: dark;');
-    expect(polish).toContain('border-radius: 999px;');
-    expect(polish).toContain(
-      'grid-template-columns: minmax(0, 1fr) max-content;',
-    );
-    expect(polish).toContain('justify-content: flex-start;');
-    expect(polish).toContain('.character-mouth-state.is-configured');
-    expect(polish).toContain(
-      '.character-mouth-state:not(.is-configured)',
     );
     expect(editor).toContain('onSetMouthOpenAsset(null)');
     expect(editor).toContain('onSetDefaultTransform(scale, flipX)');

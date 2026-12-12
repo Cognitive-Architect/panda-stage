@@ -294,18 +294,6 @@
   top: calc(env(safe-area-inset-top, 0px) + 104px);
 }
 
-.editor-shell[data-editor-device-mode='cloud-touch'][data-editor-shell-layout='portrait']
-  .resource-activity-dock[data-active-activity='assets']
-  .asset-library-filter-controls
-  > .asset-library-search,
-.editor-layout[data-shell-mode='landscape']
-  .resource-activity-dock-landscape[data-active-activity='assets']
-  .asset-library[data-asset-library-presentation='landscape']
-  .asset-library-filter-controls
-  > .asset-library-search {
-  margin-bottom: 0;
-}
-
 .asset-card-usage {
   color: var(--ui-color-text-secondary);
   font: var(--ui-font-eyebrow);
@@ -368,38 +356,6 @@
 
 .asset-author-metadata-actions button {
   flex: 1;
-}
-
-.editor-shell[data-editor-device-mode='cloud-touch'][data-editor-shell-layout='portrait']
-  .resource-activity-dock[data-active-activity='assets']
-  .asset-details-dialog-body
-  .asset-details {
-  grid-template-areas:
-    'preview heading'
-    'preview metadata'
-    'author-edit author-edit'
-    'references references'
-    'delete delete';
-}
-
-.editor-shell[data-editor-device-mode='cloud-touch'][data-editor-shell-layout='portrait']
-  .resource-activity-dock[data-active-activity='assets']
-  .asset-details-portrait
-  .asset-author-metadata-form,
-.editor-shell[data-editor-device-mode='cloud-touch'][data-editor-shell-layout='portrait']
-  .resource-activity-dock[data-active-activity='assets']
-  .asset-details-portrait
-  .asset-author-metadata-edit {
-  grid-area: author-edit;
-}
-
-.editor-layout[data-shell-mode='landscape']
-  .resource-activity-dock-landscape[data-active-activity='assets']
-  .asset-library[data-asset-library-presentation='landscape']
-  .asset-card-usage {
-  display: inline;
-  color: var(--ui-color-text-muted);
-  font: var(--ui-font-eyebrow);
 }
 
 /* The selected asset is a compact editing dialog in every asset-library mode. */
@@ -868,51 +824,6 @@
   position: absolute;
   top: 6px;
   right: 6px;
-}
-
-.editor-shell[data-editor-device-mode='cloud-touch'][data-editor-shell-layout='portrait']
-  .resource-activity-dock[data-active-activity='assets']
-  .asset-details-dialog-body
-  .asset-details-compact {
-  grid-template-columns: minmax(0, 1fr);
-  grid-template-areas: none;
-  gap: var(--ui-space-2);
-}
-
-.editor-shell[data-editor-device-mode='cloud-touch'][data-editor-shell-layout='portrait']
-  .resource-activity-dock[data-active-activity='assets']
-  .asset-details-dialog-body
-  .asset-details-compact
-  .asset-details-preview {
-  width: 88px;
-  min-width: 88px;
-  height: 88px;
-  min-height: 88px;
-  max-width: 88px;
-  max-height: 88px;
-}
-
-.editor-shell[data-editor-device-mode='cloud-touch'][data-editor-shell-layout='portrait']
-  .resource-activity-dock[data-active-activity='assets']
-  .asset-details-dialog-body
-  .asset-details-compact
-  .asset-author-metadata-form {
-  grid-area: auto;
-}
-
-.editor-shell[data-editor-device-mode='cloud-touch']
-  .resource-activity-dock[data-active-activity='assets']
-  .asset-details-compact
-  .asset-author-metadata-form input,
-.editor-shell[data-editor-device-mode='cloud-touch']
-  .resource-activity-dock[data-active-activity='assets']
-  .asset-details-compact
-  .asset-author-metadata-form select,
-.editor-shell[data-editor-device-mode='cloud-touch']
-  .resource-activity-dock[data-active-activity='assets']
-  .asset-details-compact
-  .asset-details-disclosure > summary {
-  min-height: var(--ui-touch-regular);
 }
 
 @media (max-width: 480px) {

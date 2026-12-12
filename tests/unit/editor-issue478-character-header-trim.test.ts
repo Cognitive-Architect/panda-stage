@@ -45,23 +45,15 @@ describe('Issue #479 Character header accessibility repair', () => {
 
   it('deletes the redundant Character heading without clipping the actions', () => {
     const dock = source('src/renderer/shell/ResourceActivityDock.tsx');
-    const styles = source('src/renderer/styles.css');
     const list = source('src/renderer/features/characters/CharacterList.tsx');
 
     expect(dock).toContain('useDirectCharacterWorkspaceLabel');
     expect(dock).not.toContain('hideLandscapeCharacterListTitle');
     expect(dock).not.toContain('resource-activity-heading-sr-only');
-    expect(styles).not.toContain('resource-activity-heading-sr-only');
     expect(dock).toContain('icon={CirclePlus}');
     expect(dock).toContain('character-create-mode-switch-slot');
     expect(dock).toContain("label: '新建角色'");
     expect(dock).toContain("label: '返回角色列表'");
-    expect(styles).toContain(
-      ".resource-activity-header-actions[data-resource-action-group='character-list-landscape']",
-    );
-    expect(styles).toContain('width: 100%;');
-    expect(styles).toContain('justify-content: space-between;');
-    expect(styles).toContain('grid-template-columns: minmax(0, 1fr);');
     expect(list).not.toContain('character-empty-state-anchor');
     expect(list).toContain('data-testid="character-create-back"');
     expect(list).toContain('normalAssetId !== angryAssetId');

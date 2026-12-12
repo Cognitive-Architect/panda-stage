@@ -19,13 +19,11 @@ import type {
   FlaCharacterCreateStatusResponse,
 } from '../../shared/fla-character-create-api';
 import type { AdaptivePartsAssemblyActionsRef } from '../features/characters/CharacterManager';
-import type { EditorShellLayoutMode } from './shellMode';
 
 export interface LeftWorkspaceProps {
   projectSnapshot: EditorProjectSnapshot;
   commandsRef?: Ref<ResourceCommands>;
   onPreviewDraft?: (project: EditorProjectSnapshot['project'], startMs?: number) => void;
-  shellMode?: EditorShellLayoutMode;
   drawerOpen?: boolean;
   docked?: boolean;
   /** Workbench panel visibility; false means the dock is closed or folded. */
@@ -67,7 +65,6 @@ export function LeftWorkspace({
   projectSnapshot,
   commandsRef,
   onPreviewDraft,
-  shellMode,
   drawerOpen,
   docked,
   panelVisible = true,
@@ -103,12 +100,9 @@ export function LeftWorkspace({
         onPreviewDraft={onPreviewDraft}
         activeActivity={activeActivity}
         adaptivePartsActionsRef={adaptivePartsActionsRef}
-        compact={
-          docked ? false : shellMode === undefined ? undefined : shellMode === 'landscape'
-        }
+        compact={docked ? false : undefined}
         drawerOpen={drawerOpen}
         docked={docked}
-        hideSectionLabels={shellMode === 'portrait'}
         key={`resource:${projectSnapshot.projectRoot}`}
         onActiveActivityChange={onActiveActivityChange}
         onDrawerOpenChange={onDrawerOpenChange}
@@ -129,7 +123,6 @@ export function LeftWorkspace({
         flaCharacterRecoveryBusy={flaCharacterRecoveryBusy}
         onFlaCharacterImportStart={onFlaCharacterImportStart}
         onFlaCharacterCommitStateChange={onFlaCharacterCommitStateChange}
-        presentation={shellMode === 'landscape' ? 'landscape' : 'default'}
         snapshot={projectSnapshot}
       />
     </aside>

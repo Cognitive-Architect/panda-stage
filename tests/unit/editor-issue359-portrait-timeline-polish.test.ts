@@ -58,26 +58,12 @@ describe('Issue #359 portrait Timeline polish', () => {
     );
   });
 
-  it('keeps timed geometry intact and scopes compact rows to portrait Timeline', () => {
+  it('keeps timed geometry intact', () => {
     const clip = source('src/renderer/features/timeline/DialogueClip.tsx');
     const timeline = source(
       'src/renderer/features/timeline/TimelineDock.tsx',
     );
-    const issue359 = source('src/renderer/styles/features/timeline/s09-03--portrait-track-icons.css') +
-      source('src/renderer/styles/compat/retained-task-surfaces/s09-04--portrait-pending-polish.css');
-    const portraitScope =
-      ".editor-shell[data-editor-device-mode='cloud-touch'][data-editor-shell-layout='portrait']";
-
     expect(clip).toContain('timeToPx(displayedEndMs - displayedStartMs');
     expect(timeline).toContain('data-duration={durationMs}');
-    expect(issue359).toContain(portraitScope);
-    expect(issue359).toContain("data-active-workspace='timeline'");
-    expect(issue359).toContain("min-height: 56px;");
-    expect(issue359).toContain("min-height: 60px;");
-    expect(issue359).toContain(
-      'grid-template-columns: minmax(60px, 0.45fr) minmax(0, 1fr) auto 24px;',
-    );
-    expect(issue359).toContain('text-overflow: ellipsis;');
-    expect(issue359).not.toContain("data-editor-shell-layout='landscape'");
   });
 });

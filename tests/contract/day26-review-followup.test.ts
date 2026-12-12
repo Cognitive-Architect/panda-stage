@@ -14,8 +14,6 @@ describe('Day 26 review follow-up #195 contracts', () => {
   const timelineDock = readSource(
     'src/renderer/features/timeline/TimelineDock.tsx',
   );
-  const gate = readSource('scripts/verify-issue102-task4.cjs');
-  const receipt = readSource('docs/test-receipts/DAY-26.md');
 
   it('V-193-02: Timeline collapse keeps the reopen affordance (header) visible', () => {
     // Collapsing must NOT hide the whole dock; only the ruler body is hidden,
@@ -37,18 +35,5 @@ describe('Day 26 review follow-up #195 contracts', () => {
     expect(timelineDock).toContain('rulerScroll.scrollLeft = scrollPx;');
   });
 
-  it('V-CI-01: Issue-102 gate accepts the Day-26 Timeline Shell height budget', () => {
-    // Bottom workspace now uses the post-Stage-E LM-006 Cloud Touch landscape
-    // contract (210px compact minimum, 280px normal); the focused gate allows
-    // the normalized state with a small 300px verification ceiling.
-    expect(gate).toMatch(
-      /function assertCompactBottom\([^)]*maxHeight = 300\)/u,
-    );
-  });
 
-  it('V-DOC-01: Day-26 receipt records real Git coordinates', () => {
-    expect(receipt).toContain('37f30e528177a2752dd7d414ca60eb061232f57d');
-    expect(receipt).not.toContain('鏈獙鏀舵湭浜х敓鏂?commit');
-    expect(receipt).not.toMatch(/鏀跺嵎 HEAD[^\n]*323f36dc/u);
-  });
 });

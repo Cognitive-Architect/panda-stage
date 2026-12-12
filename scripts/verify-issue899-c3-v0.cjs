@@ -3327,11 +3327,6 @@ async function main() {
         invalidMatrix: 'PASS: tests/integration/adaptive-parts-lifecycle.test.ts',
         staleCrossProjectDraft: 'PASS: tests/integration/adaptive-parts-lifecycle.test.ts',
       },
-      legacyVerifier: {
-        command: 'pnpm verify:issue609-character-assembly',
-        result: 'FAILED_BEFORE_UI',
-        reason: 'Historical fixture assets omit schema-required usage and keywords; UI behavior was not reached.',
-      },
       syntheticCompatibilityControlUsesImportedLocalAssets: true,
     };
     receipt.ac06 = { result: 'PASS', sharedCharacterDefinition: 'Shot Layer references the same Character ID after Apply; no per-Shot Character copy was created.' };

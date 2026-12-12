@@ -47,9 +47,8 @@ describe('Desktop EditorShell contract', () => {
     expect(readSource('src/renderer/shell/shellMode.ts')).toContain(
       "export type EditorShellLayoutMode = 'desktop' | 'landscape' | 'portrait';",
     );
-    expect(left).toContain("from './shellMode'");
     expect(inspector).toContain("from './shellMode'");
-    expect(left).toContain('shellMode?: EditorShellLayoutMode');
+    expect(left).not.toContain('shellMode');
     expect(inspector).toContain('shellMode?: EditorShellLayoutMode');
     expect(inspector).toContain('compact?: boolean');
   });
@@ -78,7 +77,6 @@ describe('Desktop EditorShell contract', () => {
     expect(styles).toMatch(
       /\.editor-workspace-slot\s*\{[\s\S]*?display:\s*grid;/u,
     );
-    expect(styles).toContain('.editor-workspace-slot[hidden]');
     expect(styles).toContain('.editor-workspace-slot-canvas');
   });
 });

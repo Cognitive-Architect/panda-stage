@@ -174,22 +174,4 @@ describe('Issue #357 State D/E unified subtitle authoring shell', () => {
     expect(sheet).toContain('dialogue-authoring-queue-heading');
     expect(sheet).toContain('data-testid="dialogue-timed-back"');
   });
-
-  it('uses the portrait Timeline flow without a nested vertical scroll owner', () => {
-    const styles = source('src/renderer/styles.css');
-    const start = styles.indexOf('/* Issue #357:');
-    const end = styles.indexOf('/* Issue #352:', start);
-    const issue357 = styles.slice(start, end);
-
-    expect(issue357).toContain(
-      ".editor-shell[data-editor-device-mode='cloud-touch'][data-editor-shell-layout='portrait']",
-    );
-    expect(issue357).toContain("data-active-workspace='timeline'");
-    expect(issue357).toContain('.dialogue-authoring-shell');
-    expect(issue357).toContain("[aria-selected='true']::before");
-    expect(issue357).toContain('min-height: 48px;');
-    expect(issue357).toContain('.dialogue-batch-table');
-    expect(issue357).not.toContain('overflow-y');
-    expect(issue357).not.toContain('position: fixed');
-  });
 });

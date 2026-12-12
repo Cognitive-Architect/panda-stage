@@ -42,11 +42,16 @@ temporary-write, sync, close, and same-directory rename protocol.
 
 ## Verification
 
-Core CI, retained manual diagnostics, and the policy for known unrelated
-failures are documented in [Core CI](ci-routing.md). Historical Day/M1
-commands below are local diagnostics, not additional merge gates.
+[Core CI](ci-routing.md) defines PR checks and the policy for known unrelated
+failures. [package.json](../package.json) is the command index; choose the
+smallest applicable unit, integration or real Electron check. Manual diagnostics
+below are not additional merge gates. Save generated evidence outside the
+repository or under ignored `dist/verification/`.
 
-Run the complete Day 12 checks:
+Renderer styles follow the cascade and [DESIGN.md](../DESIGN.md), not historical
+byte checks or a fixed slice order.
+
+Core development checks:
 
 ```powershell
 pnpm typecheck

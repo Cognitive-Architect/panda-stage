@@ -4,7 +4,7 @@ import type { FlaDisplayListMatrix } from './fla-display-list-resolver';
  * Reimplementation of the bounded evaluator behavior in lifeart/fla-viewer at
  * b14fa1d1e3e2d2b035e174bde472a7941d385b17. The source project declares ISC
  * in package.json and its README badge, but that revision has no LICENSE file.
- * See docs/third-party-notices.md for the provenance record. This module keeps
+ * See docs/THIRD_PARTY_NOTICES.md for the provenance record. This module keeps
  * Panda's validation and failure contract and does not import the viewer.
  */
 

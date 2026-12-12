@@ -381,3 +381,25 @@ Images above 40,000,000 encoded pixels are not handed to FFmpeg. Their
 dimensions and hash remain available with an `ASSET_IMAGE_TOO_LARGE`
 warning, and no thumbnail is produced. This preflight is the Day 17
 protection against unbounded decode work.
+
+## FLA/XFL parser boundary
+
+Main owns the intentional source read, archive preflight and import commit.
+Parser and render windows are hidden and sandboxed with context isolation,
+no Node integration or arbitrary filesystem/network access, and no navigation
+or popups. Send bounded bytes over validated IPC; adapt upstream parser
+objects before they leave the parser boundary. Review is read-only; only
+explicit commit under the current session/project may write formal assets.
+Keep watchdogs, cancellation, source identity and revision checks. A crash,
+timeout or unsupported input cannot partially write Project data.
+ActionScript is never executed.
+
+Current budgets and supported archive forms are defined by the shared FLA
+contract and Main preflight, not by historical receipts. Any parser/ZIP
+tolerance change needs a focused security review and regression tests for
+ambiguous archives, traversal, XML references and resource limits; no
+filename or sample exceptions. The initial vendored parser lineage was
+`lifeart/fla-viewer@048000ccab67469980b8dedd1fc2b65a02d2b164`; do not equate
+that historical pin with the separately reviewed playback evaluator revision.
+Keep the local parser closure bounded and record provenance and license
+changes in the [third-party notices](THIRD_PARTY_NOTICES.md) before upgrades.
