@@ -33,7 +33,7 @@ U3 共 7 个场景、15 项断言全部通过：浏览取消无项目或源文�
 - `pnpm verify:issue767-u2`（7 个场景、15 项断言；[本次回执](https://github.com/Cognitive-Architect/panda-stage/blob/ac6e2e45332aebd1fc9f7e3331cabd98c4987125/docs/evidence/issue-767-u2/run-2026-10-13T11-50-16-932Z/receipt.json)）
 - `pnpm verify:issue767-u3`
 
-三个 `verify:*` 命令均包含 `pnpm build`；构建通过。U2 截图及回执保存在 [本次运行目录](../issue-767-u2/run-2026-10-13T11-50-16-932Z/)。
+三个 `verify:*` 命令均包含 `pnpm build`；构建通过。U2 截图及回执保存在 [本次运行目录](https://github.com/Cognitive-Architect/panda-stage/tree/ac6e2e45332aebd1fc9f7e3331cabd98c4987125/docs/evidence/issue-767-u2/run-2026-10-13T11-50-16-932Z/)。
 
 ## 验收边界
 
