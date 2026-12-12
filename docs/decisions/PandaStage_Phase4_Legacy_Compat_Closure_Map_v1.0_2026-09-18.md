@@ -6,6 +6,10 @@ Audit date: 2026-09-18
 Audited stack: `agent/issue-559-p4-00` at `afc9b135d89f85d9f9fa12e70968ff51a5bf20fa`, based on the current `#556` head
 Receipt: [`docs/evidence/P4-00/receipt.json`](../evidence/P4-00/receipt.json)
 
+> **2026-12-12 update** — L11, L12 and L19 are retired. The CSS split
+> manifest records their original blank lines (S05-R03, S05-R02 and S07-R04)
+> without importing empty stylesheets. The inventory below is historical.
+
 > **R07-C / R07-FIX update (#1513, #1517, 2026-11-30):** the historical audit
 > below is kept as evidence for the 2026-09-18 snapshot. The R07 shell now
 > deletes 26 unimported `legacy-slices/` files; only the three empty

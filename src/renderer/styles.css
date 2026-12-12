@@ -35,10 +35,8 @@
 @import './styles/features/assets/s05-01--asset-library-base.css';
 @import './styles/features/characters/workspace/s05-02--characters-base.css';
 @import './styles/features/shots/s05-03--shots-base.css';
-@import './styles/legacy-slices/05-asset-library-stage-sequence--between-shots-create.css';
 @import './styles/shell/resources/s05-04--shot-character-shared-host.css';
 @import './styles/features/shots/s05-05--shot-create-host.css';
-@import './styles/legacy-slices/05-asset-library-stage-sequence--after-shot-create.css';
 @import './styles/features/characters/workspace/s05-06--character-resource-host.css';
 @import './styles/shell/project-entry/s05-09--recent-projects-base.css';
 @import './styles/features/recovery/s05-10--recovery-status-and-prompt.css';
@@ -70,7 +68,6 @@
 @import './styles/shell/resources/s07-12--landscape-resource-rail.css';
 @import './styles/features/shots/s07-13--landscape-shots-original.css';
 @import './styles/features/assets/s07-14--landscape-assets-original.css';
-@import './styles/legacy-slices/07-portrait-assets-inspector-start-after-assets.css';
 @import './styles/features/characters/workspace/s07-15--landscape-characters-original.css';
 @import './styles/shell/right-workspace/s07-16--landscape-inspector-host.css';
 @import './styles/features/dialogue/properties/s08-02--landscape-inspector-original.css';
