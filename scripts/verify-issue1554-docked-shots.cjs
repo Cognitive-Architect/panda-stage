@@ -721,18 +721,22 @@ async function run() {
   await click(test('shot-inline-rename-cancel'));
   await wait(() => !document.querySelector('[data-testid="shot-inline-rename-input"]'), 'close B protected rename');
   // Re-establish non-zero playhead on A after playback stop for the Tab/Enter/Space & foreign checks.
-  await js(() => {
-    const spacer = document.querySelector('.timeline-ruler-label-spacer')?.getBoundingClientRect();
-    const ruler = document.querySelector('[data-testid="timeline-ruler"]')?.getBoundingClientRect();
-    return Boolean(spacer && ruler);
-  });
   win.webContents.sendInputEvent({ type: 'mouseMove', ...rulerPoint });
   win.webContents.sendInputEvent({ type: 'mouseDown', ...rulerPoint, button: 'left', clickCount: 1 });
   win.webContents.sendInputEvent({ type: 'mouseUp', ...rulerPoint, button: 'left', clickCount: 1 });
   await delay(120);
   await wait(() => Number(document.querySelector('[data-testid="timeline-timecode"]')?.dataset.currentTime ?? 0) > 0, 'A playhead restored after playback');
   const afterPlaybackContext = await contextState();
+  // The deliberate native ruler interaction above can select the active camera
+  // override at its time. Snapshot that selection before testing B's keyboard
+  // controls; B must preserve it exactly, whether it is selected or not.
+  assert.deepEqual(afterPlaybackContext, {
+    ...beforeForeign,
+    playheadMs: afterPlaybackContext.playheadMs,
+    selectedCameraOverrideId: afterPlaybackContext.selectedCameraOverrideId,
+  }, 'restoring the playhead keeps A, its layer and formal Project/History');
   beforeForeign.playheadMs = afterPlaybackContext.playheadMs;
+  beforeForeign.selectedCameraOverrideId = afterPlaybackContext.selectedCameraOverrideId;
 
   // #1558 P2-03: Tabbing to B's duration button and pressing Enter/Space opens B's duration editor,
   // NEVER activates B or resets A's layer/playhead!

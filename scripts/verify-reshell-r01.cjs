@@ -350,7 +350,6 @@ const secondProjectRoot = path.join(acceptance, 'second.pandastage');
 if (phase === 'r02-regression') fs.cpSync(projectRoot, secondProjectRoot, { recursive: true });
 let chooserProjectRoot = projectRoot;
 const chooserCalls = [];
-let cancelProjectChooser = false;
 const importedFile = path.join(acceptance, 'R02 imported.png');
 if (phase === 'commands') {
   const source = path.join(root, 'demo-project', project.assets.find(asset => asset.name === 'Bamboo background').relativePath);
@@ -366,7 +365,7 @@ dialog.showOpenDialog = async (...args) => {
   const options = args.at(-1);
   chooserCalls.push(options);
   return options.properties?.includes('openDirectory')
-    ? { canceled: cancelProjectChooser, filePaths: cancelProjectChooser ? [] : [chooserProjectRoot] }
+    ? { canceled: false, filePaths: [chooserProjectRoot] }
     : phase === 'commands' && options.properties?.includes('multiSelections')
       ? { canceled: false, filePaths: [importedFile] }
       : { canceled: true, filePaths: [] };
