@@ -1,5 +1,5 @@
-// pnpm verify:workbench uses the real built app. Use the same profile for
-// layout, restore, and corrupt in that order. Project lifecycle, real FLA,
+// pnpm verify:workbench uses the real built app. For restore/corrupt, pass the
+// previous phase's reported scratch path in PANDA_R01_PREVIOUS_RUN. Project lifecycle, real FLA,
 // export and preview gates are separate current verifiers; do not repeat them here.
 // Focused regressions use dialogue-drop, curve-visibility, tools-visibility, modal-draft, inspector-focus, sync03-lifecycle, and sync04-native.
 /* global document, window */
@@ -10,15 +10,40 @@ const path = require('node:path');
 const { app, BrowserWindow, dialog, nativeImage } = require('electron');
 
 const root = path.resolve(__dirname, '..');
-const acceptance = path.resolve(process.env.PANDA_R01_ACCEPTANCE_ROOT ?? 'D:/PandaStage-Acceptance/reshell-r01-1421-1422');
+const phase = process.env.PANDA_R01_PHASE || 'layout';
+const outputParent = path.resolve(process.env.PANDA_R01_ACCEPTANCE_ROOT ?? path.join(root, 'dist/verification/workbench'));
+fs.mkdirSync(outputParent, { recursive: true });
+const parent = fs.realpathSync(outputParent);
+const acceptance = fs.mkdtempSync(path.join(parent, 'workbench-'));
 const projectRoot = path.join(acceptance, 'r01.pandastage');
 const profile = path.join(acceptance, 'profile');
-const phase = process.env.PANDA_R01_PHASE || 'layout';
+const marker = '.panda-stage-workbench-verifier';
+const priorPhase = phase === 'restore' ? 'layout' : phase === 'corrupt' ? 'restore' : null;
 const sync06 = phase.startsWith('sync06-');
 const key = 'panda-stage:editor-workbench:v1';
 if (process.env.PANDA_R01_SOFTWARE_RENDERING === '1') app.disableHardwareAcceleration();
-fs.mkdirSync(projectRoot, { recursive: true });
-fs.mkdirSync(profile, { recursive: true });
+fs.mkdirSync(projectRoot);
+fs.mkdirSync(profile);
+if (priorPhase) {
+  const prior = fs.realpathSync(path.resolve(process.env.PANDA_R01_PREVIOUS_RUN ?? '.'));
+  const priorMarker = path.join(prior, marker);
+  assert.equal(path.dirname(prior), parent, 'pass the reported scratch path under the same output parent');
+  assert(path.basename(prior).startsWith('workbench-') && fs.lstatSync(priorMarker).isFile(), 'not a workbench validation scratch run');
+  assert.equal(fs.readFileSync(priorMarker, 'utf8'), priorPhase, 'run layout, restore, then corrupt in order');
+  const storage = path.join(prior, 'profile', 'Local Storage');
+  assert.equal(fs.realpathSync(storage), storage, 'previous scratch storage must not be redirected');
+  // Reopen Chromium's persisted layout in a fresh profile; never write to the prior run.
+  fs.cpSync(storage, path.join(profile, 'Local Storage'), {
+    recursive: true,
+    errorOnExist: true,
+    force: false,
+    filter(source) {
+      assert(!fs.lstatSync(source).isSymbolicLink(), 'unexpected link in previous scratch profile');
+      return true;
+    },
+  });
+}
+console.log('Workbench validation scratch:', acceptance);
 app.setPath('userData', profile);
 process.env.VITE_DEV_SERVER_URL = '';
 const { addShotCameraOverride, buildCoverageMaskClips, buildEditorStageRenderModel, evaluateFlaGraphicVisual, evaluateShotAtTime, LayerMotionService, LayerService, migrateProject, prepareShotCamera, ProjectSchema, ShotService, setShotCameraMode, setShotCameraKey, upsertCharacterActionEvent } = require(path.join(root, 'dist-electron/domain/index.js'));
@@ -3286,7 +3311,10 @@ async function run() {
   console.log('real panels and curves, sash resize, split/group, fold/reopen/reset, unchanged editing state, and undo passed');
 }
 
-run().then(() => app.exit(0)).catch(async error => {
+run().then(() => {
+  fs.writeFileSync(path.join(acceptance, marker), phase, { flag: 'wx' });
+  app.exit(0);
+}).catch(async error => {
   console.error(error);
   if (sync06 && win && !win.isDestroyed()) {
     await screenshot('sync06-failure.png').catch(() => {});
