@@ -1,6 +1,6 @@
 // R06-H (#1504) focused Electron check: the export settings dialog drives the real
 // export task, cancels a live Job, retries, probes the result and protects source bytes.
-// Run after `pnpm build`:
+// Run on Windows with a local NTFS acceptance root after `pnpm build`:
 //   electron scripts/verify-r06-export.cjs
 /* global document, window */
 'use strict';
@@ -148,14 +148,19 @@ async function run() {
     return Boolean(button);
   });
   assert.equal(submitted, true, 'the export dialog submits the real output request');
-  await waitFor(() => {
+  const cancelAttempt = await waitFor(() => {
     const task = document.querySelector('[data-testid="export-task-surface"]');
-    if (task?.dataset.taskStatus !== 'running') return false;
+    const status = task?.dataset.taskStatus;
+    if (['completed', 'failed', 'cancelled'].includes(status)) {
+      return { clicked: false, status, details: task.innerText };
+    }
+    if (status !== 'running') return false;
     const cancel = [...task.querySelectorAll('button')]
       .find(node => !node.disabled && node.textContent.trim() === '取消导出');
     cancel?.click();
-    return Boolean(cancel);
+    return cancel && { clicked: true };
   }, 'cancel a running formal export');
+  assert(cancelAttempt.clicked, 'formal Job ended before cancellation: ' + JSON.stringify(cancelAttempt));
   const cancelledStatus = await waitForTerminal();
   assert.equal(cancelledStatus, 'cancelled');
   assert.equal(fs.existsSync(cancelledFile), false, 'cancelled Job must not publish an MP4');
