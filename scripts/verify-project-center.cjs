@@ -95,11 +95,9 @@ async function run() {
   await click(test('new-project-choose-directory'));
   await wait(dir => document.querySelector('[data-testid="new-project-parent-directory"]')?.value === dir, 'target directory', runRoot);
   await click(test('new-project-name'));
-  await js(name => {
-    const input = document.querySelector('[data-testid="new-project-name"]');
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, name);
-    input.dispatchEvent(new window.Event('input', { bubbles: true }));
-  }, newName);
+  await win.webContents.insertText(newName);
+  await wait(name => document.querySelector('[data-testid="new-project-name"]')?.value === name,
+    'native new project name', newName);
   await click(test('new-project-confirm'));
   await namedEditor(newName);
   const created = JSON.parse(fs.readFileSync(path.join(runRoot, newName + '.pandastage', 'project.json'), 'utf8'));

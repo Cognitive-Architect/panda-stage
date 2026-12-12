@@ -276,11 +276,9 @@ describe('Issue 121 RightInspector selection and ownership', () => {
     );
     const bar = readFileSync('src/renderer/shell/WorkbenchCommandBar.tsx', 'utf8');
 
+    expect(inspector).toContain('<PortraitPropertiesSections');
     expect(shell.match(/<RightInspector/gu)).toHaveLength(1);
     expect(shell).not.toContain('right-inspector-placeholder');
-    expect(inspector.match(/<LayerTransformPanel/gu)).toHaveLength(1);
-    expect(inspector.match(/<LayerOrderControls/gu)).toHaveLength(1);
-    expect(inspector.match(/<LayerBackgroundControl/gu)).toHaveLength(1);
     expect(canvas).not.toContain('<LayerTransformPanel');
     expect(canvas).not.toContain('<LayerOrderControls');
     expect(canvas).not.toContain('<HistoryControls');

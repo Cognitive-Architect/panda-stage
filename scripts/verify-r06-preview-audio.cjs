@@ -168,7 +168,17 @@ async function observeNativeAudio() {
 async function verifyLongWave(before) {
   const projectHash = hash(projectFile);
   const status = () => js(() => window.r06NativeAudio());
-  const clickPlay = () => js(() => document.querySelector('[data-testid="product-preview-play-pause"]').click());
+  const clickPlay = async () => {
+    const point = await waitFor(() => {
+      const node = document.querySelector('[data-testid="product-preview-play-pause"]:enabled');
+      if (!node?.getClientRects().length) return null;
+      const rect = node.getBoundingClientRect();
+      return { x: Math.round(rect.left + rect.width / 2), y: Math.round(rect.top + rect.height / 2) };
+    }, 'visible playback control');
+    for (const type of ['mouseMove', 'mouseDown', 'mouseUp']) {
+      win.webContents.sendInputEvent({ type, ...point, button: 'left', clickCount: 1 });
+    }
+  };
   const read = (filter, name, ...args) => waitFor(filter, name, 250, ...args);
   await waitFor(() => Boolean(document.querySelector('[data-testid="product-preview-play-pause"]:enabled')), 'play enabled');
   if ((await js(() => document.querySelector('[data-testid="product-preview-overlay"]').dataset.previewPlaying)) !== 'true') await clickPlay();

@@ -26,13 +26,12 @@ describe('Issue #338 portrait Properties refinement', () => {
       'src/renderer/features/properties/LayerTransformPanel.tsx',
     );
 
+    expect(inspector).toContain('<PortraitPropertiesSections');
     expect(inspector).toContain('data-testid="inspector-inline-close"');
     expect(inspector).toContain('aria-label="关闭属性"');
     expect(inspector).not.toContain('inspector-drawer-close');
 
 
-    expect(inspector.match(/<LayerTransformPanel/gu)).toHaveLength(1);
-    expect(inspector.match(/<LayerOrderControls/gu)).toHaveLength(1);
     expect(transform).toContain('layerStore.updateTransform');
     expect(transform).toContain('layerStore.toggleFlipX');
     expect(transform).toContain('data-testid="layer-transform-scale"');

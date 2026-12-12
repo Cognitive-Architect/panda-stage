@@ -107,7 +107,6 @@ import { DialogueFindReplace } from '../dialogue/DialogueFindReplace';
 import { audioClipSelectionStore } from '../../stores/audioClipSelectionStore';
 import { StandaloneAudioLane } from './StandaloneAudioLane';
 import { StandaloneAudioControls } from './StandaloneAudioControls';
-import { FlaGraphicInternalTimelineBar } from './FlaGraphicInternalTimelineBar';
 import { FlaGraphicInternalTimelineWorkspace } from './FlaGraphicInternalTimelineWorkspace';
 import { projectWaveformViewport } from './audioWaveformGeometry';
 import { TimelineAudioWaveform } from './TimelineAudioWaveform';
@@ -179,7 +178,7 @@ export function TimelineDock({
   panelVisible = true,
   auditionStopRef,
   onPreviewCreativeIntent,
-}: TimelineDockProps = {}): React.JSX.Element {
+}: TimelineDockProps): React.JSX.Element {
   const currentShotId = useSyncExternalStore(
     shotStore.subscribe,
     shotStore.getCurrentShotId,

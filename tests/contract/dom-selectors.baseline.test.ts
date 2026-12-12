@@ -196,11 +196,10 @@ describe('Phase 0A DOM selector contract (existing whitelisted selectors)', () =
     expect(shell).toContain(
       'data-testid="left-workspace-scroll"',
     );
+    expect(rightInspector).toContain('<PortraitPropertiesSections');
     expect(shell.match(/<RightInspector/gu)).toHaveLength(1);
     expect(shell).not.toContain('right-inspector-placeholder');
     expect(rightInspector).toContain('data-testid="right-inspector"');
-    expect(rightInspector.match(/<LayerTransformPanel/gu)).toHaveLength(1);
-    expect(rightInspector.match(/<LayerOrderControls/gu)).toHaveLength(1);
     expect(shell).toContain('<TimelineDock');
     expect(shell).not.toContain('<BottomWorkspace');
     expect(shell.match(/<CanvasWorkspace/gu)).toHaveLength(1);

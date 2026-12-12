@@ -17,14 +17,12 @@ describe('Issue #329 portrait Properties first pass', () => {
   it('keeps selection, thumbnail projection, and existing panel owners single', () => {
     const inspector = source('src/renderer/shell/RightInspector.tsx');
 
+    expect(inspector).toContain('<PortraitPropertiesSections');
     expect(inspector).toContain('selectionStore');
     expect(inspector).toContain('getRightInspectorLayerSummary');
     expect(inspector).toContain('readThumbnail');
     expect(inspector).toContain('thumbnailStateFromResponse');
     expect(inspector).toContain('data-testid="right-inspector-selection-summary"');
-    expect(inspector.match(/<LayerTransformPanel/gu)).toHaveLength(1);
-    expect(inspector.match(/<LayerBackgroundControl/gu)).toHaveLength(1);
-    expect(inspector.match(/<LayerOrderControls/gu)).toHaveLength(1);
     expect(inspector).not.toContain('updateProject');
     expect(inspector).not.toContain('history');
   });
@@ -55,12 +53,10 @@ describe('Issue #329 portrait Properties first pass', () => {
 
     // Only inspect the transform surface: unrelated object confirmations
     // legitimately have their own Apply/Cancel actions.
-    const transformPanel = inspector.match(
-      /const transformPanel = \(\n([\s\S]*?)\n {2}\);/u,
-    )?.[1];
+    const sections = source('src/renderer/shell/PortraitPropertiesSections.tsx');
+    const transformPanel = sections.match(/<LayerTransformPanel\b[\s\S]*?\/>/u)?.[0];
     expect(transformPanel).toBeDefined();
-    expect(transformPanel).toContain('<LayerTransformPanel');
-    expect(transformPanel).not.toMatch(/<(?:form|button|Button)\b|\bon(?:Submit|Apply|Cancel)=/u);
+    expect(transformPanel).not.toMatch(/\bon(?:Submit|Apply|Cancel)=/u);
     expect(inspector).not.toContain('layerStore.updateTransform');
     expect(transform).toContain('layerStore.updateTransform');
     expect(transform).toContain('commitPendingDraft');

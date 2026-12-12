@@ -276,12 +276,11 @@ describe('#1560 Shot drag session lifecycle & commit guard', () => {
     const html = renderToStaticMarkup(
       createElement(ShotList, {
         dragPreview: { sourceId: D, targetId: B, edge: 'before' },
-        onCreate: () => true,
         onDragEndShot: () => undefined,
         onDragOverShot: () => true,
         onDragStartShot: () => true,
         onDropShotEdge: () => undefined,
-        onMove: () => undefined,
+        objectCommandsFor: () => [],
         onSelect: () => undefined,
         selectedShotId: A,
         shots: editor.getSnapshot()!.project.shots,

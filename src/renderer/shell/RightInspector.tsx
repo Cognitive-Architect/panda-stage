@@ -38,8 +38,6 @@ import {
   thumbnailStateFromResponse,
   type ThumbnailState,
 } from '../features/assets/AssetCard';
-import { LayerBackgroundControl } from '../features/properties/LayerBackgroundControl';
-import { LayerOrderControls } from '../features/properties/LayerOrderControls';
 import { ShotLayerListPanel } from '../features/properties/ShotLayerListPanel';
 import {
   analyzeLayerDeleteImpact,
@@ -49,7 +47,6 @@ import {
 import { layerStore } from '../stores/layerStore';
 import { LayerDepthControl } from '../features/properties/LayerDepthControl';
 import { LayerParentControl } from '../features/properties/LayerParentControl';
-import { LayerTransformPanel } from '../features/properties/LayerTransformPanel';
 import { ImageTransformKeyControl } from '../features/properties/ImageTransformKeyControl';
 import { CharacterInstanceBatchProperties } from '../features/properties/CharacterInstanceBatchProperties';
 import { CharacterProfessionalAssemblyEntry } from '../features/characters/CharacterProfessionalAssemblyEntry';
@@ -349,7 +346,7 @@ export function RightInspector({
   onClose,
   layerListDocked = false,
   editingSuspended = false,
-}: RightInspectorProps = {}): React.JSX.Element {
+}: RightInspectorProps): React.JSX.Element {
   const snapshot = useSyncExternalStore(
     editorProjectStore.subscribe,
     editorProjectStore.getSnapshot,
@@ -830,31 +827,6 @@ export function RightInspector({
       />
     </div>
   ) : null;
-  const transformPanel = (
-    <>
-      <LayerTransformPanel
-        backgroundLayerSelected={selection.state === 'background'}
-        showResetTransform
-      />
-      {parentControl}
-      {snapshot && currentShot && selection.layer ? (
-        <LayerDepthControl key={currentShot.id + ":" + selection.layer.id}
-          layer={selection.layer} shot={currentShot} snapshot={snapshot} />
-      ) : null}
-    </>
-  );
-  const backgroundPanel = <LayerBackgroundControl />;
-  const orderPanel = (
-    <>
-      {!layerListDocked && <ShotLayerListPanel onFocusParentBinding={focusLayerParentBinding} />}
-      <LayerOrderControls
-        organizationDocked={layerListDocked}
-        backgroundLayerSelected={selection.state === 'background'}
-        showLockControl
-      />
-    </>
-  );
-
   const motionSection = snapshot && currentShot ? <CharacterMotionInspectorSection project={snapshot.project} shot={currentShot} layerId={selectedLayerId} /> : null;
   const motionPanelInput = motionNode && currentShot && selection.layer
     ? motionNode.motion === 'character-clip-v1'
