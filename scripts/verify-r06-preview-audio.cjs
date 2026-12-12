@@ -52,7 +52,7 @@ if (scenario === 'long-wav') {
     header.write('data', 36); header.writeUInt32LE(frames * 4, 40);
     // A robust PCM identity survives native resampling; each fixture and its
     // 0s, 10s and 20s chunks have distinct values in both channels.
-    const seconds = [1, 2, 3].map(chunk => {
+    const seconds = [1, 2, 3, 4].map(chunk => {
       const data = Buffer.alloc(rate * 4);
       const tag = (rate === 48_000 ? 1 : -1) * chunk * 4_096;
       for (let i = 0; i < rate; i++) {
@@ -64,7 +64,7 @@ if (scenario === 'long-wav') {
     const fd = fs.openSync(absolutePath, 'wx');
     try {
       fs.writeFileSync(fd, header);
-      for (let i = 0; i < durationMs / 1_000; i++) fs.writeFileSync(fd, seconds[Math.min(2, Math.floor(i / 10))]);
+      for (let i = 0; i < durationMs / 1_000; i++) fs.writeFileSync(fd, seconds[Math.min(3, Math.floor(i / 10))]);
     } finally {
       fs.closeSync(fd);
     }
@@ -151,6 +151,7 @@ async function observeNativeAudio() {
         start(...args);
         audio.started.push({
           tag: signature(source.buffer), when: args[0], offset: args[1], duration: args[2],
+          projectTime: Number(document.querySelector('[data-testid="product-preview-overlay"]')?.dataset.previewProjectTime),
         });
         audio.active.add(source);
       };
@@ -219,8 +220,10 @@ async function verifyLongWave(before) {
     window.r06NativeAudio().timeMs > 12_000, 'next shot uses source B at its authored 20-second offset', paused.started.length);
   const nextShot = await status();
   assert.equal(nextShot.warning, null);
-  assert(nextShot.started.slice(paused.started.length).every(entry => entry.tag === -3),
-    'the handoff does not replay a source from the previous shot');
+  const restarted = nextShot.started.slice(paused.started.length);
+  assert(restarted.every(entry => entry.tag === -3), 'the handoff starts source B within the 20s chunk only');
+  assert(Math.abs(restarted[0].offset - (restarted[0].projectTime - 12_000) / 1_000) < 0.2,
+    'the start offset within the 20s chunk agrees with the new Shot playhead');
 
   await js(() => document.querySelector('[data-testid="product-preview-close"]').click());
   await read(() => window.r06NativeAudio().active === 0 &&

@@ -235,7 +235,7 @@ describe('issue #1590 docked character, part, bone, and background context isola
           createElement(ShotCameraControls, {
             shot: editorProjectStore.getSnapshot()!.project.shots[0]!,
             timeMs: 500,
-
+            embedded: true,
             readOnly,
           }),
         );

@@ -159,7 +159,7 @@ to the scratch path printed by the preceding successful run, using the same outp
 The follow-up copies the previous run's saved layout storage and leaves that run unchanged.
 
 
-- `pnpm verify:project-center` checks the actual project launcher and Windows folder chooser;
+- `pnpm verify:project-center` checks the actual project launcher and Main/Preload/Renderer chooser route with controlled folder results;
   the project lifecycle integration suite independently covers relocation, identity and recovery.
 - `pnpm verify:docked-shots` exercises the real resource panel, normal/narrow pane, Shot
   commands and saved project. Both verifiers create disposable run folders.

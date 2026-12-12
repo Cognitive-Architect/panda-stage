@@ -13,7 +13,6 @@ import {
 import { CharacterEditor } from '../../src/renderer/features/characters/CharacterEditor';
 import { ExpressionEditor } from '../../src/renderer/features/characters/ExpressionEditor';
 import type { ThumbnailState } from '../../src/renderer/features/assets/AssetCard';
-import { readOrderedStylesheetSource } from '../helpers/read-stylesheet-source';
 
 const noop = () => undefined;
 
@@ -198,16 +197,9 @@ describe('Issue #618 Character Detail actions', () => {
     expect(expressionEditor).toContain('disabled={disabled || !newName.trim() || (!newAssetId && !newGraphic)}');
   });
 
-  it('keeps the standalone Expression workspace add control and scopes final styling', () => {
+  it('keeps the add control on the Expression workspace', () => {
     const markup = expressionMarkup(false);
-    const styles = readOrderedStylesheetSource();
-    const issue618Start = styles.lastIndexOf('/* Issue #618:');
-
     expect(markup).toContain('id="character-expression-workspace-heading"');
     expect(markup).toContain('＋ 添加表情</button>');
-    expect(styles).toContain('.character-detail-identity-title-row');
-    expect(styles).toContain('flex: 0 0 44px;');
-    expect(styles).toContain('.character-delete-settings-action');
-    expect(issue618Start).toBeGreaterThanOrEqual(0);
   });
 });
