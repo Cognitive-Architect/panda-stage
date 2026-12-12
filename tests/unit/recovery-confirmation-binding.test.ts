@@ -238,7 +238,6 @@ function createWindowMock(options: {
       discard,
     },
     export: {
-      startProbe: vi.fn(),
       startFormal: vi.fn(),
       cancel: vi.fn(async () => ({ accepted: true })),
       revealOutput: vi.fn(async () => ({ opened: true })),

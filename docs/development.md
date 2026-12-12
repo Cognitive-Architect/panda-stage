@@ -133,16 +133,11 @@ Run the focused integration test with `pnpm exec vitest run --config vitest.inte
 
 Run the focused integration test with `pnpm exec vitest run --config vitest.integration.config.ts tests/integration/day14-lifecycle.test.ts`.
 
-## M1 project lifecycle gate
+## Project lifecycle diagnostic
 
-Day 15 closes M1 with a reproducible Windows lifecycle gate:
+The Windows filesystem diagnostic can be run independently of Core CI:
 
 ```powershell
-pnpm typecheck
-pnpm lint
-pnpm test:unit
-pnpm test:integration
-pnpm build
 pnpm verify:m1
 ```
 
@@ -150,7 +145,7 @@ pnpm verify:m1
 create/save/reopen, an injected atomic-save failure, crash recovery without
 formal-file replacement, directory movement, recent-project relocation,
 relative asset portability, and save/cancel/discard close outcomes. It writes
-machine-readable evidence and an operation log under `docs/evidence/m1/`.
+machine-readable evidence and an operation log under `dist/verification/m1/`.
 
 GitHub Actions runs both unit and integration suites for code PRs and `main`
 pushes. `verify:m1` is a manual filesystem diagnostic; it is not run by CI.
@@ -205,7 +200,7 @@ pnpm assets:generate-day16-fixtures
 pnpm exec vitest run --config vitest.integration.config.ts tests/integration/asset-import.test.ts
 ```
 
-## Day 17 media metadata verification
+## Media metadata and thumbnail verification
 
 Run the real metadata and cache verifier on Windows:
 
@@ -220,9 +215,22 @@ checks their dimensions, compares real FFprobe durations, deletes and rebuilds
 cache, injects an unwritable cache, exercises corrupt image/audio files, and
 checks the oversized-image preflight.
 
-Machine evidence is written to `docs/evidence/day-17/results.json`; the
+Machine evidence is written to `dist/verification/day-17/results.json`; the
 generated PNG/JPG samples are copied to the same directory for visual
 inspection. The verifier records per-asset elapsed time and Main-process RSS.
 Thumbnail decode memory belongs primarily to the FFmpeg child process; the
 40,000,000-pixel header preflight prevents oversized inputs from starting that
 decode.
+
+## FLA parser compatibility
+
+Before changing the parser pin or runtime, run the real-sample compatibility verifier with the original, authorized 158-bitmap FLA fixture (156 placements, 2 library-only images). The fixture is external to Git. Its identity is pinned by SHA-256 in the [corpus manifest](research/fla-corpus-manifest.json) as `fla-84682edcd49b8fcc`. On Windows PowerShell:
+
+```powershell
+$env:PANDA_STAGE_FLA_ACCEPTANCE_SOURCE = 'D:\path\to\the-158-bitmap-sample.fla'
+pnpm verify:fla-compatibility
+```
+
+The verifier uses real Electron and the built parser/import APIs. It cancels an isolated inspection without writing, verifies all decoded bitmap identities, checks JPEG-origin and transparent data, imports all 158 in one saved revision, then ends the session and reopens the Project to check assets and thumbnails. The FLA is read-only. Each run writes its receipt and disposable Project under a fresh directory in ignored `dist/verification/fla-compatibility`; set `PANDA_STAGE_FLA_ACCEPTANCE_ROOT` to an authorized external directory if needed.
+
+Run the current `pnpm verify:issue396-stage-d` and `pnpm verify:r06-fla` checks for the unified workbench and Creator flows. The old raster review scripts are historical; do not restore obsolete controls. For transaction failure injection and journal recovery use `tests/unit/fla-asset-commit.test.ts` and `tests/unit/fla-import-recovery.test.ts`. If the external sample or Windows is unavailable, record that evidence as pending. Only for a generated test fixture, append `--synthetic-smoke` to the command; that receipt is marked separately and does not satisfy original-sample or Owner UAT verification.

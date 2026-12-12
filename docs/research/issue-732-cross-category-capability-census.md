@@ -14,7 +14,7 @@ The baseline safely parsed all 28 sources, found at least one product catalog ca
 
 The production frame-sequence seam completed 14/21 temporal files and 15 unique root-timeline clips. It resolved 423/3129 requested frames (13.5%): 161 AUTHORED, 0 TWEEN_RECONSTRUCTED, 262 HELD, and 2706 BLOCKED. The seven remaining temporal files are split across six renderer-blocked sources and one source whose Scene temporal root was not exposed by the bounded product catalog.
 
-No independent authored reference images or maintainer visual sign-off were available. Therefore G3 is REFERENCE UNAVAILABLE for all 28 files. Strict Issue-defined Product Ready and Engine Renderable rates (A and A+B) are both 0/28; this is an evidence-conservative rate, not a claim that no output was produced. Seven-gate and per-file details are in [CSV](issue-732-cross-category-capability-census.csv) and [JSON](issue-732-cross-category-capability-census.json).
+No independent authored reference images or maintainer visual sign-off were available. Therefore G3 is REFERENCE UNAVAILABLE for all 28 files. Strict Issue-defined Product Ready and Engine Renderable rates (A and A+B) are both 0/28; this is an evidence-conservative rate, not a claim that no output was produced. Seven-gate and per-file details are in [the frozen JSON baseline](issue-732-cross-category-capability-census.json); the generated CSV remains in [Git history](https://github.com/Cognitive-Architect/panda-stage/blob/9ae1a883ecd45c73aa78a0f6d57c7e71425c1c15/docs/research/issue-732-cross-category-capability-census.csv).
 
 ## Category results
 

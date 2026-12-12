@@ -8,17 +8,18 @@
 
 | 通道 | 方向 | 作用 |
 |---|---|---|
-| `export:start-probe` | Main Renderer → Main | 提交项目目录、WAV、MP4 输出路径及固定探针参数；立即返回 Job ID |
+| `export:start-formal` | Main Renderer → Main | 根据已准备的导出快照 ID 启动正式任务并返回 Job ID |
 | `export:cancel-job` | Main Renderer → Main | 携带 Job ID，只取消当前匹配 Job；返回是否接受及当前状态 |
 | `export:job-update` | Main → Main Renderer | 推送状态、阶段、帧进度和用户可读错误 |
 
-主窗口通过 `window.pandaStage.export.startProbe()`、`cancel()` 和 `onUpdate()` 使用这些通道。开始请求不暴露任意命令；路径在 Main 中通过 Node 路径 API 处理。第二个并发 Job 会被拒绝，并返回当前 Job ID。
+主窗口通过 `window.pandaStage.exportPreparation` 选择输出并准备快照；通过 `window.pandaStage.export.startFormal()`、`cancel()` 和 `onUpdate()` 启动、取消与跟踪任务。准备候选、路径、覆盖确认和并发校验由 Main 负责。发行 Gate A 由 Main 直接发起探针任务，不需要主窗口提供探针启动接口。
 
 ## 隐藏 Renderer API
 
 | 通道 | 方向 | 作用 |
 |---|---|---|
-| `export:load-probe` / `export:probe-loaded` | 双向 | 加载并确认唯一 Job |
+| `export:load-formal` / `export:formal-loaded` | 双向 | 加载并确认正式任务的快照及素材 |
+| `export:load-probe` / `export:probe-loaded` | 双向 | Gate A 加载并确认测试任务 |
 | `export:render-frame` / `export:frame-ready` | 双向 | 以 Job ID、帧号和整数毫秒关联单帧 |
 | `export:frame-failed` | Hidden → Main | 返回同一帧的可读失败原因 |
 | `export:cancel-render` | Main → Hidden | 清空匹配 Job 的待加载/活动帧，抑制迟到结果 |

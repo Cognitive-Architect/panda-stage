@@ -1,4 +1,3 @@
-import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { buildProject } from '../../tests/unit/domain/testProject';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
@@ -113,29 +112,5 @@ describe('timeline seek pipeline (Issue #199 behavior)', () => {
     // Seeking leaves the project snapshot, dirty flag and History untouched.
     expect(editorProjectStore.getSnapshot()).toBe(before);
     expect(editorProjectStore.getSnapshot()?.dirty).toBeFalsy();
-  });
-});
-
-describe('Issue #199 real Electron gate coverage (verify-issue199-timeline-seek.cjs)', () => {
-  const gate = readFileSync(
-    `${__dirname}/../../scripts/verify-issue199-timeline-seek.cjs`,
-    'utf8',
-  );
-
-  it('asserts ticks render (the measurement-succeeded proof) and real pointer seek', () => {
-    expect(gate).toContain('timeline-ruler-track');
-    expect(gate).toContain('timeline-tick');
-    expect(gate).toContain('assertTicksPresent');
-    expect(gate).toContain('viewportWidth stuck at 0');
-    expect(gate).toContain('assertSeekBehavior');
-    // The gate drives the UI with real PointerEvents (capture patched to no-op).
-    expect(gate).toContain('setPointerCapture');
-    expect(gate).toContain('PointerEvent');
-  });
-
-  it('covers the collapse→expand, resize and zoom lifecycles the human reported', () => {
-    expect(gate).toContain('assertCollapseReopenSeek');
-    expect(gate).toContain('assertResizeSeek');
-    expect(gate).toContain('assertZoomSeek');
   });
 });

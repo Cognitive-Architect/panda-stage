@@ -382,6 +382,9 @@ describe('fla-corpus-collector integration', () => {
     const raw = readFileSync(outPath, 'utf8');
     // Must not contain the absolute workspace path that was passed in.
     expect(raw).not.toContain(WORK_ROOT);
+    expect(JSON.parse(raw).command).toBe(
+      'node scripts/fla-corpus-collector.cjs --root "<seed-root>" --out "<manifest-path>"',
+    );
     expect(raw).not.toMatch(/D:\\/);
     expect(raw).not.toMatch(/\/private\//);
   });

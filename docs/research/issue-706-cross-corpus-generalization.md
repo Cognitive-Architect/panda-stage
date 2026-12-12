@@ -74,3 +74,5 @@ This evidence updates mother PR #677 and does not mark it ready. No production e
 ## Reproduction
 
 Run `pnpm research:issue706-cross-corpus` from the repository root. The package script builds the Electron app, reads the approved source root `D:\表情合集`, and writes each run to a unique timestamped directory under `D:\PandaStage-Acceptance\`. The exact package script is in [package.json](../../package.json); the probe reuses [the #705 artifact core](../../scripts/research/issue705-black-asset-batch-core.cjs).
+
+Fresh runner summaries default to ignored `dist/verification/issue-706/`, separately from the frozen research baseline.

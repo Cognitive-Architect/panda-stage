@@ -149,7 +149,7 @@ pnpm build
 | [architecture](./docs/architecture.md)、[development](./docs/development.md)、[IPC](./docs/ipc.md) | 工程细节与跨进程合同；版本性描述以现行实现核对 |
 | [桌面自动化](./docs/desktop-automation.md)、[导出支持矩阵](./docs/export-support-matrix.md) | 正式操作能力及支持边界 |
 | [第三方声明](./docs/THIRD_PARTY_NOTICES.md) | 许可及来源记录 |
-| [ROADMAP.md](./ROADMAP.md)、GitHub Issues / PR | 规划、活跃任务、依赖及交付状态 |
+| [GitHub Issues](https://github.com/Cognitive-Architect/panda-stage/issues) / PR | 规划、活跃任务、依赖及交付状态 |
 
 阶段验证结束后，只保留长期有效的回归断言、测试输入和独立研究基准；未完成的验收义务留在活跃工单。历史回执交由 Git 历史保存，不因旧链接恢复已退役文件。截图、视频、诊断及构建输出默认放在仓库外的授权目录或已有忽略目录，CI 临时产物用 Actions Artifacts。
 

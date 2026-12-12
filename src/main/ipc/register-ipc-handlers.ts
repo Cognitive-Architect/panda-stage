@@ -11,7 +11,6 @@ import type {
   ExportProbeLoaded,
   ExportFormalLoaded,
   ExportStartFormalRequest,
-  FullProbeExportRequest,
 } from '../../shared/export-types';
 import { IPC_CHANNELS } from '../../shared/ipc/channels';
 import { appInvoke } from '../../shared/ipc/invoke/app';
@@ -28,7 +27,6 @@ interface IpcHandlerDependencies {
   markFormalLoaded?: (senderId: number, payload: ExportFormalLoaded) => void;
   markFrameReady: (senderId: number, payload: ExportFrameReady) => void;
   markFrameFailed: (senderId: number, payload: ExportFrameFailed) => void;
-  startFullProbe: (request: FullProbeExportRequest) => ExportStartResponse;
   startFormalExport?: (
     request: ExportStartFormalRequest,
   ) => Promise<ExportStartResponse>;
@@ -103,14 +101,6 @@ export function registerIpcHandlers(
       acknowledged: true,
       role: request.role,
     });
-  });
-
-  ipc.handle(exportInvoke.startProbe, (event, rawRequest: unknown) => {
-    requireMainSender(event, exportInvoke.startProbe.channel);
-    const request = exportInvoke.startProbe.request.parse(rawRequest);
-    return exportInvoke.startProbe.response.parse(
-      dependencies.startFullProbe(request),
-    );
   });
 
   ipc.handle(exportInvoke.cancelJob, (event, rawRequest: unknown) => {

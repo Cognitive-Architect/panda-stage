@@ -78,4 +78,6 @@ node "$issue743Scripts\issue743-xfl-panda-m2.cjs" --target issue737-closed-fill-
 node scripts/research/issue744-build-ledgers.cjs --acceptance-root 'D:\PandaStage-Acceptance\issue743-authored-close-minimization-20261009' --panda-root $issue744Root --overwrite
 ```
 
+The ledger builder writes new outputs to ignored `dist/verification/issue-744/`; the frozen evidence above remains unchanged.
+
 The D-A Panda run deliberately reads M2 because the frozen D-A and M2 archives are proven byte-for-byte identical. The repeat JSFL oracle receipts are `issue743-animate-M2.json` + `issue743-animate-D-A-M2-run02.json` for D-A, and `issue743-animate-D-B-M2-run01.json` + `issue743-animate-D-B-M2-run02.json` for D-B. They were captured from copies using the existing #743 Animate JSFL seams; the receipt includes their paths and hashes. To repeat the Animate captures, use `issue743-animate-M2-run01.jsfl` and `issue743-animate-DA-M2-run02.jsfl` for D-A, `issue743-animate-DB-M2-run01.jsfl` and `issue743-animate-DB-M2-run02.jsfl` for D-B, and `issue743-animate-census.jsfl` for the two controls. Open only frozen-source copies and save receipts/screenshots under the external acceptance directory, then rerun the ledger builder.

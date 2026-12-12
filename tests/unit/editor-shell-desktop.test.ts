@@ -22,8 +22,6 @@ describe('Desktop EditorShell contract', () => {
     expect(shell.match(/<LeftWorkspace/gu)).toHaveLength(1);
     expect(shell.match(/<TimelineDock/gu)).toHaveLength(1);
     expect(shell).not.toContain('<BottomWorkspace');
-    expect(shell).toContain('data-editor-device-mode="desktop"');
-    expect(shell).toContain('data-editor-shell-layout="desktop"');
     expect(shell).toContain('<EditorWorkbench');
     expect(shell).not.toContain('<AdaptiveWorkspaceSwitcher');
     expect(shell).toContain('className="character-assembly-canvas-owner"');

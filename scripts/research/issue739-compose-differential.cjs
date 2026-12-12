@@ -18,7 +18,7 @@ const DEFAULTS = Object.freeze({
   pandaRun2: path.join(ACCEPTANCE, 'panda-run-2-v2.json'),
   animateRun1: path.join(ACCEPTANCE, 'issue739-animate-oracle-run01-6.json'),
   animateRun2: path.join(ACCEPTANCE, 'issue739-animate-oracle-run01-7.json'),
-  out: path.join(ROOT, 'docs/evidence/issue-739/issue739-open-fill-corpus-differential.json'),
+  out: path.join(ROOT, 'dist/verification/issue-739/issue739-open-fill-corpus-differential.json'),
 });
 
 function sha256(value) {

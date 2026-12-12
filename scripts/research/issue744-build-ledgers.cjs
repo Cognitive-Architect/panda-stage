@@ -49,7 +49,7 @@ function parseArgs(argv) {
   const args = {
     acceptanceRoot: DEFAULT_ACCEPTANCE_ROOT,
     pandaRoot: DEFAULT_PANDA_ROOT,
-    outDir: path.join(ROOT, 'docs', 'evidence', 'issue-744'),
+    outDir: path.join(ROOT, 'dist', 'verification', 'issue-744'),
     overwrite: false,
   };
   for (let i = 0; i < argv.length; i += 1) {
@@ -1346,7 +1346,7 @@ function writeOutput(outDir, name, value) {
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   if (args.help) {
-    process.stdout.write('Usage: node scripts/research/issue744-build-ledgers.cjs [--acceptance-root <#743 frozen receipt root>] [--panda-root <fresh Panda receipts>] [--out-dir <docs/evidence/issue-744>] [--overwrite]\n');
+    process.stdout.write('Usage: node scripts/research/issue744-build-ledgers.cjs [--acceptance-root <#743 frozen receipt root>] [--panda-root <fresh Panda receipts>] [--out-dir <dist/verification/issue-744>] [--overwrite]\n');
     return;
   }
 

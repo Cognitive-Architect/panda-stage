@@ -89,4 +89,4 @@ B2 可安全使用已确认的 Scene/Graphic target identity、authored state st
 - B：`元件 1@6 → 补间 1@0 / 补间 2@6 / 补间 3@0`。
 - C：`元件 1@7 → 补间 1@0 / 补间 2@7 / 补间 3@0`。
 
-这修订了上文“完整地址 UNKNOWN”的研究状态，但参考图的维护者验收仍待完成。透明 PNG 与机器收据保存在 `D:\PandaStage-Acceptance\issue703-nested-graphic-20261004\`；方法、假设对照、哈希和限制见 [Issue #703 收据](issue-703-nested-graphic-frame-sync.md) 与 [机器收据](issue-703-nested-graphic-frame-sync.json)。这项更正不表示生产 renderer 已实现嵌套帧同步。
+这修订了上文“完整地址 UNKNOWN”的研究状态，但参考图的维护者验收仍待完成。透明 PNG 与机器收据保存在 `D:\PandaStage-Acceptance\issue703-nested-graphic-20261004\`；方法、假设对照、哈希和限制见 [Issue #703 收据](https://github.com/Cognitive-Architect/panda-stage/blob/9ae1a883ecd45c73aa78a0f6d57c7e71425c1c15/docs/research/issue-703-nested-graphic-frame-sync.md) 与 [机器收据](issue-703-nested-graphic-frame-sync.json)。这项更正不表示生产 renderer 已实现嵌套帧同步。

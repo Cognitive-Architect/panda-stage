@@ -327,13 +327,6 @@ async function initialize(): Promise<void> {
       hiddenWindowManager.markFrameReady(senderId, payload),
     markFrameFailed: (senderId, payload) =>
       hiddenWindowManager.markFrameFailed(senderId, payload),
-    startFullProbe: (request) => {
-      const handle = exportService!.startFullProbe(request);
-      void handle.completion.catch((error: unknown) => {
-        console.error(`Export Job ${handle.jobId} stopped.`, error);
-      });
-      return { jobId: handle.jobId, status: 'running' };
-    },
     startFormalExport: async (request) => {
       const preparation = exportPreparationService;
       if (!preparation || !exportService) {

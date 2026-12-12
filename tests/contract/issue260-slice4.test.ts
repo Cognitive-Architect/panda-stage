@@ -4,7 +4,7 @@ import { describe, expect, it } from 'vitest';
 
 const root = path.resolve(__dirname, '../..');
 const notice = readFileSync(path.join(root, 'resources/licenses/FLA-PARSER-NOTICE.txt'), 'utf8');
-const policy = readFileSync(path.join(root, 'docs/handoff/issue-260-fla-parser-policy.md'), 'utf8');
+const policy = readFileSync(path.join(root, 'docs/architecture.md'), 'utf8');
 const packageJson = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8')) as {
   dependencies: Record<string, string>;
   scripts: Record<string, string>;
@@ -21,12 +21,15 @@ describe('Issue #260 Slice 4 adoption boundary', () => {
     expect(notice).toContain('Zlib License');
     expect(policy).toContain('updates are explicit and reviewable');
     expect(policy).toContain('real-sample compatibility verifier');
-    expect(policy).toMatch(/No floating\s+upstream URL/u);
+    expect(policy).toMatch(/never a floating URL,\s+range/u);
   });
 
   it('keeps the parser closure and built packaging route bounded', () => {
     const parserCore = path.join(root, 'src/renderer/fla-import/parser-core');
     const files = readdirSync(parserCore).sort();
+    const shippedFileBlock = notice.split('contains these four files:')[1]
+      ?.split('The original extraction')[0]?.trim();
+    expect(files).toEqual(shippedFileBlock?.split(/\s+/u).sort());
     expect(files).toEqual([
       'adpcm-decoder.ts',
       'fla-parser.ts',
@@ -35,9 +38,11 @@ describe('Issue #260 Slice 4 adoption boundary', () => {
     ]);
     expect(packageJson.dependencies.jszip).toBe('3.10.1');
     expect(packageJson.dependencies.pako).toBe('1.0.11');
-    expect(packageJson.scripts['verify:issue260-slice4']).toBe(
-      'pnpm build && electron scripts/verify-issue260-slice4.cjs',
+    expect(packageJson.scripts['verify:fla-compatibility']).toBe(
+      'pnpm build && electron scripts/verify-fla-compatibility.cjs',
     );
+    expect(policy).toContain('pnpm verify:fla-compatibility');
+    expect(policy).not.toContain('pnpm verify:issue260-slice4');
     expect(electronBuilder).toContain('from: resources/licenses');
     expect(electronBuilder).toContain('to: licenses');
   });

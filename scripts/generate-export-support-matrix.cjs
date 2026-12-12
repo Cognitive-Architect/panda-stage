@@ -65,7 +65,7 @@ function render() {
     '',
     'These are code protection limits, not measured performance promises. The matrix lists the narrow capability evidence for each content path; it does not imply that every Project within a limit will complete on every device.',
     '',
-    'To check that this file matches its source, run `node scripts/generate-export-support-matrix.cjs --check`. The [R3 measurement plan and report](evidence/issue-836-dl06-measurement.md) records the Windows device, build, project provenance, and unmeasured fields separately.',
+    'To check that this file matches its source, run `node scripts/generate-export-support-matrix.cjs --check`. The [R3 measurement plan and report](https://github.com/Cognitive-Architect/panda-stage/blob/9ae1a883ecd45c73aa78a0f6d57c7e71425c1c15/docs/evidence/issue-836-dl06-measurement.md) records the Windows device, build, project provenance, and unmeasured fields separately.',
     '',
   );
 

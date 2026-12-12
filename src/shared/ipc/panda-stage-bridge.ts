@@ -118,7 +118,6 @@ export interface PandaStageBridge {
     discard: ContractInvoke<typeof recoveryInvoke.discard>;
   };
   readonly export: {
-    startProbe: ContractInvoke<typeof exportInvoke.startProbe>;
     startFormal(snapshotId: string, reuseSnapshot?: boolean): Promise<ContractResponse<typeof exportInvoke.startFormal>>;
     cancel(jobId: string): Promise<ContractResponse<typeof exportInvoke.cancelJob>>;
     revealOutput(jobId: string): Promise<ContractResponse<typeof exportInvoke.revealOutput>>;

@@ -47,7 +47,6 @@ describe('IPC channel registry', () => {
       'export:frame-ready',
       'export:frame-failed',
       'export:cancel-render',
-      'export:start-probe',
       'export:start-formal',
       'export:cancel-job',
       'export:reveal-output',

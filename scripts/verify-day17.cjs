@@ -36,7 +36,7 @@ const repositoryRoot = path.join(__dirname, '..');
 const fixtures = path.join(repositoryRoot, 'tests/fixtures/assets');
 const evidenceDirectory = path.join(
   repositoryRoot,
-  'docs/evidence/day-17',
+  'dist/verification/day-17',
 );
 const ffmpegPath = path.join(
   repositoryRoot,
@@ -366,7 +366,7 @@ async function main() {
             height: png.asset.height,
           },
           thumbnail: png.thumbnail,
-          evidence: 'docs/evidence/day-17/thumbnail-png.png',
+          evidence: 'dist/verification/day-17/thumbnail-png.png',
         },
         jpg: {
           dimensions: {
@@ -374,7 +374,7 @@ async function main() {
             height: jpg.asset.height,
           },
           thumbnail: jpg.thumbnail,
-          evidence: 'docs/evidence/day-17/thumbnail-jpg.png',
+          evidence: 'dist/verification/day-17/thumbnail-jpg.png',
         },
         mp3: { durationMs: mp3.asset.durationMs },
         wav: { durationMs: wav.asset.durationMs },
@@ -384,7 +384,7 @@ async function main() {
             width: bounded.thumbnail.width,
             height: bounded.thumbnail.height,
           },
-          evidence: 'docs/evidence/day-17/thumbnail-bounded.png',
+          evidence: 'dist/verification/day-17/thumbnail-bounded.png',
         },
       },
       resilience: {
