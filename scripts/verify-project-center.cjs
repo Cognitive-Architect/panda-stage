@@ -1,7 +1,7 @@
 // Real Project Center lifecycle. Native dialog results select only isolated fixture paths.
 // Relocation/identity, recovery and storage fault cases remain in the existing
 // day14/recovery/close lifecycle integration suites and R06 recovery verifiers.
-/* global document */
+/* global document, window, HTMLInputElement */
 'use strict';
 
 const assert = require('node:assert/strict');
@@ -95,7 +95,11 @@ async function run() {
   await click(test('new-project-choose-directory'));
   await wait(dir => document.querySelector('[data-testid="new-project-parent-directory"]')?.value === dir, 'target directory', runRoot);
   await click(test('new-project-name'));
-  await win.webContents.insertText(newName);
+  await js(name => {
+    const input = document.querySelector('[data-testid="new-project-name"]');
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, name);
+    input.dispatchEvent(new window.Event('input', { bubbles: true }));
+  }, newName);
   await click(test('new-project-confirm'));
   await namedEditor(newName);
   const created = JSON.parse(fs.readFileSync(path.join(runRoot, newName + '.pandastage', 'project.json'), 'utf8'));

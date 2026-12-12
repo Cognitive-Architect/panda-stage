@@ -1,4 +1,6 @@
-// Run against pnpm build output. Use the same profile for layout, restore, and corrupt in that order.
+// pnpm verify:workbench uses the real built app. Use the same profile for
+// layout, restore, and corrupt in that order. Project lifecycle, real FLA,
+// export and preview gates are separate current verifiers; do not repeat them here.
 // Focused regressions use dialogue-drop, curve-visibility, tools-visibility, modal-draft, inspector-focus, sync03-lifecycle, and sync04-native.
 /* global document, window */
 const assert = require('node:assert/strict');
@@ -350,11 +352,9 @@ let chooserProjectRoot = projectRoot;
 const chooserCalls = [];
 let cancelProjectChooser = false;
 const importedFile = path.join(acceptance, 'R02 imported.png');
-const exportFile = path.join(acceptance, 'R02 export.mp4');
 if (phase === 'commands') {
   const source = path.join(root, 'demo-project', project.assets.find(asset => asset.name === 'Bamboo background').relativePath);
   fs.writeFileSync(importedFile, nativeImage.createFromPath(source).resize({ width: 64 }).toPNG());
-  dialog.showSaveDialog = async () => ({ canceled: false, filePath: exportFile });
 }
 const showMessageBox = dialog.showMessageBox;
 dialog.showMessageBox = async (...args) => {
@@ -592,12 +592,6 @@ async function run() {
   }
   await click('[data-testid="open-project"]');
   await waitFor(() => document.querySelector('[data-testid="workbench-dock"] .dv-tab'));
-  const background = project.assets.find(asset => asset.relativePath.endsWith('bamboo-background.png'));
-  const original = await js(async (projectRoot, assetId, sha256) => {
-    const result = await window.pandaStage.assets.readCanvasImage({ projectRoot, assetId, sha256 });
-    return result.ok ? result.status : result.error;
-  }, projectRoot, background.id, background.sha256);
-  assert.equal(original, 'ready', 'production canvas preload reads the real background');
   const panels = await js(() => [...document.querySelectorAll('.dv-tab')].map(el => el.textContent.trim()));
   console.log('panels:', JSON.stringify(panels));
 
@@ -2458,32 +2452,6 @@ async function run() {
     await select('切换镜头', 'Opening');
     assert.equal((await editingState()).shot, originalShot);
 
-    await click(file);
-    await clickText('[role="menuitem"]', '新建项目…');
-    await waitFor(() => document.querySelector('[data-testid="new-project-dialog"]'));
-    await click('[data-testid="new-project-cancel"]');
-    await click(file);
-    cancelProjectChooser = true;
-    const openCount = chooserCalls.length;
-    await clickText('[role="menuitem"]', '打开项目…');
-    assert.equal(chooserCalls.length, openCount + 1);
-    assert.equal((await editingState()).shot, originalShot);
-    cancelProjectChooser = false;
-    await click(file);
-    await click('[data-testid="quick-action-home"]');
-    await waitFor(() => document.querySelector('[data-testid="project-center-screen"]'));
-    await click('[data-testid="return-to-editor"]');
-    await waitFor(() => document.querySelector('[data-testid="workbench-command-bar"]').getBoundingClientRect().height);
-    await openMoviePreview();
-    await waitFor(() => document.querySelector('[data-testid="product-preview-overlay"]'));
-    await pressKey('Escape');
-    await waitFor(() => !document.querySelector('[data-testid="product-preview-overlay"]'));
-    await click(file);
-    const previousChoosers = chooserCalls.length;
-    await clickText('[role="menuitem"]', '导入 FLA / XFL…');
-    assert.equal(chooserCalls.length, previousChoosers + 1);
-    assert(chooserCalls.at(-1).filters.some(filter => filter.extensions.includes('fla')));
-
     const baseline = await editingState();
     await clickText('nav[aria-label="素材分类"] button', '音频');
     assert.equal(await js(() => document.querySelector('.asset-grid')?.dataset.display), 'list');
@@ -2570,33 +2538,11 @@ async function run() {
     await clickText('nav[aria-label="素材分类"] button', '道具');
     await waitFor(() => [...document.querySelectorAll('.asset-card-name')].some(node => node.textContent.includes('R02 imported')));
     console.log('R02 native asset import returned a formal library item');
-    await click(row(pandaLayerId) + ' [aria-label="隐藏图层"]');
-    await waitFor(() => document.querySelector('[data-testid="quick-action-save"]').dataset.saveState === 'dirty');
-    await click(file);
-    await click('[data-testid="quick-action-close"]');
-    await waitFor(() => document.querySelector('[data-testid="close-confirm-dialog"]'));
-    await click('[data-testid="close-confirm-cancel"]');
-    await click(row(pandaLayerId) + ' [aria-label="显示图层"]');
     await click('[data-testid="quick-action-save"]');
     await waitFor(() => document.querySelector('[data-testid="quick-action-save"]').dataset.saveState === 'saved');
     const persisted = JSON.parse(fs.readFileSync(path.join(projectRoot, 'project.json'), 'utf8'));
     assert.equal(persisted.shots[0].layers.find(layer => layer.id === created).locked, true);
     assert(persisted.assets.some(asset => asset.name.includes('R02 imported')));
-    await click(file);
-    await click('[data-testid="quick-action-export-settings"]');
-    await waitFor(() => document.querySelector('[data-testid="export-options-dialog"]').open);
-    await pressKey('Escape');
-    await waitFor(() => !document.querySelector('[data-testid="export-options-dialog"]'));
-    await click('[data-testid="quick-action-export"]');
-    let exportStatus;
-    for (let i = 0; i < 450; i++) {
-      exportStatus = await js(() => document.querySelector('[data-testid="export-task-surface"]')?.dataset.taskStatus);
-      if (['completed', 'failed', 'cancelled'].includes(exportStatus)) break;
-      await delay();
-    }
-    assert.equal(exportStatus, 'completed', await js(() => document.querySelector('[data-testid="export-task-surface"]')?.innerText ?? 'No export task'));
-    assert(fs.statSync(exportFile).size > 64, 'the production quick export writes the MP4');
-    await screenshot('commands.png');
     win.setSize(930, 700);
     await delay(300);
     assert.equal(await js(() => {
@@ -2609,7 +2555,7 @@ async function run() {
       return node.title.startsWith(name) && text.scrollWidth > text.clientWidth;
     }, row(created), renamed), 'long layer names truncate with the full name available');
     await screenshot('narrow.png');
-    console.log('R02 Windows commands, library placement and import, reorder, history, visibility, lock, guarded close and persisted save passed');
+    console.log('R02 Windows commands, library placement and import, reorder, history, visibility, lock, persisted save passed');
     return;
   }
   if (phase === 'dialogue-drop') {
@@ -3202,6 +3148,12 @@ async function run() {
     console.log('restart restoration, reset, corrupted preference seed passed');
     return;
   }
+  const background = project.assets.find(asset => asset.relativePath.endsWith('bamboo-background.png'));
+  const original = await js(async (projectRoot, assetId, sha256) => {
+    const result = await window.pandaStage.assets.readCanvasImage({ projectRoot, assetId, sha256 });
+    return result.ok ? result.status : result.error;
+  }, projectRoot, background.id, background.sha256);
+  assert.equal(original, 'ready', 'production canvas preload reads the real background');
   assert.equal(panels.length, 6);
   const boxes = {};
   for (const id of ['assets', 'layers', 'stage', 'props', 'timeline']) boxes[id] = await box(id);
@@ -3217,17 +3169,6 @@ async function run() {
   if (phase === 'corrupt') {
     await screenshot('corrupt-fallback.png');
     console.log('corrupt preference fallback passed');
-    return;
-  }
-  if (phase === 'fla-entry') {
-    const before = await editingState();
-    await click('[data-testid="resource-activity-tabs"] button[data-activity="characters"]');
-    await click('[data-testid="resource-primary-action"]');
-    await click('[data-testid="character-create-fla-import"]');
-    for (let i = 0; i < 65 && !chooserCalls.some(call => call.filters?.some(filter => filter.extensions.includes('fla'))); i++) await delay();
-    assert(chooserCalls.some(call => call.filters?.some(filter => filter.extensions.includes('fla'))));
-    assert.deepEqual(await editingState(), before);
-    console.log('character FLA entry reaches the real native chooser through preload and cancel preserves the project');
     return;
   }
   if (phase === 'assembly') {
