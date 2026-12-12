@@ -18,7 +18,7 @@ describe('Issue #331 landscape resource drawers', () => {
     expect(dock).toContain('presentation?: ResourceActivityPresentation');
     expect(dock).toContain('resource-activity-rail');
     expect(dock).toContain('data-testid="resource-activity-rail"');
-    expect(dock).toContain('landscapePresentation ||');
+    expect(dock).toContain('const hideLocalActivityTabs = landscapePresentation;');
     expect(dock).toContain('{hideLocalActivityTabs ? null : (');
     expect(dock).not.toContain('auxiliaryContent');
     expect(dock).not.toContain('showCompatibility');

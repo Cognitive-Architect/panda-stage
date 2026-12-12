@@ -65,24 +65,16 @@ describe('Issue #341 Cloud Touch portrait Shot inspector', () => {
     expect(editor).toContain('SHOT_MIN_DURATION_MS');
   });
 
-  it('routes the presentation seam without changing Shot mutation ownership', () => {
+  it('retains the Shot mutation owners after removing the unused portrait presentation', () => {
     const manager = source('src/renderer/features/shots/ShotManager.tsx');
     const dock = source('src/renderer/shell/ResourceActivityDock.tsx');
 
-    expect(manager).toContain(
-      "export type ShotEditorPresentation = 'default' | 'portrait';",
-    );
-    expect(manager).toContain('shotEditorPresentation?: ShotEditorPresentation');
-    expect(manager).toContain('data-shot-editor-presentation={shotEditorPresentation}');
+    expect(dock).not.toContain('shotEditorPresentation');
     // S02 (#1555) keeps the same shotStore mutation owner, now addressed by an
     // explicit target id instead of the implicit selected Shot.
     expect(manager).toContain('shotStore.duplicate(shotId, options, selection)');
     expect(manager).toContain('shotStore.remove(shotId)');
     expect(manager).toContain('shotStore.rename(shotId, name)');
     expect(manager).toContain('shotStore.setDuration(shotId, durationMs)');
-    expect(dock).toContain(
-      "const shotEditorPresentation: ShotEditorPresentation =",
-    );
-    expect(dock).toContain('shotEditorPresentation={shotEditorPresentation}');
   });
 });

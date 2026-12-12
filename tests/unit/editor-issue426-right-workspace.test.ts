@@ -93,11 +93,5 @@ describe('Issue #426 unified Right Workspace R1', () => {
     expect(verifiers[2]).toContain(
       "if (details instanceof HTMLDetailsElement) details.open = true;",
     );
-
-    const task2Verifier = source('scripts/verify-issue102-task2.cjs');
-    expect(task2Verifier).toContain('right-activity-rail-properties');
-    expect(task2Verifier).toContain("dataset.activeActivity === 'none'");
-    expect(task2Verifier).not.toContain('inspector-rail-handle');
-
   });
 });

@@ -108,7 +108,10 @@ describe('RecentProjectsService', () => {
     });
     await recentProjects.record(created);
 
+    const projectFile = path.join(projectRoot, 'project.json');
+    const before = await readFile(projectFile);
     expect(await recentProjects.remove(projectRoot)).toEqual([]);
+    expect(await readFile(projectFile)).toEqual(before);
   });
 
   it('reports malformed configuration instead of silently replacing it', async () => {

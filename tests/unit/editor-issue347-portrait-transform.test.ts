@@ -47,8 +47,6 @@ describe('Issue #347 portrait Properties Transform refinement', () => {
     const transform = source(
       'src/renderer/features/properties/LayerTransformPanel.tsx',
     );
-    const styles = source('src/renderer/styles/features/properties/s08-12--portrait-appearance.css');
-    const issue347Styles = styles.slice(styles.indexOf('/* Issue #347:'), styles.indexOf('/* Issue #349:'));
 
     expect(transform).toContain(
       'layer-transform-control-row layer-transform-position-row',
@@ -56,17 +54,9 @@ describe('Issue #347 portrait Properties Transform refinement', () => {
     expect(transform).toContain(
       'layer-transform-control-row layer-transform-stepper-row',
     );
-    expect(issue347Styles).toContain(
-      ".editor-shell[data-editor-device-mode='cloud-touch'][data-editor-shell-layout='portrait']",
-    );
-    expect(issue347Styles).toContain(
-      'grid-template-columns: 44px repeat(2, minmax(0, 1fr));',
-    );
-    expect(issue347Styles).toContain('grid-template-columns: 44px minmax(0, 1fr);');
     const fieldStyles = source('src/renderer/ui/numericField.css');
     expect(fieldStyles).toContain('border-radius: var(--ui-radius-small);');
     expect(fieldStyles).toContain('.ui-numeric-field:focus-within');
-    expect(issue347Styles).not.toContain("data-editor-shell-layout='landscape'");
   });
 
   it('gives Transform actions a single primary without permanent helper copy', () => {
@@ -74,8 +64,6 @@ describe('Issue #347 portrait Properties Transform refinement', () => {
       'src/renderer/features/properties/LayerTransformPanel.tsx',
     );
     const inspector = source('src/renderer/shell/RightInspector.tsx');
-    const styles = source('src/renderer/styles/features/properties/s08-12--portrait-appearance.css');
-    const issue347Styles = styles.slice(styles.indexOf('/* Issue #347:'), styles.indexOf('/* Issue #349:'));
 
     for (const icon of ['FlipHorizontal2', 'RotateCcw', 'Check']) {
       expect(transform).toContain(icon);
@@ -87,11 +75,6 @@ describe('Issue #347 portrait Properties Transform refinement', () => {
     expect(transform).not.toContain(
       'X / Y 为对象视觉中心；离开输入框或点击“应用变换”即可保存。',
     );
-    expect(issue347Styles).toContain(
-      'background: var(--ui-color-selected-border);',
-    );
-    expect(issue347Styles).toContain('background: transparent;');
-    expect(issue347Styles).toContain('layer-transform-guidance-inline');
     expect(inspector).toContain("asset?.kind === 'audio' ? '音频素材图层' : '图片素材图层'");
     expect(inspector).toContain("return { asset, typeLabel: '角色图层' }");
     expect(inspector).toContain('const selectionTypeLabel = compact');

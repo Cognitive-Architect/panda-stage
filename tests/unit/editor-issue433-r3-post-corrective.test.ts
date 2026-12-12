@@ -1,9 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { readOrderedStylesheetSource } from '../helpers/read-stylesheet-source';
 
 function source(path: string): string {
-  if (path === 'src/renderer/styles.css') return readOrderedStylesheetSource();
   return readFileSync(path, 'utf8').replaceAll('\r\n', '\n');
 }
 
@@ -37,27 +35,4 @@ describe('Issue #433 R3 post-corrective pending-card layout', () => {
     expect(list).not.toContain('data-testid="dialogue-untimed-cancel"');
   });
 
-  it('uses flex-only sizing on actual flex items and leaves the list as the vertical scroll owner', () => {
-    const styles = source('src/renderer/styles.css');
-    const start = styles.indexOf('/* Issue #433 R3-B post-corrective:');
-    const end = styles.indexOf('/* AUTHORING:', start);
-    const repair = styles.slice(start, end);
-
-    expect(start).toBeGreaterThanOrEqual(0);
-    const listRule = repair.match(
-      /\.timeline-subtitle-queue\s+>\s+\.dialogue-untimed-queue\s*\{[^}]*\}/u,
-    );
-    const itemRule = repair.match(
-      /\.dialogue-untimed-queue\s+>\s+\.dialogue-untimed-item\s*\{[^}]*\}/u,
-    );
-
-    expect(listRule?.[0]).toContain('display: flex;');
-    expect(listRule?.[0]).toContain('flex-direction: column;');
-    expect(listRule?.[0]).toContain('overflow-y: auto;');
-    expect(listRule?.[0]).toContain('min-height: 0;');
-    expect(itemRule?.[0]).toContain('flex: 0 0 auto;');
-    expect(itemRule?.[0]).toContain('min-height: 76px;');
-    expect(itemRule?.[0]).toContain('overflow: visible;');
-    expect(repair).not.toContain('flex-shrink: 0;');
-  });
 });

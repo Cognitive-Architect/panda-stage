@@ -472,6 +472,40 @@ it('#1653 opens the selected formal rows only and applies presentation in one Un
   expect(editorProjectStore.getSnapshot()!.project.shots[0]!.dialogues).toEqual(project.shots[0]!.dialogues);
 });
 
+it('#1690 creates a subtitle by keyboard inside the current workbench scroll body', async () => {
+  const project = makeProject([]);
+  editorProjectStore.open('D:/clean-sweep-dialogue.pandastage', project);
+  shotStore.select(IDS.shot);
+  await act(async () => root.render(createElement<DialogueSheetProps>(DialogueSheet, {
+    presentation: 'right-workspace', unifiedTaskTray: true,
+  })));
+
+  await act(async () => buttonByTestId('subtitle-workspace-empty-action').click());
+  const submit = buttonByTestId('dialogue-add');
+  const input = container.querySelector<HTMLTextAreaElement>('[data-testid="dialogue-add-text"]')!;
+  expect(submit.disabled).toBe(true);
+  expect(submit.closest('[data-testid="dialogue-authoring-scroll-body"]')).not.toBeNull();
+  expect(input.closest('[data-testid="dialogue-authoring-scroll-body"]')).not.toBeNull();
+  await act(async () => submit.click());
+  expect(editorProjectStore.getSnapshot()!.project.shots[0]!.dialogues).toEqual([]);
+
+  await act(async () => {
+    buttonByTestId('dialogue-add-narrator').click();
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
+    setter.call(input, '收尾字幕');
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  expect(submit.disabled).toBe(false);
+  await act(async () => {
+    input.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, key: 'Enter', ctrlKey: true }));
+  });
+  expect(editorProjectStore.getSnapshot()!.project.shots[0]!.dialogues).toMatchObject([
+    { text: '收尾字幕', speakerType: 'narrator' },
+  ]);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+  expect(container.querySelector('[data-testid="dialogue-add"]')).toBeNull();
+});
+
 it('#1653 keeps both daily lists mounted while selecting and opens the separate Inspector only on demand', async () => {
   const service = new DialogueService();
   let project = service.createMany(makeProject([]), {

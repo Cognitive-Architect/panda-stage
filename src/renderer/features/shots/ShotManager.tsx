@@ -57,7 +57,6 @@ import {
 
 export type ShotWorkspaceView = 'list' | 'create' | 'auto-scene';
 export type ShotManagerPresentation = 'default' | 'landscape' | 'docked';
-export type ShotEditorPresentation = 'default' | 'portrait';
 
 export interface ShotManagerProps {
   snapshot: EditorProjectSnapshot | null;
@@ -68,7 +67,6 @@ export interface ShotManagerProps {
   /** Compact list in the desktop dock; legacy presentations retain their consumers. */
   presentation?: ShotManagerPresentation;
   /** Presentation-only seam for the selected Shot detail surface. */
-  shotEditorPresentation?: ShotEditorPresentation;
   /** The Shot activity is the visible resource activity. */
   active?: boolean;
   /** The hosting workbench panel is visible (not closed or folded). */
@@ -112,7 +110,6 @@ export function ShotManager({
   onViewChange = () => undefined,
   hideHeading = false,
   presentation = 'default',
-  shotEditorPresentation = 'default',
   active = true,
   panelVisible = true,
   playbackActive = false,
@@ -920,7 +917,6 @@ export function ShotManager({
       className="shot-manager"
       aria-label={hideHeading ? '镜头' : undefined}
       aria-labelledby={hideHeading ? undefined : 'shot-manager-heading'}
-      data-shot-editor-presentation={shotEditorPresentation}
       data-shot-presentation={presentation}
       data-testid="shot-manager"
     >

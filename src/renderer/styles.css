@@ -55,11 +55,6 @@
 @import './styles/features/dialogue/workspace/s06-11--dialogue-base.css';
 @import './styles/shell/layout/s06-12--adaptive-shell.css';
 @import './styles/shell/resources/s06-16--portrait-shot-header.css';
-@import './styles/shell/right-workspace/s08-03--portrait-properties-flatten.css';
-@import './styles/features/properties/s08-12--portrait-appearance.css';
-@import './styles/features/dialogue/properties/s09-02--portrait-properties-precision.css';
-@import './styles/features/timeline/s09-03--portrait-track-icons.css';
-@import './styles/compat/retained-task-surfaces/s09-04--portrait-pending-polish.css';
 @import './styles/features/shots/s16-01--shot-template-dialog.css';
 @import './styles/features/assets/animation-library.css';
 @import './styles/features/assets/asset-library-category-tabs.css';

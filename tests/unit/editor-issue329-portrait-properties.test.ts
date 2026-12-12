@@ -48,12 +48,12 @@ describe('Issue #329 portrait Properties first pass', () => {
     expect(styles).toContain('overflow: visible;');
   });
 
-  it('removes only portrait Assets title/close chrome while retaining the owner path', () => {
+  it('retains the resource close path without portrait-only chrome', () => {
     const dock = source('src/renderer/shell/ResourceActivityDock.tsx');
     const styles = source('src/renderer/styles.css');
 
-    expect(dock).toContain('hidePortraitAssetsChrome');
-    expect(dock).toContain('docked || hidePortraitAssetsChrome || hidePortraitShotChrome ? null :');
+    expect(dock).not.toContain('hidePortraitAssetsChrome');
+    expect(dock).toContain('docked ? null :');
     expect(dock).toContain('id="resource-activity-heading"');
     expect(dock).toContain('setAssetReviewCloseRequest');
     expect(styles).toContain(
