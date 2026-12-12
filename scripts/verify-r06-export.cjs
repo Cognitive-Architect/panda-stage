@@ -180,6 +180,8 @@ async function run() {
   assert(await clickTaskAction('再次导出'), 'completed receipt offers re-export');
   const conflictStatus = await waitForTerminal('completed');
   assert.equal(conflictStatus, 'failed', 'choosing an existing MP4 must be rejected');
+  assert((await js(() => document.querySelector('.export-task-issues')?.textContent ?? ''))
+    .includes('输出文件已存在，正式导出不会覆盖现有 MP4。'), 'failure must be the overwrite protection');
   assert.deepEqual(fs.readFileSync(exportFile), existingBytes, 'existing output is not overwritten');
 
   const exportFile2 = path.join(acceptance, 'R06 export 2.mp4');

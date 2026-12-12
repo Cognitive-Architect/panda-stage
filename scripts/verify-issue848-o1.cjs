@@ -311,9 +311,6 @@ async function main() {
       markFormalLoaded: (senderId, payload) => hiddenManager.markFormalLoaded(senderId, payload),
       markFrameReady: (senderId, payload) => hiddenManager.markFrameReady(senderId, payload),
       markFrameFailed: (senderId, payload) => hiddenManager.markFrameFailed(senderId, payload),
-      startFullProbe: () => {
-        throw new Error('The O1 verifier only starts formal Project exports.');
-      },
       startFormalExport: async (request) => {
         const input = await preparationService.acquireCandidateForExport(
           request.snapshotId,
