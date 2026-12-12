@@ -4,7 +4,7 @@ import {
   TIMELINE_FPS,
 } from '../../../domain/timeline/frame-grid';
 
-export const CHARACTER_MOTION_TOUCH_HIT_RADIUS_PX = 22;
+const CHARACTER_MOTION_TOUCH_HIT_RADIUS_PX = 22;
 
 export interface CharacterMotionKeyGroupPreview {
   deltaFrames: number;

@@ -6,8 +6,8 @@ import {
 
 export const DEFAULT_PARENT_CHAIN_MAX_COLUMNS = 4;
 export const DEFAULT_PARENT_CHAIN_ROW_HEIGHT = 28;
-export const PARENT_CHAIN_COLUMN_STEP_PX = 12;
-export const PARENT_CHAIN_COLUMN_PAD_PX = 10;
+const PARENT_CHAIN_COLUMN_STEP_PX = 12;
+const PARENT_CHAIN_COLUMN_PAD_PX = 10;
 
 export interface ParentChainRow {
   readonly layer: Layer;

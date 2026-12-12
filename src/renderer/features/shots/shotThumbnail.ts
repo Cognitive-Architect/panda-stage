@@ -7,7 +7,7 @@ import {
 } from '../../../domain';
 import { renderFlaGraphicCanvas } from '../canvas/flaGraphicCanvasRenderer';
 
-export const SHOT_THUMBNAIL_MAX_EDGE = 256;
+const SHOT_THUMBNAIL_MAX_EDGE = 256;
 export const SHOT_THUMBNAIL_MAX_CONCURRENT_RENDERS = 1;
 
 export type ShotThumbnailResult =

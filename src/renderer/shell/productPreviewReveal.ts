@@ -9,9 +9,9 @@ export type ProductPreviewHandoffEvent =
   | 'paint-fence-passed'
   | 'surface-activated';
 
-export const PRODUCT_PREVIEW_REVEAL_DURATION_MS = 160;
-export const PRODUCT_PREVIEW_REDUCED_REVEAL_DURATION_MS = 100;
-export const PRODUCT_PREVIEW_WARMUP_STATUS_DELAY_MS = 240;
+const PRODUCT_PREVIEW_REVEAL_DURATION_MS = 160;
+const PRODUCT_PREVIEW_REDUCED_REVEAL_DURATION_MS = 100;
+const PRODUCT_PREVIEW_WARMUP_STATUS_DELAY_MS = 240;
 
 export interface ProductPreviewPaintFenceScheduler {
   requestAnimationFrame(callback: () => void): number;

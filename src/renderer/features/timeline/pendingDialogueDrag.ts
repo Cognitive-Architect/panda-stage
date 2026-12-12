@@ -5,8 +5,8 @@ import { clampTime, pxToTime, snapToFrame } from './timeGeometry';
  * separate, explicit threshold so a tap or a short tray gesture cannot turn
  * into placement drag.
  */
-export const PENDING_TRAY_SWIPE_THRESHOLD_PX = 8;
-export const PENDING_DIALOGUE_DRAG_THRESHOLD_PX = 10;
+const PENDING_TRAY_SWIPE_THRESHOLD_PX = 8;
+const PENDING_DIALOGUE_DRAG_THRESHOLD_PX = 10;
 
 export function isHorizontalPendingTrayGesture(
   startX: number,

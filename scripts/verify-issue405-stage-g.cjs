@@ -406,7 +406,7 @@ async function openFlaReview(window, route) {
     await waitForSelector(window, '[data-testid="fla-raster-workbench"]', 120_000);
     await waitForSelector(window, '[data-testid="fla-review-media-grid"] [data-fla-media-id]', 120_000);
   } else {
-    await waitForSelector(window, '[data-testid="fla-render-workbench"]', 120_000);
+    await waitForSelector(window, '[data-testid="fla-c03-workbench"]', 120_000);
     await waitForSelector(window, '[data-testid="fla-snapshot-targets"]', 120_000);
   }
 }
@@ -1081,7 +1081,7 @@ async function main() {
         changedFiles: [
           'src/renderer/fla-import/FlaStageGTerminal.tsx',
           'src/renderer/fla-import/FlaCompatibilityReviewSession.tsx',
-          'src/renderer/fla-import/FlaRenderWorkbench.tsx',
+          'src/renderer/fla-import/FlaUnifiedWorkbench.tsx',
           'src/renderer/fla-import/FlaStaticSnapshotReview.tsx',
           'src/renderer/fla-import/FlaFrameSequenceReview.tsx',
           'src/renderer/features/assets/applyFlaAssetCommitResponse.ts',

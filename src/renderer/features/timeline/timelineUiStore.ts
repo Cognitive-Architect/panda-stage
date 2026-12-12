@@ -23,9 +23,9 @@ export interface TimelinePlaybackLoopRange {
   readonly enabled: boolean;
 }
 
-export const MIN_TIMELINE_LABEL_WIDTH_PX = 120;
-export const MAX_TIMELINE_LABEL_WIDTH_PX = 340;
-export const DEFAULT_TIMELINE_LABEL_WIDTH_PX = 206;
+const MIN_TIMELINE_LABEL_WIDTH_PX = 120;
+const MAX_TIMELINE_LABEL_WIDTH_PX = 340;
+const DEFAULT_TIMELINE_LABEL_WIDTH_PX = 206;
 
 export function clampTimelineLabelWidth(widthPx: number, viewportWidthPx?: number): number {
   if (!Number.isFinite(widthPx)) return DEFAULT_TIMELINE_LABEL_WIDTH_PX;
