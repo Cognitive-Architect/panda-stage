@@ -1203,13 +1203,11 @@ export type CharacterActionPlacement = z.infer<typeof CharacterActionPlacementSc
 export type CharacterAction = z.infer<typeof CharacterActionSchema>;
 export type BakedCharacterAction = z.infer<typeof BakedCharacterActionSchema>;
 export type LayeredCharacterAction = z.infer<typeof LayeredCharacterActionSchema>;
-export type CharacterActionInstanceScope = z.infer<typeof CharacterActionInstanceScopeSchema>;
 export type CharacterBodyPose = z.infer<typeof CharacterBodyPoseSchema>;
 export type CharacterArmChain = z.infer<typeof CharacterArmChainSchema>;
 export type CharacterBone = z.infer<typeof CharacterBoneSchema>;
 export type CharacterBoneRestLocal = z.infer<typeof CharacterBoneRestLocalSchema>;
 export type CharacterVectorSkin = z.infer<typeof CharacterVectorSkinSchema>;
-export type CharacterVectorSkinAnchorWeights = z.infer<typeof CharacterVectorSkinAnchorWeightsSchema>;
 export type CharacterMotionMappingRule = z.infer<typeof CharacterMotionMappingRuleSchema>;
 export type CharacterMotionMapping = z.infer<typeof CharacterMotionMappingSchema>;
 
@@ -1272,16 +1270,12 @@ export const VoiceProfileV22Schema = z
 // New persisted fields belong on the current exports.
 export const FacePlacementSchema = FacePlacementV22Schema;
 export const BodyPlacementSchema = BodyPlacementV22Schema;
-export const HeadPlacementSchema = HeadPlacementV22Schema;
 export const HeadPivotSchema = HeadPivotV22Schema;
 export const CharacterHeadSchema = CharacterHeadV22Schema;
 export const TalkingHeadMotionIntensityPercentSchema = TalkingHeadMotionIntensityPercentV22Schema;
-export const CharacterPartSourceSchema = CharacterPartSourceV22Schema;
 export const CharacterPartTransformSchema = CharacterPartTransformV22Schema;
 export const CharacterPartStaticAdjustmentSchema = CharacterPartStaticAdjustmentV22Schema;
 export const CharacterPartImageMappingSchema = CharacterPartImageMappingV22Schema;
-export const CharacterPartImageVisualSourceSchema = CharacterPartImageVisualSourceV22Schema;
-export const CharacterPartFlaGraphicVisualSourceSchema = CharacterPartFlaGraphicVisualSourceCurrentSchema;
 export const CharacterPartVisualSourceSchema = CharacterPartVisualSourceCurrentSchema;
 export const CharacterPartSchema = CharacterPartCurrentSchema;
 export const AdaptivePartsFaceAnchorRectSchema = AdaptivePartsFaceAnchorRectV24Schema;
@@ -1298,21 +1292,13 @@ export type AdaptivePartsFaceBinding = z.infer<typeof AdaptivePartsFaceBindingSc
 export type AdaptivePartsHeadMotionBinding = z.infer<typeof AdaptivePartsHeadMotionBindingSchema>;
 export type CharacterExpression = z.infer<typeof CharacterExpressionSchema>;
 export type FacePlacement = z.infer<typeof FacePlacementSchema>;
-export type HeadPlacement = z.infer<typeof HeadPlacementSchema>;
 export type HeadPivot = z.infer<typeof HeadPivotSchema>;
 export type CharacterHead = z.infer<typeof CharacterHeadSchema>;
-export type CharacterPartSource = z.infer<typeof CharacterPartSourceSchema>;
 export type CharacterPartTransform = z.infer<
   typeof CharacterPartTransformSchema
 >;
 export type CharacterPartImageMapping = z.infer<
   typeof CharacterPartImageMappingSchema
->;
-export type CharacterPartImageVisualSource = z.infer<
-  typeof CharacterPartImageVisualSourceSchema
->;
-export type CharacterPartFlaGraphicVisualSource = z.infer<
-  typeof CharacterPartFlaGraphicVisualSourceSchema
 >;
 export type CharacterPartVisualSource = z.infer<
   typeof CharacterPartVisualSourceSchema
@@ -1435,25 +1421,6 @@ export function cloneAdaptivePartsHeadMotionBinding(
   return {
     partIds: [...binding.partIds],
   };
-}
-
-export function adaptiveCharacterHasFaceBinding(
-  character: Pick<AdaptivePartsCharacter, 'faceBinding' | 'parts'>,
-): boolean {
-  return Boolean(
-    character.faceBinding &&
-      character.parts.some((part) => part.partId === character.faceBinding?.targetPartId),
-  );
-}
-
-export function characterHasExpressions(
-  character: Pick<Character, 'mode'> & {
-    faceBinding?: AdaptivePartsFaceBinding;
-    expressions?: readonly CharacterExpression[];
-  },
-): boolean {
-  if (character.mode !== 'adaptive-parts') return true;
-  return Boolean(character.faceBinding) || Boolean(character.expressions?.length);
 }
 
 export type ExpressionCharacter = Extract<

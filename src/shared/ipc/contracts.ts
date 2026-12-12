@@ -21,5 +21,4 @@ export const HiddenReadyResponseSchema = z
   })
   .strict();
 
-export type AppPingResponse = z.infer<typeof AppPingResponseSchema>;
 export type HiddenReadyResponse = z.infer<typeof HiddenReadyResponseSchema>;

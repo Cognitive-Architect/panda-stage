@@ -381,5 +381,3 @@ export class FlaAssetCommitJournalService {
     }
   }
 }
-
-export const FLA_ASSET_COMMIT_JOURNAL_FILE_NAME = JOURNAL_FILE_NAME;

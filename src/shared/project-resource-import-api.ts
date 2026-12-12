@@ -20,9 +20,6 @@ export const ProjectResourceImportItemKindSchema = z.enum([
   'image',
   'shot-template',
 ]);
-export type ProjectResourceImportItemKind = z.infer<
-  typeof ProjectResourceImportItemKindSchema
->;
 
 export const ProjectResourceImportSelectionSchema = z
   .object({
@@ -87,9 +84,6 @@ export const ProjectResourceImportReusableDefinitionSchema = z
     targetName: z.string().trim().min(1).max(300),
   })
   .strict();
-export type ProjectResourceImportReusableDefinition = z.infer<
-  typeof ProjectResourceImportReusableDefinitionSchema
->;
 
 export const ProjectResourceImportReuseDiagnosticSchema = z
   .object({
@@ -109,9 +103,6 @@ export const ProjectResourceImportReuseDiagnosticSchema = z
     reason: z.string().trim().min(1).max(500),
   })
   .strict();
-export type ProjectResourceImportReuseDiagnostic = z.infer<
-  typeof ProjectResourceImportReuseDiagnosticSchema
->;
 
 export const ProjectResourceImportErrorCodeSchema = z.enum([
   'PROJECT_RESOURCE_SOURCE_INVALID',

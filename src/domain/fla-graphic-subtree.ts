@@ -252,15 +252,6 @@ export function selectFlaGraphicSubtreeVisual(
   return selected;
 }
 
-/** Whether `nodePath` matched at least one node in `visual`. */
-export function hasMatchedFlaGraphicSubtree(
-  visual: EvaluatedFlaGraphicVisual,
-  nodePath: readonly string[],
-): boolean {
-  const selected = selectFlaGraphicSubtreeVisual(visual, nodePath);
-  return Boolean(selected.layers?.some((layer) => layer.nodes.length > 0));
-}
-
 function hasRenderableLeaf(nodes: readonly EvaluatedFlaGraphicNode[]): boolean {
   for (const node of nodes) {
     if (!node.renderable) continue;

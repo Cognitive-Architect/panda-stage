@@ -245,18 +245,6 @@ export function characterBoneAngleDeltaDeg(fromDeg: number, toDeg: number): numb
   return delta;
 }
 
-/** Signed rotation delta around the Bone origin, measured in its parent space. */
-export function characterBoneRotationDeltaDeg(
-  space: CharacterBoneParentSpace,
-  startStagePoint: CharacterBoneCanvasPoint,
-  currentStagePoint: CharacterBoneCanvasPoint,
-): number | null {
-  const start = pointerAngleDeg(space, startStagePoint);
-  const current = pointerAngleDeg(space, currentStagePoint);
-  if (start === null || current === null) return null;
-  return characterBoneAngleDeltaDeg(start, current);
-}
-
 /** Parent-space translation delta for a translatable Bone. */
 export function characterBoneOffsetDelta(
   space: CharacterBoneParentSpace,

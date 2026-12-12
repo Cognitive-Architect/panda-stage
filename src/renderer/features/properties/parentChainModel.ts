@@ -248,7 +248,3 @@ export function buildParentChainViewModel(
 export function parentChainColumnX(columnIndex: number): number {
   return PARENT_CHAIN_COLUMN_PAD_PX + columnIndex * PARENT_CHAIN_COLUMN_STEP_PX;
 }
-
-export function parentChainRowCenterY(rowIndex: number, rowHeight: number): number {
-  return rowIndex * rowHeight + rowHeight / 2;
-}

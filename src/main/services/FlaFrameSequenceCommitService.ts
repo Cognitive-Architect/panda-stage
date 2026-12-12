@@ -140,14 +140,6 @@ export interface FlaFrameSequenceCommitFaultInjector {
   beforeProjectSave?(project: Project): void | Promise<void>;
 }
 
-export interface FlaFrameSequenceCommitOperation {
-  project: Project;
-  baseRevision: number;
-  savedRevision: number;
-  projectChanged: boolean;
-  result: FlaFrameSequenceCommitResult;
-}
-
 interface CommitErrorDetails extends ErrorOptions {
   currentProject?: Project;
   currentRevision?: number;

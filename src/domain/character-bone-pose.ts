@@ -13,7 +13,7 @@ import {
   type CharacterBone,
   type CharacterBoneRestLocal,
 } from './models/character';
-import type { CharacterBoneTargetRef, CharacterPartTargetRef } from './models/animationCore';
+import type { CharacterBoneTargetRef } from './models/animationCore';
 
 /**
  * Minimal generic FK Bone Tree for Adaptive Parts Characters (#1455).
@@ -516,24 +516,4 @@ export function characterBoneTargetRef(
   boneId: string,
 ): CharacterBoneTargetRef {
   return { kind: 'character-bone', layerId, boneId };
-}
-
-export function characterPartTargetRef(
-  layerId: string,
-  partId: string,
-): CharacterPartTargetRef {
-  return { kind: 'character-part', layerId, partId };
-}
-
-/** True when a bone-bound Part still owns local Part keys (applied once under the bone delta). */
-export function partHasAuthoredLocalPose(
-  values: readonly EvaluatedAnimationValue[],
-  layerId: string,
-  partId: string,
-): boolean {
-  return values.some((entry) =>
-    entry.target.kind === 'character-part' &&
-    entry.target.layerId === layerId &&
-    entry.target.partId === partId &&
-    entry.value !== (entry.property === 'transform.scaleX' || entry.property === 'transform.scaleY' ? 1 : 0));
 }

@@ -131,12 +131,6 @@ export const AssetMetadataResponseSchema = z.discriminatedUnion('ok', [
 export type AssetMetadataRequest = z.infer<
   typeof AssetMetadataRequestSchema
 >;
-export type AssetMetadataCancelRequest = z.infer<
-  typeof AssetMetadataCancelRequestSchema
->;
-export type AssetMetadataCancelResponse = z.infer<
-  typeof AssetMetadataCancelResponseSchema
->;
 export type AssetMetadataResult = z.infer<
   typeof AssetMetadataResultSchema
 >;

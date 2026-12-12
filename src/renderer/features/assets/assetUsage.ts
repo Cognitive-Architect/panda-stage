@@ -36,8 +36,3 @@ export function imageAssetUsageLabel(usage: ImageAssetUsage): string {
   return IMAGE_ASSET_USAGE_OPTIONS.find((option) => option.value === usage)!
     .label;
 }
-
-export function audioAssetUsageLabel(usage: AudioAssetUsage): string {
-  return AUDIO_ASSET_USAGE_OPTIONS.find((option) => option.value === usage)!
-    .label;
-}

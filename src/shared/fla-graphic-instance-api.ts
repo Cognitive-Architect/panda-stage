@@ -160,6 +160,5 @@ export const FlaGraphicInstanceCommitResponseSchema = z.discriminatedUnion('ok',
 
 export type FlaGraphicInstanceCommitRequest = z.infer<typeof FlaGraphicInstanceCommitRequestSchema>;
 export type FlaGraphicInstanceCommitErrorCode = z.infer<typeof FlaGraphicInstanceCommitErrorCodeSchema>;
-export type FlaGraphicGroupEditArtwork = z.infer<typeof FlaGraphicGroupEditArtworkSchema>;
 export type FlaGraphicGroupEditPreview = z.infer<typeof FlaGraphicGroupEditPreviewSchema>;
 export type FlaGraphicInstanceCommitResponse = z.infer<typeof FlaGraphicInstanceCommitResponseSchema>;

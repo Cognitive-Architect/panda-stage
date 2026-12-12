@@ -992,14 +992,6 @@ function actionSourceCompositeTimes(edit: ResolvedCharacterActionInstanceEdit, p
   );
 }
 
-/** Composite source key times for one Part; the lane renders these as markers. */
-export function characterActionInstanceKeyTimes(
-  edit: ResolvedCharacterActionInstanceEdit,
-  partId: string,
-): number[] {
-  return actionSourceCompositeTimes(edit, partId).filter((timeMs) => timeMs > 0);
-}
-
 export function characterActionInstanceHasOutgoingInterval(
   edit: ResolvedCharacterActionInstanceEdit,
   partId: string,
@@ -1245,26 +1237,6 @@ export function planCharacterActionInstanceSourceKeysRetime(
   return { changed: plan.changed, moves: plan.moves };
 }
 
-/** Move one source composite key by a Shot-time drag (mapped through the rate). */
-export function retimeCharacterActionInstanceKey(
-  project: Project,
-  edit: ResolvedCharacterActionInstanceEdit,
-  partId: string,
-  fromShotTimeMs: number,
-  toShotTimeMs: number,
-): Project {
-  requireSupportedMapping(edit);
-  const from = sourceFrameAtShotTimeMs(edit, fromShotTimeMs);
-  const to = sourceFrameAtShotTimeMs(edit, toShotTimeMs);
-  return retimeCharacterActionInstanceSourceKeys(
-    project,
-    edit,
-    partId,
-    [from.sourceFrameTimeMs],
-    to.sourceFrameIndex - from.sourceFrameIndex,
-  );
-}
-
 /** Atomically shift several source composite keys by a Shot-frame delta. */
 export function retimeCharacterActionInstanceKeys(
   project: Project,
@@ -1354,15 +1326,6 @@ export function setCharacterActionInstanceKeyEasing(
     edit.sourceFrameTimeMs,
     interpolationToNext,
   );
-}
-
-/** Source key projections of one Part (including the non-loop terminal hold). */
-export function characterActionInstanceKeyShotTimes(
-  edit: ResolvedCharacterActionInstanceEdit,
-  partId: string,
-): number[] {
-  return [...new Set(characterActionInstanceKeyRefs(edit, partId).map((ref) => ref.shotTimeMs))]
-    .sort((left, right) => left - right);
 }
 
 /** Lane outgoing-interval probe for a marker displayed at `shotTimeMs`. */

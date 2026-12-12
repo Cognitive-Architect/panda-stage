@@ -113,9 +113,6 @@ export const RecentProjectsOpenResponseSchema = z.discriminatedUnion(
   ],
 );
 
-export type RecentProjectStatus = z.infer<
-  typeof RecentProjectStatusSchema
->;
 export type RecentProjectEntry = z.infer<
   typeof RecentProjectEntrySchema
 >;
@@ -124,15 +121,6 @@ export type RecentProjectsErrorCode = z.infer<
 >;
 export type RecentProjectsError = z.infer<
   typeof RecentProjectsErrorSchema
->;
-export type RecentProjectsRemoveRequest = z.infer<
-  typeof RecentProjectsRemoveRequestSchema
->;
-export type RecentProjectsRelocateRequest = z.infer<
-  typeof RecentProjectsRelocateRequestSchema
->;
-export type RecentProjectsOpenRequest = z.infer<
-  typeof RecentProjectsOpenRequestSchema
 >;
 export type RecentProjectsListResponse = z.infer<
   typeof RecentProjectsListResponseSchema

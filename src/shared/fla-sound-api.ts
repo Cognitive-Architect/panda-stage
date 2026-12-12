@@ -79,7 +79,6 @@ export const FlaSoundPreviewResponseSchema = z.union([
 ]);
 
 export type FlaSoundPreviewRequest = z.infer<typeof FlaSoundPreviewRequestSchema>;
-export type FlaSoundCancelRequest = z.infer<typeof FlaSoundCancelRequestSchema>;
 export type FlaSoundImportRequest = z.infer<typeof FlaSoundImportRequestSchema>;
 export type FlaSoundPreviewResponse = z.infer<typeof FlaSoundPreviewResponseSchema>;
 export type FlaSoundTimelineDiagnostic = z.infer<typeof FlaSoundTimelineDiagnosticSchema>;

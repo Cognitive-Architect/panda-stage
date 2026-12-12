@@ -172,20 +172,11 @@ function readEntryData(bytes: Uint8Array, entry: FlaArchiveEntry, maximum: numbe
  * performs (path safety and collisions, compression method, encryption, local
  * versus central agreement, per-entry and expanded budgets). XML entries are
  * not inflated here: callers read only the entries they need through
- * {@link readFlaArchiveEntryText}. This is the single archive reader used by
+ * {@link readFlaArchiveEntryTextAsync}. This is the single archive reader used by
  * both the import preflight and the Main-side source preparation.
  */
 export function indexFlaArchive(bytes: Uint8Array): { readonly entries: readonly FlaArchiveEntry[] } {
   return parseZip(bytes, false);
-}
-
-/** Read one archive entry as UTF-8 text through the validated entry index. */
-export function readFlaArchiveEntryText(
-  bytes: Uint8Array,
-  entry: FlaArchiveEntry,
-  maximum: number = FLA_IMPORT_LIMITS.maxXmlBytes,
-): string {
-  return new TextDecoder('utf-8', { fatal: false }).decode(readEntryData(bytes, entry, maximum));
 }
 
 /**

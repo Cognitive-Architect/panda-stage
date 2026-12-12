@@ -233,12 +233,6 @@ export const ProjectOperationResponseSchema = z.discriminatedUnion('ok', [
 ]);
 
 export type ProjectErrorCode = z.infer<typeof ProjectErrorCodeSchema>;
-export type ProjectChooseDirectoryResponse = z.infer<
-  typeof ProjectChooseDirectoryResponseSchema
->;
-export type ProjectOpenFolderResponse = z.infer<
-  typeof ProjectOpenFolderResponseSchema
->;
 export type ProjectSwitchGuardRequest = z.infer<
   typeof ProjectSwitchGuardRequestSchema
 >;
@@ -251,17 +245,9 @@ export type ProjectSwitchGuardResponse = z.infer<
 export type ProjectCreateMetadata = z.infer<
   typeof ProjectCreateMetadataSchema
 >;
-export type ProjectCreateRequest = z.infer<typeof ProjectCreateRequestSchema>;
-export type ProjectCreateAtRequest = z.infer<
-  typeof ProjectCreateAtRequestSchema
->;
-export type ProjectOpenRequest = z.infer<typeof ProjectOpenRequestSchema>;
 export type ProjectSaveRequest = z.infer<typeof ProjectSaveRequestSchema>;
 export type ProjectSaveTemplateRequest = z.infer<typeof ProjectSaveTemplateRequestSchema>;
 export type ProjectDocument = z.infer<typeof ProjectDocumentSchema>;
-export type ProjectOperationError = z.infer<
-  typeof ProjectOperationErrorSchema
->;
 export type ProjectOperationResponse = z.infer<
   typeof ProjectOperationResponseSchema
 >;
