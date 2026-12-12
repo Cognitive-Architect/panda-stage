@@ -12,19 +12,14 @@ describe('Issue #332 landscape contextual inspector', () => {
     const shell = source('src/renderer/shell/EditorShell.tsx');
     const inspector = source('src/renderer/shell/RightInspector.tsx');
 
+    expect(inspector).toContain('<PortraitPropertiesSections');
     expect(shell.match(/<RightInspector/gu)).toHaveLength(1);
     expect(inspector).toContain('dialogueSelectionStore');
     expect(inspector).toContain('const dialogueMode');
     expect(inspector).toContain('data-inspector-mode');
     expect(inspector).toContain('data-presentation=');
     expect(inspector).toContain("'properties'");
-    expect(inspector).toContain('presentation={');
-    expect(inspector).toContain("'landscape'");
-    expect(inspector).toContain("'properties'");
-    expect(inspector).toContain("'inspector'");
-    expect(inspector.match(/<LayerTransformPanel/gu)).toHaveLength(1);
-    expect(inspector.match(/<LayerBackgroundControl/gu)).toHaveLength(1);
-    expect(inspector.match(/<LayerOrderControls/gu)).toHaveLength(1);
+    expect(inspector).toContain('presentation="landscape"');
     expect(inspector).not.toContain('editorProjectStore.update');
     expect(inspector).not.toContain('history');
   });
@@ -38,16 +33,11 @@ describe('Issue #332 landscape contextual inspector', () => {
       'src/renderer/features/properties/LayerOrderControls.tsx',
     );
 
-    expect(inspector).toContain('compactSections');
-    expect(inspector).toContain(
-      'data-testid="right-inspector-transform-section"',
-    );
-    expect(inspector).toContain(
-      'data-testid="right-inspector-appearance-section"',
-    );
-    expect(inspector).toContain(
-      'data-testid="right-inspector-layer-section"',
-    );
+    const sections = source('src/renderer/shell/PortraitPropertiesSections.tsx');
+    expect(inspector).toContain('<PortraitPropertiesSections');
+    for (const group of ['transform', 'appearance', 'layer']) {
+      expect(sections).toContain(`data-testid="right-inspector-${group}-section"`);
+    }
     expect(transform).toContain('showResetTransform');
     expect(transform).toContain('data-testid="layer-transform-reset"');
     expect(transform).toContain('layerStore.updateTransform');

@@ -112,7 +112,7 @@ import { CanvasWorkspace } from './CanvasWorkspace';
 import { WorkbenchCommandBar, type ProjectSaveState } from './WorkbenchCommandBar';
 import type { ResourceCommands } from './ResourceActivityDock';
 import { canvasViewportStore } from '../stores/canvasViewportStore';
-import { LeftWorkspace } from './LeftWorkspace';
+import { ResourceActivityDock } from './ResourceActivityDock';
 import { NewProjectDialog } from './NewProjectDialog';
 import { GenesisActorCreationController, type CreateGenesisActor } from '../features/characters/createGenesisActor';
 import { GenesisActorCreationFeedback } from '../features/characters/GenesisActorCreationFeedback';
@@ -3845,59 +3845,59 @@ export function EditorShell(): React.JSX.Element {
                   panels={{
                     assets: (
                       <CharacterFloatHost.Provider value={{ target: characterFloatTarget, setMode: setCharacterFloatMode }}>
-                        <LeftWorkspace
-                          commandsRef={resourceCommands}
-                          onPreviewDraft={openDraftPreview}
-                          docked
-                          drawerOpen
-                          panelVisible={panelVisibility.assets !== false}
-                          playbackActive={editorPlaybackActive}
-                          onDrawerOpenChange={(open) => { if (!open) workbench.current?.close('assets'); }}
-                          adaptivePartsActionsRef={adaptivePartsActionsRef}
-                          onCreateFlaCharacter={createFlaCharacter}
-                          onCreateCharacterFromGraphic={createFlaCharacterFromGraphic}
-                          onCreateGenesisActor={typeof window.pandaStage?.assets?.createGenesisActor === 'function' ? createGenesisActor : undefined}
-                          onImportGraphicInstance={importFlaGraphicInstance}
-                          onQueryFlaCharacterCreateStatus={queryFlaCreateStatus}
-                          flaCharacterRecoveryRecord={flaCharacterRecoveryRecord}
-                          onQueryPendingFlaCharacterCreateStatus={queryPendingFlaCreateStatus}
-                          onResolvePendingFlaCharacterRecovery={resolvePendingFlaCharacterRecovery}
-                          onFlaCharacterRecoveryCredentialChange={setFlaCharacterRecoveryCredential}
-                          onFlaCharacterOperationStateChange={setFlaCharacterOperationState}
-                          onSafeFlaCharacterExit={armSafeFlaCharacterClose}
-                          flaCharacterRecoveryAction={
-                            recoveryCandidate && projectSnapshot ? (
-                              <RecoveryCandidateBanner
-                                busy={busy}
-                                candidate={recoveryCandidate}
-                                confirmingDiscard={activeDiscardTarget !== null}
-                                dirtyConflict={activeRestoreConflictTarget !== null}
-                                error={recoveryError}
-                                notice={recoveryNotice}
-                                onCancelDirtyRestore={() => setPendingRestoreConflict(null)}
-                                onCancelDiscard={() => setConfirmingDiscardRecovery(null)}
-                                onConfirmDirtyRestore={() =>
-                                  restoreRecovery(
-                                    true,
-                                    activeRestoreConflictTarget ?? undefined,
-                                  )
-                                }
-                                onDiscard={() =>
-                                  discardRecovery(activeDiscardTarget ?? undefined)
-                                }
-                                onDismiss={dismissRecoveryBanner}
-                                onIgnore={ignoreRecovery}
-                                onRedetect={redetectRecovery}
-                                onRequestDiscard={requestDiscardRecovery}
-                                onRestore={() => restoreRecovery(false)}
-                              />
-                            ) : null
-                          }
-                          flaCharacterRecoveryBusy={busy}
-                          onFlaCharacterCommitStateChange={setFlaCharacterCommitActive}
-                          onFlaCharacterImportStart={() => workbench.current?.show('assets')}
-                          projectSnapshot={projectSnapshot}
-                        />
+                        <aside aria-label="左侧工作区" className="left-workspace" data-testid="left-workspace-scroll">
+                          <ResourceActivityDock
+                            key={`resource:${projectSnapshot.projectRoot}`}
+                            commandsRef={resourceCommands}
+                            onPreviewDraft={openDraftPreview}
+                            panelVisible={panelVisibility.assets !== false}
+                            playbackActive={editorPlaybackActive}
+                            adaptivePartsActionsRef={adaptivePartsActionsRef}
+                            onCreateFlaCharacter={createFlaCharacter}
+                            onCreateCharacterFromGraphic={createFlaCharacterFromGraphic}
+                            onCreateGenesisActor={typeof window.pandaStage?.assets?.createGenesisActor === 'function' ? createGenesisActor : undefined}
+                            onImportGraphicInstance={importFlaGraphicInstance}
+                            onQueryFlaCharacterCreateStatus={queryFlaCreateStatus}
+                            flaCharacterRecoveryRecord={flaCharacterRecoveryRecord}
+                            onQueryPendingFlaCharacterCreateStatus={queryPendingFlaCreateStatus}
+                            onResolvePendingFlaCharacterRecovery={resolvePendingFlaCharacterRecovery}
+                            onFlaCharacterRecoveryCredentialChange={setFlaCharacterRecoveryCredential}
+                            onFlaCharacterOperationStateChange={setFlaCharacterOperationState}
+                            onSafeFlaCharacterExit={armSafeFlaCharacterClose}
+                            flaCharacterRecoveryAction={
+                              recoveryCandidate && projectSnapshot ? (
+                                <RecoveryCandidateBanner
+                                  busy={busy}
+                                  candidate={recoveryCandidate}
+                                  confirmingDiscard={activeDiscardTarget !== null}
+                                  dirtyConflict={activeRestoreConflictTarget !== null}
+                                  error={recoveryError}
+                                  notice={recoveryNotice}
+                                  onCancelDirtyRestore={() => setPendingRestoreConflict(null)}
+                                  onCancelDiscard={() => setConfirmingDiscardRecovery(null)}
+                                  onConfirmDirtyRestore={() =>
+                                    restoreRecovery(
+                                      true,
+                                      activeRestoreConflictTarget ?? undefined,
+                                    )
+                                  }
+                                  onDiscard={() =>
+                                    discardRecovery(activeDiscardTarget ?? undefined)
+                                  }
+                                  onDismiss={dismissRecoveryBanner}
+                                  onIgnore={ignoreRecovery}
+                                  onRedetect={redetectRecovery}
+                                  onRequestDiscard={requestDiscardRecovery}
+                                  onRestore={() => restoreRecovery(false)}
+                                />
+                              ) : null
+                            }
+                            flaCharacterRecoveryBusy={busy}
+                            onFlaCharacterCommitStateChange={setFlaCharacterCommitActive}
+                            onFlaCharacterImportStart={() => workbench.current?.show('assets')}
+                            snapshot={projectSnapshot}
+                          />
+                        </aside>
                       </CharacterFloatHost.Provider>
                     ),
                     layers: <div className="workbench-scroll" inert={assemblyActive || Boolean(characterFloatMode) || undefined}>
@@ -3935,7 +3935,7 @@ export function EditorShell(): React.JSX.Element {
                       ) : null}
                     </div>,
                     props: <div className="workbench-properties" inert={assemblyActive || editorPlaybackActive || Boolean(characterFloatMode) || undefined}>
-                      <RightWorkspace ref={rightWorkspace} docked autoCameraEnabled={autoCameraEnabled}
+                      <RightWorkspace ref={rightWorkspace} autoCameraEnabled={autoCameraEnabled}
                         key={projectSnapshot.projectRoot}
                         projectInstanceId={editorProjectStore.getProjectInstanceId()}
                         panelVisible={panelVisibility.props !== false}
@@ -3957,7 +3957,7 @@ export function EditorShell(): React.JSX.Element {
                                   if (ids.length) selectionStore.setSelectedLayerIds(ids, ids[0]);
                                   closeCreativeDraft();
                                 }} />
-                            : <RightInspector drawerOpen embedded layerListDocked shellMode="landscape"
+                            : <RightInspector layerListDocked
                               editingSuspended={panelVisibility.props === false || productPreviewOpen || assemblyActive || editorPlaybackActive || Boolean(characterFloatMode)} />}
                       </RightWorkspace>
                     </div>,
@@ -3965,7 +3965,7 @@ export function EditorShell(): React.JSX.Element {
                       <DockedAnimationCurve onDraft={setDockedCurveDraft} />
                     </div>,
                     timeline: <div className="workbench-timeline" inert={assemblyActive || Boolean(characterFloatMode) || undefined}>
-                      <TimelineDock docked presentation="desktop" productPreviewOpen={productPreviewOpen}
+                      <TimelineDock productPreviewOpen={productPreviewOpen}
                         panelVisible={panelVisibility.timeline} auditionStopRef={timelineAuditionStop}
                         playbackStatus={editorPlayback.status} playbackWarning={editorPlayback.warning} playbackAvailable={editorPlaybackAvailable}
                         onPlaybackToggle={editorPlayback.toggle} onPlaybackStep={editorPlayback.step}

@@ -22,9 +22,9 @@ const {
 } = require('node:fs');
 const { join, resolve } = require('node:path');
 const JSZip = require('jszip');
+const { openFlaImport } = require('./lib/verification-menus.cjs');
+const { openEmptyFlaProject } = require('./lib/verification-fla-fixture.cjs');
 
-const STARTING_393_HEAD = '25bf5805e08ba37189d1001fd4a258cefb7ef3a9';
-const STAGE_A_DOC_HEAD = '0923b03e6a7d6442ab8eebebd593bb3cd7406d2d';
 const DEFAULT_ACCEPTANCE_ROOT = 'D:\\PandaStage-Acceptance\\issue408-stage-a';
 const INSPECTION_OBSERVATION_HOLD_MS = 1_600;
 const SIMPLE_RECT_CUBICS = '!0 0|100 0|100 100|0 100|0 0';
@@ -137,7 +137,7 @@ async function writeRasterFixture(sourcePath) {
 function buildFrameBlocks() {
   return Array.from({ length: 8 }, (_, frameIndex) => `
             <DOMFrame index="${frameIndex}">
-              <DOMGroup>
+              <elements><DOMGroup>
                 <matrix><Matrix a="2" d="2" tx="${20 + frameIndex * 2}" ty="20"/></matrix>
                 <members>
                   <DOMShape>
@@ -147,24 +147,24 @@ function buildFrameBlocks() {
                     <edges><Edge fillStyle1="1" cubics="${SIMPLE_RECT_CUBICS}"/></edges>
                   </DOMShape>
                 </members>
-              </DOMGroup>
+              </DOMGroup></elements>
             </DOMFrame>`).join('');
 }
 
 async function writeZeroRasterFixture(sourcePath) {
   const zip = new JSZip();
-  zip.file(
-    'DOMDocument.xml',
-    `<?xml version="1.0" encoding="UTF-8"?>
+  zip.file('DOMDocument.xml', `<?xml version="1.0" encoding="UTF-8"?>
 <DOMDocument xmlns="http://ns.adobe.com/xfl/2008/" width="640" height="360" frameRate="30">
-  <timelines>
-    <DOMTimeline name="issue407-render-scene">
-      <layers><DOMLayer name="scene-layer"><frames>${buildFrameBlocks()}
-      </frames></DOMLayer></layers>
-    </DOMTimeline>
-  </timelines>
-</DOMDocument>`,
-  );
+  <timelines><DOMTimeline name="issue407-render-scene"><layers><DOMLayer><frames>
+    <DOMFrame index="0"><elements/></DOMFrame>
+  </frames></DOMLayer></layers></DOMTimeline></timelines>
+</DOMDocument>`);
+  zip.file('LIBRARY/issue407-vector.xml', `<?xml version="1.0" encoding="UTF-8"?>
+<DOMSymbolItem xmlns="http://ns.adobe.com/xfl/2008/" name="issue407-vector" symbolType="graphic">
+  <timeline><DOMTimeline name="issue407-vector"><layers><DOMLayer name="shapes">
+    <frames>${buildFrameBlocks()}</frames>
+  </DOMLayer></layers></DOMTimeline></timeline>
+</DOMSymbolItem>`);
   writeFileSync(sourcePath, await zip.generateAsync({ type: 'nodebuffer' }));
 }
 
@@ -189,11 +189,11 @@ function buildComplexFrameBlocks(layerIndex) {
                   </DOMShape>`).join('');
     return `
             <DOMFrame index="${frameIndex}">
-              <DOMGroup>
+              <elements><DOMGroup>
                 <matrix><Matrix a="${1 + (layerIndex % 3) * 0.25}" d="${1 + (frameIndex % 4) * 0.1}" tx="${20 + frameIndex * 2}" ty="${20 + layerIndex * 3}"/></matrix>
                 <members>${shapes}
                 </members>
-              </DOMGroup>
+              </DOMGroup></elements>
             </DOMFrame>`;
   }).join('');
 }
@@ -272,10 +272,18 @@ function installAcceptanceInstrumentation() {
     return outcome.value;
   };
 
+  const originalShowMessageBox = dialog.showMessageBox.bind(dialog);
+  dialog.showMessageBox = async (...args) => {
+    const options = args.at(-1);
+    if (nativePicker.cancelNext && options?.message === '打开 Animate 工程') {
+      return { response: 0, checkboxChecked: false }; // choose FLA / XFL file
+    }
+    return originalShowMessageBox(...args);
+  };
   const originalShowOpenDialog = dialog.showOpenDialog.bind(dialog);
   dialog.showOpenDialog = async (...args) => {
-    const options = args[1] && typeof args[1] === 'object' ? args[1] : {};
-    const isFlaPicker = Array.isArray(options.filters) || /FLA/u.test(String(options.title || ''));
+    const options = args.at(-1);
+    const isFlaPicker = options?.filters?.some(filter => filter.extensions.includes('fla'));
     if (nativePicker.cancelNext && isFlaPicker) {
       nativePicker.cancelNext = false;
       nativePicker.opened += 1;
@@ -353,37 +361,6 @@ async function click(window, selector) {
   await delay(60);
 }
 
-async function setInput(window, selector, value) {
-  await evaluate(window, `(() => {
-    const input = document.querySelector(${JSON.stringify(selector)});
-    if (!(input instanceof HTMLInputElement)) throw new Error('Missing input ' + ${JSON.stringify(selector)});
-    input.focus();
-    input.select();
-    return true;
-  })()`);
-  let inserted = false;
-  try {
-    await window.webContents.insertText(String(value));
-    inserted = true;
-  } catch {
-    // Fallback below for older Electron builds.
-  }
-  if (!inserted) {
-    await evaluate(window, `(() => {
-      const input = document.querySelector(${JSON.stringify(selector)});
-      if (!(input instanceof HTMLInputElement)) throw new Error('Missing input ' + ${JSON.stringify(selector)});
-      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
-      if (!setter) throw new Error('Input value setter is unavailable');
-      setter.call(input, ${JSON.stringify(String(value))});
-      input.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: ${JSON.stringify(String(value))} }));
-      input.dispatchEvent(new Event('change', { bubbles: true }));
-      input.blur();
-      return true;
-    })()`);
-  }
-  await delay(100);
-}
-
 async function capture(window, outputPath) {
   const image = await window.capturePage();
   writeFileSync(outputPath, image.toPNG());
@@ -391,53 +368,8 @@ async function capture(window, outputPath) {
   return { path: outputPath, width: size.width, height: size.height };
 }
 
-async function ensureProjectCenter(window) {
-  const hasNewProjectButton = await evaluate(
-    window,
-    `Boolean(document.querySelector('[data-testid="new-project-button"]'))`,
-  );
-  if (hasNewProjectButton) return;
-  await click(window, '[data-testid="compact-project-more"]');
-  await waitForSelector(window, '[data-testid="menu-open-project-center"]');
-  await click(window, '[data-testid="menu-open-project-center"]');
-  await waitForSelector(window, '[data-testid="project-center-screen"]');
-  await waitForSelector(window, '[data-testid="new-project-button"]');
-}
-
-async function createProject(window, acceptanceRoot) {
-  await ensureProjectCenter(window);
-  const projectName = `Issue407 Stage A ${Date.now()}`;
-  await click(window, '[data-testid="new-project-button"]');
-  await waitForSelector(window, '[data-testid="new-project-dialog"]');
-  await setInput(window, '[data-testid="new-project-parent-directory"]', acceptanceRoot);
-  await setInput(window, '[data-testid="new-project-name"]', projectName);
-  await waitForExpression(
-    window,
-    `Boolean(document.querySelector('[data-testid="new-project-confirm"]') && !document.querySelector('[data-testid="new-project-confirm"]').disabled)`,
-  );
-  await click(window, '[data-testid="new-project-confirm"]');
-  await waitForSelector(window, '[data-testid="editor-layout"]');
-  await waitForSelector(window, '[data-activity="assets"]');
-  await click(window, '[data-activity="assets"]');
-  await waitForSelector(window, '[data-testid="asset-browser-view"]');
-  return {
-    projectName,
-    projectRoot: join(acceptanceRoot, `${projectName}.pandastage`),
-  };
-}
-
 async function openFlaReview(window, { waitForStageA = true } = {}) {
-  await waitForExpression(
-    window,
-    `(() => { const direct = document.querySelector('[data-testid="asset-import-fla"]'); const resource = document.querySelector('[data-testid="resource-asset-import-fla"]'); return Boolean((direct instanceof HTMLButtonElement && !direct.disabled) || (resource instanceof HTMLButtonElement && !resource.disabled)); })()`,
-  );
-  const actionSelector = await evaluate(window, `(() => {
-    const direct = document.querySelector('[data-testid="asset-import-fla"]');
-    return direct instanceof HTMLButtonElement && !direct.disabled
-      ? '[data-testid="asset-import-fla"]'
-      : '[data-testid="resource-asset-import-fla"]';
-  })()`);
-  await click(window, actionSelector);
+  await openFlaImport(window);
   if (waitForStageA) {
     await waitForSelector(window, '[data-testid="fla-review-session"][data-stage-a-state="inspecting"]', 30_000);
   }
@@ -446,40 +378,24 @@ async function openFlaReview(window, { waitForStageA = true } = {}) {
 async function readStageA(window, sourceBasename) {
   return evaluate(window, `(() => {
     const root = document.querySelector('[data-testid="fla-review-session"][data-stage-a-state="inspecting"]');
-    const core = root?.querySelector('[data-testid="fla-stage-a-scan-core"]');
+    const status = root?.querySelector('[data-testid="fla-stage-a-status"]');
+    const spinner = root?.querySelector('[data-testid="fla-stage-a-spinner"]');
     const cancel = root?.querySelector('[data-testid="fla-review-cancel"]');
     const text = root?.textContent?.trim() || '';
-    const cancelStyle = cancel ? getComputedStyle(cancel) : null;
-    const coreStyle = core ? getComputedStyle(core) : null;
-    const ringAnimations = core
-      ? [...core.querySelectorAll('.fla-stage-a-scan-ring, .fla-stage-a-scan-center')]
-        .map((element) => getComputedStyle(element).animationName)
-      : [];
     return {
       present: Boolean(root),
-      state: root?.getAttribute('data-stage-a-state') || '',
-      route: root?.getAttribute('data-workbench-route') || '',
-      text,
-      headline: root?.querySelector('[data-testid="fla-stage-a-headline"]')?.textContent?.trim() || '',
-      trust: root?.querySelector('[data-testid="fla-stage-a-trust"]')?.textContent?.trim() || '',
-      helper: root?.querySelector('[data-testid="fla-stage-a-helper"]')?.textContent?.trim() || '',
-      cancelLabel: cancel?.textContent?.trim() || '',
-      cancelButtonCount: root?.querySelectorAll('button').length || 0,
-      cancelMinHeight: cancelStyle?.minHeight || '',
-      cancelWidth: cancel?.getBoundingClientRect().width || 0,
-      ringCount: core?.getAttribute('data-ring-count') || '',
-      ringElements: core?.querySelectorAll('.fla-stage-a-scan-ring').length || 0,
-      coreAnimation: coreStyle?.animationName || '',
-      ringAnimations,
-      indeterminateMotionPresent: ringAnimations.length === 4 && ringAnimations.every((name) => name !== 'none'),
-      quietPanePresent: Boolean(root?.querySelector('[data-testid="fla-stage-a-quiet-pane"]')),
-      quietPaneAuthoritative: root?.querySelector('[data-testid="fla-stage-a-quiet-pane"]')?.getAttribute('data-placeholder-authoritative') || '',
-      oldEngineeringCopy: /导入前检查|FLA 兼容性预览|正在读取所选 FLA|正在检查源文件/u.test(text),
-      percentagePresent: /\\d+\\s*%/u.test(text),
-      determinateProgressPresent: Boolean(root?.querySelector('progress, [role="progressbar"]')),
+      state: root?.dataset.stageAState,
+      route: root?.dataset.workbenchRoute,
+      busy: root?.getAttribute('aria-busy') === 'true',
+      liveStatus: status?.matches('[role="status"][aria-live="polite"]') && status.textContent.trim() === '正在准备素材…',
+      cancelLabel: cancel?.getAttribute('aria-label'),
+      cancelButtonCount: root?.querySelectorAll('button').length,
+      cancelVisible: cancel?.checkVisibility({ visibilityProperty: true }) && !cancel.disabled,
+      spinnerVisible: spinner?.checkVisibility({ visibilityProperty: true }),
+      indeterminate: !root?.querySelector('progress, [role="progressbar"]') && !/\\d+\\s*%/u.test(text),
       technicalChecklistPresent: /ZIP 结构|XML 安全|ActionScript 扫描|解析器隔离/u.test(text),
-      sourceBasenamePresent: ${JSON.stringify(sourceBasename)}.length > 0 && text.includes(${JSON.stringify(sourceBasename)}),
-      visible: Boolean(root && root.getBoundingClientRect().width > 0 && root.getBoundingClientRect().height > 0),
+      sourceBasenamePresent: text.includes(${JSON.stringify(sourceBasename)}),
+      visible: root?.checkVisibility({ visibilityProperty: true }),
     };
   })()`);
 }
@@ -492,33 +408,25 @@ async function readChooserOpenSurface(window) {
     return {
       assetLibraryAvailable: Boolean(library),
       stageAPresent: Boolean(stageA),
-      inspectionCopyVisible: text.includes('\\u6b63\\u5728\\u68c0\\u67e5 FLA'),
+      inspectionCopyVisible: text.includes('正在准备素材…'),
       visibleText: text,
     };
   })()`);
 }
 
-async function readReviewHandoff(window, sourceBasename, route) {
-  return evaluate(window, `(() => {
-    const session = document.querySelector('[data-testid="fla-review-session"]');
-    const text = session?.textContent?.trim() || '';
-    const stageA = document.querySelector('[data-testid="fla-review-session"][data-stage-a-state="inspecting"]');
-    const f3 = document.querySelector('[data-testid="fla-stage-f3-blocked"]');
-    const raster = document.querySelector('[data-testid="fla-raster-workbench"]');
-    const render = document.querySelector('[data-testid="fla-render-workbench"]');
-    return {
-      expectedRoute: ${JSON.stringify(route)},
-      stageAPresent: Boolean(stageA),
-      f3Present: Boolean(f3),
-      rasterPresent: Boolean(raster),
-      renderPresent: Boolean(render),
-      targetDiscoveryPresent: Boolean(document.querySelector('[data-testid="fla-snapshot-targets"]')),
-      successInterstitialPresent: Boolean(document.querySelector('[data-testid="fla-stage-a-success"], [data-testid="fla-review-success"]')) ||
-        text.includes('检查完成后自动进入下一步'),
-      sourceBasenameInStageA: Boolean(stageA && ${JSON.stringify(sourceBasename)} && stageA.textContent?.includes(${JSON.stringify(sourceBasename)})),
-      visibleText: text,
-    };
-  })()`);
+const unifiedReview = '[data-testid="fla-review-session"][data-workbench-route="unified"]';
+const candidate = kind => `${unifiedReview} [data-testid="fla-review-assets-panel"]:not([hidden]) [data-candidate-kind="${kind}"]`;
+
+async function readReviewHandoff(window) {
+  await waitForSelector(window, `${unifiedReview} [data-testid="fla-c03-catalog-progress"][data-phase="ready"]`, 60_000);
+  return evaluate(window, `(() => ({
+    integratedReviewVisible: document.querySelector(${JSON.stringify(unifiedReview)})?.checkVisibility({ visibilityProperty: true }),
+    stageAPresent: Boolean(document.querySelector('[data-stage-a-state="inspecting"]')),
+    f3Present: Boolean(document.querySelector('[data-testid="fla-stage-f3-blocked"]')),
+    rasterCount: document.querySelectorAll(${JSON.stringify(candidate('raster'))}).length,
+    snapshotCount: document.querySelectorAll(${JSON.stringify(candidate('snapshot'))}).length,
+    successInterstitialPresent: Boolean(document.querySelector('[data-testid="fla-stage-a-success"], [data-testid="fla-review-success"]')),
+  }))()`);
 }
 
 function readProjectState(projectRoot) {
@@ -533,13 +441,9 @@ function readProjectState(projectRoot) {
   };
 }
 
-async function closeRasterReview(window) {
-  await click(window, '[data-testid="fla-review-cancel"]');
-  await waitForSelector(window, '[data-testid="asset-browser-view"]');
-}
-
-async function closeSnapshotReview(window) {
-  await click(window, '[data-testid="fla-snapshot-close"]');
+async function closeReadyReview(window) {
+  await click(window, `${unifiedReview} [data-testid="fla-review-cancel"]`);
+  await waitForExpression(window, `!document.querySelector('[data-testid="fla-review-dialog"], [data-testid="fla-review-session"]')`);
   await waitForSelector(window, '[data-testid="asset-browser-view"]');
 }
 
@@ -562,8 +466,6 @@ async function main() {
 
   let response = null;
   let sourceBefore = {};
-  let project = null;
-  let initialProject;
   try {
     await writeRasterFixture(rasterSource);
     await writeZeroRasterFixture(renderSource);
@@ -580,9 +482,14 @@ async function main() {
     installAcceptanceInstrumentation();
     require('../dist-electron/main/index.js');
     const mainWindow = await waitForMainWindow();
-    project = await createProject(mainWindow, acceptanceRoot);
-    initialProject = readProjectState(project.projectRoot);
+    const project = await openEmptyFlaProject(mainWindow, acceptanceRoot, `Issue407 Stage A ${Date.now()}`, waitForSelector);
+    const initialProject = readProjectState(project.projectRoot);
     assert(initialProject.assetCount === 0, 'Stage A acceptance project was not empty.');
+
+    const visibleFlaAlerts = `[...document.querySelectorAll(
+      '[data-testid="asset-library"] [role="alert"], [data-testid="fla-review-portal"] [role="alert"]'
+    )].filter(node => node.checkVisibility({ visibilityProperty: true })).map(node => node.textContent.trim())`;
+    const baselineAlerts = await evaluate(mainWindow, visibleFlaAlerts);
 
     // Native picker cancellation is intentionally tested with no acceptance
     // source override, so the production dialog path is exercised.
@@ -605,8 +512,8 @@ async function main() {
       assetLibraryAvailable: Boolean(document.querySelector('[data-testid="asset-browser-view"]')),
       workbenchClosed: !document.querySelector('[data-testid="fla-review-session"]'),
       f3Rendered: Boolean(document.querySelector('[data-testid="fla-stage-f3-blocked"]')),
-      errorBannerRendered: Boolean(document.querySelector('[role="alert"], [data-testid="fla-review-error"], [data-testid="fla-review-diagnostic"]')),
-      assetImportAvailable: Boolean(document.querySelector('[data-testid="asset-import-fla"]')),
+      alerts: ${visibleFlaAlerts},
+      assetImportAvailable: Boolean(document.querySelector('[data-testid="resource-asset-import-menu"]:enabled')),
     }))()`);
 
     // The hold is only an observation aid.  The lifecycle unit coverage owns
@@ -631,51 +538,39 @@ async function main() {
       assetLibraryAvailable: Boolean(document.querySelector('[data-testid="asset-browser-view"]')),
       workbenchClosed: !document.querySelector('[data-testid="fla-review-session"]'),
       f3Rendered: Boolean(document.querySelector('[data-testid="fla-stage-f3-blocked"]')),
-      staleResultVisible: Boolean(document.querySelector('[data-testid="fla-raster-workbench"], [data-testid="fla-render-workbench"]')),
+      staleResultVisible: Boolean(document.querySelector('[data-testid="fla-review-session"][data-workbench-route="unified"]')),
     }))()`);
     const cancelObservation = cancelObservations.at(-1) || null;
 
     process.env.PANDA_STAGE_FLA_ACCEPTANCE_SOURCE = rasterSource;
     await openFlaReview(mainWindow);
-    await waitForSelector(mainWindow, '[data-testid="fla-raster-workbench"]', 60_000);
-    const rasterHandoff = await readReviewHandoff(
-      mainWindow,
-      'issue407-stage-a-raster.fla',
-      'raster',
-    );
-    rasterHandoff.screenshot = await capture(
-      mainWindow,
-      join(evidenceDir, 'stage-a-raster-handoff.png'),
-    );
-    await closeRasterReview(mainWindow);
+    await waitForSelector(mainWindow, candidate('raster'), 60_000);
+    const rasterHandoff = await readReviewHandoff(mainWindow);
+    rasterHandoff.screenshot = await capture(mainWindow, join(evidenceDir, 'stage-a-raster-handoff.png'));
+    await closeReadyReview(mainWindow);
 
     process.env.PANDA_STAGE_FLA_ACCEPTANCE_SOURCE = renderSource;
     await openFlaReview(mainWindow);
-    await waitForSelector(mainWindow, '[data-testid="fla-render-workbench"]', 60_000);
-    await waitForSelector(mainWindow, '[data-testid="fla-snapshot-targets"]', 60_000);
-    const zeroRasterHandoff = await readReviewHandoff(
-      mainWindow,
-      'issue407-stage-a-render.fla',
-      'zero-raster',
-    );
-    zeroRasterHandoff.screenshot = await capture(
-      mainWindow,
-      join(evidenceDir, 'stage-a-zero-raster-handoff.png'),
-    );
-    await closeSnapshotReview(mainWindow);
+    await waitForSelector(mainWindow, candidate('snapshot'), 60_000);
+    const zeroRasterHandoff = await readReviewHandoff(mainWindow);
+    zeroRasterHandoff.screenshot = await capture(mainWindow, join(evidenceDir, 'stage-a-zero-raster-handoff.png'));
+    await closeReadyReview(mainWindow);
 
     process.env.PANDA_STAGE_FLA_ACCEPTANCE_SOURCE = failureSource;
     await openFlaReview(mainWindow, { waitForStageA: false });
     await waitForSelector(mainWindow, '[data-testid="fla-stage-f3-blocked"]', 60_000);
     const genuineFailure = await evaluate(mainWindow, `(() => {
       const f3 = document.querySelector('[data-testid="fla-stage-f3-blocked"]');
-      const text = f3?.textContent?.trim() || '';
+      const alert = f3?.querySelector('[role="alert"]');
+      const details = f3?.querySelector('[data-testid="fla-stage-f3-details"]');
+      const text = alert?.textContent?.trim() || '';
       return {
         f3Rendered: Boolean(f3),
         route: f3?.getAttribute('data-workbench-route') || '',
         hasReturn: Boolean(f3?.querySelector('[data-testid="fla-stage-f3-return"]')),
         hasRetry: Boolean(f3?.querySelector('button:not([data-testid="fla-stage-f3-return"])')),
-        cancelledLabelPresent: text.includes('USER_CANCELLED'),
+        cancelledLabelPresent: details?.textContent?.includes('USER_CANCELLED'),
+        diagnosticCollapsed: details?.open === false && Boolean(details.querySelector('pre')?.textContent.trim()),
         visibleText: text,
       };
     })()`);
@@ -701,34 +596,27 @@ async function main() {
       nativePickerOpenedAndCancelled: nativePicker.opened === 1 && nativePicker.cancelled === 1,
       nativePickerCleanDismiss: nativePickerResult.assetLibraryAvailable &&
         nativePickerResult.workbenchClosed && !nativePickerResult.f3Rendered &&
-        !nativePickerResult.errorBannerRendered && nativePickerResult.assetImportAvailable,
+        JSON.stringify(nativePickerResult.alerts) === JSON.stringify(baselineAlerts) && nativePickerResult.assetImportAvailable,
       chooserOpenInspectionCopyHidden: chooserOpen.assetLibraryAvailable &&
         !chooserOpen.stageAPresent && !chooserOpen.inspectionCopyVisible,
       nativeStageAVisual: nativeStageA.present && nativeStageA.state === 'inspecting' &&
-        nativeStageA.route === 'inspection' && nativeStageA.headline === '正在检查 FLA' &&
-        nativeStageA.trust === '不会修改原文件或当前项目' &&
-        nativeStageA.helper === '检查完成后自动进入下一步' &&
-        nativeStageA.cancelLabel === '取消' && nativeStageA.cancelButtonCount === 1 &&
-        nativeStageA.ringCount === '3' && nativeStageA.ringElements === 3 &&
-        nativeStageA.quietPanePresent && nativeStageA.quietPaneAuthoritative === 'false' &&
-        !nativeStageA.oldEngineeringCopy && !nativeStageA.percentagePresent &&
-        !nativeStageA.determinateProgressPresent && !nativeStageA.technicalChecklistPresent &&
-        !nativeStageA.sourceBasenamePresent && nativeStageA.indeterminateMotionPresent && nativeStageA.visible,
+        nativeStageA.route === 'inspection' && nativeStageA.busy && nativeStageA.liveStatus &&
+        nativeStageA.cancelLabel === '取消导入' && nativeStageA.cancelButtonCount === 1 &&
+        nativeStageA.cancelVisible && nativeStageA.spinnerVisible && nativeStageA.indeterminate &&
+        !nativeStageA.technicalChecklistPresent && !nativeStageA.sourceBasenamePresent && nativeStageA.visible,
       activeInspectionCleanDismiss: activeStageA.present && activeStageA.state === 'inspecting' &&
         activeCancelResult.assetLibraryAvailable && activeCancelResult.workbenchClosed &&
         !activeCancelResult.f3Rendered && !activeCancelResult.staleResultVisible &&
         Boolean(cancelObservation?.request?.requestId),
-      staleResultSuppressedOnReopen: rasterHandoff.stageAPresent === false &&
-        rasterHandoff.rasterPresent && !rasterHandoff.f3Present,
-      rasterSuccessHandoff: rasterHandoff.rasterPresent && !rasterHandoff.renderPresent &&
-        !rasterHandoff.stageAPresent && !rasterHandoff.f3Present &&
-        !rasterHandoff.successInterstitialPresent && !rasterHandoff.sourceBasenameInStageA,
-      zeroRasterSuccessHandoff: zeroRasterHandoff.renderPresent &&
-        zeroRasterHandoff.targetDiscoveryPresent && !zeroRasterHandoff.rasterPresent &&
-        !zeroRasterHandoff.stageAPresent && !zeroRasterHandoff.f3Present &&
-        !zeroRasterHandoff.successInterstitialPresent && !zeroRasterHandoff.sourceBasenameInStageA,
+      staleResultSuppressedOnReopen: rasterHandoff.integratedReviewVisible &&
+        !rasterHandoff.stageAPresent && !rasterHandoff.f3Present && rasterHandoff.rasterCount > 0,
+      rasterSuccessHandoff: rasterHandoff.integratedReviewVisible && rasterHandoff.rasterCount > 0 &&
+        !rasterHandoff.stageAPresent && !rasterHandoff.f3Present && !rasterHandoff.successInterstitialPresent,
+      zeroRasterSuccessHandoff: zeroRasterHandoff.integratedReviewVisible && zeroRasterHandoff.snapshotCount > 0 &&
+        zeroRasterHandoff.rasterCount === 0 && !zeroRasterHandoff.stageAPresent &&
+        !zeroRasterHandoff.f3Present && !zeroRasterHandoff.successInterstitialPresent,
       genuineFailureRoutesToF3: genuineFailure.f3Rendered && genuineFailure.route === 'blocked' &&
-        genuineFailure.hasReturn && !genuineFailure.hasRetry && !genuineFailure.cancelledLabelPresent,
+        genuineFailure.hasReturn && !genuineFailure.hasRetry && !genuineFailure.cancelledLabelPresent && genuineFailure.diagnosticCollapsed,
       projectUnchangedDuringInspection: initialProject.jsonSha256 === projectAfter.jsonSha256 &&
         initialProject.assetCount === projectAfter.assetCount,
       sourceFlaUnchanged: Object.keys(sourceBefore).length === Object.keys(sourceAfter).length &&
@@ -759,27 +647,15 @@ async function main() {
     const receipt = {
       schemaVersion: 'issue408-chooser-boundary-electron-acceptance/1',
       acceptance: {
-        kind: 'automated-real-windows-electron',
-        realWindowsElectron: true,
+        kind: 'automated-electron',
+        realWindowsElectron: process.platform === 'win32',
         dedicatedUserData: startupUserData,
         noDemoUserData: true,
         manualFullTriggered: false,
       },
-      topology: {
-        starting393Head: STARTING_393_HEAD,
-        finalHeadAtVerifierRun: execFileSync('git', ['rev-parse', 'HEAD'], {
-          cwd: resolve(__dirname, '..'),
-          encoding: 'utf8',
-        }).trim(),
-        changedFiles: execFileSync('git', ['diff', '--name-only', `${STARTING_393_HEAD}..HEAD`], {
-          cwd: resolve(__dirname, '..'),
-          encoding: 'utf8',
-        }).split(/\r?\n/u).filter(Boolean),
-        STAGE_A_BASELINE_READ: true,
-        STAGE_A_DOC_PR: '#406',
-        STAGE_A_DOC_HEAD: STAGE_A_DOC_HEAD,
-        STAGE_A_RESEARCH_BASELINE: STARTING_393_HEAD,
-      },
+      commit: execFileSync('git', ['rev-parse', 'HEAD'], {
+        cwd: resolve(__dirname, '..'), encoding: 'utf8',
+      }).trim(),
       nativePickerCancel: {
         opened: nativePicker.opened,
         cancelled: nativePicker.cancelled,
@@ -809,7 +685,7 @@ async function main() {
       },
       genuineFailure: { result: genuineFailure, pass: checks.genuineFailureRoutesToF3 },
       visual: {
-        waitingPlaceholderInterpretation: 'QUIET_EMPTY_PANE',
+        waitingPlaceholderInterpretation: 'COMPACT_INDETERMINATE_STATUS',
         evidence: [chooserOpen.screenshot, activeStageA.screenshot],
         stageA: nativeStageA,
       },
@@ -819,8 +695,7 @@ async function main() {
         sourceFlaImmutability: checks.sourceFlaUnchanged,
       },
       syncPreflightCancelLatency: {
-        status: 'NO_USER_VISIBLE_BLOCKING_OBSERVED',
-        constant: 'SYNC_PREFLIGHT_CANCEL_LATENCY=NO_USER_VISIBLE_BLOCKING_OBSERVED',
+        status: 'AUTOMATED_LATENCY_SAMPLE',
         observedLatencyMs: cancelLatencyMs,
         fixture: {
           basename: 'issue407-stage-a-latency.fla',
@@ -829,7 +704,7 @@ async function main() {
           layerCount: LATENCY_FIXTURE.layerCount,
           shapesPerFrame: LATENCY_FIXTURE.shapesPerFrame,
           inertPaddingBytes: LATENCY_FIXTURE.paddingBytes,
-          description: 'production Windows Electron Stage A cancel observation on a bounded complex fixture',
+          description: 'production Electron Stage A cancel observation on a bounded complex fixture',
         },
         architectureChanged: false,
       },
@@ -839,12 +714,6 @@ async function main() {
         stageE: 'covered by verify:issue399-stage-e',
         stageF: 'covered by verify:issue402-stage-f',
         stageG: 'covered by verify:issue405-stage-g',
-        sequenceCapUnchanged: true,
-      },
-      delivery: {
-        PR393_DRAFT: true,
-        PR393_MERGED: false,
-        MANUAL_FULL_TRIGGERED: false,
       },
       response,
     };
@@ -858,24 +727,12 @@ async function main() {
     const receipt = {
       schemaVersion: 'issue408-chooser-boundary-electron-acceptance/1',
       acceptance: {
-        kind: 'automated-real-windows-electron',
-        realWindowsElectron: true,
+        kind: 'automated-electron',
+        realWindowsElectron: process.platform === 'win32',
         dedicatedUserData: startupUserData,
         noDemoUserData: true,
         manualFullTriggered: false,
       },
-      topology: {
-        starting393Head: STARTING_393_HEAD,
-        finalHeadAtVerifierRun: execFileSync('git', ['rev-parse', 'HEAD'], {
-          cwd: resolve(__dirname, '..'),
-          encoding: 'utf8',
-        }).trim(),
-        STAGE_A_BASELINE_READ: true,
-        STAGE_A_DOC_PR: '#406',
-        STAGE_A_DOC_HEAD: STAGE_A_DOC_HEAD,
-      },
-      source: { before: sourceBefore, privateVisualBytesRecorded: false },
-      project,
       response,
       error: error.message,
     };

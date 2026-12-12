@@ -77,7 +77,6 @@ describe('Issue #347 portrait Properties Transform refinement', () => {
     );
     expect(inspector).toContain("asset?.kind === 'audio' ? '音频素材图层' : '图片素材图层'");
     expect(inspector).toContain("return { asset, typeLabel: '角色图层' }");
-    expect(inspector).toContain('const selectionTypeLabel = compact');
-    expect(inspector).toContain('getPortraitLayerTypeLabel(layerSummary.typeLabel)');
+    expect(inspector).toContain('<span>{selectionTypeLabel}</span>');
   });
 });

@@ -140,9 +140,9 @@ describe('SYNC-04 native Graphic workbench entries', () => {
     setInternalContext(fixture);
     await act(async () => {
       root.render(createElement<RightInspectorProps>(RightInspector, {
-        drawerOpen: true,
-        embedded: true,
-        shellMode: 'landscape',
+
+
+
       }));
     });
 
@@ -231,10 +231,8 @@ describe('SYNC-04 native Graphic workbench entries', () => {
         root.render(createElement(PendingDialoguePlacementProvider, {
           desktopWorkbench: true,
           children: createElement<TimelineDockProps>(TimelineDock, {
-            docked: true,
-            playbackStatus,
-            presentation: 'desktop',
-          }),
+                        playbackStatus,
+                      }),
         }));
       });
     };

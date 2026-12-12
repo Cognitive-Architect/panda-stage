@@ -13,7 +13,7 @@
  *     DOM 翻倍），并已含 `复制镜头` 真实按钮；对含 `Opening 副本` 的项目渲染出该文本。
  *
  * 断言 1（"点击真实复制按钮"）的交互路径由现有 CI Electron 门禁脚本
- *   `scripts/verify-day20.cjs`（Day 20 shot management M2 gate）兜底，该脚本已通过。
+ *   `scripts/verify-day20.cjs`（Day 20 shot management M2 gate）兜底，历史脚本已退役；现由 verify:docked-shots 承接。
  *   本单测覆盖"复制"的产物正确性与渲染不重复，是更稳、更快的回归护栏。
  *
  * 本文件**不修改任何业务代码 / 断言脚本**，仅新增测试。
@@ -186,7 +186,7 @@ describe('Day20 shot 复制回归 — store 层（断言 2/4/5）', () => {
 });
 
 describe('Day20 shot 复制回归 — 渲染层（断言 1/3 + 防双挂载）', () => {
-  it('ShotManager 对单 shot 项目只渲染 1 个镜头项（防双挂载导致 DOM 翻倍）且存在真实复制按钮', () => {
+  it('ShotManager 对单 shot 项目只渲染 1 个镜头项（防双挂载导致 DOM 翻倍）且有对象菜单入口', () => {
     const project = migrateProject(makeSingleShotSource());
     const markup = renderToStaticMarkup(
       createElement(ShotManager, { snapshot: snapshotOf(project) }),
@@ -194,7 +194,7 @@ describe('Day20 shot 复制回归 — 渲染层（断言 1/3 + 防双挂载）',
 
     expect(countShotItems(markup)).toBe(1); // 关键防回归：双挂载会让此处变成 2
     expect(markup).toContain('Opening'); // 原镜头名出现在 DOM
-    expect(markup).toContain('复制镜头'); // 断言 1 部分：真实复制按钮存在
+    expect(markup).toContain('aria-label="更多镜头操作"'); // 断言 1 部分：真实复制按钮存在
   });
 
   it('ShotManager 对已含 "Opening 副本" 的项目渲染出该副本名（断言 3 的 DOM 文本）', () => {

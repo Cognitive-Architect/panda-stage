@@ -155,8 +155,6 @@ describe('SYNC-02 docked resource bar import entries', () => {
     act(() => {
       root.render(
         createElement(ResourceActivityDock, {
-          docked: true,
-          drawerOpen: true,
           snapshot,
         }),
       );

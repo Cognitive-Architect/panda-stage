@@ -18,18 +18,13 @@ describe('CI-LEAN-03 Core Integration lean', () => {
     expect(workflow.jobs.final.name).toBe('Final CI result');
     expect(workflow.jobs.core.steps.filter((step: { run?: string }) => step.run === 'pnpm install --frozen-lockfile')).toHaveLength(1);
     expect(commands).not.toMatch(/verify:|full-suites|subsystem/i);
-    expect(commands).not.toContain('diagnose:left-workspace');
     expect(existsSync('.github/workflows/full-ci.yml')).toBe(false);
   });
-  it('keeps left-workspace Electron acceptance available only through its manual command', () => {
+  it('keeps the standalone Electron workbench verifier outside automated Core CI', () => {
     const packageJson = JSON.parse(readFileSync('package.json', 'utf8'));
     const integrationConfig = readFileSync('vitest.integration.config.ts', 'utf8');
-    const manualConfig = readFileSync('vitest.left-workspace.config.ts', 'utf8');
-    expect(packageJson.scripts['diagnose:left-workspace']).toBe('vitest run --config vitest.left-workspace.config.ts');
+    expect(packageJson.scripts['verify:workbench']).toContain('verify-reshell-r01.cjs');
     expect(integrationConfig).toContain("include: ['tests/integration/**/*.test.ts']");
-    expect(existsSync('tests/integration/left-workspace.test.ts')).toBe(false);
-    expect(manualConfig).toContain("include: ['tests/manual/left-workspace-electron.test.ts']");
-    expect(existsSync('tests/manual/left-workspace-electron.test.ts')).toBe(true);
   });
   it('cancels superseded PR runs', () => {
     expect(workflow.concurrency).toEqual({ group: 'ci-${{ github.ref }}', 'cancel-in-progress': "${{ github.ref != 'refs/heads/main' }}" });

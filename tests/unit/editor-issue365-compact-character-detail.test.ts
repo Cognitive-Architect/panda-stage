@@ -123,19 +123,17 @@ describe('Issue #365 compact landscape Character Detail', () => {
     }
   });
 
-  it('keeps the compact layout scoped to the landscape detail', () => {
+  it('commits or reverts a default transform draft through its existing owner', () => {
     const editor = source(
       'src/renderer/features/characters/CharacterEditor.tsx',
     );
     const manager = source(
       'src/renderer/features/characters/CharacterManager.tsx',
     );
-    const dock = source('src/renderer/shell/ResourceActivityDock.tsx');
 
     expect(editor).toContain('character-default-action-row');
     expect(editor).toContain('character-default-revert');
     expect(editor).toContain('onSetDefaultTransform(scale, flipX)');
     expect(manager).toContain('onCloseDrawer={requestCloseDrawer}');
-    expect(dock).toContain('collapseLandscapeCharacterDetailHeader');
   });
 });

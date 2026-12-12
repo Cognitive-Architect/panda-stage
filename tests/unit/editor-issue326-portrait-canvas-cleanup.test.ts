@@ -20,7 +20,7 @@ describe('Issue #326 portrait Canvas cleanup', () => {
     const resourceDock = source('src/renderer/shell/ResourceActivityDock.tsx');
 
     expect(shell.match(/<CanvasWorkspace/gu)).toHaveLength(1);
-    expect(shell.match(/<LeftWorkspace/gu)).toHaveLength(1);
+    expect(shell.match(/<ResourceActivityDock/gu)).toHaveLength(1);
     expect(shell).toContain(
       'assets: (',
     );
@@ -33,15 +33,6 @@ describe('Issue #326 portrait Canvas cleanup', () => {
     expect(canvasWorkspace).not.toContain('onClearFlaGroupEditTarget');
     expect(resourceDock).toContain('<ShotManager');
     expect(resourceDock).not.toContain('<p className="eyebrow">编辑资源</p>');
-    expect(resourceDock).toContain(
-      '<h2 id="resource-activity-heading">{activeLabel}工作区</h2>',
-    );
-    expect(resourceDock).toContain(
-      '<h2 id="resource-activity-heading">{activeLabel}</h2>',
-    );
-    const leftWorkspace = source('src/renderer/shell/LeftWorkspace.tsx');
-    expect(leftWorkspace).not.toContain('hideSectionLabels');
-    expect(resourceDock).not.toContain('hideSectionLabels');
   });
 
   it('removes portrait-only Canvas headings without changing the landscape heading path', () => {

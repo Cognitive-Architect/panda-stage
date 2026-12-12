@@ -25,7 +25,7 @@ it('keeps the docked subtitle target and discards blur from a displaced clip', a
     editorProjectStore.open('D:/test-docked-dialogue', project);
     shotStore.select(IDS.shot);
     dialogueSelectionStore.select(a!.id);
-    await act(async () => root.render(createElement<RightInspectorProps>(RightInspector, { embedded: true, shellMode: 'landscape' })));
+    await act(async () => root.render(createElement<RightInspectorProps>(RightInspector, {  })));
     const copy = container.querySelector<HTMLTextAreaElement>('[data-testid="dialogue-inspector-text"]')!;
     const speaker = container.querySelector<HTMLDetailsElement>('[data-testid="dialogue-inspector-speaker-section"]')!;
     const audio = container.querySelector<HTMLDetailsElement>('[data-testid="dialogue-inspector-audio-section"]')!;

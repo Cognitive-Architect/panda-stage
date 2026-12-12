@@ -1,4 +1,4 @@
-/** Optional, bounded external probe used only by the Issue #629 diagnostic runner. */
+/** Optional, bounded external probe for preview performance measurements. */
 export interface PreviewDiagnosticSink {
   record(event: string, atMs: number, detail: Record<string, number | string | boolean | null>): void;
   /** Diagnostic-only backing resolution; absent in normal product use. */

@@ -1,35 +1,3 @@
-.editor-layout[data-shell-mode='landscape']
-  .resource-activity-dock-landscape[data-active-activity='characters']
-  .resource-activity-header-actions[data-resource-action-group='character-list-landscape']
-  .resource-activity-character-entry {
-  display: inline-flex;
-  min-width: 0;
-  min-height: var(--ui-touch-icon);
-  flex: 1 1 0;
-  align-items: center;
-  justify-content: center;
-  gap: var(--ui-space-2);
-  padding: 0 var(--ui-space-2);
-  border: 1px solid var(--ui-color-border);
-  border-radius: var(--ui-radius-medium);
-  background: var(--ui-color-surface-overlay);
-  color: var(--ui-color-text-primary);
-  font: var(--ui-font-secondary);
-  white-space: nowrap;
-}
-
-.editor-layout[data-shell-mode='landscape']
-  .resource-activity-dock-landscape[data-active-activity='characters']
-  .resource-activity-header-actions[data-resource-action-group='character-list-landscape']
-  .resource-activity-character-entry:hover:not(:disabled),
-.editor-layout[data-shell-mode='landscape']
-  .resource-activity-dock-landscape[data-active-activity='characters']
-  .resource-activity-header-actions[data-resource-action-group='character-list-landscape']
-  .resource-activity-character-entry:focus-visible {
-  border-color: var(--ui-color-selected-border);
-  background: var(--ui-color-selected-surface);
-}
-
 .fla-character-import-backdrop {
   position: fixed;
   z-index: 80;

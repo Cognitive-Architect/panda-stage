@@ -970,6 +970,28 @@ describe('Shot thumbnail composite rendering (Issue #608)', () => {
     }
   });
 
+  it('deduplicates simultaneous Shot previews, reuses a ready Body across changed pixels, and isolates project roots', async () => {
+    const project = makeCompositeProject();
+    const shot = project.shots[0]!;
+    const readThumbnail = vi.fn(async (assetId: string) => readyThumbnail(assetId));
+    installBrowser(readThumbnail);
+    const initial = { projectRoot: 'D:/issue608-cache-a', project, shot };
+    const [first, second] = await Promise.all([requestShotThumbnail(initial), requestShotThumbnail(initial)]);
+    expect(first.status).toBe('ready');
+    expect(second).toEqual(first);
+    expect(readThumbnail.mock.calls.filter(([id]) => id === IDS.body)).toHaveLength(1);
+
+    const changed = { ...shot, layers: shot.layers.map(layer => ({ ...layer, x: layer.x + 10 })) };
+    const next = await requestShotThumbnail({ ...initial, shot: changed });
+    expect(next.status).toBe('ready');
+    expect(next.fingerprint).not.toBe(first.fingerprint);
+    expect(readThumbnail.mock.calls.filter(([id]) => id === IDS.body)).toHaveLength(1);
+
+    const other = await requestShotThumbnail({ ...initial, projectRoot: 'D:/issue608-cache-b' });
+    expect(other.status).toBe('ready');
+    expect(readThumbnail.mock.calls.filter(([id]) => id === IDS.body)).toHaveLength(2);
+  });
+
   it.each(['body', 'face'] as const)(
     'does not publish a partial composite when the %s read fails, and retries the same fingerprint',
     async (failedPart) => {

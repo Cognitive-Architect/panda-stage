@@ -24,7 +24,7 @@ import {
 import { PendingDialoguePlacementProvider } from '../../src/renderer/features/timeline/PendingDialoguePlacement';
 import { TimelineDock } from '../../src/renderer/features/timeline/TimelineDock';
 import { timelineUiStore } from '../../src/renderer/features/timeline/timelineUiStore';
-import { RightInspector, type RightInspectorProps } from '../../src/renderer/shell/RightInspector';
+import { RightInspector } from '../../src/renderer/shell/RightInspector';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { selectionStore } from '../../src/renderer/stores/selectionStore';
 import { shotStore } from '../../src/renderer/stores/shotStore';
@@ -159,7 +159,7 @@ function EditorTriadHarness({ layerId }: { layerId: string }) {
       Fragment,
       null,
       createElement(CanvasMotionStub, { layerId }),
-      createElement<RightInspectorProps>(RightInspector, { embedded: true, shellMode: 'landscape' }),
+      createElement(RightInspector, { layerListDocked: true }),
       createElement(TimelineDock),
     ),
   );
@@ -200,8 +200,15 @@ describe('Character Motion multi-part Timeline & bidirectional selection (#1129)
         [...host.querySelectorAll<HTMLElement>('[data-testid="character-motion-overview-marker"]')].map((el) => Number(el.dataset.timeMs)),
       ).toEqual([0, 500, 750, 1000]);
 
-      // PositionLane, subtitle, and audio lanes stay intact.
-      expect(host.querySelector('[data-testid="position-lane"]')).not.toBeNull();
+      // The desktop object track owns Position; expanding it must not write Project/History.
+      const objectToggle = host.querySelector<HTMLButtonElement>(`[data-testid="timeline-expand-${fixture.layerId}"]`)!;
+      expect(objectToggle.getAttribute('aria-expanded')).toBe('false');
+      expect(host.querySelector('[data-testid="position-lane"]')).toBeNull();
+      await act(async () => objectToggle.click());
+      expect(host.querySelector(`[data-testid="timeline-layer-children-${fixture.layerId}"] [data-testid="position-lane"]`)).not.toBeNull();
+      await act(async () => objectToggle.click());
+      expect(host.querySelector('[data-testid="position-lane"]')).toBeNull();
+      // The standalone subtitle and audio lanes remain present.
       expect(host.querySelector('[data-testid="timeline-subtitle-track"]')).not.toBeNull();
       expect(host.querySelector('[data-testid="timeline-audio-track"]')).not.toBeNull();
       expect(host.querySelector('[data-testid="timeline-sfx-track"]')).not.toBeNull();
@@ -942,7 +949,7 @@ describe('Character Motion multi-part Timeline & bidirectional selection (#1129)
     }
   });
 
-  it('keeps Key/Overview sibling DOM compact on Cloud Touch while keeping 44px group toggle (#1137 / #1138)', () => {
+  it('keeps the desktop key markers and group toggle compact with a visible focus ring', () => {
     const css = readFileSync(
       path.resolve('src/renderer/styles/features/canvas/character-motion.css'),
       'utf8',
@@ -954,16 +961,7 @@ describe('Character Motion multi-part Timeline & bidirectional selection (#1129)
     // Overview glyph dot & focus ring stay restrained and crisp.
     expect(css).toMatch(/\.character-motion-overview-marker > span\s*\{[\s\S]*?width:\s*7px;[\s\S]*?height:\s*7px;/u);
     expect(css).toMatch(/\.character-motion-group-toggle:focus-visible\s*\{[\s\S]*?outline:\s*2px solid/u);
-    // Cloud Touch landscape keeps standalone group toggle at 44x44px, and must NOT widen Key/Overview DOM siblings to 44px.
-    expect(css).toMatch(
-      /\.editor-shell\[data-editor-device-mode='cloud-touch'\]\[data-editor-shell-layout='landscape'\]\s+\.character-motion-group-toggle\s*\{[\s\S]*?width:\s*44px;[\s\S]*?min-width:\s*44px;[\s\S]*?height:\s*44px;[\s\S]*?min-height:\s*44px;/u,
-    );
-    expect(css).not.toMatch(
-      /\.editor-shell\[data-editor-device-mode='cloud-touch'\]\[data-editor-shell-layout='landscape'\]\s+\.character-motion-keys button[\s\S]*?width:\s*44px;/u,
-    );
-    expect(css).not.toMatch(
-      /\.editor-shell\[data-editor-device-mode='cloud-touch'\]\[data-editor-shell-layout='landscape'\]\s+\.character-motion-overview-marker[\s\S]*?width:\s*44px;/u,
-    );
+
   });
 
   it('resolves dense touch hits (<44px apart) to a unique nearest owner without sibling stealing or desktop snapping (#1138)', async () => {

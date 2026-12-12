@@ -38,9 +38,6 @@ function readSource(relativePath: string): string {
 describe('Phase 0A DOM selector contract (existing whitelisted selectors)', () => {
   it('locks the Stage 1A-2 no-project selector owners and the create entry', () => {
     const shell = readSource('renderer/shell/EditorShell.tsx');
-    const leftWorkspace = readSource(
-      'renderer/shell/LeftWorkspace.tsx',
-    );
     const startScreen = readSource('renderer/shell/StartScreen.tsx');
     const newProjectEntry = readSource(
       'renderer/shell/NewProjectEntry.tsx',
@@ -54,7 +51,6 @@ describe('Phase 0A DOM selector contract (existing whitelisted selectors)', () =
     expect(shell).toContain('<WorkbenchCommandBar');
     expect(shell).toContain('<CanvasWorkspace');
     expect(shell).not.toContain('CurrentNoProjectLegacySurface');
-    expect(leftWorkspace).not.toContain('<ProjectRecoveryPanel');
     expect(startScreen).toContain('className="recovery-panel launcher-primary"');
     expect(startScreen).toContain('id="recovery-heading"');
     expect(startScreen).toContain('className="clean-state"');
@@ -179,9 +175,6 @@ describe('Phase 0A DOM selector contract (existing whitelisted selectors)', () =
 
   it('locks the final Stage 1A Grid and nested-scroll selector owners', () => {
     const shell = readSource('renderer/shell/EditorShell.tsx');
-    const leftWorkspace = readSource(
-      'renderer/shell/LeftWorkspace.tsx',
-    );
     const canvasWorkspace = readSource(
       'renderer/shell/CanvasWorkspace.tsx',
     );
@@ -199,15 +192,14 @@ describe('Phase 0A DOM selector contract (existing whitelisted selectors)', () =
     expect(app).not.toContain('afterRecovery=');
     expect(shell).toContain('data-testid="editor-layout"');
     expect(shell).toContain('data-testid="editor-body"');
-    expect(shell).toContain('<LeftWorkspace');
-    expect(leftWorkspace).toContain(
+    expect(shell).toContain('<ResourceActivityDock');
+    expect(shell).toContain(
       'data-testid="left-workspace-scroll"',
     );
+    expect(rightInspector).toContain('<PortraitPropertiesSections');
     expect(shell.match(/<RightInspector/gu)).toHaveLength(1);
     expect(shell).not.toContain('right-inspector-placeholder');
     expect(rightInspector).toContain('data-testid="right-inspector"');
-    expect(rightInspector.match(/<LayerTransformPanel/gu)).toHaveLength(1);
-    expect(rightInspector.match(/<LayerOrderControls/gu)).toHaveLength(1);
     expect(shell).toContain('<TimelineDock');
     expect(shell).not.toContain('<BottomWorkspace');
     expect(shell.match(/<CanvasWorkspace/gu)).toHaveLength(1);
@@ -326,7 +318,6 @@ describe('Phase 0A DOM selector contract (existing whitelisted selectors)', () =
 
   it('locks Stage 2-C visible selector owners and cardinality contracts', () => {
     const shell = readSource('renderer/shell/EditorShell.tsx');
-    const left = readSource('renderer/shell/LeftWorkspace.tsx');
     const dock = readSource('renderer/shell/ResourceActivityDock.tsx');
     const canvasWorkspace = readSource(
       'renderer/shell/CanvasWorkspace.tsx',
@@ -344,9 +335,7 @@ describe('Phase 0A DOM selector contract (existing whitelisted selectors)', () =
 
     expect(shell.match(/<CanvasWorkspace/gu)).toHaveLength(1);
     expect(shell.match(/<LegacyWorkspace/gu) ?? []).toHaveLength(0);
-    expect(left.match(/<ProjectRecoveryPanel/gu) ?? []).toHaveLength(0);
-    expect(left.match(/<ResourceActivityDock/gu)).toHaveLength(1);
-    expect(left.match(/<LegacyCompatibilityActivity/gu) ?? []).toHaveLength(0);
+    expect(shell.match(/<ResourceActivityDock/gu)).toHaveLength(1);
     expect(canvasWorkspace.match(/<CanvasStage/gu)).toHaveLength(1);
     expect(tools.match(/<ActionPresetPanel/gu)).toHaveLength(1);
     expect(tools.match(/<CanvasStage/gu) ?? []).toHaveLength(0);
@@ -367,7 +356,7 @@ describe('Phase 0A DOM selector contract (existing whitelisted selectors)', () =
     expect(dock.match(/<ShotManager/gu)).toHaveLength(1);
     expect(dock.match(/<AssetLibrary/gu)).toHaveLength(1);
     expect(dock.match(/<CharacterManager/gu)).toHaveLength(1);
-    expect(dock).toContain("useState<ResourceActivity>(docked ? 'assets' : 'shots')");
+    expect(dock).toContain("useState<ResourceActivity>('assets')");
     expect(styles).toMatch(
       /html,[\s\S]*?#root\s*\{[\s\S]*?overflow:\s*hidden;/u,
     );

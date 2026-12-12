@@ -147,8 +147,8 @@ describe('issue #1587 R04 & #1588 property precision, menus, and animation state
       await act(async () =>
         root.render(
           createElement<RightInspectorProps>(RightInspector, {
-            embedded: true,
-            shellMode: 'landscape',
+
+
             layerListDocked: true,
           }),
         ),
@@ -244,8 +244,8 @@ describe('issue #1587 R04 & #1588 property precision, menus, and animation state
       await act(async () =>
         root.render(
           createElement<RightInspectorProps>(RightInspector, {
-            embedded: true,
-            shellMode: 'landscape',
+
+
             layerListDocked: true,
           }),
         ),
@@ -372,8 +372,8 @@ describe('issue #1587 R04 & #1588 property precision, menus, and animation state
       await act(async () =>
         root.render(
           createElement<RightInspectorProps>(RightInspector, {
-            embedded: true,
-            shellMode: 'landscape',
+
+
             layerListDocked: true,
           }),
         ),

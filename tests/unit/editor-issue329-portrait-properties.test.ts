@@ -17,14 +17,12 @@ describe('Issue #329 portrait Properties first pass', () => {
   it('keeps selection, thumbnail projection, and existing panel owners single', () => {
     const inspector = source('src/renderer/shell/RightInspector.tsx');
 
+    expect(inspector).toContain('<PortraitPropertiesSections');
     expect(inspector).toContain('selectionStore');
     expect(inspector).toContain('getRightInspectorLayerSummary');
     expect(inspector).toContain('readThumbnail');
     expect(inspector).toContain('thumbnailStateFromResponse');
     expect(inspector).toContain('data-testid="right-inspector-selection-summary"');
-    expect(inspector.match(/<LayerTransformPanel/gu)).toHaveLength(1);
-    expect(inspector.match(/<LayerBackgroundControl/gu)).toHaveLength(1);
-    expect(inspector.match(/<LayerOrderControls/gu)).toHaveLength(1);
     expect(inspector).not.toContain('updateProject');
     expect(inspector).not.toContain('history');
   });
@@ -36,30 +34,15 @@ describe('Issue #329 portrait Properties first pass', () => {
     );
     const styles = source('src/renderer/styles/shell/layout/editor-workbench.css');
 
-    expect(inspector).toContain('<summary>变换</summary>');
-    expect(inspector).toContain('<summary>外观</summary>');
-    expect(inspector).toContain('<summary>图层</summary>');
-    expect(inspector).toContain('right-inspector-compact-sections');
-    expect(inspector).toContain('compact={compact}');
+    const sections = source('src/renderer/shell/PortraitPropertiesSections.tsx');
+    expect(sections).toContain('<summary>变换</summary>');
+    expect(sections).toContain('<summary>外观</summary>');
+    expect(sections).toContain('图层操作');
+    expect(sections).toContain('right-inspector-compact-sections');
+    expect(inspector).toContain('<PortraitPropertiesSections');
     expect(transform).toContain('compact?: boolean');
     expect(transform).toContain('data-compact={String(compact)}');
     expect(styles).toMatch(/\.workbench-properties \.right-inspector-compact-sections\s*\{[^}]*display: grid;/u);
-  });
-
-  it('retains the resource close path without portrait-only chrome', () => {
-    const dock = source('src/renderer/shell/ResourceActivityDock.tsx');
-    const styles = source('src/renderer/styles.css');
-
-    expect(dock).not.toContain('hidePortraitAssetsChrome');
-    expect(dock).toContain('docked ? null :');
-    expect(dock).toContain('id="resource-activity-heading"');
-    expect(dock).toContain('setAssetReviewCloseRequest');
-    expect(styles).toContain(
-      ".resource-activity-dock[data-active-activity='assets']",
-    );
-    expect(styles).toContain(
-      ".resource-activity-dock[data-active-activity='assets']",
-    );
   });
 
   it('does not invent staged Apply/Cancel or project-state ownership', () => {
@@ -70,12 +53,10 @@ describe('Issue #329 portrait Properties first pass', () => {
 
     // Only inspect the transform surface: unrelated object confirmations
     // legitimately have their own Apply/Cancel actions.
-    const transformPanel = inspector.match(
-      /const transformPanel = \(\n([\s\S]*?)\n {2}\);/u,
-    )?.[1];
+    const sections = source('src/renderer/shell/PortraitPropertiesSections.tsx');
+    const transformPanel = sections.match(/<LayerTransformPanel\b[\s\S]*?\/>/u)?.[0];
     expect(transformPanel).toBeDefined();
-    expect(transformPanel).toContain('<LayerTransformPanel');
-    expect(transformPanel).not.toMatch(/<(?:form|button|Button)\b|\bon(?:Submit|Apply|Cancel)=/u);
+    expect(transformPanel).not.toMatch(/\bon(?:Submit|Apply|Cancel)=/u);
     expect(inspector).not.toContain('layerStore.updateTransform');
     expect(transform).toContain('layerStore.updateTransform');
     expect(transform).toContain('commitPendingDraft');

@@ -23,7 +23,6 @@ import {
 } from '../../src/renderer/features/shots/shotObjectEditing';
 import { shouldDeleteSelectedLayer } from '../../src/renderer/features/properties/LayerOrderControls';
 import { isImeComposingEvent } from '../../src/renderer/ui/keyboard';
-import { ResourceActivityDock } from '../../src/renderer/shell/ResourceActivityDock';
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { ShotStore } from '../../src/renderer/stores/shotStore';
 
@@ -132,7 +131,6 @@ describe('#1555 Shot object commands', () => {
     const project = migrateProject(exampleProject);
     const markup = renderToStaticMarkup(
       createElement(ShotManager, {
-        presentation: 'docked',
         hideHeading: true,
         snapshot: {
           project,
@@ -149,23 +147,6 @@ describe('#1555 Shot object commands', () => {
       project.shots.length,
     );
     expect(markup).not.toContain('data-testid="shot-selected-actions"');
-  });
-
-  it('keeps the landscape selected strip on its existing selected-only action surface', () => {
-    const project = migrateProject(exampleProject);
-    const markup = renderToStaticMarkup(
-      createElement(ShotManager, {
-        presentation: 'landscape',
-        snapshot: {
-          project,
-          projectRoot: 'D:\\issue1555',
-          dirty: false,
-          revision: 0,
-        },
-      }),
-    );
-    expect(markup).toContain('data-testid="shot-selected-actions"');
-    expect(markup).not.toContain('data-shot-object-menu');
   });
 });
 
@@ -326,28 +307,6 @@ describe('#1555 Shot store selection policy', () => {
 });
 
 describe('#1556 docked template toolbar and session commit guards', () => {
-  it('exposes the docked template creation entry even when the project has zero shots', () => {
-    const emptyProject = { ...migrateProject(exampleProject), shots: [] };
-    const markup = renderToStaticMarkup(
-      createElement(ResourceActivityDock, {
-        activeActivity: 'shots',
-        docked: true,
-        drawerOpen: true,
-        snapshot: {
-          project: emptyProject,
-          projectRoot: 'D:\\issue1556-empty',
-          dirty: false,
-          revision: 0,
-        },
-      }),
-    );
-    expect(markup).toContain('data-testid="resource-shot-from-template"');
-    expect(markup).toContain('data-testid="resource-primary-action"');
-    expect(markup).toContain('data-testid="resource-shot-auto-scene"');
-    expect(markup).toContain('data-testid="shot-list-empty"');
-    expect(markup).toContain('暂无镜头，点击 + 新建');
-    expect(markup).not.toContain('还没有镜头');
-  });
 
   it('rejects stale template and object-edit commits across same-path reopen, instance change, and target removal', () => {
     const { editor, shots, ids } = storeWithProject();
@@ -450,7 +409,6 @@ describe('#1555/#1557 Q25 strict duration drafting, IME, and conflict guards', (
     const project = migrateProject(exampleProject);
     const dockedMarkup = renderToStaticMarkup(
       createElement(ShotManager, {
-        presentation: 'docked',
         hideHeading: true,
         snapshot: {
           project,

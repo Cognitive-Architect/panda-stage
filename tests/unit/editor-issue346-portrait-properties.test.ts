@@ -1,66 +1,55 @@
-import { createElement } from 'react';
-import { renderToStaticMarkup } from 'react-dom/server';
-import { describe, expect, it } from 'vitest';
-import { readFileSync } from 'node:fs';
-import { RightInspectorEmptyState } from '../../src/renderer/shell/RightInspector';
-import { readOrderedStylesheetSource } from '../helpers/read-stylesheet-source';
+// @vitest-environment happy-dom
+import { act, createElement } from 'react';
+import { createRoot } from 'react-dom/client';
+import { expect, it, vi } from 'vitest';
+import { RightInspector } from '../../src/renderer/shell/RightInspector';
+import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { selectionStore } from '../../src/renderer/stores/selectionStore';
+import { shotStore } from '../../src/renderer/stores/shotStore';
+import { buildProject, IDS } from './domain/testProject';
 
-function source(path: string): string {
-  if (path === 'src/renderer/styles.css') return readOrderedStylesheetSource();
-  return readFileSync(path, 'utf8').replace(/\r\n/gu, '\n');
-}
-
-describe('Issue #346 portrait Properties empty state', () => {
-  it('renders one visible instruction and keeps an accessible empty-state label', () => {
-    const markup = renderToStaticMarkup(
-      createElement(RightInspectorEmptyState),
-    );
-    const inspector = source('src/renderer/shell/RightInspector.tsx');
-
-    expect(markup).toContain('data-testid="right-inspector-empty-state"');
-    expect(markup).toContain('data-selection-state="empty"');
-    expect(markup).toContain('aria-labelledby="right-inspector-empty-state-title"');
-    expect(markup).toContain('<h3 class="sr-only" id="right-inspector-empty-state-title">未选择对象</h3>');
-    expect(markup).toContain(
-      '<p id="right-inspector-empty-state-description">在画布或图层列表中选择对象。</p>',
-    );
-    expect(markup).not.toContain('right-inspector-empty-state-capabilities');
-    expect(inspector).toContain('SquareDashedMousePointer');
-    expect(markup).not.toContain('滤镜');
-    expect(markup).not.toContain('可见性');
-    expect(markup).not.toContain('<button');
+it('projects empty and selected objects into one docked inspector without a Project or History write', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('pandaStage', {
+    assets: { readThumbnail: vi.fn(async () => ({ ok: true, status: 'missing' })) },
   });
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  const project = buildProject();
+  const onClose = vi.fn();
+  const query = (name: string) => container.querySelector(`[data-testid="${name}"]`);
+  try {
+    editorProjectStore.open('D:/docked-properties-test', project);
+    shotStore.select(IDS.shot);
+    selectionStore.clear();
+    const before = editorProjectStore.getSnapshot();
+    const history = editorProjectStore.history.getSnapshot();
+    await act(async () => root.render(createElement(RightInspector, { layerListDocked: true, onClose })));
+    expect(query('right-inspector-empty-state')?.textContent?.trim()).toBe('在画布或图层列表中选择对象。');
+    expect(query('right-inspector-transform-section')).toBeNull();
 
-  it('preserves the portrait empty selection alongside the docked empty state', () => {
-    const inspector = source('src/renderer/shell/RightInspector.tsx');
+    await act(async () => selectionStore.select(IDS.layerAsset));
+    expect(query('right-inspector-empty-state')).toBeNull();
+    expect(query('right-inspector-selection-summary')?.textContent).toContain(
+      project.shots[0]!.layers.find(({ id }) => id === IDS.layerAsset)!.name,
+    );
+    expect(query('right-inspector-transform-section')?.hasAttribute('open')).toBe(true);
+    expect(query('right-inspector-appearance-section')?.hasAttribute('open')).toBe(false);
+    expect(query('right-inspector-layer-section')?.hasAttribute('open')).toBe(false);
 
-    expect(inspector).toContain(
-      "compact === true && !dialogueMode && selection.state === 'empty'",
-    );
-    expect(inspector).toContain(
-      "const inspectorSelection = embedded && selection.state === 'empty' ? (",
-    );
-    expect(inspector).toContain(
-      ') : portraitEmptyState ? (\n    <RightInspectorEmptyState />',
-    );
-    expect(inspector).toContain(
-      '{!portraitEmptyState && compactSections ? (',
-    );
-    expect(inspector).toContain(
-      ") : !portraitEmptyState ? (",
-    );
-    expect(inspector).toContain('<LayerTransformPanel');
-    expect(inspector).toContain('<LayerBackgroundControl');
-    expect(inspector).toContain('<LayerOrderControls');
-  });
-
-  it('keeps the close action accessible and replaces the Unicode glyph with Lucide X', () => {
-    const inspector = source('src/renderer/shell/RightInspector.tsx');
-
-    expect(inspector).toContain('import {');
-    expect(inspector).toContain('X,');
-    expect(inspector).toContain('aria-label="关闭属性"');
-    expect(inspector).toContain('icon={X}');
-    expect(inspector).not.toContain('>×</button>');
-  });
+    await act(async () => selectionStore.clear());
+    expect(query('right-inspector-empty-state')?.textContent?.trim()).toBe('在画布或图层列表中选择对象。');
+    const close = query('inspector-inline-close') as HTMLButtonElement | null;
+    expect(close?.getAttribute('aria-label')).toBe('关闭属性');
+    await act(async () => close?.click());
+    expect(onClose).toHaveBeenCalledOnce();
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    expect(editorProjectStore.history.getSnapshot()).toEqual(history);
+  } finally {
+    await act(async () => root.unmount());
+    editorProjectStore.clear();
+    container.remove();
+    vi.unstubAllGlobals();
+  }
 });

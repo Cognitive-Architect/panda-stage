@@ -144,11 +144,7 @@ describe('Issue #364 Cloud Touch landscape Character workspace', () => {
     expect(manager).toContain('characterStore.setDefaultTransform');
     expect(manager).toContain('characterStore.setMouthOpenAsset');
     expect(manager).toContain('characterStore.deleteCharacter');
-    expect(dock).toContain('hideLandscapeCharacterPrimaryAction');
-    expect(dock).toContain("? 'character-detail-landscape'");
-    expect(dock).toContain(
-      "landscapePresentation ? 'landscape' : 'default'",
-    );
+    expect(dock).toContain('setCharacterView');
   });
 
 });

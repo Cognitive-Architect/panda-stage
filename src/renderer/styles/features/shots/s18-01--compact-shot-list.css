@@ -1,5 +1,5 @@
 /* S01 / #1554: the actual desktop resource panel owns the chrome and scroll. */
-.resource-shots-host .shot-manager[data-shot-presentation='docked'] {
+.resource-activity-panel .resource-shots-host .shot-manager {
   display: block;
   max-width: none;
   min-width: 0;
@@ -10,17 +10,17 @@
   background: var(--ui-color-surface-panel);
 }
 
-.shot-manager[data-shot-presentation='docked'] .shot-manager-heading,
-.shot-manager[data-shot-presentation='docked'] .shot-list-heading {
+.resource-shots-host .shot-manager .shot-manager-heading,
+.resource-shots-host .shot-manager .shot-list-heading {
   display: none;
 }
 
-.shot-manager[data-shot-presentation='docked'] .shot-workspace {
+.resource-shots-host .shot-manager .shot-workspace {
   display: block;
   min-height: 0;
 }
 
-.shot-manager[data-shot-presentation='docked'] .shot-list {
+.resource-shots-host .shot-manager .shot-list {
   padding: 0;
   border: 0;
   border-radius: 0;
@@ -28,7 +28,7 @@
   gap: 0;
 }
 
-.shot-manager[data-shot-presentation='docked'] .shot-list ol {
+.resource-shots-host .shot-manager .shot-list ol {
   max-height: none;
   padding: 2px 0;
   overflow: visible;
@@ -156,7 +156,7 @@
   font-weight: 500;
 }
 .shot-list-item-duration { text-align: right; }
-.shot-manager[data-shot-presentation='docked'] .shot-list-item-duration-button {
+.resource-shots-host .shot-manager .shot-list-item-duration-button {
   display: inline-flex;
   align-items: center;
   justify-content: flex-end;
@@ -169,12 +169,12 @@
   background: transparent;
   cursor: pointer;
 }
-.shot-manager[data-shot-presentation='docked'] .shot-list-item-duration-button:hover:not(:disabled) {
+.resource-shots-host .shot-manager .shot-list-item-duration-button:hover:not(:disabled) {
   color: var(--ui-color-text-primary);
   border-color: var(--ui-color-border);
   background: var(--ui-color-surface-work);
 }
-.shot-manager[data-shot-presentation='docked'] .shot-list-item-duration-button:focus-visible {
+.resource-shots-host .shot-manager .shot-list-item-duration-button:focus-visible {
   outline: 2px solid var(--ui-color-focus-ring);
   outline-offset: -1px;
 }
@@ -198,7 +198,7 @@
   align-items: center;
   min-width: 0;
 }
-.shot-manager[data-shot-presentation='docked'] :is(
+.resource-shots-host .shot-manager :is(
   .shot-inline-create-name,
   .shot-inline-create-duration,
   .shot-inline-input
@@ -221,7 +221,7 @@
   font-variant-numeric: tabular-nums;
   text-align: right;
 }
-.shot-manager[data-shot-presentation='docked'] :is(.shot-inline-create-name, .shot-inline-create-duration, .shot-inline-input)[aria-invalid='true'] {
+.resource-shots-host .shot-manager :is(.shot-inline-create-name, .shot-inline-create-duration, .shot-inline-input)[aria-invalid='true'] {
   border-color: var(--ui-color-error-border);
 }
 .shot-inline-create-duration-wrap,
@@ -247,7 +247,7 @@
   gap: 3px;
   min-width: 0;
 }
-.shot-manager[data-shot-presentation='docked'] .shot-inline-preset {
+.resource-shots-host .shot-manager .shot-inline-preset {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -264,11 +264,11 @@
   font-variant-numeric: tabular-nums;
   line-height: 1;
 }
-.shot-manager[data-shot-presentation='docked'] .shot-inline-preset:hover:not(:disabled) {
+.resource-shots-host .shot-manager .shot-inline-preset:hover:not(:disabled) {
   color: var(--ui-color-text-primary);
   background: var(--ui-color-action-hover);
 }
-.shot-manager[data-shot-presentation='docked'] .shot-inline-preset-selected {
+.resource-shots-host .shot-manager .shot-inline-preset-selected {
   border-color: var(--ui-color-selected-border);
   background: var(--ui-color-selected-surface);
   color: var(--ui-color-text-primary);
@@ -304,7 +304,7 @@
   width: auto;
   min-width: 64px;
 }
-.shot-manager[data-shot-presentation='docked'] .shot-inline-icon-button {
+.resource-shots-host .shot-manager .shot-inline-icon-button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -319,15 +319,15 @@
   color: var(--ui-color-text-secondary);
   flex-shrink: 0;
 }
-.shot-manager[data-shot-presentation='docked'] .shot-inline-icon-button:hover:not(:disabled) {
+.resource-shots-host .shot-manager .shot-inline-icon-button:hover:not(:disabled) {
   color: var(--ui-color-text-primary);
   background: var(--ui-color-action-hover);
 }
-.shot-manager[data-shot-presentation='docked'] .shot-inline-confirm {
+.resource-shots-host .shot-manager .shot-inline-confirm {
   border-color: var(--ui-color-selected-border);
   color: var(--ui-color-action-primary);
 }
-.shot-manager[data-shot-presentation='docked'] .shot-inline-confirm:hover:not(:disabled) {
+.resource-shots-host .shot-manager .shot-inline-confirm:hover:not(:disabled) {
   background: var(--ui-color-selected-surface);
   color: var(--ui-color-accent-hover);
 }
@@ -356,9 +356,6 @@
   min-width: 28px;
   min-height: 28px;
   color: var(--ui-color-text-secondary);
-}
-.shot-list-item-actions-slot:not([data-shot-object-menu]):has(.shot-list-item-actions) > .shot-drag-handle {
-  display: none;
 }
 .shot-list-item-actions,
 .shot-quick-actions { min-width: 0; }
@@ -390,7 +387,7 @@
   visibility: hidden;
 }
 
-.shot-manager[data-shot-presentation='docked'] .shot-quick-trigger {
+.resource-shots-host .shot-manager .shot-quick-trigger {
   display: inline-flex;
   width: 28px;
   min-width: 28px;
@@ -403,7 +400,7 @@
   color: var(--ui-color-text-secondary);
   background: transparent;
 }
-.shot-manager[data-shot-presentation='docked'] .shot-quick-trigger:is(:hover, [data-state='open']) {
+.resource-shots-host .shot-manager .shot-quick-trigger:is(:hover, [data-state='open']) {
   color: var(--ui-color-text-primary);
   background: var(--ui-color-action-hover);
 }
@@ -438,7 +435,7 @@
 }
 
 /* S05 / #1562 F004: single-line centered low-emphasis empty state for docked shots. */
-.shot-manager[data-shot-presentation='docked'] .shot-list-empty {
+.resource-shots-host .shot-manager .shot-list-empty {
   display: flex;
   min-height: 72px;
   margin: 0;
@@ -453,7 +450,7 @@
   justify-content: center;
   overflow-wrap: anywhere;
 }
-.shot-manager[data-shot-presentation='docked'] .shot-manager-status {
+.resource-shots-host .shot-manager .shot-manager-status {
   display: block;
   margin: 4px;
   color: var(--ui-color-text-secondary);
@@ -461,152 +458,3 @@
 
 /* Preserve the retained landscape action strip while the desktop uses its
    single docked trigger. Do not squeeze three legacy controls into 28px. */
-.editor-layout[data-shell-mode='landscape']
-  .resource-activity-dock-landscape
-  .shot-list-item
-  > .shot-list-item-main {
-  min-height: 64px;
-  padding: 6px 8px;
-  border: 0;
-  border-radius: 9px;
-  background: transparent;
-  grid-template-columns: 22px 52px minmax(0, 1fr) auto;
-  gap: 7px;
-}
-
-.editor-layout[data-shell-mode='landscape']
-  .resource-activity-dock-landscape
-  .shot-list-item-selected
-  > .shot-list-item-main {
-  color: var(--ui-color-text-primary);
-  background: transparent;
-}
-
-.editor-layout[data-shell-mode='landscape']
-  .resource-activity-dock-landscape
-  .shot-list-item-main
-  > .shot-thumbnail,
-.editor-layout[data-shell-mode='landscape']
-  .resource-activity-dock-landscape
-  .shot-list-item-main
-  > .shot-thumbnail-placeholder {
-  width: 52px;
-  min-height: 0;
-  height: auto;
-  aspect-ratio: 16 / 9;
-  padding: 0;
-}
-
-.editor-layout[data-shell-mode='landscape']
-  .resource-activity-dock-landscape
-  .shot-list-item-actions-slot {
-  width: 116px;
-  min-width: 116px;
-  align-items: center;
-  gap: 2px;
-}
-
-.editor-layout[data-shell-mode='landscape']
-  .resource-activity-dock-landscape
-  .shot-list-item
-  > .shot-list-item-actions-slot
-  > .shot-list-item-actions {
-  display: flex;
-  min-width: 0;
-  flex: 1 1 auto;
-  justify-content: flex-end;
-  padding: 0;
-  border: 0;
-}
-
-.editor-layout[data-shell-mode='landscape']
-  .resource-activity-dock-landscape
-  .shot-quick-actions,
-.editor-layout[data-shell-mode='landscape']
-  .resource-activity-dock-landscape
-  .shot-quick-actions-bar,
-.editor-layout[data-shell-mode='landscape']
-  .resource-activity-dock-landscape
-  .shot-quick-actions-buttons {
-  min-width: 0;
-}
-
-.editor-layout[data-shell-mode='landscape']
-  .resource-activity-dock-landscape
-  .shot-quick-actions-buttons {
-  display: flex;
-  justify-content: flex-end;
-  gap: 2px;
-}
-
-.editor-layout[data-shell-mode='landscape']
-  .resource-activity-dock-landscape
-  .shot-quick-action,
-.editor-layout[data-shell-mode='landscape']
-  .resource-activity-dock-landscape
-  .shot-quick-more > summary {
-  position: relative;
-  display: inline-flex;
-  width: 28px;
-  min-width: 28px;
-  min-height: 32px;
-  align-items: center;
-  justify-content: center;
-  padding: 4px;
-  border-radius: 6px;
-}
-
-.editor-layout[data-shell-mode='landscape']
-  .resource-activity-dock-landscape
-  .shot-quick-actions-buttons
-  > .shot-quick-action
-  > span,
-.editor-layout[data-shell-mode='landscape']
-  .resource-activity-dock-landscape
-  .shot-quick-more
-  > summary
-  > span {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  padding: 0;
-  margin: -1px;
-  overflow: hidden;
-  clip: rect(0 0 0 0);
-  white-space: nowrap;
-  border: 0;
-}
-
-.editor-layout[data-shell-mode='landscape']
-  .resource-activity-dock-landscape
-  .shot-quick-edit-form {
-  position: absolute;
-  z-index: 10;
-  top: calc(100% + 5px);
-  right: 0;
-  width: min(230px, calc(100vw - 24px));
-  padding: 8px;
-  border: 1px solid var(--ui-color-border);
-  border-radius: 9px;
-  background: var(--ui-color-surface-overlay);
-  box-shadow: 0 14px 30px rgb(0 0 0 / 38%);
-}
-
-@media (max-width: 320px) {
-  .editor-layout[data-shell-mode='landscape']
-    .resource-activity-dock-landscape
-    .shot-list-item-actions-slot {
-    width: 96px;
-    min-width: 96px;
-  }
-
-  .editor-layout[data-shell-mode='landscape']
-    .resource-activity-dock-landscape
-    .shot-quick-action,
-  .editor-layout[data-shell-mode='landscape']
-    .resource-activity-dock-landscape
-    .shot-quick-more > summary {
-    width: 24px;
-    min-width: 24px;
-  }
-}

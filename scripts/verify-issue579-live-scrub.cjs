@@ -6,9 +6,6 @@ const {
   writeFileSync,
 } = require('node:fs');
 const path = require('node:path');
-const { createMainWindow } = require(
-  '../dist-electron/main/windows/main-window.js',
-);
 const { IPC_CHANNELS } = require(
   '../dist-electron/shared/ipc/channels.js',
 );
@@ -23,7 +20,7 @@ const { detectSchemaVersion, migrateProject } = require(
 // Timeline pointer handlers and the real Canvas/Inspector DOM contracts. It
 // uses an in-memory IPC fixture so no project data is written to the repo.
 const repositoryRoot = path.join(__dirname, '..');
-const acceptanceRoot = 'D:\\PandaStage-Acceptance\\issue579-live-scrub';
+const acceptanceRoot = process.env.PANDA_R06_ACCEPTANCE_ROOT ?? 'D:\\PandaStage-Acceptance\\issue579-live-scrub';
 const evidenceRoot = path.join(acceptanceRoot, 'evidence');
 const userDataRoot = path.join(acceptanceRoot, 'electron-user-data');
 const projectRoot = path.join(
@@ -47,6 +44,7 @@ const IDS = Object.freeze({
 const channels = [];
 let savedProject = null;
 let saveRequestCount = 0;
+let savedRevision = null;
 
 app.on('window-all-closed', () => {});
 
@@ -191,6 +189,7 @@ function createFixture() {
 }
 
 function register(channel, handler) {
+  ipcMain.removeHandler(channel);
   ipcMain.handle(channel, handler);
   channels.push(channel);
 }
@@ -198,7 +197,8 @@ function register(channel, handler) {
 function registerAcceptanceHandlers(project) {
   register(IPC_CHANNELS.PROJECT_CHOOSE_DIRECTORY, () => ({
     ok: true,
-    status: 'cancelled',
+    status: 'selected',
+    projectRoot,
   }));
   register(IPC_CHANNELS.PROJECT_OPEN, (_event, request) =>
     request.projectRoot === projectRoot
@@ -215,6 +215,7 @@ function registerAcceptanceHandlers(project) {
   register(IPC_CHANNELS.PROJECT_SAVE, (_event, request) => {
     saveRequestCount += 1;
     savedProject = request.project;
+    savedRevision = request.revision;
     return {
       ok: true,
       value: documentFor(request.projectRoot, request.project),
@@ -371,7 +372,7 @@ async function setInputValue(window, selector, value, { physical = true } = {}) 
 
 function timelinePointScript(fraction) {
   return `(() => {
-    const track = document.querySelector('[data-testid="timeline-ruler-track"]');
+    const track = document.querySelector('[data-testid="timeline-ruler"]');
     const dock = document.querySelector('[data-testid="timeline-dock"]');
     if (!(track instanceof HTMLElement) || !(dock instanceof HTMLElement)) {
       throw new Error('Timeline ruler is not mounted.');
@@ -380,36 +381,10 @@ function timelinePointScript(fraction) {
     const laneWidth = Number(dock.dataset.laneLabelWidth ?? 0);
     const durationWidth = Math.max(1, rect.width - laneWidth);
     return {
-      x: Math.round(rect.left + durationWidth * ${fraction}),
+      x: Math.round(rect.left + laneWidth + durationWidth * ${fraction} + 0.5),
       y: Math.round(rect.top + rect.height / 2),
     };
   })()`;
-}
-
-async function seekFraction(window, fraction) {
-  const point = await window.webContents.executeJavaScript(
-    timelinePointScript(fraction),
-  );
-  window.webContents.sendInputEvent({
-    type: 'mouseMove',
-    x: point.x,
-    y: point.y,
-  });
-  window.webContents.sendInputEvent({
-    type: 'mouseDown',
-    x: point.x,
-    y: point.y,
-    button: 'left',
-    clickCount: 1,
-  });
-  window.webContents.sendInputEvent({
-    type: 'mouseUp',
-    x: point.x,
-    y: point.y,
-    button: 'left',
-    clickCount: 1,
-  });
-  await delay(220);
 }
 
 async function dragTimeline(window, fromFraction, toFraction) {
@@ -451,13 +426,7 @@ async function dragTimeline(window, fromFraction, toFraction) {
 // reproduces the 0ms draft -> non-zero seek -> blur race deterministically.
 async function seekWithoutStealingFocus(window, fraction) {
   await window.webContents.executeJavaScript(`(() => {
-    if (!Element.prototype.__issue579CapturePatched) {
-      Element.prototype.setPointerCapture = function () {};
-      Element.prototype.releasePointerCapture = function () {};
-      Element.prototype.hasPointerCapture = function () { return false; };
-      Element.prototype.__issue579CapturePatched = true;
-    }
-    const track = document.querySelector('[data-testid="timeline-ruler-track"]');
+    const track = document.querySelector('[data-testid="timeline-ruler"]');
     const dock = document.querySelector('[data-testid="timeline-dock"]');
     if (!(track instanceof HTMLElement) || !(dock instanceof HTMLElement)) {
       throw new Error('Timeline ruler is not mounted for the blur race.');
@@ -465,23 +434,26 @@ async function seekWithoutStealingFocus(window, fraction) {
     const rect = track.getBoundingClientRect();
     const laneWidth = Number(dock.dataset.laneLabelWidth ?? 0);
     const durationWidth = Math.max(1, rect.width - laneWidth);
-    const x = rect.left + durationWidth * ${fraction};
+    const x = rect.left + laneWidth + durationWidth * ${fraction} + 0.5;
     const y = rect.top + rect.height / 2;
     const init = {
       bubbles: true,
       cancelable: true,
       clientX: x,
       clientY: y,
+      isPrimary: true,
       pointerId: 579,
       pointerType: 'mouse',
       button: 0,
       buttons: 1,
     };
-    track.dispatchEvent(new PointerEvent('pointerdown', init));
-    track.dispatchEvent(new PointerEvent('pointerup', {
-      ...init,
-      buttons: 0,
-    }));
+    Object.defineProperty(track, 'setPointerCapture', { value: () => {}, configurable: true });
+    try {
+      track.dispatchEvent(new PointerEvent('pointerdown', init));
+      track.dispatchEvent(new PointerEvent('pointerup', { ...init, buttons: 0 }));
+    } finally {
+      delete track.setPointerCapture;
+    }
   })()`);
   await waitForDom(
     window,
@@ -546,7 +518,7 @@ async function readState(window) {
     const stage = document.querySelector('[data-testid="project-canvas-stage"]');
     const panel = document.querySelector('[data-testid="layer-transform-panel"]');
     const history = document.querySelector('[data-testid="history-controls"]');
-    const drawer = document.querySelector('[data-testid="quick-action-drawer"]');
+    const save = document.querySelector('[data-testid="workbench-command-bar"] [data-testid="quick-action-save"]');
     const parse = (value) => {
       try { return JSON.parse(value ?? 'null'); } catch { return null; }
     };
@@ -579,11 +551,10 @@ async function readState(window) {
       baseLayers,
       evaluatedLayers,
       revision: Number(stage?.dataset.projectRevision ?? NaN),
-      saveState: drawer?.dataset.saveState ?? null,
+      saveState: save?.dataset.saveState ?? null,
       history: history ? {
         undoCount: Number(history.dataset.undoCount ?? NaN),
         redoCount: Number(history.dataset.redoCount ?? NaN),
-        depth: Number(history.dataset.historyDepth ?? NaN),
       } : null,
       controls,
       opacityDisabled: opacity instanceof HTMLInputElement ? opacity.disabled : null,
@@ -598,37 +569,15 @@ async function capture(window, name) {
 }
 
 function configureElectronPaths() {
-  for (const [name, directory] of [
-    ['userData', userDataRoot],
-    ['sessionData', path.join(userDataRoot, 'session-data')],
-    ['temp', path.join(acceptanceRoot, 'temp')],
-    ['logs', path.join(acceptanceRoot, 'logs')],
-    ['crashDumps', path.join(acceptanceRoot, 'crash-dumps')],
-  ]) {
-    mkdirSync(directory, { recursive: true });
-    try {
-      app.setPath(name, directory);
-    } catch {
-      // Some Electron path keys can only be changed after readiness.
-    }
-  }
+  mkdirSync(userDataRoot, { recursive: true });
+  process.env.VITE_DEV_SERVER_URL = '';
+  app.setPath('userData', userDataRoot);
 }
 
 async function openProject(window, targetAssetId) {
-  await waitForDom(
-    window,
-    `document.querySelector('[data-testid="project-center-screen"] .recovery-open-row input')`,
-    'Project Center did not render.',
-  );
-  await setInputValue(
-    window,
-    '[data-testid="project-center-screen"] .recovery-open-row input',
-    projectRoot,
-    { physical: false },
-  );
-  await window.webContents.executeJavaScript(
-    `document.querySelector('[data-testid="project-center-screen"] .recovery-open-row button').click()`,
-  );
+  const open = '[data-testid="project-center-screen"] [data-testid="open-project"]:enabled';
+  await waitForDom(window, `document.querySelector(${JSON.stringify(open)})`, 'Project Center did not render.');
+  await clickPhysically(window, open);
   await waitForDom(
     window,
     `document.querySelector('.editor-shell')?.dataset.editorPage === 'editor' && document.querySelector('[data-testid="project-canvas-stage"]')`,
@@ -657,6 +606,20 @@ async function openProject(window, targetAssetId) {
   );
 }
 
+async function startFixtureEditor(registerHandlers) {
+  return new Promise((resolve, reject) => {
+    app.once('browser-window-created', (_event, window) => {
+      try {
+        registerHandlers();
+        window.webContents.once('did-finish-load', () => resolve(window));
+      } catch (error) {
+        reject(error);
+      }
+    });
+    require('../dist-electron/main/index.js');
+  });
+}
+
 async function run() {
   mkdirSync(evidenceRoot, { recursive: true });
   const project = createFixture();
@@ -671,10 +634,8 @@ async function run() {
     ?.expressions.find((expression) => expression.id === IDS.angryExpression)?.assetId;
   assert(zeroExpressionAssetId && zeroExpressionAssetId !== baseCharacterAssetId,
     'Fixture must have distinct base and authored zero-time Expression assets.');
-  registerAcceptanceHandlers(project);
-  await app.whenReady();
   configureElectronPaths();
-  const window = await createMainWindow({ show: true });
+  const window = await startFixtureEditor(() => registerAcceptanceHandlers(project));
   window.setSize(1440, 1000);
   window.show();
   window.focus();
@@ -690,14 +651,15 @@ async function run() {
       'Issue #579 Timeline ruler did not render.',
     );
     await selectCanvasLayer(window, 430, 690, IDS.character);
-    await clickPhysically(window, '[data-testid="right-activity-rail-properties"]');
     await waitForDom(
       window,
-      `document.querySelector('[data-testid="right-workspace"]')?.dataset.activeActivity === 'properties' && document.querySelector('[data-testid="layer-transform-panel"]')`,
+      `document.querySelector('.workbench-panel-slot:not([hidden]) [data-workbench-panel="props"] [data-testid="layer-transform-panel"]')?.checkVisibility({ visibilityProperty: true })`,
       'Properties workspace did not open for the selected layer.',
     );
 
     const atZero = await readState(window);
+    assert(atZero.saveState === 'saved' && Number.isInteger(atZero.history?.undoCount) &&
+      Number.isInteger(atZero.history?.redoCount), 'Workbench save/History controls must report real initial state.');
     assert(atZero.currentTimeMs === 0, `Expected initial 0ms, got ${JSON.stringify(atZero)}`);
     assert(atZero.directEditingEnabled, '0ms Canvas direct editing is not enabled.');
     assert(!atZero.temporalInspection, '0ms Canvas is incorrectly marked temporal.');
@@ -736,7 +698,7 @@ async function run() {
     assert(atTemporal.opacityDisabled === true, 'Non-zero opacity control is writable.');
     await capture(window, 'temporal-read-only-nonzero.png');
 
-    await seekFraction(window, 0);
+    await clickPhysically(window, '[data-testid="timeline-return-to-start"]');
     await waitForDom(
       window,
       `Number(document.querySelector('[data-testid="project-canvas-stage"]')?.dataset.currentTimeMs) === 0 && document.querySelector('[data-testid="project-canvas-stage"]')?.dataset.directCanvasEditing === 'true'`,
@@ -757,7 +719,7 @@ async function run() {
     assert(JSON.stringify(raceAfter.history) === JSON.stringify(raceBefore.history), `Blur race changed History: ${JSON.stringify({ raceBefore, raceAfter })}`);
     assert(saveRequestCount === 0, `Blur race triggered a save request: ${saveRequestCount}`);
 
-    await seekFraction(window, 0);
+    await clickPhysically(window, '[data-testid="timeline-return-to-start"]');
     await waitForDom(
       window,
       `Number(document.querySelector('[data-testid="project-canvas-stage"]')?.dataset.currentTimeMs) === 0 && document.querySelector('[data-testid="layer-transform-panel"]')?.dataset.temporalInspection === 'false'`,
@@ -775,7 +737,9 @@ async function run() {
     const revisionBeforeCommit = returned.revision;
     const historyBeforeCommit = returned.history;
     await setInputValue(window, '[data-testid="layer-transform-x"]', 431);
-    await clickPhysically(window, '[data-testid="layer-transform-panel"] button[type="submit"]');
+    for (const type of ['keyDown', 'keyUp']) {
+      window.webContents.sendInputEvent({ type, keyCode: 'Enter' });
+    }
     await waitForDom(
       window,
       `Number(document.querySelector('[data-testid="project-canvas-stage"]')?.dataset.projectRevision) === ${revisionBeforeCommit + 1}`,
@@ -788,6 +752,16 @@ async function run() {
     assert(committed.saveState === 'dirty', `0ms edit did not mark the project dirty: ${JSON.stringify(committed)}`);
     assert(committed.history?.undoCount === (historyBeforeCommit?.undoCount ?? 0) + 1, `0ms edit did not create one History entry: ${JSON.stringify({ historyBeforeCommit, committed })}`);
 
+    await clickPhysically(window, '[data-testid="workbench-command-bar"] [data-testid="quick-action-save"]');
+    await waitForDom(window,
+      `document.querySelector('[data-testid="quick-action-save"]')?.dataset.saveState === 'saved'`,
+      'Formal save did not return the workbench to saved.');
+    assert(saveRequestCount === 1 && savedRevision === committed.revision &&
+      savedProject.shots.flatMap(shot => shot.layers).find(layer => layer.id === IDS.character)?.x === 431,
+    'Formal save must send the edited Project once through the existing fixture IPC.');
+    const afterSave = await readState(window);
+    assert(afterSave.revision === committed.revision && JSON.stringify(afterSave.history) === JSON.stringify(committed.history),
+      'Saving changed revision or History.');
     return {
       issue: 579,
       passed: true,
@@ -799,6 +773,7 @@ async function run() {
         atTemporal,
         returned,
         committed,
+        afterSave,
       },
       blurRace: {
         before: raceBefore,

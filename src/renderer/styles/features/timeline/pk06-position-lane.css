@@ -159,58 +159,6 @@
 
 /* Keep the external 162–324px landscape budget. At its minimum the Position
    rail stays fixed while Subtitle and Audio move inside the media region. */
-.editor-shell[data-editor-device-mode='cloud-touch'][data-editor-shell-layout='landscape']
-  .timeline-dock[data-has-position-lane='true'] .timeline-track-stack {
-  container: pk06-track / size;
-}
-
-.editor-shell[data-editor-device-mode='cloud-touch'][data-editor-shell-layout='landscape']
-  .timeline-dock[data-has-position-lane='true'] .timeline-ruler-scroll {
-  scrollbar-width: thin;
-}
-
-.editor-shell[data-editor-device-mode='cloud-touch'][data-editor-shell-layout='landscape']
-  .timeline-dock[data-has-position-lane='true'] .position-key-marker {
-  width: 44px;
-  height: 44px;
-}
-
-.editor-shell[data-editor-device-mode='cloud-touch'][data-editor-shell-layout='landscape']
-  .timeline-dock[data-has-position-lane='true'] .timeline-media-lanes {
-  display: flex;
-  flex: 2 1 0;
-  min-height: 0;
-  flex-direction: column;
-}
-
-.editor-shell[data-editor-device-mode='cloud-touch'][data-editor-shell-layout='landscape']
-  .timeline-dock[data-has-position-lane='true'] .timeline-position-lane {
-  flex: 1 1 0;
-}
-
-.editor-shell[data-editor-device-mode='cloud-touch'][data-editor-shell-layout='landscape']
-  .timeline-dock[data-has-position-lane='true'] .timeline-media-lanes > .timeline-lane {
-  flex: 1 1 0;
-}
-
-@container pk06-track (max-height: 132px) {
-
-  .timeline-dock[data-has-position-lane='true'] .timeline-media-lanes {
-    overflow-y: auto;
-    overflow-x: hidden;
-    overscroll-behavior: contain;
-    scrollbar-width: none;
-    touch-action: auto;
-  }
-}
-
-.editor-shell[data-editor-device-mode='cloud-touch']
-  .editor-layout[data-active-workspace='timeline']
-  .timeline-dock[data-presentation='portrait'][data-has-position-lane='true']
-  .timeline-ruler-scroll {
-  flex-basis: 280px;
-  height: 280px;
-}
 
 .position-lane-readonly {
   display: flex;
@@ -220,14 +168,4 @@
   color: var(--ui-color-text-secondary);
   font-size: 11px;
   white-space: nowrap;
-}
-
-.timeline-dock[data-presentation='portrait'] .timeline-position-lane .timeline-lane-label {
-  padding-inline: 3px;
-  font-size: 11px;
-}
-
-.timeline-dock[data-presentation='portrait'] .position-key-marker {
-  width: 44px;
-  height: 44px;
 }

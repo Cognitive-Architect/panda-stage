@@ -118,7 +118,13 @@ async function run() {
     const matrix = stage ? getComputedStyle(stage).transform : '';
     const matched = /matrix\(([^)]+)\)/.exec(matrix ?? '');
     const parts = matched ? matched[1].split(',').map(Number) : [];
-    const drawer = document.querySelector('[data-testid="resource-activity-drawer"]')?.getBoundingClientRect();
+    const resources = document.querySelector(
+      '.workbench-panel-slot:not([hidden]) [data-workbench-panel="assets"]',
+    );
+    const host = resources?.querySelector('[data-testid="resource-activity-dock"]');
+    const resourcesVisible = [resources, host].every(node =>
+      node?.checkVisibility({ visibilityProperty: true, opacityProperty: true })
+      && node.getBoundingClientRect().width > 0 && node.getBoundingClientRect().height > 0);
     const box = preview?.getBoundingClientRect();
     return {
       workbench: document.querySelector('[data-testid="character-assembly-workbench"]')?.getBoundingClientRect().toJSON() ?? null,
@@ -131,8 +137,8 @@ async function run() {
       bodyAssetId: document.querySelector('.character-assembly-part-body')?.getAttribute('data-asset-id') ?? null,
       faceAssetId: document.querySelector('.character-assembly-part-face')?.getAttribute('data-asset-id') ?? null,
       bottomWorkspace: Boolean(document.querySelector('[data-testid="bottom-workspace"]')),
-      drawerOpen: document.querySelector('[data-testid="resource-activity-dock"]')?.dataset.resourceDrawerOpen ?? null,
-      drawer: drawer ? { x: drawer.x, y: drawer.y, width: drawer.width, height: drawer.height } : null,
+      resources: resourcesVisible ? resources.getBoundingClientRect().toJSON() : null,
+      resourceHost: resourcesVisible ? host.getBoundingClientRect().toJSON() : null,
       revision: document.querySelector('[data-testid="editor-layout"]')?.dataset.projectRevision ?? null,
       saveState: document.querySelector('[data-testid="quick-action-save"]')?.dataset.saveState ?? null,
     };
@@ -151,14 +157,11 @@ async function run() {
   const frameScale = Math.min(observed.previewClient.width / 1920, observed.previewClient.height / 1080);
   assert(Number.isFinite(observed.scale) && Math.abs(observed.scale - frameScale) < 1e-3,
     `frame fit follows the real preview viewport (${observed.scale} vs ${frameScale})`);
-  if (observed.drawerOpen === 'true' && observed.drawer) {
-    const stageBox = observed.stagePanel;
-    const overlap = Math.min(observed.drawer.x + observed.drawer.width, stageBox.x + stageBox.width) >
-        Math.max(observed.drawer.x, stageBox.x) &&
-      Math.min(observed.drawer.y + observed.drawer.height, stageBox.y + stageBox.height) >
-        Math.max(observed.drawer.y, stageBox.y);
-    assert.equal(overlap, false, 'the docked resource drawer does not cover the assembly stage');
-  }
+  assert(observed.resources && observed.resourceHost, 'the Dockview resource panel and its host must be visible in this assembly scene');
+  const overlaps = (a, b) => Math.min(a.right, b.right) > Math.max(a.left, b.left)
+    && Math.min(a.bottom, b.bottom) > Math.max(a.top, b.top);
+  assert(!overlaps(observed.resources, observed.stagePanel) && !overlaps(observed.resourceHost, observed.stagePanel),
+    'the visible Dockview resource panel and host do not cover the assembly stage');
   assert.equal(observed.partCount, 2, 'body and face parts render from the real demo images');
   assert.equal(observed.bodyAssetId, '10000000-0000-4000-8000-000000000003');
   assert.equal(observed.faceAssetId, '10000000-0000-4000-8000-000000000004');

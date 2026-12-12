@@ -8,7 +8,7 @@ function source(path: string): string {
 }
 
 describe('Issue #358 portrait Properties dialogue inspector', () => {
-  it('routes portrait subtitle Properties through the existing single inspector owner', () => {
+  it('routes docked subtitle Properties through the existing single inspector owner', () => {
     const shell = source('src/renderer/shell/EditorShell.tsx');
     const inspector = source('src/renderer/shell/RightInspector.tsx');
     const dialogue = source(
@@ -19,7 +19,7 @@ describe('Issue #358 portrait Properties dialogue inspector', () => {
     expect(inspector).toContain('dialogueSelectionStore');
     expect(inspector).toContain('dialogueMode');
     expect(inspector).toContain("'properties'");
-    expect(inspector).toContain("'inspector'");
+    expect(inspector).toContain('presentation="landscape"');
     expect(inspector).toContain('<DialogueInspector');
     expect(dialogue).toContain("| 'properties'");
     expect(dialogue).toContain('data-testid="dialogue-properties-header"');

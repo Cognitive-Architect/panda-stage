@@ -12,7 +12,6 @@ import {
   SHOT_THUMBNAIL_MAX_CONCURRENT_RENDERS,
   shotThumbnailFingerprint,
 } from '../../src/renderer/features/shots/shotThumbnail';
-import { ShotEditor } from '../../src/renderer/features/shots/ShotEditor';
 import { ShotListItem } from '../../src/renderer/features/shots/ShotListItem';
 import { ShotManager } from '../../src/renderer/features/shots/ShotManager';
 import { readOrderedStylesheetSource } from '../helpers/read-stylesheet-source';
@@ -110,29 +109,17 @@ describe('Issue #506 shared Shot composite thumbnails', () => {
     expect(result.status).toBe('missing');
   });
 
-  it('mounts A12 and A13 through the same lazy ShotThumbnail component', () => {
+  it('mounts one lazy thumbnail per formal Shot row', () => {
     const project = migrateProject(exampleProject);
     const shot = project.shots[0]!;
     const listItem = renderToStaticMarkup(
       createElement(ShotListItem, {
         index: 0,
-        onDropShot: noop,
+        objectCommands: [],
         onSelect: noop,
         project,
         projectRoot: 'D:\\issue-506-project',
         selected: true,
-        shot,
-      }),
-    );
-    const editor = renderToStaticMarkup(
-      createElement(ShotEditor, {
-        index: 0,
-        onDuplicate: noop,
-        onRemove: noop,
-        onRename: noop,
-        onSetDuration: noop,
-        project,
-        projectRoot: 'D:\\issue-506-project',
         shot,
       }),
     );
@@ -155,17 +142,12 @@ describe('Issue #506 shared Shot composite thumbnails', () => {
     const listSource = source(
       'src/renderer/features/shots/ShotListItem.tsx',
     );
-    const editorSource = source(
-      'src/renderer/features/shots/ShotEditor.tsx',
-    );
     const styles = source('src/renderer/styles.css');
 
     expect(listItem).toContain('data-testid="shot-thumbnail"');
-    expect(editor).toContain('data-testid="shot-thumbnail"');
-    expect(manager.match(/data-testid="shot-thumbnail"/gu)).toHaveLength(2);
+    expect(manager.match(/data-testid="shot-thumbnail"/gu)).toHaveLength(project.shots.length);
     expect(manager).toContain('data-thumbnail-status="loading"');
     expect(listSource).toContain("from './ShotThumbnailView'");
-    expect(editorSource).toContain("from './ShotThumbnailView'");
     expect(view).toContain('requestShotThumbnail');
     expect(thumbnail).toContain('buildEditorStageRenderModel');
     expect(thumbnail).toContain('window.pandaStage.assets.readThumbnail');
@@ -177,6 +159,5 @@ describe('Issue #506 shared Shot composite thumbnails', () => {
     expect(thumbnail).not.toContain('SubtitleRenderer');
     expect(thumbnail).not.toContain('ipcRenderer');
     expect(styles).toContain('.shot-thumbnail img');
-    expect(styles).toContain('.shot-editor-body > .shot-thumbnail');
   });
 });

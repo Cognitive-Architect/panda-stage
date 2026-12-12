@@ -5,7 +5,6 @@ import { describe, expect, it } from 'vitest';
 import exampleProject from '../../demo-project/project-v1.example.json';
 import { migrateProject } from '../../src/domain';
 import { ShotList } from '../../src/renderer/features/shots/ShotList';
-import { ResourceActivityDock } from '../../src/renderer/shell/ResourceActivityDock';
 import { readOrderedStylesheetSource } from '../helpers/read-stylesheet-source';
 
 const noop = () => undefined;
@@ -22,55 +21,22 @@ function emptyProject() {
   });
 }
 
-describe('Issue #480 landscape Shot empty-state visual pass', () => {
+describe('Docked Shot empty state and errors', () => {
   it('renders a compact empty state without decorative storyboard filler', () => {
     const project = emptyProject();
     const markup = renderToStaticMarkup(
       createElement(ShotList, {
-        onCreate: () => false,
-        onMove: noop,
+        objectCommandsFor: () => [],
         onSelect: noop,
         selectedShotId: null,
         shots: project.shots,
-        showCreateForm: false,
       }),
     );
 
-    expect(markup).toContain('还没有镜头');
-    expect(markup).toContain('先新建一个吧。');
+    expect(markup).toContain('data-testid="shot-list-empty"');
+    expect(markup).toContain('暂无镜头，点击 + 新建');
     expect(markup).not.toContain('shot-empty-storyboard');
     expect(markup).not.toContain('先新建一个，我们从第一幕开始。');
-  });
-
-  it('removes only the landscape Shot list heading while keeping its action row visible', () => {
-    const project = emptyProject();
-    const markup = renderToStaticMarkup(
-      createElement(ResourceActivityDock, {
-        activeActivity: 'shots',
-        presentation: 'landscape',
-        snapshot: {
-          projectRoot: 'D:\\PandaStage-Acceptance\\issue-480.pandastage',
-          project,
-          dirty: false,
-          revision: 0,
-        },
-      }),
-    );
-
-    expect(markup).toContain('<section aria-label="镜头"');
-    expect(markup).not.toContain('aria-labelledby="resource-activity-heading"');
-    expect(markup).not.toContain(
-      '<h2 id="resource-activity-heading">镜头</h2>',
-    );
-    expect(markup).toContain(
-      'data-resource-header-layout="shot-list-landscape"',
-    );
-    expect(markup).toContain(
-      'data-resource-action-group="shot-list-landscape"',
-    );
-    expect(markup).toContain('data-resource-action="shots-新建镜头"');
-    expect(markup).toContain('data-testid="resource-activity-close"');
-    expect(markup).not.toContain('data-testid="shot-empty-storyboard"');
   });
 
   it('keeps visible Shot success quiet without silencing errors or the empty state', () => {

@@ -38,8 +38,8 @@ describe('issue #1590 docked character, part, bone, and background context isola
     const render = (editingSuspended = false) =>
       root.render(
         createElement<RightInspectorProps>(RightInspector, {
-          embedded: true,
-          shellMode: 'landscape',
+
+
           layerListDocked: true,
           editingSuspended,
         }),
@@ -102,8 +102,8 @@ describe('issue #1590 docked character, part, bone, and background context isola
       await act(async () =>
         root.render(
           createElement<RightInspectorProps>(RightInspector, {
-            embedded: true,
-            shellMode: 'landscape',
+
+
             layerListDocked: true,
           }),
         ),
@@ -164,8 +164,8 @@ describe('issue #1590 docked character, part, bone, and background context isola
       await act(async () =>
         root.render(
           createElement<RightInspectorProps>(RightInspector, {
-            embedded: true,
-            shellMode: 'landscape',
+
+
             layerListDocked: true,
           }),
         ),
@@ -300,8 +300,8 @@ describe('issue #1590 docked character, part, bone, and background context isola
       await act(async () =>
         root.render(
           createElement<RightInspectorProps>(RightInspector, {
-            embedded: true,
-            shellMode: 'landscape',
+
+
             layerListDocked: true,
           }),
         ),
@@ -535,8 +535,8 @@ describe('issue #1590 docked character, part, bone, and background context isola
       await act(async () =>
         root.render(
           createElement<RightInspectorProps>(RightInspector, {
-            embedded: true,
-            shellMode: 'landscape',
+
+
             layerListDocked: true,
           }),
         ),

@@ -128,8 +128,8 @@ describe('issue #1591 R02/R03 and professional task routing', () => {
             null,
             createElement(ArmAssemblyBridge),
             createElement<RightInspectorProps>(RightInspector, {
-              embedded: true,
-              shellMode: 'landscape',
+
+
               editingSuspended,
             }),
           ),
@@ -246,7 +246,7 @@ describe('issue #1591 R02/R03 and professional task routing', () => {
       await act(async () =>
         root.render(
           createElement(GraphicFrameTargetProvider, {
-            children: createElement<RightInspectorProps>(RightInspector, { embedded: true, shellMode: 'landscape' }),
+            children: createElement<RightInspectorProps>(RightInspector, {  }),
           }),
         ),
       );
@@ -361,8 +361,8 @@ describe('issue #1591 R02/R03 and professional task routing', () => {
         root.render(
           createElement(GraphicFrameTargetProvider, {
             children: createElement<RightInspectorProps>(RightInspector, {
-              embedded: true,
-              shellMode: 'landscape',
+
+
               layerListDocked: true,
             }),
           }),
@@ -511,8 +511,8 @@ describe('issue #1591 R02/R03 and professional task routing', () => {
         root.render(
           createElement(GraphicFrameTargetProvider, {
             children: createElement<RightInspectorProps>(RightInspector, {
-              embedded: true,
-              shellMode: 'landscape',
+
+
               layerListDocked: true,
             }),
           }),
@@ -647,8 +647,8 @@ describe('issue #1591 R02/R03 and professional task routing', () => {
             null,
             createElement(ArmBridge),
             createElement<RightInspectorProps>(RightInspector, {
-              embedded: true,
-              shellMode: 'landscape',
+
+
             }),
           ),
         ),
@@ -758,8 +758,8 @@ describe('issue #1591 R02/R03 and professional task routing', () => {
             AnimationCurveDraftDispatch.Provider,
             { value: onPreview },
             createElement<RightInspectorProps>(RightInspector, {
-              embedded: true,
-              shellMode: 'landscape',
+
+
             }),
           ),
         ),

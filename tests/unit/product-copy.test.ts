@@ -17,7 +17,7 @@ const PRODUCT_SURFACE_FILES = [
   'src/renderer/features/characters/CharacterManager.tsx',
   'src/renderer/features/characters/CharacterEditor.tsx',
   'src/renderer/features/shots/ShotManager.tsx',
-  'src/renderer/features/shots/ShotEditor.tsx',
+  'src/renderer/features/shots/ShotListItem.tsx',
   'src/renderer/features/shots/ShotThumbnailPlaceholder.tsx',
   'src/renderer/features/canvas/CanvasStage.tsx',
   'src/renderer/features/canvas/CanvasToolbar.tsx',
@@ -117,7 +117,7 @@ describe('Stage 1A product copy', () => {
     const source = productSources();
 
     expect(source).toContain('应用名称修改');
-    expect(source).toContain('应用时长修改');
+    expect(source).toContain('点击编辑时长');
     expect(source).toContain('保存项目');
     expect(source).toContain('有未保存更改');
     expect(source).not.toContain('修改已应用，项目尚未保存');

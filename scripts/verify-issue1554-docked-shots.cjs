@@ -10,7 +10,7 @@ const path = require('node:path');
 const { createHash, randomUUID } = require('node:crypto');
 const { app, BrowserWindow, dialog } = require('electron');
 const root = path.resolve(__dirname, '..');
-const base = 'D:/PandaStage-Acceptance/issue1554-docked-shots';
+const base = path.resolve(process.env.PANDA_R06_ACCEPTANCE_ROOT ?? 'D:/PandaStage-Acceptance/issue1554-docked-shots');
 fs.mkdirSync(base, { recursive: true });
 const runRoot = fs.mkdtempSync(path.join(base, 'run-'));
 const projectRoot = path.join(runRoot, 'shots.pandastage');
@@ -274,15 +274,20 @@ async function run() {
   await click('[data-testid="resource-activity-tabs"] [data-activity="shots"]');
   await wait(() => document.querySelectorAll('.shot-list-item').length === 4 &&
     !document.querySelector('.shot-list-item [data-thumbnail-status="loading"]'), 'thumbnail terminal states');
-  const host = await js(() => ({
-    shell: document.querySelector('[data-testid="editor-layout"]').dataset.shellMode,
-    docked: document.querySelector('[data-testid="resource-activity-dock"]').dataset.resourceDocked,
-    presentation: document.querySelector('[data-testid="shot-manager"]').dataset.shotPresentation,
-    width: document.querySelector('.left-workspace').getBoundingClientRect().width,
-    duplicateHeadings: [...document.querySelectorAll('.shot-manager-heading, .shot-list-heading')].filter(node => node.getBoundingClientRect().height > 0).length,
-  }));
-  assert.equal(host.shell, 'desktop'); assert.equal(host.docked, 'true'); assert.equal(host.presentation, 'docked');
-  assert.equal(host.duplicateHeadings, 0); assert(Math.abs(host.width - 260) < 10, JSON.stringify(host));
+  const host = await js(() => {
+    const dock = document.querySelector('[data-testid="workbench-dock"]');
+    const assets = dock.querySelector('[data-workbench-panel="assets"]');
+    const shots = assets?.querySelector('[data-testid="shot-manager"]');
+    return {
+      hasVisibleShots: Boolean(shots?.getBoundingClientRect().height),
+      width: assets?.getBoundingClientRect().width,
+      duplicateHeadings: [...assets.querySelectorAll('.shot-manager-heading, .shot-list-heading')]
+        .filter(node => node.getBoundingClientRect().height > 0).length,
+    };
+  });
+  assert(host.hasVisibleShots, 'the real shot list lives in the visible Dockview asset panel');
+  assert.equal(host.duplicateHeadings, 0);
+  assert(Math.abs(host.width - 260) < 10, JSON.stringify(host));
   const defaultGeometry = await geometry();
   const statuses = new Set(defaultGeometry.map(r => r.status));
   for (const status of ['ready', 'empty', 'missing', 'error']) assert(statuses.has(status), JSON.stringify(defaultGeometry));
@@ -310,7 +315,7 @@ async function run() {
 
   // Narrow the real Dockview group by dragging its actual sash in a wide window.
   const sash = await js(() => {
-    const panel = document.querySelector('.left-workspace').getBoundingClientRect();
+    const panel = document.querySelector('[data-workbench-panel="assets"]').getBoundingClientRect();
     return [...document.querySelectorAll('.dv-sash')].map(node => node.getBoundingClientRect())
       .filter(r => r.height > 100 && Math.abs(r.x - panel.right) < 10)
       .map(r => ({ x: Math.round(r.x + r.width / 2), y: Math.round(r.y + 30) }))[0];
@@ -391,7 +396,7 @@ async function run() {
   // S03 / #1558: verify narrow (~220px) dock editing geometry & zero horizontal overflow
   // for inline rename, inline duration, and inline create.
   const measureInlineEditBox = (inputSel, applySel, cancelSel) => js((inputSel, applySel, cancelSel) => {
-    const panel = document.querySelector('.left-workspace').getBoundingClientRect();
+    const panel = document.querySelector('[data-workbench-panel="assets"]').getBoundingClientRect();
     const list = document.querySelector('[data-testid="shot-list-view"]');
     const inputEl = document.querySelector(inputSel);
     const applyEl = document.querySelector(applySel);
@@ -716,18 +721,22 @@ async function run() {
   await click(test('shot-inline-rename-cancel'));
   await wait(() => !document.querySelector('[data-testid="shot-inline-rename-input"]'), 'close B protected rename');
   // Re-establish non-zero playhead on A after playback stop for the Tab/Enter/Space & foreign checks.
-  await js(() => {
-    const spacer = document.querySelector('.timeline-ruler-label-spacer')?.getBoundingClientRect();
-    const ruler = document.querySelector('[data-testid="timeline-ruler"]')?.getBoundingClientRect();
-    return Boolean(spacer && ruler);
-  });
   win.webContents.sendInputEvent({ type: 'mouseMove', ...rulerPoint });
   win.webContents.sendInputEvent({ type: 'mouseDown', ...rulerPoint, button: 'left', clickCount: 1 });
   win.webContents.sendInputEvent({ type: 'mouseUp', ...rulerPoint, button: 'left', clickCount: 1 });
   await delay(120);
   await wait(() => Number(document.querySelector('[data-testid="timeline-timecode"]')?.dataset.currentTime ?? 0) > 0, 'A playhead restored after playback');
   const afterPlaybackContext = await contextState();
+  // The deliberate native ruler interaction above can select the active camera
+  // override at its time. Snapshot that selection before testing B's keyboard
+  // controls; B must preserve it exactly, whether it is selected or not.
+  assert.deepEqual(afterPlaybackContext, {
+    ...beforeForeign,
+    playheadMs: afterPlaybackContext.playheadMs,
+    selectedCameraOverrideId: afterPlaybackContext.selectedCameraOverrideId,
+  }, 'restoring the playhead keeps A, its layer and formal Project/History');
   beforeForeign.playheadMs = afterPlaybackContext.playheadMs;
+  beforeForeign.selectedCameraOverrideId = afterPlaybackContext.selectedCameraOverrideId;
 
   // #1558 P2-03: Tabbing to B's duration button and pressing Enter/Space opens B's duration editor,
   // NEVER activates B or resets A's layer/playhead!

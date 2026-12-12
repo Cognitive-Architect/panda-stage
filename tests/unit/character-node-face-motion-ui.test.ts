@@ -377,7 +377,7 @@ describe('Composite Face Node Motion Canvas + Inspector + Timeline UI (#1158)', 
           pixelsPerMs: 0.2,
           toolbarHost,
         }),
-        createElement<RightInspectorProps>(RightInspector, { embedded: true, shellMode: 'landscape' }),
+        createElement<RightInspectorProps>(RightInspector, {  }),
       );
     }
 

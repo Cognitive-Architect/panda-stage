@@ -9,23 +9,20 @@ function source(path: string): string {
 }
 
 describe('Issue #426 unified Right Workspace R1', () => {
-  it('keeps the left landscape rail limited to the three resource activities', () => {
-    const left = source('src/renderer/shell/LeftWorkspace.tsx');
+  it('keeps the docked resource tabs limited to the three resource activities', () => {
     const dock = source('src/renderer/shell/ResourceActivityDock.tsx');
 
-    expect(dock).toContain("{ id: 'shots', label: '镜头', icon: Clapperboard }");
-    expect(dock).toContain("{ id: 'assets', label: '素材', icon: Images }");
-    expect(dock).toContain("{ id: 'characters', label: '角色', icon: Smile }");
+    expect(dock).toContain("{ id: 'shots', label: '镜头' }");
+    expect(dock).toContain("{ id: 'assets', label: '素材' }");
+    expect(dock).toContain("{ id: 'characters', label: '角色' }");
     expect(dock).not.toContain('project-tools');
     expect(dock).not.toContain('项目工具');
-    expect(left).not.toContain('<ProjectToolsDrawer');
   });
 
   it('defines one right rail with the accepted labels and icon silhouettes', () => {
     const workspace = source('src/renderer/shell/RightWorkspace.tsx');
 
     expect(workspace).toContain("{ id: 'subtitles', label: '对白', icon: MessageCircleMore }");
-    expect(workspace).toContain("{ id: 'properties', label: '属性', icon: SlidersHorizontal }");
     expect(workspace).toContain("{ id: 'tools', label: '工具', icon: Wrench }");
     expect(workspace.match(/className="right-activity-rail"/gu)).toHaveLength(1);
     expect(workspace).toContain('<DialogueSheet');
@@ -65,11 +62,9 @@ describe('Issue #426 unified Right Workspace R1', () => {
     const inspector = source('src/renderer/shell/RightInspector.tsx');
     const tools = source('src/renderer/shell/ProjectToolsDrawer.tsx');
 
-    expect(workspace.match(/<RightInspector/gu)).toHaveLength(1);
     expect(workspace.match(/<ProjectToolsDrawer/gu)).toHaveLength(1);
-    expect(inspector).toContain('embedded?: boolean');
-    expect(inspector).toContain('data-presentation="embedded"');
-    expect(inspector).toContain('right-inspector-drawer-open right-inspector-embedded');
+    expect(workspace).toContain('{children}');
+    expect(inspector).not.toMatch(/new (?:EditorProjectStore|HistoryStore)\b/u);
     expect(tools).toContain("{view === 'action-presets' ? '动作预设' : '工具'}");
     expect(tools).toContain('aria-label="关闭工具"');
   });

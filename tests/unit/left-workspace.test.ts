@@ -9,25 +9,23 @@ function readSource(path: string): string {
 
 describe('Stage 2-B left workspace composition contract', () => {
   it('keeps one resource activity owner and recovery on the Project Center surface', () => {
-    const left = readSource('src/renderer/shell/LeftWorkspace.tsx');
+    const left = readSource('src/renderer/shell/EditorShell.tsx');
     const dock = readSource('src/renderer/shell/ResourceActivityDock.tsx');
     const start = readSource('src/renderer/shell/StartScreen.tsx');
 
     expect(left).toContain('className="left-workspace"');
     expect(left).toContain('data-testid="left-workspace-scroll"');
-    expect(left).not.toContain('<ProjectRecoveryPanel');
-    expect(left).not.toContain('auxiliaryContent');
     expect(left).toContain('<ResourceActivityDock');
-    expect(dock).toContain("useState<ResourceActivity>(docked ? 'assets' : 'shots')");
+    expect(dock).toContain("useState<ResourceActivity>('assets')");
     expect(dock).toContain('data-testid="resource-activity-tabs"');
     expect(dock).toContain(
-      "{ id: 'shots', label: '镜头', icon: Clapperboard }",
+      "{ id: 'shots', label: '镜头' }",
     );
     expect(dock).toContain(
-      "{ id: 'assets', label: '素材', icon: Images }",
+      "{ id: 'assets', label: '素材' }",
     );
     expect(dock).toContain(
-      "{ id: 'characters', label: '角色', icon: Smile }",
+      "{ id: 'characters', label: '角色' }",
     );
     expect(dock).toContain('<ShotManager');
     expect(dock).toContain('<AssetLibrary');
@@ -42,18 +40,16 @@ describe('Stage 2-B left workspace composition contract', () => {
   });
 
   it('keeps the central canvas separate and hosts action presets directly in Project Tools', () => {
-    const left = readSource('src/renderer/shell/LeftWorkspace.tsx');
+    const left = readSource('src/renderer/shell/EditorShell.tsx');
     const shell = readSource('src/renderer/shell/EditorShell.tsx');
     const tools = readSource('src/renderer/shell/ProjectToolsDrawer.tsx');
     const canvas = readSource('src/renderer/shell/CanvasWorkspace.tsx');
     const styles = readSource('src/renderer/styles.css');
 
-    expect(shell).toContain('<LeftWorkspace');
+    expect(shell).toContain('<ResourceActivityDock');
     expect(shell).not.toContain('left-workspace-placeholder');
     expect(shell).toContain('<CanvasWorkspace');
     expect(left).toContain('key={`resource:${projectSnapshot.projectRoot}`}');
-    expect(left).not.toContain('<LegacyCompatibilityActivity');
-    expect(left).not.toContain('<ProjectRecoveryPanel');
     expect(tools.match(/<CanvasStage/gu) ?? []).toHaveLength(0);
     expect(tools.match(/<ActionPresetPanel/gu)).toHaveLength(1);
     expect(tools).not.toContain('<LegacyWorkspace');

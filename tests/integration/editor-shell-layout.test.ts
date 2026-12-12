@@ -10,7 +10,7 @@ function count(source: string, pattern: RegExp): number {
   return source.match(pattern)?.length ?? 0;
 }
 
-describe('EditorShell Stage 2-B composition contract', () => {
+describe('Dockview EditorShell composition contract', () => {
   it('keeps App as one EditorShell product entry without the old long-page splice', () => {
     const app = readSource('src/renderer/App.tsx');
 
@@ -29,7 +29,7 @@ describe('EditorShell Stage 2-B composition contract', () => {
     const styles = readSource('src/renderer/styles/shell/layout/editor-workbench.css');
 
     for (const component of [
-      'LeftWorkspace', 'ShotLayerListPanel', 'CanvasWorkspace',
+      'ResourceActivityDock', 'ShotLayerListPanel', 'CanvasWorkspace',
       'RightInspector', 'DockedAnimationCurve', 'TimelineDock',
     ]) {
       expect(count(shell, new RegExp('<' + component + '\\b', 'gu'))).toBe(1);
@@ -50,7 +50,6 @@ describe('EditorShell Stage 2-B composition contract', () => {
 
   it('keeps CanvasWorkspace central and retires the left compatibility entry', () => {
     const shell = readSource('src/renderer/shell/EditorShell.tsx');
-    const left = readSource('src/renderer/shell/LeftWorkspace.tsx');
     const canvas = readSource('src/renderer/shell/CanvasWorkspace.tsx');
     const dock = readSource(
       'src/renderer/shell/ResourceActivityDock.tsx',
@@ -63,11 +62,7 @@ describe('EditorShell Stage 2-B composition contract', () => {
 
     expect(count(shell, /<CanvasWorkspace/gu)).toBe(1);
     expect(count(shell, /<LegacyWorkspace/gu)).toBe(0);
-    expect(count(shell, /<LeftWorkspace/gu)).toBe(1);
-    expect(left).toContain('data-testid="left-workspace-scroll"');
-    expect(left).not.toContain('<ProjectRecoveryPanel');
-    expect(left).toContain('<ResourceActivityDock');
-    expect(left).not.toContain('<LegacyCompatibilityActivity');
+    expect(count(shell, /<ResourceActivityDock/gu)).toBe(1);
     expect(styles).not.toContain('.legacy-compatibility-activity');
     expect(canvas).toContain('data-testid="canvas-workspace-scroll"');
     expect(count(canvas, /<CanvasStage/gu)).toBe(1);
@@ -98,7 +93,6 @@ describe('EditorShell Stage 2-B composition contract', () => {
   });
 
   it('locks the Stage 2-A resource activity cardinality and owner', () => {
-    const left = readSource('src/renderer/shell/LeftWorkspace.tsx');
     const dock = readSource(
       'src/renderer/shell/ResourceActivityDock.tsx',
     );
@@ -106,13 +100,10 @@ describe('EditorShell Stage 2-B composition contract', () => {
       'src/renderer/shell/StartScreen.tsx',
     );
 
-    expect(count(left, /data-testid="left-workspace-scroll"/gu)).toBe(1);
-    expect(count(left, /<ProjectRecoveryPanel/gu)).toBe(0);
-    expect(count(left, /<ResourceActivityDock/gu)).toBe(1);
     expect(count(dock, /<ShotManager/gu)).toBe(1);
     expect(count(dock, /<AssetLibrary/gu)).toBe(1);
     expect(count(dock, /<CharacterManager/gu)).toBe(1);
-    expect(dock).toContain("useState<ResourceActivity>(docked ? 'assets' : 'shots')");
+    expect(dock).toContain("useState<ResourceActivity>('assets')");
     expect(dock).not.toContain('display: none');
     expect(dock).toContain("hidden={activeActivity !== 'assets'}");
     expect(dock.match(/<AssetLibrary[\s\n]/gu)).toHaveLength(1);
@@ -191,7 +182,6 @@ describe('EditorShell Stage 2-B composition contract', () => {
     expect(timelineDock).toContain('data-testid="timeline-timecode"');
     expect(timelineDock).toContain('data-testid="timeline-zoom-in"');
     expect(timelineDock).toContain('data-testid="timeline-zoom-out"');
-    expect(timelineDock).toContain('data-testid="timeline-collapse"');
 
     // Time geometry is centralized and 24 FPS based.
     expect(timeGeometry).toContain('export function timeToPx');
@@ -237,23 +227,6 @@ describe('EditorShell Stage 2-B composition contract', () => {
       expect(source).toContain('data-project-revision={snapshot?.revision ?? 0}');
       expect(source).not.toContain('修订');
     }
-  });
-
-  it('implements only the Stage 2-B central canvas migration', () => {
-    const sources = [
-      readSource('src/renderer/shell/EditorShell.tsx'),
-      readSource('src/renderer/shell/CanvasWorkspace.tsx'),
-      readSource('src/renderer/shell/ProjectToolsDrawer.tsx'),
-    ].join('\n');
-
-    expect(sources).toContain('LeftWorkspace');
-    expect(sources).toContain('CanvasWorkspace');
-    expect(sources).not.toContain('<BottomWorkspace');
-    expect(sources).toContain('RightInspector');
-    expect(sources).not.toContain('BottomHistory');
-    expect(readSource('src/renderer/shell/ProjectToolsDrawer.tsx')).not.toContain(
-      'CloseConfirmDialog',
-    );
   });
 
   it('mounts the Stage 1B product preview overlay inside the editor layout only', () => {
@@ -339,38 +312,4 @@ describe('EditorShell Stage 2-B composition contract', () => {
     expect(dock.match(/<CharacterManager/gu)).toHaveLength(1);
   });
 
-  it('keeps the landscape Shot drawer focused while relocating project tools', () => {
-    const left = readSource('src/renderer/shell/LeftWorkspace.tsx');
-    const dock = readSource('src/renderer/shell/ResourceActivityDock.tsx');
-    const right = readSource('src/renderer/shell/RightWorkspace.tsx');
-    const shots = readSource('src/renderer/features/shots/ShotManager.tsx');
-    const quickActions = readSource(
-      'src/renderer/features/shots/ShotQuickActions.tsx',
-    );
-    const thumbnail = readSource(
-      'src/renderer/features/shots/ShotThumbnailPlaceholder.tsx',
-    );
-    const styles = readOrderedStylesheetSource();
-
-    expect(left).not.toContain('<ProjectToolsDrawer');
-    expect(left).not.toContain('auxiliaryContent');
-    expect(dock).not.toContain('resource-activity-rail-project-tools');
-    expect(right).toContain('<ProjectToolsDrawer');
-    expect(right).toContain("{ id: 'tools', label: '工具', icon: Wrench }");
-    expect(dock).not.toContain('auxiliaryContent');
-    expect(dock).not.toContain('showCompatibility');
-    expect(dock).not.toContain('resource-activity-auxiliary');
-    expect(dock).not.toContain('resource-activity-secondary-tools');
-    expect(shots).toContain('<ShotQuickActions');
-    expect(shots).toContain("const compactList = presentation === 'landscape' || presentation === 'docked'");
-    expect(shots).toContain('{compactList ? null : (');
-    expect(shots).toContain('shotStore.rename');
-    expect(shots).toContain('shotStore.setDuration');
-    expect(quickActions).not.toContain('editorProjectStore');
-    expect(thumbnail).not.toContain('画布预览将在后续版本提供');
-    expect(styles).toContain('shot-list-item-selected');
-    const dockedStyles = readSource('src/renderer/styles/shell/layout/editor-workbench.css');
-    expect(dockedStyles).toContain('.workbench-properties .right-workspace-surface');
-    expect(styles).not.toContain('shot-list-item-context');
-  });
 });

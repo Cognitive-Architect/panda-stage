@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { readOrderedStylesheetSource } from '../helpers/read-stylesheet-source';
 
@@ -11,7 +11,6 @@ describe('Desktop EditorShell contract', () => {
   it('keeps one production owner per docked panel and retires the adaptive shell', () => {
     const shell = readSource('src/renderer/shell/EditorShell.tsx');
     const bar = readSource('src/renderer/shell/WorkbenchCommandBar.tsx');
-    const left = readSource('src/renderer/shell/LeftWorkspace.tsx');
     const inspector = readSource('src/renderer/shell/RightInspector.tsx');
     const assemblySurface = readSource(
       'src/renderer/styles/shell/layout/s17-02--character-assembly-surface.css',
@@ -19,7 +18,7 @@ describe('Desktop EditorShell contract', () => {
 
     expect(shell.match(/<CanvasWorkspace/gu)).toHaveLength(1);
     expect(shell.match(/<RightInspector/gu)).toHaveLength(1);
-    expect(shell.match(/<LeftWorkspace/gu)).toHaveLength(1);
+    expect(shell.match(/<ResourceActivityDock/gu)).toHaveLength(1);
     expect(shell.match(/<TimelineDock/gu)).toHaveLength(1);
     expect(shell).not.toContain('<BottomWorkspace');
     expect(shell).toContain('<EditorWorkbench');
@@ -36,19 +35,7 @@ describe('Desktop EditorShell contract', () => {
     expect(bar).not.toContain('editor-device-mode-selector');
     expect(bar).not.toContain('editor-device-mode-');
 
-    // The Cloud Touch switcher, its orientation store and the device-mode
-    // options are retired together; only the shared layout-mode type remains.
-    expect(
-      existsSync('src/renderer/shell/AdaptiveWorkspaceSwitcher.tsx'),
-    ).toBe(false);
-    expect(existsSync('src/renderer/shell/adaptiveEditorShell.ts')).toBe(false);
-    expect(readSource('src/renderer/shell/shellMode.ts')).toContain(
-      "export type EditorShellLayoutMode = 'desktop' | 'landscape' | 'portrait';",
-    );
-    expect(inspector).toContain("from './shellMode'");
-    expect(left).not.toContain('shellMode');
-    expect(inspector).toContain('shellMode?: EditorShellLayoutMode');
-    expect(inspector).toContain('compact?: boolean');
+    expect(inspector).not.toContain("from './shellMode'");
   });
 
   it('keeps layout memory and responsive state outside Project, History, and IPC', () => {

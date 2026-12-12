@@ -558,7 +558,7 @@ describe('RF-P3 Layer Management (#1580–#1584)', () => {
       ),
     ).toBe(true);
     act(() => {
-      root.render(createElement(() => RightInspector({ embedded: true, layerListDocked: true })));
+      root.render(createElement(() => RightInspector({ layerListDocked: true })));
     });
     expect(container.querySelector('[data-testid="batch-property-controls"]')).not.toBeNull();
     expect(container.querySelector('[data-testid="right-inspector-object-menu-trigger"]')).toBeNull();

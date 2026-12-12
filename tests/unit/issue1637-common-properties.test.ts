@@ -71,7 +71,7 @@ describe('#1637 common inspector properties', () => {
     act(() => root.render(createElement(CanvasPropertyPreviewProvider, {
       children: [
         createElement(ShotLayerListPanel, { key: 'layers' }),
-        createElement<RightInspectorProps>(RightInspector, { key: 'props', embedded: true, layerListDocked: true, shellMode: 'landscape' }),
+        createElement<RightInspectorProps>(RightInspector, { key: 'props', layerListDocked: true }),
         createElement(PreviewObserver, { key: 'preview' }),
       ],
     })));

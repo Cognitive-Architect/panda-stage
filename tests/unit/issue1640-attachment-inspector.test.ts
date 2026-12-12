@@ -52,7 +52,7 @@ it('authors a frame switch and inheritance through the real Inspector, and can c
   };
   try {
     await act(async () => root.render(createElement<RightInspectorProps>(RightInspector, {
-      embedded: true, layerListDocked: true, shellMode: 'landscape',
+      layerListDocked: true,
     })));
     act(() => timelineUiStore.seek(1250, shot().durationMs));
     await choose(IDS.assetChar2);
@@ -112,7 +112,7 @@ it('inserts the already selected Graphic subtree as the exact source rather than
   const root = createRoot(host);
   try {
     await act(async () => root.render(createElement<RightInspectorProps>(RightInspector, {
-      embedded: true, layerListDocked: true, shellMode: 'landscape',
+      layerListDocked: true,
     })));
     const button = (id: string) => document.querySelector<HTMLButtonElement>(`[data-testid="${id}"]`)!;
     await act(async () => button('character-instance-source-replace').click());

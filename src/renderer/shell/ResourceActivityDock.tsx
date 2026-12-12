@@ -4,7 +4,6 @@ import {
   useEffect,
   useImperativeHandle,
   type Ref,
-  useLayoutEffect,
   useRef,
   useState,
 } from 'react';
@@ -50,24 +49,15 @@ import type {
 } from '../features/shots/ShotManager';
 import {
   ArrowLeft,
-  Clapperboard,
   ChevronDown,
   CirclePlus,
-  FileArchive,
-  FolderInput,
-  Images,
   LayoutTemplate,
   Plus,
-  Smile,
-  Upload,
   WandSparkles,
 } from 'lucide-react';
-import type { LucideIcon } from 'lucide-react';
 import { DecorativeIcon } from '../ui';
 
 export type ResourceActivity = 'shots' | 'assets' | 'characters';
-
-export type ResourceActivityPresentation = 'default' | 'landscape';
 
 export interface ResourceCommands {
   openAssetLibrary?(): void;
@@ -80,17 +70,6 @@ export interface ResourceActivityDockProps {
   commandsRef?: Ref<ResourceCommands>;
   onPreviewDraft?: (project: EditorProjectSnapshot['project'], startMs?: number) => void;
   snapshot: EditorProjectSnapshot;
-  /** Force the existing resource owner into the landscape drawer contract. */
-  compact?: boolean;
-  /** Re-slot the same owners into the persistent landscape rail + drawer. */
-  presentation?: ResourceActivityPresentation;
-  /** Optional controlled drawer state for a portrait Canvas-context surface. */
-  drawerOpen?: boolean;
-  docked?: boolean;
-  onDrawerOpenChange?(open: boolean): void;
-  /** Optional portrait workspace request; the resource owner remains single. */
-  activeActivity?: ResourceActivity;
-  onActiveActivityChange?(activity: ResourceActivity): void;
   /** The workbench panel hosting this dock is visible (not closed/folded). */
   panelVisible?: boolean;
   /** The formal editor playback owner is preparing or playing. */
@@ -126,62 +105,16 @@ export interface ResourceActivityDockProps {
 const ACTIVITIES: readonly {
   id: ResourceActivity;
   label: string;
-  icon: LucideIcon;
 }[] = [
-  { id: 'shots', label: '镜头', icon: Clapperboard },
-  { id: 'assets', label: '素材', icon: Images },
-  { id: 'characters', label: '角色', icon: Smile },
+  { id: 'shots', label: '镜头' },
+  { id: 'assets', label: '素材' },
+  { id: 'characters', label: '角色' },
 ];
-
-export function isNarrowViewport(): boolean {
-  if (typeof window === 'undefined' || !window.matchMedia) return false;
-  return window.matchMedia('(max-width: 1100px)').matches;
-}
-
-export type NarrowViewportMode = 'auto' | 'compact' | 'expanded';
-
-export function useNarrowViewport(
-  mode: NarrowViewportMode = 'auto',
-): boolean {
-  const [narrow, setNarrow] = useState(() =>
-    mode === 'compact' ? true : mode === 'expanded' ? false : isNarrowViewport(),
-  );
-
-  useEffect(() => {
-    if (typeof window === 'undefined') return undefined;
-    if (mode === 'compact') {
-      setNarrow(true);
-      return undefined;
-    }
-    if (mode === 'expanded') {
-      setNarrow(false);
-      return undefined;
-    }
-    const media = window.matchMedia('(max-width: 1100px)');
-    const update = (): void => setNarrow(media.matches);
-    update();
-    media.addEventListener?.('change', update);
-    media.addListener?.(update);
-    return () => {
-      media.removeEventListener?.('change', update);
-      media.removeListener?.(update);
-    };
-  }, [mode]);
-
-  return mode === 'compact' ? true : mode === 'expanded' ? false : narrow;
-}
 
 export function ResourceActivityDock({
   commandsRef,
   onPreviewDraft,
   snapshot,
-  compact,
-  presentation = 'default',
-  drawerOpen: requestedDrawerOpen,
-  docked = false,
-  onDrawerOpenChange,
-  activeActivity: requestedActivity,
-  onActiveActivityChange,
   panelVisible = true,
   playbackActive = false,
   adaptivePartsActionsRef,
@@ -201,11 +134,7 @@ export function ResourceActivityDock({
   onFlaCharacterImportStart,
   onFlaCharacterCommitStateChange,
 }: ResourceActivityDockProps): React.JSX.Element {
-  const landscapePresentation = presentation === 'landscape';
-  const [internalActivity, setInternalActivity] =
-    useState<ResourceActivity>(docked ? 'assets' : 'shots');
-  const activeActivity = requestedActivity ?? internalActivity;
-  const previousActivity = useRef(activeActivity);
+  const [activeActivity, setActiveActivity] = useState<ResourceActivity>('assets');
   const characterLibraryBrowseState = useRef<CharacterLibraryBrowseState | null>(null);
   const approvedPendingExit = useRef(false);
   const [shotView, setShotView] = useState<ShotWorkspaceView>('list');
@@ -225,18 +154,13 @@ export function ResourceActivityDock({
     useState<CharacterWorkspaceView>('list');
   const [flaCharacterImportAttempt, setFlaCharacterImportAttempt] =
     useState<FlaCharacterImportAttempt | null>(null);
-  const flaCharacterImportAttemptRef = useRef(flaCharacterImportAttempt);
-  flaCharacterImportAttemptRef.current = flaCharacterImportAttempt;
   const [flaCharacterImportCommitting, setFlaCharacterImportCommitting] =
     useState(false);
   const flaCharacterImportCommittingRef = useRef(false);
-  const [characterCreateModeSwitchTarget, setCharacterCreateModeSwitchTarget] =
-    useState<HTMLDivElement | null>(null);
   const [assetImportRequest, setAssetImportRequest] = useState(0);
   const [assetFlaReviewRequest, setAssetFlaReviewRequest] = useState(0);
   const [assetCrossProjectImportRequest, setAssetCrossProjectImportRequest] =
     useState(0);
-  const [assetReviewCloseRequest, setAssetReviewCloseRequest] = useState(0);
   const [shotInlineCreateRequest, setShotInlineCreateRequest] = useState(0);
   const [shotTemplateCreateRequest, setShotTemplateCreateRequest] = useState(0);
   const [pendingExternalAdaptiveCharacter, setPendingExternalAdaptiveCharacter] = useState<{
@@ -245,14 +169,6 @@ export function ResourceActivityDock({
     readonly nonce: number;
   } | null>(null);
   const externalAdaptiveNonceRef = useRef(0);
-  const narrow = useNarrowViewport(
-    compact === undefined ? 'auto' : compact ? 'compact' : 'expanded',
-  );
-  const [internalDrawerOpen, setInternalDrawerOpen] = useState(() => !narrow);
-  const drawerOpen = requestedDrawerOpen ?? internalDrawerOpen;
-  const surfaceOpen = drawerOpen;
-  const previousRequestedDrawerOpen = useRef(requestedDrawerOpen);
-
   const confirmLeavingCharacterActivity = (): boolean => {
     if (activeActivity !== 'characters' || !snapshot) return true;
     const session = characterAssemblySessionStore.getSnapshot();
@@ -271,18 +187,6 @@ export function ResourceActivityDock({
     return true;
   };
 
-  const setDrawerOpen = (open: boolean): boolean => {
-    if (!open && (flaCharacterImportCommittingRef.current || !confirmLeavingCharacterActivity())) {
-      return false;
-    }
-    if (requestedDrawerOpen === undefined) {
-      setInternalDrawerOpen(open);
-    }
-    onDrawerOpenChange?.(open);
-    return true;
-  };
-  const setDrawerOpenRef = useRef(setDrawerOpen);
-  setDrawerOpenRef.current = setDrawerOpen;
   const setFlaCharacterCommitState = (committing: boolean): void => {
     flaCharacterImportCommittingRef.current = committing;
     setFlaCharacterImportCommitting(committing);
@@ -314,14 +218,7 @@ export function ResourceActivityDock({
       nonce: ++externalAdaptiveNonceRef.current,
     });
     setCharacterView('list');
-    if (requestedActivity === undefined) {
-      setInternalActivity('characters');
-    } else {
-      onActiveActivityChange?.('characters');
-    }
-    if (!drawerOpen) {
-      setDrawerOpen(true);
-    }
+    setActiveActivity('characters');
   };
   /**
    * Issue #1031 / CHAR-UNI-01 F01: the unified Create entry is the single FLA
@@ -335,114 +232,16 @@ export function ResourceActivityDock({
   };
 
   useEffect(() => {
-    const wasDrawerOpenControlled =
-      previousRequestedDrawerOpen.current !== undefined;
-    previousRequestedDrawerOpen.current = requestedDrawerOpen;
-    // Returning from a temporarily forced-open assembly must preserve the
-    // drawer state the user had before the shell took control.
-    if (wasDrawerOpenControlled && requestedDrawerOpen === undefined) return;
-    if (requestedDrawerOpen === undefined) {
-      const nextOpen = !narrow;
-      const session = characterAssemblySessionStore.getSnapshot();
-      const keepOpenForPendingAssembly = Boolean(
-        !nextOpen &&
-          activeActivity === 'characters' &&
-          snapshot &&
-          session &&
-          session.projectRoot === snapshot.projectRoot &&
-          hasPendingCharacterAssemblyEdit(snapshot.project, session),
-      );
-      const keepOpenForFlaCharacterImport = Boolean(
-        activeActivity === 'characters' &&
-          flaCharacterImportAttemptRef.current,
-      );
-      if (!keepOpenForPendingAssembly && !keepOpenForFlaCharacterImport) {
-        setInternalDrawerOpen(nextOpen);
-      }
-    }
-  }, [
-    narrow,
-    requestedDrawerOpen,
-    snapshot.project.id,
-    snapshot.projectRoot,
-  ]);
-
-  useLayoutEffect(() => {
-    const previous = previousActivity.current;
-    if (activeActivity === previous) return;
-    if (flaCharacterImportCommittingRef.current) {
-      if (requestedActivity === undefined) {
-        setInternalActivity(previous);
-      } else {
-        onActiveActivityChange?.(previous);
-      }
-      return;
-    }
-
-    if (previous === 'characters' && activeActivity !== 'characters') {
-      const session = characterAssemblySessionStore.getSnapshot();
-      const hasPendingEdit = Boolean(
-        snapshot &&
-          session &&
-          session.projectRoot === snapshot.projectRoot &&
-          hasPendingCharacterAssemblyEdit(snapshot.project, session),
-      );
-      if (hasPendingEdit && !approvedPendingExit.current) {
-        const decision = resolveAssemblyExitDecision(
-          true,
-          window.confirm(ASSEMBLY_DISCARD_CONFIRM_MESSAGE),
-        );
-        if (decision === 'stay') {
-          if (requestedActivity === undefined) {
-            setInternalActivity(previous);
-          } else {
-            onActiveActivityChange?.(previous);
-          }
-          return;
-        }
-        approvedPendingExit.current = true;
-      }
-    } else {
-      approvedPendingExit.current = false;
-    }
-
-    previousActivity.current = activeActivity;
-  }, [
-    activeActivity,
-    flaCharacterImportCommitting,
-    onActiveActivityChange,
-    requestedActivity,
-    snapshot.project.id,
-    snapshot.projectRoot,
-  ]);
-
-  useEffect(() => {
-    if (!narrow) return undefined;
-    const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape') {
-        if (flaCharacterImportCommittingRef.current) {
-          event.preventDefault();
-          event.stopPropagation();
-          return;
-        }
-        setDrawerOpenRef.current(false);
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [narrow]);
-
-  useEffect(() => {
     if (
-      (!drawerOpen || activeActivity !== 'characters') &&
+      activeActivity !== 'characters' &&
       !flaCharacterImportCommittingRef.current
     ) {
       setFlaCharacterImportAttempt(null);
     }
-  }, [activeActivity, drawerOpen, flaCharacterImportCommitting]);
+  }, [activeActivity, flaCharacterImportCommitting]);
 
   useEffect(() => {
-    if (activeActivity === 'characters' && drawerOpen) return;
+    if (activeActivity === 'characters') return;
     const session = characterAssemblySessionStore.getSnapshot();
     const hasPendingEdit = Boolean(
       session &&
@@ -452,55 +251,7 @@ export function ResourceActivityDock({
     if (hasPendingEdit && !approvedPendingExit.current) return;
     characterAssemblySessionStore.getActiveSessionHandle()?.cancel();
     approvedPendingExit.current = false;
-  }, [activeActivity, drawerOpen, snapshot.project, snapshot.projectRoot]);
-
-  const activeLabel =
-    landscapePresentation && activeActivity === 'assets'
-      ? '素材库'
-      : ACTIVITIES.find((activity) => activity.id === activeActivity)?.label ??
-        '资源';
-  const hideAssetBrowserHeading =
-    activeActivity === 'assets' && assetView === 'browser';
-  const hideLocalActivityTabs = landscapePresentation;
-  const showLandscapeAssetActionGroup =
-    (landscapePresentation || docked) &&
-    activeActivity === 'assets' &&
-    assetView === 'browser';
-  const hideLandscapeCharacterPrimaryAction =
-    landscapePresentation &&
-    activeActivity === 'characters' &&
-    (characterView === 'detail' || characterView === 'expression');
-  const collapseLandscapeCharacterDetailHeader =
-    landscapePresentation &&
-    activeActivity === 'characters' &&
-    (characterView === 'detail' || characterView === 'expression');
-  const showLandscapeCharacterListHeader =
-    landscapePresentation &&
-    activeActivity === 'characters' &&
-    !collapseLandscapeCharacterDetailHeader;
-  const useDirectLandscapeShotWorkspaceLabel =
-    landscapePresentation &&
-    activeActivity === 'shots';
-  const landscapeShotHeaderLayout = useDirectLandscapeShotWorkspaceLabel
-    ? shotView === 'list'
-      ? 'shot-list-landscape'
-      : 'shot-create-landscape'
-    : undefined;
-  const useDirectCharacterWorkspaceLabel =
-    landscapePresentation &&
-    activeActivity === 'characters' &&
-    (characterView === 'list' || characterView === 'create');
-  const showCreateIcon =
-    (activeActivity === 'shots' && shotView === 'list') ||
-    (activeActivity === 'characters' && characterView === 'list');
-  const showLandscapeCharacterEntryActions =
-    landscapePresentation &&
-    activeActivity === 'characters' &&
-    characterView === 'list';
-  const showCharacterCreateModeSelector =
-    landscapePresentation &&
-    activeActivity === 'characters' &&
-    characterView === 'create';
+  }, [activeActivity, snapshot.project, snapshot.projectRoot]);
 
   const startImport = (kind: 'files' | 'fla' | 'project') => {
     if (flaCharacterImportCommittingRef.current) return;
@@ -509,42 +260,13 @@ export function ResourceActivityDock({
     else setAssetCrossProjectImportRequest(value => value + 1);
   };
 
-  const primaryAction =
-    activeActivity === 'shots'
-      ? shotView !== 'list'
-        ? {
-            label: shotView === 'auto-scene' ? '暂挂草稿并返回镜头列表' : '返回镜头列表',
-            onClick: () => setShotView('list'),
-          }
-        : {
-            label: '新建镜头',
-            onClick: () => {
-              if (docked) {
-                setShotInlineCreateRequest((token) => token + 1);
-              } else {
-                setShotView('create');
-              }
-            },
-          }
-      : activeActivity === 'assets'
-        ? assetView === 'details'
-          ? {
-              label: '返回素材库',
-              onClick: () => setAssetView('browser'),
-            }
-          : {
-              label: '导入素材',
-              onClick: () => startImport('files'),
-            }
-        : characterView === 'create'
-          ? {
-              label: '返回角色列表',
-              onClick: () => setCharacterView('list'),
-            }
-          : {
-              label: '新建角色',
-              onClick: () => setCharacterView('create'),
-            };
+  const shotAction = shotView === 'list'
+    ? { label: '新建镜头', run: () => setShotInlineCreateRequest(token => token + 1) }
+    : {
+        label: shotView === 'auto-scene' ? '暂挂草稿并返回镜头列表' : '返回镜头列表',
+        run: () => setShotView('list'),
+      };
+  const characterCreating = characterView === 'create';
 
   const selectActivity = (activity: ResourceActivity): void => {
     if (flaCharacterImportCommittingRef.current) return;
@@ -554,14 +276,9 @@ export function ResourceActivityDock({
     ) {
       return;
     }
-    if (!docked && narrow && drawerOpen && activity === activeActivity) {
-      setDrawerOpen(false);
-      return;
-    }
     if (activity !== 'characters') setFlaCharacterImportAttempt(null);
-    setInternalActivity(activity);
-    onActiveActivityChange?.(activity);
-    setDrawerOpen(true);
+    setActiveActivity(activity);
+
   };
 
   const [actionLibraryRequest, setActionLibraryRequest] = useState(0);
@@ -569,122 +286,67 @@ export function ResourceActivityDock({
     openAssetLibrary() {
       if (flaCharacterImportCommittingRef.current ||
         (activeActivity !== 'assets' && !confirmLeavingCharacterActivity())) return;
-      setInternalActivity('assets');
-      onActiveActivityChange?.('assets');
+      setActiveActivity('assets');
       setAssetView('browser');
-      setDrawerOpen(true);
+
     },
     openCharacterAppearance(target) {
       if (flaCharacterImportCommittingRef.current || !confirmLeavingCharacterActivity()) return;
-      setInternalActivity('characters');
-      onActiveActivityChange?.('characters');
+      setActiveActivity('characters');
       setCharacterView('list');
-      setDrawerOpen(true);
+
       setAppearanceLaunch(target);
     },
     openActionLibrary() {
       if (flaCharacterImportCommittingRef.current ||
         (activeActivity !== 'assets' && !confirmLeavingCharacterActivity())) return;
-      setInternalActivity('assets');
-      onActiveActivityChange?.('assets');
+      setActiveActivity('assets');
       setAssetView('browser');
-      setDrawerOpen(true);
+
       setActionLibraryRequest((value) => value + 1);
     },
     importAssets(kind) {
       if (flaCharacterImportCommittingRef.current) return;
       if (activeActivity !== 'assets' && !confirmLeavingCharacterActivity()) return;
       if (activeActivity !== 'assets') {
-        setInternalActivity('assets');
-        onActiveActivityChange?.('assets');
+        setActiveActivity('assets');
       }
-      if (!docked) setAssetView('browser');
+
       startImport(kind);
     },
   }));
 
+  const activityTabs = (
+    <nav className={activeActivity === 'characters' ? 'resource-activity-tabs' : 'workbench-resource-views'}
+      aria-label="编辑资源活动" data-testid="resource-activity-tabs">
+      {ACTIVITIES.map(({ id, label }) => (
+        <button type="button" key={id} data-activity={id} aria-pressed={activeActivity === id}
+          aria-controls="resource-activity-panel" disabled={flaCharacterImportCommitting}
+          className={activeActivity === 'characters' && id === activeActivity ? 'resource-activity-tab-active' : undefined}
+          onClick={() => selectActivity(id)}>{label}</button>
+      ))}
+    </nav>
+  );
+
   return (
     <section
-      aria-label={
-        collapseLandscapeCharacterDetailHeader ||
-        useDirectLandscapeShotWorkspaceLabel ||
-        useDirectCharacterWorkspaceLabel ||
-        hideAssetBrowserHeading
-          ? activeLabel
-          : undefined
-      }
-      aria-labelledby={
-        collapseLandscapeCharacterDetailHeader ||
-        useDirectLandscapeShotWorkspaceLabel ||
-        useDirectCharacterWorkspaceLabel ||
-        hideAssetBrowserHeading
-          ? undefined
-          : 'resource-activity-heading'
-      }
-      className={`resource-activity-dock${surfaceOpen ? ' resource-activity-dock-open' : ''}${landscapePresentation ? ' resource-activity-dock-landscape' : ''}`}
-      data-resource-drawer-open={drawerOpen}
-      data-resource-mode={narrow ? 'narrow' : 'wide'}
-      data-resource-presentation={presentation}
-      data-resource-docked={docked}
+      aria-label={activeActivity === 'assets' ? '素材' : activeActivity === 'shots' ? '镜头工作区' : undefined}
+      aria-labelledby={activeActivity === 'characters' ? 'resource-activity-heading' : undefined}
+      className="resource-activity-dock resource-activity-dock-open"
       data-resource-shot-view={activeActivity === 'shots' ? shotView : undefined}
       data-active-activity={activeActivity}
       data-testid="resource-activity-dock"
     >
-      {landscapePresentation ? (
-        <nav
-          aria-label="资源"
-          className="resource-activity-rail"
-          data-testid="resource-activity-rail"
-        >
-          {ACTIVITIES.map((activity) => {
-            const active = activity.id === activeActivity;
-            return (
-              <button
-                aria-controls="resource-activity-drawer"
-                aria-expanded={active && drawerOpen}
-                aria-label={`${active && drawerOpen ? '关闭' : '打开'}${activity.label}抽屉`}
-                aria-pressed={active}
-                className={active ? 'resource-activity-rail-active' : ''}
-                disabled={flaCharacterImportCommitting}
-                data-activity={activity.id}
-                data-testid={`resource-activity-rail-${activity.id}`}
-                onClick={() => selectActivity(activity.id)}
-                type="button"
-              >
-                <DecorativeIcon icon={activity.icon} size={20} />
-                <strong>{activity.label}</strong>
-              </button>
-            );
-          })}
-        </nav>
-      ) : docked ? null : (
-        <button
-          aria-controls="resource-activity-drawer"
-          aria-expanded={drawerOpen}
-          aria-label={drawerOpen ? '收起资源工作区' : '打开资源工作区'}
-          className="resource-workspace-handle"
-          disabled={flaCharacterImportCommitting}
-          data-testid="resource-workspace-handle"
-          onClick={() => setDrawerOpen(!drawerOpen)}
-          type="button"
-        >
-          <span>{drawerOpen ? '‹' : '›'}</span>
-          <strong>资源</strong>
-        </button>
-      )}
       <div
         className="resource-activity-surface"
         data-testid="resource-activity-drawer"
         id="resource-activity-drawer"
       >
-        {docked && activeActivity === 'shots' ? (
+        {activeActivity === 'shots' ? (
           <div className="workbench-resource-bar workbench-shot-bar">
-            <nav className="workbench-resource-views" aria-label="编辑资源活动" data-testid="resource-activity-tabs">
-              {ACTIVITIES.map(activity => <button type="button" key={activity.id} data-activity={activity.id}
-                aria-pressed={activeActivity === activity.id} onClick={() => selectActivity(activity.id)}>{activity.label}</button>)}
-            </nav>
-            <button type="button" aria-label={primaryAction.label} title={primaryAction.label}
-              data-testid="resource-primary-action" onClick={primaryAction.onClick}>
+            {activityTabs}
+            <button type="button" aria-label={shotAction.label} title={shotAction.label}
+              data-testid="resource-primary-action" onClick={shotAction.run}>
               <DecorativeIcon icon={shotView === 'list' ? CirclePlus : ArrowLeft} size={16} />
             </button>
             {shotView === 'list' ? <button type="button" aria-label="从模板新建镜头" title="从模板新建镜头"
@@ -701,12 +363,9 @@ export function ResourceActivityDock({
               <DecorativeIcon icon={WandSparkles} size={16} />
             </button> : null}
           </div>
-        ) : docked && activeActivity === 'assets' ? (
+        ) : activeActivity === 'assets' ? (
           <div className="workbench-resource-bar">
-            <nav className="workbench-resource-views" aria-label="编辑资源活动" data-testid="resource-activity-tabs">
-              {ACTIVITIES.map(activity => <button type="button" key={activity.id} data-activity={activity.id}
-                aria-pressed={activeActivity === activity.id} onClick={() => selectActivity(activity.id)}>{activity.label}</button>)}
-            </nav>
+            {activityTabs}
             {assetView === 'browser' && <><button type="button" aria-label="导入素材" title="导入素材" data-testid="resource-primary-action" onClick={() => startImport('files')}>
               <DecorativeIcon icon={Plus} size={15} />
             </button>
@@ -724,173 +383,24 @@ export function ResourceActivityDock({
               </Menu.Portal>
             </Menu.Root></>}
           </div>
-        ) : !collapseLandscapeCharacterDetailHeader ? (
+        ) : (
           <div className="resource-activity-header">
-          <div
-            className="resource-activity-heading"
-            data-resource-header-layout={
-              showLandscapeCharacterListHeader
-                ? 'character-list-landscape'
-                : landscapeShotHeaderLayout
-                  ? landscapeShotHeaderLayout
-                  : undefined
-            }
-          >
-            {hideAssetBrowserHeading ||
-            useDirectLandscapeShotWorkspaceLabel ||
-            useDirectCharacterWorkspaceLabel ? null : (
-              <div>
-                {landscapePresentation ? (
-                  <h2 id="resource-activity-heading">{activeLabel}</h2>
-                ) : (
-                  <h2 id="resource-activity-heading">{activeLabel}工作区</h2>
-                )}
+            <div className="resource-activity-heading">
+              <h2 id="resource-activity-heading">角色工作区</h2>
+              <div className="resource-activity-header-actions">
+                <button className="resource-activity-primary-action" data-testid="resource-primary-action"
+                  disabled={flaCharacterImportCommitting} type="button"
+                  onClick={() => {
+                    if (!flaCharacterImportCommittingRef.current) setCharacterView(characterCreating ? 'list' : 'create');
+                  }}>
+                  {characterView === 'list' ? <DecorativeIcon icon={CirclePlus} size={18} /> : null}
+                  <span>{characterCreating ? '返回角色列表' : '新建角色'}</span>
+                </button>
               </div>
-            )}
-            <div
-              className="resource-activity-header-actions"
-              data-resource-action-group={
-                showLandscapeAssetActionGroup
-                  ? 'asset-browser-landscape'
-                  : hideLandscapeCharacterPrimaryAction
-                      ? 'character-detail-landscape'
-                      : showLandscapeCharacterListHeader
-                        ? 'character-list-landscape'
-                      : landscapeShotHeaderLayout
-                        ? landscapeShotHeaderLayout
-                        : undefined
-              }
-            >
-              {showCharacterCreateModeSelector ? (
-                <div
-                  className="character-create-mode-switch-slot"
-                  data-testid="character-create-mode-switch-slot"
-                  ref={setCharacterCreateModeSwitchTarget}
-                />
-              ) : hideLandscapeCharacterPrimaryAction ? null : (
-                  <button
-                    className={showLandscapeCharacterEntryActions
-                      ? 'resource-activity-character-entry'
-                      : 'resource-activity-primary-action'}
-                    data-resource-action={`${activeActivity}-${assetView === 'details' ? 'back' : primaryAction.label}`}
-                    data-resource-action-layout={
-                      showLandscapeAssetActionGroup
-                        ? 'asset-browser-landscape'
-                        : undefined
-                    }
-                    data-testid="resource-primary-action"
-                    disabled={flaCharacterImportCommitting}
-                    onClick={() => {
-                      if (!flaCharacterImportCommittingRef.current) {
-                        primaryAction.onClick();
-                      }
-                    }}
-                    type="button"
-                  >
-                    {showLandscapeCharacterEntryActions ? (
-                      <DecorativeIcon icon={Plus} size={16} />
-                    ) : showCreateIcon ? (
-                      <DecorativeIcon icon={CirclePlus} size={18} />
-                    ) : null}
-                    {activeActivity === 'assets' && assetView === 'browser' ? (
-                      <DecorativeIcon icon={Upload} size={18} />
-                    ) : null}
-                    <span>{primaryAction.label}</span>
-                  </button>
-                )}
-              {activeActivity === 'shots' && shotView === 'list' ? (
-                <button
-                  aria-label="快速创作"
-                  className="resource-activity-fla-action"
-                  data-resource-action="shots-auto-scene"
-                  data-testid="resource-shot-auto-scene"
-                  disabled={flaCharacterImportCommitting}
-                  onClick={() => {
-                    if (!flaCharacterImportCommittingRef.current) setShotView('auto-scene');
-                  }}
-                  type="button"
-                >
-                  <span>快速创作</span>
-                </button>
-              ) : null}
-              {showLandscapeAssetActionGroup ? (
-                <>
-                  <button
-                    aria-label="导入 FLA"
-                    className="resource-activity-fla-action"
-                    data-resource-action="assets-import-fla"
-                    data-testid="resource-asset-import-fla"
-                    disabled={flaCharacterImportCommitting}
-                    onClick={() => startImport('fla')}
-                    type="button"
-                  >
-                    <DecorativeIcon icon={FileArchive} size={18} />
-                    <span>导入 FLA</span>
-                  </button>
-                  <button
-                    aria-label="从其他工程导入"
-                    className="resource-activity-fla-action"
-                    data-resource-action="assets-import-project"
-                    data-testid="resource-asset-import-project"
-                    disabled={flaCharacterImportCommitting}
-                    onClick={() => startImport('project')}
-                    type="button"
-                  >
-                    <DecorativeIcon icon={FolderInput} size={18} />
-                    <span>从其他工程导入</span>
-                  </button>
-                </>
-              ) : null}
-              {docked ? null : (
-                <button
-                  aria-label="关闭资源工作区"
-                  className={`resource-activity-close${showCharacterCreateModeSelector ? ' resource-activity-create-close' : ''}`}
-                  data-testid="resource-activity-close"
-                  disabled={flaCharacterImportCommitting}
-                  onClick={() => {
-                    if (flaCharacterImportCommittingRef.current) return;
-                    if (activeActivity === 'assets') {
-                      setAssetReviewCloseRequest((value) => value + 1);
-                    }
-                    if (!setDrawerOpen(false)) return;
-                    setFlaCharacterImportAttempt(null);
-                    setFlaCharacterCommitState(false);
-                  }}
-                  type="button"
-                >
-                  {landscapePresentation ? '×' : '关闭'}
-                </button>
-              )}
             </div>
+            {activityTabs}
           </div>
-          {hideLocalActivityTabs ? null : (
-            <nav
-              aria-label="编辑资源活动"
-              className="resource-activity-tabs"
-              data-testid="resource-activity-tabs"
-            >
-              {ACTIVITIES.map((activity) => (
-                <button
-                  aria-controls="resource-activity-panel"
-                  aria-pressed={activeActivity === activity.id}
-                  disabled={flaCharacterImportCommitting}
-                  className={
-                    activeActivity === activity.id
-                      ? 'resource-activity-tab-active'
-                      : ''
-                  }
-                  data-activity={activity.id}
-                  key={activity.id}
-                  onClick={() => selectActivity(activity.id)}
-                  type="button"
-                >
-                  {activity.label}
-                </button>
-              ))}
-            </nav>
-          )}
-          </div>
-        ) : null}
+        )}
         <div className="resource-activity-body">
           <div
             aria-live="polite"
@@ -906,31 +416,24 @@ export function ResourceActivityDock({
             data-testid="resource-activity-panel"
             id="resource-activity-panel"
           >
-            {(docked || activeActivity === 'assets') && (
-              <div className={docked ? 'workbench-asset-owner' : undefined} hidden={activeActivity !== 'assets'}>
+            <div className="workbench-asset-owner" hidden={activeActivity !== 'assets'}>
               <AssetLibrary
                 actionLibraryRequest={actionLibraryRequest}
-                closeRequestToken={assetReviewCloseRequest}
-                compactImport={docked}
-                mediaPreviewAvailable={activeActivity === 'assets' && surfaceOpen && panelVisible && !playbackActive}
+                compactImport
+                mediaPreviewAvailable={activeActivity === 'assets' && panelVisible && !playbackActive}
                 onPreviewDraft={onPreviewDraft}
                 crossProjectImportRequestToken={assetCrossProjectImportRequest}
                 flaReviewRequestToken={assetFlaReviewRequest}
-                hideHeading={hideLocalActivityTabs}
                 importRequestToken={assetImportRequest}
                 onImportGraphicInstance={onImportGraphicInstance}
                 onCreateCharacterFromGraphic={onCreateCharacterFromGraphic}
                 onGraphicCharacterCreated={handleGraphicCharacterCreated}
                 onViewChange={setAssetView}
-                presentation={landscapePresentation ? 'landscape' : 'default'}
                 snapshot={snapshot}
                 view={assetView}
-                showFlaAction={
-                  !docked && !landscapePresentation
-                }
+                showFlaAction={false}
               />
-              </div>
-            )}
+            </div>
             {shotsMounted ? (
               <div
                 className="resource-shots-host"
@@ -939,13 +442,10 @@ export function ResourceActivityDock({
               >
                 <ShotManager
                   active={activeActivity === 'shots'}
-                  hideHeading={docked || hideLocalActivityTabs}
+                  hideHeading
                   onViewChange={setShotView}
                   panelVisible={panelVisible}
                   playbackActive={playbackActive}
-                  presentation={
-                    docked ? 'docked' : landscapePresentation ? 'landscape' : 'default'
-                  }
                   inlineCreateRequestToken={shotInlineCreateRequest}
                   snapshot={snapshot}
                   templateCreateRequestToken={shotTemplateCreateRequest}
@@ -956,10 +456,9 @@ export function ResourceActivityDock({
             {activeActivity === 'characters' ? (
               <CharacterManager
                 libraryBrowseState={characterLibraryBrowseState}
-                floatEnabled={drawerOpen && panelVisible}
+                floatEnabled={panelVisible}
                 adaptivePartsActionsRef={adaptivePartsActionsRef}
                 flaCharacterImportAttempt={flaCharacterImportAttempt}
-                hideHeading={landscapePresentation}
                 onCreateGenesisActor={onCreateGenesisActor}
                 onCloseFlaCharacterImport={closeFlaCharacterImport}
                 onCreateFlaCharacter={onCreateFlaCharacter}
@@ -979,16 +478,8 @@ export function ResourceActivityDock({
                 onConsumeExternalCreatedCharacter={() => setPendingExternalAdaptiveCharacter(null)}
                 onFlaCharacterCommitStateChange={setFlaCharacterCommitState}
                 onViewChange={setCharacterView}
-                presentation={
-                  landscapePresentation ? 'landscape' : 'default'
-                }
                 snapshot={snapshot}
                 view={characterView}
-                modeSwitchTarget={
-                  showCharacterCreateModeSelector
-                    ? characterCreateModeSwitchTarget
-                    : null
-                }
                 onStartFlaCharacterImport={
                   onCreateFlaCharacter
                     ? startCharacterImportFromCreate
@@ -997,8 +488,7 @@ export function ResourceActivityDock({
                 onCloseDrawer={() => {
                   // This is the character owner's approved exit, not the
                   // Dockview tab close (which is guarded during editing).
-                  if (docked) setCharacterView('list');
-                  else setDrawerOpen(false);
+                  setCharacterView('list');
                 }}
               />
             ) : null}

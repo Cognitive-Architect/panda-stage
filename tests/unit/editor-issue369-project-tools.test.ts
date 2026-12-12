@@ -9,16 +9,12 @@ function source(path: string): string {
 
 describe('Issue #369 landscape Project Tools launcher', () => {
   it('keeps Project Tools content while relocating it to the unified right host', () => {
-    const left = source('src/renderer/shell/LeftWorkspace.tsx');
     const dock = source('src/renderer/shell/ResourceActivityDock.tsx');
     const right = source('src/renderer/shell/RightWorkspace.tsx');
     const drawer = source('src/renderer/shell/ProjectToolsDrawer.tsx');
 
-    expect(left).not.toContain('<ProjectToolsDrawer');
-    expect(left).not.toContain('<details');
-    expect(left).not.toContain('landscape-project-tools');
     expect(dock).not.toContain('resource-activity-rail-project-tools');
-    expect(right).toContain('<ProjectToolsDrawer');
+    expect(right.match(/<ProjectToolsDrawer\b/gu)).toHaveLength(1);
     expect(right).toContain("{ id: 'tools', label: '工具', icon: Wrench }");
     expect(drawer).toContain('data-testid="project-tools-drawer"');
     expect(drawer).toContain('data-testid="project-tools-close"');

@@ -110,16 +110,12 @@ function TransformHarness({ compact = true }: { compact?: boolean }) {
   });
 }
 
-const TimelineDockView = TimelineDock as React.FunctionComponent<{
-  presentation?: 'landscape' | 'portrait';
-}>;
-
 function TimelineHarness() {
   useSyncExternalStore(editorProjectStore.subscribe, editorProjectStore.getSnapshot);
   return createElement(
     PendingDialoguePlacementProvider,
     null,
-    createElement(TimelineDockView, { presentation: 'landscape' }),
+    createElement(TimelineDock),
   );
 }
 

@@ -15,8 +15,6 @@ describe('Issue #359 portrait Timeline polish', () => {
     const sheet = source('src/renderer/features/dialogue/DialogueSheet.tsx');
 
     for (const icon of [
-      'ChevronDown',
-      'ChevronUp',
       'Clock3',
       'MessageSquareText',
       'Volume2',
@@ -28,7 +26,6 @@ describe('Issue #359 portrait Timeline polish', () => {
     expect(timeline).toContain('timeline-lane-label-text');
     expect(timeline).toContain('data-testid="timeline-zoom-in"');
     expect(timeline).toContain('data-testid="timeline-zoom-out"');
-    expect(timeline).toContain('data-testid="timeline-collapse"');
     expect(sheet).toContain('<ArrowLeft');
     expect(sheet).toContain('<Plus');
     expect(sheet).toContain('data-testid="dialogue-authoring-open"');

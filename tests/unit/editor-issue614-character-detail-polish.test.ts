@@ -117,10 +117,9 @@ function detailMarkup({
 }
 
 describe('Issue #614 Character Detail polish', () => {
-  it('balances the workspace switcher to its two or three destinations', () => {
+  it('exposes all three character workspaces', () => {
     const singleImageMarkup = detailMarkup();
     const compositeMarkup = detailMarkup({ composite: true });
-    const styles = readOrderedStylesheetSource();
 
     expect(singleImageMarkup).toContain('data-workspace-count="3"');
     expect(compositeMarkup).toContain('data-workspace-count="3"');
@@ -129,10 +128,6 @@ describe('Issue #614 Character Detail polish', () => {
         /data-testid="character-workspace-(?:assembly|expressions|settings)-tab"/gu,
       ),
     ).toHaveLength(3);
-    expect(styles).toContain(
-      ".character-workspace-switcher[data-workspace-count='3']",
-    );
-    expect(styles).toContain('grid-template-columns: repeat(3, minmax(0, 1fr));');
   });
 
   it('uses one selected-object surface grammar and keeps Mouth clear in a separate target', () => {
@@ -233,9 +228,8 @@ describe('Issue #614 Character Detail polish', () => {
 });
 
 describe('Issue #616 Character Detail assembly visual hierarchy', () => {
-  it('keeps navigation and identity light while preserving their actions and touch targets', () => {
+  it('keeps navigation and identity controls reachable', () => {
     const markup = detailMarkup({ composite: true, withAssemblyDraft: true });
-    const styles = readOrderedStylesheetSource();
 
     expect(markup).toContain('aria-label="返回角色列表"');
     expect(markup).toContain('aria-label="关闭角色抽屉"');
@@ -246,10 +240,6 @@ describe('Issue #616 Character Detail assembly visual hierarchy', () => {
     expect(markup).toContain(
       'aria-controls="character-workspace-assembly" aria-pressed="true"',
     );
-    expect(styles).toContain('grid-template-columns: 56px minmax(0, 1fr);');
-    expect(styles).toContain('width: 44px;\n  min-width: 44px;\n  min-height: 44px;');
-    expect(styles).toContain(".character-workspace-switcher[data-workspace-count='3']");
-    expect(styles).toContain('min-height: 40px;');
   });
 
   it('leaves one asset surface per group and removes redundant Mouth empty-state copy', () => {

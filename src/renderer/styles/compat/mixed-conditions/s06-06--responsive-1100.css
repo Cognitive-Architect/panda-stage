@@ -43,34 +43,6 @@
     background: transparent;
   }
 
-  .resource-workspace-handle {
-    position: absolute;
-    z-index: 32;
-    top: 0;
-    left: 0;
-    display: grid;
-    width: 52px;
-    height: 100%;
-    min-height: 52px;
-    padding: 8px 3px;
-    border: 1px solid rgb(127 199 148 / 34%);
-    border-radius: 12px;
-    color: #d8f2df;
-    background: #142019;
-    place-items: center;
-    gap: 4px;
-  }
-
-  .resource-workspace-handle span {
-    font-size: 22px;
-    line-height: 1;
-  }
-
-  .resource-workspace-handle strong {
-    font-size: 10px;
-    writing-mode: vertical-rl;
-  }
-
   .resource-activity-surface {
     position: absolute;
     z-index: 30;
@@ -87,25 +59,6 @@
       opacity 120ms ease,
       transform 120ms ease,
       visibility 120ms ease;
-  }
-
-  .resource-activity-dock:not(.resource-activity-dock-open)
-    .resource-activity-surface {
-    visibility: hidden;
-    opacity: 0;
-    pointer-events: none;
-    transform: translateX(-8px);
-  }
-
-  .resource-activity-dock-open .resource-workspace-handle {
-    visibility: hidden;
-    pointer-events: none;
-  }
-
-  .resource-activity-close {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
   }
 
   .resource-activity-heading {
@@ -150,38 +103,6 @@
     background: transparent;
   }
 
-  .right-inspector-measurement-hook {
-    display: none;
-  }
-
-  .inspector-rail-handle {
-    position: absolute;
-    z-index: 32;
-    top: 0;
-    right: 0;
-    display: grid;
-    width: 52px;
-    height: 100%;
-    min-height: 52px;
-    padding: 8px 3px;
-    border: 1px solid rgb(127 199 148 / 34%);
-    border-radius: 12px;
-    color: #d8f2df;
-    background: #142019;
-    place-items: center;
-    gap: 4px;
-  }
-
-  .inspector-rail-handle:focus-visible {
-    outline: 2px solid #7fd398;
-    outline-offset: 2px;
-  }
-
-  .inspector-rail-handle strong {
-    font-size: 10px;
-    writing-mode: vertical-rl;
-  }
-
   .right-inspector-drawer {
     position: absolute;
     z-index: 30;
@@ -203,18 +124,6 @@
       opacity 120ms ease,
       transform 120ms ease,
       visibility 120ms ease;
-  }
-
-  .right-inspector:not(.right-inspector-drawer-open) .right-inspector-drawer {
-    visibility: hidden;
-    opacity: 0;
-    pointer-events: none;
-    transform: translateX(8px);
-  }
-
-  .right-inspector-drawer-open .inspector-rail-handle {
-    visibility: hidden;
-    pointer-events: none;
   }
 
 }
@@ -245,8 +154,7 @@
     grid-template-columns: 1fr;
   }
 
-  .shot-workspace,
-  .shot-editor-body {
+  .shot-workspace {
     grid-template-columns: 1fr;
   }
 

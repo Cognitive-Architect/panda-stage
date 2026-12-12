@@ -70,12 +70,10 @@ describe('Issue #363 landscape Asset Library presentation', () => {
     expect(markup).toContain('draggable="true"');
   });
 
-  it('scopes the visual polish to landscape without changing the existing owners', () => {
+  it('keeps formal asset import and filtering on their original owners', () => {
     const dock = source('src/renderer/shell/ResourceActivityDock.tsx');
     const library = source('src/renderer/features/assets/AssetLibrary.tsx');
 
-    expect(dock).toContain('showLandscapeAssetActionGroup');
-    expect(dock).toContain("data-resource-action-group=");
     expect(dock).toContain('setAssetFlaReviewRequest');
     expect(dock).toContain('importRequestToken={assetImportRequest}');
     expect(dock).toContain('showFlaAction=');

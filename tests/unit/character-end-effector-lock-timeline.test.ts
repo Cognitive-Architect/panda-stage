@@ -12,7 +12,7 @@ import {
 import { PendingDialoguePlacementProvider } from '../../src/renderer/features/timeline/PendingDialoguePlacement';
 import { TimelineDock } from '../../src/renderer/features/timeline/TimelineDock';
 import { timelineUiStore } from '../../src/renderer/features/timeline/timelineUiStore';
-import { RightInspector, type RightInspectorProps } from '../../src/renderer/shell/RightInspector';
+import { RightInspector } from '../../src/renderer/shell/RightInspector';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { selectionStore } from '../../src/renderer/stores/selectionStore';
 import { shotStore } from '../../src/renderer/stores/shotStore';
@@ -110,10 +110,7 @@ function EditorHarness(): React.ReactElement {
     createElement(
       Fragment,
       null,
-      createElement<RightInspectorProps>(RightInspector, {
-        embedded: true,
-        shellMode: 'landscape',
-      }),
+      createElement(RightInspector, { layerListDocked: true }),
       createElement(TimelineDock),
     ),
   );

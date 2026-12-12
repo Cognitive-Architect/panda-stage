@@ -48,14 +48,13 @@ describe('#1637 F002 copy cleanup on actual workbench components', () => {
     vi.unstubAllGlobals();
   });
 
-  it('keeps a specific resource heading, named navigation and its real action in the noncompact host', async () => {
+  it('keeps a specific resource heading, named navigation and its real action in the workbench', async () => {
     await render(createElement<ResourceActivityDockProps>(ResourceActivityDock, {
       snapshot: editorProjectStore.getSnapshot()!,
-      drawerOpen: true,
     }));
     const dock = element('resource-activity-dock');
-    expect(dock.getAttribute('aria-labelledby')).toBe('resource-activity-heading');
-    expect(dock.querySelector('#resource-activity-heading')?.textContent).toBe('镜头工作区');
+    await act(async () => dock.querySelector<HTMLButtonElement>('[data-activity="shots"]')!.click());
+    expect(dock.getAttribute('aria-label')).toBe('镜头工作区');
     expect(dock.querySelector('.resource-activity-heading .eyebrow')).toBeNull();
     expect(dock.querySelector('nav[aria-label="编辑资源活动"]')).not.toBeNull();
     expect(element('resource-primary-action')).not.toBeNull();
@@ -86,9 +85,9 @@ describe('#1637 F002 copy cleanup on actual workbench components', () => {
 
   it('preserves the semantic Properties heading and create action while keeping only one selection instruction', async () => {
     await render(createElement<RightInspectorProps>(RightInspector, {
-      embedded: true,
+
       layerListDocked: true,
-      shellMode: 'landscape',
+
     }));
     const inspector = element('right-inspector');
     expect(inspector.getAttribute('aria-labelledby')).toBe('right-inspector-heading');
@@ -99,7 +98,7 @@ describe('#1637 F002 copy cleanup on actual workbench components', () => {
     expect(element('right-inspector-empty-state').textContent).toBe('在画布或图层列表中选择对象。');
 
     await render(createElement<RightInspectorProps>(RightInspector, {
-      embedded: true, shellMode: 'landscape', onDrawerOpenChange: vi.fn(),
+      onClose: vi.fn(),
     }));
     expect(inspector.querySelector('#right-inspector-heading')?.classList.contains('sr-only')).toBe(false);
     expect(element('inspector-inline-close').getAttribute('aria-label')).toBe('关闭属性');

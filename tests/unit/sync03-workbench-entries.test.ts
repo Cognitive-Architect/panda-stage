@@ -57,8 +57,6 @@ describe('SYNC-03 workbench entries', () => {
     act(() => {
       root.render(
         createElement(ResourceActivityDock, {
-          docked: true,
-          drawerOpen: true,
           snapshot: before,
         }),
       );
@@ -122,7 +120,6 @@ describe('SYNC-03 workbench entries', () => {
           createElement(
             RightWorkspace,
             {
-              docked: true,
               autoCameraEnabled: false,
               onAutoCameraChange: () => undefined,
             },

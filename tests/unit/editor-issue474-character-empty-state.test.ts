@@ -54,13 +54,11 @@ describe('Issue #475/#478 landscape Character empty state', () => {
     );
   });
 
-  it('keeps the approved list header/action seam and scopes visual treatment', () => {
-    const dock = source('src/renderer/shell/ResourceActivityDock.tsx');
+  it('loads the illustration through the bundle and retains distinct source validation', () => {
     const list = source(
       'src/renderer/features/characters/CharacterList.tsx',
     );
 
-    expect(dock).toContain('character-list-landscape');
     expect(list).toContain("presentation === 'landscape' && mode === 'list'");
     expect(list).toContain(
       "import characterEmptyNormal from './assets/character-empty-normal.png';",

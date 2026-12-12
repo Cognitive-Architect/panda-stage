@@ -30,7 +30,7 @@ import {
   resolveSummaryKeySelectionState,
 } from '../../../../src/renderer/features/timeline/dopeSheetSelection';
 import { PendingDialoguePlacementProvider } from '../../../../src/renderer/features/timeline/PendingDialoguePlacement';
-import { TimelineDock, type TimelineDockProps } from '../../../../src/renderer/features/timeline/TimelineDock';
+import { TimelineDock } from '../../../../src/renderer/features/timeline/TimelineDock';
 import { timelineUiStore } from '../../../../src/renderer/features/timeline/timelineUiStore';
 import { editorProjectStore } from '../../../../src/renderer/stores/EditorProjectStore';
 import {
@@ -400,10 +400,7 @@ describe('P5-S02 formal selectionStore, summary partial state, hidden selection 
           createElement(
             PendingDialoguePlacementProvider,
             null,
-            createElement(
-              TimelineDock as React.ComponentType<{ docked?: boolean; presentation?: 'desktop' }>,
-              { docked: true, presentation: 'desktop' },
-            ),
+            createElement(TimelineDock),
           ),
         );
       });
@@ -460,7 +457,7 @@ describe('#1636 Dope Sheet selection scaling', () => {
     try {
       await act(async () => {
         root.render(createElement(PendingDialoguePlacementProvider, null,
-          createElement<TimelineDockProps>(TimelineDock, { docked: true, presentation: 'desktop' })));
+          createElement(TimelineDock)));
       });
       act(() => { addMarker(IDS.layerAsset, 42); });
       act(() => { addMarker(IDS.layerAsset, end); });
