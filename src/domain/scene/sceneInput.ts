@@ -50,6 +50,8 @@ export interface SceneDraftBlock {
   /** 1-based block index in the structured input. */
   readonly index: number;
   readonly shotName: string;
+  /** Editor-only row: its contents are addressable, but it cannot be staged. */
+  readonly invalidHeader?: true;
   readonly templateName?: string;
   readonly durationMs: number;
   readonly durationExplicit: boolean;
@@ -90,6 +92,8 @@ export interface ParseStructuredSceneOptions {
   readonly allowExtraSections?: readonly string[];
   /** Default shot duration in ms when `时长` is omitted. Defaults to 3000. */
   readonly defaultDurationMs?: number;
+  /** Keep otherwise readable draft rows while the name or duration is incomplete. */
+  readonly retainInvalidHeaderDrafts?: boolean;
 }
 
 export interface ParseStructuredSceneResult {
@@ -425,7 +429,10 @@ export function parseStructuredSceneBlocks(
     let blockHasFatalIssue = false;
 
     for (const line of lines) {
-      const parsed = splitFieldLine(line.text);
+      const parsed = splitFieldLine(line.text) ?? (
+        options.retainInvalidHeaderDrafts && (line.text === '镜头' || line.text === '时长')
+          ? { label: line.text, value: '' } : null
+      );
       if (parsed && extraSectionNames.has(parsed.label)) {
         activeExtraSection = parsed.label;
         if (!extraSections[activeExtraSection]) {
@@ -493,7 +500,8 @@ export function parseStructuredSceneBlocks(
     }
 
     const shotField = fields.get('镜头');
-    if (!shotField || !shotField.value) {
+    let invalidHeader = !shotField?.value;
+    if (invalidHeader) {
       issues.push({
         code: shotField ? 'EMPTY_FIELD' : 'MISSING_FIELD',
         message: `镜头 ${blockIndex} 缺少有效的「镜头」名称。`,
@@ -501,13 +509,12 @@ export function parseStructuredSceneBlocks(
         lineNumber: shotField?.lineNumber,
         field: '镜头',
       });
-      blockHasFatalIssue = true;
     }
 
     let durationMs = defaultDurationMs;
     let durationExplicit = false;
     const durationField = fields.get('时长');
-    if (durationField && durationField.value) {
+    if (durationField && (durationField.value || options.retainInvalidHeaderDrafts)) {
       const parsedDuration = parseDurationMs(durationField.value);
       if (parsedDuration === null) {
         issues.push({
@@ -517,14 +524,14 @@ export function parseStructuredSceneBlocks(
           lineNumber: durationField.lineNumber,
           field: '时长',
         });
-        blockHasFatalIssue = true;
+        invalidHeader = true;
       } else {
         durationMs = parsedDuration;
         durationExplicit = true;
       }
     }
 
-    if (blockHasFatalIssue || !shotField?.value) {
+    if (blockHasFatalIssue || (invalidHeader && !options.retainInvalidHeaderDrafts)) {
       continue;
     }
 
@@ -556,7 +563,8 @@ export function parseStructuredSceneBlocks(
 
     blocks.push({
       index: blockIndex,
-      shotName: shotField.value,
+      shotName: shotField?.value ?? '',
+      ...(invalidHeader ? { invalidHeader: true } : {}),
       ...(fields.get('模板')?.value ? { templateName: fields.get('模板')!.value } : {}),
       durationMs,
       durationExplicit,

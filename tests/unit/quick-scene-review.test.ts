@@ -8,6 +8,7 @@ import { AutoScenePanel } from '../../src/renderer/features/shots/AutoScenePanel
 import { GenesisScriptContext, type GenesisScriptActions } from '../../src/renderer/features/shots/GenesisScriptContext';
 import { GenesisActorCreationController } from '../../src/renderer/features/characters/createGenesisActor';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { scenePreviewStore } from '../../src/renderer/stores/scenePreviewStore';
 import type { GenesisScriptCommitResponse } from '../../src/shared/genesis-script-api';
 import { buildProject, IDS } from './domain/testProject';
 
@@ -244,5 +245,82 @@ it('keeps drafts isolated from incremental update text and locks creation throug
     expect(editorProjectStore.getSnapshot()!.project.shots.at(-1)?.name).toBe('待生成甲');
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
     expect(calls).toBe(4);
+  } finally { await ui.close(); }
+});
+
+it('keeps a template draft configured through invalid header input without generating it or touching the other shot', async () => {
+  const fixture = buildProject();
+  const art = fixture.assets.find(asset => asset.id === IDS.assetBg)!;
+  const lamp = { ...art, id: crypto.randomUUID(), name: '灯笼' };
+  const voice = { id: crypto.randomUUID(), kind: 'audio' as const, mimeType: 'audio/wav' as const,
+    name: '店门录音', relativePath: 'assets/audio/open.wav', sha256: 'a'.repeat(64), durationMs: 600 };
+  const project = new ShotService().saveShotTemplate({ ...fixture, assets: [...fixture.assets, lamp, voice] }, IDS.shot, { name: '店面' });
+  const ui = await open(project);
+  const extraShot = '镜头：正常镜头\n时长：2s\n对白：旁白：其他镜头。';
+  const source = [
+    '镜头：旧店名\n时长：3s\n模板：店面\n出场：伙计\n道具：招牌',
+    '对白：\n伙计：欢迎。\n伙计：请进。',
+    '表演：\n2｜移动｜目标=道具2｜x=350｜y=250\n镜头时间=2100ms｜淡入｜目标=道具2',
+  ].join('\n') + '\n---\n' + extraShot;
+  const choose = async (label: string, name: string) => {
+    await ui.click(ui.get(`button[aria-label^="${label}："]`));
+    await ui.click(ui.button(name, ui.get(`ul[aria-label="${label}"]`)));
+  };
+  const x = async (name: string, value: string) => {
+    const field = ui.get<HTMLInputElement>(`input[aria-label="${name} X"]`);
+    await act(async () => { field.focus(); field.value = value; field.blur(); });
+  };
+  try {
+    await ui.click(ui.button('剧本文本'));
+    await ui.author(source);
+    await choose('角色 熊猫', '熊猫 · 生气');
+    await choose('角色 伙计', '熊猫 · 正常');
+    await choose('道具 招牌', '灯笼');
+    await x('道具', '111');
+    await x('灯笼', '777');
+    await act(async () => {
+      const select = ui.get<HTMLSelectElement>('[aria-label="第 1 句配音选择"]');
+      select.value = voice.id; select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await act(async () => setText(ui.get('[aria-label="第 2 句对白时长（毫秒）"]'), '430'));
+    await ui.click(ui.get('[aria-label="包含表演 镜头时间=2100ms｜淡入｜目标=道具2"]'));
+    await ui.click(ui.get('[aria-label="包含镜头 正常镜头"]'));
+    await ui.author(source.replace('镜头：旧店名', '镜头：'));
+    expect(ui.get('[data-testid="auto-scene-parse-issues"]').textContent).toContain('缺少有效');
+    expect(ui.confirm().disabled).toBe(true);
+    await ui.author(ui.input().value.replace('镜头：\n', '镜头：新\n'));
+    await ui.author(ui.input().value.replace('镜头：新\n', '镜头：新店名\n'));
+    await ui.author(ui.input().value.replace('时长：3s', '时长：'));
+    expect(ui.get('[data-testid="auto-scene-parse-issues"]').textContent).toContain('时长');
+    await ui.author(ui.input().value.replace('时长：\n', '时长：1x\n'));
+    expect(ui.get('[data-testid="auto-scene-parse-issues"]').textContent).toContain('时长');
+    expect(ui.confirm().disabled).toBe(true);
+    await ui.click(ui.get('[aria-label="包含镜头 正常镜头"]'));
+    expect(ui.get<HTMLButtonElement>('[data-testid="auto-scene-preview-1"]').disabled).toBe(true);
+    await ui.click(ui.get('[data-testid="auto-scene-preview-2"]'));
+    expect(scenePreviewStore.getSnapshot()?.previewShotName).toBe('正常镜头');
+    await ui.click(ui.confirm());
+    expect(editorProjectStore.getSnapshot()!.project.shots.at(-1)?.name).toBe('正常镜头');
+    expect(ui.input().value).not.toContain(extraShot);
+    expect(ui.input().value).toContain('2｜移动｜目标=道具2');
+    await ui.author(ui.input().value.replace('时长：1x', '时长：4s'));
+    expect(ui.get<HTMLInputElement>('[aria-label="包含表演 镜头时间=2100ms｜淡入｜目标=道具2"]').checked).toBe(false);
+    expect(ui.get<HTMLInputElement>('[aria-label="第 2 句对白时长（毫秒）"]').value).toBe('430');
+    expect(ui.get<HTMLSelectElement>('[aria-label="第 1 句配音选择"]').value).toBe(voice.id);
+    await ui.click(ui.confirm());
+    const saved = editorProjectStore.getSnapshot()!.project;
+    const shot = saved.shots.at(-1)!;
+    expect(shot).toMatchObject({ name: '新店名', durationMs: 4000 });
+    expect(shot.layers.find(row => row.name === '角色')?.source).toMatchObject({ expressionId: IDS.expressionAngry });
+    expect(shot.layers.find(row => row.name === '道具')?.x).toBe(111);
+    expect(shot.audioClips).toEqual([expect.objectContaining({ assetId: voice.id })]);
+    expect(shot.dialogues[1]!.endMs - shot.dialogues[1]!.startMs).toBe(430);
+    expect(shot.timelineEvents).toEqual([expect.objectContaining({ type: 'move', startMs: shot.dialogues[1]!.startMs })]);
+    expect(shot.layers.find(row => row.id === shot.timelineEvents[0]!.layerId)).toMatchObject({
+      source: { kind: 'asset', assetId: lamp.id }, x: 777,
+    });
+    expect(saved.shotTemplates).toEqual(project.shotTemplates);
+    expect(saved.characters).toEqual(project.characters);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(2);
   } finally { await ui.close(); }
 });

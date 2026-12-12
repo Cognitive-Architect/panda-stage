@@ -87,6 +87,8 @@ export interface ScriptPerformanceOverrides {
   readonly scene?: ScenePlanOverrides;
   /** Quick workspace: valid lines without a voice or explicit duration enter the formal pending lane. */
   readonly pendingUnvoiced?: boolean;
+  /** Quick workspace: keep draft row addresses during a temporary header error. */
+  readonly retainInvalidHeaderDrafts?: boolean;
   /** Explicit subtitle duration in ms, only for rows without audio. */
   readonly dialogueDurationByDraftRowId?: Readonly<Record<string, number>>;
   /** Per stable `draftRowId` manual audio pick / source range. */
@@ -476,6 +478,7 @@ export function planScriptPerformance(
   const createId = options.createId ?? (() => crypto.randomUUID());
 
   const parsedScenes = parseScriptSceneInput(rawInput, {
+    retainInvalidHeaderDrafts: overrides.retainInvalidHeaderDrafts,
     ...(options.defaultDurationMs !== undefined ? { defaultDurationMs: options.defaultDurationMs } : {}),
   });
   // Stage first: explicit cast remaps must carry the same logical identity
@@ -506,14 +509,24 @@ export function planScriptPerformance(
   });
 
   // Step 1: Stable draft-row reconciliation (WF-01)
-  const dialogueSeeds: DialogueDraftRowSeed[] = parsed.dialogues.map((line) => ({
-    sourceLineNumber: line.sourceLineNumber,
-    logicalOrdinal: line.ordinal,
-    text: line.text || line.raw,
-    speakerType: line.speakerType,
-    ...(line.characterId ? { characterId: line.characterId } : {}),
-    speakerName: line.speakerName,
-  }));
+  const parked = (blockIndex: number) => overrides.retainInvalidHeaderDrafts && !placedByBlock.get(blockIndex)?.applicable;
+  const mappedByLine = overrides.retainInvalidHeaderDrafts && options.previousDialogueRowsAreMapped
+    ? new Map(options.previousDialogueRows?.map(row => [row.sourceLineNumber, row])) : undefined;
+  const dialogueSeeds: DialogueDraftRowSeed[] = parsed.dialogues.map(line => {
+    const text = line.text || line.raw;
+    const prior = parked(line.blockIndex) ? mappedByLine?.get(line.sourceLineNumber) : undefined;
+    // A blocked draft has no placed speaker, so don't let an unresolved alias
+    // erase its already-mapped row. It is revalidated when the shot can be staged.
+    if (prior && prior.logicalOrdinal === line.ordinal && prior.text === text) return prior;
+    return {
+      sourceLineNumber: line.sourceLineNumber,
+      logicalOrdinal: line.ordinal,
+      text,
+      speakerType: line.speakerType,
+      ...(line.characterId ? { characterId: line.characterId } : {}),
+      speakerName: line.speakerName,
+    };
+  });
   const reconciledDraftRows = reconcileDialogueDraftRows(
     options.previousDialogueRows ?? [],
     dialogueSeeds,
@@ -532,7 +545,7 @@ export function planScriptPerformance(
   const matchRequests: DialogueAudioMatchRequest[] = [];
   const activeManualByDraftRowId = new Map<string, ScriptDialogueAudioOverride>();
   parsed.dialogues.forEach((line, index) => {
-    if (line.parseIssue) return;
+    if (line.parseIssue || parked(line.blockIndex)) return;
     const draftRow = reconciledDraftRows[index]!;
     const speakerKey = dialogueDraftSpeakerKey(draftRow);
     const rawManual = overrides.audioByDraftRowId?.[draftRow.draftRowId];

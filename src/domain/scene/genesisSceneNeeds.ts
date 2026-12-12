@@ -18,12 +18,14 @@ export type GenesisSceneNeed =
  * dialogue speakers. Speech alone never invents or stages a character. */
 export function collectGenesisSceneNeeds(
   project: Project, script: string, overrides: ScenePlanOverrides = {}, defaultDurationMs?: number,
+  retainInvalidHeaderDrafts = false,
 ): GenesisSceneNeed[] {
   const roles = new Map<string, GenesisActorInput>();
   const scenery = new Map<string, Extract<GenesisSceneNeed, { kind: 'background' | 'prop' }>>();
   const names = new Set(project.shots.map(shot => normalizeSceneResourceName(shot.name)));
-  const { blocks } = parseScriptSceneInput(script, { defaultDurationMs });
+  const { blocks } = parseScriptSceneInput(script, { defaultDurationMs, retainInvalidHeaderDrafts });
   for (const block of blocks) {
+    if (block.invalidHeader) continue;
     const choice = overrides[block.index];
     const name = normalizeSceneResourceName(choice?.shotName ?? block.shotName);
     const template = findSceneTemplate(project, block, choice);

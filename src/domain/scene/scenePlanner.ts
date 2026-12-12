@@ -556,19 +556,16 @@ export function planAutoScenes(
     }
 
     // Block-level fatal checks: empty/conflicting shot name or invalid duration.
-    let blockBlocked = false;
+    let blockBlocked = Boolean(draft.invalidHeader);
     const normalizedShotName = normalizeSceneResourceName(shotName);
-    if (!shotName) {
+    if (!blockBlocked && !shotName) {
       issues.push({
         severity: 'error',
         scope: 'block',
         message: `镜头 ${draft.index} 名称不能为空。`,
       });
       blockBlocked = true;
-    } else if (
-      existingShotNames.has(normalizedShotName) ||
-      batchShotNames.has(normalizedShotName)
-    ) {
+    } else if (!blockBlocked && (existingShotNames.has(normalizedShotName) || batchShotNames.has(normalizedShotName))) {
       issues.push({
         severity: 'error',
         scope: 'block',

@@ -66,11 +66,12 @@ const DraftRow = z.object({
 
 export const GenesisScriptPlanRequestSchema = AssetImportProjectRequestSchema.extend({
   openInstanceId: z.number().int().positive(),
-  script: z.string().trim().min(1).max(32000),
+  script: z.string().max(32000).refine(script => Boolean(script.trim()), '剧本不能为空。'),
   defaultDurationMs: Ms.optional(),
   speechPace: z.number().min(0.5).max(2).optional(),
   extendShotForPerformance: z.boolean().optional(),
   pendingUnvoiced: z.boolean().optional(),
+  retainInvalidHeaderDrafts: z.boolean().optional(),
   scene: GenesisSceneOverridesSchema.optional(),
   audioByDraftRowId: z.record(RowId, AudioOverride).optional(),
   dialogueDurationByDraftRowId: z.record(RowId, Ms.min(1)).optional(),
@@ -80,7 +81,9 @@ export const GenesisScriptPlanRequestSchema = AssetImportProjectRequestSchema.ex
   previousDialogueRows: z.array(DraftRow).max(4000).optional(),
   previousDialogueRowsAreMapped: z.boolean().optional(),
   update: GenesisScriptUpdateRequestSchema.optional(),
-}).strict();
+}).strict().transform(request => request.retainInvalidHeaderDrafts
+  // Quick draft bindings address actual source lines, including leading blanks.
+  ? request : { ...request, script: request.script.trim() });
 
 export const GenesisScriptCommitRequestSchema = AssetImportProjectRequestSchema.extend({
   openInstanceId: z.number().int().positive(),

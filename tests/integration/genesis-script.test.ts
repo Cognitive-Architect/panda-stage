@@ -588,3 +588,30 @@ it('provisions new template cast and props using the combined planned slots rath
   expect(editor.undo()).toBe(true);
   expect(editor.getSnapshot()!.project.shots).toEqual(before.project.shots);
 });
+
+it('keeps invalid quick rows addressable through IPC without staging them or changing valid dialogue ordinals', async () => {
+  const { root, editor, projects, scripts, sync, capture } = await harness();
+  const request = GenesisScriptPlanRequestSchema.parse({ ...capture(),
+    retainInvalidHeaderDrafts: true, pendingUnvoiced: true, dialogueDurationByOrdinal: { '2': 450 },
+    script: '\n时长：\n出场：暂不落地[整图]\n道具：圆凳\n对白：暂不落地：不要生成。\n---\n镜头：有效镜头\n对白：旁白：留下这句。',
+  });
+  expect(request.script.startsWith('\n')).toBe(true);
+  const plan = scripts.plan(request);
+  if (!plan.ok) throw new Error(plan.message);
+  expect(plan.plan.parsed.sceneParseIssues.map(issue => issue.field)).toEqual(['镜头', '时长']);
+  expect(plan.plan.parsed.dialogues.map(line => [line.ordinal, line.sourceLineNumber])).toEqual([[1, 5], [2, 8]]);
+  expect(plan.plan.blocks.map(block => block.scene.applicable)).toEqual([false, true]);
+  expect(plan.plan.candidateProject?.characters).toEqual([]);
+  expect(plan.plan.candidateProject?.assets).toEqual([]);
+  const controller = new GenesisActorCreationController(editor);
+  const result = await controller.startScript({ ...capture(), token: plan.token, allowPartialConfirm: true },
+    sync, args => scripts.commit(args), '仅生成合法镜头', () => true);
+  if (!result.ok) throw new Error(result.message);
+  const saved = (await projects.openReadOnly(root)).project;
+  expect(result.createdShotIds).toHaveLength(1);
+  expect(saved.shots.at(-1)).toMatchObject({ name: '有效镜头', dialogues: [expect.objectContaining({
+    text: '留下这句。', startMs: 0, endMs: 450,
+  })] });
+  expect(saved.characters).toEqual([]);
+  expect(await readdir(path.join(root, 'assets'))).toEqual([]);
+});

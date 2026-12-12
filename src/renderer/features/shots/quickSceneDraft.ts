@@ -1,5 +1,7 @@
 import { normalizeSceneResourceName, parseScriptPerformanceInput, parseScriptSceneInput, type StableDialogueDraftRow } from '../../../domain';
 
+export const quickSceneParseOptions = { retainInvalidHeaderDrafts: true } as const;
+
 export interface QuickSceneDraft {
   readonly id: string;
   readonly text: string;
@@ -61,12 +63,12 @@ export function readQuickSceneDrafts(
   // Identical block text is strongest. An edited named block can inherit its
   // identity only when both sides identify it uniquely, never by its ordinal.
   const identities = (value: string) => {
-    const name = parseScriptSceneInput(value).blocks[0]?.shotName;
+    const name = parseScriptSceneInput(value, quickSceneParseOptions).blocks[0]?.shotName;
     return name ? normalizeSceneResourceName(name) : null;
   };
   const matches = new Map<number, QuickSceneDraft>();
   const used = new Set<string>();
-  const withoutName = (value: string) => value.replace(/^\s*镜头\s*[:：][^\n]*/mu, '').trim() || null;
+  const withoutName = (value: string) => value.replace(/^[ \t]*镜头[ \t]*(?:[:：][^\n]*)?$/mu, '').trim() || null;
   for (const keyOf of [(value: string) => value.trim() || null, identities, withoutName]) {
     const unique = (values: readonly string[]) => {
       const result = new Map<string, number | null>();
@@ -86,6 +88,21 @@ export function readQuickSceneDrafts(
       if (!used.has(row.id)) {
         matches.set(index, row);
         used.add(row.id);
+      }
+    }
+  }
+  // A single in-place header edit is identifiable even when other drafts
+  // have the same body. Never use position alone for a delete, paste or reorder.
+  if (previous.length === parts.length) {
+    const changed = parts.flatMap((part, index) => part === previous[index]!.text ? [] : [index]);
+    if (changed.length === 1) {
+      const index = changed[0]!;
+      const prior = previous[index]!;
+      const next = parts[index]!;
+      const headerless = withoutName(prior.text);
+      const hadBlankName = [prior.text, next].some(text => /^[ \t]*镜头[ \t]*(?:[:：][ \t]*)?$/mu.test(text));
+      if (!matches.has(index) && !used.has(prior.id) && headerless === withoutName(next) && (headerless || hadBlankName)) {
+        matches.set(index, prior);
       }
     }
   }
@@ -150,7 +167,7 @@ function matchUnique<T>(before: readonly T[], after: readonly T[], key: (item: T
 function describeRows(rows: readonly QuickSceneDraft[]) {
   let offset = 0;
   return rows.map(row => {
-    const scene = parseScriptSceneInput(row.text).blocks[0];
+    const scene = parseScriptSceneInput(row.text, quickSceneParseOptions).blocks[0];
     const cues = scene?.extraSections?.对白 ?? [];
     const entry = { row, cues, actions: scene?.extraSections?.表演 ?? [], offset };
     offset += cues.length;
@@ -266,8 +283,8 @@ export function carryQuickSceneBindings(
   excluded: readonly string[], dialogueRows: readonly StableDialogueDraftRow[], createDraftRowId: () => string,
   previousText: string, revisedText: string,
 ) {
-  const before = parseScriptPerformanceInput(previousText, []);
-  const after = parseScriptPerformanceInput(revisedText, []);
+  const before = parseScriptPerformanceInput(previousText, [], quickSceneParseOptions);
+  const after = parseScriptPerformanceInput(revisedText, [], quickSceneParseOptions);
   const oldIndex = new Map(previous.map((row, index) => [row.id, index + 1]));
   const newIndex = new Map(change.rows.map((row, index) => [row.id, index + 1]));
   const byBlock = (parsed: typeof before) => new Map(parsed.blocks.map(row => [row.scene.index, row]));

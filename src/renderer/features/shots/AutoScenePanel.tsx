@@ -4,7 +4,7 @@ import { QuickScenePerformance } from './QuickScenePerformance';
 import { QuickSceneResourcePicker } from './QuickSceneResourcePicker';
 import { applyQuickSceneBatch } from './quickScenePlacement';
 import { QuickSceneDraftList } from './QuickSceneDraftList';
-import { carryQuickSceneBindings, changeQuickSceneField, quickSceneSlotMap, quickSceneTextOffset, readQuickSceneDrafts, rebaseQuickSceneDirectives, reconcileQuickSceneDirectives, writeQuickSceneDrafts, type QuickSceneDraft } from './quickSceneDraft';
+import { carryQuickSceneBindings, changeQuickSceneField, quickSceneParseOptions, quickSceneSlotMap, quickSceneTextOffset, readQuickSceneDrafts, rebaseQuickSceneDirectives, reconcileQuickSceneDirectives, writeQuickSceneDrafts, type QuickSceneDraft } from './quickSceneDraft';
 import { findSceneTemplate, templateSceneSlots } from '../../../domain/scene/templateScene';
 import { GenesisScriptUpdatePanel } from './GenesisScriptUpdatePanel';
 import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
@@ -61,8 +61,8 @@ export interface AutoScenePanelProps {
 }
 
 function quickSceneTransition(project: Project | null, before: string, after: string, choice?: SceneBlockOverrides) {
-  const previous = parseScriptSceneInput(before).blocks[0];
-  const next = parseScriptSceneInput(after).blocks[0];
+  const previous = parseScriptSceneInput(before, quickSceneParseOptions).blocks[0];
+  const next = parseScriptSceneInput(after, quickSceneParseOptions).blocks[0];
   const templateId = previous?.templateName === next?.templateName ? choice?.templateId : undefined;
   const oldTemplate = project && previous ? findSceneTemplate(project, previous, choice) : undefined;
   const newTemplate = project && next ? findSceneTemplate(project, next, { templateId }) : undefined;
@@ -332,6 +332,7 @@ export function AutoScenePanel({
       overrides: {
         scene: sceneOverrides,
         pendingUnvoiced: quick,
+        retainInvalidHeaderDrafts: quick,
         audioByDraftRowId: audioOverrides,
         dialogueDurationByDraftRowId: activeSpeechOptions?.durations,
         excludedDirectiveIds,
@@ -405,6 +406,7 @@ export function AutoScenePanel({
       void genesis.plan({
         projectRoot: snapshot.projectRoot, project: snapshot.project, baseRevision: snapshot.revision,
         openInstanceId: projectInstanceId, script: rawInput, scene: sceneOverrides, pendingUnvoiced: quick,
+        retainInvalidHeaderDrafts: quick,
         previousDialogueRows: [...previousDialogueRowsRef.current], previousDialogueRowsAreMapped: quick,
         audioByDraftRowId: { ...audioOverrides }, dialogueDurationByDraftRowId: activeSpeechOptions?.durations,
         speechPace: activeSpeechOptions?.pace, extendShotForPerformance,
