@@ -35,8 +35,7 @@ describe('Issue #473 first-use empty-state copy', () => {
     );
     expect(assets).toContain('counts.all === 0');
 
-    expect(shots).toContain('还没有镜头');
-    expect(shots).toContain('先新建一个吧。');
+    expect(shots).toContain('暂无镜头，点击 + 新建');
     expect(shots).not.toContain('先新建一个，我们从第一幕开始。');
     expect(shots).not.toContain('当前选择将自动指向它');
 
