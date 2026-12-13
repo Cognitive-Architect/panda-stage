@@ -52,3 +52,43 @@ it('serves the real CLI over the local session and accepts only the verified edi
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+it('discovers a live session and describes real commands without a project or renderer', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-live-'));
+  const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+  const cli = path.resolve('scripts/panda-live.cjs');
+  const options = { ipcMain: ipc as unknown as IpcMain, userData: dir, cliFile: cli,
+    appVersion: '1.2.3', getWindow: () => null };
+  const close = await startDesktopAutomation(options);
+  const other = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+  try {
+    const run = async (...args: string[]) =>
+      JSON.parse((await exec(process.execPath, [cli, '--session-dir', dir, ...args])).stdout);
+    const list = await run('sessions');
+    expect(list).toMatchObject({ ok: true, data: { sessions: [
+      { protocol: 1, appVersion: '1.2.3', sessionId: expect.any(String) },
+    ] } });
+    expect(JSON.stringify(list)).not.toContain('credential');
+    const capabilities = await run('capabilities');
+    expect(capabilities.data.commands).toContainEqual({
+      name: 'dialogue.update', category: 'edit', requiresProject: true, requiresEditor: true,
+    });
+    const inputPath = path.join(dir, '帮助 参数.json');
+    await writeFile(inputPath, JSON.stringify({ command: 'dialogue.update' }), 'utf8');
+    const help = await run('help', '--params-file', inputPath);
+    expect(help).toMatchObject({ ok: true, data: { command: 'dialogue.update', schema: {
+      additionalProperties: false, required: expect.arrayContaining(['session', 'shotId', 'dialogueId', 'text']),
+    } } });
+    const closeOther = await startDesktopAutomation({ ...options, ipcMain: other as unknown as IpcMain });
+    try {
+      await expect(run('capabilities')).rejects.toMatchObject({ stdout: expect.stringContaining('SESSION_REQUIRED') });
+      expect(await run('--session', list.data.sessions[0].sessionId, 'capabilities')).toMatchObject({ ok: true });
+    } finally {
+      closeOther();
+    }
+    expect((await run('sessions')).data.sessions).toHaveLength(1);
+  } finally {
+    close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

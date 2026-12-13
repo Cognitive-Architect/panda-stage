@@ -92,10 +92,16 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.object({ name: z.literal('batch'), ...Scene, operations: z.array(EditSchema).min(1).max(32) }).strict(),
   z.object({ name: z.literal('sequence'), ...Scene, operations: z.array(z.union([EditSchema, UndoSchema])).min(1).max(32) }).strict(),
 ]);
+export const DesktopAutomationSocketCommandSchema = z.discriminatedUnion('name', [
+  ...DesktopAutomationCommandSchema.options,
+  z.strictObject({ name: z.literal('session.info') }),
+  z.strictObject({ name: z.literal('capabilities') }),
+  z.strictObject({ name: z.literal('help'), command: z.string().min(1).max(100) }),
+]);
 export const DesktopAutomationSocketRequestSchema = z.object({
   protocol: z.literal(DESKTOP_AUTOMATION_PROTOCOL),
   credential: z.string().regex(/^[a-f0-9]{64}$/u),
-  command: DesktopAutomationCommandSchema,
+  command: DesktopAutomationSocketCommandSchema,
 }).strict();
 
 export const DesktopAutomationStatusSchema = z.object({

@@ -2,6 +2,12 @@
 
 打开要编辑的项目，在 **工具 → 桌面自动化** 中复制读取命令。命令使用本机的 Node.js 和当前窗口的会话文件。安装版自带 `panda-live.cjs`，源码工作区也可用 `pnpm automation:cli` 调用同一入口。
 
+## 不打开工程也能查会话和命令
+
+`node $PandaCli sessions` 在本机应用数据目录查找仍在线的 Panda Stage 会话，不显示凭据。只有一个在线会话时自动使用；有多个时用 `--session <id>` 选定，或继续用旧版 `--session-file <路径>`。若应用使用了自定义数据目录，在命令前指定 `--session-dir <目录>`。
+
+`node $PandaCli capabilities` 列出当前版本注册的命令及其类型；`node $PandaCli help dialogue.update` 返回该命令的 JSON Schema。能查询命令不表示已打开工程，也不保证每个对象、时间点或工作模式都允许执行；正式校验仍在应用内。除行内 JSON 和 stdin（`-`）外，参数可以通过 `--params-file <UTF-8 JSON 文件>` 提供。当前脚本仍需要 Node.js。
+
 ## 读取、改台词、撤销
 
 在 PowerShell 中，把工具面板命令里的两个路径分别填入 `$PandaCli` 和 `$PandaSessionFile`。先打开一段有台词的镜头。

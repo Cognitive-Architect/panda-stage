@@ -6,12 +6,26 @@ import path from 'node:path';
 import type { BrowserWindow, IpcMain, IpcMainEvent, IpcMainInvokeEvent } from 'electron';
 import {
   DESKTOP_AUTOMATION_MAX_REQUEST_BYTES, DESKTOP_AUTOMATION_PROTOCOL, DESKTOP_AUTOMATION_TIMEOUT_MS,
-  DesktopAutomationRendererResponseSchema, DesktopAutomationSocketRequestSchema,
+  DesktopAutomationSocketCommandSchema, DesktopAutomationRendererResponseSchema, DesktopAutomationSocketRequestSchema,
   type DesktopAutomationResult, type DesktopAutomationStatus,
 } from '../../shared/desktop-automation-api';
+import { z } from 'zod';
 import { IPC_CHANNELS } from '../../shared/ipc/channels';
 
 type FailureCode = Extract<DesktopAutomationResult, { ok: false }>['code'];
+const discoveryNames = new Set<string>(['session.info', 'capabilities', 'help']);
+const commandOptions = new Map<string, z.ZodType>(
+  DesktopAutomationSocketCommandSchema.options.map(schema => [schema.shape.name.value, schema]),
+);
+function describeCommand(name: string) {
+  const discovery = discoveryNames.has(name);
+  const category = discovery ? 'discovery' : name === 'state' ? 'read'
+    : name === 'batch' || name === 'sequence' ? 'group'
+    : name === 'recipe.preview' || name === 'character.appearance.source' ? 'interactive'
+    : name.endsWith('.plan') ? 'plan' : 'edit';
+  return { name, category, requiresProject: !discovery, requiresEditor: !discovery };
+}
+
 const failure = (code: FailureCode, message: string): DesktopAutomationResult => ({ ok: false, code, message });
 
 /** The local socket has only this set of typed commands and never calls IPC chosen by the client. */
@@ -86,6 +100,24 @@ export async function startDesktopAutomation(options: {
         socket.end(`${JSON.stringify(failure('UNAUTHORIZED', 'The desktop session credential does not match.'))}\n`);
         return;
       }
+      const command = parsed.data.command;
+      const identity = { sessionId, protocol: DESKTOP_AUTOMATION_PROTOCOL, appVersion: options.appVersion };
+      if (command.name === 'session.info' || command.name === 'capabilities' || command.name === 'help') {
+        let result: DesktopAutomationResult;
+        if (command.name === 'session.info') {
+          result = { ok: true, data: identity };
+        } else if (command.name === 'capabilities') {
+          result = { ok: true, data: { ...identity, commands: [...commandOptions.keys()].map(describeCommand) } };
+        } else {
+          const schema = commandOptions.get(command.command);
+          result = schema
+            ? { ok: true, data: { ...identity, command: command.command, ...describeCommand(command.command),
+              schema: z.toJSONSchema(schema, { io: 'input', unrepresentable: 'any', target: 'draft-2020-12' }) } }
+            : failure('INVALID_REQUEST', 'Unknown command. Call capabilities to list this version’s commands.');
+        }
+        socket.end(`${JSON.stringify(result)}\n`);
+        return;
+      }
       const window = options.getWindow();
       if (!window || window.isDestroyed() || window.webContents.isLoadingMainFrame()) {
         socket.end(`${JSON.stringify(failure('UNAVAILABLE', 'The desktop editor window is unavailable.'))}\n`);
@@ -99,7 +131,7 @@ export async function startDesktopAutomation(options: {
       pending.set(requestId, { socket, timer, senderId: window.webContents.id });
       try {
         window.webContents.send(IPC_CHANNELS.DESKTOP_AUTOMATION_REQUEST, {
-          requestId, sessionId, deadlineMs, appVersion: options.appVersion, command: parsed.data.command,
+          requestId, sessionId, deadlineMs, appVersion: options.appVersion, command,
         });
       } catch {
         complete(requestId, failure('UNAVAILABLE', 'The desktop editor window closed.'));
