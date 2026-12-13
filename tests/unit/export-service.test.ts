@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { mkdtemp, readFile, readdir, rmdir, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rmdir, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { describe, expect, it, vi } from 'vitest';
 import { planSpriteSheetGrid } from '../../src/shared/export-types';
@@ -339,6 +339,21 @@ it('exports contiguous Shot-local PNG frames and never publishes an interrupted 
     expect(renderer.requests.map(({ frameIndex, shotLocalTimeMs }) => [frameIndex, shotLocalTimeMs])).toEqual([[0, 83], [1, 125]]);
     expect(renderer.formalLoads[0]?.solidClear).toBeUndefined();
     expect(await readFile(existing, 'utf8')).toBe('owned by the user');
+
+    const late = path.join(parent, 'late-arrival');
+    let checks = 0;
+    const raced = service.startPngSequenceExport(frozen(late, true), async () => {
+      if (++checks === 2) {
+        await mkdir(late);
+        await writeFile(path.join(late, 'user.txt'), 'keep');
+      }
+    });
+    await expect(raced.completion).rejects.toBeInstanceOf(ExportJobError);
+    expect(checks).toBe(2);
+    expect(await readdir(late)).toEqual(['user.txt']);
+    expect(await readFile(path.join(late, 'user.txt'), 'utf8')).toBe('keep');
+    await unlink(path.join(late, 'user.txt'));
+    await rmdir(late);
 
     const occupied = service.startPngSequenceExport(frozen(output, true), assertTarget);
     await expect(occupied.completion).rejects.toBeInstanceOf(ExportJobError);

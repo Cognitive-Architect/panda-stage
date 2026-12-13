@@ -441,6 +441,20 @@ export function* iterateScopedExportFrames(project: Project, scope: ExportScope,
 export const SPRITE_SHEET_MAX_DIMENSION = 8_192 as const;
 export const SPRITE_SHEET_MAX_PIXELS = 32 * 1024 * 1024;
 
+/** Fixed slots reserve the scaled original cell; a trimmed sprite may occupy only part of it. */
+export function planFixedAtlasCells(columns: number, width: number, height: number, padding: number, extrusion: number,
+  maxDimension: number = SPRITE_SHEET_MAX_DIMENSION, maxPixels: number = SPRITE_SHEET_MAX_PIXELS) {
+  const strideX = width + 2 * extrusion + padding;
+  const strideY = height + 2 * extrusion + padding;
+  const pageWidth = padding + columns * strideX;
+  const heightLimit = Math.min(maxDimension, Math.floor(maxPixels / pageWidth));
+  const rows = Math.floor((heightLimit - padding) / strideY);
+  if (!Number.isSafeInteger(columns) || columns < 1 || pageWidth > maxDimension || rows < 1) {
+    throw new Error('固定列数加上留白后超出图集页容量，请减少列数或降低缩放。');
+  }
+  return { strideX, strideY, pageWidth, rows };
+}
+
 export interface SpriteSheetGrid {
   columns: number;
   rows: number;

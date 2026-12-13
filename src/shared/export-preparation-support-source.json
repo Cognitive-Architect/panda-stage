@@ -19,6 +19,9 @@
     "maximumFrameDimension": 8192,
     "maximumFramePixels": 33554432,
     "maximumFrameCount": 2000000,
+    "maximumFrozenEntries": 2048,
+    "maximumStagedAudioVideoAssetBytes": 134217728,
+    "maximumFrozenDiskBytes": 2147483648,
     "videoPngPipe": ["MP4", "WebM"],
     "backgroundRequired": false
   },

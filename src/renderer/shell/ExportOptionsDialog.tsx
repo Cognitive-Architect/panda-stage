@@ -6,7 +6,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { projectDurationMs, type Project, type Shot } from '../../domain';
 import type { ExportPreferences } from '../../domain/models/exportPreferences';
 import { type ExportScope, type PngSequenceOptions } from '../../shared/export-preparation-types';
-import { formalFrameCount, planPngSequenceFrames, planSpriteSheetPages, resolveExportScope } from '../../shared/export-types';
+import { formalFrameCount, planPngSequenceFrames, planFixedAtlasCells, resolveExportScope } from '../../shared/export-types';
 import { configureFormalOutput, DEFAULT_EXPORT_OUTPUT_CONFIGURATION, type ExportOutputConfiguration } from '../../shared/export-output-profile';
 import type { DialogueSilence } from '../../shared/dialogue-silence';
 import { ProductPreviewOverlay } from './ProductPreviewOverlay';
@@ -131,7 +131,7 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, initial, p
         ...((png || gif) ? { videoBitrateKbps: undefined } : {}) };
       configureFormalOutput(config, png ? 'images' : preferences.format as 'mp4' | 'webm' | 'gif', preferences.gifLoop);
       if (!resolved) throw new Error('请选择有效的导出范围。');
-      const totalFrames = formalFrameCount(resolved.durationMs, config.fps);
+      formalFrameCount(resolved.durationMs, config.fps);
       let sequence: PngSequenceOptions | undefined;
       if (png) {
         const selectedLayer = layerId ? exportableLayers.find(layer => layer.id === layerId) : undefined;
@@ -146,7 +146,8 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, initial, p
             } } : { filePrefix }),
         };
         planPngSequenceFrames(project, sequence, scope, config.fps);
-        if (spriteSheet && columns !== undefined) planSpriteSheetPages(totalFrames, config.width, config.height, { columns });
+        if (spriteSheet && columns !== undefined) planFixedAtlasCells(columns,
+          Math.max(1, Math.round(config.width * outputScale)), Math.max(1, Math.round(config.height * outputScale)), 2, 1);
         if (!spriteSheet && !/^[a-zA-Z0-9_-]{1,60}$/u.test(filePrefix)) throw new Error('文件名前缀只接受英文字母、数字、下划线和短横线。');
       }
       return { config, sequence };
@@ -264,7 +265,7 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, initial, p
           </select></label>
           {columns !== undefined && <label>列数<input type="number" min={1} max={8192} value={columns}
             onChange={event => setColumns(Number(event.target.value))} /></label>}
-          {columns === undefined && <><label>图集格式<select value={atlasFormat} onChange={event => {
+          <label>图集格式<select value={atlasFormat} onChange={event => {
             setAtlasFormat(event.target.value as 'pixi' | 'panda'); setError('');
           }}>
             <option value="pixi">PixiJS 多页图集（PNG + JSON）</option>
@@ -279,7 +280,7 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, initial, p
             <option value="0.25">25%</option>
           </select></label>
           <label className="export-options-alpha"><input type="checkbox" checked={trimAlpha}
-            onChange={event => setTrimAlpha(event.target.checked)} />透明裁边（2px 留白 / 1px 边缘扩展）</label></>}
+            onChange={event => setTrimAlpha(event.target.checked)} />透明裁边（2px 留白 / 1px 边缘扩展）</label>
         </> : <>
           <label>文件名前缀<input value={filePrefix} maxLength={60} onChange={event => setFilePrefix(event.target.value)} /></label>
           <label className="export-options-alpha"><input type="checkbox" checked={preferences.transparent}

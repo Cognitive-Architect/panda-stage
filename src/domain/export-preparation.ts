@@ -53,6 +53,7 @@ export interface ExportPreparationBudgetResult {
 
 export function evaluateExportPreparationBudget(
   entries: readonly ExportPreparationBudgetEntry[],
+  maximumAssets: number = EXPORT_PREPARATION_MAX_ASSETS,
 ): ExportPreparationBudgetResult {
   const issues: ExportPreparationIssue[] = [];
   const totalBytes = entries.reduce(
@@ -60,13 +61,13 @@ export function evaluateExportPreparationBudget(
     0,
   );
 
-  if (entries.length > EXPORT_PREPARATION_MAX_ASSETS) {
+  if (entries.length > maximumAssets) {
     issues.push({
       code: 'PREPARATION_BUDGET_EXCEEDED',
       location: '工程素材',
       problem:
         '本次准备需要检查的素材数量超过 ' +
-        EXPORT_PREPARATION_MAX_ASSETS +
+        maximumAssets +
         ' 项上限。',
       nextStep: '减少本次实际使用的素材数量后重新检查。',
     });

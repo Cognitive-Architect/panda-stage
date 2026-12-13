@@ -18,6 +18,7 @@ export const EXPORT_PREPARATION_MAX_SINGLE_ASSET_BYTES =
 export const EXPORT_PREPARATION_MAX_TOTAL_MEDIA_BYTES =
   supportSource.profile.budgets.maximumTotalMediaBytes as 268_435_456;
 
+export const EXPORT_WORKBENCH_RESOURCE_BOUNDS = supportSource.workbenchOutput;
 export const EXPORT_PREPARATION_RENDER_SETTINGS = Object.freeze({
   ...supportSource.renderSettings,
 });
@@ -377,9 +378,7 @@ export const ExportPreparationMediaManifestEntrySchema = z
       'video/webm',
     ]),
     sha256: z.string().regex(/^[a-f0-9]{64}$/u),
-    byteLength: z.number().int().positive().max(
-      EXPORT_PREPARATION_MAX_SINGLE_ASSET_BYTES,
-    ),
+    byteLength: z.number().int().positive().max(EXPORT_WORKBENCH_RESOURCE_BOUNDS.maximumStagedAudioVideoAssetBytes),
     usages: z.array(z.string().trim().min(1).max(240)).min(1).max(200),
   })
   .strict();
@@ -418,12 +417,12 @@ export const ExportPreparationCandidateSchema = z
       .strict(),
     mediaManifest: z
       .array(ExportPreparationMediaManifestEntrySchema)
-      .max(EXPORT_PREPARATION_MAX_ASSETS),
+      .max(EXPORT_WORKBENCH_RESOURCE_BOUNDS.maximumFrozenEntries),
     totalMediaBytes: z
       .number()
       .int()
       .nonnegative()
-      .max(EXPORT_PREPARATION_MAX_TOTAL_MEDIA_BYTES),
+      .max(EXPORT_WORKBENCH_RESOURCE_BOUNDS.maximumFrozenDiskBytes),
   })
   .strict();
 

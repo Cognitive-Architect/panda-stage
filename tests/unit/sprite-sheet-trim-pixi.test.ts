@@ -35,6 +35,24 @@ import type {
 } from '../../src/shared/export-types';
 import { buildProject } from './domain/testProject';
 
+it('keeps fixed cells ordered and retains trim, source size and anchor when paginating', () => {
+  const frame = trimRgbaImage(createSolidRectImage(4, 4, { x: 2, y: 1, w: 1, h: 1, rgba: [255, 0, 0, 255] }), true);
+  const packer = new StreamingSpriteSheetPacker({
+    columns: 2, padding: 1, extrusion: 1, scale: 1, trim: true,
+    maxDimension: 16, maxPixels: 120, anchor: { x: 0.25, y: 0.75 },
+  });
+  const add = (index: number) => packer.addFrame({ index, name: `f${index}`, timeMs: index * 40, durationMs: 40 }, frame);
+  expect(add(0)).toBeNull();
+  expect(add(1)).toBeNull();
+  const first = add(2)!;
+  expect(first.frames.map(({ frame }) => frame)).toEqual([{ x: 4, y: 3, w: 1, h: 1 }, { x: 11, y: 3, w: 1, h: 1 }]);
+  expect(first.frames[1]).toMatchObject({ spriteSourceSize: { x: 2, y: 1, w: 1, h: 1 },
+    sourceSize: { w: 4, h: 4 }, anchor: { x: 0.25, y: 0.75 }, durationMs: 40 });
+  expect(decodeRgbaPng(first.pngBytes).data[(3 * 15 + 11) * 4 + 3]).toBe(255);
+  const last = packer.flushCurrentPage()!;
+  expect(last.frames[0]).toMatchObject({ index: 2, page: 1, frame: { x: 4, y: 3, w: 1, h: 1 } });
+});
+
 const jsonFault = vi.hoisted(() => ({ failPath: null as string | null, hits: 0 }));
 
 vi.mock('node:fs/promises', async (importOriginal) => {

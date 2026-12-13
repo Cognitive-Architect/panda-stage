@@ -1,3 +1,4 @@
+import { planFixedAtlasCells } from '../../shared/export-types';
 import { deflateSync, inflateSync } from 'node:zlib';
 import {
   SPRITE_SHEET_MAX_DIMENSION,
@@ -30,6 +31,7 @@ export interface SpriteSheetPackOptions {
   anchor: { x: number; y: number };
   maxDimension?: number;
   maxPixels?: number;
+  columns?: number;
 }
 
 export interface PackedSpriteFrame {
@@ -544,6 +546,7 @@ export class StreamingSpriteSheetPacker {
   private readonly maxDimension: number;
   private readonly maxPixels: number;
   private readonly padding: number;
+  private readonly columns?: number;
   private readonly extrusion: number;
   private readonly anchor: { x: number; y: number };
 
@@ -561,6 +564,7 @@ export class StreamingSpriteSheetPacker {
     this.maxDimension = options.maxDimension ?? SPRITE_SHEET_MAX_DIMENSION;
     this.maxPixels = options.maxPixels ?? SPRITE_SHEET_MAX_PIXELS;
     this.padding = options.padding;
+    this.columns = options.columns;
     this.extrusion = options.extrusion;
     this.anchor = { ...options.anchor };
     this.resetPageState();
@@ -623,6 +627,21 @@ export class StreamingSpriteSheetPacker {
     return null;
   }
 
+  private placeFrame(frame: TrimmedSpriteFrame): { x: number; y: number } | null {
+    if (this.columns === undefined) return this.tryPlaceSlot(frame.width, frame.height);
+    const grid = planFixedAtlasCells(this.columns, frame.sourceWidth, frame.sourceHeight,
+      this.padding, this.extrusion, this.maxDimension, this.maxPixels);
+    const index = this.pageFrames.length;
+    const row = Math.floor(index / this.columns);
+    if (row >= grid.rows) return null;
+    this.pageWidth = grid.pageWidth;
+    this.pageHeight = this.padding + (row + 1) * grid.strideY;
+    return {
+      x: this.padding + (index % this.columns) * grid.strideX + this.extrusion + frame.trimX,
+      y: this.padding + row * grid.strideY + this.extrusion + frame.trimY,
+    };
+  }
+
   /**
    * Adds one trimmed frame. If the current page is full, flushes and returns that completed
    * page before placing the new frame onto the next page.
@@ -632,7 +651,7 @@ export class StreamingSpriteSheetPacker {
     trimmed: TrimmedSpriteFrame,
   ): FlushedAtlasPage | null {
     // Empty transparent frames reuse the shared 1x1 transparent tile on the current page.
-    if (trimmed.empty && this.sharedEmptyRect) {
+    if (this.columns === undefined && trimmed.empty && this.sharedEmptyRect) {
       this.pageFrames.push({
         index: meta.index,
         name: meta.name,
@@ -651,13 +670,13 @@ export class StreamingSpriteSheetPacker {
     }
 
     let flushed: FlushedAtlasPage | null = null;
-    let position = this.tryPlaceSlot(trimmed.width, trimmed.height);
+    let position = this.placeFrame(trimmed);
     if (!position) {
       if (this.pageFrames.length === 0) {
         throw new Error('单帧尺寸加上留白与边缘扩展后超出单页精灵图容量限制。');
       }
       flushed = this.flushCurrentPage();
-      position = this.tryPlaceSlot(trimmed.width, trimmed.height);
+      position = this.placeFrame(trimmed);
       if (!position) {
         throw new Error('单帧尺寸加上留白与边缘扩展后超出单页精灵图容量限制。');
       }

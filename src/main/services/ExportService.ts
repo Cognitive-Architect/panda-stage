@@ -1,3 +1,4 @@
+import { readFrozenMediaBytes } from './ExportPreparationService';
 import { PassThrough, type Readable } from 'node:stream';
 import { randomUUID } from 'node:crypto';
 import { copyFile, link, lstat, mkdir, mkdtemp, open, opendir, rename, rm, rmdir, unlink, writeFile } from 'node:fs/promises';
@@ -408,8 +409,8 @@ export class ExportService {
     const atlasOptions = settings.spriteSheet && settings.spriteSheetOptions
       ? SpriteSheetAtlasOptionsSchema.parse(settings.spriteSheetOptions)
       : undefined;
-    const spriteSheetPlan = settings.spriteSheet && (!atlasOptions || atlasOptions.columns)
-      ? planSpriteSheetPages(schedule.totalFrames, width, height, { columns: atlasOptions?.columns })
+    const spriteSheetPlan = settings.spriteSheet && !atlasOptions
+      ? planSpriteSheetPages(schedule.totalFrames, width, height)
       : undefined;
     const active = this.createJob({ durationMs: schedule.durationMs, fps: input.candidate.renderSettings.fps,
       totalFrames: schedule.totalFrames, attemptId: input.candidate.attemptId, snapshotId: input.candidate.snapshotId });
@@ -718,9 +719,10 @@ export class ExportService {
       active.acceptsCancellation = false;
       record.phase = 'committing';
       this.emit(record);
-      await publishSpriteSheetArtifacts(outputPath, stagedPages, [
+      const stagingWarning = await publishSpriteSheetArtifacts(outputPath, stagedPages, [
         { fileName: 'sprite-sheet.json', content: JSON.stringify(manifest, null, 2) + '\n' },
       ]);
+      if (stagingWarning) record.diagnostics = [...(record.diagnostics ?? []), stagingWarning];
       record.outputPath = outputPath;
       this.completedOutputPaths.set(active.jobId, outputPath);
       await this.cleanupDirectory(record, jobDirectory);
@@ -769,6 +771,7 @@ export class ExportService {
         scale: atlasOptions.scale,
         padding: atlasOptions.padding,
         extrusion: atlasOptions.extrusion,
+        columns: atlasOptions.columns,
         anchor,
       });
 
@@ -793,8 +796,7 @@ export class ExportService {
         });
       };
 
-      const allScheduledFrames = Array.from(schedule.frames());
-      let cursor = 0;
+      const manifestFrames = schedule.frames();
 
       const packedVideoSupply = await this.prepareVideoFrameSupply(
         scopedProject,
@@ -821,15 +823,15 @@ export class ExportService {
           }),
         scopedProject,
         {
-          frames: allScheduledFrames,
+          frames: schedule.frames(),
           totalFrames: schedule.totalFrames,
           maxPendingWrites: 1,
           videoSupply: packedVideoSupply,
           outputLayerId: schedule.selectedLayer?.id,
           write: async (_fileName, bytes) => {
             assertExportPngSize(bytes, width, height);
-            const entry = allScheduledFrames[cursor]!;
-            cursor += 1;
+            const entry = manifestFrames.next().value;
+            if (!entry) throw new Error('图集清单帧超出预定范围。');
             const decoded = decodeRgbaPng(bytes);
             const scaled = scaleRgbaImage(decoded, atlasOptions.scale);
             const trimmed = trimRgbaImage(scaled, atlasOptions.trim);
@@ -985,7 +987,8 @@ export class ExportService {
       active.acceptsCancellation = false;
       record.phase = 'committing';
       this.emit(record);
-      await publishSpriteSheetArtifacts(outputPath, pngOutputs, jsonOutputs);
+      const stagingWarning = await publishSpriteSheetArtifacts(outputPath, pngOutputs, jsonOutputs);
+      if (stagingWarning) record.diagnostics = [...(record.diagnostics ?? []), stagingWarning];
       record.outputPath = outputPath;
       this.completedOutputPaths.set(active.jobId, outputPath);
       await this.cleanupDirectory(record, jobDirectory);
@@ -1518,7 +1521,7 @@ export class ExportService {
           const sourcePath = await this.fileSystem.writeFrozenAudio(
             jobDirectory,
             `audio-${asset.id}${extension}`,
-            media.bytes,
+            await readFrozenMediaBytes(media),
           );
           this.throwIfCancelled(active);
           const probe = await adapter.probeAudioFile(
@@ -1960,7 +1963,7 @@ async function publishSpriteSheetArtifacts(
   outputPath: string,
   stagedPages: ReadonlyArray<{ stagedPng: string; imageName: string }>,
   jsonFiles: ReadonlyArray<{ fileName: string; content: string }>,
-): Promise<void> {
+): Promise<string | undefined> {
   const staging = await mkdtemp(path.join(path.dirname(outputPath), '.panda-atlas-'));
   try {
     for (const artifact of stagedPages) await copyFile(artifact.stagedPng, path.join(staging, artifact.imageName), constants.COPYFILE_EXCL);
@@ -1973,8 +1976,11 @@ async function publishSpriteSheetArtifacts(
   }
   // Once all artifacts are published, failure to clean temporary links cannot
   // invalidate the delivered directory or invite a retry over a valid output.
-  if (process.platform !== 'win32') await rm(staging, { recursive: true, force: true }).catch(() => {});
-
+  if (process.platform !== 'win32') {
+    try { await rm(staging, { recursive: true, force: true }); }
+    catch { return `图集已交付；请检查残留的暂存目录：${staging}。`; }
+  }
+  return undefined;
 }
 
 async function writeNewPngFrame(filePath: string, bytes: Uint8Array): Promise<void> {
