@@ -507,7 +507,6 @@ async function runFlow(window, acceptanceRoot, sourcePath, kind) {
       if (counts[0] === 1) {
         await click(window, cards + ' .fla-c03-candidate-focus');
       } else {
-        await click(window, ui('fla-c03-multi-select-toggle'));
         const boxes = cards + ' input[type="checkbox"]';
         // Select all three known raster inputs, not catalog entries of other kinds.
         await evaluate(window, `document.querySelectorAll(${JSON.stringify(boxes)}).forEach(box => {

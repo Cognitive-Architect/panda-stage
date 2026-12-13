@@ -1,4 +1,4 @@
-import { Minus, Plus } from 'lucide-react';
+import { Grid2X2, List, Minus, Plus } from 'lucide-react';
 import { DecorativeIcon } from '../ui';
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import type { FlaUnifiedImportReceipt } from './fla-unified-import';
@@ -19,7 +19,6 @@ interface FlaUnifiedWorkbenchProps {
   candidates: readonly FlaWorkbenchCandidate[];
   allCandidates: readonly FlaWorkbenchCandidate[];
   focusedCandidateIdentityKey: string | null;
-  multiSelectMode: boolean;
   searchText: string;
   selectedOnly: boolean;
   selectedCount: number;
@@ -30,8 +29,6 @@ interface FlaUnifiedWorkbenchProps {
   importKind: FlaStageGImportKind;
   stopAfterCurrentAvailable: boolean;
   stopAfterCurrentRequested: boolean;
-  bulkConfirmationOpen: boolean;
-  newEligibleCount: number;
   progress: FlaUnifiedWorkbenchProgress;
   receipt: FlaUnifiedImportReceipt | null;
   singleModeSummary: string | null;
@@ -39,7 +36,7 @@ interface FlaUnifiedWorkbenchProps {
   singleImportDisabled: boolean;
   showSnapshotPreview: boolean;
   showSequencePreview: boolean;
-  showMultiSelectControls?: boolean;
+  selectionEnabled?: boolean;
   candidateSearchLabel?: string;
   candidateListLabel?: string;
   previewSectionLabel?: string;
@@ -58,13 +55,11 @@ interface FlaUnifiedWorkbenchProps {
   snapshotPreview: ReactNode;
   sequencePreview: ReactNode;
   onSearchTextChange: (value: string) => void;
-  onToggleMultiSelectMode: () => void;
   onToggleSelectedOnly: () => void;
   onFocusCandidate: (candidate: FlaWorkbenchCandidate) => void;
   onToggleCandidate: (candidate: FlaWorkbenchCandidate, checked: boolean) => void;
   onSelectCurrentResults: () => void;
-  onConfirmBulkSelection: () => void;
-  onCancelBulkSelection: () => void;
+  onSelectRange?: (candidates: readonly FlaWorkbenchCandidate[]) => void;
   onClearSelection: () => void;
   onImport: () => void;
   onImportFocused: () => void;
@@ -75,7 +70,6 @@ export function FlaUnifiedWorkbench({
   candidates,
   allCandidates,
   focusedCandidateIdentityKey,
-  multiSelectMode,
   searchText,
   selectedOnly,
   selectedCount,
@@ -86,8 +80,6 @@ export function FlaUnifiedWorkbench({
   importKind,
   stopAfterCurrentAvailable,
   stopAfterCurrentRequested,
-  bulkConfirmationOpen,
-  newEligibleCount,
   progress,
   receipt,
   singleModeSummary,
@@ -95,7 +87,7 @@ export function FlaUnifiedWorkbench({
   singleImportDisabled,
   showSnapshotPreview,
   showSequencePreview,
-  showMultiSelectControls = true,
+  selectionEnabled = true,
   candidateSearchLabel = '搜索素材',
   candidateListLabel = 'FLA 素材',
   previewSectionLabel = '素材预览',
@@ -114,19 +106,23 @@ export function FlaUnifiedWorkbench({
   snapshotPreview,
   sequencePreview,
   onSearchTextChange,
-  onToggleMultiSelectMode,
   onToggleSelectedOnly,
   onFocusCandidate,
   onToggleCandidate,
   onSelectCurrentResults,
-  onConfirmBulkSelection,
-  onCancelBulkSelection,
+  onSelectRange,
   onClearSelection,
   onImport,
   onImportFocused,
   onStopAfterCurrent,
 }: FlaUnifiedWorkbenchProps): React.JSX.Element {
   const [previewZoom, setPreviewZoom] = useState(1);
+  const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid');
+  const [browserPercent, setBrowserPercent] = useState(42);
+  const rangeAnchor = useRef<string | null>(null);
+  const previewRef = useRef<HTMLElement | null>(null);
+  const [detailOpen, setDetailOpen] = useState(false);
+  const hasExplicitSelection = selectionEnabled && selectedCount > 0;
   const candidateGridRef = useRef<HTMLUListElement | null>(null);
   const browseScrollTopRef = useRef(0);
   const restoreBrowseScrollRef = useRef(false);
@@ -169,6 +165,25 @@ export function FlaUnifiedWorkbench({
 
   const updateZoom = (delta: number): void => {
     setPreviewZoom((current) => Math.min(2.5, Math.max(0.5, Math.round((current + delta) * 100) / 100)));
+  };
+
+  const selectFromCard = (candidate: FlaWorkbenchCandidate, event: React.MouseEvent<HTMLButtonElement>): void => {
+    if (locked) return;
+    if (selectionEnabled && event.shiftKey && onSelectRange && !selectedOnly) {
+      const anchor = visibleCandidates.findIndex((item) => item.identityKey === rangeAnchor.current);
+      const end = visibleCandidates.findIndex((item) => item.identityKey === candidate.identityKey);
+      if (end >= 0) {
+        const start = anchor < 0 ? end : anchor;
+        onSelectRange(visibleCandidates.slice(Math.min(start, end), Math.max(start, end) + 1).filter((item) => item.selectable));
+      }
+      if (anchor < 0) rangeAnchor.current = candidate.identityKey;
+    } else {
+      rangeAnchor.current = candidate.identityKey;
+      if (selectionEnabled && (event.ctrlKey || event.metaKey) && candidate.selectable) {
+        onToggleCandidate(candidate, !candidate.checked);
+      }
+    }
+    onFocusCandidate(candidate);
   };
 
   const renderPreview = (): ReactNode => {
@@ -223,7 +238,26 @@ export function FlaUnifiedWorkbench({
     >
       <main
         className={['fla-c03-workbench', workbenchClassName].filter(Boolean).join(' ')}
-        data-multi-select={multiSelectMode ? 'true' : 'false'}
+        data-selection-enabled={selectionEnabled ? 'true' : 'false'}
+        style={{ '--fla-browser-percent': `${browserPercent}%` } as CSSProperties}
+        onKeyDown={(event) => {
+          if (event.defaultPrevented) return;
+          if (event.key === 'Escape' && detailOpen) {
+            event.preventDefault();
+            event.stopPropagation();
+            setPreviewZoom(1);
+            setDetailOpen(false);
+            candidateGridRef.current?.querySelector<HTMLButtonElement>('.is-focused .fla-c03-candidate-focus')?.focus();
+            return;
+          }
+          if (!selectionEnabled || locked || selectedOnly || !(event.ctrlKey || event.metaKey) ||
+              event.altKey || event.shiftKey || event.key.toLowerCase() !== 'a') return;
+          const target = event.target;
+          if (!(target instanceof HTMLElement) || !target.closest('.fla-c03-browser') ||
+              target.closest('input:not([type="checkbox"]), textarea, select, [contenteditable="true"], [role="menu"]')) return;
+          event.preventDefault();
+          onSelectCurrentResults();
+        }}
         data-sequence-preview={showSequencePreview ? 'true' : undefined}
         data-testid={testId('workbench', 'fla-c03-workbench')}
         inert={importing}
@@ -242,17 +276,15 @@ export function FlaUnifiedWorkbench({
                 value={searchText}
               />
             </label>
-            {showMultiSelectControls ? <button
-              aria-label={multiSelectMode ? '返回单素材模式' : '进入多选模式'}
-              aria-pressed={multiSelectMode}
-              data-testid="fla-c03-multi-select-toggle"
-              disabled={locked || (multiSelectMode && selectedCount > 0)}
-              onClick={onToggleMultiSelectMode}
+            <button
+              aria-label={viewMode === 'grid' ? '切换为列表' : '切换为网格'}
+              title={viewMode === 'grid' ? '列表' : '网格'}
+              onClick={() => setViewMode((mode) => mode === 'grid' ? 'list' : 'grid')}
               type="button"
             >
-              {multiSelectMode ? '单素材' : '多选'}
-            </button> : null}
-            {multiSelectMode ? (
+              <DecorativeIcon icon={viewMode === 'grid' ? List : Grid2X2} />
+            </button>
+            {selectionEnabled ? (
               <>
                 <button
                   aria-label="全选当前结果"
@@ -291,18 +323,6 @@ export function FlaUnifiedWorkbench({
             ) : null}
           </div>
 
-          {multiSelectMode && bulkConfirmationOpen ? (
-            <div className="fla-c03-bulk-confirmation" data-testid="fla-c03-bulk-confirmation" role="group" aria-label="确认批量选择">
-              <span>即将勾选 {newEligibleCount} 项素材，暂不会导入。</span>
-              <button type="button" disabled={newEligibleCount === 0 || locked} onClick={onConfirmBulkSelection} data-testid="fla-c03-bulk-confirm">
-                确认勾选
-              </button>
-              <button type="button" onClick={onCancelBulkSelection} data-testid="fla-c03-bulk-cancel">
-                取消
-              </button>
-            </div>
-          ) : null}
-
           <output
             aria-live={progress.phase === 'ready' && progress.omittedCandidateCount === 0 ? undefined : 'polite'}
             className="fla-c03-progress"
@@ -325,6 +345,7 @@ export function FlaUnifiedWorkbench({
             className="fla-c03-candidate-grid"
             data-testid={testId('candidates', 'fla-c03-candidate-grid')}
             data-view={selectedOnly ? 'selected' : 'browse'}
+            data-layout={viewMode}
             onScroll={(event) => {
               if (!selectedOnly) browseScrollTopRef.current = event.currentTarget.scrollTop;
             }}
@@ -363,7 +384,13 @@ export function FlaUnifiedWorkbench({
                     aria-pressed={candidate.identityKey === focusedCandidateIdentityKey}
                     className="fla-c03-candidate-focus"
                     data-testid={testId(`candidate-${candidate.id}`, `fla-c03-focus-${candidate.kind}-${candidate.id}`)}
-                    onClick={() => onFocusCandidate(candidate)}
+                    onClick={(event) => selectFromCard(candidate, event)}
+                    onDoubleClick={(event) => {
+                      if (locked || event.ctrlKey || event.metaKey || event.shiftKey) return;
+                      setDetailOpen(true);
+                      setPreviewZoom(1.25);
+                      previewRef.current?.focus();
+                    }}
                     onKeyDown={(event) => {
                       if (event.key !== 'Enter' && event.key !== ' ') return;
                       event.preventDefault();
@@ -397,13 +424,16 @@ export function FlaUnifiedWorkbench({
                       ) : null}
                     </span>
                   </button>
-                  {multiSelectMode ? (
+                  {selectionEnabled ? (
                     <label className="fla-c03-checkbox-hitbox">
                       <input
                         aria-label={`选择 ${fullItemLabel}`}
                         checked={candidate.checked}
                         disabled={!candidate.selectable || locked}
-                        onChange={(event) => onToggleCandidate(candidate, event.currentTarget.checked)}
+                        onChange={(event) => {
+                          rangeAnchor.current = candidate.identityKey;
+                          onToggleCandidate(candidate, event.currentTarget.checked);
+                        }}
                         onKeyDown={(event) => {
                           if ((event.key !== ' ' && event.code !== 'Space') || event.repeat) return;
                           event.preventDefault();
@@ -428,8 +458,34 @@ export function FlaUnifiedWorkbench({
           </ul>
         </section>
 
+        <div
+          aria-label="调整资源栏宽度"
+          aria-orientation="vertical"
+          aria-valuemin={32}
+          aria-valuemax={65}
+          aria-valuenow={browserPercent}
+          className="fla-c03-pane-divider"
+          role="separator"
+          tabIndex={0}
+          onKeyDown={(event) => {
+            if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+            event.preventDefault();
+            setBrowserPercent((value) => Math.max(32, Math.min(65, value + (event.key === 'ArrowLeft' ? -3 : 3))));
+          }}
+          onPointerDown={(event) => {
+            if (event.button === 0 && event.isPrimary) event.currentTarget.setPointerCapture(event.pointerId);
+          }}
+          onPointerMove={(event) => {
+            if (!event.currentTarget.hasPointerCapture(event.pointerId)) return;
+            const bounds = event.currentTarget.parentElement?.getBoundingClientRect();
+            if (!bounds?.width) return;
+            setBrowserPercent(Math.max(32, Math.min(65, Math.round(100 * (event.clientX - bounds.left) / bounds.width))));
+          }}
+        />
         <section
           aria-label={previewSectionLabel}
+          ref={previewRef}
+          tabIndex={-1}
           className="fla-c03-preview"
           data-candidate-kind={focusedCandidate?.kind ?? 'none'}
           data-preview-candidate-identity={focusedCandidate?.identityKey ?? undefined}
@@ -495,12 +551,12 @@ export function FlaUnifiedWorkbench({
 
       {!importing ? <footer className="fla-c03-import-footer" data-testid={testId('footer', 'fla-c03-import-footer')}>
         <div className="fla-c03-footer-summary">
-          <strong data-testid={multiSelectMode ? 'fla-unified-import-selected-count' : testId('summary', 'fla-single-mode-summary')}>
+          <strong data-testid={hasExplicitSelection ? 'fla-unified-import-selected-count' : testId('summary', 'fla-single-mode-summary')}>
             {importing
               ? stopAfterCurrentRequested
                 ? '当前操作完成后将停止后续导入'
-                : multiSelectMode ? `正在导入已选 ${selectedCount} 项…` : '正在导入当前素材…'
-              : multiSelectMode ? `已选择 ${selectedCount} 项` : singleModeSummary ?? '选择一个素材查看预览'}
+                : hasExplicitSelection ? `正在导入已选 ${selectedCount} 项…` : '正在导入当前素材…'
+              : hasExplicitSelection ? `已选择 ${selectedCount} 项` : singleModeSummary ?? '选择一个素材查看预览'}
           </strong>
           {importing ? <span>当前操作结束后停止，已完成的结果会保留。</span> : null}
         </div>
@@ -515,7 +571,7 @@ export function FlaUnifiedWorkbench({
             >
               {stopAfterCurrentRequested ? '已请求停止' : '停止后续导入'}
             </button>
-          ) : multiSelectMode ? (
+          ) : hasExplicitSelection ? (
             <button
               className="fla-c03-import-primary"
               data-testid="fla-unified-import"

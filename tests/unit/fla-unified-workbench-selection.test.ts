@@ -13,11 +13,9 @@ import {
   type FlaUnifiedImportItem,
 } from '../../src/renderer/fla-import/fla-unified-import';
 import {
-  FLA_UNIFIED_BULK_CONFIRM_THRESHOLD,
   filterFlaUnifiedCandidates,
   newSelectableFlaUnifiedCandidates,
   reconcileFlaUnifiedSelection,
-  requiresFlaBulkSelectionConfirmation,
 } from '../../src/renderer/fla-import/fla-unified-workbench-selection';
 
 const context = {
@@ -127,13 +125,6 @@ function checkedMap(candidatesToCheck: readonly FlaWorkbenchCandidate[]): Map<st
 }
 
 describe('Issue #775 C03 unified candidate selection', () => {
-  it('uses the owner-approved greater-than-50 confirmation boundary', () => {
-    expect(FLA_UNIFIED_BULK_CONFIRM_THRESHOLD).toBe(50);
-    expect(requiresFlaBulkSelectionConfirmation(0)).toBe(false);
-    expect(requiresFlaBulkSelectionConfirmation(50)).toBe(false);
-    expect(requiresFlaBulkSelectionConfirmation(51)).toBe(true);
-  });
-
   it('counts every matching offscreen candidate and excludes checked, unsupported, and duplicate operations', () => {
     const all = candidates(51);
     const checked = { ...all[0]!, checked: true };

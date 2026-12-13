@@ -1,8 +1,6 @@
 import { flaUnifiedCandidateSelectionKey, type FlaUnifiedImportItem } from './fla-unified-import';
 import type { FlaWorkbenchCandidate } from './fla-workbench-candidates';
 
-export const FLA_UNIFIED_BULK_CONFIRM_THRESHOLD = 50;
-
 export function matchesFlaUnifiedCandidateSearch(
   candidate: FlaWorkbenchCandidate,
   searchText: string,
@@ -64,8 +62,4 @@ export function newSelectableFlaUnifiedCandidates(
     seen.add(key);
     return true;
   });
-}
-
-export function requiresFlaBulkSelectionConfirmation(newCandidateCount: number): boolean {
-  return newCandidateCount > FLA_UNIFIED_BULK_CONFIRM_THRESHOLD;
 }

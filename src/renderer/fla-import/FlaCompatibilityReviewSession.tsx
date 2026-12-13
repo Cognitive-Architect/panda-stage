@@ -57,7 +57,6 @@ import {
 import {
   newSelectableFlaUnifiedCandidates,
   reconcileFlaUnifiedSelection,
-  requiresFlaBulkSelectionConfirmation,
 } from './fla-unified-workbench-selection';
 
 interface FlaCompatibilityReviewSessionProps {
@@ -108,9 +107,7 @@ export function FlaCompatibilityReviewSession({
   const [sequenceCandidates, setSequenceCandidates] = useState<readonly FlaWorkbenchCandidate[]>([]);
   const [focusedCandidateIdentityKey, setFocusedCandidateIdentityKey] = useState<string | null>(null);
   const [searchText, setSearchText] = useState('');
-  const [multiSelectMode, setMultiSelectMode] = useState(false);
   const [selectedOnly, setSelectedOnly] = useState(false);
-  const [bulkConfirmationOpen, setBulkConfirmationOpen] = useState(false);
   const [catalogProgress, setCatalogProgress] = useState<FlaUnifiedWorkbenchProgress>({
     phase: 'loading', completed: 0, total: 0, omittedCandidateCount: 0,
   });
@@ -159,9 +156,7 @@ export function FlaCompatibilityReviewSession({
           setSequenceCandidates([]);
           setFocusedCandidateIdentityKey(null);
           setSearchText('');
-          setMultiSelectMode(false);
           setSelectedOnly(false);
-          setBulkConfirmationOpen(false);
           setCatalogProgress({ phase: 'loading', completed: 0, total: 0, omittedCandidateCount: 0 });
           setCheckedCandidates(new Map());
           setImportReceipt(null);
@@ -242,15 +237,6 @@ export function FlaCompatibilityReviewSession({
   const onDemandKeys = useMemo(() => new Set(sessionId && ir
     ? onDemandEntries.map(entry => flaWorkbenchSnapshotIdentityKey({ sessionId, source: ir.source }, entry))
     : []), [sessionId, ir, onDemandEntries]);
-  const workbenchCandidates = useMemo(() => {
-    if (multiSelectMode) return unifiedCandidates;
-    const sequenceTargets = new Set(visibleSequenceCandidates.map((candidate) =>
-      candidate.provenance.renderTargetId,
-    ));
-    return unifiedCandidates.filter((candidate) => candidate.kind !== 'snapshot' ||
-      onDemandKeys.has(candidate.identityKey) || candidate.operation.target.frameCount <= 1 ||
-      !sequenceTargets.has(candidate.provenance.renderTargetId));
-  }, [multiSelectMode, onDemandKeys, unifiedCandidates, visibleSequenceCandidates]);
   const mainSceneRenderTargetId = useMemo(() => {
     const candidate = snapshotCandidates.find((item) =>
       item.kind === 'snapshot' &&
@@ -260,7 +246,7 @@ export function FlaCompatibilityReviewSession({
     return candidate?.kind === 'snapshot' ? candidate.provenance.renderTargetId : null;
   }, [snapshotCandidates]);
   const selectedCount = checkedCandidates.size;
-  const focusedCandidate = workbenchCandidates.find((candidate) =>
+  const focusedCandidate = unifiedCandidates.find((candidate) =>
     candidate.identityKey === focusedCandidateIdentityKey,
   ) ?? null;
   const focusedRenderTargetId = focusedCandidate && focusedCandidate.kind !== 'raster'
@@ -290,12 +276,12 @@ export function FlaCompatibilityReviewSession({
   }, [searchText, unifiedCandidates]);
 
   useEffect(() => {
-    if (workbenchCandidates.length === 0 || catalogProgress.phase === 'loading') return;
-    if (focusedCandidateIdentityKey && (onDemandKeys.has(focusedCandidateIdentityKey) || workbenchCandidates.some((candidate) =>
+    if (unifiedCandidates.length === 0 || catalogProgress.phase === 'loading') return;
+    if (focusedCandidateIdentityKey && (onDemandKeys.has(focusedCandidateIdentityKey) || unifiedCandidates.some((candidate) =>
       candidate.identityKey === focusedCandidateIdentityKey,
     ))) return;
-    setFocusedCandidateIdentityKey(workbenchCandidates[0]?.identityKey ?? null);
-  }, [catalogProgress.phase, focusedCandidateIdentityKey, onDemandKeys, workbenchCandidates]);
+    setFocusedCandidateIdentityKey(unifiedCandidates[0]?.identityKey ?? null);
+  }, [catalogProgress.phase, focusedCandidateIdentityKey, onDemandKeys, unifiedCandidates]);
 
   useEffect(() => {
     if (!ir) return undefined;
@@ -438,31 +424,12 @@ export function FlaCompatibilityReviewSession({
   };
   const selectCurrentResults = (): void => {
     if (selectionLocked || selectedOnly || newEligibleCandidates.length === 0) return;
-    const items = newEligibleCandidates.map(describeFlaUnifiedCandidate);
-    if (requiresFlaBulkSelectionConfirmation(items.length)) {
-      setBulkConfirmationOpen(true);
-      return;
-    }
-    checkUnifiedCandidates(items);
-    setBulkConfirmationOpen(false);
-  };
-  const confirmCurrentResults = (): void => {
-    if (selectionLocked) return;
-    const items = newEligibleCandidates.map(describeFlaUnifiedCandidate);
-    if (items.length > 0) checkUnifiedCandidates(items);
-    setBulkConfirmationOpen(false);
+    checkUnifiedCandidates(newEligibleCandidates.map(describeFlaUnifiedCandidate));
   };
   const clearAllUnifiedCandidates = (): void => {
     if (selectionLocked) return;
     setCheckedCandidates(new Map());
     setSelectedOnly(false);
-    setBulkConfirmationOpen(false);
-  };
-  const toggleMultiSelectMode = (): void => {
-    if (selectionLocked || (multiSelectMode && checkedCandidates.size > 0)) return;
-    setBulkConfirmationOpen(false);
-    setSelectedOnly(false);
-    setMultiSelectMode((current) => !current);
   };
   const reconcileUnifiedCandidates = useCallback((
     kind: 'raster' | 'snapshot' | 'sequence',
@@ -480,7 +447,6 @@ export function FlaCompatibilityReviewSession({
   useEffect(() => {
     setCheckedCandidates(new Map());
     setImportReceipt(null);
-    setBulkConfirmationOpen(false);
     setSnapshotScanRequested(false);
     setRasterPreviewRequest(null);
     setRasterPreview(null);
@@ -620,16 +586,15 @@ export function FlaCompatibilityReviewSession({
       (item.kind === 'sequence' && sequenceImportRunnerRef.current !== null));
   }, [graphicInstanceImporting, importRunnerRevision, recoveryRequired, renderTerminalState, snapshot, snapshotWorkInProgress, sequenceWorkInProgress, unifiedImportRunning]);
   const canImportSelected = canImportItems(selectedUnifiedItems);
-  const focusedSingleCandidate = !multiSelectMode && focusedCandidate?.selectable &&
-    (focusedCandidate.kind === 'raster' ||
-      (focusedCandidate.kind === 'snapshot' && (onDemandKeys.has(focusedCandidate.identityKey) || focusedCandidate.operation.target.frameCount <= 1)))
+  const focusedSingleCandidate = selectedCount === 0 && focusedCandidate?.selectable &&
+    (focusedCandidate.kind === 'raster' || focusedCandidate.kind === 'snapshot')
     ? focusedCandidate
     : null;
   const focusedSingleItem = focusedSingleCandidate
     ? describeFlaUnifiedCandidate(focusedSingleCandidate)
     : null;
   const canImportFocused = focusedSingleItem ? canImportItems([focusedSingleItem]) : false;
-  const focusedSequenceItem = !multiSelectMode && focusedSequenceCandidate?.selectable
+  const focusedSequenceItem = selectedCount === 0 && focusedCandidate?.kind === 'sequence' && focusedSequenceCandidate?.selectable
     ? describeFlaUnifiedCandidate(focusedSequenceCandidate)
     : null;
   const canImportFocusedSequence = focusedSequenceItem
@@ -737,13 +702,13 @@ export function FlaCompatibilityReviewSession({
   useEffect(() => {
     if (phase !== 'inspecting' && (!ir || !sessionId)) return undefined;
     const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key !== 'Escape') return;
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
       event.preventDefault();
       event.stopPropagation();
       closeSession();
     };
-    document.addEventListener('keydown', onKeyDown, true);
-    return () => document.removeEventListener('keydown', onKeyDown, true);
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
   }, [closeSession, ir, phase, sessionId]);
 
   if (phase === 'inspecting') {
@@ -839,7 +804,7 @@ export function FlaCompatibilityReviewSession({
       sourceSequenceStart={sourceSequenceStart}
       showUnifiedSequencePreview={showGeneratedSequencePreview}
       selectedOnlyView={selectedOnly}
-      multiSelectMode={multiSelectMode}
+      multiSelectMode={selectedCount > 0}
       canImportSingle={canImportFocusedSequence}
       onImportSingle={() => {
         if (focusedSequenceItem) void runImportAction([focusedSequenceItem]);
@@ -930,10 +895,10 @@ export function FlaCompatibilityReviewSession({
           role="tabpanel"
         >
         <FlaUnifiedWorkbench
-          candidates={workbenchCandidates}
+          key={sessionId + ':' + ir.source.sha256}
+          candidates={unifiedCandidates}
           allCandidates={unifiedCandidates}
           focusedCandidateIdentityKey={focusedCandidateIdentityKey}
-          multiSelectMode={multiSelectMode}
           searchText={searchText}
           selectedOnly={selectedOnly}
           selectedCount={selectedCount}
@@ -943,8 +908,6 @@ export function FlaCompatibilityReviewSession({
           importKind={unifiedImportKind}
           stopAfterCurrentAvailable={stopAfterCurrentAvailable}
           stopAfterCurrentRequested={stopAfterCurrentRequested}
-          bulkConfirmationOpen={bulkConfirmationOpen}
-          newEligibleCount={newEligibleCandidates.length}
           progress={catalogProgress}
           receipt={importReceipt}
           singleModeSummary={singleModeSummary}
@@ -972,9 +935,8 @@ export function FlaCompatibilityReviewSession({
           onSearchTextChange={(value) => {
             setSearchText(value);
           }}
-          onToggleMultiSelectMode={toggleMultiSelectMode}
           onToggleSelectedOnly={() => {
-            setBulkConfirmationOpen(false);
+
             setSelectedOnly((current) => !current);
           }}
           onFocusCandidate={focusUnifiedCandidate}
@@ -982,8 +944,9 @@ export function FlaCompatibilityReviewSession({
             toggleUnifiedCandidate(describeFlaUnifiedCandidate(candidate), checked);
           }}
           onSelectCurrentResults={selectCurrentResults}
-          onConfirmBulkSelection={confirmCurrentResults}
-          onCancelBulkSelection={() => setBulkConfirmationOpen(false)}
+          onSelectRange={(items) => {
+            if (!selectionLocked) checkUnifiedCandidates(items.map(describeFlaUnifiedCandidate));
+          }}
           onClearSelection={clearAllUnifiedCandidates}
           onImport={() => void runImportAction()}
           onImportFocused={() => {

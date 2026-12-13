@@ -1,6 +1,8 @@
-import { createElement } from 'react';
+// @vitest-environment happy-dom
+import { act, createElement, useState } from 'react';
+import { createRoot } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { AnimationImportIR } from '../../src/shared/fla-import-api';
 import type { FlaRenderableTargetCatalogEntry } from '../../src/shared/fla-static-snapshot-api';
 import { FlaUnifiedWorkbench, isCleanSingleItemSuccess } from '../../src/renderer/fla-import/FlaUnifiedWorkbench';
@@ -16,7 +18,6 @@ const baseProps: WorkbenchProps = {
   candidates: [],
   allCandidates: [],
   focusedCandidateIdentityKey: null,
-  multiSelectMode: false,
   searchText: '',
   selectedOnly: false,
   selectedCount: 0,
@@ -26,8 +27,6 @@ const baseProps: WorkbenchProps = {
   importKind: 'mixed',
   stopAfterCurrentAvailable: false,
   stopAfterCurrentRequested: false,
-  bulkConfirmationOpen: false,
-  newEligibleCount: 0,
   progress: { phase: 'ready', completed: 0, total: 0, omittedCandidateCount: 0 },
   receipt: null,
   singleModeSummary: null,
@@ -38,13 +37,10 @@ const baseProps: WorkbenchProps = {
   snapshotPreview: null,
   sequencePreview: null,
   onSearchTextChange: () => undefined,
-  onToggleMultiSelectMode: () => undefined,
   onToggleSelectedOnly: () => undefined,
   onFocusCandidate: () => undefined,
   onToggleCandidate: () => undefined,
   onSelectCurrentResults: () => undefined,
-  onConfirmBulkSelection: () => undefined,
-  onCancelBulkSelection: () => undefined,
   onClearSelection: () => undefined,
   onImport: () => undefined,
   onImportFocused: () => undefined,
@@ -187,16 +183,8 @@ function successfulReceipt(status: 'imported' | 'duplicate' = 'imported'): FlaUn
 }
 
 describe('Issue #778 unified FLA workbench presentation', () => {
-  it('states that bulk confirmation only checks candidates', () => {
-    const markup = renderWorkbench({ multiSelectMode: true, bulkConfirmationOpen: true, newEligibleCount: 398 });
-
-    expect(markup).toContain('即将勾选 398 项素材，暂不会导入。');
-    expect(markup).toContain('确认勾选');
-    expect(markup).not.toContain('将添加 398');
-  });
-
   it('explains that search is paused in the selected-only view while retaining the query', () => {
-    const markup = renderWorkbench({ multiSelectMode: true, searchText: 'blue sleeve', selectedOnly: true, selectedCount: 1 });
+    const markup = renderWorkbench({ searchText: 'blue sleeve', selectedOnly: true, selectedCount: 1 });
 
     expect(markup).toContain('正在查看已选 · 搜索已暂停');
     expect(markup).toContain('value="blue sleeve"');
@@ -205,8 +193,8 @@ describe('Issue #778 unified FLA workbench presentation', () => {
   });
 
   it('keeps toolbar labels compact and truthful, and preserves reset and import semantics', () => {
-    const emptyMarkup = renderWorkbench({ multiSelectMode: true });
-    const selectedMarkup = renderWorkbench({ multiSelectMode: true, selectedCount: 3 });
+    const emptyMarkup = renderWorkbench();
+    const selectedMarkup = renderWorkbench({ selectedCount: 3 });
 
     expect(emptyMarkup).toContain('aria-label="全选当前结果"');
     expect(emptyMarkup).toContain('>全选</button>');
@@ -217,11 +205,11 @@ describe('Issue #778 unified FLA workbench presentation', () => {
     expect(emptyMarkup).toContain('aria-label="恢复默认预览大小"');
     expect(emptyMarkup).toContain('title="恢复默认预览大小"');
     expect(emptyMarkup).toContain('>适中</button>');
-    expect(emptyMarkup).toContain('>导入所选 0 项</button>');
-    expect(emptyMarkup).toMatch(/data-testid="fla-unified-import"[^>]*disabled/u);
+    expect(selectedMarkup).toContain('>导入所选 3 项</button>');
+    expect(selectedMarkup).toMatch(/data-testid="fla-unified-import"[^>]*disabled/u);
   });
 
-  it('starts with one-item browsing and hides batch selection until requested', () => {
+  it('offers an explicit focused import alongside always-available selection', () => {
     const candidate = sequenceCandidate('verified');
     const longLabelCandidate = { ...candidate, displayLabel: 'D:\\Internal\\Library\\com8' };
     const markup = renderWorkbench({
@@ -231,9 +219,8 @@ describe('Issue #778 unified FLA workbench presentation', () => {
       singleImportLabel: '导入图片',
     });
 
-    expect(markup).toContain('data-multi-select="false"');
-    expect(markup).toContain('data-testid="fla-c03-multi-select-toggle"');
-    expect(markup).toContain('>多选</button>');
+    expect(markup).toContain('data-selection-enabled="true"');
+    expect(markup).not.toContain('data-testid="fla-c03-multi-select-toggle"');
     expect(markup).toContain('data-testid="fla-single-mode-summary"');
     expect(markup).toMatch(/<h2\b[^>]*data-testid="fla-c03-focused-label"[^>]*>com8<\/h2>/u);
     expect(markup).toContain('com8 · 21 帧 · 0.84 秒');
@@ -241,11 +228,88 @@ describe('Issue #778 unified FLA workbench presentation', () => {
     expect(markup).not.toContain('D:/Internal/Library/com8');
     expect(markup).toContain('data-testid="fla-single-import"');
     expect(markup).toContain('>导入图片</button>');
-    expect(markup).not.toContain('data-testid="fla-c03-select-current-results"');
-    expect(markup).not.toContain('data-testid="fla-c03-clear-selection"');
+    expect(markup).toContain('data-testid="fla-c03-select-current-results"');
+    expect(markup).toContain('data-testid="fla-c03-clear-selection"');
     expect(markup).not.toContain('data-testid="fla-unified-import-selected-count"');
     expect(markup).not.toContain('data-testid="fla-unified-import"');
-    expect(markup).not.toContain('type="checkbox"');
+    expect(markup).toContain('type="checkbox"');
+  });
+
+  it('keeps the commit target independent from focus, keyboard selection and detailed preview', () => {
+    const all = [
+      rasterCandidate('match-a', 'Match A'),
+      { ...rasterCandidate('match-locked', 'Match Locked'), selectable: false },
+      rasterCandidate('match-c', 'Match C'),
+      rasterCandidate('other', 'Other'),
+    ];
+    const onImport = vi.fn();
+    function Harness() {
+      const [focus, setFocus] = useState(all[0]!.identityKey);
+      const [selected, setSelected] = useState<string[]>([]);
+      const [search, setSearch] = useState('');
+      const add = (items: readonly { identityKey: string }[]) =>
+        setSelected((previous) => [...new Set([...previous, ...items.map((item) => item.identityKey)])]);
+      return createElement(FlaUnifiedWorkbench, {
+        ...baseProps,
+        candidates: all.map((item) => ({ ...item, checked: selected.includes(item.identityKey) })),
+        allCandidates: all,
+        focusedCandidateIdentityKey: focus,
+        selectedCount: selected.length,
+        searchText: search,
+        canImport: true,
+        singleImportLabel: '导入图片',
+        singleImportDisabled: false,
+        onSearchTextChange: setSearch,
+        onFocusCandidate: (candidate) => setFocus(candidate.identityKey),
+        onToggleCandidate: (candidate, checked) => setSelected((previous) => checked
+          ? [...new Set([...previous, candidate.identityKey])]
+          : previous.filter((key) => key !== candidate.identityKey)),
+        onSelectRange: add,
+        onSelectCurrentResults: () => add(all.filter((item) => item.selectable && item.displayLabel.includes(search))),
+        onClearSelection: () => setSelected([]),
+        onImport: () => onImport(selected),
+      });
+    }
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = createRoot(host);
+    const find = (selector: string) => host.querySelector<HTMLElement>(selector)!;
+    const card = (id: string) => find(`[data-testid="fla-c03-focus-raster-${id}"]`);
+    const dispatch = (element: HTMLElement, type: string, data: MouseEventInit = {}) =>
+      act(() => { element.dispatchEvent(new MouseEvent(type, { bubbles: true, ...data })); });
+    const key = (element: HTMLElement, value: string, ctrlKey = false) =>
+      act(() => { element.dispatchEvent(new KeyboardEvent('keydown', { key: value, ctrlKey, bubbles: true, cancelable: true })); });
+    try {
+      act(() => root.render(createElement(Harness)));
+      dispatch(card('match-a'), 'click', { ctrlKey: true });
+      dispatch(card('match-c'), 'click', { shiftKey: true });
+      expect(host.querySelectorAll('input[type="checkbox"]:checked')).toHaveLength(2);
+      dispatch(card('other'), 'click');
+      dispatch(card('other'), 'dblclick');
+      expect(document.activeElement).toBe(find('[data-testid="fla-c03-preview"]'));
+      expect(onImport).not.toHaveBeenCalled();
+      expect(host.querySelector('[data-testid="fla-single-import"]')).toBeNull();
+      key(find('[data-testid="fla-c03-preview"]'), 'Escape');
+      expect(document.activeElement).toBe(card('other'));
+      dispatch(find('[data-testid="fla-unified-import"]'), 'click');
+      expect(onImport).toHaveBeenCalledWith([all[0]!.identityKey, all[2]!.identityKey]);
+      dispatch(find('[data-testid="fla-c03-clear-selection"]'), 'click');
+      const search = find('input[type="search"]');
+      key(search, 'a', true);
+      expect(host.querySelectorAll('input[type="checkbox"]:checked')).toHaveLength(0);
+      key(card('other'), 'a', true);
+      expect(host.querySelectorAll('input[type="checkbox"]:checked')).toHaveLength(3);
+      dispatch(find('[aria-label="切换为列表"]'), 'click');
+      expect(find('[data-testid="fla-c03-candidate-grid"]').dataset.layout).toBe('list');
+      const divider = find('[role="separator"]');
+      key(divider, 'ArrowRight');
+      expect(divider.getAttribute('aria-valuenow')).toBe('45');
+    } finally {
+      act(() => root.unmount());
+      host.remove();
+      vi.unstubAllGlobals();
+    }
   });
 
   it('summarizes a sequence with its short name, frame count, and duration but no source FPS', () => {

@@ -197,7 +197,7 @@ async function run() {
     assetsTab: Boolean(document.querySelector('[data-testid="fla-review-assets-tab"]')),
     graphicTab: Boolean(document.querySelector('[data-testid="fla-review-graphic-tab"]')),
     search: Boolean(document.querySelector('[data-testid="fla-c03-search"]')),
-    multiSelect: Boolean(document.querySelector('[data-testid="fla-c03-multi-select-toggle"]')),
+    multiSelect: Boolean(document.querySelector('[data-testid="fla-c03-candidate-grid"] input[type="checkbox"]')),
     targetCount: document.querySelector('[data-testid="fla-c03-target-count"]')?.textContent
       ?? document.querySelector('[data-testid="fla-snapshot-target-count"]')?.textContent
       ?? null,
@@ -286,22 +286,16 @@ async function run() {
   fs.writeFileSync(path.join(acceptance, 'fla-review.json'), JSON.stringify({ review, preview, before, committed, newAssetFiles }, null, 2));
   fs.writeFileSync(path.join(acceptance, 'fla-review.png'), (await win.webContents.capturePage()).toPNG());
 
-  // Batch path: switch to multi-select, select the supported candidates and
-  // import them as one further revision.
-  await js(() => { document.querySelector('[data-testid="fla-c03-multi-select-toggle"]')?.click(); return true; });
-  await delay(400);
+  // Batch selection is always available and does not itself import.
   const bulk = await js(() => {
-    const selectSupported = document.querySelector('[data-testid="fla-snapshot-select-supported"]');
-    selectSupported?.click();
-    return { selectSupported: Boolean(selectSupported) };
+    const selectSupported = document.querySelector('[data-testid="fla-c03-select-current-results"]');
+    if (!(selectSupported instanceof HTMLButtonElement) || selectSupported.disabled) return false;
+    selectSupported.click();
+    return true;
   });
-  await delay(400);
-  const bulkConfirm = await js(() => {
-    const confirm = document.querySelector('[data-testid="fla-c03-bulk-confirm"]');
-    if (confirm && !confirm.disabled) { confirm.click(); return true; }
-    return false;
-  });
-  await delay(400);
+  assert.equal(bulk, true, 'the current eligible results can be selected directly');
+  await waitFor(() => document.querySelector('[data-testid="fla-unified-import-selected-count"]') !== null, 'batch selection');
+  assert.equal((await state()).revision, committed.revision, 'selecting results does not write the project');
   const selectedCount = await js(() => (document.querySelector('[data-testid="fla-unified-import-selected-count"]')?.textContent ?? '').trim());
   const batchStarted = await js(() => {
     const importButton = document.querySelector('[data-testid="fla-unified-import"]');
@@ -320,7 +314,7 @@ async function run() {
     receipt: Boolean(document.querySelector('[data-testid="fla-unified-import-receipt"]')),
   }));
   assert.equal(batch.receipt, true, 'the batch import reports a receipt');
-  fs.writeFileSync(path.join(acceptance, 'fla-batch.json'), JSON.stringify({ bulk, bulkConfirm, selectedCount, batch, batchAssetFiles }, null, 2));
+  fs.writeFileSync(path.join(acceptance, 'fla-batch.json'), JSON.stringify({ bulk, selectedCount, batch, batchAssetFiles }, null, 2));
   fs.writeFileSync(path.join(acceptance, 'fla-batch.png'), (await win.webContents.capturePage()).toPNG());
 
   await js(() => { document.querySelector('[data-testid="fla-review-cancel"]')?.click(); return true; });

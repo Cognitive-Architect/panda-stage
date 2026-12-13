@@ -506,7 +506,6 @@ export function FlaGraphicInstanceWorkbench({
       candidates={candidates}
       allCandidates={candidates}
       focusedCandidateIdentityKey={selectedIdentityKey}
-      multiSelectMode={false}
       searchText={searchText}
       selectedOnly={false}
       selectedCount={0}
@@ -527,8 +526,6 @@ export function FlaGraphicInstanceWorkbench({
       ) : undefined}
       stopAfterCurrentAvailable={false}
       stopAfterCurrentRequested={false}
-      bulkConfirmationOpen={false}
-      newEligibleCount={0}
       progress={progress}
       progressMessage={previewFailure || previewLoading || isTargetLoading ? '' : isEmptyCatalog ? '未找到元件' : undefined}
       receipt={null}
@@ -537,7 +534,7 @@ export function FlaGraphicInstanceWorkbench({
       singleImportDisabled={!canCommit}
       showSnapshotPreview={false}
       showSequencePreview={false}
-      showMultiSelectControls={false}
+      selectionEnabled={false}
       candidateSearchLabel="搜索元件"
       candidateListLabel="元件列表"
       candidateEmptyMessage={null}
@@ -551,13 +548,10 @@ export function FlaGraphicInstanceWorkbench({
       snapshotPreview={null}
       sequencePreview={null}
       onSearchTextChange={setSearchText}
-      onToggleMultiSelectMode={() => undefined}
       onToggleSelectedOnly={() => undefined}
       onFocusCandidate={onFocusCandidate}
       onToggleCandidate={() => undefined}
       onSelectCurrentResults={() => undefined}
-      onConfirmBulkSelection={() => undefined}
-      onCancelBulkSelection={() => undefined}
       onClearSelection={() => undefined}
       onImport={() => undefined}
       onImportFocused={() => void importSelected()}
