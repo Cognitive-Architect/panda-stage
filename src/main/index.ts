@@ -386,7 +386,15 @@ async function initialize(): Promise<void> {
         status: exportService!.getJob(jobId)?.status ?? 'cancelled',
       };
     },
-    revealExportOutput: async (jobId, openFile) => {
+    revealExportOutput: async (jobId, openFile, openRecovery) => {
+      if (openRecovery) {
+        const recoveryPath = exportService?.getReplacementRecoveryPath(jobId);
+        if (!recoveryPath) return false;
+        const directory = path.dirname(recoveryPath);
+        if (!(await lstat(directory).catch(() => null))?.isDirectory() ||
+          !(await lstat(recoveryPath).catch(() => null))?.isFile()) return false;
+        return (await shell.openPath(directory)) === '';
+      }
       const outputPath = exportService?.getCompletedOutputPath(jobId);
       if (!outputPath) return false;
       if (openFile || exportService?.getJob(jobId)?.outputPath) return (await shell.openPath(outputPath)) === '';

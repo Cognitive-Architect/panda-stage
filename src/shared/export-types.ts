@@ -240,8 +240,9 @@ export const ExportCancelRequestSchema = z
   .strict();
 
 export const ExportRevealOutputRequestSchema = z
-  .object({ jobId: JobIdSchema, openFile: z.literal(true).optional() })
-  .strict();
+  .object({ jobId: JobIdSchema, openFile: z.literal(true).optional(), openRecovery: z.literal(true).optional() })
+  .strict()
+  .refine(request => !(request.openFile && request.openRecovery));
 
 export const ExportRevealOutputResponseSchema = z
   .object({ opened: z.boolean() })
@@ -270,6 +271,8 @@ export const ExportJobUpdateSchema = z
     outputPath: FileSystemPathSchema.optional(),
     incomplete: z.boolean().optional(),
     diagnostics: z.array(z.string().trim().min(1).max(500)).max(32).optional(),
+    deliveryWarnings: z.array(z.string().trim().min(1).max(500)).max(32).optional(),
+    recoveryPath: FileSystemPathSchema.optional(),
   })
   .strict();
 

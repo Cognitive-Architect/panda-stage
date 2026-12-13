@@ -1,10 +1,10 @@
 import path from 'node:path';
-import { mkdir, mkdtemp, readFile, readdir, rmdir, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, rmdir, stat, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { describe, expect, it, vi } from 'vitest';
 import { planSpriteSheetGrid } from '../../src/shared/export-types';
 import { freezeMp4OutputProfile, freezeVideoOutputProfile } from '../../src/shared/export-output-profile';
-import type { FrameFileSystem } from '../../src/main/services/FileSystemService';
+import { FileSystemService, type FrameFileSystem } from '../../src/main/services/FileSystemService';
 import {
   ExportJobError,
   ExportService,
@@ -18,6 +18,7 @@ import type {
 } from '../../src/shared/ffmpeg-types';
 import type {
   ExportFrameReady,
+  ExportJobUpdate,
   ExportLoadFormalRequest,
   ExportLoadProbeRequest,
   ExportProbeLoaded,
@@ -26,12 +27,25 @@ import type {
 import type { FrozenExportInput } from '../../src/main/services/ExportPreparationService';
 import { buildProject } from './domain/testProject';
 
+const replacementRace = vi.hoisted(() => ({ outputPath: null as string | null, writes: 0, restoreAttempts: 0 }));
 const spriteManifestWrite = vi.hoisted(() => ({ failPath: null as string | null }));
 
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs/promises')>();
   return {
     ...actual,
+    link: async (...args: Parameters<typeof actual.link>) => {
+      const [from, to] = args;
+      if (typeof from === 'string' && to === replacementRace.outputPath) {
+        if (path.basename(path.dirname(from)).startsWith('.panda-old-')) {
+          replacementRace.restoreAttempts += 1;
+        } else {
+          replacementRace.writes += 1;
+          await actual.writeFile(to, 'concurrent output', { flag: 'wx' });
+        }
+      }
+      return actual.link(...args);
+    },
     open: (...args: Parameters<typeof actual.open>) => {
       const file = typeof args[0] === 'string' ? args[0] : '';
       const expected = spriteManifestWrite.failPath;
@@ -546,6 +560,56 @@ class MemoryMediaAdapter implements FullProbeMediaAdapter {
 }
 
 describe('ExportService', () => {
+  it('reports where the real replacement kept the old file when a competing target blocks restoration', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'panda-restore-race-'));
+    const target = path.join(root, '成片.mp4');
+    const old = Buffer.from('original artwork bytes');
+    await writeFile(target, old);
+    const st = await stat(target, { bigint: true });
+    const expected = { canonicalPath: target, fileId: st.ino.toString(16), volumeId: st.dev.toString(16),
+      sizeBytes: st.size.toString(), modifiedTimeNs: st.mtimeNs.toString(), changedTimeNs: st.ctimeNs.toString() };
+    const real = new FileSystemService(root, { inspectWindowsVolume: async () => ({ driveType: 'Fixed', fileSystem: 'NTFS' }) });
+    const fileSystem = Object.assign(new MemoryFileSystem(), {
+      async commitFormalOutputReplacement(staging: string, output: string, identity: typeof expected) {
+        await writeFile(staging, 'validated new export');
+        try { return await real.commitFormalOutputReplacement(staging, output, identity); }
+        finally { await real.cleanupFinalOutputStaging(staging); }
+      },
+    });
+    const media = new MemoryMediaAdapter(fileSystem);
+    media.result = { ...probeResult, frameCount: 2, durationSeconds: 2 / 24, hasAudio: false, audioStreamCount: 0 };
+    const service = new ExportService(new MemoryRenderer(), fileSystem, media);
+    const updates: ExportJobUpdate[] = [];
+    service.subscribe(event => updates.push(event));
+    const input = { candidate: {
+      project: { shots: [{ id: '50000000-0000-4000-8000-000000000031', durationMs: 80, audioClips: [] }] },
+      projectRoot: root, cameraMode: 'static', renderSettings: freezeMp4OutputProfile(),
+      outputIntent: { targetPath: target, overwriteApproved: true, targetIdentity: expected },
+    }, media: [] } as unknown as FrozenExportInput;
+    try {
+      replacementRace.outputPath = target;
+      const job = service.startFormalExport(input, async () => {});
+      await expect(job.completion).rejects.toBeInstanceOf(ExportJobError);
+      expect(replacementRace.writes).toBe(1);
+      expect(replacementRace.restoreAttempts).toBe(1);
+      const recoveryPath = service.getReplacementRecoveryPath(job.jobId);
+      expect(recoveryPath).toBeTruthy();
+      expect(path.dirname(path.dirname(recoveryPath!))).toBe(root);
+      expect(path.basename(path.dirname(recoveryPath!))).toMatch(/^\.panda-old-/u);
+      expect(await readFile(recoveryPath!)).toEqual(old);
+      expect(await readFile(target, 'utf8')).toBe('concurrent output');
+      expect(updates.at(-1)).toMatchObject({ jobId: job.jobId, status: 'failed', recoveryPath });
+      expect(updates.some(update => update.status === 'completed')).toBe(false);
+      expect(service.getCompletedOutputPath(job.jobId)).toBeNull();
+      expect(service.getReplacementRecoveryPath('unknown')).toBeNull();
+    } finally {
+      replacementRace.outputPath = null;
+      replacementRace.writes = 0;
+      replacementRace.restoreAttempts = 0;
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it('publishes a formal GIF with frozen loop settings and omits project audio', async () => {
     const renderer = new MemoryRenderer();
     const fileSystem = new MemoryFileSystem();

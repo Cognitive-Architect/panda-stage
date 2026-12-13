@@ -1,3 +1,4 @@
+import { ExportReplacementRecoveryError } from './FileSystemService';
 import { readFrozenMediaBytes } from './ExportPreparationService';
 import { PassThrough, type Readable } from 'node:stream';
 import { randomUUID } from 'node:crypto';
@@ -130,6 +131,8 @@ export interface ExportJobRecord {
   outputPath?: string;
   incomplete?: boolean;
   diagnostics?: string[];
+  deliveryWarnings?: string[];
+  recoveryPath?: string;
 }
 
 interface FrameExportMetrics {
@@ -240,6 +243,11 @@ export class ExportService {
   getJob(jobId: string): ExportJobRecord | null {
     const job = this.jobs.get(jobId);
     return job ? { ...job } : null;
+  }
+
+  getReplacementRecoveryPath(jobId: string): string | null {
+    const job = this.jobs.get(jobId);
+    return job?.status === 'failed' ? job.recoveryPath ?? null : null;
   }
 
   getCompletedOutputPath(jobId: string): string | null {
@@ -446,7 +454,7 @@ export class ExportService {
       this.emit(record);
       await publishPreparedPngDirectory(directory, outputPath);
       await rm(directory, { recursive: true, force: true }).catch(error => {
-        record.diagnostics = [...(record.diagnostics ?? []), `导出已完成；可清理暂存目录 ${directory}：${this.errorMessage(error)}`];
+        record.deliveryWarnings = [...(record.deliveryWarnings ?? []), `导出已完成；可清理暂存目录 ${directory}：${this.errorMessage(error)}`];
       });
       staging = null;
       record.outputPath = outputPath;
@@ -722,7 +730,7 @@ export class ExportService {
       const stagingWarning = await publishSpriteSheetArtifacts(outputPath, stagedPages, [
         { fileName: 'sprite-sheet.json', content: JSON.stringify(manifest, null, 2) + '\n' },
       ]);
-      if (stagingWarning) record.diagnostics = [...(record.diagnostics ?? []), stagingWarning];
+      if (stagingWarning) record.deliveryWarnings = [...(record.deliveryWarnings ?? []), stagingWarning];
       record.outputPath = outputPath;
       this.completedOutputPaths.set(active.jobId, outputPath);
       await this.cleanupDirectory(record, jobDirectory);
@@ -988,7 +996,7 @@ export class ExportService {
       record.phase = 'committing';
       this.emit(record);
       const stagingWarning = await publishSpriteSheetArtifacts(outputPath, pngOutputs, jsonOutputs);
-      if (stagingWarning) record.diagnostics = [...(record.diagnostics ?? []), stagingWarning];
+      if (stagingWarning) record.deliveryWarnings = [...(record.deliveryWarnings ?? []), stagingWarning];
       record.outputPath = outputPath;
       this.completedOutputPaths.set(active.jobId, outputPath);
       await this.cleanupDirectory(record, jobDirectory);
@@ -1282,7 +1290,7 @@ export class ExportService {
         pipe = undefined;
         pipeCompletion = undefined;
         record.completedFrames = 0;
-        record.diagnostics = [...(record.diagnostics ?? []), '流式编码不可用，已重新用兼容帧序列输出。'];
+        record.deliveryWarnings = [...(record.deliveryWarnings ?? []), '流式编码不可用，已重新用兼容帧序列输出。'];
         render = await renderAttempt();
         record.phase = 'encoding';
         this.emit(record);
@@ -1339,7 +1347,7 @@ export class ExportService {
         const warning = await this.fileSystem.commitFormalOutputReplacement!(
           finalOutputStagingPath, resolvedOutputPath, targetIdentity,
         );
-        if (warning) record.diagnostics = [...(record.diagnostics ?? []), warning];
+        if (warning) record.deliveryWarnings = [...(record.deliveryWarnings ?? []), warning];
       } else {
         await this.fileSystem.commitFormalOutputNoReplace(finalOutputStagingPath, resolvedOutputPath);
       }
@@ -1362,6 +1370,7 @@ export class ExportService {
     } catch (error) {
       pipe?.destroy(error instanceof Error ? error : new Error(String(error)));
       await pipeCompletion;
+      if (error instanceof ExportReplacementRecoveryError) record.recoveryPath = error.recoveryPath;
       let failure = error;
       if (finalOutputStagingPath) {
         try {
@@ -1896,6 +1905,9 @@ export class ExportService {
       ...(record.cleanupError !== undefined
         ? { cleanupError: record.cleanupError }
         : {}),
+      ...(record.status === 'failed' && record.recoveryPath ? { recoveryPath: record.recoveryPath } : {}),
+      ...(record.status === 'completed' && record.deliveryWarnings?.length
+        ? { deliveryWarnings: record.deliveryWarnings.map(warning => warning.slice(0, 500)) } : {}),
       ...(record.status !== 'cancelled' && record.diagnostics && record.diagnostics.length > 0
         ? { diagnostics: [...record.diagnostics] }
         : {}),

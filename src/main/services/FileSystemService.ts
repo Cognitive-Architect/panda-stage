@@ -49,6 +49,14 @@ export interface FormalOutputPathSuggestion {
 export const CLEANUP_MAX_RETRIES = 3 as const;
 export const CLEANUP_RETRY_DELAY_MS = 75 as const;
 
+/** The prior output is still available, but its original path could not be restored. */
+export class ExportReplacementRecoveryError extends AggregateError {
+  constructor(readonly recoveryPath: string, error: unknown, restoreError: unknown) {
+    super([error, restoreError], '输出位置已变化，旧文件已保留，未覆盖新出现的目标。', { cause: restoreError });
+    this.name = 'ExportReplacementRecoveryError';
+  }
+}
+
 export class FormalOutputPathTooLongError extends Error {
   readonly code = 'FORMAL_OUTPUT_PATH_TOO_LONG';
 
@@ -449,7 +457,10 @@ export class FileSystemService implements FrameFileSystem {
       if (moved) {
         try { await link(backup, target); }
         catch (restoreError) {
-          throw new AggregateError([error, restoreError], `输出位置已变化，保留了原文件，请从此路径恢复：${backup}`, { cause: restoreError });
+          if ((await lstat(backup).catch(() => null))?.isFile()) {
+            throw new ExportReplacementRecoveryError(backup, error, restoreError);
+          }
+          throw new AggregateError([error, restoreError], '输出位置已变化，无法确认旧文件是否仍可恢复。', { cause: restoreError });
         }
       }
       await rm(recoveryDir, { recursive: true, force: true }).catch(() => {});

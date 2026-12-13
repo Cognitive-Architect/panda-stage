@@ -50,6 +50,7 @@ export interface ExportTaskState {
   totalFrames: number;
   message?: string;
   issues: ExportTaskIssueView[];
+  recoveryPath?: string;
 }
 
 interface ExportTaskSurfaceProps {
@@ -60,7 +61,7 @@ interface ExportTaskSurfaceProps {
   onRetrySameSnapshot(): void;
   onRetryCurrentContent(): void;
   onStartNewExport(): void;
-  onRevealOutput(openFile?: true): void;
+  onRevealOutput(openFile?: true, openRecovery?: true): void;
 }
 
 const STATUS_COPY: Record<ExportTaskStatus, string> = {
@@ -273,6 +274,20 @@ export function ExportTaskSurface({
 
         {showMessage && task.message ? (
           <p className="export-task-message">{task.message}</p>
+        ) : null}
+
+        {isFailed && task.recoveryPath ? (
+          <div className="export-task-message">
+            <label className="export-task-recovery-label">
+              旧文件恢复路径
+              <input className="export-task-recovery-path" readOnly value={task.recoveryPath}
+                onFocus={event => event.currentTarget.select()} />
+            </label>
+            <Button onClick={() => onRevealOutput(undefined, true)} variant="secondary">
+              <FolderOpen aria-hidden="true" size={16} />
+              打开恢复目录
+            </Button>
+          </div>
         ) : null}
 
         {finalOutput ? <div className="export-task-message" data-testid="export-sequence-output" title={finalOutput}>

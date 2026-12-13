@@ -3245,24 +3245,26 @@ export function EditorShell(): React.JSX.Element {
     setExportFromPreview('project');
     setExportOptionsOpen(true);
   };
-  const revealExportOutput = async (openFile?: true): Promise<void> => {
+  const revealExportOutput = async (openFile?: true, openRecovery?: true): Promise<void> => {
     const jobId = exportTaskRef.current.jobId;
     if (!jobId) return;
     try {
-      const response = await window.pandaStage.export.revealOutput(jobId, openFile);
+      const response = await window.pandaStage.export.revealOutput(jobId, openFile, openRecovery);
       if (!response.opened) {
         const current = exportTaskRef.current;
+        if (current.jobId !== jobId) return;
         setExportTaskState({
           ...current,
-          message: current.pngSequence?.spriteSheet ? '无法打开精灵图输出目录。' : current.pngSequence ? '无法打开 PNG 序列输出目录。' :
+          message: openRecovery ? '无法打开恢复目录，请复制显示的路径手动查找。' : current.pngSequence?.spriteSheet ? '无法打开精灵图输出目录。' : current.pngSequence ? '无法打开 PNG 序列输出目录。' :
             '\u65e0\u6cd5\u663e\u793a\u89c6\u9891\u6587\u4ef6\u3002\u8bf7\u9009\u62e9\u5176\u4ed6\u4f4d\u7f6e\u540e\u91cd\u65b0\u5bfc\u51fa\u3002',
         });
       }
     } catch (error) {
       const current = exportTaskRef.current;
+      if (current.jobId !== jobId) return;
       setExportTaskState({
         ...current,
-        message: safeExportFailureMessage(error),
+        message: openRecovery ? '无法打开恢复目录，请复制显示的路径手动查找。' : safeExportFailureMessage(error),
       });
     }
   };
@@ -3797,7 +3799,7 @@ export function EditorShell(): React.JSX.Element {
               onStartNewExport={openNewExportSettings}
               onHide={() => setExportSurfaceOpen(false)}
               onRetrySameSnapshot={() => void retrySameExportSnapshot()}
-              onRevealOutput={openFile => void revealExportOutput(openFile)}
+              onRevealOutput={(openFile, openRecovery) => void revealExportOutput(openFile, openRecovery)}
               open={exportSurfaceOpen}
               task={exportTask}
             />

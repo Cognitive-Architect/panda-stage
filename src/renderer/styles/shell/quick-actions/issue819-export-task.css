@@ -276,3 +276,15 @@ button.export-task-hide[data-ui-button][data-ui-variant='secondary']:hover:not(:
 @keyframes export-task-result-spin {
   to { transform: rotate(360deg); }
 }
+
+.export-task-recovery-label {
+  display: grid;
+  gap: var(--space-1, 4px);
+  margin-bottom: var(--space-2, 8px);
+}
+
+.export-task-recovery-path {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+}
