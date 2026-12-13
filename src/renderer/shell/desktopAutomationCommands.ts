@@ -2,6 +2,7 @@ import { applyDesktopCameraEdit } from './desktopAutomationCamera';
 import { applyDesktopGraphicEdit } from './desktopAutomationGraphic';
 import { applyDesktopSoundEdit } from './desktopAutomationAudio';
 import { applyDesktopCharacterEdit } from './desktopAutomationCharacter';
+import { applyDesktopAssetEdit } from './desktopAutomationAssetEdit';
 import { applyDesktopStagingEdit } from './desktopAutomationStaging';
 import { applyDesktopLayerKeyframe } from './desktopAutomationLayerKeyframe';
 import { queryDesktopProject } from './desktopAutomationQuery';
@@ -263,9 +264,11 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
   if (Date.now() >= request.deadlineMs) return fail('TIMEOUT', 'The desktop command expired.');
   const command = request.command;
   if (command.name === 'state') return readState(request);
-  if (command.name === 'asset.import' || command.name === 'resource.source' || command.name === 'resource.preview' || command.name === 'resource.apply' || command.name === 'fla.raster.import') {
+  if (command.name === 'asset.import' || command.name === 'resource.source' || command.name === 'resource.preview' || command.name === 'resource.apply' ||
+      command.name === 'fla.raster.import' || command.name === 'fla.sound.import') {
     return fail('UNAVAILABLE', 'Asset import requires the guarded desktop dispatch.');
   }
+  if (command.name === 'asset.delete') return fail('UNAVAILABLE', 'Asset deletion requires the guarded desktop dispatch.');
   if (command.name === 'query') return queryDesktopProject(request.sessionId, command.target);
   if (command.name === 'project.create' || command.name === 'project.open' || command.name === 'project.close' || command.name === 'project.save') {
     return fail('UNAVAILABLE', 'Project lifecycle commands require the official desktop dispatch.');
@@ -294,12 +297,31 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
   }
   try {
     editorProjectStore.assertProjectOperationIdle();
-    if (command.name === 'character.create' || command.name === 'character.bone.create') {
+    if (command.name === 'asset.edit') {
+      const change = editorProjectStore.editProjectWithResult<ReturnType<typeof applyDesktopAssetEdit>['value']>(project => applyDesktopAssetEdit(
+        project, command.edit, assetId => editorProjectStore.assertAssetNotDeleting(assetId),
+      ));
+      return outcome(current.revision, { command: command.name, ...change.value });
+    }
+    if (command.name === 'project.settings') {
+      const { title, exportPreferences } = command.settings;
+      const updated = editorProjectStore.editProject(project => {
+        const next = { ...project };
+        if (title !== undefined) next.name = title;
+        if (exportPreferences === null) delete next.exportPreferences;
+        else if (exportPreferences !== undefined) next.exportPreferences = exportPreferences;
+        return next;
+      }, '修改工程设置');
+      return outcome(current.revision, { command: command.name, projectId: updated.id,
+        title: updated.name, exportPreferences: updated.exportPreferences ?? null });
+    }
+    if (command.name === 'character.create' || command.name === 'character.bone.create' || command.name === 'character.bone.edit') {
       const change = editorProjectStore.editProjectWithResult(project => applyDesktopCharacterEdit(project, command,
         assetId => editorProjectStore.assertAssetNotDeleting(assetId)));
       return outcome(current.revision, { command: command.name, ...change.value });
     }
-    if (command.name === 'audio.place' || command.name === 'audio.edit' || command.name === 'dialogue.create') {
+    if (command.name === 'audio.place' || command.name === 'audio.edit' || command.name === 'dialogue.create' ||
+        command.name === 'dialogue.edit' || command.name === 'mouth.cue') {
       const change = editorProjectStore.editProjectWithResult(project => applyDesktopSoundEdit(project, command,
         assetId => editorProjectStore.assertAssetNotDeleting(assetId)));
       return outcome(current.revision, { command: command.name, ...change.value });
@@ -332,6 +354,11 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
     if (command.name === 'redo') {
       const label = editorProjectStore.history.getSnapshot().nextRedoLabel;
       return outcome(current.revision, { command: 'redo', redone: editorProjectStore.redo() ? label : null });
+    }
+    if (command.name === 'shot.edit' && command.edit.kind === 'delete') {
+      shotStore.remove(command.shotId);
+      return outcome(current.revision, { command: command.name, action: command.edit.kind, shotId: command.shotId,
+        currentShotId: shotStore.getCurrentShotId() });
     }
     if (command.name === 'layer.place' || command.name === 'layer.edit' || command.name === 'shot.edit' || command.name === 'shot.from-template') {
       const change = editorProjectStore.editProjectWithResult(project => applyDesktopStagingEdit(project, command,

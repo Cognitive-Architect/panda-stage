@@ -406,13 +406,34 @@ export class ExportService {
     };
   }
 
-  startPngSequenceExport(input: FrozenExportInput, assertOutputTargetUnchanged: () => Promise<void>): {
+  startPngSequenceExport(input: FrozenExportInput, assertOutputTargetUnchanged: () => Promise<void>,
+    observationTimesMs?: readonly number[]): {
     jobId: string;
     completion: Promise<{ outputPath: string }>;
   } {
     const settings = input.candidate.pngSequence;
     if (!settings || !this.renderer.loadFormal) throw new Error('PNG export requires a frozen Shot and the formal renderer.');
-    const schedule = planPngSequenceFrames(input.candidate.project, settings, input.candidate.scope, input.candidate.renderSettings.fps);
+    const normal = planPngSequenceFrames(input.candidate.project, settings, input.candidate.scope, input.candidate.renderSettings.fps);
+    let schedule = normal;
+    if (observationTimesMs) {
+      const { scope, project } = input.candidate;
+      const times = [...observationTimesMs];
+      if (scope?.kind !== 'shot' || scope.shotId !== settings.shotId || settings.spriteSheet || settings.layerId ||
+        times.length < 1 || times.length > 8 || times.some(time => !Number.isSafeInteger(time) || time < 0 || time >= normal.shot.durationMs)) {
+        throw new Error('Frame observation requires one Shot and one to eight valid samples.');
+      }
+      const { startMs } = resolveExportScope(project, scope);
+      const shotIndex = project.shots.findIndex(shot => shot.id === scope.shotId);
+      schedule = {
+        ...normal, totalFrames: times.length,
+        *frames(): Generator<ProjectFrameScheduleEntry> {
+          for (const [frameIndex, timeMs] of times.entries()) {
+            yield { frameIndex, timeMs, sourceTimeMs: startMs + timeMs, shotId: scope.shotId,
+              shotIndex, shotStartMs: startMs, shotLocalTimeMs: timeMs, fileName: formatFrameFileName(frameIndex) };
+          }
+        },
+      };
+    }
     const { width, height } = input.candidate.renderSettings;
     const atlasOptions = settings.spriteSheet && settings.spriteSheetOptions
       ? SpriteSheetAtlasOptionsSchema.parse(settings.spriteSheetOptions)

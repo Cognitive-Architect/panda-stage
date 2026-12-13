@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import { realpath } from 'node:fs/promises';
+import path from 'node:path';
 import { ZodError } from 'zod';
 import {
   PROJECT_FPS,
@@ -228,19 +230,51 @@ export class ProjectService {
     });
   }
 
+  /** Publish a standalone native Project copy, without saving or switching the source editor. */
+  async saveAsCopy(request: {
+    projectRoot: string;
+    parentDirectory: string;
+    projectName: string;
+    project: Project;
+    revision: number;
+  }, assertOpenInstance: () => void): Promise<ProjectDocument> {
+    const source = this.resolveProjectRoot(request.projectRoot);
+    const [realSource, realParent] = await Promise.all([realpath(source), realpath(request.parentDirectory)]);
+    const destination = this.resolveNewProjectRoot(realParent, request.projectName);
+    const relation = path.relative(realSource, destination);
+    if (relation === '' || (!path.isAbsolute(relation) && relation !== '..' && !relation.startsWith('..' + path.sep))) {
+      throw new ProjectServiceError('INVALID_PROJECT_ROOT', destination, 'A copy cannot be placed inside the source Project.');
+    }
+    return this.coordinator.runExclusive(source, async () => {
+      try {
+        const project = ProjectSchema.parse(request.project);
+        const check = () => {
+          assertOpenInstance();
+          if (this.getCurrentProjectSnapshot) this.assertAuthoritativeSaveSnapshot(source, project, request.revision);
+        };
+        check();
+        return await this.writeNewProject(destination, () => this.createCopySnapshot(project, request.projectName),
+          source, { requireAllAssets: true, commitGuard: check });
+      } catch (error) {
+        throw this.mapError('create', destination, error);
+      }
+    });
+  }
+
   private createCopySnapshot(project: Project, name: string): Project {
     const timestamp = this.now().toISOString();
     return ProjectSchema.parse({ ...project, id: this.createId(), name, createdAt: timestamp, updatedAt: timestamp });
   }
 
-  private async writeNewProject(projectRoot: string, snapshot: () => Project, copyFrom?: string): Promise<ProjectDocument> {
+  private async writeNewProject(projectRoot: string, snapshot: () => Project, copyFrom?: string,
+    options?: { requireAllAssets: boolean; commitGuard: () => void }): Promise<ProjectDocument> {
     await this.fileSystem.createProjectTree(projectRoot);
     try {
       const project = snapshot();
       if (copyFrom) {
-        await this.fileSystem.copyProjectAssets(copyFrom, projectRoot, project.assets.map((asset) => asset.relativePath));
+        await this.fileSystem.copyProjectAssets(copyFrom, projectRoot, project.assets.map((asset) => asset.relativePath), options?.requireAllAssets);
       }
-      await this.fileSystem.writeProjectFileAtomically(projectRoot, this.serialize(project));
+      await this.fileSystem.writeProjectFileAtomically(projectRoot, this.serialize(project), options?.commitGuard);
       return this.document(projectRoot, project);
     } catch (error) {
       await this.fileSystem.removeNewProjectRoot(projectRoot).catch(() => undefined);

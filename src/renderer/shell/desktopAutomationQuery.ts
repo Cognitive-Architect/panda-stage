@@ -2,6 +2,9 @@ import { listDesktopGraphics, queryDesktopGraphicNodes } from './desktopAutomati
 import { evaluateShotAtTime } from '../../domain/evaluate-shot-at-time';
 import { resolveCharacterPartVisualSource, resolveExpressionVisualSource, type Character } from '../../domain/models/character';
 import type { Asset } from '../../domain/models/asset';
+import { scanAssetReferences } from '../../domain/validators/referenceScanner';
+import { sameAnimationTarget } from '../../domain/models/animationCore';
+import { DEFAULT_EXPORT_PREFERENCES } from '../../domain/models/exportPreferences';
 import { prepareShotCamera } from '../../domain/shot-camera';
 import type { DesktopAutomationRendererRequest, DesktopAutomationResult } from '../../shared/desktop-automation-api';
 import { editorProjectStore } from '../stores/EditorProjectStore';
@@ -110,14 +113,28 @@ export function queryDesktopProject(sessionId: string, target: QueryTarget): Des
   const ok = (data: Record<string, unknown>): DesktopAutomationResult => ({ ok: true, data: { ...identity, ...data } });
   switch (target.kind) {
     case 'project':
-      return ok({ project: { id: project.id, name: project.name, schemaVersion: project.schemaVersion,
+      return ok({ project: { id: project.id, root: snapshot.projectRoot, name: project.name, schemaVersion: project.schemaVersion,
         fps: project.fps, width: project.width, height: project.height,
         shotCount: project.shots.length, assetCount: project.assets.length, characterCount: project.characters.length,
         currentShotId: shotStore.getCurrentShotId() }, paused: isDesktopAutomationPaused() });
+    case 'settings':
+      return ok({ settings: { projectId: project.id, title: project.name,
+        stage: { width: project.width, height: project.height, fps: project.fps, editable: false },
+        exportPreferences: project.exportPreferences ?? null,
+        defaultExportPreferences: DEFAULT_EXPORT_PREFERENCES,
+      } });
     case 'shots':
       return ok(page(project.shots.map(({ id, name, durationMs }, index) => ({ id, name, durationMs, index })), target));
-    case 'assets':
-      return ok(page(project.assets.map(({ id, kind, name }) => ({ id, kind, name })), target));
+    case 'assets': {
+      const assets = project.assets.filter(asset =>
+        (target.assetKind === undefined || asset.kind === target.assetKind) &&
+        (target.usage === undefined ||
+          ((asset.kind === 'image' || asset.kind === 'audio') && (asset.usage ?? 'uncategorized') === target.usage)),
+      );
+      return ok(projectPage(assets, target, asset => asset.kind === 'image' || asset.kind === 'audio'
+        ? [asset.name, ...(asset.keywords ?? [])].join(' ') : asset.name,
+      ({ id, kind, name }) => ({ id, kind, name })));
+    }
     case 'characters':
       return ok(page(project.characters.map(({ id, mode, name }) => ({ id, mode, name })), target));
     case 'graphics':
@@ -134,6 +151,14 @@ export function queryDesktopProject(sessionId: string, target: QueryTarget): Des
       const asset = project.assets.find(({ id }) => id === target.assetId);
       return asset ? ok({ asset: summarizeAsset(asset) }) : { ok: false, code: 'NOT_FOUND', message: 'Asset not found in this Project.' };
     }
+    case 'asset-references': {
+      if (!project.assets.some(({ id }) => id === target.assetId)) {
+        return { ok: false, code: 'NOT_FOUND', message: 'Asset not found in this Project.' };
+      }
+      const references = scanAssetReferences(project, target.assetId);
+      return ok({ assetId: target.assetId, referenced: references.length > 0, referenceCount: references.length,
+        ...projectPage(references, target, ref => `${ref.kind} ${ref.label} ${ref.path}`, ref => ref) });
+    }
     case 'character': {
       const character = project.characters.find(({ id }) => id === target.characterId);
       return character ? ok(queryCharacter(character, target)) : { ok: false, code: 'NOT_FOUND', message: 'Character not found in this Project.' };
@@ -146,7 +171,14 @@ export function queryDesktopProject(sessionId: string, target: QueryTarget): Des
     return ok({ shot: { id: shot.id, name: shot.name, durationMs: shot.durationMs,
       backgroundLayerId: shot.backgroundLayerId, layerCount: shot.layers.length,
       dialogueCount: shot.dialogues.length, timelineEventCount: shot.timelineEvents.length,
-      audioClipCount: shot.audioClips.length, cameraMode: shot.camera?.mode ?? 'static' } });
+      audioClipCount: shot.audioClips.length, cameraMode: shot.camera?.mode ?? 'static',
+      placeholderLayerCount: shot.layers.filter(layer => layer.visualPlaceholder === true).length,
+      placeholderCharacterInstanceCount: shot.layers.filter(({ source }) => {
+        if (source.kind !== 'character') return false;
+        return project.characters.some(character => character.id === source.characterId && character.appearanceStatus === 'placeholder');
+      }).length,
+      pendingArrangementCount: shot.creativeIntents?.length ?? 0,
+    } });
   }
   if (target.kind === 'layers') {
     return ok({ shotId: shot.id, ...page(shot.layers.map(({ id, name, zIndex, source, locked, visible }) =>
@@ -185,6 +217,15 @@ export function queryDesktopProject(sessionId: string, target: QueryTarget): Des
       ...projectPage(layer.shotMotion?.tracks ?? [], target, track => track.property,
         ({ target: trackTarget, property, keys }) => ({ target: trackTarget, property, keyCount: keys.length,
           firstTimeMs: keys[0]?.timeMs ?? null, lastTimeMs: keys.at(-1)?.timeMs ?? null })) });
+  }
+  if (target.kind === 'track-keys') {
+    const { trackTarget, property, fromMs = 0, toMs = Infinity } = target;
+    if (toMs <= fromMs) return { ok: false, code: 'INVALID_REQUEST', message: 'toMs must be greater than fromMs.' };
+    const track = layer.shotMotion?.tracks.find(entry => entry.property === property && sameAnimationTarget(entry.target, trackTarget));
+    if (!track) return { ok: false, code: 'NOT_FOUND', message: 'Track not found on the specified Layer.' };
+    const keys = track.keys.filter(key => key.timeMs >= fromMs && key.timeMs < toMs);
+    return ok({ shotId: shot.id, layerId: layer.id, timeDomain: 'shot-local', trackTarget: track.target, property,
+      ...projectPage(keys, target, key => String(key.timeMs), key => key) });
   }
   const { id, name, source, parentLayerId, visualPlaceholder, x, y, scaleX, scaleY, rotationDeg, flipX, opacity, visible, locked } = layer;
   const object = { id, name, source, parentLayerId: parentLayerId ?? null, placeholder: visualPlaceholder === true, locked,

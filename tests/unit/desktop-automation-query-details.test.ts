@@ -79,6 +79,15 @@ it('paginates explicit Shot dialogues, events, audio and track summaries without
     data: { items: [{ id: voiceClipId, assetId: voiceId, role: 'bgm', offsetMs: 0 }], total: 1 } });
   expect(query({ kind: 'layer-tracks', shotId, layerId, search: 'transform.offsetX' })).toMatchObject({ ok: true,
     data: { items: [{ target, property: 'transform.offsetX', keyCount: 2, firstTimeMs: 0, lastTimeMs: 500 }], total: 1 } });
+  const keyQuery = { kind: 'track-keys', shotId, layerId, trackTarget: target, property: 'transform.offsetX' };
+  expect(query({ ...keyQuery, toMs: 500 })).toMatchObject({ ok: true, data: {
+    timeDomain: 'shot-local', items: [{ timeMs: 0, value: 1, interpolationToNext: 'linear' }], total: 1,
+  } });
+  expect(query({ ...keyQuery, fromMs: 1, toMs: 501 })).toMatchObject({ ok: true, data: {
+    timeDomain: 'shot-local', items: [{ timeMs: 500, value: 50, interpolationToNext: 'linear' }], total: 1,
+  } });
+  expect(query({ ...keyQuery, fromMs: 500, toMs: 500 })).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+  expect(query({ ...keyQuery, trackTarget: { kind: 'layer', layerId: IDS.layerAsset } })).toMatchObject({ ok: false, code: 'NOT_FOUND' });
   expect(editorProjectStore.getSnapshot()).toBe(before);
   expect(editorProjectStore.history.getSnapshot()).toBe(history);
   expect(shotStore.getCurrentShotId()).toBe(IDS.shot);

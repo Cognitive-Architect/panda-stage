@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "description": "A beginner-friendly desktop editor for short 2D cutout animations.",
-  "main": "dist-electron/main/index.js",
+  "main": "scripts/panda-stage-bootstrap.cjs",
   "packageManager": "pnpm@10.13.1",
   "engines": {
     "node": ">=22.12.0 <25",

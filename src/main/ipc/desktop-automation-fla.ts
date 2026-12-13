@@ -80,6 +80,11 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
         total: candidates.length, offset, nextOffset: offset + limit < candidates.length ? offset + limit : null,
         candidates: candidates.slice(offset, offset + limit) });
     },
+    hasSound(sessionId: string, soundId: string): boolean {
+      return [...jobs.values()].some(({ cancelled, result }) => !cancelled && result?.ok &&
+        result.sessionId === sessionId && result.candidates.some(candidate => candidate.kind === 'sound' && candidate.id === soundId)) &&
+        Boolean(service.getSession(sessionId));
+    },
     cancel(id: string): DesktopAutomationResult {
       const job = jobs.get(id);
       if (!job) return missing();

@@ -6,7 +6,9 @@ import { DesktopAutomationCard } from '../../src/renderer/shell/DesktopAutomatio
 import { useDesktopAutomation } from '../../src/renderer/shell/useDesktopAutomation';
 import type { DesktopAutomationRendererRequest } from '../../src/shared/desktop-automation-api';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
-import { buildProject } from './domain/testProject';
+import { buildProject, IDS } from './domain/testProject';
+import { shotStore } from '../../src/renderer/stores/shotStore';
+import { timelineUiStore } from '../../src/renderer/features/timeline/timelineUiStore';
 
 it('cancels queued edits from the tool drawer, keeps reads available and does not replay on resume', async () => {
   const saved = window.pandaStage;
@@ -22,7 +24,8 @@ it('cancels queued edits from the tool drawer, keeps reads available and does no
   const root = createRoot(container);
   let busy = true;
   function Harness() {
-    useDesktopAutomation({ isBusy: () => busy, previewDraft: () => false });
+    useDesktopAutomation({ isBusy: () => busy, previewDraft: () => false,
+      readTransport: () => ({ playback: busy ? 'preparing' : 'playing', previewOpen: !busy, save: 'saving' }) });
     return createElement(DesktopAutomationCard);
   }
   const base = { appVersion: '0.1.0', sessionId: crypto.randomUUID(), deadlineMs: Date.now() + 5000 };
@@ -48,14 +51,18 @@ it('cancels queued edits from the tool drawer, keeps reads available and does no
       .toEqual([[queued, 'PAUSED'], [next, 'PAUSED'], [read, 'ok']]);
     expect(respond).toHaveBeenLastCalledWith({ requestId: read, result: { ok: true, data: expect.objectContaining({
       desktopAvailability: expect.objectContaining({ paused: true, hasProject: false, busy: true }),
+      editor: expect.objectContaining({ playback: 'preparing', previewOpen: false, save: null }),
     }) } });
     busy = false;
     await act(async () => { click('恢复自动化'); });
     expect(respond).toHaveBeenCalledTimes(3);
     editorProjectStore.open('C:/tmp/availability.pandastage', buildProject());
+    shotStore.select(IDS.shot);
+    timelineUiStore.seek(250, 3000);
     const withProject = send({ name: 'query', target: { kind: 'project' } });
     expect(respond).toHaveBeenLastCalledWith({ requestId: withProject, result: { ok: true, data: expect.objectContaining({
       desktopAvailability: expect.objectContaining({ paused: false, hasProject: true, busy: false }),
+      editor: { playback: 'playing', previewOpen: true, save: 'saving', shotId: IDS.shot, playheadMs: 250 },
     }) } });
     const afterResume = send(undo);
     await vi.waitFor(() => expect(respond).toHaveBeenLastCalledWith({

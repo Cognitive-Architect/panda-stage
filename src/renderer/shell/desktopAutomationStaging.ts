@@ -90,6 +90,7 @@ export function applyDesktopStagingEdit(project: Project, command: StagingComman
     if (edit.kind === 'move') {
       return { project: shots.move(project, shotId, edit.index), label: '调整镜头顺序', value: { shotId, index: edit.index } };
     }
+    if (edit.kind !== 'duplicate') throw new Error('Shot deletion requires the native Shot Store dispatch.');
     const next = shots.duplicate(project, shotId, edit);
     const duplicateIndex = project.shots.indexOf(shot) + 1;
     return { project: next, label: '复制镜头', value: { shotId: next.shots[duplicateIndex]!.id, sourceShotId: shotId } };
@@ -103,6 +104,22 @@ export function applyDesktopStagingEdit(project: Project, command: StagingComman
         if (layerId === shot.backgroundLayerId) throw new Error('Use the native background workflow to edit a Shot background.');
         next = layers.setLocked(project, shotId, layerId, edit.locked); break;
       case 'reorder': next = layers.reorder(project, shotId, layerId, edit.order); break;
+      case 'visibility': {
+        const layer = shot.layers.find(candidate => candidate.id === layerId);
+        if (!layer) throw new Error('Layer not found in the specified Shot.');
+        if (layerId === shot.backgroundLayerId || layer.source.kind === 'control') {
+          throw new Error('Background and Control Layers do not have editable visibility.');
+        }
+        if (layer.locked) throw new Error('Unlock the Layer before changing its visibility.');
+        next = layer.visible === edit.visible ? project : layers.updateLayerAppearance(project, shotId, layerId, { visible: edit.visible });
+        return { project: next, label: '图层显隐', value: { shotId, layerId, action: edit.kind, scope: edit.scope, visible: edit.visible } };
+      }
+      case 'parent': {
+        if (edit.timeMs >= shot.durationMs) throw new Error('Parent edit time must be within the playable Shot.');
+        next = layers.setParent(project, shotId, layerId, edit.parentLayerId, edit.timeMs, edit.target);
+        return { project: next, label: '设置图层父级', value: { shotId, layerId, action: edit.kind, scope: edit.scope,
+          parentLayerId: edit.parentLayerId, timeMs: edit.timeMs, target: edit.target ?? null } };
+      }
       case 'transform': {
         const layer = shot.layers.find(candidate => candidate.id === layerId);
         if (!layer) throw new Error('Layer not found in the specified Shot.');

@@ -18,7 +18,8 @@ export function DesktopAutomationCard(): React.JSX.Element {
     return () => { alive = false; };
   }, []);
 
-  const command = status ? `node ${quotePowerShell(status.cliFile)} --session-file ${quotePowerShell(status.sessionFile)} state` : '';
+  const launcher = status?.cliLauncherFile ? `& ${quotePowerShell(status.cliLauncherFile)}` : status ? `node ${quotePowerShell(status.cliFile)}` : '';
+  const command = status ? `${launcher} --session-file ${quotePowerShell(status.sessionFile)} state` : '';
   return <section className="project-tools-action-preset-card" data-testid="desktop-automation-card">
     <div className="project-tools-action-preset-heading"><h3>桌面自动化</h3></div>
     {status ? <>

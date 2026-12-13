@@ -30,6 +30,9 @@ import {
   type InspectedMedia,
 } from './MediaInspectionService';
 import { ProjectService } from './ProjectService';
+import type { AudioMetadataProbe } from './AssetMetadataService';
+
+const IMPORT_AUDIO_PROBE_BUDGET_MS = 5_000;
 
 export interface AssetImportRevisionSnapshot {
   openInstanceId?: number | null;
@@ -60,6 +63,7 @@ export interface AssetImportServiceOptions {
   fileSystem?: AssetImportFileSystemService;
   hashService?: HashService;
   inspectionService?: MediaInspectionService;
+  audioProbe?: AudioMetadataProbe;
   faults?: AssetImportFaultInjector;
   createId?: () => string;
   now?: () => Date;
@@ -138,6 +142,7 @@ export class AssetImportService {
   private readonly fileSystem: AssetImportFileSystemService;
   private readonly hashService: HashService;
   private readonly inspectionService: MediaInspectionService;
+  private readonly audioProbe: AudioMetadataProbe | undefined;
   private readonly faults: AssetImportFaultInjector;
   private readonly createId: () => string;
   private readonly now: () => Date;
@@ -151,6 +156,7 @@ export class AssetImportService {
     this.hashService = options.hashService ?? new HashService();
     this.inspectionService =
       options.inspectionService ?? new MediaInspectionService();
+    this.audioProbe = options.audioProbe;
     this.faults = options.faults ?? {};
     this.createId = options.createId ?? randomUUID;
     this.now = options.now ?? (() => new Date());
@@ -280,6 +286,7 @@ export class AssetImportService {
             );
             const results: AssetImportResult[] = [];
 
+            let audioProbeSignal: AbortSignal | undefined;
             for (const candidate of request.candidates) {
               const sourceName = this.sourceName(candidate.sourcePath);
               let inspected: InspectedMedia;
@@ -417,11 +424,27 @@ export class AssetImportService {
                 continue;
               }
 
+              // Probe only owned, verified copies. Duration analysis must not turn an
+              // otherwise valid import into a failure when the media tool is unavailable.
+              let durationMs: number | undefined;
+              if (copiedMedia.kind === 'audio' && this.audioProbe) {
+                audioProbeSignal ??= AbortSignal.timeout(IMPORT_AUDIO_PROBE_BUDGET_MS);
+                if (!audioProbeSignal.aborted) {
+                  try {
+                    const timing = await this.audioProbe.probeAudioFile(targetPath, audioProbeSignal);
+                    const measuredMs = Math.round(timing.durationSeconds * 1_000);
+                    if (Number.isSafeInteger(measuredMs) && measuredMs > 0) durationMs = measuredMs;
+                  } catch {
+                    // The existing metadata refresh can retry without copying any bytes.
+                  }
+                }
+              }
               const asset = this.createAsset(
                 copiedMedia,
                 sourceName,
                 targetFileName,
                 sha256,
+                durationMs,
               );
               const resultIndex = results.length;
               results.push({
@@ -653,6 +676,7 @@ export class AssetImportService {
     sourceName: string,
     targetFileName: string,
     sha256: string,
+    durationMs?: number,
   ): Asset {
     const base = {
       id: this.createId(),
@@ -674,6 +698,7 @@ export class AssetImportService {
         : {
             ...base,
             kind: 'audio',
+            ...(durationMs === undefined ? {} : { durationMs }),
           },
     );
   }

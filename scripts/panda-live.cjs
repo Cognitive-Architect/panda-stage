@@ -128,10 +128,25 @@ async function main(args) {
   return command(descriptor, name, params);
 }
 
-main(process.argv.slice(2)).then(result => {
-  process.stdout.write(`${JSON.stringify(result)}\n`);
-  if (!result.ok || result.data?.allSucceeded === false) process.exitCode = 1;
-}).catch(error => {
-  process.stdout.write(`${JSON.stringify({ ok: false, code: 'CLI_ERROR', message: error.message })}\n`);
-  process.exitCode = 1;
-});
+async function runDesktopAutomationCli(args, output = process.stdout) {
+  let result;
+  try {
+    result = await main(args);
+  } catch (error) {
+    result = { ok: false, code: 'CLI_ERROR', message: error.message };
+  }
+  // app.exit() does not drain stdout, so wait for the result write in both launch modes.
+  await new Promise((resolve, reject) => {
+    output.write(`${JSON.stringify(result)}\n`, error => error ? reject(error) : resolve());
+  });
+  return !result.ok || result.data?.allSucceeded === false ? 1 : 0;
+}
+
+if (require.main === module) {
+  void runDesktopAutomationCli(process.argv.slice(2)).then(code => { process.exitCode = code; }, error => {
+    console.error('Could not write the Panda Stage CLI result:', error.message);
+    process.exitCode = 1;
+  });
+}
+
+module.exports = { runDesktopAutomationCli };

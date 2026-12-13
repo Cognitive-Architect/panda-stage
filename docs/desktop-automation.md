@@ -1,6 +1,6 @@
 # 桌面自动化
 
-打开要编辑的项目，在 **工具 → 桌面自动化** 中复制读取命令。命令使用本机的 Node.js 和当前窗口的会话文件。安装版自带 `panda-live.cjs`，源码工作区也可用 `pnpm automation:cli` 调用同一入口。
+打开要编辑的项目，在 **工具 → 桌面自动化** 中复制读取命令。Windows 安装版复制的命令使用 `resources/automation/panda-live.cmd` 和当前窗口的会话文件，不需另装 Node.js。以下 `node $PandaCli` 为兼容开发入口；安装版改用 `& $PandaCli`，把变量设为 `.cmd` 的实际路径。可复制到本地 Codex 的创作 Skill 见[安装指南](./panda-stage-animation-skill.md)。
 
 ## 不打开工程也能查会话和命令
 
@@ -11,29 +11,48 @@
 ## 工程、查询和人工接管
 
 - `query` 的 `target: {kind: "project"}` 返回简要工程和当前会话；无工程时返回 `project: null` 与会话 ID。其他 target 按镜头、素材、角色、图层或指定对象查询。列表可传 `offset / limit / search`；重名结果不会自动合并。对象可传 `timeMs` 读取按镜头局部毫秒计算的正式姿态，原始属性单独返回，不切换 GUI 镜头或选区。需要同步桌面视图时显式调用 `navigate`，传 `session / shotId`，可选 `layerId / timeMs`。
+- 正式窗口的工程查询还给出 `editor`，可区分当前播放准备/播放/空闲、预览是否打开、保存/未保存/正在保存/保存失败以及当前镜头与播放头。无工程时保存状态为 `null`。
+- 用 `query` 的 `target: {kind: "settings"}` 读取工程标题、固定舞台规格、工程导出偏好和其缺省值。用 `project.settings` 传入 `session / expectedRevision` 和 `settings: {title?, exportPreferences?}` 修改标题或持久导出偏好；偏好为 `null` 时恢复到工程缺省值。这是正式编辑，按需调用 `project.save` 保存，不会改名工程目录，也不会修改当前窗口/用户的导出偏好。舞台宽高和帧率由当前工程格式固定，不接受修改。
 - `project.create / open / close` 使用本地绝对路径及正式会话。传 `sessionId`，以及 `expected: null`（无工程）或 `expected: {projectId, instanceId, revision}`（当前工程）。默认拒绝带未保存修改的切换或关闭；确实要处理时显式指定 `onDirty: "save"` 或 `"discard"`。创建返回实际工程路径；若已建成但未能打开，结果仍是 `ok: false`，但带有 `partial: {kind: "project.create", created: true, opened: false, createdRoot}`。先重新查询当前工程，再用 `project.open` 打开该路径，不要再建一次。
 - `redo` 要求当前 `session` 与 `expectedRevision`，与界面共用重做历史。工具抽屉的「暂停自动化」会拒绝未开始的排队操作并仍允许查询；恢复后先重新读取状态，不会重新执行已拒绝的请求。
 
 ## 导入本地文件和查询细节
 
 - `asset.import` 传当前 `session / expectedRevision`，以及本地绝对路径数组 `paths`。复用桌面图片/声音导入（PNG、JPG、MP3、WAV），返回每项的 `status / assetId / code / message`。同一文件复用原素材 ID；混合成功时保留成功项，但 CLI 退出码为 1。导入返回 `savedRevision`，`editorSynced: false` 时先核对已保存结果，不要重试复制。本地普通图片/音频不接受 FLA 或工程目录；这些使用下面的专用入口。
-- `query` 也支持 `dialogues`、`audio-clips`、`timeline-events`、`layer-tracks`，接收指定镜头和适用的分页/局部时间筛选。按 `assetId` 或 `characterId` 查询安全摘要，详细角色结构可分段分页读取。
+- `query` 也支持 `dialogues`、`audio-clips`、`timeline-events`、`layer-tracks`，接收指定镜头和适用的分页/局部时间筛选。按 `assetId` 或 `characterId` 查询安全摘要，详细角色结构可分段分页读取。 用 `layer-tracks` 找到轨道的 `target` 和 `property` 后，`track-keys` 接收 `shotId / layerId / trackTarget / property`，按局部毫秒半开区间 `[fromMs, toMs)` 查看正式关键帧的值、插值与曲线控制点，不移动播放头。
+- `query` 的 `target: {kind: "assets", assetKind: "image", usage: "prop", search: "门"}` 可用名称或关键词查找素材，类型和用途均可省略。用 `target: {kind: "asset-references", assetId}` 分页读取正式引用，返回 `referenced / referenceCount / items / total / nextOffset`；筛选只影响分页，不改变整个素材的引用计数。条目中的 `path` 是项目内引用位置，不是本地文件路径。
+- `asset.edit` 传 `session / expectedRevision` 和 `edit: {kind: "image", assetId, changes: {name: "木门", usage: "prop", keywords: ["门"]}}`。音频用 `kind: "audio"`，共享动画/Graphic 定义用 `kind: "animation", animationId`；单次提供要改的名称、用途或关键词，省略字段不变，空关键词数组可清除。使用现有素材详情编辑服务，正式修改进入一次撤销历史；同值不写，不改文件或现有引用。不执行删除或全局替换。
+- 永久删除单个未引用素材：先用 `query / asset-references` 核对确切素材 ID 和引用，再给 `asset.delete` 传相同的 `session / expectedRevision / assetId` 与显式 `confirmPermanent: true`。不接受名称、通配符、批量或强制删除。沿用桌面删除和落盘事务，会一并保存当前工程内容并清空撤销历史。返回 `savedRevision / editorSynced / cleanupResidualPaths`；编辑器未同步、超时或结果不明时，先核对已保存项目，不盲目重试。
 
 ## 用已有素材搭建镜头
 
 - `character.create` 用已有项目图片 `assetId` 和 `title` 创建整图角色，返回角色和默认表情 ID。`character.bone.create` 对已有分件骨骼角色按 `characterId` 创建骨骼，`bone` 中显式指定父骨骼（根为 null）；两者共享原有领域校验、会话版本与撤销历史。
 
-- `shot.from-template` 从工程已有模板建镜头；`shot.edit` 支持时长、顺序、复制（完整或只复制结构）。
+- `shot.from-template` 从工程已有模板建镜头；`shot.edit` 支持时长、顺序、复制（完整或只复制结构）。`edit: {kind: "delete", confirm: true}` 显式删除已指定镜头，素材和角色保留；删除当前镜头时走正式的相邻镜头选择。
 - `layer.place` 传正式 `shotId`，用 `source.kind` 选择已有图片、角色、动画或控制层。图片可以在同次提交中设为背景；动画需传镜头局部 `startTimeMs`。角色可指定已存在的表情。成功返回正式镜头、图层 ID，不跳转当前视图。
 - `layer.edit` 提供重命名、锁定、调整层序、安全删除；删除需要明确 `timeMs` 以计算依附物的有效位置，受保护的背景或锁定层不能直接删。以上写入需要当前 `session` 和 `expectedRevision`。`layer.edit` 的 `edit: {kind: "transform", scope: "base", mode: "relative", transform: {x: 30}}` 在原有坐标基础上加 30 像素。也可用 `absolute` 指定基值；旋转用度、缩放用倍率、透明度用 0–1，不把现有关键帧改成基础值。
+- `layer.edit` 的 `edit: {kind: "visibility", scope: "base", visible: false}` 只改基础显隐，不覆盖显隐事件；背景、控制层和锁定层不可修改。`edit: {kind: "parent", scope: "base", parentLayerId, timeMs}` 在指定镜头时点保姿绑定静态父级（`parentLayerId: null` 为解绑），后续父级关键帧不改。可选 `target` 指定可用的角色分件或 Graphic 节点；只允许同镜头且不会形成循环的关系。
 
 ## 跨工程、FLA、Graphic 与关键帧
 
 - 跨工程：`resource.source` 用 `sourceRoot` 选择本地工程，返回只读候选和 `sourceToken`；用 `resource.preview` 查看依赖和预计结果，再用 `resource.apply` 正式提交选定 `resources: [{kind, id}]`。三者都传当前 `session / expectedRevision`。提交后从 `continuation` 取新令牌，用当前 revision 才能继续同源导入；旧令牌不会重新生效。 若失败回执含 `recovery`，按 `reason` 核对回滚或提交结果，保留 `residualPaths` 列出的文件供检查；`outcomeUnknown: true` 时先核对目标工程，不能视为未执行或直接重试。
-- FLA：`fla.inspect.start` 传本地 `.fla` 绝对路径 `sourcePath`，立即返回 `jobId`。`fla.inspect.status` 按 `offset / limit` 返回位图与音频目录、结构摘要和诊断，不输出原始媒体字节；`fla.inspect.cancel` 可取消仍运行的检查。位图用 `fla.raster.import`，把检查回执中的 `sessionId` 填入 `inspectionSessionId`，附 `sourceLabel / sourceSha256 / mediaIds` 和目标工程的 `session / expectedRevision`。只承诺已接线的位图路线；音频候选可见不代表 CLI 已支持导入，Graphic/逐帧/分件路线也未在此开放。
+- FLA：`fla.inspect.start` 传本地 `.fla` 绝对路径 `sourcePath`，立即返回 `jobId`。`fla.inspect.status` 按 `offset / limit` 返回位图与音频目录、结构摘要和诊断，不输出原始媒体字节；`fla.inspect.cancel` 可取消仍运行的检查。位图用 `fla.raster.import`，把检查回执中的 `sessionId` 填入 `inspectionSessionId`，附 `sourceLabel / sourceSha256 / mediaIds` 和目标工程的 `session / expectedRevision`。声音用 `fla.sound.import`，传同一活跃检查的 `inspectionSessionId / soundId` 和目标 `session / expectedRevision`；只导入素材库，不自动放上时间轴。目录里可见不代表解码成功；不支持或丢失回执时按实际结果返回。同内容重复导入复用已有素材 ID。Graphic/逐帧/分件路线未在此开放。
 - Graphic：`query` 的 `graphics` 和 `graphic-nodes` 返回已有定义与节点路径。用 `graphic.create` 从指定镜头里已有 Graphic 实例的真实节点提取原生定义，`layer.place` 可放置新定义。`graphic.edit` 明确 `scope: "definition"` 后才编辑共享节点或内帧；只想改某个实例时先 `graphic.instance.detach`，再用它返回的定义 ID。
 - 表演：`layer.keyframe` 使用 `edit` 参数对指定镜头/图层的根轨道使用正式帧格，支持写入、移动、复制、删除和原生缓动/Bézier；写入量是轨道相对变换，不是世界坐标。`camera.edit` 支持相机模式、自动构图设置、手动相机键和正式帧求值。`audio.place` 用已有音频放置 BGM/SFX，`audio.edit` 移动、裁切、调音量，受对白绑定保护。`dialogue.create` 添加正式旁白或角色台词，不自动附加音频。
+- 原生运镜预设：在手工相机或自动+手工接管模式下，用 `camera.edit` 和 `edit: {kind: "preset.plan", motion: {preset: "push-in", startTimeMs: 500, durationMs: 750}}` 得到实际帧格、构图、冲突键与接管范围，不修改工程或历史。用同一 `motion` 和 `kind: "preset.apply"` 正式写入普通相机关键帧，一次可撤销；两种操作均传 `session / expectedRevision / shotId`。已有普通键必须显式 `overwriteExisting: true` 才会覆盖；对白锚点所属键不会被覆盖。混合模式可明确指定 `hybridAction: "use-selected-override"` 和 `selectedOverrideId`，或用 `"create-override"` 创建不重叠的接管段，返回真实接管 ID。
+- 正式配音：`dialogue.edit` 要求 `session / expectedRevision / shotId / dialogueId`。未排轴的对白先传 `edit: {kind: "voice.prepare", source: {assetId, sourceStartMs?, sourceEndMs?}}` 选用已有录音，再传 `{kind: "arrange", startMs?}` 使正式对白和声音一起落到时间轴。未排轴时可用 `source: null` 清除准备。已排轴对白用 `voice.bind` 和同样的 `source`；`voice.edit` 调整播放起点 `startMs` 及录音原始范围 `sourceStartMs / sourceEndMs`；`voice.fit` 让对白时长跟随配音；`voice.unbind` 解除绑定。只接受工程内已有的有效音频，不生成声音。删除对白用 `{kind: "remove"}`，不会删除源素材。
+- 对白表现：`dialogue.edit` 可用 `speaker: {kind: "narrator"}` 或 `speaker: {kind: "character", characterId, layerId?}` 随 `edit.kind: "speaker"` 设置说话人，有效图层才可绑定；省略 `layerId` 使用自动实例。用 `edit.kind: "subtitle"` 独立编辑本行字幕，可传 `hidden / style / localStyle / anchorY / window`。`style` 接受共享字幕样式 ID 或 `"inherit"`，后三项可传 null 清除设置。手工嘴型用 `mouth.cue`，传 `session / expectedRevision / shotId / layerId` 和 `edit: {kind: "set", timeMs, state: "open" | "rest"}` 或 `{kind: "remove", eventId}`，沿用正式帧格、已有嘴型视觉及锁定校验，不自动生成口型。`audio.edit` 也支持独立 BGM/SFX 的复制 `duplicate`、分割 `split`、删除 `remove`，不能绕过对白配音的专属编辑入口。
 - 保存检查点：`project.save` 使用 `sessionId` 与 `expected: {projectId, instanceId, revision}`。脏工程走现有正式保存；干净工程返回 `status: "clean"`，不重复写，不关闭或切换工程。
+
+## 观察、导出与另存工程
+
+先用 `query` 读取当前 `session` 与 `revision`；为每个长任务生成一个 UUID（PowerShell：`[guid]::NewGuid().ToString()`），作为 `jobId`。各命令的完整参数由 `help <命令>` 返回。
+
+- `observe.frames`：传 `session / expectedRevision / jobId / shotId`。例如 `samples: {kind: "times", timesMs: [0, 450, 900]}`，也可传帧号或连续帧。使用正式停帧渲染，返回 PNG 路径、采样时间、尺寸与有效状态，不移动播放头或改动工程。临时观察图保留约 15 分钟，有长期用途请在到期前另存一份。
+- `observe.clip`：传 `session / expectedRevision / jobId / outputPath`，以及工程时间 `range: {startMs, endMs}`。默认 640×360 MP4，使用正式范围导出及现有音频混合；默认不覆盖、不会自动删除这个显式指定的文件。
+- `export.prepare`：同样传版本和本机绝对 `outputPath`。视频 `target` 包含 `format: "mp4" | "webm" | "gif"` 和 `scope: {kind: "project"} | {kind: "shot", shotId} | {kind: "range", startMs, endMs}`。PNG 序列、精灵图用 `format: "png-sequence" | "sprite-sheet"`，传 `options.shotId / transparent` 与可选的镜头局部 `options.range`。精灵图用透明帧，可设 `options.spriteSheetOptions.format` 为 `panda` 或 `pixi`。文件默认不覆盖，视频只有显式 `target.overwrite: true` 才检查是否允许替换；序列与精灵图始终用新目录。格式、编码器、输出位置规则以正式预检结果为准。
+- 轮询 `job.status {jobId}`，预检得到 `phase: "prepared"` 后，用 `export.start {jobId, session}` 启动这一冻结版本。最终只有 `status: "completed"` 才确认打开回执中的产物；完成的视频回执含实测媒体信息。可用 `job.cancel {jobId}`；进入最终文件提交或原生工程复制时可能无法取消。断线先查同一 `jobId`，不要盲目换 ID 重跑。已失败的已冻结导出可检查恢复路径/目标后，尝试 `export.start {jobId, session, retry: true}`；版本或目标变化须重新预检。
+- `project.save-as`：传 `session / expectedRevision / jobId / parentDirectory / projectName`，以当前版本生成独立的 `.pandastage` 工程和引用的素材。它不覆盖同名工程、不切换当前窗口、不把原工程标成已保存；缺失或非法素材会阻止复制成功。完成后用 `job.status` 里的 `copy.projectRoot` 打开副本。
 
 ## 读取、改台词、撤销
 

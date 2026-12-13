@@ -1,0 +1,172 @@
+import { randomUUID } from 'node:crypto';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { ProjectSchema } from '../../src/domain';
+import { createDesktopExportJobs } from '../../src/main/ipc/desktop-automation-export';
+import { ExportPreparationService } from '../../src/main/services/ExportPreparationService';
+import { DesktopExportCommandSchema } from '../../src/shared/desktop-automation-api';
+import { buildProject } from './domain/testProject';
+
+const roots: string[] = [];
+const cleanups: (() => Promise<void>)[] = [];
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0)) await cleanup();
+  for (const root of roots.splice(0)) await rm(root, { force: true, recursive: true });
+});
+async function harness() {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'panda-cli-export-'));
+  roots.push(root);
+  const fixture = buildProject();
+  const project = ProjectSchema.parse({ ...fixture, assets: [], characters: [], animations: [], voiceProfiles: [],
+    shots: fixture.shots.map(shot => ({ ...shot, backgroundLayerId: null, layers: [], dialogues: [], audioClips: [] })) });
+  let revision = 3;
+  const snapshot = () => ({ project, revision, dirty: true, openInstanceId: 4 });
+  const preparation = new ExportPreparationService({ getCurrentProjectSnapshot: snapshot });
+  cleanups.push(() => preparation.dispose());
+  const start = vi.fn(async ({ snapshotId }: { snapshotId: string }) => {
+    const input = await preparation.acquireCandidateForExport(snapshotId);
+    await preparation.finalizeCandidateExport(snapshotId);
+    expect(input.candidate.revision).toBe(3);
+    return { jobId: randomUUID(), status: 'running' as const };
+  });
+  const getActiveJobId = vi.fn<() => string | null>(() => null);
+  const jobs = createDesktopExportJobs(preparation,
+    { getActiveJobId, getJob: () => null, cancelJob: () => false, getCompletedOutputPath: () => null }, start, snapshot);
+  const session = { sessionId: randomUUID(), projectId: project.id, instanceId: 4 };
+  const parameters = { session, expectedRevision: 3 };
+  const request = (raw: unknown) => {
+    const command = DesktopExportCommandSchema.parse(raw);
+    if (command.name === 'job.status' || command.name === 'job.cancel') return jobs.inspect(command);
+    return jobs.request(command, root);
+  };
+  const status = (jobId: string) => request({ name: 'job.status', jobId });
+  return { root, project, request, status, parameters, session, preparation, start, getActiveJobId,
+    changeRevision: () => { revision += 1; } };
+}
+
+describe('CLI over formal export preparation (native renderer start observed at its seam)', () => {
+  it.each(['mp4', 'webm', 'gif', 'png-sequence', 'sprite-sheet'] as const)('freezes the actual Project and options for %s without publishing at preflight', async format => {
+    const h = await harness();
+    const jobId = randomUUID();
+    const outputPath = path.join(h.root, format === 'png-sequence' || format === 'sprite-sheet' ? format : '成片 预览.' + format);
+    const target = format === 'png-sequence' || format === 'sprite-sheet'
+      ? { format, options: { shotId: h.project.shots[0]!.id, transparent: format === 'sprite-sheet',
+        ...(format === 'sprite-sheet' && { spriteSheetOptions: { format: 'panda' } }) } }
+      : { format, scope: { kind: 'range', startMs: 0, endMs: 700 } };
+    const prepare = { name: 'export.prepare', ...h.parameters, jobId, outputPath, target };
+    expect(h.request(prepare)).toMatchObject({ ok: true, data: { jobId, phase: 'preparing' } });
+    expect(h.request(prepare)).toMatchObject({ ok: true, data: { jobId } });
+    expect(h.request({ ...prepare, outputPath: outputPath + '-other' })).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+    await vi.waitFor(() => expect(h.status(jobId)).toMatchObject({ ok: true, data: { jobId, status: 'pending', snapshotId: expect.any(String), revision: 3 } }));
+    expect(h.start).not.toHaveBeenCalled();
+    await expect(readFile(outputPath)).rejects.toMatchObject({ code: 'ENOENT' });
+    const start = { name: 'export.start', jobId, session: h.session };
+    h.request(start);
+    h.request(start);
+    await vi.waitFor(() => expect(h.status(jobId)).toMatchObject({ ok: true, data: { phase: 'running', nativeJobId: expect.any(String) } }));
+    expect(h.start).toHaveBeenCalledTimes(1);
+  });
+
+  it('blocks default overwrite, respects GUI selection/jobs, and cancels a pending native snapshot', async () => {
+    const h = await harness();
+    const outputPath = path.join(h.root, '已有成片.mp4');
+    await writeFile(outputPath, 'keep me');
+    const prepare = { name: 'export.prepare', ...h.parameters, jobId: randomUUID(), outputPath,
+      target: { format: 'mp4', scope: { kind: 'project' } } };
+    h.request(prepare);
+    await vi.waitFor(() => expect(h.status(prepare.jobId)).toMatchObject({ ok: true,
+      data: { status: 'failed', issues: [{ code: 'OUTPUT_TARGET_EXISTS' }] } }));
+    expect(await readFile(outputPath, 'utf8')).toBe('keep me');
+    const anotherPath = path.join(h.root, 'gui.mp4');
+    const gui = await h.preparation.selectOutput({ projectRoot: h.root, projectId: h.project.id,
+      projectName: h.project.name, openInstanceId: 4 }, anotherPath);
+    expect(gui.status).toBe('selected');
+    const next = { ...prepare, jobId: randomUUID(), outputPath: path.join(h.root, 'cli.mp4') };
+    h.request(next);
+    await vi.waitFor(() => expect(h.status(next.jobId)).toMatchObject({ ok: true,
+      data: { status: 'failed', issues: [{ code: 'PREPARATION_BUSY' }] } }));
+    if (gui.status === 'selected') expect(await h.preparation.discard(gui.selectionId)).toBe(true);
+    h.getActiveJobId.mockReturnValue('gui');
+    expect(h.request({ ...next, jobId: randomUUID() })).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+    h.getActiveJobId.mockReturnValue(null);
+    const ready = { ...next, jobId: randomUUID() };
+    h.request(ready);
+    await vi.waitFor(() => expect(h.status(ready.jobId)).toMatchObject({ ok: true, data: { status: 'pending' } }));
+    expect(h.request({ name: 'job.cancel', jobId: ready.jobId })).toMatchObject({ ok: true, data: { accepted: true, status: 'cancelled' } });
+    expect(h.request({ name: 'export.start', jobId: ready.jobId, session: h.session })).toMatchObject({ ok: true, data: { status: 'cancelled' } });
+    expect(h.start).not.toHaveBeenCalled();
+  });
+
+  it('rejects a stale revision and does not launch a prepared export after the Project changed', async () => {
+    const h = await harness();
+    const outputPath = path.join(h.root, 'out.mp4');
+    const prepare = { name: 'export.prepare', ...h.parameters, jobId: randomUUID(), outputPath,
+      target: { format: 'mp4', scope: { kind: 'project' } } };
+    expect(h.request({ ...prepare, expectedRevision: 1 })).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    h.request(prepare);
+    await vi.waitFor(() => expect(h.status(prepare.jobId)).toMatchObject({ ok: true, data: { status: 'pending' } }));
+    h.changeRevision();
+    h.request({ name: 'export.start', jobId: prepare.jobId, session: h.session });
+    await vi.waitFor(() => expect(h.status(prepare.jobId)).toMatchObject({ ok: true,
+      data: { status: 'failed', error: 'PROJECT_SNAPSHOT_CHANGED' } }));
+    await expect(readFile(outputPath)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+});
+
+it('copies a native Project through Main with the full source media closure and no overwrite', async () => {
+  const { ProjectService } = await import('../../src/main/services/ProjectService');
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'panda-native-copy-'));
+  roots.push(dir);
+  const source = path.join(dir, '原始 工程.pandastage');
+  const base = buildProject();
+  const fixture = ProjectSchema.parse({ ...base, assets: base.assets.map(asset => ({ ...asset, relativePath: 'assets/' + asset.relativePath })) });
+  const snapshot = { project: fixture, revision: 5, dirty: true, openInstanceId: 4 };
+  const projects = new ProjectService({ getCurrentProjectSnapshot: () => snapshot });
+  await projects.create(source, { name: 'Persisted source' });
+  const before = await readFile(path.join(source, 'project.json'));
+  const { mkdir } = await import('node:fs/promises');
+  const bytesByPath = new Map<string, Buffer>();
+  for (const asset of fixture.assets) {
+    const filename = path.join(source, asset.relativePath);
+    const bytes = Buffer.from(asset.id);
+    bytesByPath.set(asset.relativePath, bytes);
+    await mkdir(path.dirname(filename), { recursive: true });
+    await writeFile(filename, bytes);
+  }
+  const preparation = new ExportPreparationService({ getCurrentProjectSnapshot: () => snapshot });
+  cleanups.push(() => preparation.dispose());
+  const jobs = createDesktopExportJobs(preparation, {
+    getActiveJobId: () => null, getJob: () => null, cancelJob: () => false,
+    getCompletedOutputPath: () => null,
+  }, async () => { throw new Error('Save As must not start the exporter'); }, () => snapshot, projects);
+  const command = {
+    name: 'project.save-as' as const, session: { sessionId: randomUUID(), projectId: fixture.id, instanceId: 4 },
+    expectedRevision: 5, parentDirectory: dir, projectName: '成品 副本', jobId: randomUUID(),
+  };
+  expect(jobs.request(command, source)).toMatchObject({ ok: true, data: { status: 'running', phase: 'copying' } });
+  const status = (jobId: string) => jobs.inspect({ name: 'job.status', jobId });
+  const output = path.join(dir, '成品 副本.pandastage');
+  await vi.waitFor(() => expect(status(command.jobId)).toMatchObject({ ok: true, data: {
+    status: 'completed', copy: { projectRoot: output, assetCount: fixture.assets.length },
+  } }));
+  const reopened = await projects.openReadOnly(output);
+  expect(reopened.project.shots).toEqual(fixture.shots);
+  expect(reopened.project.id).not.toBe(fixture.id);
+  expect(reopened.project.name).toBe('成品 副本');
+  for (const [filename, bytes] of bytesByPath) {
+    expect(await readFile(path.join(output, filename))).toEqual(bytes);
+  }
+  expect(await readFile(path.join(source, 'project.json'))).toEqual(before);
+  const conflict = { ...command, jobId: randomUUID() };
+  jobs.request(conflict, source);
+  await vi.waitFor(() => expect(status(conflict.jobId)).toMatchObject({ ok: true, data: { status: 'failed' } }));
+  expect((await projects.openReadOnly(output)).project.id).toBe(reopened.project.id);
+
+  await rm(path.join(source, fixture.assets[0]!.relativePath));
+  const missing = { ...command, jobId: randomUUID(), projectName: '缺素材' };
+  jobs.request(missing, source);
+  await vi.waitFor(() => expect(status(missing.jobId)).toMatchObject({ ok: true, data: { status: 'failed' } }));
+  await expect(projects.openReadOnly(path.join(dir, '缺素材.pandastage'))).rejects.toMatchObject({ code: 'PROJECT_NOT_FOUND' });
+});

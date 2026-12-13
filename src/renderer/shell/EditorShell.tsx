@@ -3625,24 +3625,37 @@ export function EditorShell(): React.JSX.Element {
     }
   };
 
-  const saveProject = async (): Promise<void> => {
-    if (!projectSnapshot?.dirty) return;
-    const saveRevision = projectSnapshot.revision;
+  // Manual and desktop-automation saves use the same official session save
+  // and feed the same editor status; a scoped query need not infer it from dirty.
+  const saveWithActivity = async (): Promise<EditorProjectSaveResult> => {
+    const snapshot = editorProjectStore.getSnapshot();
+    const instance = editorProjectStore.getProjectInstanceId();
+    if (!snapshot?.dirty) return session.saveCurrentProject();
+    const saveRevision = snapshot.revision;
     setSaveFailureFeedbackDismissed(false);
     setSaveActivity({ phase: 'saving', revision: saveRevision });
-    setBusy(true);
     try {
       const result = await session.saveCurrentProject();
+      if (editorProjectStore.getProjectInstanceId() === instance) {
+        setSaveActivity(result.ok ? { phase: 'idle', revision: null } : { phase: 'failed', revision: result.savedRevision });
+      }
+      return result;
+    } catch (error) {
+      if (editorProjectStore.getProjectInstanceId() === instance) {
+        setSaveActivity({ phase: 'failed', revision: saveRevision });
+      }
+      throw error;
+    }
+  };
+
+  const saveProject = async (): Promise<void> => {
+    if (!projectSnapshot?.dirty) return;
+    setBusy(true);
+    try {
+      const result = await saveWithActivity();
       if (!result.ok) {
-        setSaveFailureFeedbackDismissed(false);
-        setSaveActivity({
-          phase: 'failed',
-          revision: result.savedRevision,
-        });
         setStatus(result.error.message);
       } else if (result.acknowledgement === 'stale') {
-        setSaveFailureFeedbackDismissed(false);
-        setSaveActivity({ phase: 'idle', revision: null });
         if (session.getSnapshot().recoveryCandidate) {
           await session.redetectRecovery();
           setSessionSnapshot(session.getSnapshot());
@@ -3655,8 +3668,6 @@ export function EditorShell(): React.JSX.Element {
           `已保存修订 ${result.savedRevision}，但编辑器中仍有更新的未保存更改。`,
         );
       } else {
-        setSaveFailureFeedbackDismissed(false);
-        setSaveActivity({ phase: 'idle', revision: null });
         if (session.getSnapshot().recoveryCandidate) {
           await session.redetectRecovery();
           setSessionSnapshot(session.getSnapshot());
@@ -3670,8 +3681,6 @@ export function EditorShell(): React.JSX.Element {
         );
       }
     } catch (error) {
-      setSaveFailureFeedbackDismissed(false);
-      setSaveActivity({ phase: 'failed', revision: saveRevision });
       setStatus(error instanceof Error ? error.message : '保存项目失败。');
     } finally {
       setBusy(false);
@@ -3679,6 +3688,7 @@ export function EditorShell(): React.JSX.Element {
   };
 
   useDesktopAutomation({
+    readTransport: () => ({ playback: editorPlayback.status, previewOpen: productPreviewOpenRef.current, save: saveState }),
     isBusy: () => busy || closeConfirmOpen || flaCharacterCommitActiveRef.current,
     genesisScript: genesisScriptActions,
     syncAssetImport: async (snapshot) => {
@@ -3688,7 +3698,7 @@ export function EditorShell(): React.JSX.Element {
     canNavigate: () => !editorPlaybackActive && !productPreviewOpenRef.current && !assemblyActive && !characterFloatMode &&
       !newProjectDialogOpen && !exportOptionsOpen,
     lifecycle: {
-      save: () => session.saveCurrentProject(),
+      save: saveWithActivity,
       begin: () => { setBusy(true); return () => setBusy(false); },
       create: async (parentDirectory, projectName) => {
         if (blockSessionChangeDuringExport()) return { ok: false, message: 'The active operation blocks Project creation.' };
@@ -3703,7 +3713,7 @@ export function EditorShell(): React.JSX.Element {
         if (blockSessionChangeDuringExport()) return false;
         const before = editorProjectStore.getSnapshot();
         if (before?.dirty && choice === 'save') {
-          const result = await session.saveCurrentProject();
+          const result = await saveWithActivity();
           if (!result.ok) throw new Error(result.error.message);
           if (result.acknowledgement === 'stale') throw new Error(CLOSE_PROJECT_STALE_SAVE_MESSAGE);
         }

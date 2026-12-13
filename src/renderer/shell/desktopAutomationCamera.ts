@@ -1,8 +1,12 @@
 import type { Project } from '../../domain';
+import { CAMERA_MOTION_PRESET_LABELS, planCameraMotionPreset } from '../../domain/camera-motion-presets';
+import { ShotService } from '../../domain/services/ShotService';
 import { resolveTimelineFrameTime } from '../../domain/timeline/frame-grid';
 import { moveShotCameraKey, prepareShotCamera, removeShotCameraKey, setShotCameraAutoFraming,
   setShotCameraKey, setShotCameraMode } from '../../domain/shot-camera';
 import type { DesktopAutomationRendererRequest } from '../../shared/desktop-automation-api';
+
+const shots = new ShotService();
 
 type CameraCommand = Extract<DesktopAutomationRendererRequest['command'], { name: 'camera.edit' }>;
 
@@ -11,6 +15,23 @@ export function applyDesktopCameraEdit(project: Project, { shotId, edit }: Camer
 } {
   const shot = project.shots.find(candidate => candidate.id === shotId);
   if (!shot) throw new Error('Shot not found in the current Project.');
+  if (edit.kind === 'preset.plan' || edit.kind === 'preset.apply') {
+    const plan = planCameraMotionPreset(project, shotId, edit.motion);
+    const anchoredKeyTimes = shot.camera?.keys.filter(key => key.dialogueAnchorId &&
+      key.timeMs >= plan.startTimeMs && key.timeMs <= plan.rangeEndMs).map(key => key.timeMs) ?? [];
+    const label = `应用运镜预设：${CAMERA_MOTION_PRESET_LABELS[edit.motion.preset]}`;
+    const value = { shotId, preset: edit.motion.preset, ...plan, anchoredKeyTimes };
+    if (edit.kind === 'preset.plan') return { project, label, value };
+    if (anchoredKeyTimes.length > 0) throw new Error('Move or remove the owning Dialogue Anchor before replacing these Camera keys.');
+    const next = shots.applyCameraMotionPreset(project, shotId, { ...edit.motion, overwriteExisting: edit.overwriteExisting });
+    const updated = next.shots.find(candidate => candidate.id === shotId)!;
+    const range = plan.createOverrideRange;
+    const overrideId = range
+      ? updated.camera?.overrides?.find(candidate => candidate.startMs === range.startMs && candidate.endMs === range.endMs)?.id ?? null
+      : plan.reusedOverrideId;
+    const keys = updated.camera?.keys.filter(key => key.timeMs >= plan.startTimeMs && key.timeMs <= plan.rangeEndMs) ?? [];
+    return { project: next, label, value: { ...value, keys, overrideId } };
+  }
   const frame = (requested: number) => resolveTimelineFrameTime(requested, shot.durationMs, project.fps);
   let next: Project;
   let timeMs: number | undefined;

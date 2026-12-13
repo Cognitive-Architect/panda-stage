@@ -10,9 +10,12 @@ import {
 import { lstat, mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { registerIpcHandlers } from './ipc/register-ipc-handlers';
+import type { ExportStartFormalRequest, ExportStartResponse } from '../shared/export-types';
+import { createDesktopFrameObservationJobs } from './ipc/desktop-automation-frame-observation';
+import { createDesktopExportJobs } from './ipc/desktop-automation-export';
 import { startDesktopAutomation } from './ipc/desktop-automation';
 import { registerExportPreparationIpcHandlers } from './ipc/register-export-preparation-ipc-handlers';
-import { ExportService } from './services/ExportService';
+import { ExportService, type FullProbeExportResult } from './services/ExportService';
 import { FileSystemService } from './services/FileSystemService';
 import { FormalOutputNameSeriesService } from './services/FormalOutputNameSeriesService';
 import { FFmpegAdapter } from './services/FFmpegAdapter';
@@ -318,6 +321,60 @@ async function initialize(): Promise<void> {
       window.webContents.send(IPC_CHANNELS.EXPORT_JOB_UPDATE, update);
     }
   });
+  async function startFormalExport(request: ExportStartFormalRequest,
+    onMedia?: (metadata: FullProbeExportResult['probe']) => void): Promise<ExportStartResponse> {
+    const preparation = exportPreparationService;
+    if (!preparation || !exportService) {
+      throw new Error('Formal export is unavailable.');
+    }
+    const input = await preparation.acquireCandidateForExport(
+      request.snapshotId,
+      request.reuseSnapshot,
+    );
+    let handle;
+    try {
+      const assertTarget = () => preparation.assertOutputTargetUnchanged(request.snapshotId);
+      handle = input.candidate.pngSequence ? exportService.startPngSequenceExport(input, assertTarget)
+        : exportService.startFormalExport(input, assertTarget);
+    } catch (error) {
+      formalOutputNameSeries.discardOutput(
+        input.candidate.outputIntent.targetPath,
+      );
+      try {
+        await preparation.retainCandidateForRetry(request.snapshotId);
+      } catch (cleanupError) {
+        console.error('Export snapshot release failed.', cleanupError);
+      }
+      throw error;
+    }
+    const finalizeCandidate = async () => {
+      try {
+        await preparation.finalizeCandidateExport(request.snapshotId);
+      } catch (cleanupError) {
+        console.error('Export snapshot cleanup failed.', cleanupError);
+      }
+    };
+    const completion: Promise<FullProbeExportResult | { outputPath: string }> = handle.completion;
+    void completion.then(
+      async (result) => {
+        if (!input.candidate.pngSequence) formalOutputNameSeries.recordCompletedOutput(result.outputPath);
+        if ('probe' in result) onMedia?.(result.probe);
+        await finalizeCandidate();
+      },
+      (error: unknown) => {
+        formalOutputNameSeries.discardOutput(
+          input.candidate.outputIntent.targetPath,
+        );
+        console.error(`Export Job ${handle.jobId} stopped.`, error);
+        return preparation
+          .retainCandidateForRetry(request.snapshotId)
+          .catch((retainError: unknown) => {
+            console.error('Export snapshot retention failed.', retainError);
+          });
+      },
+    );
+    return { jobId: handle.jobId, status: 'running' };
+  }
   removeIpcHandlers = registerIpcHandlers({
     getMainWindow: () => mainWindow,
     getHiddenWindow: () => hiddenWindowManager.getWindow(),
@@ -330,57 +387,7 @@ async function initialize(): Promise<void> {
       hiddenWindowManager.markFrameReady(senderId, payload),
     markFrameFailed: (senderId, payload) =>
       hiddenWindowManager.markFrameFailed(senderId, payload),
-    startFormalExport: async (request) => {
-      const preparation = exportPreparationService;
-      if (!preparation || !exportService) {
-        throw new Error('Formal export is unavailable.');
-      }
-      const input = await preparation.acquireCandidateForExport(
-        request.snapshotId,
-        request.reuseSnapshot,
-      );
-      let handle;
-      try {
-        const assertTarget = () => preparation.assertOutputTargetUnchanged(request.snapshotId);
-        handle = input.candidate.pngSequence ? exportService.startPngSequenceExport(input, assertTarget)
-          : exportService.startFormalExport(input, assertTarget);
-      } catch (error) {
-        formalOutputNameSeries.discardOutput(
-          input.candidate.outputIntent.targetPath,
-        );
-        try {
-          await preparation.retainCandidateForRetry(request.snapshotId);
-        } catch (cleanupError) {
-          console.error('Export snapshot release failed.', cleanupError);
-        }
-        throw error;
-      }
-      const finalizeCandidate = async () => {
-        try {
-          await preparation.finalizeCandidateExport(request.snapshotId);
-        } catch (cleanupError) {
-          console.error('Export snapshot cleanup failed.', cleanupError);
-        }
-      };
-      void handle.completion.then(
-        async (result) => {
-          if (!input.candidate.pngSequence) formalOutputNameSeries.recordCompletedOutput(result.outputPath);
-          await finalizeCandidate();
-        },
-        (error: unknown) => {
-          formalOutputNameSeries.discardOutput(
-            input.candidate.outputIntent.targetPath,
-          );
-          console.error(`Export Job ${handle.jobId} stopped.`, error);
-          return preparation
-            .retainCandidateForRetry(request.snapshotId)
-            .catch((retainError: unknown) => {
-              console.error('Export snapshot retention failed.', retainError);
-            });
-        },
-      );
-      return { jobId: handle.jobId, status: 'running' };
-    },
+    startFormalExport,
     cancelExport: (jobId) => {
       const accepted = exportService!.cancelJob(jobId);
       return {
@@ -610,6 +617,7 @@ async function initialize(): Promise<void> {
   const assetProjectService = projectService;
   const assetImportService = new AssetImportService({
     projectService,
+    audioProbe: ffmpegAdapter,
     getCurrentProjectSnapshot: (projectRoot) =>
       autosaveService?.getProjectSnapshot(projectRoot) ?? null,
   });
@@ -1013,10 +1021,16 @@ async function initialize(): Promise<void> {
       importAssets: createDesktopAutomationAssetImporter(assetImportService,
         projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null),
       flaInspection: createDesktopFlaInspectionJobs(flaImportService),
+      frameObservation: createDesktopFrameObservationJobs(exportService,
+        projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null, app.getPath('temp')),
+      exportJobs: createDesktopExportJobs(exportPreparationService, exportService, startFormalExport,
+        projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null, projectService),
       selectResourceSource: createDesktopAutomationResourceSource(projectResourceImportService,
         projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null),
       cliFile: app.isPackaged ? path.join(process.resourcesPath, 'automation', 'panda-live.cjs')
         : path.join(app.getAppPath(), 'scripts', 'panda-live.cjs'),
+      ...(app.isPackaged && process.platform === 'win32'
+        ? { cliLauncherFile: path.join(process.resourcesPath, 'automation', 'panda-live.cmd') } : {}),
     });
   } catch (error) {
     console.error('Desktop automation could not start.', error);
