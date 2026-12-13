@@ -22,17 +22,20 @@ Statuses describe repository code and recorded automated evidence. They do not c
 - One half-open source interval and one export-local sampling clock across formats. Video audio is optional and clipped to the same interval.
 - Configurable frame dimensions and selected-format frame rates. Limits: 8192px per dimension, 33554432 pixels per frame, and 2000000 frames. Video 4:2:0 dimensions must be even.
 - A visible image background is not required in the workbench. Fit and crop preserve proportions; source background layers are not removed.
-- MP4 and WebM can stream PNG frames to FFmpeg; GIF retains its two-pass palette path. The workbench does not bypass the frozen-media or Windows path checks below.
+- MP4 and WebM can stream PNG frames to FFmpeg; GIF retains its two-pass palette path. Audio and video are read from the frozen copy one source at a time; image IPC still uses a bounded aggregate.
 - Transparent WebM checks mixed alpha against the actual FFmpeg encoder/decoder before use and decodes the output alpha track before publication. Unavailable alpha does not change or block regular WebM.
-- PNG sequences stage before publishing to new directories. Existing files and directories are not overwritten by an unverified replacement path; select another target.
+- Workbench: at most 2048 distinct frozen entries. Audio/video buffers are limited to 128 MiB per source and frozen files to 2048 MiB per task. Image limits remain 64 MiB per image and 256 MiB total because they are carried together to the render process.
+- PNG and atlases stage together before publication. On Windows, new directories publish with a same-volume rename; elsewhere exclusive links never replace an existing target but publication can be briefly visible in progress.
+- Eligible existing video files require confirmation for the inspected identity and are protected in a sibling recovery directory until the new file publishes exclusively. Existing output directories require another location.
+- Fixed-column and compact atlases share PNG, PixiJS/portable JSON and trim metadata. Fixed columns allocate a slot for every frame, including empty frames.
 
 ## Legacy/verification profile and retained resource boundaries
 
 - Output: 1920×1080 at 24 fps.
 - Shot count: 1–256; every Shot needs a visible image background.
 - Camera modes: static, speaker-focus. Character compositions: whole-image, composite.
-- Frozen media: at most 512 used assets, 64 MiB per asset, and 256 MiB total. The workbench selects media from intersecting Shots and retains the aggregate budget while image buffers are materialized.
-- Windows formal media target and same-directory staging paths are limited to 259 characters; longer paths are blocked before preparation.
+- Frozen media: at most 512 used assets, 64 MiB per asset, and 256 MiB total. These aggregate limits describe the legacy verification profile; see the workbench limits above.
+- Windows formal media target and same-directory staging paths are limited to 259 characters in the verified compatibility profile; multi-file checks include the actual naming prefix and staging path. Longer Windows paths are not claimed supported.
 
 These are code protection limits, not measured performance promises. The matrix lists the narrow capability evidence for each content path; it does not imply that every Project within a limit will complete on every device.
 

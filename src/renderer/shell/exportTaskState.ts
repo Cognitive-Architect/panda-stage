@@ -120,5 +120,5 @@ export function shouldShowExportFrameProgress(task: ExportTaskState): boolean {
 }
 
 export function shouldRestoreExportTask(task: ExportTaskState): boolean {
-  return task.status !== 'idle';
+  return task.status !== 'idle' && !TERMINAL_STATUSES.has(task.status);
 }

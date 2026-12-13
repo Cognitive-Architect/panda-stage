@@ -16,6 +16,7 @@ import {
   CLEANUP_RETRY_DELAY_MS,
   FileSystemService,
   isWithinWindowsFormalExportPathLimit,
+  isWithinWindowsFormalSequencePathLimit,
 } from '../../src/main/services/FileSystemService';
 import { formatFrameFileName } from '../../src/shared/export-types';
 
@@ -52,6 +53,15 @@ describe('FileSystemService Unicode paths and cleanup', () => {
       modifiedTimeNs: current.mtimeNs.toString(), changedTimeNs: current.ctimeNs.toString() });
     expect(await readFile(target, 'utf8')).toBe('validated candidate');
     expect(await readdir(directory)).toEqual(['out.mp4']);
+  });
+
+  it('accounts for longer frame prefixes and the sibling staging directory on Windows', () => {
+    const parent = `C:\\${'a'.repeat(180)}`;
+    const output = path.win32.join(parent, 'x');
+    expect(isWithinWindowsFormalSequencePathLimit(output, false, 'frame')).toBe(true);
+    expect(path.win32.join(output, `${'x'.repeat(60)}_1999999.png`).length).toBeLessThan(260);
+    expect(isWithinWindowsFormalSequencePathLimit(output, false, 'x'.repeat(60))).toBe(false);
+    expect(isWithinWindowsFormalSequencePathLimit(output, true)).toBe(true);
   });
 
   it('checks the 259-character Windows formal-output and staging-path boundaries', () => {

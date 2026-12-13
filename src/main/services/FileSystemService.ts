@@ -79,6 +79,16 @@ export function isWithinWindowsFormalExportPathLimit(
   );
 }
 
+export function isWithinWindowsFormalSequencePathLimit(
+  outputPath: string, spriteSheet: boolean, filePrefix = 'frame',
+): boolean {
+  const target = path.win32.resolve(outputPath);
+  const staging = path.win32.join(path.win32.dirname(target), spriteSheet ? '.panda-atlas-000000' : '.panda-png-000000');
+  const artifact = spriteSheet ? 'sprite-sheet-1999999.json' : `${filePrefix}_1999999.png`;
+  return [target, staging].every(directory =>
+    path.win32.join(directory, artifact).length <= EXPORT_PREPARATION_WINDOWS_FORMAL_OUTPUT_MAX_PATH_CHARACTERS);
+}
+
 export interface FrameFileSystem {
   createJobDirectory(jobId: string): Promise<string>;
   writeFrame(
@@ -419,6 +429,10 @@ export class FileSystemService implements FrameFileSystem {
     await this.assertFormalOutputLocation(target);
     const recoveryDir = await mkdtemp(path.join(path.dirname(target), '.panda-old-'));
     const backup = path.join(recoveryDir, path.basename(target));
+    if (process.platform === 'win32' && backup.length > EXPORT_PREPARATION_WINDOWS_FORMAL_OUTPUT_MAX_PATH_CHARACTERS) {
+      await rm(recoveryDir, { recursive: true, force: true });
+      throw new FormalOutputPathTooLongError();
+    }
     let moved = false;
     const matches = (details: Awaited<ReturnType<typeof readReplacementIdentity>>, checkChangeTime: boolean) =>
       details.isFile() && details.dev.toString(16) === expected.volumeId && details.ino.toString(16) === expected.fileId &&

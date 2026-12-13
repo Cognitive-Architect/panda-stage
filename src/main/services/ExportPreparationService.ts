@@ -47,6 +47,7 @@ import {
 import {
   FormalOutputPathTooLongError,
   isWithinWindowsFormalExportPathLimit,
+  isWithinWindowsFormalSequencePathLimit,
 } from './FileSystemService';
 import {
   ExportPreparationFileStore,
@@ -280,7 +281,7 @@ export class ExportPreparationService {
     if (
       process.platform === 'win32' &&
       (request.pngSequence
-        ? path.join(selectedPath, (request.pngSequence.filePrefix ?? 'frame') + '_1999999.png').length > EXPORT_PREPARATION_WINDOWS_FORMAL_OUTPUT_MAX_PATH_CHARACTERS
+        ? !isWithinWindowsFormalSequencePathLimit(selectedPath, Boolean(request.pngSequence.spriteSheet), request.pngSequence.filePrefix)
         : !isWithinWindowsFormalExportPathLimit(selectedPath))
     ) {
       return {

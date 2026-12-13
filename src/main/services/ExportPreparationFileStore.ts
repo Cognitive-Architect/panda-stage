@@ -1,9 +1,10 @@
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, open, rm, writeFile } from 'node:fs/promises';
 import { rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
   EXPORT_PREPARATION_MAX_SINGLE_ASSET_BYTES,
+  EXPORT_WORKBENCH_RESOURCE_BOUNDS,
 } from '../../shared/export-preparation-types';
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
@@ -17,6 +18,11 @@ const EXTENSION_BY_MIME_TYPE: Record<string, string> = {
   'video/quicktime': '.mov',
   'video/webm': '.webm',
 };
+
+function frozenFileLimit(mimeType: string): number {
+  return mimeType.startsWith('image/') ? EXPORT_PREPARATION_MAX_SINGLE_ASSET_BYTES
+    : EXPORT_WORKBENCH_RESOURCE_BOUNDS.maximumStagedAudioVideoAssetBytes;
+}
 
 export interface ExportPreparationFileStore {
   create(snapshotId: string): Promise<void>;
@@ -78,7 +84,7 @@ export class NodeExportPreparationFileStore
     }
     if (
       bytes.byteLength <= 0 ||
-      bytes.byteLength > EXPORT_PREPARATION_MAX_SINGLE_ASSET_BYTES
+      bytes.byteLength > frozenFileLimit(mimeType)
     ) {
       throw new Error('Export preparation asset exceeds its file budget.');
     }
@@ -113,14 +119,24 @@ export class NodeExportPreparationFileStore
     if (!target.startsWith(directory + path.sep)) {
       throw new Error('Export preparation path escapes its owned directory.');
     }
-    const bytes = await readFile(target);
-    if (
-      bytes.byteLength <= 0 ||
-      bytes.byteLength > EXPORT_PREPARATION_MAX_SINGLE_ASSET_BYTES
-    ) {
-      throw new Error('Export preparation asset exceeds its file budget.');
+    const handle = await open(target, 'r');
+    try {
+      const details = await handle.stat();
+      if (!details.isFile() || details.size <= 0 || details.size > frozenFileLimit(mimeType)) {
+        throw new Error('Export preparation asset exceeds its file budget.');
+      }
+      const bytes = new Uint8Array(details.size);
+      let read = 0;
+      while (read < bytes.length) {
+        const next = await handle.read(bytes, read, bytes.length - read, read);
+        if (next.bytesRead === 0) throw new Error('Frozen media ended during read.');
+        read += next.bytesRead;
+      }
+      if ((await handle.stat()).size !== bytes.length) throw new Error('Frozen media size changed during read.');
+      return bytes;
+    } finally {
+      await handle.close();
     }
-    return Uint8Array.from(bytes);
   }
 
   async delete(snapshotId: string): Promise<void> {
