@@ -223,7 +223,7 @@ describe('asset import integration', () => {
         probeAudioFile: async (copiedPath) => {
           probed.push({ path: copiedPath, hash: await hash(copiedPath) });
           if (path.extname(copiedPath) === '.mp3') throw new Error('probe unavailable');
-          return { codecName: 'pcm_s16le', sampleRate: 44_100, channels: 1, durationSeconds: 0.25, raw: null };
+          return { codecName: 'pcm_s16le', sampleRate: 44_100, channels: 1, durationSeconds: 0.2507, raw: null };
         },
       },
     });

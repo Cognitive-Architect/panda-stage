@@ -432,7 +432,9 @@ export class AssetImportService {
                 if (!audioProbeSignal.aborted) {
                   try {
                     const timing = await this.audioProbe.probeAudioFile(targetPath, audioProbeSignal);
-                    const measuredMs = Math.round(timing.durationSeconds * 1_000);
+                    // Persist an integer limit that a formal audio cut can safely reach.
+                    // Rounding up even a fraction of a millisecond exceeds frozen media.
+                    const measuredMs = Math.floor(timing.durationSeconds * 1_000);
                     if (Number.isSafeInteger(measuredMs) && measuredMs > 0) durationMs = measuredMs;
                   } catch {
                     // The existing metadata refresh can retry without copying any bytes.
