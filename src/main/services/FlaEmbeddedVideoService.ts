@@ -22,6 +22,9 @@ import {
   type FlaVideoNestedHostClock,
 } from '../../shared/fla-video-clock';
 import {
+  FLA_VIDEO_PREVIEW_MAX_BYTES,
+  type FlaVideoPreviewRequest,
+  type FlaVideoPreviewResponse,
   FlaVideoImportRequestSchema,
   FlaVideoImportResponseSchema,
   type FlaVideoImportErrorCode,
@@ -155,6 +158,7 @@ export class FlaEmbeddedVideoService {
   private decodeLifetime = new AbortController();
   private readonly framePngCache = new Map<string, { readonly bytes: Uint8Array; lastUsedAt: number }>();
   private readonly latestTokenByAsset = new Map<string, number>();
+  private readonly activePreviews = new Map<string, { requestId: string; controller: AbortController }>();
   private readonly activeImportsBySession = new Map<string, Set<AbortController>>();
   private readonly fileSystem: AssetImportFileSystemService;
 
@@ -172,6 +176,52 @@ export class FlaEmbeddedVideoService {
     },
   ) {
     this.fileSystem = deps.fileSystem ?? new AssetImportFileSystemService();
+  }
+
+  async previewFromFlaSession(request: FlaVideoPreviewRequest): Promise<FlaVideoPreviewResponse> {
+    this.activePreviews.get(request.sessionId)?.controller.abort();
+    const operation = { requestId: request.requestId, controller: new AbortController() };
+    this.activePreviews.set(request.sessionId, operation);
+    const signal = AbortSignal.any([operation.controller.signal, AbortSignal.timeout(30_000)]);
+    let directory: string | undefined;
+    try {
+      const prepared = await this.deps.flaImportService?.prepareEmbeddedVideo(
+        request.sessionId, request.videoName, this.deps.ffmpegAdapter, signal,
+      );
+      signal.throwIfAborted();
+      if (!prepared) return { ok: false, message: '当前来源中无法读取此视频。' };
+      if (request.mode === 'video') {
+        if (prepared.bytes.byteLength > FLA_VIDEO_PREVIEW_MAX_BYTES) {
+          return { ok: false, message: '视频超过播放预览大小限制。' };
+        }
+        return { ok: true, bytes: prepared.bytes, mimeType: prepared.mimeType };
+      }
+      directory = await mkdtemp(path.join(tmpdir(), 'panda-stage-video-cover-'));
+      const videoPath = path.join(directory, prepared.mimeType === 'video/mp4' ? 'source.mp4' : 'source.mov');
+      await writeFile(videoPath, prepared.bytes, { flag: 'wx', signal });
+      const result = await this.deps.ffmpegAdapter.decodeFlaVideoFramesSequential({
+        videoPath, outputDirectory: directory, maxFrames: 1, streamIndex: prepared.metadata.streamIndex,
+      }, signal);
+      if (!result.framePaths[0]) return { ok: false, message: '无法读取视频的首帧。' };
+      const bytes = await readFile(result.framePaths[0], { signal });
+      if (!bytes.byteLength || bytes.byteLength > FLA_VIDEO_PREVIEW_MAX_BYTES) {
+        return { ok: false, message: '视频首帧超过预览大小限制。' };
+      }
+      return { ok: true, bytes: new Uint8Array(bytes), mimeType: 'image/png' };
+    } catch {
+      return { ok: false, message: signal.aborted ? '视频预览已取消或超时。' : '当前格式无法生成视频预览。' };
+    } finally {
+      if (this.activePreviews.get(request.sessionId) === operation) this.activePreviews.delete(request.sessionId);
+      if (directory) await rm(directory, { recursive: true, force: true }).catch(() => undefined);
+    }
+  }
+
+  cancelVideoPreview(sessionId: string, requestId?: string): boolean {
+    const operation = this.activePreviews.get(sessionId);
+    if (!operation || (requestId && operation.requestId !== requestId)) return false;
+    operation.controller.abort();
+    this.activePreviews.delete(sessionId);
+    return true;
   }
 
   cancelImportsForSession(sessionId: string): boolean {
@@ -962,6 +1012,7 @@ export class FlaEmbeddedVideoService {
 
   async dispose(): Promise<void> {
     this.cancelActiveImports();
+    for (const sessionId of this.activePreviews.keys()) this.cancelVideoPreview(sessionId);
     this.decodeLifetime.abort();
     this.decodeLifetime = new AbortController();
     const pending = [...this.inFlightDecodes.values()];

@@ -62,6 +62,8 @@ interface FlaUnifiedWorkbenchProps {
   onSelectRange?: (candidates: readonly FlaWorkbenchCandidate[]) => void;
   onClearSelection: () => void;
   onImport: () => void;
+  onRetryItem?: (key: string) => void;
+  retryableKeys?: ReadonlySet<string>;
   onImportFocused: () => void;
   onStopAfterCurrent: () => void;
 }
@@ -113,6 +115,8 @@ export function FlaUnifiedWorkbench({
   onSelectRange,
   onClearSelection,
   onImport,
+  onRetryItem,
+  retryableKeys,
   onImportFocused,
   onStopAfterCurrent,
 }: FlaUnifiedWorkbenchProps): React.JSX.Element {
@@ -603,7 +607,7 @@ export function FlaUnifiedWorkbench({
             </button>
           ) : null}
         </div>
-        {receipt ? <ImportReceipt receipt={receipt} /> : null}
+        {receipt ? <ImportReceipt receipt={receipt} onRetryItem={locked ? undefined : onRetryItem} retryableKeys={retryableKeys} /> : null}
       </footer> : null}
       {importing ? (
         <div className="fla-c03-import-overlay" data-testid="fla-c03-import-overlay">
@@ -631,7 +635,11 @@ export function FlaUnifiedWorkbench({
   );
 }
 
-function ImportReceipt({ receipt }: { receipt: FlaUnifiedImportReceipt }): React.JSX.Element | null {
+function ImportReceipt({ receipt, onRetryItem, retryableKeys }: {
+  receipt: FlaUnifiedImportReceipt;
+  onRetryItem?: (key: string) => void;
+  retryableKeys?: ReadonlySet<string>;
+}): React.JSX.Element | null {
   const [dismissedReceipt, setDismissedReceipt] = useState<FlaUnifiedImportReceipt | null>(null);
   const cleanSingleSuccess = isCleanSingleItemSuccess(receipt);
   const hasDiagnostics = receipt.warnings.length > 0 || receipt.items.some((item) => item.message);
@@ -696,7 +704,9 @@ function ImportReceipt({ receipt }: { receipt: FlaUnifiedImportReceipt }): React
               {item.baseRevision !== undefined && item.savedRevision !== undefined
                 ? <small>项目版本 {item.baseRevision} → {item.savedRevision}</small>
                 : null}
-              {item.status === 'failed' ? (
+              {item.status === 'failed' && !receipt.requiresRecovery && retryableKeys?.has(item.key) && onRetryItem ? (
+                <button type="button" onClick={() => onRetryItem(item.key)}>重试此项</button>
+              ) : item.status === 'failed' ? (
                 <small>请先检查素材库，再决定下一步，避免重复导入。</small>
               ) : item.status === 'not-attempted' ? (
                 <small>此项未尝试导入。</small>

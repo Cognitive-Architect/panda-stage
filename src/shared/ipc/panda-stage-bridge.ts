@@ -147,6 +147,8 @@ export interface PandaStageBridge {
     cancelSoundPreview: ContractInvoke<typeof flaInvoke.cancelSoundPreview>;
     importSound: ContractInvoke<typeof flaInvoke.importSound>;
     importSceneSoundTimeline: ContractInvoke<typeof flaInvoke.importSceneSoundTimeline>;
+    previewVideo: ContractInvoke<typeof flaInvoke.previewVideo>;
+    cancelVideoPreview: ContractInvoke<typeof flaInvoke.cancelVideoPreview>;
     importVideo: ContractInvoke<typeof flaInvoke.importVideo>;
     previewRaster(sessionId: string, mediaId: string): Promise<ContractResponse<typeof flaInvoke.previewRaster>>;
     commitSelected: ContractInvoke<typeof flaInvoke.commitSelected>;

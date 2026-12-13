@@ -25,6 +25,7 @@ export interface FlaUnifiedRouteResult {
   snapshot: EditorProjectSnapshot;
   warnings?: readonly string[];
   stopFollowingRoutes?: boolean;
+  requiresRecovery?: boolean;
   cancelled?: boolean;
 }
 
@@ -47,6 +48,7 @@ export interface FlaUnifiedImportReceipt {
     duplicateAssets: number;
   };
   partial: boolean;
+  requiresRecovery?: boolean;
   cancelled: boolean;
   warnings: string[];
   snapshot: EditorProjectSnapshot;
@@ -102,6 +104,7 @@ export async function runFlaUnifiedImport(input: {
   let snapshot = input.snapshot;
   let stopFollowingRoutes = false;
   let cancelled = false;
+  let requiresRecovery = false;
 
   for (const kind of routeOrder) {
     const routeItems = items.filter((item) => item.kind === kind);
@@ -160,6 +163,7 @@ export async function runFlaUnifiedImport(input: {
       for (const item of routeItems) {
         resultsByKey.set(item.key, { ...item, status: 'failed', message });
       }
+      requiresRecovery = true;
       warnings.push('导入路由异常结束；为避免重复写入，已停止后续项目。');
       stopFollowingRoutes = true;
       remainingOperations = 0;
@@ -172,6 +176,7 @@ export async function runFlaUnifiedImport(input: {
     snapshot = routeResult.snapshot;
     warnings.push(...(routeResult.warnings ?? []));
     cancelled ||= routeResult.cancelled === true;
+    requiresRecovery ||= routeResult.requiresRecovery === true;
     const requestedKeys = new Set(routeItems.map((item) => item.key));
     for (const result of routeResult.items) {
       if (!requestedKeys.has(result.key)) {
@@ -188,17 +193,11 @@ export async function runFlaUnifiedImport(input: {
         status: 'failed',
         message: '导入路由没有返回此项的结果；请检查素材库后再处理。',
       });
+      requiresRecovery = true;
       warnings.push('至少一个已选择候选缺少结果回执；已停止后续项目。');
     }
 
-    if (
-      routeResult.stopFollowingRoutes ||
-      routeResult.cancelled ||
-      routeItems.some((item) => {
-        const status = resultsByKey.get(item.key)?.status;
-        return status === 'failed' || status === 'not-attempted';
-      })
-    ) {
+    if (routeResult.stopFollowingRoutes || routeResult.cancelled || requiresRecovery) {
       stopFollowingRoutes = true;
       remainingOperations = 0;
       updateStopAvailability();
@@ -226,6 +225,7 @@ export async function runFlaUnifiedImport(input: {
     counts,
     partial,
     cancelled,
+    ...(requiresRecovery ? { requiresRecovery: true } : {}),
     warnings,
     snapshot,
   };

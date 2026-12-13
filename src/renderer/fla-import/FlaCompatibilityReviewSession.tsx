@@ -551,9 +551,10 @@ export function FlaCompatibilityReviewSession({
         snapshot: { ...currentSnapshot, project: response.project, revision: response.savedRevision },
         ...(storeSyncFailed ? {
           warnings: ['位图已保存到项目，但素材库界面状态未能同步；已停止后续路由。'],
+          requiresRecovery: true,
           stopFollowingRoutes: true,
         } : {}),
-        ...(resultItems.some((item) => item.status === 'failed') ? { stopFollowingRoutes: true } : {}),
+        ...(selectedMediaIds.some((id) => !resultsByMediaId.has(id)) ? { requiresRecovery: true } : {}),
       };
     } catch (error) {
       const message = error instanceof Error ? error.message : '位图导入结果无法确认。';
@@ -561,6 +562,7 @@ export function FlaCompatibilityReviewSession({
         items: items.map((item) => ({ ...item, status: 'failed' as const, message })),
         snapshot: currentSnapshot,
         warnings: ['位图提交结果无法确认；为避免重复写入，已停止后续路由。请检查素材库。'],
+        requiresRecovery: true,
         stopFollowingRoutes: true,
       };
     }
@@ -631,6 +633,10 @@ export function FlaCompatibilityReviewSession({
         shouldCancel: () => cancelAfterCurrentRef.current,
         onStopActionAvailabilityChange: setStopAfterCurrentAvailable,
       });
+      if (receipt.requiresRecovery) {
+        recoveryRequiredRef.current = true;
+        setRecoveryRequired(true);
+      }
       setImportReceipt(receipt);
       setCheckedCandidates(new Map());
       setSelectedOnly(false);
@@ -638,6 +644,8 @@ export function FlaCompatibilityReviewSession({
       const message = error instanceof Error
         ? `导入结果无法确认：${error.message}`
         : '导入结果无法确认；请检查素材库后再处理。';
+      recoveryRequiredRef.current = true;
+      setRecoveryRequired(true);
       const itemsWithFailure = items.map((item) => ({ ...item, status: 'failed' as const, message }));
       setImportReceipt({
         selectedCount: items.length,
@@ -651,6 +659,7 @@ export function FlaCompatibilityReviewSession({
           duplicateAssets: 0,
         },
         partial: true,
+        requiresRecovery: true,
         cancelled: false,
         warnings: ['导入结果无法确认；为避免重复写入，已清除本次勾选，请先检查素材库。'],
         snapshot,
@@ -946,16 +955,23 @@ export function FlaCompatibilityReviewSession({
           }}
           onClearSelection={clearAllUnifiedCandidates}
           onImport={() => void runImportAction()}
+          onRetryItem={(key) => {
+            if (selectionLocked || !importReceipt || importReceipt.requiresRecovery ||
+                !importReceipt.items.some((item) => item.key === key && item.status === 'failed')) return;
+            const candidate = unifiedCandidates.find((item) => item.selectable && flaUnifiedCandidateSelectionKey(item) === key);
+            if (candidate) void runImportAction([describeFlaUnifiedCandidate(candidate)]);
+          }}
+          retryableKeys={new Set(unifiedCandidates.filter((item) => item.selectable).map(flaUnifiedCandidateSelectionKey))}
           onImportFocused={() => {
             if (focusedSingleItem) void runImportAction([focusedSingleItem]);
           }}
           onStopAfterCurrent={requestStopAfterCurrent}
         />
         </div>
-        {reviewRoute === 'sound' && ir.sounds?.length ? (
+        {ir.sounds?.length ? (
           <div aria-labelledby="fla-review-sound-tab-control" className="fla-c03-review-route-panel"
-            id="fla-review-sound-panel" role="tabpanel">
-            <FlaSoundReview key={sessionId} sessionId={sessionId} sounds={ir.sounds}
+            id="fla-review-sound-panel" role="tabpanel" hidden={reviewRoute !== 'sound'}>
+            <FlaSoundReview key={sessionId} sessionId={sessionId} enabled={reviewRoute === 'sound'} sounds={ir.sounds}
               timelines={ir.timelines}
               symbolTimelines={ir.symbolTimelines}
               snapshot={snapshot} importing={phase === 'committing'}
@@ -965,12 +981,13 @@ export function FlaCompatibilityReviewSession({
               onSceneTimelineImported={(result) => { onSceneSoundTimelineImported?.(result); }} />
           </div>
         ) : null}
-        {reviewRoute === 'video' && ir.videos?.length ? (
+        {ir.videos?.length ? (
           <div aria-labelledby="fla-review-video-tab-control" className="fla-c03-review-route-panel"
-            id="fla-review-video-panel" role="tabpanel">
+            id="fla-review-video-panel" role="tabpanel" hidden={reviewRoute !== 'video'}>
             <FlaVideoReview
               key={sessionId}
               sessionId={sessionId}
+              enabled={reviewRoute === 'video'}
               videos={ir.videos}
               snapshot={snapshot}
               importing={phase === 'committing'}

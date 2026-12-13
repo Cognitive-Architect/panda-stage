@@ -228,6 +228,8 @@ const pandaStageApi = {
     cancelSoundPreview: invokeContract(flaInvoke.cancelSoundPreview),
     importSound: invokeContract(flaInvoke.importSound),
     importSceneSoundTimeline: invokeContract(flaInvoke.importSceneSoundTimeline),
+    previewVideo: invokeContract(flaInvoke.previewVideo),
+    cancelVideoPreview: invokeContract(flaInvoke.cancelVideoPreview),
     importVideo: invokeContract(flaInvoke.importVideo),
     previewRaster: (sessionId: string, mediaId: string) =>
       invokeContract(flaInvoke.previewRaster)({ sessionId, mediaId }),

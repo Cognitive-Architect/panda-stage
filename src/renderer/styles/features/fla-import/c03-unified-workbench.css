@@ -1520,3 +1520,54 @@
   display: flex;
   gap: var(--ui-space-2);
 }
+
+.fla-media-browser {
+  grid-template-columns: minmax(190px, 36%) minmax(0, 1fr);
+}
+
+.fla-media-candidates {
+  grid-template-rows: auto minmax(0, 1fr);
+}
+
+.fla-media-candidates .fla-c03-candidate {
+  min-height: 44px;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.fla-media-candidates .fla-c03-candidate-focus {
+  min-height: 42px;
+  padding-inline: 10px;
+}
+
+.fla-media-context {
+  max-width: none;
+  min-width: 0;
+  overflow: auto;
+}
+
+.fla-media-context h2 {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.fla-media-context video,
+.fla-media-context img {
+  display: block;
+  max-width: 100%;
+  max-height: min(48dvh, 440px);
+  object-fit: contain;
+}
+
+.fla-frame-sequence-range-inputs .fla-sequence-range-visual {
+  display: flex;
+  width: min(100%, 180px);
+  min-width: 0;
+  align-items: center;
+  gap: 6px;
+}
+
+.fla-sequence-range-visual input[type='range'] {
+  width: min(50%, 90px);
+  min-width: 0;
+  margin: 0;
+}

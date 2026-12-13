@@ -120,7 +120,7 @@ describe('Issue #775 C03 unified FLA workbench UX contract', () => {
     expect(unified).toContain("return '暂无法预览';");
     expect(unified).toContain("return '加载失败';");
     expect(unified).toContain("return '空白画面';");
-    expect(snapshotReview).toContain("status: 'error', reason: message");
+    expect(snapshotReview).toContain("status, reason: message");
     expect(unified).not.toContain('fla-c03-preview-reason');
     expect(session).toContain('const showSnapshotPreview = Boolean(focusedSnapshotCandidate &&');
     expect(unified).toContain("testId('catalog-progress', 'fla-c03-catalog-progress')");

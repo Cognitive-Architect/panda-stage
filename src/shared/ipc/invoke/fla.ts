@@ -15,7 +15,7 @@ import {
   FlaSoundTimelineImportRequestSchema,
   FlaSoundTimelineImportResponseSchema,
 } from '../../fla-sound-api';
-import { FlaVideoImportRequestSchema, FlaVideoImportResponseSchema } from '../../fla-video-api';
+import { FlaVideoImportRequestSchema, FlaVideoImportResponseSchema, FlaVideoPreviewRequestSchema, FlaVideoPreviewResponseSchema, FlaVideoPreviewCancelSchema } from '../../fla-video-api';
 import { FlaAssetCommitRequestSchema, FlaAssetCommitResponseSchema } from '../../fla-asset-commit-api';
 import {
   FlaRenderableTargetCatalogRequestSchema,
@@ -91,6 +91,16 @@ export const flaInvoke = {
     channel: IPC_CHANNELS.FLA_SOUND_IMPORT_TIMELINE,
     request: FlaSoundTimelineImportRequestSchema,
     response: FlaSoundTimelineImportResponseSchema,
+  },
+  previewVideo: {
+    channel: IPC_CHANNELS.FLA_VIDEO_PREVIEW,
+    request: FlaVideoPreviewRequestSchema,
+    response: FlaVideoPreviewResponseSchema,
+  },
+  cancelVideoPreview: {
+    channel: IPC_CHANNELS.FLA_VIDEO_PREVIEW_CANCEL,
+    request: FlaVideoPreviewCancelSchema,
+    response: FlaCancelResponseSchema,
   },
   importVideo: {
     channel: IPC_CHANNELS.FLA_VIDEO_IMPORT,

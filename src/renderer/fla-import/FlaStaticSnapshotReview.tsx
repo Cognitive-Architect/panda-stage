@@ -96,6 +96,7 @@ export interface SnapshotImportItem {
 export interface SnapshotImportReceipt {
   selectedCount: number;
   items: SnapshotImportItem[];
+  requiresRecovery?: boolean;
   partial: boolean;
   warnings: string[];
   finalProject: EditorProjectSnapshot['project'];
@@ -824,7 +825,8 @@ export function FlaStaticSnapshotReview({
         revision: receipt.finalRevision,
       },
       warnings: receipt.warnings,
-      stopFollowingRoutes: receipt.partial || missingItems.length > 0,
+      stopFollowingRoutes: receipt.requiresRecovery || receipt.recovery !== undefined,
+      requiresRecovery: receipt.requiresRecovery,
       cancelled: receipt.cancelled,
     };
   }, [candidates, entries, onImported, onTerminalStateChange, previews, sessionId, source]);
@@ -1501,6 +1503,7 @@ export async function runFlaStaticSnapshotBatchImport(options: {
     finalProject: currentProject,
     finalRevision: currentRevision,
     cancelled,
+    ...(stopAfterFailure && (!recovery || (recovery.residualPaths?.length ?? 0) > 0) ? { requiresRecovery: true } : {}),
     ...(recovery ? { recovery } : {}),
   };
 }

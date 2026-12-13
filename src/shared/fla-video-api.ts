@@ -6,6 +6,29 @@ import {
   VideoAssetSchema,
 } from '../domain';
 
+export const FLA_VIDEO_PREVIEW_MAX_BYTES = 24 * 1024 * 1024;
+
+export const FlaVideoPreviewRequestSchema = z.strictObject({
+  sessionId: z.uuid(),
+  requestId: z.uuid(),
+  videoName: z.string().trim().min(1).max(500),
+  mode: z.enum(['video', 'frame']),
+});
+export const FlaVideoPreviewCancelSchema = FlaVideoPreviewRequestSchema.pick({ sessionId: true, requestId: true });
+export const FlaVideoPreviewResponseSchema = z.discriminatedUnion('ok', [
+  z.strictObject({
+    ok: z.literal(true),
+    bytes: z.instanceof(Uint8Array).refine((value) => value.byteLength > 0 && value.byteLength <= FLA_VIDEO_PREVIEW_MAX_BYTES),
+    mimeType: z.enum(['video/mp4', 'video/quicktime', 'image/png']),
+  }),
+  z.strictObject({
+    ok: z.literal(false),
+    message: z.string().trim().min(1).max(1_000),
+  }),
+]);
+export type FlaVideoPreviewRequest = z.infer<typeof FlaVideoPreviewRequestSchema>;
+export type FlaVideoPreviewResponse = z.infer<typeof FlaVideoPreviewResponseSchema>;
+
 export const FlaVideoImportErrorCodeSchema = z.enum([
   'INVALID_REQUEST',
   'SESSION_NOT_FOUND',

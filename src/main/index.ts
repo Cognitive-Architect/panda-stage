@@ -779,6 +779,7 @@ async function initialize(): Promise<void> {
     flaPartPreviewService?.invalidateSession(sessionId);
     flaSoundService.cancelPreview(sessionId);
     flaEmbeddedVideoService?.cancelImportsForSession(sessionId);
+    flaEmbeddedVideoService?.cancelVideoPreview(sessionId);
   });
   flaSnapshotCommitService = new FlaStaticSnapshotCommitService({
     projectService,

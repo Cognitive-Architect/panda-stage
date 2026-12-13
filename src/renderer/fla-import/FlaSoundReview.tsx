@@ -5,9 +5,11 @@ import type { FlaSoundTimelineDiagnostic, FlaSoundTimelineImportResponse } from 
 import type { EditorProjectSnapshot } from '../stores/EditorProjectStore';
 import { shotStore } from '../stores/shotStore';
 import { Button } from '../ui/Button';
+import { FlaMediaBrowser } from './FlaMediaBrowser';
 
 export function FlaSoundReview({
   sessionId,
+  enabled = true,
   sounds,
   timelines = [],
   symbolTimelines = [],
@@ -19,6 +21,7 @@ export function FlaSoundReview({
   onSceneTimelineImported,
 }: {
   sessionId: string;
+  enabled?: boolean;
   sounds: readonly FlaSoundMetadata[];
   timelines?: FlaInspectionIR['timelines'];
   symbolTimelines?: FlaInspectionIR['symbolTimelines'];
@@ -30,6 +33,7 @@ export function FlaSoundReview({
   onSceneTimelineImported?: (response: FlaSoundTimelineImportResponse) => void;
 }): React.JSX.Element {
   const [selectedId, setSelectedId] = useState(sounds[0]?.id ?? '');
+  const [durations, setDurations] = useState<Record<string, number>>({});
   const [url, setUrl] = useState<string>();
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
@@ -75,9 +79,15 @@ export function FlaSoundReview({
   }, [sessionId]);
 
   useEffect(() => releasePreview, [releasePreview]);
+  useEffect(() => {
+    if (enabled) return;
+    releasePreview();
+    setUrl(undefined);
+    setLoading(false);
+  }, [enabled, releasePreview]);
 
   async function preview(): Promise<void> {
-    if (!selected) return;
+    if (!selected || !enabled) return;
     releasePreview();
     setError('');
     setUrl(undefined);
@@ -88,6 +98,7 @@ export function FlaSoundReview({
       const response = await window.pandaStage.fla.previewSound({ sessionId, requestId, soundId: selected.id });
       if (active.current?.requestId !== requestId) return;
       if (!response.ok) throw new Error(response.error.message);
+      setDurations((current) => ({ ...current, [selected.id]: response.durationMs }));
       const objectUrl = createPreviewUrl(response.bytes, response.mimeType);
       active.current.url = objectUrl;
       setUrl(objectUrl);
@@ -158,16 +169,22 @@ export function FlaSoundReview({
   }
 
   return (
-    <div className="fla-sound-review">
-      <label>声音<select value={selectedId} disabled={importing} onChange={(event) => {
+    <FlaMediaBrowser
+      kind="sound"
+      items={sounds.map((sound) => ({ id: sound.id, name: sound.name,
+        detail: durations[sound.id] === undefined ? undefined : `${(durations[sound.id]! / 1000).toFixed(1)} 秒` }))}
+      focusedId={selectedId}
+      disabled={importing}
+      onFocus={(id) => {
+        if (id === selectedId) return;
         releasePreview();
         setLoading(false);
         setUrl(undefined);
         setError('');
-        setSelectedId(event.target.value);
-      }}>
-        {sounds.map((sound) => <option key={sound.id} value={sound.id}>{sound.name}</option>)}
-      </select></label>
+        setSelectedId(id);
+      }}
+    >
+      <h2>{selected?.name ?? '声音'}</h2>
       <div>
         {url ? <audio ref={(node) => { if (node && active.current) active.current.audio = node; }} autoPlay controls src={url} onError={() => setError('无法播放所选声音。')} /> : (
           <Button type="button" variant="secondary" disabled={!selected || importing} onClick={() => {
@@ -216,6 +233,6 @@ export function FlaSoundReview({
         </div>
       ) : null}
       {error ? <p role="alert">{error}</p> : null}
-    </div>
+    </FlaMediaBrowser>
   );
 }

@@ -937,6 +937,7 @@ export function FlaFrameSequenceReview({
               revision: response.savedRevision,
             },
             warnings: ['序列已保存到项目，但素材库界面状态未能同步；已停止后续路由。'],
+            requiresRecovery: true,
             stopFollowingRoutes: true,
           };
         }
@@ -964,6 +965,7 @@ export function FlaFrameSequenceReview({
         items: selectedItems.map((item) => ({ ...item, status: 'failed' as const, message })),
         snapshot: currentSnapshot,
         warnings: ['序列提交结果无法确认；为避免重复写入，已停止后续路由。请检查素材库。'],
+        requiresRecovery: true,
         stopFollowingRoutes: true,
       };
     } finally {
@@ -1343,6 +1345,18 @@ export function FlaFrameSequenceReview({
                   data-testid="fla-frame-sequence-end"
                 />
               </label>
+              {presentation === 'unified-preview' && targetFrameCount > 1 ? (
+                <div className="fla-sequence-range-visual" role="group" aria-label="可视化帧范围">
+                  <input type="range" aria-label="拖动起始帧" min={1} max={targetFrameCount}
+                    value={Math.min(targetFrameCount, Math.max(1, startFrameIndex + 1))} disabled={intentLocked}
+                    onChange={(event) => updateStartFrameOneBased(event.currentTarget.valueAsNumber)} />
+                  <input type="range" aria-label="拖动结束帧" min={startFrameIndex + 1}
+                    max={Math.min(targetFrameCount, startFrameIndex + MAX_SEQUENCE_FRAMES)}
+                    value={Math.min(targetFrameCount, Math.max(startFrameIndex + 1, endFrameIndex + 1))}
+                    disabled={intentLocked || startFrameIndex + 1 >= targetFrameCount}
+                    onChange={(event) => setEndFrameIndex(event.currentTarget.valueAsNumber - 1)} />
+                </div>
+              ) : null}
               <output className="fla-frame-sequence-range-result" aria-live="polite">
                 = {validation.valid ? `${validation.frameCount} 帧` : '—'}
               </output>

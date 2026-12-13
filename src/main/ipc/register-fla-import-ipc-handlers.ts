@@ -26,7 +26,8 @@ export interface FlaImportIpcDependencies {
   flaImportService: FlaImportService;
   flaAssetCommitService: FlaAssetCommitService;
   flaSoundService?: FlaSoundService;
-  flaEmbeddedVideoService?: Pick<FlaEmbeddedVideoService, 'importFromFlaSessionRequest'>;
+  flaEmbeddedVideoService?: Pick<FlaEmbeddedVideoService, 'importFromFlaSessionRequest'> &
+    Partial<Pick<FlaEmbeddedVideoService, 'previewFromFlaSession' | 'cancelVideoPreview'>>;
   selectFlaSource: (window: BrowserWindow) => Promise<string | null>;
   onInspectionStarting?: () => void;
 }
@@ -209,6 +210,19 @@ export function registerFlaImportIpcHandlers(
   }
   const embeddedVideo = dependencies.flaEmbeddedVideoService;
   if (embeddedVideo) {
+    ipc.handle(flaInvoke.previewVideo, async (event, rawRequest) => {
+      requireTrustedSender(event, dependencies.getMainWindow());
+      const request = flaInvoke.previewVideo.request.parse(rawRequest);
+      const response = await embeddedVideo.previewFromFlaSession?.(request);
+      return flaInvoke.previewVideo.response.parse(response ?? { ok: false, message: '视频预览不可用。' });
+    });
+    ipc.handle(flaInvoke.cancelVideoPreview, (event, rawRequest) => {
+      requireTrustedSender(event, dependencies.getMainWindow());
+      const request = flaInvoke.cancelVideoPreview.request.parse(rawRequest);
+      return flaInvoke.cancelVideoPreview.response.parse({
+        accepted: embeddedVideo.cancelVideoPreview?.(request.sessionId, request.requestId) ?? false,
+      });
+    });
     ipc.handle(flaInvoke.importVideo, async (event, rawRequest: unknown) => {
       requireTrustedSender(event, dependencies.getMainWindow());
       return flaInvoke.importVideo.response.parse(
