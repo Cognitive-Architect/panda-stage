@@ -68,10 +68,10 @@ export function applyDesktopStagingEdit(project: Project, command: StagingComman
         if (character.mode === 'adaptive-parts') return layers.createFromAdaptiveCharacter(project, shotId, character.id, position, source.expressionId);
         const expression = character.expressions.find(item => item.id === (source.expressionId ?? character.defaultExpressionId));
         if (!expression) throw new Error('Expression not available on the selected Character.');
-        assertAssetAvailable(expression.assetId);
+        if (expression.assetId) assertAssetAvailable(expression.assetId);
         return layers.createFromAsset(project, shotId, {
           version: 2, type: 'character-expression', characterId: character.id, expressionId: expression.id,
-          assetId: expression.assetId, position,
+          ...(expression.assetId ? { assetId: expression.assetId } : {}), position,
         });
       }
     }
