@@ -28,6 +28,7 @@ import {
 } from '../../src/domain';
 import {
   ExportPreparationService,
+  readFrozenMediaBytes,
   MainProjectAssetReader,
   type ExportPreparationMediaReader,
   type TrackedProjectSnapshot,
@@ -574,7 +575,7 @@ describe('DL-01 export preparation domain rules', () => {
       kind: 'image',
       mimeType: 'image/svg+xml',
     });
-    expect([...acquiredFrame!.bytes]).toEqual([...media.get(frameAsset.id)!]);
+    expect([...await readFrozenMediaBytes(acquiredFrame!)]).toEqual([...media.get(frameAsset.id)!]);
     fixture.service.releaseCandidateExport(prepared.candidate.snapshotId);
   });
 
@@ -1789,7 +1790,7 @@ describe('ExportPreparationService', () => {
     expect(acquired.media).toHaveLength(candidate.mediaManifest.length);
     expect(
       Buffer.from(
-        acquired.media.find((entry) => entry.assetId === manifest.assetId)!.bytes,
+        await readFrozenMediaBytes(acquired.media.find((entry) => entry.assetId === manifest.assetId)!),
       ).equals(fixture.media.get(manifest.assetId)!),
     ).toBe(true);
     fixture.service.releaseCandidateExport(candidate.snapshotId);
@@ -2087,7 +2088,7 @@ describe('ExportPreparationService', () => {
 
     expect(fixture.fileStore.getOwnedPath(prepared.candidate.snapshotId)).not.toBeNull();
     expect(
-      input.media.every((item) => item.bytes.byteLength > 0),
+      (await Promise.all(input.media.map(readFrozenMediaBytes))).every(bytes => bytes.byteLength > 0),
     ).toBe(true);
     await expect(
       fixture.service.assertOutputTargetUnchanged(prepared.candidate.snapshotId),

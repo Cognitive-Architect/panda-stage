@@ -178,7 +178,7 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, initial, p
     return () => { current = false; };
   }, [codecKey, outputFormat]);
   const codecProblem = codecKey && codecStatus?.key === codecKey ? codecStatus.problem : null;
-  const codecPending = Boolean(codecKey && window.pandaStage?.exportPreparation?.probe && codecStatus?.key !== codecKey);
+  const codecPending = Boolean(codecKey && typeof window.pandaStage?.exportPreparation?.probe === 'function' && codecStatus?.key !== codecKey);
 
   function begin(): void {
     if (!validation.values || codecProblem || codecPending) return;
