@@ -18,6 +18,7 @@ import {
   runFlaStaticSnapshotPreviewTransaction,
 } from './fla-static-snapshot-preview-transaction';
 import {
+  FLA_SNAPSHOT_THUMBNAIL_CACHE_CAPACITY,
   flaStaticSnapshotCandidateKey,
   flaStaticSnapshotCandidateKindLabel,
   flaStaticSnapshotCandidateLabel,
@@ -348,7 +349,9 @@ export function FlaStaticSnapshotReview({
     }
     onDemandUrlsRef.current.set(id, thumbnail);
     previewUrlsRef.current.add(thumbnail);
-    const evicted = onDemandUrlsRef.current.size > 96 ? onDemandUrlsRef.current.entries().next().value : undefined;
+    const evicted = onDemandUrlsRef.current.size > FLA_SNAPSHOT_THUMBNAIL_CACHE_CAPACITY
+      ? onDemandUrlsRef.current.entries().next().value
+      : undefined;
     if (evicted) {
       const [evictedId, url] = evicted;
       onDemandUrlsRef.current.delete(evictedId);
