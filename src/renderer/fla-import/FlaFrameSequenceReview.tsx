@@ -33,7 +33,7 @@ import type {
   FlaFrameSequenceSuccess,
 } from '../../shared/fla-frame-sequence-api';
 import type { EditorProjectSnapshot } from '../stores/EditorProjectStore';
-import { flaStaticSnapshotClient } from './fla-static-snapshot-render';
+import { listFlaRenderableTargets, flaStaticSnapshotClient } from './fla-static-snapshot-render';
 import { flaFrameSequenceClient } from './fla-frame-sequence-render';
 import { flaStaticSnapshotPreviewQueue } from './fla-static-snapshot-preview-transaction';
 import { boundedUnsupportedReason, FlaStageF2UnavailableDetails } from './FlaStageF';
@@ -547,7 +547,10 @@ export function FlaFrameSequenceReview({
     catalogInitializedRef.current = false;
     void (async () => {
       try {
-        const response = await flaStaticSnapshotClient.catalog(sessionId);
+        const response = presentation === 'unified-preview'
+          ? await listFlaRenderableTargets(sessionId, false, () => !disposed)
+          : await flaStaticSnapshotClient.catalog(sessionId);
+        if (!response) return;
         if (disposed) return;
         if (!response.ok) {
           setErrorMessage(response.error.message);
@@ -556,13 +559,13 @@ export function FlaFrameSequenceReview({
         }
         // The cover frame's failure only describes that frame. A long source
         // can still contain valid short ranges, verified by the usual render.
-        const rangeEntries = response.entries.map(entry => entry.target.frameCount > FLA_GRAPHIC_MAX_FRAMES
+        const rangeEntries = response.entries.map(entry => !entry.unchecked && entry.target.frameCount > FLA_GRAPHIC_MAX_FRAMES
           ? { ...entry, previewSupported: true, isBlank: false, unsupportedReason: undefined }
           : entry);
         setEntries(rangeEntries);
         if (!catalogInitializedRef.current) {
           catalogInitializedRef.current = true;
-          const firstSupported = rangeEntries.find((entry) => entry.previewSupported);
+          const firstSupported = rangeEntries.find((entry) => entry.previewSupported || entry.unchecked);
           if (firstSupported) {
             const defaultRange = getDefaultSequenceRange(firstSupported.target.frameCount);
             setSelectedTargetId(firstSupported.target.renderTargetId);
@@ -934,6 +937,7 @@ export function FlaFrameSequenceReview({
               revision: response.savedRevision,
             },
             warnings: ['序列已保存到项目，但素材库界面状态未能同步；已停止后续路由。'],
+            requiresRecovery: true,
             stopFollowingRoutes: true,
           };
         }
@@ -952,6 +956,7 @@ export function FlaFrameSequenceReview({
         items: selectedItems.map((item) => ({ ...item, status: 'failed' as const, message: response.error.message })),
         snapshot: currentSnapshot,
         stopFollowingRoutes: true,
+        requiresRecovery: response.error.code === 'ROLLBACK_FAILED' || Boolean(response.error.residualPaths?.length),
       };
     } catch (error) {
       const message = error instanceof Error ? error.message : '序列导入失败，结果无法确认。';
@@ -961,6 +966,7 @@ export function FlaFrameSequenceReview({
         items: selectedItems.map((item) => ({ ...item, status: 'failed' as const, message })),
         snapshot: currentSnapshot,
         warnings: ['序列提交结果无法确认；为避免重复写入，已停止后续路由。请检查素材库。'],
+        requiresRecovery: true,
         stopFollowingRoutes: true,
       };
     } finally {
@@ -1007,7 +1013,7 @@ export function FlaFrameSequenceReview({
   }
 
   const target = selectedEntry.target;
-  const supported = selectedEntry.previewSupported;
+  const supported = selectedEntry.previewSupported || selectedEntry.unchecked === true;
   const intentLocked = phase === 'rendering' || phase === 'committing' || importLocked;
   const singleImportDisabled = !canImportSingle || importLocked ||
     (effectiveImportAsAnimation && animationName.trim().length === 0);
@@ -1340,6 +1346,18 @@ export function FlaFrameSequenceReview({
                   data-testid="fla-frame-sequence-end"
                 />
               </label>
+              {presentation === 'unified-preview' && targetFrameCount > 1 ? (
+                <div className="fla-sequence-range-visual" role="group" aria-label="可视化帧范围">
+                  <input type="range" aria-label="拖动起始帧" min={1} max={targetFrameCount}
+                    value={Math.min(targetFrameCount, Math.max(1, startFrameIndex + 1))} disabled={intentLocked}
+                    onChange={(event) => updateStartFrameOneBased(event.currentTarget.valueAsNumber)} />
+                  <input type="range" aria-label="拖动结束帧" min={startFrameIndex + 1}
+                    max={Math.min(targetFrameCount, startFrameIndex + MAX_SEQUENCE_FRAMES)}
+                    value={Math.min(targetFrameCount, Math.max(startFrameIndex + 1, endFrameIndex + 1))}
+                    disabled={intentLocked || startFrameIndex + 1 >= targetFrameCount}
+                    onChange={(event) => setEndFrameIndex(event.currentTarget.valueAsNumber - 1)} />
+                </div>
+              ) : null}
               <output className="fla-frame-sequence-range-result" aria-live="polite">
                 = {validation.valid ? `${validation.frameCount} 帧` : '—'}
               </output>
@@ -1574,10 +1592,10 @@ export function FlaFrameSequenceReview({
           data-focused-target-id={focusedEntry?.target.renderTargetId}
           data-testid="fla-frame-sequence-details-region"
         >
-          {focusedEntry && !focusedEntry.previewSupported ? (
+          {focusedEntry && !focusedEntry.previewSupported && !focusedEntry.unchecked ? (
             <FlaStageF2UnavailableDetails entry={focusedEntry} />
           ) : null}
-          {focusedEntry?.previewSupported !== false ? (
+          {(focusedEntry?.previewSupported !== false || focusedEntry.unchecked) ? (
             <>
           <p className="fla-render-panel-kicker">序列详情</p>
           <h3 title={target.userLabel}>{target.userLabel}</h3>

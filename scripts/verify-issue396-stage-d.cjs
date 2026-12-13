@@ -972,15 +972,6 @@ async function runStageDPath(mainWindow, acceptanceRoot, projectName, {
         element.click();
       };
 
-      const ensureMultiSelectMode = async () => {
-        const workbench = await waitFor('[data-testid="fla-c03-workbench"]');
-        if (workbench.getAttribute('data-multi-select') === 'true') return;
-        click('[data-testid="fla-c03-multi-select-toggle"]');
-        await waitFor('[data-testid="fla-c03-workbench"]', (element) =>
-          element.getAttribute('data-multi-select') === 'true',
-        );
-      };
-
       const waitForCapture = async (marker) => {
         document.documentElement.dataset.issue398CaptureMarker = marker;
         while (document.documentElement.dataset.issue398CaptureDone !== marker) {
@@ -1405,7 +1396,6 @@ async function runStageDPath(mainWindow, acceptanceRoot, projectName, {
         const sequenceEnd = sequenceRange.querySelector('[data-testid="fla-frame-sequence-end"]')?.textContent?.trim() ?? '';
         const sequenceCount = sequenceRange.querySelector('[data-testid="fla-frame-sequence-count"]')?.textContent?.trim() ?? '';
         const generatedItems = [...document.querySelectorAll('[data-testid^="fla-frame-sequence-filmstrip-item-"]')];
-        await ensureMultiSelectMode();
         candidateGridCountInMultiSelectMode = document.querySelectorAll(
           '[data-testid="fla-c03-candidate-grid"] li[data-candidate-kind]',
         ).length;
@@ -1802,7 +1792,6 @@ async function runStageDPath(mainWindow, acceptanceRoot, projectName, {
       };
 
       const selectTwoCandidates = async () => {
-        await ensureMultiSelectMode();
         const duplicateSourceRows = [...document.querySelectorAll(
           '[data-testid="fla-snapshot-targets"] li[data-duplicate="true"] .fla-snapshot-candidate-row',
         )];
@@ -2060,12 +2049,11 @@ async function runStageDPath(mainWindow, acceptanceRoot, projectName, {
         const firstTarget = targetRows[0] ?? null;
         const lastTarget = targetRows[targetRows.length - 1] ?? null;
         const listStyle = targetList ? getComputedStyle(targetList) : null;
-        const workbench = document.querySelector('[data-testid="fla-c03-workbench"]');
-        const multiSelectMode = workbench?.getAttribute('data-multi-select') === 'true';
+        const hasImportSelection = document.querySelector('[data-testid="fla-unified-import-selected-count"]') !== null;
         const focusedCandidateKind = document.querySelector('[data-testid="fla-c03-preview"]')
           ?.getAttribute('data-candidate-kind') ?? '';
         const footer = document.querySelector('[data-testid="fla-c03-import-footer"]');
-        const primaryActionSelectors = multiSelectMode
+        const primaryActionSelectors = hasImportSelection
           ? ['[data-testid="fla-unified-import"]']
           : focusedCandidateKind === 'sequence'
             ? [
@@ -2073,7 +2061,7 @@ async function runStageDPath(mainWindow, acceptanceRoot, projectName, {
                 '[data-testid="fla-frame-sequence-import-single"]',
               ]
             : ['[data-testid="fla-single-import"]'];
-        const primaryActionRoot = focusedCandidateKind === 'sequence' && !multiSelectMode
+        const primaryActionRoot = focusedCandidateKind === 'sequence' && !hasImportSelection
           ? document
           : footer;
         const visiblePrimaryActions = primaryActionRoot ? [...primaryActionRoot.querySelectorAll(
@@ -2081,7 +2069,7 @@ async function runStageDPath(mainWindow, acceptanceRoot, projectName, {
         )].filter((button) => button instanceof HTMLButtonElement && button.getClientRects().length > 0 &&
           isViewportVisible(rectData(button))) : [];
         const primaryAction = visiblePrimaryActions[0] ?? null;
-        const expectedPrimaryActionTestIds = multiSelectMode
+        const expectedPrimaryActionTestIds = hasImportSelection
           ? ['fla-unified-import']
           : focusedCandidateKind === 'sequence'
             ? ['fla-frame-sequence-render', 'fla-frame-sequence-import-single']
@@ -2105,7 +2093,7 @@ async function runStageDPath(mainWindow, acceptanceRoot, projectName, {
           },
           documentScrollHeight: document.documentElement.scrollHeight,
           documentClientHeight: document.documentElement.clientHeight,
-          multiSelectMode,
+          hasImportSelection,
           focusedCandidateKind,
           primaryActionCount: visiblePrimaryActions.length,
           primaryActionTestId: primaryAction?.getAttribute('data-testid') ?? '',
@@ -2223,7 +2211,7 @@ async function runStageDPath(mainWindow, acceptanceRoot, projectName, {
         sourceFilenameSingle: sourceBasename.length > 0 && countOccurrences(reviewBodyText, sourceBasename) === 1,
         targetCountSingle: document.querySelectorAll('[data-testid="fla-snapshot-target-count"]').length === 1 &&
           document.querySelectorAll('[data-testid="fla-snapshot-visible-target-count"]').length === 0,
-        candidateSummaryVisible: document.querySelector('[data-testid="fla-c03-workbench"]')?.getAttribute('data-multi-select') === 'false' &&
+        candidateSummaryVisible: document.querySelector('[data-testid="fla-unified-import-selected-count"]') === null &&
           [...document.querySelectorAll('[data-testid="fla-single-mode-summary"]')].some((element) =>
             element.getClientRects().length > 0 && Boolean(element.textContent?.trim())) &&
           document.querySelector('[data-testid="fla-c03-focused-label"]')?.getClientRects().length > 0,

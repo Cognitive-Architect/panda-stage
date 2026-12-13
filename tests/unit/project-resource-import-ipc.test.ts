@@ -54,6 +54,9 @@ describe('registerProjectResourceImportIpcHandlers security', () => {
       await expect(chooseHandler(untrustedEvent, {})).rejects.toThrow(/untrusted sender/i);
       expect(() => previewHandler(untrustedEvent, {})).toThrow(/untrusted sender/i);
       await expect(applyHandler(untrustedEvent, {})).rejects.toThrow(/untrusted sender/i);
+      const visual = handlers.get(IPC_CHANNELS.PROJECT_RESOURCE_IMPORT_VISUAL)!;
+      await expect(visual(untrustedEvent, {})).rejects.toThrow(/untrusted sender/i);
+      await expect(visual(trustedEvent, { path: '/not-an-authorized-resource' })).rejects.toThrow();
       const appearanceRead = handlers.get(IPC_CHANNELS.EXTERNAL_APPEARANCE_READ)!;
       const appearancePlan = handlers.get(IPC_CHANNELS.EXTERNAL_APPEARANCE_PLAN)!;
       const appearanceApply = handlers.get(IPC_CHANNELS.EXTERNAL_APPEARANCE_APPLY)!;

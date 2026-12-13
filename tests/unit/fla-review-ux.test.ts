@@ -14,10 +14,6 @@ const unified = readFileSync(
   'src/renderer/fla-import/FlaUnifiedWorkbench.tsx',
   'utf8',
 );
-const graphicWorkbench = readFileSync(
-  'src/renderer/fla-import/FlaGraphicInstanceWorkbench.tsx',
-  'utf8',
-);
 const selection = readFileSync(
   'src/renderer/fla-import/fla-unified-workbench-selection.ts',
   'utf8',
@@ -34,14 +30,6 @@ const styles = readOrderedStylesheetSource();
 const issue255Styles = styles.slice(styles.indexOf('/* Issue #255:'));
 
 describe('Issue #775 C03 unified FLA workbench UX contract', () => {
-  it('keeps thumbnail focus and checkbox selection as separate actions', () => {
-    expect(unified).toContain('onClick={() => onFocusCandidate(candidate)}');
-    expect(unified).toContain('onChange={(event) => onToggleCandidate(candidate, event.currentTarget.checked)}');
-    expect(unified).toContain('aria-pressed={candidate.identityKey === focusedCandidateIdentityKey}');
-    expect(unified).toContain('disabled={!candidate.selectable || locked}');
-    expect(unified).not.toContain('onClickCapture');
-  });
-
   it('owns one foreground layer and suppresses background interaction', () => {
     expect(session).toContain('data-review-layout="portal"');
     expect(session).toContain('createPortal(surface, document.body)');
@@ -73,18 +61,6 @@ describe('Issue #775 C03 unified FLA workbench UX contract', () => {
     expect(styles).toMatch(/\.fla-c03-import-overlay\s*\{[^}]*position:\s*absolute;[^}]*pointer-events:\s*auto;/u);
   });
 
-  it('routes Graphic occurrences through the same single-select workbench without bulk controls', () => {
-    expect(graphicWorkbench).toContain('<FlaUnifiedWorkbench');
-    expect(graphicWorkbench).toContain('showMultiSelectControls={false}');
-    expect(graphicWorkbench).toContain('candidateSearchLabel="搜索元件"');
-    expect(graphicWorkbench).toContain('candidateListLabel="元件列表"');
-    expect(graphicWorkbench).toContain('previewSectionLabel="元件预览"');
-    expect(graphicWorkbench).toContain('graphicKindLabel="元件"');
-    expect(graphicWorkbench).toContain('singleImportLabel="导入此元件"');
-    expect(unified).toContain("focusedCandidate.kind === 'graphic'");
-    expect(unified).toContain('data-occurrence-id={focusedCandidate.kind');
-  });
-
   it('searches the display list while preserving checks and restores selected-view browsing', () => {
     expect(selection).toContain('matchesFlaUnifiedCandidateSearch');
     expect(selection).toContain('selectedOnly || matchesFlaUnifiedCandidateSearch(candidate, searchText)');
@@ -96,17 +72,6 @@ describe('Issue #775 C03 unified FLA workbench UX contract', () => {
     expect(unified).toContain('aria-label="清空全部已选素材"');
     expect(unified).toContain("selectedOnly ? '返回浏览'");
     expect(unified).toContain('正在查看已选 · 搜索已暂停');
-  });
-
-  it('confirms only when one action adds more than 50 unique eligible candidates', () => {
-    expect(selection).toContain('FLA_UNIFIED_BULK_CONFIRM_THRESHOLD = 50');
-    expect(selection).toContain('new Set<string>()');
-    expect(selection).toContain('!candidate.selectable || candidate.checked');
-    expect(unified).toContain('data-testid="fla-c03-bulk-confirmation"');
-    expect(unified).toContain('data-testid="fla-c03-bulk-confirm"');
-    expect(unified).toContain('即将勾选 {newEligibleCount} 项素材，暂不会导入。');
-    expect(unified).toContain('确认勾选');
-    expect(session).toContain('requiresFlaBulkSelectionConfirmation(items.length)');
   });
 
   it('keeps raw import diagnostics collapsed and gives safe default failure guidance', () => {
@@ -139,7 +104,7 @@ describe('Issue #775 C03 unified FLA workbench UX contract', () => {
     expect(unified).toContain("return '暂无法预览';");
     expect(unified).toContain("return '加载失败';");
     expect(unified).toContain("return '空白画面';");
-    expect(snapshotReview).toContain("status: 'error', reason: message");
+    expect(snapshotReview).toContain("status, reason: message");
     expect(unified).not.toContain('fla-c03-preview-reason');
     expect(session).toContain('const showSnapshotPreview = Boolean(focusedSnapshotCandidate &&');
     expect(unified).toContain("testId('catalog-progress', 'fla-c03-catalog-progress')");
@@ -221,13 +186,13 @@ describe('Issue #775 C03 unified FLA workbench UX contract', () => {
       "if (phase !== 'inspecting' && (!ir || !sessionId)) return undefined;",
     );
     expect(session).toContain('[closeSession, ir, phase, sessionId]');
-    expect(session).toContain("if (event.key !== 'Escape') return;");
+    expect(session).toContain("if (event.key !== 'Escape' || event.defaultPrevented) return;");
     expect(stageA).toContain("if (event.key !== 'Tab') return;");
     expect(stageA).toContain("event.currentTarget.querySelector('button')?.focus();");
   });
 
   it('keeps compact toolbar, keyboard-only checkbox focus, and visible primary controls', () => {
-    expect(styles).toMatch(/\.fla-c03-browser-tools\s*\{[^}]*flex-wrap:\s*nowrap;/u);
+    expect(styles).toMatch(/\.fla-c03-browser-tools\s*\{[^}]*flex-wrap:\s*wrap;/u);
     expect(styles).toMatch(/\.fla-c03-search\s*\{[^}]*flex:\s*1 1 160px;/u);
     expect(styles).toMatch(/@media \(max-width: 560px\)[\s\S]*?\.fla-c03-browser-tools\s*\{[^}]*flex-wrap:\s*wrap;/u);
     expect(styles).toContain('.fla-c03-checkbox-hitbox:has(input:focus-visible)');

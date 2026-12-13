@@ -149,6 +149,7 @@ const pandaStageApi = {
   },
   projectResourceImport: {
     chooseSource: invokeContract(projectResourceImportInvoke.chooseSource),
+    readVisual: invokeContract(projectResourceImportInvoke.readVisual),
     preview: invokeContract(projectResourceImportInvoke.preview),
     apply: invokeContract(projectResourceImportInvoke.apply),
     readAppearance: invokeContract(projectResourceImportInvoke.readAppearance),
@@ -228,6 +229,8 @@ const pandaStageApi = {
     cancelSoundPreview: invokeContract(flaInvoke.cancelSoundPreview),
     importSound: invokeContract(flaInvoke.importSound),
     importSceneSoundTimeline: invokeContract(flaInvoke.importSceneSoundTimeline),
+    previewVideo: invokeContract(flaInvoke.previewVideo),
+    cancelVideoPreview: invokeContract(flaInvoke.cancelVideoPreview),
     importVideo: invokeContract(flaInvoke.importVideo),
     previewRaster: (sessionId: string, mediaId: string) =>
       invokeContract(flaInvoke.previewRaster)({ sessionId, mediaId }),

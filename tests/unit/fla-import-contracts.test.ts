@@ -287,11 +287,13 @@ describe('FLA import contracts and parser boundary', () => {
       // derivation; it consumes FLADocument only as a TypeScript type to walk
       // its own property fields and emits only Panda-owned numbers (no
       // FLADocument value crosses this module's boundary).
+      // The embedded-video IPC also returns owned bytes, not parser objects.
       const previewResource =
         filePath.endsWith(`${path.sep}FlaCompatibilityReviewSession.tsx`) ||
         filePath.endsWith(`${path.sep}FlaGraphicInstanceWorkbench.tsx`) ||
         filePath.endsWith(`${path.sep}FlaStaticSnapshotReview.tsx`) ||
-        filePath.endsWith(`${path.sep}FlaFrameSequenceReview.tsx`);
+        filePath.endsWith(`${path.sep}FlaFrameSequenceReview.tsx`) ||
+        filePath.endsWith(`${path.sep}FlaVideoReview.tsx`);
       const forbidden = previewResource
         ? /\b(?:FLADocument|BitmapItem|HTMLImageElement|JSZip)\b/u
         : /\b(?:FLADocument|BitmapItem|HTMLImageElement|JSZip|Blob)\b/u;

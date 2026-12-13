@@ -71,7 +71,6 @@ import {
   ProjectResourceImportDialog,
   type ProjectResourceImportSessionState,
 } from './ProjectResourceImportDialog';
-import { describeCrossProjectImportResult } from './projectResourceImportFlow';
 import {
   refreshImportedAudioMetadata,
   type AssetMetadataProjectIdentity,
@@ -1575,7 +1574,7 @@ export function AssetLibrary({
             else if (response.status === 'completed') showBriefStatus(outcome.status);
             const metadata = await refreshAudioMetadataBatch(selectImportedAudioAssetIds(response));
             const failure = metadata.failures[0];
-            if (failure) throw new Error(failure.message);
+            if (failure) setStatus(failure.message);
           }}
           onSceneSoundTimelineImported={(response) => {
             if (!response.ok) {
@@ -1584,7 +1583,10 @@ export function AssetLibrary({
             }
             if (!response.projectChanged) return;
             const currentSnapshot = editorProjectStore.getSnapshot();
-            if (!currentSnapshot) return;
+            if (!currentSnapshot || currentSnapshot.project.id !== response.project.id ||
+                currentSnapshot.revision !== response.baseRevision) {
+              throw new Error('已保存场景原声，但当前编辑会话无法同步，请先核对工程。');
+            }
             const importedSet = new Set(response.importedAssetIds);
             const importedAssets = response.project.assets.filter((asset) => importedSet.has(asset.id));
             if (importedAssets.length > 0) {
@@ -1636,12 +1638,8 @@ export function AssetLibrary({
         <ProjectResourceImportDialog
           onClose={() => setCrossProjectImportSession(null)}
           onImported={(result) => {
-            setCrossProjectImportSession(null);
             const firstCreatedShotId = result.createdShotIds[0];
             if (firstCreatedShotId) shotStore.select(firstCreatedShotId);
-            const message = describeCrossProjectImportResult(result);
-            if (result.degradedReuseCount > 0) setStatus(message);
-            else showBriefStatus(message);
           }}
           session={crossProjectImportSession}
           snapshot={snapshot}

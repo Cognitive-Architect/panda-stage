@@ -1,6 +1,7 @@
 import type {
   ProjectResourceImportApplyRequest,
   ProjectResourceImportApplyResponse,
+  ProjectResourceImportContinuation,
   ProjectResourceImportReuseChoice,
   ProjectResourceImportSelection,
 } from '../../../shared/project-resource-import-api';
@@ -29,10 +30,13 @@ export type CrossProjectResourceImportCommitResult =
       createdShotIds: string[];
       /** Requested definition reuses that the formal transaction copied instead. */
       degradedReuseCount: number;
+      continuation?: ProjectResourceImportContinuation;
     }
   | {
       ok: false;
       message: string;
+      outcomeUnknown?: boolean;
+      recovery?: { reason: 'rollback' | 'unknown'; residualPaths?: readonly string[] };
     };
 
 /**
@@ -84,6 +88,7 @@ export async function commitCrossProjectResourceImport(options: {
   resources: readonly ProjectResourceImportSelection[];
   reuseIdenticalAssets: boolean;
   reuseDefinitions?: readonly ProjectResourceImportReuseChoice[];
+  continueSource?: boolean;
   api?: ProjectResourceImportApi;
   store?: EditorProjectStore;
 }): Promise<CrossProjectResourceImportCommitResult> {
@@ -95,12 +100,17 @@ export async function commitCrossProjectResourceImport(options: {
     return { ok: false, message: '请先打开目标项目。' };
   }
 
-  const lease = store.acquireProjectOperationLease({
-    projectRoot: snapshot.projectRoot,
-    projectId: snapshot.project.id,
-    revision: snapshot.revision,
-    openInstanceId,
-  });
+  let lease: ReturnType<EditorProjectStore['acquireProjectOperationLease']>;
+  try {
+    lease = store.acquireProjectOperationLease({
+      projectRoot: snapshot.projectRoot,
+      projectId: snapshot.project.id,
+      revision: snapshot.revision,
+      openInstanceId,
+    });
+  } catch (error) {
+    return { ok: false, message: error instanceof Error ? error.message : '目标工程暂不能导入。' };
+  }
 
   try {
     const response = await api.apply({
@@ -109,6 +119,7 @@ export async function commitCrossProjectResourceImport(options: {
       baseRevision: snapshot.revision,
       openInstanceId,
       sourceToken: options.sourceToken,
+      ...(options.continueSource ? { continueSource: true } : {}),
       resources: [...options.resources],
       reuseIdenticalAssets: options.reuseIdenticalAssets,
       ...(options.reuseDefinitions && options.reuseDefinitions.length > 0
@@ -116,16 +127,26 @@ export async function commitCrossProjectResourceImport(options: {
         : {}),
     });
     if (!response.ok) {
-      return { ok: false, message: response.error.message };
+      const { code, message, residualPaths } = response.error;
+      return {
+        ok: false,
+        message,
+        ...(code === 'PROJECT_RESOURCE_ROLLBACK_FAILED' || residualPaths?.length
+          ? { recovery: { reason: 'rollback', residualPaths } }
+          : {}),
+      };
     }
     if (
       response.projectRoot !== lease.projectRoot ||
       response.projectId !== lease.projectId ||
-      response.baseRevision !== lease.revision
+      response.baseRevision !== lease.revision ||
+      (response.openInstanceId !== undefined && response.openInstanceId !== lease.openInstanceId)
     ) {
       return {
         ok: false,
-        message: '导入结果与当前打开的项目会话不匹配，请重试。',
+        message: '导入结果与当前打开的项目会话不匹配。请先检查目标项目，不要重复提交。',
+        outcomeUnknown: true,
+        recovery: { reason: 'unknown' },
       };
     }
     if (response.savedRevision !== lease.revision) {
@@ -158,11 +179,14 @@ export async function commitCrossProjectResourceImport(options: {
       createdShotCount: response.createdShotIds?.length ?? 0,
       createdShotIds: response.createdShotIds ?? [],
       degradedReuseCount,
+      ...(response.continuation ? { continuation: response.continuation } : {}),
     };
   } catch (error) {
     return {
       ok: false,
-      message: error instanceof Error ? error.message : '跨项目导入失败。',
+      message: error instanceof Error ? `导入结果无法确认：${error.message}` : '导入结果无法确认，请先检查目标项目。',
+      outcomeUnknown: true,
+      recovery: { reason: 'unknown' },
     };
   } finally {
     store.releaseProjectOperationLease(lease);

@@ -35,6 +35,9 @@ import type {
 } from '../../shared/fla-static-text';
 import {
   buildRenderableTargetCatalog,
+  buildRenderableTargetDirectory,
+  queryRenderableTargetDirectory,
+  type FlaRenderableTargetDirectory,
   buildSvgForRenderTarget,
   prepareFlaStaticSnapshotDisplaySource,
   type BuildCatalogResult,
@@ -51,7 +54,7 @@ import {
   FlaStaticSnapshotCancelRequestSchema,
   FlaStaticSnapshotCancelResponseSchema,
   FlaStaticSnapshotPreviewRequestSchema,
-  type FlaSourceFrameSuggestionQuery,
+  type FlaRenderableTargetCatalogOptions,
   FlaStaticSnapshotPreviewResponseSchema,
   type FlaRenderTarget,
   type FlaStaticSnapshotCancelRequest,
@@ -198,6 +201,12 @@ export class FlaStaticSnapshotRenderSession {
   // One prepared source per inspection session. Frame-local resolution state,
   // SVG composition and rasterization remain fresh for every request.
   private preparedDisplaySource: CachedPreparedDisplaySource | null = null;
+  private directoryCache: {
+    sessionId: string;
+    sourceSha256: string;
+    roots?: FlaRenderableTargetDirectory;
+    states?: FlaRenderableTargetDirectory;
+  } | null = null;
   private preparedDisplaySourceEpoch = 0;
   private closed = false;
 
@@ -356,7 +365,7 @@ export class FlaStaticSnapshotRenderSession {
   /** R1-A catalog: discover renderable targets for an inspection session. */
   async catalog(
     sessionId: string,
-    options: { readonly includeAuthoredStates?: boolean; readonly frameSuggestionsFor?: FlaSourceFrameSuggestionQuery } = {},
+    options: FlaRenderableTargetCatalogOptions = {},
   ): Promise<BuildCatalogResult> {
     const source = this.sourceLookup?.getSource(sessionId) ?? null;
     if (!source) {
@@ -366,6 +375,14 @@ export class FlaStaticSnapshotRenderSession {
         code: 'SESSION_NOT_FOUND',
         message: 'The FLA inspection session has expired. Inspect the source again.',
       };
+    }
+    const mode = options.includeAuthoredStates ? 'states' : 'roots';
+    const matchingCache = this.directoryCache?.sessionId === sessionId &&
+      this.directoryCache.sourceSha256 === source.sha256 ? this.directoryCache : null;
+    const cachedDirectory = matchingCache?.[mode];
+    if (!this.closed && options.directoryFor && cachedDirectory) {
+      return { ok: true, entries: [], omittedCandidateCount: 0, summary: '候选目录',
+        directory: queryRenderableTargetDirectory(cachedDirectory, options.directoryFor) };
     }
     const catalogOperation = this.registerCatalogOperation(source, sessionId);
     const execution: FlaStaticSnapshotDisplaySourceExecution = {
@@ -396,6 +413,18 @@ export class FlaStaticSnapshotRenderSession {
         };
       }
       if (!prepared.ok) return prepared;
+      if (options.directoryFor) {
+        const directory = await buildRenderableTargetDirectory(source.bytes, prepared.source,
+          Boolean(options.includeAuthoredStates), execution);
+        if (!directory || !execution.shouldContinue()) {
+          return { ok: false, code: 'SESSION_NOT_FOUND', message: 'The FLA inspection session changed during discovery.' };
+        }
+        const currentCache = this.directoryCache?.sessionId === sessionId &&
+          this.directoryCache.sourceSha256 === source.sha256 ? this.directoryCache : null;
+        this.directoryCache = { ...currentCache, sessionId, sourceSha256: source.sha256, [mode]: directory };
+        return { ok: true, entries: [], omittedCandidateCount: 0, summary: '候选目录',
+          directory: queryRenderableTargetDirectory(directory, options.directoryFor) };
+      }
       const result = await buildRenderableTargetCatalog(
         source.bytes,
         createFlaStaticSnapshotBitmapMediaLookup(source.media ?? []),
@@ -708,6 +737,7 @@ export class FlaStaticSnapshotRenderSession {
   invalidateSession(sessionId: string): void {
     this.cancelCatalogOperations(sessionId);
     this.clearPreparedDisplaySource(sessionId);
+    if (this.directoryCache?.sessionId === sessionId) this.directoryCache = null;
     this.latestAccepted.delete(sessionId);
     for (const [requestId, preview] of [...this.confirmed.entries()]) {
       if (preview.sessionId === sessionId) {
@@ -762,6 +792,7 @@ export class FlaStaticSnapshotRenderSession {
     this.closed = true;
     this.cancelCatalogOperations();
     this.clearPreparedDisplaySource();
+    this.directoryCache = null;
     for (const other of [...this.active.values()]) {
       this.settleActive(
         other,

@@ -9,6 +9,8 @@ import {
   snapshotCandidateId,
 } from './fla-workbench-candidates';
 
+export const FLA_SNAPSHOT_THUMBNAIL_CACHE_CAPACITY: number = 96;
+
 export type FlaStaticSnapshotCandidateStatus = 'checking' | 'unscanned' | 'supported' | 'unsupported' | 'blank' | 'error';
 
 export interface FlaStaticSnapshotCandidatePreview {

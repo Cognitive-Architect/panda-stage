@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import JSZip from 'jszip';
 import {
   buildRenderableTargetCatalog,
@@ -7,6 +7,7 @@ import {
   type BuildCatalogResult,
   type BuildSvgResult,
 } from '../../src/main/services/fla-static-snapshot-svg-builder';
+import { FlaStaticSnapshotRenderSession } from '../../src/main/services/fla-static-snapshot-render-session';
 import type { FlaRenderTarget } from '../../src/shared/fla-static-snapshot-api';
 import type { FlaResolvedDisplayList } from '../../src/main/services/fla-display-list-resolver';
 
@@ -50,6 +51,7 @@ async function buildSyntheticFla(
     sceneLayerVisible?: boolean;
     graphicFrameCount?: number;
     graphicFrames?: readonly SyntheticGraphicFrame[];
+    secondaryFrameTag?: boolean;
     includeSceneShape?: boolean;
     includeVectorMask?: boolean;
     includeBitmapMask?: boolean;
@@ -167,6 +169,7 @@ async function buildSyntheticFla(
     <DOMTimeline name="symbolTimeline">
       <layers>
         ${timelineLayers}
+        ${options.secondaryFrameTag ? '<DOMLayer name="annotations" visible="false"><frames><DOMFrame index="3" name="alternate pose" labelType="name"><elements/></DOMFrame></frames></DOMLayer>' : ''}
       </layers>
     </DOMTimeline>
   </timeline>
@@ -656,6 +659,57 @@ describe('R1-B SVG builder: catalog discovery', () => {
     expect(authoredStates.map((entry) => entry.isBlank)).toEqual([false, true, false]);
     expect(authoredStates.every((entry) => entry.previewSupported)).toBe(true);
     expect(authoredCatalog.omittedCandidateCount).toBe(0);
+  });
+
+  it('pages over all discoverable roots and authored states without checking or rasterizing them', async () => {
+    const sessionId = '00000000-0000-4000-8000-000000000196';
+    const symbolNames = Array.from({ length: 137 }, (_, index) => `cast-${String(index).padStart(3, '0')}`);
+    const bytes = await buildSyntheticFla({
+      includeLibrary: true, symbolNames, includeSceneShape: false, secondaryFrameTag: true,
+      graphicFrames: [
+        { index: 0, duration: 3 },
+        { index: 3, duration: 1, label: { text: 'Rare smile', type: 'name' } },
+      ],
+    });
+    const rasterize = vi.fn();
+    const loadMedia = vi.fn();
+    const source = { bytes, basename: 'catalog.fla', sha256: 'a'.repeat(64), loadMedia };
+    const session = new FlaStaticSnapshotRenderSession({
+      sourceLookup: { getSource: (id) => id === sessionId ? source : null },
+      rasterizer: { rasterize, cancel: vi.fn(), close: vi.fn() },
+    });
+    const read = async (includeAuthoredStates: boolean, search: string, offset: number) => {
+      const response = await session.catalog(sessionId, { includeAuthoredStates, directoryFor: { search, offset } });
+      if (!response.ok || !response.directory) throw new Error('Directory request failed');
+      expect(response.entries).toEqual([]);
+      return response.directory;
+    };
+    try {
+      const first = await read(false, '', 0);
+      const second = await read(false, '', 64);
+      const last = await read(false, '', 128);
+      expect(first.total).toBe(138);
+      expect(first.hasMore).toBe(true);
+      expect(last.hasMore).toBe(false);
+      expect(new Set([...first.items, ...second.items, ...last.items]
+        .map(({ target }) => target.renderTargetId)).size).toBe(138);
+      const late = await read(false, 'cast-136', 0);
+      expect(late.total).toBe(1);
+      expect(late.items[0]?.target.sourceLibraryItemName).toBe('cast-136');
+      expect(late.items[0]).not.toHaveProperty('previewSupported');
+      const named = await read(true, 'rare smile', 128);
+      expect(named.total).toBe(137);
+      expect(named.items).toHaveLength(9);
+      expect(named.items.every(({ target }) => target.selectedFrameIndex === 3)).toBe(true);
+      const secondary = await read(true, 'alternate pose', 128);
+      expect(secondary.total).toBe(137);
+      expect(secondary.items.map(item => item.target.renderTargetId)).toEqual(named.items.map(item => item.target.renderTargetId));
+      expect(secondary.items.every(item => item.sourceFrameLabels?.includes('alternate pose'))).toBe(true);
+      expect(rasterize).not.toHaveBeenCalled();
+      expect(loadMedia).not.toHaveBeenCalled();
+    } finally {
+      session.close();
+    }
   });
 
   it('reports the exact number of authored states omitted by the bounded catalog', async () => {

@@ -260,6 +260,31 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
+describe('read-only embedded video preview', () => {
+  it('drops a cancelled response and returns source media without a Project transaction', async () => {
+    const adapter = new FFmpegAdapter({ ffmpegPath: bundledFfmpegPath, ffprobePath: bundledFfprobePath });
+    const fileBytes = new Uint8Array([1, 2, 3]);
+    type Prepare = import('../../src/main/services/FlaImportService').FlaImportService['prepareEmbeddedVideo'];
+    const waiters: Array<() => void> = [];
+    const metadata = { streamIndex: 0 } as NonNullable<Awaited<ReturnType<Prepare>>>['metadata'];
+    const prepareEmbeddedVideo: Prepare = vi.fn(async () => {
+      await new Promise<void>((resolve) => waiters.push(resolve));
+      return { originalEntryName: 'fixture.mp4', bytes: fileBytes, mimeType: 'video/mp4' as const, metadata, sourceSha256: 'a'.repeat(64) };
+    });
+    const service = new FlaEmbeddedVideoService({ ffmpegAdapter: adapter, flaImportService: { prepareEmbeddedVideo } });
+    const sessionId = '00000000-0000-4000-8000-000000000196';
+    const request = { sessionId, videoName: 'fixture.mp4', mode: 'video' as const };
+    const older = service.previewFromFlaSession({ ...request, requestId: 'old' });
+    const newer = service.previewFromFlaSession({ ...request, requestId: 'new' });
+    expect(service.cancelVideoPreview(sessionId, 'old')).toBe(false);
+    waiters[0]!();
+    waiters[1]!();
+    await expect(older).resolves.toMatchObject({ ok: false });
+    await expect(newer).resolves.toEqual({ ok: true, bytes: fileBytes, mimeType: 'video/mp4' });
+    await service.dispose();
+  });
+});
+
 describe('A06/A07 embedded video rotation and project decode lifetime', () => {
   it('uses FFmpeg display dimensions for 0, 90, and 270 degree MP4 display matrices', async () => {
     const root = await makeTempDir('panda-video-rotation-');

@@ -108,6 +108,35 @@ function createContext() {
 }
 
 describe('FLA static snapshot batch import settlement', () => {
+  it('verifies a frozen unchecked target before any commit and uses the confirmed request', async () => {
+    const { client, first, options } = createContext();
+    const receipt = await runFlaStaticSnapshotBatchImport({
+      ...options,
+      previews: {},
+      selectedEntries: [{ ...first, previewSupported: false, unchecked: true }],
+    });
+    expect(receipt.items[0]?.status).toBe('imported');
+    expect(client.preview).toHaveBeenCalledTimes(2);
+    expect(client.commit).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(client.commit).mock.calls[0]?.[0].confirmedPreviewRequestId)
+      .toBe(vi.mocked(client.preview).mock.calls[1]?.[0].requestId);
+  });
+
+  it('does not import an unchecked target if the second render changes', async () => {
+    const { client, first, options } = createContext();
+    vi.mocked(client.preview).mockImplementationOnce(async (request) => ({
+      ...responseForPreview(request), sha256: 'f'.repeat(64),
+    }));
+    const receipt = await runFlaStaticSnapshotBatchImport({
+      ...options,
+      previews: {},
+      selectedEntries: [{ ...first, previewSupported: false, unchecked: true }],
+    });
+    expect(receipt.items[0]?.status).toBe('failed');
+    expect(receipt.items[0]?.message).toContain('候选图像已变化');
+    expect(client.commit).not.toHaveBeenCalled();
+  });
+
   it('keeps a committed item imported when request cleanup rejects and stops later commits', async () => {
     const { client, onImported, options } = createContext();
     vi.mocked(client.cancel).mockRejectedValueOnce(new Error('cancel IPC rejected'));

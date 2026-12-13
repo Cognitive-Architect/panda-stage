@@ -3,10 +3,19 @@ import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { FlaStaticSnapshotReview } from '../../src/renderer/fla-import/FlaStaticSnapshotReview';
-import type { FlaStaticSnapshotPreviewRequest } from '../../src/shared/fla-static-snapshot-api';
+import { flaWorkbenchSnapshotIdentityKey, type FlaWorkbenchCandidate } from '../../src/renderer/fla-import/fla-workbench-candidates';
+import type { FlaRenderableTargetCatalogEntry, FlaStaticSnapshotPreviewRequest } from '../../src/shared/fla-static-snapshot-api';
 
 const client = vi.hoisted(() => ({ catalog: vi.fn(), preview: vi.fn(), cancel: vi.fn(), commit: vi.fn() }));
-vi.mock('../../src/renderer/fla-import/fla-static-snapshot-render', () => ({ flaStaticSnapshotClient: client }));
+vi.mock('../../src/renderer/fla-import/fla-static-snapshot-render', () => ({ flaStaticSnapshotClient: client, listFlaRenderableTargets: client.catalog }));
+// Set a smaller capacity, not a different cache. Five catalog entries cross
+// the same eviction boundary twice without 100 serial React updates.
+const cacheCapacity = vi.hoisted(() => 3);
+vi.mock(import('../../src/renderer/fla-import/fla-static-snapshot-candidates'), async (importOriginal) => ({
+  ...await importOriginal(),
+  FLA_SNAPSHOT_THUMBNAIL_CACHE_CAPACITY: cacheCapacity,
+}));
+
 const target = { renderTargetId: `fla-render-target-${'a'.repeat(64)}`, kind: 'scene',
   userLabel: 'Scene', frameCount: 1, selectedFrameIndex: 0, compatibility: ['exact'] };
 const noop = () => undefined;
@@ -67,6 +76,76 @@ describe('Snapshot failure recovery (#1107)', () => {
     expect(container.querySelector('[data-testid="fla-snapshot-preview-image"]')).not.toBeNull();
     expect(client.catalog).toHaveBeenCalledOnce();
     expect(client.preview).toHaveBeenCalledTimes(2);
+  });
+
+  it('restores focused and non-focused thumbnails after eviction without rerendering the focused PNG', async () => {
+    const context = { sessionId: '00000000-0000-4000-8000-000000001107', source: { basename: 'preview.fla', sha256: 'a'.repeat(64) } };
+    const entries: FlaRenderableTargetCatalogEntry[] = Array.from({ length: cacheCapacity + 2 }, (_, index) => ({
+      target: { ...target, kind: 'graphic-symbol', compatibility: ['unknown'],
+        userLabel: `Symbol ${index}`, sourceLibraryItemName: `Symbol ${index}`, renderTargetId: `fla-render-target-${index.toString().padStart(64, '0')}` },
+      isBlank: false, previewSupported: false, unchecked: true,
+    }));
+    const identities = entries.map(entry => flaWorkbenchSnapshotIdentityKey(context, entry));
+    const focus = identities[0]!;
+    const firstBrowserIdentity = identities[1]!;
+    let candidates: readonly FlaWorkbenchCandidate[] = [];
+    const onCandidatesChange = (value: readonly FlaWorkbenchCandidate[]) => { candidates = value; };
+    client.catalog.mockResolvedValue({ ok: true, entries, summary: 'discovered' });
+    client.preview.mockImplementation(async (request: FlaStaticSnapshotPreviewRequest) =>
+      ({ ...ready(request), targetRenderTargetId: request.target.renderTargetId, sha256: request.target.renderTargetId.slice(-64) }));
+    const show = (start: number, end: number) => act(async () => {
+      root.render(createElement(FlaStaticSnapshotReview, {
+        ...context, active: true, deferPreviewScan: true, presentation: 'unified-preview',
+        viewportCandidateIdentities: identities.slice(start, end),
+        focusedCandidateIdentityKey: focus, checkedCandidateKeys: new Set<string>(),
+        importLocked: false, onToggleCandidate: noop, onCheckCandidates: noop, onClearCandidates: noop,
+        onReconcileCandidates: noop, onRegisterImportRunner: noop, onImported: noop, onCandidatesChange,
+      }));
+    });
+    const current = (identity = firstBrowserIdentity) => candidates.find(candidate => candidate.identityKey === identity)?.preview;
+    const fullImage = () => container.querySelector('[data-testid="fla-snapshot-preview-image"]')?.getAttribute('src');
+    const count = (index: number) => client.preview.mock.calls.filter(([request]) =>
+      request.target.renderTargetId === entries[index]!.target.renderTargetId).length;
+    await show(0, 2);
+    const focusedOriginal = current(focus)?.previewUrl;
+    const firstUrl = current()?.previewUrl;
+    const verifiedFocus = entries[0]!.target.renderTargetId.slice(-64);
+    const verifiedOther = entries[1]!.target.renderTargetId.slice(-64);
+    const fullOriginal = fullImage();
+    expect(focusedOriginal).toBeTruthy();
+    expect(firstUrl).toBeTruthy();
+    expect(fullOriginal).toBeTruthy();
+
+    // The instant IPC/bitmap/canvas mocks settle within act; the next block
+    // replaces both original thumbnails via the real viewport worker.
+    await show(2, identities.length);
+    expect(client.preview).toHaveBeenCalledTimes(cacheCapacity + 2);
+    expect(candidates.filter(candidate => candidate.preview.previewUrl)).toHaveLength(cacheCapacity);
+    for (const [identity, url, sha256] of [[focus, focusedOriginal, verifiedFocus], [firstBrowserIdentity, firstUrl, verifiedOther]] as const) {
+      expect(current(identity)).toMatchObject({ status: 'verified', sha256 });
+      expect(current(identity)?.previewUrl).toBeUndefined();
+      expect(URL.revokeObjectURL).toHaveBeenCalledWith(url);
+    }
+    expect(fullImage()).toBe(fullOriginal);
+    await show(0, 2);
+    const restoredFocus = current(focus)?.previewUrl;
+    const restoredUrl = current()?.previewUrl;
+    expect(restoredFocus).toBeTruthy();
+    expect(restoredUrl).toBeTruthy();
+    expect(restoredFocus).not.toEqual(focusedOriginal);
+    expect(restoredUrl).not.toEqual(firstUrl);
+    expect(current(focus)).toMatchObject({ status: 'verified', sha256: verifiedFocus });
+    expect(current()).toMatchObject({ status: 'verified', sha256: verifiedOther });
+    expect(client.preview).toHaveBeenCalledTimes(cacheCapacity + 3);
+    expect(fullImage()).toBe(fullOriginal);
+    expect(count(0)).toBe(1);
+    expect(count(1)).toBe(2);
+    await act(async () => root.render(null));
+    expect(URL.revokeObjectURL).toHaveBeenCalledWith(restoredUrl);
+    expect(URL.revokeObjectURL).toHaveBeenCalledWith(restoredFocus);
+    expect(URL.revokeObjectURL).toHaveBeenCalledWith(fullOriginal);
+    expect(vi.mocked(URL.revokeObjectURL).mock.calls.map(([url]) => url).sort())
+      .toEqual(vi.mocked(URL.createObjectURL).mock.results.map(({ value }) => value).sort());
   });
 
   it('pauses raster work while the Graphic route is active, then completes the still-needed Snapshot', async () => {

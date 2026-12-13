@@ -17,6 +17,17 @@ import type {
 } from '../features/fla-import/createAdaptiveCharacterFromGraphic';
 import { FlaUnifiedWorkbench, type FlaUnifiedWorkbenchProgress } from './FlaUnifiedWorkbench';
 import type { FlaWorkbenchCandidate } from './fla-workbench-candidates';
+import { newSelectableFlaUnifiedCandidates } from './fla-unified-workbench-selection';
+import { describeFlaSeriesStatus, runFlaWorkbenchSeries, type FlaSeriesResult } from './fla-workbench-series';
+import { editorProjectStore } from '../stores/EditorProjectStore';
+import { shotStore } from '../stores/shotStore';
+
+type GraphicCandidate = Extract<FlaWorkbenchCandidate, { kind: 'graphic' }>;
+
+function occurrenceKey(candidate: GraphicCandidate): string {
+  const part = candidate.provenance;
+  return JSON.stringify([part.sourceAddress, part.occurrenceId, part.adapterIdentity, part.sourceSymbolId]);
+}
 
 interface FlaGraphicInstanceWorkbenchProps {
   enabled: boolean;
@@ -87,6 +98,16 @@ export function FlaGraphicInstanceWorkbench({
   const context = JSON.stringify([sessionId, source.sha256, targetRenderTargetId]);
   const [selectedIdentityKey, setSelectedIdentityKey] = useState<string | null>(null);
   const [searchText, setSearchText] = useState('');
+  const [checked, setChecked] = useState<Set<string>>(() => new Set());
+  const [selectedOnly, setSelectedOnly] = useState(false);
+  const [batchReceipt, setBatchReceipt] = useState<FlaSeriesResult[]>([]);
+  const completedOccurrences = useRef(new Set<string>());
+  useEffect(() => {
+    setChecked(new Set());
+    setSelectedOnly(false);
+    setBatchReceipt([]);
+    completedOccurrences.current.clear();
+  }, [context]);
   const [previewUrls, setPreviewUrls] = useState<Readonly<Record<string, string>>>({});
   const [statusMessage, setStatusMessage] = useState('');
   const [previewFailure, setPreviewFailure] = useState<PreviewFailure | null>(null);
@@ -117,19 +138,20 @@ export function FlaGraphicInstanceWorkbench({
           renderTargetId: targetRenderTargetId,
           previewUrls,
           focusedIdentityKey: selectedIdentityKey,
-        })
+        }).map(candidate => ({ ...candidate, checked: checked.has(occurrenceKey(candidate)) }))
       : [],
-    [preview, previewUrls, selectedIdentityKey, sessionId, source, targetRenderTargetId],
+    [checked, preview, previewUrls, selectedIdentityKey, sessionId, source, targetRenderTargetId],
   );
   const selectedCandidate = candidates.find((candidate) =>
     candidate.identityKey === selectedIdentityKey,
   ) ?? null;
-  const canCommit = Boolean(
-    enabled && sessionId && preview && previewContext === context && targetRenderTargetId && selectedCandidate?.selectable &&
+  const canWrite = Boolean(
+    enabled && sessionId && preview && previewContext === context && targetRenderTargetId &&
     !importDisabledReason && onImportGraphicInstance && !importing && !importLocked && !planInvalidated &&
     (!previewFailure || previewFailure.kind === 'import'),
   );
-  const canCreateCharacter = Boolean(
+  const canCommit = canWrite && Boolean(selectedCandidate?.selectable);
+  const canCreateCharacter = checked.size === 0 && Boolean(
     enabled && sessionId && preview && previewContext === context && targetRenderTargetId && selectedCandidate?.selectable &&
     !importDisabledReason && onCreateCharacterFromGraphic && !importing && !importLocked && !planInvalidated &&
     (!previewFailure || previewFailure.kind === 'import'),
@@ -156,7 +178,10 @@ export function FlaGraphicInstanceWorkbench({
     }).catch(() => undefined);
   }, []);
 
-  const preparePreview = useCallback(async (focusGraphicAfterReset = false): Promise<void> => {
+  const preparePreview = useCallback(async (
+    focusGraphicAfterReset = false,
+    duringBatch = false,
+  ): Promise<EditableFlaGraphicInstancePreview | undefined> => {
     if (!sessionId || !targetRenderTargetId) {
       setPreview(null);
       setWholeImage(null);
@@ -171,7 +196,7 @@ export function FlaGraphicInstanceWorkbench({
       setStatusMessage('');
       return;
     }
-    if (preparingPreviewRef.current || importing || importLocked) return;
+    if (preparingPreviewRef.current || (!duringBatch && (importing || importLocked))) return;
 
     preparingPreviewRef.current = true;
     const flowGeneration = ++flowGenerationRef.current;
@@ -254,7 +279,7 @@ export function FlaGraphicInstanceWorkbench({
         ).length;
         setEmptyGraphicList(graphicCount === 0);
         setStatusMessage('');
-        return;
+        return validatedPreview;
       }
       if (response.ok) {
         heldPlanRef.current = request;
@@ -355,10 +380,10 @@ export function FlaGraphicInstanceWorkbench({
       imported = true;
       setStatusMessage('');
     } catch (error) {
-      const recoveryRequired = error instanceof FlaGraphicImportError && error.code === 'ROLLBACK_FAILED';
+      const recoveryRequired = error instanceof FlaGraphicImportError && (error.code === 'ROLLBACK_FAILED' || error.code === 'OUTCOME_UNKNOWN');
       setPlanInvalidated(error instanceof FlaGraphicImportError &&
         (error.code === 'STALE_PLAN' || error.code === 'PROJECT_NOT_TRACKED' ||
-          error.code === 'UNSUPPORTED_SOURCE' || error.code === 'ROLLBACK_FAILED'));
+          error.code === 'UNSUPPORTED_SOURCE' || recoveryRequired));
       setPreviewFailure({ kind: recoveryRequired ? 'recovery' : 'import', details: diagnosticText(error) });
       setStatusMessage('');
       if (recoveryRequired) onRecoveryRequired?.();
@@ -369,6 +394,7 @@ export function FlaGraphicInstanceWorkbench({
       onImportingChange?.(false);
     }
     if (imported) {
+      completedOccurrences.current.add(occurrenceKey(selectedCandidate));
       setSuccessNoticeId(++successNoticeIdRef.current);
       onImportComplete?.();
     }
@@ -409,7 +435,7 @@ export function FlaGraphicInstanceWorkbench({
             result.animationId,
           );
         }
-        const recoveryRequired = result.code === 'ROLLBACK_FAILED';
+        const recoveryRequired = result.code === 'ROLLBACK_FAILED' || result.code === 'OUTCOME_UNKNOWN' || result.code === 'CHARACTER_CREATE_RESULT_UNKNOWN';
         setPlanInvalidated(
           result.code === 'STALE_PLAN' ||
             result.code === 'PROJECT_NOT_TRACKED' ||
@@ -441,6 +467,70 @@ export function FlaGraphicInstanceWorkbench({
     }
   };
 
+
+  const batchCandidates = candidates.filter(candidate => candidate.checked && candidate.selectable);
+  const checkCandidates = (items: readonly FlaWorkbenchCandidate[], selected = true): void => {
+    if (importLocked || importing || !enabled) return;
+    setChecked(previous => {
+      const next = new Set(previous);
+      for (const item of items) {
+        if (item.kind !== 'graphic') continue;
+        if (selected && item.selectable) next.add(occurrenceKey(item));
+        else if (!selected) next.delete(occurrenceKey(item));
+      }
+      return next;
+    });
+  };
+
+  const importChecked = async (): Promise<void> => {
+    if (!canWrite || !sessionId || !targetRenderTargetId || !onImportGraphicInstance ||
+        importingRef.current || batchCandidates.length === 0) return;
+    if (onImportingChange?.(true) === false) return;
+    importingRef.current = true;
+    setImporting(true);
+    setImportingMessage('正在逐项导入元件…');
+    setBatchReceipt([]);
+    const openInstance = editorProjectStore.getProjectInstanceId();
+    const shotId = shotStore.getCurrentShotId();
+    try {
+      const receipt = await runFlaWorkbenchSeries(batchCandidates, candidate => candidate.displayLabel, async candidate => {
+        const key = occurrenceKey(candidate);
+        if (completedOccurrences.current.has(key)) return { status: 'not-attempted', message: '已导入，不在批量中重复写入。' };
+        if (openInstance !== editorProjectStore.getProjectInstanceId() || shotId !== shotStore.getCurrentShotId()) {
+          return { status: 'failed', recovery: true, message: '目标工程或镜头已变化。' };
+        }
+        const currentPlan = await preparePreview(true, true);
+        if (!currentPlan) return { status: 'failed', message: '无法准备当前元件的正式预览。' };
+        const current = createFlaGraphicInstanceWorkbenchCandidates(currentPlan, {
+          sessionId, source, renderTargetId: targetRenderTargetId, previewUrls: {}, focusedIdentityKey: null,
+        }).filter(item => item.selectable && occurrenceKey(item) === key && item.preview.sha256 === candidate.preview.sha256);
+        if (current.length !== 1) return { status: 'failed', message: '预览或元件身份已变化，未导入此项。' };
+        if (openInstance !== editorProjectStore.getProjectInstanceId() || shotId !== shotStore.getCurrentShotId()) {
+          return { status: 'failed', recovery: true, message: '目标工程或镜头已变化。' };
+        }
+        try {
+          const outcome = await onImportGraphicInstance(currentPlan, current[0]!.operation.unitId);
+          completedOccurrences.current.add(key);
+          return { status: outcome ?? 'imported' };
+        } catch (error) {
+          return {
+            status: 'failed', message: error instanceof Error ? error.message : '元件提交结果无法确认。',
+            recovery: !(error instanceof FlaGraphicImportError) ||
+              error.code === 'ROLLBACK_FAILED' || error.code === 'OUTCOME_UNKNOWN',
+          };
+        }
+      });
+      setBatchReceipt(receipt);
+      if (receipt.some(item => item.recovery)) onRecoveryRequired?.();
+      setChecked(previous => new Set([...previous].filter(key => !completedOccurrences.current.has(key))));
+      setSelectedOnly(false);
+    } finally {
+      importingRef.current = false;
+      setImporting(false);
+      setImportingMessage(undefined);
+      onImportingChange?.(false);
+    }
+  };
 
   const onFocusCandidate = (candidate: FlaWorkbenchCandidate): void => {
     if (candidate.kind !== 'graphic' || importing || importLocked || planInvalidated) return;
@@ -506,12 +596,11 @@ export function FlaGraphicInstanceWorkbench({
       candidates={candidates}
       allCandidates={candidates}
       focusedCandidateIdentityKey={selectedIdentityKey}
-      multiSelectMode={false}
       searchText={searchText}
-      selectedOnly={false}
-      selectedCount={0}
+      selectedOnly={selectedOnly}
+      selectedCount={batchCandidates.length}
       locked={!enabled || importing || importLocked}
-      canImport={false}
+      canImport={canWrite && batchCandidates.length > 0}
       importing={importing}
       importingMessage={importingMessage}
       importKind="mixed"
@@ -527,8 +616,6 @@ export function FlaGraphicInstanceWorkbench({
       ) : undefined}
       stopAfterCurrentAvailable={false}
       stopAfterCurrentRequested={false}
-      bulkConfirmationOpen={false}
-      newEligibleCount={0}
       progress={progress}
       progressMessage={previewFailure || previewLoading || isTargetLoading ? '' : isEmptyCatalog ? '未找到元件' : undefined}
       receipt={null}
@@ -537,13 +624,14 @@ export function FlaGraphicInstanceWorkbench({
       singleImportDisabled={!canCommit}
       showSnapshotPreview={false}
       showSequencePreview={false}
-      showMultiSelectControls={false}
       candidateSearchLabel="搜索元件"
       candidateListLabel="元件列表"
       candidateEmptyMessage={null}
       graphicKindLabel="元件"
       previewSectionLabel="元件预览"
       previewEmptyContent={previewEmptyContent}
+      previewAuxiliary={batchReceipt.length ? <ul aria-label="元件导入回执">{batchReceipt.map((result, index) =>
+        <li key={index}>{result.label}：{describeFlaSeriesStatus(result.status)}{result.message ? ` · ${result.message}` : ''}</li>)}</ul> : undefined}
       previewOverride={failure}
       testIdPrefix="fla-graphic-instance"
       workbenchClassName="fla-graphic-instance-workbench"
@@ -551,15 +639,13 @@ export function FlaGraphicInstanceWorkbench({
       snapshotPreview={null}
       sequencePreview={null}
       onSearchTextChange={setSearchText}
-      onToggleMultiSelectMode={() => undefined}
-      onToggleSelectedOnly={() => undefined}
+      onToggleSelectedOnly={() => setSelectedOnly(value => !value)}
       onFocusCandidate={onFocusCandidate}
-      onToggleCandidate={() => undefined}
-      onSelectCurrentResults={() => undefined}
-      onConfirmBulkSelection={() => undefined}
-      onCancelBulkSelection={() => undefined}
-      onClearSelection={() => undefined}
-      onImport={() => undefined}
+      onToggleCandidate={(candidate, value) => checkCandidates([candidate], value)}
+      onSelectCurrentResults={() => checkCandidates(newSelectableFlaUnifiedCandidates(candidates, searchText))}
+      onSelectRange={checkCandidates}
+      onClearSelection={() => { setChecked(new Set()); setSelectedOnly(false); }}
+      onImport={() => void importChecked()}
       onImportFocused={() => void importSelected()}
       onStopAfterCurrent={() => undefined}
     />

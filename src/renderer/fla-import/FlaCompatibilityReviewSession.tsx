@@ -57,7 +57,6 @@ import {
 import {
   newSelectableFlaUnifiedCandidates,
   reconcileFlaUnifiedSelection,
-  requiresFlaBulkSelectionConfirmation,
 } from './fla-unified-workbench-selection';
 
 interface FlaCompatibilityReviewSessionProps {
@@ -101,6 +100,7 @@ export function FlaCompatibilityReviewSession({
   const [response, setResponse] = useState<FlaInspectionResponse | null>(null);
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [rasterSelection, setRasterSelection] = useState(createFlaWorkbenchCandidateSelection);
+  const [viewportCandidateIdentities, setViewportCandidateIdentities] = useState<readonly string[]>([]);
   const [snapshotCandidates, setSnapshotCandidates] = useState<readonly FlaWorkbenchCandidate[]>([]);
   const [sourceSequenceStart, setSourceSequenceStart] = useState<{ renderTargetId: string; frameIndex: number }>();
   const sourceFrameDisclosure = useRef(new Map<string, boolean>());
@@ -108,9 +108,7 @@ export function FlaCompatibilityReviewSession({
   const [sequenceCandidates, setSequenceCandidates] = useState<readonly FlaWorkbenchCandidate[]>([]);
   const [focusedCandidateIdentityKey, setFocusedCandidateIdentityKey] = useState<string | null>(null);
   const [searchText, setSearchText] = useState('');
-  const [multiSelectMode, setMultiSelectMode] = useState(false);
   const [selectedOnly, setSelectedOnly] = useState(false);
-  const [bulkConfirmationOpen, setBulkConfirmationOpen] = useState(false);
   const [catalogProgress, setCatalogProgress] = useState<FlaUnifiedWorkbenchProgress>({
     phase: 'loading', completed: 0, total: 0, omittedCandidateCount: 0,
   });
@@ -125,7 +123,20 @@ export function FlaCompatibilityReviewSession({
   const [graphicInstanceImporting, setGraphicInstanceImporting] = useState(false);
   const [recoveryRequired, setRecoveryRequired] = useState(false);
   const recoveryRequiredRef = useRef(false);
-  const [snapshotScanRequested, setSnapshotScanRequested] = useState(false);
+  const [recoveryMessage, setRecoveryMessage] = useState('');
+  const requireRecovery = useCallback((message?: string) => {
+    recoveryRequiredRef.current = true;
+    setRecoveryRequired(true);
+    if (message) setRecoveryMessage(message);
+  }, []);
+  const mediaWriteRef = useRef(false);
+  const updateMediaImporting = useCallback((importing: boolean): boolean => {
+    if (importing && (recoveryRequiredRef.current || mediaWriteRef.current ||
+        graphicImportRunningRef.current || unifiedImportRunningRef.current)) return false;
+    mediaWriteRef.current = importing;
+    setPhase(importing ? 'committing' : 'ready');
+    return true;
+  }, []);
   const [rasterPreviewRequest, setRasterPreviewRequest] = useState<{ sessionId: string; mediaId: string } | null>(null);
   const [rasterPreview, setRasterPreview] = useState<{ mediaId: string; url?: string } | null>(null);
   const [thumbnailUrls, setThumbnailUrls] = useState<Readonly<Record<string, string>>>({});
@@ -159,9 +170,7 @@ export function FlaCompatibilityReviewSession({
           setSequenceCandidates([]);
           setFocusedCandidateIdentityKey(null);
           setSearchText('');
-          setMultiSelectMode(false);
           setSelectedOnly(false);
-          setBulkConfirmationOpen(false);
           setCatalogProgress({ phase: 'loading', completed: 0, total: 0, omittedCandidateCount: 0 });
           setCheckedCandidates(new Map());
           setImportReceipt(null);
@@ -216,7 +225,7 @@ export function FlaCompatibilityReviewSession({
           .filter((candidate) => candidate.kind === 'raster')
           .map((candidate) => ({
             ...candidate,
-            checked: candidate.selectable && checkedCandidateKeys.has(flaUnifiedCandidateSelectionKey(candidate)),
+            checked: checkedCandidateKeys.has(flaUnifiedCandidateSelectionKey(candidate)),
           }))
       : [],
     [checkedCandidateKeys, ir, rasterPreview, rasterPreviewRequest, rasterSelection, reviewItems, sessionId, thumbnailUrls],
@@ -234,7 +243,7 @@ export function FlaCompatibilityReviewSession({
       ...visibleSequenceCandidates,
     ]).map((candidate) => ({
       ...candidate,
-      checked: candidate.selectable && checkedCandidateKeys.has(flaUnifiedCandidateSelectionKey(candidate)),
+      checked: checkedCandidateKeys.has(flaUnifiedCandidateSelectionKey(candidate)),
       focused: candidate.identityKey === focusedCandidateIdentityKey,
     })),
     [checkedCandidateKeys, focusedCandidateIdentityKey, rasterCandidates, snapshotCandidates, visibleSequenceCandidates],
@@ -242,15 +251,6 @@ export function FlaCompatibilityReviewSession({
   const onDemandKeys = useMemo(() => new Set(sessionId && ir
     ? onDemandEntries.map(entry => flaWorkbenchSnapshotIdentityKey({ sessionId, source: ir.source }, entry))
     : []), [sessionId, ir, onDemandEntries]);
-  const workbenchCandidates = useMemo(() => {
-    if (multiSelectMode) return unifiedCandidates;
-    const sequenceTargets = new Set(visibleSequenceCandidates.map((candidate) =>
-      candidate.provenance.renderTargetId,
-    ));
-    return unifiedCandidates.filter((candidate) => candidate.kind !== 'snapshot' ||
-      onDemandKeys.has(candidate.identityKey) || candidate.operation.target.frameCount <= 1 ||
-      !sequenceTargets.has(candidate.provenance.renderTargetId));
-  }, [multiSelectMode, onDemandKeys, unifiedCandidates, visibleSequenceCandidates]);
   const mainSceneRenderTargetId = useMemo(() => {
     const candidate = snapshotCandidates.find((item) =>
       item.kind === 'snapshot' &&
@@ -260,7 +260,7 @@ export function FlaCompatibilityReviewSession({
     return candidate?.kind === 'snapshot' ? candidate.provenance.renderTargetId : null;
   }, [snapshotCandidates]);
   const selectedCount = checkedCandidates.size;
-  const focusedCandidate = workbenchCandidates.find((candidate) =>
+  const focusedCandidate = unifiedCandidates.find((candidate) =>
     candidate.identityKey === focusedCandidateIdentityKey,
   ) ?? null;
   const focusedRenderTargetId = focusedCandidate && focusedCandidate.kind !== 'raster'
@@ -280,8 +280,8 @@ export function FlaCompatibilityReviewSession({
       : null;
   const showSnapshotPreview = Boolean(focusedSnapshotCandidate &&
     !(focusedCandidate?.kind === 'sequence' && focusedCandidate.selectable) &&
-    !(focusedCandidate?.kind === 'sequence' && (!focusedCandidate.supported || focusedCandidate.blank || focusedCandidate.preview.status === 'error')));
-  const showSequencePreview = Boolean(focusedSequenceCandidate?.supported && !focusedSequenceCandidate.blank &&
+    !(focusedCandidate?.kind === 'sequence' && ((!focusedCandidate.supported && !focusedCandidate.unscanned) || focusedCandidate.blank || focusedCandidate.preview.status === 'error')));
+  const showSequencePreview = Boolean(focusedSequenceCandidate && (focusedSequenceCandidate.supported || focusedSequenceCandidate.unscanned) && !focusedSequenceCandidate.blank &&
     !(focusedCandidate?.kind === 'sequence' && focusedCandidate.preview.status === 'error'));
   const showGeneratedSequencePreview = focusedCandidate?.kind === 'sequence' && focusedCandidate.selectable;
   const selectionLocked = unifiedImportRunning || graphicInstanceImporting || recoveryRequired;
@@ -290,12 +290,12 @@ export function FlaCompatibilityReviewSession({
   }, [searchText, unifiedCandidates]);
 
   useEffect(() => {
-    if (workbenchCandidates.length === 0 || catalogProgress.phase === 'loading') return;
-    if (focusedCandidateIdentityKey && (onDemandKeys.has(focusedCandidateIdentityKey) || workbenchCandidates.some((candidate) =>
+    if (unifiedCandidates.length === 0 || catalogProgress.phase === 'loading') return;
+    if (focusedCandidateIdentityKey && (onDemandKeys.has(focusedCandidateIdentityKey) || unifiedCandidates.some((candidate) =>
       candidate.identityKey === focusedCandidateIdentityKey,
     ))) return;
-    setFocusedCandidateIdentityKey(workbenchCandidates[0]?.identityKey ?? null);
-  }, [catalogProgress.phase, focusedCandidateIdentityKey, onDemandKeys, workbenchCandidates]);
+    setFocusedCandidateIdentityKey(unifiedCandidates[0]?.identityKey ?? null);
+  }, [catalogProgress.phase, focusedCandidateIdentityKey, onDemandKeys, unifiedCandidates]);
 
   useEffect(() => {
     if (!ir) return undefined;
@@ -391,8 +391,7 @@ export function FlaCompatibilityReviewSession({
     if (candidate.kind === 'raster') {
       setRasterSelection((current) => focusFlaWorkbenchCandidate(current, candidate.id));
       if (structureOnly && sessionId) setRasterPreviewRequest({ sessionId, mediaId: candidate.id });
-    } else if (candidate.kind === 'snapshot') {
-      setSnapshotScanRequested(true);
+
     }
   };
   const sourceSequence = (target: FlaRenderTarget) => visibleSequenceCandidates.find(candidate =>
@@ -401,7 +400,7 @@ export function FlaCompatibilityReviewSession({
     candidate.operation.target.sourceTimelineIndex === target.sourceTimelineIndex);
   const startSourceSequence = (target: FlaRenderTarget, frameIndex: number): void => {
     const sequence = sourceSequence(target);
-    if (!sequence || selectionLocked) return;
+    if (!sequence || (!sequence.supported && !sequence.unscanned) || selectionLocked) return;
     setSourceSequenceStart({ renderTargetId: sequence.operation.target.renderTargetId, frameIndex });
     focusUnifiedCandidate(sequence);
   };
@@ -421,7 +420,8 @@ export function FlaCompatibilityReviewSession({
           ? `${target.userLabel.replace(/ · 第 \d+ 帧$/u, '')} · 第 ${frame + 1} 帧`
           : target.userLabel,
       },
-      previewSupported: true,
+      previewSupported: false,
+      unchecked: true,
       isBlank: false,
       catalogRole: existing?.catalogRole ?? (target.kind === 'scene' ? 'scene' : 'graphic-state'),
     };
@@ -438,31 +438,12 @@ export function FlaCompatibilityReviewSession({
   };
   const selectCurrentResults = (): void => {
     if (selectionLocked || selectedOnly || newEligibleCandidates.length === 0) return;
-    const items = newEligibleCandidates.map(describeFlaUnifiedCandidate);
-    if (requiresFlaBulkSelectionConfirmation(items.length)) {
-      setBulkConfirmationOpen(true);
-      return;
-    }
-    checkUnifiedCandidates(items);
-    setBulkConfirmationOpen(false);
-  };
-  const confirmCurrentResults = (): void => {
-    if (selectionLocked) return;
-    const items = newEligibleCandidates.map(describeFlaUnifiedCandidate);
-    if (items.length > 0) checkUnifiedCandidates(items);
-    setBulkConfirmationOpen(false);
+    checkUnifiedCandidates(newEligibleCandidates.map(describeFlaUnifiedCandidate));
   };
   const clearAllUnifiedCandidates = (): void => {
     if (selectionLocked) return;
     setCheckedCandidates(new Map());
     setSelectedOnly(false);
-    setBulkConfirmationOpen(false);
-  };
-  const toggleMultiSelectMode = (): void => {
-    if (selectionLocked || (multiSelectMode && checkedCandidates.size > 0)) return;
-    setBulkConfirmationOpen(false);
-    setSelectedOnly(false);
-    setMultiSelectMode((current) => !current);
   };
   const reconcileUnifiedCandidates = useCallback((
     kind: 'raster' | 'snapshot' | 'sequence',
@@ -480,8 +461,6 @@ export function FlaCompatibilityReviewSession({
   useEffect(() => {
     setCheckedCandidates(new Map());
     setImportReceipt(null);
-    setBulkConfirmationOpen(false);
-    setSnapshotScanRequested(false);
     setRasterPreviewRequest(null);
     setRasterPreview(null);
   }, [sessionId, ir?.source.sha256]);
@@ -556,6 +535,7 @@ export function FlaCompatibilityReviewSession({
           items: items.map((item) => ({ ...item, status: 'failed' as const, message: response.error.message })),
           snapshot: errorSnapshot,
           stopFollowingRoutes: true,
+          requiresRecovery: response.error.code === 'ROLLBACK_FAILED' || Boolean(response.error.residualPaths?.length),
         };
       }
 
@@ -587,9 +567,10 @@ export function FlaCompatibilityReviewSession({
         snapshot: { ...currentSnapshot, project: response.project, revision: response.savedRevision },
         ...(storeSyncFailed ? {
           warnings: ['位图已保存到项目，但素材库界面状态未能同步；已停止后续路由。'],
+          requiresRecovery: true,
           stopFollowingRoutes: true,
         } : {}),
-        ...(resultItems.some((item) => item.status === 'failed') ? { stopFollowingRoutes: true } : {}),
+        ...(selectedMediaIds.some((id) => !resultsByMediaId.has(id)) ? { requiresRecovery: true } : {}),
       };
     } catch (error) {
       const message = error instanceof Error ? error.message : '位图导入结果无法确认。';
@@ -597,6 +578,7 @@ export function FlaCompatibilityReviewSession({
         items: items.map((item) => ({ ...item, status: 'failed' as const, message })),
         snapshot: currentSnapshot,
         warnings: ['位图提交结果无法确认；为避免重复写入，已停止后续路由。请检查素材库。'],
+        requiresRecovery: true,
         stopFollowingRoutes: true,
       };
     }
@@ -619,17 +601,17 @@ export function FlaCompatibilityReviewSession({
       (item.kind === 'snapshot' && snapshotImportRunnerRef.current !== null) ||
       (item.kind === 'sequence' && sequenceImportRunnerRef.current !== null));
   }, [graphicInstanceImporting, importRunnerRevision, recoveryRequired, renderTerminalState, snapshot, snapshotWorkInProgress, sequenceWorkInProgress, unifiedImportRunning]);
-  const canImportSelected = canImportItems(selectedUnifiedItems);
-  const focusedSingleCandidate = !multiSelectMode && focusedCandidate?.selectable &&
-    (focusedCandidate.kind === 'raster' ||
-      (focusedCandidate.kind === 'snapshot' && (onDemandKeys.has(focusedCandidate.identityKey) || focusedCandidate.operation.target.frameCount <= 1)))
+  const hasEligibleSelection = unifiedCandidates.some(candidate => candidate.checked && candidate.selectable);
+  const canImportSelected = hasEligibleSelection && canImportItems(selectedUnifiedItems);
+  const focusedSingleCandidate = selectedCount === 0 && focusedCandidate?.selectable &&
+    (focusedCandidate.kind === 'raster' || focusedCandidate.kind === 'snapshot')
     ? focusedCandidate
     : null;
   const focusedSingleItem = focusedSingleCandidate
     ? describeFlaUnifiedCandidate(focusedSingleCandidate)
     : null;
   const canImportFocused = focusedSingleItem ? canImportItems([focusedSingleItem]) : false;
-  const focusedSequenceItem = !multiSelectMode && focusedSequenceCandidate?.selectable
+  const focusedSequenceItem = selectedCount === 0 && focusedCandidate?.kind === 'sequence' && focusedSequenceCandidate?.selectable
     ? describeFlaUnifiedCandidate(focusedSequenceCandidate)
     : null;
   const canImportFocusedSequence = focusedSequenceItem
@@ -645,7 +627,7 @@ export function FlaCompatibilityReviewSession({
     requestedItems: readonly FlaUnifiedImportItem[] = selectedUnifiedItems,
   ): Promise<void> => {
     const items = [...requestedItems];
-    if (!snapshot || !canImportItems(items) || unifiedImportRunningRef.current || graphicImportRunningRef.current) return;
+    if (!snapshot || !canImportItems(items) || mediaWriteRef.current || unifiedImportRunningRef.current || graphicImportRunningRef.current) return;
     cancelAfterCurrentRef.current = false;
     unifiedImportRunningRef.current = true;
     const hasAnimation = items.some((item) => item.kind === 'sequence');
@@ -668,13 +650,20 @@ export function FlaCompatibilityReviewSession({
         shouldCancel: () => cancelAfterCurrentRef.current,
         onStopActionAvailabilityChange: setStopAfterCurrentAvailable,
       });
+      if (receipt.requiresRecovery) requireRecovery();
       setImportReceipt(receipt);
-      setCheckedCandidates(new Map());
+      const unavailableSnapshots = new Set(unifiedCandidates.filter(candidate =>
+        candidate.kind === 'snapshot' && candidate.discovered && !candidate.selectable,
+      ).map(flaUnifiedCandidateSelectionKey));
+      setCheckedCandidates(current => receipt.requiresRecovery ? new Map() : new Map(
+        [...current].filter(([key]) => unavailableSnapshots.has(key)),
+      ));
       setSelectedOnly(false);
     } catch (error) {
       const message = error instanceof Error
         ? `导入结果无法确认：${error.message}`
         : '导入结果无法确认；请检查素材库后再处理。';
+      requireRecovery();
       const itemsWithFailure = items.map((item) => ({ ...item, status: 'failed' as const, message }));
       setImportReceipt({
         selectedCount: items.length,
@@ -688,6 +677,7 @@ export function FlaCompatibilityReviewSession({
           duplicateAssets: 0,
         },
         partial: true,
+        requiresRecovery: true,
         cancelled: false,
         warnings: ['导入结果无法确认；为避免重复写入，已清除本次勾选，请先检查素材库。'],
         snapshot,
@@ -712,20 +702,20 @@ export function FlaCompatibilityReviewSession({
   };
 
   const closeSession = (): void => {
-    if (phase === 'committing' || unifiedImportRunningRef.current || graphicImportRunningRef.current ||
+    if (phase === 'committing' || mediaWriteRef.current || unifiedImportRunningRef.current || graphicImportRunningRef.current ||
         renderTerminalState !== 'active') return;
     onClose();
   };
 
   const changeReviewRoute = (route: 'assets' | 'graphic' | 'sound' | 'video'): void => {
-    if (phase === 'committing' || unifiedImportRunningRef.current || graphicImportRunningRef.current ||
+    if (phase === 'committing' || mediaWriteRef.current || unifiedImportRunningRef.current || graphicImportRunningRef.current ||
         renderTerminalState !== 'active') return;
     setReviewRoute(route);
   };
 
   const updateGraphicImporting = useCallback((importing: boolean): boolean => {
     if (importing) {
-      if (recoveryRequiredRef.current || unifiedImportRunningRef.current || graphicImportRunningRef.current) return false;
+      if (recoveryRequiredRef.current || mediaWriteRef.current || unifiedImportRunningRef.current || graphicImportRunningRef.current) return false;
       graphicImportRunningRef.current = true;
     } else {
       graphicImportRunningRef.current = false;
@@ -737,13 +727,13 @@ export function FlaCompatibilityReviewSession({
   useEffect(() => {
     if (phase !== 'inspecting' && (!ir || !sessionId)) return undefined;
     const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key !== 'Escape') return;
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
       event.preventDefault();
       event.stopPropagation();
       closeSession();
     };
-    document.addEventListener('keydown', onKeyDown, true);
-    return () => document.removeEventListener('keydown', onKeyDown, true);
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
   }, [closeSession, ir, phase, sessionId]);
 
   if (phase === 'inspecting') {
@@ -798,11 +788,11 @@ export function FlaCompatibilityReviewSession({
   }
 
   const closeLocked = phase === 'committing' || unifiedImportRunning || graphicInstanceImporting ||
-    unifiedImportRunningRef.current || graphicImportRunningRef.current || renderTerminalState !== 'active';
+    mediaWriteRef.current || unifiedImportRunningRef.current || graphicImportRunningRef.current || renderTerminalState !== 'active';
   const snapshotPreview = (
     <FlaStaticSnapshotReview
       active={reviewRoute === 'assets'}
-      deferPreviewScan={structureOnly && !snapshotScanRequested}
+      viewportCandidateIdentities={viewportCandidateIdentities}
       key={sessionId + ':' + ir.source.sha256 + ':snapshot'}
       checkedCandidateKeys={checkedCandidateKeys}
       importLocked={selectionLocked}
@@ -839,7 +829,7 @@ export function FlaCompatibilityReviewSession({
       sourceSequenceStart={sourceSequenceStart}
       showUnifiedSequencePreview={showGeneratedSequencePreview}
       selectedOnlyView={selectedOnly}
-      multiSelectMode={multiSelectMode}
+      multiSelectMode={selectedCount > 0}
       canImportSingle={canImportFocusedSequence}
       onImportSingle={() => {
         if (focusedSequenceItem) void runImportAction([focusedSequenceItem]);
@@ -919,6 +909,9 @@ export function FlaCompatibilityReviewSession({
           >
             <DecorativeIcon icon={X} />
           </button>
+          {recoveryRequired ? <p className="fla-c03-recovery-notice" role="alert">
+            请先核对工程及已保存结果。此 FLA 会话已停止正式导入。{recoveryMessage}
+          </p> : null}
         </header>
 
         <div
@@ -930,10 +923,10 @@ export function FlaCompatibilityReviewSession({
           role="tabpanel"
         >
         <FlaUnifiedWorkbench
-          candidates={workbenchCandidates}
+          key={sessionId + ':' + ir.source.sha256}
+          candidates={unifiedCandidates}
           allCandidates={unifiedCandidates}
           focusedCandidateIdentityKey={focusedCandidateIdentityKey}
-          multiSelectMode={multiSelectMode}
           searchText={searchText}
           selectedOnly={selectedOnly}
           selectedCount={selectedCount}
@@ -943,8 +936,6 @@ export function FlaCompatibilityReviewSession({
           importKind={unifiedImportKind}
           stopAfterCurrentAvailable={stopAfterCurrentAvailable}
           stopAfterCurrentRequested={stopAfterCurrentRequested}
-          bulkConfirmationOpen={bulkConfirmationOpen}
-          newEligibleCount={newEligibleCandidates.length}
           progress={catalogProgress}
           receipt={importReceipt}
           singleModeSummary={singleModeSummary}
@@ -966,55 +957,68 @@ export function FlaCompatibilityReviewSession({
                 initialOpen={sourceFrameDisclosure.current.get(sourceKey)}
                 onOpenChange={(open) => sourceFrameDisclosure.current.set(sourceKey, open)}
                 onChooseFrame={focusSourceFrame}
-                onStartSequence={sourceSequence(target)?.supported ? startSourceSequence : undefined}
+                onStartSequence={sourceSequence(target) ? startSourceSequence : undefined}
               />;
             })() : undefined}
+          onViewportCandidates={setViewportCandidateIdentities}
           onSearchTextChange={(value) => {
             setSearchText(value);
           }}
-          onToggleMultiSelectMode={toggleMultiSelectMode}
           onToggleSelectedOnly={() => {
-            setBulkConfirmationOpen(false);
+
             setSelectedOnly((current) => !current);
           }}
           onFocusCandidate={focusUnifiedCandidate}
           onToggleCandidate={(candidate, checked) => {
-            toggleUnifiedCandidate(describeFlaUnifiedCandidate(candidate), checked);
+            if (!selectionLocked && (!checked || candidate.selectable)) toggleUnifiedCandidate(describeFlaUnifiedCandidate(candidate), checked);
           }}
           onSelectCurrentResults={selectCurrentResults}
-          onConfirmBulkSelection={confirmCurrentResults}
-          onCancelBulkSelection={() => setBulkConfirmationOpen(false)}
+          onSelectRange={(items) => {
+            if (!selectionLocked) checkUnifiedCandidates(items.map(describeFlaUnifiedCandidate));
+          }}
           onClearSelection={clearAllUnifiedCandidates}
           onImport={() => void runImportAction()}
+          onRetryItem={(key) => {
+            if (selectionLocked || !importReceipt || importReceipt.requiresRecovery ||
+                !importReceipt.items.some((item) => item.key === key && item.status === 'failed')) return;
+            const candidate = unifiedCandidates.find((item) => item.selectable && flaUnifiedCandidateSelectionKey(item) === key);
+            if (candidate) void runImportAction([describeFlaUnifiedCandidate(candidate)]);
+          }}
+          retryableKeys={new Set(unifiedCandidates.filter((item) => item.selectable).map(flaUnifiedCandidateSelectionKey))}
           onImportFocused={() => {
             if (focusedSingleItem) void runImportAction([focusedSingleItem]);
           }}
           onStopAfterCurrent={requestStopAfterCurrent}
         />
         </div>
-        {reviewRoute === 'sound' && ir.sounds?.length ? (
+        {ir.sounds?.length ? (
           <div aria-labelledby="fla-review-sound-tab-control" className="fla-c03-review-route-panel"
-            id="fla-review-sound-panel" role="tabpanel">
-            <FlaSoundReview key={sessionId} sessionId={sessionId} sounds={ir.sounds}
+            id="fla-review-sound-panel" role="tabpanel" hidden={reviewRoute !== 'sound'}>
+            <FlaSoundReview key={sessionId} sessionId={sessionId} enabled={reviewRoute === 'sound'} sounds={ir.sounds}
               timelines={ir.timelines}
               symbolTimelines={ir.symbolTimelines}
               snapshot={snapshot} importing={phase === 'committing'}
               createPreviewUrl={(bytes, mimeType) => URL.createObjectURL(new Blob([bytes], { type: mimeType }))}
-              onImporting={(importing) => setPhase(importing ? 'committing' : 'ready')}
+              onImporting={updateMediaImporting}
+              writeLocked={selectionLocked}
+              onRecoveryRequired={requireRecovery}
               onImported={async (result) => { await onSoundImported?.(result); }}
               onSceneTimelineImported={(result) => { onSceneSoundTimelineImported?.(result); }} />
           </div>
         ) : null}
-        {reviewRoute === 'video' && ir.videos?.length ? (
+        {ir.videos?.length ? (
           <div aria-labelledby="fla-review-video-tab-control" className="fla-c03-review-route-panel"
-            id="fla-review-video-panel" role="tabpanel">
+            id="fla-review-video-panel" role="tabpanel" hidden={reviewRoute !== 'video'}>
             <FlaVideoReview
               key={sessionId}
               sessionId={sessionId}
+              enabled={reviewRoute === 'video'}
               videos={ir.videos}
               snapshot={snapshot}
               importing={phase === 'committing'}
-              onImporting={(importing) => setPhase(importing ? 'committing' : 'ready')}
+              onImporting={updateMediaImporting}
+              writeLocked={selectionLocked}
+              onRecoveryRequired={requireRecovery}
             />
           </div>
         ) : null}
@@ -1038,7 +1042,7 @@ export function FlaCompatibilityReviewSession({
               onGraphicCharacterCreated?.(result);
             }}
             onImportingChange={updateGraphicImporting}
-            onRecoveryRequired={() => { recoveryRequiredRef.current = true; setRecoveryRequired(true); }}
+            onRecoveryRequired={requireRecovery}
             sessionId={sessionId}
             source={{ basename: ir.source.basename, sha256: ir.source.sha256 }}
             targetLookupPending={catalogProgress.phase === 'loading' || catalogProgress.phase === 'scanning'}

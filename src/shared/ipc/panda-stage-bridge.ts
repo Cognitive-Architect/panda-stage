@@ -89,6 +89,7 @@ export interface PandaStageBridge {
   };
   readonly projectResourceImport: {
     chooseSource: ContractInvoke<typeof projectResourceImportInvoke.chooseSource>;
+    readVisual: ContractInvoke<typeof projectResourceImportInvoke.readVisual>;
     preview: ContractInvoke<typeof projectResourceImportInvoke.preview>;
     apply: ContractInvoke<typeof projectResourceImportInvoke.apply>;
     readAppearance: ContractInvoke<typeof projectResourceImportInvoke.readAppearance>;
@@ -147,6 +148,8 @@ export interface PandaStageBridge {
     cancelSoundPreview: ContractInvoke<typeof flaInvoke.cancelSoundPreview>;
     importSound: ContractInvoke<typeof flaInvoke.importSound>;
     importSceneSoundTimeline: ContractInvoke<typeof flaInvoke.importSceneSoundTimeline>;
+    previewVideo: ContractInvoke<typeof flaInvoke.previewVideo>;
+    cancelVideoPreview: ContractInvoke<typeof flaInvoke.cancelVideoPreview>;
     importVideo: ContractInvoke<typeof flaInvoke.importVideo>;
     previewRaster(sessionId: string, mediaId: string): Promise<ContractResponse<typeof flaInvoke.previewRaster>>;
     commitSelected: ContractInvoke<typeof flaInvoke.commitSelected>;

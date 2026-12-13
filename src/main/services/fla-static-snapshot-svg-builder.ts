@@ -47,12 +47,15 @@ import { applyFlaRgbaTransform, isFlaRgbaTransform, type FlaRgbaTransform } from
 import { planFlaScale9Slices } from '../../shared/fla-scale9';
 import type {
   FlaRenderableTargetCatalogRole,
+  FlaRenderableTargetDescriptor,
+  FlaRenderableTargetDirectoryPage,
+  FlaRenderableTargetDirectoryQuery,
   FlaRenderTarget,
   FlaSourceFrameSuggestion,
   FlaSourceFrameSuggestionQuery,
   FlaStaticSnapshotPreviewErrorCode,
 } from '../../shared/fla-static-snapshot-api';
-import { FLA_SOURCE_FRAME_SUGGESTION_PAGE_SIZE, FLA_STATIC_SNAPSHOT_LIMITS } from '../../shared/fla-static-snapshot-api';
+import { FLA_RENDERABLE_TARGET_DIRECTORY_PAGE_SIZE, FLA_SOURCE_FRAME_SUGGESTION_PAGE_SIZE, FLA_STATIC_SNAPSHOT_LIMITS } from '../../shared/fla-static-snapshot-api';
 import {
   finishIssue762Profile,
   startIssue762Profile,
@@ -170,6 +173,7 @@ export interface BuildCatalogSuccess {
     unsupportedReason?: string;
   }>;
   omittedCandidateCount: number;
+  directory?: FlaRenderableTargetDirectoryPage;
   frameSuggestions?: { items: FlaSourceFrameSuggestion[]; hasMore: boolean };
   // Brief beginner-facing summary, e.g.
   // "这个 FLA 有 1 个可渲染图形。"
@@ -2707,6 +2711,118 @@ function listSourceFrameSuggestions(
   return { items: suggestions.slice(query.offset, end), hasMore: suggestions.length > end };
 }
 
+interface DirectoryEntry {
+  readonly descriptor: FlaRenderableTargetDescriptor;
+  readonly searchText: string;
+}
+
+export type FlaRenderableTargetDirectory = readonly DirectoryEntry[];
+
+export function queryRenderableTargetDirectory(
+  directory: FlaRenderableTargetDirectory,
+  query: FlaRenderableTargetDirectoryQuery,
+): FlaRenderableTargetDirectoryPage {
+  const search = query.search.trim().toLocaleLowerCase('en-US');
+  const items: FlaRenderableTargetDescriptor[] = [];
+  let total = 0;
+  for (const entry of directory) {
+    if (search && !entry.searchText.includes(search)) continue;
+    if (total >= query.offset && items.length < FLA_RENDERABLE_TARGET_DIRECTORY_PAGE_SIZE) {
+      items.push(entry.descriptor);
+    }
+    total += 1;
+  }
+  return { items, total, hasMore: total > query.offset + items.length };
+}
+
+/** Lightweight discovery: use authored spans and source identities without resolving or drawing them. */
+export async function buildRenderableTargetDirectory(
+  bytes: Uint8Array,
+  source: FlaStaticSnapshotDisplaySource,
+  includeAuthoredStates: boolean,
+  execution: FlaStaticSnapshotDisplaySourceExecution,
+): Promise<FlaRenderableTargetDirectory | null> {
+  const entries: DirectoryEntry[] = [];
+  const sourceDigest = crypto.createHash('sha256').update(bytes).update('\u0000', 'utf8');
+  const targetId = (logicalKey: string) =>
+    'fla-render-target-' + sourceDigest.copy().update(logicalKey, 'utf8').digest('hex');
+  const scene = source.sceneTimelines[0];
+  if (scene && scene.frameCount > 0) {
+    const frameCount = Math.min(100_000, scene.playbackFrameCount ?? scene.frameCount);
+    const frameIndex = Math.min(frameCount - 1, scene.frameContext.layers.some((layer) =>
+      layer.visible && layer.elements.length > 0) ? 0 : scene.laterCoverFrameIndices?.[0] ?? 0);
+    const target: FlaRenderTarget = {
+      renderTargetId: targetId('scene\u0000timeline\u0000' + scene.index),
+      kind: 'scene', userLabel: `主场景 · 第 ${frameIndex + 1} 帧`,
+      sourceTimelineIndex: scene.index, frameCount, selectedFrameIndex: frameIndex,
+      compatibility: ['unknown'],
+    };
+    entries.push({ descriptor: { target, catalogRole: 'scene' }, searchText: target.userLabel });
+  }
+  const references: VisibleSceneGraphicReference[] = [];
+  for (const layer of scene?.frameContext.layers ?? []) {
+    if (layer.visible) collectVisibleSceneGraphicReferences(layer.elements, references);
+  }
+  const referencedFrames = new Map<string, Set<number>>();
+  for (const { libraryItemName, selectedFrameIndex } of references) {
+    if (selectedFrameIndex === null) continue;
+    const indices = referencedFrames.get(libraryItemName) ?? new Set<number>();
+    indices.add(selectedFrameIndex);
+    referencedFrames.set(libraryItemName, indices);
+  }
+
+  type Symbol = (typeof source.graphicSymbols)[number];
+  const byName = new Map<string, Symbol | null>();
+  for (const symbol of source.graphicSymbols) {
+    byName.set(symbol.sourceLibraryItemName, byName.has(symbol.sourceLibraryItemName) ? null : symbol);
+  }
+  // Scene roots first, then nested Graphics, keeping the parser's order inside each group.
+  const symbols = [...byName.values()].filter((symbol): symbol is Symbol =>
+    Boolean(symbol?.hasPotentialDisplayElements));
+  symbols.sort((a, b) =>
+    Number(referencedFrames.has(b.sourceLibraryItemName)) - Number(referencedFrames.has(a.sourceLibraryItemName)) ||
+    Number(b.hasNestedSymbol) - Number(a.hasNestedSymbol));
+  for (let index = 0; index < symbols.length; index += 1) {
+    if (index % 32 === 0) {
+      await execution.yieldToEventLoop();
+      if (!execution.shouldContinue()) return null;
+    }
+    const symbol = symbols[index]!;
+    const namesByFrame = new Map<number, Set<string>>();
+    const frameCount = Math.min(100_000, Math.max(1, symbol.frameCount));
+    if (includeAuthoredStates) {
+      for (const layer of symbol.frameSpanIndex.layers) {
+        for (const span of layer.spans) {
+          const label = readFlaSourceFrameLabel(span.sourceFrame.attributes);
+          if ((!layer.visible && !label) || span.index >= frameCount) continue;
+          const names = namesByFrame.get(span.index) ?? new Set<string>();
+          if (label) names.add(label.text);
+          namesByFrame.set(span.index, names);
+        }
+      }
+    }
+    if (!namesByFrame.size) namesByFrame.set(0, new Set());
+    // Never generate candidates for in-between frame numbers. Valid arbitrary
+    // frames remain addressable via the existing source-frame control.
+    for (const [frameIndex, names] of [...namesByFrame].sort(([a], [b]) => a - b)) {
+      const target: FlaRenderTarget = {
+        renderTargetId: targetId('graphic-symbol\u0000' + symbol.sourceLibraryItemName + '\u0000' + symbol.userLabel +
+          (frameIndex === 0 ? '' : '\u0000frame\u0000' + frameIndex)),
+        kind: 'graphic-symbol', userLabel: symbol.userLabel,
+        sourceLibraryItemName: symbol.sourceLibraryItemName, selectedFrameIndex: frameIndex,
+        ...(names.size ? { suggestedFrameName: [...names][0] } : {}),
+        frameCount, compatibility: ['unknown'],
+      };
+      const catalogRole = referencedFrames.get(symbol.sourceLibraryItemName)?.has(frameIndex)
+        ? 'scene-referenced-graphic' : 'graphic-state';
+      entries.push({ descriptor: { target, catalogRole, ...(names.size ? { sourceFrameLabels: [...names] } : {}) }, searchText: [
+        symbol.userLabel, symbol.sourceLibraryItemName, ...names, `第 ${frameIndex + 1} 帧`,
+      ].join(' ').toLocaleLowerCase('en-US') });
+    }
+  }
+  return execution.shouldContinue() ? entries : null;
+}
+
 // ---- Public catalog builder ----
 export async function buildRenderableTargetCatalog(
   bytes: Uint8Array,
@@ -3055,6 +3171,10 @@ export async function buildSvgForRenderTarget(
   const resolved = resolveTargetDisplayList(source, target);
   if (!resolved.ok) return resolved;
   finishIssue762Profile('fla.preview.display-list-resolve', resolveStartedAt, details);
+  if (target.compatibility.includes('unknown') &&
+      catalogSupportReason(resolved.shapeBlocks, resolved.displayList, resolveBitmapMedia, true, resolved.staticTextBlocks).isBlank) {
+    return { ok: false, code: 'TARGET_EMPTY', message: '此源帧没有可见内容。' };
+  }
   const svgStartedAt = startIssue762Profile();
   const result = buildSvgForResolvedDisplayList({
     displayList: resolved.displayList,

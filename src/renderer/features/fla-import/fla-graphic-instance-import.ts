@@ -13,7 +13,7 @@ import type {
 } from '../../stores/EditorProjectStore';
 
 export class FlaGraphicImportError extends Error {
-  constructor(readonly code: FlaGraphicInstanceCommitErrorCode, message: string) {
+  constructor(readonly code: FlaGraphicInstanceCommitErrorCode | 'OUTCOME_UNKNOWN', message: string) {
     super(message);
     this.name = 'FlaGraphicImportError';
   }
@@ -27,7 +27,7 @@ export type EditableFlaGraphicInstancePreview = Extract<
 export type ImportFlaGraphicInstance = (
   preview: EditableFlaGraphicInstancePreview,
   unitId: string,
-) => Promise<void>;
+) => Promise<void | 'imported' | 'duplicate'>;
 
 export type FlaGraphicInstanceCommitSuccess = Extract<
   FlaGraphicInstanceCommitResponse,
@@ -101,6 +101,8 @@ export async function commitFlaGraphicInstanceWithLease(
         poseIdentity: preview.poseIdentity,
         unitId,
       },
+    }).catch(error => {
+      throw new FlaGraphicImportError('OUTCOME_UNKNOWN', error instanceof Error ? error.message : '元件提交结果无法确认。');
     });
     if (!response.ok) {
       throw new FlaGraphicImportError(response.error.code, response.error.message);
@@ -112,19 +114,18 @@ export async function commitFlaGraphicInstanceWithLease(
       response.baseRevision !== lease.revision
     ) {
       throw new FlaGraphicImportError(
-        'STALE_PROJECT_REVISION',
+        'OUTCOME_UNKNOWN',
         options.mismatchedSessionMessage,
       );
     }
-    if (response.projectChanged) {
-      store.acceptSavedProjectCommand(
-        lease,
-        response.project,
-        response.savedRevision,
-        options.commandLabel,
-      );
-    } else {
-      store.markSaved(response.project, response.savedRevision);
+    try {
+      if (response.projectChanged) {
+        store.acceptSavedProjectCommand(lease, response.project, response.savedRevision, options.commandLabel);
+      } else {
+        store.markSaved(response.project, response.savedRevision);
+      }
+    } catch (error) {
+      throw new FlaGraphicImportError('OUTCOME_UNKNOWN', error instanceof Error ? error.message : '元件已经提交，但编辑器未能同步。');
     }
     return response;
   } finally {

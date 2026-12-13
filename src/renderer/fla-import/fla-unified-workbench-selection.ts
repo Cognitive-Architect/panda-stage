@@ -1,8 +1,6 @@
 import { flaUnifiedCandidateSelectionKey, type FlaUnifiedImportItem } from './fla-unified-import';
 import type { FlaWorkbenchCandidate } from './fla-workbench-candidates';
 
-export const FLA_UNIFIED_BULK_CONFIRM_THRESHOLD = 50;
-
 export function matchesFlaUnifiedCandidateSearch(
   candidate: FlaWorkbenchCandidate,
   searchText: string,
@@ -26,18 +24,18 @@ export function filterFlaUnifiedCandidates(
 }
 
 /**
- * Keep checks across preview focus and filtering. A check is removed only
- * when that same import kind no longer has a currently selectable operation.
+ * Keep checks across preview focus and filtering. The route chooses which identities
+ * still exist: a metadata-only snapshot can remain checked after its preview fails.
  */
 export function reconcileFlaUnifiedSelection(
   current: Map<string, FlaUnifiedImportItem>,
   kind: FlaUnifiedImportItem['kind'],
-  currentSelectableKeys: ReadonlySet<string>,
+  retainedKeys: ReadonlySet<string>,
 ): Map<string, FlaUnifiedImportItem> {
   let changed = false;
   const next = new Map<string, FlaUnifiedImportItem>();
   for (const [key, item] of current) {
-    if (item.kind === kind && !currentSelectableKeys.has(key)) {
+    if (item.kind === kind && !retainedKeys.has(key)) {
       changed = true;
       continue;
     }
@@ -64,8 +62,4 @@ export function newSelectableFlaUnifiedCandidates(
     seen.add(key);
     return true;
   });
-}
-
-export function requiresFlaBulkSelectionConfirmation(newCandidateCount: number): boolean {
-  return newCandidateCount > FLA_UNIFIED_BULK_CONFIRM_THRESHOLD;
 }
