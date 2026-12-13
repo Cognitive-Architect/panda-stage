@@ -51,6 +51,7 @@ describe('IPC channel registry', () => {
       'export:cancel-job',
       'export:reveal-output',
       'export:job-update',
+      'export-preparation:probe',
       'export-preparation:select-output',
       'export-preparation:start',
       'export-preparation:cancel',
