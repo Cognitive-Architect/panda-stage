@@ -19,11 +19,13 @@ const commandOptions = new Map<string, z.ZodType>(
 );
 function describeCommand(name: string) {
   const discovery = discoveryNames.has(name);
-  const category = discovery ? 'discovery' : name === 'state' ? 'read'
+  const category = discovery ? 'discovery' : (name === 'state' || name === 'query') ? 'read'
+    : name.startsWith('project.') ? 'lifecycle'
+    : name === 'navigate' ? 'interactive'
     : name === 'batch' || name === 'sequence' ? 'group'
     : name === 'recipe.preview' || name === 'character.appearance.source' ? 'interactive'
     : name.endsWith('.plan') ? 'plan' : 'edit';
-  return { name, category, requiresProject: !discovery, requiresEditor: !discovery };
+  return { name, category, requiresProject: !discovery && name !== 'query' && !name.startsWith('project.'), requiresEditor: !discovery };
 }
 
 const failure = (code: FailureCode, message: string): DesktopAutomationResult => ({ ok: false, code, message });
@@ -110,10 +112,14 @@ export async function startDesktopAutomation(options: {
           result = { ok: true, data: { ...identity, commands: [...commandOptions.keys()].map(describeCommand) } };
         } else {
           const schema = commandOptions.get(command.command);
-          result = schema
-            ? { ok: true, data: { ...identity, command: command.command, ...describeCommand(command.command),
-              schema: z.toJSONSchema(schema, { io: 'input', unrepresentable: 'any', target: 'draft-2020-12' }) } }
-            : failure('INVALID_REQUEST', 'Unknown command. Call capabilities to list this version’s commands.');
+          try {
+            result = schema
+              ? { ok: true, data: { ...identity, command: command.command, ...describeCommand(command.command),
+                schema: z.toJSONSchema(schema, { io: 'input', unrepresentable: 'any', target: 'draft-2020-12' }) } }
+              : failure('INVALID_REQUEST', 'Unknown command. Call capabilities to list this version’s commands.');
+          } catch {
+            result = failure('COMMAND_FAILED', 'The command schema could not be described by this build.');
+          }
         }
         socket.end(`${JSON.stringify(result)}\n`);
         return;

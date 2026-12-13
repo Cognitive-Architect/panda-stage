@@ -73,6 +73,9 @@ it('discovers a live session and describes real commands without a project or re
     expect(capabilities.data.commands).toContainEqual({
       name: 'dialogue.update', category: 'edit', requiresProject: true, requiresEditor: true,
     });
+    for (const name of ['project.create', 'batch', 'script.apply']) {
+      expect(await run('help', name)).toMatchObject({ ok: true, data: { command: name, schema: { type: 'object' } } });
+    }
     const inputPath = path.join(dir, '帮助 参数.json');
     await writeFile(inputPath, JSON.stringify({ command: 'dialogue.update' }), 'utf8');
     const help = await run('help', '--params-file', inputPath);

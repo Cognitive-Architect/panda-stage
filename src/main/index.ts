@@ -479,8 +479,9 @@ async function initialize(): Promise<void> {
       if (!unsavedCloseController || !autosaveService) {
         throw new Error('Unsaved changes guard is unavailable.');
       }
-      autosaveService.track(request);
-      return unsavedCloseController.requestSwitch(request);
+      const { choice, ...snapshot } = request;
+      autosaveService.track(snapshot);
+      return unsavedCloseController.requestSwitch(snapshot, choice);
     },
     onProjectAccessed: (document) =>
       recentProjectsService.record(document).then(() => undefined),

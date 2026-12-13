@@ -52,6 +52,7 @@ export function createUnsavedCloseDialogOptions(
 
 export class UnsavedCloseController {
   private inFlight: Promise<UnsavedChangesResolution> | null = null;
+  private explicitSwitchInFlight = false;
 
   constructor(
     private readonly dependencies: UnsavedCloseControllerDependencies,
@@ -77,8 +78,9 @@ export class UnsavedCloseController {
 
   requestSwitch(
     project: AutosaveTrackRequest,
+    choice?: Exclude<UnsavedCloseChoice, 'cancel'>,
   ): Promise<Exclude<UnsavedChangesResolution, 'clean'>> {
-    return this.request(project, 'switch').then((resolution) => {
+    return this.request(project, 'switch', choice).then((resolution) => {
       if (resolution === 'clean') {
         throw new Error('A project-switch guard requires a dirty project.');
       }
@@ -89,10 +91,15 @@ export class UnsavedCloseController {
   private request(
     project: AutosaveTrackRequest | null,
     intent: UnsavedChangesIntent,
+    choice?: UnsavedCloseChoice,
   ): Promise<UnsavedChangesResolution> {
-    if (this.inFlight) return this.inFlight;
-    const operation = this.run(project, intent).finally(() => {
-      if (this.inFlight === operation) this.inFlight = null;
+    if (this.inFlight) return choice || this.explicitSwitchInFlight ? Promise.resolve('cancelled') : this.inFlight;
+    this.explicitSwitchInFlight = Boolean(choice);
+    const operation = this.run(project, intent, choice).finally(() => {
+      if (this.inFlight === operation) {
+        this.inFlight = null;
+        this.explicitSwitchInFlight = false;
+      }
     });
     this.inFlight = operation;
     return operation;
@@ -101,9 +108,10 @@ export class UnsavedCloseController {
   private async run(
     project: AutosaveTrackRequest | null,
     intent: UnsavedChangesIntent,
+    selectedChoice?: UnsavedCloseChoice,
   ): Promise<UnsavedChangesResolution> {
     if (!project) return 'clean';
-    const choice = await this.dependencies.prompt(project, intent);
+    const choice = selectedChoice ?? await this.dependencies.prompt(project, intent);
     if (choice === 'cancel') return 'cancelled';
     if (choice === 'discard') {
       try {

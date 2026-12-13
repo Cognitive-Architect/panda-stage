@@ -8,8 +8,10 @@ import type { GenesisScriptActions } from '../features/shots/GenesisScriptContex
 import { executeCharacterAppearanceAutomation } from './characterAppearanceAutomation';
 import { executeGenesisScriptCommand } from './desktopAutomationGenesis';
 import { executeDesktopAutomation } from './desktopAutomationCommands';
+import { executeDesktopProjectLifecycle, type DesktopProjectLifecycle } from './desktopAutomationLifecycle';
+import { getDesktopAutomationPauseGeneration, isDesktopAutomationPaused, subscribeDesktopAutomationPause } from './desktopAutomationPause';
 
-type EditorState = { genesisScript?: GenesisScriptActions | null; isBusy: () => boolean; previewDraft: (project: Project, shotId: string) => boolean };
+type EditorState = { canNavigate?: () => boolean; lifecycle?: DesktopProjectLifecycle; genesisScript?: GenesisScriptActions | null; isBusy: () => boolean; previewDraft: (project: Project, shotId: string) => boolean };
 
 /** Commands share the live editor and wait for locally started gestures to finish. */
 export function useDesktopAutomation(state: EditorState): void {
@@ -24,7 +26,11 @@ export function useDesktopAutomation(state: EditorState): void {
     let htmlDrag = false;
     let dispatching = false;
     let disposed = false;
-    const canCommit = () => !disposed && !pointers.size && !htmlDrag && !latest.current.isBusy();
+    function rejectPaused(request: DesktopAutomationRendererRequest): void {
+      bridge?.respond({ requestId: request.requestId, result: {
+        ok: false, code: 'PAUSED', message: 'Desktop automation is paused. Resume it in the desktop tool drawer and read the current revision.',
+      } });
+    }
     let timer: number | undefined;
 
     function schedule(delay = 0): void {
@@ -41,9 +47,20 @@ export function useDesktopAutomation(state: EditorState): void {
           return;
         }
         queue.shift();
-        const { genesisScript } = latest.current;
+        const pauseGeneration = getDesktopAutomationPauseGeneration();
+        const canCommit = () => !disposed && !pointers.size && !htmlDrag && !latest.current.isBusy() &&
+          !isDesktopAutomationPaused() && pauseGeneration === getDesktopAutomationPauseGeneration();
+        const { genesisScript, lifecycle, canNavigate } = latest.current;
+        if (!expired && request.command.name === 'navigate' && canNavigate && !canNavigate()) {
+          bridge?.respond({ requestId: request.requestId,
+            result: { ok: false, code: 'UNAVAILABLE', message: 'Close the current preview or stop playback before navigating.' } });
+          continue;
+        }
         const name = request.command.name;
-        const asynchronous = name === 'character.appearance.plan' || name === 'character.appearance.apply' || name === 'character.appearance.source'
+        const asynchronous = lifecycle && (request.command.name === 'project.create' || request.command.name === 'project.open' || request.command.name === 'project.close')
+          ? executeDesktopProjectLifecycle(request, request.command, lifecycle, canCommit, () =>
+            !disposed && !isDesktopAutomationPaused() && pauseGeneration === getDesktopAutomationPauseGeneration())
+          : name === 'character.appearance.plan' || name === 'character.appearance.apply' || name === 'character.appearance.source'
           ? executeCharacterAppearanceAutomation(request, canCommit, undefined, genesisScript ?? undefined)
           : genesisScript && (name === 'script.plan' || name === 'script.apply')
             ? executeGenesisScriptCommand(request, genesisScript, canCommit)
@@ -57,6 +74,9 @@ export function useDesktopAutomation(state: EditorState): void {
           dispatching = true;
           void asynchronous.then(result => {
             if (!disposed) bridge?.respond({ requestId: request.requestId, result });
+          }, () => {
+            if (!disposed) bridge?.respond({ requestId: request.requestId,
+              result: { ok: false, code: 'COMMAND_FAILED', message: 'Desktop command failed. Read the current Project before retrying.' } });
           }).finally(() => {
             dispatching = false;
             if (!disposed) schedule();
@@ -87,16 +107,26 @@ export function useDesktopAutomation(state: EditorState): void {
     window.addEventListener('drop', onDragEnd, true);
     window.addEventListener('blur', onBlur);
     const unsubscribe = bridge.onRequest(request => {
-      if (request.command.name === 'state') {
+      if (request.command.name === 'state' || request.command.name === 'query') {
         bridge.respond({ requestId: request.requestId, result: executeDesktopAutomation(request, latest.current.previewDraft) });
+        return;
+      }
+      if (isDesktopAutomationPaused()) {
+        rejectPaused(request);
         return;
       }
       queue.push(request);
       schedule();
     });
 
+    const unsubscribePause = subscribeDesktopAutomationPause(() => {
+      if (isDesktopAutomationPaused()) {
+        for (const request of queue.splice(0)) rejectPaused(request);
+      }
+    });
     return () => {
       disposed = true;
+      unsubscribePause();
       unsubscribe();
       if (timer !== undefined) window.clearTimeout(timer);
       window.removeEventListener('pointerdown', onDown, true);

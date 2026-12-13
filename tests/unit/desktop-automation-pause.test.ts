@@ -1,0 +1,60 @@
+// @vitest-environment happy-dom
+import { act, createElement } from 'react';
+import { createRoot } from 'react-dom/client';
+import { expect, it, vi } from 'vitest';
+import { DesktopAutomationCard } from '../../src/renderer/shell/DesktopAutomationCard';
+import { useDesktopAutomation } from '../../src/renderer/shell/useDesktopAutomation';
+import type { DesktopAutomationRendererRequest } from '../../src/shared/desktop-automation-api';
+
+it('cancels queued edits from the tool drawer, keeps reads available and does not replay on resume', async () => {
+  const saved = window.pandaStage;
+  const respond = vi.fn();
+  let receive!: (request: DesktopAutomationRendererRequest) => void;
+  Object.defineProperty(window, 'pandaStage', { configurable: true, value: { desktopAutomation: {
+    status: async () => ({ protocol: 1, appVersion: '0.1.0', sessionFile: 'session.json', cliFile: 'panda-live.cjs' }),
+    onRequest: (handler: typeof receive) => { receive = handler; return () => undefined; },
+    respond,
+  } } });
+  const container = document.createElement('div');
+  document.body.append(container);
+  const root = createRoot(container);
+  let busy = true;
+  function Harness() {
+    useDesktopAutomation({ isBusy: () => busy, previewDraft: () => false });
+    return createElement(DesktopAutomationCard);
+  }
+  const base = { appVersion: '0.1.0', sessionId: crypto.randomUUID(), deadlineMs: Date.now() + 5000 };
+  const send = (command: DesktopAutomationRendererRequest['command']) => {
+    const requestId = crypto.randomUUID();
+    receive({ ...base, requestId, command });
+    return requestId;
+  };
+  const undo = { name: 'undo' as const, session: { sessionId: base.sessionId, projectId: crypto.randomUUID(), instanceId: 1 } };
+  const click = (text: string) => {
+    const button = [...container.querySelectorAll('button')].find(element => element.textContent === text);
+    expect(button).toBeDefined();
+    button!.click();
+  };
+  try {
+    await act(async () => { root.render(createElement(Harness)); });
+    const queued = send(undo);
+    expect(respond).not.toHaveBeenCalled();
+    await act(async () => { click('暂停自动化'); });
+    const next = send(undo);
+    const read = send({ name: 'query', target: { kind: 'project' } });
+    expect(respond.mock.calls.map(([value]) => [value.requestId, value.result.ok ? 'ok' : value.result.code]))
+      .toEqual([[queued, 'PAUSED'], [next, 'PAUSED'], [read, 'ok']]);
+    busy = false;
+    await act(async () => { click('恢复自动化'); });
+    expect(respond).toHaveBeenCalledTimes(3);
+    const afterResume = send(undo);
+    await vi.waitFor(() => expect(respond).toHaveBeenLastCalledWith({
+      requestId: afterResume, result: expect.objectContaining({ code: 'STALE_SESSION' }),
+    }));
+    expect(respond).toHaveBeenCalledTimes(4);
+  } finally {
+    await act(async () => { root.unmount(); });
+    container.remove();
+    Object.defineProperty(window, 'pandaStage', { configurable: true, value: saved });
+  }
+});

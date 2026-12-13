@@ -42,6 +42,7 @@ import type { Project } from '../../domain';
 import { projectDurationMs } from '../../domain/selectors/projectDuration';
 import {
   ProjectSessionController,
+  type AutomationProjectSwitchGuard,
   type ProjectSessionApi,
   type ProjectSessionSnapshot,
 } from '../features/recovery/ProjectSessionController';
@@ -293,12 +294,12 @@ export type EditorShellRestoreResult =
 
 interface SessionController {
   getSnapshot(): ProjectSessionSnapshot;
-  switchProject(projectRoot: string): Promise<ProjectSessionSnapshot>;
+  switchProject(projectRoot: string, automation?: AutomationProjectSwitchGuard): Promise<ProjectSessionSnapshot>;
   switchRecentProject(
     projectRoot: string,
     expectedProjectId: string,
   ): Promise<ProjectSessionSnapshot>;
-  closeProject(): Promise<ProjectSessionSnapshot>;
+  closeProject(check?: () => void): Promise<ProjectSessionSnapshot>;
   redetectRecovery?(): Promise<RecoveryDetectResponse>;
   clearRecoveryCandidate(ignored?: boolean): ProjectSessionSnapshot;
   dispose(): Promise<void>;
@@ -483,12 +484,12 @@ export class EditorShellSession {
     }
   }
 
-  async switchProject(projectRoot: string): Promise<ProjectSessionSnapshot> {
+  async switchProject(projectRoot: string, automation?: AutomationProjectSwitchGuard): Promise<ProjectSessionSnapshot> {
     this.store.assertProjectOperationIdle();
     await this.flushAutosave();
     this.store.assertProjectOperationIdle();
     const snapshot = await this.runControllerTransition(() =>
-      this.controller.switchProject(projectRoot),
+      automation ? this.controller.switchProject(projectRoot, automation) : this.controller.switchProject(projectRoot),
     );
     this.pendingAdoptedRecovery = null;
     this.lastQueuedAutosaveSnapshot = null;
@@ -519,14 +520,14 @@ export class EditorShellSession {
    * Closes the current project through the one owned session controller.
    * The window itself stays open; the native `×` guard is untouched.
    */
-  async closeProject(): Promise<ProjectSessionSnapshot> {
+  async closeProject(check?: () => void): Promise<ProjectSessionSnapshot> {
     this.store.assertProjectOperationIdle();
     await this.flushAutosave();
     this.store.assertProjectOperationIdle();
     this.pendingAdoptedRecovery = null;
     this.lastQueuedAutosaveSnapshot = null;
     return this.runControllerTransition(() =>
-      this.controller.closeProject(),
+      check ? this.controller.closeProject(check) : this.controller.closeProject(),
     );
   }
 
@@ -2051,9 +2052,10 @@ export function EditorShell(): React.JSX.Element {
     projectRoot: string,
     cleanStatus = '项目已打开，暂无未保存更改。',
     allowPersistedFlaRecovery = false,
+    automation?: AutomationProjectSwitchGuard,
   ): Promise<boolean> => {
     if (blockSessionChangeDuringExport(allowPersistedFlaRecovery)) return false;
-    const nextSession = await session.switchProject(projectRoot);
+    const nextSession = await session.switchProject(projectRoot, automation);
     await clearExportTask();
     // The preview belongs to the project that was open when it was requested.
     invalidateProductPreviewSession();
@@ -3361,9 +3363,10 @@ export function EditorShell(): React.JSX.Element {
   const finishCloseProject = async (
     choice: Exclude<CloseProjectChoice, 'cancel'>,
     dirtyBeforeClose: boolean,
-  ): Promise<void> => {
-    if (blockSessionChangeDuringExport()) return;
-    const nextSession = await session.closeProject();
+    check?: () => void,
+  ): Promise<boolean> => {
+    if (blockSessionChangeDuringExport()) return false;
+    const nextSession = await session.closeProject(check);
     await clearExportTask();
     invalidateProductPreviewSession();
     setSessionSnapshot(nextSession);
@@ -3381,6 +3384,7 @@ export function EditorShell(): React.JSX.Element {
     setRecentRefreshToken((current) => current + 1);
     setRequestedPage('project-center');
     setStatus(closeProjectStatusMessage(choice, dirtyBeforeClose));
+    return true;
   };
 
   const closeProject = async (
@@ -3677,6 +3681,31 @@ export function EditorShell(): React.JSX.Element {
   useDesktopAutomation({
     isBusy: () => busy || closeConfirmOpen || flaCharacterCommitActiveRef.current,
     genesisScript: genesisScriptActions,
+    canNavigate: () => !editorPlaybackActive && !productPreviewOpenRef.current && !assemblyActive && !characterFloatMode &&
+      !newProjectDialogOpen && !exportOptionsOpen,
+    lifecycle: {
+      begin: () => { setBusy(true); return () => setBusy(false); },
+      create: async (parentDirectory, projectName) => {
+        if (blockSessionChangeDuringExport()) return { ok: false, message: 'The active operation blocks Project creation.' };
+        const created = await window.pandaStage.project.createAt({ parentDirectory, projectName, metadata: { name: projectName } });
+        return created.ok ? { ok: true, projectRoot: created.value.projectRoot }
+          : { ok: false, message: created.error.message };
+      },
+      open: (projectRoot, choice, check) => switchToProject(projectRoot, undefined, false, {
+        check, ...(choice === 'cancel' ? {} : { choice }),
+      }),
+      close: async (choice, check) => {
+        if (blockSessionChangeDuringExport()) return false;
+        const before = editorProjectStore.getSnapshot();
+        if (before?.dirty && choice === 'save') {
+          const result = await session.saveCurrentProject();
+          if (!result.ok) throw new Error(result.error.message);
+          if (result.acknowledgement === 'stale') throw new Error(CLOSE_PROJECT_STALE_SAVE_MESSAGE);
+        }
+        check();
+        return finishCloseProject(choice === 'save' ? 'save-and-close' : 'close-without-saving', before?.dirty ?? false, check);
+      },
+    },
     previewDraft: (project, shotId) => {
       if (productPreviewOpenRef.current || shotId !== shotStore.getCurrentShotId()) return false;
       openDraftPreview(project);

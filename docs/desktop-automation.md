@@ -8,6 +8,12 @@
 
 `node $PandaCli capabilities` 列出当前版本注册的命令及其类型；`node $PandaCli help dialogue.update` 返回该命令的 JSON Schema。能查询命令不表示已打开工程，也不保证每个对象、时间点或工作模式都允许执行；正式校验仍在应用内。除行内 JSON 和 stdin（`-`）外，参数可以通过 `--params-file <UTF-8 JSON 文件>` 提供。当前脚本仍需要 Node.js。
 
+## 工程、查询和人工接管
+
+- `query` 的 `target: {kind: "project"}` 返回简要工程和当前会话；无工程时返回 `project: null` 与会话 ID。其他 target 按镜头、素材、角色、图层或指定对象查询。列表可传 `offset / limit / search`；重名结果不会自动合并。对象可传 `timeMs` 读取按镜头局部毫秒计算的正式姿态，原始属性单独返回，不切换 GUI 镜头或选区。需要同步桌面视图时显式调用 `navigate`，传 `session / shotId`，可选 `layerId / timeMs`。
+- `project.create / open / close` 使用本地绝对路径及正式会话。传 `sessionId`，以及 `expected: null`（无工程）或 `expected: {projectId, instanceId, revision}`（当前工程）。默认拒绝带未保存修改的切换或关闭；确实要处理时显式指定 `onDirty: "save"` 或 `"discard"`。创建返回实际工程路径；若已建成但未能打开，先核对返回的路径，不要再创建一次。
+- `redo` 要求当前 `session` 与 `expectedRevision`，与界面共用重做历史。工具抽屉的「暂停自动化」会拒绝未开始的排队操作并仍允许查询；恢复后先重新读取状态，不会重新执行已拒绝的请求。
+
 ## 读取、改台词、撤销
 
 在 PowerShell 中，把工具面板命令里的两个路径分别填入 `$PandaCli` 和 `$PandaSessionFile`。先打开一段有台词的镜头。
@@ -57,6 +63,7 @@ $read = node $PandaCli --session-file $PandaSessionFile state | ConvertFrom-Json
 - 编辑命令需要传入 `state` 返回的 `session`。切换、关闭或重开工程后，重新读取 `state`。旧会话的排队编辑会返回 `STALE_SESSION`。
 - 编辑会等活动拖动结束，再检查工程和目标。等待超过命令期限会返回 `TIMEOUT`。
 - `batch` 接收 `session` 和 `operations`。每项带 `name` 及该编辑的参数，整组使用一次提交和撤销。某一步失败时返回失败步骤，项目保持批次开始前的状态。
+- `shot.create`（`title / durationMs`）和 `shot.rename`（`shotId / title`）独立执行或放入原子批次，需传 `expectedRevision`。批次内给创建项添加 `as: "next"`，后续重命名可以传 `shotId: {ref: "next"}`。结果的 `references` 返回正式 ID；临时名只在这一批有效。
 - `sequence` 也接收 `session` 和 `operations`，每项独立执行并按顺序返回结果，支持把 `undo` 作为一步。已经成功的编辑仍记录在对应历史中。
 - `script.plan` 与 `script.apply` 共用与界面一致的多镜头剧本/表演规划与提交服务。输入 `session`、`script`（含 `镜头`、`背景`、`出场`、`站位`、`对白`、`表演` 块），可选 `audioByOrdinal`、`dialogueDurationByOrdinal`、`speechPace`、`scene`（按镜头序号覆盖包含、背景及角色/道具匹配）、`excludedDirectiveIds`、`extendShotForPerformance`，以及 `script.apply` 的 `allowPartialConfirm`（默认 `false`，存在行级问题时拒绝提交而不修改工程）。`script.plan` 返回只读行级预览和 `planToken`，可把它和原 `script` 交给 `script.apply` 确认这一版（会话或修订变化后重新规划）。未传 token 时先规划再应用。一次成功提交进入一次撤销历史。
 - 空工程可在 `出场` 指定角色（默认分件替身，`李四[整图]` 选轻量替身）；仅在对白里出现的人名不会新建角色。可直接使用背景 `排练室`、`草地`、`夜色` 和道具 `圆凳`、`方箱`。正式预览不写文件；确认时只保存有效镜头用到的内置素材。

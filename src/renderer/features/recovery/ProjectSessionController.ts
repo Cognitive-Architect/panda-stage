@@ -31,6 +31,11 @@ export interface ProjectSessionApi {
   ): Promise<ProjectSwitchGuardResponse>;
 }
 
+export interface AutomationProjectSwitchGuard {
+  check: () => void;
+  choice?: 'save' | 'discard';
+}
+
 export interface ProjectSessionSnapshot {
   trackedProjectRoot: string | null;
   recoveryCandidate: RecoveryCandidate | null;
@@ -75,13 +80,14 @@ export class ProjectSessionController {
 
   async switchProject(
     rawProjectRoot: string,
+    automation?: AutomationProjectSwitchGuard,
   ): Promise<ProjectSessionSnapshot> {
     return this.switchWith(rawProjectRoot, async (projectRoot) => {
       const response = await this.api.open(projectRoot);
       return response.ok
         ? { ok: true as const, document: response.value }
         : response;
-    });
+    }, automation);
   }
 
   async switchRecentProject(
@@ -101,8 +107,10 @@ export class ProjectSessionController {
       | { ok: true; document: { projectRoot: string; project: unknown } }
       | { ok: false; error: { message: string } }
     >,
+    automation?: AutomationProjectSwitchGuard,
   ): Promise<ProjectSessionSnapshot> {
     this.store.assertProjectOperationIdle();
+    automation?.check();
     const requestedRoot = rawProjectRoot.trim();
     const currentEditor = this.store.getSnapshot();
     if (
@@ -110,6 +118,7 @@ export class ProjectSessionController {
       this.sameRoot(currentEditor.projectRoot, requestedRoot)
     ) {
       const detected = await this.api.detect(currentEditor.projectRoot);
+      automation?.check();
       if (!detected.ok) {
         throw new ProjectSessionSwitchError(
           'DETECT_FAILED',
@@ -132,6 +141,7 @@ export class ProjectSessionController {
     let currentForRollback = currentEditor;
     try {
       const opened = await open(requestedRoot);
+      automation?.check();
       if (!opened.ok) {
         throw new ProjectSessionSwitchError(
           'OPEN_FAILED',
@@ -151,6 +161,7 @@ export class ProjectSessionController {
         const detected = await this.api.detect(
           currentEditor.projectRoot,
         );
+        automation?.check();
         if (!detected.ok) {
           throw new ProjectSessionSwitchError(
             'DETECT_FAILED',
@@ -189,10 +200,15 @@ export class ProjectSessionController {
         );
       }
 
+      automation?.check();
       if (currentEditor?.dirty) {
+        if (automation && !automation.choice) {
+          throw new ProjectSessionSwitchError('CURRENT_PROJECT_DIRTY', 'Project has unsaved changes.');
+        }
         const guarded = await this.api.confirmSwitch({
           ...currentEditor,
           dirty: true,
+          ...(automation?.choice ? { choice: automation.choice } : {}),
         });
         if (guarded.outcome === 'cancelled') {
           throw new ProjectSessionSwitchError(
@@ -223,6 +239,7 @@ export class ProjectSessionController {
         }
       }
 
+      automation?.check();
       const oldProjectRoot = this.snapshot.trackedProjectRoot;
       if (oldProjectRoot) {
         oldStopAttempted = true;
@@ -235,6 +252,7 @@ export class ProjectSessionController {
         }
       }
 
+      automation?.check();
       this.store.open(temporaryProjectRoot, preparedProject);
       this.snapshot = {
         trackedProjectRoot: temporaryProjectRoot,
@@ -266,8 +284,9 @@ export class ProjectSessionController {
       ) {
         try {
           const rollbackInstanceId = this.store.getProjectInstanceId();
+          const latest = this.store.getSnapshot();
           const restored = await this.api.track({
-            ...currentForRollback,
+            ...(automation && latest?.projectRoot === currentForRollback.projectRoot ? latest : currentForRollback),
             ...(rollbackInstanceId === null
               ? {}
               : { openInstanceId: rollbackInstanceId }),
@@ -308,8 +327,9 @@ export class ProjectSessionController {
    * the user picks "save and close", and skips saving when the user picks
    * "close without saving".
    */
-  async closeProject(): Promise<ProjectSessionSnapshot> {
+  async closeProject(check?: () => void): Promise<ProjectSessionSnapshot> {
     this.store.assertProjectOperationIdle();
+    check?.();
     const trackedProjectRoot = this.snapshot.trackedProjectRoot;
     if (trackedProjectRoot) {
       const stopped = await this.api.stop(trackedProjectRoot);
@@ -319,6 +339,17 @@ export class ProjectSessionController {
           'CLOSE_STOP_FAILED',
           stopped.error.message,
         );
+      }
+      if (check) {
+        try { check(); } catch (error) {
+          const snapshot = this.store.getSnapshot();
+          const openInstanceId = this.store.getProjectInstanceId();
+          if (snapshot && snapshot.projectRoot === trackedProjectRoot && openInstanceId !== null) {
+            const restored = await this.api.track({ ...snapshot, openInstanceId });
+            if (!restored.ok) throw new ProjectSessionSwitchError('ROLLBACK_FAILED', restored.error.message, { cause: error });
+          }
+          throw error;
+        }
       }
     }
     this.store.clear();

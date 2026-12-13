@@ -4,6 +4,8 @@ import { GenesisVisualEditSchema } from './genesis-visual-api';
 import { CharacterAppearanceShape } from './character-appearance-api';
 import { GenesisSceneOverridesSchema, GenesisScriptUpdateRequestSchema } from './genesis-script-api';
 import { z } from 'zod';
+import { ProjectNameSchema } from './project-api';
+import { SHOT_MIN_DURATION_MS } from '../domain/constants';
 
 export const DESKTOP_AUTOMATION_PROTOCOL = 1 as const;
 export const DESKTOP_AUTOMATION_MAX_REQUEST_BYTES = 64 * 1024;
@@ -38,6 +40,15 @@ const RecipeShape = { shotId: z.uuid(), layerId: z.uuid(), recipeId: z.uuid(), s
 const RecipeEditSchema = z.object({ name: z.literal('recipe.apply'), ...RecipeShape }).strict();
 const UndoSchema = z.object({ name: z.literal('undo') }).strict();
 const EditSchema = z.discriminatedUnion('name', [DialogueEditSchema, DialogueAnchorEditSchema, DialogueTimingEditSchema, PresetEditSchema, RecipeEditSchema]);
+const LocalNameSchema = z.string().regex(/^[a-z][a-z0-9_-]{0,39}$/u);
+const ShotTitleSchema = z.string().trim().min(1).max(200);
+const ShotCreateSchema = z.strictObject({ name: z.literal('shot.create'), title: ShotTitleSchema,
+  durationMs: TimeMsSchema.min(SHOT_MIN_DURATION_MS) });
+const ShotRenameSchema = z.strictObject({ name: z.literal('shot.rename'), title: ShotTitleSchema, shotId: z.uuid() });
+const BatchEditSchema = z.discriminatedUnion('name', [...EditSchema.options,
+  ShotCreateSchema.extend({ as: LocalNameSchema.optional() }),
+  ShotRenameSchema.extend({ shotId: z.union([z.uuid(), z.strictObject({ ref: LocalNameSchema })]) }),
+]);
 const ScriptAudioOverrideSchema = z.object({
   audioAssetId: z.uuid().nullable().optional(),
   sourceStartMs: TimeMsSchema.optional(),
@@ -54,8 +65,30 @@ const ScriptCommandShape = {
   scene: GenesisSceneOverridesSchema.optional(),
   update: GenesisScriptUpdateRequestSchema.optional(),
 };
+const QueryPage = {
+  offset: TimeMsSchema.max(1_000_000).optional(),
+  limit: z.number().int().min(1).max(100).optional(),
+  search: z.string().trim().min(1).max(200).optional(),
+};
+const QueryTargetSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('project') }),
+  z.strictObject({ kind: z.enum(['shots', 'assets', 'characters']), ...QueryPage }),
+  z.strictObject({ kind: z.literal('shot'), shotId: z.uuid() }),
+  z.strictObject({ kind: z.literal('layers'), shotId: z.uuid(), ...QueryPage }),
+  z.strictObject({ kind: z.literal('object'), shotId: z.uuid(), layerId: z.uuid(), timeMs: TimeMsSchema.optional() }),
+]);
+
 const SessionSchema = z.object({ sessionId: z.uuid(), projectId: z.uuid(), instanceId: z.number().int().nonnegative() }).strict();
 const Scene = { session: SessionSchema };
+const ProjectPathSchema = z.string().trim().min(1).max(32_767).refine(
+  value => /^(?:[a-z]:[\\/]|\/)/iu.test(value) && !value.startsWith('//'),
+  'Use an absolute local path.',
+);
+const LifecycleGuard = {
+  sessionId: z.uuid(),
+  expected: z.strictObject({ projectId: z.uuid(), instanceId: TimeMsSchema, revision: TimeMsSchema }).nullable(),
+  onDirty: z.enum(['cancel', 'save', 'discard']).optional(),
+};
 const IntentTime = { name: z.string().trim().min(1).max(200), startMs: TimeMsSchema, endMs: TimeMsSchema };
 const IntentCreateSchema = z.discriminatedUnion('kind', [
   z.strictObject({ ...IntentTime, kind: z.enum(['bgm', 'sfx']) }),
@@ -74,6 +107,15 @@ const IntentBindingShape = {
 
 export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.object({ name: z.literal('state') }).strict(),
+  z.strictObject({ name: z.literal('query'), target: QueryTargetSchema }),
+  z.strictObject({ name: z.literal('navigate'), ...Scene, shotId: z.uuid(),
+    layerId: z.uuid().nullable().optional(), timeMs: TimeMsSchema.optional() }),
+  z.strictObject({ name: z.literal('redo'), session: SessionSchema, expectedRevision: TimeMsSchema }),
+  z.strictObject({ name: z.literal('project.create'), ...LifecycleGuard, parentDirectory: ProjectPathSchema, projectName: ProjectNameSchema }),
+  z.strictObject({ name: z.literal('project.open'), ...LifecycleGuard, projectRoot: ProjectPathSchema }),
+  z.strictObject({ name: z.literal('project.close'), ...LifecycleGuard }),
+  ShotCreateSchema.extend({ ...Scene, expectedRevision: TimeMsSchema }),
+  ShotRenameSchema.extend({ ...Scene, expectedRevision: TimeMsSchema }),
   DialogueEditSchema.extend(Scene), DialogueAnchorEditSchema.extend(Scene), DialogueTimingEditSchema.extend(Scene), PresetEditSchema.extend(Scene), RecipeEditSchema.extend(Scene), UndoSchema.extend(Scene),
   z.object({ name: z.literal('recipe.preview'), ...RecipeShape, ...Scene }).strict(),
   z.strictObject({ name: z.literal('arrangement.edit'), ...Scene, shotId: z.uuid(), expectedRevision: TimeMsSchema, edit: IntentEditSchema }),
@@ -89,7 +131,7 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('visual.apply'), planToken: z.uuid(), expectedRevision: TimeMsSchema, ...Scene }),
   z.object({ name: z.literal('script.plan'), ...ScriptCommandShape, ...Scene }).strict(),
   z.object({ name: z.literal('script.apply'), ...ScriptCommandShape, planToken: z.uuid().optional(), allowPartialConfirm: z.boolean().optional(), ...Scene }).strict(),
-  z.object({ name: z.literal('batch'), ...Scene, operations: z.array(EditSchema).min(1).max(32) }).strict(),
+  z.object({ name: z.literal('batch'), ...Scene, expectedRevision: TimeMsSchema.optional(), operations: z.array(BatchEditSchema).min(1).max(32) }).strict(),
   z.object({ name: z.literal('sequence'), ...Scene, operations: z.array(z.union([EditSchema, UndoSchema])).min(1).max(32) }).strict(),
 ]);
 export const DesktopAutomationSocketCommandSchema = z.discriminatedUnion('name', [
@@ -122,7 +164,7 @@ export const DesktopAutomationRendererRequestSchema = z.object({
 export const DesktopAutomationResultSchema = z.discriminatedUnion('ok', [
   z.object({ ok: z.literal(true), data: z.record(z.string(), z.unknown()) }).strict(),
   z.object({ ok: z.literal(false), code: z.enum([
-    'INVALID_REQUEST', 'UNAUTHORIZED', 'UNAVAILABLE', 'TIMEOUT', 'NO_PROJECT', 'STALE_SESSION', 'COMMAND_FAILED',
+    'INVALID_REQUEST', 'UNAUTHORIZED', 'UNAVAILABLE', 'TIMEOUT', 'NO_PROJECT', 'STALE_SESSION', 'NOT_FOUND', 'REVISION_CONFLICT', 'PAUSED', 'UNSAVED_CHANGES', 'COMMAND_FAILED',
   ]), message: z.string() }).strict(),
 ]);
 
