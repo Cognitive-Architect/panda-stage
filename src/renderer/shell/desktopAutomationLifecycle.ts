@@ -1,12 +1,14 @@
 import type { DesktopAutomationRendererRequest, DesktopAutomationResult } from '../../shared/desktop-automation-api';
+import type { EditorProjectSaveResult } from '../features/recovery/saveCurrentProject';
 import { editorProjectStore } from '../stores/EditorProjectStore';
 
 export type LifecycleCommand = Extract<DesktopAutomationRendererRequest['command'], {
-  name: 'project.create' | 'project.open' | 'project.close';
+  name: 'project.create' | 'project.open' | 'project.close' | 'project.save';
 }>;
 type DirtyChoice = 'cancel' | 'save' | 'discard';
 export interface DesktopProjectLifecycle {
   begin?: () => () => void;
+  save?: () => Promise<EditorProjectSaveResult>;
   create(parentDirectory: string, projectName: string): Promise<
     { ok: true; projectRoot: string } | { ok: false; message: string }>;
   open(projectRoot: string, onDirty: DirtyChoice, check: () => void): Promise<boolean>;
@@ -33,6 +35,25 @@ export async function executeDesktopProjectLifecycle(
   }
   if (current?.revision !== command.expected?.revision) return fail('REVISION_CONFLICT', 'Project changed. Read its revision again.');
   if (!current && command.name === 'project.close') return { ok: true, data: { changed: false, project: null } };
+  if (command.name === 'project.save') {
+    if (!current) return fail('NO_PROJECT', 'Open a Project before saving it.');
+    if (!current.dirty) return { ok: true, data: { changed: false, status: 'clean', revision: current.revision, dirty: false } };
+    if (!actions.save || !stillAllowed()) return fail('UNAVAILABLE', 'Formal save is unavailable.');
+    const finish = actions.begin?.();
+    try {
+      const result = await actions.save();
+      if (!result.ok) return fail(result.error.code === 'PROJECT_SAVE_STALE_REVISION' ? 'REVISION_CONFLICT' : 'COMMAND_FAILED', result.error.message);
+      const latest = editorProjectStore.getSnapshot();
+      const sameInstance = editorProjectStore.getProjectInstanceId() === instanceId;
+      return { ok: true, data: { changed: true, status: 'saved', savedRevision: result.savedRevision,
+        revision: sameInstance ? latest?.revision ?? null : null, dirty: sameInstance ? latest?.dirty ?? null : null,
+        editorSynced: sameInstance && result.acknowledgement === 'current' } };
+    } catch {
+      return fail('COMMAND_FAILED', 'The save result could not be confirmed. Check the Project before retrying.');
+    } finally {
+      finish?.();
+    }
+  }
   const onDirty = command.onDirty ?? 'cancel';
   if (current?.dirty && onDirty === 'cancel') return fail('UNSAVED_CHANGES', 'The Project has unsaved changes. Select save or discard explicitly.');
   const check = () => {

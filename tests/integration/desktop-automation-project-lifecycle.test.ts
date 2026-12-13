@@ -9,6 +9,7 @@ import type { BrowserWindow, IpcMain } from 'electron';
 import { expect, it, vi } from 'vitest';
 import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
 import { ProjectService } from '../../src/main/services/ProjectService';
+import { saveCurrentProject } from '../../src/renderer/features/recovery/saveCurrentProject';
 import { ProjectSessionController } from '../../src/renderer/features/recovery/ProjectSessionController';
 import { executeDesktopProjectLifecycle, type DesktopProjectLifecycle } from '../../src/renderer/shell/desktopAutomationLifecycle';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
@@ -34,6 +35,8 @@ function projectLifecycleFixture() {
     },
   }, store);
   const actions: DesktopProjectLifecycle = {
+    save: () => saveCurrentProject({ save: async request => ({ ok: true,
+      value: await service.save(request.projectRoot, request.project, request.revision) }) }, store),
     create: async (parentDirectory, projectName) => {
       const doc = await service.createAt(parentDirectory, projectName, { name: projectName });
       return { ok: true, projectRoot: doc.projectRoot };
@@ -56,7 +59,7 @@ function handleLifecycle(
   stillAllowed = () => true,
 ) {
   const { command } = request;
-  if (command.name !== 'project.create' && command.name !== 'project.open' && command.name !== 'project.close') throw new Error();
+  if (command.name !== 'project.create' && command.name !== 'project.open' && command.name !== 'project.close' && command.name !== 'project.save') throw new Error();
   return executeDesktopProjectLifecycle(request, command, actions, () => true, stillAllowed);
 }
 
@@ -156,6 +159,34 @@ it('returns the actual persisted path with a failing CLI exit when a post-create
     expect(store.getSnapshot()?.projectRoot).toBe(created.projectRoot);
   } finally {
     stop?.();
+    await controller.dispose();
+    store.clear();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+it('saves a guarded checkpoint without closing and treats a repeat on a clean Project as no-op', async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'panda-cli-checkpoint-'));
+  const { service, store, controller, actions } = projectLifecycleFixture();
+  const sessionId = randomUUID();
+  try {
+    const document = await service.createAt(directory, '检查点', { name: '检查点' });
+    await controller.switchProject(document.projectRoot);
+    store.editProjectWithResult(project => ({ project: { ...project, name: '已修改' }, value: null }), '改名');
+    const instanceId = store.getProjectInstanceId();
+    const revision = store.getSnapshot()!.revision;
+    const history = store.history.getSnapshot();
+    const run = (expectedRevision: number) => handleLifecycle(DesktopAutomationRendererRequestSchema.parse({
+      requestId: randomUUID(), sessionId, appVersion: '0.1.0', deadlineMs: Date.now() + 4000,
+      command: { name: 'project.save', sessionId, expected: { projectId: document.project.id, instanceId, revision: expectedRevision } },
+    }), actions);
+    await expect(run(revision - 1)).resolves.toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    await expect(run(revision)).resolves.toMatchObject({ ok: true, data: { status: 'saved', editorSynced: true, savedRevision: revision, dirty: false } });
+    expect(store.getProjectInstanceId()).toBe(instanceId);
+    expect(store.history.getSnapshot()).toBe(history);
+    expect((await service.open(document.projectRoot)).project.name).toBe('已修改');
+    await expect(run(revision)).resolves.toMatchObject({ ok: true, data: { status: 'clean', changed: false, revision } });
+  } finally {
     await controller.dispose();
     store.clear();
     await rm(directory, { recursive: true, force: true });

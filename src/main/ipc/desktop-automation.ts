@@ -11,20 +11,28 @@ import {
   type DesktopAutomationResult, type DesktopAutomationStatus,
 } from '../../shared/desktop-automation-api';
 import { z } from 'zod';
+import { ProjectResourceImportChooseResponseSchema, type ProjectResourceImportChooseResponse } from '../../shared/project-resource-import-api';
 import { AssetImportResponseSchema, type AssetImportResponse } from '../../shared/asset-import-api';
+import type { createDesktopFlaInspectionJobs } from './desktop-automation-fla';
 import { IPC_CHANNELS } from '../../shared/ipc/channels';
 
 type AssetImportCommand = Extract<DesktopAutomationRendererRequest['command'], { name: 'asset.import' }>;
+type ResourceSourceCommand = Extract<DesktopAutomationRendererRequest['command'], { name: 'resource.source' }>;
+type ScopedFileCommand = AssetImportCommand | ResourceSourceCommand;
 type FailureCode = Extract<DesktopAutomationResult, { ok: false }>['code'];
 const AVAILABILITY_PROBE_TIMEOUT_MS = 750;
 const discoveryNames = new Set<string>(['session.info', 'capabilities', 'help']);
+const isFlaInspectionCommand = (name: string) => name.startsWith('fla.inspect.');
 const commandOptions = new Map<string, z.ZodType>(
   DesktopAutomationSocketCommandSchema.options.map(schema => [schema.shape.name.value, schema]),
 );
 type EditorAvailability = DesktopAutomationAvailabilityContext | null | undefined;
 
-function commandAvailability(name: string, context: EditorAvailability) {
+function commandAvailability(name: string, context: EditorAvailability, flaAvailable: boolean) {
   if (discoveryNames.has(name)) return { status: 'available' };
+  if (isFlaInspectionCommand(name)) return flaAvailable
+    ? { status: 'conditional', reason: 'FLA_SOURCE_OR_JOB_REQUIRED' }
+    : { status: 'blocked', reason: 'FLA_INSPECTION_UNAVAILABLE' };
   if (context === null) return { status: 'blocked', reason: 'EDITOR_UNAVAILABLE' };
   if (context === undefined) return { status: 'unknown', reason: 'EDITOR_STATUS_UNKNOWN' };
   if (name === 'query') return context.hasProject ? { status: 'available' }
@@ -35,6 +43,8 @@ function commandAvailability(name: string, context: EditorAvailability) {
   if (context.busy) return { status: 'conditional', reason: 'EDITOR_BUSY' };
   if (name.startsWith('project.')) {
     if (!context.lifecycleAvailable) return { status: 'blocked', reason: 'LIFECYCLE_UNAVAILABLE' };
+    if (name === 'project.save') return context.hasProject ? { status: 'conditional', reason: 'REVISION_REQUIRED' }
+      : { status: 'blocked', reason: 'NO_PROJECT' };
     if (context.dirty) return { status: 'conditional', reason: 'UNSAVED_CHANGES' };
     return name === 'project.close' && !context.hasProject ? { status: 'available' }
       : { status: 'conditional', reason: 'LIFECYCLE_PREFLIGHT_REQUIRED' };
@@ -47,16 +57,17 @@ function commandAvailability(name: string, context: EditorAvailability) {
   return { status: 'available' };
 }
 
-function describeCommand(name: string, context: EditorAvailability) {
+function describeCommand(name: string, context: EditorAvailability, flaAvailable: boolean) {
   const discovery = discoveryNames.has(name);
   const category = discovery ? 'discovery' : (name === 'state' || name === 'query') ? 'read'
+    : isFlaInspectionCommand(name) ? 'inspection'
     : name.startsWith('project.') ? 'lifecycle'
     : name === 'navigate' ? 'interactive'
     : name === 'batch' || name === 'sequence' ? 'group'
     : name === 'recipe.preview' || name === 'character.appearance.source' ? 'interactive'
     : name.endsWith('.plan') ? 'plan' : 'edit';
-  return { name, category, requiresProject: !discovery && name !== 'query' && !name.startsWith('project.'),
-    requiresEditor: !discovery, registered: true, availability: commandAvailability(name, context) };
+  return { name, category, requiresProject: name === 'project.save' || (!discovery && !isFlaInspectionCommand(name) && name !== 'query' && !name.startsWith('project.')),
+    requiresEditor: !discovery && !isFlaInspectionCommand(name), registered: true, availability: commandAvailability(name, context, flaAvailable) };
 }
 
 /** Illustrative CLI parameter objects (the CLI supplies the command's name). */
@@ -84,14 +95,16 @@ export async function startDesktopAutomation(options: {
   userData: string;
   appVersion: string;
   cliFile: string;
+  flaInspection?: ReturnType<typeof createDesktopFlaInspectionJobs>;
   importAssets?: (projectRoot: string, command: AssetImportCommand) => Promise<AssetImportResponse>;
+  selectResourceSource?: (projectRoot: string, command: ResourceSourceCommand) => Promise<ProjectResourceImportChooseResponse>;
 }): Promise<() => void> {
   const secret = randomBytes(32);
   const sessionId = randomUUID();
   const sessionFile = path.join(options.userData, `desktop-automation-${sessionId}.json`);
   const sockets = new Set<Socket>();
   const pending = new Map<string, { socket: Socket; timer: NodeJS.Timeout; senderId: number; deadlineMs: number;
-    projectResult?: (result: DesktopAutomationResult) => DesktopAutomationResult; assetImport?: AssetImportCommand }>();
+    projectResult?: (result: DesktopAutomationResult) => DesktopAutomationResult; fileCommand?: ScopedFileCommand }>();
   let status: DesktopAutomationStatus = null;
 
   function complete(requestId: string, result: DesktopAutomationResult): void {
@@ -158,6 +171,14 @@ export async function startDesktopAutomation(options: {
         reply({ ok: true, data: identity });
         return;
       }
+      if (command.name === 'fla.inspect.start' || command.name === 'fla.inspect.status' || command.name === 'fla.inspect.cancel') {
+        const jobs = options.flaInspection;
+        if (!jobs) reply(failure('UNAVAILABLE', 'The formal FLA inspector is unavailable.'));
+        else if (command.name === 'fla.inspect.start') reply(jobs.start(command.sourcePath));
+        else if (command.name === 'fla.inspect.status') reply(jobs.status(command.jobId, command.offset ?? 0, command.limit ?? 25));
+        else reply(jobs.cancel(command.jobId));
+        return;
+      }
       const window = options.getWindow();
       const readyWindow = window && !window.isDestroyed() && !window.webContents.isLoadingMainFrame() ? window : null;
       if (command.name === 'capabilities' || command.name === 'help') {
@@ -165,7 +186,7 @@ export async function startDesktopAutomation(options: {
         let describe: (context: EditorAvailability) => DesktopAutomationResult;
         if (command.name === 'capabilities') {
           describe = context => ({ ok: true, data: { ...identity, availabilityScope,
-            commands: [...commandOptions.keys()].map(name => describeCommand(name, context)) } });
+            commands: [...commandOptions.keys()].map(name => describeCommand(name, context, Boolean(options.flaInspection))) } });
         } else {
           const schema = commandOptions.get(command.command);
           if (!schema) {
@@ -176,7 +197,7 @@ export async function startDesktopAutomation(options: {
             const jsonSchema = z.toJSONSchema(schema, { io: 'input', unrepresentable: 'any', target: 'draft-2020-12' });
             const examples = commandExamples(command.command, schema);
             describe = context => ({ ok: true, data: { ...identity, availabilityScope, command: command.command,
-              ...describeCommand(command.command, context), schema: jsonSchema, ...(examples.length ? { examples } : {}) } });
+              ...describeCommand(command.command, context, Boolean(options.flaInspection)), schema: jsonSchema, ...(examples.length ? { examples } : {}) } });
           } catch {
             reply(failure('COMMAND_FAILED', 'The command schema could not be described by this build.'));
             return;
@@ -198,6 +219,10 @@ export async function startDesktopAutomation(options: {
         reply(failure('UNAVAILABLE', 'Asset import is unavailable in this session.'));
         return;
       }
+      if (command.name === 'resource.source' && !options.selectResourceSource) {
+        reply(failure('UNAVAILABLE', 'Cross-project source selection is unavailable in this session.'));
+        return;
+      }
       dispatch(readyWindow, command);
 
       function dispatch(target: BrowserWindow, command: DesktopAutomationRendererRequest['command'],
@@ -208,7 +233,7 @@ export async function startDesktopAutomation(options: {
         const timer = setTimeout(() => complete(requestId, failure('TIMEOUT', 'The editor did not complete this request in time.')), timeoutMs);
         activeRequestId = requestId;
         pending.set(requestId, { socket, timer, deadlineMs, senderId: target.webContents.id, ...(projectResult ? { projectResult } : {}),
-          ...(command.name === 'asset.import' && command.session.sessionId === sessionId ? { assetImport: command } : {}) });
+          ...((command.name === 'asset.import' || command.name === 'resource.source') && command.session.sessionId === sessionId ? { fileCommand: command } : {}) });
         try {
           target.webContents.send(IPC_CHANNELS.DESKTOP_AUTOMATION_REQUEST, {
             requestId, sessionId, deadlineMs, appVersion: options.appVersion, command,
@@ -249,13 +274,19 @@ export async function startDesktopAutomation(options: {
     if (!trustedSender(event)) throw new Error('The desktop import sender is unavailable.');
     const { requestId, projectRoot } = DesktopAutomationImportGrantSchema.parse(value);
     const request = pending.get(requestId);
-    if (!request?.assetImport || request.senderId !== event.sender.id || !options.importAssets ||
+    if (!request?.fileCommand || request.senderId !== event.sender.id ||
         request.socket.destroyed || Date.now() >= request.deadlineMs) {
       throw new Error('No active desktop asset import request.');
     }
-    const command = request.assetImport;
-    delete request.assetImport; // Consume before the transaction begins, even if the importer fails.
-    return AssetImportResponseSchema.parse(await options.importAssets(projectRoot, command));
+    const command = request.fileCommand;
+    delete request.fileCommand; // Consume before work begins, even if it fails.
+    if (command.name === 'asset.import' && options.importAssets) {
+      return AssetImportResponseSchema.parse(await options.importAssets(projectRoot, command));
+    }
+    if (command.name === 'resource.source' && options.selectResourceSource) {
+      return ProjectResourceImportChooseResponseSchema.parse(await options.selectResourceSource(projectRoot, command));
+    }
+    throw new Error('No active desktop asset import request.');
   });
   options.ipcMain.on(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, onReply);
   return () => {
@@ -265,6 +296,7 @@ export async function startDesktopAutomation(options: {
     options.ipcMain.removeListener(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, onReply);
     for (const { timer } of pending.values()) clearTimeout(timer);
     pending.clear();
+    options.flaInspection?.close();
     for (const socket of sockets) socket.destroy();
     server.close();
     try { unlinkSync(sessionFile); } catch { /* A stopped listener never accepts the orphaned credential. */ }

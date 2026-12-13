@@ -1,0 +1,184 @@
+import { afterEach, expect, it } from 'vitest';
+import { DialogueService, evaluateShotAtTime, LayerService, ProjectSchema, ShotService, type Project } from '../../src/domain';
+import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
+import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { shotStore } from '../../src/renderer/stores/shotStore';
+import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
+import { FACE_GRAPHIC_ID, graphicFaceProject } from '../helpers/graphicFaceProject';
+import { buildProject, IDS } from './domain/testProject';
+
+const sessionId = '13800000-0000-4000-8000-000000000001';
+const requestId = '13800000-0000-4000-8000-000000000002';
+const lineId = '13800000-0000-4000-8000-000000000003';
+const anchorId = '13800000-0000-4000-8000-000000000004';
+
+function execute(command: unknown) {
+  return executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+    requestId, sessionId, appVersion: '0.1.0', deadlineMs: Date.now() + 5000, command,
+  }), () => false);
+}
+
+function workspace(project?: Project, preferred?: { shotId: string; layerId: string }) {
+  const base = project ?? new ShotService().duplicate(buildProject(), IDS.shot);
+  const shotId = preferred?.shotId ?? base.shots.at(-1)!.id;
+  const placed = preferred ? { project: base, layer: { id: preferred.layerId } } : new LayerService().createControl(base, shotId);
+  const layerId = placed.layer.id;
+  editorProjectStore.open('C:/tmp/cli-layer-keys.pandastage', placed.project);
+  shotStore.select(IDS.shot);
+  const initial = execute({ name: 'state' });
+  if (!initial.ok) throw new Error(initial.message);
+  const { session } = initial.data;
+  const snapshot = () => editorProjectStore.getSnapshot()!;
+  const shot = () => snapshot().project.shots.find(candidate => candidate.id === shotId)!;
+  const layer = () => shot().layers.find(candidate => candidate.id === layerId)!;
+  const keyframe = (edit: unknown, expectedRevision = snapshot().revision, target = layerId) => execute({
+    name: 'layer.keyframe', session, expectedRevision, shotId, layerId: target, edit,
+  });
+  return { snapshot, shot, layer, keyframe, shotId, layerId };
+}
+
+afterEach(() => { editorProjectStore.clear(); });
+
+it('places explicit neutral and changed root keys on native frames without mutating the base or changing GUI shot', () => {
+  const view = workspace();
+  const before = view.snapshot();
+  const base = view.layer();
+  expect(view.keyframe({ kind: 'upsert', timeMs: 42, values: { 'transform.offsetX': 0 } })).toMatchObject({
+    ok: true, data: { shotId: view.shotId, layerId: view.layerId, action: 'upsert', timeMs: 42, frame: 1,
+      keyValues: { 'transform.offsetX': 0 }, revision: before.revision + 1, changed: true, dirty: true },
+  });
+  expect(view.keyframe({ kind: 'upsert', timeMs: 125, values: { 'transform.offsetX': 120, 'transform.offsetY': -20 } }))
+    .toMatchObject({ ok: true, data: { timeMs: 125, frame: 3, changed: true } });
+  expect(view.layer()).toMatchObject({ x: base.x, y: base.y, scaleX: base.scaleX, scaleY: base.scaleY });
+  const pose = evaluateShotAtTime(view.shot(), 125, view.snapshot().project).layers.find(layer => layer.id === view.layerId);
+  expect(pose).toMatchObject({ x: base.x + 120, y: base.y - 20 });
+  const after = view.snapshot();
+  expect(view.keyframe({ kind: 'upsert', timeMs: 125, values: { 'transform.offsetX': 120 } }))
+    .toMatchObject({ ok: true, data: { changed: false } });
+  expect(view.snapshot()).toBe(after);
+  expect(shotStore.getCurrentShotId()).toBe(IDS.shot);
+  expect(view.snapshot().project.shots[0]).toEqual(before.project.shots[0]);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(2);
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(view.layer().shotMotion?.tracks.map(track => track.keys.map(key => key.timeMs))).toEqual([[0, 42]]);
+});
+
+it('moves, copies, and removes authored composite root keys without altering neighboring frames', () => {
+  const view = workspace();
+  const add = (timeMs: number, values: Record<string, number>) => view.keyframe({ kind: 'upsert', timeMs, values });
+  expect(add(42, { 'transform.offsetX': 15, 'transform.offsetY': -7 }).ok).toBe(true);
+  expect(add(125, { 'transform.offsetX': 80 }).ok).toBe(true);
+  const before = view.snapshot();
+  for (const edit of [
+    { kind: 'move', fromTimeMs: 42, toTimeMs: 125 },
+    { kind: 'move', fromTimeMs: 0, toTimeMs: 83 },
+    { kind: 'copy', fromTimeMs: 42, toTimeMs: 125 },
+    { kind: 'delete', timeMs: 0 },
+  ]) {
+    expect(view.keyframe(edit)).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+    expect(view.snapshot()).toBe(before);
+  }
+  expect(view.keyframe({ kind: 'move', fromTimeMs: 42, toTimeMs: 83 })).toMatchObject({
+    ok: true, data: { fromTimeMs: 42, timeMs: 83, frame: 2, keyValues: { 'transform.offsetX': 15, 'transform.offsetY': -7 } },
+  });
+  expect(view.keyframe({ kind: 'copy', fromTimeMs: 83, toTimeMs: 167 })).toMatchObject({
+    ok: true, data: { fromTimeMs: 83, timeMs: 167, frame: 4, keyValues: { 'transform.offsetX': 15, 'transform.offsetY': -7 } },
+  });
+  expect(view.keyframe({ kind: 'delete', timeMs: 83 })).toMatchObject({ ok: true, data: { timeMs: 83, keyValues: null } });
+  const times = Object.fromEntries(view.layer().shotMotion!.tracks.map(({ property, keys }) => [property, keys.map(key => key.timeMs)]));
+  expect(times).toEqual({ 'transform.offsetX': [0, 125, 167], 'transform.offsetY': [0, 167] });
+});
+
+it('edits the outgoing native property curve and keeps custom easing on later value edits', () => {
+  const view = workspace();
+  const property = 'transform.offsetX';
+  const bezier = { x1: 0.15, y1: 0.8, x2: 0.3, y2: 1 };
+  expect(view.keyframe({ kind: 'upsert', timeMs: 125, values: { [property]: 120, 'transform.offsetY': 50 } }).ok).toBe(true);
+  const poseDelta = () => evaluateShotAtTime(view.shot(), 42, view.snapshot().project).layers.find(layer => layer.id === view.layerId)!.x - view.layer().x;
+  const linear = poseDelta();
+  const before = view.snapshot();
+  expect(view.keyframe({ kind: 'easing', timeMs: 125, property, curve: { kind: 'preset', easing: 'ease-in' } }))
+    .toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+  expect(view.snapshot()).toBe(before);
+  expect(view.keyframe({ kind: 'easing', timeMs: 0, property, curve: { kind: 'bezier', bezier } }))
+    .toMatchObject({ ok: true, data: { timeMs: 0, property, key: { curveToNext: { bezier } } } });
+  expect(poseDelta()).toBeGreaterThan(linear);
+  expect(view.keyframe({ kind: 'upsert', timeMs: 0, values: { [property]: 20 } }).ok).toBe(true);
+  const keys = view.layer().shotMotion!.tracks.find(track => track.property === property)!.keys;
+  expect(keys[0]).toMatchObject({ value: 20, curveToNext: { bezier } });
+  expect(view.layer().shotMotion!.tracks.find(track => track.property === 'transform.offsetY')!.keys[0]?.curveToNext).toBeUndefined();
+  expect(view.keyframe({ kind: 'easing', timeMs: 0, property, curve: { kind: 'preset', easing: 'step' } }))
+    .toMatchObject({ ok: true, data: { key: { interpolationToNext: 'step' } } });
+  expect(view.layer().shotMotion!.tracks.find(track => track.property === property)!.keys[0]?.curveToNext).toBeUndefined();
+});
+
+it('rejects stale tokens, invalid frames, invalid scale values and unsupported or locked layer targets', () => {
+  const base = buildProject();
+  const layerService = new LayerService();
+  const created = layerService.createControl(base, IDS.shot);
+  const locked = layerService.createControl(created.project, IDS.shot);
+  const view = workspace(layerService.setLocked(locked.project, IDS.shot, locked.layer.id, true),
+    { shotId: IDS.shot, layerId: created.layer.id });
+  const before = view.snapshot();
+  const legal = { kind: 'upsert', timeMs: 42, values: { 'transform.offsetX': 1 } };
+  expect(view.keyframe(legal, before.revision + 1)).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+  for (const target of [IDS.layerBg, IDS.layerAsset, locked.layer.id, IDS.unknownExpression]) {
+    expect(view.keyframe(legal, before.revision, target).ok).toBe(false);
+  }
+  for (const edit of [
+    { ...legal, timeMs: 41 }, { ...legal, timeMs: 3042 },
+    { ...legal, values: { 'transform.scaleX': 0 } },
+    { ...legal, values: { 'transform.scaleY': 100 } },
+  ]) expect(view.keyframe(edit)).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+  expect(view.snapshot()).toBe(before);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+});
+
+it('preserves dialogue ownership across value edits and refuses to silently split an anchored column', () => {
+  const base = new DialogueService({ createId: () => lineId }).create(buildProject(), {
+    shotId: IDS.shot, text: 'Anchor', pointTimeMs: 0, speakerType: 'narrator',
+  });
+  const placed = new LayerService().createControl(base, IDS.shot);
+  const layerId = placed.layer.id;
+  const project = ProjectSchema.parse({ ...placed.project, shots: placed.project.shots.map(shot => ({
+    ...shot,
+    dialogueAnchors: [{ id: anchorId, dialogueId: lineId, edge: 'start', offsetMs: 125,
+      target: { kind: 'motion', layerId, keyCount: 1 } }],
+    layers: shot.layers.map(layer => layer.id === layerId ? { ...layer, shotMotion: { tracks: [{
+      target: { kind: 'layer', layerId }, property: 'transform.offsetX', keys: [
+        { timeMs: 0, value: 0, interpolationToNext: 'linear' },
+        { timeMs: 125, value: 15, interpolationToNext: 'linear', dialogueAnchorId: anchorId },
+      ],
+    }] } } : layer),
+  })) });
+  const view = workspace(project, { shotId: IDS.shot, layerId });
+  const before = view.snapshot();
+  for (const edit of [
+    { kind: 'move', fromTimeMs: 125, toTimeMs: 167 },
+    { kind: 'delete', timeMs: 125 },
+    { kind: 'upsert', timeMs: 125, values: { 'transform.offsetY': 5 } },
+  ]) expect(view.keyframe(edit)).toMatchObject({ ok: false, code: 'COMMAND_FAILED', message: expect.stringContaining('dialogue') });
+  expect(view.snapshot()).toBe(before);
+  expect(view.keyframe({ kind: 'upsert', timeMs: 125, values: { 'transform.offsetX': 20 } }).ok).toBe(true);
+  expect(view.layer().shotMotion?.tracks[0]?.keys.at(-1)).toMatchObject({ dialogueAnchorId: anchorId, value: 20 });
+  expect(view.shot().dialogueAnchors).toEqual(project.shots[0]?.dialogueAnchors);
+});
+
+it('creates a native root clip on a placed FLA Graphic without editing the shared definition', () => {
+  const placed = new LayerService().createFromAnimation(graphicFaceProject(), IDS.shot, {
+    animationId: FACE_GRAPHIC_ID, position: { x: 400, y: 300 }, startTimeMs: 0,
+    playback: { mode: 'loop', endBehavior: 'hold' },
+  });
+  const view = workspace(placed.project, { shotId: IDS.shot, layerId: placed.layer.id });
+  expect(view.keyframe({ kind: 'upsert', timeMs: 125, values: { 'transform.offsetX': 90 } })).toMatchObject({
+    ok: true, data: { changed: true, keyValues: { 'transform.offsetX': 90 } },
+  });
+  expect(view.layer().shotMotion?.graphicBasis).toMatchObject({
+    target: { kind: 'layer', layerId: view.layerId }, animationId: FACE_GRAPHIC_ID,
+    baseTransform: { x: 400, y: 300 },
+  });
+  expect(evaluateShotAtTime(view.shot(), 125, view.snapshot().project).layers.find(({ id }) => id === view.layerId))
+    .toMatchObject({ x: 490, y: 300 });
+  expect(view.snapshot().project.animations).toEqual(placed.project.animations);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+});

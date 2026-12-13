@@ -8,6 +8,8 @@ import { editorProjectStore } from '../stores/EditorProjectStore';
 import type { GenesisScriptActions } from '../features/shots/GenesisScriptContext';
 import { executeCharacterAppearanceAutomation } from './characterAppearanceAutomation';
 import { executeGenesisScriptCommand } from './desktopAutomationGenesis';
+import { executeDesktopFlaRaster } from './desktopAutomationFlaRaster';
+import { executeDesktopResourceCommand } from './desktopAutomationResources';
 import { executeDesktopAssetImport } from './desktopAutomationAssetImport';
 import type { EditorProjectSnapshot } from '../stores/EditorProjectStore';
 import { executeDesktopAutomation } from './desktopAutomationCommands';
@@ -62,7 +64,11 @@ export function useDesktopAutomation(state: EditorState): void {
         const name = request.command.name;
         const asynchronous = request.command.name === 'asset.import' && syncAssetImport
           ? executeDesktopAssetImport(request, request.command, bridge!, syncAssetImport, canCommit)
-          : lifecycle && (request.command.name === 'project.create' || request.command.name === 'project.open' || request.command.name === 'project.close')
+          : syncAssetImport && (request.command.name === 'resource.source' || request.command.name === 'resource.preview' || request.command.name === 'resource.apply')
+          ? executeDesktopResourceCommand(request, request.command, bridge!, window.pandaStage.projectResourceImport, syncAssetImport, canCommit)
+          : syncAssetImport && request.command.name === 'fla.raster.import'
+          ? executeDesktopFlaRaster(request, request.command, window.pandaStage.fla, syncAssetImport, canCommit)
+          : lifecycle && (request.command.name === 'project.create' || request.command.name === 'project.open' || request.command.name === 'project.close' || request.command.name === 'project.save')
           ? executeDesktopProjectLifecycle(request, request.command, lifecycle, canCommit, () =>
             !disposed && !isDesktopAutomationPaused() && pauseGeneration === getDesktopAutomationPauseGeneration())
           : name === 'character.appearance.plan' || name === 'character.appearance.apply' || name === 'character.appearance.source'

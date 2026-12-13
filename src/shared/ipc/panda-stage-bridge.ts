@@ -45,6 +45,7 @@ export interface PandaStageBridge {
     onRequest(callback: (request: DesktopAutomationRendererRequest) => void): Unsubscribe;
     respond(response: DesktopAutomationRendererResponse): void;
     importAssets(request: DesktopAutomationImportGrant): Promise<AssetImportResponse>;
+    selectResourceSource(request: DesktopAutomationImportGrant): Promise<ContractResponse<typeof projectResourceImportInvoke.chooseSource>>;
   };
   readonly app: {
     ping(): Promise<ContractResponse<typeof appInvoke.ping>>;

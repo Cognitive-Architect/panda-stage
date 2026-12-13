@@ -1,5 +1,9 @@
+import { applyDesktopCameraEdit } from './desktopAutomationCamera';
+import { applyDesktopGraphicEdit } from './desktopAutomationGraphic';
+import { applyDesktopSoundEdit } from './desktopAutomationAudio';
 import { applyDesktopCharacterEdit } from './desktopAutomationCharacter';
 import { applyDesktopStagingEdit } from './desktopAutomationStaging';
+import { applyDesktopLayerKeyframe } from './desktopAutomationLayerKeyframe';
 import { queryDesktopProject } from './desktopAutomationQuery';
 import { editDialogueAnchor, removeDialogueAnchor } from '../../domain/services/DialogueAnchorService';
 import {
@@ -259,9 +263,11 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
   if (Date.now() >= request.deadlineMs) return fail('TIMEOUT', 'The desktop command expired.');
   const command = request.command;
   if (command.name === 'state') return readState(request);
-  if (command.name === 'asset.import') return fail('UNAVAILABLE', 'Asset import requires the guarded desktop dispatch.');
+  if (command.name === 'asset.import' || command.name === 'resource.source' || command.name === 'resource.preview' || command.name === 'resource.apply' || command.name === 'fla.raster.import') {
+    return fail('UNAVAILABLE', 'Asset import requires the guarded desktop dispatch.');
+  }
   if (command.name === 'query') return queryDesktopProject(request.sessionId, command.target);
-  if (command.name === 'project.create' || command.name === 'project.open' || command.name === 'project.close') {
+  if (command.name === 'project.create' || command.name === 'project.open' || command.name === 'project.close' || command.name === 'project.save') {
     return fail('UNAVAILABLE', 'Project lifecycle commands require the official desktop dispatch.');
   }
   if (command.name === 'completion.plan' || command.name === 'completion.apply') {
@@ -291,6 +297,23 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
     if (command.name === 'character.create' || command.name === 'character.bone.create') {
       const change = editorProjectStore.editProjectWithResult(project => applyDesktopCharacterEdit(project, command,
         assetId => editorProjectStore.assertAssetNotDeleting(assetId)));
+      return outcome(current.revision, { command: command.name, ...change.value });
+    }
+    if (command.name === 'audio.place' || command.name === 'audio.edit' || command.name === 'dialogue.create') {
+      const change = editorProjectStore.editProjectWithResult(project => applyDesktopSoundEdit(project, command,
+        assetId => editorProjectStore.assertAssetNotDeleting(assetId)));
+      return outcome(current.revision, { command: command.name, ...change.value });
+    }
+    if (command.name === 'graphic.create' || command.name === 'graphic.edit' || command.name === 'graphic.instance.detach') {
+      const change = editorProjectStore.editProjectWithResult(project => applyDesktopGraphicEdit(project, command));
+      return outcome(current.revision, { command: command.name, ...change.value });
+    }
+    if (command.name === 'layer.keyframe') {
+      const change = editorProjectStore.editProjectWithResult(project => applyDesktopLayerKeyframe(project, command));
+      return outcome(current.revision, { command: command.name, ...change.value });
+    }
+    if (command.name === 'camera.edit') {
+      const change = editorProjectStore.editProjectWithResult(project => applyDesktopCameraEdit(project, command));
       return outcome(current.revision, { command: command.name, ...change.value });
     }
     if (command.name === 'navigate') {

@@ -3688,6 +3688,7 @@ export function EditorShell(): React.JSX.Element {
     canNavigate: () => !editorPlaybackActive && !productPreviewOpenRef.current && !assemblyActive && !characterFloatMode &&
       !newProjectDialogOpen && !exportOptionsOpen,
     lifecycle: {
+      save: () => session.saveCurrentProject(),
       begin: () => { setBusy(true); return () => setBusy(false); },
       create: async (parentDirectory, projectName) => {
         if (blockSessionChangeDuringExport()) return { ok: false, message: 'The active operation blocks Project creation.' };

@@ -1,13 +1,18 @@
+import { ShotCameraAutoFramingSchema, ShotCameraKeySchema, ShotCameraModeSchema } from '../domain/models/shotCamera';
 import { CreativeIntentSourceSchema } from './creative-intent-source';
 import { GenesisCompletionChoiceSchema } from './genesis-completion-api';
 import { GenesisVisualEditSchema } from './genesis-visual-api';
 import { CharacterAppearanceShape } from './character-appearance-api';
 import { GenesisSceneOverridesSchema, GenesisScriptUpdateRequestSchema } from './genesis-script-api';
 import { z } from 'zod';
+import { ProjectResourceImportSelectionSchema, ProjectResourceImportReuseChoiceSchema } from './project-resource-import-api';
+import { FlaMediaIdSchema } from './fla-import-api';
 import { ProjectNameSchema } from './project-api';
 import { SHOT_MIN_DURATION_MS } from '../domain/constants';
 import { CharacterBoneSchema } from '../domain/models/character';
 import { NameSchema } from '../domain/models/common';
+import { AnimationBezierSchema, AnimationInterpolationSchema, TransformAnimationPropertySchema } from '../domain/models/animationKeys';
+import { FLA_GRAPHIC_STRUCTURE_MAX_DEPTH } from '../domain/models/flaGraphicStructure';
 
 export const DESKTOP_AUTOMATION_PROTOCOL = 1 as const;
 export const DESKTOP_AUTOMATION_MAX_REQUEST_BYTES = 64 * 1024;
@@ -67,6 +72,23 @@ const ScriptCommandShape = {
   scene: GenesisSceneOverridesSchema.optional(),
   update: GenesisScriptUpdateRequestSchema.optional(),
 };
+const GraphicNodePathSchema = z.array(z.string().trim().min(1).max(1_000)).min(1).max(FLA_GRAPHIC_STRUCTURE_MAX_DEPTH);
+const GraphicNodeTargetShape = { frameOrdinal: TimeMsSchema, nodePath: GraphicNodePathSchema };
+const GraphicNodeSourceSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('media-asset'), assetId: z.uuid() }),
+  z.strictObject({ kind: z.literal('graphic-node'), animationId: z.uuid(), ...GraphicNodeTargetShape }),
+]);
+const GraphicDefinitionEditSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('duplicate'), title: NameSchema.optional() }),
+  z.strictObject({ kind: z.literal('node.add'), frameOrdinal: TimeMsSchema, layerIndex: TimeMsSchema.optional(),
+    source: GraphicNodeSourceSchema, afterNodePath: GraphicNodePathSchema.optional() }),
+  z.strictObject({ kind: z.literal('node.replace'), ...GraphicNodeTargetShape, source: GraphicNodeSourceSchema }),
+  z.strictObject({ kind: z.literal('node.move'), ...GraphicNodeTargetShape, direction: z.union([z.literal(1), z.literal(-1)]) }),
+  z.strictObject({ kind: z.literal('node.remove'), ...GraphicNodeTargetShape }),
+  z.strictObject({ kind: z.literal('frame.blank'), frameOrdinal: TimeMsSchema }),
+  z.strictObject({ kind: z.literal('frame.copy'), frameOrdinal: TimeMsSchema }),
+  z.strictObject({ kind: z.literal('frame.extend'), count: z.number().int().positive() }),
+]);
 const QueryPage = {
   offset: TimeMsSchema.max(1_000_000).optional(),
   limit: z.number().int().min(1).max(100).optional(),
@@ -79,6 +101,9 @@ const QueryTargetSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('shot'), shotId: z.uuid() }),
   z.strictObject({ kind: z.literal('layers'), shotId: z.uuid(), ...QueryPage }),
   z.strictObject({ kind: z.literal('asset'), assetId: z.uuid() }),
+  z.strictObject({ kind: z.literal('graphics'), ...QueryPage }),
+  z.strictObject({ kind: z.literal('graphic-nodes'), animationId: z.uuid(), frameOrdinal: TimeMsSchema,
+    parentPath: GraphicNodePathSchema.optional(), ...QueryPage }),
   z.strictObject({ kind: z.literal('character'), characterId: z.uuid(),
     section: z.enum(['expressions', 'parts', 'bones', 'actions']).optional(), ...QueryPage }),
   z.strictObject({ kind: z.literal('dialogues'), shotId: z.uuid(), ...QueryPage, ...QueryWindow }),
@@ -99,6 +124,12 @@ const LifecycleGuard = {
   sessionId: z.uuid(),
   expected: z.strictObject({ projectId: z.uuid(), instanceId: TimeMsSchema, revision: TimeMsSchema }).nullable(),
   onDirty: z.enum(['cancel', 'save', 'discard']).optional(),
+};
+const ResourceSelection = {
+  ...Scene, expectedRevision: TimeMsSchema, sourceToken: z.uuid(),
+  resources: z.array(ProjectResourceImportSelectionSchema).min(1).max(100),
+  reuseIdenticalAssets: z.boolean().optional(),
+  reuseDefinitions: z.array(ProjectResourceImportReuseChoiceSchema).max(100).optional(),
 };
 const GuardedScene = { ...Scene, expectedRevision: TimeMsSchema, shotId: z.uuid() };
 const LayerPlacementSchema = z.discriminatedUnion('kind', [
@@ -128,12 +159,41 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('query'), target: QueryTargetSchema }),
   z.strictObject({ name: z.literal('asset.import'), ...Scene, expectedRevision: TimeMsSchema,
     paths: z.array(ProjectPathSchema).min(1).max(100) }),
+  z.strictObject({ name: z.literal('resource.source'), ...Scene, expectedRevision: TimeMsSchema, sourceRoot: ProjectPathSchema }),
+  z.strictObject({ name: z.literal('resource.preview'), ...ResourceSelection }),
+  z.strictObject({ name: z.literal('resource.apply'), ...ResourceSelection }),
+  z.strictObject({ name: z.literal('fla.raster.import'), ...Scene, expectedRevision: TimeMsSchema, inspectionSessionId: z.uuid(),
+    sourceLabel: z.string().trim().min(1).max(260), sourceSha256: z.string().regex(/^[a-f0-9]{64}$/u),
+    mediaIds: z.array(FlaMediaIdSchema).min(1).max(100).refine(ids => new Set(ids).size === ids.length) }),
+  z.strictObject({ name: z.literal('audio.place'), ...GuardedScene, assetId: z.uuid(), role: z.enum(['bgm', 'sfx']),
+    startMs: TimeMsSchema, endMs: TimeMsSchema.optional(), offsetMs: TimeMsSchema.optional(),
+    title: NameSchema.optional(), volume: z.number().min(0).max(2).optional() }),
+  z.strictObject({ name: z.literal('audio.edit'), ...GuardedScene, clipId: z.uuid(), edit: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('move'), startMs: TimeMsSchema }),
+    z.strictObject({ kind: z.literal('trim-start'), startMs: TimeMsSchema }),
+    z.strictObject({ kind: z.literal('trim-end'), endMs: TimeMsSchema }),
+    z.strictObject({ kind: z.literal('volume'), volume: z.number().min(0).max(2) }),
+  ]) }),
+  z.strictObject({ name: z.literal('dialogue.create'), ...GuardedScene, pointTimeMs: TimeMsSchema,
+    text: z.string().trim().min(1).max(8_000), speaker: z.discriminatedUnion('kind', [
+      z.strictObject({ kind: z.literal('narrator') }),
+      z.strictObject({ kind: z.literal('character'), characterId: z.uuid() }),
+    ]) }),
   z.strictObject({ name: z.literal('navigate'), ...Scene, shotId: z.uuid(),
     layerId: z.uuid().nullable().optional(), timeMs: TimeMsSchema.optional() }),
+  z.strictObject({ name: z.literal('camera.edit'), ...GuardedScene, edit: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('mode'), mode: ShotCameraModeSchema }),
+    z.strictObject({ kind: z.literal('auto-framing'), framing: ShotCameraAutoFramingSchema.nullable() }),
+    z.strictObject({ kind: z.literal('key.set'), timeMs: TimeMsSchema, changes: ShotCameraKeySchema
+      .omit({ timeMs: true, dialogueAnchorId: true }).partial() }),
+    z.strictObject({ kind: z.literal('key.move'), fromTimeMs: TimeMsSchema, toTimeMs: TimeMsSchema }),
+    z.strictObject({ kind: z.literal('key.remove'), timeMs: TimeMsSchema }),
+  ]) }),
   z.strictObject({ name: z.literal('redo'), session: SessionSchema, expectedRevision: TimeMsSchema }),
   z.strictObject({ name: z.literal('project.create'), ...LifecycleGuard, parentDirectory: ProjectPathSchema, projectName: ProjectNameSchema }),
   z.strictObject({ name: z.literal('project.open'), ...LifecycleGuard, projectRoot: ProjectPathSchema }),
   z.strictObject({ name: z.literal('project.close'), ...LifecycleGuard }),
+  z.strictObject({ name: z.literal('project.save'), sessionId: LifecycleGuard.sessionId, expected: LifecycleGuard.expected }),
   ShotCreateSchema.extend({ ...Scene, expectedRevision: TimeMsSchema }),
   ShotRenameSchema.extend({ ...Scene, expectedRevision: TimeMsSchema }),
   z.strictObject({ name: z.literal('shot.edit'), ...GuardedScene, edit: z.discriminatedUnion('kind', [
@@ -158,6 +218,19 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
       }).refine(patch => Object.values(patch).some(value => value !== undefined), 'Provide an authored transform field.'),
     }),
   ]) }),
+  z.strictObject({ name: z.literal('layer.keyframe'), ...GuardedScene, layerId: z.uuid(), edit: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('upsert'), timeMs: TimeMsSchema,
+      values: z.partialRecord(TransformAnimationPropertySchema, z.number().finite())
+        .refine(values => Object.keys(values).length > 0, 'Provide at least one authored root key value.') }),
+    z.strictObject({ kind: z.literal('move'), fromTimeMs: TimeMsSchema, toTimeMs: TimeMsSchema }),
+    z.strictObject({ kind: z.literal('copy'), fromTimeMs: TimeMsSchema, toTimeMs: TimeMsSchema }),
+    z.strictObject({ kind: z.literal('delete'), timeMs: TimeMsSchema }),
+    z.strictObject({ kind: z.literal('easing'), timeMs: TimeMsSchema, property: TransformAnimationPropertySchema,
+      curve: z.discriminatedUnion('kind', [
+        z.strictObject({ kind: z.literal('preset'), easing: AnimationInterpolationSchema }),
+        z.strictObject({ kind: z.literal('bezier'), bezier: AnimationBezierSchema }),
+      ]) }),
+  ]) }),
   DialogueEditSchema.extend(CompatEditScene), DialogueAnchorEditSchema.extend(CompatEditScene), DialogueTimingEditSchema.extend(CompatEditScene), PresetEditSchema.extend(CompatEditScene), RecipeEditSchema.extend(CompatEditScene), UndoSchema.extend(CompatEditScene),
   z.object({ name: z.literal('recipe.preview'), ...RecipeShape, ...Scene }).strict(),
   z.strictObject({ name: z.literal('arrangement.edit'), ...Scene, shotId: z.uuid(), expectedRevision: TimeMsSchema, edit: IntentEditSchema }),
@@ -169,6 +242,12 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     bone: CharacterBoneSchema.pick({ name: true, parentBoneId: true, partId: true, restLocal: true, length: true,
       minDeg: true, maxDeg: true, inheritRotation: true }).partial({ restLocal: true }),
   }),
+  z.strictObject({ name: z.literal('graphic.create'), ...GuardedScene, layerId: z.uuid(), frameOrdinal: TimeMsSchema,
+    nodePaths: z.array(GraphicNodePathSchema).min(1).max(64), title: NameSchema.optional() }),
+  z.strictObject({ name: z.literal('graphic.edit'), ...Scene, expectedRevision: TimeMsSchema,
+    animationId: z.uuid(), scope: z.literal('definition'), edit: GraphicDefinitionEditSchema }),
+  z.strictObject({ name: z.literal('graphic.instance.detach'), ...GuardedScene, layerId: z.uuid(),
+    animationId: z.uuid(), title: NameSchema.optional() }),
   z.strictObject({ name: z.literal('character.appearance.source'), ...Scene }),
   z.object({ name: z.literal('character.appearance.plan'), ...CharacterAppearanceShape, sourceToken: z.uuid().optional(), ...Scene }).strict(),
   z.object({ name: z.literal('character.appearance.apply'), expectedRevision: TimeMsSchema, ...CharacterAppearanceShape, sourceToken: z.uuid().optional(), ...Scene }).strict(),
@@ -185,6 +264,10 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
 export const DesktopAutomationSocketCommandSchema = z.discriminatedUnion('name', [
   ...DesktopAutomationCommandSchema.options,
   z.strictObject({ name: z.literal('session.info') }),
+  z.strictObject({ name: z.literal('fla.inspect.start'), sourcePath: ProjectPathSchema.refine(value => /\.fla$/iu.test(value)) }),
+  z.strictObject({ name: z.literal('fla.inspect.status'), jobId: z.uuid(),
+    offset: TimeMsSchema.max(1_000_000).optional(), limit: z.number().int().min(1).max(100).optional() }),
+  z.strictObject({ name: z.literal('fla.inspect.cancel'), jobId: z.uuid() }),
   z.strictObject({ name: z.literal('capabilities') }),
   z.strictObject({ name: z.literal('help'), command: z.string().min(1).max(100) }),
 ]);

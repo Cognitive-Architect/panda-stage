@@ -1,3 +1,4 @@
+import { listDesktopGraphics, queryDesktopGraphicNodes } from './desktopAutomationGraphic';
 import { evaluateShotAtTime } from '../../domain/evaluate-shot-at-time';
 import { resolveCharacterPartVisualSource, resolveExpressionVisualSource, type Character } from '../../domain/models/character';
 import type { Asset } from '../../domain/models/asset';
@@ -119,6 +120,16 @@ export function queryDesktopProject(sessionId: string, target: QueryTarget): Des
       return ok(page(project.assets.map(({ id, kind, name }) => ({ id, kind, name })), target));
     case 'characters':
       return ok(page(project.characters.map(({ id, mode, name }) => ({ id, mode, name })), target));
+    case 'graphics':
+      return ok(listDesktopGraphics(project, target));
+    case 'graphic-nodes': {
+      try {
+        const result = queryDesktopGraphicNodes(project, target);
+        return result.ok ? ok(result.data) : result;
+      } catch {
+        return { ok: false, code: 'COMMAND_FAILED', message: 'Could not evaluate the requested Graphic frame.' };
+      }
+    }
     case 'asset': {
       const asset = project.assets.find(({ id }) => id === target.assetId);
       return asset ? ok({ asset: summarizeAsset(asset) }) : { ok: false, code: 'NOT_FOUND', message: 'Asset not found in this Project.' };
