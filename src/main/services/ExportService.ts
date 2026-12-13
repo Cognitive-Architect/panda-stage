@@ -1223,6 +1223,7 @@ export class ExportService {
         });
       }
 
+      const renderDirectory = jobDirectory;
       const renderAttempt = () => this.renderFrames(
         active,
         record,
@@ -1230,7 +1231,7 @@ export class ExportService {
           durationMs,
           ...input.candidate.renderSettings,
         },
-        jobDirectory,
+        renderDirectory,
         () =>
           this.renderer.loadFormal!({
             jobId: active.jobId,
@@ -1250,7 +1251,7 @@ export class ExportService {
             ? new Promise<void>((resolve, reject) => {
               pipe!.write(bytes, error => error ? reject(pipeError ?? error) : resolve());
             })
-            : this.fileSystem.writeFrame(jobDirectory!, fileName, bytes),
+            : this.fileSystem.writeFrame(renderDirectory, fileName, bytes),
         } : undefined,
         videoSupply,
       );
