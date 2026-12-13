@@ -77,3 +77,17 @@
 @media (max-width: 680px) {
   .export-options-workbench { grid-template-columns: minmax(0, 1fr); }
 }
+
+.export-options-preview .product-preview-stage[data-output-transparent='false'] {
+  background: #000;
+}
+
+.export-options-preview .product-preview-stage[data-output-transparent='true'] {
+  background: repeating-conic-gradient(var(--ui-color-surface-app) 0% 25%, var(--ui-color-surface-overlay) 0% 50%) 50% / 24px 24px;
+}
+
+.export-options-preview .product-preview-stage[data-output-fit='crop'] .stage-viewport {
+  flex: none;
+  width: var(--preview-crop-width);
+  height: var(--preview-crop-height);
+}

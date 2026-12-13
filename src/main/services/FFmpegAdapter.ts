@@ -498,7 +498,7 @@ export class FFmpegAdapter {
           '-n', '-hide_banner', '-loglevel', 'error',
           '-framerate', String(request.fps), '-start_number', '0',
           '-i', path.join(framesDirectory, 'frame_%06d.png'),
-          '-filter_threads', '1', '-vf', 'palettegen=reserve_transparent=1',
+          '-filter_threads', '1', '-vf', 'palettegen=reserve_transparent=1' + (request.quality === 'compact' ? ':max_colors=96' : ''),
           '-frames:v', '1', palettePath,
         ];
         const paletteResult = await this.runProcess(this.ffmpegPath, paletteArgs, { signal });
@@ -1364,6 +1364,7 @@ export class FFmpegAdapter {
     overwrite: boolean;
     frameCount: number;
     gifLoop?: boolean;
+    quality?: 'standard' | 'high' | 'compact';
   }, palettePath?: string): readonly string[] {
     const webm = path.extname(request.outputPath).toLowerCase() === '.webm';
     const input = [
@@ -1387,7 +1388,7 @@ export class FFmpegAdapter {
         '-i', palettePath,
         '-filter_complex_threads', '1',
         '-filter_complex',
-        '[0:v][1:v]paletteuse=dither=sierra2_4a:alpha_threshold=128',
+        '[0:v][1:v]paletteuse=dither=' + (request.quality === 'compact' ? 'bayer' : 'sierra2_4a') + ':alpha_threshold=128',
         ...output,
         '-c:v', 'gif',
         '-loop', request.gifLoop === false ? '-1' : '0',
@@ -1400,6 +1401,10 @@ export class FFmpegAdapter {
       ...output,
       '-c:v',
       webm ? 'libvpx-vp9' : 'libx264',
+      ...(request.quality ? ['-crf', String(webm
+        ? { high: 22, standard: 31, compact: 39 }[request.quality]
+        : { high: 17, standard: 23, compact: 30 }[request.quality]),
+        ...(webm ? ['-b:v', '0'] : [])] : []),
       '-pix_fmt',
       'yuv420p',
       '-r',

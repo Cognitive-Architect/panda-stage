@@ -651,8 +651,8 @@ describe('product preview overlay contract', () => {
     expect(overlay).toMatch(
       /type:\s*playbackClockAnchorRef\.current\s*\|\|\s*playbackStartPendingRef\.current\s*\?\s*'pause'\s*:\s*'play'/u,
     );
-    expect(overlay).toContain('role="dialog"');
-    expect(overlay).toContain('aria-modal={previewSurfaceActive}');
+    expect(overlay).toContain("role={embedded ? 'region' : 'dialog'}");
+    expect(overlay).toContain('aria-modal={embedded ? undefined : previewSurfaceActive}');
   });
 
   it('uses bounded originals in a compact contain-style player shell', () => {

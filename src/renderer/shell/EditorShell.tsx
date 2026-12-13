@@ -28,6 +28,8 @@ import type {
 } from '../../shared/recovery-api';
 import type { DialogueSilence } from '../../shared/dialogue-silence';
 import type { ExportPreparationResponse, PngSequenceOptions } from '../../shared/export-preparation-types';
+import type { ExportScope } from '../../shared/export-preparation-types';
+import type { ExportOutputConfiguration } from '../../shared/export-output-profile';
 import { DEFAULT_EXPORT_PREFERENCES, ExportPreferencesSchema, type ExportPreferences } from '../../domain/models/exportPreferences';
 import type { ExportJobUpdate } from '../../shared/export-types';
 import {
@@ -2748,7 +2750,7 @@ export function EditorShell(): React.JSX.Element {
     }
   };
 
-  const beginFormalExportFlow = async (pngSequence?: PngSequenceOptions, configured?: ExportPreferences): Promise<void> => {
+  const beginFormalExportFlow = async (pngSequence?: PngSequenceOptions, configured?: ExportPreferences, scope?: ExportScope, output?: ExportOutputConfiguration): Promise<void> => {
     if (exportTaskIsActive(exportTaskRef.current)) {
       setExportSurfaceOpen(true);
       return;
@@ -2859,7 +2861,8 @@ export function EditorShell(): React.JSX.Element {
       let silenceAtCapture: DialogueSilence;
       try {
         silenceAtCapture = await captureDialogueSilence({
-          project: pngSequence ? { ...captured.project, shots: captured.project.shots.filter(shot => shot.id === pngSequence.shotId) }
+          project: scope?.kind === 'shot' || (!scope && pngSequence) ? { ...captured.project,
+            shots: captured.project.shots.filter(shot => shot.id === (scope?.kind === 'shot' ? scope.shotId : pngSequence?.shotId)) }
             : captured.project,
           projectRoot: captured.projectRoot,
           openInstanceId: capturedInstanceId,
@@ -2962,6 +2965,8 @@ export function EditorShell(): React.JSX.Element {
         ...(!pngSequence && outputPreferences?.videoOutput
           ? { videoOutput: outputPreferences.videoOutput } : {}),
         ...(!pngSequence && outputPreferences?.gifLoop !== undefined ? { gifLoop: outputPreferences.gifLoop } : {}),
+        ...(scope ? { scope } : {}),
+        ...(output ? { output } : {}),
         ...(Object.keys(silenceAtCapture).length > 0 ? { dialogueSilence: silenceAtCapture } : {}),
         project: structuredClone(captured.project),
       });
@@ -3060,14 +3065,14 @@ export function EditorShell(): React.JSX.Element {
       ...(spriteSheet ? { spriteSheet: true } : {}) });
   };
 
-  const confirmExportOptions = (preferences: ExportPreferences, pngSequence?: PngSequenceOptions): void => {
+  const confirmExportOptions = (preferences: ExportPreferences, pngSequence: PngSequenceOptions | undefined, scope: ExportScope, output: ExportOutputConfiguration): void => {
     const snapshot = editorProjectStore.getSnapshot();
     if (!snapshot) return;
     setRecentExportPreferences(preferences);
     try { localStorage.setItem('panda-stage:export-preferences', JSON.stringify(preferences)); }
     catch { /* Exports remain available if user preference storage is unavailable. */ }
     setExportOptionsOpen(false);
-    void beginFormalExportFlow(pngSequence, preferences);
+    void beginFormalExportFlow(pngSequence, preferences, scope, output);
   };
 
   const onExportVideo = (): void => {

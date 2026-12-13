@@ -615,7 +615,7 @@ function issue(
 export function evaluateExportPreparationSupport(
   project: Project,
   cameraMode: ExportPreparationCameraMode,
-  options?: { imagesOnly: boolean },
+  options?: { imagesOnly: boolean; workbench?: boolean },
 ): ExportPreparationIssue[] {
   const issues: ExportPreparationIssue[] = [];
   if (project.shots.length === 0) {
@@ -623,12 +623,12 @@ export function evaluateExportPreparationSupport(
       code: 'INVALID_PROJECT',
       location: '工程',
       problem: '工程中没有可导出的镜头。',
-      nextStep: '添加一个镜头并设置背景后重新检查。',
+      nextStep: '添加一个镜头后重新检查。',
     });
     return issues;
   }
 
-  if (project.shots.length > EXPORT_PREPARATION_SUPPORT_PROFILE.shotCount.maximum) {
+  if (!options?.workbench && project.shots.length > EXPORT_PREPARATION_SUPPORT_PROFILE.shotCount.maximum) {
     issues.push(
       issue(
         '\u9879\u76ee',
@@ -651,7 +651,7 @@ export function evaluateExportPreparationSupport(
 
   project.shots.forEach((shot) => {
     const location = '镜头“' + shot.name + '”';
-    if (shot.backgroundLayerId === null && !options?.imagesOnly) {
+    if (shot.backgroundLayerId === null && !options?.imagesOnly && !options?.workbench) {
       issues.push(
         issue(
           location,
@@ -678,7 +678,7 @@ export function evaluateExportPreparationSupport(
           problem: '镜头引用的背景图层或背景视觉源无效。',
           nextStep: '修复镜头的背景图层引用后重新检查。',
         });
-      } else if (!background.visible && !options?.imagesOnly) {
+      } else if (!background.visible && !options?.imagesOnly && !options?.workbench) {
         issues.push(
           issue(
             location,

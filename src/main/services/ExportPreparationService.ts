@@ -8,7 +8,7 @@ import {
   unlink,
 } from 'node:fs/promises';
 import path from 'node:path';
-import { freezeVideoOutputProfile, type ExportVideoFormat } from '../../shared/export-output-profile';
+import { configureFormalOutput, freezeVideoOutputProfile, type ExportVideoFormat } from '../../shared/export-output-profile';
 import {
   ProjectSchema,
   type Asset,
@@ -36,7 +36,7 @@ import {
   type ExportPreparationSelectOutputResponse,
   type PngSequenceOptions,
 } from '../../shared/export-preparation-types';
-import { planPngSequenceFrames } from '../../shared/export-types';
+import { formalFrameCount, planPngSequenceFrames, resolveExportScope } from '../../shared/export-types';
 import {
   AssetCanvasImageService,
 } from './AssetCanvasImageService';
@@ -559,12 +559,29 @@ export class ExportPreparationService {
     let snapshotDirectoryCreated = false;
 
     try {
-      const sequence = selection.pngSequence ? planPngSequenceFrames(project, selection.pngSequence) : undefined;
-      const visualProject = sequence ? { ...project, shots: [sequence.shot] } : project;
-      const outputProject = sequence ? { ...project, shots: [sequence.outputShot] } : project;
-      const imagesOnly = Boolean(selection.pngSequence) || selection.videoFormat === 'gif';
+      const scope = request.scope && resolveExportScope(project, request.scope);
+      const renderSettings = request.output
+        ? configureFormalOutput(request.output, selection.pngSequence ? 'images' : selection.videoFormat ?? 'mp4', request.gifLoop)
+        : selection.pngSequence ? EXPORT_PREPARATION_RENDER_SETTINGS
+          : freezeVideoOutputProfile(selection.videoFormat ?? 'mp4', request.videoOutput, request.gifLoop ?? project.exportPreferences?.gifLoop);
+      if (scope) formalFrameCount(scope.durationMs, renderSettings.fps);
+      const sequence = selection.pngSequence ? planPngSequenceFrames(project, selection.pngSequence, request.scope, renderSettings.fps) : undefined;
+      const selectedShots = scope?.shots ?? sequence?.shots ?? project.shots;
+      const imagesOnly = Boolean(selection.pngSequence) || selection.videoFormat === 'gif' || request.output?.audio === false;
+      let shotStart = 0;
+      const visibleAudioShots = new Set(selectedShots.map(shot => shot.id));
+      const shots = project.shots.flatMap(shot => {
+        const prefix = shotStart;
+        shotStart += shot.durationMs;
+        if (!visibleAudioShots.has(shot.id)) return [];
+        if (imagesOnly || !scope) return [shot];
+        return [{ ...shot, audioClips: shot.audioClips.filter(clip =>
+          prefix + clip.endMs > scope.startMs && prefix + clip.startMs < scope.endMs) }];
+      });
+      const visualProject = { ...project, shots };
+      const outputProject = sequence?.selectedLayer ? { ...project, shots: [sequence.outputShot] } : visualProject;
       const issues = evaluateExportPreparationSupport(outputProject, request.cameraMode,
-        imagesOnly ? { imagesOnly: true } : undefined);
+        { imagesOnly, workbench: request.output !== undefined });
       const media = collectExportPreparationMedia(visualProject, sequence?.selectedLayer?.id)
         .filter(({ asset }) => !imagesOnly || asset.kind === 'image' || asset.kind === 'video');
       const mediaSizes = new Map<string, number>();
@@ -772,8 +789,8 @@ export class ExportPreparationService {
         ...(selection.pngSequence ? { pngSequence: selection.pngSequence } : {}),
         capturedAt: this.now().toISOString(),
         project,
-        renderSettings: selection.pngSequence ? EXPORT_PREPARATION_RENDER_SETTINGS
-          : freezeVideoOutputProfile(selection.videoFormat ?? 'mp4', request.videoOutput, request.gifLoop ?? project.exportPreferences?.gifLoop),
+        ...(request.scope ? { scope: request.scope } : {}),
+        renderSettings,
         cameraMode: request.cameraMode,
         ...(request.dialogueSilence ? { dialogueSilence: request.dialogueSilence } : {}),
         supportProfileVersion: EXPORT_PREPARATION_SUPPORT_PROFILE.version,

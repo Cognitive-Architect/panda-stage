@@ -23,10 +23,11 @@ export const EncodePngSequenceRequestSchema = z
     }),
     fps: ExportOutputFpsSchema,
     gifLoop: z.boolean().optional(),
+    quality: z.enum(['standard', 'high', 'compact']).optional(),
     overwrite: z.boolean().default(true),
   })
   .strict()
-  .refine((request) => /\.gif$/iu.test(request.outputPath) ? request.fps !== 60 : request.gifLoop === undefined);
+  .refine((request) => /\.gif$/iu.test(request.outputPath) ? request.fps <= 30 : request.gifLoop === undefined);
 
 export const MuxSingleAudioRequestSchema = z
   .object({

@@ -18,6 +18,7 @@ import { resolveActiveSubtitleCaptions } from '../../shared/preview/dialogue-sub
  */
 import { Download, Expand, Maximize, Minimize, Pause, Play, Repeat, RotateCcw, SkipBack, SkipForward, Square, StepBack, StepForward, Volume2, VolumeX, X } from 'lucide-react';
 import {
+  type CSSProperties,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -963,6 +964,13 @@ export function ProductPreviewOverlay({
           ? 'degraded'
           : assets.status;
   const atEnd = durationMs > 0 && displayedTimeMs >= durationMs;
+  const sourceRatio = project.width / project.height;
+  const frameRatio = previewGeometry ? previewGeometry.width / previewGeometry.height : sourceRatio;
+  const displayGeometry = actualSize
+    ? { width: project.width, height: project.height, maxWidth: 'none', maxHeight: 'none', flex: 'none' }
+    : { aspectRatio: frameRatio, width: `min(100cqw, calc(100cqh * ${frameRatio}))`,
+        '--preview-crop-width': `${Math.max(1, sourceRatio / frameRatio) * 100}%`,
+        '--preview-crop-height': `${Math.max(1, frameRatio / sourceRatio) * 100}%` } as CSSProperties;
   useLayoutEffect(() => {
     recordPreviewDuration('overlay-render-to-commit', renderStartedAt, { timeMs });
   });
@@ -971,7 +979,7 @@ export function ProductPreviewOverlay({
   return (
     <div
       aria-label="产品预览"
-      aria-modal={previewSurfaceActive}
+      aria-modal={embedded ? undefined : previewSurfaceActive}
       className="product-preview-overlay"
       data-preview-playing={String(playing)}
       data-embedded-preview={embedded}
@@ -998,8 +1006,7 @@ export function ProductPreviewOverlay({
       data-preview-surface={previewSurfaceActive ? 'active' : 'warming'}
       data-testid="product-preview-overlay"
       ref={overlayRef}
-      role="dialog"
-      {...(embedded ? { role: 'region', 'aria-modal': undefined } : {})}
+      role={embedded ? 'region' : 'dialog'}
       tabIndex={-1}
     >
       {!previewSurfaceActive && (showWarmupStatus || initialReadinessError) ? (
@@ -1090,7 +1097,7 @@ export function ProductPreviewOverlay({
                 className="product-preview-stage"
                 data-preview-image-source="bounded-original"
                 data-preview-stage-fit="contain"
-                style={actualSize ? { width: project.width, height: project.height, maxWidth: 'none', maxHeight: 'none', flex: 'none' } : { aspectRatio: `${project.width} / ${project.height}`, width: `min(100cqw, calc(100cqh * ${project.width / project.height}))` }}
+                style={displayGeometry}
                 data-output-fit={previewGeometry?.fit}
                 data-output-transparent={previewGeometry?.transparent}
                 data-manual-camera={shot?.camera?.mode === 'manual' || shot?.camera?.mode === 'hybrid' ? 'true' : undefined}

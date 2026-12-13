@@ -1,3 +1,4 @@
+import { configureFormalOutput, DEFAULT_EXPORT_OUTPUT_CONFIGURATION, fitExportRectangle } from '../../src/shared/export-output-profile';
 import { describe, expect, it } from 'vitest';
 import { mapProjectTime } from '../../src/domain';
 import {
@@ -11,6 +12,9 @@ import {
   formalFrameCount,
   iterateFormalProjectFrameSchedule,
   iterateFormalFrameSchedule,
+  iterateScopedExportFrames,
+  planPngSequenceFrames,
+  planSpriteSheetPages,
 } from '../../src/shared/export-types';
 import { buildProject } from './domain/testProject';
 import { migrateProject } from '../../src/domain';
@@ -174,5 +178,36 @@ describe('export frame schedule', () => {
         audioStartMs: 400,
       }).success,
     ).toBe(false);
+  });
+});
+
+describe('RF-P7.2 unified output contract', () => {
+  it('samples from a non-frame-aligned in point and maps across contiguous shots', () => {
+    const base = buildProject();
+    const first = { ...base.shots[0]!, durationMs: 1001 };
+    const second = { ...first, id: '13b82c46-40e1-4b17-9da7-6776ec401e13' };
+    const project = { ...base, shots: [first, second] };
+    const scope = { kind: 'range', startMs: 990, endMs: 1051 } as const;
+    const frames = Array.from(iterateScopedExportFrames(project, scope, 25));
+    expect(frames.map(({ shotId, shotLocalTimeMs }) => [shotId, shotLocalTimeMs])).toEqual([
+      [first.id, 990], [second.id, 29],
+    ]);
+    expect([...planPngSequenceFrames(project, { shotId: first.id, transparent: true }, scope, 25).frames()]).toEqual(frames);
+    expect(Array.from(iterateScopedExportFrames(project, { kind: 'shot', shotId: second.id }, 25))[0])
+      .toMatchObject({ shotId: second.id, timeMs: 0, shotLocalTimeMs: 0 });
+  });
+
+  it('keeps requested fit and crop proportional and rejects unsupported encodes', () => {
+    expect(fitExportRectangle(1920, 1080, 720, 720, 'fit')).toMatchObject({ width: 720, height: 405, x: 0, y: 157.5 });
+    expect(fitExportRectangle(1920, 1080, 720, 720, 'crop')).toMatchObject({ width: 1280, height: 720, x: -280, y: 0 });
+    const options = { ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width: 720, height: 720, fps: 25 as const, audio: false };
+    expect(configureFormalOutput(options, 'mp4')).toMatchObject({ width: 720, height: 720, fps: 25, audio: false, videoCodec: 'h264' });
+    expect(() => configureFormalOutput({ ...options, width: 721 }, 'mp4')).toThrow('偶数');
+    expect(() => configureFormalOutput({ ...options, fps: 60 }, 'gif')).toThrow('30 fps');
+  });
+
+  it('retains fixed sheet columns across full and partial pages', () => {
+    const plan = planSpriteSheetPages(7, 32, 24, { columns: 2, maxDimension: 64, maxPixels: 64 * 48 });
+    expect(plan.pages.map(({ columns, rows, frameCount }) => [columns, rows, frameCount])).toEqual([[2, 2, 4], [2, 2, 3]]);
   });
 });

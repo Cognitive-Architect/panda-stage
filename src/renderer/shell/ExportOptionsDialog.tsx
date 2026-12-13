@@ -2,11 +2,11 @@ import { inspectGenesisFiles } from '../features/assets/inspectGenesisFiles';
 import { editorProjectStore } from '../stores/EditorProjectStore';
 import { genesisExportMedia, genesisExportSummary } from '../../domain/services/GenesisCompletionService';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { Project, Shot } from '../../domain';
+import { projectDurationMs, type Project, type Shot } from '../../domain';
 import type { ExportPreferences } from '../../domain/models/exportPreferences';
-import { EXPORT_PREPARATION_RENDER_SETTINGS, type PngSequenceOptions } from '../../shared/export-preparation-types';
-import { EXPORT_FPS, planPngSequenceFrames, planSpriteSheetPages } from '../../shared/export-types';
-import { DEFAULT_EXPORT_VIDEO_OPTIONS, ExportOutputFpsSchema, ExportVideoOptionsSchema, freezeVideoOutputProfile } from '../../shared/export-output-profile';
+import { type ExportScope, type PngSequenceOptions } from '../../shared/export-preparation-types';
+import { formalFrameCount, planPngSequenceFrames, planSpriteSheetPages, resolveExportScope } from '../../shared/export-types';
+import { configureFormalOutput, DEFAULT_EXPORT_OUTPUT_CONFIGURATION, ExportOutputConfigurationSchema, type ExportOutputConfiguration } from '../../shared/export-output-profile';
 import type { DialogueSilence } from '../../shared/dialogue-silence';
 import { ProductPreviewOverlay } from './ProductPreviewOverlay';
 import { Button } from '../ui/Button';
@@ -24,12 +24,34 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, initial, p
   autoCameraEnabled: boolean;
   onCancel: () => void;
   onOpenCompletion?: () => void;
-  onExport: (preferences: ExportPreferences, png?: PngSequenceOptions) => void;
+  onExport: (preferences: ExportPreferences, png: PngSequenceOptions | undefined, scope: ExportScope, output: ExportOutputConfiguration) => void;
 }): React.JSX.Element {
   const dialog = useRef<HTMLDialogElement>(null);
   const [preferences, setPreferences] = useState<ExportPreferences>(initial);
-  const [startMs, setStartMs] = useState(playheadMs < (shot?.durationMs ?? 0) ? playheadMs : 0);
-  const [endMs, setEndMs] = useState(shot?.durationMs ?? 0);
+  const [scopeMode, setScopeMode] = useState<ExportScope['kind']>(shot ? initialPreviewRange : 'project');
+  const projectDuration = projectDurationMs(project);
+  const projectShotStart = (() => {
+    let start = 0;
+    for (const candidate of project.shots) {
+      if (candidate.id === shot?.id) return start;
+      start += candidate.durationMs;
+    }
+    return 0;
+  })();
+  const [startMs, setStartMs] = useState(initialPreviewRange === 'shot' && shot
+    ? projectShotStart + Math.min(playheadMs, Math.max(0, shot.durationMs - 1)) : 0);
+  const [endMs, setEndMs] = useState(initialPreviewRange === 'shot' && shot ? projectShotStart + shot.durationMs : projectDuration);
+  const [positionMs, setPositionMs] = useState(0);
+  const [output, setOutput] = useState<ExportOutputConfiguration>(() => {
+    const defaults = { ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width: project.width, height: project.height,
+      fps: initial.videoOutput?.fps ?? DEFAULT_EXPORT_OUTPUT_CONFIGURATION.fps };
+    try {
+      const stored = ExportOutputConfigurationSchema.safeParse(JSON.parse(localStorage.getItem('panda-stage:output-configuration') ?? 'null'));
+      return stored.success ? stored.data : defaults;
+    } catch { return defaults; }
+  });
+  const [filePrefix, setFilePrefix] = useState('frame');
+  const [columns, setColumns] = useState<number | undefined>();
   const [trimAlpha, setTrimAlpha] = useState(true);
   const [outputScale, setOutputScale] = useState(1);
   const [atlasFormat, setAtlasFormat] = useState<'pixi' | 'panda'>('pixi');
@@ -47,17 +69,24 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, initial, p
   const spriteSheet = preferences.format === 'sprite-sheet';
   const gif = preferences.format === 'gif';
   const png = preferences.format === 'png-sequence' || spriteSheet;
-  const videoOutput = preferences.videoOutput ?? DEFAULT_EXPORT_VIDEO_OPTIONS;
-  const ranged = preferences.rangeMode === 'range';
-  const shotIds = png && shot ? new Set([shot.id]) : undefined;
-  const layerId = spriteSheet && targetLayerId ? targetLayerId : undefined;
-  const range = ranged && png ? { startMs, endMs } : undefined;
-  const fps = png ? EXPORT_FPS : gif ? freezeVideoOutputProfile('gif', videoOutput).fps : videoOutput.fps;
-  const scopeKey = JSON.stringify([preferences.format, shot?.id, layerId, range, project.updatedAt]);
+  const ranged = scopeMode === 'range';
+  const layerId = spriteSheet && scopeMode === 'shot' && targetLayerId ? targetLayerId : undefined;
   const shotId = shot?.id;
-  const genesis = useMemo(() => genesisExportSummary(project, png && shotId ? new Set([shotId]) : undefined, {
-    imagesOnly: png || gif, layerId, range: ranged && png ? { startMs, endMs } : undefined, fps,
-  }), [project, shotId, png, gif, layerId, ranged, startMs, endMs, fps]);
+  const scope = useMemo<ExportScope>(() => scopeMode === 'shot' && shotId
+    ? { kind: 'shot', shotId }
+    : scopeMode === 'range' ? { kind: 'range', startMs, endMs } : { kind: 'project' }, [endMs, scopeMode, shotId, startMs]);
+  const resolved = useMemo(() => {
+    try { return resolveExportScope(project, scope); }
+    catch { return null; }
+  }, [project, scope]);
+  const previewClip = useMemo(() => scope.kind === 'range' && resolved
+    ? { startMs: resolved.startMs, endMs: resolved.endMs } : undefined, [resolved, scope.kind]);
+  const alpha = spriteSheet || ((png || gif) && preferences.transparent);
+  const scopeKey = JSON.stringify([preferences.format, scope, layerId, project.updatedAt]);
+  const shotIds = useMemo(() => new Set(resolved?.shots.map(shot => shot.id) ?? []), [resolved]);
+  const genesis = useMemo(() => genesisExportSummary(project, shotIds, {
+    imagesOnly: png || gif || !output.audio, layerId, fps: output.fps,
+  }), [gif, layerId, output.audio, output.fps, png, project, shotIds]);
   useEffect(() => {
     if (typeof window.pandaStage?.assets?.genesisHealth !== 'function') return;
     const snapshot = editorProjectStore.getSnapshot();
@@ -67,7 +96,7 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, initial, p
 
     setChecking(true);
     const timer = window.setTimeout(() => {
-      const media = genesisExportMedia(project, png && shotId ? new Set([shotId]) : undefined, layerId, png || gif);
+      const media = genesisExportMedia(project, shotIds, layerId, png || gif || !output.audio);
       void inspectGenesisFiles(snapshot, instance, media.map(entry => entry.asset.id)).then(({ ready }) => {
         if (!current) return;
         setHealth({ key: scopeKey, project, missing: media.filter(entry => !ready.has(entry.asset.id))
@@ -79,22 +108,7 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, initial, p
       });
     }, 250);
     return () => { current = false; window.clearTimeout(timer); };
-  }, [gif, layerId, png, project, scopeKey, shotId]);
-  async function checkMedia() {
-    const snapshot = editorProjectStore.getSnapshot();
-    const instance = editorProjectStore.getProjectInstanceId();
-    if (!snapshot || snapshot.project !== project || instance === null) return;
-    setChecking(true);
-    try {
-      const media = genesisExportMedia(project, shotIds, layerId, png || gif);
-      const { ready } = await inspectGenesisFiles(snapshot, instance, media.map(entry => entry.asset.id));
-      setHealth({ key: scopeKey, project, missing: media.filter(entry => !ready.has(entry.asset.id))
-        .map(entry => `${entry.asset.name}（${entry.optionalExpression ? '可用替代显示' : '正式导出会继续检查'}）`) });
-      setError('');
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : '无法检查导出素材。');
-    } finally { setChecking(false); }
-  }
+  }, [gif, layerId, output.audio, png, project, scopeKey, shotIds]);
   const remainder = [
     ...(genesis.visual + genesis.roles ? [`${genesis.visual + genesis.roles} 个占位将按当前外观输出`] : []),
     ...(genesis.faces ? [`${genesis.faces} 组内置表情／口型按当前外观输出`] : []),
@@ -111,36 +125,30 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, initial, p
 
   function begin(): void {
     try {
-      if (!png) { onExport(preferences); return; }
-      if (!shot) throw new Error('请选择一个可导出的镜头。');
-      const selectedLayer = spriteSheet && targetLayerId
-        ? exportableLayers.find((layer) => layer.id === targetLayerId)
-        : undefined;
-      const output: PngSequenceOptions = {
-        shotId: shot.id,
-        ...(selectedLayer ? { layerId: selectedLayer.id } : {}),
-        transparent: spriteSheet || preferences.transparent,
-        ...(spriteSheet
-          ? {
-              spriteSheet: true,
-              spriteSheetOptions: {
-                trim: trimAlpha,
-                scale: outputScale,
-                padding: 2,
-                extrusion: 1,
-                format: atlasFormat,
-                ...(selectedLayer ? { animationName: selectedLayer.name } : {}),
-              },
-            }
-          : {}),
-        ...(ranged ? { range: { startMs, endMs } } : {}),
-      };
-      const { totalFrames } = planPngSequenceFrames(project, output);
-      if (spriteSheet) {
-        const { width, height } = EXPORT_PREPARATION_RENDER_SETTINGS;
-        planSpriteSheetPages(totalFrames, width, height);
+      const config = { ...output, transparent: alpha, audio: output.audio && !png && !gif };
+      configureFormalOutput(config, png ? 'images' : preferences.format as 'mp4' | 'webm' | 'gif', preferences.gifLoop);
+      if (!resolved) throw new Error('请选择有效的导出范围。');
+      const totalFrames = formalFrameCount(resolved.durationMs, config.fps);
+      let sequence: PngSequenceOptions | undefined;
+      if (png) {
+        const selectedLayer = layerId ? exportableLayers.find(layer => layer.id === layerId) : undefined;
+        sequence = {
+          shotId: (selectedLayer ? shot : resolved.shots[0])!.id,
+          ...(selectedLayer ? { layerId: selectedLayer.id } : {}),
+          transparent: alpha,
+          ...(spriteSheet ? { spriteSheet: true, spriteSheetOptions: {
+              trim: trimAlpha, scale: outputScale, padding: 2, extrusion: 1, format: atlasFormat,
+              ...(columns === undefined ? {} : { columns }),
+              ...(selectedLayer ? { animationName: selectedLayer.name } : {}),
+            } } : { filePrefix }),
+        };
+        planPngSequenceFrames(project, sequence, scope, config.fps);
+        if (spriteSheet && columns !== undefined) planSpriteSheetPages(totalFrames, config.width, config.height, { columns });
+        if (!spriteSheet && !/^[a-zA-Z0-9_-]{1,60}$/u.test(filePrefix)) throw new Error('文件名前缀只接受英文字母、数字、下划线和短横线。');
       }
-      onExport(preferences, output);
+      try { localStorage.setItem('panda-stage:output-configuration', JSON.stringify(output)); }
+      catch { /* A storage error must not prevent exporting. */ }
+      onExport(preferences, sequence, scope, config);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : '无法开始导出。');
     }
@@ -153,9 +161,12 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, initial, p
       <div className="export-options-workbench">
       <div className="export-options-preview">
         <ProductPreviewOverlay
-          key={png ? `shot:${shotId}` : initialPreviewRange}
+          key={scope.kind === 'shot' ? `shot:${shotId}` : 'project'}
           project={project} projectRoot={projectRoot} shotId={shotId ?? null}
-          embedded surfaceActive initialRange={png ? 'shot' : initialPreviewRange}
+          embedded surfaceActive initialRange={scope.kind === 'shot' ? 'shot' : 'project'}
+          initialTimeMs={previewClip?.startMs ?? 0} previewClip={previewClip}
+          previewGeometry={{ ...output, transparent: alpha }}
+          onPosition={setPositionMs}
           autoCameraEnabled={autoCameraEnabled}
           dialogueSilence={dialogueSilence}
           onAutoCameraChange={() => {}} onClose={onCancel} onHandoffReady={() => {}}
@@ -163,7 +174,10 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, initial, p
       </div>
       <div className="export-options-fields">
       <label>格式<select value={preferences.format} onChange={event => {
-        setPreferences(value => ({ ...value, format: event.target.value as ExportPreferences['format'] })); setError('');
+        const format = event.target.value as ExportPreferences['format'];
+        setPreferences(value => ({ ...value, format }));
+        // Keep an incompatible choice visible until the user picks a supported value.
+        setError(format === 'gif' && output.fps > 30 ? '请选择 30 fps 或更低的 GIF 帧率。' : '');
       }}>
         <option value="mp4">MP4 视频</option>
         <option value="webm">WebM 视频</option>
@@ -171,21 +185,36 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, initial, p
         <option value="png-sequence">PNG 序列</option>
         <option value="sprite-sheet">精灵图（PNG + JSON）</option>
       </select></label>
-      {png ? <>
-        <label>范围<select value={preferences.rangeMode} onChange={event => {
-          setPreferences(value => ({ ...value, rangeMode: event.target.value as ExportPreferences['rangeMode'] })); setError('');
-        }}>
-          <option value="shot">当前镜头</option>
-          <option value="range">当前镜头时间段</option>
+      <label>范围<select value={scopeMode} onChange={event => { setScopeMode(event.target.value as ExportScope['kind']); setError(''); }}>
+        <option value="project">整个项目</option>
+        <option value="shot" disabled={!shot}>当前镜头</option>
+        <option value="range">自定义区间</option>
+      </select></label>
+      {ranged && <div className="export-options-range">
+        <label>入点（毫秒）<input type="number" min={0} max={projectDuration} value={startMs}
+          onChange={event => { setStartMs(Number(event.target.value)); setError(''); }} /></label>
+        <button type="button" onClick={() => setStartMs(positionMs)}>设入点</button>
+        <label>出点（毫秒）<input type="number" min={1} max={projectDuration} value={endMs}
+          onChange={event => { setEndMs(Number(event.target.value)); setError(''); }} /></label>
+        <button type="button" onClick={() => setEndMs(positionMs)}>设出点</button>
+      </div>}
+      <div className="export-options-range">
+        <label>宽度<input type="number" min={2} max={8192} value={output.width}
+          onChange={event => setOutput(value => ({ ...value, width: Number(event.target.value) }))} /></label>
+        <label>高度<input type="number" min={2} max={8192} value={output.height}
+          onChange={event => setOutput(value => ({ ...value, height: Number(event.target.value) }))} /></label>
+        <label>帧率<select value={output.fps} onChange={event =>
+          setOutput(value => ({ ...value, fps: Number(event.target.value) as ExportOutputConfiguration['fps'] }))}>
+          {gif && output.fps > 30 && <option value={output.fps} disabled>{output.fps} fps（GIF 不支持）</option>}
+          {(gif ? [8, 12, 15, 24, 25, 30] : [8, 12, 15, 24, 25, 30, 48, 50, 60]).map(fps => <option key={fps} value={fps}>{fps} fps</option>)}
         </select></label>
-        {ranged ? <div className="export-options-range">
-          <label>起点（毫秒）<input type="number" min={0} max={shot?.durationMs} value={startMs}
-            onChange={event => { setStartMs(Number(event.target.value)); setError(''); }} /></label>
-          <label>终点（毫秒）<input type="number" min={1} max={shot?.durationMs} value={endMs}
-            onChange={event => { setEndMs(Number(event.target.value)); setError(''); }} /></label>
-        </div> : null}
+      </div>
+      <label>画面适配<select value={output.fit} onChange={event => setOutput(value => ({ ...value, fit: event.target.value === 'crop' ? 'crop' : 'fit' }))}>
+        <option value="fit">完整适配</option><option value="crop">填充裁切</option>
+      </select></label>
+      {png ? <>
         {spriteSheet ? <>
-          {exportableLayers.length > 0 ? <label>导出对象<select value={targetLayerId} onChange={event => {
+          {scopeMode === 'shot' && exportableLayers.length > 0 ? <label>导出对象<select value={targetLayerId} onChange={event => {
             setTargetLayerId(event.target.value); setError('');
           }}>
             <option value="">当前镜头全部内容</option>
@@ -196,8 +225,13 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, initial, p
               .filter((layer) => layer.id !== defaultLayerId)
               .map((layer) => <option key={layer.id} value={layer.id}>仅对象：{layer.name}</option>)}
           </select></label> : null}
-          {targetLayerId ? <p>仅导出选中对象的透明帧，不含背景及其他图层。</p> : null}
-          <label>图集格式<select value={atlasFormat} onChange={event => {
+          {layerId ? <p>仅导出选中对象的透明帧，不含背景及其他图层。</p> : null}
+          <label>排布<select value={columns === undefined ? 'auto' : 'grid'} onChange={event => setColumns(event.target.value === 'grid' ? 2 : undefined)}>
+            <option value="auto">自动紧凑</option><option value="grid">固定列数</option>
+          </select></label>
+          {columns !== undefined && <label>列数<input type="number" min={1} max={8192} value={columns}
+            onChange={event => setColumns(Number(event.target.value))} /></label>}
+          {columns === undefined && <><label>图集格式<select value={atlasFormat} onChange={event => {
             setAtlasFormat(event.target.value as 'pixi' | 'panda'); setError('');
           }}>
             <option value="pixi">PixiJS 多页图集（PNG + JSON）</option>
@@ -212,31 +246,28 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, initial, p
             <option value="0.25">25%</option>
           </select></label>
           <label className="export-options-alpha"><input type="checkbox" checked={trimAlpha}
-            onChange={event => setTrimAlpha(event.target.checked)} />透明裁边（2px 留白 / 1px 边缘扩展）</label>
-        </> : <label className="export-options-alpha"><input type="checkbox" checked={preferences.transparent}
-          onChange={event => setPreferences(value => ({ ...value, transparent: event.target.checked }))} />透明底</label>}
+            onChange={event => setTrimAlpha(event.target.checked)} />透明裁边（2px 留白 / 1px 边缘扩展）</label></>}
+        </> : <>
+          <label>文件名前缀<input value={filePrefix} maxLength={60} onChange={event => setFilePrefix(event.target.value)} /></label>
+          <label className="export-options-alpha"><input type="checkbox" checked={preferences.transparent}
+            onChange={event => setPreferences(value => ({ ...value, transparent: event.target.checked }))} />透明底</label>
+        </>}
       </> : <>
-        <label>分辨率<select value={videoOutput.width} onChange={event => {
-          const next = ExportVideoOptionsSchema.parse({ ...videoOutput, width: Number(event.target.value) });
-          setPreferences(value => ({ ...value, videoOutput: next })); setError('');
-        }}>
-          <option value="1920">1920 × 1080</option>
-          <option value="1280">1280 × 720</option>
+        <label>画质<select value={output.quality} onChange={event => setOutput(value => ({ ...value, quality: event.target.value as ExportOutputConfiguration['quality'] }))}>
+          <option value="standard">标准</option><option value="high">高质量</option><option value="compact">较小体积</option>
         </select></label>
-        <label>帧率<select value={fps} onChange={event => {
-          const fps = ExportOutputFpsSchema.parse(Number(event.target.value));
-          setPreferences(value => ({ ...value, videoOutput: { ...videoOutput, fps } })); setError('');
-        }}>
-          <option value="24">24 fps</option>
-          <option value="30">30 fps</option>
-          {gif ? null : <option value="60">60 fps</option>}
-        </select></label>
-        {gif ? <label className="export-options-alpha"><input type="checkbox" checked={preferences.gifLoop ?? true}
-          onChange={event => setPreferences(value => ({ ...value, gifLoop: event.target.checked }))} />循环播放</label> : null}
+        {gif ? <>
+          <label className="export-options-alpha"><input type="checkbox" checked={preferences.gifLoop ?? true}
+            onChange={event => setPreferences(value => ({ ...value, gifLoop: event.target.checked }))} />循环播放</label>
+          <label className="export-options-alpha"><input type="checkbox" checked={preferences.transparent}
+            onChange={event => setPreferences(value => ({ ...value, transparent: event.target.checked }))} />透明底（二值透明）</label>
+        </> : <label className="export-options-alpha"><input type="checkbox" checked={output.audio}
+            onChange={event => setOutput(value => ({ ...value, audio: event.target.checked }))} />输出声音</label>}
+        {preferences.format === 'webm' && <small>透明 WebM 尚未验证；需要透明输出时可使用 PNG 序列。</small>}
       </>}
       {remainder.length > 0 && <p>本次输出的处理方式：{remainder.join('；')}。可在素材库「完善素材」中检查。</p>}
       {onOpenCompletion && <div>
-        <Button type="button" variant="secondary" disabled={checking} onClick={() => void checkMedia()}>{checking ? '检查中…' : '检查本次输出的素材'}</Button>
+        {checking && <small role="status">正在检查本次素材…</small>}
         {health?.key === scopeKey && health.project === project && <p role="status">{health.missing.length ? '文件不可用：' + health.missing.join('、') : '本次使用的文件均可读取。'}</p>}
         {(remainder.length > 0 || (health?.key === scopeKey && health.project === project && health.missing.length > 0)) &&
           <Button type="button" variant="secondary" onClick={onOpenCompletion}>前往素材库</Button>}

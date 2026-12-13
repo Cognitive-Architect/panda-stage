@@ -26,6 +26,8 @@ import {
   iterateFormalProjectFrameSchedule,
   iterateFormalFrameSchedule,
   planPngSequenceFrames,
+  iterateScopedExportFrames,
+  resolveExportScope,
   planSpriteSheetPages,
   type ExportFrameReady,
   type ExportJobPhase,
@@ -78,6 +80,7 @@ export interface FullProbeMediaAdapter {
       framesDirectory: string;
       outputPath: string;
       fps: ExportOutputFps;
+      quality?: 'standard' | 'high' | 'compact';
       overwrite: boolean;
     },
     signal?: AbortSignal,
@@ -357,10 +360,11 @@ export class ExportService {
     if (project.shots.length === 0) {
       throw new Error('Formal export candidate has no Shot.');
     }
-    const durationMs = projectDurationMs(project);
+    const durationMs = input.candidate.scope ? resolveExportScope(project, input.candidate.scope).durationMs : projectDurationMs(project);
     const settings = input.candidate.renderSettings;
     if (
       (!('format' in settings) || settings.format !== 'gif') &&
+      (!('audio' in settings) || settings.audio) &&
       project.shots.some((shot) => shot.audioClips.length > 0) &&
       (!this.mediaAdapter.probeAudioFile || !this.mediaAdapter.muxAudioMix)
     ) {
@@ -391,17 +395,17 @@ export class ExportService {
   } {
     const settings = input.candidate.pngSequence;
     if (!settings || !this.renderer.loadFormal) throw new Error('PNG export requires a frozen Shot and the formal renderer.');
-    const schedule = planPngSequenceFrames(input.candidate.project, settings);
+    const schedule = planPngSequenceFrames(input.candidate.project, settings, input.candidate.scope, input.candidate.renderSettings.fps);
     const { width, height } = input.candidate.renderSettings;
     const atlasOptions = settings.spriteSheet && settings.spriteSheetOptions
       ? SpriteSheetAtlasOptionsSchema.parse(settings.spriteSheetOptions)
       : undefined;
-    const spriteSheetPlan = settings.spriteSheet && !atlasOptions
-      ? planSpriteSheetPages(schedule.totalFrames, width, height)
+    const spriteSheetPlan = settings.spriteSheet && (!atlasOptions || atlasOptions.columns)
+      ? planSpriteSheetPages(schedule.totalFrames, width, height, { columns: atlasOptions?.columns })
       : undefined;
-    const active = this.createJob({ durationMs: schedule.shot.durationMs, fps: input.candidate.renderSettings.fps,
+    const active = this.createJob({ durationMs: schedule.durationMs, fps: input.candidate.renderSettings.fps,
       totalFrames: schedule.totalFrames, attemptId: input.candidate.attemptId, snapshotId: input.candidate.snapshotId });
-    const completion = atlasOptions
+    const completion = atlasOptions && !spriteSheetPlan
       ? this.executePackedSpriteSheet(active, input, schedule, atlasOptions, assertOutputTargetUnchanged)
       : spriteSheetPlan
         ? this.executeSpriteSheet(active, input, schedule, spriteSheetPlan, assertOutputTargetUnchanged)
@@ -512,7 +516,7 @@ export class ExportService {
     directory: string,
     write: (fileName: string, bytes: Uint8Array) => Promise<void>,
   ): Promise<void> {
-    const project = { ...input.candidate.project, shots: [schedule.shot] };
+    const project = { ...input.candidate.project, shots: schedule.shots };
     const videoSupply = await this.prepareVideoFrameSupply(
       project,
       input.media,
@@ -521,9 +525,10 @@ export class ExportService {
       active.controller.signal,
       record,
     );
-    await this.renderFrames(active, record, { durationMs: schedule.shot.durationMs, fps: input.candidate.renderSettings.fps },
+    await this.renderFrames(active, record, { durationMs: schedule.durationMs, ...input.candidate.renderSettings },
       directory, () => this.renderer.loadFormal!({
         jobId: active.jobId, project, cameraMode: schedule.selectedLayer ? 'static' : input.candidate.cameraMode,
+        renderSettings: input.candidate.renderSettings,
         ...(schedule.selectedLayer ? { outputLayerId: schedule.selectedLayer.id } : {}),
         ...(input.candidate.pngSequence?.transparent ? {} : { solidClear: true }),
         ...(input.candidate.dialogueSilence ? { dialogueSilence: input.candidate.dialogueSilence } : {}),
@@ -556,7 +561,7 @@ export class ExportService {
       await this.renderer.prepareJob?.('formal');
       rendererPrepared = true;
       const directory = jobDirectory;
-      const singleShotProject = { ...input.candidate.project, shots: [schedule.shot] };
+      const singleShotProject = { ...input.candidate.project, shots: schedule.shots };
       record.phase = 'preparing';
       this.emit(record);
       const videoSupply = await this.prepareVideoFrameSupply(
@@ -571,6 +576,7 @@ export class ExportService {
         jobId: active.jobId,
         project: singleShotProject,
         cameraMode: schedule.selectedLayer ? 'static' : input.candidate.cameraMode,
+        renderSettings: input.candidate.renderSettings,
         ...(schedule.selectedLayer ? { outputLayerId: schedule.selectedLayer.id } : {}),
         ...(input.candidate.pngSequence?.transparent ? {} : { solidClear: true }),
         ...(input.candidate.dialogueSilence ? { dialogueSilence: input.candidate.dialogueSilence } : {}),
@@ -603,7 +609,7 @@ export class ExportService {
         await this.renderFrames(
           active,
           record,
-          { durationMs: schedule.shot.durationMs, fps },
+          { durationMs: schedule.durationMs, fps, width, height },
           directory,
           async () => undefined,
           singleShotProject,
@@ -746,11 +752,11 @@ export class ExportService {
       await this.renderer.prepareJob?.('formal');
       rendererPrepared = true;
       const directory = jobDirectory;
-      const singleShotProject = { ...input.candidate.project, shots: [schedule.shot] };
+      const singleShotProject = { ...input.candidate.project, shots: schedule.shots };
       const anchor =
         atlasOptions.anchor ??
         (schedule.selectedLayer
-          ? computeLayerExportAnchor(schedule.selectedLayer, width, height)
+          ? computeLayerExportAnchor(schedule.selectedLayer, input.candidate.project.width, input.candidate.project.height)
           : { x: 0.5, y: 0.5 });
       const packer = new StreamingSpriteSheetPacker({
         trim: atlasOptions.trim,
@@ -795,13 +801,14 @@ export class ExportService {
       await this.renderFrames(
         active,
         record,
-        { durationMs: schedule.shot.durationMs, fps },
+        { durationMs: schedule.durationMs, fps, width, height },
         directory,
         () =>
           this.renderer.loadFormal!({
             jobId: active.jobId,
             project: singleShotProject,
             cameraMode: schedule.selectedLayer ? 'static' : input.candidate.cameraMode,
+        renderSettings: input.candidate.renderSettings,
             ...(schedule.selectedLayer ? { outputLayerId: schedule.selectedLayer.id } : {}),
             ...(input.candidate.dialogueSilence ? { dialogueSilence: input.candidate.dialogueSilence } : {}),
             media: ExportService.formalImageMedia(input.media),
@@ -1145,7 +1152,9 @@ export class ExportService {
     const project = input.candidate.project;
     const settings = input.candidate.renderSettings;
     const gif = 'format' in settings && settings.format === 'gif' ? settings : null;
-    const durationMs = projectDurationMs(project);
+    const exportScope = input.candidate.scope;
+    const range = exportScope ? resolveExportScope(project, exportScope) : null;
+    const durationMs = range?.durationMs ?? projectDurationMs(project);
     const outputPath = input.candidate.outputIntent.targetPath;
     let jobDirectory: string | null = null;
     let finalOutputStagingPath: string | null = null;
@@ -1166,7 +1175,7 @@ export class ExportService {
       this.throwIfCancelled(active);
       jobDirectory = await this.fileSystem.createJobDirectory(active.jobId);
       record.outputDirectory = jobDirectory;
-      const audioMixPlan = gif ? null : await this.prepareFormalAudioMixPlan(
+      const audioMixPlan = gif || ('audio' in settings && !settings.audio) ? null : await this.prepareFormalAudioMixPlan(
         input,
         jobDirectory,
         adapter,
@@ -1174,7 +1183,7 @@ export class ExportService {
       );
       this.throwIfCancelled(active);
       const videoSupply = await this.prepareVideoFrameSupply(
-        project,
+        range ? { ...project, shots: range.shots } : project,
         input.media,
         jobDirectory,
         adapter,
@@ -1197,11 +1206,17 @@ export class ExportService {
             project: input.candidate.project,
             cameraMode: input.candidate.cameraMode,
             renderSettings: input.candidate.renderSettings,
+            ...('transparent' in settings && !settings.transparent ? { solidClear: true } : {}),
             ...(input.candidate.dialogueSilence ? { dialogueSilence: input.candidate.dialogueSilence } : {}),
             media: ExportService.formalImageMedia(input.media),
           }),
         project,
-        undefined,
+        exportScope ? {
+          frames: iterateScopedExportFrames(project, exportScope, settings.fps),
+          totalFrames: record.totalFrames,
+          maxPendingWrites: MAX_PENDING_FRAMES,
+          write: (fileName, bytes) => this.fileSystem.writeFrame(jobDirectory!, fileName, bytes),
+        } : undefined,
         videoSupply,
       );
       this.throwIfCancelled(active);
@@ -1218,6 +1233,7 @@ export class ExportService {
           outputPath: silentVideoPath,
           fps: input.candidate.renderSettings.fps,
           ...(gif ? { gifLoop: gif.loop } : {}),
+          ...('quality' in settings ? { quality: settings.quality } : {}),
           overwrite: false,
         },
         active.controller.signal,
@@ -1378,7 +1394,10 @@ export class ExportService {
     active: ActiveJob,
   ): Promise<ExportAudioMixPlan | null> {
     const project = input.candidate.project;
-    const durationMs = projectDurationMs(project);
+    const range = input.candidate.scope ? resolveExportScope(project, input.candidate.scope) : null;
+    const durationMs = range?.durationMs ?? projectDurationMs(project);
+    const selectionStart = range?.startMs ?? 0;
+    const selectionEnd = range?.endMs ?? durationMs;
     if (!project.shots.some((shot) => shot.audioClips.length > 0)) return null;
     if (!adapter.probeAudioFile || !adapter.muxAudioMix) {
       throw new Error('Formal export requires audio preflight and mixing.');
@@ -1400,7 +1419,11 @@ export class ExportService {
       if (!Number.isSafeInteger(shotStartMs + shot.durationMs)) {
         throw new Error('Formal export Project duration exceeds the safe range.');
       }
-      for (const clip of shot.audioClips) {
+      for (const inputClip of shot.audioClips) {
+        const startMs = Math.max(inputClip.startMs, selectionStart - shotStartMs);
+        const endMs = Math.min(inputClip.endMs, selectionEnd - shotStartMs);
+        if (endMs <= startMs) continue;
+        const clip = { ...inputClip, startMs, endMs, offsetMs: inputClip.offsetMs + (startMs - inputClip.startMs) };
         if (
           !Number.isSafeInteger(clip.startMs) ||
           !Number.isSafeInteger(clip.endMs) ||
@@ -1466,12 +1489,13 @@ export class ExportService {
       shotStartMs += shot.durationMs;
     }
 
+    if (mappedClips.length === 0) return null;
     return buildFormalExportAudioMixPlan(
       durationMs,
       mappedClips.map(({ shotStartMs: prefixMs, clip }) => {
         const sourcePath = sourcePaths.get(clip.assetId);
-        const startMs = prefixMs + clip.startMs;
-        const endMs = prefixMs + clip.endMs;
+        const startMs = prefixMs + clip.startMs - selectionStart;
+        const endMs = prefixMs + clip.endMs - selectionStart;
         if (!sourcePath || !Number.isSafeInteger(startMs) || !Number.isSafeInteger(endMs)) {
           throw new Error(`Audio clip ${clip.id} has no safe Project time mapping.`);
         }
