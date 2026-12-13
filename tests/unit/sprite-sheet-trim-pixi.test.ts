@@ -35,14 +35,20 @@ import type {
 } from '../../src/shared/export-types';
 import { buildProject } from './domain/testProject';
 
-const jsonFault = vi.hoisted(() => ({ failPath: null as string | null }));
+const jsonFault = vi.hoisted(() => ({ failPath: null as string | null, hits: 0 }));
 
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs/promises')>();
   return {
     ...actual,
     open: (...args: Parameters<typeof actual.open>) => {
-      if (jsonFault.failPath !== null && args[0] === jsonFault.failPath) {
+      const target = jsonFault.failPath;
+      const requested = args[0];
+      if (target && typeof requested === 'string' &&
+          path.dirname(path.dirname(requested)) === path.dirname(path.dirname(target)) &&
+          path.basename(path.dirname(requested)).startsWith('.panda-atlas-') &&
+          path.basename(requested) === path.basename(target)) {
+        jsonFault.hits += 1;
         return Promise.reject(new Error('simulated pixi json write failure'));
       }
       return actual.open(...args);
@@ -402,6 +408,7 @@ describe('S03-B transparent trim, output scale, padding/extrusion, and PixiJS mu
       jsonFault.failPath = path.join(failedOutput, 'sprite-sheet-001.json');
       const failedJob = service.startPngSequenceExport(makeFrozen(failedOutput), async () => {});
       await expect(failedJob.completion).rejects.toThrow('simulated pixi json write failure');
+      expect(jsonFault.hits).toBe(1);
       jsonFault.failPath = null;
       expect(await readdir(parent)).toEqual(['pixi-48']);
 

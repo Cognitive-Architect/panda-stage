@@ -1,3 +1,4 @@
+import { exportOutputPreference } from './exportWorkbenchPreferences';
 import { inspectGenesisFiles } from '../features/assets/inspectGenesisFiles';
 import { editorProjectStore } from '../stores/EditorProjectStore';
 import { genesisExportMedia, genesisExportSummary } from '../../domain/services/GenesisCompletionService';
@@ -6,7 +7,7 @@ import { projectDurationMs, type Project, type Shot } from '../../domain';
 import type { ExportPreferences } from '../../domain/models/exportPreferences';
 import { type ExportScope, type PngSequenceOptions } from '../../shared/export-preparation-types';
 import { formalFrameCount, planPngSequenceFrames, planSpriteSheetPages, resolveExportScope } from '../../shared/export-types';
-import { configureFormalOutput, DEFAULT_EXPORT_OUTPUT_CONFIGURATION, ExportOutputConfigurationSchema, type ExportOutputConfiguration } from '../../shared/export-output-profile';
+import { configureFormalOutput, DEFAULT_EXPORT_OUTPUT_CONFIGURATION, type ExportOutputConfiguration } from '../../shared/export-output-profile';
 import type { DialogueSilence } from '../../shared/dialogue-silence';
 import { ProductPreviewOverlay } from './ProductPreviewOverlay';
 import { Button } from '../ui/Button';
@@ -45,10 +46,7 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, initial, p
   const [output, setOutput] = useState<ExportOutputConfiguration>(() => {
     const defaults = { ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width: project.width, height: project.height,
       fps: initial.videoOutput?.fps ?? DEFAULT_EXPORT_OUTPUT_CONFIGURATION.fps };
-    try {
-      const stored = ExportOutputConfigurationSchema.safeParse(JSON.parse(localStorage.getItem('panda-stage:output-configuration') ?? 'null'));
-      return stored.success ? stored.data : defaults;
-    } catch { return defaults; }
+    return exportOutputPreference.read() ?? defaults;
   });
   const [webmAlpha, setWebmAlpha] = useState(output.transparent);
   const [filePrefix, setFilePrefix] = useState('frame');
@@ -152,8 +150,7 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, initial, p
         if (spriteSheet && columns !== undefined) planSpriteSheetPages(totalFrames, config.width, config.height, { columns });
         if (!spriteSheet && !/^[a-zA-Z0-9_-]{1,60}$/u.test(filePrefix)) throw new Error('文件名前缀只接受英文字母、数字、下划线和短横线。');
       }
-      try { localStorage.setItem('panda-stage:output-configuration', JSON.stringify({ ...output, transparent: webmAlpha })); }
-      catch { /* A storage error must not prevent exporting. */ }
+      exportOutputPreference.write({ ...output, transparent: webmAlpha });
       onExport(preferences, sequence, scope, config);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : '无法开始导出。');

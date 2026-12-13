@@ -1945,7 +1945,7 @@ async function publishPreparedPngDirectory(staging: string, output: string): Pro
       } catch (failure) { failures.push(failure); }
     }
     await rmdir(output).catch(failure => failures.push(failure));
-    if (failures.length > 0) throw new AggregateError([error, ...failures], `无法完整发布或清理 PNG 输出目录：${output}`, { cause: error });
+    if (failures.length > 0) throw new AggregateError([error, ...failures], `无法完整发布或清理输出目录：${output}`, { cause: error });
     throw error;
   }
 }
@@ -1955,43 +1955,20 @@ async function publishSpriteSheetArtifacts(
   stagedPages: ReadonlyArray<{ stagedPng: string; imageName: string }>,
   jsonFiles: ReadonlyArray<{ fileName: string; content: string }>,
 ): Promise<void> {
-  if (process.platform === 'win32') {
-    const staging = await mkdtemp(path.join(path.dirname(outputPath), '.panda-atlas-'));
-    try {
-      for (const artifact of stagedPages) await copyFile(artifact.stagedPng, path.join(staging, artifact.imageName), constants.COPYFILE_EXCL);
-      for (const { fileName, content } of jsonFiles) await writeNewPngFrame(path.join(staging, fileName), Buffer.from(content));
-      await publishPreparedPngDirectory(staging, outputPath);
-    } catch (error) {
-      try { await rm(staging, { recursive: true, force: true }); }
-      catch (cleanupError) { throw new AggregateError([error, cleanupError], `无法清理精灵图暂存目录：${staging}。`, { cause: cleanupError }); }
-      throw error;
-    }
-    return;
-  }
-  await mkdir(outputPath);
-  const publishedFiles: string[] = [];
+  const staging = await mkdtemp(path.join(path.dirname(outputPath), '.panda-atlas-'));
   try {
-    for (const { stagedPng, imageName } of stagedPages) {
-      const pngPath = path.join(outputPath, imageName);
-      await copyFile(stagedPng, pngPath, constants.COPYFILE_EXCL);
-      publishedFiles.push(pngPath);
-    }
-    for (const { fileName, content } of jsonFiles) {
-      const jsonPath = path.join(outputPath, fileName);
-      await writeNewPngFrame(jsonPath, Buffer.from(content));
-      publishedFiles.push(jsonPath);
-    }
+    for (const artifact of stagedPages) await copyFile(artifact.stagedPng, path.join(staging, artifact.imageName), constants.COPYFILE_EXCL);
+    for (const { fileName, content } of jsonFiles) await writeNewPngFrame(path.join(staging, fileName), Buffer.from(content));
+    await publishPreparedPngDirectory(staging, outputPath);
   } catch (error) {
-    const rollbackFailures: unknown[] = [];
-    for (let index = publishedFiles.length - 1; index >= 0; index -= 1) {
-      await unlink(publishedFiles[index]!).catch((failure: unknown) => rollbackFailures.push(failure));
-    }
-    await rmdir(outputPath).catch((failure: unknown) => rollbackFailures.push(failure));
-    if (rollbackFailures.length > 0) {
-      throw new AggregateError([error, ...rollbackFailures], '精灵图未完整写入，且无法清理输出目录。', { cause: error });
-    }
+    try { await rm(staging, { recursive: true, force: true }); }
+    catch (cleanupError) { throw new AggregateError([error, cleanupError], `无法清理精灵图暂存目录：${staging}。`, { cause: cleanupError }); }
     throw error;
   }
+  // Once all artifacts are published, failure to clean temporary links cannot
+  // invalidate the delivered directory or invite a retry over a valid output.
+  if (process.platform !== 'win32') await rm(staging, { recursive: true, force: true }).catch(() => {});
+
 }
 
 async function writeNewPngFrame(filePath: string, bytes: Uint8Array): Promise<void> {

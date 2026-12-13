@@ -1,3 +1,4 @@
+import { exportFormatPreference } from './exportWorkbenchPreferences';
 import type { DynamicToolGuide } from '../features/canvas/DynamicToolStageGuide';
 import { CreativeToolsWorkspace, type CreativeToolSession } from '../features/tools/CreativeToolsWorkspace';
 import type { CreativeToolId } from '../features/tools/creativeToolCatalog';
@@ -30,7 +31,7 @@ import type { DialogueSilence } from '../../shared/dialogue-silence';
 import type { ExportPreparationResponse, PngSequenceOptions } from '../../shared/export-preparation-types';
 import type { ExportScope } from '../../shared/export-preparation-types';
 import type { ExportOutputConfiguration } from '../../shared/export-output-profile';
-import { DEFAULT_EXPORT_PREFERENCES, ExportPreferencesSchema, type ExportPreferences } from '../../domain/models/exportPreferences';
+import { DEFAULT_EXPORT_PREFERENCES, type ExportPreferences } from '../../domain/models/exportPreferences';
 import type { ExportJobUpdate } from '../../shared/export-types';
 import {
   FlaPartPreviewResponseSchema,
@@ -1095,12 +1096,7 @@ export function EditorShell(): React.JSX.Element {
   const [exportSurfaceOpen, setExportSurfaceOpen] = useState(false);
   const [exportOptionsOpen, setExportOptionsOpen] = useState(false);
   const [exportFromPreview, setExportFromPreview] = useState<'project' | 'shot'>('project');
-  const [recentExportPreferences, setRecentExportPreferences] = useState<ExportPreferences | undefined>(() => {
-    try {
-      const value = ExportPreferencesSchema.safeParse(JSON.parse(localStorage.getItem('panda-stage:export-preferences') ?? 'null'));
-      return value.success ? value.data : undefined;
-    } catch { return undefined; }
-  });
+  const [recentExportPreferences, setRecentExportPreferences] = useState(exportFormatPreference.read);
   const exportJobIdRef = useRef<string | null>(null);
   const latestExportUpdatesRef = useRef(new Map<string, ExportJobUpdate>());
   const mountedRef = useRef(true);
@@ -3075,8 +3071,7 @@ export function EditorShell(): React.JSX.Element {
     const snapshot = editorProjectStore.getSnapshot();
     if (!snapshot) return;
     setRecentExportPreferences(preferences);
-    try { localStorage.setItem('panda-stage:export-preferences', JSON.stringify(preferences)); }
-    catch { /* Exports remain available if user preference storage is unavailable. */ }
+    exportFormatPreference.write(preferences);
     setExportOptionsOpen(false);
     void beginFormalExportFlow(pngSequence, preferences, scope, output);
   };
