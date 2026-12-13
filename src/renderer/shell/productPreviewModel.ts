@@ -12,6 +12,7 @@
  * revision, the dirty flag, the selection or the history. They all take the
  * project as a readonly input and return new values.
  */
+import { frameIndexForTimeMs, frameTimeMs } from '../../domain/timeline/frame-grid';
 import type { DialogueSilence } from '../../shared/dialogue-silence';
 import {
   listShotRuntimeImageAssets,
@@ -39,6 +40,7 @@ export interface ProductPreviewTimeStep {
 export interface ProductPreviewClockAnchor {
   startedAtMs: number;
   startTimeMs: number;
+  playbackRate?: number;
 }
 
 /** The two playback ranges owned by one Product Preview surface. */
@@ -630,7 +632,7 @@ export function resolveProductPreviewClockTime(
       : 0;
   const maximum = Math.max(0, Math.round(durationMs));
   const timeMs = clampProductPreviewTime(
-    anchor.startTimeMs + elapsedMs,
+    anchor.startTimeMs + elapsedMs * (anchor.playbackRate ?? 1),
     maximum,
   );
   return { timeMs, ended: timeMs >= maximum };
@@ -693,4 +695,24 @@ export function formatProductPreviewTimecode(timeMs: number): string {
   return `${minutes}:${String(seconds).padStart(2, '0')}.${String(
     hundredths,
   ).padStart(2, '0')}`;
+}
+
+
+/** Step to the next distinct authoring position, even when scrubbed off-grid. */
+export function stepProductPreviewFrame(timeMs: number, durationMs: number, direction: -1 | 1): number {
+  const current = clampProductPreviewTime(timeMs, durationMs);
+  const nearest = frameIndexForTimeMs(current);
+  const frame = frameTimeMs(nearest);
+  const index = direction === 1
+    ? nearest + Number(frame <= current)
+    : nearest - Number(frame >= current);
+  return clampProductPreviewTime(frameTimeMs(index), durationMs);
+}
+
+export function parseProductPreviewTimecode(input: string): number | null {
+  const parts = /^(\d+):([0-5]\d)(?:\.(\d{1,3}))?$/u.exec(input.trim());
+  if (!parts) return null;
+  const result = Number(parts[1]) * 60_000 + Number(parts[2]) * 1_000 +
+    Number((parts[3] ?? '').padEnd(3, '0'));
+  return Number.isSafeInteger(result) ? result : null;
 }

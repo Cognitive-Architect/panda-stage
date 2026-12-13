@@ -88,6 +88,8 @@ export interface ProductPreviewAudioMasterSnapshot {
   sampledAtMs: number;
   playing: boolean;
   clockGeneration: number;
+  playbackRate?: number;
+  volume?: number;
 }
 
 export interface ProductPreviewAudioStartPreparationResult {
@@ -574,13 +576,14 @@ export class ProductPreviewAudioTransport {
           voice.state = 'started';
         }
         const expectedMasterTime = voice.masterAtStart +
-          (clockSample.audioContextTime - voice.startedAt) * 1_000;
+          (clockSample.audioContextTime - voice.startedAt) * 1_000 * (snapshot.playbackRate ?? 1);
         if (Math.abs(expectedMasterTime - position) > PRODUCT_PREVIEW_AUDIO_DRIFT_MS) {
           this.releaseVoice(voice, false);
           this.voices.delete(key);
           voice = undefined;
         }
       }
+      if (voice?.gain) voice.gain.gain.value = audioClipGain(item.selection.clip.volume) * (snapshot.volume ?? 1);
       if (!voice) {
         voice = {
           ...item,
@@ -769,7 +772,8 @@ export class ProductPreviewAudioTransport {
 
       const audioNow = clockSample.audioContextTime ?? context.currentTime;
       const deltaMs = voice.clipStartMasterMs - position;
-      const scheduledAt = audioNow + Math.max(0, deltaMs) / 1_000;
+      const playbackRate = snapshot.playbackRate ?? 1;
+      const scheduledAt = audioNow + Math.max(0, deltaMs) / (1_000 * playbackRate);
       const sourceTimeMs = deltaMs > 0
         ? voice.selection.clip.offsetMs
         : productPreviewSourceTimeMs(shotLocalTime, voice.selection.clip, voice.selection.asset);
@@ -793,7 +797,8 @@ export class ProductPreviewAudioTransport {
       }
       this.removeIdleRecord(record);
       source.buffer = record.buffer;
-      gain.gain.value = audioClipGain(voice.selection.clip.volume);
+      if (playbackRate !== 1) source.playbackRate.value = playbackRate;
+      gain.gain.value = audioClipGain(voice.selection.clip.volume) * (snapshot.volume ?? 1);
       source.connect(gain);
       gain.connect(context.destination);
       voice.startedAt = scheduledAt;

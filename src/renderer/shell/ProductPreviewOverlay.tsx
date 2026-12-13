@@ -16,6 +16,7 @@ import { resolveActiveSubtitleCaptions } from '../../shared/preview/dialogue-sub
  *   - No second project tree and no hidden DOM: the overlay is mounted only
  *     while open and unmounted on close.
  */
+import { Download, Expand, Maximize, Minimize, Pause, Play, Repeat, RotateCcw, SkipBack, SkipForward, Square, StepBack, StepForward, Volume2, VolumeX, X } from 'lucide-react';
 import {
   useCallback,
   useEffect,
@@ -49,6 +50,8 @@ import {
   buildProductPreviewCues,
   clampProductPreviewTime,
   formatProductPreviewTimecode,
+  parseProductPreviewTimecode,
+  stepProductPreviewFrame,
   isProductPreviewMouthFallbackFailure,
   listProductPreviewAssetIds,
   projectProductPreviewDialogue,
@@ -102,6 +105,7 @@ export interface ProductPreviewOverlayProps {
   onHandoffReady(): void;
   /** Closes the overlay and discards all preview-local playback state. */
   onClose(): void;
+  onExport?(range: ProductPreviewRange): void;
 }
 
 type ProductPreviewInitialReadiness = 'preparing' | 'ready' | 'error';
@@ -114,13 +118,14 @@ export function ProductPreviewOverlay({
   layerEffectPreview,
   shotId,
   autoPlay = false,
-  initialRange = 'project',
+  initialRange = 'shot',
   initialTimeMs = 0,
   autoCameraEnabled,
   onAutoCameraChange,
   surfaceActive,
   onHandoffReady,
   onClose,
+  onExport,
 }: ProductPreviewOverlayProps): React.JSX.Element {
   const project = draftProject ?? formalProject;
   const renderStartedAt = previewDiagnosticNow();
@@ -135,6 +140,18 @@ export function ProductPreviewOverlay({
   const [timeMs, setTimeMs] = useState(() => clampProductPreviewTime(initialTimeMs,
     initialRange === 'shot' ? currentShot?.durationMs ?? 0 : projectDurationMs(project)));
   const [playing, setPlaying] = useState(false);
+  const [playbackRate, setPlaybackRate] = useState(1);
+  const playbackRateRef = useRef(1);
+  const [loop, setLoop] = useState(false);
+  const [volume, setVolume] = useState(1);
+  const [muted, setMuted] = useState(false);
+  const audioVolumeRef = useRef(1);
+  audioVolumeRef.current = muted ? 0 : volume;
+  const [fullscreen, setFullscreen] = useState(false);
+  const [controlsHidden, setControlsHidden] = useState(false);
+  const [actualSize, setActualSize] = useState(false);
+  const [timecodeDraft, setTimecodeDraft] = useState<string | null>(null);
+  const [timecodeInvalid, setTimecodeInvalid] = useState(false);
   const timeMsRef = useRef(timeMs);
   const initialAutoplayConsumedRef = useRef(false);
   const initialAutoplayRequestRef = useRef(false);
@@ -238,14 +255,17 @@ export function ProductPreviewOverlay({
         sampledAtMs,
         playing: anchor !== null && !masterStep.ended && liveShot !== null,
         clockGeneration: playbackClockGenerationRef.current,
+        playbackRate: anchor?.playbackRate ?? playbackRateRef.current,
+        volume: audioVolumeRef.current,
       };
     },
     [currentShot, durationMs, project, projectRoot, range],
   );
   const audioSyncTick = Math.floor(displayedTimeMs / PRODUCT_PREVIEW_AUDIO_SYNC_INTERVAL_MS);
+  const listeningVolume = muted ? 0 : volume;
   const audioInput = useMemo(
-    () => ({ projectRoot, project, shot, range, playing, seekRevision, syncTick: audioSyncTick, readMasterSnapshot }),
-    [audioSyncTick, playing, project, projectRoot, range, readMasterSnapshot, seekRevision, shot],
+    () => ({ projectRoot, project, shot, range, playing, seekRevision, syncTick: audioSyncTick, readMasterSnapshot, listeningVolume }),
+    [audioSyncTick, playing, project, projectRoot, range, readMasterSnapshot, seekRevision, shot, listeningVolume],
   );
   const audioInputRef = useRef(audioInput);
   audioInputRef.current = audioInput;
@@ -261,7 +281,7 @@ export function ProductPreviewOverlay({
       playbackStartPendingRef.current = false;
       playbackClockGenerationRef.current += 1;
       playbackClockAnchorRef.current = next.playing
-        ? { startedAtMs: anchoredAtMs, startTimeMs: next.timeMs }
+        ? { startedAtMs: anchoredAtMs, startTimeMs: next.timeMs, playbackRate: playbackRateRef.current }
         : null;
       timeMsRef.current = next.timeMs;
       let nextSeekRevision = seekRevisionRef.current;
@@ -309,6 +329,7 @@ export function ProductPreviewOverlay({
 
   const closePreview = useCallback((): void => {
     audioController.cancelPlaybackImmediately();
+    if (document.fullscreenElement === overlayRef.current) void document.exitFullscreen().catch(() => {});
     onClose();
   }, [audioController.cancelPlaybackImmediately, onClose]);
 
@@ -422,7 +443,7 @@ export function ProductPreviewOverlay({
     }
     const anchor = playbackClockAnchorRef.current;
     if (!anchor) return;
-    const generation = playbackClockGenerationRef.current;
+    let generation = playbackClockGenerationRef.current;
     let frame = 0;
     let previousFrameAt = anchor.startedAtMs;
     const tick = (now: number): void => {
@@ -448,6 +469,12 @@ export function ProductPreviewOverlay({
       timeMsRef.current = elapsed.timeMs;
       setTimeMs(elapsed.timeMs);
       if (elapsed.ended) {
+        if (loop) {
+          commitTransportState({ timeMs: 0, playing: true, repositionAudio: true }, now);
+          generation = playbackClockGenerationRef.current;
+          frame = window.requestAnimationFrame(tick);
+          return;
+        }
         commitTransportState(
           {
             timeMs: elapsed.timeMs,
@@ -462,7 +489,7 @@ export function ProductPreviewOverlay({
     };
     frame = window.requestAnimationFrame(tick);
     return () => window.cancelAnimationFrame(frame);
-  }, [commitTransportState, durationMs, playing]);
+  }, [commitTransportState, durationMs, loop, playbackRate, playing]);
 
   useEffect(() => {
     const onVisibilityChange = (): void => {
@@ -480,6 +507,49 @@ export function ProductPreviewOverlay({
     return () =>
       document.removeEventListener('visibilitychange', onVisibilityChange);
   }, [commitTransportState]);
+
+  const stepFrame = useCallback((direction: -1 | 1): void => {
+    const anchor = playbackClockAnchorRef.current;
+    const current = anchor
+      ? resolveProductPreviewClockTime(anchor, performance.now(), durationMs).timeMs
+      : timeMsRef.current;
+    applyTransportAction({ type: 'seek', timeMs: stepProductPreviewFrame(current, durationMs, direction) });
+  }, [applyTransportAction, durationMs]);
+
+  const toggleFullscreen = (): void => {
+    const overlay = overlayRef.current;
+    if (!overlay) return;
+    if (document.fullscreenElement === overlay) void document.exitFullscreen().catch(() => {});
+    else void overlay.requestFullscreen?.().catch(() => {});
+  };
+
+  useEffect(() => {
+    const sync = (): void => setFullscreen(document.fullscreenElement === overlayRef.current);
+    document.addEventListener('fullscreenchange', sync);
+    return () => document.removeEventListener('fullscreenchange', sync);
+  }, []);
+
+  useEffect(() => {
+    if (!fullscreen) return;
+    const shell = overlayRef.current;
+    if (!shell) return;
+    let timer = 0;
+    const show = (): void => {
+      setControlsHidden(false);
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        if (document.activeElement === shell || !shell.contains(document.activeElement)) setControlsHidden(true);
+      }, 2400);
+    };
+    shell.addEventListener('pointermove', show);
+    shell.addEventListener('focusin', show);
+    show();
+    return () => {
+      window.clearTimeout(timer);
+      shell.removeEventListener('pointermove', show);
+      shell.removeEventListener('focusin', show);
+    };
+  }, [fullscreen]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
@@ -508,12 +578,28 @@ export function ProductPreviewOverlay({
       if (event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();
-        closePreview();
+        if (document.fullscreenElement === overlayRef.current) void document.exitFullscreen().catch(() => {});
+        else closePreview();
+        return;
+      }
+      const target = event.target instanceof Element ? event.target : null;
+      if (event.altKey || event.ctrlKey || event.metaKey || event.isComposing ||
+          target?.closest('input, textarea, select, [contenteditable]')) return;
+      if (event.code === 'Space' && !target?.closest('button')) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        applyTransportAction({ type: playbackClockAnchorRef.current || playbackStartPendingRef.current ? 'pause' : 'play' });
+      } else if (event.key === 'ArrowLeft' || event.key === 'ArrowRight' || event.key === 'Home' || event.key === 'End') {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        if (event.key === 'Home' || event.key === 'End') {
+          applyTransportAction({ type: 'seek', timeMs: event.key === 'Home' ? 0 : durationMs });
+        } else stepFrame(event.key === 'ArrowLeft' ? -1 : 1);
       }
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [closePreview, handoffPhase]);
+  }, [applyTransportAction, closePreview, durationMs, handoffPhase, stepFrame]);
 
   const evaluatedShot = useMemo(
     () => {
@@ -876,6 +962,7 @@ export function ProductPreviewOverlay({
       aria-modal={previewSurfaceActive}
       className="product-preview-overlay"
       data-preview-playing={String(playing)}
+      data-controls-hidden={fullscreen && controlsHidden}
       data-preview-range={range}
       data-speaker-focus={String(autoCameraEnabled)}
       data-preview-data-ready={String(initialReadiness === 'ready')}
@@ -933,7 +1020,7 @@ export function ProductPreviewOverlay({
           title="关闭预览"
           type="button"
         >
-          ×
+          <X size={16} aria-hidden="true" />
         </button>
 
         {shot === null ? (
@@ -963,6 +1050,16 @@ export function ProductPreviewOverlay({
                   ]}
                   value={range}
                 />
+                <div className="product-preview-header-actions">
+                  {!draftProject && onExport && <button type="button" title="导出成片" aria-label="导出成片" onClick={() => onExport(range)}>
+                    <Download size={16} aria-hidden="true" />
+                  </button>}
+                  <button type="button" title="实际大小" aria-label="实际大小" aria-pressed={actualSize} onClick={() => setActualSize(value => !value)}>
+                    <Expand size={16} aria-hidden="true" />
+                  </button>
+                  <button type="button" title={fullscreen ? '退出全屏' : '全屏'} aria-label={fullscreen ? '退出全屏' : '全屏'} onClick={toggleFullscreen}>
+                    {fullscreen ? <Minimize size={16} aria-hidden="true" /> : <Maximize size={16} aria-hidden="true" />}
+                  </button>
                 {!shot?.camera && <button
                   aria-pressed={autoCameraEnabled}
                   className="product-preview-speaker-focus"
@@ -972,11 +1069,14 @@ export function ProductPreviewOverlay({
                 >
                   自动运镜
                 </button>}
+                </div>
               </div>
+              <div className="product-preview-stage-scroll" data-actual-size={actualSize} tabIndex={actualSize ? 0 : undefined}>
               <div
                 className="product-preview-stage"
                 data-preview-image-source="bounded-original"
                 data-preview-stage-fit="contain"
+                style={actualSize ? { width: project.width, height: project.height, maxWidth: 'none', maxHeight: 'none', flex: 'none' } : { aspectRatio: `${project.width} / ${project.height}`, width: `min(100cqw, calc(100cqh * ${project.width / project.height}))` }}
                 data-manual-camera={shot?.camera?.mode === 'manual' || shot?.camera?.mode === 'hybrid' ? 'true' : undefined}
                 data-preview-visual-state={previewVisualState}
               >
@@ -1114,6 +1214,7 @@ export function ProductPreviewOverlay({
                 ) : null}
               </div>
 
+              </div>
               <div className="product-preview-transport">
                 <div
                   aria-label="产品预览播放控制"
@@ -1152,7 +1253,7 @@ export function ProductPreviewOverlay({
                         className="product-preview-icon"
                         data-testid="product-preview-pause"
                       >
-                        ⏸
+                        <Pause size={16} />
                       </span>
                     ) : (
                       <span
@@ -1160,7 +1261,7 @@ export function ProductPreviewOverlay({
                         className="product-preview-icon"
                         data-testid="product-preview-play"
                       >
-                        ▶
+                        <Play size={16} />
                       </span>
                     )}
                   </button>
@@ -1182,7 +1283,7 @@ export function ProductPreviewOverlay({
                     type="button"
                   >
                     <span aria-hidden="true" className="product-preview-icon">
-                      ■
+                      <Square size={16} />
                     </span>
                   </button>
                   <button
@@ -1203,10 +1304,49 @@ export function ProductPreviewOverlay({
                     type="button"
                   >
                     <span aria-hidden="true" className="product-preview-icon">
-                      ↺
+                      <RotateCcw size={16} />
                     </span>
                   </button>
+                  <button aria-label="首帧" title="首帧" type="button" onClick={() => applyTransportAction({ type: 'seek', timeMs: 0 })}><SkipBack size={16} /></button>
+                  <button aria-label="前一帧" title="前一帧" type="button" onClick={() => stepFrame(-1)}><StepBack size={16} /></button>
+                  <button aria-label="后一帧" title="后一帧" type="button" onClick={() => stepFrame(1)}><StepForward size={16} /></button>
+                  <button aria-label="末帧" title="末帧" type="button" onClick={() => applyTransportAction({ type: 'seek', timeMs: durationMs })}><SkipForward size={16} /></button>
+                  <button aria-label="循环" title="循环" aria-pressed={loop} type="button" onClick={() => setLoop(value => !value)}><Repeat size={16} /></button>
+                  <select aria-label="播放倍速" value={playbackRate} onChange={event => {
+                    const now = performance.now();
+                    const anchor = playbackClockAnchorRef.current;
+                    const rate = Number(event.target.value);
+                    playbackRateRef.current = rate;
+                    setPlaybackRate(rate);
+                    if (anchor) commitTransportState({
+                      timeMs: resolveProductPreviewClockTime(anchor, now, durationMs).timeMs,
+                      playing: true, repositionAudio: true,
+                    }, now);
+                  }}>
+                    {[0.25, 0.5, 1, 1.5, 2].map(rate => <option key={rate} value={rate}>{rate}×</option>)}
+                  </select>
+                  <button aria-label={muted ? '取消静音' : '静音'} title={muted ? '取消静音' : '静音'} aria-pressed={muted} type="button" onClick={() => setMuted(value => !value)}>
+                    {muted ? <VolumeX size={16} /> : <Volume2 size={16} />}
+                  </button>
+                  <input type="range" className="product-preview-volume" aria-label="预览音量" min={0} max={1} step={0.01} value={volume} onChange={event => {
+                    setVolume(Number(event.target.value));
+                    setMuted(false);
+                  }} />
                 </div>
+                <div className="product-preview-seek">
+                {range === 'project' && durationMs > 0 && <div className="product-preview-segments" aria-label="按镜头跳转">
+                  {(() => {
+                    let start = 0;
+                    return project.shots.map((candidate, index) => {
+                      const time = start;
+                      start += candidate.durationMs;
+                      return <button type="button" key={candidate.id} style={{ flexGrow: candidate.durationMs }}
+                        aria-label={`跳到镜头 ${index + 1}：${candidate.name}`} title={candidate.name}
+                        aria-current={candidate.id === shot.id ? 'true' : undefined}
+                        onClick={() => applyTransportAction({ type: 'seek', timeMs: time })} />;
+                    });
+                  })()}
+                </div>}
                 <input
                   aria-label="产品预览进度"
                   className="product-preview-scrubber"
@@ -1219,10 +1359,11 @@ export function ProductPreviewOverlay({
                       timeMs: Number(event.target.value),
                     });
                   }}
-                  step={10}
+                  step={1}
                   type="range"
                   value={displayedTimeMs}
                 />
+                </div>
                 <span
                   className="product-preview-timecode"
                   data-testid="product-preview-timecode"
@@ -1230,7 +1371,17 @@ export function ProductPreviewOverlay({
                   {activeShotIndex !== null && activeShotIndex >= 0
                     ? `镜头 ${activeShotIndex + 1} / ${project.shots.length} · `
                     : ''}
-                  {formatProductPreviewTimecode(displayedTimeMs)} /{' '}
+                  <input aria-label="跳转时间码" aria-invalid={timecodeInvalid} title="分:秒.毫秒，按 Enter 跳转"
+                    value={timecodeDraft ?? formatProductPreviewTimecode(displayedTimeMs)}
+                    onChange={event => { setTimecodeDraft(event.target.value); setTimecodeInvalid(false); }}
+                    onBlur={() => { setTimecodeDraft(null); setTimecodeInvalid(false); }}
+                    onKeyDown={event => {
+                      if (event.key !== 'Enter' || event.nativeEvent.isComposing) return;
+                      const target = parseProductPreviewTimecode(event.currentTarget.value);
+                      if (target === null || target > durationMs) { setTimecodeInvalid(true); return; }
+                      setTimecodeDraft(null);
+                      applyTransportAction({ type: 'seek', timeMs: target });
+                    }} /> /{' '}
                   {formatProductPreviewTimecode(durationMs)}
                 </span>
               </div>

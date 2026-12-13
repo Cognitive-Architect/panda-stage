@@ -61,7 +61,11 @@ const state = () => js(() => ({
   undo: document.querySelector('[data-testid="history-controls"]')?.dataset.undoCount ?? null,
 }));
 
-const timecode = () => js(() => (document.querySelector('[data-testid="product-preview-timecode"]')?.textContent ?? '').trim());
+const timecode = () => js(() => {
+  const status = document.querySelector('[data-testid="product-preview-timecode"]');
+  if (!status) return '';
+  return [...status.childNodes].map(node => node instanceof window.HTMLInputElement ? node.value : node.textContent).join('').trim();
+});
 
 async function run() {
   await app.whenReady();

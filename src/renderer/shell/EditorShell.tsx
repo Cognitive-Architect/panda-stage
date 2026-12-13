@@ -3983,13 +3983,18 @@ export function EditorShell(): React.JSX.Element {
           </ActionWorkbenchContext.Provider>
           {productPreviewOpen ? (
             <ProductPreviewOverlay
-              autoPlay
+              autoPlay={productPreviewDraft !== null}
               autoCameraEnabled={autoCameraEnabled}
               initialRange="shot"
               initialTimeMs={productPreviewDraft ? draftPreviewTime.current : 0}
               dialogueSilence={dialogueSilence}
               onAutoCameraChange={setAutoCameraEnabled}
               onClose={closeProductPreview}
+              onExport={() => {
+                closeProductPreview();
+                cancelProductPreviewFocusRestore();
+                setExportOptionsOpen(true);
+              }}
               onHandoffReady={commitProductPreviewSurface}
               project={projectSnapshot.project}
               draftProject={productPreviewDraft}
