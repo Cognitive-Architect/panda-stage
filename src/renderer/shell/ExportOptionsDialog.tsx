@@ -1,21 +1,27 @@
 import { inspectGenesisFiles } from '../features/assets/inspectGenesisFiles';
 import { editorProjectStore } from '../stores/EditorProjectStore';
 import { genesisExportMedia, genesisExportSummary } from '../../domain/services/GenesisCompletionService';
-import { useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { Project, Shot } from '../../domain';
 import type { ExportPreferences } from '../../domain/models/exportPreferences';
 import { EXPORT_PREPARATION_RENDER_SETTINGS, type PngSequenceOptions } from '../../shared/export-preparation-types';
 import { EXPORT_FPS, planPngSequenceFrames, planSpriteSheetPages } from '../../shared/export-types';
 import { DEFAULT_EXPORT_VIDEO_OPTIONS, ExportOutputFpsSchema, ExportVideoOptionsSchema, freezeVideoOutputProfile } from '../../shared/export-output-profile';
+import type { DialogueSilence } from '../../shared/dialogue-silence';
+import { ProductPreviewOverlay } from './ProductPreviewOverlay';
 import { Button } from '../ui/Button';
 import './export-options-dialog.css';
 
-export function ExportOptionsDialog({ project, shot, selectedLayerId, initial, playheadMs, onCancel, onExport, onOpenCompletion }: {
+export function ExportOptionsDialog({ project, shot, selectedLayerId, initial, playheadMs, projectRoot, dialogueSilence, initialPreviewRange, autoCameraEnabled, onCancel, onExport, onOpenCompletion }: {
   project: Project;
   shot: Shot | undefined;
   selectedLayerId?: string | null;
   initial: Readonly<ExportPreferences>;
   playheadMs: number;
+  projectRoot: string;
+  dialogueSilence?: DialogueSilence;
+  initialPreviewRange: 'project' | 'shot';
+  autoCameraEnabled: boolean;
   onCancel: () => void;
   onOpenCompletion?: () => void;
   onExport: (preferences: ExportPreferences, png?: PngSequenceOptions) => void;
@@ -52,6 +58,28 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, initial, p
   const genesis = useMemo(() => genesisExportSummary(project, png && shotId ? new Set([shotId]) : undefined, {
     imagesOnly: png || gif, layerId, range: ranged && png ? { startMs, endMs } : undefined, fps,
   }), [project, shotId, png, gif, layerId, ranged, startMs, endMs, fps]);
+  useEffect(() => {
+    if (typeof window.pandaStage?.assets?.genesisHealth !== 'function') return;
+    const snapshot = editorProjectStore.getSnapshot();
+    const instance = editorProjectStore.getProjectInstanceId();
+    if (!snapshot || snapshot.project !== project || instance === null) return;
+    let current = true;
+
+    setChecking(true);
+    const timer = window.setTimeout(() => {
+      const media = genesisExportMedia(project, png && shotId ? new Set([shotId]) : undefined, layerId, png || gif);
+      void inspectGenesisFiles(snapshot, instance, media.map(entry => entry.asset.id)).then(({ ready }) => {
+        if (!current) return;
+        setHealth({ key: scopeKey, project, missing: media.filter(entry => !ready.has(entry.asset.id))
+          .map(entry => `${entry.asset.name}（${entry.optionalExpression ? '可用替代显示' : '正式导出会继续检查'}）`) });
+      }).catch(() => {
+        if (current) setHealth(undefined);
+      }).finally(() => {
+        if (current) setChecking(false);
+      });
+    }, 250);
+    return () => { current = false; window.clearTimeout(timer); };
+  }, [gif, layerId, png, project, scopeKey, shotId]);
   async function checkMedia() {
     const snapshot = editorProjectStore.getSnapshot();
     const instance = editorProjectStore.getProjectInstanceId();
@@ -122,6 +150,18 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, initial, p
     data-testid="export-options-dialog" onCancel={event => { event.preventDefault(); onCancel(); }}>
     <form onSubmit={event => { event.preventDefault(); begin(); }}>
       <h2 id="export-options-title">导出设置</h2>
+      <div className="export-options-workbench">
+      <div className="export-options-preview">
+        <ProductPreviewOverlay
+          key={png ? `shot:${shotId}` : initialPreviewRange}
+          project={project} projectRoot={projectRoot} shotId={shotId ?? null}
+          embedded surfaceActive initialRange={png ? 'shot' : initialPreviewRange}
+          autoCameraEnabled={autoCameraEnabled}
+          dialogueSilence={dialogueSilence}
+          onAutoCameraChange={() => {}} onClose={onCancel} onHandoffReady={() => {}}
+        />
+      </div>
+      <div className="export-options-fields">
       <label>格式<select value={preferences.format} onChange={event => {
         setPreferences(value => ({ ...value, format: event.target.value as ExportPreferences['format'] })); setError('');
       }}>
@@ -202,6 +242,8 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, initial, p
           <Button type="button" variant="secondary" onClick={onOpenCompletion}>前往素材库</Button>}
       </div>}
       {error ? <p role="alert">{error}</p> : null}
+      </div>
+      </div>
       <div className="export-options-actions">
         <Button type="button" onClick={onCancel} variant="secondary">取消</Button>
         <Button type="submit">选择输出位置</Button>

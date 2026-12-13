@@ -106,6 +106,10 @@ export interface ProductPreviewOverlayProps {
   /** Closes the overlay and discards all preview-local playback state. */
   onClose(): void;
   onExport?(range: ProductPreviewRange): void;
+  embedded?: boolean;
+  previewClip?: { startMs: number; endMs: number };
+  previewGeometry?: { width: number; height: number; fit: 'fit' | 'crop'; transparent: boolean };
+  onPosition?(timeMs: number): void;
 }
 
 type ProductPreviewInitialReadiness = 'preparing' | 'ready' | 'error';
@@ -126,6 +130,10 @@ export function ProductPreviewOverlay({
   onHandoffReady,
   onClose,
   onExport,
+  embedded = false,
+  previewClip,
+  previewGeometry,
+  onPosition,
 }: ProductPreviewOverlayProps): React.JSX.Element {
   const project = draftProject ?? formalProject;
   const renderStartedAt = previewDiagnosticNow();
@@ -177,8 +185,8 @@ export function ProductPreviewOverlay({
   );
   const overlayRef = useRef<HTMLDivElement | null>(null);
   useLayoutEffect(() => {
-    overlayRef.current?.focus();
-  }, []);
+    if (!embedded) overlayRef.current?.focus();
+  }, [embedded]);
   const handoffPhaseRef = useRef<ProductPreviewHandoffPhase>('warming');
   handoffPhaseRef.current = handoffPhase;
   const handoffReadyNotifiedRef = useRef(false);
@@ -198,6 +206,7 @@ export function ProductPreviewOverlay({
     durationMsRef.current = durationMs;
   }, [durationMs]);
   const displayedTimeMs = clampProductPreviewTime(timeMs, durationMs);
+  useEffect(() => { onPosition?.(displayedTimeMs); }, [displayedTimeMs, onPosition]);
   const activeShotTimeMs =
     range === 'project' ? projectPosition.shotLocalTimeMs : displayedTimeMs;
   const activeShotIndex =
@@ -350,7 +359,8 @@ export function ProductPreviewOverlay({
         ? resolveProductPreviewClockTime(anchor, now, durationMs).timeMs
         : displayedTimeMs;
       const next = resolveProductPreviewTransportAction(
-        currentTimeMs,
+        action.type === 'play' && previewClip && (currentTimeMs < previewClip.startMs || currentTimeMs >= previewClip.endMs)
+          ? previewClip.startMs : currentTimeMs,
         durationMs,
         action,
       );
@@ -388,6 +398,7 @@ export function ProductPreviewOverlay({
       handoffPhase,
       initialReadiness,
       previewSurfaceActive,
+      previewClip,
       audioController.prepareForPlayback,
       commitTransportState,
     ],
@@ -456,7 +467,7 @@ export function ProductPreviewOverlay({
       const elapsed = resolveProductPreviewClockTime(
         activeAnchor,
         now,
-        durationMs,
+        previewClip?.endMs ?? durationMs,
       );
       recordPreviewDiagnostic('raf', {
         deltaMs: delta,
@@ -470,7 +481,7 @@ export function ProductPreviewOverlay({
       setTimeMs(elapsed.timeMs);
       if (elapsed.ended) {
         if (loop) {
-          commitTransportState({ timeMs: 0, playing: true, repositionAudio: true }, now);
+          commitTransportState({ timeMs: previewClip?.startMs ?? 0, playing: true, repositionAudio: true }, now);
           generation = playbackClockGenerationRef.current;
           frame = window.requestAnimationFrame(tick);
           return;
@@ -489,7 +500,7 @@ export function ProductPreviewOverlay({
     };
     frame = window.requestAnimationFrame(tick);
     return () => window.cancelAnimationFrame(frame);
-  }, [commitTransportState, durationMs, loop, playbackRate, playing]);
+  }, [commitTransportState, durationMs, loop, playbackRate, playing, previewClip]);
 
   useEffect(() => {
     const onVisibilityChange = (): void => {
@@ -552,6 +563,7 @@ export function ProductPreviewOverlay({
   }, [fullscreen]);
 
   useEffect(() => {
+    if (embedded) return;
     const onKeyDown = (event: KeyboardEvent): void => {
       if (handoffPhase !== 'active') {
         if (event.key === 'Escape') {
@@ -599,7 +611,7 @@ export function ProductPreviewOverlay({
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [applyTransportAction, closePreview, durationMs, handoffPhase, stepFrame]);
+  }, [applyTransportAction, closePreview, durationMs, embedded, handoffPhase, stepFrame]);
 
   const evaluatedShot = useMemo(
     () => {
@@ -962,6 +974,7 @@ export function ProductPreviewOverlay({
       aria-modal={previewSurfaceActive}
       className="product-preview-overlay"
       data-preview-playing={String(playing)}
+      data-embedded-preview={embedded}
       data-controls-hidden={fullscreen && controlsHidden}
       data-preview-range={range}
       data-speaker-focus={String(autoCameraEnabled)}
@@ -986,6 +999,7 @@ export function ProductPreviewOverlay({
       data-testid="product-preview-overlay"
       ref={overlayRef}
       role="dialog"
+      {...(embedded ? { role: 'region', 'aria-modal': undefined } : {})}
       tabIndex={-1}
     >
       {!previewSurfaceActive && (showWarmupStatus || initialReadinessError) ? (
@@ -1011,7 +1025,7 @@ export function ProductPreviewOverlay({
         </div>
       ) : null}
       <div className="product-preview-frame">
-        <button
+        {!embedded && <button
           aria-label="关闭预览"
           className="product-preview-close task4-hit-target"
           data-task4-core="preview-close"
@@ -1021,7 +1035,7 @@ export function ProductPreviewOverlay({
           type="button"
         >
           <X size={16} aria-hidden="true" />
-        </button>
+        </button>}
 
         {shot === null ? (
           <div
@@ -1034,7 +1048,7 @@ export function ProductPreviewOverlay({
         ) : (
           <>
             <div className="product-preview-player">
-              <div
+              {!embedded && <div
                 className="product-preview-transport-meta"
                 data-testid="product-preview-range"
               >
@@ -1070,13 +1084,15 @@ export function ProductPreviewOverlay({
                   自动运镜
                 </button>}
                 </div>
-              </div>
+              </div>}
               <div className="product-preview-stage-scroll" data-actual-size={actualSize} tabIndex={actualSize ? 0 : undefined}>
               <div
                 className="product-preview-stage"
                 data-preview-image-source="bounded-original"
                 data-preview-stage-fit="contain"
                 style={actualSize ? { width: project.width, height: project.height, maxWidth: 'none', maxHeight: 'none', flex: 'none' } : { aspectRatio: `${project.width} / ${project.height}`, width: `min(100cqw, calc(100cqh * ${project.width / project.height}))` }}
+                data-output-fit={previewGeometry?.fit}
+                data-output-transparent={previewGeometry?.transparent}
                 data-manual-camera={shot?.camera?.mode === 'manual' || shot?.camera?.mode === 'hybrid' ? 'true' : undefined}
                 data-preview-visual-state={previewVisualState}
               >

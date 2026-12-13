@@ -35,3 +35,45 @@
 
 .export-options-range label { flex: 1; min-width: 0; }
 .export-options-actions { justify-content: flex-end; }
+
+.export-options-dialog {
+  width: min(72rem, calc(100% - 2rem));
+  max-height: calc(100% - 2rem);
+}
+
+.export-options-workbench {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(16rem, 22rem);
+  gap: var(--ui-space-4);
+}
+
+.export-options-fields {
+  display: grid;
+  align-content: start;
+  gap: var(--ui-space-3);
+}
+
+.export-options-preview {
+  min-width: 0;
+  min-height: 18rem;
+  position: relative;
+}
+
+.export-options-preview .product-preview-overlay {
+  position: absolute;
+  padding: 0;
+  z-index: auto;
+  background: transparent;
+}
+
+.export-options-preview .product-preview-warmup-status {
+  position: absolute;
+}
+
+.export-options-preview .product-preview-frame {
+  max-height: 100%;
+}
+
+@media (max-width: 680px) {
+  .export-options-workbench { grid-template-columns: minmax(0, 1fr); }
+}

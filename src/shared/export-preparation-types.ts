@@ -194,6 +194,7 @@ export const ExportPreparationRequestSchema = z
     cameraMode: ExportPreparationCameraModeSchema,
     dialogueSilence: DialogueSilenceSchema.optional(),
     videoOutput: ExportVideoOptionsSchema.optional(),
+    gifLoop: z.boolean().optional(),
     project: z.unknown(),
   })
   .strict();

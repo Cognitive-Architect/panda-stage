@@ -28,7 +28,7 @@ import type {
 } from '../../shared/recovery-api';
 import type { DialogueSilence } from '../../shared/dialogue-silence';
 import type { ExportPreparationResponse, PngSequenceOptions } from '../../shared/export-preparation-types';
-import { DEFAULT_EXPORT_PREFERENCES, type ExportPreferences } from '../../domain/models/exportPreferences';
+import { DEFAULT_EXPORT_PREFERENCES, ExportPreferencesSchema, type ExportPreferences } from '../../domain/models/exportPreferences';
 import type { ExportJobUpdate } from '../../shared/export-types';
 import {
   FlaPartPreviewResponseSchema,
@@ -1092,6 +1092,13 @@ export function EditorShell(): React.JSX.Element {
   const exportTaskRef = useRef(exportTask);
   const [exportSurfaceOpen, setExportSurfaceOpen] = useState(false);
   const [exportOptionsOpen, setExportOptionsOpen] = useState(false);
+  const [exportFromPreview, setExportFromPreview] = useState<'project' | 'shot'>('project');
+  const [recentExportPreferences, setRecentExportPreferences] = useState<ExportPreferences | undefined>(() => {
+    try {
+      const value = ExportPreferencesSchema.safeParse(JSON.parse(localStorage.getItem('panda-stage:export-preferences') ?? 'null'));
+      return value.success ? value.data : undefined;
+    } catch { return undefined; }
+  });
   const exportJobIdRef = useRef<string | null>(null);
   const latestExportUpdatesRef = useRef(new Map<string, ExportJobUpdate>());
   const mountedRef = useRef(true);
@@ -2741,7 +2748,7 @@ export function EditorShell(): React.JSX.Element {
     }
   };
 
-  const beginFormalExportFlow = async (pngSequence?: PngSequenceOptions): Promise<void> => {
+  const beginFormalExportFlow = async (pngSequence?: PngSequenceOptions, configured?: ExportPreferences): Promise<void> => {
     if (exportTaskIsActive(exportTaskRef.current)) {
       setExportSurfaceOpen(true);
       return;
@@ -2750,6 +2757,7 @@ export function EditorShell(): React.JSX.Element {
     const initialInstanceId = editorProjectStore.getProjectInstanceId();
     if (!initial || initialInstanceId === null) return;
 
+    const outputPreferences = configured ?? initial.project.exportPreferences;
     const previousTask = exportTaskRef.current;
     exportJobIdRef.current = null;
     setExportSurfaceOpen(true);
@@ -2771,9 +2779,9 @@ export function EditorShell(): React.JSX.Element {
         openInstanceId: initialInstanceId,
         ...(pngSequence ? { pngSequence } : {}),
         ...(!pngSequence && (
-          initial.project.exportPreferences?.format === 'webm' ||
-          initial.project.exportPreferences?.format === 'gif'
-        ) ? { videoFormat: initial.project.exportPreferences.format } : {}),
+          outputPreferences?.format === 'webm' ||
+          outputPreferences?.format === 'gif'
+        ) ? { videoFormat: outputPreferences.format } : {}),
       });
       if (selection.status === 'cancelled') {
         setExportTaskState(previousTask);
@@ -2951,8 +2959,9 @@ export function EditorShell(): React.JSX.Element {
         revision: captured.revision,
         dirty: captured.dirty,
         cameraMode,
-        ...(!pngSequence && captured.project.exportPreferences?.videoOutput
-          ? { videoOutput: captured.project.exportPreferences.videoOutput } : {}),
+        ...(!pngSequence && outputPreferences?.videoOutput
+          ? { videoOutput: outputPreferences.videoOutput } : {}),
+        ...(!pngSequence && outputPreferences?.gifLoop !== undefined ? { gifLoop: outputPreferences.gifLoop } : {}),
         ...(Object.keys(silenceAtCapture).length > 0 ? { dialogueSilence: silenceAtCapture } : {}),
         project: structuredClone(captured.project),
       });
@@ -3054,14 +3063,11 @@ export function EditorShell(): React.JSX.Element {
   const confirmExportOptions = (preferences: ExportPreferences, pngSequence?: PngSequenceOptions): void => {
     const snapshot = editorProjectStore.getSnapshot();
     if (!snapshot) return;
-    const previous = snapshot.project.exportPreferences ?? DEFAULT_EXPORT_PREFERENCES;
-    if (previous.format !== preferences.format || previous.rangeMode !== preferences.rangeMode || previous.transparent !== preferences.transparent ||
-        previous.videoOutput?.width !== preferences.videoOutput?.width || previous.videoOutput?.fps !== preferences.videoOutput?.fps ||
-        previous.gifLoop !== preferences.gifLoop) {
-      editorProjectStore.updateProject({ ...snapshot.project, exportPreferences: preferences }, '更新导出设置');
-    }
+    setRecentExportPreferences(preferences);
+    try { localStorage.setItem('panda-stage:export-preferences', JSON.stringify(preferences)); }
+    catch { /* Exports remain available if user preference storage is unavailable. */ }
     setExportOptionsOpen(false);
-    void beginFormalExportFlow(pngSequence);
+    void beginFormalExportFlow(pngSequence, preferences);
   };
 
   const onExportVideo = (): void => {
@@ -3837,7 +3843,7 @@ export function EditorShell(): React.JSX.Element {
                     onOpenTool={openCreativeTool}
                     playbackStatus={editorPlayback.status} playbackAvailable={editorPlaybackAvailable}
                     onPlaybackToggle={editorPlayback.toggle} onPlaybackStep={editorPlayback.step}
-                    onExportSettings={() => setExportOptionsOpen(true)}
+                    onExportSettings={() => { setExportFromPreview('project'); setExportOptionsOpen(true); }}
                     onCanvasView={(mode) => {
                       workbench.current?.show('stage');
                       canvasViewportStore.setMode(mode);
@@ -3990,9 +3996,10 @@ export function EditorShell(): React.JSX.Element {
               dialogueSilence={dialogueSilence}
               onAutoCameraChange={setAutoCameraEnabled}
               onClose={closeProductPreview}
-              onExport={() => {
+              onExport={range => {
                 closeProductPreview();
                 cancelProductPreviewFocusRestore();
+                setExportFromPreview(range);
                 setExportOptionsOpen(true);
               }}
               onHandoffReady={commitProductPreviewSurface}
@@ -4012,7 +4019,11 @@ export function EditorShell(): React.JSX.Element {
             project={projectSnapshot.project}
             shot={projectSnapshot.project.shots.find(({ id }) => id === currentShotId)}
             selectedLayerId={selectionStore.getSelectedLayerId()}
-            initial={projectSnapshot.project.exportPreferences ?? DEFAULT_EXPORT_PREFERENCES}
+            initial={recentExportPreferences ?? projectSnapshot.project.exportPreferences ?? DEFAULT_EXPORT_PREFERENCES}
+            projectRoot={projectSnapshot.projectRoot}
+            dialogueSilence={dialogueSilence}
+            initialPreviewRange={exportFromPreview}
+            autoCameraEnabled={autoCameraEnabled}
             playheadMs={timelineUiStore.getSnapshot().currentTimeMs}
             onCancel={() => setExportOptionsOpen(false)} onExport={confirmExportOptions}
             onOpenCompletion={() => {

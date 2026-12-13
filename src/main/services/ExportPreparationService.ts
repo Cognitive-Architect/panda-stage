@@ -773,7 +773,7 @@ export class ExportPreparationService {
         capturedAt: this.now().toISOString(),
         project,
         renderSettings: selection.pngSequence ? EXPORT_PREPARATION_RENDER_SETTINGS
-          : freezeVideoOutputProfile(selection.videoFormat ?? 'mp4', request.videoOutput, project.exportPreferences?.gifLoop),
+          : freezeVideoOutputProfile(selection.videoFormat ?? 'mp4', request.videoOutput, request.gifLoop ?? project.exportPreferences?.gifLoop),
         cameraMode: request.cameraMode,
         ...(request.dialogueSilence ? { dialogueSilence: request.dialogueSilence } : {}),
         supportProfileVersion: EXPORT_PREPARATION_SUPPORT_PROFILE.version,
