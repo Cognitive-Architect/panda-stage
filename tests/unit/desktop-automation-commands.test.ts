@@ -185,3 +185,34 @@ it('creates and renames a Shot through a batch-local reference, with one Undo an
   expect(editorProjectStore.undo()).toBe(true);
   expect(editorProjectStore.getSnapshot()!.project).toEqual(before.project);
 });
+
+it('places existing art and a character in a specified non-current Shot with native background and Undo semantics', () => {
+  const project = buildProject();
+  editorProjectStore.open('C:/tmp/cli-stage.pandastage', project);
+  shotStore.select(IDS.shot);
+  const initial = command({ name: 'state' });
+  if (!initial.ok) throw new Error(initial.message);
+  const session = initial.data.session;
+  const edit = (data: Record<string, unknown>) => command({ session, expectedRevision: editorProjectStore.getSnapshot()!.revision, ...data });
+  const created = edit({ name: 'shot.create', title: 'Arrival', durationMs: 2000 });
+  if (!created.ok) throw new Error(created.message);
+  const shotId = created.data.shotId;
+  const backdrop = edit({ name: 'layer.place', shotId, source: { kind: 'image', assetId: IDS.assetBg, asBackground: true },
+    position: { x: 900, y: 500 } });
+  if (!backdrop.ok) throw new Error(backdrop.message);
+  const panda = edit({ name: 'layer.place', shotId, source: { kind: 'character', characterId: IDS.character },
+    position: { x: 238, y: 450 } });
+  if (!panda.ok) throw new Error(panda.message);
+  const before = editorProjectStore.getSnapshot()!;
+  const target = before.project.shots.find(shot => shot.id === shotId)!;
+  expect(target.backgroundLayerId).toBe(backdrop.data.layerId);
+  expect(target.layers).toContainEqual(expect.objectContaining({ id: backdrop.data.layerId, locked: true, zIndex: 0 }));
+  expect(target.layers).toContainEqual(expect.objectContaining({ id: panda.data.layerId, x: 238, y: 450,
+    source: { kind: 'character', characterId: IDS.character, expressionId: IDS.expressionNormal } }));
+  expect(shotStore.getCurrentShotId()).toBe(IDS.shot);
+  expect(edit({ name: 'layer.edit', shotId, layerId: backdrop.data.layerId, edit: { kind: 'delete', timeMs: 500 } }))
+    .toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+  expect(editorProjectStore.getSnapshot()).toBe(before);
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(editorProjectStore.getSnapshot()?.project.shots.find(shot => shot.id === shotId)?.layers).toHaveLength(1);
+});

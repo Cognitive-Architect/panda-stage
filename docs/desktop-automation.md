@@ -14,6 +14,12 @@
 - `project.create / open / close` 使用本地绝对路径及正式会话。传 `sessionId`，以及 `expected: null`（无工程）或 `expected: {projectId, instanceId, revision}`（当前工程）。默认拒绝带未保存修改的切换或关闭；确实要处理时显式指定 `onDirty: "save"` 或 `"discard"`。创建返回实际工程路径；若已建成但未能打开，先核对返回的路径，不要再创建一次。
 - `redo` 要求当前 `session` 与 `expectedRevision`，与界面共用重做历史。工具抽屉的「暂停自动化」会拒绝未开始的排队操作并仍允许查询；恢复后先重新读取状态，不会重新执行已拒绝的请求。
 
+## 用已有素材搭建镜头
+
+- `shot.from-template` 从工程已有模板建镜头；`shot.edit` 支持时长、顺序、复制（完整或只复制结构）。
+- `layer.place` 传正式 `shotId`，用 `source.kind` 选择已有图片、角色、动画或控制层。图片可以在同次提交中设为背景；动画需传镜头局部 `startTimeMs`。角色可指定已存在的表情。成功返回正式镜头、图层 ID，不跳转当前视图。
+- `layer.edit` 提供重命名、锁定、调整层序、安全删除；删除需要明确 `timeMs` 以计算依附物的有效位置，受保护的背景或锁定层不能直接删。以上写入需要当前 `session` 和 `expectedRevision`。
+
 ## 读取、改台词、撤销
 
 在 PowerShell 中，把工具面板命令里的两个路径分别填入 `$PandaCli` 和 `$PandaSessionFile`。先打开一段有台词的镜头。

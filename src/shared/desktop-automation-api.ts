@@ -89,6 +89,13 @@ const LifecycleGuard = {
   expected: z.strictObject({ projectId: z.uuid(), instanceId: TimeMsSchema, revision: TimeMsSchema }).nullable(),
   onDirty: z.enum(['cancel', 'save', 'discard']).optional(),
 };
+const GuardedScene = { ...Scene, expectedRevision: TimeMsSchema, shotId: z.uuid() };
+const LayerPlacementSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('image'), assetId: z.uuid(), asBackground: z.boolean().optional() }),
+  z.strictObject({ kind: z.literal('character'), characterId: z.uuid(), expressionId: z.uuid().optional() }),
+  z.strictObject({ kind: z.literal('animation'), animationId: z.uuid(), startTimeMs: TimeMsSchema }),
+  z.strictObject({ kind: z.literal('control') }),
+]);
 const IntentTime = { name: z.string().trim().min(1).max(200), startMs: TimeMsSchema, endMs: TimeMsSchema };
 const IntentCreateSchema = z.discriminatedUnion('kind', [
   z.strictObject({ ...IntentTime, kind: z.enum(['bgm', 'sfx']) }),
@@ -116,6 +123,21 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('project.close'), ...LifecycleGuard }),
   ShotCreateSchema.extend({ ...Scene, expectedRevision: TimeMsSchema }),
   ShotRenameSchema.extend({ ...Scene, expectedRevision: TimeMsSchema }),
+  z.strictObject({ name: z.literal('shot.edit'), ...GuardedScene, edit: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('duration'), durationMs: TimeMsSchema.min(SHOT_MIN_DURATION_MS) }),
+    z.strictObject({ kind: z.literal('move'), index: TimeMsSchema }),
+    z.strictObject({ kind: z.literal('duplicate'), mode: z.enum(['full', 'structure-only']).optional(), includeNonDialogueAudio: z.boolean().optional() }),
+  ]) }),
+  z.strictObject({ name: z.literal('shot.from-template'), ...Scene, expectedRevision: TimeMsSchema,
+    templateId: z.uuid(), title: ShotTitleSchema.optional(), durationMs: TimeMsSchema.min(SHOT_MIN_DURATION_MS).optional() }),
+  z.strictObject({ name: z.literal('layer.place'), ...GuardedScene, source: LayerPlacementSchema,
+    position: z.strictObject({ x: z.number().finite(), y: z.number().finite() }).optional() }),
+  z.strictObject({ name: z.literal('layer.edit'), ...GuardedScene, layerId: z.uuid(), edit: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('rename'), title: ShotTitleSchema }),
+    z.strictObject({ kind: z.literal('lock'), locked: z.boolean() }),
+    z.strictObject({ kind: z.literal('reorder'), order: z.enum(['forward', 'backward', 'front', 'back']) }),
+    z.strictObject({ kind: z.literal('delete'), timeMs: TimeMsSchema }),
+  ]) }),
   DialogueEditSchema.extend(Scene), DialogueAnchorEditSchema.extend(Scene), DialogueTimingEditSchema.extend(Scene), PresetEditSchema.extend(Scene), RecipeEditSchema.extend(Scene), UndoSchema.extend(Scene),
   z.object({ name: z.literal('recipe.preview'), ...RecipeShape, ...Scene }).strict(),
   z.strictObject({ name: z.literal('arrangement.edit'), ...Scene, shotId: z.uuid(), expectedRevision: TimeMsSchema, edit: IntentEditSchema }),

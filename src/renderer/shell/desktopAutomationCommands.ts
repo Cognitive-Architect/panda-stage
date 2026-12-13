@@ -1,3 +1,4 @@
+import { applyDesktopStagingEdit } from './desktopAutomationStaging';
 import { queryDesktopProject } from './desktopAutomationQuery';
 import { editDialogueAnchor, removeDialogueAnchor } from '../../domain/services/DialogueAnchorService';
 import {
@@ -293,6 +294,12 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       if (command.expectedRevision !== current.revision) return fail('REVISION_CONFLICT', 'Project changed. Read its revision again.');
       const label = editorProjectStore.history.getSnapshot().nextRedoLabel;
       return outcome(current.revision, { command: 'redo', redone: editorProjectStore.redo() ? label : null });
+    }
+    if (command.name === 'layer.place' || command.name === 'layer.edit' || command.name === 'shot.edit' || command.name === 'shot.from-template') {
+      if (command.expectedRevision !== current.revision) return fail('REVISION_CONFLICT', 'Project changed. Read its revision again.');
+      const change = editorProjectStore.editProjectWithResult(project => applyDesktopStagingEdit(project, command,
+        assetId => editorProjectStore.assertAssetNotDeleting(assetId)));
+      return outcome(current.revision, { command: command.name, ...change.value });
     }
     if (command.name === 'shot.create' || command.name === 'shot.rename') {
       if (command.expectedRevision !== current.revision) return fail('REVISION_CONFLICT', 'Project changed. Read its revision again.');
