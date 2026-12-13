@@ -304,7 +304,10 @@ async function run() {
     return true;
   });
   assert.equal(batchStarted, true, 'multi-select exposes an enabled batch import: ' + selectedCount);
-  await waitFor(() => document.querySelector('[data-testid="editor-layout"]')?.dataset.projectRevision === '2', 'FLA batch commit revision');
+  // An unchecked result is resolved before its formal write. Multiple
+  // successful snapshots can advance the Project before the batch settles.
+  await waitFor(() => !document.querySelector('[data-testid="fla-c03-import-overlay"]') &&
+    Boolean(document.querySelector('[data-testid="fla-unified-import-receipt"]')), 'FLA batch receipt');
   const assetsAfterBatch = new Set(fs.readdirSync(path.join(projectRoot, 'assets')));
   const batchAssetFiles = [...assetsAfterBatch].filter(name => !assetsAfter.has(name));
   assert(batchAssetFiles.length > 0, 'the batch commit writes further asset files');
@@ -312,14 +315,18 @@ async function run() {
     revision: document.querySelector('[data-testid="editor-layout"]')?.dataset.projectRevision ?? null,
     counts: (document.querySelector('[data-testid="fla-unified-import-counts"]')?.textContent ?? '').trim(),
     receipt: Boolean(document.querySelector('[data-testid="fla-unified-import-receipt"]')),
+    importedSnapshots: document.querySelectorAll('[data-testid="fla-unified-import-items"] [data-kind="snapshot"][data-status="imported"]').length,
   }));
   assert.equal(batch.receipt, true, 'the batch import reports a receipt');
+  assert.equal(batch.importedSnapshots, batchAssetFiles.length, 'each newly imported snapshot has a persisted file');
+  assert.equal(Number(batch.revision), Number(committed.revision) + batch.importedSnapshots,
+    'only successful snapshots advance the formal revision');
   fs.writeFileSync(path.join(acceptance, 'fla-batch.json'), JSON.stringify({ bulk, selectedCount, batch, batchAssetFiles }, null, 2));
   fs.writeFileSync(path.join(acceptance, 'fla-batch.png'), (await win.webContents.capturePage()).toPNG());
 
   await js(() => { document.querySelector('[data-testid="fla-review-cancel"]')?.click(); return true; });
   await waitFor(() => !document.querySelector('[data-testid="fla-review-session"]'), 'review closed');
-  assert.equal(await js(() => document.querySelector('[data-testid="editor-layout"]')?.dataset.projectRevision ?? null), '2',
+  assert.equal(await js(() => document.querySelector('[data-testid="editor-layout"]')?.dataset.projectRevision ?? null), batch.revision,
     'closing the review keeps every committed asset');
   console.log('R06 FLA check:', JSON.stringify({ review, preview, before, committed, batch }));
   console.log('R06-D1 FLA review enters, previews, commits one asset and one batch, then closes cleanly');
