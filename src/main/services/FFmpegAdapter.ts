@@ -1,9 +1,11 @@
+import { tmpdir } from 'node:os';
+import { configureFormalOutput, type ExportOutputConfiguration, type ExportVideoFormat } from '../../shared/export-output-profile';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { encodeRgbaPng } from './sprite-sheet-atlas';
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { access, readdir, rename, rm, stat } from 'node:fs/promises';
+import { access, mkdtemp, readdir, rename, rm, stat } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -1364,6 +1366,34 @@ export class FFmpegAdapter {
         { executable: this.ffprobePath, args: [] },
       );
     }
+  }
+
+  private readonly verifiedWorkbenchCodecs = new Map<string, Promise<void>>();
+
+  async validateWorkbenchOutput(format: ExportVideoFormat, output: ExportOutputConfiguration): Promise<void> {
+    configureFormalOutput(output, format);
+    const cacheKey = JSON.stringify([format, output.audio, output.transparent]);
+    let validation = this.verifiedWorkbenchCodecs.get(cacheKey);
+    if (!validation) {
+      validation = (async () => {
+        if (format === 'gif') { await this.validateGifExecutable(); return; }
+        if (format === 'mp4') {
+          await this.validateExecutable();
+          if (output.audio) await this.validateAudioMuxExecutable();
+          return;
+        }
+        await this.validateWebmExecutable('libvpx-vp9');
+        if (output.audio) await this.validateWebmExecutable('libopus');
+        if (output.transparent) {
+          const staging = await mkdtemp(path.join(tmpdir(), 'panda-webm-check-'));
+          try { await this.ensureWebmAlpha(staging); }
+          finally { await rm(staging, { recursive: true, force: true }); }
+        }
+      })();
+      this.verifiedWorkbenchCodecs.set(cacheKey, validation);
+      void validation.catch(() => { this.verifiedWorkbenchCodecs.delete(cacheKey); });
+    }
+    await validation;
   }
 
   private webmAlphaVerified = false;

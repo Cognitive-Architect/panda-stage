@@ -3056,17 +3056,6 @@ export function EditorShell(): React.JSX.Element {
     }
   };
 
-  const beginPreferredExport = (): void => {
-    const snapshot = editorProjectStore.getSnapshot();
-    const preferences = snapshot?.project.exportPreferences;
-    if (!preferences || preferences.format === 'mp4' || preferences.format === 'webm' || preferences.format === 'gif') { void beginFormalExportFlow(); return; }
-    const spriteSheet = preferences.format === 'sprite-sheet';
-    const shotId = shotStore.getCurrentShotId();
-    if (!shotId || preferences.rangeMode === 'range') { setExportOptionsOpen(true); return; }
-    void beginFormalExportFlow({ shotId, transparent: spriteSheet || preferences.transparent,
-      ...(spriteSheet ? { spriteSheet: true } : {}) });
-  };
-
   const confirmExportOptions = (preferences: ExportPreferences, pngSequence: PngSequenceOptions | undefined, scope: ExportScope, output: ExportOutputConfiguration): void => {
     const snapshot = editorProjectStore.getSnapshot();
     if (!snapshot) return;
@@ -3081,7 +3070,7 @@ export function EditorShell(): React.JSX.Element {
       setExportSurfaceOpen(true);
       return;
     }
-    beginPreferredExport();
+    openNewExportSettings();
   };
 
   const cancelExportTask = async (): Promise<void> => {
@@ -3256,10 +3245,6 @@ export function EditorShell(): React.JSX.Element {
     setExportFromPreview('project');
     setExportOptionsOpen(true);
   };
-  const retryCurrentExportContent = (): void => {
-    if (!exportTaskIsActive(exportTaskRef.current)) beginPreferredExport();
-  };
-
   const revealExportOutput = async (openFile?: true): Promise<void> => {
     const jobId = exportTaskRef.current.jobId;
     if (!jobId) return;
@@ -3808,7 +3793,7 @@ export function EditorShell(): React.JSX.Element {
             {genesisTaskFeedback}
             <ExportTaskSurface
               onCancel={() => void cancelExportTask()}
-              onRetryCurrentContent={retryCurrentExportContent}
+              onRetryCurrentContent={openNewExportSettings}
               onStartNewExport={openNewExportSettings}
               onHide={() => setExportSurfaceOpen(false)}
               onRetrySameSnapshot={() => void retrySameExportSnapshot()}
@@ -3853,7 +3838,7 @@ export function EditorShell(): React.JSX.Element {
                     onOpenTool={openCreativeTool}
                     playbackStatus={editorPlayback.status} playbackAvailable={editorPlaybackAvailable}
                     onPlaybackToggle={editorPlayback.toggle} onPlaybackStep={editorPlayback.step}
-                    onExportSettings={() => { setExportFromPreview('project'); setExportOptionsOpen(true); }}
+                    onExportSettings={onExportVideo}
                     onCanvasView={(mode) => {
                       workbench.current?.show('stage');
                       canvasViewportStore.setMode(mode);

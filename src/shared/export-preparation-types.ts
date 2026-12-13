@@ -127,6 +127,15 @@ export const PngSequenceOptionsSchema = z.object({
 
 export type PngSequenceOptions = z.infer<typeof PngSequenceOptionsSchema>;
 
+export const ExportWorkbenchProbeRequestSchema = z.object({
+  format: ExportVideoFormatSchema,
+  output: ExportOutputConfigurationSchema,
+}).strict();
+export const ExportWorkbenchProbeResponseSchema = z.discriminatedUnion('ok', [
+  z.object({ ok: z.literal(true) }).strict(),
+  z.object({ ok: z.literal(false), problem: z.string().min(1).max(500) }).strict(),
+]);
+
 export const ExportPreparationSelectOutputRequestSchema = z
   .object({
     projectRoot: FileSystemPathSchema,
@@ -179,7 +188,7 @@ export const ExportPreparationSelectOutputResponseSchema = z.discriminatedUnion(
         status: z.literal('selected'),
         selectionId: z.uuid(),
         fileName: z.string().trim().min(1).max(500),
-        overwriteApproved: z.literal(false),
+        overwriteApproved: z.boolean(),
       })
       .strict(),
     z
@@ -403,7 +412,7 @@ export const ExportPreparationCandidateSchema = z
         selectionId: z.uuid(),
         targetPath: FileSystemPathSchema,
         fileName: z.string().trim().min(1).max(500),
-        overwriteApproved: z.literal(false),
+        overwriteApproved: z.boolean(),
         targetIdentity: ExportOutputTargetIdentitySchema.nullable(),
       })
       .strict(),

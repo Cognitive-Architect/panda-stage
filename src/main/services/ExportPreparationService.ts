@@ -74,6 +74,8 @@ export interface ExportPreparationServiceOptions {
   getCurrentProjectSnapshot: (
     projectRoot: string,
   ) => TrackedProjectSnapshot | null;
+  validateVideoOutput?: (format: import('../../shared/export-output-profile').ExportVideoFormat,
+    output: import('../../shared/export-output-profile').ExportOutputConfiguration) => Promise<void>;
   assertFormalOutputLocation?: (outputPath: string) => Promise<void>;
   fileStore?: ExportPreparationFileStore;
   mediaReader?: ExportPreparationMediaReader;
@@ -239,6 +241,7 @@ export class ExportPreparationService {
   async selectOutput(
     request: ExportPreparationSelectOutputRequest,
     selectedPath: string | null,
+    confirmReplace?: (canonicalPath: string) => Promise<boolean>,
   ): Promise<ExportPreparationSelectOutputResponse> {
     await this.pruneExpiredCandidates();
     if (this.activeExportSnapshots.size > 0) {
@@ -295,7 +298,7 @@ export class ExportPreparationService {
         return { status: 'blocked', issue: this.outputChangedIssue() };
       }
       const target = await captureTargetIdentity(selectedPath, Boolean(request.pngSequence));
-      if (target.identity !== null) {
+      if (target.identity !== null && (request.pngSequence || !confirmReplace)) {
         return { status: 'blocked', issue: this.outputExistsIssue() };
       }
       try {
@@ -325,6 +328,21 @@ export class ExportPreparationService {
         pngSequence: request.pngSequence,
         videoFormat,
       };
+      if (target.identity) {
+        if (await outputConflictsWithProject(selection, current.project)) {
+          return { status: 'blocked', issue: this.outputChangedIssue() };
+        }
+        if (!await confirmReplace!(target.canonicalPath)) return { status: 'cancelled' };
+        const afterConfirmation = this.currentProject(request.projectRoot);
+        if (afterConfirmation?.openInstanceId !== request.openInstanceId || afterConfirmation?.project.id !== request.projectId ||
+            this.activePreparation || this.activeExportSnapshots.size > 0) {
+          return { status: 'blocked', issue: this.sessionChangedIssue() };
+        }
+        if (!sameTarget(selection, await captureTargetIdentity(target.canonicalPath))) {
+          return { status: 'blocked', issue: this.outputChangedIssue() };
+        }
+        selection.overwriteApproved = true;
+      }
       if (request.snapshotId) {
         const stored = this.candidates.get(request.snapshotId);
         if (!stored) {
@@ -362,7 +380,7 @@ export class ExportPreparationService {
             selectionId,
             targetPath: selection.targetPath,
             fileName,
-            overwriteApproved: false,
+            overwriteApproved: selection.overwriteApproved,
             targetIdentity: target.identity,
           },
         }) as ExportPreparationCandidate;
@@ -375,7 +393,7 @@ export class ExportPreparationService {
         status: 'selected',
         selectionId,
         fileName,
-        overwriteApproved: false,
+        overwriteApproved: selection.overwriteApproved,
       };
     } catch (error) {
       return {
@@ -565,6 +583,10 @@ export class ExportPreparationService {
         : selection.pngSequence ? EXPORT_PREPARATION_RENDER_SETTINGS
           : freezeVideoOutputProfile(selection.videoFormat ?? 'mp4', request.videoOutput, request.gifLoop ?? project.exportPreferences?.gifLoop);
       if (scope) formalFrameCount(scope.durationMs, renderSettings.fps);
+      if (request.output && !selection.pngSequence) {
+        await this.options.validateVideoOutput?.(selection.videoFormat ?? 'mp4', request.output);
+        this.throwIfCancelled(active);
+      }
       const sequence = selection.pngSequence ? planPngSequenceFrames(project, selection.pngSequence, request.scope, renderSettings.fps) : undefined;
       const selectedShots = scope?.shots ?? sequence?.shots ?? project.shots;
       const imagesOnly = Boolean(selection.pngSequence) || selection.videoFormat === 'gif' || request.output?.audio === false;
@@ -1589,7 +1611,13 @@ async function outputConflictsWithProject(
     path.resolve(selection.projectRoot),
   );
   const projectFile = path.resolve(projectRoot, 'project.json');
-  if (samePath(projectFile, selection.targetPath)) return true;
+  const aliasesExistingTarget = async (candidate: string): Promise<boolean> => {
+    if (!selection.targetIdentity) return false;
+    const identity = await stat(candidate, { bigint: true }).catch(() => null);
+    return identity?.dev.toString(16) === selection.targetIdentity.volumeId &&
+      identity?.ino.toString(16) === selection.targetIdentity.fileId;
+  };
+  if (samePath(projectFile, selection.targetPath) || await aliasesExistingTarget(projectFile)) return true;
   for (const asset of project.assets) {
     const declaredPath = path.resolve(projectRoot, asset.relativePath);
     if (samePath(declaredPath, selection.targetPath)) return true;
@@ -1597,7 +1625,7 @@ async function outputConflictsWithProject(
       projectRoot,
       asset.relativePath,
     );
-    if (sourcePath && samePath(sourcePath, selection.targetPath)) return true;
+    if (sourcePath && (samePath(sourcePath, selection.targetPath) || await aliasesExistingTarget(sourcePath))) return true;
   }
   return false;
 }

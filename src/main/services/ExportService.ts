@@ -1162,7 +1162,7 @@ export class ExportService {
     const exportScope = input.candidate.scope;
     const range = exportScope ? resolveExportScope(project, exportScope) : null;
     const durationMs = range?.durationMs ?? projectDurationMs(project);
-    const outputPath = input.candidate.outputIntent.targetPath;
+    const { targetPath: outputPath, overwriteApproved, targetIdentity } = input.candidate.outputIntent;
     let jobDirectory: string | null = null;
     let finalOutputStagingPath: string | null = null;
     let rendererPrepared = false;
@@ -1172,8 +1172,10 @@ export class ExportService {
 
     try {
       await assertOutputTargetUnchanged();
+      const canReplace = Boolean(overwriteApproved && targetIdentity && this.fileSystem.commitFormalOutputReplacement);
+      if (overwriteApproved && !canReplace) throw new Error('当前输出位置不支持安全覆盖，请另存。');
       const resolvedOutputPath = await this.fileSystem.prepareFormalOutput(
-        outputPath,
+        outputPath, ...(canReplace ? [true] as const : []),
       );
       finalOutputStagingPath = this.fileSystem.createFinalOutputStagingPath(
         active.jobId,
@@ -1330,10 +1332,14 @@ export class ExportService {
       active.acceptsCancellation = false;
       this.emit(record);
       await assertOutputTargetUnchanged();
-      await this.fileSystem.commitFormalOutputNoReplace(
-        finalOutputStagingPath,
-        resolvedOutputPath,
-      );
+      if (canReplace && targetIdentity) {
+        const warning = await this.fileSystem.commitFormalOutputReplacement!(
+          finalOutputStagingPath, resolvedOutputPath, targetIdentity,
+        );
+        if (warning) record.diagnostics = [...(record.diagnostics ?? []), warning];
+      } else {
+        await this.fileSystem.commitFormalOutputNoReplace(finalOutputStagingPath, resolvedOutputPath);
+      }
       finalOutputStagingPath = null;
       this.completedOutputPaths.set(active.jobId, resolvedOutputPath);
       record.status = 'completed';

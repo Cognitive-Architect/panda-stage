@@ -560,7 +560,7 @@ describe('product preview overlay contract', () => {
     const overlay = readSource(OVERLAY_PATH);
 
     expect(overlay).toContain('const audioInput = useMemo(');
-    expect(overlay).toContain('const audioController = useProductPreviewAudio(audioInput);');
+    expect(overlay).toContain('const audioController = useProductPreviewAudio(outputLayerId ? null : audioInput);');
     const audio = readSource(AUDIO_PATH);
     expect(audio).toContain('private planFor(');
     expect(audio).toContain('const position = this.masterPosition(snapshot, input);');

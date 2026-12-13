@@ -195,6 +195,7 @@ const pandaStageApi = {
       subscribeStrict(IPC_CHANNELS.EXPORT_JOB_UPDATE, ExportJobUpdateSchema.parse, callback),
   },
   exportPreparation: {
+    probe: invokeContract(exportPreparationInvoke.probe),
     selectOutput: invokeContract(exportPreparationInvoke.selectOutput),
     prepare: async (rawRequest: Parameters<typeof prepareExport>[0]) => {
       const result = await prepareExport(rawRequest);

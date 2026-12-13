@@ -1,3 +1,5 @@
+import { evaluateExportShotAtTime, selectExportDrawingLayers } from '../../export-renderer/evaluateExportShotAtTime';
+import { scopeShotForLayerExport } from '../../shared/export-types';
 import { resolveActiveSubtitleCaptions } from '../../shared/preview/dialogue-subtitle';
 /**
  * Stage 1B product preview overlay.
@@ -109,6 +111,7 @@ export interface ProductPreviewOverlayProps {
   onExport?(range: ProductPreviewRange): void;
   embedded?: boolean;
   previewClip?: { startMs: number; endMs: number };
+  outputLayerId?: string;
   previewGeometry?: { width: number; height: number; fit: 'fit' | 'crop'; transparent: boolean; background?: string };
   onPosition?(timeMs: number): void;
 }
@@ -134,6 +137,7 @@ export function ProductPreviewOverlay({
   embedded = false,
   previewClip,
   previewGeometry,
+  outputLayerId,
   onPosition,
 }: ProductPreviewOverlayProps): React.JSX.Element {
   const project = draftProject ?? formalProject;
@@ -279,7 +283,7 @@ export function ProductPreviewOverlay({
   );
   const audioInputRef = useRef(audioInput);
   audioInputRef.current = audioInput;
-  const audioController = useProductPreviewAudio(audioInput);
+  const audioController = useProductPreviewAudio(outputLayerId ? null : audioInput);
   const audioWarning = audioController.warning;
 
   const commitTransportState = useCallback(
@@ -618,26 +622,28 @@ export function ProductPreviewOverlay({
     () => {
       if (!shot) return null;
       const startedAt = previewDiagnosticNow();
-      const evaluated = evaluateShotAtTime(shot, activeShotTimeMs, project);
+      const evaluated = outputLayerId
+        ? selectExportDrawingLayers(evaluateExportShotAtTime(project, shot, activeShotTimeMs, undefined, dialogueSilence, outputLayerId))
+        : evaluateShotAtTime(shot, activeShotTimeMs, project);
       recordPreviewDuration('evaluate-shot', startedAt, {
         timeMs: activeShotTimeMs,
         layerCount: evaluated.layers.length,
       });
       return evaluated;
     },
-    [activeShotTimeMs, project, shot],
+    [activeShotTimeMs, dialogueSilence, outputLayerId, project, shot],
   );
-  const activeCue = evaluatedShot
+  const activeCue = !outputLayerId && evaluatedShot
     ? evaluateSubtitleAtTime(cues, evaluatedShot.timeMs)
     : null;
   const cameraPlan = useMemo(
-    () => shot ? prepareShotCamera(project, shot, autoCameraEnabled ? 'speaker-focus' : 'static') : null,
-    [project, shot, autoCameraEnabled],
+    () => shot && !outputLayerId ? prepareShotCamera(project, shot, autoCameraEnabled ? 'speaker-focus' : 'static') : null,
+    [project, shot, autoCameraEnabled, outputLayerId],
   );
   const camera = cameraPlan?.(activeShotTimeMs);
   const renderedShot = useMemo(
     () => {
-      if (!shot || !evaluatedShot) return evaluatedShot;
+      if (!shot || !evaluatedShot || outputLayerId) return evaluatedShot;
       const startedAt = previewDiagnosticNow();
       const projected = projectProductPreviewDialogue(
         project,
@@ -651,13 +657,13 @@ export function ProductPreviewOverlay({
       });
       return projected;
     },
-    [dialogueSilence, evaluatedShot, project, shot],
+    [dialogueSilence, evaluatedShot, outputLayerId, project, shot],
   );
   const caption = activeCue?.text ?? null;
   const captionStyle = resolveProductPreviewSubtitleStyle(project, activeCue);
-  const captions = useMemo(() => evaluatedShot ? resolveActiveSubtitleCaptions(
+  const captions = useMemo(() => !outputLayerId && evaluatedShot ? resolveActiveSubtitleCaptions(
     project.subtitleStyles, cues, evaluatedShot.timeMs, shot ?? undefined, project.characters,
-  ) : [], [project.subtitleStyles, project.characters, cues, evaluatedShot, shot]);
+  ) : [], [project.subtitleStyles, project.characters, cues, evaluatedShot, outputLayerId, shot]);
   const imagePlan = useMemo<ReturnType<typeof buildProductPreviewImagePlan>>(
     () => {
       if (!shot || !renderedShot) {
@@ -670,13 +676,13 @@ export function ProductPreviewOverlay({
         };
       }
       const startedAt = previewDiagnosticNow();
-      const plan = buildProductPreviewImagePlan(project, shot, renderedShot);
+      const plan = buildProductPreviewImagePlan(project, outputLayerId ? scopeShotForLayerExport(shot, outputLayerId).shot : shot, renderedShot);
       recordPreviewDuration('image-plan', startedAt, {
         timeMs: renderedShot.timeMs,
       });
       return plan;
     },
-    [assetIds, project, renderedShot, shot],
+    [assetIds, outputLayerId, project, renderedShot, shot],
   );
   const expressionFallbacks = imagePlan.expressionFallbacks ?? [];
   const isExpressionFallbackFailure = useCallback((failure: StageImageResourceFailure): boolean =>
@@ -983,6 +989,7 @@ export function ProductPreviewOverlay({
       aria-modal={embedded ? undefined : previewSurfaceActive}
       className="product-preview-overlay"
       data-preview-playing={String(playing)}
+      data-preview-output-layer={outputLayerId}
       data-embedded-preview={embedded}
       data-controls-hidden={fullscreen && controlsHidden}
       data-preview-range={range}

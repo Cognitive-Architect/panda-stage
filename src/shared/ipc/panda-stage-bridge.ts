@@ -125,6 +125,7 @@ export interface PandaStageBridge {
     onUpdate(callback: (update: ExportJobUpdate) => void): Unsubscribe;
   };
   readonly exportPreparation: {
+    probe: ContractInvoke<typeof exportPreparationInvoke.probe>;
     selectOutput: ContractInvoke<typeof exportPreparationInvoke.selectOutput>;
     /**
      * The response schema keeps `candidate.project` opaque; the adapter below

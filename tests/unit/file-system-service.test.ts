@@ -30,6 +30,30 @@ describe('FileSystemService Unicode paths and cleanup', () => {
     );
   });
 
+  it('replaces only the approved output identity and preserves a changed target', async () => {
+    const directory = await mkdtemp(path.join(os.tmpdir(), 'panda-safe-replace-'));
+    temporaryRoots.push(directory);
+    const fs = new FileSystemService(directory, {
+      inspectWindowsVolume: async () => ({ driveType: 'Fixed', fileSystem: 'NTFS' }),
+    });
+    const target = path.join(directory, 'out.mp4');
+    const staging = path.join(directory, 'staged.mp4');
+    await writeFile(target, 'old');
+    await writeFile(staging, 'validated candidate');
+    const details = await stat(target, { bigint: true });
+    const identity = { canonicalPath: target, fileId: details.ino.toString(16), volumeId: details.dev.toString(16),
+      sizeBytes: details.size.toString(), modifiedTimeNs: details.mtimeNs.toString(), changedTimeNs: details.ctimeNs.toString() };
+    await writeFile(target, 'concurrent edit');
+    await expect(fs.commitFormalOutputReplacement(staging, target, identity)).rejects.toThrow('OUTPUT_TARGET_CHANGED');
+    expect(await readFile(target, 'utf8')).toBe('concurrent edit');
+    expect(await readFile(staging, 'utf8')).toBe('validated candidate');
+    const current = await stat(target, { bigint: true });
+    await fs.commitFormalOutputReplacement(staging, target, { ...identity, sizeBytes: current.size.toString(),
+      modifiedTimeNs: current.mtimeNs.toString(), changedTimeNs: current.ctimeNs.toString() });
+    expect(await readFile(target, 'utf8')).toBe('validated candidate');
+    expect(await readdir(directory)).toEqual(['out.mp4']);
+  });
+
   it('checks the 259-character Windows formal-output and staging-path boundaries', () => {
     const stagingAtLimitDirectory = `C:\\${'a'.repeat(158)}`;
     const stagingOverLimitDirectory = `C:\\${'a'.repeat(159)}`;

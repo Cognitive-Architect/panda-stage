@@ -69,7 +69,7 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, initial, p
   const gif = preferences.format === 'gif';
   const png = preferences.format === 'png-sequence' || spriteSheet;
   const ranged = scopeMode === 'range';
-  const layerId = spriteSheet && scopeMode === 'shot' && targetLayerId ? targetLayerId : undefined;
+  const layerId = spriteSheet && scopeMode === 'shot' && exportableLayers.some(layer => layer.id === targetLayerId) ? targetLayerId : undefined;
   const shotId = shot?.id;
   const scope = useMemo<ExportScope>(() => scopeMode === 'shot' && shotId
     ? { kind: 'shot', shotId }
@@ -126,8 +126,7 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, initial, p
     return () => { if (node?.open) node.close(); };
   }, []);
 
-  function begin(): void {
-    try {
+  function buildOutput() {
       const config = { ...output, transparent: alpha, audio: output.audio && !png && !gif,
         ...((png || gif) ? { videoBitrateKbps: undefined } : {}) };
       configureFormalOutput(config, png ? 'images' : preferences.format as 'mp4' | 'webm' | 'gif', preferences.gifLoop);
@@ -150,11 +149,41 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, initial, p
         if (spriteSheet && columns !== undefined) planSpriteSheetPages(totalFrames, config.width, config.height, { columns });
         if (!spriteSheet && !/^[a-zA-Z0-9_-]{1,60}$/u.test(filePrefix)) throw new Error('文件名前缀只接受英文字母、数字、下划线和短横线。');
       }
-      exportOutputPreference.write({ ...output, transparent: webmAlpha });
-      onExport(preferences, sequence, scope, config);
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : '无法开始导出。');
-    }
+      return { config, sequence };
+  }
+
+  const validation = (() => {
+    try { return { values: buildOutput(), problem: null }; }
+    catch (error) { return { values: null, problem: error instanceof Error ? error.message : '无法开始导出。' }; }
+  })();
+
+  const codecKey = validation.values && !png
+    ? JSON.stringify([preferences.format, validation.values.config.audio, validation.values.config.transparent]) : null;
+  const [codecStatus, setCodecStatus] = useState<{ key: string; problem: string | null }>();
+  const validatedOutput = validation.values?.config;
+  const latestOutput = useRef(validatedOutput);
+  latestOutput.current = validatedOutput;
+  const outputFormat = preferences.format;
+  useEffect(() => {
+    const probe = window.pandaStage?.exportPreparation?.probe;
+    const config = latestOutput.current;
+    if (!codecKey || !config || !probe || outputFormat === 'png-sequence' || outputFormat === 'sprite-sheet') return;
+    let current = true;
+    void probe({ format: outputFormat, output: config }).then(result => {
+      if (current) setCodecStatus({ key: codecKey, problem: result.ok ? null : result.problem });
+    }).catch(() => {
+      if (current) setCodecStatus({ key: codecKey, problem: '无法核对编码能力，请重新打开导出设置后重试。' });
+    });
+    return () => { current = false; };
+  }, [codecKey, outputFormat]);
+  const codecProblem = codecKey && codecStatus?.key === codecKey ? codecStatus.problem : null;
+  const codecPending = Boolean(codecKey && window.pandaStage?.exportPreparation?.probe && codecStatus?.key !== codecKey);
+
+  function begin(): void {
+    if (!validation.values || codecProblem || codecPending) return;
+    const { config, sequence } = validation.values;
+    exportOutputPreference.write({ ...output, transparent: webmAlpha });
+    onExport(preferences, sequence, scope, config);
   }
 
   return <dialog ref={dialog} className="export-options-dialog" aria-labelledby="export-options-title"
@@ -164,7 +193,8 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, initial, p
       <div className="export-options-workbench">
       <div className="export-options-preview">
         <ProductPreviewOverlay
-          key={scope.kind === 'shot' ? `shot:${shotId}` : 'project'}
+          key={scope.kind === 'shot' ? `shot:${shotId}:${layerId ?? ''}` : 'project'}
+          outputLayerId={layerId}
           project={project} projectRoot={projectRoot} shotId={shotId ?? null}
           embedded surfaceActive initialRange={scope.kind === 'shot' ? 'shot' : 'project'}
           initialTimeMs={previewClip?.startMs ?? 0} previewClip={previewClip}
@@ -284,12 +314,13 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, initial, p
         {(remainder.length > 0 || (health?.key === scopeKey && health.project === project && health.missing.length > 0)) &&
           <Button type="button" variant="secondary" onClick={onOpenCompletion}>前往素材库</Button>}
       </div>}
-      {error ? <p role="alert">{error}</p> : null}
+      {validation.problem || codecProblem || error ? <p role="alert">{validation.problem ?? codecProblem ?? error}</p> : null}
+      {codecPending && <small role="status">正在检查编码能力…</small>}
       </div>
       </div>
       <div className="export-options-actions">
         <Button type="button" onClick={onCancel} variant="secondary">取消</Button>
-        <Button type="submit">选择输出位置</Button>
+        <Button type="submit" disabled={!validation.values || !!codecProblem || codecPending}>选择输出位置</Button>
       </div>
     </form>
   </dialog>;
