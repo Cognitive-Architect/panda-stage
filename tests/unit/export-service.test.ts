@@ -314,7 +314,7 @@ it('assembles a pair from the formal ranged schedule, and leaves no output when 
   }
 });
 
-it('exports contiguous Shot-local PNG frames without FFmpeg and retains a marked partial sequence on cancel', async () => {
+it('exports contiguous Shot-local PNG frames and never publishes an interrupted sequence', async () => {
   const parent = await mkdtemp(path.join(tmpdir(), 'panda-png-sequence-'));
   const existing = path.join(parent, 'existing.txt');
   const output = path.join(parent, 'frames');
@@ -342,15 +342,16 @@ it('exports contiguous Shot-local PNG frames without FFmpeg and retains a marked
     expect(await readdir(output)).toEqual(['frame_000000.png', 'frame_000001.png']);
 
     const cancelOnFirst = service.subscribe((update) => {
-      if (update.outputPath === partial && update.completedFrames === 1 && update.status === 'running') service.cancelJob(update.jobId);
+      if (update.completedFrames === 1 && update.status === 'running') service.cancelJob(update.jobId);
     });
     const incomplete = service.startPngSequenceExport(frozen(partial, false), assertTarget);
     await expect(incomplete.completion).rejects.toBeInstanceOf(ExportJobError);
     cancelOnFirst();
     expect(renderer.formalLoads.at(-1)?.solidClear).toBe(true);
-    expect(service.getJob(incomplete.jobId)).toMatchObject({ status: 'cancelled', completedFrames: 1, incomplete: true, outputPath: partial });
-    expect(JSON.parse(await readFile(path.join(partial, 'incomplete.json'), 'utf8'))).toMatchObject({ status: 'cancelled', completedFrames: 1 });
-    expect(await readdir(partial)).toEqual(['frame_000000.png', 'incomplete.json']);
+    expect(service.getJob(incomplete.jobId)).toMatchObject({ status: 'cancelled', completedFrames: 1 });
+    await expect(readdir(partial)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect((await readdir(parent)).sort()).toEqual(['existing.txt', 'frames']);
+    expect(await readFile(existing, 'utf8')).toBe('owned by the user');
   } finally {
     for (const directory of [output, partial]) {
       const files = await readdir(directory).catch(() => []);

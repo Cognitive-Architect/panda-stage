@@ -1,5 +1,6 @@
+import { PassThrough, type Readable } from 'node:stream';
 import { randomUUID } from 'node:crypto';
-import { copyFile, mkdir, open, rmdir, unlink, writeFile } from 'node:fs/promises';
+import { copyFile, link, lstat, mkdir, mkdtemp, open, opendir, rm, rmdir, unlink, writeFile } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import path from 'node:path';
 import { projectDurationMs } from '../../domain/selectors/projectDuration';
@@ -85,6 +86,9 @@ export interface FullProbeMediaAdapter {
     },
     signal?: AbortSignal,
   ): Promise<unknown>;
+  encodePngStream?(request: {
+    outputPath: string; fps: number; frameCount: number; quality?: 'standard' | 'high' | 'compact';
+  }, input: Readable, signal?: AbortSignal): Promise<void>;
   encodeSpriteSheet?(request: {
     framesDirectory: string;
     outputPath: string;
@@ -418,29 +422,29 @@ export class ExportService {
     assertOutputTargetUnchanged: () => Promise<void>): Promise<{ outputPath: string }> {
     const record = this.requireJob(active.jobId);
     const outputPath = input.candidate.outputIntent.targetPath;
-    const marker = path.join(outputPath, 'incomplete.json');
-    let ownsOutput = false;
-    let ownsMarker = false;
+    let staging: string | null = null;
     let rendererPrepared = false;
     try {
       await assertOutputTargetUnchanged();
       this.throwIfCancelled(active);
-      await mkdir(outputPath);
-      ownsOutput = true;
-      record.outputPath = outputPath;
-      record.incomplete = true;
-      await writeFile(marker, JSON.stringify({ status: 'incomplete', totalFrames: record.totalFrames }), { flag: 'wx' });
-      ownsMarker = true;
-      this.throwIfCancelled(active);
+      staging = await mkdtemp(path.join(path.dirname(outputPath), '.panda-png-'));
       await this.renderer.prepareJob?.('formal');
       rendererPrepared = true;
-      await this.renderPngExportFrames(active, record, input, schedule, outputPath,
-        (fileName, bytes) => writeNewPngFrame(path.join(outputPath, fileName), bytes));
+      const prefix = input.candidate.pngSequence?.filePrefix ?? 'frame';
+      const directory = staging;
+      await this.renderPngExportFrames(active, record, input, schedule, directory,
+        (fileName, bytes) => writeNewPngFrame(path.join(directory, prefix + fileName.slice('frame'.length)), bytes));
+      await assertOutputTargetUnchanged();
       this.throwIfCancelled(active);
       active.acceptsCancellation = false;
       record.phase = 'committing';
       this.emit(record);
-      await unlink(marker);
+      await publishPreparedPngDirectory(directory, outputPath);
+      await rm(directory, { recursive: true, force: true }).catch(error => {
+        record.diagnostics = [...(record.diagnostics ?? []), `导出已完成；可清理暂存目录 ${directory}：${this.errorMessage(error)}`];
+      });
+      staging = null;
+      record.outputPath = outputPath;
       record.incomplete = false;
       record.status = 'completed';
       record.phase = 'finished';
@@ -448,18 +452,13 @@ export class ExportService {
       this.emit(record);
       return { outputPath };
     } catch (error) {
+      let residue: string | null = null;
+      if (staging) await rm(staging, { recursive: true, force: true }).catch(() => { residue = staging; });
       const cancelled = active.controller.signal.aborted;
       record.status = cancelled ? 'cancelled' : 'failed';
       record.phase = 'finished';
       record.error = cancelled ? 'PNG 序列导出已取消。' : `PNG 序列导出失败：${this.errorMessage(error)}`;
-      if (ownsOutput) {
-        this.completedOutputPaths.set(active.jobId, outputPath);
-        record.error += `保留 ${record.completedFrames}/${record.totalFrames} 帧。`;
-      }
-      if (ownsMarker) {
-        await writeFile(marker, JSON.stringify({ status: record.status, completedFrames: record.completedFrames,
-          totalFrames: record.totalFrames }, null, 2)).catch(() => undefined);
-      }
+      if (residue) record.error += `无法清理暂存目录：${residue}。`;
       this.emit(record);
       throw new ExportJobError(active.jobId, record.error, { cause: error });
     } finally {
@@ -1159,6 +1158,9 @@ export class ExportService {
     let jobDirectory: string | null = null;
     let finalOutputStagingPath: string | null = null;
     let rendererPrepared = false;
+    let pipe: PassThrough | undefined;
+    let pipeCompletion: Promise<void> | undefined;
+    let pipeError: unknown;
 
     try {
       await assertOutputTargetUnchanged();
@@ -1192,6 +1194,22 @@ export class ExportService {
       );
       this.throwIfCancelled(active);
 
+      const silentVideoPath = audioMixPlan
+        ? path.join(jobDirectory, 'formal-silent.' + ('format' in settings ? settings.format : 'mp4'))
+        : finalOutputStagingPath;
+      const quality = 'quality' in settings ? settings.quality : undefined;
+      if (exportScope && !gif && adapter.encodePngStream) {
+        const inlet = new PassThrough({ highWaterMark: 64 * 1024 });
+        pipe = inlet;
+        inlet.on('error', () => {});
+        pipeCompletion = adapter.encodePngStream({
+          outputPath: silentVideoPath, fps: settings.fps, frameCount: record.totalFrames, quality,
+        }, inlet, active.controller.signal).catch(error => {
+          pipeError = error;
+          inlet.destroy(error instanceof Error ? error : new Error(String(error)));
+        });
+      }
+
       const render = await this.renderFrames(
         active,
         record,
@@ -1214,8 +1232,12 @@ export class ExportService {
         exportScope ? {
           frames: iterateScopedExportFrames(project, exportScope, settings.fps),
           totalFrames: record.totalFrames,
-          maxPendingWrites: MAX_PENDING_FRAMES,
-          write: (fileName, bytes) => this.fileSystem.writeFrame(jobDirectory!, fileName, bytes),
+          maxPendingWrites: pipe ? 1 : MAX_PENDING_FRAMES,
+          write: (fileName, bytes) => pipe
+            ? new Promise<void>((resolve, reject) => {
+              pipe!.write(bytes, error => error ? reject(pipeError ?? error) : resolve());
+            })
+            : this.fileSystem.writeFrame(jobDirectory!, fileName, bytes),
         } : undefined,
         videoSupply,
       );
@@ -1223,21 +1245,18 @@ export class ExportService {
 
       record.phase = 'encoding';
       this.emit(record);
-      const silentVideoPath = audioMixPlan
-        ? path.join(jobDirectory, 'formal-silent.' + ('format' in input.candidate.renderSettings
-          ? input.candidate.renderSettings.format : 'mp4'))
-        : finalOutputStagingPath;
-      await adapter.encodePngSequence(
-        {
-          framesDirectory: jobDirectory,
-          outputPath: silentVideoPath,
-          fps: input.candidate.renderSettings.fps,
-          ...(gif ? { gifLoop: gif.loop } : {}),
-          ...('quality' in settings ? { quality: settings.quality } : {}),
-          overwrite: false,
-        },
-        active.controller.signal,
-      );
+      if (pipe) {
+        pipe.end();
+        await pipeCompletion;
+        if (pipeError) throw pipeError;
+      } else {
+        await adapter.encodePngSequence(
+          { framesDirectory: jobDirectory, outputPath: silentVideoPath, fps: settings.fps,
+            ...(gif ? { gifLoop: gif.loop } : {}),
+            ...(quality ? { quality } : {}), overwrite: false },
+          active.controller.signal,
+        );
+      }
       this.throwIfCancelled(active);
 
       if (audioMixPlan) {
@@ -1297,6 +1316,8 @@ export class ExportService {
         render,
       };
     } catch (error) {
+      pipe?.destroy(error instanceof Error ? error : new Error(String(error)));
+      await pipeCompletion;
       let failure = error;
       if (finalOutputStagingPath) {
         try {
@@ -1860,6 +1881,31 @@ async function assertSpriteSheetPng(filePath: string, width: number, height: num
     }
   } finally {
     await handle.close();
+  }
+}
+
+/** Reserve a new directory without replacing an existing path, and publish only completed frames. */
+async function publishPreparedPngDirectory(staging: string, output: string): Promise<void> {
+  await mkdir(output);
+  const published: string[] = [];
+  try {
+    for await (const entry of await opendir(staging)) {
+      if (!entry.isFile() || !entry.name.endsWith('.png')) continue;
+      await link(path.join(staging, entry.name), path.join(output, entry.name));
+      published.push(entry.name);
+    }
+  } catch (error) {
+    const failures: unknown[] = [];
+    for (const name of published) {
+      try {
+        const staged = await lstat(path.join(staging, name));
+        const target = await lstat(path.join(output, name));
+        if (staged.dev === target.dev && staged.ino === target.ino) await unlink(path.join(output, name));
+      } catch (failure) { failures.push(failure); }
+    }
+    await rmdir(output).catch(failure => failures.push(failure));
+    if (failures.length > 0) throw new AggregateError([error, ...failures], `无法完整发布或清理 PNG 输出目录：${output}`, { cause: error });
+    throw error;
   }
 }
 

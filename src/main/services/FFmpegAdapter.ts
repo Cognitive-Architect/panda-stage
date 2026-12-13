@@ -1,3 +1,5 @@
+import type { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { access, readdir, rename, rm, stat } from 'node:fs/promises';
@@ -56,6 +58,7 @@ export interface ProcessResult {
 export interface ProcessRunOptions {
   cwd?: string;
   signal?: AbortSignal;
+  input?: Readable;
 }
 
 export interface ProcessRunner {
@@ -182,7 +185,7 @@ export class NodeProcessRunner implements ProcessRunner {
       const child = spawn(executable, [...args], {
         cwd: options.cwd,
         shell: false,
-        stdio: ['ignore', 'pipe', 'pipe'],
+        stdio: [options.input ? 'pipe' : 'ignore', 'pipe', 'pipe'],
         windowsHide: true,
       });
       this.totalProcessesStarted += 1;
@@ -212,10 +215,15 @@ export class NodeProcessRunner implements ProcessRunner {
       } else {
         options.signal?.addEventListener('abort', abort, { once: true });
       }
-      child.stdout.on('data', (chunk: Buffer) => {
+      if (options.input && child.stdin) {
+        void pipeline(options.input, child.stdin, { signal: options.signal }).catch(() => {
+          if (!settled && child.exitCode === null && child.signalCode === null) abort();
+        });
+      }
+      child.stdout!.on('data', (chunk: Buffer) => {
         stdout = appendBounded(stdout, chunk);
       });
-      child.stderr.on('data', (chunk: Buffer) => {
+      child.stderr!.on('data', (chunk: Buffer) => {
         stderr = appendBounded(stderr, chunk);
       });
       child.once('error', finishReject);
@@ -1357,6 +1365,28 @@ export class FFmpegAdapter {
     }
   }
 
+  /** Encode an already ordered, backpressured PNG stream into a task-owned staging file. */
+  async encodePngStream(request: {
+    outputPath: string; fps: number; frameCount: number; quality?: 'standard' | 'high' | 'compact';
+  }, input: Readable, signal?: AbortSignal): Promise<void> {
+    const outputPath = path.resolve(request.outputPath);
+    const extension = path.extname(outputPath).toLowerCase();
+    if (extension !== '.mp4' && extension !== '.webm') throw new Error('视频流式编码仅支持 MP4 和 WebM。');
+    await this.assertOutputWritable(outputPath);
+    await this.assertOverwriteAllowed(outputPath, false);
+    if (extension === '.webm') await this.validateWebmExecutable('libvpx-vp9', signal);
+    else await this.validateExecutable(signal);
+    if (signal?.aborted) throw this.cancelledError(this.ffmpegPath, [], null, 'SIGTERM');
+    const args = this.buildEncodeArguments({
+      ...request, outputPath, overwrite: false, framesDirectory: '', inputPipe: true,
+    });
+    const result = await this.runProcess(this.ffmpegPath, args, { input, signal });
+    if (signal?.aborted) throw this.cancelledError(this.ffmpegPath, args, result.code, result.signal, result.stderr);
+    if (result.code !== 0) throw this.mapEncodeFailure(args, result);
+    const file = await stat(outputPath);
+    if (!file.isFile() || file.size === 0) throw new Error('流式编码未生成有效文件。');
+  }
+
   private buildEncodeArguments(request: {
     framesDirectory: string;
     outputPath: string;
@@ -1364,6 +1394,7 @@ export class FFmpegAdapter {
     overwrite: boolean;
     frameCount: number;
     gifLoop?: boolean;
+    inputPipe?: boolean;
     quality?: 'standard' | 'high' | 'compact';
   }, palettePath?: string): readonly string[] {
     const webm = path.extname(request.outputPath).toLowerCase() === '.webm';
@@ -1374,10 +1405,9 @@ export class FFmpegAdapter {
       'info',
       '-framerate',
       String(request.fps),
-      '-start_number',
-      '0',
-      '-i',
-      path.join(request.framesDirectory, 'frame_%06d.png'),
+      ...(request.inputPipe
+        ? ['-f', 'image2pipe', '-c:v', 'png', '-i', 'pipe:0']
+        : ['-start_number', '0', '-i', path.join(request.framesDirectory, 'frame_%06d.png')]),
     ];
     const output = ['-frames:v', String(request.frameCount), '-an'];
     if (palettePath) {

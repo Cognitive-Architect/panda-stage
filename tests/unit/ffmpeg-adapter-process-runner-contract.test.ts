@@ -1,3 +1,4 @@
+import { Readable } from 'node:stream';
 import { describe, expect, it } from 'vitest';
 import {
   FFmpegAdapter,
@@ -59,7 +60,7 @@ describe('NodeProcessRunner public surface', () => {
     const runner = new NodeProcessRunner();
     const result = await runner.run(process.execPath, [
       '-e',
-      "process.stdout.write('a'.repeat(300000) + 'END'); process.stderr.write('b'.repeat(300000) + 'ERR'); process.exit(0)",
+      "process.stdout.write('a'.repeat(300000) + 'END'); process.stderr.write('b'.repeat(300000) + 'ERR')",
     ]);
 
     expect(result.code).toBe(0);
@@ -67,6 +68,21 @@ describe('NodeProcessRunner public surface', () => {
     expect(result.stdout.endsWith('END')).toBe(true);
     expect(result.stderr.length).toBe(EXPECTED_MAX_CAPTURED_OUTPUT_CHARS);
     expect(result.stderr.endsWith('ERR')).toBe(true);
+  });
+
+  it('feeds ordered chunks through process stdin and joins after the final chunk', async () => {
+    const runner = new NodeProcessRunner();
+    async function* chunks() {
+      yield Buffer.from('part-one:');
+      yield Buffer.alloc(2_000_000, 'a');
+      yield Buffer.from(':part-three');
+    }
+    const result = await runner.run(process.execPath, [
+      '-e', "let total = 0, head = '', tail = ''; process.stdin.on('data', b => { total += b.length; if (!head) head = b.toString().slice(0, 9); tail = (tail + b.toString()).slice(-11) }); process.stdin.on('end', () => process.stdout.write(JSON.stringify({ total, head, tail })))",
+    ], { input: Readable.from(chunks()) });
+    expect(result.code).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual({ total: 2_000_020, head: 'part-one:', tail: ':part-three' });
+    expect(runner.getActiveProcesses()).toEqual([]);
   });
 
   it('tracks active processes with executable, args, and pid diagnostics', async () => {

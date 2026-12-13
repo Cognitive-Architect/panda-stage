@@ -1232,6 +1232,7 @@ export function EditorShell(): React.JSX.Element {
     ['selecting', 'preparing', 'starting', 'running', 'cancelling'].includes(task.status);
   const blockSessionChangeDuringExport = (
     allowPersistedFlaRecovery = false,
+    nativeClose = false,
   ): boolean => {
     if (flaCharacterCommitActiveRef.current && !allowPersistedFlaRecovery) {
       setStatus('角色保存仍待核对，请先查询同一保存编号后再关闭或切换工程。');
@@ -1239,6 +1240,8 @@ export function EditorShell(): React.JSX.Element {
     }
     const task = exportTaskRef.current;
     if (!exportTaskIsActive(task)) return false;
+    if (!nativeClose && task.snapshotId && task.jobId &&
+        (task.status === 'running' || task.status === 'cancelling')) return false;
     setExportSurfaceOpen(true);
     setExportTaskState({
       ...task,
@@ -1249,7 +1252,8 @@ export function EditorShell(): React.JSX.Element {
   };
   const clearExportTask = async (): Promise<void> => {
     const task = exportTaskRef.current;
-    if (task.snapshotId && !exportTaskIsActive(task)) {
+    if (exportTaskIsActive(task)) return;
+    if (task.snapshotId) {
       await window.pandaStage.exportPreparation.discard({
         snapshotId: task.snapshotId,
       });
@@ -1951,7 +1955,7 @@ export function EditorShell(): React.JSX.Element {
         });
         return;
       }
-      if (blockSessionChangeDuringExport(allowPersistedFlaRecoveryClose)) {
+      if (blockSessionChangeDuringExport(allowPersistedFlaRecoveryClose, true)) {
         const exportActive = exportTaskIsActive(exportTaskRef.current);
         safeFlaCharacterCloseArmedRef.current = null;
         window.pandaStage.nativeClose.respondSync({
@@ -3251,7 +3255,9 @@ export function EditorShell(): React.JSX.Element {
 
   const retryCurrentExportContent = (): void => {
     if (!exportTaskIsActive(exportTaskRef.current)) {
-      beginPreferredExport();
+      setExportSurfaceOpen(false);
+      setExportFromPreview('project');
+      setExportOptionsOpen(true);
     }
   };
 
