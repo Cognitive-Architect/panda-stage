@@ -89,6 +89,7 @@ export interface PandaStageBridge {
   };
   readonly projectResourceImport: {
     chooseSource: ContractInvoke<typeof projectResourceImportInvoke.chooseSource>;
+    readVisual: ContractInvoke<typeof projectResourceImportInvoke.readVisual>;
     preview: ContractInvoke<typeof projectResourceImportInvoke.preview>;
     apply: ContractInvoke<typeof projectResourceImportInvoke.apply>;
     readAppearance: ContractInvoke<typeof projectResourceImportInvoke.readAppearance>;

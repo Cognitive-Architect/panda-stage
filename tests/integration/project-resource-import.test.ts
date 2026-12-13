@@ -659,6 +659,46 @@ describe('ProjectResourceImportService integration', () => {
     expect(ProjectSchema.parse(JSON.parse(await readFile(targetDocument, 'utf8')))).toEqual(result.project);
   }, 30_000);
 
+  it('previews only selected-source visuals and renews the session for two consecutive imports', async () => {
+    const tempDir = await makeTempDir('panda-p71-renew-');
+    const source = await createSourceFixture(tempDir);
+    const projectService = new ProjectService();
+    const projectRoot = path.join(tempDir, 'target.pandastage');
+    const { project } = await projectService.create(projectRoot, { name: 'Target' });
+    let current = { project, revision: 0, openInstanceId: 42 };
+    const service = new ProjectResourceImportService({ projectService, getCurrentProjectSnapshot: () => current });
+    const context = () => ({ projectRoot, project: current.project, baseRevision: current.revision, openInstanceId: current.openInstanceId });
+    const chosen = await service.selectSourceProject(context(), source.sourceRoot);
+    if (!chosen.ok || chosen.status !== 'selected') throw new Error('expected source selection');
+    const background = { kind: 'image' as const, id: source.bgAssetId };
+    const prop = { kind: 'image' as const, id: source.propAssetId };
+    const sourceFile = path.join(source.sourceRoot, 'project.json');
+    const sourceBefore = await readFile(sourceFile, 'utf8');
+    const backgroundFile = source.sourceProject.assets.find((asset) => asset.id === background.id)!;
+    const image = await service.readResourceVisual({ projectRoot, sourceToken: chosen.sourceToken, resource: background });
+    expect(image).toMatchObject({ ok: true, visual: 'direct' });
+    if (!image.ok) throw new Error(image.message);
+    expect(Buffer.from(image.bytes)).toEqual(await readFile(path.join(source.sourceRoot, backgroundFile.relativePath)));
+    await expect(service.readResourceVisual({
+      projectRoot, sourceToken: chosen.sourceToken, resource: { kind: 'image', id: randomUUID() },
+    })).resolves.toMatchObject({ ok: false });
+    expect(await readdir(path.join(projectRoot, 'assets'))).toEqual([]);
+
+    const first = await service.importResources({ ...context(), sourceToken: chosen.sourceToken, resources: [background], continueSource: true });
+    expect(first.importedAssets).toHaveLength(1);
+    expect(first.continuation?.sourceToken).toBeDefined();
+    expect(first.continuation?.sourceToken).not.toBe(chosen.sourceToken);
+    current = { ...current, project: first.project, revision: first.savedRevision };
+    const next = { ...context(), sourceToken: first.continuation!.sourceToken, resources: [prop] };
+    expect(() => service.previewImport({ ...next, sourceToken: chosen.sourceToken })).toThrow();
+    expect(service.previewImport(next)).toMatchObject({ ok: true, issues: [] });
+    const second = await service.importResources({ ...next, continueSource: true });
+    expect(second.importedAssets).toHaveLength(1);
+    expect(second.project.assets).toHaveLength(2);
+    expect(await readFile(sourceFile, 'utf8')).toBe(sourceBefore);
+    expect((await projectService.openReadOnly(projectRoot)).project.assets).toHaveLength(2);
+  });
+
   it('imports Graphic character + background + prop, deduplicates shared Graphic, preserves unsaved target edits, and keeps source immutable', async () => {
     const tempDir = await makeTempDir('panda-wf05-');
     const source = await createSourceFixture(tempDir);

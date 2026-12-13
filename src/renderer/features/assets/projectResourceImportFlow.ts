@@ -1,6 +1,7 @@
 import type {
   ProjectResourceImportApplyRequest,
   ProjectResourceImportApplyResponse,
+  ProjectResourceImportContinuation,
   ProjectResourceImportReuseChoice,
   ProjectResourceImportSelection,
 } from '../../../shared/project-resource-import-api';
@@ -29,10 +30,12 @@ export type CrossProjectResourceImportCommitResult =
       createdShotIds: string[];
       /** Requested definition reuses that the formal transaction copied instead. */
       degradedReuseCount: number;
+      continuation?: ProjectResourceImportContinuation;
     }
   | {
       ok: false;
       message: string;
+      outcomeUnknown?: boolean;
     };
 
 /**
@@ -84,6 +87,7 @@ export async function commitCrossProjectResourceImport(options: {
   resources: readonly ProjectResourceImportSelection[];
   reuseIdenticalAssets: boolean;
   reuseDefinitions?: readonly ProjectResourceImportReuseChoice[];
+  continueSource?: boolean;
   api?: ProjectResourceImportApi;
   store?: EditorProjectStore;
 }): Promise<CrossProjectResourceImportCommitResult> {
@@ -109,6 +113,7 @@ export async function commitCrossProjectResourceImport(options: {
       baseRevision: snapshot.revision,
       openInstanceId,
       sourceToken: options.sourceToken,
+      ...(options.continueSource ? { continueSource: true } : {}),
       resources: [...options.resources],
       reuseIdenticalAssets: options.reuseIdenticalAssets,
       ...(options.reuseDefinitions && options.reuseDefinitions.length > 0
@@ -121,11 +126,13 @@ export async function commitCrossProjectResourceImport(options: {
     if (
       response.projectRoot !== lease.projectRoot ||
       response.projectId !== lease.projectId ||
-      response.baseRevision !== lease.revision
+      response.baseRevision !== lease.revision ||
+      (response.openInstanceId !== undefined && response.openInstanceId !== lease.openInstanceId)
     ) {
       return {
         ok: false,
-        message: '导入结果与当前打开的项目会话不匹配，请重试。',
+        message: '导入结果与当前打开的项目会话不匹配。请先检查目标项目，不要重复提交。',
+        outcomeUnknown: true,
       };
     }
     if (response.savedRevision !== lease.revision) {
@@ -158,11 +165,13 @@ export async function commitCrossProjectResourceImport(options: {
       createdShotCount: response.createdShotIds?.length ?? 0,
       createdShotIds: response.createdShotIds ?? [],
       degradedReuseCount,
+      ...(response.continuation ? { continuation: response.continuation } : {}),
     };
   } catch (error) {
     return {
       ok: false,
-      message: error instanceof Error ? error.message : '跨项目导入失败。',
+      message: error instanceof Error ? `导入结果无法确认：${error.message}` : '导入结果无法确认，请先检查目标项目。',
+      outcomeUnknown: true,
     };
   } finally {
     store.releaseProjectOperationLease(lease);

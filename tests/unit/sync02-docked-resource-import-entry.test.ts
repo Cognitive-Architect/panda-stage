@@ -290,7 +290,8 @@ describe('SYNC-02 docked resource bar import entries', () => {
     );
     expect(
       document.querySelector('[data-testid="project-resource-import-dialog"]'),
-    ).toBeNull();
+    ).not.toBeNull();
+    expect(document.body.textContent).toContain('重新选择来源可继续');
     expect(document.body.textContent).toContain(
       '已从“来源工程”导入：复用 2 个素材、1 个角色。',
     );

@@ -233,6 +233,29 @@ export type ProjectResourceImportPreviewResponse = z.infer<
   typeof ProjectResourceImportPreviewResponseSchema
 >;
 
+export const ProjectResourceImportContinuationSchema = z.strictObject({
+  sourceToken: IdSchema,
+  sourceProjectName: z.string().trim().min(1).max(300),
+  items: z.array(ProjectResourceImportOptionSchema).max(2_000),
+});
+export type ProjectResourceImportContinuation = z.infer<typeof ProjectResourceImportContinuationSchema>;
+
+export const ProjectResourceImportVisualRequestSchema = z.strictObject({
+  projectRoot: NonEmptyPathSchema,
+  sourceToken: IdSchema,
+  resource: ProjectResourceImportSelectionSchema,
+});
+export type ProjectResourceImportVisualRequest = z.infer<typeof ProjectResourceImportVisualRequestSchema>;
+export const ProjectResourceImportVisualResponseSchema = z.discriminatedUnion('ok', [
+  z.strictObject({ ok: z.literal(true),
+    bytes: z.instanceof(Uint8Array).refine((bytes) => bytes.byteLength > 0 && bytes.byteLength <= 16 * 1024 * 1024),
+    mimeType: z.enum(['image/png', 'image/jpeg', 'image/webp', 'image/gif', 'image/svg+xml']),
+    visual: z.enum(['direct', 'dependency']),
+  }),
+  z.strictObject({ ok: z.literal(false), message: z.string().trim().min(1).max(500) }),
+]);
+export type ProjectResourceImportVisualResponse = z.infer<typeof ProjectResourceImportVisualResponseSchema>;
+
 export const ProjectResourceImportApplyRequestSchema = z
   .object({
     projectRoot: NonEmptyPathSchema,
@@ -240,6 +263,7 @@ export const ProjectResourceImportApplyRequestSchema = z
     baseRevision: NonNegativeIntSchema,
     openInstanceId: NonNegativeIntSchema.optional(),
     sourceToken: IdSchema,
+    continueSource: z.boolean().optional(),
     resources: z.array(ProjectResourceImportSelectionSchema).min(1).max(100),
     reuseIdenticalAssets: z.boolean().optional(),
     reuseDefinitions: z
@@ -263,6 +287,7 @@ export const ProjectResourceImportApplyResponseSchema = z.union([
       baseRevision: NonNegativeIntSchema,
       savedRevision: NonNegativeIntSchema,
       sourceProjectName: z.string().trim().min(1).max(300),
+      continuation: ProjectResourceImportContinuationSchema.optional(),
       importedAssets: z.array(AssetSchema),
       reusedAssetIds: z.array(IdSchema),
       importedAnimations: z.array(ProjectAnimationDefinitionSchema),

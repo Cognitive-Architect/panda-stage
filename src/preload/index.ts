@@ -149,6 +149,7 @@ const pandaStageApi = {
   },
   projectResourceImport: {
     chooseSource: invokeContract(projectResourceImportInvoke.chooseSource),
+    readVisual: invokeContract(projectResourceImportInvoke.readVisual),
     preview: invokeContract(projectResourceImportInvoke.preview),
     apply: invokeContract(projectResourceImportInvoke.apply),
     readAppearance: invokeContract(projectResourceImportInvoke.readAppearance),

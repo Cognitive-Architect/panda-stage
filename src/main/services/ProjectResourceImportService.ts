@@ -31,6 +31,11 @@ import {
   type VoiceProfile,
 } from '../../domain';
 import {
+  ProjectResourceImportContinuationSchema,
+  ProjectResourceImportVisualResponseSchema,
+  type ProjectResourceImportContinuation,
+  type ProjectResourceImportVisualRequest,
+  type ProjectResourceImportVisualResponse,
   ProjectResourceImportApplyRequestSchema,
   ProjectResourceImportChooseRequestSchema,
   ProjectResourceImportChooseResponseSchema,
@@ -100,6 +105,7 @@ export interface ProjectResourceImportOperation {
   baseRevision: number;
   savedRevision: number;
   sourceProjectName: string;
+  continuation?: ProjectResourceImportContinuation;
   importedAssets: Asset[];
   reusedAssetIds: string[];
   importedAnimations: ProjectAnimationDefinition[];
@@ -314,6 +320,64 @@ export class ProjectResourceImportService {
     });
   }
 
+  async readResourceVisual(request: ProjectResourceImportVisualRequest): Promise<ProjectResourceImportVisualResponse> {
+    const target = this.pathService.resolve(request.projectRoot);
+    const session = this.getSelection(request.sourceToken);
+    const unavailable = (message: string): ProjectResourceImportVisualResponse => ({ ok: false, message });
+    if (!session || session.appearanceImages || !this.pathService.same(session.targetRoot, target)) {
+      return unavailable('来源选择已失效，请重新选择。');
+    }
+    this.assertTargetSnapshot(target, session.targetProject, session.targetRevision, session.targetOpenInstanceId ?? undefined);
+    const option = session.options.find(({ id, kind }) => id === request.resource.id && kind === request.resource.kind);
+    if (!option) return unavailable('该资源不在当前来源目录中。');
+
+    const closure = collectProjectResourceClosure(session.sourceProject, [request.resource]);
+    const character = option.kind === 'character' ? session.sourceProject.characters.find(({ id }) => id === option.id) : undefined;
+    const directId = option.kind === 'image' ? option.id : character?.mode === 'single-image' ? character.baseAssetId : undefined;
+    const image = closure.assets.find((asset) => asset.id === directId && asset.kind === 'image') ??
+      closure.assets.find((asset) => asset.kind === 'image' && Boolean(asset.sha256));
+    if (!image?.sha256 || image.kind !== 'image') return unavailable('没有可安全读取的来源图像。');
+
+    const reader = new AssetCanvasImageService({ getCurrentProjectSnapshot: () => ({ project: session.sourceProject }),
+      inspectionService: this.inspectionService });
+    const result = await reader.read({ projectRoot: session.sourceRoot, assetId: image.id, sha256: image.sha256 });
+    if (this.getSelection(request.sourceToken) !== session) return unavailable('来源选择已失效，请重新选择。');
+    this.assertTargetSnapshot(target, session.targetProject, session.targetRevision, session.targetOpenInstanceId ?? undefined);
+    if (!result.ok) return unavailable('无法读取或核对来源图像。');
+    const parsed = ProjectResourceImportVisualResponseSchema.safeParse({
+      ok: true, bytes: result.bytes, mimeType: result.mimeType,
+      visual: image.id === directId ? 'direct' : 'dependency',
+    });
+    return parsed.success ? parsed.data : unavailable('此图像不符合来源预览的大小或格式限制。');
+  }
+
+  private async continueSelection(
+    session: SelectionSession,
+    operation: ProjectResourceImportOperation,
+  ): Promise<ProjectResourceImportContinuation | undefined> {
+    if (session.appearanceImages || this.now().getTime() - session.createdAt > SELECTION_TTL_MS) return;
+    const source = (await this.projectService.openReadOnly(session.sourceRoot)).project;
+    if (!projectsEqual(source, session.sourceProject)) return;
+    const tracked = this.getCurrentProjectSnapshot(operation.projectRoot);
+    if (!tracked || tracked.project.id !== operation.projectId ||
+        (session.targetOpenInstanceId !== null && tracked.openInstanceId !== session.targetOpenInstanceId) ||
+        (tracked.revision !== operation.savedRevision && tracked.revision !== operation.baseRevision)) return;
+    const sourceToken = this.createUniqueId(new Set([...this.selections.keys(), session.sourceToken]));
+    const items = buildProjectResourceImportCatalog(source, operation.project);
+    const continuation = ProjectResourceImportContinuationSchema.parse({ sourceToken, items, sourceProjectName: session.sourceProjectName });
+    this.pruneSelections();
+    while (this.selections.size >= MAX_ACTIVE_SELECTIONS) {
+      const oldest = this.selections.keys().next().value;
+      if (!oldest) break;
+      this.selections.delete(oldest);
+    }
+    this.selections.set(sourceToken, {
+      ...session, sourceToken, sourceProject: source, options: items, createdAt: this.now().getTime(),
+      targetProject: operation.project, targetRevision: operation.savedRevision,
+    });
+    return continuation;
+  }
+
   private appearanceSession(projectRoot: string, sourceToken: string): SelectionSession {
     const targetRoot = this.pathService.resolve(projectRoot);
     const session = this.getSelection(sourceToken);
@@ -472,7 +536,7 @@ export class ProjectResourceImportService {
       targetRoot,
       request.project,
       request.baseRevision,
-      request.openInstanceId,
+      request.openInstanceId ?? session.targetOpenInstanceId ?? undefined,
     );
     const plan = buildProjectResourceImportPreview(
       session.sourceProject,
@@ -502,6 +566,7 @@ export class ProjectResourceImportService {
     }
     if (
       request.baseRevision !== session.targetRevision ||
+      (request.openInstanceId !== undefined && session.targetOpenInstanceId !== null && request.openInstanceId !== session.targetOpenInstanceId) ||
       request.project.id !== session.targetProject.id ||
       !projectsEqual(request.project, session.targetProject)
     ) {
@@ -516,7 +581,7 @@ export class ProjectResourceImportService {
       targetRoot,
       request.project,
       request.baseRevision,
-      request.openInstanceId,
+      request.openInstanceId ?? session.targetOpenInstanceId ?? undefined,
     );
 
     let latestSource: Project;
@@ -564,7 +629,7 @@ export class ProjectResourceImportService {
             targetRoot,
             request.project,
             request.baseRevision,
-            request.openInstanceId,
+            request.openInstanceId ?? session.targetOpenInstanceId ?? undefined,
           );
           if (transaction.existingDocument.project.id !== current.project.id) {
             throw this.error(
@@ -809,7 +874,7 @@ export class ProjectResourceImportService {
                 targetRoot,
                 request.project,
                 request.baseRevision,
-                request.openInstanceId,
+                request.openInstanceId ?? session.targetOpenInstanceId ?? undefined,
               );
             },
           );
@@ -838,7 +903,10 @@ export class ProjectResourceImportService {
         },
       );
       this.selections.delete(request.sourceToken);
-      return operation;
+      // Failure to renew browsing cannot turn a committed write into an apply failure.
+      const continuation = request.continueSource
+        ? await this.continueSelection(session, operation).catch(() => undefined) : undefined;
+      return continuation ? { ...operation, continuation } : operation;
     } catch (error) {
       const residualPaths: string[] =
         error instanceof AssetImportFileSystemCleanupError

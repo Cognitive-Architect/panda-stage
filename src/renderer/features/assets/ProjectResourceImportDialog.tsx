@@ -1,15 +1,16 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { AlertCircle, X } from 'lucide-react';
+import { AlertCircle, Film, Grid2X2, Image, List, SquarePlay, UserRound, X } from 'lucide-react';
 import type {
   ProjectResourceImportOption,
   ProjectResourceImportPreviewResponse,
   ProjectResourceImportReuseChoice,
   ProjectResourceImportSelection,
 } from '../../../shared/project-resource-import-api';
-import type { EditorProjectSnapshot } from '../../stores/EditorProjectStore';
+import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import {
   commitCrossProjectResourceImport,
+  describeCrossProjectImportResult,
   type CrossProjectResourceImportCommitResult,
 } from './projectResourceImportFlow';
 import './project-resource-import-dialog.css';
@@ -23,6 +24,7 @@ export interface ProjectResourceImportSessionState {
 export interface ProjectResourceImportDialogProps {
   snapshot: EditorProjectSnapshot;
   session: ProjectResourceImportSessionState;
+  onlyTemplates?: boolean;
   onClose: () => void;
   onImported: (
     result: Extract<CrossProjectResourceImportCommitResult, { ok: true }>,
@@ -111,12 +113,87 @@ function dependencyLabel(option: ProjectResourceImportOption): string {
   return parts.length > 0 ? `依赖：${parts.join('、')}` : '无额外文件依赖';
 }
 
+const resourceCategories = [
+  ['all', '全部'], ['character', '角色'], ['animation', '元件与动画'],
+  ['background', '背景'], ['prop', '道具'], ['shot-template', '镜头模板'],
+] as const;
+type ResourceCategory = (typeof resourceCategories)[number][0];
+function inCategory(item: ProjectResourceImportOption, category: ResourceCategory): boolean {
+  if (category === 'all') return true;
+  if (category === 'background' || category === 'prop') {
+    return item.kind === 'image' && (category === 'background' ? item.usage === 'background' : item.usage !== 'background');
+  }
+  return item.kind === category;
+}
+
+function resourceIcon(item: ProjectResourceImportOption) {
+  switch (item.kind) {
+    case 'character': return UserRound;
+    case 'animation': return Film;
+    case 'shot-template': return SquarePlay;
+    default: return Image;
+  }
+}
+
 export function ProjectResourceImportDialog({
   snapshot,
-  session,
+  session: initialSession,
+  onlyTemplates = false,
   onClose,
   onImported,
 }: ProjectResourceImportDialogProps): React.JSX.Element {
+  const [session, setSession] = useState(initialSession);
+  const [category, setCategory] = useState<ResourceCategory>('all');
+  const [browse, setBrowse] = useState<Partial<Record<ResourceCategory, { search?: string; layout?: 'grid' | 'list'; focus?: string }>>>({});
+  const currentBrowse = browse[category];
+  const grid = useRef<HTMLUListElement | null>(null);
+  const scroll = useRef<Partial<Record<ResourceCategory, number>>>({});
+  const rangeAnchor = useRef<string | null>(null);
+  const [selectedOnly, setSelectedOnly] = useState(false);
+  const [choosing, setChoosing] = useState(false);
+  const [cannotContinue, setCannotContinue] = useState(false);
+  const [outcomeUnknown, setOutcomeUnknown] = useState(false);
+  const [processed, setProcessed] = useState<Set<string>>(() => new Set());
+  const [receipt, setReceipt] = useState('');
+  const [visual, setVisual] = useState<{ key: string; url?: string; dependency?: boolean; message?: string } | null>(null);
+  const listed = useMemo(() => session.items.filter((item) => (!onlyTemplates || item.kind === 'shot-template') &&
+    inCategory(item, category) &&
+    item.name.toLocaleLowerCase().includes((currentBrowse?.search ?? '').trim().toLocaleLowerCase())),
+  [category, currentBrowse?.search, onlyTemplates, session.items]);
+  const focus = session.items.find((item) => optionKey(item) === currentBrowse?.focus && (!onlyTemplates || item.kind === 'shot-template') && inCategory(item, category));
+  const focusKey = focus ? optionKey(focus) : null;
+  const openInstanceId = editorProjectStore.getProjectInstanceId();
+  const visualKey = focusKey ? JSON.stringify([session.sourceToken, focusKey, snapshot.revision, openInstanceId]) : null;
+  const currentVisual = visual && visual.key === visualKey ? visual : null;
+
+  useLayoutEffect(() => {
+    if (grid.current) grid.current.scrollTop = scroll.current[category] ?? 0;
+  }, [category]);
+
+  useEffect(() => {
+    if (!focus || !visualKey || cannotContinue || !window.pandaStage.projectResourceImport.readVisual) return;
+    let disposed = false;
+    let url: string | undefined;
+    void window.pandaStage.projectResourceImport.readVisual({
+      projectRoot: snapshot.projectRoot, sourceToken: session.sourceToken,
+      resource: { id: focus.id, kind: focus.kind },
+    }).then((response) => {
+      if (disposed) return;
+      if (!response.ok) {
+        setVisual({ key: visualKey, message: response.message });
+        return;
+      }
+      url = URL.createObjectURL(new Blob([new Uint8Array(response.bytes)], { type: response.mimeType }));
+      setVisual({ key: visualKey, url, dependency: response.visual === 'dependency' });
+    }).catch(() => {
+      if (!disposed) setVisual({ key: visualKey, message: '无法显示当前来源预览。' });
+    });
+    return () => {
+      disposed = true;
+      if (url) URL.revokeObjectURL(url);
+    };
+  }, [cannotContinue, focus, session.sourceToken, snapshot.projectRoot, visualKey]);
+
   const [selectedKeys, setSelectedKeys] = useState<Set<string>>(
     () => new Set(),
   );
@@ -139,8 +216,11 @@ export function ProjectResourceImportDialog({
         out.push({ kind: item.kind, id: item.id });
       }
     }
+    if (!out.length && selectedKeys.size === 0 && focus?.supported) {
+      out.push({ kind: focus.kind, id: focus.id });
+    }
     return out;
-  }, [selectedKeys, session.items]);
+  }, [focus, selectedKeys, session.items]);
 
   const activeReuseDefinitions = useMemo<ProjectResourceImportReuseChoice[]>(
     () => Object.values(reuseChoiceByKey),
@@ -182,21 +262,8 @@ export function ProjectResourceImportDialog({
     currentPreview === null &&
     previewError === null;
 
-  const grouped = useMemo(() => {
-    const templates = session.items.filter((item) => item.kind === 'shot-template');
-    const characters = session.items.filter((item) => item.kind === 'character');
-    const animations = session.items.filter((item) => item.kind === 'animation');
-    const images = session.items.filter((item) => item.kind === 'image');
-    return [
-      { key: 'templates', title: '镜头模板', items: templates },
-      { key: 'characters', title: '角色', items: characters },
-      { key: 'animations', title: 'Graphic 与动画', items: animations },
-      { key: 'images', title: '背景与道具', items: images },
-    ].filter((group) => group.items.length > 0);
-  }, [session.items]);
-
   useEffect(() => {
-    if (selectedResources.length === 0) {
+    if (selectedResources.length === 0 || cannotContinue || outcomeUnknown) {
       previewRequestId.current += 1;
       setPreviewState({ status: 'idle' });
       // Only clear when there is something to clear; a fresh {} would change
@@ -217,6 +284,7 @@ export function ProjectResourceImportDialog({
         projectRoot: snapshot.projectRoot,
         project: snapshot.project,
         baseRevision: snapshot.revision,
+        ...(openInstanceId !== null ? { openInstanceId } : {}),
         sourceToken: session.sourceToken,
         resources: selectedResources,
         reuseIdenticalAssets,
@@ -264,6 +332,9 @@ export function ProjectResourceImportDialog({
     };
   }, [
     activeReuseDefinitions,
+    cannotContinue,
+    openInstanceId,
+    outcomeUnknown,
     requestKey,
     reuseIdenticalAssets,
     retryToken,
@@ -275,14 +346,50 @@ export function ProjectResourceImportDialog({
   ]);
 
   const toggleItem = (item: ProjectResourceImportOption): void => {
-    if (!item.supported || committing) return;
+    if (!item.supported || committing || cannotContinue || outcomeUnknown) return;
     const key = optionKey(item);
     setSelectedKeys((previous) => {
       const next = new Set(previous);
       if (next.has(key)) next.delete(key);
-      else next.add(key);
+      else if (next.size < 100) next.add(key);
       return next;
     });
+  };
+
+  const addRange = (items: readonly ProjectResourceImportOption[]): void => {
+    const next = new Set([...selectedKeys, ...items.filter((item) => item.supported).map(optionKey)]);
+    if (next.size > 100) {
+      setError('一次最多导入 100 项，请缩小选集。');
+      return;
+    }
+    setSelectedKeys(next);
+  };
+  const chooseAgain = async (): Promise<void> => {
+    if (choosing || committing || outcomeUnknown || openInstanceId === null) return;
+    setChoosing(true);
+    try {
+      const result = await window.pandaStage.projectResourceImport.chooseSource({
+        projectRoot: snapshot.projectRoot, project: snapshot.project, baseRevision: snapshot.revision, openInstanceId,
+      });
+      if (!result.ok) return setError(result.error.message);
+      if (result.status !== 'selected') return;
+      setSession(result);
+      setCannotContinue(false);
+      setBrowse({});
+      setCategory('all');
+      setSelectedOnly(false);
+      setSelectedKeys(new Set());
+      setReuseChoiceByKey({});
+      setProcessed(new Set());
+      setVisual(null);
+      setError(null);
+      scroll.current = {};
+      rangeAnchor.current = null;
+    } catch {
+      setError('无法重新选择来源工程。');
+    } finally {
+      setChoosing(false);
+    }
   };
 
   const handleConfirm = async (): Promise<void> => {
@@ -290,7 +397,7 @@ export function ProjectResourceImportDialog({
     // source/target session, selection and reuse configuration.
     if (
       selectedResources.length === 0 ||
-      committing ||
+      committing || cannotContinue || outcomeUnknown ||
       !currentPreview ||
       currentPreview.issues.length > 0
     ) {
@@ -300,6 +407,7 @@ export function ProjectResourceImportDialog({
     setError(null);
     const result = await commitCrossProjectResourceImport({
       sourceToken: session.sourceToken,
+      continueSource: true,
       resources: selectedResources,
       reuseIdenticalAssets,
       reuseDefinitions: activeReuseDefinitions,
@@ -307,14 +415,27 @@ export function ProjectResourceImportDialog({
     setCommitting(false);
     if (!result.ok) {
       setError(result.message);
+      setOutcomeUnknown(Boolean(result.outcomeUnknown));
       return;
+    }
+    setReceipt(describeCrossProjectImportResult(result));
+    setProcessed((previous) => new Set([...previous, ...selectedResources.map(optionKey)]));
+    setSelectedKeys((previous) => new Set([...previous].filter((key) => !selectedResources.some((item) => optionKey(item) === key))));
+    setReuseChoiceByKey({});
+    setSelectedOnly(false);
+    setPreviewState({ status: 'idle' });
+    if (result.continuation) {
+      setSession({ ...result.continuation, items: onlyTemplates
+        ? result.continuation.items.filter((item) => item.kind === 'shot-template') : result.continuation.items });
+    } else {
+      setCannotContinue(true);
     }
     onImported(result);
   };
 
   const canConfirm =
     selectedResources.length > 0 &&
-    !committing &&
+    !committing && !cannotContinue && !outcomeUnknown &&
     currentPreview !== null &&
     currentPreview.issues.length === 0;
 
@@ -348,69 +469,98 @@ export function ProjectResourceImportDialog({
           </button>
         </header>
 
-        <div className="project-resource-import-body">
-          {grouped.length === 0 ? (
-            <p className="project-resource-import-item-meta">
-              来源工程中没有可导入的角色、Graphic、背景或道具。
-            </p>
-          ) : (
-            grouped.map((group) => (
-              <section key={group.key}>
-                <h3 className="project-resource-import-group-title">
-                  {group.title}
-                </h3>
-                <ul className="project-resource-import-list">
-                  {group.items.map((item) => {
-                    const key = optionKey(item);
-                    const checked = selectedKeys.has(key);
-                    return (
-                      <li key={key}>
-                        <label
-                          className="project-resource-import-item"
-                          data-disabled={!item.supported}
-                        >
-                          <input
-                            checked={checked}
-                            disabled={!item.supported || committing}
-                            onChange={() => toggleItem(item)}
-                            type="checkbox"
-                          />
-                          <div className="project-resource-import-item-main">
-                            <div className="project-resource-import-item-row">
-                              <span className="project-resource-import-item-name">
-                                {item.name}
-                              </span>
-                              <span className="project-resource-import-badge">
-                                {optionTypeLabel(item)}
-                              </span>
-                              {item.hasNameConflict ? (
-                                <span className="project-resource-import-badge project-resource-import-badge-conflict">
-                                  重名将自动编号
-                                </span>
-                              ) : null}
-                            </div>
-                            {item.supported ? (
-                              <span className="project-resource-import-item-meta">
-                                {dependencyLabel(item)}
-                              </span>
-                            ) : (
-                              <span className="project-resource-import-item-reason">
-                                {item.reason ?? '暂不支持导入'}
-                              </span>
-                            )}
-                          </div>
-                        </label>
-                      </li>
-                    );
-                  })}
-                </ul>
-              </section>
-            ))
-          )}
+        <nav aria-label="资源分类" className="project-import-categories">
+          {resourceCategories.filter(([key]) => key === 'all' || session.items.some((item) =>
+            (!onlyTemplates || item.kind === 'shot-template') && inCategory(item, key))).map(([key, label]) => (
+            <button type="button" key={key} disabled={committing} aria-pressed={category === key} onClick={() => {
+              if (grid.current) scroll.current[category] = grid.current.scrollTop;
+              rangeAnchor.current = null;
+              setCategory(key);
+            }}>{label}</button>
+          ))}
+        </nav>
+        <div className="project-resource-import-body project-import-browser" onKeyDown={(event) => {
+          if (event.key !== 'Escape' || committing) return;
+          if (selectedOnly) { event.stopPropagation(); setSelectedOnly(false); }
+          else onClose();
+        }}>
+          <section className="project-import-library" aria-label="来源资源">
+            <div className="project-import-tools">
+              <input type="search" aria-label="搜索来源资源" placeholder="搜索资源" value={currentBrowse?.search ?? ''}
+                onChange={(event) => {
+                  const search = event.currentTarget.value;
+                  setBrowse((value) => ({ ...value, [category]: { ...value[category], search } }));
+                }} />
+              <button type="button" aria-label={currentBrowse?.layout === 'list' ? '切换为网格' : '切换为列表'}
+                onClick={() => setBrowse((value) => ({ ...value, [category]: { ...value[category],
+                  layout: value[category]?.layout === 'list' ? 'grid' : 'list' } }))}>
+                {currentBrowse?.layout === 'list' ? <Grid2X2 aria-hidden="true" size={16} /> : <List aria-hidden="true" size={16} />}
+              </button>
+              <button type="button" aria-pressed={selectedOnly} disabled={committing}
+                onClick={() => setSelectedOnly((value) => !value)}>{selectedOnly ? '返回浏览' : `已选 ${selectedKeys.size}`}</button>
+              <button type="button" disabled={!selectedKeys.size || committing} onClick={() => setSelectedKeys(new Set())}>清空</button>
+            </div>
+            <ul ref={grid} className="project-resource-import-list project-import-grid" data-layout={currentBrowse?.layout ?? 'grid'}
+              onKeyDown={(event) => {
+                if ((event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey &&
+                    event.key.toLocaleLowerCase() === 'a' && !selectedOnly && !committing && !cannotContinue && !outcomeUnknown) {
+                  event.preventDefault();
+                  addRange(listed);
+                }
+              }}>
+              {(selectedOnly ? session.items.filter((item) => selectedKeys.has(optionKey(item))) : listed).map((item) => {
+                const key = optionKey(item);
+                const Icon = resourceIcon(item);
+                return (
+                  <li className="project-resource-import-item project-import-card" data-focused={focusKey === key} key={key}>
+                    <button type="button" className="project-import-card-focus" aria-pressed={focusKey === key}
+                      onClick={(event) => {
+                        if (committing) return;
+                        if (!cannotContinue && !outcomeUnknown) {
+                          if (event.shiftKey && !selectedOnly) {
+                            const end = listed.findIndex((entry) => optionKey(entry) === key);
+                            const anchor = listed.findIndex((entry) => optionKey(entry) === rangeAnchor.current);
+                            if (end >= 0) addRange(listed.slice(Math.min(anchor < 0 ? end : anchor, end), Math.max(anchor, end) + 1));
+                          } else if (event.ctrlKey || event.metaKey) toggleItem(item);
+                        }
+                        if (!event.shiftKey || !rangeAnchor.current) rangeAnchor.current = key;
+                        setBrowse((value) => ({ ...value, [category]: { ...value[category], focus: key } }));
+                      }}>
+                      {focusKey === key && currentVisual?.url ? <img src={currentVisual.url} alt="" /> : <Icon aria-hidden="true" size={20} />}
+                      <span className="project-resource-import-item-main">
+                        <strong className="project-resource-import-item-name" title={item.name}>{item.name}</strong>
+                        <small>{optionTypeLabel(item)}{processed.has(key) ? ' · 已处理' : ''}</small>
+                      </span>
+                    </button>
+                    <input type="checkbox" aria-label={`选择 ${item.name}`} checked={selectedKeys.has(key)}
+                      disabled={!item.supported || committing || cannotContinue || outcomeUnknown} onChange={() => toggleItem(item)} />
+                  </li>
+                );
+              })}
+            </ul>
+          </section>
+          <section className="project-import-visual" aria-label="来源预览">
+            {focus ? <>
+              <h3>{focus.name}</h3>
+              {currentVisual?.url ? <img src={currentVisual.url} alt={currentVisual.dependency ? '来源依赖图像' : focus.name} /> : null}
+              {currentVisual?.dependency ? <p>来源依赖图像，非组合预览。</p> : null}
+              {currentVisual?.message ? <p>{currentVisual.message}</p> : null}
+              {!currentVisual && !cannotContinue ? <p role="status">正在读取来源预览…</p> : null}
+              <p>{focus.supported ? dependencyLabel(focus) : focus.reason ?? '暂不支持导入'}</p>
+            </> : <p>选择资源查看来源预览。</p>}
+          </section>
         </div>
 
         <div className="project-resource-import-summary">
-          {selectedResources.length === 0 ? (
+          {receipt ? <p role="status">{receipt}</p> : null}
+          {cannotContinue ? (
+            <div>
+              <span>导入已完成；重新选择来源可继续。</span>
+              <button type="button" onClick={() => void chooseAgain()} disabled={choosing}>重新选择来源</button>
+            </div>
+          ) : outcomeUnknown ? (
+            <p>请先检查目标工程和已保存结果。此会话已停止提交。</p>
+          ) : selectedResources.length === 0 ? (
             <div>勾选需要复用的角色、Graphic、背景或道具以预览依赖。</div>
           ) : previewPending ? (
             <div

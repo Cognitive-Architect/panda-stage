@@ -11,6 +11,8 @@ import {
   ProjectResourceImportChooseResponseSchema,
   ProjectResourceImportPreviewRequestSchema,
   ProjectResourceImportPreviewResponseSchema,
+  ProjectResourceImportVisualRequestSchema,
+  ProjectResourceImportVisualResponseSchema,
 } from '../../project-resource-import-api';
 import type { InvokeContract } from '../invoke-contract';
 
@@ -23,6 +25,11 @@ export const projectResourceImportInvoke = {
     channel: IPC_CHANNELS.PROJECT_RESOURCE_IMPORT_CHOOSE,
     request: ProjectResourceImportChooseRequestSchema,
     response: ProjectResourceImportChooseResponseSchema,
+  },
+  readVisual: {
+    channel: IPC_CHANNELS.PROJECT_RESOURCE_IMPORT_VISUAL,
+    request: ProjectResourceImportVisualRequestSchema,
+    response: ProjectResourceImportVisualResponseSchema,
   },
   preview: {
     channel: IPC_CHANNELS.PROJECT_RESOURCE_IMPORT_PREVIEW,

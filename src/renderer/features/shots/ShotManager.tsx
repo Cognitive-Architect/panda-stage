@@ -13,7 +13,6 @@ import {
   type ShotDuplicateSelection,
 } from '../../stores/shotStore';
 import { ProjectResourceImportDialog, type ProjectResourceImportSessionState } from '../assets/ProjectResourceImportDialog';
-import { describeCrossProjectImportResult } from '../assets/projectResourceImportFlow';
 import {
   isEditableKeyboardTarget,
   isImeComposingEvent,
@@ -1005,12 +1004,11 @@ export function ShotManager({
       ) : null}
       {snapshot && templateImportSession ? (
         <ProjectResourceImportDialog
+          onlyTemplates
           onClose={() => setTemplateImportSession(null)}
           onImported={(result) => {
-            setTemplateImportSession(null);
             const createdShotId = result.createdShotIds[0];
             if (createdShotId) shotStore.select(createdShotId);
-            setStatus(describeCrossProjectImportResult(result));
           }}
           session={templateImportSession}
           snapshot={snapshot}

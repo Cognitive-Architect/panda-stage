@@ -1636,12 +1636,8 @@ export function AssetLibrary({
         <ProjectResourceImportDialog
           onClose={() => setCrossProjectImportSession(null)}
           onImported={(result) => {
-            setCrossProjectImportSession(null);
             const firstCreatedShotId = result.createdShotIds[0];
             if (firstCreatedShotId) shotStore.select(firstCreatedShotId);
-            const message = describeCrossProjectImportResult(result);
-            if (result.degradedReuseCount > 0) setStatus(message);
-            else showBriefStatus(message);
           }}
           session={crossProjectImportSession}
           snapshot={snapshot}

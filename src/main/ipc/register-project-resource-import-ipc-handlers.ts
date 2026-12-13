@@ -133,6 +133,17 @@ export function registerProjectResourceImportIpcHandlers(
     },
   );
 
+  const visual = projectResourceImportInvoke.readVisual;
+  ipc.handle(visual, async (event, rawRequest: unknown) => {
+    assertChannelTrustedSender(event, dependencies.getMainWindow(), visual.channel);
+    const request = visual.request.parse(rawRequest);
+    try {
+      return visual.response.parse(await dependencies.projectResourceImportService.readResourceVisual(request));
+    } catch {
+      return visual.response.parse({ ok: false, message: '来源预览已失效，请重新选择来源。' });
+    }
+  });
+
   const read = projectResourceImportInvoke.readAppearance;
   ipc.handle(read, async (event, raw: unknown) => {
     assertChannelTrustedSender(event, dependencies.getMainWindow(), read.channel);

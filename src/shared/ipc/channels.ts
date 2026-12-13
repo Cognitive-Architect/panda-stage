@@ -36,6 +36,7 @@ export const IPC_CHANNELS = Object.freeze({
   GENESIS_COMMIT_SCRIPT: 'genesis:commit-script',
   ASSET_IMPORT_DROPPED: 'asset-import:dropped',
   PROJECT_RESOURCE_IMPORT_CHOOSE: 'project-resource-import:choose',
+  PROJECT_RESOURCE_IMPORT_VISUAL: 'project-resource-import:visual',
   PROJECT_RESOURCE_IMPORT_PREVIEW: 'project-resource-import:preview',
   PROJECT_RESOURCE_IMPORT_APPLY: 'project-resource-import:apply',
   EXTERNAL_APPEARANCE_READ: 'project-resource-import:appearance-read',
