@@ -10,7 +10,7 @@
 }
 
 .project-resource-import-dialog {
-  width: min(680px, 100%);
+  width: min(1100px, 100%);
   max-height: min(82vh, 720px);
   display: flex;
   flex-direction: column;
@@ -63,13 +63,6 @@
   gap: var(--ui-space-4);
 }
 
-.project-resource-import-group-title {
-  margin: 0 0 var(--ui-space-2);
-  font: var(--ui-font-secondary);
-  font-weight: 600;
-  color: var(--ui-color-text-secondary);
-}
-
 .project-resource-import-list {
   list-style: none;
   margin: 0;
@@ -102,13 +95,6 @@
   gap: 2px;
 }
 
-.project-resource-import-item-row {
-  display: flex;
-  align-items: center;
-  gap: var(--ui-space-2);
-  min-width: 0;
-}
-
 .project-resource-import-item-name {
   font: var(--ui-font-body);
   color: var(--ui-color-text-primary);
@@ -117,28 +103,9 @@
   white-space: nowrap;
 }
 
-.project-resource-import-badge {
-  font: var(--ui-font-eyebrow);
-  color: var(--ui-color-text-secondary);
-  padding: 1px 6px;
-  border-radius: var(--ui-radius-pill);
-  border: 1px solid var(--ui-color-separator);
-  white-space: nowrap;
-}
-
-.project-resource-import-badge-conflict {
-  color: #f3d08a;
-  border-color: rgb(243 208 138 / 45%);
-}
-
 .project-resource-import-item-meta {
   font: var(--ui-font-secondary);
   color: var(--ui-color-text-muted);
-}
-
-.project-resource-import-item-reason {
-  font: var(--ui-font-secondary);
-  color: #f2a199;
 }
 
 .project-resource-import-summary {
@@ -270,9 +237,6 @@
   cursor: not-allowed;
 }
 
-.project-resource-import-dialog {
-  width: min(1100px, calc(100vw - 24px));
-}
 
 .project-import-categories,
 .project-import-tools {
@@ -287,7 +251,8 @@
 
 .project-import-browser {
   display: grid;
-  grid-template-columns: minmax(230px, 43%) minmax(0, 1fr);
+  overflow: hidden;
+  grid-template-columns: minmax(220px, var(--fla-browser-percent, 43%)) 6px minmax(0, 1fr);
   min-height: 200px;
   gap: 12px;
 }

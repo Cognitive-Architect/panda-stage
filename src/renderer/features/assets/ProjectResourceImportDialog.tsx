@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { createPortal } from 'react-dom';
 import { AlertCircle, Film, Grid2X2, Image, List, SquarePlay, UserRound, X } from 'lucide-react';
 import type {
@@ -13,6 +13,7 @@ import {
   describeCrossProjectImportResult,
   type CrossProjectResourceImportCommitResult,
 } from './projectResourceImportFlow';
+import { ResourceBrowserDivider } from './ResourceBrowserDivider';
 import './project-resource-import-dialog.css';
 
 export interface ProjectResourceImportSessionState {
@@ -63,6 +64,7 @@ function buildPreviewRequestKey(input: {
   projectRoot: string;
   projectId: string;
   revision: number;
+  openInstanceId: number | null;
   resources: readonly ProjectResourceImportSelection[];
   reuseIdenticalAssets: boolean;
   reuseDefinitions: readonly ProjectResourceImportReuseChoice[];
@@ -72,6 +74,7 @@ function buildPreviewRequestKey(input: {
     projectRoot: input.projectRoot,
     projectId: input.projectId,
     revision: input.revision,
+    openInstanceId: input.openInstanceId,
     resources: input.resources.map((item) => `${item.kind}:${item.id}`),
     reuseIdenticalAssets: input.reuseIdenticalAssets,
     reuseDefinitions: input.reuseDefinitions
@@ -142,11 +145,14 @@ export function ProjectResourceImportDialog({
   onClose,
   onImported,
 }: ProjectResourceImportDialogProps): React.JSX.Element {
+  const [browserWidth, setBrowserWidth] = useState(43);
   const [session, setSession] = useState(initialSession);
   const [category, setCategory] = useState<ResourceCategory>('all');
   const [browse, setBrowse] = useState<Partial<Record<ResourceCategory, { search?: string; layout?: 'grid' | 'list'; focus?: string }>>>({});
   const currentBrowse = browse[category];
   const grid = useRef<HTMLUListElement | null>(null);
+  const previewPanel = useRef<HTMLElement | null>(null);
+  const [detailsFocused, setDetailsFocused] = useState(false);
   const scroll = useRef<Partial<Record<ResourceCategory, number>>>({});
   const rangeAnchor = useRef<string | null>(null);
   const [selectedOnly, setSelectedOnly] = useState(false);
@@ -234,12 +240,14 @@ export function ProjectResourceImportDialog({
         projectRoot: snapshot.projectRoot,
         projectId: snapshot.project.id,
         revision: snapshot.revision,
+        openInstanceId,
         resources: selectedResources,
         reuseIdenticalAssets,
         reuseDefinitions: activeReuseDefinitions,
       }),
     [
       activeReuseDefinitions,
+      openInstanceId,
       reuseIdenticalAssets,
       selectedResources,
       session.sourceToken,
@@ -479,9 +487,15 @@ export function ProjectResourceImportDialog({
             }}>{label}</button>
           ))}
         </nav>
-        <div className="project-resource-import-body project-import-browser" onKeyDown={(event) => {
+        <div className="project-resource-import-body project-import-browser"
+          style={{ '--fla-browser-percent': `${browserWidth}%` } as CSSProperties} onKeyDown={(event) => {
           if (event.key !== 'Escape' || committing) return;
-          if (selectedOnly) { event.stopPropagation(); setSelectedOnly(false); }
+          if (detailsFocused) {
+            event.preventDefault();
+            event.stopPropagation();
+            setDetailsFocused(false);
+            grid.current?.querySelector<HTMLButtonElement>('[data-focused="true"] .project-import-card-focus')?.focus();
+          } else if (selectedOnly) { event.stopPropagation(); setSelectedOnly(false); }
           else onClose();
         }}>
           <section className="project-import-library" aria-label="来源资源">
@@ -514,6 +528,11 @@ export function ProjectResourceImportDialog({
                 return (
                   <li className="project-resource-import-item project-import-card" data-focused={focusKey === key} key={key}>
                     <button type="button" className="project-import-card-focus" aria-pressed={focusKey === key}
+                      onDoubleClick={(event) => {
+                        if (committing || event.ctrlKey || event.shiftKey || event.metaKey) return;
+                        setDetailsFocused(true);
+                        previewPanel.current?.focus();
+                      }}
                       onClick={(event) => {
                         if (committing) return;
                         if (!cannotContinue && !outcomeUnknown) {
@@ -539,7 +558,8 @@ export function ProjectResourceImportDialog({
               })}
             </ul>
           </section>
-          <section className="project-import-visual" aria-label="来源预览">
+          <ResourceBrowserDivider value={browserWidth} onChange={setBrowserWidth} />
+          <section ref={previewPanel} tabIndex={-1} className="project-import-visual" aria-label="来源预览">
             {focus ? <>
               <h3>{focus.name}</h3>
               {currentVisual?.url ? <img src={currentVisual.url} alt={currentVisual.dependency ? '来源依赖图像' : focus.name} /> : null}

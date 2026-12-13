@@ -71,7 +71,6 @@ import {
   ProjectResourceImportDialog,
   type ProjectResourceImportSessionState,
 } from './ProjectResourceImportDialog';
-import { describeCrossProjectImportResult } from './projectResourceImportFlow';
 import {
   refreshImportedAudioMetadata,
   type AssetMetadataProjectIdentity,

@@ -52,6 +52,7 @@ interface FlaStaticSnapshotStageFacts {
 interface FlaStaticSnapshotReviewProps {
   active?: boolean;
   deferPreviewScan?: boolean;
+  viewportCandidateIdentities?: readonly string[];
   sessionId: string;
   source: { basename: string; sha256: string };
   stage?: FlaStaticSnapshotStageFacts;
@@ -113,6 +114,7 @@ type FocusedSnapshotPreview =
 export function FlaStaticSnapshotReview({
   active = true,
   deferPreviewScan = false,
+  viewportCandidateIdentities,
   sessionId,
   source,
   stage,
@@ -335,6 +337,30 @@ export function FlaStaticSnapshotReview({
       ? { key: next.key, url: nextUrl }
       : null;
     setFocusedPreview(next);
+  }, []);
+
+  const rememberThumbnail = useCallback((id: string, thumbnail: string, sha256: string): void => {
+    const replaced = onDemandUrlsRef.current.get(id);
+    if (replaced) {
+      onDemandUrlsRef.current.delete(id);
+      URL.revokeObjectURL(replaced);
+      previewUrlsRef.current.delete(replaced);
+    }
+    onDemandUrlsRef.current.set(id, thumbnail);
+    previewUrlsRef.current.add(thumbnail);
+    const evicted = onDemandUrlsRef.current.size > 96 ? onDemandUrlsRef.current.entries().next().value : undefined;
+    if (evicted) {
+      const [evictedId, url] = evicted;
+      onDemandUrlsRef.current.delete(evictedId);
+      previewUrlsRef.current.delete(url);
+      URL.revokeObjectURL(url);
+    }
+    setPreviews((current) => ({
+      ...current,
+      ...(evicted && current[evicted[0]]?.status === 'supported'
+        ? { [evicted[0]]: { ...current[evicted[0]], previewUrl: undefined } } : {}),
+      [id]: { status: 'supported', previewUrl: thumbnail, sha256 },
+    }));
   }, []);
 
   const markFocusedPreviewUnavailable = useCallback((candidateId: string, identityKey: string, message: string, status: 'error' | 'unsupported' | 'blank' = 'error'): void => {
@@ -674,29 +700,7 @@ export function FlaStaticSnapshotReview({
           URL.revokeObjectURL(thumbnail);
           return;
         }
-        if (isOnDemand || unchecked) {
-          const replaced = onDemandUrlsRef.current.get(candidateId);
-          if (replaced) {
-            URL.revokeObjectURL(replaced);
-            previewUrlsRef.current.delete(replaced);
-          }
-          onDemandUrlsRef.current.set(candidateId, thumbnail);
-          const evictedCandidate = onDemandUrlsRef.current.size > 96
-            ? onDemandUrlsRef.current.entries().next().value : undefined;
-          if (evictedCandidate && evictedCandidate[0] !== candidateId) {
-            const [evictedId, url] = evictedCandidate;
-            onDemandUrlsRef.current.delete(evictedId);
-            previewUrlsRef.current.delete(url);
-            URL.revokeObjectURL(url);
-            setPreviews((current) => current[evictedId]?.status === 'supported' ? ({
-              ...current, [evictedId]: { ...current[evictedId], previewUrl: undefined },
-            }) : current);
-          }
-        }
-        previewUrlsRef.current.add(thumbnail);
-        setPreviews((current) => ({ ...current, [candidateId]: {
-          status: 'supported', previewUrl: thumbnail, sha256: response.sha256,
-        } }));
+        rememberThumbnail(candidateId, thumbnail, response.sha256);
       }
       const url = createCandidateFullSizeUrl(response.bytes);
       if (disposed || focusedCandidateIdentityKeyRef.current !== identityKey) {
@@ -730,7 +734,56 @@ export function FlaStaticSnapshotReview({
         }).catch(() => undefined);
       }
     };
-  }, [active, deferPreviewScan, effectiveFocusedCandidateIdentityKey, effectiveFocusedCandidateKey, focusedEntry, focusedStatus?.sha256, focusedStatus?.status, markFocusedPreviewUnavailable, onDemandEntries, phase, previewRetry, sessionId, updateFocusedPreview]);
+  }, [active, deferPreviewScan, effectiveFocusedCandidateIdentityKey, effectiveFocusedCandidateKey, focusedEntry, focusedStatus?.sha256, focusedStatus?.status, markFocusedPreviewUnavailable, onDemandEntries, phase, previewRetry, rememberThumbnail, sessionId, updateFocusedPreview]);
+
+  const nearby = useMemo(() => new Set(viewportCandidateIdentities), [viewportCandidateIdentities]);
+  const upcoming = active && !importLocked && phase === 'ready' &&
+      (!focusedEntry?.unchecked || focusedPreviewForEntry?.status === 'ready' ||
+       focusedStatus?.status === 'blank' || focusedStatus?.status === 'unsupported' || focusedStatus?.status === 'error')
+    ? candidates.find((candidate) => candidate.kind === 'snapshot' && candidate.discovered && candidate.unscanned &&
+      candidate.id !== effectiveFocusedCandidateKey && nearby.has(candidate.identityKey))
+    : undefined;
+  const upcomingEntry = upcoming ? entryByKey.get(upcoming.id) : undefined;
+  const upcomingKey = upcoming?.id;
+  useEffect(() => {
+    if (!upcomingKey || !upcomingEntry) return;
+    let disposed = false;
+    let started = false;
+    const requestId = crypto.randomUUID();
+    void runFlaStaticSnapshotPreviewTransaction(flaStaticSnapshotClient, {
+      format: 'fla-static-snapshot-preview', version: 1, sessionId, requestId,
+      target: upcomingEntry.target,
+    }, flaStaticSnapshotPreviewQueue, undefined, {
+      shouldRun: () => !disposed,
+      onRequestStart: () => { started = true; },
+      onRequestSettled: () => { started = false; },
+      profileLabel: 'viewport-thumbnail',
+    }).then(async (result) => {
+      if (disposed || result.skipped) return;
+      if (result.response?.ok && result.response.bytes && !result.cleanupError) {
+        const url = await createCandidateThumbnailUrl(result.response.bytes);
+        if (disposed) URL.revokeObjectURL(url);
+        else rememberThumbnail(upcomingKey, url, result.response.sha256);
+        return;
+      }
+      const error = result.response && !result.response.ok ? result.response.error : null;
+      if (error?.code === 'RENDER_CANCELLED') return;
+      setPreviews((current) => ({ ...current, [upcomingKey]: {
+        status: error?.code === 'TARGET_EMPTY' ? 'blank' : error?.code === 'TARGET_UNSUPPORTED' ? 'unsupported' : 'error',
+        reason: error?.message ?? '缩略图读取失败，可以重新检查。',
+      } }));
+    }).catch(() => {
+      if (!disposed) setPreviews((current) => ({ ...current, [upcomingKey]: {
+        status: 'error', reason: '缩略图读取失败，可以重新检查。',
+      } }));
+    });
+    return () => {
+      disposed = true;
+      if (started) void flaStaticSnapshotClient.cancel({
+        format: 'fla-static-snapshot-cancel', version: 1, requestId,
+      }).catch(() => undefined);
+    };
+  }, [rememberThumbnail, sessionId, upcomingEntry, upcomingKey]);
 
   const toggleCandidate = (entry: FlaRenderableTargetCatalogEntry): void => {
     if (phase !== 'ready' || importLocked) return;

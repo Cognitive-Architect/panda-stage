@@ -1012,7 +1012,7 @@ export function FlaFrameSequenceReview({
   }
 
   const target = selectedEntry.target;
-  const supported = selectedEntry.previewSupported || selectedEntry.unchecked;
+  const supported = selectedEntry.previewSupported || selectedEntry.unchecked === true;
   const intentLocked = phase === 'rendering' || phase === 'committing' || importLocked;
   const singleImportDisabled = !canImportSingle || importLocked ||
     (effectiveImportAsAnimation && animationName.trim().length === 0);

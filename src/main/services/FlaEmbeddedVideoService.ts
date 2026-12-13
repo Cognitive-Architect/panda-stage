@@ -194,7 +194,7 @@ export class FlaEmbeddedVideoService {
         if (prepared.bytes.byteLength > FLA_VIDEO_PREVIEW_MAX_BYTES) {
           return { ok: false, message: '视频超过播放预览大小限制。' };
         }
-        return { ok: true, bytes: prepared.bytes, mimeType: prepared.mimeType };
+        return { ok: true, bytes: new Uint8Array(prepared.bytes), mimeType: prepared.mimeType };
       }
       directory = await mkdtemp(path.join(tmpdir(), 'panda-stage-video-cover-'));
       const videoPath = path.join(directory, prepared.mimeType === 'video/mp4' ? 'source.mp4' : 'source.mov');

@@ -1,5 +1,6 @@
 import { Grid2X2, List, Minus, Plus } from 'lucide-react';
 import { DecorativeIcon } from '../ui';
+import { ResourceBrowserDivider } from '../features/assets/ResourceBrowserDivider';
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import type { FlaUnifiedImportReceipt } from './fla-unified-import';
 import { FlaStageGImporting, type FlaStageGImportKind } from './FlaStageGTerminal';
@@ -55,6 +56,7 @@ interface FlaUnifiedWorkbenchProps {
   snapshotPreview: ReactNode;
   sequencePreview: ReactNode;
   onSearchTextChange: (value: string) => void;
+  onViewportCandidates?: (identities: readonly string[]) => void;
   onToggleSelectedOnly: () => void;
   onFocusCandidate: (candidate: FlaWorkbenchCandidate) => void;
   onToggleCandidate: (candidate: FlaWorkbenchCandidate, checked: boolean) => void;
@@ -108,6 +110,7 @@ export function FlaUnifiedWorkbench({
   snapshotPreview,
   sequencePreview,
   onSearchTextChange,
+  onViewportCandidates,
   onToggleSelectedOnly,
   onFocusCandidate,
   onToggleCandidate,
@@ -134,6 +137,23 @@ export function FlaUnifiedWorkbench({
   const [pageLimit, setPageLimit] = useState(80);
   const displayedCandidates = visibleCandidates.slice(0, pageLimit);
   useEffect(() => setPageLimit(80), [searchText, selectedOnly]);
+  const snapshotRows = displayedCandidates.filter((item) => item.kind === 'snapshot').map((item) => item.identityKey).join('\u0000');
+  useEffect(() => {
+    const grid = candidateGridRef.current;
+    if (!grid || !onViewportCandidates || typeof IntersectionObserver !== 'function') return;
+    const nearby = new Set<string>();
+    const observer = new IntersectionObserver((records) => {
+      for (const { target, isIntersecting } of records) {
+        const id = (target as HTMLElement).dataset.candidateIdentity;
+        if (!id) continue;
+        if (isIntersecting) nearby.add(id);
+        else nearby.delete(id);
+      }
+      onViewportCandidates([...nearby]);
+    }, { root: grid, rootMargin: '100px 0px' });
+    for (const row of grid.querySelectorAll('[data-candidate-kind="snapshot"]')) observer.observe(row);
+    return () => observer.disconnect();
+  }, [onViewportCandidates, snapshotRows]);
   const focusedCandidate = candidates.find((candidate) =>
     candidate.identityKey === focusedCandidateIdentityKey,
   ) ?? null;
@@ -343,7 +363,7 @@ export function FlaUnifiedWorkbench({
                 : progress.phase === 'error'
                   ? '部分素材预览未能读取。'
                   : progress.omittedCandidateCount > 0
-                    ? `另有 ${progress.omittedCandidateCount} 项未展开。可在已列出的元件中查找或定位源帧。`
+                    ? `候选目录读取不完整（尚缺 ${progress.omittedCandidateCount} 项）。`
                     : '')}
           </output>
 
@@ -472,30 +492,7 @@ export function FlaUnifiedWorkbench({
           </ul>
         </section>
 
-        <div
-          aria-label="调整资源栏宽度"
-          aria-orientation="vertical"
-          aria-valuemin={32}
-          aria-valuemax={65}
-          aria-valuenow={browserPercent}
-          className="fla-c03-pane-divider"
-          role="separator"
-          tabIndex={0}
-          onKeyDown={(event) => {
-            if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
-            event.preventDefault();
-            setBrowserPercent((value) => Math.max(32, Math.min(65, value + (event.key === 'ArrowLeft' ? -3 : 3))));
-          }}
-          onPointerDown={(event) => {
-            if (event.button === 0 && event.isPrimary) event.currentTarget.setPointerCapture(event.pointerId);
-          }}
-          onPointerMove={(event) => {
-            if (!event.currentTarget.hasPointerCapture(event.pointerId)) return;
-            const bounds = event.currentTarget.parentElement?.getBoundingClientRect();
-            if (!bounds?.width) return;
-            setBrowserPercent(Math.max(32, Math.min(65, Math.round(100 * (event.clientX - bounds.left) / bounds.width))));
-          }}
-        />
+        <ResourceBrowserDivider value={browserPercent} onChange={setBrowserPercent} />
         <section
           aria-label={previewSectionLabel}
           ref={previewRef}

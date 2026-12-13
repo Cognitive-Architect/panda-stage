@@ -100,6 +100,7 @@ export function FlaCompatibilityReviewSession({
   const [response, setResponse] = useState<FlaInspectionResponse | null>(null);
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [rasterSelection, setRasterSelection] = useState(createFlaWorkbenchCandidateSelection);
+  const [viewportCandidateIdentities, setViewportCandidateIdentities] = useState<readonly string[]>([]);
   const [snapshotCandidates, setSnapshotCandidates] = useState<readonly FlaWorkbenchCandidate[]>([]);
   const [sourceSequenceStart, setSourceSequenceStart] = useState<{ renderTargetId: string; frameIndex: number }>();
   const sourceFrameDisclosure = useRef(new Map<string, boolean>());
@@ -774,6 +775,7 @@ export function FlaCompatibilityReviewSession({
   const snapshotPreview = (
     <FlaStaticSnapshotReview
       active={reviewRoute === 'assets'}
+      viewportCandidateIdentities={viewportCandidateIdentities}
       key={sessionId + ':' + ir.source.sha256 + ':snapshot'}
       checkedCandidateKeys={checkedCandidateKeys}
       importLocked={selectionLocked}
@@ -938,6 +940,7 @@ export function FlaCompatibilityReviewSession({
                 onStartSequence={sourceSequence(target) ? startSourceSequence : undefined}
               />;
             })() : undefined}
+          onViewportCandidates={setViewportCandidateIdentities}
           onSearchTextChange={(value) => {
             setSearchText(value);
           }}

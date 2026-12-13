@@ -269,7 +269,7 @@ describe('read-only embedded video preview', () => {
     const metadata = { streamIndex: 0 } as NonNullable<Awaited<ReturnType<Prepare>>>['metadata'];
     const prepareEmbeddedVideo: Prepare = vi.fn(async () => {
       await new Promise<void>((resolve) => waiters.push(resolve));
-      return { bytes: fileBytes, mimeType: 'video/mp4', metadata, sourceSha256: 'a'.repeat(64) };
+      return { originalEntryName: 'fixture.mp4', bytes: fileBytes, mimeType: 'video/mp4' as const, metadata, sourceSha256: 'a'.repeat(64) };
     });
     const service = new FlaEmbeddedVideoService({ ffmpegAdapter: adapter, flaImportService: { prepareEmbeddedVideo } });
     const sessionId = '00000000-0000-4000-8000-000000000196';
