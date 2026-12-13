@@ -48,10 +48,10 @@
 
 先用 `query` 读取当前 `session` 与 `revision`；为每个长任务生成一个 UUID（PowerShell：`[guid]::NewGuid().ToString()`），作为 `jobId`。各命令的完整参数由 `help <命令>` 返回。
 
-- `observe.frames`：传 `session / expectedRevision / jobId / shotId`。例如 `samples: {kind: "times", timesMs: [0, 450, 900]}`，也可传帧号或连续帧。使用正式停帧渲染，返回 PNG 路径、采样时间、尺寸与有效状态，不移动播放头或改动工程。临时观察图保留约 15 分钟，有长期用途请在到期前另存一份。
+- `observe.frames`：传 `session / expectedRevision / jobId / shotId`。例如 `samples: {kind: "times", timesMs: [0, 450, 900]}`，也可传帧号或连续帧。使用正式停帧渲染，返回 PNG 路径、采样时间、尺寸与有效状态，不移动播放头或改动工程。临时观察图完成后约 15 分钟到期（`retentionMs`），最多保留 12 组任务回执（`maxReceipts`）。满额接收新任务时提前回收最旧一组，以先发生者为准。需继续分析的图片请及时复制到用户明确指定的位置。
 - `observe.clip`：传 `session / expectedRevision / jobId / outputPath`，以及工程时间 `range: {startMs, endMs}`。默认 640×360 MP4，使用正式范围导出及现有音频混合；默认不覆盖、不会自动删除这个显式指定的文件。
 - `export.prepare`：同样传版本和本机绝对 `outputPath`。视频 `target` 包含 `format: "mp4" | "webm" | "gif"` 和 `scope: {kind: "project"} | {kind: "shot", shotId} | {kind: "range", startMs, endMs}`。PNG 序列、精灵图用 `format: "png-sequence" | "sprite-sheet"`，传 `options.shotId / transparent` 与可选的镜头局部 `options.range`。精灵图用透明帧，可设 `options.spriteSheetOptions.format` 为 `panda` 或 `pixi`。文件默认不覆盖，视频只有显式 `target.overwrite: true` 才检查是否允许替换；序列与精灵图始终用新目录。格式、编码器、输出位置规则以正式预检结果为准。
-- 轮询 `job.status {jobId}`，预检得到 `phase: "prepared"` 后，用 `export.start {jobId, session}` 启动这一冻结版本。最终只有 `status: "completed"` 才确认打开回执中的产物；完成的视频回执含实测媒体信息。可用 `job.cancel {jobId}`；进入最终文件提交或原生工程复制时可能无法取消。断线先查同一 `jobId`，不要盲目换 ID 重跑。已失败的已冻结导出可检查恢复路径/目标后，尝试 `export.start {jobId, session, retry: true}`；版本或目标变化须重新预检。
+- 轮询 `job.status {jobId}`，预检得到 `phase: "prepared"` 后，用 `export.start {jobId, session}` 启动这一冻结版本。最终只有 `status: "completed"` 才确认打开回执中的产物；完成的视频回执含实测媒体信息。可用 `job.cancel {jobId}`；进入最终文件提交或原生工程复制时可能无法取消。断线先查同一 `jobId`，不要盲目换 ID 重跑。准备或失败回执若显示 `snapshotAvailable: false`，请用新 jobId 重新 `export.prepare`。快照仍有效的失败任务可检查恢复路径/目标后，尝试 `export.start {jobId, session, retry: true}`；版本或目标变化须重新预检。
 - `project.save-as`：传 `session / expectedRevision / jobId / parentDirectory / projectName`，以当前版本生成独立的 `.pandastage` 工程和引用的素材。它不覆盖同名工程、不切换当前窗口、不把原工程标成已保存；缺失或非法素材会阻止复制成功。完成后用 `job.status` 里的 `copy.projectRoot` 打开副本。
 
 ## 读取、改台词、撤销

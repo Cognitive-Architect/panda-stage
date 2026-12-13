@@ -31,7 +31,7 @@ const missing = (): DesktopAutomationResult => ({ ok: false, code: 'NOT_FOUND', 
 
 /** Thin local receipts over the shared formal preflight and export owner. No second renderer or file writer. */
 export function createDesktopExportJobs(
-  preparation: Pick<ExportPreparationService, 'selectOutput' | 'prepare' | 'cancel' | 'discard'>,
+  preparation: Pick<ExportPreparationService, 'selectOutput' | 'prepare' | 'cancel' | 'discard' | 'peekSnapshotRetryStatus'>,
   exporter: Pick<ExportService, 'getActiveJobId' | 'getJob' | 'cancelJob' | 'getCompletedOutputPath'>,
   startFormalExport: (request: ExportStartFormalRequest, onMedia: (metadata: FullProbeExportResult['probe']) => void) => Promise<ExportStartResponse>,
   getSnapshot: (root: string) => { project: Project; revision: number; dirty: boolean; openInstanceId?: number | null } | null,
@@ -41,10 +41,16 @@ export function createDesktopExportJobs(
   const describe = (job: Job) => {
     const native = job.nativeJobId ? exporter.getJob(job.nativeJobId) : null;
     const candidate = job.candidate;
-    const status = native?.status === 'cancelling' ? 'running' : native?.status
+    const current = native?.status === 'cancelling' ? 'running' : native?.status
       ?? (job.phase === 'prepared' ? 'pending' : job.phase === 'preparing' || job.phase === 'starting' || job.phase === 'copying' ? 'running' : job.phase);
+    const retry = candidate && (current === 'pending' || current === 'failed')
+      ? preparation.peekSnapshotRetryStatus(candidate.snapshotId) : undefined;
+    const expired = current === 'pending' && !retry?.available;
     return {
-      jobId: job.id, status, phase: native?.phase ?? job.phase, cancelling: job.cancelling === true || native?.status === 'cancelling',
+      jobId: job.id, status: expired ? 'failed' : current, phase: expired ? 'expired' : native?.phase ?? job.phase,
+      cancelling: job.cancelling === true || native?.status === 'cancelling',
+      ...(retry && { snapshotAvailable: retry.available, expiresAt: retry.expiresAt }),
+      ...(retry && !retry.available && { recovery: 'Run export.prepare with a new jobId.' }),
       projectId: job.projectId, instanceId: job.instanceId, revision: job.revision,
       ...(candidate && { snapshotId: candidate.snapshotId, scope: candidate.scope ?? { kind: 'project' },
         renderSettings: candidate.renderSettings, plannedDurationMs: candidate.plannedDurationMs,
@@ -174,9 +180,9 @@ export function createDesktopExportJobs(
       if (command.name === 'export.start') {
         if (!existing || existing.projectId !== command.session.projectId ||
           existing.instanceId !== command.session.instanceId) return missing();
-        const { status } = describe(existing);
-        if (existing.phase !== 'prepared' && !(command.retry && status === 'failed' && existing.candidate)) {
-          return ok(describe(existing)); // A repeated request never queues another export.
+        const receipt = describe(existing);
+        if (!receipt.snapshotAvailable || (existing.phase !== 'prepared' && !(command.retry && receipt.status === 'failed'))) {
+          return ok(receipt); // A repeated request never queues another export.
         }
         if (busy()) return { ok: false, code: 'UNAVAILABLE', message: 'Another formal export is active.' };
         launch(existing);

@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -67,6 +67,24 @@ describe('CLI over formal export preparation (native renderer start observed at 
     h.request(start);
     await vi.waitFor(() => expect(h.status(jobId)).toMatchObject({ ok: true, data: { phase: 'running', nativeJobId: expect.any(String) } }));
     expect(h.start).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports an evicted snapshot consistently without starting or retrying it', async () => {
+    const h = await harness();
+    const jobId = randomUUID();
+    h.request({ name: 'export.prepare', ...h.parameters, jobId, outputPath: path.join(h.root, 'expired.mp4'),
+      target: { format: 'mp4', scope: { kind: 'project' } } });
+    await vi.waitFor(() => expect(h.status(jobId)).toMatchObject({ ok: true,
+      data: { status: 'pending', snapshotAvailable: true, expiresAt: expect.any(Number) } }));
+    const ready = h.status(jobId);
+    if (!ready.ok) throw new Error(ready.message);
+    expect(await h.preparation.discard(undefined, String(ready.data.snapshotId))).toBe(true);
+    const expired = { ok: true, data: { status: 'failed', phase: 'expired', snapshotAvailable: false,
+      recovery: expect.stringContaining('export.prepare') } };
+    expect(h.status(jobId)).toMatchObject(expired);
+    expect(h.status(jobId)).toMatchObject(expired);
+    expect(h.request({ name: 'export.start', jobId, session: h.session, retry: true })).toMatchObject(expired);
+    expect(h.start).not.toHaveBeenCalled();
   });
 
   it('blocks default overwrite, respects GUI selection/jobs, and cancels a pending native snapshot', async () => {
@@ -148,8 +166,9 @@ it('copies a native Project through Main with the full source media closure and 
   expect(jobs.request(command, source)).toMatchObject({ ok: true, data: { status: 'running', phase: 'copying' } });
   const status = (jobId: string) => jobs.inspect({ name: 'job.status', jobId });
   const output = path.join(dir, '成品 副本.pandastage');
+  const canonicalOutput = path.join(await realpath(dir), path.basename(output));
   await vi.waitFor(() => expect(status(command.jobId)).toMatchObject({ ok: true, data: {
-    status: 'completed', copy: { projectRoot: output, assetCount: fixture.assets.length },
+    status: 'completed', copy: { projectRoot: canonicalOutput, assetCount: fixture.assets.length },
   } }));
   const reopened = await projects.openReadOnly(output);
   expect(reopened.project.shots).toEqual(fixture.shots);

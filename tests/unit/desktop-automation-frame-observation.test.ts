@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
@@ -93,6 +93,7 @@ describe('formal desktop frame observation', () => {
       const final = await result();
       expect(final).toMatchObject({
         status: 'completed', revision: 8, snapshotId: expect.any(String), completedFrames: 2, temporary: true,
+        retentionMs: 900000, maxReceipts: 12,
         frames: [
           { width: 96, height: 54, frameIndex: 1, shotTimeMs: 42, state: { layers: [{ layerId: controlId, world: expect.anything() }] } },
           { width: 96, height: 54, frameIndex: null, shotTimeMs: 1251, state: { layers: [{ layerId: controlId, x: 120, y: 90 }] } },
@@ -104,7 +105,10 @@ describe('formal desktop frame observation', () => {
         .toEqual([[secondShotId, 42, 3042], [secondShotId, 1251, 4251]]);
       expect(releaseJob).toHaveBeenCalledOnce();
       const directory = String(final.outputPath);
-      expect(path.relative(root, directory)).toMatch(/^panda-observe-/);
+      const canonical = await realpath(directory);
+      expect(path.relative(await realpath(root), canonical).split(path.sep)).toEqual([
+        expect.stringMatching(/^panda-observe-.+/), 'frames',
+      ]);
       const list = await readdir(directory);
       expect(list).toHaveLength(2);
       expect((await readFile(path.join(directory, list[0]!))).readUInt32BE(16)).toBe(96);

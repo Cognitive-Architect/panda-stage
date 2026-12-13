@@ -105,7 +105,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       nativeJobId: job.nativeJobId, totalFrames: job.count, completedFrames: native?.completedFrames ?? (job.status === 'completed' ? job.count : 0),
       renderSettings: job.renderSettings, issues: job.issues, error: job.error,
       diagnostics: native?.diagnostics, deliveryWarnings: native?.deliveryWarnings,
-      ...(job.status === 'completed' && { outputPath: job.outputPath, frames: job.frames, temporary: true, retentionMs }),
+      ...(job.status === 'completed' && { outputPath: job.outputPath, frames: job.frames, temporary: true, retentionMs, maxReceipts }),
     };
   };
   const retire = (job: Job) => {

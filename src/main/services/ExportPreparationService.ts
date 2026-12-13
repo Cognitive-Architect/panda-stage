@@ -909,8 +909,12 @@ export class ExportPreparationService {
     snapshotId: string,
   ): Promise<{ available: boolean; expiresAt: number | null }> {
     await this.pruneExpiredCandidates();
+    return this.peekSnapshotRetryStatus(snapshotId);
+  }
+
+  peekSnapshotRetryStatus(snapshotId: string): { available: boolean; expiresAt: number | null } {
     const stored = this.candidates.get(snapshotId);
-    return stored
+    return stored && (stored.retryExpiresAt > this.now().getTime() || this.activeExportSnapshots.has(snapshotId))
       ? { available: true, expiresAt: stored.retryExpiresAt }
       : { available: false, expiresAt: null };
   }
