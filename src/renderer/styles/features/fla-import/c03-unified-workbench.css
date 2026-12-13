@@ -329,6 +329,11 @@
   scrollbar-gutter: stable;
 }
 
+.fla-c03-more-candidates {
+  grid-column: 1 / -1;
+  justify-self: center;
+}
+
 .fla-c03-candidate {
   display: grid;
   min-width: 0;

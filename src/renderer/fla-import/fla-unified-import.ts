@@ -7,6 +7,7 @@ export interface FlaUnifiedImportItem {
   key: string;
   kind: FlaWorkbenchCandidateKind;
   identityKey: string;
+  observedSha256?: string;
   label: string;
 }
 
@@ -54,7 +55,7 @@ export interface FlaUnifiedImportReceipt {
 export function flaUnifiedCandidateSelectionKey(candidate: FlaWorkbenchCandidate): string {
   const operationBinding = candidate.kind === 'sequence'
     ? candidate.preview.requestId ?? ''
-    : candidate.kind === 'snapshot'
+    : candidate.kind === 'snapshot' && !candidate.discovered
       ? candidate.preview.bindingKey
       : '';
   return JSON.stringify([candidate.kind, candidate.identityKey, operationBinding]);
@@ -66,6 +67,8 @@ export function describeFlaUnifiedCandidate(candidate: FlaWorkbenchCandidate): F
     kind: candidate.kind,
     identityKey: candidate.identityKey,
     label: candidate.displayLabel,
+    ...(candidate.kind === 'snapshot' && candidate.discovered && candidate.preview.sha256
+      ? { observedSha256: candidate.preview.sha256 } : {}),
   };
 }
 

@@ -127,6 +127,9 @@ export function FlaUnifiedWorkbench({
   const browseScrollTopRef = useRef(0);
   const restoreBrowseScrollRef = useRef(false);
   const visibleCandidates = filterFlaUnifiedCandidates(candidates, searchText, selectedOnly);
+  const [pageLimit, setPageLimit] = useState(80);
+  const displayedCandidates = visibleCandidates.slice(0, pageLimit);
+  useEffect(() => setPageLimit(80), [searchText, selectedOnly]);
   const focusedCandidate = candidates.find((candidate) =>
     candidate.identityKey === focusedCandidateIdentityKey,
   ) ?? null;
@@ -218,11 +221,11 @@ export function FlaUnifiedWorkbench({
 
     if (focusedCandidate.kind === 'snapshot' || focusedCandidate.kind === 'sequence') {
       if (focusedCandidate.kind === 'snapshot' && showSnapshotPreview) return null;
-      if (focusedCandidate.kind === 'snapshot' && !focusedCandidate.selectable) {
+      if (focusedCandidate.kind === 'snapshot' && (!focusedCandidate.selectable || focusedCandidate.unscanned)) {
         return <PreviewPlaceholder candidate={focusedCandidate} />;
       }
       if (focusedCandidate.kind === 'sequence' &&
-        (!focusedCandidate.supported || focusedCandidate.blank || focusedCandidate.preview.status === 'error' || !relatedSnapshot?.selectable)) {
+        ((!focusedCandidate.supported && !focusedCandidate.unscanned) || focusedCandidate.blank || focusedCandidate.preview.status === 'error' || !relatedSnapshot?.selectable)) {
         return <PreviewPlaceholder candidate={focusedCandidate} />;
       }
       return null;
@@ -352,7 +355,7 @@ export function FlaUnifiedWorkbench({
             ref={candidateGridRef}
             role="list"
           >
-            {visibleCandidates.length > 0 ? visibleCandidates.map((candidate) => {
+            {displayedCandidates.length > 0 ? displayedCandidates.map((candidate) => {
               const thumbnail = candidatePreviewUrl(candidate, allCandidates);
               const fullItemLabel = candidate.displayLabel;
               const cardLabel = candidate.cardLabel ?? candidate.displayLabel;
@@ -455,6 +458,13 @@ export function FlaUnifiedWorkbench({
                     : `暂时没有可显示的${candidateListLabel.replace(/ 列表$/u, '')}。`)}
               </li>
             )}
+            {displayedCandidates.length < visibleCandidates.length ? (
+              <li className="fla-c03-more-candidates">
+                <button onClick={() => setPageLimit((limit) => limit + 80)} type="button">
+                  显示更多（{displayedCandidates.length}/{visibleCandidates.length}）
+                </button>
+              </li>
+            ) : null}
           </ul>
         </section>
 
@@ -765,7 +775,7 @@ function candidateStatus(candidate: FlaWorkbenchCandidate): string {
     case 'checking':
       return candidate.kind === 'sequence' ? '' : '加载中…';
     case 'unscanned':
-      return '';
+      return candidate.kind === 'snapshot' && candidate.discovered ? '未检查' : '';
     case 'unsupported':
       return '暂无法预览';
     case 'blank':

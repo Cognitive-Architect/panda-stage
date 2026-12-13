@@ -122,7 +122,6 @@ export function FlaCompatibilityReviewSession({
   const [graphicInstanceImporting, setGraphicInstanceImporting] = useState(false);
   const [recoveryRequired, setRecoveryRequired] = useState(false);
   const recoveryRequiredRef = useRef(false);
-  const [snapshotScanRequested, setSnapshotScanRequested] = useState(false);
   const [rasterPreviewRequest, setRasterPreviewRequest] = useState<{ sessionId: string; mediaId: string } | null>(null);
   const [rasterPreview, setRasterPreview] = useState<{ mediaId: string; url?: string } | null>(null);
   const [thumbnailUrls, setThumbnailUrls] = useState<Readonly<Record<string, string>>>({});
@@ -266,8 +265,8 @@ export function FlaCompatibilityReviewSession({
       : null;
   const showSnapshotPreview = Boolean(focusedSnapshotCandidate &&
     !(focusedCandidate?.kind === 'sequence' && focusedCandidate.selectable) &&
-    !(focusedCandidate?.kind === 'sequence' && (!focusedCandidate.supported || focusedCandidate.blank || focusedCandidate.preview.status === 'error')));
-  const showSequencePreview = Boolean(focusedSequenceCandidate?.supported && !focusedSequenceCandidate.blank &&
+    !(focusedCandidate?.kind === 'sequence' && ((!focusedCandidate.supported && !focusedCandidate.unscanned) || focusedCandidate.blank || focusedCandidate.preview.status === 'error')));
+  const showSequencePreview = Boolean(focusedSequenceCandidate && (focusedSequenceCandidate.supported || focusedSequenceCandidate.unscanned) && !focusedSequenceCandidate.blank &&
     !(focusedCandidate?.kind === 'sequence' && focusedCandidate.preview.status === 'error'));
   const showGeneratedSequencePreview = focusedCandidate?.kind === 'sequence' && focusedCandidate.selectable;
   const selectionLocked = unifiedImportRunning || graphicInstanceImporting || recoveryRequired;
@@ -377,8 +376,7 @@ export function FlaCompatibilityReviewSession({
     if (candidate.kind === 'raster') {
       setRasterSelection((current) => focusFlaWorkbenchCandidate(current, candidate.id));
       if (structureOnly && sessionId) setRasterPreviewRequest({ sessionId, mediaId: candidate.id });
-    } else if (candidate.kind === 'snapshot') {
-      setSnapshotScanRequested(true);
+
     }
   };
   const sourceSequence = (target: FlaRenderTarget) => visibleSequenceCandidates.find(candidate =>
@@ -387,7 +385,7 @@ export function FlaCompatibilityReviewSession({
     candidate.operation.target.sourceTimelineIndex === target.sourceTimelineIndex);
   const startSourceSequence = (target: FlaRenderTarget, frameIndex: number): void => {
     const sequence = sourceSequence(target);
-    if (!sequence || selectionLocked) return;
+    if (!sequence || (!sequence.supported && !sequence.unscanned) || selectionLocked) return;
     setSourceSequenceStart({ renderTargetId: sequence.operation.target.renderTargetId, frameIndex });
     focusUnifiedCandidate(sequence);
   };
@@ -407,7 +405,8 @@ export function FlaCompatibilityReviewSession({
           ? `${target.userLabel.replace(/ · 第 \d+ 帧$/u, '')} · 第 ${frame + 1} 帧`
           : target.userLabel,
       },
-      previewSupported: true,
+      previewSupported: false,
+      unchecked: true,
       isBlank: false,
       catalogRole: existing?.catalogRole ?? (target.kind === 'scene' ? 'scene' : 'graphic-state'),
     };
@@ -447,7 +446,6 @@ export function FlaCompatibilityReviewSession({
   useEffect(() => {
     setCheckedCandidates(new Map());
     setImportReceipt(null);
-    setSnapshotScanRequested(false);
     setRasterPreviewRequest(null);
     setRasterPreview(null);
   }, [sessionId, ir?.source.sha256]);
@@ -767,7 +765,6 @@ export function FlaCompatibilityReviewSession({
   const snapshotPreview = (
     <FlaStaticSnapshotReview
       active={reviewRoute === 'assets'}
-      deferPreviewScan={structureOnly && !snapshotScanRequested}
       key={sessionId + ':' + ir.source.sha256 + ':snapshot'}
       checkedCandidateKeys={checkedCandidateKeys}
       importLocked={selectionLocked}
@@ -929,7 +926,7 @@ export function FlaCompatibilityReviewSession({
                 initialOpen={sourceFrameDisclosure.current.get(sourceKey)}
                 onOpenChange={(open) => sourceFrameDisclosure.current.set(sourceKey, open)}
                 onChooseFrame={focusSourceFrame}
-                onStartSequence={sourceSequence(target)?.supported ? startSourceSequence : undefined}
+                onStartSequence={sourceSequence(target) ? startSourceSequence : undefined}
               />;
             })() : undefined}
           onSearchTextChange={(value) => {

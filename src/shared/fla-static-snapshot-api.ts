@@ -107,6 +107,7 @@ export const FlaRenderableTargetCatalogEntrySchema = z
     // Whether the user can actually preview this target right now. If
     // false, unsupportedReason is required.
     previewSupported: z.boolean(),
+    unchecked: z.literal(true).optional(),
     // Authored state has no visible drawable nodes. Kept in the catalog so
     // blank states remain inspectable but can be demoted from import choices.
     isBlank: z.boolean().default(false),
@@ -114,7 +115,8 @@ export const FlaRenderableTargetCatalogEntrySchema = z
   })
   .strict()
   .refine(
-    (entry) => entry.previewSupported || Boolean(entry.unsupportedReason),
+    (entry) => entry.unchecked ? !entry.previewSupported && !entry.isBlank && !entry.unsupportedReason :
+      entry.previewSupported || Boolean(entry.unsupportedReason),
     'unsupportedReason is required when previewSupported is false',
   );
 
@@ -140,6 +142,27 @@ export const FlaSourceFrameSuggestionQuerySchema = z.object({
 export type FlaSourceFrameSuggestion = z.infer<typeof FlaSourceFrameSuggestionSchema>;
 export type FlaSourceFrameSuggestionQuery = z.infer<typeof FlaSourceFrameSuggestionQuerySchema>;
 
+export const FLA_RENDERABLE_TARGET_DIRECTORY_PAGE_SIZE = 64;
+
+export const FlaRenderableTargetDirectoryQuerySchema = z.object({
+  search: z.string().max(500),
+  offset: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER - FLA_RENDERABLE_TARGET_DIRECTORY_PAGE_SIZE),
+}).strict();
+export type FlaRenderableTargetDirectoryQuery = z.infer<typeof FlaRenderableTargetDirectoryQuerySchema>;
+
+const FlaRenderableTargetDescriptorSchema = z.object({
+  target: FlaRenderTargetSchema,
+  catalogRole: FlaRenderableTargetCatalogRoleSchema,
+}).strict();
+export type FlaRenderableTargetDescriptor = z.infer<typeof FlaRenderableTargetDescriptorSchema>;
+
+const FlaRenderableTargetDirectoryPageSchema = z.object({
+  items: z.array(FlaRenderableTargetDescriptorSchema).max(FLA_RENDERABLE_TARGET_DIRECTORY_PAGE_SIZE),
+  total: z.number().int().nonnegative(),
+  hasMore: z.boolean(),
+}).strict();
+export type FlaRenderableTargetDirectoryPage = z.infer<typeof FlaRenderableTargetDirectoryPageSchema>;
+
 export const FlaRenderableTargetCatalogSchema = z
   .object({
     ok: z.literal(true),
@@ -149,6 +172,7 @@ export const FlaRenderableTargetCatalogSchema = z
       .max(FLA_STATIC_SNAPSHOT_LIMITS.maxRenderableTargetsPerFile),
     // A bounded catalog may omit authored states after its limit. Report the
     // exact remainder so the UI never presents the bounded prefix as complete.
+    directory: FlaRenderableTargetDirectoryPageSchema.optional(),
     frameSuggestions: z.object({
       items: z.array(FlaSourceFrameSuggestionSchema).max(FLA_SOURCE_FRAME_SUGGESTION_PAGE_SIZE),
       hasMore: z.boolean(),
@@ -171,8 +195,15 @@ export const FlaRenderableTargetCatalogRequestSchema = z
     // keeps the root-target catalog so its range controls remain unchanged.
     includeAuthoredStates: z.boolean().default(false),
     frameSuggestionsFor: FlaSourceFrameSuggestionQuerySchema.optional(),
+    directoryFor: FlaRenderableTargetDirectoryQuerySchema.optional(),
   })
-  .strict();
+  .strict()
+  .refine((request) => !request.frameSuggestionsFor || !request.directoryFor, 'Choose one catalog query.');
+export type FlaRenderableTargetCatalogOptions = {
+  readonly includeAuthoredStates?: boolean;
+  readonly frameSuggestionsFor?: FlaSourceFrameSuggestionQuery;
+  readonly directoryFor?: FlaRenderableTargetDirectoryQuery;
+};
 
 export const FlaRenderableTargetCatalogResponseSchema = z.union([
   FlaRenderableTargetCatalogSchema,
@@ -253,6 +284,7 @@ export const FlaStaticSnapshotPreviewErrorCodeSchema = z.enum([
   'SESSION_NOT_FOUND',
   'SOURCE_MISMATCH',
   'TARGET_UNSUPPORTED',       // target kind is not renderable in this build
+  'TARGET_EMPTY',             // discovered frame contains no drawable content
   'TARGET_OUT_OF_RANGE',      // selectedFrameIndex invalid for current target
   'RENDER_TIMEOUT',           // R0 spike's 30s wall clock was hit
   'RENDER_CANCELLED',         // latest-request-wins cancellation

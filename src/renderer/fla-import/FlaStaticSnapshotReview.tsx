@@ -12,7 +12,7 @@ import type { EditorProjectSnapshot } from '../stores/EditorProjectStore';
 import { boundedUnsupportedReason, FlaStageF2UnavailableDetails } from './FlaStageF';
 import { FlaPreviewFailure } from './FlaPreviewFailure';
 import type { FlaStageGTerminalState } from './FlaStageGTerminal';
-import { flaStaticSnapshotClient, type FlaStaticSnapshotCatalogClient } from './fla-static-snapshot-render';
+import { flaStaticSnapshotClient, listFlaRenderableTargets, type FlaStaticSnapshotCatalogClient } from './fla-static-snapshot-render';
 import {
   flaStaticSnapshotPreviewQueue,
   runFlaStaticSnapshotPreviewTransaction,
@@ -336,11 +336,11 @@ export function FlaStaticSnapshotReview({
     setFocusedPreview(next);
   }, []);
 
-  const markFocusedPreviewUnavailable = useCallback((candidateId: string, identityKey: string, message: string): void => {
+  const markFocusedPreviewUnavailable = useCallback((candidateId: string, identityKey: string, message: string, status: 'error' | 'unsupported' | 'blank' = 'error'): void => {
     updateFocusedPreview({ key: identityKey, status: 'error', message });
     setPreviews((current) => ({
       ...current,
-      [candidateId]: { ...current[candidateId], status: 'error', reason: message },
+      [candidateId]: { ...current[candidateId], status, reason: message },
     }));
   }, [updateFocusedPreview]);
 
@@ -373,7 +373,10 @@ export function FlaStaticSnapshotReview({
     void (async () => {
       try {
         const catalogStartedAt = startIssue762Profile();
-        const response = await flaStaticSnapshotClient.catalog(sessionId, { includeAuthoredStates: true });
+        const response = presentation === 'unified-preview'
+          ? await listFlaRenderableTargets(sessionId, true, () => !disposed)
+          : await flaStaticSnapshotClient.catalog(sessionId, { includeAuthoredStates: true });
+        if (!response) return;
         finishIssue762Profile('ui.catalog.main-roundtrip', catalogStartedAt, {
           outcome: response.ok ? 'success' : response.error.code,
           candidateCount: response.ok ? response.entries.length : 0,
@@ -388,7 +391,7 @@ export function FlaStaticSnapshotReview({
         setEntries(response.entries);
         setCatalogSummary(response.summary);
         setOmittedCandidateCount(response.omittedCandidateCount);
-        if (deferPreviewScan) {
+        if (deferPreviewScan || response.directory) {
           setPreviews(Object.fromEntries(response.entries
             .filter((entry) => entry.previewSupported && !entry.isBlank)
             .map((entry) => [flaStaticSnapshotCandidateKey(entry), { status: 'unscanned' }])));
@@ -579,7 +582,7 @@ export function FlaStaticSnapshotReview({
       if (fullSizePreview) URL.revokeObjectURL(fullSizePreview.url);
       focusedPreviewUrlRef.current = null;
     };
-  }, [candidateContext, deferPreviewScan, onTerminalStateChange, sessionId, updateFocusedPreview]);
+  }, [candidateContext, deferPreviewScan, onTerminalStateChange, presentation, sessionId, updateFocusedPreview]);
 
   useEffect(() => {
     if (!active) return;
@@ -588,10 +591,11 @@ export function FlaStaticSnapshotReview({
     const entry = focusedEntry;
     const status = focusedStatus;
     const isOnDemand = Boolean(entry && onDemandEntries.includes(entry));
-    if (deferPreviewScan && !isOnDemand) return;
+    const unchecked = entry?.unchecked === true;
+    if (deferPreviewScan && !isOnDemand && !unchecked) return;
     const explicitRetry = Boolean(identityKey && retryIdentityRef.current === identityKey);
     const needsFreshPreview = explicitRetry || (phase === 'ready' &&
-      (status?.status === 'checking' || (isOnDemand && (!status || status.status === 'unscanned'))));
+      (status?.status === 'checking' || ((isOnDemand || unchecked) && (!status || status.status === 'unscanned'))));
     const canRequest = Boolean(
       candidateId && identityKey && entry && ((status?.status === 'supported' && status.sha256) || needsFreshPreview) &&
       (phase === 'scanning' || phase === 'ready'),
@@ -655,7 +659,9 @@ export function FlaStaticSnapshotReview({
               ? '候选图像已变化。请重新检查后再导入。'
               : null;
       if (failureMessage) {
-        markFocusedPreviewUnavailable(candidateId, identityKey, failureMessage);
+        const error = outcome.response && !outcome.response.ok ? outcome.response.error : null;
+        const status = error?.code === 'TARGET_EMPTY' ? 'blank' : error?.code === 'TARGET_UNSUPPORTED' ? 'unsupported' : 'error';
+        markFocusedPreviewUnavailable(candidateId, identityKey, failureMessage, status);
         return;
       }
 
@@ -667,13 +673,24 @@ export function FlaStaticSnapshotReview({
           URL.revokeObjectURL(thumbnail);
           return;
         }
-        if (isOnDemand) {
+        if (isOnDemand || unchecked) {
           const replaced = onDemandUrlsRef.current.get(candidateId);
           if (replaced) {
             URL.revokeObjectURL(replaced);
             previewUrlsRef.current.delete(replaced);
           }
           onDemandUrlsRef.current.set(candidateId, thumbnail);
+          const evictedCandidate = onDemandUrlsRef.current.size > 96
+            ? onDemandUrlsRef.current.entries().next().value : undefined;
+          if (evictedCandidate && evictedCandidate[0] !== candidateId) {
+            const [evictedId, url] = evictedCandidate;
+            onDemandUrlsRef.current.delete(evictedId);
+            previewUrlsRef.current.delete(url);
+            URL.revokeObjectURL(url);
+            setPreviews((current) => current[evictedId]?.status === 'supported' ? ({
+              ...current, [evictedId]: { ...current[evictedId], previewUrl: undefined },
+            }) : current);
+          }
         }
         previewUrlsRef.current.add(thumbnail);
         setPreviews((current) => ({ ...current, [candidateId]: {
@@ -742,9 +759,11 @@ export function FlaStaticSnapshotReview({
     shouldCancel,
     onItemCompleted,
   ): Promise<FlaUnifiedRouteResult> => {
-    const selectedKeys = new Set(selectedItems.map((item) => item.key));
-    const selectedCandidates = candidates.filter((candidate) =>
-      candidate.selectable && selectedKeys.has(flaUnifiedCandidateSelectionKey(candidate)),
+    const selectedByKey = new Map(selectedItems.map((item) => [item.key, item]));
+    const selectedCandidates = candidates.filter((candidate) => {
+      const item = selectedByKey.get(flaUnifiedCandidateSelectionKey(candidate));
+      return candidate.selectable && item && (!item.observedSha256 || item.observedSha256 === candidate.preview.sha256);
+    },
     );
     const selectedEntryKeys = new Set(selectedCandidates.map((candidate) => candidate.id));
     const selectedForImport = entries.filter((entry) => selectedEntryKeys.has(flaStaticSnapshotCandidateKey(entry)));
@@ -1312,8 +1331,28 @@ export async function runFlaStaticSnapshotBatchImport(options: {
       continue;
     }
 
-    const expectedPreview = previews[key];
-    if (!expectedPreview?.sha256 || expectedPreview.status !== 'supported') {
+    const knownPreview = previews[key];
+    let expectedSha256 = knownPreview?.status === 'supported' ? knownPreview.sha256 : undefined;
+    if (!expectedSha256 && entry.unchecked && (!knownPreview || knownPreview.status === 'unscanned' || knownPreview.status === 'checking')) {
+      const check = await runFlaStaticSnapshotPreviewTransaction(client, {
+        format: 'fla-static-snapshot-preview',
+        version: 1,
+        requestId: crypto.randomUUID(),
+        sessionId,
+        target: { ...entry.target, selectedFrameIndex: entry.target.selectedFrameIndex ?? 0 },
+      }, queue, undefined, { shouldRun: () => !shouldCancel(), profileLabel: 'commit-check' });
+      if (check.response?.ok && check.response.bytes && !check.operationError && !check.cleanupError) {
+        expectedSha256 = check.response.sha256;
+      } else {
+        items.push({ key, label, status: shouldCancel() ? 'not-attempted' : 'failed',
+          message: shouldCancel() ? '已取消后续导入，此项未尝试。' :
+            check.response && !check.response.ok ? check.response.error.message : '无法检查此候选，未导入。' });
+        cancelled ||= shouldCancel();
+        reportProgress(index);
+        continue;
+      }
+    }
+    if (!expectedSha256) {
       items.push({ key, label, status: 'failed', message: '缺少可用且已检查的预览，未导入。' });
       reportProgress(index);
       continue;
@@ -1341,7 +1380,7 @@ export async function runFlaStaticSnapshotBatchImport(options: {
             message: preview.ok ? '重新检查时没有得到预览图像。' : preview.error.message,
           };
         }
-        if (preview.sha256 !== expectedPreview.sha256) {
+        if (preview.sha256 !== expectedSha256) {
           return {
             kind: 'preview-changed' as const,
             message: '候选图像已变化；为避免导入未确认内容，此项未导入。',
@@ -1379,9 +1418,15 @@ export async function runFlaStaticSnapshotBatchImport(options: {
         });
         return { kind: 'commit-response' as const, response };
       },
-      { profileLabel: 'commit-preview', candidateIndex: index },
+      { profileLabel: 'commit-preview', candidateIndex: index, shouldRun: () => !shouldCancel() },
     );
 
+    if (outcome.skipped && shouldCancel()) {
+      cancelled = true;
+      items.push({ key, label, status: 'not-attempted', message: '已取消后续导入，此项未尝试。' });
+      reportProgress(index);
+      continue;
+    }
     if (outcome.operationError) {
       const message = commitAttempted
         ? '提交结果无法确认；为避免重复写入，已停止后续导入。请检查素材库后再处理。'

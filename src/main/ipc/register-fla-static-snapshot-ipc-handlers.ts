@@ -46,6 +46,7 @@ export function registerFlaStaticSnapshotIpcHandlers(
     }
     const result = await renderSession.catalog(parsed.sessionId, {
       includeAuthoredStates: parsed.includeAuthoredStates,
+      ...(parsed.directoryFor ? { directoryFor: parsed.directoryFor } : {}),
       ...(parsed.frameSuggestionsFor ? { frameSuggestionsFor: parsed.frameSuggestionsFor } : {}),
     });
     if (!result.ok) {
@@ -58,6 +59,7 @@ export function registerFlaStaticSnapshotIpcHandlers(
       ok: true,
       sessionId: parsed.sessionId,
       entries: result.entries,
+      ...(result.directory ? { directory: result.directory } : {}),
       ...(result.frameSuggestions ? { frameSuggestions: result.frameSuggestions } : {}),
       omittedCandidateCount: result.omittedCandidateCount,
       summary: result.summary,

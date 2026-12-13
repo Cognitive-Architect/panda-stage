@@ -33,7 +33,7 @@ import type {
   FlaFrameSequenceSuccess,
 } from '../../shared/fla-frame-sequence-api';
 import type { EditorProjectSnapshot } from '../stores/EditorProjectStore';
-import { flaStaticSnapshotClient } from './fla-static-snapshot-render';
+import { listFlaRenderableTargets, flaStaticSnapshotClient } from './fla-static-snapshot-render';
 import { flaFrameSequenceClient } from './fla-frame-sequence-render';
 import { flaStaticSnapshotPreviewQueue } from './fla-static-snapshot-preview-transaction';
 import { boundedUnsupportedReason, FlaStageF2UnavailableDetails } from './FlaStageF';
@@ -547,7 +547,10 @@ export function FlaFrameSequenceReview({
     catalogInitializedRef.current = false;
     void (async () => {
       try {
-        const response = await flaStaticSnapshotClient.catalog(sessionId);
+        const response = presentation === 'unified-preview'
+          ? await listFlaRenderableTargets(sessionId, false, () => !disposed)
+          : await flaStaticSnapshotClient.catalog(sessionId);
+        if (!response) return;
         if (disposed) return;
         if (!response.ok) {
           setErrorMessage(response.error.message);
@@ -556,13 +559,13 @@ export function FlaFrameSequenceReview({
         }
         // The cover frame's failure only describes that frame. A long source
         // can still contain valid short ranges, verified by the usual render.
-        const rangeEntries = response.entries.map(entry => entry.target.frameCount > FLA_GRAPHIC_MAX_FRAMES
+        const rangeEntries = response.entries.map(entry => !entry.unchecked && entry.target.frameCount > FLA_GRAPHIC_MAX_FRAMES
           ? { ...entry, previewSupported: true, isBlank: false, unsupportedReason: undefined }
           : entry);
         setEntries(rangeEntries);
         if (!catalogInitializedRef.current) {
           catalogInitializedRef.current = true;
-          const firstSupported = rangeEntries.find((entry) => entry.previewSupported);
+          const firstSupported = rangeEntries.find((entry) => entry.previewSupported || entry.unchecked);
           if (firstSupported) {
             const defaultRange = getDefaultSequenceRange(firstSupported.target.frameCount);
             setSelectedTargetId(firstSupported.target.renderTargetId);
@@ -1007,7 +1010,7 @@ export function FlaFrameSequenceReview({
   }
 
   const target = selectedEntry.target;
-  const supported = selectedEntry.previewSupported;
+  const supported = selectedEntry.previewSupported || selectedEntry.unchecked;
   const intentLocked = phase === 'rendering' || phase === 'committing' || importLocked;
   const singleImportDisabled = !canImportSingle || importLocked ||
     (effectiveImportAsAnimation && animationName.trim().length === 0);
@@ -1574,10 +1577,10 @@ export function FlaFrameSequenceReview({
           data-focused-target-id={focusedEntry?.target.renderTargetId}
           data-testid="fla-frame-sequence-details-region"
         >
-          {focusedEntry && !focusedEntry.previewSupported ? (
+          {focusedEntry && !focusedEntry.previewSupported && !focusedEntry.unchecked ? (
             <FlaStageF2UnavailableDetails entry={focusedEntry} />
           ) : null}
-          {focusedEntry?.previewSupported !== false ? (
+          {(focusedEntry?.previewSupported !== false || focusedEntry.unchecked) ? (
             <>
           <p className="fla-render-panel-kicker">序列详情</p>
           <h3 title={target.userLabel}>{target.userLabel}</h3>

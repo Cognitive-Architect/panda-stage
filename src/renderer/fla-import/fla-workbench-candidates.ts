@@ -93,6 +93,7 @@ export type FlaWorkbenchCandidate =
     })
   | (FlaWorkbenchCandidateBase & {
       kind: 'snapshot';
+      discovered?: true;
       provenance: {
         renderTargetId: string;
         targetKind: FlaRenderTarget['kind'];
@@ -258,11 +259,13 @@ export function createFlaWorkbenchCandidates(
     const supported = state.supported;
     const blank = state.status === 'blank';
     const unscanned = state.status === 'checking' || state.status === 'unscanned';
-    const selectable = supported && preview.verified && !blank;
+    const selectable = (supported && preview.verified && !blank) ||
+      (entry.unchecked === true && unscanned);
     candidates.push({
       id,
       identityKey,
       kind: 'snapshot',
+      ...(entry.unchecked ? { discovered: true as const } : {}),
       catalogRole: entry.catalogRole ?? (entry.target.kind === 'scene' ? 'scene' : 'graphic-state'),
       displayLabel: [target.suggestedFrameName, readableRenderTargetLabel(target, true)].filter(Boolean).join(' · '),
       searchText: [
@@ -541,7 +544,7 @@ function resolveSnapshotPreviewState(
   reason?: string;
 } {
   if (entry.isBlank || preview?.status === 'blank') return { status: 'blank', supported: false };
-  if (!entry.previewSupported || preview?.status === 'unsupported') {
+  if ((!entry.previewSupported && !entry.unchecked) || preview?.status === 'unsupported') {
     return {
       status: 'unsupported',
       supported: false,
@@ -551,7 +554,7 @@ function resolveSnapshotPreviewState(
   if (preview?.status === 'error') {
     return { status: 'error', supported: false, reason: preview.reason };
   }
-  if (preview?.status === 'supported' && preview.sha256 && preview.previewUrl) {
+  if (preview?.status === 'supported' && preview.sha256 && (preview.previewUrl || entry.unchecked)) {
     return {
       status: 'verified',
       supported: true,
@@ -560,8 +563,8 @@ function resolveSnapshotPreviewState(
     };
   }
   return {
-    status: preview?.status === 'unscanned' ? 'unscanned' : 'checking',
-    supported: true,
+    status: preview?.status === 'unscanned' || (entry.unchecked && !preview) ? 'unscanned' : 'checking',
+    supported: !entry.unchecked,
     ...(preview?.reason ? { reason: preview.reason } : {}),
   };
 }
@@ -577,7 +580,7 @@ function resolveSequencePreviewState(
   reason?: string;
 } {
   if (entry.isBlank || preview?.status === 'blank') return { status: 'blank', supported: false };
-  if (!entry.previewSupported || preview?.status === 'unsupported') {
+  if ((!entry.previewSupported && !entry.unchecked) || preview?.status === 'unsupported') {
     return {
       status: 'unsupported',
       supported: false,
@@ -604,7 +607,7 @@ function resolveSequencePreviewState(
   }
   return {
     status: preview?.status === 'checking' ? 'checking' : 'unscanned',
-    supported: true,
+    supported: !entry.unchecked,
     ...(preview?.reason ? { reason: preview.reason } : {}),
   };
 }
