@@ -108,7 +108,7 @@ export interface SnapshotImportReceipt {
 
 type FocusedSnapshotPreview =
   | { key: string; status: 'loading' }
-  | { key: string; status: 'ready'; url: string; width: number; height: number; projectionWarning?: string }
+  | { key: string; status: 'ready'; url: string; png: Blob; sha256: string; width: number; height: number; projectionWarning?: string }
   | { key: string; status: 'error'; message: string };
 
 export function FlaStaticSnapshotReview({
@@ -530,7 +530,8 @@ export function FlaStaticSnapshotReview({
           } else {
             try {
               const thumbnailStartedAt = startIssue762Profile();
-              const previewUrl = await createCandidateThumbnailUrl(outcome.response.bytes);
+              const png = createSnapshotPng(outcome.response.bytes);
+              const previewUrl = await createCandidateThumbnailUrl(png);
               finishIssue762Profile('ui.thumbnail.candidate-create', thumbnailStartedAt, {
                 candidateIndex: index,
                 targetId: entry.target.renderTargetId,
@@ -548,11 +549,13 @@ export function FlaStaticSnapshotReview({
               });
               const identityKey = flaWorkbenchSnapshotIdentityKey(candidateContext, entry);
               if (focusedCandidateIdentityKeyRef.current === identityKey) {
-                const fullSizeUrl = createCandidateFullSizeUrl(outcome.response.bytes);
+                const fullSizeUrl = URL.createObjectURL(png);
                 updateFocusedPreview({
                   key: identityKey,
                   status: 'ready',
                   url: fullSizeUrl,
+                  png,
+                  sha256: outcome.response.sha256,
                   width: outcome.response.width,
                   height: outcome.response.height,
                   projectionWarning: outcome.response.projectionWarning,
@@ -615,7 +618,9 @@ export function FlaStaticSnapshotReview({
   }, [candidateContext, deferPreviewScan, onTerminalStateChange, presentation, sessionId, updateFocusedPreview]);
 
   useEffect(() => {
-    if (!active) return;
+    // The legacy catalog scan owns preview requests until it settles. In the
+    // deferred workbench the catalog is already ready before any raster work.
+    if (!active || phase === 'scanning') return;
     const candidateId = effectiveFocusedCandidateKey;
     const identityKey = effectiveFocusedCandidateIdentityKey;
     const entry = focusedEntry;
@@ -628,12 +633,12 @@ export function FlaStaticSnapshotReview({
       (status?.status === 'checking' || ((isOnDemand || unchecked) && (!status || status.status === 'unscanned'))));
     const canRequest = Boolean(
       candidateId && identityKey && entry && ((status?.status === 'supported' && status.sha256) || needsFreshPreview) &&
-      (phase === 'scanning' || phase === 'ready'),
+      phase === 'ready',
     );
 
     if (!canRequest || !candidateId || !identityKey || !entry) {
       if (
-        phase !== 'scanning' && phase !== 'ready' ||
+        phase !== 'ready' ||
         focusedPreviewUrlRef.current && focusedPreviewUrlRef.current.key !== identityKey
       ) {
         updateFocusedPreview(null);
@@ -697,15 +702,16 @@ export function FlaStaticSnapshotReview({
 
       const response = outcome.response;
       if (!response?.ok) return;
-      if (needsFreshPreview) {
-        const thumbnail = await createCandidateThumbnailUrl(response.bytes);
+      const png = createSnapshotPng(response.bytes);
+      if (needsFreshPreview || !onDemandUrlsRef.current.has(candidateId) && entry.unchecked) {
+        const thumbnail = await createCandidateThumbnailUrl(png);
         if (disposed || focusedCandidateIdentityKeyRef.current !== identityKey) {
           URL.revokeObjectURL(thumbnail);
           return;
         }
         rememberThumbnail(candidateId, thumbnail, response.sha256);
       }
-      const url = createCandidateFullSizeUrl(response.bytes);
+      const url = URL.createObjectURL(png);
       if (disposed || focusedCandidateIdentityKeyRef.current !== identityKey) {
         URL.revokeObjectURL(url);
         return;
@@ -714,6 +720,8 @@ export function FlaStaticSnapshotReview({
         key: identityKey,
         status: 'ready',
         url,
+        png,
+        sha256: response.sha256,
         width: response.width,
         height: response.height,
         projectionWarning: response.projectionWarning,
@@ -749,21 +757,36 @@ export function FlaStaticSnapshotReview({
       if (!candidate || !nearby.has(candidate.identityKey)) failedThumbnailLoads.current.delete(id);
     }
   }, [candidates, nearby]);
+  const reusableFocusedPng = focusedStatus?.status === 'supported' &&
+      focusedPreviewForEntry?.status === 'ready' && focusedStatus.sha256 === focusedPreviewForEntry.sha256
+    ? focusedPreviewForEntry.png : undefined;
   const upcoming = active && !importLocked && phase === 'ready' &&
       (!focusedEntry?.unchecked || focusedPreviewForEntry?.status === 'ready' ||
        focusedStatus?.status === 'blank' || focusedStatus?.status === 'unsupported' || focusedStatus?.status === 'error')
     ? candidates.find((candidate) => candidate.kind === 'snapshot' && candidate.discovered &&
       (candidate.unscanned || (candidate.preview.status === 'verified' && !candidate.preview.previewUrl &&
         !failedThumbnailLoads.current.has(candidate.id))) &&
-      candidate.id !== effectiveFocusedCandidateKey && nearby.has(candidate.identityKey))
+      (candidate.id !== effectiveFocusedCandidateKey || Boolean(reusableFocusedPng)) && nearby.has(candidate.identityKey))
     : undefined;
   const upcomingEntry = upcoming ? entryByKey.get(upcoming.id) : undefined;
   const upcomingKey = upcoming?.id;
   const checkedThumbnailSha = upcoming?.preview.status === 'verified' ? upcoming.preview.sha256 : undefined;
+  const localThumbnailSource = upcomingKey === effectiveFocusedCandidateKey ? reusableFocusedPng : undefined;
   useEffect(() => {
     if (!upcomingKey || !upcomingEntry) return;
     let disposed = false;
     let started = false;
+    if (localThumbnailSource && checkedThumbnailSha) {
+      void createCandidateThumbnailUrl(localThumbnailSource).then((url) => {
+        if (disposed) URL.revokeObjectURL(url);
+        else rememberThumbnail(upcomingKey, url, checkedThumbnailSha);
+      }).catch(() => {
+        if (disposed) return;
+        failedThumbnailLoads.current.add(upcomingKey);
+        setPreviews(current => ({ ...current }));
+      });
+      return () => { disposed = true; };
+    }
     const requestId = crypto.randomUUID();
     void runFlaStaticSnapshotPreviewTransaction(flaStaticSnapshotClient, {
       format: 'fla-static-snapshot-preview', version: 1, sessionId, requestId,
@@ -781,7 +804,7 @@ export function FlaStaticSnapshotReview({
           setPreviews(current => ({ ...current, [upcomingKey]: { status: 'error', reason: '候选图像发生变化，请重新检查。' } }));
           return;
         }
-        const url = await createCandidateThumbnailUrl(result.response.bytes);
+        const url = await createCandidateThumbnailUrl(createSnapshotPng(result.response.bytes));
         if (disposed) URL.revokeObjectURL(url);
         else rememberThumbnail(upcomingKey, url, result.response.sha256);
         return;
@@ -814,7 +837,7 @@ export function FlaStaticSnapshotReview({
         format: 'fla-static-snapshot-cancel', version: 1, requestId,
       }).catch(() => undefined);
     };
-  }, [checkedThumbnailSha, rememberThumbnail, sessionId, upcomingEntry, upcomingKey]);
+  }, [checkedThumbnailSha, localThumbnailSource, rememberThumbnail, sessionId, upcomingEntry, upcomingKey]);
 
   const toggleCandidate = (entry: FlaRenderableTargetCatalogEntry): void => {
     if (phase !== 'ready' || importLocked) return;
@@ -1285,20 +1308,18 @@ export function FlaStaticSnapshotReview({
   );
 }
 
-function createCandidateFullSizeUrl(bytes: Uint8Array): string {
+function createSnapshotPng(bytes: Uint8Array): Blob {
   const copy = new Uint8Array(bytes.byteLength);
   copy.set(bytes);
-  return URL.createObjectURL(new Blob([copy.buffer], { type: 'image/png' }));
+  return new Blob([copy.buffer], { type: 'image/png' });
 }
 
-async function createCandidateThumbnailUrl(bytes: Uint8Array): Promise<string> {
+async function createCandidateThumbnailUrl(png: Blob): Promise<string> {
   const thumbnailStartedAt = startIssue762Profile();
-  const copy = new Uint8Array(bytes.byteLength);
-  copy.set(bytes);
   const imageDecodeStartedAt = startIssue762Profile();
-  const bitmap = await createImageBitmap(new Blob([copy.buffer], { type: 'image/png' }));
+  const bitmap = await createImageBitmap(png);
   finishIssue762Profile('ui.thumbnail.image-bitmap-decode', imageDecodeStartedAt, {
-    pngByteLength: bytes.byteLength,
+    pngByteLength: png.size,
     width: bitmap.width,
     height: bitmap.height,
   });
@@ -1329,7 +1350,7 @@ async function createCandidateThumbnailUrl(bytes: Uint8Array): Promise<string> {
     });
     const url = URL.createObjectURL(thumbnail);
     finishIssue762Profile('ui.thumbnail.create-total', thumbnailStartedAt, {
-      pngByteLength: bytes.byteLength,
+      pngByteLength: png.size,
       width,
       height,
       outputByteLength: thumbnail.size,

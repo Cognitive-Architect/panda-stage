@@ -70,7 +70,7 @@ describe('Snapshot failure recovery (#1107)', () => {
     expect(client.preview).toHaveBeenCalledTimes(2);
   });
 
-  it('restores a verified thumbnail after scrolling through more than 96 entries, then releases the cache', async () => {
+  it('restores focused and non-focused thumbnails after eviction without rerendering the focused PNG', async () => {
     const context = { sessionId: '00000000-0000-4000-8000-000000001107', source: { basename: 'preview.fla', sha256: 'a'.repeat(64) } };
     const entries: FlaRenderableTargetCatalogEntry[] = Array.from({ length: 100 }, (_, index) => ({
       target: { ...target, kind: 'graphic-symbol', compatibility: ['unknown'],
@@ -83,33 +83,56 @@ describe('Snapshot failure recovery (#1107)', () => {
     client.catalog.mockResolvedValue({ ok: true, entries, summary: 'discovered' });
     client.preview.mockImplementation(async (request: FlaStaticSnapshotPreviewRequest) =>
       ({ ...ready(request), targetRenderTargetId: request.target.renderTargetId }));
-    const show = async (index: number) => {
+    const show = async (start: number, end = start + 1) => {
       await act(async () => root.render(createElement(FlaStaticSnapshotReview, {
         ...context, active: true, deferPreviewScan: true, presentation: 'unified-preview',
-        viewportCandidateIdentities: [flaWorkbenchSnapshotIdentityKey(context, entries[index]!)],
+        viewportCandidateIdentities: entries.slice(start, end).map(entry => flaWorkbenchSnapshotIdentityKey(context, entry)),
         focusedCandidateIdentityKey: focus, checkedCandidateKeys: new Set<string>(),
         importLocked: false, onToggleCandidate: noop, onCheckCandidates: noop, onClearCandidates: noop,
         onReconcileCandidates: noop, onRegisterImportRunner: noop, onImported: noop, onCandidatesChange,
       })));
-      await act(async () => { for (let i = 0; i < 8; i += 1) await Promise.resolve(); });
+
     };
     const firstBrowserIdentity = flaWorkbenchSnapshotIdentityKey(context, entries[1]!);
-    const current = () => candidates.find(candidate => candidate.identityKey === firstBrowserIdentity)?.preview;
-    await show(1);
+    const current = (identity = firstBrowserIdentity) => candidates.find(candidate => candidate.identityKey === identity)?.preview;
+    const fullImage = () => container.querySelector('[data-testid="fla-snapshot-preview-image"]')?.getAttribute('src');
+    const count = (index: number) => client.preview.mock.calls.filter(([request]) =>
+      request.target.renderTargetId === entries[index]!.target.renderTargetId).length;
+    await show(0, 2);
+    await vi.waitFor(() => {
+      expect(current(focus)?.previewUrl).toBeTruthy();
+      expect(current()?.previewUrl).toBeTruthy();
+      expect(fullImage()).toBeTruthy();
+    });
+    const focusedOriginal = current(focus)?.previewUrl;
     const firstUrl = current()?.previewUrl;
-    expect(firstUrl).toBeTruthy();
-    for (let index = 2; index < entries.length; index += 1) await show(index);
-    expect(current()).toMatchObject({ status: 'verified', sha256: 'b'.repeat(64) });
-    expect(current()?.previewUrl).toBeUndefined();
-    expect(URL.revokeObjectURL).toHaveBeenCalledWith(firstUrl);
-    await show(1);
+    const fullOriginal = fullImage();
+    for (const [start, end] of [[2, 80], [80, 100]] as const) {
+      await show(start, end);
+      await vi.waitFor(() => expect(current(flaWorkbenchSnapshotIdentityKey(context, entries[end - 1]!))?.previewUrl).toBeTruthy());
+    }
+    for (const [identity, url] of [[focus, focusedOriginal], [firstBrowserIdentity, firstUrl]] as const) {
+      expect(current(identity)).toMatchObject({ status: 'verified', sha256: 'b'.repeat(64) });
+      expect(current(identity)?.previewUrl).toBeUndefined();
+      expect(URL.revokeObjectURL).toHaveBeenCalledWith(url);
+    }
+    expect(fullImage()).toBe(fullOriginal);
+    await show(0, 2);
+    await vi.waitFor(() => {
+      expect(current(focus)?.previewUrl).toBeTruthy();
+      expect(current()?.previewUrl).toBeTruthy();
+    });
+    const restoredFocus = current(focus)?.previewUrl;
     const restoredUrl = current()?.previewUrl;
-    expect(restoredUrl).toBeTruthy();
+    expect(restoredFocus).not.toEqual(focusedOriginal);
     expect(restoredUrl).not.toEqual(firstUrl);
-    expect(client.preview.mock.calls.filter(([request]) =>
-      request.target.renderTargetId === entries[1]!.target.renderTargetId)).toHaveLength(2);
+    expect(fullImage()).toBe(fullOriginal);
+    expect(count(0)).toBe(1);
+    expect(count(1)).toBe(2);
     await act(async () => root.render(null));
     expect(URL.revokeObjectURL).toHaveBeenCalledWith(restoredUrl);
+    expect(URL.revokeObjectURL).toHaveBeenCalledWith(restoredFocus);
+    expect(URL.revokeObjectURL).toHaveBeenCalledWith(fullOriginal);
   });
 
   it('pauses raster work while the Graphic route is active, then completes the still-needed Snapshot', async () => {

@@ -78,8 +78,12 @@ describe('Issue #1529 P3-01: actual cross-project import feedback', () => {
       'src/renderer/features/assets/AssetLibrary.tsx',
     );
     const shots = source('src/renderer/features/shots/ShotManager.tsx');
-    expect(library).toContain('describeCrossProjectImportResult(result)');
-    expect(shots).toContain('describeCrossProjectImportResult(result)');
+    // Both entry points render the same dialog; the report comes from Apply's
+    // result, rather than either entry point's preview or estimated counts.
+    expect(library).toContain('<ProjectResourceImportDialog');
+    expect(shots).toContain('<ProjectResourceImportDialog');
+    const dialog = source('src/renderer/features/assets/ProjectResourceImportDialog.tsx');
+    expect(dialog).toContain('setReceipt(describeCrossProjectImportResult(result))');
     expect(library).not.toContain('个新素材');
     expect(shots).not.toContain('个镜头模板镜头');
   });

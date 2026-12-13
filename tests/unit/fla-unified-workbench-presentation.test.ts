@@ -285,6 +285,11 @@ describe('Issue #778 unified FLA workbench presentation', () => {
       dispatch(card('match-a'), 'click', { ctrlKey: true });
       dispatch(card('match-c'), 'click', { shiftKey: true });
       expect(host.querySelectorAll('input[type="checkbox"]:checked')).toHaveLength(2);
+      expect(host.querySelectorAll('[data-testid="fla-c03-candidate-grid"]')).toHaveLength(1);
+      expect(host.querySelectorAll('[data-testid="fla-c03-preview"]')).toHaveLength(1);
+      expect(host.querySelectorAll('[data-testid="fla-c03-import-footer"]')).toHaveLength(1);
+      expect(card('match-a').textContent).toContain('Match A');
+      expect(card('match-a').textContent).not.toContain(all[0]!.identityKey);
       dispatch(card('other'), 'click');
       dispatch(card('other'), 'dblclick');
       expect(document.activeElement).toBe(find('[data-testid="fla-c03-preview"]'));
@@ -373,9 +378,13 @@ describe('Issue #778 unified FLA workbench presentation', () => {
     const catalogProgress = readyMarkup.match(/<output\b[^>]*data-testid="fla-c03-catalog-progress"[^>]*>/u)?.[0];
     expect(catalogProgress).toBeDefined();
     expect(catalogProgress).not.toContain('aria-live');
-    expect(failedMarkup).toContain('<small data-status="error">加载失败</small>');
+    const failure = new DOMParser().parseFromString(failedMarkup, 'text/html').querySelector('small[data-status="error"]');
+    expect(failure?.textContent).toBe('加载失败');
+    expect(failure?.getAttribute('title')).toBeTruthy();
     expect(blankMarkup).toContain('<small data-status="blank">空白画面</small>');
-    expect(unsupportedMarkup).toContain('<small data-status="unsupported">暂无法预览</small>');
+    const unavailable = new DOMParser().parseFromString(unsupportedMarkup, 'text/html').querySelector('small[data-status="unsupported"]');
+    expect(unavailable?.textContent).toBe('暂无法预览');
+    expect(unavailable?.getAttribute('title')).toBe('不支持此素材。');
   });
 
   it('keeps an active sequence render with its card while a raster candidate owns the preview', () => {

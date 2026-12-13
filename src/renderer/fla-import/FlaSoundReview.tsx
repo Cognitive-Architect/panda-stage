@@ -211,6 +211,12 @@ export function FlaSoundReview({
       onPreview={id => void preview(id)}
       onDismissPreview={() => { releasePreview(); setUrl(undefined); setLoading(false); }}
       onImportSelected={importSounds}
+      singleImport={
+        <Button type="button" disabled={!snapshot || !selected || importing || writeLocked || imported.has(selectedId)}
+          onClick={() => void importSounds(selected ? [selected.id] : [])}>
+          {imported.has(selectedId) ? '已入库' : importing ? '正在导入…' : '导入声音'}
+        </Button>
+      }
       onFocus={(id) => {
         if (id === selectedId) return;
         releasePreview();
@@ -230,10 +236,6 @@ export function FlaSoundReview({
             } else void preview();
           }}>{loading ? '取消试听' : '试听'}</Button>
         )}
-        <Button type="button" disabled={!snapshot || !selected || importing || writeLocked || imported.has(selectedId)}
-          onClick={() => void importSounds(selected ? [selected.id] : [])}>
-          {imported.has(selectedId) ? '已入库' : importing ? '正在导入…' : '导入声音'}
-        </Button>
       </div>
       {scenesWithSound.length > 0 ? (
         <div className="fla-sound-scene-recovery">

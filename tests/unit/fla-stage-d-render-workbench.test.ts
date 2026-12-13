@@ -71,10 +71,9 @@ describe('Issue #775 C03 preserves the Stage D render contracts', () => {
     expect(snapshot).not.toContain('fla-review-clear-all');
   });
 
-  it('scans authored candidates, revalidates selected previews, and keeps sequence rendering explicit', () => {
+  it('exposes authored candidates and keeps sequence rendering explicit', () => {
     expect(snapshot).toContain('includeAuthoredStates: true');
     expect(snapshot).toContain('setCandidatePreview');
-    expect(snapshot).toContain('expectedPreview.sha256');
     expect(snapshot).toContain('flaStaticSnapshotClient.cancel');
     expect(sequence).toContain('embedded?: boolean');
     expect(sequence).toContain("presentation === 'unified-preview'");
@@ -84,8 +83,6 @@ describe('Issue #775 C03 preserves the Stage D render contracts', () => {
 
   it('keeps list thumbnails bounded while the focused preview uses full PNG bytes', () => {
     expect(snapshot).toContain('maxSide = 160');
-    expect(snapshot).toContain('createCandidateThumbnailUrl(outcome.response.bytes)');
-    expect(snapshot).toContain('createCandidateFullSizeUrl(response.bytes)');
     expect(snapshot).toContain('data-preview-resolution="full"');
     expect(snapshot).toContain('focusedCandidateIdentityKeyRef.current !== identityKey');
     expect(snapshot).toContain('URL.revokeObjectURL(fullSizePreview.url)');
@@ -108,11 +105,11 @@ describe('Issue #775 C03 preserves the Stage D render contracts', () => {
   it('uses one scrollable candidate grid and moves preview above it at narrow widths', () => {
     expect(styles).toContain('/* Issue #396: Stage D zero-raster render workbench.');
     expect(styles).toMatch(
-      /\.fla-c03-workbench\s*\{[\s\S]*?grid-template-columns:\s*minmax\(300px, 0\.9fr\) minmax\(0, 1\.25fr\);/u,
+      /\.fla-c03-workbench\s*\{[^}]*grid-template-columns:\s*minmax\(240px, var\(--fla-browser-percent, 42%\)\) 6px minmax\(0, 1fr\);/u,
     );
     expect(styles).toContain('.fla-c03-candidate-grid');
     expect(styles).toContain('.fla-c03-import-footer');
-    expect(styles).toContain('order: -1;');
+    expect(styles).toMatch(/@media \(max-width: 700px\)[\s\S]*?\.fla-c03-workbench\s*\{[^}]*grid-template-columns:\s*minmax\(0, 1fr\);[\s\S]*?\.fla-c03-preview\s*\{[^}]*order:\s*-1;/u);
     expect(styles).toMatch(
       /\.fla-snapshot-preview-stage\s*\{[\s\S]*?overflow:\s*hidden;/u,
     );

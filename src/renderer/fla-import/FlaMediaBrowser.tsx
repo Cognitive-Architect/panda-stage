@@ -4,7 +4,7 @@ import { DecorativeIcon } from '../ui';
 import { ResourceBrowserDivider } from '../features/assets/ResourceBrowserDivider';
 
 export function FlaMediaBrowser({
-  kind, items, focusedId, disabled, writeLocked, onFocus, onPreview, onDismissPreview, onImportSelected, children,
+  kind, items, focusedId, disabled, writeLocked, onFocus, onPreview, onDismissPreview, onImportSelected, singleImport, children,
 }: {
   kind: 'sound' | 'video';
   items: readonly { id: string; name: string; detail?: string }[];
@@ -15,6 +15,7 @@ export function FlaMediaBrowser({
   onPreview: (id: string) => void;
   onDismissPreview: () => void;
   onImportSelected: (ids: readonly string[]) => Promise<void>;
+  singleImport: ReactNode;
   children: ReactNode;
 }): React.JSX.Element {
   const [search, setSearch] = useState('');
@@ -111,9 +112,9 @@ export function FlaMediaBrowser({
       </section>
       <ResourceBrowserDivider value={width} onChange={setWidth} />
       <section ref={preview} tabIndex={-1} className="fla-sound-review fla-media-context" aria-label={`${kindLabel}预览`}>
-        {selectedItems.length ? <button type="button" disabled={disabled || writeLocked}
-          onClick={() => void onImportSelected(selectedItems.map(item => item.id))}>导入所选{kindLabel}（{selectedItems.length}）</button> : null}
         {children}
+        {selectedItems.length ? <button type="button" disabled={disabled || writeLocked}
+          onClick={() => void onImportSelected(selectedItems.map(item => item.id))}>导入所选{kindLabel}（{selectedItems.length}）</button> : singleImport}
       </section>
     </div>
   );

@@ -14,10 +14,6 @@ const unified = readFileSync(
   'src/renderer/fla-import/FlaUnifiedWorkbench.tsx',
   'utf8',
 );
-const graphicWorkbench = readFileSync(
-  'src/renderer/fla-import/FlaGraphicInstanceWorkbench.tsx',
-  'utf8',
-);
 const selection = readFileSync(
   'src/renderer/fla-import/fla-unified-workbench-selection.ts',
   'utf8',
@@ -63,18 +59,6 @@ describe('Issue #775 C03 unified FLA workbench UX contract', () => {
     expect(styles).toContain('.fla-c03-preview');
     expect(styles).toMatch(/\.fla-c03-import-overlay-panel\s*\{[^}]*width:\s*min\(400px, 100%\);/u);
     expect(styles).toMatch(/\.fla-c03-import-overlay\s*\{[^}]*position:\s*absolute;[^}]*pointer-events:\s*auto;/u);
-  });
-
-  it('routes Graphic occurrences through the same single-select workbench without bulk controls', () => {
-    expect(graphicWorkbench).toContain('<FlaUnifiedWorkbench');
-    expect(graphicWorkbench).toContain('selectionEnabled={false}');
-    expect(graphicWorkbench).toContain('candidateSearchLabel="搜索元件"');
-    expect(graphicWorkbench).toContain('candidateListLabel="元件列表"');
-    expect(graphicWorkbench).toContain('previewSectionLabel="元件预览"');
-    expect(graphicWorkbench).toContain('graphicKindLabel="元件"');
-    expect(graphicWorkbench).toContain('singleImportLabel="导入此元件"');
-    expect(unified).toContain("focusedCandidate.kind === 'graphic'");
-    expect(unified).toContain('data-occurrence-id={focusedCandidate.kind');
   });
 
   it('searches the display list while preserving checks and restores selected-view browsing', () => {

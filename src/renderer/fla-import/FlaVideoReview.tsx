@@ -52,6 +52,7 @@ export function FlaVideoReview({
   const [diagnostics, setDiagnostics] = useState<readonly string[]>([]);
   const [importedNames, setImportedNames] = useState<Set<string>>(() => new Set());
   const selected = videos.find((video) => video.name === selectedName) ?? videos[0];
+  const alreadyInserted = Boolean(selected && importedNames.has(selected.name));
   const targetShotId = shotStore.getCurrentShotId() ?? snapshot?.project.shots[0]?.id ?? null;
 
   async function startPreview(mode: 'video' | 'frame', videoName = selected?.name): Promise<void> {
@@ -126,6 +127,12 @@ export function FlaVideoReview({
       onPreview={name => void startPreview('video', name)}
       onDismissPreview={() => { releasePreview(); setPreview(null); setPreviewLoading(false); }}
       onImportSelected={importVideos}
+      singleImport={alreadyInserted ? null : (
+        <Button type="button" disabled={!snapshot || !selected || !targetShotId || importing || writeLocked}
+          onClick={() => void importVideos(selected ? [selected.name] : [])}>
+          {importing ? '正在导入…' : '导入视频到当前镜头'}
+        </Button>
+      )}
       onFocus={(name) => {
         if (name === selectedName) return;
         releasePreview();
@@ -181,19 +188,12 @@ export function FlaVideoReview({
         />
         同步导入音轨
       </label>
-      <div>
-        <Button
-          type="button"
-          disabled={!snapshot || !selected || !targetShotId || importing || writeLocked}
-          onClick={() => void importVideos(selected ? [selected.name] : [], true)}
-        >
-          {importing
-            ? '正在导入…'
-            : selected && importedNames.has(selected.name)
-              ? '再次导入到当前镜头'
-              : '导入视频到当前镜头'}
+      {selected && alreadyInserted ? (
+        <Button type="button" variant="secondary" disabled={!snapshot || !targetShotId || importing || writeLocked}
+          onClick={() => void importVideos([selected.name], true)}>
+          再次导入到当前镜头
         </Button>
-      </div>
+      ) : null}
       {diagnostics.length > 0 ? (
         <ul>
           {diagnostics.map((item, idx) => (
