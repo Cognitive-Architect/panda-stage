@@ -386,10 +386,10 @@ async function initialize(): Promise<void> {
         status: exportService!.getJob(jobId)?.status ?? 'cancelled',
       };
     },
-    revealExportOutput: async (jobId) => {
+    revealExportOutput: async (jobId, openFile) => {
       const outputPath = exportService?.getCompletedOutputPath(jobId);
       if (!outputPath) return false;
-      if (exportService?.getJob(jobId)?.outputPath) return (await shell.openPath(outputPath)) === '';
+      if (openFile || exportService?.getJob(jobId)?.outputPath) return (await shell.openPath(outputPath)) === '';
       shell.showItemInFolder(outputPath);
       return true;
     },

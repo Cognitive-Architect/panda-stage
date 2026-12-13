@@ -1,7 +1,8 @@
-import type { Readable } from 'node:stream';
+import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
+import { encodeRgbaPng } from './sprite-sheet-atlas';
 import { spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { access, readdir, rename, rm, stat } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import path from 'node:path';
@@ -506,7 +507,7 @@ export class FFmpegAdapter {
           '-n', '-hide_banner', '-loglevel', 'error',
           '-framerate', String(request.fps), '-start_number', '0',
           '-i', path.join(framesDirectory, 'frame_%06d.png'),
-          '-filter_threads', '1', '-vf', 'palettegen=reserve_transparent=1' + (request.quality === 'compact' ? ':max_colors=96' : ''),
+          '-filter_threads', '1', '-vf', 'palettegen=reserve_transparent=1' + (request.quality === 'compact' ? ':max_colors=96' : request.quality === 'standard' ? ':max_colors=192' : ''),
           '-frames:v', '1', palettePath,
         ];
         const paletteResult = await this.runProcess(this.ffmpegPath, paletteArgs, { signal });
@@ -1365,9 +1366,46 @@ export class FFmpegAdapter {
     }
   }
 
+  private webmAlphaVerified = false;
+
+  /** Verify a real mixed-alpha encode/decode with this FFmpeg executable, not just a container tag. */
+  async ensureWebmAlpha(workDirectory: string, signal?: AbortSignal): Promise<void> {
+    if (this.webmAlphaVerified) return;
+    const outputPath = path.join(workDirectory, `alpha-check-${randomUUID()}.webm`);
+    try {
+      const size = 16;
+      const alpha = new Uint8Array(size * size);
+      const data = new Uint8Array(alpha.length * 4);
+      for (let pixel = 0; pixel < alpha.length; pixel += 1) {
+        alpha[pixel] = pixel % size < size / 2 ? 0 : 255;
+        data[pixel * 4] = 220;
+        data[pixel * 4 + 3] = alpha[pixel]!;
+      }
+      await this.encodePngStream({ outputPath, fps: 24, frameCount: 1, webmAlpha: true },
+        Readable.from([encodeRgbaPng({ width: size, height: size, data })]), signal);
+      const decoded = await this.verifyWebmAlphaDecode(outputPath, signal);
+      if (decoded !== createHash('md5').update(alpha).digest('hex')) throw new Error('alpha round trip changed pixel values');
+      this.webmAlphaVerified = true;
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      throw new Error('当前媒体工具无法保留 WebM 的透明通道；可关闭透明输出或改用 PNG 序列。', { cause: error });
+    } finally {
+      await this.cleanupTemporaryOutput(outputPath, undefined);
+    }
+  }
+
+  async verifyWebmAlphaDecode(file: string, signal?: AbortSignal): Promise<string> {
+    const args = ['-nostdin', '-v', 'error', '-c:v', 'libvpx-vp9', '-i', file, '-map', '0:v:0',
+      '-vf', 'alphaextract', '-frames:v', '1', '-f', 'framemd5', 'pipe:1'];
+    const result = await this.runProcess(this.ffmpegPath, args, { signal });
+    const digest = result.stdout.match(/,\s*([a-f0-9]{32})\s*$/mu)?.[1];
+    if (result.code !== 0 || !digest || signal?.aborted) throw new Error('未能解码 WebM 文件中的透明通道。');
+    return digest;
+  }
+
   /** Encode an already ordered, backpressured PNG stream into a task-owned staging file. */
   async encodePngStream(request: {
-    outputPath: string; fps: number; frameCount: number; quality?: 'standard' | 'high' | 'compact';
+    outputPath: string; fps: number; frameCount: number; quality?: 'standard' | 'high' | 'compact'; webmAlpha?: true; videoBitrateKbps?: number;
   }, input: Readable, signal?: AbortSignal): Promise<void> {
     const outputPath = path.resolve(request.outputPath);
     const extension = path.extname(outputPath).toLowerCase();
@@ -1395,6 +1433,8 @@ export class FFmpegAdapter {
     frameCount: number;
     gifLoop?: boolean;
     inputPipe?: boolean;
+    videoBitrateKbps?: number;
+    webmAlpha?: true;
     quality?: 'standard' | 'high' | 'compact';
   }, palettePath?: string): readonly string[] {
     const webm = path.extname(request.outputPath).toLowerCase() === '.webm';
@@ -1431,12 +1471,13 @@ export class FFmpegAdapter {
       ...output,
       '-c:v',
       webm ? 'libvpx-vp9' : 'libx264',
-      ...(request.quality ? ['-crf', String(webm
+      ...(request.videoBitrateKbps !== undefined ? ['-b:v', String(request.videoBitrateKbps) + 'k'] : request.quality ? ['-crf', String(webm
         ? { high: 22, standard: 31, compact: 39 }[request.quality]
         : { high: 17, standard: 23, compact: 30 }[request.quality]),
         ...(webm ? ['-b:v', '0'] : [])] : []),
       '-pix_fmt',
-      'yuv420p',
+      request.webmAlpha ? 'yuva420p' : 'yuv420p',
+      ...(request.webmAlpha ? ['-auto-alt-ref', '0'] : []),
       '-r',
       String(request.fps),
       ...(webm ? [] : ['-movflags', '+faststart']),

@@ -523,7 +523,7 @@ export function ExportRendererApp(): React.JSX.Element {
     let outputCanvas: HTMLCanvasElement;
     try {
       outputCanvas = settings && 'fit' in settings
-        ? resizeExportOutputCanvas(canvas, outputWidth, outputHeight, settings.fit, settings.transparent)
+        ? resizeExportOutputCanvas(canvas, outputWidth, outputHeight, settings.fit, settings.transparent, settings.background)
         : resizeExportOutputCanvas(canvas, outputWidth, outputHeight);
     } catch (error) {
       failFrame(activeFrame, error);

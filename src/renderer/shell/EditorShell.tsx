@@ -2781,7 +2781,9 @@ export function EditorShell(): React.JSX.Element {
       const selection = await window.pandaStage.exportPreparation.selectOutput({
         projectRoot: initial.projectRoot,
         projectId: initial.project.id,
-        projectName: initial.project.name,
+        projectName: scope?.kind === 'shot'
+          ? initial.project.shots.find(shot => shot.id === scope.shotId)?.name ?? initial.project.name
+          : initial.project.name,
         openInstanceId: initialInstanceId,
         ...(pngSequence ? { pngSequence } : {}),
         ...(!pngSequence && (
@@ -3253,19 +3255,21 @@ export function EditorShell(): React.JSX.Element {
     }
   };
 
+  const openNewExportSettings = (): void => {
+    if (exportTaskIsActive(exportTaskRef.current)) return;
+    setExportSurfaceOpen(false);
+    setExportFromPreview('project');
+    setExportOptionsOpen(true);
+  };
   const retryCurrentExportContent = (): void => {
-    if (!exportTaskIsActive(exportTaskRef.current)) {
-      setExportSurfaceOpen(false);
-      setExportFromPreview('project');
-      setExportOptionsOpen(true);
-    }
+    if (!exportTaskIsActive(exportTaskRef.current)) beginPreferredExport();
   };
 
-  const revealExportOutput = async (): Promise<void> => {
+  const revealExportOutput = async (openFile?: true): Promise<void> => {
     const jobId = exportTaskRef.current.jobId;
     if (!jobId) return;
     try {
-      const response = await window.pandaStage.export.revealOutput(jobId);
+      const response = await window.pandaStage.export.revealOutput(jobId, openFile);
       if (!response.opened) {
         const current = exportTaskRef.current;
         setExportTaskState({
@@ -3810,10 +3814,10 @@ export function EditorShell(): React.JSX.Element {
             <ExportTaskSurface
               onCancel={() => void cancelExportTask()}
               onRetryCurrentContent={retryCurrentExportContent}
-              onStartNewExport={retryCurrentExportContent}
+              onStartNewExport={openNewExportSettings}
               onHide={() => setExportSurfaceOpen(false)}
               onRetrySameSnapshot={() => void retrySameExportSnapshot()}
-              onRevealOutput={() => void revealExportOutput()}
+              onRevealOutput={openFile => void revealExportOutput(openFile)}
               open={exportSurfaceOpen}
               task={exportTask}
             />

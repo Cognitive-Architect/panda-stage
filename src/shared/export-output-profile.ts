@@ -7,7 +7,7 @@ export type ExportVideoFormat = z.infer<typeof ExportVideoFormatSchema>;
 
 export const ExportVideoOptionsSchema = z.object({
   width: z.union([z.literal(1280), z.literal(1920)]),
-  fps: ExportOutputFpsSchema,
+  fps: z.union([z.literal(24), z.literal(30), z.literal(60)]),
 }).strict();
 
 export type ExportVideoOptions = z.infer<typeof ExportVideoOptionsSchema>;
@@ -20,6 +20,8 @@ export const ExportOutputConfigurationSchema = z.object({
   fps: ExportOutputFpsSchema,
   fit: z.enum(['fit', 'crop']),
   quality: z.enum(['standard', 'high', 'compact']),
+  videoBitrateKbps: z.number().int().min(100).max(100_000).optional(),
+  background: z.string().regex(/^#[0-9a-f]{6}$/iu).optional(),
   audio: z.boolean(),
   transparent: z.boolean(),
 }).strict().refine(({ width, height }) => width * height <= 32 * 1024 * 1024, 'Output exceeds the pixel budget.');
@@ -90,7 +92,7 @@ export function configureFormalOutput(
     return { ...config, ...gifCodecs, loop };
   }
   if (config.width % 2 || config.height % 2) throw new Error('视频编码需要偶数宽度和高度。');
-  if (config.transparent) throw new Error('当前视频输出未验证透明通道，请改用 PNG 序列。');
+  if (format === 'mp4' && config.transparent) throw new Error('MP4 不支持透明输出，请选择 WebM 或 PNG 序列。');
   return { ...config, ...(format === 'webm' ? webmCodecs : mp4Codecs) };
 }
 

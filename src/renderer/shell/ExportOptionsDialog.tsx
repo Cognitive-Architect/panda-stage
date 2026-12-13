@@ -50,6 +50,7 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, initial, p
       return stored.success ? stored.data : defaults;
     } catch { return defaults; }
   });
+  const [webmAlpha, setWebmAlpha] = useState(output.transparent);
   const [filePrefix, setFilePrefix] = useState('frame');
   const [columns, setColumns] = useState<number | undefined>();
   const [trimAlpha, setTrimAlpha] = useState(true);
@@ -81,14 +82,18 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, initial, p
   }, [project, scope]);
   const previewClip = useMemo(() => scope.kind === 'range' && resolved
     ? { startMs: resolved.startMs, endMs: resolved.endMs } : undefined, [resolved, scope.kind]);
-  const alpha = spriteSheet || ((png || gif) && preferences.transparent);
-  const scopeKey = JSON.stringify([preferences.format, scope, layerId, project.updatedAt]);
+  const alpha = spriteSheet || ((png || gif) && preferences.transparent) || (preferences.format === 'webm' && webmAlpha);
+  const scopeKey = JSON.stringify([preferences.format, scope, layerId, output.audio, project.updatedAt]);
   const shotIds = useMemo(() => new Set(resolved?.shots.map(shot => shot.id) ?? []), [resolved]);
   const genesis = useMemo(() => genesisExportSummary(project, shotIds, {
     imagesOnly: png || gif || !output.audio, layerId, fps: output.fps,
   }), [gif, layerId, output.audio, output.fps, png, project, shotIds]);
   useEffect(() => {
-    if (typeof window.pandaStage?.assets?.genesisHealth !== 'function') return;
+    if (!resolved || typeof window.pandaStage?.assets?.genesisHealth !== 'function') {
+      setChecking(false);
+      setHealth(undefined);
+      return;
+    }
     const snapshot = editorProjectStore.getSnapshot();
     const instance = editorProjectStore.getProjectInstanceId();
     if (!snapshot || snapshot.project !== project || instance === null) return;
@@ -108,7 +113,7 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, initial, p
       });
     }, 250);
     return () => { current = false; window.clearTimeout(timer); };
-  }, [gif, layerId, output.audio, png, project, scopeKey, shotIds]);
+  }, [gif, layerId, output.audio, png, project, resolved, scopeKey, shotIds]);
   const remainder = [
     ...(genesis.visual + genesis.roles ? [`${genesis.visual + genesis.roles} 个占位将按当前外观输出`] : []),
     ...(genesis.faces ? [`${genesis.faces} 组内置表情／口型按当前外观输出`] : []),
@@ -125,7 +130,8 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, initial, p
 
   function begin(): void {
     try {
-      const config = { ...output, transparent: alpha, audio: output.audio && !png && !gif };
+      const config = { ...output, transparent: alpha, audio: output.audio && !png && !gif,
+        ...((png || gif) ? { videoBitrateKbps: undefined } : {}) };
       configureFormalOutput(config, png ? 'images' : preferences.format as 'mp4' | 'webm' | 'gif', preferences.gifLoop);
       if (!resolved) throw new Error('请选择有效的导出范围。');
       const totalFrames = formalFrameCount(resolved.durationMs, config.fps);
@@ -146,7 +152,7 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, initial, p
         if (spriteSheet && columns !== undefined) planSpriteSheetPages(totalFrames, config.width, config.height, { columns });
         if (!spriteSheet && !/^[a-zA-Z0-9_-]{1,60}$/u.test(filePrefix)) throw new Error('文件名前缀只接受英文字母、数字、下划线和短横线。');
       }
-      try { localStorage.setItem('panda-stage:output-configuration', JSON.stringify(output)); }
+      try { localStorage.setItem('panda-stage:output-configuration', JSON.stringify({ ...output, transparent: webmAlpha })); }
       catch { /* A storage error must not prevent exporting. */ }
       onExport(preferences, sequence, scope, config);
     } catch (cause) {
@@ -263,8 +269,17 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, initial, p
             onChange={event => setPreferences(value => ({ ...value, transparent: event.target.checked }))} />透明底（二值透明）</label>
         </> : <label className="export-options-alpha"><input type="checkbox" checked={output.audio}
             onChange={event => setOutput(value => ({ ...value, audio: event.target.checked }))} />输出声音</label>}
-        {preferences.format === 'webm' && <small>透明 WebM 尚未验证；需要透明输出时可使用 PNG 序列。</small>}
+        {preferences.format === 'webm' && <label className="export-options-alpha"><input type="checkbox" checked={webmAlpha}
+          onChange={event => setWebmAlpha(event.target.checked)} />透明底（由媒体工具实测；不支持时请用 PNG 序列）</label>}
       </>}
+      {(!alpha || (!png && !gif)) && <details>
+        <summary>高级设置</summary>
+        {!alpha && <label>底色<input type="color" value={output.background ?? '#000000'}
+          onChange={event => setOutput(value => ({ ...value, background: event.target.value }))} /></label>}
+        {!png && !gif && <label>视频码率（kbps）<input type="number" min={100} max={100000} placeholder="按画质预设"
+          value={output.videoBitrateKbps ?? ''}
+          onChange={event => setOutput(value => ({ ...value, videoBitrateKbps: event.target.value ? Number(event.target.value) : undefined }))} /></label>}
+      </details>}
       {remainder.length > 0 && <p>本次输出的处理方式：{remainder.join('；')}。可在素材库「完善素材」中检查。</p>}
       {onOpenCompletion && <div>
         {checking && <small role="status">正在检查本次素材…</small>}

@@ -190,7 +190,7 @@ const pandaStageApi = {
     startFormal: (snapshotId: string, reuseSnapshot = false) =>
       invokeContract(exportInvoke.startFormal)({ snapshotId, reuseSnapshot }),
     cancel: (jobId: string) => invokeContract(exportInvoke.cancelJob)({ jobId }),
-    revealOutput: (jobId: string) => invokeContract(exportInvoke.revealOutput)({ jobId }),
+    revealOutput: (jobId: string, openFile?: true) => invokeContract(exportInvoke.revealOutput)({ jobId, ...(openFile ? { openFile } : {}) }),
     onUpdate: (callback: (update: ExportJobUpdate) => void): Unsubscribe =>
       subscribeStrict(IPC_CHANNELS.EXPORT_JOB_UPDATE, ExportJobUpdateSchema.parse, callback),
   },

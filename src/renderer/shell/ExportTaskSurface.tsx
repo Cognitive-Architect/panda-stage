@@ -60,7 +60,7 @@ interface ExportTaskSurfaceProps {
   onRetrySameSnapshot(): void;
   onRetryCurrentContent(): void;
   onStartNewExport(): void;
-  onRevealOutput(): void;
+  onRevealOutput(openFile?: true): void;
 }
 
 const STATUS_COPY: Record<ExportTaskStatus, string> = {
@@ -301,12 +301,13 @@ export function ExportTaskSurface({
               <>
                 <Button
                   className="export-task-primary"
-                  onClick={onRevealOutput}
+                  onClick={() => onRevealOutput()}
                   variant="primary"
                 >
                   <FolderOpen aria-hidden="true" size={16} />
                   {png ? '打开输出目录' : '\u5728\u6587\u4ef6\u5939\u4e2d\u663e\u793a'}
                 </Button>
+                {!png && <Button onClick={() => onRevealOutput(true)} variant="secondary">打开成片</Button>}
                 <Button onClick={onStartNewExport} variant="secondary">
                   {'\u518d\u6b21\u5bfc\u51fa'}
                 </Button>
@@ -314,7 +315,7 @@ export function ExportTaskSurface({
             ) : null}
             {isFailed || isCancelled ? (
               <>
-                {finalOutput ? <Button onClick={onRevealOutput} variant="secondary">打开未完成目录</Button> : null}
+                {finalOutput ? <Button onClick={() => onRevealOutput()} variant="secondary">打开未完成目录</Button> : null}
                 {task.snapshotId && task.snapshotRetryAvailable ? (
                   <Button onClick={onRetrySameSnapshot} variant="primary">
                     <RefreshCw aria-hidden="true" size={16} />

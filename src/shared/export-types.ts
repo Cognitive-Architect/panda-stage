@@ -240,7 +240,7 @@ export const ExportCancelRequestSchema = z
   .strict();
 
 export const ExportRevealOutputRequestSchema = z
-  .object({ jobId: JobIdSchema })
+  .object({ jobId: JobIdSchema, openFile: z.literal(true).optional() })
   .strict();
 
 export const ExportRevealOutputResponseSchema = z
@@ -310,6 +310,8 @@ export interface FrameScheduleEntry {
 }
 
 export interface ProjectFrameScheduleEntry extends FrameScheduleEntry {
+  /** Original Project time for scoped exports; timeMs remains relative to the output. */
+  sourceTimeMs?: number;
   shotId: string;
   shotIndex: number;
   shotStartMs: number;
@@ -431,7 +433,7 @@ export function* iterateScopedExportFrames(project: Project, scope: ExportScope,
     }
     const shot = project.shots[shotIndex];
     if (!shot) throw new Error('导出帧没有对应镜头。');
-    yield { frameIndex, timeMs, fileName: formatFrameFileName(frameIndex), shotIndex,
+    yield { frameIndex, timeMs, sourceTimeMs: sourceTime, fileName: formatFrameFileName(frameIndex), shotIndex,
       shotId: shot.id, shotStartMs, shotLocalTimeMs: sourceTime - shotStartMs };
   }
 }

@@ -109,7 +109,7 @@ export interface ProductPreviewOverlayProps {
   onExport?(range: ProductPreviewRange): void;
   embedded?: boolean;
   previewClip?: { startMs: number; endMs: number };
-  previewGeometry?: { width: number; height: number; fit: 'fit' | 'crop'; transparent: boolean };
+  previewGeometry?: { width: number; height: number; fit: 'fit' | 'crop'; transparent: boolean; background?: string };
   onPosition?(timeMs: number): void;
 }
 
@@ -969,6 +969,7 @@ export function ProductPreviewOverlay({
   const displayGeometry = actualSize
     ? { width: project.width, height: project.height, maxWidth: 'none', maxHeight: 'none', flex: 'none' }
     : { aspectRatio: frameRatio, width: `min(100cqw, calc(100cqh * ${frameRatio}))`,
+        '--preview-matte': previewGeometry?.background ?? '#000',
         '--preview-crop-width': `${Math.max(1, sourceRatio / frameRatio) * 100}%`,
         '--preview-crop-height': `${Math.max(1, frameRatio / sourceRatio) * 100}%` } as CSSProperties;
   useLayoutEffect(() => {

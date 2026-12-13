@@ -31,7 +31,7 @@ interface IpcHandlerDependencies {
     request: ExportStartFormalRequest,
   ) => Promise<ExportStartResponse>;
   cancelExport: (jobId: string) => ExportCancelResponse;
-  revealExportOutput?: (jobId: string) => Promise<boolean>;
+  revealExportOutput?: (jobId: string, openFile?: true) => Promise<boolean>;
 }
 
 export function registerIpcHandlers(
@@ -127,7 +127,7 @@ export function registerIpcHandlers(
     const request = exportInvoke.revealOutput.request.parse(rawRequest);
     return exportInvoke.revealOutput.response.parse({
       opened: dependencies.revealExportOutput
-        ? await dependencies.revealExportOutput(request.jobId)
+        ? await dependencies.revealExportOutput(request.jobId, request.openFile)
         : false,
     });
   });

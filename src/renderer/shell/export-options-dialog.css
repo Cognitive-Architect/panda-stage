@@ -79,7 +79,7 @@
 }
 
 .export-options-preview .product-preview-stage[data-output-transparent='false'] {
-  background: #000;
+  background: var(--preview-matte, #000);
 }
 
 .export-options-preview .product-preview-stage[data-output-transparent='true'] {

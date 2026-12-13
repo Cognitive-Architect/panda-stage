@@ -16,13 +16,23 @@ Statuses describe repository code and recorded automated evidence. They do not c
 | 特殊 FLA 结构 / Open-Fill 等语义 | special FLA structures | 未知 / 未测 <code>UNKNOWN</code> | 未知 / 未测 <code>UNKNOWN</code> | 未知 / 未测 <code>UNKNOWN</code> | 未知 / 未测 <code>UNKNOWN</code> | 本票不扩大为 FLA 全库审计；不能从工作台按钮、单帧预览或静态快照推断这些语义已支持。<br><br>Evidence: [https://github.com/Cognitive-Architect/panda-stage/issues/784](https://github.com/Cognitive-Architect/panda-stage/issues/784)<br>[https://github.com/Cognitive-Architect/panda-stage/issues/786](https://github.com/Cognitive-Architect/panda-stage/issues/786) |
 | 当前导入白名单以外的媒体 | GIF, WebM, AAC, OGG and other unlisted types | 当前路径不支持 <code>NOT_SUPPORTED</code> | 当前路径不支持 <code>NOT_SUPPORTED</code> | 当前路径不支持 <code>NOT_SUPPORTED</code> | 当前路径不支持 <code>NOT_SUPPORTED</code> | 静态资产导入白名单为 PNG/JPG/JPEG/MP3/WAV；这条结论只针对普通 Project Asset 流程。<br><br>Evidence: [src/main/services/MediaInspectionService.ts](../src/main/services/MediaInspectionService.ts)<br>[src/domain/models/asset.ts](../src/domain/models/asset.ts)<br>[src/shared/export-preparation-types.ts](../src/shared/export-preparation-types.ts) |
 
-## Current formal-export profile
+## Export workbench output contract
+
+- Output families: H.264/AAC MP4, VP9/Opus WebM, GIF, PNG sequence, PNG + JSON sprite sheet. Ranges: entire Project, current Shot, one cross-Shot interval.
+- One half-open source interval and one export-local sampling clock across formats. Video audio is optional and clipped to the same interval.
+- Configurable frame dimensions and selected-format frame rates. Limits: 8192px per dimension, 33554432 pixels per frame, and 2000000 frames. Video 4:2:0 dimensions must be even.
+- A visible image background is not required in the workbench. Fit and crop preserve proportions; source background layers are not removed.
+- MP4 and WebM can stream PNG frames to FFmpeg; GIF retains its two-pass palette path. The workbench does not bypass the frozen-media or Windows path checks below.
+- Transparent WebM checks mixed alpha against the actual FFmpeg encoder/decoder before use and decodes the output alpha track before publication. Unavailable alpha does not change or block regular WebM.
+- PNG sequences stage before publishing to new directories. Existing files and directories are not overwritten by an unverified replacement path; select another target.
+
+## Legacy/verification profile and retained resource boundaries
 
 - Output: 1920×1080 at 24 fps.
 - Shot count: 1–256; every Shot needs a visible image background.
 - Camera modes: static, speaker-focus. Character compositions: whole-image, composite.
-- Frozen media: at most 512 used assets, 64 MiB per asset, and 256 MiB total. Only media actually used by the Project is frozen.
-- Windows formal MP4 target and same-directory staging paths are limited to 259 characters; longer paths are blocked before preparation.
+- Frozen media: at most 512 used assets, 64 MiB per asset, and 256 MiB total. The workbench selects media from intersecting Shots and retains the aggregate budget while image buffers are materialized.
+- Windows formal media target and same-directory staging paths are limited to 259 characters; longer paths are blocked before preparation.
 
 These are code protection limits, not measured performance promises. The matrix lists the narrow capability evidence for each content path; it does not imply that every Project within a limit will complete on every device.
 

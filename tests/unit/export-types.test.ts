@@ -189,6 +189,7 @@ describe('RF-P7.2 unified output contract', () => {
     const project = { ...base, shots: [first, second] };
     const scope = { kind: 'range', startMs: 990, endMs: 1051 } as const;
     const frames = Array.from(iterateScopedExportFrames(project, scope, 25));
+    expect(frames.map(({ timeMs, sourceTimeMs }) => [timeMs, sourceTimeMs])).toEqual([[0, 990], [40, 1030]]);
     expect(frames.map(({ shotId, shotLocalTimeMs }) => [shotId, shotLocalTimeMs])).toEqual([
       [first.id, 990], [second.id, 29],
     ]);

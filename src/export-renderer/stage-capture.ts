@@ -14,8 +14,8 @@ export type ExportStageCaptureStrategy =
   | 'stage-composite';
 
 /** Rasterize the already-composed project canvas at the frozen output size. */
-export function resizeExportOutputCanvas(source: HTMLCanvasElement, width: number, height: number, fit?: 'fit' | 'crop', transparent = true): HTMLCanvasElement {
-  if (source.width === width && source.height === height) return source;
+export function resizeExportOutputCanvas(source: HTMLCanvasElement, width: number, height: number, fit?: 'fit' | 'crop', transparent = true, background?: string): HTMLCanvasElement {
+  if (source.width === width && source.height === height && (!background || transparent)) return source;
   const target = document.createElement('canvas');
   target.width = width;
   target.height = height;
@@ -23,7 +23,7 @@ export function resizeExportOutputCanvas(source: HTMLCanvasElement, width: numbe
   if (!context) throw new Error('Cannot prepare the export output canvas.');
   context.imageSmoothingQuality = 'high';
   if (!transparent) {
-    context.fillStyle = '#000';
+    context.fillStyle = background ?? '#000';
     context.fillRect(0, 0, width, height);
   }
   const output = fit ? fitExportRectangle(source.width, source.height, width, height, fit)

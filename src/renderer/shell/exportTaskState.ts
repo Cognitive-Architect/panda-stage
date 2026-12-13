@@ -74,9 +74,9 @@ export function applyExportJobUpdate(
   const completionIssues =
     update.status === 'completed' && update.diagnostics && update.diagnostics.length > 0
       ? update.diagnostics.map((problem) => ({
-          location: '内嵌视频',
+          location: '导出提示',
           problem,
-          nextStep: '其余健康图层已正常导出；检查源视频后可重新导出。',
+          nextStep: '可打开输出确认成片。',
         }))
       : current.issues;
   return {

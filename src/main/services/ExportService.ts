@@ -1,6 +1,6 @@
 import { PassThrough, type Readable } from 'node:stream';
 import { randomUUID } from 'node:crypto';
-import { copyFile, link, lstat, mkdir, mkdtemp, open, opendir, rm, rmdir, unlink, writeFile } from 'node:fs/promises';
+import { copyFile, link, lstat, mkdir, mkdtemp, open, opendir, rename, rm, rmdir, unlink, writeFile } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import path from 'node:path';
 import { projectDurationMs } from '../../domain/selectors/projectDuration';
@@ -82,13 +82,17 @@ export interface FullProbeMediaAdapter {
       outputPath: string;
       fps: ExportOutputFps;
       quality?: 'standard' | 'high' | 'compact';
+      webmAlpha?: true;
+      videoBitrateKbps?: number;
       overwrite: boolean;
     },
     signal?: AbortSignal,
   ): Promise<unknown>;
   encodePngStream?(request: {
-    outputPath: string; fps: number; frameCount: number; quality?: 'standard' | 'high' | 'compact';
+    outputPath: string; fps: number; frameCount: number; quality?: 'standard' | 'high' | 'compact'; webmAlpha?: true; videoBitrateKbps?: number;
   }, input: Readable, signal?: AbortSignal): Promise<void>;
+  ensureWebmAlpha?(workDirectory: string, signal?: AbortSignal): Promise<void>;
+  verifyWebmAlphaDecode?(filePath: string, signal?: AbortSignal): Promise<string>;
   encodeSpriteSheet?(request: {
     framesDirectory: string;
     outputPath: string;
@@ -524,12 +528,13 @@ export class ExportService {
       active.controller.signal,
       record,
     );
+    const sourceProject = input.candidate.scope ? input.candidate.project : project;
     await this.renderFrames(active, record, { durationMs: schedule.durationMs, ...input.candidate.renderSettings },
       directory, () => this.renderer.loadFormal!({
-        jobId: active.jobId, project, cameraMode: schedule.selectedLayer ? 'static' : input.candidate.cameraMode,
+        jobId: active.jobId, project: sourceProject, cameraMode: schedule.selectedLayer ? 'static' : input.candidate.cameraMode,
         renderSettings: input.candidate.renderSettings,
         ...(schedule.selectedLayer ? { outputLayerId: schedule.selectedLayer.id } : {}),
-        ...(input.candidate.pngSequence?.transparent ? {} : { solidClear: true }),
+        ...(input.candidate.pngSequence?.transparent || ('background' in input.candidate.renderSettings && input.candidate.renderSettings.background) ? {} : { solidClear: true }),
         ...(input.candidate.dialogueSilence ? { dialogueSilence: input.candidate.dialogueSilence } : {}),
         media: ExportService.formalImageMedia(input.media),
       }), project, {
@@ -560,11 +565,12 @@ export class ExportService {
       await this.renderer.prepareJob?.('formal');
       rendererPrepared = true;
       const directory = jobDirectory;
-      const singleShotProject = { ...input.candidate.project, shots: schedule.shots };
+      const scopedProject = { ...input.candidate.project, shots: schedule.shots };
+      const sourceProject = input.candidate.scope ? input.candidate.project : scopedProject;
       record.phase = 'preparing';
       this.emit(record);
       const videoSupply = await this.prepareVideoFrameSupply(
-        singleShotProject,
+        scopedProject,
         input.media,
         directory,
         this.mediaAdapter,
@@ -573,11 +579,11 @@ export class ExportService {
       );
       await this.renderer.loadFormal!({
         jobId: active.jobId,
-        project: singleShotProject,
+        project: sourceProject,
         cameraMode: schedule.selectedLayer ? 'static' : input.candidate.cameraMode,
         renderSettings: input.candidate.renderSettings,
         ...(schedule.selectedLayer ? { outputLayerId: schedule.selectedLayer.id } : {}),
-        ...(input.candidate.pngSequence?.transparent ? {} : { solidClear: true }),
+        ...(input.candidate.pngSequence?.transparent || ('background' in input.candidate.renderSettings && input.candidate.renderSettings.background) ? {} : { solidClear: true }),
         ...(input.candidate.dialogueSilence ? { dialogueSilence: input.candidate.dialogueSilence } : {}),
         media: ExportService.formalImageMedia(input.media),
       });
@@ -611,7 +617,7 @@ export class ExportService {
           { durationMs: schedule.durationMs, fps, width, height },
           directory,
           async () => undefined,
-          singleShotProject,
+          scopedProject,
           {
             frames: pageFrames,
             totalFrames: page.frameCount,
@@ -751,7 +757,8 @@ export class ExportService {
       await this.renderer.prepareJob?.('formal');
       rendererPrepared = true;
       const directory = jobDirectory;
-      const singleShotProject = { ...input.candidate.project, shots: schedule.shots };
+      const scopedProject = { ...input.candidate.project, shots: schedule.shots };
+      const sourceProject = input.candidate.scope ? input.candidate.project : scopedProject;
       const anchor =
         atlasOptions.anchor ??
         (schedule.selectedLayer
@@ -790,7 +797,7 @@ export class ExportService {
       let cursor = 0;
 
       const packedVideoSupply = await this.prepareVideoFrameSupply(
-        singleShotProject,
+        scopedProject,
         input.media,
         directory,
         this.mediaAdapter,
@@ -805,14 +812,14 @@ export class ExportService {
         () =>
           this.renderer.loadFormal!({
             jobId: active.jobId,
-            project: singleShotProject,
+            project: sourceProject,
             cameraMode: schedule.selectedLayer ? 'static' : input.candidate.cameraMode,
         renderSettings: input.candidate.renderSettings,
             ...(schedule.selectedLayer ? { outputLayerId: schedule.selectedLayer.id } : {}),
             ...(input.candidate.dialogueSilence ? { dialogueSilence: input.candidate.dialogueSilence } : {}),
             media: ExportService.formalImageMedia(input.media),
           }),
-        singleShotProject,
+        scopedProject,
         {
           frames: allScheduledFrames,
           totalFrames: schedule.totalFrames,
@@ -1150,6 +1157,7 @@ export class ExportService {
     const startedAt = performance.now();
     const project = input.candidate.project;
     const settings = input.candidate.renderSettings;
+    const webmAlpha = 'format' in settings && settings.format === 'webm' && 'transparent' in settings && settings.transparent;
     const gif = 'format' in settings && settings.format === 'gif' ? settings : null;
     const exportScope = input.candidate.scope;
     const range = exportScope ? resolveExportScope(project, exportScope) : null;
@@ -1177,6 +1185,10 @@ export class ExportService {
       this.throwIfCancelled(active);
       jobDirectory = await this.fileSystem.createJobDirectory(active.jobId);
       record.outputDirectory = jobDirectory;
+      if (webmAlpha) {
+        if (!adapter.ensureWebmAlpha || !adapter.verifyWebmAlphaDecode) throw new Error('当前媒体工具未提供透明 WebM；请改用 PNG 序列。');
+        await adapter.ensureWebmAlpha(jobDirectory, active.controller.signal);
+      }
       const audioMixPlan = gif || ('audio' in settings && !settings.audio) ? null : await this.prepareFormalAudioMixPlan(
         input,
         jobDirectory,
@@ -1198,19 +1210,20 @@ export class ExportService {
         ? path.join(jobDirectory, 'formal-silent.' + ('format' in settings ? settings.format : 'mp4'))
         : finalOutputStagingPath;
       const quality = 'quality' in settings ? settings.quality : undefined;
+      const videoBitrateKbps = 'videoBitrateKbps' in settings ? settings.videoBitrateKbps : undefined;
       if (exportScope && !gif && adapter.encodePngStream) {
         const inlet = new PassThrough({ highWaterMark: 64 * 1024 });
         pipe = inlet;
         inlet.on('error', () => {});
         pipeCompletion = adapter.encodePngStream({
-          outputPath: silentVideoPath, fps: settings.fps, frameCount: record.totalFrames, quality,
+          outputPath: silentVideoPath, fps: settings.fps, frameCount: record.totalFrames, quality, videoBitrateKbps, ...(webmAlpha ? { webmAlpha: true } : {}),
         }, inlet, active.controller.signal).catch(error => {
           pipeError = error;
           inlet.destroy(error instanceof Error ? error : new Error(String(error)));
         });
       }
 
-      const render = await this.renderFrames(
+      const renderAttempt = () => this.renderFrames(
         active,
         record,
         {
@@ -1224,7 +1237,7 @@ export class ExportService {
             project: input.candidate.project,
             cameraMode: input.candidate.cameraMode,
             renderSettings: input.candidate.renderSettings,
-            ...('transparent' in settings && !settings.transparent ? { solidClear: true } : {}),
+            ...('transparent' in settings && !settings.transparent && !settings.background ? { solidClear: true } : {}),
             ...(input.candidate.dialogueSilence ? { dialogueSilence: input.candidate.dialogueSilence } : {}),
             media: ExportService.formalImageMedia(input.media),
           }),
@@ -1241,19 +1254,39 @@ export class ExportService {
         } : undefined,
         videoSupply,
       );
-      this.throwIfCancelled(active);
-
-      record.phase = 'encoding';
-      this.emit(record);
-      if (pipe) {
-        pipe.end();
+      let render: FrameExportMetrics;
+      try {
+        render = await renderAttempt();
+        this.throwIfCancelled(active);
+        record.phase = 'encoding';
+        this.emit(record);
+        if (pipe) {
+          pipe.end();
+          await pipeCompletion;
+          if (pipeError) throw pipeError;
+        }
+      } catch (error) {
+        if (!pipeError || videoSupply || active.controller.signal.aborted) throw error;
+        // No formal output has been committed. Restart the same frozen frames via
+        // the compatibility path only after the child has stopped and staging is removed.
         await pipeCompletion;
-        if (pipeError) throw pipeError;
-      } else {
+        await this.fileSystem.cleanupFinalOutputStaging(silentVideoPath);
+        await assertOutputTargetUnchanged();
+        this.throwIfCancelled(active);
+        pipe = undefined;
+        pipeCompletion = undefined;
+        record.completedFrames = 0;
+        record.diagnostics = [...(record.diagnostics ?? []), '流式编码不可用，已重新用兼容帧序列输出。'];
+        render = await renderAttempt();
+        record.phase = 'encoding';
+        this.emit(record);
+      }
+      if (!pipe) {
         await adapter.encodePngSequence(
           { framesDirectory: jobDirectory, outputPath: silentVideoPath, fps: settings.fps,
             ...(gif ? { gifLoop: gif.loop } : {}),
-            ...(quality ? { quality } : {}), overwrite: false },
+            ...(quality ? { quality } : {}), ...(videoBitrateKbps ? { videoBitrateKbps } : {}),
+            ...(webmAlpha ? { webmAlpha: true } : {}), overwrite: false },
           active.controller.signal,
         );
       }
@@ -1280,6 +1313,7 @@ export class ExportService {
         finalOutputStagingPath,
         active.controller.signal,
       );
+      if (webmAlpha) await adapter.verifyWebmAlphaDecode!(finalOutputStagingPath, active.controller.signal);
       this.assertFormalProbeMatches(
         probe,
         input.candidate.renderSettings,
@@ -1359,7 +1393,8 @@ export class ExportService {
     const profile = 'videoCodec' in settings ? settings : freezeMp4OutputProfile();
     const isGif = profile.format === 'gif';
     if (probe.codecName !== profile.videoCodec) failures.push('codec');
-    if (probe.pixelFormat !== (isGif ? 'bgra' : 'yuv420p')) failures.push('pixel format');
+    const alpha = 'transparent' in profile && profile.format === 'webm' && profile.transparent;
+    if (probe.pixelFormat !== (isGif ? 'bgra' : 'yuv420p') && !(alpha && probe.pixelFormat === 'yuva420p')) failures.push('pixel format');
     if (probe.width !== width || probe.height !== height) {
       failures.push('frame size');
     }
@@ -1616,7 +1651,7 @@ export class ExportService {
         const request: ExportRenderFrameRequest = {
           jobId: active.jobId,
           frameIndex: frame.frameIndex,
-          timeMs: frame.timeMs,
+          timeMs: (frame as ProjectFrameScheduleEntry).sourceTimeMs ?? frame.timeMs,
           ...(project
             ? {
                 shotId: (frame as ProjectFrameScheduleEntry).shotId,
@@ -1631,7 +1666,7 @@ export class ExportService {
         if (
           rendered.jobId !== active.jobId ||
           rendered.frameIndex !== frame.frameIndex ||
-          rendered.timeMs !== frame.timeMs ||
+          rendered.timeMs !== request.timeMs ||
           rendered.shotId !== request.shotId ||
           rendered.shotLocalTimeMs !== request.shotLocalTimeMs ||
           rendered.width !== (config.width ?? 1920) ||
@@ -1886,11 +1921,16 @@ async function assertSpriteSheetPng(filePath: string, width: number, height: num
 
 /** Reserve a new directory without replacing an existing path, and publish only completed frames. */
 async function publishPreparedPngDirectory(staging: string, output: string): Promise<void> {
+  if (process.platform === 'win32') {
+    // A same-volume Windows rename publishes the directory at once and cannot replace an existing directory.
+    await rename(staging, output);
+    return;
+  }
   await mkdir(output);
   const published: string[] = [];
   try {
     for await (const entry of await opendir(staging)) {
-      if (!entry.isFile() || !entry.name.endsWith('.png')) continue;
+      if (!entry.isFile() || !/\.(?:png|json)$/iu.test(entry.name)) continue;
       await link(path.join(staging, entry.name), path.join(output, entry.name));
       published.push(entry.name);
     }
@@ -1914,6 +1954,19 @@ async function publishSpriteSheetArtifacts(
   stagedPages: ReadonlyArray<{ stagedPng: string; imageName: string }>,
   jsonFiles: ReadonlyArray<{ fileName: string; content: string }>,
 ): Promise<void> {
+  if (process.platform === 'win32') {
+    const staging = await mkdtemp(path.join(path.dirname(outputPath), '.panda-atlas-'));
+    try {
+      for (const artifact of stagedPages) await copyFile(artifact.stagedPng, path.join(staging, artifact.imageName), constants.COPYFILE_EXCL);
+      for (const { fileName, content } of jsonFiles) await writeNewPngFrame(path.join(staging, fileName), Buffer.from(content));
+      await publishPreparedPngDirectory(staging, outputPath);
+    } catch (error) {
+      try { await rm(staging, { recursive: true, force: true }); }
+      catch (cleanupError) { throw new AggregateError([error, cleanupError], `无法清理精灵图暂存目录：${staging}。`, { cause: cleanupError }); }
+      throw error;
+    }
+    return;
+  }
   await mkdir(outputPath);
   const publishedFiles: string[] = [];
   try {

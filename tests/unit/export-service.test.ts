@@ -33,7 +33,10 @@ vi.mock('node:fs/promises', async (importOriginal) => {
   return {
     ...actual,
     open: (...args: Parameters<typeof actual.open>) => {
-      if (spriteManifestWrite.failPath !== null && args[0] === spriteManifestWrite.failPath) {
+      const file = typeof args[0] === 'string' ? args[0] : '';
+      const expected = spriteManifestWrite.failPath;
+      if (expected !== null && (file === expected ||
+          path.basename(path.dirname(file)).startsWith('.panda-atlas-') && path.basename(file) === path.basename(expected))) {
         return Promise.reject(new Error('simulated sprite manifest write failure'));
       }
       return actual.open(...args);

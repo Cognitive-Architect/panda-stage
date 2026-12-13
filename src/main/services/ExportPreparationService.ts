@@ -280,7 +280,7 @@ export class ExportPreparationService {
     if (
       process.platform === 'win32' &&
       (request.pngSequence
-        ? path.join(selectedPath, 'frame_1999999.png').length > EXPORT_PREPARATION_WINDOWS_FORMAL_OUTPUT_MAX_PATH_CHARACTERS
+        ? path.join(selectedPath, (request.pngSequence.filePrefix ?? 'frame') + '_1999999.png').length > EXPORT_PREPARATION_WINDOWS_FORMAL_OUTPUT_MAX_PATH_CHARACTERS
         : !isWithinWindowsFormalExportPathLimit(selectedPath))
     ) {
       return {
@@ -597,7 +597,7 @@ export class ExportPreparationService {
           code: 'OUTPUT_TARGET_CHANGED',
           location: '输出位置',
           problem: '输出位置指向工程文件或工程素材。',
-          nextStep: '选择工程目录之外的 .mp4 输出位置。',
+          nextStep: '选择工程目录之外的输出位置。',
         });
         return this.block(request.attemptId, issues, 'output target aliases a project file');
       }
