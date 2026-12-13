@@ -787,6 +787,24 @@ describe('EditorShell project session integration', () => {
     expect(harness.createController).toHaveBeenCalledTimes(1);
   });
 
+  it('honors the automation close guard without replacing the owned session controller', async () => {
+    const harness = createSession(null);
+    await harness.session.switchProject(PROJECT_ROOT);
+    const before = harness.store.getSnapshot();
+    const check = vi.fn(() => { throw new Error('stale close revision'); });
+
+    await expect(harness.session.closeProject(check)).rejects.toThrow('stale close revision');
+    expect(check).toHaveBeenCalledTimes(1);
+    expect(harness.stop).not.toHaveBeenCalled();
+    expect(harness.store.getSnapshot()).toBe(before);
+    expect(harness.session.getSnapshot().trackedProjectRoot).toBe(PROJECT_ROOT);
+
+    await harness.session.closeProject();
+    expect(harness.stop).toHaveBeenCalledTimes(1);
+    expect(harness.store.getSnapshot()).toBeNull();
+    expect(harness.createController).toHaveBeenCalledTimes(1);
+  });
+
   it('stops the tracked project after the final StrictMode cleanup', async () => {
     const harness = createSession(null);
     await harness.session.switchProject(PROJECT_ROOT);

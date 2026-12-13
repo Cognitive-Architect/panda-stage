@@ -5,6 +5,8 @@ import { expect, it, vi } from 'vitest';
 import { DesktopAutomationCard } from '../../src/renderer/shell/DesktopAutomationCard';
 import { useDesktopAutomation } from '../../src/renderer/shell/useDesktopAutomation';
 import type { DesktopAutomationRendererRequest } from '../../src/shared/desktop-automation-api';
+import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { buildProject } from './domain/testProject';
 
 it('cancels queued edits from the tool drawer, keeps reads available and does not replay on resume', async () => {
   const saved = window.pandaStage;
@@ -44,17 +46,26 @@ it('cancels queued edits from the tool drawer, keeps reads available and does no
     const read = send({ name: 'query', target: { kind: 'project' } });
     expect(respond.mock.calls.map(([value]) => [value.requestId, value.result.ok ? 'ok' : value.result.code]))
       .toEqual([[queued, 'PAUSED'], [next, 'PAUSED'], [read, 'ok']]);
+    expect(respond).toHaveBeenLastCalledWith({ requestId: read, result: { ok: true, data: expect.objectContaining({
+      desktopAvailability: expect.objectContaining({ paused: true, hasProject: false, busy: true }),
+    }) } });
     busy = false;
     await act(async () => { click('恢复自动化'); });
     expect(respond).toHaveBeenCalledTimes(3);
+    editorProjectStore.open('C:/tmp/availability.pandastage', buildProject());
+    const withProject = send({ name: 'query', target: { kind: 'project' } });
+    expect(respond).toHaveBeenLastCalledWith({ requestId: withProject, result: { ok: true, data: expect.objectContaining({
+      desktopAvailability: expect.objectContaining({ paused: false, hasProject: true, busy: false }),
+    }) } });
     const afterResume = send(undo);
     await vi.waitFor(() => expect(respond).toHaveBeenLastCalledWith({
       requestId: afterResume, result: expect.objectContaining({ code: 'STALE_SESSION' }),
     }));
-    expect(respond).toHaveBeenCalledTimes(4);
+    expect(respond).toHaveBeenCalledTimes(5);
   } finally {
     await act(async () => { root.unmount(); });
     container.remove();
+    editorProjectStore.clear();
     Object.defineProperty(window, 'pandaStage', { configurable: true, value: saved });
   }
 });

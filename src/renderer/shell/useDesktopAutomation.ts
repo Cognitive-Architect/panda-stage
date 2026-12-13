@@ -3,7 +3,8 @@ import { executeGenesisVisualCommand } from './desktopAutomationVisual';
 import { executeVerifiedCreativeIntentBinding } from './desktopAutomationCreativeIntent';
 import { useEffect, useRef } from 'react';
 import type { Project } from '../../domain';
-import type { DesktopAutomationRendererRequest } from '../../shared/desktop-automation-api';
+import type { DesktopAutomationAvailabilityContext, DesktopAutomationRendererRequest } from '../../shared/desktop-automation-api';
+import { editorProjectStore } from '../stores/EditorProjectStore';
 import type { GenesisScriptActions } from '../features/shots/GenesisScriptContext';
 import { executeCharacterAppearanceAutomation } from './characterAppearanceAutomation';
 import { executeGenesisScriptCommand } from './desktopAutomationGenesis';
@@ -108,7 +109,25 @@ export function useDesktopAutomation(state: EditorState): void {
     window.addEventListener('blur', onBlur);
     const unsubscribe = bridge.onRequest(request => {
       if (request.command.name === 'state' || request.command.name === 'query') {
-        bridge.respond({ requestId: request.requestId, result: executeDesktopAutomation(request, latest.current.previewDraft) });
+        const state = latest.current;
+        const result = executeDesktopAutomation(request, state.previewDraft);
+        if (result.ok && request.command.name === 'query' && request.command.target.kind === 'project') {
+          const snapshot = editorProjectStore.getSnapshot();
+          let projectOperationBusy = false;
+          try { editorProjectStore.assertProjectOperationIdle(); } catch { projectOperationBusy = true; }
+          const desktopAvailability: DesktopAutomationAvailabilityContext = {
+            hasProject: snapshot !== null && editorProjectStore.getProjectInstanceId() !== null,
+            dirty: snapshot?.dirty === true,
+            paused: isDesktopAutomationPaused(),
+            busy: dispatching || pointers.size > 0 || htmlDrag || state.isBusy() || projectOperationBusy,
+            navigationBlocked: state.canNavigate?.() === false,
+            lifecycleAvailable: Boolean(state.lifecycle),
+            visualAvailable: Boolean(state.genesisScript),
+          };
+          bridge.respond({ requestId: request.requestId, result: { ok: true, data: { ...result.data, desktopAvailability } } });
+        } else {
+          bridge.respond({ requestId: request.requestId, result });
+        }
         return;
       }
       if (isDesktopAutomationPaused()) {

@@ -6,12 +6,12 @@
 
 `node $PandaCli sessions` 在本机应用数据目录查找仍在线的 Panda Stage 会话，不显示凭据。只有一个在线会话时自动使用；有多个时用 `--session <id>` 选定，或继续用旧版 `--session-file <路径>`。若应用使用了自定义数据目录，在命令前指定 `--session-dir <目录>`。
 
-`node $PandaCli capabilities` 列出当前版本注册的命令及其类型；`node $PandaCli help dialogue.update` 返回该命令的 JSON Schema。能查询命令不表示已打开工程，也不保证每个对象、时间点或工作模式都允许执行；正式校验仍在应用内。除行内 JSON 和 stdin（`-`）外，参数可以通过 `--params-file <UTF-8 JSON 文件>` 提供。当前脚本仍需要 Node.js。
+`node $PandaCli capabilities` 列出当前版本注册的命令及其类型；`node $PandaCli help dialogue.update` 返回该命令的 JSON Schema。结果包含已注册命令的当前可用性、受限原因或未知状态；示例不含凭据。能查询命令不表示已打开工程，也不保证每个对象、时间点或工作模式都允许执行；正式校验仍在应用内。除行内 JSON 和 stdin（`-`）外，参数可以通过 `--params-file <UTF-8 JSON 文件>` 提供。当前脚本仍需要 Node.js。
 
 ## 工程、查询和人工接管
 
 - `query` 的 `target: {kind: "project"}` 返回简要工程和当前会话；无工程时返回 `project: null` 与会话 ID。其他 target 按镜头、素材、角色、图层或指定对象查询。列表可传 `offset / limit / search`；重名结果不会自动合并。对象可传 `timeMs` 读取按镜头局部毫秒计算的正式姿态，原始属性单独返回，不切换 GUI 镜头或选区。需要同步桌面视图时显式调用 `navigate`，传 `session / shotId`，可选 `layerId / timeMs`。
-- `project.create / open / close` 使用本地绝对路径及正式会话。传 `sessionId`，以及 `expected: null`（无工程）或 `expected: {projectId, instanceId, revision}`（当前工程）。默认拒绝带未保存修改的切换或关闭；确实要处理时显式指定 `onDirty: "save"` 或 `"discard"`。创建返回实际工程路径；若已建成但未能打开，先核对返回的路径，不要再创建一次。
+- `project.create / open / close` 使用本地绝对路径及正式会话。传 `sessionId`，以及 `expected: null`（无工程）或 `expected: {projectId, instanceId, revision}`（当前工程）。默认拒绝带未保存修改的切换或关闭；确实要处理时显式指定 `onDirty: "save"` 或 `"discard"`。创建返回实际工程路径；若已建成但未能打开，结果仍是 `ok: false`，但带有 `partial: {kind: "project.create", created: true, opened: false, createdRoot}`。先重新查询当前工程，再用 `project.open` 打开该路径，不要再建一次。
 - `redo` 要求当前 `session` 与 `expectedRevision`，与界面共用重做历史。工具抽屉的「暂停自动化」会拒绝未开始的排队操作并仍允许查询；恢复后先重新读取状态，不会重新执行已拒绝的请求。
 
 ## 用已有素材搭建镜头
@@ -32,14 +32,16 @@ $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $read = node $PandaCli --session-file $PandaSessionFile state | ConvertFrom-Json
 if (!$read.ok -or !$read.data.shot.dialogues.Count) { throw '请打开一个有台词的镜头' }
 $session = $read.data.session
+$revision = $read.data.project.revision
 $shotId = $read.data.shot.id
 $lineId = $read.data.shot.dialogues[0].id
 
-@{ session = $session; shotId = $shotId; dialogueId = $lineId; text = '修改后的台词' } |
+$edited = @{ session = $session; expectedRevision = $revision; shotId = $shotId; dialogueId = $lineId; text = '修改后的台词' } |
   ConvertTo-Json -Depth 8 -Compress |
-  node $PandaCli --session-file $PandaSessionFile dialogue.update -
+  node $PandaCli --session-file $PandaSessionFile dialogue.update - | ConvertFrom-Json
+if (!$edited.ok) { throw $edited.message }
 
-@{ session = $session } |
+@{ session = $session; expectedRevision = $edited.data.revision } |
   ConvertTo-Json -Depth 8 -Compress |
   node $PandaCli --session-file $PandaSessionFile undo -
 ```
@@ -67,6 +69,7 @@ $read = node $PandaCli --session-file $PandaSessionFile state | ConvertFrom-Json
 ## 会话和批量结果
 
 - 编辑命令需要传入 `state` 返回的 `session`。切换、关闭或重开工程后，重新读取 `state`。旧会话的排队编辑会返回 `STALE_SESSION`。
+- 新写入建议携带最新的 `expectedRevision`。`dialogue.update/anchor/timing`、`preset.apply`、`recipe.apply`、`undo`、`batch`、`sequence` 均接受该字段；旧 v1 请求不传仍保持原行为。版本不一致返回 `REVISION_CONFLICT`，请重新读取后再决定是否重试。批次和序列在入口核对版本，不要求为每一步猜测后续版本。
 - 编辑会等活动拖动结束，再检查工程和目标。等待超过命令期限会返回 `TIMEOUT`。
 - `batch` 接收 `session` 和 `operations`。每项带 `name` 及该编辑的参数，整组使用一次提交和撤销。某一步失败时返回失败步骤，项目保持批次开始前的状态。
 - `shot.create`（`title / durationMs`）和 `shot.rename`（`shotId / title`）独立执行或放入原子批次，需传 `expectedRevision`。批次内给创建项添加 `as: "next"`，后续重命名可以传 `shotId: {ref: "next"}`。结果的 `references` 返回正式 ID；临时名只在这一批有效。

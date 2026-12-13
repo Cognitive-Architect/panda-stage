@@ -276,6 +276,14 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
     command.session.instanceId !== editorProjectStore.getProjectInstanceId()) {
     return fail('STALE_SESSION', 'The original desktop Project session is no longer active. Read state again.');
   }
+  // These commands commit synchronously after leaving the desktop queue. Check the
+  // live revision here, not when the socket request arrives. Keep the existing
+  // arrangement path's version check and v1 error contract unchanged.
+  if ('expectedRevision' in command && command.expectedRevision !== undefined &&
+      command.name !== 'arrangement.edit' && command.name !== 'arrangement.apply' &&
+      command.expectedRevision !== current.revision) {
+    return fail('REVISION_CONFLICT', 'Project changed. Read its revision again.');
+  }
   try {
     editorProjectStore.assertProjectOperationIdle();
     if (command.name === 'navigate') {
@@ -285,24 +293,22 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       }
       shotStore.select(shot.id);
       if (command.layerId === null) selectionStore.clear();
+      else if (command.layerId === shot.backgroundLayerId && command.layerId) selectionStore.selectBackground();
       else if (command.layerId) selectionStore.select(command.layerId);
       if (command.timeMs !== undefined) timelineUiStore.seek(command.timeMs, shot.durationMs);
       return outcome(current.revision, { command: command.name, shotId: shot.id,
         layerId: selectionStore.getSelectedLayerId(), timeMs: timelineUiStore.getSnapshot().currentTimeMs });
     }
     if (command.name === 'redo') {
-      if (command.expectedRevision !== current.revision) return fail('REVISION_CONFLICT', 'Project changed. Read its revision again.');
       const label = editorProjectStore.history.getSnapshot().nextRedoLabel;
       return outcome(current.revision, { command: 'redo', redone: editorProjectStore.redo() ? label : null });
     }
     if (command.name === 'layer.place' || command.name === 'layer.edit' || command.name === 'shot.edit' || command.name === 'shot.from-template') {
-      if (command.expectedRevision !== current.revision) return fail('REVISION_CONFLICT', 'Project changed. Read its revision again.');
       const change = editorProjectStore.editProjectWithResult(project => applyDesktopStagingEdit(project, command,
         assetId => editorProjectStore.assertAssetNotDeleting(assetId)));
       return outcome(current.revision, { command: command.name, ...change.value });
     }
     if (command.name === 'shot.create' || command.name === 'shot.rename') {
-      if (command.expectedRevision !== current.revision) return fail('REVISION_CONFLICT', 'Project changed. Read its revision again.');
       return commitOne(command);
     }
     if (command.name === 'arrangement.edit') {
@@ -380,9 +386,6 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       const hasShotEdits = command.operations.some(({ name }) => name === 'shot.create' || name === 'shot.rename');
       if (command.expectedRevision === undefined && hasShotEdits) {
         return fail('INVALID_REQUEST', 'expectedRevision is required for Shot edits.');
-      }
-      if (command.expectedRevision !== undefined && command.expectedRevision !== current.revision) {
-        return fail('REVISION_CONFLICT', 'Project changed. Read its revision again.');
       }
       const references = new Map<string, string>();
       const { value: steps } = editorProjectStore.editProjectWithResult((project) => {

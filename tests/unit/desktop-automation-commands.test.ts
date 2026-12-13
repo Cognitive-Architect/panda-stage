@@ -3,6 +3,7 @@ import { DialogueService, saveActionRecipe, type Project } from '../../src/domai
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { selectionStore } from '../../src/renderer/stores/selectionStore';
 import { shotStore } from '../../src/renderer/stores/shotStore';
 import { IDS, buildProject } from './domain/testProject';
 
@@ -215,4 +216,62 @@ it('places existing art and a character in a specified non-current Shot with nat
   expect(editorProjectStore.getSnapshot()).toBe(before);
   expect(editorProjectStore.undo()).toBe(true);
   expect(editorProjectStore.getSnapshot()?.project.shots.find(shot => shot.id === shotId)?.layers).toHaveLength(1);
+});
+
+it('explicitly selects a different Shot’s protected background without changing the Project or History', () => {
+  const project = buildProject();
+  editorProjectStore.open('C:/tmp/cli-bg.pandastage', project);
+  shotStore.select(IDS.shot);
+  const state = command({ name: 'state' });
+  if (!state.ok) throw new Error(state.message);
+  const session = state.data.session;
+  const created = command({ name: 'shot.edit', shotId: IDS.shot, edit: { kind: 'duplicate' }, session,
+    expectedRevision: editorProjectStore.getSnapshot()!.revision });
+  if (!created.ok) throw new Error(created.message);
+  const before = editorProjectStore.getSnapshot()!;
+  const second = before.project.shots[1]!;
+  const layerId = second.backgroundLayerId!;
+  const history = editorProjectStore.history.getSnapshot();
+  expect(command({ name: 'navigate', session, shotId: second.id, layerId: IDS.layerBg })).toMatchObject({ ok: false, code: 'NOT_FOUND' });
+  expect(shotStore.getCurrentShotId()).toBe(IDS.shot);
+  expect(command({ name: 'query', target: { kind: 'object', shotId: second.id, layerId } }).ok).toBe(true);
+  expect(shotStore.getCurrentShotId()).toBe(IDS.shot);
+  expect(command({ name: 'navigate', session, shotId: second.id, layerId })).toMatchObject({ ok: true,
+    data: { changed: false, shotId: second.id, layerId } });
+  expect(selectionStore.getSelectedLayerId()).toBe(layerId);
+  expect(shotStore.getCurrentShotId()).toBe(second.id);
+  expect(command({ name: 'navigate', session, shotId: second.id, layerId: null })).toMatchObject({ ok: true, data: { layerId: null } });
+  selectionStore.select(layerId);
+  expect(selectionStore.getSelectedLayerId()).toBeNull();
+  expect(editorProjectStore.getSnapshot()).toBe(before);
+  expect(editorProjectStore.history.getSnapshot()).toBe(history);
+});
+
+it('guards v1 editing envelopes against a GUI revision change and preserves unguarded v1 and sequence behavior', () => {
+  const service = new DialogueService({ createId: () => dialogueId });
+  const source = service.create(buildProject(), { shotId: IDS.shot, text: 'Original', pointTimeMs: 500, speakerType: 'narrator' });
+  editorProjectStore.open('C:/tmp/cli-version.pandastage', source);
+  const state = command({ name: 'state' });
+  if (!state.ok) throw new Error(state.message);
+  const session = state.data.session;
+  const expectedRevision = editorProjectStore.getSnapshot()!.revision;
+  editorProjectStore.editProject(project => service.update(project, { shotId: IDS.shot, dialogueId, text: 'GUI edit' }), 'GUI');
+  const before = editorProjectStore.getSnapshot()!;
+  const history = editorProjectStore.history.getSnapshot();
+  const edit = { name: 'dialogue.update', shotId: IDS.shot, dialogueId, text: 'CLI edit' };
+  for (const payload of [edit, { name: 'undo' }, { name: 'batch', operations: [edit] }, { name: 'sequence', operations: [edit] },
+    { name: 'dialogue.anchor', shotId: IDS.shot, dialogueId, edit: { kind: 'remove', anchorId: IDS.layerAsset } },
+    { name: 'dialogue.timing', shotId: IDS.shot, dialogueId, startMs: 0, endMs: 200 },
+    { name: 'preset.apply', shotId: IDS.shot, layerId: IDS.layerAsset, presetId: 'fade-in' },
+    { name: 'recipe.apply', shotId: IDS.shot, layerId: IDS.layerAsset, recipeId: IDS.layerBg, startMs: 0, bindings: {} }]) {
+    expect(command({ ...payload, session, expectedRevision })).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+  }
+  expect(editorProjectStore.getSnapshot()).toBe(before);
+  expect(editorProjectStore.history.getSnapshot()).toBe(history);
+  expect(command({ name: 'sequence', session, expectedRevision: before.revision, operations: [edit,
+    { ...edit, dialogueId: IDS.layerAsset }, { name: 'undo' }] })).toMatchObject({ ok: true, data: {
+    allSucceeded: false, changed: true, steps: [{ result: { ok: true } }, { result: { ok: false } }, { result: { ok: true } }],
+  } });
+  expect(command({ ...edit, session })).toMatchObject({ ok: true, data: { changed: true, dirty: true } });
+  expect(editorProjectStore.getSnapshot()!.project.shots[0]!.dialogues[0]!.text).toBe('CLI edit');
 });

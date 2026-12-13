@@ -142,7 +142,7 @@ describe('in-app close project contract locks', () => {
     ).toHaveLength(1);
   });
 
-  it('closes by stopping autosave only, never by discarding recovery', () => {
+  it('leaves recovery retention in the controller and never requests discard when closing', () => {
     const closeBody = controllerCode.slice(
       controllerCode.indexOf('async closeProject('),
       controllerCode.indexOf('clearRecoveryCandidate('),
@@ -150,21 +150,32 @@ describe('in-app close project contract locks', () => {
     expect(closeBody).toContain('this.api.stop(trackedProjectRoot)');
     expect(closeBody).toContain('this.store.clear()');
     expect(closeBody).toContain('CLOSE_STOP_FAILED');
-    // No discard, no ignore, no extra IPC of any kind.
+    // Stopping and any exceptional tracking restoration are covered through
+    // the real autosave/recovery services in close-project-lifecycle.test.ts.
     expect(closeBody).not.toContain('discard');
     expect(closeBody).not.toContain('ignore');
     expect(closeBody).not.toContain('this.api.open');
-    expect(closeBody).not.toContain('this.api.track');
     expect(closeBody).not.toContain('this.api.detect');
     expect(closeBody).not.toContain('confirmSwitch');
     expect(closeBody).not.toContain('window.');
   });
 
   it('routes the close through the single owned editor shell session', () => {
-    expect(shellSource).toContain('closeProject(): Promise<ProjectSessionSnapshot>');
-    expect(shellSource).toContain('this.controller.closeProject()');
-    expect(shellSource).toContain('runControllerTransition');
-    expect(shellSource).toContain('await session.closeProject()');
+    const ownedClose = shellCode.slice(
+      shellCode.indexOf('async closeProject('),
+      shellCode.indexOf('async restoreRecovery('),
+    );
+    expect(ownedClose).toContain('runControllerTransition');
+    expect(ownedClose).toMatch(/this\.controller\.closeProject\(\s*check\s*\)/u);
+    expect(ownedClose).toMatch(/this\.controller\.closeProject\(\s*\)/u);
+    const finishClose = shellCode.slice(
+      shellCode.indexOf('const finishCloseProject'),
+      shellCode.indexOf('const closeProject ='),
+    );
+    expect(finishClose).toMatch(/await\s+session\.closeProject\(check\)/u);
+    expect(finishClose).not.toContain('editorProjectStore.clear(');
+    // The ordinary GUI enters the same finish path without an automation check.
+    expect(shellCode).toMatch(/await\s+finishCloseProject\(choice,\s*dirtyBeforeClose\)/u);
     // The shell owns the consequences; the dialog only reports a choice.
     expect(dialogSource).not.toContain('pandaStage');
     expect(dialogSource).not.toContain('Store');

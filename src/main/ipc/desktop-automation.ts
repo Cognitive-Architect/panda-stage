@@ -6,18 +6,46 @@ import path from 'node:path';
 import type { BrowserWindow, IpcMain, IpcMainEvent, IpcMainInvokeEvent } from 'electron';
 import {
   DESKTOP_AUTOMATION_MAX_REQUEST_BYTES, DESKTOP_AUTOMATION_PROTOCOL, DESKTOP_AUTOMATION_TIMEOUT_MS,
-  DesktopAutomationSocketCommandSchema, DesktopAutomationRendererResponseSchema, DesktopAutomationSocketRequestSchema,
+  DesktopAutomationAvailabilityContextSchema, DesktopAutomationSocketCommandSchema, DesktopAutomationRendererResponseSchema,
+  DesktopAutomationSocketRequestSchema, type DesktopAutomationAvailabilityContext, type DesktopAutomationRendererRequest,
   type DesktopAutomationResult, type DesktopAutomationStatus,
 } from '../../shared/desktop-automation-api';
 import { z } from 'zod';
 import { IPC_CHANNELS } from '../../shared/ipc/channels';
 
 type FailureCode = Extract<DesktopAutomationResult, { ok: false }>['code'];
+const AVAILABILITY_PROBE_TIMEOUT_MS = 750;
 const discoveryNames = new Set<string>(['session.info', 'capabilities', 'help']);
 const commandOptions = new Map<string, z.ZodType>(
   DesktopAutomationSocketCommandSchema.options.map(schema => [schema.shape.name.value, schema]),
 );
-function describeCommand(name: string) {
+type EditorAvailability = DesktopAutomationAvailabilityContext | null | undefined;
+
+function commandAvailability(name: string, context: EditorAvailability) {
+  if (discoveryNames.has(name)) return { status: 'available' };
+  if (context === null) return { status: 'blocked', reason: 'EDITOR_UNAVAILABLE' };
+  if (context === undefined) return { status: 'unknown', reason: 'EDITOR_STATUS_UNKNOWN' };
+  if (name === 'query') return context.hasProject ? { status: 'available' }
+    : { status: 'conditional', reason: 'PROJECT_SUMMARY_ONLY' };
+  if (name === 'state') return context.hasProject ? { status: 'available' }
+    : { status: 'blocked', reason: 'NO_PROJECT' };
+  if (context.paused) return { status: 'blocked', reason: 'PAUSED' };
+  if (context.busy) return { status: 'conditional', reason: 'EDITOR_BUSY' };
+  if (name.startsWith('project.')) {
+    if (!context.lifecycleAvailable) return { status: 'blocked', reason: 'LIFECYCLE_UNAVAILABLE' };
+    if (context.dirty) return { status: 'conditional', reason: 'UNSAVED_CHANGES' };
+    return name === 'project.close' && !context.hasProject ? { status: 'available' }
+      : { status: 'conditional', reason: 'LIFECYCLE_PREFLIGHT_REQUIRED' };
+  }
+  if (!context.hasProject) return { status: 'blocked', reason: 'NO_PROJECT' };
+  if (name === 'navigate' && context.navigationBlocked) return { status: 'blocked', reason: 'NAVIGATION_UNAVAILABLE' };
+  if (name.startsWith('visual.') && !context.visualAvailable) return { status: 'blocked', reason: 'VISUAL_UNAVAILABLE' };
+  if (name === 'recipe.preview') return { status: 'conditional', reason: 'PREVIEW_TARGET_REQUIRED' };
+  if (name === 'character.appearance.source') return { status: 'conditional', reason: 'SOURCE_SELECTION_REQUIRED' };
+  return { status: 'available' };
+}
+
+function describeCommand(name: string, context: EditorAvailability) {
   const discovery = discoveryNames.has(name);
   const category = discovery ? 'discovery' : (name === 'state' || name === 'query') ? 'read'
     : name.startsWith('project.') ? 'lifecycle'
@@ -25,7 +53,24 @@ function describeCommand(name: string) {
     : name === 'batch' || name === 'sequence' ? 'group'
     : name === 'recipe.preview' || name === 'character.appearance.source' ? 'interactive'
     : name.endsWith('.plan') ? 'plan' : 'edit';
-  return { name, category, requiresProject: !discovery && name !== 'query' && !name.startsWith('project.'), requiresEditor: !discovery };
+  return { name, category, requiresProject: !discovery && name !== 'query' && !name.startsWith('project.'),
+    requiresEditor: !discovery, registered: true, availability: commandAvailability(name, context) };
+}
+
+/** Illustrative CLI parameter objects (the CLI supplies the command's name). */
+function commandExamples(name: string, schema: z.ZodType) {
+  const examples = name === 'query' ? [
+    { parameters: { target: { kind: 'project' } }, note: 'Read the desktop session and current Project, even if no Project is open.' },
+    { parameters: { target: { kind: 'shots', limit: 10 } }, note: 'With a Project open, list up to ten Shots.' },
+  ] : name === 'help' ? [
+    { parameters: { command: 'query' }, note: 'Read the registered query schema and its current availability.' },
+  ] : name === 'shot.create' ? [
+    { parameters: { session: { sessionId: '550e8400-e29b-41d4-a716-446655440000',
+      projectId: '550e8400-e29b-41d4-a716-446655440001', instanceId: 1 },
+    expectedRevision: 0, title: 'Opening', durationMs: 3000 },
+    note: 'Replace session and expectedRevision with the current session and revision from query.' },
+  ] : ['session.info', 'capabilities', 'state'].includes(name) ? [{ parameters: {} }] : [];
+  return examples.filter(({ parameters }) => schema.safeParse({ ...parameters, name }).success);
 }
 
 const failure = (code: FailureCode, message: string): DesktopAutomationResult => ({ ok: false, code, message });
@@ -42,7 +87,8 @@ export async function startDesktopAutomation(options: {
   const sessionId = randomUUID();
   const sessionFile = path.join(options.userData, `desktop-automation-${sessionId}.json`);
   const sockets = new Set<Socket>();
-  const pending = new Map<string, { socket: Socket; timer: NodeJS.Timeout; senderId: number }>();
+  const pending = new Map<string, { socket: Socket; timer: NodeJS.Timeout; senderId: number;
+    projectResult?: (result: DesktopAutomationResult) => DesktopAutomationResult }>();
   let status: DesktopAutomationStatus = null;
 
   function complete(requestId: string, result: DesktopAutomationResult): void {
@@ -50,7 +96,7 @@ export async function startDesktopAutomation(options: {
     if (!request) return;
     pending.delete(requestId);
     clearTimeout(request.timer);
-    if (!request.socket.destroyed) request.socket.end(`${JSON.stringify(result)}\n`);
+    if (!request.socket.destroyed) request.socket.end(`${JSON.stringify(request.projectResult ? request.projectResult(result) : result)}\n`);
   }
 
   function trustedSender(event: IpcMainEvent | IpcMainInvokeEvent): boolean {
@@ -104,43 +150,64 @@ export async function startDesktopAutomation(options: {
       }
       const command = parsed.data.command;
       const identity = { sessionId, protocol: DESKTOP_AUTOMATION_PROTOCOL, appVersion: options.appVersion };
-      if (command.name === 'session.info' || command.name === 'capabilities' || command.name === 'help') {
-        let result: DesktopAutomationResult;
-        if (command.name === 'session.info') {
-          result = { ok: true, data: identity };
-        } else if (command.name === 'capabilities') {
-          result = { ok: true, data: { ...identity, commands: [...commandOptions.keys()].map(describeCommand) } };
-        } else {
-          const schema = commandOptions.get(command.command);
-          try {
-            result = schema
-              ? { ok: true, data: { ...identity, command: command.command, ...describeCommand(command.command),
-                schema: z.toJSONSchema(schema, { io: 'input', unrepresentable: 'any', target: 'draft-2020-12' }) } }
-              : failure('INVALID_REQUEST', 'Unknown command. Call capabilities to list this version’s commands.');
-          } catch {
-            result = failure('COMMAND_FAILED', 'The command schema could not be described by this build.');
-          }
-        }
-        socket.end(`${JSON.stringify(result)}\n`);
+      const reply = (result: DesktopAutomationResult) => socket.end(`${JSON.stringify(result)}\n`);
+      if (command.name === 'session.info') {
+        reply({ ok: true, data: identity });
         return;
       }
       const window = options.getWindow();
-      if (!window || window.isDestroyed() || window.webContents.isLoadingMainFrame()) {
-        socket.end(`${JSON.stringify(failure('UNAVAILABLE', 'The desktop editor window is unavailable.'))}\n`);
+      const readyWindow = window && !window.isDestroyed() && !window.webContents.isLoadingMainFrame() ? window : null;
+      if (command.name === 'capabilities' || command.name === 'help') {
+        const availabilityScope = 'command-entry'; // Inputs, targets and revision are still checked at execution.
+        let describe: (context: EditorAvailability) => DesktopAutomationResult;
+        if (command.name === 'capabilities') {
+          describe = context => ({ ok: true, data: { ...identity, availabilityScope,
+            commands: [...commandOptions.keys()].map(name => describeCommand(name, context)) } });
+        } else {
+          const schema = commandOptions.get(command.command);
+          if (!schema) {
+            reply(failure('INVALID_REQUEST', 'Unknown command. Call capabilities to list this version’s commands.'));
+            return;
+          }
+          try {
+            const jsonSchema = z.toJSONSchema(schema, { io: 'input', unrepresentable: 'any', target: 'draft-2020-12' });
+            const examples = commandExamples(command.command, schema);
+            describe = context => ({ ok: true, data: { ...identity, availabilityScope, command: command.command,
+              ...describeCommand(command.command, context), schema: jsonSchema, ...(examples.length ? { examples } : {}) } });
+          } catch {
+            reply(failure('COMMAND_FAILED', 'The command schema could not be described by this build.'));
+            return;
+          }
+        }
+        if (!readyWindow) reply(describe(null));
+        else dispatch(readyWindow, { name: 'query', target: { kind: 'project' } },
+          AVAILABILITY_PROBE_TIMEOUT_MS, result => {
+            const context = DesktopAutomationAvailabilityContextSchema.safeParse(result.ok ? result.data.desktopAvailability : undefined);
+            return describe(context.success ? context.data : undefined);
+          });
         return;
       }
-      const requestId = randomUUID();
-      const deadlineMs = Date.now() + DESKTOP_AUTOMATION_TIMEOUT_MS;
-      const timer = setTimeout(() => complete(requestId, failure('TIMEOUT', 'The editor did not complete this request in time.')),
-        DESKTOP_AUTOMATION_TIMEOUT_MS);
-      activeRequestId = requestId;
-      pending.set(requestId, { socket, timer, senderId: window.webContents.id });
-      try {
-        window.webContents.send(IPC_CHANNELS.DESKTOP_AUTOMATION_REQUEST, {
-          requestId, sessionId, deadlineMs, appVersion: options.appVersion, command,
-        });
-      } catch {
-        complete(requestId, failure('UNAVAILABLE', 'The desktop editor window closed.'));
+      if (!readyWindow) {
+        reply(failure('UNAVAILABLE', 'The desktop editor window is unavailable.'));
+        return;
+      }
+      dispatch(readyWindow, command);
+
+      function dispatch(target: BrowserWindow, command: DesktopAutomationRendererRequest['command'],
+        timeoutMs = DESKTOP_AUTOMATION_TIMEOUT_MS,
+        projectResult?: (result: DesktopAutomationResult) => DesktopAutomationResult): void {
+        const requestId = randomUUID();
+        const deadlineMs = Date.now() + timeoutMs;
+        const timer = setTimeout(() => complete(requestId, failure('TIMEOUT', 'The editor did not complete this request in time.')), timeoutMs);
+        activeRequestId = requestId;
+        pending.set(requestId, { socket, timer, senderId: target.webContents.id, ...(projectResult ? { projectResult } : {}) });
+        try {
+          target.webContents.send(IPC_CHANNELS.DESKTOP_AUTOMATION_REQUEST, {
+            requestId, sessionId, deadlineMs, appVersion: options.appVersion, command,
+          });
+        } catch {
+          complete(requestId, failure('UNAVAILABLE', 'The desktop editor window closed.'));
+        }
       }
     }
 

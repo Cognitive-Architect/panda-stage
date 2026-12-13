@@ -80,6 +80,7 @@ const QueryTargetSchema = z.discriminatedUnion('kind', [
 
 const SessionSchema = z.object({ sessionId: z.uuid(), projectId: z.uuid(), instanceId: z.number().int().nonnegative() }).strict();
 const Scene = { session: SessionSchema };
+const CompatEditScene = { ...Scene, expectedRevision: TimeMsSchema.optional() };
 const ProjectPathSchema = z.string().trim().min(1).max(32_767).refine(
   value => /^(?:[a-z]:[\\/]|\/)/iu.test(value) && !value.startsWith('//'),
   'Use an absolute local path.',
@@ -138,7 +139,7 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     z.strictObject({ kind: z.literal('reorder'), order: z.enum(['forward', 'backward', 'front', 'back']) }),
     z.strictObject({ kind: z.literal('delete'), timeMs: TimeMsSchema }),
   ]) }),
-  DialogueEditSchema.extend(Scene), DialogueAnchorEditSchema.extend(Scene), DialogueTimingEditSchema.extend(Scene), PresetEditSchema.extend(Scene), RecipeEditSchema.extend(Scene), UndoSchema.extend(Scene),
+  DialogueEditSchema.extend(CompatEditScene), DialogueAnchorEditSchema.extend(CompatEditScene), DialogueTimingEditSchema.extend(CompatEditScene), PresetEditSchema.extend(CompatEditScene), RecipeEditSchema.extend(CompatEditScene), UndoSchema.extend(CompatEditScene),
   z.object({ name: z.literal('recipe.preview'), ...RecipeShape, ...Scene }).strict(),
   z.strictObject({ name: z.literal('arrangement.edit'), ...Scene, shotId: z.uuid(), expectedRevision: TimeMsSchema, edit: IntentEditSchema }),
   z.strictObject({ name: z.literal('arrangement.plan'), ...Scene, ...IntentBindingShape }),
@@ -154,7 +155,7 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.object({ name: z.literal('script.plan'), ...ScriptCommandShape, ...Scene }).strict(),
   z.object({ name: z.literal('script.apply'), ...ScriptCommandShape, planToken: z.uuid().optional(), allowPartialConfirm: z.boolean().optional(), ...Scene }).strict(),
   z.object({ name: z.literal('batch'), ...Scene, expectedRevision: TimeMsSchema.optional(), operations: z.array(BatchEditSchema).min(1).max(32) }).strict(),
-  z.object({ name: z.literal('sequence'), ...Scene, operations: z.array(z.union([EditSchema, UndoSchema])).min(1).max(32) }).strict(),
+  z.object({ name: z.literal('sequence'), ...CompatEditScene, operations: z.array(z.union([EditSchema, UndoSchema])).min(1).max(32) }).strict(),
 ]);
 export const DesktopAutomationSocketCommandSchema = z.discriminatedUnion('name', [
   ...DesktopAutomationCommandSchema.options,
@@ -175,6 +176,18 @@ export const DesktopAutomationStatusSchema = z.object({
   cliFile: z.string(),
 }).strict().nullable();
 
+/** A point-in-time, object-independent view from the session's editor. */
+export const DesktopAutomationAvailabilityContextSchema = z.strictObject({
+  hasProject: z.boolean(),
+  dirty: z.boolean(),
+  paused: z.boolean(),
+  busy: z.boolean(),
+  navigationBlocked: z.boolean(),
+  lifecycleAvailable: z.boolean(),
+  visualAvailable: z.boolean(),
+});
+export type DesktopAutomationAvailabilityContext = z.infer<typeof DesktopAutomationAvailabilityContextSchema>;
+
 export const DesktopAutomationRendererRequestSchema = z.object({
   requestId: z.uuid(),
   sessionId: z.uuid(),
@@ -187,7 +200,9 @@ export const DesktopAutomationResultSchema = z.discriminatedUnion('ok', [
   z.object({ ok: z.literal(true), data: z.record(z.string(), z.unknown()) }).strict(),
   z.object({ ok: z.literal(false), code: z.enum([
     'INVALID_REQUEST', 'UNAUTHORIZED', 'UNAVAILABLE', 'TIMEOUT', 'NO_PROJECT', 'STALE_SESSION', 'NOT_FOUND', 'REVISION_CONFLICT', 'PAUSED', 'UNSAVED_CHANGES', 'COMMAND_FAILED',
-  ]), message: z.string() }).strict(),
+  ]), message: z.string(), partial: z.strictObject({
+    kind: z.literal('project.create'), created: z.literal(true), opened: z.boolean(), createdRoot: z.string().min(1).max(32_767),
+  }).optional() }).strict(),
 ]);
 
 export const DesktopAutomationRendererResponseSchema = z.object({

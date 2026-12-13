@@ -43,6 +43,16 @@ export async function executeDesktopProjectLifecycle(
     }
   };
   let createdRoot: string | undefined;
+  const failAfterCreate = (code: 'UNAVAILABLE' | 'COMMAND_FAILED', message: string): DesktopAutomationResult => {
+    if (createdRoot === undefined) return fail(code, message);
+    const opened = editorProjectStore.getSnapshot()?.projectRoot === createdRoot;
+    return {
+      ok: false, code,
+      message: opened ? `Project created and now open at ${createdRoot}. ${message}`
+        : `Project created at ${createdRoot} but not opened. ${message}`,
+      partial: { kind: 'project.create', created: true, opened, createdRoot },
+    };
+  };
   const finish = actions.begin?.();
   try {
     if (command.name === 'project.create') {
@@ -53,16 +63,15 @@ export async function executeDesktopProjectLifecycle(
     }
     const done = command.name === 'project.close' ? await actions.close(onDirty, check)
       : await actions.open(createdRoot ?? (command.name === 'project.open' ? command.projectRoot : ''), onDirty, check);
-    if (!done) return fail('UNAVAILABLE', createdRoot
-      ? `Project created at ${createdRoot} but not opened. Read the current session before opening it.`
-      : 'The editor declined the project change. Read the current session before retrying.');
+    if (!done) return failAfterCreate('UNAVAILABLE',
+      'The editor declined the project change. Read the current session before retrying.');
     const next = editorProjectStore.getSnapshot();
     return { ok: true, data: { changed: instanceId !== editorProjectStore.getProjectInstanceId(),
       ...(createdRoot ? { createdRoot } : {}), project: next ? { id: next.project.id, root: next.projectRoot,
         instanceId: editorProjectStore.getProjectInstanceId(), revision: next.revision, dirty: next.dirty } : null } };
   } catch (error) {
-    return fail('COMMAND_FAILED', (createdRoot ? `Project created at ${createdRoot}. ` : '') +
-      (error instanceof Error ? error.message : 'Project operation failed. Read the current editor state.'));
+    return failAfterCreate('COMMAND_FAILED',
+      error instanceof Error ? error.message : 'Project operation failed. Read the current editor state.');
   } finally {
     finish?.();
   }
