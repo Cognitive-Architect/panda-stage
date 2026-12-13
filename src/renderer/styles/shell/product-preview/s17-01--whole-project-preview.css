@@ -91,3 +91,101 @@
     min-width: 0;
   }
 }
+
+.product-preview-frame {
+  width: 100%;
+  height: 100%;
+  box-shadow: none;
+}
+
+.product-preview-header-actions,
+.product-preview-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--ui-space-2);
+}
+
+.product-preview-header-actions button,
+.product-preview-controls button,
+.product-preview-controls select {
+  height: var(--ui-touch-regular);
+  min-width: var(--ui-touch-regular);
+  padding-inline: var(--ui-space-2);
+  display: inline-grid;
+  place-items: center;
+}
+
+.product-preview-controls button[aria-pressed='true'] {
+  color: var(--ui-color-text-primary);
+  background: var(--ui-color-selected-surface);
+}
+
+.product-preview-player,
+.product-preview-stage-scroll {
+  min-height: 0;
+  min-width: 0;
+  flex: 1;
+}
+
+.product-preview-stage-scroll {
+  display: grid;
+  width: 100%;
+  container-type: size;
+  place-items: center;
+  overflow: hidden;
+}
+
+.product-preview-stage-scroll[data-actual-size='true'] {
+  overflow: auto;
+  place-items: start;
+}
+
+.product-preview-transport {
+  width: 100%;
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+
+.product-preview-seek {
+  grid-row: 1;
+  grid-column: 1 / -1;
+  min-width: 0;
+}
+
+.product-preview-segments {
+  display: flex;
+  gap: 2px;
+}
+
+.product-preview-segments button {
+  flex: 1 1 0;
+  min-width: 2px;
+  min-height: 12px;
+  padding: 0;
+  border-radius: var(--ui-radius-small);
+}
+
+.product-preview-segments button[aria-current='true'] {
+  background: var(--ui-color-selected-surface);
+}
+
+.product-preview-timecode input {
+  width: 9ch;
+  font: inherit;
+}
+
+.product-preview-volume {
+  width: 58px;
+}
+
+.product-preview-overlay:fullscreen {
+  padding: 0;
+}
+
+.product-preview-overlay[data-controls-hidden='true'] :is(.product-preview-close, .product-preview-transport-meta, .product-preview-transport) {
+  opacity: 0;
+}
+
+@media (max-width: 680px) {
+  .product-preview-header-actions { justify-content: center; }
+}

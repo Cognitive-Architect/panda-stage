@@ -5,6 +5,7 @@ import {
   link,
   lstat,
   mkdir,
+  mkdtemp,
   readdir,
   realpath,
   rename,
@@ -19,6 +20,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import {
   EXPORT_PREPARATION_WINDOWS_FORMAL_OUTPUT_MAX_PATH_CHARACTERS,
+  type ExportOutputTargetIdentity,
 } from '../../shared/export-preparation-types';
 import { formatFrameFileName } from '../../shared/export-types';
 
@@ -46,6 +48,14 @@ export interface FormalOutputPathSuggestion {
 
 export const CLEANUP_MAX_RETRIES = 3 as const;
 export const CLEANUP_RETRY_DELAY_MS = 75 as const;
+
+/** The prior output is still available, but its original path could not be restored. */
+export class ExportReplacementRecoveryError extends AggregateError {
+  constructor(readonly recoveryPath: string, error: unknown, restoreError: unknown) {
+    super([error, restoreError], '输出位置已变化，旧文件已保留，未覆盖新出现的目标。', { cause: restoreError });
+    this.name = 'ExportReplacementRecoveryError';
+  }
+}
 
 export class FormalOutputPathTooLongError extends Error {
   readonly code = 'FORMAL_OUTPUT_PATH_TOO_LONG';
@@ -77,6 +87,16 @@ export function isWithinWindowsFormalExportPathLimit(
   );
 }
 
+export function isWithinWindowsFormalSequencePathLimit(
+  outputPath: string, spriteSheet: boolean, filePrefix = 'frame',
+): boolean {
+  const target = path.win32.resolve(outputPath);
+  const staging = path.win32.join(path.win32.dirname(target), spriteSheet ? '.panda-atlas-000000' : '.panda-png-000000');
+  const artifact = spriteSheet ? 'sprite-sheet-1999999.json' : `${filePrefix}_1999999.png`;
+  return [target, staging].every(directory =>
+    path.win32.join(directory, artifact).length <= EXPORT_PREPARATION_WINDOWS_FORMAL_OUTPUT_MAX_PATH_CHARACTERS);
+}
+
 export interface FrameFileSystem {
   createJobDirectory(jobId: string): Promise<string>;
   writeFrame(
@@ -93,7 +113,8 @@ export interface FrameFileSystem {
   cleanupJobDirectory(jobDirectory: string): Promise<void>;
   assertReadableProjectDirectory(projectDirectory: string): Promise<string>;
   prepareFinalOutput(outputPath: string, overwrite: boolean): Promise<string>;
-  prepareFormalOutput(outputPath: string): Promise<string>;
+  prepareFormalOutput(outputPath: string, allowExisting?: boolean): Promise<string>;
+  commitFormalOutputReplacement?(stagingPath: string, outputPath: string, expected: ExportOutputTargetIdentity): Promise<string | undefined>;
   createFinalOutputStagingPath(jobId: string, outputPath: string): string;
   commitFinalOutput(
     stagingPath: string,
@@ -274,8 +295,8 @@ export class FileSystemService implements FrameFileSystem {
     }
   }
 
-  async prepareFormalOutput(outputPath: string): Promise<string> {
-    const resolvedOutputPath = await this.prepareFinalOutput(outputPath, false);
+  async prepareFormalOutput(outputPath: string, allowExisting = false): Promise<string> {
+    const resolvedOutputPath = await this.prepareFinalOutput(outputPath, allowExisting);
     await this.assertFormalOutputLocation(resolvedOutputPath);
     return resolvedOutputPath;
   }
@@ -403,6 +424,57 @@ export class FileSystemService implements FrameFileSystem {
     }
   }
 
+  /**
+   * Preserve the prior file in a private sibling until exclusive publication.
+   * A racing arrival is never overwritten; blocked restoration leaves a recovery path.
+   */
+  async commitFormalOutputReplacement(stagingPath: string, outputPath: string,
+    expected: ExportOutputTargetIdentity): Promise<string | undefined> {
+    const target = path.resolve(outputPath);
+    if (target !== expected.canonicalPath || path.dirname(path.resolve(stagingPath)) !== path.dirname(target)) {
+      throw new Error('OUTPUT_TARGET_CHANGED');
+    }
+    await this.assertFormalOutputLocation(target);
+    const recoveryDir = await mkdtemp(path.join(path.dirname(target), '.panda-old-'));
+    const backup = path.join(recoveryDir, path.basename(target));
+    if (process.platform === 'win32' && backup.length > EXPORT_PREPARATION_WINDOWS_FORMAL_OUTPUT_MAX_PATH_CHARACTERS) {
+      await rm(recoveryDir, { recursive: true, force: true });
+      throw new FormalOutputPathTooLongError();
+    }
+    let moved = false;
+    const matches = (details: Awaited<ReturnType<typeof readReplacementIdentity>>, checkChangeTime: boolean) =>
+      details.isFile() && details.dev.toString(16) === expected.volumeId && details.ino.toString(16) === expected.fileId &&
+      details.size.toString() === expected.sizeBytes && details.mtimeNs.toString() === expected.modifiedTimeNs &&
+      (!checkChangeTime || details.ctimeNs.toString() === expected.changedTimeNs);
+    try {
+      if (!matches(await readReplacementIdentity(target), true)) throw new Error('OUTPUT_TARGET_CHANGED');
+      await rename(target, backup);
+      moved = true;
+      // Moving may itself change ctime; still verify inode, size and last write.
+      if (!matches(await readReplacementIdentity(backup), false)) throw new Error('OUTPUT_TARGET_CHANGED');
+      await link(stagingPath, target);
+    } catch (error) {
+      if (moved) {
+        try { await link(backup, target); }
+        catch (restoreError) {
+          if ((await lstat(backup).catch(() => null))?.isFile()) {
+            throw new ExportReplacementRecoveryError(backup, error, restoreError);
+          }
+          throw new AggregateError([error, restoreError], '输出位置已变化，无法确认旧文件是否仍可恢复。', { cause: restoreError });
+        }
+      }
+      await rm(recoveryDir, { recursive: true, force: true }).catch(() => {});
+      throw error;
+    }
+    try {
+      await this.cleanupFinalOutputStaging(stagingPath);
+      await rm(recoveryDir, { recursive: true, force: true });
+    } catch {
+      return `新作品已交付；旧文件或暂存项仍可在以下位置核对：${recoveryDir}、${stagingPath}`;
+    }
+    return undefined;
+  }
+
   async cleanupFinalOutputStaging(stagingPath: string): Promise<void> {
     const resolvedStagingPath = path.resolve(stagingPath);
     let lastError: unknown = null;
@@ -494,3 +566,5 @@ async function pathExists(targetPath: string): Promise<boolean> {
     throw error;
   }
 }
+
+function readReplacementIdentity(target: string) { return lstat(target, { bigint: true }); }

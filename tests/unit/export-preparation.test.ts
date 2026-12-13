@@ -28,6 +28,7 @@ import {
 } from '../../src/domain';
 import {
   ExportPreparationService,
+  readFrozenMediaBytes,
   MainProjectAssetReader,
   type ExportPreparationMediaReader,
   type TrackedProjectSnapshot,
@@ -322,6 +323,46 @@ afterEach(async () => {
   );
 });
 
+it('prepares more than 512 workbench sources without materializing all audio at acquisition', async () => {
+  const media = new Map<string, Uint8Array>();
+  const base = projectWithMedia(media);
+  const audioAssets = Array.from({ length: 513 }, (_, index) => {
+    const id = randomUUID();
+    const bytes = Buffer.from(`frozen audio fixture ${index}`);
+    media.set(id, bytes);
+    return { id, kind: 'audio' as const, name: `SFX ${index}`, relativePath: `assets/sfx-${index}.wav`,
+      mimeType: 'audio/wav', durationMs: 1000, sha256: hash(bytes) };
+  });
+  const shot = base.shots[0]!;
+  const project = ProjectSchema.parse({ ...base, assets: [...base.assets, ...audioAssets],
+    shots: [{ ...shot, audioClips: audioAssets.map(({ id }) => ({
+      id: randomUUID(), assetId: id, role: 'sfx', name: 'SFX', startMs: 0, endMs: 30, offsetMs: 0, volume: 1,
+    })) }],
+  });
+  const fixture = await harness({ project, media });
+  try {
+    const selected = await selectOutput(fixture);
+    const prepared = await fixture.service.prepare({ ...requestFor(fixture, selected.selectionId),
+      scope: { kind: 'range', startMs: 0, endMs: 40 },
+      output: { width: 320, height: 240, fps: 24, fit: 'fit', quality: 'standard', audio: true, transparent: false },
+    });
+    if (prepared.status !== 'PREPARATION_READY') throw new Error(JSON.stringify(prepared));
+    expect(prepared.candidate.mediaManifest.filter(entry => entry.kind === 'audio')).toHaveLength(513);
+    const storeReads = vi.spyOn(fixture.fileStore, 'readAsset');
+    const input = await fixture.service.acquireCandidateForExport(prepared.candidate.snapshotId);
+    const sounds = input.media.filter(entry => entry.kind === 'audio');
+    expect(sounds).toHaveLength(513);
+    expect(sounds.every(sound => sound.bytes === undefined && sound.readBytes)).toBe(true);
+    const atStart = storeReads.mock.calls.length;
+    expect(atStart).toBe(input.media.filter(entry => entry.kind === 'image').length);
+    const first = sounds.find(sound => sound.assetId === audioAssets[0]!.id)!;
+    media.set(first.assetId, Buffer.from('edited after freeze'));
+    expect(Buffer.from(await first.readBytes!()).toString()).toBe('frozen audio fixture 0');
+    expect(storeReads).toHaveBeenCalledTimes(atStart + 1);
+    fixture.service.releaseCandidateExport(prepared.candidate.snapshotId);
+  } finally { await fixture.service.dispose(); }
+}, 15_000);
+
 it('F08: prepares and draws the selected character’s dialogue mouth at 100ms', async () => {
   const media = new Map<string, Uint8Array>();
   const base = projectWithMedia(media);
@@ -534,7 +575,7 @@ describe('DL-01 export preparation domain rules', () => {
       kind: 'image',
       mimeType: 'image/svg+xml',
     });
-    expect([...acquiredFrame!.bytes]).toEqual([...media.get(frameAsset.id)!]);
+    expect([...await readFrozenMediaBytes(acquiredFrame!)]).toEqual([...media.get(frameAsset.id)!]);
     fixture.service.releaseCandidateExport(prepared.candidate.snapshotId);
   });
 
@@ -1749,7 +1790,7 @@ describe('ExportPreparationService', () => {
     expect(acquired.media).toHaveLength(candidate.mediaManifest.length);
     expect(
       Buffer.from(
-        acquired.media.find((entry) => entry.assetId === manifest.assetId)!.bytes,
+        await readFrozenMediaBytes(acquired.media.find((entry) => entry.assetId === manifest.assetId)!),
       ).equals(fixture.media.get(manifest.assetId)!),
     ).toBe(true);
     fixture.service.releaseCandidateExport(candidate.snapshotId);
@@ -2047,7 +2088,7 @@ describe('ExportPreparationService', () => {
 
     expect(fixture.fileStore.getOwnedPath(prepared.candidate.snapshotId)).not.toBeNull();
     expect(
-      input.media.every((item) => item.bytes.byteLength > 0),
+      (await Promise.all(input.media.map(readFrozenMediaBytes))).every(bytes => bytes.byteLength > 0),
     ).toBe(true);
     await expect(
       fixture.service.assertOutputTargetUnchanged(prepared.candidate.snapshotId),

@@ -121,10 +121,11 @@ export interface PandaStageBridge {
   readonly export: {
     startFormal(snapshotId: string, reuseSnapshot?: boolean): Promise<ContractResponse<typeof exportInvoke.startFormal>>;
     cancel(jobId: string): Promise<ContractResponse<typeof exportInvoke.cancelJob>>;
-    revealOutput(jobId: string): Promise<ContractResponse<typeof exportInvoke.revealOutput>>;
+    revealOutput(jobId: string, openFile?: true, openRecovery?: true): Promise<ContractResponse<typeof exportInvoke.revealOutput>>;
     onUpdate(callback: (update: ExportJobUpdate) => void): Unsubscribe;
   };
   readonly exportPreparation: {
+    probe: ContractInvoke<typeof exportPreparationInvoke.probe>;
     selectOutput: ContractInvoke<typeof exportPreparationInvoke.selectOutput>;
     /**
      * The response schema keeps `candidate.project` opaque; the adapter below

@@ -99,18 +99,20 @@ describe('Speaker Focus Preview integration contract', () => {
     const elements = descendants(ast, ts.isJsxElement);
     const frame = elements.find((node) => jsxStringAttribute(node, 'className') === 'product-preview-frame');
     expect(frame).toBeDefined();
-    const close = frame!.children.find((child): child is ts.JsxElement =>
-      ts.isJsxElement(child) && jsxStringAttribute(child, 'data-testid') === 'product-preview-close',
+    const close = descendants(frame!, ts.isJsxElement).find((child) =>
+      jsxStringAttribute(child, 'data-testid') === 'product-preview-close',
     );
     const player = descendants(frame!, ts.isJsxElement).find((node) =>
       jsxStringAttribute(node, 'className') === 'product-preview-player',
     );
     expect(close).toBeDefined();
+    expect(close!.parent.getText()).toMatch(/^!embedded &&/u);
     expect(player).toBeDefined();
-    const meta = player!.children.find((child): child is ts.JsxElement =>
-      ts.isJsxElement(child) && jsxStringAttribute(child, 'className') === 'product-preview-transport-meta',
+    const meta = descendants(player!, ts.isJsxElement).find((child) =>
+      jsxStringAttribute(child, 'className') === 'product-preview-transport-meta',
     );
     expect(meta).toBeDefined();
+    expect(meta!.parent.getText()).toMatch(/^!embedded &&/u);
     expect(meta!.getText()).toContain('product-preview-speaker-focus');
     expect(meta!.getText()).toContain('product-preview-range-control');
     expect(previewLayout).toMatch(/\.product-preview-transport-meta\s*\{[^}]*display:\s*grid;[^}]*grid-template-columns:\s*minmax\(0, 1fr\) auto;[^}]*box-sizing:\s*border-box;[^}]*padding-inline-end:\s*calc\(var\(--ui-touch-icon\) \+ var\(--ui-space-3\)\);/u);

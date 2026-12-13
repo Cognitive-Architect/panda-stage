@@ -50,6 +50,7 @@ export interface ExportTaskState {
   totalFrames: number;
   message?: string;
   issues: ExportTaskIssueView[];
+  recoveryPath?: string;
 }
 
 interface ExportTaskSurfaceProps {
@@ -60,7 +61,7 @@ interface ExportTaskSurfaceProps {
   onRetrySameSnapshot(): void;
   onRetryCurrentContent(): void;
   onStartNewExport(): void;
-  onRevealOutput(): void;
+  onRevealOutput(openFile?: true, openRecovery?: true): void;
 }
 
 const STATUS_COPY: Record<ExportTaskStatus, string> = {
@@ -275,6 +276,20 @@ export function ExportTaskSurface({
           <p className="export-task-message">{task.message}</p>
         ) : null}
 
+        {isFailed && task.recoveryPath ? (
+          <div className="export-task-message">
+            <label className="export-task-recovery-label">
+              旧文件恢复路径
+              <input className="export-task-recovery-path" readOnly value={task.recoveryPath}
+                onFocus={event => event.currentTarget.select()} />
+            </label>
+            <Button onClick={() => onRevealOutput(undefined, true)} variant="secondary">
+              <FolderOpen aria-hidden="true" size={16} />
+              打开恢复目录
+            </Button>
+          </div>
+        ) : null}
+
         {finalOutput ? <div className="export-task-message" data-testid="export-sequence-output" title={finalOutput}>
           <div>{task.incomplete ? '未完成 · 保留 ' : ''}{task.completedFrames.toLocaleString()} / {task.totalFrames.toLocaleString()} 帧</div>
           <div className="export-task-file-name">{finalOutput}</div>
@@ -301,12 +316,13 @@ export function ExportTaskSurface({
               <>
                 <Button
                   className="export-task-primary"
-                  onClick={onRevealOutput}
+                  onClick={() => onRevealOutput()}
                   variant="primary"
                 >
                   <FolderOpen aria-hidden="true" size={16} />
                   {png ? '打开输出目录' : '\u5728\u6587\u4ef6\u5939\u4e2d\u663e\u793a'}
                 </Button>
+                {!png && <Button onClick={() => onRevealOutput(true)} variant="secondary">打开成片</Button>}
                 <Button onClick={onStartNewExport} variant="secondary">
                   {'\u518d\u6b21\u5bfc\u51fa'}
                 </Button>
@@ -314,7 +330,7 @@ export function ExportTaskSurface({
             ) : null}
             {isFailed || isCancelled ? (
               <>
-                {finalOutput ? <Button onClick={onRevealOutput} variant="secondary">打开未完成目录</Button> : null}
+                {finalOutput ? <Button onClick={() => onRevealOutput()} variant="secondary">打开未完成目录</Button> : null}
                 {task.snapshotId && task.snapshotRetryAvailable ? (
                   <Button onClick={onRetrySameSnapshot} variant="primary">
                     <RefreshCw aria-hidden="true" size={16} />

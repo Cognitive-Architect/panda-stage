@@ -8,7 +8,7 @@ import {
   unlink,
 } from 'node:fs/promises';
 import path from 'node:path';
-import { freezeVideoOutputProfile, type ExportVideoFormat } from '../../shared/export-output-profile';
+import { configureFormalOutput, freezeVideoOutputProfile, type ExportVideoFormat } from '../../shared/export-output-profile';
 import {
   ProjectSchema,
   type Asset,
@@ -21,6 +21,7 @@ import {
 } from '../../domain/export-preparation';
 import {
   EXPORT_PREPARATION_MAX_ASSETS,
+  EXPORT_WORKBENCH_RESOURCE_BOUNDS,
   EXPORT_PREPARATION_RENDER_SETTINGS,
   EXPORT_PREPARATION_SUPPORT_PROFILE,
   EXPORT_PREPARATION_WINDOWS_FORMAL_OUTPUT_MAX_PATH_CHARACTERS,
@@ -36,7 +37,7 @@ import {
   type ExportPreparationSelectOutputResponse,
   type PngSequenceOptions,
 } from '../../shared/export-preparation-types';
-import { planPngSequenceFrames } from '../../shared/export-types';
+import { formalFrameCount, planPngSequenceFrames, resolveExportScope } from '../../shared/export-types';
 import {
   AssetCanvasImageService,
 } from './AssetCanvasImageService';
@@ -46,6 +47,7 @@ import {
 import {
   FormalOutputPathTooLongError,
   isWithinWindowsFormalExportPathLimit,
+  isWithinWindowsFormalSequencePathLimit,
 } from './FileSystemService';
 import {
   ExportPreparationFileStore,
@@ -74,6 +76,8 @@ export interface ExportPreparationServiceOptions {
   getCurrentProjectSnapshot: (
     projectRoot: string,
   ) => TrackedProjectSnapshot | null;
+  validateVideoOutput?: (format: import('../../shared/export-output-profile').ExportVideoFormat,
+    output: import('../../shared/export-output-profile').ExportOutputConfiguration) => Promise<void>;
   assertFormalOutputLocation?: (outputPath: string) => Promise<void>;
   fileStore?: ExportPreparationFileStore;
   mediaReader?: ExportPreparationMediaReader;
@@ -103,6 +107,7 @@ interface ActivePreparation {
 
 interface StoredCandidate {
   candidate: ExportPreparationCandidate;
+  invalid?: boolean;
   retryExpiresAt: number;
   expiryTimer?: ReturnType<typeof setTimeout>;
 }
@@ -121,25 +126,20 @@ const MAX_RETAINED_EXPORT_CANDIDATES = 2;
 const MAX_CANDIDATE_CLEANUP_ATTEMPTS = 4;
 const CANDIDATE_CLEANUP_RETRY_DELAYS_MS = [250, 1_000, 4_000] as const;
 
+type FrozenMediaContent =
+  | { bytes: Uint8Array<ArrayBuffer>; readBytes?: never }
+  | { bytes?: never; readBytes(): Promise<Uint8Array<ArrayBuffer>> };
+
 export type FrozenExportMedia =
-  | {
-      assetId: string;
-      kind: 'image';
-      mimeType: 'image/png' | 'image/jpeg' | 'image/svg+xml';
-      bytes: Uint8Array<ArrayBuffer>;
-    }
-  | {
-      assetId: string;
-      kind: 'audio';
-      mimeType: 'audio/mpeg' | 'audio/wav';
-      bytes: Uint8Array<ArrayBuffer>;
-    }
-  | {
-      assetId: string;
-      kind: 'video';
-      mimeType: 'video/mp4' | 'video/quicktime' | 'video/webm';
-      bytes: Uint8Array<ArrayBuffer>;
-    };
+  | { assetId: string; kind: 'image'; mimeType: 'image/png' | 'image/jpeg' | 'image/svg+xml'; bytes: Uint8Array<ArrayBuffer> }
+  | ({ assetId: string; kind: 'audio'; mimeType: 'audio/mpeg' | 'audio/wav' } & FrozenMediaContent)
+  | ({ assetId: string; kind: 'video'; mimeType: 'video/mp4' | 'video/quicktime' | 'video/webm' } & FrozenMediaContent);
+
+export async function readFrozenMediaBytes(media: { bytes?: Uint8Array; readBytes?(): Promise<Uint8Array> }): Promise<Uint8Array> {
+  const bytes = media.bytes ?? await media.readBytes?.();
+  if (!bytes) throw new Error('FROZEN_MEDIA_UNAVAILABLE');
+  return bytes;
+}
 
 export interface FrozenExportInput {
   candidate: ExportPreparationCandidate;
@@ -239,6 +239,7 @@ export class ExportPreparationService {
   async selectOutput(
     request: ExportPreparationSelectOutputRequest,
     selectedPath: string | null,
+    confirmReplace?: (canonicalPath: string) => Promise<boolean>,
   ): Promise<ExportPreparationSelectOutputResponse> {
     await this.pruneExpiredCandidates();
     if (this.activeExportSnapshots.size > 0) {
@@ -280,7 +281,7 @@ export class ExportPreparationService {
     if (
       process.platform === 'win32' &&
       (request.pngSequence
-        ? path.join(selectedPath, 'frame_1999999.png').length > EXPORT_PREPARATION_WINDOWS_FORMAL_OUTPUT_MAX_PATH_CHARACTERS
+        ? !isWithinWindowsFormalSequencePathLimit(selectedPath, Boolean(request.pngSequence.spriteSheet), request.pngSequence.filePrefix)
         : !isWithinWindowsFormalExportPathLimit(selectedPath))
     ) {
       return {
@@ -295,7 +296,7 @@ export class ExportPreparationService {
         return { status: 'blocked', issue: this.outputChangedIssue() };
       }
       const target = await captureTargetIdentity(selectedPath, Boolean(request.pngSequence));
-      if (target.identity !== null) {
+      if (target.identity !== null && (request.pngSequence || !confirmReplace)) {
         return { status: 'blocked', issue: this.outputExistsIssue() };
       }
       try {
@@ -325,6 +326,21 @@ export class ExportPreparationService {
         pngSequence: request.pngSequence,
         videoFormat,
       };
+      if (target.identity) {
+        if (await outputConflictsWithProject(selection, current.project)) {
+          return { status: 'blocked', issue: this.outputChangedIssue() };
+        }
+        if (!await confirmReplace!(target.canonicalPath)) return { status: 'cancelled' };
+        const afterConfirmation = this.currentProject(request.projectRoot);
+        if (afterConfirmation?.openInstanceId !== request.openInstanceId || afterConfirmation?.project.id !== request.projectId ||
+            this.activePreparation || this.activeExportSnapshots.size > 0) {
+          return { status: 'blocked', issue: this.sessionChangedIssue() };
+        }
+        if (!sameTarget(selection, await captureTargetIdentity(target.canonicalPath))) {
+          return { status: 'blocked', issue: this.outputChangedIssue() };
+        }
+        selection.overwriteApproved = true;
+      }
       if (request.snapshotId) {
         const stored = this.candidates.get(request.snapshotId);
         if (!stored) {
@@ -362,7 +378,7 @@ export class ExportPreparationService {
             selectionId,
             targetPath: selection.targetPath,
             fileName,
-            overwriteApproved: false,
+            overwriteApproved: selection.overwriteApproved,
             targetIdentity: target.identity,
           },
         }) as ExportPreparationCandidate;
@@ -375,7 +391,7 @@ export class ExportPreparationService {
         status: 'selected',
         selectionId,
         fileName,
-        overwriteApproved: false,
+        overwriteApproved: selection.overwriteApproved,
       };
     } catch (error) {
       return {
@@ -559,16 +575,37 @@ export class ExportPreparationService {
     let snapshotDirectoryCreated = false;
 
     try {
-      const sequence = selection.pngSequence ? planPngSequenceFrames(project, selection.pngSequence) : undefined;
-      const visualProject = sequence ? { ...project, shots: [sequence.shot] } : project;
-      const outputProject = sequence ? { ...project, shots: [sequence.outputShot] } : project;
-      const imagesOnly = Boolean(selection.pngSequence) || selection.videoFormat === 'gif';
+      const scope = request.scope && resolveExportScope(project, request.scope);
+      const renderSettings = request.output
+        ? configureFormalOutput(request.output, selection.pngSequence ? 'images' : selection.videoFormat ?? 'mp4', request.gifLoop)
+        : selection.pngSequence ? EXPORT_PREPARATION_RENDER_SETTINGS
+          : freezeVideoOutputProfile(selection.videoFormat ?? 'mp4', request.videoOutput, request.gifLoop ?? project.exportPreferences?.gifLoop);
+      if (scope) formalFrameCount(scope.durationMs, renderSettings.fps);
+      if (request.output && !selection.pngSequence) {
+        await this.options.validateVideoOutput?.(selection.videoFormat ?? 'mp4', request.output);
+        this.throwIfCancelled(active);
+      }
+      const sequence = selection.pngSequence ? planPngSequenceFrames(project, selection.pngSequence, request.scope, renderSettings.fps) : undefined;
+      const selectedShots = scope?.shots ?? sequence?.shots ?? project.shots;
+      const imagesOnly = Boolean(selection.pngSequence) || selection.videoFormat === 'gif' || request.output?.audio === false;
+      let shotStart = 0;
+      const visibleAudioShots = new Set(selectedShots.map(shot => shot.id));
+      const shots = project.shots.flatMap(shot => {
+        const prefix = shotStart;
+        shotStart += shot.durationMs;
+        if (!visibleAudioShots.has(shot.id)) return [];
+        if (imagesOnly || !scope) return [shot];
+        return [{ ...shot, audioClips: shot.audioClips.filter(clip =>
+          prefix + clip.endMs > scope.startMs && prefix + clip.startMs < scope.endMs) }];
+      });
+      const visualProject = { ...project, shots };
+      const outputProject = sequence?.selectedLayer ? { ...project, shots: [sequence.outputShot] } : visualProject;
       const issues = evaluateExportPreparationSupport(outputProject, request.cameraMode,
-        imagesOnly ? { imagesOnly: true } : undefined);
+        { imagesOnly, workbench: request.output !== undefined });
       const media = collectExportPreparationMedia(visualProject, sequence?.selectedLayer?.id)
         .filter(({ asset }) => !imagesOnly || asset.kind === 'image' || asset.kind === 'video');
       const mediaSizes = new Map<string, number>();
-      const budgetEntries: Array<{ byteLength: number; location: string }> = [];
+      const budgetEntries: Array<{ byteLength: number; location: string; kind: Asset['kind'] }> = [];
 
       const targetAtStart = await captureTargetIdentity(selection.targetPath, Boolean(selection.pngSequence));
       if (!sameTarget(selection, targetAtStart)) {
@@ -580,18 +617,20 @@ export class ExportPreparationService {
           code: 'OUTPUT_TARGET_CHANGED',
           location: '输出位置',
           problem: '输出位置指向工程文件或工程素材。',
-          nextStep: '选择工程目录之外的 .mp4 输出位置。',
+          nextStep: '选择工程目录之外的输出位置。',
         });
         return this.block(request.attemptId, issues, 'output target aliases a project file');
       }
 
-      if (media.length > EXPORT_PREPARATION_MAX_ASSETS) {
+      const workbench = request.output !== undefined;
+      const maxEntries = workbench ? EXPORT_WORKBENCH_RESOURCE_BOUNDS.maximumFrozenEntries : EXPORT_PREPARATION_MAX_ASSETS;
+      if (media.length > maxEntries) {
         issues.push({
           code: 'PREPARATION_BUDGET_EXCEEDED',
           location: '工程素材',
           problem:
             '本次准备需要检查的素材数量超过 ' +
-            EXPORT_PREPARATION_MAX_ASSETS +
+            maxEntries +
             ' 项上限。',
           nextStep: '减少本次实际使用的素材数量后重新检查。',
         });
@@ -611,7 +650,7 @@ export class ExportPreparationService {
           );
           mediaSizes.set(entry.asset.id, byteLength);
           budgetEntries.push({
-            byteLength,
+            byteLength, kind: entry.asset.kind,
             location: entry.usages[0] ?? '工程素材',
           });
         } catch (error) {
@@ -630,8 +669,24 @@ export class ExportPreparationService {
           );
         }
       }
-      const budget = evaluateExportPreparationBudget(budgetEntries);
+      const budget = evaluateExportPreparationBudget(
+        workbench ? budgetEntries.filter(entry => entry.kind === 'image') : budgetEntries,
+        maxEntries,
+      );
       issues.push(...budget.issues);
+      if (workbench) {
+        const { maximumStagedAudioVideoAssetBytes, maximumFrozenDiskBytes } = EXPORT_WORKBENCH_RESOURCE_BOUNDS;
+        for (const entry of budgetEntries) {
+          if (entry.kind !== 'image' && entry.byteLength > maximumStagedAudioVideoAssetBytes) {
+            issues.push({ code: 'PREPARATION_BUDGET_EXCEEDED', location: entry.location,
+              problem: '单个音视频超过逐项解码缓存上限（128 MiB）。', nextStep: '分段处理此素材或缩小输出范围。' });
+          }
+        }
+        if (budgetEntries.reduce((total, entry) => total + entry.byteLength, 0) > maximumFrozenDiskBytes) {
+          issues.push({ code: 'PREPARATION_BUDGET_EXCEEDED', location: '冻结目录',
+            problem: '本任务冻结文件超过暂存盘预算（2 GiB）。', nextStep: '缩小导出范围，分段输出。' });
+        }
+      }
 
       const overBudget = issues.some(
         (item) => item.code === 'PREPARATION_BUDGET_EXCEEDED',
@@ -772,8 +827,8 @@ export class ExportPreparationService {
         ...(selection.pngSequence ? { pngSequence: selection.pngSequence } : {}),
         capturedAt: this.now().toISOString(),
         project,
-        renderSettings: selection.pngSequence ? EXPORT_PREPARATION_RENDER_SETTINGS
-          : freezeVideoOutputProfile(selection.videoFormat ?? 'mp4', request.videoOutput, project.exportPreferences?.gifLoop),
+        ...(request.scope ? { scope: request.scope } : {}),
+        renderSettings,
         cameraMode: request.cameraMode,
         ...(request.dialogueSilence ? { dialogueSilence: request.dialogueSilence } : {}),
         supportProfileVersion: EXPORT_PREPARATION_SUPPORT_PROFILE.version,
@@ -890,53 +945,29 @@ export class ExportPreparationService {
       }
       const media: FrozenExportMedia[] = [];
       for (const entry of candidate.mediaManifest) {
-        let bytes: Uint8Array<ArrayBuffer> | undefined;
-        try {
-          bytes = await this.fileStore.readAsset?.(
-            snapshotId,
-            entry.contentHandleId,
-            entry.mimeType,
-          );
-        } catch {
-          throw new Error('FROZEN_MEDIA_UNAVAILABLE');
-        }
-        if (!bytes) throw new Error('FROZEN_MEDIA_UNAVAILABLE');
-        const digest = createHash('sha256').update(bytes).digest('hex');
-        const allowedMimeTypes: readonly string[] =
-          entry.kind === 'image'
-            ? ['image/png', 'image/jpeg', 'image/svg+xml']
-            : entry.kind === 'video'
-              ? ['video/mp4', 'video/quicktime', 'video/webm']
-              : ['audio/mpeg', 'audio/wav'];
-        if (
-          bytes.byteLength !== entry.byteLength ||
-          digest !== entry.sha256 ||
-          !allowedMimeTypes.includes(entry.mimeType)
-        ) {
-          throw new Error('FROZEN_MEDIA_CHANGED');
-        }
-        if (entry.kind === 'image') {
-          media.push({
-            assetId: entry.assetId,
-            kind: 'image',
-            mimeType: entry.mimeType as 'image/png' | 'image/jpeg' | 'image/svg+xml',
-            bytes,
-          });
-        } else if (entry.kind === 'video') {
-          media.push({
-            assetId: entry.assetId,
-            kind: 'video',
-            mimeType: entry.mimeType as 'video/mp4' | 'video/quicktime' | 'video/webm',
-            bytes,
-          });
-        } else {
-          media.push({
-            assetId: entry.assetId,
-            kind: 'audio',
-            mimeType: entry.mimeType as 'audio/mpeg' | 'audio/wav',
-            bytes,
-          });
-        }
+        const readBytes = async (): Promise<Uint8Array<ArrayBuffer>> => {
+          try {
+            const bytes = await this.fileStore.readAsset?.(snapshotId, entry.contentHandleId, entry.mimeType);
+            if (!bytes) throw new Error('FROZEN_MEDIA_UNAVAILABLE');
+            if (bytes.byteLength !== entry.byteLength || createHash('sha256').update(bytes).digest('hex') !== entry.sha256) {
+              throw new Error('FROZEN_MEDIA_CHANGED');
+            }
+            return bytes;
+          } catch (error) {
+            stored.invalid = true;
+            if (error instanceof Error && error.message.startsWith('FROZEN_MEDIA_')) throw error;
+            throw new Error('FROZEN_MEDIA_UNAVAILABLE', { cause: error });
+          }
+        };
+        const meta = { assetId: entry.assetId };
+        const lazy = 'fit' in candidate.renderSettings;
+        if (entry.kind === 'image' && (entry.mimeType === 'image/png' || entry.mimeType === 'image/jpeg' || entry.mimeType === 'image/svg+xml')) {
+          media.push({ ...meta, kind: 'image', mimeType: entry.mimeType, bytes: await readBytes() });
+        } else if (entry.kind === 'video' && (entry.mimeType === 'video/mp4' || entry.mimeType === 'video/quicktime' || entry.mimeType === 'video/webm')) {
+          media.push({ ...meta, kind: 'video', mimeType: entry.mimeType, ...(lazy ? { readBytes } : { bytes: await readBytes() }) });
+        } else if (entry.kind === 'audio' && (entry.mimeType === 'audio/mpeg' || entry.mimeType === 'audio/wav')) {
+          media.push({ ...meta, kind: 'audio', mimeType: entry.mimeType, ...(lazy ? { readBytes } : { bytes: await readBytes() }) });
+        } else throw new Error('FROZEN_MEDIA_CHANGED');
       }
       if (media.length !== candidate.mediaManifest.length) {
         throw new Error('FROZEN_MEDIA_UNAVAILABLE');
@@ -991,6 +1022,7 @@ export class ExportPreparationService {
   async retainCandidateForRetry(snapshotId: string): Promise<void> {
     this.activeExportSnapshots.delete(snapshotId);
     const stored = this.candidates.get(snapshotId);
+    if (stored?.invalid) { await this.removeCandidate(snapshotId); return; }
     if (stored) {
       stored.retryExpiresAt = this.now().getTime() + EXPORT_RETRY_RETENTION_MS;
       this.scheduleCandidateExpiry(snapshotId);
@@ -1572,7 +1604,13 @@ async function outputConflictsWithProject(
     path.resolve(selection.projectRoot),
   );
   const projectFile = path.resolve(projectRoot, 'project.json');
-  if (samePath(projectFile, selection.targetPath)) return true;
+  const aliasesExistingTarget = async (candidate: string): Promise<boolean> => {
+    if (!selection.targetIdentity) return false;
+    const identity = await stat(candidate, { bigint: true }).catch(() => null);
+    return identity?.dev.toString(16) === selection.targetIdentity.volumeId &&
+      identity?.ino.toString(16) === selection.targetIdentity.fileId;
+  };
+  if (samePath(projectFile, selection.targetPath) || await aliasesExistingTarget(projectFile)) return true;
   for (const asset of project.assets) {
     const declaredPath = path.resolve(projectRoot, asset.relativePath);
     if (samePath(declaredPath, selection.targetPath)) return true;
@@ -1580,7 +1618,7 @@ async function outputConflictsWithProject(
       projectRoot,
       asset.relativePath,
     );
-    if (sourcePath && samePath(sourcePath, selection.targetPath)) return true;
+    if (sourcePath && (samePath(sourcePath, selection.targetPath) || await aliasesExistingTarget(sourcePath))) return true;
   }
   return false;
 }

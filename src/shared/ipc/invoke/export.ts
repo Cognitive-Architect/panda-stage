@@ -8,6 +8,8 @@ import {
   ExportStartResponseSchema,
 } from '../../export-types';
 import {
+  ExportWorkbenchProbeRequestSchema,
+  ExportWorkbenchProbeResponseSchema,
   ExportPreparationCancelRequestSchema,
   ExportPreparationCancelResponseSchema,
   ExportPreparationDiscardRequestSchema,
@@ -47,6 +49,11 @@ export const exportInvoke = {
 } as const satisfies Record<string, InvokeContract>;
 
 export const exportPreparationInvoke = {
+  probe: {
+    channel: IPC_CHANNELS.EXPORT_PREPARATION_PROBE,
+    request: ExportWorkbenchProbeRequestSchema,
+    response: ExportWorkbenchProbeResponseSchema,
+  },
   selectOutput: {
     channel: IPC_CHANNELS.EXPORT_PREPARATION_SELECT_OUTPUT,
     request: ExportPreparationSelectOutputRequestSchema,

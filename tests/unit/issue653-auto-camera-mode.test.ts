@@ -66,7 +66,10 @@ describe('Issue #653 persistent automatic Camera mode', () => {
     expect(preview).toContain('shouldStartProductPreviewAutoplay({');
     expect(preview).toContain("{ type: 'play' },");
     expect(preview).toContain('commitTransportState(next, now);');
-    expect(shell).toMatch(/<ProductPreviewOverlay\s+autoPlay\s+autoCameraEnabled=\{autoCameraEnabled\}/u);
+    expect(shell).toMatch(/<ProductPreviewOverlay\s+autoPlay=\{productPreviewDraft !== null\}\s+autoCameraEnabled=\{autoCameraEnabled\}/u);
+    expect(shouldStartProductPreviewAutoplay({
+      autoPlay: false, dataReady: true, durationMs: 1_000, revealPhase: 'active',
+    })).toBe(false);
     expect(shouldStartProductPreviewAutoplay({
       autoPlay: true,
       dataReady: true,

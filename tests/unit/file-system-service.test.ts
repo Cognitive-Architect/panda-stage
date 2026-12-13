@@ -16,6 +16,7 @@ import {
   CLEANUP_RETRY_DELAY_MS,
   FileSystemService,
   isWithinWindowsFormalExportPathLimit,
+  isWithinWindowsFormalSequencePathLimit,
 } from '../../src/main/services/FileSystemService';
 import { formatFrameFileName } from '../../src/shared/export-types';
 
@@ -28,6 +29,39 @@ describe('FileSystemService Unicode paths and cleanup', () => {
         rm(directory, { recursive: true, force: true }),
       ),
     );
+  });
+
+  it('replaces only the approved output identity and preserves a changed target', async () => {
+    const directory = await mkdtemp(path.join(os.tmpdir(), 'panda-safe-replace-'));
+    temporaryRoots.push(directory);
+    const fs = new FileSystemService(directory, {
+      inspectWindowsVolume: async () => ({ driveType: 'Fixed', fileSystem: 'NTFS' }),
+    });
+    const target = path.join(directory, 'out.mp4');
+    const staging = path.join(directory, 'staged.mp4');
+    await writeFile(target, 'old');
+    await writeFile(staging, 'validated candidate');
+    const details = await stat(target, { bigint: true });
+    const identity = { canonicalPath: target, fileId: details.ino.toString(16), volumeId: details.dev.toString(16),
+      sizeBytes: details.size.toString(), modifiedTimeNs: details.mtimeNs.toString(), changedTimeNs: details.ctimeNs.toString() };
+    await writeFile(target, 'concurrent edit');
+    await expect(fs.commitFormalOutputReplacement(staging, target, identity)).rejects.toThrow('OUTPUT_TARGET_CHANGED');
+    expect(await readFile(target, 'utf8')).toBe('concurrent edit');
+    expect(await readFile(staging, 'utf8')).toBe('validated candidate');
+    const current = await stat(target, { bigint: true });
+    await fs.commitFormalOutputReplacement(staging, target, { ...identity, sizeBytes: current.size.toString(),
+      modifiedTimeNs: current.mtimeNs.toString(), changedTimeNs: current.ctimeNs.toString() });
+    expect(await readFile(target, 'utf8')).toBe('validated candidate');
+    expect(await readdir(directory)).toEqual(['out.mp4']);
+  });
+
+  it('accounts for longer frame prefixes and the sibling staging directory on Windows', () => {
+    const parent = `C:\\${'a'.repeat(180)}`;
+    const output = path.win32.join(parent, 'x');
+    expect(isWithinWindowsFormalSequencePathLimit(output, false, 'frame')).toBe(true);
+    expect(path.win32.join(output, `${'x'.repeat(60)}_1999999.png`).length).toBeLessThan(260);
+    expect(isWithinWindowsFormalSequencePathLimit(output, false, 'x'.repeat(60))).toBe(false);
+    expect(isWithinWindowsFormalSequencePathLimit(output, true)).toBe(true);
   });
 
   it('checks the 259-character Windows formal-output and staging-path boundaries', () => {

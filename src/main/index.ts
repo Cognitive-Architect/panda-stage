@@ -386,10 +386,18 @@ async function initialize(): Promise<void> {
         status: exportService!.getJob(jobId)?.status ?? 'cancelled',
       };
     },
-    revealExportOutput: async (jobId) => {
+    revealExportOutput: async (jobId, openFile, openRecovery) => {
+      if (openRecovery) {
+        const recoveryPath = exportService?.getReplacementRecoveryPath(jobId);
+        if (!recoveryPath) return false;
+        const directory = path.dirname(recoveryPath);
+        if (!(await lstat(directory).catch(() => null))?.isDirectory() ||
+          !(await lstat(recoveryPath).catch(() => null))?.isFile()) return false;
+        return (await shell.openPath(directory)) === '';
+      }
       const outputPath = exportService?.getCompletedOutputPath(jobId);
       if (!outputPath) return false;
-      if (exportService?.getJob(jobId)?.outputPath) return (await shell.openPath(outputPath)) === '';
+      if (openFile || exportService?.getJob(jobId)?.outputPath) return (await shell.openPath(outputPath)) === '';
       shell.showItemInFolder(outputPath);
       return true;
     },
@@ -496,6 +504,7 @@ async function initialize(): Promise<void> {
           }
         : null;
     },
+    validateVideoOutput: (format, output) => ffmpegAdapter.validateWorkbenchOutput(format, output),
     assertFormalOutputLocation: (outputPath) => {
       if (!exportFileSystem) {
         throw new Error('Formal export filesystem is unavailable.');
@@ -507,6 +516,20 @@ async function initialize(): Promise<void> {
     registerExportPreparationIpcHandlers({
       getMainWindow: () => mainWindow,
       service: exportPreparationService,
+      probeOutput: request => ffmpegAdapter.validateWorkbenchOutput(request.format, request.output),
+      confirmReplaceOutput: async (window, canonicalPath) => {
+        const result = await dialog.showMessageBox(window, {
+          type: 'warning',
+          title: '替换已有作品？',
+          message: '新作品成功生成并验证后，才会替换这个已有文件。',
+          detail: canonicalPath,
+          buttons: ['另选输出位置', '替换此文件'],
+          defaultId: 0,
+          cancelId: 0,
+          noLink: true,
+        });
+        return result.response === 1;
+      },
       selectOutputPath: async (window, request) => {
         if (request.pngSequence) {
           const directory = await dialog.showOpenDialog(window, {

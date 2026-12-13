@@ -22,14 +22,20 @@ import type { FrozenExportInput } from '../../src/main/services/ExportPreparatio
 import type { FrameFileSystem } from '../../src/main/services/FileSystemService';
 import { buildProject } from './domain/testProject';
 
-const manifestWriteFault = vi.hoisted(() => ({ failPath: null as string | null }));
+const manifestWriteFault = vi.hoisted(() => ({ failPath: null as string | null, hits: 0 }));
 
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs/promises')>();
   return {
     ...actual,
     open: (...args: Parameters<typeof actual.open>) => {
-      if (manifestWriteFault.failPath !== null && args[0] === manifestWriteFault.failPath) {
+      const target = manifestWriteFault.failPath;
+      const requested = args[0];
+      if (target && typeof requested === 'string' &&
+          path.dirname(path.dirname(requested)) === path.dirname(path.dirname(target)) &&
+          path.basename(path.dirname(requested)).startsWith('.panda-atlas-') &&
+          path.basename(requested) === path.basename(target)) {
+        manifestWriteFault.hits += 1;
         return Promise.reject(new Error('simulated multi-page manifest write failure'));
       }
       return actual.open(...args);
@@ -364,6 +370,7 @@ describe('S03-A multi-page sprite sheet capacity planning and formal export', ()
       manifestWriteFault.failPath = path.join(rollbackOutput, 'sprite-sheet.json');
       const failedJob = service.startPngSequenceExport(makeFrozen(rollbackOutput), async () => {});
       await expect(failedJob.completion).rejects.toThrow('simulated multi-page manifest write failure');
+      expect(manifestWriteFault.hits).toBe(1);
       manifestWriteFault.failPath = null;
       expect(service.getJob(failedJob.jobId)?.status).toBe('failed');
       expect(await readdir(parent)).toEqual([]);

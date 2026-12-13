@@ -56,7 +56,11 @@ const state = () => js(() => ({
   undo: document.querySelector('[data-testid="history-controls"]')?.dataset.undoCount ?? null,
 }));
 
-const timecode = () => js(() => (document.querySelector('[data-testid="product-preview-timecode"]')?.textContent ?? '').trim());
+const timecode = () => js(() => {
+  const status = document.querySelector('[data-testid="product-preview-timecode"]');
+  if (!status) return '';
+  return [...status.childNodes].map(node => node instanceof window.HTMLInputElement ? node.value : node.textContent).join('').trim();
+});
 
 async function run() {
   await app.whenReady();
@@ -93,7 +97,8 @@ async function run() {
     return true;
   });
   await waitFor(() => Boolean(document.querySelector('[data-testid="product-preview-overlay"]')), 'product preview overlay');
-  await waitFor(() => Boolean(document.querySelector('[data-testid="product-preview-play"]')), 'preview playback control');
+  await waitFor(() => Boolean(document.querySelector('[data-testid="product-preview-play-pause"]:enabled')), 'preview playback control is ready');
+  assert.equal(await js(() => document.querySelector('[data-testid="product-preview-overlay"]')?.dataset.previewPlaying), 'false', 'independent preview starts paused');
   const overlay = await js(() => ({
     overlay: Boolean(document.querySelector('[data-testid="product-preview-overlay"]')),
     scrubber: Boolean(document.querySelector('[data-testid="product-preview-scrubber"]')),
@@ -105,8 +110,8 @@ async function run() {
   assert.equal(overlay.close, true, 'the preview exposes a close control');
 
   const startTime = await timecode();
-  await js(() => { document.querySelector('[data-testid="product-preview-play"]')?.click(); return true; });
-  await delay(900);
+  await js(() => { document.querySelector('[data-testid="product-preview-play-pause"]')?.click(); return true; });
+  await waitFor(() => Number(document.querySelector('[data-testid="product-preview-overlay"]')?.dataset.previewProjectTime) > 50, 'preview clock advances');
   const playingTime = await timecode();
   assert.notEqual(playingTime, startTime, 'play advances the preview timecode');
   const pauseVisible = await js(() => Boolean(document.querySelector('[data-testid="product-preview-pause"]')));

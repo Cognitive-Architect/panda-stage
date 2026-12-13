@@ -23,10 +23,14 @@ export const EncodePngSequenceRequestSchema = z
     }),
     fps: ExportOutputFpsSchema,
     gifLoop: z.boolean().optional(),
+    webmAlpha: z.literal(true).optional(),
+    quality: z.enum(['standard', 'high', 'compact']).optional(),
+    videoBitrateKbps: z.number().int().min(100).max(100_000).optional(),
     overwrite: z.boolean().default(true),
   })
   .strict()
-  .refine((request) => /\.gif$/iu.test(request.outputPath) ? request.fps !== 60 : request.gifLoop === undefined);
+  .refine((request) => /\.gif$/iu.test(request.outputPath) ? request.fps <= 30 : request.gifLoop === undefined)
+  .refine(request => !request.webmAlpha || /\.webm$/iu.test(request.outputPath));
 
 export const MuxSingleAudioRequestSchema = z
   .object({

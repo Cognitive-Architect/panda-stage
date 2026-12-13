@@ -25,10 +25,32 @@ import {
   formatProductPreviewTimecode,
   listProductPreviewAssetIds,
   resolveProductPreviewClockTime,
+  stepProductPreviewFrame,
+  parseProductPreviewTimecode,
   resolveProductPreviewTransportAction,
   resolveProductPreviewShot,
   resolveProductPreviewVisibilityPause,
 } from '../../src/renderer/shell/productPreviewModel';
+
+describe('RF-P7.2 preview transport', () => {
+  it('anchors elapsed preview time at the selected playback rate', () => {
+    expect(resolveProductPreviewClockTime(
+      { startedAtMs: 100, startTimeMs: 200, playbackRate: 1.5 }, 300, 900,
+    )).toEqual({ timeMs: 500, ended: false });
+  });
+
+  it('steps on the authoring grid without accumulating rounded frame durations', () => {
+    expect(stepProductPreviewFrame(42, 150, 1)).toBe(83);
+    expect(stepProductPreviewFrame(150, 150, -1)).toBe(125);
+    expect(stepProductPreviewFrame(125, 150, 1)).toBe(150);
+  });
+
+  it('accepts millisecond-precision timecode without rolling invalid seconds', () => {
+    expect(parseProductPreviewTimecode('1:03.125')).toBe(63_125);
+    expect(parseProductPreviewTimecode('1:63.125')).toBeNull();
+    expect(parseProductPreviewTimecode('0:03.2')).toBe(3_200);
+  });
+});
 
 const OVERLAY_PATH = 'src/renderer/shell/ProductPreviewOverlay.tsx';
 const MODEL_PATH = 'src/renderer/shell/productPreviewModel.ts';
@@ -538,7 +560,7 @@ describe('product preview overlay contract', () => {
     const overlay = readSource(OVERLAY_PATH);
 
     expect(overlay).toContain('const audioInput = useMemo(');
-    expect(overlay).toContain('const audioController = useProductPreviewAudio(audioInput);');
+    expect(overlay).toContain('const audioController = useProductPreviewAudio(outputLayerId ? null : audioInput);');
     const audio = readSource(AUDIO_PATH);
     expect(audio).toContain('private planFor(');
     expect(audio).toContain('const position = this.masterPosition(snapshot, input);');
@@ -629,8 +651,8 @@ describe('product preview overlay contract', () => {
     expect(overlay).toMatch(
       /type:\s*playbackClockAnchorRef\.current\s*\|\|\s*playbackStartPendingRef\.current\s*\?\s*'pause'\s*:\s*'play'/u,
     );
-    expect(overlay).toContain('role="dialog"');
-    expect(overlay).toContain('aria-modal={previewSurfaceActive}');
+    expect(overlay).toContain("role={embedded ? 'region' : 'dialog'}");
+    expect(overlay).toContain('aria-modal={embedded ? undefined : previewSurfaceActive}');
   });
 
   it('uses bounded originals in a compact contain-style player shell', () => {

@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import type { Project } from '../domain';
 import { DialogueSilenceSchema } from './dialogue-silence';
-import { ExportRenderSettingsSchema, ExportVideoFormatSchema, ExportVideoOptionsSchema } from './export-output-profile';
+import { ExportOutputConfigurationSchema, ExportRenderSettingsSchema, ExportVideoFormatSchema, ExportVideoOptionsSchema } from './export-output-profile';
 import supportSource from './export-preparation-support-source.json';
 
 export const EXPORT_PREPARATION_SUPPORT_PROFILE_VERSION = supportSource.version;
@@ -18,6 +18,7 @@ export const EXPORT_PREPARATION_MAX_SINGLE_ASSET_BYTES =
 export const EXPORT_PREPARATION_MAX_TOTAL_MEDIA_BYTES =
   supportSource.profile.budgets.maximumTotalMediaBytes as 268_435_456;
 
+export const EXPORT_WORKBENCH_RESOURCE_BOUNDS = supportSource.workbenchOutput;
 export const EXPORT_PREPARATION_RENDER_SETTINGS = Object.freeze({
   ...supportSource.renderSettings,
 });
@@ -89,6 +90,7 @@ export const ExportPreparationCameraModeSchema = z.enum([
 ]);
 
 export const SpriteSheetAtlasOptionsSchema = z.object({
+  columns: z.number().int().min(1).max(8192).optional(),
   trim: z.boolean().default(true),
   scale: z.number().finite().positive().max(1).default(1),
   padding: z.number().int().min(0).max(64).default(2),
@@ -103,10 +105,18 @@ export const SpriteSheetAtlasOptionsSchema = z.object({
 
 export type SpriteSheetAtlasOptions = z.infer<typeof SpriteSheetAtlasOptionsSchema>;
 
+export const ExportScopeSchema = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('project') }).strict(),
+  z.object({ kind: z.literal('shot'), shotId: ProjectIdSchema }).strict(),
+  z.object({ kind: z.literal('range'), startMs: z.number().int().nonnegative().safe(), endMs: z.number().int().positive().safe() }).strict(),
+]);
+export type ExportScope = z.infer<typeof ExportScopeSchema>;
+
 export const PngSequenceOptionsSchema = z.object({
   shotId: z.uuid(),
   layerId: z.uuid().optional(),
   transparent: z.boolean(),
+  filePrefix: z.string().regex(/^[a-zA-Z0-9_-]{1,60}$/u).optional(),
   spriteSheet: z.literal(true).optional(),
   spriteSheetOptions: SpriteSheetAtlasOptionsSchema.optional(),
   range: z.object({ startMs: z.number().int().nonnegative(), endMs: z.number().int().positive() })
@@ -117,6 +127,15 @@ export const PngSequenceOptionsSchema = z.object({
   .refine(({ layerId, transparent }) => !layerId || transparent, 'Selected object export requires transparent frames.');
 
 export type PngSequenceOptions = z.infer<typeof PngSequenceOptionsSchema>;
+
+export const ExportWorkbenchProbeRequestSchema = z.object({
+  format: ExportVideoFormatSchema,
+  output: ExportOutputConfigurationSchema,
+}).strict();
+export const ExportWorkbenchProbeResponseSchema = z.discriminatedUnion('ok', [
+  z.object({ ok: z.literal(true) }).strict(),
+  z.object({ ok: z.literal(false), problem: z.string().min(1).max(500) }).strict(),
+]);
 
 export const ExportPreparationSelectOutputRequestSchema = z
   .object({
@@ -170,7 +189,7 @@ export const ExportPreparationSelectOutputResponseSchema = z.discriminatedUnion(
         status: z.literal('selected'),
         selectionId: z.uuid(),
         fileName: z.string().trim().min(1).max(500),
-        overwriteApproved: z.literal(false),
+        overwriteApproved: z.boolean(),
       })
       .strict(),
     z
@@ -194,6 +213,9 @@ export const ExportPreparationRequestSchema = z
     cameraMode: ExportPreparationCameraModeSchema,
     dialogueSilence: DialogueSilenceSchema.optional(),
     videoOutput: ExportVideoOptionsSchema.optional(),
+    gifLoop: z.boolean().optional(),
+    scope: ExportScopeSchema.optional(),
+    output: ExportOutputConfigurationSchema.optional(),
     project: z.unknown(),
   })
   .strict();
@@ -356,9 +378,7 @@ export const ExportPreparationMediaManifestEntrySchema = z
       'video/webm',
     ]),
     sha256: z.string().regex(/^[a-f0-9]{64}$/u),
-    byteLength: z.number().int().positive().max(
-      EXPORT_PREPARATION_MAX_SINGLE_ASSET_BYTES,
-    ),
+    byteLength: z.number().int().positive().max(EXPORT_WORKBENCH_RESOURCE_BOUNDS.maximumStagedAudioVideoAssetBytes),
     usages: z.array(z.string().trim().min(1).max(240)).min(1).max(200),
   })
   .strict();
@@ -376,6 +396,7 @@ export const ExportPreparationCandidateSchema = z
     revision: RevisionSchema,
     dirtyAtCapture: z.boolean(),
     pngSequence: PngSequenceOptionsSchema.optional(),
+    scope: ExportScopeSchema.optional(),
     capturedAt: z.string().datetime(),
     project: z.unknown(),
     renderSettings: ExportRenderSettingsSchema,
@@ -390,18 +411,18 @@ export const ExportPreparationCandidateSchema = z
         selectionId: z.uuid(),
         targetPath: FileSystemPathSchema,
         fileName: z.string().trim().min(1).max(500),
-        overwriteApproved: z.literal(false),
+        overwriteApproved: z.boolean(),
         targetIdentity: ExportOutputTargetIdentitySchema.nullable(),
       })
       .strict(),
     mediaManifest: z
       .array(ExportPreparationMediaManifestEntrySchema)
-      .max(EXPORT_PREPARATION_MAX_ASSETS),
+      .max(EXPORT_WORKBENCH_RESOURCE_BOUNDS.maximumFrozenEntries),
     totalMediaBytes: z
       .number()
       .int()
       .nonnegative()
-      .max(EXPORT_PREPARATION_MAX_TOTAL_MEDIA_BYTES),
+      .max(EXPORT_WORKBENCH_RESOURCE_BOUNDS.maximumFrozenDiskBytes),
   })
   .strict();
 

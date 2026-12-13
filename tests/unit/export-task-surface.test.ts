@@ -4,6 +4,21 @@ import { describe, expect, it, vi } from 'vitest';
 import { ExportTaskSurface } from '../../src/renderer/shell/ExportTaskSurface';
 
 describe('ExportTaskSurface', () => {
+  it('displays the full selectable recovery path and directory action on failure', () => {
+    const recoveryPath = 'D:\\工程 01\\.panda-old-example\\旧成片.mp4';
+    const markup = renderToStaticMarkup(createElement(ExportTaskSurface, {
+      onCancel: vi.fn(), onHide: vi.fn(), onRetryCurrentContent: vi.fn(), onRetrySameSnapshot: vi.fn(),
+      onRevealOutput: vi.fn(), onStartNewExport: vi.fn(), open: true,
+      task: { status: 'failed', completedFrames: 2, totalFrames: 2, issues: [], recoveryPath,
+        message: '无法打开恢复目录，请复制显示的路径手动查找。' },
+    }));
+    expect(markup).toContain(`value="${recoveryPath}"`);
+    expect(markup).toContain('readOnly');
+    expect(markup).toContain('打开恢复目录');
+    expect(markup).toContain('请复制显示的路径手动查找');
+    expect(markup).not.toContain('导出完成');
+  });
+
   it('keeps the normal preparing state short without the support profile summary', () => {
     const markup = renderToStaticMarkup(
       createElement(ExportTaskSurface, {

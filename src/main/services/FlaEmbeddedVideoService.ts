@@ -1,3 +1,4 @@
+import { readFrozenMediaBytes } from './ExportPreparationService';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -1225,7 +1226,8 @@ export async function prepareExportVideoFrameSupply(input: {
     readonly assetId: string;
     readonly kind: 'image' | 'audio' | 'video';
     readonly mimeType: string;
-    readonly bytes: Uint8Array;
+    readonly bytes?: Uint8Array;
+    readBytes?(): Promise<Uint8Array>;
   }[];
   readonly jobDirectory: string;
   readonly adapter: Pick<FFmpegAdapter, 'decodeFlaVideoFramesSequential'>;
@@ -1248,7 +1250,9 @@ export async function prepareExportVideoFrameSupply(input: {
     const stagedVideoPath = path.join(decodeDir, `source${extensionForVideoMime(entry.mimeType)}`);
     try {
       await mkdir(decodeDir, { recursive: true });
-      await writeFile(stagedVideoPath, entry.bytes, { flag: 'wx' });
+      const bytes = await readFrozenMediaBytes(entry);
+      input.signal?.throwIfAborted();
+      await writeFile(stagedVideoPath, bytes, { flag: 'wx' });
       const decoded = await input.adapter.decodeFlaVideoFramesSequential(
         {
           videoPath: stagedVideoPath,
@@ -1261,11 +1265,11 @@ export async function prepareExportVideoFrameSupply(input: {
       );
       decodedByAssetId.set(asset.id, {
         assetName: asset.name,
-        sha256: asset.sha256 ?? sha256Hex(entry.bytes),
+        sha256: asset.sha256 ?? sha256Hex(bytes),
         framePaths: decoded.framePaths,
       });
     } catch (error) {
-      if (input.signal?.aborted) throw error;
+      if (input.signal?.aborted || error instanceof Error && error.message.startsWith('FROZEN_MEDIA_')) throw error;
       diagnostics.push(
         `内嵌视频“${asset.name}”(${asset.id}) 解码失败，已局部跳过该视频画面：${
           error instanceof Error ? error.message : String(error)

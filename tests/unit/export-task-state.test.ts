@@ -35,6 +35,30 @@ function update(overrides: Partial<ExportJobUpdate> = {}): ExportJobUpdate {
 }
 
 describe('export task state', () => {
+  it('preserves the trusted recovery field while keeping paths in technical errors filtered', () => {
+    const recoveryPath = 'D:\\' + '长期存档'.repeat(50) + '\\.panda-old-keep\\旧成片.mp4';
+    const task = applyExportJobUpdate(baseTask, update({ status: 'failed', recoveryPath,
+      originalError: '恢复失败：' + recoveryPath }));
+    expect(task.recoveryPath).toBe(recoveryPath);
+    expect(task.message).toContain('旧文件已另存');
+    expect(task.message).not.toContain(recoveryPath);
+    expect(applyExportJobUpdate(baseTask, update({ status: 'failed', originalError: '恢复失败：' + recoveryPath })).message)
+      .not.toContain(recoveryPath);
+  });
+
+  it('distinguishes completed delivery warnings from embedded video warnings', () => {
+    const delivery = applyExportJobUpdate(baseTask, update({ status: 'completed', deliveryWarnings: ['暂存目录仍需清理。'] }));
+    expect(delivery.issues).toEqual([expect.objectContaining({ location: '交付提示', problem: '暂存目录仍需清理。' })]);
+    expect(delivery.message).not.toContain('内嵌视频');
+    const mixed = applyExportJobUpdate(baseTask, update({ status: 'completed',
+      diagnostics: ['某个内嵌视频未能解码。'], deliveryWarnings: ['暂存目录仍需清理。'] }));
+    expect(mixed.issues.map(issue => issue.location)).toEqual(['内嵌视频', '交付提示']);
+    expect(mixed.message).toContain('2 项提示');
+    const video = applyExportJobUpdate(baseTask, update({ status: 'completed', diagnostics: ['某个内嵌视频未能解码。'] }));
+    expect(video.message).toContain('内嵌视频画面缺失');
+    expect(applyExportJobUpdate(baseTask, update({ status: 'completed' })).issues).toEqual([]);
+  });
+
   it('maps a hidden window mode conflict to a direct recovery step', () => {
     const message = safeExportFailureMessage(
       'Hidden window export modes cannot change during a Job.',
@@ -59,18 +83,17 @@ describe('export task state', () => {
     expect(message).not.toContain('\u5a92\u4f53\u5de5\u5177');
   });
 
-  it.each(['selecting', 'preparing', 'starting', 'running', 'cancelling', 'completed', 'failed', 'cancelled'] as const)(
+  it.each(['selecting', 'preparing', 'starting', 'running', 'cancelling'] as const)(
     'restores the existing %s task from the export entry point',
     (status) => {
       expect(shouldRestoreExportTask({ ...baseTask, status })).toBe(true);
     },
   );
 
-  it('starts the formal export flow only when no prior task exists', () => {
-    expect(
-      shouldRestoreExportTask({ status: 'idle', completedFrames: 0, totalFrames: 0, issues: [] }),
-    ).toBe(false);
-  });
+  it.each(['idle', 'completed', 'failed', 'cancelled'] as const)(
+    'starts in the unified workbench when the previous task is %s',
+    (status) => expect(shouldRestoreExportTask({ ...baseTask, status })).toBe(false),
+  );
 
   it('ignores updates from a previous Job, Attempt, or snapshot', () => {
     expect(

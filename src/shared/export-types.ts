@@ -3,7 +3,7 @@ import type { Layer, Project, Shot } from '../domain';
 import { mapProjectTime } from '../domain/selectors/projectTime';
 import { projectDurationMs } from '../domain/selectors/projectDuration';
 import { exportFrameIndexAtOrAfter, exportFrameTimeMs } from '../domain/timeline/frame-grid';
-import { ExportPreparationCameraModeSchema, type PngSequenceOptions } from './export-preparation-types';
+import { ExportPreparationCameraModeSchema, type ExportScope, type PngSequenceOptions } from './export-preparation-types';
 import { DialogueSilenceSchema } from './dialogue-silence';
 import { ExportAudioClipInputSchema } from './audio-mix-types';
 import { ExportOutputFpsSchema, ExportRenderSettingsSchema } from './export-output-profile';
@@ -144,16 +144,16 @@ export const ExportFrameReadySchema = z
     timeMs: FrameTimeSchema,
     shotId: z.uuid().optional(),
     shotLocalTimeMs: FrameTimeSchema.optional(),
-    width: z.union([z.literal(1_920), z.literal(1_280)]),
-    height: z.union([z.literal(1_080), z.literal(720)]),
+    width: z.number().int().min(2).max(8192),
+    height: z.number().int().min(2).max(8192),
     pngBytes: z
       .instanceof(Uint8Array)
       .refine((bytes) => bytes.byteLength > 8, 'PNG payload is empty.'),
   })
   .strict()
   .superRefine((frame, context) => {
-    if (!((frame.width === 1920 && frame.height === 1080) ||
-        (frame.shotId && frame.width === 1280 && frame.height === 720))) {
+    if (frame.width * frame.height > 32 * 1024 * 1024 ||
+        (!frame.shotId && (frame.width !== 1920 || frame.height !== 1080))) {
       context.addIssue({ code: 'custom', message: 'Frame does not match a supported export resolution.', path: ['width'] });
     }
     if ((frame.shotId === undefined) !== (frame.shotLocalTimeMs === undefined)) {
@@ -240,8 +240,9 @@ export const ExportCancelRequestSchema = z
   .strict();
 
 export const ExportRevealOutputRequestSchema = z
-  .object({ jobId: JobIdSchema })
-  .strict();
+  .object({ jobId: JobIdSchema, openFile: z.literal(true).optional(), openRecovery: z.literal(true).optional() })
+  .strict()
+  .refine(request => !(request.openFile && request.openRecovery));
 
 export const ExportRevealOutputResponseSchema = z
   .object({ opened: z.boolean() })
@@ -270,6 +271,8 @@ export const ExportJobUpdateSchema = z
     outputPath: FileSystemPathSchema.optional(),
     incomplete: z.boolean().optional(),
     diagnostics: z.array(z.string().trim().min(1).max(500)).max(32).optional(),
+    deliveryWarnings: z.array(z.string().trim().min(1).max(500)).max(32).optional(),
+    recoveryPath: FileSystemPathSchema.optional(),
   })
   .strict();
 
@@ -310,6 +313,8 @@ export interface FrameScheduleEntry {
 }
 
 export interface ProjectFrameScheduleEntry extends FrameScheduleEntry {
+  /** Original Project time for scoped exports; timeMs remains relative to the output. */
+  sourceTimeMs?: number;
   shotId: string;
   shotIndex: number;
   shotStartMs: number;
@@ -393,8 +398,65 @@ export function* iterateFormalProjectFrameSchedule(
   }
 }
 
+/** Resolve a requested export range on the original, unmodified Project clock. */
+export function resolveExportScope(project: Project, scope: ExportScope) {
+  const projectEnd = projectDurationMs(project);
+  let startMs = 0;
+  let endMs = projectEnd;
+  if (scope.kind === 'shot') {
+    const index = project.shots.findIndex(shot => shot.id === scope.shotId);
+    if (index < 0) throw new Error('要导出的镜头已不存在。');
+    startMs = project.shots.slice(0, index).reduce((time, shot) => time + shot.durationMs, 0);
+    endMs = startMs + project.shots[index]!.durationMs;
+  } else if (scope.kind === 'range') {
+    ({ startMs, endMs } = scope);
+  }
+  if (!Number.isSafeInteger(startMs) || !Number.isSafeInteger(endMs) || startMs < 0 || endMs > projectEnd || endMs <= startMs) {
+    throw new Error('请选择作品范围内有效的连续导出区间。');
+  }
+  let cursor = 0;
+  const shots = project.shots.filter(shot => {
+    const shotStart = cursor;
+    cursor += shot.durationMs;
+    return shotStart < endMs && cursor > startMs;
+  });
+  return { startMs, endMs, durationMs: endMs - startMs, shots };
+}
+
+export function* iterateScopedExportFrames(project: Project, scope: ExportScope, fps: number): Generator<ProjectFrameScheduleEntry> {
+  const { startMs, durationMs } = resolveExportScope(project, scope);
+  const count = formalFrameCount(durationMs, fps);
+  let shotIndex = 0;
+  let shotStartMs = 0;
+  for (let frameIndex = 0; frameIndex < count; frameIndex += 1) {
+    const timeMs = exportFrameTimeMs(frameIndex, fps);
+    const sourceTime = startMs + timeMs;
+    while (shotIndex < project.shots.length && sourceTime >= shotStartMs + project.shots[shotIndex]!.durationMs) {
+      shotStartMs += project.shots[shotIndex++]!.durationMs;
+    }
+    const shot = project.shots[shotIndex];
+    if (!shot) throw new Error('导出帧没有对应镜头。');
+    yield { frameIndex, timeMs, sourceTimeMs: sourceTime, fileName: formatFrameFileName(frameIndex), shotIndex,
+      shotId: shot.id, shotStartMs, shotLocalTimeMs: sourceTime - shotStartMs };
+  }
+}
+
 export const SPRITE_SHEET_MAX_DIMENSION = 8_192 as const;
 export const SPRITE_SHEET_MAX_PIXELS = 32 * 1024 * 1024;
+
+/** Fixed slots reserve the scaled original cell; a trimmed sprite may occupy only part of it. */
+export function planFixedAtlasCells(columns: number, width: number, height: number, padding: number, extrusion: number,
+  maxDimension: number = SPRITE_SHEET_MAX_DIMENSION, maxPixels: number = SPRITE_SHEET_MAX_PIXELS) {
+  const strideX = width + 2 * extrusion + padding;
+  const strideY = height + 2 * extrusion + padding;
+  const pageWidth = padding + columns * strideX;
+  const heightLimit = Math.min(maxDimension, Math.floor(maxPixels / pageWidth));
+  const rows = Math.floor((heightLimit - padding) / strideY);
+  if (!Number.isSafeInteger(columns) || columns < 1 || pageWidth > maxDimension || rows < 1) {
+    throw new Error('固定列数加上留白后超出图集页容量，请减少列数或降低缩放。');
+  }
+  return { strideX, strideY, pageWidth, rows };
+}
 
 export interface SpriteSheetGrid {
   columns: number;
@@ -467,7 +529,7 @@ export function planSpriteSheetPages(
   frameCount: number,
   frameWidth: number,
   frameHeight: number,
-  limits?: { maxDimension?: number; maxPixels?: number },
+  limits?: { maxDimension?: number; maxPixels?: number; columns?: number },
 ): SpriteSheetPlan {
   const maxDimension = limits?.maxDimension ?? SPRITE_SHEET_MAX_DIMENSION;
   const maxPixels = limits?.maxPixels ?? SPRITE_SHEET_MAX_PIXELS;
@@ -478,7 +540,10 @@ export function planSpriteSheetPages(
   const maxRows = Math.floor(maxDimension / frameHeight);
   const cellPixels = frameWidth * frameHeight;
   let maxFramesPerPage = 0;
-  for (let cols = 1; cols <= maxCols; cols += 1) {
+  if (limits?.columns !== undefined && (!Number.isSafeInteger(limits.columns) || limits.columns < 1 || limits.columns > maxCols)) {
+    throw new Error('指定列数超出单张精灵图宽度限制。');
+  }
+  for (let cols = limits?.columns ?? 1; cols <= (limits?.columns ?? maxCols); cols += 1) {
     const rows = Math.min(maxRows, Math.floor(maxPixels / (cols * cellPixels)));
     if (rows <= 0) continue;
     const capacity = cols * rows;
@@ -494,7 +559,10 @@ export function planSpriteSheetPages(
   for (let pageIndex = 0; pageIndex < pageCount; pageIndex += 1) {
     const frameStart = pageIndex * maxFramesPerPage;
     const pageFrameCount = Math.min(maxFramesPerPage, frameCount - frameStart);
-    const grid = planSpriteSheetGrid(pageFrameCount, frameWidth, frameHeight, { maxDimension, maxPixels });
+    const columns = limits?.columns;
+    const rows = columns ? Math.ceil(pageFrameCount / columns) : 0;
+    const grid = columns ? { columns, rows, width: columns * frameWidth, height: rows * frameHeight }
+      : planSpriteSheetGrid(pageFrameCount, frameWidth, frameHeight, { maxDimension, maxPixels });
     pages.push({
       pageIndex,
       frameStart,
@@ -558,10 +626,29 @@ export function computeLayerExportAnchor(
   };
 }
 
-export function planPngSequenceFrames(project: Project, settings: PngSequenceOptions) {
+export function planPngSequenceFrames(project: Project, settings: PngSequenceOptions,
+  scope?: ExportScope, fps: number = EXPORT_FPS) {
   const baseShot = project.shots.find(({ id }) => id === settings.shotId);
   if (!baseShot) throw new Error('请选择一个可导出的镜头。');
   const scoped = settings.layerId ? scopeShotForLayerExport(baseShot, settings.layerId) : null;
+  if (scope) {
+    const range = resolveExportScope(project, scope);
+    if (scoped && (range.shots.length !== 1 || range.shots[0]?.id !== settings.shotId)) {
+      throw new Error('对象级导出只能使用所属镜头内的范围。');
+    }
+    return {
+      totalFrames: formalFrameCount(range.durationMs, fps),
+      firstFrameIndex: 0,
+      durationMs: range.durationMs,
+      shots: range.shots,
+      shot: range.shots[0]!,
+      outputShot: scoped?.shot ?? range.shots[0]!,
+      selectedLayer: scoped?.layer,
+      *frames(): Generator<ProjectFrameScheduleEntry> {
+        yield* iterateScopedExportFrames(project, scope!, fps);
+      },
+    };
+  }
   const shot = baseShot;
   const startMs = settings.range?.startMs ?? 0;
   const endMs = settings.range?.endMs ?? shot.durationMs;
@@ -573,6 +660,8 @@ export function planPngSequenceFrames(project: Project, settings: PngSequenceOpt
   return {
     totalFrames,
     firstFrameIndex: first,
+    durationMs: shot.durationMs,
+    shots: [shot],
     shot,
     outputShot: scoped?.shot ?? shot,
     selectedLayer: scoped?.layer,

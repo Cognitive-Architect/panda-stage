@@ -9,6 +9,7 @@ import {
 import {
   ExportCancelRequestSchema,
   ExportJobUpdateSchema,
+  ExportRevealOutputRequestSchema,
   FullProbeExportRequestSchema,
 } from '../../src/shared/export-types';
 import {
@@ -32,6 +33,13 @@ import {
 } from '../../src/shared/recovery-api';
 
 describe('IPC channel registry', () => {
+  it('requests recovery only by export job ID, never by caller-supplied path', () => {
+    const jobId = '20000000-0000-4000-8000-000000000001';
+    expect(ExportRevealOutputRequestSchema.safeParse({ jobId, openRecovery: true }).success).toBe(true);
+    expect(ExportRevealOutputRequestSchema.safeParse({ jobId, openRecovery: true, path: '/other' }).success).toBe(false);
+    expect(ExportRevealOutputRequestSchema.safeParse({ jobId, openRecovery: true, openFile: true }).success).toBe(false);
+  });
+
   it('keeps every channel unique and namespaced', () => {
     const channels = Object.values(IPC_CHANNELS);
 
@@ -51,6 +59,7 @@ describe('IPC channel registry', () => {
       'export:cancel-job',
       'export:reveal-output',
       'export:job-update',
+      'export-preparation:probe',
       'export-preparation:select-output',
       'export-preparation:start',
       'export-preparation:cancel',

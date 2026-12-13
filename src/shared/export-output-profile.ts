@@ -1,18 +1,36 @@
 import { z } from 'zod';
 
-export const ExportOutputFpsSchema = z.union([z.literal(24), z.literal(30), z.literal(60)]);
+export const ExportOutputFpsSchema = z.union([z.literal(8), z.literal(12), z.literal(15), z.literal(24), z.literal(25), z.literal(30), z.literal(48), z.literal(50), z.literal(60)]);
 export type ExportOutputFps = z.infer<typeof ExportOutputFpsSchema>;
 export const ExportVideoFormatSchema = z.enum(['mp4', 'webm', 'gif']);
 export type ExportVideoFormat = z.infer<typeof ExportVideoFormatSchema>;
 
 export const ExportVideoOptionsSchema = z.object({
   width: z.union([z.literal(1280), z.literal(1920)]),
-  fps: ExportOutputFpsSchema,
+  fps: z.union([z.literal(24), z.literal(30), z.literal(60)]),
 }).strict();
 
 export type ExportVideoOptions = z.infer<typeof ExportVideoOptionsSchema>;
 export const DEFAULT_EXPORT_VIDEO_OPTIONS: Readonly<ExportVideoOptions> = Object.freeze({ width: 1920, fps: 24 });
 
+/** Shared settings for the workbench; old Project preferences remain readable. */
+export const ExportOutputConfigurationSchema = z.object({
+  width: z.number().int().min(2).max(8192),
+  height: z.number().int().min(2).max(8192),
+  fps: ExportOutputFpsSchema,
+  fit: z.enum(['fit', 'crop']),
+  quality: z.enum(['standard', 'high', 'compact']),
+  videoBitrateKbps: z.number().int().min(100).max(100_000).optional(),
+  background: z.string().regex(/^#[0-9a-f]{6}$/iu).optional(),
+  audio: z.boolean(),
+  transparent: z.boolean(),
+}).strict().refine(({ width, height }) => width * height <= 32 * 1024 * 1024, 'Output exceeds the pixel budget.');
+export type ExportOutputConfiguration = z.infer<typeof ExportOutputConfigurationSchema>;
+export const DEFAULT_EXPORT_OUTPUT_CONFIGURATION: ExportOutputConfiguration = {
+  width: 1920, height: 1080, fps: 24, fit: 'fit', quality: 'standard', audio: true, transparent: false,
+};
+
+const workbenchOutput = ExportOutputConfigurationSchema.shape;
 const outputDimensions = [
   z.object({ width: z.literal(1920), height: z.literal(1080) }),
   z.object({ width: z.literal(1280), height: z.literal(720) }),
@@ -32,6 +50,10 @@ const gifSettings = {
 };
 
 export const ExportRenderSettingsSchema = z.union([
+  z.object({ ...videoSettings, ...workbenchOutput }).strict(),
+  z.object({ ...webmSettings, ...workbenchOutput }).strict(),
+  z.object({ ...gifSettings, ...workbenchOutput }).strict(),
+  ExportOutputConfigurationSchema,
   outputDimensions[0].extend(videoSettings).strict(),
   outputDimensions[1].extend(videoSettings).strict(),
   outputDimensions[0].extend(webmSettings).strict(),
@@ -55,4 +77,29 @@ export function freezeVideoOutputProfile(format: ExportVideoFormat, rawOptions =
   if (format === 'mp4') return base;
   if (format === 'webm') return { ...base, ...webmCodecs };
   return { ...base, ...gifCodecs, fps: base.fps === 60 ? 30 : base.fps, loop };
+}
+
+
+export function configureFormalOutput(
+  output: ExportOutputConfiguration,
+  format: ExportVideoFormat | 'images',
+  loop = true,
+): ExportRenderSettings {
+  const config = ExportOutputConfigurationSchema.parse(output);
+  if (format === 'images') return config;
+  if (format === 'gif') {
+    if (config.fps > 30) throw new Error('GIF 帧率须为 30 fps 或更低。');
+    return { ...config, ...gifCodecs, loop };
+  }
+  if (config.width % 2 || config.height % 2) throw new Error('视频编码需要偶数宽度和高度。');
+  if (format === 'mp4' && config.transparent) throw new Error('MP4 不支持透明输出，请选择 WebM 或 PNG 序列。');
+  return { ...config, ...(format === 'webm' ? webmCodecs : mp4Codecs) };
+}
+
+export function fitExportRectangle(sourceWidth: number, sourceHeight: number,
+  width: number, height: number, fit: 'fit' | 'crop') {
+  const scale = (fit === 'crop' ? Math.max : Math.min)(width / sourceWidth, height / sourceHeight);
+  const w = sourceWidth * scale;
+  const h = sourceHeight * scale;
+  return { x: (width - w) / 2, y: (height - h) / 2, width: w, height: h, scale };
 }

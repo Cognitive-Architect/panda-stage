@@ -13,6 +13,18 @@
       "maximumTotalMediaBytes": 268435456
     }
   },
+  "workbenchOutput": {
+    "formats": ["H.264/AAC MP4", "VP9/Opus WebM", "GIF", "PNG sequence", "PNG + JSON sprite sheet"],
+    "ranges": ["entire Project", "current Shot", "one cross-Shot interval"],
+    "maximumFrameDimension": 8192,
+    "maximumFramePixels": 33554432,
+    "maximumFrameCount": 2000000,
+    "maximumFrozenEntries": 2048,
+    "maximumStagedAudioVideoAssetBytes": 134217728,
+    "maximumFrozenDiskBytes": 2147483648,
+    "videoPngPipe": ["MP4", "WebM"],
+    "backgroundRequired": false
+  },
   "capabilityMatrix": {
     "version": "dl06-2026-10-23.1",
     "visibleSummary": "正式导出支持 PNG/JPEG 静态图、MP3/WAV 音频、FLA 连续帧动画和受信 FLA Graphic SVG 帧；JPEG、SVG 尚未完成 Windows 端到端验证。",

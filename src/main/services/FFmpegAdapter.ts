@@ -1,6 +1,11 @@
+import { tmpdir } from 'node:os';
+import { configureFormalOutput, type ExportOutputConfiguration, type ExportVideoFormat } from '../../shared/export-output-profile';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { encodeRgbaPng } from './sprite-sheet-atlas';
 import { spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
-import { access, readdir, rename, rm, stat } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { access, mkdtemp, readdir, rename, rm, stat } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -56,6 +61,7 @@ export interface ProcessResult {
 export interface ProcessRunOptions {
   cwd?: string;
   signal?: AbortSignal;
+  input?: Readable;
 }
 
 export interface ProcessRunner {
@@ -182,7 +188,7 @@ export class NodeProcessRunner implements ProcessRunner {
       const child = spawn(executable, [...args], {
         cwd: options.cwd,
         shell: false,
-        stdio: ['ignore', 'pipe', 'pipe'],
+        stdio: [options.input ? 'pipe' : 'ignore', 'pipe', 'pipe'],
         windowsHide: true,
       });
       this.totalProcessesStarted += 1;
@@ -212,10 +218,15 @@ export class NodeProcessRunner implements ProcessRunner {
       } else {
         options.signal?.addEventListener('abort', abort, { once: true });
       }
-      child.stdout.on('data', (chunk: Buffer) => {
+      if (options.input && child.stdin) {
+        void pipeline(options.input, child.stdin, { signal: options.signal }).catch(() => {
+          if (!settled && child.exitCode === null && child.signalCode === null) abort();
+        });
+      }
+      child.stdout!.on('data', (chunk: Buffer) => {
         stdout = appendBounded(stdout, chunk);
       });
-      child.stderr.on('data', (chunk: Buffer) => {
+      child.stderr!.on('data', (chunk: Buffer) => {
         stderr = appendBounded(stderr, chunk);
       });
       child.once('error', finishReject);
@@ -498,7 +509,7 @@ export class FFmpegAdapter {
           '-n', '-hide_banner', '-loglevel', 'error',
           '-framerate', String(request.fps), '-start_number', '0',
           '-i', path.join(framesDirectory, 'frame_%06d.png'),
-          '-filter_threads', '1', '-vf', 'palettegen=reserve_transparent=1',
+          '-filter_threads', '1', '-vf', 'palettegen=reserve_transparent=1' + (request.quality === 'compact' ? ':max_colors=96' : request.quality === 'standard' ? ':max_colors=192' : ''),
           '-frames:v', '1', palettePath,
         ];
         const paletteResult = await this.runProcess(this.ffmpegPath, paletteArgs, { signal });
@@ -1357,6 +1368,93 @@ export class FFmpegAdapter {
     }
   }
 
+  private readonly verifiedWorkbenchCodecs = new Map<string, Promise<void>>();
+
+  async validateWorkbenchOutput(format: ExportVideoFormat, output: ExportOutputConfiguration): Promise<void> {
+    configureFormalOutput(output, format);
+    const cacheKey = JSON.stringify([format, output.audio, output.transparent]);
+    let validation = this.verifiedWorkbenchCodecs.get(cacheKey);
+    if (!validation) {
+      validation = (async () => {
+        if (format === 'gif') { await this.validateGifExecutable(); return; }
+        if (format === 'mp4') {
+          await this.validateExecutable();
+          if (output.audio) await this.validateAudioMuxExecutable();
+          return;
+        }
+        await this.validateWebmExecutable('libvpx-vp9');
+        if (output.audio) await this.validateWebmExecutable('libopus');
+        if (output.transparent) {
+          const staging = await mkdtemp(path.join(tmpdir(), 'panda-webm-check-'));
+          try { await this.ensureWebmAlpha(staging); }
+          finally { await rm(staging, { recursive: true, force: true }); }
+        }
+      })();
+      this.verifiedWorkbenchCodecs.set(cacheKey, validation);
+      void validation.catch(() => { this.verifiedWorkbenchCodecs.delete(cacheKey); });
+    }
+    await validation;
+  }
+
+  private webmAlphaVerified = false;
+
+  /** Verify a real mixed-alpha encode/decode with this FFmpeg executable, not just a container tag. */
+  async ensureWebmAlpha(workDirectory: string, signal?: AbortSignal): Promise<void> {
+    if (this.webmAlphaVerified) return;
+    const outputPath = path.join(workDirectory, `alpha-check-${randomUUID()}.webm`);
+    try {
+      const size = 16;
+      const alpha = new Uint8Array(size * size);
+      const data = new Uint8Array(alpha.length * 4);
+      for (let pixel = 0; pixel < alpha.length; pixel += 1) {
+        alpha[pixel] = pixel % size < size / 2 ? 0 : 255;
+        data[pixel * 4] = 220;
+        data[pixel * 4 + 3] = alpha[pixel]!;
+      }
+      await this.encodePngStream({ outputPath, fps: 24, frameCount: 1, webmAlpha: true },
+        Readable.from([encodeRgbaPng({ width: size, height: size, data })]), signal);
+      const decoded = await this.verifyWebmAlphaDecode(outputPath, signal);
+      if (decoded !== createHash('md5').update(alpha).digest('hex')) throw new Error('alpha round trip changed pixel values');
+      this.webmAlphaVerified = true;
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      throw new Error('当前媒体工具无法保留 WebM 的透明通道；可关闭透明输出或改用 PNG 序列。', { cause: error });
+    } finally {
+      await this.cleanupTemporaryOutput(outputPath, undefined);
+    }
+  }
+
+  async verifyWebmAlphaDecode(file: string, signal?: AbortSignal): Promise<string> {
+    const args = ['-nostdin', '-v', 'error', '-c:v', 'libvpx-vp9', '-i', file, '-map', '0:v:0',
+      '-vf', 'alphaextract', '-frames:v', '1', '-f', 'framemd5', 'pipe:1'];
+    const result = await this.runProcess(this.ffmpegPath, args, { signal });
+    const digest = result.stdout.match(/,\s*([a-f0-9]{32})\s*$/mu)?.[1];
+    if (result.code !== 0 || !digest || signal?.aborted) throw new Error('未能解码 WebM 文件中的透明通道。');
+    return digest;
+  }
+
+  /** Encode an already ordered, backpressured PNG stream into a task-owned staging file. */
+  async encodePngStream(request: {
+    outputPath: string; fps: number; frameCount: number; quality?: 'standard' | 'high' | 'compact'; webmAlpha?: true; videoBitrateKbps?: number;
+  }, input: Readable, signal?: AbortSignal): Promise<void> {
+    const outputPath = path.resolve(request.outputPath);
+    const extension = path.extname(outputPath).toLowerCase();
+    if (extension !== '.mp4' && extension !== '.webm') throw new Error('视频流式编码仅支持 MP4 和 WebM。');
+    await this.assertOutputWritable(outputPath);
+    await this.assertOverwriteAllowed(outputPath, false);
+    if (extension === '.webm') await this.validateWebmExecutable('libvpx-vp9', signal);
+    else await this.validateExecutable(signal);
+    if (signal?.aborted) throw this.cancelledError(this.ffmpegPath, [], null, 'SIGTERM');
+    const args = this.buildEncodeArguments({
+      ...request, outputPath, overwrite: false, framesDirectory: '', inputPipe: true,
+    });
+    const result = await this.runProcess(this.ffmpegPath, args, { input, signal });
+    if (signal?.aborted) throw this.cancelledError(this.ffmpegPath, args, result.code, result.signal, result.stderr);
+    if (result.code !== 0) throw this.mapEncodeFailure(args, result);
+    const file = await stat(outputPath);
+    if (!file.isFile() || file.size === 0) throw new Error('流式编码未生成有效文件。');
+  }
+
   private buildEncodeArguments(request: {
     framesDirectory: string;
     outputPath: string;
@@ -1364,6 +1462,10 @@ export class FFmpegAdapter {
     overwrite: boolean;
     frameCount: number;
     gifLoop?: boolean;
+    inputPipe?: boolean;
+    videoBitrateKbps?: number;
+    webmAlpha?: true;
+    quality?: 'standard' | 'high' | 'compact';
   }, palettePath?: string): readonly string[] {
     const webm = path.extname(request.outputPath).toLowerCase() === '.webm';
     const input = [
@@ -1373,10 +1475,9 @@ export class FFmpegAdapter {
       'info',
       '-framerate',
       String(request.fps),
-      '-start_number',
-      '0',
-      '-i',
-      path.join(request.framesDirectory, 'frame_%06d.png'),
+      ...(request.inputPipe
+        ? ['-f', 'image2pipe', '-c:v', 'png', '-i', 'pipe:0']
+        : ['-start_number', '0', '-i', path.join(request.framesDirectory, 'frame_%06d.png')]),
     ];
     const output = ['-frames:v', String(request.frameCount), '-an'];
     if (palettePath) {
@@ -1387,7 +1488,7 @@ export class FFmpegAdapter {
         '-i', palettePath,
         '-filter_complex_threads', '1',
         '-filter_complex',
-        '[0:v][1:v]paletteuse=dither=sierra2_4a:alpha_threshold=128',
+        '[0:v][1:v]paletteuse=dither=' + (request.quality === 'compact' ? 'bayer' : 'sierra2_4a') + ':alpha_threshold=128',
         ...output,
         '-c:v', 'gif',
         '-loop', request.gifLoop === false ? '-1' : '0',
@@ -1400,8 +1501,13 @@ export class FFmpegAdapter {
       ...output,
       '-c:v',
       webm ? 'libvpx-vp9' : 'libx264',
+      ...(request.videoBitrateKbps !== undefined ? ['-b:v', String(request.videoBitrateKbps) + 'k'] : request.quality ? ['-crf', String(webm
+        ? { high: 22, standard: 31, compact: 39 }[request.quality]
+        : { high: 17, standard: 23, compact: 30 }[request.quality]),
+        ...(webm ? ['-b:v', '0'] : [])] : []),
       '-pix_fmt',
-      'yuv420p',
+      request.webmAlpha ? 'yuva420p' : 'yuv420p',
+      ...(request.webmAlpha ? ['-auto-alt-ref', '0'] : []),
       '-r',
       String(request.fps),
       ...(webm ? [] : ['-movflags', '+faststart']),

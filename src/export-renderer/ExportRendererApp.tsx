@@ -517,11 +517,14 @@ export function ExportRendererApp(): React.JSX.Element {
       return;
     }
 
-    const outputWidth = formalRequest?.renderSettings?.width ?? 1920;
+    const settings = formalRequest?.renderSettings;
+    const outputWidth = settings?.width ?? 1920;
     const outputHeight = formalRequest?.renderSettings?.height ?? 1080;
     let outputCanvas: HTMLCanvasElement;
     try {
-      outputCanvas = resizeExportOutputCanvas(canvas, outputWidth, outputHeight);
+      outputCanvas = settings && 'fit' in settings
+        ? resizeExportOutputCanvas(canvas, outputWidth, outputHeight, settings.fit, settings.transparent, settings.background)
+        : resizeExportOutputCanvas(canvas, outputWidth, outputHeight);
     } catch (error) {
       failFrame(activeFrame, error);
       return;

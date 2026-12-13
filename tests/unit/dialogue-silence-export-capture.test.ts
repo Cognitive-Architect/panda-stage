@@ -672,6 +672,13 @@ async function flushMicrotasks(rounds = 6): Promise<void> {
   }
 }
 
+function confirmExportWorkbench(container: HTMLElement): void {
+  const form = container.querySelector<HTMLFormElement>('[data-testid="export-options-dialog"] form');
+  expect(form).not.toBeNull();
+  expect(form!.querySelector<HTMLButtonElement>('button[type="submit"]')?.disabled).toBe(false);
+  form!.dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+}
+
 async function beginPendingExport(
   analyzeDialogueSilence: (request: AssetDialogueSilenceRequest) => Promise<DialogueSilenceIntervals | null>,
 ) {
@@ -707,6 +714,8 @@ async function beginPendingExport(
   await act(async () => { root.render(createElement(EditorShell)); });
   await click(container.querySelector<HTMLButtonElement>('[data-testid="return-to-editor"]'));
   await click(container.querySelector<HTMLButtonElement>('[data-testid="quick-action-export"]'));
+  expect(selectOutput).not.toHaveBeenCalled();
+  await act(async () => { confirmExportWorkbench(container); });
   expect(selectOutput).toHaveBeenCalledTimes(1);
   expect(analyze).toHaveBeenCalledTimes(1);
   expect(analyze).toHaveBeenCalledWith({ projectRoot, assetId: AUDIO_ASSET_1, sha256: HASH_B });
@@ -823,6 +832,10 @@ describe('Issue #1220: pending dialogue silence capture for export', () => {
     expect(exportBtn).not.toBeNull();
     await act(async () => {
       exportBtn.click();
+      await flushMicrotasks();
+    });
+    await act(async () => {
+      confirmExportWorkbench(mountedContainer!);
       await flushMicrotasks();
     });
 
@@ -1133,6 +1146,7 @@ describe('Issue #1220: pending dialogue silence capture for export', () => {
       overwriteApproved: false,
     });
     await capture.clickAction('按当前内容重新导出');
+    await act(async () => { confirmExportWorkbench(capture.container); });
     expect(capture.taskStatus()).toBe('preparing');
     expect(capture.analyze).toHaveBeenCalledWith({
       projectRoot: capture.projectRoot,
@@ -1232,6 +1246,9 @@ describe('Issue #1220: pending dialogue silence capture for export', () => {
     });
     await act(async () => {
       (mountedContainer!.querySelector('[data-testid="quick-action-export"]') as HTMLButtonElement).click();
+    });
+    await act(async () => {
+      confirmExportWorkbench(mountedContainer!);
       await vi.waitFor(() => {
         expect(selectOutput).toHaveBeenCalledTimes(1);
       });

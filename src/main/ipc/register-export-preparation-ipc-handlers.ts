@@ -3,6 +3,7 @@ import {
 } from 'electron';
 import {
   type ExportPreparationSelectOutputRequest,
+  type ExportWorkbenchProbeRequestSchema,
 } from '../../shared/export-preparation-types';
 import { exportPreparationInvoke } from '../../shared/ipc/invoke/export';
 import { ExportPreparationService } from '../services/ExportPreparationService';
@@ -12,6 +13,8 @@ import { createIpcRegistrar } from './registration';
 interface ExportPreparationIpcDependencies {
   getMainWindow: () => BrowserWindow | null;
   service: ExportPreparationService;
+  probeOutput?: (request: ReturnType<typeof ExportWorkbenchProbeRequestSchema.parse>) => Promise<void>;
+  confirmReplaceOutput?: (window: BrowserWindow, canonicalPath: string) => Promise<boolean>;
   selectOutputPath: (
     window: BrowserWindow,
     request: ExportPreparationSelectOutputRequest,
@@ -22,6 +25,18 @@ export function registerExportPreparationIpcHandlers(
   dependencies: ExportPreparationIpcDependencies,
 ): () => void {
   const ipc = createIpcRegistrar();
+  ipc.handle(exportPreparationInvoke.probe, async (event, rawRequest: unknown) => {
+    assertChannelTrustedSender(event, dependencies.getMainWindow(), exportPreparationInvoke.probe.channel);
+    const request = exportPreparationInvoke.probe.request.parse(rawRequest);
+    try {
+      if (!dependencies.probeOutput) throw new Error('当前环境无法核对编码能力。');
+      await dependencies.probeOutput(request);
+      return exportPreparationInvoke.probe.response.parse({ ok: true });
+    } catch (error) {
+      const problem = error instanceof Error ? error.message.slice(0, 500) : '无法核对编码能力。';
+      return exportPreparationInvoke.probe.response.parse({ ok: false, problem });
+    }
+  });
 
   ipc.handle(
     exportPreparationInvoke.selectOutput,
@@ -35,7 +50,9 @@ export function registerExportPreparationIpcHandlers(
         exportPreparationInvoke.selectOutput.request.parse(rawRequest);
       const selectedPath = await dependencies.selectOutputPath(window, request);
       return exportPreparationInvoke.selectOutput.response.parse(
-        await dependencies.service.selectOutput(request, selectedPath),
+        await dependencies.service.selectOutput(request, selectedPath, dependencies.confirmReplaceOutput
+          ? canonicalPath => dependencies.confirmReplaceOutput!(window, canonicalPath)
+          : undefined),
       );
     },
   );

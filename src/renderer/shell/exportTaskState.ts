@@ -71,14 +71,12 @@ export function applyExportJobUpdate(
   if (current.status === 'cancelling' && update.status === 'running') {
     return current;
   }
-  const completionIssues =
-    update.status === 'completed' && update.diagnostics && update.diagnostics.length > 0
-      ? update.diagnostics.map((problem) => ({
-          location: '内嵌视频',
-          problem,
-          nextStep: '其余健康图层已正常导出；检查源视频后可重新导出。',
-        }))
-      : current.issues;
+  const videoWarnings = update.status === 'completed' ? update.diagnostics ?? [] : [];
+  const deliveryWarnings = update.status === 'completed' ? update.deliveryWarnings ?? [] : [];
+  const completionIssues = [
+    ...videoWarnings.map(problem => ({ location: '内嵌视频', problem, nextStep: '可打开输出确认成片。' })),
+    ...deliveryWarnings.map(problem => ({ location: '交付提示', problem, nextStep: '请按实际提示处理。' })),
+  ];
   return {
     ...current,
     status: update.status,
@@ -86,9 +84,12 @@ export function applyExportJobUpdate(
     completedFrames: update.completedFrames,
     totalFrames: update.totalFrames,
     ...(update.outputPath ? { outputPath: update.outputPath, incomplete: update.incomplete } : {}),
-    issues: completionIssues,
+    issues: completionIssues.length ? completionIssues : current.issues,
+    ...(update.status === 'failed' && update.recoveryPath ? { recoveryPath: update.recoveryPath } : {}),
     message:
       current.pngSequence && (update.status === 'cancelled' || update.status === 'failed') ? update.error ?? undefined
+      : update.status === 'failed' && update.recoveryPath
+        ? '导出未完成，原位置有变化。旧文件已另存，请查看下方恢复位置。'
       : update.status === 'failed'
         ? safeExportFailureMessage(
             update.originalError === undefined
@@ -98,8 +99,10 @@ export function applyExportJobUpdate(
           )
         : update.status === 'cancelled'
           ? '\u5bfc\u51fa\u5df2\u53d6\u6d88\u5e76\u5b8c\u6210\u4e34\u65f6\u5185\u5bb9\u6e05\u7406\u3002'
-          : update.status === 'completed' && update.diagnostics && update.diagnostics.length > 0
-            ? `导出完成，但有 ${update.diagnostics.length} 项内嵌视频画面缺失提示。`
+          : deliveryWarnings.length > 0
+            ? `导出完成，有 ${completionIssues.length} 项提示。`
+          : videoWarnings.length > 0
+            ? `导出完成，但有 ${videoWarnings.length} 项内嵌视频画面缺失提示。`
             : undefined,
   };
 }
@@ -120,5 +123,5 @@ export function shouldShowExportFrameProgress(task: ExportTaskState): boolean {
 }
 
 export function shouldRestoreExportTask(task: ExportTaskState): boolean {
-  return task.status !== 'idle';
+  return task.status !== 'idle' && !TERMINAL_STATUSES.has(task.status);
 }
