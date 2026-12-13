@@ -355,12 +355,15 @@ export function FlaStaticSnapshotReview({
       previewUrlsRef.current.delete(url);
       URL.revokeObjectURL(url);
     }
-    setPreviews((current) => ({
-      ...current,
-      ...(evicted && current[evicted[0]]?.status === 'supported'
-        ? { [evicted[0]]: { ...current[evicted[0]], previewUrl: undefined } } : {}),
-      [id]: { status: 'supported', previewUrl: thumbnail, sha256 },
-    }));
+    setPreviews((current) => {
+      const next = { ...current };
+      if (evicted) {
+        const previous = current[evicted[0]];
+        if (previous?.status === 'supported') next[evicted[0]] = { ...previous, previewUrl: undefined };
+      }
+      next[id] = { status: 'supported', previewUrl: thumbnail, sha256 };
+      return next;
+    });
   }, []);
 
   const markFocusedPreviewUnavailable = useCallback((candidateId: string, identityKey: string, message: string, status: 'error' | 'unsupported' | 'blank' = 'error'): void => {
