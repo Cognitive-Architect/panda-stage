@@ -243,6 +243,21 @@ describe('FLA Graphic occurrence candidate workbench', () => {
     expect(partPreview).toHaveBeenCalledTimes(1);
   });
 
+  it('imports checked Graphic occurrences serially against fresh plans and does not replay a completed item', async () => {
+    const apply = vi.fn<(plan: EditableFlaGraphicInstancePreview, unitId: string) => Promise<void>>(async () => undefined);
+    await renderWorkbench({ onImportGraphicInstance: apply });
+    await act(async () => click('fla-c03-select-current-results'));
+    await act(async () => click('fla-unified-import'));
+    expect(apply.mock.calls.map(([plan, unitId]) => [plan.generation, unitId])).toEqual([
+      [2, 'part-graphic1'], [3, 'part-graphic2'],
+    ]);
+    expect(container.querySelector('[aria-label="元件导入回执"]')?.textContent).toContain('已导入');
+    await act(async () => click('fla-c03-select-current-results'));
+    await act(async () => click('fla-unified-import'));
+    expect(apply).toHaveBeenCalledTimes(2);
+    expect(container.querySelector('[aria-label="元件导入回执"]')?.textContent).toContain('未尝试');
+  });
+
   it('uses the unified browser search and keeps the selected Main preview aligned with its occurrence', async () => {
     await renderWorkbench();
     const first = container.querySelector<HTMLButtonElement>(
@@ -252,7 +267,7 @@ describe('FLA Graphic occurrence candidate workbench', () => {
       '[data-testid="fla-graphic-instance-candidate-part-graphic2"]',
     );
     expect(container.querySelector('[data-testid="fla-c03-multi-select-toggle"]')).toBeNull();
-    expect(container.querySelectorAll('input[type="checkbox"]')).toHaveLength(0);
+    expect(container.querySelectorAll('input[type="checkbox"]')).toHaveLength(2);
     expect(container.querySelectorAll('.fla-c03-footer-actions button')).toHaveLength(1);
     expect(container.querySelector('[data-testid="fla-graphic-instance-import"]')?.textContent)
       .toBe('导入此元件');

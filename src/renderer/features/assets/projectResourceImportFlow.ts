@@ -36,6 +36,7 @@ export type CrossProjectResourceImportCommitResult =
       ok: false;
       message: string;
       outcomeUnknown?: boolean;
+      recovery?: { reason: 'rollback' | 'unknown'; residualPaths?: readonly string[] };
     };
 
 /**
@@ -99,12 +100,17 @@ export async function commitCrossProjectResourceImport(options: {
     return { ok: false, message: '请先打开目标项目。' };
   }
 
-  const lease = store.acquireProjectOperationLease({
-    projectRoot: snapshot.projectRoot,
-    projectId: snapshot.project.id,
-    revision: snapshot.revision,
-    openInstanceId,
-  });
+  let lease: ReturnType<EditorProjectStore['acquireProjectOperationLease']>;
+  try {
+    lease = store.acquireProjectOperationLease({
+      projectRoot: snapshot.projectRoot,
+      projectId: snapshot.project.id,
+      revision: snapshot.revision,
+      openInstanceId,
+    });
+  } catch (error) {
+    return { ok: false, message: error instanceof Error ? error.message : '目标工程暂不能导入。' };
+  }
 
   try {
     const response = await api.apply({
@@ -121,7 +127,14 @@ export async function commitCrossProjectResourceImport(options: {
         : {}),
     });
     if (!response.ok) {
-      return { ok: false, message: response.error.message };
+      const { code, message, residualPaths } = response.error;
+      return {
+        ok: false,
+        message,
+        ...(code === 'PROJECT_RESOURCE_ROLLBACK_FAILED' || residualPaths?.length
+          ? { recovery: { reason: 'rollback', residualPaths } }
+          : {}),
+      };
     }
     if (
       response.projectRoot !== lease.projectRoot ||
@@ -133,6 +146,7 @@ export async function commitCrossProjectResourceImport(options: {
         ok: false,
         message: '导入结果与当前打开的项目会话不匹配。请先检查目标项目，不要重复提交。',
         outcomeUnknown: true,
+        recovery: { reason: 'unknown' },
       };
     }
     if (response.savedRevision !== lease.revision) {
@@ -172,6 +186,7 @@ export async function commitCrossProjectResourceImport(options: {
       ok: false,
       message: error instanceof Error ? `导入结果无法确认：${error.message}` : '导入结果无法确认，请先检查目标项目。',
       outcomeUnknown: true,
+      recovery: { reason: 'unknown' },
     };
   } finally {
     store.releaseProjectOperationLease(lease);

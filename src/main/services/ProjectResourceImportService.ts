@@ -333,8 +333,17 @@ export class ProjectResourceImportService {
 
     const closure = collectProjectResourceClosure(session.sourceProject, [request.resource]);
     const character = option.kind === 'character' ? session.sourceProject.characters.find(({ id }) => id === option.id) : undefined;
-    const directId = option.kind === 'image' ? option.id : character?.mode === 'single-image' ? character.baseAssetId : undefined;
-    const image = closure.assets.find((asset) => asset.id === directId && asset.kind === 'image') ??
+    const animation = option.kind === 'animation'
+      ? session.sourceProject.animations.find(({ id }) => id === option.id) : undefined;
+    // The source's persisted first frame is the same image used by P2 for
+    // frame animation covers. A native Graphic may need live vector assembly;
+    // its underlying bitmap remains an explicitly labelled dependency.
+    const animationCover = animation && option.kind === 'animation' && option.animationKind !== 'fla-graphic'
+      ? animation.frames[0] : undefined;
+    const directId = option.kind === 'image' ? option.id
+      : character?.mode === 'single-image' ? character.baseAssetId : animationCover?.assetId;
+    const directImage = closure.assets.find((asset) => asset.id === directId && asset.kind === 'image' && (!animationCover || asset.sha256 === animationCover.sha256));
+    const image = directImage ??
       closure.assets.find((asset) => asset.kind === 'image' && Boolean(asset.sha256));
     if (!image?.sha256 || image.kind !== 'image') return unavailable('没有可安全读取的来源图像。');
 
@@ -346,7 +355,7 @@ export class ProjectResourceImportService {
     if (!result.ok) return unavailable('无法读取或核对来源图像。');
     const parsed = ProjectResourceImportVisualResponseSchema.safeParse({
       ok: true, bytes: result.bytes, mimeType: result.mimeType,
-      visual: image.id === directId ? 'direct' : 'dependency',
+      visual: directImage ? 'direct' : 'dependency',
     });
     return parsed.success ? parsed.data : unavailable('此图像不符合来源预览的大小或格式限制。');
   }

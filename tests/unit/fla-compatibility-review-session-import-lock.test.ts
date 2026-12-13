@@ -155,6 +155,8 @@ function inspectionIr(): AnimationImportIR {
     },
     document: { width: 1, height: 1, frameRate: 24, backgroundColor: '#fff' },
     media: [],
+    sounds: [{ id: 'bell', name: 'Bell', href: 'bell.wav', format: 'wav' }] as AnimationImportIR['sounds'],
+    videos: [{ name: 'Clip', href: 'clip.flv', width: 64, height: 64 }] as AnimationImportIR['videos'],
     timelines: [],
     compatibility: [],
     summary: { placedInstanceCount: 0, libraryOnlyMediaCount: 0 },
@@ -189,7 +191,7 @@ function snapshotCandidate() {
 
 const currentSnapshot: EditorProjectSnapshot = {
   projectRoot: 'D:\\PandaStage-Acceptance\\issue1073',
-  project: {} as EditorProjectSnapshot['project'],
+  project: { shots: [{ id: 'shot' }] } as EditorProjectSnapshot['project'],
   dirty: false,
   revision: 0,
 };
@@ -246,6 +248,12 @@ describe('FLA review session import locks', () => {
     });
     expect(button('fla-test-graphic-submit').disabled).toBe(true);
     expect(button('fla-test-ordinary-import').disabled).toBe(true);
+    await act(async () => button('fla-review-sound-tab').click());
+    expect(Array.from(document.querySelectorAll<HTMLButtonElement>('#fla-review-sound-panel button'))
+      .find(item => item.textContent === '导入声音')?.disabled).toBe(true);
+    await act(async () => button('fla-review-video-tab').click());
+    expect(Array.from(document.querySelectorAll<HTMLButtonElement>('#fla-review-video-panel button'))
+      .find(item => item.textContent === '导入视频到当前镜头')?.disabled).toBe(true);
     expect((staticStub.graphicImportingCallback as (busy: boolean) => boolean)(true)).toBe(false);
     expect(button('fla-review-cancel').disabled).toBe(false);
     await act(async () => button('fla-review-cancel').click());

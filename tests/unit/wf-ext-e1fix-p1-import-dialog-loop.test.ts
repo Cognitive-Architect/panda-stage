@@ -4,7 +4,8 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ProjectResourceImportDialog } from '../../src/renderer/features/assets/ProjectResourceImportDialog';
 import type { ProjectResourceImportOption } from '../../src/shared/project-resource-import-api';
-import type { EditorProjectSnapshot } from '../../src/renderer/stores/EditorProjectStore';
+import { buildProject } from './domain/testProject';
+import { editorProjectStore, type EditorProjectSnapshot } from '../../src/renderer/stores/EditorProjectStore';
 
 const OPTIONS: ProjectResourceImportOption[] = [
   {
@@ -105,6 +106,55 @@ describe('P1-01: ProjectResourceImportDialog empty-selection stability', () => {
       root.render(createElement(ProjectResourceImportDialog, props));
     });
   }
+
+  it('does not apply again after rollback leaves files (handles same-turn repeated clicks too)', async () => {
+    editorProjectStore.open('D:/fake-project', buildProject());
+    try {
+      const apply = vi.fn<typeof window.pandaStage.projectResourceImport.apply>(async ({ projectRoot }) => ({ ok: false, error: {
+        code: 'PROJECT_RESOURCE_ROLLBACK_FAILED', message: 'Cleanup needed', projectRoot, residualPaths: ['assets/residue.png'],
+      } }));
+      window.pandaStage.projectResourceImport.apply = apply;
+      renderDialog({ snapshot: editorProjectStore.getSnapshot() });
+      const checkbox = document.body.querySelector<HTMLInputElement>('.project-resource-import-item input')!;
+      await act(async () => checkbox.click());
+      const confirm = document.body.querySelector<HTMLButtonElement>('[data-testid="project-resource-import-confirm"]')!;
+      expect(confirm.disabled).toBe(false);
+      await act(async () => { confirm.click(); confirm.click(); });
+      expect(confirm.disabled).toBe(true);
+      expect(document.body.textContent).toContain('assets/residue.png');
+      await act(async () => confirm.click());
+      expect(apply).toHaveBeenCalledOnce();
+    } finally {
+      editorProjectStore.clear();
+    }
+  });
+
+  it('loads the actual source visual for an unfocused visible card and releases its URL on close', async () => {
+    const read = vi.fn(async () => ({ ok: true as const, visual: 'direct' as const, mimeType: 'image/png' as const,
+      bytes: new Uint8Array([137, 80, 78, 71]) }));
+    window.pandaStage.projectResourceImport.readVisual = read;
+    const revoke = vi.spyOn(URL, 'revokeObjectURL');
+    vi.stubGlobal('IntersectionObserver', class {
+      constructor(private callback: IntersectionObserverCallback) {}
+      observe(target: Element) { this.callback([{ target, isIntersecting: true } as IntersectionObserverEntry], this as unknown as IntersectionObserver); }
+      disconnect() {}
+    });
+    try {
+      renderDialog();
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+      expect(read).toHaveBeenCalledWith({ projectRoot: 'D:/fake-project', sourceToken: 'src-token',
+        resource: { kind: 'character', id: 'char-2' } });
+      const image = document.querySelector<HTMLImageElement>('[data-resource-thumbnail="character:char-2"] img');
+      expect(image?.src).toMatch(/^blob:/u);
+      expect(image?.closest('[data-focused]')?.getAttribute('data-focused')).toBe('false');
+      expect(previewCalls).toBe(0);
+      await act(async () => root.render(null));
+      expect(revoke).toHaveBeenCalledWith(image?.src);
+    } finally {
+      vi.unstubAllGlobals();
+      revoke.mockRestore();
+    }
+  });
 
   it('does not loop or call preview when the selection is empty on open', async () => {
     renderDialog();

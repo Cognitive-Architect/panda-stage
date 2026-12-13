@@ -289,7 +289,7 @@ async function run() {
   // Batch selection is always available and does not itself import.
   const bulk = await js(() => {
     const selectSupported = document.querySelector('[data-testid="fla-c03-select-current-results"]');
-    if (!(selectSupported instanceof HTMLButtonElement) || selectSupported.disabled) return false;
+    if (!(selectSupported instanceof window.HTMLButtonElement) || selectSupported.disabled) return false;
     selectSupported.click();
     return true;
   });

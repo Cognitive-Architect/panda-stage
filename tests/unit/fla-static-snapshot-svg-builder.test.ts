@@ -51,6 +51,7 @@ async function buildSyntheticFla(
     sceneLayerVisible?: boolean;
     graphicFrameCount?: number;
     graphicFrames?: readonly SyntheticGraphicFrame[];
+    secondaryFrameTag?: boolean;
     includeSceneShape?: boolean;
     includeVectorMask?: boolean;
     includeBitmapMask?: boolean;
@@ -168,6 +169,7 @@ async function buildSyntheticFla(
     <DOMTimeline name="symbolTimeline">
       <layers>
         ${timelineLayers}
+        ${options.secondaryFrameTag ? '<DOMLayer name="annotations" visible="false"><frames><DOMFrame index="3" name="alternate pose" labelType="name"><elements/></DOMFrame></frames></DOMLayer>' : ''}
       </layers>
     </DOMTimeline>
   </timeline>
@@ -663,7 +665,7 @@ describe('R1-B SVG builder: catalog discovery', () => {
     const sessionId = '00000000-0000-4000-8000-000000000196';
     const symbolNames = Array.from({ length: 137 }, (_, index) => `cast-${String(index).padStart(3, '0')}`);
     const bytes = await buildSyntheticFla({
-      includeLibrary: true, symbolNames, includeSceneShape: false,
+      includeLibrary: true, symbolNames, includeSceneShape: false, secondaryFrameTag: true,
       graphicFrames: [
         { index: 0, duration: 3 },
         { index: 3, duration: 1, label: { text: 'Rare smile', type: 'name' } },
@@ -699,6 +701,10 @@ describe('R1-B SVG builder: catalog discovery', () => {
       expect(named.total).toBe(137);
       expect(named.items).toHaveLength(9);
       expect(named.items.every(({ target }) => target.selectedFrameIndex === 3)).toBe(true);
+      const secondary = await read(true, 'alternate pose', 128);
+      expect(secondary.total).toBe(137);
+      expect(secondary.items.map(item => item.target.renderTargetId)).toEqual(named.items.map(item => item.target.renderTargetId));
+      expect(secondary.items.every(item => item.sourceFrameLabels?.includes('alternate pose'))).toBe(true);
       expect(rasterize).not.toHaveBeenCalled();
       expect(loadMedia).not.toHaveBeenCalled();
     } finally {

@@ -104,6 +104,7 @@ export const FlaRenderableTargetCatalogEntrySchema = z
     // Source-grounded directory placement. This describes how the source
     // references a target; it does not claim that a Graphic is a whole person.
     catalogRole: FlaRenderableTargetCatalogRoleSchema.optional(),
+    sourceFrameLabels: z.array(z.string().min(1).max(120)).optional(),
     // Whether the user can actually preview this target right now. If
     // false, unsupportedReason is required.
     previewSupported: z.boolean(),
@@ -153,6 +154,7 @@ export type FlaRenderableTargetDirectoryQuery = z.infer<typeof FlaRenderableTarg
 const FlaRenderableTargetDescriptorSchema = z.object({
   target: FlaRenderTargetSchema,
   catalogRole: FlaRenderableTargetCatalogRoleSchema,
+  sourceFrameLabels: z.array(z.string().min(1).max(120)).optional(),
 }).strict();
 export type FlaRenderableTargetDescriptor = z.infer<typeof FlaRenderableTargetDescriptorSchema>;
 

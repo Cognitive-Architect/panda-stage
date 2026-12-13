@@ -217,7 +217,7 @@ export function FlaStaticSnapshotReview({
       .filter((candidate) => candidate.kind === 'snapshot')
       .map((candidate) => ({
         ...candidate,
-        checked: candidate.selectable && checkedCandidateKeys.has(flaUnifiedCandidateSelectionKey(candidate)),
+        checked: checkedCandidateKeys.has(flaUnifiedCandidateSelectionKey(candidate)),
       })),
     [candidateContext, candidateSelection.focusedCandidateId, checkedCandidateKeys, entries, previews],
   );
@@ -306,7 +306,7 @@ export function FlaStaticSnapshotReview({
   }).length;
 
   const currentSelectableKeys = useMemo(
-    () => new Set(candidates.filter((candidate) => candidate.selectable).map(flaUnifiedCandidateSelectionKey)),
+    () => new Set(candidates.filter((candidate) => candidate.selectable || candidate.discovered).map(flaUnifiedCandidateSelectionKey)),
     [candidates],
   );
 
@@ -739,15 +739,27 @@ export function FlaStaticSnapshotReview({
     };
   }, [active, deferPreviewScan, effectiveFocusedCandidateIdentityKey, effectiveFocusedCandidateKey, focusedEntry, focusedStatus?.sha256, focusedStatus?.status, markFocusedPreviewUnavailable, onDemandEntries, phase, previewRetry, rememberThumbnail, sessionId, updateFocusedPreview]);
 
-  const nearby = useMemo(() => new Set(viewportCandidateIdentities), [viewportCandidateIdentities]);
+  // Keep the active viewport below the cache limit so scrolling can restore
+  // images without evicting each other in a perpetual retry loop.
+  const nearby = useMemo(() => new Set(viewportCandidateIdentities?.slice(0, 80)), [viewportCandidateIdentities]);
+  const failedThumbnailLoads = useRef(new Set<string>());
+  useEffect(() => {
+    for (const id of failedThumbnailLoads.current) {
+      const candidate = candidates.find((value) => value.id === id);
+      if (!candidate || !nearby.has(candidate.identityKey)) failedThumbnailLoads.current.delete(id);
+    }
+  }, [candidates, nearby]);
   const upcoming = active && !importLocked && phase === 'ready' &&
       (!focusedEntry?.unchecked || focusedPreviewForEntry?.status === 'ready' ||
        focusedStatus?.status === 'blank' || focusedStatus?.status === 'unsupported' || focusedStatus?.status === 'error')
-    ? candidates.find((candidate) => candidate.kind === 'snapshot' && candidate.discovered && candidate.unscanned &&
+    ? candidates.find((candidate) => candidate.kind === 'snapshot' && candidate.discovered &&
+      (candidate.unscanned || (candidate.preview.status === 'verified' && !candidate.preview.previewUrl &&
+        !failedThumbnailLoads.current.has(candidate.id))) &&
       candidate.id !== effectiveFocusedCandidateKey && nearby.has(candidate.identityKey))
     : undefined;
   const upcomingEntry = upcoming ? entryByKey.get(upcoming.id) : undefined;
   const upcomingKey = upcoming?.id;
+  const checkedThumbnailSha = upcoming?.preview.status === 'verified' ? upcoming.preview.sha256 : undefined;
   useEffect(() => {
     if (!upcomingKey || !upcomingEntry) return;
     let disposed = false;
@@ -764,6 +776,11 @@ export function FlaStaticSnapshotReview({
     }).then(async (result) => {
       if (disposed || result.skipped) return;
       if (result.response?.ok && result.response.bytes && !result.cleanupError) {
+        if (checkedThumbnailSha && result.response.sha256 !== checkedThumbnailSha) {
+          failedThumbnailLoads.current.add(upcomingKey);
+          setPreviews(current => ({ ...current, [upcomingKey]: { status: 'error', reason: '候选图像发生变化，请重新检查。' } }));
+          return;
+        }
         const url = await createCandidateThumbnailUrl(result.response.bytes);
         if (disposed) URL.revokeObjectURL(url);
         else rememberThumbnail(upcomingKey, url, result.response.sha256);
@@ -771,12 +788,23 @@ export function FlaStaticSnapshotReview({
       }
       const error = result.response && !result.response.ok ? result.response.error : null;
       if (error?.code === 'RENDER_CANCELLED') return;
+      if (checkedThumbnailSha) {
+        failedThumbnailLoads.current.add(upcomingKey);
+        setPreviews(current => ({ ...current }));
+        return;
+      }
       setPreviews((current) => ({ ...current, [upcomingKey]: {
         status: error?.code === 'TARGET_EMPTY' ? 'blank' : error?.code === 'TARGET_UNSUPPORTED' ? 'unsupported' : 'error',
         reason: error?.message ?? '缩略图读取失败，可以重新检查。',
       } }));
     }).catch(() => {
-      if (!disposed) setPreviews((current) => ({ ...current, [upcomingKey]: {
+      if (disposed) return;
+      if (checkedThumbnailSha) {
+        failedThumbnailLoads.current.add(upcomingKey);
+        setPreviews(current => ({ ...current }));
+        return;
+      }
+      setPreviews((current) => ({ ...current, [upcomingKey]: {
         status: 'error', reason: '缩略图读取失败，可以重新检查。',
       } }));
     });
@@ -786,7 +814,7 @@ export function FlaStaticSnapshotReview({
         format: 'fla-static-snapshot-cancel', version: 1, requestId,
       }).catch(() => undefined);
     };
-  }, [rememberThumbnail, sessionId, upcomingEntry, upcomingKey]);
+  }, [checkedThumbnailSha, rememberThumbnail, sessionId, upcomingEntry, upcomingKey]);
 
   const toggleCandidate = (entry: FlaRenderableTargetCatalogEntry): void => {
     if (phase !== 'ready' || importLocked) return;
@@ -829,14 +857,15 @@ export function FlaStaticSnapshotReview({
     )).map((item) => ({
       ...item,
       status: 'failed' as const,
-      message: '候选预览或帧身份已变化；请重新检查并明确选择后再导入。',
+      message: candidates.find(candidate => flaUnifiedCandidateSelectionKey(candidate) === item.key)?.preview.reason ??
+        '候选预览或帧身份已变化；请重新检查并明确选择后再导入。',
     }));
 
     if (selectedForImport.length === 0) {
       return {
         items: missingItems,
         snapshot: currentSnapshot,
-        stopFollowingRoutes: missingItems.length > 0,
+        stopFollowingRoutes: false,
       };
     }
 
@@ -1559,7 +1588,7 @@ export async function runFlaStaticSnapshotBatchImport(options: {
     finalProject: currentProject,
     finalRevision: currentRevision,
     cancelled,
-    ...(stopAfterFailure && (!recovery || (recovery.residualPaths?.length ?? 0) > 0) ? { requiresRecovery: true } : {}),
+    ...(stopAfterFailure && (!recovery || recovery.code === 'ROLLBACK_FAILED' || (recovery.residualPaths?.length ?? 0) > 0) ? { requiresRecovery: true } : {}),
     ...(recovery ? { recovery } : {}),
   };
 }

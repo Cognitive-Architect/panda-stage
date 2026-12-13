@@ -206,7 +206,7 @@ export function FlaUnifiedWorkbench({
       if (anchor < 0) rangeAnchor.current = candidate.identityKey;
     } else {
       rangeAnchor.current = candidate.identityKey;
-      if (selectionEnabled && (event.ctrlKey || event.metaKey) && candidate.selectable) {
+      if (selectionEnabled && (event.ctrlKey || event.metaKey) && (candidate.selectable || candidate.checked)) {
         onToggleCandidate(candidate, !candidate.checked);
       }
     }
@@ -444,6 +444,7 @@ export function FlaUnifiedWorkbench({
                       </small>
                       {statusLabel ? (
                         <small
+                          title={candidate.preview.reason}
                           data-status={candidate.preview.status}
                           data-testid={isUnfocusedSequenceRender ? `fla-c03-sequence-progress-${candidate.id}` : undefined}
                         >
@@ -457,7 +458,7 @@ export function FlaUnifiedWorkbench({
                       <input
                         aria-label={`选择 ${fullItemLabel}`}
                         checked={candidate.checked}
-                        disabled={!candidate.selectable || locked}
+                        disabled={(!candidate.selectable && !candidate.checked) || locked}
                         onChange={(event) => {
                           rangeAnchor.current = candidate.identityKey;
                           onToggleCandidate(candidate, event.currentTarget.checked);

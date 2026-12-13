@@ -413,6 +413,31 @@ function createGraphicSourceProject(): {
 }
 
 describe('ProjectResourceImportPlanner', () => {
+  it('distinguishes safe failures, rollback residue, and a lost acknowledgement at the import boundary', async () => {
+    const store = new EditorProjectStore();
+    store.open('target.pandastage', makeBaseProject({ name: 'Target' }));
+    const snapshot = store.getSnapshot();
+    const options = {
+      sourceToken: randomUUID(),
+      resources: [{ kind: 'image' as const, id: randomUUID() }],
+      reuseIdenticalAssets: false,
+      store,
+    };
+    const safe = await commitCrossProjectResourceImport({ ...options, api: { apply: async request => ({
+      ok: false, error: { code: 'PROJECT_RESOURCE_TARGET_STALE', message: 'Refresh', projectRoot: request.projectRoot },
+    }) } });
+    expect(safe).toEqual({ ok: false, message: 'Refresh' });
+    const rollback = await commitCrossProjectResourceImport({ ...options, api: { apply: async request => ({
+      ok: false, error: { code: 'PROJECT_RESOURCE_ROLLBACK_FAILED', message: 'Cleanup needed',
+        projectRoot: request.projectRoot, residualPaths: ['assets/residue.png'] },
+    }) } });
+    expect(rollback).toMatchObject({ ok: false, recovery: { reason: 'rollback', residualPaths: ['assets/residue.png'] } });
+    const unknown = await commitCrossProjectResourceImport({ ...options, api: { apply: async () => { throw new Error('Receipt lost'); } } });
+    expect(unknown).toMatchObject({ ok: false, outcomeUnknown: true, recovery: { reason: 'unknown' } });
+    expect(store.getSnapshot()).toBe(snapshot);
+    expect(store.undo()).toBe(false);
+  });
+
   it('collects complete forward dependency closure for a Graphic character, background, and prop with shared dependency deduplication', () => {
     const src = createGraphicSourceProject();
     // Selecting BOTH the character and the Graphic it already depends on must deduplicate the Graphic and all its assets.

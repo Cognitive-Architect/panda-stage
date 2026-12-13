@@ -2815,7 +2815,7 @@ export async function buildRenderableTargetDirectory(
       };
       const catalogRole = referencedFrames.get(symbol.sourceLibraryItemName)?.has(frameIndex)
         ? 'scene-referenced-graphic' : 'graphic-state';
-      entries.push({ descriptor: { target, catalogRole }, searchText: [
+      entries.push({ descriptor: { target, catalogRole, ...(names.size ? { sourceFrameLabels: [...names] } : {}) }, searchText: [
         symbol.userLabel, symbol.sourceLibraryItemName, ...names, `第 ${frameIndex + 1} 帧`,
       ].join(' ').toLocaleLowerCase('en-US') });
     }

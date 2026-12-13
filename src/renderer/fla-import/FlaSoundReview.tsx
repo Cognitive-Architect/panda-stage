@@ -2,10 +2,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { FlaInspectionIR, FlaSoundMetadata } from '../../shared/fla-import-api';
 import type { AssetImportResponse } from '../../shared/asset-import-api';
 import type { FlaSoundTimelineDiagnostic, FlaSoundTimelineImportResponse } from '../../shared/fla-sound-api';
-import type { EditorProjectSnapshot } from '../stores/EditorProjectStore';
+import { editorProjectStore, type EditorProjectSnapshot } from '../stores/EditorProjectStore';
 import { shotStore } from '../stores/shotStore';
 import { Button } from '../ui/Button';
 import { FlaMediaBrowser } from './FlaMediaBrowser';
+import { describeFlaSeriesStatus, runFlaWorkbenchSeries, type FlaSeriesResult } from './fla-workbench-series';
 
 export function FlaSoundReview({
   sessionId,
@@ -17,6 +18,8 @@ export function FlaSoundReview({
   importing,
   createPreviewUrl,
   onImporting,
+  writeLocked = false,
+  onRecoveryRequired,
   onImported,
   onSceneTimelineImported,
 }: {
@@ -28,7 +31,9 @@ export function FlaSoundReview({
   snapshot: EditorProjectSnapshot | null;
   importing: boolean;
   createPreviewUrl: (bytes: Uint8Array<ArrayBuffer>, mimeType: string) => string;
-  onImporting: (importing: boolean) => void;
+  onImporting: (importing: boolean) => boolean | void;
+  writeLocked?: boolean;
+  onRecoveryRequired?: (message: string) => void;
   onImported: (response: AssetImportResponse) => Promise<void>;
   onSceneTimelineImported?: (response: FlaSoundTimelineImportResponse) => void;
 }): React.JSX.Element {
@@ -37,6 +42,7 @@ export function FlaSoundReview({
   const [url, setUrl] = useState<string>();
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const [receipt, setReceipt] = useState<FlaSeriesResult[]>([]);
   const [imported, setImported] = useState<Set<string>>(() => new Set());
   const [selectedTimelineIndex, setSelectedTimelineIndex] = useState(0);
   const [timelineStatus, setTimelineStatus] = useState('');
@@ -86,8 +92,8 @@ export function FlaSoundReview({
     setLoading(false);
   }, [enabled, releasePreview]);
 
-  async function preview(): Promise<void> {
-    if (!selected || !enabled) return;
+  async function preview(soundId = selectedId): Promise<void> {
+    if (!soundId || !enabled) return;
     releasePreview();
     setError('');
     setUrl(undefined);
@@ -95,10 +101,10 @@ export function FlaSoundReview({
     const requestId = crypto.randomUUID();
     active.current = { requestId };
     try {
-      const response = await window.pandaStage.fla.previewSound({ sessionId, requestId, soundId: selected.id });
+      const response = await window.pandaStage.fla.previewSound({ sessionId, requestId, soundId });
       if (active.current?.requestId !== requestId) return;
       if (!response.ok) throw new Error(response.error.message);
-      setDurations((current) => ({ ...current, [selected.id]: response.durationMs }));
+      setDurations((current) => ({ ...current, [soundId]: response.durationMs }));
       const objectUrl = createPreviewUrl(response.bytes, response.mimeType);
       active.current.url = objectUrl;
       setUrl(objectUrl);
@@ -111,39 +117,54 @@ export function FlaSoundReview({
     }
   }
 
-  async function importSound(): Promise<void> {
-    if (!selected || !snapshot || importing) return;
+  async function importSounds(ids: readonly string[]): Promise<void> {
+    if (!ids.length || !snapshot || importing || writeLocked || !enabled) return;
+    if (onImporting(true) === false) return;
     setError('');
-    onImporting(true);
+    setReceipt([]);
+    const openInstance = editorProjectStore.getProjectInstanceId();
     try {
-      const response = await window.pandaStage.fla.importSound({
-        sessionId,
-        soundId: selected.id,
-        projectRoot: snapshot.projectRoot,
-        project: snapshot.project,
-        baseRevision: snapshot.revision,
+      const results = await runFlaWorkbenchSeries(ids, id => sounds.find(value => value.id === id)?.name ?? id, async soundId => {
+        if (imported.has(soundId)) return { status: 'duplicate' };
+        const current = editorProjectStore.getSnapshot();
+        if (!current || editorProjectStore.getProjectInstanceId() !== openInstance ||
+            current.project.id !== snapshot.project.id || current.projectRoot !== snapshot.projectRoot) {
+          return { status: 'failed', recovery: true, message: '目标工程会话已变化。' };
+        }
+        const response = await window.pandaStage.fla.importSound({
+          sessionId, soundId, projectRoot: current.projectRoot, project: current.project, baseRevision: current.revision,
+        });
+        if (!response.ok) {
+          const { code, message, residualPaths } = response.error;
+          return { status: 'failed', message: [message, ...(residualPaths ?? [])].join('；'),
+            recovery: code === 'ASSET_IMPORT_ROLLBACK_FAILED' || Boolean(residualPaths?.length) };
+        }
+        if (response.status !== 'completed') return { status: 'not-attempted', message: '未完成导入。' };
+        if (editorProjectStore.getProjectInstanceId() !== openInstance) {
+          return { status: 'failed', recovery: true, message: '目标工程已切换，未应用迟到的声音回执。' };
+        }
+        await onImported(response);
+        const result = response.results[0];
+        if (!result) return { status: 'failed', recovery: true, message: '声音导入未返回正式回执。' };
+        if (result.status !== 'imported' && result.status !== 'duplicate') return { status: 'failed', message: result.message };
+        setImported(value => new Set(value).add(soundId));
+        return { status: result.status };
       });
-      await onImported(response);
-      if (!response.ok) throw new Error(response.error.message);
-      if (response.status !== 'completed') return;
-      const result = response.results[0];
-      if (!result || (result.status !== 'imported' && result.status !== 'duplicate')) {
-        throw new Error(result?.message ?? '未能导入所选声音。');
-      }
-      setImported((current) => new Set(current).add(selected.id));
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : '未能导入所选声音。');
+      const recovery = results.find(item => item.recovery);
+      if (recovery) onRecoveryRequired?.(recovery.message ?? '声音导入结果无法确认。');
+      setReceipt(results);
     } finally {
       onImporting(false);
     }
   }
 
   async function importSceneTimeline(): Promise<void> {
-    if (!snapshot || !targetShotId || importing || scenesWithSound.length === 0) return;
+    if (!snapshot || !targetShotId || importing || writeLocked || !enabled || scenesWithSound.length === 0) return;
+    if (onImporting(true) === false) return;
     setError('');
     setTimelineStatus('');
     setTimelineDiagnostics([]);
-    onImporting(true);
+    const openInstance = editorProjectStore.getProjectInstanceId();
     try {
       const response = await window.pandaStage.fla.importSceneSoundTimeline({
         sessionId,
@@ -153,8 +174,19 @@ export function FlaSoundReview({
         project: snapshot.project,
         baseRevision: snapshot.revision,
       });
+      if (!response.ok) {
+        const { code, message, residualPaths } = response.error;
+        if (code === 'ASSET_IMPORT_ROLLBACK_FAILED' || residualPaths?.length) {
+          onRecoveryRequired?.([message, ...(residualPaths ?? [])].join('；'));
+        }
+        setError(message);
+        return;
+      }
+      if (editorProjectStore.getProjectInstanceId() !== openInstance) {
+        onRecoveryRequired?.('目标工程已切换，未应用迟到的场景原声回执。');
+        return;
+      }
       onSceneTimelineImported?.(response);
-      if (!response.ok) throw new Error(response.error.message);
       setTimelineDiagnostics(response.diagnostics);
       setTimelineStatus(
         response.createdClipIds.length > 0
@@ -162,7 +194,7 @@ export function FlaSoundReview({
           : '未生成可放置的原声片段。',
       );
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : '未能恢复场景原声。');
+      onRecoveryRequired?.(cause instanceof Error ? cause.message : '场景原声导入结果无法确认。');
     } finally {
       onImporting(false);
     }
@@ -175,6 +207,10 @@ export function FlaSoundReview({
         detail: durations[sound.id] === undefined ? undefined : `${(durations[sound.id]! / 1000).toFixed(1)} 秒` }))}
       focusedId={selectedId}
       disabled={importing}
+      writeLocked={writeLocked || !snapshot}
+      onPreview={id => void preview(id)}
+      onDismissPreview={() => { releasePreview(); setUrl(undefined); setLoading(false); }}
+      onImportSelected={importSounds}
       onFocus={(id) => {
         if (id === selectedId) return;
         releasePreview();
@@ -194,8 +230,8 @@ export function FlaSoundReview({
             } else void preview();
           }}>{loading ? '取消试听' : '试听'}</Button>
         )}
-        <Button type="button" disabled={!snapshot || !selected || importing || imported.has(selectedId)}
-          onClick={() => void importSound()}>
+        <Button type="button" disabled={!snapshot || !selected || importing || writeLocked || imported.has(selectedId)}
+          onClick={() => void importSounds(selected ? [selected.id] : [])}>
           {imported.has(selectedId) ? '已入库' : importing ? '正在导入…' : '导入声音'}
         </Button>
       </div>
@@ -217,7 +253,7 @@ export function FlaSoundReview({
           <Button
             type="button"
             variant="secondary"
-            disabled={!snapshot || !targetShotId || importing}
+            disabled={!snapshot || !targetShotId || importing || writeLocked}
             onClick={() => void importSceneTimeline()}
           >
             恢复场景原声到当前镜头
@@ -232,6 +268,8 @@ export function FlaSoundReview({
           ) : null}
         </div>
       ) : null}
+      {receipt.length ? <ul aria-label="声音导入回执">{receipt.map((item, index) =>
+        <li key={index}>{item.label}：{describeFlaSeriesStatus(item.status)}{item.message ? ` · ${item.message}` : ''}</li>)}</ul> : null}
       {error ? <p role="alert">{error}</p> : null}
     </FlaMediaBrowser>
   );

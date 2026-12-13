@@ -956,6 +956,7 @@ export function FlaFrameSequenceReview({
         items: selectedItems.map((item) => ({ ...item, status: 'failed' as const, message: response.error.message })),
         snapshot: currentSnapshot,
         stopFollowingRoutes: true,
+        requiresRecovery: response.error.code === 'ROLLBACK_FAILED' || Boolean(response.error.residualPaths?.length),
       };
     } catch (error) {
       const message = error instanceof Error ? error.message : '序列导入失败，结果无法确认。';

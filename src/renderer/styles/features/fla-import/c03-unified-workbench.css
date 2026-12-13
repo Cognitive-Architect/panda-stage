@@ -1522,7 +1522,7 @@
 }
 
 .fla-media-browser {
-  grid-template-columns: minmax(190px, 36%) minmax(0, 1fr);
+  grid-template-columns: minmax(0, var(--fla-browser-percent, 36%)) 7px minmax(0, 1fr);
 }
 
 .fla-media-candidates {
@@ -1531,7 +1531,7 @@
 
 .fla-media-candidates .fla-c03-candidate {
   min-height: 44px;
-  grid-template-columns: minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr) auto;
 }
 
 .fla-media-candidates .fla-c03-candidate-focus {
@@ -1570,4 +1570,13 @@
   width: min(50%, 90px);
   min-width: 0;
   margin: 0;
+}
+
+.fla-media-tools { display: flex; align-items: center; flex-wrap: wrap; gap: var(--ui-space-2); }
+.fla-media-tools .fla-c03-search { flex: 1 1 120px; }
+
+.fla-c03-header:has(.fla-c03-recovery-notice) { flex-wrap: wrap; }
+.fla-c03-recovery-notice { flex-basis: 100%; margin: 0; overflow-wrap: anywhere; }
+@media (max-width: 700px) {
+  .fla-media-browser { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(160px, 0.7fr) minmax(230px, 1fr); }
 }

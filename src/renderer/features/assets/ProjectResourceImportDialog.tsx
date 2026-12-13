@@ -13,6 +13,7 @@ import {
   describeCrossProjectImportResult,
   type CrossProjectResourceImportCommitResult,
 } from './projectResourceImportFlow';
+import { useProjectResourceThumbnails } from './useProjectResourceThumbnails';
 import { ResourceBrowserDivider } from './ResourceBrowserDivider';
 import './project-resource-import-dialog.css';
 
@@ -156,9 +157,15 @@ export function ProjectResourceImportDialog({
   const scroll = useRef<Partial<Record<ResourceCategory, number>>>({});
   const rangeAnchor = useRef<string | null>(null);
   const [selectedOnly, setSelectedOnly] = useState(false);
+  const [selectedKeys, setSelectedKeys] = useState<Set<string>>(
+    () => new Set(),
+  );
+
   const [choosing, setChoosing] = useState(false);
   const [cannotContinue, setCannotContinue] = useState(false);
-  const [outcomeUnknown, setOutcomeUnknown] = useState(false);
+  const [recovery, setRecovery] = useState<Extract<CrossProjectResourceImportCommitResult, { ok: false }>['recovery']>();
+  const outcomeUnknown = recovery !== undefined;
+  const confirmPending = useRef(false);
   const [processed, setProcessed] = useState<Set<string>>(() => new Set());
   const [receipt, setReceipt] = useState('');
   const [visual, setVisual] = useState<{ key: string; url?: string; dependency?: boolean; message?: string } | null>(null);
@@ -171,6 +178,14 @@ export function ProjectResourceImportDialog({
   const openInstanceId = editorProjectStore.getProjectInstanceId();
   const visualKey = focusKey ? JSON.stringify([session.sourceToken, focusKey, snapshot.revision, openInstanceId]) : null;
   const currentVisual = visual && visual.key === visualKey ? visual : null;
+  const displayedItems = useMemo(() => selectedOnly
+    ? session.items.filter(item => selectedKeys.has(optionKey(item))) : listed,
+  [listed, selectedKeys, selectedOnly, session.items]);
+  const thumbnails = useProjectResourceThumbnails({
+    grid, items: displayedItems, projectRoot: snapshot.projectRoot,
+    scope: JSON.stringify([session.sourceToken, snapshot.projectRoot, snapshot.revision, openInstanceId, cannotContinue]),
+    sourceToken: session.sourceToken, enabled: !cannotContinue,
+  });
 
   useLayoutEffect(() => {
     if (grid.current) grid.current.scrollTop = scroll.current[category] ?? 0;
@@ -200,9 +215,6 @@ export function ProjectResourceImportDialog({
     };
   }, [cannotContinue, focus, session.sourceToken, snapshot.projectRoot, visualKey]);
 
-  const [selectedKeys, setSelectedKeys] = useState<Set<string>>(
-    () => new Set(),
-  );
   const [reuseIdenticalAssets, setReuseIdenticalAssets] = useState(false);
   const [reuseChoiceByKey, setReuseChoiceByKey] = useState<
     Record<string, ProjectResourceImportReuseChoice>
@@ -405,12 +417,13 @@ export function ProjectResourceImportDialog({
     // source/target session, selection and reuse configuration.
     if (
       selectedResources.length === 0 ||
-      committing || cannotContinue || outcomeUnknown ||
+      committing || confirmPending.current || cannotContinue || outcomeUnknown ||
       !currentPreview ||
       currentPreview.issues.length > 0
     ) {
       return;
     }
+    confirmPending.current = true;
     setCommitting(true);
     setError(null);
     const result = await commitCrossProjectResourceImport({
@@ -423,7 +436,8 @@ export function ProjectResourceImportDialog({
     setCommitting(false);
     if (!result.ok) {
       setError(result.message);
-      setOutcomeUnknown(Boolean(result.outcomeUnknown));
+      setRecovery(result.recovery);
+      if (!result.recovery) confirmPending.current = false;
       return;
     }
     setReceipt(describeCrossProjectImportResult(result));
@@ -438,6 +452,7 @@ export function ProjectResourceImportDialog({
     } else {
       setCannotContinue(true);
     }
+    confirmPending.current = false;
     onImported(result);
   };
 
@@ -522,11 +537,12 @@ export function ProjectResourceImportDialog({
                   addRange(listed);
                 }
               }}>
-              {(selectedOnly ? session.items.filter((item) => selectedKeys.has(optionKey(item))) : listed).map((item) => {
+              {displayedItems.map((item) => {
                 const key = optionKey(item);
                 const Icon = resourceIcon(item);
+                const thumbnail = thumbnails.get(key);
                 return (
-                  <li className="project-resource-import-item project-import-card" data-focused={focusKey === key} key={key}>
+                  <li className="project-resource-import-item project-import-card" data-focused={focusKey === key} data-resource-thumbnail={key} key={key}>
                     <button type="button" className="project-import-card-focus" aria-pressed={focusKey === key}
                       onDoubleClick={(event) => {
                         if (committing || event.ctrlKey || event.shiftKey || event.metaKey) return;
@@ -545,7 +561,9 @@ export function ProjectResourceImportDialog({
                         if (!event.shiftKey || !rangeAnchor.current) rangeAnchor.current = key;
                         setBrowse((value) => ({ ...value, [category]: { ...value[category], focus: key } }));
                       }}>
-                      {focusKey === key && currentVisual?.url ? <img src={currentVisual.url} alt="" /> : <Icon aria-hidden="true" size={20} />}
+                      {thumbnail ? <img src={thumbnail.url} alt={thumbnail.dependency ? '来源依赖图' : ''}
+                        title={thumbnail.dependency ? '依赖图，不是组合预览' : undefined} decoding="async" />
+                        : <Icon aria-hidden="true" size={20} />}
                       <span className="project-resource-import-item-main">
                         <strong className="project-resource-import-item-name" title={item.name}>{item.name}</strong>
                         <small>{optionTypeLabel(item)}{processed.has(key) ? ' · 已处理' : ''}</small>
@@ -579,7 +597,12 @@ export function ProjectResourceImportDialog({
               <button type="button" onClick={() => void chooseAgain()} disabled={choosing}>重新选择来源</button>
             </div>
           ) : outcomeUnknown ? (
-            <p>请先检查目标工程和已保存结果。此会话已停止提交。</p>
+            <div>
+              <p>{recovery?.reason === 'rollback' ? '清理未完成。请先核对目标工程及残留文件。' : '请先检查目标工程和已保存结果。'}此会话已停止提交。</p>
+              {recovery?.residualPaths?.length ? <details><summary>查看残留文件</summary><ul>
+                {recovery.residualPaths.map((path) => <li key={path}>{path}</li>)}
+              </ul></details> : null}
+            </div>
           ) : selectedResources.length === 0 ? (
             <div>勾选需要复用的角色、Graphic、背景或道具以预览依赖。</div>
           ) : previewPending ? (

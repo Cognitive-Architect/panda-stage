@@ -111,6 +111,9 @@ export async function importFlaEmbeddedVideoToEditor(
     if (!response.ok) {
       return response;
     }
+    if (response.baseRevision !== lease.revision || response.project.id !== lease.projectId) {
+      throw new Error('视频已提交，但回执不属于当前工程版本。请核对已保存结果。');
+    }
 
     store.acceptSavedProjectCommand(
       lease,

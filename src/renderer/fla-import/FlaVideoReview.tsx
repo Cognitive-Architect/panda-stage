@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { FlaVideoMetadata } from '../../shared/fla-import-api';
-import type { EditorProjectSnapshot } from '../stores/EditorProjectStore';
+import { editorProjectStore, type EditorProjectSnapshot } from '../stores/EditorProjectStore';
 import { shotStore } from '../stores/shotStore';
 import { importFlaEmbeddedVideoToEditor } from '../features/fla-import/importFlaEmbeddedVideo';
 import { Button } from '../ui/Button';
 import { FlaMediaBrowser } from './FlaMediaBrowser';
+import { describeFlaSeriesStatus, runFlaWorkbenchSeries, type FlaSeriesResult } from './fla-workbench-series';
 
 export function FlaVideoReview({
   sessionId,
@@ -13,13 +14,17 @@ export function FlaVideoReview({
   snapshot,
   importing,
   onImporting,
+  writeLocked = false,
+  onRecoveryRequired,
 }: {
   sessionId: string;
   enabled?: boolean;
   videos: readonly FlaVideoMetadata[];
   snapshot: EditorProjectSnapshot | null;
   importing: boolean;
-  onImporting: (importing: boolean) => void;
+  onImporting: (importing: boolean) => boolean | void;
+  writeLocked?: boolean;
+  onRecoveryRequired?: (message: string) => void;
 }): React.JSX.Element {
   const [selectedName, setSelectedName] = useState(videos[0]?.name ?? '');
   const [settings, setSettings] = useState<Record<string, { playbackMode: 'play-once' | 'loop' | 'single-frame'; includeAudio: boolean }>>({});
@@ -43,14 +48,14 @@ export function FlaVideoReview({
     setPreview(null);
     setPreviewLoading(false);
   }, [enabled, releasePreview]);
-  const [error, setError] = useState('');
+  const [receipt, setReceipt] = useState<FlaSeriesResult[]>([]);
   const [diagnostics, setDiagnostics] = useState<readonly string[]>([]);
   const [importedNames, setImportedNames] = useState<Set<string>>(() => new Set());
   const selected = videos.find((video) => video.name === selectedName) ?? videos[0];
   const targetShotId = shotStore.getCurrentShotId() ?? snapshot?.project.shots[0]?.id ?? null;
 
-  async function startPreview(mode: 'video' | 'frame'): Promise<void> {
-    if (!selected || !enabled) return;
+  async function startPreview(mode: 'video' | 'frame', videoName = selected?.name): Promise<void> {
+    if (!videoName || !enabled) return;
     releasePreview();
     const operation: { id: string; url?: string } = { id: crypto.randomUUID() };
     active.current = operation;
@@ -59,7 +64,7 @@ export function FlaVideoReview({
     setPreviewLoading(true);
     try {
       const result = await window.pandaStage.fla.previewVideo({
-        sessionId, requestId: operation.id, videoName: selected.name, mode,
+        sessionId, requestId: operation.id, videoName, mode,
       });
       if (active.current !== operation) return;
       if (!result.ok) {
@@ -76,27 +81,35 @@ export function FlaVideoReview({
     }
   }
 
-  async function importVideo(): Promise<void> {
-    if (!selected || !snapshot || !targetShotId || importing) return;
-    setError('');
+  async function importVideos(names: readonly string[], allowRepeat = false): Promise<void> {
+    if (!names.length || !snapshot || !targetShotId || importing || writeLocked || !enabled) return;
+    if (onImporting(true) === false) return;
     setDiagnostics([]);
-    onImporting(true);
+    setReceipt([]);
+    const openInstance = editorProjectStore.getProjectInstanceId();
     try {
-      const response = await importFlaEmbeddedVideoToEditor({
-        sessionId,
-        videoName: selected.name,
-        shotId: targetShotId,
-        playbackMode,
-        includeAudio,
+      const results = await runFlaWorkbenchSeries(names, name => name, async videoName => {
+        if (!allowRepeat && importedNames.has(videoName)) return { status: 'not-attempted', message: '此前已导入；可单独选择再次插入。' };
+        const current = editorProjectStore.getSnapshot();
+        if (!current || editorProjectStore.getProjectInstanceId() !== openInstance ||
+            current.project.id !== snapshot.project.id || current.projectRoot !== snapshot.projectRoot) {
+          return { status: 'failed', recovery: true, message: '目标工程会话已变化。' };
+        }
+        const option = settings[videoName] ?? { playbackMode: 'play-once', includeAudio: true };
+        const response = await importFlaEmbeddedVideoToEditor({
+          sessionId, videoName, shotId: targetShotId, ...option,
+        });
+        if (!response.ok) {
+          const { message, residualPaths } = response.error;
+          return { status: 'failed', message: [message, ...(residualPaths ?? [])].join('；'), recovery: Boolean(residualPaths?.length) };
+        }
+        setDiagnostics(value => [...value, ...(response.diagnostics ?? [])]);
+        setImportedNames(value => new Set(value).add(videoName));
+        return { status: 'imported' };
       });
-      if (!response.ok) {
-        setError(response.error.message);
-        return;
-      }
-      setDiagnostics(response.diagnostics ?? []);
-      setImportedNames((current) => new Set(current).add(selected.name));
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : '未能导入所选嵌入视频。');
+      const recovery = results.find(item => item.recovery);
+      if (recovery) onRecoveryRequired?.(recovery.message ?? '嵌入视频导入结果无法确认。');
+      setReceipt(results);
     } finally {
       onImporting(false);
     }
@@ -109,13 +122,16 @@ export function FlaVideoReview({
         detail: video.width > 0 && video.height > 0 ? `${video.width} × ${video.height}` : undefined }))}
       focusedId={selectedName}
       disabled={importing}
+      writeLocked={writeLocked || !snapshot || !targetShotId}
+      onPreview={name => void startPreview('video', name)}
+      onDismissPreview={() => { releasePreview(); setPreview(null); setPreviewLoading(false); }}
+      onImportSelected={importVideos}
       onFocus={(name) => {
         if (name === selectedName) return;
         releasePreview();
         setPreview(null);
         setPreviewLoading(false);
         setPreviewError('');
-        setError('');
         setDiagnostics([]);
         setSelectedName(name);
       }}
@@ -168,8 +184,8 @@ export function FlaVideoReview({
       <div>
         <Button
           type="button"
-          disabled={!snapshot || !selected || !targetShotId || importing}
-          onClick={() => void importVideo()}
+          disabled={!snapshot || !selected || !targetShotId || importing || writeLocked}
+          onClick={() => void importVideos(selected ? [selected.name] : [], true)}
         >
           {importing
             ? '正在导入…'
@@ -185,7 +201,8 @@ export function FlaVideoReview({
           ))}
         </ul>
       ) : null}
-      {error ? <p role="alert">{error}</p> : null}
+      {receipt.length ? <ul aria-label="视频导入回执">{receipt.map((item, index) =>
+        <li key={index}>{item.label}：{describeFlaSeriesStatus(item.status)}{item.message ? ` · ${item.message}` : ''}</li>)}</ul> : null}
     </FlaMediaBrowser>
   );
 }

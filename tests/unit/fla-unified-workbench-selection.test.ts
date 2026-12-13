@@ -125,6 +125,27 @@ function checkedMap(candidatesToCheck: readonly FlaWorkbenchCandidate[]): Map<st
 }
 
 describe('Issue #775 C03 unified candidate selection', () => {
+  it('finds a non-primary label on an offscreen authored state and keeps a now-unavailable check visible', () => {
+    const entries = Array.from({ length: 140 }, (_, index) => ({
+      ...target(`named-${index}`, `symbol ${index}`),
+      previewSupported: false,
+      unchecked: true as const,
+      sourceFrameLabels: index === 137 ? ['Primary', 'Alternate pose'] : [],
+    }));
+    const key = snapshotCandidateId(entries[137]!);
+    const all = createFlaWorkbenchCandidates({ context, snapshotEntries: entries });
+    const matching = newSelectableFlaUnifiedCandidates(all, 'alternate pose');
+    expect(matching.map(candidate => candidate.id)).toEqual([key]);
+    const checked = createFlaWorkbenchCandidates({
+      context, snapshotEntries: entries,
+      snapshotPreviews: { [key]: { status: 'blank', reason: 'Source frame is empty' } },
+      selection: { focusedCandidateId: null, checkedCandidateIds: new Set([key]) },
+    });
+    expect(filterFlaUnifiedCandidates(checked, '', true)).toMatchObject([
+      { id: key, checked: true, selectable: false, preview: { status: 'blank', reason: 'Source frame is empty' } },
+    ]);
+  });
+
   it('counts every matching offscreen candidate and excludes checked, unsupported, and duplicate operations', () => {
     const all = candidates(51);
     const checked = { ...all[0]!, checked: true };

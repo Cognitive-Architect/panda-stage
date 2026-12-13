@@ -956,6 +956,7 @@ export function EditorShell(): React.JSX.Element {
       if (shot && response.layerId && shotStore.getCurrentShotId() === shot.id) {
         selectionStore.select(response.layerId);
       }
+      return response.projectChanged ? 'imported' : 'duplicate';
     },
     [session],
   );
