@@ -455,14 +455,18 @@ async function commitFromReview(window, action, kind, counts, { stale = false, f
 }
 
 async function clickSourceFramePreview(window) {
-  const card = candidate('snapshot') + '[data-selectable="true"] .fla-c03-candidate-focus';
+  // Discovery now includes the intentionally blank one-frame main scene.
+  // This workflow specifically verifies positioning inside the multi-frame Graphic.
+  const card = candidate('snapshot') + '[data-source-frame-count]:not([data-source-frame-count="1"])[data-selectable="true"] .fla-c03-candidate-focus';
   await waitForSelector(window, card);
   await click(window, card);
   const details = ui('fla-c03-preview-auxiliary') + ' details.fla-c03-source-frames';
   await waitForSelector(window, details);
   const open = await evaluate(window, `document.querySelector(${JSON.stringify(details)}).open`);
   if (!open) await click(window, details + ' > summary');
-  await setInput(window, details + ' input[aria-label="源帧号"]', '1');
+  const sourceInput = details + ' input[aria-label="源帧号"]';
+  await waitForSelector(window, sourceInput);
+  await setInput(window, sourceInput, '1');
   const button = await evaluate(window, `(() => {
     const controls = document.querySelector(${JSON.stringify(details + ' .fla-c03-source-frame-pages')});
     const button = [...controls.querySelectorAll('button')].find(node => node.textContent.trim() === '预览此帧');

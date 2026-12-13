@@ -397,6 +397,7 @@ export function FlaUnifiedWorkbench({
                 <li
                   className={`fla-c03-candidate${candidate.identityKey === focusedCandidateIdentityKey ? ' is-focused' : ''}${candidate.checked ? ' is-checked' : ''}`}
                   data-candidate-kind={candidate.kind}
+                  data-source-frame-count={candidate.kind === 'snapshot' ? candidate.operation.target.frameCount : undefined}
                   data-candidate-identity={candidate.identityKey}
                   data-occurrence-id={candidate.kind === 'graphic' ? candidate.provenance.occurrenceId : undefined}
                   data-source-address={candidate.kind === 'graphic' ? candidate.provenance.sourceAddress ?? '' : undefined}
