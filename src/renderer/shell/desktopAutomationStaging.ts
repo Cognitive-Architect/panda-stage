@@ -1,11 +1,70 @@
-import { LayerService, ShotService, type Project } from '../../domain';
+import {
+  evaluateLayerPreTrackState, evaluateShotAtTime, LAYER_MAX_SCALE, LAYER_MIN_SCALE, LayerService,
+  normalizeLayerRotation, PositionProjectService, recognizePositionChain, ShotService, type Layer, type Project, type Shot,
+} from '../../domain';
 import type { DesktopAutomationRendererRequest } from '../../shared/desktop-automation-api';
 
 const layers = new LayerService();
 const shots = new ShotService();
+const positions = new PositionProjectService();
 type StagingCommand = Extract<DesktopAutomationRendererRequest['command'], {
   name: 'layer.place' | 'layer.edit' | 'shot.edit' | 'shot.from-template';
 }>;
+
+type TransformEdit = Extract<Extract<StagingCommand, { name: 'layer.edit' }>['edit'], { kind: 'transform' }>;
+
+function authoredTransform({ x, y, scaleX, scaleY, rotationDeg, opacity }: Layer) {
+  return { x, y, scaleX, scaleY, rotationDeg, opacity };
+}
+
+/** Base targets are authored local coordinates, not the evaluated pose at the GUI playhead. */
+function applyBaseTransform(project: Project, shot: Shot, layer: Layer, edit: TransformEdit): Project {
+  if (shot.backgroundLayerId === layer.id) throw new Error('Use the native background workflow to transform a Shot background.');
+  if (layer.locked) throw new Error('Unlock the Layer before changing its base transform.');
+  const base = authoredTransform(layer);
+  const target = (field: keyof typeof base): number => {
+    const value = edit.transform[field];
+    return value === undefined ? base[field] : edit.mode === 'relative' ? base[field] + value : value;
+  };
+  const rotation = target('rotationDeg');
+  const next = { x: target('x'), y: target('y'), scaleX: target('scaleX'), scaleY: target('scaleY'),
+    rotationDeg: rotation === base.rotationDeg ? base.rotationDeg : normalizeLayerRotation(rotation), opacity: target('opacity') };
+  const move = next.x !== base.x || next.y !== base.y;
+  const scale = next.scaleX !== base.scaleX || next.scaleY !== base.scaleY;
+  const geometry = move || scale || next.rotationDeg !== base.rotationDeg;
+  const opacity = next.opacity !== base.opacity;
+  if (!geometry && !opacity) return project;
+  for (const axis of ['scaleX', 'scaleY'] as const) {
+    if (next[axis] !== base[axis] && (next[axis] < LAYER_MIN_SCALE || next[axis] > LAYER_MAX_SCALE)) {
+      throw new Error(`Layer base scale must be within ${LAYER_MIN_SCALE}–${LAYER_MAX_SCALE}.`);
+    }
+  }
+  if (opacity) {
+    if (layer.source.kind === 'control') throw new Error('Control Layers do not have editable opacity.');
+    if (next.opacity < 0 || next.opacity > 1) throw new Error('Layer base opacity must be within 0–1.');
+  }
+
+  const events = shot.timelineEvents.filter(event => event.layerId === layer.id);
+  if (move || scale) {
+    const preTrack = evaluateLayerPreTrackState(shot, layer, 0, project, events);
+    if (move && preTrack.controlledByMove && recognizePositionChain({ shot, layer }).status !== 'editable') {
+      throw new Error('A legacy Move controls the Layer position at the base frame.');
+    }
+    if (scale && preTrack.controlledByScale) throw new Error('A legacy Scale controls the Layer scale at the base frame.');
+  }
+  if (opacity && events.some(event => event.type === 'opacity' && event.startMs <= 0)) {
+    throw new Error('An Opacity event controls the Layer opacity at the base frame.');
+  }
+  if (!geometry) return layers.updateLayerAppearance(project, shot.id, layer.id, { opacity: next.opacity });
+  if ((layer.parentLayerId || layer.parentSpaceOffset || layer.parentKeys?.length) &&
+    evaluateShotAtTime(shot, 0, project).layers.find(candidate => candidate.id === layer.id)?.parentSpaceUnavailable) {
+    throw new Error('The Layer parent space is unavailable at the base frame.');
+  }
+
+  // The formal seam updates the managed Position chain and Graphic basis,
+  // protects effective animated scales, and leaves existing authored keys intact.
+  return positions.applyBaseBoundLayerChange(project, shot.id, layer.id, next);
+}
 
 /** Formal stage edits never consult or change the active GUI selection. */
 export function applyDesktopStagingEdit(project: Project, command: StagingCommand,
@@ -44,6 +103,14 @@ export function applyDesktopStagingEdit(project: Project, command: StagingComman
         if (layerId === shot.backgroundLayerId) throw new Error('Use the native background workflow to edit a Shot background.');
         next = layers.setLocked(project, shotId, layerId, edit.locked); break;
       case 'reorder': next = layers.reorder(project, shotId, layerId, edit.order); break;
+      case 'transform': {
+        const layer = shot.layers.find(candidate => candidate.id === layerId);
+        if (!layer) throw new Error('Layer not found in the specified Shot.');
+        next = applyBaseTransform(project, shot, layer, edit);
+        const modified = next.shots.find(candidate => candidate.id === shotId)!.layers.find(candidate => candidate.id === layerId)!;
+        return { project: next, label: '编辑图层基准变换', value: { shotId, layerId, action: edit.kind, scope: edit.scope,
+          transform: authoredTransform(modified) } };
+      }
       case 'delete':
         if (edit.timeMs > shot.durationMs) throw new Error('Delete time must be within the Shot.');
         next = layers.deleteLayer(project, shotId, layerId, edit.timeMs); break;

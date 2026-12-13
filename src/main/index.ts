@@ -40,6 +40,7 @@ import {
 } from './windows/unsaved-close-guard';
 import { confirmPendingExportWork } from './windows/export-close-confirmation';
 import { AssetImportService } from './services/AssetImportService';
+import { createDesktopAutomationAssetImporter } from './ipc/desktop-automation-asset-import';
 import { GenesisCompletionService } from './services/GenesisCompletionService';
 import { GenesisVisualService } from './services/GenesisVisualService';
 import { GenesisScriptService } from './services/GenesisScriptService';
@@ -1007,6 +1008,8 @@ async function initialize(): Promise<void> {
       getWindow: () => mainWindow,
       userData: app.getPath('userData'),
       appVersion: app.getVersion(),
+      importAssets: createDesktopAutomationAssetImporter(assetImportService,
+        projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null),
       cliFile: app.isPackaged ? path.join(process.resourcesPath, 'automation', 'panda-live.cjs')
         : path.join(app.getAppPath(), 'scripts', 'panda-live.cjs'),
     });

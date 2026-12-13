@@ -1,0 +1,31 @@
+import { declaredMimeTypeForAssetPath, type AssetImportResponse } from '../../shared/asset-import-api';
+import type { DesktopAutomationRendererRequest } from '../../shared/desktop-automation-api';
+import { AssetImportServiceError, type AssetImportRevisionSnapshot, type AssetImportService } from '../services/AssetImportService';
+import { assetImportFailure } from './asset-import-result';
+
+type Command = Extract<DesktopAutomationRendererRequest['command'], { name: 'asset.import' }>;
+
+export function createDesktopAutomationAssetImporter(
+  importer: Pick<AssetImportService, 'importCandidates'>,
+  readSnapshot: (root: string) => (AssetImportRevisionSnapshot & { projectRoot: string }) | null,
+): (projectRoot: string, command: Command) => Promise<AssetImportResponse> {
+  return async (projectRoot, command) => {
+    const snapshot = readSnapshot(projectRoot);
+    if (!snapshot || snapshot.project.id !== command.session.projectId ||
+      snapshot.openInstanceId !== command.session.instanceId || snapshot.revision !== command.expectedRevision) {
+      return assetImportFailure(new AssetImportServiceError('ASSET_IMPORT_STALE_REVISION', projectRoot,
+        '工程会话或版本已变化，请重新读取。'), projectRoot);
+    }
+    try {
+      const operation = await importer.importCandidates({
+        projectRoot: snapshot.projectRoot, project: snapshot.project, baseRevision: snapshot.revision,
+        candidates: command.paths.map(sourcePath => ({
+          sourcePath, declaredMimeType: declaredMimeTypeForAssetPath(sourcePath) ?? 'application/octet-stream',
+        })),
+      }, undefined, command.session.instanceId);
+      return { ok: true, status: 'completed', ...operation };
+    } catch (error) {
+      return assetImportFailure(error, snapshot.projectRoot);
+    }
+  };
+}

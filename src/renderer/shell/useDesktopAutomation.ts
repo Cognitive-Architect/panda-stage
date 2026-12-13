@@ -8,11 +8,13 @@ import { editorProjectStore } from '../stores/EditorProjectStore';
 import type { GenesisScriptActions } from '../features/shots/GenesisScriptContext';
 import { executeCharacterAppearanceAutomation } from './characterAppearanceAutomation';
 import { executeGenesisScriptCommand } from './desktopAutomationGenesis';
+import { executeDesktopAssetImport } from './desktopAutomationAssetImport';
+import type { EditorProjectSnapshot } from '../stores/EditorProjectStore';
 import { executeDesktopAutomation } from './desktopAutomationCommands';
 import { executeDesktopProjectLifecycle, type DesktopProjectLifecycle } from './desktopAutomationLifecycle';
 import { getDesktopAutomationPauseGeneration, isDesktopAutomationPaused, subscribeDesktopAutomationPause } from './desktopAutomationPause';
 
-type EditorState = { canNavigate?: () => boolean; lifecycle?: DesktopProjectLifecycle; genesisScript?: GenesisScriptActions | null; isBusy: () => boolean; previewDraft: (project: Project, shotId: string) => boolean };
+type EditorState = { syncAssetImport?: (snapshot: EditorProjectSnapshot) => Promise<void>; canNavigate?: () => boolean; lifecycle?: DesktopProjectLifecycle; genesisScript?: GenesisScriptActions | null; isBusy: () => boolean; previewDraft: (project: Project, shotId: string) => boolean };
 
 /** Commands share the live editor and wait for locally started gestures to finish. */
 export function useDesktopAutomation(state: EditorState): void {
@@ -51,14 +53,16 @@ export function useDesktopAutomation(state: EditorState): void {
         const pauseGeneration = getDesktopAutomationPauseGeneration();
         const canCommit = () => !disposed && !pointers.size && !htmlDrag && !latest.current.isBusy() &&
           !isDesktopAutomationPaused() && pauseGeneration === getDesktopAutomationPauseGeneration();
-        const { genesisScript, lifecycle, canNavigate } = latest.current;
+        const { genesisScript, lifecycle, canNavigate, syncAssetImport } = latest.current;
         if (!expired && request.command.name === 'navigate' && canNavigate && !canNavigate()) {
           bridge?.respond({ requestId: request.requestId,
             result: { ok: false, code: 'UNAVAILABLE', message: 'Close the current preview or stop playback before navigating.' } });
           continue;
         }
         const name = request.command.name;
-        const asynchronous = lifecycle && (request.command.name === 'project.create' || request.command.name === 'project.open' || request.command.name === 'project.close')
+        const asynchronous = request.command.name === 'asset.import' && syncAssetImport
+          ? executeDesktopAssetImport(request, request.command, bridge!, syncAssetImport, canCommit)
+          : lifecycle && (request.command.name === 'project.create' || request.command.name === 'project.open' || request.command.name === 'project.close')
           ? executeDesktopProjectLifecycle(request, request.command, lifecycle, canCommit, () =>
             !disposed && !isDesktopAutomationPaused() && pauseGeneration === getDesktopAutomationPauseGeneration())
           : name === 'character.appearance.plan' || name === 'character.appearance.apply' || name === 'character.appearance.source'

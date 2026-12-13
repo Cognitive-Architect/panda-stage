@@ -152,6 +152,7 @@ describe('IPC channel registry', () => {
       'desktop-automation:status',
       'desktop-automation:request',
       'desktop-automation:response',
+      'desktop-automation:import',
     ]);
   });
 });

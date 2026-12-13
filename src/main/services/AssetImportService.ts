@@ -159,6 +159,7 @@ export class AssetImportService {
   async importCandidates(
     rawRequest: AssetImportDroppedRequest,
     completion?: AssetImportCompletion,
+    expectedOpenInstanceId?: number,
   ): Promise<AssetImportOperation> {
     let request: AssetImportDroppedRequest;
     try {
@@ -250,14 +251,17 @@ export class AssetImportService {
                 referencedPaths.add(pathKey(asset.relativePath));
               }
             }
+            const expectedInstance = completion?.openInstanceId ?? expectedOpenInstanceId;
             const assertActive = () => {
               const active = this.assertCurrentRevision(transaction.projectRoot, baseProject, request.baseRevision);
-              if (completion && active.openInstanceId !== completion.openInstanceId) {
-                throw new Error('打开的项目会话已变化，请重试。');
+              if (expectedInstance !== undefined && active.openInstanceId !== expectedInstance) {
+                if (completion) throw new Error('打开的项目会话已变化，请重试。');
+                throw new AssetImportServiceError('ASSET_IMPORT_STALE_REVISION', transaction.projectRoot,
+                  '打开的项目会话已变化，请重试。', { currentRevision: active.revision });
               }
             };
+            if (expectedInstance !== undefined) assertActive();
             if (completion) {
-              assertActive();
               if (completion.hasCommitted?.(diskProject) ?? diskProject.characters.some(character => character.id === completion.operationId)) {
                 throw new Error('该创建操作已写入项目，请重新打开项目核对。');
               }
@@ -435,11 +439,7 @@ export class AssetImportService {
               occupiedNames.add(targetFileName.toLowerCase());
             }
 
-            this.assertCurrentRevision(
-              transaction.projectRoot,
-              baseProject,
-              request.baseRevision,
-            );
+            assertActive();
             if (pendingFiles.length === 0 && !completion) {
               return {
                 project: baseProject,
@@ -468,16 +468,12 @@ export class AssetImportService {
               ? ProjectSchema.parse(await completion.apply(withAssets, results))
               : withAssets;
             const savedRevision = request.baseRevision + 1;
-            this.assertCurrentRevision(
-              transaction.projectRoot,
-              baseProject,
-              request.baseRevision,
-            );
+            assertActive();
             try {
               const savedDocument = await transaction.save(
                 nextProject,
                 savedRevision,
-                completion ? assertActive : undefined,
+                expectedInstance !== undefined ? assertActive : undefined,
               );
               pendingFiles.length = 0;
               return {

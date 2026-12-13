@@ -1,0 +1,115 @@
+import { execFile } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { mkdtemp, readdir, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import type { BrowserWindow, IpcMain } from 'electron';
+import { expect, it, vi } from 'vitest';
+import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
+import { createDesktopAutomationAssetImporter } from '../../src/main/ipc/desktop-automation-asset-import';
+import { AssetImportService } from '../../src/main/services/AssetImportService';
+import { ProjectService } from '../../src/main/services/ProjectService';
+import { executeDesktopAssetImport } from '../../src/renderer/shell/desktopAutomationAssetImport';
+import { editorProjectStore as store } from '../../src/renderer/stores/EditorProjectStore';
+import { AssetImportResponseSchema } from '../../src/shared/asset-import-api';
+import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
+import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
+
+const exec = promisify(execFile);
+
+it('imports real local assets once by authenticated CLI, returns item outcomes and refreshes the same editor Project', async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'panda-animator-assets-'));
+  const projectService = new ProjectService();
+  const document = await projectService.createAt(directory, '真实素材', { name: '真实素材' });
+  store.open(document.projectRoot, document.project);
+  const readSnapshot = (root: string) => {
+    const current = store.getSnapshot();
+    return current?.projectRoot === root ? { ...current, openInstanceId: store.getProjectInstanceId() } : null;
+  };
+  const importer = new AssetImportService({ projectService, getCurrentProjectSnapshot: readSnapshot });
+  const importAssets = vi.fn(createDesktopAutomationAssetImporter(importer, readSnapshot));
+  const handlers = new Map<string, (event: unknown, value: unknown) => unknown>();
+  const ipc = Object.assign(new EventEmitter(), {
+    handle: (channel: string, handler: (event: unknown, value: unknown) => unknown) => { handlers.set(channel, handler); },
+    removeHandler: (channel: string) => { handlers.delete(channel); },
+  });
+  const senderFrame = { routingId: 34 };
+  let claimedGrant = false;
+  const sender = { id: 12, mainFrame: senderFrame, isLoadingMainFrame: () => false,
+    send: (_channel: string, raw: unknown) => {
+      const request = DesktopAutomationRendererRequestSchema.parse(raw);
+      if (request.command.name !== 'asset.import') throw new Error('Unexpected command');
+      const importHandler = handlers.get(IPC_CHANNELS.DESKTOP_AUTOMATION_IMPORT)!;
+      const grant = async (value: unknown) => AssetImportResponseSchema.parse(await importHandler({ sender, senderFrame }, value));
+      void executeDesktopAssetImport(request, request.command, {
+        importAssets: async value => {
+          const result = await grant(value);
+          await expect(grant(value)).rejects.toThrow('No active desktop asset import request');
+          claimedGrant = true;
+          return result;
+        },
+      }, async () => undefined, () => true).then(result => {
+        ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, { requestId: request.requestId, result });
+      });
+    },
+  };
+  const cli = path.resolve('scripts/panda-live.cjs');
+  const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, userData: directory, cliFile: cli,
+    appVersion: '0.1.0', getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow,
+    importAssets });
+  try {
+    const [name] = (await readdir(directory)).filter(file => file.startsWith('desktop-automation-'));
+    const file = path.join(directory, name!);
+    const info = JSON.parse((await exec(process.execPath, [cli, '--session-file', file, 'session.info'])).stdout);
+    const session = { sessionId: info.data.sessionId, projectId: document.project.id, instanceId: store.getProjectInstanceId() };
+    const image = path.resolve('tests/fixtures/assets/熊猫 图片.png');
+    const sound = path.resolve('tests/fixtures/assets/熊猫 声音.wav');
+    const rejected = path.resolve('tests/fixtures/assets/不支持 素材.txt');
+    const run = (paths: string[], expectedRevision: number) =>
+      exec(process.execPath, [cli, '--session-file', file, 'asset.import', JSON.stringify({ session, expectedRevision, paths })]);
+    // Partial success keeps known-good files and exits nonzero for machine callers.
+    const result = await run([image, sound, image, rejected], 0).then(
+      () => { throw new Error('Mixed import should use a nonzero exit code'); },
+      (error: { code: number; stdout: string }) => { expect(error.code).toBe(1); return JSON.parse(error.stdout); },
+    );
+    expect(result).toMatchObject({ ok: true, data: { changed: true, editorSynced: true, revision: 1, allSucceeded: false, results: [
+      { status: 'imported', assetId: expect.any(String) }, { status: 'imported', assetId: expect.any(String) },
+      { status: 'duplicate', assetId: expect.any(String) }, { status: 'rejected', assetId: null },
+    ] } });
+    expect(result.data.results[2].assetId).toBe(result.data.results[0].assetId);
+    expect(importAssets).toHaveBeenCalledTimes(1);
+    expect(claimedGrant).toBe(true);
+    expect(store.getSnapshot()?.project.assets.map(asset => asset.kind)).toEqual(['image', 'audio']);
+    expect((await projectService.open(document.projectRoot)).project.assets).toEqual(store.getSnapshot()?.project.assets);
+    await expect(run([image], 0)).rejects.toMatchObject({ stdout: expect.stringContaining('REVISION_CONFLICT') });
+    expect(importAssets).toHaveBeenCalledTimes(1);
+    const duplicate = JSON.parse((await run([image], 1)).stdout);
+    expect(duplicate).toMatchObject({ ok: true, data: { changed: false, revision: 1, allSucceeded: true } });
+  } finally {
+    close();
+    store.clear();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+it('rolls back the staged file when the same Project is reopened at the same revision before save', async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'panda-animator-stale-assets-'));
+  try {
+    const projectService = new ProjectService();
+    const doc = await projectService.createAt(directory, '素材回滚', { name: '素材回滚' });
+    let openInstanceId = 1;
+    const readSnapshot = () => ({ projectRoot: doc.projectRoot, project: doc.project, revision: 0, openInstanceId });
+    const importer = new AssetImportService({ projectService, getCurrentProjectSnapshot: readSnapshot,
+      faults: { beforeProjectBuild: () => { openInstanceId = 2; } } });
+    const run = createDesktopAutomationAssetImporter(importer, readSnapshot);
+    const result = await run(doc.projectRoot, { name: 'asset.import',
+      session: { sessionId: doc.project.id, projectId: doc.project.id, instanceId: 1 },
+      expectedRevision: 0, paths: [path.resolve('tests/fixtures/assets/熊猫 图片.png')] });
+    expect(result).toMatchObject({ ok: false, error: { code: 'ASSET_IMPORT_STALE_REVISION' } });
+    expect((await projectService.open(doc.projectRoot)).project.assets).toHaveLength(0);
+    expect(await readdir(path.join(doc.projectRoot, 'assets'))).toHaveLength(0);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});

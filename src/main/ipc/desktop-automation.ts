@@ -6,13 +6,15 @@ import path from 'node:path';
 import type { BrowserWindow, IpcMain, IpcMainEvent, IpcMainInvokeEvent } from 'electron';
 import {
   DESKTOP_AUTOMATION_MAX_REQUEST_BYTES, DESKTOP_AUTOMATION_PROTOCOL, DESKTOP_AUTOMATION_TIMEOUT_MS,
-  DesktopAutomationAvailabilityContextSchema, DesktopAutomationSocketCommandSchema, DesktopAutomationRendererResponseSchema,
+  DesktopAutomationImportGrantSchema, DesktopAutomationAvailabilityContextSchema, DesktopAutomationSocketCommandSchema, DesktopAutomationRendererResponseSchema,
   DesktopAutomationSocketRequestSchema, type DesktopAutomationAvailabilityContext, type DesktopAutomationRendererRequest,
   type DesktopAutomationResult, type DesktopAutomationStatus,
 } from '../../shared/desktop-automation-api';
 import { z } from 'zod';
+import { AssetImportResponseSchema, type AssetImportResponse } from '../../shared/asset-import-api';
 import { IPC_CHANNELS } from '../../shared/ipc/channels';
 
+type AssetImportCommand = Extract<DesktopAutomationRendererRequest['command'], { name: 'asset.import' }>;
 type FailureCode = Extract<DesktopAutomationResult, { ok: false }>['code'];
 const AVAILABILITY_PROBE_TIMEOUT_MS = 750;
 const discoveryNames = new Set<string>(['session.info', 'capabilities', 'help']);
@@ -82,13 +84,14 @@ export async function startDesktopAutomation(options: {
   userData: string;
   appVersion: string;
   cliFile: string;
+  importAssets?: (projectRoot: string, command: AssetImportCommand) => Promise<AssetImportResponse>;
 }): Promise<() => void> {
   const secret = randomBytes(32);
   const sessionId = randomUUID();
   const sessionFile = path.join(options.userData, `desktop-automation-${sessionId}.json`);
   const sockets = new Set<Socket>();
-  const pending = new Map<string, { socket: Socket; timer: NodeJS.Timeout; senderId: number;
-    projectResult?: (result: DesktopAutomationResult) => DesktopAutomationResult }>();
+  const pending = new Map<string, { socket: Socket; timer: NodeJS.Timeout; senderId: number; deadlineMs: number;
+    projectResult?: (result: DesktopAutomationResult) => DesktopAutomationResult; assetImport?: AssetImportCommand }>();
   let status: DesktopAutomationStatus = null;
 
   function complete(requestId: string, result: DesktopAutomationResult): void {
@@ -191,6 +194,10 @@ export async function startDesktopAutomation(options: {
         reply(failure('UNAVAILABLE', 'The desktop editor window is unavailable.'));
         return;
       }
+      if (command.name === 'asset.import' && !options.importAssets) {
+        reply(failure('UNAVAILABLE', 'Asset import is unavailable in this session.'));
+        return;
+      }
       dispatch(readyWindow, command);
 
       function dispatch(target: BrowserWindow, command: DesktopAutomationRendererRequest['command'],
@@ -200,7 +207,8 @@ export async function startDesktopAutomation(options: {
         const deadlineMs = Date.now() + timeoutMs;
         const timer = setTimeout(() => complete(requestId, failure('TIMEOUT', 'The editor did not complete this request in time.')), timeoutMs);
         activeRequestId = requestId;
-        pending.set(requestId, { socket, timer, senderId: target.webContents.id, ...(projectResult ? { projectResult } : {}) });
+        pending.set(requestId, { socket, timer, deadlineMs, senderId: target.webContents.id, ...(projectResult ? { projectResult } : {}),
+          ...(command.name === 'asset.import' && command.session.sessionId === sessionId ? { assetImport: command } : {}) });
         try {
           target.webContents.send(IPC_CHANNELS.DESKTOP_AUTOMATION_REQUEST, {
             requestId, sessionId, deadlineMs, appVersion: options.appVersion, command,
@@ -237,10 +245,23 @@ export async function startDesktopAutomation(options: {
 
   options.ipcMain.handle(IPC_CHANNELS.DESKTOP_AUTOMATION_STATUS, (event, value: unknown) =>
     value === undefined && trustedSender(event) ? status : null);
+  options.ipcMain.handle(IPC_CHANNELS.DESKTOP_AUTOMATION_IMPORT, async (event, value: unknown) => {
+    if (!trustedSender(event)) throw new Error('The desktop import sender is unavailable.');
+    const { requestId, projectRoot } = DesktopAutomationImportGrantSchema.parse(value);
+    const request = pending.get(requestId);
+    if (!request?.assetImport || request.senderId !== event.sender.id || !options.importAssets ||
+        request.socket.destroyed || Date.now() >= request.deadlineMs) {
+      throw new Error('No active desktop asset import request.');
+    }
+    const command = request.assetImport;
+    delete request.assetImport; // Consume before the transaction begins, even if the importer fails.
+    return AssetImportResponseSchema.parse(await options.importAssets(projectRoot, command));
+  });
   options.ipcMain.on(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, onReply);
   return () => {
     status = null;
     options.ipcMain.removeHandler(IPC_CHANNELS.DESKTOP_AUTOMATION_STATUS);
+    options.ipcMain.removeHandler(IPC_CHANNELS.DESKTOP_AUTOMATION_IMPORT);
     options.ipcMain.removeListener(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, onReply);
     for (const { timer } of pending.values()) clearTimeout(timer);
     pending.clear();

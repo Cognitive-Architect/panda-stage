@@ -6,6 +6,8 @@ import { GenesisSceneOverridesSchema, GenesisScriptUpdateRequestSchema } from '.
 import { z } from 'zod';
 import { ProjectNameSchema } from './project-api';
 import { SHOT_MIN_DURATION_MS } from '../domain/constants';
+import { CharacterBoneSchema } from '../domain/models/character';
+import { NameSchema } from '../domain/models/common';
 
 export const DESKTOP_AUTOMATION_PROTOCOL = 1 as const;
 export const DESKTOP_AUTOMATION_MAX_REQUEST_BYTES = 64 * 1024;
@@ -70,11 +72,19 @@ const QueryPage = {
   limit: z.number().int().min(1).max(100).optional(),
   search: z.string().trim().min(1).max(200).optional(),
 };
+const QueryWindow = { fromMs: TimeMsSchema.optional(), toMs: TimeMsSchema.optional() };
 const QueryTargetSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('project') }),
   z.strictObject({ kind: z.enum(['shots', 'assets', 'characters']), ...QueryPage }),
   z.strictObject({ kind: z.literal('shot'), shotId: z.uuid() }),
   z.strictObject({ kind: z.literal('layers'), shotId: z.uuid(), ...QueryPage }),
+  z.strictObject({ kind: z.literal('asset'), assetId: z.uuid() }),
+  z.strictObject({ kind: z.literal('character'), characterId: z.uuid(),
+    section: z.enum(['expressions', 'parts', 'bones', 'actions']).optional(), ...QueryPage }),
+  z.strictObject({ kind: z.literal('dialogues'), shotId: z.uuid(), ...QueryPage, ...QueryWindow }),
+  z.strictObject({ kind: z.literal('audio-clips'), shotId: z.uuid(), ...QueryPage, ...QueryWindow }),
+  z.strictObject({ kind: z.literal('timeline-events'), shotId: z.uuid(), layerId: z.uuid().optional(), ...QueryPage, ...QueryWindow }),
+  z.strictObject({ kind: z.literal('layer-tracks'), shotId: z.uuid(), layerId: z.uuid(), ...QueryPage }),
   z.strictObject({ kind: z.literal('object'), shotId: z.uuid(), layerId: z.uuid(), timeMs: TimeMsSchema.optional() }),
 ]);
 
@@ -116,6 +126,8 @@ const IntentBindingShape = {
 export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.object({ name: z.literal('state') }).strict(),
   z.strictObject({ name: z.literal('query'), target: QueryTargetSchema }),
+  z.strictObject({ name: z.literal('asset.import'), ...Scene, expectedRevision: TimeMsSchema,
+    paths: z.array(ProjectPathSchema).min(1).max(100) }),
   z.strictObject({ name: z.literal('navigate'), ...Scene, shotId: z.uuid(),
     layerId: z.uuid().nullable().optional(), timeMs: TimeMsSchema.optional() }),
   z.strictObject({ name: z.literal('redo'), session: SessionSchema, expectedRevision: TimeMsSchema }),
@@ -138,12 +150,25 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     z.strictObject({ kind: z.literal('lock'), locked: z.boolean() }),
     z.strictObject({ kind: z.literal('reorder'), order: z.enum(['forward', 'backward', 'front', 'back']) }),
     z.strictObject({ kind: z.literal('delete'), timeMs: TimeMsSchema }),
+    z.strictObject({ kind: z.literal('transform'), scope: z.literal('base'), mode: z.enum(['absolute', 'relative']),
+      transform: z.strictObject({
+        x: z.number().finite().optional(), y: z.number().finite().optional(),
+        scaleX: z.number().finite().optional(), scaleY: z.number().finite().optional(),
+        rotationDeg: z.number().finite().optional(), opacity: z.number().finite().optional(),
+      }).refine(patch => Object.values(patch).some(value => value !== undefined), 'Provide an authored transform field.'),
+    }),
   ]) }),
   DialogueEditSchema.extend(CompatEditScene), DialogueAnchorEditSchema.extend(CompatEditScene), DialogueTimingEditSchema.extend(CompatEditScene), PresetEditSchema.extend(CompatEditScene), RecipeEditSchema.extend(CompatEditScene), UndoSchema.extend(CompatEditScene),
   z.object({ name: z.literal('recipe.preview'), ...RecipeShape, ...Scene }).strict(),
   z.strictObject({ name: z.literal('arrangement.edit'), ...Scene, shotId: z.uuid(), expectedRevision: TimeMsSchema, edit: IntentEditSchema }),
   z.strictObject({ name: z.literal('arrangement.plan'), ...Scene, ...IntentBindingShape }),
   z.strictObject({ name: z.literal('arrangement.apply'), ...Scene, ...IntentBindingShape, expectedRevision: TimeMsSchema, acceptActionChanges: z.boolean().optional() }),
+  z.strictObject({ name: z.literal('character.create'), ...Scene, expectedRevision: TimeMsSchema,
+    title: NameSchema, assetId: z.uuid(), expressionName: NameSchema.optional() }),
+  z.strictObject({ name: z.literal('character.bone.create'), ...Scene, expectedRevision: TimeMsSchema, characterId: z.uuid(),
+    bone: CharacterBoneSchema.pick({ name: true, parentBoneId: true, partId: true, restLocal: true, length: true,
+      minDeg: true, maxDeg: true, inheritRotation: true }).partial({ restLocal: true }),
+  }),
   z.strictObject({ name: z.literal('character.appearance.source'), ...Scene }),
   z.object({ name: z.literal('character.appearance.plan'), ...CharacterAppearanceShape, sourceToken: z.uuid().optional(), ...Scene }).strict(),
   z.object({ name: z.literal('character.appearance.apply'), expectedRevision: TimeMsSchema, ...CharacterAppearanceShape, sourceToken: z.uuid().optional(), ...Scene }).strict(),
@@ -204,6 +229,10 @@ export const DesktopAutomationResultSchema = z.discriminatedUnion('ok', [
     kind: z.literal('project.create'), created: z.literal(true), opened: z.boolean(), createdRoot: z.string().min(1).max(32_767),
   }).optional() }).strict(),
 ]);
+
+// Renderer redeems an already authenticated, one-use Main request. No source paths on this IPC.
+export const DesktopAutomationImportGrantSchema = z.strictObject({ requestId: z.uuid(), projectRoot: ProjectPathSchema });
+export type DesktopAutomationImportGrant = z.infer<typeof DesktopAutomationImportGrantSchema>;
 
 export const DesktopAutomationRendererResponseSchema = z.object({
   requestId: z.uuid(), result: DesktopAutomationResultSchema,

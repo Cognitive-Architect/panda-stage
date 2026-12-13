@@ -1,4 +1,6 @@
 import { evaluateShotAtTime } from '../../domain/evaluate-shot-at-time';
+import { resolveCharacterPartVisualSource, resolveExpressionVisualSource, type Character } from '../../domain/models/character';
+import type { Asset } from '../../domain/models/asset';
 import { prepareShotCamera } from '../../domain/shot-camera';
 import type { DesktopAutomationRendererRequest, DesktopAutomationResult } from '../../shared/desktop-automation-api';
 import { editorProjectStore } from '../stores/EditorProjectStore';
@@ -7,12 +9,91 @@ import { shotStore } from '../stores/shotStore';
 
 type QueryTarget = Extract<DesktopAutomationRendererRequest['command'], { name: 'query' }>['target'];
 
-function page<T extends { name: string }>(items: readonly T[], input: { offset?: number; limit?: number; search?: string }) {
+type QueryPage = { offset?: number; limit?: number; search?: string };
+
+function projectPage<T, U>(items: readonly T[], input: QueryPage, searchable: (item: T) => string, summarize: (item: T) => U) {
   const { offset = 0, limit = 25, search } = input;
   const term = search?.toLowerCase();
-  const matches = term ? items.filter(item => item.name.toLowerCase().includes(term)) : items;
-  return { items: matches.slice(offset, offset + limit), offset, total: matches.length,
+  const matches = term ? items.filter(item => searchable(item).toLowerCase().includes(term)) : items;
+  return { items: matches.slice(offset, offset + limit).map(summarize), offset, total: matches.length,
     nextOffset: offset + limit < matches.length ? offset + limit : null };
+}
+
+function page<T extends { name: string }>(items: readonly T[], input: QueryPage) {
+  return projectPage(items, input, item => item.name, item => item);
+}
+
+function intersects(item: { startMs: number; endMs: number }, query: { fromMs?: number; toMs?: number }): boolean {
+  const { fromMs = 0, toMs = Infinity } = query;
+  // Point events belong to their exact frame; half-open ranges avoid returning
+  // the same boundary event from two adjacent queries.
+  return item.startMs < toMs && (item.startMs === item.endMs ? item.startMs >= fromMs : item.endMs > fromMs);
+}
+
+const DIALOGUE_PREVIEW_MAX = 200;
+function dialoguePreview(text: string) {
+  const textPreview = text.slice(0, DIALOGUE_PREVIEW_MAX).replace(/[\uD800-\uDBFF]$/u, '');
+  return { textPreview, textTruncated: textPreview.length < text.length };
+}
+
+function summarizeAsset(asset: Asset) {
+  const { id, kind, name, mimeType, metadata } = asset;
+  return {
+    id, kind, name, mimeType,
+    metadataStatus: metadata?.status ?? 'unknown',
+    ...(metadata?.status === 'error' ? { metadataCode: metadata.code } : {}),
+    ...(metadata?.status === 'ready' ? { warningCodes: metadata.warnings.map(({ code }) => code) } : {}),
+    ...(kind === 'image' || kind === 'audio' ? { usage: asset.usage ?? null, keywords: asset.keywords ?? [] } : {}),
+    ...(kind === 'image' || kind === 'video' ? { width: asset.width, height: asset.height } : {}),
+    ...(kind === 'audio' || kind === 'video' ? { durationMs: asset.durationMs ?? null } : {}),
+    ...(kind === 'image' && asset.flaGraphicFrame ? { graphicFrame: asset.flaGraphicFrame } : {}),
+    ...(kind === 'video' ? { codec: asset.videoTiming.codec, hasAudio: asset.videoTiming.hasAudio } : {}),
+  };
+}
+
+function queryCharacter(character: Character, input: Extract<QueryTarget, { kind: 'character' }>) {
+  const { id, name, mode, appearanceStatus, defaultExpressionId } = character;
+  const parts = mode === 'adaptive-parts' ? character.parts : [];
+  const bones = mode === 'adaptive-parts' ? character.bones ?? [] : [];
+  const expressions = character.expressions ?? [];
+  const actions = character.actions ?? [];
+  const summary = {
+    id, name, mode, placeholder: appearanceStatus === 'placeholder', defaultExpressionId: defaultExpressionId ?? null,
+    ...(mode !== 'adaptive-parts' ? { baseAssetId: character.baseAssetId ?? null } : {}),
+    ...(mode === 'composite' ? { bodyAssetId: character.bodyAssetId } : {}),
+    partCount: parts.length, boneCount: bones.length, expressionCount: expressions.length, actionCount: actions.length,
+  };
+  let detail;
+  switch (input.section) {
+    case 'parts':
+      detail = projectPage(parts, input, part => part.displayName ?? part.partId, part => {
+        const { partId, displayName, drawOrder, visible } = part;
+        const source = resolveCharacterPartVisualSource(part);
+        return { id: partId, name: displayName ?? null, drawOrder, visible,
+          source: source.kind === 'image' ? { kind: source.kind, assetId: source.assetId }
+            : { kind: source.kind, animationId: source.animationId, poseFrameOrdinal: source.poseFrameOrdinal ?? null } };
+      });
+      break;
+    case 'bones':
+      detail = projectPage(bones, input, bone => bone.name ?? bone.id, bone => {
+        const { id: boneId, name: boneName, parentBoneId, partId, restLocal, length, minDeg, maxDeg, inheritRotation } = bone;
+        return { id: boneId, name: boneName ?? null, parentBoneId, partId: partId ?? null,
+          restLocal, length, minDeg, maxDeg, inheritRotation: inheritRotation ?? true };
+      });
+      break;
+    case 'expressions':
+      detail = projectPage(expressions, input, expression => expression.name, expression => {
+        const { id: expressionId, name: expressionName } = expression;
+        const source = resolveExpressionVisualSource(expression);
+        return { id: expressionId, name: expressionName, source };
+      });
+      break;
+    case 'actions':
+      detail = projectPage(actions, input, action => action.name, action =>
+        ({ id: action.id, name: action.name, kind: 'kind' in action ? action.kind : 'baked' }));
+      break;
+  }
+  return { character: summary, ...(detail ? { section: input.section, ...detail } : {}) };
 }
 
 /** Read the live formal snapshot; a requested target never changes editor navigation. */
@@ -38,6 +119,14 @@ export function queryDesktopProject(sessionId: string, target: QueryTarget): Des
       return ok(page(project.assets.map(({ id, kind, name }) => ({ id, kind, name })), target));
     case 'characters':
       return ok(page(project.characters.map(({ id, mode, name }) => ({ id, mode, name })), target));
+    case 'asset': {
+      const asset = project.assets.find(({ id }) => id === target.assetId);
+      return asset ? ok({ asset: summarizeAsset(asset) }) : { ok: false, code: 'NOT_FOUND', message: 'Asset not found in this Project.' };
+    }
+    case 'character': {
+      const character = project.characters.find(({ id }) => id === target.characterId);
+      return character ? ok(queryCharacter(character, target)) : { ok: false, code: 'NOT_FOUND', message: 'Character not found in this Project.' };
+    }
   }
   if (!('shotId' in target)) return { ok: false, code: 'NOT_FOUND', message: 'Query target not found.' };
   const shot = project.shots.find(({ id }) => id === target.shotId);
@@ -52,8 +141,40 @@ export function queryDesktopProject(sessionId: string, target: QueryTarget): Des
     return ok({ shotId: shot.id, ...page(shot.layers.map(({ id, name, zIndex, source, locked, visible }) =>
       ({ id, name, zIndex, source, locked, visible })), target) });
   }
+  if (target.kind === 'dialogues' || target.kind === 'timeline-events' || target.kind === 'audio-clips') {
+    const { fromMs, toMs } = target;
+    if (toMs !== undefined && toMs <= (fromMs ?? 0)) {
+      return { ok: false, code: 'INVALID_REQUEST', message: 'toMs must be greater than fromMs.' };
+    }
+    const scope = { shotId: shot.id, timeDomain: 'shot-local' };
+    if (target.kind === 'dialogues') {
+      return ok({ ...scope, ...projectPage(shot.dialogues.filter(dialogue => intersects(dialogue, target)), target,
+        dialogue => dialogue.text, ({ id, startMs, endMs, text, speakerType, characterId, speakerLayerId, audioClipId, preparedAudio }) =>
+          ({ id, startMs, endMs, ...dialoguePreview(text), speakerType: speakerType ?? 'character',
+            characterId: characterId ?? null, ...(speakerLayerId !== undefined ? { speakerLayerId } : {}),
+            audioClipId: audioClipId ?? null, audioState: audioClipId ? 'attached' : preparedAudio ? 'prepared' : 'unbound' })) });
+    }
+    if (target.kind === 'audio-clips') {
+      return ok({ ...scope, ...projectPage(shot.audioClips.filter(clip => intersects(clip, target)), target,
+        clip => `${clip.name} ${clip.role}`, ({ id, name, assetId, role, startMs, endMs, offsetMs, volume }) =>
+          ({ id, name, assetId, role, startMs, endMs, offsetMs, volume })) });
+    }
+    const layerId = target.layerId;
+    if (layerId !== undefined && !shot.layers.some(layer => layer.id === layerId)) {
+      return { ok: false, code: 'NOT_FOUND', message: 'Object not found in the specified Shot.' };
+    }
+    return ok({ ...scope, ...projectPage(
+      shot.timelineEvents.filter(event => (!layerId || event.layerId === layerId) && intersects(event, target)), target,
+      event => event.type, ({ id, layerId, startMs, endMs, type }) => ({ id, layerId, startMs, endMs, type })) });
+  }
   const layer = shot.layers.find(({ id }) => id === target.layerId);
   if (!layer) return { ok: false, code: 'NOT_FOUND', message: 'Object not found in the specified Shot.' };
+  if (target.kind === 'layer-tracks') {
+    return ok({ shotId: shot.id, layerId: layer.id, timeDomain: 'shot-local',
+      ...projectPage(layer.shotMotion?.tracks ?? [], target, track => track.property,
+        ({ target: trackTarget, property, keys }) => ({ target: trackTarget, property, keyCount: keys.length,
+          firstTimeMs: keys[0]?.timeMs ?? null, lastTimeMs: keys.at(-1)?.timeMs ?? null })) });
+  }
   const { id, name, source, parentLayerId, visualPlaceholder, x, y, scaleX, scaleY, rotationDeg, flipX, opacity, visible, locked } = layer;
   const object = { id, name, source, parentLayerId: parentLayerId ?? null, placeholder: visualPlaceholder === true, locked,
     authored: { x, y, scaleX, scaleY, rotationDeg, flipX, opacity, visible },

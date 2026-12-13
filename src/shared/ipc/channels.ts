@@ -116,6 +116,7 @@ export const IPC_CHANNELS = Object.freeze({
   DESKTOP_AUTOMATION_STATUS: 'desktop-automation:status',
   DESKTOP_AUTOMATION_REQUEST: 'desktop-automation:request',
   DESKTOP_AUTOMATION_RESPONSE: 'desktop-automation:response',
+  DESKTOP_AUTOMATION_IMPORT: 'desktop-automation:import',
 } as const);
 
 export type IpcChannel = (typeof IPC_CHANNELS)[keyof typeof IPC_CHANNELS];

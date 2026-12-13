@@ -1,3 +1,4 @@
+import { applyDesktopCharacterEdit } from './desktopAutomationCharacter';
 import { applyDesktopStagingEdit } from './desktopAutomationStaging';
 import { queryDesktopProject } from './desktopAutomationQuery';
 import { editDialogueAnchor, removeDialogueAnchor } from '../../domain/services/DialogueAnchorService';
@@ -258,6 +259,7 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
   if (Date.now() >= request.deadlineMs) return fail('TIMEOUT', 'The desktop command expired.');
   const command = request.command;
   if (command.name === 'state') return readState(request);
+  if (command.name === 'asset.import') return fail('UNAVAILABLE', 'Asset import requires the guarded desktop dispatch.');
   if (command.name === 'query') return queryDesktopProject(request.sessionId, command.target);
   if (command.name === 'project.create' || command.name === 'project.open' || command.name === 'project.close') {
     return fail('UNAVAILABLE', 'Project lifecycle commands require the official desktop dispatch.');
@@ -286,6 +288,11 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
   }
   try {
     editorProjectStore.assertProjectOperationIdle();
+    if (command.name === 'character.create' || command.name === 'character.bone.create') {
+      const change = editorProjectStore.editProjectWithResult(project => applyDesktopCharacterEdit(project, command,
+        assetId => editorProjectStore.assertAssetNotDeleting(assetId)));
+      return outcome(current.revision, { command: command.name, ...change.value });
+    }
     if (command.name === 'navigate') {
       const shot = current.project.shots.find(({ id }) => id === command.shotId);
       if (!shot || (command.layerId && !shot.layers.some(({ id }) => id === command.layerId))) {

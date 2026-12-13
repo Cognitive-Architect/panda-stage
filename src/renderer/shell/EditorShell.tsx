@@ -3681,6 +3681,10 @@ export function EditorShell(): React.JSX.Element {
   useDesktopAutomation({
     isBusy: () => busy || closeConfirmOpen || flaCharacterCommitActiveRef.current,
     genesisScript: genesisScriptActions,
+    syncAssetImport: async (snapshot) => {
+      const result = await session.syncAutosave(snapshot);
+      if (result && !result.ok) throw new Error(result.error.message);
+    },
     canNavigate: () => !editorPlaybackActive && !productPreviewOpenRef.current && !assemblyActive && !characterFloatMode &&
       !newProjectDialogOpen && !exportOptionsOpen,
     lifecycle: {
