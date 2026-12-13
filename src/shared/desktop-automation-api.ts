@@ -5,7 +5,7 @@ import { GenesisVisualEditSchema } from './genesis-visual-api';
 import { CharacterAppearanceShape } from './character-appearance-api';
 import { GenesisSceneOverridesSchema, GenesisScriptUpdateRequestSchema } from './genesis-script-api';
 import { z } from 'zod';
-import { ProjectResourceImportSelectionSchema, ProjectResourceImportReuseChoiceSchema } from './project-resource-import-api';
+import { ProjectResourceImportRecoverySchema, ProjectResourceImportSelectionSchema, ProjectResourceImportReuseChoiceSchema } from './project-resource-import-api';
 import { FlaMediaIdSchema } from './fla-import-api';
 import { ProjectNameSchema } from './project-api';
 import { SHOT_MIN_DURATION_MS } from '../domain/constants';
@@ -308,7 +308,8 @@ export const DesktopAutomationResultSchema = z.discriminatedUnion('ok', [
   z.object({ ok: z.literal(true), data: z.record(z.string(), z.unknown()) }).strict(),
   z.object({ ok: z.literal(false), code: z.enum([
     'INVALID_REQUEST', 'UNAUTHORIZED', 'UNAVAILABLE', 'TIMEOUT', 'NO_PROJECT', 'STALE_SESSION', 'NOT_FOUND', 'REVISION_CONFLICT', 'PAUSED', 'UNSAVED_CHANGES', 'COMMAND_FAILED',
-  ]), message: z.string(), partial: z.strictObject({
+  ]), message: z.string(), recovery: ProjectResourceImportRecoverySchema.optional(), outcomeUnknown: z.boolean().optional(),
+  partial: z.strictObject({
     kind: z.literal('project.create'), created: z.literal(true), opened: z.boolean(), createdRoot: z.string().min(1).max(32_767),
   }).optional() }).strict(),
 ]);

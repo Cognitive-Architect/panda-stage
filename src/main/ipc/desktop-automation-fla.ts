@@ -54,10 +54,14 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       void Promise.resolve().then(() => job.cancelled ? undefined : service.inspectSource(sourcePath, job.id)).then(
         result => {
           job.settled = true;
-          if (job.cancelled && result?.ok) service.cancel({ sessionId: result.sessionId });
-          else if (result) job.result = inspectionReceipt(result);
+          if (job.cancelled) {
+            if (result?.ok) service.cancel({ sessionId: result.sessionId });
+          } else if (result) job.result = inspectionReceipt(result);
         },
-        () => { job.settled = true; job.result = { ok: false, error: { code: 'PARSER_CRASH', message: 'FLA inspection did not complete.' } }; },
+        () => {
+          job.settled = true;
+          if (!job.cancelled) job.result = { ok: false, error: { code: 'PARSER_CRASH', message: 'FLA inspection did not complete.' } };
+        },
       );
       return ok({ jobId: job.id, status: 'running', startedAt: job.startedAt });
     },
@@ -79,11 +83,10 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
     cancel(id: string): DesktopAutomationResult {
       const job = jobs.get(id);
       if (!job) return missing();
+      if (job.cancelled) return ok({ jobId: id, accepted: true, status: 'cancelled' });
       if (job.result) return ok({ jobId: id, accepted: false, status: job.result.ok ? 'completed' : 'failed' });
-      if (!job.cancelled) {
-        release(job);
-        job.cancelled = true;
-      }
+      release(job);
+      job.cancelled = true;
       return ok({ jobId: id, accepted: true, status: 'cancelled' });
     },
     close(): void {

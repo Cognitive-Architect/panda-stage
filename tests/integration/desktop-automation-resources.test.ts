@@ -9,18 +9,19 @@ import { expect, it } from 'vitest';
 import { CharacterService } from '../../src/domain';
 import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
 import { createDesktopAutomationResourceSource } from '../../src/main/ipc/desktop-automation-resource-source';
+import { AssetImportFileSystemService } from '../../src/main/services/AssetImportFileSystemService';
 import { AssetImportService } from '../../src/main/services/AssetImportService';
-import { ProjectResourceImportService } from '../../src/main/services/ProjectResourceImportService';
+import { ProjectResourceImportService, ProjectResourceImportServiceError } from '../../src/main/services/ProjectResourceImportService';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { executeDesktopResourceCommand } from '../../src/renderer/shell/desktopAutomationResources';
 import { editorProjectStore as store } from '../../src/renderer/stores/EditorProjectStore';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
-import { ProjectResourceImportChooseResponseSchema } from '../../src/shared/project-resource-import-api';
+import { ProjectResourceImportApplyResponseSchema, ProjectResourceImportChooseResponseSchema } from '../../src/shared/project-resource-import-api';
 import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
 
 const exec = promisify(execFile);
 
-it('selects, previews and imports cross-project assets without a dialog or source write; rotates the source token', async () => {
+it('imports cross-project assets through the real CLI and preserves distinct failure and recovery receipts', async () => {
   const directory = await mkdtemp(path.join(tmpdir(), 'panda-animator-resources-'));
   const projectService = new ProjectService();
   const source = await projectService.createAt(directory, '来源 素材', { name: '来源 素材' });
@@ -42,7 +43,12 @@ it('selects, previews and imports cross-project assets without a dialog or sourc
     const snapshot = store.getSnapshot();
     return snapshot?.projectRoot === root ? { ...snapshot, openInstanceId: store.getProjectInstanceId() } : null;
   };
-  const service = new ProjectResourceImportService({ projectService, getCurrentProjectSnapshot: read });
+  let fault: 'none' | 'rollback' | 'lost-receipt' = 'none';
+  const fileSystem = new AssetImportFileSystemService({
+    beforeFinalize: () => { if (fault === 'rollback') throw new Error('injected finalization error'); },
+    beforeCopyCleanupRemove: () => { if (fault === 'rollback') throw new Error('injected cleanup error'); },
+  });
+  const service = new ProjectResourceImportService({ projectService, getCurrentProjectSnapshot: read, fileSystem });
   store.open(target.projectRoot, target.project);
   const handlers = new Map<string, (event: unknown, value: unknown) => unknown>();
   const ipc = Object.assign(new EventEmitter(), {
@@ -60,7 +66,19 @@ it('selects, previews and imports cross-project assets without a dialog or sourc
           await handlers.get(IPC_CHANNELS.DESKTOP_AUTOMATION_IMPORT)!({ sender, senderFrame }, value)),
       }, {
         preview: async input => service.previewImport(input),
-        apply: async input => ({ ok: true, status: 'completed', ...await service.importResources(input) }),
+        apply: async input => {
+          try {
+            const receipt = await service.importResources(input);
+            if (fault === 'lost-receipt') throw new Error('receipt lost after the actual save');
+            return ProjectResourceImportApplyResponseSchema.parse({ ok: true, status: 'completed', ...receipt });
+          } catch (error) {
+            if (!(error instanceof ProjectResourceImportServiceError)) throw error;
+            return ProjectResourceImportApplyResponseSchema.parse({ ok: false, error: {
+              projectRoot: error.projectRoot, code: error.code, message: error.message,
+              ...(error.residualPaths.length ? { residualPaths: error.residualPaths } : {}),
+            } });
+          }
+        },
       }, async () => undefined, () => true).then(result => {
         ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, { requestId: request.requestId, result });
       });
@@ -91,9 +109,45 @@ it('selects, previews and imports cross-project assets without a dialog or sourc
     expect(store.getSnapshot()?.revision).toBe(applied.data.revision);
     expect(store.getSnapshot()?.project.characters.map(c => c.id)).toEqual(applied.data.importedCharacterIds);
     await expect(run('resource.preview', { ...select, expectedRevision: applied.data.revision })).rejects.toMatchObject({ code: 1 });
-    const continued = await run('resource.preview', { sourceToken: applied.data.continuation.sourceToken,
-      resources: [{ kind: next!.kind, id: next!.id }], expectedRevision: applied.data.revision });
-    expect(continued).toMatchObject({ ok: true, data: { newFileCount: 1 } });
+    const targetRevision = applied.data.revision;
+    const secondSelection = { resources: [{ kind: next!.kind, id: next!.id }], expectedRevision: targetRevision };
+    const continued = { ...secondSelection, sourceToken: applied.data.continuation.sourceToken };
+    expect(await run('resource.preview', continued)).toMatchObject({ ok: true, data: { newFileCount: 1 } });
+
+    const failedApply = (params: Record<string, unknown>) => run('resource.apply', params).then(
+      () => { throw new Error('Expected the CLI to exit with failure'); },
+      (error: { code: number; stdout: string }) => {
+        expect(error.code).toBe(1);
+        return JSON.parse(error.stdout);
+      },
+    );
+    // A rejected formal selection is not ambiguous and adds no recovery fields.
+    const ordinary = await failedApply({ ...secondSelection, sourceToken: select.sourceToken });
+    expect(ordinary).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+    expect(ordinary).not.toHaveProperty('recovery');
+    expect(ordinary).not.toHaveProperty('outcomeUnknown');
+
+    fault = 'rollback';
+    const rolledBack = await failedApply(continued);
+    expect(rolledBack).toMatchObject({ ok: false, code: 'COMMAND_FAILED', recovery: { reason: 'rollback',
+      residualPaths: [expect.any(String)] } });
+    expect(rolledBack).not.toHaveProperty('outcomeUnknown');
+    const [residue] = rolledBack.recovery.residualPaths as string[];
+    expect(path.basename(residue!)).toMatch(/^\.asset-import\./u);
+    expect((await readFile(residue!)).byteLength).toBeGreaterThan(0);
+    expect(store.getSnapshot()?.revision).toBe(targetRevision);
+    expect((await projectService.open(target.projectRoot)).project.assets).toHaveLength(1);
+
+    // A separately validated request actually lands on disk; deliberately drop
+    // its response. The CLI must not claim or repeat an execution it cannot settle.
+    const refreshed = await run('resource.source', { sourceRoot: source.projectRoot, expectedRevision: targetRevision });
+    fault = 'lost-receipt';
+    const unknown = await failedApply({ ...secondSelection, sourceToken: refreshed.data.sourceToken });
+    expect(unknown).toMatchObject({ ok: false, code: 'COMMAND_FAILED', outcomeUnknown: true, recovery: { reason: 'unknown' } });
+    expect(unknown.recovery).not.toHaveProperty('residualPaths');
+    expect(store.getSnapshot()?.revision).toBe(targetRevision);
+    expect((await projectService.open(target.projectRoot)).project.assets).toHaveLength(2);
+    expect((await readFile(residue!)).byteLength).toBeGreaterThan(0);
     expect(await readFile(source.projectFilePath)).toEqual(sourceBytes);
   } finally {
     close();

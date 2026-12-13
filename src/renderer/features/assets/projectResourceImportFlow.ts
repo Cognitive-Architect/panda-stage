@@ -2,6 +2,7 @@ import type {
   ProjectResourceImportApplyRequest,
   ProjectResourceImportApplyResponse,
   ProjectResourceImportContinuation,
+  ProjectResourceImportRecovery,
   ProjectResourceImportReuseChoice,
   ProjectResourceImportSelection,
 } from '../../../shared/project-resource-import-api';
@@ -36,7 +37,7 @@ export type CrossProjectResourceImportCommitResult =
       ok: false;
       message: string;
       outcomeUnknown?: boolean;
-      recovery?: { reason: 'rollback' | 'unknown'; residualPaths?: readonly string[] };
+      recovery?: ProjectResourceImportRecovery;
     };
 
 /**

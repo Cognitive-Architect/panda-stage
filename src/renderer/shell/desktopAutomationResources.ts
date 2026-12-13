@@ -15,7 +15,8 @@ export async function executeDesktopResourceCommand(
   sync: (snapshot: EditorProjectSnapshot) => Promise<void>,
   canStart: () => boolean,
 ): Promise<DesktopAutomationResult> {
-  const fail = (code: Extract<DesktopAutomationResult, { ok: false }>['code'], message: string): DesktopAutomationResult =>
+  type Failure = Extract<DesktopAutomationResult, { ok: false }>;
+  const fail = (code: Failure['code'], message: string): Failure =>
     ({ ok: false, code, message });
   const fromResourceError = (code: ProjectResourceImportErrorCode | undefined, message: string) =>
     fail(code === 'PROJECT_RESOURCE_TARGET_STALE' ? 'REVISION_CONFLICT' : 'COMMAND_FAILED', message);
@@ -80,7 +81,11 @@ export async function executeDesktopResourceCommand(
           return response;
         },
       } });
-    if (!result.ok) return fromResourceError(errorCode, result.message);
+    if (!result.ok) return {
+      ...fromResourceError(errorCode, result.message),
+      ...(result.recovery ? { recovery: result.recovery } : {}),
+      ...(result.outcomeUnknown !== undefined ? { outcomeUnknown: result.outcomeUnknown } : {}),
+    };
     const after = editorProjectStore.getSnapshot()!;
     const { ok: _ok, ...receipt } = result;
     void _ok;

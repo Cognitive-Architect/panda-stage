@@ -62,6 +62,7 @@ it('opens a local FLA through the formal preflight, exposes a bounded job and pa
       expect(result.data).not.toHaveProperty('ir');
       expect(JSON.stringify(result)).not.toContain('sourceReference');
     });
+    expect(await run('fla.inspect.cancel', { jobId })).toMatchObject({ ok: true, data: { accepted: false, status: 'completed' } });
     const next = await run('fla.inspect.status', { jobId, offset: 1, limit: 1 });
     expect(next).toMatchObject({ ok: true, data: { nextOffset: null, candidates: [{ id: 'sound-test', kind: 'sound' }] } });
     expect(await readFile(file)).toEqual(source);
@@ -113,10 +114,33 @@ it('cancels only the owned live inspection, retaining a cancelled receipt while 
     expect(cancel).not.toHaveBeenCalled();
     expect(jobs.cancel(jobId)).toMatchObject({ ok: true, data: { accepted: true, status: 'cancelled' } });
     expect(cancel).toHaveBeenCalledWith({ requestId: jobId });
+    expect(jobs.cancel(jobId)).toMatchObject({ ok: true, data: { accepted: true, status: 'cancelled' } });
     expect(jobs.start('/local/second.fla')).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
     resolve({ ok: false, error: { code: 'USER_CANCELLED', message: 'cancelled' } });
     await vi.waitFor(() => expect(jobs.start('/local/second.fla')).toMatchObject({ ok: true }));
     expect(jobs.status(jobId, 0, 25)).toMatchObject({ ok: true, data: { status: 'cancelled' } });
+    expect(jobs.cancel(jobId)).toMatchObject({ ok: true, data: { accepted: true, status: 'cancelled' } });
+    expect(cancel).toHaveBeenCalledTimes(1);
+  } finally {
+    jobs.close();
+  }
+});
+
+it('does not recast an already failed FLA inspection as cancelled', async () => {
+  const cancel = vi.fn(() => ({ accepted: true }));
+  const jobs = createDesktopFlaInspectionJobs({
+    inspectSource: async () => ({ ok: false, error: { code: 'PARSER_CRASH', message: 'worker failed' } }),
+    getSession: () => null,
+    cancel,
+  });
+  try {
+    const started = jobs.start('/local/example.fla');
+    if (!started.ok) throw new Error(started.message);
+    const jobId = started.data.jobId as string;
+    await vi.waitFor(() => expect(jobs.status(jobId, 0, 25)).toMatchObject({ ok: true,
+      data: { status: 'failed', error: { code: 'PARSER_CRASH' } } }));
+    expect(jobs.cancel(jobId)).toMatchObject({ ok: true, data: { accepted: false, status: 'failed' } });
+    expect(cancel).not.toHaveBeenCalled();
   } finally {
     jobs.close();
   }

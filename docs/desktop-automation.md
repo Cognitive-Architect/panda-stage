@@ -29,10 +29,10 @@
 
 ## 跨工程、FLA、Graphic 与关键帧
 
-- 跨工程：`resource.source` 用 `sourceRoot` 选择本地工程，返回只读候选和 `sourceToken`；用 `resource.preview` 查看依赖和预计结果，再用 `resource.apply` 正式提交选定 `resources: [{kind, id}]`。三者都传当前 `session / expectedRevision`。提交后从 `continuation` 取新令牌，用当前 revision 才能继续同源导入；旧令牌不会重新生效。
+- 跨工程：`resource.source` 用 `sourceRoot` 选择本地工程，返回只读候选和 `sourceToken`；用 `resource.preview` 查看依赖和预计结果，再用 `resource.apply` 正式提交选定 `resources: [{kind, id}]`。三者都传当前 `session / expectedRevision`。提交后从 `continuation` 取新令牌，用当前 revision 才能继续同源导入；旧令牌不会重新生效。 若失败回执含 `recovery`，按 `reason` 核对回滚或提交结果，保留 `residualPaths` 列出的文件供检查；`outcomeUnknown: true` 时先核对目标工程，不能视为未执行或直接重试。
 - FLA：`fla.inspect.start` 传本地 `.fla` 绝对路径 `sourcePath`，立即返回 `jobId`。`fla.inspect.status` 按 `offset / limit` 返回位图与音频目录、结构摘要和诊断，不输出原始媒体字节；`fla.inspect.cancel` 可取消仍运行的检查。位图用 `fla.raster.import`，把检查回执中的 `sessionId` 填入 `inspectionSessionId`，附 `sourceLabel / sourceSha256 / mediaIds` 和目标工程的 `session / expectedRevision`。只承诺已接线的位图路线；音频候选可见不代表 CLI 已支持导入，Graphic/逐帧/分件路线也未在此开放。
 - Graphic：`query` 的 `graphics` 和 `graphic-nodes` 返回已有定义与节点路径。用 `graphic.create` 从指定镜头里已有 Graphic 实例的真实节点提取原生定义，`layer.place` 可放置新定义。`graphic.edit` 明确 `scope: "definition"` 后才编辑共享节点或内帧；只想改某个实例时先 `graphic.instance.detach`，再用它返回的定义 ID。
-- 表演：`layer.keyframe.edit` 对指定镜头/图层的根轨道使用正式帧格，支持写入、移动、复制、删除和原生缓动/Bézier；写入量是轨道相对变换，不是世界坐标。`camera.edit` 支持相机模式、自动构图设置、手动相机键和正式帧求值。`audio.place` 用已有音频放置 BGM/SFX，`audio.edit` 移动、裁切、调音量，受对白绑定保护。`dialogue.create` 添加正式旁白或角色台词，不自动附加音频。
+- 表演：`layer.keyframe` 使用 `edit` 参数对指定镜头/图层的根轨道使用正式帧格，支持写入、移动、复制、删除和原生缓动/Bézier；写入量是轨道相对变换，不是世界坐标。`camera.edit` 支持相机模式、自动构图设置、手动相机键和正式帧求值。`audio.place` 用已有音频放置 BGM/SFX，`audio.edit` 移动、裁切、调音量，受对白绑定保护。`dialogue.create` 添加正式旁白或角色台词，不自动附加音频。
 - 保存检查点：`project.save` 使用 `sessionId` 与 `expected: {projectId, instanceId, revision}`。脏工程走现有正式保存；干净工程返回 `status: "clean"`，不重复写，不关闭或切换工程。
 
 ## 读取、改台词、撤销
