@@ -1,4 +1,5 @@
 import { readDesktopActionRecipe } from './desktopAutomationReusableResource';
+import { readNodeMotion, readPartMotion } from './desktopAutomationPartMotion';
 import { readDesktopActionSource } from './desktopAutomationActionSource';
 import { readDesktopGraphicShape } from './desktopAutomationGraphicShape';
 import { readDesktopGraphicNodeState } from './desktopAutomationGraphicNodeAuthoring';
@@ -72,12 +73,14 @@ function queryCharacter(character: Character, input: Extract<QueryTarget, { kind
     ...(mode !== 'adaptive-parts' ? { baseAssetId: character.baseAssetId ?? null } : {}),
     ...(mode === 'composite' ? { bodyAssetId: character.bodyAssetId } : {}),
     partCount: parts.length, boneCount: bones.length, expressionCount: expressions.length, actionCount: actions.length,
+    subtitleStylePreference: character.subtitleStylePreference ?? null,
   };
   if (input.section === 'mouth') {
     const poses = character.mouthPoseSet;
     return { character: summary, section: 'mouth', driveMode: poses?.driveMode ?? null,
       restPoseId: poses?.restPoseId ?? null, analyzerMapping: poses?.analyzerMapping ?? null,
       talkingAnimationId: character.talkingAnimationId ?? null, talkingAnimationPlayback: character.talkingAnimationPlayback ?? null,
+      expressionTalkingSources: character.expressionTalkingSources ?? {},
       mouthOpenAssetId: character.mouthOpenAssetId ?? null, mouthOpenVisualSource: character.mouthOpenVisualSource ?? null,
       ...projectPage(poses?.poses ?? [], input, pose => pose.name, pose => pose) };
   }
@@ -127,6 +130,7 @@ function queryCharacter(character: Character, input: Extract<QueryTarget, { kind
     ...(input.section === 'parts' && character.mode === 'adaptive-parts' ? {
       sourceRootTransform: character.sourceRootTransform, faceBinding: character.faceBinding ?? null,
       headMotionBinding: character.headMotionBinding ?? null,
+      motionMappings: character.motionMappings ?? [],
     } : {}) };
 }
 
@@ -142,6 +146,14 @@ export function queryDesktopProject(sessionId: string, target: QueryTarget): Des
   const identity = { session: { sessionId, projectId: project.id, instanceId }, revision, dirty };
   const ok = (data: Record<string, unknown>): DesktopAutomationResult => ({ ok: true, data: { ...identity, ...data } });
   switch (target.kind) {
+    case 'subtitle-styles': return ok(projectPage(project.subtitleStyles, target, style => style.name, style => style));
+    case 'face-motion':
+    case 'bone-motion':
+      try { return ok(readNodeMotion(project, target)); }
+      catch (error) { return { ok: false, code: 'COMMAND_FAILED', message: error instanceof Error ? error.message : 'Node unavailable.' }; }
+    case 'part-motion':
+      try { return ok(readPartMotion(project, target)); }
+      catch (error) { return { ok: false, code: 'COMMAND_FAILED', message: error instanceof Error ? error.message : 'Part unavailable.' }; }
     case 'project':
       return ok({ project: { id: project.id, root: snapshot.projectRoot, name: project.name, schemaVersion: project.schemaVersion,
         fps: project.fps, width: project.width, height: project.height,

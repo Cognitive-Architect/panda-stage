@@ -1,5 +1,7 @@
 import { applyDesktopAction, applyDesktopActionSource } from './desktopAutomationActionSource';
 import { prepareDialogueSchedule } from './desktopAutomationSchedule';
+import { editFaceMotion, editPartMotion, prepareMotionMapping } from './desktopAutomationPartMotion';
+import { SubtitleStyleService } from '../../domain/services/SubtitleStyleService';
 import { prepareDesktopLayerCopy, prepareDesktopLayerLayout } from './desktopAutomationLayerLayout';
 import { applyDesktopGraphicShape } from './desktopAutomationGraphicShape';
 import { applyDesktopGraphicNodeAuthoring } from './desktopAutomationGraphicNodeAuthoring';
@@ -323,6 +325,25 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
   }
   try {
     editorProjectStore.assertProjectOperationIdle();
+    if (command.name === 'character.part.keyframe') {
+      editorProjectStore.editProject(project => editPartMotion(project, command), '编辑分件关键帧');
+      return outcome(current.revision, { command: command.name, partId: command.partId });
+    }
+    if (command.name === 'character.face.keyframe') {
+      editorProjectStore.editProject(project => editFaceMotion(project, command), '编辑脸部关键帧');
+      return outcome(current.revision, { command: command.name, layerId: command.layerId });
+    }
+    if (command.name === 'subtitle.style.edit') {
+      editorProjectStore.editProject(project => new SubtitleStyleService().update(project, command.styleId, command.patch), '修改字幕样式');
+      return outcome(current.revision, { command: command.name, styleId: command.styleId });
+    }
+    if (command.name === 'motion.mapping.plan' || command.name === 'motion.mapping.apply') {
+      const { project, receipt, actionId, eventId } = prepareMotionMapping(current.project, command);
+      if (command.name === 'motion.mapping.plan') return { ok: true, data: { revision: current.revision, ...receipt } };
+      if (receipt.missingSourcePartIds.length && !command.allowPartial) return fail('COMMAND_FAILED', 'Review unmapped parts before applying.');
+      editorProjectStore.editProject(() => project, '映射角色动作');
+      return outcome(current.revision, { command: command.name, ...receipt, actionId, eventId });
+    }
     if (command.name === 'dialogue.schedule.plan' || command.name === 'dialogue.schedule.apply') {
       const prepared = prepareDialogueSchedule(current.project, command, id => editorProjectStore.assertAssetNotDeleting(id));
       if (!prepared.project) return { ok: true, data: { revision: current.revision, ...prepared.receipt } };

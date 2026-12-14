@@ -1,5 +1,6 @@
 import { applyDiscretePropertyKeyMove, planDiscretePropertyKeyMove, planDiscretePropertyKeyScale } from '../../domain/services/DiscretePropertyKeyService';
 import { isValidFrameTime } from '../../domain/timeline/frame-grid';
+import { characterBoneCompositeKeyTimes, characterBonePoseValues } from '../../domain/services/CharacterBoneService';
 import { applyClipGroupMove, planClipGroupMove } from '../../domain/services/TimelineClipGroupService';
 import { CharacterBoneService, LayerMotionService, TimelineEventBatchService, characterBoneTargetRef,
   deleteUserMotionPreset, renameUserMotionPreset, readTargetAuthoredKeyValues, type Project } from '../../domain';
@@ -16,6 +17,12 @@ export function applyDesktopBoneKey(project: Project, command: Command<'characte
   let next: Project;
   const timeMs = 'toTimeMs' in edit ? edit.toTimeMs : edit.timeMs;
   if (edit.kind === 'upsert') next = bones.applyBonePose(project, { ...target, timeMs, autoKey: true }, edit.values);
+  else if (edit.kind === 'copy') {
+    const layer = project.shots.find(item => item.id === shotId)?.layers.find(item => item.id === layerId);
+    if (!layer || !characterBoneCompositeKeyTimes(layer, boneId).includes(edit.fromTimeMs)) throw new Error('No authored bone key.');
+    const pose = characterBonePoseValues(project, { ...target, timeMs: edit.fromTimeMs, autoKey: true });
+    next = bones.pasteBonePose(project, { ...target, targetTimeMs: timeMs, pose });
+  } else if (edit.kind === 'easing') next = bones.setBoneKeyEasing(project, { ...target, timeMs, interpolationToNext: edit.easing });
   else if (edit.kind === 'move') next = bones.retimeBoneKey(project, { ...target, fromTimeMs: edit.fromTimeMs, toTimeMs: timeMs });
   else next = bones.deleteBoneKey(project, { ...target, timeMs });
   const tracks = next.shots.find(shot => shot.id === shotId)?.layers.find(layer => layer.id === layerId)?.shotMotion?.tracks ?? [];

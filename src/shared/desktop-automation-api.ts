@@ -36,6 +36,7 @@ import { ExportPreferencesSchema } from '../domain/models/exportPreferences';
 import { AnimationPlaybackSchema, CharacterEndEffectorLockSchema, LayerDepthSchema, CharacterPartInstanceAdjustmentSchema, LayerAttachmentTargetSchema, LayerParentKeyDepthModeSchema } from '../domain/models/layer';
 import { FLA_GRAPHIC_STRUCTURE_MAX_DEPTH, FlaStructureMatrixV1Schema } from '../domain/models/flaGraphicStructure';
 import { SubtitleStyleOverrideSchema } from '../domain/models/subtitle';
+import { CharacterMotionMappingRuleSchema, TalkingAnimationPlaybackSchema } from '../domain/models/character';
 import { MouthCueStateSchema } from '../domain/models/timeline-event';
 
 export const DESKTOP_AUTOMATION_PROTOCOL = 1 as const;
@@ -163,6 +164,10 @@ const QueryTargetSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('dialogues'), shotId: z.uuid(), ...QueryPage, ...QueryWindow }),
   z.strictObject({ kind: z.literal('audio-clips'), shotId: z.uuid(), ...QueryPage, ...QueryWindow }),
   z.strictObject({ kind: z.literal('action-source'), shotId: z.uuid(), layerId: z.uuid(), eventId: z.uuid() }),
+  z.strictObject({ kind: z.literal('part-motion'), shotId: z.uuid(), layerId: z.uuid(), partId: z.uuid(), timeMs: TimeMsSchema }),
+  z.strictObject({ kind: z.literal('face-motion'), shotId: z.uuid(), layerId: z.uuid(), timeMs: TimeMsSchema }),
+  z.strictObject({ kind: z.literal('bone-motion'), shotId: z.uuid(), layerId: z.uuid(), boneId: z.uuid(), timeMs: TimeMsSchema }),
+  z.strictObject({ kind: z.literal('subtitle-styles'), ...QueryPage }),
   z.strictObject({ kind: z.literal('timeline-events'), shotId: z.uuid(), layerId: z.uuid().optional(), ...QueryPage, ...QueryWindow }),
   z.strictObject({ kind: z.literal('layer-visual'), shotId: z.uuid(), layerId: z.uuid(), timeMs: TimeMsSchema.optional() }),
   z.strictObject({ kind: z.literal('character-locks'), shotId: z.uuid(), layerId: z.uuid(), timeMs: TimeMsSchema }),
@@ -195,6 +200,8 @@ const ResourceSelection = {
   reuseDefinitions: z.array(ProjectResourceImportReuseChoiceSchema).max(100).optional(),
 };
 const GuardedScene = { ...Scene, expectedRevision: TimeMsSchema, shotId: z.uuid() };
+const MotionMapShape = { ...GuardedScene, layerId: z.uuid(), startMs: TimeMsSchema,
+  sourceCharacterId: z.uuid(), sourceActionId: z.uuid(), rules: z.array(CharacterMotionMappingRuleSchema).min(1).optional() };
 const DialogueScheduleShape = { ...GuardedScene, startMs: TimeMsSchema, gapMs: TimeMsSchema.optional(),
   speechPace: z.number().positive().optional(), overlap: z.boolean().optional(),
   rows: z.array(z.strictObject({
@@ -429,6 +436,9 @@ const characterDefinitionEditStep = z.strictObject({ name: z.literal('character.
       z.strictObject({ kind: z.literal('action.save'), actionId: z.uuid().optional(), name: NameSchema, animationId: z.uuid(),
         placement: z.strictObject({ offsetX: z.number(), offsetY: z.number(), scale: z.number().positive() }).optional() }),
       z.strictObject({ kind: z.literal('action.remove'), actionId: z.uuid() }),
+      z.strictObject({ kind: z.literal('talking'), expressionId: z.uuid().optional(), animationId: z.uuid().nullable(),
+        playback: TalkingAnimationPlaybackSchema.optional() }),
+      z.strictObject({ kind: z.literal('subtitle.preference'), patch: SubtitleStyleOverrideSchema.nullable() }),
       z.strictObject({ kind: z.literal('part.add'), part: CharacterPartSchema }),
       z.strictObject({ kind: z.literal('part.source'), partId: z.uuid(), source: z.discriminatedUnion('kind', [
         z.strictObject({ kind: z.literal('image'), assetId: z.uuid() }),
@@ -574,6 +584,22 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     ]) }),
   z.strictObject({ name: z.literal('dialogue.edit'), ...GuardedScene, dialogueId: z.uuid(), edit: GuardedDialogueEditSchema }),
   z.strictObject({ name: z.literal('dialogue.schedule.plan'), ...DialogueScheduleShape }),
+  z.strictObject({ name: z.literal('subtitle.style.edit'), ...Scene, expectedRevision: TimeMsSchema,
+    styleId: z.uuid(), patch: SubtitleStyleOverrideSchema }),
+  z.strictObject({ name: z.literal('motion.mapping.plan'), ...MotionMapShape }),
+  z.strictObject({ name: z.literal('motion.mapping.apply'), ...MotionMapShape, rules: z.array(CharacterMotionMappingRuleSchema).min(1),
+    allowPartial: z.boolean().optional() }),
+  z.strictObject({ name: z.literal('character.part.keyframe'), ...GuardedScene, layerId: z.uuid(), partId: z.uuid(),
+    edit: z.discriminatedUnion('kind', [
+      z.strictObject({ kind: z.literal('upsert'), timeMs: TimeMsSchema, values: z.partialRecord(TransformAnimationPropertySchema,
+        z.number()).refine(values => Object.keys(values).length > 0) }),
+      z.strictObject({ kind: z.literal('appearance'), timeMs: TimeMsSchema, visible: z.boolean().optional(),
+        opacity: z.number().min(0).max(1).optional() }).refine(row => row.visible !== undefined || row.opacity !== undefined),
+      z.strictObject({ kind: z.literal('delete'), timeMs: TimeMsSchema }),
+      z.strictObject({ kind: z.literal('copy'), fromTimeMs: TimeMsSchema, toTimeMs: TimeMsSchema }),
+      z.strictObject({ kind: z.literal('move'), fromTimesMs: z.array(TimeMsSchema).min(1).max(100), deltaFrames: z.int() }),
+      z.strictObject({ kind: z.literal('easing'), timeMs: TimeMsSchema, easing: AnimationInterpolationSchema }),
+    ]) }),
   z.strictObject({ name: z.literal('dialogue.schedule.apply'), ...DialogueScheduleShape, extendShotToMs: TimeMsSchema.optional() }),
   z.strictObject({ name: z.literal('mouth.cue'), ...GuardedScene, layerId: z.uuid(), edit: z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('set'), timeMs: TimeMsSchema, state: MouthCueStateSchema }),
@@ -672,8 +698,19 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('character.body-pose.plan'), ...BodyPosePlacementShape }),
   z.strictObject({ name: z.literal('character.body-pose.apply'), ...BodyPosePlacementShape }),
   z.strictObject({ name: z.literal('character.body-pose.delete'), ...BodyPoseShape, poseId: z.uuid() }),
+  z.strictObject({ name: z.literal('character.face.keyframe'), ...GuardedScene, layerId: z.uuid(),
+    edit: z.discriminatedUnion('kind', [
+      z.strictObject({ kind: z.literal('upsert'), timeMs: TimeMsSchema,
+        values: z.partialRecord(TransformAnimationPropertySchema, z.number()).refine(values => Object.keys(values).length > 0) }),
+      z.strictObject({ kind: z.literal('copy'), fromTimeMs: TimeMsSchema, toTimeMs: TimeMsSchema }),
+      z.strictObject({ kind: z.literal('move'), fromTimeMs: TimeMsSchema, toTimeMs: TimeMsSchema }),
+      z.strictObject({ kind: z.literal('delete'), timeMs: TimeMsSchema }),
+      z.strictObject({ kind: z.literal('easing'), timeMs: TimeMsSchema, easing: AnimationInterpolationSchema }),
+    ]) }),
   z.strictObject({ name: z.literal('character.bone.keyframe'), ...GuardedScene, layerId: z.uuid(), boneId: z.uuid(),
     edit: z.discriminatedUnion('kind', [
+      z.strictObject({ kind: z.literal('copy'), fromTimeMs: TimeMsSchema, toTimeMs: TimeMsSchema }),
+      z.strictObject({ kind: z.literal('easing'), timeMs: TimeMsSchema, easing: AnimationInterpolationSchema }),
       z.strictObject({ kind: z.literal('upsert'), timeMs: TimeMsSchema, values: BoneKeyValuesSchema }),
       z.strictObject({ kind: z.literal('move'), fromTimeMs: TimeMsSchema, toTimeMs: TimeMsSchema }),
       z.strictObject({ kind: z.literal('delete'), timeMs: TimeMsSchema }),

@@ -2,6 +2,7 @@ import { CharacterBoneService, CharacterService, resolveCharacterPartVisualSourc
 import { CharacterPartInstanceService } from '../../domain/services/CharacterPartInstanceService';
 import { characterPartPlacementForReplacement, characterPartSourceBounds, characterPartTransformFromStaticAdjustment, removeAdaptivePartFromDefinition } from '../../domain';
 import { CharacterVectorSkinService } from '../../domain/services/CharacterVectorSkinService';
+import { SubtitleStyleService } from '../../domain/services/SubtitleStyleService';
 import { resolveCharacterFaceSource } from '../../domain/selectors/characterFaceSource';
 import type { CharacterFaceSource } from '../../domain/models/character';
 import type { ProductionEdit } from '../../shared/desktop-automation-api';
@@ -152,6 +153,12 @@ function editDefinition(
       next = characters.setAction(project, characterId, { ...edit, id: edit.actionId });
       break;
     case 'action.remove': next = characters.removeAction(project, characterId, edit.actionId); break;
+    case 'subtitle.preference': next = new SubtitleStyleService().setCharacterPreference(project, characterId, edit.patch); break;
+    case 'talking':
+      next = edit.expressionId
+        ? characters.setExpressionTalkingAnimation(project, characterId, edit.expressionId, edit.animationId, edit.playback)
+        : characters.setTalkingAnimation(project, characterId, edit.animationId, edit.playback);
+      break;
     case 'skin.create': next = skins.create(project, characterId, edit); break;
     case 'skin.delete': next = skins.delete(project, characterId, edit.skinId); break;
     case 'face.binding': next = characters.setAdaptivePartsFaceBinding(project, characterId, edit.binding); break;

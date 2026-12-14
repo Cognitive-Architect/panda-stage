@@ -223,6 +223,9 @@ it('edits only the named Bone’s native pose keys with revision protection and 
   expect(runBone({ kind: 'upsert', timeMs: 125, values: { 'transform.rotationDeg': 50 } }))
     .toMatchObject({ ok: true, data: { keyValues: { 'transform.rotationDeg': 30 }, timeDomain: 'shot-local' } });
   const beforeMove = editorProjectStore.getSnapshot()!;
+  expect(runBone({ kind: 'copy', fromTimeMs: 125, toTimeMs: 500 }))
+    .toMatchObject({ ok: true, data: { keyValues: { 'transform.rotationDeg': 30 } } });
+  expect(editorProjectStore.undo()).toBe(true);
   expect(runBone({ kind: 'move', fromTimeMs: 125, toTimeMs: 250 }))
     .toMatchObject({ ok: true, data: { keyValues: { 'transform.rotationDeg': 30 } } });
   const layer = editorProjectStore.getSnapshot()?.project.shots.find(shot => shot.id === fixture.shotId)?.layers
@@ -445,4 +448,18 @@ it('captures authored part tracks and places the returned shared action as a rea
   expect(editorProjectStore.getSnapshot()!.project.shots[0]!.timelineEvents).toContainEqual(
     expect.objectContaining({ id: placed.data.eventId, layerId, actionId: saved.data.actionId }));
   expect(apply({ kind: 'remove', eventId: placed.data.eventId })).toMatchObject({ ok: true, data: { changed: true } });
+});
+
+it('authors a shot-local part transform and copies a pose without addressing an action source', () => {
+  const fixture = buildBoneFixture(2);
+  const { shotId, layerId } = fixture;
+  const session = open(fixture.project);
+  const target = { shotId, layerId, partId: fixture.partIds[0]! };
+  const apply = (edit: unknown) => run({ name: 'character.part.keyframe', session, ...target,
+    expectedRevision: editorProjectStore.getSnapshot()!.revision, edit });
+  expect(apply({ kind: 'upsert', timeMs: 500, values: { 'transform.offsetX': 34 } })).toMatchObject({ ok: true });
+  expect(apply({ kind: 'copy', fromTimeMs: 500, toTimeMs: 1000 })).toMatchObject({ ok: true });
+  expect(run({ name: 'query', target: { kind: 'part-motion', ...target, timeMs: 1000 } })).toMatchObject({
+    ok: true, data: { clock: 'shot', timesMs: expect.arrayContaining([500, 1000]), values: { 'transform.offsetX': 34 } },
+  });
 });
