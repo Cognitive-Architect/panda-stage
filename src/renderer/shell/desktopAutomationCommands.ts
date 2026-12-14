@@ -1,3 +1,4 @@
+import { applyDesktopGraphicNodeAuthoring } from './desktopAutomationGraphicNodeAuthoring';
 import { applyDesktopArmChain, prepareDesktopArmIk } from './desktopAutomationArmIk';
 import { applyDesktopLayerVisual } from './desktopAutomationLayerVisual';
 import { applyDesktopReusableResource, planDesktopAnimationSegment } from './desktopAutomationReusableResource';
@@ -346,6 +347,10 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         command.name === 'dialogue.edit' || command.name === 'mouth.cue') {
       const change = editorProjectStore.editProjectWithResult(project => applyDesktopSoundEdit(project, command,
         assetId => editorProjectStore.assertAssetNotDeleting(assetId)));
+      return outcome(current.revision, { command: command.name, ...change.value });
+    }
+    if (command.name === 'graphic.node.author') {
+      const change = editorProjectStore.editProjectWithResult(project => applyDesktopGraphicNodeAuthoring(project, command), '编辑元件内部节点');
       return outcome(current.revision, { command: command.name, ...change.value });
     }
     if (command.name === 'graphic.create' || command.name === 'graphic.edit' || command.name === 'graphic.instance.detach') {

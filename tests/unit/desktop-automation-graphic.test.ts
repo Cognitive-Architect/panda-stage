@@ -1,5 +1,5 @@
 import { afterEach, expect, it } from 'vitest';
-import { isNativeFlaGraphicDefinition, ShotService } from '../../src/domain';
+import { isFlaGraphicDefinition, isNativeFlaGraphicDefinition, ProjectSchema, ShotService } from '../../src/domain';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { selectionStore } from '../../src/renderer/stores/selectionStore';
@@ -127,4 +127,58 @@ it('reads held frames and edits their authored native content using formal node 
   expect(edit({ name: 'graphic.edit', scope: 'definition', animationId: SOURCE_GRAPHIC_ID,
     edit: { kind: 'frame.extend', count: 1 } })).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
   expect(editorProjectStore.getSnapshot()).toBe(before);
+});
+
+it('separates instance transform/text from shared internal transform keys', () => {
+  const base = buildNativeBitmapOnlyProject();
+  const definition = base.project.animations.find(item => item.id === base.animationId)!;
+  if (!isFlaGraphicDefinition(definition) || !definition.structure) throw new Error('Expected native Graphics.');
+  const sourceFrame = definition.structure.frames[0]!;
+  if (!('layers' in sourceFrame)) throw new Error('Expected a full frame.');
+  const local = { a: 1, b: 0, c: 0, d: 1, tx: 2, ty: 3 };
+  const headline = {
+    type: 'opaque', id: 'headline', opaqueKind: 'text', drawOrder: 1, localTransform: local,
+    fallbackAssetId: UNUSED_MEDIA_ASSET_ID, fallbackScope: 'subtree',
+    fallbackViewBox: { x: 0, y: 0, width: 40, height: 24 },
+    editableText: { left: 0, width: 40, height: 24, runs: [{ characters: '原文', alignment: 'left',
+      size: 14, lineHeight: 16, lineSpacing: 0, letterSpacing: 0, fillColor: '#112233', alpha: 1, bold: false, italic: false }] },
+  };
+  const withText = ProjectSchema.parse({ ...base.project,
+    animations: base.project.animations.map(item => item.id !== definition.id ? item : { ...definition,
+      structure: { ...definition.structure, frames: [{ ...sourceFrame, layers: [{
+        ...sourceFrame.layers[0], nodes: [...sourceFrame.layers[0]!.nodes, headline],
+      }] }] } }),
+  });
+  const first = placeGraphicLayer(withText, IDS.shot, base.animationId);
+  const second = placeGraphicLayer(first.project, IDS.shot, base.animationId);
+  editorProjectStore.open('C:/tmp/graphic-native-authoring', second.project);
+  const nodePath = [sourceFrame.layers[0]!.nodes[0]!.id];
+  const address = { shotId: IDS.shot, layerId: first.layerId, animationId: base.animationId, frameOrdinal: 0, nodePath };
+  const author = (patch: unknown, target = address) => edit({ name: 'graphic.node.author', ...target, edit: patch });
+  const read = (target = address, extra: Record<string, unknown> = {}) =>
+    command({ name: 'query', target: { kind: 'graphic-node-state', ...target, ...extra } });
+  const another = { ...address, layerId: second.layerId };
+  const initial = editorProjectStore.getSnapshot()!;
+  const matrix = { ...local, tx: 33 };
+  expect(author({ kind: 'transform', scope: 'instance', matrix }, { ...address, animationId: SOURCE_GRAPHIC_ID }))
+    .toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+  expect(editorProjectStore.getSnapshot()).toBe(initial);
+  expect(author({ kind: 'transform', scope: 'instance', matrix })).toMatchObject({ ok: true, data: { instanceMatrix: matrix } });
+  const textTarget = { ...address, nodePath: ['headline'] };
+  expect(author({ kind: 'text', scope: 'instance', characters: '第一镜的字幕' }, textTarget))
+    .toMatchObject({ ok: true, data: { definitionText: '原文', instanceText: '第一镜的字幕' } });
+  expect(read({ ...textTarget, layerId: second.layerId })).toMatchObject({ ok: true, data: { definitionText: '原文', instanceText: null } });
+  expect(read(another)).toMatchObject({ ok: true, data: { instanceMatrix: null } });
+  expect(author({ kind: 'key.add', scope: 'definition', internalTimeMs: 0, easing: 'hold' }))
+    .toMatchObject({ ok: true, data: { timeline: { totalKeys: 1, keyframes: [{ timeMs: 0, easing: 'hold' }] } } });
+  expect(author({ kind: 'key.add', scope: 'definition', internalTimeMs: 42 })).toMatchObject({ ok: true });
+  expect(author({ kind: 'key.transform', scope: 'definition', internalTimeMs: 42, matrix: { ...matrix, tx: 49 } }))
+    .toMatchObject({ ok: true, data: { changed: true } });
+  expect(read(another, { keyOffset: 1, keyLimit: 1 })).toMatchObject({
+    ok: true, data: { timeDomain: 'graphic-internal', timeline: { totalKeys: 2, keyframes: [{ timeMs: 42 }], nextKeyOffset: null } },
+  });
+  expect(author({ kind: 'key.remove', scope: 'definition', internalTimeMs: 42 }))
+    .toMatchObject({ ok: true, data: { timeline: { totalKeys: 1 } } });
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(read(another)).toMatchObject({ ok: true, data: { instanceMatrix: null, timeline: { totalKeys: 2 } } });
 });

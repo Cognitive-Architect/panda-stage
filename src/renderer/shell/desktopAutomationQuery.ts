@@ -1,3 +1,4 @@
+import { readDesktopGraphicNodeState } from './desktopAutomationGraphicNodeAuthoring';
 import { summarizeDesktopLayerVisual } from './desktopAutomationLayerVisual';
 import { listDesktopGraphics, queryDesktopGraphicNodes } from './desktopAutomationGraphic';
 import { CharacterEndEffectorLockService } from '../../domain/services/CharacterEndEffectorLockService';
@@ -163,6 +164,9 @@ export function queryDesktopProject(sessionId: string, target: QueryTarget): Des
       return ok(page(project.characters.map(({ id, mode, name }) => ({ id, mode, name })), target));
     case 'graphics':
       return ok(listDesktopGraphics(project, target));
+    case 'graphic-node-state':
+      try { return ok(readDesktopGraphicNodeState(project, target)); }
+      catch (error) { return { ok: false, code: 'NOT_FOUND', message: error instanceof Error ? error.message : 'Graphic node not found.' }; }
     case 'graphic-nodes': {
       try {
         const result = queryDesktopGraphicNodes(project, target);

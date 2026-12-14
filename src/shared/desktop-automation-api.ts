@@ -1,3 +1,5 @@
+import { FlaGraphicTransformEasingSchema } from '../domain/models/flaGraphicTimeline';
+import { FlaGraphicTextValueSchema } from '../domain/models/flaGraphicInstanceText';
 import { LayerCoverageMaskTargetsSchema } from '../domain/models/layerCoverageMask';
 import { LayerVisualEffectsSchema } from '../domain/models/layerVisualEffects';
 import { PIN_WARP_MAX_PINS, PinWarpMeshDensitySchema, PinWarpPointSchema } from '../domain/models/pinWarp';
@@ -30,7 +32,7 @@ import { AnimationBezierSchema, AnimationCurveSchema, AnimationInterpolationSche
 import { AnimationTargetRefSchema } from '../domain/models/animationCore';
 import { ExportPreferencesSchema } from '../domain/models/exportPreferences';
 import { AnimationPlaybackSchema, CharacterEndEffectorLockSchema, LayerDepthSchema, CharacterPartInstanceAdjustmentSchema, LayerAttachmentTargetSchema } from '../domain/models/layer';
-import { FLA_GRAPHIC_STRUCTURE_MAX_DEPTH } from '../domain/models/flaGraphicStructure';
+import { FLA_GRAPHIC_STRUCTURE_MAX_DEPTH, FlaStructureMatrixV1Schema } from '../domain/models/flaGraphicStructure';
 import { SubtitleStyleOverrideSchema } from '../domain/models/subtitle';
 import { MouthCueStateSchema } from '../domain/models/timeline-event';
 
@@ -127,6 +129,8 @@ const QueryTargetSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('asset'), assetId: z.uuid() }),
   z.strictObject({ kind: z.literal('asset-references'), assetId: z.uuid(), ...QueryPage }),
   z.strictObject({ kind: z.literal('graphics'), ...QueryPage }),
+  z.strictObject({ kind: z.literal('graphic-node-state'), shotId: z.uuid(), layerId: z.uuid(), animationId: z.uuid(),
+    ...GraphicNodeTargetShape, keyOffset: TimeMsSchema.optional(), keyLimit: z.number().int().min(1).max(100).optional() }),
   z.strictObject({ kind: z.literal('graphic-nodes'), animationId: z.uuid(), frameOrdinal: TimeMsSchema,
     parentPath: GraphicNodePathSchema.optional(), ...QueryPage }),
   z.strictObject({ kind: z.literal('character'), characterId: z.uuid(),
@@ -588,6 +592,22 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
       z.strictObject({ kind: z.literal('bind-part'), partId: z.uuid().nullable() }),
       z.strictObject({ kind: z.literal('delete') }),
     ]) }),
+  z.strictObject({ name: z.literal('graphic.node.author'), ...GuardedScene, layerId: z.uuid(), animationId: z.uuid(),
+    ...GraphicNodeTargetShape,
+    edit: z.discriminatedUnion('kind', [
+      z.strictObject({ kind: z.literal('transform'), scope: z.enum(['instance', 'definition']), matrix: FlaStructureMatrixV1Schema }),
+      z.strictObject({ kind: z.literal('text'), scope: z.literal('instance'), characters: FlaGraphicTextValueSchema }),
+      z.strictObject({ kind: z.literal('key.add'), scope: z.literal('definition'), internalTimeMs: TimeMsSchema,
+        easing: FlaGraphicTransformEasingSchema.optional() }),
+      z.strictObject({ kind: z.literal('key.transform'), scope: z.literal('definition'), internalTimeMs: TimeMsSchema,
+        matrix: FlaStructureMatrixV1Schema }),
+      z.strictObject({ kind: z.literal('key.easing'), scope: z.literal('definition'), internalTimeMs: TimeMsSchema,
+        easing: FlaGraphicTransformEasingSchema }),
+      z.strictObject({ kind: z.literal('key.remove'), scope: z.literal('definition'), internalTimeMs: TimeMsSchema }),
+      z.strictObject({ kind: z.enum(['key.move', 'key.copy']), scope: z.literal('definition'),
+        fromInternalTimeMs: TimeMsSchema, toInternalTimeMs: TimeMsSchema }),
+    ]),
+  }),
   z.strictObject({ name: z.literal('graphic.create'), ...GuardedScene, layerId: z.uuid(), frameOrdinal: TimeMsSchema,
     nodePaths: z.array(GraphicNodePathSchema).min(1).max(64), title: NameSchema.optional() }),
   z.strictObject({ name: z.literal('graphic.edit'), ...Scene, expectedRevision: TimeMsSchema,
