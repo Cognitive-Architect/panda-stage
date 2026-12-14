@@ -21,7 +21,7 @@ import { FlaSoundImportRequestSchema } from './fla-sound-api';
 import { AssetImportErrorSchema } from './asset-import-api';
 import { ProjectNameSchema } from './project-api';
 import { SHOT_MIN_DURATION_MS } from '../domain/constants';
-import { BodyPlacementSchema, FacePlacementSchema, CharacterBoneSchema, CharacterFaceGraphicSourceSchema, CharacterPartSchema, CharacterPartTransformSchema, CharacterPartVisualSourceSchema, MouthPoseSetSchema } from '../domain/models/character';
+import { BodyPlacementSchema, CharacterArmChainKindSchema, CharacterArmChainSchema, FacePlacementSchema, CharacterBoneSchema, CharacterFaceGraphicSourceSchema, CharacterPartSchema, CharacterPartTransformSchema, CharacterPartVisualSourceSchema, MouthPoseSetSchema } from '../domain/models/character';
 import { NameSchema } from '../domain/models/common';
 import { AssetKeywordsSchema, AudioAssetUsageSchema, ImageAssetUsageSchema } from '../domain/models/asset';
 import { ExportOutputConfigurationSchema, ExportVideoFormatSchema } from './export-output-profile';
@@ -130,7 +130,7 @@ const QueryTargetSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('graphic-nodes'), animationId: z.uuid(), frameOrdinal: TimeMsSchema,
     parentPath: GraphicNodePathSchema.optional(), ...QueryPage }),
   z.strictObject({ kind: z.literal('character'), characterId: z.uuid(),
-    section: z.enum(['expressions', 'parts', 'bones', 'actions', 'mouth', 'body-poses']).optional(), ...QueryPage }),
+    section: z.enum(['expressions', 'parts', 'bones', 'actions', 'mouth', 'body-poses', 'arm-chains']).optional(), ...QueryPage }),
   z.strictObject({ kind: z.literal('character-references'), characterId: z.uuid(), ...QueryPage }),
   z.strictObject({ kind: z.literal('dialogues'), shotId: z.uuid(), ...QueryPage, ...QueryWindow }),
   z.strictObject({ kind: z.literal('audio-clips'), shotId: z.uuid(), ...QueryPage, ...QueryWindow }),
@@ -300,6 +300,9 @@ const CharacterLockPatchSchema = z.strictObject({
   footRotationDeg: CharacterLockShape.footRotationDeg.nullable(),
   weight: CharacterLockShape.weight.nullable(), activeRange: CharacterLockShape.activeRange.nullable(),
 }).refine(patch => Object.keys(patch).length > 0, 'Provide at least one lock property.');
+const CharacterArmAddressShape = { ...GuardedScene, layerId: z.uuid(), timeMs: TimeMsSchema };
+const CharacterArmAimShape = { ...CharacterArmAddressShape, chainId: z.uuid(),
+  stagePoint: z.strictObject({ x: z.number().finite(), y: z.number().finite() }) };
 const BodyPoseShape = { ...GuardedScene, layerId: z.uuid(), timeMs: TimeMsSchema };
 const BodyPosePlacementShape = { ...BodyPoseShape, poseId: z.uuid(), editMode: z.enum(['base', 'keyframe']) };
 const BodyPoseTargetIds = z.array(z.uuid()).max(100).optional();
@@ -437,6 +440,15 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
       }).refine(patch => Object.values(patch).some(value => value !== undefined), 'Provide an authored transform field.'),
     }),
   ]) }),
+  z.strictObject({ name: z.literal('character.arm-ik.plan'), ...CharacterArmAimShape }),
+  z.strictObject({ name: z.literal('character.arm-ik.apply'), ...CharacterArmAimShape }),
+  z.strictObject({ name: z.literal('character.arm-chain.edit'), ...CharacterArmAddressShape,
+    edit: z.discriminatedUnion('kind', [
+      z.strictObject({ kind: z.literal('save'), chain: CharacterArmChainSchema, title: NameSchema,
+        chainId: z.uuid().optional(), role: CharacterArmChainKindSchema.optional() }),
+      z.strictObject({ kind: z.literal('rename'), chainId: z.uuid(), title: NameSchema }),
+      z.strictObject({ kind: z.literal('delete'), chainId: z.uuid() }),
+    ]) }),
   z.strictObject({ name: z.literal('character.end-effector.edit'), ...GuardedScene, layerId: z.uuid(),
     edit: z.discriminatedUnion('kind', [
       z.strictObject({ kind: z.literal('add'), lock: CharacterEndEffectorLockSchema.omit({ id: true }) }),

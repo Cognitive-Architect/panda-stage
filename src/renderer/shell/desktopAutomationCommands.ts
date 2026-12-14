@@ -1,3 +1,4 @@
+import { applyDesktopArmChain, prepareDesktopArmIk } from './desktopAutomationArmIk';
 import { applyDesktopLayerVisual } from './desktopAutomationLayerVisual';
 import { applyDesktopReusableResource, planDesktopAnimationSegment } from './desktopAutomationReusableResource';
 import { applyDesktopLayerTemporal } from './desktopAutomationLayerTemporal';
@@ -367,6 +368,16 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       ...planDesktopTimelineGap(current.project, command) } };
     if (command.name === 'timeline.gap.apply') {
       const change = editorProjectStore.editProjectWithResult(project => applyDesktopTimelineGap(project, command));
+      return outcome(current.revision, { command: command.name, ...change.value });
+    }
+    if (command.name === 'character.arm-ik.plan' || command.name === 'character.arm-ik.apply') {
+      const prepared = prepareDesktopArmIk(current.project, command);
+      if (command.name === 'character.arm-ik.plan') return { ok: true, data: { revision: current.revision, ...prepared.value } };
+      editorProjectStore.editProject(() => prepared.project, '摆放部件骨链');
+      return outcome(current.revision, { command: command.name, ...prepared.value });
+    }
+    if (command.name === 'character.arm-chain.edit') {
+      const change = editorProjectStore.editProjectWithResult(project => applyDesktopArmChain(project, command), '修改共享部件骨链');
       return outcome(current.revision, { command: command.name, ...change.value });
     }
     if (command.name === 'character.end-effector.edit') {

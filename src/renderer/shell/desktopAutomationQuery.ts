@@ -2,7 +2,7 @@ import { summarizeDesktopLayerVisual } from './desktopAutomationLayerVisual';
 import { listDesktopGraphics, queryDesktopGraphicNodes } from './desktopAutomationGraphic';
 import { CharacterEndEffectorLockService } from '../../domain/services/CharacterEndEffectorLockService';
 import { evaluateShotAtTime } from '../../domain/evaluate-shot-at-time';
-import { resolveCharacterPartVisualSource, resolveExpressionVisualSource, type Character } from '../../domain/models/character';
+import { resolveCharacterArmChains, resolveCharacterPartVisualSource, resolveExpressionVisualSource, type Character } from '../../domain/models/character';
 import type { Asset } from '../../domain/models/asset';
 import { scanAssetReferences, scanCharacterReferences } from '../../domain/validators/referenceScanner';
 import { sameAnimationTarget } from '../../domain/models/animationCore';
@@ -101,6 +101,10 @@ function queryCharacter(character: Character, input: Extract<QueryTarget, { kind
         const source = resolveExpressionVisualSource(expression);
         return { id: expressionId, name: expressionName, source };
       });
+      break;
+    case 'arm-chains':
+      detail = projectPage(mode === 'adaptive-parts' ? resolveCharacterArmChains(character) : [], input,
+        chain => chain.name, chain => chain);
       break;
     case 'body-poses':
       detail = projectPage(mode === 'adaptive-parts' ? character.bodyPoses ?? [] : [], input, pose => pose.name,
