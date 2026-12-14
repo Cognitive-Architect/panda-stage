@@ -1,3 +1,4 @@
+import { ReusableAnimationSegmentSchema } from '../domain/models/reusableAnimationSegment';
 import { AnimationSourceRangeSchema } from '../domain/models/animationSourceRange';
 import { ManualCameraPoseSchema, ShotCameraAutoFramingSchema, ShotCameraKeySchema, ShotCameraModeSchema } from '../domain/models/shotCamera';
 import { CreativeIntentSourceSchema } from './creative-intent-source';
@@ -113,6 +114,7 @@ const QueryPage = {
 const QueryWindow = { fromMs: TimeMsSchema.optional(), toMs: TimeMsSchema.optional() };
 const QueryTargetSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('project') }),
+  z.strictObject({ kind: z.enum(['shot-templates', 'animation-segments']), ...QueryPage }),
   z.strictObject({ kind: z.literal('settings') }),
   z.strictObject({ kind: z.enum(['shots', 'characters']), ...QueryPage }),
   z.strictObject({ kind: z.literal('assets'), ...QueryPage, assetKind: z.enum(['image', 'audio', 'video']).optional(),
@@ -391,6 +393,14 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     z.strictObject({ kind: z.literal('delete'), confirm: z.literal(true) }),
     z.strictObject({ kind: z.literal('duplicate'), mode: z.enum(['full', 'structure-only']).optional(), includeNonDialogueAudio: z.boolean().optional() }),
   ]) }),
+  z.strictObject({ name: z.literal('shot-template.save'), ...GuardedScene, title: NameSchema,
+    includeNonDialogueAudio: z.boolean().optional() }),
+  z.strictObject({ name: z.literal('shot-template.rename'), ...Scene, expectedRevision: TimeMsSchema, templateId: z.uuid(), title: NameSchema }),
+  z.strictObject({ name: z.literal('shot-template.delete'), ...Scene, expectedRevision: TimeMsSchema, templateId: z.uuid() }),
+  z.strictObject({ name: z.literal('animation-segment.save'), ...Scene, expectedRevision: TimeMsSchema,
+    segment: ReusableAnimationSegmentSchema.omit({ id: true }), replaceId: z.uuid().optional() }),
+  z.strictObject({ name: z.literal('animation-segment.plan'), ...GuardedScene, segmentId: z.uuid(), startTimeMs: TimeMsSchema }),
+  z.strictObject({ name: z.literal('animation-segment.place'), ...GuardedScene, segmentId: z.uuid(), startTimeMs: TimeMsSchema }),
   z.strictObject({ name: z.literal('shot.from-template'), ...Scene, expectedRevision: TimeMsSchema,
     templateId: z.uuid(), title: ShotTitleSchema.optional(), durationMs: TimeMsSchema.min(SHOT_MIN_DURATION_MS).optional() }),
   z.strictObject({ name: z.literal('layer.place'), ...GuardedScene, source: LayerPlacementSchema,

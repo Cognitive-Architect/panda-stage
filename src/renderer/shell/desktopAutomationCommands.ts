@@ -1,3 +1,4 @@
+import { applyDesktopReusableResource, planDesktopAnimationSegment } from './desktopAutomationReusableResource';
 import { applyDesktopLayerTemporal } from './desktopAutomationLayerTemporal';
 import { prepareDesktopAssetReplacement } from './desktopAutomationAssetReplacement';
 import { applyDesktopEndEffector } from './desktopAutomationEndEffector';
@@ -425,6 +426,13 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       shotStore.remove(command.shotId);
       return outcome(current.revision, { command: command.name, action: command.edit.kind, shotId: command.shotId,
         currentShotId: shotStore.getCurrentShotId() });
+    }
+    if (command.name === 'animation-segment.plan') return { ok: true, data: { revision: current.revision,
+      ...planDesktopAnimationSegment(current.project, command).receipt } };
+    if (command.name === 'animation-segment.save' || command.name === 'animation-segment.place' ||
+        command.name === 'shot-template.save' || command.name === 'shot-template.rename' || command.name === 'shot-template.delete') {
+      const change = editorProjectStore.editProjectWithResult<ReturnType<typeof applyDesktopReusableResource>['value']>(project => applyDesktopReusableResource(project, command), '编辑复用资源');
+      return outcome(current.revision, { command: command.name, ...change.value });
     }
     if (command.name === 'layer.place' || command.name === 'layer.edit' || command.name === 'shot.edit' || command.name === 'shot.from-template') {
       const change = editorProjectStore.editProjectWithResult(project => applyDesktopStagingEdit(project, command,

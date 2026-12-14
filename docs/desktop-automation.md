@@ -56,6 +56,7 @@
 - 骨骼关键帧：`character.bone.keyframe` 以 `shotId / layerId / boneId` 和合法镜头局部帧定位，`edit.kind` 支持 `upsert / move / delete`。遵循与界面相同的骨骼转角限制，不改骨骼静态定义或图层基础姿势。
 - 多片段一起移动：`timeline.clip-group.plan` 传当前 `session / expectedRevision / shotId`，动作、对白、BGM 或 SFX 的真实 `clips` ID 和有符号 `requestedDeltaMs`。动作还需 `layerId`。计划返回共用边界、实际移动量、自动纳入的对白和需要拆分的共用声轨；`sharedAudioClipPolicy` 可为 `split` 或 `include`。用 `timeline.clip-group.apply` 同修订提交；偏移被裁到边界时传回计划中的 `effectiveDeltaMs` 作为 `expectedEffectiveDeltaMs`。保持组间相对距离、裁剪和源偏移，合法批次只需一次撤销。
 - 时间轴留白：先通过 `timeline.gap.plan` 查实际移动、吸附、跳过和不支持的项，`timeline.gap.apply` 用同一参数及 revision 提交。可指定图层、对白范围和共享音频策略；若需要延长镜头，传回计划的确切 `extensionToMs`。沿用现有 Spacer 支持范围。
+- 工程动画片段和镜头模板：使用 `query animation-segments / shot-templates` 按名称分页。用 `animation-segment.save` 保存正式动画定义的帧范围、播放方式和位置（`replaceId` 更新）；`animation-segment.plan` 核对目标镜头位置和范围，不插入图层；用 `animation-segment.place` 提交到指定镜头和时间。用 `shot-template.save / rename / delete` 管理工程内模板，沿用 `shot.from-template` 创建独立镜头。模板保留结构但不复制对白，非对白音频可选；删除模板不删除之前生成的镜头。这些工程内命令不改变旧的跨工程模板导入行为。
 - 工程运动预设：用 `motion-preset.save` 保存源图层上已创作的键段或更新指定预设，`motion-preset.list` 查询，`motion-preset.apply` 在指定镜头和图层重用。支持重命名和安全删除；被配方引用时，只有明确要求 `detachRecipeReferences` 才会解除引用。删除预设不移除已应用到镜头的关键帧。
 
 - Graphic：`query` 的 `graphics` 和 `graphic-nodes` 返回已有定义与节点路径。用 `graphic.create` 从指定镜头里已有 Graphic 实例的真实节点提取原生定义，`layer.place` 可放置新定义。`graphic.edit` 明确 `scope: "definition"` 后才编辑共享节点或内帧；只想改某个实例时先 `graphic.instance.detach`，再用它返回的定义 ID。

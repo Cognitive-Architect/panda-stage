@@ -136,6 +136,12 @@ export function queryDesktopProject(sessionId: string, target: QueryTarget): Des
         exportPreferences: project.exportPreferences ?? null,
         defaultExportPreferences: DEFAULT_EXPORT_PREFERENCES,
       } });
+    case 'animation-segments':
+      return ok(projectPage(project.animationSegments ?? [], target, item => item.name, item => item));
+    case 'shot-templates':
+      return ok(projectPage(project.shotTemplates ?? [], target, item => item.name,
+        ({ id, name, includeNonDialogueAudio, snapshot }) => ({ id, name, includeNonDialogueAudio,
+          durationMs: snapshot.durationMs, layerCount: snapshot.layers.length, audioClipCount: snapshot.audioClips.length })));
     case 'shots':
       return ok(page(project.shots.map(({ id, name, durationMs }, index) => ({ id, name, durationMs, index })), target));
     case 'assets': {

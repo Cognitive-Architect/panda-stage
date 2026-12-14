@@ -24,3 +24,7 @@ For native character assembly from Project assets, distinguish whole image, comp
 For character edits, use `character.definition.edit` only when the change should affect the shared definition. Check `query` with `character-references` before a deletion. For one placed occurrence, use `character.part.instance.edit` with the exact Shot, Layer, and Part IDs. Read the applied instance override before moving on.
 
 For an Adaptive Parts Character, query `body-poses` for saved poses, then use `character.body-pose.plan` before `.apply` on an explicit Shot, Layer and frame. Choose base pose or a native keyframe deliberately; check the receipt for any Part or Bone that cannot be applied.
+
+Plan before a wide edit. Use `asset.replacement.plan` for compatible image changes and explicitly select a smaller scope if other references cannot be changed. Use `layer.temporal.edit` for actual Expression and Graphic frame events, and `timeline.clip-group.plan` for moving actions, dialogue and audio together; confirm the planned effective offset if clamped.
+
+Keep reusable work in the project. Save animation source ranges with `animation-segment.save` and use `.plan` and `.place` in an addressed Shot. Save a Shot structure with `shot-template.save` and instantiate a separate Shot with `shot.from-template`. These are not cross-project imports. Use runtime `help` for exact parameters and report any unsupported dependencies.
