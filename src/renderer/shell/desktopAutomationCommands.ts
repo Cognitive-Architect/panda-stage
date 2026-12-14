@@ -1,5 +1,5 @@
 import { applyDesktopActionSource } from './desktopAutomationActionSource';
-import { prepareDesktopLayerLayout } from './desktopAutomationLayerLayout';
+import { prepareDesktopLayerCopy, prepareDesktopLayerLayout } from './desktopAutomationLayerLayout';
 import { applyDesktopGraphicShape } from './desktopAutomationGraphicShape';
 import { applyDesktopGraphicNodeAuthoring } from './desktopAutomationGraphicNodeAuthoring';
 import { applyDesktopArmChain, prepareDesktopArmIk } from './desktopAutomationArmIk';
@@ -436,6 +436,13 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         command.name === 'motion-preset.delete') {
       const change = editorProjectStore.editProjectWithResult(project => applyDesktopMotionPreset(project, command));
       return outcome(current.revision, { command: command.name, ...change.value });
+    }
+    if (command.name === 'layer.copy.plan' || command.name === 'layer.copy.apply') {
+      const prepared = prepareDesktopLayerCopy(current.project, command);
+      const count = prepared.layers.length;
+      if (command.name === 'layer.copy.plan') return { ok: true, data: { revision: current.revision, count } };
+      editorProjectStore.editProject(() => prepared.project, '复制图层');
+      return outcome(current.revision, { command: command.name, count, layerIds: prepared.layers.map(layer => layer.id) });
     }
     if (command.name === 'layer.layout.plan' || command.name === 'layer.layout.apply') {
       const prepared = prepareDesktopLayerLayout(current.project, command);

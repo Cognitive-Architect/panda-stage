@@ -175,3 +175,17 @@ it('plans visible-bounds alignment and commits only the explicitly accepted elig
   expect(editorProjectStore.undo()).toBe(true);
   expect(projectNow()).toEqual(snapshot.project);
 });
+
+it('plans without allocating persistent identities and returns committed copy IDs in one undo', () => {
+  const { edit } = open(buildProject());
+  const before = projectNow();
+  const args = { shotId: IDS.shot, layerId: IDS.layerAsset, operation: { kind: 'duplicate' } };
+  expect(edit({ name: 'layer.copy.plan', ...args })).toMatchObject({ ok: true, data: { count: 1 } });
+  expect(projectNow()).toBe(before);
+  const result = edit({ name: 'layer.copy.apply', ...args });
+  const copies = projectNow().shots[0]!.layers.filter(layer => !before.shots[0]!.layers.some(old => layer.id === old.id));
+  expect(copies).toHaveLength(1);
+  expect(result).toMatchObject({ ok: true, data: { layerIds: [copies[0]!.id] } });
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(projectNow()).toEqual(before);
+});

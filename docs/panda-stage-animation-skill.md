@@ -47,3 +47,5 @@ Copy-Item -LiteralPath $SkillSource -Destination $SkillDestination -Recurse
 Windows 接手时，从同一 PR 的确切提交构建并安装，选择本机 NTFS 工作目录。用没有 Node.js/pnpm 的 PowerShell 运行安装包自带的启动器，核对 `sessions`、`capabilities`、一条 UTF‑8 参数文件命令及错误退出码。安装 Skill 后，只用正式 CLI 建工程、放入两角色两镜头、配音与音效、观察再修正、保存并关闭重开，最后确认五格式实际文件和至少一段可播放成片。把确切版本、命令、已通过项与尚未执行项分开记录。
 
 For visual reads listed in `capabilities.cliImageOutput`, put `--image-dir <existing folder>` before the command. Inspect each returned `imagePath` and remove the generated subfolder when done. Unsupported formats retain Base64. Definition thumbnails do not prove stage rendering.
+
+Use `layer.copy.plan` to check duplicate, grid, radial, path or tiles operations. Call `layer.copy.apply` at the same revision and use only its committed layerIds. Query help for placement and scrolling parameters.

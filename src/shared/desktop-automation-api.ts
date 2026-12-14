@@ -199,6 +199,21 @@ const ResourceSelection = {
   reuseDefinitions: z.array(ProjectResourceImportReuseChoiceSchema).max(100).optional(),
 };
 const GuardedScene = { ...Scene, expectedRevision: TimeMsSchema, shotId: z.uuid() };
+const ArrayPoint = z.strictObject({ x: z.number(), y: z.number() });
+const ArrayPlacement = { count: z.int().positive(), orientation: z.enum(['keep', 'align']) };
+const TileOptions = { startTimeMs: TimeMsSchema.optional(), hideTemplate: z.boolean().optional() };
+const LayerCopyShape = { ...GuardedScene, layerId: z.uuid(), operation: z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('duplicate'), destinationShotId: z.uuid().optional(), timeMs: TimeMsSchema.optional() }),
+  z.strictObject({ kind: z.literal('grid'), rows: z.int().positive(), cols: z.int().positive(),
+    spacingX: z.number(), spacingY: z.number(), origin: ArrayPoint.optional() }),
+  z.strictObject({ kind: z.literal('radial'), ...ArrayPlacement, center: ArrayPoint, radius: z.number(), startAngleDeg: z.number() }),
+  z.strictObject({ kind: z.literal('path'), ...ArrayPlacement,
+    curve: z.strictObject({ p0: ArrayPoint, p1: ArrayPoint, p2: ArrayPoint, p3: ArrayPoint }) }),
+  z.strictObject({ kind: z.literal('tiles'), input: z.discriminatedUnion('mode', [
+    z.strictObject({ mode: z.literal('static'), ...TileOptions }),
+    z.strictObject({ mode: z.literal('loop'), ...TileOptions, direction: z.enum(['left', 'right', 'up', 'down']), periodFrames: z.int().positive() }),
+  ]) }),
+]) };
 const DialogueVoiceSourceSchema = z.strictObject({
   assetId: z.uuid(), sourceStartMs: TimeMsSchema.optional(), sourceEndMs: TimeMsSchema.optional(),
 });
@@ -486,6 +501,8 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('layer.place'), ...GuardedScene, source: LayerPlacementSchema,
     position: z.strictObject({ x: z.number().finite(), y: z.number().finite() }).optional() }),
   z.strictObject({ name: z.literal('layer.layout.plan'), ...LayerLayoutShape }),
+  z.strictObject({ name: z.literal('layer.copy.plan'), ...LayerCopyShape }),
+  z.strictObject({ name: z.literal('layer.copy.apply'), ...LayerCopyShape }),
   z.strictObject({ name: z.literal('layer.layout.apply'), ...LayerLayoutShape, allowSkipped: z.boolean().optional() }),
   z.strictObject({ name: z.literal('layer.controller.create-and-bind'), ...GuardedScene,
     childLayerIds: z.array(z.uuid()).min(1).max(100), timeMs: TimeMsSchema }),
