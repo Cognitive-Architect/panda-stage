@@ -1,5 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { Check, X } from 'lucide-react';
+import { resolveDefaultPriority } from '../../../domain';
+import { operationPreferences } from '../../shell/operationPreferences';
+import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { isImeComposingEvent } from '../../ui/keyboard';
 import {
   SHOT_CREATE_DEFAULT_DURATION_MS,
@@ -43,10 +46,15 @@ export function ShotInlineCreateRow({
 }: ShotInlineCreateRowProps): React.JSX.Element {
   const nameInputRef = useRef<HTMLInputElement>(null);
   const durationInputRef = useRef<HTMLInputElement>(null);
+  const resolvedDefaultDurationMs = resolveDefaultPriority({
+    projectDefault: editorProjectStore.getSnapshot()?.project.projectDefaults?.shotDurationMs,
+    userPreference: operationPreferences.read().shotDurationMs,
+    productDefault: SHOT_CREATE_DEFAULT_DURATION_MS,
+  }).value;
   const [localDraft, setLocalDraft] = useState<ShotInlineCreateDraft>(() => ({
     name: suggestedName,
     nameEdited: false,
-    durationInput: String(SHOT_CREATE_DEFAULT_DURATION_MS / 1_000),
+    durationInput: String(resolvedDefaultDurationMs / 1_000),
     durationTouched: false,
     error: null,
   }));

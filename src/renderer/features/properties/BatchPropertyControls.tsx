@@ -1,5 +1,6 @@
 import { useCallback, useContext, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
+import { repeatCommandStore } from '../../stores/repeatCommandStore';
 import { selectionStore } from '../../stores/selectionStore';
 import { shotStore } from '../../stores/shotStore';
 import { Eye, EyeOff, Plus } from 'lucide-react';
@@ -89,6 +90,33 @@ export function BatchPropertyControls({
       } else {
         clearPreview();
         editorProjectStore.updateProject(project, fields[property].history);
+        if (property === 'x' || property === 'y') {
+          if (mode !== 'factor') {
+            repeatCommandStore.record({
+              kind: 'batch-property',
+              label: fields[property].history,
+              patch: { [property]: { mode, value } },
+            });
+          }
+        } else if (property === 'scale') {
+          repeatCommandStore.record({
+            kind: 'batch-property',
+            label: fields[property].history,
+            patch: { scale: { mode, value: mode === 'factor' ? value : value / 100 } },
+          });
+        } else if (property === 'rotation' && mode !== 'factor') {
+          repeatCommandStore.record({
+            kind: 'batch-property',
+            label: fields[property].history,
+            patch: { rotationDeg: { mode, value } },
+          });
+        } else if (property === 'opacity') {
+          repeatCommandStore.record({
+            kind: 'batch-property',
+            label: fields[property].history,
+            patch: { opacity: { mode, value: mode === 'factor' ? value : value / 100 } },
+          });
+        }
       }
       setError('');
     } catch (cause) {

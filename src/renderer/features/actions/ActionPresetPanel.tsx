@@ -9,6 +9,7 @@ import {
   type Project,
 } from '../../../domain';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
+import { repeatCommandStore } from '../../stores/repeatCommandStore';
 import { selectionStore } from '../../stores/selectionStore';
 import { shotStore } from '../../stores/shotStore';
 import { DecorativeIcon } from '../../ui';
@@ -169,6 +170,12 @@ export function ActionPresetPanel({ onPreview, compact = false, query = '', name
       }
       const batchResult = actionPresetStore.applyBatch(batchRequest);
       if (batchResult.ok) {
+        repeatCommandStore.record({
+          kind: 'action-preset',
+          label: `应用动作预设：${presetById(id).label}`,
+          presetId: id,
+          params,
+        });
         const skippedNote = batchResult.skipped.length > 0 ? `（跳过 ${batchResult.skipped.length} 项）` : '';
         setStatus(compact ? '' : `已批量应用：${presetById(id).label}（${batchResult.appliedLayerIds.length} 项${skippedNote}）`);
         setActivePresetId(null);
