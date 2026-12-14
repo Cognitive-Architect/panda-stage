@@ -1,4 +1,5 @@
 import { readDesktopActionRecipe } from './desktopAutomationReusableResource';
+import { dialogueAnchorTargetTimes } from '../../domain/models/dialogueAnchor';
 import { readNodeMotion, readPartMotion } from './desktopAutomationPartMotion';
 import { readDesktopActionSource } from './desktopAutomationActionSource';
 import { readDesktopGraphicShape } from './desktopAutomationGraphicShape';
@@ -90,11 +91,17 @@ function queryCharacter(character: Character, input: Extract<QueryTarget, { kind
       detail = projectPage(mode === 'adaptive-parts' ? character.vectorSkins ?? [] : [], input,
         skin => skin.partId, skin => skin);
       break;
+    case 'assembly':
+      detail = projectPage(parts, input, part => part.displayName ?? part.partId, part => ({
+        id: part.partId, restTransform: part.restTransform, sourceRestTransform: part.sourceRestTransform,
+        staticAdjustment: part.staticAdjustment, source: resolveCharacterPartVisualSource(part),
+      }));
+      break;
     case 'parts':
       detail = projectPage(parts, input, part => part.displayName ?? part.partId, part => {
         const { partId, displayName, drawOrder, visible } = part;
         const source = resolveCharacterPartVisualSource(part);
-        return { id: partId, name: displayName ?? null, drawOrder, visible, definition: part,
+        return { id: partId, name: displayName ?? null, drawOrder, visible,
           source: source.kind === 'image' ? { kind: source.kind, assetId: source.assetId }
             : { kind: source.kind, animationId: source.animationId, poseFrameOrdinal: source.poseFrameOrdinal ?? null } };
       });
@@ -127,7 +134,7 @@ function queryCharacter(character: Character, input: Extract<QueryTarget, { kind
       break;
   }
   return { character: summary, ...(detail ? { section: input.section, ...detail } : {}),
-    ...(input.section === 'parts' && character.mode === 'adaptive-parts' ? {
+    ...(input.section === 'assembly' && character.mode === 'adaptive-parts' ? {
       sourceRootTransform: character.sourceRootTransform, faceBinding: character.faceBinding ?? null,
       headMotionBinding: character.headMotionBinding ?? null,
       motionMappings: character.motionMappings ?? [],
@@ -259,23 +266,34 @@ export function queryDesktopProject(sessionId: string, target: QueryTarget): Des
     return ok({ shotId: shot.id, ...page(shot.layers.map(({ id, name, zIndex, source, locked, visible }) =>
       ({ id, name, zIndex, source, locked, visible })), target) });
   }
-  if (target.kind === 'dialogues' || target.kind === 'timeline-events' || target.kind === 'audio-clips') {
+  if (target.kind === 'dialogues' || target.kind === 'timeline-events' || target.kind === 'audio-clips' || target.kind === 'dialogue-anchors') {
     const { fromMs, toMs } = target;
     if (toMs !== undefined && toMs <= (fromMs ?? 0)) {
       return { ok: false, code: 'INVALID_REQUEST', message: 'toMs must be greater than fromMs.' };
     }
     const scope = { shotId: shot.id, timeDomain: 'shot-local' };
+    if (target.kind === 'dialogue-anchors') {
+      const links = (shot.dialogueAnchors ?? []).filter(link => !target.dialogueId || target.dialogueId === link.dialogueId)
+        .map(link => ({ ...link, timesMs: dialogueAnchorTargetTimes(shot, link) }))
+        .filter(link => (fromMs === undefined && toMs === undefined) ||
+          link.timesMs.some(time => intersects({ startMs: time, endMs: time }, target)));
+      return ok({ ...scope, ...projectPage(links, target, link => link.target.kind, link => link) });
+    }
     if (target.kind === 'dialogues') {
       return ok({ ...scope, ...projectPage(shot.dialogues.filter(dialogue => intersects(dialogue, target)), target,
-        dialogue => dialogue.text, ({ id, startMs, endMs, text, speakerType, characterId, speakerLayerId, audioClipId, preparedAudio }) =>
+        dialogue => dialogue.text, ({ id, startMs, endMs, text, speakerType, characterId, speakerLayerId, audioClipId, preparedAudio,
+          subtitleStyleId, subtitleStyleInherits, subtitleHidden, subtitleAnchorY, subtitleLocalStyle, subtitleWindow }) =>
           ({ id, startMs, endMs, ...dialoguePreview(text), speakerType: speakerType ?? 'character',
+            subtitleStyleId, subtitleStyleInherits, subtitleHidden, subtitleAnchorY, subtitleLocalStyle, subtitleWindow,
+            anchorIds: shot.dialogueAnchors?.filter(link => link.dialogueId === id).map(link => link.id) ?? [],
             characterId: characterId ?? null, ...(speakerLayerId !== undefined ? { speakerLayerId } : {}),
             audioClipId: audioClipId ?? null, audioState: audioClipId ? 'attached' : preparedAudio ? 'prepared' : 'unbound' })) });
     }
     if (target.kind === 'audio-clips') {
       return ok({ ...scope, ...projectPage(shot.audioClips.filter(clip => intersects(clip, target)), target,
         clip => `${clip.name} ${clip.role}`, ({ id, name, assetId, role, startMs, endMs, offsetMs, volume }) =>
-          ({ id, name, assetId, role, startMs, endMs, offsetMs, volume })) });
+          ({ id, name, assetId, role, startMs, endMs, offsetMs, volume,
+            dialogueIds: shot.dialogues.filter(line => line.audioClipId === id).map(line => line.id) })) });
     }
     const layerId = target.layerId;
     if (layerId !== undefined && !shot.layers.some(layer => layer.id === layerId)) {
@@ -285,7 +303,10 @@ export function queryDesktopProject(sessionId: string, target: QueryTarget): Des
       shot.timelineEvents.filter(event => (!layerId || event.layerId === layerId) && intersects(event, target)), target,
       event => event.type, event => {
         const { id, layerId, startMs, endMs, type } = event;
-        const summary = { id, layerId, startMs, endMs, type };
+        const summary = { id, layerId, startMs, endMs, type,
+          anchorIds: shot.dialogueAnchors?.filter(link => link.target.kind === 'event' && link.target.eventId === id).map(link => link.id) ?? [] };
+        if (event.type === 'character-action') return { ...summary, actionId: event.actionId,
+          sourceStartMs: event.sourceStartMs, sourceEndMs: event.sourceEndMs, playbackRate: event.playbackRate, loop: event.loop };
         if (event.type === 'expression') return { ...summary, expressionId: event.expressionId };
         if (event.type === 'graphic-frame') return { ...summary, animationId: event.animationId, sourceFrameIndex: event.sourceFrameIndex };
         if (event.type === 'graphic-playback') return { ...summary, animationId: event.animationId,

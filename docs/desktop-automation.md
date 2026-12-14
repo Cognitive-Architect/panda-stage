@@ -44,7 +44,7 @@
 - FLA 内嵌视频：检查结果中 `kind: "video"` 只表示识别；用 `fla.inspect.video`（`jobId / videoName`，可选 `mode: "frame" | "video"`，默认首帧），再用 `fla.inspect.video.status` 或 `.cancel` 传 `jobId / previewId`。读取成功返回编码预览和 MIME，不导入工程。用 `fla.video.import` 传同一检查的确切 `videoName`、`jobId`、目标 `shotId / session / expectedRevision` 和新 `operationId`。可按正式支持传 `startTimeMs / playbackMode / trimStartMs / trimEndMs / heldFrameIndex / includeAudio / x / y`。命令立即给出作业回执；`fla.video.import.status` 用原 `operationId` 查询，成功返回已保存的媒体、图层及音频 ID。相同操作参数重送只读回执；超时或回执未知先核对已保存工程，不能按未执行重试。仅支持原有内嵌视频格式，不读取 FLA 引用的外部视频，不自动改选区。
 - 原生 FLA Graphic：选取目录中的场景候选，用 `fla.inspect.parts` 的 `purpose: "graphic-instance"` 准备场景首帧的合法实例；用 `fla.inspect.parts.status` 查询，必要时附 `unitId` 查看单项真实预览，也可用 `fla.inspect.parts.cancel` 取消。把返回的 `plan` 加上明确的 `unitId`，随 `jobId / previewId` 和目标 `session / expectedRevision` 传给 `fla.graphic.import`。不指定 `shotId` 只入库；指定镜头可提供 `startTimeMs`。成功返回原生 `animationId`，放置后还返回 `layerId`。准备已过期则重新准备；不把失败自动降为静态图。
 - FLA 分件角色：`fla.inspect.parts` 的 `purpose: "parts"` 按显式候选帧准备角色。只有正式返回 `EDITABLE_PARTS_READY` 才能把 `confirmation`、来源 `jobId / previewId`、新 `operationId` 和目标工程 `session / expectedRevision` 交给 `fla.parts.import`。成功返回新角色及真实素材 ID，不自动放置或改选区。状态不确定时，先以原 `operationId` 调用 `fla.parts.import.status`，不要重试创建。不能完整分件时返回实际能力，不擅自创建整图角色。
-- 兼容素材替换：先用 `asset.replacement.plan` 传现行 `session / expectedRevision / sourceAssetId / replacementAssetId`，以及 `scope: {kind: "project"}` 或 `{kind: "selected", targets: [...]}`。计划返回确切直接目标、共享定义警告、阻塞原因和原素材的其余引用；不写工程。当前支持普通图片图层和共享身体／表情／张嘴图的图片换图片，以及独立 BGM／SFX 的音频换音频。新音频须完整覆盖现有源区间，不重定时，不改音量。初次全工程计划若有不支持或锁定引用不会提交；可改选计划返回的合法目标。用同一修订与范围调用 `asset.replacement.apply` 一次撤销，保留原素材。不直接修改模板、动画帧、冻结表演、原生 Graphic 内部依赖或对白／视频音轨。
+- 兼容素材替换：先用 `asset.replacement.plan` 传现行 `session / expectedRevision / sourceAssetId / replacementAssetId`，以及 `scope: {kind: "project"}` 或 `{kind: "selected", targets: [...]}`。计划返回确切直接目标、共享定义警告、阻塞原因和原素材的其余引用；不写工程。当前支持普通图片图层和共享身体／表情／张嘴图的图片换图片，以及独立 BGM／SFX 的音频换音频。新音频须完整覆盖现有源区间，不重定时，不改音量。初次全工程计划若有不支持或锁定引用不会提交；可改选计划返回的合法目标。用同一修订与范围调用 `asset.replacement.apply` 一次撤销，保留原素材。不直接修改模板、动画帧、冻结表演、原生 Graphic 内部依赖或视频音轨。
 - 工程图像：`asset.image.read` 传当前工程 `session` 和确切 `assetId`；如果是已支持视频可指定零起点 `sampleIndex`（缺省为首个采样）。返回正式画布读取的实际 `bytesBase64`、尺寸与 MIME 类型，不切换镜头或选区。不把单张图像当作角色或 Graphic 组合画面。
 - 工程动画帧：`animation.frame.read` 传 `session / animationId`，可选零起点 `frameIndex`（默认为首帧）。按素材库预览时间轴取样，返回实际 PNG 或原帧图片、尺寸和 `renderKind`（原生 Graphic 或栅格帧）。越界、期间工程修订变化、Graphic 缺贴图时返回错误，不把残缺画面当成成功。无需加入舞台，不改选择或播放头。
 - 工程角色外观：`character.appearance.read` 传 `session / characterId`，可选确切 `expressionId`（缺省使用定义默认表情）。组合身体和脸或原生分件，返回透明 PNG、尺寸和实际表情 ID。是定义基础姿势缩略预览，不读取镜头里的动作、镜头专用覆盖、遮罩或后期效果；不放置图层、不切选区、不改变工程。缺少必要图像不返回残缺预览。
@@ -205,20 +205,10 @@ $read = node $PandaCli --session-file $PandaSessionFile state | ConvertFrom-Json
 
 For visual reads listed in `capabilities.cliImageOutput`, put `--image-dir <existing folder>` before the command. Inspect each returned `imagePath` and remove the generated subfolder when done. Unsupported formats retain Base64. Definition thumbnails do not prove stage rendering.
 
-Use `layer.copy.plan` to check duplicate, grid, radial, path or tiles operations. Call `layer.copy.apply` at the same revision and use only its committed layerIds. Query help for placement and scrolling parameters.
-
-Group asset.edit, character creation/definition/instance/bone edits and layer.keyframe with one outer session and expectedRevision. Use batch for atomic work (character creation as alias ? characterId {ref: alias} in definition edits or bone creation). Use sequence with real IDs for independent work and inspect every step before retrying.
-
-Use dialogue.schedule.plan for numbered speaker recordings. Inspect matches and blockers, resolve candidates with manualAudioAssetId (null for silence), retain original ordinals for subsets, then dialogue.schedule.apply with the same revision and any confirmed extension.
-
-Use asset.replacement.plan to inspect dialogue-voice targets. Only single-owner recordings with preserved source range and dialogue timing are eligible.
-
-Query character sections parts, bones and vector-skins before character.definition.edit. Use part.add/remove/source/adjust, face.binding, head.binding or skin.create/delete on shared definitions. For one occurrence use character.part.instance.edit. Replacement targets character-part and instance-part have different scopes. Inspect placement after fitting.
-
-Use character.definition.edit action.save/remove for animation-backed actions, action.edit capture/place/remove for authored parts and events. Query action-source tracks before action.source.edit on an instance copy. Use sourceTimeMs for key.upsert/delete/easing and sourceTimesMs with deltaFrames for keys.move.
-
-Use help fla.batch for up to four independent FLA operations. Inspect first, choose exact catalog targets, then preview and import verified results. Track job IDs on stderr and use the corresponding cancel command. Refresh state after an unconfirmed import. Use library.preview and asset.import for image batches.
-
-For an independent character-action in resource.source, pass actionTarget {characterId, partMap} with every requiredPartIds entry mapped to a distinct target body part (empty map for baked animations). Check resource.preview actionPlans and issues, then use resource.apply importedActions and continuation. Private copies stay with their source layer.
-
-Read part-motion, face-motion or bone-motion before editing shot-local character.part/face/bone.keyframe commands. For motion.mapping.plan review rules and missingSourcePartIds before motion.mapping.apply. Use talking and subtitle.preference on character.definition.edit, and query subtitle-styles before subtitle.style.edit.
+- 用 `layer.copy.plan/apply` 预览并提交复制、阵列或平铺。混合平移用 `timeline.shift.plan/apply`，指定 dialogueIds、eventIds、layerMotionSpans 和 deltaMs。核对实际帧吸附、共享音频 split/include 及 skipped，剔除跳过项再提交。
+- 原子 batch 共用一次版本检查。素材、角色创建与定义、实例、骨骼、图层键按 help 的子集组合。创建角色用 as 命名，后续定义编辑或建骨用 characterId 的 {ref: 别名}。独立 sequence 用真实 ID，逐项核对结果。
+- `dialogue.schedule.plan/apply` 保留原编号，重名用 manualAudioAssetId 指定，静音用 null，确认延长镜头后再提交。查 dialogue-anchors 和 timeline-events 核对联动。共享样式用 subtitle.style.edit。
+- 查 assembly、vector-skins 后用 character.definition.edit 管理共享分件、绑定、蒙皮、talking 和 subtitle.preference。单实例用 character.part.instance.edit。asset.replacement.plan 区分 character-part、instance-part 和单独占用音轨的 dialogue-voice。
+- 查 part-motion、face-motion、bone-motion 后写相应角色键。motion.template.plan/apply 处理表情与动作模板，motion.mapping.plan/apply 要核对缺件和映射。action.edit 管理捕获与放置，action.save/remove 管理定义。先查 action-source 再用 action.source.edit 按源时间改实例副本。
+- `fla.batch` 每次至多四项，先检查、选目标、预览再导入。按标准错误中的任务 ID 取消或查状态，结果未知先核实。图片批量用 library.preview 和 asset.import。
+- 跨工程 character-action 用 actionTarget 指定 characterId 和 partMap，逐一匹配独立身体部件，烘焙动画用空映射。核对 resource.preview 的 actionPlans 和问题，再读 resource.apply 的 importedActions 与 continuation。私有副本留在原图层。

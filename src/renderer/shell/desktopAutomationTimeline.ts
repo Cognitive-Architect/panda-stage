@@ -64,6 +64,18 @@ export function applyDesktopTimelineClipGroup(project: Project, command: Command
   return { project: next, value: { plan, createdAudioClipIds: after.audioClips.filter(clip => !oldAudio.has(clip.id)).map(clip => clip.id) } };
 }
 
+export function planDesktopShift(project: Project, input: Command<'timeline.shift.plan' | 'timeline.shift.apply'>) {
+  const spans = input.layerMotionSpans ?? [];
+  if (new Set(spans.map(span => span.id)).size !== spans.length) throw new Error('Duplicate motion span ID.');
+  return timeline.planCrossTypeShift(project, input);
+}
+
+export function applyDesktopShift(project: Project, input: Command<'timeline.shift.apply'>) {
+  const plan = planDesktopShift(project, input);
+  if (plan.skipped.length) throw new Error('Review skipped entries in timeline.shift.plan and select a valid subset.');
+  return { project: timeline.applyCrossTypeShift(project, input), label: '同步平移时间轴选区', value: { plan } };
+}
+
 export function planDesktopTimelineGap(project: Project, input: Command<'timeline.gap.plan' | 'timeline.gap.apply'>) {
   const { shotId, layerIds } = input;
   const shot = project.shots.find(value => value.id === shotId);

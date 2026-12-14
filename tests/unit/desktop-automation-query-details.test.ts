@@ -128,6 +128,9 @@ it('locates typed asset and character definition summaries by stable ID without 
   expect(part).toMatchObject({ ok: true, data: { section: 'parts', nextOffset: 1,
     items: [{ id: parts[0]!.partId, source: { kind: 'image', assetId: IDS.assetChar } }] } });
   expect(JSON.stringify(part)).not.toMatch(/sourceId|imageMapping|restTransform/u);
+  expect(query({ kind: 'character', characterId, section: 'assembly', limit: 1 })).toMatchObject({
+    ok: true, data: { items: [{ id: parts[0]!.partId, restTransform: parts[0]!.restTransform }] },
+  });
   expect(query({ kind: 'character', characterId, section: 'bones' })).toMatchObject({ ok: true, data: {
     section: 'bones', items: [{ id: rootBoneId, parentBoneId: null, partId: parts[0]!.partId, restLocal: { x: 12, y: 34 } }],
   } });

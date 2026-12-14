@@ -211,3 +211,20 @@ it('isolates typed references in atomic production batches and preserves indepen
   ] })).toMatchObject({ ok: true, data: { allSucceeded: false, steps: [{ result: { ok: false } }, { result: { ok: true } }] } });
   expect(projectNow().assets.find(asset => asset.id === IDS.assetBg)?.name).toBe('Sky');
 });
+
+it('plans a native motion template without writing and publishes real point event IDs', () => {
+  const { edit } = open(buildProject());
+  const before = projectNow();
+  const params = { shotId: IDS.shot, layerId: IDS.layerChar, edit: {
+    kind: 'teleport', templateName: 'Hop', startMs: 500, endMs: 500, amplitude: 100, cycles: 1,
+  } };
+  expect(edit({ name: 'motion.template.plan', ...params })).toMatchObject({
+    ok: true, data: { events: [{ type: 'move', startMs: 500, endMs: 500 }] },
+  });
+  expect(projectNow()).toBe(before);
+  expect(edit({ name: 'motion.template.apply', ...params })).toMatchObject({
+    ok: true, data: { events: [{ type: 'move', id: expect.any(String) }] },
+  });
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(projectNow()).toEqual(before);
+});

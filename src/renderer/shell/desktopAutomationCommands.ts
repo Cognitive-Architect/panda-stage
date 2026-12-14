@@ -2,6 +2,7 @@ import { applyDesktopAction, applyDesktopActionSource } from './desktopAutomatio
 import { prepareDialogueSchedule } from './desktopAutomationSchedule';
 import { editFaceMotion, editPartMotion, prepareMotionMapping } from './desktopAutomationPartMotion';
 import { SubtitleStyleService } from '../../domain/services/SubtitleStyleService';
+import { planCharacterAppearanceSwitch, planCharacterMotionTemplate } from '../../domain/services/CharacterMotionTemplateService';
 import { prepareDesktopLayerCopy, prepareDesktopLayerLayout } from './desktopAutomationLayerLayout';
 import { applyDesktopGraphicShape } from './desktopAutomationGraphicShape';
 import { applyDesktopGraphicNodeAuthoring } from './desktopAutomationGraphicNodeAuthoring';
@@ -13,6 +14,7 @@ import { prepareDesktopAssetReplacement } from './desktopAutomationAssetReplacem
 import { applyDesktopEndEffector } from './desktopAutomationEndEffector';
 import { applyDesktopBodyPose, planDesktopBodyPose } from './desktopAutomationBodyPose';
 import { applyDesktopBoneKey, applyDesktopMotionPreset, applyDesktopTimelineGap, planDesktopTimelineGap,
+  planDesktopShift, applyDesktopShift,
   applyDesktopTimelineClipGroup, planDesktopTimelineClipGroup, prepareDesktopKeyRetime } from './desktopAutomationTimeline';
 import { applyDesktopCameraEdit } from './desktopAutomationCamera';
 import { applyDesktopGraphicEdit } from './desktopAutomationGraphic';
@@ -325,6 +327,18 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
   }
   try {
     editorProjectStore.assertProjectOperationIdle();
+    if (command.name === 'motion.template.plan' || command.name === 'motion.template.apply') {
+      const { shotId, layerId, edit } = command;
+      const project = edit.kind === 'expression'
+        ? planCharacterAppearanceSwitch(current.project, { ...edit, shotId, layerId })
+        : planCharacterMotionTemplate(current.project, { ...edit, shotId, layerId });
+      const old = new Set(current.project.shots.find(item => item.id === shotId)!.timelineEvents.map(item => item.id));
+      const events = project.shots.find(item => item.id === shotId)!.timelineEvents.filter(event => !old.has(event.id));
+      if (command.name === 'motion.template.plan') return { ok: true, data: { revision: current.revision,
+        events: events.map(({ type, startMs, endMs }) => ({ type, startMs, endMs })) } };
+      editorProjectStore.editProject(() => project, '应用角色动作模板');
+      return outcome(current.revision, { command: command.name, events });
+    }
     if (command.name === 'character.part.keyframe') {
       editorProjectStore.editProject(project => editPartMotion(project, command), '编辑分件关键帧');
       return outcome(current.revision, { command: command.name, partId: command.partId });
@@ -433,6 +447,12 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       ...planDesktopTimelineClipGroup(current.project, command) } };
     if (command.name === 'timeline.clip-group.apply') {
       const change = editorProjectStore.editProjectWithResult(project => applyDesktopTimelineClipGroup(project, command), '移动时间轴片段组');
+      return outcome(current.revision, { command: command.name, ...change.value });
+    }
+    if (command.name === 'timeline.shift.plan') return { ok: true, data: { revision: current.revision,
+      ...planDesktopShift(current.project, command) } };
+    if (command.name === 'timeline.shift.apply') {
+      const change = editorProjectStore.editProjectWithResult(project => applyDesktopShift(project, command));
       return outcome(current.revision, { command: command.name, ...change.value });
     }
     if (command.name === 'timeline.gap.plan') return { ok: true, data: { revision: current.revision,

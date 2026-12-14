@@ -183,6 +183,20 @@ it('creates a native root clip on a placed FLA Graphic without editing the share
   expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
 });
 
+it('shifts explicit authored keys through the mixed timeline planner and undoes together', () => {
+  const ctx = workspace();
+  expect(ctx.keyframe({ kind: 'upsert', timeMs: 125, values: { 'transform.offsetX': 57 } }).ok).toBe(true);
+  const before = ctx.snapshot();
+  const params = { session: ctx.session, expectedRevision: before.revision, shotId: ctx.shotId, deltaMs: 125,
+    layerMotionSpans: [{ id: 'span', layerId: ctx.layerId, startMs: 125, endMs: 250, keyTimesMs: [125] }] };
+  expect(execute({ name: 'timeline.shift.plan', ...params })).toMatchObject({ ok: true, data: { deltaMs: 125 } });
+  expect(ctx.snapshot()).toBe(before);
+  expect(execute({ name: 'timeline.shift.apply', ...params })).toMatchObject({ ok: true, data: { changed: true } });
+  expect(ctx.layer().shotMotion?.tracks[0]?.keys).toContainEqual(expect.objectContaining({ timeMs: 250, value: 57 }));
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(ctx.snapshot().project).toEqual(before.project);
+});
+
 it('plans then inserts a native gap without moving the current selection or splitting History', () => {
   const ctx = workspace();
   expect(ctx.keyframe({ kind: 'upsert', timeMs: 125, values: { 'transform.offsetX': 57 } }).ok).toBe(true);

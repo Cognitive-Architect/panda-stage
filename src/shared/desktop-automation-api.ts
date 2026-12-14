@@ -159,10 +159,11 @@ const QueryTargetSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('graphic-nodes'), animationId: z.uuid(), frameOrdinal: TimeMsSchema,
     parentPath: GraphicNodePathSchema.optional(), ...QueryPage }),
   z.strictObject({ kind: z.literal('character'), characterId: z.uuid(),
-    section: z.enum(['expressions', 'parts', 'bones', 'actions', 'mouth', 'body-poses', 'arm-chains', 'vector-skins']).optional(), ...QueryPage }),
+    section: z.enum(['expressions', 'parts', 'assembly', 'bones', 'actions', 'mouth', 'body-poses', 'arm-chains', 'vector-skins']).optional(), ...QueryPage }),
   z.strictObject({ kind: z.literal('character-references'), characterId: z.uuid(), ...QueryPage }),
   z.strictObject({ kind: z.literal('dialogues'), shotId: z.uuid(), ...QueryPage, ...QueryWindow }),
   z.strictObject({ kind: z.literal('audio-clips'), shotId: z.uuid(), ...QueryPage, ...QueryWindow }),
+  z.strictObject({ kind: z.literal('dialogue-anchors'), shotId: z.uuid(), dialogueId: z.uuid().optional(), ...QueryPage, ...QueryWindow }),
   z.strictObject({ kind: z.literal('action-source'), shotId: z.uuid(), layerId: z.uuid(), eventId: z.uuid() }),
   z.strictObject({ kind: z.literal('part-motion'), shotId: z.uuid(), layerId: z.uuid(), partId: z.uuid(), timeMs: TimeMsSchema }),
   z.strictObject({ kind: z.literal('face-motion'), shotId: z.uuid(), layerId: z.uuid(), timeMs: TimeMsSchema }),
@@ -202,6 +203,12 @@ const ResourceSelection = {
 const GuardedScene = { ...Scene, expectedRevision: TimeMsSchema, shotId: z.uuid() };
 const MotionMapShape = { ...GuardedScene, layerId: z.uuid(), startMs: TimeMsSchema,
   sourceCharacterId: z.uuid(), sourceActionId: z.uuid(), rules: z.array(CharacterMotionMappingRuleSchema).min(1).optional() };
+const MotionTemplateShape = { ...GuardedScene, layerId: z.uuid(), edit: z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.enum(['teleport', 'shake', 'sway', 'nod', 'head-shake', 'look-up', 'look-down', 'smooth-head-shake']),
+    templateName: NameSchema, startMs: TimeMsSchema, endMs: TimeMsSchema, cycles: z.int(), amplitude: z.number(),
+    deltaY: z.number().optional(), headPartId: z.uuid().optional() }),
+  z.strictObject({ kind: z.literal('expression'), expressionId: z.uuid(), timeMs: TimeMsSchema, fadeFrames: TimeMsSchema.max(24) }),
+]) };
 const DialogueScheduleShape = { ...GuardedScene, startMs: TimeMsSchema, gapMs: TimeMsSchema.optional(),
   speechPace: z.number().positive().optional(), overlap: z.boolean().optional(),
   rows: z.array(z.strictObject({
@@ -376,6 +383,12 @@ const TimelineClipGroupShape = {
   requestedDeltaMs: z.number().int().safe(),
   sharedAudioClipPolicy: z.enum(['split', 'include']).optional(),
 };
+const TimelineShiftShape = { ...Scene, expectedRevision: TimeMsSchema, shotId: z.uuid(), deltaMs: z.int(),
+  dialogueIds: z.array(z.uuid()).max(500).optional(), eventIds: z.array(z.uuid()).max(500).optional(),
+  layerMotionSpans: z.array(z.strictObject({ id: z.string().min(1).max(128), layerId: z.uuid(),
+    startMs: TimeMsSchema, endMs: TimeMsSchema, keyTimesMs: z.array(TimeMsSchema).max(500).optional(),
+  })).max(500).optional(), sharedClipPolicy: z.enum(['split', 'include']).optional(),
+  boundaryMode: z.enum(['reject', 'clamp']).optional() };
 const TimelineGapShape = { ...Scene, expectedRevision: TimeMsSchema, shotId: z.uuid(), atMs: TimeMsSchema,
   durationMs: TimeMsSchema.positive(), layerIds: z.array(z.uuid()).min(1).max(100).optional(),
   includeDialogueLane: z.boolean().optional(), sharedClipPolicy: z.enum(['split', 'include']).optional() };
@@ -587,6 +600,8 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('subtitle.style.edit'), ...Scene, expectedRevision: TimeMsSchema,
     styleId: z.uuid(), patch: SubtitleStyleOverrideSchema }),
   z.strictObject({ name: z.literal('motion.mapping.plan'), ...MotionMapShape }),
+  z.strictObject({ name: z.literal('motion.template.plan'), ...MotionTemplateShape }),
+  z.strictObject({ name: z.literal('motion.template.apply'), ...MotionTemplateShape }),
   z.strictObject({ name: z.literal('motion.mapping.apply'), ...MotionMapShape, rules: z.array(CharacterMotionMappingRuleSchema).min(1),
     allowPartial: z.boolean().optional() }),
   z.strictObject({ name: z.literal('character.part.keyframe'), ...GuardedScene, layerId: z.uuid(), partId: z.uuid(),
@@ -720,6 +735,8 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('timeline.clip-group.plan'), ...TimelineClipGroupShape }),
   z.strictObject({ name: z.literal('timeline.clip-group.apply'), ...TimelineClipGroupShape,
     expectedEffectiveDeltaMs: z.number().int().safe().optional() }),
+  z.strictObject({ name: z.literal('timeline.shift.plan'), ...TimelineShiftShape }),
+  z.strictObject({ name: z.literal('timeline.shift.apply'), ...TimelineShiftShape }),
   z.strictObject({ name: z.literal('timeline.gap.plan'), ...TimelineGapShape }),
   z.strictObject({ name: z.literal('timeline.gap.apply'), ...TimelineGapShape, extensionToMs: TimeMsSchema.nullable().optional() }),
   z.strictObject({ name: z.literal('motion-preset.list'), ...Scene, offset: TimeMsSchema.optional(),
