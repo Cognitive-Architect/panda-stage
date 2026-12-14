@@ -1,12 +1,13 @@
 import type { Project } from '../../domain';
+import { characterMotionValues } from '../../domain/services/CharacterMotionService';
 import { deleteCharacterActionEvent, saveLayeredCharacterAction, upsertCharacterActionEvent } from '../../domain/services/CharacterActionEventService';
-import { characterActionSourceExtentMs, resolveCharacterActionSourceMapping } from '../../domain/character-action-source-time';
+import { characterActionSourceExtentMs, characterActionSourceKeyFrameTimes, resolveCharacterActionSourceMapping } from '../../domain/character-action-source-time';
 import {
   applyCharacterActionEventSourceMapping, duplicateCharacterActionForInstance,
   resetCharacterActionEventSourceMapping, revertCharacterActionForInstance,
   resolveCharacterActionInstanceEditForInput, writeCharacterActionInstanceValues,
   deleteCharacterActionInstanceKeyAtSourceFrame, setCharacterActionInstanceKeyEasingAtSourceFrame,
-  retimeCharacterActionInstanceSourceKeys,
+  retimeCharacterActionInstanceSourceKeys, pasteCharacterActionInstancePose,
 } from '../../domain/services/CharacterActionCopyService';
 import type { DesktopAutomationRendererRequest } from '../../shared/desktop-automation-api';
 
@@ -86,6 +87,7 @@ export function applyDesktopActionSource(project: Project, command: Write) {
       updated = revertCharacterActionForInstance(project, address);
       break;
     case 'key.upsert':
+    case 'key.copy':
     case 'key.delete':
     case 'key.easing':
     case 'keys.move': {
@@ -96,7 +98,19 @@ export function applyDesktopActionSource(project: Project, command: Write) {
         actionEdit: { actionId: expectedActionId, eventId, sourceTimeMs, localTimeMs: sourceTimeMs },
       });
       if (!context || layer.locked) throw new Error('Choose an unlocked instance copy for source key edits.');
-      if (edit.kind === 'keys.move') updated = retimeCharacterActionInstanceSourceKeys(
+      if (edit.kind === 'key.copy') {
+        if (!context.mapping) throw new Error('Check source mapping before copying a key.');
+        const times = characterActionSourceKeyFrameTimes(context.action, edit.partId, context.mapping);
+        if (!times.includes(edit.fromSourceTimeMs)) throw new Error('Select an authored source key.');
+        if (context.sourceFrameTimeMs !== sourceTimeMs) throw new Error('Choose a source frame on the frame grid.');
+        if (edit.conflictPolicy !== 'replace' && times.includes(sourceTimeMs)) {
+          throw new Error('Destination already has a source key.');
+        }
+        const pose = characterMotionValues(project, { shotId, layerId, partId: edit.partId, timeMs: event.startMs,
+          autoKey: true, actionEdit: { actionId: expectedActionId, eventId,
+            sourceTimeMs: edit.fromSourceTimeMs, localTimeMs: edit.fromSourceTimeMs } });
+        updated = pasteCharacterActionInstancePose(project, context, edit.partId, pose);
+      } else if (edit.kind === 'keys.move') updated = retimeCharacterActionInstanceSourceKeys(
         project, context, edit.partId, edit.sourceTimesMs, edit.deltaFrames);
       else if (edit.kind === 'key.delete') updated = deleteCharacterActionInstanceKeyAtSourceFrame(project, context, edit.partId, sourceTimeMs);
       else if (edit.kind === 'key.easing') updated = setCharacterActionInstanceKeyEasingAtSourceFrame(

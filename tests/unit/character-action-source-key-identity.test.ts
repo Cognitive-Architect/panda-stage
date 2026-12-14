@@ -679,6 +679,12 @@ it('reads and edits one action event source clock and can restore its shared act
       values: { 'transform.rotationDeg': 23 } })).toMatchObject({ ok: true, data: { changed: true,
       source: { tracks: expect.arrayContaining([expect.objectContaining({ partId: rig.armId,
         keys: expect.arrayContaining([expect.objectContaining({ timeMs: 500, value: 23 })]) })]) } } });
+    const copy = { kind: 'key.copy', partId: rig.armId, fromSourceTimeMs: 500, sourceTimeMs: 750 };
+    expect(write(COPY_ID, copy)).toMatchObject({ ok: true, data: { changed: true,
+      source: { tracks: expect.arrayContaining([expect.objectContaining({ partId: rig.armId,
+        keys: expect.arrayContaining([expect.objectContaining({ timeMs: 750, value: 23 })]) })]) } } });
+    expect(write(COPY_ID, copy)).toMatchObject({ ok: false });
+    expect(editorProjectStore.undo()).toBe(true);
     expect(editorProjectStore.undo()).toBe(true);
     expect(write(COPY_ID, { kind: 'instance.copy' })).toMatchObject({ ok: true, data: { changed: false } });
     expect(write(COPY_ID, { kind: 'instance.restore' })).toMatchObject({ ok: true, data: { changed: true, action: { id: ACTION_ID } } });

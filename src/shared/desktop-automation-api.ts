@@ -810,6 +810,8 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
       z.strictObject({ kind: z.literal('key.upsert'), partId: z.uuid(), sourceTimeMs: TimeMsSchema,
         values: z.partialRecord(AnimationPropertySchema, z.number()).refine(values => Object.keys(values).length > 0) }),
       z.strictObject({ kind: z.literal('key.delete'), partId: z.uuid(), sourceTimeMs: TimeMsSchema }),
+      z.strictObject({ kind: z.literal('key.copy'), partId: z.uuid(), fromSourceTimeMs: TimeMsSchema,
+        sourceTimeMs: TimeMsSchema, conflictPolicy: z.enum(['preserve', 'replace']).optional() }),
       z.strictObject({ kind: z.literal('key.easing'), partId: z.uuid(), sourceTimeMs: TimeMsSchema, easing: AnimationInterpolationSchema }),
       z.strictObject({ kind: z.literal('keys.move'), partId: z.uuid(), sourceTimesMs: z.array(TimeMsSchema).min(1).max(100),
         deltaFrames: z.int() }),
