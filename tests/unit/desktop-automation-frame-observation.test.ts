@@ -4,6 +4,7 @@ import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { ProjectSchema } from '../../src/domain';
 import { createDesktopFrameObservationJobs } from '../../src/main/ipc/desktop-automation-frame-observation';
+import { ExportPreparationService } from '../../src/main/services/ExportPreparationService';
 import { ExportService, type FrameRenderer } from '../../src/main/services/ExportService';
 import { FileSystemService } from '../../src/main/services/FileSystemService';
 import {
@@ -69,15 +70,25 @@ async function fixture(run: (setup: {
     samples: { kind: 'times', timesMs: [42, 1251] }, output: { width: 96, height: 54, transparent: true, fit: 'crop' },
     layerIds: [controlId],
   };
-  const result = () => vi.waitFor(() => {
+  const result = async () => {
+    const completion = observation.whenSettled(jobId);
+    expect(completion).toBeDefined();
+    await completion;
     const current = data(observation.inspect({ name: 'job.status', jobId }));
     expect(current.status).not.toBe('running');
     return current;
-  });
+  };
   try {
     await run({ request, root, observation, renders, loads, releaseJob, result });
   } finally {
-    await rm(root, { recursive: true, force: true });
+    // Never compete with a renderer that still owns the fixture directory,
+    // including when an assertion fails before polling the terminal receipt.
+    try {
+      await observation.whenSettled(jobId);
+      await observation.whenSettled(secondJobId);
+    } finally {
+      await rm(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 75 });
+    }
   }
 }
 
@@ -115,6 +126,37 @@ describe('formal desktop frame observation', () => {
     });
   });
 
+  it('keeps the observation active until frozen output cleanup finishes', async () => {
+    const original = ExportPreparationService.prototype.finalizeCandidateExport;
+    let reachedCleanup!: () => void;
+    let allowCleanup!: () => void;
+    const reached = new Promise<void>(resolve => { reachedCleanup = resolve; });
+    const allowed = new Promise<void>(resolve => { allowCleanup = resolve; });
+    const cleanup = vi.spyOn(ExportPreparationService.prototype, 'finalizeCandidateExport')
+      .mockImplementation(async function (this: ExportPreparationService, snapshotId) {
+        reachedCleanup();
+        await allowed;
+        return original.call(this, snapshotId);
+      });
+    try {
+      await fixture(async ({ request, root, observation, result }) => {
+        try {
+          expect(observation.request(request, root).ok).toBe(true);
+          await Promise.race([reached, observation.whenSettled(jobId)]);
+          expect(cleanup).toHaveBeenCalledOnce();
+          expect(data(observation.inspect({ name: 'job.status', jobId }))).toMatchObject({ status: 'running', phase: 'committing' });
+          expect(observation.request({ ...request, jobId: secondJobId }, root)).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+        } finally {
+          allowCleanup();
+        }
+        expect(await result()).toMatchObject({ status: 'completed' });
+      });
+    } finally {
+      allowCleanup();
+      cleanup.mockRestore();
+    }
+  });
+
   it('rejects out-of-domain frames and stale revisions before creating output, and supports cancellation during preparation', async () => {
     await fixture(async ({ request, root, observation, loads, result }) => {
       expect(observation.request({ ...request, expectedRevision: 7 }, root)).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
@@ -125,7 +167,7 @@ describe('formal desktop frame observation', () => {
       expect(data(observation.inspect({ name: 'job.cancel', jobId }))).toMatchObject({ accepted: true });
       expect(await result()).toMatchObject({ status: 'cancelled' });
       expect(loads).toEqual([]);
-      await vi.waitFor(async () => expect(await readdir(root)).toEqual([]));
+      expect(await readdir(root)).toEqual([]);
     });
   });
 });

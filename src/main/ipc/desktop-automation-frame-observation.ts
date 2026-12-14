@@ -61,7 +61,7 @@ type OwnedFrames = { directory: string; identity: BigIntStats; files: Map<string
 type Job = {
   id: string; signature: string; projectId: string; instanceId: number; revision: number;
   shotId: string; count: number; status: 'running' | 'completed' | 'failed' | 'cancelled';
-  cancelling: boolean; nativeJobId?: string; snapshotId?: string; issues?: ExportPreparationIssue[];
+  cancelling: boolean; completion?: Promise<void>; nativeJobId?: string; snapshotId?: string; issues?: ExportPreparationIssue[];
   outputPath?: string; frames?: Array<ReturnType<typeof evaluateSample> & { path: string; width: number; height: number }>;
   renderSettings: ExportOutputConfiguration; error?: string; owned?: OwnedFrames; parent?: string; expiry?: ReturnType<typeof setTimeout>;
 };
@@ -99,7 +99,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     const native = job.nativeJobId ? exporter.getJob(job.nativeJobId) : null;
     return {
       jobId: job.id, kind: 'frame-observation', status: job.status,
-      phase: job.status !== 'running' ? 'finished' : native?.phase ?? 'preparing',
+      phase: job.status !== 'running' ? 'finished' : native?.phase === 'finished' ? 'committing' : native?.phase ?? 'preparing',
       cancelling: job.cancelling && job.status === 'running', projectId: job.projectId, revision: job.revision,
       instanceId: job.instanceId, shotId: job.shotId, snapshotId: job.snapshotId,
       nativeJobId: job.nativeJobId, totalFrames: job.count, completedFrames: native?.completedFrames ?? (job.status === 'completed' ? job.count : 0),
@@ -116,6 +116,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
   async function run(job: Job, projectRoot: string, snapshot: NonNullable<ReturnType<GetSnapshot>>,
     cmd: DesktopFrameObservationCommand, times: number[]) {
     let selectionId: string | undefined;
+    let terminal: Job['status'] = 'failed';
     try {
       job.parent = await mkdtemp(path.join(tempDirectory, 'panda-observe-'));
       if (job.cancelling) return;
@@ -171,18 +172,19 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         return { path: file, width, height, ...evaluateSample(frozen.candidate.project, shot, timeMs, cameraAt, layerIds) };
       });
       job.outputPath = completed.outputPath;
-      job.status = 'completed';
+      terminal = 'completed';
     } catch (error) {
       job.error = error instanceof Error ? error.message : 'Formal frame observation did not complete.';
     } finally {
-      if (job.status !== 'completed') {
-        job.status = job.cancelling || (job.nativeJobId && exporter.getJob(job.nativeJobId)?.status === 'cancelled') ? 'cancelled' : 'failed';
+      if (terminal !== 'completed') {
+        terminal = job.cancelling || (job.nativeJobId && exporter.getJob(job.nativeJobId)?.status === 'cancelled') ? 'cancelled' : 'failed';
         await clearObservation(job);
       }
       if (job.snapshotId) await preparation.finalizeCandidateExport(job.snapshotId).catch(error => {
         job.error ??= error instanceof Error ? error.message : 'Observation snapshot cleanup failed.';
       });
       else if (selectionId) await preparation.discard(selectionId).catch(() => false);
+      job.status = terminal;
       if (active === job) active = undefined;
       job.expiry = setTimeout(() => retire(job), retentionMs);
       job.expiry.unref();
@@ -191,6 +193,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
 
   return {
     has(jobId: string): boolean { return jobs.has(jobId); },
+    /** Main-only lifecycle join; it does not change the CLI polling contract. */
+    whenSettled(jobId: string): Promise<void> | undefined { return jobs.get(jobId)?.completion; },
     request(cmd: DesktopFrameObservationCommand, projectRoot: string): DesktopAutomationResult {
       const signature = JSON.stringify(cmd);
       const existing = jobs.get(cmd.jobId);
@@ -223,7 +227,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       };
       jobs.set(job.id, job);
       active = job;
-      void run(job, projectRoot, snapshot, cmd, times);
+      job.completion = run(job, projectRoot, snapshot, cmd, times);
       return ok(describe(job));
     },
     inspect(cmd: JobCommand): DesktopAutomationResult {
