@@ -258,6 +258,8 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('project.settings'), ...Scene, expectedRevision: TimeMsSchema,
     settings: z.strictObject({ title: NameSchema.optional(), exportPreferences: ExportPreferencesSchema.nullable().optional() })
       .refine(settings => settings.title !== undefined || settings.exportPreferences !== undefined, 'Provide at least one setting.') }),
+  z.strictObject({ name: z.literal('animation.frame.read'), ...Scene, animationId: z.uuid(),
+    frameIndex: TimeMsSchema.max(1_000_000).optional() }),
   z.strictObject({ name: z.literal('asset.image.read'), ...Scene, assetId: z.uuid(),
     sampleIndex: TimeMsSchema.max(1_000_000).optional() }),
   z.strictObject({ name: z.literal('asset.import'), ...Scene, expectedRevision: TimeMsSchema,

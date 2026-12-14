@@ -45,6 +45,7 @@
 - 原生 FLA Graphic：选取目录中的场景候选，用 `fla.inspect.parts` 的 `purpose: "graphic-instance"` 准备场景首帧的合法实例；用 `fla.inspect.parts.status` 查询，必要时附 `unitId` 查看单项真实预览，也可用 `fla.inspect.parts.cancel` 取消。把返回的 `plan` 加上明确的 `unitId`，随 `jobId / previewId` 和目标 `session / expectedRevision` 传给 `fla.graphic.import`。不指定 `shotId` 只入库；指定镜头可提供 `startTimeMs`。成功返回原生 `animationId`，放置后还返回 `layerId`。准备已过期则重新准备；不把失败自动降为静态图。
 - FLA 分件角色：`fla.inspect.parts` 的 `purpose: "parts"` 按显式候选帧准备角色。只有正式返回 `EDITABLE_PARTS_READY` 才能把 `confirmation`、来源 `jobId / previewId`、新 `operationId` 和目标工程 `session / expectedRevision` 交给 `fla.parts.import`。成功返回新角色及真实素材 ID，不自动放置或改选区。状态不确定时，先以原 `operationId` 调用 `fla.parts.import.status`，不要重试创建。不能完整分件时返回实际能力，不擅自创建整图角色。
 - 工程图像：`asset.image.read` 传当前工程 `session` 和确切 `assetId`；如果是已支持视频可指定零起点 `sampleIndex`（缺省为首个采样）。返回正式画布读取的实际 `bytesBase64`、尺寸与 MIME 类型，不切换镜头或选区。不把单张图像当作角色或 Graphic 组合画面。
+- 工程动画帧：`animation.frame.read` 传 `session / animationId`，可选零起点 `frameIndex`（默认为首帧）。按素材库预览时间轴取样，返回实际 PNG 或原帧图片、尺寸和 `renderKind`（原生 Graphic 或栅格帧）。越界、期间工程修订变化、Graphic 缺贴图时返回错误，不把残缺画面当成成功。无需加入舞台，不改选择或播放头。
 - 角色装配：原 `character.create` 继续创建整图角色。已有工程素材可用 `character.composite.create` 组合身体、脸部表情和可选张嘴图，或用 `character.parts.create` 组装明确的分件及其源映射。两条命令返回真实 ID，共用原生角色服务和撤销。
 - 骨骼关键帧：`character.bone.keyframe` 以 `shotId / layerId / boneId` 和合法镜头局部帧定位，`edit.kind` 支持 `upsert / move / delete`。遵循与界面相同的骨骼转角限制，不改骨骼静态定义或图层基础姿势。
 - 时间轴留白：先通过 `timeline.gap.plan` 查实际移动、吸附、跳过和不支持的项，`timeline.gap.apply` 用同一参数及 revision 提交。可指定图层、对白范围和共享音频策略；若需要延长镜头，传回计划的确切 `extensionToMs`。沿用现有 Spacer 支持范围。
