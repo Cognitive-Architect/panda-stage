@@ -166,3 +166,49 @@ it('preserves calibrated end-effector bindings when a CLI reparent would alter t
   expect(editorProjectStore.getSnapshot()).toBe(initial);
   expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
 });
+
+it('creates a composite with actual face and voice resources and blocks pending deletion without a partial write', () => {
+  const project = buildProject();
+  const session = open(project);
+  const before = editorProjectStore.getSnapshot()!;
+  const command = { name: 'character.composite.create', session, expectedRevision: before.revision, title: '身体与脸',
+    bodyAssetId: IDS.assetChar, facePlacement: { offsetX: 18, offsetY: -22, scale: 0.75 },
+    expressions: [{ name: '默认', assetId: IDS.assetChar }, { name: '开心', assetId: IDS.assetChar2 }],
+    defaultExpressionIndex: 1, mouthOpenAssetId: IDS.assetChar2 };
+  const endDeletion = editorProjectStore.beginAssetDelete(IDS.assetChar2);
+  try {
+    expect(run(command)).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+  } finally { endDeletion(); }
+  const result = run(command);
+  if (!result.ok) throw new Error(result.message);
+  const after = editorProjectStore.getSnapshot()!;
+  expect(after.project.characters.at(-1)).toMatchObject({
+    id: result.data.characterId, mode: 'composite', bodyAssetId: IDS.assetChar,
+    facePlacement: { offsetX: 18, offsetY: -22, scale: 0.75 }, mouthOpenAssetId: IDS.assetChar2,
+    defaultExpressionId: result.data.expressionId,
+  });
+  expect(after.project.shots).toEqual(before.project.shots);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(editorProjectStore.getSnapshot()?.project).toEqual(before.project);
+});
+
+it('creates editable Parts from registered art with one undo, preserving authored transforms and painter order', () => {
+  const fixture = buildBoneFixture();
+  const session = open(fixture.project);
+  const before = editorProjectStore.getSnapshot()!;
+  const target = adaptiveCharacterOf(fixture.project, fixture.characterId);
+  const command = { name: 'character.parts.create', session, expectedRevision: before.revision, title: '新分件',
+    parts: target.parts, sourceRootTransform: target.sourceRootTransform };
+  const result = run(command);
+  if (!result.ok) throw new Error(result.message);
+  const after = editorProjectStore.getSnapshot()!;
+  const created = after.project.characters.at(-1)!;
+  expect(result.data).toMatchObject({ characterId: created.id, partIds: target.parts.map(({ partId }) => partId), changed: true });
+  expect(created).toMatchObject({ mode: 'adaptive-parts', parts: target.parts, sourceRootTransform: target.sourceRootTransform });
+  expect(after.project.characters.slice(0, -1)).toEqual(before.project.characters);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(editorProjectStore.getSnapshot()?.project).toEqual(before.project);
+});

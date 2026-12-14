@@ -13,7 +13,7 @@ import { FlaSoundImportRequestSchema } from './fla-sound-api';
 import { AssetImportErrorSchema } from './asset-import-api';
 import { ProjectNameSchema } from './project-api';
 import { SHOT_MIN_DURATION_MS } from '../domain/constants';
-import { CharacterBoneSchema } from '../domain/models/character';
+import { BodyPlacementSchema, FacePlacementSchema, CharacterBoneSchema, CharacterPartSchema, CharacterPartTransformSchema } from '../domain/models/character';
 import { NameSchema } from '../domain/models/common';
 import { AssetKeywordsSchema, AudioAssetUsageSchema, ImageAssetUsageSchema } from '../domain/models/asset';
 import { ExportOutputConfigurationSchema, ExportVideoFormatSchema } from './export-output-profile';
@@ -362,6 +362,15 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('arrangement.apply'), ...Scene, ...IntentBindingShape, expectedRevision: TimeMsSchema, acceptActionChanges: z.boolean().optional() }),
   z.strictObject({ name: z.literal('character.create'), ...Scene, expectedRevision: TimeMsSchema,
     title: NameSchema, assetId: z.uuid(), expressionName: NameSchema.optional() }),
+  z.strictObject({ name: z.literal('character.composite.create'), ...Scene, expectedRevision: TimeMsSchema,
+    title: NameSchema, bodyAssetId: z.uuid(), bodyPlacement: BodyPlacementSchema.optional(), facePlacement: FacePlacementSchema,
+    expressions: z.array(z.strictObject({ name: NameSchema, assetId: z.uuid() })).min(1).max(100),
+    defaultExpressionIndex: TimeMsSchema.optional(), mouthOpenAssetId: z.uuid().optional(),
+  }),
+  z.strictObject({ name: z.literal('character.parts.create'), ...Scene, expectedRevision: TimeMsSchema,
+    title: NameSchema, parts: z.array(CharacterPartSchema).min(1).max(100),
+    sourceRootTransform: CharacterPartTransformSchema.optional(),
+  }),
   z.strictObject({ name: z.literal('character.bone.create'), ...Scene, expectedRevision: TimeMsSchema, characterId: z.uuid(),
     bone: CharacterBoneSchema.pick({ name: true, parentBoneId: true, partId: true, restLocal: true, length: true,
       minDeg: true, maxDeg: true, inheritRotation: true }).partial({ restLocal: true }),

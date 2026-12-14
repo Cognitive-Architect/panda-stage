@@ -1,11 +1,11 @@
-import { CharacterBoneService, CharacterService, type Project } from '../../domain';
+import { CharacterBoneService, CharacterService, resolveCharacterPartVisualSource, type Project } from '../../domain';
 import type { DesktopAutomationRendererRequest } from '../../shared/desktop-automation-api';
 
 const characters = new CharacterService();
 const bones = new CharacterBoneService();
 
 type CharacterEdit = Extract<DesktopAutomationRendererRequest['command'], {
-  name: 'character.create' | 'character.bone.create' | 'character.bone.edit';
+  name: 'character.create' | 'character.composite.create' | 'character.parts.create' | 'character.bone.create' | 'character.bone.edit';
 }>;
 
 export function applyDesktopCharacterEdit(project: Project, command: CharacterEdit, assertAssetAvailable: (id: string) => void): {
@@ -22,6 +22,30 @@ export function applyDesktopCharacterEdit(project: Project, command: CharacterEd
       throw new Error('The resulting character is missing its default expression.');
     }
     return { project: next, label: '新建整图角色', value: { characterId: character.id, expressionId: character.defaultExpressionId } };
+  }
+  if (command.name === 'character.composite.create') {
+    const { title: name, bodyAssetId, bodyPlacement, facePlacement, expressions, defaultExpressionIndex, mouthOpenAssetId } = command;
+    if (defaultExpressionIndex !== undefined && defaultExpressionIndex >= expressions.length) throw new Error('The default expression is not in the supplied list.');
+    const assets = [bodyAssetId, ...expressions.map(expression => expression.assetId), ...(mouthOpenAssetId ? [mouthOpenAssetId] : [])];
+    for (const id of new Set(assets)) assertAssetAvailable(id);
+    const next = characters.createComposite(project, { name, bodyAssetId, bodyPlacement, facePlacement, expressions,
+      defaultExpressionIndex, mouthOpenAssetId });
+    const character = next.characters.at(-1);
+    if (character?.mode !== 'composite') throw new Error('The composite Character was not created.');
+    return { project: next, label: '新建身体＋脸角色', value: { characterId: character.id, expressionId: character.defaultExpressionId,
+      expressionIds: character.expressions.map(({ id }) => id) } };
+  }
+  if (command.name === 'character.parts.create') {
+    for (const part of command.parts) {
+      const source = resolveCharacterPartVisualSource(part);
+      if (source.kind === 'image') assertAssetAvailable(source.assetId);
+    }
+    const next = characters.createAdaptiveParts(project, {
+      name: command.title, parts: command.parts, sourceRootTransform: command.sourceRootTransform,
+    });
+    const character = next.characters.at(-1);
+    if (character?.mode !== 'adaptive-parts') throw new Error('The adaptive Parts Character was not created.');
+    return { project: next, label: '新建分件角色', value: { characterId: character.id, partIds: character.parts.map(({ partId }) => partId) } };
   }
   if (command.name === 'character.bone.edit') return editBone(project, command);
   const next = bones.createBone(project, command.characterId, command.bone);
