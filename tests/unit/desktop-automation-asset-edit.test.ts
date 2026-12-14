@@ -1,11 +1,12 @@
 import { afterEach, expect, it } from 'vitest';
-import { LayerService, ProjectSchema } from '../../src/domain';
+import { LayerService, ProjectSchema, assignCharacterSkinToTargets, upsertCharacterSkin, upsertCharacterSkinEvent } from '../../src/domain';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { selectionStore } from '../../src/renderer/stores/selectionStore';
 import { shotStore } from '../../src/renderer/stores/shotStore';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
 import { buildProject, buildProjectWithAnimation, IDS } from './domain/testProject';
+import { buildBoneFixture } from '../helpers/boneTreeFixtures';
 
 const id = (n: number) => `72500000-0000-4000-8000-${String(n).padStart(12, '0')}`;
 function execute(command: unknown) {
@@ -262,4 +263,111 @@ it('replaces all 101 project references atomically with revision protection and 
   expect(editorProjectStore.getSnapshot()!.project).toEqual(original.project);
   expect(editorProjectStore.redo()).toBe(true);
   expect(editorProjectStore.getSnapshot()!.project).toEqual(updated.project);
+});
+
+function withNamedSkins() {
+  const fixture = buildBoneFixture(1);
+  const source = IDS.assetBg;
+  const skinId = id(600);
+  const secondSkinId = id(601);
+  const poseId = id(602);
+  const partId = fixture.partIds[0]!;
+  const framing = { width: 320, height: 400, scale: 0.75, offsetX: 5, offsetY: -8, fit: 'contain' as const };
+  const whole = { assetId: source, framing };
+  const crop = { sourceWidth: 1920, sourceHeight: 1080,
+    crop: { x: 1420, y: 20, width: 300, height: 80 }, exportScale: 0.5 };
+  const partImage = { kind: 'image' as const, assetId: source, imageMapping: crop };
+  const faceSkin = { id: skinId, name: 'Stage', whole, mouthOpenAssetId: source,
+    expressionImages: { [IDS.expressionNormal]: source }, poseImages: { [poseId]: source } };
+  const partSkin = { id: skinId, name: 'Costume', partImages: { [partId]: partImage } };
+  let project = withReplacement(fixture.project);
+  const sourceImage = project.assets.find(item => item.id === source)!;
+  project = ProjectSchema.parse({
+    ...project,
+    assets: [...project.assets, { ...sourceImage, id: id(101), relativePath: 'assets/same-size.png' },
+      { id: id(102), kind: 'audio', name: 'Voice', mimeType: 'audio/wav', relativePath: 'voice.wav', durationMs: 1000 }],
+    characters: project.characters.map(item => item.id !== IDS.character ? item : {
+      ...item, mouthPoseSet: { driveMode: 'mouth-poses', restPoseId: poseId,
+        analyzerMapping: { rest: poseId, open: poseId, wide: poseId, round: poseId, closed: poseId },
+        poses: [{ id: poseId, name: 'Rest', target: { kind: 'face' }, source: { kind: 'image', assetId: IDS.assetChar } }] },
+    }),
+  });
+  project = upsertCharacterSkin(project, IDS.character, faceSkin, { setAsDefault: true });
+  project = upsertCharacterSkin(project, IDS.character, { id: secondSkinId, name: 'Travel', whole });
+  project = upsertCharacterSkin(project, fixture.characterId, partSkin, { setAsDefault: true });
+  project = assignCharacterSkinToTargets(project, [{ shotId: IDS.shot, layerId: fixture.layerId }], skinId).project;
+  project = upsertCharacterSkinEvent(project, IDS.shot, fixture.layerId, 500, skinId).project;
+  return { fixture, project, skinId, secondSkinId, partId, faceSkin, partSkin, crop, framing };
+}
+
+it('replaces all five named-skin slot kinds together with ordinary layers in one transaction', () => {
+  const { project, fixture, skinId, secondSkinId, partId, faceSkin, partSkin, framing } = withNamedSkins();
+  editorProjectStore.open('C:/example/named-skins.pandastage', project);
+  const before = editorProjectStore.getSnapshot()!;
+  const scope = { kind: 'project' };
+  const plan = replace('plan', IDS.assetBg, id(100), scope);
+  expect(plan).toMatchObject({ ok: true, data: { canApply: true, requestedTargets: 8,
+    originalReferenceCount: 8, remainingReferenceCount: 0, targets: expect.arrayContaining([
+      expect.objectContaining({ target: { kind: 'skin-part', characterId: fixture.characterId, skinId, partId },
+        state: 'ready', sharedDefinition: true, note: expect.stringMatching(/crop/i) }),
+    ]) } });
+  expect(editorProjectStore.getSnapshot()).toBe(before);
+  expect(replace('apply', IDS.assetBg, id(100), scope)).toMatchObject({ ok: true, data: {
+    revision: before.revision + 1, remainingReferenceCount: 0, changed: true,
+  } });
+  const after = editorProjectStore.getSnapshot()!.project;
+  expect(after.characters[0]).toEqual({ ...project.characters[0], skins: [
+    { ...faceSkin, whole: { assetId: id(100), framing }, mouthOpenAssetId: id(100),
+      expressionImages: { [IDS.expressionNormal]: id(100) }, poseImages: { [id(602)]: id(100) } },
+    { id: secondSkinId, name: 'Travel', whole: { assetId: id(100), framing } },
+  ] });
+  expect(after.characters[1]).toEqual({ ...project.characters[1], skins: [
+    { ...partSkin, partImages: { [partId]: { kind: 'image', assetId: id(100), imageMapping: {
+      sourceWidth: 1400, sourceHeight: 900, crop: { x: 0, y: 0, width: 1400, height: 900 }, exportScale: 1,
+    } } } },
+  ] });
+  expect(after.shots[0]!.timelineEvents).toEqual(project.shots[0]!.timelineEvents);
+  expect(after.shots[0]!.layers.find(item => item.id === fixture.layerId))
+    .toEqual(project.shots[0]!.layers.find(item => item.id === fixture.layerId));
+  expect(after.assets).toEqual(project.assets);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(editorProjectStore.getSnapshot()!.project).toEqual(before.project);
+  expect(editorProjectStore.redo()).toBe(true);
+  expect(editorProjectStore.getSnapshot()!.project).toEqual(after);
+});
+
+it('round-trips selected skin targets and preserves custom mapping at equal dimensions, rejecting any partial apply', () => {
+  const { project, fixture, skinId, partId, crop } = withNamedSkins();
+  editorProjectStore.open('C:/example/selected-skin.pandastage', project);
+  const before = editorProjectStore.getSnapshot()!;
+  const target = { kind: 'skin-part', characterId: fixture.characterId, skinId, partId };
+  const scope = { kind: 'selected', targets: [target] };
+  expect(replace('plan', IDS.assetBg, id(101), scope)).toMatchObject({ ok: true, data: {
+    canApply: true, originalReferenceCount: 8, remainingReferenceCount: 7, targets: [{ target, state: 'ready' }],
+  } });
+  const invalid = { ...target, characterId: IDS.character };
+  const mixed = { kind: 'selected', targets: [target, invalid] };
+  expect(replace('plan', IDS.assetBg, id(101), mixed)).toMatchObject({ ok: true, data: {
+    canApply: false, targets: [{ state: 'ready' }, { state: 'blocked', target: invalid }],
+  } });
+  expect(replace('apply', IDS.assetBg, id(101), mixed)).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+  expect(replace('apply', IDS.assetBg, id(102), scope)).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+  const release = editorProjectStore.beginAssetDelete(id(101));
+  try {
+    expect(replace('apply', IDS.assetBg, id(101), scope)).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+  } finally { release(); }
+  expect(editorProjectStore.getSnapshot()).toBe(before);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+  expect(replace('apply', IDS.assetBg, id(101), scope)).toMatchObject({ ok: true, data: {
+    remainingReferenceCount: 7, changed: true,
+  } });
+  const after = editorProjectStore.getSnapshot()!;
+  expect(after.project.characters[0]).toEqual(project.characters[0]);
+  expect(after.project.characters[1]).toEqual({ ...project.characters[1], skins: [
+    { id: skinId, name: 'Costume', partImages: { [partId]: { kind: 'image', assetId: id(101), imageMapping: crop } } },
+  ] });
+  expect(after.project.shots).toEqual(project.shots);
+  expect(replace('apply', IDS.assetBg, id(101), scope, before.revision)).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+  expect(editorProjectStore.getSnapshot()).toBe(after);
 });

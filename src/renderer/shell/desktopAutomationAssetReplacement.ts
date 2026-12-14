@@ -1,4 +1,4 @@
-import { AudioClipService, CharacterService, DialogueService, resolveExpressionVisualSource, type Project } from '../../domain';
+import { AudioClipService, CharacterService, DialogueService, resolveExpressionVisualSource, upsertCharacterSkin, type CharacterSkin, type Project } from '../../domain';
 import { planGenesisVisual } from '../../domain/services/GenesisVisualService';
 import { resolveCharacterPartVisualSource } from '../../domain';
 import { applyDesktopCharacterEdit } from './desktopAutomationCharacter';
@@ -11,6 +11,11 @@ type Row = { target: Target; state: 'ready' | 'blocked'; sharedDefinition: boole
 
 function targetKey(target: Target): string {
   switch (target.kind) {
+    case 'skin-whole':
+    case 'skin-mouth': return `${target.kind}:${target.characterId}:${target.skinId}`;
+    case 'skin-part': return `skin-part:${target.characterId}:${target.skinId}:${target.partId}`;
+    case 'skin-expression': return `skin-expression:${target.characterId}:${target.skinId}:${target.expressionId}`;
+    case 'skin-pose': return `skin-pose:${target.characterId}:${target.skinId}:${target.poseId}`;
     case 'mouth-pose': return `pose:${target.characterId}:${target.poseId}`;
     case 'character-part': return `part:${target.characterId}:${target.partId}`;
     case 'instance-part': return `override:${target.shotId}:${target.layerId}:${target.partId}`;
@@ -62,6 +67,22 @@ function directTargets(project: Project, assetId: string): Target[] {
     if (character.mode === 'composite' && character.bodyAssetId === assetId) {
       targets.push({ kind: 'character-body', characterId: character.id });
     }
+    if (character.mode !== 'composite') {
+      for (const skin of character.skins ?? []) {
+        const identity = { characterId: character.id, skinId: skin.id };
+        if (skin.whole?.assetId === assetId) targets.push({ kind: 'skin-whole', ...identity });
+        if (skin.mouthOpenAssetId === assetId) targets.push({ kind: 'skin-mouth', ...identity });
+        for (const [partId, image] of Object.entries(skin.partImages ?? {})) {
+          if (image.assetId === assetId) targets.push({ kind: 'skin-part', ...identity, partId });
+        }
+        for (const [expressionId, imageId] of Object.entries(skin.expressionImages ?? {})) {
+          if (imageId === assetId) targets.push({ kind: 'skin-expression', ...identity, expressionId });
+        }
+        for (const [poseId, imageId] of Object.entries(skin.poseImages ?? {})) {
+          if (imageId === assetId) targets.push({ kind: 'skin-pose', ...identity, poseId });
+        }
+      }
+    }
     for (const expression of character.expressions ?? []) {
       const source = resolveExpressionVisualSource(expression);
       if (source.kind === 'image' && source.assetId === assetId) {
@@ -78,6 +99,14 @@ function directTargets(project: Project, assetId: string): Target[] {
     }
   }
   return targets;
+}
+
+// Keep authored crop for same-sized artwork; otherwise use the existing
+// full-image replacement mapping, never a crop from the old pixel grid.
+type ImageMapping = NonNullable<CharacterSkin['partImages']>[string]['imageMapping'];
+function replacementMapping(mapping: ImageMapping, { width, height }: { width: number; height: number }): ImageMapping {
+  return mapping.sourceWidth === width && mapping.sourceHeight === height ? mapping :
+    { sourceWidth: width, sourceHeight: height, crop: { x: 0, y: 0, width, height }, exportScale: 1 };
 }
 
 export function prepareDesktopAssetReplacement(
@@ -116,6 +145,45 @@ export function prepareDesktopAssetReplacement(
     try {
       let note: string | undefined;
       switch (target.kind) {
+        case 'skin-whole':
+        case 'skin-mouth':
+        case 'skin-part':
+        case 'skin-expression':
+        case 'skin-pose': {
+          const owner = next.characters.find(item => item.id === target.characterId);
+          const skin = owner?.mode !== 'composite' ? owner?.skins?.find(item => item.id === target.skinId) : undefined;
+          if (!skin || source.kind !== 'image' || replacement.kind !== 'image') {
+            throw new Error('Named skin requires an existing skin and matching image assets.');
+          }
+          // Direct-target membership already establishes the slot exists.
+          let updated: CharacterSkin;
+          switch (target.kind) {
+            case 'skin-whole':
+              updated = { ...skin, whole: { ...skin.whole!, assetId: replacement.id } };
+              break;
+            case 'skin-mouth':
+              updated = { ...skin, mouthOpenAssetId: replacement.id };
+              break;
+            case 'skin-part': {
+              const image = skin.partImages![target.partId]!;
+              const sameSize = source.width === replacement.width && source.height === replacement.height;
+              const imageMapping = sameSize ? image.imageMapping : replacementMapping(image.imageMapping, replacement);
+              if (imageMapping !== image.imageMapping) {
+                note = 'Shared skin part; replacement uses a full-image crop. Check affected appearances and alignment.';
+              }
+              updated = { ...skin, partImages: { ...skin.partImages, [target.partId]: { ...image, assetId: replacement.id, imageMapping } } };
+              break;
+            }
+            case 'skin-expression':
+              updated = { ...skin, expressionImages: { ...skin.expressionImages, [target.expressionId]: replacement.id } };
+              break;
+            case 'skin-pose':
+              updated = { ...skin, poseImages: { ...skin.poseImages, [target.poseId]: replacement.id } };
+              break;
+          }
+          next = upsertCharacterSkin(next, target.characterId, updated);
+          break;
+        }
         case 'mouth-pose': {
           const set = next.characters.find(item => item.id === target.characterId)?.mouthPoseSet;
           if (!set || replacement.kind !== 'image') throw new Error('Mouth pose requires an image.');
@@ -134,10 +202,7 @@ export function prepareDesktopAssetReplacement(
           if (visual?.source.kind !== 'image' || layer?.locked || replacement.kind !== 'image') {
             throw new Error('Instance part is unavailable or locked.');
           }
-          const { width, height } = replacement;
-          const mapping = visual.source.imageMapping;
-          const imageMapping = mapping.sourceWidth === width && mapping.sourceHeight === height ? mapping :
-            { sourceWidth: width, sourceHeight: height, crop: { x: 0, y: 0, width, height }, exportScale: 1 };
+          const imageMapping = replacementMapping(visual.source.imageMapping, replacement);
           next = applyDesktopCharacterEdit(next, { name: 'character.part.instance.edit', shotId: target.shotId,
             layerId: target.layerId, partId: target.partId, edit: { kind: 'replace',
               source: { kind: 'image', assetId: replacement.id, imageMapping }, sizeMode: 'fit' } }, assertAssetAvailable).project;
@@ -191,7 +256,7 @@ export function prepareDesktopAssetReplacement(
           next = character.setMouthOpenAsset(next, target.characterId, replacement.id);
           break;
       }
-      if (sharedDefinition && source.kind === 'image' && replacement.kind === 'image' &&
+      if (!note && sharedDefinition && source.kind === 'image' && replacement.kind === 'image' &&
           (source.width !== replacement.width || source.height !== replacement.height)) {
         note = 'Shared definition; replacement dimensions differ. Check all affected appearances.';
       }

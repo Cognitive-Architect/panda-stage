@@ -81,6 +81,9 @@ function commandAvailability(name: string, context: EditorAvailability, flaAvail
   }
   if (!context.hasProject) return { status: 'blocked', reason: 'NO_PROJECT' };
   if (desktopExportNames.has(name)) return { status: 'conditional', reason: 'FORMAL_EXPORT_PREFLIGHT_REQUIRED' };
+  if (name === 'asset.replacement.plan' || name === 'asset.replacement.apply') {
+    return { status: 'conditional', reason: 'COMPATIBLE_ASSET_SCOPE_AND_REVISION_REQUIRED' };
+  }
   if (name === 'project.settings') return { status: 'conditional', reason: 'REVISION_REQUIRED' };
   if (name === 'fla.graphic.import' || name === 'fla.parts.import' || name === 'fla.parts.import.status') return flaAvailable
     ? { status: 'conditional', reason: 'FLA_GRAPHIC_PART_PLAN_REQUIRED' }

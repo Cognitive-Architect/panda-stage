@@ -84,6 +84,14 @@ it('discovers a live session and describes real commands without a project or re
     }
     const inputPath = path.join(dir, '帮助 参数.json');
     await writeFile(inputPath, JSON.stringify({ command: 'dialogue.update' }), 'utf8');
+    for (const name of ['asset.replacement.plan', 'asset.replacement.apply']) {
+      const replacementHelp = await run('help', name);
+      expect(replacementHelp).toMatchObject({ ok: true, data: { command: name, schema: { type: 'object' } } });
+      const schema = JSON.stringify(replacementHelp.data.schema);
+      for (const slot of ['skin-whole', 'skin-mouth', 'skin-part', 'skin-expression', 'skin-pose']) {
+        expect(schema).toContain(`"${slot}"`);
+      }
+    }
     const help = await run('help', '--params-file', inputPath);
     expect(help).toMatchObject({ ok: true, data: { command: 'dialogue.update', schema: {
       additionalProperties: false, required: expect.arrayContaining(['session', 'shotId', 'dialogueId', 'text']),
@@ -156,6 +164,7 @@ it('explains live command availability without replaying a command or exposing e
     expect(resumed.data.commands).toEqual(expect.arrayContaining([
       expect.objectContaining({ name: 'dialogue.update', availability: { status: 'available' } }),
       expect.objectContaining({ name: 'project.settings', availability: { status: 'conditional', reason: 'REVISION_REQUIRED' } }),
+      expect.objectContaining({ name: 'asset.replacement.apply', availability: { status: 'conditional', reason: 'COMPATIBLE_ASSET_SCOPE_AND_REVISION_REQUIRED' } }),
       expect.objectContaining({ name: 'navigate', availability: { status: 'blocked', reason: 'NAVIGATION_UNAVAILABLE' } }),
       expect.objectContaining({ name: 'project.close', availability: { status: 'conditional', reason: 'UNSAVED_CHANGES' } }),
       expect.objectContaining({ name: 'recipe.preview', availability: { status: 'conditional', reason: 'PREVIEW_TARGET_REQUIRED' } }),
