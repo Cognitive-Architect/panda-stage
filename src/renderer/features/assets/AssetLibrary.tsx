@@ -43,7 +43,10 @@ import {
   type AssetLibraryFilter,
   type AssetLibraryUsageFilter,
 } from '../../stores/assetLibrarySelectors';
-import { applyAssetDeleteResponse } from './applyAssetDeleteResponse';
+import {
+  applyAssetDeleteResponse,
+  applyBatchAssetDeleteResponse,
+} from './applyAssetDeleteResponse';
 import { applyAssetMetadataResponse } from './applyAssetMetadataResponse';
 import { ASSET_DRAG_MIME, writeAssetBrowserDropTarget } from './AssetDropPayload';
 import { AssetAudioPreview } from './AssetAudioPreview';
@@ -1103,9 +1106,25 @@ export function AssetLibrary({
           return true;
         } });
       }
+      const selectionAssets = selection
+        .filter((entry): entry is Extract<typeof entry, { kind: 'asset' }> => entry.kind === 'asset')
+        .map((entry) => entry.entry.asset);
       if (targetCount === 1) {
         commands.push({ id: 'delete', label: '删除素材…', danger: true, reason: busy || editorProjectStore.getPendingAssetDeleteId() !== null ? '等待当前操作完成' : undefined,
           run: () => { if (findCurrentItem(item.id)) void deleteSelected(item.entry.asset.id); } });
+      } else if (selectionAssets.length > 1) {
+        commands.push({
+          id: 'batch-delete',
+          label: `批量删除 ${selectionAssets.length} 项素材…`,
+          danger: true,
+          reason:
+            busy || editorProjectStore.getPendingAssetDeleteId() !== null
+              ? '等待当前操作完成'
+              : !window.pandaStage?.assets?.deleteBatch ? '当前环境不支持批量删除' : undefined,
+          run: () => {
+            void deleteSelectedBatch(selectionAssets.map((asset) => asset.id));
+          },
+        });
       }
     }
     return commands;
@@ -1336,6 +1355,65 @@ export function AssetLibrary({
       setStatus(
         error instanceof Error ? error.message : '素材删除失败。',
       );
+    } finally {
+      release?.();
+    }
+  };
+
+  const deleteSelectedBatch = async (assetIds: readonly string[]): Promise<void> => {
+    const current = editorProjectStore.getSnapshot();
+    const instance = editorProjectStore.getProjectInstanceId();
+    const deleteBatch = window.pandaStage?.assets?.deleteBatch;
+    const uniqueIds = [...new Set(assetIds)].filter((id) =>
+      current?.project.assets.some((candidate) => candidate.id === id),
+    );
+    if (
+      busy ||
+      editorProjectStore.getPendingAssetDeleteId() !== null ||
+      !current ||
+      !deleteBatch ||
+      uniqueIds.length === 0 ||
+      instance !== projectInstanceId
+    ) {
+      return;
+    }
+    if (
+      !window.confirm(
+        `确认批量删除所选 ${uniqueIds.length} 项素材？仍被引用的素材会自动保留，已删除文件无法撤销。`,
+      )
+    ) {
+      return;
+    }
+    if (
+      editorProjectStore.getProjectInstanceId() !== instance ||
+      editorProjectStore.getSnapshot() !== current
+    ) {
+      setStatus('素材状态已变更，请重新确认批量删除。');
+      return;
+    }
+    let release: (() => void) | undefined;
+    try {
+      release = editorProjectStore.beginAssetDeleteBatch(uniqueIds);
+      setStatus(`正在批量删除 ${uniqueIds.length} 项素材…`);
+      const response = await deleteBatch({
+        projectRoot: current.projectRoot,
+        project: current.project,
+        baseRevision: current.revision,
+        assetIds: uniqueIds,
+      });
+      if (editorProjectStore.getProjectInstanceId() !== instance) return;
+      const outcome = applyBatchAssetDeleteResponse(response, editorProjectStore);
+      setStatus(outcome.status);
+      if (outcome.applied) {
+        browserSelection.clear();
+        if (selectedAssetId && outcome.deletedAssetIds.includes(selectedAssetId)) {
+          setSelectedAssetId(null);
+          closeSelectedDetails(false, true);
+        }
+      }
+    } catch (error) {
+      if (editorProjectStore.getProjectInstanceId() !== instance) return;
+      setStatus(error instanceof Error ? error.message : '批量素材删除失败。');
     } finally {
       release?.();
     }

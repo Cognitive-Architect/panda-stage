@@ -333,6 +333,53 @@ export function resolveBackgroundMatch(
   }
 
   const key = normalizeSceneResourceName(queryName);
+  // Q29 / R002: Explicit project-level background alias rules take precedence over name lookup.
+  const matchingRule = (project.projectRules ?? []).find(
+    (rule) =>
+      rule.kind === 'background-alias' &&
+      normalizeSceneResourceName(rule.matchText) === key,
+  );
+  if (matchingRule) {
+    const found = allCandidates.find((candidate) =>
+      matchingRule.targetKind === 'asset'
+        ? candidate.ref.kind === 'image' && candidate.ref.assetId === matchingRule.targetId
+        : matchingRule.targetKind === 'animation'
+          ? candidate.ref.kind === 'graphic' && candidate.ref.animationId === matchingRule.targetId
+          : false,
+    );
+    if (!found) {
+      return {
+        queryName,
+        status: 'missing',
+        selectedRef: { kind: 'empty' },
+        selectedName: null,
+        candidates: usableCandidates,
+        manualOverride: false,
+        message: `工程规则「${matchingRule.matchText}」指向的背景目标已不存在，请更新规则或手动选择。`,
+      };
+    }
+    if (!found.usable) {
+      return {
+        queryName,
+        status: 'unusable',
+        selectedRef: { kind: 'empty' },
+        selectedName: found.name,
+        candidates: usableCandidates,
+        manualOverride: false,
+        message: found.reason ?? `工程规则「${matchingRule.matchText}」指向的背景「${found.name}」不可用。`,
+      };
+    }
+    return {
+      queryName,
+      status: 'matched',
+      selectedRef: found.ref,
+      selectedName: found.name,
+      candidates: usableCandidates,
+      manualOverride: false,
+      message: `已命中工程规则「${matchingRule.matchText}」`,
+    };
+  }
+
   const exact = allCandidates.filter(
     (candidate) => normalizeSceneResourceName(candidate.name) === key,
   );
@@ -481,6 +528,58 @@ export function resolveCharacterMatch(
   }
 
   const key = normalizeSceneResourceName(queryName);
+  // Q29 / R002: Explicit project-level character alias rules take precedence over name lookup.
+  const matchingCharRule = (project.projectRules ?? []).find(
+    (rule) =>
+      rule.kind === 'character-alias' &&
+      rule.targetKind === 'character' &&
+      normalizeSceneResourceName(rule.matchText) === key,
+  );
+  if (matchingCharRule) {
+    const found = allCandidates.find(
+      (candidate) => candidate.characterId === matchingCharRule.targetId,
+    );
+    if (!found) {
+      return {
+        index,
+        queryName,
+        ...(expressionName ? { expressionName } : {}),
+        status: 'missing',
+        selectedRef: null,
+        selectedName: null,
+        candidates: usableCandidates,
+        manualOverride: false,
+        message: `工程规则「${matchingCharRule.matchText}」指向的角色已不存在，请更新规则或手动选择。`,
+      };
+    }
+    if (!found.usable) {
+      return {
+        index,
+        queryName,
+        ...(expressionName ? { expressionName } : {}),
+        status: 'unusable',
+        selectedRef: null,
+        selectedName: found.name,
+        candidates: usableCandidates,
+        manualOverride: false,
+        message: found.reason ?? `工程规则「${matchingCharRule.matchText}」指向的角色「${found.name}」不可用。`,
+      };
+    }
+    return {
+      index,
+      queryName,
+      ...(expressionName ? { expressionName } : {}),
+      status: 'matched',
+      selectedRef: found.ref,
+      selectedName: found.name,
+      candidates: usableCandidates,
+      manualOverride: false,
+      message: found.expressionFallback
+        ? `已命中工程规则「${matchingCharRule.matchText}」；${found.expressionFallback}`
+        : `已命中工程规则「${matchingCharRule.matchText}」`,
+    };
+  }
+
   const exact = allCandidates.filter(
     (candidate) => normalizeSceneResourceName(candidate.name) === key,
   );
@@ -621,6 +720,56 @@ export function resolvePropMatch(
   }
 
   const key = normalizeSceneResourceName(queryName);
+  // Q29 / R002: Explicit project-level prop alias rules take precedence over name lookup.
+  const matchingPropRule = (project.projectRules ?? []).find(
+    (rule) =>
+      rule.kind === 'prop-alias' &&
+      normalizeSceneResourceName(rule.matchText) === key,
+  );
+  if (matchingPropRule) {
+    const found = allCandidates.find((candidate) =>
+      matchingPropRule.targetKind === 'asset'
+        ? candidate.ref.kind === 'image' && candidate.ref.assetId === matchingPropRule.targetId
+        : matchingPropRule.targetKind === 'animation'
+          ? candidate.ref.kind === 'animation' && candidate.ref.animationId === matchingPropRule.targetId
+          : false,
+    );
+    if (!found) {
+      return {
+        index,
+        queryName,
+        status: 'missing',
+        selectedRef: null,
+        selectedName: null,
+        candidates: usableCandidates,
+        manualOverride: false,
+        message: `工程规则「${matchingPropRule.matchText}」指向的道具已不存在，请更新规则或手动选择。`,
+      };
+    }
+    if (!found.usable) {
+      return {
+        index,
+        queryName,
+        status: 'unusable',
+        selectedRef: null,
+        selectedName: found.name,
+        candidates: usableCandidates,
+        manualOverride: false,
+        message: found.reason ?? `工程规则「${matchingPropRule.matchText}」指向的道具「${found.name}」不可用。`,
+      };
+    }
+    return {
+      index,
+      queryName,
+      status: 'matched',
+      selectedRef: found.ref,
+      selectedName: found.name,
+      candidates: usableCandidates,
+      manualOverride: false,
+      message: `已命中工程规则「${matchingPropRule.matchText}」`,
+    };
+  }
+
   const exact = allCandidates.filter(
     (candidate) => normalizeSceneResourceName(candidate.name) === key,
   );

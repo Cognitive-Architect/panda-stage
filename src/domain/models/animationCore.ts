@@ -94,6 +94,7 @@ export const AnimationTrackSchema = z.object({
   target: AnimationTargetRefSchema,
   property: AnimationPropertySchema,
   keys: z.array(AnimationKeySchema).min(1),
+  localControllerBakeId: IdSchema.optional(),
 }).strict().superRefine(validateAnimationTrack);
 
 export const TargetLocalPivotSchema = z.object({

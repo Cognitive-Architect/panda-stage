@@ -177,9 +177,9 @@ export class ShotStore {
     );
   }
 
-  setDuration(shotId: string, durationMs: number): Project {
+  setDuration(shotId: string, durationMs: number, options?: { readonly nonDestructive?: boolean }): Project {
     return this.apply(
-      (project) => this.service.setDuration(project, shotId, durationMs),
+      (project) => this.service.setDuration(project, shotId, durationMs, options),
       'Change shot duration',
     );
   }

@@ -8,6 +8,7 @@ import {
   editorProjectStore,
   historyStore,
 } from '../../stores/EditorProjectStore';
+import { repeatCommandStore } from '../../stores/repeatCommandStore';
 import { useHistoryShortcuts } from './useHistoryShortcuts';
 
 export function useHistoryCommands(disabled = false) {
@@ -16,8 +17,13 @@ export function useHistoryCommands(disabled = false) {
     historyStore.getSnapshot,
     historyStore.getSnapshot,
   );
+  const lastRepeatable = useSyncExternalStore(
+    repeatCommandStore.subscribe,
+    repeatCommandStore.getLastCommand,
+    repeatCommandStore.getLastCommand,
+  );
   const [status, setStatus] = useState(
-    'Ctrl+Z 撤销；Ctrl+Y 或 Ctrl+Shift+Z 重做。',
+    'Ctrl+Z 撤销；Ctrl+Y 或 Ctrl+Shift+Z 重做；Shift+R 重复上次操作。',
   );
   const [error, setError] = useState<string | null>(null);
   const run = useCallback((direction: 'undo' | 'redo') => {
@@ -36,6 +42,17 @@ export function useHistoryCommands(disabled = false) {
   }, [disabled]);
   const undo = useCallback(() => run('undo'), [run]);
   const redo = useCallback(() => run('redo'), [run]);
+  const repeatLast = useCallback(() => {
+    if (disabled) return;
+    const result = repeatCommandStore.repeatOnCurrentSelection();
+    if (result.ok) {
+      setError(null);
+      const skippedNote = result.skippedCount > 0 ? `（跳过 ${result.skippedCount} 项）` : '';
+      setStatus(`已重复：${result.label}（作用于 ${result.appliedCount} 项${skippedNote}）`);
+    } else {
+      setError(result.reason);
+    }
+  }, [disabled]);
   useEffect(() => {
     if (history.undoCount === 0 && history.redoCount === 0) {
       setStatus('当前项目尚无可撤销操作。');
@@ -43,7 +60,7 @@ export function useHistoryCommands(disabled = false) {
     }
   }, [history.redoCount, history.undoCount]);
   const clearError = useCallback(() => setError(null), []);
-  useHistoryShortcuts(undo, redo);
+  useHistoryShortcuts(undo, redo, repeatLast);
 
-  return { history, undo, redo, status, error, clearError };
+  return { history, undo, redo, repeatLast, lastRepeatable, status, error, clearError };
 }

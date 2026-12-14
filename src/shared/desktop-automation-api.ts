@@ -39,6 +39,14 @@ import { SubtitleStyleOverrideSchema } from '../domain/models/subtitle';
 import { CharacterHeadSchema, CharacterMotionMappingRuleSchema, TalkingAnimationPlaybackSchema,
   TalkingHeadMotionIntensityPercentSchema } from '../domain/models/character';
 import { MouthCueStateSchema } from '../domain/models/timeline-event';
+import {
+  DesktopC02BatchOperationSchema,
+  DesktopC02ConfigOperationSchema,
+  DesktopC02ControllerOperationSchema,
+  DesktopC02SharedSceneOperationSchema,
+  DesktopC02SkinOperationSchema,
+  DesktopC02TimelineOperationSchema,
+} from './desktop-automation-c02';
 
 export const DESKTOP_AUTOMATION_PROTOCOL = 1 as const;
 export const DESKTOP_AUTOMATION_MAX_REQUEST_BYTES = 64 * 1024;
@@ -864,6 +872,15 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.object({ name: z.literal('script.apply'), ...ScriptCommandShape, planToken: z.uuid().optional(), allowPartialConfirm: z.boolean().optional(), ...Scene }).strict(),
   z.object({ name: z.literal('batch'), ...Scene, expectedRevision: TimeMsSchema.optional(), operations: z.array(BatchEditSchema).min(1).max(32) }).strict(),
   z.object({ name: z.literal('sequence'), ...CompatEditScene, operations: z.array(z.union([EditSchema, UndoSchema, ProductionStep])).min(1).max(32) }).strict(),
+
+  // R008 (Q84): Formal Animator commands sharing exact C02 domain services & EditorProjectStore transactions with GUI.
+  z.strictObject({ name: z.literal('repeat.last'), ...Scene, expectedRevision: TimeMsSchema }),
+  z.strictObject({ name: z.literal('c02.batch'), ...Scene, expectedRevision: TimeMsSchema, operation: DesktopC02BatchOperationSchema }),
+  z.strictObject({ name: z.literal('c02.config'), ...Scene, expectedRevision: TimeMsSchema, operation: DesktopC02ConfigOperationSchema }),
+  z.strictObject({ name: z.literal('c02.shared-scene'), ...Scene, expectedRevision: TimeMsSchema, operation: DesktopC02SharedSceneOperationSchema }),
+  z.strictObject({ name: z.literal('c02.timeline'), ...Scene, expectedRevision: TimeMsSchema, operation: DesktopC02TimelineOperationSchema }),
+  z.strictObject({ name: z.literal('c02.controller'), ...Scene, expectedRevision: TimeMsSchema, operation: DesktopC02ControllerOperationSchema }),
+  z.strictObject({ name: z.literal('c02.skin'), ...Scene, expectedRevision: TimeMsSchema, operation: DesktopC02SkinOperationSchema }),
 ]);
 const ExportTargetSchema = z.discriminatedUnion('format', [
   z.strictObject({ format: ExportVideoFormatSchema, scope: ExportScopeSchema, output: ExportOutputConfigurationSchema.optional(),

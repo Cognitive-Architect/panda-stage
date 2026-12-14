@@ -4,11 +4,14 @@ import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type Ref, t
 import { ArrowLeftToLine, ArrowRightToLine, Eye, EyeOff, Move, ScanFace, Vibrate, ZoomIn } from 'lucide-react';
 import {
   ACTION_PRESETS,
+  resolveDefaultPriority,
   type ActionPresetId,
   type CreatePresetEventsParams,
   type Project,
 } from '../../../domain';
+import { operationPreferences } from '../../shell/operationPreferences';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
+import { repeatCommandStore } from '../../stores/repeatCommandStore';
 import { selectionStore } from '../../stores/selectionStore';
 import { shotStore } from '../../stores/shotStore';
 import { DecorativeIcon } from '../../ui';
@@ -54,6 +57,7 @@ export function ActionPresetPanel({ onPreview, compact = false, query = '', name
   const { currentTimeMs } = useTimelineUi();
   const [catalogSelectionId, setCatalogSelectionId] = useState('');
   const [resourceKind, setResourceKind] = useState<'built-in'|'motion'|'segment'|'recipe'>('built-in');
+  const [staggerMsInput, setStaggerMsInput] = useState<string | null>(null);
   const snapshot = useSyncExternalStore(
     editorProjectStore.subscribe,
     editorProjectStore.getSnapshot,
@@ -63,6 +67,11 @@ export function ActionPresetPanel({ onPreview, compact = false, query = '', name
     selectionStore.subscribe,
     selectionStore.getSelectedLayerId,
     selectionStore.getSelectedLayerId,
+  );
+  const selectedLayerIds = useSyncExternalStore(
+    selectionStore.subscribe,
+    selectionStore.getSelectedLayerIds,
+    selectionStore.getSelectedLayerIds,
   );
   const shotId = useSyncExternalStore(
     shotStore.subscribe,
@@ -137,9 +146,61 @@ export function ActionPresetPanel({ onPreview, compact = false, query = '', name
     return undefined;
   };
 
+  const resolvedDefaultStaggerMs = resolveDefaultPriority<number>({
+    projectDefault: snapshot?.project.projectDefaults?.actionDefaultStaggerMs,
+    userPreference: operationPreferences.read().actionDefaultStaggerMs,
+    productDefault: 0,
+  }).value;
+  const effectiveStaggerMs = (() => {
+    if (staggerMsInput === null) return resolvedDefaultStaggerMs;
+    const parsed = Number(staggerMsInput);
+    return Number.isFinite(parsed) && parsed >= 0 ? Math.round(parsed) : resolvedDefaultStaggerMs;
+  })();
+
   const runPreset = (id: ActionPresetId, params: CreatePresetEventsParams, preview = false): void => {
     if (!targetIsCurrent() || formTarget !== target || activePresetId !== id) {
       setStatus('目标已变更，请重新打开动作参数。');
+      return;
+    }
+    // Q20: When multiple layers are selected in the unified selection, consume
+    // the formal batch action service directly without requiring a second picker.
+    if (shotId && selectedLayerIds.length > 1) {
+      const batchRequest = {
+        shotId,
+        projectInstanceId: instanceId ?? undefined,
+        layerIds: selectedLayerIds,
+        presetId: id,
+        params,
+        staggerMs: effectiveStaggerMs > 0 ? effectiveStaggerMs : undefined,
+      };
+      if (preview) {
+        const draft = actionPresetStore.previewBatch(batchRequest);
+        if (draft.ok && draft.project) {
+          setStatus('');
+          onPreview?.(draft.project);
+        } else {
+          setStatus(draft.ok ? '' : (draft.errors?.join('；') ?? '无法预览此批量动作。'));
+        }
+        return;
+      }
+      const batchResult = actionPresetStore.applyBatch(batchRequest);
+      if (batchResult.ok) {
+        if (staggerMsInput !== null) {
+          operationPreferences.writePatch({ actionDefaultStaggerMs: effectiveStaggerMs });
+        }
+        repeatCommandStore.record({
+          kind: 'action-preset',
+          label: `应用动作预设：${presetById(id).label}`,
+          presetId: id,
+          params,
+          staggerMs: effectiveStaggerMs > 0 ? effectiveStaggerMs : undefined,
+        });
+        const skippedNote = batchResult.skipped.length > 0 ? `（跳过 ${batchResult.skipped.length} 项）` : '';
+        setStatus(compact ? '' : `已批量应用：${presetById(id).label}（${batchResult.appliedLayerIds.length} 项${skippedNote}）`);
+        setActivePresetId(null);
+      } else {
+        setStatus(batchResult.errors?.join('；') ?? '批量应用失败。');
+      }
       return;
     }
     if (preview) {
@@ -154,6 +215,12 @@ export function ActionPresetPanel({ onPreview, compact = false, query = '', name
     }
     const result = actionPresetStore.apply(id, params);
     if (result.ok) {
+      repeatCommandStore.record({
+        kind: 'action-preset',
+        label: `应用动作预设：${presetById(id).label}`,
+        presetId: id,
+        params,
+      });
       setStatus(compact ? '' : `已应用：${presetById(id).label}`);
       setActivePresetId(null);
     } else {
@@ -279,6 +346,19 @@ export function ActionPresetPanel({ onPreview, compact = false, query = '', name
         })()}
         {activePreset && !workbench ? (
           <div ref={form} tabIndex={compact ? -1 : undefined}>
+            {selectedLayerIds.length > 1 ? (
+              <label className="action-preset-stagger" data-testid="action-preset-stagger-row">
+                <span>错峰间隔 (ms)</span>
+                <input
+                  type="number"
+                  min={0}
+                  step={50}
+                  data-testid="action-preset-stagger-ms"
+                  value={staggerMsInput ?? String(resolvedDefaultStaggerMs)}
+                  onChange={(event) => setStaggerMsInput(event.target.value)}
+                />
+              </label>
+            ) : null}
             <PresetParameterForm
               key={activePreset.id}
               characterExpressions={characterExpressions}

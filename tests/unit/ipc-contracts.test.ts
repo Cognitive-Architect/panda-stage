@@ -92,6 +92,7 @@ describe('IPC channel registry', () => {
       'asset-metadata:refresh',
       'asset-metadata:cancel',
       'asset:delete',
+      'asset:delete-batch',
       'asset-thumbnail:read',
       'asset-canvas-image:read',
       'asset-preview-audio:read',

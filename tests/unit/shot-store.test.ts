@@ -3,6 +3,7 @@ import exampleProject from '../../demo-project/project-v1.example.json';
 import { ProjectSchema, migrateProject, ShotService } from '../../src/domain';
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { ShotStore } from '../../src/renderer/stores/shotStore';
+import { buildProject, IDS } from './domain/testProject';
 
 function setup() {
   let counter = 0;
@@ -20,6 +21,26 @@ function setup() {
 }
 
 describe('ShotStore', () => {
+  it('retains authored content when explicitly shortening a shot while keeping the strict option available', () => {
+    const { editor, store } = setup();
+    const base = buildProject();
+    const event = { id: 'd2020000-0000-4000-8000-000000000120', type: 'opacity', layerId: IDS.layerAsset,
+      startMs: 1500, endMs: 2750, from: 1, to: 0.5, easing: 'linear' };
+    const project = ProjectSchema.parse({ ...base, shots: [{ ...base.shots[0]!, timelineEvents: [event] }] });
+    editor.open('D:/shorten.pandastage', project);
+    const before = editor.getSnapshot()!;
+    expect(() => store.setDuration(IDS.shot, 2000)).toThrow(/镜头内容延伸/);
+    expect(editor.getSnapshot()).toBe(before);
+
+    const shortened = store.setDuration(IDS.shot, 2000, { nonDestructive: true });
+    expect(shortened.shots[0]!.timelineEvents).toEqual([{ ...event, endMs: 2000 }]);
+    expect(shortened.shots[0]!.retainedBeyondDuration?.timelineEvents).toEqual([event]);
+    expect(editor.history.getSnapshot().undoCount).toBe(1);
+    expect(editor.undo()).toBe(true);
+    expect(editor.getSnapshot()!.project.shots[0]!.timelineEvents).toEqual([event]);
+    store.dispose();
+  });
+
   it('does not dirty, revise, or notify autosave subscribers for a no-op move', () => {
     const { editor, store } = setup();
     const cleanProject = new ShotService({

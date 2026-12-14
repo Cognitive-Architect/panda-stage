@@ -1,3 +1,4 @@
+import { shotWithRetainedInterpolation } from './retained-shot-interpolation';
 import type { EvaluatedLayer } from './evaluate-shot-at-time';
 import { evaluateAnimationEase, sliceAnimationCurve } from './evaluate-animation-core';
 import { PROJECT_HEIGHT, PROJECT_WIDTH } from './constants';
@@ -122,9 +123,9 @@ function blendCameraViews(
 }
 
 export function evaluateManualCamera(shot: Shot, requestedTimeMs: number): ManualCameraPose {
-  const keys = shot.camera?.keys ?? [];
+  const keys = shotWithRetainedInterpolation(shot).camera?.keys ?? [];
   if (!keys.length) return { ...fullStageCamera(PROJECT_WIDTH, PROJECT_HEIGHT), rotationDeg: 0 };
-  const timeMs = Number.isFinite(requestedTimeMs) ? requestedTimeMs : 0;
+  const timeMs = Number.isFinite(requestedTimeMs) ? Math.max(0, Math.min(shot.durationMs, requestedTimeMs)) : 0;
   const right = keys.findIndex((key) => key.timeMs >= timeMs);
   const from = keys[right < 0 ? keys.length - 1 : Math.max(0, right - 1)]!;
   const to = keys[right] ?? from;
@@ -174,7 +175,7 @@ export function prepareShotCamera(project: Project, shot: Shot, legacyMode: 'sta
     ? prepareSpeakerFocusCamera(project, shot)
     : null;
   const overrides = mode === 'hybrid' ? (shot.camera?.overrides ?? []) : [];
-  const manualBlendRotation = prepareManualBlendRotation(overrides.length ? (shot.camera?.keys ?? []) : []);
+  const manualBlendRotation = prepareManualBlendRotation(overrides.length ? (shotWithRetainedInterpolation(shot).camera?.keys ?? []) : []);
   const evaluateAutoView = (timeMs: number) => speakerFocus
     ? evaluateSpeakerFocusCamera(speakerFocus, timeMs)
     : fullStageCamera(project.width, project.height);

@@ -186,3 +186,156 @@ export function updateAnimationDefinitionAuthorMetadata(
     updatedAt: now().toISOString(),
   });
 }
+
+export type MixedAssetAuthorUpdate =
+  | {
+      readonly targetKind: 'image';
+      readonly id: string;
+      readonly name?: string;
+      readonly usage?: ImageAssetUsage;
+      readonly keywords?: readonly string[];
+      readonly appendKeywords?: readonly string[];
+    }
+  | {
+      readonly targetKind: 'audio';
+      readonly id: string;
+      readonly name?: string;
+      readonly usage?: AudioAssetUsage;
+      readonly keywords?: readonly string[];
+      readonly appendKeywords?: readonly string[];
+    }
+  | {
+      readonly targetKind: 'animation';
+      readonly id: string;
+      readonly name?: string;
+      readonly usage?: ImageAssetUsage;
+      readonly keywords?: readonly string[];
+      readonly appendKeywords?: readonly string[];
+    };
+
+export interface MixedAssetBatchMetadataResult {
+  readonly project: Project;
+  readonly updatedIds: readonly string[];
+  readonly skipped: readonly { readonly id: string; readonly reason: string }[];
+}
+
+/**
+ * Q21/U03: Updates author metadata across mixed image, audio, and animation
+ * definition selections in ONE validated Project commit, deduplicating asset IDs
+ * while enforcing type-specific usage validation.
+ */
+export function updateMixedAssetsAuthorMetadata(
+  rawProject: Project,
+  updates: readonly MixedAssetAuthorUpdate[],
+  now: () => Date = () => new Date(),
+): MixedAssetBatchMetadataResult {
+  if (updates.length === 0) {
+    return { project: rawProject, updatedIds: [], skipped: [] };
+  }
+  const project = ProjectSchema.parse(rawProject);
+  const assetsById = new Map(project.assets.map((asset) => [asset.id, asset]));
+  const animsById = new Map(project.animations.map((anim) => [anim.id, anim]));
+
+  // Deduplicate by targetKind + real asset/definition identity (last update wins if duplicated)
+  const deduped = new Map<string, MixedAssetAuthorUpdate>();
+  for (const entry of updates) {
+    deduped.set(`${entry.targetKind}:${entry.id}`, entry);
+  }
+
+  const nextAssetMap = new Map<string, Project['assets'][number]>();
+  const nextAnimMap = new Map<string, Project['animations'][number]>();
+  const updatedIds: string[] = [];
+  const skipped: Array<{ id: string; reason: string }> = [];
+
+  for (const entry of deduped.values()) {
+    if (entry.targetKind === 'image') {
+      const existing = assetsById.get(entry.id);
+      if (!existing || existing.kind !== 'image') {
+        skipped.push({ id: entry.id, reason: '未找到对应的图片素材。' });
+        continue;
+      }
+      const nextKeywords = normalizeKeywords(
+        entry.keywords ?? [...existing.keywords, ...(entry.appendKeywords ?? [])],
+      );
+      const parsed = ImageAssetAuthorMetadataSchema.parse({
+        name: entry.name ?? existing.name,
+        usage: entry.usage ?? existing.usage,
+        keywords: nextKeywords,
+      });
+      if (
+        existing.name === parsed.name &&
+        existing.usage === parsed.usage &&
+        sameKeywords(existing.keywords, parsed.keywords)
+      ) {
+        continue;
+      }
+      nextAssetMap.set(entry.id, ImageAssetSchema.parse({ ...existing, ...parsed }));
+      updatedIds.push(entry.id);
+    } else if (entry.targetKind === 'audio') {
+      const existing = assetsById.get(entry.id);
+      if (!existing || existing.kind !== 'audio') {
+        skipped.push({ id: entry.id, reason: '未找到对应的音频素材。' });
+        continue;
+      }
+      const existingKeywords = existing.keywords ?? [];
+      const existingUsage = existing.usage ?? 'uncategorized';
+      const nextKeywords = normalizeKeywords(
+        entry.keywords ?? [...existingKeywords, ...(entry.appendKeywords ?? [])],
+      );
+      const parsed = AudioAssetAuthorMetadataSchema.parse({
+        name: entry.name ?? existing.name,
+        usage: entry.usage ?? existingUsage,
+        keywords: nextKeywords,
+      });
+      if (
+        existing.name === parsed.name &&
+        existingUsage === parsed.usage &&
+        sameKeywords(existingKeywords, parsed.keywords)
+      ) {
+        continue;
+      }
+      nextAssetMap.set(entry.id, AudioAssetSchema.parse({ ...existing, ...parsed }));
+      updatedIds.push(entry.id);
+    } else if (entry.targetKind === 'animation') {
+      const existing = animsById.get(entry.id);
+      if (!existing) {
+        skipped.push({ id: entry.id, reason: '未找到对应的动画定义。' });
+        continue;
+      }
+      const existingKeywords = existing.keywords ?? [];
+      const existingUsage = existing.usage ?? 'uncategorized';
+      const nextKeywords = normalizeKeywords(
+        entry.keywords ?? [...existingKeywords, ...(entry.appendKeywords ?? [])],
+      );
+      const parsed = AnimationDefinitionAuthorMetadataSchema.parse({
+        name: entry.name ?? existing.name,
+        usage: entry.usage ?? existingUsage,
+        keywords: nextKeywords,
+      });
+      if (
+        existing.name === parsed.name &&
+        existingUsage === parsed.usage &&
+        sameKeywords(existingKeywords, parsed.keywords)
+      ) {
+        continue;
+      }
+      nextAnimMap.set(entry.id, ProjectAnimationDefinitionSchema.parse({ ...existing, ...parsed }));
+      updatedIds.push(entry.id);
+    }
+  }
+
+  if (updatedIds.length === 0) {
+    return { project: rawProject, updatedIds: [], skipped };
+  }
+
+  return {
+    project: ProjectSchema.parse({
+      ...project,
+      assets: project.assets.map((asset) => nextAssetMap.get(asset.id) ?? asset),
+      animations: project.animations.map((anim) => nextAnimMap.get(anim.id) ?? anim),
+      updatedAt: now().toISOString(),
+    }),
+    updatedIds,
+    skipped,
+  };
+}

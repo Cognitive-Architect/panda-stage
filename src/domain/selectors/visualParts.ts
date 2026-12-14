@@ -1851,7 +1851,7 @@ export function resolveLayerVisualParts(
     };
   }
 
-  const character = resolveLayerCharacter(project, layer);
+  const character = resolveLayerCharacter(project, layer, evaluated.activeSkinId);
   if (!character) {
     throw new Error(`Cannot resolve Character ${source.characterId}.`);
   }

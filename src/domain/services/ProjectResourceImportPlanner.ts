@@ -27,6 +27,7 @@ import {
   type Project,
   type ProjectAnimationDefinition,
   type Shot,
+  type ShotTemplateSnapshot,
   type SubtitleStyle,
   type VoiceProfile,
 } from '../models';
@@ -335,6 +336,30 @@ function* layerPartVisualSources(layer: Shot['layers'][number]) {
 }
 
 /** Include persisted keys even when the source is used at only one point in the shot. */
+function retainedTemplateDefinitionOwners(snapshot: ShotTemplateSnapshot): Set<string> {
+  const ids = new Set<string>();
+  const hidden = snapshot.retainedBeyondDuration;
+  for (const layer of snapshot.layers) {
+    const owner = layer.source.kind === 'character' ? layer.source.characterId : undefined;
+    if (owner && (hidden?.controllerKeys?.some(key => key.layerId === layer.id) ||
+      hidden?.timelineEvents.some(event => event.layerId === layer.id && event.type === 'character-skin'))) ids.add(owner);
+    for (const record of parkedRigRecords(layer)) {
+      const historicalOwner = record.sourceCharacterId ?? owner;
+      if (historicalOwner && (record.skinId || record.skinEvents?.length || record.controllerTracks?.length ||
+        record.controllerValues || record.controllerUnboundRanges?.length)) ids.add(historicalOwner);
+    }
+  }
+  return ids;
+}
+
+function* retainedTemplateSkinAssets(project: Pick<Project, 'characters'>, snapshot: ShotTemplateSnapshot) {
+  const owners = retainedTemplateDefinitionOwners(snapshot);
+  for (const character of project.characters) {
+    if (!owners.has(character.id) || character.mode === 'composite') continue;
+    for (const skin of character.skins ?? []) yield* layerAppearanceAssetIds(skin);
+  }
+}
+
 function* timelinePartVisualSources(events: Shot['timelineEvents']) {
   for (const event of events) {
     if (event.type === 'character-part-attachment' && event.attachment.kind === 'source') {
@@ -620,6 +645,13 @@ export function collectProjectResourceClosure(
         collectedTemplateCharacterIds.add(source.characterId);
         collectCharacter(source.characterId);
       }
+      for (const record of parkedRigRecords(layer)) {
+        for (const id of Object.values(record.registeredPartImages ?? {})) collectAsset(id, 'image', templateLabel);
+        if (record.sourceCharacterId && charactersById.has(record.sourceCharacterId)) {
+          collectedTemplateCharacterIds.add(record.sourceCharacterId);
+          collectCharacter(record.sourceCharacterId);
+        }
+      }
       for (const visual of layerPartVisualSources(layer)) {
         if (visual.kind === 'image') collectAsset(visual.assetId, 'image', templateLabel);
         else collectAnimation(visual.animationId, templateLabel);
@@ -627,18 +659,20 @@ export function collectProjectResourceClosure(
       for (const assetId of layerAppearanceAssetIds(layer.characterAppearance)) collectAsset(assetId, 'image', templateLabel);
       if (layer.shotMotion?.graphicBasis) collectAnimation(layer.shotMotion.graphicBasis.animationId, templateLabel);
     }
-    for (const event of snapshot.timelineEvents) {
+    const events = [...snapshot.timelineEvents, ...(snapshot.retainedBeyondDuration?.timelineEvents ?? [])];
+    for (const event of events) {
       if (event.type === 'graphic-frame' || event.type === 'graphic-playback') {
         collectAnimation(event.animationId, templateLabel);
       }
     }
-    for (const visual of timelinePartVisualSources(snapshot.timelineEvents)) {
+    for (const visual of timelinePartVisualSources(events)) {
       if (visual.kind === 'image') collectAsset(visual.assetId, 'image', templateLabel);
       else collectAnimation(visual.animationId, templateLabel);
     }
-    for (const clip of snapshot.audioClips) {
+    for (const clip of [...snapshot.audioClips, ...(snapshot.retainedBeyondDuration?.audioClips ?? [])]) {
       collectAsset(clip.assetId, 'audio', templateLabel);
     }
+    for (const id of retainedTemplateSkinAssets(sourceProject, snapshot)) collectAsset(id, 'image', templateLabel);
     collectSubtitleStyle(snapshot.defaultSubtitleStyleId, templateLabel);
   };
 
@@ -977,18 +1011,27 @@ function collectTemplateDirectDependencyIds(
         animationIds.add(source.animationId);
       }
       for (const assetId of layerAppearanceAssetIds(layer.characterAppearance)) assetIds.add(assetId);
+      for (const record of parkedRigRecords(layer)) {
+        for (const id of Object.values(record.registeredPartImages ?? {})) assetIds.add(id);
+      }
+
       for (const visual of layerPartVisualSources(layer)) {
         if (visual.kind === 'image') assetIds.add(visual.assetId);
         else animationIds.add(visual.animationId);
       }
     }
-    for (const visual of timelinePartVisualSources(template.snapshot.timelineEvents)) {
+    const events = [...template.snapshot.timelineEvents, ...(template.snapshot.retainedBeyondDuration?.timelineEvents ?? [])];
+    for (const event of events) {
+      if (event.type === 'graphic-frame' || event.type === 'graphic-playback') animationIds.add(event.animationId);
+    }
+    for (const visual of timelinePartVisualSources(events)) {
       if (visual.kind === 'image') assetIds.add(visual.assetId);
       else animationIds.add(visual.animationId);
     }
-    for (const clip of template.snapshot.audioClips) {
+    for (const clip of [...template.snapshot.audioClips, ...(template.snapshot.retainedBeyondDuration?.audioClips ?? [])]) {
       assetIds.add(clip.assetId);
     }
+    for (const id of retainedTemplateSkinAssets(sourceProject, template.snapshot)) assetIds.add(id);
     subtitleStyleIds.add(template.snapshot.defaultSubtitleStyleId);
   }
   return { assetIds, animationIds, subtitleStyleIds };
@@ -1909,6 +1952,22 @@ export function buildImportedProjectCandidate(options: {
     });
 
   const borrowedOnlyPartIdMaps = new Map<string, Map<string, string>>();
+  const retainedOwners = new Set((sourceProject.shotTemplates ?? [])
+    .filter(template => closure.shotTemplateIds.includes(template.id))
+    .flatMap(template => [...retainedTemplateDefinitionOwners(template.snapshot)]));
+  const remapRetainedSkins = (character: Exclude<Character, { mode: 'composite' }>,
+    partId: (id: string) => string, expressionId: (id: string) => string, poseId: (id: string) => string) =>
+    character.skins?.map(skin => ({
+      ...skin,
+      ...(skin.whole ? { whole: { ...skin.whole, assetId: remapAsset(skin.whole.assetId) } } : {}),
+      ...(skin.partImages ? { partImages: Object.fromEntries(Object.entries(skin.partImages).map(([id, image]) =>
+        [partId(id), { ...image, assetId: remapAsset(image.assetId) }])) } : {}),
+      ...(skin.expressionImages ? { expressionImages: Object.fromEntries(Object.entries(skin.expressionImages)
+        .map(([id, asset]) => [expressionId(id), remapAsset(asset)])) } : {}),
+      ...(skin.poseImages ? { poseImages: Object.fromEntries(Object.entries(skin.poseImages)
+        .map(([id, asset]) => [poseId(id), remapAsset(asset)])) } : {}),
+      ...(skin.mouthOpenAssetId ? { mouthOpenAssetId: remapAsset(skin.mouthOpenAssetId) } : {}),
+    }));
   const importedCharacters: Character[] =
     effectiveScope.charactersToCreate.map((character) => {
     const targetCharacterId = characterIdMap.get(character.id)!;
@@ -2175,6 +2234,21 @@ export function buildImportedProjectCandidate(options: {
         ...(armChains ? { armChains } : {}),
         ...(bones ? { bones } : {}),
         ...(vectorSkins ? { vectorSkins } : {}),
+        ...(retainedOwners.has(character.id) ? {
+          ...(character.skins ? { skins: remapRetainedSkins(character, remapPartId,
+            id => characterExpressionIdMaps.get(character.id)?.get(id) ?? id,
+            id => characterMouthPoseIdMaps.get(character.id)?.get(id) ?? id) } : {}),
+          ...(character.controllers ? { controllers: character.controllers.map(controller => ({
+            ...controller, samples: controller.samples.map(sample => ({
+              ...sample,
+              ...(sample.parts ? { parts: Object.fromEntries(Object.entries(sample.parts)
+                .map(([id, pose]) => [remapPartId(id), pose])) } : {}),
+              ...(sample.expressionId ? { expressionId: characterExpressionIdMaps.get(character.id)?.get(sample.expressionId) ??
+                sample.expressionId } : {}),
+            })),
+          })) } : {}),
+        } : {}),
+
         ...(motionMappings && motionMappings.length > 0
           ? { motionMappings }
           : { motionMappings: undefined }),
@@ -2289,6 +2363,10 @@ export function buildImportedProjectCandidate(options: {
     return {
       ...character,
       ...common,
+      ...(retainedOwners.has(character.id) && character.skins ? {
+        skins: remapRetainedSkins(character, unusedPartRemapper, id => expressionIdMap.get(id) ?? id,
+          id => mouthPoseIdMap.get(id) ?? id),
+      } : {}),
     };
   });
 
@@ -2363,19 +2441,23 @@ export function buildImportedProjectCandidate(options: {
     for (const layer of template.snapshot.layers) {
       if (layer.source.kind !== 'character') continue;
       const sourceId = layer.source.characterId;
-      const livePartIds = characterPartIdMaps.get(sourceId);
+      const partsByOwner = new Map<string, string[]>();
       const partIds = [
         ...(layer.characterAppearance?.rig ? layer.characterAppearance.rig.parts.map(part => part.partId) : []),
         ...(layer.shotMotion?.adaptiveBasis?.parts ?? []).map(part => part.target.partId),
-        ...parkedRigRecords(layer).flatMap(record => [
-          ...(record.motion?.adaptiveBasis?.parts ?? []).map(part => part.target.partId), ...Object.keys(record.partSemantics),
-        ]),
       ];
-      for (const partId of partIds) {
-        if (livePartIds?.has(partId) || borrowedOnlyPartIdMaps.get(sourceId)?.has(partId)) continue;
-        const frozenIds = frozenOnlyPartIdMaps.get(sourceId) ?? new Map<string, string>();
+      partsByOwner.set(sourceId, partIds);
+      for (const record of parkedRigRecords(layer)) {
+        const owner = record.sourceCharacterId && characterIdMap.has(record.sourceCharacterId) ? record.sourceCharacterId : sourceId;
+        const ids = partsByOwner.get(owner) ?? [];
+        ids.push(...(record.motion?.adaptiveBasis?.parts ?? []).map(part => part.target.partId), ...Object.keys(record.partSemantics));
+        partsByOwner.set(owner, ids);
+      }
+      for (const [owner, ids] of partsByOwner) for (const partId of ids) {
+        if (characterPartIdMaps.get(owner)?.has(partId) || borrowedOnlyPartIdMaps.get(owner)?.has(partId)) continue;
+        const frozenIds = frozenOnlyPartIdMaps.get(owner) ?? new Map<string, string>();
         if (!frozenIds.has(partId)) frozenIds.set(partId, allocateId());
-        frozenOnlyPartIdMaps.set(sourceId, frozenIds);
+        frozenOnlyPartIdMaps.set(owner, frozenIds);
       }
     }
   }
@@ -2428,6 +2510,9 @@ export function buildImportedProjectCandidate(options: {
           partId: remapPart,
           poseId: remapMouthPose,
           subtitleStyleId: remapSubtitleStyle,
+          parkedCharacterId: id => characterIdMap.get(id),
+          parkedActionId: (owner, id) => characterActionIdMaps.get(owner)?.get(id),
+          parkedExpressionId: (owner, id) => characterExpressionIdMaps.get(owner)?.get(id),
         },
       });
     if (!retain) {

@@ -1,4 +1,5 @@
-import { resolveEffectiveRig, resolveLayerCharacter } from './selectors/layerCharacterAppearance';
+import { shotWithRetainedInterpolation } from './retained-shot-interpolation';
+import { resolveActiveSkinIdAtTime, resolveEffectiveRig, resolveLayerCharacter } from './selectors/layerCharacterAppearance';
 import { applyLayerParenting } from './layer-parent-space';
 import { resolveLayerAnimationTimeLink } from './animation-time-link';
 import {
@@ -35,6 +36,7 @@ import { LAYER_MAX_SCALE, LAYER_MIN_SCALE } from './constants';
 import { TIMELINE_FPS, frameTimeMs, isValidFrameTime, isValidSignedFrameTime } from './timeline/frame-grid';
 import { evaluateLayerMotionAtTime, type EvaluatedLayerMotion } from './evaluate-layer-motion';
 import { evaluateAnimationClipAtTime, evaluateAnimationEase, type EvaluatedAnimationValue } from './evaluate-animation-core';
+import { composeCharacterControllerValues } from './evaluate-character-controller';
 import {
   evaluateCompositeFacePoseAtTime,
   type EvaluatedCharacterNodePose,
@@ -96,6 +98,8 @@ export interface EvaluatedLayer {
   animationTimeMs?: number;
   /** Formal Part source choices at this absolute Shot time, distinct from continuous keys. */
   characterPartAttachments?: readonly CharacterPartAttachmentEvent[];
+  /** Q70/Q75: Active named skin ID at this frame (null = default character art). */
+  activeSkinId?: string | null;
   /** Transient evaluated Composite Face pose for Character Node Clip v3. */
   faceTransform?: EvaluatedCharacterNodePose;
   /**
@@ -894,6 +898,7 @@ export function evaluateShotAtTime(
   project: Project,
   options?: { graphicFrameTimeMs?: number; includeShake?: boolean },
 ): EvaluatedShot {
+  shot = shotWithRetainedInterpolation(shot);
   const timeMs = normalizeShotTimeMs(requestedTimeMs, shot.durationMs);
   // Author-level coverage mask relations are resolved once from the authored
   // Shot and projected onto the evaluated Layers; Renderers never re-derive
@@ -1000,6 +1005,15 @@ export function evaluateShotAtTime(
         // the same raster frame; use the existing visual-switch clock.
         ? [...resolveCharacterPartAttachmentsAtTime(layerEvents, layer.id, options?.graphicFrameTimeMs ?? timeMs).values()]
         : undefined;
+      const activeSkinId =
+        layer.source.kind === 'character' && rawCharacter && rawCharacter.mode !== 'composite'
+          ? resolveActiveSkinIdAtTime(
+              rawCharacter,
+              layer,
+              layerEvents,
+              options?.graphicFrameTimeMs ?? timeMs,
+            )
+          : undefined;
       const preTrack = evaluateLayerPreTrackState(
         shot,
         layer,
@@ -1040,16 +1054,25 @@ export function evaluateShotAtTime(
         : clip?.adaptiveBasis || clip?.nodeBases
           ? shotMotionValues?.filter(({ target }) => target.kind !== 'layer')
           : undefined;
-      const animationValues = character?.mode === 'adaptive-parts' && layer.characterBoneBasePose
+      const baseAnimationValues = character?.mode === 'adaptive-parts' && layer.characterBoneBasePose
         ? composeCharacterBoneBasePoseValues(authoredAnimationValues ?? [], layer.id, character, layer.characterBoneBasePose)
         : authoredAnimationValues;
+      const controllerComposition = character?.mode === 'adaptive-parts' && character.controllers?.length
+        ? composeCharacterControllerValues(character, layer, timeMs, baseAnimationValues ?? [])
+        : undefined;
+      const animationValues = controllerComposition
+        ? (controllerComposition.values.length > 0 ? controllerComposition.values : baseAnimationValues)
+        : baseAnimationValues;
       const faceTransform =
         clip?.nodeBases
           ? evaluateCompositeFacePoseAtTime(project, layer, timeMs, animationValues) ??
             undefined
           : undefined;
+      const hasControllerDrivenBone = Boolean(
+        controllerComposition?.values.some((entry) => entry.target.kind === 'character-bone'),
+      );
       const characterBonePose =
-        (clip?.adaptiveBasis || layer.characterBoneBasePose) &&
+        (clip?.adaptiveBasis || layer.characterBoneBasePose || hasControllerDrivenBone) &&
         character?.mode === 'adaptive-parts' &&
         (character.bones?.length ?? 0) > 0
           ? evaluatedCharacterBonePoseList(
@@ -1096,10 +1119,14 @@ export function evaluateShotAtTime(
         ...(pinWarp ? { pinWarp } : {}),
         ...(animationValues ? { animationValues, animationTimeMs: timeMs } : {}),
         ...(characterPartAttachments?.length ? { characterPartAttachments } : {}),
+        ...(activeSkinId !== undefined ? { activeSkinId } : {}),
         ...(faceTransform ? { faceTransform } : {}),
         ...(characterBonePose?.length ? { characterBonePose } : {}),
         assetId: actionFrame?.frame.assetId ?? mouthOpenOverride?.assetId ?? preTrack.assetId ?? '',
-        currentExpressionId: preTrack.currentExpressionId,
+        currentExpressionId:
+          layerEvents.some((event) => event.type === 'expression' && event.startMs <= timeMs)
+            ? preTrack.currentExpressionId
+            : controllerComposition?.expressionId ?? preTrack.currentExpressionId,
         ...(activeCharacterAction ? { characterAction: activeCharacterAction } : {}),
         ...(layeredCharacterAction ? { layeredCharacterAction } : {}),
         mouthOverrideAssetId: mouthOpenOverride?.mouthOverrideAssetId ?? null,

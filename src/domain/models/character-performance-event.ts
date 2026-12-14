@@ -31,6 +31,12 @@ export const CharacterActionEventSchema = z.object({
     .optional(),
   /** Half-open loop over the source window while the event is on screen. */
   loop: z.boolean().optional(),
+  /** Q53: Optional finite cycle termination count for rule-based loops. */
+  loopCount: z.number().int().positive().max(1_000).optional(),
+  /** Q63: Optional instance-level motion amplitude multiplier (never mutates shared source action). */
+  amplitudeScale: FiniteNumberSchema.min(0).max(5).optional(),
+  /** Q63: Optional instance-level direction sign (+1 forward, -1 mirrored/reversed). */
+  directionSign: z.union([z.literal(1), z.literal(-1)]).optional(),
 }).strict().superRefine((event, context) => {
   if (event.endMs <= event.startMs) {
     context.addIssue({ code: 'custom', path: ['endMs'], message: 'Character action ranges must have positive duration.' });

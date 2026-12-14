@@ -81,6 +81,7 @@ export interface PandaStageBridge {
     refreshMetadata: ContractInvoke<typeof assetsInvoke.refreshMetadata>;
     cancelMetadata(requestId: string): Promise<ContractResponse<typeof assetsInvoke.cancelMetadata>>;
     delete: ContractInvoke<typeof assetsInvoke.remove>;
+    deleteBatch?: ContractInvoke<typeof assetsInvoke.removeBatch>;
     readThumbnail: ContractInvoke<typeof assetsInvoke.readThumbnail>;
     readCanvasImage: ContractInvoke<typeof assetsInvoke.readCanvasImage>;
     readAudio: ContractInvoke<typeof assetsInvoke.readAudio>;

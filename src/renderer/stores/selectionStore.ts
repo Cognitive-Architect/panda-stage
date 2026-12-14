@@ -9,11 +9,14 @@ import {
   layerCompositeKeyTimes,
   resolveCharacterBoneTree,
   resolveCharacterArmChains,
+  resolveSemanticLayerIdsInShot,
   sameAnimationTarget,
   type AnimationProperty,
   type AnimationTargetRef,
   type DiscretePropertyKeyRef,
   type FlaShapeVertexTarget,
+  type SemanticSelectionKind,
+  type SemanticSelectionOptions,
   type Shot,
 } from '../../domain';
 import { adaptivePartIdForNodeId, characterPartNodeId, resolveCharacterView, type CharacterNodeId } from '../features/characters/characterView';
@@ -640,6 +643,118 @@ export class LayerSelectionStore {
         ? this.selectionAnchorLayerId
         : nextPrimary;
     this.applySelection(nextIds, nextPrimary, nextAnchor, context);
+  };
+
+  /**
+   * Q13: Switches the active/reference layer among the currently selected layers
+   * without dropping multi-selection membership.
+   */
+  readonly setActiveLayer = (layerId: string): boolean => {
+    const context = this.currentContext();
+    if (!context || !this.selectedLayerIds.includes(layerId)) return false;
+    if (this.selectedLayerId === layerId) return true;
+    this.applySelection(
+      this.selectedLayerIds,
+      layerId,
+      this.selectionAnchorLayerId ?? layerId,
+      context,
+    );
+    return true;
+  };
+
+  /**
+   * Q13: Cycles the active reference layer through the current multi-selection
+   * without changing selection membership.
+   */
+  readonly cycleActiveLayer = (direction: 1 | -1 = 1): string | null => {
+    const context = this.currentContext();
+    if (!context || this.selectedLayerIds.length === 0) return null;
+    const currentIndex = this.selectedLayerId
+      ? this.selectedLayerIds.indexOf(this.selectedLayerId)
+      : -1;
+    const length = this.selectedLayerIds.length;
+    const nextIndex =
+      currentIndex < 0
+        ? 0
+        : (currentIndex + direction + length) % length;
+    const nextPrimary = this.selectedLayerIds[nextIndex] ?? null;
+    if (!nextPrimary) return null;
+    this.applySelection(
+      this.selectedLayerIds,
+      nextPrimary,
+      this.selectionAnchorLayerId ?? nextPrimary,
+      context,
+    );
+    return nextPrimary;
+  };
+
+  /**
+   * Q11: Semantic selection in the active shot based strictly on formal IDs,
+   * source kinds, parent relationships, and shared-scene links.
+   */
+  readonly selectSemantic = (
+    kind: SemanticSelectionKind,
+    options: SemanticSelectionOptions & {
+      readonly seedLayerIds?: readonly string[];
+      readonly additive?: boolean;
+    } = {},
+  ): readonly string[] => {
+    const context = this.currentContext();
+    if (!context) return EMPTY_LAYER_IDS;
+    const seeds =
+      options.seedLayerIds && options.seedLayerIds.length > 0
+        ? options.seedLayerIds
+        : this.selectedLayerIds;
+    const matched = resolveSemanticLayerIdsInShot(context.shot, seeds, kind, options);
+    const merged = options.additive
+      ? [...this.selectedLayerIds.filter((id) => id !== context.shot.backgroundLayerId), ...matched]
+      : matched;
+    const preferredPrimary =
+      this.selectedLayerId && merged.includes(this.selectedLayerId)
+        ? this.selectedLayerId
+        : matched[0] ?? null;
+    this.setSelectedLayerIds(merged, preferredPrimary);
+    return this.selectedLayerIds;
+  };
+
+  /**
+   * Q10: Canvas marquee (rubber-band) selection operating on the unified layer selection.
+   */
+  readonly selectMarqueeLayers = (
+    layerIds: readonly string[],
+    mode: 'replace' | 'add' | 'toggle' = 'replace',
+  ): readonly string[] => {
+    const context = this.currentContext();
+    if (!context) return EMPTY_LAYER_IDS;
+    const validContentIds = new Set(
+      context.shot.layers
+        .filter((layer) => layer.id !== context.shot.backgroundLayerId)
+        .map((layer) => layer.id),
+    );
+    const hitIds = eligibleSelectionIds(layerIds, validContentIds);
+    const existing = this.selectedLayerIds.filter((id) => validContentIds.has(id));
+    let nextIds: readonly string[];
+    if (mode === 'add') {
+      nextIds = eligibleSelectionIds([...existing, ...hitIds], validContentIds);
+    } else if (mode === 'toggle') {
+      let current = [...existing];
+      for (const id of hitIds) {
+        current = toggleSelectionId(current, id);
+      }
+      nextIds = eligibleSelectionIds(current, validContentIds);
+    } else {
+      nextIds = hitIds;
+    }
+    if (nextIds.length === 0) {
+      this.clear();
+      return EMPTY_LAYER_IDS;
+    }
+    const nextPrimary =
+      this.selectedLayerId && nextIds.includes(this.selectedLayerId)
+        ? this.selectedLayerId
+        : nextIds[nextIds.length - 1]!;
+    this.applySelection(nextIds, nextPrimary, nextPrimary, context);
+    return this.selectedLayerIds;
   };
 
   /** Compatibility adapter: toggles a content layer inside the unified formal selection. */

@@ -96,6 +96,7 @@ describe('asset object commands for shared images', () => {
 
     expect(command('rename')).toBeNull();
     expect(command('delete')).toBeNull();
+    expect(command('batch-delete')?.getAttribute('title')).toBe('当前环境不支持批量删除');
     act(() => command('batch')!.click());
     const batch = container.querySelector('[data-testid="batch-image-controls"]')!;
     expect(batch.querySelector('strong')?.textContent).toBe('批量整理（2）');

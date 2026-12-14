@@ -17,6 +17,7 @@ import { applyDesktopBoneKey, applyDesktopMotionPreset, applyDesktopTimelineGap,
   planDesktopShift, applyDesktopShift, planDesktopMotionPreset,
   applyDesktopTimelineClipGroup, planDesktopTimelineClipGroup, prepareDesktopKeyRetime } from './desktopAutomationTimeline';
 import { applyDesktopCameraEdit } from './desktopAutomationCamera';
+import { applyDesktopC02Command } from './desktopAutomationC02';
 import { applyDesktopGraphicEdit } from './desktopAutomationGraphic';
 import { applyDesktopSoundEdit, prepareDesktopAudioBatch } from './desktopAutomationAudio';
 import { applyDesktopCharacterEdit } from './desktopAutomationCharacter';
@@ -36,6 +37,7 @@ import { characterAppearanceSlots } from '../../domain/services/CharacterAppeara
 import { transformActionPresetApplication } from '../features/actions/actionPresetStore';
 import { timelineUiStore } from '../features/timeline/timelineUiStore';
 import { editorProjectStore } from '../stores/EditorProjectStore';
+import { repeatCommandStore } from '../stores/repeatCommandStore';
 import { selectionStore } from '../stores/selectionStore';
 import { shotStore } from '../stores/shotStore';
 import { dialoguePerformanceLinkStore } from '../stores/dialoguePerformanceLinkStore';
@@ -89,7 +91,19 @@ function readState(request: DesktopAutomationRendererRequest): DesktopAutomation
       id: character.id, name: character.name, appearanceSlots: characterAppearanceSlots(character),
       actions: character.actions?.map(entry => ({ id: entry.id, name: entry.name })) ?? [],
       expressions: character.expressions?.map(entry => ({ id: entry.id, name: entry.name })) ?? [],
+      ...(character.mode === 'adaptive-parts' && character.controllers?.length
+        ? { controllers: character.controllers.map(c => ({ id: c.id, name: c.name, dimension: c.dimension })) }
+        : {}),
+      ...(character.mode !== 'composite' && character.skins?.length
+        ? { skins: character.skins.map(s => ({ id: s.id, name: s.name })) }
+        : {}),
     })),
+    ...(project.sharedScenes?.length
+      ? { sharedScenes: project.sharedScenes.map(sc => ({ id: sc.id, name: sc.name, memberCount: sc.members.length })) }
+      : {}),
+    ...(project.projectRules?.length
+      ? { projectRules: project.projectRules.map(r => ({ id: r.id, kind: r.kind, matchText: r.matchText })) }
+      : {}),
   } };
 }
 
@@ -535,6 +549,51 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
     }
     if (command.name === 'camera.edit') {
       const change = editorProjectStore.editProjectWithResult(project => applyDesktopCameraEdit(project, command));
+      return outcome(current.revision, { command: command.name, ...change.value });
+    }
+    if (command.name === 'repeat.last') {
+      if (command.expectedRevision !== current.revision) {
+        return fail('REVISION_CONFLICT', '工程已变更，请重新读取后再重复上次操作。');
+      }
+      const res = repeatCommandStore.repeatOnCurrentSelection();
+      if (!res.ok) return fail('COMMAND_FAILED', res.reason);
+      return outcome(current.revision, {
+        command: command.name,
+        label: res.label,
+        appliedCount: res.appliedCount,
+        skippedCount: res.skippedCount,
+      });
+    }
+    if (
+      command.name === 'c02.batch' ||
+      command.name === 'c02.config' ||
+      command.name === 'c02.shared-scene' ||
+      command.name === 'c02.timeline' ||
+      command.name === 'c02.controller' ||
+      command.name === 'c02.skin'
+    ) {
+      if (command.expectedRevision !== current.revision) {
+        return fail('REVISION_CONFLICT', '工程已变更，请重新读取后再执行操作。');
+      }
+      let appliedLabel = '';
+      const change = editorProjectStore.editProjectWithResult(project => {
+        const res = applyDesktopC02Command(project, command);
+        appliedLabel = res.label;
+        return { project: res.project, label: res.label, value: res.value };
+      });
+      if (command.name === 'c02.batch' && editorProjectStore.getSnapshot()!.revision !== current.revision) {
+        const op = command.operation;
+        if (op.kind === 'scoped-property') {
+          repeatCommandStore.record({ kind: 'batch-property', label: appliedLabel, patch: op.patch });
+        } else if (op.kind === 'group-transform') {
+          const { pivotMode, customPivot, deltaX, deltaY, scaleFactor, rotationDeltaDeg } = op.transform;
+          repeatCommandStore.record({ kind: 'group-transform', label: appliedLabel,
+            params: { pivotMode, customPivot, deltaX, deltaY, scaleFactor, rotationDeltaDeg } });
+        } else if (op.kind === 'scoped-preset') {
+          repeatCommandStore.record({ kind: 'action-preset', label: appliedLabel, presetId: op.presetId,
+            params: op.params, staggerMs: op.staggerMs });
+        }
+      }
       return outcome(current.revision, { command: command.name, ...change.value });
     }
     if (command.name === 'navigate') {

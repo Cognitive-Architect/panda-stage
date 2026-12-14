@@ -12,7 +12,9 @@ export function applyQuickSceneBatch<S extends Slot>(
   planned: readonly SceneDraftBlock[] = [],
 ): ScenePlanOverrides {
   const byIndex = new Map(planned.map(block => [block.index, block]));
-  const blocks = drafts.map((row, index) => byIndex.get(index + 1) ?? parseScriptSceneInput(row.text).blocks[0]);
+  const blocks = drafts.length > 0
+    ? drafts.map((row, index) => byIndex.get(index + 1) ?? parseScriptSceneInput(row.text).blocks[0])
+    : Array.from({ length: Math.max(0, ...planned.map(block => block.index)) }, (_, index) => byIndex.get(index + 1));
   const scene = blocks[sourceBlock - 1];
   const choice = overrides[sourceBlock];
   if (!scene || !choice) return overrides;

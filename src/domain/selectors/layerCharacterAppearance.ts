@@ -1,7 +1,45 @@
 import { isBundledGenesisFace } from '../services/genesis-face-art';
-import { resolveCharacterPartVisualSource, type Character, type AdaptivePartsCharacter, type RiglessCharacterAppearance, type BorrowedRig } from '../models/character';
+import { resolveCharacterPartVisualSource, type Character, type AdaptivePartsCharacter, type CharacterSkin, type RiglessCharacterAppearance, type BorrowedRig } from '../models/character';
 import type { Layer, LayerCharacterAppearance } from '../models/layer';
 import type { Project } from '../models/project';
+import type { TimelineEvent } from '../models/timeline-event';
+
+/**
+ * Q70/Q75/Q77: Resolves the effective named skinId at `timeMs` along the exact priority chain:
+ * timeline `character-skin` switch event -> instance `layer.characterAppearance.skinId` -> character `defaultSkinId`.
+ */
+export function resolveActiveSkinIdAtTime(
+  character: Character | undefined,
+  layer: Pick<Layer, 'id' | 'characterAppearance'>,
+  timelineEvents: readonly TimelineEvent[],
+  timeMs: number,
+): string | null {
+  if (!character || character.mode === 'composite') return null;
+  const skinEvents = timelineEvents
+    .filter(
+      (event): event is Extract<TimelineEvent, { type: 'character-skin' }> =>
+        event.type === 'character-skin' && event.layerId === layer.id && event.startMs <= timeMs,
+    )
+    .sort((a, b) => a.startMs - b.startMs);
+  if (skinEvents.length > 0) {
+    const latest = skinEvents[skinEvents.length - 1]!;
+    return latest.skinId !== null ? latest.skinId : (character.defaultSkinId ?? null);
+  }
+  if (layer.characterAppearance?.skinId !== undefined) {
+    return layer.characterAppearance.skinId;
+  }
+  return character.defaultSkinId ?? null;
+}
+
+function skinToAppearance(skin: CharacterSkin): LayerCharacterAppearance {
+  return {
+    ...(skin.whole ? { whole: skin.whole } : {}),
+    ...(skin.partImages ? { partImages: skin.partImages } : {}),
+    ...(skin.expressionImages ? { expressionImages: skin.expressionImages } : {}),
+    ...(skin.poseImages ? { poseImages: skin.poseImages } : {}),
+    ...(skin.mouthOpenAssetId ? { mouthOpenAssetId: skin.mouthOpenAssetId } : {}),
+  };
+}
 
 export function activeRiglessAppearance(character: Character | undefined, layer: Pick<Layer, 'characterAppearance'>) {
   if (character?.mode !== 'adaptive-parts') return undefined;
@@ -45,7 +83,11 @@ function riglessProjection(character: AdaptivePartsCharacter, art: RiglessCharac
 }
 
 /** Appearance projection only. Identity, controls, motions and authored IDs remain on the Character. */
-export function resolveLayerCharacter(project: Pick<Project, 'characters'> & Partial<Pick<Project, 'assets'>>, layer: Pick<Layer, 'source' | 'characterAppearance'>): Character | undefined {
+export function resolveLayerCharacter(
+  project: Pick<Project, 'characters'> & Partial<Pick<Project, 'assets'>>,
+  layer: Pick<Layer, 'source' | 'characterAppearance'>,
+  activeSkinIdOverride?: string | null,
+): Character | undefined {
   const source = layer.source;
   if (source.kind !== 'character') return;
   let character = project.characters.find(item => item.id === source.characterId);
@@ -69,8 +111,24 @@ export function resolveLayerCharacter(project: Pick<Project, 'characters'> & Par
       };
     } else character = applied;
   }
-  if (!character || character.mode === 'composite' || !layer.characterAppearance) return character;
-  return projectCharacterAppearance(character, layer.characterAppearance);
+  if (!character || character.mode === 'composite') return character;
+
+  // Q70/Q75/Q77: Apply active named skin first, then explicit per-instance overrides on top.
+  const effectiveSkinId =
+    activeSkinIdOverride !== undefined
+      ? activeSkinIdOverride
+      : layer.characterAppearance?.skinId !== undefined
+        ? layer.characterAppearance.skinId
+        : (character.defaultSkinId ?? null);
+  let projected: Exclude<Character, { mode: 'composite' }> = character;
+  if (effectiveSkinId) {
+    const skin = character.skins?.find((entry) => entry.id === effectiveSkinId);
+    if (skin) {
+      projected = projectCharacterAppearance(projected, skinToAppearance(skin));
+    }
+  }
+  if (!layer.characterAppearance) return projected;
+  return projectCharacterAppearance(projected, layer.characterAppearance);
 }
 
 export function projectCharacterAppearance(
