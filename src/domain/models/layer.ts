@@ -326,6 +326,8 @@ const AppearancePartImagesSchema = z.record(IdSchema, z.strictObject({
   kind: z.literal('image'), assetId: IdSchema, imageMapping: CharacterPartImageMappingSchema,
 }));
 const LayerCharacterAppearanceSchema = z.strictObject({
+  /** Q70/Q77: Selected named skin ID on this instance (null = explicitly use base character art, ignoring defaultSkinId). */
+  skinId: IdSchema.nullable().optional(),
   whole: z.strictObject({ assetId: IdSchema, framing: SingleImageFramingSchema }).optional(),
   partImages: AppearancePartImagesSchema.optional(),
   expressionImages: z.record(IdSchema, IdSchema).optional(),

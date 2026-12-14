@@ -42,3 +42,4 @@ export * from './ProjectConfigService';
 export * from './SharedSceneService';
 export * from './TimelineIntelligenceService';
 export * from './CharacterControllerService';
+export * from './CharacterSkinAndMigrationService';

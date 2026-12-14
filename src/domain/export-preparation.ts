@@ -409,7 +409,7 @@ function addShotAnimationMedia(
       if (layerSource?.kind === 'animation') {
         fullAnimationIds.add(layerSource.animationId);
       } else if (layer?.source.kind === 'character') {
-        const character = resolveLayerCharacter(project, layer);
+        const character = resolveLayerCharacter(project, layer, evaluatedLayer.activeSkinId);
         if (character?.mode === 'adaptive-parts') {
           const activeAttachments = evaluatedLayer.characterPartAttachments ?? [];
           const protectedParts = layer?.characterPartOverrides || activeAttachments.length

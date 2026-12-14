@@ -2,6 +2,10 @@ import { CharacterBonePoseValuesSchema } from './characterBonePose';
 import {
   CharacterControllerDefinitionSchema,
 } from './characterController';
+import {
+  CharacterSemanticSlotRoleSchema,
+  CharacterStructureMappingSchema,
+} from './characterSkin';
 import { z } from 'zod';
 import { SubtitleStyleOverrideSchema } from './subtitle';
 import {
@@ -1143,6 +1147,22 @@ export const RiglessCharacterAppearanceSchema = z.strictObject({
 });
 export type RiglessCharacterAppearance = z.infer<typeof RiglessCharacterAppearanceSchema>;
 
+/** Q70: Named compatible skin mapping slot/partId -> existing image asset without duplicating rigs/actions. */
+export const CharacterSkinSchema = z.strictObject({
+  id: IdSchema,
+  name: NameSchema,
+  whole: z.strictObject({ assetId: IdSchema, framing: SingleImageFramingSchema }).optional(),
+  partImages: z.record(IdSchema, z.strictObject({
+    kind: z.literal('image'),
+    assetId: IdSchema,
+    imageMapping: CharacterPartImageMappingV22Schema,
+  })).optional(),
+  expressionImages: z.record(IdSchema, IdSchema).optional(),
+  poseImages: z.record(IdSchema, IdSchema).optional(),
+  mouthOpenAssetId: IdSchema.optional(),
+});
+export type CharacterSkin = z.infer<typeof CharacterSkinSchema>;
+
 /** Raster rig structure used by appearance replacement, without the donor's
  * logical identity, voice, expressions, or performance library. */
 export const BorrowedRigSchema = z.strictObject({
@@ -1159,6 +1179,16 @@ const AdaptivePartsCharacterCurrentSchema = AdaptivePartsCharacterV39Schema.safe
   controllers: z.array(CharacterControllerDefinitionSchema).max(64).refine(
     (entries) => new Set(entries.map(({ id }) => id)).size === entries.length,
     'Character controller IDs must be unique.',
+  ).optional(),
+  skins: z.array(CharacterSkinSchema).max(64).refine(
+    (entries) => new Set(entries.map(({ id }) => id)).size === entries.length,
+    'Character skin IDs must be unique.',
+  ).optional(),
+  defaultSkinId: IdSchema.optional(),
+  semanticSlotRoles: z.record(IdSchema, CharacterSemanticSlotRoleSchema).optional(),
+  structureMappings: z.array(CharacterStructureMappingSchema).max(64).refine(
+    (entries) => new Set(entries.map(({ sourceCharacterId }) => sourceCharacterId)).size === entries.length,
+    'Each source character may have one reusable structure mapping.',
   ).optional(),
   importProvenance: ResourceImportProvenanceSchema.optional(),
   armChains: CharacterArmChainsSchema.optional(),
@@ -1195,6 +1225,11 @@ const CharacterCurrentSchema = z.discriminatedUnion('mode', [
   SingleImageCharacterV26Schema.safeExtend({
     ...CurrentCharacterFields,
     singleImageFraming: SingleImageFramingSchema.optional(),
+    skins: z.array(CharacterSkinSchema).max(64).refine(
+      (entries) => new Set(entries.map(({ id }) => id)).size === entries.length,
+      'Character skin IDs must be unique.',
+    ).optional(),
+    defaultSkinId: IdSchema.optional(),
     importProvenance: ResourceImportProvenanceSchema.optional(),
   }),
   CompositeCharacterV26Schema.safeExtend({

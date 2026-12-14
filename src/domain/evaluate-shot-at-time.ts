@@ -1,4 +1,4 @@
-import { resolveEffectiveRig, resolveLayerCharacter } from './selectors/layerCharacterAppearance';
+import { resolveActiveSkinIdAtTime, resolveEffectiveRig, resolveLayerCharacter } from './selectors/layerCharacterAppearance';
 import { applyLayerParenting } from './layer-parent-space';
 import { resolveLayerAnimationTimeLink } from './animation-time-link';
 import {
@@ -97,6 +97,8 @@ export interface EvaluatedLayer {
   animationTimeMs?: number;
   /** Formal Part source choices at this absolute Shot time, distinct from continuous keys. */
   characterPartAttachments?: readonly CharacterPartAttachmentEvent[];
+  /** Q70/Q75: Active named skin ID at this frame (null = default character art). */
+  activeSkinId?: string | null;
   /** Transient evaluated Composite Face pose for Character Node Clip v3. */
   faceTransform?: EvaluatedCharacterNodePose;
   /**
@@ -1001,6 +1003,15 @@ export function evaluateShotAtTime(
         // the same raster frame; use the existing visual-switch clock.
         ? [...resolveCharacterPartAttachmentsAtTime(layerEvents, layer.id, options?.graphicFrameTimeMs ?? timeMs).values()]
         : undefined;
+      const activeSkinId =
+        layer.source.kind === 'character' && rawCharacter && rawCharacter.mode !== 'composite'
+          ? resolveActiveSkinIdAtTime(
+              rawCharacter,
+              layer,
+              layerEvents,
+              options?.graphicFrameTimeMs ?? timeMs,
+            )
+          : undefined;
       const preTrack = evaluateLayerPreTrackState(
         shot,
         layer,
@@ -1106,6 +1117,7 @@ export function evaluateShotAtTime(
         ...(pinWarp ? { pinWarp } : {}),
         ...(animationValues ? { animationValues, animationTimeMs: timeMs } : {}),
         ...(characterPartAttachments?.length ? { characterPartAttachments } : {}),
+        ...(activeSkinId !== undefined ? { activeSkinId } : {}),
         ...(faceTransform ? { faceTransform } : {}),
         ...(characterBonePose?.length ? { characterBonePose } : {}),
         assetId: actionFrame?.frame.assetId ?? mouthOpenOverride?.assetId ?? preTrack.assetId ?? '',

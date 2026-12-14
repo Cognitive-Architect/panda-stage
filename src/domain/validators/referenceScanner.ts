@@ -144,6 +144,53 @@ export function scanAssetReferences(
       if (character.riglessAppearance?.assetId === assetId) references.push({
         kind: 'character-base', path: `characters[${characterIndex}].riglessAppearance.assetId`, label: `角色“${character.name}”的替换整图`,
       });
+    }
+    if (character.mode !== 'composite') {
+      (character.skins ?? []).forEach((skin, skinIndex) => {
+        if (skin.whole?.assetId === assetId) {
+          references.push({
+            kind: 'character-base',
+            path: `characters[${characterIndex}].skins[${skinIndex}].whole.assetId`,
+            label: `角色“${character.name}”的皮肤“${skin.name}”`,
+          });
+        }
+        if (skin.mouthOpenAssetId === assetId) {
+          references.push({
+            kind: 'character-mouth',
+            path: `characters[${characterIndex}].skins[${skinIndex}].mouthOpenAssetId`,
+            label: `角色“${character.name}”皮肤“${skin.name}”的张嘴图`,
+          });
+        }
+        for (const [partId, img] of Object.entries(skin.partImages ?? {})) {
+          if (img.assetId === assetId) {
+            references.push({
+              kind: 'character-part',
+              path: `characters[${characterIndex}].skins[${skinIndex}].partImages.${partId}.assetId`,
+              label: `角色“${character.name}”皮肤“${skin.name}”的部件图`,
+            });
+          }
+        }
+        for (const [exprId, exprAssetId] of Object.entries(skin.expressionImages ?? {})) {
+          if (exprAssetId === assetId) {
+            references.push({
+              kind: 'character-expression',
+              path: `characters[${characterIndex}].skins[${skinIndex}].expressionImages.${exprId}`,
+              label: `角色“${character.name}”皮肤“${skin.name}”的表情图`,
+            });
+          }
+        }
+        for (const [poseId, poseAssetId] of Object.entries(skin.poseImages ?? {})) {
+          if (poseAssetId === assetId) {
+            references.push({
+              kind: 'character-mouth',
+              path: `characters[${characterIndex}].skins[${skinIndex}].poseImages.${poseId}`,
+              label: `角色“${character.name}”皮肤“${skin.name}”的口型图`,
+            });
+          }
+        }
+      });
+    }
+    if (character.mode === 'adaptive-parts') {
       character.parts.forEach((part, partIndex) => {
         const visualSource = resolveCharacterPartVisualSource(part);
         if (visualSource.kind !== 'image' || visualSource.assetId !== assetId) {
