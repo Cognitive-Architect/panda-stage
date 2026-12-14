@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   ProjectSchema,
+  ShotService,
   assignCharacterSkinToTargets,
   replaceCharacterDefinitionInPlace,
   restoreParkedRigDataOnCharacter,
@@ -146,6 +147,31 @@ describe('R007: Lossless character replacement, backlog preservation & full roun
     expect(swappedLayer.parkedRigPerformance!.skinId).toBe(EXTRA.skin1);
     expect(swappedLayer.parkedRigPerformance!.expressionEvents).toHaveLength(1);
     expect(swappedLayer.parkedRigPerformance!.skinEvents).toHaveLength(1);
+
+    const sourceWithBacklog = store.getSnapshot()!.project;
+    const laterRecord = sourceWithBacklog.shots[0]!.layers.find(layer => layer.id === layerId)!.parkedRigPerformance!;
+    const withTwoGenerations = ProjectSchema.parse({ ...sourceWithBacklog, shots: sourceWithBacklog.shots.map(shot => ({
+      ...shot, layers: shot.layers.map(layer => layer.id !== layerId ? layer : {
+        ...layer, parkedRigBacklog: [...layer.parkedRigBacklog ?? [], { ...laterRecord,
+          expressionEvents: laterRecord.expressionEvents?.map(event => ({ ...event, id: '50000000-0000-4000-8000-000000000077' })),
+          skinEvents: laterRecord.skinEvents?.map(event => ({ ...event, id: '50000000-0000-4000-8000-000000000078' })),
+        }],
+      }),
+    })) });
+    const copy = new ShotService().duplicate(withTwoGenerations, shotId).shots[1]!;
+    const cloned = copy.layers.find(layer => layer.parkedRigPerformance)!;
+    const generations = [cloned.parkedRigPerformance!, ...cloned.parkedRigBacklog!];
+    const expressionEvents = generations.flatMap(record => record.expressionEvents ?? []);
+    const skinEvents = generations.flatMap(record => record.skinEvents ?? []);
+    expect(expressionEvents).toHaveLength(2);
+    expect(skinEvents).toHaveLength(2);
+    expect([...expressionEvents, ...skinEvents].every(event => event.layerId === cloned.id)).toBe(true);
+    expect(expressionEvents.map(event => event.expressionId)).toEqual([EXTRA.expr1, EXTRA.expr1]);
+    expect(skinEvents.map(event => event.skinId)).toEqual([EXTRA.skin1, EXTRA.skin1]);
+    expect(new Set([...expressionEvents, ...skinEvents].map(event => event.id)).size).toBe(4);
+    expect(expressionEvents.map(event => event.id)).not.toContain(EXTRA.exprEv1);
+    expect(cloned.parkedRigPerformance?.sourceCharacterId).toBe(fixture.characterId);
+
 
     // 2. Swap BACK to original Adaptive Parts character & restore parked rig data!
     const swapBack = replaceCharacterDefinitionInPlace(store.getSnapshot()!.project, {

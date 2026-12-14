@@ -286,7 +286,9 @@ export class RepeatCommandStore {
               current,
               command.snapshot,
               targets,
-              command.options,
+              command.options.groups.includes('motionKeys')
+                ? { ...command.options, targetTimeMs: timelineUiStore.getSnapshot().currentTimeMs }
+                : command.options,
             );
             if (res.applied.length === 0) {
               return {

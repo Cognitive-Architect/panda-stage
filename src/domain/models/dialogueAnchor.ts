@@ -15,16 +15,25 @@ export const DialogueAnchorSchema = z.strictObject({
 });
 export type DialogueAnchor = z.infer<typeof DialogueAnchorSchema>;
 
-export function dialogueAnchorTargetTimes(shot: Shot, { id, target }: DialogueAnchor): number[] {
+export function dialogueAnchorTargetTimes(shot: Shot, { id, target }: DialogueAnchor, includeRetained = false): number[] {
+  const retained = includeRetained ? shot.retainedBeyondDuration : undefined;
   if (target.kind === 'event') {
-    const event = shot.timelineEvents.find(event => event.id === target.eventId);
+    const event = shot.timelineEvents.find(event => event.id === target.eventId) ?? retained?.timelineEvents.find(event => event.id === target.eventId);
     return event && shot.layers.some(layer => layer.id === event.layerId) ? [event.startMs] : [];
   }
-  const keys = target.kind === 'camera' ? (shot.camera?.keys ?? [])
-    : (shot.layers.find(layer => layer.id === target.layerId)?.shotMotion?.tracks ?? [])
-      .filter(track => track.target.kind === 'layer').flatMap(track => track.keys);
-  const times = keys.filter(key => key.dialogueAnchorId === id).map(key => key.timeMs);
+  const tracks = target.kind === 'motion'
+    ? shot.layers.find(layer => layer.id === target.layerId)?.shotMotion?.tracks ?? [] : [];
+  const keys = target.kind === 'camera' ? (shot.camera?.keys ?? []) : tracks
+    .filter(track => track.target.kind === 'layer').flatMap(track => track.keys);
+  const hiddenKeys = target.kind === 'camera'
+    ? (retained?.cameraKeys ?? []).filter(hidden => !keys.some(key => key.timeMs === hidden.timeMs))
+    : (retained?.motionKeys ?? []).flatMap(entry =>
+        entry.layerId === target.layerId && entry.target.kind === 'layer' && !tracks.some(track =>
+          track.target.kind === 'layer' && track.property === entry.property && track.keys.some(key => key.timeMs === entry.key.timeMs))
+          ? [entry.key] : []);
+  const times = [...keys, ...hiddenKeys].filter(key => key.dialogueAnchorId === id).map(key => key.timeMs);
   return times.length === target.keyCount ? times.sort((a, b) => a - b) : [];
+
 }
 
 export function withoutDialogueAnchorKey<T extends { dialogueAnchorId?: string }>(key: T): T {
@@ -42,7 +51,7 @@ export function normalizeDialogueAnchors(shot: Shot): Shot {
   const anchors = (shot.dialogueAnchors ?? []).flatMap(anchor => {
     const line = dialogues.get(anchor.dialogueId);
     if (!line || usedIds.has(anchor.id) || anchor.target.kind === 'event' && usedEvents.has(anchor.target.eventId)) return [];
-    const origin = dialogueAnchorTargetTimes(shot, anchor)[0];
+    const origin = dialogueAnchorTargetTimes(shot, anchor, true)[0];
     if (origin === undefined) return [];
     usedIds.add(anchor.id);
     if (anchor.target.kind === 'event') usedEvents.add(anchor.target.eventId);
@@ -62,6 +71,14 @@ export function normalizeDialogueAnchors(shot: Shot): Shot {
     }
   }
   for (const key of shot.camera?.keys ?? []) {
+    if (key.dialogueAnchorId && valid.get(key.dialogueAnchorId)?.kind !== 'camera') delete key.dialogueAnchorId;
+  }
+  for (const entry of shot.retainedBeyondDuration?.motionKeys ?? []) {
+    const target = entry.key.dialogueAnchorId && valid.get(entry.key.dialogueAnchorId);
+    if (entry.key.dialogueAnchorId && (!target || target.kind !== 'motion' ||
+        entry.target.kind !== 'layer' || entry.layerId !== target.layerId)) delete entry.key.dialogueAnchorId;
+  }
+  for (const key of shot.retainedBeyondDuration?.cameraKeys ?? []) {
     if (key.dialogueAnchorId && valid.get(key.dialogueAnchorId)?.kind !== 'camera') delete key.dialogueAnchorId;
   }
   if (anchors.length) shot.dialogueAnchors = anchors;

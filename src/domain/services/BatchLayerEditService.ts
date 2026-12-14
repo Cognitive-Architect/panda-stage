@@ -698,6 +698,7 @@ export function applySelectivePaste(
         };
       }
 
+      if (nextLayer !== layer && JSON.stringify(nextLayer) === JSON.stringify(layer)) return layer;
       if (nextLayer !== layer) {
         shotChanged = true;
         applied.push({ shotId: shot.id, layerId: layer.id });

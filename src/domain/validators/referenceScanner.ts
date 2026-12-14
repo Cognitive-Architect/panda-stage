@@ -278,7 +278,8 @@ export function scanAssetReferences(
   const scanPartInstance = (
     layer: Project['shots'][number]['layers'][number], layerPath: string, label: string,
   ): void => {
-    if ([...parkedRigVisualSources(layer)].some(source => source.kind === 'image' && source.assetId === assetId)) {
+    if ([...parkedRigVisualSources(layer)].some(source => source.kind === 'image' && source.assetId === assetId) ||
+        parkedRigRecords(layer).some(record => Object.values(record.registeredPartImages ?? {}).includes(assetId))) {
       references.push({ kind: 'character-part-instance', path: `${layerPath}.parkedRigPerformance`, label: `${label}的待恢复部件素材` });
     }
     if ([...layerAppearanceAssetIds(layer.characterAppearance)].includes(assetId)) {
@@ -412,6 +413,16 @@ export function scanAssetReferences(
   project.shotTemplates?.forEach((template, templateIndex) => {
     const snapshot = template.snapshot;
     scanPartAttachments(snapshot.timelineEvents, `shotTemplates[${templateIndex}].snapshot`, `镜头模板“${template.name}”`);
+    const retained = snapshot.retainedBeyondDuration;
+    if (retained) {
+      const path = `shotTemplates[${templateIndex}].snapshot.retainedBeyondDuration`;
+      scanPartAttachments(retained.timelineEvents, path, `镜头模板“${template.name}”保留区`);
+      retained.audioClips.forEach((clip, index) => {
+        if (clip.assetId === assetId) references.push({ kind: 'shot-template-audio',
+          path: `${path}.audioClips[${index}].assetId`, label: `镜头模板“${template.name}”保留区音频“${clip.name}”` });
+      });
+    }
+
     snapshot.layers.forEach((layer, layerIndex) => {
       scanPartInstance(layer, `shotTemplates[${templateIndex}].snapshot.layers[${layerIndex}]`, `镜头模板“${template.name}”`);
       if (layer.source.kind === 'video') {
@@ -523,7 +534,7 @@ export function scanAnimationDefinitionReferences(
   const references: AnimationDefinitionReference[] = [];
 
   const scanShot = (
-    content: Pick<Project['shots'][number], 'layers' | 'backgroundLayerId' | 'timelineEvents'>,
+    content: Pick<Project['shots'][number], 'layers' | 'backgroundLayerId' | 'timelineEvents' | 'retainedBeyondDuration'>,
     path: string,
     label: string,
   ): void => {
@@ -568,13 +579,13 @@ export function scanAnimationDefinitionReferences(
         });
       }
     });
-    content.timelineEvents.forEach((event, eventIndex) => {
+    const scanEvents = (events: Project['shots'][number]['timelineEvents'], ownerPath: string) => events.forEach((event, eventIndex) => {
       if (event.type === 'character-part-attachment' && event.attachment.kind === 'source') {
         const { source } = event.attachment.visual;
         if (source.kind === 'fla-graphic' && source.animationId === animationId) {
           references.push({
             kind: 'character-part-attachment',
-            path: `${path}.timelineEvents[${eventIndex}].attachment.visual.source.animationId`,
+            path: `${ownerPath}.timelineEvents[${eventIndex}].attachment.visual.source.animationId`,
             label: `${label}的角色部件切换关键帧`,
           });
         }
@@ -585,11 +596,14 @@ export function scanAnimationDefinitionReferences(
       ) {
         references.push({
           kind: 'timeline-graphic-event',
-          path: `${path}.timelineEvents[${eventIndex}].animationId`,
+          path: `${ownerPath}.timelineEvents[${eventIndex}].animationId`,
           label: `${label}的元件帧事件`,
         });
       }
     });
+    scanEvents(content.timelineEvents, path);
+    if (content.retainedBeyondDuration) scanEvents(content.retainedBeyondDuration.timelineEvents, `${path}.retainedBeyondDuration`);
+
   };
   project.shots.forEach((shot, index) => scanShot(shot, `shots[${index}]`, `镜头“${shot.name}”`));
   project.shotTemplates?.forEach((template, index) => {
@@ -849,7 +863,7 @@ export function scanExpressionReferences(
         label: `镜头模板“${template.name}”的角色图层“${layer.name}”`,
       });
     });
-    template.snapshot.timelineEvents.forEach((event, eventIndex) => {
+    const scanEvents = (events: Project['shots'][number]['timelineEvents'], basePath: string) => events.forEach((event, eventIndex) => {
       if (
         event.type !== 'expression' ||
         event.expressionId !== expressionId ||
@@ -859,10 +873,15 @@ export function scanExpressionReferences(
       }
       references.push({
         kind: 'shot-template-expression-event',
-        path: `shotTemplates[${templateIndex}].snapshot.timelineEvents[${eventIndex}].expressionId`,
+        path: `${basePath}.timelineEvents[${eventIndex}].expressionId`,
         label: `镜头模板“${template.name}”的表情切换事件`,
       });
     });
+    const basePath = `shotTemplates[${templateIndex}].snapshot`;
+    scanEvents(template.snapshot.timelineEvents, basePath);
+    if (template.snapshot.retainedBeyondDuration) scanEvents(template.snapshot.retainedBeyondDuration.timelineEvents,
+      `${basePath}.retainedBeyondDuration`);
+
   });
   return references;
 }
@@ -941,7 +960,7 @@ export function scanCharacterActionReferences(
         ? [layer.id]
         : [],
     ));
-    template.snapshot.timelineEvents.forEach((event, eventIndex) => {
+    const scanEvents = (events: Project['shots'][number]['timelineEvents'], basePath: string) => events.forEach((event, eventIndex) => {
       if (
         event.type !== 'character-action' ||
         event.actionId !== actionId ||
@@ -951,10 +970,15 @@ export function scanCharacterActionReferences(
       }
       references.push({
         kind: 'shot-template-character-action-event',
-        path: `shotTemplates[${templateIndex}].snapshot.timelineEvents[${eventIndex}].actionId`,
+        path: `${basePath}.timelineEvents[${eventIndex}].actionId`,
         label: `镜头模板“${template.name}”中的角色动作段`,
       });
     });
+    const basePath = `shotTemplates[${templateIndex}].snapshot`;
+    scanEvents(template.snapshot.timelineEvents, basePath);
+    if (template.snapshot.retainedBeyondDuration) scanEvents(template.snapshot.retainedBeyondDuration.timelineEvents,
+      `${basePath}.retainedBeyondDuration`);
+
   });
   return references;
 }

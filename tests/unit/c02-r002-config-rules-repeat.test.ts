@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
   ShotService,
+  ProjectSchema,
+  applySelectivePaste,
+  captureSelectiveLayerSnapshot,
   planAutoScenes,
   partitionScenePlanExceptions,
   propagateEquivalentSceneOverride,
@@ -211,4 +214,55 @@ describe('R002: Repeat Last semantics, shortcut separation, Genesis rules & equi
     expect(afterPartition.exceptionBlocks).toHaveLength(1);
     expect(afterPartition.exceptionBlocks[0]!.blockIndex).toBe(b2);
   });
+});
+
+it('R017 repeats successful time-aligned motion paste at the live playhead and leaves the old target alone', () => {
+  const base = buildProject();
+  const extraId = '20000000-0000-4000-8000-000000000066';
+  const shot = base.shots[0]!;
+  const assetLayer = shot.layers.find(layer => layer.id === IDS.layerAsset)!;
+  const authored = { ...assetLayer, opacity: 0.45, shotMotion: { tracks: [{
+    target: { kind: 'layer', layerId: assetLayer.id }, property: 'transform.offsetX', keys: [
+      { timeMs: 0, value: 0, interpolationToNext: 'linear' },
+      { timeMs: 250, value: 35, interpolationToNext: 'linear' },
+    ],
+  }] } };
+  const project = ProjectSchema.parse({ ...base, shots: [{ ...shot, layers: [
+    ...shot.layers.map(layer => layer.id === authored.id ? authored : layer),
+    { ...assetLayer, id: extraId, name: '复制目的图层', zIndex: 10 },
+  ] }] });
+  const editor = new EditorProjectStore();
+  const shots = new ShotStore(editor, new ShotService());
+  const selection = new LayerSelectionStore(editor, shots);
+  const repeat = new RepeatCommandStore(editor, shots, selection);
+  editor.open('D:/repeat-motion.pandastage', project);
+  shots.select(shot.id);
+  const snapshot = captureSelectiveLayerSnapshot(project, { shotId: shot.id, layerId: authored.id }, 0);
+  const options = { groups: ['motionKeys', 'opacity'] as const, timeAnchor: 'align-to-target-time' as const, targetTimeMs: 500 };
+  const first = editor.editProjectWithResult(current => {
+    const result = applySelectivePaste(current, snapshot, [{ shotId: shot.id, layerId: IDS.layerChar }], options);
+    return { project: result.project, value: result.applied.length, label: '选择性粘贴' };
+  });
+  expect(first.value).toBe(1);
+  repeat.record({ kind: 'selective-paste', label: '选择性粘贴', snapshot, options });
+  const before = editor.getSnapshot()!;
+  selection.select(extraId);
+  timelineUiStore.seek(1000, shot.durationMs);
+  try {
+    expect(repeat.repeatOnCurrentSelection()).toMatchObject({ ok: true, appliedCount: 1 });
+    const current = editor.getSnapshot()!.project.shots[0]!;
+    const target = current.layers.find(layer => layer.id === extraId)!;
+    expect(target.shotMotion?.tracks[0]?.keys.map(key => key.timeMs)).toEqual([0, 1000, 1250]);
+    expect(target.shotMotion?.tracks[0]?.keys.at(-1)?.value).toBe(35);
+    expect(target.opacity).toBe(0.45);
+    expect(current.layers.find(layer => layer.id === IDS.layerChar)).toEqual(before.project.shots[0]!.layers.find(layer => layer.id === IDS.layerChar));
+    expect(editor.history.getSnapshot().undoCount).toBe(2);
+    const after = editor.getSnapshot();
+    expect(repeat.repeatOnCurrentSelection().ok).toBe(false);
+    expect(editor.getSnapshot()).toBe(after);
+    expect(editor.history.getSnapshot().undoCount).toBe(2);
+
+    expect(editor.undo()).toBe(true);
+    expect(editor.getSnapshot()!.project).toEqual(before.project);
+  } finally { timelineUiStore.seek(0, shot.durationMs); repeat.dispose(); shots.dispose(); }
 });

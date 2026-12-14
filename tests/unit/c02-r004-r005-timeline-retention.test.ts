@@ -10,6 +10,8 @@ import {
   scanAssetReferences,
   type Project,
 } from '../../src/domain';
+import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { ShotStore } from '../../src/renderer/stores/shotStore';
 import { buildProject, IDS } from './domain/testProject';
 
 const EXTRA = {
@@ -415,4 +417,73 @@ it('R009 keeps the formal interpolation and straddling event within the remainin
   const clipped = evaluateShotAtTime(short.shots[0]!, time, short).layers.find(layer => layer.id === IDS.layerAsset)!;
   expect(clipped).toMatchObject({ x: initial.x, y: initial.y, opacity: initial.opacity });
   expect(evaluateManualCamera(short.shots[0]!, time)).toEqual(evaluateManualCamera(project.shots[0]!, time));
+});
+
+it('R016 duplicates the retained projection and its owner IDs, and restores only the copy', () => {
+  const base = buildR004R005Project();
+  const shot = base.shots[0]!;
+  const project = ProjectSchema.parse({ ...base, shots: [{ ...shot, camera: { ...shot.camera!,
+    keys: shot.camera!.keys.map(key => {
+      const next = { ...key };
+      if (key.timeMs === 2500) next.dialogueAnchorId = EXTRA.anchorCam;
+      else delete next.dialogueAnchorId;
+      return next;
+    }),
+  } }] });
+  const shortened = resizeShotDurationNonDestructive(project, IDS.shot, 2000).project;
+  const source = shortened.shots[0]!;
+  const editor = new EditorProjectStore();
+  const store = new ShotStore(editor, shotService);
+  editor.open('D:/retained-copy.pandastage', shortened);
+  const copy = store.duplicate(source.id).shots[1]!;
+  expect(editor.history.getSnapshot().undoCount).toBe(1);
+  const sourceTail = source.retainedBeyondDuration!;
+  const copyTail = copy.retainedBeyondDuration!;
+  const originalLayer = source.layers.find(layer => layer.id === IDS.layerAsset)!;
+  const copiedLayer = copy.layers.find(layer => layer.name === originalLayer.name)!;
+  const oldClip = sourceTail.audioClips.find(clip => clip.id === EXTRA.clipSfx)!;
+  const newClip = copyTail.audioClips.find(clip => clip.assetId === oldClip.assetId)!;
+  const newEvent = copyTail.timelineEvents.find(event => event.type === 'opacity')!;
+  expect(newClip.id).not.toBe(oldClip.id);
+  expect(copy.audioClips.find(clip => clip.id === newClip.id)).toMatchObject({ endMs: 2000 });
+  expect(newEvent.id).not.toBe(EXTRA.evtStraddle);
+  expect(copy.timelineEvents.find(event => event.id === newEvent.id)).toMatchObject({ layerId: copiedLayer.id, endMs: 2000 });
+  expect(copyTail.motionKeys).toEqual(expect.arrayContaining([
+    expect.objectContaining({ layerId: copiedLayer.id, target: { kind: 'layer', layerId: copiedLayer.id } }),
+  ]));
+  const cameraAnchorId = copy.dialogueAnchors?.find(anchor => anchor.target.kind === 'camera')?.id;
+  expect(cameraAnchorId).toBeDefined();
+  expect(cameraAnchorId).not.toBe(EXTRA.anchorCam);
+  expect(copyTail.cameraKeys.find(key => key.timeMs === 2500)?.dialogueAnchorId).toBe(cameraAnchorId);
+  expect(copyTail.controllerKeys).toEqual(expect.arrayContaining([expect.objectContaining({
+    layerId: copiedLayer.id, controllerId: EXTRA.ctrl1,
+  })]));
+  const evaluate = (shot: typeof copy, layerId: string) => evaluateShotAtTime(shot, 1750, shortened).layers.find(layer => layer.id === layerId)!;
+  expect(evaluate(copy, copiedLayer.id).x).toBeCloseTo(evaluate(source, originalLayer.id).x);
+  expect(evaluate(copy, copiedLayer.id).opacity).toBeCloseTo(evaluate(source, originalLayer.id).opacity);
+  const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(editor.getSnapshot()!.project)));
+  const restored = resizeShotDurationNonDestructive(reopened, copy.id, 4000).project;
+  expect(restored.shots[1]!.audioClips.find(clip => clip.id === newClip.id)?.endMs).toBe(3500);
+  expect(restored.shots[1]!.timelineEvents.find(event => event.id === newEvent.id)?.endMs).toBe(3000);
+  expect(restored.shots[0]).toEqual(source);
+  expect(editor.undo()).toBe(true);
+  expect(editor.getSnapshot()!.project.shots).toEqual([source]);
+  store.dispose();
+});
+
+it('R016 keeps the template audio policy and can restore hidden tails after an independent round-trip', () => {
+  const short = resizeShotDurationNonDestructive(buildR004R005Project(), IDS.shot, 1200).project;
+  let project = shotService.saveShotTemplate(short, IDS.shot, { name: '带音效', includeNonDialogueAudio: true });
+  project = shotService.saveShotTemplate(project, IDS.shot, { name: '无音效', includeNonDialogueAudio: false });
+  const [withAudio, muted] = project.shotTemplates!;
+  expect(muted!.snapshot.retainedBeyondDuration?.audioClips).toEqual([]);
+  expect(withAudio!.snapshot.retainedBeyondDuration?.audioClips.map(clip => clip.role).sort()).toEqual(['bgm', 'sfx']);
+  const templateOnly = ProjectSchema.parse({ ...project, shots: [] });
+  expect(scanAssetReferences(templateOnly, EXTRA.audioSfx).some(ref => ref.path.includes('retainedBeyondDuration'))).toBe(true);
+  const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(templateOnly)));
+  const fromTemplate = shotService.createShotFromTemplate(reopened, withAudio!.id, { durationMs: 4000 }).shots[0]!;
+  const restored = fromTemplate.audioClips.find(clip => clip.assetId === EXTRA.audioSfx)!;
+  expect(restored).toMatchObject({ startMs: 1500, endMs: 3500 });
+  expect(restored.id).not.toBe(withAudio!.snapshot.retainedBeyondDuration!.audioClips.find(clip => clip.assetId === EXTRA.audioSfx)!.id);
+  expect(fromTemplate.dialogues).toEqual([]);
 });

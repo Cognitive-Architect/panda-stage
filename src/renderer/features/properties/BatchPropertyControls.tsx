@@ -420,7 +420,7 @@ export function BatchPropertyControls({
                   scopeMode === 'project-same-source' && crossShotPlan
                     ? crossShotPlan.eligibleTargets
                     : ids.map((layerId) => ({ shotId, layerId }));
-                const pasteOptions = { groups, targetTimeMs: timeMs };
+                const pasteOptions = { groups, targetTimeMs: timeMs, timeAnchor: 'align-to-target-time' as const };
                 const res = applySelectivePaste(
                   snapshot.project,
                   clipboardSnapshot,

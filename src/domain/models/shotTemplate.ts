@@ -5,6 +5,7 @@ import { AudioClipSchema } from './audio';
 import { IdSchema, IsoDateTimeSchema, NameSchema } from './common';
 import { LayerSchema } from './layer';
 import { ShotCameraSchema } from './shotCamera';
+import { ShotRetainedBeyondDurationSchema } from './timelineIntelligence';
 import { TimelineEventSchema } from './timeline-event';
 
 /**
@@ -30,6 +31,7 @@ export const ShotTemplateSnapshotSchema = z
     creativeIntents: z.array(CreativeIntentSchema).optional(),
     timelineEvents: z.array(TimelineEventSchema),
     camera: ShotCameraSchema.optional(),
+    retainedBeyondDuration: ShotRetainedBeyondDurationSchema.optional(),
   }).superRefine(validateCreativeIntents);
 
 export const ShotTemplateSchema = z
