@@ -69,6 +69,7 @@ export const ExportLoadFormalRequestSchema = z
   .object({
     jobId: JobIdSchema,
     project: z.unknown(),
+    initialSourceTimeMs: FrameTimeSchema.optional(),
     cameraMode: ExportPreparationCameraModeSchema,
     renderSettings: ExportRenderSettingsSchema.optional(),
     solidClear: z.literal(true).optional(),

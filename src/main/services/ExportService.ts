@@ -541,6 +541,11 @@ export class ExportService {
     return supply;
   }
 
+  private firstPngSourceTime(schedule: ReturnType<typeof planPngSequenceFrames>): number {
+    const first = schedule.frames().next().value;
+    return first?.sourceTimeMs ?? first?.timeMs ?? 0;
+  }
+
   private async renderPngExportFrames(
     active: ActiveJob,
     record: ExportJobRecord,
@@ -561,7 +566,7 @@ export class ExportService {
     const sourceProject = input.candidate.scope ? input.candidate.project : project;
     await this.renderFrames(active, record, { durationMs: schedule.durationMs, ...input.candidate.renderSettings },
       directory, () => this.renderer.loadFormal!({
-        jobId: active.jobId, project: sourceProject, cameraMode: schedule.selectedLayer ? 'static' : input.candidate.cameraMode,
+        jobId: active.jobId, project: sourceProject, initialSourceTimeMs: this.firstPngSourceTime(schedule), cameraMode: schedule.selectedLayer ? 'static' : input.candidate.cameraMode,
         renderSettings: input.candidate.renderSettings,
         ...(schedule.selectedLayer ? { outputLayerId: schedule.selectedLayer.id } : {}),
         ...(input.candidate.pngSequence?.transparent || ('background' in input.candidate.renderSettings && input.candidate.renderSettings.background) ? {} : { solidClear: true }),
@@ -610,6 +615,7 @@ export class ExportService {
       await this.renderer.loadFormal!({
         jobId: active.jobId,
         project: sourceProject,
+        initialSourceTimeMs: this.firstPngSourceTime(schedule),
         cameraMode: schedule.selectedLayer ? 'static' : input.candidate.cameraMode,
         renderSettings: input.candidate.renderSettings,
         ...(schedule.selectedLayer ? { outputLayerId: schedule.selectedLayer.id } : {}),
@@ -844,6 +850,7 @@ export class ExportService {
           this.renderer.loadFormal!({
             jobId: active.jobId,
             project: sourceProject,
+            initialSourceTimeMs: this.firstPngSourceTime(schedule),
             cameraMode: schedule.selectedLayer ? 'static' : input.candidate.cameraMode,
         renderSettings: input.candidate.renderSettings,
             ...(schedule.selectedLayer ? { outputLayerId: schedule.selectedLayer.id } : {}),
@@ -1270,6 +1277,7 @@ export class ExportService {
           this.renderer.loadFormal!({
             jobId: active.jobId,
             project: input.candidate.project,
+            ...(range ? { initialSourceTimeMs: range.startMs } : {}),
             cameraMode: input.candidate.cameraMode,
             renderSettings: input.candidate.renderSettings,
             ...('transparent' in settings && !settings.transparent && !settings.background ? { solidClear: true } : {}),

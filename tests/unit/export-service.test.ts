@@ -306,6 +306,7 @@ it('assembles a pair from the formal ranged schedule, and leaves no output when 
     );
     expect(manifest.frames[0]).toMatchObject({ index: 0, timeMs: 83, frame: { x: 0, y: 0, w: 1920, h: 1080 } });
     expect(manifest.frames[4]).toMatchObject({ index: 4, frame: { x: 0, y: 2160, w: 1920, h: 1080 }, trimmed: false, rotated: false });
+    expect(renderer.formalLoads[0]).toMatchObject({ initialSourceTimeMs: 83 });
     expect(renderer.formalLoads[0]?.solidClear).toBeUndefined();
 
     spriteManifestWrite.failPath = path.join(incompleteOutput, 'sprite-sheet.json');
@@ -610,7 +611,7 @@ describe('ExportService', () => {
     }
   });
 
-  it('publishes a formal GIF with frozen loop settings and omits project audio', async () => {
+  it('opens the scoped second Shot on its exact first frame and publishes a formal GIF without audio', async () => {
     const renderer = new MemoryRenderer();
     const fileSystem = new MemoryFileSystem();
     const media = new MemoryMediaAdapter(fileSystem);
@@ -627,9 +628,11 @@ describe('ExportService', () => {
       candidate: {
         attemptId: '10000000-0000-4000-8000-000000000011',
         snapshotId: '30000000-0000-4000-8000-000000000011',
-        project: { shots: [{
-          id: '50000000-0000-4000-8000-000000000031', durationMs: 1000, audioClips: [{}],
-        }] },
+        project: { shots: [
+          { id: '50000000-0000-4000-8000-000000000030', durationMs: 2000, audioClips: [] },
+          { id: '50000000-0000-4000-8000-000000000031', durationMs: 1000, audioClips: [{}] },
+        ] },
+        scope: { kind: 'range', startMs: 2000, endMs: 3000 },
         projectRoot: '/project',
         cameraMode: 'static',
         renderSettings,
@@ -641,7 +644,9 @@ describe('ExportService', () => {
     const service = new ExportService(renderer, fileSystem, media);
     const result = await service.startFormalExport(input, async () => undefined).completion;
 
-    expect(renderer.formalLoads[0]?.renderSettings).toEqual(renderSettings);
+    expect(renderer.formalLoads[0]).toMatchObject({ initialSourceTimeMs: 2000, renderSettings });
+    expect(renderer.requests[0]).toMatchObject({ timeMs: 2000, shotLocalTimeMs: 0,
+      shotId: '50000000-0000-4000-8000-000000000031' });
     expect(media.encodeRequests[0]).toMatchObject({ fps: 24, gifLoop: false });
     expect(media.muxRequests).toHaveLength(0);
     expect(result).toMatchObject({ completedFrames: 24, outputPath: '/output.gif' });
