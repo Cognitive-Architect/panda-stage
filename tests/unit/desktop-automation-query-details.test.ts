@@ -6,6 +6,7 @@ import { selectionStore } from '../../src/renderer/stores/selectionStore';
 import { shotStore } from '../../src/renderer/stores/shotStore';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
 import { adaptivePartsFixture } from '../helpers/adaptivePartsFixtures';
+import { buildVectorSkinFixture, withVectorSkin, withVectorSkinClip } from '../helpers/vectorSkinFixtures';
 import { buildProject, buildProjectWithAnimation, IDS } from './domain/testProject';
 
 const fixtureId = (id: number) => `72900000-0000-4000-8000-${String(id).padStart(12, '0')}`;
@@ -18,6 +19,23 @@ function query(target: unknown) {
 }
 
 afterEach(() => editorProjectStore.clear());
+
+it('reports evaluated vector skin deformation only at the addressed time without changing the project', () => {
+  const fixture = buildVectorSkinFixture();
+  const { project, skin } = withVectorSkin(fixture);
+  const { shotId, layerId, boneIds } = fixture;
+  const posed = new CharacterBoneService().applyBonePose(withVectorSkinClip(project, fixture),
+    { shotId, layerId, boneId: boneIds[1], timeMs: 1000 }, { 'transform.rotationDeg': 38 });
+  editorProjectStore.open('C:/example/skin.pandastage', posed);
+  const before = editorProjectStore.getSnapshot();
+  const read = (timeMs: number) => query({ kind: 'vector-skin-status', shotId, layerId, timeMs });
+  for (const timeMs of [0, 1000]) {
+    expect(read(timeMs)).toMatchObject({ ok: true, data: { total: 1, items: [{ skinId: skin.id, boneIds,
+      partId: fixture.sleevePartId, requiresAnimationClip: false, status: { deformed: timeMs === 1000 } }] } });
+  }
+  expect(read(1)).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+  expect(editorProjectStore.getSnapshot()).toBe(before);
+});
 
 it('paginates explicit Shot dialogues, events, audio and track summaries without navigating or editing', () => {
   const shotId = fixtureId(3);

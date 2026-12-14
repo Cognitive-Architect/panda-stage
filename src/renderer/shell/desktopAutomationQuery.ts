@@ -7,6 +7,7 @@ import { readDesktopGraphicNodeState } from './desktopAutomationGraphicNodeAutho
 import { summarizeDesktopLayerVisual } from './desktopAutomationLayerVisual';
 import { listDesktopGraphics, queryDesktopGraphicNodes } from './desktopAutomationGraphic';
 import { CharacterEndEffectorLockService } from '../../domain/services/CharacterEndEffectorLockService';
+import { CharacterVectorSkinService } from '../../domain/services/CharacterVectorSkinService';
 import { evaluateShotAtTime } from '../../domain/evaluate-shot-at-time';
 import { resolveCharacterArmChains, resolveCharacterPartVisualSource, resolveExpressionVisualSource, type Character } from '../../domain/models/character';
 import type { Asset } from '../../domain/models/asset';
@@ -154,6 +155,15 @@ export function queryDesktopProject(sessionId: string, target: QueryTarget): Des
   const ok = (data: Record<string, unknown>): DesktopAutomationResult => ({ ok: true, data: { ...identity, ...data } });
   switch (target.kind) {
     case 'subtitle-styles': return ok(projectPage(project.subtitleStyles, target, style => style.name, style => style));
+    case 'vector-skin-status':
+      try {
+        const rows = new CharacterVectorSkinService().describe(project, target);
+        return ok(projectPage(rows, target, row => row.partName, ({ skin, ...detail }) => ({
+          ...detail, skinId: skin.id, boneIds: skin.boneIds,
+        })));
+      } catch (error) {
+        return { ok: false, code: 'COMMAND_FAILED', message: error instanceof Error ? error.message : 'Skin unavailable.' };
+      }
     case 'face-motion':
     case 'bone-motion':
       try { return ok(readNodeMotion(project, target)); }
