@@ -1,4 +1,4 @@
-import { FlaGraphicTransformEasingSchema } from '../domain/models/flaGraphicTimeline';
+import { FlaGraphicTransformEasingSchema } from '../domain/models/flaGraphicTimelineSchema';
 import { FlaGraphicTextValueSchema } from '../domain/models/flaGraphicInstanceText';
 import { LayerCoverageMaskTargetsSchema } from '../domain/models/layerCoverageMask';
 import { LayerVisualEffectsSchema } from '../domain/models/layerVisualEffects';
