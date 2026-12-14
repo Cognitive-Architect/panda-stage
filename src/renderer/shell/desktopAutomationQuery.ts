@@ -282,6 +282,14 @@ export function queryDesktopProject(sessionId: string, target: QueryTarget): Des
     return ok({ shotId: shot.id, layerId: layer.id, timeMs: target.timeMs, timeDomain: 'shot-local',
       locks: new CharacterEndEffectorLockService().describeLocks(project, target) });
   }
+  if (target.kind === 'parent-keys') {
+    return ok({ shotId: shot.id, layerId: layer.id, timeDomain: 'shot-local',
+      baseParentLayerId: layer.parentLayerId ?? null, baseAttachment: layer.parentAttachment?.target ?? null,
+      ...projectPage(layer.parentKeys ?? [], target, key => String(key.timeMs), key => ({
+        timeMs: key.timeMs, parentLayerId: key.parentLayerId, target: key.parentAttachment?.target ?? null,
+        depthMode: key.depthMode ?? null,
+      })) });
+  }
   if (target.kind === 'layer-tracks') {
     return ok({ shotId: shot.id, layerId: layer.id, timeDomain: 'shot-local',
       ...projectPage(layer.shotMotion?.tracks ?? [], target, track => track.property,

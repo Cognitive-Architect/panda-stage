@@ -113,3 +113,42 @@ it('changes base parenting at the given Shot time without moving pixels or overw
   expect(editorProjectStore.undo()).toBe(true);
   expect(layerNow(IDS.layerChar)).toMatchObject({ parentLayerId: IDS.layerAsset, parentKeys: keys });
 });
+
+it('creates and binds a controller atomically, then manages handoff keys without changing base parenting', () => {
+  const active = open(buildProject());
+  const { edit } = active;
+  const initial = editorProjectStore.getSnapshot();
+  const make = (childLayerIds: string[]) => edit({ name: 'layer.controller.create-and-bind', shotId: IDS.shot, timeMs: 500, childLayerIds });
+  expect(make([IDS.layerAsset, IDS.layerBg])).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+  expect(editorProjectStore.getSnapshot()).toBe(initial);
+  const formalPose = (id: string, time: number) => evaluatedLayerWorldMatrix(evaluateShotAtTime(projectNow().shots[0]!, time, projectNow())
+    .layers.find(item => item.id === id)!);
+  const before = [formalPose(IDS.layerAsset, 500), formalPose(IDS.layerChar, 500)];
+  const created = make([IDS.layerAsset, IDS.layerChar]);
+  if (!created.ok) throw new Error(created.message);
+  const controllerId = String(created.data.layerId);
+  expect(layerNow(controllerId).source.kind).toBe('control');
+  expect(layerNow(IDS.layerAsset).parentLayerId).toBe(controllerId);
+  expect(layerNow(IDS.layerChar).parentLayerId).toBe(controllerId);
+  const after = [formalPose(IDS.layerAsset, 500), formalPose(IDS.layerChar, 500)];
+  for (let i = 0; i < before.length; i++) {
+    Object.values(after[i]!).forEach((value, axis) => expect(value).toBeCloseTo(Object.values(before[i]!)[axis]!, 9));
+  }
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+  const key = (changes: unknown) => edit({ name: 'layer.edit', shotId: IDS.shot, layerId: IDS.layerChar, edit: changes });
+  expect(key({ kind: 'parent-key.set', timeMs: 800, parentLayerId: null })).toMatchObject({ ok: true, data: {
+    parentKeys: [{ timeMs: 792, parentLayerId: null }],
+  } });
+  expect(key({ kind: 'parent-key.move', fromTimeMs: 792, toTimeMs: 1000 })).toMatchObject({ ok: true, data: {
+    parentKeys: [{ timeMs: 1000, parentLayerId: null }],
+  } });
+  const details = executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse(request({
+    name: 'query', target: { kind: 'parent-keys', shotId: IDS.shot, layerId: IDS.layerChar },
+  })), () => false);
+  expect(details).toMatchObject({ ok: true, data: { timeDomain: 'shot-local', baseParentLayerId: controllerId,
+    items: [{ timeMs: 1000, parentLayerId: null }] } });
+  expect(key({ kind: 'parent-key.remove', timeMs: 1000 })).toMatchObject({ ok: true, data: { parentKeys: [] } });
+  expect(layerNow(IDS.layerChar).parentLayerId).toBe(controllerId);
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(layerNow(IDS.layerChar).parentKeys).toMatchObject([{ timeMs: 1000, parentLayerId: null }]);
+});

@@ -476,7 +476,7 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       const change = editorProjectStore.editProjectWithResult<ReturnType<typeof applyDesktopReusableResource>['value']>(project => applyDesktopReusableResource(project, command), '编辑复用资源');
       return outcome(current.revision, { command: command.name, ...change.value });
     }
-    if (command.name === 'layer.place' || command.name === 'layer.edit' || command.name === 'shot.edit' || command.name === 'shot.from-template') {
+    if (command.name === 'layer.place' || command.name === 'layer.edit' || command.name === 'layer.controller.create-and-bind' || command.name === 'shot.edit' || command.name === 'shot.from-template') {
       const change = editorProjectStore.editProjectWithResult(project => applyDesktopStagingEdit(project, command,
         assetId => editorProjectStore.assertAssetNotDeleting(assetId)));
       return outcome(current.revision, { command: command.name, ...change.value });

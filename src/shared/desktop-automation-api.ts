@@ -32,7 +32,7 @@ import { ExportPreparationCameraModeSchema, ExportScopeSchema, PngSequenceOption
 import { AnimationBezierSchema, AnimationCurveSchema, AnimationInterpolationSchema, AnimationPropertySchema, TransformAnimationPropertySchema } from '../domain/models/animationKeys';
 import { AnimationTargetRefSchema } from '../domain/models/animationCore';
 import { ExportPreferencesSchema } from '../domain/models/exportPreferences';
-import { AnimationPlaybackSchema, CharacterEndEffectorLockSchema, LayerDepthSchema, CharacterPartInstanceAdjustmentSchema, LayerAttachmentTargetSchema } from '../domain/models/layer';
+import { AnimationPlaybackSchema, CharacterEndEffectorLockSchema, LayerDepthSchema, CharacterPartInstanceAdjustmentSchema, LayerAttachmentTargetSchema, LayerParentKeyDepthModeSchema } from '../domain/models/layer';
 import { FLA_GRAPHIC_STRUCTURE_MAX_DEPTH, FlaStructureMatrixV1Schema } from '../domain/models/flaGraphicStructure';
 import { SubtitleStyleOverrideSchema } from '../domain/models/subtitle';
 import { MouthCueStateSchema } from '../domain/models/timeline-event';
@@ -165,6 +165,7 @@ const QueryTargetSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('timeline-events'), shotId: z.uuid(), layerId: z.uuid().optional(), ...QueryPage, ...QueryWindow }),
   z.strictObject({ kind: z.literal('layer-visual'), shotId: z.uuid(), layerId: z.uuid(), timeMs: TimeMsSchema.optional() }),
   z.strictObject({ kind: z.literal('character-locks'), shotId: z.uuid(), layerId: z.uuid(), timeMs: TimeMsSchema }),
+  z.strictObject({ kind: z.literal('parent-keys'), shotId: z.uuid(), layerId: z.uuid(), ...QueryPage }),
   z.strictObject({ kind: z.literal('layer-tracks'), shotId: z.uuid(), layerId: z.uuid(), ...QueryPage }),
   z.strictObject({ kind: z.literal('track-keys'), shotId: z.uuid(), layerId: z.uuid(),
     trackTarget: AnimationTargetRefSchema, property: AnimationPropertySchema, ...QueryPage, ...QueryWindow }),
@@ -465,6 +466,8 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     templateId: z.uuid(), title: ShotTitleSchema.optional(), durationMs: TimeMsSchema.min(SHOT_MIN_DURATION_MS).optional() }),
   z.strictObject({ name: z.literal('layer.place'), ...GuardedScene, source: LayerPlacementSchema,
     position: z.strictObject({ x: z.number().finite(), y: z.number().finite() }).optional() }),
+  z.strictObject({ name: z.literal('layer.controller.create-and-bind'), ...GuardedScene,
+    childLayerIds: z.array(z.uuid()).min(1).max(100), timeMs: TimeMsSchema }),
   z.strictObject({ name: z.literal('layer.edit'), ...GuardedScene, layerId: z.uuid(), edit: z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('rename'), title: ShotTitleSchema }),
     z.strictObject({ kind: z.literal('lock'), locked: z.boolean() }),
@@ -472,6 +475,11 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     z.strictObject({ kind: z.literal('parent'), scope: z.literal('base'), parentLayerId: z.uuid().nullable(),
       timeMs: TimeMsSchema, target: LayerAttachmentTargetSchema.optional() })
       .refine(edit => edit.parentLayerId !== null || edit.target === undefined, 'A detached Layer cannot specify an attachment target.'),
+    z.strictObject({ kind: z.literal('parent-key.set'), parentLayerId: z.uuid().nullable(), timeMs: TimeMsSchema,
+      target: LayerAttachmentTargetSchema.optional(), depthMode: LayerParentKeyDepthModeSchema.optional() })
+      .refine(edit => edit.parentLayerId !== null || edit.target === undefined, 'A detached key cannot specify an attachment target.'),
+    z.strictObject({ kind: z.literal('parent-key.move'), fromTimeMs: TimeMsSchema, toTimeMs: TimeMsSchema }),
+    z.strictObject({ kind: z.literal('parent-key.remove'), timeMs: TimeMsSchema }),
     z.strictObject({ kind: z.literal('reorder'), order: z.enum(['forward', 'backward', 'front', 'back']) }),
     z.strictObject({ kind: z.literal('delete'), timeMs: TimeMsSchema }),
     z.strictObject({ kind: z.literal('transform'), scope: z.literal('base'), mode: z.enum(['absolute', 'relative']),
