@@ -33,7 +33,9 @@ import {
   withFlaShapeTweenHintDraftPick,
 } from '../../src/renderer/features/canvas/flaShapeTweenHintAuthoring';
 import { FlaGraphicStructureProjection } from '../../src/renderer/features/canvas/FlaGraphicStructureProjection';
-import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
+import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
+import { editorProjectStore, EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { LayerStore } from '../../src/renderer/stores/layerStore';
 import { selectionStore } from '../../src/renderer/stores/selectionStore';
 import { buildProjectWithAnimation, IDS } from './domain/testProject';
@@ -759,4 +761,41 @@ describe('canvas hint gesture commits through the one Project store (#1489)', ()
       draggedTrack.to.contours,
     );
   });
+});
+
+
+it('authors prepared regions and Shape Tween timing through the formal desktop contract', () => {
+  const fixture = buildHintProject();
+  editorProjectStore.open('D:/verify/graphic-shape.pandastage', fixture.project);
+  const sessionId = '20900000-0000-4000-8000-000000000001';
+  const session = { sessionId, projectId: fixture.project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+  const address = { shotId: fixture.shotId, layerId: fixture.layerId, animationId: GRAPHIC_ID, frameOrdinal: 0, nodePath: [...SHAPE_PATH] };
+  const run = (command: unknown) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+    requestId: sessionId, sessionId, appVersion: '0.1.0', deadlineMs: Date.now() + 5000, command,
+  }), () => false);
+  const author = (edit: unknown) => run({ name: 'graphic.shape.edit', session, ...address,
+    expectedRevision: editorProjectStore.getSnapshot()!.revision, edit });
+  const query = (scope: 'instance' | 'definition') => run({ name: 'query', target: { kind: 'graphic-shape-state', ...address, scope } });
+  try {
+    const before = editorProjectStore.getSnapshot()!;
+    expect(query('definition')).toMatchObject({ ok: true, data: { geometryStatus: 'authored',
+      items: [expect.objectContaining({ regionRef: SQUARE.regionRef })], tweens: [{ tweenId: fixture.tweenId, endTimeMs: 1000 }] } });
+    const fill = { kind: 'fill', scope: 'definition', regionRef: SQUARE.regionRef, color: '#234567' };
+    expect(author(fill)).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+    expect(author({ ...fill, internalTimeMs: 500 })).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    expect(author({ ...fill, internalTimeMs: 0 })).toMatchObject({ ok: true, data: { changed: true } });
+    const current = editorProjectStore.getSnapshot()!.project;
+    const track = findDefinition(current).structure?.shapeTweenTracks?.[0];
+    expect(track?.from.fill).toMatchObject({ color: '#234567' });
+    expect(track?.to.fill).toEqual(findDefinition(before.project).structure?.shapeTweenTracks?.[0]?.to.fill);
+    expect(author({ ...fill, scope: 'instance', color: '#dd8844' })).toMatchObject({ ok: true, data: { changed: true } });
+    expect(query('instance')).toMatchObject({ ok: true, data: { items: [{ color: '#DD8844' }] } });
+    expect(query('definition')).toMatchObject({ ok: true, data: { items: [{ color: '#234567' }] } });
+    expect(author({ kind: 'tween.update', scope: 'definition', tweenId: fixture.tweenId, endTimeMs: 1500, easing: 'ease' }))
+      .toMatchObject({ ok: true, data: { tweens: [{ tweenId: fixture.tweenId, endTimeMs: 1500, easing: 'ease' }] } });
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(3);
+    expect(editorProjectStore.undo()).toBe(true);
+    expect(query('definition')).toMatchObject({ ok: true, data: { tweens: [{ endTimeMs: 1000 }] } });
+  } finally { editorProjectStore.clear(); }
 });

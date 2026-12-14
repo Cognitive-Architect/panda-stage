@@ -1,3 +1,4 @@
+import { FlaShapeTweenEasingSchema, FlaShapeTweenHintLocationSchema } from '../domain/models/flaShapeTween';
 import { FlaGraphicTransformEasingSchema } from '../domain/models/flaGraphicTimelineSchema';
 import { FlaGraphicTextValueSchema } from '../domain/models/flaGraphicInstanceText';
 import { LayerCoverageMaskTargetsSchema } from '../domain/models/layerCoverageMask';
@@ -96,6 +97,27 @@ const ScriptCommandShape = {
 };
 const GraphicNodePathSchema = z.array(z.string().trim().min(1).max(1_000)).min(1).max(FLA_GRAPHIC_STRUCTURE_MAX_DEPTH);
 const GraphicNodeTargetShape = { frameOrdinal: TimeMsSchema, nodePath: GraphicNodePathSchema };
+const GraphicShapeRegion = { regionRef: z.string().trim().min(1).max(128), internalTimeMs: TimeMsSchema.optional() };
+const GraphicShapeTweenId = z.string().trim().min(1).max(128);
+const GraphicShapeScope = z.enum(['instance', 'definition']);
+const GraphicShapeTweenEditSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('fill'), scope: GraphicShapeScope, ...GraphicShapeRegion,
+    color: z.string().regex(/^#[0-9a-f]{6}$/iu), opacity: z.number().min(0).max(1).optional() }),
+  z.strictObject({ kind: z.literal('opacity'), scope: GraphicShapeScope, ...GraphicShapeRegion, opacity: z.number().min(0).max(1) }),
+  z.strictObject({ kind: z.literal('stroke-width'), scope: GraphicShapeScope, ...GraphicShapeRegion, lineWidth: z.number().positive().max(10_000) }),
+  z.strictObject({ kind: z.literal('vertex'), scope: GraphicShapeScope, ...GraphicShapeRegion,
+    target: z.strictObject({ contourIndex: TimeMsSchema.max(511), commandIndex: TimeMsSchema.max(19_999),
+      pointKind: z.enum(['anchor', 'q-control', 'c1', 'c2']) }), x: z.number().finite(), y: z.number().finite() }),
+  z.strictObject({ kind: z.literal('tween.create'), scope: z.literal('definition'), regionRef: GraphicShapeRegion.regionRef,
+    startTimeMs: TimeMsSchema, durationMs: TimeMsSchema.positive(), easing: FlaShapeTweenEasingSchema.optional() }),
+  z.strictObject({ kind: z.literal('tween.update'), scope: z.literal('definition'), tweenId: GraphicShapeTweenId,
+    startTimeMs: TimeMsSchema.optional(), endTimeMs: TimeMsSchema.optional(), easing: FlaShapeTweenEasingSchema.optional() })
+    .refine(edit => edit.startTimeMs !== undefined || edit.endTimeMs !== undefined || edit.easing !== undefined, 'Provide a tween timing or easing change.'),
+  z.strictObject({ kind: z.literal('tween.remove'), scope: z.literal('definition'), tweenId: GraphicShapeTweenId }),
+  z.strictObject({ kind: z.literal('tween.hint.add'), scope: z.literal('definition'), tweenId: GraphicShapeTweenId,
+    from: FlaShapeTweenHintLocationSchema, to: FlaShapeTweenHintLocationSchema }),
+  z.strictObject({ kind: z.literal('tween.hint.remove'), scope: z.literal('definition'), tweenId: GraphicShapeTweenId, hintId: GraphicShapeTweenId }),
+]);
 const GraphicNodeSourceSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('media-asset'), assetId: z.uuid() }),
   z.strictObject({ kind: z.literal('graphic-node'), animationId: z.uuid(), ...GraphicNodeTargetShape }),
@@ -129,6 +151,8 @@ const QueryTargetSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('asset'), assetId: z.uuid() }),
   z.strictObject({ kind: z.literal('asset-references'), assetId: z.uuid(), ...QueryPage }),
   z.strictObject({ kind: z.literal('graphics'), ...QueryPage }),
+  z.strictObject({ kind: z.literal('graphic-shape-state'), shotId: z.uuid(), layerId: z.uuid(), animationId: z.uuid(),
+    ...GraphicNodeTargetShape, scope: GraphicShapeScope, ...QueryPage }),
   z.strictObject({ kind: z.literal('graphic-node-state'), shotId: z.uuid(), layerId: z.uuid(), animationId: z.uuid(),
     ...GraphicNodeTargetShape, keyOffset: TimeMsSchema.optional(), keyLimit: z.number().int().min(1).max(100).optional() }),
   z.strictObject({ kind: z.literal('graphic-nodes'), animationId: z.uuid(), frameOrdinal: TimeMsSchema,
@@ -606,6 +630,8 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
       z.strictObject({ kind: z.literal('bind-part'), partId: z.uuid().nullable() }),
       z.strictObject({ kind: z.literal('delete') }),
     ]) }),
+  z.strictObject({ name: z.literal('graphic.shape.edit'), ...GuardedScene, layerId: z.uuid(), animationId: z.uuid(),
+    ...GraphicNodeTargetShape, edit: GraphicShapeTweenEditSchema }),
   z.strictObject({ name: z.literal('graphic.node.author'), ...GuardedScene, layerId: z.uuid(), animationId: z.uuid(),
     ...GraphicNodeTargetShape,
     edit: z.discriminatedUnion('kind', [

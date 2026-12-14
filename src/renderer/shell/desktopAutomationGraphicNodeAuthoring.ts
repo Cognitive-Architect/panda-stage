@@ -8,7 +8,7 @@ type Command = DesktopAutomationRendererRequest['command'];
 type Write = Extract<Command, { name: 'graphic.node.author' }>;
 type Read = Extract<Extract<Command, { name: 'query' }>['target'], { kind: 'graphic-node-state' }>;
 
-function resolveNode(project: Project, address: Read | Write) {
+export function resolveDesktopGraphicNode(project: Project, address: Pick<Read, 'shotId' | 'layerId' | 'animationId' | 'frameOrdinal' | 'nodePath'>) {
   const { shotId, layerId, animationId, frameOrdinal, nodePath } = address;
   const layer = project.shots.find(item => item.id === shotId)?.layers.find(item => item.id === layerId);
   const definition = project.animations.find(item => item.id === animationId);
@@ -23,7 +23,7 @@ function resolveNode(project: Project, address: Read | Write) {
 
 export function readDesktopGraphicNodeState(project: Project, input: Read) {
   const { shotId, layerId, animationId, frameOrdinal, nodePath, keyOffset = 0, keyLimit = 25 } = input;
-  const { node, layer, structure } = resolveNode(project, input);
+  const { node, layer, structure } = resolveDesktopGraphicNode(project, input);
   const target = resolveFlaGraphicTimelineTarget(structure, frameOrdinal, nodePath);
   const keys = target?.timeline?.tracks.find(track => track.trackId === target.trackId)?.keyframes ?? [];
   const text = node.type === 'opaque' && node.opaqueKind === 'text' ? node.editableText?.runs[0].characters : undefined;
@@ -41,7 +41,7 @@ export function readDesktopGraphicNodeState(project: Project, input: Read) {
 
 export function applyDesktopGraphicNodeAuthoring(project: Project, command: Write) {
   const { shotId, layerId, animationId, frameOrdinal, nodePath, edit } = command;
-  const { layer, node, structure } = resolveNode(project, command);
+  const { layer, node, structure } = resolveDesktopGraphicNode(project, command);
   if (layer.locked) throw new Error('The Graphic instance is locked.');
   const service = new LayerService();
   const address = [shotId, layerId, frameOrdinal, nodePath] as const;
