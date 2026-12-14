@@ -177,7 +177,12 @@ function stopAndSelect(
   ) => void,
 ): void {
   event.cancelBubble = true;
-  onSelect(layerId, undefined, extractSelectionModifiers(event));
+  const modifiers = extractSelectionModifiers(event);
+  if (modifiers) {
+    onSelect(layerId, undefined, modifiers);
+  } else {
+    onSelect(layerId);
+  }
 }
 
 /** Resolve the actual Konva Part target, not a bounding-box guess or list ordinal. */
@@ -411,9 +416,19 @@ export function SelectableLayer({
     } else if (characterMotion && node?.motion === 'character-clip-v3') {
       characterMotion.select(node.id);
     } else if (node) {
-      onSelect(layer.id, node.id, extractSelectionModifiers(event));
+      const modifiers = extractSelectionModifiers(event);
+      if (modifiers) {
+        onSelect(layer.id, node.id, modifiers);
+      } else {
+        onSelect(layer.id, node.id);
+      }
     } else {
-      onSelect(layer.id, undefined, extractSelectionModifiers(event));
+      const modifiers = extractSelectionModifiers(event);
+      if (modifiers) {
+        onSelect(layer.id, undefined, modifiers);
+      } else {
+        onSelect(layer.id);
+      }
     }
   };
   const renderPart = ({
