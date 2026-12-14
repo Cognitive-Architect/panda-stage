@@ -114,7 +114,7 @@ function makeBaseTwoShotProject(): Project {
   const shot1 = base.shots[0]!;
   const styleId = shot1.defaultSubtitleStyleId;
   const assetLayer = shot1.layers.find((l) => l.id === BASE_IDS.layerAsset)!;
-  const g1 = makeGraphicAnimation(EXTRA.anim1, 'Anim1', BASE_IDS.assetProp, 3, '93000000-0000-4000-8000-');
+  const g1 = makeGraphicAnimation(EXTRA.anim1, 'Anim1', BASE_IDS.assetBg, 3, '93000000-0000-4000-8000-');
   const g2 = makeGraphicAnimation(EXTRA.anim2, 'Anim2', EXTRA.img2, 1, '94000000-0000-4000-8000-');
   const node0Path = flaGraphicInstanceNodePathKey(['node-0']);
 

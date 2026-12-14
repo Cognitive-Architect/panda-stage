@@ -567,8 +567,9 @@ export function bakeControllerRangeToKeyframes(
       ]),
     );
 
-    if (controllerPose.expressionId && formalLayer?.expressionId) {
-      sampledExpressions.push({ timeMs: t, expressionId: formalLayer.expressionId });
+    const resolvedExprId = formalLayer?.currentExpressionId ?? controllerPose.expressionId;
+    if (controllerPose.expressionId && resolvedExprId) {
+      sampledExpressions.push({ timeMs: t, expressionId: resolvedExprId });
     }
 
     for (const entry of controllerPose.values) {

@@ -1078,12 +1078,12 @@ export function propagateEquivalentSceneOverride(
     const sourceCast = sourceDraft.cast[correction.sourceCastIndex];
     if (!sourceCast) return { overrides: currentOverrides, propagatedCount: 0 };
     const nameKey = normalizeSceneResourceName(sourceCast.name);
-    const exprKey = sourceCast.expression ? normalizeSceneResourceName(sourceCast.expression) : '';
+    const exprKey = sourceCast.expressionName ? normalizeSceneResourceName(sourceCast.expressionName) : '';
     const exceptions = new Set(correction.localExceptionKeys ?? []);
     for (const draft of drafts) {
       draft.cast.forEach((cast, castIndex) => {
         if (normalizeSceneResourceName(cast.name) !== nameKey) return;
-        const candExpr = cast.expression ? normalizeSceneResourceName(cast.expression) : '';
+        const candExpr = cast.expressionName ? normalizeSceneResourceName(cast.expressionName) : '';
         if (candExpr !== exprKey) return;
         const itemKey = `${draft.index}:${castIndex}`;
         const isSource =

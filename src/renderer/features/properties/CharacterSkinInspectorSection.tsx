@@ -164,7 +164,7 @@ export function CharacterSkinInspectorSection({
           </select>
           {compatibility ? (
             <span data-testid="character-swap-compatibility">
-              兼容性：{compatibility.tier}
+              兼容性：{compatibility.grade}
             </span>
           ) : null}
           <Button

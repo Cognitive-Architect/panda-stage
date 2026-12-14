@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  ShotService,
   planAutoScenes,
   partitionScenePlanExceptions,
   propagateEquivalentSceneOverride,
@@ -48,7 +49,7 @@ describe('R002: Repeat Last semantics, shortcut separation, Genesis rules & equi
     const project = buildProject();
     const editor = new EditorProjectStore();
     editor.open('D:/tmp/r002.pandastage', project);
-    const shots = new ShotStore(editor);
+    const shots = new ShotStore(editor, new ShotService());
     shots.select(IDS.shot);
     const selection = new LayerSelectionStore(editor, shots);
     const repeat = new RepeatCommandStore(editor, shots, selection);

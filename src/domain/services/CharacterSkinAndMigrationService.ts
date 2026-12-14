@@ -964,9 +964,13 @@ export function replaceCharacterDefinitionInPlace(
       if (mappedPart) nextEvents.push({ ...ev, partId: mappedPart });
       else parkedActionAndAttachEvents.push(ev);
     } else if (ev.type === 'character-skin') {
-      const mappedSkin = resolveSkinId(ev.skinId);
-      if (mappedSkin) nextEvents.push({ ...ev, skinId: mappedSkin });
-      else parkedSkinEvents.push(ev);
+      if (ev.skinId === null) {
+        nextEvents.push(ev);
+      } else {
+        const mappedSkin = resolveSkinId(ev.skinId);
+        if (mappedSkin) nextEvents.push({ ...ev, skinId: mappedSkin });
+        else parkedSkinEvents.push(ev);
+      }
     } else {
       nextEvents.push(ev);
     }
@@ -1205,7 +1209,7 @@ export function restoreParkedRigDataOnCharacter(
   const validSkinIds = new Set(targetChar.mode !== 'composite' ? (targetChar.skins ?? []).map((s) => s.id) : []);
 
   let restoredCount = 0;
-  let nextLayer: Layer = structuredClone(layer);
+  const nextLayer: Layer = structuredClone(layer);
   const nextEvents: Shot['timelineEvents'] = [...shot.timelineEvents];
   const existingEventIds = new Set(nextEvents.map((e) => e.id));
   const remainingRecords: NonNullable<Layer['parkedRigPerformance']>[] = [];
@@ -1359,7 +1363,7 @@ export function restoreParkedRigDataOnCharacter(
     if (rem.skinEvents) {
       const stillSkinEv = [];
       for (const ev of rem.skinEvents) {
-        if (validSkinIds.has(ev.skinId) && !existingEventIds.has(ev.id)) {
+        if ((ev.skinId === null || validSkinIds.has(ev.skinId)) && !existingEventIds.has(ev.id)) {
           nextEvents.push(ev);
           existingEventIds.add(ev.id);
           restoredCount += 1;

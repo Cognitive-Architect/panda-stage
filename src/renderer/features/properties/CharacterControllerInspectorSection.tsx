@@ -102,20 +102,53 @@ export function CharacterControllerInspectorSection({
             从姿态生成 1D 控制器
           </Button>
         ) : null}
-        {builtins.length > 0 && !controllers.some((c) => c.name === builtins[0]!.name) ? (
+        {builtins.length > 0 && !controllers.some((c) => c.builtinKind === builtins[0]!.builtinKind) ? (
           <Button
             type="button"
             variant="secondary"
             disabled={locked}
             data-testid="controller-add-builtin"
-            onClick={() =>
-              commit(`启用内置控制器：${builtins[0]!.name}`, () => ({
-                project: upsertCharacterController(project, character.id, builtins[0]!),
-                message: `已启用内置控制器「${builtins[0]!.name}」。`,
-              }))
-            }
+            onClick={() => {
+              const s = builtins[0]!;
+              const newId = globalThis.crypto.randomUUID();
+              const isExpr = s.builtinKind === 'expression-dial';
+              const samples = isExpr
+                ? s.targetIds.map((exprId, idx) => ({
+                    id: globalThis.crypto.randomUUID(),
+                    x: s.targetIds.length > 1 ? idx / (s.targetIds.length - 1) : 0,
+                    expressionId: exprId,
+                  }))
+                : [
+                    {
+                      id: globalThis.crypto.randomUUID(),
+                      x: -1,
+                      bones: Object.fromEntries(
+                        s.targetIds.map((boneId) => [boneId, { offsetX: 0, offsetY: 0, rotationDeg: -30, scaleX: 1, scaleY: 1 }]),
+                      ),
+                    },
+                    {
+                      id: globalThis.crypto.randomUUID(),
+                      x: 1,
+                      bones: Object.fromEntries(
+                        s.targetIds.map((boneId) => [boneId, { offsetX: 0, offsetY: 0, rotationDeg: 30, scaleX: 1, scaleY: 1 }]),
+                      ),
+                    },
+                  ];
+              commit(`启用内置控制器：${s.label}`, () => ({
+                project: upsertCharacterController(project, character.id, {
+                  id: newId,
+                  name: s.label,
+                  builtinKind: s.builtinKind,
+                  dimension: s.dimension,
+                  xRange: { min: isExpr ? 0 : -1, max: 1, defaultValue: 0 },
+                  samples,
+                  priority: controllers.length,
+                }),
+                message: `已启用内置控制器「${s.label}」。`,
+              }));
+            }}
           >
-            启用「{builtins[0]!.name}」
+            启用「{builtins[0]!.label}」
           </Button>
         ) : null}
       </div>

@@ -1,5 +1,9 @@
-import { describe, expect, it } from 'vitest';
+import { mkdtemp, rm } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
 import {
+  LayerService,
   PROJECT_SCHEMA_VERSION,
   ProjectSchema,
   applyScopedBatchPropertyEdit,
@@ -10,8 +14,6 @@ import {
   editDialogueAnchor,
   evaluateShotAtTime,
   extractSharedSceneFromShot,
-  migrateProject,
-  recordLocalOverrideOnLinkedShot,
   resizeShotDurationNonDestructive,
   resolveLayerVisualParts,
   rippleAdjustDialogueDuration,
@@ -23,8 +25,18 @@ import {
   upsertCharacterSkinEvent,
   upsertProjectRule,
 } from '../../src/domain';
+import { evaluateFormalExportFrame } from '../../src/export-renderer/evaluateExportShotAtTime';
+import { ProjectService } from '../../src/main/services/ProjectService';
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { buildDialogueSubtitleCues } from '../../src/shared/preview/dialogue-subtitle';
 import { buildBoneFixture, withBones } from '../helpers/boneTreeFixtures';
+
+const tempRoots: string[] = [];
+afterEach(async () => {
+  for (const root of tempRoots.splice(0)) {
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 const BONE_ARM = '00000000-0000-4000-8000-000000009001';
 const POSE_DOWN = '00000000-0000-4000-8000-000000009011';
@@ -37,8 +49,8 @@ const DIALOGUE_1 = '00000000-0000-4000-8000-000000009031';
 const EV_ANCHORED = '00000000-0000-4000-8000-000000009032';
 const RULE_ALIAS = '00000000-0000-4000-8000-000000009041';
 
-describe('C02 Joint Integration (U19 Save/Reopen & U20 Formal Eval/Visual Pipeline)', () => {
-  it('U19/U20: combines A–G in one multi-shot project, survives JSON save/reopen/migrate, and evaluates identically for preview & export', () => {
+describe('C02 Joint Integration (U19 Disk Save/Reopen & U20 Formal Eval/Export Parity)', () => {
+  it('U19/U20: combines A–G in one multi-shot project, survives real ProjectService disk save/reopen, auto-tracks SharedScene overrides on ordinary edits, and evaluates identically in Stage & Formal Export', async () => {
     const fixture = buildBoneFixture();
     const baseWithBones = withBones(fixture.project, fixture.characterId, [
       { id: BONE_ARM, name: 'right-arm', parentBoneId: null, restLocal: { x: 0, y: 0, rotationDeg: 0 } },
@@ -222,23 +234,38 @@ describe('C02 Joint Integration (U19 Save/Reopen & U20 Formal Eval/Visual Pipeli
     });
     project = upsertCharacterSkinEvent(project, shot1.id, fixture.layerId, 1000, SKIN_WINTER).project;
 
-    // --- U19: Save -> JSON round-trip -> migrateProject -> Reopen in fresh EditorProjectStore ---
-    const json = JSON.stringify(project);
-    const reopened = migrateProject(JSON.parse(json));
+    // --- U19: Real disk ProjectService.create -> save -> open -> Reopen in fresh EditorProjectStore ---
+    const tempDir = await mkdtemp(path.join(os.tmpdir(), 'panda-c02-u19-'));
+    tempRoots.push(tempDir);
+    const projectService = new ProjectService();
+    const projectRoot = path.join(tempDir, 'u19-u20-joint.pandastage');
+    const createdDoc = await projectService.create(projectRoot, { name: project.name });
+    const persistedProject = ProjectSchema.parse({ ...project, id: createdDoc.project.id });
+    await projectService.save(projectRoot, persistedProject);
+    const reopenedDoc = await projectService.open(projectRoot);
+    const reopened = reopenedDoc.project;
     expect(reopened.schemaVersion).toBe(PROJECT_SCHEMA_VERSION);
 
     const editor = new EditorProjectStore();
-    editor.open('D:/u19-u20-joint.pandastage', reopened);
+    editor.open(projectRoot, reopened);
 
-    // Verify all C02 relationships stay LIVE after save & reopen!
+    // Verify all C02 relationships stay LIVE after disk save & reopen!
     // 1. Cut C defaults & rules intact
     expect(reopened.projectDefaults?.shotDurationMs).toBe(5000);
     expect(reopened.projectRules).toHaveLength(1);
 
-    // 2. Cut D SharedScene still propagates after reopen (and honors local override on Shot 2!)
-    let live = recordLocalOverrideOnLinkedShot(reopened, shot2Id, shot2PropId, ['transform']);
+    // 2. Cut D SharedScene automatically records local override from an ORDINARY LayerService edit
+    //    via EditorProjectStore.commitProject (no manual recordLocalOverrideOnLinkedShot call!)
+    const layerService = new LayerService();
+    editor.updateProject(
+      layerService.updatePosition(editor.getSnapshot()!.project, shot2Id, shot2PropId, { x: 444, y: 333 }),
+      '拖动局部道具',
+    );
+    let live = editor.getSnapshot()!.project;
+    expect(live.shots[1]!.sharedSceneLink?.memberOverrides[propMember.memberId]).toContain('transform');
     live = updateSharedSceneMember(live, sceneId, propMember.memberId, { x: 888, opacity: 0.7 }).project;
     expect(live.shots[0]!.layers.find((l) => l.id === propLayer.id)!.x).toBe(888);
+    expect(live.shots[1]!.layers.find((l) => l.id === shot2PropId)!.x).toBe(444);
     expect(live.shots[1]!.layers.find((l) => l.id === shot2PropId)!.opacity).toBeCloseTo(0.7, 5);
 
     // 3. Cut E anchored event stayed at 1800ms (1300 + 500) and BGM stayed at 0..5000;
@@ -252,15 +279,26 @@ describe('C02 Joint Integration (U19 Save/Reopen & U20 Formal Eval/Visual Pipeli
     const restored = resizeShotDurationNonDestructive(trimmed, shot1.id, 5500).project;
     expect(restored.shots[0]!.timelineEvents.some((e) => e.id === EV_ANCHORED)).toBe(true);
 
-    // 4. Cut F & G formal evaluation + visual parts resolution (U20 preview/export single source of truth!)
+    // 4. Cut F & G formal evaluation + Formal Export frame parity (U20 single source of truth!)
     const evalShot1T500 = evaluateShotAtTime(restored.shots[0]!, 500, restored);
     const evalShot1T1500 = evaluateShotAtTime(restored.shots[0]!, 1500, restored);
+    const subtitleCues = buildDialogueSubtitleCues(restored.shots[0]!.dialogues);
+    const exportFrame500 = evaluateFormalExportFrame(restored, restored.shots[0]!, 500, subtitleCues);
+    const exportFrame1500 = evaluateFormalExportFrame(restored, restored.shots[0]!, 1500, subtitleCues);
+
     const charAt500 = evalShot1T500.layers.find((l) => l.id === fixture.layerId)!;
     const charAt1500 = evalShot1T1500.layers.find((l) => l.id === fixture.layerId)!;
+    const exportCharAt500 = exportFrame500.evaluatedShot.layers.find((l) => l.id === fixture.layerId)!;
+    const exportCharAt1500 = exportFrame1500.evaluatedShot.layers.find((l) => l.id === fixture.layerId)!;
 
-    // Controller at t=500ms -> -40 deg bone rotation; at t=1500ms -> -80 deg bone rotation!
+    // Controller at t=500ms -> -40 deg bone rotation; at t=1500ms -> -80 deg bone rotation (Stage === Export)!
     expect(
       charAt500.animationValues?.find(
+        (v) => v.target.kind === 'character-bone' && v.target.boneId === BONE_ARM,
+      )?.value,
+    ).toBeCloseTo(-40, 2);
+    expect(
+      exportCharAt500.animationValues?.find(
         (v) => v.target.kind === 'character-bone' && v.target.boneId === BONE_ARM,
       )?.value,
     ).toBeCloseTo(-40, 2);
@@ -269,12 +307,20 @@ describe('C02 Joint Integration (U19 Save/Reopen & U20 Formal Eval/Visual Pipeli
         (v) => v.target.kind === 'character-bone' && v.target.boneId === BONE_ARM,
       )?.value,
     ).toBeCloseTo(-80, 2);
+    expect(
+      exportCharAt1500.animationValues?.find(
+        (v) => v.target.kind === 'character-bone' && v.target.boneId === BONE_ARM,
+      )?.value,
+    ).toBeCloseTo(-80, 2);
+    expect(exportFrame500.subtitle?.text).toBe('大家早安！');
 
-    // Skin at t=500ms -> base part asset; at t=1500ms -> ASSET_WINTER via resolveLayerVisualParts!
+    // Skin at t=500ms -> base part asset; at t=1500ms -> ASSET_WINTER via resolveLayerVisualParts (Stage === Export)!
     expect(charAt500.activeSkinId).toBeNull();
+    expect(exportCharAt500.activeSkinId).toBeNull();
     expect(charAt1500.activeSkinId).toBe(SKIN_WINTER);
-    const visualAt500 = resolveLayerVisualParts(restored, restored.shots[0]!, charAt500, 500);
-    const visualAt1500 = resolveLayerVisualParts(restored, restored.shots[0]!, charAt1500, 1500);
+    expect(exportCharAt1500.activeSkinId).toBe(SKIN_WINTER);
+    const visualAt500 = resolveLayerVisualParts(restored, restored.shots[0]!, exportCharAt500, 500);
+    const visualAt1500 = resolveLayerVisualParts(restored, restored.shots[0]!, exportCharAt1500, 1500);
     expect(visualAt500.parts.find((p) => p.partId.includes(part0.partId))?.assetId).toBe(part0.assetId);
     expect(visualAt1500.parts.find((p) => p.partId.includes(part0.partId))?.assetId).toBe(ASSET_WINTER);
 
@@ -288,10 +334,11 @@ describe('C02 Joint Integration (U19 Save/Reopen & U20 Formal Eval/Visual Pipeli
       1000,
     );
     editor.updateProject(baked.project, '展开控制器动画');
-    expect(editor.history.getSnapshot().undoCount).toBe(1);
+    expect(editor.history.getSnapshot().undoCount).toBe(2);
 
     // Reference scanner protects shared scene & skin assets after reload
     expect(scanAssetReferences(baked.project, ASSET_WINTER).length).toBeGreaterThan(0);
+    expect(editor.undo()).toBe(true);
     expect(editor.undo()).toBe(true);
   });
 });
