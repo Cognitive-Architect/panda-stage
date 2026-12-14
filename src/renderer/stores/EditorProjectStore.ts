@@ -80,7 +80,7 @@ export class EditorProjectStore {
   private activeProjectInstanceId: number | null = null;
   private activeProjectOperation: ActiveEditorProjectOperation | null = null;
   private pendingCommitJson: { readonly project: Project; readonly json: string } | null = null;
-  private assetDeletion: { assetId: string } | null = null;
+  private assetDeletion: { readonly assetIds: ReadonlySet<string>; readonly primaryId: string } | null = null;
   private readonly listeners = new Set<Listener>();
 
   constructor(readonly history = new HistoryStore()) {}
@@ -282,14 +282,25 @@ export class EditorProjectStore {
   }
 
   beginAssetDelete(assetId: string): () => void {
+    return this.beginAssetDeleteBatch([assetId]);
+  }
+
+  beginAssetDeleteBatch(assetIds: readonly string[]): () => void {
     this.assertNoProjectOperation();
-    if (!this.requireSnapshot().project.assets.some(asset => asset.id === assetId)) {
-      throw new Error('找不到要删除的素材。');
+    const uniqueIds = [...new Set(assetIds)];
+    if (uniqueIds.length === 0) {
+      throw new Error('请先选择要删除的素材。');
+    }
+    const projectAssets = this.requireSnapshot().project.assets;
+    for (const assetId of uniqueIds) {
+      if (!projectAssets.some(asset => asset.id === assetId)) {
+        throw new Error('找不到要删除的素材。');
+      }
     }
     if (this.getPendingAssetDeleteId() !== null) {
       throw new Error('正在删除素材，请等待当前删除完成。');
     }
-    const operation = { assetId };
+    const operation = { assetIds: new Set(uniqueIds), primaryId: uniqueIds[0]! };
     this.assetDeletion = operation;
     return () => {
       if (this.assetDeletion === operation) this.assetDeletion = null;
@@ -297,11 +308,11 @@ export class EditorProjectStore {
   }
 
   getPendingAssetDeleteId(): string | null {
-    return this.assetDeletion?.assetId ?? null;
+    return this.assetDeletion?.primaryId ?? null;
   }
 
   isAssetDeletePending(assetId: string): boolean {
-    return this.getPendingAssetDeleteId() === assetId;
+    return this.assetDeletion?.assetIds.has(assetId) ?? false;
   }
 
   assertAssetNotDeleting(assetId: string): void {
@@ -504,14 +515,32 @@ export class EditorProjectStore {
     baseRevision: number,
     savedRevision: number,
   ): SaveAcknowledgement {
+    return this.applyAssetsBatchDelete(
+      rawSavedProject,
+      [deletedAssetId],
+      baseRevision,
+      savedRevision,
+    );
+  }
+
+  applyAssetsBatchDelete(
+    rawSavedProject: Project,
+    deletedAssetIds: readonly string[],
+    baseRevision: number,
+    savedRevision: number,
+  ): SaveAcknowledgement {
     const current = this.requireSnapshot();
     const savedProject = ProjectSchema.parse(rawSavedProject);
     this.assertSameProject(current.project, savedProject);
+    const deletedSet = new Set(deletedAssetIds);
+    if (deletedSet.size === 0) {
+      return current.revision === baseRevision ? 'current' : 'stale';
+    }
     if (
       !Number.isInteger(baseRevision) ||
       baseRevision < 0 ||
       savedRevision !== baseRevision + 1 ||
-      savedProject.assets.some((asset) => asset.id === deletedAssetId)
+      savedProject.assets.some((asset) => deletedSet.has(asset.id))
     ) {
       throw new Error(
         `Invalid asset delete acknowledgement: base=${baseRevision}, saved=${savedRevision}.`,
@@ -535,17 +564,17 @@ export class EditorProjectStore {
       return 'current';
     }
 
-    if (
-      scanAssetReferences(current.project, deletedAssetId).length > 0
-    ) {
-      throw new Error(
-        'Newer editor changes reference the deleted asset and cannot be merged safely.',
-      );
+    for (const deletedId of deletedSet) {
+      if (scanAssetReferences(current.project, deletedId).length > 0) {
+        throw new Error(
+          'Newer editor changes reference the deleted asset and cannot be merged safely.',
+        );
+      }
     }
     const project = ProjectSchema.parse({
       ...current.project,
       assets: current.project.assets.filter(
-        (asset) => asset.id !== deletedAssetId,
+        (asset) => !deletedSet.has(asset.id),
       ),
     });
     this.history.clear();
@@ -628,14 +657,16 @@ export class EditorProjectStore {
   }
 
   private assertAssetDeleteCompatible(current: Project, next: Project): void {
-    const assetId = this.getPendingAssetDeleteId();
-    if (assetId === null) return;
-    const before = current.assets.find((asset) => asset.id === assetId);
-    const after = next.assets.find((asset) => asset.id === assetId);
-    // Rollback or undo may restore a reference while a delete receipt is in flight.
-    if (JSON.stringify(before) !== JSON.stringify(after) ||
-      scanAssetReferences(next, assetId).length > scanAssetReferences(current, assetId).length) {
-      this.assertAssetNotDeleting(assetId);
+    const pending = this.assetDeletion;
+    if (!pending) return;
+    for (const assetId of pending.assetIds) {
+      const before = current.assets.find((asset) => asset.id === assetId);
+      const after = next.assets.find((asset) => asset.id === assetId);
+      // Rollback or undo may restore a reference while a delete receipt is in flight.
+      if (JSON.stringify(before) !== JSON.stringify(after) ||
+        scanAssetReferences(next, assetId).length > scanAssetReferences(current, assetId).length) {
+        this.assertAssetNotDeleting(assetId);
+      }
     }
   }
 

@@ -2,15 +2,21 @@ import {
   applyGroupSpatialTransform,
   applyScopedBatchPropertyEdit,
   applySelectivePaste,
+  LAYER_LAYOUT_ACTION_LABELS,
+  planLayerLayout,
   transformActionPresetBatchApplication,
   type ActionPresetId,
   type CreatePresetEventsParams,
   type GroupSpatialTransformInput,
+  type LayerLayoutAction,
+  type NegativeGapStrategy,
   type Project,
   type ScopedBatchPropertyPatch,
   type SelectiveLayerSnapshot,
   type SelectivePasteOptions,
 } from '../../domain';
+import { applyBatchPropertyEdit, type BatchProperty } from '../features/properties/batchPropertyEditing';
+import { timelineUiStore } from '../features/timeline/timelineUiStore';
 import { EditorProjectStore, editorProjectStore } from './EditorProjectStore';
 import { LayerSelectionStore, selectionStore } from './selectionStore';
 import { ShotStore, shotStore } from './shotStore';
@@ -20,6 +26,20 @@ export type RepeatableCommandDescriptor =
       readonly kind: 'batch-property';
       readonly label: string;
       readonly patch: ScopedBatchPropertyPatch;
+      readonly batchProperty?: BatchProperty;
+      readonly batchMode?: 'absolute' | 'relative' | 'factor';
+      readonly batchValue?: number;
+      readonly preserveTimeAndAutoKey?: boolean;
+      readonly recordedAutoKey?: boolean;
+    }
+  | {
+      readonly kind: 'layout-arrange';
+      readonly label: string;
+      readonly action: LayerLayoutAction;
+      readonly negativeGapStrategy?: NegativeGapStrategy;
+      readonly groundYRatio?: number;
+      readonly leftXRatio?: number;
+      readonly rightXRatio?: number;
     }
   | {
       readonly kind: 'group-transform';
@@ -133,6 +153,42 @@ export class RepeatCommandStore {
       const { value } = this.editor.editProjectWithResult<RepeatExecutionResult>(
         (current: Project) => {
           if (command.kind === 'batch-property') {
+            if (
+              command.preserveTimeAndAutoKey &&
+              command.batchProperty !== undefined &&
+              command.batchMode !== undefined &&
+              command.batchValue !== undefined
+            ) {
+              const liveUi = timelineUiStore.getSnapshot();
+              const effectiveAutoKey = command.recordedAutoKey ?? liveUi.layerMotionAutoKey;
+              const nextProject = applyBatchPropertyEdit(
+                current,
+                shotId,
+                selectedIds,
+                activeLayerId,
+                liveUi.currentTimeMs,
+                effectiveAutoKey,
+                command.batchProperty,
+                command.batchMode,
+                command.batchValue,
+              );
+              if (nextProject === current) {
+                return {
+                  project: current,
+                  value: { ok: false, reason: '当前选区在当前帧未产生可应用的属性变化。' },
+                };
+              }
+              return {
+                project: nextProject,
+                label: `重复：${command.label}`,
+                value: {
+                  ok: true,
+                  label: command.label,
+                  appliedCount: selectedIds.length,
+                  skippedCount: 0,
+                },
+              };
+            }
             const res = applyScopedBatchPropertyEdit(current, targets, command.patch);
             if (res.applied.length === 0) {
               return {
@@ -151,6 +207,50 @@ export class RepeatCommandStore {
                 label: command.label,
                 appliedCount: res.applied.length,
                 skippedCount: res.skipped.length,
+              },
+            };
+          }
+
+          if (command.kind === 'layout-arrange') {
+            const liveUi = timelineUiStore.getSnapshot();
+            const plan = planLayerLayout(current, {
+              shotId,
+              layerIds: selectedIds,
+              action: command.action,
+              timeMs: liveUi.currentTimeMs,
+              autoKey: liveUi.layerMotionAutoKey,
+              negativeGapStrategy: command.negativeGapStrategy,
+              standingOptions:
+                command.groundYRatio !== undefined ||
+                command.leftXRatio !== undefined ||
+                command.rightXRatio !== undefined
+                  ? {
+                      groundYRatio: command.groundYRatio,
+                      leftXRatio: command.leftXRatio,
+                      rightXRatio: command.rightXRatio,
+                    }
+                  : undefined,
+            });
+            if (!plan.ok || !plan.candidateProject || plan.candidateProject === current) {
+              return {
+                project: current,
+                value: {
+                  ok: false,
+                  reason: plan.ok
+                    ? '当前选区无需调整排列。'
+                    : (plan.error ?? '当前选区无法执行该排列操作。'),
+                },
+              };
+            }
+            const label = LAYER_LAYOUT_ACTION_LABELS[command.action] ?? command.label;
+            return {
+              project: plan.candidateProject,
+              label: `重复：${label}`,
+              value: {
+                ok: true,
+                label,
+                appliedCount: plan.affectedLayerIds.length,
+                skippedCount: plan.skipped.length,
               },
             };
           }

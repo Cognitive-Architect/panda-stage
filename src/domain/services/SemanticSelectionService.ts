@@ -37,6 +37,10 @@ export interface ScopedLayerSkippedReason {
 
 export interface ScopedLayerTargetPlan {
   readonly scope: OperationScope;
+  readonly projectId: string;
+  readonly projectInstanceId?: number | null;
+  readonly baseRevision?: number;
+  readonly commandKind?: string;
   readonly targets: readonly ScopedLayerAddress[];
   readonly eligibleTargets: readonly ScopedLayerAddress[];
   readonly skippedLocked: readonly ScopedLayerAddress[];
@@ -47,6 +51,9 @@ export interface ScopedLayerTargetPlan {
 
 export interface CollectScopedLayerTargetsOptions {
   readonly scope: OperationScope;
+  readonly projectInstanceId?: number | null;
+  readonly baseRevision?: number;
+  readonly commandKind?: string;
   readonly seedTargets?: readonly ScopedLayerAddress[];
   readonly semantic?: SemanticSelectionKind;
   readonly sourceKey?: string;
@@ -60,6 +67,59 @@ export interface CollectScopedLayerTargetsOptions {
   readonly includeBackground?: boolean;
   /** Return a non-null human-readable reason string if a target is incompatible with the command. */
   readonly checkCompatibility?: (shot: Shot, layer: Layer) => string | null;
+}
+
+export interface ScopedTargetPlanValidationContext {
+  readonly projectInstanceId?: number | null;
+  readonly currentRevision?: number;
+  readonly expectedCommandKind?: string;
+}
+
+export type ScopedTargetPlanValidationResult =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly reason: string };
+
+/**
+ * R001 (Q12): Validates that a pre-collected cross-shot target plan still
+ * matches the live project identity, instance, revision, and command kind
+ * before any commit executes, preventing stale/cross-project mutations.
+ */
+export function validateScopedTargetPlanFreshness(
+  plan: ScopedLayerTargetPlan,
+  currentProject: Project,
+  context: ScopedTargetPlanValidationContext = {},
+): ScopedTargetPlanValidationResult {
+  if (plan.projectId !== currentProject.id) {
+    return { ok: false, reason: '目标计划所属工程已切换，请重新生成作用范围预览。' };
+  }
+  if (
+    plan.projectInstanceId !== undefined &&
+    context.projectInstanceId !== undefined &&
+    plan.projectInstanceId !== context.projectInstanceId
+  ) {
+    return { ok: false, reason: '当前工程会话实例已变更，跨镜头目标计划已过期。' };
+  }
+  if (
+    plan.baseRevision !== undefined &&
+    context.currentRevision !== undefined &&
+    plan.baseRevision !== context.currentRevision
+  ) {
+    return { ok: false, reason: '工程在预览后发生修改，跨镜头目标计划已过期，请重新确认。' };
+  }
+  if (
+    plan.commandKind !== undefined &&
+    context.expectedCommandKind !== undefined &&
+    plan.commandKind !== context.expectedCommandKind
+  ) {
+    return { ok: false, reason: '目标计划与当前执行命令不匹配。' };
+  }
+  for (const addr of plan.eligibleTargets) {
+    const shot = currentProject.shots.find((candidate) => candidate.id === addr.shotId);
+    if (!shot || !shot.layers.some((layer) => layer.id === addr.layerId)) {
+      return { ok: false, reason: '目标计划中的部分镜头或图层已不存在，请重新选择范围。' };
+    }
+  }
+  return { ok: true };
 }
 
 export interface StageSelectionRect {
@@ -453,6 +513,12 @@ export function collectScopedLayerTargets(
 
   return {
     scope,
+    projectId: project.id,
+    ...(options.projectInstanceId !== undefined
+      ? { projectInstanceId: options.projectInstanceId }
+      : {}),
+    ...(options.baseRevision !== undefined ? { baseRevision: options.baseRevision } : {}),
+    ...(options.commandKind !== undefined ? { commandKind: options.commandKind } : {}),
     targets: rawTargets,
     eligibleTargets,
     skippedLocked,

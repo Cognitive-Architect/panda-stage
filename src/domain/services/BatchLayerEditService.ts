@@ -1,10 +1,13 @@
 import {
+  CHARACTER_PART_MAX_SCALE,
+  CHARACTER_PART_MIN_SCALE,
   LAYER_MAX_SCALE,
   LAYER_MIN_SCALE,
   PROJECT_HEIGHT,
   PROJECT_WIDTH,
 } from '../constants';
 import {
+  isFlaGraphicDefinition,
   ProjectSchema,
   type AnimationKey,
   type AnimationProperty,
@@ -13,6 +16,7 @@ import {
   type Layer,
   type Project,
 } from '../models';
+import { pruneFlaGraphicInstanceTransformOverrides } from '../models/flaGraphicInstanceOverrides';
 import {
   hasLayerVisualEffects,
   LayerVisualEffectsSchema,
@@ -721,13 +725,27 @@ export function applySelectivePaste(
   };
 }
 
-export interface KeyframeValueEditTarget {
+export interface ShotKeyframeValueEditTarget {
+  readonly domain?: 'shot';
   readonly shotId: string;
   readonly layerId: string;
   readonly target: AnimationTargetRef;
   readonly property: AnimationProperty;
   readonly timeMs: number;
 }
+
+export interface SourceKeyframeValueEditTarget {
+  readonly domain: 'source';
+  readonly characterId: string;
+  readonly actionId: string;
+  readonly partId: string;
+  readonly property: AnimationProperty;
+  readonly timeMs: number;
+}
+
+export type KeyframeValueEditTarget =
+  | ShotKeyframeValueEditTarget
+  | SourceKeyframeValueEditTarget;
 
 function sameTargetRef(left: AnimationTargetRef, right: AnimationTargetRef): boolean {
   if (left.kind !== right.kind || left.layerId !== right.layerId) return false;
@@ -743,9 +761,30 @@ function sameTargetRef(left: AnimationTargetRef, right: AnimationTargetRef): boo
   return true;
 }
 
+function clampKeyframePropertyValue(
+  property: AnimationProperty,
+  value: number,
+  isPartOrBone: boolean,
+): number {
+  if (property === 'transform.scaleX' || property === 'transform.scaleY') {
+    return isPartOrBone
+      ? Math.min(CHARACTER_PART_MAX_SCALE, Math.max(CHARACTER_PART_MIN_SCALE, value))
+      : clampScale(value);
+  }
+  if (property === 'appearance.opacity') {
+    return clampOpacity(value);
+  }
+  if (property === 'appearance.visible') {
+    return value >= 0.5 ? 1 : 0;
+  }
+  return value;
+}
+
 /**
- * Q19: Batch-edits values of explicitly selected keyframes (root, part, bone, or node tracks)
- * using absolute, relative, or factor semantics while preserving relative timestamps,
+ * Q19 / R001: Batch-edits values of explicitly selected keyframes across:
+ * - SHOT domain (`layer.shotMotion.tracks`: root layer, character-part, character-bone, character-node)
+ * - SOURCE domain (`character.actions[]` layered tracks)
+ * using absolute, relative, or factor semantics while preserving timestamps,
  * interpolation curves, and all unselected tracks/keys.
  */
 export function applyBatchKeyframeValueEdit(
@@ -760,60 +799,124 @@ export function applyBatchKeyframeValueEdit(
   if (mode === 'relative' && value === 0) return { project: rawProject, editedCount: 0 };
   if (mode === 'factor' && value === 1) return { project: rawProject, editedCount: 0 };
 
+  const shotTargets: ShotKeyframeValueEditTarget[] = [];
+  const sourceTargets: SourceKeyframeValueEditTarget[] = [];
+  for (const item of selectedKeys) {
+    if (item.domain === 'source') {
+      sourceTargets.push(item);
+    } else {
+      shotTargets.push(item);
+    }
+  }
+
   let editedCount = 0;
-  const nextShots = rawProject.shots.map((shot) => {
-    const shotSelections = selectedKeys.filter((item) => item.shotId === shot.id);
-    if (shotSelections.length === 0) return shot;
+  const nextShots =
+    shotTargets.length === 0
+      ? rawProject.shots
+      : rawProject.shots.map((shot) => {
+          const shotSelections = shotTargets.filter((item) => item.shotId === shot.id);
+          if (shotSelections.length === 0) return shot;
 
-    let shotChanged = false;
-    const nextLayers = shot.layers.map((layer) => {
-      const layerSelections = shotSelections.filter((item) => item.layerId === layer.id);
-      if (layerSelections.length === 0 || layer.locked || !layer.shotMotion) return layer;
+          let shotChanged = false;
+          const nextLayers = shot.layers.map((layer) => {
+            const layerSelections = shotSelections.filter((item) => item.layerId === layer.id);
+            if (layerSelections.length === 0 || layer.locked || !layer.shotMotion) return layer;
 
-      let layerChanged = false;
-      const nextTracks = layer.shotMotion.tracks.map((track) => {
-        const matchingTimes = new Set(
-          layerSelections
-            .filter(
-              (item) =>
-                item.property === track.property && sameTargetRef(item.target, track.target),
-            )
-            .map((item) => item.timeMs),
-        );
-        if (matchingTimes.size === 0) return track;
+            let layerChanged = false;
+            const nextTracks = layer.shotMotion.tracks.map((track) => {
+              const matchingTimes = new Set(
+                layerSelections
+                  .filter(
+                    (item) =>
+                      item.property === track.property && sameTargetRef(item.target, track.target),
+                  )
+                  .map((item) => item.timeMs),
+              );
+              if (matchingTimes.size === 0) return track;
 
-        let trackChanged = false;
-        const nextKeys = track.keys.map((key) => {
-          if (!matchingTimes.has(key.timeMs)) return key;
-          let nextValue = applyNumeric(key.value, mode, value);
-          if (track.property === 'transform.scaleX' || track.property === 'transform.scaleY') {
-            nextValue = clampScale(nextValue);
-          } else if (track.property === 'appearance.opacity') {
-            nextValue = clampOpacity(nextValue);
-          } else if (track.property === 'appearance.visible') {
-            nextValue = nextValue >= 0.5 ? 1 : 0;
-          }
-          if (nextValue === key.value) return key;
-          trackChanged = true;
-          editedCount += 1;
-          return { ...key, value: nextValue };
+              let trackChanged = false;
+              const isPartOrBone = track.target.kind !== 'layer';
+              const nextKeys = track.keys.map((key) => {
+                if (!matchingTimes.has(key.timeMs)) return key;
+                const nextValue = clampKeyframePropertyValue(
+                  track.property,
+                  applyNumeric(key.value, mode, value),
+                  isPartOrBone,
+                );
+                if (nextValue === key.value) return key;
+                trackChanged = true;
+                editedCount += 1;
+                return { ...key, value: nextValue };
+              });
+
+              if (!trackChanged) return track;
+              layerChanged = true;
+              return { ...track, keys: nextKeys };
+            });
+
+            if (!layerChanged) return layer;
+            shotChanged = true;
+            return {
+              ...layer,
+              shotMotion: { ...layer.shotMotion, tracks: nextTracks },
+            };
+          });
+
+          return shotChanged ? { ...shot, layers: nextLayers } : shot;
         });
 
-        if (!trackChanged) return track;
-        layerChanged = true;
-        return { ...track, keys: nextKeys };
-      });
+  const nextCharacters =
+    sourceTargets.length === 0
+      ? rawProject.characters
+      : rawProject.characters.map((character) => {
+          if (character.mode !== 'adaptive-parts' || !character.actions?.length) {
+            return character;
+          }
+          const charSelections = sourceTargets.filter((item) => item.characterId === character.id);
+          if (charSelections.length === 0) return character;
 
-      if (!layerChanged) return layer;
-      shotChanged = true;
-      return {
-        ...layer,
-        shotMotion: { ...layer.shotMotion, tracks: nextTracks },
-      };
-    });
+          let charChanged = false;
+          const nextActions = character.actions.map((action) => {
+            if (!('kind' in action) || action.kind !== 'layered') return action;
+            const actionSelections = charSelections.filter((item) => item.actionId === action.id);
+            if (actionSelections.length === 0) return action;
 
-    return shotChanged ? { ...shot, layers: nextLayers } : shot;
-  });
+            let actionChanged = false;
+            const nextTracks = action.tracks.map((track) => {
+              const matchingTimes = new Set(
+                actionSelections
+                  .filter(
+                    (item) => item.partId === track.partId && item.property === track.property,
+                  )
+                  .map((item) => item.timeMs),
+              );
+              if (matchingTimes.size === 0) return track;
+
+              let trackChanged = false;
+              const nextKeys = track.keys.map((key) => {
+                if (!matchingTimes.has(key.timeMs)) return key;
+                const nextValue = clampKeyframePropertyValue(
+                  track.property,
+                  applyNumeric(key.value, mode, value),
+                  true,
+                );
+                if (nextValue === key.value) return key;
+                trackChanged = true;
+                editedCount += 1;
+                return { ...key, value: nextValue };
+              });
+              if (!trackChanged) return track;
+              actionChanged = true;
+              return { ...track, keys: nextKeys };
+            });
+
+            if (!actionChanged) return action;
+            charChanged = true;
+            return { ...action, tracks: nextTracks };
+          });
+
+          return charChanged ? { ...character, actions: nextActions } : character;
+        });
 
   if (editedCount === 0) {
     return { project: rawProject, editedCount: 0 };
@@ -823,6 +926,7 @@ export function applyBatchKeyframeValueEdit(
     project: ProjectSchema.parse({
       ...rawProject,
       shots: nextShots,
+      characters: nextCharacters,
       updatedAt: now().toISOString(),
     }),
     editedCount,
@@ -935,14 +1039,56 @@ export function replaceLayerSourceInPlace(
 
       if (replacement.kind === 'animation' && layer.source.kind === 'animation') {
         if (layer.source.animationId === replacement.animationId) return layer;
+        const targetAnim = rawProject.animations.find(
+          (candidate) => candidate.id === replacement.animationId,
+        );
         const copy: Layer = {
           ...layer,
           source: { kind: 'animation' as const, animationId: replacement.animationId },
         };
-        // Clear old FLA graphic internal structure overrides if definition changed
-        delete copy.flaGraphicInstanceTransformOverrides;
-        delete copy.flaGraphicInstanceShapeOverrides;
-        delete copy.flaGraphicInstanceTextOverrides;
+        // R001 (Q22): Preserve compatible FLA Graphic instance overrides rather than
+        // silently clearing them. For compatible FLA Graphic targets, keep matching
+        // transform/shape/text overrides; adapt source frame range bounds safely.
+        if (targetAnim && isFlaGraphicDefinition(targetAnim) && targetAnim.structure) {
+          if (copy.flaGraphicInstanceTransformOverrides) {
+            const pruned = pruneFlaGraphicInstanceTransformOverrides(
+              copy.flaGraphicInstanceTransformOverrides,
+              targetAnim.structure,
+              {
+                instanceShapeOverrides: copy.flaGraphicInstanceShapeOverrides,
+                sharedShapeOverrides: targetAnim.flaGraphicSharedShapeOverrides,
+              },
+            );
+            if (pruned) {
+              copy.flaGraphicInstanceTransformOverrides = pruned;
+            } else {
+              delete copy.flaGraphicInstanceTransformOverrides;
+            }
+          }
+        }
+        // Keep shape/text overrides non-destructively (never silently wipe authored data).
+        if (targetAnim && copy.animationSourceRange) {
+          const frameCount =
+            isFlaGraphicDefinition(targetAnim) && targetAnim.structure
+              ? targetAnim.structure.frames.length
+              : targetAnim.frames.length;
+          const maxFrameIdx = Math.max(0, frameCount - 1);
+          if (copy.animationSourceRange.lastFrame > maxFrameIdx) {
+            copy.animationSourceRange = {
+              firstFrame: Math.min(copy.animationSourceRange.firstFrame, maxFrameIdx),
+              lastFrame: maxFrameIdx,
+            };
+          }
+        }
+        if (copy.shotMotion?.graphicBasis && targetAnim && isFlaGraphicDefinition(targetAnim)) {
+          copy.shotMotion = {
+            ...copy.shotMotion,
+            graphicBasis: {
+              ...copy.shotMotion.graphicBasis,
+              animationId: replacement.animationId,
+            },
+          };
+        }
         shotChanged = true;
         applied.push({ shotId: shot.id, layerId: layer.id });
         return copy;
@@ -964,6 +1110,175 @@ export function replaceLayerSourceInPlace(
     if (!shotChanged) return shot;
     changed = true;
     return { ...shot, layers: nextLayers };
+  });
+
+  if (!changed) {
+    return { project: rawProject, applied: [], skipped };
+  }
+
+  return {
+    project: ProjectSchema.parse({
+      ...rawProject,
+      shots: nextShots,
+      updatedAt: now().toISOString(),
+    }),
+    applied,
+    skipped,
+  };
+}
+
+export type AudioInPlaceTarget =
+  | { readonly shotId: string; readonly kind: 'audio-clip'; readonly clipId: string }
+  | { readonly shotId: string; readonly kind: 'dialogue'; readonly dialogueId: string };
+
+export interface AudioInPlaceReplaceResult {
+  readonly project: Project;
+  readonly applied: readonly AudioInPlaceTarget[];
+  readonly skipped: readonly { readonly target: AudioInPlaceTarget; readonly reason: string }[];
+}
+
+/**
+ * R001 (Q22/U03): Replaces the underlying audio asset on explicitly specified
+ * AudioClip or Dialogue instances IN PLACE while preserving instance identity,
+ * timeline start/end, role, volume, speaker/subtitle bindings, and anchors.
+ */
+export function replaceAudioAssetInPlace(
+  rawProject: Project,
+  targets: readonly AudioInPlaceTarget[],
+  replacementAssetId: string,
+  now: () => Date = () => new Date(),
+): AudioInPlaceReplaceResult {
+  const replacementAsset = rawProject.assets.find(
+    (candidate) => candidate.id === replacementAssetId && candidate.kind === 'audio',
+  );
+  if (!replacementAsset || replacementAsset.kind !== 'audio') {
+    throw new Error('目标音频素材不存在于当前工程中。');
+  }
+  const newDurationMs = replacementAsset.durationMs;
+
+  const applied: AudioInPlaceTarget[] = [];
+  const skipped: { target: AudioInPlaceTarget; reason: string }[] = [];
+  const clipTargetsByShot = new Map<string, Set<string>>();
+  const dialogueTargetsByShot = new Map<string, Set<string>>();
+
+  for (const target of targets) {
+    const shot = rawProject.shots.find((candidate) => candidate.id === target.shotId);
+    if (!shot) {
+      skipped.push({ target, reason: '目标镜头不存在。' });
+      continue;
+    }
+    if (target.kind === 'audio-clip') {
+      if (!shot.audioClips.some((clip) => clip.id === target.clipId)) {
+        skipped.push({ target, reason: '目标音频片段不存在。' });
+        continue;
+      }
+      const set = clipTargetsByShot.get(target.shotId) ?? new Set<string>();
+      set.add(target.clipId);
+      clipTargetsByShot.set(target.shotId, set);
+    } else {
+      if (!shot.dialogues.some((dialogue) => dialogue.id === target.dialogueId)) {
+        skipped.push({ target, reason: '目标对白不存在。' });
+        continue;
+      }
+      const set = dialogueTargetsByShot.get(target.shotId) ?? new Set<string>();
+      set.add(target.dialogueId);
+      dialogueTargetsByShot.set(target.shotId, set);
+    }
+  }
+
+  let changed = false;
+  const nextShots = rawProject.shots.map((shot) => {
+    const clipIds = clipTargetsByShot.get(shot.id);
+    const dialogueIds = dialogueTargetsByShot.get(shot.id);
+    if (!clipIds?.size && !dialogueIds?.size) return shot;
+
+    // Collect audioClipIds owned by targeted dialogues so both preparedAudio and the linked audioClip swap cleanly.
+    const dialogueLinkedClipIds = new Set<string>();
+    let shotChanged = false;
+
+    const nextDialogues = !dialogueIds?.size
+      ? shot.dialogues
+      : shot.dialogues.map((dialogue) => {
+          if (!dialogueIds.has(dialogue.id)) return dialogue;
+          if (dialogue.audioClipId) {
+            dialogueLinkedClipIds.add(dialogue.audioClipId);
+          }
+          if (!dialogue.preparedAudio) {
+            return dialogue;
+          }
+          if (dialogue.preparedAudio.assetId === replacementAssetId) {
+            return dialogue;
+          }
+          const origStart = dialogue.preparedAudio.sourceStartMs;
+          const origEnd = dialogue.preparedAudio.sourceEndMs;
+          const adaptedEnd =
+            newDurationMs !== undefined && newDurationMs > origStart
+              ? Math.min(origEnd, newDurationMs)
+              : origEnd;
+          const adaptedStart = adaptedEnd > origStart ? origStart : 0;
+          const finalEnd =
+            adaptedEnd > adaptedStart
+              ? adaptedEnd
+              : Math.max(1, newDurationMs ?? origEnd - origStart);
+          shotChanged = true;
+          return {
+            ...dialogue,
+            preparedAudio: {
+              assetId: replacementAssetId,
+              sourceStartMs: adaptedStart,
+              sourceEndMs: finalEnd,
+            },
+          };
+        });
+
+    const nextAudioClips = shot.audioClips.map((clip) => {
+      const explicitClip = clipIds?.has(clip.id) ?? false;
+      const viaDialogue = dialogueLinkedClipIds.has(clip.id);
+      if (!explicitClip && !viaDialogue) return clip;
+      if (clip.assetId === replacementAssetId) return clip;
+      const adaptedOffsetMs =
+        newDurationMs !== undefined && clip.offsetMs >= newDurationMs ? 0 : clip.offsetMs;
+      const requestedSpan = clip.endMs - clip.startMs;
+      const maxSpan =
+        newDurationMs !== undefined ? Math.max(0, newDurationMs - adaptedOffsetMs) : requestedSpan;
+      const adaptedEndMs =
+        newDurationMs !== undefined && requestedSpan > maxSpan
+          ? clip.startMs + maxSpan
+          : clip.endMs;
+      shotChanged = true;
+      if (explicitClip) {
+        applied.push({ shotId: shot.id, kind: 'audio-clip', clipId: clip.id });
+      }
+      return {
+        ...clip,
+        assetId: replacementAssetId,
+        offsetMs: adaptedOffsetMs,
+        endMs: adaptedEndMs,
+      };
+    });
+
+    if (dialogueIds?.size) {
+      for (const dialogueId of dialogueIds) {
+        const prevD = shot.dialogues.find((d) => d.id === dialogueId);
+        const nextD = nextDialogues.find((d) => d.id === dialogueId);
+        const prevClip = prevD ? shot.audioClips.find((c) => c.id === prevD.audioClipId) : undefined;
+        const nextClip = nextD ? nextAudioClips.find((c) => c.id === nextD.audioClipId) : undefined;
+        if (
+          prevD?.preparedAudio?.assetId !== nextD?.preparedAudio?.assetId ||
+          prevClip?.assetId !== nextClip?.assetId
+        ) {
+          applied.push({ shotId: shot.id, kind: 'dialogue', dialogueId });
+        }
+      }
+    }
+
+    if (!shotChanged) return shot;
+    changed = true;
+    return {
+      ...shot,
+      dialogues: nextDialogues,
+      audioClips: nextAudioClips,
+    };
   });
 
   if (!changed) {

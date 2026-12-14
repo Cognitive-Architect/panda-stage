@@ -3,7 +3,9 @@ import {
 } from 'electron';
 import {
   AssetDeleteResponseSchema,
+  BatchAssetDeleteResponseSchema,
   type AssetDeleteResponse,
+  type BatchAssetDeleteResponse,
 } from '../../shared/asset-delete-api';
 import {
   AssetCanvasImageReadResponseSchema,
@@ -52,6 +54,44 @@ function deleteFailure(
           { cause: error },
         );
   return AssetDeleteResponseSchema.parse({
+    ok: false,
+    error: {
+      code: normalized.code,
+      message: normalized.message.slice(0, 1_000),
+      projectRoot: normalized.projectRoot,
+      assetId: normalized.assetId,
+      ...(normalized.references.length > 0
+        ? { references: normalized.references }
+        : {}),
+      ...(normalized.currentProject
+        ? { currentProject: normalized.currentProject }
+        : {}),
+      ...(normalized.currentRevision !== undefined
+        ? { currentRevision: normalized.currentRevision }
+        : {}),
+      ...(normalized.residualPaths.length > 0
+        ? { residualPaths: normalized.residualPaths }
+        : {}),
+    },
+  });
+}
+
+function deleteBatchFailure(
+  error: unknown,
+  projectRoot: string,
+  assetId: string,
+): BatchAssetDeleteResponse {
+  const normalized =
+    error instanceof AssetDeleteServiceError
+      ? error
+      : new AssetDeleteServiceError(
+          'ASSET_DELETE_FAILED',
+          projectRoot,
+          assetId,
+          `批量素材删除失败：${error instanceof Error ? error.message : String(error)}`,
+          { cause: error },
+        );
+  return BatchAssetDeleteResponseSchema.parse({
     ok: false,
     error: {
       code: normalized.code,
@@ -164,6 +204,47 @@ export function registerAssetLibraryIpcHandlers(
           error,
           request.projectRoot,
           request.assetId,
+        );
+      }
+    },
+  );
+
+  ipc.handle(
+    assetsInvoke.removeBatch,
+    async (event, rawRequest: unknown) => {
+      assertUntrustedSenderOnly(
+        event,
+        dependencies.getMainWindow(),
+        assetsInvoke.removeBatch.channel,
+      );
+      let request;
+      try {
+        request = assetsInvoke.removeBatch.request.parse(rawRequest);
+      } catch (error) {
+        return deleteBatchFailure(
+          new AssetDeleteServiceError(
+            'ASSET_DELETE_INVALID_REQUEST',
+            '.',
+            '(invalid)',
+            '批量素材删除请求格式无效。',
+            { cause: error },
+          ),
+          '.',
+          '(invalid)',
+        );
+      }
+      try {
+        const operation =
+          await dependencies.assetDeleteService.deleteAssetsBatch(request);
+        return assetsInvoke.removeBatch.response.parse({
+          ok: true,
+          ...operation,
+        });
+      } catch (error) {
+        return deleteBatchFailure(
+          error,
+          request.projectRoot,
+          request.assetIds[0] ?? 'batch',
         );
       }
     },

@@ -3,12 +3,16 @@ import {
   applyPresetEvents,
   createPresetEvents,
   transformActionPresetBatchApplication,
+  transformScopedActionPresetBatch,
   validatePresetApplication,
+  validateScopedTargetPlanFreshness,
   type ActionPresetId,
   type ActionPresetBatchInput,
   type ActionPresetBatchSkip,
   type CreatePresetEventsParams,
   type Project,
+  type ScopedActionPresetBatchResult,
+  type ScopedLayerTargetPlan,
 } from '../../../domain';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { selectionStore } from '../../stores/selectionStore';
@@ -102,6 +106,54 @@ export class ActionPresetStore {
       return value.ok ? { ...value, project } : value;
     } catch (error) {
       return actionBatchStoreFailure(error instanceof Error ? error.message : '动作未能应用。');
+    }
+  }
+
+  applyScopedBatch(
+    plan: ScopedLayerTargetPlan,
+    presetId: ActionPresetId,
+    params: CreatePresetEventsParams = {},
+    staggerMs?: number,
+  ): ScopedActionPresetBatchResult {
+    const snapshot = editorProjectStore.getSnapshot();
+    if (!snapshot) {
+      return {
+        ok: false,
+        errors: ['尚未打开项目。'],
+        skipped: [],
+      };
+    }
+    const freshness = validateScopedTargetPlanFreshness(plan, snapshot.project, {
+      projectInstanceId: editorProjectStore.getProjectInstanceId(),
+      currentRevision: snapshot.revision,
+      expectedCommandKind: 'action-preset',
+    });
+    if (!freshness.ok) {
+      return {
+        ok: false,
+        errors: [freshness.reason],
+        skipped: [],
+      };
+    }
+    try {
+      const { value, project } = editorProjectStore.editProjectWithResult<ScopedActionPresetBatchResult>((current) => {
+        const result = transformScopedActionPresetBatch(current, {
+          targets: plan.eligibleTargets,
+          presetId,
+          params,
+          staggerMs,
+        });
+        return result.ok
+          ? { project: result.project, value: result, label: result.label }
+          : { project: current, value: result };
+      });
+      return value.ok ? { ...value, project } : value;
+    } catch (error) {
+      return {
+        ok: false,
+        errors: [error instanceof Error ? error.message : '跨镜头批量动作应用失败。'],
+        skipped: [],
+      };
     }
   }
 
