@@ -98,3 +98,97 @@ it('paginates formal reference edges without confusing filtered results with unr
   expect(editorProjectStore.getSnapshot()).toBe(before);
   expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
 });
+
+function replace(name: 'plan' | 'apply', sourceAssetId: string, replacementAssetId: string, scope: unknown,
+  expectedRevision = editorProjectStore.getSnapshot()!.revision) {
+  return execute({ name: `asset.replacement.${name}`, sourceAssetId, replacementAssetId, scope, expectedRevision,
+    session: { sessionId: id(2), projectId: editorProjectStore.getSnapshot()!.project.id, instanceId: editorProjectStore.getProjectInstanceId()! } });
+}
+
+function withReplacement(base = buildProject(), locked = false) {
+  const original = base.assets.find(asset => asset.id === IDS.assetBg && asset.kind === 'image')!;
+  return ProjectSchema.parse({ ...base, assets: [...base.assets, { ...original, id: id(100),
+    width: 1400, height: 900, name: 'Replacement', relativePath: 'assets/replacement.png' }],
+  shots: base.shots.map(shot => ({ ...shot, layers: shot.layers.map(layer => layer.id === IDS.layerAsset
+    ? { ...layer, locked } : layer) })) });
+}
+
+it('plans and applies a compatible whole-project image replacement in one Undo without deleting the source', () => {
+  const project = withReplacement();
+  editorProjectStore.open('C:/example/replace-image.pandastage', project);
+  const original = editorProjectStore.getSnapshot()!;
+  const scope = { kind: 'project' };
+  expect(replace('plan', IDS.assetBg, id(100), scope)).toMatchObject({ ok: true, data: { canApply: true,
+    requestedTargets: 2, originalReferenceCount: 2, remainingReferenceCount: 0,
+    targets: [
+      { state: 'ready', target: { kind: 'layer', layerId: IDS.layerBg }, note: expect.any(String) },
+      { state: 'ready', target: { kind: 'layer', layerId: IDS.layerAsset } },
+    ],
+  } });
+  expect(editorProjectStore.getSnapshot()).toBe(original);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+  expect(replace('apply', IDS.assetBg, id(100), scope)).toMatchObject({ ok: true, data: {
+    changed: true, revision: original.revision + 1, remainingReferenceCount: 0,
+  } });
+  const updated = editorProjectStore.getSnapshot()!.project;
+  expect(updated.assets).toEqual(project.assets);
+  expect(updated.shots[0]!.backgroundLayerId).toBe(IDS.layerBg);
+  for (const layer of project.shots[0]!.layers.filter(item => item.source.kind === 'asset')) {
+    expect(updated.shots[0]!.layers.find(item => item.id === layer.id)).toEqual({
+      ...layer, source: { kind: 'asset', assetId: id(100) },
+    });
+  }
+  expect(replace('apply', IDS.assetBg, id(100), scope, original.revision))
+    .toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(editorProjectStore.getSnapshot()?.project).toEqual(original.project);
+});
+
+it('refuses a partially blocked whole-Project request but accepts an explicitly scoped compatible subset', () => {
+  const project = withReplacement(buildProject(), true);
+  editorProjectStore.open('C:/example/replace-locked.pandastage', project);
+  const original = editorProjectStore.getSnapshot();
+  expect(replace('plan', IDS.assetBg, id(100), { kind: 'project' })).toMatchObject({
+    ok: true, data: { canApply: false, remainingReferenceCount: 1,
+      targets: [{ state: 'ready' }, { state: 'blocked', target: { layerId: IDS.layerAsset } }] },
+  });
+  expect(replace('apply', IDS.assetBg, id(100), { kind: 'project' })).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+  expect(editorProjectStore.getSnapshot()).toBe(original);
+  const target = { kind: 'layer', shotId: IDS.shot, layerId: IDS.layerBg };
+  expect(replace('apply', IDS.assetBg, id(100), { kind: 'selected', targets: [target, { ...target, layerId: IDS.layerAsset }] }))
+    .toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+  expect(editorProjectStore.getSnapshot()).toBe(original);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+  expect(replace('apply', IDS.assetBg, id(100), { kind: 'selected', targets: [target] }))
+    .toMatchObject({ ok: true, data: { remainingReferenceCount: 1, changed: true } });
+  expect(editorProjectStore.getSnapshot()?.project.shots[0]!.layers.find(item => item.id === IDS.layerAsset)?.source)
+    .toEqual({ kind: 'asset', assetId: IDS.assetBg });
+});
+
+it('keeps indirect animation dependencies and distinguishes a default face replacement from the animation frame', () => {
+  const project = withReplacement(buildProjectWithAnimation());
+  editorProjectStore.open('C:/example/replace-expression.pandastage', project);
+  const original = editorProjectStore.getSnapshot();
+  const expression = { kind: 'character-expression', characterId: IDS.character, expressionId: IDS.expressionNormal };
+  expect(replace('plan', IDS.assetChar, id(100), { kind: 'project' })).toMatchObject({ ok: true, data: {
+    canApply: false, remainingReferences: expect.arrayContaining([expect.objectContaining({ kind: 'animation-frame' })]),
+    targets: [expect.objectContaining({ target: expression, sharedDefinition: true, state: 'ready' })],
+  } });
+  expect(replace('apply', IDS.assetChar, id(100), { kind: 'project' })).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+  expect(editorProjectStore.getSnapshot()).toBe(original);
+  const finish = editorProjectStore.beginAssetDelete(id(100));
+  expect(replace('apply', IDS.assetChar, id(100), { kind: 'selected', targets: [expression] }))
+    .toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+  finish();
+  expect(editorProjectStore.getSnapshot()).toBe(original);
+  expect(replace('apply', IDS.assetChar, id(100), { kind: 'selected', targets: [expression] }))
+    .toMatchObject({ ok: true, data: { canApply: true, changed: true } });
+  const current = editorProjectStore.getSnapshot()!.project;
+  expect(current.characters[0]).toMatchObject({
+    id: IDS.character, baseAssetId: id(100), defaultExpressionId: IDS.expressionNormal,
+    expressions: [{ id: IDS.expressionNormal, assetId: id(100) }, { id: IDS.expressionAngry, assetId: IDS.assetChar2 }],
+  });
+  expect(current.animations).toEqual(project.animations);
+  expect(current.assets).toEqual(project.assets);
+});

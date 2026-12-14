@@ -1,3 +1,4 @@
+import { prepareDesktopAssetReplacement } from './desktopAutomationAssetReplacement';
 import { applyDesktopEndEffector } from './desktopAutomationEndEffector';
 import { applyDesktopBodyPose, planDesktopBodyPose } from './desktopAutomationBodyPose';
 import { applyDesktopBoneKey, applyDesktopMotionPreset, applyDesktopTimelineGap, planDesktopTimelineGap } from './desktopAutomationTimeline';
@@ -301,6 +302,18 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
   }
   try {
     editorProjectStore.assertProjectOperationIdle();
+    if (command.name === 'asset.replacement.plan' || command.name === 'asset.replacement.apply') {
+      const prepared = prepareDesktopAssetReplacement(current.project, command,
+        assetId => editorProjectStore.assertAssetNotDeleting(assetId));
+      if (command.name === 'asset.replacement.plan') {
+        return { ok: true, data: { revision: current.revision, ...prepared.receipt } };
+      }
+      if (!prepared.receipt.canApply) {
+        return fail('COMMAND_FAILED', 'Replacement is not fully compatible in this scope. Read the plan and select compatible targets explicitly.');
+      }
+      editorProjectStore.editProject(() => prepared.project, '替换工程素材引用');
+      return outcome(current.revision, { command: command.name, ...prepared.receipt });
+    }
     if (command.name === 'asset.edit') {
       const change = editorProjectStore.editProjectWithResult<ReturnType<typeof applyDesktopAssetEdit>['value']>(project => applyDesktopAssetEdit(
         project, command.edit, assetId => editorProjectStore.assertAssetNotDeleting(assetId),

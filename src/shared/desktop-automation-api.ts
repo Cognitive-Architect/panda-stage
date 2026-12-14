@@ -218,6 +218,19 @@ export const DesktopFrameObservationCommandSchema = z.strictObject({
 });
 export type DesktopFrameObservationCommand = z.infer<typeof DesktopFrameObservationCommandSchema>;
 const AssetMetadataFields = { name: NameSchema.optional(), keywords: AssetKeywordsSchema.optional() };
+const AssetReplacementTargetSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('layer'), shotId: z.uuid(), layerId: z.uuid() }),
+  z.strictObject({ kind: z.literal('character-body'), characterId: z.uuid() }),
+  z.strictObject({ kind: z.literal('character-expression'), characterId: z.uuid(), expressionId: z.uuid() }),
+  z.strictObject({ kind: z.literal('character-mouth'), characterId: z.uuid() }),
+]);
+const AssetReplacementShape = {
+  ...Scene, expectedRevision: TimeMsSchema, sourceAssetId: z.uuid(), replacementAssetId: z.uuid(),
+  scope: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('project') }),
+    z.strictObject({ kind: z.literal('selected'), targets: z.array(AssetReplacementTargetSchema).min(1).max(100) }),
+  ]),
+};
 const AssetAuthorEditSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('image'), assetId: z.uuid(), changes: z.strictObject({
     ...AssetMetadataFields, usage: ImageAssetUsageSchema.optional(),
@@ -280,6 +293,8 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     sampleIndex: TimeMsSchema.max(1_000_000).optional() }),
   z.strictObject({ name: z.literal('asset.import'), ...Scene, expectedRevision: TimeMsSchema,
     paths: z.array(ProjectPathSchema).min(1).max(100) }),
+  z.strictObject({ name: z.literal('asset.replacement.plan'), ...AssetReplacementShape }),
+  z.strictObject({ name: z.literal('asset.replacement.apply'), ...AssetReplacementShape }),
   z.strictObject({ name: z.literal('asset.edit'), ...Scene, expectedRevision: TimeMsSchema, edit: AssetAuthorEditSchema }),
   z.strictObject({ name: z.literal('asset.delete'), ...Scene, expectedRevision: TimeMsSchema, assetId: z.uuid(),
     confirmPermanent: z.literal(true) }),
