@@ -24,7 +24,7 @@ import { ExportPreparationCameraModeSchema, ExportScopeSchema, PngSequenceOption
 import { AnimationBezierSchema, AnimationCurveSchema, AnimationInterpolationSchema, AnimationPropertySchema, TransformAnimationPropertySchema } from '../domain/models/animationKeys';
 import { AnimationTargetRefSchema } from '../domain/models/animationCore';
 import { ExportPreferencesSchema } from '../domain/models/exportPreferences';
-import { CharacterPartInstanceAdjustmentSchema, LayerAttachmentTargetSchema } from '../domain/models/layer';
+import { CharacterEndEffectorLockSchema, CharacterPartInstanceAdjustmentSchema, LayerAttachmentTargetSchema } from '../domain/models/layer';
 import { FLA_GRAPHIC_STRUCTURE_MAX_DEPTH } from '../domain/models/flaGraphicStructure';
 import { SubtitleStyleOverrideSchema } from '../domain/models/subtitle';
 import { MouthCueStateSchema } from '../domain/models/timeline-event';
@@ -129,6 +129,7 @@ const QueryTargetSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('dialogues'), shotId: z.uuid(), ...QueryPage, ...QueryWindow }),
   z.strictObject({ kind: z.literal('audio-clips'), shotId: z.uuid(), ...QueryPage, ...QueryWindow }),
   z.strictObject({ kind: z.literal('timeline-events'), shotId: z.uuid(), layerId: z.uuid().optional(), ...QueryPage, ...QueryWindow }),
+  z.strictObject({ kind: z.literal('character-locks'), shotId: z.uuid(), layerId: z.uuid(), timeMs: TimeMsSchema }),
   z.strictObject({ kind: z.literal('layer-tracks'), shotId: z.uuid(), layerId: z.uuid(), ...QueryPage }),
   z.strictObject({ kind: z.literal('track-keys'), shotId: z.uuid(), layerId: z.uuid(),
     trackTarget: AnimationTargetRefSchema, property: AnimationPropertySchema, ...QueryPage, ...QueryWindow }),
@@ -252,6 +253,12 @@ const CameraMotionPresetSchema = z.strictObject({
 const TimelineGapShape = { ...Scene, expectedRevision: TimeMsSchema, shotId: z.uuid(), atMs: TimeMsSchema,
   durationMs: TimeMsSchema.positive(), layerIds: z.array(z.uuid()).min(1).max(100).optional(),
   includeDialogueLane: z.boolean().optional(), sharedClipPolicy: z.enum(['split', 'include']).optional() };
+const CharacterLockShape = CharacterEndEffectorLockSchema.shape;
+const CharacterLockPatchSchema = z.strictObject({
+  space: CharacterLockShape.space.optional(), target: CharacterLockShape.target.optional(),
+  footRotationDeg: CharacterLockShape.footRotationDeg.nullable(),
+  weight: CharacterLockShape.weight.nullable(), activeRange: CharacterLockShape.activeRange.nullable(),
+}).refine(patch => Object.keys(patch).length > 0, 'Provide at least one lock property.');
 const BodyPoseShape = { ...GuardedScene, layerId: z.uuid(), timeMs: TimeMsSchema };
 const BodyPosePlacementShape = { ...BodyPoseShape, poseId: z.uuid(), editMode: z.enum(['base', 'keyframe']) };
 const BodyPoseTargetIds = z.array(z.uuid()).max(100).optional();
@@ -379,6 +386,14 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
       }).refine(patch => Object.values(patch).some(value => value !== undefined), 'Provide an authored transform field.'),
     }),
   ]) }),
+  z.strictObject({ name: z.literal('character.end-effector.edit'), ...GuardedScene, layerId: z.uuid(),
+    edit: z.discriminatedUnion('kind', [
+      z.strictObject({ kind: z.literal('add'), lock: CharacterEndEffectorLockSchema.omit({ id: true }) }),
+      z.strictObject({ kind: z.literal('pin'), timeMs: TimeMsSchema, lock: CharacterEndEffectorLockSchema.omit({ id: true, target: true }) }),
+      z.strictObject({ kind: z.literal('update'), lockId: z.uuid(), patch: CharacterLockPatchSchema }),
+      z.strictObject({ kind: z.literal('remove'), lockId: z.uuid() }),
+      z.strictObject({ kind: z.literal('solve'), timeMs: TimeMsSchema }),
+    ]) }),
   z.strictObject({ name: z.literal('character.body-pose.save'), ...BodyPoseShape, title: z.string().trim().min(1).max(64),
     partIds: BodyPoseTargetIds, boneIds: BodyPoseTargetIds })
     .refine(command => (command.partIds?.length ?? 0) + (command.boneIds?.length ?? 0) > 0, 'Select at least one Part or Bone.'),

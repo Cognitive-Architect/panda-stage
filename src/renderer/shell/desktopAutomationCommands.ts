@@ -1,3 +1,4 @@
+import { applyDesktopEndEffector } from './desktopAutomationEndEffector';
 import { applyDesktopBodyPose, planDesktopBodyPose } from './desktopAutomationBodyPose';
 import { applyDesktopBoneKey, applyDesktopMotionPreset, applyDesktopTimelineGap, planDesktopTimelineGap } from './desktopAutomationTimeline';
 import { applyDesktopCameraEdit } from './desktopAutomationCamera';
@@ -337,6 +338,10 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       ...planDesktopTimelineGap(current.project, command) } };
     if (command.name === 'timeline.gap.apply') {
       const change = editorProjectStore.editProjectWithResult(project => applyDesktopTimelineGap(project, command));
+      return outcome(current.revision, { command: command.name, ...change.value });
+    }
+    if (command.name === 'character.end-effector.edit') {
+      const change = editorProjectStore.editProjectWithResult(project => applyDesktopEndEffector(project, command), '编辑末端锁定');
       return outcome(current.revision, { command: command.name, ...change.value });
     }
     if (command.name === 'character.body-pose.plan') {

@@ -1,4 +1,5 @@
 import { listDesktopGraphics, queryDesktopGraphicNodes } from './desktopAutomationGraphic';
+import { CharacterEndEffectorLockService } from '../../domain/services/CharacterEndEffectorLockService';
 import { evaluateShotAtTime } from '../../domain/evaluate-shot-at-time';
 import { resolveCharacterPartVisualSource, resolveExpressionVisualSource, type Character } from '../../domain/models/character';
 import type { Asset } from '../../domain/models/asset';
@@ -232,6 +233,18 @@ export function queryDesktopProject(sessionId: string, target: QueryTarget): Des
   }
   const layer = shot.layers.find(({ id }) => id === target.layerId);
   if (!layer) return { ok: false, code: 'NOT_FOUND', message: 'Object not found in the specified Shot.' };
+  if (target.kind === 'character-locks') {
+    const source = layer.source;
+    if (source.kind !== 'character' || !project.characters.some(character =>
+      character.id === source.characterId && character.mode === 'adaptive-parts')) {
+      return { ok: false, code: 'UNAVAILABLE', message: 'End-effector locks require an Adaptive Parts Character.' };
+    }
+    if (target.timeMs > shot.durationMs) {
+      return { ok: false, code: 'INVALID_REQUEST', message: 'The observation time is outside this Shot.' };
+    }
+    return ok({ shotId: shot.id, layerId: layer.id, timeMs: target.timeMs, timeDomain: 'shot-local',
+      locks: new CharacterEndEffectorLockService().describeLocks(project, target) });
+  }
   if (target.kind === 'layer-tracks') {
     return ok({ shotId: shot.id, layerId: layer.id, timeDomain: 'shot-local',
       ...projectPage(layer.shotMotion?.tracks ?? [], target, track => track.property,

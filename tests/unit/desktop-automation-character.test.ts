@@ -346,3 +346,63 @@ it('captures a native Body Pose, plans without History, and applies to only one 
   expect(adaptiveCharacterOf(deleted.project, fixture.characterId).bodyPoses).toEqual([]);
   expect(layer(deleted.project, second.layer.id)).toEqual(layer(keyed.project, second.layer.id));
 });
+
+it('pins the actual leaf position, reads an instance lock, and edits its lawful half-open range', () => {
+  const fixture = buildLegPairFixture();
+  const second = new LayerService().createFromAdaptiveCharacter(fixture.project, fixture.shotId, fixture.characterId, { x: 880, y: 480 });
+  const session = open(second.project);
+  const address = { shotId: fixture.shotId, layerId: fixture.layerId };
+  const edit = (payload: unknown, expectedRevision = editorProjectStore.getSnapshot()!.revision) =>
+    run({ name: 'character.end-effector.edit', session, expectedRevision, ...address, edit: payload });
+  const timeMs = 500;
+  const initial = editorProjectStore.getSnapshot()!;
+  const pinned = edit({ kind: 'pin', timeMs, lock: { boneId: LEG_PAIR_BONE_IDS.leftFoot, space: 'character',
+    weight: 0.025, activeRange: { startMs: 0, endMs: 1000 } } });
+  if (!pinned.ok) throw new Error(pinned.message);
+  expect(pinned.data).toMatchObject({ changed: true, lock: {
+    boneId: LEG_PAIR_BONE_IDS.leftFoot, target: { x: 420, y: 540 }, weight: 0.025, activeRange: { startMs: 0, endMs: 1000 },
+  } });
+  const lockId = pinned.data.lockId;
+  const afterPin = editorProjectStore.getSnapshot();
+  const query = (layerId: string) => run({ name: 'query', target: { kind: 'character-locks', shotId: fixture.shotId, layerId, timeMs } });
+  expect(query(fixture.layerId)).toMatchObject({ ok: true, data: { locks: [{ lock: { id: lockId, weight: 0.025 } }] } });
+  expect(query(second.layer.id)).toMatchObject({ ok: true, data: { locks: [] } });
+  expect(editorProjectStore.getSnapshot()).toBe(afterPin);
+  expect(edit({ kind: 'update', lockId, patch: { activeRange: null } }, initial.revision))
+    .toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+  expect(edit({ kind: 'update', lockId, patch: { weight: null, activeRange: null } }))
+    .toMatchObject({ ok: true, data: { changed: true, lock: { id: lockId, target: { x: 420, y: 540 } } } });
+  const full = editorProjectStore.getSnapshot()!;
+  const currentLock = full.project.shots[0]!.layers.find(layer => layer.id === fixture.layerId)?.endEffectorLocks?.[0];
+  expect(currentLock).not.toHaveProperty('activeRange');
+  expect(currentLock).not.toHaveProperty('weight');
+  expect(edit({ kind: 'remove', lockId })).toMatchObject({ ok: true, data: { changed: true, lock: null } });
+  expect(query(fixture.layerId)).toMatchObject({ ok: true, data: { locks: [] } });
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(3);
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(query(fixture.layerId)).toMatchObject({ ok: true, data: { locks: [{ lock: { id: lockId } }] } });
+});
+
+it('commits the authored solve to native keys without altering the shared rest rig or root motion', () => {
+  const fixture = buildLegPairFixture();
+  const session = open(fixture.project);
+  const address = { shotId: fixture.shotId, layerId: fixture.layerId };
+  const edit = (payload: unknown) => run({ name: 'character.end-effector.edit', session,
+    expectedRevision: editorProjectStore.getSnapshot()!.revision, ...address, edit: payload });
+  expect(edit({ kind: 'add', lock: { boneId: LEG_PAIR_BONE_IDS.leftFoot, space: 'character',
+    target: { x: 460, y: 515 } } })).toMatchObject({ ok: true, data: { changed: true } });
+  const before = editorProjectStore.getSnapshot()!;
+  expect(edit({ kind: 'solve', timeMs: 501 })).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+  expect(editorProjectStore.getSnapshot()).toBe(before);
+  expect(edit({ kind: 'solve', timeMs: 500 })).toMatchObject({ ok: true, data: { changed: true } });
+  const updated = editorProjectStore.getSnapshot()!.project;
+  expect(updated.characters).toEqual(before.project.characters);
+  const layer = updated.shots[0]!.layers.find(item => item.id === fixture.layerId)!;
+  const oldLayer = before.project.shots[0]!.layers.find(item => item.id === fixture.layerId)!;
+  expect([layer.x, layer.y, layer.rotationDeg]).toEqual([oldLayer.x, oldLayer.y, oldLayer.rotationDeg]);
+  const tracks = layer.shotMotion!.tracks.filter(track => track.keys.some(key => key.timeMs === 500));
+  expect(tracks.length).toBeGreaterThan(0);
+  expect(tracks.every(track => track.target.kind === 'character-bone' &&
+    (track.target.boneId === LEG_PAIR_BONE_IDS.leftThigh || track.target.boneId === LEG_PAIR_BONE_IDS.leftShin))).toBe(true);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(2);
+});
