@@ -25,6 +25,8 @@ For character edits, use `character.definition.edit` only when the change should
 
 For an Adaptive Parts Character, query `body-poses` for saved poses, then use `character.body-pose.plan` before `.apply` on an explicit Shot, Layer and frame. Choose base pose or a native keyframe deliberately; check the receipt for any Part or Bone that cannot be applied.
 
+For an imported Graphic Shape, use `query graphic-shape-state` with `fromSource: true` to discover exact region IDs from verified project media without writing. Then pass a returned region ID to `graphic.shape.edit` with the intended instance or definition scope. Never provide raw SVG or a path.
+
 Plan before a wide edit. Use `asset.replacement.plan` for compatible image changes and explicitly select a smaller scope if other references cannot be changed. Use `layer.temporal.edit` for actual Expression and Graphic frame events, and `timeline.clip-group.plan` for moving actions, dialogue and audio together; confirm the planned effective offset if clamped.
 
 Keep reusable work in the project. Save animation source ranges with `animation-segment.save` and use `.plan` and `.place` in an addressed Shot. Save a Shot structure with `shot-template.save` and instantiate a separate Shot with `shot.from-template`. These are not cross-project imports. Use runtime `help` for exact parameters and report any unsupported dependencies.

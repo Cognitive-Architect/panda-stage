@@ -152,7 +152,7 @@ const QueryTargetSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('asset-references'), assetId: z.uuid(), ...QueryPage }),
   z.strictObject({ kind: z.literal('graphics'), ...QueryPage }),
   z.strictObject({ kind: z.literal('graphic-shape-state'), shotId: z.uuid(), layerId: z.uuid(), animationId: z.uuid(),
-    ...GraphicNodeTargetShape, scope: GraphicShapeScope, ...QueryPage }),
+    ...GraphicNodeTargetShape, scope: GraphicShapeScope, fromSource: z.boolean().optional(), ...QueryPage }),
   z.strictObject({ kind: z.literal('graphic-node-state'), shotId: z.uuid(), layerId: z.uuid(), animationId: z.uuid(),
     ...GraphicNodeTargetShape, keyOffset: TimeMsSchema.optional(), keyLimit: z.number().int().min(1).max(100).optional() }),
   z.strictObject({ kind: z.literal('graphic-nodes'), animationId: z.uuid(), frameOrdinal: TimeMsSchema,

@@ -33,6 +33,7 @@ import {
   withFlaShapeTweenHintDraftPick,
 } from '../../src/renderer/features/canvas/flaShapeTweenHintAuthoring';
 import { FlaGraphicStructureProjection } from '../../src/renderer/features/canvas/FlaGraphicStructureProjection';
+import { runDesktopGraphicShapeSource } from '../../src/renderer/shell/desktopAutomationGraphicShape';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
 import { editorProjectStore, EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
@@ -797,5 +798,56 @@ it('authors prepared regions and Shape Tween timing through the formal desktop c
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(3);
     expect(editorProjectStore.undo()).toBe(true);
     expect(query('definition')).toMatchObject({ ok: true, data: { tweens: [{ endTimeMs: 1000 }] } });
+  } finally { editorProjectStore.clear(); }
+});
+
+it('previews a verified project SVG without edits, then authors only its selected instance', async () => {
+  const f = buildHintProject();
+  const project = ProjectSchema.parse({
+    ...f.project,
+    animations: [{ ...f.definition, flaGraphicSharedShapeOverrides: undefined, structure: shapeStructure() }],
+    assets: f.project.assets.map(asset => asset.id === IDS.assetChar ? { ...asset, mimeType: 'image/svg+xml' } : asset),
+  });
+  const root = 'D:/verify/source-shape.pandastage';
+  editorProjectStore.open(root, project);
+  const sessionId = '20900000-0000-4000-8000-000000000001';
+  const address = { shotId: f.shotId, layerId: f.layerId, animationId: GRAPHIC_ID, frameOrdinal: 0, nodePath: [...SHAPE_PATH] };
+  const request = (command: unknown) => DesktopAutomationRendererRequestSchema.parse({
+    requestId: sessionId, sessionId, appVersion: '0.1.0', deadlineMs: Date.now() + 5000, command,
+  });
+  const bytes = new TextEncoder().encode(SQUARE_SVG);
+  const response = { ok: true, status: 'ready', assetId: IDS.assetChar, mimeType: 'image/svg+xml',
+    byteLength: bytes.length, bytes, width: 200, height: 200 } as const;
+  const read = vi.fn().mockResolvedValue(response);
+  try {
+    const before = editorProjectStore.getSnapshot()!;
+    const query = request({ name: 'query', target: { kind: 'graphic-shape-state', ...address, scope: 'instance', fromSource: true } });
+    if (query.command.name !== 'query' || query.command.target.kind !== 'graphic-shape-state') throw new Error('Bad query fixture');
+    expect(await runDesktopGraphicShapeSource(query, query.command.target, { readCanvasImage: read })).toMatchObject({
+      ok: true, data: { geometryStatus: 'source-drawing', revision: before.revision, items: [{ regionRef: SQUARE.regionRef, color: '#FF0000' }] },
+    });
+    expect(read).toHaveBeenCalledWith({ projectRoot: root, assetId: IDS.assetChar, sha256: project.assets.find(asset => asset.id === IDS.assetChar)!.sha256 });
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+    const cmd = request({ name: 'graphic.shape.edit', ...address, expectedRevision: before.revision,
+      session: { sessionId, projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! },
+      edit: { kind: 'fill', scope: 'instance', regionRef: SQUARE.regionRef, color: '#123abc' } });
+    if (cmd.command.name !== 'graphic.shape.edit') throw new Error('Bad edit fixture');
+    const commit = vi.fn((svg?: string) => executeDesktopAutomation(cmd, () => false, undefined, svg));
+    expect(await runDesktopGraphicShapeSource(cmd, cmd.command, { readCanvasImage: read }, commit, () => false))
+      .toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+    expect(commit).not.toHaveBeenCalled();
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    expect(await runDesktopGraphicShapeSource(cmd, cmd.command, { readCanvasImage: read }, commit, () => true))
+      .toMatchObject({ ok: true, data: { changed: true, geometryStatus: 'authored', items: [{ color: '#123ABC' }] } });
+    expect(evaluateShapeRegion(editorProjectStore.getSnapshot()!.project, f.layerId, 0)?.fill).toMatchObject({ color: '#123ABC' });
+    expect(findDefinition(editorProjectStore.getSnapshot()!.project).flaGraphicSharedShapeOverrides).toBeUndefined();
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+    expect(editorProjectStore.undo()).toBe(true);
+    expect(evaluateShapeRegion(editorProjectStore.getSnapshot()!.project, f.layerId, 0)).toBeNull();
+    expect(await runDesktopGraphicShapeSource(query, query.command.target, { readCanvasImage: async () => {
+      editorProjectStore.editProject(value => ({ ...value, name: 'Concurrent edit' }));
+      return response;
+    } })).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
   } finally { editorProjectStore.clear(); }
 });

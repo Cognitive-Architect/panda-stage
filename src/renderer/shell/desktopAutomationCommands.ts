@@ -272,7 +272,7 @@ export function summarizeScriptPlan(plan: ScriptPerformancePlan): Record<string,
 }
 
 export function executeDesktopAutomation(request: DesktopAutomationRendererRequest,
-  previewDraft: (project: Project, shotId: string) => boolean, verifiedIntentMedia?: string | ReadonlySet<string>): DesktopAutomationResult {
+  previewDraft: (project: Project, shotId: string) => boolean, verifiedIntentMedia?: string | ReadonlySet<string>, graphicSourceSvg?: string): DesktopAutomationResult {
   if (Date.now() >= request.deadlineMs) return fail('TIMEOUT', 'The desktop command expired.');
   const command = request.command;
   if (command.name === 'state') return readState(request);
@@ -362,7 +362,7 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       return outcome(current.revision, { command: command.name, ...change.value });
     }
     if (command.name === 'graphic.shape.edit') {
-      const change = editorProjectStore.editProjectWithResult(project => applyDesktopGraphicShape(project, command), '编辑元件形状');
+      const change = editorProjectStore.editProjectWithResult(project => applyDesktopGraphicShape(project, command, graphicSourceSvg), '编辑元件形状');
       return outcome(current.revision, { command: command.name, ...change.value });
     }
     if (command.name === 'graphic.node.author') {

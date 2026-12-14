@@ -1,3 +1,4 @@
+import { runDesktopGraphicShapeSource } from './desktopAutomationGraphicShape';
 import { executeDesktopFlaParts, readDesktopFlaPartsImportStatus } from './desktopAutomationFlaParts';
 import { executeDesktopFlaVideo } from './desktopAutomationFlaVideo';
 import { executeDesktopFlaGraphic } from './desktopAutomationFlaGraphic';
@@ -77,6 +78,9 @@ export function useDesktopAutomation(state: EditorState): void {
         const name = request.command.name;
         const asynchronous = request.command.name === 'asset.import' && syncAssetImport
           ? executeDesktopAssetImport(request, request.command, bridge!, syncAssetImport, canCommit)
+          : request.command.name === 'graphic.shape.edit'
+          ? runDesktopGraphicShapeSource(request, request.command, window.pandaStage.assets,
+            svg => executeDesktopAutomation(request, latest.current.previewDraft, undefined, svg), canCommit)
           : request.command.name === 'asset.delete' && syncAssetImport
           ? executeDesktopAssetDelete(request, request.command, window.pandaStage.assets, syncAssetImport, canCommit)
           : syncAssetImport && (request.command.name === 'resource.source' || request.command.name === 'resource.preview' || request.command.name === 'resource.apply')
@@ -157,6 +161,12 @@ export function useDesktopAutomation(state: EditorState): void {
           if (!disposed) bridge.respond({ requestId: request.requestId, result: {
             ok: false, code: 'COMMAND_FAILED', message: 'The asset image could not be read.',
           } });
+        });
+        return;
+      }
+      if (request.command.name === 'query' && request.command.target.kind === 'graphic-shape-state' && request.command.target.fromSource) {
+        void runDesktopGraphicShapeSource(request, request.command.target, window.pandaStage.assets).then(result => {
+          if (!disposed) bridge.respond({ requestId: request.requestId, result });
         });
         return;
       }
