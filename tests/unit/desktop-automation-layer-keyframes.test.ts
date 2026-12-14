@@ -240,6 +240,30 @@ it('captures a formal motion preset and applies it to a different shot without c
   expect(view.snapshot().project.shots.find(shot => shot.id === target.id)).toEqual(result);
 });
 
+it('copies a key selection at frame-relative offsets without overwriting by default', () => {
+  const view = workspace();
+  const property = 'transform.offsetX';
+  for (const timeMs of [42, 125]) {
+    expect(view.keyframe({ kind: 'upsert', timeMs, values: { [property]: timeMs } }).ok).toBe(true);
+  }
+  const before = view.snapshot();
+  const key = (timeMs: number) => ({ layerId: view.layerId, target: { kind: 'layer', layerId: view.layerId },
+    property, timeMs });
+  const copy = (name: 'plan' | 'apply', targetTimeMs: number, conflictPolicy = 'preserve') => execute({
+    name: `timeline.keys.retime.${name}`, session: view.session, shotId: view.shotId, expectedRevision: before.revision,
+    keys: [key(42), key(125)], edit: { kind: 'copy', targetTimeMs }, conflictPolicy,
+  });
+  expect(copy('apply', 125)).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+  expect(copy('plan', 125, 'replace')).toMatchObject({ ok: true, data: { plan: { replacedKeys: [key(125)] } } });
+  expect(copy('plan', 250)).toMatchObject({ ok: true, data: { remappedKeys: [key(250), key(333)] } });
+  expect(view.snapshot()).toBe(before);
+  expect(copy('apply', 250)).toMatchObject({ ok: true, data: { changed: true } });
+  const keys = view.layer().shotMotion?.tracks.find(track => track.property === property)?.keys;
+  expect(keys?.filter(k => k.timeMs > 0).map(k => [k.timeMs, k.value])).toEqual([[42, 42], [125, 125], [250, 42], [333, 125]]);
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(view.snapshot().project).toEqual(before.project);
+});
+
 it('plans and scales only addressed property keys, retaining unselected keys, values and one Undo', () => {
   const view = workspace();
   const add = (timeMs: number, values: Record<string, number>) => view.keyframe({ kind: 'upsert', timeMs, values });

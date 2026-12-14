@@ -39,10 +39,10 @@ To import an independent animation segment, select `kind: "animation-segment"` i
 
 For visual reads listed in `capabilities.cliImageOutput`, put `--image-dir <existing folder>` before the command. Inspect each returned `imagePath` and remove the generated subfolder when done. Unsupported formats retain Base64. Definition thumbnails do not prove stage rendering.
 
-- 用 `layer.copy.plan/apply` 预览并提交复制、阵列或平铺。混合平移用 `timeline.shift.plan/apply`，指定 dialogueIds、eventIds、layerMotionSpans 和 deltaMs。核对实际帧吸附、共享音频 split/include 及 skipped，剔除跳过项再提交。
+- 用 `layer.copy.plan/apply` 预览并提交复制、阵列或平铺。复制属性键用 `timeline.keys.retime.plan/apply` 的 copy，指定 targetTimeMs，可选兼容的 targetLayerId。默认保护现有键，覆盖前核对 plan.replacedKeys。混合平移用 `timeline.shift.plan/apply`，指定 dialogueIds、eventIds、layerMotionSpans 和 deltaMs。核对实际帧吸附、共享音频 split/include 及 skipped，剔除跳过项再提交。
 - 原子 batch 共用一次版本检查。素材、角色创建与定义、实例、骨骼、图层键按 help 的子集组合。创建角色用 as 命名，后续定义编辑或建骨用 characterId 的 {ref: 别名}。独立 sequence 用真实 ID，逐项核对结果。
 - `dialogue.schedule.plan/apply` 保留原编号，重名用 manualAudioAssetId 指定，静音用 null，确认延长镜头后再提交。查 dialogue-anchors 和 timeline-events 核对联动。共享样式用 subtitle.style.edit。
-- 查 assembly、vector-skins 后用 character.definition.edit 管理共享分件、绑定、蒙皮、talking 和 subtitle.preference。单实例用 character.part.instance.edit。asset.replacement.plan 区分 character-part、instance-part 和单独占用音轨的 dialogue-voice。
+- 查 assembly、vector-skins 后用 character.definition.edit 管理共享分件、绑定、蒙皮、talking 和 subtitle.preference。单实例用 character.part.instance.edit。asset.replacement.plan 区分 character-part、instance-part 和单独占用音轨的 dialogue-voice，嘴型集合图片按 mouth-pose 的 characterId 和 poseId 单独替换。
 - 查 part-motion、face-motion、bone-motion 后写相应角色键。motion.template.plan/apply 处理表情与动作模板，motion.mapping.plan/apply 要核对缺件和映射。action.edit 管理捕获与放置，action.save/remove 管理定义。先查 action-source 再用 action.source.edit 按源时间改实例副本。
 - `fla.batch` 每次至多四项，先检查、选目标、预览再导入。按标准错误中的任务 ID 取消或查状态，结果未知先核实。图片批量用 library.preview 和 asset.import。
 - 跨工程 character-action 用 actionTarget 指定 characterId 和 partMap，逐一匹配独立身体部件，烘焙动画用空映射。核对 resource.preview 的 actionPlans 和问题，再读 resource.apply 的 importedActions 与 continuation。私有副本留在原图层。

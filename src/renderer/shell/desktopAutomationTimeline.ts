@@ -1,4 +1,5 @@
-import { applyDiscretePropertyKeyMove, planDiscretePropertyKeyMove, planDiscretePropertyKeyScale } from '../../domain/services/DiscretePropertyKeyService';
+import { applyDiscretePropertyKeyMove, copyDiscretePropertyKeys, pasteDiscretePropertyKeys,
+  planDiscretePropertyKeyMove, planDiscretePropertyKeyScale } from '../../domain/services/DiscretePropertyKeyService';
 import { isValidFrameTime } from '../../domain/timeline/frame-grid';
 import { characterBoneCompositeKeyTimes, characterBonePoseValues } from '../../domain/services/CharacterBoneService';
 import { applyClipGroupMove, planClipGroupMove } from '../../domain/services/TimelineClipGroupService';
@@ -37,6 +38,13 @@ export function prepareDesktopKeyRetime(project: Project, command: Command<'time
     throw new Error('The Shot or one selected key is outside the formal frame grid.');
   }
   const scope = { shotId, keys, conflictPolicy };
+  if (edit.kind === 'copy') {
+    const clipboard = copyDiscretePropertyKeys(project, scope);
+    const { project: candidate, remappedKeys, replacedKeys } = pasteDiscretePropertyKeys(project, {
+      shotId, clipboard, targetTimeMs: edit.targetTimeMs, targetLayerId: edit.targetLayerId, conflictPolicy,
+    });
+    return { project: candidate, value: { edit, remappedKeys, plan: { replacedKeys } } };
+  }
   if (edit.kind === 'scale' && (!isValidFrameTime(edit.anchorTimeMs) || edit.anchorTimeMs > shot.durationMs)) {
     throw new Error('The retime anchor must be on the Shot frame grid.');
   }

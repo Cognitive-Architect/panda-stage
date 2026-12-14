@@ -113,6 +113,27 @@ function withReplacement(base = buildProject(), locked = false) {
     ? { ...layer, locked } : layer) })) });
 }
 
+it('replaces only the selected mouth pose and preserves drive mappings and the original image', () => {
+  const base = withReplacement();
+  const set = { driveMode: 'mouth-poses', restPoseId: id(501),
+    analyzerMapping: { rest: id(501), open: id(502), wide: id(502), round: id(502), closed: id(501) },
+    poses: [501, 502].map(index => ({ id: id(index), name: String(index), target: { kind: 'face' },
+      source: { kind: 'image', assetId: IDS.assetBg } })) };
+  const project = ProjectSchema.parse({ ...base, characters: base.characters.map(item => ({ ...item, mouthPoseSet: set })) });
+  editorProjectStore.open('C:/example/poses.pandastage', project);
+  const target = { kind: 'mouth-pose', characterId: IDS.character, poseId: id(502) };
+  const scope = { kind: 'selected', targets: [target] };
+  expect(replace('plan', IDS.assetBg, id(100), scope)).toMatchObject({ ok: true, data: { canApply: true,
+    targets: [{ target, sharedDefinition: true }] } });
+  expect(replace('apply', IDS.assetBg, id(100), scope)).toMatchObject({ ok: true, data: { changed: true } });
+  const saved = editorProjectStore.getSnapshot()!.project;
+  expect(saved.characters.find(item => item.id === IDS.character)?.mouthPoseSet).toEqual({ ...set,
+    poses: [set.poses[0], { ...set.poses[1], source: { kind: 'image', assetId: id(100) } }] });
+  expect(saved.assets).toEqual(project.assets);
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(editorProjectStore.getSnapshot()!.project).toEqual(project);
+});
+
 it('plans and applies a compatible whole-project image replacement in one Undo without deleting the source', () => {
   const project = withReplacement();
   editorProjectStore.open('C:/example/replace-image.pandastage', project);

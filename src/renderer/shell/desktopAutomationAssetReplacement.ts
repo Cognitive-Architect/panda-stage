@@ -11,6 +11,7 @@ type Row = { target: Target; state: 'ready' | 'blocked'; sharedDefinition: boole
 
 function targetKey(target: Target): string {
   switch (target.kind) {
+    case 'mouth-pose': return `pose:${target.characterId}:${target.poseId}`;
     case 'character-part': return `part:${target.characterId}:${target.partId}`;
     case 'instance-part': return `override:${target.shotId}:${target.layerId}:${target.partId}`;
     case 'dialogue-voice': return `voice:${target.shotId}:${target.dialogueId}`;
@@ -67,6 +68,11 @@ function directTargets(project: Project, assetId: string): Target[] {
     if (!character.mouthOpenVisualSource && character.mouthOpenAssetId === assetId) {
       targets.push({ kind: 'character-mouth', characterId: character.id });
     }
+    for (const pose of character.mouthPoseSet?.poses ?? []) {
+      if (pose.source.kind === 'image' && pose.source.assetId === assetId) {
+        targets.push({ kind: 'mouth-pose', characterId: character.id, poseId: pose.id });
+      }
+    }
   }
   return targets;
 }
@@ -107,6 +113,14 @@ export function prepareDesktopAssetReplacement(
     try {
       let note: string | undefined;
       switch (target.kind) {
+        case 'mouth-pose': {
+          const set = next.characters.find(item => item.id === target.characterId)?.mouthPoseSet;
+          if (!set || replacement.kind !== 'image') throw new Error('Mouth pose requires an image.');
+          next = character.setMouthPoseSet(next, target.characterId, { ...set,
+            poses: set.poses.map(pose => pose.id === target.poseId
+              ? { ...pose, source: { kind: 'image', assetId: replacement.id } } : pose) });
+          break;
+        }
         case 'character-part':
           next = applyDesktopCharacterEdit(next, { name: 'character.definition.edit', characterId: target.characterId,
             edit: { kind: 'part.source', partId: target.partId, source: { kind: 'image', assetId: replacement.id } } }, assertAssetAvailable).project;

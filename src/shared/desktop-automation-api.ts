@@ -302,6 +302,7 @@ const AssetReplacementTargetSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('character-body'), characterId: z.uuid() }),
   z.strictObject({ kind: z.literal('character-expression'), characterId: z.uuid(), expressionId: z.uuid() }),
   z.strictObject({ kind: z.literal('character-mouth'), characterId: z.uuid() }),
+  z.strictObject({ kind: z.literal('mouth-pose'), characterId: z.uuid(), poseId: z.uuid() }),
 ]);
 const AssetReplacementShape = {
   ...Scene, expectedRevision: TimeMsSchema, sourceAssetId: z.uuid(), replacementAssetId: z.uuid(),
@@ -370,6 +371,7 @@ const TimelineKeyRetimeShape = {
   edit: z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('move'), deltaFrames: z.number().int().safe() }),
     z.strictObject({ kind: z.literal('scale'), anchorTimeMs: TimeMsSchema, scaleFactor: z.number().finite().positive() }),
+    z.strictObject({ kind: z.literal('copy'), targetTimeMs: TimeMsSchema, targetLayerId: z.uuid().optional() }),
   ]),
   conflictPolicy: z.enum(['preserve', 'replace']).optional(),
 };

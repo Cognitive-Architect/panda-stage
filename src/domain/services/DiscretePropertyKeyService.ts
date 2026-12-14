@@ -685,7 +685,8 @@ export function pasteDiscretePropertyKeys(
     readonly targetLayerId?: string;
     readonly conflictPolicy?: DiscreteKeyConflictPolicy;
   },
-): DiscretePropertyKeyMutationResult {
+): DiscretePropertyKeyMutationResult & { readonly replacedKeys: readonly DiscretePropertyKeyRef[] } {
+  const replacedKeys: DiscretePropertyKeyRef[] = [];
   const conflictPolicy = input.conflictPolicy ?? 'preserve';
   if (input.clipboard.entries.length === 0) {
     throw new Error('剪贴板中没有可粘贴的关键帧。');
@@ -723,12 +724,16 @@ export function pasteDiscretePropertyKeys(
     if (destTimeMs > maxFrameTime) {
       throw new Error('粘贴后的关键帧超出镜头有效帧范围。');
     }
-    if (track.keys.some((k) => k.timeMs === destTimeMs) && conflictPolicy === 'preserve') {
-      throw new Error(`目标时间 ${destTimeMs} ms 已存在关键帧，请调整位置或明确选择替换。`);
+    if (track.keys.some((k) => k.timeMs === destTimeMs)) {
+      if (conflictPolicy === 'preserve') {
+        throw new Error(`目标时间 ${destTimeMs} ms 已存在关键帧，请调整位置或明确选择替换。`);
+      }
+      replacedKeys.push({ layerId: destLayerId, target: destTarget, property: entry.property, timeMs: destTimeMs });
     }
 
     const tid = discretePropertyTrackId(destLayerId, destTarget, entry.property);
     let list = additionsByTrack.get(tid);
+    if (list?.some(key => key.timeMs === destTimeMs)) throw new Error('多个来源键不能粘贴到同一个目标键。');
     if (!list) {
       list = [];
       additionsByTrack.set(tid, list);
@@ -785,7 +790,7 @@ export function pasteDiscretePropertyKeys(
     layerTrackUpdates,
     checkTimesList,
   );
-  return { project: nextProject, remappedKeys };
+  return { project: nextProject, remappedKeys, replacedKeys };
 }
 
 /** Insert a sampled keyframe at `timeMs` on a single property track, preserving curves on both sides. */
