@@ -449,6 +449,7 @@ export function ProjectResourceImportDialog({
       if (!result.recovery) confirmPending.current = false;
       return;
     }
+    operationPreferences.writePatch({ importReuseIdenticalAssets: reuseIdenticalAssets });
     setReceipt(describeCrossProjectImportResult(result));
     setProcessed((previous) => new Set([...previous, ...selectedResources.map(optionKey)]));
     setSelectedKeys((previous) => new Set([...previous].filter((key) => !selectedResources.some((item) => optionKey(item) === key))));

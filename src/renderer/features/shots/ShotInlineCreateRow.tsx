@@ -102,6 +102,8 @@ export function ShotInlineCreateRow({
     if (failure !== null) {
       updateDraft({ error: failure });
       nameInputRef.current?.focus();
+    } else {
+      operationPreferences.writePatch({ shotDurationMs: parsedDuration.durationMs });
     }
   };
 

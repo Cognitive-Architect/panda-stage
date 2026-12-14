@@ -249,7 +249,7 @@ export class RepeatCommandStore {
               value: {
                 ok: true,
                 label,
-                appliedCount: plan.affectedLayerIds.length,
+                appliedCount: plan.changedCount,
                 skippedCount: plan.skipped.length,
               },
             };

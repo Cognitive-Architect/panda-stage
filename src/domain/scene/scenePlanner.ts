@@ -1003,3 +1003,147 @@ export function applyAutoScenePlan(
     blocks: reapplied.blocks,
   };
 }
+
+export type EquivalentSceneOverrideInput =
+  | {
+      readonly role: 'background';
+      readonly sourceBlockIndex: number;
+      readonly override: SceneBackgroundRef | 'skip';
+      readonly localExceptionBlockIndices?: readonly number[];
+    }
+  | {
+      readonly role: 'character';
+      readonly sourceBlockIndex: number;
+      readonly sourceCastIndex: number;
+      readonly override: { readonly characterId: string; readonly expressionId?: string } | 'skip';
+      readonly localExceptionKeys?: readonly string[];
+    }
+  | {
+      readonly role: 'prop';
+      readonly sourceBlockIndex: number;
+      readonly sourcePropIndex: number;
+      readonly override: ScenePropRef | 'skip';
+      readonly localExceptionKeys?: readonly string[];
+    };
+
+/**
+ * Q28 / R002 (U05): Propagates a single manual correction across all equivalent
+ * scene draft items (same role + normalized query name + expression) in ONE step,
+ * while strictly keeping explicit independent local exceptions untouched.
+ */
+export function propagateEquivalentSceneOverride(
+  drafts: readonly SceneDraftBlock[],
+  currentOverrides: ScenePlanOverrides,
+  correction: EquivalentSceneOverrideInput,
+): { readonly overrides: ScenePlanOverrides; readonly propagatedCount: number } {
+  const next: Record<number, SceneBlockOverrides> = {};
+  for (const [key, value] of Object.entries(currentOverrides)) {
+    next[Number(key)] = {
+      ...value,
+      ...(value.cast ? { cast: { ...value.cast } } : {}),
+      ...(value.props ? { props: { ...value.props } } : {}),
+    };
+  }
+  const sourceDraft = drafts.find((d) => d.index === correction.sourceBlockIndex);
+  if (!sourceDraft) return { overrides: currentOverrides, propagatedCount: 0 };
+
+  let propagatedCount = 0;
+
+  if (correction.role === 'background') {
+    if (!sourceDraft.backgroundName) {
+      next[sourceDraft.index] = {
+        ...(next[sourceDraft.index] ?? {}),
+        background: correction.override,
+      };
+      return { overrides: next, propagatedCount: 1 };
+    }
+    const targetKey = normalizeSceneResourceName(sourceDraft.backgroundName);
+    const exceptions = new Set(correction.localExceptionBlockIndices ?? []);
+    for (const draft of drafts) {
+      if (!draft.backgroundName) continue;
+      if (normalizeSceneResourceName(draft.backgroundName) !== targetKey) continue;
+      if (draft.index !== sourceDraft.index && exceptions.has(draft.index)) {
+        continue;
+      }
+      next[draft.index] = {
+        ...(next[draft.index] ?? {}),
+        background: correction.override,
+      };
+      propagatedCount += 1;
+    }
+    return { overrides: next, propagatedCount };
+  }
+
+  if (correction.role === 'character') {
+    const sourceCast = sourceDraft.cast[correction.sourceCastIndex];
+    if (!sourceCast) return { overrides: currentOverrides, propagatedCount: 0 };
+    const nameKey = normalizeSceneResourceName(sourceCast.name);
+    const exprKey = sourceCast.expression ? normalizeSceneResourceName(sourceCast.expression) : '';
+    const exceptions = new Set(correction.localExceptionKeys ?? []);
+    for (const draft of drafts) {
+      draft.cast.forEach((cast, castIndex) => {
+        if (normalizeSceneResourceName(cast.name) !== nameKey) return;
+        const candExpr = cast.expression ? normalizeSceneResourceName(cast.expression) : '';
+        if (candExpr !== exprKey) return;
+        const itemKey = `${draft.index}:${castIndex}`;
+        const isSource =
+          draft.index === sourceDraft.index && castIndex === correction.sourceCastIndex;
+        if (!isSource && exceptions.has(itemKey)) return;
+        const blockOv = next[draft.index] ?? {};
+        next[draft.index] = {
+          ...blockOv,
+          cast: { ...(blockOv.cast ?? {}), [castIndex]: correction.override },
+        };
+        propagatedCount += 1;
+      });
+    }
+    return { overrides: next, propagatedCount };
+  }
+
+  const sourceProp = sourceDraft.props[correction.sourcePropIndex];
+  if (!sourceProp) return { overrides: currentOverrides, propagatedCount: 0 };
+  const propKey = normalizeSceneResourceName(sourceProp.name);
+  const exceptions = new Set(correction.localExceptionKeys ?? []);
+  for (const draft of drafts) {
+    draft.props.forEach((prop, propIndex) => {
+      if (normalizeSceneResourceName(prop.name) !== propKey) return;
+      const itemKey = `${draft.index}:${propIndex}`;
+      const isSource =
+        draft.index === sourceDraft.index && propIndex === correction.sourcePropIndex;
+      if (!isSource && exceptions.has(itemKey)) return;
+      const blockOv = next[draft.index] ?? {};
+      next[draft.index] = {
+        ...blockOv,
+        props: { ...(blockOv.props ?? {}), [propIndex]: correction.override },
+      };
+      propagatedCount += 1;
+    });
+  }
+  return { overrides: next, propagatedCount };
+}
+
+/**
+ * Q30 / R002: Partitions a planned AutoScenePlan into deterministic auto-resolved
+ * blocks vs exception blocks requiring focused user confirmation (ambiguous/missing/unusable).
+ */
+export function partitionScenePlanExceptions(plan: AutoScenePlan): {
+  readonly autoResolvedBlocks: readonly PlannedSceneBlock[];
+  readonly exceptionBlocks: readonly PlannedSceneBlock[];
+} {
+  const autoResolvedBlocks: PlannedSceneBlock[] = [];
+  const exceptionBlocks: PlannedSceneBlock[] = [];
+  const isExceptionStatus = (status: string): boolean =>
+    status === 'ambiguous' || status === 'missing' || status === 'unusable';
+  for (const block of plan.blocks) {
+    const hasException =
+      isExceptionStatus(block.background.status) ||
+      block.cast.some((c) => isExceptionStatus(c.match.status)) ||
+      block.props.some((p) => isExceptionStatus(p.match.status));
+    if (hasException) {
+      exceptionBlocks.push(block);
+    } else {
+      autoResolvedBlocks.push(block);
+    }
+  }
+  return { autoResolvedBlocks, exceptionBlocks };
+}

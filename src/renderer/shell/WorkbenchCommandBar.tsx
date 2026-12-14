@@ -84,7 +84,7 @@ export function WorkbenchCommandBar({
   const playbackLabel = preparing ? '取消播放' : playing ? '暂停' : '播放';
   const settingsDisabled = blocked || exportBusy;
   const {
-    history, undo, redo, status: historyStatus, error: historyError, clearError: clearHistoryError,
+    history, undo, redo, repeatLast, lastRepeatable, status: historyStatus, error: historyError, clearError: clearHistoryError,
   } = useHistoryCommands(blocked);
   const { currentTimeMs } = useTimelineUi();
   const saveTitle = saveState === 'saving' ? '保存中' : saveState === 'failed' ? '保存失败，重试保存' : saveState === 'dirty' ? '保存项目（有未保存更改）' : '保存项目';
@@ -150,6 +150,14 @@ export function WorkbenchCommandBar({
       <CommandMenu label="编辑">
         <Menu.Item disabled={blocked || history.undoCount === 0} onSelect={undo}>撤销 <kbd>Ctrl+Z</kbd></Menu.Item>
         <Menu.Item disabled={blocked || history.redoCount === 0} onSelect={redo}>重做 <kbd>Ctrl+Y</kbd></Menu.Item>
+        <Menu.Separator />
+        <Menu.Item
+          disabled={blocked || !lastRepeatable}
+          onSelect={repeatLast}
+          data-testid="menu-repeat-last"
+        >
+          重复上次操作{lastRepeatable ? `（${lastRepeatable.label}）` : ''} <kbd>Shift+R</kbd>
+        </Menu.Item>
       </CommandMenu>
       <CommandMenu label="视图">
         <Menu.Item disabled={blocked} onSelect={() => onCanvasView('fit')}>画布适合窗口</Menu.Item>
