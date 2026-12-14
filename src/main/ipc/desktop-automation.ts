@@ -16,6 +16,8 @@ import { AssetImportResponseSchema, type AssetImportResponse } from '../../share
 import type { createDesktopFrameObservationJobs } from './desktop-automation-frame-observation';
 import type { createDesktopExportJobs } from './desktop-automation-export';
 import type { createDesktopFlaInspectionJobs } from './desktop-automation-fla';
+import { previewDesktopLibrary, searchDesktopLibrary } from './desktop-automation-library';
+import type { ThumbnailGenerator } from '../services/ThumbnailService';
 import { IPC_CHANNELS } from '../../shared/ipc/channels';
 
 type AssetImportCommand = Extract<DesktopAutomationRendererRequest['command'], { name: 'asset.import' }>;
@@ -27,6 +29,7 @@ const discoveryNames = new Set<string>(['session.info', 'capabilities', 'help'])
 const desktopExportNames = new Set<string>([...DesktopExportCommandSchema.options.map(schema => schema.shape.name.value),
   DesktopFrameObservationCommandSchema.shape.name.value]);
 const isJobControl = (name: string) => name === 'job.status' || name === 'job.cancel';
+const isLibraryCommand = (name: string) => name.startsWith('library.');
 const isFlaInspectionCommand = (name: string) => name.startsWith('fla.inspect.');
 const projectLifecycleNames = new Set(['project.create', 'project.open', 'project.close', 'project.save']);
 const commandOptions = new Map<string, z.ZodType>(
@@ -34,8 +37,11 @@ const commandOptions = new Map<string, z.ZodType>(
 );
 type EditorAvailability = DesktopAutomationAvailabilityContext | null | undefined;
 
-function commandAvailability(name: string, context: EditorAvailability, flaAvailable: boolean, exportAvailable: boolean) {
+function commandAvailability(name: string, context: EditorAvailability, flaAvailable: boolean, exportAvailable: boolean, libraryPreviewAvailable: boolean) {
   if (discoveryNames.has(name)) return { status: 'available' };
+  if (isLibraryCommand(name)) return name === 'library.preview' && !libraryPreviewAvailable
+    ? { status: 'blocked', reason: 'THUMBNAIL_PROCESSOR_UNAVAILABLE' }
+    : { status: 'conditional', reason: name === 'library.search' ? 'EXPLICIT_ROOTS_REQUIRED' : 'IMAGE_CANDIDATES_REQUIRED' };
   if (isFlaInspectionCommand(name)) return flaAvailable
     ? { status: 'conditional', reason: 'FLA_SOURCE_OR_JOB_REQUIRED' }
     : { status: 'blocked', reason: 'FLA_INSPECTION_UNAVAILABLE' };
@@ -72,9 +78,9 @@ function commandAvailability(name: string, context: EditorAvailability, flaAvail
   return { status: 'available' };
 }
 
-function describeCommand(name: string, context: EditorAvailability, flaAvailable: boolean, exportAvailable: boolean) {
+function describeCommand(name: string, context: EditorAvailability, flaAvailable: boolean, exportAvailable: boolean, libraryPreviewAvailable: boolean) {
   const discovery = discoveryNames.has(name);
-  const category = discovery ? 'discovery' : (name === 'state' || name === 'query') ? 'read'
+  const category = discovery ? 'discovery' : (name === 'state' || name === 'query' || isLibraryCommand(name)) ? 'read'
     : isFlaInspectionCommand(name) ? 'inspection'
     : desktopExportNames.has(name) ? 'export'
     : projectLifecycleNames.has(name) ? 'lifecycle'
@@ -82,9 +88,9 @@ function describeCommand(name: string, context: EditorAvailability, flaAvailable
     : name === 'batch' || name === 'sequence' ? 'group'
     : name === 'recipe.preview' || name === 'character.appearance.source' ? 'interactive'
     : name.endsWith('.plan') ? 'plan' : 'edit';
-  return { name, category, requiresProject: name === 'project.save' || name === 'project.save-as' || (!discovery && !isFlaInspectionCommand(name) && !isJobControl(name) && name !== 'query' && !projectLifecycleNames.has(name)),
-    requiresEditor: !discovery && !isFlaInspectionCommand(name) && !isJobControl(name), registered: true,
-    availability: commandAvailability(name, context, flaAvailable, exportAvailable) };
+  return { name, category, requiresProject: name === 'project.save' || name === 'project.save-as' || (!discovery && !isFlaInspectionCommand(name) && !isLibraryCommand(name) && !isJobControl(name) && name !== 'query' && !projectLifecycleNames.has(name)),
+    requiresEditor: !discovery && !isFlaInspectionCommand(name) && !isLibraryCommand(name) && !isJobControl(name), registered: true,
+    availability: commandAvailability(name, context, flaAvailable, exportAvailable, libraryPreviewAvailable) };
 }
 
 /** Illustrative CLI parameter objects (the CLI supplies the command's name). */
@@ -92,6 +98,8 @@ function commandExamples(name: string, schema: z.ZodType) {
   const examples = name === 'query' ? [
     { parameters: { target: { kind: 'project' } }, note: 'Read the desktop session and current Project, even if no Project is open.' },
     { parameters: { target: { kind: 'shots', limit: 10 } }, note: 'With a Project open, list up to ten Shots.' },
+  ] : name === 'library.search' ? [
+    { parameters: { roots: ['C:/素材库'], search: '背景', limit: 20 }, note: 'Replace the example path with a directory authorized by the user.' },
   ] : name === 'help' ? [
     { parameters: { command: 'query' }, note: 'Read the registered query schema and its current availability.' },
   ] : name === 'project.settings' ? [
@@ -120,6 +128,7 @@ export async function startDesktopAutomation(options: {
   frameObservation?: ReturnType<typeof createDesktopFrameObservationJobs>;
   exportJobs?: ReturnType<typeof createDesktopExportJobs>;
   cliLauncherFile?: string;
+  thumbnailGenerator?: ThumbnailGenerator;
   flaInspection?: ReturnType<typeof createDesktopFlaInspectionJobs>;
   importAssets?: (projectRoot: string, command: AssetImportCommand) => Promise<AssetImportResponse>;
   selectResourceSource?: (projectRoot: string, command: ResourceSourceCommand) => Promise<ProjectResourceImportChooseResponse>;
@@ -196,6 +205,25 @@ export async function startDesktopAutomation(options: {
         reply({ ok: true, data: identity });
         return;
       }
+      if (command.name === 'library.search' || command.name === 'library.preview') {
+        const controller = new AbortController();
+        const cancel = () => controller.abort();
+        const timeout = setTimeout(cancel, DESKTOP_AUTOMATION_TIMEOUT_MS);
+        socket.once('close', cancel);
+        const result = command.name === 'library.search' ? searchDesktopLibrary(command, controller.signal)
+          : options.thumbnailGenerator ? previewDesktopLibrary(command, options.thumbnailGenerator, controller.signal)
+            : Promise.resolve(failure('UNAVAILABLE', 'The thumbnail processor is unavailable.'));
+        void result.then(value => {
+          if (!socket.destroyed) reply(value);
+        }, () => {
+          if (!socket.destroyed) reply(controller.signal.aborted ? failure('TIMEOUT', 'The library read timed out.')
+            : failure('COMMAND_FAILED', 'Unable to read the selected library sources.'));
+        }).finally(() => {
+          clearTimeout(timeout);
+          socket.removeListener('close', cancel);
+        });
+        return;
+      }
       if (command.name === 'fla.inspect.start' || command.name === 'fla.inspect.status' || command.name === 'fla.inspect.cancel') {
         const jobs = options.flaInspection;
         if (!jobs) reply(failure('UNAVAILABLE', 'The formal FLA inspector is unavailable.'));
@@ -216,7 +244,7 @@ export async function startDesktopAutomation(options: {
         let describe: (context: EditorAvailability) => DesktopAutomationResult;
         if (command.name === 'capabilities') {
           describe = context => ({ ok: true, data: { ...identity, availabilityScope,
-            commands: [...commandOptions.keys()].map(name => describeCommand(name, context, Boolean(options.flaInspection), Boolean(options.exportJobs))) } });
+            commands: [...commandOptions.keys()].map(name => describeCommand(name, context, Boolean(options.flaInspection), Boolean(options.exportJobs), Boolean(options.thumbnailGenerator))) } });
         } else {
           const schema = commandOptions.get(command.command);
           if (!schema) {
@@ -227,7 +255,7 @@ export async function startDesktopAutomation(options: {
             const jsonSchema = z.toJSONSchema(schema, { io: 'input', unrepresentable: 'any', target: 'draft-2020-12' });
             const examples = commandExamples(command.command, schema);
             describe = context => ({ ok: true, data: { ...identity, availabilityScope, command: command.command,
-              ...describeCommand(command.command, context, Boolean(options.flaInspection), Boolean(options.exportJobs)), schema: jsonSchema, ...(examples.length ? { examples } : {}) } });
+              ...describeCommand(command.command, context, Boolean(options.flaInspection), Boolean(options.exportJobs), Boolean(options.thumbnailGenerator)), schema: jsonSchema, ...(examples.length ? { examples } : {}) } });
           } catch {
             reply(failure('COMMAND_FAILED', 'The command schema could not be described by this build.'));
             return;

@@ -15,3 +15,6 @@ Use a running desktop instance and the formal local CLI. The installed Windows e
 6. **Report what actually happened.** Give the project path, verified outputs, and any unfinished work. For an observed capability gap, record the scene, expected versus actual, app version, exact command/error (no credentials), concise evidence, workaround, and whether it is a CLI, product, compatibility, usability, performance, or material gap.
 
 Do not edit software source or project data directly to create a work. Do not treat this skill as permission to create accounts, upload materials, install tools without consent, modify unrelated files, or run remote control. Do not present an absent capability, simulated observation, or untested installed workflow as working.
+
+
+When the user provides external material folders, use `library.search` with explicit authorized `roots`; narrow by name/path and `extensions`, then follow `nextOffset`. Inspect only selected files. `library.preview` reads up to six selected PNG/JPEG thumbnails (pass their returned `root` and `relativePath`); use the existing FLA inspection for selected FLA sources and formal import commands for the target project. Discovery and preview do not change the source or project.

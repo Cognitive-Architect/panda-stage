@@ -403,10 +403,21 @@ export const DesktopExportCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('job.cancel'), jobId: z.uuid() }),
 ]);
 export type DesktopExportCommand = z.infer<typeof DesktopExportCommandSchema>;
+export const DesktopLibraryCommandSchema = z.discriminatedUnion('name', [
+  z.strictObject({ name: z.literal('library.search'), roots: z.array(ProjectPathSchema).min(1).max(16),
+    search: z.string().trim().max(260).optional(),
+    extensions: z.array(z.enum(['png', 'jpg', 'jpeg', 'wav', 'mp3', 'fla'])).min(1).max(6).optional(),
+    offset: TimeMsSchema.max(1_000_000).optional(), limit: z.number().int().min(1).max(100).optional() }),
+  z.strictObject({ name: z.literal('library.preview'), candidates: z.array(z.strictObject({
+    root: ProjectPathSchema, relativePath: z.string().min(1).max(32_767),
+  })).min(1).max(6) }),
+]);
+export type DesktopLibraryCommand = z.infer<typeof DesktopLibraryCommandSchema>;
 export const DesktopAutomationSocketCommandSchema = z.discriminatedUnion('name', [
   ...DesktopAutomationCommandSchema.options,
   ...DesktopExportCommandSchema.options,
   DesktopFrameObservationCommandSchema,
+  ...DesktopLibraryCommandSchema.options,
   z.strictObject({ name: z.literal('session.info') }),
   z.strictObject({ name: z.literal('fla.inspect.start'), sourcePath: ProjectPathSchema.refine(value => /\.fla$/iu.test(value)) }),
   z.strictObject({ name: z.literal('fla.inspect.status'), jobId: z.uuid(),

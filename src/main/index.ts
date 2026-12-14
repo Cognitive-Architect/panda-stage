@@ -682,9 +682,10 @@ async function initialize(): Promise<void> {
     },
   });
   const thumbnailCache = new CacheService();
+  const thumbnailGenerator = new FFmpegThumbnailGenerator(mediaTools.ffmpegPath);
   const thumbnailService = new ThumbnailService(
     thumbnailCache,
-    new FFmpegThumbnailGenerator(mediaTools.ffmpegPath),
+    thumbnailGenerator,
   );
   const assetMetadataService = new AssetMetadataService({
     projectService,
@@ -1020,6 +1021,7 @@ async function initialize(): Promise<void> {
       appVersion: app.getVersion(),
       importAssets: createDesktopAutomationAssetImporter(assetImportService,
         projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null),
+      thumbnailGenerator,
       flaInspection: createDesktopFlaInspectionJobs(flaImportService),
       frameObservation: createDesktopFrameObservationJobs(exportService,
         projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null, app.getPath('temp')),
