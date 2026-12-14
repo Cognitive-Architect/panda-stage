@@ -25,6 +25,8 @@ For character edits, use `character.definition.edit` only when the change should
 
 For an Adaptive Parts Character, query `body-poses` for saved poses, then use `character.body-pose.plan` before `.apply` on an explicit Shot, Layer and frame. Choose base pose or a native keyframe deliberately; check the receipt for any Part or Bone that cannot be applied.
 
+Use `query action-source` to read one Character action event's source clock, effective trim/rate/loop, and current action ID. Use `action.source.edit` to adjust or reset its source mapping, copy the event to a private action, or restore its shared action. Do not use source trimming to move the event in the Shot clock.
+
 For an imported Graphic Shape, use `query graphic-shape-state` with `fromSource: true` to discover exact region IDs from verified project media without writing. Then pass a returned region ID to `graphic.shape.edit` with the intended instance or definition scope. Never provide raw SVG or a path.
 
 Plan before a wide edit. Use `asset.replacement.plan` for compatible image changes and explicitly select a smaller scope if other references cannot be changed. Use `layer.temporal.edit` for actual Expression and Graphic frame events, and `timeline.clip-group.plan` for moving actions, dialogue and audio together; confirm the planned effective offset if clamped.

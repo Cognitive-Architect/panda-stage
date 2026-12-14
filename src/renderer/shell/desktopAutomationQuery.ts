@@ -1,3 +1,4 @@
+import { readDesktopActionSource } from './desktopAutomationActionSource';
 import { readDesktopGraphicShape } from './desktopAutomationGraphicShape';
 import { readDesktopGraphicNodeState } from './desktopAutomationGraphicNodeAuthoring';
 import { summarizeDesktopLayerVisual } from './desktopAutomationLayerVisual';
@@ -165,6 +166,13 @@ export function queryDesktopProject(sessionId: string, target: QueryTarget): Des
       return ok(page(project.characters.map(({ id, mode, name }) => ({ id, mode, name })), target));
     case 'graphics':
       return ok(listDesktopGraphics(project, target));
+    case 'action-source':
+      try {
+        const { shotId, layerId, eventId } = target;
+        return ok(readDesktopActionSource(project, { shotId, layerId, eventId }));
+      } catch (error) {
+        return { ok: false, code: 'NOT_FOUND', message: error instanceof Error ? error.message : 'Action source not found.' };
+      }
     case 'graphic-shape-state':
       try { return ok(readDesktopGraphicShape(project, target)); }
       catch (error) { return { ok: false, code: 'NOT_FOUND', message: error instanceof Error ? error.message : 'Graphic shape not found.' }; }

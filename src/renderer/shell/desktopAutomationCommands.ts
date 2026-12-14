@@ -1,3 +1,4 @@
+import { applyDesktopActionSource } from './desktopAutomationActionSource';
 import { prepareDesktopLayerLayout } from './desktopAutomationLayerLayout';
 import { applyDesktopGraphicShape } from './desktopAutomationGraphicShape';
 import { applyDesktopGraphicNodeAuthoring } from './desktopAutomationGraphicNodeAuthoring';
@@ -359,6 +360,10 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         command.name === 'dialogue.edit' || command.name === 'mouth.cue') {
       const change = editorProjectStore.editProjectWithResult(project => applyDesktopSoundEdit(project, command,
         assetId => editorProjectStore.assertAssetNotDeleting(assetId)));
+      return outcome(current.revision, { command: command.name, ...change.value });
+    }
+    if (command.name === 'action.source.edit') {
+      const change = editorProjectStore.editProjectWithResult(project => applyDesktopActionSource(project, command), '编辑角色动作片段来源');
       return outcome(current.revision, { command: command.name, ...change.value });
     }
     if (command.name === 'graphic.shape.edit') {
