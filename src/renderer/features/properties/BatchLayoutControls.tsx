@@ -26,6 +26,7 @@ import {
 } from '../../../domain';
 import type { EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { layoutPreviewStore } from '../../stores/layoutPreviewStore';
+import { repeatCommandStore } from '../../stores/repeatCommandStore';
 import { timelineUiStore } from '../timeline/timelineUiStore';
 
 interface PreviewState {
@@ -164,10 +165,20 @@ export function BatchLayoutControls({
   function handleCommit(): void {
     if (!activePreview?.plan.ok || !activePreview.plan.candidateProject) return;
     const candidate = activePreview.plan.candidateProject;
-    const label = `排列图层：${LAYER_LAYOUT_ACTION_LABELS[activePreview.action]}`;
+    const action = activePreview.action;
+    const label = `排列图层：${LAYER_LAYOUT_ACTION_LABELS[action]}`;
     layoutPreviewStore.clear();
     setPreview(null);
     onApply(label, () => candidate);
+    repeatCommandStore.record({
+      kind: 'layout-arrange',
+      label,
+      action,
+      negativeGapStrategy,
+      groundYRatio: groundYPercent / 100,
+      leftXRatio: leftXPercent / 100,
+      rightXRatio: rightXPercent / 100,
+    });
   }
 
   function handleCancel(): void {

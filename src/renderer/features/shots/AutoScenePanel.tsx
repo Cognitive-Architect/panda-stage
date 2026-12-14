@@ -1,3 +1,4 @@
+import { Button } from '../../ui';
 import { QuickSceneTemplates } from './QuickSceneTemplates';
 import { AssetAudioPreview } from '../assets/AssetAudioPreview';
 import { QuickScenePerformance } from './QuickScenePerformance';
@@ -1127,6 +1128,11 @@ export function AutoScenePanel({
                       {block.background.selectedName ?? '空背景'}
                     </span>
                   )}
+                  {!quick && block.draft.backgroundName && sceneOverrides[block.blockIndex]?.background !== undefined && activePlan.blocks.length > 1 ? (
+                    <Button type="button" variant="secondary" onClick={() => bind('background')} disabled={workspaceSuspended || submitting}>
+                      填入同名待匹配背景
+                    </Button>
+                  ) : null}
                 </div>
 
                 {quick && <div className="quick-scene-fields">
@@ -1225,6 +1231,11 @@ export function AutoScenePanel({
                                   : castItem.match.selectedName}
                               </span>
                             )}
+                            {!quick && sceneOverrides[block.blockIndex]?.cast?.[castItem.index] !== undefined && activePlan.blocks.length > 1 ? (
+                              <Button type="button" variant="secondary" onClick={() => bind('cast', castItem.index)} disabled={workspaceSuspended || submitting}>
+                                填入同名待匹配角色
+                              </Button>
+                            ) : null}
                             {placement('castPositions', castItem.index, castItem.layerId)}
                           </div>
                         );
@@ -1290,6 +1301,11 @@ export function AutoScenePanel({
                                   : propItem.match.selectedName}
                               </span>
                             )}
+                            {!quick && sceneOverrides[block.blockIndex]?.props?.[propItem.index] !== undefined && activePlan.blocks.length > 1 ? (
+                              <Button type="button" variant="secondary" onClick={() => bind('props', propItem.index)} disabled={workspaceSuspended || submitting}>
+                                填入同名待匹配道具
+                              </Button>
+                            ) : null}
                             {placement('propPositions', propItem.index, propItem.layerId)}
                           </div>
                         );

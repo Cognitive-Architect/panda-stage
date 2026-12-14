@@ -1,6 +1,7 @@
 export * from './projectDuration';
 export * from './projectTime';
 export * from './canvasLayers';
+export * from './layerCharacterAppearance';
 export * from './coverageMaskFillRule';
 export * from './coverageMaskGeometry';
 export * from './stageRenderModel';

@@ -52,6 +52,7 @@ import {
   characterBoneProtectedPartIds,
   characterNodeMotionScaleBounds,
   compareCameraDrawingLayers,
+  computeMarqueeIntersectingLayerIds,
   resolveLayerAttachmentTargets,
   resolveLayerCameraTransform,
   createCharacterPartAnimationClip,
@@ -595,6 +596,14 @@ export function CanvasStage({
     ) ?? null;
   const [showCameraView, setShowCameraView] = useState(true);
   const [cameraToolShotId, setCameraToolShotId] = useState<string | null>(null);
+  const [marqueeDraft, setMarqueeDraft] = useState<{
+    readonly startX: number;
+    readonly startY: number;
+    readonly currentX: number;
+    readonly currentY: number;
+    readonly mode: 'replace' | 'add' | 'toggle';
+  } | null>(null);
+  const marqueeCommittedRef = useRef(false);
   const [cameraCurveDraft, setCameraCurveDraft] = useState<ShotCameraCurveDraft | null>(null);
   // #1490: a direct Bone gesture previews a formal evaluation candidate without
   // creating a revision, dirty state or History entry. Identity guards below
@@ -3030,8 +3039,28 @@ export function CanvasStage({
               id="project-canvas-stage"
               ref={canvasStageElementRef}
               onKeyDownCapture={(event) => {
-                if (event.key === 'Escape' && pickingParent) setParentPick(null);
-                else handleFlaGraphicEditKeyDownCapture(event);
+                if (event.key === 'Escape' && pickingParent) {
+                  setParentPick(null);
+                  return;
+                }
+                if (
+                  (event.ctrlKey || event.metaKey) &&
+                  event.key.toLowerCase() === 'a' &&
+                  !isEditableKeyboardTarget(event.target) &&
+                  !isMenuOrModalKeyboardTarget(event.target) &&
+                  !hasVisibleModal() &&
+                  !activeCharacterInstanceScope &&
+                  !flaGraphicEditActive &&
+                  shot
+                ) {
+                  event.preventDefault();
+                  const visibleIds = shot.layers
+                    .filter((candidate) => candidate.visible && candidate.id !== shot.backgroundLayerId)
+                    .map((candidate) => candidate.id);
+                  selectionStore.selectAllVisibleLayers(visibleIds);
+                  return;
+                }
+                handleFlaGraphicEditKeyDownCapture(event);
               }}
               onPointerDownCapture={creativePick ? (event) => {
                 if (event.button !== 0) return;
@@ -3051,6 +3080,50 @@ export function CanvasStage({
               <Stage
                 height={PROJECT_HEIGHT}
                 listening={!playbackActive}
+                onMouseMove={(event) => {
+                  if (!marqueeDraft) return;
+                  const point = event.target.getStage()?.getPointerPosition();
+                  if (!point) return;
+                  setMarqueeDraft((current) =>
+                    current ? { ...current, currentX: point.x, currentY: point.y } : null,
+                  );
+                }}
+                onMouseUp={() => {
+                  if (!marqueeDraft) return;
+                  const draft = marqueeDraft;
+                  setMarqueeDraft(null);
+                  const dx = Math.abs(draft.currentX - draft.startX);
+                  const dy = Math.abs(draft.currentY - draft.startY);
+                  if (dx < 4 && dy < 4) return;
+                  marqueeCommittedRef.current = true;
+                  const rect = {
+                    x: Math.min(draft.startX, draft.currentX),
+                    y: Math.min(draft.startY, draft.currentY),
+                    width: dx,
+                    height: dy,
+                  };
+                  const candidates = (stageModel?.layers ?? []).map((stageLayer) => {
+                    const local = stageLayer.visual.combinedLocalBounds;
+                    const width = Math.max(24, local.width * Math.abs(stageLayer.render.scaleX));
+                    const height = Math.max(24, local.height * Math.abs(stageLayer.render.scaleY));
+                    return {
+                      layerId: stageLayer.layer.id,
+                      isBackground: stageLayer.render.isBackground,
+                      visible: stageLayer.layer.visible && stageLayer.render.opacity > 0,
+                      bounds: {
+                        x: stageLayer.render.x - width / 2,
+                        y: stageLayer.render.y - height / 2,
+                        width,
+                        height,
+                      },
+                    };
+                  });
+                  const hitIds = computeMarqueeIntersectingLayerIds(candidates, rect);
+                  selectionStore.selectMarqueeLayers(hitIds, draft.mode);
+                  setInteractionStatus(
+                    hitIds.length > 0 ? `框选了 ${hitIds.length} 个图层。` : '框选范围内无可选图层。',
+                  );
+                }}
                 ref={konvaStageRef}
                 width={PROJECT_WIDTH}
               >
@@ -3059,7 +3132,44 @@ export function CanvasStage({
                     fill={displayCamera ? 'black' : '#111914'}
                     height={PROJECT_HEIGHT}
                     listening
-                    onClick={clearCanvasSelection}
+                    onClick={() => {
+                      if (marqueeCommittedRef.current) {
+                        marqueeCommittedRef.current = false;
+                        return;
+                      }
+                      clearCanvasSelection();
+                    }}
+                    onMouseDown={(event) => {
+                      if (
+                        event.evt.button !== 0 ||
+                        playbackActive ||
+                        cameraTool ||
+                        creativePick ||
+                        activeCharacterInstanceScope ||
+                        flaGraphicEditActive ||
+                        armAssembly ||
+                        pinWarpToolActive ||
+                        pickingParent
+                      ) {
+                        return;
+                      }
+                      const point = event.target.getStage()?.getPointerPosition();
+                      if (!point) return;
+                      marqueeCommittedRef.current = false;
+                      const mode: 'replace' | 'add' | 'toggle' =
+                        event.evt.ctrlKey || event.evt.metaKey
+                          ? 'toggle'
+                          : event.evt.shiftKey
+                            ? 'add'
+                            : 'replace';
+                      setMarqueeDraft({
+                        startX: point.x,
+                        startY: point.y,
+                        currentX: point.x,
+                        currentY: point.y,
+                        mode,
+                      });
+                    }}
                     onTap={clearCanvasSelection}
                     width={PROJECT_WIDTH}
                   />
@@ -3205,7 +3315,7 @@ export function CanvasStage({
                           <InteractiveSelectableLayer
                             characterMotion={displayCamera || cameraTool || pickingParent ? undefined : motionCanvasForLayer(layer, characterView, stageLayer.evaluated)}
                             characterView={characterView}
-                            transformerVisible={selectedLayerId === layer.id && layerTransformerVisible && transformerVisible && !cameraTool && !pickingParent}
+                            transformerVisible={selectedLayerIds.length <= 1 && selectedLayerId === layer.id && layerTransformerVisible && transformerVisible && !cameraTool && !pickingParent}
                             gestureContext={gestureContext}
                             viewportScale={transform.scale}
                             selectedCharacterNodeId={selectedLayerId === layer.id ? selectedCharacterNodeId : null}
@@ -3404,7 +3514,7 @@ export function CanvasStage({
                               );
                             }}
                             onError={setInteractionStatus}
-                            onSelect={(layerId, nodeId) => {
+                            onSelect={(layerId, nodeId, modifiers) => {
                               if (activeScenePreview) return;
                               if (pickingParent) {
                                 try {
@@ -3422,6 +3532,12 @@ export function CanvasStage({
                               if (flaGraphicEditScope && selectedFlaGraphicTarget?.layerId !== layerId) {
                                 setFlaGraphicEditScope(null);
                                 setSelectedFlaGraphicNodePath(null);
+                              }
+                              if (!render.isBackground && (modifiers?.ctrlKey || modifiers?.metaKey || modifiers?.shiftKey)) {
+                                selectionStore.toggleLayerSelection(layerId);
+                                const count = selectionStore.getSelectedLayerIds().length;
+                                setInteractionStatus(count > 1 ? `已选 ${count} 个图层。` : '已更新选区。');
+                                return;
                               }
                               if (render.isBackground) {
                                 selectionStore.selectExplicit(layerId);
@@ -3466,7 +3582,7 @@ export function CanvasStage({
                             effects={activeEffects?.layerId === layer.id ? activeEffects.effects : layer.visualEffects}
                             pinWarp={pinWarp}
                             pinWarpEditing={pinWarpEditing}
-                            selected={selectedLayerId === layer.id}
+                            selected={selectedLayerIds.includes(layer.id)}
                             visualSourceKeys={
                               temporalCanvasModel?.visualSourceKeysByLayer.get(
                                 layer.id,
@@ -3537,7 +3653,23 @@ export function CanvasStage({
                         (displayCamera && curveMotionProjection ? Math.abs(curveMotionProjection.scaleX) : 1)} />
                     </StageLayerSpace>
                   ) : null}
-                  {!activeScenePreview && !cameraTool && !pickingParent && transformerVisible && selectedStageLayer && selectedLayerProjection ? (
+                  {marqueeDraft &&
+                  (Math.abs(marqueeDraft.currentX - marqueeDraft.startX) >= 4 ||
+                    Math.abs(marqueeDraft.currentY - marqueeDraft.startY) >= 4) ? (
+                    <Rect
+                      dash={[8, 6]}
+                      fill="rgba(84, 205, 243, 0.14)"
+                      height={Math.abs(marqueeDraft.currentY - marqueeDraft.startY)}
+                      listening={false}
+                      name="canvas-marquee-rect"
+                      stroke="#54cdf3"
+                      strokeWidth={2 / Math.max(0.1, transform.scale)}
+                      width={Math.abs(marqueeDraft.currentX - marqueeDraft.startX)}
+                      x={Math.min(marqueeDraft.startX, marqueeDraft.currentX)}
+                      y={Math.min(marqueeDraft.startY, marqueeDraft.currentY)}
+                    />
+                  ) : null}
+                  {!activeScenePreview && !cameraTool && !pickingParent && selectedLayerIds.length <= 1 && transformerVisible && selectedStageLayer && selectedLayerProjection ? (
                     selectedStageLayer.evaluated.parentSpace && !structuredTransformerVisible ? (
                       <StageLayerSpace space={selectedStageLayer.evaluated.parentSpace} projection={displayCamera ? selectedLayerProjection : undefined}>
                         <ParentLayerTransformer

@@ -5,12 +5,15 @@ import {
   BringToFront,
   ClipboardPaste,
   Copy,
+  Crosshair,
   Eye,
   EyeOff,
   GitBranch,
+  Layers,
   Link2,
   Lock,
   Pencil,
+  RefreshCw,
   SendToBack,
   SlidersHorizontal,
   Trash2,
@@ -21,6 +24,7 @@ import type { Layer } from '../../../domain';
 
 export type LayerObjectCommandGroup =
   | 'edit'
+  | 'select'
   | 'state'
   | 'order'
   | 'parent'
@@ -59,6 +63,13 @@ export interface BuildLayerObjectCommandsInput {
   readonly onDetachBaseParent: () => void;
   readonly onOpenDynamicParentPicker: () => boolean | void;
   readonly onFocusParentProperties?: () => void;
+  readonly isInMultiSelection?: boolean;
+  readonly isActiveLayer?: boolean;
+  readonly onSetActiveLayer?: () => void;
+  readonly onSelectSameSource?: () => void;
+  readonly onSelectSameKind?: () => void;
+  readonly onSelectChildren?: () => void;
+  readonly onInvertSelection?: () => void;
   readonly onDelete: () => boolean | void;
 }
 
@@ -100,6 +111,62 @@ export function buildLayerObjectCommands(
       disabled: !input.hasClipboard,
       run: input.onPaste,
     },
+    ...(input.isInMultiSelection && !input.isActiveLayer && input.onSetActiveLayer
+      ? [
+          {
+            id: 'set-active-layer',
+            label: '设为活动参照',
+            icon: Crosshair,
+            group: 'select' as const,
+            disabled: isBackground,
+            run: input.onSetActiveLayer,
+          },
+        ]
+      : []),
+    ...(input.onSelectSameSource && !isBackground
+      ? [
+          {
+            id: 'select-same-source',
+            label: '选同源实例',
+            icon: Layers,
+            group: 'select' as const,
+            run: input.onSelectSameSource,
+          },
+        ]
+      : []),
+    ...(input.onSelectSameKind && !isBackground
+      ? [
+          {
+            id: 'select-same-kind',
+            label: '选同类型图层',
+            icon: Layers,
+            group: 'select' as const,
+            run: input.onSelectSameKind,
+          },
+        ]
+      : []),
+    ...(input.onSelectChildren && !isBackground
+      ? [
+          {
+            id: 'select-children',
+            label: '选子级图层',
+            icon: GitBranch,
+            group: 'select' as const,
+            run: input.onSelectChildren,
+          },
+        ]
+      : []),
+    ...(input.onInvertSelection && !isBackground
+      ? [
+          {
+            id: 'invert-selection',
+            label: '反选图层',
+            icon: RefreshCw,
+            group: 'select' as const,
+            run: input.onInvertSelection,
+          },
+        ]
+      : []),
     {
       id: 'toggle-visible',
       label: isHidden ? '显示图层' : '隐藏图层',

@@ -25,6 +25,7 @@ import {
   evaluateShotAtTime,
   findFlaGraphicStructureNodeAtPath,
   resolveLayerVisualParts,
+  resizeShotDurationNonDestructive,
   type Character,
   type FlaGraphicDefinition,
   type Project,
@@ -288,6 +289,69 @@ async function createSourceFixture(parentDir: string): Promise<{
 }
 
 describe('ProjectResourceImportService integration', () => {
+  it('imports and restores audio referenced only by a retained template segment', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'template-retained-audio-'));
+    tempRoots.push(dir);
+    const { sourceRoot, sourceProject, characterId, propAssetId } = await createSourceFixture(dir);
+    const wav = Buffer.alloc(44 + 8000 * 2);
+    wav.write('RIFF', 0); wav.writeUInt32LE(wav.length - 8, 4); wav.write('WAVEfmt ', 8);
+    wav.writeUInt32LE(16, 16); wav.writeUInt16LE(1, 20); wav.writeUInt16LE(1, 22);
+    wav.writeUInt32LE(8000, 24); wav.writeUInt32LE(16000, 28); wav.writeUInt16LE(2, 32);
+    wav.writeUInt16LE(16, 34); wav.write('data', 36); wav.writeUInt32LE(wav.length - 44, 40);
+    const assetId = randomUUID();
+    await writeFile(path.join(sourceRoot, 'assets', 'hidden.wav'), wav);
+    const shots = new ShotService();
+    const empty = shots.create(sourceProject, { name: 'Retained SFX', durationMs: 3000 });
+    const { project: original, layer } = new LayerService().createFromAdaptiveCharacter(empty, empty.shots[0]!.id, characterId, { x: 100, y: 150 });
+    const character = original.characters.find(item => item.id === characterId)!;
+    if (character.mode !== 'adaptive-parts') throw new Error('Adaptive actor missing');
+    const part = character.parts[0]!;
+    const skinId = randomUUID(), eventId = randomUUID();
+    const shot = original.shots[0]!;
+    const candidate = ProjectSchema.parse({ ...original,
+      assets: [...original.assets, { id: assetId, name: 'Hidden SFX', kind: 'audio', durationMs: 1000,
+        relativePath: 'assets/hidden.wav', mimeType: 'audio/wav', sha256: sha256(wav) }],
+      characters: [{ ...character, skins: [{ id: skinId, name: 'Hidden skin', partImages: {
+        [part.partId]: { kind: 'image', assetId: propAssetId, imageMapping: { sourceWidth: 1, sourceHeight: 1, crop: { x: 0, y: 0, width: 1, height: 1 }, exportScale: 1 } },
+      } }] }],
+      shots: [{ ...shot, timelineEvents: [{ id: eventId, type: 'character-skin', layerId: layer.id,
+        startMs: 2100, endMs: 2100, skinId }], audioClips: [{ id: randomUUID(), assetId, name: 'Hidden SFX',
+        startMs: 1800, endMs: 2600, offsetMs: 0, volume: 0.6, role: 'sfx' }] }],
+    });
+    const shorter = resizeShotDurationNonDestructive(candidate, shot.id, 1200).project;
+    const saved = shots.saveShotTemplate(shorter, shot.id, { name: 'Retained SFX', includeNonDialogueAudio: true });
+    const template = saved.shotTemplates![0]!;
+    const sourceDocument = JSON.stringify({ ...saved, shots: [] });
+    await writeFile(path.join(sourceRoot, 'project.json'), sourceDocument);
+    const projectService = new ProjectService();
+    const targetRoot = path.join(dir, 'target.pandastage');
+    const { project } = await projectService.create(targetRoot, { name: 'Target' });
+    const importer = new ProjectResourceImportService({ projectService,
+      getCurrentProjectSnapshot: () => ({ project, revision: 0, openInstanceId: 8 }) });
+    const scope = { projectRoot: targetRoot, project, baseRevision: 0, openInstanceId: 8 };
+    const choice = await importer.selectSourceProject(scope, sourceRoot);
+    if (!choice.ok || choice.status !== 'selected') throw new Error('Expected template source');
+    await importer.importResources({ ...scope, sourceToken: choice.sourceToken, resources: [{ kind: 'shot-template', id: template.id }] });
+    const reopened = (await projectService.openReadOnly(targetRoot)).project;
+    const target = reopened.shots[0]!;
+    const hidden = target.retainedBeyondDuration!.audioClips[0]!;
+    const media = reopened.assets.find(asset => asset.id === hidden.assetId)!;
+    expect(hidden.assetId).not.toBe(assetId);
+    expect(await readFile(path.join(targetRoot, media.relativePath))).toEqual(wav);
+    const restored = resizeShotDurationNonDestructive(reopened, target.id, 3000).project;
+    expect(restored.shots[0]!.audioClips).toEqual([hidden]);
+    const actor = restored.characters[0]!;
+    if (actor.mode !== 'adaptive-parts') throw new Error('Imported actor missing');
+    const savedSkin = actor.skins?.find(skin => skin.id === skinId);
+    if (!savedSkin) throw new Error('Imported skin missing');
+    expect(savedSkin.partImages?.[actor.parts[0]!.partId]?.assetId).not.toBe(propAssetId);
+    expect(restored.assets.some(asset => asset.id === savedSkin.partImages?.[actor.parts[0]!.partId]?.assetId)).toBe(true);
+    const switched = restored.shots[0]!.timelineEvents.find(event => event.type === 'character-skin');
+    expect(switched).toMatchObject({ skinId, layerId: target.layers[0]!.id, startMs: 2100 });
+    expect(switched?.id).not.toBe(eventId);
+    expect(await readFile(path.join(sourceRoot, 'project.json'), 'utf8')).toBe(sourceDocument);
+  });
+
   it('keeps each instance Bone base and saved Bone pose through layer/Shot copy and real template import', async () => {
     const dir = await makeTempDir('panda-p62-bone-pose-import-');
     const { sourceRoot, sourceProject, characterId } = await createSourceFixture(dir);

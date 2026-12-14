@@ -185,21 +185,35 @@ function targetScale(value: number): number {
  */
 export function applyBatchPropertyEdit(
   project: Project, shotId: string, ids: readonly string[], primaryId: string | null,
-  timeMs: number, autoKey: boolean, property: BatchProperty, mode: 'absolute' | 'relative', value: number,
+  timeMs: number, autoKey: boolean, property: BatchProperty, mode: 'absolute' | 'relative' | 'factor', value: number,
 ): Project {
   if (!Number.isFinite(value)) throw new Error('共同属性值必须是有限数字。');
   if (mode === 'relative' && value === 0) return project;
+  if (mode === 'factor') {
+    if (value <= 0) throw new Error('比例因子必须大于 0。');
+    if (value === 1) return project;
+  }
   const [plan] = projectBatchProperties(project, shotId, ids, primaryId, timeMs, autoKey, property);
   if (!plan?.editable.length) return project;
-  const low = mode === 'absolute' ? plan.row.min : plan.row.minDelta;
-  const high = mode === 'absolute' ? plan.row.max : plan.row.maxDelta;
-  if ((low !== undefined && value < low) || (high !== undefined && value > high)) {
-    throw new Error('数值超出参与图层的共同允许范围。');
+  if (mode !== 'factor') {
+    const low = mode === 'absolute' ? plan.row.min : plan.row.minDelta;
+    const high = mode === 'absolute' ? plan.row.max : plan.row.maxDelta;
+    if ((low !== undefined && value < low) || (high !== undefined && value > high)) {
+      throw new Error('数值超出参与图层的共同允许范围。');
+    }
   }
 
   let next = project;
   for (const target of plan.editable) {
-    const display = mode === 'absolute' ? value : target.value + value;
+    const display =
+      mode === 'absolute'
+        ? value
+        : mode === 'relative'
+          ? target.value + value
+          : target.value * value;
+    if (mode === 'factor' && ((target.min !== undefined && display < target.min) || (target.max !== undefined && display > target.max))) {
+      throw new Error('比例变化超出参与图层的允许范围。');
+    }
     if (display === target.value) continue;
     const { layer } = target;
     if (property === 'opacity') {

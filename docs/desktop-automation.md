@@ -170,3 +170,10 @@ $read = node $PandaCli --session-file $PandaSessionFile state | ConvertFrom-Json
 先在 `state.data.scriptSources` 选择一个已经生成的作品。用 `script.plan` 传入新剧本及 `update.sourceId`；`update.rows` 给出实际差异、冲突和可选对象。发生歧义时用 `update.blocks`（本次镜头索引）、`update.dialogues`（本次对白序号或预览草稿 ID）、`update.performances`（本次表演指令 ID）明确对应已持久化的正式 ID，或传 `null` 明确新增。序号只定位本次输入，不替代正式对象身份。可用 `removals` 明确纳入删除、`selected` 限制差异项，再预览获得新令牌。`script.apply` 传入同一剧本、来源和 `planToken` 确认；存在冲突时须显式 `allowPartialConfirm: true` 才能提交合法子集。无差异不会重复保存或产生撤销记录。
 
 已有对白默认保留正式时间、时长模式和已裁切的录音。要调整已有对白时间，明确传入 `dialogueDurationByOrdinal`，或用 `update.reestimateDialogueTiming: true` 重估未配音、非手动时长的对白；冲突行仍会保留原结果。`update.rows` 中的 `timing` 是实际差异候选的时间，不是草稿估时。生成表演的 `anchorCoverage` 区分已随动项和仍原位保留的基础帧或共享关键帧。
+
+### C02 创作批次与局部作者数据
+
+- `c02.shared-scene` 的 `link` 可传 `memberMapping`（共享成员 ID → 当前镜头图层 ID）。已匹配层保留现有身份及与共享定义不同的属性组，不重复创建图层；相机精修不自动变成继承。
+- `c02.batch` 的 `group-transform` 传明确的镜头和变换选区，`key-values` 区分 SHOT 与 SOURCE 键地址。成功的整体变换、适用属性和预设可用 `repeat.last` 在新选区重复，净零不记录。
+- `c02.timeline` 的 `stretch`、`fill-pattern`、`create-loop`、`expand-loop` 分别处理指定范围、可编辑副本、规则循环和显式展开；使用当前会话和修订。缩短镜头只输出当前范围，保留区仍可恢复，主动删掉的可见段不复活。
+- `c02.controller` 的 `upsert-definition` 和 `c02.skin` 的 `upsert` 使用正式定义与 ID；实例参数、换肤和局部 Bake 继续沿用已有操作。仅由 Bake 写入的轨记录驱动来源，原全域手工轨优先权不变。

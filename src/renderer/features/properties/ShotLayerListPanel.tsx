@@ -1306,6 +1306,35 @@ export function ShotLayerListPanel({
                     ),
                   ),
                 onOpenDynamicParentPicker: () => openParentPicker(layer, 'dynamic'),
+                isInMultiSelection:
+                  selectedContentIds.length > 1 && selectedContentIds.includes(layer.id),
+                isActiveLayer: selectedLayerId === layer.id,
+                onSetActiveLayer: () => {
+                  selectionStore.setActiveLayer(layer.id);
+                },
+                onSelectSameSource: () => {
+                  selectionStore.selectSemantic('same-source', {
+                    seedLayerIds: [layer.id],
+                  });
+                },
+                onSelectSameKind: () => {
+                  selectionStore.selectSemantic('same-kind', {
+                    seedLayerIds: [layer.id],
+                  });
+                },
+                onSelectChildren: () => {
+                  selectionStore.selectSemantic('children', {
+                    seedLayerIds: [layer.id],
+                    parentMode: 'effective-at-time',
+                    timeMs: timelineUiStore.getSnapshot().currentTimeMs,
+                  });
+                },
+                onInvertSelection: () => {
+                  selectionStore.selectSemantic('invert', {
+                    seedLayerIds:
+                      selectedContentIds.length > 0 ? selectedContentIds : [layer.id],
+                  });
+                },
                 onFocusParentProperties: onFocusParentBinding
                   ? () => {
                       selectionStore.select(layer.id);

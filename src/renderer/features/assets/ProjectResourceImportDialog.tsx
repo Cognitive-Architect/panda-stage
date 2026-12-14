@@ -7,6 +7,8 @@ import type {
   ProjectResourceImportReuseChoice,
   ProjectResourceImportSelection,
 } from '../../../shared/project-resource-import-api';
+import { resolveDefaultPriority } from '../../../domain';
+import { operationPreferences } from '../../shell/operationPreferences';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import {
   commitCrossProjectResourceImport,
@@ -215,7 +217,14 @@ export function ProjectResourceImportDialog({
     };
   }, [cannotContinue, focus, session.sourceToken, snapshot.projectRoot, visualKey]);
 
-  const [reuseIdenticalAssets, setReuseIdenticalAssets] = useState(false);
+  const [reuseIdenticalAssets, setReuseIdenticalAssets] = useState(
+    () =>
+      resolveDefaultPriority({
+        projectDefault: snapshot.project.projectDefaults?.importReuseIdenticalAssets,
+        userPreference: operationPreferences.read().importReuseIdenticalAssets,
+        productDefault: false,
+      }).value,
+  );
   const [reuseChoiceByKey, setReuseChoiceByKey] = useState<
     Record<string, ProjectResourceImportReuseChoice>
   >({});
@@ -440,6 +449,7 @@ export function ProjectResourceImportDialog({
       if (!result.recovery) confirmPending.current = false;
       return;
     }
+    operationPreferences.writePatch({ importReuseIdenticalAssets: reuseIdenticalAssets });
     setReceipt(describeCrossProjectImportResult(result));
     setProcessed((previous) => new Set([...previous, ...selectedResources.map(optionKey)]));
     setSelectedKeys((previous) => new Set([...previous].filter((key) => !selectedResources.some((item) => optionKey(item) === key))));

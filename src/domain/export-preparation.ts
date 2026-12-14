@@ -162,6 +162,7 @@ function shotVisualSampleTimes(shot: Project['shots'][number]): number[] {
   for (const event of shot.timelineEvents) {
     if (
       event.type === 'expression' ||
+      event.type === 'character-skin' ||
       event.type === 'visibility' ||
       event.type === 'mouth-cue' ||
       event.type === 'graphic-frame' ||
@@ -171,6 +172,15 @@ function shotVisualSampleTimes(shot: Project['shots'][number]): number[] {
     ) {
       times.add(event.startMs);
       if (event.type === 'mouth-pose' || event.type === 'graphic-playback') times.add(event.endMs);
+    }
+  }
+  for (const layer of shot.layers) {
+    for (const track of layer.controllerTracks ?? []) {
+      for (const key of track.keys) {
+        if (key.timeMs >= 0 && key.timeMs <= shot.durationMs) {
+          times.add(key.timeMs);
+        }
+      }
     }
   }
   // A baked Character action can hide the Parts at a switch point; as its
@@ -409,7 +419,7 @@ function addShotAnimationMedia(
       if (layerSource?.kind === 'animation') {
         fullAnimationIds.add(layerSource.animationId);
       } else if (layer?.source.kind === 'character') {
-        const character = resolveLayerCharacter(project, layer);
+        const character = resolveLayerCharacter(project, layer, evaluatedLayer.activeSkinId);
         if (character?.mode === 'adaptive-parts') {
           const activeAttachments = evaluatedLayer.characterPartAttachments ?? [];
           const protectedParts = layer?.characterPartOverrides || activeAttachments.length

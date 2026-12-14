@@ -3,7 +3,8 @@ import { AnimationCurveSchema, AnimationInterpolationSchema } from './animationC
 import { AnimationSourceRangeSchema } from './animationSourceRange';
 import { AnimationPlaybackSchema } from './layer';
 import { CharacterActionEventSchema, CharacterPartAttachmentSchema, CharacterPartAttachmentEventSchema } from './character-performance-event';
-export { CharacterActionEventSchema, CharacterPartAttachmentSchema, CharacterPartAttachmentEventSchema };
+import { CharacterSkinEventSchema } from './characterSkin';
+export { CharacterActionEventSchema, CharacterPartAttachmentSchema, CharacterPartAttachmentEventSchema, CharacterSkinEventSchema };
 import {
   FiniteNumberSchema,
   IdSchema,
@@ -209,6 +210,7 @@ export const TimelineEventSchema = z.discriminatedUnion('type', [
   ...timelineEventV40Options,
   GraphicPlaybackEventSchema,
   CharacterPartAttachmentEventSchema,
+  CharacterSkinEventSchema,
 ]).superRefine(validateRange);
 
 export type MoveEvent = z.infer<typeof MoveEventSchema>;
@@ -225,4 +227,5 @@ export type GraphicFrameEvent = z.infer<typeof GraphicFrameEventSchema>;
 export type GraphicPlaybackEvent = z.infer<typeof GraphicPlaybackEventSchema>;
 export type CharacterPartAttachment = z.infer<typeof CharacterPartAttachmentSchema>;
 export type CharacterPartAttachmentEvent = z.infer<typeof CharacterPartAttachmentEventSchema>;
+export type CharacterSkinEvent = z.infer<typeof CharacterSkinEventSchema>;
 export type TimelineEvent = z.infer<typeof TimelineEventSchema>;

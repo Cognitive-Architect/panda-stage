@@ -162,6 +162,7 @@ const ANY_EVENT_TYPE_LABEL: Record<TimelineEvent['type'], string> = {
   'mouth-cue': '口型点',
   'mouth-pose': '口型段',
   'graphic-frame': '元件定格',
+  'character-skin': '皮肤',
 };
 
 const POINT_EVENT_TYPE_SET = new Set<TimelineEvent['type']>(

@@ -15,7 +15,12 @@ import {
   AssetMetadataRequestSchema,
   AssetMetadataResponseSchema,
 } from '../../asset-metadata-api';
-import { AssetDeleteRequestSchema, AssetDeleteResponseSchema } from '../../asset-delete-api';
+import {
+  AssetDeleteRequestSchema,
+  AssetDeleteResponseSchema,
+  BatchAssetDeleteRequestSchema,
+  BatchAssetDeleteResponseSchema,
+} from '../../asset-delete-api';
 import {
   AssetThumbnailReadRequestSchema,
   AssetThumbnailReadResponseSchema,
@@ -89,6 +94,11 @@ export const assetsInvoke = {
     channel: IPC_CHANNELS.ASSET_DELETE,
     request: AssetDeleteRequestSchema,
     response: AssetDeleteResponseSchema,
+  },
+  removeBatch: {
+    channel: IPC_CHANNELS.ASSET_DELETE_BATCH,
+    request: BatchAssetDeleteRequestSchema,
+    response: BatchAssetDeleteResponseSchema,
   },
   readThumbnail: {
     channel: IPC_CHANNELS.ASSET_THUMBNAIL_READ,

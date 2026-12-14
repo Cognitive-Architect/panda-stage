@@ -10,6 +10,7 @@ export * from './AudioClipService';
 export * from './AutoSubtitleAudioService';
 export * from './DialogueAudioManifest';
 export * from './DialogueService';
+export * from './DialogueAnchorService';
 export * from './ExpressionEventService';
 export * from './GraphicFrameEventService';
 export * from './CharacterPartAttachmentEventService';
@@ -35,3 +36,10 @@ export * from './CharacterEndEffectorLockService';
 export * from './ProjectResourceImportReuse';
 
 export * from './CreativeIntentService';
+export * from './SemanticSelectionService';
+export * from './BatchLayerEditService';
+export * from './ProjectConfigService';
+export * from './SharedSceneService';
+export * from './TimelineIntelligenceService';
+export * from './CharacterControllerService';
+export * from './CharacterSkinAndMigrationService';

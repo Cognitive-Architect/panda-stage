@@ -8,6 +8,11 @@ import { DialogueSchema } from './dialogue';
 import { LayerSchema, type Layer } from './layer';
 import { TimelineEventSchema } from './timeline-event';
 import { ShotCameraSchema } from './shotCamera';
+import { ShotSharedSceneLinkSchema } from './sharedScene';
+import {
+  RecurringPerformanceRuleSchema,
+  ShotRetainedBeyondDurationSchema,
+} from './timelineIntelligence';
 
 function validateShotMotionKeyTimes(
   shot: { durationMs: number; layers: readonly Pick<Layer, 'shotMotion'>[] },
@@ -113,6 +118,9 @@ const ShotDataSchema = z
     /** The only layer rendered with the background cover contract. */
     backgroundLayerId: IdSchema.nullable(),
     camera: ShotCameraSchema.optional(),
+    sharedSceneLink: ShotSharedSceneLinkSchema.optional(),
+    recurringRules: z.array(RecurringPerformanceRuleSchema).optional(),
+    retainedBeyondDuration: ShotRetainedBeyondDurationSchema.optional(),
   })
   .superRefine(validateShotMotionKeyTimes)
   .superRefine(validateShotCameraKeyTimes)
