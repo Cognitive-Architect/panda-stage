@@ -192,3 +192,31 @@ it('keeps indirect animation dependencies and distinguishes a default face repla
   expect(current.animations).toEqual(project.animations);
   expect(current.assets).toEqual(project.assets);
 });
+
+it('replaces all 101 project references atomically with revision protection and shared undo/redo', () => {
+  const project = withReplacement();
+  const shot = project.shots[0]!;
+  const layer = shot.layers.find(item => item.id === IDS.layerAsset)!;
+  for (let i = 0; i < 99; i++) shot.layers.push({ ...layer, id: id(1000 + i) });
+  editorProjectStore.open('C:/example/many.pandastage', ProjectSchema.parse(project));
+  const original = editorProjectStore.getSnapshot()!;
+  const scope = { kind: 'project' };
+  expect(replace('plan', IDS.assetBg, id(100), scope)).toMatchObject({ ok: true, data: {
+    canApply: true, requestedTargets: 101, omittedByLimit: 0, remainingReferenceCount: 0,
+  } });
+  expect(editorProjectStore.getSnapshot()).toBe(original);
+  expect(replace('apply', IDS.assetBg, id(100), scope)).toMatchObject({ ok: true, data: {
+    revision: original.revision + 1, remainingReferenceCount: 0,
+  } });
+  const updated = editorProjectStore.getSnapshot()!;
+  expect(updated.project.assets).toEqual(project.assets);
+  expect(updated.project.shots[0]!.layers.filter(item =>
+    item.source.kind === 'asset' && item.source.assetId === id(100))).toHaveLength(101);
+  expect(replace('apply', id(100), IDS.assetBg, scope, original.revision)).toMatchObject({ ok: false });
+  expect(editorProjectStore.getSnapshot()).toBe(updated);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(editorProjectStore.getSnapshot()!.project).toEqual(original.project);
+  expect(editorProjectStore.redo()).toBe(true);
+  expect(editorProjectStore.getSnapshot()!.project).toEqual(updated.project);
+});

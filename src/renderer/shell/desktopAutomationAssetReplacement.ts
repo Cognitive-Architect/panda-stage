@@ -60,7 +60,7 @@ export function prepareDesktopAssetReplacement(
   const compatibleMedia = source.kind === replacement.kind && (source.kind === 'image' || source.kind === 'audio');
   const before = scanAssetReferences(project, source.id);
   const targetsById = new Map(directTargets(project, source.id).map(target => [targetKey(target), target]));
-  const selected = scope.kind === 'project' ? [...targetsById.values()].slice(0, 100) : scope.targets;
+  const selected = scope.kind === 'project' ? [...targetsById.values()] : scope.targets;
   const selection = new Map(selected.map(target => [targetKey(target), target]));
   const outOfBatchLimit = scope.kind === 'project' ? Math.max(0, targetsById.size - selection.size) : 0;
   // Apply ordinary layer targets first. This uses the same eligibility as the
@@ -118,10 +118,10 @@ export function prepareDesktopAssetReplacement(
   // The scanner is diagnostic only; its string paths are never used to write.
   const remaining = scanAssetReferences(next, source.id);
   const canApply = rows.length > 0 && rows.every(row => row.state === 'ready') &&
-    (scope.kind === 'selected' || remaining.length === 0 && outOfBatchLimit === 0);
+    (scope.kind === 'selected' || remaining.length === 0);
   return { project: next, receipt: {
     sourceAssetId, replacementAssetId, scope: scope.kind, canApply, supportedMedia: compatibleMedia,
-    requestedTargets: selection.size, omittedByLimit: outOfBatchLimit, originalReferenceCount: before.length,
+    requestedTargets: selection.size, omittedByLimit: 0, originalReferenceCount: before.length,
     remainingReferenceCount: remaining.length, remainingReferences: remaining.slice(0, 40), targets: rows, sharedDefinitionImpacts: sharedImpacts,
   } };
 }
