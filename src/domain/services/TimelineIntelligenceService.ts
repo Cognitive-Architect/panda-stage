@@ -1136,6 +1136,14 @@ export function resizeShotDurationNonDestructive(
     throw new Error(`镜头时长不能小于 ${SHOT_MIN_DURATION_MS}ms。`);
   }
 
+  // Q55: Protect core dialogue boundaries — never silently truncate or drop active dialogue lines.
+  const outOfRangeDialogue = shot.dialogues.find((dialogue) => dialogue.endMs > newDurationMs);
+  if (outOfRangeDialogue) {
+    throw new Error(
+      `对白“${outOfRangeDialogue.text.slice(0, 20)}”延伸到 ${outOfRangeDialogue.endMs}ms，请先调整对白后再将镜头缩短到 ${newDurationMs}ms。`,
+    );
+  }
+
   const existingRetained: ShotRetainedBeyondDuration = shot.retainedBeyondDuration ?? {
     timelineEvents: [],
     audioClips: [],
