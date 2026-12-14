@@ -53,6 +53,8 @@ function commandAvailability(name: string, context: EditorAvailability, flaAvail
     : { status: 'conditional', reason: 'PROJECT_SUMMARY_ONLY' };
   if (name === 'state') return context.hasProject ? { status: 'available' }
     : { status: 'blocked', reason: 'NO_PROJECT' };
+  if (name === 'asset.image.read') return context.hasProject ? { status: 'conditional', reason: 'IMAGE_OR_VIDEO_SAMPLE_REQUIRED' }
+    : { status: 'blocked', reason: 'NO_PROJECT' };
   if (context.paused) return { status: 'blocked', reason: 'PAUSED' };
   if (context.busy) return { status: 'conditional', reason: 'EDITOR_BUSY' };
   if (name === 'project.save-as') return context.hasProject ? { status: 'conditional', reason: 'REVISION_REQUIRED' }
@@ -68,6 +70,9 @@ function commandAvailability(name: string, context: EditorAvailability, flaAvail
   if (!context.hasProject) return { status: 'blocked', reason: 'NO_PROJECT' };
   if (desktopExportNames.has(name)) return { status: 'conditional', reason: 'FORMAL_EXPORT_PREFLIGHT_REQUIRED' };
   if (name === 'project.settings') return { status: 'conditional', reason: 'REVISION_REQUIRED' };
+  if (name === 'fla.snapshot.import') return flaAvailable
+    ? { status: 'conditional', reason: 'FLA_SNAPSHOT_PREVIEW_REQUIRED' }
+    : { status: 'blocked', reason: 'FLA_SNAPSHOT_UNAVAILABLE' };
   if (name === 'fla.sound.import') return flaAvailable
     ? { status: 'conditional', reason: 'FLA_SOUND_INSPECTION_REQUIRED' }
     : { status: 'blocked', reason: 'FLA_INSPECTION_UNAVAILABLE' };
@@ -80,7 +85,7 @@ function commandAvailability(name: string, context: EditorAvailability, flaAvail
 
 function describeCommand(name: string, context: EditorAvailability, flaAvailable: boolean, exportAvailable: boolean, libraryPreviewAvailable: boolean) {
   const discovery = discoveryNames.has(name);
-  const category = discovery ? 'discovery' : (name === 'state' || name === 'query' || isLibraryCommand(name)) ? 'read'
+  const category = discovery ? 'discovery' : (name === 'state' || name === 'query' || name === 'asset.image.read' || isLibraryCommand(name)) ? 'read'
     : isFlaInspectionCommand(name) ? 'inspection'
     : desktopExportNames.has(name) ? 'export'
     : projectLifecycleNames.has(name) ? 'lifecycle'
@@ -139,6 +144,8 @@ export async function startDesktopAutomation(options: {
   const sockets = new Set<Socket>();
   const pending = new Map<string, { socket: Socket; timer: NodeJS.Timeout; senderId: number; deadlineMs: number;
     projectResult?: (result: DesktopAutomationResult) => DesktopAutomationResult; fileCommand?: ScopedFileCommand }>();
+  const flaAvailable = (name: string) => name === 'fla.inspect.catalog' || name.startsWith('fla.inspect.preview') || name === 'fla.snapshot.import'
+    ? options.flaInspection?.hasSnapshotPreview === true : Boolean(options.flaInspection);
   let status: DesktopAutomationStatus = null;
 
   function complete(requestId: string, result: DesktopAutomationResult): void {
@@ -232,6 +239,24 @@ export async function startDesktopAutomation(options: {
         else reply(jobs.cancel(command.jobId));
         return;
       }
+      if (command.name === 'fla.inspect.catalog') {
+        const jobs = options.flaInspection;
+        if (!jobs?.hasSnapshotPreview) reply(failure('UNAVAILABLE', 'The formal FLA snapshot renderer is unavailable.'));
+        else void jobs.catalog(command.jobId, command.includeAuthoredStates ?? true, command.directory).then(result => {
+          if (!socket.destroyed) reply(result);
+        }, () => {
+          if (!socket.destroyed) reply(failure('COMMAND_FAILED', 'The formal FLA catalog could not be read.'));
+        });
+        return;
+      }
+      if (command.name === 'fla.inspect.preview' || command.name === 'fla.inspect.preview.status' || command.name === 'fla.inspect.preview.cancel') {
+        const jobs = options.flaInspection;
+        if (!jobs?.hasSnapshotPreview) reply(failure('UNAVAILABLE', 'The formal FLA snapshot renderer is unavailable.'));
+        else if (command.name === 'fla.inspect.preview') reply(jobs.preview(command.jobId, command.candidateId, command.frameIndex));
+        else if (command.name === 'fla.inspect.preview.status') reply(jobs.previewStatus(command.jobId, command.previewId));
+        else reply(jobs.cancelPreview(command.jobId, command.previewId));
+        return;
+      }
       if (command.name === 'job.status' || command.name === 'job.cancel') {
         if (options.frameObservation?.has(command.jobId)) reply(options.frameObservation.inspect(command));
         else reply(options.exportJobs?.inspect(command) ?? failure('UNAVAILABLE', 'Formal export is unavailable.'));
@@ -244,7 +269,7 @@ export async function startDesktopAutomation(options: {
         let describe: (context: EditorAvailability) => DesktopAutomationResult;
         if (command.name === 'capabilities') {
           describe = context => ({ ok: true, data: { ...identity, availabilityScope,
-            commands: [...commandOptions.keys()].map(name => describeCommand(name, context, Boolean(options.flaInspection), Boolean(options.exportJobs), Boolean(options.thumbnailGenerator))) } });
+            commands: [...commandOptions.keys()].map(name => describeCommand(name, context, flaAvailable(name), Boolean(options.exportJobs), Boolean(options.thumbnailGenerator))) } });
         } else {
           const schema = commandOptions.get(command.command);
           if (!schema) {
@@ -255,7 +280,7 @@ export async function startDesktopAutomation(options: {
             const jsonSchema = z.toJSONSchema(schema, { io: 'input', unrepresentable: 'any', target: 'draft-2020-12' });
             const examples = commandExamples(command.command, schema);
             describe = context => ({ ok: true, data: { ...identity, availabilityScope, command: command.command,
-              ...describeCommand(command.command, context, Boolean(options.flaInspection), Boolean(options.exportJobs), Boolean(options.thumbnailGenerator)), schema: jsonSchema, ...(examples.length ? { examples } : {}) } });
+              ...describeCommand(command.command, context, flaAvailable(command.command), Boolean(options.exportJobs), Boolean(options.thumbnailGenerator)), schema: jsonSchema, ...(examples.length ? { examples } : {}) } });
           } catch {
             reply(failure('COMMAND_FAILED', 'The command schema could not be described by this build.'));
             return;
@@ -295,6 +320,16 @@ export async function startDesktopAutomation(options: {
       if (command.name === 'resource.source' && !options.selectResourceSource) {
         reply(failure('UNAVAILABLE', 'Cross-project source selection is unavailable in this session.'));
         return;
+      }
+      if (command.name === 'fla.snapshot.import') {
+        if (!options.flaInspection?.hasSnapshotPreview) {
+          reply(failure('UNAVAILABLE', 'The formal FLA snapshot renderer is unavailable.'));
+          return;
+        }
+        if (options.flaInspection.snapshotSession(command.jobId, command.previewId) !== command.inspectionSessionId) {
+          reply(failure('NOT_FOUND', 'The retained FLA snapshot preview expired. Discover and preview it again.'));
+          return;
+        }
       }
       if (command.name === 'fla.sound.import') {
         if (!options.flaInspection) {
@@ -341,7 +376,10 @@ export async function startDesktopAutomation(options: {
         const deadlineMs = Date.now() + timeoutMs;
         const timer = setTimeout(() => complete(requestId, command.name === 'asset.delete'
           ? { ok: false, code: 'TIMEOUT', outcomeUnknown: true, message: 'Deletion may have reached disk. Check the saved Project before retrying.' }
-          : failure('TIMEOUT', 'The editor did not complete this request in time.')), timeoutMs);
+          : command.name === 'fla.snapshot.import'
+            ? { ok: false, code: 'TIMEOUT', outcomeUnknown: true, recovery: { reason: 'unknown' },
+              message: 'The FLA snapshot import may have reached disk. Check the saved Project before retrying.' }
+            : failure('TIMEOUT', 'The editor did not complete this request in time.')), timeoutMs);
         activeRequestId = requestId;
         pending.set(requestId, { socket, timer, deadlineMs, senderId: target.webContents.id, ...(projectResult ? { projectResult } : {}),
           ...((command.name === 'asset.import' || command.name === 'resource.source') && command.session.sessionId === sessionId ? { fileCommand: command } : {}) });

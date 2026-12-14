@@ -11,10 +11,14 @@ import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
 import { createDesktopFlaInspectionJobs } from '../../src/main/ipc/desktop-automation-fla';
 import { FlaAssetCommitService } from '../../src/main/services/FlaAssetCommitService';
 import { ProjectService } from '../../src/main/services/ProjectService';
-import { executeDesktopFlaRaster } from '../../src/renderer/shell/desktopAutomationFlaRaster';
+import { AssetCanvasImageService } from '../../src/main/services/AssetCanvasImageService';
+import { readDesktopAssetImage } from '../../src/renderer/shell/desktopAutomationAssetImage';
+import { executeDesktopFlaRaster, executeDesktopFlaSnapshot } from '../../src/renderer/shell/desktopAutomationFlaRaster';
 import { editorProjectStore as store } from '../../src/renderer/stores/EditorProjectStore';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
 import { FlaImportService } from '../../src/main/services/FlaImportService';
+import { FlaStaticSnapshotRenderSession } from '../../src/main/services/fla-static-snapshot-render-session';
+import { FlaStaticSnapshotCommitService } from '../../src/main/services/FlaStaticSnapshotCommitService';
 import type { FlaParserWindowManager } from '../../src/main/windows/fla-parser-window-manager';
 import type { FlaInspectionIR, FlaWorkerStartRequest, FlaWorkerHydrateRequest } from '../../src/shared/fla-import-api';
 
@@ -145,3 +149,93 @@ it('does not recast an already failed FLA inspection as cancelled', async () => 
     jobs.close();
   }
 });
+
+it('discovers the real FLA render target, polls its preview and commits only the retained frame', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-cli-snapshot-'));
+  const file = path.join(dir, '复用 源.fla');
+  const source = await readFile('tests/fixtures/fla-dynamic-mask/MASK-EDGE.fla');
+  const png = await readFile('tests/fixtures/assets/熊猫 图片.png');
+  await writeFile(file, source);
+  const manager = {
+    inspect: async (request: FlaWorkerStartRequest): Promise<FlaInspectionIR> => ({
+      source: { format: 'fla', basename: request.source.basename, byteLength: request.source.byteLength, sha256: request.source.sha256,
+        parser: { package: 'lifeart/fla-viewer', entrypoint: 'FLAParser.parse', commit: '048000ccab67469980b8dedd1fc2b65a02d2b164' } },
+      document: { width: 640, height: 480, frameRate: 24, backgroundColor: '#fff' },
+      media: [], timelines: [], compatibility: [], summary: { placedInstanceCount: 1, libraryOnlyMediaCount: 0 },
+    }), cancel: vi.fn(),
+  } as unknown as FlaParserWindowManager;
+  const fla = new FlaImportService(manager);
+  const rasterize = vi.fn(async () => ({ pngBytes: Uint8Array.from(png), width: 16, height: 12, pixelCount: 192 }));
+  const snapshots = new FlaStaticSnapshotRenderSession({
+    sourceLookup: { getSource: id => {
+      const session = fla.getSession(id);
+      return session?.sourceBytes ? { bytes: session.sourceBytes, basename: session.ir.source.basename, sha256: session.ir.source.sha256 } : null;
+    } },
+    rasterizer: { rasterize, cancel: () => false, close: () => undefined },
+  });
+  const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+  const cli = path.resolve('scripts/panda-live.cjs');
+  const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, getWindow: () => null, userData: dir, cliFile: cli,
+    appVersion: '0.1.0', flaInspection: createDesktopFlaInspectionJobs(fla, snapshots) });
+  try {
+    const descriptor = (await readdir(dir)).find(name => name.startsWith('desktop-automation-'))!;
+    const run = async (command: string, params: Record<string, unknown>) => {
+      const result = await exec(process.execPath, [cli, '--session-file', path.join(dir, descriptor), command, JSON.stringify(params)])
+        .catch((error: { stdout: string }) => ({ stdout: error.stdout }));
+      return JSON.parse(result.stdout);
+    };
+    const { data: { jobId } } = await run('fla.inspect.start', { sourcePath: file });
+    const done = await vi.waitFor(async () => {
+      const status = await run('fla.inspect.status', { jobId });
+      expect(status).toMatchObject({ ok: true, data: { status: 'completed' } });
+      return status.data;
+    });
+    const { data: directory } = await run('fla.inspect.catalog', { jobId, includeAuthoredStates: false });
+    const scene = directory.candidates.find((entry: { catalogRole: string }) => entry.catalogRole === 'scene');
+    expect(scene).toMatchObject({ catalogRole: 'scene', status: 'unverified', target: { kind: 'scene' } });
+    expect(rasterize).not.toHaveBeenCalled();
+    expect(await run('fla.inspect.preview', { jobId, candidateId: 'fla-render-target-0000000000000000' }))
+      .toMatchObject({ ok: false, code: 'NOT_FOUND' });
+    const { data: { previewId } } = await run('fla.inspect.preview', { jobId, candidateId: scene.target.renderTargetId });
+    const receipt = await vi.waitFor(async () => {
+      const status = await run('fla.inspect.preview.status', { jobId, previewId });
+      expect(status).toMatchObject({ ok: true, data: { status: 'completed', pngBase64: png.toString('base64') } });
+      return status.data;
+    });
+    expect(rasterize).toHaveBeenCalledTimes(1);
+    const projects = new ProjectService();
+    const target = await projects.createAt(dir, '快照目标', { name: '快照目标' });
+    store.open(target.projectRoot, target.project);
+    const commit = new FlaStaticSnapshotCommitService({ projectService: projects, previewStore: snapshots,
+      getCurrentProjectSnapshot: () => store.getSnapshot() });
+    const { data: { sessionId } } = await run('session.info', {});
+    const request = DesktopAutomationRendererRequestSchema.parse({
+      requestId: previewId, sessionId, appVersion: '0.1.0', deadlineMs: Date.now() + 4000,
+      command: { name: 'fla.snapshot.import', session: { sessionId, projectId: target.project.id,
+        instanceId: store.getProjectInstanceId() }, expectedRevision: 0, jobId, previewId, inspectionSessionId: done.sessionId,
+        snapshot: receipt.snapshot },
+    });
+    if (request.command.name !== 'fla.snapshot.import') throw new Error('Unexpected command');
+    const result = await executeDesktopFlaSnapshot(request, request.command, { staticSnapshotCommit: value => commit.commit(value) },
+      async () => undefined, () => true);
+    expect(result).toMatchObject({ ok: true, data: { changed: true, status: 'imported', editorSynced: true } });
+    const reopened = await projects.open(target.projectRoot);
+    const asset = reopened.project.assets[0]!;
+    expect(result).toMatchObject({ ok: true, data: { assetId: asset.id } });
+    expect(await readFile(path.join(target.projectRoot, asset.relativePath))).toEqual(png);
+    const beforeRead = store.getSnapshot();
+    const imageService = new AssetCanvasImageService({ getCurrentProjectSnapshot: () => store.getSnapshot() });
+    const imageRequest = DesktopAutomationRendererRequestSchema.parse({ ...request,
+      command: { name: 'asset.image.read', session: request.command.session, assetId: asset.id } });
+    if (imageRequest.command.name !== 'asset.image.read') throw new Error('Unexpected command');
+    expect(await readDesktopAssetImage(imageRequest, imageRequest.command, { readCanvasImage: value => imageService.read(value) }))
+      .toMatchObject({ ok: true, data: { assetId: asset.id, width: 16, height: 12, bytesBase64: png.toString('base64') } });
+    expect(store.getSnapshot()).toBe(beforeRead);
+    expect(await readFile(file)).toEqual(source);
+  } finally {
+    close();
+    snapshots.close();
+    store.clear();
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 12_000);

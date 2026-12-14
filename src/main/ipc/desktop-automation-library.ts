@@ -16,7 +16,7 @@ const fold = (value: string) => value.normalize('NFC').toLowerCase();
 function identify(name: string) {
   const extension = path.extname(name).slice(1).toLowerCase();
   const mime = declaredMimeTypeForAssetPath(name);
-  const kind = extension === 'fla' ? 'fla' : mime?.startsWith('image/') ? 'image' : mime?.startsWith('audio/') ? 'audio' : null;
+  const kind: 'fla' | 'image' | 'audio' | null = extension === 'fla' ? 'fla' : mime?.startsWith('image/') ? 'image' : mime?.startsWith('audio/') ? 'audio' : null;
   return { extension, kind, mime };
 }
 

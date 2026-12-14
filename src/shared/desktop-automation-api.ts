@@ -7,6 +7,7 @@ import { GenesisSceneOverridesSchema, GenesisScriptUpdateRequestSchema } from '.
 import { z } from 'zod';
 import { ProjectResourceImportRecoverySchema, ProjectResourceImportSelectionSchema, ProjectResourceImportReuseChoiceSchema } from './project-resource-import-api';
 import { FlaMediaIdSchema } from './fla-import-api';
+import { FlaRenderTargetIdSchema, FlaRenderableTargetDirectoryQuerySchema, FlaStaticSnapshotCommitRequestSchema } from './fla-static-snapshot-api';
 import { FlaSoundImportRequestSchema } from './fla-sound-api';
 import { AssetImportErrorSchema } from './asset-import-api';
 import { ProjectNameSchema } from './project-api';
@@ -246,6 +247,8 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('project.settings'), ...Scene, expectedRevision: TimeMsSchema,
     settings: z.strictObject({ title: NameSchema.optional(), exportPreferences: ExportPreferencesSchema.nullable().optional() })
       .refine(settings => settings.title !== undefined || settings.exportPreferences !== undefined, 'Provide at least one setting.') }),
+  z.strictObject({ name: z.literal('asset.image.read'), ...Scene, assetId: z.uuid(),
+    sampleIndex: TimeMsSchema.max(1_000_000).optional() }),
   z.strictObject({ name: z.literal('asset.import'), ...Scene, expectedRevision: TimeMsSchema,
     paths: z.array(ProjectPathSchema).min(1).max(100) }),
   z.strictObject({ name: z.literal('asset.edit'), ...Scene, expectedRevision: TimeMsSchema, edit: AssetAuthorEditSchema }),
@@ -257,6 +260,14 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('fla.raster.import'), ...Scene, expectedRevision: TimeMsSchema, inspectionSessionId: z.uuid(),
     sourceLabel: z.string().trim().min(1).max(260), sourceSha256: z.string().regex(/^[a-f0-9]{64}$/u),
     mediaIds: z.array(FlaMediaIdSchema).min(1).max(100).refine(ids => new Set(ids).size === ids.length) }),
+  z.strictObject({ name: z.literal('fla.snapshot.import'), ...Scene, expectedRevision: TimeMsSchema,
+    jobId: z.uuid(), previewId: z.uuid(), inspectionSessionId: z.uuid(),
+    snapshot: z.strictObject({
+      source: FlaStaticSnapshotCommitRequestSchema.shape.source,
+      target: FlaStaticSnapshotCommitRequestSchema.shape.target,
+      preview: FlaStaticSnapshotCommitRequestSchema.shape.preview,
+    }),
+  }),
   z.strictObject({ name: z.literal('fla.sound.import'), ...Scene, expectedRevision: TimeMsSchema,
     inspectionSessionId: z.uuid(), soundId: FlaSoundImportRequestSchema.shape.soundId }),
   z.strictObject({ name: z.literal('audio.place'), ...GuardedScene, assetId: z.uuid(), role: z.enum(['bgm', 'sfx']),
@@ -419,6 +430,12 @@ export const DesktopAutomationSocketCommandSchema = z.discriminatedUnion('name',
   DesktopFrameObservationCommandSchema,
   ...DesktopLibraryCommandSchema.options,
   z.strictObject({ name: z.literal('session.info') }),
+  z.strictObject({ name: z.literal('fla.inspect.catalog'), jobId: z.uuid(),
+    includeAuthoredStates: z.boolean().optional(), directory: FlaRenderableTargetDirectoryQuerySchema.optional() }),
+  z.strictObject({ name: z.literal('fla.inspect.preview'), jobId: z.uuid(),
+    candidateId: FlaRenderTargetIdSchema, frameIndex: TimeMsSchema.max(99_999).optional() }),
+  z.strictObject({ name: z.literal('fla.inspect.preview.status'), jobId: z.uuid(), previewId: z.uuid() }),
+  z.strictObject({ name: z.literal('fla.inspect.preview.cancel'), jobId: z.uuid(), previewId: z.uuid() }),
   z.strictObject({ name: z.literal('fla.inspect.start'), sourcePath: ProjectPathSchema.refine(value => /\.fla$/iu.test(value)) }),
   z.strictObject({ name: z.literal('fla.inspect.status'), jobId: z.uuid(),
     offset: TimeMsSchema.max(1_000_000).optional(), limit: z.number().int().min(1).max(100).optional() }),

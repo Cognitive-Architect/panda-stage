@@ -1,3 +1,4 @@
+import { readDesktopAssetImage } from './desktopAutomationAssetImage';
 import { executeGenesisCompletionCommand } from './desktopAutomationCompletion';
 import { executeGenesisVisualCommand } from './desktopAutomationVisual';
 import { executeVerifiedCreativeIntentBinding } from './desktopAutomationCreativeIntent';
@@ -10,7 +11,7 @@ import { timelineUiStore } from '../features/timeline/timelineUiStore';
 import type { GenesisScriptActions } from '../features/shots/GenesisScriptContext';
 import { executeCharacterAppearanceAutomation } from './characterAppearanceAutomation';
 import { executeGenesisScriptCommand } from './desktopAutomationGenesis';
-import { executeDesktopFlaRaster, executeDesktopFlaSound } from './desktopAutomationFlaRaster';
+import { executeDesktopFlaRaster, executeDesktopFlaSound, executeDesktopFlaSnapshot } from './desktopAutomationFlaRaster';
 import { executeDesktopResourceCommand } from './desktopAutomationResources';
 import { executeDesktopAssetDelete } from './desktopAutomationAssetDelete';
 import { executeDesktopAssetImport } from './desktopAutomationAssetImport';
@@ -80,6 +81,8 @@ export function useDesktopAutomation(state: EditorState): void {
           ? executeDesktopFlaRaster(request, request.command, window.pandaStage.fla, syncAssetImport, canCommit)
           : syncAssetImport && request.command.name === 'fla.sound.import'
           ? executeDesktopFlaSound(request, request.command, window.pandaStage.fla, syncAssetImport, canCommit)
+          : syncAssetImport && request.command.name === 'fla.snapshot.import'
+          ? executeDesktopFlaSnapshot(request, request.command, window.pandaStage.fla, syncAssetImport, canCommit)
           : lifecycle && (request.command.name === 'project.create' || request.command.name === 'project.open' || request.command.name === 'project.close' || request.command.name === 'project.save')
           ? executeDesktopProjectLifecycle(request, request.command, lifecycle, canCommit, () =>
             !disposed && !isDesktopAutomationPaused() && pauseGeneration === getDesktopAutomationPauseGeneration())
@@ -130,6 +133,16 @@ export function useDesktopAutomation(state: EditorState): void {
     window.addEventListener('drop', onDragEnd, true);
     window.addEventListener('blur', onBlur);
     const unsubscribe = bridge.onRequest(request => {
+      if (request.command.name === 'asset.image.read') {
+        void readDesktopAssetImage(request, request.command, window.pandaStage.assets).then(result => {
+          if (!disposed) bridge.respond({ requestId: request.requestId, result });
+        }, () => {
+          if (!disposed) bridge.respond({ requestId: request.requestId, result: {
+            ok: false, code: 'COMMAND_FAILED', message: 'The asset image could not be read.',
+          } });
+        });
+        return;
+      }
       if (request.command.name === 'state' || request.command.name === 'query') {
         const state = latest.current;
         const result = executeDesktopAutomation(request, state.previewDraft);
