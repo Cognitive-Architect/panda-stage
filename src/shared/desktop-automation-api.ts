@@ -419,7 +419,8 @@ const layerKeyframeStep = z.strictObject({ name: z.literal('layer.keyframe'), sh
     z.strictObject({ kind: z.literal('move'), fromTimeMs: TimeMsSchema, toTimeMs: TimeMsSchema }),
     z.strictObject({ kind: z.literal('copy'), fromTimeMs: TimeMsSchema, toTimeMs: TimeMsSchema }),
     z.strictObject({ kind: z.literal('delete'), timeMs: TimeMsSchema }),
-    z.strictObject({ kind: z.literal('easing'), timeMs: TimeMsSchema, property: TransformAnimationPropertySchema,
+    z.strictObject({ kind: z.literal('easing'), timeMs: TimeMsSchema, property: AnimationPropertySchema,
+      trackTarget: AnimationTargetRefSchema.optional(),
       curve: z.discriminatedUnion('kind', [
         z.strictObject({ kind: z.literal('preset'), easing: AnimationInterpolationSchema }),
         z.strictObject({ kind: z.literal('bezier'), bezier: AnimationBezierSchema }),

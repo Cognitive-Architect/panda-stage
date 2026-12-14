@@ -459,6 +459,14 @@ it('authors a shot-local part transform and copies a pose without addressing an 
     expectedRevision: editorProjectStore.getSnapshot()!.revision, edit });
   expect(apply({ kind: 'upsert', timeMs: 500, values: { 'transform.offsetX': 34 } })).toMatchObject({ ok: true });
   expect(apply({ kind: 'copy', fromTimeMs: 500, toTimeMs: 1000 })).toMatchObject({ ok: true });
+  const trackTarget = { kind: 'character-part', layerId, partId: target.partId };
+  const bezier = { x1: 0.2, y1: 0.1, x2: 0.75, y2: 0.95 };
+  const curve = (timeMs: number, addressedLayer = layerId) => run({ name: 'layer.keyframe', session, shotId, layerId,
+    expectedRevision: editorProjectStore.getSnapshot()!.revision, edit: { kind: 'easing', timeMs,
+      trackTarget: { ...trackTarget, layerId: addressedLayer }, property: 'transform.offsetX', curve: { kind: 'bezier', bezier } } });
+  expect(curve(500, fixture.partIds[1]!)).toMatchObject({ ok: false });
+  expect(curve(1000)).toMatchObject({ ok: false });
+  expect(curve(500)).toMatchObject({ ok: true, data: { trackTarget, key: { curveToNext: { bezier } } } });
   expect(run({ name: 'query', target: { kind: 'part-motion', ...target, timeMs: 1000 } })).toMatchObject({
     ok: true, data: { clock: 'shot', timesMs: expect.arrayContaining([500, 1000]), values: { 'transform.offsetX': 34 } },
   });

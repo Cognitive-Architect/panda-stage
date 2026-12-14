@@ -17,10 +17,11 @@ export function applyDesktopLayerKeyframe(project: Project, command: KeyframeCom
   const layer = shot?.layers.find(candidate => candidate.id === layerId);
   if (!shot || !layer) throw new Error('Layer not found in the specified Shot.');
   if (shot.backgroundLayerId === layerId || layer.locked) throw new Error('A background or locked Layer cannot be keyframed.');
-  if (!canAuthorLayerRootMotion(layer) && !findLayerMotionGraphic(project, layer)) {
+  const target = edit.kind === 'easing' && edit.trackTarget ? edit.trackTarget : { kind: 'layer' as const, layerId };
+  if (target.layerId !== layerId) throw new Error('The property target must belong to this layer.');
+  if (target.kind === 'layer' && !canAuthorLayerRootMotion(layer) && !findLayerMotionGraphic(project, layer)) {
     throw new Error('This Layer does not support native root motion keys.');
   }
-  const target = { kind: 'layer' as const, layerId };
   const tracks = targetTracks(layer.shotMotion?.tracks ?? [], target);
   const timeMs = 'toTimeMs' in edit ? edit.toTimeMs : edit.timeMs;
   const fromTimeMs = 'fromTimeMs' in edit ? edit.fromTimeMs : undefined;
@@ -88,7 +89,7 @@ export function applyDesktopLayerKeyframe(project: Project, command: KeyframeCom
     project: result, label: '编辑图层关键帧',
     value: { shotId, layerId, action: edit.kind, timeDomain: 'shot-local', frame: frameIndexForTimeMs(timeMs), timeMs,
       ...(fromTimeMs === undefined ? {} : { fromTimeMs }), keyValues,
-      ...(edit.kind === 'easing' ? { property: edit.property,
+      ...(edit.kind === 'easing' ? { property: edit.property, trackTarget: target,
         key: targetTracks(storedTracks, target).find(track => track.property === edit.property)?.keys.find(key => key.timeMs === timeMs) } : {}) },
   };
 }
