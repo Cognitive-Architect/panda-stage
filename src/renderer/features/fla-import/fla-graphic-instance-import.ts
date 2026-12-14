@@ -38,7 +38,7 @@ export interface CommitFlaGraphicInstanceWithLeaseOptions {
   readonly store: EditorProjectStore;
   readonly snapshot: EditorProjectSnapshot;
   readonly openInstanceId: number;
-  readonly preview: EditableFlaGraphicInstancePreview;
+  readonly preview: Pick<EditableFlaGraphicInstancePreview, 'sessionId' | 'planId' | 'generation' | 'poseIdentity'>;
   readonly unitId: string;
   readonly shotId?: string;
   readonly startTimeMs: number;

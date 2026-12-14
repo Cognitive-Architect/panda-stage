@@ -70,6 +70,9 @@ function commandAvailability(name: string, context: EditorAvailability, flaAvail
   if (!context.hasProject) return { status: 'blocked', reason: 'NO_PROJECT' };
   if (desktopExportNames.has(name)) return { status: 'conditional', reason: 'FORMAL_EXPORT_PREFLIGHT_REQUIRED' };
   if (name === 'project.settings') return { status: 'conditional', reason: 'REVISION_REQUIRED' };
+  if (name === 'fla.graphic.import') return flaAvailable
+    ? { status: 'conditional', reason: 'FLA_GRAPHIC_PART_PLAN_REQUIRED' }
+    : { status: 'blocked', reason: 'FLA_PART_PREVIEW_UNAVAILABLE' };
   if (name === 'fla.snapshot.import') return flaAvailable
     ? { status: 'conditional', reason: 'FLA_SNAPSHOT_PREVIEW_REQUIRED' }
     : { status: 'blocked', reason: 'FLA_SNAPSHOT_UNAVAILABLE' };
@@ -144,7 +147,8 @@ export async function startDesktopAutomation(options: {
   const sockets = new Set<Socket>();
   const pending = new Map<string, { socket: Socket; timer: NodeJS.Timeout; senderId: number; deadlineMs: number;
     projectResult?: (result: DesktopAutomationResult) => DesktopAutomationResult; fileCommand?: ScopedFileCommand }>();
-  const flaAvailable = (name: string) => name === 'fla.inspect.catalog' || name.startsWith('fla.inspect.preview') || name === 'fla.snapshot.import'
+  const flaAvailable = (name: string) => name.startsWith('fla.inspect.parts') || name === 'fla.graphic.import'
+    ? options.flaInspection?.hasPartPreview === true : name === 'fla.inspect.catalog' || name.startsWith('fla.inspect.preview') || name === 'fla.snapshot.import'
     ? options.flaInspection?.hasSnapshotPreview === true : Boolean(options.flaInspection);
   let status: DesktopAutomationStatus = null;
 
@@ -257,6 +261,14 @@ export async function startDesktopAutomation(options: {
         else reply(jobs.cancelPreview(command.jobId, command.previewId));
         return;
       }
+      if (command.name === 'fla.inspect.parts' || command.name === 'fla.inspect.parts.status' || command.name === 'fla.inspect.parts.cancel') {
+        const jobs = options.flaInspection;
+        if (!jobs?.hasPartPreview) reply(failure('UNAVAILABLE', 'The formal FLA Part preview service is unavailable.'));
+        else if (command.name === 'fla.inspect.parts') reply(jobs.startParts(command.jobId, command.candidateId, command.purpose, command.frameIndex));
+        else if (command.name === 'fla.inspect.parts.status') reply(jobs.partStatus(command.jobId, command.previewId, command.unitId));
+        else reply(jobs.cancelParts(command.jobId, command.previewId));
+        return;
+      }
       if (command.name === 'job.status' || command.name === 'job.cancel') {
         if (options.frameObservation?.has(command.jobId)) reply(options.frameObservation.inspect(command));
         else reply(options.exportJobs?.inspect(command) ?? failure('UNAVAILABLE', 'Formal export is unavailable.'));
@@ -321,6 +333,16 @@ export async function startDesktopAutomation(options: {
         reply(failure('UNAVAILABLE', 'Cross-project source selection is unavailable in this session.'));
         return;
       }
+      if (command.name === 'fla.graphic.import') {
+        if (!options.flaInspection?.hasPartPreview) {
+          reply(failure('UNAVAILABLE', 'The formal FLA Graphic plan service is unavailable.'));
+          return;
+        }
+        if (!options.flaInspection.ownsGraphic(command.jobId, command.previewId, command.plan)) {
+          reply(failure('NOT_FOUND', 'The retained native Graphic plan is missing or expired.'));
+          return;
+        }
+      }
       if (command.name === 'fla.snapshot.import') {
         if (!options.flaInspection?.hasSnapshotPreview) {
           reply(failure('UNAVAILABLE', 'The formal FLA snapshot renderer is unavailable.'));
@@ -376,9 +398,9 @@ export async function startDesktopAutomation(options: {
         const deadlineMs = Date.now() + timeoutMs;
         const timer = setTimeout(() => complete(requestId, command.name === 'asset.delete'
           ? { ok: false, code: 'TIMEOUT', outcomeUnknown: true, message: 'Deletion may have reached disk. Check the saved Project before retrying.' }
-          : command.name === 'fla.snapshot.import'
+          : command.name === 'fla.snapshot.import' || command.name === 'fla.graphic.import'
             ? { ok: false, code: 'TIMEOUT', outcomeUnknown: true, recovery: { reason: 'unknown' },
-              message: 'The FLA snapshot import may have reached disk. Check the saved Project before retrying.' }
+              message: 'The FLA import may have reached disk. Check the saved Project before retrying.' }
             : failure('TIMEOUT', 'The editor did not complete this request in time.')), timeoutMs);
         activeRequestId = requestId;
         pending.set(requestId, { socket, timer, deadlineMs, senderId: target.webContents.id, ...(projectResult ? { projectResult } : {}),

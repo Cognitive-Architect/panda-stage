@@ -1022,7 +1022,7 @@ async function initialize(): Promise<void> {
       importAssets: createDesktopAutomationAssetImporter(assetImportService,
         projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null),
       thumbnailGenerator,
-      flaInspection: createDesktopFlaInspectionJobs(flaImportService, flaSnapshotSession),
+      flaInspection: createDesktopFlaInspectionJobs(flaImportService, flaSnapshotSession, flaPartPreviewService),
       frameObservation: createDesktopFrameObservationJobs(exportService,
         projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null, app.getPath('temp')),
       exportJobs: createDesktopExportJobs(exportPreparationService, exportService, startFormalExport,
