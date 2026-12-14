@@ -114,6 +114,7 @@ export interface ProjectResourceImportOperation {
   reusedCharacterIds: string[];
   importedVoiceProfiles: VoiceProfile[];
   createdShotIds: string[];
+  importedShotTemplateIds?: string[];
   nameConflicts: Array<{
     kind: 'character' | 'animation';
     sourceName: string;
@@ -853,6 +854,7 @@ export class ProjectResourceImportService {
               reusedCharacterIds: candidate.reusedCharacterIds,
               importedVoiceProfiles: candidate.importedVoiceProfiles,
               createdShotIds: candidate.createdShotIds,
+              ...(candidate.importedShotTemplateIds?.length ? { importedShotTemplateIds: candidate.importedShotTemplateIds } : {}),
               nameConflicts: candidate.nameConflicts,
             };
           }
@@ -907,6 +909,7 @@ export class ProjectResourceImportService {
             reusedCharacterIds: candidate.reusedCharacterIds,
             importedVoiceProfiles: candidate.importedVoiceProfiles,
             createdShotIds: candidate.createdShotIds,
+            ...(candidate.importedShotTemplateIds?.length ? { importedShotTemplateIds: candidate.importedShotTemplateIds } : {}),
             nameConflicts: candidate.nameConflicts,
           };
         },
@@ -971,13 +974,17 @@ export class ProjectResourceImportService {
     const optionByKey = new Map(
       session.options.map((option) => [resourceKey(option), option]),
     );
-    const seen = new Set<string>();
+    const seen = new Map<string, 'instantiate' | 'retain'>();
     const selected: ProjectResourceImportSelection[] = [];
     const unsupported: string[] = [];
     for (const selection of selections) {
       const key = resourceKey(selection);
-      if (seen.has(key)) continue;
-      seen.add(key);
+      const mode = selection.templateMode ?? 'instantiate';
+      if (seen.has(key)) {
+        if (seen.get(key) !== mode) unsupported.push('同一镜头模板只能选择一种导入方式');
+        continue;
+      }
+      seen.set(key, mode);
       const option = optionByKey.get(key);
       if (!option) {
         unsupported.push('所选资源已不存在');

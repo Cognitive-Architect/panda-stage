@@ -1,3 +1,4 @@
+import type { ShotTemplate } from '../models/shotTemplate';
 import { remapBorrowedRigAssets } from '../selectors/layerCharacterAppearance';
 import { parkedRigRecords, parkedRigVisualSources } from '../selectors/parkedRigResources';
 import { layerAppearanceAssetIds } from '../selectors/layerCharacterAppearance';
@@ -45,6 +46,7 @@ export type ProjectResourceImportItemKind =
 export interface ProjectResourceImportSelection {
   kind: ProjectResourceImportItemKind;
   id: string;
+  templateMode?: 'instantiate' | 'retain';
 }
 
 export interface ProjectResourceImportCatalogItem {
@@ -73,7 +75,7 @@ export interface ProjectResourceImportClosure {
   assets: Asset[];
   voiceProfiles: VoiceProfile[];
   subtitleStyles: SubtitleStyle[];
-  /** Source template IDs whose structure will be instantiated as new Shots. */
+  /** Source template IDs whose dependencies are needed for either import mode. */
   shotTemplateIds: string[];
   /**
    * Source character IDs directly referenced by selected templates. These
@@ -96,6 +98,9 @@ export interface ProjectResourceImportPreviewPlan {
   animationCount: number;
   assetCount: number;
   templateCount: number;
+  retainedTemplateCount?: number;
+  instantiatedShotCount?: number;
+  retainedTemplates?: Array<{ sourceId: string; sourceName: string; proposedName: string }>;
   subtitleStyleCount: number;
   reusableAssetCount: number;
   newFileCount: number;
@@ -145,6 +150,7 @@ export interface BuiltProjectResourceImportCandidate {
   importedVoiceProfiles: VoiceProfile[];
   importedSubtitleStyles: SubtitleStyle[];
   createdShotIds: string[];
+  importedShotTemplateIds?: string[];
   assetIdMap: Map<string, string>;
   animationIdMap: Map<string, string>;
   characterIdMap: Map<string, string>;
@@ -153,6 +159,19 @@ export interface BuiltProjectResourceImportCandidate {
     sourceName: string;
     resolvedName: string;
   }>;
+}
+
+function retainedShotTemplateIds(selections: readonly ProjectResourceImportSelection[]): Set<string> {
+  const modes = new Map<string, 'retain' | 'instantiate'>();
+  for (const selection of selections) {
+    if (selection.kind !== 'shot-template') continue;
+    const mode = selection.templateMode ?? 'instantiate';
+    if (modes.has(selection.id) && modes.get(selection.id) !== mode) {
+      throw new Error('Choose one import mode per Shot template.');
+    }
+    modes.set(selection.id, mode);
+  }
+  return new Set([...modes].filter(([, mode]) => mode === 'retain').map(([id]) => id));
 }
 
 const UUID_PATTERN =
@@ -1081,12 +1100,23 @@ export function buildProjectResourceImportPreview(
     }
   }
 
+  const retainedIds = retainedShotTemplateIds(selections);
+  const occupiedRetainedNames = new Set((targetProject.shotTemplates ?? []).map(item => normalizeResourceName(item.name)));
+  const retainedTemplates = closure.shotTemplateIds.flatMap(id => {
+    if (!retainedIds.has(id)) return [];
+    const template = sourceProject.shotTemplates?.find(item => item.id === id);
+    if (!template) return [];
+    return [{ sourceId: template.id, sourceName: template.name,
+      proposedName: allocateUniqueResourceName(template.name, occupiedRetainedNames).name }];
+  });
+  const retainedTemplateCount = retainedTemplates.length;
   return {
     selectedCount: selections.length,
     characterCount: effectiveScope.charactersToCreate.length,
     animationCount: effectiveScope.animationsToCreate.length,
     assetCount: effectiveScope.assetsToTransfer.length,
     templateCount: closure.shotTemplateIds.length,
+    ...(retainedTemplateCount ? { retainedTemplateCount, instantiatedShotCount: closure.shotTemplateIds.length - retainedTemplateCount, retainedTemplates } : {}),
     subtitleStyleCount: effectiveScope.subtitleStylesToCreate.length,
     reusableAssetCount,
     newFileCount,
@@ -2112,6 +2142,9 @@ export function buildImportedProjectCandidate(options: {
     }));
 
   const createdShots: Shot[] = [];
+  const retainedTemplates: ShotTemplate[] = [];
+  const retainedIds = retainedShotTemplateIds(selections ?? []);
+  const occupiedTemplateNames = new Set((targetProject.shotTemplates ?? []).map(item => normalizeResourceName(item.name)));
   const occupiedShotNames = new Set(
     targetProject.shots.map((shot) => normalizeResourceName(shot.name)),
   );
@@ -2213,12 +2246,12 @@ export function buildImportedProjectCandidate(options: {
     if (!template) {
       throw new Error(`Missing source Shot template ${templateId}.`);
     }
+    const retain = retainedIds.has(templateId);
     const allocatedName = allocateUniqueResourceName(
-      `${template.name} 镜头`.slice(0, 200),
-      occupiedShotNames,
+      retain ? template.name : `${template.name} 镜头`.slice(0, 200),
+      retain ? occupiedTemplateNames : occupiedShotNames,
     );
-    createdShots.push(
-      buildShotFromTemplateSnapshot(rebindShotContentCharacterActions(sourceProject, template.snapshot), {
+    const rebased = buildShotFromTemplateSnapshot(rebindShotContentCharacterActions(sourceProject, template.snapshot), {
         allocateId,
         name: allocatedName.name,
         remap: {
@@ -2231,8 +2264,16 @@ export function buildImportedProjectCandidate(options: {
           poseId: remapMouthPose,
           subtitleStyleId: remapSubtitleStyle,
         },
-      }),
-    );
+      });
+    if (!retain) {
+      createdShots.push(rebased);
+    } else {
+      const { durationMs, defaultSubtitleStyleId, layers, backgroundLayerId, audioClips, creativeIntents, timelineEvents, camera } = rebased;
+      retainedTemplates.push({ id: rebased.id, name: rebased.name, createdAt: updatedAtIso, updatedAt: updatedAtIso,
+        includeNonDialogueAudio: template.includeNonDialogueAudio,
+        snapshot: { durationMs, defaultSubtitleStyleId, layers, backgroundLayerId, audioClips, timelineEvents,
+          ...(creativeIntents?.length ? { creativeIntents } : {}), ...(camera ? { camera } : {}) } });
+    }
   }
 
   // Strip undefined optional fields cleanly before strict Zod parse.
@@ -2262,7 +2303,7 @@ export function buildImportedProjectCandidate(options: {
     cleanedCharacters.length > 0 ||
     importedVoiceProfiles.length > 0 ||
     importedSubtitleStyles.length > 0 ||
-    createdShots.length > 0;
+    createdShots.length > 0 || retainedTemplates.length > 0;
 
   const candidate = hasChanges
     ? ProjectSchema.parse({
@@ -2279,6 +2320,7 @@ export function buildImportedProjectCandidate(options: {
           ...importedSubtitleStyles,
         ],
         shots: [...targetProject.shots, ...createdShots],
+        ...(retainedTemplates.length ? { shotTemplates: [...targetProject.shotTemplates ?? [], ...retainedTemplates] } : {}),
         updatedAt: updatedAtIso,
       })
     : targetProject;
@@ -2294,6 +2336,7 @@ export function buildImportedProjectCandidate(options: {
     importedVoiceProfiles,
     importedSubtitleStyles,
     createdShotIds: createdShots.map((shot) => shot.id),
+    ...(retainedTemplates.length ? { importedShotTemplateIds: retainedTemplates.map(template => template.id) } : {}),
     assetIdMap,
     animationIdMap,
     characterIdMap,

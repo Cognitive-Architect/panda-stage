@@ -25,8 +25,10 @@ export const ProjectResourceImportSelectionSchema = z
   .object({
     kind: ProjectResourceImportItemKindSchema,
     id: IdSchema,
+    templateMode: z.enum(['instantiate', 'retain']).optional(),
   })
-  .strict();
+  .strict().refine(item => item.templateMode === undefined || item.kind === 'shot-template',
+    'templateMode applies only to Shot templates.');
 export type ProjectResourceImportSelection = z.infer<
   typeof ProjectResourceImportSelectionSchema
 >;
@@ -210,6 +212,10 @@ export const ProjectResourceImportPreviewResponseSchema = z.union([
       animationCount: NonNegativeIntSchema,
       assetCount: NonNegativeIntSchema,
       templateCount: NonNegativeIntSchema.optional(),
+      retainedTemplateCount: NonNegativeIntSchema.optional(),
+      instantiatedShotCount: NonNegativeIntSchema.optional(),
+      retainedTemplates: z.array(z.strictObject({ sourceId: IdSchema,
+        sourceName: z.string().min(1).max(200), proposedName: z.string().min(1).max(200) })).max(100).optional(),
       subtitleStyleCount: NonNegativeIntSchema.optional(),
       reusableAssetCount: NonNegativeIntSchema,
       newFileCount: NonNegativeIntSchema,
@@ -304,6 +310,7 @@ export const ProjectResourceImportApplyResponseSchema = z.union([
       importedVoiceProfiles: z.array(VoiceProfileSchema),
       /** Shots instantiated from selected cross-project Shot templates. */
       createdShotIds: z.array(IdSchema).optional(),
+      importedShotTemplateIds: z.array(IdSchema).optional(),
       nameConflicts: z.array(ProjectResourceImportNameConflictSchema).max(500),
     })
     .strict(),

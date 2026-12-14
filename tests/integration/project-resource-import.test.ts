@@ -30,6 +30,7 @@ import {
   type Project,
 } from '../../src/domain';
 import { evaluateFormalExportFrame } from '../../src/export-renderer/evaluateExportShotAtTime';
+import { ProjectResourceImportApplyResponseSchema } from '../../src/shared/project-resource-import-api';
 import { buildStageRenderModel } from '../../src/shared/stage/render-model';
 import { AssetImportFileSystemService } from '../../src/main/services/AssetImportFileSystemService';
 import { ProjectFileSystemService } from '../../src/main/services/ProjectFileSystemService';
@@ -570,6 +571,56 @@ describe('ProjectResourceImportService integration', () => {
     expect(remappedNode.localTransform).not.toEqual(editedMatrix);
     expect(evaluateFlaGraphicInstanceTransform(remappedNode.localTransform, nestedSource.instanceTransformOverrides, 0, nestedPath))
       .toEqual(editedMatrix);
+    expect(await readFile(path.join(sourceRoot, 'project.json'), 'utf8')).toBe(sourceDocument);
+  });
+
+  it('imports a template as a reusable structure without creating a Shot, with remapped local dependencies', async () => {
+    const dir = await makeTempDir('panda-retain-shot-template-');
+    const { sourceRoot, sourceProject, bgAssetId } = await createSourceFixture(dir);
+    const shots = new ShotService();
+    const seeded = shots.create(sourceProject, { name: 'Sample', durationMs: 2600 });
+    const shotId = seeded.shots[0]!.id;
+    const layerService = new LayerService();
+    const layer = layerService.createFromAsset(seeded, shotId, { version: 2, type: 'asset-image', assetId: bgAssetId, position: { x: 200, y: 300 } });
+    const source = shots.saveShotTemplate(layer.project, shotId, { name: 'Workshop structure' });
+    const template = source.shotTemplates![0]!;
+    const sourceDocument = JSON.stringify(source);
+    await writeFile(path.join(sourceRoot, 'project.json'), sourceDocument);
+    const projectService = new ProjectService();
+    const targetRoot = path.join(dir, 'target.pandastage');
+    const { project } = await projectService.create(targetRoot, { name: 'Retained template test' });
+    const scope = { projectRoot: targetRoot, project, baseRevision: 0, openInstanceId: 8 };
+    const importer = new ProjectResourceImportService({
+      projectService, getCurrentProjectSnapshot: () => ({ project, revision: 0, openInstanceId: 8 }),
+    });
+    const selection = await importer.selectSourceProject(scope, sourceRoot);
+    if (!selection.ok || selection.status !== 'selected') throw new Error('No source selection.');
+    const request = { ...scope, sourceToken: selection.sourceToken,
+      resources: [{ kind: 'shot-template' as const, id: template.id, templateMode: 'retain' as const }] };
+    const beforeFiles = await readdir(path.join(targetRoot, 'assets'));
+    expect(importer.previewImport(request)).toMatchObject({
+      ok: true, selectedCount: 1, retainedTemplateCount: 1, instantiatedShotCount: 0,
+      retainedTemplates: [{ sourceId: template.id, sourceName: 'Workshop structure', proposedName: 'Workshop structure' }],
+    });
+    expect(await readdir(path.join(targetRoot, 'assets'))).toEqual(beforeFiles);
+    const result = await importer.importResources(request);
+    expect(result.createdShotIds).toEqual([]);
+    expect(result.importedShotTemplateIds).toHaveLength(1);
+    expect(ProjectResourceImportApplyResponseSchema.parse({ ...result, ok: true, status: 'completed' }))
+      .toMatchObject({ importedShotTemplateIds: result.importedShotTemplateIds });
+    const reopened = (await projectService.openReadOnly(targetRoot)).project;
+    expect(reopened.shots).toEqual(project.shots);
+    const retained = reopened.shotTemplates?.find(item => item.id === result.importedShotTemplateIds![0]);
+    expect(retained).toMatchObject({ name: template.name, snapshot: { durationMs: 2600 } });
+    expect(retained?.id).not.toBe(template.id);
+    expect(retained?.snapshot.layers[0]!.id).not.toBe(template.snapshot.layers[0]!.id);
+    const importedAsset = result.importedAssets.find(asset => asset.sha256 === sha256(TINY_PNG_B));
+    expect(importedAsset?.id).not.toBe(bgAssetId);
+    expect(retained?.snapshot.layers[0]?.source).toEqual({ kind: 'asset', assetId: importedAsset?.id });
+    expect(await readFile(path.join(targetRoot, importedAsset!.relativePath))).toEqual(TINY_PNG_B);
+    const used = shots.createShotFromTemplate(reopened, retained!.id).shots.at(-1)!;
+    expect(used.layers[0]?.id).not.toBe(retained?.snapshot.layers[0]!.id);
+    expect(used.layers[0]?.source).toEqual({ kind: 'asset', assetId: importedAsset?.id });
     expect(await readFile(path.join(sourceRoot, 'project.json'), 'utf8')).toBe(sourceDocument);
   });
 
