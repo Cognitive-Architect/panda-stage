@@ -1,3 +1,4 @@
+import { ActionRecipeStepSchema } from '../domain/models/actionRecipe';
 import { FlaShapeTweenEasingSchema, FlaShapeTweenHintLocationSchema } from '../domain/models/flaShapeTween';
 import { FlaGraphicTransformEasingSchema } from '../domain/models/flaGraphicTimelineSchema';
 import { FlaGraphicTextValueSchema } from '../domain/models/flaGraphicInstanceText';
@@ -142,6 +143,9 @@ const QueryWindow = { fromMs: TimeMsSchema.optional(), toMs: TimeMsSchema.option
 const QueryTargetSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('project') }),
   z.strictObject({ kind: z.enum(['shot-templates', 'animation-segments']), ...QueryPage }),
+  z.strictObject({ kind: z.literal('action-recipes'), ...QueryPage }),
+  z.strictObject({ kind: z.literal('action-recipe'), recipeId: z.uuid(),
+    target: z.strictObject({ shotId: z.uuid(), layerId: z.uuid() }).optional() }),
   z.strictObject({ kind: z.literal('settings') }),
   z.strictObject({ kind: z.enum(['shots', 'characters']), ...QueryPage }),
   z.strictObject({ kind: z.literal('assets'), ...QueryPage, assetKind: z.enum(['image', 'audio', 'video']).optional(),
@@ -464,6 +468,11 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     z.strictObject({ kind: z.literal('delete'), confirm: z.literal(true) }),
     z.strictObject({ kind: z.literal('duplicate'), mode: z.enum(['full', 'structure-only']).optional(), includeNonDialogueAudio: z.boolean().optional() }),
   ]) }),
+  z.strictObject({ name: z.literal('recipe.save'), ...Scene, expectedRevision: TimeMsSchema,
+    recipe: z.strictObject({ name: NameSchema, steps: z.array(ActionRecipeStepSchema).min(1).max(32) }),
+    replaceId: z.uuid().optional() }),
+  z.strictObject({ name: z.literal('recipe.rename'), ...Scene, expectedRevision: TimeMsSchema, recipeId: z.uuid(), title: NameSchema }),
+  z.strictObject({ name: z.literal('recipe.delete'), ...Scene, expectedRevision: TimeMsSchema, recipeId: z.uuid() }),
   z.strictObject({ name: z.literal('shot-template.save'), ...GuardedScene, title: NameSchema,
     includeNonDialogueAudio: z.boolean().optional() }),
   z.strictObject({ name: z.literal('shot-template.rename'), ...Scene, expectedRevision: TimeMsSchema, templateId: z.uuid(), title: NameSchema }),

@@ -1,3 +1,4 @@
+import { readDesktopActionRecipe } from './desktopAutomationReusableResource';
 import { readDesktopActionSource } from './desktopAutomationActionSource';
 import { readDesktopGraphicShape } from './desktopAutomationGraphicShape';
 import { readDesktopGraphicNodeState } from './desktopAutomationGraphicNodeAuthoring';
@@ -144,6 +145,12 @@ export function queryDesktopProject(sessionId: string, target: QueryTarget): Des
         exportPreferences: project.exportPreferences ?? null,
         defaultExportPreferences: DEFAULT_EXPORT_PREFERENCES,
       } });
+    case 'action-recipes':
+      return ok(projectPage(project.actionRecipes ?? [], target, item => item.name,
+        item => ({ id: item.id, name: item.name, stepCount: item.steps.length })));
+    case 'action-recipe':
+      try { return ok(readDesktopActionRecipe(project, target)); }
+      catch (error) { return { ok: false, code: 'NOT_FOUND', message: error instanceof Error ? error.message : 'Recipe not found.' }; }
     case 'animation-segments':
       return ok(projectPage(project.animationSegments ?? [], target, item => item.name, item => item));
     case 'shot-templates':

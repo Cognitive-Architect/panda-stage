@@ -1,10 +1,32 @@
-import { LayerService, ShotService, type Project } from '../../domain';
+import { actionRecipeBindingOptions, deleteActionRecipe, LayerService, saveActionRecipe, ShotService, type Project } from '../../domain';
 import type { DesktopAutomationRendererRequest } from '../../shared/desktop-automation-api';
 
 type Command = DesktopAutomationRendererRequest['command'];
 type Placement = Extract<Command, { name: 'animation-segment.plan' | 'animation-segment.place' }>;
 type Edit = Extract<Command, { name: 'animation-segment.save' | 'animation-segment.place'
-  | 'shot-template.save' | 'shot-template.rename' | 'shot-template.delete' }>;
+  | 'shot-template.save' | 'shot-template.rename' | 'shot-template.delete'
+  | 'recipe.save' | 'recipe.rename' | 'recipe.delete' }>;
+type RecipeRead = Extract<Extract<Command, { name: 'query' }>['target'], { kind: 'action-recipe' }>;
+
+export function readDesktopActionRecipe(project: Project, input: RecipeRead) {
+  const recipe = project.actionRecipes?.find(item => item.id === input.recipeId);
+  if (!recipe) throw new Error('The selected recipe is not in this Project.');
+  const shot = input.target ? project.shots.find(item => item.id === input.target?.shotId) : undefined;
+  const layer = shot?.layers.find(item => item.id === input.target?.layerId);
+  if (input.target && (!shot || !layer)) throw new Error('The selected recipe target is not in this Shot.');
+  const canTarget = layer && !layer.locked && layer.id !== shot?.backgroundLayerId;
+  return {
+    recipe,
+    motionDependencies: [...new Set(recipe.steps.flatMap(step => step.kind === 'motion' ? [step.presetId] : []))]
+      .map(id => ({ id, name: project.userMotionPresets?.find(item => item.id === id)?.name ?? null })),
+    ...(input.target ? { target: { ...input.target, editable: Boolean(canTarget) } } : {}),
+    bindings: recipe.steps.flatMap(step => (step.kind === 'expression' || step.kind === 'action') ? [{
+      stepId: step.id, kind: step.kind, preferredName: step.preferredName ?? null,
+      ...(input.target ? { options: canTarget ? actionRecipeBindingOptions(project, input.target, step)
+        .map(({ id, name }) => ({ id, name })) : [] } : {}),
+    }] : []),
+  };
+}
 const layers = new LayerService();
 const shots = new ShotService();
 
@@ -29,6 +51,24 @@ export function applyDesktopReusableResource(project: Project, command: Edit) {
       const placed = planDesktopAnimationSegment(project, command);
       return { project: placed.project, value: { ...placed.receipt, layerId: placed.layerId } };
     }
+    case 'recipe.save': {
+      const missing = command.recipe.steps.find(step => step.kind === 'motion' &&
+        !project.userMotionPresets?.some(item => item.id === step.presetId));
+      if (missing) throw new Error(`Recipe step ${missing.id} references a missing Motion Preset.`);
+      const next = saveActionRecipe(project, command.recipe, command.replaceId);
+      const existing = project.actionRecipes?.find(item => item.id === command.replaceId);
+      const recipe = command.replaceId ? next.actionRecipes?.find(item => item.id === command.replaceId) : next.actionRecipes?.at(-1);
+      if (!recipe) throw new Error('The saved recipe could not be resolved.');
+      return { project: existing && JSON.stringify(existing) === JSON.stringify(recipe) ? project : next, value: { recipe } };
+    }
+    case 'recipe.rename': {
+      const recipe = project.actionRecipes?.find(item => item.id === command.recipeId);
+      if (!recipe) throw new Error('The selected recipe is not in this Project.');
+      const next = recipe.name === command.title ? project : saveActionRecipe(project, { name: command.title, steps: recipe.steps }, recipe.id);
+      return { project: next, value: { recipeId: recipe.id, title: command.title } };
+    }
+    case 'recipe.delete':
+      return { project: deleteActionRecipe(project, command.recipeId), value: { recipeId: command.recipeId } };
     case 'shot-template.save': {
       const next = shots.saveShotTemplate(project, command.shotId, { name: command.title,
         includeNonDialogueAudio: command.includeNonDialogueAudio });

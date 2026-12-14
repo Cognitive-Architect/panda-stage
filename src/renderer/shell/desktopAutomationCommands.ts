@@ -488,7 +488,8 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
     if (command.name === 'animation-segment.plan') return { ok: true, data: { revision: current.revision,
       ...planDesktopAnimationSegment(current.project, command).receipt } };
     if (command.name === 'animation-segment.save' || command.name === 'animation-segment.place' ||
-        command.name === 'shot-template.save' || command.name === 'shot-template.rename' || command.name === 'shot-template.delete') {
+        command.name === 'shot-template.save' || command.name === 'shot-template.rename' || command.name === 'shot-template.delete' ||
+        command.name === 'recipe.save' || command.name === 'recipe.rename' || command.name === 'recipe.delete') {
       const change = editorProjectStore.editProjectWithResult<ReturnType<typeof applyDesktopReusableResource>['value']>(project => applyDesktopReusableResource(project, command), '编辑复用资源');
       return outcome(current.revision, { command: command.name, ...change.value });
     }

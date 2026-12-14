@@ -1,5 +1,5 @@
 import { afterEach, expect, it } from 'vitest';
-import { DialogueService, ShotService, type Project } from '../../src/domain';
+import { DialogueService, LayerMotionService, LayerService, ShotService, type Project } from '../../src/domain';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
@@ -74,4 +74,45 @@ it('keeps saved Shot templates separate from existing and instantiated Shots', (
   expect(run({ name: 'shot-template.delete', templateId })).toMatchObject({ ok: true, data: { changed: true } });
   expect(editorProjectStore.getSnapshot()?.project.shots).toEqual(beforeDelete.shots);
   expect(editorProjectStore.getSnapshot()?.project.shotTemplates).toEqual([]);
+});
+
+it('manages recipes, lists target binding requirements and never deletes already baked motion', () => {
+  const base = graphicFaceProject();
+  const placed = new LayerService().createFromAnimation(base, IDS.shot, {
+    animationId: FACE_GRAPHIC_ID, position: { x: 500, y: 400 }, startTimeMs: 0,
+  });
+  const address = { shotId: IDS.shot, layerId: placed.layer.id };
+  const motion = new LayerMotionService();
+  const keyed = motion.applyKeys(placed.project, { ...address, timeMs: 500 }, { 'transform.offsetX': 75 });
+  const project = motion.saveUserMotionPreset(keyed, { ...address, name: '移步', startMs: 0, endMs: 500 });
+  const preset = project.userMotionPresets![0]!;
+  const run = open(project);
+  const first = { id: '93500000-0000-4000-8000-000000000002', kind: 'motion', offsetMs: 0, presetId: preset.id };
+  const second = { id: '93500000-0000-4000-8000-000000000003', kind: 'expression', offsetMs: 700, durationMs: 250, preferredName: '笑' };
+  const recipe = { name: '登场', steps: [first, second] };
+  expect(run({ name: 'recipe.save', recipe: { ...recipe, steps: [{ ...first, presetId: sessionId }] } }))
+    .toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+  const saved = run({ name: 'recipe.save', recipe });
+  if (!saved.ok) throw new Error(saved.message);
+  const recipeId = (saved.data.recipe as { id: string }).id;
+  const before = editorProjectStore.getSnapshot()!;
+  expect(run({ name: 'query', target: { kind: 'action-recipe', recipeId, target: address } })).toMatchObject({
+    ok: true, data: { motionDependencies: [{ id: preset.id, name: '移步' }], bindings: [{ stepId: second.id, options: [] }] },
+  });
+  expect(run({ name: 'query', target: { kind: 'action-recipes', search: '登场' } })).toMatchObject({
+    ok: true, data: { total: 1, items: [{ id: recipeId, name: '登场', stepCount: 2 }] },
+  });
+  expect(run({ name: 'recipe.save', recipe, replaceId: recipeId })).toMatchObject({ ok: true, data: { changed: false } });
+  expect(editorProjectStore.getSnapshot()).toBe(before);
+  expect(run({ name: 'recipe.rename', recipeId, title: '登场改名' })).toMatchObject({ ok: true, data: { changed: true } });
+  expect(run({ name: 'recipe.apply', ...address, recipeId, startMs: 1_000, bindings: { [second.id]: null } }))
+    .toMatchObject({ ok: true, data: { changed: true } });
+  const baked = editorProjectStore.getSnapshot()!.project.shots;
+  expect(baked).not.toEqual(project.shots);
+  expect(run({ name: 'recipe.delete', recipeId })).toMatchObject({ ok: true, data: { changed: true } });
+  expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(baked);
+  expect(editorProjectStore.getSnapshot()!.project.userMotionPresets).toEqual(project.userMotionPresets);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(4);
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(editorProjectStore.getSnapshot()!.project.actionRecipes?.[0]?.name).toBe('登场改名');
 });
