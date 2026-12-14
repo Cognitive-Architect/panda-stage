@@ -56,6 +56,9 @@ function directTargets(project: Project, assetId: string): Target[] {
         }
       }
     }
+    if (character.mode === 'composite' && character.head?.assetId === assetId) {
+      targets.push({ kind: 'character-head', characterId: character.id });
+    }
     if (character.mode === 'composite' && character.bodyAssetId === assetId) {
       targets.push({ kind: 'character-body', characterId: character.id });
     }
@@ -170,6 +173,12 @@ export function prepareDesktopAssetReplacement(
             layerId: target.layerId, assetId: replacement.id, keepPlaceholder: true });
           next = planned.project;
           note = planned.note;
+          break;
+        }
+        case 'character-head': {
+          const owner = next.characters.find(item => item.id === target.characterId);
+          if (owner?.mode !== 'composite' || !owner.head) throw new Error('The composite head is missing.');
+          next = character.applyCompositeUpdate(next, target.characterId, { head: { ...owner.head, assetId: replacement.id } });
           break;
         }
         case 'character-body':

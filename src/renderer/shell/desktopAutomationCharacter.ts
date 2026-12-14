@@ -145,6 +145,13 @@ function editDefinition(
       next = current.mode === 'adaptive-parts' ? characters.updateAdaptivePartsFacePlacement(project, characterId, edit.placement)
         : characters.setFacePlacement(project, characterId, edit.placement);
       break;
+    case 'body.placement': next = characters.applyCompositeUpdate(project, characterId, { bodyPlacement: edit.placement }); break;
+    case 'head.set':
+      if (edit.head) assertAssetAvailable(edit.head.assetId);
+      next = characters.applyCompositeUpdate(project, characterId, { head: edit.head });
+      break;
+    case 'head.intensity': next = characters.setTalkingHeadMotionIntensityPercent(project, characterId, edit.percent); break;
+    case 'default.transform': next = characters.setDefaultTransform(project, characterId, edit.scale, edit.flipX); break;
     case 'body.source':
       assertAssetAvailable(edit.assetId);
       next = characters.replaceBodyAsset(project, characterId, edit.assetId);

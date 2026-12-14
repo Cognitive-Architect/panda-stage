@@ -190,6 +190,20 @@ it('creates a composite with actual face and voice resources and blocks pending 
   });
   expect(after.project.shots).toEqual(before.project.shots);
   expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+  const characterId = result.data.characterId;
+  const edit = (value: unknown) => run({ name: 'character.definition.edit', session, characterId,
+    expectedRevision: editorProjectStore.getSnapshot()!.revision, edit: value });
+  const head = { assetId: IDS.assetChar, placement: { offsetX: 4, offsetY: 5, scale: 1 }, pivot: { x: 11, y: 8 } };
+  expect(edit({ kind: 'head.set', head })).toMatchObject({ ok: true });
+  expect(edit({ kind: 'head.intensity', percent: 75 })).toMatchObject({ ok: true });
+  expect(run({ name: 'asset.replacement.apply', session, expectedRevision: editorProjectStore.getSnapshot()!.revision,
+    sourceAssetId: IDS.assetChar, replacementAssetId: IDS.assetChar2,
+    scope: { kind: 'selected', targets: [{ kind: 'character-head', characterId }] } })).toMatchObject({ ok: true });
+  expect(run({ name: 'query', target: { kind: 'character', characterId, section: 'assembly' } })).toMatchObject({
+    ok: true, data: { head: { ...head, assetId: IDS.assetChar2 }, talkingHeadMotionIntensityPercent: 75,
+      character: { bodyAssetId: IDS.assetChar } },
+  });
+  for (let i = 0; i < 3; i++) expect(editorProjectStore.undo()).toBe(true);
   expect(editorProjectStore.undo()).toBe(true);
   expect(editorProjectStore.getSnapshot()?.project).toEqual(before.project);
 });

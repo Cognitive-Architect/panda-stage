@@ -135,6 +135,12 @@ function queryCharacter(character: Character, input: Extract<QueryTarget, { kind
       break;
   }
   return { character: summary, ...(detail ? { section: input.section, ...detail } : {}),
+    ...(input.section === 'assembly' ? {
+      defaultScale: character.defaultScale, defaultFlipX: character.defaultFlipX,
+      ...('talkingHeadMotionIntensityPercent' in character ? { talkingHeadMotionIntensityPercent: character.talkingHeadMotionIntensityPercent } : {}),
+      ...(character.mode === 'composite' ? { bodyPlacement: character.bodyPlacement, facePlacement: character.facePlacement,
+        head: character.head ?? null } : {}),
+    } : {}),
     ...(input.section === 'assembly' && character.mode === 'adaptive-parts' ? {
       sourceRootTransform: character.sourceRootTransform, faceBinding: character.faceBinding ?? null,
       headMotionBinding: character.headMotionBinding ?? null,

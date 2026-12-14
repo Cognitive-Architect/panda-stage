@@ -36,7 +36,8 @@ import { ExportPreferencesSchema } from '../domain/models/exportPreferences';
 import { AnimationPlaybackSchema, CharacterEndEffectorLockSchema, LayerDepthSchema, CharacterPartInstanceAdjustmentSchema, LayerAttachmentTargetSchema, LayerParentKeyDepthModeSchema } from '../domain/models/layer';
 import { FLA_GRAPHIC_STRUCTURE_MAX_DEPTH, FlaStructureMatrixV1Schema } from '../domain/models/flaGraphicStructure';
 import { SubtitleStyleOverrideSchema } from '../domain/models/subtitle';
-import { CharacterMotionMappingRuleSchema, TalkingAnimationPlaybackSchema } from '../domain/models/character';
+import { CharacterHeadSchema, CharacterMotionMappingRuleSchema, TalkingAnimationPlaybackSchema,
+  TalkingHeadMotionIntensityPercentSchema } from '../domain/models/character';
 import { MouthCueStateSchema } from '../domain/models/timeline-event';
 
 export const DESKTOP_AUTOMATION_PROTOCOL = 1 as const;
@@ -303,6 +304,7 @@ const AssetReplacementTargetSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('character-body'), characterId: z.uuid() }),
   z.strictObject({ kind: z.literal('character-expression'), characterId: z.uuid(), expressionId: z.uuid() }),
   z.strictObject({ kind: z.literal('character-mouth'), characterId: z.uuid() }),
+  z.strictObject({ kind: z.literal('character-head'), characterId: z.uuid() }),
   z.strictObject({ kind: z.literal('mouth-pose'), characterId: z.uuid(), poseId: z.uuid() }),
 ]);
 const AssetReplacementShape = {
@@ -452,6 +454,10 @@ const characterDefinitionEditStep = z.strictObject({ name: z.literal('character.
       z.strictObject({ kind: z.literal('mouth.poses'), poseSet: MouthPoseSetSchema }),
       z.strictObject({ kind: z.literal('face.placement'), placement: FacePlacementSchema }),
       z.strictObject({ kind: z.literal('body.source'), assetId: z.uuid() }),
+      z.strictObject({ kind: z.literal('body.placement'), placement: BodyPlacementSchema }),
+      z.strictObject({ kind: z.literal('head.set'), head: CharacterHeadSchema.nullable() }),
+      z.strictObject({ kind: z.literal('head.intensity'), percent: TalkingHeadMotionIntensityPercentSchema.unwrap() }),
+      z.strictObject({ kind: z.literal('default.transform'), scale: z.number().min(0.1).max(10), flipX: z.boolean() }),
       z.strictObject({ kind: z.literal('action.save'), actionId: z.uuid().optional(), name: NameSchema, animationId: z.uuid(),
         placement: z.strictObject({ offsetX: z.number(), offsetY: z.number(), scale: z.number().positive() }).optional() }),
       z.strictObject({ kind: z.literal('action.remove'), actionId: z.uuid() }),
