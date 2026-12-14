@@ -102,6 +102,58 @@ async function deliverImages(data, folder) {
   await visit(data);
 }
 
+const flaBatch = {
+  name: 'fla.batch', limit: 4, atomic: false,
+  operations: ['fla.inspect.start', 'fla.inspect.preview', 'fla.raster.import', 'fla.snapshot.import',
+    'fla.graphic.import', 'fla.sequence.import', 'fla.parts.import'],
+  parameters: 'operations: [{name, params}] using each command help. Imports require outer session and expectedRevision.',
+};
+
+async function runFlaBatch(descriptor, input, folder) {
+  const { operations, session } = input;
+  let revision = input.expectedRevision;
+  if (!Array.isArray(operations) || !operations.length || operations.length > flaBatch.limit ||
+    operations.some(step => !flaBatch.operations.includes(step?.name) || !step.params ||
+      typeof step.params !== 'object' || Array.isArray(step.params) || 'session' in step.params ||
+      'expectedRevision' in step.params || (step.name.endsWith('.import') && (!session || !Number.isInteger(revision))))) {
+    throw new Error(flaBatch.parameters);
+  }
+  const steps = [];
+  let writesPaused = false;
+  for (const { name, params } of operations) {
+    const write = name.endsWith('.import');
+    if (write && writesPaused) {
+      steps.push({ name, status: 'skipped', message: 'Check the previous import and refresh state.' });
+      continue;
+    }
+    let result;
+    try {
+      result = await command(descriptor, name, write ? { ...params, session, expectedRevision: revision } : params);
+      if (!write && result.ok) {
+        const preview = name === 'fla.inspect.preview';
+        const ids = { jobId: result.data.jobId, ...(preview ? { previewId: result.data.previewId } : {}) };
+        process.stderr.write(JSON.stringify({ index: steps.length, name, ...ids }) + '\n');
+        while (result.ok && result.data.status === 'running') {
+          await new Promise(resolve => setTimeout(resolve, 250));
+          result = await command(descriptor, preview ? 'fla.inspect.preview.status' : 'fla.inspect.status', ids);
+        }
+        if (result.ok && folder && preview) await deliverImages(result.data, folder);
+      }
+    } catch (error) {
+      result = { ok: false, code: 'CLI_ERROR', message: error.message };
+    }
+    if (write) {
+      const next = result.data?.revision ?? result.data?.savedRevision;
+      if (result.ok && result.data.editorSynced && Number.isInteger(next)) revision = next;
+      else writesPaused = true;
+    }
+    const status = !result.ok ? 'failed' : !write ? result.data.status : writesPaused ? 'unconfirmed' : 'completed';
+    steps.push({ name, status, result });
+  }
+  return { ok: true, data: { steps, revision, allSucceeded: steps.every(step =>
+    step.status === 'completed' && step.result?.data?.allSucceeded !== false) && !writesPaused } };
+}
+
 async function main(args) {
   const options = {};
   while (['--session-file', '--session-dir', '--session', '--image-dir'].includes(args[0])) {
@@ -150,8 +202,11 @@ async function main(args) {
   }
   if (!params || Array.isArray(params) || typeof params !== 'object') throw new Error('Parameters must be a JSON object.');
   const folder = options['--image-dir'];
+  if (name === 'fla.batch') return runFlaBatch(descriptor, params, folder);
+  if (name === 'help' && params.command === 'fla.batch') return { ok: true, data: flaBatch };
   if (folder && !visualCommands.includes(name)) throw new Error('Use --image-dir only for visual reads.');
   const result = await command(descriptor, name, params);
+  if (name === 'capabilities' && result.ok) result.data.cliFlaBatch = flaBatch;
   if (result.ok && folder) await deliverImages(result.data, folder);
   if (result.ok && (name === 'capabilities' || (name === 'help' && visualCommands.includes(params.command)))) {
     result.data.cliImageOutput = { option: '--image-dir', commands: visualCommands, cleanup: 'caller' };
