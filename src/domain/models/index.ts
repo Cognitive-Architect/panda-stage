@@ -12,6 +12,7 @@ export * from './layer';
 export * from './layerCoverageMask';
 export * from './pinWarp';
 export * from './projectRules';
+export * from './sharedScene';
 export * from './project';
 export * from './shot';
 export * from './shotCamera';

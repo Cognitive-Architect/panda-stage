@@ -25,7 +25,8 @@ export type AssetReferenceKind =
   | 'audio-clip'
   | 'dialogue-audio'
   | 'animation-frame'
-  | 'animation-structure';
+  | 'animation-structure'
+  | 'shared-scene-member';
 
 export interface AssetReference {
   kind: AssetReferenceKind;
@@ -36,7 +37,8 @@ export interface AssetReference {
 export type CharacterReferenceKind =
   | 'shot-layer-character'
   | 'shot-template-character'
-  | 'dialogue-character';
+  | 'dialogue-character'
+  | 'shared-scene-character';
 
 export interface CharacterReference {
   kind: CharacterReferenceKind;
@@ -401,6 +403,27 @@ export function scanAssetReferences(
     });
   });
 
+  (project.sharedScenes ?? []).forEach((scene, sceneIndex) => {
+    scene.members.forEach((member, memberIndex) => {
+      if (member.source.kind === 'asset' && member.source.assetId === assetId) {
+        references.push({
+          kind: 'shared-scene-member',
+          path: `sharedScenes[${sceneIndex}].members[${memberIndex}].source.assetId`,
+          label: `共享布景“${scene.name}”的成员“${member.name}”`,
+        });
+      } else if (
+        member.source.kind === 'video' &&
+        (member.source.assetId === assetId || member.source.audioAssetId === assetId)
+      ) {
+        references.push({
+          kind: 'shared-scene-member',
+          path: `sharedScenes[${sceneIndex}].members[${memberIndex}].source.assetId`,
+          label: `共享布景“${scene.name}”的视频成员“${member.name}”`,
+        });
+      }
+    });
+  });
+
   return references;
 }
 
@@ -416,7 +439,8 @@ export type AnimationDefinitionReferenceKind =
   | 'character-part'
   | 'character-part-instance'
   | 'character-part-attachment'
-  | 'animation-segment';
+  | 'animation-segment'
+  | 'shared-scene-member';
 
 export interface AnimationDefinitionReference {
   kind: AnimationDefinitionReferenceKind;
@@ -583,6 +607,17 @@ export function scanAnimationDefinitionReferences(
     }
   });
 
+  (project.sharedScenes ?? []).forEach((scene, sceneIndex) => {
+    scene.members.forEach((member, memberIndex) => {
+      if (member.source.kind !== 'animation' || member.source.animationId !== animationId) return;
+      references.push({
+        kind: 'shared-scene-member',
+        path: `sharedScenes[${sceneIndex}].members[${memberIndex}].source.animationId`,
+        label: `共享布景“${scene.name}”的动画成员“${member.name}”`,
+      });
+    });
+  });
+
   return references;
 }
 
@@ -627,6 +662,18 @@ export function scanCharacterReferences(
         kind: 'shot-template-character',
         path: `shotTemplates[${templateIndex}].snapshot.layers[${layerIndex}].source.characterId`,
         label: `镜头模板“${template.name}”的角色图层“${layer.name}”`,
+      });
+    });
+  });
+  (project.sharedScenes ?? []).forEach((scene, sceneIndex) => {
+    scene.members.forEach((member, memberIndex) => {
+      if (member.source.kind !== 'character' || member.source.characterId !== characterId) {
+        return;
+      }
+      references.push({
+        kind: 'shared-scene-character',
+        path: `sharedScenes[${sceneIndex}].members[${memberIndex}].source.characterId`,
+        label: `共享布景“${scene.name}”的角色成员“${member.name}”`,
       });
     });
   });

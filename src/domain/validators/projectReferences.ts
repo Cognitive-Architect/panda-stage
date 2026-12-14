@@ -1127,4 +1127,89 @@ export function validateProjectReferences(
       ['shotTemplates', templateIndex, 'snapshot'],
     );
   });
+
+  // Cut D: validate SharedScene definitions and Shot sharedSceneLink references
+  const sharedScenesById = new Map(
+    (project.sharedScenes ?? []).map((scene) => [scene.id, scene]),
+  );
+  (project.sharedScenes ?? []).forEach((scene, sceneIndex) => {
+    scene.members.forEach((member, memberIndex) => {
+      const sourcePath = ['sharedScenes', sceneIndex, 'members', memberIndex, 'source'];
+      if (member.source.kind === 'asset') {
+        const asset = assets.get(member.source.assetId);
+        if (!asset || asset.kind !== 'image') {
+          addIssue(context, [...sourcePath, 'assetId'], `Unknown shared scene image asset: ${member.source.assetId}`);
+        }
+      } else if (member.source.kind === 'video') {
+        const asset = assets.get(member.source.assetId);
+        if (!asset || asset.kind !== 'video') {
+          addIssue(context, [...sourcePath, 'assetId'], `Unknown shared scene video asset: ${member.source.assetId}`);
+        }
+      } else if (member.source.kind === 'animation') {
+        if (!animations.has(member.source.animationId)) {
+          addIssue(context, [...sourcePath, 'animationId'], `Unknown shared scene animation: ${member.source.animationId}`);
+        }
+      } else if (member.source.kind === 'character') {
+        const character = characters.get(member.source.characterId);
+        if (!character) {
+          addIssue(context, [...sourcePath, 'characterId'], `Unknown shared scene character: ${member.source.characterId}`);
+        } else if (
+          member.source.expressionId &&
+          !character.expressions.some((expr) => expr.id === member.source.expressionId)
+        ) {
+          addIssue(context, [...sourcePath, 'expressionId'], `Unknown shared scene expression: ${member.source.expressionId}`);
+        }
+      }
+    });
+  });
+
+  project.shots.forEach((shot, shotIndex) => {
+    const link = shot.sharedSceneLink;
+    if (!link) return;
+    const sharedScene = sharedScenesById.get(link.sharedSceneId);
+    if (!sharedScene) {
+      addIssue(
+        context,
+        ['shots', shotIndex, 'sharedSceneLink', 'sharedSceneId'],
+        `Unknown shared scene: ${link.sharedSceneId}`,
+      );
+      return;
+    }
+    const validMemberIds = new Set(sharedScene.members.map((member) => member.memberId));
+    const shotLayerIds = new Set(shot.layers.map((layer) => layer.id));
+    const usedLocalLayers = new Set<string>();
+    for (const [memberId, localLayerId] of Object.entries(link.memberLayerIds)) {
+      if (!validMemberIds.has(memberId)) {
+        addIssue(
+          context,
+          ['shots', shotIndex, 'sharedSceneLink', 'memberLayerIds', memberId],
+          `Unknown shared scene member: ${memberId}`,
+        );
+      }
+      if (!shotLayerIds.has(localLayerId)) {
+        addIssue(
+          context,
+          ['shots', shotIndex, 'sharedSceneLink', 'memberLayerIds', memberId],
+          `Shared scene member maps to missing local layer: ${localLayerId}`,
+        );
+      }
+      if (usedLocalLayers.has(localLayerId)) {
+        addIssue(
+          context,
+          ['shots', shotIndex, 'sharedSceneLink', 'memberLayerIds', memberId],
+          `Duplicate local layer mapping in sharedSceneLink: ${localLayerId}`,
+        );
+      }
+      usedLocalLayers.add(localLayerId);
+    }
+    for (const memberId of Object.keys(link.memberOverrides ?? {})) {
+      if (!validMemberIds.has(memberId)) {
+        addIssue(
+          context,
+          ['shots', shotIndex, 'sharedSceneLink', 'memberOverrides', memberId],
+          `Override references unknown shared scene member: ${memberId}`,
+        );
+      }
+    }
+  });
 }

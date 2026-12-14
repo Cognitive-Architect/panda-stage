@@ -67,6 +67,8 @@ export type ShotDuplicateMode = 'full' | 'structure-only';
 export interface DuplicateShotOptions {
   mode?: ShotDuplicateMode;
   includeNonDialogueAudio?: boolean;
+  /** Q36/Q44: Explicitly preserve shared-scene link on duplicated shot (default false = independent copy). */
+  preserveSharedSceneLink?: boolean;
 }
 
 export interface SaveShotTemplateInput {
@@ -798,14 +800,35 @@ export class ShotService {
     const sourceIndex = this.shotIndex(project, shotId);
     const source = project.shots[sourceIndex]!;
     const usedIds = this.projectIds(project);
+    const retained = retainShotContent(source, mode, includeNonDialogueAudio);
     const content = cloneShotContent(
-      retainShotContent(source, mode, includeNonDialogueAudio),
+      retained,
       () => this.nextUniqueId(usedIds),
     );
+    let sharedSceneLink: Shot['sharedSceneLink'];
+    if (options.preserveSharedSceneLink && source.sharedSceneLink) {
+      const remappedMemberLayerIds: Record<string, string> = {};
+      for (const [memberId, oldLayerId] of Object.entries(source.sharedSceneLink.memberLayerIds)) {
+        const oldIdx = retained.layers.findIndex((layer) => layer.id === oldLayerId);
+        const clonedLayer = oldIdx >= 0 ? content.layers[oldIdx] : undefined;
+        if (clonedLayer) {
+          remappedMemberLayerIds[memberId] = clonedLayer.id;
+        }
+      }
+      sharedSceneLink = {
+        sharedSceneId: source.sharedSceneLink.sharedSceneId,
+        memberLayerIds: remappedMemberLayerIds,
+        memberOverrides: structuredClone(source.sharedSceneLink.memberOverrides),
+        ...(source.sharedSceneLink.cameraOverridden !== undefined
+          ? { cameraOverridden: source.sharedSceneLink.cameraOverridden }
+          : {}),
+      };
+    }
     const duplicate: Shot = {
       id: this.nextUniqueId(usedIds),
       name: this.copyName(project, source.name, mode),
       ...content,
+      ...(sharedSceneLink ? { sharedSceneLink } : {}),
     };
     const shots = [...project.shots];
     shots.splice(sourceIndex + 1, 0, rebindShotContentCharacterActions(project, duplicate));

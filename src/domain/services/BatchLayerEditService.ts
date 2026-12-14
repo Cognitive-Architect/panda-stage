@@ -206,7 +206,50 @@ export function applyScopedBatchPropertyEdit(
 
     if (!shotChanged) return shot;
     changed = true;
-    return { ...shot, layers: nextLayers };
+    // Q37: Ordinary shot-level editing of a SharedScene-linked layer marks the
+    // edited business property groups as local overrides automatically.
+    let nextSharedLink = shot.sharedSceneLink;
+    if (nextSharedLink) {
+      const editedGroups: ('transform' | 'appearance')[] = [];
+      if (
+        patch.x !== undefined ||
+        patch.y !== undefined ||
+        patch.scale !== undefined ||
+        patch.scaleX !== undefined ||
+        patch.scaleY !== undefined ||
+        patch.rotationDeg !== undefined ||
+        patch.flipX !== undefined
+      ) {
+        editedGroups.push('transform');
+      }
+      if (
+        patch.opacity !== undefined ||
+        patch.visible !== undefined ||
+        patch.visualEffects !== undefined
+      ) {
+        editedGroups.push('appearance');
+      }
+      if (editedGroups.length > 0) {
+        const nextOverrides = { ...nextSharedLink.memberOverrides };
+        for (const addr of applied) {
+          if (addr.shotId !== shot.id) continue;
+          const entry = Object.entries(nextSharedLink.memberLayerIds).find(
+            ([, localId]) => localId === addr.layerId,
+          );
+          if (!entry) continue;
+          const [memberId] = entry;
+          const merged = new Set(nextOverrides[memberId] ?? []);
+          for (const g of editedGroups) merged.add(g);
+          nextOverrides[memberId] = [...merged];
+        }
+        nextSharedLink = { ...nextSharedLink, memberOverrides: nextOverrides };
+      }
+    }
+    return {
+      ...shot,
+      layers: nextLayers,
+      ...(nextSharedLink ? { sharedSceneLink: nextSharedLink } : {}),
+    };
   });
 
   if (!changed) {
