@@ -71,7 +71,7 @@ export function BatchPropertyControls({
       liveUi.currentTimeMs === timeMs && liveUi.layerMotionAutoKey === autoKey;
   };
 
-  const edit = (property: BatchProperty, mode: 'absolute' | 'relative', value: number, preview: boolean) => {
+  const edit = (property: BatchProperty, mode: 'absolute' | 'relative' | 'factor', value: number, preview: boolean) => {
     if (!isLive()) {
       clearPreview();
       return;

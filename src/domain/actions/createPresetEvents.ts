@@ -77,6 +77,8 @@ export function propertyOfType(type: TimelineEvent['type']): string {
       return 'graphic-playback';
     case 'character-part-attachment':
       return 'character-part-attachment';
+    case 'character-skin':
+      return 'character-skin';
   }
 }
 

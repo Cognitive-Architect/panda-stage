@@ -26,6 +26,7 @@ export const AssetReferenceSchema = z
       'dialogue-audio',
       'animation-frame',
       'animation-structure',
+      'shared-scene-member',
     ]),
     path: z.string().trim().min(1).max(500),
     label: z.string().trim().min(1).max(500),

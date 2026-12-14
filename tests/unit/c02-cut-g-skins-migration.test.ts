@@ -139,7 +139,7 @@ describe('C02 Cut G: Skins, Timeline Skin Switch, In-Place Character Swap & Moti
           [partA0.partId]: {
             kind: 'image',
             assetId: ASSET_SUMMER_COAT,
-            imageMapping: partA0.imageMapping,
+            imageMapping: partA0.imageMapping!,
           },
         },
       },
@@ -152,7 +152,7 @@ describe('C02 Cut G: Skins, Timeline Skin Switch, In-Place Character Swap & Moti
         [partA0.partId]: {
           kind: 'image',
           assetId: ASSET_WINTER_COAT,
-          imageMapping: partA0.imageMapping,
+          imageMapping: partA0.imageMapping!,
         },
       },
     });

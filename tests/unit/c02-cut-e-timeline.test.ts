@@ -342,7 +342,7 @@ describe('C02 Cut E: Timeline Intelligence (U10–U12, Q46–Q56)', () => {
 
     // 3. Q54: Recurring blink rule skips manual expression conflict at t=1000ms
     const exprProject = buildCutEProject();
-    const exprId = exprProject.characters[0]!.expressions[0]!.id;
+    const exprId = (exprProject.characters[0]!.expressions ?? [])[0]!.id;
     const withManualExpr = ProjectSchema.parse({
       ...exprProject,
       shots: [

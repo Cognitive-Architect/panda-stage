@@ -2,7 +2,6 @@ import { describe, expect, it } from 'vitest';
 import {
   LayerMotionService,
   ProjectSchema,
-  ShotService,
   applyBatchKeyframeValueEdit,
   applyGroupSpatialTransform,
   applyScopedBatchPropertyEdit,

@@ -3,7 +3,12 @@ export * from './animation';
 export * from './audio';
 export * from './character';
 export * from './characterController';
-export * from './characterSkin';
+export {
+  CharacterSemanticSlotRoleSchema,
+  CharacterStructureMappingSchema,
+  type CharacterSemanticSlotRole,
+  type CharacterStructureMapping,
+} from './characterSkin';
 export * from './dialogue';
 export * from './importProvenance';
 export * from './flaGraphicStructure';

@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { FiniteNumberSchema, IdSchema, MillisecondsSchema, NameSchema } from './common';
+import { FiniteNumberSchema, IdSchema, MillisecondsSchema } from './common';
 
 export const CharacterSemanticSlotRoleSchema = z.enum([
   'head',

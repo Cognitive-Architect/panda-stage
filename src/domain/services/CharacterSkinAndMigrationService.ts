@@ -384,11 +384,13 @@ export function suggestStructuralMapping(
       usedTargetBones.add(srcBone.id);
     }
   }
-  const norm = (s: string) => s.trim().normalize('NFKC').toLowerCase();
+  const norm = (s: string | undefined) => (s ?? '').trim().normalize('NFKC').toLowerCase();
   for (const srcBone of source.bones ?? []) {
     if (boneMap[srcBone.id]) continue;
+    const srcName = norm(srcBone.name);
+    if (!srcName) continue;
     const matches = targetBones.filter(
-      (b) => !usedTargetBones.has(b.id) && norm(b.name) === norm(srcBone.name),
+      (b) => !usedTargetBones.has(b.id) && norm(b.name) === srcName,
     );
     if (matches.length === 1) {
       boneMap[srcBone.id] = matches[0]!.id;
@@ -829,7 +831,7 @@ export function replaceCharacterDefinitionInPlace(
           ),
           partSemantics: { ...(sourceChar.semanticSlotRoles ?? {}) },
           partRest: Object.fromEntries(
-            sourceChar.parts.map((p) => [p.partId, JSON.stringify(p.baseTransform ?? p.imageMapping ?? {})]),
+            sourceChar.parts.map((p) => [p.partId, JSON.stringify(p.restTransform ?? p.imageMapping ?? {})]),
           ),
           boneRest: Object.fromEntries(
             (sourceChar.bones ?? []).map((b) => [b.id, JSON.stringify(b.restLocal)]),

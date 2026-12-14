@@ -216,7 +216,7 @@ describe('C02 Joint Integration (U19 Save/Reopen & U20 Formal Eval/Visual Pipeli
         [part0.partId]: {
           kind: 'image',
           assetId: ASSET_WINTER,
-          imageMapping: part0.imageMapping,
+          imageMapping: part0.imageMapping!,
         },
       },
     });

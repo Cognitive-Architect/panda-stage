@@ -11,11 +11,13 @@ import {
   type AnimationTargetRef,
   type AnimationTrack,
   type Layer,
-  type LayerVisualEffects,
   type Project,
-  type Shot,
 } from '../models';
-import { hasLayerVisualEffects, LayerVisualEffectsSchema } from '../models/layerVisualEffects';
+import {
+  hasLayerVisualEffects,
+  LayerVisualEffectsSchema,
+  type LayerVisualEffects,
+} from '../models/layerVisualEffects';
 import { frameIndexForTimeMs, frameTimeMs, isValidFrameTime } from '../timeline/frame-grid';
 import { LayerService, normalizeLayerRotation } from './LayerService';
 import { resolveLayerParentByMode, type ScopedLayerAddress } from './SemanticSelectionService';
@@ -908,12 +910,13 @@ export function replaceLayerSourceInPlace(
       }
 
       if (replacement.kind === 'asset' && layer.source.kind === 'asset') {
-        if (layer.source.assetId === replacement.assetId) return layer;
+        const currentAssetId = layer.source.assetId;
+        if (currentAssetId === replacement.assetId) return layer;
         let nextScaleX = layer.scaleX;
         let nextScaleY = layer.scaleY;
         if (sizeAdaptation === 'fit-visual-size' && replacementImageDims) {
           const oldAsset = rawProject.assets.find(
-            (candidate) => candidate.id === layer.source.assetId && candidate.kind === 'image',
+            (candidate) => candidate.id === currentAssetId && candidate.kind === 'image',
           );
           if (oldAsset && oldAsset.kind === 'image' && replacementImageDims.width > 0 && replacementImageDims.height > 0) {
             nextScaleX = clampScale(layer.scaleX * (oldAsset.width / replacementImageDims.width));

@@ -98,6 +98,7 @@ const EVENT_TYPE_FALLBACK_LABEL: Record<TimelineEvent['type'], string> = {
   'mouth-cue': '口型点',
   'mouth-pose': '口型段',
   'graphic-frame': '元件定格',
+  'character-skin': '皮肤',
 };
 
 function formatSeconds(ms: number): string {

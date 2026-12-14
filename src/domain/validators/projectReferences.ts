@@ -1150,14 +1150,16 @@ export function validateProjectReferences(
           addIssue(context, [...sourcePath, 'animationId'], `Unknown shared scene animation: ${member.source.animationId}`);
         }
       } else if (member.source.kind === 'character') {
-        const character = characters.get(member.source.characterId);
+        const charId = member.source.characterId;
+        const exprId = member.source.expressionId;
+        const character = characters.get(charId);
         if (!character) {
-          addIssue(context, [...sourcePath, 'characterId'], `Unknown shared scene character: ${member.source.characterId}`);
+          addIssue(context, [...sourcePath, 'characterId'], `Unknown shared scene character: ${charId}`);
         } else if (
-          member.source.expressionId &&
-          !character.expressions.some((expr) => expr.id === member.source.expressionId)
+          exprId &&
+          !(character.expressions ?? []).some((expr) => expr.id === exprId)
         ) {
-          addIssue(context, [...sourcePath, 'expressionId'], `Unknown shared scene expression: ${member.source.expressionId}`);
+          addIssue(context, [...sourcePath, 'expressionId'], `Unknown shared scene expression: ${exprId}`);
         }
       }
     });

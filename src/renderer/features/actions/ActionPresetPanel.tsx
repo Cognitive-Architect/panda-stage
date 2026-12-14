@@ -160,11 +160,11 @@ export function ActionPresetPanel({ onPreview, compact = false, query = '', name
       };
       if (preview) {
         const draft = actionPresetStore.previewBatch(batchRequest);
-        if (draft.ok) {
+        if (draft.ok && draft.project) {
           setStatus('');
           onPreview?.(draft.project);
         } else {
-          setStatus(draft.errors?.join('；') ?? '无法预览此批量动作。');
+          setStatus(draft.ok ? '' : (draft.errors?.join('；') ?? '无法预览此批量动作。'));
         }
         return;
       }
