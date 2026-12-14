@@ -183,12 +183,12 @@ export function materializeSharedSceneIntoShot(
   ) {
     const cam = sharedScene.defaultCamera;
     nextCamera = {
-      enabled: cam.enabled,
+      mode: cam.mode,
       keys: [
         {
           timeMs: 0,
-          x: cam.x,
-          y: cam.y,
+          centerX: cam.centerX,
+          centerY: cam.centerY,
           zoom: cam.zoom,
           rotationDeg: cam.rotationDeg,
           interpolationToNext: 'linear',
@@ -272,9 +272,9 @@ export function extractSharedSceneFromShot(
   if (options.includeDefaultCamera && shot.camera && shot.camera.keys.length > 0) {
     const baseKey = shot.camera.keys[0]!;
     defaultCamera = {
-      enabled: shot.camera.enabled,
-      x: baseKey.x,
-      y: baseKey.y,
+      mode: shot.camera.mode,
+      centerX: baseKey.centerX,
+      centerY: baseKey.centerY,
       zoom: baseKey.zoom,
       rotationDeg: baseKey.rotationDeg,
     };

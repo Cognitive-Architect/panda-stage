@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { FiniteNumberSchema, IdSchema, IsoDateTimeSchema, NameSchema } from './common';
 import { LayerSourceSchema } from './layer';
 import { LayerVisualEffectsSchema } from './layerVisualEffects';
+import { ShotCameraModeSchema } from './shotCamera';
 import { LAYER_DEPTH_MAX, LAYER_DEPTH_MIN } from '../constants';
 
 export const SharedSceneOverrideGroupSchema = z.enum([
@@ -48,9 +49,9 @@ export type SharedSceneMember = z.infer<typeof SharedSceneMemberSchema>;
 
 export const SharedSceneDefaultCameraSchema = z
   .strictObject({
-    enabled: z.boolean(),
-    x: FiniteNumberSchema,
-    y: FiniteNumberSchema,
+    mode: ShotCameraModeSchema,
+    centerX: FiniteNumberSchema,
+    centerY: FiniteNumberSchema,
     zoom: FiniteNumberSchema.positive(),
     rotationDeg: FiniteNumberSchema,
   });
