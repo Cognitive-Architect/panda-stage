@@ -143,6 +143,14 @@ export function applyDesktopSoundEdit(project: Project, command: SoundCommand,
       if (source) assertAssetAvailable(source.assetId);
     }
     switch (command.edit.kind) {
+      case 'rename':
+        next = clips.rename(project, { ...target, name: command.edit.title });
+        label = '重命名音频片段';
+        break;
+      case 'reset-trim':
+        next = clips.resetTrim(project, target);
+        label = '还原音频裁剪';
+        break;
       case 'move':
         next = clips.move(project, { ...target, startMs: command.edit.startMs });
         label = '移动音频片段';
@@ -199,6 +207,8 @@ export function prepareDesktopAudioBatch(
     const target = { shotId, clipId };
     const previous = draft;
     switch (edit.kind) {
+      case 'rename': draft = clips.rename(draft, { ...target, name: edit.title }); break;
+      case 'move': draft = clips.move(draft, { ...target, startMs: edit.startMs }); break;
       case 'volume': draft = clips.setVolume(draft, { ...target, volume: edit.volume }); break;
       case 'trim-start': draft = clips.trimStart(draft, { ...target, startMs: edit.startMs }); break;
       case 'trim-end': draft = clips.trimEnd(draft, { ...target, endMs: edit.endMs }); break;
@@ -206,7 +216,7 @@ export function prepareDesktopAudioBatch(
       case 'remove': draft = clips.remove(draft, target); break;
     }
     const after = draft.shots.find(item => item.id === shotId)!.audioClips.find(clip => clip.id === clipId);
-    const clamped = edit.kind === 'trim-start' ? after?.startMs !== edit.startMs
+    const clamped = edit.kind === 'trim-start' || edit.kind === 'move' ? after?.startMs !== edit.startMs
       : edit.kind === 'trim-end' ? after?.endMs !== edit.endMs : false;
     rows.push({ clipId, before: audioReceipt(before), after: after ? audioReceipt(after) : null, changed: draft !== previous, clamped });
   }

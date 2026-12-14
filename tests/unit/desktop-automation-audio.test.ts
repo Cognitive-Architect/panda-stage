@@ -64,6 +64,11 @@ it('places, moves, trims and adjusts the native standalone clip in the addressed
   expect(editorProjectStore.getSnapshot()!.project.shots.at(-1)!.audioClips[0]!.volume).toBe(1);
   expect(editorProjectStore.redo()).toBe(true);
   expect(editorProjectStore.getSnapshot()!.project.shots.at(-1)!.audioClips[0]).toMatchObject({ id: clipId, volume: 1.5 });
+  const operations = [{ clipId, edit: { kind: 'move', startMs: 2900 } }];
+  expect(command({ name: 'audio.batch.plan', operations })).toMatchObject({ ok: true, data: { clampedCount: 1 } });
+  expect(command({ name: 'audio.batch.apply', operations })).toMatchObject({ ok: false });
+  expect(update({ kind: 'rename', title: '夜风' })).toMatchObject({ ok: true, data: { title: '夜风' } });
+  expect(update({ kind: 'reset-trim' })).toMatchObject({ ok: true, data: { offsetMs: 0, startMs: 1200, volume: 1.5 } });
 });
 
 it('cannot mutate dialogue-bound audio, use pending-deletion or invalid assets, or bypass the editor lock', () => {
