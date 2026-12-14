@@ -31,6 +31,7 @@ function layerHasIndependentWork(shot: Shot, layer: Layer, link: ShotSharedScene
   if (layer.creativeActionBindings && layer.creativeActionBindings.length > 0) return true;
   if (layer.controllerValues && Object.keys(layer.controllerValues).length > 0) return true;
   if (layer.controllerTracks && layer.controllerTracks.length > 0) return true;
+  if (layer.controllerUnboundRanges?.length) return true;
   if (shot.timelineEvents.some((event) => event.layerId === layer.id)) return true;
   if (shot.dialogues.some((dialogue) => dialogue.speakerLayerId === layer.id)) return true;
   // Another layer in the shot depends on this layer as its parent (and is not just another clean shared member)
@@ -45,6 +46,12 @@ function layerHasIndependentWork(shot: Shot, layer: Layer, link: ShotSharedScene
   ) {
     return true;
   }
+  if (shot.layers.some(candidate => candidate.parentKeys?.some(key => key.parentLayerId === layer.id))) return true;
+  const retained = shot.retainedBeyondDuration;
+  if (retained && (retained.timelineEvents.some(event => event.layerId === layer.id) ||
+    [...retained.motionKeys, ...(retained.depthKeys ?? []), ...(retained.parentKeys ?? []), ...(retained.controllerKeys ?? [])]
+      .some(entry => entry.layerId === layer.id) ||
+    retained.parentKeys?.some(entry => entry.key.parentLayerId === layer.id))) return true;
   const overrides = link.memberOverrides[memberId] ?? [];
   if (overrides.length > 0) return true;
   return false;
@@ -654,11 +661,18 @@ export function linkExistingShotToSharedScene(
   const memberOverrides: Record<string, SharedSceneOverrideGroup[]> = {};
   const usedLocalIds = new Set<string>();
 
+  if (Object.keys(explicitMemberMapping).some(id => !sharedScene.members.some(member => member.memberId === id))) {
+    throw new Error('共享布景中没有指定的成员。');
+  }
+
   for (const member of sharedScene.members) {
     const mapped = explicitMemberMapping[member.memberId];
     if (mapped) {
       if (!existingLayerIds.has(mapped)) {
         throw new Error(`映射的本地图层 ${mapped} 不存在于镜头中。`);
+      }
+      if ((member.role === 'background') !== (mapped === shot.backgroundLayerId)) {
+        throw new Error('背景成员只能映射到已有背景图层。');
       }
       if (usedLocalIds.has(mapped)) {
         throw new Error('多个共享成员不能映射到同一个本地图层。');
@@ -692,6 +706,25 @@ export function linkExistingShotToSharedScene(
     }
   }
 
+  for (const member of sharedScene.members) {
+    if (!explicitMemberMapping[member.memberId]) continue;
+    const actual = shot.layers.find(layer => layer.id === memberLayerIds[member.memberId])!;
+    const inherited = buildLayerFromSharedMember(member, actual.id, memberLayerIds);
+    const groups = diffLayerSharedOverrideGroups(inherited, actual);
+    if (groups.length) memberOverrides[member.memberId] = groups;
+  }
+  const existingCamera = shot.camera;
+  const sharedCamera = sharedScene.defaultCamera;
+  const cameraKey = existingCamera?.keys[0];
+  const cameraOverridden = Boolean(existingCamera && sharedCamera && (
+    existingCamera.keys.length > 1 || existingCamera.overrides?.length ||
+    existingCamera.mode !== sharedCamera.mode || (cameraKey && (
+      cameraKey.timeMs !== 0 || cameraKey.centerX !== sharedCamera.centerX ||
+      cameraKey.centerY !== sharedCamera.centerY || cameraKey.zoom !== sharedCamera.zoom ||
+      cameraKey.rotationDeg !== sharedCamera.rotationDeg
+    ))
+  ));
+
   const linkedShot = materializeSharedSceneIntoShot(
     {
       ...shot,
@@ -701,6 +734,7 @@ export function linkExistingShotToSharedScene(
         sharedSceneId: sharedScene.id,
         memberLayerIds,
         memberOverrides,
+        ...(cameraOverridden ? { cameraOverridden: true } : {}),
       },
     },
     sharedScene,

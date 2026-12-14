@@ -923,7 +923,7 @@ export function ShotManager({
                 return '该镜头已不在当前项目中。';
               }
               return commitObjectEdit(objectEdit, () =>
-                shotStore.setDuration(shotId, durationMs),
+                shotStore.setDuration(shotId, durationMs, { nonDestructive: true }),
               );
             }}
             onCommitInlineRename={(shotId, name) => {

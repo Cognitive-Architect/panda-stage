@@ -6,6 +6,7 @@ import {
   createShotFromSharedScene,
   detachShotFromSharedScene,
   extractSharedSceneFromShot,
+  linkExistingShotToSharedScene,
   pushLocalOverrideToSharedScene,
   restoreSharedSceneCameraInheritance,
   restoreSharedSceneInheritance,
@@ -187,4 +188,27 @@ describe('R003: SharedScene automatic local-override reconciliation, camera inhe
     const reloaded = ProjectSchema.parse(JSON.parse(JSON.stringify(detached)));
     expect(reloaded.sharedScenes).toHaveLength(1);
   });
+});
+
+it('R011 links an existing member without duplicating it or changing its local transform and camera', () => {
+  const source = buildProject();
+  const withCamera = ProjectSchema.parse({ ...source, shots: [{ ...source.shots[0]!, camera: {
+    mode: 'manual', keys: [{ timeMs: 0, centerX: 960, centerY: 540, zoom: 1, rotationDeg: 0, interpolationToNext: 'linear' }],
+  } }] });
+  const extracted = extractSharedSceneFromShot(withCamera, IDS.shot, { name: '教室',
+    layerIds: [IDS.layerAsset], includeDefaultCamera: true });
+  const duplicated = shotService.duplicate(extracted.project, IDS.shot);
+  const shot = duplicated.shots[1]!;
+  const desk = shot.layers.find(layer => layer.name === '道具')!;
+  const member = extracted.sharedScene.members[0]!;
+  const edited = ProjectSchema.parse({ ...duplicated, shots: [duplicated.shots[0]!, { ...shot,
+    camera: { ...shot.camera!, keys: [{ ...shot.camera!.keys[0]!, zoom: 1.4 }] },
+    layers: shot.layers.map(layer => layer.id === desk.id ? { ...layer, x: 359 } : layer),
+  }] });
+  const linked = linkExistingShotToSharedScene(edited, shot.id, extracted.sharedScene.id, { [member.memberId]: desk.id });
+  const updated = updateSharedSceneMember(linked, extracted.sharedScene.id, member.memberId, { x: 712, opacity: 0.6 }).project.shots[1]!;
+  expect(updated.layers).toHaveLength(shot.layers.length);
+  expect(updated.layers.find(layer => layer.id === desk.id)).toMatchObject({ x: 359, opacity: 0.6 });
+  expect(updated.camera?.keys[0]?.zoom).toBe(1.4);
+  expect(updated.sharedSceneLink?.memberOverrides[member.memberId]).toContain('transform');
 });

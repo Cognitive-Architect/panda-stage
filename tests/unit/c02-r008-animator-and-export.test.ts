@@ -468,11 +468,9 @@ describe('R008: Formal Animator C02 Command Dispatch & U20 Formal Export Pipelin
     ).toBe(true);
 
     // 5. repeat.last via Animator applies recorded command onto newly selected target
-    repeatCommandStore.record({
-      kind: 'batch-property',
-      label: '调整透明度',
-      patch: { opacity: { mode: 'absolute', value: 0.45 } },
-    });
+    expect(runCommand({ name: 'c02.batch', session, expectedRevision: rev(),
+      operation: { kind: 'scoped-property', targets: [{ shotId: f.shot1Id, layerId: f.charLayerId }],
+        patch: { opacity: { mode: 'absolute', value: 0.45 } } } })).toMatchObject({ ok: true, data: { changed: true } });
     shotStore.select(f.shot1Id);
     selectionStore.select(f.propLayerId);
     expect(

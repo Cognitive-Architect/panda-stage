@@ -153,6 +153,13 @@ describe('R007: Lossless character replacement, backlog preservation & full roun
       layerId,
       targetCharacterId: fixture.characterId,
     });
+    const refined = ProjectSchema.parse({ ...swapBack.project, shots: swapBack.project.shots.map(shot => shot.id !== shotId ? shot : {
+      ...shot, layers: shot.layers.map(layer => layer.id === layerId ? { ...layer, controllerValues: { [EXTRA.ctrl1]: { x: 0.2 } } } : layer),
+    }) });
+    const afterRefinement = restoreParkedRigDataOnCharacter(refined, shotId, layerId);
+    const refinedLayer = afterRefinement.project.shots[0]!.layers.find(layer => layer.id === layerId)!;
+    expect(refinedLayer.controllerValues?.[EXTRA.ctrl1]).toEqual({ x: 0.2 });
+    expect(refinedLayer.parkedRigPerformance?.controllerValues?.[EXTRA.ctrl1]).toEqual({ x: 0.6 });
     const restored = restoreParkedRigDataOnCharacter(swapBack.project, shotId, layerId);
     expect(restored.restoredCount).toBeGreaterThanOrEqual(6);
 

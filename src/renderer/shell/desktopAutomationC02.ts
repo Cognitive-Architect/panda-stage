@@ -1,5 +1,13 @@
 import {
   applyRippleRangeEdit,
+  applyBatchKeyframeValueEdit,
+  applyGroupSpatialTransform,
+  applyTimelinePatternFill,
+  createRuleBasedActionLoop,
+  expandRuleBasedActionLoop,
+  stretchTimelineRange,
+  upsertCharacterController,
+  upsertCharacterSkin,
   applyScopedBatchPropertyEdit,
   assignCharacterSkinToTargets,
   bakeControllerRangeToKeyframes,
@@ -53,6 +61,17 @@ export function applyDesktopC02Command(
 ): { readonly project: Project; readonly label: string; readonly value: Record<string, unknown> } {
   if (command.name === 'c02.batch') {
     const op = command.operation;
+    if (op.kind === 'group-transform') {
+      const { project: next, ...receipt } = applyGroupSpatialTransform(project, op.transform);
+      return { project: next, label: '整体变换选区', value: { kind: op.kind, ...receipt } };
+    }
+    if (op.kind === 'key-values') {
+      if (op.keys.some(key => key.domain === 'shot' && key.target.layerId !== key.layerId)) {
+        throw new Error('关键帧目标与图层身份不匹配。');
+      }
+      const { project: next, editedCount } = applyBatchKeyframeValueEdit(project, op.keys, op.mode, op.value);
+      return { project: next, label: '批量调整关键帧值', value: { kind: op.kind, editedCount } };
+    }
     if (op.kind === 'scoped-property') {
       const res = applyScopedBatchPropertyEdit(project, op.targets, op.patch);
       return {
@@ -94,6 +113,7 @@ export function applyDesktopC02Command(
         appliedCount: res.appliedTargets.length,
         eventIds: res.eventIds,
         skipped: res.skipped,
+        failedShots: res.failedShots,
       },
     };
   }
@@ -149,7 +169,7 @@ export function applyDesktopC02Command(
     }
     if (op.kind === 'link') {
       return {
-        project: linkExistingShotToSharedScene(project, op.shotId, op.sharedSceneId),
+        project: linkExistingShotToSharedScene(project, op.shotId, op.sharedSceneId, op.memberMapping),
         label: '关联共享布景',
         value: { kind: op.kind, shotId: op.shotId, sharedSceneId: op.sharedSceneId },
       };
@@ -242,6 +262,22 @@ export function applyDesktopC02Command(
         value: { kind: op.kind, deltaMs: res.deltaMs, protectedBgmIds: res.protectedBgmIds },
       };
     }
+    if (op.kind === 'fill-pattern') {
+      const { project: next, ...receipt } = applyTimelinePatternFill(project, op);
+      return { project: next, label: '时间轴规律填充', value: { kind: op.kind, ...receipt } };
+    }
+    if (op.kind === 'stretch') {
+      const { project: next, ...receipt } = stretchTimelineRange(project, op);
+      return { project: next, label: '时间轴区间伸缩', value: { kind: op.kind, ...receipt } };
+    }
+    if (op.kind === 'create-loop') {
+      const { project: next, ...receipt } = createRuleBasedActionLoop(project, op);
+      return { project: next, label: '创建规则动作循环', value: { kind: op.kind, ...receipt } };
+    }
+    if (op.kind === 'expand-loop') {
+      const { project: next, ...receipt } = expandRuleBasedActionLoop(project, op.shotId, op.eventId, op.cycleDurationMs);
+      return { project: next, label: '展开动作循环', value: { kind: op.kind, ...receipt } };
+    }
     const res = resizeShotDurationNonDestructive(project, op.shotId, op.durationMs);
     return {
       project: res.project,
@@ -257,6 +293,10 @@ export function applyDesktopC02Command(
 
   if (command.name === 'c02.controller') {
     const op = command.operation;
+    if (op.kind === 'upsert-definition') {
+      return { project: upsertCharacterController(project, op.characterId, op.definition), label: '保存控制器定义',
+        value: { kind: op.kind, controllerId: op.definition.id } };
+    }
     if (op.kind === 'set-value') {
       return {
         project: setLayerControllerValue(project, op.shotId, op.layerId, op.controllerId, {
@@ -299,6 +339,10 @@ export function applyDesktopC02Command(
 
   // c02.skin
   const op = command.operation;
+  if (op.kind === 'upsert') {
+    return { project: upsertCharacterSkin(project, op.characterId, op.skin, { setAsDefault: op.setAsDefault }),
+      label: '保存具名皮肤', value: { kind: op.kind, skinId: op.skin.id } };
+  }
   if (op.kind === 'assign') {
     const res = assignCharacterSkinToTargets(project, op.targets, op.skinId);
     return {

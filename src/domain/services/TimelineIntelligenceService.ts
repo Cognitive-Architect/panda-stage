@@ -819,6 +819,7 @@ export function stretchTimelineRange(
     throw new Error('时间伸缩需要合法的正源区间和正目标时长。');
   }
 
+  if (oldDurationMs === newDurationMs) return { project: rawProject, stretchedKeyCount: 0, stretchedEventCount: 0, collisions: [] };
   const ratio = newDurationMs / oldDurationMs;
   const targetEndMs = rangeStartMs + newDurationMs;
   const collisionPolicy = input.collisionPolicy ?? 'reject';
@@ -891,6 +892,9 @@ export function stretchTimelineRange(
   const nextEvents = shot.timelineEvents.map((event) => {
     if (layerFilter && !layerFilter.has(event.layerId)) return event;
     if (event.startMs < rangeStartMs || event.endMs > rangeEndMs) return event;
+    if (shot.layers.find(layer => layer.id === event.layerId)?.locked) {
+      throw new Error('锁定图层包含所选区间内的事件，无法伸缩。');
+    }
     const nextStart = Math.round(rangeStartMs + (event.startMs - rangeStartMs) * ratio);
     const nextEnd =
       event.startMs === event.endMs
@@ -966,6 +970,10 @@ export function applyTimelinePatternFill(
     .filter((event): event is TimelineEvent => event !== undefined)
     .sort((a, b) => a.startMs - b.startMs);
   if (seeds.length === 0) throw new Error('请选择至少一个初始事件作为填充样本。');
+  if (seeds.length !== input.seedEventIds.length || new Set(input.seedEventIds).size !== seeds.length ||
+      seeds.some(seed => shot.layers.find(layer => layer.id === seed.layerId)?.locked)) {
+    throw new Error('填充样本过期、重复或属于锁定图层。');
+  }
 
   const gapMs = Math.max(0, Math.round(input.gapMs ?? 0));
   const stepHold = Math.max(1, Math.round(input.stepHoldMultiplier ?? 2));
@@ -997,6 +1005,7 @@ export function applyTimelinePatternFill(
         startMs: nextStart,
         endMs: nextEnd,
       };
+      if ('dialogueAnchorId' in cloned) delete cloned.dialogueAnchorId;
       if (input.mode === 'ping-pong' && rep % 2 === 0 && cloned.type === 'character-action') {
         cloned.directionSign = cloned.directionSign === -1 ? 1 : -1;
       }
@@ -1306,6 +1315,10 @@ export function resizeShotDurationNonDestructive(
     throw new Error(`镜头时长不能小于 ${SHOT_MIN_DURATION_MS}ms。`);
   }
 
+  if (newDurationMs === shot.durationMs) {
+    return { project: rawProject, retainedCount: 0, restoredCount: 0, restoreConflicts: [] };
+  }
+
   // Q55: Protect core dialogue boundaries — never silently truncate or drop active dialogue lines.
   const outOfRangeDialogue = shot.dialogues.find((dialogue) => dialogue.endMs > newDurationMs);
   if (outOfRangeDialogue) {
@@ -1325,81 +1338,47 @@ export function resizeShotDurationNonDestructive(
   let restoredCount = 0;
   const restoreConflicts: RetainedRestoreConflict[] = [];
 
-  // R005: Merge active + retained events by ID (original retained full-range wins for straddling items)
-  // so straddling events KEEP their valid in-range [startMs, newDurationMs] performance while
-  // retaining the full original [startMs, originalEndMs] range for lossless restoration!
-  const retainedEventById = new Map<string, TimelineEvent>(
-    existingRetained.timelineEvents.map((e) => [e.id, e]),
-  );
-  const activeEvents: TimelineEvent[] = [];
-  const nextRetainedEvents: TimelineEvent[] = [];
-  const handledEventIds = new Set<string>();
-
-  for (const activeEvent of shot.timelineEvents) {
-    const fullEvent = retainedEventById.get(activeEvent.id) ?? activeEvent;
-    handledEventIds.add(fullEvent.id);
-    if (fullEvent.endMs <= newDurationMs) {
-      if (retainedEventById.has(fullEvent.id)) restoredCount += 1;
-      activeEvents.push(fullEvent);
-    } else if (fullEvent.startMs < newDurationMs) {
-      activeEvents.push({ ...fullEvent, endMs: newDurationMs });
-      if (!retainedEventById.has(fullEvent.id)) retainedCount += 1;
-      nextRetainedEvents.push(fullEvent);
-    } else {
-      if (!retainedEventById.has(fullEvent.id)) retainedCount += 1;
-      nextRetainedEvents.push(fullEvent);
+  const previousDurationMs = shot.durationMs;
+  // The active segment owns current edits. A retained tail supplies only the
+  // hidden end of a segment still ending at the old projection boundary.
+  function restoreSegments<T extends TimelineEvent | AudioClip>(
+    active: readonly T[], retained: readonly T[], legalEnd: (item: T, retainedEnd: number) => number,
+  ): { active: T[]; retained: T[] } {
+    const visible: T[] = [];
+    const parked: T[] = [];
+    const originals = new Map(retained.map(item => [item.id, item]));
+    const place = (item: T, wasRetained: boolean) => {
+      if (item.endMs <= newDurationMs) {
+        visible.push(item);
+        if (wasRetained) restoredCount += 1;
+      } else {
+        if (item.startMs < newDurationMs) visible.push({ ...item, endMs: newDurationMs });
+        parked.push(item);
+        if (!wasRetained) retainedCount += 1;
+      }
+    };
+    for (const item of active) {
+      const original = originals.get(item.id);
+      originals.delete(item.id);
+      const endMs = original && original.endMs > previousDurationMs && item.endMs === previousDurationMs
+        ? Math.max(item.endMs, legalEnd(item, original.endMs)) : item.endMs;
+      place(endMs === item.endMs ? item : { ...item, endMs }, Boolean(original && endMs > item.endMs));
     }
-  }
-  for (const retainedEvent of existingRetained.timelineEvents) {
-    if (handledEventIds.has(retainedEvent.id)) continue;
-    if (retainedEvent.endMs <= newDurationMs) {
-      restoredCount += 1;
-      activeEvents.push(retainedEvent);
-    } else if (retainedEvent.startMs < newDurationMs) {
-      restoredCount += 1;
-      activeEvents.push({ ...retainedEvent, endMs: newDurationMs });
-      nextRetainedEvents.push(retainedEvent);
-    } else {
-      nextRetainedEvents.push(retainedEvent);
+    for (const item of originals.values()) {
+      // A previously visible projection that was explicitly removed is not
+      // resurrected. Wholly hidden data has never had an editable projection.
+      if (item.startMs >= previousDurationMs) place(item, true);
     }
+    return { active: visible, retained: parked };
   }
-
-  // R005: Same lossless straddling handling for AudioClips!
-  const retainedAudioById = new Map<string, AudioClip>(
-    existingRetained.audioClips.map((c) => [c.id, c]),
-  );
-  const activeAudio: AudioClip[] = [];
-  const nextRetainedAudio: AudioClip[] = [];
-  const handledAudioIds = new Set<string>();
-
-  for (const activeClip of shot.audioClips) {
-    const fullClip = retainedAudioById.get(activeClip.id) ?? activeClip;
-    handledAudioIds.add(fullClip.id);
-    if (fullClip.endMs <= newDurationMs) {
-      if (retainedAudioById.has(fullClip.id)) restoredCount += 1;
-      activeAudio.push(fullClip);
-    } else if (fullClip.startMs < newDurationMs) {
-      activeAudio.push({ ...fullClip, endMs: newDurationMs });
-      if (!retainedAudioById.has(fullClip.id)) retainedCount += 1;
-      nextRetainedAudio.push(fullClip);
-    } else {
-      if (!retainedAudioById.has(fullClip.id)) retainedCount += 1;
-      nextRetainedAudio.push(fullClip);
-    }
-  }
-  for (const retainedClip of existingRetained.audioClips) {
-    if (handledAudioIds.has(retainedClip.id)) continue;
-    if (retainedClip.endMs <= newDurationMs) {
-      restoredCount += 1;
-      activeAudio.push(retainedClip);
-    } else if (retainedClip.startMs < newDurationMs) {
-      restoredCount += 1;
-      activeAudio.push({ ...retainedClip, endMs: newDurationMs });
-      nextRetainedAudio.push(retainedClip);
-    } else {
-      nextRetainedAudio.push(retainedClip);
-    }
-  }
+  const events = restoreSegments(shot.timelineEvents, existingRetained.timelineEvents, (_, endMs) => endMs);
+  const audio = restoreSegments(shot.audioClips, existingRetained.audioClips, (clip, endMs) => {
+    const asset = project.assets.find(asset => asset.id === clip.assetId);
+    return asset?.kind === 'audio' && asset.durationMs !== undefined
+      ? Math.min(endMs, clip.startMs + asset.durationMs - clip.offsetMs) : endMs;
+  });
+  const { active: activeEvents, retained: nextRetainedEvents } = events;
+  const { active: activeAudio, retained: nextRetainedAudio } = audio;
 
   const nextRetainedMotionKeys = [...existingRetained.motionKeys];
   const restoredMotionKeyIndices = new Set<number>();

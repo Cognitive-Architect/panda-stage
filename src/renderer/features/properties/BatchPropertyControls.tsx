@@ -13,6 +13,7 @@ import {
   collectScopedLayerTargets,
   validateScopedTargetPlanFreshness,
   type ScopedBatchPropertyPatch,
+  type SelectivePasteGroup,
 } from '../../../domain';
 import { Button, DecorativeIcon } from '../../ui';
 import { InspectorNumericFields, NumericField } from '../../ui/NumericField';
@@ -29,6 +30,11 @@ const fields = {
   rotation: { label: '旋转', unit: '°', history: '批量修改旋转' },
   opacity: { label: '不透明度', unit: '%', history: '批量修改不透明度' },
 } satisfies Record<BatchProperty, { label: string; unit: string; history: string }>;
+
+const pasteGroups: ReadonlyArray<readonly [SelectivePasteGroup, string]> = [
+  ['transform', '变换'], ['opacity', '不透明度'], ['visible', '可见性'],
+  ['visualEffects', '特效'], ['expression', '表情'], ['playback', '播放'], ['motionKeys', '运动键'],
+];
 
 interface BatchPropertyControlsProps {
   snapshot: EditorProjectSnapshot;
@@ -51,6 +57,9 @@ export function BatchPropertyControls({
   const [error, setError] = useState('');
   const [scopeMode, setScopeMode] = useState<'current-shot' | 'project-same-source'>('current-shot');
   const [groupFeedback, setGroupFeedback] = useState('');
+  const [groupFactor, setGroupFactor] = useState('1.1');
+  const [copyGroups, setCopyGroups] = useState<readonly SelectivePasteGroup[]>(['opacity', 'visualEffects']);
+  const factor = Number(groupFactor);
   const clipboardSnapshot = useSyncExternalStore(
     selectiveClipboardStore.subscribe,
     selectiveClipboardStore.getSnapshot,
@@ -333,12 +342,22 @@ export function BatchPropertyControls({
           })}
           <div className="batch-property-row" data-testid="batch-property-group-tools">
             <label>整体与属性复用</label>
+            <input type="number" min="0.01" step="0.1" value={groupFactor} disabled={suspended}
+              aria-label="选区整体缩放倍率" onChange={event => setGroupFactor(event.target.value)} />
+            <details>
+              <summary>选择复制属性组</summary>
+              {pasteGroups.map(([group, label]) => <label key={group}>
+                <input type="checkbox" checked={copyGroups.includes(group)} disabled={suspended}
+                  onChange={event => setCopyGroups(groups => event.target.checked ? [...groups, group] : groups.filter(item => item !== group))} />
+                {label}
+              </label>)}
+            </details>
             <Button
               type="button"
               variant="secondary"
-              disabled={suspended || ids.length < 2}
+              disabled={suspended || ids.length < 2 || !Number.isFinite(factor) || factor <= 0}
               data-testid="batch-group-scale-110"
-              title="按选区整体中心等比放大 10%（父子同选自动防双重变换）"
+              title="按选区整体中心等比缩放，父子同选时不会重复变换"
               onClick={() => {
                 if (!isLive()) return;
                 clearPreview();
@@ -346,29 +365,29 @@ export function BatchPropertyControls({
                   shotId,
                   layerIds: ids,
                   activeLayerId: primaryId,
-                  scaleFactor: 1.1,
+                  scaleFactor: factor,
                   pivotMode: 'selection-center',
                   timeMs,
                 });
                 if (res.project !== snapshot.project) {
-                  editorProjectStore.updateProject(res.project, '整体缩放选区（×1.1）');
+                  editorProjectStore.updateProject(res.project, `整体缩放选区（×${factor}）`);
                   repeatCommandStore.record({
                     kind: 'group-transform',
-                    label: '整体缩放选区（×1.1）',
-                    params: { scaleFactor: 1.1, pivotMode: 'selection-center' },
+                    label: `整体缩放选区（×${factor}）`,
+                    params: { scaleFactor: factor, pivotMode: 'selection-center' },
                   });
                   setGroupFeedback(`已整体缩放 ${res.transformedLayerIds.length} 项`);
                 }
               }}
             >
-              整体 ×1.1
+              整体 ×{groupFactor}
             </Button>
             <Button
               type="button"
               variant="secondary"
-              disabled={suspended || !primaryId}
+              disabled={suspended || !primaryId || copyGroups.length === 0}
               data-testid="batch-selective-copy"
-              title="复制活动参照层的属性快照（不含位置覆盖）"
+              title="复制活动参照层中选定的属性组"
               onClick={() => {
                 const sourceLayer = selected.find((l) => l.id === primaryId) ?? selected[0];
                 if (!sourceLayer) return;
@@ -377,8 +396,8 @@ export function BatchPropertyControls({
                   { shotId, layerId: sourceLayer.id },
                   timeMs,
                 );
-                selectiveClipboardStore.capture(snap, ['opacity', 'visualEffects'], instance);
-                setGroupFeedback(`已复制「${sourceLayer.name}」外观与特效`);
+                selectiveClipboardStore.capture(snap, copyGroups, instance);
+                setGroupFeedback(`已复制「${sourceLayer.name}」的 ${copyGroups.length} 组属性`);
               }}
             >
               <DecorativeIcon icon={ClipboardCopy} size={14} />复制属性

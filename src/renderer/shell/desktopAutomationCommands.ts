@@ -376,10 +376,25 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       if (command.expectedRevision !== current.revision) {
         return fail('REVISION_CONFLICT', '工程已变更，请重新读取后再执行操作。');
       }
+      let appliedLabel = '';
       const change = editorProjectStore.editProjectWithResult(project => {
         const res = applyDesktopC02Command(project, command);
+        appliedLabel = res.label;
         return { project: res.project, label: res.label, value: res.value };
       });
+      if (command.name === 'c02.batch' && editorProjectStore.getSnapshot()!.revision !== current.revision) {
+        const op = command.operation;
+        if (op.kind === 'scoped-property') {
+          repeatCommandStore.record({ kind: 'batch-property', label: appliedLabel, patch: op.patch });
+        } else if (op.kind === 'group-transform') {
+          const { pivotMode, customPivot, deltaX, deltaY, scaleFactor, rotationDeltaDeg } = op.transform;
+          repeatCommandStore.record({ kind: 'group-transform', label: appliedLabel,
+            params: { pivotMode, customPivot, deltaX, deltaY, scaleFactor, rotationDeltaDeg } });
+        } else if (op.kind === 'scoped-preset') {
+          repeatCommandStore.record({ kind: 'action-preset', label: appliedLabel, presetId: op.presetId,
+            params: op.params, staggerMs: op.staggerMs });
+        }
+      }
       return outcome(current.revision, { command: command.name, ...change.value });
     }
     if (command.name === 'navigate') {

@@ -6,6 +6,10 @@ import {
   restoreParkedRigDataOnCharacter,
   setCharacterDefaultSkin,
   upsertCharacterSkinEvent,
+  upsertCharacterSkin,
+  resolveActiveSkinIdAtTime,
+  resolveCharacterPartVisualSource,
+  type CharacterSkin,
   type Project,
   type Shot,
 } from '../../../domain';
@@ -33,6 +37,7 @@ export function CharacterSkinInspectorSection({
   disabled = false,
 }: CharacterSkinInspectorSectionProps): React.JSX.Element | null {
   const [selectedSwapTargetId, setSelectedSwapTargetId] = useState('');
+  const [skinName, setSkinName] = useState('');
   const [status, setStatus] = useState('');
 
   const layer = layerId ? shot.layers.find((candidate) => candidate.id === layerId) : undefined;
@@ -78,6 +83,49 @@ export function CharacterSkinInspectorSection({
         <strong>皮肤与角色迁移</strong>
         <span>{skins.length} 套皮肤</span>
       </div>
+
+      {character.mode !== 'composite' ? (
+        <details key={character.id}>
+          <summary>保存或重命名皮肤</summary>
+          <input aria-label="皮肤名称" value={skinName} disabled={locked} onChange={event => setSkinName(event.target.value)} />
+          <Button type="button" variant="secondary" disabled={locked || !skinName.trim()} onClick={() =>
+            commit('从当前外观保存皮肤', () => {
+              const skinId = resolveActiveSkinIdAtTime(character, layer, shot.timelineEvents, currentTimeMs);
+              const source = skins.find(skin => skin.id === skinId);
+              const appearance = layer.characterAppearance;
+              const baseAssetId = character.mode === 'single-image' ? character.baseAssetId : undefined;
+              const baseImage = project.assets.find(asset => asset.id === baseAssetId && asset.kind === 'image');
+              const baseWhole = character.mode === 'single-image' && baseImage?.kind === 'image'
+                ? { assetId: baseImage.id, framing: character.singleImageFraming ?? {
+                    width: baseImage.width, height: baseImage.height, scale: 1, offsetX: 0, offsetY: 0,
+                  } } : undefined;
+              const baseParts = character.mode === 'adaptive-parts'
+                ? Object.fromEntries(character.parts.flatMap(part => {
+                    const visual = resolveCharacterPartVisualSource(part);
+                    return visual.kind === 'image' ? [[part.partId, visual] as const] : [];
+                  })) : undefined;
+              const draft: CharacterSkin = {
+                ...(baseWhole ? { whole: baseWhole } : {}),
+                ...(baseParts && Object.keys(baseParts).length ? { partImages: baseParts } : {}),
+                ...source, id: crypto.randomUUID(), name: skinName.trim(),
+                ...(appearance?.whole ? { whole: appearance.whole } : {}),
+                ...(appearance?.partImages || source?.partImages ? { partImages: { ...baseParts, ...source?.partImages, ...appearance?.partImages } } : {}),
+                ...(appearance?.expressionImages ? { expressionImages: { ...source?.expressionImages, ...appearance.expressionImages } } : {}),
+                ...(appearance?.poseImages ? { poseImages: { ...source?.poseImages, ...appearance.poseImages } } : {}),
+                ...(appearance?.mouthOpenAssetId ? { mouthOpenAssetId: appearance.mouthOpenAssetId } : {}),
+              };
+              return { project: upsertCharacterSkin(project, character.id, draft), message: `已保存「${draft.name}」。` };
+            })}>保存当前外观</Button>
+          {activeSkinId && skins.some(skin => skin.id === activeSkinId) ? (
+            <Button type="button" variant="secondary" disabled={locked || !skinName.trim()} onClick={() =>
+              commit('重命名当前实例所用皮肤', () => {
+                const skin = skins.find(item => item.id === activeSkinId)!;
+                return { project: upsertCharacterSkin(project, character.id, { ...skin, name: skinName.trim() }),
+                  message: '已重命名皮肤。' };
+              })}>重命名所选</Button>
+          ) : null}
+        </details>
+      ) : null}
 
       {skins.length > 0 ? (
         <div className="character-skin-controls">

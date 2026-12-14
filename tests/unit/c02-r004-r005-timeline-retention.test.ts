@@ -1,8 +1,10 @@
+import { evaluateManualCamera } from '../../src/domain/shot-camera';
 import { describe, expect, it } from 'vitest';
 import {
   ProjectSchema,
   ShotService,
   applyRippleRangeEdit,
+  evaluateShotAtTime,
   resizeShotDurationNonDestructive,
   rippleAdjustDialogueDuration,
   scanAssetReferences,
@@ -387,4 +389,30 @@ describe('R004 & R005: Unified anchor dedup, collision safety, controller ripple
       conflictRes.project.shots[0]!.retainedBeyondDuration!.cameraKeys.find((k) => k.timeMs === 2500)!.zoom,
     ).toBe(1.4);
   });
+});
+
+it('R009 restores only the hidden tail and respects edits and removal of visible segments', () => {
+  const original = buildR004R005Project();
+  const short = resizeShotDurationNonDestructive(original, IDS.shot, 2000).project;
+  const shot = short.shots[0]!;
+  const edited = ProjectSchema.parse({ ...short, shots: [{ ...shot,
+    timelineEvents: shot.timelineEvents.filter(event => event.id !== EXTRA.evtStraddle),
+    audioClips: shot.audioClips.map(clip => clip.id === EXTRA.clipSfx ? { ...clip, volume: 0.35 } : clip),
+  }] });
+  const shorter = resizeShotDurationNonDestructive(edited, IDS.shot, 1200).project;
+  const restored = resizeShotDurationNonDestructive(ProjectSchema.parse(JSON.parse(JSON.stringify(shorter))), IDS.shot, 4000).project.shots[0]!;
+  expect(restored.timelineEvents.some(event => event.id === EXTRA.evtStraddle)).toBe(false);
+  expect(restored.audioClips.find(clip => clip.id === EXTRA.clipSfx)).toMatchObject({
+    startMs: 1500, endMs: 3500, volume: 0.35,
+  });
+});
+
+it('R009 keeps the formal interpolation and straddling event within the remaining duration', () => {
+  const project = buildR004R005Project();
+  const short = resizeShotDurationNonDestructive(project, IDS.shot, 2000).project;
+  const time = 1750;
+  const initial = evaluateShotAtTime(project.shots[0]!, time, project).layers.find(layer => layer.id === IDS.layerAsset)!;
+  const clipped = evaluateShotAtTime(short.shots[0]!, time, short).layers.find(layer => layer.id === IDS.layerAsset)!;
+  expect(clipped).toMatchObject({ x: initial.x, y: initial.y, opacity: initial.opacity });
+  expect(evaluateManualCamera(short.shots[0]!, time)).toEqual(evaluateManualCamera(project.shots[0]!, time));
 });

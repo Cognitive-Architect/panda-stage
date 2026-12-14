@@ -4,6 +4,7 @@ import {
   applyBatchKeyframeValueEdit,
   bakeControllerRangeToKeyframes,
   createControllerFromBodyPoses,
+  createCharacterPartAnimationClip,
   evaluateShotAtTime,
   setLayerControllerKey,
   upsertCharacterController,
@@ -169,4 +170,30 @@ describe('R006: Local Bake formal evaluation, out-of-range live controller conti
     const undoneLayer = store.getSnapshot()!.project.shots[0]!.layers.find((l) => l.id === layerId)!;
     expect(undoneLayer.controllerUnboundRanges ?? []).toHaveLength(0);
   });
+});
+
+it('R014 never infers local ownership from a manual channel with all nonzero keys inside the Bake range', () => {
+  const { project, shotId, layerId, characterId, part0 } = makeControllerProject();
+  const created = createControllerFromBodyPoses(project, characterId, { name: '局部驱动', dimension: '1d',
+    poseBindings: [{ bodyPoseId: POSE_DOWN, x: 0 }, { bodyPoseId: POSE_UP, x: 1 }] });
+  const ctrl = created.controller.id;
+  const configured = setLayerControllerKey(setLayerControllerKey(created.project, shotId, layerId, ctrl, 'x', 0, 0),
+    shotId, layerId, ctrl, 'x', 3000, 1);
+  const target = { kind: 'character-part' as const, layerId, partId: part0 };
+  const manual = { target, property: 'transform.rotationDeg', keys: [
+    { timeMs: 0, value: 6, interpolationToNext: 'linear' },
+    { timeMs: 1500, value: 12, interpolationToNext: 'linear' },
+  ] };
+  const clip = createCharacterPartAnimationClip(configured, shotId, layerId);
+  const withManual = ProjectSchema.parse({ ...configured, shots: configured.shots.map(shot => ({
+    ...shot, layers: shot.layers.map(layer => layer.id === layerId ? { ...layer, shotMotion: { ...clip, tracks: [manual] } } : layer),
+  })) });
+  const baked = bakeControllerRangeToKeyframes(withManual, shotId, layerId, ctrl, 1000, 2000).project;
+  const read = (p: typeof baked, time: number) => evaluateShotAtTime(p.shots[0]!, time, p).layers.find(layer => layer.id === layerId)!
+    .animationValues?.find(value => value.target.kind === 'character-part' && value.target.partId === part0 &&
+      value.property === 'transform.rotationDeg')?.value;
+  expect(read(baked, 500)).toBe(read(withManual, 500));
+  expect(read(baked, 2500)).toBe(12);
+  const track = baked.shots[0]!.layers.find(layer => layer.id === layerId)!.shotMotion!.tracks.find(t => t.target.kind === 'character-part');
+  expect(track).toEqual(manual);
 });

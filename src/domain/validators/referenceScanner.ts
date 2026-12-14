@@ -690,6 +690,11 @@ export function scanCharacterReferences(
   const references: CharacterReference[] = [];
   project.shots.forEach((shot, shotIndex) => {
     shot.layers.forEach((layer, layerIndex) => {
+      if (parkedRigRecords(layer).some(record => record.sourceCharacterId === characterId)) {
+        references.push({ kind: 'shot-layer-character', path: `shots[${shotIndex}].layers[${layerIndex}].parkedRigPerformance`,
+          label: `镜头“${shot.name}”中的待恢复角色表演` });
+      }
+
       if (
         layer.source.kind !== 'character' ||
         layer.source.characterId !== characterId
@@ -717,6 +722,11 @@ export function scanCharacterReferences(
   });
   project.shotTemplates?.forEach((template, templateIndex) => {
     template.snapshot.layers.forEach((layer, layerIndex) => {
+      if (parkedRigRecords(layer).some(record => record.sourceCharacterId === characterId)) {
+        references.push({ kind: 'shot-template-character', path: `shotTemplates[${templateIndex}].snapshot.layers[${layerIndex}].parkedRigPerformance`,
+          label: `镜头模板“${template.name}”中的待恢复角色表演` });
+      }
+
       if (layer.source.kind !== 'character' || layer.source.characterId !== characterId) {
         return;
       }
@@ -764,6 +774,13 @@ export function scanExpressionReferences(
   project.shots.forEach((shot, shotIndex) => {
     const characterLayerIds = new Set<string>();
     shot.layers.forEach((layer, layerIndex) => {
+      if (parkedRigRecords(layer).some(record =>
+        (record.sourceCharacterId ?? (layer.source.kind === 'character' ? layer.source.characterId : undefined)) === characterId &&
+        record.expressionEvents?.some(event => event.expressionId === expressionId))) {
+        references.push({ kind: 'timeline-expression-event', path: `shots[${shotIndex}].layers[${layerIndex}].parkedRigPerformance`,
+          label: `镜头“${shot.name}”中的待恢复表情` });
+      }
+
       if (
         layer.source.kind !== 'character' ||
         layer.source.characterId !== characterId
@@ -814,6 +831,13 @@ export function scanExpressionReferences(
   project.shotTemplates?.forEach((template, templateIndex) => {
     const characterLayerIds = new Set<string>();
     template.snapshot.layers.forEach((layer, layerIndex) => {
+      if (parkedRigRecords(layer).some(record =>
+        (record.sourceCharacterId ?? (layer.source.kind === 'character' ? layer.source.characterId : undefined)) === characterId &&
+        record.expressionEvents?.some(event => event.expressionId === expressionId))) {
+        references.push({ kind: 'shot-template-expression-event', path: `shotTemplates[${templateIndex}].snapshot.layers[${layerIndex}].parkedRigPerformance`,
+          label: `镜头模板“${template.name}”中的待恢复表情` });
+      }
+
       if (layer.source.kind !== 'character' || layer.source.characterId !== characterId) {
         return;
       }
@@ -851,8 +875,9 @@ export function scanCharacterActionReferences(
   const references: CharacterActionReference[] = [];
   project.shots.forEach((shot, shotIndex) => {
     for (const [layerIndex, layer] of shot.layers.entries()) {
-      if (layer.source.kind === 'character' && layer.source.characterId === characterId &&
-          parkedRigRecords(layer).some(record => record.events.some(event => event.type === 'character-action' && event.actionId === actionId))) {
+      if (parkedRigRecords(layer).some(record =>
+        (record.sourceCharacterId ?? (layer.source.kind === 'character' ? layer.source.characterId : undefined)) === characterId &&
+        record.events.some(event => event.type === 'character-action' && event.actionId === actionId))) {
         references.push({ kind: 'timeline-character-action-event', path: `shots[${shotIndex}].layers[${layerIndex}].parkedRigPerformance`,
           label: `镜头“${shot.name}”中的待恢复动作` });
       }
@@ -904,8 +929,9 @@ export function scanCharacterActionReferences(
   });
   project.shotTemplates?.forEach((template, templateIndex) => {
     for (const [layerIndex, layer] of template.snapshot.layers.entries()) {
-      if (layer.source.kind === 'character' && layer.source.characterId === characterId &&
-          parkedRigRecords(layer).some(record => record.events.some(event => event.type === 'character-action' && event.actionId === actionId))) {
+      if (parkedRigRecords(layer).some(record =>
+        (record.sourceCharacterId ?? (layer.source.kind === 'character' ? layer.source.characterId : undefined)) === characterId &&
+        record.events.some(event => event.type === 'character-action' && event.actionId === actionId))) {
         references.push({ kind: 'shot-template-character-action-event', path: `shotTemplates[${templateIndex}].snapshot.layers[${layerIndex}].parkedRigPerformance`,
           label: `镜头模板“${template.name}”中的待恢复动作` });
       }

@@ -367,6 +367,7 @@ export type ScopedActionPresetBatchResult =
       readonly label: string;
       readonly appliedTargets: readonly ScopedLayerAddress[];
       readonly eventIds: readonly string[];
+      readonly failedShots: readonly { readonly shotId: string; readonly errors: readonly string[] }[];
       readonly skipped: readonly (ActionPresetBatchSkip & { readonly shotId: string })[];
     }
   | {
@@ -398,6 +399,7 @@ export function transformScopedActionPresetBatch(
   const eventIds: string[] = [];
   const skipped: Array<ActionPresetBatchSkip & { readonly shotId: string }> = [];
   const errors: string[] = [];
+  const failedShots: Array<{ shotId: string; errors: readonly string[] }> = [];
 
   for (const [shotId, layerIds] of byShot.entries()) {
     const result = transformActionPresetBatchApplication(working, {
@@ -420,6 +422,7 @@ export function transformScopedActionPresetBatch(
       eventIds.push(...result.eventIds);
     } else {
       errors.push(...result.errors);
+      failedShots.push({ shotId, errors: result.errors });
     }
   }
 
@@ -437,6 +440,7 @@ export function transformScopedActionPresetBatch(
     label: `跨镜头应用动作预设：${ACTION_PRESET_BY_ID[input.presetId].label}`,
     appliedTargets,
     eventIds,
+    failedShots,
     skipped,
   };
 }

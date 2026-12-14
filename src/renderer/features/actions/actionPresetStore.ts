@@ -114,6 +114,7 @@ export class ActionPresetStore {
     presetId: ActionPresetId,
     params: CreatePresetEventsParams = {},
     staggerMs?: number,
+    options: Pick<ActionPresetBatchInput, 'conflict' | 'extendShot'> = {},
   ): ScopedActionPresetBatchResult {
     const snapshot = editorProjectStore.getSnapshot();
     if (!snapshot) {
@@ -142,6 +143,7 @@ export class ActionPresetStore {
           presetId,
           params,
           staggerMs,
+          ...options,
         });
         return result.ok
           ? { project: result.project, value: result, label: result.label }

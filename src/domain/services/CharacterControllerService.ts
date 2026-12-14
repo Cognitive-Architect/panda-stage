@@ -598,12 +598,15 @@ export function bakeControllerRangeToKeyframes(
       bucket.property === 'appearance.visible'
         ? bucket.keys
         : simplifyLinearKeys(bucket.keys);
-    bakedKeyCount += simplified.length;
-
     const existingIdx = existingTracks.findIndex(
       (track) =>
         track.property === bucket.property && sameTargetRef(track.target, bucket.target),
     );
+
+    // Global hand-authored channels already win the composition. Baking them
+    // would change their interpolation on both sides of the requested range.
+    if (existingIdx >= 0 && existingTracks[existingIdx]!.localControllerBakeId !== controllerId) continue;
+    bakedKeyCount += simplified.length;
 
     const existingKeys =
       existingIdx >= 0
@@ -637,6 +640,7 @@ export function bakeControllerRangeToKeyframes(
       target: bucket.target,
       property: bucket.property,
       keys: mergedKeys,
+      localControllerBakeId: controllerId,
     };
     if (existingIdx >= 0) {
       existingTracks[existingIdx] = nextTrack;

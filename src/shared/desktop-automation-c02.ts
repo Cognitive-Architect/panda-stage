@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { SHOT_MIN_DURATION_MS } from '../domain/constants';
+import { AnimationPropertySchema, AnimationTargetRefSchema, CharacterSkinSchema, CharacterControllerDefinitionSchema, type CharacterSkin, type CharacterControllerDefinition } from '../domain/models';
 import { NameSchema } from '../domain/models/common';
 import {
   ProjectDefaultsSchema,
@@ -16,6 +17,21 @@ import {
 
 const TimeMsSchema = z.number().int().nonnegative();
 
+const C02NumericModeSchema = z.enum(['absolute', 'relative', 'factor']);
+const C02KeyValueTargetSchema = z.discriminatedUnion('domain', [
+  z.strictObject({ domain: z.literal('shot'), shotId: z.uuid(), layerId: z.uuid(), target: AnimationTargetRefSchema,
+    property: AnimationPropertySchema, timeMs: TimeMsSchema }),
+  z.strictObject({ domain: z.literal('source'), characterId: z.uuid(), actionId: z.uuid(), partId: z.uuid(),
+    property: AnimationPropertySchema, timeMs: TimeMsSchema }),
+]);
+const C02GroupTransformSchema = z.strictObject({
+  shotId: z.uuid(), layerIds: z.array(z.uuid()).min(1).max(200), activeLayerId: z.uuid().nullable().optional(),
+  pivotMode: z.enum(['selection-center', 'active-layer', 'custom']).optional(),
+  customPivot: z.strictObject({ x: z.number().finite(), y: z.number().finite() }).optional(),
+  deltaX: z.number().finite().optional(), deltaY: z.number().finite().optional(),
+  scaleFactor: z.number().finite().positive().optional(), rotationDeltaDeg: z.number().finite().optional(), timeMs: TimeMsSchema.optional(),
+});
+
 const C02PresetParametersSchema = z
   .object({
     startMs: TimeMsSchema.optional(),
@@ -31,6 +47,8 @@ const C02PresetParametersSchema = z
   .strict();
 
 export type DesktopC02BatchOperation =
+  | { kind: 'group-transform'; transform: z.infer<typeof C02GroupTransformSchema> }
+  | { kind: 'key-values'; keys: z.infer<typeof C02KeyValueTargetSchema>[]; mode: z.infer<typeof C02NumericModeSchema>; value: number }
   | {
       kind: 'scoped-property';
       targets: Array<{ shotId: string; layerId: string }>;
@@ -89,6 +107,9 @@ export type DesktopC02BatchOperation =
 
 export const DesktopC02BatchOperationSchema: z.ZodType<DesktopC02BatchOperation> =
   z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('group-transform'), transform: C02GroupTransformSchema }),
+    z.strictObject({ kind: z.literal('key-values'), keys: z.array(C02KeyValueTargetSchema).min(1).max(500),
+      mode: C02NumericModeSchema, value: z.number().finite() }),
     z.strictObject({
       kind: z.literal('scoped-property'),
       targets: z.array(z.strictObject({ shotId: z.uuid(), layerId: z.uuid() })).min(1).max(500),
@@ -165,7 +186,7 @@ export type DesktopC02SharedSceneOperation =
       linkSourceShot?: boolean;
     }
   | { kind: 'create-shot'; sharedSceneId: string; name: string; durationMs?: number }
-  | { kind: 'link'; shotId: string; sharedSceneId: string }
+  | { kind: 'link'; shotId: string; sharedSceneId: string; memberMapping?: Record<string, string> }
   | {
       kind: 'update-member';
       sharedSceneId: string;
@@ -203,7 +224,7 @@ export const DesktopC02SharedSceneOperationSchema: z.ZodType<DesktopC02SharedSce
       name: NameSchema,
       durationMs: TimeMsSchema.min(SHOT_MIN_DURATION_MS).optional(),
     }),
-    z.strictObject({ kind: z.literal('link'), shotId: z.uuid(), sharedSceneId: z.uuid() }),
+    z.strictObject({ kind: z.literal('link'), shotId: z.uuid(), sharedSceneId: z.uuid(), memberMapping: z.record(z.uuid(), z.uuid()).optional() }),
     z.strictObject({
       kind: z.literal('update-member'),
       sharedSceneId: z.uuid(),
@@ -257,6 +278,10 @@ export type DesktopC02TimelineOperation =
       rippleSubsequent?: boolean;
       protectBgm?: boolean;
     }
+  | { kind: 'fill-pattern'; shotId: string; seedEventIds: string[]; mode: 'repeat' | 'ping-pong' | 'alternate' | 'step-hold' | 'interval'; count: number; gapMs?: number; stepHoldMultiplier?: number }
+  | { kind: 'stretch'; shotId: string; rangeStartMs: number; rangeEndMs: number; newDurationMs: number; layerIds?: string[] }
+  | { kind: 'create-loop'; shotId: string; layerId: string; actionId: string; startMs: number; cycleDurationMs: number; loopCount?: number; endMs?: number }
+  | { kind: 'expand-loop'; shotId: string; eventId: string; cycleDurationMs: number }
   | { kind: 'resize-non-destructive'; shotId: string; durationMs: number };
 
 export const DesktopC02TimelineOperationSchema: z.ZodType<DesktopC02TimelineOperation> =
@@ -277,6 +302,14 @@ export const DesktopC02TimelineOperationSchema: z.ZodType<DesktopC02TimelineOper
       rippleSubsequent: z.boolean().optional(),
       protectBgm: z.boolean().optional(),
     }),
+    z.strictObject({ kind: z.literal('fill-pattern'), shotId: z.uuid(), seedEventIds: z.array(z.uuid()).min(1).max(100),
+      mode: z.enum(['repeat', 'ping-pong', 'alternate', 'step-hold', 'interval']), count: z.number().int().min(1).max(200),
+      gapMs: TimeMsSchema.optional(), stepHoldMultiplier: z.number().finite().positive().optional() }),
+    z.strictObject({ kind: z.literal('stretch'), shotId: z.uuid(), rangeStartMs: TimeMsSchema,
+      rangeEndMs: TimeMsSchema, newDurationMs: TimeMsSchema.positive(), layerIds: z.array(z.uuid()).min(1).max(200).optional() }),
+    z.strictObject({ kind: z.literal('create-loop'), shotId: z.uuid(), layerId: z.uuid(), actionId: z.uuid(),
+      startMs: TimeMsSchema, cycleDurationMs: TimeMsSchema.positive(), loopCount: z.number().int().min(1).max(500).optional(), endMs: TimeMsSchema.optional() }),
+    z.strictObject({ kind: z.literal('expand-loop'), shotId: z.uuid(), eventId: z.uuid(), cycleDurationMs: TimeMsSchema.positive() }),
     z.strictObject({
       kind: z.literal('resize-non-destructive'),
       shotId: z.uuid(),
@@ -285,12 +318,14 @@ export const DesktopC02TimelineOperationSchema: z.ZodType<DesktopC02TimelineOper
   ]);
 
 export type DesktopC02ControllerOperation =
+  | { kind: 'upsert-definition'; characterId: string; definition: CharacterControllerDefinition }
   | { kind: 'set-value'; shotId: string; layerId: string; controllerId: string; x: number; y?: number }
   | { kind: 'set-key'; shotId: string; layerId: string; controllerId: string; axis: 'x' | 'y'; timeMs: number; value: number }
   | { kind: 'bake-range'; shotId: string; layerId: string; controllerId: string; startMs: number; endMs: number };
 
 export const DesktopC02ControllerOperationSchema: z.ZodType<DesktopC02ControllerOperation> =
   z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('upsert-definition'), characterId: z.uuid(), definition: CharacterControllerDefinitionSchema }),
     z.strictObject({
       kind: z.literal('set-value'),
       shotId: z.uuid(),
@@ -319,6 +354,7 @@ export const DesktopC02ControllerOperationSchema: z.ZodType<DesktopC02Controller
   ]);
 
 export type DesktopC02SkinOperation =
+  | { kind: 'upsert'; characterId: string; skin: CharacterSkin; setAsDefault?: boolean }
   | { kind: 'assign'; targets: Array<{ shotId: string; layerId: string }>; skinId?: string | null }
   | { kind: 'event'; shotId: string; layerId: string; timeMs: number; skinId: string | null }
   | { kind: 'replace-character'; shotId: string; layerId: string; targetCharacterId: string; migrateDialogues?: boolean }
@@ -326,6 +362,7 @@ export type DesktopC02SkinOperation =
 
 export const DesktopC02SkinOperationSchema: z.ZodType<DesktopC02SkinOperation> =
   z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('upsert'), characterId: z.uuid(), skin: CharacterSkinSchema, setAsDefault: z.boolean().optional() }),
     z.strictObject({
       kind: z.literal('assign'),
       targets: z.array(z.strictObject({ shotId: z.uuid(), layerId: z.uuid() })).min(1).max(200),

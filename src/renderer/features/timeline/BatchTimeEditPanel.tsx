@@ -2,6 +2,8 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalS
 import { AlertTriangle, Volume2, X } from 'lucide-react';
 import {
   BATCH_EVENT_TYPE_LABEL,
+  applyTimelinePatternFill,
+  stretchTimelineRange,
   BATCH_POINT_EVENT_TYPE_LABEL,
   isBatchShiftableEvent,
   layerCompositeKeyTimes,
@@ -277,6 +279,8 @@ export function BatchTimeEditPanel({
     return summary.size === timeSelection.length &&
       timeSelection.every((item) => summary.has(timelineTimeSelectionKey(item)));
   });
+  const [stretchSeconds, setStretchSeconds] = useState('');
+  const [fillCount, setFillCount] = useState(2);
   const [selectedActionIds, setSelectedActionIds] = useState<readonly string[]>(() => {
     const layerId = selectionStore.getSelectedLayerId();
     const eventId = timeSelection ? null : selectionStore.getSelectedCharacterActionId();
@@ -822,6 +826,30 @@ export function BatchTimeEditPanel({
     dialogueSelectionStore.toggleInSelection(dialogueId);
   };
 
+  function applySelectedRange(kind: 'stretch' | 'fill'): void {
+    const live = editorProjectStore.getSnapshot();
+    if (!live || suspended || !draftCurrent || live !== renderContext.snapshot || live.project !== project ||
+        editorProjectStore.getProjectInstanceId() !== renderContext.instanceId || shotStore.getCurrentShotId() !== shot.id) return;
+    try {
+      const seeds = shot.timelineEvents.filter(event => selectedEventIds.includes(event.id));
+      if (!seeds.length) return;
+      if (kind === 'fill') {
+        const next = applyTimelinePatternFill(project, { shotId: shot.id, seedEventIds: seeds.map(event => event.id), mode: 'repeat', count: fillCount });
+        editorProjectStore.updateProject(next.project, '规律填充所选动作');
+      } else {
+        const newDurationMs = parseSecondsToMs(stretchSeconds);
+        if (!newDurationMs || newDurationMs < 1) return;
+        const next = stretchTimelineRange(project, { shotId: shot.id,
+          rangeStartMs: Math.min(...seeds.map(event => event.startMs)), rangeEndMs: Math.max(...seeds.map(event => event.endMs)),
+          layerIds: [...new Set(seeds.map(event => event.layerId))], newDurationMs });
+        if (next.project !== project) editorProjectStore.updateProject(next.project, '伸缩所选图层的时间区间');
+      }
+      onClose();
+    } catch (error) {
+      setCommitError(error instanceof Error ? error.message : '时间轴操作失败。');
+    }
+  }
+
   const toggleAction = (actionId: string): void => {
     setCommitError(null);
     setSelectedActionIds((current) =>
@@ -1365,6 +1393,22 @@ export function BatchTimeEditPanel({
         工程内容已变化，请重新打开批量时间编辑。
       </div> : null}
 
+      {selectedEventIds.length > 0 && mode !== 'insert-gap' ? (
+        <details>
+          <summary>伸缩与重复</summary>
+          <label>所选图层的区间时长（秒）
+            <input type="number" min="0.001" step="0.1" value={stretchSeconds} disabled={suspended}
+              onChange={event => setStretchSeconds(event.target.value)} />
+          </label>
+          <Button type="button" variant="secondary" disabled={suspended || !draftCurrent || (parseSecondsToMs(stretchSeconds) ?? 0) < 1}
+            onClick={() => applySelectedRange('stretch')}>伸缩区间内事件和键</Button>
+          <label>重复次数
+            <input type="number" min="1" max="20" value={fillCount} onChange={event => setFillCount(event.target.valueAsNumber)} disabled={suspended} />
+          </label>
+          <Button type="button" variant="secondary" disabled={suspended || !draftCurrent || !Number.isInteger(fillCount) || fillCount < 1 || fillCount > 20}
+            onClick={() => applySelectedRange('fill')}>在所选动作后追加独立副本</Button>
+        </details>
+      ) : null}
       <footer className="batch-time-edit-actions">
         <Button variant="secondary" onClick={onClose}>
           取消

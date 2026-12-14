@@ -330,14 +330,9 @@ export function composeCharacterControllerValues(
     return { values: [...authoredValues] };
   }
 
-  // Track explicitly authored target+property channels so manual tracks win (Q64).
-  // R006: Distinguish locally baked tracks from global manual tracks! If a track ONLY
-  // has keys inside a controller's `controllerUnboundRanges` (plus the schema-required
-  // 0ms base key when 0ms is not explicitly inside a manual region), the controller
-  // MUST keep driving that channel outside its unbound/baked ranges!
-  const authoredTrackByKey = new Map<string, readonly { readonly timeMs: number }[]>();
+  const bakeOwnerByChannel = new Map<string, string>();
   for (const track of layer.shotMotion?.tracks ?? []) {
-    authoredTrackByKey.set(valueKey(track.target, track.property), track.keys);
+    if (track.localControllerBakeId) bakeOwnerByChannel.set(valueKey(track.target, track.property), track.localControllerBakeId);
   }
   const authoredByKey = new Map<string, EvaluatedAnimationValue>(
     authoredValues.map((entry) => [valueKey(entry.target, entry.property), entry]),
@@ -380,25 +375,9 @@ export function composeCharacterControllerValues(
       if (drivenByKey.has(key)) continue;
 
       if (authoredByKey.has(key)) {
-        // Check if this channel's authored track is purely a local Bake for this controller
-        // (i.e. controller has unbound ranges AND every non-zero key lies inside an unbound range).
-        const trackKeys = authoredTrackByKey.get(key);
-        const isPurelyLocallyBakedForController =
-          controllerUnboundRanges.length > 0 &&
-          trackKeys !== undefined &&
-          trackKeys.some((k) =>
-            controllerUnboundRanges.some((r) => k.timeMs >= r.startMs && k.timeMs <= r.endMs),
-          ) &&
-          trackKeys.every(
-            (k) =>
-              k.timeMs === 0 ||
-              controllerUnboundRanges.some((r) => k.timeMs >= r.startMs && k.timeMs <= r.endMs),
-          );
-        if (!isPurelyLocallyBakedForController) {
-          // True manual track retains priority (Q64)
-          continue;
-        }
-        // Outside the baked/unbound range, live controller still drives cleanly!
+        const bakeOwner = bakeOwnerByChannel.get(key);
+        if (!bakeOwner || (layer.controllerUnboundRanges ?? []).some(range =>
+          range.controllerId === bakeOwner && timeMs >= range.startMs && timeMs <= range.endMs)) continue;
         overriddenAuthoredKeys.add(key);
       }
 

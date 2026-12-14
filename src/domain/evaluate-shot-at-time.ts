@@ -1,3 +1,4 @@
+import { shotWithRetainedInterpolation } from './retained-shot-interpolation';
 import { resolveActiveSkinIdAtTime, resolveEffectiveRig, resolveLayerCharacter } from './selectors/layerCharacterAppearance';
 import { applyLayerParenting } from './layer-parent-space';
 import { resolveLayerAnimationTimeLink } from './animation-time-link';
@@ -897,6 +898,7 @@ export function evaluateShotAtTime(
   project: Project,
   options?: { graphicFrameTimeMs?: number; includeShake?: boolean },
 ): EvaluatedShot {
+  shot = shotWithRetainedInterpolation(shot);
   const timeMs = normalizeShotTimeMs(requestedTimeMs, shot.durationMs);
   // Author-level coverage mask relations are resolved once from the authored
   // Shot and projected onto the evaluated Layers; Renderers never re-derive

@@ -1118,9 +1118,9 @@ export function AssetLibrary({
           label: `批量删除 ${selectionAssets.length} 项素材…`,
           danger: true,
           reason:
-            busy || editorProjectStore.getPendingAssetDeleteId() !== null || !window.pandaStage.assets.deleteBatch
+            busy || editorProjectStore.getPendingAssetDeleteId() !== null
               ? '等待当前操作完成'
-              : undefined,
+              : !window.pandaStage?.assets?.deleteBatch ? '当前环境不支持批量删除' : undefined,
           run: () => {
             void deleteSelectedBatch(selectionAssets.map((asset) => asset.id));
           },
@@ -1363,7 +1363,7 @@ export function AssetLibrary({
   const deleteSelectedBatch = async (assetIds: readonly string[]): Promise<void> => {
     const current = editorProjectStore.getSnapshot();
     const instance = editorProjectStore.getProjectInstanceId();
-    const deleteBatch = window.pandaStage.assets.deleteBatch;
+    const deleteBatch = window.pandaStage?.assets?.deleteBatch;
     const uniqueIds = [...new Set(assetIds)].filter((id) =>
       current?.project.assets.some((candidate) => candidate.id === id),
     );

@@ -258,6 +258,7 @@ export class RepeatCommandStore {
           if (command.kind === 'group-transform') {
             const res = applyGroupSpatialTransform(current, {
               ...command.params,
+              timeMs: timelineUiStore.getSnapshot().currentTimeMs,
               shotId,
               layerIds: selectedIds,
               activeLayerId,
@@ -312,7 +313,7 @@ export class RepeatCommandStore {
             shotId,
             layerIds: selectedIds,
             presetId: command.presetId,
-            params: command.params,
+            params: { ...command.params, startMs: timelineUiStore.getSnapshot().currentTimeMs },
             staggerMs: command.staggerMs,
             conflict: command.conflict,
             extendShot: command.extendShot,

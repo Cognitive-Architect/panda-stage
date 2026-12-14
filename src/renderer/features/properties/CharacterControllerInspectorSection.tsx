@@ -33,6 +33,8 @@ export function CharacterControllerInspectorSection({
   currentTimeMs,
   disabled = false,
 }: CharacterControllerInspectorSectionProps): React.JSX.Element | null {
+  const [poseX, setPoseX] = useState('');
+  const [poseY, setPoseY] = useState('');
   const [status, setStatus] = useState('');
   const [bakeEndMsInput, setBakeEndMsInput] = useState<string>('1000');
 
@@ -101,6 +103,30 @@ export function CharacterControllerInspectorSection({
           >
             从姿态生成 1D 控制器
           </Button>
+        ) : null}
+        {bodyPoses.length >= 3 ? (
+          <details key={character.id}>
+            <summary>从姿态生成 2D 控制器</summary>
+            <label>X 轴姿态 <select value={bodyPoses.some(pose => pose.id === poseX) ? poseX : bodyPoses[1]!.id}
+              onChange={event => setPoseX(event.target.value)} disabled={locked}>
+              {bodyPoses.slice(1).map(pose => <option key={pose.id} value={pose.id}>{pose.name}</option>)}
+            </select></label>
+            <label>Y 轴姿态 <select value={bodyPoses.some(pose => pose.id === poseY) ? poseY : bodyPoses[2]!.id}
+              onChange={event => setPoseY(event.target.value)} disabled={locked}>
+              {bodyPoses.slice(1).map(pose => <option key={pose.id} value={pose.id}>{pose.name}</option>)}
+            </select></label>
+            <Button type="button" variant="secondary" disabled={locked} onClick={() => commit('从身体姿态创建二维控制器', () => {
+              const x = bodyPoses.slice(1).find(pose => pose.id === poseX) ?? bodyPoses[1]!;
+              const y = bodyPoses.slice(1).find(pose => pose.id === poseY) ?? bodyPoses[2]!;
+              if (x.id === y.id) throw new Error('请为 X 轴和 Y 轴选择不同姿态。');
+              const res = createControllerFromBodyPoses(project, character.id, {
+                name: `${character.name} 姿态摇杆`, dimension: '2d',
+                poseBindings: [{ bodyPoseId: bodyPoses[0]!.id, x: 0, y: 0 },
+                  { bodyPoseId: x.id, x: 1, y: 0 }, { bodyPoseId: y.id, x: 0, y: 1 }],
+              });
+              return { project: res.project, message: `已创建「${res.controller.name}」。` };
+            })}>创建</Button>
+          </details>
         ) : null}
         {builtins.length > 0 && !controllers.some((c) => c.builtinKind === builtins[0]!.builtinKind) ? (
           <Button

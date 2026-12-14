@@ -46,9 +46,13 @@ export function SharedSceneInspectorSection({
   const [sceneName, setSceneName] = useState(`${shot.name} 共享布景`);
   const [linkTargetId, setLinkTargetId] = useState('');
   const [status, setStatus] = useState('');
+  const [mappingDraft, setMappingDraft] = useState<{ scope: string; values: Record<string, string> } | null>(null);
 
   const sharedScenes = snapshot.project.sharedScenes ?? [];
   const link = shot.sharedSceneLink;
+  const linkTarget = sharedScenes.find(scene => scene.id === linkTargetId) ?? sharedScenes[0];
+  const mappingScope = `${shot.id}:${linkTarget?.id ?? ''}`;
+  const memberMapping = mappingDraft?.scope === mappingScope ? mappingDraft.values : {};
   const linkedScene = link
     ? sharedScenes.find((candidate) => candidate.id === link.sharedSceneId) ?? null
     : null;
@@ -128,7 +132,7 @@ export function SharedSceneInspectorSection({
                 data-testid="shared-scene-link-select"
                 value={linkTargetId || sharedScenes[0]!.id}
                 disabled={disabled}
-                onChange={(event) => setLinkTargetId(event.target.value)}
+                onChange={(event) => { setLinkTargetId(event.target.value); setMappingDraft(null); }}
               >
                 {sharedScenes.map((scene) => (
                   <option key={scene.id} value={scene.id}>
@@ -136,6 +140,31 @@ export function SharedSceneInspectorSection({
                   </option>
                 ))}
               </select>
+              {linkTarget?.members.some(member => member.role !== 'background') && shot.layers.some(layer => layer.id !== shot.backgroundLayerId) ? (
+                <details key={`${shot.id}:${linkTarget.id}`}>
+                  <summary>匹配已有图层</summary>
+                  {linkTarget.members.filter(member => member.role !== 'background').map(member => (
+                    <label key={member.memberId}>
+                      {member.name}
+                      <select value={memberMapping[member.memberId] ?? ''} disabled={disabled}
+                        onChange={event => {
+                          const layerId = event.target.value;
+                          setMappingDraft(draft => {
+                            const next = draft?.scope === mappingScope ? { ...draft.values } : {};
+                            if (layerId) next[member.memberId] = layerId;
+                            else delete next[member.memberId];
+                            return { scope: mappingScope, values: next };
+                          });
+                        }}>
+                        <option value="">新建图层</option>
+                        {shot.layers.filter(layer => layer.id !== shot.backgroundLayerId &&
+                          (memberMapping[member.memberId] === layer.id || !Object.values(memberMapping).includes(layer.id)))
+                          .map(layer => <option key={layer.id} value={layer.id}>{layer.name}</option>)}
+                      </select>
+                    </label>
+                  ))}
+                </details>
+              ) : null}
               <Button
                 type="button"
                 variant="secondary"
@@ -144,7 +173,7 @@ export function SharedSceneInspectorSection({
                 onClick={() => {
                   const targetId = linkTargetId || sharedScenes[0]!.id;
                   commit('关联共享布景', () => ({
-                    project: linkExistingShotToSharedScene(snapshot.project, shot.id, targetId),
+                    project: linkExistingShotToSharedScene(snapshot.project, shot.id, targetId, memberMapping),
                     message: '已关联到所选共享布景。',
                   }));
                 }}

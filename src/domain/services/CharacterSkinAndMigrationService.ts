@@ -1,9 +1,11 @@
+import { sameAnimationTarget } from '../models/animationCore';
 import {
   CharacterSkinEventSchema,
   CharacterSkinSchema,
   CharacterStructureMappingSchema,
   ProjectSchema,
   type AdaptivePartsCharacter,
+  type AnimationTrack,
   type Character,
   type CharacterSemanticSlotRole,
   type CharacterSkin,
@@ -549,6 +551,15 @@ export function validateStructureMapping(
   };
 }
 
+function retargetTrackKeys(track: AnimationTrack, mapping: CharacterStructureMapping, targetBoneId?: string, endMs = Infinity) {
+  const isOffset = track.property === 'transform.offsetX' || track.property === 'transform.offsetY';
+  const rotationOffset = targetBoneId && track.property === 'transform.rotationDeg'
+    ? (mapping.restRotationOffsets[targetBoneId] ?? 0) : 0;
+  return track.keys.filter(key => key.timeMs <= endMs).map(key => ({
+    ...key, value: isOffset ? key.value * mapping.scaleRatio : key.value + rotationOffset,
+  }));
+}
+
 export interface RetargetMotionInput {
   readonly sourceShotId: string;
   readonly sourceLayerId: string;
@@ -630,14 +641,7 @@ export function retargetCharacterMotion(
         unmappedTrackTargets.push(`part:${track.target.partId}`);
         continue;
       }
-      const isOffset =
-        track.property === 'transform.offsetX' || track.property === 'transform.offsetY';
-      const mappedKeys = track.keys
-        .filter((k) => k.timeMs <= dstShot.durationMs)
-        .map((k) => ({
-          ...k,
-          value: isOffset ? k.value * mapping.scaleRatio : k.value,
-        }));
+      const mappedKeys = retargetTrackKeys(track, mapping, undefined, dstShot.durationMs);
       if (mappedKeys.length === 0) continue;
       const dstTarget = { kind: 'character-part' as const, layerId: dstLayer.id, partId: dstPartId };
       const existingIdx = dstTracks.findIndex(
@@ -656,22 +660,7 @@ export function retargetCharacterMotion(
         unmappedTrackTargets.push(`bone:${track.target.boneId}`);
         continue;
       }
-      const isOffset =
-        track.property === 'transform.offsetX' || track.property === 'transform.offsetY';
-      const rotOffset =
-        track.property === 'transform.rotationDeg'
-          ? (mapping.restRotationOffsets[dstBoneId] ?? 0)
-          : 0;
-      const mappedKeys = track.keys
-        .filter((k) => k.timeMs <= dstShot.durationMs)
-        .map((k) => ({
-          ...k,
-          value: isOffset
-            ? k.value * mapping.scaleRatio
-            : track.property === 'transform.rotationDeg'
-              ? k.value + rotOffset
-              : k.value,
-        }));
+      const mappedKeys = retargetTrackKeys(track, mapping, dstBoneId, dstShot.durationMs);
       if (mappedKeys.length === 0) continue;
       const dstTarget = { kind: 'character-bone' as const, layerId: dstLayer.id, boneId: dstBoneId };
       const existingIdx = dstTracks.findIndex(
@@ -775,6 +764,7 @@ export function replaceCharacterDefinitionInPlace(
 
   const partMap: Record<string, string> = {};
   const boneMap: Record<string, string> = {};
+  const ctrlMap = new Map<string, string>();
 
   if (sourceChar.mode === 'adaptive-parts' && targetChar.mode === 'adaptive-parts') {
     const mapping = CharacterStructureMappingSchema.parse({
@@ -787,31 +777,63 @@ export function replaceCharacterDefinitionInPlace(
     Object.assign(partMap, mapping.partMap);
     Object.assign(boneMap, mapping.boneMap);
 
-    for (const track of layer.shotMotion?.tracks ?? []) {
+    const validTargets = new Set(targetChar.parts.map(part => part.partId));
+    const validBones = new Set((targetChar.bones ?? []).map(bone => bone.id));
+    const targetControllers = targetChar.controllers ?? [];
+    type Controller = (typeof targetControllers)[number];
+    function channels(control: Controller, remap: boolean): string {
+      return [...new Set(control.samples.flatMap(sample => [
+        ...Object.keys(sample.parts ?? {}).map(id => `part:${remap ? partMap[id] ?? 'unmapped' : id}`),
+        ...Object.keys(sample.bones ?? {}).map(id => `bone:${remap ? boneMap[id] ?? 'unmapped' : id}`),
+        ...(sample.expressionId ? ['expression'] : []),
+      ]))].sort().join('|');
+    }
+    const assignedControllers = new Set<string>();
+    for (const sourceCtrl of sourceChar.controllers ?? []) {
+      const candidates = targetControllers.filter(targetCtrl => !assignedControllers.has(targetCtrl.id) &&
+        sourceCtrl.dimension === targetCtrl.dimension &&
+        JSON.stringify(sourceCtrl.xRange) === JSON.stringify(targetCtrl.xRange) &&
+        JSON.stringify(sourceCtrl.yRange) === JSON.stringify(targetCtrl.yRange) &&
+        channels(sourceCtrl, true) === channels(targetCtrl, false) &&
+        (targetCtrl.id === sourceCtrl.id ||
+          (sourceCtrl.builtinKind !== undefined && sourceCtrl.builtinKind === targetCtrl.builtinKind) ||
+          sourceCtrl.name.trim().toLowerCase() === targetCtrl.name.trim().toLowerCase()));
+      const matched = candidates.find(ctrl => ctrl.id === sourceCtrl.id) ?? (candidates.length === 1 ? candidates[0] : undefined);
+      if (matched) { ctrlMap.set(sourceCtrl.id, matched.id); assignedControllers.add(matched.id); }
+    }
+    for (const oldTrack of layer.shotMotion?.tracks ?? []) {
+      const bakeOwner = oldTrack.localControllerBakeId ? ctrlMap.get(oldTrack.localControllerBakeId) : undefined;
+      if (oldTrack.localControllerBakeId && !bakeOwner) {
+        incompatibleTracks.push(oldTrack);
+        continue;
+      }
+      const track = bakeOwner ? { ...oldTrack, localControllerBakeId: bakeOwner } : oldTrack;
       if (track.target.kind === 'layer') {
         migratedTracks.push(track);
       } else if (track.target.kind === 'character-part') {
         const dstPartId = partMap[track.target.partId];
-        if (dstPartId) {
+        if (dstPartId && validTargets.has(dstPartId)) {
           migratedTracks.push({
             ...track,
             target: { kind: 'character-part' as const, layerId: layer.id, partId: dstPartId },
+            keys: retargetTrackKeys(track, mapping),
           });
         } else {
-          incompatibleTracks.push(track);
+          incompatibleTracks.push(oldTrack);
         }
       } else if (track.target.kind === 'character-bone') {
         const dstBoneId = boneMap[track.target.boneId];
-        if (dstBoneId) {
+        if (dstBoneId && validBones.has(dstBoneId)) {
           migratedTracks.push({
             ...track,
             target: { kind: 'character-bone' as const, layerId: layer.id, boneId: dstBoneId },
+            keys: retargetTrackKeys(track, mapping, dstBoneId),
           });
         } else {
-          incompatibleTracks.push(track);
+          incompatibleTracks.push(oldTrack);
         }
       } else {
-        incompatibleTracks.push(track);
+        incompatibleTracks.push(oldTrack);
       }
     }
   } else {
@@ -862,26 +884,6 @@ export function replaceCharacterDefinitionInPlace(
   if (migratedAppearance) {
     delete migratedAppearance.skinId;
     if (Object.keys(migratedAppearance).length === 0) migratedAppearance = undefined;
-  }
-
-  // Migrate compatible controllers by id / builtinKind / normalized name + matching dimension
-  const ctrlMap = new Map<string, string>();
-  if (sourceChar.mode === 'adaptive-parts' && targetChar.mode === 'adaptive-parts') {
-    const srcCtrls = sourceChar.controllers ?? [];
-    const dstCtrls = targetChar.controllers ?? [];
-    for (const sc of srcCtrls) {
-      const matched =
-        dstCtrls.find((dc) => dc.id === sc.id && dc.dimension === sc.dimension) ??
-        (sc.builtinKind
-          ? dstCtrls.find((dc) => dc.builtinKind === sc.builtinKind && dc.dimension === sc.dimension)
-          : undefined) ??
-        dstCtrls.find(
-          (dc) =>
-            dc.dimension === sc.dimension &&
-            dc.name.trim().toLowerCase() === sc.name.trim().toLowerCase(),
-        );
-      if (matched) ctrlMap.set(sc.id, matched.id);
-    }
   }
 
   const migratedCtrlValues: NonNullable<Layer['controllerValues']> = {};
@@ -1212,6 +1214,18 @@ export function restoreParkedRigDataOnCharacter(
   const nextLayer: Layer = structuredClone(layer);
   const nextEvents: Shot['timelineEvents'] = [...shot.timelineEvents];
   const existingEventIds = new Set(nextEvents.map((e) => e.id));
+  const canRestoreEvent = (event: Shot['timelineEvents'][number]): boolean => {
+    if (event.endMs > shot.durationMs || existingEventIds.has(event.id)) return false;
+    return !nextEvents.some(current => {
+      if (current.layerId !== event.layerId || current.type !== event.type) return false;
+      if (current.type === 'character-part-attachment' && event.type === 'character-part-attachment' &&
+          current.partId !== event.partId) return false;
+      if (current.startMs === current.endMs && event.startMs === event.endMs) return current.startMs === event.startMs;
+      const currentEnd = Math.max(current.endMs, current.startMs + 1);
+      const eventEnd = Math.max(event.endMs, event.startMs + 1);
+      return current.startMs < eventEnd && event.startMs < currentEnd;
+    });
+  };
   const remainingRecords: NonNullable<Layer['parkedRigPerformance']>[] = [];
 
   for (const record of allRecords) {
@@ -1222,7 +1236,7 @@ export function restoreParkedRigDataOnCharacter(
     if (rem.controllerValues) {
       const stillParked: NonNullable<Layer['controllerValues']> = {};
       for (const [ctrlId, val] of Object.entries(rem.controllerValues)) {
-        if (validCtrlIds.has(ctrlId)) {
+        if (validCtrlIds.has(ctrlId) && nextLayer.controllerValues?.[ctrlId] === undefined) {
           nextLayer.controllerValues = { ...(nextLayer.controllerValues ?? {}), [ctrlId]: val };
           restoredCount += 1;
           recordRestored = true;
@@ -1238,7 +1252,9 @@ export function restoreParkedRigDataOnCharacter(
     if (rem.controllerTracks) {
       const stillParked: NonNullable<Layer['controllerTracks']> = [];
       for (const track of rem.controllerTracks) {
-        if (validCtrlIds.has(track.controllerId)) {
+        if (validCtrlIds.has(track.controllerId) && !(nextLayer.controllerTracks ?? []).some(
+          existing => existing.controllerId === track.controllerId && existing.axis === track.axis,
+        )) {
           nextLayer.controllerTracks = [...(nextLayer.controllerTracks ?? []), track];
           restoredCount += 1;
           recordRestored = true;
@@ -1254,7 +1270,8 @@ export function restoreParkedRigDataOnCharacter(
     if (rem.controllerUnboundRanges) {
       const stillParked: NonNullable<Layer['controllerUnboundRanges']> = [];
       for (const range of rem.controllerUnboundRanges) {
-        if (validCtrlIds.has(range.controllerId)) {
+        if (validCtrlIds.has(range.controllerId) && !(nextLayer.controllerUnboundRanges ?? []).some(existing =>
+          existing.controllerId === range.controllerId && existing.startMs <= range.endMs && existing.endMs >= range.startMs)) {
           nextLayer.controllerUnboundRanges = [...(nextLayer.controllerUnboundRanges ?? []), range];
           restoredCount += 1;
           recordRestored = true;
@@ -1270,7 +1287,7 @@ export function restoreParkedRigDataOnCharacter(
     if (rem.overrides) {
       const stillParked: NonNullable<Layer['characterPartOverrides']> = {};
       for (const [partId, ov] of Object.entries(rem.overrides)) {
-        if (validPartIds.has(partId)) {
+        if (validPartIds.has(partId) && nextLayer.characterPartOverrides?.[partId] === undefined) {
           nextLayer.characterPartOverrides = { ...(nextLayer.characterPartOverrides ?? {}), [partId]: ov };
           restoredCount += 1;
           recordRestored = true;
@@ -1285,7 +1302,7 @@ export function restoreParkedRigDataOnCharacter(
     if (rem.bonePose) {
       const stillParked: NonNullable<Layer['characterBoneBasePose']> = {};
       for (const [boneId, bp] of Object.entries(rem.bonePose)) {
-        if (validBoneIds.has(boneId)) {
+        if (validBoneIds.has(boneId) && nextLayer.characterBoneBasePose?.[boneId] === undefined) {
           nextLayer.characterBoneBasePose = { ...(nextLayer.characterBoneBasePose ?? {}), [boneId]: bp };
           restoredCount += 1;
           recordRestored = true;
@@ -1297,6 +1314,23 @@ export function restoreParkedRigDataOnCharacter(
       else delete rem.bonePose;
     }
 
+    if (rem.appearancePartImages) {
+      const stillParked: typeof rem.appearancePartImages = {};
+      for (const [partId, image] of Object.entries(rem.appearancePartImages)) {
+        if (validPartIds.has(partId) && !nextLayer.characterAppearance?.partImages?.[partId] &&
+            project.assets.some(asset => asset.kind === 'image' && asset.id === image.assetId)) {
+          nextLayer.characterAppearance = {
+            ...nextLayer.characterAppearance,
+            partImages: { ...nextLayer.characterAppearance?.partImages, [partId]: image },
+          };
+          restoredCount += 1;
+          recordRestored = true;
+        } else stillParked[partId] = image;
+      }
+      if (Object.keys(stillParked).length) rem.appearancePartImages = stillParked;
+      else delete rem.appearancePartImages;
+    }
+
     // Restore compatible motion tracks
     if (rem.motion?.tracks.length) {
       const stillParkedTracks = [];
@@ -1306,7 +1340,11 @@ export function restoreParkedRigDataOnCharacter(
           track.target.kind === 'layer' ||
           (track.target.kind === 'character-part' && validPartIds.has(track.target.partId)) ||
           (track.target.kind === 'character-bone' && validBoneIds.has(track.target.boneId));
-        if (compatible) {
+        if (compatible &&
+            (!track.localControllerBakeId || validCtrlIds.has(track.localControllerBakeId)) &&
+            ![...(nextLayer.shotMotion?.tracks ?? []), ...toRestoreTracks].some(
+              active => active.property === track.property && sameAnimationTarget(active.target, track.target),
+            )) {
           toRestoreTracks.push(track);
           restoredCount += 1;
           recordRestored = true;
@@ -1333,7 +1371,7 @@ export function restoreParkedRigDataOnCharacter(
       const compatible =
         (ev.type === 'character-action' && validActionIds.has(ev.actionId)) ||
         (ev.type === 'character-part-attachment' && validPartIds.has(ev.partId));
-      if (compatible && !existingEventIds.has(ev.id)) {
+      if (compatible && canRestoreEvent(ev)) {
         nextEvents.push(ev);
         existingEventIds.add(ev.id);
         restoredCount += 1;
@@ -1347,7 +1385,7 @@ export function restoreParkedRigDataOnCharacter(
     if (rem.expressionEvents) {
       const stillExpr = [];
       for (const ev of rem.expressionEvents) {
-        if (validExprIds.has(ev.expressionId) && !existingEventIds.has(ev.id)) {
+        if (validExprIds.has(ev.expressionId) && canRestoreEvent(ev)) {
           nextEvents.push(ev);
           existingEventIds.add(ev.id);
           restoredCount += 1;
@@ -1363,7 +1401,7 @@ export function restoreParkedRigDataOnCharacter(
     if (rem.skinEvents) {
       const stillSkinEv = [];
       for (const ev of rem.skinEvents) {
-        if ((ev.skinId === null || validSkinIds.has(ev.skinId)) && !existingEventIds.has(ev.id)) {
+        if ((ev.skinId === null || validSkinIds.has(ev.skinId)) && canRestoreEvent(ev)) {
           nextEvents.push(ev);
           existingEventIds.add(ev.id);
           restoredCount += 1;
@@ -1376,7 +1414,7 @@ export function restoreParkedRigDataOnCharacter(
       else delete rem.skinEvents;
     }
 
-    if (rem.skinId && validSkinIds.has(rem.skinId)) {
+    if (rem.skinId && validSkinIds.has(rem.skinId) && nextLayer.characterAppearance?.skinId === undefined) {
       nextLayer.characterAppearance = {
         ...(nextLayer.characterAppearance ?? {}),
         skinId: rem.skinId,

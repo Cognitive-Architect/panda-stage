@@ -49,6 +49,7 @@ function services(): {
   assetCanvasImageService: AssetCanvasImageService;
   assetPreviewAudioService: AssetPreviewAudioService;
   deleteAsset: ReturnType<typeof vi.fn>;
+  deleteAssetsBatch: ReturnType<typeof vi.fn>;
   read: ReturnType<typeof vi.fn>;
   readCanvasImage: ReturnType<typeof vi.fn>;
   readAudio: ReturnType<typeof vi.fn>;
@@ -56,13 +57,14 @@ function services(): {
   analyzeDialogueSilence: ReturnType<typeof vi.fn>;
 } {
   const deleteAsset = vi.fn();
+  const deleteAssetsBatch = vi.fn();
   const read = vi.fn();
   const readCanvasImage = vi.fn();
   const readAudio = vi.fn();
   const getAudioInfo = vi.fn();
   const analyzeDialogueSilence = vi.fn();
   return {
-    assetDeleteService: { deleteAsset } as unknown as AssetDeleteService,
+    assetDeleteService: { deleteAsset, deleteAssetsBatch } as unknown as AssetDeleteService,
     assetThumbnailService: { read } as unknown as AssetThumbnailService,
     assetCanvasImageService: {
       read: readCanvasImage,
@@ -73,6 +75,7 @@ function services(): {
       analyzeDialogueSilence,
     } as unknown as AssetPreviewAudioService,
     deleteAsset,
+    deleteAssetsBatch,
     read,
     readCanvasImage,
     readAudio,
@@ -115,6 +118,7 @@ describe('asset library IPC handlers', () => {
 
     expect([...electronMocks.handlers.keys()]).toEqual([
       IPC_CHANNELS.ASSET_DELETE,
+      IPC_CHANNELS.ASSET_DELETE_BATCH,
       IPC_CHANNELS.ASSET_THUMBNAIL_READ,
       IPC_CHANNELS.ASSET_CANVAS_IMAGE_READ,
       IPC_CHANNELS.ASSET_PREVIEW_AUDIO_READ,
@@ -123,10 +127,31 @@ describe('asset library IPC handlers', () => {
       IPC_CHANNELS.ASSET_MOUTH_POSE_ANALYSIS,
       IPC_CHANNELS.ASSET_MOUTH_POSE_CANCEL,
     ]);
-    expect(electronMocks.handle).toHaveBeenCalledTimes(8);
+    expect(electronMocks.handle).toHaveBeenCalledTimes(9);
     remove();
     expect(electronMocks.handlers.size).toBe(0);
-    expect(electronMocks.removeHandler).toHaveBeenCalledTimes(8);
+    expect(electronMocks.removeHandler).toHaveBeenCalledTimes(9);
+  });
+
+  it('validates one batch deletion receipt and never calls a service for rejected requests', async () => {
+    const dependencies = services();
+    registerAssetLibraryIpcHandlers({ getMainWindow: () => mainWindow(), ...dependencies });
+    const invoke = electronMocks.handlers.get(IPC_CHANNELS.ASSET_DELETE_BATCH)!;
+    const project = migrateProject(exampleProject);
+    const assetId = project.assets[0]!.id;
+    const request = { projectRoot: 'C:/demo', project, baseRevision: 3, assetIds: [assetId] };
+    await expect(invoke(event(7), request)).rejects.toThrow('untrusted sender');
+    await expect(invoke(event(), { ...request, assetIds: ['invalid'] })).resolves.toMatchObject({
+      ok: false, error: { code: 'ASSET_DELETE_INVALID_REQUEST' },
+    });
+    expect(dependencies.deleteAssetsBatch).not.toHaveBeenCalled();
+    const receipt = { project, baseRevision: 3, savedRevision: 3, deletedAssetIds: [], cleanupResidualPaths: [],
+      skipped: [{ assetId, code: 'referenced', reason: '仍被引用' }] };
+    dependencies.deleteAssetsBatch.mockResolvedValueOnce(receipt).mockRejectedValueOnce(new Error('save failed'));
+    await expect(invoke(event(), request)).resolves.toEqual({ ok: true, ...receipt });
+    await expect(invoke(event(), request)).resolves.toMatchObject({ ok: false, error: { code: 'ASSET_DELETE_FAILED', assetId } });
+    expect(dependencies.deleteAssetsBatch).toHaveBeenCalledTimes(2);
+    expect(dependencies.deleteAsset).not.toHaveBeenCalled();
   });
 
   it('rejects an untrusted renderer before calling any service', async () => {
