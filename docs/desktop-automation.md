@@ -208,3 +208,5 @@ For visual reads listed in `capabilities.cliImageOutput`, put `--image-dir <exis
 Use `layer.copy.plan` to check duplicate, grid, radial, path or tiles operations. Call `layer.copy.apply` at the same revision and use only its committed layerIds. Query help for placement and scrolling parameters.
 
 Group asset.edit, character creation/definition/instance/bone edits and layer.keyframe with one outer session and expectedRevision. Use batch for atomic work (character creation as alias ? characterId {ref: alias} in definition edits or bone creation). Use sequence with real IDs for independent work and inspect every step before retrying.
+
+Use dialogue.schedule.plan for numbered speaker recordings. Inspect matches and blockers, resolve candidates with manualAudioAssetId (null for silence), retain original ordinals for subsets, then dialogue.schedule.apply with the same revision and any confirmed extension.

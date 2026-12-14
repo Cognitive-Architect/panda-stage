@@ -334,3 +334,25 @@ it('replaces only compatible standalone audio sources without losing the clip tr
   expect(editorProjectStore.undo()).toBe(true);
   expect(editorProjectStore.getSnapshot()?.project).toEqual(before.project);
 });
+
+it('schedules numbered recordings and silent drafts in the requested shot with a shared undo', () => {
+  const project = new ShotService().create(fixture(), { name: 'Target', durationMs: 5000 });
+  const asset = project.assets.find(item => item.id === assetId)!;
+  asset.name = '1_Narrator';
+  asset.relativePath = 'assets/1_Narrator.wav';
+  const command = open(project, project.shots.at(-1)!.id);
+  const before = editorProjectStore.getSnapshot()!;
+  const params = { startMs: 100, gapMs: 200, rows: [
+    { ordinal: 1, speakerType: 'narrator', speakerName: 'Narrator', text: 'First' },
+    { ordinal: 2, speakerType: 'narrator', speakerName: 'Narrator', text: 'Last', manualAudioAssetId: null, durationMs: 900 },
+  ] };
+  expect(command({ name: 'dialogue.schedule.plan', ...params })).toMatchObject({ ok: true, data: {
+    canApply: true, matches: [{ audioAssetId: assetId }, { audioAssetId: null }], plan: { endMs: 3200 },
+  } });
+  expect(editorProjectStore.getSnapshot()).toBe(before);
+  expect(command({ name: 'dialogue.schedule.apply', ...params })).toMatchObject({ ok: true, data: {
+    audioClipIds: [expect.any(String), null], dialogueIds: [expect.any(String), expect.any(String)],
+  } });
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(editorProjectStore.getSnapshot()!.project).toEqual(before.project);
+});

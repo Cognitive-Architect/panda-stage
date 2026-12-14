@@ -1,4 +1,5 @@
 import { applyDesktopActionSource } from './desktopAutomationActionSource';
+import { prepareDialogueSchedule } from './desktopAutomationSchedule';
 import { prepareDesktopLayerCopy, prepareDesktopLayerLayout } from './desktopAutomationLayerLayout';
 import { applyDesktopGraphicShape } from './desktopAutomationGraphicShape';
 import { applyDesktopGraphicNodeAuthoring } from './desktopAutomationGraphicNodeAuthoring';
@@ -322,6 +323,13 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
   }
   try {
     editorProjectStore.assertProjectOperationIdle();
+    if (command.name === 'dialogue.schedule.plan' || command.name === 'dialogue.schedule.apply') {
+      const prepared = prepareDialogueSchedule(current.project, command, id => editorProjectStore.assertAssetNotDeleting(id));
+      if (!prepared.project) return { ok: true, data: { revision: current.revision, ...prepared.receipt } };
+      const project = prepared.project;
+      editorProjectStore.editProject(() => project, '对白配音排程');
+      return outcome(current.revision, { command: command.name, ...prepared.receipt });
+    }
     if (command.name === 'asset.replacement.plan' || command.name === 'asset.replacement.apply') {
       const prepared = prepareDesktopAssetReplacement(current.project, command,
         assetId => editorProjectStore.assertAssetNotDeleting(assetId));

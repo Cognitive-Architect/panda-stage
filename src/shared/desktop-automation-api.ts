@@ -195,6 +195,15 @@ const ResourceSelection = {
   reuseDefinitions: z.array(ProjectResourceImportReuseChoiceSchema).max(100).optional(),
 };
 const GuardedScene = { ...Scene, expectedRevision: TimeMsSchema, shotId: z.uuid() };
+const DialogueScheduleShape = { ...GuardedScene, startMs: TimeMsSchema, gapMs: TimeMsSchema.optional(),
+  speechPace: z.number().positive().optional(), overlap: z.boolean().optional(),
+  rows: z.array(z.strictObject({
+    ordinal: z.int().positive(), text: z.string().trim().min(1), speakerName: NameSchema,
+    speakerType: z.enum(['character', 'narrator']), characterId: z.uuid().optional(),
+    speakerLayerId: z.uuid().nullable().optional(), existingDialogueId: z.uuid().optional(),
+    manualAudioAssetId: z.uuid().nullable().optional(), durationMs: TimeMsSchema.min(1).optional(),
+    sourceStartMs: TimeMsSchema.optional(), sourceEndMs: TimeMsSchema.optional(),
+  })).min(1).max(100) };
 const ArrayPoint = z.strictObject({ x: z.number(), y: z.number() });
 const ArrayPlacement = { count: z.int().positive(), orientation: z.enum(['keep', 'align']) };
 const TileOptions = { startTimeMs: TimeMsSchema.optional(), hideTemplate: z.boolean().optional() };
@@ -545,6 +554,8 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
       z.strictObject({ kind: z.literal('character'), characterId: z.uuid() }),
     ]) }),
   z.strictObject({ name: z.literal('dialogue.edit'), ...GuardedScene, dialogueId: z.uuid(), edit: GuardedDialogueEditSchema }),
+  z.strictObject({ name: z.literal('dialogue.schedule.plan'), ...DialogueScheduleShape }),
+  z.strictObject({ name: z.literal('dialogue.schedule.apply'), ...DialogueScheduleShape, extendShotToMs: TimeMsSchema.optional() }),
   z.strictObject({ name: z.literal('mouth.cue'), ...GuardedScene, layerId: z.uuid(), edit: z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('set'), timeMs: TimeMsSchema, state: MouthCueStateSchema }),
     z.strictObject({ kind: z.literal('remove'), eventId: z.uuid() }),
