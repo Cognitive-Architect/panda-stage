@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import type { DesktopAutomationResult } from '../../shared/desktop-automation-api';
+import type { FlaFrameSequenceRange, FlaFrameSequenceRequest, FlaFrameSequenceResponse } from '../../shared/fla-frame-sequence-api';
+import type { FlaFrameSequenceService } from '../services/fla-frame-sequence-service';
+import type { DesktopFlaSequenceManifest, DesktopAutomationResult } from '../../shared/desktop-automation-api';
 import type { FlaInspectionResponse } from '../../shared/fla-import-api';
 import type { FlaRenderTarget, FlaRenderableTargetCatalogOptions, FlaStaticSnapshotPreviewResponse } from '../../shared/fla-static-snapshot-api';
 import type { FlaStaticSnapshotRenderSession } from '../services/fla-static-snapshot-render-session';
@@ -9,6 +11,18 @@ import type { FlaPartPreviewResponse } from '../../shared/fla-part-preview-api';
 import type { FlaPartPreviewService } from '../services/FlaPartPreviewService';
 import type { FlaImportService } from '../services/FlaImportService';
 
+type SequenceJob = {
+  id: string;
+  range: FlaFrameSequenceRange;
+  completedFrameCount: number;
+  status: 'running' | 'completed' | 'cancelled' | 'failed';
+  error?: Extract<FlaFrameSequenceResponse, { ok: false }>['error'];
+};
+type SequenceServices = {
+  store: Pick<FlaFrameSequenceService, 'cancel' | 'subscribe' | 'isLatestAcceptedSequence' | 'getConfirmedSequence' | 'releaseSequence'>;
+  render: (request: FlaFrameSequenceRequest) => Promise<FlaFrameSequenceResponse>;
+};
+
 type Job = {
   id: string;
   startedAt: number;
@@ -16,6 +30,7 @@ type Job = {
   settled: boolean;
   result?: ReturnType<typeof inspectionReceipt>;
   parts?: { id: string; generation: number; response?: FlaPartPreviewResponse; cancelled?: boolean; failed?: boolean };
+  sequence?: SequenceJob;
   targets?: Map<string, FlaRenderTarget>;
   preview?: { id: string; target: FlaRenderTarget; response?: FlaStaticSnapshotPreviewResponse; cancelled?: boolean };
 
@@ -40,7 +55,8 @@ function inspectionReceipt(result: FlaInspectionResponse) {
 /** Only receipts are owned here. The existing FLA inspector owns parsing and session lifetime. */
 export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, 'inspectSource' | 'cancel' | 'getSession'>,
   snapshots?: Pick<FlaStaticSnapshotRenderSession, 'catalog' | 'preview' | 'cancel' | 'getConfirmedPreview'>,
-  parts?: Pick<FlaPartPreviewService, 'preview' | 'cancel' | 'getPlan'>) {
+  parts?: Pick<FlaPartPreviewService, 'preview' | 'cancel' | 'getPlan'>,
+  sequences?: SequenceServices) {
   const jobs = new Map<string, Job>();
   function live(id: string) {
     const job = jobs.get(id);
@@ -48,6 +64,10 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
     return job && !job.cancelled && result?.ok && service.getSession(result.sessionId) ? { job, result } : null;
   }
   function release(job: Job) {
+    if (job.sequence && job.result?.ok) {
+      if (job.sequence.status === 'running') sequences?.store.cancel(job.result.sessionId, job.sequence.id);
+      sequences?.store.releaseSequence(job.sequence.id);
+    }
     if (job.parts) parts?.cancel({ format: 'fla-part-preview-cancel', version: 1, requestId: job.parts.id });
     if (job.preview && !job.preview.response) snapshots?.cancel({
       format: 'fla-static-snapshot-cancel', version: 1, requestId: job.preview.id,
@@ -102,6 +122,78 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
         candidates: candidates.slice(offset, offset + limit) });
     },
     hasSnapshotPreview: Boolean(snapshots),
+    hasFrameSequence: Boolean(sequences && snapshots),
+    startSequence(id: string, range: FlaFrameSequenceRange): DesktopAutomationResult {
+      const current = live(id);
+      if (!current) return missing();
+      if (!sequences || !snapshots) return { ok: false, code: 'UNAVAILABLE', message: 'The formal FLA frame sequence renderer is unavailable.' };
+      const { job, result } = current;
+      const target = job.targets?.get(range.renderTargetId);
+      if (!target) return { ok: false, code: 'NOT_FOUND', message: 'Read the FLA catalog page again before selecting the source range.' };
+      if (range.endFrameIndex >= target.frameCount) return { ok: false, code: 'INVALID_REQUEST', message: 'The range exceeds the source frame count.' };
+      if (job.sequence?.status === 'running') return { ok: false, code: 'UNAVAILABLE', message: 'Cancel or finish the current frame sequence first.' };
+      if (job.sequence) sequences.store.releaseSequence(job.sequence.id);
+      const sequence: SequenceJob = { id: randomUUID(), range, completedFrameCount: 0, status: 'running' };
+      job.sequence = sequence;
+      const stopListening = sequences.store.subscribe(progress => {
+        if (progress.sessionId === result.sessionId && progress.requestId === sequence.id) {
+          sequence.completedFrameCount = progress.completedFrameCount;
+        }
+      });
+      void sequences.render({ format: 'fla-frame-sequence-render', version: 1,
+        requestId: sequence.id, sessionId: result.sessionId, range }).then(response => {
+        if (sequence.status !== 'running') return;
+        if (response.ok) {
+          sequence.completedFrameCount = response.items.length;
+          sequence.status = 'completed';
+        } else {
+          sequence.error = response.error;
+          sequence.status = response.error.code === 'SEQUENCE_CANCELLED' ? 'cancelled' : 'failed';
+        }
+      }, () => {
+        if (sequence.status === 'running') {
+          sequence.status = 'failed';
+          sequence.error = { code: 'RENDER_FAILED', message: 'The formal frame sequence could not render.',
+            requestId: sequence.id, completedFrameCount: sequence.completedFrameCount };
+        }
+      }).finally(stopListening);
+      return ok({ jobId: id, sequenceId: sequence.id, status: 'running', range });
+    },
+    sequenceStatus(id: string, sequenceId: string): DesktopAutomationResult {
+      const current = live(id);
+      const sequence = current?.job.sequence;
+      if (!current || !sequence || sequence.id !== sequenceId) return missing();
+      if (sequence.status === 'completed' && (!sequences?.store.isLatestAcceptedSequence(current.result.sessionId, sequenceId) ||
+          !sequences.store.getConfirmedSequence(sequenceId))) return missing();
+      return ok({ jobId: id, sequenceId, status: sequence.status, range: sequence.range,
+        completedFrameCount: sequence.completedFrameCount, totalFrameCount: sequence.range.endFrameIndex - sequence.range.startFrameIndex + 1,
+        ...(sequence.error ? { error: sequence.error } : {}) });
+    },
+    cancelSequence(id: string, sequenceId: string): DesktopAutomationResult {
+      const current = live(id);
+      const sequence = current?.job.sequence;
+      if (!current || !sequence || sequence.id !== sequenceId) return missing();
+      if (sequence.status === 'running' && sequences?.store.cancel(current.result.sessionId, sequenceId)) sequence.status = 'cancelled';
+      return ok({ jobId: id, sequenceId, status: sequence.status, accepted: sequence.status === 'cancelled' });
+    },
+    sequenceManifest(id: string, sequenceId: string): DesktopFlaSequenceManifest | null {
+      const current = live(id);
+      const sequence = current?.job.sequence;
+      if (!current || sequence?.id !== sequenceId || sequence.status !== 'completed' ||
+          !sequences?.store.isLatestAcceptedSequence(current.result.sessionId, sequenceId)) return null;
+      const frames = sequences.store.getConfirmedSequence(sequenceId);
+      if (!frames || frames.length !== sequence.range.endFrameIndex - sequence.range.startFrameIndex + 1 ||
+          frames.some((frame, index) => frame.frameIndex !== sequence.range.startFrameIndex + index)) return null;
+      const { sourceLabel, sourceSha256 } = current.result.details;
+      return { sessionId: current.result.sessionId, source: { basename: sourceLabel, sha256: sourceSha256 },
+        range: sequence.range, sequence: { requestId: sequenceId,
+          sha256EachFrame: frames.map(frame => frame.sha256),
+          widthEachFrame: frames.map(frame => frame.width),
+          heightEachFrame: frames.map(frame => frame.height),
+          byteLengthEachFrame: frames.map(frame => frame.byteLength),
+          targetRenderTargetIdEachFrame: frames.map(() => sequence.range.renderTargetId),
+        } };
+    },
     hasPartPreview: Boolean(parts && snapshots),
     async catalog(id: string, includeAuthoredStates: boolean, directory: FlaRenderableTargetCatalogOptions['directoryFor']): Promise<DesktopAutomationResult> {
       const current = live(id);

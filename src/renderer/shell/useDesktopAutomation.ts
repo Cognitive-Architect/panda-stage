@@ -13,7 +13,7 @@ import { timelineUiStore } from '../features/timeline/timelineUiStore';
 import type { GenesisScriptActions } from '../features/shots/GenesisScriptContext';
 import { executeCharacterAppearanceAutomation } from './characterAppearanceAutomation';
 import { executeGenesisScriptCommand } from './desktopAutomationGenesis';
-import { executeDesktopFlaRaster, executeDesktopFlaSound, executeDesktopFlaSnapshot } from './desktopAutomationFlaRaster';
+import { executeDesktopFlaRaster, executeDesktopFlaSound, executeDesktopFlaSnapshot, executeDesktopFlaSequence } from './desktopAutomationFlaRaster';
 import { executeDesktopResourceCommand } from './desktopAutomationResources';
 import { executeDesktopAssetDelete } from './desktopAutomationAssetDelete';
 import { executeDesktopAssetImport } from './desktopAutomationAssetImport';
@@ -85,6 +85,8 @@ export function useDesktopAutomation(state: EditorState): void {
           ? executeDesktopFlaSound(request, request.command, window.pandaStage.fla, syncAssetImport, canCommit)
           : syncAssetImport && request.command.name === 'fla.snapshot.import'
           ? executeDesktopFlaSnapshot(request, request.command, window.pandaStage.fla, syncAssetImport, canCommit)
+          : syncAssetImport && request.command.name === 'fla.sequence.import'
+          ? executeDesktopFlaSequence(request, request.command, window.pandaStage.fla, syncAssetImport, canCommit)
           : syncAssetImport && request.command.name === 'fla.graphic.import'
           ? executeDesktopFlaGraphic(request, request.command, window.pandaStage.fla, syncAssetImport, canCommit)
           : syncAssetImport && request.command.name === 'fla.parts.import'

@@ -266,7 +266,7 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
   const command = request.command;
   if (command.name === 'state') return readState(request);
   if (command.name === 'asset.import' || command.name === 'resource.source' || command.name === 'resource.preview' || command.name === 'resource.apply' ||
-      command.name === 'fla.raster.import' || command.name === 'fla.sound.import' || command.name === 'fla.snapshot.import' || command.name === 'fla.graphic.import' || command.name === 'fla.parts.import' || command.name === 'fla.parts.import.status') {
+      command.name === 'fla.raster.import' || command.name === 'fla.sound.import' || command.name === 'fla.snapshot.import' || command.name === 'fla.sequence.import' || command.name === 'fla.graphic.import' || command.name === 'fla.parts.import' || command.name === 'fla.parts.import.status') {
     return fail('UNAVAILABLE', 'Asset import requires the guarded desktop dispatch.');
   }
   if (command.name === 'asset.image.read') return fail('UNAVAILABLE', 'Image observation requires the official desktop dispatch.');

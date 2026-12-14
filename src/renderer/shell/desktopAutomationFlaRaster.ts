@@ -1,3 +1,4 @@
+import { applyFlaFrameSequenceCommitResponse } from '../features/assets/applyFlaFrameSequenceCommitResponse';
 import { applyFlaStaticSnapshotCommitResponse } from '../features/assets/applyFlaStaticSnapshotCommitResponse';
 import type { DesktopAutomationRendererRequest, DesktopAutomationResult } from '../../shared/desktop-automation-api';
 import type { PandaStageBridge } from '../../shared/ipc/panda-stage-bridge';
@@ -5,7 +6,7 @@ import { applyAssetImportResponse } from '../features/assets/applyAssetImportRes
 import { applyFlaAssetCommitResponse } from '../features/assets/applyFlaAssetCommitResponse';
 import { editorProjectStore, type EditorProjectSnapshot } from '../stores/EditorProjectStore';
 
-type FlaCommand<Name extends 'fla.raster.import' | 'fla.sound.import' | 'fla.snapshot.import'> =
+type FlaCommand<Name extends 'fla.raster.import' | 'fla.sound.import' | 'fla.snapshot.import' | 'fla.sequence.import'> =
   Extract<DesktopAutomationRendererRequest['command'], { name: Name }>;
 type Sync = (snapshot: EditorProjectSnapshot) => Promise<void>;
 
@@ -18,7 +19,7 @@ const uncertainSoundCommit = (): DesktopAutomationResult => ({
 
 async function executeGuardedFlaImport(
   request: DesktopAutomationRendererRequest,
-  command: FlaCommand<'fla.raster.import' | 'fla.sound.import' | 'fla.snapshot.import'>,
+  command: FlaCommand<'fla.raster.import' | 'fla.sound.import' | 'fla.snapshot.import' | 'fla.sequence.import'>,
   sync: Sync,
   canStart: () => boolean,
   commit: (before: EditorProjectSnapshot) => Promise<DesktopAutomationResult>,
@@ -49,6 +50,8 @@ async function executeGuardedFlaImport(
     started = true;
     return await commit(before);
   } catch {
+    if (command.name === 'fla.sequence.import') return started ? uncertainSequenceCommit()
+      : fail('UNAVAILABLE', 'The editor could not synchronize the Project before frame sequence import.');
     if (command.name === 'fla.snapshot.import') return started ? uncertainSnapshotCommit()
       : fail('UNAVAILABLE', 'The editor could not synchronize the Project before snapshot import.');
     if (command.name === 'fla.sound.import') return started ? uncertainSoundCommit()
@@ -154,5 +157,51 @@ export function executeDesktopFlaSnapshot(
     return { ok: true, data: { changed: response.projectChanged, editorSynced, savedRevision: response.savedRevision,
       revision: sameInstance ? editorProjectStore.getSnapshot()?.revision ?? null : null,
       assetId: response.result.assetId, status: response.result.status, targetFileName: response.result.targetFileName } };
+  });
+}
+
+function uncertainSequenceCommit(): DesktopAutomationResult {
+  return { ok: false, code: 'COMMAND_FAILED', message: 'FLA frame sequence import could not be confirmed. Check the saved Project before retrying.',
+    outcomeUnknown: true, recovery: { reason: 'unknown' } };
+}
+
+export function executeDesktopFlaSequence(
+  request: DesktopAutomationRendererRequest,
+  command: FlaCommand<'fla.sequence.import'>,
+  api: Pick<PandaStageBridge['fla'], 'frameSequenceCommit'>,
+  sync: Sync,
+  canStart: () => boolean,
+): Promise<DesktopAutomationResult> {
+  const manifest = request.flaSequence;
+  if (!manifest || manifest.sequence.requestId !== command.sequenceId) {
+    return Promise.resolve(fail('NOT_FOUND', 'A verified sequence from the desktop session is required.'));
+  }
+  return executeGuardedFlaImport(request, command, sync, canStart, async before => {
+    const response = await api.frameSequenceCommit({
+      ...manifest, format: 'fla-frame-sequence-commit', version: 1, projectRoot: before.projectRoot,
+      project: before.project, baseRevision: before.revision, confirmed: true,
+      confirmedSequenceRequestId: command.sequenceId, importAsAnimation: command.mode === 'animation',
+      ...(command.animationName !== undefined ? { animationName: command.animationName } : {}),
+    });
+    if (!response.ok) {
+      const { code, residualPaths, message } = response.error;
+      if (code === 'ROLLBACK_FAILED' || code === 'JOURNAL_RECOVERY_FAILED' || residualPaths?.length) return {
+        ok: false, code: 'COMMAND_FAILED', message,
+        recovery: { reason: 'rollback', ...(residualPaths?.length ? { residualPaths } : {}) },
+      };
+      return fail(code === 'STALE_PROJECT_REVISION' ? 'REVISION_CONFLICT'
+        : code === 'SESSION_NOT_FOUND' || code === 'STALE_SEQUENCE' ? 'NOT_FOUND' : 'COMMAND_FAILED', message);
+    }
+    if (editorProjectStore.getProjectInstanceId() !== command.session.instanceId ||
+        editorProjectStore.getSnapshot()?.revision !== response.baseRevision) return uncertainSequenceCommit();
+    applyFlaFrameSequenceCommitResponse(response, editorProjectStore);
+    const priorIds = new Set(before.project.animations.map(animation => animation.id));
+    const animationId = command.mode === 'animation'
+      ? response.project.animations.find(animation => !priorIds.has(animation.id))?.id : undefined;
+    return { ok: true, data: { changed: response.projectChanged, savedRevision: response.savedRevision,
+      editorSynced: editorProjectStore.getSnapshot()?.revision === response.savedRevision,
+      ...(animationId ? { animationId } : {}), summary: response.result.summary,
+      frames: response.result.items.map(({ frameIndex, assetId, status }) => ({ frameIndex, assetId, status })),
+    } };
   });
 }

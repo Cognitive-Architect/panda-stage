@@ -34,6 +34,7 @@ import {
   FlaFrameSequenceRequestSchema,
   type FlaFrameSequenceError,
   type FlaFrameSequenceRange,
+  type FlaFrameSequenceRequest,
   type FlaFrameSequenceResponse,
 } from '../../shared/fla-frame-sequence-api';
 import type { FlaFrameSequenceService, SequenceFrameInput } from '../services/fla-frame-sequence-service';
@@ -105,7 +106,7 @@ const defaultBuildFrameSource = async function* buildFrameSource(
   if (!prepared.ok) {
     throw new Error(`R2 display source preparation failed: ${prepared.message}`);
   }
-  const catalog = await buildRenderableTargetCatalog(
+  let catalog = await buildRenderableTargetCatalog(
     source.bytes,
     resolveBitmapMedia,
     {},
@@ -119,9 +120,12 @@ const defaultBuildFrameSource = async function* buildFrameSource(
     // surfaces this as a RENDER_FAILED with completedFrameCount=0.
     throw new Error(`R2 catalog failed: ${catalog.message}`);
   }
-  const baseTarget = catalog.entries.find(
-    (entry) => entry.target.renderTargetId === range.renderTargetId,
-  )?.target as FlaRenderTarget | undefined;
+  const isSelectedTarget = (entry: { target: FlaRenderTarget }) => entry.target.renderTargetId === range.renderTargetId;
+  let baseTarget = catalog.entries.find(isSelectedTarget)?.target;
+  if (!baseTarget) {
+    catalog = await buildRenderableTargetCatalog(source.bytes, resolveBitmapMedia, { includeAuthoredStates: true }, prepared.source, execution);
+    if (catalog.ok) baseTarget = catalog.entries.find(isSelectedTarget)?.target;
+  }
   if (!baseTarget) {
     throw new Error(
       `R2 target ${range.renderTargetId} not found in session; pick a target from the catalog`,
@@ -153,6 +157,51 @@ const defaultBuildFrameSource = async function* buildFrameSource(
   }
 };
 
+/** One formal render path for GUI and automation. No project or renderer-specific state. */
+export async function renderFlaFrameSequence(
+  { sourceLookup, sequenceService, buildFrameSource = defaultBuildFrameSource }:
+    Pick<FlaFrameSequenceIpcDependencies, 'sourceLookup' | 'sequenceService' | 'buildFrameSource'>,
+  parsed: FlaFrameSequenceRequest,
+): Promise<FlaFrameSequenceResponse> {
+  const source = sourceLookup.getSource(parsed.sessionId);
+  if (!source) {
+    return flaInvoke.frameSequenceRender.response.parse(
+      makeErrorResponse(
+        'RENDER_FAILED',
+        'FLA inspection session not found or no source bytes retained',
+        parsed.requestId,
+        0,
+      ),
+    );
+  }
+  try {
+    const execution: FlaStaticSnapshotDisplaySourceExecution = {
+      shouldContinue: () =>
+        typeof sequenceService.isRequestActive === 'function'
+          ? sequenceService.isRequestActive(parsed.sessionId, parsed.requestId)
+          : true,
+      yieldToEventLoop: () => new Promise((resolve) => setImmediate(resolve)),
+    };
+    const sourceIterable = buildFrameSource(source, parsed.range, execution);
+    const response = await sequenceService.renderSequence(
+      parsed.sessionId,
+      parsed.range,
+      sourceIterable,
+      { sequenceRequestId: parsed.requestId },
+    );
+    return flaInvoke.frameSequenceRender.response.parse(response);
+  } catch (error) {
+    return flaInvoke.frameSequenceRender.response.parse(
+      makeErrorResponse(
+        'RENDER_FAILED',
+        `R2 frame source assembly failed: ${String(error)}`,
+        parsed.requestId,
+        0,
+      ),
+    );
+  }
+}
+
 export function registerFlaFrameSequenceIpcHandlers(
   dependencies: FlaFrameSequenceIpcDependencies,
 ): () => void {
@@ -181,43 +230,7 @@ export function registerFlaFrameSequenceIpcHandlers(
         ),
       );
     }
-    const source = sourceLookup.getSource(parsed.sessionId);
-    if (!source) {
-      return flaInvoke.frameSequenceRender.response.parse(
-        makeErrorResponse(
-          'RENDER_FAILED',
-          'FLA inspection session not found or no source bytes retained',
-          parsed.requestId,
-          0,
-        ),
-      );
-    }
-    try {
-      const execution: FlaStaticSnapshotDisplaySourceExecution = {
-        shouldContinue: () =>
-          typeof sequenceService.isRequestActive === 'function'
-            ? sequenceService.isRequestActive(parsed.sessionId, parsed.requestId)
-            : true,
-        yieldToEventLoop: () => new Promise((resolve) => setImmediate(resolve)),
-      };
-      const sourceIterable = buildFrameSource(source, parsed.range, execution);
-      const response = await sequenceService.renderSequence(
-        parsed.sessionId,
-        parsed.range,
-        sourceIterable,
-        { sequenceRequestId: parsed.requestId },
-      );
-      return flaInvoke.frameSequenceRender.response.parse(response);
-    } catch (error) {
-      return flaInvoke.frameSequenceRender.response.parse(
-        makeErrorResponse(
-          'RENDER_FAILED',
-          `R2 frame source assembly failed: ${String(error)}`,
-          parsed.requestId,
-          0,
-        ),
-      );
-    }
+    return renderFlaFrameSequence({ sequenceService, sourceLookup, buildFrameSource }, parsed);
   };
 
   const cancel = async (event: IpcMainInvokeEvent, rawRequest: unknown) => {

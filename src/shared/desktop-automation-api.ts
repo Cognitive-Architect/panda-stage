@@ -9,6 +9,7 @@ import { ProjectResourceImportRecoverySchema, ProjectResourceImportSelectionSche
 import { FlaMediaIdSchema } from './fla-import-api';
 import { FlaCharacterCreateRequestSchema } from './fla-character-create-api';
 import { FlaGraphicInstanceCommitRequestSchema } from './fla-graphic-instance-api';
+import { FlaFrameSequenceCommitRequestSchema, FlaFrameSequenceRangeSchema } from './fla-frame-sequence-api';
 import { FlaRenderTargetIdSchema, FlaRenderableTargetDirectoryQuerySchema, FlaStaticSnapshotCommitRequestSchema } from './fla-static-snapshot-api';
 import { FlaSoundImportRequestSchema } from './fla-sound-api';
 import { AssetImportErrorSchema } from './asset-import-api';
@@ -269,6 +270,9 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('fla.raster.import'), ...Scene, expectedRevision: TimeMsSchema, inspectionSessionId: z.uuid(),
     sourceLabel: z.string().trim().min(1).max(260), sourceSha256: z.string().regex(/^[a-f0-9]{64}$/u),
     mediaIds: z.array(FlaMediaIdSchema).min(1).max(100).refine(ids => new Set(ids).size === ids.length) }),
+  z.strictObject({ name: z.literal('fla.sequence.import'), ...Scene, expectedRevision: TimeMsSchema,
+    jobId: z.uuid(), sequenceId: z.uuid(), mode: z.enum(['animation', 'images']), animationName: NameSchema.optional(),
+  }).refine(command => command.animationName === undefined || command.mode === 'animation', 'An animation name requires animation mode.'),
   z.strictObject({ name: z.literal('fla.parts.import'), ...Scene, expectedRevision: TimeMsSchema,
     jobId: z.uuid(), previewId: z.uuid(), operationId: z.uuid(), title: NameSchema,
     confirmation: FlaCharacterCreateRequestSchema.shape.confirmation,
@@ -477,6 +481,9 @@ export const DesktopAutomationSocketCommandSchema = z.discriminatedUnion('name',
   z.strictObject({ name: z.literal('fla.inspect.preview'), jobId: z.uuid(),
     candidateId: FlaRenderTargetIdSchema, frameIndex: TimeMsSchema.max(99_999).optional() }),
   z.strictObject({ name: z.literal('fla.inspect.preview.status'), jobId: z.uuid(), previewId: z.uuid() }),
+  z.strictObject({ name: z.literal('fla.inspect.sequence'), jobId: z.uuid(), range: FlaFrameSequenceRangeSchema }),
+  z.strictObject({ name: z.literal('fla.inspect.sequence.status'), jobId: z.uuid(), sequenceId: z.uuid() }),
+  z.strictObject({ name: z.literal('fla.inspect.sequence.cancel'), jobId: z.uuid(), sequenceId: z.uuid() }),
   z.strictObject({ name: z.literal('fla.inspect.parts'), jobId: z.uuid(), candidateId: FlaRenderTargetIdSchema,
     purpose: z.enum(['parts', 'graphic-instance']), frameIndex: TimeMsSchema.max(99_999).optional() }),
   z.strictObject({ name: z.literal('fla.inspect.parts.status'), jobId: z.uuid(), previewId: z.uuid(),
@@ -516,12 +523,22 @@ export const DesktopAutomationAvailabilityContextSchema = z.strictObject({
 });
 export type DesktopAutomationAvailabilityContext = z.infer<typeof DesktopAutomationAvailabilityContextSchema>;
 
+// Filled by Main after checking the inspection-owned sequence. Not part of the socket schema.
+export const DesktopFlaSequenceManifestSchema = z.strictObject({
+  sessionId: FlaFrameSequenceCommitRequestSchema.shape.sessionId,
+  source: FlaFrameSequenceCommitRequestSchema.shape.source,
+  range: FlaFrameSequenceRangeSchema,
+  sequence: FlaFrameSequenceCommitRequestSchema.shape.sequence,
+});
+export type DesktopFlaSequenceManifest = z.infer<typeof DesktopFlaSequenceManifestSchema>;
+
 export const DesktopAutomationRendererRequestSchema = z.object({
   requestId: z.uuid(),
   sessionId: z.uuid(),
   appVersion: z.string(),
   deadlineMs: z.number().int().positive(),
   command: DesktopAutomationCommandSchema,
+  flaSequence: DesktopFlaSequenceManifestSchema.optional(),
 }).strict();
 
 export const DesktopAutomationResultSchema = z.discriminatedUnion('ok', [

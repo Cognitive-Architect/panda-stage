@@ -8,7 +8,7 @@ import {
   DesktopExportCommandSchema, DesktopFrameObservationCommandSchema, DESKTOP_AUTOMATION_MAX_REQUEST_BYTES, DESKTOP_AUTOMATION_PROTOCOL, DESKTOP_AUTOMATION_TIMEOUT_MS,
   DesktopAutomationImportGrantSchema, DesktopAutomationAvailabilityContextSchema, DesktopAutomationSocketCommandSchema, DesktopAutomationRendererResponseSchema,
   DesktopAutomationSocketRequestSchema, type DesktopAutomationAvailabilityContext, type DesktopAutomationRendererRequest,
-  type DesktopAutomationResult, type DesktopAutomationStatus,
+  type DesktopAutomationResult, type DesktopAutomationStatus, type DesktopFlaSequenceManifest,
 } from '../../shared/desktop-automation-api';
 import { z } from 'zod';
 import { ProjectResourceImportChooseResponseSchema, type ProjectResourceImportChooseResponse } from '../../shared/project-resource-import-api';
@@ -73,6 +73,9 @@ function commandAvailability(name: string, context: EditorAvailability, flaAvail
   if (name === 'fla.graphic.import' || name === 'fla.parts.import' || name === 'fla.parts.import.status') return flaAvailable
     ? { status: 'conditional', reason: 'FLA_GRAPHIC_PART_PLAN_REQUIRED' }
     : { status: 'blocked', reason: 'FLA_PART_PREVIEW_UNAVAILABLE' };
+  if (name === 'fla.sequence.import') return flaAvailable
+    ? { status: 'conditional', reason: 'FLA_FRAME_SEQUENCE_REQUIRED' }
+    : { status: 'blocked', reason: 'FLA_FRAME_SEQUENCE_UNAVAILABLE' };
   if (name === 'fla.snapshot.import') return flaAvailable
     ? { status: 'conditional', reason: 'FLA_SNAPSHOT_PREVIEW_REQUIRED' }
     : { status: 'blocked', reason: 'FLA_SNAPSHOT_UNAVAILABLE' };
@@ -147,7 +150,8 @@ export async function startDesktopAutomation(options: {
   const sockets = new Set<Socket>();
   const pending = new Map<string, { socket: Socket; timer: NodeJS.Timeout; senderId: number; deadlineMs: number;
     projectResult?: (result: DesktopAutomationResult) => DesktopAutomationResult; fileCommand?: ScopedFileCommand }>();
-  const flaAvailable = (name: string) => name.startsWith('fla.inspect.parts') || name === 'fla.graphic.import' || name.startsWith('fla.parts.import')
+  const flaAvailable = (name: string) => name.startsWith('fla.inspect.sequence') || name === 'fla.sequence.import'
+    ? options.flaInspection?.hasFrameSequence === true : name.startsWith('fla.inspect.parts') || name === 'fla.graphic.import' || name.startsWith('fla.parts.import')
     ? options.flaInspection?.hasPartPreview === true : name === 'fla.inspect.catalog' || name.startsWith('fla.inspect.preview') || name === 'fla.snapshot.import'
     ? options.flaInspection?.hasSnapshotPreview === true : Boolean(options.flaInspection);
   let status: DesktopAutomationStatus = null;
@@ -261,6 +265,14 @@ export async function startDesktopAutomation(options: {
         else reply(jobs.cancelPreview(command.jobId, command.previewId));
         return;
       }
+      if (command.name === 'fla.inspect.sequence' || command.name === 'fla.inspect.sequence.status' || command.name === 'fla.inspect.sequence.cancel') {
+        const jobs = options.flaInspection;
+        if (!jobs?.hasFrameSequence) reply(failure('UNAVAILABLE', 'The formal FLA frame sequence renderer is unavailable.'));
+        else if (command.name === 'fla.inspect.sequence') reply(jobs.startSequence(command.jobId, command.range));
+        else if (command.name === 'fla.inspect.sequence.status') reply(jobs.sequenceStatus(command.jobId, command.sequenceId));
+        else reply(jobs.cancelSequence(command.jobId, command.sequenceId));
+        return;
+      }
       if (command.name === 'fla.inspect.parts' || command.name === 'fla.inspect.parts.status' || command.name === 'fla.inspect.parts.cancel') {
         const jobs = options.flaInspection;
         if (!jobs?.hasPartPreview) reply(failure('UNAVAILABLE', 'The formal FLA Part preview service is unavailable.'));
@@ -351,6 +363,19 @@ export async function startDesktopAutomation(options: {
           return;
         }
       }
+      if (command.name === 'fla.sequence.import') {
+        if (!options.flaInspection?.hasFrameSequence) {
+          reply(failure('UNAVAILABLE', 'The formal FLA frame sequence renderer is unavailable.'));
+          return;
+        }
+        const manifest = options.flaInspection.sequenceManifest(command.jobId, command.sequenceId);
+        if (!manifest) {
+          reply(failure('NOT_FOUND', 'The verified FLA frame sequence is not ready or has expired.'));
+          return;
+        }
+        dispatch(readyWindow, command, DESKTOP_AUTOMATION_TIMEOUT_MS, undefined, manifest);
+        return;
+      }
       if (command.name === 'fla.snapshot.import') {
         if (!options.flaInspection?.hasSnapshotPreview) {
           reply(failure('UNAVAILABLE', 'The formal FLA snapshot renderer is unavailable.'));
@@ -401,12 +426,12 @@ export async function startDesktopAutomation(options: {
 
       function dispatch(target: BrowserWindow, command: DesktopAutomationRendererRequest['command'],
         timeoutMs = DESKTOP_AUTOMATION_TIMEOUT_MS,
-        projectResult?: (result: DesktopAutomationResult) => DesktopAutomationResult): void {
+        projectResult?: (result: DesktopAutomationResult) => DesktopAutomationResult, flaSequence?: DesktopFlaSequenceManifest): void {
         const requestId = randomUUID();
         const deadlineMs = Date.now() + timeoutMs;
         const timer = setTimeout(() => complete(requestId, command.name === 'asset.delete'
           ? { ok: false, code: 'TIMEOUT', outcomeUnknown: true, message: 'Deletion may have reached disk. Check the saved Project before retrying.' }
-          : command.name === 'fla.snapshot.import' || command.name === 'fla.graphic.import' || command.name === 'fla.parts.import'
+          : command.name === 'fla.snapshot.import' || command.name === 'fla.graphic.import' || command.name === 'fla.parts.import' || command.name === 'fla.sequence.import'
             ? { ok: false, code: 'TIMEOUT', outcomeUnknown: true, recovery: { reason: 'unknown' },
               message: 'The FLA import may have reached disk. Check the saved Project before retrying.' }
             : failure('TIMEOUT', 'The editor did not complete this request in time.')), timeoutMs);
@@ -415,7 +440,7 @@ export async function startDesktopAutomation(options: {
           ...((command.name === 'asset.import' || command.name === 'resource.source') && command.session.sessionId === sessionId ? { fileCommand: command } : {}) });
         try {
           target.webContents.send(IPC_CHANNELS.DESKTOP_AUTOMATION_REQUEST, {
-            requestId, sessionId, deadlineMs, appVersion: options.appVersion, command,
+            requestId, sessionId, deadlineMs, appVersion: options.appVersion, command, ...(flaSequence ? { flaSequence } : {}),
           });
         } catch {
           complete(requestId, failure('UNAVAILABLE', 'The desktop editor window closed.'));

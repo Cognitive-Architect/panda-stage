@@ -1,3 +1,7 @@
+import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
+import { renderFlaFrameSequence } from '../../src/main/ipc/register-fla-frame-sequence-ipc-handlers';
+import { FlaFrameSequenceService } from '../../src/main/services/fla-frame-sequence-service';
+import { FlaFrameSequenceCommitService } from '../../src/main/services/FlaFrameSequenceCommitService';
 import { FlaCharacterCreateService } from '../../src/main/services/FlaCharacterCreateService';
 import { executeDesktopFlaParts, readDesktopFlaPartsImportStatus } from '../../src/renderer/shell/desktopAutomationFlaParts';
 import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
@@ -7,7 +11,7 @@ import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import type { IpcMain } from 'electron';
+import type { BrowserWindow, IpcMain } from 'electron';
 import JSZip from 'jszip';
 import { expect, it, vi } from 'vitest';
 import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
@@ -16,7 +20,7 @@ import { FlaAssetCommitService } from '../../src/main/services/FlaAssetCommitSer
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { AssetCanvasImageService } from '../../src/main/services/AssetCanvasImageService';
 import { readDesktopAssetImage } from '../../src/renderer/shell/desktopAutomationAssetImage';
-import { executeDesktopFlaRaster, executeDesktopFlaSnapshot } from '../../src/renderer/shell/desktopAutomationFlaRaster';
+import { executeDesktopFlaRaster, executeDesktopFlaSnapshot, executeDesktopFlaSequence } from '../../src/renderer/shell/desktopAutomationFlaRaster';
 import { editorProjectStore as store } from '../../src/renderer/stores/EditorProjectStore';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
 import { FlaImportService } from '../../src/main/services/FlaImportService';
@@ -294,6 +298,129 @@ it('discovers the real FLA render target, polls its preview and commits only the
   } finally {
     close();
     parts.close();
+    snapshots.close();
+    store.clear();
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 12_000);
+
+it('prepares a catalog-owned FLA range, cancels without writing, then imports a playable animation through the real CLI', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-cli-sequence-'));
+  const file = path.join(dir, '两帧 原稿.fla');
+  const archive = await JSZip.loadAsync(await readFile('tests/fixtures/fla-object-motion/R06-CHARACTER.fla'));
+  const xml = await archive.file('DOMDocument.xml')!.async('string');
+  archive.file('DOMDocument.xml', xml.replace(/<DOMFrame index="0"[^>]*>[\s\S]*?<\/DOMFrame>/gu,
+    frame => frame + frame.replace('index="0"', 'index="1"')));
+  const source = await archive.generateAsync({ type: 'nodebuffer' });
+  await writeFile(file, source);
+  const manager = {
+    inspect: async (request: FlaWorkerStartRequest): Promise<FlaInspectionIR> => ({
+      source: { format: 'fla', basename: request.source.basename, byteLength: request.source.byteLength, sha256: request.source.sha256,
+        parser: { package: 'lifeart/fla-viewer', entrypoint: 'FLAParser.parse', commit: '048000ccab67469980b8dedd1fc2b65a02d2b164' } },
+      document: { width: 640, height: 480, frameRate: 24, backgroundColor: '#fff' },
+      media: [], timelines: [], compatibility: [], summary: { placedInstanceCount: 1, libraryOnlyMediaCount: 0 },
+    }), cancel: vi.fn(),
+  } as unknown as FlaParserWindowManager;
+  const fla = new FlaImportService(manager);
+  const sourceLookup = { getSource: (id: string) => {
+    const session = fla.getSession(id);
+    return session?.sourceBytes ? { bytes: session.sourceBytes, ...session.ir.source } : null;
+  } };
+  let finishCancelled: (() => void) | undefined;
+  let holdFirst = true;
+  const rasterize = vi.fn(async () => {
+    if (holdFirst) {
+      holdFirst = false;
+      await new Promise<void>(resolve => { finishCancelled = resolve; });
+    }
+    return { pngBytes: encodeRgbaPng({ width: 3, height: 3, data: Buffer.alloc(36, 255) }),
+      width: 3, height: 3, pixelCount: 9 };
+  });
+  const rasterizer = { rasterize, cancel: () => { finishCancelled?.(); return true; }, close: () => undefined };
+  const snapshots = new FlaStaticSnapshotRenderSession({ sourceLookup, rasterizer });
+  const sequenceService = new FlaFrameSequenceService({ rasterizer });
+  const jobs = createDesktopFlaInspectionJobs(fla, snapshots, undefined, {
+    store: sequenceService, render: request => renderFlaFrameSequence({ sequenceService, sourceLookup }, request),
+  });
+  const projects = new ProjectService();
+  const target = await projects.createAt(dir, '逐帧目标', { name: '逐帧目标' });
+  store.open(target.projectRoot, target.project);
+  const before = store.getSnapshot();
+  const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+  const cli = path.resolve('scripts/panda-live.cjs');
+  let dispatchImport: ((value: unknown) => Promise<void>) | undefined;
+  const senderFrame = { routingId: 9 };
+  const sender = { id: 11, mainFrame: senderFrame, isLoadingMainFrame: () => false,
+    send: (_channel: string, raw: unknown) => { void dispatchImport?.(raw); } };
+  const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, userData: dir, cliFile: cli, appVersion: '0.1.0',
+    getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow, flaInspection: jobs });
+  try {
+    const descriptor = (await readdir(dir)).find(name => name.startsWith('desktop-automation-'))!;
+    const run = async (command: string, params: Record<string, unknown>) =>
+      JSON.parse((await exec(process.execPath, [cli, '--session-file', path.join(dir, descriptor), command, JSON.stringify(params)])
+        .catch((error: { stdout: string }) => ({ stdout: error.stdout }))).stdout);
+    const { data: { jobId } } = await run('fla.inspect.start', { sourcePath: file });
+    await vi.waitFor(async () => expect(await run('fla.inspect.status', { jobId }))
+      .toMatchObject({ ok: true, data: { status: 'completed' } }));
+    const { data: { candidates } } = await run('fla.inspect.catalog', { jobId, includeAuthoredStates: false });
+    const scene = candidates.find((entry: { catalogRole: string }) => entry.catalogRole === 'scene').target;
+    expect(scene.frameCount).toBeGreaterThanOrEqual(2);
+    const range = { renderTargetId: scene.renderTargetId, startFrameIndex: 0, endFrameIndex: 1 };
+    expect(await run('fla.inspect.sequence', { jobId, range: { ...range, endFrameIndex: scene.frameCount } }))
+      .toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+    expect(await run('fla.inspect.sequence', { jobId, range: { ...range, renderTargetId: 'fla-render-target-0000000000000000' } }))
+      .toMatchObject({ ok: false, code: 'NOT_FOUND' });
+    const cancelled = (await run('fla.inspect.sequence', { jobId, range })).data.sequenceId;
+    await vi.waitFor(() => expect(rasterize).toHaveBeenCalledOnce());
+    expect(await run('fla.inspect.sequence.cancel', { jobId, sequenceId: cancelled }))
+      .toMatchObject({ ok: true, data: { status: 'cancelled', accepted: true } });
+    const { data: { sessionId } } = await run('session.info', {});
+    const session = { sessionId, projectId: target.project.id, instanceId: store.getProjectInstanceId() };
+    const params = { session, jobId, expectedRevision: 0, mode: 'animation', animationName: '两帧动作' };
+    expect(await run('fla.sequence.import', { ...params, sequenceId: cancelled })).toMatchObject({ ok: false, code: 'NOT_FOUND' });
+    const { data: { sequenceId } } = await run('fla.inspect.sequence', { jobId, range });
+    await vi.waitFor(async () => {
+      const status = await run('fla.inspect.sequence.status', { jobId, sequenceId });
+      expect(status).toMatchObject({ ok: true, data: { status: 'completed', completedFrameCount: 2 } });
+      expect(status.data).not.toHaveProperty('sequence');
+      expect(status.data).not.toHaveProperty('frames');
+    });
+    expect(store.getSnapshot()).toBe(before);
+    const commit = new FlaFrameSequenceCommitService({
+      projectService: projects, sequenceStore: sequenceService, getCurrentProjectSnapshot: () => store.getSnapshot(),
+      getAnimationContext: async (id, renderTargetId) => {
+        const data = fla.getSession(id)?.ir;
+        return data && renderTargetId === scene.renderTargetId ? { source: data.source, target: scene,
+          sourceFps: data.document.frameRate, documentCanvas: { width: data.document.width, height: data.document.height } } : null;
+      },
+    });
+    const doCommit = vi.fn(commit.commit.bind(commit));
+    dispatchImport = async raw => {
+      const request = DesktopAutomationRendererRequestSchema.parse(raw);
+      if (request.command.name !== 'fla.sequence.import') throw new Error('Unexpected command');
+      const result = await executeDesktopFlaSequence(request, request.command, { frameSequenceCommit: doCommit },
+        async () => undefined, () => true);
+      ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, { requestId: request.requestId, result });
+    };
+    expect(await run('fla.sequence.import', { ...params, sequenceId, sequence: {} }))
+      .toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+    expect(await run('fla.sequence.import', { ...params, sequenceId, expectedRevision: 1 }))
+      .toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    expect(doCommit).not.toHaveBeenCalled();
+    const result = await run('fla.sequence.import', { ...params, sequenceId });
+    expect(result).toMatchObject({ ok: true, data: { editorSynced: true, savedRevision: 1, animationId: expect.any(String),
+      frames: [{ frameIndex: 0, assetId: expect.any(String) }, { frameIndex: 1, assetId: expect.any(String) }] } });
+    const reopened = await projects.open(target.projectRoot);
+    expect(reopened.project.animations).toContainEqual(expect.objectContaining({
+      id: result.data.animationId, name: '两帧动作', frames: [expect.anything(), expect.anything()],
+    }));
+    expect(store.getSnapshot()?.project.animations).toEqual(reopened.project.animations);
+    expect(await run('fla.sequence.import', { ...params, sequenceId, expectedRevision: 1 })).toMatchObject({ ok: false, code: 'NOT_FOUND' });
+    expect(doCommit).toHaveBeenCalledOnce();
+    expect(await readFile(file)).toEqual(source);
+  } finally {
+    close();
+    sequenceService.close();
     snapshots.close();
     store.clear();
     await rm(dir, { recursive: true, force: true });

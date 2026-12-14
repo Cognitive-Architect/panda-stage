@@ -83,7 +83,7 @@ import { FlaCharacterCreateService } from './services/FlaCharacterCreateService'
 import { registerFlaCharacterCreateIpcHandlers } from './ipc/register-fla-character-create-ipc-handlers';
 import { FlaFrameSequenceService } from './services/fla-frame-sequence-service';
 import { FlaFrameSequenceCommitService } from './services/FlaFrameSequenceCommitService';
-import { registerFlaFrameSequenceIpcHandlers } from './ipc/register-fla-frame-sequence-ipc-handlers';
+import { registerFlaFrameSequenceIpcHandlers, renderFlaFrameSequence } from './ipc/register-fla-frame-sequence-ipc-handlers';
 import { FlaGraphicInstanceCommitService } from './services/FlaGraphicInstanceCommitService';
 import { registerFlaGraphicInstanceIpcHandlers } from './ipc/register-fla-graphic-instance-ipc-handlers';
 import { ExportPreparationService } from './services/ExportPreparationService';
@@ -813,6 +813,8 @@ async function initialize(): Promise<void> {
   });
   removeFlaSessionReleaseListener = flaImportService.onSessionReleased((sessionId) => {
     flaPartPreviewService?.invalidateSession(sessionId);
+    flaFrameSequenceService?.cancel(sessionId);
+    flaFrameSequenceService?.invalidateSequenceSession(sessionId);
     flaSoundService.cancelPreview(sessionId);
     flaEmbeddedVideoService?.cancelImportsForSession(sessionId);
     flaEmbeddedVideoService?.cancelVideoPreview(sessionId);
@@ -852,16 +854,17 @@ async function initialize(): Promise<void> {
       autosaveService?.getProjectSnapshot(projectRoot) ?? null,
     getAnimationContext: async (sessionId, renderTargetId) => {
       const session = flaImportService.getSession(sessionId);
-      if (!session?.sourceBytes) return null;
-      const catalog = await buildRenderableTargetCatalog(
-        session.sourceBytes,
-        createFlaStaticSnapshotBitmapMediaLookup(session.ir.media),
-        { metadataOnlyBitmaps: Boolean(session.loadMedia) },
-      );
-      if (!catalog.ok) return null;
-      const target = catalog.entries.find(
-        (entry) => entry.target.renderTargetId === renderTargetId,
-      )?.target;
+      const bytes = session?.sourceBytes;
+      if (!session || !bytes) return null;
+      const findTarget = async (includeAuthoredStates: boolean) => {
+        const catalog = await buildRenderableTargetCatalog(
+          bytes,
+          createFlaStaticSnapshotBitmapMediaLookup(session.ir.media),
+          { metadataOnlyBitmaps: Boolean(session.loadMedia), includeAuthoredStates },
+        );
+        return catalog.ok ? catalog.entries.find(entry => entry.target.renderTargetId === renderTargetId)?.target : undefined;
+      };
+      const target = await findTarget(false) ?? await findTarget(true);
       if (!target) return null;
       return {
         source: {
@@ -1022,7 +1025,11 @@ async function initialize(): Promise<void> {
       importAssets: createDesktopAutomationAssetImporter(assetImportService,
         projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null),
       thumbnailGenerator,
-      flaInspection: createDesktopFlaInspectionJobs(flaImportService, flaSnapshotSession, flaPartPreviewService),
+      flaInspection: createDesktopFlaInspectionJobs(flaImportService, flaSnapshotSession, flaPartPreviewService,
+        flaFrameSequenceService ? {
+          store: flaFrameSequenceService,
+          render: renderFlaFrameSequence.bind(null, { sequenceService: flaFrameSequenceService, sourceLookup: flaSessionSourceLookup }),
+        } : undefined),
       frameObservation: createDesktopFrameObservationJobs(exportService,
         projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null, app.getPath('temp')),
       exportJobs: createDesktopExportJobs(exportPreparationService, exportService, startFormalExport,
