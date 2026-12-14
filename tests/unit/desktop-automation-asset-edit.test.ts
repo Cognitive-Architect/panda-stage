@@ -1,5 +1,5 @@
 import { afterEach, expect, it } from 'vitest';
-import { ProjectSchema } from '../../src/domain';
+import { LayerService, ProjectSchema } from '../../src/domain';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { selectionStore } from '../../src/renderer/stores/selectionStore';
@@ -185,6 +185,28 @@ it('refuses a partially blocked whole-Project request but accepts an explicitly 
     .toMatchObject({ ok: true, data: { remainingReferenceCount: 1, changed: true } });
   expect(editorProjectStore.getSnapshot()?.project.shots[0]!.layers.find(item => item.id === IDS.layerAsset)?.source)
     .toEqual({ kind: 'asset', assetId: IDS.assetBg });
+});
+
+it('plans an animation source change with media dependencies, then preserves the editable layer and playback', () => {
+  const base = buildProjectWithAnimation();
+  const project = ProjectSchema.parse({ ...base, animations: [...base.animations,
+    { ...base.animations[0], id: id(410), name: 'Replacement' }] });
+  const placed = new LayerService().createFromAnimation(project, IDS.shot, { animationId: IDS.animation,
+    position: { x: 320, y: 280 }, startTimeMs: 125, playback: { mode: 'loop', endBehavior: 'hold' } });
+  editorProjectStore.open('C:/example/animation.pandastage', placed.project);
+  const before = editorProjectStore.getSnapshot()!;
+  const replacement = { kind: 'animation', animationId: id(410) };
+  const call = (name: string) => execute({ name, expectedRevision: before.revision,
+    session: { sessionId: id(2), projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! },
+    operation: { kind: 'replace-layer-source', targets: [{ shotId: IDS.shot, layerId: placed.layer.id }], replacement } });
+  expect(call('c02.batch.plan')).toMatchObject({ ok: true, data: { dependencyAssetIds: [IDS.assetChar],
+    applied: [{ layerId: placed.layer.id, previous: placed.layer.source, source: replacement }] } });
+  expect(editorProjectStore.getSnapshot()).toBe(before);
+  expect(call('c02.batch')).toMatchObject({ ok: true, data: { appliedCount: 1 } });
+  const layer = editorProjectStore.getSnapshot()!.project.shots[0]!.layers.find(item => item.id === placed.layer.id);
+  expect(layer).toEqual({ ...placed.layer, source: replacement });
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(editorProjectStore.getSnapshot()!.project).toEqual(before.project);
 });
 
 it('keeps indirect animation dependencies and distinguishes a default face replacement from the animation frame', () => {

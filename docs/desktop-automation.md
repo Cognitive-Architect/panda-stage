@@ -225,3 +225,4 @@ For visual reads listed in `capabilities.cliImageOutput`, put `--image-dir <exis
 - `c02.batch` 的 `group-transform` 传明确的镜头和变换选区，`key-values` 区分 SHOT 与 SOURCE 键地址。成功的整体变换、适用属性和预设可用 `repeat.last` 在新选区重复，净零不记录。
 - `c02.timeline` 的 `stretch`、`fill-pattern`、`create-loop`、`expand-loop` 分别处理指定范围、可编辑副本、规则循环和显式展开；使用当前会话和修订。缩短镜头只输出当前范围，保留区仍可恢复，主动删掉的可见段不复活。
 - `c02.controller` 的 `upsert-definition` 和 `c02.skin` 的 `upsert` 使用正式定义与 ID；实例参数、换肤和局部 Bake 继续沿用已有操作。仅由 Bake 写入的轨记录驱动来源，原全域手工轨优先权不变。
+- 跨镜头图层换源用 `c02.batch.plan` 预览 replace-layer-source，图片、视频、动画（含 Graphic）按同类目标替换。核对依赖、源范围、覆盖变化和 skipped，再用 c02.batch 提交。也支持批量变换、属性和 SHOT/SOURCE 键值。

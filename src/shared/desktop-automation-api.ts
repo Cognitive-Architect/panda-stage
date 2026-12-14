@@ -875,6 +875,7 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
 
   // R008 (Q84): Formal Animator commands sharing exact C02 domain services & EditorProjectStore transactions with GUI.
   z.strictObject({ name: z.literal('repeat.last'), ...Scene, expectedRevision: TimeMsSchema }),
+  z.strictObject({ name: z.literal('c02.batch.plan'), ...Scene, expectedRevision: TimeMsSchema, operation: DesktopC02BatchOperationSchema }),
   z.strictObject({ name: z.literal('c02.batch'), ...Scene, expectedRevision: TimeMsSchema, operation: DesktopC02BatchOperationSchema }),
   z.strictObject({ name: z.literal('c02.config'), ...Scene, expectedRevision: TimeMsSchema, operation: DesktopC02ConfigOperationSchema }),
   z.strictObject({ name: z.literal('c02.shared-scene'), ...Scene, expectedRevision: TimeMsSchema, operation: DesktopC02SharedSceneOperationSchema }),

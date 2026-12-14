@@ -1,4 +1,5 @@
 import {
+  collectProjectResourceClosure,
   applyRippleRangeEdit,
   applyBatchKeyframeValueEdit,
   applyGroupSpatialTransform,
@@ -58,6 +59,7 @@ export type DesktopC02Command = Extract<
 export function applyDesktopC02Command(
   project: Project,
   command: DesktopC02Command,
+  assertAssetAvailable: (id: string) => void,
 ): { readonly project: Project; readonly label: string; readonly value: Record<string, unknown> } {
   if (command.name === 'c02.batch') {
     const op = command.operation;
@@ -81,16 +83,32 @@ export function applyDesktopC02Command(
       };
     }
     if (op.kind === 'replace-layer-source') {
+      const dependency = op.replacement.kind === 'animation'
+        ? collectProjectResourceClosure(project, [{ kind: 'animation', id: op.replacement.animationId }])
+        : { assetIds: [op.replacement.assetId], issues: [] };
+      if (dependency.issues.length) throw new Error(dependency.issues.join('；'));
+      dependency.assetIds.forEach(assertAssetAvailable);
       const res = replaceLayerSourceInPlace(project, op.targets, op.replacement, {
         sizeAdaptation: op.sizeAdaptation,
+      });
+      const applied = res.applied.map(({ shotId, layerId }) => {
+        const find = (p: Project) => p.shots.find(shot => shot.id === shotId)!.layers.find(layer => layer.id === layerId)!;
+        const before = find(project);
+        const after = find(res.project);
+        return { shotId, layerId, previous: before.source, source: after.source,
+          previousRange: before.animationSourceRange, range: after.animationSourceRange,
+          scaleX: after.scaleX, scaleY: after.scaleY,
+          transformOverridesChanged: JSON.stringify(before.flaGraphicInstanceTransformOverrides) !==
+            JSON.stringify(after.flaGraphicInstanceTransformOverrides) };
       });
       return {
         project: res.project,
         label: '原位替换图层素材源',
-        value: { kind: op.kind, appliedCount: res.applied.length, skipped: res.skipped },
+        value: { kind: op.kind, appliedCount: applied.length, applied, skipped: res.skipped, dependencyAssetIds: dependency.assetIds },
       };
     }
     if (op.kind === 'replace-audio-source') {
+      assertAssetAvailable(op.replacementAssetId);
       const res = replaceAudioAssetInPlace(project, op.targets, op.replacementAssetId);
       return {
         project: res.project,

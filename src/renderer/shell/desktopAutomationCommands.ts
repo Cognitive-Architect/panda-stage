@@ -564,6 +564,13 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         skippedCount: res.skippedCount,
       });
     }
+    if (command.name === 'c02.batch.plan') {
+      const preview = applyDesktopC02Command(current.project, { ...command, name: 'c02.batch' },
+        id => editorProjectStore.assertAssetNotDeleting(id));
+      const data = { ...preview.value };
+      delete data.eventIds;
+      return { ok: true, data: { ...data, revision: current.revision } };
+    }
     if (
       command.name === 'c02.batch' ||
       command.name === 'c02.config' ||
@@ -577,7 +584,7 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       }
       let appliedLabel = '';
       const change = editorProjectStore.editProjectWithResult(project => {
-        const res = applyDesktopC02Command(project, command);
+        const res = applyDesktopC02Command(project, command, id => editorProjectStore.assertAssetNotDeleting(id));
         appliedLabel = res.label;
         return { project: res.project, label: res.label, value: res.value };
       });
