@@ -1,3 +1,4 @@
+import { applyDesktopBoneKey, applyDesktopMotionPreset, applyDesktopTimelineGap, planDesktopTimelineGap } from './desktopAutomationTimeline';
 import { applyDesktopCameraEdit } from './desktopAutomationCamera';
 import { applyDesktopGraphicEdit } from './desktopAutomationGraphic';
 import { applyDesktopSoundEdit } from './desktopAutomationAudio';
@@ -329,6 +330,28 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
     }
     if (command.name === 'graphic.create' || command.name === 'graphic.edit' || command.name === 'graphic.instance.detach') {
       const change = editorProjectStore.editProjectWithResult(project => applyDesktopGraphicEdit(project, command));
+      return outcome(current.revision, { command: command.name, ...change.value });
+    }
+    if (command.name === 'timeline.gap.plan') return { ok: true, data: { revision: current.revision,
+      ...planDesktopTimelineGap(current.project, command) } };
+    if (command.name === 'timeline.gap.apply') {
+      const change = editorProjectStore.editProjectWithResult(project => applyDesktopTimelineGap(project, command));
+      return outcome(current.revision, { command: command.name, ...change.value });
+    }
+    if (command.name === 'character.bone.keyframe') {
+      const change = editorProjectStore.editProjectWithResult(project => applyDesktopBoneKey(project, command));
+      return outcome(current.revision, { command: command.name, ...change.value });
+    }
+    if (command.name === 'motion-preset.list') {
+      const presets = current.project.userMotionPresets ?? [];
+      const offset = command.offset ?? 0;
+      const end = offset + (command.limit ?? 25);
+      return { ok: true, data: { revision: current.revision, total: presets.length, nextOffset: end < presets.length ? end : null,
+        presets: presets.slice(offset, end).map(entry => ({ id: entry.id, name: entry.name })) } };
+    }
+    if (command.name === 'motion-preset.save' || command.name === 'motion-preset.apply' || command.name === 'motion-preset.rename' ||
+        command.name === 'motion-preset.delete') {
+      const change = editorProjectStore.editProjectWithResult(project => applyDesktopMotionPreset(project, command));
       return outcome(current.revision, { command: command.name, ...change.value });
     }
     if (command.name === 'layer.keyframe') {

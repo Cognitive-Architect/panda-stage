@@ -42,6 +42,10 @@
 - FLA 静态画面：检查完成后，用 `fla.inspect.catalog`（`jobId`，可选 `directory: {search, offset}`）分页发现实际渲染目标。其 `unverified` 只表示识别；用 `fla.inspect.preview`（`jobId / candidateId`，可选零起点 `frameIndex`）启动正式渲染，以 `fla.inspect.preview.status` 或 `fla.inspect.preview.cancel` 和返回的 `previewId` 查询或取消。成功返回正式 PNG 及 `snapshot` 令牌元数据；`fla.snapshot.import` 附这份 `snapshot`、`jobId / previewId / inspectionSessionId` 和实际目标工程的 `session / expectedRevision`，导入为单张素材，不是可编辑 Graphic。只可提交仍保留的最新预览；重新预览或检查会话过期时按错误提示恢复。不在项目中临时放置对象进行预览。
 - 原生 FLA Graphic：选取目录中的场景候选，用 `fla.inspect.parts` 的 `purpose: "graphic-instance"` 准备场景首帧的合法实例；用 `fla.inspect.parts.status` 查询，必要时附 `unitId` 查看单项真实预览，也可用 `fla.inspect.parts.cancel` 取消。把返回的 `plan` 加上明确的 `unitId`，随 `jobId / previewId` 和目标 `session / expectedRevision` 传给 `fla.graphic.import`。不指定 `shotId` 只入库；指定镜头可提供 `startTimeMs`。成功返回原生 `animationId`，放置后还返回 `layerId`。准备已过期则重新准备；不把失败自动降为静态图。
 - 工程图像：`asset.image.read` 传当前工程 `session` 和确切 `assetId`；如果是已支持视频可指定零起点 `sampleIndex`（缺省为首个采样）。返回正式画布读取的实际 `bytesBase64`、尺寸与 MIME 类型，不切换镜头或选区。不把单张图像当作角色或 Graphic 组合画面。
+- 角色装配：原 `character.create` 继续创建整图角色。已有工程素材可用 `character.composite.create` 组合身体、脸部表情和可选张嘴图，或用 `character.parts.create` 组装明确的分件及其源映射。两条命令返回真实 ID，共用原生角色服务和撤销。
+- 骨骼关键帧：`character.bone.keyframe` 以 `shotId / layerId / boneId` 和合法镜头局部帧定位，`edit.kind` 支持 `upsert / move / delete`。遵循与界面相同的骨骼转角限制，不改骨骼静态定义或图层基础姿势。
+- 时间轴留白：先通过 `timeline.gap.plan` 查实际移动、吸附、跳过和不支持的项，`timeline.gap.apply` 用同一参数及 revision 提交。可指定图层、对白范围和共享音频策略；若需要延长镜头，传回计划的确切 `extensionToMs`。沿用现有 Spacer 支持范围。
+- 工程运动预设：用 `motion-preset.save` 保存源图层上已创作的键段或更新指定预设，`motion-preset.list` 查询，`motion-preset.apply` 在指定镜头和图层重用。支持重命名和安全删除；被配方引用时，只有明确要求 `detachRecipeReferences` 才会解除引用。删除预设不移除已应用到镜头的关键帧。
 
 - Graphic：`query` 的 `graphics` 和 `graphic-nodes` 返回已有定义与节点路径。用 `graphic.create` 从指定镜头里已有 Graphic 实例的真实节点提取原生定义，`layer.place` 可放置新定义。`graphic.edit` 明确 `scope: "definition"` 后才编辑共享节点或内帧；只想改某个实例时先 `graphic.instance.detach`，再用它返回的定义 ID。
 - 表演：`layer.keyframe` 使用 `edit` 参数对指定镜头/图层的根轨道使用正式帧格，支持写入、移动、复制、删除和原生缓动/Bézier；写入量是轨道相对变换，不是世界坐标。`camera.edit` 支持相机模式、自动构图设置、手动相机键和正式帧求值。`audio.place` 用已有音频放置 BGM/SFX，`audio.edit` 移动、裁切、调音量，受对白绑定保护。`dialogue.create` 添加正式旁白或角色台词，不自动附加音频。

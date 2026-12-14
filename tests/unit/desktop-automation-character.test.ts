@@ -212,3 +212,22 @@ it('creates editable Parts from registered art with one undo, preserving authore
   expect(editorProjectStore.undo()).toBe(true);
   expect(editorProjectStore.getSnapshot()?.project).toEqual(before.project);
 });
+
+it('edits only the named Bone’s native pose keys with revision protection and one undo per edit', () => {
+  const fixture = buildBoneFixture();
+  const boneId = '13900000-0000-4000-8000-000000000031';
+  const project = withBones(fixture.project, fixture.characterId, [{ id: boneId, parentBoneId: null, restLocal: { x: 0, y: 0, rotationDeg: 0 }, minDeg: -35, maxDeg: 30 }]);
+  const session = open(project);
+  const runBone = (edit: unknown) => run({ name: 'character.bone.keyframe', session,
+    expectedRevision: editorProjectStore.getSnapshot()!.revision, shotId: fixture.shotId, layerId: fixture.layerId, boneId, edit });
+  expect(runBone({ kind: 'upsert', timeMs: 125, values: { 'transform.rotationDeg': 50 } }))
+    .toMatchObject({ ok: true, data: { keyValues: { 'transform.rotationDeg': 30 }, timeDomain: 'shot-local' } });
+  const beforeMove = editorProjectStore.getSnapshot()!;
+  expect(runBone({ kind: 'move', fromTimeMs: 125, toTimeMs: 250 }))
+    .toMatchObject({ ok: true, data: { keyValues: { 'transform.rotationDeg': 30 } } });
+  const layer = editorProjectStore.getSnapshot()?.project.shots.find(shot => shot.id === fixture.shotId)?.layers
+    .find(entry => entry.id === fixture.layerId);
+  expect(layer?.characterBoneBasePose).toBeUndefined();
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(editorProjectStore.getSnapshot()?.project).toEqual(beforeMove.project);
+});

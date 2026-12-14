@@ -34,7 +34,7 @@ function workspace(project?: Project, preferred?: { shotId: string; layerId: str
   const keyframe = (edit: unknown, expectedRevision = snapshot().revision, target = layerId) => execute({
     name: 'layer.keyframe', session, expectedRevision, shotId, layerId: target, edit,
   });
-  return { snapshot, shot, layer, keyframe, shotId, layerId };
+  return { snapshot, shot, layer, keyframe, shotId, layerId, session };
 }
 
 afterEach(() => { editorProjectStore.clear(); });
@@ -181,4 +181,47 @@ it('creates a native root clip on a placed FLA Graphic without editing the share
     .toMatchObject({ x: 490, y: 300 });
   expect(view.snapshot().project.animations).toEqual(placed.project.animations);
   expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+});
+
+it('plans then inserts a native gap without moving the current selection or splitting History', () => {
+  const ctx = workspace();
+  expect(ctx.keyframe({ kind: 'upsert', timeMs: 125, values: { 'transform.offsetX': 57 } }).ok).toBe(true);
+  const before = ctx.snapshot();
+  const params = { session: ctx.session, expectedRevision: before.revision, shotId: ctx.shotId,
+    layerIds: [ctx.layerId], atMs: 125, durationMs: 125 };
+  expect(execute({ name: 'timeline.gap.plan', ...params })).toMatchObject({ ok: true, data: { changedCount: 1, effectiveDeltaMs: 125 } });
+  expect(ctx.snapshot()).toBe(before);
+  expect(execute({ name: 'timeline.gap.apply', ...params })).toMatchObject({ ok: true, data: { changed: true, revision: before.revision + 1 } });
+  expect(ctx.layer().shotMotion?.tracks[0]?.keys).toContainEqual(expect.objectContaining({ timeMs: 250, value: 57 }));
+  expect(shotStore.getCurrentShotId()).toBe(IDS.shot);
+  expect(execute({ name: 'timeline.gap.apply', ...params })).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(ctx.snapshot().project).toEqual(before.project);
+});
+
+it('captures a formal motion preset and applies it to a different shot without changing the original', () => {
+  const base = buildProject();
+  const source = new LayerService().createControl(base, IDS.shot);
+  const two = new ShotService().duplicate(source.project, IDS.shot);
+  const view = workspace(two, { shotId: IDS.shot, layerId: source.layer.id });
+  const target = two.shots.at(-1)!;
+  const targetLayer = target.layers.find(layer => layer.name === source.layer.name)!;
+  expect(view.keyframe({ kind: 'upsert', timeMs: 125, values: { 'transform.offsetX': 75 } }).ok).toBe(true);
+  const run = (name: string, params: Record<string, unknown>) =>
+    execute({ name, session: view.session, expectedRevision: view.snapshot().revision, ...params });
+  const saved = run('motion-preset.save', { shotId: IDS.shot, layerId: source.layer.id, startMs: 0, endMs: 125, title: '滑入' });
+  if (!saved.ok) throw new Error(saved.message);
+  const presetId = saved.data.presetId;
+  expect(execute({ name: 'motion-preset.list', session: view.session })).toMatchObject({
+    ok: true, data: { presets: [{ id: presetId, name: '滑入' }] },
+  });
+  const sourceBefore = view.shot();
+  expect(run('motion-preset.apply', { shotId: target.id, layerId: targetLayer.id, timeMs: 250, presetId }))
+    .toMatchObject({ ok: true, data: { changed: true } });
+  const result = view.snapshot().project.shots.find(shot => shot.id === target.id)!;
+  expect(result.layers.find(layer => layer.id === targetLayer.id)?.shotMotion?.tracks[0]?.keys)
+    .toContainEqual(expect.objectContaining({ timeMs: 375, value: 75 }));
+  expect(view.shot()).toEqual(sourceBefore);
+  expect(run('motion-preset.delete', { presetId })).toMatchObject({ ok: true, data: { changed: true } });
+  expect(view.snapshot().project.shots.find(shot => shot.id === target.id)).toEqual(result);
 });

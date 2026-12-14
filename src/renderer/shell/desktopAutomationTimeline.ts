@@ -1,0 +1,61 @@
+import { CharacterBoneService, LayerMotionService, TimelineEventBatchService, characterBoneTargetRef,
+  deleteUserMotionPreset, renameUserMotionPreset, readTargetAuthoredKeyValues, type Project } from '../../domain';
+import type { DesktopAutomationRendererRequest } from '../../shared/desktop-automation-api';
+
+const bones = new CharacterBoneService();
+const motion = new LayerMotionService();
+const timeline = new TimelineEventBatchService();
+type Command<Name extends DesktopAutomationRendererRequest['command']['name']> = Extract<DesktopAutomationRendererRequest['command'], { name: Name }>;
+
+export function applyDesktopBoneKey(project: Project, command: Command<'character.bone.keyframe'>) {
+  const { shotId, layerId, boneId, edit } = command;
+  const target = { shotId, layerId, boneId };
+  let next: Project;
+  const timeMs = 'toTimeMs' in edit ? edit.toTimeMs : edit.timeMs;
+  if (edit.kind === 'upsert') next = bones.applyBonePose(project, { ...target, timeMs, autoKey: true }, edit.values);
+  else if (edit.kind === 'move') next = bones.retimeBoneKey(project, { ...target, fromTimeMs: edit.fromTimeMs, toTimeMs: timeMs });
+  else next = bones.deleteBoneKey(project, { ...target, timeMs });
+  const tracks = next.shots.find(shot => shot.id === shotId)?.layers.find(layer => layer.id === layerId)?.shotMotion?.tracks ?? [];
+  return { project: next, label: '编辑骨骼关键帧', value: { ...target, timeMs, timeDomain: 'shot-local',
+    keyValues: readTargetAuthoredKeyValues(tracks, characterBoneTargetRef(layerId, boneId), timeMs) } };
+}
+
+export function planDesktopTimelineGap(project: Project, input: Command<'timeline.gap.plan' | 'timeline.gap.apply'>) {
+  const { shotId, layerIds } = input;
+  const shot = project.shots.find(value => value.id === shotId);
+  if (!shot || layerIds?.some(id => !shot.layers.some(layer => layer.id === id))) {
+    throw new Error('The specified Shot or one of its Layers is missing.');
+  }
+  return timeline.planInsertGap(project, input);
+}
+
+export function applyDesktopTimelineGap(project: Project, command: Command<'timeline.gap.apply'>) {
+  const plan = planDesktopTimelineGap(project, command);
+  if (plan.needsShotExtension && command.extensionToMs !== plan.extensionToMs) {
+    throw new Error('Use timeline.gap.plan and specify its exact extensionToMs to extend this Shot.');
+  }
+  const next = timeline.applyInsertGap(project, command, { extensionToMs: command.extensionToMs ?? null });
+  return { project: next, label: '时间轴插入留白', value: { plan } };
+}
+
+export function applyDesktopMotionPreset(project: Project, command: Command<
+  'motion-preset.save' | 'motion-preset.apply' | 'motion-preset.rename' | 'motion-preset.delete'
+>): { project: Project; label: string; value: { presetId: string; layerId?: string } } {
+  switch (command.name) {
+    case 'motion-preset.save': {
+      const next = motion.saveUserMotionPreset(project, { ...command, name: command.title });
+      const id = command.replaceId ?? next.userMotionPresets?.at(-1)?.id;
+      if (!id) throw new Error('The motion preset was not saved.');
+      return { project: next, label: '保存运动预设', value: { presetId: id } };
+    }
+    case 'motion-preset.apply':
+      return { project: motion.applyUserMotionPreset(project, command, command.presetId, { allowOrdinaryRoot: true }),
+        label: '应用运动预设', value: { presetId: command.presetId, layerId: command.layerId } };
+    case 'motion-preset.rename':
+      return { project: renameUserMotionPreset(project, command.presetId, command.title),
+        label: '重命名运动预设', value: { presetId: command.presetId } };
+    case 'motion-preset.delete':
+      return { project: deleteUserMotionPreset(project, command.presetId, command.detachRecipeReferences ?? false),
+        label: '删除运动预设', value: { presetId: command.presetId } };
+  }
+}

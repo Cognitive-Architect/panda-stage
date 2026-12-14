@@ -242,6 +242,13 @@ const CameraMotionPresetSchema = z.strictObject({
   selectedOverrideId: z.uuid().optional(),
 });
 
+const TimelineGapShape = { ...Scene, expectedRevision: TimeMsSchema, shotId: z.uuid(), atMs: TimeMsSchema,
+  durationMs: TimeMsSchema.positive(), layerIds: z.array(z.uuid()).min(1).max(100).optional(),
+  includeDialogueLane: z.boolean().optional(), sharedClipPolicy: z.enum(['split', 'include']).optional() };
+const BoneKeyValuesSchema = z.partialRecord(z.enum(['transform.offsetX', 'transform.offsetY', 'transform.rotationDeg',
+  'transform.scaleX', 'transform.scaleY']), z.number().finite())
+  .refine(values => Object.keys(values).length > 0, 'Provide at least one Bone pose property.');
+
 export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.object({ name: z.literal('state') }).strict(),
   z.strictObject({ name: z.literal('query'), target: QueryTargetSchema }),
@@ -342,6 +349,22 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
       }).refine(patch => Object.values(patch).some(value => value !== undefined), 'Provide an authored transform field.'),
     }),
   ]) }),
+  z.strictObject({ name: z.literal('character.bone.keyframe'), ...GuardedScene, layerId: z.uuid(), boneId: z.uuid(),
+    edit: z.discriminatedUnion('kind', [
+      z.strictObject({ kind: z.literal('upsert'), timeMs: TimeMsSchema, values: BoneKeyValuesSchema }),
+      z.strictObject({ kind: z.literal('move'), fromTimeMs: TimeMsSchema, toTimeMs: TimeMsSchema }),
+      z.strictObject({ kind: z.literal('delete'), timeMs: TimeMsSchema }),
+    ]) }),
+  z.strictObject({ name: z.literal('timeline.gap.plan'), ...TimelineGapShape }),
+  z.strictObject({ name: z.literal('timeline.gap.apply'), ...TimelineGapShape, extensionToMs: TimeMsSchema.nullable().optional() }),
+  z.strictObject({ name: z.literal('motion-preset.list'), ...Scene, offset: TimeMsSchema.optional(),
+    limit: z.number().int().min(1).max(100).optional() }),
+  z.strictObject({ name: z.literal('motion-preset.save'), ...GuardedScene, layerId: z.uuid(), title: NameSchema,
+    startMs: TimeMsSchema, endMs: TimeMsSchema, replaceId: z.uuid().optional() }),
+  z.strictObject({ name: z.literal('motion-preset.apply'), ...GuardedScene, layerId: z.uuid(), timeMs: TimeMsSchema, presetId: z.uuid() }),
+  z.strictObject({ name: z.literal('motion-preset.rename'), ...Scene, expectedRevision: TimeMsSchema, presetId: z.uuid(), title: NameSchema }),
+  z.strictObject({ name: z.literal('motion-preset.delete'), ...Scene, expectedRevision: TimeMsSchema, presetId: z.uuid(),
+    detachRecipeReferences: z.boolean().optional() }),
   z.strictObject({ name: z.literal('layer.keyframe'), ...GuardedScene, layerId: z.uuid(), edit: z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('upsert'), timeMs: TimeMsSchema,
       values: z.partialRecord(TransformAnimationPropertySchema, z.number().finite())
