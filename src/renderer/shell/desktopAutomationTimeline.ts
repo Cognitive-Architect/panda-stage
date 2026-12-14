@@ -1,6 +1,7 @@
 import { applyDiscretePropertyKeyMove, copyDiscretePropertyKeys, pasteDiscretePropertyKeys,
   planDiscretePropertyKeyMove, planDiscretePropertyKeyScale } from '../../domain/services/DiscretePropertyKeyService';
 import { isValidFrameTime } from '../../domain/timeline/frame-grid';
+import { userMotionPresetRange } from '../../domain/user-motion-presets';
 import { characterBoneCompositeKeyTimes, characterBonePoseValues } from '../../domain/services/CharacterBoneService';
 import { applyClipGroupMove, planClipGroupMove } from '../../domain/services/TimelineClipGroupService';
 import { CharacterBoneService, LayerMotionService, TimelineEventBatchService, characterBoneTargetRef,
@@ -100,6 +101,18 @@ export function applyDesktopTimelineGap(project: Project, command: Command<'time
   }
   const next = timeline.applyInsertGap(project, command, { extensionToMs: command.extensionToMs ?? null });
   return { project: next, label: '时间轴插入留白', value: { plan } };
+}
+
+export function planDesktopMotionPreset(project: Project, command: Command<'motion-preset.plan'>) {
+  const { layerId, shotId, presetId, timeMs } = command;
+  const candidate = applyDesktopMotionPreset(project, { ...command, name: 'motion-preset.apply' }).project;
+  const shot = candidate.shots.find(item => item.id === shotId)!;
+  const preset = candidate.userMotionPresets!.find(item => item.id === presetId)!;
+  const range = userMotionPresetRange(preset, timeMs, shot.durationMs);
+  const tracks = shot.layers.find(layer => layer.id === layerId)!.shotMotion!.tracks
+    .filter(track => track.target.kind === 'layer' && preset.tracks.some(item => item.property === track.property))
+    .map(({ property, keys }) => ({ property, keys: keys.filter(key => key.timeMs >= timeMs) }));
+  return { presetId, layerId, shotId, startMs: timeMs, ...range, tracks };
 }
 
 export function applyDesktopMotionPreset(project: Project, command: Command<

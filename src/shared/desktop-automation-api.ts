@@ -746,6 +746,7 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     limit: z.number().int().min(1).max(100).optional() }),
   z.strictObject({ name: z.literal('motion-preset.save'), ...GuardedScene, layerId: z.uuid(), title: NameSchema,
     startMs: TimeMsSchema, endMs: TimeMsSchema, replaceId: z.uuid().optional() }),
+  z.strictObject({ name: z.literal('motion-preset.plan'), ...GuardedScene, layerId: z.uuid(), timeMs: TimeMsSchema, presetId: z.uuid() }),
   z.strictObject({ name: z.literal('motion-preset.apply'), ...GuardedScene, layerId: z.uuid(), timeMs: TimeMsSchema, presetId: z.uuid() }),
   z.strictObject({ name: z.literal('motion-preset.rename'), ...Scene, expectedRevision: TimeMsSchema, presetId: z.uuid(), title: NameSchema }),
   z.strictObject({ name: z.literal('motion-preset.delete'), ...Scene, expectedRevision: TimeMsSchema, presetId: z.uuid(),

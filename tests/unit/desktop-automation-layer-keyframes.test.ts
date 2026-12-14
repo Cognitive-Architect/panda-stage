@@ -230,8 +230,17 @@ it('captures a formal motion preset and applies it to a different shot without c
     ok: true, data: { presets: [{ id: presetId, name: '滑入' }] },
   });
   const sourceBefore = view.shot();
+  const beforePlan = view.snapshot();
+  const placement = { shotId: target.id, layerId: targetLayer.id, timeMs: 250, presetId };
+  expect(run('motion-preset.plan', placement)).toMatchObject({ ok: true, data: {
+    startMs: 250, endMs: 375, restoreAtMs: 417, tracks: expect.arrayContaining([
+      expect.objectContaining({ property: 'transform.offsetX', keys: expect.arrayContaining([
+        expect.objectContaining({ timeMs: 375, value: 75 })]) })]),
+  } });
+  expect(view.snapshot()).toBe(beforePlan);
   expect(run('motion-preset.apply', { shotId: target.id, layerId: targetLayer.id, timeMs: 250, presetId }))
     .toMatchObject({ ok: true, data: { changed: true } });
+  expect(run('motion-preset.plan', placement)).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
   const result = view.snapshot().project.shots.find(shot => shot.id === target.id)!;
   expect(result.layers.find(layer => layer.id === targetLayer.id)?.shotMotion?.tracks[0]?.keys)
     .toContainEqual(expect.objectContaining({ timeMs: 375, value: 75 }));

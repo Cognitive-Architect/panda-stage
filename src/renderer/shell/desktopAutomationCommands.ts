@@ -14,7 +14,7 @@ import { prepareDesktopAssetReplacement } from './desktopAutomationAssetReplacem
 import { applyDesktopEndEffector } from './desktopAutomationEndEffector';
 import { applyDesktopBodyPose, planDesktopBodyPose } from './desktopAutomationBodyPose';
 import { applyDesktopBoneKey, applyDesktopMotionPreset, applyDesktopTimelineGap, planDesktopTimelineGap,
-  planDesktopShift, applyDesktopShift,
+  planDesktopShift, applyDesktopShift, planDesktopMotionPreset,
   applyDesktopTimelineClipGroup, planDesktopTimelineClipGroup, prepareDesktopKeyRetime } from './desktopAutomationTimeline';
 import { applyDesktopCameraEdit } from './desktopAutomationCamera';
 import { applyDesktopGraphicEdit } from './desktopAutomationGraphic';
@@ -490,6 +490,8 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       const change = editorProjectStore.editProjectWithResult(project => applyDesktopBoneKey(project, command));
       return outcome(current.revision, { command: command.name, ...change.value });
     }
+    if (command.name === 'motion-preset.plan') return { ok: true, data: { revision: current.revision,
+      ...planDesktopMotionPreset(current.project, command) } };
     if (command.name === 'motion-preset.list') {
       const presets = current.project.userMotionPresets ?? [];
       const offset = command.offset ?? 0;
