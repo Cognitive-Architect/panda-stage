@@ -313,6 +313,21 @@ export function scanAssetReferences(
 
   project.shots.forEach((shot, shotIndex) => {
     scanPartAttachments(shot.timelineEvents, `shots[${shotIndex}]`, `镜头“${shot.name}”`);
+    if (shot.retainedBeyondDuration?.timelineEvents.length) {
+      scanPartAttachments(
+        shot.retainedBeyondDuration.timelineEvents,
+        `shots[${shotIndex}].retainedBeyondDuration`,
+        `镜头“${shot.name}”保留区`,
+      );
+    }
+    shot.retainedBeyondDuration?.audioClips.forEach((clip, clipIndex) => {
+      if (clip.assetId !== assetId) return;
+      references.push({
+        kind: 'audio-clip',
+        path: `shots[${shotIndex}].retainedBeyondDuration.audioClips[${clipIndex}].assetId`,
+        label: `镜头“${shot.name}”保留区音频“${clip.name}”`,
+      });
+    });
     shot.layers.forEach((layer, layerIndex) => {
       scanPartInstance(layer, `shots[${shotIndex}].layers[${layerIndex}]`, `镜头“${shot.name}”`);
       if (layer.source.kind === 'video') {
@@ -781,6 +796,20 @@ export function scanExpressionReferences(
         label: `镜头“${shot.name}”的表情切换事件`,
       });
     });
+    shot.retainedBeyondDuration?.timelineEvents.forEach((event, eventIndex) => {
+      if (
+        event.type !== 'expression' ||
+        event.expressionId !== expressionId ||
+        !characterLayerIds.has(event.layerId)
+      ) {
+        return;
+      }
+      references.push({
+        kind: 'timeline-expression-event',
+        path: `shots[${shotIndex}].retainedBeyondDuration.timelineEvents[${eventIndex}].expressionId`,
+        label: `镜头“${shot.name}”保留区的表情切换事件`,
+      });
+    });
   });
   project.shotTemplates?.forEach((template, templateIndex) => {
     const characterLayerIds = new Set<string>();
@@ -845,6 +874,20 @@ export function scanCharacterActionReferences(
         kind: 'timeline-character-action-event',
         path: `shots[${shotIndex}].timelineEvents[${eventIndex}].actionId`,
         label: `镜头“${shot.name}”中的角色动作段`,
+      });
+    });
+    shot.retainedBeyondDuration?.timelineEvents.forEach((event, eventIndex) => {
+      if (
+        event.type !== 'character-action' ||
+        event.actionId !== actionId ||
+        !characterLayerIds.has(event.layerId)
+      ) {
+        return;
+      }
+      references.push({
+        kind: 'timeline-character-action-event',
+        path: `shots[${shotIndex}].retainedBeyondDuration.timelineEvents[${eventIndex}].actionId`,
+        label: `镜头“${shot.name}”保留区的角色动作段`,
       });
     });
   });

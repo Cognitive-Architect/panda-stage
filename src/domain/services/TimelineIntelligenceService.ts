@@ -52,6 +52,8 @@ export interface RippleRangeEditInput {
   /** Optional already-moved IDs to prevent double-shifting anchored items. */
   readonly alreadyMovedEventIds?: ReadonlySet<string>;
   readonly alreadyMovedDialogueIds?: ReadonlySet<string>;
+  /** R004: Dialogue anchor IDs already owned by `followDialogueAnchors` (motion + camera keys). */
+  readonly alreadyMovedAnchorIds?: ReadonlySet<string>;
 }
 
 export interface RippleRangeEditResult {
@@ -316,6 +318,12 @@ export function applyRippleRangeEdit(
   if (includeCamera && shot.camera) {
     const nextCamKeys = shot.camera.keys
       .filter((key) => {
+        if (key.dialogueAnchorId && input.alreadyMovedAnchorIds?.has(key.dialogueAnchorId)) {
+          return true;
+        }
+        if (input.action === 'close-gap' && key.timeMs > 0 && key.timeMs >= startMs && key.timeMs < endMs) {
+          throw new Error(`区间 [${startMs}ms, ${endMs}ms] 内存在相机关键帧，不能直接闭合空隙。`);
+        }
         if (input.action === 'delete-range' && key.timeMs > 0 && key.timeMs >= startMs && key.timeMs < endMs) {
           return false;
         }
@@ -323,6 +331,9 @@ export function applyRippleRangeEdit(
       })
       .map((key) => {
         if (key.timeMs === 0) return key;
+        if (key.dialogueAnchorId && input.alreadyMovedAnchorIds?.has(key.dialogueAnchorId)) {
+          return key;
+        }
         if (input.action === 'insert-gap' && key.timeMs >= startMs) {
           movedCameraKeys += 1;
           return { ...key, timeMs: quantizeFrame(key.timeMs + deltaMs) };
@@ -334,6 +345,15 @@ export function applyRippleRangeEdit(
         return key;
       })
       .sort((a, b) => a.timeMs - b.timeMs);
+
+    // R004: Never silently deduplicate/drop colliding camera keyframes!
+    for (let i = 1; i < nextCamKeys.length; i += 1) {
+      if (nextCamKeys[i]!.timeMs === nextCamKeys[i - 1]!.timeMs) {
+        throw new Error(
+          `相机关键帧在 ${nextCamKeys[i]!.timeMs}ms 发生同帧碰撞，操作已中止以保护原有关键帧。`,
+        );
+      }
+    }
 
     const nextOverrides = shot.camera.overrides
       ?.filter((override) => {
@@ -374,6 +394,10 @@ export function applyRippleRangeEdit(
             nextKeys.push(key);
             continue;
           }
+          if (key.dialogueAnchorId && input.alreadyMovedAnchorIds?.has(key.dialogueAnchorId)) {
+            nextKeys.push(key);
+            continue;
+          }
           if (input.action === 'insert-gap') {
             if (key.timeMs >= startMs) {
               movedMotionKeys += 1;
@@ -397,12 +421,16 @@ export function applyRippleRangeEdit(
         }
         if (!trackChanged) return track;
         layerChanged = true;
-        // Deduplicate any collided timestamp keeping the earlier key
-        const byTime = new Map<number, AnimationKey>();
-        for (const k of nextKeys.sort((a, b) => a.timeMs - b.timeMs)) {
-          if (!byTime.has(k.timeMs)) byTime.set(k.timeMs, k);
+        // R004: Detect timestamp collision explicitly — NEVER silently drop keys!
+        const sorted = [...nextKeys].sort((a, b) => a.timeMs - b.timeMs);
+        for (let i = 1; i < sorted.length; i += 1) {
+          if (sorted[i]!.timeMs === sorted[i - 1]!.timeMs) {
+            throw new Error(
+              `动作关键帧在 ${sorted[i]!.timeMs}ms 发生同帧碰撞，操作已中止以保护原有关键帧。`,
+            );
+          }
         }
-        return { ...track, keys: [...byTime.values()] };
+        return { ...track, keys: sorted };
       });
       if (layerChanged) {
         nextShotMotion = { ...layer.shotMotion, tracks: nextTracks };
@@ -412,7 +440,16 @@ export function applyRippleRangeEdit(
     let nextDepthKeys = layer.depthKeys;
     if (layer.depthKeys?.length) {
       const mapped = layer.depthKeys
-        .filter((k) => !(input.action === 'delete-range' && k.timeMs >= startMs && k.timeMs < endMs))
+        .filter((k) => {
+          if (input.action === 'close-gap' && k.timeMs >= startMs && k.timeMs < endMs) {
+            throw new Error(`区间 [${startMs}ms, ${endMs}ms] 内存在景深关键帧，不能直接闭合空隙。`);
+          }
+          if (input.action === 'delete-range' && k.timeMs >= startMs && k.timeMs < endMs) {
+            layerChanged = true;
+            return false;
+          }
+          return true;
+        })
         .map((k) => {
           if (input.action === 'insert-gap' && k.timeMs >= startMs) {
             layerChanged = true;
@@ -423,14 +460,29 @@ export function applyRippleRangeEdit(
             return { ...k, timeMs: quantizeFrame(k.timeMs + deltaMs) };
           }
           return k;
-        });
+        })
+        .sort((a, b) => a.timeMs - b.timeMs);
+      for (let i = 1; i < mapped.length; i += 1) {
+        if (mapped[i]!.timeMs === mapped[i - 1]!.timeMs) {
+          throw new Error(`景深关键帧在 ${mapped[i]!.timeMs}ms 发生同帧碰撞。`);
+        }
+      }
       nextDepthKeys = mapped.length > 0 ? (mapped as typeof layer.depthKeys) : undefined;
     }
 
     let nextParentKeys = layer.parentKeys;
     if (layer.parentKeys?.length) {
       const mapped = layer.parentKeys
-        .filter((k) => !(input.action === 'delete-range' && k.timeMs >= startMs && k.timeMs < endMs))
+        .filter((k) => {
+          if (input.action === 'close-gap' && k.timeMs >= startMs && k.timeMs < endMs) {
+            throw new Error(`区间 [${startMs}ms, ${endMs}ms] 内存在父级切换关键帧，不能直接闭合空隙。`);
+          }
+          if (input.action === 'delete-range' && k.timeMs >= startMs && k.timeMs < endMs) {
+            layerChanged = true;
+            return false;
+          }
+          return true;
+        })
         .map((k) => {
           if (input.action === 'insert-gap' && k.timeMs >= startMs) {
             layerChanged = true;
@@ -441,8 +493,105 @@ export function applyRippleRangeEdit(
             return { ...k, timeMs: quantizeFrame(k.timeMs + deltaMs) };
           }
           return k;
-        });
+        })
+        .sort((a, b) => a.timeMs - b.timeMs);
+      for (let i = 1; i < mapped.length; i += 1) {
+        if (mapped[i]!.timeMs === mapped[i - 1]!.timeMs) {
+          throw new Error(`父级关键帧在 ${mapped[i]!.timeMs}ms 发生同帧碰撞。`);
+        }
+      }
       nextParentKeys = mapped.length > 0 ? mapped : undefined;
+    }
+
+    // R004: Ripple controllerTracks & controllerUnboundRanges
+    let nextControllerTracks = layer.controllerTracks;
+    if (layer.controllerTracks?.length) {
+      let ctrlTrackChanged = false;
+      const mappedTracks = layer.controllerTracks.map((track) => {
+        let trackDirty = false;
+        const nextKeys = track.keys
+          .filter((k) => {
+            if (input.action === 'close-gap' && k.timeMs > 0 && k.timeMs >= startMs && k.timeMs < endMs) {
+              throw new Error(`区间 [${startMs}ms, ${endMs}ms] 内存在控制器关键帧，不能直接闭合空隙。`);
+            }
+            if (input.action === 'delete-range' && k.timeMs > 0 && k.timeMs >= startMs && k.timeMs < endMs) {
+              trackDirty = true;
+              return false;
+            }
+            return true;
+          })
+          .map((k) => {
+            if (k.timeMs === 0) return k;
+            if (input.action === 'insert-gap' && k.timeMs >= startMs) {
+              movedMotionKeys += 1;
+              trackDirty = true;
+              return { ...k, timeMs: quantizeFrame(k.timeMs + deltaMs) };
+            }
+            if (input.action !== 'insert-gap' && k.timeMs >= endMs) {
+              movedMotionKeys += 1;
+              trackDirty = true;
+              return { ...k, timeMs: quantizeFrame(k.timeMs + deltaMs) };
+            }
+            return k;
+          })
+          .sort((a, b) => a.timeMs - b.timeMs);
+        for (let i = 1; i < nextKeys.length; i += 1) {
+          if (nextKeys[i]!.timeMs === nextKeys[i - 1]!.timeMs) {
+            throw new Error(`控制器关键帧在 ${nextKeys[i]!.timeMs}ms 发生同帧碰撞。`);
+          }
+        }
+        if (!trackDirty) return track;
+        ctrlTrackChanged = true;
+        return { ...track, keys: nextKeys };
+      });
+      if (ctrlTrackChanged) {
+        layerChanged = true;
+        nextControllerTracks = mappedTracks;
+      }
+    }
+
+    let nextUnboundRanges = layer.controllerUnboundRanges;
+    if (layer.controllerUnboundRanges?.length) {
+      let unboundChanged = false;
+      const mappedRanges: NonNullable<typeof layer.controllerUnboundRanges> = [];
+      for (const range of layer.controllerUnboundRanges) {
+        if (input.action === 'insert-gap') {
+          if (range.startMs >= startMs) {
+            unboundChanged = true;
+            mappedRanges.push({
+              ...range,
+              startMs: range.startMs + deltaMs,
+              endMs: range.endMs + deltaMs,
+            });
+          } else if (range.endMs > startMs) {
+            unboundChanged = true;
+            mappedRanges.push({ ...range, endMs: range.endMs + deltaMs });
+          } else {
+            mappedRanges.push(range);
+          }
+        } else if (range.endMs <= startMs) {
+          mappedRanges.push(range);
+        } else if (range.startMs >= endMs) {
+          unboundChanged = true;
+          mappedRanges.push({
+            ...range,
+            startMs: range.startMs + deltaMs,
+            endMs: range.endMs + deltaMs,
+          });
+        } else if (input.action === 'delete-range' && range.startMs >= startMs && range.endMs <= endMs) {
+          unboundChanged = true;
+        } else if (input.action === 'delete-range') {
+          unboundChanged = true;
+          const nextEnd = Math.max(range.startMs + 1, range.endMs + deltaMs);
+          mappedRanges.push({ ...range, endMs: nextEnd });
+        } else {
+          mappedRanges.push(range);
+        }
+      }
+      if (unboundChanged) {
+        layerChanged = true;
+        nextUnboundRanges = mappedRanges.length > 0 ? mappedRanges : undefined;
+      }
     }
 
     if (!layerChanged) return layer;
@@ -452,6 +601,10 @@ export function applyRippleRangeEdit(
     else delete copy.depthKeys;
     if (nextParentKeys) copy.parentKeys = nextParentKeys;
     else delete copy.parentKeys;
+    if (nextControllerTracks) copy.controllerTracks = nextControllerTracks;
+    else delete copy.controllerTracks;
+    if (nextUnboundRanges) copy.controllerUnboundRanges = nextUnboundRanges;
+    else delete copy.controllerUnboundRanges;
     return copy;
   });
 
@@ -468,6 +621,8 @@ export function applyRippleRangeEdit(
         ...(l.shotMotion?.tracks.flatMap((t) => t.keys.map((k) => k.timeMs)) ?? []),
         ...(l.depthKeys?.map((k) => k.timeMs) ?? []),
         ...(l.parentKeys?.map((k) => k.timeMs) ?? []),
+        ...(l.controllerTracks?.flatMap((t) => t.keys.map((k) => k.timeMs)) ?? []),
+        ...(l.controllerUnboundRanges?.map((r) => r.endMs) ?? []),
       ]),
     );
     nextDurationMs = Math.max(contentMax, shot.durationMs + deltaMs);
@@ -533,19 +688,24 @@ export function rippleAdjustDialogueDuration(
 
   const oldEndMs = dialogue.endMs;
 
-  // Identify event IDs anchored to this dialogue's end edge so we NEVER move them twice!
+  // R004: Identify ALL anchors bound to this dialogue (event, layer-motion, AND camera)
+  // so neither ripple nor anchor-follow ever moves any anchored target twice!
   const anchoredEventIds = new Set<string>();
+  const anchoredIds = new Set<string>();
   for (const anchor of shot.dialogueAnchors ?? []) {
-    if (anchor.dialogueId === dialogue.id && anchor.target.kind === 'event') {
-      anchoredEventIds.add(anchor.target.eventId);
+    if (anchor.dialogueId === dialogue.id) {
+      anchoredIds.add(anchor.id);
+      if (anchor.target.kind === 'event') {
+        anchoredEventIds.add(anchor.target.eventId);
+      }
     }
   }
 
   let working = project;
   let protectedBgmIds: readonly string[] = [];
 
-  // When extending (deltaMs > 0), ripple subsequent content FIRST (excluding anchored events)
-  // so downstream events clear space before anchored events slide forward!
+  // When extending (deltaMs > 0), ripple subsequent content FIRST (excluding all anchored items)
+  // so downstream content clears space before anchored targets slide forward once!
   if ((input.rippleSubsequent ?? true) && deltaMs > 0) {
     const rippled = applyRippleRangeEdit(
       working,
@@ -557,6 +717,7 @@ export function rippleAdjustDialogueDuration(
         protectBgm: input.protectBgm ?? true,
         alreadyMovedEventIds: anchoredEventIds,
         alreadyMovedDialogueIds: new Set([dialogue.id]),
+        alreadyMovedAnchorIds: anchoredIds,
       },
       now,
     );
@@ -598,7 +759,7 @@ export function rippleAdjustDialogueDuration(
     updatedAt: now().toISOString(),
   });
 
-  // When shortening (deltaMs < 0), anchored events moved left first; now ripple subsequent content left!
+  // When shortening (deltaMs < 0), anchored targets moved left first; now ripple subsequent content left!
   if ((input.rippleSubsequent ?? true) && deltaMs < 0) {
     const rippled = applyRippleRangeEdit(
       working,
@@ -610,6 +771,7 @@ export function rippleAdjustDialogueDuration(
         protectBgm: input.protectBgm ?? true,
         alreadyMovedEventIds: anchoredEventIds,
         alreadyMovedDialogueIds: new Set([dialogue.id]),
+        alreadyMovedAnchorIds: anchoredIds,
       },
       now,
     );
@@ -1117,6 +1279,13 @@ export function applyRecurringPerformanceRule(
  * - When re-extending: retained content that now fits within `newDurationMs` is
  *   automatically restored at its exact original timestamps!
  */
+export interface RetainedRestoreConflict {
+  readonly kind: 'motion-key' | 'camera-key' | 'depth-key' | 'parent-key' | 'controller-key';
+  readonly timeMs: number;
+  readonly layerId?: string;
+  readonly reason: string;
+}
+
 export function resizeShotDurationNonDestructive(
   rawProject: Project,
   shotId: string,
@@ -1126,6 +1295,7 @@ export function resizeShotDurationNonDestructive(
   readonly project: Project;
   readonly retainedCount: number;
   readonly restoredCount: number;
+  readonly restoreConflicts: readonly RetainedRestoreConflict[];
 } {
   const project = ProjectSchema.parse(rawProject);
   const shot = project.shots.find((candidate) => candidate.id === shotId);
@@ -1153,59 +1323,99 @@ export function resizeShotDurationNonDestructive(
 
   let retainedCount = 0;
   let restoredCount = 0;
+  const restoreConflicts: RetainedRestoreConflict[] = [];
 
-  // Combine active + retained, then partition cleanly by `newDurationMs`
+  // R005: Merge active + retained events by ID (original retained full-range wins for straddling items)
+  // so straddling events KEEP their valid in-range [startMs, newDurationMs] performance while
+  // retaining the full original [startMs, originalEndMs] range for lossless restoration!
+  const retainedEventById = new Map<string, TimelineEvent>(
+    existingRetained.timelineEvents.map((e) => [e.id, e]),
+  );
   const activeEvents: TimelineEvent[] = [];
   const nextRetainedEvents: TimelineEvent[] = [];
+  const handledEventIds = new Set<string>();
 
-  for (const event of shot.timelineEvents) {
-    if (event.endMs <= newDurationMs) {
-      activeEvents.push(event);
-    } else if (
-      event.type === 'character-action' &&
-      event.loop &&
-      event.startMs < newDurationMs
-    ) {
-      // Looping rule adapts cleanly to shortened range
-      activeEvents.push({ ...event, endMs: newDurationMs });
+  for (const activeEvent of shot.timelineEvents) {
+    const fullEvent = retainedEventById.get(activeEvent.id) ?? activeEvent;
+    handledEventIds.add(fullEvent.id);
+    if (fullEvent.endMs <= newDurationMs) {
+      if (retainedEventById.has(fullEvent.id)) restoredCount += 1;
+      activeEvents.push(fullEvent);
+    } else if (fullEvent.startMs < newDurationMs) {
+      activeEvents.push({ ...fullEvent, endMs: newDurationMs });
+      if (!retainedEventById.has(fullEvent.id)) retainedCount += 1;
+      nextRetainedEvents.push(fullEvent);
     } else {
-      retainedCount += 1;
-      nextRetainedEvents.push(event);
+      if (!retainedEventById.has(fullEvent.id)) retainedCount += 1;
+      nextRetainedEvents.push(fullEvent);
     }
   }
-
-  for (const event of existingRetained.timelineEvents) {
-    if (event.endMs <= newDurationMs) {
+  for (const retainedEvent of existingRetained.timelineEvents) {
+    if (handledEventIds.has(retainedEvent.id)) continue;
+    if (retainedEvent.endMs <= newDurationMs) {
       restoredCount += 1;
-      activeEvents.push(event);
+      activeEvents.push(retainedEvent);
+    } else if (retainedEvent.startMs < newDurationMs) {
+      restoredCount += 1;
+      activeEvents.push({ ...retainedEvent, endMs: newDurationMs });
+      nextRetainedEvents.push(retainedEvent);
     } else {
-      nextRetainedEvents.push(event);
+      nextRetainedEvents.push(retainedEvent);
     }
   }
 
+  // R005: Same lossless straddling handling for AudioClips!
+  const retainedAudioById = new Map<string, AudioClip>(
+    existingRetained.audioClips.map((c) => [c.id, c]),
+  );
   const activeAudio: AudioClip[] = [];
   const nextRetainedAudio: AudioClip[] = [];
-  for (const clip of shot.audioClips) {
-    if (clip.endMs <= newDurationMs) activeAudio.push(clip);
-    else {
-      retainedCount += 1;
-      nextRetainedAudio.push(clip);
+  const handledAudioIds = new Set<string>();
+
+  for (const activeClip of shot.audioClips) {
+    const fullClip = retainedAudioById.get(activeClip.id) ?? activeClip;
+    handledAudioIds.add(fullClip.id);
+    if (fullClip.endMs <= newDurationMs) {
+      if (retainedAudioById.has(fullClip.id)) restoredCount += 1;
+      activeAudio.push(fullClip);
+    } else if (fullClip.startMs < newDurationMs) {
+      activeAudio.push({ ...fullClip, endMs: newDurationMs });
+      if (!retainedAudioById.has(fullClip.id)) retainedCount += 1;
+      nextRetainedAudio.push(fullClip);
+    } else {
+      if (!retainedAudioById.has(fullClip.id)) retainedCount += 1;
+      nextRetainedAudio.push(fullClip);
     }
   }
-  for (const clip of existingRetained.audioClips) {
-    if (clip.endMs <= newDurationMs) {
+  for (const retainedClip of existingRetained.audioClips) {
+    if (handledAudioIds.has(retainedClip.id)) continue;
+    if (retainedClip.endMs <= newDurationMs) {
       restoredCount += 1;
-      activeAudio.push(clip);
+      activeAudio.push(retainedClip);
+    } else if (retainedClip.startMs < newDurationMs) {
+      restoredCount += 1;
+      activeAudio.push({ ...retainedClip, endMs: newDurationMs });
+      nextRetainedAudio.push(retainedClip);
     } else {
-      nextRetainedAudio.push(clip);
+      nextRetainedAudio.push(retainedClip);
     }
   }
 
   const nextRetainedMotionKeys = [...existingRetained.motionKeys];
   const restoredMotionKeyIndices = new Set<number>();
+  const existingRetainedDepth = existingRetained.depthKeys ?? [];
+  const nextRetainedDepthKeys = [...existingRetainedDepth];
+  const restoredDepthIndices = new Set<number>();
+  const existingRetainedParent = existingRetained.parentKeys ?? [];
+  const nextRetainedParentKeys = [...existingRetainedParent];
+  const restoredParentIndices = new Set<number>();
+  const existingRetainedController = existingRetained.controllerKeys ?? [];
+  const nextRetainedControllerKeys = [...existingRetainedController];
+  const restoredControllerIndices = new Set<number>();
+
   const nextLayers = shot.layers.map((layer) => {
     let motion = layer.shotMotion;
-    let changed = false;
+    let layerChanged = false;
 
     if (motion) {
       const nextTracks = motion.tracks.map((track) => {
@@ -1215,7 +1425,7 @@ export function resizeShotDurationNonDestructive(
             kept.push(key);
           } else {
             retainedCount += 1;
-            changed = true;
+            layerChanged = true;
             nextRetainedMotionKeys.push({
               layerId: layer.id,
               target: track.target,
@@ -1224,7 +1434,6 @@ export function resizeShotDurationNonDestructive(
             });
           }
         }
-        // Restore retained keys for this track
         existingRetained.motionKeys.forEach((entry, idx) => {
           if (
             entry.layerId === layer.id &&
@@ -1232,10 +1441,18 @@ export function resizeShotDurationNonDestructive(
             sameTargetRef(entry.target, track.target) &&
             entry.key.timeMs <= newDurationMs
           ) {
-            restoredMotionKeyIndices.add(idx);
-            restoredCount += 1;
-            changed = true;
-            if (!kept.some((k) => k.timeMs === entry.key.timeMs)) {
+            if (kept.some((k) => k.timeMs === entry.key.timeMs)) {
+              // R005: Preserve conflict in retained store instead of silently dropping!
+              restoreConflicts.push({
+                kind: 'motion-key',
+                layerId: layer.id,
+                timeMs: entry.key.timeMs,
+                reason: `动作轨 ${track.property} 在 ${entry.key.timeMs}ms 已有新关键帧，原保留关键帧已留存待处理。`,
+              });
+            } else {
+              restoredMotionKeyIndices.add(idx);
+              restoredCount += 1;
+              layerChanged = true;
               kept.push(entry.key);
             }
           }
@@ -1243,16 +1460,145 @@ export function resizeShotDurationNonDestructive(
         kept.sort((a, b) => a.timeMs - b.timeMs);
         return { ...track, keys: kept };
       });
-      if (changed) motion = { ...motion, tracks: nextTracks };
+      if (layerChanged) motion = { ...motion, tracks: nextTracks };
     }
 
-    return changed && motion ? { ...layer, shotMotion: motion } : layer;
+    // R005: Retain & restore depthKeys
+    let nextDepthKeys = layer.depthKeys;
+    if (layer.depthKeys?.length || existingRetainedDepth.some((e) => e.layerId === layer.id)) {
+      const keptDepth = [...(layer.depthKeys ?? [])].filter((k) => {
+        if (k.timeMs <= newDurationMs) return true;
+        retainedCount += 1;
+        layerChanged = true;
+        nextRetainedDepthKeys.push({ layerId: layer.id, key: k });
+        return false;
+      });
+      existingRetainedDepth.forEach((entry, idx) => {
+        if (entry.layerId !== layer.id || entry.key.timeMs > newDurationMs) return;
+        if (keptDepth.some((k) => k.timeMs === entry.key.timeMs)) {
+          restoreConflicts.push({
+            kind: 'depth-key',
+            layerId: layer.id,
+            timeMs: entry.key.timeMs,
+            reason: `景深轨在 ${entry.key.timeMs}ms 已有新关键帧，原保留关键帧已留存待处理。`,
+          });
+        } else {
+          restoredDepthIndices.add(idx);
+          restoredCount += 1;
+          layerChanged = true;
+          keptDepth.push(entry.key);
+        }
+      });
+      keptDepth.sort((a, b) => a.timeMs - b.timeMs);
+      nextDepthKeys = keptDepth.length > 0 ? (keptDepth as typeof layer.depthKeys) : undefined;
+    }
+
+    // R005: Retain & restore parentKeys
+    let nextParentKeys = layer.parentKeys;
+    if (layer.parentKeys?.length || existingRetainedParent.some((e) => e.layerId === layer.id)) {
+      const keptParent = [...(layer.parentKeys ?? [])].filter((k) => {
+        if (k.timeMs <= newDurationMs) return true;
+        retainedCount += 1;
+        layerChanged = true;
+        nextRetainedParentKeys.push({ layerId: layer.id, key: k });
+        return false;
+      });
+      existingRetainedParent.forEach((entry, idx) => {
+        if (entry.layerId !== layer.id || entry.key.timeMs > newDurationMs) return;
+        if (keptParent.some((k) => k.timeMs === entry.key.timeMs)) {
+          restoreConflicts.push({
+            kind: 'parent-key',
+            layerId: layer.id,
+            timeMs: entry.key.timeMs,
+            reason: `父级轨在 ${entry.key.timeMs}ms 已有新关键帧，原保留关键帧已留存待处理。`,
+          });
+        } else {
+          restoredParentIndices.add(idx);
+          restoredCount += 1;
+          layerChanged = true;
+          keptParent.push(entry.key);
+        }
+      });
+      keptParent.sort((a, b) => a.timeMs - b.timeMs);
+      nextParentKeys = keptParent.length > 0 ? keptParent : undefined;
+    }
+
+    // R005: Retain & restore controllerTracks keys
+    let nextControllerTracks = layer.controllerTracks;
+    if (layer.controllerTracks?.length) {
+      let ctrlDirty = false;
+      const mappedCtrl = layer.controllerTracks.map((track) => {
+        const keptCtrl = track.keys.filter((k) => {
+          if (k.timeMs <= newDurationMs) return true;
+          retainedCount += 1;
+          ctrlDirty = true;
+          nextRetainedControllerKeys.push({
+            layerId: layer.id,
+            controllerId: track.controllerId,
+            axis: track.axis,
+            key: k,
+          });
+          return false;
+        });
+        existingRetainedController.forEach((entry, idx) => {
+          if (
+            entry.layerId !== layer.id ||
+            entry.controllerId !== track.controllerId ||
+            (entry.axis !== undefined && entry.axis !== track.axis) ||
+            entry.key.timeMs > newDurationMs
+          ) {
+            return;
+          }
+          if (keptCtrl.some((k) => k.timeMs === entry.key.timeMs)) {
+            restoreConflicts.push({
+              kind: 'controller-key',
+              layerId: layer.id,
+              timeMs: entry.key.timeMs,
+              reason: `控制器轨在 ${entry.key.timeMs}ms 已有新关键帧，原保留关键帧已留存待处理。`,
+            });
+          } else {
+            restoredControllerIndices.add(idx);
+            restoredCount += 1;
+            ctrlDirty = true;
+            keptCtrl.push(entry.key);
+          }
+        });
+        keptCtrl.sort((a, b) => a.timeMs - b.timeMs);
+        return { ...track, keys: keptCtrl };
+      });
+      if (ctrlDirty) {
+        layerChanged = true;
+        nextControllerTracks = mappedCtrl;
+      }
+    }
+
+    if (!layerChanged) return layer;
+    const copy = { ...layer };
+    if (motion) copy.shotMotion = motion;
+    if (nextDepthKeys) copy.depthKeys = nextDepthKeys;
+    else delete copy.depthKeys;
+    if (nextParentKeys) copy.parentKeys = nextParentKeys;
+    else delete copy.parentKeys;
+    if (nextControllerTracks) copy.controllerTracks = nextControllerTracks;
+    return copy;
   });
 
   const remainingRetainedMotionKeys = nextRetainedMotionKeys.filter((_, idx) => {
     if (idx < existingRetained.motionKeys.length && restoredMotionKeyIndices.has(idx)) {
       return false;
     }
+    return true;
+  });
+  const remainingRetainedDepthKeys = nextRetainedDepthKeys.filter((_, idx) => {
+    if (idx < existingRetainedDepth.length && restoredDepthIndices.has(idx)) return false;
+    return true;
+  });
+  const remainingRetainedParentKeys = nextRetainedParentKeys.filter((_, idx) => {
+    if (idx < existingRetainedParent.length && restoredParentIndices.has(idx)) return false;
+    return true;
+  });
+  const remainingRetainedControllerKeys = nextRetainedControllerKeys.filter((_, idx) => {
+    if (idx < existingRetainedController.length && restoredControllerIndices.has(idx)) return false;
     return true;
   });
 
@@ -1268,9 +1614,17 @@ export function resizeShotDurationNonDestructive(
     });
     existingRetained.cameraKeys.forEach((key, idx) => {
       if (key.timeMs <= newDurationMs) {
-        restoredCamKeyIndices.add(idx);
-        restoredCount += 1;
-        if (!keptCamKeys.some((k) => k.timeMs === key.timeMs)) keptCamKeys.push(key);
+        if (keptCamKeys.some((k) => k.timeMs === key.timeMs)) {
+          restoreConflicts.push({
+            kind: 'camera-key',
+            timeMs: key.timeMs,
+            reason: `相机轨在 ${key.timeMs}ms 已有新关键帧，原保留关键帧已留存待处理。`,
+          });
+        } else {
+          restoredCamKeyIndices.add(idx);
+          restoredCount += 1;
+          keptCamKeys.push(key);
+        }
       }
     });
     keptCamKeys.sort((a, b) => a.timeMs - b.timeMs);
@@ -1285,7 +1639,10 @@ export function resizeShotDurationNonDestructive(
     nextRetainedEvents.length > 0 ||
     nextRetainedAudio.length > 0 ||
     remainingRetainedMotionKeys.length > 0 ||
-    remainingRetainedCameraKeys.length > 0;
+    remainingRetainedCameraKeys.length > 0 ||
+    remainingRetainedDepthKeys.length > 0 ||
+    remainingRetainedParentKeys.length > 0 ||
+    remainingRetainedControllerKeys.length > 0;
 
   const nextShot: Shot = {
     ...shot,
@@ -1301,6 +1658,11 @@ export function resizeShotDurationNonDestructive(
       audioClips: nextRetainedAudio,
       motionKeys: remainingRetainedMotionKeys,
       cameraKeys: remainingRetainedCameraKeys,
+      ...(remainingRetainedDepthKeys.length > 0 ? { depthKeys: remainingRetainedDepthKeys } : {}),
+      ...(remainingRetainedParentKeys.length > 0 ? { parentKeys: remainingRetainedParentKeys } : {}),
+      ...(remainingRetainedControllerKeys.length > 0
+        ? { controllerKeys: remainingRetainedControllerKeys }
+        : {}),
     };
   } else {
     delete nextShot.retainedBeyondDuration;
@@ -1314,5 +1676,6 @@ export function resizeShotDurationNonDestructive(
     }),
     retainedCount,
     restoredCount,
+    restoreConflicts,
   };
 }

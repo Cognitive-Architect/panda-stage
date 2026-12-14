@@ -17,6 +17,7 @@ import { remapLayerMotionOwner, remapShotMotionOwner } from '../layer-animation'
 import { resolveCharacterActionSourceMapping } from '../character-action-source-time';
 import { resolveSharedActionForImport } from './ProjectResourceImportReuse';
 import { setShotCameraAutoFraming } from '../shot-camera';
+import { resizeShotDurationNonDestructive } from './TimelineIntelligenceService';
 import {
   applyCameraMotionPreset as applyCameraMotionPresetToProject,
   type ApplyCameraMotionPresetInput,
@@ -955,9 +956,13 @@ export class ShotService {
     project: Project,
     shotId: string,
     rawDurationMs: number,
+    options?: { readonly nonDestructive?: boolean },
   ): Project {
     const index = this.shotIndex(project, shotId);
     const durationMs = this.validDuration(rawDurationMs);
+    if (options?.nonDestructive) {
+      return resizeShotDurationNonDestructive(project, shotId, durationMs, this.now).project;
+    }
     const shot = project.shots[index]!;
     const contentEndMs = maximumContentEndMs(shot);
     if (durationMs < contentEndMs) {

@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { AnimationKeySchema, AnimationPropertySchema, AnimationTargetRefSchema } from './animationCore';
 import { AudioClipSchema } from './audio';
 import { IdSchema, MillisecondsSchema, NameSchema } from './common';
+import { LayerDepthSchema, LayerParentKeySchema } from './layer';
 import { ShotCameraKeySchema } from './shotCamera';
 import { TimelineEventSchema } from './timeline-event';
 
@@ -59,6 +60,23 @@ const RetainedMotionKeySchema = z.strictObject({
   key: AnimationKeySchema,
 });
 
+const RetainedDepthKeySchema = z.strictObject({
+  layerId: IdSchema,
+  key: AnimationKeySchema.extend({ value: LayerDepthSchema }),
+});
+
+const RetainedParentKeySchema = z.strictObject({
+  layerId: IdSchema,
+  key: LayerParentKeySchema,
+});
+
+const RetainedControllerKeySchema = z.strictObject({
+  layerId: IdSchema,
+  controllerId: IdSchema,
+  axis: z.enum(['x', 'y']).optional(),
+  key: AnimationKeySchema,
+});
+
 /**
  * Q55: Non-destructive storage for authored timeline content whose timestamps
  * lie beyond a shortened Shot's current `durationMs`. Re-extending the Shot
@@ -70,6 +88,9 @@ export const ShotRetainedBeyondDurationSchema = z.strictObject({
   audioClips: z.array(AudioClipSchema).default([]),
   motionKeys: z.array(RetainedMotionKeySchema).default([]),
   cameraKeys: z.array(ShotCameraKeySchema).default([]),
+  depthKeys: z.array(RetainedDepthKeySchema).optional(),
+  parentKeys: z.array(RetainedParentKeySchema).optional(),
+  controllerKeys: z.array(RetainedControllerKeySchema).optional(),
 });
 
 export type ShotRetainedBeyondDuration = z.infer<typeof ShotRetainedBeyondDurationSchema>;
