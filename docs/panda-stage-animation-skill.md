@@ -45,3 +45,5 @@ Copy-Item -LiteralPath $SkillSource -Destination $SkillDestination -Recurse
 | E 安装与创作 | Windows 安装包启动入口与创作 Skill 配置 | Windows 正式安装、无 Node.js PATH、中文/空格路径、实际本机 Codex、可选 Adobe Animate 参照和 Owner 验收均须分别记录。 |
 
 Windows 接手时，从同一 PR 的确切提交构建并安装，选择本机 NTFS 工作目录。用没有 Node.js/pnpm 的 PowerShell 运行安装包自带的启动器，核对 `sessions`、`capabilities`、一条 UTF‑8 参数文件命令及错误退出码。安装 Skill 后，只用正式 CLI 建工程、放入两角色两镜头、配音与音效、观察再修正、保存并关闭重开，最后确认五格式实际文件和至少一段可播放成片。把确切版本、命令、已通过项与尚未执行项分开记录。
+
+For visual reads listed in `capabilities.cliImageOutput`, put `--image-dir <existing folder>` before the command. Inspect each returned `imagePath` and remove the generated subfolder when done. Unsupported formats retain Base64. Definition thumbnails do not prove stage rendering.

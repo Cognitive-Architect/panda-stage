@@ -78,9 +78,33 @@ async function discover(dir) {
   return live.sort((a, b) => a.info.sessionId.localeCompare(b.info.sessionId));
 }
 
+const visualCommands = ['library.preview', 'asset.image.read', 'animation.frame.read',
+  'character.appearance.read', 'fla.inspect.preview.status', 'fla.inspect.parts.status'];
+
+async function deliverImages(data, folder) {
+  const formats = new Map([['image/png', 'png'], ['image/jpeg', 'jpg'], ['image/webp', 'webp'],
+    ['image/gif', 'gif'], ['image/bmp', 'bmp']]);
+  let directory;
+  let count = 0;
+  async function visit(item) {
+    if (!item || typeof item !== 'object') return;
+    const extension = formats.get(item.mimeType);
+    const key = item.pngBase64 ? 'pngBase64' : 'bytesBase64';
+    if (extension && typeof item[key] === 'string') {
+      directory ??= await fs.mkdtemp(path.join(path.resolve(folder), 'panda-images-'));
+      const file = path.join(directory, `${++count}.${extension}`);
+      await fs.writeFile(file, Buffer.from(item[key], 'base64'), { flag: 'wx', mode: 0o600 });
+      item.imagePath = file;
+      delete item[key];
+    }
+    for (const child of Object.values(item)) await visit(child);
+  }
+  await visit(data);
+}
+
 async function main(args) {
   const options = {};
-  while (['--session-file', '--session-dir', '--session'].includes(args[0])) {
+  while (['--session-file', '--session-dir', '--session', '--image-dir'].includes(args[0])) {
     const flag = args.shift();
     const value = args.shift();
     if (!value || options[flag]) throw new Error('Missing or repeated session option.');
@@ -125,7 +149,14 @@ async function main(args) {
       ? { command: rawParams } : JSON.parse(rawParams === '-' ? await readStdin() : rawParams);
   }
   if (!params || Array.isArray(params) || typeof params !== 'object') throw new Error('Parameters must be a JSON object.');
-  return command(descriptor, name, params);
+  const folder = options['--image-dir'];
+  if (folder && !visualCommands.includes(name)) throw new Error('Use --image-dir only for visual reads.');
+  const result = await command(descriptor, name, params);
+  if (result.ok && folder) await deliverImages(result.data, folder);
+  if (result.ok && (name === 'capabilities' || (name === 'help' && visualCommands.includes(params.command)))) {
+    result.data.cliImageOutput = { option: '--image-dir', commands: visualCommands, cleanup: 'caller' };
+  }
+  return result;
 }
 
 async function runDesktopAutomationCli(args, output = process.stdout) {

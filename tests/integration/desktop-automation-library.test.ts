@@ -63,6 +63,12 @@ it('discovers two authorized roots without an editor, keeping duplicate names an
     ] } });
     const png = Buffer.from(previews.data.results[3].pngBase64, 'base64');
     expect(png.subarray(1, 4).toString('ascii')).toBe('PNG');
+    const output = JSON.parse((await exec(process.execPath, [cli, '--session-file', path.join(dir, descriptor),
+      '--image-dir', a, 'library.preview', JSON.stringify({ candidates: [{ root: b, relativePath: '走路 02.png' }] })])).stdout);
+    const delivered = output.data.results[0];
+    expect(delivered.pngBase64).toBeUndefined();
+    expect(path.dirname(path.dirname(delivered.imagePath))).toBe(a);
+    expect(await readFile(delivered.imagePath)).toEqual(png);
     expect(await readFile(path.join(b, '走路 02.png'))).toEqual(image);
     expect(await readFile(file)).toEqual(source);
   } finally {
