@@ -22,6 +22,7 @@ import {
   LayerControllerUnboundRangeSchema,
   LayerControllerValueSchema,
 } from './characterController';
+import { CharacterSkinEventSchema } from './characterSkin';
 export { CharacterPartInstanceVisualSchema };
 export type { CharacterPartInstanceVisual } from './character';
 
@@ -340,6 +341,15 @@ const LayerCharacterAppearanceSchema = z.strictObject({
 
 export type LayerCharacterAppearance = z.infer<typeof LayerCharacterAppearanceSchema>;
 
+const ParkedExpressionEventSchema = z.strictObject({
+  id: IdSchema,
+  type: z.literal('expression'),
+  layerId: IdSchema,
+  startMs: MillisecondsSchema,
+  endMs: MillisecondsSchema,
+  expressionId: IdSchema,
+});
+
 const ParkedRigPerformanceSchema = z.strictObject({
   motion: ShotMotionSchema.optional(),
   overrides: z.record(IdSchema, CharacterPartInstanceOverrideSchema).optional(),
@@ -354,6 +364,14 @@ const ParkedRigPerformanceSchema = z.strictObject({
   boneRest: z.record(IdSchema, z.string()),
   boneParts: z.record(IdSchema, IdSchema),
   boneParents: z.record(IdSchema, IdSchema.nullable()),
+  /** R007 (Q74/Q75): Lossless parking of incompatible controllers, expressions, and skins. */
+  sourceCharacterId: IdSchema.optional(),
+  controllerValues: z.record(IdSchema, LayerControllerValueSchema).optional(),
+  controllerTracks: z.array(LayerControllerTrackSchema).optional(),
+  controllerUnboundRanges: z.array(LayerControllerUnboundRangeSchema).optional(),
+  expressionEvents: z.array(ParkedExpressionEventSchema).optional(),
+  skinEvents: z.array(CharacterSkinEventSchema).optional(),
+  skinId: IdSchema.optional(),
 });
 export type ParkedRigPerformance = z.infer<typeof ParkedRigPerformanceSchema>;
 

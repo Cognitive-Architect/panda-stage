@@ -55,6 +55,7 @@ import { CharacterPartInstanceSourceControl } from '../features/properties/Chara
 import { CharacterPartTransformPanel } from '../features/properties/CharacterPartTransformPanel';
 import { CharacterMotionInspectorSection } from '../features/properties/CharacterMotionInspectorSection';
 import { CharacterControllerInspectorSection } from '../features/properties/CharacterControllerInspectorSection';
+import { CharacterSkinInspectorSection } from '../features/properties/CharacterSkinInspectorSection';
 import {
   adaptivePartIdForNodeId,
   characterBoneDisplayName,
@@ -833,6 +834,13 @@ export function RightInspector({
     <>
       <CharacterMotionInspectorSection project={snapshot.project} shot={currentShot} layerId={selectedLayerId} />
       <CharacterControllerInspectorSection
+        project={snapshot.project}
+        shot={currentShot}
+        layerId={selectedLayerId}
+        currentTimeMs={motionUi.currentTimeMs}
+        disabled={editingSuspended}
+      />
+      <CharacterSkinInspectorSection
         project={snapshot.project}
         shot={currentShot}
         layerId={selectedLayerId}

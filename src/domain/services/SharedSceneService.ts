@@ -31,7 +31,6 @@ function layerHasIndependentWork(shot: Shot, layer: Layer, link: ShotSharedScene
   if (layer.creativeActionBindings && layer.creativeActionBindings.length > 0) return true;
   if (layer.controllerValues && Object.keys(layer.controllerValues).length > 0) return true;
   if (layer.controllerTracks && layer.controllerTracks.length > 0) return true;
-  if (layer.skinId) return true;
   if (shot.timelineEvents.some((event) => event.layerId === layer.id)) return true;
   if (shot.dialogues.some((dialogue) => dialogue.speakerLayerId === layer.id)) return true;
   // Another layer in the shot depends on this layer as its parent (and is not just another clean shared member)
