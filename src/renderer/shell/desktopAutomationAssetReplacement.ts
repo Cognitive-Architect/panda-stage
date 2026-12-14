@@ -1,4 +1,4 @@
-import { CharacterService, resolveExpressionVisualSource, type Project } from '../../domain';
+import { AudioClipService, CharacterService, resolveExpressionVisualSource, type Project } from '../../domain';
 import { planGenesisVisual } from '../../domain/services/GenesisVisualService';
 import { scanAssetReferences, scanCharacterReferences } from '../../domain/validators/referenceScanner';
 import type { DesktopAutomationRendererRequest } from '../../shared/desktop-automation-api';
@@ -9,6 +9,7 @@ type Row = { target: Target; state: 'ready' | 'blocked'; sharedDefinition: boole
 
 function targetKey(target: Target): string {
   switch (target.kind) {
+    case 'audio-clip': return `audio:${target.shotId}:${target.clipId}`;
     case 'layer': return `layer:${target.shotId}:${target.layerId}`;
     case 'character-expression': return `expression:${target.characterId}:${target.expressionId}`;
     default: return `${target.kind}:${target.characterId}`;
@@ -17,9 +18,17 @@ function targetKey(target: Target): string {
 
 function directTargets(project: Project, assetId: string): Target[] {
   const targets: Target[] = [];
-  for (const shot of project.shots) for (const layer of shot.layers) {
-    if (layer.source.kind === 'asset' && layer.source.assetId === assetId) {
-      targets.push({ kind: 'layer', shotId: shot.id, layerId: layer.id });
+  for (const shot of project.shots) {
+    for (const layer of shot.layers) {
+      if (layer.source.kind === 'asset' && layer.source.assetId === assetId) {
+        targets.push({ kind: 'layer', shotId: shot.id, layerId: layer.id });
+      }
+    }
+    for (const clip of shot.audioClips) {
+      if (clip.assetId === assetId && (clip.role === 'bgm' || clip.role === 'sfx') &&
+          !shot.dialogues.some(line => line.audioClipId === clip.id)) {
+        targets.push({ kind: 'audio-clip', shotId: shot.id, clipId: clip.id });
+      }
     }
   }
   for (const character of project.characters) {
@@ -48,7 +57,7 @@ export function prepareDesktopAssetReplacement(
   if (!source || !replacement || source.id === replacement.id) throw new Error('Choose two different existing Project assets.');
   assertAssetAvailable(source.id);
   assertAssetAvailable(replacement.id);
-  const compatibleMedia = source.kind === 'image' && replacement.kind === 'image';
+  const compatibleMedia = source.kind === replacement.kind && (source.kind === 'image' || source.kind === 'audio');
   const before = scanAssetReferences(project, source.id);
   const targetsById = new Map(directTargets(project, source.id).map(target => [targetKey(target), target]));
   const selected = scope.kind === 'project' ? [...targetsById.values()].slice(0, 100) : scope.targets;
@@ -58,23 +67,27 @@ export function prepareDesktopAssetReplacement(
   // existing ordinary-image replacement before assigning shared expression use.
   const ordered = [...selection.values()].sort((a, b) => Number(b.kind === 'layer') - Number(a.kind === 'layer'));
   const rows: Row[] = [];
-  const sharedImpacts = [...new Set(ordered.flatMap(target => target.kind === 'layer' ? [] : [target.characterId]))].map(characterId => {
+  const sharedImpacts = [...new Set(ordered.flatMap(target => 'characterId' in target ? [target.characterId] : []))].map(characterId => {
     const edges = scanCharacterReferences(project, characterId);
     return { characterId, shotAppearances: edges.filter(edge => edge.kind === 'shot-layer-character').length,
       templateAppearances: edges.filter(edge => edge.kind === 'shot-template-character').length };
   });
   let next = project;
   const character = new CharacterService();
+  const clips = new AudioClipService();
   for (const target of ordered) {
-    const sharedDefinition = target.kind !== 'layer';
+    const sharedDefinition = 'characterId' in target;
     if (!compatibleMedia || !targetsById.has(targetKey(target))) {
       rows.push({ target, sharedDefinition, state: 'blocked',
-        note: !compatibleMedia ? 'Only image-to-image replacement is supported in this scope.' : 'This target does not directly reference the source image.' });
+        note: !compatibleMedia ? 'Only same-kind images or standalone audio clips can be replaced.' : 'This target does not directly reference the source asset.' });
       continue;
     }
     try {
       let note: string | undefined;
       switch (target.kind) {
+        case 'audio-clip':
+          next = clips.replaceSource(next, { shotId: target.shotId, clipId: target.clipId, assetId: replacement.id });
+          break;
         case 'layer': {
           const planned = planGenesisVisual(next, { kind: 'replace', shotId: target.shotId,
             layerId: target.layerId, assetId: replacement.id, keepPlaceholder: true });
@@ -92,7 +105,8 @@ export function prepareDesktopAssetReplacement(
           next = character.setMouthOpenAsset(next, target.characterId, replacement.id);
           break;
       }
-      if (sharedDefinition && (source.width !== replacement.width || source.height !== replacement.height)) {
+      if (sharedDefinition && source.kind === 'image' && replacement.kind === 'image' &&
+          (source.width !== replacement.width || source.height !== replacement.height)) {
         note = 'Shared definition; replacement dimensions differ. Check all affected appearances.';
       }
       rows.push({ target, sharedDefinition, state: 'ready', ...(note ? { note } : {}) });
