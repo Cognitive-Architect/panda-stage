@@ -76,10 +76,6 @@ const ShotTitleSchema = z.string().trim().min(1).max(200);
 const ShotCreateSchema = z.strictObject({ name: z.literal('shot.create'), title: ShotTitleSchema,
   durationMs: TimeMsSchema.min(SHOT_MIN_DURATION_MS) });
 const ShotRenameSchema = z.strictObject({ name: z.literal('shot.rename'), title: ShotTitleSchema, shotId: z.uuid() });
-const BatchEditSchema = z.discriminatedUnion('name', [...EditSchema.options,
-  ShotCreateSchema.extend({ as: LocalNameSchema.optional() }),
-  ShotRenameSchema.extend({ shotId: z.union([z.uuid(), z.strictObject({ ref: LocalNameSchema })]) }),
-]);
 const ScriptAudioOverrideSchema = z.object({
   audioAssetId: z.uuid().nullable().optional(),
   sourceStartMs: TimeMsSchema.optional(),
@@ -380,6 +376,101 @@ const BoneKeyValuesSchema = z.partialRecord(z.enum(['transform.offsetX', 'transf
   'transform.scaleX', 'transform.scaleY']), z.number().finite())
   .refine(values => Object.keys(values).length > 0, 'Provide at least one Bone pose property.');
 
+const assetEditStep = z.strictObject({ name: z.literal('asset.edit'), edit: AssetAuthorEditSchema });
+const layerKeyframeStep = z.strictObject({ name: z.literal('layer.keyframe'), shotId: z.uuid(), layerId: z.uuid(), edit: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('upsert'), timeMs: TimeMsSchema,
+      values: z.partialRecord(TransformAnimationPropertySchema, z.number().finite())
+        .refine(values => Object.keys(values).length > 0, 'Provide at least one authored root key value.') }),
+    z.strictObject({ kind: z.literal('move'), fromTimeMs: TimeMsSchema, toTimeMs: TimeMsSchema }),
+    z.strictObject({ kind: z.literal('copy'), fromTimeMs: TimeMsSchema, toTimeMs: TimeMsSchema }),
+    z.strictObject({ kind: z.literal('delete'), timeMs: TimeMsSchema }),
+    z.strictObject({ kind: z.literal('easing'), timeMs: TimeMsSchema, property: TransformAnimationPropertySchema,
+      curve: z.discriminatedUnion('kind', [
+        z.strictObject({ kind: z.literal('preset'), easing: AnimationInterpolationSchema }),
+        z.strictObject({ kind: z.literal('bezier'), bezier: AnimationBezierSchema }),
+      ]) }),
+  ]) });
+const characterCreateStep = z.strictObject({ name: z.literal('character.create'),
+    title: NameSchema, assetId: z.uuid(), expressionName: NameSchema.optional() });
+const characterCompositeCreateStep = z.strictObject({ name: z.literal('character.composite.create'),
+    title: NameSchema, bodyAssetId: z.uuid(), bodyPlacement: BodyPlacementSchema.optional(), facePlacement: FacePlacementSchema,
+    expressions: z.array(z.strictObject({ name: NameSchema, assetId: z.uuid() })).min(1).max(100),
+    defaultExpressionIndex: TimeMsSchema.optional(), mouthOpenAssetId: z.uuid().optional(),
+  });
+const characterPartsCreateStep = z.strictObject({ name: z.literal('character.parts.create'),
+    title: NameSchema, parts: z.array(CharacterPartSchema).min(1).max(100),
+    sourceRootTransform: CharacterPartTransformSchema.optional(),
+  });
+const characterDefinitionEditStep = z.strictObject({ name: z.literal('character.definition.edit'), characterId: z.uuid(),
+    edit: z.discriminatedUnion('kind', [
+      z.strictObject({ kind: z.literal('rename'), name: NameSchema }),
+      z.strictObject({ kind: z.literal('delete'), confirm: z.literal(true) }),
+      z.strictObject({ kind: z.literal('expression.add'), name: NameSchema, source: CharacterFaceSourceSchema }),
+      z.strictObject({ kind: z.literal('expression.rename'), expressionId: z.uuid(), name: NameSchema }),
+      z.strictObject({ kind: z.literal('expression.source'), expressionId: z.uuid(), source: CharacterFaceSourceSchema }),
+      z.strictObject({ kind: z.literal('expression.default'), expressionId: z.uuid().nullable() }),
+      z.strictObject({ kind: z.literal('expression.remove'), expressionId: z.uuid() }),
+      z.strictObject({ kind: z.literal('mouth.source'), source: CharacterFaceSourceSchema.nullable() }),
+      z.strictObject({ kind: z.literal('mouth.poses'), poseSet: MouthPoseSetSchema }),
+      z.strictObject({ kind: z.literal('face.placement'), placement: FacePlacementSchema }),
+      z.strictObject({ kind: z.literal('body.source'), assetId: z.uuid() }),
+      z.strictObject({ kind: z.literal('part.edit'), partId: z.uuid(), changes: z.strictObject({
+        displayName: CharacterPartSchema.shape.displayName, drawOrder: CharacterPartSchema.shape.drawOrder.optional(),
+        visible: CharacterPartSchema.shape.visible.optional(),
+      }).refine(changes => Object.keys(changes).length > 0, 'Provide part changes.') }),
+    ]),
+  });
+const characterPartInstanceEditStep = z.strictObject({ name: z.literal('character.part.instance.edit'), shotId: z.uuid(), layerId: z.uuid(), partId: z.uuid(),
+    edit: z.discriminatedUnion('kind', [
+      z.strictObject({ kind: z.literal('replace'), source: CharacterPartVisualSourceSchema,
+        sizeMode: z.enum(['fit', 'original']).optional(), allowRigidFallback: z.boolean().optional() }),
+      z.strictObject({ kind: z.literal('restore') }),
+      z.strictObject({ kind: z.literal('adjustment'), value: CharacterPartInstanceAdjustmentSchema }),
+      z.strictObject({ kind: z.literal('appearance'), opacity: z.number().min(0).max(1).optional(), visible: z.boolean().optional() })
+        .refine(value => value.opacity !== undefined || value.visible !== undefined, 'Provide opacity or visibility.'),
+    ]),
+  });
+const characterBoneCreateStep = z.strictObject({ name: z.literal('character.bone.create'), characterId: z.uuid(),
+    bone: CharacterBoneSchema.pick({ name: true, parentBoneId: true, partId: true, restLocal: true, length: true,
+      minDeg: true, maxDeg: true, inheritRotation: true }).partial({ restLocal: true }),
+  });
+const characterBoneEditStep = z.strictObject({ name: z.literal('character.bone.edit'),
+    characterId: z.uuid(), boneId: z.uuid(), edit: z.discriminatedUnion('kind', [
+      z.strictObject({ kind: z.literal('update'), changes: z.strictObject({
+        name: CharacterBoneSchema.shape.name.nullable(),
+        restLocal: CharacterBoneSchema.shape.restLocal.partial().optional(),
+        length: CharacterBoneSchema.shape.length.nullable(),
+        minDeg: CharacterBoneSchema.shape.minDeg.nullable(),
+        maxDeg: CharacterBoneSchema.shape.maxDeg.nullable(),
+        inheritRotation: CharacterBoneSchema.shape.inheritRotation.nullable(),
+      }).refine(changes => Object.values(changes).some(value => value !== undefined), 'Provide a Bone change.') }),
+      z.strictObject({ kind: z.literal('reparent'), parentBoneId: CharacterBoneSchema.shape.parentBoneId }),
+      z.strictObject({ kind: z.literal('bind-part'), partId: z.uuid().nullable() }),
+      z.strictObject({ kind: z.literal('delete') }),
+    ]) });
+const ProductionStep = z.discriminatedUnion('name', [
+  assetEditStep,
+  layerKeyframeStep,
+  characterCreateStep,
+  characterCompositeCreateStep,
+  characterPartsCreateStep,
+  characterDefinitionEditStep,
+  characterPartInstanceEditStep,
+  characterBoneCreateStep,
+  characterBoneEditStep,
+]);
+export type ProductionEdit = z.infer<typeof ProductionStep>;
+const BatchCharacterId = z.union([z.uuid(), z.strictObject({ ref: LocalNameSchema })]);
+const BatchEditSchema = z.discriminatedUnion('name', [...EditSchema.options,
+  assetEditStep, layerKeyframeStep, characterPartInstanceEditStep, characterBoneEditStep,
+  characterCreateStep.extend({ as: LocalNameSchema.optional() }),
+  characterCompositeCreateStep.extend({ as: LocalNameSchema.optional() }),
+  characterPartsCreateStep.extend({ as: LocalNameSchema.optional() }),
+  characterDefinitionEditStep.extend({ characterId: BatchCharacterId }),
+  characterBoneCreateStep.extend({ characterId: BatchCharacterId }),
+  ShotCreateSchema.extend({ as: LocalNameSchema.optional() }),
+  ShotRenameSchema.extend({ shotId: z.union([z.uuid(), z.strictObject({ ref: LocalNameSchema })]) }),
+]);
 export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.object({ name: z.literal('state') }).strict(),
   z.strictObject({ name: z.literal('query'), target: QueryTargetSchema }),
@@ -396,7 +487,7 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     paths: z.array(ProjectPathSchema).min(1).max(100) }),
   z.strictObject({ name: z.literal('asset.replacement.plan'), ...AssetReplacementShape }),
   z.strictObject({ name: z.literal('asset.replacement.apply'), ...AssetReplacementShape }),
-  z.strictObject({ name: z.literal('asset.edit'), ...Scene, expectedRevision: TimeMsSchema, edit: AssetAuthorEditSchema }),
+  assetEditStep.extend({ ...Scene, expectedRevision: TimeMsSchema }),
   z.strictObject({ name: z.literal('asset.delete'), ...Scene, expectedRevision: TimeMsSchema, assetId: z.uuid(),
     confirmPermanent: z.literal(true) }),
   z.strictObject({ name: z.literal('resource.source'), ...Scene, expectedRevision: TimeMsSchema, sourceRoot: ProjectPathSchema }),
@@ -600,82 +691,19 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
       z.strictObject({ kind: z.literal('animation.source-loop'), firstFrame: TimeMsSchema, lastFrame: TimeMsSchema,
         throughLayerId: z.uuid().optional(), closingReference: z.boolean().optional() }),
     ]) }),
-  z.strictObject({ name: z.literal('layer.keyframe'), ...GuardedScene, layerId: z.uuid(), edit: z.discriminatedUnion('kind', [
-    z.strictObject({ kind: z.literal('upsert'), timeMs: TimeMsSchema,
-      values: z.partialRecord(TransformAnimationPropertySchema, z.number().finite())
-        .refine(values => Object.keys(values).length > 0, 'Provide at least one authored root key value.') }),
-    z.strictObject({ kind: z.literal('move'), fromTimeMs: TimeMsSchema, toTimeMs: TimeMsSchema }),
-    z.strictObject({ kind: z.literal('copy'), fromTimeMs: TimeMsSchema, toTimeMs: TimeMsSchema }),
-    z.strictObject({ kind: z.literal('delete'), timeMs: TimeMsSchema }),
-    z.strictObject({ kind: z.literal('easing'), timeMs: TimeMsSchema, property: TransformAnimationPropertySchema,
-      curve: z.discriminatedUnion('kind', [
-        z.strictObject({ kind: z.literal('preset'), easing: AnimationInterpolationSchema }),
-        z.strictObject({ kind: z.literal('bezier'), bezier: AnimationBezierSchema }),
-      ]) }),
-  ]) }),
+  layerKeyframeStep.extend({ ...Scene, expectedRevision: TimeMsSchema }),
   DialogueEditSchema.extend(CompatEditScene), DialogueAnchorEditSchema.extend(CompatEditScene), DialogueTimingEditSchema.extend(CompatEditScene), PresetEditSchema.extend(CompatEditScene), RecipeEditSchema.extend(CompatEditScene), UndoSchema.extend(CompatEditScene),
   z.object({ name: z.literal('recipe.preview'), ...RecipeShape, ...Scene }).strict(),
   z.strictObject({ name: z.literal('arrangement.edit'), ...Scene, shotId: z.uuid(), expectedRevision: TimeMsSchema, edit: IntentEditSchema }),
   z.strictObject({ name: z.literal('arrangement.plan'), ...Scene, ...IntentBindingShape }),
   z.strictObject({ name: z.literal('arrangement.apply'), ...Scene, ...IntentBindingShape, expectedRevision: TimeMsSchema, acceptActionChanges: z.boolean().optional() }),
-  z.strictObject({ name: z.literal('character.create'), ...Scene, expectedRevision: TimeMsSchema,
-    title: NameSchema, assetId: z.uuid(), expressionName: NameSchema.optional() }),
-  z.strictObject({ name: z.literal('character.composite.create'), ...Scene, expectedRevision: TimeMsSchema,
-    title: NameSchema, bodyAssetId: z.uuid(), bodyPlacement: BodyPlacementSchema.optional(), facePlacement: FacePlacementSchema,
-    expressions: z.array(z.strictObject({ name: NameSchema, assetId: z.uuid() })).min(1).max(100),
-    defaultExpressionIndex: TimeMsSchema.optional(), mouthOpenAssetId: z.uuid().optional(),
-  }),
-  z.strictObject({ name: z.literal('character.parts.create'), ...Scene, expectedRevision: TimeMsSchema,
-    title: NameSchema, parts: z.array(CharacterPartSchema).min(1).max(100),
-    sourceRootTransform: CharacterPartTransformSchema.optional(),
-  }),
-  z.strictObject({ name: z.literal('character.definition.edit'), ...Scene, expectedRevision: TimeMsSchema, characterId: z.uuid(),
-    edit: z.discriminatedUnion('kind', [
-      z.strictObject({ kind: z.literal('rename'), name: NameSchema }),
-      z.strictObject({ kind: z.literal('delete'), confirm: z.literal(true) }),
-      z.strictObject({ kind: z.literal('expression.add'), name: NameSchema, source: CharacterFaceSourceSchema }),
-      z.strictObject({ kind: z.literal('expression.rename'), expressionId: z.uuid(), name: NameSchema }),
-      z.strictObject({ kind: z.literal('expression.source'), expressionId: z.uuid(), source: CharacterFaceSourceSchema }),
-      z.strictObject({ kind: z.literal('expression.default'), expressionId: z.uuid().nullable() }),
-      z.strictObject({ kind: z.literal('expression.remove'), expressionId: z.uuid() }),
-      z.strictObject({ kind: z.literal('mouth.source'), source: CharacterFaceSourceSchema.nullable() }),
-      z.strictObject({ kind: z.literal('mouth.poses'), poseSet: MouthPoseSetSchema }),
-      z.strictObject({ kind: z.literal('face.placement'), placement: FacePlacementSchema }),
-      z.strictObject({ kind: z.literal('body.source'), assetId: z.uuid() }),
-      z.strictObject({ kind: z.literal('part.edit'), partId: z.uuid(), changes: z.strictObject({
-        displayName: CharacterPartSchema.shape.displayName, drawOrder: CharacterPartSchema.shape.drawOrder.optional(),
-        visible: CharacterPartSchema.shape.visible.optional(),
-      }).refine(changes => Object.keys(changes).length > 0, 'Provide part changes.') }),
-    ]),
-  }),
-  z.strictObject({ name: z.literal('character.part.instance.edit'), ...GuardedScene, layerId: z.uuid(), partId: z.uuid(),
-    edit: z.discriminatedUnion('kind', [
-      z.strictObject({ kind: z.literal('replace'), source: CharacterPartVisualSourceSchema,
-        sizeMode: z.enum(['fit', 'original']).optional(), allowRigidFallback: z.boolean().optional() }),
-      z.strictObject({ kind: z.literal('restore') }),
-      z.strictObject({ kind: z.literal('adjustment'), value: CharacterPartInstanceAdjustmentSchema }),
-      z.strictObject({ kind: z.literal('appearance'), opacity: z.number().min(0).max(1).optional(), visible: z.boolean().optional() })
-        .refine(value => value.opacity !== undefined || value.visible !== undefined, 'Provide opacity or visibility.'),
-    ]),
-  }),
-  z.strictObject({ name: z.literal('character.bone.create'), ...Scene, expectedRevision: TimeMsSchema, characterId: z.uuid(),
-    bone: CharacterBoneSchema.pick({ name: true, parentBoneId: true, partId: true, restLocal: true, length: true,
-      minDeg: true, maxDeg: true, inheritRotation: true }).partial({ restLocal: true }),
-  }),
-  z.strictObject({ name: z.literal('character.bone.edit'), ...Scene, expectedRevision: TimeMsSchema,
-    characterId: z.uuid(), boneId: z.uuid(), edit: z.discriminatedUnion('kind', [
-      z.strictObject({ kind: z.literal('update'), changes: z.strictObject({
-        name: CharacterBoneSchema.shape.name.nullable(),
-        restLocal: CharacterBoneSchema.shape.restLocal.partial().optional(),
-        length: CharacterBoneSchema.shape.length.nullable(),
-        minDeg: CharacterBoneSchema.shape.minDeg.nullable(),
-        maxDeg: CharacterBoneSchema.shape.maxDeg.nullable(),
-        inheritRotation: CharacterBoneSchema.shape.inheritRotation.nullable(),
-      }).refine(changes => Object.values(changes).some(value => value !== undefined), 'Provide a Bone change.') }),
-      z.strictObject({ kind: z.literal('reparent'), parentBoneId: CharacterBoneSchema.shape.parentBoneId }),
-      z.strictObject({ kind: z.literal('bind-part'), partId: z.uuid().nullable() }),
-      z.strictObject({ kind: z.literal('delete') }),
-    ]) }),
+  characterCreateStep.extend({ ...Scene, expectedRevision: TimeMsSchema }),
+  characterCompositeCreateStep.extend({ ...Scene, expectedRevision: TimeMsSchema }),
+  characterPartsCreateStep.extend({ ...Scene, expectedRevision: TimeMsSchema }),
+  characterDefinitionEditStep.extend({ ...Scene, expectedRevision: TimeMsSchema }),
+  characterPartInstanceEditStep.extend({ ...Scene, expectedRevision: TimeMsSchema }),
+  characterBoneCreateStep.extend({ ...Scene, expectedRevision: TimeMsSchema }),
+  characterBoneEditStep.extend({ ...Scene, expectedRevision: TimeMsSchema }),
   z.strictObject({ name: z.literal('action.source.edit'), ...GuardedScene, layerId: z.uuid(), eventId: z.uuid(), expectedActionId: z.uuid(),
     edit: z.discriminatedUnion('kind', [
       z.strictObject({ kind: z.literal('mapping.set'), sourceStartMs: TimeMsSchema.optional(), sourceEndMs: TimeMsSchema.optional(),
@@ -721,7 +749,7 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.object({ name: z.literal('script.plan'), ...ScriptCommandShape, ...Scene }).strict(),
   z.object({ name: z.literal('script.apply'), ...ScriptCommandShape, planToken: z.uuid().optional(), allowPartialConfirm: z.boolean().optional(), ...Scene }).strict(),
   z.object({ name: z.literal('batch'), ...Scene, expectedRevision: TimeMsSchema.optional(), operations: z.array(BatchEditSchema).min(1).max(32) }).strict(),
-  z.object({ name: z.literal('sequence'), ...CompatEditScene, operations: z.array(z.union([EditSchema, UndoSchema])).min(1).max(32) }).strict(),
+  z.object({ name: z.literal('sequence'), ...CompatEditScene, operations: z.array(z.union([EditSchema, UndoSchema, ProductionStep])).min(1).max(32) }).strict(),
 ]);
 const ExportTargetSchema = z.discriminatedUnion('format', [
   z.strictObject({ format: ExportVideoFormatSchema, scope: ExportScopeSchema, output: ExportOutputConfigurationSchema.optional(),

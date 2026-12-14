@@ -40,3 +40,5 @@ To import an independent animation segment, select `kind: "animation-segment"` i
 For visual reads listed in `capabilities.cliImageOutput`, put `--image-dir <existing folder>` before the command. Inspect each returned `imagePath` and remove the generated subfolder when done. Unsupported formats retain Base64. Definition thumbnails do not prove stage rendering.
 
 Use `layer.copy.plan` to check duplicate, grid, radial, path or tiles operations. Call `layer.copy.apply` at the same revision and use only its committed layerIds. Query help for placement and scrolling parameters.
+
+Group asset.edit, character creation/definition/instance/bone edits and layer.keyframe with one outer session and expectedRevision. Use batch for atomic work (character creation as alias ? characterId {ref: alias} in definition edits or bone creation). Use sequence with real IDs for independent work and inspect every step before retrying.

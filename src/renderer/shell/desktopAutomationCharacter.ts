@@ -2,13 +2,13 @@ import { CharacterBoneService, CharacterService, resolveCharacterPartVisualSourc
 import { CharacterPartInstanceService } from '../../domain/services/CharacterPartInstanceService';
 import { resolveCharacterFaceSource } from '../../domain/selectors/characterFaceSource';
 import type { CharacterFaceSource } from '../../domain/models/character';
-import type { DesktopAutomationRendererRequest } from '../../shared/desktop-automation-api';
+import type { ProductionEdit } from '../../shared/desktop-automation-api';
 
 const characters = new CharacterService();
 const bones = new CharacterBoneService();
 const partInstances = new CharacterPartInstanceService();
 
-type CharacterEdit = Extract<DesktopAutomationRendererRequest['command'], {
+type CharacterEdit = Extract<ProductionEdit, {
   name: 'character.create' | 'character.composite.create' | 'character.parts.create' | 'character.definition.edit' | 'character.part.instance.edit' | 'character.bone.create' | 'character.bone.edit';
 }>;
 

@@ -2,9 +2,9 @@ import {
   canAuthorLayerRootMotion, editAnimationPropertyKey, findLayerMotionGraphic, frameIndexForTimeMs, isValidFrameTime,
   LayerMotionService, readTargetAuthoredKeyValues, targetTracks, type LayerMotionValues, type Project,
 } from '../../domain';
-import type { DesktopAutomationRendererRequest } from '../../shared/desktop-automation-api';
+import type { ProductionEdit } from '../../shared/desktop-automation-api';
 
-type KeyframeCommand = Extract<DesktopAutomationRendererRequest['command'], { name: 'layer.keyframe' }>;
+type KeyframeCommand = Extract<ProductionEdit, { name: 'layer.keyframe' }>;
 type RootProperty = keyof Extract<KeyframeCommand['edit'], { kind: 'upsert' }>['values'];
 const motion = new LayerMotionService();
 

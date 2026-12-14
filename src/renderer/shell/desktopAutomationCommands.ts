@@ -26,7 +26,7 @@ import {
   applyScriptPerformancePlan, planScriptPerformance,
   type Project, type ScriptDialogueAudioOverride, type ScriptPerformancePlan,
 } from '../../domain';
-import type { DesktopAutomationEdit, DesktopAutomationRendererRequest, DesktopAutomationResult } from '../../shared/desktop-automation-api';
+import type { ProductionEdit, DesktopAutomationEdit, DesktopAutomationRendererRequest, DesktopAutomationResult } from '../../shared/desktop-automation-api';
 import { characterAppearanceSlots } from '../../domain/services/CharacterAppearanceService';
 import { transformActionPresetApplication } from '../features/actions/actionPresetStore';
 import { timelineUiStore } from '../features/timeline/timelineUiStore';
@@ -89,10 +89,21 @@ function readState(request: DesktopAutomationRendererRequest): DesktopAutomation
 }
 
 type ShotEdit = Extract<DesktopAutomationRendererRequest['command'], { name: 'shot.create' | 'shot.rename' }>;
-type PureEdit = DesktopAutomationEdit | Omit<Extract<ShotEdit, {name: 'shot.create'}>, 'session' | 'expectedRevision'>
+type PureEdit = ProductionEdit | DesktopAutomationEdit | Omit<Extract<ShotEdit, {name: 'shot.create'}>, 'session' | 'expectedRevision'>
   | Omit<Extract<ShotEdit, {name: 'shot.rename'}>, 'session' | 'expectedRevision'>;
 
 function editProject(project: Project, operation: PureEdit): { project: Project; label: string; target: Record<string, unknown> } {
+  if (operation.name === 'asset.edit' || operation.name === 'layer.keyframe' ||
+      operation.name === 'character.create' || operation.name === 'character.composite.create' ||
+      operation.name === 'character.parts.create' || operation.name === 'character.definition.edit' ||
+      operation.name === 'character.part.instance.edit' || operation.name === 'character.bone.create' ||
+      operation.name === 'character.bone.edit') {
+    const check = (id: string) => editorProjectStore.assertAssetNotDeleting(id);
+    const change = operation.name === 'asset.edit' ? applyDesktopAssetEdit(project, operation.edit, check)
+      : operation.name === 'layer.keyframe' ? applyDesktopLayerKeyframe(project, operation)
+        : applyDesktopCharacterEdit(project, operation, check);
+    return { project: change.project, label: change.label, target: change.value };
+  }
   if (operation.name === 'shot.create') {
     const next = shots.create(project, { name: operation.title, durationMs: operation.durationMs });
     return { project: next, label: '创建镜头', target: { shotId: next.shots.at(-1)!.id } };
@@ -575,6 +586,10 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         }),
       });
     }
+    if ((command.name === 'batch' || command.name === 'sequence') && command.expectedRevision === undefined &&
+        command.operations.some(step => step.name === 'asset.edit' || step.name === 'layer.keyframe' || step.name.startsWith('character.'))) {
+      return fail('INVALID_REQUEST', 'Production edits require expectedRevision.');
+    }
     if (command.name === 'sequence') {
       const steps = command.operations.map(operation => ({ command: operation.name, result: commitOne(operation) }));
       return outcome(current.revision, { command: command.name, steps, allSucceeded: steps.every(({ result }) => result.ok) });
@@ -585,6 +600,7 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         return fail('INVALID_REQUEST', 'expectedRevision is required for Shot edits.');
       }
       const references = new Map<string, string>();
+      const characters = new Set<string>();
       const { value: steps } = editorProjectStore.editProjectWithResult((project) => {
         let next = project;
         const stepResults = command.operations.map((operation, index) => {
@@ -592,12 +608,24 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
             let pure: PureEdit;
             if (operation.name === 'shot.rename') {
               const shotId = typeof operation.shotId === 'string' ? operation.shotId : references.get(operation.shotId.ref);
-              if (!shotId) throw new Error('Batch reference does not identify an earlier created Shot.');
+              if (!shotId || (typeof operation.shotId !== 'string' && characters.has(operation.shotId.ref))) throw new Error('Batch reference does not identify an earlier created Shot.');
               pure = { ...operation, shotId };
+            } else if (operation.name === 'character.definition.edit' || operation.name === 'character.bone.create') {
+              const key = operation.characterId;
+              const characterId = typeof key === 'string' ? key : characters.has(key.ref) && references.get(key.ref);
+              if (!characterId) throw new Error('Expected an earlier Character reference.');
+              pure = { ...operation, characterId };
             } else {
               pure = operation;
             }
             const change = editProject(next, pure);
+            if ('as' in operation && operation.as && operation.name !== 'shot.create') {
+              if (references.has(operation.as)) throw new Error('Batch reference is already declared.');
+              const characterId = change.target.characterId;
+              if (typeof characterId !== 'string') throw new Error('Created Character has no ID.');
+              characters.add(operation.as);
+              references.set(operation.as, characterId);
+            }
             if (operation.name === 'shot.create' && operation.as) {
               if (references.has(operation.as)) throw new Error('Batch reference is already declared.');
               const shotId = change.target.shotId;

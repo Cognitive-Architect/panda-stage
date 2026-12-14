@@ -189,3 +189,25 @@ it('plans without allocating persistent identities and returns committed copy ID
   expect(editorProjectStore.undo()).toBe(true);
   expect(projectNow()).toEqual(before);
 });
+
+it('isolates typed references in atomic production batches and preserves independent sequence successes', () => {
+  const { edit } = open(buildProject());
+  const before = projectNow();
+  const create = { name: 'character.create', title: 'Hero', assetId: IDS.assetChar2, as: 'hero' };
+  const metadata = { name: 'asset.edit', edit: { kind: 'image', assetId: IDS.assetBg, changes: { name: 'Sky' } } };
+  const expression = { name: 'character.definition.edit', characterId: { ref: 'hero' },
+    edit: { kind: 'expression.add', name: 'Wow', source: { kind: 'image', assetId: IDS.assetChar2 } } };
+  expect(edit({ name: 'batch', operations: [create, metadata, { name: 'shot.rename', shotId: { ref: 'hero' }, title: 'Bad' }] }))
+    .toMatchObject({ ok: false });
+  expect(projectNow()).toBe(before);
+  const result = edit({ name: 'batch', operations: [create, expression, metadata] });
+  expect(result).toMatchObject({ ok: true, data: { references: { hero: expect.any(String) } } });
+  expect(projectNow().characters.find(item => item.name === 'Hero')?.expressions).toHaveLength(2);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(projectNow()).toEqual(before);
+  expect(edit({ name: 'sequence', operations: [
+    { ...metadata, edit: { ...metadata.edit, assetId: id(800) } }, metadata,
+  ] })).toMatchObject({ ok: true, data: { allSucceeded: false, steps: [{ result: { ok: false } }, { result: { ok: true } }] } });
+  expect(projectNow().assets.find(asset => asset.id === IDS.assetBg)?.name).toBe('Sky');
+});
