@@ -229,7 +229,15 @@ export function queryDesktopProject(sessionId: string, target: QueryTarget): Des
     }
     return ok({ ...scope, ...projectPage(
       shot.timelineEvents.filter(event => (!layerId || event.layerId === layerId) && intersects(event, target)), target,
-      event => event.type, ({ id, layerId, startMs, endMs, type }) => ({ id, layerId, startMs, endMs, type })) });
+      event => event.type, event => {
+        const { id, layerId, startMs, endMs, type } = event;
+        const summary = { id, layerId, startMs, endMs, type };
+        if (event.type === 'expression') return { ...summary, expressionId: event.expressionId };
+        if (event.type === 'graphic-frame') return { ...summary, animationId: event.animationId, sourceFrameIndex: event.sourceFrameIndex };
+        if (event.type === 'graphic-playback') return { ...summary, animationId: event.animationId,
+          firstFrame: event.firstFrame, range: event.range, playback: event.playback, playbackStartMs: event.playbackStartMs };
+        return summary;
+      }) });
   }
   const layer = shot.layers.find(({ id }) => id === target.layerId);
   if (!layer) return { ok: false, code: 'NOT_FOUND', message: 'Object not found in the specified Shot.' };
@@ -263,7 +271,9 @@ export function queryDesktopProject(sessionId: string, target: QueryTarget): Des
   const { id, name, source, parentLayerId, visualPlaceholder, x, y, scaleX, scaleY, rotationDeg, flipX, opacity, visible, locked } = layer;
   const object = { id, name, source, parentLayerId: parentLayerId ?? null, placeholder: visualPlaceholder === true, locked,
     authored: { x, y, scaleX, scaleY, rotationDeg, flipX, opacity, visible },
-    motionTrackCount: layer.shotMotion?.tracks.length ?? 0 };
+    motionTrackCount: layer.shotMotion?.tracks.length ?? 0,
+    ...(source.kind === 'animation' ? { animationPlayback: layer.animationPlayback, startTimeMs: layer.startTimeMs,
+      animationFirstFrame: layer.animationFirstFrame, animationSourceRange: layer.animationSourceRange } : {}) };
   if (target.timeMs === undefined) return ok({ shotId: shot.id, object });
   try {
     const evaluatedShot = evaluateShotAtTime(shot, target.timeMs, project);

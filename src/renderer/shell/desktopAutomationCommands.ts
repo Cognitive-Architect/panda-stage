@@ -1,3 +1,4 @@
+import { applyDesktopLayerTemporal } from './desktopAutomationLayerTemporal';
 import { prepareDesktopAssetReplacement } from './desktopAutomationAssetReplacement';
 import { applyDesktopEndEffector } from './desktopAutomationEndEffector';
 import { applyDesktopBodyPose, planDesktopBodyPose } from './desktopAutomationBodyPose';
@@ -382,6 +383,10 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
     if (command.name === 'motion-preset.save' || command.name === 'motion-preset.apply' || command.name === 'motion-preset.rename' ||
         command.name === 'motion-preset.delete') {
       const change = editorProjectStore.editProjectWithResult(project => applyDesktopMotionPreset(project, command));
+      return outcome(current.revision, { command: command.name, ...change.value });
+    }
+    if (command.name === 'layer.temporal.edit') {
+      const change = editorProjectStore.editProjectWithResult(project => applyDesktopLayerTemporal(project, command), '编辑时点与播放');
       return outcome(current.revision, { command: command.name, ...change.value });
     }
     if (command.name === 'layer.keyframe') {

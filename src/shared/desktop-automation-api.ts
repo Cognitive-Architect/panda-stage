@@ -1,3 +1,4 @@
+import { AnimationSourceRangeSchema } from '../domain/models/animationSourceRange';
 import { ManualCameraPoseSchema, ShotCameraAutoFramingSchema, ShotCameraKeySchema, ShotCameraModeSchema } from '../domain/models/shotCamera';
 import { CreativeIntentSourceSchema } from './creative-intent-source';
 import { GenesisCompletionChoiceSchema } from './genesis-completion-api';
@@ -24,7 +25,7 @@ import { ExportPreparationCameraModeSchema, ExportScopeSchema, PngSequenceOption
 import { AnimationBezierSchema, AnimationCurveSchema, AnimationInterpolationSchema, AnimationPropertySchema, TransformAnimationPropertySchema } from '../domain/models/animationKeys';
 import { AnimationTargetRefSchema } from '../domain/models/animationCore';
 import { ExportPreferencesSchema } from '../domain/models/exportPreferences';
-import { CharacterEndEffectorLockSchema, CharacterPartInstanceAdjustmentSchema, LayerAttachmentTargetSchema } from '../domain/models/layer';
+import { AnimationPlaybackSchema, CharacterEndEffectorLockSchema, CharacterPartInstanceAdjustmentSchema, LayerAttachmentTargetSchema } from '../domain/models/layer';
 import { FLA_GRAPHIC_STRUCTURE_MAX_DEPTH } from '../domain/models/flaGraphicStructure';
 import { SubtitleStyleOverrideSchema } from '../domain/models/subtitle';
 import { MouthCueStateSchema } from '../domain/models/timeline-event';
@@ -431,6 +432,21 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('motion-preset.rename'), ...Scene, expectedRevision: TimeMsSchema, presetId: z.uuid(), title: NameSchema }),
   z.strictObject({ name: z.literal('motion-preset.delete'), ...Scene, expectedRevision: TimeMsSchema, presetId: z.uuid(),
     detachRecipeReferences: z.boolean().optional() }),
+  z.strictObject({ name: z.literal('layer.temporal.edit'), ...GuardedScene, layerId: z.uuid(),
+    edit: z.discriminatedUnion('kind', [
+      z.strictObject({ kind: z.literal('expression.set'), timeMs: TimeMsSchema, expressionId: z.uuid() }),
+      z.strictObject({ kind: z.literal('expression.remove'), eventId: z.uuid() }),
+      z.strictObject({ kind: z.literal('graphic-frame.set'), timeMs: TimeMsSchema, animationId: z.uuid(), sourceFrameIndex: TimeMsSchema }),
+      z.strictObject({ kind: z.literal('graphic-frame.remove'), timeMs: TimeMsSchema, animationId: z.uuid(), eventId: z.uuid() }),
+      z.strictObject({ kind: z.literal('graphic-playback.sync'), timeMs: TimeMsSchema, endMs: TimeMsSchema, animationId: z.uuid(),
+        settings: z.strictObject({ firstFrame: TimeMsSchema, range: AnimationSourceRangeSchema, playback: AnimationPlaybackSchema }) }),
+      z.strictObject({ kind: z.literal('animation.playback'), startTimeMs: TimeMsSchema.optional(),
+        mode: z.enum(['once', 'loop']).optional(), endBehavior: z.enum(['hold', 'hide']).optional() })
+        .refine(edit => edit.startTimeMs !== undefined || edit.mode !== undefined || edit.endBehavior !== undefined,
+          'Provide an animation playback setting.'),
+      z.strictObject({ kind: z.literal('animation.source-loop'), firstFrame: TimeMsSchema, lastFrame: TimeMsSchema,
+        throughLayerId: z.uuid().optional(), closingReference: z.boolean().optional() }),
+    ]) }),
   z.strictObject({ name: z.literal('layer.keyframe'), ...GuardedScene, layerId: z.uuid(), edit: z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('upsert'), timeMs: TimeMsSchema,
       values: z.partialRecord(TransformAnimationPropertySchema, z.number().finite())
