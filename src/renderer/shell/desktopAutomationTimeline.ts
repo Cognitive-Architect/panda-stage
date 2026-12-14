@@ -1,3 +1,5 @@
+import { applyDiscretePropertyKeyMove, planDiscretePropertyKeyMove, planDiscretePropertyKeyScale } from '../../domain/services/DiscretePropertyKeyService';
+import { isValidFrameTime } from '../../domain/timeline/frame-grid';
 import { applyClipGroupMove, planClipGroupMove } from '../../domain/services/TimelineClipGroupService';
 import { CharacterBoneService, LayerMotionService, TimelineEventBatchService, characterBoneTargetRef,
   deleteUserMotionPreset, renameUserMotionPreset, readTargetAuthoredKeyValues, type Project } from '../../domain';
@@ -19,6 +21,24 @@ export function applyDesktopBoneKey(project: Project, command: Command<'characte
   const tracks = next.shots.find(shot => shot.id === shotId)?.layers.find(layer => layer.id === layerId)?.shotMotion?.tracks ?? [];
   return { project: next, label: '编辑骨骼关键帧', value: { ...target, timeMs, timeDomain: 'shot-local',
     keyValues: readTargetAuthoredKeyValues(tracks, characterBoneTargetRef(layerId, boneId), timeMs) } };
+}
+
+export function prepareDesktopKeyRetime(project: Project, command: Command<'timeline.keys.retime.plan' | 'timeline.keys.retime.apply'>) {
+  const { shotId, keys, edit, conflictPolicy } = command;
+  const shot = project.shots.find(item => item.id === shotId);
+  if (!shot || keys.some(key => !isValidFrameTime(key.timeMs) || key.timeMs > shot.durationMs)) {
+    throw new Error('The Shot or one selected key is outside the formal frame grid.');
+  }
+  const scope = { shotId, keys, conflictPolicy };
+  if (edit.kind === 'scale' && (!isValidFrameTime(edit.anchorTimeMs) || edit.anchorTimeMs > shot.durationMs)) {
+    throw new Error('The retime anchor must be on the Shot frame grid.');
+  }
+  const plan = edit.kind === 'move' ? planDiscretePropertyKeyMove(project, { ...scope, deltaFrames: edit.deltaFrames })
+    : planDiscretePropertyKeyScale(project, { ...scope, anchorTimeMs: edit.anchorTimeMs, scaleFactor: edit.scaleFactor });
+  // Run the same pure domain validation on the preview candidate as on a commit;
+  // a plan can therefore never silently miss timing-dependent value constraints.
+  const computed = applyDiscretePropertyKeyMove(project, plan);
+  return { project: computed.project, value: { edit, plan, remappedKeys: computed.remappedKeys } };
 }
 
 export function planDesktopTimelineClipGroup(project: Project, command: Command<'timeline.clip-group.plan' | 'timeline.clip-group.apply'>) {

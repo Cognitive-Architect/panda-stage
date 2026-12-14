@@ -270,6 +270,17 @@ const CameraMotionPresetSchema = z.strictObject({
   selectedOverrideId: z.uuid().optional(),
 });
 
+const TimelineKeyRetimeShape = {
+  ...GuardedScene,
+  keys: z.array(z.strictObject({
+    layerId: z.uuid(), target: AnimationTargetRefSchema, property: AnimationPropertySchema, timeMs: TimeMsSchema,
+  })).min(1).max(200),
+  edit: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('move'), deltaFrames: z.number().int().safe() }),
+    z.strictObject({ kind: z.literal('scale'), anchorTimeMs: TimeMsSchema, scaleFactor: z.number().finite().positive() }),
+  ]),
+  conflictPolicy: z.enum(['preserve', 'replace']).optional(),
+};
 const TimelineClipGroupShape = {
   ...GuardedScene,
   clips: z.array(z.discriminatedUnion('kind', [
@@ -446,6 +457,8 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
       z.strictObject({ kind: z.literal('move'), fromTimeMs: TimeMsSchema, toTimeMs: TimeMsSchema }),
       z.strictObject({ kind: z.literal('delete'), timeMs: TimeMsSchema }),
     ]) }),
+  z.strictObject({ name: z.literal('timeline.keys.retime.plan'), ...TimelineKeyRetimeShape }),
+  z.strictObject({ name: z.literal('timeline.keys.retime.apply'), ...TimelineKeyRetimeShape }),
   z.strictObject({ name: z.literal('timeline.clip-group.plan'), ...TimelineClipGroupShape }),
   z.strictObject({ name: z.literal('timeline.clip-group.apply'), ...TimelineClipGroupShape,
     expectedEffectiveDeltaMs: z.number().int().safe().optional() }),

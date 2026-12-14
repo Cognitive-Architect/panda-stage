@@ -5,7 +5,7 @@ import { prepareDesktopAssetReplacement } from './desktopAutomationAssetReplacem
 import { applyDesktopEndEffector } from './desktopAutomationEndEffector';
 import { applyDesktopBodyPose, planDesktopBodyPose } from './desktopAutomationBodyPose';
 import { applyDesktopBoneKey, applyDesktopMotionPreset, applyDesktopTimelineGap, planDesktopTimelineGap,
-  applyDesktopTimelineClipGroup, planDesktopTimelineClipGroup } from './desktopAutomationTimeline';
+  applyDesktopTimelineClipGroup, planDesktopTimelineClipGroup, prepareDesktopKeyRetime } from './desktopAutomationTimeline';
 import { applyDesktopCameraEdit } from './desktopAutomationCamera';
 import { applyDesktopGraphicEdit } from './desktopAutomationGraphic';
 import { applyDesktopSoundEdit } from './desktopAutomationAudio';
@@ -350,6 +350,12 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
     if (command.name === 'graphic.create' || command.name === 'graphic.edit' || command.name === 'graphic.instance.detach') {
       const change = editorProjectStore.editProjectWithResult(project => applyDesktopGraphicEdit(project, command));
       return outcome(current.revision, { command: command.name, ...change.value });
+    }
+    if (command.name === 'timeline.keys.retime.plan' || command.name === 'timeline.keys.retime.apply') {
+      const prepared = prepareDesktopKeyRetime(current.project, command);
+      if (command.name === 'timeline.keys.retime.plan') return { ok: true, data: { revision: current.revision, ...prepared.value } };
+      editorProjectStore.editProject(() => prepared.project, '调整选中关键帧时间');
+      return outcome(current.revision, { command: command.name, ...prepared.value });
     }
     if (command.name === 'timeline.clip-group.plan') return { ok: true, data: { revision: current.revision,
       ...planDesktopTimelineClipGroup(current.project, command) } };
