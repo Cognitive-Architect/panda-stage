@@ -54,6 +54,7 @@
 - 末端锁定：`character.end-effector.edit` 编辑明确的分件角色出场，支持指定目标 `add`、从指定帧捕捉 `pin`、`update / remove` 和把正式解算写成指定帧上的骨骼键 `solve`。支持角色坐标和舞台坐标，权重为 (0, 1]，时间范围左闭右开。用 `query` 的 `character-locks` 在指定帧读取当前锁和正式解算残差。不改共享骨架，也不绕过合法骨骼链、图层锁及帧格限制。
 - 镜头时点与素材播放：`layer.temporal.edit` 传当前 `session / expectedRevision / shotId / layerId`。可写入和删除表情切换、Graphic 源帧键，或设定 Graphic 同步窗口与普通动画起点、循环和结束方式。Graphic 帧键使用源文档帧索引 `sourceFrameIndex`，同步窗口及 `animation.source-loop` 的范围是零起点相对帧；同步窗口的结束时刻归下一段。用 `query timeline-events` 读实际事件 ID、表情或源帧，用 `query object` 查动画实例播放范围。只改指定实例，不修改共享定义。
 - 骨骼关键帧：`character.bone.keyframe` 以 `shotId / layerId / boneId` 和合法镜头局部帧定位，`edit.kind` 支持 `upsert / move / delete`。遵循与界面相同的骨骼转角限制，不改骨骼静态定义或图层基础姿势。
+- 多片段一起移动：`timeline.clip-group.plan` 传当前 `session / expectedRevision / shotId`，动作、对白、BGM 或 SFX 的真实 `clips` ID 和有符号 `requestedDeltaMs`。动作还需 `layerId`。计划返回共用边界、实际移动量、自动纳入的对白和需要拆分的共用声轨；`sharedAudioClipPolicy` 可为 `split` 或 `include`。用 `timeline.clip-group.apply` 同修订提交；偏移被裁到边界时传回计划中的 `effectiveDeltaMs` 作为 `expectedEffectiveDeltaMs`。保持组间相对距离、裁剪和源偏移，合法批次只需一次撤销。
 - 时间轴留白：先通过 `timeline.gap.plan` 查实际移动、吸附、跳过和不支持的项，`timeline.gap.apply` 用同一参数及 revision 提交。可指定图层、对白范围和共享音频策略；若需要延长镜头，传回计划的确切 `extensionToMs`。沿用现有 Spacer 支持范围。
 - 工程运动预设：用 `motion-preset.save` 保存源图层上已创作的键段或更新指定预设，`motion-preset.list` 查询，`motion-preset.apply` 在指定镜头和图层重用。支持重命名和安全删除；被配方引用时，只有明确要求 `detachRecipeReferences` 才会解除引用。删除预设不移除已应用到镜头的关键帧。
 

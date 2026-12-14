@@ -264,6 +264,16 @@ const CameraMotionPresetSchema = z.strictObject({
   selectedOverrideId: z.uuid().optional(),
 });
 
+const TimelineClipGroupShape = {
+  ...GuardedScene,
+  clips: z.array(z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('character-action'), clipId: z.uuid(), layerId: z.uuid() }),
+    z.strictObject({ kind: z.enum(['dialogue', 'bgm', 'sfx']), clipId: z.uuid() }),
+  ])).min(1).max(100).refine(clips => new Set(clips.map(clip => clip.clipId)).size === clips.length,
+    'Provide each clip once.'),
+  requestedDeltaMs: z.number().int().safe(),
+  sharedAudioClipPolicy: z.enum(['split', 'include']).optional(),
+};
 const TimelineGapShape = { ...Scene, expectedRevision: TimeMsSchema, shotId: z.uuid(), atMs: TimeMsSchema,
   durationMs: TimeMsSchema.positive(), layerIds: z.array(z.uuid()).min(1).max(100).optional(),
   includeDialogueLane: z.boolean().optional(), sharedClipPolicy: z.enum(['split', 'include']).optional() };
@@ -422,6 +432,9 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
       z.strictObject({ kind: z.literal('move'), fromTimeMs: TimeMsSchema, toTimeMs: TimeMsSchema }),
       z.strictObject({ kind: z.literal('delete'), timeMs: TimeMsSchema }),
     ]) }),
+  z.strictObject({ name: z.literal('timeline.clip-group.plan'), ...TimelineClipGroupShape }),
+  z.strictObject({ name: z.literal('timeline.clip-group.apply'), ...TimelineClipGroupShape,
+    expectedEffectiveDeltaMs: z.number().int().safe().optional() }),
   z.strictObject({ name: z.literal('timeline.gap.plan'), ...TimelineGapShape }),
   z.strictObject({ name: z.literal('timeline.gap.apply'), ...TimelineGapShape, extensionToMs: TimeMsSchema.nullable().optional() }),
   z.strictObject({ name: z.literal('motion-preset.list'), ...Scene, offset: TimeMsSchema.optional(),

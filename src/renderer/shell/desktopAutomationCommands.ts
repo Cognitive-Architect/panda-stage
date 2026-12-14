@@ -2,7 +2,8 @@ import { applyDesktopLayerTemporal } from './desktopAutomationLayerTemporal';
 import { prepareDesktopAssetReplacement } from './desktopAutomationAssetReplacement';
 import { applyDesktopEndEffector } from './desktopAutomationEndEffector';
 import { applyDesktopBodyPose, planDesktopBodyPose } from './desktopAutomationBodyPose';
-import { applyDesktopBoneKey, applyDesktopMotionPreset, applyDesktopTimelineGap, planDesktopTimelineGap } from './desktopAutomationTimeline';
+import { applyDesktopBoneKey, applyDesktopMotionPreset, applyDesktopTimelineGap, planDesktopTimelineGap,
+  applyDesktopTimelineClipGroup, planDesktopTimelineClipGroup } from './desktopAutomationTimeline';
 import { applyDesktopCameraEdit } from './desktopAutomationCamera';
 import { applyDesktopGraphicEdit } from './desktopAutomationGraphic';
 import { applyDesktopSoundEdit } from './desktopAutomationAudio';
@@ -346,6 +347,12 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
     }
     if (command.name === 'graphic.create' || command.name === 'graphic.edit' || command.name === 'graphic.instance.detach') {
       const change = editorProjectStore.editProjectWithResult(project => applyDesktopGraphicEdit(project, command));
+      return outcome(current.revision, { command: command.name, ...change.value });
+    }
+    if (command.name === 'timeline.clip-group.plan') return { ok: true, data: { revision: current.revision,
+      ...planDesktopTimelineClipGroup(current.project, command) } };
+    if (command.name === 'timeline.clip-group.apply') {
+      const change = editorProjectStore.editProjectWithResult(project => applyDesktopTimelineClipGroup(project, command), '移动时间轴片段组');
       return outcome(current.revision, { command: command.name, ...change.value });
     }
     if (command.name === 'timeline.gap.plan') return { ok: true, data: { revision: current.revision,

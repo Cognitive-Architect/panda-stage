@@ -1,3 +1,4 @@
+import { applyClipGroupMove, planClipGroupMove } from '../../domain/services/TimelineClipGroupService';
 import { CharacterBoneService, LayerMotionService, TimelineEventBatchService, characterBoneTargetRef,
   deleteUserMotionPreset, renameUserMotionPreset, readTargetAuthoredKeyValues, type Project } from '../../domain';
 import type { DesktopAutomationRendererRequest } from '../../shared/desktop-automation-api';
@@ -18,6 +19,22 @@ export function applyDesktopBoneKey(project: Project, command: Command<'characte
   const tracks = next.shots.find(shot => shot.id === shotId)?.layers.find(layer => layer.id === layerId)?.shotMotion?.tracks ?? [];
   return { project: next, label: '编辑骨骼关键帧', value: { ...target, timeMs, timeDomain: 'shot-local',
     keyValues: readTargetAuthoredKeyValues(tracks, characterBoneTargetRef(layerId, boneId), timeMs) } };
+}
+
+export function planDesktopTimelineClipGroup(project: Project, command: Command<'timeline.clip-group.plan' | 'timeline.clip-group.apply'>) {
+  return planClipGroupMove(project, command);
+}
+
+export function applyDesktopTimelineClipGroup(project: Project, command: Command<'timeline.clip-group.apply'>) {
+  const plan = planDesktopTimelineClipGroup(project, command);
+  if ((command.expectedEffectiveDeltaMs !== undefined || plan.clamped) && command.expectedEffectiveDeltaMs !== plan.effectiveDeltaMs) {
+    throw new Error('Use timeline.clip-group.plan and pass its exact effectiveDeltaMs as expectedEffectiveDeltaMs when clamped.');
+  }
+  const next = applyClipGroupMove(project, plan);
+  const before = project.shots.find(shot => shot.id === plan.shotId)!;
+  const after = next.shots.find(shot => shot.id === plan.shotId)!;
+  const oldAudio = new Set(before.audioClips.map(clip => clip.id));
+  return { project: next, value: { plan, createdAudioClipIds: after.audioClips.filter(clip => !oldAudio.has(clip.id)).map(clip => clip.id) } };
 }
 
 export function planDesktopTimelineGap(project: Project, input: Command<'timeline.gap.plan' | 'timeline.gap.apply'>) {
