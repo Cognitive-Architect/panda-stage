@@ -1,6 +1,7 @@
 import {
   ProjectSchema,
   reconcileFlaGraphicLayerOverrides,
+  reconcileSharedSceneLocalOverrides,
   scanAssetReferences,
   type Asset,
   type Project,
@@ -231,7 +232,10 @@ export class EditorProjectStore {
     }
     const parsedProject = ProjectSchema.parse(rawProject);
     this.assertSameProject(current.project, parsedProject);
-    const project = reconcileFlaGraphicLayerOverrides(current.project, parsedProject);
+    const project = reconcileSharedSceneLocalOverrides(
+      current.project,
+      reconcileFlaGraphicLayerOverrides(current.project, parsedProject),
+    );
     const nextJson = JSON.stringify(project);
     if (nextJson === (beforeJson ?? JSON.stringify(current.project))) {
       return { project: current.project, changed: false };

@@ -81,6 +81,7 @@ import { CharacterBoneControl } from '../features/properties/CharacterBoneContro
 import { GraphicFacePreview } from '../features/characters/GraphicFacePicker';
 import { DialogueInspector } from '../features/dialogue/DialogueInspector';
 import { TimelineKeyframeInspector } from '../features/properties/TimelineKeyframeInspector';
+import { SharedSceneInspectorSection } from '../features/shots/SharedSceneInspectorSection';
 import { Button, DecorativeIcon, IconButton } from '../ui';
 import { PortraitPropertiesSections, type InspectorPropertyGroups } from './PortraitPropertiesSections';
 import * as Menu from '@radix-ui/react-dropdown-menu';
@@ -1187,6 +1188,14 @@ export function RightInspector({
     <>
       {inspectorHeading}
       <ShotCameraControls embedded readOnly={editingSuspended} key={currentShot.id} shot={currentShot} timeMs={selectedCameraKeyTime ?? motionUi.currentTimeMs} onCurveDraft={previewCamera} />
+      {snapshot ? (
+        <SharedSceneInspectorSection
+          snapshot={snapshot}
+          shot={currentShot}
+          selectedLayerId={selectedLayerId}
+          disabled={editingSuspended}
+        />
+      ) : null}
     </>
   ) : instanceBatchMode && snapshot && instanceEditScope && instanceSelection ? (
     <>
@@ -1208,11 +1217,19 @@ export function RightInspector({
   ) : (
     <>
       {snapshot && currentShot ? (
-        <TimelineKeyframeInspector
-          project={snapshot.project}
-          shotId={currentShot.id}
-          disabled={editingSuspended}
-        />
+        <>
+          <SharedSceneInspectorSection
+            snapshot={snapshot}
+            shot={currentShot}
+            selectedLayerId={selectedLayerId}
+            disabled={editingSuspended}
+          />
+          <TimelineKeyframeInspector
+            project={snapshot.project}
+            shotId={currentShot.id}
+            disabled={editingSuspended}
+          />
+        </>
       ) : null}
     </>
   );

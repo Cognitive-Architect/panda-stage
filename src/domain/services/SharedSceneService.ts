@@ -29,6 +29,9 @@ function layerHasIndependentWork(shot: Shot, layer: Layer, link: ShotSharedScene
   if (layer.characterPartOverrides && Object.keys(layer.characterPartOverrides).length > 0) return true;
   if (layer.parkedRigPerformance || (layer.parkedRigBacklog?.length ?? 0) > 0) return true;
   if (layer.creativeActionBindings && layer.creativeActionBindings.length > 0) return true;
+  if (layer.controllerValues && Object.keys(layer.controllerValues).length > 0) return true;
+  if (layer.controllerTracks && layer.controllerTracks.length > 0) return true;
+  if (layer.skinId) return true;
   if (shot.timelineEvents.some((event) => event.layerId === layer.id)) return true;
   if (shot.dialogues.some((dialogue) => dialogue.speakerLayerId === layer.id)) return true;
   // Another layer in the shot depends on this layer as its parent (and is not just another clean shared member)
@@ -174,32 +177,273 @@ export function materializeSharedSceneIntoShot(
     return nextLayer;
   });
 
-  // Shared default camera only applies when shot has not overridden default camera AND has no local camera keys.
+  // R003 (Q36/Q38): Distinguish inherited 0ms initial camera key from local camera
+  // refinement. While `!link.cameraOverridden`, shots with no local multi-key animation
+  // (0 keys or single 0ms initial key, no local overrides) continue inheriting updates
+  // to `sharedScene.defaultCamera` cleanly!
   let nextCamera = shot.camera;
-  if (
-    sharedScene.defaultCamera &&
-    !link.cameraOverridden &&
-    (!shot.camera || shot.camera.keys.length === 0)
-  ) {
+  const hasLocalCameraAnimation =
+    Boolean(shot.camera) &&
+    ((shot.camera!.keys.length > 1) ||
+      (shot.camera!.keys.length === 1 && shot.camera!.keys[0]!.timeMs !== 0) ||
+      Boolean(shot.camera!.overrides?.length));
+  if (sharedScene.defaultCamera && !link.cameraOverridden && !hasLocalCameraAnimation) {
     const cam = sharedScene.defaultCamera;
-    nextCamera = {
-      mode: cam.mode,
-      keys: [
-        {
-          timeMs: 0,
-          centerX: cam.centerX,
-          centerY: cam.centerY,
-          zoom: cam.zoom,
-          rotationDeg: cam.rotationDeg,
-          interpolationToNext: 'linear',
-        },
-      ],
-      ...(shot.camera?.overrides ? { overrides: shot.camera.overrides } : {}),
-    };
-    changed = true;
+    const existing0 = shot.camera?.keys[0];
+    const cameraDiffers =
+      !shot.camera ||
+      shot.camera.mode !== cam.mode ||
+      !existing0 ||
+      existing0.timeMs !== 0 ||
+      existing0.centerX !== cam.centerX ||
+      existing0.centerY !== cam.centerY ||
+      existing0.zoom !== cam.zoom ||
+      existing0.rotationDeg !== cam.rotationDeg;
+    if (cameraDiffers) {
+      nextCamera = {
+        mode: cam.mode,
+        keys: [
+          {
+            timeMs: 0,
+            centerX: cam.centerX,
+            centerY: cam.centerY,
+            zoom: cam.zoom,
+            rotationDeg: cam.rotationDeg,
+            interpolationToNext: existing0?.interpolationToNext ?? 'linear',
+          },
+        ],
+      };
+      changed = true;
+    }
   }
 
   return changed ? { ...shot, layers: nextLayers, ...(nextCamera ? { camera: nextCamera } : {}) } : shot;
+}
+
+/**
+ * R003 (Q36/Q38): Explicitly updates a SharedScene's default camera and propagates
+ * to all linked shots whose `cameraOverridden` is false and which have no local
+ * camera keyframe animation.
+ */
+export function updateSharedSceneDefaultCamera(
+  rawProject: Project,
+  sharedSceneId: string,
+  defaultCamera: SharedSceneDefaultCamera | null,
+  now: () => Date = () => new Date(),
+): { readonly project: Project; readonly affectedShotIds: readonly string[] } {
+  const project = ProjectSchema.parse(rawProject);
+  const scene = (project.sharedScenes ?? []).find((candidate) => candidate.id === sharedSceneId);
+  if (!scene) throw new Error('共享布景不存在。');
+
+  const timestamp = now().toISOString();
+  const nextSceneBase: SharedSceneDefinition = {
+    ...scene,
+    updatedAt: timestamp,
+  };
+  if (defaultCamera) {
+    nextSceneBase.defaultCamera = defaultCamera;
+  } else {
+    delete nextSceneBase.defaultCamera;
+  }
+  const updatedScene = SharedSceneDefinitionSchema.parse(nextSceneBase);
+
+  const affectedShotIds: string[] = [];
+  const nextShots = project.shots.map((shot) => {
+    if (shot.sharedSceneLink?.sharedSceneId !== sharedSceneId) return shot;
+    const materialized = materializeSharedSceneIntoShot(shot, updatedScene);
+    if (materialized !== shot) affectedShotIds.push(shot.id);
+    return materialized;
+  });
+
+  return {
+    project: ProjectSchema.parse({
+      ...project,
+      sharedScenes: (project.sharedScenes ?? []).map((candidate) =>
+        candidate.id === sharedSceneId ? updatedScene : candidate,
+      ),
+      shots: nextShots,
+      updatedAt: timestamp,
+    }),
+    affectedShotIds,
+  };
+}
+
+/**
+ * R003 (Q39): Clears local camera override on a linked Shot and immediately
+ * restores inherited SharedScene default camera values (Pull).
+ */
+export function restoreSharedSceneCameraInheritance(
+  rawProject: Project,
+  shotId: string,
+  now: () => Date = () => new Date(),
+): Project {
+  const project = ProjectSchema.parse(rawProject);
+  const shot = project.shots.find((candidate) => candidate.id === shotId);
+  if (!shot?.sharedSceneLink) throw new Error('该镜头未关联共享布景。');
+  const sharedScene = (project.sharedScenes ?? []).find(
+    (scene) => scene.id === shot.sharedSceneLink!.sharedSceneId,
+  );
+  if (!sharedScene) throw new Error('关联的共享布景不存在。');
+
+  const resetShot: Shot = {
+    ...shot,
+    sharedSceneLink: {
+      ...shot.sharedSceneLink,
+      cameraOverridden: false,
+    },
+  };
+  delete resetShot.camera;
+  const materialized = materializeSharedSceneIntoShot(resetShot, sharedScene);
+  return ProjectSchema.parse({
+    ...project,
+    shots: project.shots.map((candidate) => (candidate.id === shot.id ? materialized : candidate)),
+    updatedAt: now().toISOString(),
+  });
+}
+
+function diffLayerSharedOverrideGroups(prevLayer: Layer, nextLayer: Layer): SharedSceneOverrideGroup[] {
+  const groups: SharedSceneOverrideGroup[] = [];
+  if (
+    prevLayer.x !== nextLayer.x ||
+    prevLayer.y !== nextLayer.y ||
+    prevLayer.scaleX !== nextLayer.scaleX ||
+    prevLayer.scaleY !== nextLayer.scaleY ||
+    prevLayer.rotationDeg !== nextLayer.rotationDeg ||
+    prevLayer.flipX !== nextLayer.flipX
+  ) {
+    groups.push('transform');
+  }
+  if (
+    prevLayer.opacity !== nextLayer.opacity ||
+    prevLayer.visible !== nextLayer.visible ||
+    JSON.stringify(prevLayer.visualEffects ?? null) !==
+      JSON.stringify(nextLayer.visualEffects ?? null)
+  ) {
+    groups.push('appearance');
+  }
+  if (
+    prevLayer.zIndex !== nextLayer.zIndex ||
+    prevLayer.depth !== nextLayer.depth ||
+    prevLayer.cameraSpace !== nextLayer.cameraSpace
+  ) {
+    groups.push('layout');
+  }
+  if (JSON.stringify(prevLayer.source) !== JSON.stringify(nextLayer.source)) {
+    groups.push('source');
+  }
+  if (prevLayer.parentLayerId !== nextLayer.parentLayerId) {
+    groups.push('hierarchy');
+  }
+  return groups;
+}
+
+/**
+ * R003 (§7 ADR): Unified automatic local-override reconciliation for ordinary edits.
+ * Whenever an ordinary edit (canvas drag, inspector, parenting, source swap, layout,
+ * camera key/edit) modifies a linked Shot without explicitly mutating `sharedScenes`
+ * or that Shot's `sharedSceneLink`, automatically records the exact changed
+ * `memberOverrides` groups and/or `cameraOverridden = true` inside the SAME transaction.
+ * Explicit SharedScene propagation / Pull / Push / Undo / Redo are never falsely marked!
+ */
+export function reconcileSharedSceneLocalOverrides(
+  prevProject: Project,
+  nextProject: Project,
+): Project {
+  if (!prevProject.sharedScenes?.length || !nextProject.sharedScenes?.length) {
+    return nextProject;
+  }
+  // If sharedScenes definitions themselves were edited in this commit (explicit shared
+  // propagation, Push, add/remove member, shared camera update), do NOT mark local overrides.
+  if (
+    prevProject.sharedScenes !== nextProject.sharedScenes &&
+    JSON.stringify(prevProject.sharedScenes) !== JSON.stringify(nextProject.sharedScenes)
+  ) {
+    return nextProject;
+  }
+
+  const prevShotsById = new Map(prevProject.shots.map((s) => [s.id, s]));
+  let anyChanged = false;
+
+  const nextShots = nextProject.shots.map((nextShot) => {
+    const link = nextShot.sharedSceneLink;
+    if (!link) return nextShot;
+    const prevShot = prevShotsById.get(nextShot.id);
+    if (!prevShot?.sharedSceneLink) return nextShot;
+    // If this shot's sharedSceneLink was explicitly mutated (Pull, Link, Detach, explicit record), skip.
+    if (
+      prevShot.sharedSceneLink !== link &&
+      JSON.stringify(prevShot.sharedSceneLink) !== JSON.stringify(link)
+    ) {
+      return nextShot;
+    }
+
+    const prevLayersById = new Map(prevShot.layers.map((l) => [l.id, l]));
+    const nextLayersById = new Map(nextShot.layers.map((l) => [l.id, l]));
+
+    let linkChanged = false;
+    let nextMemberLayerIds = link.memberLayerIds;
+    let nextMemberOverrides = link.memberOverrides;
+    let nextCameraOverridden = link.cameraOverridden;
+
+    for (const [memberId, layerId] of Object.entries(link.memberLayerIds)) {
+      const prevLayer = prevLayersById.get(layerId);
+      const nextLayer = nextLayersById.get(layerId);
+      if (prevLayer && !nextLayer) {
+        // Local layer deleted: cleanly remove stale member mapping
+        if (nextMemberLayerIds === link.memberLayerIds) {
+          nextMemberLayerIds = { ...link.memberLayerIds };
+        }
+        delete (nextMemberLayerIds as Record<string, string>)[memberId];
+        if (nextMemberOverrides === link.memberOverrides) {
+          nextMemberOverrides = { ...link.memberOverrides };
+        }
+        delete (nextMemberOverrides as Record<string, SharedSceneOverrideGroup[]>)[memberId];
+        linkChanged = true;
+        continue;
+      }
+      if (!prevLayer || !nextLayer || prevLayer === nextLayer) continue;
+      const changedGroups = diffLayerSharedOverrideGroups(prevLayer, nextLayer);
+      if (changedGroups.length === 0) continue;
+      const existing = new Set<SharedSceneOverrideGroup>(nextMemberOverrides[memberId] ?? []);
+      let added = false;
+      for (const group of changedGroups) {
+        if (!existing.has(group)) {
+          existing.add(group);
+          added = true;
+        }
+      }
+      if (added) {
+        if (nextMemberOverrides === link.memberOverrides) {
+          nextMemberOverrides = { ...link.memberOverrides };
+        }
+        (nextMemberOverrides as Record<string, SharedSceneOverrideGroup[]>)[memberId] = [...existing];
+        linkChanged = true;
+      }
+    }
+
+    if (
+      !nextCameraOverridden &&
+      prevShot.camera !== nextShot.camera &&
+      JSON.stringify(prevShot.camera ?? null) !== JSON.stringify(nextShot.camera ?? null)
+    ) {
+      nextCameraOverridden = true;
+      linkChanged = true;
+    }
+
+    if (!linkChanged) return nextShot;
+    anyChanged = true;
+    return {
+      ...nextShot,
+      sharedSceneLink: {
+        ...link,
+        memberLayerIds: nextMemberLayerIds,
+        memberOverrides: nextMemberOverrides,
+        cameraOverridden: nextCameraOverridden,
+      },
+    };
+  });
+
+  return anyChanged ? { ...nextProject, shots: nextShots } : nextProject;
 }
 
 export interface ExtractSharedSceneOptions {

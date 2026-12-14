@@ -169,6 +169,7 @@ import {
 } from '../timeline/frame-grid';
 import type { AnimationKey, ShotMotion } from '../models/animationCore';
 import { PositionProjectService } from './PositionProjectService';
+import { reconcileSharedSceneLocalOverrides } from './SharedSceneService';
 import {
   batchBaseParentEditCreatesCycle,
   evaluatedLayerWorldMatrix,
@@ -1049,12 +1050,13 @@ export class LayerService {
     if (layer.x === position.x && layer.y === position.y) {
       return project;
     }
-    return this.positionProjectService.applyBaseBoundLayerChange(
+    const moved = this.positionProjectService.applyBaseBoundLayerChange(
       project,
       shotId,
       layerId,
       position,
     );
+    return reconcileSharedSceneLocalOverrides(project, moved);
   }
 
   updateTransform(
@@ -1091,12 +1093,13 @@ export class LayerService {
     ) {
       return project;
     }
-    return this.positionProjectService.applyBaseBoundLayerChange(
+    const transformed = this.positionProjectService.applyBaseBoundLayerChange(
       project,
       shotId,
       layerId,
       replacement,
     );
+    return reconcileSharedSceneLocalOverrides(project, transformed);
   }
 
   updateFlaGraphicInstanceTransform(
@@ -5742,13 +5745,14 @@ export class LayerService {
   }
 
   private replaceShot(project: Project, shot: Shot): Project {
-    return ProjectSchema.parse({
+    const next = ProjectSchema.parse({
       ...project,
       shots: project.shots.map((candidate) =>
         candidate.id === shot.id ? shot : candidate,
       ),
       updatedAt: this.now().toISOString(),
     });
+    return reconcileSharedSceneLocalOverrides(project, next);
   }
 
   private appendLayer(
