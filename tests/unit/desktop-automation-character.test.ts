@@ -1,5 +1,5 @@
 import { afterEach, expect, it } from 'vitest';
-import { CharacterBoneService, CharacterEndEffectorLockService, characterBoneWorldRestTransforms, type Project } from '../../src/domain';
+import { CharacterBoneService, CharacterEndEffectorLockService, LayerService, ShotService, characterBoneWorldRestTransforms, type Project } from '../../src/domain';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
@@ -230,4 +230,61 @@ it('edits only the named Bone’s native pose keys with revision protection and 
   expect(layer?.characterBoneBasePose).toBeUndefined();
   expect(editorProjectStore.undo()).toBe(true);
   expect(editorProjectStore.getSnapshot()?.project).toEqual(beforeMove.project);
+});
+
+it('edits shared expression and mouth sources, protects references, and deletes only unused definitions', () => {
+  const project = buildProject();
+  const session = open(project);
+  const def = (characterId: string, edit: Record<string, unknown>) =>
+    run({ name: 'character.definition.edit', session, expectedRevision: editorProjectStore.getSnapshot()!.revision, characterId, edit });
+  expect(run({ name: 'query', target: { kind: 'character-references', characterId: IDS.character } })).toMatchObject({
+    ok: true, data: { referenceCount: expect.any(Number), items: expect.arrayContaining([expect.objectContaining({ kind: 'shot-layer-character' })]) },
+  });
+  const before = editorProjectStore.getSnapshot();
+  expect(def(IDS.character, { kind: 'delete', confirm: true })).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+  expect(editorProjectStore.getSnapshot()).toBe(before);
+  const added = def(IDS.character, { kind: 'expression.add', name: '惊讶', source: { kind: 'image', assetId: IDS.assetChar2 } });
+  expect(added).toMatchObject({ ok: true, data: { expressionId: expect.any(String), scope: 'definition' } });
+  if (!added.ok) throw new Error(added.message);
+  expect(def(IDS.character, { kind: 'expression.default', expressionId: added.data.expressionId })).toMatchObject({ ok: true });
+  expect(def(IDS.character, { kind: 'expression.remove', expressionId: added.data.expressionId })).toMatchObject({ ok: false });
+  expect(def(IDS.character, { kind: 'mouth.source', source: { kind: 'image', assetId: IDS.assetChar2 } })).toMatchObject({ ok: true });
+  expect(run({ name: 'query', target: { kind: 'character', characterId: IDS.character, section: 'mouth' } })).toMatchObject({
+    ok: true, data: { mouthOpenAssetId: IDS.assetChar2, section: 'mouth' },
+  });
+  const poseId = '13900000-0000-4000-8000-0000000000af';
+  const poseSet = { poses: [{ id: poseId, name: '静止', target: { kind: 'face' }, source: { kind: 'image', assetId: IDS.assetChar2 } }],
+    restPoseId: poseId, analyzerMapping: { rest: poseId, open: poseId, wide: poseId, round: poseId, closed: poseId },
+    driveMode: 'mouth-poses' };
+  expect(def(IDS.character, { kind: 'mouth.poses', poseSet })).toMatchObject({ ok: true, data: { changed: true } });
+  expect(def(IDS.character, { kind: 'mouth.poses', poseSet })).toMatchObject({ ok: true, data: { changed: false } });
+  expect(run({ name: 'query', target: { kind: 'character', characterId: IDS.character, section: 'mouth' } })).toMatchObject({
+    ok: true, data: { driveMode: 'mouth-poses', restPoseId: poseId, total: 1 },
+  });
+  const created = run({ name: 'character.create', session, expectedRevision: editorProjectStore.getSnapshot()!.revision,
+    title: 'Unused actor', assetId: IDS.assetChar2 });
+  if (!created.ok) throw new Error(created.message);
+  const id = String(created.data.characterId);
+  expect(def(id, { kind: 'rename', name: '未使用角色' })).toMatchObject({ ok: true });
+  expect(def(id, { kind: 'delete', confirm: true })).toMatchObject({ ok: true, data: { deleted: true } });
+  expect(editorProjectStore.getSnapshot()?.project.assets).toEqual(project.assets);
+});
+
+it('keeps private part edits in the exact Shot occurrence and retains the shared definition and other occurrence', () => {
+  const fixture = buildBoneFixture();
+  const addedShot = new ShotService().create(fixture.project, { name: '第二镜', durationMs: 1500 });
+  const secondShotId = addedShot.shots.at(-1)!.id;
+  const second = new LayerService().createFromAdaptiveCharacter(addedShot, secondShotId, fixture.characterId, { x: 250, y: 450 });
+  const session = open(second.project);
+  const current = editorProjectStore.getSnapshot()!;
+  const params = { name: 'character.part.instance.edit', session, expectedRevision: current.revision,
+    shotId: secondShotId, layerId: second.layer.id, partId: fixture.partIds[0], edit: { kind: 'appearance', visible: false, opacity: 0.5 } };
+  expect(run({ ...params, expectedRevision: current.revision + 1 })).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+  expect(run(params)).toMatchObject({ ok: true, data: { changed: true, scope: 'instance', override: { visible: false, opacity: 0.5 } } });
+  const updated = editorProjectStore.getSnapshot()!;
+  expect(updated.project.characters).toEqual(current.project.characters);
+  expect(updated.project.shots.find(shot => shot.id === fixture.shotId)).toEqual(current.project.shots.find(shot => shot.id === fixture.shotId));
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(editorProjectStore.getSnapshot()?.project).toEqual(current.project);
 });

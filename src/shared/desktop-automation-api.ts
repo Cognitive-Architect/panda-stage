@@ -16,7 +16,7 @@ import { FlaSoundImportRequestSchema } from './fla-sound-api';
 import { AssetImportErrorSchema } from './asset-import-api';
 import { ProjectNameSchema } from './project-api';
 import { SHOT_MIN_DURATION_MS } from '../domain/constants';
-import { BodyPlacementSchema, FacePlacementSchema, CharacterBoneSchema, CharacterPartSchema, CharacterPartTransformSchema } from '../domain/models/character';
+import { BodyPlacementSchema, FacePlacementSchema, CharacterBoneSchema, CharacterFaceGraphicSourceSchema, CharacterPartSchema, CharacterPartTransformSchema, CharacterPartVisualSourceSchema, MouthPoseSetSchema } from '../domain/models/character';
 import { NameSchema } from '../domain/models/common';
 import { AssetKeywordsSchema, AudioAssetUsageSchema, ImageAssetUsageSchema } from '../domain/models/asset';
 import { ExportOutputConfigurationSchema, ExportVideoFormatSchema } from './export-output-profile';
@@ -24,7 +24,7 @@ import { ExportPreparationCameraModeSchema, ExportScopeSchema, PngSequenceOption
 import { AnimationBezierSchema, AnimationCurveSchema, AnimationInterpolationSchema, AnimationPropertySchema, TransformAnimationPropertySchema } from '../domain/models/animationKeys';
 import { AnimationTargetRefSchema } from '../domain/models/animationCore';
 import { ExportPreferencesSchema } from '../domain/models/exportPreferences';
-import { LayerAttachmentTargetSchema } from '../domain/models/layer';
+import { CharacterPartInstanceAdjustmentSchema, LayerAttachmentTargetSchema } from '../domain/models/layer';
 import { FLA_GRAPHIC_STRUCTURE_MAX_DEPTH } from '../domain/models/flaGraphicStructure';
 import { SubtitleStyleOverrideSchema } from '../domain/models/subtitle';
 import { MouthCueStateSchema } from '../domain/models/timeline-event';
@@ -124,7 +124,8 @@ const QueryTargetSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('graphic-nodes'), animationId: z.uuid(), frameOrdinal: TimeMsSchema,
     parentPath: GraphicNodePathSchema.optional(), ...QueryPage }),
   z.strictObject({ kind: z.literal('character'), characterId: z.uuid(),
-    section: z.enum(['expressions', 'parts', 'bones', 'actions']).optional(), ...QueryPage }),
+    section: z.enum(['expressions', 'parts', 'bones', 'actions', 'mouth']).optional(), ...QueryPage }),
+  z.strictObject({ kind: z.literal('character-references'), characterId: z.uuid(), ...QueryPage }),
   z.strictObject({ kind: z.literal('dialogues'), shotId: z.uuid(), ...QueryPage, ...QueryWindow }),
   z.strictObject({ kind: z.literal('audio-clips'), shotId: z.uuid(), ...QueryPage, ...QueryWindow }),
   z.strictObject({ kind: z.literal('timeline-events'), shotId: z.uuid(), layerId: z.uuid().optional(), ...QueryPage, ...QueryWindow }),
@@ -136,6 +137,9 @@ const QueryTargetSchema = z.discriminatedUnion('kind', [
 
 const SessionSchema = z.object({ sessionId: z.uuid(), projectId: z.uuid(), instanceId: z.number().int().nonnegative() }).strict();
 const Scene = { session: SessionSchema };
+const CharacterFaceSourceSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('image'), assetId: z.uuid() }), CharacterFaceGraphicSourceSchema,
+]);
 const CompatEditScene = { ...Scene, expectedRevision: TimeMsSchema.optional() };
 const ProjectPathSchema = z.string().trim().min(1).max(32_767).refine(
   value => /^(?:[a-z]:[\\/]|\/)/iu.test(value) && !value.startsWith('//'),
@@ -414,6 +418,35 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('character.parts.create'), ...Scene, expectedRevision: TimeMsSchema,
     title: NameSchema, parts: z.array(CharacterPartSchema).min(1).max(100),
     sourceRootTransform: CharacterPartTransformSchema.optional(),
+  }),
+  z.strictObject({ name: z.literal('character.definition.edit'), ...Scene, expectedRevision: TimeMsSchema, characterId: z.uuid(),
+    edit: z.discriminatedUnion('kind', [
+      z.strictObject({ kind: z.literal('rename'), name: NameSchema }),
+      z.strictObject({ kind: z.literal('delete'), confirm: z.literal(true) }),
+      z.strictObject({ kind: z.literal('expression.add'), name: NameSchema, source: CharacterFaceSourceSchema }),
+      z.strictObject({ kind: z.literal('expression.rename'), expressionId: z.uuid(), name: NameSchema }),
+      z.strictObject({ kind: z.literal('expression.source'), expressionId: z.uuid(), source: CharacterFaceSourceSchema }),
+      z.strictObject({ kind: z.literal('expression.default'), expressionId: z.uuid().nullable() }),
+      z.strictObject({ kind: z.literal('expression.remove'), expressionId: z.uuid() }),
+      z.strictObject({ kind: z.literal('mouth.source'), source: CharacterFaceSourceSchema.nullable() }),
+      z.strictObject({ kind: z.literal('mouth.poses'), poseSet: MouthPoseSetSchema }),
+      z.strictObject({ kind: z.literal('face.placement'), placement: FacePlacementSchema }),
+      z.strictObject({ kind: z.literal('body.source'), assetId: z.uuid() }),
+      z.strictObject({ kind: z.literal('part.edit'), partId: z.uuid(), changes: z.strictObject({
+        displayName: CharacterPartSchema.shape.displayName, drawOrder: CharacterPartSchema.shape.drawOrder.optional(),
+        visible: CharacterPartSchema.shape.visible.optional(),
+      }).refine(changes => Object.keys(changes).length > 0, 'Provide part changes.') }),
+    ]),
+  }),
+  z.strictObject({ name: z.literal('character.part.instance.edit'), ...GuardedScene, layerId: z.uuid(), partId: z.uuid(),
+    edit: z.discriminatedUnion('kind', [
+      z.strictObject({ kind: z.literal('replace'), source: CharacterPartVisualSourceSchema,
+        sizeMode: z.enum(['fit', 'original']).optional(), allowRigidFallback: z.boolean().optional() }),
+      z.strictObject({ kind: z.literal('restore') }),
+      z.strictObject({ kind: z.literal('adjustment'), value: CharacterPartInstanceAdjustmentSchema }),
+      z.strictObject({ kind: z.literal('appearance'), opacity: z.number().min(0).max(1).optional(), visible: z.boolean().optional() })
+        .refine(value => value.opacity !== undefined || value.visible !== undefined, 'Provide opacity or visibility.'),
+    ]),
   }),
   z.strictObject({ name: z.literal('character.bone.create'), ...Scene, expectedRevision: TimeMsSchema, characterId: z.uuid(),
     bone: CharacterBoneSchema.pick({ name: true, parentBoneId: true, partId: true, restLocal: true, length: true,

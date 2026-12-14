@@ -317,7 +317,7 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       return outcome(current.revision, { command: command.name, projectId: updated.id,
         title: updated.name, exportPreferences: updated.exportPreferences ?? null });
     }
-    if (command.name === 'character.create' || command.name === 'character.composite.create' || command.name === 'character.parts.create' || command.name === 'character.bone.create' || command.name === 'character.bone.edit') {
+    if (command.name === 'character.create' || command.name === 'character.composite.create' || command.name === 'character.parts.create' || command.name === 'character.definition.edit' || command.name === 'character.part.instance.edit' || command.name === 'character.bone.create' || command.name === 'character.bone.edit') {
       const change = editorProjectStore.editProjectWithResult(project => applyDesktopCharacterEdit(project, command,
         assetId => editorProjectStore.assertAssetNotDeleting(assetId)));
       return outcome(current.revision, { command: command.name, ...change.value });

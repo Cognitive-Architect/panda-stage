@@ -47,6 +47,7 @@
 - 工程图像：`asset.image.read` 传当前工程 `session` 和确切 `assetId`；如果是已支持视频可指定零起点 `sampleIndex`（缺省为首个采样）。返回正式画布读取的实际 `bytesBase64`、尺寸与 MIME 类型，不切换镜头或选区。不把单张图像当作角色或 Graphic 组合画面。
 - 工程动画帧：`animation.frame.read` 传 `session / animationId`，可选零起点 `frameIndex`（默认为首帧）。按素材库预览时间轴取样，返回实际 PNG 或原帧图片、尺寸和 `renderKind`（原生 Graphic 或栅格帧）。越界、期间工程修订变化、Graphic 缺贴图时返回错误，不把残缺画面当成成功。无需加入舞台，不改选择或播放头。
 - 角色装配：原 `character.create` 继续创建整图角色。已有工程素材可用 `character.composite.create` 组合身体、脸部表情和可选张嘴图，或用 `character.parts.create` 组装明确的分件及其源映射。两条命令返回真实 ID，共用原生角色服务和撤销。
+- 角色编辑范围：`character.definition.edit` 使用 `characterId` 编辑共享定义（重命名、表情、默认脸、张嘴图、口型集合及驱动、脸部定位、复合身体和部分分件属性），会影响引用它的出场。删除需显式 `edit: {kind: "delete", confirm: true}`，已有镜头、对白和模板引用仍阻止删除，素材不会一起删除。先用 `query` 的 `character-references` 查看引用，`character` 的 `section: "mouth"` 读正式口型设置。只改一处出场时，用 `character.part.instance.edit` 指定 `shotId / layerId / partId`；可换源、恢复继承、调整局部位移/旋转/缩放和显隐/透明度。保持被锁图层、专业绑定和蒙皮限制。两个写命令都要求当前 `session / expectedRevision`。
 - 骨骼关键帧：`character.bone.keyframe` 以 `shotId / layerId / boneId` 和合法镜头局部帧定位，`edit.kind` 支持 `upsert / move / delete`。遵循与界面相同的骨骼转角限制，不改骨骼静态定义或图层基础姿势。
 - 时间轴留白：先通过 `timeline.gap.plan` 查实际移动、吸附、跳过和不支持的项，`timeline.gap.apply` 用同一参数及 revision 提交。可指定图层、对白范围和共享音频策略；若需要延长镜头，传回计划的确切 `extensionToMs`。沿用现有 Spacer 支持范围。
 - 工程运动预设：用 `motion-preset.save` 保存源图层上已创作的键段或更新指定预设，`motion-preset.list` 查询，`motion-preset.apply` 在指定镜头和图层重用。支持重命名和安全删除；被配方引用时，只有明确要求 `detachRecipeReferences` 才会解除引用。删除预设不移除已应用到镜头的关键帧。

@@ -10,6 +10,7 @@ import {
   DEFAULT_BODY_PLACEMENT,
   DEFAULT_CHARACTER_PART_STATIC_ADJUSTMENT,
   FacePlacementSchema,
+  MouthPoseSetSchema,
   TalkingAnimationPlaybackSchema,
   ProjectSchema,
   TalkingHeadMotionIntensityPercentSchema,
@@ -36,6 +37,7 @@ import {
   type FacePlacement,
   type ImageAsset,
   type Layer,
+  type MouthPoseSet,
   type LayerParentAttachment,
   type Project,
   type Shot,
@@ -1555,6 +1557,11 @@ export class CharacterService {
     if (Object.keys(sources).length) next.expressionTalkingSources = sources;
     else delete next.expressionTalkingSources;
     return this.replaceCharacter(project, next);
+  }
+
+  setMouthPoseSet(project: Project, characterId: string, mouthPoseSet: MouthPoseSet): Project {
+    const character = this.character(project, characterId);
+    return this.replaceCharacter(project, { ...character, mouthPoseSet: MouthPoseSetSchema.parse(mouthPoseSet) });
   }
 
   setMouthOpenAsset(

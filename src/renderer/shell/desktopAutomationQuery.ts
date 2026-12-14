@@ -2,7 +2,7 @@ import { listDesktopGraphics, queryDesktopGraphicNodes } from './desktopAutomati
 import { evaluateShotAtTime } from '../../domain/evaluate-shot-at-time';
 import { resolveCharacterPartVisualSource, resolveExpressionVisualSource, type Character } from '../../domain/models/character';
 import type { Asset } from '../../domain/models/asset';
-import { scanAssetReferences } from '../../domain/validators/referenceScanner';
+import { scanAssetReferences, scanCharacterReferences } from '../../domain/validators/referenceScanner';
 import { sameAnimationTarget } from '../../domain/models/animationCore';
 import { DEFAULT_EXPORT_PREFERENCES } from '../../domain/models/exportPreferences';
 import { prepareShotCamera } from '../../domain/shot-camera';
@@ -67,6 +67,14 @@ function queryCharacter(character: Character, input: Extract<QueryTarget, { kind
     ...(mode === 'composite' ? { bodyAssetId: character.bodyAssetId } : {}),
     partCount: parts.length, boneCount: bones.length, expressionCount: expressions.length, actionCount: actions.length,
   };
+  if (input.section === 'mouth') {
+    const poses = character.mouthPoseSet;
+    return { character: summary, section: 'mouth', driveMode: poses?.driveMode ?? null,
+      restPoseId: poses?.restPoseId ?? null, analyzerMapping: poses?.analyzerMapping ?? null,
+      talkingAnimationId: character.talkingAnimationId ?? null, talkingAnimationPlayback: character.talkingAnimationPlayback ?? null,
+      mouthOpenAssetId: character.mouthOpenAssetId ?? null, mouthOpenVisualSource: character.mouthOpenVisualSource ?? null,
+      ...projectPage(poses?.poses ?? [], input, pose => pose.name, pose => pose) };
+  }
   let detail;
   switch (input.section) {
     case 'parts':
@@ -157,6 +165,14 @@ export function queryDesktopProject(sessionId: string, target: QueryTarget): Des
       }
       const references = scanAssetReferences(project, target.assetId);
       return ok({ assetId: target.assetId, referenced: references.length > 0, referenceCount: references.length,
+        ...projectPage(references, target, ref => `${ref.kind} ${ref.label} ${ref.path}`, ref => ref) });
+    }
+    case 'character-references': {
+      if (!project.characters.some(({ id }) => id === target.characterId)) {
+        return { ok: false, code: 'NOT_FOUND', message: 'Character not found in this Project.' };
+      }
+      const references = scanCharacterReferences(project, target.characterId);
+      return ok({ characterId: target.characterId, referenceCount: references.length,
         ...projectPage(references, target, ref => `${ref.kind} ${ref.label} ${ref.path}`, ref => ref) });
     }
     case 'character': {
