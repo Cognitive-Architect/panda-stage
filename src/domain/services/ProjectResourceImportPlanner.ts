@@ -1,3 +1,5 @@
+import type { ReusableAnimationSegment } from '../models/reusableAnimationSegment';
+import { resolveFlaGraphicPreviewTimeline } from '../selectors/animationSourceTimeline';
 import type { ShotTemplate } from '../models/shotTemplate';
 import { remapBorrowedRigAssets } from '../selectors/layerCharacterAppearance';
 import { parkedRigRecords, parkedRigVisualSources } from '../selectors/parkedRigResources';
@@ -41,7 +43,8 @@ export type ProjectResourceImportItemKind =
   | 'character'
   | 'animation'
   | 'image'
-  | 'shot-template';
+  | 'shot-template'
+  | 'animation-segment';
 
 export interface ProjectResourceImportSelection {
   kind: ProjectResourceImportItemKind;
@@ -77,6 +80,7 @@ export interface ProjectResourceImportClosure {
   subtitleStyles: SubtitleStyle[];
   /** Source template IDs whose dependencies are needed for either import mode. */
   shotTemplateIds: string[];
+  animationSegmentIds?: string[];
   /**
    * Source character IDs directly referenced by selected templates. These
    * characters are copied (never reused) because template clips and attachments
@@ -98,6 +102,7 @@ export interface ProjectResourceImportPreviewPlan {
   animationCount: number;
   assetCount: number;
   templateCount: number;
+  animationSegmentCount?: number;
   retainedTemplateCount?: number;
   instantiatedShotCount?: number;
   retainedTemplates?: Array<{ sourceId: string; sourceName: string; proposedName: string }>;
@@ -151,6 +156,7 @@ export interface BuiltProjectResourceImportCandidate {
   importedSubtitleStyles: SubtitleStyle[];
   createdShotIds: string[];
   importedShotTemplateIds?: string[];
+  importedAnimationSegmentIds?: string[];
   assetIdMap: Map<string, string>;
   animationIdMap: Map<string, string>;
   characterIdMap: Map<string, string>;
@@ -351,6 +357,7 @@ export function collectProjectResourceClosure(
   const collectedVoiceProfiles = new Map<string, VoiceProfile>();
   const collectedSubtitleStyles = new Map<string, SubtitleStyle>();
   const collectedShotTemplateIds: string[] = [];
+  const collectedSegmentIds = new Set<string>();
   const collectedTemplateCharacterIds = new Set<string>();
   const issues: string[] = [];
 
@@ -626,6 +633,15 @@ export function collectProjectResourceClosure(
       collectAsset(selection.id, 'image', '所选图片');
     } else if (selection.kind === 'shot-template') {
       collectShotTemplate(selection.id);
+    } else if (selection.kind === 'animation-segment') {
+      const segment = sourceProject.animationSegments?.find(item => item.id === selection.id);
+      const source = segment && animationsById.get(segment.animationId);
+      if (!segment || !source || segment.range.lastFrame >= resolveFlaGraphicPreviewTimeline(source, true).totalFrames) {
+        issues.push('所选动画片段的源动画不存在或帧范围已经失效。');
+        continue;
+      }
+      collectedSegmentIds.add(segment.id);
+      collectAnimation(source.id, `片段“${segment.name}”`);
     }
   }
 
@@ -636,6 +652,7 @@ export function collectProjectResourceClosure(
     voiceProfiles: [...collectedVoiceProfiles.values()],
     subtitleStyles: [...collectedSubtitleStyles.values()],
     shotTemplateIds: collectedShotTemplateIds,
+    ...(collectedSegmentIds.size ? { animationSegmentIds: [...collectedSegmentIds] } : {}),
     templateCharacterIds: [...collectedTemplateCharacterIds],
     assetIds: [...collectedAssets.keys()],
     animationIds: [...collectedAnimations.keys()],
@@ -729,6 +746,17 @@ export function buildProjectResourceImportCatalog(
       hasNameConflict: false,
       supported: unsupported === null,
       ...(unsupported ? { reason: unsupported } : {}),
+    });
+  }
+
+  const segmentNames = new Set((targetProject.animationSegments ?? []).map(item => normalizeResourceName(item.name)));
+  for (const segment of sourceProject.animationSegments ?? []) {
+    const closure = collectProjectResourceClosure(sourceProject, [{ kind: 'animation-segment', id: segment.id }]);
+    const reason = closure.issues[0];
+    items.push({
+      id: segment.id, kind: 'animation-segment', name: segment.name, dependencyAssetCount: closure.assets.length,
+      dependencyAnimationCount: closure.animations.length, hasNameConflict: segmentNames.has(normalizeResourceName(segment.name)),
+      supported: reason === undefined, ...(reason ? { reason } : {}),
     });
   }
 
@@ -925,6 +953,10 @@ export function collectEffectiveImportScope(
       neededAnimIds.add(selection.id);
     }
   }
+  const importedSegmentIds = new Set(closure.animationSegmentIds ?? []);
+  for (const segment of sourceProject.animationSegments ?? []) {
+    if (importedSegmentIds.has(segment.id) && !reusedAnimations.has(segment.animationId)) neededAnimIds.add(segment.animationId);
+  }
   for (const animationId of templateDependencies.animationIds) {
     if (!reusedAnimations.has(animationId)) {
       neededAnimIds.add(animationId);
@@ -1116,6 +1148,7 @@ export function buildProjectResourceImportPreview(
     animationCount: effectiveScope.animationsToCreate.length,
     assetCount: effectiveScope.assetsToTransfer.length,
     templateCount: closure.shotTemplateIds.length,
+    ...(closure.animationSegmentIds?.length ? { animationSegmentCount: closure.animationSegmentIds.length } : {}),
     ...(retainedTemplateCount ? { retainedTemplateCount, instantiatedShotCount: closure.shotTemplateIds.length - retainedTemplateCount, retainedTemplates } : {}),
     subtitleStyleCount: effectiveScope.subtitleStylesToCreate.length,
     reusableAssetCount,
@@ -2297,13 +2330,27 @@ export function buildImportedProjectCandidate(options: {
     return character;
   });
 
+  const occupiedSegmentNames = new Set((targetProject.animationSegments ?? []).map(item => normalizeResourceName(item.name)));
+  const importedSegments: ReusableAnimationSegment[] = [];
+  for (const id of closure.animationSegmentIds ?? []) {
+    const source = sourceProject.animationSegments?.find(item => item.id === id);
+    if (!source) throw new Error(`Missing source animation segment ${id}.`);
+    const animationId = remapAnimation(source.animationId);
+    const animation = importedAnimations.find(item => item.id === animationId) ?? targetProject.animations.find(item => item.id === animationId);
+    if (!animation || source.range.lastFrame >= resolveFlaGraphicPreviewTimeline(animation, true).totalFrames) {
+      throw new Error(`The target animation cannot reproduce the source range of “${source.name}”.`);
+    }
+    const name = allocateUniqueResourceName(source.name, occupiedSegmentNames).name;
+    importedSegments.push({ ...source, id: allocateId(), name, animationId });
+  }
+
   const hasChanges =
     importedAssets.length > 0 ||
     importedAnimations.length > 0 ||
     cleanedCharacters.length > 0 ||
     importedVoiceProfiles.length > 0 ||
     importedSubtitleStyles.length > 0 ||
-    createdShots.length > 0 || retainedTemplates.length > 0;
+    createdShots.length > 0 || retainedTemplates.length > 0 || importedSegments.length > 0;
 
   const candidate = hasChanges
     ? ProjectSchema.parse({
@@ -2320,6 +2367,7 @@ export function buildImportedProjectCandidate(options: {
           ...importedSubtitleStyles,
         ],
         shots: [...targetProject.shots, ...createdShots],
+        ...(importedSegments.length ? { animationSegments: [...targetProject.animationSegments ?? [], ...importedSegments] } : {}),
         ...(retainedTemplates.length ? { shotTemplates: [...targetProject.shotTemplates ?? [], ...retainedTemplates] } : {}),
         updatedAt: updatedAtIso,
       })
@@ -2336,6 +2384,7 @@ export function buildImportedProjectCandidate(options: {
     importedVoiceProfiles,
     importedSubtitleStyles,
     createdShotIds: createdShots.map((shot) => shot.id),
+    ...(importedSegments.length ? { importedAnimationSegmentIds: importedSegments.map(segment => segment.id) } : {}),
     ...(retainedTemplates.length ? { importedShotTemplateIds: retainedTemplates.map(template => template.id) } : {}),
     assetIdMap,
     animationIdMap,

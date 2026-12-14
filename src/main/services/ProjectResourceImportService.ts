@@ -115,6 +115,7 @@ export interface ProjectResourceImportOperation {
   importedVoiceProfiles: VoiceProfile[];
   createdShotIds: string[];
   importedShotTemplateIds?: string[];
+  importedAnimationSegmentIds?: string[];
   nameConflicts: Array<{
     kind: 'character' | 'animation';
     sourceName: string;
@@ -854,6 +855,7 @@ export class ProjectResourceImportService {
               reusedCharacterIds: candidate.reusedCharacterIds,
               importedVoiceProfiles: candidate.importedVoiceProfiles,
               createdShotIds: candidate.createdShotIds,
+              ...(candidate.importedAnimationSegmentIds?.length ? { importedAnimationSegmentIds: candidate.importedAnimationSegmentIds } : {}),
               ...(candidate.importedShotTemplateIds?.length ? { importedShotTemplateIds: candidate.importedShotTemplateIds } : {}),
               nameConflicts: candidate.nameConflicts,
             };
@@ -909,6 +911,7 @@ export class ProjectResourceImportService {
             reusedCharacterIds: candidate.reusedCharacterIds,
             importedVoiceProfiles: candidate.importedVoiceProfiles,
             createdShotIds: candidate.createdShotIds,
+            ...(candidate.importedAnimationSegmentIds?.length ? { importedAnimationSegmentIds: candidate.importedAnimationSegmentIds } : {}),
             ...(candidate.importedShotTemplateIds?.length ? { importedShotTemplateIds: candidate.importedShotTemplateIds } : {}),
             nameConflicts: candidate.nameConflicts,
           };

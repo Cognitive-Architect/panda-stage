@@ -76,6 +76,7 @@ export async function executeDesktopResourceCommand(
             importedAssetIds: response.importedAssets.map(({ id }) => id), reusedAssetIds: response.reusedAssetIds,
             importedCharacterIds: response.importedCharacters.map(({ id }) => id), reusedCharacterIds: response.reusedCharacterIds ?? [],
             importedAnimationIds: response.importedAnimations.map(({ id }) => id), reusedAnimationIds: response.reusedAnimationIds ?? [],
+            ...(response.importedAnimationSegmentIds?.length ? { importedAnimationSegmentIds: response.importedAnimationSegmentIds } : {}),
             ...(response.importedShotTemplateIds?.length ? { importedShotTemplateIds: response.importedShotTemplateIds } : {}),
           });
           else errorCode = response.error.code;

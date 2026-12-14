@@ -624,6 +624,54 @@ describe('ProjectResourceImportService integration', () => {
     expect(await readFile(path.join(sourceRoot, 'project.json'), 'utf8')).toBe(sourceDocument);
   });
 
+  it('imports a standalone animation segment with its remapped definition and no source Shot or unrelated Character', async () => {
+    const dir = await makeTempDir('panda-animation-segment-import-');
+    const { sourceRoot, sourceProject, graphicId } = await createSourceFixture(dir);
+    const layer = new LayerService();
+    const range = { firstFrame: 0, lastFrame: 0 };
+    const playback = { mode: 'loop' as const, endBehavior: 'hold' as const };
+    const source = layer.saveAnimationSegment(sourceProject, { animationId: graphicId, name: 'Reusable segment', range, playback,
+      position: { x: 220, y: 280 } });
+    const segment = source.animationSegments![0]!;
+    const frozenSource = JSON.stringify(source);
+    await writeFile(path.join(sourceRoot, 'project.json'), frozenSource);
+    const projectService = new ProjectService();
+    const targetRoot = path.join(dir, 'target.pandastage');
+    const { project } = await projectService.create(targetRoot, { name: 'Standalone segment target' });
+    const scope = { projectRoot: targetRoot, project, baseRevision: 0, openInstanceId: 8 };
+    const importer = new ProjectResourceImportService({
+      projectService, getCurrentProjectSnapshot: () => ({ project, revision: 0, openInstanceId: 8 }),
+    });
+    const choice = await importer.selectSourceProject(scope, sourceRoot);
+    if (!choice.ok || choice.status !== 'selected') throw new Error('No source selection.');
+    expect(choice.items).toContainEqual(expect.objectContaining({
+      id: segment.id, kind: 'animation-segment', dependencyAnimationCount: 1, supported: true,
+    }));
+    const request = { ...scope, sourceToken: choice.sourceToken, resources: [{ kind: 'animation-segment' as const, id: segment.id }] };
+    expect(importer.previewImport(request)).toMatchObject({ ok: true, animationSegmentCount: 1, animationCount: 1, characterCount: 0 });
+    const result = await importer.importResources(request);
+    expect(result.importedAnimationSegmentIds).toHaveLength(1);
+    expect(ProjectResourceImportApplyResponseSchema.parse({ ...result, ok: true, status: 'completed' }))
+      .toMatchObject({ importedAnimationSegmentIds: result.importedAnimationSegmentIds });
+    expect(result.createdShotIds).toEqual([]);
+    const reopened = (await projectService.openReadOnly(targetRoot)).project;
+    expect(reopened.shots).toEqual(project.shots);
+    expect(reopened.characters).toEqual(project.characters);
+    const copied = reopened.animationSegments?.[0];
+    const definition = result.importedAnimations[0]!;
+    expect(definition.id).not.toBe(graphicId);
+    expect(copied).toMatchObject({ id: result.importedAnimationSegmentIds![0], range, playback, animationId: definition.id,
+      position: { x: 220, y: 280 } });
+    expect(copied?.id).not.toBe(segment.id);
+    const svg = result.importedAssets.find(asset => asset.sha256 === sha256(TINY_SVG));
+    expect(await readFile(path.join(targetRoot, svg!.relativePath))).toEqual(TINY_SVG);
+    const withShot = new ShotService().create(reopened, { name: 'Using imported segment', durationMs: 2000 });
+    const placed = layer.placeAnimationSegment(withShot, withShot.shots.at(-1)!.id, copied!.id, 500);
+    expect(placed.layer).toMatchObject({ source: { kind: 'animation', animationId: definition.id }, startTimeMs: 500,
+      animationSourceRange: range, animationPlayback: playback, x: 220, y: 280 });
+    expect(await readFile(path.join(sourceRoot, 'project.json'), 'utf8')).toBe(frozenSource);
+  });
+
   it('U5 previews and atomically imports one Graphic character with 301 dependencies', async () => {
     const tempDir = await makeTempDir('panda-wf05-capacity-');
     const source = await createSourceFixture(tempDir);

@@ -76,7 +76,7 @@ function buildPreviewRequestKey(input: {
     projectId: input.projectId,
     revision: input.revision,
     openInstanceId: input.openInstanceId,
-    resources: input.resources.map((item) => `${item.kind}:${item.id}`),
+    resources: input.resources.map((item) => `${item.kind}:${item.id}:${item.templateMode ?? ''}`),
     reuseIdenticalAssets: input.reuseIdenticalAssets,
     reuseDefinitions: input.reuseDefinitions
       .map((item) => `${item.kind}:${item.sourceId}->${item.targetId}`)
@@ -90,6 +90,7 @@ function optionTypeLabel(option: ProjectResourceImportOption): string {
     if (option.mode === 'composite') return '组合角色';
     return '单图角色';
   }
+  if (option.kind === 'animation-segment') return '动画片段';
   if (option.kind === 'animation') {
     return option.animationKind === 'fla-graphic' ? 'Graphic' : '帧动画';
   }
@@ -127,13 +128,14 @@ function inCategory(item: ProjectResourceImportOption, category: ResourceCategor
   if (category === 'background' || category === 'prop') {
     return item.kind === 'image' && (category === 'background' ? item.usage === 'background' : item.usage !== 'background');
   }
-  return item.kind === category;
+  return item.kind === category || (category === 'animation' && item.kind === 'animation-segment');
 }
 
 function resourceIcon(item: ProjectResourceImportOption) {
   switch (item.kind) {
     case 'character': return UserRound;
-    case 'animation': return Film;
+    case 'animation':
+    case 'animation-segment': return Film;
     case 'shot-template': return SquarePlay;
     default: return Image;
   }
@@ -633,8 +635,14 @@ export function ProjectResourceImportDialog({
                 {currentPreview.characterCount} 个角色、
                 {currentPreview.animationCount} 个 Graphic/动画、
                 预计复制 {currentPreview.newFileCount} 个素材文件
-                {(currentPreview.templateCount ?? 0) > 0
-                  ? ` · 新建 ${currentPreview.templateCount} 个镜头`
+                {(currentPreview.animationSegmentCount ?? 0) > 0
+                  ? ` · 保存 ${currentPreview.animationSegmentCount} 个动画片段`
+                  : ''}
+                {(currentPreview.retainedTemplateCount ?? 0) > 0
+                  ? ` · 保存 ${currentPreview.retainedTemplateCount} 个模板`
+                  : ''}
+                {(currentPreview.instantiatedShotCount ?? currentPreview.templateCount ?? 0) > 0
+                  ? ` · 新建 ${currentPreview.instantiatedShotCount ?? currentPreview.templateCount} 个镜头`
                   : ''}
                 {(currentPreview.reusedCharacterCount ?? 0) > 0 ||
                 (currentPreview.reusedAnimationCount ?? 0) > 0

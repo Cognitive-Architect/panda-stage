@@ -19,6 +19,7 @@ export const ProjectResourceImportItemKindSchema = z.enum([
   'animation',
   'image',
   'shot-template',
+  'animation-segment',
 ]);
 
 export const ProjectResourceImportSelectionSchema = z
@@ -212,6 +213,7 @@ export const ProjectResourceImportPreviewResponseSchema = z.union([
       animationCount: NonNegativeIntSchema,
       assetCount: NonNegativeIntSchema,
       templateCount: NonNegativeIntSchema.optional(),
+      animationSegmentCount: NonNegativeIntSchema.optional(),
       retainedTemplateCount: NonNegativeIntSchema.optional(),
       instantiatedShotCount: NonNegativeIntSchema.optional(),
       retainedTemplates: z.array(z.strictObject({ sourceId: IdSchema,
@@ -311,6 +313,7 @@ export const ProjectResourceImportApplyResponseSchema = z.union([
       /** Shots instantiated from selected cross-project Shot templates. */
       createdShotIds: z.array(IdSchema).optional(),
       importedShotTemplateIds: z.array(IdSchema).optional(),
+      importedAnimationSegmentIds: z.array(IdSchema).optional(),
       nameConflicts: z.array(ProjectResourceImportNameConflictSchema).max(500),
     })
     .strict(),
