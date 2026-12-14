@@ -48,3 +48,5 @@ Use dialogue.schedule.plan for numbered speaker recordings. Inspect matches and 
 Use asset.replacement.plan to inspect dialogue-voice targets. Only single-owner recordings with preserved source range and dialogue timing are eligible.
 
 Query character sections parts, bones and vector-skins before character.definition.edit. Use part.add/remove/source/adjust, face.binding, head.binding or skin.create/delete on shared definitions. For one occurrence use character.part.instance.edit. Replacement targets character-part and instance-part have different scopes. Inspect placement after fitting.
+
+Use character.definition.edit action.save/remove for animation-backed actions, action.edit capture/place/remove for authored parts and events. Query action-source tracks before action.source.edit on an instance copy. Use sourceTimeMs for key.upsert/delete/easing and sourceTimesMs with deltaFrames for keys.move.

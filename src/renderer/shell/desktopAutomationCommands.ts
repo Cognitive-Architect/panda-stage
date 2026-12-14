@@ -1,4 +1,4 @@
-import { applyDesktopActionSource } from './desktopAutomationActionSource';
+import { applyDesktopAction, applyDesktopActionSource } from './desktopAutomationActionSource';
 import { prepareDialogueSchedule } from './desktopAutomationSchedule';
 import { prepareDesktopLayerCopy, prepareDesktopLayerLayout } from './desktopAutomationLayerLayout';
 import { applyDesktopGraphicShape } from './desktopAutomationGraphicShape';
@@ -379,6 +379,10 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         command.name === 'dialogue.edit' || command.name === 'mouth.cue') {
       const change = editorProjectStore.editProjectWithResult(project => applyDesktopSoundEdit(project, command,
         assetId => editorProjectStore.assertAssetNotDeleting(assetId)));
+      return outcome(current.revision, { command: command.name, ...change.value });
+    }
+    if (command.name === 'action.edit') {
+      const change = editorProjectStore.editProjectWithResult(project => applyDesktopAction(project, command), '编辑角色动作');
       return outcome(current.revision, { command: command.name, ...change.value });
     }
     if (command.name === 'action.source.edit') {

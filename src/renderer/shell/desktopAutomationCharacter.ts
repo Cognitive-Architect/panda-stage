@@ -148,6 +148,10 @@ function editDefinition(
       assertAssetAvailable(edit.assetId);
       next = characters.replaceBodyAsset(project, characterId, edit.assetId);
       break;
+    case 'action.save':
+      next = characters.setAction(project, characterId, { ...edit, id: edit.actionId });
+      break;
+    case 'action.remove': next = characters.removeAction(project, characterId, edit.actionId); break;
     case 'skin.create': next = skins.create(project, characterId, edit); break;
     case 'skin.delete': next = skins.delete(project, characterId, edit.skinId); break;
     case 'face.binding': next = characters.setAdaptivePartsFaceBinding(project, characterId, edit.binding); break;
@@ -220,6 +224,7 @@ function editDefinition(
   const character = next.characters.find(candidate => candidate.id === characterId);
   return { project: next, label: '编辑角色定义', value: { scope: 'definition', characterId, edit: edit.kind,
     ...(edit.kind === 'skin.create' ? { skinId: skins.list(next, characterId).at(-1)?.id } : {}),
+    ...(edit.kind === 'action.save' ? { actionId: edit.actionId ?? character?.actions?.at(-1)?.id } : {}),
     ...(edit.kind === 'part.add' ? { partId: edit.part.partId } : {}),
     ...(edit.kind === 'expression.add' ? { expressionId: character?.expressions?.at(-1)?.id } : {}),
     ...(edit.kind === 'delete' ? { deleted: !character } : {}),

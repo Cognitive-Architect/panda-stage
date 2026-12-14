@@ -120,7 +120,7 @@ function queryCharacter(character: Character, input: Extract<QueryTarget, { kind
       break;
     case 'actions':
       detail = projectPage(actions, input, action => action.name, action =>
-        ({ id: action.id, name: action.name, kind: 'kind' in action ? action.kind : 'baked' }));
+        ({ ...action, kind: 'kind' in action ? action.kind : 'baked' }));
       break;
   }
   return { character: summary, ...(detail ? { section: input.section, ...detail } : {}),
