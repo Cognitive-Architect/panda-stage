@@ -124,7 +124,7 @@ const QueryTargetSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('graphic-nodes'), animationId: z.uuid(), frameOrdinal: TimeMsSchema,
     parentPath: GraphicNodePathSchema.optional(), ...QueryPage }),
   z.strictObject({ kind: z.literal('character'), characterId: z.uuid(),
-    section: z.enum(['expressions', 'parts', 'bones', 'actions', 'mouth']).optional(), ...QueryPage }),
+    section: z.enum(['expressions', 'parts', 'bones', 'actions', 'mouth', 'body-poses']).optional(), ...QueryPage }),
   z.strictObject({ kind: z.literal('character-references'), characterId: z.uuid(), ...QueryPage }),
   z.strictObject({ kind: z.literal('dialogues'), shotId: z.uuid(), ...QueryPage, ...QueryWindow }),
   z.strictObject({ kind: z.literal('audio-clips'), shotId: z.uuid(), ...QueryPage, ...QueryWindow }),
@@ -252,6 +252,9 @@ const CameraMotionPresetSchema = z.strictObject({
 const TimelineGapShape = { ...Scene, expectedRevision: TimeMsSchema, shotId: z.uuid(), atMs: TimeMsSchema,
   durationMs: TimeMsSchema.positive(), layerIds: z.array(z.uuid()).min(1).max(100).optional(),
   includeDialogueLane: z.boolean().optional(), sharedClipPolicy: z.enum(['split', 'include']).optional() };
+const BodyPoseShape = { ...GuardedScene, layerId: z.uuid(), timeMs: TimeMsSchema };
+const BodyPosePlacementShape = { ...BodyPoseShape, poseId: z.uuid(), editMode: z.enum(['base', 'keyframe']) };
+const BodyPoseTargetIds = z.array(z.uuid()).max(100).optional();
 const BoneKeyValuesSchema = z.partialRecord(z.enum(['transform.offsetX', 'transform.offsetY', 'transform.rotationDeg',
   'transform.scaleX', 'transform.scaleY']), z.number().finite())
   .refine(values => Object.keys(values).length > 0, 'Provide at least one Bone pose property.');
@@ -376,6 +379,12 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
       }).refine(patch => Object.values(patch).some(value => value !== undefined), 'Provide an authored transform field.'),
     }),
   ]) }),
+  z.strictObject({ name: z.literal('character.body-pose.save'), ...BodyPoseShape, title: z.string().trim().min(1).max(64),
+    partIds: BodyPoseTargetIds, boneIds: BodyPoseTargetIds })
+    .refine(command => (command.partIds?.length ?? 0) + (command.boneIds?.length ?? 0) > 0, 'Select at least one Part or Bone.'),
+  z.strictObject({ name: z.literal('character.body-pose.plan'), ...BodyPosePlacementShape }),
+  z.strictObject({ name: z.literal('character.body-pose.apply'), ...BodyPosePlacementShape }),
+  z.strictObject({ name: z.literal('character.body-pose.delete'), ...BodyPoseShape, poseId: z.uuid() }),
   z.strictObject({ name: z.literal('character.bone.keyframe'), ...GuardedScene, layerId: z.uuid(), boneId: z.uuid(),
     edit: z.discriminatedUnion('kind', [
       z.strictObject({ kind: z.literal('upsert'), timeMs: TimeMsSchema, values: BoneKeyValuesSchema }),

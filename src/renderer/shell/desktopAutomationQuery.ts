@@ -100,6 +100,10 @@ function queryCharacter(character: Character, input: Extract<QueryTarget, { kind
         return { id: expressionId, name: expressionName, source };
       });
       break;
+    case 'body-poses':
+      detail = projectPage(mode === 'adaptive-parts' ? character.bodyPoses ?? [] : [], input, pose => pose.name,
+        pose => ({ id: pose.id, name: pose.name, partIds: pose.parts.map(part => part.partId), boneIds: (pose.bones ?? []).map(bone => bone.boneId) }));
+      break;
     case 'actions':
       detail = projectPage(actions, input, action => action.name, action =>
         ({ id: action.id, name: action.name, kind: 'kind' in action ? action.kind : 'baked' }));

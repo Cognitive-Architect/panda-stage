@@ -1,3 +1,4 @@
+import { applyDesktopBodyPose, planDesktopBodyPose } from './desktopAutomationBodyPose';
 import { applyDesktopBoneKey, applyDesktopMotionPreset, applyDesktopTimelineGap, planDesktopTimelineGap } from './desktopAutomationTimeline';
 import { applyDesktopCameraEdit } from './desktopAutomationCamera';
 import { applyDesktopGraphicEdit } from './desktopAutomationGraphic';
@@ -336,6 +337,17 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       ...planDesktopTimelineGap(current.project, command) } };
     if (command.name === 'timeline.gap.apply') {
       const change = editorProjectStore.editProjectWithResult(project => applyDesktopTimelineGap(project, command));
+      return outcome(current.revision, { command: command.name, ...change.value });
+    }
+    if (command.name === 'character.body-pose.plan') {
+      const { project: planned, ...details } = planDesktopBodyPose(current.project, command);
+      return { ok: true, data: { revision: current.revision, changed: planned !== current.project,
+        shotId: command.shotId, layerId: command.layerId, poseId: command.poseId, timeMs: command.timeMs, editMode: command.editMode, ...details } };
+    }
+    if (command.name === 'character.body-pose.save' || command.name === 'character.body-pose.apply' ||
+        command.name === 'character.body-pose.delete') {
+      const change = editorProjectStore.editProjectWithResult(project => applyDesktopBodyPose(project, command),
+        command.name === 'character.body-pose.save' ? '保存身体姿势' : command.name === 'character.body-pose.delete' ? '删除身体姿势' : '应用身体姿势');
       return outcome(current.revision, { command: command.name, ...change.value });
     }
     if (command.name === 'character.bone.keyframe') {

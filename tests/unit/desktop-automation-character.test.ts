@@ -1,5 +1,5 @@
 import { afterEach, expect, it } from 'vitest';
-import { CharacterBoneService, CharacterEndEffectorLockService, LayerService, ShotService, characterBoneWorldRestTransforms, type Project } from '../../src/domain';
+import { CharacterBoneService, CharacterEndEffectorLockService, CharacterMotionService, LayerService, ShotService, characterBoneWorldRestTransforms, type Project } from '../../src/domain';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
@@ -287,4 +287,62 @@ it('keeps private part edits in the exact Shot occurrence and retains the shared
   expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
   expect(editorProjectStore.undo()).toBe(true);
   expect(editorProjectStore.getSnapshot()?.project).toEqual(current.project);
+});
+
+
+it('captures a native Body Pose, plans without History, and applies to only one explicitly addressed instance', () => {
+  const fixture = buildBoneFixture(2);
+  const partId = fixture.partIds[0]!;
+  const second = new LayerService().createFromAdaptiveCharacter(fixture.project, fixture.shotId, fixture.characterId, { x: 830, y: 510 });
+  const project = new CharacterMotionService().apply(second.project,
+    { shotId: fixture.shotId, layerId: fixture.layerId, partId, timeMs: 500, autoKey: false, editScope: 'instance' },
+    { 'transform.offsetX': 34, 'transform.rotationDeg': 26 });
+  const session = open(project);
+  const base = { session, shotId: fixture.shotId, timeMs: 500 };
+  const initial = editorProjectStore.getSnapshot()!;
+  const saved = run({ name: 'character.body-pose.save', ...base, expectedRevision: initial.revision,
+    layerId: fixture.layerId, title: '喜剧起手', partIds: [partId, IDS.unknownExpression] });
+  if (!saved.ok) throw new Error(saved.message);
+  expect(saved.data).toMatchObject({ partIds: [partId], omittedPartIds: [IDS.unknownExpression], revision: initial.revision + 1 });
+  const poseId = saved.data.poseId;
+  expect(run({ name: 'query', target: { kind: 'character', characterId: fixture.characterId, section: 'body-poses' } }))
+    .toMatchObject({ ok: true, data: { section: 'body-poses', items: [{ id: poseId, name: '喜剧起手', partIds: [partId] }] } });
+  const before = editorProjectStore.getSnapshot()!;
+  const selection = { ...base, layerId: second.layer.id, poseId, editMode: 'base', expectedRevision: before.revision };
+  expect(run({ name: 'character.body-pose.plan', ...selection })).toMatchObject({
+    ok: true, data: { changed: true, revision: before.revision, missingPartIds: [], unrepresentablePartIds: [] },
+  });
+  expect(editorProjectStore.getSnapshot()).toBe(before);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+  expect(run({ name: 'character.body-pose.apply', ...selection })).toMatchObject({
+    ok: true, data: { changed: true, revision: before.revision + 1 },
+  });
+  const after = editorProjectStore.getSnapshot()!;
+  const layer = (value: Project, id: string) => value.shots[0]!.layers.find(item => item.id === id);
+  expect(layer(after.project, fixture.layerId)).toEqual(layer(before.project, fixture.layerId));
+  const adjustment = layer(after.project, second.layer.id)?.characterPartOverrides?.[partId]?.adjustment;
+  expect(adjustment?.offsetX).toBeCloseTo(34, 9);
+  expect(adjustment?.rotationDeg).toBeCloseTo(26, 9);
+  expect(layer(after.project, second.layer.id)?.shotMotion).toEqual(layer(before.project, second.layer.id)?.shotMotion);
+  expect(run({ name: 'character.body-pose.apply', ...selection })).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+  expect(run({ name: 'character.body-pose.apply', ...selection, expectedRevision: after.revision })).toMatchObject({
+    ok: true, data: { changed: false, revision: after.revision },
+  });
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(2);
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(editorProjectStore.getSnapshot()?.project).toEqual(before.project);
+
+  const undoRevision = editorProjectStore.getSnapshot()!.revision;
+  expect(run({ name: 'character.body-pose.apply', ...selection, editMode: 'keyframe', expectedRevision: undoRevision }))
+    .toMatchObject({ ok: true, data: { changed: true, editMode: 'keyframe' } });
+  const keyed = editorProjectStore.getSnapshot()!;
+  const nativeKey = layer(keyed.project, second.layer.id)?.shotMotion?.tracks.find(track =>
+    track.target.kind === 'character-part' && track.target.partId === partId && track.property === 'transform.offsetX')
+    ?.keys.find(key => key.timeMs === 500);
+  expect(nativeKey?.value).toBeCloseTo(34, 9);
+  expect(run({ name: 'character.body-pose.delete', ...base, expectedRevision: keyed.revision, layerId: second.layer.id, poseId }))
+    .toMatchObject({ ok: true, data: { changed: true } });
+  const deleted = editorProjectStore.getSnapshot()!;
+  expect(adaptiveCharacterOf(deleted.project, fixture.characterId).bodyPoses).toEqual([]);
+  expect(layer(deleted.project, second.layer.id)).toEqual(layer(keyed.project, second.layer.id));
 });
