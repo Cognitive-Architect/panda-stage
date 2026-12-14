@@ -1,3 +1,4 @@
+import { summarizeDesktopLayerVisual } from './desktopAutomationLayerVisual';
 import { listDesktopGraphics, queryDesktopGraphicNodes } from './desktopAutomationGraphic';
 import { CharacterEndEffectorLockService } from '../../domain/services/CharacterEndEffectorLockService';
 import { evaluateShotAtTime } from '../../domain/evaluate-shot-at-time';
@@ -247,6 +248,16 @@ export function queryDesktopProject(sessionId: string, target: QueryTarget): Des
   }
   const layer = shot.layers.find(({ id }) => id === target.layerId);
   if (!layer) return { ok: false, code: 'NOT_FOUND', message: 'Object not found in the specified Shot.' };
+  if (target.kind === 'layer-visual') {
+    if (target.timeMs !== undefined && target.timeMs > shot.durationMs) {
+      return { ok: false, code: 'INVALID_REQUEST', message: 'The visual observation time is outside the Shot.' };
+    }
+    try {
+      return ok(summarizeDesktopLayerVisual(project, shot, layer, target.timeMs));
+    } catch {
+      return { ok: false, code: 'COMMAND_FAILED', message: 'Could not evaluate the requested layer appearance.' };
+    }
+  }
   if (target.kind === 'character-locks') {
     const source = layer.source;
     if (source.kind !== 'character' || !project.characters.some(character =>

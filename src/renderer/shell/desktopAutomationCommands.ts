@@ -1,3 +1,4 @@
+import { applyDesktopLayerVisual } from './desktopAutomationLayerVisual';
 import { applyDesktopReusableResource, planDesktopAnimationSegment } from './desktopAutomationReusableResource';
 import { applyDesktopLayerTemporal } from './desktopAutomationLayerTemporal';
 import { prepareDesktopAssetReplacement } from './desktopAutomationAssetReplacement';
@@ -391,6 +392,10 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
     if (command.name === 'motion-preset.save' || command.name === 'motion-preset.apply' || command.name === 'motion-preset.rename' ||
         command.name === 'motion-preset.delete') {
       const change = editorProjectStore.editProjectWithResult(project => applyDesktopMotionPreset(project, command));
+      return outcome(current.revision, { command: command.name, ...change.value });
+    }
+    if (command.name === 'layer.visual.edit') {
+      const change = editorProjectStore.editProjectWithResult(project => applyDesktopLayerVisual(project, command), '编辑图层视觉');
       return outcome(current.revision, { command: command.name, ...change.value });
     }
     if (command.name === 'layer.temporal.edit') {
