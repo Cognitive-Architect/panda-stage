@@ -1,7 +1,29 @@
 import { randomUUID } from 'node:crypto';
-import type { DesktopAutomationResult } from '../../shared/desktop-automation-api';
+import type { FlaFrameSequenceRange, FlaFrameSequenceRequest, FlaFrameSequenceResponse } from '../../shared/fla-frame-sequence-api';
+import type { FlaFrameSequenceService } from '../services/fla-frame-sequence-service';
+import type { DesktopFlaSequenceManifest, DesktopAutomationResult } from '../../shared/desktop-automation-api';
+import type { FlaEmbeddedVideoService } from '../services/FlaEmbeddedVideoService';
+import type { FlaVideoPreviewRequest, FlaVideoPreviewResponse } from '../../shared/fla-video-api';
 import type { FlaInspectionResponse } from '../../shared/fla-import-api';
+import type { FlaRenderTarget, FlaRenderableTargetCatalogOptions, FlaStaticSnapshotPreviewResponse } from '../../shared/fla-static-snapshot-api';
+import type { FlaStaticSnapshotRenderSession } from '../services/fla-static-snapshot-render-session';
+import type { FlaCharacterCreateRequest } from '../../shared/fla-character-create-api';
+import type { FlaGraphicInstanceCommitRequest } from '../../shared/fla-graphic-instance-api';
+import type { FlaPartPreviewResponse } from '../../shared/fla-part-preview-api';
+import type { FlaPartPreviewService } from '../services/FlaPartPreviewService';
 import type { FlaImportService } from '../services/FlaImportService';
+
+type SequenceJob = {
+  id: string;
+  range: FlaFrameSequenceRange;
+  completedFrameCount: number;
+  status: 'running' | 'completed' | 'cancelled' | 'failed';
+  error?: Extract<FlaFrameSequenceResponse, { ok: false }>['error'];
+};
+type SequenceServices = {
+  store: Pick<FlaFrameSequenceService, 'cancel' | 'subscribe' | 'isLatestAcceptedSequence' | 'getConfirmedSequence' | 'releaseSequence'>;
+  render: (request: FlaFrameSequenceRequest) => Promise<FlaFrameSequenceResponse>;
+};
 
 type Job = {
   id: string;
@@ -9,6 +31,12 @@ type Job = {
   cancelled: boolean;
   settled: boolean;
   result?: ReturnType<typeof inspectionReceipt>;
+  parts?: { id: string; generation: number; response?: FlaPartPreviewResponse; cancelled?: boolean; failed?: boolean };
+  sequence?: SequenceJob;
+  video?: { id: string; status: 'running' | 'cancelled' | 'completed' | 'failed'; response?: FlaVideoPreviewResponse };
+  targets?: Map<string, FlaRenderTarget>;
+  preview?: { id: string; target: FlaRenderTarget; response?: FlaStaticSnapshotPreviewResponse; cancelled?: boolean };
+
 };
 
 const ok = (data: Record<string, unknown>): DesktopAutomationResult => ({ ok: true, data });
@@ -20,7 +48,8 @@ function inspectionReceipt(result: FlaInspectionResponse) {
   const { ir, sessionId, diagnostics, trace } = result;
   const raster = ir.media.map(({ id, name, width, height }) => ({ id, name, width, height, kind: 'raster' }));
   const sounds = (ir.sounds ?? []).map(({ id, name, format }) => ({ id, name, format, kind: 'sound' }));
-  return { ok: true as const, sessionId, candidates: [...raster, ...sounds],
+  const videos = (ir.videos ?? []).map(({ name, width, height, fps, duration }) => ({ id: name, name, width, height, fps, duration, kind: 'video' }));
+  return { ok: true as const, sessionId, candidates: [...raster, ...sounds, ...videos],
     details: { sourceLabel: ir.source.basename, sourceSha256: ir.source.sha256,
       document: ir.document, summary: ir.summary, ...(ir.structure ? { structure: ir.structure } : {}),
       ...(trace ? { ingestMode: trace.ingestMode } : {}),
@@ -28,9 +57,27 @@ function inspectionReceipt(result: FlaInspectionResponse) {
 }
 
 /** Only receipts are owned here. The existing FLA inspector owns parsing and session lifetime. */
-export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, 'inspectSource' | 'cancel' | 'getSession'>) {
+export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, 'inspectSource' | 'cancel' | 'getSession'>,
+  snapshots?: Pick<FlaStaticSnapshotRenderSession, 'catalog' | 'preview' | 'cancel' | 'getConfirmedPreview'>,
+  parts?: Pick<FlaPartPreviewService, 'preview' | 'cancel' | 'getPlan'>,
+  sequences?: SequenceServices,
+  videos?: Pick<FlaEmbeddedVideoService, 'previewFromFlaSession' | 'cancelVideoPreview'>) {
   const jobs = new Map<string, Job>();
+  function live(id: string) {
+    const job = jobs.get(id);
+    const result = job?.result;
+    return job && !job.cancelled && result?.ok && service.getSession(result.sessionId) ? { job, result } : null;
+  }
   function release(job: Job) {
+    if (job.video?.status === 'running' && job.result?.ok) videos?.cancelVideoPreview(job.result.sessionId, job.video.id);
+    if (job.sequence && job.result?.ok) {
+      if (job.sequence.status === 'running') sequences?.store.cancel(job.result.sessionId, job.sequence.id);
+      sequences?.store.releaseSequence(job.sequence.id);
+    }
+    if (job.parts) parts?.cancel({ format: 'fla-part-preview-cancel', version: 1, requestId: job.parts.id });
+    if (job.preview && !job.preview.response) snapshots?.cancel({
+      format: 'fla-static-snapshot-cancel', version: 1, requestId: job.preview.id,
+    });
     if (job.result?.ok) service.cancel({ sessionId: job.result.sessionId });
     else if (!job.result && !job.cancelled) service.cancel({ requestId: job.id });
   }
@@ -79,6 +126,280 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       return ok({ jobId: id, status: 'completed', sessionId, ...details,
         total: candidates.length, offset, nextOffset: offset + limit < candidates.length ? offset + limit : null,
         candidates: candidates.slice(offset, offset + limit) });
+    },
+    hasSnapshotPreview: Boolean(snapshots),
+    hasVideo: Boolean(videos),
+    videoSession(id: string, videoName: string): string | null {
+      const current = live(id);
+      return current?.result.candidates.some(candidate => candidate.kind === 'video' && candidate.name === videoName)
+        ? current.result.sessionId : null;
+    },
+    startVideo(id: string, videoName: string, mode: FlaVideoPreviewRequest['mode']): DesktopAutomationResult {
+      const current = live(id);
+      if (!current || !current.result.candidates.some(candidate => candidate.kind === 'video' && candidate.name === videoName)) return missing();
+      if (!videos) return { ok: false, code: 'UNAVAILABLE', message: 'The formal FLA video preview is unavailable.' };
+      const { job, result } = current;
+      if (job.video?.status === 'running') return { ok: false, code: 'UNAVAILABLE', message: 'Cancel or finish the current video preview first.' };
+      const preview: NonNullable<Job['video']> = { id: randomUUID(), status: 'running' };
+      job.video = preview;
+      void videos.previewFromFlaSession({ sessionId: result.sessionId, requestId: preview.id, videoName, mode }).then(response => {
+        if (preview.status !== 'running') return;
+        preview.status = response.ok ? 'completed' : 'failed';
+        preview.response = response;
+      }, () => { if (preview.status === 'running') preview.status = 'failed'; });
+      return ok({ jobId: id, previewId: preview.id, status: 'running' });
+    },
+    videoStatus(id: string, previewId: string): DesktopAutomationResult {
+      const preview = live(id)?.job.video;
+      if (!preview || preview.id !== previewId) return missing();
+      const response = preview.response;
+      return ok({ jobId: id, previewId, status: preview.status,
+        ...(response?.ok ? { mimeType: response.mimeType, bytesBase64: Buffer.from(response.bytes.buffer, response.bytes.byteOffset, response.bytes.byteLength).toString('base64') }
+          : preview.status === 'failed' ? { message: response?.message ?? 'The formal video preview failed.' } : {}),
+      });
+    },
+    cancelVideo(id: string, previewId: string): DesktopAutomationResult {
+      const current = live(id);
+      const preview = current?.job.video;
+      if (!current || !preview || preview.id !== previewId) return missing();
+      if (preview.status === 'running' && videos?.cancelVideoPreview(current.result.sessionId, previewId)) preview.status = 'cancelled';
+      return ok({ jobId: id, previewId, status: preview.status, accepted: preview.status === 'cancelled' });
+    },
+    hasFrameSequence: Boolean(sequences && snapshots),
+    startSequence(id: string, range: FlaFrameSequenceRange): DesktopAutomationResult {
+      const current = live(id);
+      if (!current) return missing();
+      if (!sequences || !snapshots) return { ok: false, code: 'UNAVAILABLE', message: 'The formal FLA frame sequence renderer is unavailable.' };
+      const { job, result } = current;
+      const target = job.targets?.get(range.renderTargetId);
+      if (!target) return { ok: false, code: 'NOT_FOUND', message: 'Read the FLA catalog page again before selecting the source range.' };
+      if (range.endFrameIndex >= target.frameCount) return { ok: false, code: 'INVALID_REQUEST', message: 'The range exceeds the source frame count.' };
+      if (job.sequence?.status === 'running') return { ok: false, code: 'UNAVAILABLE', message: 'Cancel or finish the current frame sequence first.' };
+      if (job.sequence) sequences.store.releaseSequence(job.sequence.id);
+      const sequence: SequenceJob = { id: randomUUID(), range, completedFrameCount: 0, status: 'running' };
+      job.sequence = sequence;
+      const stopListening = sequences.store.subscribe(progress => {
+        if (progress.sessionId === result.sessionId && progress.requestId === sequence.id) {
+          sequence.completedFrameCount = progress.completedFrameCount;
+        }
+      });
+      void sequences.render({ format: 'fla-frame-sequence-render', version: 1,
+        requestId: sequence.id, sessionId: result.sessionId, range }).then(response => {
+        if (sequence.status !== 'running') return;
+        if (response.ok) {
+          sequence.completedFrameCount = response.items.length;
+          sequence.status = 'completed';
+        } else {
+          sequence.error = response.error;
+          sequence.status = response.error.code === 'SEQUENCE_CANCELLED' ? 'cancelled' : 'failed';
+        }
+      }, () => {
+        if (sequence.status === 'running') {
+          sequence.status = 'failed';
+          sequence.error = { code: 'RENDER_FAILED', message: 'The formal frame sequence could not render.',
+            requestId: sequence.id, completedFrameCount: sequence.completedFrameCount };
+        }
+      }).finally(stopListening);
+      return ok({ jobId: id, sequenceId: sequence.id, status: 'running', range });
+    },
+    sequenceStatus(id: string, sequenceId: string): DesktopAutomationResult {
+      const current = live(id);
+      const sequence = current?.job.sequence;
+      if (!current || !sequence || sequence.id !== sequenceId) return missing();
+      if (sequence.status === 'completed' && (!sequences?.store.isLatestAcceptedSequence(current.result.sessionId, sequenceId) ||
+          !sequences.store.getConfirmedSequence(sequenceId))) return missing();
+      return ok({ jobId: id, sequenceId, status: sequence.status, range: sequence.range,
+        completedFrameCount: sequence.completedFrameCount, totalFrameCount: sequence.range.endFrameIndex - sequence.range.startFrameIndex + 1,
+        ...(sequence.error ? { error: sequence.error } : {}) });
+    },
+    cancelSequence(id: string, sequenceId: string): DesktopAutomationResult {
+      const current = live(id);
+      const sequence = current?.job.sequence;
+      if (!current || !sequence || sequence.id !== sequenceId) return missing();
+      if (sequence.status === 'running' && sequences?.store.cancel(current.result.sessionId, sequenceId)) sequence.status = 'cancelled';
+      return ok({ jobId: id, sequenceId, status: sequence.status, accepted: sequence.status === 'cancelled' });
+    },
+    sequenceManifest(id: string, sequenceId: string): DesktopFlaSequenceManifest | null {
+      const current = live(id);
+      const sequence = current?.job.sequence;
+      if (!current || sequence?.id !== sequenceId || sequence.status !== 'completed' ||
+          !sequences?.store.isLatestAcceptedSequence(current.result.sessionId, sequenceId)) return null;
+      const frames = sequences.store.getConfirmedSequence(sequenceId);
+      if (!frames || frames.length !== sequence.range.endFrameIndex - sequence.range.startFrameIndex + 1 ||
+          frames.some((frame, index) => frame.frameIndex !== sequence.range.startFrameIndex + index)) return null;
+      const { sourceLabel, sourceSha256 } = current.result.details;
+      return { sessionId: current.result.sessionId, source: { basename: sourceLabel, sha256: sourceSha256 },
+        range: sequence.range, sequence: { requestId: sequenceId,
+          sha256EachFrame: frames.map(frame => frame.sha256),
+          widthEachFrame: frames.map(frame => frame.width),
+          heightEachFrame: frames.map(frame => frame.height),
+          byteLengthEachFrame: frames.map(frame => frame.byteLength),
+          targetRenderTargetIdEachFrame: frames.map(() => sequence.range.renderTargetId),
+        } };
+    },
+    hasPartPreview: Boolean(parts && snapshots),
+    async catalog(id: string, includeAuthoredStates: boolean, directory: FlaRenderableTargetCatalogOptions['directoryFor']): Promise<DesktopAutomationResult> {
+      const current = live(id);
+      if (!current) return missing();
+      if (!snapshots) return { ok: false, code: 'UNAVAILABLE', message: 'The formal FLA snapshot renderer is unavailable.' };
+      const { job, result } = current;
+      const page = await snapshots.catalog(result.sessionId, { includeAuthoredStates, directoryFor: directory ?? { search: '', offset: 0 } });
+      if (!live(id)) return missing();
+      if (!page.ok) return page.code === 'SESSION_NOT_FOUND' ? missing() : { ok: false, code: 'COMMAND_FAILED', message: page.message };
+      const items = page.directory?.items ?? [];
+      const retained = job.targets ??= new Map();
+      for (const { target } of items) {
+        retained.delete(target.renderTargetId);
+        retained.set(target.renderTargetId, target);
+      }
+      for (const key of retained.keys()) {
+        if (retained.size <= 256) break;
+        retained.delete(key);
+      }
+      return ok({ jobId: id, sessionId: result.sessionId, candidates: items.map(item => ({ ...item, status: 'unverified' })),
+        total: page.directory?.total ?? 0, nextOffset: page.directory?.hasMore ? (directory?.offset ?? 0) + items.length : null });
+    },
+    preview(id: string, candidateId: string, frameIndex?: number): DesktopAutomationResult {
+      const current = live(id);
+      if (!current) return missing();
+      if (!snapshots) return { ok: false, code: 'UNAVAILABLE', message: 'The formal FLA snapshot renderer is unavailable.' };
+      const { job, result } = current;
+      const candidate = job.targets?.get(candidateId);
+      if (!candidate) return { ok: false, code: 'NOT_FOUND', message: 'Read the FLA catalog page again before previewing this candidate.' };
+      const selectedFrameIndex = frameIndex ?? candidate.selectedFrameIndex ?? 0;
+      if (selectedFrameIndex >= candidate.frameCount) return { ok: false, code: 'INVALID_REQUEST', message: 'The frame is outside the selected source target.' };
+      const previewId = randomUUID();
+      const target = { ...candidate, selectedFrameIndex };
+      const preview: NonNullable<Job['preview']> = { id: previewId, target };
+      job.preview = preview;
+      void snapshots.preview({ format: 'fla-static-snapshot-preview', version: 1, requestId: previewId,
+        sessionId: result.sessionId, target }).then(response => { preview.response = response; },
+        () => { preview.response = { ok: false, error: { requestId: previewId, code: 'RENDER_FAILED', message: 'The formal preview failed.' } }; });
+      return ok({ jobId: id, previewId, status: 'running' });
+    },
+    previewStatus(id: string, previewId: string): DesktopAutomationResult {
+      const current = live(id);
+      const preview = current?.job.preview;
+      if (!current || !preview || preview.id !== previewId) return missing();
+      if (preview.cancelled) return ok({ jobId: id, previewId, status: 'cancelled' });
+      if (!preview.response) return ok({ jobId: id, previewId, status: 'running' });
+      if (!preview.response.ok) return ok({ jobId: id, previewId, status: 'failed', error: preview.response.error });
+      const { bytes, width, height, sha256, maskWarning, ikPoseWarning, projectionWarning } = preview.response;
+      // The formal renderer owns the retained image. Do not offer stale data for commit.
+      if (!snapshots?.getConfirmedPreview(previewId)) return missing();
+      const { sourceLabel, sourceSha256 } = current.result.details;
+      return ok({ jobId: id, previewId, status: 'completed',
+        snapshot: { source: { basename: sourceLabel, sha256: sourceSha256 }, target: preview.target,
+          preview: { byteLength: bytes.byteLength, width, height, sha256 } },
+        mimeType: 'image/png', pngBase64: Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64'),
+        ...(maskWarning ? { maskWarning } : {}), ...(ikPoseWarning ? { ikPoseWarning } : {}),
+        ...(projectionWarning ? { projectionWarning } : {}) });
+    },
+    cancelPreview(id: string, previewId: string): DesktopAutomationResult {
+      const preview = live(id)?.job.preview;
+      if (!preview || preview.id !== previewId) return missing();
+      if (preview.cancelled) return ok({ jobId: id, previewId, status: 'cancelled', accepted: true });
+      if (preview.response) return ok({ jobId: id, previewId, status: preview.response.ok ? 'completed' : 'failed', accepted: false });
+      const cancelled = snapshots?.cancel({ format: 'fla-static-snapshot-cancel', version: 1, requestId: previewId });
+      preview.cancelled = cancelled?.accepted;
+      return ok({ jobId: id, previewId, status: preview.cancelled ? 'cancelled' : 'running', accepted: Boolean(preview.cancelled) });
+    },
+    snapshotSession(id: string, previewId: string): string | null {
+      const current = live(id);
+      const preview = current?.job.preview;
+      return current && !preview?.cancelled && preview?.id === previewId && preview.response?.ok &&
+        snapshots?.getConfirmedPreview(previewId) ? current.result.sessionId : null;
+    },
+    startParts(id: string, candidateId: string, purpose: 'parts' | 'graphic-instance', frameIndex?: number): DesktopAutomationResult {
+      const current = live(id);
+      if (!current) return missing();
+      if (!parts) return { ok: false, code: 'UNAVAILABLE', message: 'The formal FLA Part preview is unavailable.' };
+      const { job, result } = current;
+      const target = job.targets?.get(candidateId);
+      if (!target) return { ok: false, code: 'NOT_FOUND', message: 'Read the FLA catalog page again first.' };
+      const selectedFrameIndex = frameIndex ?? (purpose === 'graphic-instance' ? 0 : target.selectedFrameIndex ?? 0);
+      if (selectedFrameIndex >= target.frameCount || (purpose === 'graphic-instance' && (target.kind !== 'scene' || selectedFrameIndex !== 0))) {
+        return { ok: false, code: 'INVALID_REQUEST', message: 'Choose a valid source frame; Graphic occurrences are prepared from the scene at frame zero.' };
+      }
+      const idPreview = randomUUID();
+      const generation = (job.parts?.generation ?? 0) + 1;
+      const preview: NonNullable<Job['parts']> = { id: idPreview, generation };
+      job.parts = preview;
+      // The real service owns only one held Part plan. Let it supersede the previous
+      // operation and release our old response references as well.
+      for (const other of jobs.values()) {
+        if (other !== job && other.parts) {
+          other.parts.cancelled = true;
+          delete other.parts.response;
+        }
+      }
+      void parts.preview({
+        format: 'fla-part-preview', version: 1, requestId: idPreview, sessionId: result.sessionId, generation,
+        ...(purpose === 'graphic-instance' ? { purpose } : {}),
+        target: { renderTargetId: candidateId, selectedFrameIndex },
+      }).then(response => { if (!preview.cancelled) preview.response = response; },
+        () => { preview.failed = true; });
+      return ok({ jobId: id, previewId: idPreview, status: 'running' });
+    },
+    partStatus(id: string, previewId: string, unitId?: string): DesktopAutomationResult {
+      const current = live(id);
+      const preview = current?.job.parts;
+      if (!current || !preview || preview.id !== previewId) return missing();
+      if (preview.cancelled) return ok({ jobId: id, previewId, status: 'cancelled' });
+      if (preview.failed) return ok({ jobId: id, previewId, status: 'failed', error: { code: 'RENDER_FAILED', message: 'Part preview failed.' } });
+      const response = preview.response;
+      if (!response) return ok({ jobId: id, previewId, status: 'running' });
+      if (!response.ok) return ok({ jobId: id, previewId, status: 'failed', error: response.error });
+      if (response.capability === 'WHOLE_IMAGE_ONLY') return ok({
+        jobId: id, previewId, status: 'completed', capability: response.capability, reason: response.reason,
+      });
+      if (!parts?.getPlan(response.planId, current.result.sessionId, preview.generation)) return missing();
+      const unit = unitId ? response.partPreviews.find(part => part.unitId === unitId) : undefined;
+      if (unitId && !unit) return { ok: false, code: 'NOT_FOUND', message: 'The unit is not in the retained Part preview.' };
+      return ok({ jobId: id, previewId, status: 'completed', capability: response.capability,
+        plan: { sessionId: current.result.sessionId, planId: response.planId, generation: preview.generation, poseIdentity: response.poseIdentity },
+        ...(response.capability === 'EDITABLE_PARTS_READY' ? { confirmation: {
+          confirmed: true, capability: response.capability, sessionId: current.result.sessionId, planId: response.planId,
+          requestId: previewId, generation: preview.generation, poseIdentity: response.poseIdentity,
+          target: { renderTargetId: response.target.renderTargetId, selectedFrameIndex: response.target.selectedFrameIndex },
+        } } : {}),
+        target: response.target, units: response.partPreviews.map(({ image, ...part }) => ({
+          ...part, width: image.width, height: image.height,
+        })),
+        ...(unit ? { image: { unitId: unit.unitId, mimeType: 'image/png',
+          pngBase64: Buffer.from(unit.image.bytes.buffer, unit.image.bytes.byteOffset, unit.image.bytes.byteLength).toString('base64') } } : {}) });
+    },
+    cancelParts(id: string, previewId: string): DesktopAutomationResult {
+      const preview = live(id)?.job.parts;
+      if (!preview || preview.id !== previewId) return missing();
+      if (!preview.cancelled && parts?.cancel({ format: 'fla-part-preview-cancel', version: 1, requestId: previewId }).accepted) {
+        preview.cancelled = true;
+        delete preview.response;
+      }
+      return ok({ jobId: id, previewId, accepted: Boolean(preview.cancelled) });
+    },
+    ownsCharacterParts(id: string, previewId: string, confirmation: FlaCharacterCreateRequest['confirmation']): boolean {
+      const current = live(id);
+      const holder = current?.job.parts;
+      const response = holder?.response;
+      if (!current || holder?.id !== previewId || holder.cancelled || !response?.ok ||
+        response.capability !== 'EDITABLE_PARTS_READY' || confirmation.capability !== response.capability) return false;
+      return confirmation.requestId === previewId && confirmation.sessionId === current.result.sessionId &&
+        confirmation.generation === holder.generation && response.planId === confirmation.planId &&
+        response.poseIdentity === confirmation.poseIdentity && response.target.renderTargetId === confirmation.target.renderTargetId &&
+        response.target.selectedFrameIndex === confirmation.target.selectedFrameIndex &&
+        Boolean(parts?.getPlan(confirmation.planId, confirmation.sessionId, confirmation.generation));
+    },
+    ownsGraphic(id: string, previewId: string, plan: FlaGraphicInstanceCommitRequest['plan']): boolean {
+      const current = live(id);
+      const holder = current?.job.parts;
+      const response = holder?.response;
+      return Boolean(current && holder?.id === previewId && !holder.cancelled &&
+        response?.ok && response.status === 'PREVIEW_READY' && response.capability !== 'WHOLE_IMAGE_ONLY' &&
+        response.planId === plan.planId && holder.generation === plan.generation &&
+        current.result.sessionId === plan.sessionId && response.poseIdentity === plan.poseIdentity &&
+        response.partPreviews.some(unit => unit.unitId === plan.unitId && unit.graphicInstanceImportable === true) &&
+        parts?.getPlan(plan.planId, plan.sessionId, plan.generation));
     },
     hasSound(sessionId: string, soundId: string): boolean {
       return [...jobs.values()].some(({ cancelled, result }) => !cancelled && result?.ok &&

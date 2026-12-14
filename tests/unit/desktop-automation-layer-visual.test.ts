@@ -1,0 +1,70 @@
+import { afterEach, expect, it } from 'vitest';
+import { defaultLayerVisualEffects } from '../../src/domain/models/layerVisualEffects';
+import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
+import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
+import { buildProject, IDS } from './domain/testProject';
+
+const sessionId = '72300000-0000-4000-8000-000000000001';
+afterEach(() => editorProjectStore.clear());
+function setup() {
+  const project = buildProject();
+  editorProjectStore.open('C:/temp/visual-contract.pandastage', project);
+  const session = { sessionId, instanceId: editorProjectStore.getProjectInstanceId()!, projectId: project.id };
+  const execute = (command: unknown) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+    requestId: sessionId, appVersion: '0.1.0', sessionId, deadlineMs: Date.now() + 5000, command,
+  }), () => false);
+  const run = (layerId: string, edit: unknown, expectedRevision = editorProjectStore.getSnapshot()!.revision) =>
+    execute({ name: 'layer.visual.edit', session, expectedRevision, shotId: IDS.shot, layerId, edit });
+  const query = (layerId: string, timeMs?: number) =>
+    execute({ name: 'query', target: { kind: 'layer-visual', shotId: IDS.shot, layerId, timeMs } });
+  return { run, query };
+}
+
+it('uses the real coverage graph and formal effect/depth projection for an explicit layer', () => {
+  const { run, query } = setup();
+  const start = editorProjectStore.getSnapshot()!;
+  expect(run(IDS.layerAsset, { kind: 'coverage-mask', targetLayerIds: [IDS.layerAsset] })).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+  expect(editorProjectStore.getSnapshot()).toBe(start);
+  expect(run(IDS.layerAsset, { kind: 'coverage-mask', targetLayerIds: [IDS.layerChar] }))
+    .toMatchObject({ ok: true, data: { changed: true, authored: { maskTargets: [IDS.layerChar] } } });
+  expect(query(IDS.layerChar, 0)).toMatchObject({ ok: true, data: { evaluated: {
+    coverageMask: { role: 'masked-target', maskLayerId: IDS.layerAsset },
+  } } });
+  expect(run(IDS.layerAsset, { kind: 'coverage-mask', targetLayerIds: [IDS.layerChar] }))
+    .toMatchObject({ ok: true, data: { changed: false } });
+  const effects = { ...defaultLayerVisualEffects, blend: 'screen', glow: { radius: 9, color: '#aa7733' } };
+  expect(run(IDS.layerChar, { kind: 'effects', effects })).toMatchObject({ ok: true, data: { changed: true } });
+  expect(run(IDS.layerChar, { kind: 'depth.base', depth: 40 })).toMatchObject({ ok: true, data: { changed: true } });
+  expect(run(IDS.layerChar, { kind: 'depth.key', timeMs: 500, depth: 100 }))
+    .toMatchObject({ ok: true, data: { evaluated: { depth: 100, effects }, authored: { depth: 40 } } });
+  expect(query(IDS.layerChar, 250)).toMatchObject({ ok: true, data: { evaluated: { depth: 70, effects } } });
+  expect(run(IDS.layerChar, { kind: 'camera-attachment', attached: true })).toMatchObject({ ok: true, data: { changed: true } });
+  expect(query(IDS.layerChar, 500)).toMatchObject({ ok: true, data: { evaluated: { cameraSpace: 'screen' } } });
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(5);
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(query(IDS.layerChar, 500)).toMatchObject({ ok: true, data: { evaluated: { cameraSpace: 'world', depth: 100 } } });
+});
+
+it('keys source-pixel pins on the native mesh and leaves a neighbouring layer unchanged', () => {
+  const { run, query } = setup();
+  const start = editorProjectStore.getSnapshot()!;
+  expect(run(IDS.layerBg, { kind: 'warp.bind', timeMs: 0 })).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+  expect(editorProjectStore.getSnapshot()).toBe(start);
+  const bound = run(IDS.layerAsset, { kind: 'warp.bind', timeMs: 0 });
+  if (!bound.ok) throw new Error(bound.message);
+  expect(bound.data).toMatchObject({ evaluated: { warp: { status: 'valid' } } });
+  const pin = (bound.data.authored as { warp: { restPins: { x: number; y: number }[] } }).warp.restPins[0]!;
+  const point = { x: pin.x + 16, y: pin.y + 12 };
+  expect(run(IDS.layerAsset, { kind: 'warp.pin', timeMs: 500, pinIndex: 0, point }))
+    .toMatchObject({ ok: true, data: { timeMs: 500, authored: { warp: { poseTimesMs: [0, 500] } },
+      evaluated: { warp: { status: 'valid', pins: expect.arrayContaining([point]) } } } });
+  expect(query(IDS.layerAsset, 0)).toMatchObject({ ok: true, data: { evaluated: { warp: { pins: expect.arrayContaining([pin]) } } } });
+  expect(query(IDS.layerChar, 500)).toMatchObject({ ok: true, data: { authored: { warp: null }, evaluated: { warp: null } } });
+  expect(run(IDS.layerAsset, { kind: 'warp.density', density: { columns: 12, rows: 9 } })).toMatchObject({
+    ok: true, data: { changed: true, authored: { warp: { density: { columns: 12, rows: 9 }, poseTimesMs: [0, 500] } } },
+  });
+  expect(run(IDS.layerAsset, { kind: 'warp.clear' })).toMatchObject({ ok: true, data: { authored: { warp: null } } });
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(query(IDS.layerAsset, 500)).toMatchObject({ ok: true, data: { evaluated: { warp: { status: 'valid', pins: expect.arrayContaining([point]) } } } });
+});

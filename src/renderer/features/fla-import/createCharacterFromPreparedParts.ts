@@ -47,8 +47,13 @@ export interface FlaCharacterCreateApi {
   getCharacterCreateStatus(request: FlaCharacterCreateStatusRequest): Promise<FlaCharacterCreateStatusResponse>;
 }
 
+type FlaCharacterCommitPreview = Pick<ConfirmableFlaCharacterPreview,
+  'ok' | 'capability' | 'planId' | 'sessionId' | 'requestId' | 'generation' | 'poseIdentity'>
+  & { target: Pick<ConfirmableFlaCharacterPreview['target'], 'renderTargetId' | 'selectedFrameIndex'>;
+    canCreateWholeImageCharacter?: true };
+
 export interface CreateCharacterFromPreparedPartsOptions {
-  preview: ConfirmableFlaCharacterPreview;
+  preview: FlaCharacterCommitPreview;
   name: string;
   api: FlaCharacterCreateApi;
   store?: EditorProjectStore;
@@ -70,7 +75,7 @@ function matchesOperationIdentity(
   operationId: string,
   snapshot: EditorProjectSnapshot,
   openInstanceId: number,
-  preview: ConfirmableFlaCharacterPreview,
+  preview: Pick<ConfirmableFlaCharacterPreview, 'planId' | 'poseIdentity'>,
 ): boolean {
   return result.operationId === operationId &&
     result.projectRoot === snapshot.projectRoot &&
@@ -192,7 +197,7 @@ export async function createCharacterFromPreparedParts(
   if (!snapshot || openInstanceId === null) {
     throw new Error('Open a Project before creating a Character from FLA Parts.');
   }
-  if (!canConfirmFlaCharacterPreview(options.preview)) {
+  if (!options.preview.ok || (options.preview.capability !== 'EDITABLE_PARTS_READY' && !options.preview.canCreateWholeImageCharacter)) {
     throw new Error('An explicitly confirmed FLA Character preview is required.');
   }
   if (!options.preview.sessionId || !options.preview.requestId || !options.preview.generation) {

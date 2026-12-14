@@ -1,8 +1,17 @@
+import { readDesktopActionRecipe } from './desktopAutomationReusableResource';
+import { dialogueAnchorTargetTimes } from '../../domain/models/dialogueAnchor';
+import { readNodeMotion, readPartMotion } from './desktopAutomationPartMotion';
+import { readDesktopActionSource } from './desktopAutomationActionSource';
+import { readDesktopGraphicShape } from './desktopAutomationGraphicShape';
+import { readDesktopGraphicNodeState } from './desktopAutomationGraphicNodeAuthoring';
+import { summarizeDesktopLayerVisual } from './desktopAutomationLayerVisual';
 import { listDesktopGraphics, queryDesktopGraphicNodes } from './desktopAutomationGraphic';
+import { CharacterEndEffectorLockService } from '../../domain/services/CharacterEndEffectorLockService';
+import { CharacterVectorSkinService } from '../../domain/services/CharacterVectorSkinService';
 import { evaluateShotAtTime } from '../../domain/evaluate-shot-at-time';
-import { resolveCharacterPartVisualSource, resolveExpressionVisualSource, type Character } from '../../domain/models/character';
+import { resolveCharacterArmChains, resolveCharacterPartVisualSource, resolveExpressionVisualSource, type Character } from '../../domain/models/character';
 import type { Asset } from '../../domain/models/asset';
-import { scanAssetReferences } from '../../domain/validators/referenceScanner';
+import { scanAssetReferences, scanCharacterReferences } from '../../domain/validators/referenceScanner';
 import { sameAnimationTarget } from '../../domain/models/animationCore';
 import { DEFAULT_EXPORT_PREFERENCES } from '../../domain/models/exportPreferences';
 import { prepareShotCamera } from '../../domain/shot-camera';
@@ -66,9 +75,29 @@ function queryCharacter(character: Character, input: Extract<QueryTarget, { kind
     ...(mode !== 'adaptive-parts' ? { baseAssetId: character.baseAssetId ?? null } : {}),
     ...(mode === 'composite' ? { bodyAssetId: character.bodyAssetId } : {}),
     partCount: parts.length, boneCount: bones.length, expressionCount: expressions.length, actionCount: actions.length,
+    subtitleStylePreference: character.subtitleStylePreference ?? null,
   };
+  if (input.section === 'mouth') {
+    const poses = character.mouthPoseSet;
+    return { character: summary, section: 'mouth', driveMode: poses?.driveMode ?? null,
+      restPoseId: poses?.restPoseId ?? null, analyzerMapping: poses?.analyzerMapping ?? null,
+      talkingAnimationId: character.talkingAnimationId ?? null, talkingAnimationPlayback: character.talkingAnimationPlayback ?? null,
+      expressionTalkingSources: character.expressionTalkingSources ?? {},
+      mouthOpenAssetId: character.mouthOpenAssetId ?? null, mouthOpenVisualSource: character.mouthOpenVisualSource ?? null,
+      ...projectPage(poses?.poses ?? [], input, pose => pose.name, pose => pose) };
+  }
   let detail;
   switch (input.section) {
+    case 'vector-skins':
+      detail = projectPage(mode === 'adaptive-parts' ? character.vectorSkins ?? [] : [], input,
+        skin => skin.partId, skin => skin);
+      break;
+    case 'assembly':
+      detail = projectPage(parts, input, part => part.displayName ?? part.partId, part => ({
+        id: part.partId, restTransform: part.restTransform, sourceRestTransform: part.sourceRestTransform,
+        staticAdjustment: part.staticAdjustment, source: resolveCharacterPartVisualSource(part),
+      }));
+      break;
     case 'parts':
       detail = projectPage(parts, input, part => part.displayName ?? part.partId, part => {
         const { partId, displayName, drawOrder, visible } = part;
@@ -92,12 +121,31 @@ function queryCharacter(character: Character, input: Extract<QueryTarget, { kind
         return { id: expressionId, name: expressionName, source };
       });
       break;
+    case 'arm-chains':
+      detail = projectPage(mode === 'adaptive-parts' ? resolveCharacterArmChains(character) : [], input,
+        chain => chain.name, chain => chain);
+      break;
+    case 'body-poses':
+      detail = projectPage(mode === 'adaptive-parts' ? character.bodyPoses ?? [] : [], input, pose => pose.name,
+        pose => ({ id: pose.id, name: pose.name, partIds: pose.parts.map(part => part.partId), boneIds: (pose.bones ?? []).map(bone => bone.boneId) }));
+      break;
     case 'actions':
       detail = projectPage(actions, input, action => action.name, action =>
-        ({ id: action.id, name: action.name, kind: 'kind' in action ? action.kind : 'baked' }));
+        ({ ...action, kind: 'kind' in action ? action.kind : 'baked' }));
       break;
   }
-  return { character: summary, ...(detail ? { section: input.section, ...detail } : {}) };
+  return { character: summary, ...(detail ? { section: input.section, ...detail } : {}),
+    ...(input.section === 'assembly' ? {
+      defaultScale: character.defaultScale, defaultFlipX: character.defaultFlipX,
+      ...('talkingHeadMotionIntensityPercent' in character ? { talkingHeadMotionIntensityPercent: character.talkingHeadMotionIntensityPercent } : {}),
+      ...(character.mode === 'composite' ? { bodyPlacement: character.bodyPlacement, facePlacement: character.facePlacement,
+        head: character.head ?? null } : {}),
+    } : {}),
+    ...(input.section === 'assembly' && character.mode === 'adaptive-parts' ? {
+      sourceRootTransform: character.sourceRootTransform, faceBinding: character.faceBinding ?? null,
+      headMotionBinding: character.headMotionBinding ?? null,
+      motionMappings: character.motionMappings ?? [],
+    } : {}) };
 }
 
 /** Read the live formal snapshot; a requested target never changes editor navigation. */
@@ -112,6 +160,23 @@ export function queryDesktopProject(sessionId: string, target: QueryTarget): Des
   const identity = { session: { sessionId, projectId: project.id, instanceId }, revision, dirty };
   const ok = (data: Record<string, unknown>): DesktopAutomationResult => ({ ok: true, data: { ...identity, ...data } });
   switch (target.kind) {
+    case 'subtitle-styles': return ok(projectPage(project.subtitleStyles, target, style => style.name, style => style));
+    case 'vector-skin-status':
+      try {
+        const rows = new CharacterVectorSkinService().describe(project, target);
+        return ok(projectPage(rows, target, row => row.partName, ({ skin, ...detail }) => ({
+          ...detail, skinId: skin.id, boneIds: skin.boneIds,
+        })));
+      } catch (error) {
+        return { ok: false, code: 'COMMAND_FAILED', message: error instanceof Error ? error.message : 'Skin unavailable.' };
+      }
+    case 'face-motion':
+    case 'bone-motion':
+      try { return ok(readNodeMotion(project, target)); }
+      catch (error) { return { ok: false, code: 'COMMAND_FAILED', message: error instanceof Error ? error.message : 'Node unavailable.' }; }
+    case 'part-motion':
+      try { return ok(readPartMotion(project, target)); }
+      catch (error) { return { ok: false, code: 'COMMAND_FAILED', message: error instanceof Error ? error.message : 'Part unavailable.' }; }
     case 'project':
       return ok({ project: { id: project.id, root: snapshot.projectRoot, name: project.name, schemaVersion: project.schemaVersion,
         fps: project.fps, width: project.width, height: project.height,
@@ -123,6 +188,18 @@ export function queryDesktopProject(sessionId: string, target: QueryTarget): Des
         exportPreferences: project.exportPreferences ?? null,
         defaultExportPreferences: DEFAULT_EXPORT_PREFERENCES,
       } });
+    case 'action-recipes':
+      return ok(projectPage(project.actionRecipes ?? [], target, item => item.name,
+        item => ({ id: item.id, name: item.name, stepCount: item.steps.length })));
+    case 'action-recipe':
+      try { return ok(readDesktopActionRecipe(project, target)); }
+      catch (error) { return { ok: false, code: 'NOT_FOUND', message: error instanceof Error ? error.message : 'Recipe not found.' }; }
+    case 'animation-segments':
+      return ok(projectPage(project.animationSegments ?? [], target, item => item.name, item => item));
+    case 'shot-templates':
+      return ok(projectPage(project.shotTemplates ?? [], target, item => item.name,
+        ({ id, name, includeNonDialogueAudio, snapshot }) => ({ id, name, includeNonDialogueAudio,
+          durationMs: snapshot.durationMs, layerCount: snapshot.layers.length, audioClipCount: snapshot.audioClips.length })));
     case 'shots':
       return ok(page(project.shots.map(({ id, name, durationMs }, index) => ({ id, name, durationMs, index })), target));
     case 'assets': {
@@ -139,6 +216,19 @@ export function queryDesktopProject(sessionId: string, target: QueryTarget): Des
       return ok(page(project.characters.map(({ id, mode, name }) => ({ id, mode, name })), target));
     case 'graphics':
       return ok(listDesktopGraphics(project, target));
+    case 'action-source':
+      try {
+        const { shotId, layerId, eventId } = target;
+        return ok(readDesktopActionSource(project, { shotId, layerId, eventId }));
+      } catch (error) {
+        return { ok: false, code: 'NOT_FOUND', message: error instanceof Error ? error.message : 'Action source not found.' };
+      }
+    case 'graphic-shape-state':
+      try { return ok(readDesktopGraphicShape(project, target)); }
+      catch (error) { return { ok: false, code: 'NOT_FOUND', message: error instanceof Error ? error.message : 'Graphic shape not found.' }; }
+    case 'graphic-node-state':
+      try { return ok(readDesktopGraphicNodeState(project, target)); }
+      catch (error) { return { ok: false, code: 'NOT_FOUND', message: error instanceof Error ? error.message : 'Graphic node not found.' }; }
     case 'graphic-nodes': {
       try {
         const result = queryDesktopGraphicNodes(project, target);
@@ -157,6 +247,14 @@ export function queryDesktopProject(sessionId: string, target: QueryTarget): Des
       }
       const references = scanAssetReferences(project, target.assetId);
       return ok({ assetId: target.assetId, referenced: references.length > 0, referenceCount: references.length,
+        ...projectPage(references, target, ref => `${ref.kind} ${ref.label} ${ref.path}`, ref => ref) });
+    }
+    case 'character-references': {
+      if (!project.characters.some(({ id }) => id === target.characterId)) {
+        return { ok: false, code: 'NOT_FOUND', message: 'Character not found in this Project.' };
+      }
+      const references = scanCharacterReferences(project, target.characterId);
+      return ok({ characterId: target.characterId, referenceCount: references.length,
         ...projectPage(references, target, ref => `${ref.kind} ${ref.label} ${ref.path}`, ref => ref) });
     }
     case 'character': {
@@ -184,23 +282,34 @@ export function queryDesktopProject(sessionId: string, target: QueryTarget): Des
     return ok({ shotId: shot.id, ...page(shot.layers.map(({ id, name, zIndex, source, locked, visible }) =>
       ({ id, name, zIndex, source, locked, visible })), target) });
   }
-  if (target.kind === 'dialogues' || target.kind === 'timeline-events' || target.kind === 'audio-clips') {
+  if (target.kind === 'dialogues' || target.kind === 'timeline-events' || target.kind === 'audio-clips' || target.kind === 'dialogue-anchors') {
     const { fromMs, toMs } = target;
     if (toMs !== undefined && toMs <= (fromMs ?? 0)) {
       return { ok: false, code: 'INVALID_REQUEST', message: 'toMs must be greater than fromMs.' };
     }
     const scope = { shotId: shot.id, timeDomain: 'shot-local' };
+    if (target.kind === 'dialogue-anchors') {
+      const links = (shot.dialogueAnchors ?? []).filter(link => !target.dialogueId || target.dialogueId === link.dialogueId)
+        .map(link => ({ ...link, timesMs: dialogueAnchorTargetTimes(shot, link) }))
+        .filter(link => (fromMs === undefined && toMs === undefined) ||
+          link.timesMs.some(time => intersects({ startMs: time, endMs: time }, target)));
+      return ok({ ...scope, ...projectPage(links, target, link => link.target.kind, link => link) });
+    }
     if (target.kind === 'dialogues') {
       return ok({ ...scope, ...projectPage(shot.dialogues.filter(dialogue => intersects(dialogue, target)), target,
-        dialogue => dialogue.text, ({ id, startMs, endMs, text, speakerType, characterId, speakerLayerId, audioClipId, preparedAudio }) =>
+        dialogue => dialogue.text, ({ id, startMs, endMs, text, speakerType, characterId, speakerLayerId, audioClipId, preparedAudio,
+          subtitleStyleId, subtitleStyleInherits, subtitleHidden, subtitleAnchorY, subtitleLocalStyle, subtitleWindow }) =>
           ({ id, startMs, endMs, ...dialoguePreview(text), speakerType: speakerType ?? 'character',
+            subtitleStyleId, subtitleStyleInherits, subtitleHidden, subtitleAnchorY, subtitleLocalStyle, subtitleWindow,
+            anchorIds: shot.dialogueAnchors?.filter(link => link.dialogueId === id).map(link => link.id) ?? [],
             characterId: characterId ?? null, ...(speakerLayerId !== undefined ? { speakerLayerId } : {}),
             audioClipId: audioClipId ?? null, audioState: audioClipId ? 'attached' : preparedAudio ? 'prepared' : 'unbound' })) });
     }
     if (target.kind === 'audio-clips') {
       return ok({ ...scope, ...projectPage(shot.audioClips.filter(clip => intersects(clip, target)), target,
         clip => `${clip.name} ${clip.role}`, ({ id, name, assetId, role, startMs, endMs, offsetMs, volume }) =>
-          ({ id, name, assetId, role, startMs, endMs, offsetMs, volume })) });
+          ({ id, name, assetId, role, startMs, endMs, offsetMs, volume,
+            dialogueIds: shot.dialogues.filter(line => line.audioClipId === id).map(line => line.id) })) });
     }
     const layerId = target.layerId;
     if (layerId !== undefined && !shot.layers.some(layer => layer.id === layerId)) {
@@ -208,10 +317,51 @@ export function queryDesktopProject(sessionId: string, target: QueryTarget): Des
     }
     return ok({ ...scope, ...projectPage(
       shot.timelineEvents.filter(event => (!layerId || event.layerId === layerId) && intersects(event, target)), target,
-      event => event.type, ({ id, layerId, startMs, endMs, type }) => ({ id, layerId, startMs, endMs, type })) });
+      event => event.type, event => {
+        const { id, layerId, startMs, endMs, type } = event;
+        const summary = { id, layerId, startMs, endMs, type,
+          anchorIds: shot.dialogueAnchors?.filter(link => link.target.kind === 'event' && link.target.eventId === id).map(link => link.id) ?? [] };
+        if (event.type === 'character-action') return { ...summary, actionId: event.actionId,
+          sourceStartMs: event.sourceStartMs, sourceEndMs: event.sourceEndMs, playbackRate: event.playbackRate, loop: event.loop };
+        if (event.type === 'expression') return { ...summary, expressionId: event.expressionId };
+        if (event.type === 'graphic-frame') return { ...summary, animationId: event.animationId, sourceFrameIndex: event.sourceFrameIndex };
+        if (event.type === 'graphic-playback') return { ...summary, animationId: event.animationId,
+          firstFrame: event.firstFrame, range: event.range, playback: event.playback, playbackStartMs: event.playbackStartMs };
+        return summary;
+      }) });
   }
   const layer = shot.layers.find(({ id }) => id === target.layerId);
   if (!layer) return { ok: false, code: 'NOT_FOUND', message: 'Object not found in the specified Shot.' };
+  if (target.kind === 'layer-visual') {
+    if (target.timeMs !== undefined && target.timeMs > shot.durationMs) {
+      return { ok: false, code: 'INVALID_REQUEST', message: 'The visual observation time is outside the Shot.' };
+    }
+    try {
+      return ok(summarizeDesktopLayerVisual(project, shot, layer, target.timeMs));
+    } catch {
+      return { ok: false, code: 'COMMAND_FAILED', message: 'Could not evaluate the requested layer appearance.' };
+    }
+  }
+  if (target.kind === 'character-locks') {
+    const source = layer.source;
+    if (source.kind !== 'character' || !project.characters.some(character =>
+      character.id === source.characterId && character.mode === 'adaptive-parts')) {
+      return { ok: false, code: 'UNAVAILABLE', message: 'End-effector locks require an Adaptive Parts Character.' };
+    }
+    if (target.timeMs > shot.durationMs) {
+      return { ok: false, code: 'INVALID_REQUEST', message: 'The observation time is outside this Shot.' };
+    }
+    return ok({ shotId: shot.id, layerId: layer.id, timeMs: target.timeMs, timeDomain: 'shot-local',
+      locks: new CharacterEndEffectorLockService().describeLocks(project, target) });
+  }
+  if (target.kind === 'parent-keys') {
+    return ok({ shotId: shot.id, layerId: layer.id, timeDomain: 'shot-local',
+      baseParentLayerId: layer.parentLayerId ?? null, baseAttachment: layer.parentAttachment?.target ?? null,
+      ...projectPage(layer.parentKeys ?? [], target, key => String(key.timeMs), key => ({
+        timeMs: key.timeMs, parentLayerId: key.parentLayerId, target: key.parentAttachment?.target ?? null,
+        depthMode: key.depthMode ?? null,
+      })) });
+  }
   if (target.kind === 'layer-tracks') {
     return ok({ shotId: shot.id, layerId: layer.id, timeDomain: 'shot-local',
       ...projectPage(layer.shotMotion?.tracks ?? [], target, track => track.property,
@@ -230,7 +380,9 @@ export function queryDesktopProject(sessionId: string, target: QueryTarget): Des
   const { id, name, source, parentLayerId, visualPlaceholder, x, y, scaleX, scaleY, rotationDeg, flipX, opacity, visible, locked } = layer;
   const object = { id, name, source, parentLayerId: parentLayerId ?? null, placeholder: visualPlaceholder === true, locked,
     authored: { x, y, scaleX, scaleY, rotationDeg, flipX, opacity, visible },
-    motionTrackCount: layer.shotMotion?.tracks.length ?? 0 };
+    motionTrackCount: layer.shotMotion?.tracks.length ?? 0,
+    ...(source.kind === 'animation' ? { animationPlayback: layer.animationPlayback, startTimeMs: layer.startTimeMs,
+      animationFirstFrame: layer.animationFirstFrame, animationSourceRange: layer.animationSourceRange } : {}) };
   if (target.timeMs === undefined) return ok({ shotId: shot.id, object });
   try {
     const evaluatedShot = evaluateShotAtTime(shot, target.timeMs, project);

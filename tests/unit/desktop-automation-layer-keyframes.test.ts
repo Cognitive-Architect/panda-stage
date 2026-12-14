@@ -34,7 +34,7 @@ function workspace(project?: Project, preferred?: { shotId: string; layerId: str
   const keyframe = (edit: unknown, expectedRevision = snapshot().revision, target = layerId) => execute({
     name: 'layer.keyframe', session, expectedRevision, shotId, layerId: target, edit,
   });
-  return { snapshot, shot, layer, keyframe, shotId, layerId };
+  return { snapshot, shot, layer, keyframe, shotId, layerId, session };
 }
 
 afterEach(() => { editorProjectStore.clear(); });
@@ -181,4 +181,129 @@ it('creates a native root clip on a placed FLA Graphic without editing the share
     .toMatchObject({ x: 490, y: 300 });
   expect(view.snapshot().project.animations).toEqual(placed.project.animations);
   expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+});
+
+it('shifts explicit authored keys through the mixed timeline planner and undoes together', () => {
+  const ctx = workspace();
+  expect(ctx.keyframe({ kind: 'upsert', timeMs: 125, values: { 'transform.offsetX': 57 } }).ok).toBe(true);
+  const before = ctx.snapshot();
+  const params = { session: ctx.session, expectedRevision: before.revision, shotId: ctx.shotId, deltaMs: 125,
+    layerMotionSpans: [{ id: 'span', layerId: ctx.layerId, startMs: 125, endMs: 250, keyTimesMs: [125] }] };
+  expect(execute({ name: 'timeline.shift.plan', ...params })).toMatchObject({ ok: true, data: { deltaMs: 125 } });
+  expect(ctx.snapshot()).toBe(before);
+  expect(execute({ name: 'timeline.shift.apply', ...params })).toMatchObject({ ok: true, data: { changed: true } });
+  expect(ctx.layer().shotMotion?.tracks[0]?.keys).toContainEqual(expect.objectContaining({ timeMs: 250, value: 57 }));
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(ctx.snapshot().project).toEqual(before.project);
+});
+
+it('plans then inserts a native gap without moving the current selection or splitting History', () => {
+  const ctx = workspace();
+  expect(ctx.keyframe({ kind: 'upsert', timeMs: 125, values: { 'transform.offsetX': 57 } }).ok).toBe(true);
+  const before = ctx.snapshot();
+  const params = { session: ctx.session, expectedRevision: before.revision, shotId: ctx.shotId,
+    layerIds: [ctx.layerId], atMs: 125, durationMs: 125 };
+  expect(execute({ name: 'timeline.gap.plan', ...params })).toMatchObject({ ok: true, data: { changedCount: 1, effectiveDeltaMs: 125 } });
+  expect(ctx.snapshot()).toBe(before);
+  expect(execute({ name: 'timeline.gap.apply', ...params })).toMatchObject({ ok: true, data: { changed: true, revision: before.revision + 1 } });
+  expect(ctx.layer().shotMotion?.tracks[0]?.keys).toContainEqual(expect.objectContaining({ timeMs: 250, value: 57 }));
+  expect(shotStore.getCurrentShotId()).toBe(IDS.shot);
+  expect(execute({ name: 'timeline.gap.apply', ...params })).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(ctx.snapshot().project).toEqual(before.project);
+});
+
+it('captures a formal motion preset and applies it to a different shot without changing the original', () => {
+  const base = buildProject();
+  const source = new LayerService().createControl(base, IDS.shot);
+  const two = new ShotService().duplicate(source.project, IDS.shot);
+  const view = workspace(two, { shotId: IDS.shot, layerId: source.layer.id });
+  const target = two.shots.at(-1)!;
+  const targetLayer = target.layers.find(layer => layer.name === source.layer.name)!;
+  expect(view.keyframe({ kind: 'upsert', timeMs: 125, values: { 'transform.offsetX': 75 } }).ok).toBe(true);
+  const run = (name: string, params: Record<string, unknown>) =>
+    execute({ name, session: view.session, expectedRevision: view.snapshot().revision, ...params });
+  const saved = run('motion-preset.save', { shotId: IDS.shot, layerId: source.layer.id, startMs: 0, endMs: 125, title: '滑入' });
+  if (!saved.ok) throw new Error(saved.message);
+  const presetId = saved.data.presetId;
+  expect(execute({ name: 'motion-preset.list', session: view.session })).toMatchObject({
+    ok: true, data: { presets: [{ id: presetId, name: '滑入' }] },
+  });
+  const sourceBefore = view.shot();
+  const beforePlan = view.snapshot();
+  const placement = { shotId: target.id, layerId: targetLayer.id, timeMs: 250, presetId };
+  expect(run('motion-preset.plan', placement)).toMatchObject({ ok: true, data: {
+    startMs: 250, endMs: 375, restoreAtMs: 417, tracks: expect.arrayContaining([
+      expect.objectContaining({ property: 'transform.offsetX', keys: expect.arrayContaining([
+        expect.objectContaining({ timeMs: 375, value: 75 })]) })]),
+  } });
+  expect(view.snapshot()).toBe(beforePlan);
+  expect(run('motion-preset.apply', { shotId: target.id, layerId: targetLayer.id, timeMs: 250, presetId }))
+    .toMatchObject({ ok: true, data: { changed: true } });
+  expect(run('motion-preset.plan', placement)).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+  const result = view.snapshot().project.shots.find(shot => shot.id === target.id)!;
+  expect(result.layers.find(layer => layer.id === targetLayer.id)?.shotMotion?.tracks[0]?.keys)
+    .toContainEqual(expect.objectContaining({ timeMs: 375, value: 75 }));
+  expect(view.shot()).toEqual(sourceBefore);
+  expect(run('motion-preset.delete', { presetId })).toMatchObject({ ok: true, data: { changed: true } });
+  expect(view.snapshot().project.shots.find(shot => shot.id === target.id)).toEqual(result);
+});
+
+it('copies a key selection at frame-relative offsets without overwriting by default', () => {
+  const view = workspace();
+  const property = 'transform.offsetX';
+  for (const timeMs of [42, 125]) {
+    expect(view.keyframe({ kind: 'upsert', timeMs, values: { [property]: timeMs } }).ok).toBe(true);
+  }
+  const before = view.snapshot();
+  const key = (timeMs: number) => ({ layerId: view.layerId, target: { kind: 'layer', layerId: view.layerId },
+    property, timeMs });
+  const copy = (name: 'plan' | 'apply', targetTimeMs: number, conflictPolicy = 'preserve') => execute({
+    name: `timeline.keys.retime.${name}`, session: view.session, shotId: view.shotId, expectedRevision: before.revision,
+    keys: [key(42), key(125)], edit: { kind: 'copy', targetTimeMs }, conflictPolicy,
+  });
+  expect(copy('apply', 125)).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+  expect(copy('plan', 125, 'replace')).toMatchObject({ ok: true, data: { plan: { replacedKeys: [key(125)] } } });
+  expect(copy('plan', 250)).toMatchObject({ ok: true, data: { remappedKeys: [key(250), key(333)] } });
+  expect(view.snapshot()).toBe(before);
+  expect(copy('apply', 250)).toMatchObject({ ok: true, data: { changed: true } });
+  const keys = view.layer().shotMotion?.tracks.find(track => track.property === property)?.keys;
+  expect(keys?.filter(k => k.timeMs > 0).map(k => [k.timeMs, k.value])).toEqual([[42, 42], [125, 125], [250, 42], [333, 125]]);
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(view.snapshot().project).toEqual(before.project);
+});
+
+it('plans and scales only addressed property keys, retaining unselected keys, values and one Undo', () => {
+  const view = workspace();
+  const add = (timeMs: number, values: Record<string, number>) => view.keyframe({ kind: 'upsert', timeMs, values });
+  expect(add(42, { 'transform.offsetX': 15, 'transform.offsetY': -7 }).ok).toBe(true);
+  expect(add(125, { 'transform.offsetX': 80 }).ok).toBe(true);
+  expect(add(167, { 'transform.offsetX': 90 }).ok).toBe(true);
+  const before = view.snapshot();
+  const key = (timeMs: number) => ({ layerId: view.layerId, target: { kind: 'layer', layerId: view.layerId },
+    property: 'transform.offsetX', timeMs });
+  const retime = (name: 'plan' | 'apply', keys: unknown[], edit: unknown, requested: Record<string, unknown> = {}) =>
+    execute({ name: `timeline.keys.retime.${name}`, session: view.session,
+      shotId: view.shotId, expectedRevision: before.revision, keys, edit, ...requested });
+  expect(retime('plan', [key(0)], { kind: 'move', deltaFrames: 2 })).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+  expect(retime('apply', [key(42)], { kind: 'move', deltaFrames: 2 })).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+  expect(retime('plan', [key(42)], { kind: 'move', deltaFrames: 2 }, { conflictPolicy: 'replace' }))
+    .toMatchObject({ ok: true, data: { plan: { replacedKeys: [key(125)] } } });
+  const edit = { kind: 'scale', anchorTimeMs: 0, scaleFactor: 2 };
+  expect(retime('plan', [key(42), key(125)], edit)).toMatchObject({ ok: true, data: {
+    plan: { changed: true, moves: [{ key: key(42), toTimeMs: 83 }, { key: key(125), toTimeMs: 250 }] },
+    remappedKeys: [key(83), key(250)],
+  } });
+  expect(view.snapshot()).toBe(before);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(3);
+  expect(retime('apply', [key(42), key(125)], edit)).toMatchObject({ ok: true, data: { changed: true, remappedKeys: [key(83), key(250)] } });
+  const tracks = view.layer().shotMotion!.tracks;
+  expect(tracks.find(track => track.property === 'transform.offsetX')?.keys.map(({ timeMs, value }) => [timeMs, value]))
+    .toEqual([[0, 0], [83, 15], [167, 90], [250, 80]]);
+  expect(tracks.find(track => track.property === 'transform.offsetY')?.keys.map(({ timeMs, value }) => [timeMs, value]))
+    .toEqual([[0, 0], [42, -7]]);
+  expect(retime('apply', [key(42), key(125)], edit)).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(4);
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(view.snapshot().project).toEqual(before.project);
 });

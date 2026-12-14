@@ -29,6 +29,13 @@ export function saveActionRecipe(project: Project, input: Omit<ActionRecipe, 'id
     : [...recipes, recipe] });
 }
 
+export function deleteActionRecipe(project: Project, recipeId: string): Project {
+  const current = project.actionRecipes;
+  if (!current?.some(recipe => recipe.id === recipeId)) return project;
+  // Uses of a recipe in a Shot are baked into formal keys/events, not live references.
+  return ProjectSchema.parse({ ...project, actionRecipes: current.filter(recipe => recipe.id !== recipeId) });
+}
+
 export function renameUserMotionPreset(project: Project, id: string, name: string): Project {
   const presets = project.userMotionPresets ?? [];
   const preset = presets.find((entry) => entry.id === id);
@@ -79,7 +86,11 @@ export function actionRecipeBindingOptions(project: Project, target: Pick<Action
   if (layer?.source.kind !== 'character') return [];
   const characterId = layer.source.characterId;
   const character = project.characters.find(({ id }) => id === characterId);
-  if (step.kind === 'action') return character?.actions ?? [];
+  if (step.kind === 'action') {
+    if (character?.mode !== 'adaptive-parts') return character?.actions ?? [];
+    return (character.actions ?? []).filter(action =>
+      !('kind' in action) || !action.instanceScope || action.instanceScope.layerId === layer.id);
+  }
   if (character?.mode === 'adaptive-parts' && !character.faceBinding) return [];
   return character?.expressions ?? [];
 }

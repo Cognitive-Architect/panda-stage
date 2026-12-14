@@ -23,6 +23,9 @@ import {
   type LayeredCharacterAction,
   type Project,
 } from '../../src/domain';
+import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
+import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
 import { adaptivePartsFixture } from '../helpers/adaptivePartsFixtures';
 import { IDS, buildProject } from './domain/testProject';
 
@@ -647,3 +650,46 @@ function rotationTrackOf(project: Project, characterId: string) {
   const copy = copyAction(project, characterId);
   return copy.tracks.find((candidate) => candidate.property === 'transform.rotationDeg')!.keys;
 }
+
+it('reads and edits one action event source clock and can restore its shared action through desktop automation', () => {
+  const rig = identityRig({ keys: [{ timeMs: 0, value: 0 }, { timeMs: 1000, value: 45 }] });
+  editorProjectStore.open('D:/verify/action-source.pandastage', rig.project);
+  const sessionId = '20900000-0000-4000-8000-000000000001';
+  const session = { sessionId, projectId: rig.project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+  const address = { shotId: IDS.shot, layerId: rig.layerId, eventId: EVENT_ID };
+  const run = (command: unknown) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+    command, requestId: sessionId, sessionId, appVersion: '0.1.0', deadlineMs: Date.now() + 5000,
+  }), () => false);
+  const write = (expectedActionId: string, edit: unknown) => run({ name: 'action.source.edit', session, ...address,
+    expectedActionId, expectedRevision: editorProjectStore.getSnapshot()!.revision, edit });
+  try {
+    const before = editorProjectStore.getSnapshot()!;
+    expect(run({ name: 'query', target: { kind: 'action-source', ...address } })).toMatchObject({
+      ok: true, data: { action: { id: COPY_ID, originActionId: ACTION_ID }, editable: true,
+        shotRange: { startMs: 2000, endMs: 3000 }, source: { effective: { supported: true } } },
+    });
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    expect(write(ACTION_ID, { kind: 'mapping.set', playbackRate: 2 })).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+    expect(write(COPY_ID, { kind: 'mapping.set', sourceStartMs: 250, sourceEndMs: 1000, playbackRate: 2, loop: true }))
+      .toMatchObject({ ok: true, data: { changed: true, source: { authored: { sourceStartMs: 250, sourceEndMs: 1000, playbackRate: 2, loop: true } } } });
+    expect(eventOf(editorProjectStore.getSnapshot()!.project)).toMatchObject({ startMs: 2000, endMs: 3000, actionId: COPY_ID });
+    expect(editorProjectStore.getSnapshot()!.project.characters).toEqual(before.project.characters);
+    expect(write(COPY_ID, { kind: 'mapping.reset' })).toMatchObject({ ok: true, data: { changed: true } });
+    expect(write(COPY_ID, { kind: 'key.upsert', partId: rig.armId, sourceTimeMs: 500,
+      values: { 'transform.rotationDeg': 23 } })).toMatchObject({ ok: true, data: { changed: true,
+      source: { tracks: expect.arrayContaining([expect.objectContaining({ partId: rig.armId,
+        keys: expect.arrayContaining([expect.objectContaining({ timeMs: 500, value: 23 })]) })]) } } });
+    const copy = { kind: 'key.copy', partId: rig.armId, fromSourceTimeMs: 500, sourceTimeMs: 750 };
+    expect(write(COPY_ID, copy)).toMatchObject({ ok: true, data: { changed: true,
+      source: { tracks: expect.arrayContaining([expect.objectContaining({ partId: rig.armId,
+        keys: expect.arrayContaining([expect.objectContaining({ timeMs: 750, value: 23 })]) })]) } } });
+    expect(write(COPY_ID, copy)).toMatchObject({ ok: false });
+    expect(editorProjectStore.undo()).toBe(true);
+    expect(editorProjectStore.undo()).toBe(true);
+    expect(write(COPY_ID, { kind: 'instance.copy' })).toMatchObject({ ok: true, data: { changed: false } });
+    expect(write(COPY_ID, { kind: 'instance.restore' })).toMatchObject({ ok: true, data: { changed: true, action: { id: ACTION_ID } } });
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(3);
+    expect(editorProjectStore.undo()).toBe(true);
+    expect(eventOf(editorProjectStore.getSnapshot()!.project).actionId).toBe(COPY_ID);
+  } finally { editorProjectStore.clear(); }
+});

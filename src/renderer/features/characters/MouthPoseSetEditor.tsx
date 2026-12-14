@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
-  MouthPoseCategorySchema, MouthPoseSetSchema, resolveCharacterPartVisualSource, resolveExpressionVisualSource,
+  MouthPoseCategorySchema, CharacterService, resolveCharacterPartVisualSource, resolveExpressionVisualSource,
   type ImageAsset, type MouthPose, type MouthPoseCategory, type MouthPoseSet, type MouthPoseSource,
 } from '../../../domain';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
@@ -10,6 +10,8 @@ import { ImageAssetPicker } from './ImageAssetPicker';
 import { useProjectImageThumbnails } from './CharacterIdentity';
 import { CharacterCompactObjectRow } from './CharacterCompactObjectRow';
 import { getThumbnailFallbackIconKind, ThumbnailStateIcon } from './ThumbnailStateIcon';
+
+const characters = new CharacterService();
 
 export const MOUTH_POSE_LABELS: Record<MouthPoseCategory, string> = {
   rest: '静止', open: '张嘴', wide: '咧嘴', round: '圆嘴', closed: '闭嘴',
@@ -108,14 +110,9 @@ export function MouthPoseSetEditor({ characterId, defaultOpen = false, disabled,
       ) {
         return;
       }
-      const parsed = MouthPoseSetSchema.parse(next);
-      if (JSON.stringify(parsed) === JSON.stringify(set)) return;
-      editorProjectStore.updateProject({
-        ...current.project,
-        characters: current.project.characters.map((item) =>
-          item.id === characterId ? { ...item, mouthPoseSet: parsed } : item),
-        updatedAt: new Date().toISOString(),
-      }, '配置口型姿态');
+      const project = characters.setMouthPoseSet(current.project, characterId, next);
+      if (project === current.project) return;
+      editorProjectStore.updateProject(project, '配置口型姿态');
       setError('');
     } catch {
       setError('无法保存口型，请检查姿态素材和绑定目标。');

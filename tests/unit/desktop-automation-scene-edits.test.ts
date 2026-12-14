@@ -113,3 +113,118 @@ it('changes base parenting at the given Shot time without moving pixels or overw
   expect(editorProjectStore.undo()).toBe(true);
   expect(layerNow(IDS.layerChar)).toMatchObject({ parentLayerId: IDS.layerAsset, parentKeys: keys });
 });
+
+it('creates and binds a controller atomically, then manages handoff keys without changing base parenting', () => {
+  const active = open(buildProject());
+  const { edit } = active;
+  const initial = editorProjectStore.getSnapshot();
+  const make = (childLayerIds: string[]) => edit({ name: 'layer.controller.create-and-bind', shotId: IDS.shot, timeMs: 500, childLayerIds });
+  expect(make([IDS.layerAsset, IDS.layerBg])).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+  expect(editorProjectStore.getSnapshot()).toBe(initial);
+  const formalPose = (id: string, time: number) => evaluatedLayerWorldMatrix(evaluateShotAtTime(projectNow().shots[0]!, time, projectNow())
+    .layers.find(item => item.id === id)!);
+  const before = [formalPose(IDS.layerAsset, 500), formalPose(IDS.layerChar, 500)];
+  const created = make([IDS.layerAsset, IDS.layerChar]);
+  if (!created.ok) throw new Error(created.message);
+  const controllerId = String(created.data.layerId);
+  expect(layerNow(controllerId).source.kind).toBe('control');
+  expect(layerNow(IDS.layerAsset).parentLayerId).toBe(controllerId);
+  expect(layerNow(IDS.layerChar).parentLayerId).toBe(controllerId);
+  const after = [formalPose(IDS.layerAsset, 500), formalPose(IDS.layerChar, 500)];
+  for (let i = 0; i < before.length; i++) {
+    Object.values(after[i]!).forEach((value, axis) => expect(value).toBeCloseTo(Object.values(before[i]!)[axis]!, 9));
+  }
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+  const key = (changes: unknown) => edit({ name: 'layer.edit', shotId: IDS.shot, layerId: IDS.layerChar, edit: changes });
+  expect(key({ kind: 'parent-key.set', timeMs: 800, parentLayerId: null })).toMatchObject({ ok: true, data: {
+    parentKeys: [{ timeMs: 792, parentLayerId: null }],
+  } });
+  expect(key({ kind: 'parent-key.move', fromTimeMs: 792, toTimeMs: 1000 })).toMatchObject({ ok: true, data: {
+    parentKeys: [{ timeMs: 1000, parentLayerId: null }],
+  } });
+  const details = executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse(request({
+    name: 'query', target: { kind: 'parent-keys', shotId: IDS.shot, layerId: IDS.layerChar },
+  })), () => false);
+  expect(details).toMatchObject({ ok: true, data: { timeDomain: 'shot-local', baseParentLayerId: controllerId,
+    items: [{ timeMs: 1000, parentLayerId: null }] } });
+  expect(key({ kind: 'parent-key.remove', timeMs: 1000 })).toMatchObject({ ok: true, data: { parentKeys: [] } });
+  expect(layerNow(IDS.layerChar).parentLayerId).toBe(controllerId);
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(layerNow(IDS.layerChar).parentKeys).toMatchObject([{ timeMs: 1000, parentLayerId: null }]);
+});
+
+it('plans visible-bounds alignment and commits only the explicitly accepted eligible subset', () => {
+  const stage = new LayerService().updateTransform(buildProject(), IDS.shot, IDS.layerChar,
+    { x: 850, y: 380, scale: 1.3, rotationDeg: 0, opacity: 1, flipX: false });
+  const { edit } = open(stage);
+  const params = { shotId: IDS.shot, layerIds: [IDS.layerAsset, IDS.layerChar, IDS.layerBg],
+    action: 'align-center-x', referenceLayerId: IDS.layerAsset, timeMs: 500, autoKey: false };
+  const snapshot = editorProjectStore.getSnapshot()!;
+  expect(edit({ name: 'layer.layout.plan', ...params })).toMatchObject({ ok: true, data: {
+    revision: snapshot.revision, plan: { ok: true, changedCount: 1, referenceLayerId: IDS.layerAsset,
+      skipped: [{ layerId: IDS.layerBg, reason: 'background-layer' }] },
+  } });
+  expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+  expect(edit({ name: 'layer.layout.apply', ...params })).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+  expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+  expect(edit({ name: 'layer.layout.apply', ...params, allowSkipped: true }))
+    .toMatchObject({ ok: true, data: { changed: true, plan: { changedCount: 1 } } });
+  expect(layerNow(IDS.layerBg)).toEqual(snapshot.project.shots[0]!.layers.find(item => item.id === IDS.layerBg));
+  expect(edit({ name: 'layer.layout.plan', ...params })).toMatchObject({ ok: true, data: { plan: { changedCount: 0 } } });
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(projectNow()).toEqual(snapshot.project);
+});
+
+it('plans without allocating persistent identities and returns committed copy IDs in one undo', () => {
+  const { edit } = open(buildProject());
+  const before = projectNow();
+  const args = { shotId: IDS.shot, layerId: IDS.layerAsset, operation: { kind: 'duplicate' } };
+  expect(edit({ name: 'layer.copy.plan', ...args })).toMatchObject({ ok: true, data: { count: 1 } });
+  expect(projectNow()).toBe(before);
+  const result = edit({ name: 'layer.copy.apply', ...args });
+  const copies = projectNow().shots[0]!.layers.filter(layer => !before.shots[0]!.layers.some(old => layer.id === old.id));
+  expect(copies).toHaveLength(1);
+  expect(result).toMatchObject({ ok: true, data: { layerIds: [copies[0]!.id] } });
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(projectNow()).toEqual(before);
+});
+
+it('isolates typed references in atomic production batches and preserves independent sequence successes', () => {
+  const { edit } = open(buildProject());
+  const before = projectNow();
+  const create = { name: 'character.create', title: 'Hero', assetId: IDS.assetChar2, as: 'hero' };
+  const metadata = { name: 'asset.edit', edit: { kind: 'image', assetId: IDS.assetBg, changes: { name: 'Sky' } } };
+  const expression = { name: 'character.definition.edit', characterId: { ref: 'hero' },
+    edit: { kind: 'expression.add', name: 'Wow', source: { kind: 'image', assetId: IDS.assetChar2 } } };
+  expect(edit({ name: 'batch', operations: [create, metadata, { name: 'shot.rename', shotId: { ref: 'hero' }, title: 'Bad' }] }))
+    .toMatchObject({ ok: false });
+  expect(projectNow()).toBe(before);
+  const result = edit({ name: 'batch', operations: [create, expression, metadata] });
+  expect(result).toMatchObject({ ok: true, data: { references: { hero: expect.any(String) } } });
+  expect(projectNow().characters.find(item => item.name === 'Hero')?.expressions).toHaveLength(2);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(projectNow()).toEqual(before);
+  expect(edit({ name: 'sequence', operations: [
+    { ...metadata, edit: { ...metadata.edit, assetId: id(800) } }, metadata,
+  ] })).toMatchObject({ ok: true, data: { allSucceeded: false, steps: [{ result: { ok: false } }, { result: { ok: true } }] } });
+  expect(projectNow().assets.find(asset => asset.id === IDS.assetBg)?.name).toBe('Sky');
+});
+
+it('plans a native motion template without writing and publishes real point event IDs', () => {
+  const { edit } = open(buildProject());
+  const before = projectNow();
+  const params = { shotId: IDS.shot, layerId: IDS.layerChar, edit: {
+    kind: 'teleport', templateName: 'Hop', startMs: 500, endMs: 500, amplitude: 100, cycles: 1,
+  } };
+  expect(edit({ name: 'motion.template.plan', ...params })).toMatchObject({
+    ok: true, data: { events: [{ type: 'move', startMs: 500, endMs: 500 }] },
+  });
+  expect(projectNow()).toBe(before);
+  expect(edit({ name: 'motion.template.apply', ...params })).toMatchObject({
+    ok: true, data: { events: [{ type: 'move', id: expect.any(String) }] },
+  });
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(projectNow()).toEqual(before);
+});

@@ -114,6 +114,11 @@ export interface ProjectResourceImportOperation {
   reusedCharacterIds: string[];
   importedVoiceProfiles: VoiceProfile[];
   createdShotIds: string[];
+  importedShotTemplateIds?: string[];
+  importedAnimationSegmentIds?: string[];
+  importedActions?: { sourceId: string; characterId: string; actionId: string }[];
+  importedMotionPresetIds?: string[];
+  importedActionRecipeIds?: string[];
   nameConflicts: Array<{
     kind: 'character' | 'animation';
     sourceName: string;
@@ -200,6 +205,7 @@ export class ProjectResourceImportService {
   async selectSourceProject(
     rawRequest: ProjectResourceImportChooseRequest,
     rawSourceRoot: string,
+    includeActions = false,
   ): Promise<ProjectResourceImportChooseResponse> {
     const request = ProjectResourceImportChooseRequestSchema.parse(rawRequest);
     const targetRoot = this.pathService.resolve(request.projectRoot);
@@ -249,6 +255,7 @@ export class ProjectResourceImportService {
     const options = buildProjectResourceImportCatalog(
       sourceProject,
       target.project,
+      includeActions,
     );
     this.pruneSelections();
     while (this.selections.size >= MAX_ACTIVE_SELECTIONS) {
@@ -372,7 +379,7 @@ export class ProjectResourceImportService {
         (session.targetOpenInstanceId !== null && tracked.openInstanceId !== session.targetOpenInstanceId) ||
         (tracked.revision !== operation.savedRevision && tracked.revision !== operation.baseRevision)) return;
     const sourceToken = this.createUniqueId(new Set([...this.selections.keys(), session.sourceToken]));
-    const items = buildProjectResourceImportCatalog(source, operation.project);
+    const items = buildProjectResourceImportCatalog(source, operation.project, session.options.some(item => item.kind === 'character-action'));
     const continuation = ProjectResourceImportContinuationSchema.parse({ sourceToken, items, sourceProjectName: session.sourceProjectName });
     this.pruneSelections();
     while (this.selections.size >= MAX_ACTIVE_SELECTIONS) {
@@ -853,6 +860,11 @@ export class ProjectResourceImportService {
               reusedCharacterIds: candidate.reusedCharacterIds,
               importedVoiceProfiles: candidate.importedVoiceProfiles,
               createdShotIds: candidate.createdShotIds,
+              ...(candidate.importedAnimationSegmentIds?.length ? { importedAnimationSegmentIds: candidate.importedAnimationSegmentIds } : {}),
+              ...(candidate.importedActions?.length ? { importedActions: candidate.importedActions } : {}),
+              ...(candidate.importedMotionPresetIds?.length ? { importedMotionPresetIds: candidate.importedMotionPresetIds } : {}),
+              ...(candidate.importedActionRecipeIds?.length ? { importedActionRecipeIds: candidate.importedActionRecipeIds } : {}),
+              ...(candidate.importedShotTemplateIds?.length ? { importedShotTemplateIds: candidate.importedShotTemplateIds } : {}),
               nameConflicts: candidate.nameConflicts,
             };
           }
@@ -907,6 +919,11 @@ export class ProjectResourceImportService {
             reusedCharacterIds: candidate.reusedCharacterIds,
             importedVoiceProfiles: candidate.importedVoiceProfiles,
             createdShotIds: candidate.createdShotIds,
+            ...(candidate.importedAnimationSegmentIds?.length ? { importedAnimationSegmentIds: candidate.importedAnimationSegmentIds } : {}),
+            ...(candidate.importedActions?.length ? { importedActions: candidate.importedActions } : {}),
+            ...(candidate.importedMotionPresetIds?.length ? { importedMotionPresetIds: candidate.importedMotionPresetIds } : {}),
+            ...(candidate.importedActionRecipeIds?.length ? { importedActionRecipeIds: candidate.importedActionRecipeIds } : {}),
+            ...(candidate.importedShotTemplateIds?.length ? { importedShotTemplateIds: candidate.importedShotTemplateIds } : {}),
             nameConflicts: candidate.nameConflicts,
           };
         },
@@ -971,13 +988,18 @@ export class ProjectResourceImportService {
     const optionByKey = new Map(
       session.options.map((option) => [resourceKey(option), option]),
     );
-    const seen = new Set<string>();
+    const seen = new Map<string, 'instantiate' | 'retain'>();
     const selected: ProjectResourceImportSelection[] = [];
     const unsupported: string[] = [];
     for (const selection of selections) {
       const key = resourceKey(selection);
-      if (seen.has(key)) continue;
-      seen.add(key);
+      const mode = selection.templateMode ?? 'instantiate';
+      if (seen.has(key)) {
+        if (selection.kind === 'character-action') unsupported.push('Select each action only once.');
+        if (seen.get(key) !== mode) unsupported.push('同一镜头模板只能选择一种导入方式');
+        continue;
+      }
+      seen.set(key, mode);
       const option = optionByKey.get(key);
       if (!option) {
         unsupported.push('所选资源已不存在');

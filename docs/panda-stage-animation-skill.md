@@ -38,9 +38,27 @@ Copy-Item -LiteralPath $SkillSource -Destination $SkillDestination -Recurse
 | 范围 | 已接入的正式路径 | 不应代称完成的范围 |
 | --- | --- | --- |
 | A 工程 | 会话与发现；显式创建、打开、关闭、保存和原生另存；正式标题/导出设置；分级查询和指定轨道键；版本、暂停、批次与 History | 舞台宽高/帧率为项目模型中的固定值。 |
-| B 素材与舞台 | 普通素材、跨工程资源、FLA 位图与声音；查引用、编辑素材属性、安全删除；整图角色、已有角色的骨骼操作；指定镜头和图层编辑；原生 Graphic 节点/内帧/实例分离 | 不把 FLA 候选当作可提交的原生 Graphic、帧序列或分件；不承诺所有引用的全局替换、专业绑定与遮罩/变形功能已开放。 |
-| C 表演 | 剧本/动作/配方、根轨道键与缓动、正式相机及运镜预设、对白配音/字幕、手工口型及独立声音片段 | 不承诺全部分件/骨骼/节点属性动画、片段分组/联动、动画区间保存为复用表演资产。 |
+| 外部素材库 | `library.search` 在用户授权目录内查找；用 `library.preview` 读选中 PNG/JPEG 的真实缩略图 | FLA 搜索结果只是源文件，不代表其中的内容可导入。 |
+| B 素材与舞台 | 普通素材、跨工程资源、FLA 位图与声音；查引用、编辑素材属性、安全删除；整图角色、已有角色的骨骼操作；指定镜头和图层编辑；原生 Graphic 节点/内帧/实例分离 | 用实测合法目标提交；不把任意 FLA 候选当作可导入。通用替换先计划，目前只覆盖明确支持的图片直接引用。 |
+| C 表演 | 剧本/动作/配方、根轨道键与缓动、正式相机及运镜预设、对白配音/字幕、手工口型及独立声音片段 | 可做表情/Graphic 帧切换及多类片段同移；仍不代表全部专业轨道和编辑操作。工程内动画片段、镜头模板可管理和复用，不代表独立资源跨工程闭包已完成。 |
 | D 观察与出片 | 正式帧和局部预览、正式预检和五格式导出、可查任务及原生工程副本 | 正式导出位置/覆盖规则按产品预检执行；Linux 中模拟 Windows 卷检查的证据不等于 Windows 正式交付验收。 |
 | E 安装与创作 | Windows 安装包启动入口与创作 Skill 配置 | Windows 正式安装、无 Node.js PATH、中文/空格路径、实际本机 Codex、可选 Adobe Animate 参照和 Owner 验收均须分别记录。 |
 
 Windows 接手时，从同一 PR 的确切提交构建并安装，选择本机 NTFS 工作目录。用没有 Node.js/pnpm 的 PowerShell 运行安装包自带的启动器，核对 `sessions`、`capabilities`、一条 UTF‑8 参数文件命令及错误退出码。安装 Skill 后，只用正式 CLI 建工程、放入两角色两镜头、配音与音效、观察再修正、保存并关闭重开，最后确认五格式实际文件和至少一段可播放成片。把确切版本、命令、已通过项与尚未执行项分开记录。
+
+For visual reads listed in `capabilities.cliImageOutput`, put `--image-dir <existing folder>` before the command. Inspect each returned `imagePath` and remove the generated subfolder when done. Unsupported formats retain Base64. Definition thumbnails do not prove stage rendering.
+
+- 用 `layer.copy.plan/apply` 预览并提交复制、阵列或平铺。复制属性键用 `timeline.keys.retime.plan/apply` 的 copy，指定 targetTimeMs，可选兼容的 targetLayerId。默认保护现有键，覆盖前核对 plan.replacedKeys。混合平移用 `timeline.shift.plan/apply`，指定 dialogueIds、eventIds、layerMotionSpans 和 deltaMs。核对实际帧吸附、共享音频 split/include 及 skipped，剔除跳过项再提交。
+- 原子 batch 共用一次版本检查。素材、角色创建与定义、实例、骨骼、图层键按 help 的子集组合。创建角色用 as 命名，后续定义编辑或建骨用 characterId 的 {ref: 别名}。独立 sequence 用真实 ID，逐项核对结果。
+- `dialogue.schedule.plan/apply` 保留原编号，重名用 manualAudioAssetId 指定，静音用 null，确认延长镜头后再提交。查 dialogue-anchors 和 timeline-events 核对联动。共享样式用 subtitle.style.edit。
+- 查 assembly、vector-skins 后用 character.definition.edit 管理共享分件、绑定、蒙皮、talking 和 subtitle.preference。单实例用 character.part.instance.edit。asset.replacement.plan 区分 character-part、instance-part 和单独占用音轨的 dialogue-voice，嘴型集合图片按 mouth-pose 的 characterId 和 poseId 单独替换。具名角色皮肤也可用 asset.replacement.plan/apply：指定 characterId + skinId，按 kind 选择 skin-whole（整图）、skin-mouth（张嘴）、skin-part + partId、skin-expression + expressionId 或 skin-pose + poseId。直接复用计划返回的 target，不从扫描路径构造目标。它们是共享定义，不是单实例；整图保留取景框，等尺寸分件保留原映射，尺寸不同时若原映射已不匹配则使用全图裁切并提示检查对齐。
+- 查 part-motion、face-motion、bone-motion 后写相应角色键。motion.template.plan/apply 处理表情与动作模板，motion.mapping.plan/apply 要核对缺件和映射。action.edit 管理捕获与放置，action.save/remove 管理定义。先查 action-source 再用 action.source.edit 按源时间改实例副本。
+- `fla.batch` 每次至多四项，先检查、选目标、预览再导入。按标准错误中的任务 ID 取消或查状态，结果未知先核实。图片批量用 library.preview 和 asset.import。
+- 跨工程 character-action 用 actionTarget 指定 characterId 和 partMap，逐一匹配独立身体部件，烘焙动画用空映射。核对 resource.preview 的 actionPlans 和问题，再读 resource.apply 的 importedActions 与 continuation。私有副本留在原图层。
+- 矢量蒙皮定义查 character 的 vector-skins，镜头实例查 `vector-skin-status`，传 shotId、layerId 和帧格上的 timeMs，核对 requiresAnimationClip、status.deformed 和 fallback。
+- 复制私有动作的分件姿态用 `action.source.edit` 的 key.copy。fromSourceTimeMs 和目标 sourceTimeMs 均按动作源时间填写，已有键默认保留。
+- 运动预设先用 `motion-preset.plan` 核对目标图层的实际键、结束与还原时间，冲突时改选空闲时段，同修订调用 motion-preset.apply。
+- 用 layer-tracks 和 track-keys 取得镜头内分件、骨骼或节点的精确地址。`layer.keyframe` 的 easing 可传 trackTarget 编辑该属性的后续贝塞尔曲线或预设，省略时针对图层根。
+- 独立音乐和音效用 `audio.edit` 的 rename、reset-trim。audio.batch.plan/apply 支持分项 rename、move，检查 clampedCount 后再决定是否允许截限。
+- 查 assembly 后用 character.definition.edit 调整 default.transform、复合角色的 body.placement 和 head.set（null 解除），绑定头部后用 head.intensity。单换头图选 character-head，保留枢轴。
+- 跨镜头图层换源用 `c02.batch.plan` 预览 replace-layer-source，图片、视频、动画（含 Graphic）按同类目标替换。核对依赖、源范围、覆盖变化和 skipped，再用 c02.batch 提交。也支持批量变换、属性和 SHOT/SOURCE 键值。

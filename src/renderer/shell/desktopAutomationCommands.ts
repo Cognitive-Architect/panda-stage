@@ -1,7 +1,25 @@
+import { applyDesktopAction, applyDesktopActionSource } from './desktopAutomationActionSource';
+import { prepareDialogueSchedule } from './desktopAutomationSchedule';
+import { editFaceMotion, editPartMotion, prepareMotionMapping } from './desktopAutomationPartMotion';
+import { SubtitleStyleService } from '../../domain/services/SubtitleStyleService';
+import { planCharacterAppearanceSwitch, planCharacterMotionTemplate } from '../../domain/services/CharacterMotionTemplateService';
+import { prepareDesktopLayerCopy, prepareDesktopLayerLayout } from './desktopAutomationLayerLayout';
+import { applyDesktopGraphicShape } from './desktopAutomationGraphicShape';
+import { applyDesktopGraphicNodeAuthoring } from './desktopAutomationGraphicNodeAuthoring';
+import { applyDesktopArmChain, prepareDesktopArmIk } from './desktopAutomationArmIk';
+import { applyDesktopLayerVisual } from './desktopAutomationLayerVisual';
+import { applyDesktopReusableResource, planDesktopAnimationSegment } from './desktopAutomationReusableResource';
+import { applyDesktopLayerTemporal } from './desktopAutomationLayerTemporal';
+import { prepareDesktopAssetReplacement } from './desktopAutomationAssetReplacement';
+import { applyDesktopEndEffector } from './desktopAutomationEndEffector';
+import { applyDesktopBodyPose, planDesktopBodyPose } from './desktopAutomationBodyPose';
+import { applyDesktopBoneKey, applyDesktopMotionPreset, applyDesktopTimelineGap, planDesktopTimelineGap,
+  planDesktopShift, applyDesktopShift, planDesktopMotionPreset,
+  applyDesktopTimelineClipGroup, planDesktopTimelineClipGroup, prepareDesktopKeyRetime } from './desktopAutomationTimeline';
 import { applyDesktopCameraEdit } from './desktopAutomationCamera';
 import { applyDesktopC02Command } from './desktopAutomationC02';
 import { applyDesktopGraphicEdit } from './desktopAutomationGraphic';
-import { applyDesktopSoundEdit } from './desktopAutomationAudio';
+import { applyDesktopSoundEdit, prepareDesktopAudioBatch } from './desktopAutomationAudio';
 import { applyDesktopCharacterEdit } from './desktopAutomationCharacter';
 import { applyDesktopAssetEdit } from './desktopAutomationAssetEdit';
 import { applyDesktopStagingEdit } from './desktopAutomationStaging';
@@ -14,7 +32,7 @@ import {
   applyScriptPerformancePlan, planScriptPerformance,
   type Project, type ScriptDialogueAudioOverride, type ScriptPerformancePlan,
 } from '../../domain';
-import type { DesktopAutomationEdit, DesktopAutomationRendererRequest, DesktopAutomationResult } from '../../shared/desktop-automation-api';
+import type { ProductionEdit, DesktopAutomationEdit, DesktopAutomationRendererRequest, DesktopAutomationResult } from '../../shared/desktop-automation-api';
 import { characterAppearanceSlots } from '../../domain/services/CharacterAppearanceService';
 import { transformActionPresetApplication } from '../features/actions/actionPresetStore';
 import { timelineUiStore } from '../features/timeline/timelineUiStore';
@@ -90,10 +108,21 @@ function readState(request: DesktopAutomationRendererRequest): DesktopAutomation
 }
 
 type ShotEdit = Extract<DesktopAutomationRendererRequest['command'], { name: 'shot.create' | 'shot.rename' }>;
-type PureEdit = DesktopAutomationEdit | Omit<Extract<ShotEdit, {name: 'shot.create'}>, 'session' | 'expectedRevision'>
+type PureEdit = ProductionEdit | DesktopAutomationEdit | Omit<Extract<ShotEdit, {name: 'shot.create'}>, 'session' | 'expectedRevision'>
   | Omit<Extract<ShotEdit, {name: 'shot.rename'}>, 'session' | 'expectedRevision'>;
 
 function editProject(project: Project, operation: PureEdit): { project: Project; label: string; target: Record<string, unknown> } {
+  if (operation.name === 'asset.edit' || operation.name === 'layer.keyframe' ||
+      operation.name === 'character.create' || operation.name === 'character.composite.create' ||
+      operation.name === 'character.parts.create' || operation.name === 'character.definition.edit' ||
+      operation.name === 'character.part.instance.edit' || operation.name === 'character.bone.create' ||
+      operation.name === 'character.bone.edit') {
+    const check = (id: string) => editorProjectStore.assertAssetNotDeleting(id);
+    const change = operation.name === 'asset.edit' ? applyDesktopAssetEdit(project, operation.edit, check)
+      : operation.name === 'layer.keyframe' ? applyDesktopLayerKeyframe(project, operation)
+        : applyDesktopCharacterEdit(project, operation, check);
+    return { project: change.project, label: change.label, target: change.value };
+  }
   if (operation.name === 'shot.create') {
     const next = shots.create(project, { name: operation.title, durationMs: operation.durationMs });
     return { project: next, label: '创建镜头', target: { shotId: next.shots.at(-1)!.id } };
@@ -274,14 +303,15 @@ export function summarizeScriptPlan(plan: ScriptPerformancePlan): Record<string,
 }
 
 export function executeDesktopAutomation(request: DesktopAutomationRendererRequest,
-  previewDraft: (project: Project, shotId: string) => boolean, verifiedIntentMedia?: string | ReadonlySet<string>): DesktopAutomationResult {
+  previewDraft: (project: Project, shotId: string) => boolean, verifiedIntentMedia?: string | ReadonlySet<string>, graphicSourceSvg?: string): DesktopAutomationResult {
   if (Date.now() >= request.deadlineMs) return fail('TIMEOUT', 'The desktop command expired.');
   const command = request.command;
   if (command.name === 'state') return readState(request);
   if (command.name === 'asset.import' || command.name === 'resource.source' || command.name === 'resource.preview' || command.name === 'resource.apply' ||
-      command.name === 'fla.raster.import' || command.name === 'fla.sound.import') {
+      command.name === 'fla.raster.import' || command.name === 'fla.sound.import' || command.name === 'fla.snapshot.import' || command.name === 'fla.sequence.import' || command.name === 'fla.video.import' || command.name === 'fla.graphic.import' || command.name === 'fla.parts.import' || command.name === 'fla.parts.import.status') {
     return fail('UNAVAILABLE', 'Asset import requires the guarded desktop dispatch.');
   }
+  if (command.name === 'asset.image.read' || command.name === 'animation.frame.read' || command.name === 'character.appearance.read') return fail('UNAVAILABLE', 'Image observation requires the official desktop dispatch.');
   if (command.name === 'asset.delete') return fail('UNAVAILABLE', 'Asset deletion requires the guarded desktop dispatch.');
   if (command.name === 'query') return queryDesktopProject(request.sessionId, command.target);
   if (command.name === 'project.create' || command.name === 'project.open' || command.name === 'project.close' || command.name === 'project.save') {
@@ -311,6 +341,56 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
   }
   try {
     editorProjectStore.assertProjectOperationIdle();
+    if (command.name === 'motion.template.plan' || command.name === 'motion.template.apply') {
+      const { shotId, layerId, edit } = command;
+      const project = edit.kind === 'expression'
+        ? planCharacterAppearanceSwitch(current.project, { ...edit, shotId, layerId })
+        : planCharacterMotionTemplate(current.project, { ...edit, shotId, layerId });
+      const old = new Set(current.project.shots.find(item => item.id === shotId)!.timelineEvents.map(item => item.id));
+      const events = project.shots.find(item => item.id === shotId)!.timelineEvents.filter(event => !old.has(event.id));
+      if (command.name === 'motion.template.plan') return { ok: true, data: { revision: current.revision,
+        events: events.map(({ type, startMs, endMs }) => ({ type, startMs, endMs })) } };
+      editorProjectStore.editProject(() => project, '应用角色动作模板');
+      return outcome(current.revision, { command: command.name, events });
+    }
+    if (command.name === 'character.part.keyframe') {
+      editorProjectStore.editProject(project => editPartMotion(project, command), '编辑分件关键帧');
+      return outcome(current.revision, { command: command.name, partId: command.partId });
+    }
+    if (command.name === 'character.face.keyframe') {
+      editorProjectStore.editProject(project => editFaceMotion(project, command), '编辑脸部关键帧');
+      return outcome(current.revision, { command: command.name, layerId: command.layerId });
+    }
+    if (command.name === 'subtitle.style.edit') {
+      editorProjectStore.editProject(project => new SubtitleStyleService().update(project, command.styleId, command.patch), '修改字幕样式');
+      return outcome(current.revision, { command: command.name, styleId: command.styleId });
+    }
+    if (command.name === 'motion.mapping.plan' || command.name === 'motion.mapping.apply') {
+      const { project, receipt, actionId, eventId } = prepareMotionMapping(current.project, command);
+      if (command.name === 'motion.mapping.plan') return { ok: true, data: { revision: current.revision, ...receipt } };
+      if (receipt.missingSourcePartIds.length && !command.allowPartial) return fail('COMMAND_FAILED', 'Review unmapped parts before applying.');
+      editorProjectStore.editProject(() => project, '映射角色动作');
+      return outcome(current.revision, { command: command.name, ...receipt, actionId, eventId });
+    }
+    if (command.name === 'dialogue.schedule.plan' || command.name === 'dialogue.schedule.apply') {
+      const prepared = prepareDialogueSchedule(current.project, command, id => editorProjectStore.assertAssetNotDeleting(id));
+      if (!prepared.project) return { ok: true, data: { revision: current.revision, ...prepared.receipt } };
+      const project = prepared.project;
+      editorProjectStore.editProject(() => project, '对白配音排程');
+      return outcome(current.revision, { command: command.name, ...prepared.receipt });
+    }
+    if (command.name === 'asset.replacement.plan' || command.name === 'asset.replacement.apply') {
+      const prepared = prepareDesktopAssetReplacement(current.project, command,
+        assetId => editorProjectStore.assertAssetNotDeleting(assetId));
+      if (command.name === 'asset.replacement.plan') {
+        return { ok: true, data: { revision: current.revision, ...prepared.receipt } };
+      }
+      if (!prepared.receipt.canApply) {
+        return fail('COMMAND_FAILED', 'Replacement is not fully compatible in this scope. Read the plan and select compatible targets explicitly.');
+      }
+      editorProjectStore.editProject(() => prepared.project, '替换工程素材引用');
+      return outcome(current.revision, { command: command.name, ...prepared.receipt });
+    }
     if (command.name === 'asset.edit') {
       const change = editorProjectStore.editProjectWithResult<ReturnType<typeof applyDesktopAssetEdit>['value']>(project => applyDesktopAssetEdit(
         project, command.edit, assetId => editorProjectStore.assertAssetNotDeleting(assetId),
@@ -329,10 +409,20 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       return outcome(current.revision, { command: command.name, projectId: updated.id,
         title: updated.name, exportPreferences: updated.exportPreferences ?? null });
     }
-    if (command.name === 'character.create' || command.name === 'character.bone.create' || command.name === 'character.bone.edit') {
+    if (command.name === 'character.create' || command.name === 'character.composite.create' || command.name === 'character.parts.create' || command.name === 'character.definition.edit' || command.name === 'character.part.instance.edit' || command.name === 'character.bone.create' || command.name === 'character.bone.edit') {
       const change = editorProjectStore.editProjectWithResult(project => applyDesktopCharacterEdit(project, command,
         assetId => editorProjectStore.assertAssetNotDeleting(assetId)));
       return outcome(current.revision, { command: command.name, ...change.value });
+    }
+    if (command.name === 'audio.batch.plan' || command.name === 'audio.batch.apply') {
+      const prepared = prepareDesktopAudioBatch(current.project, command,
+        assetId => editorProjectStore.assertAssetNotDeleting(assetId));
+      if (command.name === 'audio.batch.plan') return { ok: true, data: { revision: current.revision, ...prepared.value } };
+      if (prepared.value.clampedCount && !command.allowClamped) {
+        return fail('COMMAND_FAILED', 'Read the exact resulting trim in audio.batch.plan; use allowClamped only if that result is intended.');
+      }
+      editorProjectStore.editProject(() => prepared.project, '批量编辑独立音频');
+      return outcome(current.revision, { command: command.name, ...prepared.value });
     }
     if (command.name === 'audio.place' || command.name === 'audio.edit' || command.name === 'dialogue.create' ||
         command.name === 'dialogue.edit' || command.name === 'mouth.cue') {
@@ -340,8 +430,117 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         assetId => editorProjectStore.assertAssetNotDeleting(assetId)));
       return outcome(current.revision, { command: command.name, ...change.value });
     }
+    if (command.name === 'action.edit') {
+      const change = editorProjectStore.editProjectWithResult<ReturnType<typeof applyDesktopAction>['value']>(
+        project => applyDesktopAction(project, command), '编辑角色动作');
+      return outcome(current.revision, { command: command.name, ...change.value });
+    }
+    if (command.name === 'action.source.edit') {
+      const change = editorProjectStore.editProjectWithResult(project => applyDesktopActionSource(project, command), '编辑角色动作片段来源');
+      return outcome(current.revision, { command: command.name, ...change.value });
+    }
+    if (command.name === 'graphic.shape.edit') {
+      const change = editorProjectStore.editProjectWithResult(project => applyDesktopGraphicShape(project, command, graphicSourceSvg), '编辑元件形状');
+      return outcome(current.revision, { command: command.name, ...change.value });
+    }
+    if (command.name === 'graphic.node.author') {
+      const change = editorProjectStore.editProjectWithResult(project => applyDesktopGraphicNodeAuthoring(project, command), '编辑元件内部节点');
+      return outcome(current.revision, { command: command.name, ...change.value });
+    }
     if (command.name === 'graphic.create' || command.name === 'graphic.edit' || command.name === 'graphic.instance.detach') {
       const change = editorProjectStore.editProjectWithResult(project => applyDesktopGraphicEdit(project, command));
+      return outcome(current.revision, { command: command.name, ...change.value });
+    }
+    if (command.name === 'timeline.keys.retime.plan' || command.name === 'timeline.keys.retime.apply') {
+      const prepared = prepareDesktopKeyRetime(current.project, command);
+      if (command.name === 'timeline.keys.retime.plan') return { ok: true, data: { revision: current.revision, ...prepared.value } };
+      editorProjectStore.editProject(() => prepared.project, '调整选中关键帧时间');
+      return outcome(current.revision, { command: command.name, ...prepared.value });
+    }
+    if (command.name === 'timeline.clip-group.plan') return { ok: true, data: { revision: current.revision,
+      ...planDesktopTimelineClipGroup(current.project, command) } };
+    if (command.name === 'timeline.clip-group.apply') {
+      const change = editorProjectStore.editProjectWithResult(project => applyDesktopTimelineClipGroup(project, command), '移动时间轴片段组');
+      return outcome(current.revision, { command: command.name, ...change.value });
+    }
+    if (command.name === 'timeline.shift.plan') return { ok: true, data: { revision: current.revision,
+      ...planDesktopShift(current.project, command) } };
+    if (command.name === 'timeline.shift.apply') {
+      const change = editorProjectStore.editProjectWithResult(project => applyDesktopShift(project, command));
+      return outcome(current.revision, { command: command.name, ...change.value });
+    }
+    if (command.name === 'timeline.gap.plan') return { ok: true, data: { revision: current.revision,
+      ...planDesktopTimelineGap(current.project, command) } };
+    if (command.name === 'timeline.gap.apply') {
+      const change = editorProjectStore.editProjectWithResult(project => applyDesktopTimelineGap(project, command));
+      return outcome(current.revision, { command: command.name, ...change.value });
+    }
+    if (command.name === 'character.arm-ik.plan' || command.name === 'character.arm-ik.apply') {
+      const prepared = prepareDesktopArmIk(current.project, command);
+      if (command.name === 'character.arm-ik.plan') return { ok: true, data: { revision: current.revision, ...prepared.value } };
+      editorProjectStore.editProject(() => prepared.project, '摆放部件骨链');
+      return outcome(current.revision, { command: command.name, ...prepared.value });
+    }
+    if (command.name === 'character.arm-chain.edit') {
+      const change = editorProjectStore.editProjectWithResult(project => applyDesktopArmChain(project, command), '修改共享部件骨链');
+      return outcome(current.revision, { command: command.name, ...change.value });
+    }
+    if (command.name === 'character.end-effector.edit') {
+      const change = editorProjectStore.editProjectWithResult(project => applyDesktopEndEffector(project, command), '编辑末端锁定');
+      return outcome(current.revision, { command: command.name, ...change.value });
+    }
+    if (command.name === 'character.body-pose.plan') {
+      const { project: planned, ...details } = planDesktopBodyPose(current.project, command);
+      return { ok: true, data: { revision: current.revision, changed: planned !== current.project,
+        shotId: command.shotId, layerId: command.layerId, poseId: command.poseId, timeMs: command.timeMs, editMode: command.editMode, ...details } };
+    }
+    if (command.name === 'character.body-pose.save' || command.name === 'character.body-pose.apply' ||
+        command.name === 'character.body-pose.delete') {
+      const change = editorProjectStore.editProjectWithResult(project => applyDesktopBodyPose(project, command),
+        command.name === 'character.body-pose.save' ? '保存身体姿势' : command.name === 'character.body-pose.delete' ? '删除身体姿势' : '应用身体姿势');
+      return outcome(current.revision, { command: command.name, ...change.value });
+    }
+    if (command.name === 'character.bone.keyframe') {
+      const change = editorProjectStore.editProjectWithResult(project => applyDesktopBoneKey(project, command));
+      return outcome(current.revision, { command: command.name, ...change.value });
+    }
+    if (command.name === 'motion-preset.plan') return { ok: true, data: { revision: current.revision,
+      ...planDesktopMotionPreset(current.project, command) } };
+    if (command.name === 'motion-preset.list') {
+      const presets = current.project.userMotionPresets ?? [];
+      const offset = command.offset ?? 0;
+      const end = offset + (command.limit ?? 25);
+      return { ok: true, data: { revision: current.revision, total: presets.length, nextOffset: end < presets.length ? end : null,
+        presets: presets.slice(offset, end).map(entry => ({ id: entry.id, name: entry.name })) } };
+    }
+    if (command.name === 'motion-preset.save' || command.name === 'motion-preset.apply' || command.name === 'motion-preset.rename' ||
+        command.name === 'motion-preset.delete') {
+      const change = editorProjectStore.editProjectWithResult(project => applyDesktopMotionPreset(project, command));
+      return outcome(current.revision, { command: command.name, ...change.value });
+    }
+    if (command.name === 'layer.copy.plan' || command.name === 'layer.copy.apply') {
+      const prepared = prepareDesktopLayerCopy(current.project, command);
+      const count = prepared.layers.length;
+      if (command.name === 'layer.copy.plan') return { ok: true, data: { revision: current.revision, count } };
+      editorProjectStore.editProject(() => prepared.project, '复制图层');
+      return outcome(current.revision, { command: command.name, count, layerIds: prepared.layers.map(layer => layer.id) });
+    }
+    if (command.name === 'layer.layout.plan' || command.name === 'layer.layout.apply') {
+      const prepared = prepareDesktopLayerLayout(current.project, command);
+      if (command.name === 'layer.layout.plan') return { ok: true, data: { revision: current.revision, ...prepared.receipt } };
+      if (!prepared.receipt.plan.ok) return fail('COMMAND_FAILED', prepared.receipt.plan.error ?? 'The selected layout is unavailable.');
+      if (prepared.receipt.plan.skipped.length > 0 && !command.allowSkipped) {
+        return fail('COMMAND_FAILED', 'Read skipped objects in the layout plan. Apply only the supported subset if intended.');
+      }
+      editorProjectStore.editProject(() => prepared.project, '排列图层');
+      return outcome(current.revision, { command: command.name, ...prepared.receipt });
+    }
+    if (command.name === 'layer.visual.edit') {
+      const change = editorProjectStore.editProjectWithResult(project => applyDesktopLayerVisual(project, command), '编辑图层视觉');
+      return outcome(current.revision, { command: command.name, ...change.value });
+    }
+    if (command.name === 'layer.temporal.edit') {
+      const change = editorProjectStore.editProjectWithResult(project => applyDesktopLayerTemporal(project, command), '编辑时点与播放');
       return outcome(current.revision, { command: command.name, ...change.value });
     }
     if (command.name === 'layer.keyframe') {
@@ -365,6 +564,13 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         skippedCount: res.skippedCount,
       });
     }
+    if (command.name === 'c02.batch.plan') {
+      const preview = applyDesktopC02Command(current.project, { ...command, name: 'c02.batch' },
+        id => editorProjectStore.assertAssetNotDeleting(id));
+      const data = { ...preview.value };
+      delete data.eventIds;
+      return { ok: true, data: { ...data, revision: current.revision } };
+    }
     if (
       command.name === 'c02.batch' ||
       command.name === 'c02.config' ||
@@ -378,7 +584,7 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       }
       let appliedLabel = '';
       const change = editorProjectStore.editProjectWithResult(project => {
-        const res = applyDesktopC02Command(project, command);
+        const res = applyDesktopC02Command(project, command, id => editorProjectStore.assertAssetNotDeleting(id));
         appliedLabel = res.label;
         return { project: res.project, label: res.label, value: res.value };
       });
@@ -419,7 +625,15 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       return outcome(current.revision, { command: command.name, action: command.edit.kind, shotId: command.shotId,
         currentShotId: shotStore.getCurrentShotId() });
     }
-    if (command.name === 'layer.place' || command.name === 'layer.edit' || command.name === 'shot.edit' || command.name === 'shot.from-template') {
+    if (command.name === 'animation-segment.plan') return { ok: true, data: { revision: current.revision,
+      ...planDesktopAnimationSegment(current.project, command).receipt } };
+    if (command.name === 'animation-segment.save' || command.name === 'animation-segment.place' ||
+        command.name === 'shot-template.save' || command.name === 'shot-template.rename' || command.name === 'shot-template.delete' ||
+        command.name === 'recipe.save' || command.name === 'recipe.rename' || command.name === 'recipe.delete') {
+      const change = editorProjectStore.editProjectWithResult<ReturnType<typeof applyDesktopReusableResource>['value']>(project => applyDesktopReusableResource(project, command), '编辑复用资源');
+      return outcome(current.revision, { command: command.name, ...change.value });
+    }
+    if (command.name === 'layer.place' || command.name === 'layer.edit' || command.name === 'layer.controller.create-and-bind' || command.name === 'shot.edit' || command.name === 'shot.from-template') {
       const change = editorProjectStore.editProjectWithResult(project => applyDesktopStagingEdit(project, command,
         assetId => editorProjectStore.assertAssetNotDeleting(assetId)));
       return outcome(current.revision, { command: command.name, ...change.value });
@@ -494,6 +708,10 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         }),
       });
     }
+    if ((command.name === 'batch' || command.name === 'sequence') && command.expectedRevision === undefined &&
+        command.operations.some(step => step.name === 'asset.edit' || step.name === 'layer.keyframe' || step.name.startsWith('character.'))) {
+      return fail('INVALID_REQUEST', 'Production edits require expectedRevision.');
+    }
     if (command.name === 'sequence') {
       const steps = command.operations.map(operation => ({ command: operation.name, result: commitOne(operation) }));
       return outcome(current.revision, { command: command.name, steps, allSucceeded: steps.every(({ result }) => result.ok) });
@@ -504,6 +722,7 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         return fail('INVALID_REQUEST', 'expectedRevision is required for Shot edits.');
       }
       const references = new Map<string, string>();
+      const characters = new Set<string>();
       const { value: steps } = editorProjectStore.editProjectWithResult((project) => {
         let next = project;
         const stepResults = command.operations.map((operation, index) => {
@@ -511,12 +730,24 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
             let pure: PureEdit;
             if (operation.name === 'shot.rename') {
               const shotId = typeof operation.shotId === 'string' ? operation.shotId : references.get(operation.shotId.ref);
-              if (!shotId) throw new Error('Batch reference does not identify an earlier created Shot.');
+              if (!shotId || (typeof operation.shotId !== 'string' && characters.has(operation.shotId.ref))) throw new Error('Batch reference does not identify an earlier created Shot.');
               pure = { ...operation, shotId };
+            } else if (operation.name === 'character.definition.edit' || operation.name === 'character.bone.create') {
+              const key = operation.characterId;
+              const characterId = typeof key === 'string' ? key : characters.has(key.ref) && references.get(key.ref);
+              if (!characterId) throw new Error('Expected an earlier Character reference.');
+              pure = { ...operation, characterId };
             } else {
               pure = operation;
             }
             const change = editProject(next, pure);
+            if ('as' in operation && operation.as && operation.name !== 'shot.create') {
+              if (references.has(operation.as)) throw new Error('Batch reference is already declared.');
+              const characterId = change.target.characterId;
+              if (typeof characterId !== 'string') throw new Error('Created Character has no ID.');
+              characters.add(operation.as);
+              references.set(operation.as, characterId);
+            }
             if (operation.name === 'shot.create' && operation.as) {
               if (references.has(operation.as)) throw new Error('Batch reference is already declared.');
               const shotId = change.target.shotId;

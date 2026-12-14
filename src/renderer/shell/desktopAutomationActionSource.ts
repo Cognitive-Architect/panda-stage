@@ -1,0 +1,123 @@
+import type { Project } from '../../domain';
+import { characterMotionValues } from '../../domain/services/CharacterMotionService';
+import { deleteCharacterActionEvent, saveLayeredCharacterAction, upsertCharacterActionEvent } from '../../domain/services/CharacterActionEventService';
+import { characterActionSourceExtentMs, characterActionSourceKeyFrameTimes, resolveCharacterActionSourceMapping } from '../../domain/character-action-source-time';
+import {
+  applyCharacterActionEventSourceMapping, duplicateCharacterActionForInstance,
+  resetCharacterActionEventSourceMapping, revertCharacterActionForInstance,
+  resolveCharacterActionInstanceEditForInput, writeCharacterActionInstanceValues,
+  deleteCharacterActionInstanceKeyAtSourceFrame, setCharacterActionInstanceKeyEasingAtSourceFrame,
+  retimeCharacterActionInstanceSourceKeys, pasteCharacterActionInstancePose,
+} from '../../domain/services/CharacterActionCopyService';
+import type { DesktopAutomationRendererRequest } from '../../shared/desktop-automation-api';
+
+type Write = Extract<DesktopAutomationRendererRequest['command'], { name: 'action.source.edit' }>;
+type Address = Pick<Write, 'shotId' | 'layerId' | 'eventId'>;
+
+export function applyDesktopAction(project: Project, command: Extract<DesktopAutomationRendererRequest['command'], { name: 'action.edit' }>) {
+  const { shotId, layerId, edit } = command;
+  const layer = project.shots.find(item => item.id === shotId)?.layers.find(item => item.id === layerId);
+  if (layer?.source.kind !== 'character') throw new Error('Select a character layer.');
+  const { characterId } = layer.source;
+  if (edit.kind === 'capture') {
+    const next = saveLayeredCharacterAction(project, shotId, layerId, edit);
+    const action = next.characters.find(item => item.id === characterId)?.actions?.at(-1);
+    if (!action || !('kind' in action) || edit.partIds.some(id => !action.tracks.some(track => track.partId === id))) {
+      throw new Error('Choose only eligible parts with authored tracks.');
+    }
+    return { project: next, value: { characterId, actionId: action.id } };
+  }
+  if (edit.kind === 'remove') return { project: deleteCharacterActionEvent(project, shotId, layerId, edit.eventId),
+    value: { characterId, eventId: edit.eventId } };
+  const next = upsertCharacterActionEvent(project, shotId, layerId, edit);
+  const eventId = edit.eventId ?? next.shots.find(item => item.id === shotId)?.timelineEvents.at(-1)?.id;
+  return { project: next, value: { characterId, actionId: edit.actionId, eventId } };
+}
+
+function sourceAt(project: Project, address: Address) {
+  const shot = project.shots.find(shot => shot.id === address.shotId);
+  const layer = shot?.layers.find(layer => layer.id === address.layerId);
+  const event = shot?.timelineEvents.find(event => event.id === address.eventId && event.layerId === address.layerId);
+  if (!event || event.type !== 'character-action' || layer?.source.kind !== 'character') {
+    throw new Error('Choose the exact Character action event on this Shot and layer.');
+  }
+  const characterId = layer.source.characterId;
+  const character = project.characters.find(value => value.id === characterId);
+  if (character?.mode !== 'adaptive-parts') throw new Error('This source clock is available for adaptive-parts Characters only.');
+  const action = character.actions?.find(value => value.id === event.actionId);
+  if (!action) throw new Error('The referenced action is missing from this Character.');
+  return { event, action, layer, characterId };
+}
+
+export function readDesktopActionSource(project: Project, address: Address) {
+  const { event, action, layer, characterId } = sourceAt(project, address);
+  const layered = 'kind' in action;
+  return {
+    ...address, characterId, action: { id: action.id, name: action.name, kind: layered ? action.kind : 'baked',
+      ...(layered ? { instanceScope: action.instanceScope ?? null, originActionId: action.originActionId ?? null } : {}),
+    },
+    shotRange: { startMs: event.startMs, endMs: event.endMs },
+    editable: !layer.locked && layered && (!action.instanceScope || action.instanceScope.layerId === layer.id),
+    source: layered ? {
+      tracks: action.tracks,
+      extentMs: characterActionSourceExtentMs(action),
+      authored: { sourceStartMs: event.sourceStartMs ?? null, sourceEndMs: event.sourceEndMs ?? null,
+        playbackRate: event.playbackRate ?? null, loop: event.loop ?? null },
+      effective: resolveCharacterActionSourceMapping(event, action),
+    } : null,
+  };
+}
+
+export function applyDesktopActionSource(project: Project, command: Write) {
+  const { shotId, layerId, eventId, expectedActionId, edit } = command;
+  const address = { shotId, layerId, eventId };
+  if (sourceAt(project, address).action.id !== expectedActionId) throw new Error('The action reference changed. Query action-source again.');
+  let updated: Project;
+  switch (edit.kind) {
+    case 'mapping.set':
+      updated = applyCharacterActionEventSourceMapping(project, { ...address, expectedActionId }, edit);
+      break;
+    case 'mapping.reset':
+      updated = resetCharacterActionEventSourceMapping(project, { ...address, expectedActionId });
+      break;
+    case 'instance.copy':
+      updated = duplicateCharacterActionForInstance(project, address).project;
+      break;
+    case 'instance.restore':
+      updated = revertCharacterActionForInstance(project, address);
+      break;
+    case 'key.upsert':
+    case 'key.copy':
+    case 'key.delete':
+    case 'key.easing':
+    case 'keys.move': {
+      const { event, layer } = sourceAt(project, address);
+      const sourceTimeMs = edit.kind === 'keys.move' ? edit.sourceTimesMs[0]! : edit.sourceTimeMs;
+      const context = resolveCharacterActionInstanceEditForInput(project, {
+        shotId, layerId, timeMs: event.startMs,
+        actionEdit: { actionId: expectedActionId, eventId, sourceTimeMs, localTimeMs: sourceTimeMs },
+      });
+      if (!context || layer.locked) throw new Error('Choose an unlocked instance copy for source key edits.');
+      if (edit.kind === 'key.copy') {
+        if (!context.mapping) throw new Error('Check source mapping before copying a key.');
+        const times = characterActionSourceKeyFrameTimes(context.action, edit.partId, context.mapping);
+        if (!times.includes(edit.fromSourceTimeMs)) throw new Error('Select an authored source key.');
+        if (context.sourceFrameTimeMs !== sourceTimeMs) throw new Error('Choose a source frame on the frame grid.');
+        if (edit.conflictPolicy !== 'replace' && times.includes(sourceTimeMs)) {
+          throw new Error('Destination already has a source key.');
+        }
+        const pose = characterMotionValues(project, { shotId, layerId, partId: edit.partId, timeMs: event.startMs,
+          autoKey: true, actionEdit: { actionId: expectedActionId, eventId,
+            sourceTimeMs: edit.fromSourceTimeMs, localTimeMs: edit.fromSourceTimeMs } });
+        updated = pasteCharacterActionInstancePose(project, context, edit.partId, pose);
+      } else if (edit.kind === 'keys.move') updated = retimeCharacterActionInstanceSourceKeys(
+        project, context, edit.partId, edit.sourceTimesMs, edit.deltaFrames);
+      else if (edit.kind === 'key.delete') updated = deleteCharacterActionInstanceKeyAtSourceFrame(project, context, edit.partId, sourceTimeMs);
+      else if (edit.kind === 'key.easing') updated = setCharacterActionInstanceKeyEasingAtSourceFrame(
+        project, context, edit.partId, sourceTimeMs, edit.easing);
+      else updated = writeCharacterActionInstanceValues(project, context, edit.partId, edit.values);
+      break;
+    }
+  }
+  return { project: updated, value: { editKind: edit.kind, ...readDesktopActionSource(updated, address) } };
+}

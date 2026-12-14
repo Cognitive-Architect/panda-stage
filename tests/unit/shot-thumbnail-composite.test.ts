@@ -1,3 +1,8 @@
+import { readDesktopCharacterAppearance } from '../../src/renderer/shell/desktopAutomationCharacterAppearance';
+import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { shotStore } from '../../src/renderer/stores/shotStore';
+import { selectionStore } from '../../src/renderer/stores/selectionStore';
+import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
 import { asExpressionCharacter } from '../helpers/characterAssertions';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import exampleProject from '../../demo-project/project-v1.example.json';
@@ -1073,5 +1078,103 @@ describe('Shot thumbnail composite rendering (Issue #608)', () => {
       ),
     ).toBe(false);
     expect(isShotThumbnailRequestCurrent(null, oldRequest)).toBe(false);
+  });
+});
+
+describe('Desktop automation Character appearance', () => {
+  const sessionId = '60800000-0000-4000-8000-000000000081';
+  const projectRoot = 'D:/character-library-preview';
+  function setup(alternate = true) {
+    const base = makeCompositeProject();
+    const project = { ...base, assets: base.assets.map(asset => asset.kind === 'image' ? { ...asset, sha256: BASE_SHA } : asset) };
+    const character = asExpressionCharacter(project.characters[0]!);
+    const expression = character.expressions[alternate ? 1 : 0]!;
+    const thumbnail = vi.fn(async (id: string) => readyThumbnail(id));
+    const canvases = installBrowser(thumbnail);
+    vi.stubGlobal('Image', class { complete = true; naturalWidth = 64; });
+    editorProjectStore.open(projectRoot, project);
+    const request = DesktopAutomationRendererRequestSchema.parse({
+      requestId: sessionId, sessionId, deadlineMs: Date.now() + 5000, appVersion: '0.1.0',
+      command: { name: 'character.appearance.read', characterId: character.id,
+        ...(alternate ? { expressionId: expression.id } : {}),
+        session: { sessionId, projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId() } },
+    });
+    if (request.command.name !== 'character.appearance.read') throw new Error('Expected Character observation.');
+    return { project, canvases, thumbnail, expression, request, command: request.command };
+  }
+  afterEach(() => editorProjectStore.clear());
+
+  it('composes body and explicitly selected face without a shot, thumbnail cache or Editor write', async () => {
+    const { project, canvases, thumbnail, expression, request, command } = setup();
+    const previousShot = shotStore.getCurrentShotId();
+    const previousSelection = selectionStore.getSelectedLayerId();
+    shotStore.select(project.shots[0]!.id);
+    selectionStore.select(project.shots[0]!.layers[1]!.id);
+    try {
+      expect(selectionStore.getSelectedLayerId()).toBe(project.shots[0]!.layers[1]!.id);
+      const snapshot = editorProjectStore.getSnapshot();
+      const readCanvasImage = vi.fn(async ({ assetId }: { assetId: string }) => ({
+        ok: true as const, status: 'ready' as const, assetId, mimeType: 'image/png' as const,
+        width: 64, height: 64, bytes: new Uint8Array([1, 2]), byteLength: 2,
+      }));
+      const response = await readDesktopCharacterAppearance(request, command, { readCanvasImage });
+      expect(response).toMatchObject({ ok: true, data: { expressionId: expression.id, renderKind: 'definition-base-preview',
+        width: expect.any(Number), height: 256, mimeType: 'image/png', bytesBase64: 'c2hvdC10aHVtYm5haWw=' } });
+      expect(readCanvasImage.mock.calls.map(([input]) => input)).toEqual([
+        { projectRoot, assetId: IDS.body, sha256: BASE_SHA },
+        { projectRoot, assetId: expression.assetId, sha256: BASE_SHA },
+      ]);
+      expect(thumbnail).not.toHaveBeenCalled();
+      expect(canvases[1]!.context.draws).toHaveLength(2);
+      expect(canvases[0]!.context.draws[0]!.image).toBe(canvases[1]);
+      expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+      expect(shotStore.getCurrentShotId()).toBe(project.shots[0]!.id);
+      expect(selectionStore.getSelectedLayerId()).toBe(project.shots[0]!.layers[1]!.id);
+    } finally {
+      if (previousShot) shotStore.select(previousShot);
+      if (previousSelection) selectionStore.select(previousSelection);
+      else selectionStore.clear();
+    }
+  });
+
+  it('keeps every adaptive Part transform without reading a shared bitmap repeatedly', async () => {
+    const base = makeAdaptivePartsProject();
+    const character = base.characters.at(-1)!;
+    const project = { ...base, assets: base.assets.map(asset => asset.kind === 'image' ? { ...asset, sha256: BASE_SHA } : asset) };
+    const canvases = installBrowser(async id => readyThumbnail(id));
+    vi.stubGlobal('Image', class { complete = true; naturalWidth = 64; });
+    editorProjectStore.open(projectRoot, project);
+    const request = DesktopAutomationRendererRequestSchema.parse({
+      requestId: sessionId, sessionId, deadlineMs: Date.now() + 5000, appVersion: '0.1.0',
+      command: { name: 'character.appearance.read', characterId: character.id,
+        session: { sessionId, projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId() } },
+    });
+    if (request.command.name !== 'character.appearance.read') throw new Error('Expected Character observation.');
+    const readCanvasImage = vi.fn(async ({ assetId }: { assetId: string }) => ({
+      ok: true as const, status: 'ready' as const, assetId, mimeType: 'image/png' as const,
+      width: 64, height: 64, bytes: new Uint8Array([1, 2]), byteLength: 2,
+    }));
+    expect(await readDesktopCharacterAppearance(request, request.command, { readCanvasImage }))
+      .toMatchObject({ ok: true, data: { characterId: character.id, expressionId: null } });
+    expect(readCanvasImage).toHaveBeenCalledOnce();
+    expect(canvases[1]!.context.draws).toHaveLength(6);
+    expect(canvases[1]!.context.transforms).toHaveLength(6);
+  });
+
+  it('does not return a partial default appearance or read an unrelated Expression', async () => {
+    const { canvases, expression, request, command } = setup(false);
+    const readCanvasImage = vi.fn(async ({ assetId }: { assetId: string }) => ({
+      ok: false as const, error: { assetId, code: 'ASSET_CANVAS_IMAGE_READ_FAILED' as const, message: 'Required image missing' },
+    }));
+    expect(await readDesktopCharacterAppearance(request, command, { readCanvasImage })).toMatchObject({
+      ok: false, code: 'COMMAND_FAILED', message: 'Required image missing',
+    });
+    expect(readCanvasImage.mock.calls.map(([input]) => input.assetId)).toContain(expression.assetId);
+    expect(canvases).toHaveLength(0);
+    readCanvasImage.mockClear();
+    expect(await readDesktopCharacterAppearance(request, { ...command, expressionId: IDS.body }, { readCanvasImage }))
+      .toMatchObject({ ok: false, code: 'NOT_FOUND' });
+    expect(readCanvasImage).not.toHaveBeenCalled();
   });
 });

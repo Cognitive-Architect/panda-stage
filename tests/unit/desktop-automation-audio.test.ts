@@ -64,6 +64,11 @@ it('places, moves, trims and adjusts the native standalone clip in the addressed
   expect(editorProjectStore.getSnapshot()!.project.shots.at(-1)!.audioClips[0]!.volume).toBe(1);
   expect(editorProjectStore.redo()).toBe(true);
   expect(editorProjectStore.getSnapshot()!.project.shots.at(-1)!.audioClips[0]).toMatchObject({ id: clipId, volume: 1.5 });
+  const operations = [{ clipId, edit: { kind: 'move', startMs: 2900 } }];
+  expect(command({ name: 'audio.batch.plan', operations })).toMatchObject({ ok: true, data: { clampedCount: 1 } });
+  expect(command({ name: 'audio.batch.apply', operations })).toMatchObject({ ok: false });
+  expect(update({ kind: 'rename', title: '夜风' })).toMatchObject({ ok: true, data: { title: '夜风' } });
+  expect(update({ kind: 'reset-trim' })).toMatchObject({ ok: true, data: { offsetMs: 0, startMs: 1200, volume: 1.5 } });
 });
 
 it('cannot mutate dialogue-bound audio, use pending-deletion or invalid assets, or bypass the editor lock', () => {
@@ -255,4 +260,114 @@ it('duplicates, splits and removes only standalone sound with native source offs
   expect(edit({ kind: 'remove' }, copy.data.clipId)).toMatchObject({ ok: true, data: { removed: true } });
   expect(editorProjectStore.getSnapshot()!.project.shots[0]!.audioClips).toHaveLength(2);
   expect(editorProjectStore.history.getSnapshot().undoCount).toBe(4);
+});
+
+it('plans an exact mixed BGM/SFX batch and applies all approved clip changes with one Undo', () => {
+  const command = open(fixture(), IDS.shot);
+  const music = command({ name: 'audio.place', assetId, role: 'bgm', startMs: 20, endMs: 800 });
+  const sound = command({ name: 'audio.place', assetId, role: 'sfx', startMs: 500, endMs: 900, offsetMs: 300 });
+  if (!music.ok || !sound.ok) throw new Error('Could not place the sound fixtures.');
+  const original = editorProjectStore.getSnapshot()!;
+  const operations = [
+    { clipId: music.data.clipId, edit: { kind: 'volume', volume: 0.35 } },
+    { clipId: sound.data.clipId, edit: { kind: 'trim-end', endMs: 3000 } },
+  ];
+  expect(command({ name: 'audio.batch.plan', operations })).toMatchObject({ ok: true, data: {
+    changedCount: 2, clampedCount: 1, clips: [
+      { before: { volume: 1 }, after: { volume: 0.35 }, clamped: false },
+      { before: { endMs: 900 }, after: { endMs: 2200, offsetMs: 300 }, clamped: true },
+    ],
+  } });
+  expect(editorProjectStore.getSnapshot()).toBe(original);
+  expect(command({ name: 'audio.batch.apply', operations })).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+  expect(command({ name: 'audio.batch.apply', allowClamped: true, operations: [
+    operations[0], { ...operations[1], clipId: IDS.layerChar },
+  ] })).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+  expect(editorProjectStore.getSnapshot()).toBe(original);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(2);
+  expect(command({ name: 'audio.batch.apply', operations, allowClamped: true })).toMatchObject({ ok: true, data: {
+    changed: true, revision: original.revision + 1, changedCount: 2,
+  } });
+  expect(command({ name: 'audio.batch.apply', operations, allowClamped: true, expectedRevision: original.revision }))
+    .toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(3);
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(editorProjectStore.getSnapshot()?.project).toEqual(original.project);
+});
+
+it('replaces only compatible standalone audio sources without losing the clip trim or touching bound dialogue', () => {
+  const bound = new DialogueService();
+  const short = '14100000-0000-4000-8000-000000000051';
+  const usable = '14100000-0000-4000-8000-000000000052';
+  const base = fixture();
+  const template = base.assets.find(asset => asset.id === assetId)!;
+  let project = ProjectSchema.parse({ ...base, assets: [...base.assets,
+    { ...template, id: short, name: '短样本', relativePath: 'assets/short.wav', durationMs: 600 },
+    { ...template, id: usable, name: '新配乐', relativePath: 'assets/long.wav', durationMs: 1750 },
+  ] });
+  project = bound.create(project, { shotId: IDS.shot, speakerType: 'narrator', pointTimeMs: 200, text: '原声' });
+  const dialogueId = project.shots[0]!.dialogues[0]!.id;
+  project = bound.setTiming(project, { shotId: IDS.shot, dialogueId, startMs: 200, endMs: 950 });
+  project = bound.bindAudio(project, { shotId: IDS.shot, dialogueId, assetId });
+  const command = open(project, IDS.shot);
+  const bgm = command({ name: 'audio.place', assetId, role: 'bgm', startMs: 400, endMs: 1450, offsetMs: 300, volume: 0.5 });
+  if (!bgm.ok) throw new Error(bgm.message);
+  const before = editorProjectStore.getSnapshot()!;
+  const clip = { kind: 'audio-clip', shotId: IDS.shot, clipId: bgm.data.clipId };
+  const state = run({ name: 'state' });
+  if (!state.ok) throw new Error(state.message);
+  const request = (name: 'plan' | 'apply', replacementAssetId: string, scope: object = { kind: 'selected', targets: [clip] }) =>
+    run({ name: `asset.replacement.${name}`, sourceAssetId: assetId, replacementAssetId, scope,
+      session: state.data.session, expectedRevision: editorProjectStore.getSnapshot()!.revision });
+  expect(request('plan', short)).toMatchObject({ ok: true, data: { canApply: false, targets: [
+    { target: clip, state: 'blocked', note: expect.stringContaining('source range') },
+  ] } });
+  expect(request('apply', short)).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+  expect(request('plan', short, { kind: 'project' })).toMatchObject({ ok: true, data: { canApply: false,
+    remainingReferences: expect.arrayContaining([expect.objectContaining({ kind: 'dialogue-audio' })]),
+  } });
+  expect(editorProjectStore.getSnapshot()).toBe(before);
+  expect(request('apply', usable)).toMatchObject({ ok: true, data: { changed: true } });
+  const after = editorProjectStore.getSnapshot()!.project.shots[0]!;
+  expect(after.audioClips.find(item => item.id === bgm.data.clipId)).toMatchObject({
+    assetId: usable, startMs: 400, endMs: 1450, offsetMs: 300, volume: 0.5,
+  });
+  expect(after.dialogues).toEqual(before.project.shots[0]!.dialogues);
+  const voice = after.audioClips.find(item => item.id === after.dialogues[0]!.audioClipId);
+  expect(voice?.assetId).toBe(assetId);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(2);
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(editorProjectStore.getSnapshot()?.project).toEqual(before.project);
+  expect(request('plan', usable, { kind: 'project' })).toMatchObject({ ok: true, data: {
+    canApply: true, remainingReferenceCount: 0, requestedTargets: 2,
+  } });
+  expect(request('apply', usable, { kind: 'project' })).toMatchObject({ ok: true, data: { changed: true } });
+  const replaced = editorProjectStore.getSnapshot()!.project;
+  expect(replaced.assets).toEqual(before.project.assets);
+  expect(replaced.shots[0]!.dialogues).toEqual(before.project.shots[0]!.dialogues);
+  expect(replaced.shots[0]!.audioClips).toEqual(before.project.shots[0]!.audioClips.map(item => ({ ...item, assetId: usable })));
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(editorProjectStore.getSnapshot()?.project).toEqual(before.project);
+});
+
+it('schedules numbered recordings and silent drafts in the requested shot with a shared undo', () => {
+  const project = new ShotService().create(fixture(), { name: 'Target', durationMs: 5000 });
+  const asset = project.assets.find(item => item.id === assetId)!;
+  asset.name = '1_Narrator';
+  asset.relativePath = 'assets/1_Narrator.wav';
+  const command = open(project, project.shots.at(-1)!.id);
+  const before = editorProjectStore.getSnapshot()!;
+  const params = { startMs: 100, gapMs: 200, rows: [
+    { ordinal: 1, speakerType: 'narrator', speakerName: 'Narrator', text: 'First' },
+    { ordinal: 2, speakerType: 'narrator', speakerName: 'Narrator', text: 'Last', manualAudioAssetId: null, durationMs: 900 },
+  ] };
+  expect(command({ name: 'dialogue.schedule.plan', ...params })).toMatchObject({ ok: true, data: {
+    canApply: true, matches: [{ audioAssetId: assetId }, { audioAssetId: null }], plan: { endMs: 3200 },
+  } });
+  expect(editorProjectStore.getSnapshot()).toBe(before);
+  expect(command({ name: 'dialogue.schedule.apply', ...params })).toMatchObject({ ok: true, data: {
+    audioClipIds: [expect.any(String), null], dialogueIds: [expect.any(String), expect.any(String)],
+  } });
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(editorProjectStore.getSnapshot()!.project).toEqual(before.project);
 });

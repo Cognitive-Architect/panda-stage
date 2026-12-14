@@ -19,6 +19,7 @@ import {
   PROJECT_WIDTH,
   ProjectSchema,
   analyzeProjectResourceReuse,
+  applyActionRecipe,
   collectProjectResourceClosure,
   createCharacterPartAnimationClip,
   evaluateFlaGraphicInstanceTransform,
@@ -31,6 +32,7 @@ import {
   type Project,
 } from '../../src/domain';
 import { evaluateFormalExportFrame } from '../../src/export-renderer/evaluateExportShotAtTime';
+import { ProjectResourceImportApplyResponseSchema } from '../../src/shared/project-resource-import-api';
 import { buildStageRenderModel } from '../../src/shared/stage/render-model';
 import { AssetImportFileSystemService } from '../../src/main/services/AssetImportFileSystemService';
 import { ProjectFileSystemService } from '../../src/main/services/ProjectFileSystemService';
@@ -289,6 +291,47 @@ async function createSourceFixture(parentDir: string): Promise<{
 }
 
 describe('ProjectResourceImportService integration', () => {
+  it('imports just a shared action onto different Part identities, rejecting incomplete maps and remapping conflicts', async () => {
+    const source = await createSourceFixture(await makeTempDir('panda-action-source-'));
+    const target = await createSourceFixture(await makeTempDir('panda-action-target-'));
+    const owner = source.sourceProject.characters[0]!;
+    const actor = target.sourceProject.characters[0]!;
+    if (owner.mode !== 'adaptive-parts' || actor.mode !== 'adaptive-parts') throw new Error('Expected part characters');
+    const sourcePart = owner.parts[0]!.partId;
+    const targetPart = actor.parts[0]!.partId;
+    expect(targetPart).not.toBe(sourcePart);
+    const actionId = randomUUID();
+    const action = (id: string, partId: string) => ({ id, kind: 'layered' as const, name: 'Wave',
+      tracks: [{ partId, property: 'transform.rotationDeg' as const,
+        keys: [{ timeMs: 0, value: 0 }, { timeMs: 500, value: 20 }].map(key => ({ ...key, interpolationToNext: 'linear' as const })) }] });
+    owner.actions = [action(actionId, sourcePart)];
+    actor.actions = [action(randomUUID(), targetPart)];
+    for (const item of [source, target]) {
+      await writeFile(path.join(item.sourceRoot, 'project.json'), JSON.stringify(ProjectSchema.parse(item.sourceProject)));
+    }
+    const projectService = new ProjectService();
+    const projectRoot = target.sourceRoot;
+    const { project } = await projectService.openReadOnly(projectRoot);
+    const importer = new ProjectResourceImportService({ projectService,
+      getCurrentProjectSnapshot: () => ({ project, revision: 0, openInstanceId: 8 }) });
+    const scope = { projectRoot, project, baseRevision: 0, openInstanceId: 8 };
+    const chosen = await importer.selectSourceProject(scope, source.sourceRoot, true);
+    if (!chosen.ok || chosen.status !== 'selected') throw new Error('Expected a source token');
+    expect(chosen.items).toContainEqual(expect.objectContaining({ kind: 'character-action', id: actionId, requiredPartIds: [sourcePart] }));
+    const request = (partMap: Record<string, string>) => ({ ...scope, sourceToken: chosen.sourceToken,
+      resources: [{ kind: 'character-action' as const, id: actionId, actionTarget: { characterId: actor.id, partMap } }] });
+    expect(importer.previewImport(request({}))).toMatchObject({ issues: [expect.any(String)] });
+    const input = request({ [sourcePart]: targetPart });
+    expect(importer.previewImport(input)).toMatchObject({ issues: [], newFileCount: 0, actionPlans: [{ name: 'Wave (2)' }] });
+    const result = await importer.importResources(input);
+    const copied = result.importedActions![0]!;
+    expect(copied.actionId).not.toBe(actionId);
+    const reopened = (await projectService.openReadOnly(projectRoot)).project;
+    expect(reopened.characters).toHaveLength(1);
+    expect(reopened.characters[0]!.actions![1]).toMatchObject({ ...action(copied.actionId, targetPart), name: 'Wave (2)' });
+    expect(reopened.assets).toEqual(project.assets);
+  });
+
   it('imports and restores audio referenced only by a retained template segment', async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), 'template-retained-audio-'));
     tempRoots.push(dir);
@@ -634,6 +677,182 @@ describe('ProjectResourceImportService integration', () => {
     expect(remappedNode.localTransform).not.toEqual(editedMatrix);
     expect(evaluateFlaGraphicInstanceTransform(remappedNode.localTransform, nestedSource.instanceTransformOverrides, 0, nestedPath))
       .toEqual(editedMatrix);
+    expect(await readFile(path.join(sourceRoot, 'project.json'), 'utf8')).toBe(sourceDocument);
+  });
+
+  it('imports a template as a reusable structure without creating a Shot, with remapped local dependencies', async () => {
+    const dir = await makeTempDir('panda-retain-shot-template-');
+    const { sourceRoot, sourceProject, bgAssetId } = await createSourceFixture(dir);
+    const shots = new ShotService();
+    const seeded = shots.create(sourceProject, { name: 'Sample', durationMs: 2600 });
+    const shotId = seeded.shots[0]!.id;
+    const layerService = new LayerService();
+    const layer = layerService.createFromAsset(seeded, shotId, { version: 2, type: 'asset-image', assetId: bgAssetId, position: { x: 200, y: 300 } });
+    const source = shots.saveShotTemplate(layer.project, shotId, { name: 'Workshop structure' });
+    const template = source.shotTemplates![0]!;
+    const sourceDocument = JSON.stringify(source);
+    await writeFile(path.join(sourceRoot, 'project.json'), sourceDocument);
+    const projectService = new ProjectService();
+    const targetRoot = path.join(dir, 'target.pandastage');
+    const { project } = await projectService.create(targetRoot, { name: 'Retained template test' });
+    const scope = { projectRoot: targetRoot, project, baseRevision: 0, openInstanceId: 8 };
+    const importer = new ProjectResourceImportService({
+      projectService, getCurrentProjectSnapshot: () => ({ project, revision: 0, openInstanceId: 8 }),
+    });
+    const selection = await importer.selectSourceProject(scope, sourceRoot);
+    if (!selection.ok || selection.status !== 'selected') throw new Error('No source selection.');
+    const request = { ...scope, sourceToken: selection.sourceToken,
+      resources: [{ kind: 'shot-template' as const, id: template.id, templateMode: 'retain' as const }] };
+    const beforeFiles = await readdir(path.join(targetRoot, 'assets'));
+    expect(importer.previewImport(request)).toMatchObject({
+      ok: true, selectedCount: 1, retainedTemplateCount: 1, instantiatedShotCount: 0,
+      retainedTemplates: [{ sourceId: template.id, sourceName: 'Workshop structure', proposedName: 'Workshop structure' }],
+    });
+    expect(await readdir(path.join(targetRoot, 'assets'))).toEqual(beforeFiles);
+    const result = await importer.importResources(request);
+    expect(result.createdShotIds).toEqual([]);
+    expect(result.importedShotTemplateIds).toHaveLength(1);
+    expect(ProjectResourceImportApplyResponseSchema.parse({ ...result, ok: true, status: 'completed' }))
+      .toMatchObject({ importedShotTemplateIds: result.importedShotTemplateIds });
+    const reopened = (await projectService.openReadOnly(targetRoot)).project;
+    expect(reopened.shots).toEqual(project.shots);
+    const retained = reopened.shotTemplates?.find(item => item.id === result.importedShotTemplateIds![0]);
+    expect(retained).toMatchObject({ name: template.name, snapshot: { durationMs: 2600 } });
+    expect(retained?.id).not.toBe(template.id);
+    expect(retained?.snapshot.layers[0]!.id).not.toBe(template.snapshot.layers[0]!.id);
+    const importedAsset = result.importedAssets.find(asset => asset.sha256 === sha256(TINY_PNG_B));
+    expect(importedAsset?.id).not.toBe(bgAssetId);
+    expect(retained?.snapshot.layers[0]?.source).toEqual({ kind: 'asset', assetId: importedAsset?.id });
+    expect(await readFile(path.join(targetRoot, importedAsset!.relativePath))).toEqual(TINY_PNG_B);
+    const used = shots.createShotFromTemplate(reopened, retained!.id).shots.at(-1)!;
+    expect(used.layers[0]?.id).not.toBe(retained?.snapshot.layers[0]!.id);
+    expect(used.layers[0]?.source).toEqual({ kind: 'asset', assetId: importedAsset?.id });
+    expect(await readFile(path.join(sourceRoot, 'project.json'), 'utf8')).toBe(sourceDocument);
+  });
+
+  it('imports a standalone animation segment with its remapped definition and no source Shot or unrelated Character', async () => {
+    const dir = await makeTempDir('panda-animation-segment-import-');
+    const { sourceRoot, sourceProject, graphicId } = await createSourceFixture(dir);
+    const layer = new LayerService();
+    const range = { firstFrame: 0, lastFrame: 0 };
+    const playback = { mode: 'loop' as const, endBehavior: 'hold' as const };
+    const source = layer.saveAnimationSegment(sourceProject, { animationId: graphicId, name: 'Reusable segment', range, playback,
+      position: { x: 220, y: 280 } });
+    const segment = source.animationSegments![0]!;
+    const frozenSource = JSON.stringify(source);
+    await writeFile(path.join(sourceRoot, 'project.json'), frozenSource);
+    const projectService = new ProjectService();
+    const targetRoot = path.join(dir, 'target.pandastage');
+    const { project } = await projectService.create(targetRoot, { name: 'Standalone segment target' });
+    const scope = { projectRoot: targetRoot, project, baseRevision: 0, openInstanceId: 8 };
+    const importer = new ProjectResourceImportService({
+      projectService, getCurrentProjectSnapshot: () => ({ project, revision: 0, openInstanceId: 8 }),
+    });
+    const choice = await importer.selectSourceProject(scope, sourceRoot);
+    if (!choice.ok || choice.status !== 'selected') throw new Error('No source selection.');
+    expect(choice.items).toContainEqual(expect.objectContaining({
+      id: segment.id, kind: 'animation-segment', dependencyAnimationCount: 1, supported: true,
+    }));
+    const request = { ...scope, sourceToken: choice.sourceToken, resources: [{ kind: 'animation-segment' as const, id: segment.id }] };
+    expect(importer.previewImport(request)).toMatchObject({ ok: true, animationSegmentCount: 1, animationCount: 1, characterCount: 0 });
+    const result = await importer.importResources(request);
+    expect(result.importedAnimationSegmentIds).toHaveLength(1);
+    expect(ProjectResourceImportApplyResponseSchema.parse({ ...result, ok: true, status: 'completed' }))
+      .toMatchObject({ importedAnimationSegmentIds: result.importedAnimationSegmentIds });
+    expect(result.createdShotIds).toEqual([]);
+    const reopened = (await projectService.openReadOnly(targetRoot)).project;
+    expect(reopened.shots).toEqual(project.shots);
+    expect(reopened.characters).toEqual(project.characters);
+    const copied = reopened.animationSegments?.[0];
+    const definition = result.importedAnimations[0]!;
+    expect(definition.id).not.toBe(graphicId);
+    expect(copied).toMatchObject({ id: result.importedAnimationSegmentIds![0], range, playback, animationId: definition.id,
+      position: { x: 220, y: 280 } });
+    expect(copied?.id).not.toBe(segment.id);
+    const svg = result.importedAssets.find(asset => asset.sha256 === sha256(TINY_SVG));
+    expect(await readFile(path.join(targetRoot, svg!.relativePath))).toEqual(TINY_SVG);
+    const withShot = new ShotService().create(reopened, { name: 'Using imported segment', durationMs: 2000 });
+    const placed = layer.placeAnimationSegment(withShot, withShot.shots.at(-1)!.id, copied!.id, 500);
+    expect(placed.layer).toMatchObject({ source: { kind: 'animation', animationId: definition.id }, startTimeMs: 500,
+      animationSourceRange: range, animationPlayback: playback, x: 220, y: 280 });
+    expect(await readFile(path.join(sourceRoot, 'project.json'), 'utf8')).toBe(frozenSource);
+  });
+
+  it('imports a recipe and its motion dependency once, retaining target bindings and unrelated media policy', async () => {
+    const dir = await makeTempDir('panda-recipe-import-');
+    const { sourceRoot, sourceProject, propAssetId } = await createSourceFixture(dir);
+    const preset = { id: randomUUID(), name: 'Orbit nudge', durationFrames: 12,
+      tracks: [{ property: 'transform.offsetX' as const,
+        keys: [{ frameOffset: 0, value: 0, interpolationToNext: 'linear' as const },
+          { frameOffset: 12, value: 45, interpolationToNext: 'linear' as const }] }] };
+    const motion = { id: randomUUID(), kind: 'motion' as const, offsetMs: 125, presetId: preset.id };
+    const expression = { id: randomUUID(), kind: 'expression' as const, offsetMs: 750, durationMs: 250, preferredName: '惊讶' };
+    const recipe = { id: randomUUID(), name: 'Reveal reaction', steps: [motion, expression] };
+    const missing = randomUUID();
+    const brokenRecipe = { id: randomUUID(), name: 'Missing dependency', steps: [{ ...motion, id: randomUUID(), presetId: missing }] };
+    const source = ProjectSchema.parse({ ...sourceProject, userMotionPresets: [preset], actionRecipes: [recipe, brokenRecipe] });
+    const sourceDocument = JSON.stringify(source);
+    await writeFile(path.join(sourceRoot, 'project.json'), sourceDocument);
+    const projectService = new ProjectService();
+    const targetRoot = path.join(dir, 'target.pandastage');
+    const target = await projectService.create(targetRoot, { name: 'Standalone recipe target' });
+    // Same names and a different payload: target must not be mistaken for the source dependency.
+    const targetPreset = { ...preset, id: randomUUID(), durationFrames: 18,
+      tracks: preset.tracks.map(track => ({ ...track, keys: [track.keys[0]!, { ...track.keys[1]!, frameOffset: 18, value: 88 }] })) };
+    const targetRecipe = { ...recipe, id: randomUUID(), steps: [{ ...motion, id: randomUUID(), presetId: targetPreset.id }] };
+    const project = ProjectSchema.parse({ ...target.project, userMotionPresets: [targetPreset], actionRecipes: [targetRecipe] });
+    await writeFile(path.join(targetRoot, 'project.json'), JSON.stringify(project));
+    const scope = { projectRoot: targetRoot, project, baseRevision: 0, openInstanceId: 10 };
+    const importer = new ProjectResourceImportService({
+      projectService, getCurrentProjectSnapshot: () => ({ project, revision: 0, openInstanceId: 10 }),
+    });
+    const selected = await importer.selectSourceProject(scope, sourceRoot);
+    if (!selected.ok || selected.status !== 'selected') throw new Error('No selectable source.');
+    expect(selected.items).toContainEqual(expect.objectContaining({ id: recipe.id, kind: 'action-recipe', supported: true,
+      hasNameConflict: true, dependencyMotionPresetCount: 1, requiredTargetBindingCount: 1 }));
+    expect(selected.items).toContainEqual(expect.objectContaining({ id: brokenRecipe.id, supported: false, reason: expect.stringContaining(missing) }));
+    const base = { ...scope, sourceToken: selected.sourceToken };
+    const recipeRow = { kind: 'action-recipe' as const, id: recipe.id };
+    expect(importer.previewImport({ ...base, resources: [recipeRow] })).toMatchObject({
+      ok: true, actionRecipeCount: 1, motionPresetCount: 1, newFileCount: 0,
+    });
+    const brokenRequest = { ...base, resources: [{ ...recipeRow, id: brokenRecipe.id }] };
+    expect(importer.previewImport(brokenRequest)).toMatchObject({ ok: true, issues: [expect.stringContaining(missing)] });
+    await expect(importer.importResources(brokenRequest)).rejects.toMatchObject({ code: 'PROJECT_RESOURCE_SELECTION_UNSUPPORTED' });
+    expect((await projectService.openReadOnly(targetRoot)).project).toEqual(project);
+    const resources = [recipeRow, { kind: 'motion-preset' as const, id: preset.id }, { kind: 'image' as const, id: propAssetId }];
+    expect(importer.previewImport({ ...base, resources })).toMatchObject({ ok: true, actionRecipeCount: 1, motionPresetCount: 1, newFileCount: 1 });
+    const result = await importer.importResources({ ...base, resources });
+    const parsed = ProjectResourceImportApplyResponseSchema.parse({ ...result, ok: true, status: 'completed' });
+    expect(parsed).toMatchObject({ importedMotionPresetIds: [expect.any(String)], importedActionRecipeIds: [expect.any(String)] });
+    expect(result.createdShotIds).toEqual([]);
+    const reopened = (await projectService.openReadOnly(targetRoot)).project;
+    expect(reopened.userMotionPresets).toHaveLength(2);
+    expect(reopened.actionRecipes).toHaveLength(2);
+    expect(reopened.userMotionPresets![0]).toEqual(targetPreset);
+    expect(reopened.actionRecipes![0]).toEqual(targetRecipe);
+    const imported = reopened.userMotionPresets![1]!;
+    const copied = reopened.actionRecipes![1]!;
+    expect(imported).toMatchObject({ id: result.importedMotionPresetIds![0], tracks: preset.tracks, durationFrames: 12 });
+    expect(imported.id).not.toBe(preset.id);
+    expect(imported.name).not.toBe(preset.name);
+    expect(copied.name).not.toBe(recipe.name);
+    expect(copied.id).toBe(result.importedActionRecipeIds![0]);
+    expect(copied.steps).toEqual([
+      { ...motion, id: expect.not.stringMatching(motion.id), presetId: imported.id },
+      { ...expression, id: expect.not.stringMatching(expression.id) },
+    ]);
+    expect(reopened.characters).toEqual(project.characters);
+    expect(reopened.shots).toEqual(project.shots);
+    const asset = result.importedAssets.find(item => item.kind === 'image' && item.usage === 'prop')!;
+    expect(await readFile(path.join(targetRoot, asset.relativePath))).toEqual(
+      await readFile(path.join(sourceRoot, source.assets.find(item => item.id === propAssetId)!.relativePath)));
+    const withShot = new ShotService().create(reopened, { name: 'Apply imported recipe', durationMs: 3000 });
+    const shotId = withShot.shots.at(-1)!.id;
+    const made = new LayerService().createFromAsset(withShot, shotId, { version: 2, type: 'asset-image', assetId: asset.id, position: { x: 300, y: 200 } });
+    const animation = applyActionRecipe(made.project, copied.id, { shotId, layerId: made.layer.id, startMs: 0 }, { [copied.steps[1]!.id]: null });
+    const layerAfter = animation.shots.at(-1)!.layers.find(item => item.id === made.layer.id)!;
+    expect(layerAfter).not.toEqual(made.layer);
     expect(await readFile(path.join(sourceRoot, 'project.json'), 'utf8')).toBe(sourceDocument);
   });
 

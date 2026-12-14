@@ -112,6 +112,17 @@ export class AudioClipService {
     return this.replace(project, shot, clip, { ...clip, endMs });
   }
 
+  /** Swap a standalone clip's source without retiming or stretching its authored source range. */
+  replaceSource(project: Project, input: AudioClipTarget & { assetId: string }): Project {
+    const { shot, clip } = this.target(project, input);
+    if (clip.assetId === input.assetId) return project;
+    const replacement = this.readyAsset(project, input.assetId);
+    if (clip.offsetMs + audioClipDurationMs(clip) > replacement.durationMs!) {
+      throw new Error('Replacement audio does not cover the complete authored source range.');
+    }
+    return this.replace(project, shot, clip, { ...clip, assetId: replacement.id });
+  }
+
   setVolume(project: Project, input: AudioClipTarget & { volume: number }): Project {
     const { shot, clip } = this.target(project, input);
     return this.replace(project, shot, clip, {

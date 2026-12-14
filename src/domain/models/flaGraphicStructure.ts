@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { multiplyAffineMatrices, type AffineMatrix2D } from '../../shared/affine-matrix';
 import { FlaSupportedBlendModeSchema, type FlaSupportedBlendMode } from '../../shared/fla-blend-mode';
 import { FlaRgbaTransformSchema, type FlaRgbaTransform } from '../../shared/fla-instance-color';
-import { FlaGraphicInternalTimelineV1Schema } from './flaGraphicTimeline';
+import { FlaGraphicInternalTimelineV1Schema } from './flaGraphicTimelineSchema';
 import {
   FLA_SHAPE_TWEEN_MAX_TRACKS,
   FlaShapeTweenTrackSchema,

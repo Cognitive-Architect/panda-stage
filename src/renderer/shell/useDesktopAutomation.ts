@@ -1,3 +1,9 @@
+import { runDesktopGraphicShapeSource } from './desktopAutomationGraphicShape';
+import { executeDesktopFlaParts, readDesktopFlaPartsImportStatus } from './desktopAutomationFlaParts';
+import { executeDesktopFlaVideo } from './desktopAutomationFlaVideo';
+import { executeDesktopFlaGraphic } from './desktopAutomationFlaGraphic';
+import { readDesktopCharacterAppearance } from './desktopAutomationCharacterAppearance';
+import { readDesktopAnimationFrame, readDesktopAssetImage } from './desktopAutomationAssetImage';
 import { executeGenesisCompletionCommand } from './desktopAutomationCompletion';
 import { executeGenesisVisualCommand } from './desktopAutomationVisual';
 import { executeVerifiedCreativeIntentBinding } from './desktopAutomationCreativeIntent';
@@ -10,7 +16,7 @@ import { timelineUiStore } from '../features/timeline/timelineUiStore';
 import type { GenesisScriptActions } from '../features/shots/GenesisScriptContext';
 import { executeCharacterAppearanceAutomation } from './characterAppearanceAutomation';
 import { executeGenesisScriptCommand } from './desktopAutomationGenesis';
-import { executeDesktopFlaRaster, executeDesktopFlaSound } from './desktopAutomationFlaRaster';
+import { executeDesktopFlaRaster, executeDesktopFlaSound, executeDesktopFlaSnapshot, executeDesktopFlaSequence } from './desktopAutomationFlaRaster';
 import { executeDesktopResourceCommand } from './desktopAutomationResources';
 import { executeDesktopAssetDelete } from './desktopAutomationAssetDelete';
 import { executeDesktopAssetImport } from './desktopAutomationAssetImport';
@@ -72,6 +78,9 @@ export function useDesktopAutomation(state: EditorState): void {
         const name = request.command.name;
         const asynchronous = request.command.name === 'asset.import' && syncAssetImport
           ? executeDesktopAssetImport(request, request.command, bridge!, syncAssetImport, canCommit)
+          : request.command.name === 'graphic.shape.edit'
+          ? runDesktopGraphicShapeSource(request, request.command, window.pandaStage.assets,
+            svg => executeDesktopAutomation(request, latest.current.previewDraft, undefined, svg), canCommit)
           : request.command.name === 'asset.delete' && syncAssetImport
           ? executeDesktopAssetDelete(request, request.command, window.pandaStage.assets, syncAssetImport, canCommit)
           : syncAssetImport && (request.command.name === 'resource.source' || request.command.name === 'resource.preview' || request.command.name === 'resource.apply')
@@ -80,6 +89,18 @@ export function useDesktopAutomation(state: EditorState): void {
           ? executeDesktopFlaRaster(request, request.command, window.pandaStage.fla, syncAssetImport, canCommit)
           : syncAssetImport && request.command.name === 'fla.sound.import'
           ? executeDesktopFlaSound(request, request.command, window.pandaStage.fla, syncAssetImport, canCommit)
+          : syncAssetImport && request.command.name === 'fla.snapshot.import'
+          ? executeDesktopFlaSnapshot(request, request.command, window.pandaStage.fla, syncAssetImport, canCommit)
+          : syncAssetImport && request.command.name === 'fla.video.import'
+          ? executeDesktopFlaVideo(request, request.command, window.pandaStage.fla, syncAssetImport, canCommit)
+          : syncAssetImport && request.command.name === 'fla.sequence.import'
+          ? executeDesktopFlaSequence(request, request.command, window.pandaStage.fla, syncAssetImport, canCommit)
+          : syncAssetImport && request.command.name === 'fla.graphic.import'
+          ? executeDesktopFlaGraphic(request, request.command, window.pandaStage.fla, syncAssetImport, canCommit)
+          : syncAssetImport && request.command.name === 'fla.parts.import'
+          ? executeDesktopFlaParts(request, request.command, window.pandaStage.fla, syncAssetImport, canCommit)
+          : request.command.name === 'fla.parts.import.status'
+          ? readDesktopFlaPartsImportStatus(request, request.command, window.pandaStage.fla)
           : lifecycle && (request.command.name === 'project.create' || request.command.name === 'project.open' || request.command.name === 'project.close' || request.command.name === 'project.save')
           ? executeDesktopProjectLifecycle(request, request.command, lifecycle, canCommit, () =>
             !disposed && !isDesktopAutomationPaused() && pauseGeneration === getDesktopAutomationPauseGeneration())
@@ -130,6 +151,25 @@ export function useDesktopAutomation(state: EditorState): void {
     window.addEventListener('drop', onDragEnd, true);
     window.addEventListener('blur', onBlur);
     const unsubscribe = bridge.onRequest(request => {
+      if (request.command.name === 'asset.image.read' || request.command.name === 'animation.frame.read' || request.command.name === 'character.appearance.read') {
+        const read = request.command.name === 'asset.image.read' ? readDesktopAssetImage(request, request.command, window.pandaStage.assets)
+          : request.command.name === 'character.appearance.read' ? readDesktopCharacterAppearance(request, request.command, window.pandaStage.assets)
+          : readDesktopAnimationFrame(request, request.command, window.pandaStage.assets);
+        void read.then(result => {
+          if (!disposed) bridge.respond({ requestId: request.requestId, result });
+        }, () => {
+          if (!disposed) bridge.respond({ requestId: request.requestId, result: {
+            ok: false, code: 'COMMAND_FAILED', message: 'The asset image could not be read.',
+          } });
+        });
+        return;
+      }
+      if (request.command.name === 'query' && request.command.target.kind === 'graphic-shape-state' && request.command.target.fromSource) {
+        void runDesktopGraphicShapeSource(request, request.command.target, window.pandaStage.assets).then(result => {
+          if (!disposed) bridge.respond({ requestId: request.requestId, result });
+        });
+        return;
+      }
       if (request.command.name === 'state' || request.command.name === 'query') {
         const state = latest.current;
         const result = executeDesktopAutomation(request, state.previewDraft);

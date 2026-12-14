@@ -1,0 +1,88 @@
+import type { Project } from '../../domain';
+import { characterBoneCompositeKeyTimes, characterBonePoseValues } from '../../domain/services/CharacterBoneService';
+import { CharacterNodeMotionService, characterNodeCompositeKeyTimes, characterNodeMotionValues,
+  characterNodeRelativeMotionValues } from '../../domain/services/CharacterNodeMotionService';
+import { CharacterMotionService, characterCompositeKeyTimes, characterMotionValues,
+  characterPartAppearanceValues } from '../../domain/services/CharacterMotionService';
+import { planMappedCharacterMotion, suggestCharacterMotionMapping } from '../../domain/services/CharacterMotionMappingService';
+import type { DesktopAutomationRendererRequest } from '../../shared/desktop-automation-api';
+
+type Command = DesktopAutomationRendererRequest['command'];
+type PartKey = Extract<Command, { name: 'character.part.keyframe' }>;
+const motion = new CharacterMotionService();
+
+export function readNodeMotion(project: Project, input: { shotId: string; layerId: string; timeMs: number; boneId?: string }) {
+  const { shotId, layerId, timeMs, boneId } = input;
+  const shot = project.shots.find(item => item.id === shotId);
+  const layer = shot?.layers.find(item => item.id === layerId);
+  if (!layer || !shot || timeMs >= shot.durationMs) throw new Error('Choose a playable shot time and existing layer.');
+  if (boneId) return { clock: 'shot', timesMs: characterBoneCompositeKeyTimes(layer, boneId),
+    base: characterBonePoseValues(project, { shotId, layerId, boneId, timeMs, autoKey: false }),
+    relative: characterBonePoseValues(project, { shotId, layerId, boneId, timeMs, autoKey: true }) };
+  const address = { shotId, layerId, nodeId: 'face' as const, timeMs };
+  return { clock: 'shot', timesMs: characterNodeCompositeKeyTimes(layer, 'face'),
+    base: characterNodeMotionValues(project, { ...address, autoKey: false }),
+    relative: characterNodeRelativeMotionValues(project, address),
+    effective: characterNodeMotionValues(project, { ...address, autoKey: true }) };
+}
+
+export function editFaceMotion(project: Project, { shotId, layerId, edit }: Extract<Command, { name: 'character.face.keyframe' }>) {
+  const node = new CharacterNodeMotionService();
+  const target = { shotId, layerId, nodeId: 'face' as const };
+  switch (edit.kind) {
+    case 'upsert': return node.apply(project, { ...target, autoKey: true, timeMs: edit.timeMs }, edit.values);
+    case 'delete': return node.deleteCompositeKey(project, { ...target, timeMs: edit.timeMs });
+    case 'move': return node.retimeCompositeKey(project, { ...target, fromTimeMs: edit.fromTimeMs, toTimeMs: edit.toTimeMs });
+    case 'copy': {
+      const source = readNodeMotion(project, { shotId, layerId, timeMs: edit.fromTimeMs });
+      if (!source.timesMs.includes(edit.fromTimeMs) || !source.effective) throw new Error('No authored face key.');
+      return node.pasteCompositePose(project, { ...target, targetTimeMs: edit.toTimeMs, pose: source.effective });
+    }
+    case 'easing':
+      return node.setCompositeKeyEasing(project, { ...target, timeMs: edit.timeMs, interpolationToNext: edit.easing });
+  }
+}
+
+export function readPartMotion(project: Project, input: Pick<PartKey, 'shotId' | 'layerId' | 'partId'> & { timeMs: number }) {
+  const { shotId, layerId, partId, timeMs } = input;
+  const shot = project.shots.find(item => item.id === shotId);
+  const layer = shot?.layers.find(item => item.id === layerId);
+  if (!layer || !shot || timeMs >= shot.durationMs) throw new Error('Choose an existing layer and a playable shot time.');
+  const address = { shotId, layerId, partId, timeMs, actionEdit: null, autoKey: true };
+  return { shotId, layerId, partId, timeMs, clock: 'shot', timesMs: characterCompositeKeyTimes(layer, partId),
+    values: characterMotionValues(project, address), appearance: characterPartAppearanceValues(project, address) };
+}
+
+export function editPartMotion(project: Project, { shotId, layerId, partId, edit }: PartKey) {
+  const address = { shotId, layerId, partId, actionEdit: null, editScope: 'instance' as const, autoKey: true };
+  switch (edit.kind) {
+    case 'upsert': return motion.apply(project, { ...address, timeMs: edit.timeMs }, edit.values);
+    case 'appearance': return motion.editPartAppearance(project, { ...address, timeMs: edit.timeMs,
+      appearance: { visible: edit.visible, opacity: edit.opacity } });
+    case 'delete': return motion.deleteCompositeKey(project, { ...address, timeMs: edit.timeMs });
+    case 'move': return motion.retimeCompositeKeys(project, { ...address, fromTimesMs: edit.fromTimesMs, deltaFrames: edit.deltaFrames });
+    case 'copy': {
+      const source = readPartMotion(project, { ...address, timeMs: edit.fromTimeMs });
+      if (!source.timesMs.includes(edit.fromTimeMs)) throw new Error('No authored part key at this time.');
+      return motion.pasteCompositePose(project, { ...address, targetTimeMs: edit.toTimeMs, pose: source.values });
+    }
+    case 'easing': return motion.setCompositeKeyEasing(project, { ...address, timeMs: edit.timeMs, interpolationToNext: edit.easing });
+  }
+}
+
+export function prepareMotionMapping(project: Project, command: Extract<Command, { name: 'motion.mapping.plan' | 'motion.mapping.apply' }>) {
+  const { shotId, layerId, sourceCharacterId, sourceActionId, startMs } = command;
+  const source = project.characters.find(item => item.id === sourceCharacterId);
+  const action = source?.actions?.find(item => item.id === sourceActionId);
+  const layer = project.shots.find(item => item.id === shotId)?.layers.find(item => item.id === layerId);
+  const id = layer?.source.kind === 'character' ? layer.source.characterId : undefined;
+  const target = project.characters.find(item => item.id === id);
+  if (source?.mode !== 'adaptive-parts' || target?.mode !== 'adaptive-parts' || !action || !('kind' in action) ||
+      ('instanceScope' in action && action.instanceScope)) throw new Error('Choose a shared layered action and target character.');
+  const rules = command.rules ?? suggestCharacterMotionMapping(source, action, target);
+  const { project: next, ...plan } = planMappedCharacterMotion(project, shotId, layerId, startMs,
+    { sourceCharacterId, sourceActionId, rules });
+  const event = next.shots.find(item => item.id === shotId)?.timelineEvents.at(-1);
+  if (event?.type !== 'character-action') throw new Error('Mapped action was not placed.');
+  return { project: next, receipt: { ...plan, rules }, actionId: event.actionId, eventId: event.id };
+}

@@ -137,7 +137,9 @@ export function ExportRendererApp(): React.JSX.Element {
   const [probeDurationMs, setProbeDurationMs] = useState(PROBE_SHOT.durationMs);
   const [frameRequest, setFrameRequest] =
     useState<ExportRenderFrameRequest | null>(null);
-  const requestedTimeMs = frameRequest?.timeMs ?? 0;
+  // A scoped preparation need not contain media for earlier Shots.
+  // Mount the same source position as the first scheduled frame before acknowledging load.
+  const requestedTimeMs = frameRequest?.timeMs ?? formalRequest?.initialSourceTimeMs ?? 0;
   const formalPosition = formalRequest
     ? mapProjectTime(project, requestedTimeMs)
     : null;

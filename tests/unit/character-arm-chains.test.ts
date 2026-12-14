@@ -1,4 +1,7 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
+import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
+import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
 import {
   CharacterService,
   DEFAULT_ARM_CHAIN_ID,
@@ -184,5 +187,51 @@ describe('named rigid arm chains', () => {
     const character = adaptiveCharacter(project);
     expect(resolveCharacterArmChains(character)).toEqual([]);
     expect(resolveCharacterArmChain(character)).toBeUndefined();
+  });
+});
+
+
+describe('desktop rigid chain authoring', () => {
+  afterEach(() => editorProjectStore.clear());
+
+  it('calibrates a shared chain and solves a planned stage target in only one occurrence', () => {
+    const { project, partIds, address, characterId } = fixture();
+    const second = new LayerService().createFromAdaptiveCharacter(project, address.shotId, characterId, { x: 1180, y: 420 });
+    editorProjectStore.open('D:/verify/arm-ik.pandastage', second.project);
+    const sessionId = '43000000-0000-4000-8000-000000000001';
+    const session = { sessionId, projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+    const run = (command: object) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+      requestId: sessionId, sessionId, appVersion: '0.1.0', deadlineMs: Date.now() + 5000,
+      command: 'target' in command ? command : { ...address, session, expectedRevision: editorProjectStore.getSnapshot()!.revision, ...command },
+    }), () => false);
+    const chain = chainFor(partIds.slice(0, 2));
+    const saved = run({ name: 'character.arm-chain.edit', edit: { kind: 'save', chain, title: '挥手', role: 'right-arm' } });
+    if (!saved.ok) throw new Error(saved.message);
+    const chainId = String(saved.data.chainId);
+    expect(run({ name: 'query', target: { kind: 'character', section: 'arm-chains', characterId } }))
+      .toMatchObject({ ok: true, data: { total: 1, items: [{ id: chainId, chain, kind: 'right-arm' }] } });
+    const before = editorProjectStore.getSnapshot()!;
+    const tip = characterArmTipOnStage(before.project, address, chainId);
+    const secondAddress = { ...address, layerId: second.layer.id };
+    const secondTip = characterArmTipOnStage(before.project, secondAddress, chainId);
+    const stagePoint = { x: tip.x - 40, y: tip.y + 30 };
+    const planned = run({ name: 'character.arm-ik.plan', chainId, stagePoint });
+    expect(planned).toMatchObject({ ok: true, data: { changed: true, chainId, initialTip: tip, stagePoint } });
+    if (!planned.ok) throw new Error(planned.message);
+    expect(Number(planned.data.residualPx)).toBeLessThan(0.2);
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+    expect(run({ name: 'character.arm-ik.apply', chainId, stagePoint, expectedRevision: before.revision - 1 }))
+      .toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    expect(run({ name: 'character.arm-ik.apply', chainId, stagePoint }))
+      .toMatchObject({ ok: true, data: { changed: true, chainId } });
+    const after = editorProjectStore.getSnapshot()!.project;
+    const reached = characterArmTipOnStage(after, address, chainId);
+    expect(Math.hypot(reached.x - stagePoint.x, reached.y - stagePoint.y)).toBeLessThan(0.2);
+    expect(characterArmTipOnStage(after, secondAddress, chainId)).toEqual(secondTip);
+    expect(after.characters).toEqual(before.project.characters);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(2);
+    expect(editorProjectStore.undo()).toBe(true);
+    expect(editorProjectStore.getSnapshot()?.project).toEqual(before.project);
   });
 });

@@ -8,7 +8,7 @@ const layers = new LayerService();
 const shots = new ShotService();
 const positions = new PositionProjectService();
 type StagingCommand = Extract<DesktopAutomationRendererRequest['command'], {
-  name: 'layer.place' | 'layer.edit' | 'shot.edit' | 'shot.from-template';
+  name: 'layer.place' | 'layer.edit' | 'layer.controller.create-and-bind' | 'shot.edit' | 'shot.from-template';
 }>;
 
 type TransformEdit = Extract<Extract<StagingCommand, { name: 'layer.edit' }>['edit'], { kind: 'transform' }>;
@@ -95,6 +95,12 @@ export function applyDesktopStagingEdit(project: Project, command: StagingComman
     const duplicateIndex = project.shots.indexOf(shot) + 1;
     return { project: next, label: '复制镜头', value: { shotId: next.shots[duplicateIndex]!.id, sourceShotId: shotId } };
   }
+  if (command.name === 'layer.controller.create-and-bind') {
+    if (command.timeMs >= shot.durationMs) throw new Error('Controller binding time must be within the playable Shot.');
+    const childLayerIds = [...new Set(command.childLayerIds)];
+    const created = layers.createControllerAndBindLayers(project, shotId, childLayerIds, command.timeMs);
+    return { project: created.project, label: '创建控制层并绑定', value: { shotId, layerId: created.layer.id, childLayerIds } };
+  }
   if (command.name === 'layer.edit') {
     const { edit, layerId } = command;
     let next: Project;
@@ -120,6 +126,18 @@ export function applyDesktopStagingEdit(project: Project, command: StagingComman
         return { project: next, label: '设置图层父级', value: { shotId, layerId, action: edit.kind, scope: edit.scope,
           parentLayerId: edit.parentLayerId, timeMs: edit.timeMs, target: edit.target ?? null } };
       }
+      case 'parent-key.set':
+        if (edit.timeMs >= shot.durationMs) throw new Error('Parent key time must be within the playable Shot.');
+        next = layers.setParentKey(project, shotId, layerId, edit.timeMs, edit.parentLayerId,
+          { target: edit.target, depthMode: edit.depthMode });
+        break;
+      case 'parent-key.move':
+        if (edit.toTimeMs >= shot.durationMs) throw new Error('Parent key time must be within the playable Shot.');
+        next = layers.moveParentKey(project, shotId, layerId, edit.fromTimeMs, edit.toTimeMs);
+        break;
+      case 'parent-key.remove':
+        next = layers.removeParentKey(project, shotId, layerId, edit.timeMs);
+        break;
       case 'transform': {
         const layer = shot.layers.find(candidate => candidate.id === layerId);
         if (!layer) throw new Error('Layer not found in the specified Shot.');
@@ -132,7 +150,8 @@ export function applyDesktopStagingEdit(project: Project, command: StagingComman
         if (edit.timeMs > shot.durationMs) throw new Error('Delete time must be within the Shot.');
         next = layers.deleteLayer(project, shotId, layerId, edit.timeMs); break;
     }
-    return { project: next, label: '编辑镜头图层', value: { shotId, layerId, action: edit.kind } };
+    const parentKeys = edit.kind.startsWith('parent-key.') ? next.shots.find(item => item.id === shotId)?.layers.find(item => item.id === layerId)?.parentKeys ?? [] : undefined;
+    return { project: next, label: '编辑镜头图层', value: { shotId, layerId, action: edit.kind, ...(parentKeys ? { parentKeys } : {}) } };
   }
   const { source } = command;
   const position = command.position ?? { x: project.width / 2, y: project.height / 2 };

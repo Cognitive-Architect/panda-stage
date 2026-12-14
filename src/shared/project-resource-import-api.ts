@@ -19,14 +19,22 @@ export const ProjectResourceImportItemKindSchema = z.enum([
   'animation',
   'image',
   'shot-template',
+  'animation-segment',
+  'motion-preset',
+  'action-recipe',
+  'character-action',
 ]);
 
 export const ProjectResourceImportSelectionSchema = z
   .object({
     kind: ProjectResourceImportItemKindSchema,
     id: IdSchema,
+    templateMode: z.enum(['instantiate', 'retain']).optional(),
+    actionTarget: z.strictObject({ characterId: IdSchema, partMap: z.record(IdSchema, IdSchema) }).optional(),
   })
-  .strict();
+  .strict().refine(item => item.templateMode === undefined || item.kind === 'shot-template',
+    'templateMode applies only to Shot templates.')
+  .refine(item => (item.kind === 'character-action') === Boolean(item.actionTarget), 'Specify a target only for Character actions.');
 export type ProjectResourceImportSelection = z.infer<
   typeof ProjectResourceImportSelectionSchema
 >;
@@ -41,6 +49,10 @@ export const ProjectResourceImportOptionSchema = z
     usage: ImageAssetUsageSchema.optional(),
     dependencyAssetCount: NonNegativeIntSchema,
     dependencyAnimationCount: NonNegativeIntSchema,
+    dependencyMotionPresetCount: NonNegativeIntSchema.optional(),
+    sourceCharacterId: IdSchema.optional(),
+    requiredPartIds: z.array(IdSchema).optional(),
+    requiredTargetBindingCount: NonNegativeIntSchema.optional(),
     hasNameConflict: z.boolean(),
     supported: z.boolean(),
     reason: z.string().trim().min(1).max(500).optional(),
@@ -210,6 +222,15 @@ export const ProjectResourceImportPreviewResponseSchema = z.union([
       animationCount: NonNegativeIntSchema,
       assetCount: NonNegativeIntSchema,
       templateCount: NonNegativeIntSchema.optional(),
+      animationSegmentCount: NonNegativeIntSchema.optional(),
+      motionPresetCount: NonNegativeIntSchema.optional(),
+      actionRecipeCount: NonNegativeIntSchema.optional(),
+      actionPlans: z.array(z.strictObject({ sourceId: IdSchema, characterId: IdSchema,
+        name: z.string(), partMap: z.record(IdSchema, IdSchema) })).optional(),
+      retainedTemplateCount: NonNegativeIntSchema.optional(),
+      instantiatedShotCount: NonNegativeIntSchema.optional(),
+      retainedTemplates: z.array(z.strictObject({ sourceId: IdSchema,
+        sourceName: z.string().min(1).max(200), proposedName: z.string().min(1).max(200) })).max(100).optional(),
       subtitleStyleCount: NonNegativeIntSchema.optional(),
       reusableAssetCount: NonNegativeIntSchema,
       newFileCount: NonNegativeIntSchema,
@@ -304,6 +325,11 @@ export const ProjectResourceImportApplyResponseSchema = z.union([
       importedVoiceProfiles: z.array(VoiceProfileSchema),
       /** Shots instantiated from selected cross-project Shot templates. */
       createdShotIds: z.array(IdSchema).optional(),
+      importedShotTemplateIds: z.array(IdSchema).optional(),
+      importedAnimationSegmentIds: z.array(IdSchema).optional(),
+      importedMotionPresetIds: z.array(IdSchema).optional(),
+      importedActions: z.array(z.strictObject({ sourceId: IdSchema, characterId: IdSchema, actionId: IdSchema })).optional(),
+      importedActionRecipeIds: z.array(IdSchema).optional(),
       nameConflicts: z.array(ProjectResourceImportNameConflictSchema).max(500),
     })
     .strict(),
