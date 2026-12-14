@@ -178,3 +178,38 @@ export function applyDesktopSoundEdit(project: Project, command: SoundCommand,
   const clip = clipId ? shotClips.find(candidate => candidate.id === clipId)! : shotClips.at(-1)!;
   return { project: next, label, value: { shotId, ...audioReceipt(clip) } };
 }
+
+
+export function prepareDesktopAudioBatch(
+  project: Project,
+  command: Extract<DesktopAutomationRendererRequest['command'], { name: 'audio.batch.plan' | 'audio.batch.apply' }>,
+  assertAssetAvailable: (assetId: string) => void,
+) {
+  const { shotId, operations } = command;
+  const shot = project.shots.find(candidate => candidate.id === shotId);
+  if (!shot) throw new Error('The specified Shot does not exist.');
+  const beforeById = new Map(shot.audioClips.map(clip => [clip.id, clip]));
+  const rows: { clipId: string; before: ReturnType<typeof audioReceipt>; after: ReturnType<typeof audioReceipt> | null;
+    clamped: boolean; changed: boolean }[] = [];
+  let draft = project;
+  for (const { clipId, edit } of operations) {
+    const before = beforeById.get(clipId);
+    if (!before) throw new Error(`Audio clip ${clipId} is not in the addressed Shot.`);
+    assertAssetAvailable(before.assetId);
+    const target = { shotId, clipId };
+    const previous = draft;
+    switch (edit.kind) {
+      case 'volume': draft = clips.setVolume(draft, { ...target, volume: edit.volume }); break;
+      case 'trim-start': draft = clips.trimStart(draft, { ...target, startMs: edit.startMs }); break;
+      case 'trim-end': draft = clips.trimEnd(draft, { ...target, endMs: edit.endMs }); break;
+      case 'reset-trim': draft = clips.resetTrim(draft, target); break;
+      case 'remove': draft = clips.remove(draft, target); break;
+    }
+    const after = draft.shots.find(item => item.id === shotId)!.audioClips.find(clip => clip.id === clipId);
+    const clamped = edit.kind === 'trim-start' ? after?.startMs !== edit.startMs
+      : edit.kind === 'trim-end' ? after?.endMs !== edit.endMs : false;
+    rows.push({ clipId, before: audioReceipt(before), after: after ? audioReceipt(after) : null, changed: draft !== previous, clamped });
+  }
+  return { project: draft, value: { shotId, clips: rows, changedCount: rows.filter(row => row.changed).length,
+    clampedCount: rows.filter(row => row.clamped).length } };
+}

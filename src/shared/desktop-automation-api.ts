@@ -274,6 +274,17 @@ const CameraMotionPresetSchema = z.strictObject({
   selectedOverrideId: z.uuid().optional(),
 });
 
+const AudioBatchShape = {
+  ...GuardedScene,
+  operations: z.array(z.strictObject({ clipId: z.uuid(), edit: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('volume'), volume: z.number().min(0).max(2) }),
+    z.strictObject({ kind: z.literal('trim-start'), startMs: TimeMsSchema }),
+    z.strictObject({ kind: z.literal('trim-end'), endMs: TimeMsSchema }),
+    z.strictObject({ kind: z.literal('reset-trim') }),
+    z.strictObject({ kind: z.literal('remove') }),
+  ]) })).min(1).max(100).refine(operations => new Set(operations.map(op => op.clipId)).size === operations.length,
+    'Each standalone audio clip may be addressed once per batch.'),
+};
 const TimelineKeyRetimeShape = {
   ...GuardedScene,
   keys: z.array(z.strictObject({
@@ -371,6 +382,8 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('audio.place'), ...GuardedScene, assetId: z.uuid(), role: z.enum(['bgm', 'sfx']),
     startMs: TimeMsSchema, endMs: TimeMsSchema.optional(), offsetMs: TimeMsSchema.optional(),
     title: NameSchema.optional(), volume: z.number().min(0).max(2).optional() }),
+  z.strictObject({ name: z.literal('audio.batch.plan'), ...AudioBatchShape }),
+  z.strictObject({ name: z.literal('audio.batch.apply'), ...AudioBatchShape, allowClamped: z.boolean().optional() }),
   z.strictObject({ name: z.literal('audio.edit'), ...GuardedScene, clipId: z.uuid(), edit: z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('move'), startMs: TimeMsSchema }),
     z.strictObject({ kind: z.literal('trim-start'), startMs: TimeMsSchema }),

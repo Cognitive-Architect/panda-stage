@@ -10,7 +10,7 @@ import { applyDesktopBoneKey, applyDesktopMotionPreset, applyDesktopTimelineGap,
   applyDesktopTimelineClipGroup, planDesktopTimelineClipGroup, prepareDesktopKeyRetime } from './desktopAutomationTimeline';
 import { applyDesktopCameraEdit } from './desktopAutomationCamera';
 import { applyDesktopGraphicEdit } from './desktopAutomationGraphic';
-import { applyDesktopSoundEdit } from './desktopAutomationAudio';
+import { applyDesktopSoundEdit, prepareDesktopAudioBatch } from './desktopAutomationAudio';
 import { applyDesktopCharacterEdit } from './desktopAutomationCharacter';
 import { applyDesktopAssetEdit } from './desktopAutomationAssetEdit';
 import { applyDesktopStagingEdit } from './desktopAutomationStaging';
@@ -342,6 +342,16 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       const change = editorProjectStore.editProjectWithResult(project => applyDesktopCharacterEdit(project, command,
         assetId => editorProjectStore.assertAssetNotDeleting(assetId)));
       return outcome(current.revision, { command: command.name, ...change.value });
+    }
+    if (command.name === 'audio.batch.plan' || command.name === 'audio.batch.apply') {
+      const prepared = prepareDesktopAudioBatch(current.project, command,
+        assetId => editorProjectStore.assertAssetNotDeleting(assetId));
+      if (command.name === 'audio.batch.plan') return { ok: true, data: { revision: current.revision, ...prepared.value } };
+      if (prepared.value.clampedCount && !command.allowClamped) {
+        return fail('COMMAND_FAILED', 'Read the exact resulting trim in audio.batch.plan; use allowClamped only if that result is intended.');
+      }
+      editorProjectStore.editProject(() => prepared.project, '批量编辑独立音频');
+      return outcome(current.revision, { command: command.name, ...prepared.value });
     }
     if (command.name === 'audio.place' || command.name === 'audio.edit' || command.name === 'dialogue.create' ||
         command.name === 'dialogue.edit' || command.name === 'mouth.cue') {

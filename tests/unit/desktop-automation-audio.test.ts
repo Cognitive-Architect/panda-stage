@@ -256,3 +256,36 @@ it('duplicates, splits and removes only standalone sound with native source offs
   expect(editorProjectStore.getSnapshot()!.project.shots[0]!.audioClips).toHaveLength(2);
   expect(editorProjectStore.history.getSnapshot().undoCount).toBe(4);
 });
+
+it('plans an exact mixed BGM/SFX batch and applies all approved clip changes with one Undo', () => {
+  const command = open(fixture(), IDS.shot);
+  const music = command({ name: 'audio.place', assetId, role: 'bgm', startMs: 20, endMs: 800 });
+  const sound = command({ name: 'audio.place', assetId, role: 'sfx', startMs: 500, endMs: 900, offsetMs: 300 });
+  if (!music.ok || !sound.ok) throw new Error('Could not place the sound fixtures.');
+  const original = editorProjectStore.getSnapshot()!;
+  const operations = [
+    { clipId: music.data.clipId, edit: { kind: 'volume', volume: 0.35 } },
+    { clipId: sound.data.clipId, edit: { kind: 'trim-end', endMs: 3000 } },
+  ];
+  expect(command({ name: 'audio.batch.plan', operations })).toMatchObject({ ok: true, data: {
+    changedCount: 2, clampedCount: 1, clips: [
+      { before: { volume: 1 }, after: { volume: 0.35 }, clamped: false },
+      { before: { endMs: 900 }, after: { endMs: 2200, offsetMs: 300 }, clamped: true },
+    ],
+  } });
+  expect(editorProjectStore.getSnapshot()).toBe(original);
+  expect(command({ name: 'audio.batch.apply', operations })).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+  expect(command({ name: 'audio.batch.apply', allowClamped: true, operations: [
+    operations[0], { ...operations[1], clipId: IDS.layerChar },
+  ] })).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+  expect(editorProjectStore.getSnapshot()).toBe(original);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(2);
+  expect(command({ name: 'audio.batch.apply', operations, allowClamped: true })).toMatchObject({ ok: true, data: {
+    changed: true, revision: original.revision + 1, changedCount: 2,
+  } });
+  expect(command({ name: 'audio.batch.apply', operations, allowClamped: true, expectedRevision: original.revision }))
+    .toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(3);
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(editorProjectStore.getSnapshot()?.project).toEqual(original.project);
+});
