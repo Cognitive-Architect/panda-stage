@@ -406,3 +406,23 @@ it('commits the authored solve to native keys without altering the shared rest r
     (track.target.boneId === LEG_PAIR_BONE_IDS.leftThigh || track.target.boneId === LEG_PAIR_BONE_IDS.leftShin))).toBe(true);
   expect(editorProjectStore.history.getSnapshot().undoCount).toBe(2);
 });
+
+it('adjusts a shared part from its source pose and rejects unknown bindings without changing the draft', () => {
+  const fixture = buildBoneFixture(2);
+  const session = open(fixture.project);
+  const before = editorProjectStore.getSnapshot()!;
+  const characterId = fixture.characterId;
+  const partId = fixture.partIds[0]!;
+  const edit = (value: unknown) => run({ name: 'character.definition.edit', session, characterId,
+    expectedRevision: editorProjectStore.getSnapshot()!.revision, edit: value });
+  const adjustment = { offsetX: 13, offsetY: 4, scale: 1.2, rotationDeg: 15 };
+  expect(edit({ kind: 'part.adjust', partId, adjustment })).toMatchObject({ ok: true, data: { changed: true } });
+  const after = editorProjectStore.getSnapshot()!;
+  const part = adaptiveCharacterOf(after.project, characterId).parts.find(item => item.partId === partId)!;
+  expect(part.staticAdjustment).toEqual(adjustment);
+  expect(part.restTransform).not.toEqual(part.sourceRestTransform);
+  expect(edit({ kind: 'head.binding', partIds: [IDS.unknownExpression] })).toMatchObject({ ok: false });
+  expect(editorProjectStore.getSnapshot()).toBe(after);
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(editorProjectStore.getSnapshot()?.project).toEqual(before.project);
+});

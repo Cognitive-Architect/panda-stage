@@ -83,11 +83,15 @@ function queryCharacter(character: Character, input: Extract<QueryTarget, { kind
   }
   let detail;
   switch (input.section) {
+    case 'vector-skins':
+      detail = projectPage(mode === 'adaptive-parts' ? character.vectorSkins ?? [] : [], input,
+        skin => skin.partId, skin => skin);
+      break;
     case 'parts':
       detail = projectPage(parts, input, part => part.displayName ?? part.partId, part => {
         const { partId, displayName, drawOrder, visible } = part;
         const source = resolveCharacterPartVisualSource(part);
-        return { id: partId, name: displayName ?? null, drawOrder, visible,
+        return { id: partId, name: displayName ?? null, drawOrder, visible, definition: part,
           source: source.kind === 'image' ? { kind: source.kind, assetId: source.assetId }
             : { kind: source.kind, animationId: source.animationId, poseFrameOrdinal: source.poseFrameOrdinal ?? null } };
       });
@@ -119,7 +123,11 @@ function queryCharacter(character: Character, input: Extract<QueryTarget, { kind
         ({ id: action.id, name: action.name, kind: 'kind' in action ? action.kind : 'baked' }));
       break;
   }
-  return { character: summary, ...(detail ? { section: input.section, ...detail } : {}) };
+  return { character: summary, ...(detail ? { section: input.section, ...detail } : {}),
+    ...(input.section === 'parts' && character.mode === 'adaptive-parts' ? {
+      sourceRootTransform: character.sourceRootTransform, faceBinding: character.faceBinding ?? null,
+      headMotionBinding: character.headMotionBinding ?? null,
+    } : {}) };
 }
 
 /** Read the live formal snapshot; a requested target never changes editor navigation. */

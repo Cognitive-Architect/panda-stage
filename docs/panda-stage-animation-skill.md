@@ -55,3 +55,5 @@ Group asset.edit, character creation/definition/instance/bone edits and layer.ke
 Use dialogue.schedule.plan for numbered speaker recordings. Inspect matches and blockers, resolve candidates with manualAudioAssetId (null for silence), retain original ordinals for subsets, then dialogue.schedule.apply with the same revision and any confirmed extension.
 
 Use asset.replacement.plan to inspect dialogue-voice targets. Only single-owner recordings with preserved source range and dialogue timing are eligible.
+
+Query character sections parts, bones and vector-skins before character.definition.edit. Use part.add/remove/source/adjust, face.binding, head.binding or skin.create/delete on shared definitions. For one occurrence use character.part.instance.edit. Replacement targets character-part and instance-part have different scopes. Inspect placement after fitting.

@@ -158,7 +158,7 @@ const QueryTargetSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('graphic-nodes'), animationId: z.uuid(), frameOrdinal: TimeMsSchema,
     parentPath: GraphicNodePathSchema.optional(), ...QueryPage }),
   z.strictObject({ kind: z.literal('character'), characterId: z.uuid(),
-    section: z.enum(['expressions', 'parts', 'bones', 'actions', 'mouth', 'body-poses', 'arm-chains']).optional(), ...QueryPage }),
+    section: z.enum(['expressions', 'parts', 'bones', 'actions', 'mouth', 'body-poses', 'arm-chains', 'vector-skins']).optional(), ...QueryPage }),
   z.strictObject({ kind: z.literal('character-references'), characterId: z.uuid(), ...QueryPage }),
   z.strictObject({ kind: z.literal('dialogues'), shotId: z.uuid(), ...QueryPage, ...QueryWindow }),
   z.strictObject({ kind: z.literal('audio-clips'), shotId: z.uuid(), ...QueryPage, ...QueryWindow }),
@@ -280,6 +280,8 @@ export const DesktopFrameObservationCommandSchema = z.strictObject({
 export type DesktopFrameObservationCommand = z.infer<typeof DesktopFrameObservationCommandSchema>;
 const AssetMetadataFields = { name: NameSchema.optional(), keywords: AssetKeywordsSchema.optional() };
 const AssetReplacementTargetSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('character-part'), characterId: z.uuid(), partId: z.uuid() }),
+  z.strictObject({ kind: z.literal('instance-part'), shotId: z.uuid(), layerId: z.uuid(), partId: z.uuid() }),
   z.strictObject({ kind: z.literal('dialogue-voice'), shotId: z.uuid(), dialogueId: z.uuid() }),
   z.strictObject({ kind: z.literal('audio-clip'), shotId: z.uuid(), clipId: z.uuid() }),
   z.strictObject({ kind: z.literal('layer'), shotId: z.uuid(), layerId: z.uuid() }),
@@ -424,6 +426,19 @@ const characterDefinitionEditStep = z.strictObject({ name: z.literal('character.
       z.strictObject({ kind: z.literal('mouth.poses'), poseSet: MouthPoseSetSchema }),
       z.strictObject({ kind: z.literal('face.placement'), placement: FacePlacementSchema }),
       z.strictObject({ kind: z.literal('body.source'), assetId: z.uuid() }),
+      z.strictObject({ kind: z.literal('part.add'), part: CharacterPartSchema }),
+      z.strictObject({ kind: z.literal('part.source'), partId: z.uuid(), source: z.discriminatedUnion('kind', [
+        z.strictObject({ kind: z.literal('image'), assetId: z.uuid() }),
+        z.strictObject({ kind: z.literal('fla-graphic'), animationId: z.uuid() }),
+      ]) }),
+      z.strictObject({ kind: z.literal('part.remove'), partId: z.uuid() }),
+      z.strictObject({ kind: z.literal('part.adjust'), partId: z.uuid(), adjustment: CharacterPartSchema.shape.staticAdjustment.unwrap() }),
+      z.strictObject({ kind: z.literal('face.binding'), binding: z.strictObject({
+        targetPartId: z.uuid(), replacePartIds: z.array(z.uuid()).optional(), placement: FacePlacementSchema.optional(),
+      }).nullable() }),
+      z.strictObject({ kind: z.literal('head.binding'), partIds: z.array(z.uuid()).nullable() }),
+      z.strictObject({ kind: z.literal('skin.create'), partId: z.uuid(), boneIds: z.tuple([z.uuid(), z.uuid()]) }),
+      z.strictObject({ kind: z.literal('skin.delete'), skinId: z.uuid() }),
       z.strictObject({ kind: z.literal('part.edit'), partId: z.uuid(), changes: z.strictObject({
         displayName: CharacterPartSchema.shape.displayName, drawOrder: CharacterPartSchema.shape.drawOrder.optional(),
         visible: CharacterPartSchema.shape.visible.optional(),

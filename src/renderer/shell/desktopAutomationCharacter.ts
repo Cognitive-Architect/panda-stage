@@ -1,5 +1,7 @@
 import { CharacterBoneService, CharacterService, resolveCharacterPartVisualSource, type Project } from '../../domain';
 import { CharacterPartInstanceService } from '../../domain/services/CharacterPartInstanceService';
+import { characterPartPlacementForReplacement, characterPartSourceBounds, characterPartTransformFromStaticAdjustment, removeAdaptivePartFromDefinition } from '../../domain';
+import { CharacterVectorSkinService } from '../../domain/services/CharacterVectorSkinService';
 import { resolveCharacterFaceSource } from '../../domain/selectors/characterFaceSource';
 import type { CharacterFaceSource } from '../../domain/models/character';
 import type { ProductionEdit } from '../../shared/desktop-automation-api';
@@ -7,6 +9,7 @@ import type { ProductionEdit } from '../../shared/desktop-automation-api';
 const characters = new CharacterService();
 const bones = new CharacterBoneService();
 const partInstances = new CharacterPartInstanceService();
+const skins = new CharacterVectorSkinService();
 
 type CharacterEdit = Extract<ProductionEdit, {
   name: 'character.create' | 'character.composite.create' | 'character.parts.create' | 'character.definition.edit' | 'character.part.instance.edit' | 'character.bone.create' | 'character.bone.edit';
@@ -145,10 +148,79 @@ function editDefinition(
       assertAssetAvailable(edit.assetId);
       next = characters.replaceBodyAsset(project, characterId, edit.assetId);
       break;
+    case 'skin.create': next = skins.create(project, characterId, edit); break;
+    case 'skin.delete': next = skins.delete(project, characterId, edit.skinId); break;
+    case 'face.binding': next = characters.setAdaptivePartsFaceBinding(project, characterId, edit.binding); break;
+    case 'head.binding': {
+      if (current.mode !== 'adaptive-parts' || edit.partIds?.some(id => !current.parts.some(part => part.partId === id))) {
+        throw new Error('Choose existing head parts.');
+      }
+      next = characters.setAdaptivePartsHeadMotionBinding(project, characterId, edit.partIds);
+      break;
+    }
+    case 'part.add': {
+      const definition = characters.getAdaptivePartsDefinition(project, characterId);
+      const source = resolveCharacterPartVisualSource(edit.part);
+      if (source.kind === 'image') assertAssetAvailable(source.assetId);
+      else guardFace({ kind: 'fla-graphic', animationId: source.animationId, firstFrame: 0 });
+      next = characters.applyAdaptivePartsDefinition(project, characterId, { ...definition, parts: [...definition.parts, edit.part] });
+      break;
+    }
+    case 'part.source': {
+      const definition = characters.getAdaptivePartsDefinition(project, characterId);
+      const part = definition.parts.find(item => item.partId === edit.partId);
+      if (!part) throw new Error('Part not found.');
+      const oldBounds = characterPartSourceBounds(part, project.animations, project.assets);
+      const updated = { ...part };
+      const source = edit.source;
+      if (source.kind === 'image') {
+        assertAssetAvailable(source.assetId);
+        const asset = project.assets.find(item => item.id === source.assetId);
+        if (asset?.kind !== 'image') throw new Error('Expected an image asset.');
+        const { width, height } = asset;
+        updated.assetId = asset.id;
+        updated.imageMapping = { sourceWidth: width, sourceHeight: height, crop: { x: 0, y: 0, width, height }, exportScale: 1 };
+        delete updated.visualSource;
+      } else {
+        guardFace({ ...source, firstFrame: 0 });
+        updated.visualSource = source;
+        delete updated.assetId;
+        delete updated.imageMapping;
+      }
+      const newBounds = characterPartSourceBounds(updated, project.animations, project.assets);
+      if (!oldBounds || !newBounds) throw new Error('Part bounds unavailable.');
+      const placement = characterPartPlacementForReplacement({
+        sourceRootTransform: definition.sourceRootTransform, oldRestTransform: part.restTransform, oldBounds, newBounds,
+      });
+      next = characters.applyAdaptivePartsDefinition(project, characterId, { ...definition,
+        parts: definition.parts.map(item => item === part ? { ...updated, ...placement } : item) });
+      break;
+    }
+    case 'part.remove': {
+      const definition = characters.getAdaptivePartsDefinition(project, characterId);
+      if (!definition.parts.some(part => part.partId === edit.partId)) throw new Error('Part not found.');
+      next = characters.applyAdaptivePartsDefinition(project, characterId, removeAdaptivePartFromDefinition(definition, edit.partId));
+      break;
+    }
+    case 'part.adjust': {
+      const definition = characters.getAdaptivePartsDefinition(project, characterId);
+      const part = definition.parts.find(item => item.partId === edit.partId);
+      if (!part) throw new Error('Part not found.');
+      const bounds = characterPartSourceBounds(part, project.animations, project.assets);
+      if (!bounds) throw new Error('Part bounds unavailable.');
+      const sourceRestTransform = part.sourceRestTransform ?? part.restTransform;
+      const restTransform = characterPartTransformFromStaticAdjustment(definition.sourceRootTransform, sourceRestTransform, bounds, edit.adjustment);
+      next = characters.updateAdaptivePart(project, characterId, edit.partId, {
+        sourceRestTransform, restTransform, staticAdjustment: edit.adjustment,
+      });
+      break;
+    }
     case 'part.edit': next = characters.updateAdaptivePart(project, characterId, edit.partId, edit.changes); break;
   }
   const character = next.characters.find(candidate => candidate.id === characterId);
   return { project: next, label: '编辑角色定义', value: { scope: 'definition', characterId, edit: edit.kind,
+    ...(edit.kind === 'skin.create' ? { skinId: skins.list(next, characterId).at(-1)?.id } : {}),
+    ...(edit.kind === 'part.add' ? { partId: edit.part.partId } : {}),
     ...(edit.kind === 'expression.add' ? { expressionId: character?.expressions?.at(-1)?.id } : {}),
     ...(edit.kind === 'delete' ? { deleted: !character } : {}),
   } };

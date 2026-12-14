@@ -1,5 +1,7 @@
 import { AudioClipService, CharacterService, DialogueService, resolveExpressionVisualSource, type Project } from '../../domain';
 import { planGenesisVisual } from '../../domain/services/GenesisVisualService';
+import { resolveCharacterPartVisualSource } from '../../domain';
+import { applyDesktopCharacterEdit } from './desktopAutomationCharacter';
 import { scanAssetReferences, scanCharacterReferences } from '../../domain/validators/referenceScanner';
 import type { DesktopAutomationRendererRequest } from '../../shared/desktop-automation-api';
 
@@ -9,6 +11,8 @@ type Row = { target: Target; state: 'ready' | 'blocked'; sharedDefinition: boole
 
 function targetKey(target: Target): string {
   switch (target.kind) {
+    case 'character-part': return `part:${target.characterId}:${target.partId}`;
+    case 'instance-part': return `override:${target.shotId}:${target.layerId}:${target.partId}`;
     case 'dialogue-voice': return `voice:${target.shotId}:${target.dialogueId}`;
     case 'audio-clip': return `audio:${target.shotId}:${target.clipId}`;
     case 'layer': return `layer:${target.shotId}:${target.layerId}`;
@@ -21,6 +25,11 @@ function directTargets(project: Project, assetId: string): Target[] {
   const targets: Target[] = [];
   for (const shot of project.shots) {
     for (const layer of shot.layers) {
+      for (const [partId, { visual }] of Object.entries(layer.characterPartOverrides ?? {})) {
+        if (visual?.source.kind === 'image' && visual.source.assetId === assetId) {
+          targets.push({ kind: 'instance-part', shotId: shot.id, layerId: layer.id, partId });
+        }
+      }
       if (layer.source.kind === 'asset' && layer.source.assetId === assetId) {
         targets.push({ kind: 'layer', shotId: shot.id, layerId: layer.id });
       }
@@ -38,6 +47,14 @@ function directTargets(project: Project, assetId: string): Target[] {
     }
   }
   for (const character of project.characters) {
+    if (character.mode === 'adaptive-parts') {
+      for (const part of character.parts) {
+        const source = resolveCharacterPartVisualSource(part);
+        if (source.kind === 'image' && source.assetId === assetId) {
+          targets.push({ kind: 'character-part', characterId: character.id, partId: part.partId });
+        }
+      }
+    }
     if (character.mode === 'composite' && character.bodyAssetId === assetId) {
       targets.push({ kind: 'character-body', characterId: character.id });
     }
@@ -90,6 +107,26 @@ export function prepareDesktopAssetReplacement(
     try {
       let note: string | undefined;
       switch (target.kind) {
+        case 'character-part':
+          next = applyDesktopCharacterEdit(next, { name: 'character.definition.edit', characterId: target.characterId,
+            edit: { kind: 'part.source', partId: target.partId, source: { kind: 'image', assetId: replacement.id } } }, assertAssetAvailable).project;
+          break;
+        case 'instance-part': {
+          const layer = next.shots.find(item => item.id === target.shotId)?.layers.find(item => item.id === target.layerId);
+          const visual = layer?.characterPartOverrides?.[target.partId]?.visual;
+          if (visual?.source.kind !== 'image' || layer?.locked || replacement.kind !== 'image') {
+            throw new Error('Instance part is unavailable or locked.');
+          }
+          const { width, height } = replacement;
+          const mapping = visual.source.imageMapping;
+          const imageMapping = mapping.sourceWidth === width && mapping.sourceHeight === height ? mapping :
+            { sourceWidth: width, sourceHeight: height, crop: { x: 0, y: 0, width, height }, exportScale: 1 };
+          next = applyDesktopCharacterEdit(next, { name: 'character.part.instance.edit', shotId: target.shotId,
+            layerId: target.layerId, partId: target.partId, edit: { kind: 'replace',
+              source: { kind: 'image', assetId: replacement.id, imageMapping }, sizeMode: 'fit' } }, assertAssetAvailable).project;
+          note = 'Instance replacement fitted to the definition. Check crop and alignment.';
+          break;
+        }
         case 'dialogue-voice': {
           const shot = next.shots.find(item => item.id === target.shotId)!;
           const line = shot.dialogues.find(item => item.id === target.dialogueId)!;
