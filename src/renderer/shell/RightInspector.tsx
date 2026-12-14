@@ -54,6 +54,7 @@ import { CharacterPartGraphicEntry } from '../features/characters/CharacterPartG
 import { CharacterPartInstanceSourceControl } from '../features/properties/CharacterPartInstanceSourceControl';
 import { CharacterPartTransformPanel } from '../features/properties/CharacterPartTransformPanel';
 import { CharacterMotionInspectorSection } from '../features/properties/CharacterMotionInspectorSection';
+import { CharacterControllerInspectorSection } from '../features/properties/CharacterControllerInspectorSection';
 import {
   adaptivePartIdForNodeId,
   characterBoneDisplayName,
@@ -828,7 +829,18 @@ export function RightInspector({
       />
     </div>
   ) : null;
-  const motionSection = snapshot && currentShot ? <CharacterMotionInspectorSection project={snapshot.project} shot={currentShot} layerId={selectedLayerId} /> : null;
+  const motionSection = snapshot && currentShot ? (
+    <>
+      <CharacterMotionInspectorSection project={snapshot.project} shot={currentShot} layerId={selectedLayerId} />
+      <CharacterControllerInspectorSection
+        project={snapshot.project}
+        shot={currentShot}
+        layerId={selectedLayerId}
+        currentTimeMs={motionUi.currentTimeMs}
+        disabled={editingSuspended}
+      />
+    </>
+  ) : null;
   const motionPanelInput = motionNode && currentShot && selection.layer
     ? motionNode.motion === 'character-clip-v1'
       ? {

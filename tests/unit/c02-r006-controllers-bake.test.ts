@@ -1,0 +1,172 @@
+import { describe, expect, it } from 'vitest';
+import {
+  ProjectSchema,
+  applyBatchKeyframeValueEdit,
+  bakeControllerRangeToKeyframes,
+  createControllerFromBodyPoses,
+  evaluateShotAtTime,
+  setLayerControllerKey,
+  upsertCharacterController,
+} from '../../src/domain';
+import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { buildBoneFixture, withBones } from '../helpers/boneTreeFixtures';
+
+const BONE_ARM_ID = '40000000-0000-4000-8000-000000000001';
+const POSE_DOWN = '40000000-0000-4000-8000-000000000011';
+const POSE_UP = '40000000-0000-4000-8000-000000000012';
+const CTRL_B = '40000000-0000-4000-8000-000000000022';
+
+function makeControllerProject() {
+  const fixture = buildBoneFixture();
+  const withBone = withBones(fixture.project, fixture.characterId, [
+    {
+      id: BONE_ARM_ID,
+      name: 'right-arm',
+      parentBoneId: null,
+      restLocal: { x: 0, y: 0, rotationDeg: 0 },
+    },
+  ]);
+  const part0 = fixture.partIds[0]!;
+  const project = ProjectSchema.parse({
+    ...withBone,
+    characters: withBone.characters.map((ch) =>
+      ch.id !== fixture.characterId || ch.mode !== 'adaptive-parts'
+        ? ch
+        : {
+            ...ch,
+            bodyPoses: [
+              {
+                id: POSE_DOWN,
+                name: 'Down',
+                parts: [{ partId: part0, properties: { 'transform.rotationDeg': 0 } }],
+                bones: [{ boneId: BONE_ARM_ID, pose: { offsetX: 0, offsetY: 0, rotationDeg: 0, scaleX: 1, scaleY: 1 } }],
+              },
+              {
+                id: POSE_UP,
+                name: 'Up',
+                parts: [{ partId: part0, properties: { 'transform.rotationDeg': 90 } }],
+                bones: [{ boneId: BONE_ARM_ID, pose: { offsetX: 0, offsetY: 0, rotationDeg: 60, scaleX: 1, scaleY: 1 } }],
+              },
+            ],
+          },
+    ),
+    shots: withBone.shots.map((s) => ({ ...s, durationMs: 3000 })),
+  });
+  return { project, shotId: project.shots[0]!.id, layerId: fixture.layerId, characterId: fixture.characterId, part0 };
+}
+
+describe('R006: Local Bake formal evaluation, out-of-range live controller continuity & multi-controller safety', () => {
+  it('U14/U15: baking [1000ms, 2000ms] preserves live controller driving OUTSIDE [1000ms, 2000ms], allows manual refinement INSIDE, leaves other controllers untouched, and undoes in 1 step', () => {
+    const { project: base, shotId, layerId, characterId, part0 } = makeControllerProject();
+
+    // Create Controller A (part0 rotation 0..90, bone rotation 0..60)
+    const created = createControllerFromBodyPoses(base, characterId, {
+      name: '抬手控制器',
+      dimension: '1d',
+      poseBindings: [
+        { bodyPoseId: POSE_DOWN, x: 0 },
+        { bodyPoseId: POSE_UP, x: 1 },
+      ],
+    });
+    const ctrlA = created.controller.id;
+
+    // Add an independent Controller B driving part0 offsetX (0..100)
+    let proj = upsertCharacterController(created.project, characterId, {
+      id: CTRL_B,
+      name: '横移控制器',
+      dimension: '1d',
+      xRange: { min: 0, max: 1, defaultValue: 0 },
+      priority: 1,
+      samples: [
+        {
+          id: '40000000-0000-4000-8000-000000000031',
+          x: 0,
+          parts: { [part0]: { offsetX: 0 } },
+        },
+        {
+          id: '40000000-0000-4000-8000-000000000032',
+          x: 1,
+          parts: { [part0]: { offsetX: 100 } },
+        },
+      ],
+    });
+
+    // Keyframe Controller A linearly from 0 -> 1 over [0, 3000ms] and Controller B at 0.5
+    proj = setLayerControllerKey(proj, shotId, layerId, ctrlA, 'x', 0, 0);
+    proj = setLayerControllerKey(proj, shotId, layerId, ctrlA, 'x', 3000, 1);
+    proj = setLayerControllerKey(proj, shotId, layerId, CTRL_B, 'x', 0, 0.5);
+
+    const store = new EditorProjectStore();
+    store.open('D:/tmp/r006.pandastage', proj);
+
+    // Verify formal evaluation at t=500ms, t=1500ms, t=2500ms BEFORE Bake
+    const getPartRot = (p: typeof proj, t: number) => {
+      const ev = evaluateShotAtTime(p.shots[0]!, t, p).layers.find((l) => l.id === layerId)!;
+      return ev.animationValues?.find(
+        (v) => v.target.kind === 'character-part' && v.target.partId === part0 && v.property === 'transform.rotationDeg',
+      )?.value;
+    };
+    const getPartOffsetX = (p: typeof proj, t: number) => {
+      const ev = evaluateShotAtTime(p.shots[0]!, t, p).layers.find((l) => l.id === layerId)!;
+      return ev.animationValues?.find(
+        (v) => v.target.kind === 'character-part' && v.target.partId === part0 && v.property === 'transform.offsetX',
+      )?.value;
+    };
+
+    expect(getPartRot(proj, 500)).toBeCloseTo(15, 1);
+    expect(getPartRot(proj, 1500)).toBeCloseTo(45, 1);
+    expect(getPartRot(proj, 2500)).toBeCloseTo(75, 1);
+    expect(getPartOffsetX(proj, 1500)).toBeCloseTo(50, 1);
+
+    // Local Bake Controller A ONLY on [1000ms, 2000ms] in ONE History commit!
+    const baked = bakeControllerRangeToKeyframes(
+      store.getSnapshot()!.project,
+      shotId,
+      layerId,
+      ctrlA,
+      1000,
+      2000,
+    );
+    store.updateProject(baked.project, '局部展开控制器 [1000, 2000]');
+    expect(baked.bakedKeyCount).toBeGreaterThan(0);
+
+    // 1. Inside [1000, 2000] AND outside [1000, 2000] immediately match pre-bake evaluation!
+    const afterBake = store.getSnapshot()!.project;
+    expect(getPartRot(afterBake, 500)).toBeCloseTo(15, 1);
+    expect(getPartRot(afterBake, 1500)).toBeCloseTo(45, 1);
+    expect(getPartRot(afterBake, 2500)).toBeCloseTo(75, 1);
+    // Controller B was NOT unbound or overwritten!
+    expect(getPartOffsetX(afterBake, 1500)).toBeCloseTo(50, 1);
+
+    // 2. CRITICAL R006 TEST: Modify Controller A's live key at t=3000ms from 1 -> 0.5 AFTER baking [1000, 2000]!
+    //    t=2500ms (OUTSIDE baked range) MUST STILL follow live Controller A!
+    //    While t=1500ms (INSIDE baked range) keeps its baked 45° value!
+    const tweakedCtrl = setLayerControllerKey(afterBake, shotId, layerId, ctrlA, 'x', 3000, 0.5);
+    expect(getPartRot(tweakedCtrl, 2500)).toBeCloseTo(37.5, 1); // 0.5 * (2500/3000) * 90 = 37.5°!
+    expect(getPartRot(tweakedCtrl, 1500)).toBeCloseTo(45, 1); // Baked range stays untouched!
+
+    // 3. Manually refine baked key at t=1000ms (+15°) -> reflected inside baked range while outside still tracks controller!
+    const refined = applyBatchKeyframeValueEdit(
+      tweakedCtrl,
+      [
+        {
+          domain: 'shot',
+          shotId,
+          layerId,
+          target: { kind: 'character-part', layerId, partId: part0 },
+          property: 'transform.rotationDeg',
+          timeMs: 1000,
+        },
+      ],
+      'relative',
+      15,
+    );
+    expect(getPartRot(refined.project, 1000)).toBeCloseTo(45, 1); // 30 + 15 = 45°
+    expect(getPartRot(refined.project, 2500)).toBeCloseTo(37.5, 1); // Outside still live!
+
+    // 4. Single Undo cleanly reverts the entire Bake on EditorProjectStore!
+    expect(store.undo()).toBe(true);
+    const undoneLayer = store.getSnapshot()!.project.shots[0]!.layers.find((l) => l.id === layerId)!;
+    expect(undoneLayer.controllerUnboundRanges ?? []).toHaveLength(0);
+  });
+});

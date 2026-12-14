@@ -330,9 +330,17 @@ export function composeCharacterControllerValues(
     return { values: [...authoredValues] };
   }
 
-  // Track explicitly authored target+property channels so manual tracks always win (Q64)
-  const authoredKeys = new Set(
-    authoredValues.map((entry) => valueKey(entry.target, entry.property)),
+  // Track explicitly authored target+property channels so manual tracks win (Q64).
+  // R006: Distinguish locally baked tracks from global manual tracks! If a track ONLY
+  // has keys inside a controller's `controllerUnboundRanges` (plus the schema-required
+  // 0ms base key when 0ms is not explicitly inside a manual region), the controller
+  // MUST keep driving that channel outside its unbound/baked ranges!
+  const authoredTrackByKey = new Map<string, readonly { readonly timeMs: number }[]>();
+  for (const track of layer.shotMotion?.tracks ?? []) {
+    authoredTrackByKey.set(valueKey(track.target, track.property), track.keys);
+  }
+  const authoredByKey = new Map<string, EvaluatedAnimationValue>(
+    authoredValues.map((entry) => [valueKey(entry.target, entry.property), entry]),
   );
 
   // Deterministic controller order: higher priority wins (single primary driver per property)
@@ -341,15 +349,16 @@ export function composeCharacterControllerValues(
   );
 
   const drivenByKey = new Map<string, EvaluatedAnimationValue>();
+  const overriddenAuthoredKeys = new Set<string>();
   let expressionId: string | undefined;
 
   for (const controller of orderedControllers) {
+    const controllerUnboundRanges = (layer.controllerUnboundRanges ?? []).filter(
+      (range) => range.controllerId === controller.id,
+    );
     // Check if this controller is explicitly baked/unbound at `timeMs` (Q65)
-    const isUnbound = layer.controllerUnboundRanges?.some(
-      (range) =>
-        range.controllerId === controller.id &&
-        timeMs >= range.startMs &&
-        timeMs <= range.endMs,
+    const isUnbound = controllerUnboundRanges.some(
+      (range) => timeMs >= range.startMs && timeMs <= range.endMs,
     );
     if (isUnbound) continue;
 
@@ -368,8 +377,31 @@ export function composeCharacterControllerValues(
 
     for (const entry of pose.values) {
       const key = valueKey(entry.target, entry.property);
-      // Manual authored tracks win; first (highest-priority) controller wins over secondary controllers
-      if (authoredKeys.has(key) || drivenByKey.has(key)) continue;
+      if (drivenByKey.has(key)) continue;
+
+      if (authoredByKey.has(key)) {
+        // Check if this channel's authored track is purely a local Bake for this controller
+        // (i.e. controller has unbound ranges AND every non-zero key lies inside an unbound range).
+        const trackKeys = authoredTrackByKey.get(key);
+        const isPurelyLocallyBakedForController =
+          controllerUnboundRanges.length > 0 &&
+          trackKeys !== undefined &&
+          trackKeys.some((k) =>
+            controllerUnboundRanges.some((r) => k.timeMs >= r.startMs && k.timeMs <= r.endMs),
+          ) &&
+          trackKeys.every(
+            (k) =>
+              k.timeMs === 0 ||
+              controllerUnboundRanges.some((r) => k.timeMs >= r.startMs && k.timeMs <= r.endMs),
+          );
+        if (!isPurelyLocallyBakedForController) {
+          // True manual track retains priority (Q64)
+          continue;
+        }
+        // Outside the baked/unbound range, live controller still drives cleanly!
+        overriddenAuthoredKeys.add(key);
+      }
+
       drivenByKey.set(key, entry);
     }
   }
@@ -378,8 +410,15 @@ export function composeCharacterControllerValues(
     return { values: [...authoredValues] };
   }
 
+  const keptAuthored =
+    overriddenAuthoredKeys.size === 0
+      ? authoredValues
+      : authoredValues.filter(
+          (entry) => !overriddenAuthoredKeys.has(valueKey(entry.target, entry.property)),
+        );
+
   return {
-    values: [...authoredValues, ...drivenByKey.values()],
+    values: [...keptAuthored, ...drivenByKey.values()],
     ...(expressionId ? { expressionId } : {}),
   };
 }

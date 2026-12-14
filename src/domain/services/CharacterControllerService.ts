@@ -7,6 +7,7 @@ import {
   evaluateControllerValueAtTime,
   interpolateControllerPose,
 } from '../evaluate-character-controller';
+import { evaluateShotAtTime } from '../evaluate-shot-at-time';
 import {
   CharacterControllerDefinitionSchema,
   ProjectSchema,
@@ -545,17 +546,34 @@ export function bakeControllerRangeToKeyframes(
   }
   if (sampledTimes.length === 0) sampledTimes.push(startMs);
 
-  // Collect sampled values per (target, property)
+  // R006 (Q65): Sample using the FORMAL composed evaluator `evaluateShotAtTime`
+  // so baked keyframes match exact stage/preview/export values (respecting higher-priority
+  // controllers and manual tracks) AND also materialize discrete expression switches!
   const channelSamples = new Map<
     string,
     { target: AnimationTargetRef; property: AnimationProperty; keys: AnimationKey[] }
   >();
+  const sampledExpressions: Array<{ timeMs: number; expressionId: string }> = [];
 
   for (const t of sampledTimes) {
     const controlVal = evaluateControllerValueAtTime(controller, layer, t);
-    const pose = interpolateControllerPose(controller, layer.id, controlVal);
-    for (const entry of pose.values) {
+    const controllerPose = interpolateControllerPose(controller, layer.id, controlVal);
+    const formalFrame = evaluateShotAtTime(shot, t, project);
+    const formalLayer = formalFrame.layers.find((candidate) => candidate.id === layer.id);
+    const formalMap = new Map(
+      (formalLayer?.animationValues ?? []).map((v) => [
+        `${v.target.kind}:${'partId' in v.target ? v.target.partId : 'boneId' in v.target ? v.target.boneId : ''}:${v.property}`,
+        v.value,
+      ]),
+    );
+
+    if (controllerPose.expressionId && formalLayer?.expressionId) {
+      sampledExpressions.push({ timeMs: t, expressionId: formalLayer.expressionId });
+    }
+
+    for (const entry of controllerPose.values) {
       const k = `${entry.target.kind}:${'partId' in entry.target ? entry.target.partId : 'boneId' in entry.target ? entry.target.boneId : ''}:${entry.property}`;
+      const formalValue = formalMap.get(k) ?? entry.value;
       const bucket = channelSamples.get(k) ?? {
         target: entry.target,
         property: entry.property,
@@ -563,7 +581,7 @@ export function bakeControllerRangeToKeyframes(
       };
       bucket.keys.push({
         timeMs: t,
-        value: entry.value,
+        value: formalValue,
         interpolationToNext: entry.property === 'appearance.visible' ? 'step' : 'linear',
       });
       channelSamples.set(k, bucket);
@@ -643,8 +661,52 @@ export function bakeControllerRangeToKeyframes(
     controllerUnboundRanges: nextUnboundRanges,
   };
 
+  // Materialize discrete expression switches within [startMs, endMs] if driven by this controller
+  const bakedExpressionEvents: Shot['timelineEvents'][number][] = [];
+  if (sampledExpressions.length > 0) {
+    let runStart = sampledExpressions[0]!.timeMs;
+    let runExpr = sampledExpressions[0]!.expressionId;
+    for (let i = 1; i <= sampledExpressions.length; i += 1) {
+      const curr = sampledExpressions[i];
+      if (!curr || curr.expressionId !== runExpr) {
+        const runEnd = curr ? curr.timeMs : Math.max(runStart + 1, endMs);
+        if (runEnd > runStart) {
+          bakedExpressionEvents.push({
+            id: crypto.randomUUID(),
+            type: 'expression',
+            layerId: layer.id,
+            startMs: runStart,
+            endMs: runEnd,
+            expressionId: runExpr,
+          });
+        }
+        if (curr) {
+          runStart = curr.timeMs;
+          runExpr = curr.expressionId;
+        }
+      }
+    }
+  }
+
+  const nextTimelineEvents =
+    bakedExpressionEvents.length === 0
+      ? shot.timelineEvents
+      : [
+          ...shot.timelineEvents.filter(
+            (ev) =>
+              !(
+                ev.type === 'expression' &&
+                ev.layerId === layer.id &&
+                ev.startMs >= startMs &&
+                ev.endMs <= endMs
+              ),
+          ),
+          ...bakedExpressionEvents,
+        ];
+
   const nextShot: Shot = {
     ...shot,
+    timelineEvents: nextTimelineEvents,
     layers: shot.layers.map((candidate) => (candidate.id === layer.id ? nextLayer : candidate)),
   };
 
