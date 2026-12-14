@@ -280,6 +280,7 @@ export const DesktopFrameObservationCommandSchema = z.strictObject({
 export type DesktopFrameObservationCommand = z.infer<typeof DesktopFrameObservationCommandSchema>;
 const AssetMetadataFields = { name: NameSchema.optional(), keywords: AssetKeywordsSchema.optional() };
 const AssetReplacementTargetSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('dialogue-voice'), shotId: z.uuid(), dialogueId: z.uuid() }),
   z.strictObject({ kind: z.literal('audio-clip'), shotId: z.uuid(), clipId: z.uuid() }),
   z.strictObject({ kind: z.literal('layer'), shotId: z.uuid(), layerId: z.uuid() }),
   z.strictObject({ kind: z.literal('character-body'), characterId: z.uuid() }),

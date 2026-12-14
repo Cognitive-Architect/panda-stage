@@ -1,4 +1,4 @@
-import { AudioClipService, CharacterService, resolveExpressionVisualSource, type Project } from '../../domain';
+import { AudioClipService, CharacterService, DialogueService, resolveExpressionVisualSource, type Project } from '../../domain';
 import { planGenesisVisual } from '../../domain/services/GenesisVisualService';
 import { scanAssetReferences, scanCharacterReferences } from '../../domain/validators/referenceScanner';
 import type { DesktopAutomationRendererRequest } from '../../shared/desktop-automation-api';
@@ -9,6 +9,7 @@ type Row = { target: Target; state: 'ready' | 'blocked'; sharedDefinition: boole
 
 function targetKey(target: Target): string {
   switch (target.kind) {
+    case 'dialogue-voice': return `voice:${target.shotId}:${target.dialogueId}`;
     case 'audio-clip': return `audio:${target.shotId}:${target.clipId}`;
     case 'layer': return `layer:${target.shotId}:${target.layerId}`;
     case 'character-expression': return `expression:${target.characterId}:${target.expressionId}`;
@@ -25,6 +26,11 @@ function directTargets(project: Project, assetId: string): Target[] {
       }
     }
     for (const clip of shot.audioClips) {
+      if (clip.assetId === assetId && clip.role === 'dialogue') {
+        for (const line of shot.dialogues.filter(item => item.audioClipId === clip.id)) {
+          targets.push({ kind: 'dialogue-voice', shotId: shot.id, dialogueId: line.id });
+        }
+      }
       if (clip.assetId === assetId && (clip.role === 'bgm' || clip.role === 'sfx') &&
           !shot.dialogues.some(line => line.audioClipId === clip.id)) {
         targets.push({ kind: 'audio-clip', shotId: shot.id, clipId: clip.id });
@@ -78,12 +84,33 @@ export function prepareDesktopAssetReplacement(
     const sharedDefinition = 'characterId' in target;
     if (!compatibleMedia || !targetsById.has(targetKey(target))) {
       rows.push({ target, sharedDefinition, state: 'blocked',
-        note: !compatibleMedia ? 'Only same-kind images or standalone audio clips can be replaced.' : 'This target does not directly reference the source asset.' });
+        note: !compatibleMedia ? 'Choose matching image or audio assets.' : 'This target does not directly reference the source asset.' });
       continue;
     }
     try {
       let note: string | undefined;
       switch (target.kind) {
+        case 'dialogue-voice': {
+          const shot = next.shots.find(item => item.id === target.shotId)!;
+          const line = shot.dialogues.find(item => item.id === target.dialogueId)!;
+          const clip = shot.audioClips.find(item => item.id === line.audioClipId)!;
+          if (shot.dialogues.some(item => item.id !== line.id && item.audioClipId === clip.id)) {
+            throw new Error('Shared dialogue recording requires explicit rebinding.');
+          }
+          const candidate = new DialogueService().bindAudio(next, {
+            shotId: shot.id, dialogueId: line.id, assetId: replacement.id, preserveClipSettings: true,
+            sourceStartMs: clip.offsetMs, sourceEndMs: clip.offsetMs + clip.endMs - clip.startMs,
+          });
+          const updated = candidate.shots.find(item => item.id === shot.id)!;
+          const voice = updated.audioClips.find(item => item.id === clip.id);
+          const dialogue = updated.dialogues.find(item => item.id === line.id)!;
+          if (!voice || voice.startMs !== clip.startMs || voice.endMs !== clip.endMs ||
+              dialogue.startMs !== line.startMs || dialogue.endMs !== line.endMs || dialogue.audioDurationMode !== line.audioDurationMode) {
+            throw new Error('Rebinding would change authored dialogue timing.');
+          }
+          next = candidate;
+          break;
+        }
         case 'audio-clip':
           next = clips.replaceSource(next, { shotId: target.shotId, clipId: target.clipId, assetId: replacement.id });
           break;

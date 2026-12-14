@@ -318,7 +318,7 @@ it('replaces only compatible standalone audio sources without losing the clip tr
     { target: clip, state: 'blocked', note: expect.stringContaining('source range') },
   ] } });
   expect(request('apply', short)).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
-  expect(request('plan', usable, { kind: 'project' })).toMatchObject({ ok: true, data: { canApply: false,
+  expect(request('plan', short, { kind: 'project' })).toMatchObject({ ok: true, data: { canApply: false,
     remainingReferences: expect.arrayContaining([expect.objectContaining({ kind: 'dialogue-audio' })]),
   } });
   expect(editorProjectStore.getSnapshot()).toBe(before);
@@ -331,6 +331,16 @@ it('replaces only compatible standalone audio sources without losing the clip tr
   const voice = after.audioClips.find(item => item.id === after.dialogues[0]!.audioClipId);
   expect(voice?.assetId).toBe(assetId);
   expect(editorProjectStore.history.getSnapshot().undoCount).toBe(2);
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(editorProjectStore.getSnapshot()?.project).toEqual(before.project);
+  expect(request('plan', usable, { kind: 'project' })).toMatchObject({ ok: true, data: {
+    canApply: true, remainingReferenceCount: 0, requestedTargets: 2,
+  } });
+  expect(request('apply', usable, { kind: 'project' })).toMatchObject({ ok: true, data: { changed: true } });
+  const replaced = editorProjectStore.getSnapshot()!.project;
+  expect(replaced.assets).toEqual(before.project.assets);
+  expect(replaced.shots[0]!.dialogues).toEqual(before.project.shots[0]!.dialogues);
+  expect(replaced.shots[0]!.audioClips).toEqual(before.project.shots[0]!.audioClips.map(item => ({ ...item, assetId: usable })));
   expect(editorProjectStore.undo()).toBe(true);
   expect(editorProjectStore.getSnapshot()?.project).toEqual(before.project);
 });
