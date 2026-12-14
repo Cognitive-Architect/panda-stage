@@ -1,3 +1,4 @@
+import { executeDesktopFlaParts, readDesktopFlaPartsImportStatus } from './desktopAutomationFlaParts';
 import { executeDesktopFlaGraphic } from './desktopAutomationFlaGraphic';
 import { readDesktopAssetImage } from './desktopAutomationAssetImage';
 import { executeGenesisCompletionCommand } from './desktopAutomationCompletion';
@@ -86,6 +87,10 @@ export function useDesktopAutomation(state: EditorState): void {
           ? executeDesktopFlaSnapshot(request, request.command, window.pandaStage.fla, syncAssetImport, canCommit)
           : syncAssetImport && request.command.name === 'fla.graphic.import'
           ? executeDesktopFlaGraphic(request, request.command, window.pandaStage.fla, syncAssetImport, canCommit)
+          : syncAssetImport && request.command.name === 'fla.parts.import'
+          ? executeDesktopFlaParts(request, request.command, window.pandaStage.fla, syncAssetImport, canCommit)
+          : request.command.name === 'fla.parts.import.status'
+          ? readDesktopFlaPartsImportStatus(request, request.command, window.pandaStage.fla)
           : lifecycle && (request.command.name === 'project.create' || request.command.name === 'project.open' || request.command.name === 'project.close' || request.command.name === 'project.save')
           ? executeDesktopProjectLifecycle(request, request.command, lifecycle, canCommit, () =>
             !disposed && !isDesktopAutomationPaused() && pauseGeneration === getDesktopAutomationPauseGeneration())

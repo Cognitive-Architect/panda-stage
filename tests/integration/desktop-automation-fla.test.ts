@@ -1,3 +1,5 @@
+import { FlaCharacterCreateService } from '../../src/main/services/FlaCharacterCreateService';
+import { executeDesktopFlaParts, readDesktopFlaPartsImportStatus } from '../../src/renderer/shell/desktopAutomationFlaParts';
 import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
 import { execFile } from 'node:child_process';
 import { EventEmitter } from 'node:events';
@@ -262,6 +264,32 @@ it('discovers the real FLA render target, polls its preview and commits only the
     expect(graphicResult).toMatchObject({ ok: true, data: { changed: true, animationId: expect.any(String), editorSynced: true } });
     const native = await projects.open(target.projectRoot);
     expect(native.project.animations).toContainEqual(expect.objectContaining({ id: graphicResult.ok && graphicResult.data.animationId }));
+    const nativeParts = await run('fla.inspect.parts', { jobId, purpose: 'parts', candidateId: scene.target.renderTargetId, frameIndex: 0 });
+    expect(nativeParts).toMatchObject({ ok: true, data: { status: 'running' } });
+    const partsId = nativeParts.data.previewId;
+    const partPlan = await vi.waitFor(async () => {
+      const status = await run('fla.inspect.parts.status', { jobId, previewId: partsId });
+      if (status.data?.status === 'failed') throw new Error(JSON.stringify(status.data.error));
+      expect(status).toMatchObject({ ok: true, data: { status: 'completed', capability: 'EDITABLE_PARTS_READY' } });
+      return status.data;
+    });
+    const create = new FlaCharacterCreateService({ projectService: projects, partPreviewService: parts,
+      getCurrentProjectSnapshot: () => ({ ...store.getSnapshot()!, openInstanceId: store.getProjectInstanceId() }) });
+    const api = { createCharacterFromParts: async (value: Parameters<FlaCharacterCreateService['commit']>[0]) =>
+      ({ ok: true as const, status: 'COMMITTED' as const, result: await create.commit(value) }), getCharacterCreateStatus: create.getStatus.bind(create) };
+    const partsRequest = DesktopAutomationRendererRequestSchema.parse({ ...request, deadlineMs: Date.now() + 4000,
+      command: { name: 'fla.parts.import', session: request.command.session, expectedRevision: store.getSnapshot()!.revision,
+        jobId, previewId: partsId, title: 'FLA 原生角色', operationId: partsId, confirmation: partPlan.confirmation } });
+    if (partsRequest.command.name !== 'fla.parts.import') throw new Error('Unexpected command');
+    const partsResult = await executeDesktopFlaParts(partsRequest, partsRequest.command, api, async () => undefined, () => true);
+    expect(partsResult).toMatchObject({ ok: true, data: { status: 'COMMITTED', editorSynced: true, characterId: expect.any(String) } });
+    const statusRequest = DesktopAutomationRendererRequestSchema.parse({ ...partsRequest,
+      command: { name: 'fla.parts.import.status', session: request.command.session, operationId: partsId } });
+    if (statusRequest.command.name !== 'fla.parts.import.status') throw new Error('Unexpected command');
+    expect(await readDesktopFlaPartsImportStatus(statusRequest, statusRequest.command, api))
+      .toMatchObject({ ok: true, data: { status: 'COMMITTED', editorSynced: true } });
+    const withCharacter = await projects.open(target.projectRoot);
+    expect(withCharacter.project.characters).toContainEqual(expect.objectContaining({ mode: 'adaptive-parts', name: 'FLA 原生角色' }));
     expect(await readFile(file)).toEqual(source);
   } finally {
     close();

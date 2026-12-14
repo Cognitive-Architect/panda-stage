@@ -3,6 +3,7 @@ import type { DesktopAutomationResult } from '../../shared/desktop-automation-ap
 import type { FlaInspectionResponse } from '../../shared/fla-import-api';
 import type { FlaRenderTarget, FlaRenderableTargetCatalogOptions, FlaStaticSnapshotPreviewResponse } from '../../shared/fla-static-snapshot-api';
 import type { FlaStaticSnapshotRenderSession } from '../services/fla-static-snapshot-render-session';
+import type { FlaCharacterCreateRequest } from '../../shared/fla-character-create-api';
 import type { FlaGraphicInstanceCommitRequest } from '../../shared/fla-graphic-instance-api';
 import type { FlaPartPreviewResponse } from '../../shared/fla-part-preview-api';
 import type { FlaPartPreviewService } from '../services/FlaPartPreviewService';
@@ -222,6 +223,11 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       if (unitId && !unit) return { ok: false, code: 'NOT_FOUND', message: 'The unit is not in the retained Part preview.' };
       return ok({ jobId: id, previewId, status: 'completed', capability: response.capability,
         plan: { sessionId: current.result.sessionId, planId: response.planId, generation: preview.generation, poseIdentity: response.poseIdentity },
+        ...(response.capability === 'EDITABLE_PARTS_READY' ? { confirmation: {
+          confirmed: true, capability: response.capability, sessionId: current.result.sessionId, planId: response.planId,
+          requestId: previewId, generation: preview.generation, poseIdentity: response.poseIdentity,
+          target: { renderTargetId: response.target.renderTargetId, selectedFrameIndex: response.target.selectedFrameIndex },
+        } } : {}),
         target: response.target, units: response.partPreviews.map(({ image, ...part }) => ({
           ...part, width: image.width, height: image.height,
         })),
@@ -236,6 +242,18 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
         delete preview.response;
       }
       return ok({ jobId: id, previewId, accepted: Boolean(preview.cancelled) });
+    },
+    ownsCharacterParts(id: string, previewId: string, confirmation: FlaCharacterCreateRequest['confirmation']): boolean {
+      const current = live(id);
+      const holder = current?.job.parts;
+      const response = holder?.response;
+      if (!current || holder?.id !== previewId || holder.cancelled || !response?.ok ||
+        response.capability !== 'EDITABLE_PARTS_READY' || confirmation.capability !== response.capability) return false;
+      return confirmation.requestId === previewId && confirmation.sessionId === current.result.sessionId &&
+        confirmation.generation === holder.generation && response.planId === confirmation.planId &&
+        response.poseIdentity === confirmation.poseIdentity && response.target.renderTargetId === confirmation.target.renderTargetId &&
+        response.target.selectedFrameIndex === confirmation.target.selectedFrameIndex &&
+        Boolean(parts?.getPlan(confirmation.planId, confirmation.sessionId, confirmation.generation));
     },
     ownsGraphic(id: string, previewId: string, plan: FlaGraphicInstanceCommitRequest['plan']): boolean {
       const current = live(id);

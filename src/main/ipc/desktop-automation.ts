@@ -70,7 +70,7 @@ function commandAvailability(name: string, context: EditorAvailability, flaAvail
   if (!context.hasProject) return { status: 'blocked', reason: 'NO_PROJECT' };
   if (desktopExportNames.has(name)) return { status: 'conditional', reason: 'FORMAL_EXPORT_PREFLIGHT_REQUIRED' };
   if (name === 'project.settings') return { status: 'conditional', reason: 'REVISION_REQUIRED' };
-  if (name === 'fla.graphic.import') return flaAvailable
+  if (name === 'fla.graphic.import' || name === 'fla.parts.import' || name === 'fla.parts.import.status') return flaAvailable
     ? { status: 'conditional', reason: 'FLA_GRAPHIC_PART_PLAN_REQUIRED' }
     : { status: 'blocked', reason: 'FLA_PART_PREVIEW_UNAVAILABLE' };
   if (name === 'fla.snapshot.import') return flaAvailable
@@ -147,7 +147,7 @@ export async function startDesktopAutomation(options: {
   const sockets = new Set<Socket>();
   const pending = new Map<string, { socket: Socket; timer: NodeJS.Timeout; senderId: number; deadlineMs: number;
     projectResult?: (result: DesktopAutomationResult) => DesktopAutomationResult; fileCommand?: ScopedFileCommand }>();
-  const flaAvailable = (name: string) => name.startsWith('fla.inspect.parts') || name === 'fla.graphic.import'
+  const flaAvailable = (name: string) => name.startsWith('fla.inspect.parts') || name === 'fla.graphic.import' || name.startsWith('fla.parts.import')
     ? options.flaInspection?.hasPartPreview === true : name === 'fla.inspect.catalog' || name.startsWith('fla.inspect.preview') || name === 'fla.snapshot.import'
     ? options.flaInspection?.hasSnapshotPreview === true : Boolean(options.flaInspection);
   let status: DesktopAutomationStatus = null;
@@ -333,6 +333,14 @@ export async function startDesktopAutomation(options: {
         reply(failure('UNAVAILABLE', 'Cross-project source selection is unavailable in this session.'));
         return;
       }
+      if ((command.name === 'fla.parts.import' || command.name === 'fla.parts.import.status') && !options.flaInspection?.hasPartPreview) {
+        reply(failure('UNAVAILABLE', 'The formal FLA Part preview service is unavailable.'));
+        return;
+      }
+      if (command.name === 'fla.parts.import' && !options.flaInspection?.ownsCharacterParts(command.jobId, command.previewId, command.confirmation)) {
+        reply(failure('NOT_FOUND', 'The editable FLA Part plan is missing or expired.'));
+        return;
+      }
       if (command.name === 'fla.graphic.import') {
         if (!options.flaInspection?.hasPartPreview) {
           reply(failure('UNAVAILABLE', 'The formal FLA Graphic plan service is unavailable.'));
@@ -398,7 +406,7 @@ export async function startDesktopAutomation(options: {
         const deadlineMs = Date.now() + timeoutMs;
         const timer = setTimeout(() => complete(requestId, command.name === 'asset.delete'
           ? { ok: false, code: 'TIMEOUT', outcomeUnknown: true, message: 'Deletion may have reached disk. Check the saved Project before retrying.' }
-          : command.name === 'fla.snapshot.import' || command.name === 'fla.graphic.import'
+          : command.name === 'fla.snapshot.import' || command.name === 'fla.graphic.import' || command.name === 'fla.parts.import'
             ? { ok: false, code: 'TIMEOUT', outcomeUnknown: true, recovery: { reason: 'unknown' },
               message: 'The FLA import may have reached disk. Check the saved Project before retrying.' }
             : failure('TIMEOUT', 'The editor did not complete this request in time.')), timeoutMs);

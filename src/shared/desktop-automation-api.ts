@@ -7,6 +7,7 @@ import { GenesisSceneOverridesSchema, GenesisScriptUpdateRequestSchema } from '.
 import { z } from 'zod';
 import { ProjectResourceImportRecoverySchema, ProjectResourceImportSelectionSchema, ProjectResourceImportReuseChoiceSchema } from './project-resource-import-api';
 import { FlaMediaIdSchema } from './fla-import-api';
+import { FlaCharacterCreateRequestSchema } from './fla-character-create-api';
 import { FlaGraphicInstanceCommitRequestSchema } from './fla-graphic-instance-api';
 import { FlaRenderTargetIdSchema, FlaRenderableTargetDirectoryQuerySchema, FlaStaticSnapshotCommitRequestSchema } from './fla-static-snapshot-api';
 import { FlaSoundImportRequestSchema } from './fla-sound-api';
@@ -268,6 +269,11 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('fla.raster.import'), ...Scene, expectedRevision: TimeMsSchema, inspectionSessionId: z.uuid(),
     sourceLabel: z.string().trim().min(1).max(260), sourceSha256: z.string().regex(/^[a-f0-9]{64}$/u),
     mediaIds: z.array(FlaMediaIdSchema).min(1).max(100).refine(ids => new Set(ids).size === ids.length) }),
+  z.strictObject({ name: z.literal('fla.parts.import'), ...Scene, expectedRevision: TimeMsSchema,
+    jobId: z.uuid(), previewId: z.uuid(), operationId: z.uuid(), title: NameSchema,
+    confirmation: FlaCharacterCreateRequestSchema.shape.confirmation,
+  }),
+  z.strictObject({ name: z.literal('fla.parts.import.status'), ...Scene, operationId: z.uuid() }),
   z.strictObject({ name: z.literal('fla.graphic.import'), ...Scene, expectedRevision: TimeMsSchema,
     jobId: z.uuid(), previewId: z.uuid(), plan: FlaGraphicInstanceCommitRequestSchema.shape.plan,
     shotId: z.uuid().optional(), startTimeMs: TimeMsSchema.optional() }),
