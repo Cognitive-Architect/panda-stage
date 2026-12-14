@@ -35,3 +35,4 @@ export * from './CharacterEndEffectorLockService';
 export * from './ProjectResourceImportReuse';
 
 export * from './CreativeIntentService';
+export * from './SemanticSelectionService';

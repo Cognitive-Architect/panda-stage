@@ -91,6 +91,12 @@ export interface SelectableLayerPinWarpEditing {
   ) => void;
 }
 
+export interface SelectionClickModifiers {
+  readonly ctrlKey?: boolean;
+  readonly metaKey?: boolean;
+  readonly shiftKey?: boolean;
+}
+
 export interface SelectableLayerProps {
   characterMotion?: CharacterMotionCanvas;
   effects?: LayerVisualEffects;
@@ -117,7 +123,11 @@ export interface SelectableLayerProps {
   inheritedSpace?: boolean;
   interactionDisabled?: boolean;
   onEnterCharacterInstance?: (layerId: string, partId: string | null) => void;
-  onSelect: (layerId: string, nodeId?: CharacterNodeId) => void;
+  onSelect: (
+    layerId: string,
+    nodeId?: CharacterNodeId,
+    modifiers?: SelectionClickModifiers,
+  ) => void;
   onCommitPosition: (
     layerId: string,
     position: { x: number; y: number },
@@ -144,13 +154,30 @@ export interface SelectableLayerProps {
   onError: (message: string) => void;
 }
 
+function extractSelectionModifiers(
+  event: Konva.KonvaEventObject<MouseEvent | TouchEvent>,
+): SelectionClickModifiers | undefined {
+  const evt = event.evt;
+  if (!evt || !('ctrlKey' in evt)) return undefined;
+  if (!evt.ctrlKey && !evt.metaKey && !evt.shiftKey) return undefined;
+  return {
+    ctrlKey: evt.ctrlKey,
+    metaKey: evt.metaKey,
+    shiftKey: evt.shiftKey,
+  };
+}
+
 function stopAndSelect(
   event: Konva.KonvaEventObject<MouseEvent | TouchEvent>,
   layerId: string,
-  onSelect: (layerId: string) => void,
+  onSelect: (
+    layerId: string,
+    nodeId?: CharacterNodeId,
+    modifiers?: SelectionClickModifiers,
+  ) => void,
 ): void {
   event.cancelBubble = true;
-  onSelect(layerId);
+  onSelect(layerId, undefined, extractSelectionModifiers(event));
 }
 
 /** Resolve the actual Konva Part target, not a bounding-box guess or list ordinal. */
@@ -384,9 +411,9 @@ export function SelectableLayer({
     } else if (characterMotion && node?.motion === 'character-clip-v3') {
       characterMotion.select(node.id);
     } else if (node) {
-      onSelect(layer.id, node.id);
+      onSelect(layer.id, node.id, extractSelectionModifiers(event));
     } else {
-      onSelect(layer.id);
+      onSelect(layer.id, undefined, extractSelectionModifiers(event));
     }
   };
   const renderPart = ({

@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useState, useSyncExternalStore } from 'react';
 import {
   AlignCenterVertical,
   Crosshair,
@@ -50,6 +50,10 @@ export function LayerBatchToolbar({
   const [activeSection, setActiveSection] = useState<BatchToolSection>('parent');
   const [batchParentId, setBatchParentId] = useState('');
   const [batchError, setBatchError] = useState('');
+  const activeLayerId = useSyncExternalStore(
+    selectionStore.subscribe,
+    selectionStore.getSelectedLayerId,
+  );
 
   const selectedLayers = useMemo(() => {
     const idSet = new Set(selectedContentIds);
@@ -123,6 +127,8 @@ export function LayerBatchToolbar({
 
   const lockableLayers: readonly Layer[] = editableLayers;
   const unlockableLayers: readonly Layer[] = selectedLayers.filter((layer) => layer.locked);
+  const activeLayer =
+    selectedLayers.find((layer) => layer.id === activeLayerId) ?? selectedLayers[0] ?? null;
 
   return (
     <div
@@ -132,9 +138,23 @@ export function LayerBatchToolbar({
       <div className="workbench-layer-batch-header">
         <span className="workbench-layer-batch-count" data-testid="layer-batch-count">
           已选 {selectedLayers.length} 项
+          {activeLayer ? ` · 参照：${activeLayer.name}` : ''}
           {hiddenSelectedCount > 0 ? `（含 ${hiddenSelectedCount} 项筛选隐藏）` : ''}
           {lockedCount > 0 ? ` · ${lockedCount} 项锁定` : ''}
         </span>
+        <button
+          type="button"
+          className="workbench-layer-batch-clear"
+          aria-label="切换活动参照对象"
+          title="切换活动参照对象（保持选区）"
+          data-testid="layer-batch-cycle-active"
+          onClick={() => {
+            selectionStore.cycleActiveLayer(1);
+          }}
+        >
+          <Crosshair size={12} aria-hidden="true" />
+          <span>切参照</span>
+        </button>
         <button
           type="button"
           className="workbench-layer-batch-clear"
