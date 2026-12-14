@@ -18,7 +18,7 @@ export function createDesktopAutomationResourceSource(
     }
     try {
       return await resources.selectSourceProject({ projectRoot: target.projectRoot, project: target.project,
-        baseRevision: target.revision, openInstanceId: command.session.instanceId }, command.sourceRoot);
+        baseRevision: target.revision, openInstanceId: command.session.instanceId }, command.sourceRoot, true);
     } catch (error) {
       return { ok: false, error: { code: error instanceof ProjectResourceImportServiceError ? error.code : 'PROJECT_RESOURCE_OPERATION_FAILED',
         projectRoot: target.projectRoot, message: error instanceof ProjectResourceImportServiceError ? error.message : '无法读取来源工程。' } };

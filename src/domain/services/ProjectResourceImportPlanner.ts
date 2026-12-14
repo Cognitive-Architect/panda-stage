@@ -1,4 +1,5 @@
 import type { UserMotionPreset } from '../models/userMotionPreset';
+import { characterFaceAndMouthPartIds } from '../character-part-animation';
 import type { ActionRecipe } from '../models/actionRecipe';
 import type { ReusableAnimationSegment } from '../models/reusableAnimationSegment';
 import { resolveFlaGraphicPreviewTimeline } from '../selectors/animationSourceTimeline';
@@ -48,12 +49,14 @@ export type ProjectResourceImportItemKind =
   | 'shot-template'
   | 'animation-segment'
   | 'motion-preset'
+  | 'character-action'
   | 'action-recipe';
 
 export interface ProjectResourceImportSelection {
   kind: ProjectResourceImportItemKind;
   id: string;
   templateMode?: 'instantiate' | 'retain';
+  actionTarget?: { characterId: string; partMap: Record<string, string> };
 }
 
 export interface ProjectResourceImportCatalogItem {
@@ -66,6 +69,8 @@ export interface ProjectResourceImportCatalogItem {
   dependencyAssetCount: number;
   dependencyAnimationCount: number;
   dependencyMotionPresetCount?: number;
+  sourceCharacterId?: string;
+  requiredPartIds?: string[];
   requiredTargetBindingCount?: number;
   hasNameConflict: boolean;
   supported: boolean;
@@ -113,6 +118,7 @@ export interface ProjectResourceImportPreviewPlan {
   animationSegmentCount?: number;
   motionPresetCount?: number;
   actionRecipeCount?: number;
+  actionPlans?: ActionPlan[];
   retainedTemplateCount?: number;
   instantiatedShotCount?: number;
   retainedTemplates?: Array<{ sourceId: string; sourceName: string; proposedName: string }>;
@@ -168,6 +174,7 @@ export interface BuiltProjectResourceImportCandidate {
   importedShotTemplateIds?: string[];
   importedAnimationSegmentIds?: string[];
   importedMotionPresetIds?: string[];
+  importedActions?: { sourceId: string; characterId: string; actionId: string }[];
   importedActionRecipeIds?: string[];
   assetIdMap: Map<string, string>;
   animationIdMap: Map<string, string>;
@@ -656,6 +663,10 @@ export function collectProjectResourceClosure(
       collectAsset(selection.id, 'image', '所选图片');
     } else if (selection.kind === 'shot-template') {
       collectShotTemplate(selection.id);
+    } else if (selection.kind === 'character-action') {
+      const action = sharedAction(sourceProject, selection.id);
+      if (!action) issues.push('所选共享角色动作不存在或身份不唯一');
+      else if (!('kind' in action)) collectAnimation(action.animationId, action.name);
     } else if (selection.kind === 'motion-preset') {
       collectMotionPreset(selection.id, '所选资源');
     } else if (selection.kind === 'action-recipe') {
@@ -708,6 +719,7 @@ export function collectProjectResourceClosure(
 export function buildProjectResourceImportCatalog(
   sourceProject: Project,
   targetProject: Project,
+  includeActions = false,
 ): ProjectResourceImportCatalogItem[] {
   const targetCharacterNames = new Set(
     targetProject.characters.map((character) =>
@@ -724,6 +736,16 @@ export function buildProjectResourceImportCatalog(
   );
 
   const items: ProjectResourceImportCatalogItem[] = [];
+  if (includeActions) for (const owner of sourceProject.characters) {
+    for (const action of owner.actions ?? []) {
+      if ('instanceScope' in action && action.instanceScope) continue;
+      const closure = collectProjectResourceClosure(sourceProject, [{ kind: 'character-action', id: action.id }]);
+      items.push({ kind: 'character-action', id: action.id, name: action.name, sourceCharacterId: owner.id,
+        requiredPartIds: actionParts(action), dependencyAssetCount: closure.assets.length,
+        dependencyAnimationCount: closure.animations.length, hasNameConflict: false,
+        supported: !closure.issues.length, ...(closure.issues.length ? { reason: closure.issues[0] } : {}) });
+    }
+  }
 
   for (const character of sourceProject.characters) {
     const closure = collectProjectResourceClosure(sourceProject, [
@@ -1003,6 +1025,10 @@ export function collectEffectiveImportScope(
   );
   const neededAnimIds = new Set<string>();
   for (const selection of selections) {
+    if (selection.kind === 'character-action') {
+      const action = sharedAction(sourceProject, selection.id);
+      if (action && !('kind' in action) && !reusedAnimations.has(action.animationId)) neededAnimIds.add(action.animationId);
+    }
     if (selection.kind === 'animation' && !reusedAnimations.has(selection.id)) {
       neededAnimIds.add(selection.id);
     }
@@ -1075,6 +1101,54 @@ export function collectEffectiveImportScope(
 /**
  * Pure preview calculation with zero disk writes.
  */
+function sharedAction(project: Project, id: string) {
+  const matches = project.characters.flatMap(owner => owner.actions ?? [])
+    .filter(action => action.id === id && !('instanceScope' in action && action.instanceScope));
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
+function actionParts(action: CharacterAction) {
+  if (!('kind' in action)) return [];
+  return [...new Set([...action.tracks.map(track => track.partId),
+    ...(action.partPivotOffsets ?? []).map(entry => entry.partId),
+    ...(action.headAnchorPartId ? [action.headAnchorPartId] : [])])];
+}
+
+type ActionPlan = { sourceId: string; characterId: string; partMap: Record<string, string>; name: string };
+
+function planActionImports(source: Project, target: Project, selections: readonly ProjectResourceImportSelection[]) {
+  const plans: ActionPlan[] = [];
+  const issues: string[] = [];
+  for (const selection of selections) {
+    if (selection.kind !== 'character-action') continue;
+    const action = sharedAction(source, selection.id);
+    const binding = selection.actionTarget;
+    const owner = target.characters.find(item => item.id === binding?.characterId);
+    if (!action || !binding || !owner || plans.some(plan => plan.sourceId === selection.id)) {
+      issues.push('请选择唯一的共享动作和目标角色。');
+      continue;
+    }
+    const required = actionParts(action);
+    const mapped = required.map(id => binding.partMap[id]);
+    const allowed = owner.mode === 'adaptive-parts' ? new Set(owner.parts.map(part => part.partId)) : new Set<string>();
+    if (owner.mode === 'adaptive-parts') for (const id of characterFaceAndMouthPartIds(owner)) allowed.delete(id);
+    if (Object.keys(binding.partMap).length !== required.length || new Set(mapped).size !== required.length ||
+        mapped.some(id => !id || !allowed.has(id))) {
+      issues.push(`动作“${action.name}”需要逐一映射到不同的目标身体部件。`);
+      continue;
+    }
+    const prior = plans.filter(plan => plan.characterId === owner.id);
+    const names = [...(owner.actions ?? []), ...prior].map(item => normalizeResourceName(item.name));
+    if (names.length >= 64) {
+      issues.push('目标角色的动作数量已达上限。');
+      continue;
+    }
+    const { name } = allocateUniqueResourceName(action.name, new Set(names));
+    plans.push({ sourceId: action.id, characterId: owner.id, partMap: binding.partMap, name });
+  }
+  return { plans, issues };
+}
+
 export function buildProjectResourceImportPreview(
   sourceProject: Project,
   targetProject: Project,
@@ -1083,6 +1157,7 @@ export function buildProjectResourceImportPreview(
   reuseDefinitions: readonly ProjectResourceReuseSelection[] = [],
 ): ProjectResourceImportPreviewPlan {
   const closure = collectProjectResourceClosure(sourceProject, selections);
+  const actions = planActionImports(sourceProject, targetProject, selections);
   const reuseAnalysis = analyzeProjectResourceReuse({
     sourceProject,
     targetProject,
@@ -1231,7 +1306,8 @@ export function buildProjectResourceImportPreview(
         !templateCharacterIds.has(diagnostic.sourceId),
     ),
     nameConflicts,
-    issues: closure.issues,
+    ...(actions.plans.length ? { actionPlans: actions.plans } : {}),
+    issues: [...closure.issues, ...actions.issues],
   };
 }
 
@@ -2424,7 +2500,19 @@ export function buildImportedProjectCandidate(options: {
     importedActionRecipes.push({ id: allocateId(), name: allocateUniqueResourceName(source.name, occupiedRecipeNames).name, steps });
   }
 
-  const hasChanges =
+  const actionImports = planActionImports(sourceProject, targetProject, selections ?? []);
+  if (actionImports.issues.length) throw new Error(actionImports.issues.join('；'));
+  const importedActions: NonNullable<BuiltProjectResourceImportCandidate['importedActions']> = [];
+  const targetCharacters = targetProject.characters.map(owner => {
+    const additions = actionImports.plans.filter(plan => plan.characterId === owner.id).map(plan => {
+      const source = sharedAction(sourceProject, plan.sourceId)!;
+      const mapped = remapCharacterActions([source], remapAnimation, id => plan.partMap[id]!, allocateId).actions![0]!;
+      importedActions.push({ sourceId: source.id, characterId: owner.id, actionId: mapped.id });
+      return { ...mapped, name: plan.name };
+    });
+    return additions.length ? { ...owner, actions: [...(owner.actions ?? []), ...additions] } : owner;
+  });
+  const hasChanges = importedActions.length > 0 ||
     importedAssets.length > 0 ||
     importedAnimations.length > 0 ||
     cleanedCharacters.length > 0 ||
@@ -2438,7 +2526,7 @@ export function buildImportedProjectCandidate(options: {
         ...targetProject,
         assets: [...targetProject.assets, ...importedAssets],
         animations: [...targetProject.animations, ...importedAnimations],
-        characters: [...targetProject.characters, ...cleanedCharacters],
+        characters: [...targetCharacters, ...cleanedCharacters],
         voiceProfiles: [
           ...targetProject.voiceProfiles,
           ...importedVoiceProfiles,
@@ -2468,6 +2556,7 @@ export function buildImportedProjectCandidate(options: {
     importedSubtitleStyles,
     createdShotIds: createdShots.map((shot) => shot.id),
     ...(importedMotionPresets.length ? { importedMotionPresetIds: importedMotionPresets.map(item => item.id) } : {}),
+    ...(importedActions.length ? { importedActions } : {}),
     ...(importedActionRecipes.length ? { importedActionRecipeIds: importedActionRecipes.map(item => item.id) } : {}),
     ...(importedSegments.length ? { importedAnimationSegmentIds: importedSegments.map(segment => segment.id) } : {}),
     ...(retainedTemplates.length ? { importedShotTemplateIds: retainedTemplates.map(template => template.id) } : {}),

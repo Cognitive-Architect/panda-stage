@@ -218,3 +218,5 @@ Query character sections parts, bones and vector-skins before character.definiti
 Use character.definition.edit action.save/remove for animation-backed actions, action.edit capture/place/remove for authored parts and events. Query action-source tracks before action.source.edit on an instance copy. Use sourceTimeMs for key.upsert/delete/easing and sourceTimesMs with deltaFrames for keys.move.
 
 Use help fla.batch for up to four independent FLA operations. Inspect first, choose exact catalog targets, then preview and import verified results. Track job IDs on stderr and use the corresponding cancel command. Refresh state after an unconfirmed import. Use library.preview and asset.import for image batches.
+
+For an independent character-action in resource.source, pass actionTarget {characterId, partMap} with every requiredPartIds entry mapped to a distinct target body part (empty map for baked animations). Check resource.preview actionPlans and issues, then use resource.apply importedActions and continuation. Private copies stay with their source layer.

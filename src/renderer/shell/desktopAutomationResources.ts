@@ -77,6 +77,7 @@ export async function executeDesktopResourceCommand(
             importedCharacterIds: response.importedCharacters.map(({ id }) => id), reusedCharacterIds: response.reusedCharacterIds ?? [],
             importedAnimationIds: response.importedAnimations.map(({ id }) => id), reusedAnimationIds: response.reusedAnimationIds ?? [],
             ...(response.importedAnimationSegmentIds?.length ? { importedAnimationSegmentIds: response.importedAnimationSegmentIds } : {}),
+            ...(response.importedActions?.length ? { importedActions: response.importedActions } : {}),
             ...(response.importedMotionPresetIds?.length ? { importedMotionPresetIds: response.importedMotionPresetIds } : {}),
             ...(response.importedActionRecipeIds?.length ? { importedActionRecipeIds: response.importedActionRecipeIds } : {}),
             ...(response.importedShotTemplateIds?.length ? { importedShotTemplateIds: response.importedShotTemplateIds } : {}),
