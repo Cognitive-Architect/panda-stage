@@ -1029,7 +1029,7 @@ async function initialize(): Promise<void> {
         flaFrameSequenceService ? {
           store: flaFrameSequenceService,
           render: renderFlaFrameSequence.bind(null, { sequenceService: flaFrameSequenceService, sourceLookup: flaSessionSourceLookup }),
-        } : undefined),
+        } : undefined, flaEmbeddedVideoService ?? undefined),
       frameObservation: createDesktopFrameObservationJobs(exportService,
         projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null, app.getPath('temp')),
       exportJobs: createDesktopExportJobs(exportPreparationService, exportService, startFormalExport,

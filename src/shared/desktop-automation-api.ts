@@ -9,6 +9,7 @@ import { ProjectResourceImportRecoverySchema, ProjectResourceImportSelectionSche
 import { FlaMediaIdSchema } from './fla-import-api';
 import { FlaCharacterCreateRequestSchema } from './fla-character-create-api';
 import { FlaGraphicInstanceCommitRequestSchema } from './fla-graphic-instance-api';
+import { FlaVideoImportRequestSchema, FlaVideoPreviewRequestSchema } from './fla-video-api';
 import { FlaFrameSequenceCommitRequestSchema, FlaFrameSequenceRangeSchema } from './fla-frame-sequence-api';
 import { FlaRenderTargetIdSchema, FlaRenderableTargetDirectoryQuerySchema, FlaStaticSnapshotCommitRequestSchema } from './fla-static-snapshot-api';
 import { FlaSoundImportRequestSchema } from './fla-sound-api';
@@ -270,6 +271,14 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('fla.raster.import'), ...Scene, expectedRevision: TimeMsSchema, inspectionSessionId: z.uuid(),
     sourceLabel: z.string().trim().min(1).max(260), sourceSha256: z.string().regex(/^[a-f0-9]{64}$/u),
     mediaIds: z.array(FlaMediaIdSchema).min(1).max(100).refine(ids => new Set(ids).size === ids.length) }),
+  z.strictObject({ name: z.literal('fla.video.import'), ...Scene, expectedRevision: TimeMsSchema,
+    jobId: z.uuid(), operationId: z.uuid(), videoName: FlaVideoImportRequestSchema.shape.videoName,
+    shotId: z.uuid(), playbackMode: FlaVideoImportRequestSchema.shape.playbackMode,
+    startTimeMs: FlaVideoImportRequestSchema.shape.startTimeMs,
+    trimStartMs: FlaVideoImportRequestSchema.shape.trimStartMs, trimEndMs: FlaVideoImportRequestSchema.shape.trimEndMs,
+    heldFrameIndex: FlaVideoImportRequestSchema.shape.heldFrameIndex, includeAudio: FlaVideoImportRequestSchema.shape.includeAudio,
+    x: FlaVideoImportRequestSchema.shape.x, y: FlaVideoImportRequestSchema.shape.y,
+  }),
   z.strictObject({ name: z.literal('fla.sequence.import'), ...Scene, expectedRevision: TimeMsSchema,
     jobId: z.uuid(), sequenceId: z.uuid(), mode: z.enum(['animation', 'images']), animationName: NameSchema.optional(),
   }).refine(command => command.animationName === undefined || command.mode === 'animation', 'An animation name requires animation mode.'),
@@ -481,6 +490,11 @@ export const DesktopAutomationSocketCommandSchema = z.discriminatedUnion('name',
   z.strictObject({ name: z.literal('fla.inspect.preview'), jobId: z.uuid(),
     candidateId: FlaRenderTargetIdSchema, frameIndex: TimeMsSchema.max(99_999).optional() }),
   z.strictObject({ name: z.literal('fla.inspect.preview.status'), jobId: z.uuid(), previewId: z.uuid() }),
+  z.strictObject({ name: z.literal('fla.inspect.video'), jobId: z.uuid(), videoName: FlaVideoPreviewRequestSchema.shape.videoName,
+    mode: FlaVideoPreviewRequestSchema.shape.mode.optional() }),
+  z.strictObject({ name: z.literal('fla.inspect.video.status'), jobId: z.uuid(), previewId: z.uuid() }),
+  z.strictObject({ name: z.literal('fla.inspect.video.cancel'), jobId: z.uuid(), previewId: z.uuid() }),
+  z.strictObject({ name: z.literal('fla.video.import.status'), operationId: z.uuid() }),
   z.strictObject({ name: z.literal('fla.inspect.sequence'), jobId: z.uuid(), range: FlaFrameSequenceRangeSchema }),
   z.strictObject({ name: z.literal('fla.inspect.sequence.status'), jobId: z.uuid(), sequenceId: z.uuid() }),
   z.strictObject({ name: z.literal('fla.inspect.sequence.cancel'), jobId: z.uuid(), sequenceId: z.uuid() }),
@@ -539,6 +553,7 @@ export const DesktopAutomationRendererRequestSchema = z.object({
   deadlineMs: z.number().int().positive(),
   command: DesktopAutomationCommandSchema,
   flaSequence: DesktopFlaSequenceManifestSchema.optional(),
+  flaVideoSessionId: z.uuid().optional(),
 }).strict();
 
 export const DesktopAutomationResultSchema = z.discriminatedUnion('ok', [

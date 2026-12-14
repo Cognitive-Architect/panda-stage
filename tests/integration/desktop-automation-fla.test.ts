@@ -1,3 +1,8 @@
+import { randomUUID } from 'node:crypto';
+import { ShotService } from '../../src/domain/services/ShotService';
+import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
+import { FlaEmbeddedVideoService } from '../../src/main/services/FlaEmbeddedVideoService';
+import { executeDesktopFlaVideo } from '../../src/renderer/shell/desktopAutomationFlaVideo';
 import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
 import { renderFlaFrameSequence } from '../../src/main/ipc/register-fla-frame-sequence-ipc-handlers';
 import { FlaFrameSequenceService } from '../../src/main/services/fla-frame-sequence-service';
@@ -426,3 +431,114 @@ it('prepares a catalog-owned FLA range, cancels without writing, then imports a 
     await rm(dir, { recursive: true, force: true });
   }
 }, 12_000);
+
+it('previews a real embedded MP4 and finishes a pollable video import once, preserving the original FLA', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-cli-video-'));
+  const ffmpegPath = process.platform === 'win32' ? path.resolve('node_modules/@ffmpeg-installer/win32-x64/ffmpeg.exe') : 'ffmpeg';
+  const ffprobePath = process.platform === 'win32' ? path.resolve('node_modules/@ffprobe-installer/win32-x64/ffprobe.exe') : 'ffprobe';
+  const ffmpeg = new FFmpegAdapter({ ffmpegPath, ffprobePath });
+  const mp4Path = path.join(dir, 'clip.mp4');
+  const file = path.join(dir, '内嵌短片.fla');
+  const videoName = '灯光小样';
+  await exec(ffmpegPath, ['-y', '-f', 'lavfi', '-i', 'testsrc2=size=32x32:rate=12:duration=0.5',
+    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-threads', '1', mp4Path]);
+  const clip = await readFile(mp4Path);
+  const archive = new JSZip();
+  archive.file('DOMDocument.xml', `<DOMDocument width="640" height="360" frameRate="24" xmlns="http://ns.adobe.com/xfl/2008/">
+    <media><DOMVideoItem name="${videoName}" videoType="H264" fps="12" width="32" height="32" videoDataHRef="clip.dat"/></media>
+    <timelines><DOMTimeline name="Scene 1"><layers><DOMLayer name="Layer 1"><frames>
+      <DOMFrame index="0" duration="6"><elements/></DOMFrame>
+    </frames></DOMLayer></layers></DOMTimeline></timelines>
+  </DOMDocument>`);
+  archive.file('bin/clip.dat', Buffer.concat([Buffer.from([0xde, 0xad, 0xbe, 0xef, 1, 2, 3, 4]), clip]));
+  const source = await archive.generateAsync({ type: 'nodebuffer' });
+  await writeFile(file, source);
+  const manager = {
+    inspect: async (request: FlaWorkerStartRequest): Promise<FlaInspectionIR> => ({
+      source: { format: 'fla', basename: request.source.basename, byteLength: request.source.byteLength, sha256: request.source.sha256,
+        parser: { package: 'lifeart/fla-viewer', entrypoint: 'FLAParser.parse', commit: '048000ccab67469980b8dedd1fc2b65a02d2b164' } },
+      document: { width: 640, height: 360, frameRate: 24, backgroundColor: '#fff' },
+      media: [], videos: [{ name: videoName, href: 'clip.dat', width: 32, height: 32, fps: 12 }],
+      timelines: [], compatibility: [], summary: { placedInstanceCount: 0, libraryOnlyMediaCount: 0 },
+    }), cancel: vi.fn(),
+  } as unknown as FlaParserWindowManager;
+  const fla = new FlaImportService(manager);
+  const projects = new ProjectService();
+  const target = await projects.createAt(dir, '视频目标', { name: '视频目标' });
+  const project = new ShotService().create(target.project, { name: '目标镜头', durationMs: 1500 });
+  await projects.save(target.projectRoot, project);
+  const shotId = project.shots.at(-1)!.id;
+  store.open(target.projectRoot, project);
+  const before = store.getSnapshot();
+  const videos = new FlaEmbeddedVideoService({ flaImportService: fla, projectService: projects, ffmpegAdapter: ffmpeg,
+    getCurrentProjectSnapshot: () => ({ ...store.getSnapshot()!, openInstanceId: store.getProjectInstanceId() }),
+  });
+  const importVideo = vi.fn(videos.importFromFlaSessionRequest.bind(videos));
+  let release: () => void = () => undefined;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+  const senderFrame = { routingId: 9 };
+  const sender = { id: 11, mainFrame: senderFrame, isLoadingMainFrame: () => false,
+    send: (_channel: string, raw: unknown) => {
+      const request = DesktopAutomationRendererRequestSchema.parse(raw);
+      if (request.command.name !== 'fla.video.import') throw new Error('Unexpected editor command');
+      const command = request.command;
+      void gate.then(async () => {
+        const result = await executeDesktopFlaVideo(request, command, { importVideo }, async () => undefined, () => true);
+        ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, { requestId: request.requestId, result });
+      });
+    } };
+  const jobs = createDesktopFlaInspectionJobs(fla, undefined, undefined, undefined, videos);
+  const cli = path.resolve('scripts/panda-live.cjs');
+  const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, userData: dir, cliFile: cli, appVersion: '0.1.0',
+    getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow, flaInspection: jobs });
+  try {
+    const descriptor = (await readdir(dir)).find(name => name.startsWith('desktop-automation-'))!;
+    const run = async (command: string, params: Record<string, unknown>) =>
+      JSON.parse((await exec(process.execPath, [cli, '--session-file', path.join(dir, descriptor), command, JSON.stringify(params)])
+        .catch((error: { stdout: string }) => ({ stdout: error.stdout }))).stdout);
+    const { data: { jobId } } = await run('fla.inspect.start', { sourcePath: file });
+    await vi.waitFor(async () => expect(await run('fla.inspect.status', { jobId })).toMatchObject({
+      ok: true, data: { status: 'completed', candidates: [{ kind: 'video', name: videoName, width: 32, height: 32 }] },
+    }));
+    const { data: { previewId } } = await run('fla.inspect.video', { jobId, videoName });
+    await vi.waitFor(async () => {
+      const preview = await run('fla.inspect.video.status', { jobId, previewId });
+      expect(preview).toMatchObject({ ok: true, data: { status: 'completed', mimeType: 'image/png', bytesBase64: expect.any(String) } });
+      expect(Buffer.from(preview.data.bytesBase64, 'base64').subarray(1, 4).toString()).toBe('PNG');
+    }, { timeout: 4000 });
+    expect(store.getSnapshot()).toBe(before);
+    const { data: { sessionId } } = await run('session.info', {});
+    const operationId = randomUUID();
+    const params = { jobId, operationId, shotId, expectedRevision: 0, videoName, startTimeMs: 200, includeAudio: false,
+      session: { sessionId, projectId: project.id, instanceId: store.getProjectInstanceId() } };
+    expect(await run('fla.video.import', { ...params, videoName: '未匹配' })).toMatchObject({ ok: false, code: 'NOT_FOUND' });
+    expect(await run('fla.video.import', params)).toMatchObject({ ok: true, data: { operationId, status: 'running' } });
+    expect(await run('fla.video.import', params)).toMatchObject({ ok: true, data: { status: 'running' } });
+    expect(await run('fla.video.import', { ...params, startTimeMs: 250 })).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+    expect(await run('fla.video.import.status', { operationId })).toMatchObject({ ok: true, data: { status: 'running' } });
+    release();
+    const result = await vi.waitFor(async () => {
+      const status = await run('fla.video.import.status', { operationId });
+      expect(status).toMatchObject({ ok: true, data: { status: 'completed',
+        result: { ok: true, data: { savedRevision: 1, editorSynced: true, videoAssetId: expect.any(String), layerId: expect.any(String) } } } });
+      return status.data.result.data;
+    }, { timeout: 4000 });
+    expect(importVideo).toHaveBeenCalledOnce();
+    const reopened = await projects.open(target.projectRoot);
+    const asset = reopened.project.assets.find(item => item.id === result.videoAssetId);
+    expect(asset).toMatchObject({ kind: 'video', width: 32, height: 32 });
+    expect(reopened.project.shots.find(shot => shot.id === shotId)?.layers).toContainEqual(
+      expect.objectContaining({ id: result.layerId, startTimeMs: 200, source: { kind: 'video', assetId: result.videoAssetId } }),
+    );
+    expect(await readFile(path.join(target.projectRoot, asset!.relativePath))).toEqual(clip);
+    expect(await readFile(file)).toEqual(source);
+    expect(store.getSnapshot()?.project).toEqual(reopened.project);
+  } finally {
+    release();
+    close();
+    await videos.dispose();
+    store.clear();
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 15_000);

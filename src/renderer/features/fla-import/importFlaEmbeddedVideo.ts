@@ -16,6 +16,12 @@ export interface ImportFlaEmbeddedVideoOptions {
   readonly playbackMode?: 'play-once' | 'loop' | 'single-frame';
   readonly startTimeMs?: number;
   readonly includeAudio?: boolean;
+  readonly trimStartMs?: number;
+  readonly trimEndMs?: number;
+  readonly heldFrameIndex?: number;
+  readonly x?: number;
+  readonly y?: number;
+  readonly canCommit?: () => boolean;
   readonly store?: EditorProjectStore;
   readonly syncAutosave?: (
     snapshot: EditorProjectSnapshot,
@@ -93,6 +99,10 @@ export async function importFlaEmbeddedVideoToEditor(
       };
     }
 
+    if (options.canCommit && !options.canCommit()) {
+      return { ok: false, error: { code: 'VIDEO_IMPORT_CANCELLED',
+        message: '视频导入开始前已暂停、超时或编辑器已变更。', projectRoot: snapshot.projectRoot } };
+    }
     const invokeImport =
       options.importVideo ?? ((request: FlaVideoImportRequest) => window.pandaStage.fla.importVideo(request));
     const response = await invokeImport({
@@ -106,6 +116,11 @@ export async function importFlaEmbeddedVideoToEditor(
       ...(options.playbackMode ? { playbackMode: options.playbackMode } : {}),
       ...(options.startTimeMs !== undefined ? { startTimeMs: options.startTimeMs } : {}),
       ...(options.includeAudio !== undefined ? { includeAudio: options.includeAudio } : {}),
+      ...(options.trimStartMs !== undefined ? { trimStartMs: options.trimStartMs } : {}),
+      ...(options.trimEndMs !== undefined ? { trimEndMs: options.trimEndMs } : {}),
+      ...(options.heldFrameIndex !== undefined ? { heldFrameIndex: options.heldFrameIndex } : {}),
+      ...(options.x !== undefined ? { x: options.x } : {}),
+      ...(options.y !== undefined ? { y: options.y } : {}),
     });
 
     if (!response.ok) {

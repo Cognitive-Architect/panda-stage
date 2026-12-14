@@ -1,4 +1,5 @@
 import { executeDesktopFlaParts, readDesktopFlaPartsImportStatus } from './desktopAutomationFlaParts';
+import { executeDesktopFlaVideo } from './desktopAutomationFlaVideo';
 import { executeDesktopFlaGraphic } from './desktopAutomationFlaGraphic';
 import { readDesktopAssetImage } from './desktopAutomationAssetImage';
 import { executeGenesisCompletionCommand } from './desktopAutomationCompletion';
@@ -85,6 +86,8 @@ export function useDesktopAutomation(state: EditorState): void {
           ? executeDesktopFlaSound(request, request.command, window.pandaStage.fla, syncAssetImport, canCommit)
           : syncAssetImport && request.command.name === 'fla.snapshot.import'
           ? executeDesktopFlaSnapshot(request, request.command, window.pandaStage.fla, syncAssetImport, canCommit)
+          : syncAssetImport && request.command.name === 'fla.video.import'
+          ? executeDesktopFlaVideo(request, request.command, window.pandaStage.fla, syncAssetImport, canCommit)
           : syncAssetImport && request.command.name === 'fla.sequence.import'
           ? executeDesktopFlaSequence(request, request.command, window.pandaStage.fla, syncAssetImport, canCommit)
           : syncAssetImport && request.command.name === 'fla.graphic.import'

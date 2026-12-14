@@ -2,6 +2,8 @@ import { randomUUID } from 'node:crypto';
 import type { FlaFrameSequenceRange, FlaFrameSequenceRequest, FlaFrameSequenceResponse } from '../../shared/fla-frame-sequence-api';
 import type { FlaFrameSequenceService } from '../services/fla-frame-sequence-service';
 import type { DesktopFlaSequenceManifest, DesktopAutomationResult } from '../../shared/desktop-automation-api';
+import type { FlaEmbeddedVideoService } from '../services/FlaEmbeddedVideoService';
+import type { FlaVideoPreviewRequest, FlaVideoPreviewResponse } from '../../shared/fla-video-api';
 import type { FlaInspectionResponse } from '../../shared/fla-import-api';
 import type { FlaRenderTarget, FlaRenderableTargetCatalogOptions, FlaStaticSnapshotPreviewResponse } from '../../shared/fla-static-snapshot-api';
 import type { FlaStaticSnapshotRenderSession } from '../services/fla-static-snapshot-render-session';
@@ -31,6 +33,7 @@ type Job = {
   result?: ReturnType<typeof inspectionReceipt>;
   parts?: { id: string; generation: number; response?: FlaPartPreviewResponse; cancelled?: boolean; failed?: boolean };
   sequence?: SequenceJob;
+  video?: { id: string; status: 'running' | 'cancelled' | 'completed' | 'failed'; response?: FlaVideoPreviewResponse };
   targets?: Map<string, FlaRenderTarget>;
   preview?: { id: string; target: FlaRenderTarget; response?: FlaStaticSnapshotPreviewResponse; cancelled?: boolean };
 
@@ -45,7 +48,8 @@ function inspectionReceipt(result: FlaInspectionResponse) {
   const { ir, sessionId, diagnostics, trace } = result;
   const raster = ir.media.map(({ id, name, width, height }) => ({ id, name, width, height, kind: 'raster' }));
   const sounds = (ir.sounds ?? []).map(({ id, name, format }) => ({ id, name, format, kind: 'sound' }));
-  return { ok: true as const, sessionId, candidates: [...raster, ...sounds],
+  const videos = (ir.videos ?? []).map(({ name, width, height, fps, duration }) => ({ id: name, name, width, height, fps, duration, kind: 'video' }));
+  return { ok: true as const, sessionId, candidates: [...raster, ...sounds, ...videos],
     details: { sourceLabel: ir.source.basename, sourceSha256: ir.source.sha256,
       document: ir.document, summary: ir.summary, ...(ir.structure ? { structure: ir.structure } : {}),
       ...(trace ? { ingestMode: trace.ingestMode } : {}),
@@ -56,7 +60,8 @@ function inspectionReceipt(result: FlaInspectionResponse) {
 export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, 'inspectSource' | 'cancel' | 'getSession'>,
   snapshots?: Pick<FlaStaticSnapshotRenderSession, 'catalog' | 'preview' | 'cancel' | 'getConfirmedPreview'>,
   parts?: Pick<FlaPartPreviewService, 'preview' | 'cancel' | 'getPlan'>,
-  sequences?: SequenceServices) {
+  sequences?: SequenceServices,
+  videos?: Pick<FlaEmbeddedVideoService, 'previewFromFlaSession' | 'cancelVideoPreview'>) {
   const jobs = new Map<string, Job>();
   function live(id: string) {
     const job = jobs.get(id);
@@ -64,6 +69,7 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
     return job && !job.cancelled && result?.ok && service.getSession(result.sessionId) ? { job, result } : null;
   }
   function release(job: Job) {
+    if (job.video?.status === 'running' && job.result?.ok) videos?.cancelVideoPreview(job.result.sessionId, job.video.id);
     if (job.sequence && job.result?.ok) {
       if (job.sequence.status === 'running') sequences?.store.cancel(job.result.sessionId, job.sequence.id);
       sequences?.store.releaseSequence(job.sequence.id);
@@ -122,6 +128,43 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
         candidates: candidates.slice(offset, offset + limit) });
     },
     hasSnapshotPreview: Boolean(snapshots),
+    hasVideo: Boolean(videos),
+    videoSession(id: string, videoName: string): string | null {
+      const current = live(id);
+      return current?.result.candidates.some(candidate => candidate.kind === 'video' && candidate.name === videoName)
+        ? current.result.sessionId : null;
+    },
+    startVideo(id: string, videoName: string, mode: FlaVideoPreviewRequest['mode']): DesktopAutomationResult {
+      const current = live(id);
+      if (!current || !current.result.candidates.some(candidate => candidate.kind === 'video' && candidate.name === videoName)) return missing();
+      if (!videos) return { ok: false, code: 'UNAVAILABLE', message: 'The formal FLA video preview is unavailable.' };
+      const { job, result } = current;
+      if (job.video?.status === 'running') return { ok: false, code: 'UNAVAILABLE', message: 'Cancel or finish the current video preview first.' };
+      const preview: NonNullable<Job['video']> = { id: randomUUID(), status: 'running' };
+      job.video = preview;
+      void videos.previewFromFlaSession({ sessionId: result.sessionId, requestId: preview.id, videoName, mode }).then(response => {
+        if (preview.status !== 'running') return;
+        preview.status = response.ok ? 'completed' : 'failed';
+        preview.response = response;
+      }, () => { if (preview.status === 'running') preview.status = 'failed'; });
+      return ok({ jobId: id, previewId: preview.id, status: 'running' });
+    },
+    videoStatus(id: string, previewId: string): DesktopAutomationResult {
+      const preview = live(id)?.job.video;
+      if (!preview || preview.id !== previewId) return missing();
+      const response = preview.response;
+      return ok({ jobId: id, previewId, status: preview.status,
+        ...(response?.ok ? { mimeType: response.mimeType, bytesBase64: Buffer.from(response.bytes.buffer, response.bytes.byteOffset, response.bytes.byteLength).toString('base64') }
+          : preview.status === 'failed' ? { message: response?.message ?? 'The formal video preview failed.' } : {}),
+      });
+    },
+    cancelVideo(id: string, previewId: string): DesktopAutomationResult {
+      const current = live(id);
+      const preview = current?.job.video;
+      if (!current || !preview || preview.id !== previewId) return missing();
+      if (preview.status === 'running' && videos?.cancelVideoPreview(current.result.sessionId, previewId)) preview.status = 'cancelled';
+      return ok({ jobId: id, previewId, status: preview.status, accepted: preview.status === 'cancelled' });
+    },
     hasFrameSequence: Boolean(sequences && snapshots),
     startSequence(id: string, range: FlaFrameSequenceRange): DesktopAutomationResult {
       const current = live(id);

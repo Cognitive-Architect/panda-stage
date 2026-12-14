@@ -20,6 +20,11 @@ import { previewDesktopLibrary, searchDesktopLibrary } from './desktop-automatio
 import type { ThumbnailGenerator } from '../services/ThumbnailService';
 import { IPC_CHANNELS } from '../../shared/ipc/channels';
 
+type VideoImportCommand = Extract<DesktopAutomationRendererRequest['command'], { name: 'fla.video.import' }>;
+const FLA_VIDEO_RECEIPT_LIMIT = 32;
+const FLA_VIDEO_IMPORT_TIMEOUT_MS = 120_000;
+type VideoImportJob = { signature: string; result?: DesktopAutomationResult };
+
 type AssetImportCommand = Extract<DesktopAutomationRendererRequest['command'], { name: 'asset.import' }>;
 type ResourceSourceCommand = Extract<DesktopAutomationRendererRequest['command'], { name: 'resource.source' }>;
 type ScopedFileCommand = AssetImportCommand | ResourceSourceCommand;
@@ -47,6 +52,9 @@ function commandAvailability(name: string, context: EditorAvailability, flaAvail
     : { status: 'blocked', reason: 'FLA_INSPECTION_UNAVAILABLE' };
   if (desktopExportNames.has(name) && !exportAvailable) return { status: 'blocked', reason: 'EXPORT_UNAVAILABLE' };
   if (isJobControl(name)) return { status: 'conditional', reason: 'EXPORT_JOB_REQUIRED' };
+  if (name === 'fla.video.import.status') return flaAvailable
+    ? { status: 'conditional', reason: 'FLA_VIDEO_OPERATION_REQUIRED' }
+    : { status: 'blocked', reason: 'FLA_VIDEO_UNAVAILABLE' };
   if (context === null) return { status: 'blocked', reason: 'EDITOR_UNAVAILABLE' };
   if (context === undefined) return { status: 'unknown', reason: 'EDITOR_STATUS_UNKNOWN' };
   if (name === 'query') return context.hasProject ? { status: 'available' }
@@ -73,6 +81,9 @@ function commandAvailability(name: string, context: EditorAvailability, flaAvail
   if (name === 'fla.graphic.import' || name === 'fla.parts.import' || name === 'fla.parts.import.status') return flaAvailable
     ? { status: 'conditional', reason: 'FLA_GRAPHIC_PART_PLAN_REQUIRED' }
     : { status: 'blocked', reason: 'FLA_PART_PREVIEW_UNAVAILABLE' };
+  if (name === 'fla.video.import') return flaAvailable
+    ? { status: 'conditional', reason: 'FLA_VIDEO_CANDIDATE_AND_SHOT_REQUIRED' }
+    : { status: 'blocked', reason: 'FLA_VIDEO_UNAVAILABLE' };
   if (name === 'fla.sequence.import') return flaAvailable
     ? { status: 'conditional', reason: 'FLA_FRAME_SEQUENCE_REQUIRED' }
     : { status: 'blocked', reason: 'FLA_FRAME_SEQUENCE_UNAVAILABLE' };
@@ -91,7 +102,7 @@ function commandAvailability(name: string, context: EditorAvailability, flaAvail
 
 function describeCommand(name: string, context: EditorAvailability, flaAvailable: boolean, exportAvailable: boolean, libraryPreviewAvailable: boolean) {
   const discovery = discoveryNames.has(name);
-  const category = discovery ? 'discovery' : (name === 'state' || name === 'query' || name === 'asset.image.read' || name === 'motion-preset.list' || isLibraryCommand(name)) ? 'read'
+  const category = discovery ? 'discovery' : (name === 'state' || name === 'query' || name === 'asset.image.read' || name === 'motion-preset.list' || name === 'fla.video.import.status' || isLibraryCommand(name)) ? 'read'
     : isFlaInspectionCommand(name) ? 'inspection'
     : desktopExportNames.has(name) ? 'export'
     : projectLifecycleNames.has(name) ? 'lifecycle'
@@ -99,8 +110,8 @@ function describeCommand(name: string, context: EditorAvailability, flaAvailable
     : name === 'batch' || name === 'sequence' ? 'group'
     : name === 'recipe.preview' || name === 'character.appearance.source' ? 'interactive'
     : name.endsWith('.plan') ? 'plan' : 'edit';
-  return { name, category, requiresProject: name === 'project.save' || name === 'project.save-as' || (!discovery && !isFlaInspectionCommand(name) && !isLibraryCommand(name) && !isJobControl(name) && name !== 'query' && !projectLifecycleNames.has(name)),
-    requiresEditor: !discovery && !isFlaInspectionCommand(name) && !isLibraryCommand(name) && !isJobControl(name), registered: true,
+  return { name, category, requiresProject: name === 'project.save' || name === 'project.save-as' || (!discovery && !isFlaInspectionCommand(name) && !isLibraryCommand(name) && !isJobControl(name) && name !== 'fla.video.import.status' && name !== 'query' && !projectLifecycleNames.has(name)),
+    requiresEditor: !discovery && !isFlaInspectionCommand(name) && !isLibraryCommand(name) && !isJobControl(name) && name !== 'fla.video.import.status', registered: true,
     availability: commandAvailability(name, context, flaAvailable, exportAvailable, libraryPreviewAvailable) };
 }
 
@@ -148,9 +159,11 @@ export async function startDesktopAutomation(options: {
   const sessionId = randomUUID();
   const sessionFile = path.join(options.userData, `desktop-automation-${sessionId}.json`);
   const sockets = new Set<Socket>();
-  const pending = new Map<string, { socket: Socket; timer: NodeJS.Timeout; senderId: number; deadlineMs: number;
+  const videoImports = new Map<string, VideoImportJob>();
+  const pending = new Map<string, { socket?: Socket; onComplete?: (result: DesktopAutomationResult) => void; timer: NodeJS.Timeout; senderId: number; deadlineMs: number;
     projectResult?: (result: DesktopAutomationResult) => DesktopAutomationResult; fileCommand?: ScopedFileCommand }>();
-  const flaAvailable = (name: string) => name.startsWith('fla.inspect.sequence') || name === 'fla.sequence.import'
+  const flaAvailable = (name: string) => name.startsWith('fla.inspect.video') || name.startsWith('fla.video.import')
+    ? options.flaInspection?.hasVideo === true : name.startsWith('fla.inspect.sequence') || name === 'fla.sequence.import'
     ? options.flaInspection?.hasFrameSequence === true : name.startsWith('fla.inspect.parts') || name === 'fla.graphic.import' || name.startsWith('fla.parts.import')
     ? options.flaInspection?.hasPartPreview === true : name === 'fla.inspect.catalog' || name.startsWith('fla.inspect.preview') || name === 'fla.snapshot.import'
     ? options.flaInspection?.hasSnapshotPreview === true : Boolean(options.flaInspection);
@@ -161,7 +174,8 @@ export async function startDesktopAutomation(options: {
     if (!request) return;
     pending.delete(requestId);
     clearTimeout(request.timer);
-    if (!request.socket.destroyed) request.socket.end(`${JSON.stringify(request.projectResult ? request.projectResult(result) : result)}\n`);
+    if (request.onComplete) request.onComplete(result);
+    else if (request.socket && !request.socket.destroyed) request.socket.end(`${JSON.stringify(request.projectResult ? request.projectResult(result) : result)}\n`);
   }
 
   function trustedSender(event: IpcMainEvent | IpcMainInvokeEvent): boolean {
@@ -176,6 +190,28 @@ export async function startDesktopAutomation(options: {
     if (!parsed.success || pending.get(parsed.data.requestId)?.senderId !== event.sender.id) return;
     complete(parsed.data.requestId, parsed.data.result);
   };
+
+  function describeVideoJob(operationId: string, job: VideoImportJob): DesktopAutomationResult {
+    return { ok: true, data: { operationId, status: !job.result ? 'running' : job.result.ok ? 'completed' :
+      job.result.outcomeUnknown ? 'unknown' : 'failed', ...(job.result ? { result: job.result } : {}) } };
+  }
+
+  function runVideoImport(target: BrowserWindow, command: VideoImportCommand, flaVideoSessionId: string, job: VideoImportJob) {
+    const requestId = randomUUID();
+    const deadlineMs = Date.now() + FLA_VIDEO_IMPORT_TIMEOUT_MS;
+    const timer = setTimeout(() => complete(requestId, {
+      ok: false, code: 'TIMEOUT', outcomeUnknown: true, recovery: { reason: 'unknown' },
+      message: 'The video import may have reached disk. Check the saved Project before retrying.',
+    }), FLA_VIDEO_IMPORT_TIMEOUT_MS);
+    pending.set(requestId, { timer, deadlineMs, senderId: target.webContents.id, onComplete: result => { job.result = result; } });
+    try {
+      target.webContents.send(IPC_CHANNELS.DESKTOP_AUTOMATION_REQUEST, {
+        requestId, sessionId, deadlineMs, appVersion: options.appVersion, command, flaVideoSessionId,
+      });
+    } catch {
+      complete(requestId, failure('UNAVAILABLE', 'The desktop editor window closed.'));
+    }
+  }
 
   const server = createServer(socket => {
     sockets.add(socket);
@@ -263,6 +299,19 @@ export async function startDesktopAutomation(options: {
         else if (command.name === 'fla.inspect.preview') reply(jobs.preview(command.jobId, command.candidateId, command.frameIndex));
         else if (command.name === 'fla.inspect.preview.status') reply(jobs.previewStatus(command.jobId, command.previewId));
         else reply(jobs.cancelPreview(command.jobId, command.previewId));
+        return;
+      }
+      if (command.name === 'fla.inspect.video' || command.name === 'fla.inspect.video.status' || command.name === 'fla.inspect.video.cancel') {
+        const jobs = options.flaInspection;
+        if (!jobs?.hasVideo) reply(failure('UNAVAILABLE', 'The formal FLA video preview is unavailable.'));
+        else if (command.name === 'fla.inspect.video') reply(jobs.startVideo(command.jobId, command.videoName, command.mode ?? 'frame'));
+        else if (command.name === 'fla.inspect.video.status') reply(jobs.videoStatus(command.jobId, command.previewId));
+        else reply(jobs.cancelVideo(command.jobId, command.previewId));
+        return;
+      }
+      if (command.name === 'fla.video.import.status') {
+        const job = videoImports.get(command.operationId);
+        reply(job ? describeVideoJob(command.operationId, job) : failure('NOT_FOUND', 'The FLA video import receipt is unavailable.'));
         return;
       }
       if (command.name === 'fla.inspect.sequence' || command.name === 'fla.inspect.sequence.status' || command.name === 'fla.inspect.sequence.cancel') {
@@ -362,6 +411,41 @@ export async function startDesktopAutomation(options: {
           reply(failure('NOT_FOUND', 'The retained native Graphic plan is missing or expired.'));
           return;
         }
+      }
+      if (command.name === 'fla.video.import') {
+        const prior = videoImports.get(command.operationId);
+        const signature = JSON.stringify(command);
+        if (prior) {
+          reply(prior.signature === signature ? describeVideoJob(command.operationId, prior)
+            : failure('INVALID_REQUEST', 'The operationId belongs to another video import request.'));
+          return;
+        }
+        if (command.session.sessionId !== sessionId) {
+          reply(failure('STALE_SESSION', 'The requested desktop session is no longer active.'));
+          return;
+        }
+        if (!options.flaInspection?.hasVideo) {
+          reply(failure('UNAVAILABLE', 'The formal FLA embedded video importer is unavailable.'));
+          return;
+        }
+        const inspectionSessionId = options.flaInspection.videoSession(command.jobId, command.videoName);
+        if (!inspectionSessionId) {
+          reply(failure('NOT_FOUND', 'The video is not in the live FLA inspection.'));
+          return;
+        }
+        if ([...videoImports.values()].some(job => !job.result)) {
+          reply(failure('UNAVAILABLE', 'Another desktop FLA video import is running. Check its receipt first.'));
+          return;
+        }
+        if (videoImports.size >= FLA_VIDEO_RECEIPT_LIMIT) {
+          const oldest = videoImports.keys().next().value;
+          if (oldest !== undefined) videoImports.delete(oldest);
+        }
+        const job: VideoImportJob = { signature };
+        videoImports.set(command.operationId, job);
+        runVideoImport(readyWindow, command, inspectionSessionId, job);
+        reply(describeVideoJob(command.operationId, job));
+        return;
       }
       if (command.name === 'fla.sequence.import') {
         if (!options.flaInspection?.hasFrameSequence) {
@@ -480,7 +564,7 @@ export async function startDesktopAutomation(options: {
     const { requestId, projectRoot } = DesktopAutomationImportGrantSchema.parse(value);
     const request = pending.get(requestId);
     if (!request?.fileCommand || request.senderId !== event.sender.id ||
-        request.socket.destroyed || Date.now() >= request.deadlineMs) {
+        !request.socket || request.socket.destroyed || Date.now() >= request.deadlineMs) {
       throw new Error('No active desktop asset import request.');
     }
     const command = request.fileCommand;
@@ -501,6 +585,7 @@ export async function startDesktopAutomation(options: {
     options.ipcMain.removeListener(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, onReply);
     for (const { timer } of pending.values()) clearTimeout(timer);
     pending.clear();
+    videoImports.clear();
     options.flaInspection?.close();
     for (const socket of sockets) socket.destroy();
     server.close();
