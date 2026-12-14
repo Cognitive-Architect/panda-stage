@@ -2,6 +2,7 @@ export * from './asset';
 export * from './animation';
 export * from './audio';
 export * from './character';
+export * from './characterController';
 export * from './dialogue';
 export * from './importProvenance';
 export * from './flaGraphicStructure';

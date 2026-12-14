@@ -1,4 +1,7 @@
 import { CharacterBonePoseValuesSchema } from './characterBonePose';
+import {
+  CharacterControllerDefinitionSchema,
+} from './characterController';
 import { z } from 'zod';
 import { SubtitleStyleOverrideSchema } from './subtitle';
 import {
@@ -1153,6 +1156,10 @@ const AdaptivePartsCharacterCurrentSchema = AdaptivePartsCharacterV39Schema.safe
   riglessAppearance: RiglessCharacterAppearanceSchema.optional(),
   borrowedRig: BorrowedRigSchema.optional(),
   bodyPoses: bodyPoseLibrary(CharacterBodyPoseSchema),
+  controllers: z.array(CharacterControllerDefinitionSchema).max(64).refine(
+    (entries) => new Set(entries.map(({ id }) => id)).size === entries.length,
+    'Character controller IDs must be unique.',
+  ).optional(),
   importProvenance: ResourceImportProvenanceSchema.optional(),
   armChains: CharacterArmChainsSchema.optional(),
   bones: CharacterBonesSchema,

@@ -17,6 +17,11 @@ import { FlaGraphicInstanceTransformOverridesSchema } from './flaGraphicInstance
 import { CharacterPartInstanceVisualSchema, CharacterPartImageMappingSchema, SingleImageFramingSchema, RiglessCharacterAppearanceSchema, BorrowedRigSchema } from './character';
 import { CHARACTER_PART_MIN_SCALE, CHARACTER_PART_MAX_SCALE } from '../constants';
 import { CharacterActionEventSchema, CharacterPartAttachmentEventSchema } from './character-performance-event';
+import {
+  LayerControllerTrackSchema,
+  LayerControllerUnboundRangeSchema,
+  LayerControllerValueSchema,
+} from './characterController';
 export { CharacterPartInstanceVisualSchema };
 export type { CharacterPartInstanceVisual } from './character';
 
@@ -416,6 +421,10 @@ export const LayerSchema = z
     endEffectorLocks: CharacterEndEffectorLocksSchema.optional(),
     /** Sparse instance-only Bone base pose; rest topology belongs to the Character definition. */
     characterBoneBasePose: z.record(IdSchema, CharacterBonePoseValuesSchema).optional(),
+    /** Q60/Q61: Per-instance high-level controller base values, keyframed tracks & baked unbound ranges. */
+    controllerValues: z.record(IdSchema, LayerControllerValueSchema).optional(),
+    controllerTracks: z.array(LayerControllerTrackSchema).optional(),
+    controllerUnboundRanges: z.array(LayerControllerUnboundRangeSchema).optional(),
     /**
      * Optional bitmap pin-warp mesh (#1460, R-D / R06 prototype). Additive
      * per-Layer authoring data in layer-local image pixels; schema stays

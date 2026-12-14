@@ -35,6 +35,7 @@ import { LAYER_MAX_SCALE, LAYER_MIN_SCALE } from './constants';
 import { TIMELINE_FPS, frameTimeMs, isValidFrameTime, isValidSignedFrameTime } from './timeline/frame-grid';
 import { evaluateLayerMotionAtTime, type EvaluatedLayerMotion } from './evaluate-layer-motion';
 import { evaluateAnimationClipAtTime, evaluateAnimationEase, type EvaluatedAnimationValue } from './evaluate-animation-core';
+import { composeCharacterControllerValues } from './evaluate-character-controller';
 import {
   evaluateCompositeFacePoseAtTime,
   type EvaluatedCharacterNodePose,
@@ -1040,16 +1041,25 @@ export function evaluateShotAtTime(
         : clip?.adaptiveBasis || clip?.nodeBases
           ? shotMotionValues?.filter(({ target }) => target.kind !== 'layer')
           : undefined;
-      const animationValues = character?.mode === 'adaptive-parts' && layer.characterBoneBasePose
+      const baseAnimationValues = character?.mode === 'adaptive-parts' && layer.characterBoneBasePose
         ? composeCharacterBoneBasePoseValues(authoredAnimationValues ?? [], layer.id, character, layer.characterBoneBasePose)
         : authoredAnimationValues;
+      const controllerComposition = character?.mode === 'adaptive-parts' && character.controllers?.length
+        ? composeCharacterControllerValues(character, layer, timeMs, baseAnimationValues ?? [])
+        : undefined;
+      const animationValues = controllerComposition
+        ? (controllerComposition.values.length > 0 ? controllerComposition.values : baseAnimationValues)
+        : baseAnimationValues;
       const faceTransform =
         clip?.nodeBases
           ? evaluateCompositeFacePoseAtTime(project, layer, timeMs, animationValues) ??
             undefined
           : undefined;
+      const hasControllerDrivenBone = Boolean(
+        controllerComposition?.values.some((entry) => entry.target.kind === 'character-bone'),
+      );
       const characterBonePose =
-        (clip?.adaptiveBasis || layer.characterBoneBasePose) &&
+        (clip?.adaptiveBasis || layer.characterBoneBasePose || hasControllerDrivenBone) &&
         character?.mode === 'adaptive-parts' &&
         (character.bones?.length ?? 0) > 0
           ? evaluatedCharacterBonePoseList(
@@ -1099,7 +1109,10 @@ export function evaluateShotAtTime(
         ...(faceTransform ? { faceTransform } : {}),
         ...(characterBonePose?.length ? { characterBonePose } : {}),
         assetId: actionFrame?.frame.assetId ?? mouthOpenOverride?.assetId ?? preTrack.assetId ?? '',
-        currentExpressionId: preTrack.currentExpressionId,
+        currentExpressionId:
+          layerEvents.some((event) => event.type === 'expression' && event.startMs <= timeMs)
+            ? preTrack.currentExpressionId
+            : controllerComposition?.expressionId ?? preTrack.currentExpressionId,
         ...(activeCharacterAction ? { characterAction: activeCharacterAction } : {}),
         ...(layeredCharacterAction ? { layeredCharacterAction } : {}),
         mouthOverrideAssetId: mouthOpenOverride?.mouthOverrideAssetId ?? null,

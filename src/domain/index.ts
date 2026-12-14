@@ -49,6 +49,7 @@ export * from './character-part-animation';
 export { resolveCharacterPartAttachmentAtTime, resolveCharacterPartAttachmentsAtTime } from './character-part-instance';
 export { resolveCharacterPartInstanceVisualSelection, type CharacterPartInstanceDeformationIssue, type CharacterPartInstanceVisualSelection } from './character-part-instance-deformation';
 export * from './character-bone-pose';
+export * from './evaluate-character-controller';
 export * from './character-vector-skin';
 export * from './character-end-effector-lock';
 export * from './layer-animation';
