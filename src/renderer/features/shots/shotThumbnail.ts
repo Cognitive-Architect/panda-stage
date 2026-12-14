@@ -377,9 +377,14 @@ function loadImage(dataUrl: string): Promise<HTMLImageElement> {
   });
 }
 
-export async function createShotThumbnailDataUrl(
+export async function createShotThumbnailDataUrl(input: ShotThumbnailRequest): Promise<string> {
+  return (await createShotThumbnailCanvas(input)).toDataURL('image/png');
+}
+
+export async function createShotThumbnailCanvas(
   input: ShotThumbnailRequest,
-): Promise<string> {
+  exactPreview?: { viewport: { width: number; height: number }; load: (assetId: string) => Promise<HTMLImageElement> },
+): Promise<HTMLCanvasElement> {
   let model;
   try {
     model = buildEditorStageRenderModel(input.project, input.shot);
@@ -442,7 +447,16 @@ export async function createShotThumbnailDataUrl(
     }
   }
   const assets = [...assetsById.values()];
-  const imageEntries = await Promise.all(
+  const exactImages = exactPreview ? await Promise.all(
+    [...new Set(model.layers.flatMap(({ visual }) => [
+      ...visual.resources.required.map(resource => resource.assetId),
+      ...visual.parts.filter(part => part.visible !== false).flatMap(part => [
+        ...(part.assetId ? [part.assetId] : []),
+        ...(part.flaGraphic?.resourceAssetIds ?? []),
+      ]),
+    ]))].map(async assetId => [assetId, await exactPreview.load(assetId)] as const),
+  ) : null;
+  const imageEntries = exactImages ?? await Promise.all(
     assets.map(async (asset) => {
       try {
         const dataUrl = await readAssetThumbnail(
@@ -462,7 +476,7 @@ export async function createShotThumbnailDataUrl(
       }
     }),
   );
-  const structuredImageEntries = await Promise.all(
+  const structuredImageEntries = exactPreview ? [] : await Promise.all(
     [...structuredAssetsById.values()].map(async (asset) => {
       try {
         const dataUrl = await readAssetThumbnail(input.projectRoot, asset, true);
@@ -479,12 +493,13 @@ export async function createShotThumbnailDataUrl(
     throw new Error('Shot thumbnail canvas is unavailable.');
   }
   const canvas = document.createElement('canvas');
+  const viewport = exactPreview?.viewport ?? model;
   const scale = Math.min(
-    SHOT_THUMBNAIL_MAX_EDGE / model.width,
-    SHOT_THUMBNAIL_MAX_EDGE / model.height,
+    SHOT_THUMBNAIL_MAX_EDGE / viewport.width,
+    SHOT_THUMBNAIL_MAX_EDGE / viewport.height,
   );
-  canvas.width = Math.max(1, Math.round(model.width * scale));
-  canvas.height = Math.max(1, Math.round(model.height * scale));
+  canvas.width = Math.max(1, Math.round(viewport.width * scale));
+  canvas.height = Math.max(1, Math.round(viewport.height * scale));
   const context = canvas.getContext('2d');
   if (!context) throw new Error('Shot thumbnail canvas context is unavailable.');
 
@@ -504,8 +519,10 @@ export async function createShotThumbnailDataUrl(
     throw new Error('Shot thumbnail composite canvas context is unavailable.');
   }
 
-  context.fillStyle = '#111914';
-  context.fillRect(0, 0, canvas.width, canvas.height);
+  if (!exactPreview) {
+    context.fillStyle = '#111914';
+    context.fillRect(0, 0, canvas.width, canvas.height);
+  }
   const images = new Map([
     ...imageEntries,
     ...structuredImageEntries.filter(
@@ -548,6 +565,7 @@ export async function createShotThumbnailDataUrl(
           : null;
         const image = part.assetId ? images.get(part.assetId) : undefined;
         if (part.flaGraphic) {
+          if (!partStructuredCanvas && exactPreview) throw new ShotThumbnailSourceError('A required Graphic part could not be composed.');
           if (!partStructuredCanvas) continue;
         } else if (!image) {
           throw new ShotThumbnailSourceError(
@@ -616,7 +634,7 @@ export async function createShotThumbnailDataUrl(
     context.drawImage(compositeCanvas!, 0, 0);
     context.restore();
   }
-  return canvas.toDataURL('image/png');
+  return canvas;
 }
 
 export function requestShotThumbnail(

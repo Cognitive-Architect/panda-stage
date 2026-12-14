@@ -1,6 +1,7 @@
 import { executeDesktopFlaParts, readDesktopFlaPartsImportStatus } from './desktopAutomationFlaParts';
 import { executeDesktopFlaVideo } from './desktopAutomationFlaVideo';
 import { executeDesktopFlaGraphic } from './desktopAutomationFlaGraphic';
+import { readDesktopCharacterAppearance } from './desktopAutomationCharacterAppearance';
 import { readDesktopAnimationFrame, readDesktopAssetImage } from './desktopAutomationAssetImage';
 import { executeGenesisCompletionCommand } from './desktopAutomationCompletion';
 import { executeGenesisVisualCommand } from './desktopAutomationVisual';
@@ -146,8 +147,9 @@ export function useDesktopAutomation(state: EditorState): void {
     window.addEventListener('drop', onDragEnd, true);
     window.addEventListener('blur', onBlur);
     const unsubscribe = bridge.onRequest(request => {
-      if (request.command.name === 'asset.image.read' || request.command.name === 'animation.frame.read') {
+      if (request.command.name === 'asset.image.read' || request.command.name === 'animation.frame.read' || request.command.name === 'character.appearance.read') {
         const read = request.command.name === 'asset.image.read' ? readDesktopAssetImage(request, request.command, window.pandaStage.assets)
+          : request.command.name === 'character.appearance.read' ? readDesktopCharacterAppearance(request, request.command, window.pandaStage.assets)
           : readDesktopAnimationFrame(request, request.command, window.pandaStage.assets);
         void read.then(result => {
           if (!disposed) bridge.respond({ requestId: request.requestId, result });

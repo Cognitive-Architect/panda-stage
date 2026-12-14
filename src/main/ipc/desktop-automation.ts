@@ -61,6 +61,8 @@ function commandAvailability(name: string, context: EditorAvailability, flaAvail
     : { status: 'conditional', reason: 'PROJECT_SUMMARY_ONLY' };
   if (name === 'state') return context.hasProject ? { status: 'available' }
     : { status: 'blocked', reason: 'NO_PROJECT' };
+  if (name === 'character.appearance.read') return context.hasProject ? { status: 'conditional', reason: 'CHARACTER_VISUAL_REQUIRED' }
+    : { status: 'blocked', reason: 'NO_PROJECT' };
   if (name === 'animation.frame.read') return context.hasProject ? { status: 'conditional', reason: 'ANIMATION_FRAME_REQUIRED' }
     : { status: 'blocked', reason: 'NO_PROJECT' };
   if (name === 'asset.image.read') return context.hasProject ? { status: 'conditional', reason: 'IMAGE_OR_VIDEO_SAMPLE_REQUIRED' }
@@ -104,7 +106,7 @@ function commandAvailability(name: string, context: EditorAvailability, flaAvail
 
 function describeCommand(name: string, context: EditorAvailability, flaAvailable: boolean, exportAvailable: boolean, libraryPreviewAvailable: boolean) {
   const discovery = discoveryNames.has(name);
-  const category = discovery ? 'discovery' : (name === 'state' || name === 'query' || name === 'asset.image.read' || name === 'animation.frame.read' || name === 'motion-preset.list' || name === 'fla.video.import.status' || isLibraryCommand(name)) ? 'read'
+  const category = discovery ? 'discovery' : (name === 'state' || name === 'query' || name === 'asset.image.read' || name === 'animation.frame.read' || name === 'character.appearance.read' || name === 'motion-preset.list' || name === 'fla.video.import.status' || isLibraryCommand(name)) ? 'read'
     : isFlaInspectionCommand(name) ? 'inspection'
     : desktopExportNames.has(name) ? 'export'
     : projectLifecycleNames.has(name) ? 'lifecycle'

@@ -14,7 +14,7 @@ async function canvasPngBytes(canvas: HTMLCanvasElement): Promise<Uint8Array> {
   return new Uint8Array(await blob.arrayBuffer());
 }
 
-async function decodeCanvasImage(
+export async function decodeCanvasImage(
   bytes: Uint8Array,
   mimeType: string,
 ): Promise<HTMLImageElement> {
