@@ -382,7 +382,8 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       return outcome(current.revision, { command: command.name, ...change.value });
     }
     if (command.name === 'action.edit') {
-      const change = editorProjectStore.editProjectWithResult(project => applyDesktopAction(project, command), '编辑角色动作');
+      const change = editorProjectStore.editProjectWithResult<ReturnType<typeof applyDesktopAction>['value']>(
+        project => applyDesktopAction(project, command), '编辑角色动作');
       return outcome(current.revision, { command: command.name, ...change.value });
     }
     if (command.name === 'action.source.edit') {
