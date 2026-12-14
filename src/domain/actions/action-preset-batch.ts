@@ -3,6 +3,7 @@ import { evaluateLayerPreTrackState, evaluateShotAtTime } from '../evaluate-shot
 import { invertAffineMatrix } from '../../shared/affine-matrix';
 import { evaluatedLayerWorldMatrix, resolveLayerParentBindingAtTime } from '../layer-parent-space';
 import type { Layer, Project, Shot, TimelineEvent } from '../models';
+import type { ScopedLayerAddress } from '../services/SemanticSelectionService';
 import { ShotService } from '../services/ShotService';
 import { validatePresetApplication } from '../validators/timelineEventValidator';
 import { ACTION_PRESET_BY_ID, type ActionPresetId } from './ActionPreset';
@@ -14,6 +15,8 @@ export interface ActionPresetBatchInput {
   layerIds: readonly string[];
   presetId: ActionPresetId;
   params?: CreatePresetEventsParams;
+  /** Optional per-target stagger interval in ms (`startMs + index * staggerMs`, Q20). */
+  staggerMs?: number;
   conflict?: 'preserve' | 'replace';
   extendShot?: boolean;
 }
@@ -244,32 +247,38 @@ export function transformActionPresetBatchApplication(
   const preset = ACTION_PRESET_BY_ID[input.presetId];
   const startMs = Math.round(input.params?.startMs ?? 0);
   const durationMs = Math.round(input.params?.durationMs ?? preset.defaultDurationMs);
-  const endMs = startMs + durationMs;
-  if (!Number.isSafeInteger(startMs) || !Number.isSafeInteger(endMs) || startMs < 0 || durationMs <= 0) {
-    return failure(['请使用合法的动作起点和正时长。']);
+  const staggerMs = Math.round(input.staggerMs ?? 0);
+  if (!Number.isSafeInteger(startMs) || !Number.isSafeInteger(durationMs) || !Number.isSafeInteger(staggerMs) || startMs < 0 || durationMs <= 0 || staggerMs < 0) {
+    return failure(['请使用合法的动作起点、正时长与非负错峰间隔。']);
   }
-  if (!input.layerIds.length) return failure(['请选择要应用动作的图层。']);
-  if (endMs > shot.durationMs && !input.extendShot) {
-    return failure([`动作到 ${endMs}ms 结束，请调整时间或明确延长镜头。`], endMs);
+  const uniqueLayerIds = [...new Set(input.layerIds)];
+  if (!uniqueLayerIds.length) return failure(['请选择要应用动作的图层。']);
+  const slotIndexByLayerId = new Map(uniqueLayerIds.map((id, index) => [id, index]));
+  const maxEndMs = startMs + Math.max(0, uniqueLayerIds.length - 1) * staggerMs + durationMs;
+  if (maxEndMs > shot.durationMs && !input.extendShot) {
+    return failure([`动作到 ${maxEndMs}ms 结束，请调整时间或明确延长镜头。`], maxEndMs);
   }
   let working = project;
-  if (endMs > shot.durationMs) {
+  if (maxEndMs > shot.durationMs) {
     try {
-      working = new ShotService().setDuration(project, shot.id, endMs);
+      working = new ShotService().setDuration(project, shot.id, maxEndMs);
     } catch (error) {
       return failure([error instanceof Error ? error.message : '无法延长镜头。']);
     }
   }
   const baseShot = working.shots.find(({ id }) => id === shot.id)!;
   const property = propertyOfType(preset.eventType);
-  const params = { ...input.params, startMs, durationMs };
   const newEvents: TimelineEvent[] = [];
   let retained = baseShot.timelineEvents;
   const failLayer = (layerId: string, name: string, code: ActionPresetBatchSkip['code'], reason: string) =>
     skipped.push({ layerId, name, code, reason });
   const targetOrder = input.presetId === 'move-to'
-    ? orderMoveTargets(baseShot, input.layerIds, endMs) : new Set(input.layerIds);
+    ? orderMoveTargets(baseShot, uniqueLayerIds, maxEndMs) : uniqueLayerIds;
   for (const layerId of targetOrder) {
+    const slotIndex = slotIndexByLayerId.get(layerId) ?? 0;
+    const targetStartMs = startMs + slotIndex * staggerMs;
+    const targetEndMs = targetStartMs + durationMs;
+    const params = { ...input.params, startMs: targetStartMs, durationMs };
     const layer = baseShot.layers.find(({ id }) => id === layerId);
     if (!layer) {
       failLayer(layerId, '已删除图层', 'missing', '图层已不存在。');
@@ -283,11 +292,11 @@ export function transformActionPresetBatchApplication(
       failLayer(layerId, layer.name, 'incompatible', '背景图层不能应用动作预设。');
       continue;
     }
-    if (hasRootTrackConflict(layer, property, startMs, endMs)) {
+    if (hasRootTrackConflict(layer, property, targetStartMs, targetEndMs)) {
       failLayer(layerId, layer.name, 'conflict', '区间内有同属性运动轨道，请调整时间或在时间轴编辑原轨道。');
       continue;
     }
-    const overlaps = baseShot.timelineEvents.filter((event) => eventConflicts(event, layerId, property, startMs, endMs));
+    const overlaps = baseShot.timelineEvents.filter((event) => eventConflicts(event, layerId, property, targetStartMs, targetEndMs));
     if (overlaps.length && input.conflict !== 'replace') {
       failLayer(layerId, layer.name, 'conflict', '已保留同属性动作；可改时或明确替换本区间。');
       continue;
@@ -340,4 +349,94 @@ export function transformActionPresetBatchApplication(
   } catch (error) {
     return failure([error instanceof Error ? error.message : '无法保存动作。']);
   }
+}
+
+export interface ScopedActionPresetBatchInput {
+  readonly targets: readonly ScopedLayerAddress[];
+  readonly presetId: ActionPresetId;
+  readonly params?: CreatePresetEventsParams;
+  readonly staggerMs?: number;
+  readonly conflict?: 'preserve' | 'replace';
+  readonly extendShot?: boolean;
+}
+
+export type ScopedActionPresetBatchResult =
+  | {
+      readonly ok: true;
+      readonly project: Project;
+      readonly label: string;
+      readonly appliedTargets: readonly ScopedLayerAddress[];
+      readonly eventIds: readonly string[];
+      readonly skipped: readonly (ActionPresetBatchSkip & { readonly shotId: string })[];
+    }
+  | {
+      readonly ok: false;
+      readonly errors: readonly string[];
+      readonly skipped: readonly (ActionPresetBatchSkip & { readonly shotId: string })[];
+    };
+
+/**
+ * Q20/Q23: Applies an action preset across explicit multi-shot `{ shotId, layerId }`
+ * targets on ONE candidate Project so cross-shot batch action commits in one History entry.
+ */
+export function transformScopedActionPresetBatch(
+  project: Project,
+  input: ScopedActionPresetBatchInput,
+): ScopedActionPresetBatchResult {
+  if (input.targets.length === 0) {
+    return { ok: false, errors: ['请选择要应用动作的目标图层。'], skipped: [] };
+  }
+  const byShot = new Map<string, string[]>();
+  for (const target of input.targets) {
+    const list = byShot.get(target.shotId) ?? [];
+    if (!list.includes(target.layerId)) list.push(target.layerId);
+    byShot.set(target.shotId, list);
+  }
+
+  let working = project;
+  const appliedTargets: ScopedLayerAddress[] = [];
+  const eventIds: string[] = [];
+  const skipped: Array<ActionPresetBatchSkip & { readonly shotId: string }> = [];
+  const errors: string[] = [];
+
+  for (const [shotId, layerIds] of byShot.entries()) {
+    const result = transformActionPresetBatchApplication(working, {
+      shotId,
+      layerIds,
+      presetId: input.presetId,
+      params: input.params,
+      staggerMs: input.staggerMs,
+      conflict: input.conflict,
+      extendShot: input.extendShot,
+    });
+    for (const skip of result.skipped) {
+      skipped.push({ ...skip, shotId });
+    }
+    if (result.ok) {
+      working = result.project;
+      for (const layerId of result.appliedLayerIds) {
+        appliedTargets.push({ shotId, layerId });
+      }
+      eventIds.push(...result.eventIds);
+    } else {
+      errors.push(...result.errors);
+    }
+  }
+
+  if (appliedTargets.length === 0) {
+    return {
+      ok: false,
+      errors: errors.length > 0 ? errors : ['没有可应用的动作目标。'],
+      skipped,
+    };
+  }
+
+  return {
+    ok: true,
+    project: working,
+    label: `跨镜头应用动作预设：${ACTION_PRESET_BY_ID[input.presetId].label}`,
+    appliedTargets,
+    eventIds,
+    skipped,
+  };
 }

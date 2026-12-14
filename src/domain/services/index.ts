@@ -36,3 +36,4 @@ export * from './ProjectResourceImportReuse';
 
 export * from './CreativeIntentService';
 export * from './SemanticSelectionService';
+export * from './BatchLayerEditService';

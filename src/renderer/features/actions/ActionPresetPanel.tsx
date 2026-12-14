@@ -64,6 +64,11 @@ export function ActionPresetPanel({ onPreview, compact = false, query = '', name
     selectionStore.getSelectedLayerId,
     selectionStore.getSelectedLayerId,
   );
+  const selectedLayerIds = useSyncExternalStore(
+    selectionStore.subscribe,
+    selectionStore.getSelectedLayerIds,
+    selectionStore.getSelectedLayerIds,
+  );
   const shotId = useSyncExternalStore(
     shotStore.subscribe,
     shotStore.getCurrentShotId,
@@ -140,6 +145,36 @@ export function ActionPresetPanel({ onPreview, compact = false, query = '', name
   const runPreset = (id: ActionPresetId, params: CreatePresetEventsParams, preview = false): void => {
     if (!targetIsCurrent() || formTarget !== target || activePresetId !== id) {
       setStatus('目标已变更，请重新打开动作参数。');
+      return;
+    }
+    // Q20: When multiple layers are selected in the unified selection, consume
+    // the formal batch action service directly without requiring a second picker.
+    if (shotId && selectedLayerIds.length > 1) {
+      const batchRequest = {
+        shotId,
+        projectInstanceId: instanceId ?? undefined,
+        layerIds: selectedLayerIds,
+        presetId: id,
+        params,
+      };
+      if (preview) {
+        const draft = actionPresetStore.previewBatch(batchRequest);
+        if (draft.ok) {
+          setStatus('');
+          onPreview?.(draft.project);
+        } else {
+          setStatus(draft.errors?.join('；') ?? '无法预览此批量动作。');
+        }
+        return;
+      }
+      const batchResult = actionPresetStore.applyBatch(batchRequest);
+      if (batchResult.ok) {
+        const skippedNote = batchResult.skipped.length > 0 ? `（跳过 ${batchResult.skipped.length} 项）` : '';
+        setStatus(compact ? '' : `已批量应用：${presetById(id).label}（${batchResult.appliedLayerIds.length} 项${skippedNote}）`);
+        setActivePresetId(null);
+      } else {
+        setStatus(batchResult.errors?.join('；') ?? '批量应用失败。');
+      }
       return;
     }
     if (preview) {

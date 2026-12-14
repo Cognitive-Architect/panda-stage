@@ -2,7 +2,8 @@ import { useCallback, useContext, useLayoutEffect, useMemo, useRef, useState } f
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { selectionStore } from '../../stores/selectionStore';
 import { shotStore } from '../../stores/shotStore';
-import { Plus } from 'lucide-react';
+import { Eye, EyeOff, Plus } from 'lucide-react';
+import { applyScopedBatchPropertyEdit } from '../../../domain';
 import { Button, DecorativeIcon } from '../../ui';
 import { InspectorNumericFields, NumericField } from '../../ui/NumericField';
 import { timelineUiStore } from '../timeline/timelineUiStore';
@@ -101,6 +102,12 @@ export function BatchPropertyControls({
   const selected = shot?.layers.filter(layer => ids.includes(layer.id)) ?? [];
   const lockedCount = selected.filter(layer => layer.locked).length;
   const showAutoKey = selected.some(layer => !layer.locked && isSupportedLayerMotionLayer(snapshot.project, shot, layer));
+  const visibilityEligible = selected.filter(
+    layer => !layer.locked && layer.id !== shot?.backgroundLayerId && layer.source.kind !== 'control',
+  );
+  const allVisible = visibilityEligible.length > 0 && visibilityEligible.every(layer => layer.visible);
+  const allHidden = visibilityEligible.length > 0 && visibilityEligible.every(layer => !layer.visible);
+  const mixedVisible = visibilityEligible.length > 0 && !allVisible && !allHidden;
 
   const transformScopes = [...new Set(rows.filter(row => row.property !== 'opacity').map(row => row.scopeLabel))];
   const sharedScope = transformScopes.length === 1 ? transformScopes[0] : undefined;
@@ -138,6 +145,36 @@ export function BatchPropertyControls({
       )}
       {rows.length === 0 ? <p className="batch-property-note">当前选区在此帧没有可共同编辑的属性。</p> : (
         <InspectorNumericFields.Provider value={true}>
+          {visibilityEligible.length > 0 ? (
+            <div className="batch-property-row" data-testid="batch-property-row-visible">
+              <label>可见性</label>
+              <Button
+                type="button"
+                variant="secondary"
+                disabled={suspended}
+                data-testid="batch-property-visible-toggle"
+                onClick={() => {
+                  if (!isLive()) return;
+                  clearPreview();
+                  const nextVisible = !allVisible;
+                  const result = applyScopedBatchPropertyEdit(
+                    snapshot.project,
+                    visibilityEligible.map((layer) => ({ shotId, layerId: layer.id })),
+                    { visible: nextVisible },
+                  );
+                  if (result.project !== snapshot.project) {
+                    editorProjectStore.updateProject(
+                      result.project,
+                      nextVisible ? '批量显示图层' : '批量隐藏图层',
+                    );
+                  }
+                }}
+              >
+                <DecorativeIcon icon={allHidden ? EyeOff : Eye} size={14} />
+                {mixedVisible ? '混合（点击全部显示）' : allVisible ? '全部可见' : '全部隐藏'}
+              </Button>
+            </div>
+          ) : null}
           {rows.map(row => {
             const { property, value, editableCount, min, max, minDelta, maxDelta, scopeLabel } = row;
             const { label, unit } = fields[property];

@@ -47,6 +47,29 @@ export interface AssetDeleteOperation {
   cleanupResidualPaths: string[];
 }
 
+export interface BatchAssetDeleteRequest {
+  projectRoot: string;
+  project: Project;
+  baseRevision: number;
+  assetIds: readonly string[];
+}
+
+export interface BatchAssetDeleteSkip {
+  readonly assetId: string;
+  readonly code: 'not-found' | 'referenced' | 'shared-file';
+  readonly reason: string;
+  readonly references?: AssetReference[];
+}
+
+export interface BatchAssetDeleteOperation {
+  readonly project: Project;
+  readonly baseRevision: number;
+  readonly savedRevision: number;
+  readonly deletedAssetIds: readonly string[];
+  readonly skipped: readonly BatchAssetDeleteSkip[];
+  readonly cleanupResidualPaths: readonly string[];
+}
+
 interface AssetDeleteErrorDetails extends ErrorOptions {
   references?: AssetReference[];
   currentProject?: Project;
@@ -308,6 +331,250 @@ export class AssetDeleteService {
         { cause: error },
       );
     }
+  }
+
+  /**
+   * Q21/Q23/U03: Atomically deletes multiple unreferenced assets inside ONE
+   * Project transaction, ONE file staging/rollback envelope, and ONE saved
+   * revision. Referenced or shared-with-kept assets are skipped with explicit
+   * reasons rather than aborted mid-loop.
+   */
+  async deleteAssetsBatch(
+    request: BatchAssetDeleteRequest,
+  ): Promise<BatchAssetDeleteOperation> {
+    const uniqueIds = [...new Set(request.assetIds)];
+    const firstId = uniqueIds[0] ?? 'batch';
+    if (uniqueIds.length === 0) {
+      return {
+        project: request.project,
+        baseRevision: request.baseRevision,
+        savedRevision: request.baseRevision,
+        deletedAssetIds: [],
+        skipped: [],
+        cleanupResidualPaths: [],
+      };
+    }
+
+    const compatRequest: AssetDeleteRequest = {
+      projectRoot: request.projectRoot,
+      project: request.project,
+      baseRevision: request.baseRevision,
+      assetId: firstId,
+    };
+
+    return this.projectService.transact(
+      request.projectRoot,
+      async (transaction) => {
+        if (transaction.existingDocument.project.id !== request.project.id) {
+          throw new AssetDeleteServiceError(
+            'ASSET_DELETE_PROJECT_MISMATCH',
+            transaction.projectRoot,
+            firstId,
+            '磁盘上的项目与当前打开项目不是同一个项目。',
+          );
+        }
+        const current = this.assertCurrentRevision(compatRequest);
+        const skipped: BatchAssetDeleteSkip[] = [];
+        const candidates: Asset[] = [];
+
+        for (const assetId of uniqueIds) {
+          const asset = current.project.assets.find((item) => item.id === assetId);
+          if (!asset) {
+            skipped.push({
+              assetId,
+              code: 'not-found',
+              reason: '当前项目中找不到该素材。',
+            });
+            continue;
+          }
+          const references = scanAssetReferences(current.project, asset.id);
+          if (references.length > 0) {
+            skipped.push({
+              assetId: asset.id,
+              code: 'referenced',
+              reason: `素材“${asset.name}”仍被 ${references.length} 处内容使用，已保留。`,
+              references,
+            });
+            continue;
+          }
+          candidates.push(asset);
+        }
+
+        // Verify shared file paths against assets that will remain in the project.
+        const candidateIds = new Set(candidates.map((asset) => asset.id));
+        const keptAssets = current.project.assets.filter(
+          (asset) => !candidateIds.has(asset.id),
+        );
+        const deletable: Asset[] = [];
+        for (const asset of candidates) {
+          const assetPath = this.resolveAssetPath(transaction.projectRoot, asset);
+          const sharedWithKept = keptAssets.some(
+            (kept) =>
+              path.relative(assetPath, path.resolve(transaction.projectRoot, kept.relativePath)) === '',
+          );
+          if (sharedWithKept) {
+            skipped.push({
+              assetId: asset.id,
+              code: 'shared-file',
+              reason: `素材“${asset.name}”与保留素材共享同一磁盘文件，已跳过。`,
+            });
+            continue;
+          }
+          deletable.push(asset);
+        }
+
+        if (deletable.length === 0) {
+          return {
+            project: current.project,
+            baseRevision: request.baseRevision,
+            savedRevision: request.baseRevision,
+            deletedAssetIds: [],
+            skipped,
+            cleanupResidualPaths: [],
+          };
+        }
+
+        const deletableIdSet = new Set(deletable.map((asset) => asset.id));
+        const finalKeptAssets = current.project.assets.filter(
+          (asset) => !deletableIdSet.has(asset.id),
+        );
+
+        const staged: StagedAssetDeleteFile[] = [];
+        const stagedPaths = new Set<string>();
+        try {
+          const canonicalRoot = await realpath(transaction.projectRoot);
+          for (const asset of deletable) {
+            const assetPath = this.resolveAssetPath(transaction.projectRoot, asset);
+            if (!stagedPaths.has(assetPath)) {
+              await this.assertNativeDeletePath(transaction.projectRoot, canonicalRoot, assetPath, true);
+              const entry = await this.fileSystem.stage(assetPath, 'asset', true);
+              if (entry) {
+                staged.push(entry);
+                stagedPaths.add(assetPath);
+              }
+            }
+            const candidateThumbnail = finalKeptAssets.some(
+              (kept) => kept.sha256 === asset.sha256,
+            )
+              ? null
+              : this.thumbnailPath(transaction.projectRoot, asset);
+            if (candidateThumbnail && !stagedPaths.has(candidateThumbnail)) {
+              const ok = await this.assertNativeDeletePath(
+                transaction.projectRoot,
+                canonicalRoot,
+                candidateThumbnail,
+                false,
+              );
+              if (ok) {
+                const thumbEntry = await this.fileSystem.stage(
+                  candidateThumbnail,
+                  'thumbnail',
+                  false,
+                );
+                if (thumbEntry) {
+                  staged.push(thumbEntry);
+                  stagedPaths.add(candidateThumbnail);
+                }
+              }
+            }
+          }
+        } catch (error) {
+          const residualPaths = await this.fileSystem.rollback(staged);
+          if (residualPaths.length > 0) {
+            throw new AssetDeleteServiceError(
+              'ASSET_DELETE_ROLLBACK_FAILED',
+              transaction.projectRoot,
+              firstId,
+              '批量删除准备失败，且部分文件未能恢复。',
+              { cause: error, residualPaths },
+            );
+          }
+          throw new AssetDeleteServiceError(
+            'ASSET_DELETE_FAILED',
+            transaction.projectRoot,
+            firstId,
+            '批量删除素材准备失败，项目与文件未变化。',
+            { cause: error },
+          );
+        }
+
+        const validateAllCommitSnapshots = (): void => {
+          for (const asset of deletable) {
+            this.assertCommitSnapshot(compatRequest, asset.id);
+          }
+        };
+
+        try {
+          await this.beforeCommitValidation?.();
+          validateAllCommitSnapshots();
+        } catch (error) {
+          const residualPaths = await this.fileSystem.rollback(staged);
+          if (residualPaths.length > 0) {
+            throw new AssetDeleteServiceError(
+              'ASSET_DELETE_ROLLBACK_FAILED',
+              transaction.projectRoot,
+              firstId,
+              '批量删除校验失败，且部分文件未能恢复。',
+              { cause: error, residualPaths },
+            );
+          }
+          if (error instanceof AssetDeleteServiceError) throw error;
+          throw new AssetDeleteServiceError(
+            'ASSET_DELETE_FAILED',
+            transaction.projectRoot,
+            firstId,
+            '批量删除提交校验失败，文件已恢复。',
+            { cause: error },
+          );
+        }
+
+        const nextProject = ProjectSchema.parse({
+          ...current.project,
+          assets: finalKeptAssets,
+          updatedAt: this.now().toISOString(),
+        });
+        const savedRevision = request.baseRevision + 1;
+        let saved;
+        try {
+          saved = await transaction.save(
+            nextProject,
+            savedRevision,
+            validateAllCommitSnapshots,
+          );
+        } catch (error) {
+          const residualPaths = await this.fileSystem.rollback(staged);
+          if (residualPaths.length > 0) {
+            throw new AssetDeleteServiceError(
+              'ASSET_DELETE_ROLLBACK_FAILED',
+              transaction.projectRoot,
+              firstId,
+              '批量删除保存失败，且部分文件未能恢复。',
+              { cause: error, residualPaths },
+            );
+          }
+          const commitError =
+            error instanceof AtomicWriteCommitRejectedError ? error.cause : error;
+          if (commitError instanceof AssetDeleteServiceError) throw commitError;
+          throw new AssetDeleteServiceError(
+            'ASSET_DELETE_FAILED',
+            transaction.projectRoot,
+            firstId,
+            '批量删除保存项目失败，文件已恢复。',
+            { cause: error },
+          );
+        }
+
+        const cleanupResidualPaths = await this.fileSystem.finalize(staged);
+        return {
+          project: saved.project,
+          baseRevision: request.baseRevision,
+          savedRevision,
+          deletedAssetIds: deletable.map((asset) => asset.id),
+          skipped,
+          cleanupResidualPaths,
+        };
+      },
+    );
   }
 
   private assertCurrentRevision(
