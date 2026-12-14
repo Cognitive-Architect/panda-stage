@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -50,6 +50,7 @@ interface Harness {
   projectRoot: string;
   project: Project;
   stop: ReturnType<typeof vi.fn>;
+  track: ReturnType<typeof vi.fn>;
   ignore: ReturnType<typeof vi.fn>;
   failNextStop: (fail: boolean) => void;
 }
@@ -86,6 +87,10 @@ async function createHarness(): Promise<Harness> {
     await autosave.stop(root);
     return { ok: true as const };
   });
+  const track = vi.fn(async (request: Parameters<ProjectSessionApi['track']>[0]) => {
+    autosave.track(request);
+    return { ok: true as const };
+  });
   const api: ProjectSessionApi = {
     open: vi.fn(async (root: string) => ({
       ok: true as const,
@@ -98,10 +103,7 @@ async function createHarness(): Promise<Harness> {
       },
     })),
     openRecent: vi.fn(),
-    track: vi.fn(async (request) => {
-      autosave.track(request);
-      return { ok: true as const };
-    }),
+    track,
     stop,
     detect: vi.fn(async () => ({
       ok: true as const,
@@ -119,6 +121,7 @@ async function createHarness(): Promise<Harness> {
     projectRoot,
     project: created.project,
     stop,
+    track,
     ignore,
     failNextStop: (fail: boolean) => {
       stopFails = fail;
@@ -155,11 +158,14 @@ describe('in-app close project lifecycle', () => {
     );
     expect(beforeClose?.project.name).toBe('未保存的项目名');
 
+    harness.track.mockClear();
     const snapshot = await harness.controller.closeProject();
 
     // Exactly one Main Process call: stop autosave tracking.
     expect(harness.stop).toHaveBeenCalledTimes(1);
     expect(harness.stop).toHaveBeenCalledWith(harness.projectRoot);
+    expect(harness.track).not.toHaveBeenCalled();
+    expect(harness.autosave.getProjectSnapshot(harness.projectRoot)).toBeNull();
     expect(snapshot).toEqual({
       trackedProjectRoot: null,
       recoveryCandidate: null,
@@ -251,6 +257,48 @@ describe('in-app close project lifecycle', () => {
     harness.failNextStop(false);
     await harness.controller.closeProject();
     expect(harness.store.getSnapshot()).toBeNull();
+  });
+
+  it('restores autosave without clearing the draft or recovery if the guarded close goes stale after stop', async () => {
+    const harness = await createHarness();
+    await harness.controller.switchProject(harness.projectRoot);
+    harness.store.updateProject(dirtyProject(harness.project, '关闭前恢复草稿'));
+    const before = harness.store.getSnapshot()!;
+    harness.autosave.update(before);
+    await harness.autosave.tick(harness.projectRoot);
+    const recovery = await harness.recoveryService.detectLatest(harness.projectRoot, harness.project);
+    if (!recovery) throw new Error('Expected a real recovery file before closing');
+    const originalRecovery = await readFile(recovery.recoveryFilePath);
+    const instanceId = harness.store.getProjectInstanceId();
+    harness.track.mockClear();
+
+    harness.stop.mockImplementationOnce(async (root: string) => {
+      await harness.autosave.stop(root);
+      expect(harness.autosave.getProjectSnapshot(root)).toBeNull();
+      harness.store.updateProject(dirtyProject(harness.project, '自动保存停止后的新编辑'));
+      return { ok: true as const };
+    });
+    const check = vi.fn(() => {
+      if (harness.store.getSnapshot()?.revision !== before.revision) {
+        throw new Error('stale close revision');
+      }
+    });
+
+    await expect(harness.controller.closeProject(check)).rejects.toThrow('stale close revision');
+
+    expect(check).toHaveBeenCalledTimes(2);
+    expect(harness.track).toHaveBeenCalledTimes(1);
+    expect(harness.store.getProjectInstanceId()).toBe(instanceId);
+    const live = harness.store.getSnapshot();
+    expect(live).toMatchObject({ project: { name: '自动保存停止后的新编辑' }, dirty: true });
+    expect(harness.controller.getSnapshot().trackedProjectRoot).toBe(harness.projectRoot);
+    expect(harness.autosave.getProjectSnapshot(harness.projectRoot)).toMatchObject({
+      project: { name: '自动保存停止后的新编辑' },
+      dirty: true,
+      revision: live?.revision,
+      openInstanceId: instanceId,
+    });
+    expect(await readFile(recovery.recoveryFilePath)).toEqual(originalRecovery);
   });
 
   it('reports a distinct error code for a failed close', async () => {

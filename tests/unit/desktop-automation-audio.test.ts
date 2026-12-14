@@ -1,0 +1,258 @@
+import { afterEach, expect, it } from 'vitest';
+import { DialogueService, LayerService, ProjectSchema, ShotService, type Project } from '../../src/domain';
+import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
+import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { shotStore } from '../../src/renderer/stores/shotStore';
+import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
+import { buildProject, IDS } from './domain/testProject';
+
+const sessionId = '14100000-0000-4000-8000-000000000001';
+const requestId = '14100000-0000-4000-8000-000000000002';
+const assetId = '14100000-0000-4000-8000-000000000003';
+
+function run(command: unknown) {
+  return executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+    requestId, sessionId, appVersion: '0.1.0', deadlineMs: Date.now() + 5000, command,
+  }), () => false);
+}
+
+function fixture() {
+  const project = buildProject();
+  return ProjectSchema.parse({ ...project, assets: [...project.assets, {
+    id: assetId, name: '现有声音', kind: 'audio', relativePath: 'assets/audio.wav',
+    mimeType: 'audio/wav', durationMs: 2000, metadata: { status: 'ready', warnings: [] },
+  }] });
+}
+
+function open(project: Project, shotId: string) {
+  editorProjectStore.open('C:/tmp/cli-audio.pandastage', project);
+  shotStore.select(IDS.shot);
+  const current = run({ name: 'state' });
+  if (!current.ok) throw new Error(current.message);
+  return (command: Record<string, unknown>) => run({
+    session: current.data.session, shotId, expectedRevision: editorProjectStore.getSnapshot()!.revision, ...command,
+  });
+}
+
+afterEach(() => { editorProjectStore.clear(); });
+
+it('places, moves, trims and adjusts the native standalone clip in the addressed Shot, with real Undo/Redo', () => {
+  const project = new ShotService().create(fixture(), { name: '目标', durationMs: 3000 });
+  const target = project.shots.at(-1)!;
+  const command = open(project, target.id);
+  const start = editorProjectStore.getSnapshot()!;
+  const placed = command({ name: 'audio.place', assetId, role: 'bgm', startMs: 1100, endMs: 5000, offsetMs: 300, title: '背景音乐' });
+  if (!placed.ok) throw new Error(placed.message);
+  const clipId = placed.data.clipId;
+  expect(placed.data).toMatchObject({ changed: true, dirty: true, revision: start.revision + 1, shotId: target.id, clipId,
+    assetId, role: 'bgm', title: '背景音乐', startMs: 1100, endMs: 2800, offsetMs: 300, volume: 1 });
+  const update = (edit: Record<string, unknown>) => command({ name: 'audio.edit', clipId, edit });
+  const afterPlacement = editorProjectStore.getSnapshot();
+
+  expect(command({ name: 'audio.edit', clipId, expectedRevision: start.revision, edit: { kind: 'volume', volume: 0.3 } }))
+    .toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+  expect(editorProjectStore.getSnapshot()).toBe(afterPlacement);
+  expect(update({ kind: 'trim-start', startMs: 1500 })).toMatchObject({ ok: true, data: { startMs: 1500, endMs: 2800, offsetMs: 700 } });
+  expect(update({ kind: 'trim-end', endMs: 2600 })).toMatchObject({ ok: true, data: { startMs: 1500, endMs: 2600, offsetMs: 700 } });
+  expect(update({ kind: 'move', startMs: 2800 })).toMatchObject({ ok: true, data: { startMs: 1900, endMs: 3000, offsetMs: 700 } });
+  expect(update({ kind: 'volume', volume: 1.5 })).toMatchObject({ ok: true, data: { clipId, volume: 1.5 } });
+  expect(update({ kind: 'volume', volume: 1.5 })).toMatchObject({ ok: true, data: { changed: false, revision: start.revision + 5 } });
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(5);
+  expect(shotStore.getCurrentShotId()).toBe(IDS.shot);
+  expect(editorProjectStore.getSnapshot()!.project.shots[0]).toEqual(project.shots[0]);
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(editorProjectStore.getSnapshot()!.project.shots.at(-1)!.audioClips[0]!.volume).toBe(1);
+  expect(editorProjectStore.redo()).toBe(true);
+  expect(editorProjectStore.getSnapshot()!.project.shots.at(-1)!.audioClips[0]).toMatchObject({ id: clipId, volume: 1.5 });
+});
+
+it('cannot mutate dialogue-bound audio, use pending-deletion or invalid assets, or bypass the editor lock', () => {
+  const service = new DialogueService();
+  let project = service.create(fixture(), { shotId: IDS.shot, speakerType: 'narrator', pointTimeMs: 200, text: '配音' });
+  const dialogueId = project.shots[0]!.dialogues[0]!.id;
+  project = service.setTiming(project, { shotId: IDS.shot, dialogueId, startMs: 200, endMs: 950 });
+  project = service.bindAudio(project, { shotId: IDS.shot, dialogueId, assetId });
+  const clipId = project.shots[0]!.dialogues[0]!.audioClipId;
+  expect(clipId).toBeTruthy();
+  const command = open(project, IDS.shot);
+  const before = editorProjectStore.getSnapshot()!;
+  for (const edit of [{ kind: 'move', startMs: 300 }, { kind: 'trim-start', startMs: 300 },
+    { kind: 'trim-end', endMs: 900 }, { kind: 'volume', volume: 1.5 },
+    { kind: 'duplicate' }, { kind: 'split', atMs: 600 }, { kind: 'remove' }]) {
+    expect(command({ name: 'audio.edit', clipId, edit })).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+  }
+  expect(command({ name: 'audio.place', assetId: IDS.assetBg, role: 'sfx', startMs: 300 })).toMatchObject({ ok: false });
+  const finishDelete = editorProjectStore.beginAssetDelete(assetId);
+  try {
+    expect(command({ name: 'audio.place', assetId, role: 'sfx', startMs: 300 })).toMatchObject({ ok: false });
+  } finally { finishDelete(); }
+  const lease = editorProjectStore.acquireProjectOperationLease({
+    projectId: project.id, projectRoot: before.projectRoot, revision: before.revision,
+    openInstanceId: editorProjectStore.getProjectInstanceId()!,
+  });
+  try {
+    expect(command({ name: 'audio.place', assetId, role: 'sfx', startMs: 300 })).toMatchObject({ ok: false });
+  } finally { editorProjectStore.releaseProjectOperationLease(lease); }
+  expect(editorProjectStore.getSnapshot()).toBe(before);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+});
+
+it('creates formal untimed narrator and Character lines without generating voice audio', () => {
+  const command = open(fixture(), IDS.shot);
+  const narrator = command({ name: 'dialogue.create', speaker: { kind: 'narrator' }, text: '旁白', pointTimeMs: 511 });
+  if (!narrator.ok) throw new Error(narrator.message);
+  expect(narrator.data).toMatchObject({ speakerType: 'narrator', characterId: null, startMs: 511, endMs: 511 });
+  const line = command({ name: 'dialogue.create', speaker: { kind: 'character', characterId: IDS.character }, text: '对白', pointTimeMs: 1400 });
+  if (!line.ok) throw new Error(line.message);
+  expect(line.data).toMatchObject({ speakerType: 'character', characterId: IDS.character, startMs: 1400, endMs: 1400 });
+  const shot = editorProjectStore.getSnapshot()!.project.shots[0]!;
+  expect(shot.dialogues).toMatchObject([
+    { id: narrator.data.dialogueId, text: '旁白', speakerType: 'narrator' },
+    { id: line.data.dialogueId, text: '对白', characterId: IDS.character, voiceProfileId: IDS.voiceProfile },
+  ]);
+  expect(shot.audioClips).toEqual([]);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(2);
+});
+
+it('prepares and binds existing recordings with the formal Dialogue service, keeping each edit atomic', () => {
+  const original = new ShotService().create(fixture(), { name: '目标', durationMs: 3000 });
+  const shotId = original.shots.at(-1)!.id;
+  const command = open(original, shotId);
+  const created = command({ name: 'dialogue.create', speaker: { kind: 'narrator' }, text: '原声', pointTimeMs: 500 });
+  if (!created.ok) throw new Error(created.message);
+  const dialogueId = created.data.dialogueId;
+  const edit = (operation: Record<string, unknown>) => command({ name: 'dialogue.edit', dialogueId, edit: operation });
+  const shot = () => editorProjectStore.getSnapshot()!.project.shots.at(-1)!;
+  const prepare = { kind: 'voice.prepare', source: { assetId, sourceStartMs: 200, sourceEndMs: 1000 } };
+  expect(edit(prepare)).toMatchObject({ ok: true, data: {
+    changed: true, audioClipId: null, preparedAudio: { assetId, sourceStartMs: 200, sourceEndMs: 1000 },
+  } });
+  expect(edit(prepare)).toMatchObject({ ok: true, data: { changed: false } });
+  expect(shot().audioClips).toHaveLength(0);
+  expect(edit({ kind: 'voice.bind', source: { assetId } })).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+
+  const staged = editorProjectStore.getSnapshot();
+  const finishDelete = editorProjectStore.beginAssetDelete(assetId);
+  try {
+    expect(edit({ kind: 'arrange', startMs: 500 })).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+  } finally { finishDelete(); }
+  expect(editorProjectStore.getSnapshot()).toBe(staged);
+  const placed = edit({ kind: 'arrange', startMs: 500 });
+  if (!placed.ok) throw new Error(placed.message);
+  const clipId = placed.data.audioClipId;
+  expect(placed).toMatchObject({ ok: true, data: {
+    audioDurationMode: 'auto', preparedAudio: null, startMs: 500, endMs: 1300,
+    voice: { clipId, assetId, role: 'dialogue', startMs: 500, endMs: 1300, offsetMs: 200 },
+  } });
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(3);
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(shot().audioClips).toHaveLength(0);
+  expect(shot().dialogues[0]?.preparedAudio).toEqual(prepare.source);
+  expect(editorProjectStore.redo()).toBe(true);
+  expect(shot().audioClips[0]?.id).toBe(clipId);
+
+  const beforeBadRange = editorProjectStore.getSnapshot();
+  expect(edit({ kind: 'voice.edit', startMs: 2900, sourceStartMs: 100, sourceEndMs: 600 }))
+    .toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+  expect(editorProjectStore.getSnapshot()).toBe(beforeBadRange);
+  expect(edit({ kind: 'voice.edit', startMs: 900, sourceStartMs: 100, sourceEndMs: 600 }))
+    .toMatchObject({ ok: true, data: { audioClipId: clipId, startMs: 900, endMs: 1400, voice: { offsetMs: 100 } } });
+  expect(edit({ kind: 'voice.fit' })).toMatchObject({ ok: true, data: { changed: false } });
+  expect(edit({ kind: 'voice.unbind' })).toMatchObject({ ok: true, data: { audioClipId: null, voice: null } });
+  expect(shot().audioClips).toHaveLength(0);
+  const direct = edit({ kind: 'voice.bind', source: { assetId, sourceStartMs: 400, sourceEndMs: 1800 } });
+  expect(direct).toMatchObject({ ok: true, data: { startMs: 900, endMs: 2300, voice: { assetId, offsetMs: 400 } } });
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(6);
+  expect(edit({ kind: 'remove' })).toMatchObject({ ok: true, data: { shotId, dialogueId, removed: true } });
+  expect(shot().dialogues).toHaveLength(0);
+  expect(shot().audioClips).toHaveLength(0);
+  expect(editorProjectStore.getSnapshot()!.project.assets.some(asset => asset.id === assetId)).toBe(true);
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(shot().dialogues).toHaveLength(1);
+  expect(shot().audioClips).toHaveLength(1);
+  expect(shotStore.getCurrentShotId()).toBe(IDS.shot);
+  expect(editorProjectStore.getSnapshot()!.project.shots[0]).toEqual(original.shots[0]);
+});
+
+it('sets an admitted speaker instance and native subtitle overrides independently of the voice', () => {
+  const command = open(fixture(), IDS.shot);
+  const created = command({ name: 'dialogue.create', pointTimeMs: 300, text: '排练', speaker: { kind: 'narrator' } });
+  if (!created.ok) throw new Error(created.message);
+  const dialogueId = created.data.dialogueId;
+  const edit = (operation: Record<string, unknown>) => command({ name: 'dialogue.edit', dialogueId, edit: operation });
+  expect(edit({ kind: 'speaker', speaker: { kind: 'character', characterId: IDS.character, layerId: IDS.layerChar } }))
+    .toMatchObject({ ok: true, data: { speakerType: 'character', characterId: IDS.character, speakerLayerId: IDS.layerChar } });
+  expect(edit({ kind: 'speaker', speaker: { kind: 'character', characterId: IDS.character, layerId: IDS.layerAsset } }))
+    .toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+  expect(edit({ kind: 'subtitle', hidden: true, style: 'inherit', anchorY: 0.7,
+    localStyle: { fontSize: 44 }, window: { startMs: 350, endMs: 950 } }))
+    .toMatchObject({ ok: true, data: { voice: null, subtitle: { hidden: true, inheritsStyle: true, anchorY: 0.7,
+      localStyle: { fontSize: 44 }, window: { startMs: 350, endMs: 950 } } } });
+  const before = editorProjectStore.getSnapshot()!;
+  expect(edit({ kind: 'subtitle', window: { startMs: 1000, endMs: 800 } })).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+  expect(editorProjectStore.getSnapshot()).toBe(before);
+  expect(edit({ kind: 'subtitle', hidden: false, style: before.project.shots[0]!.defaultSubtitleStyleId, anchorY: null,
+    localStyle: null, window: null })).toMatchObject({ ok: true, data: {
+    subtitle: { hidden: false, inheritsStyle: false, anchorY: null, localStyle: null, window: null },
+  } });
+  expect(edit({ kind: 'speaker', speaker: { kind: 'narrator' } })).toMatchObject({ ok: true, data: {
+    speakerType: 'narrator', characterId: null, speakerLayerId: null,
+  } });
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(5);
+});
+
+it('writes manual mouth cues on the native frame grid and refuses incompatible or locked targets', () => {
+  const base = fixture();
+  const project = ProjectSchema.parse({ ...base, characters: base.characters.map(character =>
+    character.id === IDS.character ? { ...character, mouthOpenAssetId: IDS.assetChar } : character) });
+  const command = open(project, IDS.shot);
+  const mouth = (edit: Record<string, unknown>, layerId: string = IDS.layerChar) => command({ name: 'mouth.cue', layerId, edit });
+  expect(mouth({ kind: 'set', timeMs: 515, state: 'open' }, IDS.layerAsset)).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+  const first = mouth({ kind: 'set', timeMs: 515, state: 'open' });
+  if (!first.ok) throw new Error(first.message);
+  const eventId = first.data.eventId;
+  expect(first).toMatchObject({ ok: true, data: { eventId, changed: true, timeMs: 500, state: 'open' } });
+  expect(mouth({ kind: 'set', timeMs: 515, state: 'open' })).toMatchObject({ ok: true, data: { eventId, changed: false } });
+  expect(mouth({ kind: 'set', timeMs: 700, state: 'open' })).toMatchObject({ ok: true, data: { eventId: null, changed: false } });
+  expect(mouth({ kind: 'set', timeMs: 515, state: 'rest' })).toMatchObject({ ok: true, data: { eventId, changed: true, state: 'rest' } });
+  const events = () => editorProjectStore.getSnapshot()!.project.shots[0]!.timelineEvents;
+  expect(events()).toMatchObject([{ id: eventId, type: 'mouth-cue', layerId: IDS.layerChar, startMs: 500, endMs: 500, state: 'rest' }]);
+  expect(mouth({ kind: 'remove', eventId })).toMatchObject({ ok: true, data: { removed: true } });
+  expect(events()).toEqual([]);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(3);
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(events()[0]?.id).toBe(eventId);
+
+  const locked = new LayerService().setLocked(project, IDS.shot, IDS.layerChar, true);
+  const lockedCommand = open(locked, IDS.shot);
+  expect(lockedCommand({ name: 'mouth.cue', layerId: IDS.layerChar, edit: { kind: 'set', timeMs: 100, state: 'open' } }))
+    .toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+});
+
+it('duplicates, splits and removes only standalone sound with native source offsets', () => {
+  const command = open(fixture(), IDS.shot);
+  const placed = command({ name: 'audio.place', assetId, role: 'sfx', startMs: 100, endMs: 900, offsetMs: 200 });
+  if (!placed.ok) throw new Error(placed.message);
+  const clipId = placed.data.clipId;
+  const edit = (operation: Record<string, unknown>, id = clipId) => command({ name: 'audio.edit', clipId: id, edit: operation });
+  const beforePending = editorProjectStore.getSnapshot();
+  const finishDelete = editorProjectStore.beginAssetDelete(assetId);
+  try {
+    expect(edit({ kind: 'split', atMs: 450 })).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+    expect(edit({ kind: 'duplicate' })).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+  } finally { finishDelete(); }
+  expect(editorProjectStore.getSnapshot()).toBe(beforePending);
+  const split = edit({ kind: 'split', atMs: 450 });
+  if (!split.ok) throw new Error(split.message);
+  expect(split).toMatchObject({ ok: true, data: {
+    left: { clipId, startMs: 100, endMs: 450, offsetMs: 200 },
+    right: { clipId: expect.any(String), startMs: 450, endMs: 900, offsetMs: 550 },
+  } });
+  const copy = edit({ kind: 'duplicate', startMs: 1000 });
+  if (!copy.ok) throw new Error(copy.message);
+  expect(copy).toMatchObject({ ok: true, data: { originalClipId: clipId, startMs: 1000, endMs: 1350, offsetMs: 200 } });
+  expect(edit({ kind: 'remove' }, copy.data.clipId)).toMatchObject({ ok: true, data: { removed: true } });
+  expect(editorProjectStore.getSnapshot()!.project.shots[0]!.audioClips).toHaveLength(2);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(4);
+});

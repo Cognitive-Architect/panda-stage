@@ -5,16 +5,13 @@ import {
 } from 'electron';
 import {
   AssetImportDroppedRequestSchema,
-  AssetImportResponseSchema,
   type AssetImportCandidate,
   type AssetImportResponse,
 } from '../../shared/asset-import-api';
 import { assetsInvoke } from '../../shared/ipc/invoke/assets';
 import type { GenesisActorRequest, GenesisActorResponse } from '../../shared/genesis-actor-api';
-import {
-  AssetImportService,
-  AssetImportServiceError,
-} from '../services/AssetImportService';
+import type { AssetImportService } from '../services/AssetImportService';
+import { assetImportFailure } from './asset-import-result';
 import type { GenesisScriptService } from '../services/GenesisScriptService';
 import { assertChannelTrustedSender } from './trusted-sender';
 import { createIpcRegistrar } from './registration';
@@ -29,38 +26,6 @@ export interface AssetImportIpcHandlerDependencies {
   selectAssetCandidates: (
     window: BrowserWindow,
   ) => Promise<AssetImportCandidate[] | null>;
-}
-
-export function assetImportFailure(
-  error: unknown,
-  projectRoot: string,
-): AssetImportResponse {
-  const normalized =
-    error instanceof AssetImportServiceError
-      ? error
-      : new AssetImportServiceError(
-          'ASSET_IMPORT_OPERATION_FAILED',
-          projectRoot,
-          `Asset import failed at ${projectRoot}: ${error instanceof Error ? error.message : String(error)}`,
-          { cause: error },
-        );
-  return AssetImportResponseSchema.parse({
-    ok: false,
-    error: {
-      code: normalized.code,
-      message: normalized.message,
-      projectRoot: normalized.projectRoot,
-      ...(normalized.currentProject
-        ? { currentProject: normalized.currentProject }
-        : {}),
-      ...(normalized.currentRevision !== undefined
-        ? { currentRevision: normalized.currentRevision }
-        : {}),
-      ...(normalized.residualPaths.length > 0
-        ? { residualPaths: normalized.residualPaths }
-        : {}),
-    },
-  });
 }
 
 async function executeImport(

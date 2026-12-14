@@ -3,13 +3,28 @@ import { executeGenesisVisualCommand } from './desktopAutomationVisual';
 import { executeVerifiedCreativeIntentBinding } from './desktopAutomationCreativeIntent';
 import { useEffect, useRef } from 'react';
 import type { Project } from '../../domain';
-import type { DesktopAutomationRendererRequest } from '../../shared/desktop-automation-api';
+import type { DesktopAutomationAvailabilityContext, DesktopAutomationRendererRequest } from '../../shared/desktop-automation-api';
+import { editorProjectStore } from '../stores/EditorProjectStore';
+import { shotStore } from '../stores/shotStore';
+import { timelineUiStore } from '../features/timeline/timelineUiStore';
 import type { GenesisScriptActions } from '../features/shots/GenesisScriptContext';
 import { executeCharacterAppearanceAutomation } from './characterAppearanceAutomation';
 import { executeGenesisScriptCommand } from './desktopAutomationGenesis';
+import { executeDesktopFlaRaster, executeDesktopFlaSound } from './desktopAutomationFlaRaster';
+import { executeDesktopResourceCommand } from './desktopAutomationResources';
+import { executeDesktopAssetDelete } from './desktopAutomationAssetDelete';
+import { executeDesktopAssetImport } from './desktopAutomationAssetImport';
+import type { EditorProjectSnapshot } from '../stores/EditorProjectStore';
 import { executeDesktopAutomation } from './desktopAutomationCommands';
+import { executeDesktopProjectLifecycle, type DesktopProjectLifecycle } from './desktopAutomationLifecycle';
+import { getDesktopAutomationPauseGeneration, isDesktopAutomationPaused, subscribeDesktopAutomationPause } from './desktopAutomationPause';
 
-type EditorState = { genesisScript?: GenesisScriptActions | null; isBusy: () => boolean; previewDraft: (project: Project, shotId: string) => boolean };
+interface EditorTransportState {
+  playback: 'idle' | 'preparing' | 'playing';
+  previewOpen: boolean;
+  save: 'saved' | 'dirty' | 'saving' | 'failed';
+}
+type EditorState = { readTransport?: () => EditorTransportState; syncAssetImport?: (snapshot: EditorProjectSnapshot) => Promise<void>; canNavigate?: () => boolean; lifecycle?: DesktopProjectLifecycle; genesisScript?: GenesisScriptActions | null; isBusy: () => boolean; previewDraft: (project: Project, shotId: string) => boolean };
 
 /** Commands share the live editor and wait for locally started gestures to finish. */
 export function useDesktopAutomation(state: EditorState): void {
@@ -24,7 +39,11 @@ export function useDesktopAutomation(state: EditorState): void {
     let htmlDrag = false;
     let dispatching = false;
     let disposed = false;
-    const canCommit = () => !disposed && !pointers.size && !htmlDrag && !latest.current.isBusy();
+    function rejectPaused(request: DesktopAutomationRendererRequest): void {
+      bridge?.respond({ requestId: request.requestId, result: {
+        ok: false, code: 'PAUSED', message: 'Desktop automation is paused. Resume it in the desktop tool drawer and read the current revision.',
+      } });
+    }
     let timer: number | undefined;
 
     function schedule(delay = 0): void {
@@ -41,9 +60,30 @@ export function useDesktopAutomation(state: EditorState): void {
           return;
         }
         queue.shift();
-        const { genesisScript } = latest.current;
+        const pauseGeneration = getDesktopAutomationPauseGeneration();
+        const canCommit = () => !disposed && !pointers.size && !htmlDrag && !latest.current.isBusy() &&
+          !isDesktopAutomationPaused() && pauseGeneration === getDesktopAutomationPauseGeneration();
+        const { genesisScript, lifecycle, canNavigate, syncAssetImport } = latest.current;
+        if (!expired && request.command.name === 'navigate' && canNavigate && !canNavigate()) {
+          bridge?.respond({ requestId: request.requestId,
+            result: { ok: false, code: 'UNAVAILABLE', message: 'Close the current preview or stop playback before navigating.' } });
+          continue;
+        }
         const name = request.command.name;
-        const asynchronous = name === 'character.appearance.plan' || name === 'character.appearance.apply' || name === 'character.appearance.source'
+        const asynchronous = request.command.name === 'asset.import' && syncAssetImport
+          ? executeDesktopAssetImport(request, request.command, bridge!, syncAssetImport, canCommit)
+          : request.command.name === 'asset.delete' && syncAssetImport
+          ? executeDesktopAssetDelete(request, request.command, window.pandaStage.assets, syncAssetImport, canCommit)
+          : syncAssetImport && (request.command.name === 'resource.source' || request.command.name === 'resource.preview' || request.command.name === 'resource.apply')
+          ? executeDesktopResourceCommand(request, request.command, bridge!, window.pandaStage.projectResourceImport, syncAssetImport, canCommit)
+          : syncAssetImport && request.command.name === 'fla.raster.import'
+          ? executeDesktopFlaRaster(request, request.command, window.pandaStage.fla, syncAssetImport, canCommit)
+          : syncAssetImport && request.command.name === 'fla.sound.import'
+          ? executeDesktopFlaSound(request, request.command, window.pandaStage.fla, syncAssetImport, canCommit)
+          : lifecycle && (request.command.name === 'project.create' || request.command.name === 'project.open' || request.command.name === 'project.close' || request.command.name === 'project.save')
+          ? executeDesktopProjectLifecycle(request, request.command, lifecycle, canCommit, () =>
+            !disposed && !isDesktopAutomationPaused() && pauseGeneration === getDesktopAutomationPauseGeneration())
+          : name === 'character.appearance.plan' || name === 'character.appearance.apply' || name === 'character.appearance.source'
           ? executeCharacterAppearanceAutomation(request, canCommit, undefined, genesisScript ?? undefined)
           : genesisScript && (name === 'script.plan' || name === 'script.apply')
             ? executeGenesisScriptCommand(request, genesisScript, canCommit)
@@ -57,6 +97,9 @@ export function useDesktopAutomation(state: EditorState): void {
           dispatching = true;
           void asynchronous.then(result => {
             if (!disposed) bridge?.respond({ requestId: request.requestId, result });
+          }, () => {
+            if (!disposed) bridge?.respond({ requestId: request.requestId,
+              result: { ok: false, code: 'COMMAND_FAILED', message: 'Desktop command failed. Read the current Project before retrying.' } });
           }).finally(() => {
             dispatching = false;
             if (!disposed) schedule();
@@ -87,16 +130,50 @@ export function useDesktopAutomation(state: EditorState): void {
     window.addEventListener('drop', onDragEnd, true);
     window.addEventListener('blur', onBlur);
     const unsubscribe = bridge.onRequest(request => {
-      if (request.command.name === 'state') {
-        bridge.respond({ requestId: request.requestId, result: executeDesktopAutomation(request, latest.current.previewDraft) });
+      if (request.command.name === 'state' || request.command.name === 'query') {
+        const state = latest.current;
+        const result = executeDesktopAutomation(request, state.previewDraft);
+        if (result.ok && request.command.name === 'query' && request.command.target.kind === 'project') {
+          const snapshot = editorProjectStore.getSnapshot();
+          let projectOperationBusy = false;
+          try { editorProjectStore.assertProjectOperationIdle(); } catch { projectOperationBusy = true; }
+          const desktopAvailability: DesktopAutomationAvailabilityContext = {
+            hasProject: snapshot !== null && editorProjectStore.getProjectInstanceId() !== null,
+            dirty: snapshot?.dirty === true,
+            paused: isDesktopAutomationPaused(),
+            busy: dispatching || pointers.size > 0 || htmlDrag || state.isBusy() || projectOperationBusy,
+            navigationBlocked: state.canNavigate?.() === false,
+            lifecycleAvailable: Boolean(state.lifecycle),
+            visualAvailable: Boolean(state.genesisScript),
+          };
+          const transport = state.readTransport?.();
+          const shotId = snapshot ? shotStore.getCurrentShotId() : null;
+          bridge.respond({ requestId: request.requestId, result: { ok: true, data: { ...result.data, desktopAvailability,
+            ...(transport ? { editor: { playback: transport.playback, previewOpen: transport.previewOpen,
+              save: snapshot ? transport.save : null, shotId,
+              playheadMs: shotId ? timelineUiStore.getSnapshot().currentTimeMs : null } } : {}),
+          } } });
+        } else {
+          bridge.respond({ requestId: request.requestId, result });
+        }
+        return;
+      }
+      if (isDesktopAutomationPaused()) {
+        rejectPaused(request);
         return;
       }
       queue.push(request);
       schedule();
     });
 
+    const unsubscribePause = subscribeDesktopAutomationPause(() => {
+      if (isDesktopAutomationPaused()) {
+        for (const request of queue.splice(0)) rejectPaused(request);
+      }
+    });
     return () => {
       disposed = true;
+      unsubscribePause();
       unsubscribe();
       if (timer !== undefined) window.clearTimeout(timer);
       window.removeEventListener('pointerdown', onDown, true);

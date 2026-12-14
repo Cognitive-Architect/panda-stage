@@ -85,7 +85,13 @@ describe('EditorShell state boundary', () => {
       'utf8',
     );
 
-    expect(shell).toContain('session.switchProject(projectRoot)');
+    const switchHelper = shell.slice(
+      shell.indexOf('const switchToProject ='),
+      shell.indexOf('const openProject ='),
+    );
+    expect(switchHelper).toMatch(/await\s+session\.switchProject\(projectRoot,\s*automation\)/u);
+    expect(shell).toMatch(/await\s+switchToProject\(\s*response\.value\.projectRoot\s*,/u);
+    expect(shell).toContain('this.controller.switchProject(projectRoot)');
     expect(shell).not.toContain('editorProjectStore.open(');
     expect(shell.match(/<NewProjectDialog/gu)).toHaveLength(1);
     expect(shell.match(/session\.switchProject\(/gu)).toHaveLength(1);

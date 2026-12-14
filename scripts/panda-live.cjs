@@ -1,12 +1,15 @@
 #!/usr/bin/env node
 const fs = require('node:fs/promises');
 const net = require('node:net');
+const os = require('node:os');
+const path = require('node:path');
+const SESSION_FILENAME = /^desktop-automation-([a-f0-9-]{36})\.json$/u;
 
-function call(port, request) {
+function call(port, request, timeout = 23_000) {
   return new Promise((resolve, reject) => {
     const socket = net.createConnection({ host: '127.0.0.1', port });
     socket.setEncoding('utf8');
-    socket.setTimeout(23_000);
+    socket.setTimeout(timeout);
     let response = '';
     socket.once('connect', () => socket.write(`${JSON.stringify(request)}\n`));
     socket.on('data', chunk => { response += chunk; });
@@ -28,25 +31,122 @@ async function readStdin() {
   return input;
 }
 
-async function main([flag, file, name, rawParams, ...extra]) {
-  if (flag !== '--session-file' || !file || !name || extra.length) {
-    throw new Error('Usage: node panda-live.cjs --session-file <file in the desktop tool drawer> <command> [JSON parameters]');
-  }
+async function readDescriptor(file) {
   const descriptor = JSON.parse(await fs.readFile(file, 'utf8'));
   const { protocol, port, credential } = descriptor;
   if (protocol !== 1 || !Number.isInteger(port) || port < 1 || port > 65535 ||
     typeof credential !== 'string' || !/^[a-f0-9]{64}$/u.test(credential)) {
     throw new Error('Open the desktop tool drawer and copy the current session command.');
   }
-  const params = rawParams ? JSON.parse(rawParams === '-' ? await readStdin() : rawParams) : {};
-  if (!params || Array.isArray(params) || typeof params !== 'object') throw new Error('Parameters must be a JSON object.');
-  return call(port, { protocol, credential, command: { ...params, name } });
+  return { protocol, port, credential };
 }
 
-main(process.argv.slice(2)).then(result => {
-  process.stdout.write(`${JSON.stringify(result)}\n`);
-  if (!result.ok || result.data?.allSucceeded === false) process.exitCode = 1;
-}).catch(error => {
-  process.stdout.write(`${JSON.stringify({ ok: false, code: 'CLI_ERROR', message: error.message })}\n`);
-  process.exitCode = 1;
-});
+function command(descriptor, name, params, timeout) {
+  const { port, protocol, credential } = descriptor;
+  return call(port, { protocol, credential, command: { ...params, name } }, timeout);
+}
+
+function defaultSessionDirs() {
+  const home = os.homedir();
+  const appData = process.platform === 'win32' ? process.env.APPDATA || path.join(home, 'AppData', 'Roaming')
+    : process.platform === 'darwin' ? path.join(home, 'Library', 'Application Support') : process.env.XDG_CONFIG_HOME || path.join(home, '.config');
+  return ['Panda Stage', 'panda-stage'].map(name => path.join(appData, name));
+}
+
+async function discover(dir) {
+  let files;
+  try { files = await fs.readdir(dir, { withFileTypes: true }); }
+  catch (error) { if (error.code === 'ENOENT') return []; throw error; }
+  const candidates = files.filter(entry => entry.isFile() && SESSION_FILENAME.test(entry.name));
+  const live = [];
+  // Keep stale descriptors from serially delaying discovery and limit simultaneous handshakes.
+  for (let offset = 0; offset < candidates.length; offset += 16) {
+    const results = await Promise.all(candidates.slice(offset, offset + 16).map(async entry => {
+      try {
+        const descriptor = await readDescriptor(path.join(dir, entry.name));
+        const result = await command(descriptor, 'session.info', {}, 700);
+        const data = result.ok && result.data;
+        if (data && data.protocol === descriptor.protocol &&
+            data.sessionId === SESSION_FILENAME.exec(entry.name)[1] && typeof data.appVersion === 'string') {
+          return { descriptor, info: { protocol: data.protocol, sessionId: data.sessionId, appVersion: data.appVersion } };
+        }
+      } catch { /* Disconnected or stale local session. */ }
+      return null;
+    }));
+    for (const session of results) if (session) live.push(session);
+  }
+  return live.sort((a, b) => a.info.sessionId.localeCompare(b.info.sessionId));
+}
+
+async function main(args) {
+  const options = {};
+  while (['--session-file', '--session-dir', '--session'].includes(args[0])) {
+    const flag = args.shift();
+    const value = args.shift();
+    if (!value || options[flag]) throw new Error('Missing or repeated session option.');
+    options[flag] = value;
+  }
+  const [name, rawParams, fileParam, ...extra] = args;
+  if (!name || extra.length || (rawParams === '--params-file' ? !fileParam : fileParam) ||
+      (options['--session-file'] && (options['--session-dir'] || options['--session']))) {
+    throw new Error('Usage: node panda-live.cjs [--session-dir <folder> | --session-file <file>] [--session <id>] <command> [JSON | - | --params-file <file>]');
+  }
+  let descriptor;
+  if (options['--session-file'] && name !== 'sessions') {
+    descriptor = await readDescriptor(options['--session-file']);
+  } else {
+    const folder = options['--session-dir'] ?? (options['--session-file'] && path.dirname(options['--session-file']));
+    const sessions = (await Promise.all((folder ? [folder] : defaultSessionDirs()).map(discover))).flat();
+    if (name === 'sessions') return { ok: true, data: { sessions: sessions.map(session => session.info) } };
+    const chosen = options['--session']
+      ? sessions.find(session => session.info.sessionId === options['--session'])
+      : sessions.length === 1 ? sessions[0] : undefined;
+    if (!chosen) return { ok: false, code: 'SESSION_REQUIRED', message: sessions.length > 1
+      ? 'Choose a live session ID from sessions with --session.' : 'No matching desktop session. Open Panda Stage or copy its session command.' };
+    descriptor = chosen.descriptor;
+  }
+  let params = {};
+  if (rawParams === '--params-file') {
+    const file = await fs.open(fileParam, 'r');
+    try {
+      const buffer = Buffer.alloc(64 * 1024 + 1);
+      if (!(await file.stat()).isFile()) throw new Error('Command parameters must be a regular file.');
+      let length = 0;
+      while (length < buffer.length) {
+        const { bytesRead } = await file.read(buffer, length, buffer.length - length);
+        if (!bytesRead) break;
+        length += bytesRead;
+      }
+      if (length === buffer.length) throw new Error('Command parameters are too large.');
+      params = JSON.parse(buffer.subarray(0, length).toString('utf8').replace(/^\uFEFF/u, ''));
+    } finally { await file.close(); }
+  } else if (rawParams) {
+    params = name === 'help' && /^[a-z.]+$/u.test(rawParams)
+      ? { command: rawParams } : JSON.parse(rawParams === '-' ? await readStdin() : rawParams);
+  }
+  if (!params || Array.isArray(params) || typeof params !== 'object') throw new Error('Parameters must be a JSON object.');
+  return command(descriptor, name, params);
+}
+
+async function runDesktopAutomationCli(args, output = process.stdout) {
+  let result;
+  try {
+    result = await main(args);
+  } catch (error) {
+    result = { ok: false, code: 'CLI_ERROR', message: error.message };
+  }
+  // app.exit() does not drain stdout, so wait for the result write in both launch modes.
+  await new Promise((resolve, reject) => {
+    output.write(`${JSON.stringify(result)}\n`, error => error ? reject(error) : resolve());
+  });
+  return !result.ok || result.data?.allSucceeded === false ? 1 : 0;
+}
+
+if (require.main === module) {
+  void runDesktopAutomationCli(process.argv.slice(2)).then(code => { process.exitCode = code; }, error => {
+    console.error('Could not write the Panda Stage CLI result:', error.message);
+    process.exitCode = 1;
+  });
+}
+
+module.exports = { runDesktopAutomationCli };

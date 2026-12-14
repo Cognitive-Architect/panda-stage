@@ -22,6 +22,7 @@ import {
   type AssetImportProjectRequest,
 } from '../shared/asset-import-api';
 import {
+  DesktopAutomationImportGrantSchema,
   DesktopAutomationRendererRequestSchema,
   DesktopAutomationRendererResponseSchema,
   DesktopAutomationStatusSchema,
@@ -66,6 +67,12 @@ const cancelMouthPoseAnalysis = invokeContract(assetsInvoke.cancelMouthPoseAnaly
 
 const pandaStageApi = {
   desktopAutomation: {
+    importAssets: async (request: unknown) => assetsInvoke.importDropped.response.parse(
+      await ipcRenderer.invoke(IPC_CHANNELS.DESKTOP_AUTOMATION_IMPORT, DesktopAutomationImportGrantSchema.parse(request)),
+    ),
+    selectResourceSource: async (request: unknown) => projectResourceImportInvoke.chooseSource.response.parse(
+      await ipcRenderer.invoke(IPC_CHANNELS.DESKTOP_AUTOMATION_IMPORT, DesktopAutomationImportGrantSchema.parse(request)),
+    ),
     status: async () =>
       DesktopAutomationStatusSchema.parse(
         await ipcRenderer.invoke(IPC_CHANNELS.DESKTOP_AUTOMATION_STATUS),

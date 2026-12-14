@@ -131,6 +131,13 @@ export type ProjectResourceImportError = z.infer<
   typeof ProjectResourceImportErrorSchema
 >;
 
+/** Recovery facts from the official cross-project import commit. */
+export const ProjectResourceImportRecoverySchema = z.strictObject({
+  reason: z.enum(['rollback', 'unknown']),
+  residualPaths: ProjectResourceImportErrorSchema.shape.residualPaths,
+});
+export type ProjectResourceImportRecovery = z.infer<typeof ProjectResourceImportRecoverySchema>;
+
 export const ProjectResourceImportChooseRequestSchema = z
   .object({
     projectRoot: NonEmptyPathSchema,

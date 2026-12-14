@@ -7,6 +7,8 @@ import {
   readdir,
   rm,
   stat,
+  rename,
+  symlink,
 } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -14,7 +16,9 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { ProjectSchema, type Project } from '../../src/domain';
 import { buildProjectWithAnimation } from '../unit/domain/testProject';
 import { applyAssetDeleteResponse } from '../../src/renderer/features/assets/applyAssetDeleteResponse';
-import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { executeDesktopAssetDelete } from '../../src/renderer/shell/desktopAutomationAssetDelete';
+import { DesktopAutomationRendererRequestSchema, DesktopAutomationResultSchema } from '../../src/shared/desktop-automation-api';
+import { editorProjectStore, EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { AssetDeleteService } from '../../src/main/services/AssetDeleteService';
 import {
   AssetDeleteFileSystemService,
@@ -439,6 +443,84 @@ describe('asset delete integration', () => {
     });
     expect(await recoveryHashes(input.projectRoot)).toEqual([]);
   }, 15_000);
+
+  it('commits the exact confirmed CLI asset and settles the original Editor revision', async () => {
+    const input = await createHarness();
+    editorProjectStore.open(input.projectRoot, { ...input.revision3, name: 'start' });
+    try {
+      editorProjectStore.updateProject({ ...input.revision3, name: 'draft 1' });
+      editorProjectStore.updateProject({ ...input.revision3, name: 'draft 2' });
+      editorProjectStore.updateProject(input.revision3);
+      const sessionId = randomUUID();
+      const cli = { requestId: randomUUID(), sessionId, appVersion: 'test', deadlineMs: Date.now() + 10000, command: {
+        name: 'asset.delete', session: { sessionId, projectId: input.revision3.id, instanceId: editorProjectStore.getProjectInstanceId() },
+        expectedRevision: 3, assetId: input.asset.id, confirmPermanent: true,
+      } };
+      expect(DesktopAutomationRendererRequestSchema.safeParse({ ...cli, command: { ...cli.command, confirmPermanent: false } }).success).toBe(false);
+      const parsed = DesktopAutomationRendererRequestSchema.parse(cli);
+      if (parsed.command.name !== 'asset.delete') throw new Error('Wrong CLI command.');
+      const api = { delete: async (payload: Parameters<Parameters<typeof executeDesktopAssetDelete>[2]["delete"]>[0]) => ({
+        ok: true as const, ...await input.deleteService.deleteAsset(payload),
+      }) };
+      const stale = await executeDesktopAssetDelete(parsed, { ...parsed.command, expectedRevision: 2 }, api, async () => {}, () => true);
+      expect(stale).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+      expect(await exists(input.assetPath)).toBe(true);
+      let canStart = true;
+      const halted = await executeDesktopAssetDelete(parsed, parsed.command, api,
+        async () => { canStart = false; }, () => canStart);
+      expect(halted).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+      expect(await exists(input.assetPath)).toBe(true);
+      expect(editorProjectStore.getPendingAssetDeleteId()).toBeNull();
+      const result = await executeDesktopAssetDelete(parsed, parsed.command, api, async () => {}, () => true);
+      expect(DesktopAutomationResultSchema.parse(result)).toMatchObject({
+        ok: true, data: { deletedAssetId: input.asset.id, revision: 4, savedRevision: 4, editorSynced: true, dirty: false },
+      });
+      expect(editorProjectStore.getSnapshot()?.project.assets).toEqual([]);
+      expect(await exists(input.assetPath)).toBe(false);
+      expect((await input.projectService.open(input.projectRoot)).project.assets).toEqual([]);
+    } finally {
+      editorProjectStore.clear();
+    }
+  });
+
+  it('blocks deletion when a second asset record still owns the same project file', async () => {
+    const input = await createHarness();
+    const current = ProjectSchema.parse({ ...input.revision3,
+      assets: [...input.revision3.assets, { ...input.asset, id: randomUUID(), name: 'Another owner' }],
+    });
+    input.autosaveService.update({ projectRoot: input.projectRoot, project: current, revision: 4, dirty: true });
+    const before = await state(input);
+    await expect(input.deleteService.deleteAsset(request(input, current, 4)))
+      .rejects.toMatchObject({ code: 'ASSET_DELETE_FAILED', message: '其他素材记录仍共享此文件，不能删除。' });
+    expect(await state(input)).toEqual(before);
+  });
+
+  it('keeps the cached thumbnail when another asset has the same media hash', async () => {
+    const input = await createHarness();
+    const copyName = 'same-hash.png';
+    const copyPath = path.join(path.dirname(input.assetPath), copyName);
+    await copyFile(input.assetPath, copyPath);
+    const retained = { ...input.asset, id: randomUUID(), relativePath: `assets/${copyName}` };
+    const current = ProjectSchema.parse({ ...input.revision3, assets: [...input.revision3.assets, retained] });
+    input.autosaveService.update({ projectRoot: input.projectRoot, project: current, revision: 4, dirty: true });
+    const result = await input.deleteService.deleteAsset(request(input, current, 4));
+    expect(result.project.assets.map(asset => asset.id)).toEqual([retained.id]);
+    expect(await exists(input.assetPath)).toBe(false);
+    expect(await exists(copyPath)).toBe(true);
+    expect(await exists(input.cachePath)).toBe(true);
+  });
+
+  it('does not stage files through a redirected assets directory', async () => {
+    const input = await createHarness();
+    const assets = path.dirname(input.assetPath);
+    const external = path.join(path.dirname(input.projectRoot), 'external');
+    await rename(assets, external);
+    await symlink(external, assets, 'junction');
+    const before = await state(input);
+    await expect(input.deleteService.deleteAsset(request(input))).rejects.toMatchObject({ code: 'ASSET_DELETE_FAILED' });
+    expect(await state(input)).toEqual(before);
+    expect(await exists(path.join(external, path.basename(input.assetPath)))).toBe(true);
+  });
 
   it('blocks a referenced background and reports its exact location without touching state', async () => {
     const input = await createHarness({ referenced: true });

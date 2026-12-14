@@ -11,7 +11,7 @@ import { flaInvoke } from '../../shared/ipc/invoke/fla';
 import { FlaImportService } from '../services/FlaImportService';
 import type { FlaSoundService } from '../services/FlaSoundService';
 import type { FlaEmbeddedVideoService } from '../services/FlaEmbeddedVideoService';
-import { assetImportFailure } from './register-asset-import-ipc-handlers';
+import { assetImportFailure } from './asset-import-result';
 import {
   FlaAssetCommitService,
   FlaAssetCommitServiceError,

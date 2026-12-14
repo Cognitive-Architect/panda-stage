@@ -43,7 +43,9 @@ FLA 是一个仍在扩展的工作流：不同源文件、元件类型和动画�
 
 ## 开始使用
 
-### 运行环境
+Windows 安装版的使用者无需安装开发工具。要使用命令行或本机 Codex 创作，参阅 [Windows 安装版 CLI 与动画 Skill](./docs/panda-stage-animation-skill.md)。
+
+### 源码开发环境
 
 - **系统**：Windows 10 / 11
 - **Node.js**：`>=22.12.0 <25`

@@ -240,6 +240,7 @@ export class ExportPreparationService {
     request: ExportPreparationSelectOutputRequest,
     selectedPath: string | null,
     confirmReplace?: (canonicalPath: string) => Promise<boolean>,
+    preservePendingSelection = false,
   ): Promise<ExportPreparationSelectOutputResponse> {
     await this.pruneExpiredCandidates();
     if (this.activeExportSnapshots.size > 0) {
@@ -264,6 +265,16 @@ export class ExportPreparationService {
         },
       };
     }
+    const overlappingSelection = (): ExportPreparationSelectOutputResponse => ({
+      status: 'blocked',
+      issue: {
+        code: 'PREPARATION_BUSY',
+        location: 'Export',
+        problem: 'Another export already selected its output.',
+        nextStep: 'Wait for the active preflight or cancel it before preparing a different export.',
+      },
+    });
+    if (preservePendingSelection && this.selection) return overlappingSelection();
     this.selection = null;
     if (selectedPath === null) return { status: 'cancelled' };
 
@@ -385,6 +396,9 @@ export class ExportPreparationService {
         stored.retryExpiresAt = this.now().getTime() + EXPORT_RETRY_RETENTION_MS;
         this.scheduleCandidateExpiry(request.snapshotId);
       } else {
+        if (preservePendingSelection && (this.selection || this.activePreparation || this.activeExportSnapshots.size)) {
+          return overlappingSelection();
+        }
         this.selection = selection;
       }
       return {
@@ -895,8 +909,12 @@ export class ExportPreparationService {
     snapshotId: string,
   ): Promise<{ available: boolean; expiresAt: number | null }> {
     await this.pruneExpiredCandidates();
+    return this.peekSnapshotRetryStatus(snapshotId);
+  }
+
+  peekSnapshotRetryStatus(snapshotId: string): { available: boolean; expiresAt: number | null } {
     const stored = this.candidates.get(snapshotId);
-    return stored
+    return stored && (stored.retryExpiresAt > this.now().getTime() || this.activeExportSnapshots.has(snapshotId))
       ? { available: true, expiresAt: stored.retryExpiresAt }
       : { available: false, expiresAt: null };
   }

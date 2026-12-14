@@ -19,6 +19,7 @@ import type { FlaInspectionStarted } from '../fla-import-api';
 import type { FlaFrameSequenceProgress } from '../fla-frame-sequence-api';
 import type { NativeCloseSyncRequest, NativeCloseSyncResponse } from '../native-close-sync';
 import type {
+  DesktopAutomationImportGrant,
   DesktopAutomationRendererRequest,
   DesktopAutomationRendererResponse,
   DesktopAutomationStatus,
@@ -43,6 +44,8 @@ export interface PandaStageBridge {
     status(): Promise<DesktopAutomationStatus>;
     onRequest(callback: (request: DesktopAutomationRendererRequest) => void): Unsubscribe;
     respond(response: DesktopAutomationRendererResponse): void;
+    importAssets(request: DesktopAutomationImportGrant): Promise<AssetImportResponse>;
+    selectResourceSource(request: DesktopAutomationImportGrant): Promise<ContractResponse<typeof projectResourceImportInvoke.chooseSource>>;
   };
   readonly app: {
     ping(): Promise<ContractResponse<typeof appInvoke.ping>>;

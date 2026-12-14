@@ -1,0 +1,115 @@
+import { afterEach, expect, it } from 'vitest';
+import { evaluatedLayerWorldMatrix, evaluateShotAtTime, LayerService, ProjectSchema, ShotService, type Project } from '../../src/domain';
+import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
+import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { shotStore } from '../../src/renderer/stores/shotStore';
+import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
+import { buildProject, IDS } from './domain/testProject';
+
+const id = (n: number) => `13801000-0000-4000-8000-${String(n).padStart(12, '0')}`;
+const projectNow = () => editorProjectStore.getSnapshot()!.project;
+const layerNow = (layerId: string) => projectNow().shots[0]!.layers.find(layer => layer.id === layerId)!;
+
+function request(command: unknown) {
+  return { requestId: id(1), sessionId: id(2), appVersion: '0.1.0', deadlineMs: Date.now() + 5000, command };
+}
+
+function open(project: Project) {
+  editorProjectStore.open('C:/temp/scene-edits.pandastage', project);
+  const session = { sessionId: id(2), projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+  const edit = (command: Record<string, unknown>) =>
+    executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse(request({
+      session, expectedRevision: editorProjectStore.getSnapshot()!.revision, ...command,
+    })), () => false);
+  return { session, edit };
+}
+
+afterEach(() => editorProjectStore.clear());
+
+it('deletes only an explicitly confirmed Shot using the native neighbor fallback and one Undo', () => {
+  let nextId = 3;
+  const service = new ShotService({ createId: () => id(nextId++) });
+  const second = service.create(buildProject(), { name: 'Second', durationMs: 3000 });
+  const project = service.create(second, { name: 'Third', durationMs: 3000 });
+  const { id: secondId } = project.shots[1]!;
+  const { id: thirdId } = project.shots[2]!;
+  const { session, edit } = open(project);
+  shotStore.select(secondId);
+  const command = { name: 'shot.edit', shotId: secondId };
+  const before = editorProjectStore.getSnapshot()!;
+  expect(DesktopAutomationRendererRequestSchema.safeParse(request({ ...command, session, expectedRevision: before.revision,
+    edit: { kind: 'delete' } })).success).toBe(false);
+  expect(edit({ ...command, expectedRevision: before.revision + 1, edit: { kind: 'delete', confirm: true } }))
+    .toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+  expect(editorProjectStore.getSnapshot()).toBe(before);
+  expect(edit({ ...command, edit: { kind: 'delete', confirm: true } }))
+    .toMatchObject({ ok: true, data: { changed: true, action: 'delete', currentShotId: thirdId } });
+  expect(shotStore.getCurrentShotId()).toBe(thirdId);
+  expect(projectNow().shots.map(shot => shot.id)).toEqual([IDS.shot, thirdId]);
+  expect(projectNow().assets).toEqual(project.assets);
+  expect(projectNow().characters).toEqual(project.characters);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(projectNow().shots.map(shot => shot.id)).toEqual([IDS.shot, secondId, thirdId]);
+  expect(edit({ ...command, edit: { kind: 'delete', confirm: true } })).toMatchObject({ ok: true, data: { currentShotId: thirdId } });
+});
+
+it('writes authored visibility only, retaining visibility events and locked/protected rules', () => {
+  const base = buildProject();
+  const native = new LayerService().createControl(base, IDS.shot);
+  const project = ProjectSchema.parse({ ...native.project, shots: native.project.shots.map(shot => ({ ...shot,
+    timelineEvents: [{ id: id(6), layerId: IDS.layerAsset, type: 'visibility', startMs: 500, endMs: 500, visible: true }],
+  })) });
+  const { edit } = open(project);
+  const setVisible = (layerId: string, visible: boolean) => edit({ name: 'layer.edit', shotId: IDS.shot, layerId,
+    edit: { kind: 'visibility', scope: 'base', visible } });
+  expect(setVisible(IDS.layerBg, false)).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+  expect(setVisible(native.layer.id, false)).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+  expect(setVisible(IDS.layerAsset, true)).toMatchObject({ ok: true, data: { changed: false } });
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+  expect(setVisible(IDS.layerAsset, false)).toMatchObject({ ok: true, data: { changed: true, visible: false } });
+  expect(layerNow(IDS.layerAsset).visible).toBe(false);
+  const shot = projectNow().shots[0]!;
+  expect(shot.timelineEvents).toEqual(project.shots[0]!.timelineEvents);
+  expect(evaluateShotAtTime(shot, 500, projectNow()).layers.find(layer => layer.id === IDS.layerAsset)?.visible).toBe(true);
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(layerNow(IDS.layerAsset).visible).toBe(true);
+  expect(edit({ name: 'layer.edit', shotId: IDS.shot, layerId: IDS.layerAsset,
+    edit: { kind: 'lock', locked: true } })).toMatchObject({ ok: true });
+  const locked = editorProjectStore.getSnapshot();
+  expect(setVisible(IDS.layerAsset, false)).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+  expect(editorProjectStore.getSnapshot()).toBe(locked);
+});
+
+it('changes base parenting at the given Shot time without moving pixels or overwriting later keys', () => {
+  const layers = new LayerService();
+  const transformed = layers.updateTransform(buildProject(), IDS.shot, IDS.layerAsset,
+    { x: 800, y: 300, scale: 1.3, rotationDeg: 25, opacity: 1, flipX: false });
+  const base = layers.setParentKey(transformed, IDS.shot, IDS.layerChar, 1000, null);
+  const { edit } = open(base);
+  const setParent = (layerId: string, parentLayerId: string | null, timeMs = 500) =>
+    edit({ name: 'layer.edit', shotId: IDS.shot, layerId,
+      edit: { kind: 'parent', scope: 'base', parentLayerId, timeMs } });
+  const world = () => evaluatedLayerWorldMatrix(evaluateShotAtTime(projectNow().shots[0]!, 500, projectNow()).layers
+    .find(layer => layer.id === IDS.layerChar)!);
+  const before = editorProjectStore.getSnapshot();
+  const beforeWorld = Object.values(world());
+  const expectPoseKept = () => Object.values(world()).forEach((component, index) =>
+    expect(component).toBeCloseTo(beforeWorld[index]!, 10));
+  const keys = layerNow(IDS.layerChar).parentKeys;
+  expect(setParent(IDS.layerChar, id(7))).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+  expect(setParent(IDS.layerChar, IDS.layerAsset, 3000)).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+  expect(setParent(IDS.layerBg, IDS.layerAsset)).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+  expect(editorProjectStore.getSnapshot()).toBe(before);
+
+  expect(setParent(IDS.layerChar, IDS.layerAsset)).toMatchObject({ ok: true, data: { changed: true, parentLayerId: IDS.layerAsset } });
+  expectPoseKept();
+  expect(layerNow(IDS.layerChar).parentKeys).toEqual(keys);
+  expect(setParent(IDS.layerAsset, IDS.layerChar)).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+  expect(setParent(IDS.layerChar, IDS.layerAsset)).toMatchObject({ ok: true, data: { changed: false } });
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+  expect(setParent(IDS.layerChar, null)).toMatchObject({ ok: true, data: { changed: true, parentLayerId: null } });
+  expectPoseKept();
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(layerNow(IDS.layerChar)).toMatchObject({ parentLayerId: IDS.layerAsset, parentKeys: keys });
+});

@@ -211,6 +211,48 @@ describe('asset import integration', () => {
     );
   }, 15_000);
 
+  it('persists measured audio duration when importing verified media without fabricating missing duration', async () => {
+    const { parent, projectRoot, projectService, getCurrentProjectSnapshot, created, nextId } = await harness();
+    const wav = await externalCopy(parent, '熊猫 声音.wav');
+    const mp3 = await externalCopy(parent, '熊猫 声音.mp3');
+    const bad = await externalCopy(parent, '损坏 音频.wav');
+    const image = await externalCopy(parent, '熊猫 图片.png');
+    const probed: { path: string; hash: string }[] = [];
+    const assetImportService = new AssetImportService({
+      projectService, getCurrentProjectSnapshot, createId: nextId, audioProbe: {
+        probeAudioFile: async (copiedPath) => {
+          probed.push({ path: copiedPath, hash: await hash(copiedPath) });
+          if (path.extname(copiedPath) === '.mp3') throw new Error('probe unavailable');
+          return { codecName: 'pcm_s16le', sampleRate: 44_100, channels: 1, durationSeconds: 0.2507, raw: null };
+        },
+      },
+    });
+    const operation = await assetImportService.importCandidates({
+      projectRoot, project: created.project, baseRevision: 0,
+      candidates: [
+        { sourcePath: wav, declaredMimeType: 'audio/wav' },
+        { sourcePath: mp3, declaredMimeType: 'audio/mpeg' },
+        { sourcePath: bad, declaredMimeType: 'audio/wav' },
+        { sourcePath: image, declaredMimeType: 'image/png' },
+      ],
+    });
+    expect(operation.results.map(result => result.status)).toEqual(['imported', 'imported', 'rejected', 'imported']);
+    expect(probed).toEqual([
+      { path: path.join(projectRoot, 'assets', path.basename(wav)), hash: await hash(wav) },
+      { path: path.join(projectRoot, 'assets', path.basename(mp3)), hash: await hash(mp3) },
+    ]);
+    expect(operation.results[0]?.asset).toMatchObject({ kind: 'audio', durationMs: 250 });
+    expect(operation.results[1]?.asset).not.toHaveProperty('durationMs');
+    expect((await projectService.open(projectRoot)).project.assets).toEqual(operation.project.assets);
+    const duplicate = await assetImportService.importCandidates({
+      projectRoot, project: operation.project, baseRevision: operation.savedRevision,
+      candidates: [{ sourcePath: wav, declaredMimeType: 'audio/wav' }],
+    });
+    expect(duplicate.results[0]).toMatchObject({ status: 'duplicate', duplicateOfAssetId: operation.results[0]?.asset?.id });
+    expect(duplicate.projectChanged).toBe(false);
+    expect(probed).toHaveLength(2);
+  });
+
   it('reuses hash duplicates without copying a second file or asset', async () => {
     const { parent, projectRoot, assetImportService, created } =
       await harness();

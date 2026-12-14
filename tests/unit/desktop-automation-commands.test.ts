@@ -3,6 +3,7 @@ import { DialogueService, saveActionRecipe, type Project } from '../../src/domai
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { selectionStore } from '../../src/renderer/stores/selectionStore';
 import { shotStore } from '../../src/renderer/stores/shotStore';
 import { IDS, buildProject } from './domain/testProject';
 
@@ -107,4 +108,170 @@ it('plans a pending sound read-only and checks desktop source and revision befor
   expect(editorProjectStore.getSnapshot()?.project.shots[0]?.audioClips).toMatchObject([{ id: intentId, assetId }]);
   expect(command({ name: 'undo', session })).toMatchObject({ ok: true, data: { undone: '原位绑定安排' } });
   expect(editorProjectStore.getSnapshot()?.project).toEqual(before?.project);
+});
+
+it('queries a different Shot by stable ID and leaves Project, History and the current Shot alone', () => {
+  const initialProject = buildProject();
+  const first = initialProject.shots[0]!;
+  const secondId = '50000000-0000-4000-8000-000000000002';
+  const layerId = '60000000-0000-4000-8000-000000000009';
+  const project = { ...initialProject, shots: [first, { ...first, id: secondId,
+    layers: [{ ...first.layers[1]!, id: layerId, x: 321 }], backgroundLayerId: null }] };
+  editorProjectStore.open('C:/tmp/cli-query.pandastage', project);
+  shotStore.select(first.id);
+  const before = editorProjectStore.getSnapshot();
+  const history = editorProjectStore.history.getSnapshot();
+  expect(command({ name: 'query', target: { kind: 'shots', search: first.name, limit: 1 } })).toMatchObject({
+    ok: true, data: { total: 2, nextOffset: 1, items: [{ id: first.id }] },
+  });
+  expect(command({ name: 'query', target: { kind: 'object', shotId: secondId, layerId, timeMs: 500 } })).toMatchObject({
+    ok: true, data: { shotId: secondId, object: { id: layerId, authored: { x: 321 },
+      evaluated: { x: 321 }, timeMs: 500, timeDomain: 'shot-local' } },
+  });
+  expect(command({ name: 'query', target: { kind: 'object', shotId: first.id, layerId } })).toMatchObject({
+    ok: false, code: 'NOT_FOUND',
+  });
+  expect(editorProjectStore.getSnapshot()).toBe(before);
+  expect(editorProjectStore.history.getSnapshot()).toBe(history);
+  expect(shotStore.getCurrentShotId()).toBe(first.id);
+  expect(command({ name: 'navigate', session: { sessionId, projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId() },
+    shotId: secondId, layerId, timeMs: 500 })).toMatchObject({ ok: true, data: { shotId: secondId, layerId, timeMs: 500, changed: false } });
+  expect(shotStore.getCurrentShotId()).toBe(secondId);
+  expect(editorProjectStore.getSnapshot()).toBe(before);
+});
+
+it('checks the revision before redoing the editor’s existing History entry', () => {
+  const project = new DialogueService({ createId: () => dialogueId }).create(buildProject(), {
+    shotId: IDS.shot, text: 'Original', pointTimeMs: 500, speakerType: 'narrator',
+  });
+  editorProjectStore.open('C:/tmp/cli-redo.pandastage', project);
+  const state = command({ name: 'state' });
+  if (!state.ok) throw new Error(state.message);
+  const session = state.data.session;
+  expect(command({ name: 'dialogue.update', session, shotId: IDS.shot, dialogueId, text: 'Changed' }).ok).toBe(true);
+  expect(editorProjectStore.undo()).toBe(true);
+  const before = editorProjectStore.getSnapshot()!;
+  expect(command({ name: 'redo', session, expectedRevision: before.revision - 1 })).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+  expect(editorProjectStore.getSnapshot()).toBe(before);
+  expect(command({ name: 'redo', session, expectedRevision: before.revision })).toMatchObject({ ok: true, data: { changed: true } });
+  expect(editorProjectStore.getSnapshot()!.project.shots[0]!.dialogues[0]!.text).toBe('Changed');
+});
+
+it('creates and renames a Shot through a batch-local reference, with one Undo and failure rollback', () => {
+  const project = buildProject();
+  editorProjectStore.open('C:/tmp/cli-refs.pandastage', project);
+  shotStore.select(IDS.shot);
+  const state = command({ name: 'state' });
+  if (!state.ok) throw new Error(state.message);
+  const session = state.data.session;
+  const before = editorProjectStore.getSnapshot()!;
+  const batch = {
+    name: 'batch', session, expectedRevision: before.revision,
+    operations: [
+      { name: 'shot.create', title: 'New shot', durationMs: 2000, as: 'next' },
+      { name: 'shot.rename', shotId: { ref: 'next' }, title: 'Renamed' },
+    ],
+  };
+  expect(command({ ...batch, operations: [...batch.operations, { name: 'shot.rename', title: 'Unknown', shotId: { ref: 'missing' } }] }))
+    .toMatchObject({ ok: false, code: 'COMMAND_FAILED', message: expect.stringContaining('Batch step 3') });
+  expect(editorProjectStore.getSnapshot()).toBe(before);
+  const created = command(batch);
+  expect(created).toMatchObject({ ok: true, data: { references: { next: expect.any(String) }, changed: true } });
+  const newShot = editorProjectStore.getSnapshot()!.project.shots.at(-1)!;
+  expect(created).toMatchObject({ ok: true, data: { references: { next: newShot.id } } });
+  expect(newShot.name).toBe('Renamed');
+  expect(shotStore.getCurrentShotId()).toBe(IDS.shot);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+  expect(command(batch)).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(editorProjectStore.getSnapshot()!.project).toEqual(before.project);
+});
+
+it('places existing art and a character in a specified non-current Shot with native background and Undo semantics', () => {
+  const project = buildProject();
+  editorProjectStore.open('C:/tmp/cli-stage.pandastage', project);
+  shotStore.select(IDS.shot);
+  const initial = command({ name: 'state' });
+  if (!initial.ok) throw new Error(initial.message);
+  const session = initial.data.session;
+  const edit = (data: Record<string, unknown>) => command({ session, expectedRevision: editorProjectStore.getSnapshot()!.revision, ...data });
+  const created = edit({ name: 'shot.create', title: 'Arrival', durationMs: 2000 });
+  if (!created.ok) throw new Error(created.message);
+  const shotId = created.data.shotId;
+  const backdrop = edit({ name: 'layer.place', shotId, source: { kind: 'image', assetId: IDS.assetBg, asBackground: true },
+    position: { x: 900, y: 500 } });
+  if (!backdrop.ok) throw new Error(backdrop.message);
+  const panda = edit({ name: 'layer.place', shotId, source: { kind: 'character', characterId: IDS.character },
+    position: { x: 238, y: 450 } });
+  if (!panda.ok) throw new Error(panda.message);
+  const before = editorProjectStore.getSnapshot()!;
+  const target = before.project.shots.find(shot => shot.id === shotId)!;
+  expect(target.backgroundLayerId).toBe(backdrop.data.layerId);
+  expect(target.layers).toContainEqual(expect.objectContaining({ id: backdrop.data.layerId, locked: true, zIndex: 0 }));
+  expect(target.layers).toContainEqual(expect.objectContaining({ id: panda.data.layerId, x: 238, y: 450,
+    source: { kind: 'character', characterId: IDS.character, expressionId: IDS.expressionNormal } }));
+  expect(shotStore.getCurrentShotId()).toBe(IDS.shot);
+  expect(edit({ name: 'layer.edit', shotId, layerId: backdrop.data.layerId, edit: { kind: 'delete', timeMs: 500 } }))
+    .toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+  expect(editorProjectStore.getSnapshot()).toBe(before);
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(editorProjectStore.getSnapshot()?.project.shots.find(shot => shot.id === shotId)?.layers).toHaveLength(1);
+});
+
+it('explicitly selects a different Shot’s protected background without changing the Project or History', () => {
+  const project = buildProject();
+  editorProjectStore.open('C:/tmp/cli-bg.pandastage', project);
+  shotStore.select(IDS.shot);
+  const state = command({ name: 'state' });
+  if (!state.ok) throw new Error(state.message);
+  const session = state.data.session;
+  const created = command({ name: 'shot.edit', shotId: IDS.shot, edit: { kind: 'duplicate' }, session,
+    expectedRevision: editorProjectStore.getSnapshot()!.revision });
+  if (!created.ok) throw new Error(created.message);
+  const before = editorProjectStore.getSnapshot()!;
+  const second = before.project.shots[1]!;
+  const layerId = second.backgroundLayerId!;
+  const history = editorProjectStore.history.getSnapshot();
+  expect(command({ name: 'navigate', session, shotId: second.id, layerId: IDS.layerBg })).toMatchObject({ ok: false, code: 'NOT_FOUND' });
+  expect(shotStore.getCurrentShotId()).toBe(IDS.shot);
+  expect(command({ name: 'query', target: { kind: 'object', shotId: second.id, layerId } }).ok).toBe(true);
+  expect(shotStore.getCurrentShotId()).toBe(IDS.shot);
+  expect(command({ name: 'navigate', session, shotId: second.id, layerId })).toMatchObject({ ok: true,
+    data: { changed: false, shotId: second.id, layerId } });
+  expect(selectionStore.getSelectedLayerId()).toBe(layerId);
+  expect(shotStore.getCurrentShotId()).toBe(second.id);
+  expect(command({ name: 'navigate', session, shotId: second.id, layerId: null })).toMatchObject({ ok: true, data: { layerId: null } });
+  selectionStore.select(layerId);
+  expect(selectionStore.getSelectedLayerId()).toBeNull();
+  expect(editorProjectStore.getSnapshot()).toBe(before);
+  expect(editorProjectStore.history.getSnapshot()).toBe(history);
+});
+
+it('guards v1 editing envelopes against a GUI revision change and preserves unguarded v1 and sequence behavior', () => {
+  const service = new DialogueService({ createId: () => dialogueId });
+  const source = service.create(buildProject(), { shotId: IDS.shot, text: 'Original', pointTimeMs: 500, speakerType: 'narrator' });
+  editorProjectStore.open('C:/tmp/cli-version.pandastage', source);
+  const state = command({ name: 'state' });
+  if (!state.ok) throw new Error(state.message);
+  const session = state.data.session;
+  const expectedRevision = editorProjectStore.getSnapshot()!.revision;
+  editorProjectStore.editProject(project => service.update(project, { shotId: IDS.shot, dialogueId, text: 'GUI edit' }), 'GUI');
+  const before = editorProjectStore.getSnapshot()!;
+  const history = editorProjectStore.history.getSnapshot();
+  const edit = { name: 'dialogue.update', shotId: IDS.shot, dialogueId, text: 'CLI edit' };
+  for (const payload of [edit, { name: 'undo' }, { name: 'batch', operations: [edit] }, { name: 'sequence', operations: [edit] },
+    { name: 'dialogue.anchor', shotId: IDS.shot, dialogueId, edit: { kind: 'remove', anchorId: IDS.layerAsset } },
+    { name: 'dialogue.timing', shotId: IDS.shot, dialogueId, startMs: 0, endMs: 200 },
+    { name: 'preset.apply', shotId: IDS.shot, layerId: IDS.layerAsset, presetId: 'fade-in' },
+    { name: 'recipe.apply', shotId: IDS.shot, layerId: IDS.layerAsset, recipeId: IDS.layerBg, startMs: 0, bindings: {} }]) {
+    expect(command({ ...payload, session, expectedRevision })).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+  }
+  expect(editorProjectStore.getSnapshot()).toBe(before);
+  expect(editorProjectStore.history.getSnapshot()).toBe(history);
+  expect(command({ name: 'sequence', session, expectedRevision: before.revision, operations: [edit,
+    { ...edit, dialogueId: IDS.layerAsset }, { name: 'undo' }] })).toMatchObject({ ok: true, data: {
+    allSucceeded: false, changed: true, steps: [{ result: { ok: true } }, { result: { ok: false } }, { result: { ok: true } }],
+  } });
+  expect(command({ ...edit, session })).toMatchObject({ ok: true, data: { changed: true, dirty: true } });
+  expect(editorProjectStore.getSnapshot()!.project.shots[0]!.dialogues[0]!.text).toBe('CLI edit');
 });

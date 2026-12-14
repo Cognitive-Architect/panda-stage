@@ -1,0 +1,46 @@
+# Windows 安装版 CLI 与动画 Skill
+
+启动 Panda Stage。打开 **工具 → 桌面自动化**，复制读取命令；Windows 安装版使用随软件提供的 `panda-live.cmd`。也可在 PowerShell 中设置实际安装路径：
+
+```powershell
+$InstallRoot = '把这里改为 Panda Stage 的实际安装目录'
+$PandaCli = Join-Path $InstallRoot 'resources\automation\panda-live.cmd'
+& $PandaCli sessions
+& $PandaCli capabilities
+& $PandaCli help query
+```
+
+若有多条会话，在命令前加 `--session <会话 ID>`，或沿用工具抽屉提供的 `--session-file <路径>`。含引号、中文或复杂字段的 JSON 参数优先用 UTF-8 文件和 `--params-file <路径>`。CLI 复用已安装应用的 Electron 运行时，不需要另装 Node.js、pnpm 或源码。它只连接正在运行的编辑器，不另开编辑窗口。源码开发时原有 `pnpm automation:cli` 或 `node scripts/panda-live.cjs` 继续可用。
+
+## 把 Skill 装到本机 Codex
+
+关闭或重新打开 Codex 会话前，先把安装目录中的 `resources\skills\panda-stage-animation` 目录完整复制到本机 Codex 用户级 Skill 目录：
+
+```powershell
+$SkillSource = Join-Path $InstallRoot 'resources\skills\panda-stage-animation'
+$SkillHome = Join-Path $HOME '.agents\skills'
+New-Item -ItemType Directory -Path $SkillHome -Force | Out-Null
+$SkillDestination = Join-Path $SkillHome 'panda-stage-animation'
+if (Test-Path -LiteralPath $SkillDestination) {
+    throw '已安装 panda-stage-animation；先检查现有目录再决定是否替换。'
+}
+Copy-Item -LiteralPath $SkillSource -Destination $SkillDestination -Recurse
+```
+
+在本机 Codex 刷新 Skill 列表或重开会话后，用 `$panda-stage-animation` 开始，提供实际安装路径和作品要求。Skill 不添加新软件能力；它会以当前版本的 `capabilities`、`help` 和正式回执为准。参见 [OpenAI CLI 的用户级 Skill 目录](https://developers.openai.com/api/reference/cli)。
+
+## 首次实机核对
+
+使用包含中文和空格的正常 Windows 安装路径（不安装 Node.js），确认工具抽屉命令和上述 `sessions`、`capabilities`、`help query` 都能返回 JSON。然后通过 UTF-8 参数文件查询打开的工程；另以无效命令确认退出码非零。再核对 Codex 能发现 Skill。Windows 安装版、真实素材和作品验收须分别记录；源码单测或 Linux 环境成功不能替代实机验收。
+
+## 交付核对
+
+| 范围 | 已接入的正式路径 | 不应代称完成的范围 |
+| --- | --- | --- |
+| A 工程 | 会话与发现；显式创建、打开、关闭、保存和原生另存；正式标题/导出设置；分级查询和指定轨道键；版本、暂停、批次与 History | 舞台宽高/帧率为项目模型中的固定值。 |
+| B 素材与舞台 | 普通素材、跨工程资源、FLA 位图与声音；查引用、编辑素材属性、安全删除；整图角色、已有角色的骨骼操作；指定镜头和图层编辑；原生 Graphic 节点/内帧/实例分离 | 不把 FLA 候选当作可提交的原生 Graphic、帧序列或分件；不承诺所有引用的全局替换、专业绑定与遮罩/变形功能已开放。 |
+| C 表演 | 剧本/动作/配方、根轨道键与缓动、正式相机及运镜预设、对白配音/字幕、手工口型及独立声音片段 | 不承诺全部分件/骨骼/节点属性动画、片段分组/联动、动画区间保存为复用表演资产。 |
+| D 观察与出片 | 正式帧和局部预览、正式预检和五格式导出、可查任务及原生工程副本 | 正式导出位置/覆盖规则按产品预检执行；Linux 中模拟 Windows 卷检查的证据不等于 Windows 正式交付验收。 |
+| E 安装与创作 | Windows 安装包启动入口与创作 Skill 配置 | Windows 正式安装、无 Node.js PATH、中文/空格路径、实际本机 Codex、可选 Adobe Animate 参照和 Owner 验收均须分别记录。 |
+
+Windows 接手时，从同一 PR 的确切提交构建并安装，选择本机 NTFS 工作目录。用没有 Node.js/pnpm 的 PowerShell 运行安装包自带的启动器，核对 `sessions`、`capabilities`、一条 UTF‑8 参数文件命令及错误退出码。安装 Skill 后，只用正式 CLI 建工程、放入两角色两镜头、配音与音效、观察再修正、保存并关闭重开，最后确认五格式实际文件和至少一段可播放成片。把确切版本、命令、已通过项与尚未执行项分开记录。

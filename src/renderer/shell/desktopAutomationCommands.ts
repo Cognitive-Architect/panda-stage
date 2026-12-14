@@ -1,6 +1,14 @@
+import { applyDesktopCameraEdit } from './desktopAutomationCamera';
+import { applyDesktopGraphicEdit } from './desktopAutomationGraphic';
+import { applyDesktopSoundEdit } from './desktopAutomationAudio';
+import { applyDesktopCharacterEdit } from './desktopAutomationCharacter';
+import { applyDesktopAssetEdit } from './desktopAutomationAssetEdit';
+import { applyDesktopStagingEdit } from './desktopAutomationStaging';
+import { applyDesktopLayerKeyframe } from './desktopAutomationLayerKeyframe';
+import { queryDesktopProject } from './desktopAutomationQuery';
 import { editDialogueAnchor, removeDialogueAnchor } from '../../domain/services/DialogueAnchorService';
 import {
-  ACTION_PRESETS, DialogueService, applyActionRecipe,
+  ACTION_PRESETS, DialogueService, ShotService, applyActionRecipe,
   applyCreativeIntentBinding, editCreativeIntent, planCreativeIntentBinding, summarizeCreativeActionBinding,
   applyScriptPerformancePlan, planScriptPerformance,
   type Project, type ScriptDialogueAudioOverride, type ScriptPerformancePlan,
@@ -15,6 +23,7 @@ import { shotStore } from '../stores/shotStore';
 import { dialoguePerformanceLinkStore } from '../stores/dialoguePerformanceLinkStore';
 
 const dialogue = new DialogueService();
+const shots = new ShotService();
 const fail = (code: Extract<DesktopAutomationResult, { ok: false }>['code'], message: string): DesktopAutomationResult => ({ ok: false, code, message });
 
 function outcome(beforeRevision: number, data: Record<string, unknown>): DesktopAutomationResult {
@@ -66,7 +75,20 @@ function readState(request: DesktopAutomationRendererRequest): DesktopAutomation
   } };
 }
 
-function editProject(project: Project, operation: DesktopAutomationEdit): { project: Project; label: string; target: Record<string, unknown> } {
+type ShotEdit = Extract<DesktopAutomationRendererRequest['command'], { name: 'shot.create' | 'shot.rename' }>;
+type PureEdit = DesktopAutomationEdit | Omit<Extract<ShotEdit, {name: 'shot.create'}>, 'session' | 'expectedRevision'>
+  | Omit<Extract<ShotEdit, {name: 'shot.rename'}>, 'session' | 'expectedRevision'>;
+
+function editProject(project: Project, operation: PureEdit): { project: Project; label: string; target: Record<string, unknown> } {
+  if (operation.name === 'shot.create') {
+    const next = shots.create(project, { name: operation.title, durationMs: operation.durationMs });
+    return { project: next, label: '创建镜头', target: { shotId: next.shots.at(-1)!.id } };
+  }
+  if (operation.name === 'shot.rename') {
+    const existing = project.shots.find(({ id }) => id === operation.shotId);
+    const next = existing?.name === operation.title ? project : shots.rename(project, operation.shotId, operation.title);
+    return { project: next, label: '重命名镜头', target: { shotId: operation.shotId } };
+  }
   const { shotId } = operation;
   if (operation.name === 'dialogue.update') {
     const { text, dialogueId } = operation;
@@ -111,7 +133,7 @@ function editProject(project: Project, operation: DesktopAutomationEdit): { proj
     label: '应用操作配方', target: { shotId, layerId, recipeId, startMs } };
 }
 
-type SerialOperation = DesktopAutomationEdit | { name: 'undo' };
+type SerialOperation = PureEdit | { name: 'undo' };
 function commitOne(operation: SerialOperation): DesktopAutomationResult {
   const current = editorProjectStore.getSnapshot()!;
   try {
@@ -242,6 +264,15 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
   if (Date.now() >= request.deadlineMs) return fail('TIMEOUT', 'The desktop command expired.');
   const command = request.command;
   if (command.name === 'state') return readState(request);
+  if (command.name === 'asset.import' || command.name === 'resource.source' || command.name === 'resource.preview' || command.name === 'resource.apply' ||
+      command.name === 'fla.raster.import' || command.name === 'fla.sound.import') {
+    return fail('UNAVAILABLE', 'Asset import requires the guarded desktop dispatch.');
+  }
+  if (command.name === 'asset.delete') return fail('UNAVAILABLE', 'Asset deletion requires the guarded desktop dispatch.');
+  if (command.name === 'query') return queryDesktopProject(request.sessionId, command.target);
+  if (command.name === 'project.create' || command.name === 'project.open' || command.name === 'project.close' || command.name === 'project.save') {
+    return fail('UNAVAILABLE', 'Project lifecycle commands require the official desktop dispatch.');
+  }
   if (command.name === 'completion.plan' || command.name === 'completion.apply') {
     return fail('UNAVAILABLE', '批量完善需要正式桌面会话。');
   }
@@ -256,8 +287,87 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
     command.session.instanceId !== editorProjectStore.getProjectInstanceId()) {
     return fail('STALE_SESSION', 'The original desktop Project session is no longer active. Read state again.');
   }
+  // These commands commit synchronously after leaving the desktop queue. Check the
+  // live revision here, not when the socket request arrives. Keep the existing
+  // arrangement path's version check and v1 error contract unchanged.
+  if ('expectedRevision' in command && command.expectedRevision !== undefined &&
+      command.name !== 'arrangement.edit' && command.name !== 'arrangement.apply' &&
+      command.expectedRevision !== current.revision) {
+    return fail('REVISION_CONFLICT', 'Project changed. Read its revision again.');
+  }
   try {
     editorProjectStore.assertProjectOperationIdle();
+    if (command.name === 'asset.edit') {
+      const change = editorProjectStore.editProjectWithResult<ReturnType<typeof applyDesktopAssetEdit>['value']>(project => applyDesktopAssetEdit(
+        project, command.edit, assetId => editorProjectStore.assertAssetNotDeleting(assetId),
+      ));
+      return outcome(current.revision, { command: command.name, ...change.value });
+    }
+    if (command.name === 'project.settings') {
+      const { title, exportPreferences } = command.settings;
+      const updated = editorProjectStore.editProject(project => {
+        const next = { ...project };
+        if (title !== undefined) next.name = title;
+        if (exportPreferences === null) delete next.exportPreferences;
+        else if (exportPreferences !== undefined) next.exportPreferences = exportPreferences;
+        return next;
+      }, '修改工程设置');
+      return outcome(current.revision, { command: command.name, projectId: updated.id,
+        title: updated.name, exportPreferences: updated.exportPreferences ?? null });
+    }
+    if (command.name === 'character.create' || command.name === 'character.bone.create' || command.name === 'character.bone.edit') {
+      const change = editorProjectStore.editProjectWithResult(project => applyDesktopCharacterEdit(project, command,
+        assetId => editorProjectStore.assertAssetNotDeleting(assetId)));
+      return outcome(current.revision, { command: command.name, ...change.value });
+    }
+    if (command.name === 'audio.place' || command.name === 'audio.edit' || command.name === 'dialogue.create' ||
+        command.name === 'dialogue.edit' || command.name === 'mouth.cue') {
+      const change = editorProjectStore.editProjectWithResult(project => applyDesktopSoundEdit(project, command,
+        assetId => editorProjectStore.assertAssetNotDeleting(assetId)));
+      return outcome(current.revision, { command: command.name, ...change.value });
+    }
+    if (command.name === 'graphic.create' || command.name === 'graphic.edit' || command.name === 'graphic.instance.detach') {
+      const change = editorProjectStore.editProjectWithResult(project => applyDesktopGraphicEdit(project, command));
+      return outcome(current.revision, { command: command.name, ...change.value });
+    }
+    if (command.name === 'layer.keyframe') {
+      const change = editorProjectStore.editProjectWithResult(project => applyDesktopLayerKeyframe(project, command));
+      return outcome(current.revision, { command: command.name, ...change.value });
+    }
+    if (command.name === 'camera.edit') {
+      const change = editorProjectStore.editProjectWithResult(project => applyDesktopCameraEdit(project, command));
+      return outcome(current.revision, { command: command.name, ...change.value });
+    }
+    if (command.name === 'navigate') {
+      const shot = current.project.shots.find(({ id }) => id === command.shotId);
+      if (!shot || (command.layerId && !shot.layers.some(({ id }) => id === command.layerId))) {
+        return fail('NOT_FOUND', 'The requested Shot or Layer is not in the current Project.');
+      }
+      shotStore.select(shot.id);
+      if (command.layerId === null) selectionStore.clear();
+      else if (command.layerId === shot.backgroundLayerId && command.layerId) selectionStore.selectBackground();
+      else if (command.layerId) selectionStore.select(command.layerId);
+      if (command.timeMs !== undefined) timelineUiStore.seek(command.timeMs, shot.durationMs);
+      return outcome(current.revision, { command: command.name, shotId: shot.id,
+        layerId: selectionStore.getSelectedLayerId(), timeMs: timelineUiStore.getSnapshot().currentTimeMs });
+    }
+    if (command.name === 'redo') {
+      const label = editorProjectStore.history.getSnapshot().nextRedoLabel;
+      return outcome(current.revision, { command: 'redo', redone: editorProjectStore.redo() ? label : null });
+    }
+    if (command.name === 'shot.edit' && command.edit.kind === 'delete') {
+      shotStore.remove(command.shotId);
+      return outcome(current.revision, { command: command.name, action: command.edit.kind, shotId: command.shotId,
+        currentShotId: shotStore.getCurrentShotId() });
+    }
+    if (command.name === 'layer.place' || command.name === 'layer.edit' || command.name === 'shot.edit' || command.name === 'shot.from-template') {
+      const change = editorProjectStore.editProjectWithResult(project => applyDesktopStagingEdit(project, command,
+        assetId => editorProjectStore.assertAssetNotDeleting(assetId)));
+      return outcome(current.revision, { command: command.name, ...change.value });
+    }
+    if (command.name === 'shot.create' || command.name === 'shot.rename') {
+      return commitOne(command);
+    }
     if (command.name === 'arrangement.edit') {
       if (command.expectedRevision !== current.revision) return fail('COMMAND_FAILED', '工程已变化，请重新读取。');
       const { value: intentId } = editorProjectStore.editProjectWithResult(project => {
@@ -330,11 +440,30 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       return outcome(current.revision, { command: command.name, steps, allSucceeded: steps.every(({ result }) => result.ok) });
     }
     if (command.name === 'batch') {
+      const hasShotEdits = command.operations.some(({ name }) => name === 'shot.create' || name === 'shot.rename');
+      if (command.expectedRevision === undefined && hasShotEdits) {
+        return fail('INVALID_REQUEST', 'expectedRevision is required for Shot edits.');
+      }
+      const references = new Map<string, string>();
       const { value: steps } = editorProjectStore.editProjectWithResult((project) => {
         let next = project;
         const stepResults = command.operations.map((operation, index) => {
           try {
-            const change = editProject(next, operation);
+            let pure: PureEdit;
+            if (operation.name === 'shot.rename') {
+              const shotId = typeof operation.shotId === 'string' ? operation.shotId : references.get(operation.shotId.ref);
+              if (!shotId) throw new Error('Batch reference does not identify an earlier created Shot.');
+              pure = { ...operation, shotId };
+            } else {
+              pure = operation;
+            }
+            const change = editProject(next, pure);
+            if (operation.name === 'shot.create' && operation.as) {
+              if (references.has(operation.as)) throw new Error('Batch reference is already declared.');
+              const shotId = change.target.shotId;
+              if (typeof shotId !== 'string') throw new Error('Created Shot has no ID.');
+              references.set(operation.as, shotId);
+            }
             next = change.project;
             return { command: operation.name, ...change.target };
           } catch (error) {
@@ -343,7 +472,8 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         });
         return { project: next, value: stepResults };
       }, '桌面自动化批量编辑');
-      return outcome(current.revision, { command: command.name, steps });
+      return outcome(current.revision, { command: command.name, steps,
+        ...(references.size > 0 ? { references: Object.fromEntries(references) } : {}) });
     }
     if (command.name === 'recipe.preview') {
       const change = editProject(current.project, { ...command, name: 'recipe.apply' });

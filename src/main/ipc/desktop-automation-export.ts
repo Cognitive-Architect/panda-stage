@@ -1,0 +1,244 @@
+import path from 'node:path';
+import type { Project } from '../../domain';
+import type { DesktopAutomationResult, DesktopExportCommand } from '../../shared/desktop-automation-api';
+import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../shared/export-output-profile';
+import type { ExportPreparationCandidate, ExportPreparationIssue } from '../../shared/export-preparation-types';
+import { resolveExportScope, type ExportStartFormalRequest, type ExportStartResponse } from '../../shared/export-types';
+import type { ExportPreparationService } from '../services/ExportPreparationService';
+import type { ProjectService } from '../services/ProjectService';
+import type { ExportService, FullProbeExportResult } from '../services/ExportService';
+
+type PrepareCommand = Extract<DesktopExportCommand, { name: 'export.prepare' | 'observe.clip' }>;
+type Receipt = Extract<DesktopAutomationResult, { ok: true }>['data'];
+type FrozenReceipt = Pick<ExportPreparationCandidate, 'snapshotId' | 'scope' | 'renderSettings' | 'pngSequence'> & { plannedDurationMs?: number };
+type Job = {
+  id: string;
+  projectId: string;
+  instanceId: number;
+  revision: number;
+  signature: string;
+  phase: 'preparing' | 'prepared' | 'starting' | 'running' | 'copying' | 'completed' | 'failed' | 'cancelled';
+  candidate?: FrozenReceipt;
+  nativeJobId?: string;
+  cancelling?: boolean;
+  issues?: ExportPreparationIssue[];
+  error?: string;
+  nativeCopy?: { projectId: string; projectRoot: string; assetCount: number };
+  media?: Omit<FullProbeExportResult['probe'], 'raw'>;
+};
+const ok = (data: Receipt): DesktopAutomationResult => ({ ok: true, data });
+const missing = (): DesktopAutomationResult => ({ ok: false, code: 'NOT_FOUND', message: 'No matching CLI export job.' });
+
+/** Thin local receipts over the shared formal preflight and export owner. No second renderer or file writer. */
+export function createDesktopExportJobs(
+  preparation: Pick<ExportPreparationService, 'selectOutput' | 'prepare' | 'cancel' | 'discard' | 'peekSnapshotRetryStatus'>,
+  exporter: Pick<ExportService, 'getActiveJobId' | 'getJob' | 'cancelJob' | 'getCompletedOutputPath'>,
+  startFormalExport: (request: ExportStartFormalRequest, onMedia: (metadata: FullProbeExportResult['probe']) => void) => Promise<ExportStartResponse>,
+  getSnapshot: (root: string) => { project: Project; revision: number; dirty: boolean; openInstanceId?: number | null } | null,
+  projectService?: Pick<ProjectService, 'saveAsCopy'>,
+) {
+  const jobs = new Map<string, Job>();
+  const describe = (job: Job) => {
+    const native = job.nativeJobId ? exporter.getJob(job.nativeJobId) : null;
+    const candidate = job.candidate;
+    const current = native?.status === 'cancelling' ? 'running' : native?.status
+      ?? (job.phase === 'prepared' ? 'pending' : job.phase === 'preparing' || job.phase === 'starting' || job.phase === 'copying' ? 'running' : job.phase);
+    const retry = candidate && (current === 'pending' || current === 'failed')
+      ? preparation.peekSnapshotRetryStatus(candidate.snapshotId) : undefined;
+    const expired = current === 'pending' && !retry?.available;
+    return {
+      jobId: job.id, status: expired ? 'failed' : current, phase: expired ? 'expired' : native?.phase ?? job.phase,
+      cancelling: job.cancelling === true || native?.status === 'cancelling',
+      ...(retry && { snapshotAvailable: retry.available, expiresAt: retry.expiresAt }),
+      ...(retry && !retry.available && { recovery: 'Run export.prepare with a new jobId.' }),
+      projectId: job.projectId, instanceId: job.instanceId, revision: job.revision,
+      ...(candidate && { snapshotId: candidate.snapshotId, scope: candidate.scope ?? { kind: 'project' },
+        renderSettings: candidate.renderSettings, plannedDurationMs: candidate.plannedDurationMs,
+        ...(candidate.pngSequence && { pngSequence: candidate.pngSequence }) }),
+      ...(job.nativeCopy && { copy: job.nativeCopy }),
+      ...(job.issues && { issues: job.issues }), ...(job.error && { error: job.error }),
+      ...(job.nativeJobId && { nativeJobId: job.nativeJobId }),
+      ...(native && { completedFrames: native.completedFrames, totalFrames: native.totalFrames,
+        durationMs: native.durationMs, error: native.error, originalError: native.originalError, cleanupError: native.cleanupError,
+        diagnostics: native.diagnostics, deliveryWarnings: native.deliveryWarnings, recoveryPath: native.recoveryPath,
+        incomplete: native.incomplete,
+        ...(native.status === 'completed' && { outputPath: exporter.getCompletedOutputPath(native.jobId) ?? native.outputPath ?? native.outputDirectory,
+          ...(job.media && { media: job.media }) }) }),
+    };
+  };
+
+  const busy = () => Boolean(exporter.getActiveJobId()) || [...jobs.values()].some(({ phase }) =>
+    phase === 'preparing' || phase === 'starting');
+
+  async function discard(job: Job, candidate: FrozenReceipt): Promise<void> {
+    try { await preparation.discard(undefined, candidate.snapshotId); }
+    catch { job.error = 'Could not release the formal export snapshot; consult the desktop export diagnostics.'; }
+    job.candidate = undefined;
+  }
+
+  function launch(job: Job): void {
+    const candidate = job.candidate;
+    if (!candidate) return;
+    job.phase = 'starting';
+    job.error = undefined;
+    job.nativeJobId = undefined;
+    job.media = undefined;
+    void startFormalExport({ snapshotId: candidate.snapshotId, reuseSnapshot: false }, media => {
+      job.media = { codecName: media.codecName, pixelFormat: media.pixelFormat,
+        width: media.width, height: media.height, fps: media.fps, frameCount: media.frameCount, durationSeconds: media.durationSeconds,
+        hasAudio: media.hasAudio, audioCodecName: media.audioCodecName, audioSampleRate: media.audioSampleRate,
+        audioChannels: media.audioChannels, audioStartSeconds: media.audioStartSeconds, audioDurationSeconds: media.audioDurationSeconds,
+        formatDurationSeconds: media.formatDurationSeconds };
+    }).then((started) => {
+      job.nativeJobId = started.jobId;
+      job.phase = 'running';
+      if (job.cancelling && !exporter.cancelJob(started.jobId)) job.cancelling = false;
+    }, (error: unknown) => {
+      job.phase = 'failed';
+      job.cancelling = false;
+      job.error = error instanceof Error ? error.message : 'Formal export could not start.';
+    });
+  }
+
+  async function prepare(job: Job, root: string, snapshot: NonNullable<ReturnType<typeof getSnapshot>>, cmd: PrepareCommand): Promise<void> {
+    const { project, dirty } = snapshot;
+    const { instanceId: openInstanceId, projectId, revision } = job;
+    const target = cmd.name === 'export.prepare' ? cmd.target : {
+      format: 'mp4' as const, scope: { kind: 'range' as const, ...cmd.range },
+      output: cmd.output ?? { ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width: 640, height: 360, quality: 'compact' as const },
+    };
+    const images = 'options' in target;
+    const pngSequence = images ? { ...target.options,
+      ...(target.format === 'sprite-sheet' ? { spriteSheet: true as const } : {}) } : undefined;
+    let selectionId: string | undefined;
+    try {
+      const selection = await preparation.selectOutput({
+        projectRoot: root, projectId, projectName: project.name, openInstanceId,
+        ...(images ? { pngSequence } : { videoFormat: target.format }),
+      }, cmd.outputPath, !images && target.overwrite ? async () => true : undefined, true);
+      if (selection.status !== 'selected') {
+        job.phase = job.cancelling || selection.status === 'cancelled' ? 'cancelled' : 'failed';
+        if (selection.status === 'blocked') job.issues = [selection.issue];
+        return;
+      }
+      selectionId = selection.selectionId;
+      if (job.cancelling) {
+        job.phase = 'cancelled';
+        await preparation.discard(selectionId);
+        return;
+      }
+      const prepared = await preparation.prepare({
+        selectionId, attemptId: job.id, projectRoot: root, projectId, openInstanceId,
+        project, dirty, revision, cameraMode: cmd.cameraMode ?? 'static',
+        ...(images ? {} : { scope: target.scope, ...(target.gifLoop !== undefined && { gifLoop: target.gifLoop }) }),
+        output: target.output ?? DEFAULT_EXPORT_OUTPUT_CONFIGURATION,
+      });
+      if (prepared.status !== 'PREPARATION_READY') {
+        job.phase = prepared.status === 'CANCELLED' || job.cancelling ? 'cancelled' : 'failed';
+        if (prepared.status === 'BLOCK') job.issues = prepared.issues;
+        return;
+      }
+      if (job.cancelling) {
+        await discard(job, prepared.candidate);
+        job.phase = 'cancelled';
+        return;
+      }
+      const { snapshotId, scope, renderSettings, pngSequence: sequence } = prepared.candidate;
+      job.candidate = { snapshotId, scope, renderSettings, pngSequence: sequence,
+        ...(!sequence && { plannedDurationMs: resolveExportScope(project, scope ?? { kind: 'project' }).durationMs }) };
+      job.phase = 'prepared';
+      if (cmd.name === 'observe.clip') launch(job);
+    } catch (error) {
+      if (selectionId) await preparation.discard(selectionId).catch(() => false);
+      job.phase = job.cancelling ? 'cancelled' : 'failed';
+      job.error = error instanceof Error ? error.message : 'Formal export preflight failed.';
+    }
+  }
+
+  return {
+    has: (jobId: string) => jobs.has(jobId),
+    inspect(command: Extract<DesktopExportCommand, { name: 'job.status' | 'job.cancel' }>): DesktopAutomationResult {
+      const job = jobs.get(command.jobId);
+      if (!job) return missing();
+      if (command.name === 'job.status') return ok(describe(job));
+      let accepted = false;
+      if (job.nativeJobId) accepted = exporter.cancelJob(job.nativeJobId);
+      else if (job.phase === 'preparing' || job.phase === 'starting') {
+        job.cancelling = true;
+        preparation.cancel(job.id);
+        accepted = true;
+      } else if (job.phase === 'prepared' && job.candidate) {
+        const candidate = job.candidate;
+        job.phase = 'cancelled';
+        void discard(job, candidate);
+        accepted = true;
+      }
+      return ok({ ...describe(job), accepted });
+    },
+    request(command: Exclude<DesktopExportCommand, { name: 'job.status' | 'job.cancel' }>, projectRoot: string): DesktopAutomationResult {
+      const existing = jobs.get(command.jobId);
+      if (command.name === 'export.start') {
+        if (!existing || existing.projectId !== command.session.projectId ||
+          existing.instanceId !== command.session.instanceId) return missing();
+        const receipt = describe(existing);
+        if (!receipt.snapshotAvailable || (existing.phase !== 'prepared' && !(command.retry && receipt.status === 'failed'))) {
+          return ok(receipt); // A repeated request never queues another export.
+        }
+        if (busy()) return { ok: false, code: 'UNAVAILABLE', message: 'Another formal export is active.' };
+        launch(existing);
+        return ok(describe(existing));
+      }
+      const requestedPath = command.name === 'project.save-as' ? command.parentDirectory : command.outputPath;
+      if (!path.isAbsolute(requestedPath)) return { ok: false, code: 'INVALID_REQUEST', message: 'Use an absolute path on this desktop.' };
+      if (existing) return existing.signature === JSON.stringify(command)
+        ? ok(describe(existing))
+        : { ok: false, code: 'INVALID_REQUEST', message: 'This jobId is already assigned to a different request.' };
+      if (command.name !== 'project.save-as' && busy()) return { ok: false, code: 'UNAVAILABLE', message: 'Another formal export is active.' };
+      const snapshot = getSnapshot(projectRoot);
+      if (!snapshot || snapshot.project.id !== command.session.projectId || snapshot.openInstanceId !== command.session.instanceId) {
+        return { ok: false, code: 'STALE_SESSION', message: 'The Main export snapshot is not available for the active Project.' };
+      }
+      if (snapshot.revision !== command.expectedRevision) {
+        return { ok: false, code: 'REVISION_CONFLICT', message: 'The editor revision has not synchronized or changed; query before retrying.' };
+      }
+      const target = command.name === 'export.prepare' ? command.target : undefined;
+      if ((target?.format === 'png-sequence' && target.options.spriteSheet) ||
+        (target?.format === 'sprite-sheet' && !target.options.transparent)) {
+        return { ok: false, code: 'INVALID_REQUEST', message: 'Select a consistent image format; sprite sheets require transparent frames.' };
+      }
+      const job: Job = { id: command.jobId, projectId: command.session.projectId, instanceId: command.session.instanceId,
+        revision: snapshot.revision, phase: 'preparing', signature: JSON.stringify(command) };
+      jobs.set(job.id, job);
+      for (const [id, older] of jobs) {
+        if (jobs.size <= 32) break;
+        const { status } = describe(older);
+        if (status === 'failed' || status === 'cancelled' || status === 'completed' || status === 'pending') {
+          jobs.delete(id);
+          if (older.candidate && status !== 'completed') void discard(older, older.candidate);
+        }
+      }
+      if (command.name === 'project.save-as') {
+        if (!projectService) {
+          jobs.delete(job.id);
+          return { ok: false, code: 'UNAVAILABLE', message: 'Native Project copy is unavailable.' };
+        }
+        job.phase = 'copying';
+        const assertOpenInstance = () => {
+          const current = getSnapshot(projectRoot);
+          if (current?.project.id !== job.projectId || current.openInstanceId !== job.instanceId || current.revision !== job.revision) {
+            throw new Error('PROJECT_SNAPSHOT_CHANGED');
+          }
+        };
+        void projectService.saveAsCopy({ projectRoot, parentDirectory: command.parentDirectory, projectName: command.projectName,
+          project: snapshot.project, revision: snapshot.revision }, assertOpenInstance).then((copy) => {
+          job.nativeCopy = { projectId: copy.project.id, projectRoot: copy.projectRoot, assetCount: copy.project.assets.length };
+          job.phase = 'completed';
+        }, (error: unknown) => {
+          job.error = error instanceof Error ? error.message : 'Native Project copy failed.';
+          job.phase = 'failed';
+        });
+      } else void prepare(job, projectRoot, snapshot, command);
+      return ok(describe(job));
+    },
+  };
+}

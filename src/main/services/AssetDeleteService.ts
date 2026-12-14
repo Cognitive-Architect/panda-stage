@@ -1,3 +1,4 @@
+import { realpath } from 'node:fs/promises';
 import path from 'node:path';
 import {
   ProjectSchema,
@@ -156,18 +157,23 @@ export class AssetDeleteService {
             );
           }
 
+          const assetPath = this.resolveAssetPath(transaction.projectRoot, asset);
+          const otherAssets = current.project.assets.filter(candidate => candidate.id !== asset.id);
+          if (otherAssets.some(candidate => path.relative(assetPath, path.resolve(transaction.projectRoot, candidate.relativePath)) === '')) {
+            throw new AssetDeleteServiceError('ASSET_DELETE_FAILED', transaction.projectRoot, asset.id,
+              '其他素材记录仍共享此文件，不能删除。');
+          }
           const staged: StagedAssetDeleteFile[] = [];
           try {
-            const assetEntry = await this.fileSystem.stage(
-              this.resolveAssetPath(transaction.projectRoot, asset),
-              'asset',
-              true,
-            );
+            const canonicalRoot = await realpath(transaction.projectRoot);
+            await this.assertNativeDeletePath(transaction.projectRoot, canonicalRoot, assetPath, true);
+            const candidateThumbnailPath = otherAssets.some(candidate => candidate.sha256 === asset.sha256)
+              ? null : this.thumbnailPath(transaction.projectRoot, asset);
+            const thumbnailPath = candidateThumbnailPath &&
+              await this.assertNativeDeletePath(transaction.projectRoot, canonicalRoot, candidateThumbnailPath, false)
+              ? candidateThumbnailPath : null;
+            const assetEntry = await this.fileSystem.stage(assetPath, 'asset', true);
             if (assetEntry) staged.push(assetEntry);
-            const thumbnailPath = this.thumbnailPath(
-              transaction.projectRoot,
-              asset,
-            );
             if (thumbnailPath) {
               const thumbnailEntry = await this.fileSystem.stage(
                 thumbnailPath,
@@ -379,6 +385,18 @@ export class AssetDeleteService {
           references,
         },
       );
+    }
+  }
+
+  private async assertNativeDeletePath(projectRoot: string, canonicalRoot: string, filePath: string, required: boolean): Promise<boolean> {
+    const expected = path.resolve(canonicalRoot, path.relative(projectRoot, filePath));
+    try {
+      const actual = await realpath(filePath);
+      if (path.relative(expected, actual) !== '') throw new Error('Refusing to delete a file through a redirected Project path.');
+      return true;
+    } catch (error) {
+      if (!required && (error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+      throw error;
     }
   }
 

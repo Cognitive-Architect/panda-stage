@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import * as ts from 'typescript';
 import { describe, expect, it } from 'vitest';
 import {
   projectCreateErrorMessage,
@@ -112,10 +113,41 @@ describe('renderer project creation flow', () => {
   it('submits only parentDirectory, projectName, and metadata over IPC', () => {
     const shell = readFileSync('src/renderer/shell/EditorShell.tsx', 'utf8');
 
-    expect(shell).toMatch(
-      /project\.createAt\(\{[\s\S]{0,240}?parentDirectory,[\s\S]{0,240}?projectName,[\s\S]{0,240}?metadata:[\s\S]{0,240}?\}\)/u,
-    );
-    expect(shell).not.toMatch(/createAt\(\{[\s\S]{0,240}?projectRoot/u);
+    // Read only the arguments, never the projectRoot in the response.
+    const ast = ts.createSourceFile('EditorShell.tsx', shell, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+    const createCalls: ts.CallExpression[] = [];
+    function visit(node: ts.Node) {
+      if (ts.isCallExpression(node) && node.expression.getText(ast) === 'window.pandaStage.project.createAt') {
+        createCalls.push(node);
+      }
+      ts.forEachChild(node, visit);
+    }
+    visit(ast);
+    expect(createCalls.length).toBeGreaterThan(0);
+    for (const call of createCalls) {
+      expect(call.arguments).toHaveLength(1);
+      const [payload] = call.arguments;
+      if (!payload || !ts.isObjectLiteralExpression(payload)) throw new Error('Expected a single create-at request object');
+      const fields = [];
+      for (const property of payload.properties) {
+        if (ts.isSpreadAssignment(property)) {
+          // The GUI conditionally adds only templateRoot. No unknown object
+          // spread can smuggle a destination path into the request.
+          const spread = ts.isParenthesizedExpression(property.expression)
+            ? property.expression.expression : property.expression;
+          if (!ts.isConditionalExpression(spread) ||
+              !ts.isObjectLiteralExpression(spread.whenTrue) ||
+              !ts.isObjectLiteralExpression(spread.whenFalse)) {
+            throw new Error('Expected a conditional templateRoot-only request spread');
+          }
+          expect(spread.whenTrue.properties.map((part) => part.name?.getText(ast))).toEqual(['templateRoot']);
+          expect(spread.whenFalse.properties).toHaveLength(0);
+        } else {
+          fields.push(property.name?.getText(ast));
+        }
+      }
+      expect(fields.sort()).toEqual(['metadata', 'parentDirectory', 'projectName']);
+    }
     expect(shell).toMatch(
       /await\s+switchToProject\(\s*response\.value\.projectRoot/u,
     );

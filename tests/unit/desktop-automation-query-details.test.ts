@@ -1,0 +1,141 @@
+import { afterEach, expect, it } from 'vitest';
+import { CharacterBoneService, CharacterService, DialogueService, ProjectSchema, ShotService } from '../../src/domain';
+import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
+import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { selectionStore } from '../../src/renderer/stores/selectionStore';
+import { shotStore } from '../../src/renderer/stores/shotStore';
+import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
+import { adaptivePartsFixture } from '../helpers/adaptivePartsFixtures';
+import { buildProject, buildProjectWithAnimation, IDS } from './domain/testProject';
+
+const fixtureId = (id: number) => `72900000-0000-4000-8000-${String(id).padStart(12, '0')}`;
+function parseQuery(target: unknown) {
+  return DesktopAutomationRendererRequestSchema.parse({ requestId: fixtureId(1), sessionId: fixtureId(2),
+    appVersion: '0.1.0', deadlineMs: Date.now() + 5_000, command: { name: 'query', target } });
+}
+function query(target: unknown) {
+  return executeDesktopAutomation(parseQuery(target), () => false);
+}
+
+afterEach(() => editorProjectStore.clear());
+
+it('paginates explicit Shot dialogues, events, audio and track summaries without navigating or editing', () => {
+  const shotId = fixtureId(3);
+  const layerId = fixtureId(4);
+  const voiceId = fixtureId(5);
+  const voiceClipId = fixtureId(6);
+  const firstLine = fixtureId(7);
+  const secondLine = fixtureId(8);
+  const opacityEvent = fixtureId(9);
+  const pointEvent = fixtureId(10);
+  const created = new ShotService({ createId: () => shotId }).create(buildProject(), { name: 'Offstage', durationMs: 2500 });
+  const first = new DialogueService({ createId: () => firstLine }).create(created, {
+    shotId, text: 'A'.repeat(199) + '😋' + ' findme', pointTimeMs: 1200, speakerType: 'narrator',
+  });
+  const second = new DialogueService({ createId: () => secondLine }).create(first, {
+    shotId, text: 'Next line', pointTimeMs: 1500, speakerType: 'narrator',
+  });
+  const target = { kind: 'layer', layerId };
+  const project = ProjectSchema.parse({ ...second,
+    assets: [...second.assets, { id: voiceId, kind: 'audio', durationMs: 1000, name: 'Voice',
+      mimeType: 'audio/wav', relativePath: 'assets/private-voice.wav' }],
+    shots: second.shots.map(shot => shot.id !== shotId ? shot : { ...shot,
+      layers: [{ ...created.shots[0]!.layers[1], id: layerId, shotMotion: { tracks: [
+        { target, property: 'transform.offsetX', keys: [{ timeMs: 0, value: 1, interpolationToNext: 'linear' }, { timeMs: 500, value: 50, interpolationToNext: 'linear' }] },
+        { target, property: 'transform.offsetY', keys: [{ timeMs: 0, value: 0, interpolationToNext: 'linear' }] },
+      ] } }],
+      timelineEvents: [
+        { id: opacityEvent, layerId, type: 'opacity', startMs: 1000, endMs: 1200, from: 0, to: 1 },
+        { id: pointEvent, layerId, type: 'visibility', startMs: 1200, endMs: 1200, visible: false },
+      ],
+      audioClips: [{ id: voiceClipId, name: 'Voice', role: 'bgm', assetId: voiceId, startMs: 900, endMs: 1400 }],
+    }),
+  });
+  editorProjectStore.open('C:/private/cli-query.pandastage', project);
+  shotStore.select(IDS.shot);
+  selectionStore.select(IDS.layerAsset);
+  const before = editorProjectStore.getSnapshot();
+  const history = editorProjectStore.history.getSnapshot();
+  const targetDialogue = { kind: 'dialogues', shotId };
+  expect(query({ ...targetDialogue, limit: 1 })).toMatchObject({ ok: true, data: { shotId, total: 2, nextOffset: 1,
+    items: [{ id: firstLine, textPreview: 'A'.repeat(199), textTruncated: true,
+      speakerType: 'narrator', audioState: 'unbound', startMs: 1200, endMs: 1200 }] } });
+  expect(query({ ...targetDialogue, offset: 1, limit: 1 })).toMatchObject({ ok: true, data: { nextOffset: null,
+    items: [{ id: secondLine, textPreview: 'Next line', textTruncated: false }] } });
+  expect(query({ ...targetDialogue, search: 'findme' })).toMatchObject({ ok: true, data: { total: 1, items: [{ id: firstLine }] } });
+  expect(query({ ...targetDialogue, fromMs: 1190, toMs: 1200 })).toMatchObject({ ok: true, data: { total: 0 } });
+  expect(query({ ...targetDialogue, fromMs: 1200, toMs: 1500 })).toMatchObject({ ok: true, data: { total: 1, items: [{ id: firstLine }] } });
+  expect(query({ ...targetDialogue, fromMs: 1200, toMs: 1200 })).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+  expect(() => parseQuery({ ...targetDialogue, limit: 101 })).toThrow();
+
+  expect(query({ kind: 'timeline-events', shotId, layerId, toMs: 1200 })).toMatchObject({ ok: true, data: {
+    timeDomain: 'shot-local', items: [{ id: opacityEvent, type: 'opacity' }], total: 1,
+  } });
+  expect(query({ kind: 'timeline-events', shotId, layerId, fromMs: 1200 })).toMatchObject({ ok: true, data: {
+    timeDomain: 'shot-local', items: [{ id: pointEvent, type: 'visibility' }], total: 1,
+  } });
+  expect(query({ kind: 'timeline-events', shotId, layerId: IDS.layerAsset })).toMatchObject({ ok: false, code: 'NOT_FOUND' });
+  expect(query({ kind: 'audio-clips', shotId, fromMs: 1150, toMs: 1250 })).toMatchObject({ ok: true,
+    data: { items: [{ id: voiceClipId, assetId: voiceId, role: 'bgm', offsetMs: 0 }], total: 1 } });
+  expect(query({ kind: 'layer-tracks', shotId, layerId, search: 'transform.offsetX' })).toMatchObject({ ok: true,
+    data: { items: [{ target, property: 'transform.offsetX', keyCount: 2, firstTimeMs: 0, lastTimeMs: 500 }], total: 1 } });
+  const keyQuery = { kind: 'track-keys', shotId, layerId, trackTarget: target, property: 'transform.offsetX' };
+  expect(query({ ...keyQuery, toMs: 500 })).toMatchObject({ ok: true, data: {
+    timeDomain: 'shot-local', items: [{ timeMs: 0, value: 1, interpolationToNext: 'linear' }], total: 1,
+  } });
+  expect(query({ ...keyQuery, fromMs: 1, toMs: 501 })).toMatchObject({ ok: true, data: {
+    timeDomain: 'shot-local', items: [{ timeMs: 500, value: 50, interpolationToNext: 'linear' }], total: 1,
+  } });
+  expect(query({ ...keyQuery, fromMs: 500, toMs: 500 })).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+  expect(query({ ...keyQuery, trackTarget: { kind: 'layer', layerId: IDS.layerAsset } })).toMatchObject({ ok: false, code: 'NOT_FOUND' });
+  expect(editorProjectStore.getSnapshot()).toBe(before);
+  expect(editorProjectStore.history.getSnapshot()).toBe(history);
+  expect(shotStore.getCurrentShotId()).toBe(IDS.shot);
+  expect(selectionStore.getSelectedLayerId()).toBe(IDS.layerAsset);
+});
+
+it('locates typed asset and character definition summaries by stable ID without exposing source paths', () => {
+  const characterId = fixtureId(11);
+  const rootBoneId = fixtureId(12);
+  const parts = adaptivePartsFixture(IDS.assetChar);
+  const actionId = fixtureId(15);
+  const base = buildProjectWithAnimation();
+  const withBaked = ProjectSchema.parse({ ...base, characters: base.characters.map(character => character.id !== IDS.character
+    ? character
+    : { ...character, actions: [{ id: actionId, name: 'Walk', animationId: IDS.animation,
+      placement: { offsetX: 0, offsetY: 0, scale: 1 } }] }),
+  });
+  const built = new CharacterService({ createId: () => characterId }).createAdaptiveParts(withBaked, { name: '熊猫 骨架', parts });
+  const rig = new CharacterBoneService({ createId: () => rootBoneId }).createBone(built, characterId, {
+    parentBoneId: null, name: 'Root', partId: parts[0]!.partId, restLocal: { x: 12, y: 34, rotationDeg: 0 },
+  });
+  const project = ProjectSchema.parse({ ...rig, assets: rig.assets.map(asset => asset.id === IDS.assetChar
+    ? { ...asset, metadata: { status: 'error', code: 'ASSET_METADATA_FILE_UNREADABLE',
+      message: 'Failed C:/private/full-path.png' } } : asset) });
+  editorProjectStore.open('C:/private/cli-query.pandastage', project);
+
+  expect(query({ kind: 'characters', search: '熊猫' })).toMatchObject({ ok: true,
+    data: { total: 2, items: [{ id: IDS.character }, { id: characterId }] } });
+  const asset = query({ kind: 'asset', assetId: IDS.assetChar });
+  expect(asset).toMatchObject({ ok: true, data: { asset: { id: IDS.assetChar, kind: 'image', width: 640, height: 640,
+    metadataStatus: 'error', metadataCode: 'ASSET_METADATA_FILE_UNREADABLE' } } });
+  expect(JSON.stringify(asset)).not.toMatch(/private|relativePath|char\.png/u);
+  expect(query({ kind: 'asset', assetId: fixtureId(13) })).toMatchObject({ ok: false, code: 'NOT_FOUND' });
+
+  expect(query({ kind: 'character', characterId })).toMatchObject({ ok: true, data: { character: { id: characterId,
+    mode: 'adaptive-parts', partCount: parts.length, boneCount: 1, expressionCount: 0 } } });
+  const part = query({ kind: 'character', characterId, section: 'parts', limit: 1 });
+  expect(part).toMatchObject({ ok: true, data: { section: 'parts', nextOffset: 1,
+    items: [{ id: parts[0]!.partId, source: { kind: 'image', assetId: IDS.assetChar } }] } });
+  expect(JSON.stringify(part)).not.toMatch(/sourceId|imageMapping|restTransform/u);
+  expect(query({ kind: 'character', characterId, section: 'bones' })).toMatchObject({ ok: true, data: {
+    section: 'bones', items: [{ id: rootBoneId, parentBoneId: null, partId: parts[0]!.partId, restLocal: { x: 12, y: 34 } }],
+  } });
+  expect(query({ kind: 'character', characterId: IDS.character, section: 'expressions', search: '正常' })).toMatchObject({
+    ok: true, data: { character: { id: IDS.character, mode: 'single-image', baseAssetId: IDS.assetChar },
+      total: 1, items: [{ id: IDS.expressionNormal, source: { kind: 'image', assetId: IDS.assetChar } }] },
+  });
+  expect(query({ kind: 'character', characterId: IDS.character, section: 'actions' })).toMatchObject({ ok: true,
+    data: { items: [{ id: actionId, name: 'Walk', kind: 'baked' }], total: 1 } });
+  expect(query({ kind: 'character', characterId: fixtureId(14) })).toMatchObject({ ok: false, code: 'NOT_FOUND' });
+});

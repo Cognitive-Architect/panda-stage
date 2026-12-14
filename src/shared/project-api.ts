@@ -59,6 +59,7 @@ export const ProjectSwitchGuardRequestSchema = z
     projectRoot: FileSystemPathSchema,
     project: ProjectSchema,
     dirty: z.literal(true),
+    choice: z.enum(['save', 'discard']).optional(),
     revision: z.number().int().nonnegative(),
   })
   .strict();

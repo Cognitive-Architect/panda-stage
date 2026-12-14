@@ -1,0 +1,168 @@
+import { afterEach, expect, it } from 'vitest';
+import { CharacterBoneService, CharacterEndEffectorLockService, characterBoneWorldRestTransforms, type Project } from '../../src/domain';
+import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
+import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
+import { adaptiveCharacterOf, buildBoneFixture, buildLegPairFixture, LEG_PAIR_BONE_IDS, withBones } from '../helpers/boneTreeFixtures';
+import { buildProject, IDS } from './domain/testProject';
+
+const sessionId = '13900000-0000-4000-8000-000000000001';
+const requestId = '13900000-0000-4000-8000-000000000002';
+
+function run(command: unknown) {
+  const request = DesktopAutomationRendererRequestSchema.parse({
+    requestId, sessionId, appVersion: '0.1.0', deadlineMs: Date.now() + 5000, command,
+  });
+  return executeDesktopAutomation(request, () => false);
+}
+
+function open(project: Project) {
+  editorProjectStore.open('C:/tmp/cli-characters.pandastage', project);
+  const current = run({ name: 'state' });
+  if (!current.ok) throw new Error(current.message);
+  return current.data.session;
+}
+
+afterEach(() => { editorProjectStore.clear(); });
+
+it('creates an ordinary Character from current Project art in one editable History entry', () => {
+  const project = buildProject();
+  const session = open(project);
+  const initial = editorProjectStore.getSnapshot()!;
+  const command = { name: 'character.create', session, expectedRevision: initial.revision,
+    assetId: IDS.assetChar2, title: '漫画角色', expressionName: '平静' };
+
+  const finishDeletion = editorProjectStore.beginAssetDelete(IDS.assetChar2);
+  try {
+    expect(run(command)).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+    expect(editorProjectStore.getSnapshot()).toBe(initial);
+  } finally { finishDeletion(); }
+  expect(run({ ...command, assetId: IDS.unknownExpression })).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+  expect(editorProjectStore.getSnapshot()).toBe(initial);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+
+  const result = run(command);
+  if (!result.ok) throw new Error(result.message);
+  const { characterId, expressionId } = result.data;
+  expect(result.data).toMatchObject({ changed: true, dirty: true, revision: initial.revision + 1 });
+  const created = editorProjectStore.getSnapshot()!;
+  expect(created.project.characters.find(character => character.id === characterId)).toMatchObject({
+    name: '漫画角色', mode: 'single-image', baseAssetId: IDS.assetChar2,
+    defaultExpressionId: expressionId, expressions: [{ id: expressionId, name: '平静', assetId: IDS.assetChar2 }],
+  });
+  expect(created.project.voiceProfiles).toContainEqual(expect.objectContaining({ characterId, locale: 'zh-CN' }));
+  expect(created.project.shots).toEqual(project.shots);
+  expect(run(command)).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+  expect(editorProjectStore.getSnapshot()).toBe(created);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(editorProjectStore.getSnapshot()?.project.characters).toEqual(project.characters);
+  expect(editorProjectStore.getSnapshot()?.project.voiceProfiles).toEqual(project.voiceProfiles);
+  expect(editorProjectStore.redo()).toBe(true);
+  expect(editorProjectStore.getSnapshot()?.project.characters.at(-1)?.id).toBe(characterId);
+});
+
+it('adds a root and a child Bone to the addressed existing rig and uses domain checks for invalid targets', () => {
+  const fixture = buildBoneFixture();
+  const session = open(fixture.project);
+  const edit = (characterId: string, bone: unknown) => run({
+    name: 'character.bone.create', session, expectedRevision: editorProjectStore.getSnapshot()!.revision, characterId, bone,
+  });
+  const initial = editorProjectStore.getSnapshot();
+  expect(edit(IDS.character, { parentBoneId: null })).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+  expect(editorProjectStore.getSnapshot()).toBe(initial);
+
+  const root = edit(fixture.characterId, { parentBoneId: null, name: '根', length: 40 });
+  if (!root.ok) throw new Error(root.message);
+  const rootId = root.data.boneId;
+  expect(root.data).toMatchObject({ characterId: fixture.characterId, changed: true });
+  const withRoot = editorProjectStore.getSnapshot();
+  expect(edit(fixture.characterId, { parentBoneId: null })).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+  expect(edit(fixture.characterId, { parentBoneId: IDS.unknownExpression })).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+  expect(editorProjectStore.getSnapshot()).toBe(withRoot);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+
+  const child = edit(fixture.characterId, { parentBoneId: rootId, partId: fixture.partIds[0], name: '臂', minDeg: -75, maxDeg: 80 });
+  if (!child.ok) throw new Error(child.message);
+  const rig = adaptiveCharacterOf(editorProjectStore.getSnapshot()!.project, fixture.characterId);
+  expect(rig.bones).toMatchObject([
+    { id: rootId, name: '根', parentBoneId: null, length: 40 },
+    { id: child.data.boneId, name: '臂', parentBoneId: rootId, partId: fixture.partIds[0], minDeg: -75, maxDeg: 80 },
+  ]);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(2);
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(adaptiveCharacterOf(editorProjectStore.getSnapshot()!.project, fixture.characterId).bones?.map(({ id }) => id)).toEqual([rootId]);
+});
+
+it('edits, binds, reparents and deletes explicit Bones without losing the native History and dependency cleanup', () => {
+  const fixture = buildBoneFixture();
+  const root = '13900000-0000-4000-8000-000000000010';
+  const left = '13900000-0000-4000-8000-000000000011';
+  const right = '13900000-0000-4000-8000-000000000012';
+  const tip = '13900000-0000-4000-8000-000000000013';
+  const assembled = withBones(fixture.project, fixture.characterId, [
+    { id: root, parentBoneId: null, restLocal: { x: 30, y: 40, rotationDeg: 25 } },
+    { id: left, parentBoneId: root, restLocal: { x: -50, y: 40, rotationDeg: 30 } },
+    { id: right, parentBoneId: root, restLocal: { x: 50, y: 40, rotationDeg: -30 } },
+    { id: tip, parentBoneId: left, restLocal: { x: 20, y: 30, rotationDeg: 12 }, minDeg: -45, maxDeg: 60 },
+  ]);
+  const posed = new CharacterBoneService().applyBonePose(assembled,
+    { shotId: fixture.shotId, layerId: fixture.layerId, boneId: tip, timeMs: 0, autoKey: false },
+    { 'transform.rotationDeg': 12 });
+  const session = open(posed);
+  const read = () => editorProjectStore.getSnapshot()!;
+  const rest = () => characterBoneWorldRestTransforms(adaptiveCharacterOf(read().project, fixture.characterId))!.get(tip)!;
+  const edit = (boneId: string, changes: unknown, expectedRevision = read().revision) => run({
+    name: 'character.bone.edit', session, expectedRevision, characterId: fixture.characterId, boneId, edit: changes,
+  });
+  const initial = read();
+  expect(edit(tip, { kind: 'update', changes: { minDeg: 70 } })).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+  expect(edit(left, { kind: 'reparent', parentBoneId: tip })).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+  expect(read()).toBe(initial);
+
+  expect(edit(tip, { kind: 'update', changes: { name: '端点', minDeg: null, restLocal: { x: 25 } } }))
+    .toMatchObject({ ok: true, data: { changed: true, bone: {
+      id: tip, name: '端点', maxDeg: 60, restLocal: { x: 25, y: 30, rotationDeg: 12 },
+    } } });
+  expect(adaptiveCharacterOf(read().project, fixture.characterId).bones?.at(-1)?.minDeg).toBeUndefined();
+  expect(edit(tip, { kind: 'bind-part', partId: fixture.partIds[1] })).toMatchObject({
+    ok: true, data: { bone: { id: tip, partId: fixture.partIds[1] }, changed: true },
+  });
+  expect(edit(tip, { kind: 'bind-part', partId: fixture.partIds[1] })).toMatchObject({ ok: true, data: { changed: false } });
+
+  const beforeReparent = rest();
+  expect(edit(tip, { kind: 'reparent', parentBoneId: right }, initial.revision)).toMatchObject({
+    ok: false, code: 'REVISION_CONFLICT',
+  });
+  expect(edit(tip, { kind: 'reparent', parentBoneId: right })).toMatchObject({
+    ok: true, data: { bone: { id: tip, parentBoneId: right, partId: fixture.partIds[1] }, changed: true },
+  });
+  const afterReparent = rest();
+  for (const key of ['a', 'b', 'c', 'd', 'tx', 'ty'] as const) expect(afterReparent[key]).toBeCloseTo(beforeReparent[key], 9);
+
+  const beforeDelete = read().project;
+  expect(edit(right, { kind: 'delete' })).toMatchObject({ ok: true, data: { changed: true, removedBoneIds: [right, tip] } });
+  expect(adaptiveCharacterOf(read().project, fixture.characterId).bones?.map(({ id }) => id)).toEqual([root, left]);
+  const layer = read().project.shots.find(({ id }) => id === fixture.shotId)!.layers.find(({ id }) => id === fixture.layerId)!;
+  expect(layer.characterBoneBasePose).toBeUndefined();
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(4);
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(read().project).toEqual(beforeDelete);
+});
+
+it('preserves calibrated end-effector bindings when a CLI reparent would alter their chain', () => {
+  const fixture = buildLegPairFixture();
+  const project = new CharacterEndEffectorLockService().addLock(fixture.project,
+    { shotId: fixture.shotId, layerId: fixture.layerId },
+    { boneId: LEG_PAIR_BONE_IDS.leftFoot, space: 'character', target: { x: 420, y: 540 } });
+  const session = open(project);
+  const initial = editorProjectStore.getSnapshot()!;
+  expect(run({
+    name: 'character.bone.edit', session, expectedRevision: initial.revision,
+    characterId: fixture.characterId, boneId: LEG_PAIR_BONE_IDS.leftShin,
+    edit: { kind: 'reparent', parentBoneId: LEG_PAIR_BONE_IDS.rightThigh },
+  })).toMatchObject({ ok: false, code: 'COMMAND_FAILED', message: expect.stringContaining('末端锁定') });
+  expect(editorProjectStore.getSnapshot()).toBe(initial);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+});

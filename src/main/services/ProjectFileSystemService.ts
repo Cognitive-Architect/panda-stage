@@ -109,13 +109,16 @@ export class ProjectFileSystemService {
     await rm(projectRoot, { recursive: true, force: true });
   }
 
-  async copyProjectAssets(sourceRoot: string, targetRoot: string, paths: readonly string[]): Promise<void> {
+  async copyProjectAssets(sourceRoot: string, targetRoot: string, paths: readonly string[], requireAll = false): Promise<void> {
     const copied = new Set<string>();
     for (const relativePath of paths) {
       // A persisted reference can be missing or unsafe in a legacy project.
-      if (relativePath.includes(':')) continue;
-      const source = await resolveProjectAssetPath(sourceRoot, relativePath, { preservePermissionErrors: true });
-      if (!source || !(await stat(source)).isFile()) continue;
+      const source = relativePath.includes(':') ? null
+        : await resolveProjectAssetPath(sourceRoot, relativePath, { preservePermissionErrors: true });
+      if (!source || !(await stat(source)).isFile()) {
+        if (requireAll) throw new Error(`Cannot copy required Project asset: ${relativePath}`);
+        continue;
+      }
       const target = path.resolve(targetRoot, relativePath);
       if (copied.has(target)) continue;
       await mkdir(path.dirname(target), { recursive: true });

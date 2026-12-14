@@ -7,8 +7,13 @@ import { promisify } from 'node:util';
 import type { BrowserWindow, IpcMain } from 'electron';
 import { expect, it, vi } from 'vitest';
 import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
-import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
+import { DesktopAutomationRendererRequestSchema, DesktopAutomationSocketCommandSchema } from '../../src/shared/desktop-automation-api';
 import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
+import { ProjectSchema } from '../../src/domain';
+import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
+import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { shotStore } from '../../src/renderer/stores/shotStore';
+import { buildProject, IDS } from '../unit/domain/testProject';
 
 const exec = promisify(execFile);
 
@@ -48,6 +53,234 @@ it('serves the real CLI over the local session and accepts only the verified edi
     });
     expect(sender.send).toHaveBeenCalledTimes(1);
   } finally {
+    close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it('discovers a live session and describes real commands without a project or renderer', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-live-'));
+  const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+  const cli = path.resolve('scripts/panda-live.cjs');
+  const options = { ipcMain: ipc as unknown as IpcMain, userData: dir, cliFile: cli,
+    appVersion: '1.2.3', getWindow: () => null };
+  const close = await startDesktopAutomation(options);
+  const other = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+  try {
+    const run = async (...args: string[]) =>
+      JSON.parse((await exec(process.execPath, [cli, '--session-dir', dir, ...args])).stdout);
+    const list = await run('sessions');
+    expect(list).toMatchObject({ ok: true, data: { sessions: [
+      { protocol: 1, appVersion: '1.2.3', sessionId: expect.any(String) },
+    ] } });
+    expect(JSON.stringify(list)).not.toContain('credential');
+    const capabilities = await run('capabilities');
+    expect(capabilities.data.commands).toContainEqual({
+      name: 'dialogue.update', category: 'edit', requiresProject: true, requiresEditor: true,
+      registered: true, availability: { status: 'blocked', reason: 'EDITOR_UNAVAILABLE' },
+    });
+    for (const name of ['project.create', 'batch', 'script.apply']) {
+      expect(await run('help', name)).toMatchObject({ ok: true, data: { command: name, schema: { type: 'object' } } });
+    }
+    const inputPath = path.join(dir, '帮助 参数.json');
+    await writeFile(inputPath, JSON.stringify({ command: 'dialogue.update' }), 'utf8');
+    const help = await run('help', '--params-file', inputPath);
+    expect(help).toMatchObject({ ok: true, data: { command: 'dialogue.update', schema: {
+      additionalProperties: false, required: expect.arrayContaining(['session', 'shotId', 'dialogueId', 'text']),
+    } } });
+    const closeOther = await startDesktopAutomation({ ...options, ipcMain: other as unknown as IpcMain });
+    try {
+      await expect(run('capabilities')).rejects.toMatchObject({ stdout: expect.stringContaining('SESSION_REQUIRED') });
+      expect(await run('--session', list.data.sessions[0].sessionId, 'capabilities')).toMatchObject({ ok: true });
+    } finally {
+      closeOther();
+    }
+    expect((await run('sessions')).data.sessions).toHaveLength(1);
+  } finally {
+    close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it('explains live command availability without replaying a command or exposing editor data', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-live-availability-'));
+  const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+  const senderFrame = { routingId: 14 };
+  let context = {
+    hasProject: false, dirty: false, paused: false, busy: false,
+    navigationBlocked: false, lifecycleAvailable: true, visualAvailable: true,
+  };
+  let replyMode: 'trusted' | 'untrusted' = 'trusted';
+  const sender = { id: 21, mainFrame: senderFrame, isLoadingMainFrame: () => false,
+    send: vi.fn((channel: string, raw: unknown) => {
+      const { command, requestId } = DesktopAutomationRendererRequestSchema.parse(raw);
+      expect(channel).toBe(IPC_CHANNELS.DESKTOP_AUTOMATION_REQUEST);
+      expect(command).toEqual({ name: 'query', target: { kind: 'project' } });
+      ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, {
+        sender, senderFrame: replyMode === 'trusted' ? senderFrame : { routingId: 15 },
+      }, {
+        requestId, result: { ok: true, data: { desktopAvailability: context, otherProjectData: 'private-project-title' } },
+      });
+    }) };
+  const cli = path.resolve('scripts/panda-live.cjs');
+  const close = await startDesktopAutomation({
+    ipcMain: ipc as unknown as IpcMain, userData: dir, cliFile: cli, appVersion: '0.1.0',
+    getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow,
+  });
+  try {
+    const descriptor = path.join(dir, (await readdir(dir))[0]!);
+    const run = async (...args: string[]) =>
+      JSON.parse((await exec(process.execPath, [cli, '--session-file', descriptor, ...args])).stdout);
+    const noProject = await run('capabilities');
+    expect(noProject).toMatchObject({ ok: true, data: { availabilityScope: 'command-entry',
+      commands: expect.arrayContaining([
+        expect.objectContaining({ name: 'state', availability: { status: 'blocked', reason: 'NO_PROJECT' } }),
+        expect.objectContaining({ name: 'project.settings', category: 'edit', requiresProject: true, availability: { status: 'blocked', reason: 'NO_PROJECT' } }),
+        expect.objectContaining({ name: 'query', availability: { status: 'conditional', reason: 'PROJECT_SUMMARY_ONLY' } }),
+        expect.objectContaining({ name: 'project.create', availability: { status: 'conditional', reason: 'LIFECYCLE_PREFLIGHT_REQUIRED' } }),
+      ]),
+    } });
+    expect(JSON.stringify(noProject)).not.toMatch(/credential|private-project-title/u);
+
+    context = { ...context, hasProject: true, paused: true };
+    const paused = await run('capabilities');
+    expect(paused.data.commands).toEqual(expect.arrayContaining([
+      expect.objectContaining({ name: 'dialogue.update', availability: { status: 'blocked', reason: 'PAUSED' } }),
+      expect.objectContaining({ name: 'query', availability: { status: 'available' } }),
+      expect.objectContaining({ name: 'state', availability: { status: 'available' } }),
+      expect.objectContaining({ name: 'help', availability: { status: 'available' } }),
+    ]));
+
+    context = { ...context, paused: false, dirty: true, navigationBlocked: true };
+    const resumed = await run('capabilities');
+    expect(resumed.data.commands).toEqual(expect.arrayContaining([
+      expect.objectContaining({ name: 'dialogue.update', availability: { status: 'available' } }),
+      expect.objectContaining({ name: 'project.settings', availability: { status: 'conditional', reason: 'REVISION_REQUIRED' } }),
+      expect.objectContaining({ name: 'navigate', availability: { status: 'blocked', reason: 'NAVIGATION_UNAVAILABLE' } }),
+      expect.objectContaining({ name: 'project.close', availability: { status: 'conditional', reason: 'UNSAVED_CHANGES' } }),
+      expect.objectContaining({ name: 'recipe.preview', availability: { status: 'conditional', reason: 'PREVIEW_TARGET_REQUIRED' } }),
+    ]));
+    context = { ...context, busy: true };
+    const help = await run('help', 'shot.create');
+    expect(help).toMatchObject({ ok: true, data: {
+      command: 'shot.create', schema: { type: 'object' }, examples: [expect.objectContaining({ parameters: expect.any(Object) })],
+      availability: { status: 'conditional', reason: 'EDITOR_BUSY' },
+    } });
+    for (const example of help.data.examples) {
+      expect(DesktopAutomationSocketCommandSchema.safeParse({ name: 'shot.create', ...example.parameters }).success).toBe(true);
+    }
+
+    replyMode = 'untrusted';
+    const unknown = await run('help', 'query');
+    expect(unknown).toMatchObject({ ok: true, data: { availability: { status: 'unknown', reason: 'EDITOR_STATUS_UNKNOWN' } } });
+    expect(sender.send).toHaveBeenCalledTimes(5);
+  } finally {
+    close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it('routes formal export jobs only after authenticating the live project, and polls without moving editor state', async () => {
+  const { randomUUID } = await import('node:crypto');
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-live-export-'));
+  const cli = path.resolve('scripts/panda-live.cjs');
+  const projectId = randomUUID();
+  const mainFrame = { routingId: 19 };
+  const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+  let paused = false;
+  const sender = { id: 11, mainFrame, isLoadingMainFrame: () => false, send: vi.fn((channel: string, raw: unknown) => {
+    expect(channel).toBe(IPC_CHANNELS.DESKTOP_AUTOMATION_REQUEST);
+    const request = DesktopAutomationRendererRequestSchema.parse(raw);
+    expect(request.command).toEqual({ name: 'query', target: { kind: 'project' } });
+    ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame: mainFrame }, { requestId: request.requestId,
+      result: { ok: true, data: { session: { sessionId: request.sessionId, projectId, instanceId: 3 },
+        project: { root: dir }, revision: 7,
+        desktopAvailability: { hasProject: true, dirty: false, paused, busy: false, navigationBlocked: false,
+          lifecycleAvailable: true, visualAvailable: true } } } });
+  }) };
+  const formalRequest = vi.fn(() => ({ ok: true as const, data: { status: 'running' } }));
+  const inspect = vi.fn(() => ({ ok: true as const, data: { status: 'pending' } }));
+  const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, userData: dir, cliFile: cli, appVersion: '1.2.3',
+    getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow,
+    exportJobs: { request: formalRequest, inspect, has: () => false } });
+  try {
+    const descriptor = path.join(dir, (await readdir(dir))[0]!);
+    const run = async (command: string, params?: object) =>
+      JSON.parse((await exec(process.execPath, [cli, '--session-file', descriptor, command, ...(params ? [JSON.stringify(params)] : [])])).stdout);
+    const identity = (await run('session.info')).data;
+    const session = { sessionId: identity.sessionId, projectId, instanceId: 3 };
+    const jobId = randomUUID();
+    const params = { session, expectedRevision: 7, jobId, outputPath: path.join(dir, 'out.mp4'),
+      target: { format: 'mp4', scope: { kind: 'project' } } };
+    await expect(run('export.prepare', { ...params, expectedRevision: 6 })).rejects.toMatchObject({ stdout: expect.stringContaining('REVISION_CONFLICT') });
+    paused = true;
+    await expect(run('export.prepare', params)).rejects.toMatchObject({ stdout: expect.stringContaining('PAUSED') });
+    paused = false;
+    expect(formalRequest).not.toHaveBeenCalled();
+    expect(await run('export.prepare', params)).toMatchObject({ ok: true, data: { status: 'running' } });
+    expect(formalRequest).toHaveBeenCalledWith({ name: 'export.prepare', ...params }, dir);
+    const dispatches = sender.send.mock.calls.length;
+    expect(await run('job.status', { jobId })).toMatchObject({ ok: true, data: { status: 'pending' } });
+    expect(inspect).toHaveBeenCalledWith({ name: 'job.status', jobId });
+    expect(sender.send).toHaveBeenCalledTimes(dispatches);
+  } finally {
+    close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it('binds a project recording through the authenticated CLI, real renderer dispatch and History', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-live-voice-'));
+  const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+  const senderFrame = { routingId: 18 };
+  const sender = { id: 30, mainFrame: senderFrame, isLoadingMainFrame: () => false,
+    send: (channel: string, raw: unknown) => {
+      expect(channel).toBe(IPC_CHANNELS.DESKTOP_AUTOMATION_REQUEST);
+      const request = DesktopAutomationRendererRequestSchema.parse(raw);
+      const result = executeDesktopAutomation(request, () => false);
+      ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, { requestId: request.requestId, result });
+    },
+  };
+  const cli = path.resolve('scripts/panda-live.cjs');
+  const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, userData: dir, cliFile: cli, appVersion: '1.2.3',
+    getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow });
+  try {
+    const base = buildProject();
+    const assetId = '14100000-0000-4000-8000-000000000003';
+    const project = ProjectSchema.parse({ ...base, assets: [...base.assets, {
+      id: assetId, name: '内录', kind: 'audio', relativePath: 'assets/voice.wav',
+      mimeType: 'audio/wav', durationMs: 2000, metadata: { status: 'ready', warnings: [] },
+    }] });
+    editorProjectStore.open(path.join(dir, 'dialogue.pandastage'), project);
+    shotStore.select(IDS.shot);
+    const run = async (...args: string[]) => JSON.parse((await exec(
+      process.execPath, [cli, '--session-dir', dir, ...args],
+    )).stdout);
+    const state = await run('state');
+    const { session } = state.data;
+    const on = { session, shotId: IDS.shot };
+    const create = await run('dialogue.create', JSON.stringify({
+      ...on, expectedRevision: state.data.project.revision, pointTimeMs: 250, text: '这是角色录音',
+      speaker: { kind: 'character', characterId: IDS.character },
+    }));
+    const line = { ...on, dialogueId: create.data.dialogueId };
+    const prepared = await run('dialogue.edit', JSON.stringify({
+      ...line, expectedRevision: create.data.revision, edit: { kind: 'voice.prepare', source: { assetId, sourceStartMs: 100, sourceEndMs: 900 } },
+    }));
+    expect(prepared).toMatchObject({ ok: true, data: { audioClipId: null, preparedAudio: { assetId, sourceStartMs: 100, sourceEndMs: 900 } } });
+    const arranged = await run('dialogue.edit', JSON.stringify({
+      ...line, expectedRevision: prepared.data.revision, edit: { kind: 'arrange', startMs: 500 },
+    }));
+    expect(arranged).toMatchObject({ ok: true, data: { startMs: 500, endMs: 1300, voice: { role: 'dialogue', assetId, offsetMs: 100 } } });
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(3);
+    expect(await run('undo', JSON.stringify({ session, expectedRevision: arranged.data.revision }))).toMatchObject({ ok: true });
+    const afterUndo = await run('query', JSON.stringify({ target: { kind: 'dialogues', shotId: IDS.shot } }));
+    expect(afterUndo.data.items).toEqual([expect.objectContaining({ id: line.dialogueId, audioState: 'prepared' })]);
+    expect(await run('help', 'dialogue.edit')).toMatchObject({ ok: true, data: { command: 'dialogue.edit',
+      schema: { required: expect.arrayContaining(['session', 'expectedRevision', 'shotId', 'dialogueId', 'edit']) },
+    } });
+  } finally {
+    editorProjectStore.clear();
     close();
     await rm(dir, { recursive: true, force: true });
   }
