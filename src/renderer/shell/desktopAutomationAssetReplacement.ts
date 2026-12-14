@@ -62,7 +62,6 @@ export function prepareDesktopAssetReplacement(
   const targetsById = new Map(directTargets(project, source.id).map(target => [targetKey(target), target]));
   const selected = scope.kind === 'project' ? [...targetsById.values()] : scope.targets;
   const selection = new Map(selected.map(target => [targetKey(target), target]));
-  const outOfBatchLimit = scope.kind === 'project' ? Math.max(0, targetsById.size - selection.size) : 0;
   // Apply ordinary layer targets first. This uses the same eligibility as the
   // existing ordinary-image replacement before assigning shared expression use.
   const ordered = [...selection.values()].sort((a, b) => Number(b.kind === 'layer') - Number(a.kind === 'layer'));
