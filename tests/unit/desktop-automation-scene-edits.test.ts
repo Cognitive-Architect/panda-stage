@@ -152,3 +152,26 @@ it('creates and binds a controller atomically, then manages handoff keys without
   expect(editorProjectStore.undo()).toBe(true);
   expect(layerNow(IDS.layerChar).parentKeys).toMatchObject([{ timeMs: 1000, parentLayerId: null }]);
 });
+
+it('plans visible-bounds alignment and commits only the explicitly accepted eligible subset', () => {
+  const stage = new LayerService().updateTransform(buildProject(), IDS.shot, IDS.layerChar,
+    { x: 850, y: 380, scale: 1.3, rotationDeg: 0, opacity: 1, flipX: false });
+  const { edit } = open(stage);
+  const params = { shotId: IDS.shot, layerIds: [IDS.layerAsset, IDS.layerChar, IDS.layerBg],
+    action: 'align-center-x', referenceLayerId: IDS.layerAsset, timeMs: 500, autoKey: false };
+  const snapshot = editorProjectStore.getSnapshot()!;
+  expect(edit({ name: 'layer.layout.plan', ...params })).toMatchObject({ ok: true, data: {
+    revision: snapshot.revision, plan: { ok: true, changedCount: 1, referenceLayerId: IDS.layerAsset,
+      skipped: [{ layerId: IDS.layerBg, reason: 'background-layer' }] },
+  } });
+  expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+  expect(edit({ name: 'layer.layout.apply', ...params })).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+  expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+  expect(edit({ name: 'layer.layout.apply', ...params, allowSkipped: true }))
+    .toMatchObject({ ok: true, data: { changed: true, plan: { changedCount: 1 } } });
+  expect(layerNow(IDS.layerBg)).toEqual(snapshot.project.shots[0]!.layers.find(item => item.id === IDS.layerBg));
+  expect(edit({ name: 'layer.layout.plan', ...params })).toMatchObject({ ok: true, data: { plan: { changedCount: 0 } } });
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(projectNow()).toEqual(snapshot.project);
+});

@@ -311,6 +311,15 @@ const AudioBatchShape = {
   ]) })).min(1).max(100).refine(operations => new Set(operations.map(op => op.clipId)).size === operations.length,
     'Each standalone audio clip may be addressed once per batch.'),
 };
+const LayoutRatioSchema = z.number().finite().min(0).max(1);
+const LayerLayoutShape = { ...GuardedScene, layerIds: z.array(z.uuid()).min(1).max(100), timeMs: TimeMsSchema,
+  action: z.enum(['align-left', 'align-center-x', 'align-right', 'align-top', 'align-center-y', 'align-bottom',
+    'distribute-horizontal', 'distribute-vertical', 'match-height', 'standing-layout']),
+  autoKey: z.boolean().optional(), referenceLayerId: z.uuid().nullable().optional(),
+  negativeGapStrategy: z.enum(['center-distribute', 'expand', 'error']).optional(), expandGapPx: z.number().finite().nonnegative().optional(),
+  standingOptions: z.strictObject({ groundYRatio: LayoutRatioSchema.optional(), leftXRatio: LayoutRatioSchema.optional(),
+    rightXRatio: LayoutRatioSchema.optional(), matchHeight: z.boolean().optional() }).optional(),
+};
 const TimelineKeyRetimeShape = {
   ...GuardedScene,
   keys: z.array(z.strictObject({
@@ -466,6 +475,8 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     templateId: z.uuid(), title: ShotTitleSchema.optional(), durationMs: TimeMsSchema.min(SHOT_MIN_DURATION_MS).optional() }),
   z.strictObject({ name: z.literal('layer.place'), ...GuardedScene, source: LayerPlacementSchema,
     position: z.strictObject({ x: z.number().finite(), y: z.number().finite() }).optional() }),
+  z.strictObject({ name: z.literal('layer.layout.plan'), ...LayerLayoutShape }),
+  z.strictObject({ name: z.literal('layer.layout.apply'), ...LayerLayoutShape, allowSkipped: z.boolean().optional() }),
   z.strictObject({ name: z.literal('layer.controller.create-and-bind'), ...GuardedScene,
     childLayerIds: z.array(z.uuid()).min(1).max(100), timeMs: TimeMsSchema }),
   z.strictObject({ name: z.literal('layer.edit'), ...GuardedScene, layerId: z.uuid(), edit: z.discriminatedUnion('kind', [

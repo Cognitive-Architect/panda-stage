@@ -1,3 +1,4 @@
+import { prepareDesktopLayerLayout } from './desktopAutomationLayerLayout';
 import { applyDesktopGraphicShape } from './desktopAutomationGraphicShape';
 import { applyDesktopGraphicNodeAuthoring } from './desktopAutomationGraphicNodeAuthoring';
 import { applyDesktopArmChain, prepareDesktopArmIk } from './desktopAutomationArmIk';
@@ -430,6 +431,16 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         command.name === 'motion-preset.delete') {
       const change = editorProjectStore.editProjectWithResult(project => applyDesktopMotionPreset(project, command));
       return outcome(current.revision, { command: command.name, ...change.value });
+    }
+    if (command.name === 'layer.layout.plan' || command.name === 'layer.layout.apply') {
+      const prepared = prepareDesktopLayerLayout(current.project, command);
+      if (command.name === 'layer.layout.plan') return { ok: true, data: { revision: current.revision, ...prepared.receipt } };
+      if (!prepared.receipt.plan.ok) return fail('COMMAND_FAILED', prepared.receipt.plan.error ?? 'The selected layout is unavailable.');
+      if (prepared.receipt.plan.skipped.length > 0 && !command.allowSkipped) {
+        return fail('COMMAND_FAILED', 'Read skipped objects in the layout plan. Apply only the supported subset if intended.');
+      }
+      editorProjectStore.editProject(() => prepared.project, '排列图层');
+      return outcome(current.revision, { command: command.name, ...prepared.receipt });
     }
     if (command.name === 'layer.visual.edit') {
       const change = editorProjectStore.editProjectWithResult(project => applyDesktopLayerVisual(project, command), '编辑图层视觉');
