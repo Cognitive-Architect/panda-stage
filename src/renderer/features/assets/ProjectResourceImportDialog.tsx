@@ -91,6 +91,8 @@ function optionTypeLabel(option: ProjectResourceImportOption): string {
     return '单图角色';
   }
   if (option.kind === 'animation-segment') return '动画片段';
+  if (option.kind === 'motion-preset') return '运动预设';
+  if (option.kind === 'action-recipe') return '表演配方';
   if (option.kind === 'animation') {
     return option.animationKind === 'fla-graphic' ? 'Graphic' : '帧动画';
   }
@@ -115,12 +117,14 @@ function dependencyLabel(option: ProjectResourceImportOption): string {
   if (option.dependencyAssetCount > 0) {
     parts.push(`${option.dependencyAssetCount} 个素材`);
   }
-  return parts.length > 0 ? `依赖：${parts.join('、')}` : '无额外文件依赖';
+  if (option.dependencyMotionPresetCount) parts.push(`${option.dependencyMotionPresetCount} 个运动预设`);
+  const dependency = parts.length > 0 ? `依赖：${parts.join('、')}` : '无额外文件依赖';
+  return option.requiredTargetBindingCount ? `${dependency} · 应用时选择 ${option.requiredTargetBindingCount} 个角色绑定` : dependency;
 }
 
 const resourceCategories = [
   ['all', '全部'], ['character', '角色'], ['animation', '元件与动画'],
-  ['background', '背景'], ['prop', '道具'], ['shot-template', '镜头模板'],
+  ['performance', '预设与配方'], ['background', '背景'], ['prop', '道具'], ['shot-template', '镜头模板'],
 ] as const;
 type ResourceCategory = (typeof resourceCategories)[number][0];
 function inCategory(item: ProjectResourceImportOption, category: ResourceCategory): boolean {
@@ -128,6 +132,7 @@ function inCategory(item: ProjectResourceImportOption, category: ResourceCategor
   if (category === 'background' || category === 'prop') {
     return item.kind === 'image' && (category === 'background' ? item.usage === 'background' : item.usage !== 'background');
   }
+  if (category === 'performance') return item.kind === 'motion-preset' || item.kind === 'action-recipe';
   return item.kind === category || (category === 'animation' && item.kind === 'animation-segment');
 }
 
@@ -136,6 +141,8 @@ function resourceIcon(item: ProjectResourceImportOption) {
     case 'character': return UserRound;
     case 'animation':
     case 'animation-segment': return Film;
+    case 'motion-preset':
+    case 'action-recipe':
     case 'shot-template': return SquarePlay;
     default: return Image;
   }
@@ -635,6 +642,8 @@ export function ProjectResourceImportDialog({
                 {currentPreview.characterCount} 个角色、
                 {currentPreview.animationCount} 个 Graphic/动画、
                 预计复制 {currentPreview.newFileCount} 个素材文件
+                {(currentPreview.motionPresetCount ?? 0) > 0 ? ` · 保存 ${currentPreview.motionPresetCount} 个运动预设` : ''}
+                {(currentPreview.actionRecipeCount ?? 0) > 0 ? ` · 保存 ${currentPreview.actionRecipeCount} 个表演配方` : ''}
                 {(currentPreview.animationSegmentCount ?? 0) > 0
                   ? ` · 保存 ${currentPreview.animationSegmentCount} 个动画片段`
                   : ''}

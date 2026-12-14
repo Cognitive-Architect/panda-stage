@@ -116,6 +116,8 @@ export interface ProjectResourceImportOperation {
   createdShotIds: string[];
   importedShotTemplateIds?: string[];
   importedAnimationSegmentIds?: string[];
+  importedMotionPresetIds?: string[];
+  importedActionRecipeIds?: string[];
   nameConflicts: Array<{
     kind: 'character' | 'animation';
     sourceName: string;
@@ -856,6 +858,8 @@ export class ProjectResourceImportService {
               importedVoiceProfiles: candidate.importedVoiceProfiles,
               createdShotIds: candidate.createdShotIds,
               ...(candidate.importedAnimationSegmentIds?.length ? { importedAnimationSegmentIds: candidate.importedAnimationSegmentIds } : {}),
+              ...(candidate.importedMotionPresetIds?.length ? { importedMotionPresetIds: candidate.importedMotionPresetIds } : {}),
+              ...(candidate.importedActionRecipeIds?.length ? { importedActionRecipeIds: candidate.importedActionRecipeIds } : {}),
               ...(candidate.importedShotTemplateIds?.length ? { importedShotTemplateIds: candidate.importedShotTemplateIds } : {}),
               nameConflicts: candidate.nameConflicts,
             };
@@ -912,6 +916,8 @@ export class ProjectResourceImportService {
             importedVoiceProfiles: candidate.importedVoiceProfiles,
             createdShotIds: candidate.createdShotIds,
             ...(candidate.importedAnimationSegmentIds?.length ? { importedAnimationSegmentIds: candidate.importedAnimationSegmentIds } : {}),
+            ...(candidate.importedMotionPresetIds?.length ? { importedMotionPresetIds: candidate.importedMotionPresetIds } : {}),
+            ...(candidate.importedActionRecipeIds?.length ? { importedActionRecipeIds: candidate.importedActionRecipeIds } : {}),
             ...(candidate.importedShotTemplateIds?.length ? { importedShotTemplateIds: candidate.importedShotTemplateIds } : {}),
             nameConflicts: candidate.nameConflicts,
           };

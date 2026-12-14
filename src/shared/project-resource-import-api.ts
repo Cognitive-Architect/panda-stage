@@ -20,6 +20,8 @@ export const ProjectResourceImportItemKindSchema = z.enum([
   'image',
   'shot-template',
   'animation-segment',
+  'motion-preset',
+  'action-recipe',
 ]);
 
 export const ProjectResourceImportSelectionSchema = z
@@ -44,6 +46,8 @@ export const ProjectResourceImportOptionSchema = z
     usage: ImageAssetUsageSchema.optional(),
     dependencyAssetCount: NonNegativeIntSchema,
     dependencyAnimationCount: NonNegativeIntSchema,
+    dependencyMotionPresetCount: NonNegativeIntSchema.optional(),
+    requiredTargetBindingCount: NonNegativeIntSchema.optional(),
     hasNameConflict: z.boolean(),
     supported: z.boolean(),
     reason: z.string().trim().min(1).max(500).optional(),
@@ -214,6 +218,8 @@ export const ProjectResourceImportPreviewResponseSchema = z.union([
       assetCount: NonNegativeIntSchema,
       templateCount: NonNegativeIntSchema.optional(),
       animationSegmentCount: NonNegativeIntSchema.optional(),
+      motionPresetCount: NonNegativeIntSchema.optional(),
+      actionRecipeCount: NonNegativeIntSchema.optional(),
       retainedTemplateCount: NonNegativeIntSchema.optional(),
       instantiatedShotCount: NonNegativeIntSchema.optional(),
       retainedTemplates: z.array(z.strictObject({ sourceId: IdSchema,
@@ -314,6 +320,8 @@ export const ProjectResourceImportApplyResponseSchema = z.union([
       createdShotIds: z.array(IdSchema).optional(),
       importedShotTemplateIds: z.array(IdSchema).optional(),
       importedAnimationSegmentIds: z.array(IdSchema).optional(),
+      importedMotionPresetIds: z.array(IdSchema).optional(),
+      importedActionRecipeIds: z.array(IdSchema).optional(),
       nameConflicts: z.array(ProjectResourceImportNameConflictSchema).max(500),
     })
     .strict(),

@@ -19,6 +19,7 @@ import {
   PROJECT_WIDTH,
   ProjectSchema,
   analyzeProjectResourceReuse,
+  applyActionRecipe,
   collectProjectResourceClosure,
   createCharacterPartAnimationClip,
   evaluateFlaGraphicInstanceTransform,
@@ -670,6 +671,84 @@ describe('ProjectResourceImportService integration', () => {
     expect(placed.layer).toMatchObject({ source: { kind: 'animation', animationId: definition.id }, startTimeMs: 500,
       animationSourceRange: range, animationPlayback: playback, x: 220, y: 280 });
     expect(await readFile(path.join(sourceRoot, 'project.json'), 'utf8')).toBe(frozenSource);
+  });
+
+  it('imports a recipe and its motion dependency once, retaining target bindings and unrelated media policy', async () => {
+    const dir = await makeTempDir('panda-recipe-import-');
+    const { sourceRoot, sourceProject, propAssetId } = await createSourceFixture(dir);
+    const preset = { id: randomUUID(), name: 'Orbit nudge', durationFrames: 12,
+      tracks: [{ property: 'transform.offsetX' as const,
+        keys: [{ frameOffset: 0, value: 0, interpolationToNext: 'linear' as const },
+          { frameOffset: 12, value: 45, interpolationToNext: 'linear' as const }] }] };
+    const motion = { id: randomUUID(), kind: 'motion' as const, offsetMs: 125, presetId: preset.id };
+    const expression = { id: randomUUID(), kind: 'expression' as const, offsetMs: 750, durationMs: 250, preferredName: '惊讶' };
+    const recipe = { id: randomUUID(), name: 'Reveal reaction', steps: [motion, expression] };
+    const missing = randomUUID();
+    const brokenRecipe = { id: randomUUID(), name: 'Missing dependency', steps: [{ ...motion, id: randomUUID(), presetId: missing }] };
+    const source = ProjectSchema.parse({ ...sourceProject, userMotionPresets: [preset], actionRecipes: [recipe, brokenRecipe] });
+    const sourceDocument = JSON.stringify(source);
+    await writeFile(path.join(sourceRoot, 'project.json'), sourceDocument);
+    const projectService = new ProjectService();
+    const targetRoot = path.join(dir, 'target.pandastage');
+    const target = await projectService.create(targetRoot, { name: 'Standalone recipe target' });
+    // Same names and a different payload: target must not be mistaken for the source dependency.
+    const targetPreset = { ...preset, id: randomUUID(), durationFrames: 18,
+      tracks: preset.tracks.map(track => ({ ...track, keys: [track.keys[0]!, { ...track.keys[1]!, frameOffset: 18, value: 88 }] })) };
+    const targetRecipe = { ...recipe, id: randomUUID(), steps: [{ ...motion, id: randomUUID(), presetId: targetPreset.id }] };
+    const project = ProjectSchema.parse({ ...target.project, userMotionPresets: [targetPreset], actionRecipes: [targetRecipe] });
+    await writeFile(path.join(targetRoot, 'project.json'), JSON.stringify(project));
+    const scope = { projectRoot: targetRoot, project, baseRevision: 0, openInstanceId: 10 };
+    const importer = new ProjectResourceImportService({
+      projectService, getCurrentProjectSnapshot: () => ({ project, revision: 0, openInstanceId: 10 }),
+    });
+    const selected = await importer.selectSourceProject(scope, sourceRoot);
+    if (!selected.ok || selected.status !== 'selected') throw new Error('No selectable source.');
+    expect(selected.items).toContainEqual(expect.objectContaining({ id: recipe.id, kind: 'action-recipe', supported: true,
+      hasNameConflict: true, dependencyMotionPresetCount: 1, requiredTargetBindingCount: 1 }));
+    expect(selected.items).toContainEqual(expect.objectContaining({ id: brokenRecipe.id, supported: false, reason: expect.stringContaining(missing) }));
+    const base = { ...scope, sourceToken: selected.sourceToken };
+    const recipeRow = { kind: 'action-recipe' as const, id: recipe.id };
+    expect(importer.previewImport({ ...base, resources: [recipeRow] })).toMatchObject({
+      ok: true, actionRecipeCount: 1, motionPresetCount: 1, newFileCount: 0,
+    });
+    const brokenRequest = { ...base, resources: [{ ...recipeRow, id: brokenRecipe.id }] };
+    expect(importer.previewImport(brokenRequest)).toMatchObject({ ok: true, issues: [expect.stringContaining(missing)] });
+    await expect(importer.importResources(brokenRequest)).rejects.toMatchObject({ code: 'PROJECT_RESOURCE_SELECTION_UNSUPPORTED' });
+    expect((await projectService.openReadOnly(targetRoot)).project).toEqual(project);
+    const resources = [recipeRow, { kind: 'motion-preset' as const, id: preset.id }, { kind: 'image' as const, id: propAssetId }];
+    expect(importer.previewImport({ ...base, resources })).toMatchObject({ ok: true, actionRecipeCount: 1, motionPresetCount: 1, newFileCount: 1 });
+    const result = await importer.importResources({ ...base, resources });
+    const parsed = ProjectResourceImportApplyResponseSchema.parse({ ...result, ok: true, status: 'completed' });
+    expect(parsed).toMatchObject({ importedMotionPresetIds: [expect.any(String)], importedActionRecipeIds: [expect.any(String)] });
+    expect(result.createdShotIds).toEqual([]);
+    const reopened = (await projectService.openReadOnly(targetRoot)).project;
+    expect(reopened.userMotionPresets).toHaveLength(2);
+    expect(reopened.actionRecipes).toHaveLength(2);
+    expect(reopened.userMotionPresets![0]).toEqual(targetPreset);
+    expect(reopened.actionRecipes![0]).toEqual(targetRecipe);
+    const imported = reopened.userMotionPresets![1]!;
+    const copied = reopened.actionRecipes![1]!;
+    expect(imported).toMatchObject({ id: result.importedMotionPresetIds![0], tracks: preset.tracks, durationFrames: 12 });
+    expect(imported.id).not.toBe(preset.id);
+    expect(imported.name).not.toBe(preset.name);
+    expect(copied.name).not.toBe(recipe.name);
+    expect(copied.id).toBe(result.importedActionRecipeIds![0]);
+    expect(copied.steps).toEqual([
+      { ...motion, id: expect.not.stringMatching(motion.id), presetId: imported.id },
+      { ...expression, id: expect.not.stringMatching(expression.id) },
+    ]);
+    expect(reopened.characters).toEqual(project.characters);
+    expect(reopened.shots).toEqual(project.shots);
+    const asset = result.importedAssets.find(item => item.kind === 'image' && item.usage === 'prop')!;
+    expect(await readFile(path.join(targetRoot, asset.relativePath))).toEqual(
+      await readFile(path.join(sourceRoot, source.assets.find(item => item.id === propAssetId)!.relativePath)));
+    const withShot = new ShotService().create(reopened, { name: 'Apply imported recipe', durationMs: 3000 });
+    const shotId = withShot.shots.at(-1)!.id;
+    const made = new LayerService().createFromAsset(withShot, shotId, { version: 2, type: 'asset-image', assetId: asset.id, position: { x: 300, y: 200 } });
+    const animation = applyActionRecipe(made.project, copied.id, { shotId, layerId: made.layer.id, startMs: 0 }, { [copied.steps[1]!.id]: null });
+    const layerAfter = animation.shots.at(-1)!.layers.find(item => item.id === made.layer.id)!;
+    expect(layerAfter).not.toEqual(made.layer);
+    expect(await readFile(path.join(sourceRoot, 'project.json'), 'utf8')).toBe(sourceDocument);
   });
 
   it('U5 previews and atomically imports one Graphic character with 301 dependencies', async () => {

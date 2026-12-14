@@ -30,6 +30,8 @@ export type CrossProjectResourceImportCommitResult =
       createdShotCount: number;
       createdShotIds: string[];
       importedAnimationSegmentIds?: string[];
+      importedMotionPresetIds?: string[];
+      importedActionRecipeIds?: string[];
       importedShotTemplateIds?: string[];
       /** Requested definition reuses that the formal transaction copied instead. */
       degradedReuseCount: number;
@@ -62,6 +64,8 @@ export function describeCrossProjectImportResult(
   }
 
   if (result.importedAnimationSegmentIds?.length) added.push(`${result.importedAnimationSegmentIds.length} 个动画片段`);
+  if (result.importedMotionPresetIds?.length) added.push(`${result.importedMotionPresetIds.length} 个运动预设`);
+  if (result.importedActionRecipeIds?.length) added.push(`${result.importedActionRecipeIds.length} 个表演配方`);
   if (result.importedShotTemplateIds?.length) added.push(`${result.importedShotTemplateIds.length} 个镜头模板`);
 
   const reused: string[] = [];
@@ -185,6 +189,8 @@ export async function commitCrossProjectResourceImport(options: {
       createdShotCount: response.createdShotIds?.length ?? 0,
       createdShotIds: response.createdShotIds ?? [],
       ...(response.importedAnimationSegmentIds?.length ? { importedAnimationSegmentIds: response.importedAnimationSegmentIds } : {}),
+      ...(response.importedMotionPresetIds?.length ? { importedMotionPresetIds: response.importedMotionPresetIds } : {}),
+      ...(response.importedActionRecipeIds?.length ? { importedActionRecipeIds: response.importedActionRecipeIds } : {}),
       ...(response.importedShotTemplateIds?.length ? { importedShotTemplateIds: response.importedShotTemplateIds } : {}),
       degradedReuseCount,
       ...(response.continuation ? { continuation: response.continuation } : {}),
