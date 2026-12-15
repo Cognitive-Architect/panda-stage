@@ -34,6 +34,7 @@ import {
 } from '../../domain/selectors/coverageMaskGeometry';
 import { CoverageMaskClipGroup } from './coverageMaskClip';
 import { renderFlaGraphicCanvas } from '../features/canvas/flaGraphicCanvasRenderer';
+import { canRetainStagePartNodes } from './persistent-stage-parts';
 import {
   layoutSubtitleText,
   subtitleStyleOrDefault,
@@ -514,14 +515,9 @@ export function StagePartImages({
 }
 
 const PersistentStageParts = memo(StagePartImages, (before, after) => {
-  // Only a plain bitmap leaf can skip reconciliation. Effects, parts, masks
-  // and deformations keep the ordinary draw/diagnostic path.
-  if (before.composite || after.composite || before.effects || after.effects ||
-      before.structuredVisual || after.structuredVisual || before.pinWarp || after.pinWarp ||
-      before.evaluatedPinWarp || after.evaluatedPinWarp || before.headGroup || after.headGroup ||
-      after.parts.length !== 1 || after.parts[0]?.slot !== 'single') return false;
-  const keys = Object.keys(after) as (keyof StagePartImagesProps)[];
-  return Object.keys(before).length === keys.length && keys.every(key => before[key] === after[key]);
+  if (shouldForceCompositeCacheRebuild() || before.effects || after.effects ||
+      before.pinWarp || after.pinWarp || before.evaluatedPinWarp || after.evaluatedPinWarp) return false;
+  return canRetainStagePartNodes(before, after);
 });
 
 export function StageRenderer({
