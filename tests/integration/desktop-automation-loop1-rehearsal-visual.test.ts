@@ -419,10 +419,11 @@ describe('Loop I (#1730): lightweight real-pixel observation, 5-variant rehearsa
         new AbortController().signal,
         undefined,
         {
-          hasPartPreview: true,
-          status: id => id === flaJobId
-            ? { ok: true, data: { status: 'completed', summary: { symbolCount: 4, bitmapCount: 2, soundCount: 1, videoCount: 0 } } }
-            : { ok: false, code: 'NOT_FOUND', message: 'not found' },
+          castingEvidence: id => id === flaJobId ? {
+            symbolCount: 4, bitmapCount: 2, soundCount: 1, videoCount: 0,
+            authoredTweens: 'unsupported', editableParts: 'unverified', renderedFrameSequence: 'unverified',
+            sourceSha256: 'a'.repeat(64),
+          } : null,
         },
       );
       expect(result.ok).toBe(true);
@@ -435,9 +436,12 @@ describe('Loop I (#1730): lightweight real-pixel observation, 5-variant rehearsa
           image: 'supported',
           audio: 'supported',
           flaContents: 'supported',
-          independentRig: 'supported',
-          motionAndAssembly: 'supported',
-          directImport: 'supported',
+          symbolContents: 'supported',
+          authoredTweens: 'unsupported',
+          editableParts: 'unverified',
+          independentRig: 'unverified',
+          motionAndAssembly: 'unverified',
+          directImport: 'unverified',
         },
       });
     } finally {

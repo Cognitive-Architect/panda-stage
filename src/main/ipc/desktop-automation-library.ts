@@ -9,16 +9,14 @@ import { MediaInspectionService } from '../services/MediaInspectionService';
 import { HashService } from '../services/HashService';
 import { matchesSelectedSource, selectedSourceVersion, withSelectedSourceDigest } from '../services/selected-source-version';
 import type { ThumbnailGenerator } from '../services/ThumbnailService';
+import type { FlaCastingEvidence } from './desktop-automation-fla';
 
 type Search = Extract<DesktopLibraryCommand, { name: 'library.search' }>;
 type LibraryPreview = Extract<DesktopLibraryCommand, { name: 'library.preview' }>;
 type Preview = LibraryPreview & { mode?: 'preview' | 'select';
   candidates: Array<LibraryPreview['candidates'][number] & { expectedSource?: string; flaJobId?: string }> };
 type FlaInspectionLookup = {
-  status(jobId: string, offset?: number, limit?: number): DesktopAutomationResult;
-  hasPartPreview?: boolean;
-  hasSnapshotPreview?: boolean;
-  hasVideo?: boolean;
+  castingEvidence(jobId: string, sourcePath: string, sourceVersion: string): FlaCastingEvidence | null;
 };
 type Diagnostic = { root: string; relativePath?: string; code: 'ROOT_UNAVAILABLE' | 'ENTRY_UNAVAILABLE' };
 const compare = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
@@ -217,37 +215,28 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
         };
         if (kind === 'fla') {
           await assertSameSource();
-          let inspectedSummary: Record<string, unknown> | undefined;
-          let capability: Record<string, string> = {
-            image: 'unsupported',
-            audio: 'unverified',
-            flaContents: 'unverified',
+          const inspected = candidate.flaJobId ? flaInspection?.castingEvidence(candidate.flaJobId, source, selectedVersion) : null;
+          const presence = (count: number | null | undefined) => count == null ? 'unverified'
+            : count > 0 ? 'supported' : 'unsupported';
+          const inspectedSummary = inspected ? {
+            flaJobId: candidate.flaJobId, ...inspected,
+            evidenceScope: 'retained-inspection',
+            selectedContentVerified: command.mode === 'select',
+          } : undefined;
+          const capability = {
+            image: presence(inspected?.bitmapCount),
+            audio: presence(inspected?.soundCount),
+            flaContents: inspected ? 'supported' : 'unverified',
+            symbolContents: presence(inspected?.symbolCount),
+            editableParts: inspected?.editableParts ?? 'unverified',
+            authoredTweens: inspected?.authoredTweens ?? 'unverified',
+            renderedFrameSequence: inspected?.renderedFrameSequence ?? 'unverified',
+            // A valid part plan proves assembly of visual units, not bones or
+            // preservation of a target's motion. Never infer either from counts.
             independentRig: 'unverified',
             motionAndAssembly: 'unverified',
-            directImport: 'supported',
+            directImport: inspected?.editableParts === 'supported' ? 'supported' : 'unverified',
           };
-          if (candidate.flaJobId && flaInspection) {
-            const inspected = flaInspection.status(candidate.flaJobId, 0, 12);
-            if (inspected.ok && inspected.data.status === 'completed') {
-              const summary = inspected.data.summary as Record<string, unknown> | undefined;
-              const symbolCount = Number(summary?.symbolCount ?? 0);
-              const bitmapCount = Number(summary?.bitmapCount ?? 0);
-              const soundCount = Number(summary?.soundCount ?? 0);
-              const videoCount = Number(summary?.videoCount ?? 0);
-              inspectedSummary = {
-                flaJobId: candidate.flaJobId,
-                symbolCount, bitmapCount, soundCount, videoCount,
-              };
-              capability = {
-                image: bitmapCount > 0 ? 'supported' : 'unsupported',
-                audio: soundCount > 0 ? 'supported' : 'unsupported',
-                flaContents: 'supported',
-                independentRig: symbolCount > 0 && flaInspection.hasPartPreview ? 'supported' : symbolCount > 0 ? 'unverified' : 'unsupported',
-                motionAndAssembly: symbolCount > 0 ? 'supported' : 'unverified',
-                directImport: 'supported',
-              };
-            }
-          }
           results.push({
             ...candidate, sourceVersion,
             status: command.mode === 'select' ? 'selected' : inspectedSummary ? 'ready' : 'unavailable',
