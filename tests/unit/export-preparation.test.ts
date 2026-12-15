@@ -500,6 +500,37 @@ it('shares Main validation within each candidate but rechecks source bytes acros
   await fixture.service.dispose();
 });
 
+it('keeps bounded observation staging isolated and falls back to the owned disk store', async () => {
+  const fixture = await harness();
+  const store = new NodeExportPreparationFileStore(path.join(fixture.root, 'observation-staging'), 4);
+  const first = randomUUID(), second = randomUUID(), third = randomUUID(), handle = randomUUID();
+  const source = Uint8Array.from([1, 2, 3, 4]);
+  await store.create(first);
+  const relative = await store.writeAsset(first, handle, 'image/png', source);
+  await expect(readFile(path.join(store.getOwnedPath(first)!, relative))).rejects.toMatchObject({ code: 'ENOENT' });
+  source.fill(7);
+  const acquired = await store.readAsset(first, handle, 'image/png');
+  expect(acquired).toEqual(Uint8Array.from([1, 2, 3, 4]));
+  acquired.fill(8);
+  expect(await store.readAsset(first, handle, 'image/png')).toEqual(Uint8Array.from([1, 2, 3, 4]));
+
+  await store.create(second);
+  await expect(store.readAsset(second, handle, 'image/png')).rejects.toMatchObject({ code: 'ENOENT' });
+  const spilled = await store.writeAsset(second, handle, 'image/png', source);
+  expect(await readFile(path.join(store.getOwnedPath(second)!, spilled))).toEqual(Buffer.from(source));
+  await store.delete(first);
+  await expect(store.readAsset(first, handle, 'image/png')).rejects.toThrow('not owned');
+
+  await store.create(third);
+  const residentAgain = await store.writeAsset(third, handle, 'image/png', Uint8Array.from([5]));
+  await expect(readFile(path.join(store.getOwnedPath(third)!, residentAgain))).rejects.toMatchObject({ code: 'ENOENT' });
+  expect(await store.readAsset(second, handle, 'image/png')).toEqual(source);
+  expect(await store.readAsset(third, handle, 'image/png')).toEqual(Uint8Array.from([5]));
+  expect(store.disposeSync()).toEqual([]);
+  expect(await readdir(store.rootDirectory)).toEqual([]);
+  await fixture.service.dispose();
+});
+
 describe('DL-01 export preparation domain rules', () => {
   it('uses the versioned capability matrix as the formal media support source', () => {
     const matrix = EXPORT_PREPARATION_SUPPORT_PROFILE.capabilityMatrix;

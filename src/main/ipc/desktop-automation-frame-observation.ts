@@ -13,6 +13,7 @@ import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION, type ExportOutputConfiguration } f
 import type { ExportPreparationIssue } from '../../shared/export-preparation-types';
 import { formatFrameFileName } from '../../shared/export-types';
 import { ExportPreparationService } from '../services/ExportPreparationService';
+import { NodeExportPreparationFileStore } from '../services/ExportPreparationFileStore';
 import type { ExportService } from '../services/ExportService';
 
 type GetSnapshot = (root: string) => { project: Project; revision: number; dirty: boolean; openInstanceId?: number | null } | null;
@@ -240,6 +241,9 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
   canLeaseRenderer = () => true, waitForRenderer?: (signal: AbortSignal) => Promise<(() => void) | void>) {
   // Separate single-use output selection; ordinary GUI and explicit CLI export candidates are not invalidated.
   const preparation = new ExportPreparationService({
+    // Captures immediately consume their frozen inputs. Keep a small bounded
+    // portion of images resident and spill to the normal owned store above it.
+    fileStore: new NodeExportPreparationFileStore(undefined, 8 * 1024 * 1024),
     getCurrentProjectSnapshot: root => {
       // A saved historical observation owns its immutable input only for this one
       // renderer job. Do not install it as the active editor Project.

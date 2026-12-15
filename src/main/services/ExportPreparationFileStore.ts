@@ -54,6 +54,10 @@ export class NodeExportPreparationFileStore
 {
   readonly rootDirectory: string;
   private readonly ownedSnapshotIds = new Set<string>();
+  // Only the dedicated short observation store enables this tier. A null
+  // value reserves a disk-backed location; disk fallback is not a second copy.
+  private readonly residentImages = new Map<string, Map<string, Uint8Array<ArrayBuffer> | null>>();
+  private residentBytes = 0;
 
   constructor(
     rootDirectory = path.join(
@@ -61,6 +65,7 @@ export class NodeExportPreparationFileStore
       'panda-stage',
       'export-preparations',
     ),
+    private readonly residentImageBudgetBytes = 0,
   ) {
     this.rootDirectory = path.resolve(rootDirectory);
   }
@@ -95,8 +100,30 @@ export class NodeExportPreparationFileStore
     if (!target.startsWith(directory + path.sep)) {
       throw new Error('Export preparation path escapes its owned directory.');
     }
-    await mkdir(path.dirname(target), { recursive: true });
-    await writeFile(target, bytes, { flag: 'wx' });
+    let resident: Map<string, Uint8Array<ArrayBuffer> | null> | undefined;
+    if (mimeType.startsWith('image/') && this.residentImageBudgetBytes > 0) {
+      resident = this.residentImages.get(snapshotId);
+      if (!resident) {
+        resident = new Map();
+        this.residentImages.set(snapshotId, resident);
+      }
+      if (resident.has(target)) throw new Error('Frozen image already exists.');
+      if (this.residentBytes + bytes.byteLength <= this.residentImageBudgetBytes) {
+        // The store owns its bytes. Each acquisition still receives an
+        // independent copy validated against its formal frozen manifest.
+        resident.set(target, Uint8Array.from(bytes));
+        this.residentBytes += bytes.byteLength;
+        return relativePath.replaceAll(path.sep, '/');
+      }
+      resident.set(target, null);
+    }
+    try {
+      await mkdir(path.dirname(target), { recursive: true });
+      await writeFile(target, bytes, { flag: 'wx' });
+    } catch (error) {
+      resident?.delete(target);
+      throw error;
+    }
     return relativePath.replaceAll(path.sep, '/');
   }
 
@@ -119,6 +146,8 @@ export class NodeExportPreparationFileStore
     if (!target.startsWith(directory + path.sep)) {
       throw new Error('Export preparation path escapes its owned directory.');
     }
+    const resident = this.residentImages.get(snapshotId)?.get(target);
+    if (resident) return Uint8Array.from(resident);
     const handle = await open(target, 'r');
     try {
       const details = await handle.stat();
@@ -155,7 +184,7 @@ export class NodeExportPreparationFileStore
         { cause: error },
       );
     }
-    this.ownedSnapshotIds.delete(snapshotId);
+    this.releaseSnapshot(snapshotId);
   }
 
   getOwnedPath(snapshotId: string): string | null {
@@ -198,7 +227,7 @@ export class NodeExportPreparationFileStore
           maxRetries: 3,
           retryDelay: 75,
         });
-        this.ownedSnapshotIds.delete(snapshotId);
+        this.releaseSnapshot(snapshotId);
       } catch (error) {
         failures.push({
           snapshotId,
@@ -208,6 +237,14 @@ export class NodeExportPreparationFileStore
       }
     }
     return failures;
+  }
+
+  private releaseSnapshot(snapshotId: string): void {
+    this.ownedSnapshotIds.delete(snapshotId);
+    for (const bytes of this.residentImages.get(snapshotId)?.values() ?? []) {
+      this.residentBytes -= bytes?.byteLength ?? 0;
+    }
+    this.residentImages.delete(snapshotId);
   }
 
   private requireOwnedSnapshot(snapshotId: string): string {
