@@ -95,11 +95,20 @@ it('passes selected FLA identity into the existing bounded inspector read', asyn
     candidates: [{ root, relativePath: '猫.fla', expectedSource: found!.sourceVersion }],
   }, undefined, signal());
   expect(selected).toMatchObject({ ok: true, data: { results: [{ nextCommand: {
-    name: 'fla.inspect.start', params: { sourcePath: source, expectedSourceVersion: found!.sourceVersion },
+    name: 'fla.inspect.start', params: { sourcePath: source, expectedSourceVersion: expect.stringContaining(':sha256:') },
   } }] } });
-  const owned = await readFlaSourceBytes(source, signal(), found!.sourceVersion);
+  if (!selected.ok) throw new Error(selected.message);
+  const [choice] = selected.data.results as Array<{ nextCommand: { params: { expectedSourceVersion: string } } }>;
+  const token = choice!.nextCommand.params.expectedSourceVersion;
+  const owned = await readFlaSourceBytes(source, signal(), token);
   expect(Buffer.from(owned.bytes)).toEqual(original);
   await writeFile(source, await readFile('tests/fixtures/fla-object-motion/R06-CHARACTER.fla'));
-  await expect(readFlaSourceBytes(source, signal(), found!.sourceVersion)).rejects.toMatchObject({ code: 'SOURCE_CHANGED' });
+  await expect(readFlaSourceBytes(source, signal(), token)).rejects.toMatchObject({ code: 'SOURCE_CHANGED' });
+  // Supply passing metadata with the original bytes' identity to exercise the
+  // same-metadata overwrite path deterministically on every filesystem.
+  const [current] = await search(root, '猫');
+  const originalDigest = token.split(':sha256:')[1];
+  await expect(readFlaSourceBytes(source, signal(), current!.sourceVersion + ':sha256:' + originalDigest))
+    .rejects.toMatchObject({ code: 'SOURCE_CHANGED' });
   expect(Buffer.from(owned.bytes)).toEqual(original);
 });

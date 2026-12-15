@@ -6,7 +6,8 @@ import { declaredMimeTypeForAssetPath } from '../../shared/asset-import-api';
 import type { DesktopAutomationResult, DesktopLibraryCommand } from '../../shared/desktop-automation-api';
 import { MAX_IMAGE_PIXELS, type AudioMetadataProbe } from '../services/AssetMetadataService';
 import { MediaInspectionService } from '../services/MediaInspectionService';
-import { matchesSelectedSource, selectedSourceVersion } from '../services/selected-source-version';
+import { HashService } from '../services/HashService';
+import { matchesSelectedSource, selectedSourceVersion, withSelectedSourceDigest } from '../services/selected-source-version';
 import type { ThumbnailGenerator } from '../services/ThumbnailService';
 
 type Search = Extract<DesktopLibraryCommand, { name: 'library.search' }>;
@@ -162,6 +163,7 @@ export async function searchDesktopLibrary(command: Search, signal: AbortSignal)
 export async function previewDesktopLibrary(command: Preview, generator: ThumbnailGenerator | undefined,
   signal: AbortSignal, audioProbe?: AudioMetadataProbe): Promise<DesktopAutomationResult> {
   const inspection = new MediaInspectionService();
+  const hashes = new HashService();
   const results = [];
   let scratch: string | undefined;
   try {
@@ -195,7 +197,12 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
           results.push({ ...candidate, status: 'unavailable', reason: 'SOURCE_CHANGED' });
           continue;
         }
-        const nextCommand = formalNext(kind, source, sourceVersion);
+        // Only an explicit selection fingerprints the chosen file; search and
+        // ordinary previews never hash the library or all visible candidates.
+        const selectedVersion = command.mode === 'select'
+          ? withSelectedSourceDigest(sourceVersion, (await hashes.hashFile(source, signal, sourceVersion)).hex)
+          : sourceVersion;
+        const nextCommand = formalNext(kind, source, selectedVersion);
         const assertSameSource = async () => {
           signal.throwIfAborted();
           if (!(await matchesSelectedSource(source, sourceVersion))) {

@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { open } from 'node:fs/promises';
-import { matchesSelectedSource, SelectedSourceChangedError, selectedSourceVersion } from './selected-source-version';
+import { matchesSelectedSource, SelectedSourceChangedError, selectedSourceVersion, splitSelectedSourceVersion } from './selected-source-version';
 
 export interface FileHash {
   algorithm: 'sha256';
@@ -27,18 +27,20 @@ export class HashService {
     if (expectedSourceVersion && !(await matchesSelectedSource(filePath, expectedSourceVersion))) {
       throw new SelectedSourceChangedError();
     }
+    const expected = expectedSourceVersion ? splitSelectedSourceVersion(expectedSourceVersion) : undefined;
     const selected = expectedSourceVersion ? await open(filePath, 'r') : null;
     try {
-      if (selected && selectedSourceVersion(await selected.stat({ bigint: true })) !== expectedSourceVersion) {
+      if (selected && selectedSourceVersion(await selected.stat({ bigint: true })) !== expected?.metadata) {
         throw new SelectedSourceChangedError();
       }
       const stream = selected ? selected.createReadStream({ autoClose: false, signal }) : createReadStream(filePath, { signal });
       const result = await hashStream(stream);
       if (selected && expectedSourceVersion &&
-          (selectedSourceVersion(await selected.stat({ bigint: true })) !== expectedSourceVersion ||
+          (selectedSourceVersion(await selected.stat({ bigint: true })) !== expected?.metadata ||
             !(await matchesSelectedSource(filePath, expectedSourceVersion)))) {
         throw new SelectedSourceChangedError();
       }
+      if (expected?.digest && result.hex !== expected.digest) throw new SelectedSourceChangedError();
       return result;
     } finally { await selected?.close(); }
   }

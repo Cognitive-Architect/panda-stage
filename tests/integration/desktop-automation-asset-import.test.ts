@@ -221,6 +221,18 @@ it('refuses a casting file substituted after selection and imports only after re
       results: [{ status: 'failed', code: 'ASSET_IMPORT_SOURCE_CHANGED' }] });
     expect((await projects.openReadOnly(doc.projectRoot)).project.assets).toEqual([]);
     expect(await readdir(path.join(doc.projectRoot, 'assets'))).toEqual([]);
+    const [current] = (await searchDesktopLibrary({ name: 'library.search', roots: [root], search: '演员' }, signal)
+      .then(result => {
+        if (!result.ok) throw new Error(result.message);
+        return result.data.candidates as Array<{ sourceVersion: string }>;
+      }));
+    const approvedDigest = orig.expectedSourceVersion.split(':sha256:')[1];
+    expect(approvedDigest).toMatch(/^[a-f0-9]{64}$/u);
+    expect(await run(doc.projectRoot, { ...command, ...orig,
+      expectedSourceVersion: current!.sourceVersion + ':sha256:' + approvedDigest,
+    })).toMatchObject({ ok: true, projectChanged: false,
+      results: [{ status: 'failed', code: 'ASSET_IMPORT_SOURCE_CHANGED' }] });
+    expect(await readdir(path.join(doc.projectRoot, 'assets'))).toEqual([]);
 
     const { HashService } = await import('../../src/main/services/HashService');
     const hashes = new HashService();
