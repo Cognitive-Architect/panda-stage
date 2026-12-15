@@ -1489,7 +1489,7 @@ export class FFmpegAdapter {
   }
 
   private async encodeVideoStream(request: {
-    outputPath: string; fps: number; frameCount: number; quality?: 'standard' | 'high' | 'compact'; webmAlpha?: true; videoBitrateKbps?: number;
+    outputPath: string; fps: number; frameCount: number; quality?: 'standard' | 'high' | 'compact'; webmAlpha?: true; h264Encoder?: HardwareH264Encoder; videoBitrateKbps?: number;
   }, input: Readable, signal?: AbortSignal, rawVideo?: { width: number; height: number }): Promise<void> {
     const outputPath = path.resolve(request.outputPath);
     const extension = path.extname(outputPath).toLowerCase();

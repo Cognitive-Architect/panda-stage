@@ -87,8 +87,8 @@ function structureUsesAsset(structure: FlaStructure, assetId: string): boolean {
   while (prepared.nextFrame < structure.frames.length) {
     const frame = structure.frames[prepared.nextFrame]!;
     for (const { node } of reconstructFlaGraphicStructure(structure, frame.ordinal)) {
-      if (node.type === 'bitmap') prepared.ids.add(node.assetId);
-      if (node.type === 'opaque' && node.fallbackAssetId) prepared.ids.add(node.fallbackAssetId);
+      if (node.type === 'bitmap' && node.assetId !== undefined) prepared.ids.add(node.assetId);
+      if (node.type === 'opaque' && node.fallbackAssetId !== undefined) prepared.ids.add(node.fallbackAssetId);
     }
     prepared.nextFrame++;
     if (prepared.ids.has(assetId)) return true;
