@@ -781,6 +781,16 @@ it('retains a detached production receipt across CLI processes without running t
       ],
     } });
     expect(editor.getSnapshot()!.project.shots.map(shot => shot.name)).toEqual(['异步制作', '独立有效', '仍然继续']);
+    const landedShot = editor.getSnapshot()!.project.shots.find(shot => shot.name === '独立有效')!;
+    const detail = { ...graph, unit: { id: 'good', limit: 1 } };
+    const detailReceipt = await run('production.status', detail);
+    expect(detailReceipt).toMatchObject({ ok: true, data: { step: { status: 'succeeded', detailCount: 1 },
+      total: 1, nextOffset: null, items: [{ kind: 'shot', applicable: true, createdShotId: landedShot.id }],
+    } });
+    expect(await run('production.status', detail)).toEqual(detailReceipt);
+    expect(await run('production.status', { ...graph, unit: { id: 'blocked' } })).toMatchObject({
+      ok: true, data: { step: { status: 'blocked', dependency: 'bad' }, items: [] },
+    });
 
     const stopped = { session, operationId: randomUUID() };
     await run('production.submit', { ...stopped, expectedRevision: graphBase + 2, script: { units: [

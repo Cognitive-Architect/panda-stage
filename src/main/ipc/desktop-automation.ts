@@ -41,6 +41,7 @@ type ProductionReceipt = {
   stagedDigest?: string;
   result?: DesktopAutomationResult;
   steps?: ProductionStepReceipt[];
+  unitDetails?: Map<string, ProductionUnitDetail[]>;
   cancelRequested?: true;
   cancelled?: true;
 };
@@ -52,7 +53,9 @@ type ProductionStepReceipt = {
   dependency?: string;
   code?: FailureCode;
   message?: string;
+  detailCount?: number;
 };
+type ProductionUnitDetail = Record<string, string | number | boolean | string[] | null>;
 type StagedProduction = {
   session: ProductionReceipt['session'];
   digest: string;
@@ -322,16 +325,53 @@ export async function startDesktopAutomation(options: {
     return ordered;
   }
 
+  // Keep formal IDs and decisions without retaining any source text, full
+  // Project, drawings, or internal candidate schema in the task ledger.
+  function unitDetails(data: Record<string, unknown>): ProductionUnitDetail[] {
+    const output: ProductionUnitDetail[] = [];
+    const pick = (kind: string, input: unknown, fields: readonly string[]) => {
+      if (!input || typeof input !== 'object') return;
+      const entries = input as Record<string, unknown>;
+      const row: ProductionUnitDetail = { kind };
+      for (const field of fields) {
+        const value = entries[field];
+        if (typeof value === 'string') row[field] = value.slice(0, 350);
+        else if (typeof value === 'number' || typeof value === 'boolean' || value === null) row[field] = value;
+        else if (Array.isArray(value)) {
+          const values = value.flatMap(entry => typeof entry === 'string' ? [entry.slice(0, 160)] :
+            entry && typeof entry === 'object' && typeof entry.message === 'string' ? [entry.message.slice(0, 160)] : []);
+          if (values.length) row[field] = values.slice(0, 12);
+        }
+      }
+      output.push(row);
+    };
+    const rows = (kind: string, items: unknown, fields: readonly string[]) => {
+      if (Array.isArray(items)) items.forEach(item => pick(kind, item, fields));
+    };
+    rows('parse', data.parseIssues, ['code', 'message', 'blockIndex', 'lineNumber']);
+    rows('shot', data.blocks, ['blockIndex', 'applicable', 'createdShotId', 'issues']);
+    rows('dialogue', data.dialogues, ['draftRowId', 'ordinal', 'blockIndex', 'status', 'shotId', 'dialogueId', 'audioClipId', 'issueCode', 'issueMessage']);
+    rows('performance', data.performances, ['directiveId', 'blockIndex', 'status', 'shotId', 'layerId', 'dialogueId', 'eventIds', 'issueCode', 'issueMessage']);
+    if (data.update && typeof data.update === 'object' && 'rows' in data.update) {
+      rows('update', data.update.rows, ['key', 'kindOfChange', 'status', 'shotId', 'targetId', 'details']);
+    }
+    return output;
+  }
+
   function runProductionUnits(target: BrowserWindow, operationId: string, units: readonly ProductionScriptUnit[],
     job: ProductionReceipt) {
     const steps: ProductionStepReceipt[] = [];
     job.steps = steps;
+    const details = job.unitDetails = new Map();
     let revision = job.revision;
     const outcomes = new Map<string, ProductionStepReceipt['status']>();
     const summarize = () => ({ revision, hasIssues: steps.some(step => step.status !== 'succeeded') });
     function stop(index: number, result?: Extract<DesktopAutomationResult, { ok: false }>) {
       const status = job.cancelRequested ? 'cancelled' : 'blocked';
-      for (const unit of units.slice(index)) steps.push({ id: unit.id, status });
+      for (const unit of units.slice(index)) steps.push({ id: unit.id, status,
+        ...(result ? { code: result.code, message: result.outcomeUnknown
+          ? 'Earlier unit has an unknown write outcome. Verify its saved Project before continuing.'
+          : result.message } : {}) });
       if (status === 'cancelled') job.cancelled = true;
       job.result = result ?? { ok: true, data: summarize() };
     }
@@ -360,6 +400,11 @@ export async function startDesktopAutomation(options: {
             }
             revision = actual;
             step.revision = revision;
+            const rows = unitDetails(result.data);
+            if (rows.length) {
+              details.set(unit.id, rows);
+              step.detailCount = rows.length;
+            }
             step.status = isPartialProduction(result) ? 'partial' : 'succeeded';
             if (Array.isArray(result.data.createdShotIds)) step.shotIds = result.data.createdShotIds
               .filter((id): id is string => typeof id === 'string');
@@ -577,6 +622,19 @@ export async function startDesktopAutomation(options: {
               return;
             }
             prior.cancelRequested = true;
+          }
+          if (command.name === 'production.status' && command.unit) {
+            const { id, offset = 0, limit = 25 } = command.unit;
+            const step = prior?.steps?.find(item => item.id === id);
+            if (!step) {
+              reply(failure('NOT_FOUND', 'This unit has not been dispatched or is not part of this production receipt.'));
+              return;
+            }
+            const rows = prior?.unitDetails?.get(id) ?? [];
+            reply({ ok: true, data: { operationId: command.operationId, step,
+              offset, total: rows.length, nextOffset: offset + limit < rows.length ? offset + limit : null,
+              items: rows.slice(offset, offset + limit) } });
+            return;
           }
           reply(prior ? describeProduction(command.operationId, prior)
             : failure('NOT_FOUND', 'Production receipt not found in this desktop session.'));
