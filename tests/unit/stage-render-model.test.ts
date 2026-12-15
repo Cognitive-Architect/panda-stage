@@ -253,3 +253,17 @@ describe('shared stage render model', () => {
     ).toThrow(/透明熊猫角色.*probe\/panda-character\.png/);
   });
 });
+
+it('keeps a bitmap local drawable while its root moves, and replaces it when the source URL changes', () => {
+  const render = (time: number, urls = assetUrls) => buildStageRenderModel(
+    PROBE_PROJECT, evaluateShotAtTime(PROBE_SHOT, time, PROBE_PROJECT), urls,
+  ).layers.find(layer => layer.id === PROBE_CHARACTER_LAYER_ID)!;
+  const first = render(0);
+  const moved = render(1_500);
+  expect(first.render.x).toBe(430);
+  expect(moved.render.x).toBe(960);
+  expect(moved.parts).toBe(first.parts);
+  const changed = render(1_500, { ...assetUrls, [PROBE_CHARACTER_ASSET_ID]: 'replacement.png' });
+  expect(changed.parts).not.toBe(moved.parts);
+  expect(changed.parts[0]?.sourceUrl).toBe('replacement.png');
+});
