@@ -1,5 +1,5 @@
-import { lstat, mkdtemp, rmdir, unlink } from 'node:fs/promises';
-import type { BigIntStats } from 'node:fs';
+import { lstat, mkdtemp, realpath, rmdir, unlink } from 'node:fs/promises';
+import { lstatSync, type BigIntStats } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
@@ -127,8 +127,8 @@ type Job = {
   shotId: string; count: number; milestones?: Milestone[]; status: 'running' | 'completed' | 'failed' | 'cancelled';
   cancelling: boolean; completion?: Promise<void>; nativeJobId?: string; snapshotId?: string; issues?: ExportPreparationIssue[];
   outputPath?: string; frames?: ObservedFrame[];
-  comparison?: { jobId: string; revision: number; frames: PairedFrame[] };
-  renderSettings: ExportOutputConfiguration; region?: ExportObservationRegion; error?: string; owned?: OwnedFrames; parent?: string; expiry?: ReturnType<typeof setTimeout>;
+  comparison?: { jobId: string; snapshotId: string; revision: number; frames: PairedFrame[] };
+  renderSettings: ExportOutputConfiguration; region?: ExportObservationRegion; error?: string; owned?: OwnedFrames; parent?: string; parentIdentity?: BigIntStats; expiry?: ReturnType<typeof setTimeout>;
 };
 
 function sameFileIdentity(current: BigIntStats | null, original: BigIntStats): boolean {
@@ -136,15 +136,45 @@ function sameFileIdentity(current: BigIntStats | null, original: BigIntStats): b
     current.ctimeNs === original.ctimeNs && current.mtimeNs === original.mtimeNs && current.size === original.size);
 }
 
+function sameDirectoryIdentity(current: BigIntStats | null, original: BigIntStats): boolean {
+  return Boolean(current?.isDirectory() && current.dev === original.dev && current.ino === original.ino);
+}
+
+function localStat(file: string): BigIntStats | null {
+  try { return lstatSync(file, { bigint: true }); }
+  catch { return null; }
+}
+
+/** Only app-allocated local paths are examined, with at most twelve frame stats per receipt. */
+function retainedComparison(job: Job, prior: Job | undefined) {
+  const comparison = job.comparison;
+  if (!comparison) return undefined;
+  const { snapshotId, frames, ...summary } = comparison;
+  const priorRetained = prior?.status === 'completed' && prior.snapshotId === snapshotId;
+  const owned = priorRetained ? prior.owned : undefined;
+  const exactDirectory = owned && prior?.parent && prior.parentIdentity &&
+    path.dirname(owned.directory) === prior.parent &&
+    sameDirectoryIdentity(localStat(prior.parent), prior.parentIdentity) &&
+    sameDirectoryIdentity(localStat(owned.directory), owned.identity);
+  return { ...summary, priorRetained, frames: frames.map(frame => {
+    const original = exactDirectory && frame.beforePath && path.dirname(frame.beforePath) === owned.directory
+      ? owned.files.get(frame.beforePath) : undefined;
+    return { ...frame, beforePath: original && frame.beforePath && sameFileIdentity(localStat(frame.beforePath), original)
+      ? frame.beforePath : null };
+  }) };
+}
+
 /** App-managed temporary frames. Never follow or delete replacements in the returned folder. */
 async function clearObservation(job: Job): Promise<void> {
+  if (!job.parent || !job.parentIdentity ||
+      !sameDirectoryIdentity(await lstat(job.parent, { bigint: true }).catch(() => null), job.parentIdentity)) return;
   const owned = job.owned;
   if (owned) {
     const dir = await lstat(owned.directory, { bigint: true }).catch(() => null);
-    if (!dir?.isDirectory() || dir.dev !== owned.identity.dev || dir.ino !== owned.identity.ino) return;
+    if (path.dirname(owned.directory) !== job.parent || !sameDirectoryIdentity(dir, owned.identity)) return;
     for (const [file, original] of owned.files) {
       const current = await lstat(file, { bigint: true }).catch(() => null);
-      if (sameFileIdentity(current, original)) {
+      if (path.dirname(file) === owned.directory && sameFileIdentity(current, original)) {
         await unlink(file).catch(() => undefined);
       }
     }
@@ -166,7 +196,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
   let active: Job | undefined;
   const describe = (job: Job) => {
     const native = job.nativeJobId ? exporter.getJob(job.nativeJobId) : null;
-    const priorRetained = job.comparison ? jobs.has(job.comparison.jobId) : false;
+    const comparison = job.comparison ? retainedComparison(job, jobs.get(job.comparison.jobId)) : undefined;
     return {
       jobId: job.id, kind: 'frame-observation', status: job.status,
       phase: job.status !== 'running' ? 'finished' : native?.phase === 'finished' ? 'committing' : native?.phase ?? 'preparing',
@@ -178,8 +208,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       ...(job.milestones ? { milestones: job.milestones } : {}),
       diagnostics: native?.diagnostics, deliveryWarnings: native?.deliveryWarnings,
       ...(job.status === 'completed' && { outputPath: job.outputPath, frames: job.frames, temporary: true, retentionMs, maxReceipts,
-        ...(job.comparison && { comparison: { ...job.comparison, priorRetained, frames: priorRetained
-          ? job.comparison.frames : job.comparison.frames.map(frame => ({ ...frame, beforePath: null })) } }),
+        ...(comparison && { comparison }),
       }),
     };
   };
@@ -193,7 +222,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     let selectionId: string | undefined;
     let terminal: Job['status'] = 'failed';
     try {
-      job.parent = await mkdtemp(path.join(tempDirectory, 'panda-observe-'));
+      job.parent = await mkdtemp(path.join(await realpath(tempDirectory), 'panda-observe-'));
+      job.parentIdentity = await lstat(job.parent, { bigint: true });
       if (job.cancelling) return;
       const outputPath = path.join(job.parent, 'frames');
       const pngSequence = { shotId: cmd.shotId, transparent: job.renderSettings.transparent };
@@ -225,7 +255,11 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       const native = exporter.startPngSequenceExport(frozen, () => preparation.assertOutputTargetUnchanged(job.snapshotId!), times, job.region);
       job.nativeJobId = native.jobId;
       const completed = await native.completion;
-      const directory = await lstat(completed.outputPath, { bigint: true });
+      if (completed.outputPath !== outputPath ||
+          !sameDirectoryIdentity(await lstat(job.parent, { bigint: true }).catch(() => null), job.parentIdentity)) {
+        throw new Error('The completed observation directory does not belong to this capture.');
+      }
+      const directory = await lstat(outputPath, { bigint: true });
       if (!directory.isDirectory()) throw new Error('The completed observation directory is unavailable.');
       const owned: OwnedFrames = { directory: completed.outputPath, identity: directory, files: new Map() };
       job.owned = owned;
@@ -246,8 +280,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         if (!file) throw new Error('A completed observation frame is missing.');
         return { path: file, width, height, ...evaluateSample(frozen.candidate.project, shot, timeMs, cameraAt, layerIds) };
       });
-      if (prior?.frames && cmd.compareToJobId) {
-        const pairs = await Promise.all(job.frames.map(async (after, index): Promise<PairedFrame> => {
+      if (prior?.frames && prior.snapshotId && cmd.compareToJobId) {
+        const pairs = job.frames.map((after, index): PairedFrame => {
           const before = prior.frames![index]!;
           const baseline = new Map(before.state.layers.map(layer => [layer.layerId, layer]));
           const observed = new Map(after.state.layers.map(layer => [layer.layerId, layer]));
@@ -257,13 +291,11 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
             const left = baseline.get(id), right = observed.get(id);
             return (!truncated || Boolean(left && right)) && JSON.stringify(left) !== JSON.stringify(right);
           });
-          const original = prior.owned?.files.get(before.path);
-          const current = original && jobs.has(prior.id) ? await lstat(before.path, { bigint: true }).catch(() => null) : null;
-          return { shotTimeMs: after.shotTimeMs, beforePath: original && sameFileIdentity(current, original) ? before.path : null,
+          return { shotTimeMs: after.shotTimeMs, beforePath: before.path,
             afterPath: after.path, stateChanges: { camera: JSON.stringify(before.state.camera) !== JSON.stringify(after.state.camera),
               sampledLayerIds, truncated } };
-        }));
-        job.comparison = { jobId: prior.id, revision: prior.revision, frames: pairs };
+        });
+        job.comparison = { jobId: prior.id, snapshotId: prior.snapshotId, revision: prior.revision, frames: pairs };
       }
       job.outputPath = completed.outputPath;
       terminal = 'completed';

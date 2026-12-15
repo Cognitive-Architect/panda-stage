@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
@@ -193,6 +193,61 @@ describe('formal desktop frame observation', () => {
         ] },
       });
       expect(await readFile(oldFrames[1]!.path, 'utf8')).toBe('replaced outside the observation');
+    });
+  });
+
+  it('rechecks historical files on every completed receipt and degrades after removal, replacement, or expiry', async () => {
+    const expire: Array<() => void> = [];
+    const actualTimeout = globalThis.setTimeout;
+    const timer = vi.spyOn(globalThis, 'setTimeout').mockImplementation((callback, delay, ...args) => {
+      if (delay === 15 * 60_000) expire.push(() => callback(...args));
+      return actualTimeout(callback, delay, ...args);
+    });
+    try {
+      await fixture(async ({ request, root, observation, result, moveControl }) => {
+        expect(observation.request(request, root).ok).toBe(true);
+        const before = (await result()).frames as Array<{ path: string }>;
+        moveControl(200);
+        const compare = { ...request, jobId: secondJobId, expectedRevision: 9, compareToJobId: jobId };
+        expect(observation.request(compare, root).ok).toBe(true);
+        const initial = await result(secondJobId);
+        const paths = (receipt: Record<string, unknown>) => {
+          const comparison = receipt.comparison as { priorRetained: boolean; frames: Array<{ beforePath: string | null }> };
+          return [comparison.priorRetained, comparison.frames.map(frame => frame.beforePath)];
+        };
+        const inspect = () => data(observation.inspect({ name: 'job.status', jobId: secondJobId }));
+        expect(paths(initial)).toEqual([true, before.map(frame => frame.path)]);
+        await unlink(before[0]!.path);
+        expect(paths(inspect())).toEqual([true, [null, before[1]!.path]]);
+        await unlink(before[1]!.path);
+        await writeFile(before[1]!.path, 'not an owned frame');
+        expect(paths(data(observation.request(compare, root)))).toEqual([true, [null, null]]);
+        expect(expire).toHaveLength(2);
+        expire[0]!();
+        expect(observation.has(jobId)).toBe(false);
+        expect(paths(inspect())).toEqual([false, [null, null]]);
+        expect(await readFile(before[1]!.path, 'utf8')).toBe('not an owned frame');
+      });
+    } finally {
+      timer.mockRestore();
+    }
+  });
+
+  it('rejects a substituted app output directory even if it supplies the expected filenames', async () => {
+    await fixture(async ({ request, root, observation, result }) => {
+      expect(observation.request(request, root).ok).toBe(true);
+      const prior = await result();
+      const compare = { ...request, jobId: secondJobId, compareToJobId: jobId };
+      expect(observation.request(compare, root).ok).toBe(true);
+      await result(secondJobId);
+      const directory = String(prior.outputPath);
+      await rename(directory, directory + '-moved');
+      await mkdir(directory);
+      const foreign = path.join(directory, path.basename((prior.frames as Array<{ path: string }>)[0]!.path));
+      await writeFile(foreign, 'replacement folder');
+      const receipt = data(observation.inspect({ name: 'job.status', jobId: secondJobId }));
+      expect(receipt).toMatchObject({ comparison: { priorRetained: true, frames: [{ beforePath: null }, { beforePath: null }] } });
+      expect(await readFile(foreign, 'utf8')).toBe('replacement folder');
     });
   });
 
