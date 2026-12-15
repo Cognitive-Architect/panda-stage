@@ -67,6 +67,7 @@ import type {
 import type { FrozenExportInput } from './ExportPreparationService';
 import { freezeMp4OutputProfile, type ExportOutputFps, type ExportRenderSettings } from '../../shared/export-output-profile';
 import type { FrameFileSystem } from './FileSystemService';
+import { ExportObservationRegionSchema, MAX_OBSERVATION_SAMPLES, observationRegionFits, type ExportObservationRegion } from '../../shared/desktop-frame-observation';
 
 export interface FrameRenderer {
   loadProbe(request: ExportLoadProbeRequest): Promise<ExportProbeLoaded>;
@@ -407,7 +408,7 @@ export class ExportService {
   }
 
   startPngSequenceExport(input: FrozenExportInput, assertOutputTargetUnchanged: () => Promise<void>,
-    observationTimesMs?: readonly number[]): {
+    observationTimesMs?: readonly number[], observationRegion?: ExportObservationRegion): {
     jobId: string;
     completion: Promise<{ outputPath: string }>;
   } {
@@ -419,8 +420,8 @@ export class ExportService {
       const { scope, project } = input.candidate;
       const times = [...observationTimesMs];
       if (scope?.kind !== 'shot' || scope.shotId !== settings.shotId || settings.spriteSheet || settings.layerId ||
-        times.length < 1 || times.length > 8 || times.some(time => !Number.isSafeInteger(time) || time < 0 || time >= normal.shot.durationMs)) {
-        throw new Error('Frame observation requires one Shot and one to eight valid samples.');
+        times.length < 1 || times.length > MAX_OBSERVATION_SAMPLES || times.some(time => !Number.isSafeInteger(time) || time < 0 || time >= normal.shot.durationMs)) {
+        throw new Error('Frame observation requires one Shot and at most twelve valid samples.');
       }
       const { startMs } = resolveExportScope(project, scope);
       const shotIndex = project.shots.findIndex(shot => shot.id === scope.shotId);
@@ -435,6 +436,10 @@ export class ExportService {
       };
     }
     const { width, height } = input.candidate.renderSettings;
+    if (observationRegion && (!observationTimesMs || !ExportObservationRegionSchema.safeParse(observationRegion).success ||
+      !observationRegionFits(observationRegion, width, height))) {
+      throw new Error('Observation region must fit the composed output and requires sample times.');
+    }
     const atlasOptions = settings.spriteSheet && settings.spriteSheetOptions
       ? SpriteSheetAtlasOptionsSchema.parse(settings.spriteSheetOptions)
       : undefined;
@@ -447,13 +452,13 @@ export class ExportService {
       ? this.executePackedSpriteSheet(active, input, schedule, atlasOptions, assertOutputTargetUnchanged)
       : spriteSheetPlan
         ? this.executeSpriteSheet(active, input, schedule, spriteSheetPlan, assertOutputTargetUnchanged)
-        : this.executePngSequence(active, input, schedule, assertOutputTargetUnchanged);
+        : this.executePngSequence(active, input, schedule, assertOutputTargetUnchanged, observationRegion);
     active.completion = completion;
     return { jobId: active.jobId, completion };
   }
 
   private async executePngSequence(active: ActiveJob, input: FrozenExportInput, schedule: ReturnType<typeof planPngSequenceFrames>,
-    assertOutputTargetUnchanged: () => Promise<void>): Promise<{ outputPath: string }> {
+    assertOutputTargetUnchanged: () => Promise<void>, observationRegion?: ExportObservationRegion): Promise<{ outputPath: string }> {
     const record = this.requireJob(active.jobId);
     const outputPath = input.candidate.outputIntent.targetPath;
     let staging: string | null = null;
@@ -467,7 +472,7 @@ export class ExportService {
       const prefix = input.candidate.pngSequence?.filePrefix ?? 'frame';
       const directory = staging;
       await this.renderPngExportFrames(active, record, input, schedule, directory,
-        (fileName, bytes) => writeNewPngFrame(path.join(directory, prefix + fileName.slice('frame'.length)), bytes));
+        (fileName, bytes) => writeNewPngFrame(path.join(directory, prefix + fileName.slice('frame'.length)), bytes), observationRegion);
       await assertOutputTargetUnchanged();
       this.throwIfCancelled(active);
       active.acceptsCancellation = false;
@@ -553,6 +558,7 @@ export class ExportService {
     schedule: ReturnType<typeof planPngSequenceFrames>,
     directory: string,
     write: (fileName: string, bytes: Uint8Array) => Promise<void>,
+    observationRegion?: ExportObservationRegion,
   ): Promise<void> {
     const project = { ...input.candidate.project, shots: schedule.shots };
     const videoSupply = await this.prepareVideoFrameSupply(
@@ -564,10 +570,12 @@ export class ExportService {
       record,
     );
     const sourceProject = input.candidate.scope ? input.candidate.project : project;
-    await this.renderFrames(active, record, { durationMs: schedule.durationMs, ...input.candidate.renderSettings },
+    await this.renderFrames(active, record, { durationMs: schedule.durationMs, ...input.candidate.renderSettings,
+      ...(observationRegion ? { width: observationRegion.width, height: observationRegion.height } : {}) },
       directory, () => this.renderer.loadFormal!({
         jobId: active.jobId, project: sourceProject, initialSourceTimeMs: this.firstPngSourceTime(schedule), cameraMode: schedule.selectedLayer ? 'static' : input.candidate.cameraMode,
         renderSettings: input.candidate.renderSettings,
+        ...(observationRegion ? { observationRegion } : {}),
         ...(schedule.selectedLayer ? { outputLayerId: schedule.selectedLayer.id } : {}),
         ...(input.candidate.pngSequence?.transparent || ('background' in input.candidate.renderSettings && input.candidate.renderSettings.background) ? {} : { solidClear: true }),
         ...(input.candidate.dialogueSilence ? { dialogueSilence: input.candidate.dialogueSilence } : {}),

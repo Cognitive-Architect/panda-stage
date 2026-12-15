@@ -1,4 +1,5 @@
 import { fitExportRectangle } from '../shared/export-output-profile';
+import { observationRegionFits, type ExportObservationRegion } from '../shared/desktop-frame-observation';
 
 export interface ExportSceneLayerCanvas {
   getNativeCanvasElement(): HTMLCanvasElement;
@@ -29,6 +30,20 @@ export function resizeExportOutputCanvas(source: HTMLCanvasElement, width: numbe
   const output = fit ? fitExportRectangle(source.width, source.height, width, height, fit)
     : { x: 0, y: 0, width, height };
   context.drawImage(source, output.x, output.y, output.width, output.height);
+  return target;
+}
+
+/** Extract output pixels without changing scene composition, camera, or scale. */
+export function cropExportObservationCanvas(source: HTMLCanvasElement, region: ExportObservationRegion): HTMLCanvasElement {
+  if (!observationRegionFits(region, source.width, source.height)) throw new Error('Observation region is outside the composed frame.');
+  const { x, y, width, height } = region;
+  if (x === 0 && y === 0 && width === source.width && height === source.height) return source;
+  const target = document.createElement('canvas');
+  target.width = width;
+  target.height = height;
+  const context = target.getContext('2d');
+  if (!context) throw new Error('Cannot prepare the observation output canvas.');
+  context.drawImage(source, x, y, width, height, 0, 0, width, height);
   return target;
 }
 

@@ -290,21 +290,21 @@ async function deliverImages(data, folder) {
 
 const storyboardHelp = {
   name: 'observe.storyboard', limit: 12, requiresImageDir: true,
-  parameters: 'session, expectedRevision, shotIds (1–12), optional sampleLimit (2–8), frameIndexesByShot (1–8 exact frames per selected Shot), output, cameraMode.',
+  parameters: 'session, expectedRevision, shotIds (1–12), optional sampleLimit (2–12), frameIndexesByShot (1–12 exact frames per selected Shot), output, region, cameraMode.',
 };
 const htmlEscape = value => String(value).replace(/[&<>"']/gu, char =>
   ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]);
 
 async function runStoryboard(descriptor, input, folder) {
-  const { session, expectedRevision, shotIds, sampleLimit = 4, frameIndexesByShot = {}, output, cameraMode } = input;
+  const { session, expectedRevision, shotIds, sampleLimit = 4, frameIndexesByShot = {}, output, region, cameraMode } = input;
   const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu;
   if (!folder || !session || !Number.isSafeInteger(expectedRevision) || expectedRevision < 0 ||
       !Array.isArray(shotIds) || !shotIds.length || shotIds.length > storyboardHelp.limit ||
       new Set(shotIds).size !== shotIds.length || shotIds.some(id => typeof id !== 'string' || !uuid.test(id)) ||
-      !Number.isInteger(sampleLimit) || sampleLimit < 2 || sampleLimit > 8 ||
+      !Number.isInteger(sampleLimit) || sampleLimit < 2 || sampleLimit > 12 ||
       !frameIndexesByShot || typeof frameIndexesByShot !== 'object' || Array.isArray(frameIndexesByShot) ||
       Object.entries(frameIndexesByShot).some(([shotId, indexes]) => !shotIds.includes(shotId) ||
-        !Array.isArray(indexes) || !indexes.length || indexes.length > 8 || new Set(indexes).size !== indexes.length ||
+        !Array.isArray(indexes) || !indexes.length || indexes.length > 12 || new Set(indexes).size !== indexes.length ||
         indexes.some(index => !Number.isSafeInteger(index) || index < 0))) {
     throw new Error('Provide --image-dir and ' + storyboardHelp.parameters);
   }
@@ -319,7 +319,7 @@ async function runStoryboard(descriptor, input, folder) {
     shots.push(record);
     try {
       let current = await command(descriptor, 'observe.frames', { session, expectedRevision, shotId, jobId,
-        samples, ...(output ? { output } : {}), ...(cameraMode ? { cameraMode } : {}),
+        samples, ...(output ? { output } : {}), ...(region ? { region } : {}), ...(cameraMode ? { cameraMode } : {}),
       });
       const deadline = Date.now() + 90_000;
       while (current.ok && current.data.status === 'running' && Date.now() < deadline) {

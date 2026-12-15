@@ -1,3 +1,4 @@
+import { ExportObservationRegionSchema, MAX_OBSERVATION_SAMPLES } from './desktop-frame-observation';
 import { makeDesktopRehearsalSchema } from './desktop-automation-rehearsal-api';
 import { ActionRecipeStepSchema } from '../domain/models/actionRecipe';
 import { FlaShapeTweenEasingSchema, FlaShapeTweenHintLocationSchema } from '../domain/models/flaShapeTween';
@@ -312,10 +313,10 @@ const IntentBindingShape = {
 
 const ObservationPixels = z.number().int().min(2).max(8192);
 const ObservationSamplesSchema = z.discriminatedUnion('kind', [
-  z.strictObject({ kind: z.literal('milestones'), limit: z.number().int().min(2).max(8).optional() }),
-  z.strictObject({ kind: z.literal('times'), timesMs: z.array(TimeMsSchema).min(1).max(8) }),
-  z.strictObject({ kind: z.literal('frames'), frameIndexes: z.array(TimeMsSchema).min(1).max(8) }),
-  z.strictObject({ kind: z.literal('sequence'), startFrame: TimeMsSchema, count: z.number().int().min(1).max(8),
+  z.strictObject({ kind: z.literal('milestones'), limit: z.number().int().min(2).max(MAX_OBSERVATION_SAMPLES).optional() }),
+  z.strictObject({ kind: z.literal('times'), timesMs: z.array(TimeMsSchema).min(1).max(MAX_OBSERVATION_SAMPLES) }),
+  z.strictObject({ kind: z.literal('frames'), frameIndexes: z.array(TimeMsSchema).min(1).max(MAX_OBSERVATION_SAMPLES) }),
+  z.strictObject({ kind: z.literal('sequence'), startFrame: TimeMsSchema, count: z.number().int().min(1).max(MAX_OBSERVATION_SAMPLES),
     step: z.number().int().min(1).optional() }),
 ]);
 export const DesktopFrameObservationCommandSchema = z.strictObject({
@@ -323,6 +324,7 @@ export const DesktopFrameObservationCommandSchema = z.strictObject({
   output: z.strictObject({ width: ObservationPixels, height: ObservationPixels, fit: z.enum(['fit', 'crop']).optional(),
     transparent: z.boolean().optional() }).refine(({ width, height }) => width * height <= 32 * 1024 * 1024,
     'Observation output exceeds the pixel budget.').optional(),
+  region: ExportObservationRegionSchema.optional(), compareToJobId: z.uuid().optional(),
   cameraMode: z.enum(['static', 'speaker-focus']).optional(),
   layerIds: z.array(z.uuid()).min(1).max(24).optional(),
 });

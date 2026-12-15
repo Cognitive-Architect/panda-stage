@@ -8,6 +8,7 @@ import { DialogueSilenceSchema } from './dialogue-silence';
 import { ExportAudioClipInputSchema } from './audio-mix-types';
 import { ExportOutputFpsSchema, ExportRenderSettingsSchema } from './export-output-profile';
 import { EXPORT_VIDEO_FRAME_CACHE_LIMIT } from './export-video-frame-cache';
+import { ExportObservationRegionSchema, observationRegionFits } from './desktop-frame-observation';
 
 export const EXPORT_FPS = 24 as const;
 export const MAX_PENDING_FRAMES = 3 as const;
@@ -72,6 +73,7 @@ export const ExportLoadFormalRequestSchema = z
     initialSourceTimeMs: FrameTimeSchema.optional(),
     cameraMode: ExportPreparationCameraModeSchema,
     renderSettings: ExportRenderSettingsSchema.optional(),
+    observationRegion: ExportObservationRegionSchema.optional(),
     solidClear: z.literal(true).optional(),
     outputLayerId: z.uuid().optional(),
     dialogueSilence: DialogueSilenceSchema.optional(),
@@ -79,6 +81,10 @@ export const ExportLoadFormalRequestSchema = z
   })
   .strict()
   .superRefine((request, context) => {
+    if (request.observationRegion && (!request.renderSettings || request.outputLayerId ||
+        !observationRegionFits(request.observationRegion, request.renderSettings.width, request.renderSettings.height))) {
+      context.addIssue({ code: 'custom', message: 'Observation region must fit the whole composed output.', path: ['observationRegion'] });
+    }
     const totalBytes = request.media.reduce(
       (total, entry) => total + entry.bytes.byteLength,
       0,

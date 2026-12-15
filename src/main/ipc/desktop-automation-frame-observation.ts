@@ -8,6 +8,7 @@ import {
 } from '../../domain';
 import { evaluateExportShotAtTime } from '../../export-renderer/evaluateExportShotAtTime';
 import type { DesktopAutomationResult, DesktopFrameObservationCommand } from '../../shared/desktop-automation-api';
+import { ExportObservationRegionSchema, MAX_OBSERVATION_SAMPLES, observationRegionFits, type ExportObservationRegion } from '../../shared/desktop-frame-observation';
 import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION, type ExportOutputConfiguration } from '../../shared/export-output-profile';
 import type { ExportPreparationIssue } from '../../shared/export-preparation-types';
 import { formatFrameFileName } from '../../shared/export-types';
@@ -22,10 +23,16 @@ const maxReceipts = 12;
 const ok = (data: Record<string, unknown>): DesktopAutomationResult => ({ ok: true, data });
 const fail = (code: Extract<DesktopAutomationResult, { ok: false }>['code'], message: string): DesktopAutomationResult => ({ ok: false, code, message });
 
-type Samples = DesktopFrameObservationCommand['samples'];
+type ObservationCommand = DesktopFrameObservationCommand & { region?: ExportObservationRegion; compareToJobId?: string };
+type Samples = ObservationCommand['samples'];
 type Marker = 'opening' | 'closing' | 'dialogue-start' | 'dialogue-end' | 'event-start' | 'event-end' | 'camera-key' | 'spacing';
 type Milestone = { timeMs: number; reasons: Marker[] };
 function observationTimes(samples: Exclude<Samples, { kind: 'milestones' }>, durationMs: number, fps: number): number[] {
+  const count = samples.kind === 'sequence' ? samples.count
+    : samples.kind === 'times' ? samples.timesMs.length : samples.frameIndexes.length;
+  if (!Number.isSafeInteger(count) || count < 1 || count > MAX_OBSERVATION_SAMPLES) {
+    throw new Error('Observation requires one to twelve samples.');
+  }
   const toTime = (frame: number) => frameTimeMs(frame, fps);
   const times = samples.kind === 'times' ? samples.timesMs : samples.kind === 'frames'
     ? samples.frameIndexes.map(toTime)
@@ -110,13 +117,24 @@ function evaluateSample(project: Project, shot: Shot, timeMs: number,
 }
 
 type OwnedFrames = { directory: string; identity: BigIntStats; files: Map<string, BigIntStats> };
+type ObservedFrame = ReturnType<typeof evaluateSample> & { path: string; width: number; height: number };
+type PairedFrame = {
+  shotTimeMs: number; beforePath: string | null; afterPath: string;
+  stateChanges: { camera: boolean; sampledLayerIds: string[]; truncated: boolean };
+};
 type Job = {
-  id: string; signature: string; projectId: string; instanceId: number; revision: number;
+  id: string; signature: string; comparisonKey: string; projectId: string; instanceId: number; revision: number;
   shotId: string; count: number; milestones?: Milestone[]; status: 'running' | 'completed' | 'failed' | 'cancelled';
   cancelling: boolean; completion?: Promise<void>; nativeJobId?: string; snapshotId?: string; issues?: ExportPreparationIssue[];
-  outputPath?: string; frames?: Array<ReturnType<typeof evaluateSample> & { path: string; width: number; height: number }>;
-  renderSettings: ExportOutputConfiguration; error?: string; owned?: OwnedFrames; parent?: string; expiry?: ReturnType<typeof setTimeout>;
+  outputPath?: string; frames?: ObservedFrame[];
+  comparison?: { jobId: string; revision: number; frames: PairedFrame[] };
+  renderSettings: ExportOutputConfiguration; region?: ExportObservationRegion; error?: string; owned?: OwnedFrames; parent?: string; expiry?: ReturnType<typeof setTimeout>;
 };
+
+function sameFileIdentity(current: BigIntStats | null, original: BigIntStats): boolean {
+  return Boolean(current?.isFile() && current.dev === original.dev && current.ino === original.ino &&
+    current.ctimeNs === original.ctimeNs && current.mtimeNs === original.mtimeNs && current.size === original.size);
+}
 
 /** App-managed temporary frames. Never follow or delete replacements in the returned folder. */
 async function clearObservation(job: Job): Promise<void> {
@@ -126,8 +144,7 @@ async function clearObservation(job: Job): Promise<void> {
     if (!dir?.isDirectory() || dir.dev !== owned.identity.dev || dir.ino !== owned.identity.ino) return;
     for (const [file, original] of owned.files) {
       const current = await lstat(file, { bigint: true }).catch(() => null);
-      if (current?.isFile() && current.dev === original.dev && current.ino === original.ino &&
-        current.ctimeNs === original.ctimeNs && current.mtimeNs === original.mtimeNs && current.size === original.size) {
+      if (sameFileIdentity(current, original)) {
         await unlink(file).catch(() => undefined);
       }
     }
@@ -149,6 +166,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
   let active: Job | undefined;
   const describe = (job: Job) => {
     const native = job.nativeJobId ? exporter.getJob(job.nativeJobId) : null;
+    const priorRetained = job.comparison ? jobs.has(job.comparison.jobId) : false;
     return {
       jobId: job.id, kind: 'frame-observation', status: job.status,
       phase: job.status !== 'running' ? 'finished' : native?.phase === 'finished' ? 'committing' : native?.phase ?? 'preparing',
@@ -156,9 +174,13 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       instanceId: job.instanceId, shotId: job.shotId, snapshotId: job.snapshotId,
       nativeJobId: job.nativeJobId, totalFrames: job.count, completedFrames: native?.completedFrames ?? (job.status === 'completed' ? job.count : 0),
       renderSettings: job.renderSettings, issues: job.issues, error: job.error,
+      ...(job.region ? { captureRegion: { space: 'output-pixels', ...job.region } } : {}),
       ...(job.milestones ? { milestones: job.milestones } : {}),
       diagnostics: native?.diagnostics, deliveryWarnings: native?.deliveryWarnings,
-      ...(job.status === 'completed' && { outputPath: job.outputPath, frames: job.frames, temporary: true, retentionMs, maxReceipts }),
+      ...(job.status === 'completed' && { outputPath: job.outputPath, frames: job.frames, temporary: true, retentionMs, maxReceipts,
+        ...(job.comparison && { comparison: { ...job.comparison, priorRetained, frames: priorRetained
+          ? job.comparison.frames : job.comparison.frames.map(frame => ({ ...frame, beforePath: null })) } }),
+      }),
     };
   };
   const retire = (job: Job) => {
@@ -167,7 +189,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     void clearObservation(job);
   };
   async function run(job: Job, projectRoot: string, snapshot: NonNullable<ReturnType<GetSnapshot>>,
-    cmd: DesktopFrameObservationCommand, times: number[]) {
+    cmd: ObservationCommand, times: number[], prior?: Job) {
     let selectionId: string | undefined;
     let terminal: Job['status'] = 'failed';
     try {
@@ -200,7 +222,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       const frozen = await preparation.acquireCandidateForExport(job.snapshotId);
       if (job.cancelling) return;
       // ExportService owns hidden render exclusivity, PNG capture, and output publication.
-      const native = exporter.startPngSequenceExport(frozen, () => preparation.assertOutputTargetUnchanged(job.snapshotId!), times);
+      const native = exporter.startPngSequenceExport(frozen, () => preparation.assertOutputTargetUnchanged(job.snapshotId!), times, job.region);
       job.nativeJobId = native.jobId;
       const completed = await native.completion;
       const directory = await lstat(completed.outputPath, { bigint: true });
@@ -209,7 +231,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       job.owned = owned;
       const shot = frozen.candidate.project.shots.find(shot => shot.id === cmd.shotId)!;
       const layerIds = cmd.layerIds ? new Set(cmd.layerIds) : undefined;
-      const { width, height } = frozen.candidate.renderSettings;
+      const { width, height } = job.region ?? frozen.candidate.renderSettings;
       const cameraAt = prepareShotCamera(frozen.candidate.project, shot, frozen.candidate.cameraMode);
       // Wait for every stat before evaluating metadata so failure cleanup can collect all verified files.
       const artifacts = await Promise.all(times.map(async (_, index) => {
@@ -224,6 +246,25 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         if (!file) throw new Error('A completed observation frame is missing.');
         return { path: file, width, height, ...evaluateSample(frozen.candidate.project, shot, timeMs, cameraAt, layerIds) };
       });
+      if (prior?.frames && cmd.compareToJobId) {
+        const pairs = await Promise.all(job.frames.map(async (after, index): Promise<PairedFrame> => {
+          const before = prior.frames![index]!;
+          const baseline = new Map(before.state.layers.map(layer => [layer.layerId, layer]));
+          const observed = new Map(after.state.layers.map(layer => [layer.layerId, layer]));
+          const layerIds = new Set([...baseline.keys(), ...observed.keys()]);
+          const truncated = before.state.truncated || after.state.truncated;
+          const sampledLayerIds = [...layerIds].filter(id => {
+            const left = baseline.get(id), right = observed.get(id);
+            return (!truncated || Boolean(left && right)) && JSON.stringify(left) !== JSON.stringify(right);
+          });
+          const original = prior.owned?.files.get(before.path);
+          const current = original && jobs.has(prior.id) ? await lstat(before.path, { bigint: true }).catch(() => null) : null;
+          return { shotTimeMs: after.shotTimeMs, beforePath: original && sameFileIdentity(current, original) ? before.path : null,
+            afterPath: after.path, stateChanges: { camera: JSON.stringify(before.state.camera) !== JSON.stringify(after.state.camera),
+              sampledLayerIds, truncated } };
+        }));
+        job.comparison = { jobId: prior.id, revision: prior.revision, frames: pairs };
+      }
       job.outputPath = completed.outputPath;
       terminal = 'completed';
     } catch (error) {
@@ -248,7 +289,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     has(jobId: string): boolean { return jobs.has(jobId); },
     /** Main-only lifecycle join; it does not change the CLI polling contract. */
     whenSettled(jobId: string): Promise<void> | undefined { return jobs.get(jobId)?.completion; },
-    request(cmd: DesktopFrameObservationCommand, projectRoot: string): DesktopAutomationResult {
+    request(cmd: ObservationCommand, projectRoot: string): DesktopAutomationResult {
       const signature = JSON.stringify(cmd);
       const existing = jobs.get(cmd.jobId);
       if (existing) return existing.signature === signature ? ok(describe(existing))
@@ -267,25 +308,39 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       let milestones: Milestone[] | undefined;
       try {
         if (cmd.samples.kind === 'milestones') {
-          milestones = milestoneSamples(shot, snapshot.project.fps, cmd.samples.limit ?? 6, cmd.layerIds);
+          const limit = cmd.samples.limit ?? 6;
+          if (!Number.isSafeInteger(limit) || limit < 2 || limit > MAX_OBSERVATION_SAMPLES) throw new Error('Milestone limit must be two to twelve samples.');
+          milestones = milestoneSamples(shot, snapshot.project.fps, limit, cmd.layerIds);
           times = milestones.map(sample => sample.timeMs);
         } else times = observationTimes(cmd.samples, shot.durationMs, snapshot.project.fps);
       } catch (error) { return fail('INVALID_REQUEST', (error as Error).message); }
+      const output = cmd.output;
+      const width = output?.width ?? 640, height = output?.height ?? 360;
+      if (cmd.region && (!ExportObservationRegionSchema.safeParse(cmd.region).success || !observationRegionFits(cmd.region, width, height))) {
+        return fail('INVALID_REQUEST', 'The observation region must fit within the composed output pixels.');
+      }
+      const renderSettings: ExportOutputConfiguration = { ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width, height,
+        fit: output?.fit ?? 'fit', transparent: output?.transparent ?? false, audio: false };
+      const region = cmd.region && [cmd.region.x, cmd.region.y, cmd.region.width, cmd.region.height];
+      const comparisonKey = JSON.stringify([cmd.session.projectId, cmd.session.instanceId, cmd.shotId, times,
+        cmd.cameraMode ?? 'static', renderSettings, region, cmd.layerIds ? [...cmd.layerIds].sort() : undefined]);
+      const prior = cmd.compareToJobId ? jobs.get(cmd.compareToJobId) : undefined;
+      if (cmd.compareToJobId && (prior?.status !== 'completed' || prior.comparisonKey !== comparisonKey)) {
+        return fail('INVALID_REQUEST', 'Comparison requires a retained completed observation on the same Project, Shot, samples, and capture settings.');
+      }
       while (jobs.size >= maxReceipts) {
-        const oldest = jobs.values().next().value;
+        const oldest = [...jobs.values()].find(job => job !== prior);
         if (!oldest) break;
         retire(oldest);
       }
-      const output = cmd.output;
       const job: Job = {
-        id: cmd.jobId, signature, projectId: cmd.session.projectId, instanceId: cmd.session.instanceId,
+        id: cmd.jobId, signature, comparisonKey, projectId: cmd.session.projectId, instanceId: cmd.session.instanceId,
         revision: snapshot.revision, shotId: cmd.shotId, count: times.length, milestones, status: 'running', cancelling: false,
-        renderSettings: { ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width: output?.width ?? 640, height: output?.height ?? 360,
-          fit: output?.fit ?? 'fit', transparent: output?.transparent ?? false, audio: false },
+        region: cmd.region, renderSettings,
       };
       jobs.set(job.id, job);
       active = job;
-      job.completion = run(job, projectRoot, snapshot, cmd, times);
+      job.completion = run(job, projectRoot, snapshot, cmd, times, prior);
       return ok(describe(job));
     },
     inspect(cmd: JobCommand): DesktopAutomationResult {

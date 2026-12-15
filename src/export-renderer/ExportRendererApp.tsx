@@ -39,7 +39,7 @@ import {
   isExactExportFrameReady,
   readExportStageReadiness,
 } from './export-frame-readiness';
-import { captureExportStageCanvas, resizeExportOutputCanvas } from './stage-capture';
+import { captureExportStageCanvas, cropExportObservationCanvas, resizeExportOutputCanvas } from './stage-capture';
 import { WorkerPngEncoder } from './worker-png-encoder';
 import { storeExportVideoFrame, touchExportVideoFrame } from '../shared/export-video-frame-cache';
 
@@ -528,6 +528,7 @@ export function ExportRendererApp(): React.JSX.Element {
       outputCanvas = settings && 'fit' in settings
         ? resizeExportOutputCanvas(canvas, outputWidth, outputHeight, settings.fit, settings.transparent, settings.background)
         : resizeExportOutputCanvas(canvas, outputWidth, outputHeight);
+      if (formalRequest?.observationRegion) outputCanvas = cropExportObservationCanvas(outputCanvas, formalRequest.observationRegion);
     } catch (error) {
       failFrame(activeFrame, error);
       return;
@@ -603,8 +604,8 @@ export function ExportRendererApp(): React.JSX.Element {
                 shotId: activeFrame.shotId,
                 shotLocalTimeMs: activeFrame.shotLocalTimeMs,
               }),
-          width: outputWidth,
-          height: outputHeight,
+          width: outputCanvas.width,
+          height: outputCanvas.height,
           pngBytes,
         });
         activeFrameRef.current = null;
