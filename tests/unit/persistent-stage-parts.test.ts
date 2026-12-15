@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { EvaluatedFlaGraphicVisual, LayerVisualHeadGroup } from '../../src/domain';
 import { canRetainStagePartNodes } from '../../src/renderer/stage/persistent-stage-parts';
 import { buildStageLayerRenderInstruction } from '../../src/shared/stage/layer-render-contract';
+import type { StageRenderPart } from '../../src/shared/stage/render-model';
 import { buildProject } from './domain/testProject';
 
 const image = {};
@@ -14,7 +15,7 @@ const render = buildStageLayerRenderInstruction({
 }, { width: 100, height: 100 }, false);
 const visual = { frameOrdinal: 12 } as EvaluatedFlaGraphicVisual;
 const headGroup: LayerVisualHeadGroup = { id: 'head', pivot: { x: 4, y: 4 },
-  partIds: ['head'], transform: { offsetX: 0, offsetY: 0, rotationDeg: 0, scaleX: 1, scaleY: 1 } };
+  partIds: ['head'], transform: { translateX: 0, translateY: 0, rotationDeg: 0, scaleX: 1, scaleY: 1 } };
 const stageParts = () => ({
   ownerLayerId: 'actor',
   composite: true,
@@ -24,7 +25,7 @@ const stageParts = () => ({
   parts: [
     { id: 'body', slot: 'body' as const, drawOrder: 0, asset, sourceUrl: 'body.png', render: { ...render } },
     { id: 'head', slot: 'head' as const, drawOrder: 1, asset, sourceUrl: '', flaGraphic: visual, render: { ...render } },
-  ],
+  ] satisfies StageRenderPart[],
   resources: [{ id: 'tex', asset, sourceUrl: 'tex.png' }],
   images: new Map([['body', image], ['tex', texture]]),
 });
@@ -44,8 +45,8 @@ describe('persistent formal Stage local visual nodes', () => {
     after.headGroup.pivot.x++;
     expect(canRetainStagePartNodes(before, after)).toBe(false);
     const recolored = stageParts();
-    recolored.parts[1] = { ...recolored.parts[1]!, flaGraphic: { ...visual } };
-    expect(canRetainStagePartNodes(before, recolored)).toBe(false);
+    const changedParts: StageRenderPart[] = recolored.parts.map(part => part.id === 'head' ? { ...part, flaGraphic: { ...visual } } : part);
+    expect(canRetainStagePartNodes(before, { ...recolored, parts: changedParts })).toBe(false);
     const decodedAgain = stageParts();
     decodedAgain.images.set('tex', {});
     expect(canRetainStagePartNodes(before, decodedAgain)).toBe(false);
