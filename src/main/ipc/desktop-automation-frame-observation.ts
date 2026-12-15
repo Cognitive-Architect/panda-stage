@@ -323,7 +323,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         const timeout = AbortSignal.timeout(30_000);
         try { await waitForRenderer(AbortSignal.any([waiting.signal, timeout])); }
         catch (error) {
-          if (timeout.aborted && !job.cancelling) throw new Error('The formal renderer did not become available within 30 seconds. Request a new observation to retry.');
+          if (timeout.aborted && !job.cancelling) throw new Error('The formal renderer did not become available within 30 seconds. Request a new observation to retry.', { cause: error });
           throw error;
         } finally { delete job.waitingForRenderer; }
       }

@@ -1,10 +1,16 @@
 import { execFile } from 'node:child_process';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { promisify } from 'node:util';
 import { expect, it } from 'vitest';
+import { FileSystemService } from '../../src/main/services/FileSystemService';
+import { ExportService, type FrameRenderer } from '../../src/main/services/ExportService';
+import type { FrozenExportInput } from '../../src/main/services/ExportPreparationService';
+import { configureFormalOutput, DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../src/shared/export-output-profile';
+import { buildProject } from '../unit/domain/testProject';
 import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
 import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
 
@@ -53,3 +59,62 @@ it.each([['mp4', 'h264'], ['webm', 'vp9']] as const)(
   },
   15_000,
 );
+
+it('reuses a published PNG raster in a new formal MP4 while delivering all CFR slots', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'panda-formal-reuse-'));
+  try {
+    const width = 16, height = 16, fps = 24;
+    const pngBytes = encodeRgbaPng({ width, height, data: Uint8Array.from(
+      { length: width * height * 4 }, (_, i) => [130, 70, 40, 255][i % 4]!,
+    ) });
+    const project = buildProject();
+    const original = project.shots[0]!;
+    const shot = { ...original, durationMs: 125, dialogues: [], audioClips: [], timelineEvents: [],
+      layers: original.layers.filter(layer => layer.source.kind === 'asset') };
+    const images = shot.layers.flatMap(layer => layer.source.kind === 'asset' ? [{
+      kind: 'image', assetId: layer.source.assetId, mimeType: 'image/png',
+      bytes: Uint8Array.from(pngBytes),
+    }] : []);
+    const mediaManifest = images.map(item => ({
+      assetId: item.assetId, kind: item.kind, mimeType: item.mimeType,
+      sha256: createHash('sha256').update(item.bytes).digest('hex'),
+    }));
+    let captures = 0;
+    const renderer: FrameRenderer = {
+      loadProbe: async () => { throw new Error('Expected formal export'); },
+      loadFormal: async ({ jobId }) => ({ jobId, acknowledged: true }),
+      renderFrame: async request => { captures++; return { ...request, width, height, pngBytes }; },
+      cancelJob: () => true,
+    };
+    const adapter = new FFmpegAdapter({ ffmpegPath, ffprobePath });
+    // The host supplies only the volume capability in this fixture; all
+    // directory staging, atomic publication and FFmpeg I/O are real.
+    const fileSystem = new FileSystemService(path.join(root, 'work'), {
+      inspectWindowsVolume: async () => ({ driveType: 'Fixed', fileSystem: 'NTFS' }),
+    });
+    const service = new ExportService(renderer, fileSystem, adapter);
+    const config = { ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width, height, fps, audio: false } as const;
+    const candidate = {
+      project: { ...project, shots: [shot] }, projectRoot: root, cameraMode: 'static',
+      projectId: project.id, openInstanceId: 1, mediaManifest, scope: { kind: 'shot', shotId: shot.id },
+    };
+    const sequence = path.join(root, 'sequence');
+    await service.startPngSequenceExport({ media: images, candidate: {
+      ...candidate, pngSequence: { shotId: shot.id, transparent: false },
+      renderSettings: configureFormalOutput(config, 'images'),
+      outputIntent: { targetPath: sequence, overwriteApproved: false },
+    } } as unknown as FrozenExportInput, async () => undefined).completion;
+    expect(captures).toBe(1);
+    expect(await readFile(path.join(sequence, 'frame_000002.png'))).toEqual(Buffer.from(pngBytes));
+    const outputPath = path.join(root, 'export.mp4');
+    const result = await service.startFormalExport({ media: images, candidate: {
+      ...candidate, renderSettings: configureFormalOutput(config, 'mp4'),
+      outputIntent: { targetPath: outputPath, overwriteApproved: false },
+    } } as unknown as FrozenExportInput, async () => undefined).completion;
+    expect(captures).toBe(1);
+    expect(result).toMatchObject({ completedFrames: 3, render: { reusedVisualFrames: 3 },
+      probe: { codecName: 'h264', width, height, fps, frameCount: 3, hasAudio: false } });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}, 15_000);
