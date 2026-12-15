@@ -1739,8 +1739,13 @@ export class AutoRigJobService {
                 const draftFallbackMatchesDims =
                   draftFallbackCandidate &&
                   (!prevImgMap ||
-                    (draftFallbackCandidate.crop.width === prevImgMap.sourceWidth &&
-                      draftFallbackCandidate.crop.height === prevImgMap.sourceHeight));
+                    (prevImgMap.crop.x === 0 &&
+                      prevImgMap.crop.y === 0 &&
+                      prevImgMap.exportScale === 1 &&
+                      prevImgMap.crop.width === prevImgMap.sourceWidth &&
+                      prevImgMap.crop.height === prevImgMap.sourceHeight &&
+                      draftFallbackCandidate.crop.width === prevImgMap.crop.width &&
+                      draftFallbackCandidate.crop.height === prevImgMap.crop.height));
                 const currentBaseline =
                   p.autoRigBaseline ??
                   (partBaselineKey ? draft.effectivePartBaselinesByAssetId?.get(partBaselineKey) : undefined) ??
@@ -1755,21 +1760,19 @@ export class AutoRigJobService {
                     )
                   : p.restTransform;
 
-                const sameDimensions =
-                  prevImgMap &&
-                  prevImgMap.sourceWidth === partDraft!.crop.width &&
-                  prevImgMap.sourceHeight === partDraft!.crop.height &&
-                  prevImgMap.crop.x === 0 &&
-                  prevImgMap.crop.y === 0 &&
-                  prevImgMap.exportScale === 1;
-                const nextImageMapping = sameDimensions
-                  ? { ...prevImgMap }
-                  : {
-                      sourceWidth: partDraft!.crop.width,
-                      sourceHeight: partDraft!.crop.height,
-                      crop: { x: 0, y: 0, width: partDraft!.crop.width, height: partDraft!.crop.height },
-                      exportScale: 1,
-                    };
+                // R032: A newly generated standalone part PNG ALWAYS uses a full-frame, zero-origin,
+                // exportScale=1 imageMapping matching the actual generated PNG dimensions (never reusing
+                // a partial crop from prevImgMap whose sourceWidth/sourceHeight happened to match).
+                // Restoring an existing original asset uses the dedicated R031 restore branch above and
+                // preserves that asset's authentic originalImageMapping.
+                const nextAssetWidth = imported.kind === 'image' ? imported.width : partDraft!.crop.width;
+                const nextAssetHeight = imported.kind === 'image' ? imported.height : partDraft!.crop.height;
+                const nextImageMapping = {
+                  sourceWidth: nextAssetWidth,
+                  sourceHeight: nextAssetHeight,
+                  crop: { x: 0, y: 0, width: nextAssetWidth, height: nextAssetHeight },
+                  exportScale: 1,
+                };
 
                 oldCropForSkin = currentBaseline?.crop ?? null;
 

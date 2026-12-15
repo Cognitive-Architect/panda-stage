@@ -1361,4 +1361,259 @@ describe('Project AutoRig Full Disk Lifecycle Integration (V1–V5 + Save/Reopen
     });
     expect(repAfterMissingOrig.alreadyCommitted).toBe(false);
   }, 30_000);
+
+  it('R032: builds full-frame imageMapping for newly generated PNGs when old part has partial crop matching new sourceWidth/sourceHeight (explicit visualSource & legacy), while R031 restore preserves authentic original crop mapping', async () => {
+    const dir = await makeTempDir('panda-autorig-r032-');
+    const projectService = new ProjectService();
+    const created = await projectService.create(path.join(dir, 'r032.pandastage'), {
+      name: 'AutoRig R032 Partial Crop Mapping Replace Test',
+    });
+
+    const pngPath = path.join(dir, 'hero_r032.png');
+    await writeFile(pngPath, makeSyntheticCharacterPng(240, 320));
+
+    let currentProj = created.project;
+    let currentRev = 0;
+    const importer = new AssetImportService({
+      projectService,
+      getCurrentProjectSnapshot: () => ({ project: currentProj, revision: currentRev }),
+    });
+
+    const imported = await importer.importCandidates({
+      projectRoot: created.projectRoot,
+      project: currentProj,
+      baseRevision: currentRev,
+      candidates: [{ sourcePath: pngPath, declaredMimeType: 'image/png' }],
+    });
+    currentProj = imported.project;
+    currentRev = imported.savedRevision;
+    const sourceAssetId = imported.results[0]!.asset!.id;
+
+    const jobService1 = new AutoRigJobService({ disableWorkerThreads: true });
+    const draft1 = await jobService1.prepareImageRig({
+      project: currentProj,
+      projectRoot: created.projectRoot,
+      sourceAssetId,
+      expectedRevision: currentRev,
+      options: { includeSplitPreview: true, splitOptions: { enableInpainting: true } },
+    });
+    const splitCommit = await jobService1.materializeSplitDraft({
+      draftId: draft1.draftId,
+      project: currentProj,
+      projectRoot: created.projectRoot,
+      baseRevision: currentRev,
+      assetImportService: importer,
+      characterName: 'R032 特殊裁剪换源角色',
+      bindSkeleton: true,
+      operationId: 'op-r032-split',
+    });
+    currentProj = splitCommit.project;
+    currentRev = splitCommit.savedRevision;
+
+    const splitChar = currentProj.characters.find((c) => c.id === splitCommit.characterId) as AdaptivePartsCharacter;
+    const rightSlot = 'upperArm.R' as const;
+    const leftSlot = 'upperArm.L' as const;
+    const rightBone = splitChar.bones?.find((b) => b.semanticSlot === rightSlot);
+    const leftBone = splitChar.bones?.find((b) => b.semanticSlot === leftSlot);
+    expect(rightBone).toBeDefined();
+    expect(leftBone).toBeDefined();
+    const rightPart = splitChar.parts.find((p) => p.partId === rightBone?.partId)!;
+    const leftPart = splitChar.parts.find((p) => p.partId === leftBone?.partId)!;
+
+    // Exact dimensions that `regenerateAndReplaceSplitPart` will generate for each slot:
+    const rightExpectedW = rightPart.imageMapping!.sourceWidth;
+    const rightExpectedH = rightPart.imageMapping!.sourceHeight;
+    const leftExpectedW = leftPart.imageMapping!.sourceWidth;
+    const leftExpectedH = leftPart.imageMapping!.sourceHeight;
+
+    // Create a genuine smaller partial-crop PNG (`cropW x cropH`, strictly smaller than expected standalone PNG)
+    const cropW = Math.max(12, Math.floor(Math.min(rightExpectedW, leftExpectedW) * 0.5));
+    const cropH = Math.max(12, Math.floor(Math.min(rightExpectedH, leftExpectedH) * 0.5));
+    const croppedPngPath = path.join(dir, 'cropped_part.png');
+    await writeFile(croppedPngPath, makeSyntheticCharacterPng(cropW, cropH));
+    const importedCrop = await importer.importCandidates({
+      projectRoot: created.projectRoot,
+      project: currentProj,
+      baseRevision: currentRev,
+      candidates: [{ sourcePath: croppedPngPath, declaredMimeType: 'image/png' }],
+    });
+    currentProj = importedCrop.project;
+    currentRev = importedCrop.savedRevision;
+    const croppedAssetId = importedCrop.results[0]!.asset!.id;
+
+    // Construct the EXACT R032 trigger condition (valid in ProjectSchema!):
+    // - sourceWidth/sourceHeight EQUAL the newly generated PNG's dimensions
+    // - crop=(0, 0, cropW, cropH) (non-full crop, zero origin), exportScale=1
+    // - actual cropped asset size = cropW x cropH
+    const rightPartialMapping = {
+      sourceWidth: rightExpectedW,
+      sourceHeight: rightExpectedH,
+      crop: { x: 0, y: 0, width: cropW, height: cropH },
+      exportScale: 1,
+    };
+    const leftPartialMapping = {
+      sourceWidth: leftExpectedW,
+      sourceHeight: leftExpectedH,
+      crop: { x: 0, y: 0, width: cropW, height: cropH },
+      exportScale: 1,
+    };
+    const manualRightRest = {
+      a: 1.05,
+      b: 0.12,
+      c: -0.12,
+      d: 1.05,
+      tx: rightPart.restTransform.tx + 24,
+      ty: rightPart.restTransform.ty - 10,
+    };
+
+    // Configure rightPart as explicit-only `visualSource`, leftPart as legacy `assetId + imageMapping`
+    currentProj = ProjectSchema.parse({
+      ...currentProj,
+      characters: currentProj.characters.map((c) =>
+        c.id !== splitChar.id || c.mode !== 'adaptive-parts'
+          ? c
+          : {
+              ...c,
+              parts: c.parts.map((p) => {
+                if (p.partId === rightPart.partId) {
+                  const restPart = { ...p };
+                  delete restPart.assetId;
+                  delete restPart.imageMapping;
+                  delete restPart.autoRigBaseline;
+                  return {
+                    ...restPart,
+                    visualSource: {
+                      kind: 'image' as const,
+                      assetId: croppedAssetId,
+                      imageMapping: rightPartialMapping,
+                    },
+                    restTransform: manualRightRest,
+                  };
+                }
+                if (p.partId === leftPart.partId) {
+                  const restPart = { ...p };
+                  delete restPart.visualSource;
+                  delete restPart.autoRigBaseline;
+                  return {
+                    ...restPart,
+                    assetId: croppedAssetId,
+                    imageMapping: leftPartialMapping,
+                  };
+                }
+                return p;
+              }),
+            },
+      ),
+    });
+    currentRev += 1;
+    await projectService.save(created.projectRoot, currentProj, currentRev);
+
+    // 1. Replace explicit `visualSource` part -> new PNG has size rightExpectedW x rightExpectedH!
+    //    Previously failed ProjectSchema validation by keeping old partial crop (cropW x cropH)!
+    const repRight = await jobService1.regenerateAndReplaceSplitPart({
+      draftId: draft1.draftId,
+      project: currentProj,
+      projectRoot: created.projectRoot,
+      baseRevision: currentRev,
+      assetImportService: importer,
+      characterId: splitChar.id,
+      partId: rightPart.partId,
+      slot: rightSlot,
+      operationId: 'op-r032-replace-explicit',
+    });
+    currentProj = repRight.project;
+    currentRev = repRight.savedRevision;
+
+    const reopenedAfterRight = await projectService.open(created.projectRoot);
+    const charAfterRight = reopenedAfterRight.project.characters.find((c) => c.id === splitChar.id) as AdaptivePartsCharacter;
+    const rightAfter = charAfterRight.parts.find((p) => p.partId === rightPart.partId)!;
+    const rightNewAsset = reopenedAfterRight.project.assets.find(
+      (a): a is Extract<Project['assets'][number], { kind: 'image' }> => a.id === repRight.newAssetId && a.kind === 'image',
+    )!;
+    expect(rightNewAsset.width).toBe(rightExpectedW);
+    expect(rightNewAsset.height).toBe(rightExpectedH);
+    expect(rightAfter.visualSource).toEqual({
+      kind: 'image',
+      assetId: rightNewAsset.id,
+      imageMapping: {
+        sourceWidth: rightNewAsset.width,
+        sourceHeight: rightNewAsset.height,
+        crop: { x: 0, y: 0, width: rightNewAsset.width, height: rightNewAsset.height },
+        exportScale: 1,
+      },
+    });
+    expect(rightAfter.assetId).toBeUndefined();
+    expect(rightAfter.imageMapping).toBeUndefined();
+    expect(rightAfter.autoRigBaseline?.originalAssetId).toBe(croppedAssetId);
+    expect(rightAfter.autoRigBaseline?.originalImageMapping).toEqual(rightPartialMapping);
+    expect(rightAfter.restTransform).toEqual(manualRightRest);
+
+    // 2. Replace legacy `assetId + imageMapping` part -> new PNG has size leftExpectedW x leftExpectedH!
+    const repLeft = await jobService1.regenerateAndReplaceSplitPart({
+      draftId: draft1.draftId,
+      project: currentProj,
+      projectRoot: created.projectRoot,
+      baseRevision: currentRev,
+      assetImportService: importer,
+      characterId: splitChar.id,
+      partId: leftPart.partId,
+      slot: leftSlot,
+      operationId: 'op-r032-replace-legacy',
+    });
+    currentProj = repLeft.project;
+    currentRev = repLeft.savedRevision;
+
+    const reopenedAfterLeft = await projectService.open(created.projectRoot);
+    const charAfterLeft = reopenedAfterLeft.project.characters.find((c) => c.id === splitChar.id) as AdaptivePartsCharacter;
+    const leftAfter = charAfterLeft.parts.find((p) => p.partId === leftPart.partId)!;
+    const leftNewAsset = reopenedAfterLeft.project.assets.find(
+      (a): a is Extract<Project['assets'][number], { kind: 'image' }> => a.id === repLeft.newAssetId && a.kind === 'image',
+    )!;
+    expect(leftNewAsset.width).toBe(leftExpectedW);
+    expect(leftNewAsset.height).toBe(leftExpectedH);
+    expect(leftAfter.assetId).toBe(leftNewAsset.id);
+    expect(leftAfter.imageMapping).toEqual({
+      sourceWidth: leftNewAsset.width,
+      sourceHeight: leftNewAsset.height,
+      crop: { x: 0, y: 0, width: leftNewAsset.width, height: leftNewAsset.height },
+      exportScale: 1,
+    });
+    expect(leftAfter.autoRigBaseline?.originalAssetId).toBe(croppedAssetId);
+    expect(leftAfter.autoRigBaseline?.originalImageMapping).toEqual(leftPartialMapping);
+
+    // 3. R031 + R032 interplay: Cold restart + brand-new draft restore of rightPart MUST restore
+    //    the authentic original cropped asset AND its authentic partial `rightPartialMapping`
+    //    (never blindly applying a full-frame generated-PNG mapping)!
+    const jobService2 = new AutoRigJobService({ disableWorkerThreads: true });
+    const draft2 = await jobService2.prepareImageRig({
+      project: reopenedAfterLeft.project,
+      projectRoot: created.projectRoot,
+      sourceAssetId,
+      expectedRevision: currentRev,
+      options: { includeSplitPreview: true, splitOptions: { enableInpainting: true, underlapRadiusPx: 2 } },
+    });
+    const restoredRight = await jobService2.regenerateAndReplaceSplitPart({
+      draftId: draft2.draftId,
+      project: reopenedAfterLeft.project,
+      projectRoot: created.projectRoot,
+      baseRevision: currentRev,
+      assetImportService: importer,
+      characterId: splitChar.id,
+      partId: rightPart.partId,
+      slot: rightSlot,
+      restoreOriginal: true,
+      operationId: 'op-r032-restore-original-partial-crop',
+    });
+    expect(restoredRight.newAssetId).toBe(croppedAssetId);
+
+    const reopenedFinal = await projectService.open(created.projectRoot);
+    const finalChar = reopenedFinal.project.characters.find((c) => c.id === splitChar.id) as AdaptivePartsCharacter;
+    const finalRight = finalChar.parts.find((p) => p.partId === rightPart.partId)!;
+    expect(finalRight.visualSource).toEqual({
+      kind: 'image',
+      assetId: croppedAssetId,
+      imageMapping: rightPartialMapping,
+    });
+    expect(finalRight.restTransform).toEqual(manualRightRest);
+  }, 30_000);
 });
