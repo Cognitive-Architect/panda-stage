@@ -583,7 +583,33 @@ const BatchEditSchema = z.discriminatedUnion('name', [...EditSchema.options,
 ]);
 const ReconcileProduction = z.strictObject({ name: z.literal('production.reconcile'),
   ...Scene, operationId: z.uuid(), generation: z.uuid().optional() });
-const DesktopRehearsalSchema = makeDesktopRehearsalSchema(z.discriminatedUnion('name', [...EditSchema.options, layerKeyframeStep, ShotRenameSchema]));
+const audioPlaceStep = z.strictObject({ name: z.literal('audio.place'), shotId: z.uuid(), assetId: z.uuid(), role: z.enum(['bgm', 'sfx']),
+    startMs: TimeMsSchema, endMs: TimeMsSchema.optional(), offsetMs: TimeMsSchema.optional(),
+    title: NameSchema.optional(), volume: z.number().min(0).max(2).optional() });
+const audioEditStep = z.strictObject({ name: z.literal('audio.edit'), shotId: z.uuid(), clipId: z.uuid(), edit: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('rename'), title: NameSchema }),
+    z.strictObject({ kind: z.literal('reset-trim') }),
+    z.strictObject({ kind: z.literal('move'), startMs: TimeMsSchema }),
+    z.strictObject({ kind: z.literal('trim-start'), startMs: TimeMsSchema }),
+    z.strictObject({ kind: z.literal('trim-end'), endMs: TimeMsSchema }),
+    z.strictObject({ kind: z.literal('volume'), volume: z.number().min(0).max(2) }),
+    z.strictObject({ kind: z.literal('duplicate'), startMs: TimeMsSchema.optional() }),
+    z.strictObject({ kind: z.literal('split'), atMs: TimeMsSchema }),
+    z.strictObject({ kind: z.literal('remove') }),
+  ]) });
+const cameraEditStep = z.strictObject({ name: z.literal('camera.edit'), shotId: z.uuid(), edit: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('mode'), mode: ShotCameraModeSchema }),
+    z.strictObject({ kind: z.literal('auto-framing'), framing: ShotCameraAutoFramingSchema.nullable() }),
+    z.strictObject({ kind: z.literal('key.set'), timeMs: TimeMsSchema, changes: ShotCameraKeySchema
+      .omit({ timeMs: true, dialogueAnchorId: true }).partial() }),
+    z.strictObject({ kind: z.literal('key.move'), fromTimeMs: TimeMsSchema, toTimeMs: TimeMsSchema }),
+    z.strictObject({ kind: z.literal('key.remove'), timeMs: TimeMsSchema }),
+    z.strictObject({ kind: z.literal('preset.plan'), motion: CameraMotionPresetSchema }),
+    z.strictObject({ kind: z.literal('preset.apply'), motion: CameraMotionPresetSchema, overwriteExisting: z.boolean().optional() }),
+  ]) });
+const DesktopRehearsalSchema = makeDesktopRehearsalSchema(z.discriminatedUnion('name', [
+  ...EditSchema.options, layerKeyframeStep, ShotRenameSchema, audioPlaceStep, audioEditStep, cameraEditStep,
+]));
 export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   DesktopRehearsalSchema,
   DesktopDirectorCommandSchema,
@@ -640,22 +666,10 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   }),
   z.strictObject({ name: z.literal('fla.sound.import'), ...Scene, expectedRevision: TimeMsSchema,
     inspectionSessionId: z.uuid(), soundId: FlaSoundImportRequestSchema.shape.soundId }),
-  z.strictObject({ name: z.literal('audio.place'), ...GuardedScene, assetId: z.uuid(), role: z.enum(['bgm', 'sfx']),
-    startMs: TimeMsSchema, endMs: TimeMsSchema.optional(), offsetMs: TimeMsSchema.optional(),
-    title: NameSchema.optional(), volume: z.number().min(0).max(2).optional() }),
+  audioPlaceStep.extend({ ...Scene, expectedRevision: TimeMsSchema }),
   z.strictObject({ name: z.literal('audio.batch.plan'), ...AudioBatchShape }),
   z.strictObject({ name: z.literal('audio.batch.apply'), ...AudioBatchShape, allowClamped: z.boolean().optional() }),
-  z.strictObject({ name: z.literal('audio.edit'), ...GuardedScene, clipId: z.uuid(), edit: z.discriminatedUnion('kind', [
-    z.strictObject({ kind: z.literal('rename'), title: NameSchema }),
-    z.strictObject({ kind: z.literal('reset-trim') }),
-    z.strictObject({ kind: z.literal('move'), startMs: TimeMsSchema }),
-    z.strictObject({ kind: z.literal('trim-start'), startMs: TimeMsSchema }),
-    z.strictObject({ kind: z.literal('trim-end'), endMs: TimeMsSchema }),
-    z.strictObject({ kind: z.literal('volume'), volume: z.number().min(0).max(2) }),
-    z.strictObject({ kind: z.literal('duplicate'), startMs: TimeMsSchema.optional() }),
-    z.strictObject({ kind: z.literal('split'), atMs: TimeMsSchema }),
-    z.strictObject({ kind: z.literal('remove') }),
-  ]) }),
+  audioEditStep.extend({ ...Scene, expectedRevision: TimeMsSchema }),
   z.strictObject({ name: z.literal('dialogue.create'), ...GuardedScene, pointTimeMs: TimeMsSchema,
     text: z.string().trim().min(1).max(8_000), speaker: z.discriminatedUnion('kind', [
       z.strictObject({ kind: z.literal('narrator') }),
@@ -688,16 +702,7 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   ]) }),
   z.strictObject({ name: z.literal('navigate'), ...Scene, shotId: z.uuid(),
     layerId: z.uuid().nullable().optional(), timeMs: TimeMsSchema.optional() }),
-  z.strictObject({ name: z.literal('camera.edit'), ...GuardedScene, edit: z.discriminatedUnion('kind', [
-    z.strictObject({ kind: z.literal('mode'), mode: ShotCameraModeSchema }),
-    z.strictObject({ kind: z.literal('auto-framing'), framing: ShotCameraAutoFramingSchema.nullable() }),
-    z.strictObject({ kind: z.literal('key.set'), timeMs: TimeMsSchema, changes: ShotCameraKeySchema
-      .omit({ timeMs: true, dialogueAnchorId: true }).partial() }),
-    z.strictObject({ kind: z.literal('key.move'), fromTimeMs: TimeMsSchema, toTimeMs: TimeMsSchema }),
-    z.strictObject({ kind: z.literal('key.remove'), timeMs: TimeMsSchema }),
-    z.strictObject({ kind: z.literal('preset.plan'), motion: CameraMotionPresetSchema }),
-    z.strictObject({ kind: z.literal('preset.apply'), motion: CameraMotionPresetSchema, overwriteExisting: z.boolean().optional() }),
-  ]) }),
+  cameraEditStep.extend({ ...Scene, expectedRevision: TimeMsSchema }),
   z.strictObject({ name: z.literal('redo'), session: SessionSchema, expectedRevision: TimeMsSchema }),
   z.strictObject({ name: z.literal('project.create'), ...LifecycleGuard, parentDirectory: ProjectPathSchema, projectName: ProjectNameSchema }),
   z.strictObject({ name: z.literal('project.open'), ...LifecycleGuard, projectRoot: ProjectPathSchema }),

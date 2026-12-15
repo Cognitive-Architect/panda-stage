@@ -59,7 +59,14 @@ export function rehearsalSemanticContext(project: Project, path: readonly Rehear
     collection === 'timelineEvents' && (property === undefined || property === 'startMs' || property === 'endMs' || property === 'layerId');
   const layerOwnerChange = collection === 'layers' && memberId !== undefined && property === undefined;
   const eventTiming = collection === 'timelineEvents' && (property === undefined || property === 'startMs' || property === 'endMs' || property === 'layerId');
-  if (!usesCoordinates && !anchors && !layerOwnerChange) return undefined;
+  const audioTiming = collection === 'audioClips' && (property === undefined ||
+    ['assetId', 'startMs', 'endMs', 'offsetMs', 'sourceDurationMs'].includes(property));
+  if (!usesCoordinates && !anchors && !layerOwnerChange && !audioTiming) return undefined;
+  const cue = audioTiming && memberId ? shot.audioClips.find(clip => clip.id === memberId) : undefined;
+  const boundAudio = audioTiming ? shot.dialogues.flatMap(dialogue =>
+    dialogue.audioClipId && (memberId === undefined || dialogue.audioClipId === memberId) ?
+      [{ id: dialogue.id, audioClipId: dialogue.audioClipId, startMs: dialogue.startMs, endMs: dialogue.endMs }] : [],
+  ).sort((a, b) => a.id.localeCompare(b.id)) : undefined;
   const dependentLayers = layerOwnerChange || eventTiming ? shot.layers.flatMap(item => {
     const related = [];
     if (layerOwnerChange && item.id !== memberId) {
@@ -77,5 +84,6 @@ export function rehearsalSemanticContext(project: Project, path: readonly Rehear
     ...(usesCoordinates ? { parents: parentContext(shot, layer) } : {}),
     ...(anchors ? { anchors: anchorContext(shot, collection, memberId, path.map(time).find(value => value !== undefined)) } : {}),
     ...(dependentLayers ? { dependentLayers } : {}),
+    ...(boundAudio ? { cue: cue && { assetId: cue.assetId, role: cue.role }, boundAudio } : {}),
   });
 }

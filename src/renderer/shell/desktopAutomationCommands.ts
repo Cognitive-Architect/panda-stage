@@ -389,7 +389,19 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       return outcome(current.revision, { status: 'reversed', reviewId: saved.id });
     }
     if (command.name === 'rehearsal') return executeDesktopRehearsal(command, {
-      current, edit: (project, operation) => editProject(project, operation).project, preview: previewDraft,
+      current,
+      edit: (project, operation) => {
+        const scope = { session: command.session, expectedRevision: current.revision };
+        if (operation.name === 'camera.edit') {
+          if (operation.edit.kind === 'preset.plan') throw new Error('Use camera preset.apply to rehearse the result.');
+          return applyDesktopCameraEdit(project, { ...scope, ...operation }).project;
+        }
+        if (operation.name === 'audio.place' || operation.name === 'audio.edit') {
+          return applyDesktopSoundEdit(project, { ...scope, ...operation }, id => editorProjectStore.assertAssetNotDeleting(id)).project;
+        }
+        return editProject(project, operation).project;
+      },
+      preview: previewDraft,
       commit: project => {
         editorProjectStore.editProject(() => ({ ...project, updatedAt: new Date().toISOString() }), '确认排练候选');
         return editorProjectStore.getSnapshot()!.revision;
