@@ -68,6 +68,8 @@ describe('IPC channel registry', () => {
       'project:create',
       'project:create-at',
       'project:save-template',
+      'project:save-copy',
+      'project:inspect-template',
       'project:choose-directory',
       'project:open-folder',
       'project:confirm-switch',

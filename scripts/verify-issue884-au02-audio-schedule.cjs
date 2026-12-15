@@ -1,4 +1,4 @@
-const { app, ipcMain } = require('electron');
+const { app, ipcMain, dialog } = require('electron');
 const {
   existsSync,
   mkdirSync,
@@ -286,16 +286,11 @@ async function waitForMain(predicate, message, timeoutMs = 10_000) {
 }
 
 async function openProject(window, projectRoot) {
+  dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [projectRoot] });
   await waitFor(window,
-    `Boolean(document.querySelector('[data-testid="project-center-screen"] .recovery-open-row input'))`,
-    'Project Center path input did not appear.');
-  await evaluate(window, `(() => {
-    const input = document.querySelector('[data-testid="project-center-screen"] .recovery-open-row input');
-    const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
-    setValue.call(input, ${JSON.stringify(projectRoot)});
-    input.dispatchEvent(new Event('input', { bubbles: true }));
-    document.querySelector('[data-testid="project-center-screen"] .recovery-open-row button')?.click();
-  })()`);
+    `Boolean(document.querySelector('[data-testid="project-center-screen"] [data-testid="open-project"]'))`,
+    'Project Center open entry did not appear.');
+  await evaluate(window, `document.querySelector('[data-testid="project-center-screen"] [data-testid="open-project"]').click()`);
   await waitFor(window,
     `Boolean(document.querySelector('[data-testid="editor-layout"]') && document.querySelector('[data-testid="project-canvas-stage"]'))`,
     'Synthetic v14 Project did not open in the real Editor.');

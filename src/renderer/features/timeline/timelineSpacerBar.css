@@ -4,10 +4,10 @@
   align-items: center;
   gap: 8px;
   padding: 6px 10px;
-  border-bottom: 1px solid var(--border-subtle, #2f333d);
-  background: var(--surface-subtle, #1c1f26);
+  border-bottom: 1px solid var(--ui-color-border);
+  background: var(--ui-color-surface-panel);
   font-size: 12px;
-  color: var(--text-primary, #e6e8ee);
+  color: var(--ui-color-text-primary);
 }
 
 .timeline-spacer-group {
@@ -17,14 +17,14 @@
 }
 
 .timeline-spacer-label {
-  color: var(--text-secondary, #9aa2b1);
+  color: var(--ui-color-text-secondary);
   font-size: 11px;
 }
 
 .timeline-spacer-segmented {
   display: inline-flex;
-  border: 1px solid var(--border-subtle, #343944);
-  border-radius: 4px;
+  border: 1px solid var(--ui-color-border);
+  border-radius: var(--ui-radius-small);
   overflow: hidden;
 }
 
@@ -32,14 +32,14 @@
   padding: 2px 7px;
   font-size: 11px;
   background: transparent;
-  color: var(--text-secondary, #9aa2b1);
+  color: var(--ui-color-text-secondary);
   border: 0;
   cursor: pointer;
 }
 
 .timeline-spacer-seg-btn.is-active {
-  background: var(--accent-subtle, rgba(77, 148, 255, 0.2));
-  color: var(--text-primary, #eef3ff);
+  background: var(--ui-color-selected-surface);
+  color: var(--ui-color-text-primary);
   font-weight: 500;
 }
 
@@ -51,10 +51,10 @@
 .timeline-spacer-input {
   width: 72px;
   padding: 2px 6px;
-  border-radius: 4px;
-  border: 1px solid var(--border-subtle, #343944);
-  background: var(--surface-input, #14171d);
-  color: var(--text-primary, #e6e8ee);
+  border-radius: var(--ui-radius-small);
+  border: 1px solid var(--ui-color-border);
+  background: var(--ui-color-surface-work);
+  color: var(--ui-color-text-primary);
   font-size: 12px;
   font-variant-numeric: tabular-nums;
 }
@@ -64,18 +64,19 @@
   align-items: center;
   gap: 4px;
   padding: 3px 8px;
-  border-radius: 4px;
-  border: 1px solid var(--border-subtle, #343944);
-  background: var(--surface-elevated, #252932);
-  color: var(--text-primary, #e6e8ee);
+  border-radius: var(--ui-radius-small);
+  border: 1px solid var(--ui-color-border);
+  background: var(--ui-color-surface-work);
+  color: var(--ui-color-text-primary);
   font-size: 11px;
   cursor: pointer;
 }
 
 .timeline-spacer-btn.is-primary {
-  background: var(--accent-primary, #3b82f6);
-  border-color: var(--accent-primary, #3b82f6);
-  color: #fff;
+  background: var(--ui-color-action-primary);
+  border-color: var(--ui-color-action-primary);
+  color: var(--ui-color-on-accent);
+  font-weight: 600;
 }
 
 .timeline-spacer-btn:disabled {
@@ -88,16 +89,16 @@
   align-items: center;
   gap: 8px;
   font-size: 11px;
-  color: var(--text-secondary, #9aa2b1);
+  color: var(--ui-color-text-secondary);
 }
 
 .timeline-spacer-warning {
-  color: var(--warning-text, #f59e0b);
+  color: #f0d59a;
   font-size: 11px;
 }
 
 .timeline-spacer-error {
-  color: var(--danger-text, #f87171);
+  color: var(--ui-color-error-text);
   font-size: 11px;
 }
 

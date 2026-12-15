@@ -51,7 +51,8 @@ describe('Stage 2-B left workspace composition contract', () => {
     expect(shell).toContain('<CanvasWorkspace');
     expect(left).toContain('key={`resource:${projectSnapshot.projectRoot}`}');
     expect(tools.match(/<CanvasStage/gu) ?? []).toHaveLength(0);
-    expect(tools.match(/<ActionPresetPanel/gu)).toHaveLength(1);
+    expect(tools).not.toContain('<ActionPresetPanel');
+    expect(tools).toContain('DesktopAutomationCard');
     expect(tools).not.toContain('<LegacyWorkspace');
     expect(tools).not.toContain('<ProjectRecoveryPanel');
     expect(canvas.match(/<CanvasStage/gu)).toHaveLength(1);

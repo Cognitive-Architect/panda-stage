@@ -12,7 +12,6 @@
 
   .fla-review-session[data-workbench-route='render'] .fla-review-zero-raster,
   .fla-review-session[data-workbench-route='render'] .fla-render-workbench,
-  .fla-review-session[data-workbench-route='render'] .fla-render-workbench-panel-slot,
   .fla-review-session[data-workbench-route='render'] .fla-render-workbench-panel,
   .fla-review-session[data-workbench-route='render'] .fla-snapshot-review,
   .fla-review-session[data-workbench-route='render'] .fla-snapshot-workbench {
@@ -36,37 +35,5 @@
   .fla-review-session[data-workbench-route='render'] .fla-snapshot-preview-region {
     min-height: 440px;
   }
-
-/* Issue #441: subtitle Properties UI polish - product-language identity,
-   unboxed audio surface, and Untimed progressive disclosure. The current
-   single Right Workspace owner remains the layout authority; this block
-   only adds local presentation refinements for the dialogue Properties
-   surface without changing geometry, owners, or copy in other panels. */
-
-.timeline-audio-clip.selected {
-  border-color: #a8e9f4;
-  box-shadow: 0 0 0 1px rgb(168 233 244 / 35%);
-}
-
-.timeline-audio-trim-handle {
-  position: absolute;
-  z-index: 2;
-  top: -1px;
-  right: -1px;
-  bottom: -1px;
-  width: 10px;
-  border-right: 3px solid #d8f3f7;
-  border-radius: 0 5px 5px 0;
-  cursor: ew-resize;
-  touch-action: none;
-}
-
-.timeline-audio-clip-error {
-  position: absolute;
-  top: 100%;
-  right: 0;
-  color: var(--ui-color-danger, #ff9f9f);
-  font-size: 10px;
-}
 }
 

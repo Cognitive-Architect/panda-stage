@@ -1,4 +1,4 @@
-import { Button } from '../../ui';
+import { Button, useConfirmDialog } from '../../ui';
 import { QuickSceneTemplates } from './QuickSceneTemplates';
 import { AssetAudioPreview } from '../assets/AssetAudioPreview';
 import { QuickScenePerformance } from './QuickScenePerformance';
@@ -225,6 +225,7 @@ export function AutoScenePanel({
   onDraftPresence,
 }: AutoScenePanelProps): React.JSX.Element {
   const project = snapshot?.project ?? null;
+  const { requestConfirmResult, confirmDialog } = useConfirmDialog();
   const genesis = useContext(GenesisScriptContext);
   const [submitting, setSubmitting] = useState(false);
   const [updateMode, setUpdateMode] = useState(false);
@@ -550,6 +551,27 @@ export function AutoScenePanel({
     }
     setRawInput(nextText);
     setErrorMessage('');
+  };
+
+  const latestPasteContextRef = useRef({
+    snapshot,
+    rawInput,
+    drafts,
+    quick,
+    textMode,
+    workspaceSuspended,
+    handleInputChange,
+    appendIncomingScript,
+  });
+  latestPasteContextRef.current = {
+    snapshot,
+    rawInput,
+    drafts,
+    quick,
+    textMode,
+    workspaceSuspended,
+    handleInputChange,
+    appendIncomingScript,
   };
 
   const updateBlockOverride = (
@@ -950,8 +972,44 @@ export function AutoScenePanel({
           event.preventDefault();
           const field = event.currentTarget;
           const replace = field.selectionStart === 0 && field.selectionEnd === rawInput.length;
-          if (replace && rawInput.trim() && !window.confirm('以粘贴的剧本替换所有草稿？取消则追加。')) {
-            appendIncomingScript(pasted);
+          if (replace && rawInput.trim()) {
+            const target = {
+              projectRoot: snapshot?.projectRoot,
+              projectId: project?.id,
+              rawInput,
+              drafts,
+              openInstanceId: editorProjectStore.getProjectInstanceId(),
+              field,
+            };
+            void requestConfirmResult({
+              title: '粘贴剧本',
+              description: '以粘贴的剧本替换所有草稿？取消则追加。',
+              confirmLabel: '替换草稿',
+              cancelLabel: '追加',
+              danger: true,
+            }).then((result) => {
+              if (!mounted.current) return;
+              if (result.reason !== 'confirm' && result.reason !== 'cancel') return;
+              const live = latestPasteContextRef.current;
+              if (
+                submission.current ||
+                live.workspaceSuspended ||
+                !live.quick ||
+                !live.textMode ||
+                target.openInstanceId === null ||
+                editorProjectStore.getProjectInstanceId() !== target.openInstanceId ||
+                live.snapshot?.projectRoot !== target.projectRoot ||
+                live.snapshot?.project?.id !== target.projectId ||
+                live.rawInput !== target.rawInput ||
+                live.drafts !== target.drafts ||
+                !target.field.isConnected
+              ) {
+                setErrorMessage('工程会话或草稿内容已变化，未应用粘贴内容，请重新粘贴。');
+                return;
+              }
+              if (result.reason === 'confirm') live.handleInputChange(pasted, true, target.field);
+              else live.appendIncomingScript(pasted);
+            });
             return;
           }
           if (replace) handleInputChange(pasted, true); else appendIncomingScript(pasted);
@@ -1642,6 +1700,7 @@ export function AutoScenePanel({
         </button>
         {confirmDiscard && <button type="button" className="auto-scene-secondary-btn" onClick={() => setConfirmDiscard(false)}>继续创作</button>}
       </div>
+      {confirmDialog}
     </section>
   );
 }

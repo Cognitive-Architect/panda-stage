@@ -17,7 +17,7 @@ describe('Issue #369 landscape Project Tools launcher', () => {
     expect(right.match(/<ProjectToolsDrawer\b/gu)).toHaveLength(1);
     expect(right).toContain("{ id: 'tools', label: '工具', icon: Wrench }");
     expect(drawer).toContain('data-testid="project-tools-drawer"');
-    expect(drawer).toContain('data-testid="project-tools-close"');
+    expect(drawer).toContain('creative-tool-launcher');
     expect(drawer).not.toContain('presentation="compact"');
   });
 
@@ -29,20 +29,20 @@ describe('Issue #369 landscape Project Tools launcher', () => {
 
     expect(drawer).not.toContain('编辑器工作区');
     expect(drawer).not.toContain('编辑辅助');
-    expect(drawer).toContain('动作预设');
-    expect(drawer).toContain('打开动作预设');
+    expect(drawer).toContain('动作库');
     expect(drawer).toContain('data-testid="project-tools-action-presets"');
-    expect(drawer).toContain('data-testid="project-tools-back"');
+    expect(drawer).toContain('useActionWorkbench');
+    expect(drawer).not.toContain('project-tools-back');
     expect(drawer).not.toContain('<ProjectRecoveryPanel');
     expect(drawer).not.toContain('最近项目');
-    expect(drawer).toContain('<ActionPresetPanel');
+    expect(drawer).not.toContain('<ActionPresetPanel');
     expect(drawer).not.toContain('<LegacyWorkspace');
     expect(drawer).not.toContain('兼容编辑工具');
     expect(drawer).not.toContain('兼容');
-    expect(recent).toContain("presentation?: RecentProjectsPanelPresentation");
+    expect(recent).toContain('data-presentation="launcher"');
+    expect(recent).not.toContain('RecentProjectsPanelPresentation');
     expect(recent).toContain('data-testid="recent-project-more"');
     expect(recent).toContain('data-testid="recent-project-maintenance-menu"');
-    expect(drawer).toContain('<ActionPresetPanel');
   });
 
   it('preserves recent-project relocation and record-only removal contracts', () => {
@@ -55,7 +55,7 @@ describe('Issue #369 landscape Project Tools launcher', () => {
     expect(recent).toContain('recentProjects.relocate');
     expect(recent).toContain('recentProjects.remove');
     expect(recent).toContain('不会删除磁盘上的项目');
-    expect(recent).toContain("entry.status === 'missing'");
+    expect(recent).toContain("case 'missing':");
     expect(recent).toContain('找不到项目');
     expect(recent).not.toContain('projectRoot}</span>');
   });

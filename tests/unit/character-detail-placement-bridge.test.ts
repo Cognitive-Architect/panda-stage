@@ -816,14 +816,14 @@ describe('Adaptive Parts assembly header', () => {
       'src/renderer/features/characters/CharacterAssemblyWorkbench.tsx',
       'utf8',
     );
-    const missingJoinAction = source.slice(
-      source.indexOf('if (!joinAction) {'),
-      source.indexOf('const result = joinAction();'),
+    const joinActionSource = source.slice(
+      source.indexOf('const joinCurrentShot = (): void => {'),
+      source.indexOf('const renderAdaptiveAdjustmentField'),
     );
 
-    expect(missingJoinAction).toContain('setMessage(');
-    expect(source).toContain('if (!result?.ok) {');
-    expect(source).toContain('if (result?.message) setMessage(result.message);');
+    expect(joinActionSource).toContain('setMessage(');
+    expect(joinActionSource).toContain('if (!result?.ok) {');
+    expect(joinActionSource).toContain('if (result?.message) setMessage(result.message);');
   });
 
   it('keeps the active Adaptive Parts draft when Shot placement fails', () => {

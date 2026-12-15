@@ -1,4 +1,4 @@
-const { app, ipcMain } = require('electron');
+const { app, ipcMain, dialog } = require('electron');
 const { createHash } = require('node:crypto');
 const { execFileSync } = require('node:child_process');
 const { mkdirSync, readFileSync, writeFileSync } = require('node:fs');
@@ -291,13 +291,11 @@ async function click(window, selector) {
 }
 
 async function openProject(window) {
-  await waitFor(window, 'document.querySelector(\'[data-testid="project-center-screen"] .recovery-open-row input\')',
+  dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [projectRoot] });
+  await waitFor(window, 'document.querySelector(\'[data-testid="project-center-screen"] [data-testid="open-project"]\')',
     'Project Center did not appear.');
   await window.webContents.executeJavaScript(
-    '(() => { const i=document.querySelector(\'[data-testid="project-center-screen"] .recovery-open-row input\');' +
-    'const setter=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value").set;' +
-    'setter.call(i,' + JSON.stringify(projectRoot) + '); i.dispatchEvent(new Event("input",{bubbles:true}));' +
-    'document.querySelector(\'[data-testid="project-center-screen"] .recovery-open-row button\')?.click(); })()',
+    'document.querySelector(\'[data-testid="project-center-screen"] [data-testid="open-project"]\')?.click()',
   );
   await waitFor(window, 'document.querySelector(\'.editor-shell\')?.dataset.editorPage === "editor" && document.querySelector(\'[data-testid="project-canvas-stage"]\')',
     'Project did not open in Editor.');

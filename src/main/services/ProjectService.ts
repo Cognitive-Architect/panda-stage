@@ -60,6 +60,7 @@ export interface ProjectServiceOptions {
 export interface ProjectRevisionSnapshot {
   project: Project;
   revision: number;
+  openInstanceId?: number | null;
 }
 
 export interface ProjectTransaction {
@@ -230,13 +231,71 @@ export class ProjectService {
     });
   }
 
+  /** Read only template metadata for the creation dialog; no recent/session side effects. */
+  async inspectTemplate(rawTemplateRoot: string): Promise<{
+    templateRoot: string;
+    name: string;
+    shotCount: number;
+    assetCount: number;
+    characterCount: number;
+  }> {
+    const source = this.pathService.resolve(rawTemplateRoot);
+    if (!this.pathService.basename(source).toLowerCase().endsWith(PROJECT_TEMPLATE_EXTENSION)) {
+      throw new ProjectServiceError('INVALID_TEMPLATE', source, '请选择 Panda Stage 模板文件夹。');
+    }
+    return this.coordinator.runExclusive(source, async () => {
+      let template: Project;
+      try {
+        template = migrateProject(JSON.parse(await this.fileSystem.readProjectFile(source)));
+      } catch (error) {
+        throw new ProjectServiceError('INVALID_TEMPLATE', source, '无法读取模板，请选择有效的 Panda Stage 模板。', { cause: error });
+      }
+      return {
+        templateRoot: source,
+        name: template.name,
+        shotCount: template.shots.length,
+        assetCount: template.assets.length,
+        characterCount: template.characters.length,
+      };
+    });
+  }
+
   /** Publish a standalone native Project copy, without saving or switching the source editor. */
+  /** Verify Main still tracks the exact open instance and project snapshot the user asked to copy. */
+  assertOpenInstance(projectRoot: string, request: {
+    projectId: string;
+    project: Project;
+    openInstanceId: number;
+    revision: number;
+  }): void {
+    const source = this.resolveProjectRoot(projectRoot);
+    const parsed = ProjectSchema.parse(request.project);
+    const snapshot = this.getCurrentProjectSnapshot?.(source);
+    if (!snapshot) {
+      throw new ProjectServiceError(
+        'PROJECT_SAVE_STALE_REVISION',
+        source,
+        `Cannot copy at ${source}: Main Process has no authoritative open project. Reopen the project and retry.`,
+      );
+    }
+    if (snapshot.project.id !== request.projectId || snapshot.openInstanceId !== request.openInstanceId) {
+      throw new ProjectServiceError(
+        'PROJECT_SAVE_STALE_REVISION',
+        source,
+        `Cannot copy at ${source}: the open project instance changed. Reopen the project and retry.`,
+        { currentProject: ProjectSchema.parse(snapshot.project), currentRevision: snapshot.revision },
+      );
+    }
+    this.assertAuthoritativeSaveSnapshot(source, parsed, request.revision, request.openInstanceId);
+  }
+
   async saveAsCopy(request: {
     projectRoot: string;
     parentDirectory: string;
     projectName: string;
     project: Project;
     revision: number;
+    openInstanceId: number;
   }, assertOpenInstance: () => void): Promise<ProjectDocument> {
     const source = this.resolveProjectRoot(request.projectRoot);
     const [realSource, realParent] = await Promise.all([realpath(source), realpath(request.parentDirectory)]);
@@ -250,12 +309,22 @@ export class ProjectService {
         const project = ProjectSchema.parse(request.project);
         const check = () => {
           assertOpenInstance();
-          if (this.getCurrentProjectSnapshot) this.assertAuthoritativeSaveSnapshot(source, project, request.revision);
+          if (this.getCurrentProjectSnapshot) {
+            this.assertOpenInstance(source, {
+              projectId: project.id,
+              project,
+              openInstanceId: request.openInstanceId,
+              revision: request.revision,
+            });
+          }
         };
         check();
         return await this.writeNewProject(destination, () => this.createCopySnapshot(project, request.projectName),
           source, { requireAllAssets: true, commitGuard: check });
       } catch (error) {
+        if (error instanceof AtomicWriteCommitRejectedError && error.cause instanceof ProjectServiceError) {
+          throw error.cause;
+        }
         throw this.mapError('create', destination, error);
       }
     });
@@ -432,6 +501,7 @@ export class ProjectService {
     projectRoot: string,
     project: Project,
     revision: number,
+    expectedOpenInstanceId?: number,
   ): void {
     const snapshot = this.getCurrentProjectSnapshot?.(projectRoot);
     if (!snapshot) {
@@ -454,6 +524,8 @@ export class ProjectService {
       );
     }
     if (
+      (expectedOpenInstanceId !== undefined &&
+        snapshot.openInstanceId !== expectedOpenInstanceId) ||
       snapshot.revision !== revision ||
       !projectsEqual(currentProject, project)
     ) {

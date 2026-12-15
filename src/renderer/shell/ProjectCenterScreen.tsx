@@ -15,6 +15,7 @@ export function ProjectCenterScreen(
     <section
       className="project-center-screen"
       data-testid="project-center-screen"
+      inert={props.newProjectDialogOpen || undefined}
       data-project-open={props.currentProject ? 'true' : 'false'}
       aria-labelledby="recovery-heading"
     >
