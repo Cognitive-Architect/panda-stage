@@ -71,17 +71,29 @@ function dialoguePreview(text: string): string {
     : `${normalized.slice(0, 159)}…`;
 }
 
-function structureUsesAsset(
-  structure: NonNullable<Extract<ProjectAnimationDefinition, { kind: 'fla-graphic' }>['structure']>,
-  assetId: string,
-): boolean {
-  return structure.frames.some((frame) =>
-    reconstructFlaGraphicStructure(structure, frame.ordinal).some(
-      ({ node }) =>
-        (node.type === 'bitmap' && node.assetId === assetId) ||
-        (node.type === 'opaque' && node.fallbackAssetId === assetId),
-    ),
-  );
+type FlaStructure = NonNullable<Extract<ProjectAnimationDefinition, { kind: 'fla-graphic' }>['structure']>;
+const preparedStructureReferences = new WeakMap<FlaStructure, { ids: Set<string>; nextFrame: number }>();
+
+function structureUsesAsset(structure: FlaStructure, assetId: string): boolean {
+  let prepared = preparedStructureReferences.get(structure);
+  if (!prepared) {
+    prepared = { ids: new Set(), nextFrame: 0 };
+    preparedStructureReferences.set(structure, prepared);
+  }
+  if (prepared.ids.has(assetId)) return true;
+  // Keep the canonical reconstructed-frame meaning. Only walk far enough to
+  // answer this lookup and never reconstruct the same prefix for the next
+  // asset deletion check. A replaced definition naturally gets a new index.
+  while (prepared.nextFrame < structure.frames.length) {
+    const frame = structure.frames[prepared.nextFrame]!;
+    for (const { node } of reconstructFlaGraphicStructure(structure, frame.ordinal)) {
+      if (node.type === 'bitmap') prepared.ids.add(node.assetId);
+      if (node.type === 'opaque' && node.fallbackAssetId) prepared.ids.add(node.fallbackAssetId);
+    }
+    prepared.nextFrame++;
+    if (prepared.ids.has(assetId)) return true;
+  }
+  return false;
 }
 
 export function scanAssetReferences(
