@@ -1,3 +1,4 @@
+import { LayerService } from '../../src/domain/services/LayerService';
 import { ShotService } from '../../src/domain/services/ShotService';
 import { EventEmitter } from 'node:events';
 import type { BrowserWindow, IpcMain } from 'electron';
@@ -76,8 +77,22 @@ it('uses an authenticated receipt to reverse one of three units after a native P
     const projects = new ProjectService();
     const created = await projects.create(root, { name: '原始工程' });
     const shots = new ShotService();
-    const project = [1, 2, 3].reduce((current, i) => shots.create(current, { name: '原镜 ' + i, durationMs: 1000 }), created.project);
+    const fixture = buildProject();
+    const bareProject = [1, 2, 3].reduce((current, i) => shots.create(current, { name: '原镜 ' + i, durationMs: 1000 }), created.project);
+    const { project: withLayer, layer } = new LayerService().createFromAsset(
+      { ...bareProject, assets: [fixture.assets[0]!] },
+      bareProject.shots[2]!.id,
+      { type: 'asset-image', assetId: fixture.assets[0]!.id, position: { x: 25, y: 25 } },
+    );
+    const project = { ...withLayer, shots: withLayer.shots.map((item, index) => index !== 2 ? item : {
+      ...item, layers: item.layers.map(existing => existing.id !== layer.id ? existing : {
+        ...existing, shotMotion: { tracks: [{ target: { kind: 'layer' as const, layerId: layer.id },
+          property: 'transform.offsetX' as const, keys: [{ timeMs: 0, value: 25, interpolationToNext: 'linear' as const }, { timeMs: 500, value: 120, interpolationToNext: 'linear' as const }] }] },
+      }),
+    }) };
     const third = project.shots[2]!;
+    const trackValue = () => editorProjectStore.getSnapshot()!.project.shots[2]!.layers
+      .find(item => item.id === layer.id)?.shotMotion?.tracks[0]?.keys.find(key => key.timeMs === 500)?.value;
     await projects.save(root, project);
     editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
     const file = path.join(dir, (await readdir(dir)).find(name => name.startsWith('desktop-automation-'))!);
@@ -89,6 +104,8 @@ it('uses an authenticated receipt to reverse one of three units after a native P
       const start = (await run('rehearsal', { session: state.session, action: { kind: 'start', goal: '导演意见 ' + i,
         expectedRevision: state.revision, shotIds: [shot.id], variants: [{ label: '返工', operations: [
           { name: 'shot.rename', title: '修改 ' + i, shotId: shot.id },
+          ...(i === 2 ? [{ name: 'layer.keyframe', shotId: shot.id, layerId: layer.id,
+            edit: { kind: 'upsert', timeMs: 500, values: { 'transform.offsetX': 400 } } }] : []),
         ] }] } })).data;
       return (await run('rehearsal', { session: state.session, action: { kind: 'confirm', setId: start.setId,
         candidateId: start.candidates[0].id, expectedRevision: state.revision, directorNote: '意见 ' + i } })).data;
@@ -98,6 +115,7 @@ it('uses an authenticated receipt to reverse one of three units after a native P
     const chosen = await commitUnit(2);
     expect(chosen).toMatchObject({ changed: true, directorReviewStatus: 'recorded', directorReviewId: expect.any(String) });
     expect(chosen).not.toHaveProperty('directorReceipt');
+    expect(trackValue()).toBe(400);
     editorProjectStore.editProject(value => ({ ...value, name: '保留后续手修' }), 'Owner 精修');
     await projects.save(root, editorProjectStore.getSnapshot()!.project);
     editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
@@ -105,14 +123,19 @@ it('uses an authenticated receipt to reverse one of three units after a native P
     const details = (await run('director.review', { session: state.session, expectedRevision: state.revision,
       action: { kind: 'detail', reviewId: chosen.directorReviewId } })).data;
     expect(details).toMatchObject({ receipt: { shotIds: [third.id], title: '意见 2' }, observationStatus: 'not-retained' });
+    expect(trackValue()).toBe(400);
     const reversed = (await run('director.review', { session: state.session, expectedRevision: state.revision,
       action: { kind: 'reverse', reviewId: chosen.directorReviewId } })).data;
     expect(reversed).toMatchObject({ status: 'reversed', changed: true });
     const current = editorProjectStore.getSnapshot()!.project;
     expect(current.shots.map(shot => shot.name)).toEqual(['修改 0', '修改 1', '原镜 3']);
     expect(current.name).toBe('保留后续手修');
+    expect(trackValue()).toBe(120);
     expect(editorProjectStore.undo()).toBe(true);
     expect(editorProjectStore.getSnapshot()!.project.shots[2]!.name).toBe('修改 2');
+    expect(trackValue()).toBe(400);
+    expect(editorProjectStore.redo()).toBe(true);
+    expect(trackValue()).toBe(120);
   } finally {
     close();
     await rm(dir, { recursive: true, force: true });

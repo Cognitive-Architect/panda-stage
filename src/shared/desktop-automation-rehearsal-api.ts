@@ -1,8 +1,9 @@
 import { z } from 'zod';
 
-const selector = z.union([z.strictObject({ field: z.string().min(1).max(100) }),
+export const RehearsalSelectorSchema = z.union([z.strictObject({ field: z.string().min(1).max(100)
+  .refine(field => !['__proto__', 'constructor', 'prototype'].includes(field)) }),
   z.strictObject({ id: z.string().min(1).max(100) }), z.strictObject({ track: z.string().min(1).max(240) }), z.strictObject({ timeMs: z.number().nonnegative() })]);
-const pick = z.strictObject({ candidateId: z.uuid(), paths: z.array(z.array(selector).min(1).max(32)).min(1).max(256) });
+const pick = z.strictObject({ candidateId: z.uuid(), paths: z.array(z.array(RehearsalSelectorSchema).min(1).max(32)).min(1).max(256) });
 const scope = { session: z.strictObject({ sessionId: z.uuid(), projectId: z.uuid(), instanceId: z.number().int().nonnegative() }) };
 
 export function makeDesktopRehearsalSchema<T extends z.ZodType>(operation: T) {

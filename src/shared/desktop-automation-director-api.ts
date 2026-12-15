@@ -1,18 +1,19 @@
 import { z } from 'zod';
+import { RehearsalSelectorSchema } from './desktop-automation-rehearsal-api';
 
 export const MAX_DIRECTOR_RECEIPT_BYTES = 256 * 1024;
-const SelectorSchema = z.union([
-  z.strictObject({ field: z.string().min(1).max(100).refine(field => !['__proto__', 'constructor', 'prototype'].includes(field)) }),
-  z.strictObject({ id: z.string().min(1).max(100) }),
-  z.strictObject({ timeMs: z.number().nonnegative() }),
-]);
 const ChangeSchema = z.strictObject({
-  path: z.array(SelectorSchema).min(3).max(32),
+  path: z.array(RehearsalSelectorSchema).min(3).max(32),
   before: z.json().optional(),
   after: z.json().optional(),
 }).refine(change => {
   const [root, shot] = change.path;
-  return root && 'field' in root && root.field === 'shots' && shot && 'id' in shot;
+  return root && 'field' in root && root.field === 'shots' && shot && 'id' in shot &&
+    change.path.every((part, index) => {
+      if (!('track' in part)) return true;
+      const owner = change.path[index - 1];
+      return owner && 'field' in owner && owner.field === 'tracks';
+    });
 }, 'The receipt must target an existing Shot.');
 export const DirectorReceiptSchema = z.strictObject({
   id: z.uuid(),
