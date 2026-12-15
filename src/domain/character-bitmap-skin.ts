@@ -136,16 +136,65 @@ function simplifyClosedLoop(points: readonly Point2D[], epsilon: number): Point2
  * Moore-Neighbor contour tracer extracting outer contours for every significant
  * connected foreground component (supports disconnected islands cleanly!).
  */
-function extractComponentContours(
+interface ComponentContourWithHoles {
+  readonly outer: Point2D[];
+  readonly holes: Point2D[][];
+}
+
+function traceMaskLoop(
+  binaryGrid: Uint8Array,
+  gridW: number,
+  gridH: number,
+  startX: number,
+  startY: number,
+  matchValue: number,
+  maxSteps: number,
+): Point2D[] {
+  const dirs: readonly [number, number][] = [
+    [1, 0], [1, 1], [0, 1], [-1, 1], [-1, 0], [-1, -1], [0, -1], [1, -1],
+  ];
+  const trace: Point2D[] = [{ x: startX, y: startY }];
+  let cx = startX;
+  let cy = startY;
+  let backtrackDir = 4; // came from left
+  for (let step = 0; step < maxSteps; step += 1) {
+    let found = false;
+    for (let k = 1; k <= 8; k += 1) {
+      const d = (backtrackDir + k) % 8;
+      const nx = cx + dirs[d]![0];
+      const ny = cy + dirs[d]![1];
+      if (nx >= 0 && nx < gridW && ny >= 0 && ny < gridH && binaryGrid[ny * gridW + nx] === matchValue) {
+        if (nx === startX && ny === startY && trace.length > 2) {
+          return trace;
+        }
+        trace.push({ x: nx, y: ny });
+        cx = nx;
+        cy = ny;
+        backtrackDir = (d + 4) % 8;
+        found = true;
+        break;
+      }
+    }
+    if (!found) break;
+  }
+  return trace;
+}
+
+/**
+ * R009: Traces outer boundary AND true interior holes for every disconnected foreground
+ * component so `earcut(flat, holeIndices)` triangulates hollow shapes (e.g. arms on hips,
+ * rings, openings) cleanly without bridging across empty transparent holes!
+ */
+function extractComponentContoursWithHoles(
   mask: Uint8Array,
   width: number,
   height: number,
   simplifyPx: number,
-): Point2D[][] {
+): ComponentContourWithHoles[] {
   const total = width * height;
   const labels = new Int32Array(total);
   const queue = new Int32Array(total);
-  const contours: Point2D[][] = [];
+  const contours: ComponentContourWithHoles[] = [];
   let nextLabel = 1;
 
   // Dilate mask by 1px into a padded copy so silhouette edges aren't clipped tightly.
@@ -162,16 +211,11 @@ function extractComponentContours(
     }
   }
 
-  const dirs: readonly [number, number][] = [
-    [1, 0], [1, 1], [0, 1], [-1, 1], [-1, 0], [-1, -1], [0, -1], [1, -1],
-  ];
-
   for (let y = 0; y < height; y += 1) {
     for (let x = 0; x < width; x += 1) {
       const idx = y * width + x;
       if (!padded[idx] || labels[idx]) continue;
 
-      // Flood-fill component to label it and count pixels
       const label = nextLabel++;
       let qHead = 0;
       let qTail = 0;
@@ -207,55 +251,141 @@ function extractComponentContours(
 
       if (count < 16) continue;
 
-      // Trace outer boundary starting from top-left pixel (x, y) using Moore-Neighbor
-      const trace: Point2D[] = [{ x, y }];
-      let cx = x;
-      let cy = y;
-      let backtrackDir = 4; // came from left (background)
-      const maxSteps = Math.min(20_000, count * 4 + 32);
-      for (let step = 0; step < maxSteps; step += 1) {
-        let found = false;
-        for (let k = 1; k <= 8; k += 1) {
-          const d = (backtrackDir + k) % 8;
-          const nx = cx + dirs[d]![0];
-          const ny = cy + dirs[d]![1];
-          if (nx >= 0 && nx < width && ny >= 0 && ny < height && labels[ny * width + nx] === label) {
-            if (nx === x && ny === y && trace.length > 2) {
-              found = false;
-              step = maxSteps;
-              break;
-            }
-            trace.push({ x: nx, y: ny });
-            cx = nx;
-            cy = ny;
-            backtrackDir = (d + 4) % 8;
-            found = true;
-            break;
+      // Build tight binary grid for this component (padded by 1px border for hole detection)
+      const bx0 = Math.max(0, compMinX - 1);
+      const by0 = Math.max(0, compMinY - 1);
+      const bx1 = Math.min(width - 1, compMaxX + 1);
+      const by1 = Math.min(height - 1, compMaxY + 1);
+      const bw = bx1 - bx0 + 3; // +1 outer air ring on all 4 sides
+      const bh = by1 - by0 + 3;
+      const compGrid = new Uint8Array(bw * bh);
+      for (let py = by0; py <= by1; py += 1) {
+        for (let px = bx0; px <= bx1; px += 1) {
+          if (labels[py * width + px] === label) {
+            compGrid[(py - by0 + 1) * bw + (px - bx0 + 1)] = 1;
           }
         }
-        if (!found) break;
       }
 
-      if (trace.length >= 3) {
-        const simplified = simplifyClosedLoop(trace, simplifyPx);
-        if (simplified.length >= 3) {
-          contours.push(simplified);
-          continue;
+      // Trace outer boundary starting from top-left pixel
+      const rawOuter = traceMaskLoop(
+        compGrid,
+        bw,
+        bh,
+        x - bx0 + 1,
+        y - by0 + 1,
+        1,
+        Math.min(20_000, count * 4 + 32),
+      ).map((p) => ({ x: p.x - 1 + bx0, y: p.y - 1 + by0 }));
+
+      let outer: Point2D[] = [];
+      if (rawOuter.length >= 3) {
+        outer = simplifyClosedLoop(rawOuter, simplifyPx);
+      }
+      if (outer.length < 3) {
+        outer = [
+          { x: compMinX, y: compMinY },
+          { x: compMaxX, y: compMinY },
+          { x: compMaxX, y: compMaxY },
+          { x: compMinX, y: compMaxY },
+        ];
+      }
+
+      // Detect true interior holes using exact un-padded `mask` inside this component's bbox:
+      // flood-fill exterior air from (0,0) in `compGrid`, then any remaining 0-connected component
+      // with >= 16 pixels is a genuine interior hole!
+      const rawHoleGrid = new Uint8Array(bw * bh);
+      for (let py = by0; py <= by1; py += 1) {
+        for (let px = bx0; px <= bx1; px += 1) {
+          if (labels[py * width + px] === label && mask[py * width + px]) {
+            rawHoleGrid[(py - by0 + 1) * bw + (px - bx0 + 1)] = 1;
+          }
         }
       }
-      // Fallback rectangle for tiny valid component
-      contours.push([
-        { x: compMinX, y: compMinY },
-        { x: compMaxX, y: compMinY },
-        { x: compMaxX, y: compMaxY },
-        { x: compMinX, y: compMaxY },
-      ]);
+      const airVisited = new Uint8Array(bw * bh);
+      const airQueue = new Int32Array(bw * bh);
+      let ah = 0;
+      let at = 0;
+      airVisited[0] = 1;
+      airQueue[at++] = 0;
+      while (ah < at) {
+        const cur = airQueue[ah++]!;
+        const ax = cur % bw;
+        const ay = (cur - ax) / bw;
+        const nbs = [
+          ax > 0 ? cur - 1 : -1,
+          ax + 1 < bw ? cur + 1 : -1,
+          ay > 0 ? cur - bw : -1,
+          ay + 1 < bh ? cur + bw : -1,
+        ];
+        for (const n of nbs) {
+          if (n >= 0 && !airVisited[n] && rawHoleGrid[n] === 0) {
+            airVisited[n] = 1;
+            airQueue[at++] = n;
+          }
+        }
+      }
+
+      const holes: Point2D[][] = [];
+      const holeLabels = new Int32Array(bw * bh);
+      let nextHole = 1;
+      for (let hy = 1; hy < bh - 1; hy += 1) {
+        for (let hx = 1; hx < bw - 1; hx += 1) {
+          const hIdx = hy * bw + hx;
+          if (rawHoleGrid[hIdx] !== 0 || airVisited[hIdx] || holeLabels[hIdx]) continue;
+          const hLabel = nextHole++;
+          let hHead = 0;
+          let hTail = 0;
+          let hPixels = 0;
+          holeLabels[hIdx] = hLabel;
+          airQueue[hTail++] = hIdx;
+          while (hHead < hTail) {
+            const cur = airQueue[hHead++]!;
+            const cx = cur % bw;
+            const cy = (cur - cx) / bw;
+            hPixels += 1;
+            const nbs = [
+              cx > 0 ? cur - 1 : -1,
+              cx + 1 < bw ? cur + 1 : -1,
+              cy > 0 ? cur - bw : -1,
+              cy + 1 < bh ? cur + bw : -1,
+            ];
+            for (const n of nbs) {
+              if (n >= 0 && rawHoleGrid[n] === 0 && !airVisited[n] && !holeLabels[n]) {
+                holeLabels[n] = hLabel;
+                airQueue[hTail++] = n;
+              }
+            }
+          }
+          if (hPixels < 20) continue;
+          // Trace hole boundary on a single-hole mask
+          const singleHole = new Uint8Array(bw * bh);
+          for (let k = 0; k < bw * bh; k += 1) {
+            if (holeLabels[k] === hLabel) singleHole[k] = 1;
+          }
+          const rawHoleTrace = traceMaskLoop(
+            singleHole,
+            bw,
+            bh,
+            hx,
+            hy,
+            1,
+            Math.min(10_000, hPixels * 4 + 32),
+          ).map((p) => ({ x: p.x - 1 + bx0, y: p.y - 1 + by0 }));
+          const simpHole = simplifyClosedLoop(rawHoleTrace, Math.max(2, simplifyPx * 0.8));
+          if (simpHole.length >= 3) {
+            holes.push(simpHole);
+          }
+        }
+      }
+
+      contours.push({ outer, holes });
     }
   }
   return contours;
 }
 
-function pointInTriangleBarycentric(
+export function pointInTriangleBarycentric(
   p: Point2D,
   a: Point2D,
   b: Point2D,
@@ -327,23 +457,31 @@ export function generateBitmapSkinMesh(
   const jointRadius = options.jointRefineRadiusPx ?? Math.max(24, baseSpacing * 2.2);
   const simplifyPx = options.contourSimplifyPx ?? Math.max(3, Math.round(baseSpacing * 0.25));
 
-  const contours = extractComponentContours(mask, width, height, simplifyPx);
+  const contours = extractComponentContoursWithHoles(mask, width, height, simplifyPx);
   if (contours.length === 0) {
     throw new Error('未找到可用于构建蒙皮网格的前景轮廓。');
   }
 
-  // 1. Start with Earcut triangulation of each component contour.
+  // 1. Start with Earcut triangulation of each component contour + true interior holeIndices (R009)!
   const uvPoints: Point2D[] = [];
   let triangles: [number, number, number][] = [];
 
-  for (const contour of contours) {
+  for (const component of contours) {
     const baseIndex = uvPoints.length;
     const flat: number[] = [];
-    for (const pt of contour) {
+    for (const pt of component.outer) {
       uvPoints.push({ x: pt.x, y: pt.y });
       flat.push(pt.x, pt.y);
     }
-    const indices = earcut(flat);
+    const holeIndices: number[] = [];
+    for (const hole of component.holes) {
+      holeIndices.push(flat.length / 2);
+      for (const pt of hole) {
+        uvPoints.push({ x: pt.x, y: pt.y });
+        flat.push(pt.x, pt.y);
+      }
+    }
+    const indices = earcut(flat, holeIndices.length > 0 ? holeIndices : undefined);
     for (let i = 0; i + 2 < indices.length; i += 3) {
       const a = baseIndex + indices[i]!;
       const b = baseIndex + indices[i + 1]!;

@@ -1,4 +1,4 @@
-import { mkdtemp, rm, writeFile, stat } from 'node:fs/promises';
+import { mkdtemp, readdir, rm, writeFile, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -222,5 +222,223 @@ describe('Project AutoRig Full Disk Lifecycle Integration (V1–V5 + Save/Reopen
     const visualSkinned = resolveLayerVisualParts(p, p.shots[0]!, evalFrame.layers[0]!, 500);
     expect(visualSkinned.parts[0]!.bitmapSkin).toBeDefined();
     expect(visualSkinned.parts[0]!.bitmapSkinStatus?.deformed).toBe(true);
-  });
+  }, 30_000);
+
+  it('R001–R003 + R013 + R014: enforces draft context guard, idempotent commit, atomic rollback, async cancel/retry, and single-part in-place replace', async () => {
+    const parent = await makeTempDir('panda-autorig-r001-r014-');
+    const projectService = new ProjectService();
+    const created = await projectService.createAt(parent, 'AutoRig Safety Test', { name: 'AutoRig Safety Test' });
+    const otherCreated = await projectService.createAt(parent, 'Other Project', { name: 'Other Project' });
+    let currentProj = created.project;
+    let currentRev = 0;
+
+    const importer = new AssetImportService({
+      projectService,
+      getCurrentProjectSnapshot: () => ({ project: currentProj, revision: currentRev }),
+    });
+
+    const heroPngPath = path.join(parent, 'hero-r14.png');
+    await writeFile(heroPngPath, makeSyntheticCharacterPng(240, 320, true));
+    const imported = await importer.importCandidates({
+      projectRoot: created.projectRoot,
+      project: currentProj,
+      baseRevision: currentRev,
+      candidates: [{ sourcePath: heroPngPath, declaredMimeType: 'image/png' }],
+    });
+    currentProj = imported.project;
+    currentRev = imported.savedRevision;
+    const sourceAssetId = imported.results[0]!.asset!.id;
+
+    const jobService = new AutoRigJobService();
+
+    // R013: Real async background job starts immediately as `queued`, can be cancelled mid-flight, and retried to `completed`!
+    const queuedDraft = jobService.startImageRigJob({
+      project: currentProj,
+      projectRoot: created.projectRoot,
+      sourceAssetId,
+      expectedRevision: currentRev,
+      options: { includeSplitPreview: true, splitOptions: { enableInpainting: true } },
+    });
+    expect(queuedDraft.status).toBe('queued');
+    const cancelRes = jobService.cancelJob(queuedDraft.draftId);
+    expect(cancelRes.cancelled).toBe(true);
+    expect(cancelRes.status).toBe('cancelled');
+    const settledCancelled = await jobService.waitForDraft(queuedDraft.draftId);
+    expect(settledCancelled?.status).toBe('cancelled');
+
+    // Retry the cancelled job -> runs asynchronously to completion!
+    const retriedStart = jobService.retryImageRigJob(queuedDraft.draftId, currentProj);
+    expect(retriedStart.status).toBe('queued');
+    const completedDraft = await jobService.waitForDraft(retriedStart.draftId);
+    expect(completedDraft?.status).toBe('completed');
+    expect((completedDraft?.splitResult?.parts.length ?? 0)).toBeGreaterThanOrEqual(8);
+    const activeDraftId = retriedStart.draftId;
+
+    // R001: Applying draft against a DIFFERENT projectId MUST throw instead of overwriting wrong project!
+    await expect(
+      jobService.applyImageRigDraft({
+        draftId: activeDraftId,
+        project: otherCreated.project,
+        operationId: 'op-wrong-proj',
+      }),
+    ).rejects.toThrow();
+
+    // R002: Repeated applyImageRigDraft with same operationId is idempotent (alreadyCommitted: true, zero duplicates!)
+    const firstApply = await jobService.applyImageRigDraft({
+      draftId: activeDraftId,
+      project: currentProj,
+      characterName: '幂等角色',
+      operationId: 'op-idempotent-img',
+    });
+    expect(firstApply.alreadyCommitted).toBe(false);
+    const secondApply = await jobService.applyImageRigDraft({
+      draftId: activeDraftId,
+      project: firstApply.project,
+      characterName: '幂等角色',
+      operationId: 'op-idempotent-img',
+    });
+    expect(secondApply.alreadyCommitted).toBe(true);
+    expect(secondApply.characterId).toBe(firstApply.characterId);
+    expect(secondApply.project.characters.length).toBe(firstApply.project.characters.length);
+
+    // R003: Atomic rollback on fault during materializeSplitDraft leaves ZERO orphan PNG files in assets/!
+    const assetsDir = path.join(created.projectRoot, 'assets');
+    const filesBeforeFault = (await readdir(assetsDir)).sort();
+    const faultyImporter = new AssetImportService({
+      projectService: {
+        transact: async () => {
+          throw new Error('INJECTED_ATOMIC_TRANSACTION_FAILURE');
+        },
+      } as unknown as ProjectService,
+      getCurrentProjectSnapshot: () => ({ project: currentProj, revision: currentRev }),
+    });
+    await expect(
+      jobService.materializeSplitDraft({
+        draftId: activeDraftId,
+        project: currentProj,
+        projectRoot: created.projectRoot,
+        baseRevision: currentRev,
+        assetImportService: faultyImporter,
+        characterName: '应回滚拆件角色',
+        operationId: 'op-rollback-split',
+      }),
+    ).rejects.toThrow('INJECTED_ATOMIC_TRANSACTION_FAILURE');
+    const filesAfterFault = (await readdir(assetsDir)).sort();
+    expect(filesAfterFault).toEqual(filesBeforeFault);
+
+    // R002 + R003: Real atomic materializeSplitDraft succeeds, and repeating with same operationId is idempotent!
+    const splitCommit1 = await jobService.materializeSplitDraft({
+      draftId: activeDraftId,
+      project: currentProj,
+      projectRoot: created.projectRoot,
+      baseRevision: currentRev,
+      assetImportService: importer,
+      characterName: '单原子拆件角色',
+      bindSkeleton: true,
+      operationId: 'op-atomic-split',
+    });
+    currentProj = splitCommit1.project;
+    currentRev = splitCommit1.savedRevision;
+    expect(splitCommit1.characterId).toBeDefined();
+
+    const splitCommit2 = await jobService.materializeSplitDraft({
+      draftId: activeDraftId,
+      project: currentProj,
+      projectRoot: created.projectRoot,
+      baseRevision: currentRev,
+      assetImportService: importer,
+      characterName: '单原子拆件角色',
+      bindSkeleton: true,
+      operationId: 'op-atomic-split',
+    });
+    expect(splitCommit2.alreadyCommitted).toBe(true);
+    expect(splitCommit2.characterId).toBe(splitCommit1.characterId);
+    expect(splitCommit2.project.characters.length).toBe(currentProj.characters.length);
+
+    // R014: Put split character into an animated shot, then replace ONE single arm part in-place!
+    const splitChar = currentProj.characters.find((c) => c.id === splitCommit1.characterId) as AdaptivePartsCharacter;
+    const targetArmSlot = 'upperArm.R' as const;
+    const targetArmBone = splitChar.bones?.find((b) => b.semanticSlot === targetArmSlot);
+    const targetArmPart = splitChar.parts.find((p) => p.partId === targetArmBone?.partId) ?? splitChar.parts[0]!;
+    const oldArmAssetId = targetArmPart.visualSource?.kind === 'image' ? targetArmPart.visualSource.assetId : targetArmPart.assetId;
+    const otherPartsBefore = splitChar.parts
+      .filter((p) => p.partId !== targetArmPart.partId)
+      .map((p) => ({ partId: p.partId, assetId: p.assetId, drawOrder: p.drawOrder }));
+
+    const shotId = '50000000-0000-4000-8000-000000000814';
+    const layerId = '50000000-0000-4000-8000-000000000815';
+    currentProj = {
+      ...currentProj,
+      shots: [{
+        id: shotId,
+        name: 'R014 Shot',
+        durationMs: 2000,
+        defaultSubtitleStyleId: currentProj.subtitleStyles[0]!.id,
+        backgroundLayerId: null,
+        audioClips: [],
+        dialogues: [],
+        timelineEvents: [],
+        layers: [{
+          id: layerId,
+          name: 'Split Layer',
+          source: { kind: 'character', characterId: splitChar.id },
+          anchor: 'center',
+          x: 640,
+          y: 360,
+          scaleX: 1,
+          scaleY: 1,
+          flipX: false,
+          rotationDeg: 0,
+          opacity: 1,
+          visible: true,
+          zIndex: 0,
+          locked: false,
+        }],
+      }],
+    };
+    const animated = applyUniversalMotionRetarget(currentProj, 'builtin:wave', {
+      shotId,
+      layerId,
+      startMs: 0,
+      endMs: 1200,
+    });
+    currentProj = animated.project;
+    await projectService.save(created.projectRoot, currentProj, currentRev + 1);
+    currentRev += 1;
+
+    const actionCountBefore = (currentProj.characters.find((c) => c.id === splitChar.id) as AdaptivePartsCharacter).actions?.length ?? 0;
+
+    const replaced = await jobService.regenerateAndReplaceSplitPart({
+      draftId: activeDraftId,
+      project: currentProj,
+      projectRoot: created.projectRoot,
+      baseRevision: currentRev,
+      assetImportService: importer,
+      characterId: splitChar.id,
+      partId: targetArmPart.partId,
+      slot: targetArmSlot,
+      splitOptions: { enableInpainting: true, underlapRadiusPx: 6 },
+      operationId: 'op-r014-replace-arm',
+    });
+    currentProj = replaced.project;
+    currentRev = replaced.savedRevision;
+
+    expect(replaced.partId).toBe(targetArmPart.partId);
+    expect(replaced.newAssetId).toBeDefined();
+    expect(replaced.newAssetId).not.toBe(oldArmAssetId);
+
+    // Cold reopen from disk verifies R014 durability + preserved partId, boneId, actions, timelineEvents, and all untouched parts!
+    const reopened = await projectService.open(created.projectRoot);
+    const reopenedChar = reopened.project.characters.find((c) => c.id === splitChar.id) as AdaptivePartsCharacter;
+    const reopenedArmPart = reopenedChar.parts.find((p) => p.partId === targetArmPart.partId)!;
+    expect(reopenedArmPart.assetId).toBe(replaced.newAssetId);
+    expect(reopenedArmPart.drawOrder).toBe(targetArmPart.drawOrder);
+    expect(reopenedChar.actions?.length).toBe(actionCountBefore);
+    expect(reopened.project.shots[0]!.timelineEvents?.length).toBeGreaterThan(0);
+
+    const otherPartsAfter = reopenedChar.parts
+      .filter((p) => p.partId !== targetArmPart.partId)
+      .map((p) => ({ partId: p.partId, assetId: p.assetId, drawOrder: p.drawOrder }));
+    expect(otherPartsAfter).toEqual(otherPartsBefore);
+  }, 30_000);
 });

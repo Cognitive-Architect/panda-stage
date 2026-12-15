@@ -74,7 +74,7 @@ export interface AssetImportServiceOptions {
 
 /** Internal composition only. IPC cannot supply a function or file path. */
 export interface AssetImportCompletion {
-  openInstanceId: number;
+  openInstanceId?: number;
   operationId: string;
   hasCommitted?: (project: Project) => boolean;
   imageHashes: ReadonlySet<string>;

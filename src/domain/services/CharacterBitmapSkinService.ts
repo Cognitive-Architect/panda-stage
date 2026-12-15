@@ -1,3 +1,4 @@
+import earcut from 'earcut';
 import {
   characterBoneWorldRestTransforms,
   resolveCharacterBoneTree,
@@ -5,6 +6,7 @@ import {
 import {
   computeBitmapSkinWeights,
   normalizeBitmapSkinInfluences,
+  pointInTriangleBarycentric,
   type Point2D,
 } from '../character-bitmap-skin';
 import {
@@ -171,21 +173,47 @@ export class CharacterBitmapSkinService {
           throw new Error('目标三角形索引超出范围。');
         }
         const [a, b, c] = skin.triangles[edit.triangleIndex]!;
+        const va = skin.vertices[a]!;
+        const vb = skin.vertices[b]!;
+        const vc = skin.vertices[c]!;
+        // R009: Exact barycentric coordinates inside target triangle for UV & weight interpolation!
+        const bary = pointInTriangleBarycentric({ x: edit.x, y: edit.y }, va, vb, vc);
+        const [wA, wB, wC] = bary
+          ? (() => {
+              const s = bary[0] + bary[1] + bary[2];
+              return s > 1e-6 ? [bary[0] / s, bary[1] / s, bary[2] / s] as const : [1 / 3, 1 / 3, 1 / 3] as const;
+            })()
+          : ([1 / 3, 1 / 3, 1 / 3] as const);
+        const interpU = Number.isFinite(edit.u) ? edit.u : va.u * wA + vb.u * wB + vc.u * wC;
+        const interpV = Number.isFinite(edit.v) ? edit.v : va.v * wA + vb.v * wB + vc.v * wC;
         const newIdx = skin.vertices.length;
-        const vertices = [...skin.vertices, { x: edit.x, y: edit.y, u: edit.u, v: edit.v }];
+        const vertices = [...skin.vertices, { x: edit.x, y: edit.y, u: interpU, v: interpV }];
+        const areaOf = (p0: { x: number; y: number }, p1: { x: number; y: number }, p2: { x: number; y: number }) =>
+          (p1.x - p0.x) * (p2.y - p0.y) - (p2.x - p0.x) * (p1.y - p0.y);
+        const candidates: [number, number, number][] = [
+          [a, b, newIdx],
+          [b, c, newIdx],
+          [c, a, newIdx],
+        ];
+        const validSub = candidates.filter(
+          ([i0, i1, i2]) => Math.abs(areaOf(vertices[i0]!, vertices[i1]!, vertices[i2]!)) > 1e-3,
+        );
         const triangles = [
           ...skin.triangles.slice(0, edit.triangleIndex),
-          [a, b, newIdx] as [number, number, number],
-          [b, c, newIdx] as [number, number, number],
-          [c, a, newIdx] as [number, number, number],
+          ...(validSub.length > 0 ? validSub : [[a, b, c] as [number, number, number]]),
           ...skin.triangles.slice(edit.triangleIndex + 1),
         ];
-        // Interpolate weights from the three corner vertices
         const wMap = new Map(skin.weights.map((w) => [w.vertexIndex, w.influences] as const));
         const blended = new Map<string, number>();
-        for (const corner of [a, b, c]) {
+        const corners: readonly [number, number][] = [
+          [a, wA],
+          [b, wB],
+          [c, wC],
+        ];
+        for (const [corner, coeff] of corners) {
+          if (coeff <= 1e-6) continue;
           for (const inf of wMap.get(corner) ?? []) {
-            blended.set(inf.boneId, (blended.get(inf.boneId) ?? 0) + inf.weight / 3);
+            blended.set(inf.boneId, (blended.get(inf.boneId) ?? 0) + inf.weight * coeff);
           }
         }
         const influences = normalizeBitmapSkinInfluences(
@@ -205,9 +233,64 @@ export class CharacterBitmapSkinService {
           throw new Error('顶点索引超出范围。');
         }
         const remap = (idx: number) => (idx > edit.vertexIndex ? idx - 1 : idx);
-        const triangles = skin.triangles
-          .filter(([a, b, c]) => a !== edit.vertexIndex && b !== edit.vertexIndex && c !== edit.vertexIndex)
-          .map(([a, b, c]) => [remap(a), remap(b), remap(c)] as [number, number, number]);
+        const keptTriangles: [number, number, number][] = [];
+        const incidentEdges: [number, number][] = [];
+
+        for (const [a, b, c] of skin.triangles) {
+          if (a === edit.vertexIndex) {
+            incidentEdges.push([b, c]);
+          } else if (b === edit.vertexIndex) {
+            incidentEdges.push([c, a]);
+          } else if (c === edit.vertexIndex) {
+            incidentEdges.push([a, b]);
+          } else {
+            keptTriangles.push([remap(a), remap(b), remap(c)]);
+          }
+        }
+
+        // R009: Locally re-triangulate the 1-ring boundary cavity around the removed vertex
+        // via Earcut so removing an interior vertex NEVER leaves an empty hole!
+        const cavityTriangles: [number, number, number][] = [];
+        if (incidentEdges.length >= 3) {
+          const nextOf = new Map<number, number>();
+          const inDegree = new Map<number, number>();
+          for (const [u, v] of incidentEdges) {
+            nextOf.set(u, v);
+            inDegree.set(v, (inDegree.get(v) ?? 0) + 1);
+            if (!inDegree.has(u)) inDegree.set(u, 0);
+          }
+          const openStart = [...inDegree.entries()].find(([, deg]) => deg === 0)?.[0];
+          const startNode = openStart ?? incidentEdges[0]![0];
+          const ring: number[] = [];
+          const visited = new Set<number>();
+          let cur: number | undefined = startNode;
+          while (cur !== undefined && !visited.has(cur)) {
+            visited.add(cur);
+            ring.push(cur);
+            cur = nextOf.get(cur);
+          }
+          if (ring.length >= 3) {
+            const flat: number[] = [];
+            for (const vIdx of ring) {
+              const pt = skin.vertices[vIdx]!;
+              flat.push(pt.x, pt.y);
+            }
+            const triIndices = earcut(flat);
+            const areaOf = (p0: { x: number; y: number }, p1: { x: number; y: number }, p2: { x: number; y: number }) =>
+              (p1.x - p0.x) * (p2.y - p0.y) - (p2.x - p0.x) * (p1.y - p0.y);
+            for (let i = 0; i + 2 < triIndices.length; i += 3) {
+              const o0 = ring[triIndices[i]!]!;
+              const o1 = ring[triIndices[i + 1]!]!;
+              const o2 = ring[triIndices[i + 2]!]!;
+              const a = areaOf(skin.vertices[o0]!, skin.vertices[o1]!, skin.vertices[o2]!);
+              if (Math.abs(a) > 1e-3) {
+                cavityTriangles.push(a > 0 ? [remap(o0), remap(o1), remap(o2)] : [remap(o0), remap(o2), remap(o1)]);
+              }
+            }
+          }
+        }
+
+        const triangles = [...keptTriangles, ...cavityTriangles];
         if (triangles.length === 0) throw new Error('删除该顶点后没有剩余有效三角形。');
         const vertices = skin.vertices.filter((_, idx) => idx !== edit.vertexIndex);
         const weights = skin.weights

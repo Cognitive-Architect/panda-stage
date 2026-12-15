@@ -120,10 +120,13 @@ export const IPC_CHANNELS = Object.freeze({
   DESKTOP_AUTOMATION_IMPORT: 'desktop-automation:import',
   AUTORIG_RUNTIME_STATUS: 'autorig:runtime-status',
   AUTORIG_PREPARE_IMAGE: 'autorig:prepare-image',
+  AUTORIG_START_IMAGE_JOB: 'autorig:start-image-job',
+  AUTORIG_RETRY_JOB: 'autorig:retry-job',
   AUTORIG_EDIT_DRAFT: 'autorig:edit-draft',
   AUTORIG_INSPECT_DRAFT: 'autorig:inspect-draft',
   AUTORIG_APPLY_IMAGE: 'autorig:apply-image',
   AUTORIG_MATERIALIZE_SPLIT: 'autorig:materialize-split',
+  AUTORIG_REPLACE_SPLIT_PART: 'autorig:replace-split-part',
   AUTORIG_GENERATE_BITMAP_SKIN: 'autorig:generate-bitmap-skin',
   AUTORIG_JOB_CANCEL: 'autorig:job-cancel',
 } as const);

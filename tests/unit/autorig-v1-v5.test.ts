@@ -731,7 +731,10 @@ describe('Project AutoRig V1–V5 End-to-End Domain Verification', () => {
     expect(imported.bitmapSkins![0]!.partId).not.toBe(converted.primaryPartId);
     expect(imported.bindPose).toBeDefined();
     expect(imported.actions?.some((a) => 'kind' in a && (a.boneTracks?.length ?? 0) > 0)).toBe(true);
-    expect(imported.universalMotionMappings).toBeUndefined();
+    // R010: Built-in & project universalMotionMappings MUST be preserved and remapped cleanly!
+    expect(imported.universalMotionMappings).toHaveLength(1);
+    expect(imported.universalMotionMappings![0]!.universalMotionId).toBe('00000000-0000-4000-8000-00000000a004');
+    expect(imported.universalMotionMappings![0]!.generatedActionId).toBe(imported.actions![0]!.id);
     // Schema validation of whole imported project must succeed cleanly
     expect(() => ProjectSchema.parse(candidate.project)).not.toThrow();
   });

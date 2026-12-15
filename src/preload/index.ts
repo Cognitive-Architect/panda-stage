@@ -278,10 +278,13 @@ const pandaStageApi = {
   autorig: {
     runtimeStatus: () => invokeContract(autorigInvoke.runtimeStatus)({}),
     prepareImage: invokeContract(autorigInvoke.prepareImage),
+    startImageJob: invokeContract(autorigInvoke.startImageJob),
+    retryJob: invokeContract(autorigInvoke.retryJob),
     editDraft: invokeContract(autorigInvoke.editDraft),
     inspectDraft: invokeContract(autorigInvoke.inspectDraft),
     applyImage: invokeContract(autorigInvoke.applyImage),
     materializeSplit: invokeContract(autorigInvoke.materializeSplit),
+    replaceSplitPart: invokeContract(autorigInvoke.replaceSplitPart),
     generateBitmapSkin: invokeContract(autorigInvoke.generateBitmapSkin),
     cancelJob: invokeContract(autorigInvoke.cancelJob),
   },

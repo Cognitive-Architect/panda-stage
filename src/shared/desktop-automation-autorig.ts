@@ -45,6 +45,7 @@ export const AutoRigPrepareOperationSchema = z.discriminatedUnion('kind', [
     includeSplitPreview: z.boolean().optional(),
     underlapRadiusPx: z.number().int().min(0).max(48).optional(),
     enableInpainting: z.boolean().optional(),
+    asyncJob: z.boolean().optional(),
   }),
   z.strictObject({
     kind: z.literal('loose-parts-layout'),
@@ -64,6 +65,7 @@ export const AutoRigEditOperationSchema = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('draft'),
     draftId: z.uuid(),
+    personIndex: z.number().int().nonnegative().optional(),
     jointEdits: z.array(z.strictObject({
       key: z.string().min(1).max(128),
       worldHead: PointSchema.optional(),
@@ -76,6 +78,17 @@ export const AutoRigEditOperationSchema = z.discriminatedUnion('kind', [
     underlapRadiusPx: z.number().int().min(0).max(48).optional(),
     enableInpainting: z.boolean().optional(),
     drawOrderOverrides: z.record(z.string(), z.number().int().min(-1000).max(1000)).optional(),
+    maskOverrides: z.record(z.string(), z.array(RectSchema).max(32)).optional(),
+    regeneratePartSlot: CharacterSemanticSlotSchema.optional(),
+    restorePartSlot: CharacterSemanticSlotSchema.optional(),
+  }),
+  z.strictObject({
+    kind: z.literal('job-cancel'),
+    jobId: z.uuid(),
+  }),
+  z.strictObject({
+    kind: z.literal('job-retry'),
+    draftId: z.uuid(),
   }),
   z.strictObject({
     kind: z.literal('bitmap-skin'),
@@ -128,6 +141,9 @@ export const AutoRigApplyOperationSchema = z.discriminatedUnion('kind', [
     characterName: NameSchema.optional(),
     attachBitmapSkin: z.boolean().optional(),
     bitmapSkinMode: z.enum(['flexible', 'rigid-hybrid']).optional(),
+    mode: z.enum(['supplement', 'rebind']).optional(),
+    operationId: z.string().trim().min(1).max(128).optional(),
+    forceNew: z.boolean().optional(),
   }),
   z.strictObject({
     kind: z.literal('image-split'),
@@ -135,6 +151,20 @@ export const AutoRigApplyOperationSchema = z.discriminatedUnion('kind', [
     characterName: NameSchema.optional(),
     extractOnly: z.boolean().optional(),
     bindSkeleton: z.boolean().optional(),
+    operationId: z.string().trim().min(1).max(128).optional(),
+    forceNew: z.boolean().optional(),
+  }),
+  z.strictObject({
+    kind: z.literal('part-replace'),
+    draftId: z.uuid(),
+    characterId: z.uuid(),
+    partId: z.uuid(),
+    slot: CharacterSemanticSlotSchema,
+    operationId: z.string().trim().min(1).max(128).optional(),
+    underlapRadiusPx: z.number().int().min(0).max(48).optional(),
+    enableInpainting: z.boolean().optional(),
+    maskOverrides: z.record(z.string(), z.array(RectSchema).max(32)).optional(),
+    restoreOriginal: z.boolean().optional(),
   }),
 ]);
 

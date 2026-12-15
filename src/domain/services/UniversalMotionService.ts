@@ -8,8 +8,14 @@ import {
   characterBoneRestLocalMatrix,
   characterBoneTargetRef,
   characterBoneWorldRestTransforms,
+  evaluateCharacterBonePose,
   resolveCharacterBoneTree,
 } from '../character-bone-pose';
+import {
+  mixCharacterActionSegments,
+  resolveActionEventEffectiveWeight,
+} from '../character-action-mix';
+import { resolveCharacterActionSourceSample } from '../character-action-source-time';
 import {
   BODY_MASK_PRESETS,
   characterSemanticBoneSlotAmbiguities,
@@ -364,11 +370,35 @@ export function planUniversalMotionRetarget(
     const explicit = explicitBySlot.get(sourceSlot);
     const saved = savedBySlot.get(sourceSlot);
     const wantedSlot = mirror ? mirrorSemanticSlot(sourceSlot) : sourceSlot;
+    const ruleMirror = explicit?.mirror ?? mirror;
 
-    let targetBoneId = explicit?.targetBoneId ?? saved?.targetBoneId;
+    let targetBoneId: string | undefined;
+    if (explicit) {
+      // Explicit rule for this call: honor targetBoneId directly (undefined = explicit user skip!)
+      targetBoneId = explicit.targetBoneId;
+    } else if (!ruleMirror && saved?.targetBoneId) {
+      // Non-mirrored pass: reuse saved mapping directly
+      targetBoneId = saved.targetBoneId;
+    } else if (ruleMirror && saved?.targetBoneId && targetTree.byId.has(saved.targetBoneId)) {
+      // R007: Saved mapping + mirror pass: mirror the saved target bone's semantic slot
+      // onto the opposite-side bone (e.g. upperArm.L -> upperArm.R) instead of applying
+      // mirrored motion onto the original un-mirrored side!
+      const savedBone = targetTree.byId.get(saved.targetBoneId)!;
+      const savedSlot = savedBone.semanticSlot ?? resolveCharacterSemanticBoneSlots(target).get(savedBone.id)?.slot;
+      if (savedSlot) {
+        const mirroredOfSaved = mirrorSemanticSlot(savedSlot);
+        if (mirroredOfSaved !== savedSlot) {
+          targetBoneId = targetSlotIndex.get(mirroredOfSaved)?.boneId;
+        } else {
+          // Symmetric center bone (head/torso/hips): keep same bone with mirrored channels
+          targetBoneId = saved.targetBoneId;
+        }
+      }
+    }
+
     if (targetBoneId && !targetTree.byId.has(targetBoneId)) targetBoneId = undefined;
 
-    if (!targetBoneId) {
+    if (!targetBoneId && !explicit) {
       if (targetAmbiguities.has(wantedSlot)) {
         ambiguousSlots.push(wantedSlot);
         warnings.push(`目标角色有多个骨骼匹配语义「${wantedSlot}」，已跳过等待人工确认。`);
@@ -396,7 +426,7 @@ export function planUniversalMotionRetarget(
     rules.push({
       sourceSlot,
       ...(targetBoneId ? { targetBoneId } : {}),
-      mirror: explicit?.mirror ?? mirror,
+      mirror: ruleMirror,
       translationScale: explicit?.translationScale ?? saved?.translationScale ?? 1,
       translationScaleMode: explicit?.translationScaleMode ?? saved?.translationScaleMode ?? 'auto-proportion',
       amplitudeScale: explicit?.amplitudeScale ?? saved?.amplitudeScale ?? globalAmp,
@@ -543,62 +573,184 @@ export function applyUniversalMotionRetarget(
     throw new Error('当前通用动作与目标角色没有可匹配的骨骼通道。');
   }
 
-  // Option A: Bake directly into editable native bone keyframes on `layer.shotMotion` (V5.03 / U05)
+  // Option A (R008): Bounded range keyframe baking strictly inside [startMs, effectiveEndMs]
+  // respecting endMs, loop, playbackRate, weight/fadeIn/fadeOut, blendMode, and preserving
+  // pre-existing animation outside the range via exact pre/post boundary anchor keys!
   if (options.bakeToKeyframes) {
     const rate = options.playbackRate ?? 1;
+    const defaultEndMs = Math.min(shot.durationMs, options.startMs + Math.max(frameTimeMs(1), Math.round(plan.durationMs / rate)));
+    const effectiveEndMs = Math.min(shot.durationMs, Math.max(options.startMs, options.endMs ?? defaultEndMs));
     const clip = layer.shotMotion?.adaptiveBasis
       ? layer.shotMotion
       : createCharacterPartAnimationClip(project, shot.id, layer.id);
     const nextTracks = [...clip.tracks];
     let bakedCount = 0;
 
-    for (const bTrack of plan.boneTracks) {
-      const targetRef = characterBoneTargetRef(layer.id, bTrack.boneId);
-      const bakedKeys: AnimationKey[] = [];
-      const seenTimes = new Set<number>();
-      for (const k of bTrack.keys) {
-        const rawT = options.startMs + Math.round(k.timeMs / rate);
-        const frameIdx = Math.round((rawT * TIMELINE_FPS) / 1000);
-        const snapped = frameTimeMs(frameIdx);
-        if (snapped < 0 || snapped > shot.durationMs || seenTimes.has(snapped)) continue;
-        seenTimes.add(snapped);
-        bakedKeys.push({ ...k, timeMs: snapped });
-        bakedCount += 1;
-      }
-      if (bakedKeys.length === 0) continue;
+    const tempAction: LayeredCharacterAction = {
+      id: createId(),
+      name: plan.universalMotionName,
+      kind: 'layered',
+      tracks: [],
+      boneTracks: [...plan.boneTracks],
+    };
+    const tempEvent: CharacterActionEvent = {
+      id: createId(),
+      layerId: layer.id,
+      type: 'character-action',
+      actionId: tempAction.id,
+      name: tempAction.name,
+      startMs: options.startMs,
+      endMs: Math.max(options.startMs + 1, effectiveEndMs),
+      playbackRate: rate,
+      loop: options.loop === true,
+      priority: options.priority ?? 0,
+      weight: options.weight ?? 1,
+      blendMode: options.blendMode ?? 'override',
+      ...(options.fadeInMs !== undefined ? { fadeInMs: options.fadeInMs } : {}),
+      ...(options.fadeOutMs !== undefined ? { fadeOutMs: options.fadeOutMs } : {}),
+      ...(options.bodyMask && plan.maskedBoneIds.length > 0 ? { mask: { boneIds: [...plan.maskedBoneIds] } } : {}),
+    };
 
+    // Collect valid frame-grid sample times strictly inside [startMs, effectiveEndMs]
+    const startFrameIdx = Math.ceil((options.startMs * TIMELINE_FPS) / 1000);
+    const endFrameIdx = Math.floor((effectiveEndMs * TIMELINE_FPS) / 1000);
+    const sampleTimes: number[] = [];
+    for (let f = startFrameIdx; f <= endFrameIdx; f += 1) {
+      const t = frameTimeMs(f);
+      if (t >= options.startMs && t <= effectiveEndMs && t <= shot.durationMs) {
+        sampleTimes.push(t);
+      }
+    }
+    if (sampleTimes.length === 0) sampleTimes.push(options.startMs);
+
+    // Sample mixed bone values across the exact bounded range
+    const sampledByTrack = new Map<string, { boneId: string; property: TransformAnimationProperty; keys: AnimationKey[] }>();
+    for (const bTrack of plan.boneTracks) {
+      sampledByTrack.set(`${bTrack.boneId}:${bTrack.property}`, {
+        boneId: bTrack.boneId,
+        property: bTrack.property,
+        keys: [],
+      });
+    }
+
+    for (const t of sampleTimes) {
+      const sample = resolveCharacterActionSourceSample(tempEvent, tempAction, t);
+      const localTimeMs = sample ? sample.continuousSourceTimeMs : Math.max(0, t - options.startMs);
+      const effectiveWeight = resolveActionEventEffectiveWeight(tempEvent, t);
+      const baseAtT = clip.tracks
+        .filter((tr) => tr.target.kind === 'character-bone')
+        .map((tr) => ({
+          target: tr.target,
+          property: tr.property,
+          value: evaluateAnimationTrackAtTime(tr, t),
+        }));
+      const mixed = mixCharacterActionSegments({
+        layerId: layer.id,
+        character: target,
+        segments: effectiveWeight > 0
+          ? [{
+              eventId: tempEvent.id,
+              eventStartMs: tempEvent.startMs,
+              priority: tempEvent.priority ?? 0,
+              weight: effectiveWeight,
+              blendMode: tempEvent.blendMode ?? 'override',
+              ...(tempEvent.mask ? { mask: tempEvent.mask } : {}),
+              action: tempAction,
+              localTimeMs,
+            }]
+          : [],
+        baseValues: baseAtT,
+      });
+
+      const valMap = new Map<string, number>();
+      for (const v of mixed.values) {
+        if (v.target.kind === 'character-bone') {
+          valMap.set(`${v.target.boneId}:${v.property}`, v.value);
+        }
+      }
+
+      for (const [keyAddr, bucket] of sampledByTrack.entries()) {
+        const val = valMap.get(keyAddr);
+        if (val === undefined) continue;
+        bucket.keys.push({
+          timeMs: t,
+          value: Math.round(val * 1000) / 1000,
+          interpolationToNext: 'linear',
+        });
+      }
+    }
+
+    const preAnchorTime = startFrameIdx > 0 ? frameTimeMs(startFrameIdx - 1) : null;
+    const postAnchorTime = frameTimeMs(endFrameIdx + 1) <= shot.durationMs ? frameTimeMs(endFrameIdx + 1) : null;
+
+    for (const { boneId, property, keys: rawRangeKeys } of sampledByTrack.values()) {
+      if (rawRangeKeys.length === 0) continue;
+      // Deduplicate collinear/redundant middle keys while always keeping first & last key of range
+      const rangeKeys: AnimationKey[] = [];
+      for (let i = 0; i < rawRangeKeys.length; i += 1) {
+        const cur = rawRangeKeys[i]!;
+        if (i === 0 || i === rawRangeKeys.length - 1) {
+          rangeKeys.push(cur);
+          continue;
+        }
+        const prev = rangeKeys[rangeKeys.length - 1]!;
+        const next = rawRangeKeys[i + 1]!;
+        const ratio = (cur.timeMs - prev.timeMs) / Math.max(1, next.timeMs - prev.timeMs);
+        const interp = prev.value + (next.value - prev.value) * ratio;
+        if (Math.abs(cur.value - interp) > 0.05) {
+          rangeKeys.push(cur);
+        }
+      }
+      bakedCount += rangeKeys.length;
+
+      const neutral = property === 'transform.scaleX' || property === 'transform.scaleY' ? 1 : 0;
+      const targetRef = characterBoneTargetRef(layer.id, boneId);
       const existingIdx = nextTracks.findIndex(
-        (t) =>
-          t.target.kind === 'character-bone' &&
-          t.target.boneId === bTrack.boneId &&
-          t.property === bTrack.property,
+        (tr) =>
+          tr.target.kind === 'character-bone' &&
+          tr.target.boneId === boneId &&
+          tr.property === property,
       );
+
       if (existingIdx >= 0) {
-        const mergedMap = new Map(nextTracks[existingIdx]!.keys.map((k) => [k.timeMs, k] as const));
-        for (const bk of bakedKeys) mergedMap.set(bk.timeMs, bk);
+        const existingTrack = nextTracks[existingIdx]!;
+        const preVal = preAnchorTime !== null ? evaluateAnimationTrackAtTime(existingTrack, preAnchorTime) : null;
+        const postVal = postAnchorTime !== null ? evaluateAnimationTrackAtTime(existingTrack, postAnchorTime) : null;
+        // Keep ALL existing keys strictly OUTSIDE [startMs, effectiveEndMs] untouched!
+        const mergedMap = new Map<number, AnimationKey>();
+        for (const k of existingTrack.keys) {
+          if (k.timeMs < options.startMs || k.timeMs > effectiveEndMs) {
+            mergedMap.set(k.timeMs, k);
+          }
+        }
+        if (preAnchorTime !== null && preVal !== null && !mergedMap.has(preAnchorTime)) {
+          mergedMap.set(preAnchorTime, { timeMs: preAnchorTime, value: preVal, interpolationToNext: 'linear' });
+        }
+        if (postAnchorTime !== null && postVal !== null && !mergedMap.has(postAnchorTime)) {
+          mergedMap.set(postAnchorTime, { timeMs: postAnchorTime, value: postVal, interpolationToNext: 'linear' });
+        }
+        for (const rk of rangeKeys) {
+          mergedMap.set(rk.timeMs, rk);
+        }
         const merged = [...mergedMap.values()].sort((a, b) => a.timeMs - b.timeMs);
         if (merged[0]!.timeMs !== 0) {
-          merged.unshift({
-            timeMs: 0,
-            value: bTrack.property === 'transform.scaleX' || bTrack.property === 'transform.scaleY' ? 1 : 0,
-            interpolationToNext: 'linear',
-          });
+          merged.unshift({ timeMs: 0, value: neutral, interpolationToNext: 'linear' });
         }
-        nextTracks[existingIdx] = { ...nextTracks[existingIdx]!, keys: merged };
+        nextTracks[existingIdx] = { ...existingTrack, keys: merged };
       } else {
-        const sorted = [...bakedKeys].sort((a, b) => a.timeMs - b.timeMs);
-        if (sorted[0]!.timeMs !== 0) {
-          sorted.unshift({
-            timeMs: 0,
-            value: bTrack.property === 'transform.scaleX' || bTrack.property === 'transform.scaleY' ? 1 : 0,
-            interpolationToNext: 'linear',
-          });
+        const mergedMap = new Map<number, AnimationKey>();
+        if (preAnchorTime !== null) {
+          mergedMap.set(preAnchorTime, { timeMs: preAnchorTime, value: neutral, interpolationToNext: 'linear' });
         }
-        nextTracks.push({
-          target: targetRef,
-          property: bTrack.property,
-          keys: sorted,
-        });
+        for (const rk of rangeKeys) mergedMap.set(rk.timeMs, rk);
+        if (postAnchorTime !== null) {
+          mergedMap.set(postAnchorTime, { timeMs: postAnchorTime, value: neutral, interpolationToNext: 'linear' });
+        }
+        const sorted = [...mergedMap.values()].sort((a, b) => a.timeMs - b.timeMs);
+        if (sorted[0]!.timeMs !== 0) {
+          sorted.unshift({ timeMs: 0, value: neutral, interpolationToNext: 'linear' });
+        }
+        nextTracks.push({ target: targetRef, property, keys: sorted });
       }
     }
 
@@ -636,22 +788,26 @@ export function applyUniversalMotionRetarget(
     boneTracks: plan.boneTracks,
   });
 
-  const savedMapping = CharacterUniversalMotionMappingSchema.parse({
-    universalMotionId: plan.universalMotionId,
-    generatedActionId: actionId,
-    rules: plan.rules,
-    rootMotionMode: options.rootMotionMode ?? 'preserve',
-    allowExaggeration: options.allowExaggeration === true,
-  });
+  // R007: Do NOT overwrite the character's canonical non-mirrored saved mapping when applying a mirrored pass!
   const existingMappings = target.universalMotionMappings ?? [];
-  const nextMappings = existingMappings.some((m) => m.universalMotionId === plan.universalMotionId)
-    ? existingMappings.map((m) => (m.universalMotionId === plan.universalMotionId ? savedMapping : m))
-    : [...existingMappings, savedMapping];
+  let nextMappings = existingMappings;
+  if (!options.mirror) {
+    const savedMapping = CharacterUniversalMotionMappingSchema.parse({
+      universalMotionId: plan.universalMotionId,
+      generatedActionId: actionId,
+      rules: plan.rules,
+      rootMotionMode: options.rootMotionMode ?? 'preserve',
+      allowExaggeration: options.allowExaggeration === true,
+    });
+    nextMappings = existingMappings.some((m) => m.universalMotionId === plan.universalMotionId)
+      ? existingMappings.map((m) => (m.universalMotionId === plan.universalMotionId ? savedMapping : m))
+      : [...existingMappings, savedMapping];
+  }
 
   const nextTarget = AdaptivePartsCharacterSchema.parse({
     ...target,
     actions: [...actions, action],
-    universalMotionMappings: nextMappings,
+    ...(nextMappings.length > 0 ? { universalMotionMappings: nextMappings } : {}),
   });
 
   const rate = options.playbackRate ?? 1;
@@ -676,26 +832,110 @@ export function applyUniversalMotionRetarget(
     ...(options.bodyMask && plan.maskedBoneIds.length > 0 ? { mask: { boneIds: [...plan.maskedBoneIds] } } : {}),
   };
 
-  // Optional foot ground stabilization via existing CharacterEndEffectorLock (V5.02)
+  // R008: Contact-phase foot ground stabilization via actual evaluated FK foot trajectories.
+  // Locks a foot ONLY during genuine stance/contact intervals (near ground floor & low horizontal
+  // velocity), never during airborne jump apex or mid-air swing phases!
   let nextLayerLocks = layer.endEffectorLocks;
+  const runtimeWarnings = [...plan.warnings];
   if (options.stabilizeFeet) {
     const targetSlots = characterSemanticBoneSlotIndex(target);
-    const worlds = characterBoneWorldRestTransforms(target);
+    const restWorlds = characterBoneWorldRestTransforms(target);
     const existingLocks = [...(layer.endEffectorLocks ?? [])];
+    const hipsEntry = targetSlots.get('hips') ?? targetSlots.get('root');
+    const restHipsY = hipsEntry ? restWorlds?.get(hipsEntry.boneId)?.ty : undefined;
+
+    // Sample actual FK foot positions across [startMs, endMs]
+    const startF = Math.ceil((options.startMs * TIMELINE_FPS) / 1000);
+    const endF = Math.floor((endMs * TIMELINE_FPS) / 1000);
+    const sampleGrid: number[] = [];
+    for (let f = startF; f <= endF; f += 1) {
+      const t = frameTimeMs(f);
+      if (t >= options.startMs && t <= endMs) sampleGrid.push(t);
+    }
+
+    let createdStanceLocks = 0;
     for (const footSlot of ['foot.L', 'foot.R'] as const) {
       const foot = targetSlots.get(footSlot);
-      const rw = foot ? worlds?.get(foot.boneId) : undefined;
-      if (!foot || !rw || existingLocks.some((l) => l.boneId === foot.boneId)) continue;
-      if (existingLocks.length < 4) {
+      if (!foot || existingLocks.some((l) => l.boneId === foot.boneId)) continue;
+      const footRest = restWorlds?.get(foot.boneId);
+      if (!footRest || sampleGrid.length < 3) continue;
+
+      const traj: { t: number; x: number; y: number; hipsLift: number }[] = [];
+      let maxY = Number.NEGATIVE_INFINITY;
+      let minY = Number.POSITIVE_INFINITY;
+      for (const t of sampleGrid) {
+        const sample = resolveCharacterActionSourceSample(event, action, t);
+        const localT = sample ? sample.continuousSourceTimeMs : Math.max(0, t - options.startMs);
+        const boneVals = action.boneTracks!.map((bt) => ({
+          target: characterBoneTargetRef(layer.id, bt.boneId),
+          property: bt.property,
+          value: evaluateAnimationTrackAtTime(bt, localT),
+        }));
+        const poses = evaluateCharacterBonePose({ character: target, values: boneVals, layerId: layer.id });
+        const footPose = poses.get(foot.boneId);
+        if (!footPose) continue;
+        const hipsY = hipsEntry ? poses.get(hipsEntry.boneId)?.world.ty : undefined;
+        const hipsLift = restHipsY !== undefined && hipsY !== undefined ? restHipsY - hipsY : 0;
+        const fx = footPose.world.tx;
+        const fy = footPose.world.ty;
+        if (fy > maxY) maxY = fy;
+        if (fy < minY) minY = fy;
+        traj.push({ t, x: fx, y: fy, hipsLift });
+      }
+      if (traj.length < 3) continue;
+
+      // Ground contact threshold: within 6px or 15% of foot vertical travel from lowest contact Y,
+      // AND not airborne (hipsLift < 18px) AND low horizontal swing speed.
+      const groundBand = Math.max(6, (maxY - minY) * 0.15);
+      const stanceFlags = traj.map((pt, i) => {
+        if (pt.hipsLift > 18) return false; // airborne jump apex
+        if (maxY - pt.y > groundBand) return false; // lifted foot
+        const prev = traj[Math.max(0, i - 1)]!;
+        const next = traj[Math.min(traj.length - 1, i + 1)]!;
+        const dt = Math.max(1, next.t - prev.t) / 1000;
+        const speedX = Math.abs(next.x - prev.x) / dt;
+        return speedX <= 140; // planted or slow stance contact, not fast swing
+      });
+
+      // Pick the longest genuine contiguous stance phase (>= 2 frames) for this foot
+      let bestStart = -1;
+      let bestEnd = -1;
+      let curStart = -1;
+      for (let i = 0; i <= stanceFlags.length; i += 1) {
+        if (i < stanceFlags.length && stanceFlags[i]) {
+          if (curStart < 0) curStart = i;
+        } else if (curStart >= 0) {
+          const curEnd = i - 1;
+          if (curEnd - curStart >= 1 && (bestStart < 0 || curEnd - curStart > bestEnd - bestStart)) {
+            bestStart = curStart;
+            bestEnd = curEnd;
+          }
+          curStart = -1;
+        }
+      }
+
+      if (bestStart >= 0 && bestEnd > bestStart && existingLocks.length < 4) {
+        // Target = actual foot contact world position (median/average of stance phase)
+        let sumX = 0;
+        let sumY = 0;
+        const count = bestEnd - bestStart + 1;
+        for (let i = bestStart; i <= bestEnd; i += 1) {
+          sumX += traj[i]!.x;
+          sumY += traj[i]!.y;
+        }
         existingLocks.push({
           id: createId(),
           boneId: foot.boneId,
           space: 'character',
-          target: { x: rw.tx, y: rw.ty },
-          weight: 0.7,
-          activeRange: { startMs: options.startMs, endMs },
+          target: { x: sumX / count, y: sumY / count },
+          weight: 0.75,
+          activeRange: { startMs: traj[bestStart]!.t, endMs: traj[bestEnd]!.t },
         });
+        createdStanceLocks += 1;
       }
+    }
+    if (createdStanceLocks === 0) {
+      runtimeWarnings.push('当前动作未检测到稳定落脚支撑阶段（如腾空/上身动作），已跳过自动锁脚。');
     }
     nextLayerLocks = existingLocks;
   }
@@ -717,7 +957,7 @@ export function applyUniversalMotionRetarget(
     ),
   });
 
-  return { project: nextProject, actionId, eventId, plan };
+  return { project: nextProject, actionId, eventId, plan: { ...plan, warnings: runtimeWarnings } };
 }
 
 /**

@@ -1,4 +1,5 @@
 import type { BrowserWindow, IpcMainInvokeEvent } from 'electron';
+import type { Project } from '../../domain';
 import { autorigInvoke, type AutoRigDraftSummary } from '../../shared/ipc/invoke/autorig';
 import type { AssetImportService } from '../services/AssetImportService';
 import type { AutoRigDraftRecord, AutoRigJobService } from '../services/autorig/AutoRigJobService';
@@ -9,6 +10,12 @@ export interface AutoRigIpcDependencies {
   readonly getMainWindow: () => BrowserWindow | null;
   readonly autoRigJobService: AutoRigJobService;
   readonly assetImportService: AssetImportService;
+  readonly settleRecoveredSave?: (
+    projectRoot: string,
+    saved: Project,
+    baseRevision: number,
+    openInstanceId: number,
+  ) => boolean;
 }
 
 function summarizeDraft(draft: AutoRigDraftRecord): AutoRigDraftSummary {
@@ -16,6 +23,10 @@ function summarizeDraft(draft: AutoRigDraftRecord): AutoRigDraftSummary {
     draftId: draft.draftId,
     kind: draft.kind,
     status: draft.status,
+    ...(draft.progressPhase ? { progressPhase: draft.progressPhase } : {}),
+    ...(draft.error ? { error: draft.error } : {}),
+    projectId: draft.projectId,
+    expectedRevision: draft.expectedRevision,
     ...(draft.sourceAssetId ? { sourceAssetId: draft.sourceAssetId } : {}),
     ...(draft.characterId ? { characterId: draft.characterId } : {}),
     ...(draft.imageRecognition
@@ -35,9 +46,14 @@ function summarizeDraft(draft: AutoRigDraftRecord): AutoRigDraftSummary {
       ...(b.semanticSlot ? { semanticSlot: b.semanticSlot } : {}),
       parentKey: b.parentKey,
       ...(b.partId ? { partId: b.partId } : {}),
+      ...(b.existingBoneId ? { existingBoneId: b.existingBoneId } : {}),
+      restLocal: b.restLocal,
       worldHead: b.worldHead,
       worldTail: b.worldTail,
       length: b.length,
+      ...(b.minDeg !== undefined ? { minDeg: b.minDeg } : {}),
+      ...(b.maxDeg !== undefined ? { maxDeg: b.maxDeg } : {}),
+      ...(b.inheritRotation !== undefined ? { inheritRotation: b.inheritRotation } : {}),
       status: b.status,
       confidence: b.confidence,
       preserved: b.preserved,
@@ -59,6 +75,32 @@ function summarizeDraft(draft: AutoRigDraftRecord): AutoRigDraftSummary {
         }
       : {}),
     warnings: [...draft.warnings],
+    ...(draft.committedCharacterId ? { committedCharacterId: draft.committedCharacterId } : {}),
+  };
+}
+
+function buildPrepareImageInput(req: ReturnType<typeof autorigInvoke.prepareImage.request.parse>) {
+  return {
+    projectRoot: req.projectRoot,
+    project: req.project,
+    sourceAssetId: req.sourceAssetId,
+    ...(req.characterId ? { characterId: req.characterId } : {}),
+    expectedRevision: req.expectedRevision,
+    options: {
+      ...(req.personIndex !== undefined ? { personIndex: req.personIndex } : {}),
+      ...(req.facing ? { facing: req.facing } : {}),
+      ...(req.template ? { template: req.template } : {}),
+      ...(req.alphaThreshold !== undefined ? { alphaThreshold: req.alphaThreshold } : {}),
+      ...(req.backgroundTolerance !== undefined ? { backgroundTolerance: req.backgroundTolerance } : {}),
+      ...(req.foregroundRect ? { foregroundRect: req.foregroundRect } : {}),
+      ...(req.includeRects ? { includeRects: req.includeRects } : {}),
+      ...(req.excludeRects ? { excludeRects: req.excludeRects } : {}),
+      ...(req.includeSplitPreview !== undefined ? { includeSplitPreview: req.includeSplitPreview } : {}),
+      splitOptions: {
+        ...(req.underlapRadiusPx !== undefined ? { underlapRadiusPx: req.underlapRadiusPx } : {}),
+        ...(req.enableInpainting !== undefined ? { enableInpainting: req.enableInpainting } : {}),
+      },
+    },
   };
 }
 
@@ -78,41 +120,38 @@ export function registerAutoRigIpcHandlers(deps: AutoRigIpcDependencies): () => 
   ipc.handle(autorigInvoke.prepareImage, async (event, rawRequest: unknown) => {
     requireMainSender(event, autorigInvoke.prepareImage.channel);
     const req = autorigInvoke.prepareImage.request.parse(rawRequest);
-    const draft = await deps.autoRigJobService.prepareImageRig({
-      projectRoot: req.projectRoot,
-      project: req.project,
-      sourceAssetId: req.sourceAssetId,
-      ...(req.characterId ? { characterId: req.characterId } : {}),
-      expectedRevision: req.expectedRevision,
-      options: {
-        ...(req.personIndex !== undefined ? { personIndex: req.personIndex } : {}),
-        ...(req.facing ? { facing: req.facing } : {}),
-        ...(req.template ? { template: req.template } : {}),
-        ...(req.alphaThreshold !== undefined ? { alphaThreshold: req.alphaThreshold } : {}),
-        ...(req.backgroundTolerance !== undefined ? { backgroundTolerance: req.backgroundTolerance } : {}),
-        ...(req.foregroundRect ? { foregroundRect: req.foregroundRect } : {}),
-        ...(req.includeRects ? { includeRects: req.includeRects } : {}),
-        ...(req.excludeRects ? { excludeRects: req.excludeRects } : {}),
-        ...(req.includeSplitPreview !== undefined ? { includeSplitPreview: req.includeSplitPreview } : {}),
-        splitOptions: {
-          ...(req.underlapRadiusPx !== undefined ? { underlapRadiusPx: req.underlapRadiusPx } : {}),
-          ...(req.enableInpainting !== undefined ? { enableInpainting: req.enableInpainting } : {}),
-        },
-      },
-    });
+    const draft = await deps.autoRigJobService.prepareImageRig(buildPrepareImageInput(req));
     return autorigInvoke.prepareImage.response.parse(summarizeDraft(draft));
+  });
+
+  ipc.handle(autorigInvoke.startImageJob, async (event, rawRequest: unknown) => {
+    requireMainSender(event, autorigInvoke.startImageJob.channel);
+    const req = autorigInvoke.startImageJob.request.parse(rawRequest);
+    const draft = deps.autoRigJobService.startImageRigJob(buildPrepareImageInput(req));
+    return autorigInvoke.startImageJob.response.parse(summarizeDraft(draft));
+  });
+
+  ipc.handle(autorigInvoke.retryJob, async (event, rawRequest: unknown) => {
+    requireMainSender(event, autorigInvoke.retryJob.channel);
+    const req = autorigInvoke.retryJob.request.parse(rawRequest);
+    const draft = deps.autoRigJobService.retryImageRigJob(req.draftId, req.project);
+    return autorigInvoke.retryJob.response.parse(summarizeDraft(draft));
   });
 
   ipc.handle(autorigInvoke.editDraft, async (event, rawRequest: unknown) => {
     requireMainSender(event, autorigInvoke.editDraft.channel);
     const req = autorigInvoke.editDraft.request.parse(rawRequest);
     const draft = deps.autoRigJobService.editDraft(req.draftId, {
+      ...(req.personIndex !== undefined ? { personIndex: req.personIndex } : {}),
       ...(req.jointEdits ? { jointEdits: req.jointEdits } : {}),
       ...(req.recomputeSplit !== undefined ? { recomputeSplit: req.recomputeSplit } : {}),
+      ...(req.regeneratePartSlot ? { regeneratePartSlot: req.regeneratePartSlot } : {}),
+      ...(req.restorePartSlot ? { restorePartSlot: req.restorePartSlot } : {}),
       splitOptions: {
         ...(req.underlapRadiusPx !== undefined ? { underlapRadiusPx: req.underlapRadiusPx } : {}),
         ...(req.enableInpainting !== undefined ? { enableInpainting: req.enableInpainting } : {}),
         ...(req.drawOrderOverrides ? { drawOrderOverrides: req.drawOrderOverrides } : {}),
+        ...(req.maskOverrides ? { maskOverrides: req.maskOverrides } : {}),
       },
     });
     return autorigInvoke.editDraft.response.parse(summarizeDraft(draft));
@@ -134,8 +173,39 @@ export function registerAutoRigIpcHandlers(deps: AutoRigIpcDependencies): () => 
       ...(req.characterName ? { characterName: req.characterName } : {}),
       ...(req.attachBitmapSkin !== undefined ? { attachBitmapSkin: req.attachBitmapSkin } : {}),
       ...(req.bitmapSkinMode ? { bitmapSkinMode: req.bitmapSkinMode } : {}),
+      ...(req.mode ? { mode: req.mode } : {}),
+      ...(req.operationId ? { operationId: req.operationId } : {}),
+      ...(req.forceNew !== undefined ? { forceNew: req.forceNew } : {}),
     });
-    return autorigInvoke.applyImage.response.parse(result);
+    return autorigInvoke.applyImage.response.parse({
+      project: result.project,
+      characterId: result.characterId,
+      primaryPartId: result.primaryPartId,
+      boneIds: [...result.boneIds],
+      plannedBones: result.plannedBones.map((b) => ({
+        key: b.key,
+        name: b.name,
+        ...(b.semanticSlot ? { semanticSlot: b.semanticSlot } : {}),
+        parentKey: b.parentKey,
+        ...(b.partId ? { partId: b.partId } : {}),
+        ...(b.existingBoneId ? { existingBoneId: b.existingBoneId } : {}),
+        restLocal: b.restLocal,
+        worldHead: b.worldHead,
+        worldTail: b.worldTail,
+        length: b.length,
+        ...(b.minDeg !== undefined ? { minDeg: b.minDeg } : {}),
+        ...(b.maxDeg !== undefined ? { maxDeg: b.maxDeg } : {}),
+        ...(b.inheritRotation !== undefined ? { inheritRotation: b.inheritRotation } : {}),
+        status: b.status,
+        confidence: b.confidence,
+        preserved: b.preserved,
+        ...(b.skipped !== undefined ? { skipped: b.skipped } : {}),
+      })),
+      mode: result.mode,
+      ...(result.skinId ? { skinId: result.skinId } : {}),
+      ...(result.generatedSkin ? { generatedSkin: result.generatedSkin } : {}),
+      ...(result.alreadyCommitted !== undefined ? { alreadyCommitted: result.alreadyCommitted } : {}),
+    });
   });
 
   ipc.handle(autorigInvoke.materializeSplit, async (event, rawRequest: unknown) => {
@@ -147,11 +217,57 @@ export function registerAutoRigIpcHandlers(deps: AutoRigIpcDependencies): () => 
       project: req.project,
       baseRevision: req.baseRevision,
       assetImportService: deps.assetImportService,
+      ...(req.openInstanceId !== undefined ? { openInstanceId: req.openInstanceId } : {}),
+      ...(deps.settleRecoveredSave ? { settleRecoveredSave: deps.settleRecoveredSave } : {}),
+      ...(req.operationId ? { operationId: req.operationId } : {}),
+      ...(req.forceNew !== undefined ? { forceNew: req.forceNew } : {}),
       ...(req.characterName ? { characterName: req.characterName } : {}),
       ...(req.extractOnly !== undefined ? { extractOnly: req.extractOnly } : {}),
       ...(req.bindSkeleton !== undefined ? { bindSkeleton: req.bindSkeleton } : {}),
     });
-    return autorigInvoke.materializeSplit.response.parse(result);
+    return autorigInvoke.materializeSplit.response.parse({
+      project: result.project,
+      savedRevision: result.savedRevision,
+      assetIds: [...result.assetIds],
+      ...(result.characterId ? { characterId: result.characterId } : {}),
+      ...(result.boneIds ? { boneIds: [...result.boneIds] } : {}),
+      ...(result.alreadyCommitted !== undefined ? { alreadyCommitted: result.alreadyCommitted } : {}),
+    });
+  });
+
+  ipc.handle(autorigInvoke.replaceSplitPart, async (event, rawRequest: unknown) => {
+    requireMainSender(event, autorigInvoke.replaceSplitPart.channel);
+    const req = autorigInvoke.replaceSplitPart.request.parse(rawRequest);
+    const result = await deps.autoRigJobService.regenerateAndReplaceSplitPart({
+      draftId: req.draftId,
+      projectRoot: req.projectRoot,
+      project: req.project,
+      baseRevision: req.baseRevision,
+      assetImportService: deps.assetImportService,
+      characterId: req.characterId,
+      partId: req.partId,
+      slot: req.slot,
+      ...(req.openInstanceId !== undefined ? { openInstanceId: req.openInstanceId } : {}),
+      ...(deps.settleRecoveredSave ? { settleRecoveredSave: deps.settleRecoveredSave } : {}),
+      ...(req.operationId ? { operationId: req.operationId } : {}),
+      ...(req.restoreOriginal !== undefined ? { restoreOriginal: req.restoreOriginal } : {}),
+      splitOptions: {
+        ...(req.underlapRadiusPx !== undefined ? { underlapRadiusPx: req.underlapRadiusPx } : {}),
+        ...(req.enableInpainting !== undefined ? { enableInpainting: req.enableInpainting } : {}),
+        ...(req.maskOverrides ? { maskOverrides: req.maskOverrides } : {}),
+      },
+    });
+    return autorigInvoke.replaceSplitPart.response.parse({
+      project: result.project,
+      savedRevision: result.savedRevision,
+      characterId: result.characterId,
+      partId: result.partId,
+      newAssetId: result.newAssetId,
+      ...(result.previousAssetId ? { previousAssetId: result.previousAssetId } : {}),
+      slot: result.slot,
+      inpaintedPixelCount: result.inpaintedPixelCount,
+      ...(result.alreadyCommitted !== undefined ? { alreadyCommitted: result.alreadyCommitted } : {}),
+    });
   });
 
   ipc.handle(autorigInvoke.generateBitmapSkin, async (event, rawRequest: unknown) => {
@@ -169,16 +285,24 @@ export function registerAutoRigIpcHandlers(deps: AutoRigIpcDependencies): () => 
         ...(req.rigidBoneIds ? { rigidBoneIds: req.rigidBoneIds } : {}),
       },
     });
-    return autorigInvoke.generateBitmapSkin.response.parse(result);
+    return autorigInvoke.generateBitmapSkin.response.parse({
+      project: result.project,
+      skin: result.skin,
+      skinId: result.skinId,
+      partId: result.partId,
+      sourceAssetId: result.sourceAssetId,
+      vertexCount: result.vertexCount,
+      triangleCount: result.triangleCount,
+    });
   });
 
   ipc.handle(autorigInvoke.cancelJob, async (event, rawRequest: unknown) => {
     requireMainSender(event, autorigInvoke.cancelJob.channel);
     const req = autorigInvoke.cancelJob.request.parse(rawRequest);
-    return autorigInvoke.cancelJob.response.parse(deps.autoRigJobService.cancelJob(req.jobId));
+    return autorigInvoke.cancelJob.response.parse(
+      deps.autoRigJobService.cancelJob(req.jobId),
+    );
   });
 
-  return () => {
-    ipc.dispose();
-  };
+  return () => ipc.dispose();
 }

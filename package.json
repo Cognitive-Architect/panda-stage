@@ -98,6 +98,7 @@
     "jszip": "3.10.1",
     "konva": "^10.3.0",
     "lucide-react": "^1.34.0",
+    "onnxruntime-node": "^1.31.1",
     "pako": "1.0.11",
     "react": "^19.2.7",
     "react-dom": "^19.2.7",

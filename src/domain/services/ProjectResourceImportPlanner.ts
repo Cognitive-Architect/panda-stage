@@ -1,4 +1,5 @@
 import type { UserMotionPreset } from '../models/userMotionPreset';
+import { BUILTIN_UNIVERSAL_MOTIONS } from '../universal-motion-library';
 import { characterFaceAndMouthPartIds } from '../character-part-animation';
 import type { ActionRecipe } from '../models/actionRecipe';
 import type { ReusableAnimationSegment } from '../models/reusableAnimationSegment';
@@ -51,7 +52,8 @@ export type ProjectResourceImportItemKind =
   | 'animation-segment'
   | 'motion-preset'
   | 'character-action'
-  | 'action-recipe';
+  | 'action-recipe'
+  | 'universal-motion';
 
 export interface ProjectResourceImportSelection {
   kind: ProjectResourceImportItemKind;
@@ -95,6 +97,7 @@ export interface ProjectResourceImportClosure {
   animationSegmentIds?: string[];
   motionPresetIds?: string[];
   actionRecipeIds?: string[];
+  universalMotionIds?: string[];
   /**
    * Source character IDs directly referenced by selected templates. These
    * characters are copied (never reused) because template clips and attachments
@@ -404,6 +407,7 @@ export function collectProjectResourceClosure(
   const collectedSegmentIds = new Set<string>();
   const collectedPresetIds = new Set<string>();
   const collectedRecipeIds = new Set<string>();
+  const collectedUniversalMotionIds = new Set<string>();
   const motionPresets = new Map((sourceProject.userMotionPresets ?? []).map(item => [item.id, item]));
   const actionRecipes = new Map((sourceProject.actionRecipes ?? []).map(item => [item.id, item]));
   const collectMotionPreset = (id: string, owner: string) => {
@@ -584,6 +588,18 @@ export function collectProjectResourceClosure(
         const visual = resolveCharacterPartVisualSource(part);
         if (visual.kind === 'image') collectAsset(visual.assetId, 'image', charLabel);
       }
+      // R010: Collect any project-level UniversalMotionAsset referenced by this Character's
+      // universalMotionMappings so cross-project import preserves independent universal motions!
+      for (const mapping of character.universalMotionMappings ?? []) {
+        const isBuiltin = BUILTIN_UNIVERSAL_MOTIONS.some(
+          (b) => b.id === mapping.universalMotionId || b.builtInKey === mapping.universalMotionId,
+        );
+        if (!isBuiltin) {
+          if (sourceProject.universalMotions?.some((m) => m.id === mapping.universalMotionId)) {
+            collectedUniversalMotionIds.add(mapping.universalMotionId);
+          }
+        }
+      }
       if (character.mode === 'adaptive-parts' && character.riglessAppearance) collectAsset(character.riglessAppearance.assetId, 'image', charLabel);
       if (character.mouthOpenAssetId) {
         collectAsset(character.mouthOpenAssetId, 'image', charLabel);
@@ -722,6 +738,13 @@ export function collectProjectResourceClosure(
       }
       collectedSegmentIds.add(segment.id);
       collectAnimation(source.id, `片段“${segment.name}”`);
+    } else if (selection.kind === 'universal-motion') {
+      const motion = sourceProject.universalMotions?.find((m) => m.id === selection.id);
+      if (!motion) {
+        issues.push(`所选通用动作不存在：${selection.id}`);
+        continue;
+      }
+      collectedUniversalMotionIds.add(motion.id);
     }
   }
 
@@ -735,6 +758,7 @@ export function collectProjectResourceClosure(
     ...(collectedSegmentIds.size ? { animationSegmentIds: [...collectedSegmentIds] } : {}),
     ...(collectedPresetIds.size ? { motionPresetIds: [...collectedPresetIds] } : {}),
     ...(collectedRecipeIds.size ? { actionRecipeIds: [...collectedRecipeIds] } : {}),
+    ...(collectedUniversalMotionIds.size ? { universalMotionIds: [...collectedUniversalMotionIds] } : {}),
     templateCharacterIds: [...collectedTemplateCharacterIds],
     assetIds: [...collectedAssets.keys()],
     animationIds: [...collectedAnimations.keys()],
@@ -857,6 +881,21 @@ export function buildProjectResourceImportCatalog(
       dependencyAnimationCount: 0, dependencyMotionPresetCount: dependencies.size, requiredTargetBindingCount,
       hasNameConflict: recipeNames.has(normalizeResourceName(recipe.name)), supported: !missing,
       ...(missing ? { reason: `引用的运动预设不存在：${missing}` } : {}) });
+  }
+  const targetUniversalMotionNames = new Set(
+    (targetProject.universalMotions ?? []).map((item) => normalizeResourceName(item.name)),
+  );
+  for (const motion of sourceProject.universalMotions ?? []) {
+    items.push({
+      id: motion.id,
+      kind: 'universal-motion',
+      name: motion.name,
+      dependencyAssetCount: 0,
+      dependencyAnimationCount: 0,
+      durationMs: motion.durationMs,
+      hasNameConflict: targetUniversalMotionNames.has(normalizeResourceName(motion.name)),
+      supported: true,
+    });
   }
 
   const segmentNames = new Set((targetProject.animationSegments ?? []).map(item => normalizeResourceName(item.name)));
@@ -1960,6 +1999,29 @@ export function buildImportedProjectCandidate(options: {
     });
 
   const borrowedOnlyPartIdMaps = new Map<string, Map<string, string>>();
+  // R010: Pre-allocate IDs & unique names for imported project-level UniversalMotionAssets
+  // so Character `universalMotionMappings` can remap cleanly onto them!
+  const importedUniversalMotions: NonNullable<Project['universalMotions']> = [];
+  const universalMotionIdMap = new Map<string, string>();
+  const occupiedUniversalMotionNames = new Set(
+    (targetProject.universalMotions ?? []).map((item) => normalizeResourceName(item.name)),
+  );
+  for (const motionId of closure.universalMotionIds ?? []) {
+    const sourceMotion = sourceProject.universalMotions?.find((item) => item.id === motionId);
+    if (!sourceMotion) continue;
+    const nextId = allocateId();
+    universalMotionIdMap.set(sourceMotion.id, nextId);
+    const allocatedName = allocateUniqueResourceName(sourceMotion.name, occupiedUniversalMotionNames).name;
+    const mappedSourceCharId = sourceMotion.sourceCharacterId
+      ? characterIdMap.get(sourceMotion.sourceCharacterId)
+      : undefined;
+    importedUniversalMotions.push({
+      ...structuredClone(sourceMotion),
+      id: nextId,
+      name: allocatedName,
+      ...(mappedSourceCharId ? { sourceCharacterId: mappedSourceCharId } : { sourceCharacterId: undefined }),
+    });
+  }
   const retainedOwners = new Set((sourceProject.shotTemplates ?? [])
     .filter(template => closure.shotTemplateIds.includes(template.id))
     .flatMap(template => [...retainedTemplateDefinitionOwners(template.snapshot)]));
@@ -2212,6 +2274,31 @@ export function buildImportedProjectCandidate(options: {
       };
       if (borrowedIds.size) borrowedOnlyPartIdMaps.set(character.id, borrowedIds);
 
+      // R010: Preserve & remap Character universalMotionMappings (both builtin:* and imported
+      // project-level UniversalMotionAssets, plus remapped generatedActionId and local bone rules).
+      const universalMotionMappings = character.universalMotionMappings?.flatMap((mapping) => {
+        const isBuiltin = BUILTIN_UNIVERSAL_MOTIONS.some(
+          (b) => b.id === mapping.universalMotionId || b.builtInKey === mapping.universalMotionId,
+        );
+        const mappedMotionId = isBuiltin
+          ? mapping.universalMotionId
+          : universalMotionIdMap.get(mapping.universalMotionId) ??
+            (targetProject.universalMotions?.some((m) => m.id === mapping.universalMotionId)
+              ? mapping.universalMotionId
+              : undefined);
+        if (!mappedMotionId) return [];
+        const mappedGenActionId = mapping.generatedActionId
+          ? actionIdMap.get(mapping.generatedActionId)
+          : undefined;
+        if (!mappedGenActionId) return [];
+        return [{
+          ...mapping,
+          universalMotionId: mappedMotionId,
+          generatedActionId: mappedGenActionId,
+          rules: mapping.rules.map((rule) => ({ ...rule })),
+        }];
+      });
+
       return {
         ...character,
         id: targetCharacterId,
@@ -2268,7 +2355,9 @@ export function buildImportedProjectCandidate(options: {
         ...(bindPose ? { bindPose } : {}),
         ...(vectorSkins ? { vectorSkins } : {}),
         ...(bitmapSkins ? { bitmapSkins } : {}),
-        universalMotionMappings: undefined,
+        ...(universalMotionMappings && universalMotionMappings.length > 0
+          ? { universalMotionMappings }
+          : { universalMotionMappings: undefined }),
         ...(retainedOwners.has(character.id) ? {
           ...(character.skins ? { skins: remapRetainedSkins(character, remapPartId,
             id => characterExpressionIdMaps.get(character.id)?.get(id) ?? id,
@@ -2563,23 +2652,13 @@ export function buildImportedProjectCandidate(options: {
 
   // Strip undefined optional fields cleanly before strict Zod parse.
   const cleanedCharacters = importedCharacters.map((character) => {
-    if (
-      character.mode === 'adaptive-parts' &&
-      character.motionMappings === undefined
-    ) {
-      const rest = { ...character };
-      delete rest.motionMappings;
-      // #1469 F2: a source Character whose whole action library was private
-      // must not keep its promoted copies through the spread above.
-      if (character.actions === undefined) delete rest.actions;
-      return rest;
+    const rest = { ...character };
+    if (rest.mode === 'adaptive-parts') {
+      if (rest.motionMappings === undefined) delete rest.motionMappings;
+      if (rest.universalMotionMappings === undefined) delete rest.universalMotionMappings;
     }
-    if (character.actions === undefined) {
-      const rest = { ...character };
-      delete rest.actions;
-      return rest;
-    }
-    return character;
+    if (rest.actions === undefined) delete rest.actions;
+    return rest;
   });
 
   const occupiedSegmentNames = new Set((targetProject.animationSegments ?? []).map(item => normalizeResourceName(item.name)));
@@ -2639,7 +2718,8 @@ export function buildImportedProjectCandidate(options: {
     importedVoiceProfiles.length > 0 ||
     importedSubtitleStyles.length > 0 ||
     createdShots.length > 0 || retainedTemplates.length > 0 || importedSegments.length > 0 ||
-    importedMotionPresets.length > 0 || importedActionRecipes.length > 0;
+    importedMotionPresets.length > 0 || importedActionRecipes.length > 0 ||
+    importedUniversalMotions.length > 0;
 
   const candidate = hasChanges
     ? ProjectSchema.parse({
@@ -2660,6 +2740,18 @@ export function buildImportedProjectCandidate(options: {
         ...(importedActionRecipes.length ? { actionRecipes: [...targetProject.actionRecipes ?? [], ...importedActionRecipes] } : {}),
         ...(importedSegments.length ? { animationSegments: [...targetProject.animationSegments ?? [], ...importedSegments] } : {}),
         ...(retainedTemplates.length ? { shotTemplates: [...targetProject.shotTemplates ?? [], ...retainedTemplates] } : {}),
+        ...(importedUniversalMotions.length
+          ? {
+              universalMotions: [
+                ...(targetProject.universalMotions ?? []),
+                ...importedUniversalMotions.map((m) => {
+                  const copy = { ...m };
+                  if (copy.sourceCharacterId === undefined) delete copy.sourceCharacterId;
+                  return copy;
+                }),
+              ],
+            }
+          : {}),
         updatedAt: updatedAtIso,
       })
     : targetProject;

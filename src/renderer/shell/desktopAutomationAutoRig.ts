@@ -4,13 +4,17 @@ import {
   batchRetargetUniversalMotion,
   captureUniversalMotion,
   CharacterBitmapSkinService,
+  convertSingleImageCharacterToAdaptiveParts,
   deleteUniversalMotion,
   listAllUniversalMotions,
+  mergePlannedBonesWithExistingSkeleton,
   planPartAutoRig,
   planUniversalMotionRetarget,
   ProjectSchema,
   resolveCharacterSemanticBoneSlots,
   suggestLoosePartsTemplateLayout,
+  type AdaptivePartsCharacter,
+  type AutoRigPlannedBone,
   type Project,
 } from '../../domain';
 import type { DesktopAutomationRendererRequest, DesktopAutomationResult } from '../../shared/desktop-automation-api';
@@ -221,7 +225,7 @@ export async function runDesktopAutoRigCommand(
         return { ok: true, data: { command: command.name, revision: current.revision, layout } };
       }
       if (!projectRoot) return fail('UNAVAILABLE', 'Project root path is unavailable.');
-      const draft = await window.pandaStage.autorig.prepareImage({
+      const preparePayload = {
         projectRoot,
         project: current.project,
         sourceAssetId: op.sourceAssetId,
@@ -238,7 +242,10 @@ export async function runDesktopAutoRigCommand(
         ...(op.includeSplitPreview !== undefined ? { includeSplitPreview: op.includeSplitPreview } : {}),
         ...(op.underlapRadiusPx !== undefined ? { underlapRadiusPx: op.underlapRadiusPx } : {}),
         ...(op.enableInpainting !== undefined ? { enableInpainting: op.enableInpainting } : {}),
-      });
+      };
+      const draft = op.asyncJob
+        ? await window.pandaStage.autorig.startImageJob(preparePayload)
+        : await window.pandaStage.autorig.prepareImage(preparePayload);
       return { ok: true, data: { command: command.name, revision: current.revision, draft } };
     }
 
@@ -249,14 +256,26 @@ export async function runDesktopAutoRigCommand(
 
     if (command.name === 'character.autorig.edit') {
       const op = command.operation;
+      if (op.kind === 'job-cancel') {
+        const res = await window.pandaStage.autorig.cancelJob({ jobId: op.jobId });
+        return { ok: true, data: { command: command.name, revision: current.revision, ...res } };
+      }
+      if (op.kind === 'job-retry') {
+        const draft = await window.pandaStage.autorig.retryJob({ draftId: op.draftId, project: current.project });
+        return { ok: true, data: { command: command.name, revision: current.revision, draft } };
+      }
       if (op.kind === 'draft') {
         const draft = await window.pandaStage.autorig.editDraft({
           draftId: op.draftId,
+          ...(op.personIndex !== undefined ? { personIndex: op.personIndex } : {}),
           ...(op.jointEdits ? { jointEdits: op.jointEdits } : {}),
           ...(op.recomputeSplit !== undefined ? { recomputeSplit: op.recomputeSplit } : {}),
           ...(op.underlapRadiusPx !== undefined ? { underlapRadiusPx: op.underlapRadiusPx } : {}),
           ...(op.enableInpainting !== undefined ? { enableInpainting: op.enableInpainting } : {}),
           ...(op.drawOrderOverrides ? { drawOrderOverrides: op.drawOrderOverrides } : {}),
+          ...(op.maskOverrides ? { maskOverrides: op.maskOverrides } : {}),
+          ...(op.regeneratePartSlot ? { regeneratePartSlot: op.regeneratePartSlot } : {}),
+          ...(op.restorePartSlot ? { restorePartSlot: op.restorePartSlot } : {}),
         });
         return { ok: true, data: { command: command.name, revision: current.revision, draft } };
       }
@@ -335,49 +354,181 @@ export async function runDesktopAutoRigCommand(
         return outcome(current.revision, { command: command.name, ...change.value });
       }
       if (op.kind === 'image-rig') {
+        const startInstanceId = editorProjectStore.getProjectInstanceId();
+        const startProjectId = current.project.id;
+        const startRevision = current.revision;
         const applied = await window.pandaStage.autorig.applyImage({
           draftId: op.draftId,
           project: current.project,
           ...(op.characterName ? { characterName: op.characterName } : {}),
           ...(op.attachBitmapSkin !== undefined ? { attachBitmapSkin: op.attachBitmapSkin } : {}),
           ...(op.bitmapSkinMode ? { bitmapSkinMode: op.bitmapSkinMode } : {}),
+          ...(op.mode ? { mode: op.mode } : {}),
+          ...(op.operationId ? { operationId: op.operationId } : {}),
+          ...(op.forceNew !== undefined ? { forceNew: op.forceNew } : {}),
         });
-        const change = editorProjectStore.editProjectWithResult(() => ({
-          project: applied.project,
-          label: '应用图片自动骨骼绑定',
-          value: {
-            characterId: applied.characterId,
-            primaryPartId: applied.primaryPartId,
-            boneIds: applied.boneIds,
-            ...(applied.skinId ? { skinId: applied.skinId } : {}),
-          },
-        }));
-        return outcome(current.revision, { command: command.name, ...change.value });
+        // R001: Verify active project/instance/revision STILL matches after await!
+        const live = editorProjectStore.getSnapshot();
+        const liveInstanceId = editorProjectStore.getProjectInstanceId();
+        if (!live || live.project.id !== startProjectId || liveInstanceId !== startInstanceId) {
+          return fail('STALE_SESSION', '工程已在操作期间关闭或切换，未写入过期结果。');
+        }
+        if (live.revision !== startRevision) {
+          return fail('REVISION_CONFLICT', '工程在自动绑定提交期间发生了变更，请重新读取最新修订后重试（草稿已保留）。');
+        }
+        if (applied.alreadyCommitted) {
+          return {
+            ok: true,
+            data: {
+              command: command.name,
+              revision: live.revision,
+              changed: false,
+              alreadyCommitted: true,
+              characterId: applied.characterId,
+              primaryPartId: applied.primaryPartId,
+              boneIds: applied.boneIds,
+              ...(applied.skinId ? { skinId: applied.skinId } : {}),
+            },
+          };
+        }
+        // Apply onto live project inside editProjectWithResult (never blindly replacing a diverged snapshot!)
+        const change = editorProjectStore.editProjectWithResult((latestProject) => {
+          let nextProj = latestProject;
+          const existingChar = nextProj.characters.find((c) => c.id === applied.characterId);
+          if (!existingChar) {
+            // New character was created from source image: insert cleanly from Main result
+            const createdChar = applied.project.characters.find((c) => c.id === applied.characterId);
+            const createdVoice = createdChar
+              ? applied.project.voiceProfiles.find((vp) => vp.id === createdChar.defaultVoiceProfileId)
+              : undefined;
+            if (!createdChar) {
+              throw new Error('未能定位新创建的角色记录。');
+            }
+            nextProj = ProjectSchema.parse({
+              ...nextProj,
+              updatedAt: new Date().toISOString(),
+              voiceProfiles: createdVoice && !nextProj.voiceProfiles.some((vp) => vp.id === createdVoice.id)
+                ? [...nextProj.voiceProfiles, createdVoice]
+                : nextProj.voiceProfiles,
+              characters: [...nextProj.characters, createdChar],
+            });
+          } else {
+            const converted = convertSingleImageCharacterToAdaptiveParts(nextProj, applied.characterId);
+            nextProj = converted.project;
+            const targetChar = nextProj.characters.find((c) => c.id === applied.characterId) as AdaptivePartsCharacter;
+            const merged = mergePlannedBonesWithExistingSkeleton(
+              targetChar,
+              applied.plannedBones as unknown as AutoRigPlannedBone[],
+              applied.mode,
+            );
+            nextProj = applyAutoRigPlan(nextProj, applied.characterId, merged.bones).project;
+            if (applied.generatedSkin) {
+              nextProj = bitmapSkinService.attachSkin(nextProj, applied.characterId, applied.generatedSkin);
+            }
+          }
+          return {
+            project: nextProj,
+            label: '应用图片自动骨骼绑定',
+            value: {
+              characterId: applied.characterId,
+              primaryPartId: applied.primaryPartId,
+              boneIds: applied.boneIds,
+              ...(applied.skinId ? { skinId: applied.skinId } : {}),
+            },
+          };
+        });
+        return outcome(startRevision, { command: command.name, ...change.value });
       }
       if (!projectRoot) return fail('UNAVAILABLE', 'Project root path is unavailable.');
-      const splitRes = await window.pandaStage.autorig.materializeSplit({
-        draftId: op.draftId,
+      const openInstanceId = editorProjectStore.getProjectInstanceId();
+      if (openInstanceId === null) return fail('UNAVAILABLE', 'No active project session instance.');
+      if (op.kind === 'part-replace') {
+        const lease = editorProjectStore.acquireProjectOperationLease({
+          projectRoot,
+          projectId: current.project.id,
+          revision: current.revision,
+          openInstanceId,
+        });
+        try {
+          const replaced = await window.pandaStage.autorig.replaceSplitPart({
+            draftId: op.draftId,
+            projectRoot,
+            project: current.project,
+            baseRevision: lease.revision,
+            openInstanceId: lease.openInstanceId,
+            characterId: op.characterId,
+            partId: op.partId,
+            slot: op.slot,
+            ...(op.operationId ? { operationId: op.operationId } : {}),
+            ...(op.underlapRadiusPx !== undefined ? { underlapRadiusPx: op.underlapRadiusPx } : {}),
+            ...(op.enableInpainting !== undefined ? { enableInpainting: op.enableInpainting } : {}),
+            ...(op.maskOverrides ? { maskOverrides: op.maskOverrides } : {}),
+            ...(op.restoreOriginal !== undefined ? { restoreOriginal: op.restoreOriginal } : {}),
+          });
+          if (!replaced.alreadyCommitted) {
+            editorProjectStore.acceptSavedProjectCommand(lease, replaced.project, replaced.savedRevision, '单部件重生成与换源');
+          }
+          return outcome(current.revision, {
+            command: command.name,
+            characterId: replaced.characterId,
+            partId: replaced.partId,
+            newAssetId: replaced.newAssetId,
+            ...(replaced.previousAssetId ? { previousAssetId: replaced.previousAssetId } : {}),
+            slot: replaced.slot,
+            inpaintedPixelCount: replaced.inpaintedPixelCount,
+            savedRevision: replaced.savedRevision,
+            ...(replaced.alreadyCommitted ? { alreadyCommitted: true } : {}),
+          });
+        } finally {
+          editorProjectStore.releaseProjectOperationLease(lease);
+        }
+      }
+      // R001 + R002 + R003: Single atomic disk + store transaction via ProjectOperationLease!
+      const lease = editorProjectStore.acquireProjectOperationLease({
         projectRoot,
-        project: current.project,
-        baseRevision: current.revision,
-        ...(op.characterName ? { characterName: op.characterName } : {}),
-        ...(op.extractOnly !== undefined ? { extractOnly: op.extractOnly } : {}),
-        ...(op.bindSkeleton !== undefined ? { bindSkeleton: op.bindSkeleton } : {}),
+        projectId: current.project.id,
+        revision: current.revision,
+        openInstanceId,
       });
-      const change = editorProjectStore.editProjectWithResult(() => ({
-        project: splitRes.project,
-        label: op.extractOnly ? '提取独立部件素材' : '应用自动拆件与骨骼绑定',
-        value: {
+      try {
+        const splitRes = await window.pandaStage.autorig.materializeSplit({
+          draftId: op.draftId,
+          projectRoot,
+          project: current.project,
+          baseRevision: lease.revision,
+          openInstanceId: lease.openInstanceId,
+          ...(op.operationId ? { operationId: op.operationId } : {}),
+          ...(op.forceNew !== undefined ? { forceNew: op.forceNew } : {}),
+          ...(op.characterName ? { characterName: op.characterName } : {}),
+          ...(op.extractOnly !== undefined ? { extractOnly: op.extractOnly } : {}),
+          ...(op.bindSkeleton !== undefined ? { bindSkeleton: op.bindSkeleton } : {}),
+        });
+        if (!splitRes.alreadyCommitted) {
+          editorProjectStore.acceptSavedProjectCommand(
+            lease,
+            splitRes.project,
+            splitRes.savedRevision,
+            op.extractOnly ? '提取独立部件素材' : '应用自动拆件与骨骼绑定',
+          );
+        }
+        return outcome(current.revision, {
+          command: command.name,
           assetIds: splitRes.assetIds,
+          savedRevision: splitRes.savedRevision,
           ...(splitRes.characterId ? { characterId: splitRes.characterId } : {}),
           ...(splitRes.boneIds ? { boneIds: splitRes.boneIds } : {}),
-        },
-      }));
-      return outcome(current.revision, { command: command.name, ...change.value });
+          ...(splitRes.alreadyCommitted ? { alreadyCommitted: true } : {}),
+        });
+      } finally {
+        editorProjectStore.releaseProjectOperationLease(lease);
+      }
     }
 
     if (command.name === 'character.skin.mesh.generate') {
       if (!projectRoot) return fail('UNAVAILABLE', 'Project root path is unavailable.');
+      const startInstanceId = editorProjectStore.getProjectInstanceId();
+      const startProjectId = current.project.id;
+      const startRevision = current.revision;
       const res = await window.pandaStage.autorig.generateBitmapSkin({
         projectRoot,
         project: current.project,
@@ -388,8 +539,17 @@ export async function runDesktopAutoRigCommand(
         ...(command.jointRefineRadiusPx !== undefined ? { jointRefineRadiusPx: command.jointRefineRadiusPx } : {}),
         ...(command.rigidBoneIds ? { rigidBoneIds: command.rigidBoneIds } : {}),
       });
-      const change = editorProjectStore.editProjectWithResult(() => ({
-        project: res.project,
+      // R001: Verify active project/instance/revision STILL matches, then attach pure `skin` onto live project!
+      const live = editorProjectStore.getSnapshot();
+      const liveInstanceId = editorProjectStore.getProjectInstanceId();
+      if (!live || live.project.id !== startProjectId || liveInstanceId !== startInstanceId) {
+        return fail('STALE_SESSION', '工程已在生成蒙皮网格期间关闭或切换，未写入过期结果。');
+      }
+      if (live.revision !== startRevision) {
+        return fail('REVISION_CONFLICT', '工程在生成蒙皮网格期间发生了变更，请重新读取最新修订后重试。');
+      }
+      const change = editorProjectStore.editProjectWithResult((latestProject) => ({
+        project: bitmapSkinService.attachSkin(latestProject, command.characterId, res.skin),
         label: '生成位图蒙皮网格与权重',
         value: {
           characterId: command.characterId,
@@ -399,7 +559,7 @@ export async function runDesktopAutoRigCommand(
           triangleCount: res.triangleCount,
         },
       }));
-      return outcome(current.revision, { command: command.name, ...change.value });
+      return outcome(startRevision, { command: command.name, ...change.value });
     }
 
     if (command.name === 'motion.universal.capture') {

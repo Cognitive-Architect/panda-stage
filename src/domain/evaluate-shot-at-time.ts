@@ -150,6 +150,8 @@ export interface EvaluatedLayer {
     loopIndex: number;
     holding: boolean;
     mapping: CharacterActionSourceMapping;
+    /** R006: Full NLA-mixed Part values across overlapping/masked/blended layered action segments. */
+    mixedPartValues?: EvaluatedAnimationValue[];
   };
   talkingAnimationElapsedMs?: number | 'rest';
   /** Transient source-canvas projection for a formal animation instance. */
@@ -1076,10 +1078,11 @@ export function evaluateShotAtTime(
       const hasControllerDrivenBone = Boolean(
         controllerComposition?.values.some((entry) => entry.target.kind === 'character-bone'),
       );
-      // V5 / #1522: Evaluate overlapping NLA layered character action segments
-      // (including boneTracks, body masks, override/additive blends, and fades).
+      // V5 / R006: Evaluate overlapping/blended NLA layered character action segments
+      // across BOTH Part tracks AND Bone tracks (even for pure-Part characters without bones!).
       let actionMixedBoneValues: EvaluatedAnimationValue[] | undefined;
-      if (character?.mode === 'adaptive-parts' && (character.bones?.length ?? 0) > 0) {
+      let actionMixedPartValues: EvaluatedAnimationValue[] | undefined;
+      if (character?.mode === 'adaptive-parts') {
         const activeLayeredSegments: CharacterActionMixSegment[] = [];
         for (const ev of layerEvents) {
           if (ev.type !== 'character-action') continue;
@@ -1106,15 +1109,33 @@ export function evaluateShotAtTime(
           });
         }
         const hasBoneActionTracks = activeLayeredSegments.some((seg) => (seg.action.boneTracks?.length ?? 0) > 0);
-        if (hasBoneActionTracks) {
+        const hasPartActionTracks = activeLayeredSegments.some((seg) => seg.action.tracks.length > 0);
+        const requiresNlaPartMix =
+          hasPartActionTracks &&
+          (activeLayeredSegments.length > 1 ||
+            activeLayeredSegments.some(
+              (seg) =>
+                seg.weight < 1 ||
+                seg.blendMode === 'additive' ||
+                seg.mask !== undefined ||
+                seg.amplitudeScale !== undefined ||
+                seg.directionSign !== undefined,
+            ));
+        if ((hasBoneActionTracks && (character.bones?.length ?? 0) > 0) || requiresNlaPartMix) {
           const mixed = mixCharacterActionSegments({
             layerId: layer.id,
             character,
             segments: activeLayeredSegments,
             baseValues: animationValues ?? [],
           });
-          const boneOnly = mixed.values.filter((v) => v.target.kind === 'character-bone');
-          if (boneOnly.length > 0) actionMixedBoneValues = boneOnly;
+          if (hasBoneActionTracks && (character.bones?.length ?? 0) > 0) {
+            const boneOnly = mixed.values.filter((v) => v.target.kind === 'character-bone');
+            if (boneOnly.length > 0) actionMixedBoneValues = boneOnly;
+          }
+          if (requiresNlaPartMix) {
+            const partOnly = mixed.values.filter((v) => v.target.kind === 'character-part');
+            if (partOnly.length > 0) actionMixedPartValues = partOnly;
+          }
         }
       }
 
@@ -1192,7 +1213,14 @@ export function evaluateShotAtTime(
             ? preTrack.currentExpressionId
             : controllerComposition?.expressionId ?? preTrack.currentExpressionId,
         ...(activeCharacterAction ? { characterAction: activeCharacterAction } : {}),
-        ...(layeredCharacterAction ? { layeredCharacterAction } : {}),
+        ...(layeredCharacterAction
+          ? {
+              layeredCharacterAction: {
+                ...layeredCharacterAction,
+                ...(actionMixedPartValues ? { mixedPartValues: actionMixedPartValues } : {}),
+              },
+            }
+          : {}),
         mouthOverrideAssetId: mouthOpenOverride?.mouthOverrideAssetId ?? null,
         ...(mouthOpenOverride?.mouthOpen ? { mouthOpen: true } : {}),
         ...(actionFrame && actionAnimation

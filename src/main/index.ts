@@ -689,6 +689,8 @@ async function initialize(): Promise<void> {
     getMainWindow: () => mainWindow,
     autoRigJobService,
     assetImportService,
+    settleRecoveredSave: (root, saved, baseRevision, openInstanceId) =>
+      autosaveService?.settleRecoveredFormalSave(root, saved, baseRevision, openInstanceId) ?? false,
   });
   const thumbnailCache = new CacheService();
   const thumbnailGenerator = new FFmpegThumbnailGenerator(mediaTools.ffmpegPath);

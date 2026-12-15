@@ -814,7 +814,12 @@ export function recognizeImageSkeleton(
   const legR = traceLegBranch(rightViewerDir);
 
   // Optionally fuse local ONNX COCO-17 keypoints if provided by LocalOnnxRuntimeService.
+  // Guard keypoints against the selected person's bounding box so stylized/cartoon drawings
+  // never have a bone pulled outside the character's foreground silhouette.
   const mk = options.modelKeypoints;
+  const marginX = Math.max(12, b.width * 0.12);
+  const marginY = Math.max(12, b.height * 0.12);
+  let fusedModelKeypointCount = 0;
   const fuse = (
     fallback: AutoRigPoint,
     modelKey: string,
@@ -822,7 +827,17 @@ export function recognizeImageSkeleton(
     fallbackConf: number,
   ): { point: AutoRigPoint; status: AutoRigJointStatus; confidence: number } => {
     const kp = mk?.[modelKey];
-    if (kp && kp.confidence >= 0.35 && Number.isFinite(kp.x) && Number.isFinite(kp.y)) {
+    if (
+      kp &&
+      kp.confidence >= 0.35 &&
+      Number.isFinite(kp.x) &&
+      Number.isFinite(kp.y) &&
+      kp.x >= b.minX - marginX &&
+      kp.x <= b.maxX + marginX &&
+      kp.y >= b.minY - marginY &&
+      kp.y <= b.maxY + marginY
+    ) {
+      fusedModelKeypointCount += 1;
       return { point: { x: kp.x, y: kp.y }, status: 'detected', confidence: kp.confidence };
     }
     return { point: fallback, status: fallbackStatus, confidence: fallbackConf };
@@ -938,7 +953,7 @@ export function recognizeImageSkeleton(
     width: image.width,
     height: image.height,
     hasTransparency: extracted.hasTransparency,
-    backend: mk && Object.keys(mk).length > 0 ? 'onnx+silhouette' : 'silhouette-cv',
+    backend: mk && Object.keys(mk).length > 0 && fusedModelKeypointCount > 0 ? 'onnx+silhouette' : 'silhouette-cv',
     detectedPersons: persons,
     selectedPersonIndex,
     selectedBounds: b,

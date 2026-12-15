@@ -2115,11 +2115,19 @@ export function resolveLayerVisualParts(
       if (target.kind === 'character-part' && target.layerId === layer.id) setEvaluatedAppearance(target.partId, property, value);
     }
     if (layeredAction) {
-      for (const track of layeredAction.action.tracks) {
-        if (track.property !== 'appearance.opacity' && track.property !== 'appearance.visible') continue;
-        const sampleTimeMs = track.property === 'appearance.visible'
-          ? layeredAction.visibilityTimeMs ?? layeredAction.localTimeMs : layeredAction.localTimeMs;
-        setEvaluatedAppearance(track.partId, track.property, evaluateAnimationTrackAtTime(track, sampleTimeMs));
+      if (layeredAction.mixedPartValues && layeredAction.mixedPartValues.length > 0) {
+        for (const evaluatedValue of layeredAction.mixedPartValues) {
+          if (evaluatedValue.target.kind === 'character-part' && evaluatedValue.target.layerId === layer.id) {
+            setEvaluatedAppearance(evaluatedValue.target.partId, evaluatedValue.property, evaluatedValue.value);
+          }
+        }
+      } else {
+        for (const track of layeredAction.action.tracks) {
+          if (track.property !== 'appearance.opacity' && track.property !== 'appearance.visible') continue;
+          const sampleTimeMs = track.property === 'appearance.visible'
+            ? layeredAction.visibilityTimeMs ?? layeredAction.localTimeMs : layeredAction.localTimeMs;
+          setEvaluatedAppearance(track.partId, track.property, evaluateAnimationTrackAtTime(track, sampleTimeMs));
+        }
       }
     }
     if (appearanceByPart.size) {

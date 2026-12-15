@@ -18,6 +18,7 @@ import {
 } from '../character-bone-pose';
 import {
   inferSemanticSlotFromName,
+  resolveCharacterSemanticBoneSlots,
   semanticSlotFromC02Role,
   semanticSlotLabel,
   type CharacterSemanticSlot,
@@ -915,6 +916,302 @@ export function suggestLoosePartsTemplateLayout(
   });
 }
 
+/**
+ * R004: Recomputes `parentKey` (re-parenting across skipped ancestors while keeping a
+ * valid single-root tree), `length`, and parent-relative `restLocal` (`x`, `y`,
+ * `rotationDeg`) top-down from every bone's character-space `worldHead` and `worldTail`.
+ *
+ * Ensures editing ANY joint (root, shoulder, elbow, knee, or skipping intermediate bones)
+ * propagates exact `restLocal` coordinates to the edited bone AND every descendant so
+ * draft preview, formal bone tree, bitmap skinning, and part splitting stay 100% aligned.
+ */
+export function recomputePlannedBonesHierarchy(
+  plannedBones: readonly AutoRigPlannedBone[],
+): AutoRigPlannedBone[] {
+  if (plannedBones.length === 0) return [];
+
+  const byKey = new Map<string, AutoRigPlannedBone>(
+    plannedBones.map((bone) => [bone.key, bone] as const),
+  );
+
+  // 1. Resolve effective active parentKey for every active bone (walking past skipped ancestors)
+  const effectiveParentByKey = new Map<string, string | null>();
+  const activeKeys: string[] = [];
+  for (const bone of plannedBones) {
+    if (bone.skipped) continue;
+    activeKeys.push(bone.key);
+    let cursor = bone.parentKey;
+    const visited = new Set<string>([bone.key]);
+    while (cursor !== null) {
+      if (visited.has(cursor)) {
+        cursor = null;
+        break;
+      }
+      visited.add(cursor);
+      const candidate = byKey.get(cursor);
+      if (!candidate) {
+        cursor = null;
+        break;
+      }
+      if (!candidate.skipped) break;
+      cursor = candidate.parentKey;
+    }
+    effectiveParentByKey.set(bone.key, cursor);
+  }
+
+  // Enforce a valid single-root tree among active bones
+  const activeRoots = activeKeys.filter((key) => effectiveParentByKey.get(key) === null);
+  const primaryRootKey: string | null = activeRoots[0] ?? activeKeys[0] ?? null;
+  if (primaryRootKey !== null) {
+    effectiveParentByKey.set(primaryRootKey, null);
+    for (const rootKey of activeRoots.slice(1)) {
+      effectiveParentByKey.set(rootKey, primaryRootKey);
+    }
+  }
+
+  // 2. Topological parent-before-child order so every parent world transform is ready
+  const orderedActive: string[] = [];
+  const placed = new Set<string>();
+  const visit = (key: string, trail: Set<string>) => {
+    if (placed.has(key)) return;
+    if (trail.has(key)) {
+      // Break accidental cycle safely onto primary root
+      if (key !== primaryRootKey) effectiveParentByKey.set(key, primaryRootKey);
+      return;
+    }
+    trail.add(key);
+    const parentKey = effectiveParentByKey.get(key) ?? null;
+    if (parentKey !== null && effectiveParentByKey.has(parentKey)) {
+      visit(parentKey, trail);
+    }
+    trail.delete(key);
+    if (!placed.has(key)) {
+      placed.add(key);
+      orderedActive.push(key);
+    }
+  };
+  for (const key of activeKeys) {
+    visit(key, new Set<string>());
+  }
+
+  // 3. Compute exact character-space world matrix for each active bone and derive restLocal
+  const worldByKey = new Map<string, AffineMatrix2D>();
+  const updatedByKey = new Map<string, AutoRigPlannedBone>();
+
+  const normalizeAngleDeg = (deg: number): number => {
+    let a = ((deg + 180) % 360 + 360) % 360 - 180;
+    if (a === -180) a = 180;
+    return Number.isFinite(a) ? a : 0;
+  };
+
+  for (const key of orderedActive) {
+    const bone = byKey.get(key)!;
+    const parentKey = effectiveParentByKey.get(key) ?? null;
+    const dx = bone.worldTail.x - bone.worldHead.x;
+    const dy = bone.worldTail.y - bone.worldHead.y;
+    const length = Math.max(4, Math.hypot(dx, dy));
+    const worldAngleRad = Math.hypot(dx, dy) > 1e-6 ? Math.atan2(dy, dx) : 0;
+    const cos = Math.cos(worldAngleRad);
+    const sin = Math.sin(worldAngleRad);
+    const worldMatrix: AffineMatrix2D = {
+      a: cos,
+      b: sin,
+      c: -sin,
+      d: cos,
+      tx: bone.worldHead.x,
+      ty: bone.worldHead.y,
+    };
+    worldByKey.set(key, worldMatrix);
+
+    let restLocal: CharacterBoneRestLocal;
+    if (parentKey === null) {
+      restLocal = {
+        x: bone.worldHead.x,
+        y: bone.worldHead.y,
+        rotationDeg: normalizeAngleDeg((worldAngleRad * 180) / Math.PI),
+      };
+    } else {
+      const parentWorld = worldByKey.get(parentKey);
+      const invParent = parentWorld ? invertAffineMatrix(parentWorld) : null;
+      if (invParent) {
+        const local = multiplyAffineMatrices(invParent, worldMatrix);
+        restLocal = {
+          x: local.tx,
+          y: local.ty,
+          rotationDeg: normalizeAngleDeg((Math.atan2(local.b, local.a) * 180) / Math.PI),
+        };
+      } else {
+        restLocal = {
+          x: bone.worldHead.x,
+          y: bone.worldHead.y,
+          rotationDeg: normalizeAngleDeg((worldAngleRad * 180) / Math.PI),
+        };
+      }
+    }
+
+    updatedByKey.set(key, {
+      ...bone,
+      parentKey,
+      length,
+      restLocal,
+    });
+  }
+
+  return plannedBones.map((bone) => updatedByKey.get(bone.key) ?? bone);
+}
+
+/**
+ * R005: Merges an incoming planned skeleton (e.g. from V2 image recognition) with an
+ * existing AdaptivePartsCharacter skeleton, honoring `supplement` (default: preserves
+ * existing Bone IDs, manual joints, part bindings, bindPose, skins & actions) vs
+ * `rebind` (reuses matching semanticSlot Bone IDs while replacing geometry/structure).
+ */
+export function mergePlannedBonesWithExistingSkeleton(
+  character: AdaptivePartsCharacter,
+  incomingBones: readonly AutoRigPlannedBone[],
+  mode: AutoRigApplyMode = 'supplement',
+): {
+  readonly bones: AutoRigPlannedBone[];
+  readonly reusedBoneIds: readonly string[];
+} {
+  const existingBones = character.bones ?? [];
+  if (existingBones.length === 0) {
+    return {
+      bones: recomputePlannedBonesHierarchy(incomingBones),
+      reusedBoneIds: [],
+    };
+  }
+
+  const slotMap = resolveCharacterSemanticBoneSlots(character);
+  const existingBySlot = new Map<CharacterSemanticSlot, CharacterBone>();
+  for (const bone of existingBones) {
+    const slot = bone.semanticSlot ?? slotMap.get(bone.id)?.slot;
+    if (slot && !existingBySlot.has(slot)) {
+      existingBySlot.set(slot, bone);
+    }
+  }
+
+  const tree = resolveCharacterBoneTree(character);
+  const existingRestWorld = tree.ok
+    ? characterBoneWorldRestTransforms(tree)
+    : new Map<string, AffineMatrix2D>();
+  const existingKeyByBoneId = new Map<string, string>();
+  for (const bone of existingBones) {
+    const slot = bone.semanticSlot ?? slotMap.get(bone.id)?.slot;
+    existingKeyByBoneId.set(bone.id, slot ?? `existing:${bone.id}`);
+  }
+
+  const reusedBoneIds: string[] = [];
+
+  if (mode === 'rebind') {
+    const matched = incomingBones.map((bone) => {
+      if (bone.existingBoneId) {
+        reusedBoneIds.push(bone.existingBoneId);
+        return bone;
+      }
+      const existing = bone.semanticSlot ? existingBySlot.get(bone.semanticSlot) : undefined;
+      if (!existing) return bone;
+      reusedBoneIds.push(existing.id);
+      return {
+        ...bone,
+        existingBoneId: existing.id,
+        ...(bone.partId === undefined && existing.partId ? { partId: existing.partId } : {}),
+        ...(bone.minDeg === undefined && existing.minDeg !== undefined ? { minDeg: existing.minDeg } : {}),
+        ...(bone.maxDeg === undefined && existing.maxDeg !== undefined ? { maxDeg: existing.maxDeg } : {}),
+      };
+    });
+    return {
+      bones: recomputePlannedBonesHierarchy(matched),
+      reusedBoneIds,
+    };
+  }
+
+  // Default `supplement` mode: keep EVERY existing bone (exact ID, geometry, partId, limits),
+  // updating only joints explicitly edited as `status: 'manual'` in the incoming draft,
+  // and append only genuinely missing semantic slots wired onto existing ancestors!
+  const incomingBySlot = new Map<CharacterSemanticSlot, AutoRigPlannedBone>();
+  for (const bone of incomingBones) {
+    if (!bone.skipped && bone.semanticSlot && !incomingBySlot.has(bone.semanticSlot)) {
+      incomingBySlot.set(bone.semanticSlot, bone);
+    }
+  }
+
+  const merged: AutoRigPlannedBone[] = [];
+  const usedSlots = new Set<CharacterSemanticSlot>();
+  const keyBySlot = new Map<CharacterSemanticSlot, string>();
+
+  for (const bone of existingBones) {
+    const slot = bone.semanticSlot ?? slotMap.get(bone.id)?.slot;
+    const key = existingKeyByBoneId.get(bone.id)!;
+    const parentKey = bone.parentBoneId ? (existingKeyByBoneId.get(bone.parentBoneId) ?? null) : null;
+    const rw = existingRestWorld?.get(bone.id) ?? { a: 1, b: 0, c: 0, d: 1, tx: bone.restLocal.x, ty: bone.restLocal.y };
+    const len = bone.length ?? 24;
+    const worldHead = { x: rw.tx, y: rw.ty };
+    const worldTail = { x: rw.tx + rw.a * len, y: rw.ty + rw.b * len };
+    const manualIncoming = slot ? incomingBySlot.get(slot) : undefined;
+    const applyManualOverride = manualIncoming?.status === 'manual';
+
+    if (slot) {
+      usedSlots.add(slot);
+      keyBySlot.set(slot, key);
+    }
+    reusedBoneIds.push(bone.id);
+
+    merged.push({
+      key,
+      name: applyManualOverride ? manualIncoming!.name : (bone.name ?? (slot ? semanticSlotLabel(slot) : '骨骼')),
+      ...(slot ? { semanticSlot: slot } : {}),
+      parentKey,
+      ...(bone.partId ? { partId: bone.partId } : {}),
+      existingBoneId: bone.id,
+      restLocal: { ...bone.restLocal },
+      worldHead: applyManualOverride ? manualIncoming!.worldHead : worldHead,
+      worldTail: applyManualOverride ? manualIncoming!.worldTail : worldTail,
+      length: applyManualOverride ? manualIncoming!.length : len,
+      ...(bone.minDeg !== undefined ? { minDeg: bone.minDeg } : {}),
+      ...(bone.maxDeg !== undefined ? { maxDeg: bone.maxDeg } : {}),
+      ...(bone.inheritRotation !== undefined ? { inheritRotation: bone.inheritRotation } : {}),
+      status: applyManualOverride ? 'manual' : (bone.rigMeta?.origin === 'inferred' ? 'inferred' : 'detected'),
+      confidence: applyManualOverride ? 1 : (bone.rigMeta?.confidence ?? 1),
+      preserved: true,
+    });
+  }
+
+  // Append missing incoming bones wired to existing parent slot if present
+  const existingRootKey = merged.find((b) => b.parentKey === null)?.key ?? merged[0]?.key ?? null;
+  const incomingKeyToMergedKey = new Map<string, string>();
+  for (const bone of incomingBones) {
+    if (bone.semanticSlot && keyBySlot.has(bone.semanticSlot)) {
+      incomingKeyToMergedKey.set(bone.key, keyBySlot.get(bone.semanticSlot)!);
+    } else {
+      incomingKeyToMergedKey.set(bone.key, bone.key);
+    }
+  }
+
+  for (const bone of incomingBones) {
+    if (bone.skipped) continue;
+    if (bone.semanticSlot && usedSlots.has(bone.semanticSlot)) continue;
+    const mappedParentKey = bone.parentKey === null
+      ? existingRootKey
+      : (incomingKeyToMergedKey.get(bone.parentKey) ?? existingRootKey);
+    merged.push({
+      ...bone,
+      parentKey: mappedParentKey,
+      existingBoneId: undefined,
+      preserved: false,
+    });
+    if (bone.semanticSlot) {
+      usedSlots.add(bone.semanticSlot);
+      keyBySlot.set(bone.semanticSlot, bone.key);
+    }
+  }
+
+  return {
+    bones: recomputePlannedBonesHierarchy(merged),
+    reusedBoneIds,
+  };
+}
+
 export interface ApplyAutoRigPlanResult {
   readonly project: Project;
   readonly characterId: string;
@@ -943,7 +1240,8 @@ export function applyAutoRigPlan(
   if (!character || character.mode !== 'adaptive-parts') {
     throw new Error('目标角色必须是分件角色（Adaptive Parts Character）。');
   }
-  const activePlanned = plannedBones.filter((b) => !b.skipped);
+  const normalizedPlanned = recomputePlannedBonesHierarchy(plannedBones);
+  const activePlanned = normalizedPlanned.filter((b) => !b.skipped);
   if (activePlanned.length === 0) {
     throw new Error('自动绑定计划中没有可生成的骨骼。');
   }
@@ -1024,13 +1322,24 @@ export function applyAutoRigPlan(
     if (!finalBoneIds.has(key)) delete nextBindPose[key];
   }
 
-  // Prune any dangling actions/bodyPoses/skins pointing to bones removed during explicit rebind.
+  // Prune any dangling actions/bodyPoses/skins pointing to bones removed during explicit rebind,
+  // and track removed action IDs so shot timelineEvents/mappings stay strictly valid (R005).
+  const removedActionIds = new Set<string>();
   const nextActions = character.actions?.flatMap((action) => {
     if (!('kind' in action) || !action.boneTracks?.length) return [action];
     const keptTracks = action.boneTracks.filter((t) => finalBoneIds.has(t.boneId));
-    if (keptTracks.length === 0 && action.tracks.length === 0) return [];
+    if (keptTracks.length === 0 && action.tracks.length === 0) {
+      removedActionIds.add(action.id);
+      return [];
+    }
     return [{ ...action, ...(keptTracks.length > 0 ? { boneTracks: keptTracks } : { boneTracks: undefined }) }];
   });
+  const nextMotionMappings = character.motionMappings?.filter(
+    (m) => !removedActionIds.has(m.generatedActionId),
+  );
+  const nextUniversalMappings = character.universalMotionMappings?.filter(
+    (m) => !m.generatedActionId || !removedActionIds.has(m.generatedActionId),
+  );
   const nextBodyPoses = character.bodyPoses?.flatMap((pose) => {
     if (!pose.bones?.length) return [pose];
     const kept = pose.bones.filter((entry) => finalBoneIds.has(entry.boneId));
@@ -1061,41 +1370,67 @@ export function applyAutoRigPlan(
     bones: finalBones,
     bindPose: nextBindPose,
     ...(character.actions ? { actions: nextActions?.length ? nextActions : undefined } : {}),
+    ...(character.motionMappings ? { motionMappings: nextMotionMappings?.length ? nextMotionMappings : undefined } : {}),
+    ...(character.universalMotionMappings
+      ? { universalMotionMappings: nextUniversalMappings?.length ? nextUniversalMappings : undefined }
+      : {}),
     ...(character.bodyPoses ? { bodyPoses: nextBodyPoses?.length ? nextBodyPoses : undefined } : {}),
     ...(character.vectorSkins ? { vectorSkins: nextVectorSkins?.length ? nextVectorSkins : undefined } : {}),
     ...(character.bitmapSkins ? { bitmapSkins: nextBitmapSkins?.length ? nextBitmapSkins : undefined } : {}),
   });
 
-  // Also prune stale bone tracks / locks / base poses on layers referencing removed bones
-  const nextShots = project.shots.map((shot) => ({
-    ...shot,
-    layers: shot.layers.map((layer) => {
-      if (layer.source.kind !== 'character' || layer.source.characterId !== characterId) return layer;
-      const nextLocks = layer.endEffectorLocks?.filter((l) => finalBoneIds.has(l.boneId));
-      const nextBase = layer.characterBoneBasePose
-        ? Object.fromEntries(Object.entries(layer.characterBoneBasePose).filter(([id]) => finalBoneIds.has(id)))
-        : undefined;
-      const nextShotMotion = layer.shotMotion
-        ? {
-            ...layer.shotMotion,
-            tracks: layer.shotMotion.tracks.filter(
-              (t) => t.target.kind !== 'character-bone' || finalBoneIds.has(t.target.boneId),
-            ),
-          }
-        : undefined;
-      const nextLayer = { ...layer };
-      if (nextLocks !== undefined) {
-        if (nextLocks.length > 0) nextLayer.endEffectorLocks = nextLocks;
-        else delete nextLayer.endEffectorLocks;
+  // Also prune stale bone tracks / locks / base poses AND dangling action/mask refs on timeline events (R005).
+  const nextShots = project.shots.map((shot) => {
+    const ownedLayerIds = new Set(
+      shot.layers
+        .filter((layer) => layer.source.kind === 'character' && layer.source.characterId === characterId)
+        .map((layer) => layer.id),
+    );
+    const nextTimelineEvents = shot.timelineEvents.flatMap((event) => {
+      if (event.type !== 'character-action' || !ownedLayerIds.has(event.layerId)) return [event];
+      if (removedActionIds.has(event.actionId)) return [];
+      if (event.mask?.boneIds?.length) {
+        const keptBoneIds = event.mask.boneIds.filter((id) => finalBoneIds.has(id));
+        const nextMask = {
+          ...event.mask,
+          ...(keptBoneIds.length > 0 ? { boneIds: keptBoneIds } : { boneIds: undefined }),
+        };
+        const hasAnyMask = Boolean(nextMask.partIds?.length || nextMask.boneIds?.length);
+        return [{ ...event, ...(hasAnyMask ? { mask: nextMask } : { mask: undefined }) }];
       }
-      if (nextBase !== undefined) {
-        if (Object.keys(nextBase).length > 0) nextLayer.characterBoneBasePose = nextBase;
-        else delete nextLayer.characterBoneBasePose;
-      }
-      if (nextShotMotion !== undefined) nextLayer.shotMotion = nextShotMotion;
-      return nextLayer;
-    }),
-  }));
+      return [event];
+    });
+    return {
+      ...shot,
+      timelineEvents: nextTimelineEvents,
+      layers: shot.layers.map((layer) => {
+        if (layer.source.kind !== 'character' || layer.source.characterId !== characterId) return layer;
+        const nextLocks = layer.endEffectorLocks?.filter((l) => finalBoneIds.has(l.boneId));
+        const nextBase = layer.characterBoneBasePose
+          ? Object.fromEntries(Object.entries(layer.characterBoneBasePose).filter(([id]) => finalBoneIds.has(id)))
+          : undefined;
+        const nextShotMotion = layer.shotMotion
+          ? {
+              ...layer.shotMotion,
+              tracks: layer.shotMotion.tracks.filter(
+                (t) => t.target.kind !== 'character-bone' || finalBoneIds.has(t.target.boneId),
+              ),
+            }
+          : undefined;
+        const nextLayer = { ...layer };
+        if (nextLocks !== undefined) {
+          if (nextLocks.length > 0) nextLayer.endEffectorLocks = nextLocks;
+          else delete nextLayer.endEffectorLocks;
+        }
+        if (nextBase !== undefined) {
+          if (Object.keys(nextBase).length > 0) nextLayer.characterBoneBasePose = nextBase;
+          else delete nextLayer.characterBoneBasePose;
+        }
+        if (nextShotMotion !== undefined) nextLayer.shotMotion = nextShotMotion;
+        return nextLayer;
+      }),
+    };
+  });
 
   const nextProject = ProjectSchema.parse({
     ...project,
