@@ -151,7 +151,7 @@ async function runStream(descriptor, input, output, discoveryMs) {
         let answer;
         try {
           answer = await transport.send(command, parsed.timings === true);
-        } catch (error) {
+        } catch {
           if (retryable) answer = await transport.send(command, parsed.timings === true);
           else {
             if (parsed.useBoundProject || bound?.session.projectId === command.session?.projectId) bound = undefined;
