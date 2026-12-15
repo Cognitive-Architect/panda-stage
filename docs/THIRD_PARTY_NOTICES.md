@@ -270,8 +270,18 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 - Packaged binary distribution notice: `resources/licenses/EARCUT-NOTICE.txt`
   (copied into packaged Windows builds under `licenses/` by `electron-builder.yml`)
 
-## Optional Local ONNX Runtime bridge (Project AutoRig V2/V4)
+## Local CPU ONNX Runtime & Pose Model (Project AutoRig V2/V4, #1718 R011)
 
-- Upstream reference: https://github.com/microsoft/onnxruntime (`onnxruntime-node`, MIT License)
-- Panda implementation: `src/main/services/autorig/LocalOnnxRuntimeService.ts`
-- Usage note: strictly optional local CPU inference adapter; no external model APIs, cloud uploads, Python, or CUDA are required or bundled. When an optional local ONNX artifact is not installed, Panda Stage transparently uses its built-in deterministic silhouette/pixel CV analyzer.
+- **ONNX Runtime (`onnxruntime-node`)**:
+  - Upstream: https://github.com/microsoft/onnxruntime
+  - Pinned version: `onnxruntime-node@1.31.1`
+  - License: MIT
+  - Panda implementation: `src/main/services/autorig/LocalOnnxRuntimeService.ts`
+  - Packaged binary distribution notice: `resources/licenses/ONNXRUNTIME-MIT.txt` (unpacked win32-x64 CPU binding only in `electron-builder.yml`)
+- **MoveNet SinglePose Lightning v4 (`resources/models/pose-lite.onnx`)**:
+  - Upstream model: Google TensorFlow Hub MoveNet SinglePose Lightning v4 (17 COCO keypoints, 192×192 RGB `int32` input)
+  - ONNX conversion source: https://github.com/Kazuhito00/MoveNet-Python-Example (`onnx/movenet_singlepose_lightning_4.onnx`, 9,466,715 bytes)
+  - License: Apache-2.0
+  - Packaged model path: `resources/models/pose-lite.onnx` (bundled via `electron-builder.yml` `extraResources` into `models/pose-lite.onnx`)
+  - Packaged binary distribution notice: `resources/licenses/MOVENET-APACHE-2.0.txt`
+- Usage note: strictly local CPU inference; zero external model APIs, zero cloud uploads, and zero Python/CUDA requirements. If the model file or native binding is absent, Panda Stage degrades transparently to its built-in deterministic `silhouette-cv` analyzer.
