@@ -10,7 +10,9 @@ import {
 import { upgradeV48ShotMotion } from '../../domain/migrations/shot-motion-v48';
 import {
   RECOVERY_SCHEMA_VERSION,
+  RecoveryCandidateHeaderSchema,
   RecoveryCandidateSchema,
+  RecoveryEnvelopeHeaderSchema,
   RecoveryEnvelopeSchema,
   type RecoveryCandidate,
   type RecoveryErrorCode,
@@ -94,13 +96,15 @@ export class RecoveryService {
     try {
       const baseFormalModifiedAtMs =
         await this.fileSystem.projectModifiedAtMs(projectRoot);
-      const envelope = RecoveryEnvelopeSchema.parse({
+      // The owned Project was parsed once before the first await. Headers
+      // are validated separately; the on-disk/read contracts are unchanged.
+      const header = RecoveryEnvelopeHeaderSchema.parse({
         schemaVersion: RECOVERY_SCHEMA_VERSION,
         projectId: project.id,
         savedAtMs,
         baseFormalModifiedAtMs,
-        project,
       });
+      const envelope = { ...header, project };
       const recoveryFilePath =
         await this.fileSystem.writeRecoveryAtomically(
           projectRoot,
@@ -113,13 +117,12 @@ export class RecoveryService {
         fileName,
         options,
       );
-      return RecoveryCandidateSchema.parse({
+      return { ...RecoveryCandidateHeaderSchema.parse({
         projectRoot,
         recoveryFilePath,
         projectId: project.id,
         savedAtMs,
-        project,
-      });
+      }), project };
     } catch (error) {
       throw this.mapError(
         'RECOVERY_WRITE_FAILED',
@@ -144,26 +147,27 @@ export class RecoveryService {
     try {
       const baseFormalModifiedAtMs =
         await this.fileSystem.projectModifiedAtMs(projectRoot);
-      const envelope = RecoveryEnvelopeSchema.parse({
+      // The owned Project was parsed once before the first await. Headers
+      // are validated separately; the on-disk/read contracts are unchanged.
+      const header = RecoveryEnvelopeHeaderSchema.parse({
         schemaVersion: RECOVERY_SCHEMA_VERSION,
         projectId: project.id,
         savedAtMs,
         baseFormalModifiedAtMs,
-        project,
       });
+      const envelope = { ...header, project };
       const recoveryFilePath =
         await this.fileSystem.writeRecoveryAtomically(
           projectRoot,
           fileName,
           `${JSON.stringify(envelope, null, 2)}\n`,
         );
-      candidate = RecoveryCandidateSchema.parse({
+      candidate = { ...RecoveryCandidateHeaderSchema.parse({
         projectRoot,
         recoveryFilePath,
         projectId: project.id,
         savedAtMs,
-        project,
-      });
+      }), project };
     } catch (error) {
       throw this.mapError(
         'RECOVERY_WRITE_FAILED',

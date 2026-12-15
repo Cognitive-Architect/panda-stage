@@ -21,15 +21,17 @@ export const RecoveryErrorCodeSchema = z.enum([
   'RECOVERY_CLEANUP_FAILED',
 ]);
 
-export const RecoveryEnvelopeSchema = z
+export const RecoveryEnvelopeHeaderSchema = z
   .object({
     schemaVersion: z.literal(RECOVERY_SCHEMA_VERSION),
     projectId: z.uuid(),
     savedAtMs: z.number().int().nonnegative(),
     baseFormalModifiedAtMs: z.number().int().nonnegative().optional(),
-    project: ProjectSchema,
   })
-  .strict()
+  .strict();
+
+export const RecoveryEnvelopeSchema = RecoveryEnvelopeHeaderSchema
+  .extend({ project: ProjectSchema })
   .superRefine((envelope, context) => {
     if (envelope.projectId !== envelope.project.id) {
       context.addIssue({
@@ -40,16 +42,17 @@ export const RecoveryEnvelopeSchema = z
     }
   });
 
-export const RecoveryCandidateSchema = z
+export const RecoveryCandidateHeaderSchema = z
   .object({
     projectRoot: FileSystemPathSchema,
     recoveryFilePath: FileSystemPathSchema,
     projectId: z.uuid(),
     savedAtMs: z.number().int().nonnegative(),
     staleAgainstFormal: z.boolean().optional(),
-    project: ProjectSchema,
   })
   .strict();
+
+export const RecoveryCandidateSchema = RecoveryCandidateHeaderSchema.extend({ project: ProjectSchema });
 
 export const AutosaveTrackRequestSchema = z
   .object({
