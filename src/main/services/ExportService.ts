@@ -20,6 +20,7 @@ import {
   ExportProbeConfigSchema,
   FullProbeExportRequestSchema,
   MAX_PENDING_FRAMES,
+  MAX_RAW_EXPORT_FRAME_BYTES,
   computeLayerExportAnchor,
   formalFrameCount,
   formatFrameFileName,
@@ -70,6 +71,7 @@ import type { FrameFileSystem } from './FileSystemService';
 import { ExportObservationRegionSchema, MAX_OBSERVATION_SAMPLES, observationRegionFits, type ExportObservationRegion } from '../../shared/desktop-frame-observation';
 
 export interface FrameRenderer {
+  readonly supportsRawRgba?: boolean;
   loadProbe(request: ExportLoadProbeRequest): Promise<ExportProbeLoaded>;
   loadFormal?(request: ExportLoadFormalRequest): Promise<{ jobId: string; acknowledged: true }>;
   renderFrame(request: ExportRenderFrameRequest): Promise<ExportFrameReady>;
@@ -94,6 +96,7 @@ export interface FullProbeMediaAdapter {
   encodePngStream?(request: {
     outputPath: string; fps: number; frameCount: number; quality?: 'standard' | 'high' | 'compact'; webmAlpha?: true; videoBitrateKbps?: number;
   }, input: Readable, signal?: AbortSignal): Promise<void>;
+  encodeRawVideoStream?: FFmpegAdapter['encodeRawVideoStream'];
   ensureWebmAlpha?(workDirectory: string, signal?: AbortSignal): Promise<void>;
   verifyWebmAlphaDecode?(filePath: string, signal?: AbortSignal): Promise<string>;
   encodeSpriteSheet?(request: {
@@ -1216,6 +1219,7 @@ export class ExportService {
     let pipe: PassThrough | undefined;
     let pipeCompletion: Promise<void> | undefined;
     let pipeError: unknown;
+    let rgbaAttemptId: string | undefined;
 
     try {
       await assertOutputTargetUnchanged();
@@ -1260,13 +1264,22 @@ export class ExportService {
         : finalOutputStagingPath;
       const quality = 'quality' in settings ? settings.quality : undefined;
       const videoBitrateKbps = 'videoBitrateKbps' in settings ? settings.videoBitrateKbps : undefined;
-      if (exportScope && !gif && adapter.encodePngStream) {
+      const useRawVideo = this.renderer.supportsRawRgba && adapter.encodeRawVideoStream &&
+        !gif && !webmAlpha && !videoSupply && settings.width % 2 === 0 && settings.height % 2 === 0 &&
+        settings.width * settings.height * 4 <= MAX_RAW_EXPORT_FRAME_BYTES;
+      if (useRawVideo || (exportScope && !gif && adapter.encodePngStream)) {
         const inlet = new PassThrough({ highWaterMark: 64 * 1024 });
         pipe = inlet;
         inlet.on('error', () => {});
-        pipeCompletion = adapter.encodePngStream({
-          outputPath: silentVideoPath, fps: settings.fps, frameCount: record.totalFrames, quality, videoBitrateKbps, ...(webmAlpha ? { webmAlpha: true } : {}),
-        }, inlet, active.controller.signal).catch(error => {
+        const encodeRequest = {
+          outputPath: silentVideoPath, fps: settings.fps, frameCount: record.totalFrames,
+          quality, videoBitrateKbps,
+        };
+        if (useRawVideo) rgbaAttemptId = randomUUID();
+        const encoding = useRawVideo
+          ? adapter.encodeRawVideoStream!({ ...encodeRequest, width: settings.width, height: settings.height }, inlet, active.controller.signal)
+          : adapter.encodePngStream!({ ...encodeRequest, ...(webmAlpha ? { webmAlpha: true } : {}) }, inlet, active.controller.signal);
+        pipeCompletion = encoding.catch(error => {
           pipeError = error;
           inlet.destroy(error instanceof Error ? error : new Error(String(error)));
         });
@@ -1286,6 +1299,7 @@ export class ExportService {
             jobId: active.jobId,
             project: input.candidate.project,
             ...(range ? { initialSourceTimeMs: range.startMs } : {}),
+            ...(rgbaAttemptId ? { rgbaAttemptId } : {}),
             cameraMode: input.candidate.cameraMode,
             renderSettings: input.candidate.renderSettings,
             ...('transparent' in settings && !settings.transparent && !settings.background ? { solidClear: true } : {}),
@@ -1293,16 +1307,18 @@ export class ExportService {
             media: ExportService.formalImageMedia(input.media),
           }),
         project,
-        exportScope ? {
-          frames: iterateScopedExportFrames(project, exportScope, settings.fps),
+        {
+          frames: exportScope ? iterateScopedExportFrames(project, exportScope, settings.fps)
+            : iterateFormalProjectFrameSchedule(project, settings.fps),
           totalFrames: record.totalFrames,
           maxPendingWrites: pipe ? 1 : MAX_PENDING_FRAMES,
+          rgbaAttemptId,
           write: (fileName, bytes) => pipe
             ? new Promise<void>((resolve, reject) => {
               pipe!.write(bytes, error => error ? reject(pipeError ?? error) : resolve());
             })
             : this.fileSystem.writeFrame(renderDirectory, fileName, bytes),
-        } : undefined,
+        },
         videoSupply,
       );
       let render: FrameExportMetrics;
@@ -1317,17 +1333,30 @@ export class ExportService {
           if (pipeError) throw pipeError;
         }
       } catch (error) {
-        if (!pipeError || videoSupply || active.controller.signal.aborted) throw error;
-        // No formal output has been committed. Restart the same frozen frames via
-        // the compatibility path only after the child has stopped and staging is removed.
+        if ((!rgbaAttemptId && !pipeError) || videoSupply || active.controller.signal.aborted) throw error;
+        // Never mix frame representations. No formal output has been committed.
+        // Stop the encoder and discard its staging before retrying frozen content.
+        pipe?.destroy(error instanceof Error ? error : new Error(String(error)));
         await pipeCompletion;
         await this.fileSystem.cleanupFinalOutputStaging(silentVideoPath);
         await assertOutputTargetUnchanged();
         this.throwIfCancelled(active);
+        const rawFailed = rgbaAttemptId !== undefined;
+        if (rawFailed) {
+          // Old renderer replies cannot be accepted under the next attempt.
+          this.renderer.releaseJob?.(active.jobId);
+          rendererPrepared = false;
+          await this.renderer.prepareJob?.('formal');
+          rendererPrepared = true;
+          this.throwIfCancelled(active);
+        }
+        rgbaAttemptId = undefined;
         pipe = undefined;
         pipeCompletion = undefined;
         record.completedFrames = 0;
-        record.deliveryWarnings = [...(record.deliveryWarnings ?? []), '流式编码不可用，已重新用兼容帧序列输出。'];
+        record.deliveryWarnings = [...(record.deliveryWarnings ?? []), rawFailed
+          ? 'RGBA 视频流不可用，已重新用兼容 PNG 帧序列输出。'
+          : '流式编码不可用，已重新用兼容帧序列输出。'];
         render = await renderAttempt();
         record.phase = 'encoding';
         this.emit(record);
@@ -1636,6 +1665,7 @@ export class ExportService {
       skipLoad?: boolean;
       videoSupply?: ExportVideoFrameSupply;
       outputLayerId?: string;
+      rgbaAttemptId?: string;
       write: (fileName: string, bytes: Uint8Array) => Promise<void> },
     formalVideoSupply?: ExportVideoFrameSupply,
   ): Promise<FrameExportMetrics> {
@@ -1715,6 +1745,7 @@ export class ExportService {
                   .shotLocalTimeMs,
               }
             : {}),
+          ...(schedule?.rgbaAttemptId ? { rgbaAttemptId: schedule.rgbaAttemptId } : {}),
           ...videoUpdate,
         };
         const rendered = await this.renderer.renderFrame(request);
@@ -1732,13 +1763,25 @@ export class ExportService {
             `Renderer returned mismatched frame ${rendered.frameIndex}.`,
           );
         }
-        if (config.width !== undefined && config.height !== undefined) {
-          assertExportPngSize(rendered.pngBytes, config.width, config.height);
+        let frameBytes: Uint8Array;
+        if ('rgbaBytes' in rendered) {
+          if (!schedule?.rgbaAttemptId || rendered.rgbaAttemptId !== schedule.rgbaAttemptId ||
+              rendered.rgbaBytes.byteLength !== rendered.width * rendered.height * 4 ||
+              rendered.rgbaBytes.byteLength > MAX_RAW_EXPORT_FRAME_BYTES) {
+            throw new Error('Renderer returned an invalid RGBA export payload.');
+          }
+          frameBytes = rendered.rgbaBytes;
+        } else {
+          if (schedule?.rgbaAttemptId) throw new Error('Renderer did not return the negotiated RGBA payload.');
+          if (config.width !== undefined && config.height !== undefined) {
+            assertExportPngSize(rendered.pngBytes, config.width, config.height);
+          }
+          frameBytes = rendered.pngBytes;
         }
 
-        totalBytes += rendered.pngBytes.byteLength;
-        const writeTask = (schedule ? schedule.write(frame.fileName, rendered.pngBytes)
-          : this.fileSystem.writeFrame(jobDirectory, frame.fileName, rendered.pngBytes))
+        totalBytes += frameBytes.byteLength;
+        const writeTask = (schedule ? schedule.write(frame.fileName, frameBytes)
+          : this.fileSystem.writeFrame(jobDirectory, frame.fileName, frameBytes))
           .then(
             () => {
               record.completedFrames += 1;

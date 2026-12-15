@@ -41,6 +41,7 @@ interface PendingRequest<TRequest, TResponse> {
 }
 
 export class HiddenWindowManager {
+  readonly supportsRawRgba = true;
   private readonly frameTiming: boolean;
   private nextFormalDrawMode: ExportDrawMode;
   private nextFormalPngMode: ExportPngMode;
@@ -378,6 +379,11 @@ export class HiddenWindowManager {
 
     clearTimeout(pending.timeout);
     this.pendingFrame = null;
+    const responseAttempt = 'rgbaAttemptId' in payload ? payload.rgbaAttemptId : undefined;
+    if (pending.request.rgbaAttemptId !== responseAttempt) {
+      pending.reject(new Error('Frame payload did not match the active export transport.'));
+      return;
+    }
     pending.resolve(payload);
   }
 

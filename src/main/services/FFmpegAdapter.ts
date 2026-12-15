@@ -2,6 +2,7 @@ import { tmpdir } from 'node:os';
 import { configureFormalOutput, type ExportOutputConfiguration, type ExportVideoFormat } from '../../shared/export-output-profile';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
+import { MAX_RAW_EXPORT_FRAME_BYTES } from '../../shared/export-types';
 import { encodeRgbaPng } from './sprite-sheet-atlas';
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
@@ -1433,10 +1434,26 @@ export class FFmpegAdapter {
     return digest;
   }
 
+  async encodeRawVideoStream(request: {
+    outputPath: string; fps: number; frameCount: number; width: number; height: number;
+    quality?: 'standard' | 'high' | 'compact'; videoBitrateKbps?: number;
+  }, input: Readable, signal?: AbortSignal): Promise<void> {
+    const { width, height, ...encoding } = request;
+    if (![width, height].every(size => Number.isInteger(size) && size >= 2 && size % 2 === 0) ||
+        width * height * 4 > MAX_RAW_EXPORT_FRAME_BYTES) throw new Error('Unsupported RGBA video frame dimensions.');
+    return this.encodeVideoStream(encoding, input, signal, { width, height });
+  }
+
   /** Encode an already ordered, backpressured PNG stream into a task-owned staging file. */
   async encodePngStream(request: {
     outputPath: string; fps: number; frameCount: number; quality?: 'standard' | 'high' | 'compact'; webmAlpha?: true; videoBitrateKbps?: number;
   }, input: Readable, signal?: AbortSignal): Promise<void> {
+    return this.encodeVideoStream(request, input, signal);
+  }
+
+  private async encodeVideoStream(request: {
+    outputPath: string; fps: number; frameCount: number; quality?: 'standard' | 'high' | 'compact'; webmAlpha?: true; videoBitrateKbps?: number;
+  }, input: Readable, signal?: AbortSignal, rawVideo?: { width: number; height: number }): Promise<void> {
     const outputPath = path.resolve(request.outputPath);
     const extension = path.extname(outputPath).toLowerCase();
     if (extension !== '.mp4' && extension !== '.webm') throw new Error('视频流式编码仅支持 MP4 和 WebM。');
@@ -1446,7 +1463,7 @@ export class FFmpegAdapter {
     else await this.validateExecutable(signal);
     if (signal?.aborted) throw this.cancelledError(this.ffmpegPath, [], null, 'SIGTERM');
     const args = this.buildEncodeArguments({
-      ...request, outputPath, overwrite: false, framesDirectory: '', inputPipe: true,
+      ...request, outputPath, overwrite: false, framesDirectory: '', inputPipe: true, rawVideo,
     });
     const result = await this.runProcess(this.ffmpegPath, args, { input, signal });
     if (signal?.aborted) throw this.cancelledError(this.ffmpegPath, args, result.code, result.signal, result.stderr);
@@ -1463,6 +1480,7 @@ export class FFmpegAdapter {
     frameCount: number;
     gifLoop?: boolean;
     inputPipe?: boolean;
+    rawVideo?: { width: number; height: number };
     videoBitrateKbps?: number;
     webmAlpha?: true;
     quality?: 'standard' | 'high' | 'compact';
@@ -1475,7 +1493,9 @@ export class FFmpegAdapter {
       'info',
       '-framerate',
       String(request.fps),
-      ...(request.inputPipe
+      ...(request.rawVideo
+        ? ['-f', 'rawvideo', '-pixel_format', 'rgba', '-video_size', `${request.rawVideo.width}x${request.rawVideo.height}`, '-i', 'pipe:0']
+        : request.inputPipe
         ? ['-f', 'image2pipe', '-c:v', 'png', '-i', 'pipe:0']
         : ['-start_number', '0', '-i', path.join(request.framesDirectory, 'frame_%06d.png')]),
     ];

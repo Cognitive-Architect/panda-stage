@@ -66,6 +66,10 @@ export const ExportVideoFrameMediaSchema = z
   })
   .strict();
 
+// Initial raw transport is bounded to one HD frame in flight. UHD and
+// transparency-sensitive jobs continue to use the PNG compatibility path.
+export const MAX_RAW_EXPORT_FRAME_BYTES = 8 * 1024 * 1024;
+
 export const ExportLoadFormalRequestSchema = z
   .object({
     jobId: JobIdSchema,
@@ -75,6 +79,7 @@ export const ExportLoadFormalRequestSchema = z
     renderSettings: ExportRenderSettingsSchema.optional(),
     observationRegion: ExportObservationRegionSchema.optional(),
     solidClear: z.literal(true).optional(),
+    rgbaAttemptId: JobIdSchema.optional(),
     outputLayerId: z.uuid().optional(),
     dialogueSilence: DialogueSilenceSchema.optional(),
     media: z.array(ExportLoadFormalMediaSchema).max(2_048),
@@ -84,6 +89,11 @@ export const ExportLoadFormalRequestSchema = z
     if (request.observationRegion && (!request.renderSettings || request.outputLayerId ||
         !observationRegionFits(request.observationRegion, request.renderSettings.width, request.renderSettings.height))) {
       context.addIssue({ code: 'custom', message: 'Observation region must fit the whole composed output.', path: ['observationRegion'] });
+    }
+    if (request.rgbaAttemptId && (!request.renderSettings ||
+        request.renderSettings.width * request.renderSettings.height * 4 > MAX_RAW_EXPORT_FRAME_BYTES ||
+        request.observationRegion || request.outputLayerId)) {
+      context.addIssue({ code: 'custom', message: 'Unsupported RGBA export load.' });
     }
     const totalBytes = request.media.reduce(
       (total, entry) => total + entry.bytes.byteLength,
@@ -116,6 +126,7 @@ export const ExportRenderFrameRequestSchema = z
     timeMs: FrameTimeSchema,
     shotId: z.uuid().optional(),
     shotLocalTimeMs: FrameTimeSchema.optional(),
+    rgbaAttemptId: JobIdSchema.optional(),
     videoFrames: z.array(ExportVideoFrameMediaSchema).max(EXPORT_VIDEO_FRAME_CACHE_LIMIT).optional(),
     videoFrameCacheTouches: z.array(ExportVideoFrameKeySchema).max(EXPORT_VIDEO_FRAME_CACHE_LIMIT).optional(),
   })
@@ -144,8 +155,7 @@ export const ExportRenderFrameRequestSchema = z
     }
   });
 
-export const ExportFrameReadySchema = z
-  .object({
+const frameReadyShape = {
     jobId: JobIdSchema,
     frameIndex: FrameIndexSchema,
     timeMs: FrameTimeSchema,
@@ -153,12 +163,17 @@ export const ExportFrameReadySchema = z
     shotLocalTimeMs: FrameTimeSchema.optional(),
     width: z.number().int().min(2).max(8192),
     height: z.number().int().min(2).max(8192),
-    pngBytes: z
-      .instanceof(Uint8Array)
-      .refine((bytes) => bytes.byteLength > 8, 'PNG payload is empty.'),
-  })
-  .strict()
-  .superRefine((frame, context) => {
+};
+export const ExportFrameReadySchema = z.union([
+  z.object({ ...frameReadyShape, pngBytes: z.instanceof(Uint8Array)
+    .refine((bytes) => bytes.byteLength > 8, 'PNG payload is empty.') }).strict(),
+  z.object({ ...frameReadyShape, rgbaAttemptId: JobIdSchema, rgbaBytes: z.instanceof(Uint8Array) }).strict(),
+]).superRefine((frame, context) => {
+    if ('rgbaBytes' in frame && (!frame.shotId ||
+        frame.rgbaBytes.byteLength !== frame.width * frame.height * 4 ||
+        frame.rgbaBytes.byteLength > MAX_RAW_EXPORT_FRAME_BYTES)) {
+      context.addIssue({ code: 'custom', message: 'RGBA frame must have tightly packed 8-bit pixels within the byte budget.' });
+    }
     if (frame.width * frame.height > 32 * 1024 * 1024 ||
         (!frame.shotId && (frame.width !== 1920 || frame.height !== 1080))) {
       context.addIssue({ code: 'custom', message: 'Frame does not match a supported export resolution.', path: ['width'] });

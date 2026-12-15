@@ -161,6 +161,7 @@ export function ExportRendererApp(): React.JSX.Element {
   const activeFrameRef = useRef<ExportRenderFrameRequest | null>(null);
   const activeFrameStartedAtRef = useRef<number | null>(null);
   const captureInFlightRef = useRef(false);
+  const loadedRgbaAttemptRef = useRef<string | undefined>(undefined);
   const cancelledJobIdsRef = useRef(new Set<string>());
   const workerPngEncoderRef = useRef<WorkerPngEncoder | null>(null);
 
@@ -270,6 +271,7 @@ export function ExportRendererApp(): React.JSX.Element {
   useEffect(() => {
     const removeLoadListener = window.pandaStageHidden.onLoadProbe((request) => {
       clearVideoFrameUrls();
+      loadedRgbaAttemptRef.current = undefined;
       workerPngEncoderRef.current?.close('PNG encoder released for probe export.');
       workerPngEncoderRef.current = null;
       cancelledJobIdsRef.current.delete(request.jobId);
@@ -288,9 +290,10 @@ export function ExportRendererApp(): React.JSX.Element {
     const removeFormalLoadListener = window.pandaStageHidden.onLoadFormal(
       (request) => {
         clearVideoFrameUrls();
+        loadedRgbaAttemptRef.current = request.rgbaAttemptId;
         workerPngEncoderRef.current?.close('PNG encoder replaced for formal export.');
         workerPngEncoderRef.current =
-          exportPngMode === 'worker-png'
+          !request.rgbaAttemptId && exportPngMode === 'worker-png'
             ? new WorkerPngEncoder({ jobId: request.jobId })
             : null;
         console.info(
@@ -363,6 +366,10 @@ export function ExportRendererApp(): React.JSX.Element {
                 }),
             error: '隐藏窗口仍在处理上一帧。',
           });
+          return;
+        }
+        if (request.rgbaAttemptId !== loadedRgbaAttemptRef.current) {
+          failFrame(request, new Error('Frame transport did not match the loaded export attempt.'));
           return;
         }
         const cache = videoFrameUrlsRef.current;
@@ -534,24 +541,27 @@ export function ExportRendererApp(): React.JSX.Element {
       return;
     }
     const pngEncodingStartedAt = performance.now();
-    const activePngMode = formalRequest ? exportPngMode : 'legacy-blob';
+    const activePngMode = activeFrame.rgbaAttemptId ? null : formalRequest ? exportPngMode : 'legacy-blob';
     const pngEncoder =
       activePngMode === 'worker-png' ? workerPngEncoderRef.current : null;
     if (activePngMode === 'worker-png' && !pngEncoder) {
       failFrame(activeFrame, new Error('PNG Worker encoder was not initialized for this formal Job.'));
       return;
     }
-    const encoding = pngEncoder
-      ? pngEncoder.encode(outputCanvas, activeFrame).then((result) => ({
-          pngBytes: result.pngBytes,
-          timing: result.timing,
-        }))
-      : canvasToPngBytes(outputCanvas).then((pngBytes) => ({
-          pngBytes,
-          timing: null,
-        }));
+    const rgbaAttemptId = activeFrame.rgbaAttemptId;
+    const encoding = rgbaAttemptId
+      ? Promise.resolve().then(() => {
+          const context = outputCanvas.getContext('2d');
+          if (!context) throw new Error('Cannot read the composed video frame.');
+          // ImageData is unpremultiplied sRGB RGBA8, in top-to-bottom row order.
+          const pixels = context.getImageData(0, 0, outputCanvas.width, outputCanvas.height).data;
+          return { payload: { rgbaAttemptId, rgbaBytes: new Uint8Array(pixels.buffer, pixels.byteOffset, pixels.byteLength) }, timing: null };
+        })
+      : pngEncoder
+        ? pngEncoder.encode(outputCanvas, activeFrame).then((result) => ({ payload: { pngBytes: result.pngBytes }, timing: result.timing }))
+        : canvasToPngBytes(outputCanvas).then((pngBytes) => ({ payload: { pngBytes }, timing: null }));
     void encoding
-      .then(({ pngBytes, timing }) => {
+      .then(({ payload, timing }) => {
         if (
           cancelledJobIdsRef.current.has(activeFrame.jobId) ||
           activeFrameRef.current !== activeFrame
@@ -578,7 +588,9 @@ export function ExportRendererApp(): React.JSX.Element {
                 stageCaptureMs,
                 captureStrategy: stageCapture.strategy,
                 pngMode: activePngMode,
-                pngEncodeMs: timing?.workerEncodeMs ?? performance.now() - pngEncodingStartedAt,
+                framePayload: rgbaAttemptId ? 'rgba8' : 'png',
+                pixelReadbackMs: rgbaAttemptId ? performance.now() - pngEncodingStartedAt : null,
+                pngEncodeMs: rgbaAttemptId ? null : timing?.workerEncodeMs ?? performance.now() - pngEncodingStartedAt,
                 pngSnapshotMs: timing?.snapshotMs ?? null,
                 pngTransferDispatchMs: timing?.transferDispatchMs ?? null,
                 workerDrawMs: timing?.workerDrawMs ?? null,
@@ -588,7 +600,7 @@ export function ExportRendererApp(): React.JSX.Element {
                 workerReturnMs: timing?.workerReturnMs ?? null,
                 workerRoundTripMs: timing?.workerRoundTripMs ?? null,
                 requestToPngMs:
-                  activeFrameStartedAtRef.current === null
+                  rgbaAttemptId || activeFrameStartedAtRef.current === null
                     ? null
                     : performance.now() - activeFrameStartedAtRef.current,
               }),
@@ -606,7 +618,7 @@ export function ExportRendererApp(): React.JSX.Element {
               }),
           width: outputCanvas.width,
           height: outputCanvas.height,
-          pngBytes,
+          ...payload,
         });
         activeFrameRef.current = null;
         activeFrameStartedAtRef.current = null;

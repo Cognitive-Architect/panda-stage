@@ -2,8 +2,8 @@ import path from 'node:path';
 import { mkdir, mkdtemp, readFile, readdir, rm, rmdir, stat, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { describe, expect, it, vi } from 'vitest';
-import { planSpriteSheetGrid } from '../../src/shared/export-types';
-import { freezeMp4OutputProfile, freezeVideoOutputProfile } from '../../src/shared/export-output-profile';
+import { ExportFrameReadySchema, planSpriteSheetGrid } from '../../src/shared/export-types';
+import { configureFormalOutput, DEFAULT_EXPORT_OUTPUT_CONFIGURATION, freezeMp4OutputProfile, freezeVideoOutputProfile } from '../../src/shared/export-output-profile';
 import { FileSystemService, type FrameFileSystem } from '../../src/main/services/FileSystemService';
 import {
   ExportJobError,
@@ -561,6 +561,68 @@ class MemoryMediaAdapter implements FullProbeMediaAdapter {
 }
 
 describe('ExportService', () => {
+  it.each([false, true])('uses bounded RGBA for formal video and retries frozen PNG on a stale payload (%s)', async (stale) => {
+    const renderer = Object.assign(new MemoryRenderer(), { supportsRawRgba: true });
+    const original = renderer.renderFrame.bind(renderer);
+    renderer.renderFrame = async request => {
+      const { rgbaAttemptId, ...identity } = request;
+      if (!rgbaAttemptId) return original(request);
+      renderer.requests.push(request);
+      return {
+        ...identity, width: 2, height: 2,
+        rgbaAttemptId: stale && request.frameIndex === 1 ? '10000000-0000-4000-8000-000000000099' : rgbaAttemptId,
+        rgbaBytes: Uint8Array.from({ length: 16 }, () => request.frameIndex + 1),
+      };
+    };
+    const fileSystem = new MemoryFileSystem();
+    const received: number[] = [];
+    const media = Object.assign(new MemoryMediaAdapter(fileSystem), {
+      encodeRawVideoStream: vi.fn<NonNullable<FullProbeMediaAdapter['encodeRawVideoStream']>>(async (request, stream) => {
+        for await (const chunk of stream) received.push(...chunk);
+        fileSystem.stagingFiles.set(request.outputPath, 'encoded');
+      }),
+    });
+    media.result = {
+      ...probeResult, width: 2, height: 2, frameCount: 2, durationSeconds: 2 / 24,
+      hasAudio: false, audioStreamCount: 0,
+    };
+    const input = { candidate: {
+      project: { shots: [{ id: '50000000-0000-4000-8000-000000000031', durationMs: 80, audioClips: [] }] },
+      projectRoot: '/project', cameraMode: 'static',
+      renderSettings: configureFormalOutput({ ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width: 2, height: 2, audio: false }, 'mp4'),
+      outputIntent: { targetPath: '/output.mp4', overwriteApproved: false },
+    }, media: [] } as unknown as FrozenExportInput;
+    const result = await new ExportService(renderer, fileSystem, media).startFormalExport(input, async () => undefined).completion;
+    expect(result.completedFrames).toBe(2);
+    expect(media.encodeRawVideoStream).toHaveBeenCalledTimes(1);
+    expect(media.encodeRawVideoStream.mock.calls[0]?.[0]).toMatchObject({ width: 2, height: 2, fps: 24, frameCount: 2 });
+    expect(renderer.formalLoads[0]?.rgbaAttemptId).toBeTruthy();
+    expect(fileSystem.commitFormalOutputNoReplaceCalls).toBe(1);
+    if (stale) {
+      expect(renderer.formalLoads).toHaveLength(2);
+      expect(renderer.formalLoads[1]?.rgbaAttemptId).toBeUndefined();
+      expect(renderer.requests.slice(2).map(request => request.timeMs)).toEqual(renderer.requests.slice(0, 2).map(request => request.timeMs));
+      expect(media.encodeRequests).toHaveLength(1);
+      expect(fileSystem.successfulWrites).toHaveLength(2);
+      expect(result.deliveryWarnings).toEqual([expect.stringContaining('兼容 PNG')]);
+    } else {
+      expect(received).toEqual([...new Array(16).fill(1), ...new Array(16).fill(2)]);
+      expect(result.render.peakPendingWrites).toBe(1);
+      expect(media.encodeRequests).toHaveLength(0);
+      expect(fileSystem.successfulWrites).toHaveLength(0);
+    }
+  });
+
+  it('accepts only a tightly packed, scoped RGBA8 frame at the hidden IPC boundary', () => {
+    const payload = { jobId: '10000000-0000-4000-8000-000000000011', frameIndex: 0, timeMs: 0,
+      shotId: '50000000-0000-4000-8000-000000000031', shotLocalTimeMs: 0, width: 2, height: 2,
+      rgbaAttemptId: '10000000-0000-4000-8000-000000000020', rgbaBytes: new Uint8Array(16) };
+    expect(ExportFrameReadySchema.safeParse(payload).success).toBe(true);
+    expect(ExportFrameReadySchema.safeParse({ ...payload, rgbaBytes: new Uint8Array(15) }).success).toBe(false);
+    expect(ExportFrameReadySchema.safeParse({ ...payload, pngBytes: new Uint8Array(16) }).success).toBe(false);
+    expect(ExportFrameReadySchema.safeParse({ ...payload, width: 4096, height: 2160, rgbaBytes: new Uint8Array(4096 * 2160 * 4) }).success).toBe(false);
+  });
+
   it('reports where the real replacement kept the old file when a competing target blocks restoration', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'panda-restore-race-'));
     const target = path.join(root, '成片.mp4');
