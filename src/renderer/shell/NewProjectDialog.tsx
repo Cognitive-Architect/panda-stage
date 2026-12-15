@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react';
 import { Button } from '../ui';
+import { trapDialogTabKey } from '../ui/dialogFocus';
 import { validateNewProjectInput } from './projectCreateFlow';
 
 export interface NewProjectDialogProps {
@@ -8,7 +9,7 @@ export interface NewProjectDialogProps {
   status: string;
   busy: boolean;
   opener?: HTMLElement | null;
-  mode?: 'project' | 'from-template' | 'save-template';
+  mode?: 'project' | 'from-template' | 'save-template' | 'save-copy';
   parentDirectoryTouched?: boolean;
   projectNameTouched?: boolean;
   onParentDirectoryChange(value: string): void;
@@ -45,6 +46,7 @@ export function NewProjectDialog({
   onCancel,
 }: NewProjectDialogProps): React.JSX.Element {
   const validation = validateNewProjectInput(parentDirectory, projectName);
+  const dialogRef = useRef<HTMLDivElement>(null);
   // Capture the invoking control before autofocus moves into the dialog so an
   // Escape or cancel returns keyboard focus to the launcher entry.
   const returnFocusRef = useRef<HTMLElement | null>(
@@ -70,7 +72,22 @@ export function NewProjectDialog({
     return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [busy, onCancel]);
   const savingTemplate = mode === 'save-template';
-  const heading = savingTemplate ? '存为模板' : mode === 'from-template' ? '从模板创建工程' : '新建项目';
+  const savingCopy = mode === 'save-copy';
+  const heading = savingTemplate
+    ? '存为模板'
+    : savingCopy
+      ? '保存工程副本'
+      : mode === 'from-template'
+        ? '从模板创建工程'
+        : '新建项目';
+  const parentDirectoryPlaceholder = savingTemplate
+    ? '选择或输入模板的存放文件夹'
+    : savingCopy
+      ? '选择或输入工程副本的存放文件夹'
+      : '选择或输入新项目的存放文件夹';
+  const nameLabel = savingTemplate ? '模板名称' : savingCopy ? '副本名称' : '项目名称';
+  const namePlaceholder = savingTemplate ? '输入模板名称' : savingCopy ? '输入副本名称，无需填写后缀' : '输入项目名称，无需填写后缀';
+  const confirmLabel = savingTemplate ? '保存模板' : savingCopy ? '保存副本' : '创建项目';
   const showParentDirectoryValidation =
     parentDirectoryTouched && !validation.parentDirectory.valid;
   const showProjectNameValidation =
@@ -78,10 +95,12 @@ export function NewProjectDialog({
 
   return (
     <div
+      ref={dialogRef}
       aria-labelledby="new-project-heading"
       aria-modal="true"
       className="new-project-dialog"
       data-testid="new-project-dialog"
+      onKeyDown={(event) => trapDialogTabKey(dialogRef.current, event.nativeEvent)}
       role="dialog"
     >
       <div className="new-project-dialog-body">
@@ -107,7 +126,7 @@ export function NewProjectDialog({
               disabled={busy}
               onBlur={onParentDirectoryBlur}
               onChange={(event) => onParentDirectoryChange(event.target.value)}
-              placeholder={savingTemplate ? '选择或输入模板的存放文件夹' : '选择或输入新项目的存放文件夹'}
+              placeholder={parentDirectoryPlaceholder}
               value={parentDirectory}
             />
             <Button
@@ -133,7 +152,7 @@ export function NewProjectDialog({
           ) : null}
         </div>
         <label className="new-project-field">
-          <span>{savingTemplate ? '模板名称' : '项目名称'}</span>
+          <span>{nameLabel}</span>
           <input
             aria-invalid={showProjectNameValidation || undefined}
             aria-describedby={
@@ -144,7 +163,7 @@ export function NewProjectDialog({
             disabled={busy}
             onBlur={onProjectNameBlur}
             onChange={(event) => onProjectNameChange(event.target.value)}
-            placeholder={savingTemplate ? '输入模板名称' : '输入项目名称，无需填写后缀'}
+            placeholder={namePlaceholder}
             value={projectName}
           />
           {showProjectNameValidation ? (
@@ -169,7 +188,7 @@ export function NewProjectDialog({
             onClick={() => void onCreateProject()}
             type="button"
           >
-            {savingTemplate ? '保存模板' : '创建项目'}
+            {confirmLabel}
           </Button>
           <Button
             variant="secondary"

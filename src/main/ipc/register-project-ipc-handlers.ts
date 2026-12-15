@@ -209,6 +209,20 @@ export function registerProjectIpcHandlers(
   );
 
   ipc.handle(
+    projectInvoke.saveCopy,
+    async (event, rawRequest: unknown) => {
+      assertChannelTrustedSender(event, dependencies.getMainWindow(), projectInvoke.saveCopy.channel);
+      const request = projectInvoke.saveCopy.request.parse(rawRequest);
+      try {
+        const value = await dependencies.projectService.saveAsCopy(request, () => undefined);
+        return projectInvoke.saveCopy.response.parse({ ok: true, value });
+      } catch (error) {
+        return failure(error, request.parentDirectory, 'CREATE_FAILED');
+      }
+    },
+  );
+
+  ipc.handle(
     projectInvoke.open,
     async (event, rawRequest: unknown) => {
       assertChannelTrustedSender(

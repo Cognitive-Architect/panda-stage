@@ -172,80 +172,6 @@
   line-height: 1.4;
 }
 
-.project-center-screen .launcher-advanced-open {
-  width: min(100%, 720px);
-  border-top: 0;
-}
-
-.project-center-screen .launcher-advanced-open summary {
-  min-height: var(--ui-touch-icon);
-  padding: 8px 2px;
-  color: var(--ui-color-text-secondary);
-  font-size: 14px;
-  font-weight: 700;
-  gap: 8px;
-}
-
-.project-center-screen .launcher-advanced-open summary::-webkit-details-marker {
-  display: none;
-}
-
-.project-center-screen .launcher-advanced-open summary::after {
-  color: var(--ui-color-text-secondary);
-  content: '⌄';
-  font-size: 16px;
-  line-height: 1;
-  transition: transform 120ms ease;
-}
-
-.project-center-screen .launcher-advanced-open[open] summary::after {
-  transform: rotate(180deg);
-}
-
-.project-center-screen .launcher-advanced-open .recovery-open-row {
-  display: grid;
-  padding: 16px;
-  border: 1px solid var(--ui-color-border);
-  border-radius: var(--ui-radius-large);
-  background: var(--ui-color-surface-work);
-  grid-template-columns: minmax(0, 1fr) auto auto;
-  align-items: end;
-  gap: 10px;
-}
-
-.project-center-screen .launcher-advanced-open .recovery-open-row label {
-  display: grid;
-  min-width: 0;
-  color: var(--ui-color-text-primary);
-  gap: 6px;
-  font-size: 14px;
-  font-weight: 700;
-}
-
-.project-center-screen .launcher-advanced-field-note {
-  color: var(--ui-color-text-muted);
-  font-size: 13px;
-  font-weight: 400;
-}
-
-.project-center-screen .launcher-advanced-open .recovery-open-row input {
-  min-height: 44px;
-  padding: 10px 12px;
-  border-radius: var(--ui-radius-large);
-  font-size: 14px;
-}
-
-.project-center-screen .launcher-advanced-open .open-path-hint {
-  color: var(--ui-color-text-secondary);
-  font-size: 13px;
-}
-
-.project-center-screen .launcher-advanced-open .recovery-open-row > button {
-  min-height: var(--ui-touch-icon);
-  padding: 10px 14px;
-  white-space: nowrap;
-}
-
 .project-center-screen .project-launcher-status {
   max-width: 76ch;
   color: var(--ui-color-text-secondary);
@@ -501,17 +427,6 @@
     grid-template-columns: minmax(0, 1fr);
   }
 
-  .project-center-screen .launcher-advanced-open .recovery-open-row {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  .project-center-screen
-    .launcher-advanced-open
-    .recovery-open-row
-    > button {
-    width: 100%;
-  }
-
   .project-center-screen
     .recent-projects-panel[data-presentation='launcher']
     .recent-projects-list
@@ -691,32 +606,6 @@
   gap: 8px;
 }
 
-.launcher-advanced-open {
-  min-width: 0;
-  border-top: 1px solid var(--ui-color-border);
-}
-
-.launcher-advanced-open summary {
-  display: flex;
-  width: fit-content;
-  min-height: var(--ui-touch-icon);
-  padding: 10px 2px;
-  align-items: center;
-  color: var(--ui-color-text-secondary);
-  font-size: 12px;
-  cursor: pointer;
-  user-select: none;
-}
-
-.launcher-advanced-open summary:hover,
-.launcher-advanced-open summary:focus-visible {
-  color: var(--ui-color-text-primary);
-}
-
-.launcher-advanced-open .recovery-open-row {
-  padding: 4px 0 0;
-}
-
 .project-launcher-status {
   min-height: 1.4em;
   margin: 0;
@@ -890,11 +779,6 @@
   .recent-projects-panel[data-presentation='launcher'] .recent-projects-actions {
     justify-content: flex-start;
   }
-
-  .launcher-advanced-open .recovery-open-row {
-    align-items: stretch;
-    flex-direction: column;
-  }
 }
 
 /* Issue #414 — final Project Launcher visual refinement. The Banner is
@@ -961,33 +845,6 @@
   align-items: center;
   justify-content: center;
   gap: 9px;
-}
-
-/* Manual path entry is retained only as an off-surface compatibility hook for
-   historical lifecycle verifiers. The native chooser remains the sole normal
-   Launcher Open Project presentation. */
-.project-center-screen .launcher-legacy-open-compat {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  padding: 0;
-  margin: -1px;
-  overflow: hidden;
-  border: 0;
-  clip: rect(0 0 0 0);
-  clip-path: inset(50%);
-  white-space: nowrap;
-}
-
-.project-center-screen .launcher-legacy-open-compat input,
-.project-center-screen .launcher-legacy-open-compat button {
-  width: 44px;
-  min-width: 44px;
-  height: 44px;
-  min-height: 44px;
-  padding: 0;
-  border: 0;
-  opacity: 0;
 }
 
 @media (max-width: 720px) {

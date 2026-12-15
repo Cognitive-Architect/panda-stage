@@ -198,6 +198,11 @@ export const ProjectSaveTemplateRequestSchema = ProjectSaveRequestSchema.extend(
   templateName: ProjectNameSchema,
 });
 
+export const ProjectSaveCopyRequestSchema = ProjectSaveRequestSchema.extend({
+  parentDirectory: FileSystemPathSchema,
+  projectName: ProjectNameSchema,
+});
+
 export const ProjectDocumentSchema = z
   .object({
     projectRoot: FileSystemPathSchema,

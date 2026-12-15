@@ -299,7 +299,7 @@ describe('Dockview EditorShell composition contract', () => {
       expect(recent).toContain(selector);
     }
     expect(recent).toContain(
-      'className="recent-projects-path recent-project-path"',
+      'className="recent-project-launcher-path recent-project-path"',
     );
     expect(recent).toContain(
       'className="recent-projects-actions recent-project-actions"',

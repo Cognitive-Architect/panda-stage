@@ -22,14 +22,10 @@ function renderStartScreen(
       busy: false,
       currentProject,
       newProjectDialogOpen,
-      onChooseProjectDirectory: vi.fn(async () => undefined),
-      onOpenCandidatePathChange: vi.fn(),
-      onOpenProject: vi.fn(async () => undefined),
       onOpenProjectFromChooser: vi.fn(async () => undefined),
       onOpenRecentProject: vi.fn(async () => undefined),
       onRequestNewProject: vi.fn(),
       onReturnToEditor: vi.fn(),
-      openCandidatePath: '',
       recentRefreshToken: 0,
       status: '',
     }),
@@ -139,9 +135,10 @@ describe('Issue #414 Project Launcher visual refinement presentation', () => {
     expect(shell).not.toContain('项目中心已打开，当前项目与编辑状态保持不变。');
     expect(shell).not.toContain('已取消选择，当前项目与编辑状态保持不变。');
     expect(entry).toContain('data-testid="open-project"');
-    expect(entry).toContain('onClick={() => void openProjectFromChooser()}');
-    expect(entry).toContain('className="launcher-legacy-open-compat"');
-    expect(entry).toContain('data-testid="open-project-path"');
+    expect(entry).toContain('onClick={() => void onOpenProjectFromChooser()}');
+    expect(entry).not.toContain('launcher-legacy-open-compat');
+    expect(entry).not.toContain('data-testid="open-project-path"');
+    expect(entry).not.toContain('<details');
     expect(entry).not.toContain('更多打开方式');
     expect(entry).not.toContain('window.pandaStage');
   });
@@ -152,8 +149,9 @@ describe('Issue #414 Project Launcher visual refinement presentation', () => {
       'utf8',
     );
 
-    expect(recent).toContain("| 'launcher'");
-    expect(recent).toContain("data-presentation={presentation}");
+    expect(recent).toContain('data-presentation="launcher"');
+    expect(recent).not.toContain("'compact'");
+    expect(recent).not.toContain("'default'");
     expect(recent).toContain('找不到项目');
     expect(recent).toContain('项目身份不匹配');
     expect(recent).toContain('项目文件无效');
@@ -161,9 +159,8 @@ describe('Issue #414 Project Launcher visual refinement presentation', () => {
     expect(recent).toContain('recent-project-launcher-glyph');
     expect(recent).toContain('recent-project-launcher-path');
     expect(recent).toContain('data-task4-core="recent-relocate"');
-    expect(recent).toContain(
-      '!launcher ? <p className="eyebrow">项目入口</p> : null',
-    );
+    expect(recent).not.toContain('recent-project-launcher-legacy-state');
+    expect(recent).not.toContain('hidden\n');
   });
 });
 
@@ -192,6 +189,26 @@ describe('Issue #415 Project Launcher copy cleanup', () => {
     expect(markup).toMatch(
       /data-testid="new-project-confirm"[^>]*disabled=""/u,
     );
+  });
+
+  it('presents the save-copy dialog with copy-specific copy and validation', () => {
+    const markup = renderNewProjectDialog({
+      mode: 'save-copy',
+      parentDirectory: 'D:\\projects',
+      projectName: '副本 工程',
+    });
+
+    expect(markup).toContain('保存工程副本');
+    expect(markup).toContain('副本名称');
+    expect(markup).toContain('保存副本');
+    expect(markup).toContain('选择或输入工程副本的存放文件夹');
+    expect(markup).not.toMatch(/data-testid="new-project-confirm"[^>]*disabled/u);
+    const commands = readFileSync(
+      'src/renderer/shell/WorkbenchCommandBar.tsx',
+      'utf8',
+    );
+    expect(commands).toContain('data-testid="quick-action-save-copy"');
+    expect(commands).toContain('保存工程副本…');
   });
 
   it('retains invalid gating and actionable runtime status presentation', () => {

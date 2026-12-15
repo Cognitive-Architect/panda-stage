@@ -64,6 +64,31 @@ it('ignores Escape while the dialog is busy', async () => {
   }
 });
 
+it('cycles Tab focus inside the new-project dialog and ignores busy Escape', async () => {
+  (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean })
+    .IS_REACT_ACT_ENVIRONMENT = true;
+  const { container, root, props } = renderDialog();
+  try {
+    const dialog = container.querySelector<HTMLElement>('[data-testid="new-project-dialog"]')!;
+    const first = container.querySelector<HTMLInputElement>('[data-testid="new-project-parent-directory"]')!;
+    const cancel = container.querySelector<HTMLButtonElement>('[data-testid="new-project-cancel"]')!;
+    cancel.focus();
+    act(() => {
+      cancel.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+    });
+    expect(document.activeElement).toBe(first);
+    act(() => {
+      first.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true, cancelable: true }));
+    });
+    expect(document.activeElement).toBe(cancel);
+    expect(props.onCancel).not.toHaveBeenCalled();
+    expect(dialog.contains(document.activeElement)).toBe(true);
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+  }
+});
+
 it('keeps Escape and focus return working for the close confirmation', async () => {
   (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean })
     .IS_REACT_ACT_ENVIRONMENT = true;

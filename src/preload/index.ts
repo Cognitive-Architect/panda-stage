@@ -102,6 +102,7 @@ const pandaStageApi = {
     open: invokeContract(projectInvoke.open),
     save: invokeContract(projectInvoke.save),
     saveTemplate: invokeContract(projectInvoke.saveTemplate),
+    saveCopy: invokeContract(projectInvoke.saveCopy),
   },
   assets: {
     createGenesisActor: invokeContract(assetsInvoke.createGenesisActor),

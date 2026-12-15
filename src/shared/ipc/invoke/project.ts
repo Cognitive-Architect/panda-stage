@@ -8,6 +8,7 @@ import {
   ProjectOpenFolderResponseSchema,
   ProjectOpenRequestSchema,
   ProjectOperationResponseSchema,
+  ProjectSaveCopyRequestSchema,
   ProjectSaveRequestSchema,
   ProjectSaveTemplateRequestSchema,
   ProjectSwitchGuardRequestSchema,
@@ -60,6 +61,11 @@ export const projectInvoke = {
   saveTemplate: {
     channel: IPC_CHANNELS.PROJECT_SAVE_TEMPLATE,
     request: ProjectSaveTemplateRequestSchema,
+    response: ProjectOperationResponseSchema,
+  },
+  saveCopy: {
+    channel: IPC_CHANNELS.PROJECT_SAVE_COPY,
+    request: ProjectSaveCopyRequestSchema,
     response: ProjectOperationResponseSchema,
   },
 } as const satisfies Record<string, InvokeContract>;

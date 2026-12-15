@@ -72,9 +72,10 @@ async function makeProject(fixture, directory) {
   while(!window && Date.now()<deadline) { window=BrowserWindow.getAllWindows().find(w=>w.webContents.getURL().includes('issue816Acceptance')); await pause(100); }
   assert(window,'Production Main window missing');
   window.webContents.on('console-message',event=>{if(event.level==='error'||event.level===3)errors.push(event.message);});
-  await wait(`document.querySelector('[data-testid="project-center-screen"] .recovery-open-row input')`);
   const projectRoot=path.join(root,process.argv.includes('--nested')?'C-nested.pandastage':'A-B.pandastage');
-  await page(`(() => {const input=document.querySelector('[data-testid="project-center-screen"] .recovery-open-row input'); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,${JSON.stringify(projectRoot)}); input.dispatchEvent(new Event('input',{bubbles:true}));input.dispatchEvent(new Event('change',{bubbles:true})); document.querySelector('[data-testid="project-center-screen"] .recovery-open-row button').click();})()`);
+  dialog.showOpenDialog=async()=>({canceled:false,filePaths:[projectRoot]});
+  await wait(`document.querySelector('[data-testid="project-center-screen"] [data-testid="open-project"]')`);
+  await page(`document.querySelector('[data-testid="project-center-screen"] [data-testid="open-project"]').click()`);
   await wait(`window.__pandaStageIssue816Acceptance?.inspect()?.project?.id`);
   await wait(`Number(document.querySelector('[data-testid="project-canvas-viewport"]')?.dataset.displayScale)>0`);
   // Existing acceptance seam makes a normal store edit so formal Save actually writes.

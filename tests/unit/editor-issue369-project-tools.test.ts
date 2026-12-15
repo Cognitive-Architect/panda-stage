@@ -39,7 +39,8 @@ describe('Issue #369 landscape Project Tools launcher', () => {
     expect(drawer).not.toContain('<LegacyWorkspace');
     expect(drawer).not.toContain('兼容编辑工具');
     expect(drawer).not.toContain('兼容');
-    expect(recent).toContain("presentation?: RecentProjectsPanelPresentation");
+    expect(recent).toContain('data-presentation="launcher"');
+    expect(recent).not.toContain('RecentProjectsPanelPresentation');
     expect(recent).toContain('data-testid="recent-project-more"');
     expect(recent).toContain('data-testid="recent-project-maintenance-menu"');
     expect(drawer).toContain('<ActionPresetPanel');
@@ -55,7 +56,7 @@ describe('Issue #369 landscape Project Tools launcher', () => {
     expect(recent).toContain('recentProjects.relocate');
     expect(recent).toContain('recentProjects.remove');
     expect(recent).toContain('不会删除磁盘上的项目');
-    expect(recent).toContain("entry.status === 'missing'");
+    expect(recent).toContain("case 'missing':");
     expect(recent).toContain('找不到项目');
     expect(recent).not.toContain('projectRoot}</span>');
   });

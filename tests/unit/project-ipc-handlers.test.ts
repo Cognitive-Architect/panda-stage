@@ -46,6 +46,7 @@ function projectService(): ProjectService {
     create: vi.fn(),
     createAt: vi.fn(),
     saveAsTemplate: vi.fn(),
+    saveAsCopy: vi.fn(),
     open: vi.fn(),
     save: vi.fn(),
   } as unknown as ProjectService;
@@ -71,6 +72,7 @@ describe('project IPC handlers', () => {
       IPC_CHANNELS.PROJECT_CREATE,
       IPC_CHANNELS.PROJECT_CREATE_AT,
       IPC_CHANNELS.PROJECT_SAVE_TEMPLATE,
+      IPC_CHANNELS.PROJECT_SAVE_COPY,
       IPC_CHANNELS.PROJECT_OPEN,
       IPC_CHANNELS.PROJECT_SAVE,
     ]);
@@ -116,6 +118,43 @@ describe('project IPC handlers', () => {
     expect(service.saveAsTemplate).not.toHaveBeenCalled();
     await expect(handler(event(), request)).resolves.toEqual({ ok: true, value: document });
     expect(service.saveAsTemplate).toHaveBeenCalledWith(request);
+    expect(onProjectAccessed).not.toHaveBeenCalled();
+    expect(onProjectContextChanged).not.toHaveBeenCalled();
+  });
+
+  it('saves an independent copy through the validated request without switching the active project', async () => {
+    const service = projectService();
+    const project = migrateProject(exampleProject);
+    const document = {
+      projectRoot: 'D:/projects/Copy.pandastage',
+      projectFilePath: 'D:/projects/Copy.pandastage/project.json',
+      project: { ...project, id: 'c0000000-0000-4000-8000-000000000001', name: 'Copy' },
+      migrated: false,
+      sourceVersion: PROJECT_SCHEMA_VERSION,
+    };
+    vi.spyOn(service, 'saveAsCopy').mockResolvedValue(document);
+    const onProjectAccessed = vi.fn();
+    const onProjectContextChanged = vi.fn();
+    registerProjectIpcHandlers({
+      getMainWindow: () => mainWindow(),
+      projectService: service,
+      onProjectAccessed,
+      onProjectContextChanged,
+    });
+    const handler = electronMocks.handlers.get(IPC_CHANNELS.PROJECT_SAVE_COPY)!;
+    const request = {
+      projectRoot: 'D:/projects/Episode.pandastage',
+      project,
+      revision: 4,
+      parentDirectory: 'D:/projects',
+      projectName: 'Copy',
+    };
+    await expect(handler(event(41), request)).rejects.toThrow('untrusted sender');
+    await expect(handler(event(), { ...request, projectName: '../Copy' })).rejects.toThrow();
+    await expect(handler(event(), { ...request, projectRoot: '' })).rejects.toThrow();
+    expect(service.saveAsCopy).not.toHaveBeenCalled();
+    await expect(handler(event(), request)).resolves.toEqual({ ok: true, value: document });
+    expect(service.saveAsCopy).toHaveBeenCalledWith(request, expect.any(Function));
     expect(onProjectAccessed).not.toHaveBeenCalled();
     expect(onProjectContextChanged).not.toHaveBeenCalled();
   });

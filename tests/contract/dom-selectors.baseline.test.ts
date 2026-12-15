@@ -56,17 +56,18 @@ describe('Phase 0A DOM selector contract (existing whitelisted selectors)', () =
     expect(startScreen).toContain('className="clean-state"');
     expect(startScreen).toContain('<NewProjectEntry');
     expect(startScreen).toContain('<RecentProjectsPanel');
-    expect(newProjectEntry).toContain('className="recovery-open-row"');
+    expect(newProjectEntry).toContain('data-testid="open-project"');
     expect(newProjectEntry).toContain(
       'data-testid="new-project-button"',
     );
     expect(newProjectEntry).toContain('disabled={busy || newProjectDialogOpen}');
     expect(newProjectEntry).toContain('onClick={onRequestNewProject}');
+    expect(newProjectEntry).not.toContain('className="recovery-open-row"');
     expect(recentProjects).toContain('recent-projects-panel');
     expect(
       (startScreen + newProjectEntry)
         .match(/className="recovery-open-row"/gu),
-    ).toHaveLength(1);
+    ).toBeNull();
   });
 
   it('locks the Stage 1B new-project dialog selectors into one owner', () => {

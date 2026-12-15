@@ -71,7 +71,7 @@ function Harness({ showHistory }: { showHistory?: boolean }) {
       windowMenu: null, snapshot, shotId, busy: false, navigationBlocked: false,
       modalOpen: false, previewOpen: false, exportBusy: false, exportOpen: false,
       saveState: snapshot.dirty ? 'dirty' : 'saved', status: 'Ready',
-      onShotChange: noop, onNew: noop, onOpen: noop, onSave: noop, onClose: noop,
+      onShotChange: noop, onNew: noop, onOpen: noop, onSave: noop, onSaveCopy: noop, onClose: noop,
       onProjectCenter: noop, onFolder: noop, onImport: noop, onPreview: noop,
       onExport: noop, onExportSettings: noop, onCanvasView: noop,
     }) : null,
