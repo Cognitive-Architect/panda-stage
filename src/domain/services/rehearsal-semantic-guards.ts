@@ -1,0 +1,81 @@
+import type { Layer } from '../models/layer';
+import type { Project } from '../models/project';
+import type { Shot } from '../models/shot';
+import { dialogueAnchorTargetTimes } from '../models/dialogueAnchor';
+import type { RehearsalSelector } from './RehearsalChanges';
+
+const spatial = new Set(['x', 'y', 'scaleX', 'scaleY', 'rotationDeg', 'flipX', 'anchor', 'depth', 'depthKeys',
+  'parentLayerId', 'parentAttachment', 'parentSpaceOffset', 'parentKeys', 'cameraSpace', 'shotMotion']);
+const field = (part: RehearsalSelector | undefined) => part && 'field' in part ? part.field : undefined;
+const id = (part: RehearsalSelector | undefined) => part && 'id' in part ? part.id : undefined;
+const time = (part: RehearsalSelector) => 'timeMs' in part ? part.timeMs : undefined;
+
+function parentContext(shot: Shot, layer: Layer) {
+  // Dependencies here describe the coordinate system, never names, colors, or unrelated layers.
+  const pending = [layer.id];
+  const seen = new Set<string>();
+  const rows = [];
+  while (pending.length > 0) {
+    const layerId = pending.pop()!;
+    if (seen.has(layerId)) continue;
+    seen.add(layerId);
+    const item = shot.layers.find(row => row.id === layerId);
+    if (!item) { rows.push({ layerId, missing: true }); continue; }
+    const { parentLayerId, parentAttachment, parentSpaceOffset, cameraSpace, parentKeys, source, animationTimeLink } = item;
+    const sourceIdentity = source.kind === 'character' ? { kind: source.kind, characterId: source.characterId } : source;
+    rows.push({ layerId, parentLayerId, parentAttachment, parentSpaceOffset, cameraSpace, parentKeys, sourceIdentity, animationTimeLink });
+    if (parentLayerId) pending.push(parentLayerId);
+    for (const row of parentKeys ?? []) if (row.parentLayerId) pending.push(row.parentLayerId);
+  }
+  return rows.sort((a, b) => a.layerId.localeCompare(b.layerId));
+}
+
+function anchorContext(shot: Shot, collection: string | undefined, memberId: string | undefined, frame: number | undefined) {
+  return (shot.dialogueAnchors ?? []).flatMap(anchor => {
+    const target = anchor.target;
+    if (!(collection === 'dialogues' && anchor.dialogueId === memberId ||
+      collection === 'dialogueAnchors' && (memberId === undefined || memberId === anchor.id) ||
+      collection === 'timelineEvents' && target.kind === 'event' && (memberId === undefined || memberId === target.eventId) ||
+      collection === 'layers' && target.kind === 'motion' && target.layerId === memberId ||
+      collection === 'camera' && target.kind === 'camera')) return [];
+    const times = dialogueAnchorTargetTimes(shot, anchor, true);
+    if (frame !== undefined && !times.includes(frame)) return [];
+    const dialogue = shot.dialogues.find(row => row.id === anchor.dialogueId);
+    return [{ anchor, times, dialogueEdgeTime: anchor.edge === 'start' ? dialogue?.startMs : dialogue?.endMs }];
+  }).sort((a, b) => a.anchor.id.localeCompare(b.anchor.id));
+}
+
+export function rehearsalSemanticContext(project: Project, path: readonly RehearsalSelector[]): string | undefined {
+  const shot = project.shots.find(row => row.id === id(path[1]));
+  if (!shot) return undefined;
+  const collection = field(path[2]);
+  const memberId = id(path[3]);
+  const property = field(path[4]);
+  const layer = collection === 'layers' && shot.layers.find(row => row.id === memberId);
+  const usesCoordinates = layer && property !== undefined && spatial.has(property);
+  const affectsLayerAnchors = layer && property === 'shotMotion';
+  const anchors = affectsLayerAnchors || collection === 'camera' || collection === 'dialogueAnchors' ||
+    collection === 'dialogues' && (property === undefined || property === 'startMs' || property === 'endMs') ||
+    collection === 'timelineEvents' && (property === undefined || property === 'startMs' || property === 'endMs' || property === 'layerId');
+  const layerOwnerChange = collection === 'layers' && memberId !== undefined && property === undefined;
+  const eventTiming = collection === 'timelineEvents' && (property === undefined || property === 'startMs' || property === 'endMs' || property === 'layerId');
+  if (!usesCoordinates && !anchors && !layerOwnerChange) return undefined;
+  const dependentLayers = layerOwnerChange || eventTiming ? shot.layers.flatMap(item => {
+    const related = [];
+    if (layerOwnerChange && item.id !== memberId) {
+      if (item.parentLayerId === memberId) related.push(['parent', item.parentAttachment, item.parentSpaceOffset]);
+      const keys = item.parentKeys?.filter(key => key.parentLayerId === memberId);
+      if (keys?.length) related.push(['parentKeys', keys]);
+      if (item.maskTargets?.includes(memberId)) related.push(['mask']);
+    }
+    const link = item.animationTimeLink;
+    if (link && (layerOwnerChange && link.sourceLayerId === memberId ||
+      eventTiming && (memberId === undefined || link.eventId === memberId))) related.push(['timeLink', link]);
+    return related.length ? [{ id: item.id, related }] : [];
+  }).sort((a, b) => a.id.localeCompare(b.id)) : undefined;
+  return JSON.stringify({
+    ...(usesCoordinates ? { parents: parentContext(shot, layer) } : {}),
+    ...(anchors ? { anchors: anchorContext(shot, collection, memberId, path.map(time).find(value => value !== undefined)) } : {}),
+    ...(dependentLayers ? { dependentLayers } : {}),
+  });
+}

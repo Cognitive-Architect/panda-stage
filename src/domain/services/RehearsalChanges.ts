@@ -1,4 +1,5 @@
 import type { Project } from '../models/project';
+import { rehearsalSemanticContext } from './rehearsal-semantic-guards';
 import { animationTargetIdentity, AnimationTargetRefSchema } from '../models/animationCore';
 
 export type RehearsalSelector = { field: string } | { id: string } | { timeMs: number } | { track: string };
@@ -6,6 +7,7 @@ export interface RehearsalChange {
   path: RehearsalSelector[];
   before: unknown;
   after: unknown;
+  semantics?: { before: string | null; after: string | null };
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -83,7 +85,11 @@ export function rehearsalChanges(base: Project, draft: Project, shotIds: readonl
     if (shot.sharedSceneLink || changed.sharedSceneLink) throw new Error('An attached shared-scene Shot cannot be independently rehearsed yet.');
     diff(shot, changed, [{ field: 'shots' }, { id: shot.id }]);
   });
-  return changes;
+  return changes.map(change => {
+    const before = rehearsalSemanticContext(base, change.path);
+    const after = rehearsalSemanticContext(draft, change.path);
+    return before === undefined && after === undefined ? change : { ...change, semantics: { before: before ?? null, after: after ?? null } };
+  });
 }
 
 function matches(item: unknown, selector: Exclude<RehearsalSelector, { field: string }>): boolean {
@@ -133,7 +139,8 @@ function writeAt(value: unknown, [part, ...rest]: RehearsalSelector[], replaceme
   throw new Error('The stable owner is no longer present.');
 }
 
-export function applyRehearsalChanges(current: Project, changes: readonly RehearsalChange[]) {
+export function applyRehearsalChanges(current: Project, changes: readonly RehearsalChange[],
+  options: { requireSemanticBaseline?: boolean } = {}) {
   let project = current;
   const conflicts: RehearsalSelector[][] = [];
   for (const change of changes) {
@@ -145,13 +152,26 @@ export function applyRehearsalChanges(current: Project, changes: readonly Rehear
       conflicts.push(change.path);
       continue;
     }
+    const context = change.semantics || options.requireSemanticBaseline ? rehearsalSemanticContext(current, change.path) : undefined;
+    // Old review receipts remain readable, but cannot safely reverse a context-dependent edit without the original evidence.
+    if (options.requireSemanticBaseline && !change.semantics && context !== undefined) {
+      conflicts.push(change.path);
+      continue;
+    }
     const actual = lookup(project, change.path);
-    if (actual.found && equal(actual.value, change.after)) continue;
-    if (!actual.found || !equal(actual.value, change.before)) {
+    if (actual.found && equal(actual.value, change.after) &&
+      (!change.semantics || (context ?? null) === change.semantics.after)) continue;
+    if (!actual.found || !equal(actual.value, change.before) ||
+      change.semantics && (context ?? null) !== change.semantics.before) {
       conflicts.push(change.path);
       continue;
     }
     project = writeAt(project, change.path, change.after) as Project;
   }
-  return { project, conflicts };
+  // Check the resulting interpretation too: individually valid picks can still
+  // combine a spatial edit with an incompatible reparent from another candidate.
+  if (!conflicts.length) for (const change of changes) {
+    if (change.semantics && (rehearsalSemanticContext(project, change.path) ?? null) !== change.semantics.after) conflicts.push(change.path);
+  }
+  return { project: conflicts.length ? current : project, conflicts };
 }

@@ -15,5 +15,6 @@ export function prepareDirectorReview(before: Project, after: Project, shotIds: 
 export function reverseDirectorReview(current: Project, receipt: DirectorReceipt) {
   return applyRehearsalChanges(current, [...receipt.changes].reverse().map(change => ({
     path: change.path, before: change.after, after: change.before,
-  })));
+    ...(change.semantics ? { semantics: { before: change.semantics.after, after: change.semantics.before } } : {}),
+  })), { requireSemanticBaseline: true });
 }

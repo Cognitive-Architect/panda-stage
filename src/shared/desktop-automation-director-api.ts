@@ -6,6 +6,7 @@ const ChangeSchema = z.strictObject({
   path: z.array(RehearsalSelectorSchema).min(3).max(32),
   before: z.json().optional(),
   after: z.json().optional(),
+  semantics: z.strictObject({ before: z.string().nullable(), after: z.string().nullable() }).optional(),
 }).refine(change => {
   const [root, shot] = change.path;
   return root && 'field' in root && root.field === 'shots' && shot && 'id' in shot &&
