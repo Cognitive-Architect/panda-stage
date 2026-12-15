@@ -172,6 +172,7 @@ export interface BuiltProjectResourceImportCandidate {
   importedVoiceProfiles: VoiceProfile[];
   importedSubtitleStyles: SubtitleStyle[];
   createdShotIds: string[];
+  shotTemplateResults: Array<{ sourceId: string; targetId: string; mode: 'instantiate' | 'retain' }>;
   importedShotTemplateIds?: string[];
   importedAnimationSegmentIds?: string[];
   importedMotionPresetIds?: string[];
@@ -2386,6 +2387,7 @@ export function buildImportedProjectCandidate(options: {
 
   const createdShots: Shot[] = [];
   const retainedTemplates: ShotTemplate[] = [];
+  const shotTemplateResults: BuiltProjectResourceImportCandidate['shotTemplateResults'] = [];
   const retainedIds = retainedShotTemplateIds(selections ?? []);
   const occupiedTemplateNames = new Set((targetProject.shotTemplates ?? []).map(item => normalizeResourceName(item.name)));
   const occupiedShotNames = new Set(
@@ -2515,14 +2517,16 @@ export function buildImportedProjectCandidate(options: {
           parkedExpressionId: (owner, id) => characterExpressionIdMaps.get(owner)?.get(id),
         },
       });
+    shotTemplateResults.push({ sourceId: templateId, targetId: rebased.id, mode: retain ? 'retain' : 'instantiate' });
     if (!retain) {
       createdShots.push(rebased);
     } else {
-      const { durationMs, defaultSubtitleStyleId, layers, backgroundLayerId, audioClips, creativeIntents, timelineEvents, camera } = rebased;
+      const { durationMs, defaultSubtitleStyleId, layers, backgroundLayerId, audioClips, creativeIntents, timelineEvents, camera, retainedBeyondDuration } = rebased;
       retainedTemplates.push({ id: rebased.id, name: rebased.name, createdAt: updatedAtIso, updatedAt: updatedAtIso,
         includeNonDialogueAudio: template.includeNonDialogueAudio,
         snapshot: { durationMs, defaultSubtitleStyleId, layers, backgroundLayerId, audioClips, timelineEvents,
-          ...(creativeIntents?.length ? { creativeIntents } : {}), ...(camera ? { camera } : {}) } });
+          ...(creativeIntents?.length ? { creativeIntents } : {}),
+          ...(retainedBeyondDuration ? { retainedBeyondDuration } : {}), ...(camera ? { camera } : {}) } });
     }
   }
 
@@ -2640,6 +2644,7 @@ export function buildImportedProjectCandidate(options: {
     importedVoiceProfiles,
     importedSubtitleStyles,
     createdShotIds: createdShots.map((shot) => shot.id),
+    shotTemplateResults,
     ...(importedMotionPresets.length ? { importedMotionPresetIds: importedMotionPresets.map(item => item.id) } : {}),
     ...(importedActions.length ? { importedActions } : {}),
     ...(importedActionRecipes.length ? { importedActionRecipeIds: importedActionRecipes.map(item => item.id) } : {}),

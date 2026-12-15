@@ -325,6 +325,9 @@ export const ProjectResourceImportApplyResponseSchema = z.union([
       importedVoiceProfiles: z.array(VoiceProfileSchema),
       /** Shots instantiated from selected cross-project Shot templates. */
       createdShotIds: z.array(IdSchema).optional(),
+      shotTemplateResults: z.array(z.strictObject({
+        sourceId: IdSchema, targetId: IdSchema, mode: z.enum(['instantiate', 'retain']),
+      })).max(100).optional(),
       importedShotTemplateIds: z.array(IdSchema).optional(),
       importedAnimationSegmentIds: z.array(IdSchema).optional(),
       importedMotionPresetIds: z.array(IdSchema).optional(),

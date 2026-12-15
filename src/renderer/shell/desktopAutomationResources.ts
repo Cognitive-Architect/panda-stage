@@ -80,6 +80,7 @@ export async function executeDesktopResourceCommand(
             ...(response.importedActions?.length ? { importedActions: response.importedActions } : {}),
             ...(response.importedMotionPresetIds?.length ? { importedMotionPresetIds: response.importedMotionPresetIds } : {}),
             ...(response.importedActionRecipeIds?.length ? { importedActionRecipeIds: response.importedActionRecipeIds } : {}),
+            ...(response.shotTemplateResults?.length ? { shotTemplateResults: response.shotTemplateResults } : {}),
             ...(response.importedShotTemplateIds?.length ? { importedShotTemplateIds: response.importedShotTemplateIds } : {}),
           });
           else errorCode = response.error.code;

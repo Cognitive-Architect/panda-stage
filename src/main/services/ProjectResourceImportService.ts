@@ -114,6 +114,7 @@ export interface ProjectResourceImportOperation {
   reusedCharacterIds: string[];
   importedVoiceProfiles: VoiceProfile[];
   createdShotIds: string[];
+  shotTemplateResults?: Array<{ sourceId: string; targetId: string; mode: 'instantiate' | 'retain' }>;
   importedShotTemplateIds?: string[];
   importedAnimationSegmentIds?: string[];
   importedActions?: { sourceId: string; characterId: string; actionId: string }[];
@@ -860,6 +861,7 @@ export class ProjectResourceImportService {
               reusedCharacterIds: candidate.reusedCharacterIds,
               importedVoiceProfiles: candidate.importedVoiceProfiles,
               createdShotIds: candidate.createdShotIds,
+              ...(candidate.shotTemplateResults.length ? { shotTemplateResults: candidate.shotTemplateResults } : {}),
               ...(candidate.importedAnimationSegmentIds?.length ? { importedAnimationSegmentIds: candidate.importedAnimationSegmentIds } : {}),
               ...(candidate.importedActions?.length ? { importedActions: candidate.importedActions } : {}),
               ...(candidate.importedMotionPresetIds?.length ? { importedMotionPresetIds: candidate.importedMotionPresetIds } : {}),
@@ -919,6 +921,7 @@ export class ProjectResourceImportService {
             reusedCharacterIds: candidate.reusedCharacterIds,
             importedVoiceProfiles: candidate.importedVoiceProfiles,
             createdShotIds: candidate.createdShotIds,
+            ...(candidate.shotTemplateResults.length ? { shotTemplateResults: candidate.shotTemplateResults } : {}),
             ...(candidate.importedAnimationSegmentIds?.length ? { importedAnimationSegmentIds: candidate.importedAnimationSegmentIds } : {}),
             ...(candidate.importedActions?.length ? { importedActions: candidate.importedActions } : {}),
             ...(candidate.importedMotionPresetIds?.length ? { importedMotionPresetIds: candidate.importedMotionPresetIds } : {}),

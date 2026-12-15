@@ -332,7 +332,7 @@ describe('ProjectResourceImportService integration', () => {
     expect(reopened.assets).toEqual(project.assets);
   });
 
-  it('imports and restores audio referenced only by a retained template segment', async () => {
+  it('imports a mixed ordered template batch and preserves audio referenced only by hidden tails', async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), 'template-retained-audio-'));
     tempRoots.push(dir);
     const { sourceRoot, sourceProject, characterId, propAssetId } = await createSourceFixture(dir);
@@ -364,7 +364,9 @@ describe('ProjectResourceImportService integration', () => {
     const shorter = resizeShotDurationNonDestructive(candidate, shot.id, 1200).project;
     const saved = shots.saveShotTemplate(shorter, shot.id, { name: 'Retained SFX', includeNonDialogueAudio: true });
     const template = saved.shotTemplates![0]!;
-    const sourceDocument = JSON.stringify({ ...saved, shots: [] });
+    const retainedSource = shots.saveShotTemplate(saved, shot.id, { name: 'Retained copy', includeNonDialogueAudio: true });
+    const retainedTemplate = retainedSource.shotTemplates![1]!;
+    const sourceDocument = JSON.stringify({ ...retainedSource, shots: [] });
     await writeFile(path.join(sourceRoot, 'project.json'), sourceDocument);
     const projectService = new ProjectService();
     const targetRoot = path.join(dir, 'target.pandastage');
@@ -374,13 +376,32 @@ describe('ProjectResourceImportService integration', () => {
     const scope = { projectRoot: targetRoot, project, baseRevision: 0, openInstanceId: 8 };
     const choice = await importer.selectSourceProject(scope, sourceRoot);
     if (!choice.ok || choice.status !== 'selected') throw new Error('Expected template source');
-    await importer.importResources({ ...scope, sourceToken: choice.sourceToken, resources: [{ kind: 'shot-template', id: template.id }] });
+    const request = { ...scope, sourceToken: choice.sourceToken, resources: [
+      { kind: 'shot-template' as const, id: retainedTemplate.id, templateMode: 'retain' as const },
+      { kind: 'shot-template' as const, id: template.id },
+    ] };
+    expect(importer.previewImport(request)).toMatchObject({ ok: true, retainedTemplateCount: 1, instantiatedShotCount: 1 });
+    const receipt = await importer.importResources(request);
+    expect(receipt.importedAssets.filter(asset => asset.kind === 'audio')).toHaveLength(1);
+    expect(ProjectResourceImportApplyResponseSchema.parse({ ...receipt, ok: true, status: 'completed' })).toMatchObject({
+      shotTemplateResults: [
+        { sourceId: retainedTemplate.id, targetId: receipt.importedShotTemplateIds![0], mode: 'retain' },
+        { sourceId: template.id, targetId: receipt.createdShotIds[0], mode: 'instantiate' },
+      ],
+    });
     const reopened = (await projectService.openReadOnly(targetRoot)).project;
     const target = reopened.shots[0]!;
     const hidden = target.retainedBeyondDuration!.audioClips[0]!;
     const media = reopened.assets.find(asset => asset.id === hidden.assetId)!;
     expect(hidden.assetId).not.toBe(assetId);
     expect(await readFile(path.join(targetRoot, media.relativePath))).toEqual(wav);
+    const retained = reopened.shotTemplates!.find(item => item.id === receipt.importedShotTemplateIds![0])!;
+    expect(retained.snapshot.retainedBeyondDuration?.audioClips[0]).toMatchObject({ assetId: media.id, startMs: 1800 });
+    const fromRetained = shots.createShotFromTemplate(reopened, retained.id);
+    const newShot = fromRetained.shots.at(-1)!;
+    const extended = resizeShotDurationNonDestructive(fromRetained, newShot.id, 3000).project.shots.at(-1)!;
+    expect(extended.audioClips[0]).toMatchObject({ assetId: media.id, startMs: 1800 });
+    expect(extended.audioClips[0]?.id).not.toBe(hidden.id);
     const restored = resizeShotDurationNonDestructive(reopened, target.id, 3000).project;
     expect(restored.shots[0]!.audioClips).toEqual([hidden]);
     const actor = restored.characters[0]!;
