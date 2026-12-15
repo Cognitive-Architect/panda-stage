@@ -1025,6 +1025,7 @@ async function initialize(): Promise<void> {
       importAssets: createDesktopAutomationAssetImporter(assetImportService,
         projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null),
       thumbnailGenerator,
+      libraryAudioProbe: ffmpegAdapter,
       flaInspection: createDesktopFlaInspectionJobs(flaImportService, flaSnapshotSession, flaPartPreviewService,
         flaFrameSequenceService ? {
           store: flaFrameSequenceService,

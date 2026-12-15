@@ -5,6 +5,7 @@ const { constants } = require('node:fs');
 const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
+const { performance } = require('node:perf_hooks');
 const SESSION_FILENAME = /^desktop-automation-([a-f0-9-]{36})\.json$/u;
 
 function call(port, request, timeout = 23_000) {
@@ -21,6 +22,340 @@ function call(port, request, timeout = 23_000) {
       try { resolve(JSON.parse(response)); } catch { reject(new Error('The desktop editor returned an invalid result.')); }
     });
   });
+}
+
+// The installed bootstrap stays alive; each request still uses the formal local dispatcher.
+function streamTransport(descriptor) {
+  let socket, active;
+  let chunks = [], bytes = 0;
+  const clear = () => { chunks = []; bytes = 0; };
+  function disconnect(link, error) {
+    if (link !== socket) return;
+    socket = undefined;
+    clear();
+    if (active) {
+      const { id, reject, timer } = active;
+      active = undefined;
+      clearTimeout(timer);
+      reject(Object.assign(error, { wireRequestId: id }));
+    }
+    link.destroy();
+  }
+
+  function connect() {
+    const link = net.createConnection({ host: '127.0.0.1', port: descriptor.port });
+    socket = link;
+    link.once('connect', () => {
+      if (link === socket && active?.timings) active.connectMs = performance.now() - active.started;
+    });
+    link.on('error', error => disconnect(link, error));
+    link.on('close', () => disconnect(link, new Error('Desktop connection closed.')));
+    link.on('data', chunk => {
+      if (socket !== link) return;
+      try {
+        if (!active || bytes + chunk.length > 64 * 1024 * 1024) throw new Error('Unexpected or oversized desktop reply.');
+        const end = chunk.indexOf(10);
+        bytes += chunk.length;
+        if (end === -1) { chunks.push(chunk); return; }
+        if (end !== chunk.length - 1) throw new Error('Unexpected extra desktop reply.');
+        chunks.push(chunk.subarray(0, end));
+        const frame = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        if (frame.id !== active.id || typeof frame.result?.ok !== 'boolean') throw new Error('Desktop reply does not match the request.');
+        const { id, resolve, timer, started, connected, connectMs } = active;
+        active = undefined;
+        clearTimeout(timer);
+        clear();
+        if (['UNAUTHORIZED', 'INVALID_REQUEST'].includes(frame.result.code)) disconnect(link, new Error('Request rejected.'));
+        resolve({ result: frame.result.outcomeUnknown ? { ...frame.result, wireRequestId: id } : frame.result, timing: { elapsedMs: performance.now() - started, reusedConnection: connected, ...(connectMs !== undefined ? { connectMs } : {}), ...frame.timing } });
+      } catch (error) {
+        disconnect(link, error);
+      }
+    });
+    return link;
+  }
+
+  return {
+    send(command, timings) {
+      const id = randomUUID();
+      const frame = JSON.stringify({ protocol: descriptor.protocol, credential: descriptor.credential, stream: { id, timings }, command });
+      if (Buffer.byteLength(frame) + 1 > 64 * 1024) return Promise.resolve({
+        result: { ok: false, code: 'INVALID_REQUEST', message: 'Request exceeds the local command size limit.' },
+      });
+      if (active) throw new Error('A stream request is already in flight.');
+      const started = performance.now();
+      const connected = Boolean(socket);
+      const link = socket ?? connect();
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => disconnect(link, new Error('Desktop command timed out.')), 23_000);
+        active = { id, resolve, reject, timer, started, connected, timings };
+        link.write(frame + '\n');
+      });
+    },
+    close() { if (socket) disconnect(socket, new Error('CLI stream finished.')); },
+  };
+}
+
+async function* streamLines(input) {
+  let pieces = [], size = 0;
+  for await (const chunk of input) {
+    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8');
+    let start = 0;
+    while (start < bytes.length) {
+      const newline = bytes.indexOf(10, start);
+      const end = newline < 0 ? bytes.length : newline;
+      const part = bytes.subarray(start, end);
+      size += part.length;
+      if (size > 64 * 1024) throw new Error('Stream input line exceeds the local request size limit.');
+      pieces.push(part);
+      if (newline < 0) break;
+      const line = Buffer.concat(pieces).toString('utf8').trim();
+      pieces = [];
+      size = 0;
+      if (line) yield line;
+      start = end + 1;
+    }
+  }
+  if (size > 0) throw new Error('A stream request must end with a newline.');
+}
+
+function writeResult(output, result) {
+  return new Promise((resolve, reject) => {
+    output.write(JSON.stringify(result) + '\n', error => error ? reject(error) : resolve());
+  });
+}
+
+const rehearsalRevisionActions = new Set(['start', 'confirm', 'extract-motion', 'retain', 'resume', 'discard-draft']);
+
+function withBoundProject(request, bound) {
+  if (!bound || 'session' in request || 'expectedRevision' in request ||
+      (request.name === 'rehearsal' && request.action && typeof request.action === 'object' && 'expectedRevision' in request.action)) {
+    throw new Error('Use an explicit bind first, or pass explicit guards without useBoundProject.');
+  }
+  if (request.name === 'rehearsal') {
+    return { ...request, session: bound.session,
+      ...(rehearsalRevisionActions.has(request.action?.kind) ?
+        { action: { ...request.action, expectedRevision: bound.revision } } : {}) };
+  }
+  return { ...request, session: bound.session, expectedRevision: bound.revision };
+}
+
+const watchedReceiptCommands = new Set(['job.status', 'production.status']);
+const activeReceiptStatuses = new Set(['pending', 'running', 'cancelling']);
+const settledReceiptStatuses = new Set(['completed', 'failed', 'cancelled', 'partial', 'unknown']);
+
+function receiptWatcher(descriptor, command, id, intervalMs, timeoutMs, emit, release) {
+  const transport = streamTransport(descriptor);
+  let paused, deadline, stopped = false, last;
+  function stop() {
+    if (stopped) return;
+    stopped = true;
+    clearTimeout(paused);
+    clearTimeout(deadline);
+    transport.close();
+    release();
+  }
+  async function notify(state, result) {
+    if (stopped) return;
+    if (state !== 'progress') stop();
+    await emit({ id, event: 'receipt', state, result });
+  }
+  async function poll() {
+    try {
+      const { result } = await transport.send(command, false);
+      if (stopped) return;
+      const status = result.data?.status;
+      if (!result.ok) return await notify('unavailable', result);
+      if (settledReceiptStatuses.has(status)) return await notify('settled', result);
+      if (!activeReceiptStatuses.has(status)) return await notify('unavailable', { ok: false, code: 'UNAVAILABLE',
+        message: 'Unrecognized formal receipt state. Read its status directly before deciding on recovery.' });
+      const snapshot = JSON.stringify(result);
+      if (snapshot !== last) {
+        last = snapshot;
+        await notify('progress', result);
+      }
+      if (!stopped) paused = setTimeout(() => void poll(), intervalMs);
+    } catch {
+      if (stopped) return;
+      await notify('unavailable', { ok: false, code: 'UNAVAILABLE',
+        message: 'Could not read the original receipt. Verify its status or reconcile; no operation was repeated.' }).catch(stop);
+    }
+  }
+  return {
+    start() {
+      deadline = setTimeout(() => {
+        // Stop observation even if a poll or stdout write is still in flight.
+        stop();
+        void emit({ id, event: 'receipt', state: 'expired', result: { ok: false, code: 'TIMEOUT',
+          message: 'The local watch ended. The formal job was not stopped; read its current status.' } }).catch(() => undefined);
+      }, timeoutMs);
+      void poll();
+    },
+    stop,
+  };
+}
+
+async function runStream(descriptor, findSessions, input, output, startupTiming) {
+  let transport = streamTransport(descriptor);
+  const watches = new Map();
+  function stopWatches() { for (const watch of watches.values()) watch.stop(); }
+  let needsRebind = false;
+  let bound;
+  let first = true;
+  async function recovery() {
+    needsRebind = true;
+    bound = undefined;
+    stopWatches();
+    transport.close();
+    try {
+      const sessions = (await findSessions()).map(session => session.info);
+      return { status: sessions.length ? 'bind-required' : 'no-live-session', sessions };
+    } catch {
+      return { status: 'discovery-failed' };
+    }
+  }
+  async function inspectSession(sessionId, timings, adopt) {
+    const selectionStarted = timings ? performance.now() : undefined;
+    const selected = (await findSessions()).find(session => session.info.sessionId === sessionId);
+    const selectionDiscoveryMs = selectionStarted === undefined ? undefined : performance.now() - selectionStarted;
+    if (!selected) return { result: { ok: false, code: 'SESSION_REQUIRED', message: 'The explicitly selected desktop session is no longer live.' } };
+    const candidate = streamTransport(selected.descriptor);
+    try {
+      const answer = await candidate.send({ name: 'query', target: { kind: 'project' } }, timings);
+      // Never install a discovered endpoint without rechecking all requested identities.
+      if (answer.result.ok && adopt?.(answer.result.data)) {
+        transport.close();
+        transport = candidate;
+        descriptor = selected.descriptor;
+        needsRebind = false;
+      }
+      return selectionDiscoveryMs === undefined ? answer : { ...answer, timing: { ...answer.timing, selectionDiscoveryMs } };
+    } catch {
+      return { result: { ok: false, code: 'UNAVAILABLE', message: 'Could not query the explicitly selected desktop session.' } };
+    } finally {
+      if (transport !== candidate) candidate.close();
+    }
+  }
+  try {
+    for await (const line of streamLines(input)) {
+      let id = null, response, startWatch;
+      try {
+        const parsed = JSON.parse(line);
+        if (parsed && typeof parsed.id === 'string' && parsed.id.length <= 128) id = parsed.id;
+        if (!id || !parsed.command || Array.isArray(parsed.command) ||
+          typeof parsed.command.name !== 'string' ||
+          Object.keys(parsed).some(key => !['id', 'command', 'timings', 'useBoundProject'].includes(key)) ||
+          (parsed.timings !== undefined && typeof parsed.timings !== 'boolean') ||
+          (parsed.useBoundProject !== undefined && typeof parsed.useBoundProject !== 'boolean')) throw new Error('Expected {id,command,timings?,useBoundProject?}.');
+
+        const request = parsed.command;
+        const isBind = request.name === 'bind';
+        let answer;
+        if (watches.has(id)) throw new Error('The request ID is already used by an active watch.');
+        if (request.name === 'watch') {
+          const { status, intervalMs = 500, timeoutMs = 300_000 } = request;
+          if (parsed.useBoundProject || !watchedReceiptCommands.has(status?.name) ||
+              (status.name === 'production.status' && 'unit' in status) ||
+              Object.keys(request).some(key => !['name', 'status', 'intervalMs', 'timeoutMs'].includes(key)) ||
+              !Number.isSafeInteger(intervalMs) || intervalMs < 250 || intervalMs > 10_000 ||
+              !Number.isSafeInteger(timeoutMs) || timeoutMs < 1_000 || timeoutMs > 1_800_000) {
+            throw new Error('watch accepts a formal job.status or production.status summary, intervalMs 250–10000, timeoutMs 1000–1800000.');
+          }
+          if (needsRebind) answer = { result: { ok: false, code: 'SESSION_REQUIRED', message: 'Verify then bind the intended session before watching.' } };
+          else if (watches.size >= 4) answer = { result: { ok: false, code: 'UNAVAILABLE', message: 'At most four receipt watches may be active.' } };
+          else {
+            const watch = receiptWatcher(descriptor, status, id, intervalMs, timeoutMs, frame => writeResult(output, frame), () => watches.delete(id));
+            watches.set(id, watch);
+            startWatch = watch.start;
+            answer = { result: { ok: true, data: { watching: id } } };
+          }
+        } else if (request.name === 'unwatch') {
+          if (parsed.useBoundProject || Object.keys(request).length !== 2 || typeof request.watchId !== 'string') {
+            throw new Error('unwatch requires a watchId and never cancels the formal job.');
+          }
+          const watch = watches.get(request.watchId);
+          watch?.stop();
+          answer = { result: { ok: true, data: { released: Boolean(watch) } } };
+        } else if (request.name === 'sessions') {
+          if (parsed.useBoundProject || Object.keys(request).length !== 1) throw new Error('sessions takes no parameters.');
+          answer = { result: { ok: true, data: { sessions: (await findSessions()).map(session => session.info) } } };
+        } else if (request.name === 'inspect-session') {
+          if (parsed.useBoundProject || Object.keys(request).length !== 2 || typeof request.sessionId !== 'string' || !request.sessionId) {
+            throw new Error('inspect-session requires a sessionId and does not bind it.');
+          }
+          answer = await inspectSession(request.sessionId, parsed.timings === true);
+        } else {
+          if (isBind) {
+            if (parsed.useBoundProject || typeof request.projectId !== 'string' || !request.projectId ||
+                !Number.isSafeInteger(request.instanceId) || request.instanceId < 0 ||
+                (request.sessionId !== undefined && (typeof request.sessionId !== 'string' || !request.sessionId)) ||
+                Object.keys(request).some(key => !['name', 'sessionId', 'projectId', 'instanceId'].includes(key))) {
+              throw new Error('bind requires the explicitly selected projectId and instanceId, and sessionId when recovering.');
+            }
+            bound = undefined;
+            if (request.sessionId !== undefined) {
+              answer = await inspectSession(request.sessionId, parsed.timings === true, actual =>
+                actual?.session?.sessionId === request.sessionId && actual.session.projectId === request.projectId &&
+                actual.session.instanceId === request.instanceId && Number.isSafeInteger(actual.revision));
+            }
+          }
+          if (!answer && needsRebind) {
+            answer = { result: { ok: false, code: 'SESSION_REQUIRED',
+              message: 'Run sessions, verify the intended Project, then bind with its sessionId, projectId and instanceId.' } };
+          }
+          if (!answer) {
+            const command = isBind ? { name: 'query', target: { kind: 'project' } }
+              : parsed.useBoundProject ? withBoundProject(request, bound) : request;
+            const retryable = isBind || ['query', 'state', 'session.info', 'help', 'capabilities'].includes(command.name);
+            try {
+              answer = await transport.send(command, parsed.timings === true);
+            } catch (error) {
+              if (retryable) {
+                try { answer = await transport.send(command, parsed.timings === true); } catch {
+                  answer = { result: { ok: false, code: 'UNAVAILABLE', message: 'Could not query the original desktop connection.' },
+                    recovery: await recovery() };
+                }
+              } else {
+                answer = { result: { ok: false, code: 'UNAVAILABLE', outcomeUnknown: true,
+                  wireRequestId: error.wireRequestId,
+                  message: 'Connection ended before a receipt arrived. Verify the original operation or saved state; it was not repeated.' } };
+              }
+            }
+            if (answer.result.outcomeUnknown) {
+              if (parsed.useBoundProject || bound?.session.projectId === command.session?.projectId) bound = undefined;
+              if (typeof command.operationId === 'string' && !answer.result.operationId) answer.result.operationId = command.operationId;
+            }
+            if (answer.result.code === 'UNAUTHORIZED') answer.recovery = await recovery();
+          }
+
+          if (isBind && answer.result.ok) {
+            const actual = answer.result.data;
+            if (actual?.session?.projectId !== request.projectId || actual?.session?.instanceId !== request.instanceId ||
+                (request.sessionId !== undefined && actual.session.sessionId !== request.sessionId) ||
+                !Number.isSafeInteger(actual?.revision)) {
+              answer.result = { ok: false, code: 'STALE_SESSION', message: 'The selected Project instance is not active.' };
+            } else {
+              stopWatches();
+              bound = { session: actual.session, revision: actual.revision };
+            }
+          } else if (bound && parsed.useBoundProject) {
+            if (answer.result.code === 'STALE_SESSION' || answer.result.code === 'REVISION_CONFLICT' || answer.result.outcomeUnknown) bound = undefined;
+            else if (answer.result.ok && Number.isSafeInteger(answer.result.data?.revision)) bound.revision = answer.result.data.revision;
+          }
+        }
+        response = { id, ...answer, ...(parsed.timings && first && answer.timing ?
+          { timing: { ...answer.timing, ...startupTiming } } : {}) };
+      } catch (error) {
+        response = { id, result: { ok: false, code: 'CLI_ERROR', message: error.message } };
+      }
+      first = false;
+      await writeResult(output, response);
+      startWatch?.();
+    }
+  } finally {
+    stopWatches();
+    transport.close();
+  }
+  return 0;
 }
 
 async function readStdin(maxBytes = 64 * 1024) {
@@ -103,6 +438,26 @@ async function discover(dir) {
   return live.sort((a, b) => a.info.sessionId.localeCompare(b.info.sessionId));
 }
 
+async function findLiveSessions(options) {
+  const file = options['--session-file'];
+  const folder = options['--session-dir'] ?? (file && path.dirname(path.resolve(file)));
+  const sessions = (await Promise.all((folder ? [folder] : defaultSessionDirs()).map(discover))).flat();
+  if (file && !SESSION_FILENAME.test(path.basename(file))) {
+    // Explicit custom descriptor paths still participate, but only after a live identity handshake.
+    try {
+      const descriptor = await readDescriptor(file);
+      const result = await command(descriptor, 'session.info', {}, 700);
+      const data = result.ok && result.data;
+      if (data && data.protocol === descriptor.protocol &&
+          typeof data.sessionId === 'string' && SESSION_FILENAME.test(`desktop-automation-${data.sessionId}.json`) &&
+          typeof data.appVersion === 'string') {
+        sessions.push({ descriptor, info: { protocol: data.protocol, sessionId: data.sessionId, appVersion: data.appVersion } });
+      }
+    } catch { /* Original custom descriptor is no longer usable. */ }
+  }
+  return [...new Map(sessions.map(session => [session.info.sessionId, session])).values()];
+}
+
 const visualCommands = ['library.preview', 'asset.image.read', 'animation.frame.read',
   'character.appearance.read', 'fla.inspect.preview.status', 'fla.inspect.parts.status'];
 
@@ -129,23 +484,59 @@ async function deliverImages(data, folder) {
 
 const storyboardHelp = {
   name: 'observe.storyboard', limit: 12, requiresImageDir: true,
-  parameters: 'session, expectedRevision, shotIds (1–12), optional sampleLimit (2–8), frameIndexesByShot (1–8 exact frames per selected Shot), output, cameraMode.',
+  parameters: 'session, expectedRevision, shotIds (1–12) or projectPage:{offset?,limit?} (ordered, limit 1–12); optional sampleLimit (2–12), frameIndexesByShot (1–12 exact frames per selected Shot), output, region, cameraMode.',
 };
 const htmlEscape = value => String(value).replace(/[&<>"']/gu, char =>
   ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]);
 
 async function runStoryboard(descriptor, input, folder) {
-  const { session, expectedRevision, shotIds, sampleLimit = 4, frameIndexesByShot = {}, output, cameraMode } = input;
+  const { session, expectedRevision, projectPage, sampleLimit = projectPage ? 2 : 4, frameIndexesByShot = {}, output, region, cameraMode } = input;
+  let { shotIds } = input;
   const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu;
-  if (!folder || !session || !Number.isSafeInteger(expectedRevision) || expectedRevision < 0 ||
-      !Array.isArray(shotIds) || !shotIds.length || shotIds.length > storyboardHelp.limit ||
-      new Set(shotIds).size !== shotIds.length || shotIds.some(id => typeof id !== 'string' || !uuid.test(id)) ||
-      !Number.isInteger(sampleLimit) || sampleLimit < 2 || sampleLimit > 8 ||
-      !frameIndexesByShot || typeof frameIndexesByShot !== 'object' || Array.isArray(frameIndexesByShot) ||
-      Object.entries(frameIndexesByShot).some(([shotId, indexes]) => !shotIds.includes(shotId) ||
-        !Array.isArray(indexes) || !indexes.length || indexes.length > 8 || new Set(indexes).size !== indexes.length ||
-        indexes.some(index => !Number.isSafeInteger(index) || index < 0))) {
+  const validIds = ids => Array.isArray(ids) && ids.length <= storyboardHelp.limit &&
+    new Set(ids).size === ids.length && ids.every(id => typeof id === 'string' && uuid.test(id));
+  if (!folder || !session || typeof session.sessionId !== 'string' || !uuid.test(session.sessionId) ||
+      typeof session.projectId !== 'string' || !uuid.test(session.projectId) || !Number.isSafeInteger(session.instanceId) ||
+      !Number.isSafeInteger(expectedRevision) || expectedRevision < 0 || !Number.isInteger(sampleLimit) || sampleLimit < 2 || sampleLimit > 12 ||
+      !frameIndexesByShot || typeof frameIndexesByShot !== 'object' || Array.isArray(frameIndexesByShot)) {
     throw new Error('Provide --image-dir and ' + storyboardHelp.parameters);
+  }
+  let page, shotDetails;
+  if (projectPage !== undefined) {
+    if (!projectPage || typeof projectPage !== 'object' || Array.isArray(projectPage) || shotIds !== undefined ||
+        Object.keys(projectPage).some(key => !['offset', 'limit'].includes(key))) {
+      throw new Error('Use exactly one of shotIds or projectPage.');
+    }
+    const { offset = 0, limit = 4 } = projectPage;
+    if (!Number.isSafeInteger(offset) || offset < 0 || offset > 1_000_000 ||
+        !Number.isSafeInteger(limit) || limit < 1 || limit > storyboardHelp.limit) {
+      throw new Error('Project storyboard page is outside the supported bounds.');
+    }
+    const snapshot = await command(descriptor, 'query', { target: { kind: 'shots', offset, limit } });
+    if (!snapshot.ok) return snapshot;
+    const { session: observed, revision, items, total, nextOffset } = snapshot.data;
+    if (observed?.sessionId !== session.sessionId || observed.projectId !== session.projectId || observed.instanceId !== session.instanceId) {
+      return { ok: false, code: 'STALE_SESSION', message: 'The storyboard Project instance changed.' };
+    }
+    if (revision !== expectedRevision) {
+      return { ok: false, code: 'REVISION_CONFLICT', message: 'The storyboard Project revision changed. Restart the overview at its new revision.' };
+    }
+    if (snapshot.data.offset !== offset || !Number.isSafeInteger(total) || total < 0 ||
+        !Array.isArray(items) || items.length !== Math.min(limit, Math.max(total - offset, 0)) ||
+        items.some((row, index) => !row || typeof row.name !== 'string' || row.index !== offset + index) ||
+        !validIds(items.map(row => row.id)) || nextOffset !== (offset + limit < total ? offset + limit : null)) {
+      return { ok: false, code: 'COMMAND_FAILED', message: 'The editor returned an invalid ordered Shot page.' };
+    }
+    shotIds = items.map(row => row.id);
+    shotDetails = new Map(items.map(({ id, name, index }) => [id, { name, index }]));
+    page = { offset, limit, total, nextOffset };
+  } else if (!validIds(shotIds) || !shotIds.length) {
+    throw new Error('Provide --image-dir and ' + storyboardHelp.parameters);
+  }
+  if (Object.entries(frameIndexesByShot).some(([shotId, indexes]) => !shotIds.includes(shotId) ||
+      !Array.isArray(indexes) || !indexes.length || indexes.length > 12 || new Set(indexes).size !== indexes.length ||
+      indexes.some(index => !Number.isSafeInteger(index) || index < 0))) {
+    throw new Error('Invalid exact frames for the requested Shot page.');
   }
   const dir = await fs.mkdtemp(path.join(path.resolve(folder), 'panda-storyboard-'));
   const shots = [];
@@ -154,11 +545,11 @@ async function runStoryboard(descriptor, input, folder) {
     const jobId = randomUUID();
     const frameIndexes = Object.hasOwn(frameIndexesByShot, shotId) ? frameIndexesByShot[shotId] : undefined;
     const samples = frameIndexes ? { kind: 'frames', frameIndexes } : { kind: 'milestones', limit: sampleLimit };
-    const record = { shotId, jobId, status: 'failed', samples, frames: [] };
+    const record = { shotId, ...shotDetails?.get(shotId), jobId, status: 'failed', samples, frames: [] };
     shots.push(record);
     try {
       let current = await command(descriptor, 'observe.frames', { session, expectedRevision, shotId, jobId,
-        samples, ...(output ? { output } : {}), ...(cameraMode ? { cameraMode } : {}),
+        samples, ...(output ? { output } : {}), ...(region ? { region } : {}), ...(cameraMode ? { cameraMode } : {}),
       });
       const deadline = Date.now() + 90_000;
       while (current.ok && current.data.status === 'running' && Date.now() < deadline) {
@@ -187,22 +578,27 @@ async function runStoryboard(descriptor, input, folder) {
         await fs.copyFile(frame.path, path.join(dir, file), constants.COPYFILE_EXCL);
         count++;
         record.frames.push({ file, shotTimeMs: frame.shotTimeMs, frameIndex: frame.frameIndex, state: frame.state,
+          width: frame.width, height: frame.height,
           reasons: data.milestones?.find(item => item.timeMs === frame.shotTimeMs)?.reasons ?? [] });
       }
       record.snapshotId = data.snapshotId;
       if (data.renderSettings) record.renderSettings = data.renderSettings;
+      if (data.captureRegion) record.captureRegion = data.captureRegion;
       record.status = 'completed';
     } catch (error) {
       record.message = error instanceof Error ? error.message : 'Storyboard observation failed.';
       if (record.code === 'REVISION_CONFLICT' || record.code === 'STALE_SESSION') break;
     }
   }
-  for (const shotId of shotIds.slice(shots.length)) shots.push({ shotId, status: 'not-started', frames: [] });
+  for (const shotId of shotIds.slice(shots.length)) shots.push({ shotId, ...shotDetails?.get(shotId), status: 'not-started', frames: [] });
+  if (page && shots.some(shot => ['REVISION_CONFLICT', 'STALE_SESSION'].includes(shot.code))) {
+    page = { ...page, nextOffset: null, interrupted: true };
+  }
   const allSucceeded = shots.every(shot => shot.status === 'completed');
   const manifest = { projectId: session.projectId, instanceId: session.instanceId, revision: expectedRevision,
-    cameraMode: cameraMode ?? 'static', ...(output ? { output } : {}), shots };
+    cameraMode: cameraMode ?? 'static', ...(output ? { output } : {}), ...(region ? { region } : {}), ...(page ? { page } : {}), shots };
   await fs.writeFile(path.join(dir, 'manifest.json'), JSON.stringify(manifest, null, 2), { flag: 'wx' });
-  const markup = shots.map((shot, index) => `<section><h2>Shot ${index + 1} · ${htmlEscape(shot.shotId)}</h2>
+  const markup = shots.map((shot, index) => `<section><h2>Shot ${(shot.index ?? index) + 1} · ${htmlEscape(shot.name ?? shot.shotId)}</h2>
     ${shot.status === 'completed' ? '' : `<p>${htmlEscape(shot.status)}: ${htmlEscape(shot.message ?? '')}</p>`}
     <div class="frames">${shot.frames.map(frame => `<figure><img src="${frame.file}" alt="Shot frame">
     <figcaption>${htmlEscape(frame.shotTimeMs)} ms · ${htmlEscape(frame.reasons.join(', '))}</figcaption></figure>`).join('')}</div></section>`).join('');
@@ -210,7 +606,7 @@ async function runStoryboard(descriptor, input, folder) {
   await fs.writeFile(indexPath, '<!doctype html><meta charset="utf-8"><title>Panda Stage Storyboard</title>' +
     '<style>body{font:15px system-ui;background:#16181d;color:#eee;padding:16px} .frames{display:flex;flex-wrap:wrap;gap:12px} figure{margin:0 0 12px} img{width:300px;max-width:100%;display:block}</style>' +
     `<h1>Storyboard · revision ${expectedRevision}</h1>${markup}`, { flag: 'wx' });
-  return { ok: true, data: { indexPath, manifestPath: path.join(dir, 'manifest.json'), frameCount: count, allSucceeded } };
+  return { ok: true, data: { indexPath, manifestPath: path.join(dir, 'manifest.json'), frameCount: count, allSucceeded, ...(page ? { page } : {}) } };
 }
 
 const flaBatch = {
@@ -265,7 +661,7 @@ async function runFlaBatch(descriptor, input, folder) {
     step.status === 'completed' && step.result?.data?.allSucceeded !== false) && !writesPaused } };
 }
 
-async function main(args) {
+async function main(args, output, input) {
   const options = {};
   while (['--session-file', '--session-dir', '--session', '--image-dir'].includes(args[0])) {
     const flag = args.shift();
@@ -278,6 +674,7 @@ async function main(args) {
       (options['--session-file'] && (options['--session-dir'] || options['--session']))) {
     throw new Error('Usage: node panda-live.cjs [--session-dir <folder> | --session-file <file>] [--session <id>] <command> [JSON | - | --params-file <file>]');
   }
+  const discoveryStarted = performance.now();
   let descriptor;
   if (options['--session-file'] && name !== 'sessions') {
     descriptor = await readDescriptor(options['--session-file']);
@@ -291,6 +688,12 @@ async function main(args) {
     if (!chosen) return { ok: false, code: 'SESSION_REQUIRED', message: sessions.length > 1
       ? 'Choose a live session ID from sessions with --session.' : 'No matching desktop session. Open Panda Stage or copy its session command.' };
     descriptor = chosen.descriptor;
+  }
+  if (name === 'stream') {
+    if (rawParams || options['--image-dir']) throw new Error('stream reads newline-delimited JSON from stdin; do not pass command parameters.');
+    return runStream(descriptor, () => findLiveSessions(options), input, output, {
+      discoveryMs: performance.now() - discoveryStarted, startupToReadyMs: process.uptime() * 1000,
+    });
   }
   let params = {};
   const paramsLimit = name === 'production.submit' ? 256 * 1024 : 64 * 1024;
@@ -332,17 +735,16 @@ async function main(args) {
   return result;
 }
 
-async function runDesktopAutomationCli(args, output = process.stdout) {
+async function runDesktopAutomationCli(args, output = process.stdout, input = process.stdin) {
   let result;
   try {
-    result = await main(args);
+    result = await main(args, output, input);
+    if (typeof result === 'number') return result;
   } catch (error) {
     result = { ok: false, code: 'CLI_ERROR', message: error.message };
   }
   // app.exit() does not drain stdout, so wait for the result write in both launch modes.
-  await new Promise((resolve, reject) => {
-    output.write(`${JSON.stringify(result)}\n`, error => error ? reject(error) : resolve());
-  });
+  await writeResult(output, result);
   return !result.ok || result.data?.allSucceeded === false ? 1 : 0;
 }
 

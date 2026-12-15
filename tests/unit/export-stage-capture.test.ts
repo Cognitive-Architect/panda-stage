@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   captureExportStageCanvas,
+  cropExportObservationCanvas,
   type ExportSceneStageCanvas,
 } from '../../src/export-renderer/stage-capture';
 
@@ -50,5 +51,23 @@ describe('captureExportStageCanvas', () => {
     };
 
     expect(() => captureExportStageCanvas(stage)).toThrow(/no output scene layers/);
+  });
+});
+
+describe('cropExportObservationCanvas', () => {
+  it('copies output pixels from the already composed scene one-for-one before encoding', () => {
+    const source = makeCanvas();
+    const drawImage = vi.fn();
+    const target = { getContext: vi.fn(() => ({ drawImage })) };
+    const saved = vi.stubGlobal('document', { createElement: vi.fn(() => target) });
+    try {
+      const cropped = cropExportObservationCanvas(source, { x: 73, y: 115, width: 82, height: 43 });
+      expect(cropped).toMatchObject({ width: 82, height: 43 });
+      expect(drawImage).toHaveBeenCalledExactlyOnceWith(source, 73, 115, 82, 43, 0, 0, 82, 43);
+      expect(() => cropExportObservationCanvas(source, { x: 1910, y: 0, width: 20, height: 20 }))
+        .toThrow(/outside the composed frame/);
+    } finally {
+      saved.unstubAllGlobals();
+    }
   });
 });

@@ -183,3 +183,73 @@ it('rolls back the staged file when the same Project is reopened at the same rev
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+it('refuses a casting file substituted after selection and imports only after reselection', async () => {
+  const { copyFile, realpath } = await import('node:fs/promises');
+  const { previewDesktopLibrary, searchDesktopLibrary } = await import('../../src/main/ipc/desktop-automation-library');
+  const directory = await mkdtemp(path.join(tmpdir(), 'panda-casting-selection-'));
+  try {
+    const root = await realpath(directory);
+    const file = path.join(root, '演员.png');
+    const signal = new AbortController().signal;
+    await copyFile('tests/fixtures/assets/熊猫 图片.png', file);
+    const projects = new ProjectService();
+    const doc = await projects.createAt(root, '角色', { name: '角色' });
+    const readSnapshot = () => ({ projectRoot: doc.projectRoot, project: doc.project, revision: 0, openInstanceId: 1 });
+    const run = createDesktopAutomationAssetImporter(new AssetImportService({
+      projectService: projects, getCurrentProjectSnapshot: readSnapshot,
+    }), readSnapshot);
+    const select = async () => {
+      const found = await searchDesktopLibrary({ name: 'library.search', roots: [root], search: '演员' }, signal);
+      expect(found).toMatchObject({ ok: true, data: { candidates: [{ relativePath: '演员.png' }] } });
+      if (!found.ok) throw new Error(found.message);
+      const [candidate] = found.data.candidates as Array<{ relativePath: string; sourceVersion: string }>;
+      const selected = await previewDesktopLibrary({ name: 'library.preview', mode: 'select', candidates: [
+        { root, relativePath: candidate!.relativePath, expectedSource: candidate!.sourceVersion },
+      ] }, undefined, signal);
+      expect(selected).toMatchObject({ ok: true, data: { results: [{ status: 'selected' }] } });
+      if (!selected.ok) throw new Error(selected.message);
+      return (selected.data.results as Array<{ nextCommand: {
+        params: { paths: string[]; expectedSourceVersion: string };
+      } }>)[0]!.nextCommand.params;
+    };
+    const orig = await select();
+    await copyFile('tests/fixtures/assets/另一张 图片.png', file);
+    const command = { name: 'asset.import' as const, expectedRevision: 0,
+      session: { sessionId: doc.project.id, projectId: doc.project.id, instanceId: 1 } };
+    expect(await run(doc.projectRoot, { ...command, ...orig })).toMatchObject({ ok: true, projectChanged: false,
+      results: [{ status: 'failed', code: 'ASSET_IMPORT_SOURCE_CHANGED' }] });
+    expect((await projects.openReadOnly(doc.projectRoot)).project.assets).toEqual([]);
+    expect(await readdir(path.join(doc.projectRoot, 'assets'))).toEqual([]);
+    const [current] = (await searchDesktopLibrary({ name: 'library.search', roots: [root], search: '演员' }, signal)
+      .then(result => {
+        if (!result.ok) throw new Error(result.message);
+        return result.data.candidates as Array<{ sourceVersion: string }>;
+      }));
+    const approvedDigest = orig.expectedSourceVersion.split(':sha256:')[1];
+    expect(approvedDigest).toMatch(/^[a-f0-9]{64}$/u);
+    expect(await run(doc.projectRoot, { ...command, ...orig,
+      expectedSourceVersion: current!.sourceVersion + ':sha256:' + approvedDigest,
+    })).toMatchObject({ ok: true, projectChanged: false,
+      results: [{ status: 'failed', code: 'ASSET_IMPORT_SOURCE_CHANGED' }] });
+    expect(await readdir(path.join(doc.projectRoot, 'assets'))).toEqual([]);
+
+    const { HashService } = await import('../../src/main/services/HashService');
+    const hashes = new HashService();
+    const hashFile = hashes.hashFile.bind(hashes);
+    vi.spyOn(hashes, 'hashFile').mockImplementation(async (...args) => {
+      const captured = await hashFile(...args);
+      if (args[2]) await copyFile('tests/fixtures/assets/熊猫 图片.png', file);
+      return captured;
+    });
+    const race = createDesktopAutomationAssetImporter(new AssetImportService({
+      projectService: projects, getCurrentProjectSnapshot: readSnapshot, hashService: hashes,
+    }), readSnapshot);
+    expect(await race(doc.projectRoot, { ...command, ...(await select()) })).toMatchObject({ ok: true,
+      projectChanged: false, results: [{ status: 'failed', code: 'ASSET_IMPORT_SOURCE_CHANGED' }] });
+    expect(await readdir(path.join(doc.projectRoot, 'assets'))).toEqual([]);
+    expect(await run(doc.projectRoot, { ...command, ...(await select()) })).toMatchObject({ ok: true, projectChanged: true,
+      results: [{ status: 'imported' }] });
+    expect((await projects.openReadOnly(doc.projectRoot)).project.assets).toHaveLength(1);
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});

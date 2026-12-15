@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { constants, promises as fs, type BigIntStats } from 'node:fs';
 import { basename, dirname, extname, isAbsolute, join, relative, sep } from 'node:path';
 import JSZip from 'jszip';
+import { matchesSelectedSource, selectedSourceVersion, splitSelectedSourceVersion } from './selected-source-version';
 import { promisify } from 'node:util';
 import { inflateRaw, inflateRawSync } from 'node:zlib';
 
@@ -716,7 +717,42 @@ async function readXflFolder(
 export async function readFlaSourceBytes(
   sourcePath: string,
   signal?: AbortSignal,
+  expectedSourceVersion?: string,
 ): Promise<FlaSourceBytes> {
+  if (expectedSourceVersion) {
+    // Pin the selected regular file with a handle. Every later FLA operation
+    // uses the existing inspector's retained bytes and hashes, not this path.
+    const expected = splitSelectedSourceVersion(expectedSourceVersion);
+    const changed = () => fail('SOURCE_CHANGED', 'The selected FLA source changed; select it again.');
+    if (!(await matchesSelectedSource(sourcePath, expectedSourceVersion))) return changed();
+    const opened = await fs.open(sourcePath, 'r').catch(() => changed());
+    try {
+      const before = await opened.stat({ bigint: true });
+      if (!before.isFile() || selectedSourceVersion(before) !== expected.metadata) return changed();
+      const size = Number(before.size);
+      if (size > FLA_IMPORT_LIMITS.maxSourceBytes) {
+        fail('ARCHIVE_LIMIT_EXCEEDED', 'The FLA source exceeds the byte limit');
+      }
+      const bytes = new Uint8Array(size);
+      let offset = 0;
+      while (offset < size) {
+        if (signal?.aborted) fail('USER_CANCELLED', 'FLA inspection was cancelled before parsing');
+        const { bytesRead } = await opened.read(bytes, offset, Math.min(1024 * 1024, size - offset), offset);
+        if (!bytesRead) return changed();
+        offset += bytesRead;
+      }
+      if (signal?.aborted) fail('USER_CANCELLED', 'FLA inspection was cancelled before parsing');
+      if (selectedSourceVersion(await opened.stat({ bigint: true })) !== expected.metadata ||
+          !(await matchesSelectedSource(sourcePath, expectedSourceVersion))) return changed();
+      const digest = sha256(bytes);
+      if (expected.digest && digest !== expected.digest) return changed();
+      return { sourcePath, basename: basename(sourcePath), byteLength: bytes.byteLength, sha256: digest, bytes };
+    } catch (error) {
+      if (error instanceof FlaPreflightError) throw error;
+      if (!(await matchesSelectedSource(sourcePath, expectedSourceVersion))) return changed();
+      return fail('UNSUPPORTED_FLA_CONTAINER', 'The selected FLA source is not readable.');
+    } finally { await opened.close(); }
+  }
   let stat;
   try {
     stat = await fs.stat(sourcePath);

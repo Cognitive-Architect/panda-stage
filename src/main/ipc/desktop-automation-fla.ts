@@ -91,14 +91,14 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
     }
   }
   return {
-    start(sourcePath: string): DesktopAutomationResult {
+    start(sourcePath: string, expectedSourceVersion?: string): DesktopAutomationResult {
       if ([...jobs.values()].some(job => !job.settled)) {
         return { ok: false, code: 'UNAVAILABLE', message: 'Another desktop FLA inspection is running.' };
       }
       prune();
       const job: Job = { id: randomUUID(), startedAt: Date.now(), cancelled: false, settled: false };
       jobs.set(job.id, job);
-      void Promise.resolve().then(() => job.cancelled ? undefined : service.inspectSource(sourcePath, job.id)).then(
+      void Promise.resolve().then(() => job.cancelled ? undefined : service.inspectSource(sourcePath, job.id, expectedSourceVersion)).then(
         result => {
           job.settled = true;
           if (job.cancelled) {
