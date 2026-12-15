@@ -19,7 +19,10 @@ import { z } from 'zod';
 import { ProductionSavedSlotSchema, ProductionScriptSchema, type ProductionSavedSlot, type ProductionScriptUnit } from '../../shared/structured-script-input';
 import { ProjectResourceImportChooseResponseSchema, type ProjectResourceImportChooseResponse } from '../../shared/project-resource-import-api';
 import { AssetImportResponseSchema, type AssetImportResponse } from '../../shared/asset-import-api';
-import type { createDesktopFrameObservationJobs } from './desktop-automation-frame-observation';
+import type {
+  createDesktopFrameObservationJobs,
+  RehearsalCandidateObservationInput,
+} from './desktop-automation-frame-observation';
 import type { createDesktopExportJobs } from './desktop-automation-export';
 import type { createDesktopFlaInspectionJobs } from './desktop-automation-fla';
 import { previewDesktopLibrary, searchDesktopLibrary } from './desktop-automation-library';
@@ -250,7 +253,8 @@ export async function startDesktopAutomation(options: {
   userData: string;
   appVersion: string;
   cliFile: string;
-  frameObservation?: ReturnType<typeof createDesktopFrameObservationJobs>;
+  frameObservation?: Omit<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestRehearsalComparison'>
+    & Partial<Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestRehearsalComparison'>>;
   exportJobs?: ReturnType<typeof createDesktopExportJobs>;
   cliLauncherFile?: string;
   thumbnailGenerator?: ThumbnailGenerator;
@@ -1003,7 +1007,7 @@ export async function startDesktopAutomation(options: {
         const timeout = setTimeout(cancel, DESKTOP_AUTOMATION_TIMEOUT_MS);
         socket.once('close', cancel);
         const result = command.name === 'library.search' ? searchDesktopLibrary(command, controller.signal)
-          : previewDesktopLibrary(command, options.thumbnailGenerator, controller.signal, options.libraryAudioProbe);
+          : previewDesktopLibrary(command, options.thumbnailGenerator, controller.signal, options.libraryAudioProbe, options.flaInspection);
         void result.then(value => {
           if (!socket.destroyed) reply(value);
         }, () => {
@@ -1561,31 +1565,116 @@ export async function startDesktopAutomation(options: {
         });
         return;
       }
-      if (command.name === 'rehearsal' && command.action.kind === 'confirm' && command.action.directorNote) {
+      if (command.name === 'rehearsal' && command.action.kind === 'observe') {
+        const action = command.action;
         if (command.session.sessionId !== sessionId) {
           reply(failure('STALE_SESSION', 'The requested desktop session is no longer active.'));
           return;
         }
-        const beforeRevision = command.action.expectedRevision;
+        if (!options.frameObservation?.requestRehearsalComparison) {
+          reply(failure('UNAVAILABLE', 'Formal rehearsal comparison observation is unavailable.'));
+          return;
+        }
+        if (options.exportJobs?.has(action.jobId)) {
+          reply(failure('INVALID_REQUEST', 'This jobId belongs to another command.'));
+          return;
+        }
+        readObservationScope(readyWindow, command.session, action.expectedRevision, scope => {
+          if (!scope.ok) { reply(scope); return; }
+          if (socket.destroyed) return;
+          dispatch(readyWindow, command, DESKTOP_AUTOMATION_TIMEOUT_MS, result => {
+            if (!result.ok || result.data.status !== 'observe-ready') return result;
+            const candidates = result.data.candidates as RehearsalCandidateObservationInput[];
+            if (!Array.isArray(candidates)) {
+              return failure('COMMAND_FAILED', 'The Editor did not provide valid rehearsal candidates to observe.');
+            }
+            return options.frameObservation!.requestRehearsalComparison!({
+              jobId: action.jobId,
+              setId: result.data.setId as string,
+              goal: result.data.goal as string,
+              shotId: action.shotId,
+              projectRoot: scope.root,
+              projectId: command.session.projectId,
+              instanceId: command.session.instanceId,
+              revision: result.data.currentRevision as number,
+              baseRevision: result.data.baseRevision as number,
+              candidates,
+              samples: action.samples,
+              perCandidateSamples: action.perCandidateSamples,
+              output: action.output,
+              region: action.region,
+              cameraMode: action.cameraMode,
+              layerIds: action.layerIds,
+              delivery: action.delivery,
+              includeTrajectory: action.includeTrajectory,
+              includeContactSheet: action.includeContactSheet,
+            });
+          });
+        });
+        return;
+      }
+      if (command.name === 'rehearsal' && command.action.kind === 'confirm' && (command.action.directorNote || command.action.observeAfter)) {
+        const action = command.action;
+        if (command.session.sessionId !== sessionId) {
+          reply(failure('STALE_SESSION', 'The requested desktop session is no longer active.'));
+          return;
+        }
+        const beforeRevision = action.expectedRevision;
         readObservationScope(readyWindow, command.session, beforeRevision, scope => {
           if (!scope.ok) { reply(scope); return; }
           if (socket.destroyed) return;
           dispatch(readyWindow, command, DESKTOP_AUTOMATION_TIMEOUT_MS, async result => {
             if (!result.ok) return result;
             const { directorReceipt, ...data } = result.data;
-            if (data.status !== 'confirmed' || !data.changed) return { ok: true, data };
-            const verified = DirectorReceiptSchema.safeParse(directorReceipt);
-            if (verified.success) {
-              try {
-                const withCapture = DirectorReceiptSchema.parse({ ...verified.data, capture: {
-                  sessionId, instanceId: command.session.instanceId, beforeRevision, afterRevision: data.revision,
-                } });
-                await directorReviews.save(command.session.projectId, scope.root, withCapture);
-                return { ok: true, data: { ...data, directorReviewId: verified.data.id, directorReviewStatus: 'recorded' } };
-              } catch { /* The Editor already committed; do not report it as a failed write. */ }
+            if (data.status !== 'confirmed') return { ok: true, data };
+            const outputData: Record<string, unknown> = { ...data };
+            if (action.directorNote && data.changed) {
+              const verified = DirectorReceiptSchema.safeParse(directorReceipt);
+              if (verified.success) {
+                try {
+                  const withCapture = DirectorReceiptSchema.parse({ ...verified.data, capture: {
+                    sessionId, instanceId: command.session.instanceId, beforeRevision, afterRevision: data.revision,
+                  } });
+                  await directorReviews.save(command.session.projectId, scope.root, withCapture);
+                  outputData.directorReviewId = verified.data.id;
+                  outputData.directorReviewStatus = 'recorded';
+                } catch {
+                  outputData.directorReviewStatus = 'unavailable';
+                  outputData.warning = 'The edit was applied; its review receipt could not be retained. Do not repeat the edit.';
+                }
+              } else {
+                outputData.directorReviewStatus = 'unavailable';
+                outputData.warning = 'The edit was applied; its review receipt could not be retained. Do not repeat the edit.';
+              }
             }
-            return { ok: true, data: { ...data, directorReviewStatus: 'unavailable',
-              warning: 'The edit was applied; its review receipt could not be retained. Do not repeat the edit.' } };
+            // Edit-attached observation settles independently: failure never rolls back the committed edit.
+            if (action.observeAfter && typeof data.revision === 'number') {
+              const obs = action.observeAfter;
+              if (!options.frameObservation) {
+                outputData.observationAfter = { status: 'unavailable', code: 'UNAVAILABLE', message: 'Formal frame observation is unavailable.' };
+              } else if (options.exportJobs?.has(obs.jobId)) {
+                outputData.observationAfter = { status: 'failed', code: 'INVALID_REQUEST', message: 'This jobId belongs to another command.' };
+              } else {
+                const observed = options.frameObservation.request({
+                  name: 'observe.frames',
+                  session: command.session,
+                  expectedRevision: data.revision,
+                  shotId: obs.shotId,
+                  jobId: obs.jobId,
+                  samples: obs.samples,
+                  output: obs.output,
+                  region: obs.region,
+                  cameraMode: obs.cameraMode,
+                  compareToJobId: obs.compareToJobId,
+                  delivery: obs.delivery,
+                  mode: obs.mode,
+                }, scope.root);
+                outputData.observationAfter = observed.ok
+                  ? { status: 'started', ...observed.data }
+                  : { status: 'failed', code: observed.code, message: observed.message };
+              }
+            }
+            return { ok: true, data: outputData };
           });
         });
         return;

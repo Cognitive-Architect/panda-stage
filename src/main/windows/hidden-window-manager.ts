@@ -54,6 +54,7 @@ export class HiddenWindowManager {
   private readyResolve: (() => void) | null = null;
   private readyReject: ((error: Error) => void) | null = null;
   private readyTimeout: NodeJS.Timeout | null = null;
+  private warmIdleTimer: NodeJS.Timeout | null = null;
   private loadedJobId: string | null = null;
   private pendingLoad: PendingRequest<
     ExportLoadProbeRequest,
@@ -104,6 +105,10 @@ export class HiddenWindowManager {
   }
 
   async prepareJob(kind: 'probe' | 'formal' = 'probe'): Promise<void> {
+    if (this.warmIdleTimer) {
+      clearTimeout(this.warmIdleTimer);
+      this.warmIdleTimer = null;
+    }
     const drawMode = kind === 'formal' ? this.nextFormalDrawMode : 'legacy-raf';
     const pngMode = kind === 'formal' ? this.nextFormalPngMode : 'legacy-blob';
     if (this.jobModeLock) {
@@ -119,8 +124,22 @@ export class HiddenWindowManager {
     }
   }
 
-  releaseJob(): void {
+  releaseJob(_jobId?: string, options?: { keepWarmMs?: number }): void {
     this.jobModeLock = null;
+    if (this.warmIdleTimer) {
+      clearTimeout(this.warmIdleTimer);
+      this.warmIdleTimer = null;
+    }
+    const keepWarmMs = options?.keepWarmMs ?? 0;
+    if (keepWarmMs > 0 && this.getWindow() && !this.pendingLoad && !this.pendingFormalLoad && !this.pendingFrame) {
+      this.loadedJobId = null;
+      this.warmIdleTimer = setTimeout(() => {
+        this.warmIdleTimer = null;
+        if (!this.jobModeLock) this.close();
+      }, keepWarmMs);
+      this.warmIdleTimer.unref();
+      return;
+    }
     this.close();
   }
 
@@ -448,6 +467,10 @@ export class HiddenWindowManager {
   }
 
   close(): void {
+    if (this.warmIdleTimer) {
+      clearTimeout(this.warmIdleTimer);
+      this.warmIdleTimer = null;
+    }
     const cleanupError = new Error('Hidden window closed during cleanup.');
     this.rejectReady(cleanupError);
     this.rejectPendingRequests(cleanupError);

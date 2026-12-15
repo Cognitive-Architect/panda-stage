@@ -14,8 +14,10 @@ export const DirectorReceiptSchema = z.strictObject({
     afterRevision: z.number().int().positive(),
   }).refine(capture => capture.afterRevision > capture.beforeRevision).optional(),
 }).refine(receipt => receipt.changes.every(change => {
-  const shot = change.path[1];
-  return shot && 'id' in shot && receipt.shotIds.includes(shot.id);
+  const [root, shot] = change.path;
+  if (!root || !('field' in root)) return false;
+  if (root.field !== 'shots') return true;
+  return Boolean(shot && 'id' in shot && receipt.shotIds.includes(shot.id));
 }), 'Changes must match the reviewed Shot scope.');
 export type DirectorReceipt = z.infer<typeof DirectorReceiptSchema>;
 const session = z.strictObject({ sessionId: z.uuid(), projectId: z.uuid(), instanceId: z.number().int().nonnegative() });

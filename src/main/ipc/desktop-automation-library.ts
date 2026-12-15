@@ -13,7 +13,13 @@ import type { ThumbnailGenerator } from '../services/ThumbnailService';
 type Search = Extract<DesktopLibraryCommand, { name: 'library.search' }>;
 type LibraryPreview = Extract<DesktopLibraryCommand, { name: 'library.preview' }>;
 type Preview = LibraryPreview & { mode?: 'preview' | 'select';
-  candidates: Array<LibraryPreview['candidates'][number] & { expectedSource?: string }> };
+  candidates: Array<LibraryPreview['candidates'][number] & { expectedSource?: string; flaJobId?: string }> };
+type FlaInspectionLookup = {
+  status(jobId: string, offset?: number, limit?: number): DesktopAutomationResult;
+  hasPartPreview?: boolean;
+  hasSnapshotPreview?: boolean;
+  hasVideo?: boolean;
+};
 type Diagnostic = { root: string; relativePath?: string; code: 'ROOT_UNAVAILABLE' | 'ENTRY_UNAVAILABLE' };
 const compare = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
 const fold = (value: string) => value.normalize('NFC').toLowerCase();
@@ -161,7 +167,7 @@ export async function searchDesktopLibrary(command: Search, signal: AbortSignal)
 }
 
 export async function previewDesktopLibrary(command: Preview, generator: ThumbnailGenerator | undefined,
-  signal: AbortSignal, audioProbe?: AudioMetadataProbe): Promise<DesktopAutomationResult> {
+  signal: AbortSignal, audioProbe?: AudioMetadataProbe, flaInspection?: FlaInspectionLookup): Promise<DesktopAutomationResult> {
   const inspection = new MediaInspectionService();
   const hashes = new HashService();
   const results = [];
@@ -211,8 +217,43 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
         };
         if (kind === 'fla') {
           await assertSameSource();
-          results.push({ ...candidate, sourceVersion, status: command.mode === 'select' ? 'selected' : 'unavailable',
-            reason: 'FLA_INSPECTION_REQUIRED', capability: { flaContents: 'unverified' }, nextCommand });
+          let inspectedSummary: Record<string, unknown> | undefined;
+          let capability: Record<string, string> = {
+            image: 'unsupported',
+            audio: 'unverified',
+            flaContents: 'unverified',
+            independentRig: 'unverified',
+            motionAndAssembly: 'unverified',
+            directImport: 'supported',
+          };
+          if (candidate.flaJobId && flaInspection) {
+            const inspected = flaInspection.status(candidate.flaJobId, 0, 12);
+            if (inspected.ok && inspected.data.status === 'completed') {
+              const summary = inspected.data.summary as Record<string, unknown> | undefined;
+              const symbolCount = Number(summary?.symbolCount ?? 0);
+              const bitmapCount = Number(summary?.bitmapCount ?? 0);
+              const soundCount = Number(summary?.soundCount ?? 0);
+              const videoCount = Number(summary?.videoCount ?? 0);
+              inspectedSummary = {
+                flaJobId: candidate.flaJobId,
+                symbolCount, bitmapCount, soundCount, videoCount,
+              };
+              capability = {
+                image: bitmapCount > 0 ? 'supported' : 'unsupported',
+                audio: soundCount > 0 ? 'supported' : 'unsupported',
+                flaContents: 'supported',
+                independentRig: symbolCount > 0 && flaInspection.hasPartPreview ? 'supported' : symbolCount > 0 ? 'unverified' : 'unsupported',
+                motionAndAssembly: symbolCount > 0 ? 'supported' : 'unverified',
+                directImport: 'supported',
+              };
+            }
+          }
+          results.push({
+            ...candidate, sourceVersion,
+            status: command.mode === 'select' ? 'selected' : inspectedSummary ? 'ready' : 'unavailable',
+            ...(inspectedSummary ? { flaSummary: inspectedSummary } : { reason: 'FLA_INSPECTION_REQUIRED' }),
+            capability, nextCommand,
+          });
           continue;
         }
         if (!mime) throw new Error('Missing media kind.');
@@ -251,7 +292,9 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
           await assertSameSource();
           results.push({ ...candidate, sourceVersion, status: audioBase64 ? 'ready' : 'metadata-only', mimeType: mime,
             durationMs, audioBase64, ...(audioBase64 ? {} : { reason: 'AUDIO_PREVIEW_SIZE_LIMIT' }),
-            capability: { mediaSignature: 'verified', projectCompatibility: 'unverified' } });
+            capability: { image: 'unsupported', audio: 'supported', flaContents: 'unsupported',
+              independentRig: 'unsupported', motionAndAssembly: 'unsupported', directImport: 'supported',
+              mediaSignature: 'verified', projectCompatibility: 'unverified' }, nextCommand });
           continue;
         }
         if (!width || !height || width * height > MAX_IMAGE_PIXELS) {
@@ -268,8 +311,9 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
         const png = await readFile(output);
         await assertSameSource();
         results.push({ ...candidate, sourceVersion, status: 'ready', width, height, mimeType: 'image/png',
-          pngBase64: png.toString('base64'), capability: { image: 'supported', independentRig: 'unsupported',
-            motionAndAssembly: 'unverified' } });
+          pngBase64: png.toString('base64'), capability: { image: 'supported', audio: 'unsupported',
+            flaContents: 'unsupported', independentRig: 'unsupported', motionAndAssembly: 'unverified',
+            directImport: 'supported' }, nextCommand });
       } catch {
         signal.throwIfAborted();
         results.push({ ...candidate, status: 'unavailable', reason: 'SOURCE_OR_PREVIEW_UNAVAILABLE' });

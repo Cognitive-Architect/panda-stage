@@ -37,7 +37,7 @@
 
 ## 非破坏性排练
 
-`rehearsal` 要求当前工程 `session`，具体动作放在 `action`。用 `start` 声明目标、基准版本、明确的镜头列表和命名变体（复用 help 中列出的原生编辑）。用 `derive` 从现有候选继续编辑，用 `compare` 查看正式身份定位的实际差异，`combine` 只拾取已返回的差异路径。重叠冲突不提交。画面用已有草稿预览入口：先选择目标镜头，关闭已有预览，再用 `preview`。确认时传当前版本，候选会在实时工程上重新核对；正式确认产生一笔正常历史，净零不写。用 `release` 主动释放。用 `extract-motion` 可从未采用候选的明确镜头/图层/时间段提取正式根动作预设与配方，只写资源，不把候选表演写上时间轴。候选默认是会话临时数据。用 `retain` 显式保留单个候选的变更；建议预先传一个调用方 UUID `draftId`，回执丢失时可凭它 `resume`，同 ID 同内容只保留一份、不同内容拒绝覆盖。在同一本机原生工程重开，用 `resume` 核对当前版本后恢复为新的临时候选，不直接写时间轴。有真实冲突时不会恢复到错误对象；用 `discard-draft` 删除已保存的草稿。仍不支持候选修改共享定义、关联共享布景的镜头或导入素材。
+`rehearsal` 要求当前工程 `session`，具体动作放在 `action`。用 `start` 声明目标、基准版本、明确的镜头列表和命名变体（支持 help 中列出的关键帧、图层变换/显隐/父级、表情与 `flip.set` 转身、分件/脸部/骨骼关键帧、相机、已有音频、对白、C02 批量/控制器/皮肤等正式编辑；如需隔离测试共享角色/共享布景/字幕样式变化，须显式传 `allowSharedDefinitions: true` 或 `allowSharedScenes: true`）。用 `derive` 从现有候选继续编辑，用 `compare` 查看正式身份定位的实际差异；用 `observe`（传 `candidateIds`、同绝对时间 `samples` 或独立表演节拍 `perCandidateSamples` + `beatLabels`）串行复用正式隐藏渲染器生成多版真实 PNG、轨迹、确定性异常提示、像素/状态差异及可访问的 `contact-sheet.html` 与 `manifest.json`（渲染器忙时可传 `delivery: "geometry"` 降级，不冒充像素）。`combine` 支持按确切 `paths` 或 `scope`（`shotIds / layerIds / collections / timeRange`）拾取局部变化、可选 `retime`（平移/缩放与衔接缓动），以及 `conflictPolicy`（`report / prefer-first / prefer-last / skip-conflicts`）和显式 `resolutions` 消解重叠冲突。单候选界面播放仍用 `preview`。确认时传当前版本，若包含共享定义或共享布景影响，须核对 `sharedImpact` 并显式传 `authorizeSharedImpact: true` 才会提交；正式确认产生一笔正常历史，净零不写，且可附可选 `observeAfter` 独立结算附图观察（失败不回滚已提交编辑）。用 `release` 主动释放；用 `extract-motion` 可从未采用候选的明确镜头/图层/时间段提取正式根动作预设与配方，只写资源不污染时间轴。候选默认是会话临时数据，显式持久化与恢复沿用 `retain / resume / discard-draft`；新素材导入仍走正式文件事务，不在排练中直接入库。
 
 ## 系列场记
 
@@ -47,7 +47,7 @@
 
 对全工程可用 `observe.storyboard` 的 `projectPage:{offset,limit}`，按正式镜头顺序输出一页 PNG；只在同 revision 下用 `nextOffset` 继续，切换工程或有编辑后重新确认。已导入的确切图片资产或工程角色可用 `casting.apply` 放入指定镜头，或明确替换未锁定的占位角色；装配并放入为一笔正式撤销记录。默认不迁移对白。不要将临时路径、文件名或缩略图猜作正式角色 ID。
 
-要查相机、图层和可用骨骼原点的轨迹，可用 `observe.frames` 的 `delivery:"geometry"`，不占用 PNG 渲染器，也不接受区域裁剪或像素比较。真实画格仍用默认 PNG 模式。
+要查相机、图层和可用骨骼原点的轨迹，可用 `observe.frames` 的 `delivery:"geometry"`，不占用 PNG 渲染器，也不接受区域裁剪或像素比较。高频真实看图可用 `mode:"lightweight"`（复用保活隐藏渲染器、P100 `PreparedShot` 及重验 `lstat` 的有界媒体缓存），保留默认/`mode:"formal"` 完整导出准备路径；每帧附确定性 `anomalies` 异常提示（出画、隐藏/零透明度、缺素材、父级回退、前景重叠），仅作事实提示不替代艺术判断。
 
 确认独立返工的排练时，可在 `rehearsal / confirm` 传 `directorNote`。成功回执含 `directorReviewId`，把它和镜头信息保留给导演；这是实际提交差异，不是整工程快照。用 `director.review` 对同工程和实时版本的该 ID 执行 `action:{kind:"detail",reviewId}` 查看差异。在正式保存重开后，仍可用 `kind:"reverse"` 选择性撤回；后续同属性变化或被锁/共享镜头会返回冲突，不会覆盖，成功的逆向操作可正常 Undo。若编辑已完成、回执记录失败，返回 `directorReviewStatus:"unavailable"`，不要重做该编辑。此回执绑定本机实际工程路径，不自动携带到副本或其他机器；前后像素仍走正式观察：修改前创建观察，修改后以相同设置用 `compareToJobId` 生成对照；读取导演回执时可附 `comparisonJobId`。只有镜头、桌面会话、工程实例和前后修改版本都匹配，才返回仍可读的画格。默认不保存图片。两侧正式画格仍可读时，可用 `director.review / retain-still` 显式保存一对指定 `shotTimeMs` 的图（需 `comparisonJobId`，每张 PNG 至多 1 MiB，每条回执一对）；在同一原生工程重开后对 `detail` 请求 `includeRetainedStill:true`，读取 Base64 PNG 和原始镜头时间。未保留、失效或缺图时仍可查真实编辑差异，不显示伪造的前后图。
 

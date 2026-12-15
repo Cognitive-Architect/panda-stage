@@ -1,11 +1,13 @@
-import { lstat, mkdtemp, open, realpath, rmdir, unlink } from 'node:fs/promises';
+import { lstat, mkdtemp, open, readFile, realpath, rmdir, unlink } from 'node:fs/promises';
 import { lstatSync, type BigIntStats } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { performance } from 'node:perf_hooks';
 import {
-  evaluatedLayerWorldMatrix, frameIndexForTimeMs, frameTimeMs, isValidFrameTime, prepareShotCamera,
-  resolveExportFrameAuthoringTime, type Project, type Shot,
+  evaluatedLayerWorldMatrix, frameIndexForTimeMs, frameTimeMs, isValidFrameTime, prepareShotCached, prepareShotCamera,
+  resolveExportFrameAuthoringTime, type PreparedShot, type Project, type Shot,
 } from '../../domain';
+import { detectFrameObservationAnomalies, type ObservationAnomaly } from '../../domain/services/observationAnomalies';
 import { evaluateExportShotAtTime } from '../../export-renderer/evaluateExportShotAtTime';
 import type { DesktopAutomationResult, DesktopFrameObservationCommand } from '../../shared/desktop-automation-api';
 import { ExportObservationRegionSchema, MAX_OBSERVATION_SAMPLES, observationRegionFits, type ExportObservationRegion } from '../../shared/desktop-frame-observation';
@@ -14,12 +16,19 @@ import type { ExportPreparationIssue } from '../../shared/export-preparation-typ
 import { formatFrameFileName } from '../../shared/export-types';
 import { ExportPreparationService } from '../services/ExportPreparationService';
 import type { ExportService } from '../services/ExportService';
+import {
+  ObservationMediaCache,
+  shotSharedDependencyDigest,
+  writeRehearsalContactSheet,
+  type ContactSheetCandidateInput,
+} from './desktop-automation-rehearsal-observation';
 
 type GetSnapshot = (root: string) => { project: Project; revision: number; dirty: boolean; openInstanceId?: number | null } | null;
 type Snapshot = NonNullable<ReturnType<GetSnapshot>>;
 type SavedObservation = { root: string; snapshot: Snapshot; sourceVersion: string };
 type JobCommand = { name: 'job.status' | 'job.cancel'; jobId: string };
-type RendererOwner = Pick<ExportService, 'getActiveJobId' | 'getJob' | 'cancelJob' | 'startPngSequenceExport'>;
+type RendererOwner = Pick<ExportService, 'getActiveJobId' | 'getJob' | 'cancelJob' | 'startPngSequenceExport'>
+  & Partial<Pick<ExportService, 'startObservationBatch'>>;
 const retentionMs = 15 * 60_000;
 const maxReceipts = 12;
 const ok = (data: Record<string, unknown>): DesktopAutomationResult => ({ ok: true, data });
@@ -95,16 +104,20 @@ function milestoneSamples(shot: Shot, fps: number, limit: number, layerIds?: rea
 }
 
 function evaluateSample(project: Project, shot: Shot, timeMs: number,
-  cameraAt: ReturnType<typeof prepareShotCamera>, layerIds: ReadonlySet<string> | undefined) {
-  const evaluated = evaluateExportShotAtTime(project, shot, timeMs);
+  cameraAt: ReturnType<typeof prepareShotCamera>, layerIds: ReadonlySet<string> | undefined,
+  preparedShot?: PreparedShot) {
+  const evaluated = evaluateExportShotAtTime(project, shot, timeMs, undefined, undefined, undefined, preparedShot);
   const cameraTimeMs = shot.camera?.mode === 'manual' || shot.camera?.mode === 'hybrid'
     ? resolveExportFrameAuthoringTime(evaluated.timeMs, shot.durationMs) : evaluated.timeMs;
+  const camera = cameraAt(cameraTimeMs) ?? null;
+  const anomalies: ObservationAnomaly[] = detectFrameObservationAnomalies(project, shot, evaluated, camera, layerIds);
   const projected = evaluated.layers.filter(layer => !layerIds || layerIds.has(layer.id));
   return {
     frameIndex: isValidFrameTime(timeMs, project.fps) ? frameIndexForTimeMs(timeMs, project.fps) : null,
     shotTimeMs: timeMs, evaluatedTimeMs: evaluated.timeMs,
+    anomalies,
     state: {
-      camera: cameraAt(cameraTimeMs) ?? null,
+      camera,
       layerCount: projected.length, truncated: projected.length > 24,
       layers: projected.slice(0, 24).map(layer => {
         const { id: layerId, x, y, scaleX, scaleY, rotationDeg, opacity, visible, assetId, flipX, currentExpressionId, characterBonePose, control } = layer;
@@ -119,15 +132,19 @@ function evaluateSample(project: Project, shot: Shot, timeMs: number,
   };
 }
 
-function readGeometry(project: Project, shot: Shot, times: readonly number[], cmd: ObservationCommand) {
-  const cameraAt = prepareShotCamera(project, shot, cmd.cameraMode ?? 'static');
-  const selected = cmd.layerIds ? new Set(cmd.layerIds) : undefined;
-  const samples = times.map(time => evaluateSample(project, shot, time, cameraAt, selected));
+function readGeometry(project: Project, shot: Shot, times: readonly number[],
+  options: { cameraMode?: 'static' | 'speaker-focus'; layerIds?: readonly string[] }) {
+  const preparedShot = prepareShotCached(project, shot);
+  const cameraAt = prepareShotCamera(project, shot, options.cameraMode ?? 'static');
+  const selected = options.layerIds ? new Set(options.layerIds) : undefined;
+  const samples = times.map(time => evaluateSample(project, shot, time, cameraAt, selected, preparedShot));
   const layerIds = new Set(samples.flatMap(sample => sample.state.layers.map(layer => layer.layerId)));
   return {
     source: 'formal-evaluation',
     pixelCapture: false,
-    samples: samples.map(({ frameIndex, shotTimeMs, evaluatedTimeMs }) => ({ frameIndex, shotTimeMs, evaluatedTimeMs })),
+    samples: samples.map(({ frameIndex, shotTimeMs, evaluatedTimeMs, anomalies }) => ({
+      frameIndex, shotTimeMs, evaluatedTimeMs, ...(anomalies.length ? { anomalies } : {}),
+    })),
     camera: samples.map(sample => sample.state.camera ?? {
       centerX: project.width / 2, centerY: project.height / 2, zoom: 1, rotationDeg: 0,
     }),
@@ -156,20 +173,69 @@ function readGeometry(project: Project, shot: Shot, times: readonly number[], cm
 }
 
 type OwnedFrames = { directory: string; identity: BigIntStats; files: Map<string, BigIntStats> };
-type ObservedFrame = ReturnType<typeof evaluateSample> & { path: string; width: number; height: number };
+type ObservedFrame = ReturnType<typeof evaluateSample> & { path: string; width: number; height: number; beatLabel?: string };
 type PairedFrame = {
   shotTimeMs: number; beforePath: string | null; afterPath: string;
   stateChanges: { camera: boolean; sampledLayerIds: string[]; truncated: boolean };
 };
+export interface RehearsalCandidateObservationInput {
+  readonly id: string;
+  readonly version: number;
+  readonly label: string;
+  readonly parentIds: readonly string[];
+  readonly changed: number;
+  readonly paths: readonly unknown[][];
+  readonly project: Project;
+}
+export interface RehearsalComparisonRequest {
+  readonly jobId: string;
+  readonly setId: string;
+  readonly goal: string;
+  readonly shotId: string;
+  readonly projectRoot: string;
+  readonly projectId: string;
+  readonly instanceId: number;
+  readonly revision: number;
+  readonly baseRevision: number;
+  readonly candidates: readonly RehearsalCandidateObservationInput[];
+  readonly samples?: Samples;
+  readonly perCandidateSamples?: readonly { readonly candidateId: string; readonly samples: Samples; readonly beatLabels?: readonly string[] }[];
+  readonly output?: ObservationCommand['output'];
+  readonly region?: ExportObservationRegion;
+  readonly cameraMode?: 'static' | 'speaker-focus';
+  readonly layerIds?: readonly string[];
+  readonly delivery?: 'png' | 'geometry';
+  readonly includeTrajectory?: boolean;
+  readonly includeContactSheet?: boolean;
+}
+type RehearsalCandidateResult = {
+  id: string; version: number; label: string; parentIds: readonly string[]; changed: number;
+  beatLabels?: readonly string[];
+  frames?: ObservedFrame[];
+  geometry?: ReturnType<typeof readGeometry>;
+  diffFromFirst?: { changedLayerIds: string[]; cameraChanged: boolean; pixelDifferingFrames: number };
+};
 type Job = {
-  id: string; signature: string; comparisonKey: string; projectId: string; instanceId: number; revision: number;
+  id: string; kind: 'frame-observation' | 'rehearsal-comparison';
+  signature: string; comparisonKey: string; projectId: string; instanceId: number; revision: number;
   shotId: string; count: number; milestones?: Milestone[]; status: 'running' | 'completed' | 'failed' | 'cancelled';
   saved?: SavedObservation; savedVersion?: string;
-  cancelling: boolean; completion?: Promise<void>; nativeJobId?: string; snapshotId?: string; issues?: ExportPreparationIssue[];
+  cancelling: boolean; completion?: Promise<void>; nativeJobId?: string; activeAttemptId?: string; snapshotId?: string; issues?: ExportPreparationIssue[];
   outputPath?: string; frames?: ObservedFrame[];
   geometry?: ReturnType<typeof readGeometry>;
   comparison?: { jobId: string; snapshotId: string; revision: number; frames: PairedFrame[] };
-  renderSettings: ExportOutputConfiguration; region?: ExportObservationRegion; error?: string; owned?: OwnedFrames; parent?: string; parentIdentity?: BigIntStats; expiry?: ReturnType<typeof setTimeout>;
+  rehearsal?: {
+    setId: string; goal: string; baseRevision: number; mode: 'same-time' | 'independent-beats';
+    contactSheetPath?: string; manifestPath?: string;
+    candidates: RehearsalCandidateResult[];
+  };
+  renderPath?: 'lightweight-warm' | 'formal-png-export' | 'geometry';
+  mediaCache?: { hits: number; misses: number };
+  sharedDependencyDigest?: string;
+  elapsedMs?: number;
+  renderSettings: ExportOutputConfiguration; region?: ExportObservationRegion; error?: string;
+  owned?: OwnedFrames; ownedDirs?: OwnedFrames[]; parentFiles?: Map<string, BigIntStats>;
+  parent?: string; parentIdentity?: BigIntStats; expiry?: ReturnType<typeof setTimeout>;
 };
 
 function sameFileIdentity(current: BigIntStats | null, original: BigIntStats): boolean {
@@ -188,12 +254,25 @@ function localStat(file: string): BigIntStats | null {
 
 /** Recheck each directory once per delivery, then only its requested files. */
 function verifiedFrameReader(job: Job | undefined): (file: string | null) => string | null {
-  const owned = job?.status === 'completed' ? job.owned : undefined;
-  if (!owned || !job?.parent || !job.parentIdentity || path.dirname(owned.directory) !== job.parent ||
-      !sameDirectoryIdentity(localStat(job.parent), job.parentIdentity) ||
-      !sameDirectoryIdentity(localStat(owned.directory), owned.identity)) return () => null;
+  if (job?.status !== 'completed' || !job.parent || !job.parentIdentity ||
+      !sameDirectoryIdentity(localStat(job.parent), job.parentIdentity)) return () => null;
+  const dirs = job.ownedDirs?.length ? job.ownedDirs : job.owned ? [job.owned] : [];
+  const validDirs = new Map<string, OwnedFrames>();
+  for (const owned of dirs) {
+    if (path.dirname(owned.directory) === job.parent && sameDirectoryIdentity(localStat(owned.directory), owned.identity)) {
+      validDirs.set(owned.directory, owned);
+    }
+  }
+  const parentFiles = job.parentFiles;
   return file => {
-    if (!file || path.dirname(file) !== owned.directory) return null;
+    if (!file) return null;
+    const dir = path.dirname(file);
+    if (dir === job.parent && parentFiles) {
+      const original = parentFiles.get(file);
+      return original && sameFileIdentity(localStat(file), original) ? file : null;
+    }
+    const owned = validDirs.get(dir);
+    if (!owned) return null;
     const original = owned.files.get(file);
     return original && sameFileIdentity(localStat(file), original) ? file : null;
   };
@@ -220,10 +299,10 @@ function checkedFramePaths(job: Job) {
 async function clearObservation(job: Job): Promise<void> {
   if (!job.parent || !job.parentIdentity ||
       !sameDirectoryIdentity(await lstat(job.parent, { bigint: true }).catch(() => null), job.parentIdentity)) return;
-  const owned = job.owned;
-  if (owned) {
+  const dirs = job.ownedDirs?.length ? job.ownedDirs : job.owned ? [job.owned] : [];
+  for (const owned of dirs) {
     const dir = await lstat(owned.directory, { bigint: true }).catch(() => null);
-    if (path.dirname(owned.directory) !== job.parent || !sameDirectoryIdentity(dir, owned.identity)) return;
+    if (path.dirname(owned.directory) !== job.parent || !sameDirectoryIdentity(dir, owned.identity)) continue;
     for (const [file, original] of owned.files) {
       const current = await lstat(file, { bigint: true }).catch(() => null);
       if (path.dirname(file) === owned.directory && sameFileIdentity(current, original)) {
@@ -231,6 +310,14 @@ async function clearObservation(job: Job): Promise<void> {
       }
     }
     await rmdir(owned.directory).catch(() => undefined);
+  }
+  if (job.parentFiles) {
+    for (const [file, original] of job.parentFiles) {
+      const current = await lstat(file, { bigint: true }).catch(() => null);
+      if (path.dirname(file) === job.parent && sameFileIdentity(current, original)) {
+        await unlink(file).catch(() => undefined);
+      }
+    }
   }
   if (job.parent) await rmdir(job.parent).catch(() => undefined);
 }
@@ -247,26 +334,53 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     },
   });
   const jobs = new Map<string, Job>();
+  const mediaCache = new ObservationMediaCache();
   let active: Job | undefined;
   const describe = (job: Job) => {
     const native = job.nativeJobId ? exporter.getJob(job.nativeJobId) : null;
+    const verify = job.status === 'completed' ? verifiedFrameReader(job) : undefined;
     const paths = job.frames ? checkedFramePaths(job) : undefined;
     const frames = paths && job.frames?.map(frame => ({ ...frame, path: paths.get(frame.path) ?? null }));
     const comparison = job.comparison && paths ? retainedComparison(job, jobs.get(job.comparison.jobId), paths) : undefined;
+    const rehearsal = job.rehearsal && job.status === 'completed' ? {
+      setId: job.rehearsal.setId,
+      goal: job.rehearsal.goal,
+      baseRevision: job.rehearsal.baseRevision,
+      mode: job.rehearsal.mode,
+      ...(job.rehearsal.contactSheetPath && verify ? { contactSheetPath: verify(job.rehearsal.contactSheetPath) } : {}),
+      ...(job.rehearsal.manifestPath && verify ? { manifestPath: verify(job.rehearsal.manifestPath) } : {}),
+      candidates: job.rehearsal.candidates.map(candidate => ({
+        ...candidate,
+        ...(candidate.frames && verify ? {
+          frames: candidate.frames.map(frame => ({ ...frame, path: verify(frame.path) })),
+        } : {}),
+      })),
+    } : job.rehearsal ? {
+      setId: job.rehearsal.setId, goal: job.rehearsal.goal, baseRevision: job.rehearsal.baseRevision, mode: job.rehearsal.mode,
+    } : undefined;
     return {
-      jobId: job.id, kind: 'frame-observation', status: job.status,
+      jobId: job.id, kind: job.kind, status: job.status,
       phase: job.status !== 'running' ? 'finished' : native?.phase === 'finished' ? 'committing' : native?.phase ?? 'preparing',
       cancelling: job.cancelling && job.status === 'running', projectId: job.projectId,
       ...(job.savedVersion ? { source: 'saved-project', sourceVersion: job.savedVersion }
         : { revision: job.revision, instanceId: job.instanceId }),
       shotId: job.shotId, snapshotId: job.snapshotId,
       nativeJobId: job.nativeJobId, totalFrames: job.count, completedFrames: native?.completedFrames ?? (job.status === 'completed' ? job.count : 0),
-      ...(!job.geometry && { renderSettings: job.renderSettings }), issues: job.issues, error: job.error,
+      ...(!job.geometry && job.renderPath !== 'geometry' && { renderSettings: job.renderSettings }),
+      ...(job.renderPath ? { renderPath: job.renderPath } : {}),
+      ...(job.mediaCache ? { mediaCache: job.mediaCache } : {}),
+      ...(job.sharedDependencyDigest ? { sharedDependencyDigest: job.sharedDependencyDigest } : {}),
+      ...(job.elapsedMs !== undefined ? { elapsedMs: job.elapsedMs } : {}),
+      issues: job.issues, error: job.error,
       ...(job.region ? { captureRegion: { space: 'output-pixels', ...job.region } } : {}),
       ...(job.milestones ? { milestones: job.milestones } : {}),
       diagnostics: native?.diagnostics, deliveryWarnings: native?.deliveryWarnings,
       ...(job.status === 'completed' && {
-        ...(job.geometry ? { delivery: 'geometry', geometry: job.geometry } : { outputPath: frames?.some(frame => frame.path) ? job.outputPath : undefined, frames }),
+        ...(job.rehearsal
+          ? { delivery: job.renderPath === 'geometry' ? 'geometry' : 'png', rehearsal }
+          : job.geometry
+            ? { delivery: 'geometry', geometry: job.geometry }
+            : { outputPath: frames?.some(frame => frame.path) ? job.outputPath : undefined, frames }),
         temporary: true, retentionMs, maxReceipts,
         ...(comparison && { comparison }),
       }),
@@ -281,55 +395,89 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     cmd: ObservationCommand, times: number[], prior?: Job) {
     let selectionId: string | undefined;
     let terminal: Job['status'] = 'failed';
+    const started = performance.now();
     try {
       job.parent = await mkdtemp(path.join(await realpath(tempDirectory), 'panda-observe-'));
       job.parentIdentity = await lstat(job.parent, { bigint: true });
       if (job.cancelling) return;
       const outputPath = path.join(job.parent, 'frames');
-      const pngSequence = { shotId: cmd.shotId, transparent: job.renderSettings.transparent };
-      const selected = await preparation.selectOutput({
-        projectRoot, projectId: job.projectId, projectName: snapshot.project.name, openInstanceId: job.instanceId, pngSequence,
-      }, outputPath);
-      if (selected.status !== 'selected') {
-        if (selected.status === 'blocked') job.issues = [selected.issue];
-        else job.cancelling = true;
-        return;
+      const cameraMode = cmd.cameraMode ?? 'static';
+      let evaluatedProject = snapshot.project;
+      let usedLightweight = false;
+
+      if (cmd.mode === 'lightweight' && exporter.startObservationBatch) {
+        const loaded = await mediaCache.loadShotImages(projectRoot, [snapshot.project], cmd.shotId).catch(() => null);
+        if (job.cancelling) return;
+        if (loaded?.supported) {
+          usedLightweight = true;
+          job.renderPath = 'lightweight-warm';
+          job.mediaCache = { hits: loaded.hits, misses: loaded.misses };
+          job.snapshotId = `obs:${job.id}`;
+          const native = exporter.startObservationBatch({
+            entries: [{ key: 'shot', project: snapshot.project, shotId: cmd.shotId, timesMs: times, outputDirectory: outputPath }],
+            cameraMode,
+            renderSettings: job.renderSettings,
+            media: loaded.media,
+            observationRegion: job.region,
+            keepWarmMs: 30_000,
+          });
+          job.nativeJobId = native.jobId;
+          await native.completion;
+        }
       }
-      selectionId = selected.selectionId;
-      if (job.cancelling) return;
-      const prepared = await preparation.prepare({
-        selectionId, attemptId: job.id, projectRoot, projectId: job.projectId, openInstanceId: job.instanceId,
-        revision: job.revision, dirty: snapshot.dirty, project: snapshot.project, cameraMode: cmd.cameraMode ?? 'static',
-        scope: { kind: 'shot', shotId: cmd.shotId }, output: job.renderSettings,
-      });
-      if (prepared.status !== 'PREPARATION_READY') {
-        if (prepared.status === 'BLOCK') job.issues = prepared.issues;
-        else job.cancelling = true;
-        return;
+
+      if (!usedLightweight) {
+        job.renderPath = 'formal-png-export';
+        const pngSequence = { shotId: cmd.shotId, transparent: job.renderSettings.transparent };
+        const selected = await preparation.selectOutput({
+          projectRoot, projectId: job.projectId, projectName: snapshot.project.name, openInstanceId: job.instanceId, pngSequence,
+        }, outputPath);
+        if (selected.status !== 'selected') {
+          if (selected.status === 'blocked') job.issues = [selected.issue];
+          else job.cancelling = true;
+          return;
+        }
+        selectionId = selected.selectionId;
+        if (job.cancelling) return;
+        const prepared = await preparation.prepare({
+          selectionId, attemptId: job.id, projectRoot, projectId: job.projectId, openInstanceId: job.instanceId,
+          revision: job.revision, dirty: snapshot.dirty, project: snapshot.project, cameraMode,
+          scope: { kind: 'shot', shotId: cmd.shotId }, output: job.renderSettings,
+        });
+        if (prepared.status !== 'PREPARATION_READY') {
+          if (prepared.status === 'BLOCK') job.issues = prepared.issues;
+          else job.cancelling = true;
+          return;
+        }
+        job.snapshotId = prepared.candidate.snapshotId;
+        if (job.cancelling) return;
+        const frozen = await preparation.acquireCandidateForExport(job.snapshotId);
+        if (job.cancelling) return;
+        evaluatedProject = frozen.candidate.project;
+        // ExportService owns hidden render exclusivity, PNG capture, and output publication.
+        const native = exporter.startPngSequenceExport(frozen, () => preparation.assertOutputTargetUnchanged(job.snapshotId!), times, job.region);
+        job.nativeJobId = native.jobId;
+        const completed = await native.completion;
+        if (completed.outputPath !== outputPath) {
+          throw new Error('The completed observation directory does not belong to this capture.');
+        }
       }
-      job.snapshotId = prepared.candidate.snapshotId;
-      if (job.cancelling) return;
-      const frozen = await preparation.acquireCandidateForExport(job.snapshotId);
-      if (job.cancelling) return;
-      // ExportService owns hidden render exclusivity, PNG capture, and output publication.
-      const native = exporter.startPngSequenceExport(frozen, () => preparation.assertOutputTargetUnchanged(job.snapshotId!), times, job.region);
-      job.nativeJobId = native.jobId;
-      const completed = await native.completion;
-      if (completed.outputPath !== outputPath ||
-          !sameDirectoryIdentity(await lstat(job.parent, { bigint: true }).catch(() => null), job.parentIdentity)) {
+
+      if (!sameDirectoryIdentity(await lstat(job.parent, { bigint: true }).catch(() => null), job.parentIdentity)) {
         throw new Error('The completed observation directory does not belong to this capture.');
       }
       const directory = await lstat(outputPath, { bigint: true });
       if (!directory.isDirectory()) throw new Error('The completed observation directory is unavailable.');
-      const owned: OwnedFrames = { directory: completed.outputPath, identity: directory, files: new Map() };
+      const owned: OwnedFrames = { directory: outputPath, identity: directory, files: new Map() };
       job.owned = owned;
-      const shot = frozen.candidate.project.shots.find(shot => shot.id === cmd.shotId)!;
+      const shot = evaluatedProject.shots.find(shot => shot.id === cmd.shotId)!;
+      const preparedShot = prepareShotCached(evaluatedProject, shot);
       const layerIds = cmd.layerIds ? new Set(cmd.layerIds) : undefined;
-      const { width, height } = job.region ?? frozen.candidate.renderSettings;
-      const cameraAt = prepareShotCamera(frozen.candidate.project, shot, frozen.candidate.cameraMode);
+      const { width, height } = job.region ?? job.renderSettings;
+      const cameraAt = prepareShotCamera(evaluatedProject, shot, cameraMode);
       // Wait for every stat before evaluating metadata so failure cleanup can collect all verified files.
       const artifacts = await Promise.all(times.map(async (_, index) => {
-        const file = path.join(completed.outputPath, formatFrameFileName(index));
+        const file = path.join(outputPath, formatFrameFileName(index));
         const stat = await lstat(file, { bigint: true }).catch(() => null);
         if (!stat?.isFile()) return null;
         owned.files.set(file, stat);
@@ -338,7 +486,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       job.frames = times.map((timeMs, index) => {
         const file = artifacts[index];
         if (!file) throw new Error('A completed observation frame is missing.');
-        return { path: file, width, height, ...evaluateSample(frozen.candidate.project, shot, timeMs, cameraAt, layerIds) };
+        return { path: file, width, height, ...evaluateSample(evaluatedProject, shot, timeMs, cameraAt, layerIds, preparedShot) };
       });
       if (prior?.frames && prior.snapshotId && cmd.compareToJobId) {
         const pairs = job.frames.map((after, index): PairedFrame => {
@@ -357,7 +505,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         });
         job.comparison = { jobId: prior.id, snapshotId: prior.snapshotId, revision: prior.revision, frames: pairs };
       }
-      job.outputPath = completed.outputPath;
+      job.outputPath = outputPath;
+      job.elapsedMs = Math.round(performance.now() - started);
       terminal = 'completed';
     } catch (error) {
       job.error = error instanceof Error ? error.message : 'Formal frame observation did not complete.';
@@ -366,7 +515,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         terminal = job.cancelling || (job.nativeJobId && exporter.getJob(job.nativeJobId)?.status === 'cancelled') ? 'cancelled' : 'failed';
         await clearObservation(job);
       }
-      if (job.snapshotId) await preparation.finalizeCandidateExport(job.snapshotId).catch(error => {
+      if (job.snapshotId && !job.snapshotId.startsWith('obs:')) await preparation.finalizeCandidateExport(job.snapshotId).catch(error => {
         job.error ??= error instanceof Error ? error.message : 'Observation snapshot cleanup failed.';
       });
       else if (selectionId) await preparation.discard(selectionId).catch(() => false);
@@ -428,13 +577,18 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       if (!oldest) break;
       retire(oldest);
     }
+    const sharedDependencyDigest = shotSharedDependencyDigest(snapshot.project, shot);
     const job: Job = {
-      id: cmd.jobId, signature, comparisonKey, projectId: cmd.session.projectId, instanceId: cmd.session.instanceId,
+      id: cmd.jobId, kind: 'frame-observation', signature, comparisonKey, projectId: cmd.session.projectId, instanceId: cmd.session.instanceId,
       revision: snapshot.revision, shotId: cmd.shotId, count: times.length, milestones, status: 'running', cancelling: false,
+      sharedDependencyDigest,
       region: cmd.region, renderSettings, saved, savedVersion: saved?.sourceVersion,
     };
     if (geometryOnly) {
-      try { job.geometry = readGeometry(snapshot.project, shot, times, cmd); }
+      try {
+        job.renderPath = 'geometry';
+        job.geometry = readGeometry(snapshot.project, shot, times, cmd);
+      }
       catch { return fail('COMMAND_FAILED', 'Formal trajectory evaluation could not be completed.'); }
       job.status = 'completed';
       jobs.set(job.id, job);
@@ -445,6 +599,365 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       jobs.set(job.id, job);
       active = job;
       job.completion = run(job, projectRoot, snapshot, cmd, times, prior);
+    }
+    return ok(describe(job));
+  }
+
+  function resolveCandidateSamples(project: Project, shot: Shot, samples: Samples, layerIds?: readonly string[]) {
+    if (samples.kind === 'milestones') {
+      const limit = samples.limit ?? 6;
+      if (!Number.isSafeInteger(limit) || limit < 2 || limit > MAX_OBSERVATION_SAMPLES) {
+        throw new Error('Milestone limit must be two to twelve samples.');
+      }
+      return milestoneSamples(shot, project.fps, limit, layerIds).map(item => item.timeMs);
+    }
+    return observationTimes(samples, shot.durationMs, project.fps);
+  }
+
+  function computeRehearsalDiffs(results: RehearsalCandidateResult[], frameBytesByCandidate: readonly (readonly Buffer[])[]) {
+    const first = results[0];
+    if (!first) return;
+    const firstBytes = frameBytesByCandidate[0] ?? [];
+    for (let i = 1; i < results.length; i += 1) {
+      const current = results[i]!;
+      const curBytes = frameBytesByCandidate[i] ?? [];
+      const changedLayerIds = new Set<string>();
+      let cameraChanged = false;
+      let pixelDifferingFrames = 0;
+      const firstFrames = first.frames ?? [];
+      const curFrames = current.frames ?? [];
+      const pairs = Math.min(firstFrames.length, curFrames.length);
+      for (let f = 0; f < pairs; f += 1) {
+        const a = firstFrames[f]!;
+        const b = curFrames[f]!;
+        if (JSON.stringify(a.state.camera) !== JSON.stringify(b.state.camera)) cameraChanged = true;
+        const mapA = new Map(a.state.layers.map(l => [l.layerId, l]));
+        const mapB = new Map(b.state.layers.map(l => [l.layerId, l]));
+        for (const id of new Set([...mapA.keys(), ...mapB.keys()])) {
+          if (JSON.stringify(mapA.get(id)) !== JSON.stringify(mapB.get(id))) changedLayerIds.add(id);
+        }
+        if (firstBytes[f] && curBytes[f] && !firstBytes[f]!.equals(curBytes[f]!)) {
+          pixelDifferingFrames += 1;
+        }
+      }
+      if (first.geometry && current.geometry && !pairs) {
+        const gPairs = Math.min(first.geometry.camera.length, current.geometry.camera.length);
+        for (let f = 0; f < gPairs; f += 1) {
+          if (JSON.stringify(first.geometry.camera[f]) !== JSON.stringify(current.geometry.camera[f])) cameraChanged = true;
+        }
+        const tA = new Map(first.geometry.tracks.map(t => [t.layerId, t]));
+        const tB = new Map(current.geometry.tracks.map(t => [t.layerId, t]));
+        for (const id of new Set([...tA.keys(), ...tB.keys()])) {
+          if (JSON.stringify(tA.get(id)) !== JSON.stringify(tB.get(id))) changedLayerIds.add(id);
+        }
+      }
+      current.diffFromFirst = {
+        changedLayerIds: [...changedLayerIds],
+        cameraChanged,
+        pixelDifferingFrames,
+      };
+    }
+  }
+
+  async function runRehearsalComparison(
+    job: Job,
+    input: RehearsalComparisonRequest,
+    plan: readonly {
+      candidate: RehearsalCandidateObservationInput;
+      shot: Shot;
+      times: number[];
+      beatLabels?: readonly string[];
+    }[],
+  ): Promise<void> {
+    let terminal: Job['status'] = 'failed';
+    const started = performance.now();
+    const cameraMode = input.cameraMode ?? 'static';
+    const layerIds = input.layerIds ? new Set(input.layerIds) : undefined;
+    const includeTrajectory = input.includeTrajectory !== false;
+    const includeContactSheet = input.includeContactSheet !== false;
+    const mode = input.perCandidateSamples ? 'independent-beats' as const : 'same-time' as const;
+    try {
+      job.parent = await mkdtemp(path.join(await realpath(tempDirectory), 'panda-rehearsal-observe-'));
+      job.parentIdentity = await lstat(job.parent, { bigint: true });
+      if (job.cancelling) return;
+      const ownedDirs: OwnedFrames[] = [];
+      job.ownedDirs = ownedDirs;
+      const candidateDirs = plan.map((entry, idx) =>
+        path.join(job.parent!, `candidate-${String(idx + 1).padStart(2, '0')}-${entry.candidate.id.slice(0, 8)}`));
+
+      let usedLightweight = false;
+      if (exporter.startObservationBatch) {
+        const loaded = await mediaCache.loadShotImages(
+          input.projectRoot,
+          plan.map(entry => entry.candidate.project),
+          input.shotId,
+        ).catch(() => null);
+        if (job.cancelling) return;
+        if (loaded?.supported) {
+          usedLightweight = true;
+          job.renderPath = 'lightweight-warm';
+          job.mediaCache = { hits: loaded.hits, misses: loaded.misses };
+          const native = exporter.startObservationBatch({
+            entries: plan.map((entry, idx) => ({
+              key: entry.candidate.id,
+              project: entry.candidate.project,
+              shotId: input.shotId,
+              timesMs: entry.times,
+              outputDirectory: candidateDirs[idx]!,
+            })),
+            cameraMode,
+            renderSettings: job.renderSettings,
+            media: loaded.media,
+            observationRegion: job.region,
+            keepWarmMs: 30_000,
+          });
+          job.nativeJobId = native.jobId;
+          await native.completion;
+        }
+      }
+
+      if (!usedLightweight) {
+        job.renderPath = 'formal-png-export';
+        for (let idx = 0; idx < plan.length; idx += 1) {
+          if (job.cancelling) return;
+          const entry = plan[idx]!;
+          const outDir = candidateDirs[idx]!;
+          const snapshot: Snapshot = {
+            project: entry.candidate.project, dirty: true, revision: input.revision, openInstanceId: input.instanceId,
+          };
+          job.saved = { root: input.projectRoot, snapshot, sourceVersion: `rehearsal:${entry.candidate.id}:${entry.candidate.version}` };
+          const pngSequence = { shotId: input.shotId, transparent: job.renderSettings.transparent };
+          const selected = await preparation.selectOutput({
+            projectRoot: input.projectRoot, projectId: input.projectId, projectName: entry.candidate.project.name,
+            openInstanceId: input.instanceId, pngSequence,
+          }, outDir);
+          if (selected.status !== 'selected') {
+            if (selected.status === 'blocked') job.issues = [selected.issue];
+            else job.cancelling = true;
+            return;
+          }
+          let snapId: string | undefined;
+          const attemptId = `${job.id}:${idx}`;
+          job.activeAttemptId = attemptId;
+          try {
+            const prepared = await preparation.prepare({
+              selectionId: selected.selectionId, attemptId, projectRoot: input.projectRoot,
+              projectId: input.projectId, openInstanceId: input.instanceId, revision: input.revision, dirty: true,
+              project: entry.candidate.project, cameraMode, scope: { kind: 'shot', shotId: input.shotId }, output: job.renderSettings,
+            });
+            if (prepared.status !== 'PREPARATION_READY') {
+              if (prepared.status === 'BLOCK') job.issues = prepared.issues;
+              else job.cancelling = true;
+              return;
+            }
+            snapId = prepared.candidate.snapshotId;
+            const frozen = await preparation.acquireCandidateForExport(snapId);
+            const native = exporter.startPngSequenceExport(frozen, () => preparation.assertOutputTargetUnchanged(snapId!), entry.times, job.region);
+            job.nativeJobId = native.jobId;
+            const completed = await native.completion;
+            if (completed.outputPath !== outDir) throw new Error('The completed rehearsal observation directory does not match.');
+          } finally {
+            if (job.activeAttemptId === attemptId) job.activeAttemptId = undefined;
+            if (snapId) await preparation.finalizeCandidateExport(snapId).catch(() => undefined);
+            else await preparation.discard(selected.selectionId).catch(() => false);
+            delete job.saved;
+          }
+        }
+      }
+
+      if (!sameDirectoryIdentity(await lstat(job.parent, { bigint: true }).catch(() => null), job.parentIdentity)) {
+        throw new Error('The completed rehearsal observation directory does not belong to this capture.');
+      }
+
+      const { width, height } = job.region ?? job.renderSettings;
+      const results: RehearsalCandidateResult[] = [];
+      const frameBytesByCandidate: Buffer[][] = [];
+
+      for (let idx = 0; idx < plan.length; idx += 1) {
+        const entry = plan[idx]!;
+        const outDir = candidateDirs[idx]!;
+        const dirStat = await lstat(outDir, { bigint: true });
+        if (!dirStat.isDirectory()) throw new Error('A completed rehearsal observation directory is unavailable.');
+        const owned: OwnedFrames = { directory: outDir, identity: dirStat, files: new Map() };
+        ownedDirs.push(owned);
+        const preparedShot = prepareShotCached(entry.candidate.project, entry.shot);
+        const cameraAt = prepareShotCamera(entry.candidate.project, entry.shot, cameraMode);
+        const bytesList: Buffer[] = [];
+        const frames: ObservedFrame[] = [];
+        for (let f = 0; f < entry.times.length; f += 1) {
+          const timeMs = entry.times[f]!;
+          const file = path.join(outDir, formatFrameFileName(f));
+          const stat = await lstat(file, { bigint: true }).catch(() => null);
+          if (!stat?.isFile() || stat.size <= 0n) throw new Error('A completed rehearsal observation frame is missing.');
+          owned.files.set(file, stat);
+          const bytes = await readFile(file).catch(() => Buffer.alloc(0));
+          bytesList.push(bytes);
+          const beatLabel = entry.beatLabels?.[f];
+          frames.push({
+            path: file, width, height,
+            ...(beatLabel ? { beatLabel } : {}),
+            ...evaluateSample(entry.candidate.project, entry.shot, timeMs, cameraAt, layerIds, preparedShot),
+          });
+        }
+        frameBytesByCandidate.push(bytesList);
+        results.push({
+          id: entry.candidate.id,
+          version: entry.candidate.version,
+          label: entry.candidate.label,
+          parentIds: entry.candidate.parentIds,
+          changed: entry.candidate.changed,
+          ...(entry.beatLabels ? { beatLabels: entry.beatLabels } : {}),
+          frames,
+          ...(includeTrajectory ? { geometry: readGeometry(entry.candidate.project, entry.shot, entry.times, { cameraMode, layerIds: input.layerIds }) } : {}),
+        });
+      }
+
+      computeRehearsalDiffs(results, frameBytesByCandidate);
+
+      let contactSheetPath: string | undefined;
+      let manifestPath: string | undefined;
+      if (includeContactSheet) {
+        const sheetInputs: ContactSheetCandidateInput[] = results.map(candidate => ({
+          id: candidate.id,
+          version: candidate.version,
+          label: candidate.label,
+          parentIds: candidate.parentIds,
+          changed: candidate.changed,
+          diffFromFirst: candidate.diffFromFirst,
+          frames: (candidate.frames ?? []).map(frame => ({
+            path: frame.path,
+            shotTimeMs: frame.shotTimeMs,
+            frameIndex: frame.frameIndex,
+            beatLabel: frame.beatLabel,
+            width: frame.width,
+            height: frame.height,
+            anomalies: frame.anomalies,
+          })),
+        }));
+        const written = await writeRehearsalContactSheet(job.parent, {
+          jobId: job.id, setId: input.setId, goal: input.goal, projectId: input.projectId,
+          revision: input.revision, shotId: input.shotId, mode,
+        }, sheetInputs);
+        contactSheetPath = written.contactSheetPath;
+        manifestPath = written.manifestPath;
+        const parentFiles = new Map<string, BigIntStats>();
+        const csStat = await lstat(contactSheetPath, { bigint: true });
+        const mfStat = await lstat(manifestPath, { bigint: true });
+        parentFiles.set(contactSheetPath, csStat);
+        parentFiles.set(manifestPath, mfStat);
+        job.parentFiles = parentFiles;
+      }
+
+      job.rehearsal = {
+        setId: input.setId, goal: input.goal, baseRevision: input.baseRevision, mode,
+        contactSheetPath, manifestPath, candidates: results,
+      };
+      job.outputPath = job.parent;
+      job.elapsedMs = Math.round(performance.now() - started);
+      terminal = 'completed';
+    } catch (error) {
+      job.error = error instanceof Error ? error.message : 'Rehearsal visual comparison did not complete.';
+    } finally {
+      if (terminal !== 'completed') {
+        terminal = job.cancelling || (job.nativeJobId && exporter.getJob(job.nativeJobId)?.status === 'cancelled') ? 'cancelled' : 'failed';
+        await clearObservation(job);
+      }
+      job.status = terminal;
+      delete job.saved;
+      if (active === job) active = undefined;
+      job.expiry = setTimeout(() => retire(job), retentionMs);
+      job.expiry.unref();
+    }
+  }
+
+  function requestRehearsalComparison(input: RehearsalComparisonRequest): DesktopAutomationResult {
+    const signature = JSON.stringify([
+      'rehearsal-comparison', input.setId, input.shotId, input.revision,
+      input.candidates.map(c => [c.id, c.version]),
+      input.samples, input.perCandidateSamples, input.output, input.region,
+      input.cameraMode, input.layerIds, input.delivery, input.includeTrajectory, input.includeContactSheet,
+    ]);
+    const existing = jobs.get(input.jobId);
+    if (existing) {
+      return existing.signature === signature ? ok(describe(existing))
+        : fail('INVALID_REQUEST', 'This jobId is already assigned to a different observation.');
+    }
+    const geometryOnly = input.delivery === 'geometry';
+    if (geometryOnly && (input.region || input.output)) {
+      return fail('INVALID_REQUEST', 'Geometry observation has no pixels, output settings, or crop.');
+    }
+    if (!geometryOnly && (active || exporter.getActiveJobId())) {
+      return fail('UNAVAILABLE', 'The formal renderer is busy. Try again when the active task has settled.');
+    }
+    const perMap = new Map(input.perCandidateSamples?.map(item => [item.candidateId, item]));
+    const plan: Array<{ candidate: RehearsalCandidateObservationInput; shot: Shot; times: number[]; beatLabels?: readonly string[] }> = [];
+    for (const candidate of input.candidates) {
+      const shot = candidate.project.shots.find(item => item.id === input.shotId);
+      if (!shot || input.layerIds?.some(id => !shot.layers.some(layer => layer.id === id))) {
+        return fail('NOT_FOUND', `Shot or Layer not found in candidate ${candidate.label}.`);
+      }
+      const per = perMap.get(candidate.id);
+      const spec = per?.samples ?? input.samples;
+      if (!spec) return fail('INVALID_REQUEST', `Provide samples for candidate ${candidate.id}.`);
+      let times: number[];
+      try {
+        times = resolveCandidateSamples(candidate.project, shot, spec, input.layerIds);
+      } catch (error) {
+        return fail('INVALID_REQUEST', (error as Error).message);
+      }
+      plan.push({ candidate, shot, times, beatLabels: per?.beatLabels });
+    }
+
+    const output = input.output;
+    const width = output?.width ?? 640, height = output?.height ?? 360;
+    if (input.region && (!ExportObservationRegionSchema.safeParse(input.region).success || !observationRegionFits(input.region, width, height))) {
+      return fail('INVALID_REQUEST', 'The observation region must fit within the composed output pixels.');
+    }
+    const renderSettings: ExportOutputConfiguration = {
+      ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width, height,
+      fit: output?.fit ?? 'fit', transparent: output?.transparent ?? false, audio: false,
+    };
+    while (jobs.size >= maxReceipts) {
+      const oldest = [...jobs.values()].find(job => job.status !== 'running');
+      if (!oldest) break;
+      retire(oldest);
+    }
+    const totalCount = plan.reduce((sum, item) => sum + item.times.length, 0);
+    const mode = input.perCandidateSamples ? 'independent-beats' as const : 'same-time' as const;
+    const job: Job = {
+      id: input.jobId, kind: 'rehearsal-comparison', signature,
+      comparisonKey: JSON.stringify(['rehearsal-comparison', input.setId, input.shotId]),
+      projectId: input.projectId, instanceId: input.instanceId, revision: input.revision,
+      shotId: input.shotId, count: totalCount, status: 'running', cancelling: false,
+      region: input.region, renderSettings,
+      rehearsal: { setId: input.setId, goal: input.goal, baseRevision: input.baseRevision, mode, candidates: [] },
+    };
+    if (geometryOnly) {
+      try {
+        const results: RehearsalCandidateResult[] = plan.map(entry => ({
+          id: entry.candidate.id,
+          version: entry.candidate.version,
+          label: entry.candidate.label,
+          parentIds: entry.candidate.parentIds,
+          changed: entry.candidate.changed,
+          ...(entry.beatLabels ? { beatLabels: entry.beatLabels } : {}),
+          geometry: readGeometry(entry.candidate.project, entry.shot, entry.times, { cameraMode: input.cameraMode, layerIds: input.layerIds }),
+        }));
+        computeRehearsalDiffs(results, []);
+        job.renderPath = 'geometry';
+        job.rehearsal = { setId: input.setId, goal: input.goal, baseRevision: input.baseRevision, mode, candidates: results };
+        job.status = 'completed';
+        jobs.set(job.id, job);
+        job.completion = Promise.resolve();
+        job.expiry = setTimeout(() => retire(job), retentionMs);
+        job.expiry.unref();
+      } catch {
+        return fail('COMMAND_FAILED', 'Formal trajectory comparison could not be completed.');
+      }
+    } else {
+      jobs.set(job.id, job);
+      active = job;
+      job.completion = runRehearsalComparison(job, input, plan);
     }
     return ok(describe(job));
   }
@@ -503,6 +1016,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     /** Main-only lifecycle join; it does not change the CLI polling contract. */
     whenSettled(jobId: string): Promise<void> | undefined { return jobs.get(jobId)?.completion; },
     request,
+    requestRehearsalComparison,
     /** Main only: caller has revalidated a specific saved series source and frame. */
     requestSaved(input: { jobId: string; root: string; sourceVersion: string; project: Project;
       shotId: string; timeMs: number }): DesktopAutomationResult {
@@ -519,7 +1033,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       const accepted = job.status === 'running' && (job.nativeJobId ? exporter.cancelJob(job.nativeJobId) : !job.cancelling);
       if (accepted) {
         job.cancelling = true;
-        if (!job.nativeJobId) preparation.cancel(job.id);
+        if (!job.nativeJobId) preparation.cancel(job.activeAttemptId ?? job.id);
       }
       return ok({ ...describe(job), accepted });
     },

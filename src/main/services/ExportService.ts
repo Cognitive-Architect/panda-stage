@@ -75,7 +75,24 @@ export interface FrameRenderer {
   renderFrame(request: ExportRenderFrameRequest): Promise<ExportFrameReady>;
   cancelJob(jobId: string): boolean;
   prepareJob?(kind?: 'probe' | 'formal'): Promise<void>;
-  releaseJob?(jobId: string): void;
+  releaseJob?(jobId: string, options?: { keepWarmMs?: number }): void;
+}
+
+export interface ObservationBatchEntry {
+  readonly key: string;
+  readonly project: FrozenExportInput['candidate']['project'];
+  readonly shotId: string;
+  readonly timesMs: readonly number[];
+  readonly outputDirectory: string;
+}
+
+export interface ObservationBatchRequest {
+  readonly entries: readonly ObservationBatchEntry[];
+  readonly cameraMode: 'static' | 'speaker-focus';
+  readonly renderSettings: ExportRenderSettings;
+  readonly media: ExportLoadFormalRequest['media'];
+  readonly observationRegion?: ExportObservationRegion;
+  readonly keepWarmMs?: number;
 }
 
 export interface FullProbeMediaAdapter {
@@ -455,6 +472,114 @@ export class ExportService {
         : this.executePngSequence(active, input, schedule, assertOutputTargetUnchanged, observationRegion);
     active.completion = completion;
     return { jobId: active.jobId, completion };
+  }
+
+  /**
+   * Lightweight formal real-pixel observation over one or more Shot/Candidate
+   * views, serially reusing the single hidden formal renderer and shared media
+   * without running full PNG export preparation or closing the window between
+   * rapid observations.
+   */
+  startObservationBatch(request: ObservationBatchRequest): {
+    jobId: string;
+    completion: Promise<{ entries: Array<{ key: string; outputDirectory: string; files: string[] }> }>;
+  } {
+    if (!this.renderer.loadFormal) {
+      throw new Error('Formal observation requires the formal hidden renderer.');
+    }
+    if (!request.entries.length) {
+      throw new Error('Formal observation requires at least one entry.');
+    }
+    const totalFrames = request.entries.reduce((sum, entry) => sum + entry.timesMs.length, 0);
+    if (totalFrames < 1) {
+      throw new Error('Formal observation requires at least one frame sample.');
+    }
+    const { width, height } = request.renderSettings;
+    if (request.observationRegion && (!ExportObservationRegionSchema.safeParse(request.observationRegion).success ||
+      !observationRegionFits(request.observationRegion, width, height))) {
+      throw new Error('Observation region must fit the composed output.');
+    }
+    const active = this.createJob({
+      durationMs: 1,
+      fps: request.renderSettings.fps,
+      totalFrames,
+    });
+    const completion = this.executeObservationBatch(active, request);
+    active.completion = completion;
+    return { jobId: active.jobId, completion };
+  }
+
+  private async executeObservationBatch(
+    active: ActiveJob,
+    request: ObservationBatchRequest,
+  ): Promise<{ entries: Array<{ key: string; outputDirectory: string; files: string[] }> }> {
+    const record = this.requireJob(active.jobId);
+    let rendererPrepared = false;
+    let keepWarmMs = 0;
+    try {
+      this.throwIfCancelled(active);
+      record.phase = 'preparing';
+      this.emit(record);
+      await this.renderer.prepareJob?.('formal');
+      rendererPrepared = true;
+      record.phase = 'rendering';
+      this.emit(record);
+      const transparent = 'transparent' in request.renderSettings && request.renderSettings.transparent === true;
+      const hasBackground = 'background' in request.renderSettings && Boolean(request.renderSettings.background);
+      const results: Array<{ key: string; outputDirectory: string; files: string[] }> = [];
+      let globalFrameIndex = 0;
+      for (const entry of request.entries) {
+        this.throwIfCancelled(active);
+        const scope = resolveExportScope(entry.project, { kind: 'shot', shotId: entry.shotId });
+        const firstLocalMs = entry.timesMs[0] ?? 0;
+        await this.renderer.loadFormal!({
+          jobId: active.jobId,
+          project: entry.project,
+          initialSourceTimeMs: scope.startMs + firstLocalMs,
+          cameraMode: request.cameraMode,
+          renderSettings: request.renderSettings,
+          ...(request.observationRegion ? { observationRegion: request.observationRegion } : {}),
+          ...(transparent || hasBackground ? {} : { solidClear: true }),
+          media: request.media,
+        });
+        await mkdir(entry.outputDirectory, { recursive: true });
+        const files: string[] = [];
+        for (const [localIndex, shotLocalTimeMs] of entry.timesMs.entries()) {
+          this.throwIfCancelled(active);
+          const rendered = await this.renderer.renderFrame({
+            jobId: active.jobId,
+            frameIndex: globalFrameIndex,
+            timeMs: scope.startMs + shotLocalTimeMs,
+            shotId: entry.shotId,
+            shotLocalTimeMs,
+          });
+          globalFrameIndex += 1;
+          const filePath = path.join(entry.outputDirectory, formatFrameFileName(localIndex));
+          await writeNewPngFrame(filePath, rendered.pngBytes);
+          files.push(filePath);
+          record.completedFrames += 1;
+          this.emit(record);
+        }
+        results.push({ key: entry.key, outputDirectory: entry.outputDirectory, files });
+      }
+      this.throwIfCancelled(active);
+      record.status = 'completed';
+      record.phase = 'finished';
+      record.incomplete = false;
+      keepWarmMs = request.keepWarmMs ?? 30_000;
+      this.emit(record);
+      return { entries: results };
+    } catch (error) {
+      const cancelled = active.controller.signal.aborted;
+      record.status = cancelled ? 'cancelled' : 'failed';
+      record.phase = 'finished';
+      record.error = cancelled ? '画面观察已取消。' : `画面观察失败：${this.errorMessage(error)}`;
+      this.emit(record);
+      throw new ExportJobError(active.jobId, record.error, { cause: error });
+    } finally {
+      try { if (rendererPrepared) this.renderer.releaseJob?.(active.jobId, keepWarmMs > 0 ? { keepWarmMs } : undefined); }
+      finally { this.clearActiveJob(active); }
+    }
   }
 
   private async executePngSequence(active: ActiveJob, input: FrozenExportInput, schedule: ReturnType<typeof planPngSequenceFrames>,
