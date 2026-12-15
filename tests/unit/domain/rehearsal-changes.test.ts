@@ -1,4 +1,6 @@
 import { expect, it } from 'vitest';
+import { evaluateShotAtTime } from '../../../src/domain/evaluate-shot-at-time';
+import { evaluatedLayerWorldMatrix } from '../../../src/domain/layer-parent-space';
 import { LayerService } from '../../../src/domain/services/LayerService';
 import { DialogueService } from '../../../src/domain/services/DialogueService';
 import { editDialogueAnchor } from '../../../src/domain/services/DialogueAnchorService';
@@ -58,6 +60,45 @@ it('blocks prior coordinates after real reparenting and rejects a mixed pick tha
   expect(applyRehearsalChanges(unrelated, spatial)).toMatchObject({ conflicts: [], project: { shots: [{
     layers: [expect.anything(), expect.objectContaining({ name: '新名字' }), expect.objectContaining({ x: 601 })],
   }] } });
+});
+
+it('rejects apply and reversal when the same parent changes the formal coordinate basis', () => {
+  const service = new LayerService();
+  const edit = (project: ReturnType<typeof buildProject>, layerId: string, values: { x?: number; scale?: number; rotationDeg?: number }) => {
+    const layer = project.shots[0]!.layers.find(item => item.id === layerId)!;
+    return service.updateTransform(project, IDS.shot, layerId, {
+      x: values.x ?? layer.x, y: layer.y, scale: values.scale ?? layer.scaleX,
+      rotationDeg: values.rotationDeg ?? layer.rotationDeg, opacity: layer.opacity, flipX: layer.flipX,
+    });
+  };
+  const world = (project: ReturnType<typeof buildProject>) =>
+    evaluatedLayerWorldMatrix(evaluateShotAtTime(project.shots[0]!, 0, project).layers.find(layer => layer.id === IDS.layerChar)!);
+  const initial = service.setParent(edit(buildProject(), IDS.layerChar, { x: 580 }), IDS.shot, IDS.layerChar, IDS.layerAsset, 0);
+  const draft = edit(initial, IDS.layerChar, { x: 620 });
+  const changes = rehearsalChanges(initial, draft, [IDS.shot]);
+  const director = DirectorReceiptSchema.parse(JSON.parse(JSON.stringify(prepareDirectorReview(initial, draft, [IDS.shot], '移动已绑定角色'))));
+  for (const parentEdit of [{ rotationDeg: 90 }, { scale: 2 }]) {
+    const current = edit(initial, IDS.layerAsset, parentEdit);
+    expect(world(current)).not.toEqual(world(initial));
+    expect(current.shots[0]!.layers.find(layer => layer.id === IDS.layerChar)).toEqual(
+      initial.shots[0]!.layers.find(layer => layer.id === IDS.layerChar));
+    expect(applyRehearsalChanges(current, changes)).toEqual({ project: current, conflicts: [changes[0]!.path] });
+    const later = edit(draft, IDS.layerAsset, parentEdit);
+    expect(reverseDirectorReview(later, director)).toEqual({ project: later, conflicts: [changes[0]!.path] });
+  }
+  // Neither a change to an unconnected layer's transform nor a renamed parent
+  // changes this child's affine coordinate system.
+  const unrelated = edit(initial, IDS.layerBg, { rotationDeg: 70 });
+  const renamed = { ...unrelated, shots: unrelated.shots.map(shot => ({
+    ...shot, layers: shot.layers.map(layer => layer.id === IDS.layerAsset ? { ...layer, name: '新名称' } : layer),
+  })) };
+  const applied = applyRehearsalChanges(renamed, changes);
+  expect(applied.conflicts).toEqual([]);
+  expect(applied.project.shots[0]!.layers).toEqual(expect.arrayContaining([
+    expect.objectContaining({ id: IDS.layerBg, rotationDeg: 70 }),
+    expect.objectContaining({ id: IDS.layerAsset, name: '新名称' }),
+    expect.objectContaining({ id: IDS.layerChar, x: 620 }),
+  ]));
 });
 
 it('does not replay an old dialogue retime over a subsequently added real event anchor', () => {

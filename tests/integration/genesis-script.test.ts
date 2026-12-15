@@ -1007,6 +1007,7 @@ it('resolves a forward-declared Shot alias into a formal observation only after 
     } };
   let observed: Record<string, unknown> = {};
   const frameObservation = {
+    reviewComparison: () => undefined,
     has: (jobId: string) => jobId === observed.jobId,
     whenSettled: () => Promise.resolve(),
     request: captureObservation,

@@ -128,6 +128,31 @@ it('keeps a persisted series across three native projects, revalidates only requ
     expect(await pose()).toMatchObject({ facts: [
       { id: 'poseA', conflicts: ['poseB'] }, { id: 'poseB', conflicts: ['poseA'] },
     ] });
+    await capture(source, 'PoSiTiOn', 'A');
+    await capture(next, '站位', 'B');
+    await capture(source, 'visibility', 'C');
+    await data({ action: 'capture', context: { ...context, topic: 'position', story: { start: 330, end: 350 } },
+      factId: 'adjacent-position', evidence: { shotId: source.shotId, layerId: source.layerId, timeMs: 0 } });
+    const aliasPeers = [
+      { id: 'PoSiTiOnA', context: { topic: 'PoSiTiOn' }, conflicts: ['站位B'] },
+      { id: '站位B', context: { topic: '站位' }, conflicts: ['PoSiTiOnA'] },
+    ];
+    for (const input of ['  POSITION  ', '站位']) {
+      expect(await data({ action: 'query', identityIds: ['hero'], topic: input, storyTime: 315 })).toMatchObject({
+        facts: expect.arrayContaining(aliasPeers.map(fact => expect.objectContaining({
+          ...fact, context: expect.objectContaining(fact.context),
+        }))),
+      });
+    }
+    expect(await data({ action: 'query', topic: '站位' })).toMatchObject({
+      facts: expect.arrayContaining([expect.objectContaining({ id: 'adjacent-position', conflicts: [] })]),
+    });
+    expect(await data({ action: 'query', topic: 'VISIBILITY', storyTime: 315 })).toMatchObject({
+      facts: [{ id: 'visibilityC', conflicts: [] }],
+    });
+    expect(await data({ action: 'query', topic: '站位', storyTime: 330 })).toMatchObject({
+      facts: [{ id: 'adjacent-position', conflicts: [] }],
+    });
     await data({ action: 'link-episode', episode: { projectRoot: next.projectRoot, projectId: next.projectId,
       episodeId: next.episodeId, productionOrder: next.productionOrder, label: next.label, story: { start: 99, end: 150 } } });
     expect(await data({ action: 'query', episodeId: next.episodeId, openingShotId: next.shotId })).toMatchObject({

@@ -87,6 +87,24 @@ function isEngineering(fact: Fact): fact is EngineeringFact {
   return fact.state.kind === 'engineering-fact';
 }
 
+/** Use one topic key for lookup, peer grouping and projection selection, without changing authored labels. */
+function canonicalTopic(topic: string): string {
+  const normalized = topic.normalize('NFC').trim().replace(/\s+/gu, ' ').toLowerCase();
+  switch (normalized) {
+    case '站位': return 'position';
+    case '姿态': return 'pose';
+    case '可见性': return 'visibility';
+    case '比例': return 'scale';
+    case 'attachment': case '父子关系': return 'parent';
+    case '外观': return 'appearance';
+    default: return normalized;
+  }
+}
+
+function peerKey(fact: Fact): string {
+  return JSON.stringify([fact.context.identityId, canonicalTopic(fact.context.topic), fact.state.kind]);
+}
+
 function compareProjections(series: Series,
   left: { context: Fact['context']; project: Project; projection: Projection; evidence: z.infer<typeof SeriesEvidenceSchema> },
   right: typeof left,
@@ -138,13 +156,13 @@ function compareProjections(series: Series,
     // Different/missing digests or local expression IDs do not determine fictional costume or mood.
     if (!l || l !== r) gaps.push('cross-project-appearance-unverified');
   };
-  switch (left.context.topic.normalize('NFC').trim().toLowerCase()) {
-    case 'position': case '站位': positions(); break;
-    case 'pose': case '姿态': positions(); scales(); visibility(); break;
-    case 'visibility': case '可见性': visibility(); break;
-    case 'scale': case '比例': scales(); break;
-    case 'parent': case 'attachment': case '父子关系': parents(); break;
-    case 'appearance': case '外观': appearance(); break;
+  switch (canonicalTopic(left.context.topic)) {
+    case 'position': positions(); break;
+    case 'pose': positions(); scales(); visibility(); break;
+    case 'visibility': visibility(); break;
+    case 'scale': scales(); break;
+    case 'parent': parents(); break;
+    case 'appearance': appearance(); break;
     default: gaps.push('unsupported-engineering-topic');
   }
   return { changes, gaps };
@@ -336,9 +354,10 @@ export function createDesktopAutomationSeries(options: {
     const identities = new Set(command.identityIds ?? (current ?
       series.bindings.filter(item => item.episodeId === current.episodeId).map(item => item.identityId) : []));
     const byEpisode = new Map(series.episodes.map(item => [item.episodeId, item]));
+    const topic = command.topic && canonicalTopic(command.topic);
     const relevant = series.facts.filter(({ context }) =>
       ((!current && !command.identityIds) || identities.has(context.identityId)) &&
-      (!command.topic || context.topic === command.topic) &&
+      (!topic || canonicalTopic(context.topic) === topic) &&
       (!command.openingShotId || !current || command.storyTime !== undefined || context.story.start <= current.story.start) &&
       (command.storyTime === undefined || (context.story.start <= command.storyTime && command.storyTime < context.story.end))
     ).sort((a, b) => b.context.story.start - a.context.story.start || a.id.localeCompare(b.id));
@@ -347,7 +366,7 @@ export function createDesktopAutomationSeries(options: {
     const examined = new Map<string, ReturnType<typeof verify>>();
     const groups = new Map<string, Fact[]>();
     for (const fact of relevant) {
-      const key = JSON.stringify([fact.context.identityId, fact.context.topic, fact.state.kind]);
+      const key = peerKey(fact);
       const group = groups.get(key) ?? [];
       group.push(fact);
       groups.set(key, group);
@@ -384,7 +403,7 @@ export function createDesktopAutomationSeries(options: {
         (state.kind === 'story-declaration' ? 'declared' : 'inferred');
       const conflicts: string[] = [];
       const comparisonIssues: { factId: string; reasons: string[] }[] = [];
-      const peers = (groups.get(JSON.stringify([context.identityId, context.topic, state.kind])) ?? [])
+      const peers = (groups.get(peerKey(fact)) ?? [])
         .filter(other => other.id !== fact.id && other.context.story.start < context.story.end &&
           context.story.start < other.context.story.end);
       for (const other of peers.slice(0, 24)) {

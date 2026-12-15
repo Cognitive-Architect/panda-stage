@@ -202,14 +202,16 @@ it('refuses a casting file substituted after selection and imports only after re
     const select = async () => {
       const found = await searchDesktopLibrary({ name: 'library.search', roots: [root], search: '演员' }, signal);
       expect(found).toMatchObject({ ok: true, data: { candidates: [{ relativePath: '演员.png' }] } });
-      const [candidate] = (found as { data: { candidates: Array<{ relativePath: string; sourceVersion: string }> } }).data.candidates;
+      if (!found.ok) throw new Error(found.message);
+      const [candidate] = found.data.candidates as Array<{ relativePath: string; sourceVersion: string }>;
       const selected = await previewDesktopLibrary({ name: 'library.preview', mode: 'select', candidates: [
         { root, relativePath: candidate!.relativePath, expectedSource: candidate!.sourceVersion },
       ] }, undefined, signal);
       expect(selected).toMatchObject({ ok: true, data: { results: [{ status: 'selected' }] } });
-      return (selected as { data: { results: Array<{ nextCommand: {
+      if (!selected.ok) throw new Error(selected.message);
+      return (selected.data.results as Array<{ nextCommand: {
         params: { paths: string[]; expectedSourceVersion: string };
-      } }> } }).data.results[0]!.nextCommand.params;
+      } }>)[0]!.nextCommand.params;
     };
     const orig = await select();
     await copyFile('tests/fixtures/assets/另一张 图片.png', file);

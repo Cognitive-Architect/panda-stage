@@ -33,7 +33,7 @@ export class HashService {
         throw new SelectedSourceChangedError();
       }
       const stream = selected ? selected.createReadStream({ autoClose: false, signal }) : createReadStream(filePath, { signal });
-      const result = await this.hashStream(stream);
+      const result = await hashStream(stream);
       if (selected && expectedSourceVersion &&
           (selectedSourceVersion(await selected.stat({ bigint: true })) !== expectedSourceVersion ||
             !(await matchesSelectedSource(filePath, expectedSourceVersion)))) {
@@ -42,19 +42,19 @@ export class HashService {
       return result;
     } finally { await selected?.close(); }
   }
+}
 
-  private async hashStream(stream: ReturnType<typeof createReadStream>): Promise<FileHash> {
-    const hash = createHash('sha256');
-    let bytes = 0;
-    for await (const chunk of stream) {
-      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-      hash.update(buffer);
-      bytes += buffer.length;
-    }
-    return {
-      algorithm: 'sha256',
-      hex: hash.digest('hex'),
-      bytes,
-    };
+async function hashStream(stream: ReturnType<typeof createReadStream>): Promise<FileHash> {
+  const hash = createHash('sha256');
+  let bytes = 0;
+  for await (const chunk of stream) {
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    hash.update(buffer);
+    bytes += buffer.length;
   }
+  return {
+    algorithm: 'sha256',
+    hex: hash.digest('hex'),
+    bytes,
+  };
 }

@@ -82,7 +82,7 @@ it('uses an authenticated receipt to reverse one of three units after a native P
     const { project: withLayer, layer } = new LayerService().createFromAsset(
       { ...bareProject, assets: [fixture.assets[0]!] },
       bareProject.shots[2]!.id,
-      { type: 'asset-image', assetId: fixture.assets[0]!.id, position: { x: 25, y: 25 } },
+      { version: 2, type: 'asset-image', assetId: fixture.assets[0]!.id, position: { x: 25, y: 25 } },
     );
     const project = { ...withLayer, shots: withLayer.shots.map((item, index) => index !== 2 ? item : {
       ...item, layers: item.layers.map(existing => existing.id !== layer.id ? existing : {

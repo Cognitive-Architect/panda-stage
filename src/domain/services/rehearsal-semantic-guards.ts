@@ -2,6 +2,7 @@ import type { Layer } from '../models/layer';
 import type { Project } from '../models/project';
 import type { Shot } from '../models/shot';
 import { dialogueAnchorTargetTimes } from '../models/dialogueAnchor';
+import { layerPoseMatrix } from '../layer-parent-space';
 import type { RehearsalSelector } from './RehearsalChanges';
 
 const spatial = new Set(['x', 'y', 'scaleX', 'scaleY', 'rotationDeg', 'flipX', 'anchor', 'depth', 'depthKeys',
@@ -23,7 +24,14 @@ function parentContext(shot: Shot, layer: Layer) {
     if (!item) { rows.push({ layerId, missing: true }); continue; }
     const { parentLayerId, parentAttachment, parentSpaceOffset, cameraSpace, parentKeys, source, animationTimeLink } = item;
     const sourceIdentity = source.kind === 'character' ? { kind: source.kind, characterId: source.characterId } : source;
-    rows.push({ layerId, parentLayerId, parentAttachment, parentSpaceOffset, cameraSpace, parentKeys, sourceIdentity, animationTimeLink });
+    // The edited Layer does not supply its own parent basis. Ancestor pose does:
+    // the formal resolver multiplies it into the child's parent space.
+    const basis = layerId === layer.id ? undefined : {
+      base: layerPoseMatrix(item),
+      motion: (item.shotMotion?.tracks ?? []).filter(track => track.target.kind === 'layer' && track.property.startsWith('transform.'))
+        .map(({ property, keys }) => ({ property, keys })).sort((a, b) => a.property.localeCompare(b.property)),
+    };
+    rows.push({ layerId, parentLayerId, parentAttachment, parentSpaceOffset, cameraSpace, parentKeys, sourceIdentity, animationTimeLink, basis });
     if (parentLayerId) pending.push(parentLayerId);
     for (const row of parentKeys ?? []) if (row.parentLayerId) pending.push(row.parentLayerId);
   }
