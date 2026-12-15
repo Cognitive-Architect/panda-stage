@@ -38,14 +38,14 @@ it('keeps a persisted series across three native projects, revalidates only requ
       project = new ShotService().saveShotTemplate(placed.project, shotId, { name: '候选动作镜头' });
       await service.save(projectRoot, project);
       return {
-        episodeId, projectId: project.id, productionOrder, label: episodeId, story: { start, end: start + 99 },
+        assetId, episodeId, projectId: project.id, productionOrder, label: episodeId, story: { start, end: start + 99 },
         projectRoot, actorId: actor.id, layerId: placed.layer.id, shotId, project,
         template: project.shotTemplates!.at(-1)!,
       };
     }
     const source = await episode('ep1', 1, 0, 200);
     const flashback = await episode('flashback-produced-last', 3, 100, 380);
-    const next = await episode('ep3', 2, 200, 520);
+    const next = await episode('ep3', 2, 200, 200);
     const original = await readFile(path.join(source.projectRoot, 'project.json'), 'utf8');
     const firstOpenCount = opened;
     const projectService = { openReadOnly: (root: string) => { reads++; return service.openReadOnly(root); } };
@@ -94,10 +94,62 @@ it('keeps a persisted series across three native projects, revalidates only requ
     expect(await readFile(path.join(source.projectRoot, 'project.json'), 'utf8')).toBe(original);
     expect(opened).toBe(firstOpenCount);
 
+    expect(source.projectId).not.toBe(next.projectId);
+    expect(source.actorId).not.toBe(next.actorId);
+    expect(source.assetId).not.toBe(next.assetId);
+    const capture = (episode: typeof source, topic: string, suffix: string) => data({
+      action: 'capture', context: { ...context, topic, episodeId: episode.episodeId, story: { start: 300, end: 330 } },
+      factId: topic + suffix, evidence: { shotId: episode.shotId, layerId: episode.layerId, timeMs: 0 },
+    });
+    const pose = () => data({ action: 'query', identityIds: ['hero'], topic: 'pose', storyTime: 315 });
+    const appearance = () => data({ action: 'query', identityIds: ['hero'], topic: 'appearance', storyTime: 315 });
+    await capture(source, 'pose', 'A');
+    await capture(next, 'pose', 'B');
+    await capture(source, 'appearance', 'A');
+    await capture(next, 'appearance', 'B');
+    expect(await pose()).toMatchObject({ facts: [
+      { id: 'poseA', conflicts: [], comparisonIssues: [], state: { projection: { assetId: source.assetId } } },
+      { id: 'poseB', conflicts: [], comparisonIssues: [], state: { projection: { assetId: next.assetId } } },
+    ] });
+    expect(await appearance()).toMatchObject({ facts: [
+      { id: 'appearanceA', conflicts: [], comparisonIssues: [{ factId: 'appearanceB', reasons: ['cross-project-appearance-unverified'] }] },
+      { id: 'appearanceB', conflicts: [], comparisonIssues: [{ factId: 'appearanceA', reasons: ['cross-project-appearance-unverified'] }] },
+    ] });
+
+    const changed = { ...next.project, shots: next.project.shots.map(shot => ({
+      ...shot, layers: shot.layers.map(layer => layer.id === next.layerId ? { ...layer, x: 310 } : layer),
+    })) };
+    await service.save(next.projectRoot, changed);
+    expect(await pose()).toMatchObject({ facts: [
+      { id: 'poseA', conflicts: [], comparisonIssues: [{ factId: 'poseB', reasons: ['unverified-source'] }] },
+      { id: 'poseB', conflicts: [], evidenceStatus: 'stale' },
+    ] });
+    await capture(next, 'pose', 'B');
+    expect(await pose()).toMatchObject({ facts: [
+      { id: 'poseA', conflicts: ['poseB'] }, { id: 'poseB', conflicts: ['poseA'] },
+    ] });
+    await data({ action: 'link-episode', episode: { projectRoot: next.projectRoot, projectId: next.projectId,
+      episodeId: next.episodeId, productionOrder: next.productionOrder, label: next.label, story: { start: 99, end: 150 } } });
+    expect(await data({ action: 'query', episodeId: next.episodeId, openingShotId: next.shotId })).toMatchObject({
+      opening: { status: 'compared', previousEpisodeId: source.episodeId, previousShotId: source.shotId, observations: [
+        { identityId: 'hero', status: 'compared', previous: { projectId: source.projectId },
+          current: { projectId: next.projectId }, changes: ['x'] },
+      ] },
+    });
+    expect(await data({ action: 'locate-evidence', factId: 'pose' })).toMatchObject({
+      evidenceStatus: 'verified', projectId: source.projectId, requiresMatchingOpenProject: true,
+      observe: { name: 'observe.frames', shotId: source.shotId, samples: { kind: 'times', timesMs: [0] } },
+    });
+    expect(await data({ action: 'locate-resource', resourceRecordId: 'rehearsal-provenance' })).toMatchObject({
+      evidenceStatus: 'verified', projectId: source.projectId,
+      source: { name: 'resource.source' }, resources: [{ kind: 'shot-template', id: source.template.id }],
+    });
+
     const moved = path.join(folder, 'moved.pandastage');
     await rename(source.projectRoot, moved);
-    const poseEvidence = () => data({ action: 'query', identityIds: ['hero'], topic: 'pose' });
+    const poseEvidence = () => data({ action: 'query', identityIds: ['hero'], topic: 'pose', storyTime: 50 });
     expect(await poseEvidence()).toMatchObject({ facts: [expect.objectContaining({ evidenceStatus: 'unavailable' })] });
+    expect(await data({ action: 'locate-evidence', factId: 'pose' })).toEqual({ evidenceStatus: 'unavailable' });
     const { projectId, episodeId, productionOrder, label, story } = source;
     expect(await send({ action: 'link-episode', episode: { projectRoot: next.projectRoot, projectId,
       episodeId, productionOrder, label, story } })).toMatchObject({ ok: false });
