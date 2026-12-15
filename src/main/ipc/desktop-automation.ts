@@ -23,6 +23,7 @@ import type { createDesktopFrameObservationJobs } from './desktop-automation-fra
 import type { createDesktopExportJobs } from './desktop-automation-export';
 import type { createDesktopFlaInspectionJobs } from './desktop-automation-fla';
 import { previewDesktopLibrary, searchDesktopLibrary } from './desktop-automation-library';
+import { createDesktopLibraryDirectoryIndex } from './desktop-automation-library-index';
 import { createDesktopAutomationSeries } from './desktop-automation-series';
 import type { ThumbnailGenerator } from '../services/ThumbnailService';
 import type { AudioMetadataProbe } from '../services/AssetMetadataService';
@@ -266,6 +267,7 @@ export async function startDesktopAutomation(options: {
     exportUsesJobId: id => options.exportJobs?.has(id) === true });
   const directorReviews = createDirectorReviewStore(options.userData);
   const rehearsalDrafts = createRehearsalDraftStore(options.userData);
+  const libraryDirectoryIndex = createDesktopLibraryDirectoryIndex(options.userData);
   const sockets = new Set<Socket>();
   const videoImports = new Map<string, VideoImportJob>();
   const production = new Map<string, ProductionReceipt>();
@@ -1020,7 +1022,7 @@ export async function startDesktopAutomation(options: {
         const cancel = () => controller.abort();
         const timeout = setTimeout(cancel, DESKTOP_AUTOMATION_TIMEOUT_MS);
         socket.once('close', cancel);
-        const result = command.name === 'library.search' ? searchDesktopLibrary(command, controller.signal)
+        const result = command.name === 'library.search' ? searchDesktopLibrary(command, controller.signal, libraryDirectoryIndex)
           : previewDesktopLibrary(command, options.thumbnailGenerator, controller.signal, options.libraryAudioProbe);
         void result.then(value => {
           if (!socket.destroyed) reply(value);
