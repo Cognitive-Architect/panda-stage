@@ -11,7 +11,7 @@ import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, mkdir, readdir, rm } from 'node:fs/promises';
+import { copyFile, mkdtemp, mkdir, readdir, readFile, rm, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, it } from 'vitest';
@@ -59,6 +59,19 @@ it('reads a durable review after reopening and reverses only its unchanged field
 it('uses an authenticated receipt to reverse one of three units after a native Project save and reopen', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-director-wire-'));
   const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+  const comparisonJobId = randomUUID();
+  const beforePath = path.join(dir, 'before.png');
+  const afterPath = path.join(dir, 'after.png');
+  await copyFile('tests/fixtures/assets/熊猫 图片.png', beforePath);
+  await copyFile('tests/fixtures/assets/另一张 图片.png', afterPath);
+  const beforeBytes = await readFile(beforePath);
+  const afterBytes = await readFile(afterPath);
+  let observationShotId: string;
+  const reviewComparison = vi.fn((jobId: string) => jobId === comparisonJobId ? {
+    shotId: observationShotId, jobId, beforeJobId: randomUUID(), status: 'available',
+    frames: [{ shotTimeMs: 500, beforePath, afterPath,
+      stateChanges: { camera: false, sampledLayerIds: [], truncated: false } }],
+  } : undefined);
   const senderFrame = { routingId: 3 };
   const sender = { id: 10, mainFrame: senderFrame, isLoadingMainFrame: () => false,
     send: (_channel: string, raw: unknown) => {
@@ -71,6 +84,7 @@ it('uses an authenticated receipt to reverse one of three units after a native P
       ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, { requestId: request.requestId, result });
     } };
   const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, cliFile: 'panda-live.cjs', userData: dir, appVersion: 'test',
+    frameObservation: { reviewComparison, has: () => false, request: vi.fn(), inspect: vi.fn(), whenSettled: () => undefined },
     getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow });
   try {
     const root = path.join(dir, 'story.pandastage');
@@ -91,6 +105,7 @@ it('uses an authenticated receipt to reverse one of three units after a native P
       }),
     }) };
     const third = project.shots[2]!;
+    observationShotId = third.id;
     const trackValue = () => editorProjectStore.getSnapshot()!.project.shots[2]!.layers
       .find(item => item.id === layer.id)?.shotMotion?.tracks[0]?.keys.find(key => key.timeMs === 500)?.value;
     await projects.save(root, project);
@@ -116,6 +131,17 @@ it('uses an authenticated receipt to reverse one of three units after a native P
     expect(chosen).toMatchObject({ changed: true, directorReviewStatus: 'recorded', directorReviewId: expect.any(String) });
     expect(chosen).not.toHaveProperty('directorReceipt');
     expect(trackValue()).toBe(400);
+    const committed = await getState();
+    const retain = (shotTimeMs: number) => run('director.review', { session: committed.session, expectedRevision: committed.revision,
+      action: { kind: 'retain-still', reviewId: chosen.directorReviewId, comparisonJobId, shotTimeMs } });
+    await expect(retain(540)).rejects.toThrow('Two verified frames');
+    expect((await retain(500)).data).toMatchObject({ status: 'retained', shotId: third.id, shotTimeMs: 500 });
+    expect(reviewComparison).toHaveBeenCalledWith(comparisonJobId, {
+      projectId: project.id, instanceId: committed.session.instanceId,
+      beforeRevision: chosen.revision - 1, afterRevision: chosen.revision, shotIds: [third.id],
+    });
+    await unlink(beforePath);
+    await unlink(afterPath);
     editorProjectStore.editProject(value => ({ ...value, name: '保留后续手修' }), 'Owner 精修');
     await projects.save(root, editorProjectStore.getSnapshot()!.project);
     editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
@@ -128,6 +154,11 @@ it('uses an authenticated receipt to reverse one of three units after a native P
     const withoutComparison = (await run('director.review', { session: state.session, expectedRevision: state.revision,
       action: { kind: 'detail', reviewId: chosen.directorReviewId, comparisonJobId: randomUUID() } })).data;
     expect(withoutComparison).toMatchObject({ observationStatus: 'unavailable' });
+    const durableStill = (await run('director.review', { session: state.session, expectedRevision: state.revision,
+      action: { kind: 'detail', reviewId: chosen.directorReviewId, includeRetainedStill: true } })).data;
+    expect(durableStill).toMatchObject({ observationStatus: 'retained-still', retainedStill: {
+      shotId: third.id, shotTimeMs: 500, beforePng: beforeBytes.toString('base64'), afterPng: afterBytes.toString('base64'),
+    } });
     expect(trackValue()).toBe(400);
     const reversed = (await run('director.review', { session: state.session, expectedRevision: state.revision,
       action: { kind: 'reverse', reviewId: chosen.directorReviewId } })).data;

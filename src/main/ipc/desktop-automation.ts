@@ -1472,24 +1472,44 @@ export async function startDesktopAutomation(options: {
           if (socket.destroyed) return;
           void directorReviews.get(command.session.projectId, scope.root, command.action.reviewId).then(receipt => {
             if (socket.destroyed) return;
-            if (command.action.kind === 'detail') {
-              const comparisonJobId = command.action.comparisonJobId;
-              const comparison = comparisonJobId && receipt.capture?.sessionId === sessionId
-                ? options.frameObservation?.reviewComparison(comparisonJobId, {
-                  projectId: command.session.projectId,
-                  instanceId: receipt.capture.instanceId,
-                  beforeRevision: receipt.capture.beforeRevision,
-                  afterRevision: receipt.capture.afterRevision,
-                  shotIds: receipt.changes.flatMap(change => {
-                    const shot = change.path[1];
-                    return shot && 'id' in shot ? [shot.id] : [];
-                  }),
-                }) : undefined;
+            const action = command.action;
+            if (action.kind === 'reverse') {
+              dispatch(readyWindow, command, DESKTOP_AUTOMATION_TIMEOUT_MS, undefined, undefined, undefined, receipt);
+              return;
+            }
+            const comparisonJobId = action.comparisonJobId;
+            const comparison = comparisonJobId && receipt.capture?.sessionId === sessionId
+              ? options.frameObservation?.reviewComparison(comparisonJobId, {
+                projectId: command.session.projectId,
+                instanceId: receipt.capture.instanceId,
+                beforeRevision: receipt.capture.beforeRevision,
+                afterRevision: receipt.capture.afterRevision,
+                shotIds: [...new Set(receipt.changes.flatMap(change => {
+                  const shot = change.path[1];
+                  return shot && 'id' in shot ? [shot.id] : [];
+                }))],
+              }) : undefined;
+            if (action.kind === 'retain-still') {
+              const frame = comparison?.frames.find(row => row.shotTimeMs === action.shotTimeMs);
+              if (!comparison || !frame?.beforePath || !frame.afterPath) {
+                reply(failure('NOT_FOUND', 'Two verified frames at that exact Shot time are required.'));
+                return;
+              }
+              void directorReviews.retainStill(command.session.projectId, scope.root, action.reviewId, {
+                shotId: comparison.shotId, shotTimeMs: frame.shotTimeMs,
+                beforePath: frame.beforePath, afterPath: frame.afterPath,
+              }).then(() => reply({ ok: true, data: { status: 'retained', shotId: comparison.shotId, shotTimeMs: frame.shotTimeMs } }),
+                () => reply(failure('COMMAND_FAILED', 'The still could not be retained. Only one pair up to 1 MiB per PNG is retained per review.')));
+              return;
+            }
+            const answer = (still?: Awaited<ReturnType<typeof directorReviews.readStill>>) =>
               reply({ ok: true, data: { receipt,
-                observationStatus: comparison?.status ?? (comparisonJobId ? 'unavailable' : 'not-retained'),
+                observationStatus: comparison?.status ?? (still ? 'retained-still' : comparisonJobId || action.includeRetainedStill ? 'unavailable' : 'not-retained'),
                 ...(comparison ? { comparison } : {}),
+                ...(still ? { retainedStill: still } : {}),
               } });
-            } else dispatch(readyWindow, command, DESKTOP_AUTOMATION_TIMEOUT_MS, undefined, undefined, undefined, receipt);
+            if (action.includeRetainedStill) void directorReviews.readStill(command.session.projectId, scope.root, receipt).then(answer);
+            else answer();
           }, () => reply(failure('NOT_FOUND', 'No readable review receipt belongs to this Project and root.')));
         });
         return;

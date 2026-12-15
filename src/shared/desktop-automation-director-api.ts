@@ -36,7 +36,10 @@ const session = z.strictObject({ sessionId: z.uuid(), projectId: z.uuid(), insta
 export const DesktopDirectorCommandSchema = z.strictObject({
   name: z.literal('director.review'), session, expectedRevision: z.number().int().nonnegative(),
   action: z.discriminatedUnion('kind', [
-    z.strictObject({ kind: z.literal('detail'), reviewId: z.uuid(), comparisonJobId: z.uuid().optional() }),
+    z.strictObject({ kind: z.literal('detail'), reviewId: z.uuid(), comparisonJobId: z.uuid().optional(),
+      includeRetainedStill: z.boolean().optional() }),
+    z.strictObject({ kind: z.literal('retain-still'), reviewId: z.uuid(), comparisonJobId: z.uuid(),
+      shotTimeMs: z.number().int().nonnegative() }),
     z.strictObject({ kind: z.literal('reverse'), reviewId: z.uuid() }),
   ]),
 });
