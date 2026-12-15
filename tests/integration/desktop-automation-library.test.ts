@@ -49,6 +49,17 @@ it('discovers two authorized roots without an editor, keeping duplicate names an
       candidates: [{ name: '走路 01.FLA', relativePath: '走路 01.FLA', kind: 'fla' }], nextOffset: null,
       diagnostics: [{ code: 'ROOT_UNAVAILABLE' }],
     } });
+    const grouped = await run('library.search', { roots: query.roots, queries: [
+      { id: 'firstFla', search: '走路', extensions: ['fla'], limit: 1 },
+      { id: 'secondFla', search: '走路', extensions: ['fla'], offset: 1, limit: 1 },
+      { id: 'art', search: '走路', extensions: ['png'] }, { id: 'missing', search: '不该出现' },
+    ] });
+    expect(grouped).toMatchObject({ ok: true, data: { groups: [
+      { id: 'firstFla', candidates: [{ relativePath: '子目录/走路 01.FLA', preview: 'inspect-first' }], nextOffset: 1 },
+      { id: 'secondFla', candidates: [{ relativePath: '走路 01.FLA' }], nextOffset: null },
+      { id: 'art', candidates: [{ relativePath: '走路 02.png', preview: 'on-demand' }], nextOffset: null },
+      { id: 'missing', candidates: [], nextOffset: null },
+    ], diagnostics: [{ code: 'ROOT_UNAVAILABLE' }] } });
     const previews = await run('library.preview', { candidates: [
       { root: a, relativePath: '../非授权/走路 不该出现.fla' },
       { root: a, relativePath: '跳转/走路 不该出现.fla' },

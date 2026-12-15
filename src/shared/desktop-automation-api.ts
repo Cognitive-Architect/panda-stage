@@ -921,11 +921,17 @@ export const DesktopExportCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('job.cancel'), jobId: z.uuid() }),
 ]);
 export type DesktopExportCommand = z.infer<typeof DesktopExportCommandSchema>;
+const LibraryExtensions = z.array(z.enum(['png', 'jpg', 'jpeg', 'wav', 'mp3', 'fla'])).min(1).max(6);
+const LibrarySearchPhrase = z.string().trim().max(260);
 export const DesktopLibraryCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('library.search'), roots: z.array(ProjectPathSchema).min(1).max(16),
-    search: z.string().trim().max(260).optional(),
-    extensions: z.array(z.enum(['png', 'jpg', 'jpeg', 'wav', 'mp3', 'fla'])).min(1).max(6).optional(),
-    offset: TimeMsSchema.max(1_000_000).optional(), limit: z.number().int().min(1).max(100).optional() }),
+    search: LibrarySearchPhrase.optional(), extensions: LibraryExtensions.optional(),
+    offset: TimeMsSchema.max(1_000_000).optional(), limit: z.number().int().min(1).max(100).optional(),
+    queries: z.array(z.strictObject({ id: z.string().regex(/^[a-zA-Z][\w-]{0,63}$/u),
+      search: LibrarySearchPhrase.optional(), extensions: LibraryExtensions.optional(),
+      offset: TimeMsSchema.max(1_000_000).optional(), limit: z.number().int().min(1).max(24).optional(),
+    })).min(1).max(16).optional(),
+  }),
   z.strictObject({ name: z.literal('library.preview'), candidates: z.array(z.strictObject({
     root: ProjectPathSchema, relativePath: z.string().min(1).max(32_767),
   })).min(1).max(6) }),
