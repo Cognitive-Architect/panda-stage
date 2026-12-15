@@ -1,4 +1,5 @@
-import { fitExportRectangle } from '../shared/export-output-profile';
+import { fitExportRectangle, type ExportRenderSettings } from '../shared/export-output-profile';
+import type { DirectExportViewport } from '../shared/stage/direct-export-viewport';
 import { observationRegionFits, type ExportObservationRegion } from '../shared/desktop-frame-observation';
 
 export interface ExportSceneLayerCanvas {
@@ -40,6 +41,33 @@ export class ExportOutputSurfaces {
     if (result !== source) this.cropped = result;
     return result;
   }
+}
+
+/** The target surface already has the negotiated geometry and pixels. */
+export function composeCapturedExportOutput(
+  source: HTMLCanvasElement,
+  surfaces: ExportOutputSurfaces,
+  config: {
+    authorWidth: number;
+    authorHeight: number;
+    settings?: ExportRenderSettings;
+    observationRegion?: ExportObservationRegion;
+    directOutput?: DirectExportViewport;
+  },
+): HTMLCanvasElement {
+  const { authorWidth, authorHeight, settings, observationRegion, directOutput } = config;
+  const expectedWidth = directOutput?.width ?? authorWidth;
+  const expectedHeight = directOutput?.height ?? authorHeight;
+  if (source.width !== expectedWidth || source.height !== expectedHeight) {
+    throw new Error(`隐藏舞台尺寸错误：${source.width}x${source.height}，应为 ${expectedWidth}x${expectedHeight}。`);
+  }
+  if (directOutput) return source;
+  const width = settings?.width ?? authorWidth;
+  const height = settings?.height ?? authorHeight;
+  const output = settings && 'fit' in settings
+    ? surfaces.resize(source, width, height, settings.fit, settings.transparent, settings.background)
+    : surfaces.resize(source, width, height);
+  return observationRegion ? surfaces.crop(output, observationRegion) : output;
 }
 
 /** Rasterize the already-composed project canvas at the frozen output size. */

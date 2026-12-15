@@ -5,6 +5,7 @@ import { calculateViewportTransform } from '../../domain';
 import type { CameraView, EvaluatedShot, Project, SubtitleStyle } from '../../domain';
 import type { ExportDrawMode } from '../../shared/export-draw-mode';
 import type { StageAssetUrlMap } from '../../shared/stage/render-model';
+import type { DirectExportViewport } from '../../shared/stage/direct-export-viewport';
 import type { LayerEffectPreview } from './LayerEffectPreview';
 import { StageRenderer } from './StageRenderer';
 import {
@@ -31,6 +32,7 @@ interface CanvasStageProps {
   showStageLabel?: boolean;
   drawMode?: ExportDrawMode;
   solidClear?: boolean;
+  directOutput?: DirectExportViewport;
   layerEffectPreview?: LayerEffectPreview;
 }
 

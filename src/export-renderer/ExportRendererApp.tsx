@@ -14,6 +14,7 @@ import type {
 } from '../shared/export-types';
 import {
   EXPORT_DRAW_MODE_QUERY_PARAM,
+  EXPORT_DIRECT_TARGET_QUERY_PARAM,
   EXPORT_FRAME_TIMING_QUERY_PARAM,
   parseExportDrawMode,
 } from '../shared/export-draw-mode';
@@ -39,7 +40,8 @@ import {
   isExactExportFrameReady,
   readExportStageReadiness,
 } from './export-frame-readiness';
-import { captureExportStageCanvas, ExportOutputSurfaces } from './stage-capture';
+import { captureExportStageCanvas, composeCapturedExportOutput, ExportOutputSurfaces } from './stage-capture';
+import { resolveDirectExportViewport } from '../shared/stage/direct-export-viewport';
 import { WorkerPngEncoder } from './worker-png-encoder';
 import { storeExportVideoFrame, touchExportVideoFrame } from '../shared/export-video-frame-cache';
 
@@ -171,6 +173,11 @@ export function ExportRendererApp(): React.JSX.Element {
       ? projectShot
       : { ...projectShot, durationMs: probeDurationMs },
     [formalRequest, probeDurationMs, projectShot],
+  );
+  const directOutput = useMemo(
+    () => new URLSearchParams(window.location.search).get(EXPORT_DIRECT_TARGET_QUERY_PARAM) === '1'
+      ? resolveDirectExportViewport(formalRequest, shot, exportStageDrawMode) : undefined,
+    [formalRequest, shot],
   );
   const shotLocalTimeMs = formalRequest
     ? formalPosition?.shotLocalTimeMs ?? 0
@@ -527,25 +534,17 @@ export function ExportRendererApp(): React.JSX.Element {
       failFrame(activeFrame, new Error('隐藏舞台 Canvas 不存在。'));
       return;
     }
-    if (canvas.width !== 1_920 || canvas.height !== 1_080) {
-      failFrame(
-        activeFrame,
-        new Error(`隐藏舞台尺寸错误：${canvas.width}x${canvas.height}。`),
-      );
-      return;
-    }
-
-    const settings = formalRequest?.renderSettings;
-    const outputWidth = settings?.width ?? 1920;
-    const outputHeight = formalRequest?.renderSettings?.height ?? 1080;
     let outputCanvas: HTMLCanvasElement;
     const outputCompositionStartedAt = performance.now();
     try {
       const surfaces = surfacesRef.current ?? (surfacesRef.current = new ExportOutputSurfaces());
-      outputCanvas = settings && 'fit' in settings
-        ? surfaces.resize(canvas, outputWidth, outputHeight, settings.fit, settings.transparent, settings.background)
-        : surfaces.resize(canvas, outputWidth, outputHeight);
-      if (formalRequest?.observationRegion) outputCanvas = surfaces.crop(outputCanvas, formalRequest.observationRegion);
+      outputCanvas = composeCapturedExportOutput(canvas, surfaces, {
+        authorWidth: project.width,
+        authorHeight: project.height,
+        settings: formalRequest?.renderSettings,
+        observationRegion: formalRequest?.observationRegion,
+        directOutput,
+      });
     } catch (error) {
       failFrame(activeFrame, error);
       return;
@@ -602,6 +601,9 @@ export function ExportRendererApp(): React.JSX.Element {
                 stageCaptureMs,
                 outputCompositionMs,
                 captureStrategy: stageCapture.strategy,
+                outputRasterMode: directOutput ? 'target' : 'author',
+                sourceRasterWidth: canvas.width,
+                sourceRasterHeight: canvas.height,
                 pngMode: activePngMode,
                 framePayload: rgbaAttemptId ? 'rgba8' : 'png',
                 pixelReadbackMs: readbackMs,
@@ -644,7 +646,7 @@ export function ExportRendererApp(): React.JSX.Element {
       .catch((error: unknown) => {
         if (activeFrameRef.current === activeFrame) failFrame(activeFrame, error);
       });
-  }, [acknowledgeFormalLoad, acknowledgeLoad, evaluateMs, failFrame, formalRequest]);
+  }, [acknowledgeFormalLoad, acknowledgeLoad, directOutput, evaluateMs, failFrame, formalRequest, project.height, project.width]);
 
   return (
     <main className="hidden-stage-shell">
@@ -658,6 +660,7 @@ export function ExportRendererApp(): React.JSX.Element {
         showStageLabel={false}
         solidClear={formalRequest?.solidClear}
         drawMode={exportStageDrawMode}
+        directOutput={directOutput}
         onError={handleStageError}
         onReady={handleStageReady}
         project={project}

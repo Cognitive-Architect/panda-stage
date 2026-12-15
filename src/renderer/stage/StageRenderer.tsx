@@ -15,6 +15,7 @@ import { resolveLayerCameraTransform } from '../../domain/shot-camera';
 import { StageLayerSpace } from './StageLayerSpace';
 import type { SubtitleStyle } from '../../domain';
 import type { ExportDrawMode } from '../../shared/export-draw-mode';
+import type { DirectExportViewport } from '../../shared/stage/direct-export-viewport';
 import {
   visualHeadGroupRenderTransform,
   type LayerVisualHeadGroup,
@@ -80,6 +81,7 @@ import {
 
 interface StageRendererProps {
   solidClear?: boolean;
+  directOutput?: DirectExportViewport;
   layerEffectPreview?: LayerEffectPreview;
   project: Project;
   evaluatedShot: EvaluatedShot;
@@ -540,6 +542,7 @@ export function StageRenderer({
   showStageLabel = true,
   drawMode = 'legacy-raf',
   solidClear = false,
+  directOutput,
   layerEffectPreview,
 }: StageRendererProps): React.JSX.Element {
   const renderStartedAt = previewDiagnosticNow();
@@ -553,7 +556,7 @@ export function StageRenderer({
     if (layer) {
       configureKonvaScenePixelRatio(
         layer,
-        PREVIEW_CANVAS_PIXEL_RATIO * previewDiagnosticScenePixelRatio(),
+        directOutput ? 1 : PREVIEW_CANVAS_PIXEL_RATIO * previewDiagnosticScenePixelRatio(),
         drawMode === 'legacy-raf',
       );
       if (previewDiagnosticNow() !== null && !instrumentedLayers.current.has(layer)) {
@@ -567,7 +570,7 @@ export function StageRenderer({
         }) as Konva.Layer['drawScene'];
       }
     }
-  }, [drawMode]);
+  }, [directOutput, drawMode]);
   const modelResult = useMemo(() => {
     const startedAt = previewDiagnosticNow();
     try {
@@ -761,9 +764,15 @@ export function StageRenderer({
         }
         const fontWaitMs = performance.now() - fontWaitStartedAt;
         const drawStartedAt = performance.now();
-        const drawnLayerCount = drawStageLayersSynchronously(
-          stage.getLayers(),
-        );
+        const sceneLayers = stage.getLayers();
+        if (directOutput) {
+          for (const layer of sceneLayers) {
+            const context = layer.getNativeCanvasElement().getContext('2d');
+            if (!context) throw new Error('The target output canvas has no 2D context.');
+            context.imageSmoothingQuality = 'high';
+          }
+        }
+        const drawnLayerCount = drawStageLayersSynchronously(sceneLayers);
         const drawDurationMs = performance.now() - drawStartedAt;
         stageRenderer.dataset.stageReadyWaitMs = String(
           performance.now() - readyEffectStartedAt,
@@ -791,6 +800,7 @@ export function StageRenderer({
     displayCaption,
     displayCaptionStyle,
     displayCaptions,
+    directOutput,
     drawMode,
     imageState.error,
     imageState.failures,
@@ -887,17 +897,27 @@ export function StageRenderer({
         <span className="p63-subtitle-room-warning" role="status">字幕空间不足，请在对白属性中调整位置、字号或显示时间。</span>
       )}
       <Stage
-        height={displayModel!.height}
+        height={directOutput?.height ?? displayModel!.height}
         listening={false}
         ref={stageRef}
-        width={displayModel!.width}
+        width={directOutput?.width ?? displayModel!.width}
       >
         <Layer listening={false} ref={configurePreviewLayer}>
-          {solidClear ? <Rect width={displayModel!.width} height={displayModel!.height} fill="black" listening={false} /> : null}
+          {directOutput?.fill ? <Rect width={directOutput.width} height={directOutput.height} fill={directOutput.fill} listening={false} /> : null}
+          {!directOutput && solidClear ? <Rect width={displayModel!.width} height={displayModel!.height} fill="black" listening={false} /> : null}
           <Group
             name="camera-world"
             listening={false}
+            {...(directOutput ? {
+              x: directOutput.x,
+              y: directOutput.y,
+              scaleX: directOutput.scale,
+              scaleY: directOutput.scale,
+              clipWidth: displayModel!.width,
+              clipHeight: displayModel!.height,
+            } : {})}
           >
+          {directOutput && solidClear ? <Rect width={displayModel!.width} height={displayModel!.height} fill="black" listening={false} /> : null}
           {displayModel!.layers.map((layer) => {
             const render = layer.render;
             // Author-level mask Layers are authoring-only; their coverage is

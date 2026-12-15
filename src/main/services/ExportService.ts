@@ -74,6 +74,7 @@ import { ExportObservationRegionSchema, MAX_OBSERVATION_SAMPLES, observationRegi
 
 export interface FrameRenderer {
   readonly supportsRawRgba?: boolean;
+  readonly directTargetOutput?: boolean;
   loadProbe(request: ExportLoadProbeRequest): Promise<ExportProbeLoaded>;
   loadFormal?(request: ExportLoadFormalRequest): Promise<{ jobId: string; acknowledged: true }>;
   renderFrame(request: ExportRenderFrameRequest): Promise<ExportFrameReady>;
@@ -645,7 +646,7 @@ export class ExportService {
     );
     const solidClear = !(input.candidate.pngSequence?.transparent ||
       ('background' in input.candidate.renderSettings && input.candidate.renderSettings.background));
-    const visualReuse = !observationRegion && !schedule.selectedLayer
+    const visualReuse = !this.renderer.directTargetOutput && !observationRegion && !schedule.selectedLayer
       ? prepareFrozenVisualReuse(input, schedule.shots, 'png', solidClear, this.publishedVisuals, this.visualIntermediate) : undefined;
     const sourceProject = input.candidate.scope ? input.candidate.project : project;
     await this.renderFrames(active, record, { durationMs: schedule.durationMs, ...input.candidate.renderSettings,
@@ -691,7 +692,7 @@ export class ExportService {
       const scopedProject = { ...input.candidate.project, shots: schedule.shots };
       const solidClear = !(input.candidate.pngSequence?.transparent ||
         ('background' in input.candidate.renderSettings && input.candidate.renderSettings.background));
-      const visualReuse = schedule.selectedLayer ? undefined :
+      const visualReuse = this.renderer.directTargetOutput || schedule.selectedLayer ? undefined :
         prepareFrozenVisualReuse(input, schedule.shots, 'png', solidClear, this.publishedVisuals, this.visualIntermediate);
       const sourceProject = input.candidate.scope ? input.candidate.project : scopedProject;
       record.phase = 'preparing';
@@ -891,7 +892,7 @@ export class ExportService {
       const scopedProject = { ...input.candidate.project, shots: schedule.shots };
       // Packed atlas composition has no explicit solidClear (unlike the
       // legacy grid). Share the decoded-frame input only for matching pixels.
-      const visualReuse = schedule.selectedLayer ? undefined :
+      const visualReuse = this.renderer.directTargetOutput || schedule.selectedLayer ? undefined :
         prepareFrozenVisualReuse(input, schedule.shots, 'png', false, this.publishedVisuals, this.visualIntermediate);
       const sourceProject = input.candidate.scope ? input.candidate.project : scopedProject;
       const anchor =
@@ -1425,7 +1426,8 @@ export class ExportService {
 
       const renderDirectory = jobDirectory;
       const solidClear = 'transparent' in settings && !settings.transparent && !settings.background;
-      const createVisualReuse = () => process.env.PANDA_STAGE_O1_MEASURE_TRANSPORT === '1' ? undefined : prepareFrozenVisualReuse(
+      // A direct-target rollout changes the sampling path; don't reuse author-raster output.
+      const createVisualReuse = () => this.renderer.directTargetOutput || process.env.PANDA_STAGE_O1_MEASURE_TRANSPORT === '1' ? undefined : prepareFrozenVisualReuse(
         input, range?.shots ?? project.shots, rgbaAttemptId ? 'rgba' : 'png', solidClear, this.publishedVisuals, this.visualIntermediate,
       );
       let visualReuse = createVisualReuse();

@@ -18,6 +18,7 @@ import {
 } from '../../shared/export-types';
 import {
   EXPORT_DRAW_MODE_QUERY_PARAM,
+  EXPORT_DIRECT_TARGET_QUERY_PARAM,
   EXPORT_FRAME_TIMING_QUERY_PARAM,
   resolveFormalExportDrawMode,
   type ExportDrawMode,
@@ -42,6 +43,7 @@ interface PendingRequest<TRequest, TResponse> {
 
 export class HiddenWindowManager {
   readonly supportsRawRgba = true;
+  readonly directTargetOutput = process.env.PANDA_STAGE_EXPORT_DIRECT_TARGET === '1';
   private readonly frameTiming: boolean;
   private nextFormalDrawMode: ExportDrawMode;
   private nextFormalPngMode: ExportPngMode;
@@ -193,6 +195,7 @@ export class HiddenWindowManager {
         const hiddenUrl = new URL('hidden.html', developmentUrl);
         hiddenUrl.searchParams.set(EXPORT_DRAW_MODE_QUERY_PARAM, drawMode);
         hiddenUrl.searchParams.set(EXPORT_PNG_MODE_QUERY_PARAM, pngMode);
+        if (this.directTargetOutput) hiddenUrl.searchParams.set(EXPORT_DIRECT_TARGET_QUERY_PARAM, '1');
         if (this.frameTiming) {
           hiddenUrl.searchParams.set(EXPORT_FRAME_TIMING_QUERY_PARAM, 'true');
         }
@@ -201,6 +204,7 @@ export class HiddenWindowManager {
         const query = {
           [EXPORT_DRAW_MODE_QUERY_PARAM]: drawMode,
           [EXPORT_PNG_MODE_QUERY_PARAM]: pngMode,
+          ...(this.directTargetOutput ? { [EXPORT_DIRECT_TARGET_QUERY_PARAM]: '1' } : {}),
           ...(this.frameTiming
             ? { [EXPORT_FRAME_TIMING_QUERY_PARAM]: 'true' }
             : {}),
