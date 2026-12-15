@@ -18,6 +18,7 @@ import {
   isImeComposingEvent,
   isMenuOrModalKeyboardTarget,
 } from '../../ui/keyboard';
+import { useConfirmDialog } from '../../ui';
 import { AutoScenePanel } from './AutoScenePanel';
 import { SHOT_CREATE_DEFAULT_DURATION_MS } from './shotCreateDuration';
 import {
@@ -130,6 +131,9 @@ export function ShotManager({
   const lastInlineCreateRequestRef = useRef(inlineCreateRequestToken);
   const lastTemplateCreateRequestRef = useRef(templateCreateRequestToken);
   const project = snapshot?.project ?? null;
+  const { requestConfirm, confirmDialog } = useConfirmDialog();
+  const latestSnapshotRef = useRef(snapshot);
+  latestSnapshotRef.current = snapshot;
   const shotOrderSignature = (project?.shots ?? [])
     .map((shot) => shot.id)
     .join('\u0000');
@@ -355,10 +359,10 @@ export function ShotManager({
     });
   };
 
-  const removeShot = (
+  const removeShot = async (
     shotId: string,
     options: { focusNeighbor?: boolean } = {},
-  ): void => {
+  ): Promise<void> => {
     const shots = project?.shots ?? [];
     const targetIndex = shots.findIndex((shot) => shot.id === shotId);
     const target = targetIndex >= 0 ? shots[targetIndex] : null;
@@ -366,11 +370,21 @@ export function ShotManager({
       setStatus('该镜头已不在当前项目中。');
       return;
     }
-    if (
-      !window.confirm(
-        `确认移除镜头“${target.name}”？项目素材和角色不会被删除。`,
-      )
-    ) {
+    const targetRoot = snapshot?.projectRoot;
+    const targetCount = shots.length;
+    const confirmed = await requestConfirm({
+      title: '移除镜头',
+      description: `确认移除镜头“${target.name}”？项目素材和角色不会被删除。`,
+      confirmLabel: '移除镜头',
+      danger: true,
+    });
+    if (!confirmed) return;
+    const latestSnapshot = latestSnapshotRef.current;
+    const latestProject = latestSnapshot?.project;
+    if (!latestProject || latestSnapshot.projectRoot !== targetRoot ||
+      !latestProject.shots.some((shot) => shot.id === shotId) ||
+      latestProject.shots.length !== targetCount) {
+      setStatus('镜头列表已变更，请重新确认移除。');
       return;
     }
     const next = mutate(() => shotStore.remove(shotId));
@@ -763,7 +777,7 @@ export function ShotManager({
     if (event.key === 'Delete' || event.key === 'Backspace') {
       event.preventDefault();
       event.stopPropagation();
-      removeShot(shot.id, { focusNeighbor: true });
+      void removeShot(shot.id, { focusNeighbor: true });
     }
   };
 
@@ -783,7 +797,7 @@ export function ShotManager({
           'preserve-current',
         ),
       onSaveTemplate: () => openTemplateRequest('save', shot.id),
-      onRemove: () => removeShot(shot.id, { focusNeighbor: true }),
+      onRemove: () => { void removeShot(shot.id, { focusNeighbor: true }); },
     });
 
   const openCrossProjectTemplateImport = async (
@@ -1014,6 +1028,7 @@ export function ShotManager({
           snapshot={snapshot}
         />
       ) : null}
+      {confirmDialog}
     </section>
   );
 }

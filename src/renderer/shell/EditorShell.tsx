@@ -4004,8 +4004,7 @@ export function EditorShell(): React.JSX.Element {
                         projectInstanceId={editorProjectStore.getProjectInstanceId()}
                         panelVisible={panelVisibility.props !== false}
                         dialogueAuditionEnabled={!editorPlaybackActive && !productPreviewOpen && !assemblyActive && !characterFloatMode}
-                        onAutoCameraChange={setAutoCameraEnabled} onPreviewDraft={openDraftPreview}
-                        onCurveMotionDraft={setCurveMotionStageDraft}>
+                        onAutoCameraChange={setAutoCameraEnabled}>
                         {builtinActionDraft && builtinDraftShot && builtinDraftLive
                           ? <BuiltinActionWorkspace key={builtinActionDraft.token} project={projectSnapshot.project}
                               shot={builtinDraftShot} draft={builtinActionDraft} onClose={closeCreativeDraft}

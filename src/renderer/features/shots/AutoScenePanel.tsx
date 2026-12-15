@@ -1,4 +1,4 @@
-import { Button } from '../../ui';
+import { Button, useConfirmDialog } from '../../ui';
 import { QuickSceneTemplates } from './QuickSceneTemplates';
 import { AssetAudioPreview } from '../assets/AssetAudioPreview';
 import { QuickScenePerformance } from './QuickScenePerformance';
@@ -222,6 +222,9 @@ export function AutoScenePanel({
   onDraftPresence,
 }: AutoScenePanelProps): React.JSX.Element {
   const project = snapshot?.project ?? null;
+  const { requestConfirm, confirmDialog } = useConfirmDialog();
+  const latestSnapshotRef = useRef(snapshot);
+  latestSnapshotRef.current = snapshot;
   const genesis = useContext(GenesisScriptContext);
   const [submitting, setSubmitting] = useState(false);
   const [updateMode, setUpdateMode] = useState(false);
@@ -947,8 +950,22 @@ export function AutoScenePanel({
           event.preventDefault();
           const field = event.currentTarget;
           const replace = field.selectionStart === 0 && field.selectionEnd === rawInput.length;
-          if (replace && rawInput.trim() && !window.confirm('以粘贴的剧本替换所有草稿？取消则追加。')) {
-            appendIncomingScript(pasted);
+          if (replace && rawInput.trim()) {
+            const target = { projectRoot: snapshot?.projectRoot, projectId: project?.id, rawLength: rawInput.length };
+            void requestConfirm({
+              title: '粘贴剧本',
+              description: '以粘贴的剧本替换所有草稿？取消则追加。',
+              confirmLabel: '替换草稿',
+              cancelLabel: '追加',
+              danger: true,
+            }).then((replaceAll) => {
+              if (!mounted.current) return;
+              const latest = latestSnapshotRef.current;
+              if (latest?.projectRoot !== target.projectRoot || latest?.project?.id !== target.projectId ||
+                rawInput.length !== target.rawLength) return;
+              if (replaceAll) handleInputChange(pasted, true, field);
+              else appendIncomingScript(pasted);
+            });
             return;
           }
           if (replace) handleInputChange(pasted, true); else appendIncomingScript(pasted);
@@ -1639,6 +1656,7 @@ export function AutoScenePanel({
         </button>
         {confirmDiscard && <button type="button" className="auto-scene-secondary-btn" onClick={() => setConfirmDiscard(false)}>继续创作</button>}
       </div>
+      {confirmDialog}
     </section>
   );
 }

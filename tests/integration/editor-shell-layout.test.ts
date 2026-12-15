@@ -66,11 +66,11 @@ describe('Dockview EditorShell composition contract', () => {
     expect(styles).not.toContain('.legacy-compatibility-activity');
     expect(canvas).toContain('data-testid="canvas-workspace-scroll"');
     expect(count(canvas, /<CanvasStage/gu)).toBe(1);
-    expect(tools).toContain('className="project-tools-action-presets-view"');
-    expect(tools).toContain('data-testid="project-tools-action-presets-view"');
-    expect(count(tools, /data-testid="project-tools-action-presets-view"/gu)).toBe(1);
+    expect(tools).toContain('creative-tool-launcher');
+    expect(tools).toContain('data-testid="project-tools-action-presets"');
     expect(tools).not.toContain('<ProjectRecoveryPanel');
-    expect(tools).toContain('<ActionPresetPanel');
+    expect(tools).not.toContain('<ActionPresetPanel');
+    expect(tools).toContain('useActionWorkbench');
     expect(count(tools, /<CanvasStage/gu)).toBe(0);
     expect(panel).toContain('<RecentProjectsPanel');
     expect(panel).not.toContain('<AssetLibrary');

@@ -217,12 +217,12 @@ describe('Phase 0A DOM selector contract (existing whitelisted selectors)', () =
     expect(readSource('renderer/features/canvas/CanvasStage.tsx')).not.toContain(
       '<LayerOrderControls',
     );
-    expect(tools).toContain('className="project-tools-action-presets-view"');
-    expect(tools).toContain(
-      'data-testid="project-tools-action-presets-view"',
-    );
+    expect(tools).toContain('creative-tool-launcher');
+    expect(tools).toContain('data-testid="project-tools-drawer"');
+    expect(tools).toContain('data-testid="project-tools-action-presets"');
     expect(tools.match(/<CanvasStage/gu)).toBeNull();
-    expect(tools).toContain('<ActionPresetPanel');
+    expect(tools).not.toContain('<ActionPresetPanel');
+    expect(tools).not.toContain('project-tools-back');
     expect(styles).not.toMatch(
       /\.legacy-workspace\s*\{/u,
     );
@@ -339,7 +339,8 @@ describe('Phase 0A DOM selector contract (existing whitelisted selectors)', () =
     expect(shell.match(/<LegacyWorkspace/gu) ?? []).toHaveLength(0);
     expect(shell.match(/<ResourceActivityDock/gu)).toHaveLength(1);
     expect(canvasWorkspace.match(/<CanvasStage/gu)).toHaveLength(1);
-    expect(tools.match(/<ActionPresetPanel/gu)).toHaveLength(1);
+    expect(tools).not.toContain('<ActionPresetPanel');
+    expect(tools).toContain('useActionWorkbench');
     expect(tools.match(/<CanvasStage/gu) ?? []).toHaveLength(0);
 
     for (const selector of [

@@ -21,12 +21,8 @@
 .recent-projects-status,
 .recent-projects-empty,
 .recent-projects-safety-note {
-  color: #9aaca0;
+  color: var(--ui-color-text-secondary);
   font-size: 12px;
-}
-
-.recent-projects-safety-note {
-  margin: 0;
 }
 
 .recent-projects-list {
@@ -69,8 +65,4 @@
   flex: 0 0 auto;
 }
 
-.project-center-button {
-  border-color: rgb(127 199 148 / 34%);
-  background: rgb(31 66 43 / 72%);
-}
 

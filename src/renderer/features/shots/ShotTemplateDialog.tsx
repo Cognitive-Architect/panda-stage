@@ -1,7 +1,7 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Check, LayoutTemplate, Trash2, X } from 'lucide-react';
 import type { Shot, ShotTemplate } from '../../../domain';
-import { Button, Field, IconButton } from '../../ui';
+import { Button, Field, IconButton, useConfirmDialog } from '../../ui';
 
 export type ShotTemplateDialogMode = 'save' | 'create';
 
@@ -69,6 +69,9 @@ export function ShotTemplateDialog({
     templates[0]?.id ?? null,
   );
   const [error, setError] = useState<string | null>(null);
+  const { requestConfirm, confirmDialog } = useConfirmDialog();
+  const templatesRef = useRef(templates);
+  templatesRef.current = templates;
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
@@ -88,10 +91,19 @@ export function ShotTemplateDialog({
     setError(null);
   };
 
-  const deleteTemplate = (templateId: string): void => {
-    const template = templates.find((candidate) => candidate.id === templateId);
+  const deleteTemplate = async (templateId: string): Promise<void> => {
+    const template = templatesRef.current.find((candidate) => candidate.id === templateId);
     if (!template) return;
-    if (!window.confirm(`删除镜头模板“${template.name}”？已用它创建的镜头不受影响。`)) {
+    const confirmed = await requestConfirm({
+      title: '删除镜头模板',
+      description: `删除镜头模板“${template.name}”？已用它创建的镜头不受影响。`,
+      confirmLabel: '删除模板',
+      danger: true,
+    });
+    if (!confirmed) return;
+    const current = templatesRef.current.find((candidate) => candidate.id === templateId);
+    if (!current) {
+      setError('模板列表已变更，请重新选择。');
       return;
     }
     const failure = onDelete(templateId);
@@ -100,7 +112,7 @@ export function ShotTemplateDialog({
       return;
     }
     setError(null);
-    const remaining = templates.filter((candidate) => candidate.id !== templateId);
+    const remaining = templatesRef.current.filter((candidate) => candidate.id !== templateId);
     const next = remaining[0];
     setSelectedTemplateId(next?.id ?? null);
     setName(next ? defaultShotNameFromTemplate(next) : '');
@@ -229,7 +241,7 @@ export function ShotTemplateDialog({
                       className="shot-template-delete"
                       data-testid={`shot-template-delete-${template.id}`}
                       icon={<Trash2 size={14} />}
-                      onClick={() => deleteTemplate(template.id)}
+                      onClick={() => void deleteTemplate(template.id)}
                       variant="secondary"
                     />
                   </li>
@@ -281,6 +293,7 @@ export function ShotTemplateDialog({
           )}
         </div>
       </div>
+      {confirmDialog}
     </div>
   );
 }

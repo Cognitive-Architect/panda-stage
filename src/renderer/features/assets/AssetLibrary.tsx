@@ -88,7 +88,7 @@ import { applyAssetImportResponse } from './applyAssetImportResponse';
 import { applyFlaFrameSequenceCommitResponse } from './applyFlaFrameSequenceCommitResponse';
 import { applyFlaStaticSnapshotCommitResponse } from './applyFlaStaticSnapshotCommitResponse';
 import { FlaCompatibilityReviewSession } from '../../fla-import/FlaCompatibilityReviewSession';
-import { Button, DecorativeIcon } from '../../ui';
+import { Button, DecorativeIcon, useConfirmDialog } from '../../ui';
 import {
   FlaInspectionLifecycle,
   isFlaInspectionUserCancelled,
@@ -300,6 +300,7 @@ export function AssetLibrary({
     useState<string | null>(null);
   const [dragOver, setDragOver] = useState(false);
   const [busy, setBusy] = useState(false);
+  const { requestConfirm, confirmDialog } = useConfirmDialog();
   const [status, setStatus] = useState(
     hideHeading || compactImport ? '' : DEFAULT_ASSET_LIBRARY_STATUS,
   );
@@ -692,13 +693,25 @@ export function AssetLibrary({
       : localReferences;
 
   const closeSelectedDetails = useCallback(
-    (returnFocus = true, discardDraft = false): boolean => {
-      if (
-        hasUnsavedMetadata &&
-        !discardDraft &&
-        !window.confirm('放弃尚未保存的素材更改？')
-      ) {
-        return false;
+    async (returnFocus = true, discardDraft = false): Promise<boolean> => {
+      const startingInstance = editorProjectStore.getProjectInstanceId();
+      const startingProject = editorProjectStore.getSnapshot();
+      if (hasUnsavedMetadata && !discardDraft) {
+        const confirmed = await requestConfirm({
+          title: '放弃未保存的素材更改',
+          description: '放弃尚未保存的素材更改？',
+          confirmLabel: '放弃更改',
+          danger: true,
+        });
+        if (!confirmed) return false;
+        const currentProject = editorProjectStore.getSnapshot();
+        if (
+          editorProjectStore.getProjectInstanceId() !== startingInstance ||
+          currentProject?.projectRoot !== startingProject?.projectRoot ||
+          currentProject?.project.id !== startingProject?.project.id
+        ) {
+          return false;
+        }
       }
       setHasUnsavedMetadata(false);
       pendingFocusReturnAssetId.current = returnFocus
@@ -708,7 +721,7 @@ export function AssetLibrary({
       onViewChange('browser');
       return true;
     },
-    [hasUnsavedMetadata, onViewChange, selectedAssetId],
+    [hasUnsavedMetadata, onViewChange, requestConfirm, selectedAssetId],
   );
 
   const focusAssetCard = useCallback((assetId: string): void => {
@@ -727,13 +740,25 @@ export function AssetLibrary({
   }, []);
 
   const closeAnimationDetails = useCallback(
-    (itemId: string, discardDraft = false): boolean => {
-      if (
-        hasUnsavedAnimationDraft &&
-        !discardDraft &&
-        !window.confirm('放弃尚未保存的动画更改？')
-      ) {
-        return false;
+    async (itemId: string, discardDraft = false): Promise<boolean> => {
+      const startingInstance = editorProjectStore.getProjectInstanceId();
+      const startingProject = editorProjectStore.getSnapshot();
+      if (hasUnsavedAnimationDraft && !discardDraft) {
+        const confirmed = await requestConfirm({
+          title: '放弃未保存的动画更改',
+          description: '放弃尚未保存的动画更改？',
+          confirmLabel: '放弃更改',
+          danger: true,
+        });
+        if (!confirmed) return false;
+        const currentProject = editorProjectStore.getSnapshot();
+        if (
+          editorProjectStore.getProjectInstanceId() !== startingInstance ||
+          currentProject?.projectRoot !== startingProject?.projectRoot ||
+          currentProject?.project.id !== startingProject?.project.id
+        ) {
+          return false;
+        }
       }
       const position = animationDetails?.scrollTop ?? 0;
       setHasUnsavedAnimationDraft(false);
@@ -744,12 +769,12 @@ export function AssetLibrary({
       });
       return true;
     },
-    [animationDetails?.scrollTop, focusAssetCard, hasUnsavedAnimationDraft],
+    [animationDetails?.scrollTop, focusAssetCard, hasUnsavedAnimationDraft, requestConfirm],
   );
 
-  const clearSelectedAsset = useCallback((): boolean => {
-    if (selectedDetailsOpen && !closeSelectedDetails(false)) return false;
-    if (definitionDetailsAnimation && animationDetails && !closeAnimationDetails(animationDetails.itemId)) {
+  const clearSelectedAsset = useCallback(async (): Promise<boolean> => {
+    if (selectedDetailsOpen && !(await closeSelectedDetails(false))) return false;
+    if (definitionDetailsAnimation && animationDetails && !(await closeAnimationDetails(animationDetails.itemId))) {
       return false;
     }
     pendingFocusReturnAssetId.current = null;
@@ -788,8 +813,8 @@ export function AssetLibrary({
     }
   };
 
-  const selectCategory = (nextCategory: AssetLibraryFilter): void => {
-    if (!clearSelectedAsset()) return;
+  const selectCategory = async (nextCategory: AssetLibraryFilter): Promise<void> => {
+    if (!(await clearSelectedAsset())) return;
     dismissBriefStatus();
     setCategory(nextCategory);
     const nextScope =
@@ -802,8 +827,8 @@ export function AssetLibrary({
     setPage(1);
   };
 
-  const chooseWorkbenchCategory = (next: WorkbenchAssetFilter) => {
-    if (!clearSelectedAsset()) return;
+  const chooseWorkbenchCategory = async (next: WorkbenchAssetFilter): Promise<void> => {
+    if (!(await clearSelectedAsset())) return;
     dismissBriefStatus();
     setWorkbenchCategory(next);
     setCategory(next === 'audio' || next === 'animation' ? next : 'all');
@@ -824,22 +849,22 @@ export function AssetLibrary({
     setPage(1);
   };
 
-  const updateSearchQuery = (nextQuery: string): void => {
-    if (!clearSelectedAsset()) return;
+  const updateSearchQuery = async (nextQuery: string): Promise<void> => {
+    if (!(await clearSelectedAsset())) return;
     setSearchQuery(nextQuery);
     setPage(1);
   };
 
-  const updateUsageFilter = (
+  const updateUsageFilter = async (
     nextUsage: AssetLibraryUsageFilter,
-  ): boolean => {
-    if (!usageApplies || !clearSelectedAsset()) return false;
+  ): Promise<boolean> => {
+    if (!usageApplies || !(await clearSelectedAsset())) return false;
     setUsageFilter(nextUsage);
     setPage(1);
     return true;
   };
 
-  const goToPage = (requestedPage: number): void => {
+  const goToPage = async (requestedPage: number): Promise<void> => {
     if (!isPortraitBrowser) return;
     const nextPage = Math.max(1, Math.min(requestedPage, totalPages));
     if (nextPage === currentPage) return;
@@ -847,7 +872,7 @@ export function AssetLibrary({
       visibleItems,
       nextPage,
     );
-    if (selectedDetailsOpen && !closeSelectedDetails(false)) return;
+    if (selectedDetailsOpen && !(await closeSelectedDetails(false))) return;
     setPage(nextPage);
     if (
       selectedAssetId &&
@@ -864,12 +889,17 @@ export function AssetLibrary({
       (!compactImport || view !== 'details' || !snapshot?.project.assets.some(asset => asset.id === selectedAssetId)) &&
       !pageEntries.some((entry) => entry.asset.id === selectedAssetId)
     ) {
-      if (!closeSelectedDetails(false)) return;
-      setSelectedAssetId(null);
-      setSelectedDetailsOpen(false);
-      setHasUnsavedMetadata(false);
-      setAuthoritativeReferences([]);
+      let cancelled = false;
+      void (async () => {
+        if (!(await closeSelectedDetails(false)) || cancelled) return;
+        setSelectedAssetId(null);
+        setSelectedDetailsOpen(false);
+        setHasUnsavedMetadata(false);
+        setAuthoritativeReferences([]);
+      })();
+      return () => { cancelled = true; };
     }
+    return undefined;
   }, [closeSelectedDetails, compactImport, pageEntries, selectedAssetId, snapshot, view]);
 
   useEffect(() => {
@@ -895,7 +925,7 @@ export function AssetLibrary({
         (!(event.target instanceof Node) || !detailsDialogRef.current?.contains(event.target)))) return;
       event.preventDefault();
       event.stopPropagation();
-      closeSelectedDetails();
+      void closeSelectedDetails();
     };
     document.addEventListener('keydown', onKeyDown);
     return () => document.removeEventListener('keydown', onKeyDown);
@@ -976,12 +1006,10 @@ export function AssetLibrary({
 
   const selectAsset = (assetId: string, itemId?: string): boolean => {
     if (editorProjectStore.isAssetDeletePending(assetId)) return false;
-    if (
-      selectedDetailsOpen &&
-      selectedAssetId !== assetId &&
-      !closeSelectedDetails(false)
-    ) {
-      return false;
+    if (selectedDetailsOpen && selectedAssetId !== assetId) {
+      const closingDirtyDetails = hasUnsavedMetadata;
+      void closeSelectedDetails(false);
+      if (closingDirtyDetails) return false;
     }
     setSelectedAssetId(assetId);
     setAnimationPreview(null);
@@ -1138,7 +1166,29 @@ export function AssetLibrary({
       assetContent.current?.querySelector<HTMLInputElement>('[data-testid="asset-inline-rename"]')?.focus();
       return true;
     }
-    if (activeRenameDraft && activeRenameDraft.value !== activeRenameDraft.originalName && !window.confirm('放弃尚未保存的素材名称？')) return false;
+    if (activeRenameDraft && activeRenameDraft.value !== activeRenameDraft.originalName) {
+      const targetIdentity = projectIdentity;
+      void (async () => {
+        const confirmed = await requestConfirm({
+          title: '放弃未保存的素材名称',
+          description: '放弃尚未保存的素材名称？',
+          confirmLabel: '放弃名称更改',
+          danger: true,
+        });
+        if (!confirmed) return;
+        const currentProject = editorProjectStore.getSnapshot();
+        const currentIdentity = currentProject
+          ? JSON.stringify([currentProject.projectRoot, currentProject.project.id, editorProjectStore.getProjectInstanceId()])
+          : null;
+        if (currentIdentity !== targetIdentity) return;
+        const latestItem = findCurrentItem(itemId);
+        if (latestItem?.kind !== 'asset' || latestItem.entry.asset.kind !== 'image' ||
+          editorProjectStore.isAssetDeletePending(latestItem.entry.asset.id)) return;
+        const { id, name } = latestItem.entry.asset;
+        setRenameDraft({ projectIdentity: targetIdentity, itemId, assetId: id, originalName: name, value: name });
+      })();
+      return false;
+    }
     const { id, name } = item.entry.asset;
     setRenameDraft({ projectIdentity, itemId, assetId: id, originalName: name, value: name });
     return true;
@@ -1312,13 +1362,13 @@ export function AssetLibrary({
       (candidate) => candidate.id === targetId,
     );
     if (busy || editorProjectStore.getPendingAssetDeleteId() !== null || !current || !asset || instance !== projectInstanceId) return;
-    if (
-      !window.confirm(
-        `确认删除素材“${asset.name}”？文件删除后无法撤销。${asset.id === selectedAssetId && hasUnsavedMetadata ? '未保存的编辑也会丢弃。' : ''}`,
-      )
-    ) {
-      return;
-    }
+    const confirmed = await requestConfirm({
+      title: '删除素材',
+      description: `确认删除素材“${asset.name}”？文件删除后无法撤销。${asset.id === selectedAssetId && hasUnsavedMetadata ? '未保存的编辑也会丢弃。' : ''}`,
+      confirmLabel: '删除素材',
+      danger: true,
+    });
+    if (!confirmed) return;
     if (editorProjectStore.getProjectInstanceId() !== instance || editorProjectStore.getSnapshot() !== current) {
       setStatus('素材状态已变更，请重新确认删除。');
       return;
@@ -1348,7 +1398,7 @@ export function AssetLibrary({
       }
       if (outcome.applied && activeDetails) {
         setSelectedAssetId(null);
-        closeSelectedDetails(false, true);
+        void closeSelectedDetails(false, true);
       }
     } catch (error) {
       if (editorProjectStore.getProjectInstanceId() !== instance) return;
@@ -1377,13 +1427,13 @@ export function AssetLibrary({
     ) {
       return;
     }
-    if (
-      !window.confirm(
-        `确认批量删除所选 ${uniqueIds.length} 项素材？仍被引用的素材会自动保留，已删除文件无法撤销。`,
-      )
-    ) {
-      return;
-    }
+    const confirmed = await requestConfirm({
+      title: '批量删除素材',
+      description: `确认批量删除所选 ${uniqueIds.length} 项素材？仍被引用的素材会自动保留，已删除文件无法撤销。`,
+      confirmLabel: '批量删除',
+      danger: true,
+    });
+    if (!confirmed) return;
     if (
       editorProjectStore.getProjectInstanceId() !== instance ||
       editorProjectStore.getSnapshot() !== current
@@ -1408,7 +1458,7 @@ export function AssetLibrary({
         browserSelection.clear();
         if (selectedAssetId && outcome.deletedAssetIds.includes(selectedAssetId)) {
           setSelectedAssetId(null);
-          closeSelectedDetails(false, true);
+          void closeSelectedDetails(false, true);
         }
       }
     } catch (error) {
@@ -1728,7 +1778,7 @@ export function AssetLibrary({
 
             {compactImport ? <nav aria-label="素材分类" className="workbench-asset-categories">
               {WORKBENCH_CATEGORIES.map(tab => <Button key={tab.id} variant="secondary"
-                aria-pressed={workbenchCategory === tab.id} onClick={() => chooseWorkbenchCategory(tab.id)}>{tab.label}</Button>)}
+                aria-pressed={workbenchCategory === tab.id} onClick={() => void chooseWorkbenchCategory(tab.id)}>{tab.label}</Button>)}
             </nav> : null}
           <div
             className="asset-library-filter-controls"
@@ -1747,7 +1797,7 @@ export function AssetLibrary({
                 <input
                   aria-label="搜索素材"
                   id="asset-library-search-input"
-                  onChange={(event) => updateSearchQuery(event.target.value)}
+                  onChange={(event) => void updateSearchQuery(event.target.value)}
                   placeholder="搜索素材"
                   type="search"
                   value={searchQuery}
@@ -1757,7 +1807,7 @@ export function AssetLibrary({
                     aria-label="清除搜索"
                     className="asset-library-search-clear"
                     data-testid="asset-library-search-clear"
-                    onClick={() => updateSearchQuery('')}
+                    onClick={() => void updateSearchQuery('')}
                     title="清除搜索"
                     type="button"
                   >
@@ -1819,7 +1869,8 @@ export function AssetLibrary({
                           key={option.value}
                           value={option.value}
                           onSelect={(event) => {
-                            if (!updateUsageFilter(option.value)) event.preventDefault();
+                            event.preventDefault();
+                            void updateUsageFilter(option.value).then((applied) => { if (applied) setUsageFilterMenuOpen(false); });
                           }}
                         >
                           <span>{option.label}</span>
@@ -1851,7 +1902,7 @@ export function AssetLibrary({
             )}
             {unusedFilterApplies && <button type="button" className="asset-browser-unused-filter"
               aria-label="仅显示未引用素材" aria-pressed={unusedOnly} title="仅显示未引用素材" onClick={() => {
-                if (clearSelectedAsset()) setUnusedOnly(value => !value);
+                void clearSelectedAsset().then((cleared) => { if (cleared) setUnusedOnly(value => !value); });
               }}>
               <DecorativeIcon icon={Link2Off} size={16} />
             </button>}
@@ -1870,7 +1921,7 @@ export function AssetLibrary({
                       : ''
                   }
                   key={item.id}
-                  onClick={() => selectCategory(item.id)}
+                  onClick={() => void selectCategory(item.id)}
                   type="button"
                 >
                   <span>{item.label}</span>
@@ -2000,7 +2051,7 @@ export function AssetLibrary({
                   <button
                     aria-label="上一页"
                     disabled={currentPage === 1}
-                    onClick={() => goToPage(currentPage - 1)}
+                    onClick={() => void goToPage(currentPage - 1)}
                     type="button"
                   >
                     <DecorativeIcon icon={ChevronLeft} size={18} />
@@ -2016,7 +2067,7 @@ export function AssetLibrary({
                   <button
                     aria-label="下一页"
                     disabled={currentPage === totalPages}
-                    onClick={() => goToPage(currentPage + 1)}
+                    onClick={() => void goToPage(currentPage + 1)}
                     type="button"
                   >
                     <DecorativeIcon icon={ChevronRight} size={18} />
@@ -2052,14 +2103,14 @@ export function AssetLibrary({
               asset={selectedAsset}
               busy={busy || (selectedAsset !== null && editorProjectStore.isAssetDeletePending(selectedAsset.id))}
               metadataEditingDisabled={selectedAsset !== null && editorProjectStore.isAssetDeletePending(selectedAsset.id)}
-              onCancelEdit={() => closeSelectedDetails(true, true)}
+              onCancelEdit={() => void closeSelectedDetails(true, true)}
               onDelete={() => void deleteSelected()}
               metadataError={
                 selectedAsset ? metadataErrors[selectedAsset.id] : undefined
               }
               onDraftChange={reportMetadataDraftChange}
-              onBack={compactImport ? () => closeSelectedDetails() : undefined}
-              onRequestClose={compactImport ? undefined : () => closeSelectedDetails()}
+              onBack={compactImport ? () => void closeSelectedDetails() : undefined}
+              onRequestClose={compactImport ? undefined : () => void closeSelectedDetails()}
               mediaPreview={compactImport && snapshot && selectedAsset ? {
                 projectRoot: snapshot.projectRoot, enabled: mediaPreviewAvailable,
                 onPlayAudio: () => { if (isCurrentLibraryProject()) startAudioPreview(selectedAsset); },
@@ -2087,7 +2138,7 @@ export function AssetLibrary({
           data-testid="asset-details-overlay"
           onClick={(event) => {
             if (event.target === event.currentTarget) {
-              closeSelectedDetails();
+              void closeSelectedDetails();
             }
           }}
         >
@@ -2147,11 +2198,11 @@ export function AssetLibrary({
                 asset={selectedAsset}
                 busy={busy || (selectedAsset !== null && editorProjectStore.isAssetDeletePending(selectedAsset.id))}
                 metadataEditingDisabled={editorProjectStore.isAssetDeletePending(selectedAsset.id)}
-                onCancelEdit={() => closeSelectedDetails(true, true)}
+                onCancelEdit={() => void closeSelectedDetails(true, true)}
                 onDelete={() => void deleteSelected()}
                 metadataError={metadataErrors[selectedAsset.id]}
                 onDraftChange={reportMetadataDraftChange}
-                onRequestClose={() => closeSelectedDetails()}
+                onRequestClose={() => void closeSelectedDetails()}
                 onSaveImageMetadata={saveImageMetadata}
                 onSaveAudioMetadata={saveAudioMetadata}
                 onRefreshMetadata={() =>
@@ -2174,7 +2225,7 @@ export function AssetLibrary({
           projectInstanceId={projectInstanceId}
           previewAvailable={mediaPreviewAvailable}
           onBeforeOpenPreview={closeAudioPreview}
-          onClose={() => closeAnimationDetails(animationDetails.itemId, true)}
+          onClose={() => void closeAnimationDetails(animationDetails.itemId, true)}
           onDraftChange={reportAnimationDraftChange}
           onSaveMetadata={saveAnimationMetadata}
           onDuplicateNative={(definitionId) => {
@@ -2213,6 +2264,7 @@ export function AssetLibrary({
         <AssetAudioPreview key={audioPreview.requestId} projectRoot={liveSnapshot.projectRoot}
           assetId={audioAsset.id} sha256={audioPreview.sha256} name={audioAsset.name} onClose={closeAudioPreview} />
       )}
+      {confirmDialog}
       {status ? <output className="asset-library-status">{status}</output> : null}
       {!status && briefStatus ? <output className="asset-library-status" {...briefStatusHandlers}>{briefStatus.text}</output> : null}
     </section>

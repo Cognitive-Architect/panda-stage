@@ -41,7 +41,6 @@ import type {
 import {
   ASSEMBLY_DISCARD_CONFIRM_MESSAGE,
   hasPendingCharacterAssemblyEdit,
-  resolveAssemblyExitDecision,
 } from '../features/characters/characterAssemblyPreview';
 import { ShotManager } from '../features/shots/ShotManager';
 import type {
@@ -55,7 +54,7 @@ import {
   Plus,
   WandSparkles,
 } from 'lucide-react';
-import { DecorativeIcon } from '../ui';
+import { DecorativeIcon, useConfirmDialog } from '../ui';
 
 export type ResourceActivity = 'shots' | 'assets' | 'characters';
 
@@ -169,22 +168,53 @@ export function ResourceActivityDock({
     readonly nonce: number;
   } | null>(null);
   const externalAdaptiveNonceRef = useRef(0);
-  const confirmLeavingCharacterActivity = (): boolean => {
-    if (activeActivity !== 'characters' || !snapshot) return true;
+  const { requestConfirm, confirmDialog } = useConfirmDialog();
+  const latestSnapshotRef = useRef(snapshot);
+  latestSnapshotRef.current = snapshot;
+  const latestActivityRef = useRef(activeActivity);
+  latestActivityRef.current = activeActivity;
+  const hasPendingAssemblyExit = (): boolean => {
+    if (activeActivity !== 'characters' || !snapshot) return false;
     const session = characterAssemblySessionStore.getSnapshot();
-    const hasPendingEdit = Boolean(
+    return Boolean(
       session &&
         session.projectRoot === snapshot.projectRoot &&
         hasPendingCharacterAssemblyEdit(snapshot.project, session),
     );
-    if (!hasPendingEdit) return true;
-    const decision = resolveAssemblyExitDecision(
-      true,
-      window.confirm(ASSEMBLY_DISCARD_CONFIRM_MESSAGE),
-    );
-    if (decision === 'stay') return false;
+  };
+  const confirmLeavingCharacterActivity = async (): Promise<boolean> => {
+    if (!hasPendingAssemblyExit()) return true;
+    const targetSnapshot = snapshot!;
+    const targetRoot = targetSnapshot.projectRoot;
+    const confirmed = await requestConfirm({
+      title: '放弃未应用的组装更改',
+      description: ASSEMBLY_DISCARD_CONFIRM_MESSAGE,
+      confirmLabel: '放弃并离开',
+      danger: true,
+    });
+    if (!confirmed) return false;
+    const latestSnapshot = latestSnapshotRef.current;
+    const latestSession = characterAssemblySessionStore.getSnapshot();
+    if (
+      latestActivityRef.current !== 'characters' ||
+      !latestSnapshot ||
+      latestSnapshot !== targetSnapshot ||
+      latestSnapshot.projectRoot !== targetRoot ||
+      latestSession?.projectRoot !== targetRoot
+    ) {
+      return false;
+    }
     approvedPendingExit.current = true;
     return true;
+  };
+  const leaveCharacterActivity = (action: () => void): void => {
+    if (!hasPendingAssemblyExit()) {
+      action();
+      return;
+    }
+    void confirmLeavingCharacterActivity().then((confirmed) => {
+      if (confirmed) action();
+    });
   };
 
   const setFlaCharacterCommitState = (committing: boolean): void => {
@@ -270,49 +300,54 @@ export function ResourceActivityDock({
 
   const selectActivity = (activity: ResourceActivity): void => {
     if (flaCharacterImportCommittingRef.current) return;
-    if (
-      activity !== activeActivity &&
-      !confirmLeavingCharacterActivity()
-    ) {
-      return;
-    }
-    if (activity !== 'characters') setFlaCharacterImportAttempt(null);
-    setActiveActivity(activity);
-
+    if (activity === activeActivity) return;
+    const commit = (): void => {
+      if (flaCharacterImportCommittingRef.current) return;
+      if (activity !== 'characters') setFlaCharacterImportAttempt(null);
+      setActiveActivity(activity);
+    };
+    if (activity !== activeActivity) leaveCharacterActivity(commit);
   };
 
   const [actionLibraryRequest, setActionLibraryRequest] = useState(0);
   useImperativeHandle(commandsRef, () => ({
     openAssetLibrary() {
-      if (flaCharacterImportCommittingRef.current ||
-        (activeActivity !== 'assets' && !confirmLeavingCharacterActivity())) return;
-      setActiveActivity('assets');
-      setAssetView('browser');
-
+      if (flaCharacterImportCommittingRef.current || activeActivity === 'assets') return;
+      leaveCharacterActivity(() => {
+        if (flaCharacterImportCommittingRef.current) return;
+        setActiveActivity('assets');
+        setAssetView('browser');
+      });
     },
     openCharacterAppearance(target) {
-      if (flaCharacterImportCommittingRef.current || !confirmLeavingCharacterActivity()) return;
-      setActiveActivity('characters');
-      setCharacterView('list');
-
-      setAppearanceLaunch(target);
+      if (flaCharacterImportCommittingRef.current) return;
+      leaveCharacterActivity(() => {
+        if (flaCharacterImportCommittingRef.current) return;
+        setActiveActivity('characters');
+        setCharacterView('list');
+        setAppearanceLaunch(target);
+      });
     },
     openActionLibrary() {
-      if (flaCharacterImportCommittingRef.current ||
-        (activeActivity !== 'assets' && !confirmLeavingCharacterActivity())) return;
-      setActiveActivity('assets');
-      setAssetView('browser');
-
-      setActionLibraryRequest((value) => value + 1);
+      if (flaCharacterImportCommittingRef.current) return;
+      const open = (): void => {
+        if (flaCharacterImportCommittingRef.current) return;
+        setActiveActivity('assets');
+        setAssetView('browser');
+        setActionLibraryRequest((value) => value + 1);
+      };
+      if (activeActivity === 'assets') open();
+      else leaveCharacterActivity(open);
     },
     importAssets(kind) {
       if (flaCharacterImportCommittingRef.current) return;
-      if (activeActivity !== 'assets' && !confirmLeavingCharacterActivity()) return;
-      if (activeActivity !== 'assets') {
-        setActiveActivity('assets');
-      }
-
-      startImport(kind);
+      const commit = (): void => {
+        if (flaCharacterImportCommittingRef.current) return;
+        if (activeActivity !== 'assets') setActiveActivity('assets');
+        startImport(kind);
+      };
+      if (activeActivity === 'assets') commit();
+      else leaveCharacterActivity(commit);
     },
   }));
 
@@ -495,6 +530,7 @@ export function ResourceActivityDock({
           </div>
         </div>
       </div>
+      {confirmDialog}
     </section>
   );
 }

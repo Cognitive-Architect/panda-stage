@@ -1,5 +1,6 @@
 @import './styles/tokens.css';
 @import './styles/primitives.css';
+@import './styles/confirm-dialog.css';
 @import './styles/base/native-foundation/s01-01--native-foundation.css';
 @import './styles/shell/layout/s01-02--root-frame.css';
 @import './styles/shell/project-entry/s01-03--project-center-start.css';
@@ -58,12 +59,9 @@
 @import './styles/features/assets/animation-library.css';
 @import './styles/features/assets/asset-library-category-tabs.css';
 @import './styles/features/characters/expression/s10-03--landscape-expression-workbench.css';
-@import './styles/shell/tools/s10-06--tools-drawer.css';
 @import './styles/shell/project-entry/s10-07--recent-maintenance.css';
-@import './styles/shell/tools/s10-08--tools-action-launcher.css';
 @import './styles/features/assets/asset-authoring-controls.css';
 @import './styles/features/properties/position-authoring.css';
-@import './styles/shell/tools/s11-02--action-preset-host.css';
 @import './styles/features/properties/s11-05--landscape-layer-controls.css';
 @import './styles/features/fla-import/render/s13-04--render-final-398.css';
 @import './styles/features/fla-import/render/s13-06--render-snapshot-candidates.css';
