@@ -36,7 +36,7 @@ it('packages the fixed launcher, CLI script and actual skill next to installed a
 it('parses the installed skill request examples with the live command schema', () => {
   const root = 'resources/skills/panda-stage-animation';
   const skill = readFileSync(path.join(root, 'SKILL.md'), 'utf8');
-  const examples = [...skill.matchAll(/```json\n([\s\S]*?)\n```/gu)];
+  const examples = [...skill.matchAll(/```json\r?\n([\s\S]*?)\r?\n```/gu)];
   expect(examples).toHaveLength(3);
   for (const [, example] of examples) expect(DesktopAutomationSocketCommandSchema.parse(JSON.parse(example!))).toMatchObject({ name: 'query' });
   expect(readFileSync(path.join(root, 'command-reference.md'), 'utf8')).toContain('library.search');
