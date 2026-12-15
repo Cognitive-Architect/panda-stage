@@ -193,9 +193,10 @@ export function ExportRendererApp(): React.JSX.Element {
     () => formalRequest ? buildDialogueSubtitleCues(shot.dialogues) : PROBE_SUBTITLE_CUES,
     [formalRequest, shot.dialogues],
   );
-  const { subtitle, evaluatedShot } = useMemo(() => {
+  const { subtitle, evaluatedShot, evaluateMs } = useMemo(() => {
+    const startedAt = exportFrameTimingEnabled ? performance.now() : null;
     if (formalRequest) {
-      return evaluateFormalExportFrame(
+      const evaluation = evaluateFormalExportFrame(
         project,
         shot,
         shotLocalTimeMs,
@@ -203,11 +204,13 @@ export function ExportRendererApp(): React.JSX.Element {
         formalRequest.dialogueSilence,
         formalRequest.outputLayerId,
       );
+      return { ...evaluation, evaluateMs: startedAt === null ? null : performance.now() - startedAt };
     }
     const evaluatedBaseShot = evaluateShotAtTime(shot, shotLocalTimeMs, project);
     return {
       subtitle: evaluateSubtitleAtTime(subtitleCues, evaluatedBaseShot.timeMs),
       evaluatedShot: evaluatedBaseShot,
+      evaluateMs: startedAt === null ? null : performance.now() - startedAt,
     };
   }, [
     formalRequest,
@@ -301,7 +304,8 @@ export function ExportRendererApp(): React.JSX.Element {
             JSON.stringify({
               jobId: request.jobId,
               drawMode: exportStageDrawMode,
-              pngMode: exportPngMode,
+              framePayload: request.rgbaAttemptId ? 'rgba8' : 'png',
+              pngMode: request.rgbaAttemptId ? null : exportPngMode,
             }),
         );
         cancelledJobIdsRef.current.delete(request.jobId);
@@ -582,6 +586,7 @@ export function ExportRendererApp(): React.JSX.Element {
                 shotId: activeFrame.shotId ?? null,
                 shotLocalTimeMs: activeFrame.shotLocalTimeMs ?? null,
                 drawMode: exportStageDrawMode,
+                evaluateMs,
                 readyGateMs: stageDuration('stageReadyWaitMs'),
                 fontWaitMs: stageDuration('stageFontWaitMs'),
                 synchronousDrawMs: stageDuration('stageDrawDurationMs'),
@@ -627,7 +632,7 @@ export function ExportRendererApp(): React.JSX.Element {
       .catch((error: unknown) => {
         if (activeFrameRef.current === activeFrame) failFrame(activeFrame, error);
       });
-  }, [acknowledgeFormalLoad, acknowledgeLoad, failFrame, formalRequest]);
+  }, [acknowledgeFormalLoad, acknowledgeLoad, evaluateMs, failFrame, formalRequest]);
 
   return (
     <main className="hidden-stage-shell">

@@ -29,6 +29,10 @@ const {
 } = require('../dist-electron/main/ipc/register-export-preparation-ipc-handlers.js');
 const { IPC_CHANNELS } = require('../dist-electron/shared/ipc/channels.js');
 
+// This historical verifier compares two draw schedulers on the same PNG
+// transport. Explicit callers can opt into RGBA for separate stage traces.
+process.env.PANDA_STAGE_EXPORT_FRAME_TRANSPORT ??= 'png';
+
 const mode = process.env.PANDA_STAGE_O1_DRAW_MODE || process.argv[2] || 'explicit-sync';
 const fixtureRoot = path.resolve(
   process.env.PANDA_STAGE_O1_FIXTURE_ROOT ||

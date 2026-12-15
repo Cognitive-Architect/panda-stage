@@ -608,7 +608,7 @@ describe('ExportService', () => {
       expect(result.deliveryWarnings).toEqual([expect.stringContaining('兼容 PNG')]);
     } else {
       expect(received).toEqual([...new Array(16).fill(1), ...new Array(16).fill(2)]);
-      expect(result.render.peakPendingWrites).toBe(1);
+      expect(result.render.peakPendingWrites).toBeLessThanOrEqual(2);
       expect(media.encodeRequests).toHaveLength(0);
       expect(fileSystem.successfulWrites).toHaveLength(0);
     }
@@ -648,6 +648,79 @@ describe('ExportService', () => {
     expect(renderer.requests.map(r => r.frameIndex)).toEqual([0, 3, 4, 5]);
     expect(result).toMatchObject({ completedFrames: 6, render: { reusedVisualFrames: 2 } });
     expect(output.filter((_, i) => i % 16 === 0)).toEqual([1, 1, 1, 4, 5, 6]);
+  });
+
+  it('bounds the raw sink at two 720p frames while consuming in capture order', async () => {
+    const width = 1280;
+    const height = 720;
+    const renderer = Object.assign(new MemoryRenderer(), { supportsRawRgba: true });
+    let reachedBackpressure!: () => void;
+    const twoFrames = new Promise<void>(resolve => { reachedBackpressure = resolve; });
+    renderer.renderFrame = async request => {
+      renderer.requests.push(request);
+      if (renderer.requests.length === 2) reachedBackpressure();
+      return { ...request, width, height, rgbaAttemptId: request.rgbaAttemptId!,
+        rgbaBytes: new Uint8Array(width * height * 4).fill(request.frameIndex + 1) };
+    };
+    const fs = new MemoryFileSystem();
+    let drain!: () => void;
+    const waitForDrain = new Promise<void>(resolve => { drain = resolve; });
+    const received: number[] = [];
+    const media = Object.assign(new MemoryMediaAdapter(fs), {
+      encodeRawVideoStream: vi.fn<NonNullable<FullProbeMediaAdapter['encodeRawVideoStream']>>(async (request, stream) => {
+        await waitForDrain;
+        for await (const bytes of stream) {
+          for (let i = 0; i < bytes.byteLength; i += width * height * 4) received.push(bytes[i]);
+        }
+        fs.stagingFiles.set(request.outputPath, 'encoded');
+      }),
+    });
+    media.result = { ...probeResult, width, height, frameCount: 3, durationSeconds: 3 / 24,
+      hasAudio: false, audioStreamCount: 0 };
+    const input = { candidate: {
+      project: { shots: [{ id: '50000000-0000-4000-8000-000000000031', durationMs: 125, audioClips: [] }] },
+      projectRoot: '/project', cameraMode: 'static',
+      renderSettings: configureFormalOutput({ ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width, height, audio: false }, 'mp4'),
+      outputIntent: { targetPath: '/output.mp4', overwriteApproved: false },
+    }, media: [] } as unknown as FrozenExportInput;
+    const job = new ExportService(renderer, fs, media).startFormalExport(input, async () => undefined);
+    try {
+      await twoFrames;
+      await new Promise(resolve => setImmediate(resolve));
+      expect(renderer.requests).toHaveLength(2);
+    } finally {
+      drain();
+    }
+    const result = await job.completion;
+    expect(received).toEqual([1, 2, 3]);
+    expect(result.render.peakPendingWrites).toBe(2);
+  });
+
+  it('starts staging independently and cleans it when hidden renderer setup rejects', async () => {
+    const fs = new MemoryFileSystem();
+    const renderer = new MemoryRenderer();
+    const baseCreate = fs.createJobDirectory.bind(fs);
+    let created!: () => void;
+    const stagingReady = new Promise<void>(resolve => { created = resolve; });
+    fs.createJobDirectory = async jobId => {
+      const directory = await baseCreate(jobId);
+      created();
+      return directory;
+    };
+    renderer.prepareJob = async () => {
+      await stagingReady;
+      throw new Error('hidden window initialization failed');
+    };
+    const input = { candidate: {
+      project: { shots: [{ id: '50000000-0000-4000-8000-000000000031', durationMs: 80, audioClips: [] }] },
+      projectRoot: '/project', cameraMode: 'static', renderSettings: freezeMp4OutputProfile(),
+      outputIntent: { targetPath: '/output.mp4', overwriteApproved: false },
+    }, media: [] } as unknown as FrozenExportInput;
+    const job = new ExportService(renderer, fs, new MemoryMediaAdapter(fs)).startFormalExport(input, async () => undefined);
+    await expect(job.completion).rejects.toThrow('hidden window initialization failed');
+    expect(fs.cleaned).toEqual([`/jobs/${job.jobId}`]);
+    expect(fs.commitFormalOutputNoReplaceCalls).toBe(0);
+    expect(renderer.requests).toHaveLength(0);
   });
 
   it('accepts only a tightly packed, scoped RGBA8 frame at the hidden IPC boundary', () => {

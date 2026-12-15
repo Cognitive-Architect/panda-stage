@@ -146,6 +146,7 @@ interface FrameExportMetrics {
   timing?: {
     loadMs: number; mediaSupplyMs: number; renderRoundTripMs: number;
     sinkBackpressureMs: number; finalDrainMs: number;
+    renderedPayloadBytes: number;
   };
   totalBytes: number;
   elapsedMs: number;
@@ -1248,11 +1249,22 @@ export class ExportService {
         resolvedOutputPath,
       );
       this.throwIfCancelled(active);
-      await this.renderer.prepareJob?.('formal');
-      rendererPrepared = true;
+      // The hidden-window handshake and creation of job-private staging do
+      // not depend on one another. Drain both before any cleanup or renderer
+      // release, even when one side fails or the request is cancelled.
+      const [hidden, staging] = await Promise.allSettled([
+        (async () => { await this.renderer.prepareJob?.('formal'); })(),
+        (async () => this.fileSystem.createJobDirectory(active.jobId))(),
+      ]);
+      rendererPrepared = hidden.status === 'fulfilled';
+      if (staging.status === 'fulfilled') {
+        jobDirectory = staging.value;
+        record.outputDirectory = jobDirectory;
+      }
       this.throwIfCancelled(active);
-      jobDirectory = await this.fileSystem.createJobDirectory(active.jobId);
-      record.outputDirectory = jobDirectory;
+      if (hidden.status === 'rejected') throw hidden.reason;
+      if (staging.status === 'rejected') throw staging.reason;
+      jobDirectory = staging.value;
       mark('prepareMs');
       if (webmAlpha) {
         if (!adapter.ensureWebmAlpha || !adapter.verifyWebmAlphaDecode) throw new Error('当前媒体工具未提供透明 WebM；请改用 PNG 序列。');
@@ -1281,10 +1293,11 @@ export class ExportService {
         : finalOutputStagingPath;
       const quality = 'quality' in settings ? settings.quality : undefined;
       const videoBitrateKbps = 'videoBitrateKbps' in settings ? settings.videoBitrateKbps : undefined;
+      const rgbaFrameBytes = settings.width * settings.height * 4;
       const useRawVideo = process.env.PANDA_STAGE_EXPORT_FRAME_TRANSPORT !== 'png' &&
         this.renderer.supportsRawRgba && adapter.encodeRawVideoStream &&
         !gif && !webmAlpha && !videoSupply && settings.width % 2 === 0 && settings.height % 2 === 0 &&
-        settings.width * settings.height * 4 <= MAX_RAW_EXPORT_FRAME_BYTES;
+        rgbaFrameBytes <= MAX_RAW_EXPORT_FRAME_BYTES;
       if (useRawVideo || (exportScope && !gif && adapter.encodePngStream)) {
         const inlet = new PassThrough({ highWaterMark: 64 * 1024 });
         pipe = inlet;
@@ -1331,7 +1344,9 @@ export class ExportService {
           frames: exportScope ? iterateScopedExportFrames(project, exportScope, settings.fps)
             : iterateFormalProjectFrameSchedule(project, settings.fps),
           totalFrames: record.totalFrames,
-          maxPendingWrites: pipe ? 1 : MAX_PENDING_FRAMES,
+          // A small second frame can render while the sink consumes the
+          // first. Never queue more raw payload than the single-HD-frame budget.
+          maxPendingWrites: pipe ? (rgbaAttemptId && rgbaFrameBytes * 2 <= MAX_RAW_EXPORT_FRAME_BYTES ? 2 : 1) : MAX_PENDING_FRAMES,
           rgbaAttemptId,
           frozenStillShots: rgbaAttemptId ? frozenStillShots : undefined,
           trace,
@@ -1448,7 +1463,8 @@ export class ExportService {
       finalOutputStagingPath = null;
       mark('cleanupAndPublishMs');
       if (trace) console.info('PANDA_STAGE_O1_EXPORT ' + JSON.stringify({
-        jobId: active.jobId, framePayload: rgbaAttemptId ? 'rgba8' : 'png',
+        jobId: active.jobId, attemptId: record.attemptId, snapshotId: record.snapshotId,
+        framePayload: rgbaAttemptId ? 'rgba8' : 'png',
         sink: pipe ? 'pipe' : 'sequence', width: settings.width, height: settings.height, fps: settings.fps,
         frameCount: record.totalFrames, payloadBytes: render.totalBytes,
         elapsedMs: Math.round(performance.now() - startedAt), intervals, render,
@@ -1726,6 +1742,7 @@ export class ExportService {
     let writeFailure: Error | null = null;
     const timing = schedule?.trace ? {
       loadMs: 0, mediaSupplyMs: 0, renderRoundTripMs: 0, sinkBackpressureMs: 0, finalDrainMs: 0,
+      renderedPayloadBytes: 0,
     } : undefined;
     const pendingWrites = new Set<Promise<void>>();
 
@@ -1834,6 +1851,7 @@ export class ExportService {
             }
             frameBytes = rendered.pngBytes;
           }
+          if (timing) timing.renderedPayloadBytes += frameBytes.byteLength;
           if (schedule?.rgbaAttemptId && request.shotId && schedule.frozenStillShots?.has(request.shotId)) {
             previousStill = { shotId: request.shotId, bytes: frameBytes };
           }

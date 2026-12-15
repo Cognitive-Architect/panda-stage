@@ -425,6 +425,7 @@ export class ExportPreparationService {
   async prepare(
     rawRequest: unknown,
   ): Promise<ExportPreparationResponse> {
+    const startedAt = process.env.PANDA_STAGE_EXPORT_FRAME_TIMING === '1' ? performance.now() : null;
     const request = ExportPreparationRequestSchema.parse(
       rawRequest,
     ) as ExportPreparationRequest;
@@ -863,6 +864,10 @@ export class ExportPreparationService {
       });
       this.scheduleCandidateExpiry(snapshotId);
       await this.pruneCandidateLimit();
+      if (startedAt !== null) console.info('PANDA_STAGE_O1_FREEZE ' + JSON.stringify({
+        attemptId: request.attemptId, snapshotId, mediaCount: mediaManifest.length,
+        frozenBytes: candidate.totalMediaBytes, elapsedMs: Math.round(performance.now() - startedAt),
+      }));
       return { status: 'PREPARATION_READY', candidate: structuredClone(candidate) };
     } catch (error) {
       if (error instanceof PreparationCancelledError) {
@@ -930,6 +935,7 @@ export class ExportPreparationService {
     snapshotId: string,
     allowStaleRevision = false,
   ): Promise<FrozenExportInput> {
+    const startedAt = process.env.PANDA_STAGE_EXPORT_FRAME_TIMING === '1' ? performance.now() : null;
     await this.pruneExpiredCandidates();
     if (this.activeExportSnapshots.has(snapshotId)) {
       throw new Error('PREPARATION_BUSY');
@@ -990,6 +996,10 @@ export class ExportPreparationService {
       if (media.length !== candidate.mediaManifest.length) {
         throw new Error('FROZEN_MEDIA_UNAVAILABLE');
       }
+      if (startedAt !== null) console.info('PANDA_STAGE_O1_ACQUIRE ' + JSON.stringify({
+        snapshotId, imageBytes: media.reduce((n, item) => n + (item.kind === 'image' ? item.bytes.byteLength : 0), 0),
+        elapsedMs: Math.round(performance.now() - startedAt),
+      }));
       return { candidate, media };
     } catch (error) {
       this.activeExportSnapshots.delete(snapshotId);
