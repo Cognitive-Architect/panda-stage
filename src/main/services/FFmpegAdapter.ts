@@ -1458,9 +1458,23 @@ export class FFmpegAdapter {
         ], { signal: probeSignal });
         if (result.code !== 0 || probeSignal.aborted) continue;
         const info = await this.probeVideo(temporaryPath, probeSignal);
-        if (!probeSignal.aborted && info.codecName === 'h264' && info.pixelFormat === 'yuv420p' &&
-            info.width === width && info.height === height && info.fps === fps && info.frameCount === 1 &&
-            !info.hasAudio) return encoder;
+        if (probeSignal.aborted || info.codecName !== 'h264' || info.pixelFormat !== 'yuv420p' ||
+            info.width !== width || info.height !== height || info.fps !== fps || info.frameCount !== 1 ||
+            info.hasAudio) continue;
+        // Use FFmpeg's real decoder and hash its raw output, not the compressed
+        // packet or ffprobe metadata. One frame keeps probe output bounded.
+        const decoded = await this.runProcess(this.ffmpegPath, [
+          '-nostdin', '-v', 'error', '-xerror', '-i', temporaryPath, '-map', '0:v:0',
+          '-frames:v', '1', '-c:v', 'rawvideo', '-threads:v', '1', '-pix_fmt', 'yuv420p',
+          '-f', 'framemd5', 'pipe:1',
+        ], { signal: probeSignal });
+        const lines = decoded.stdout.trim().split(/\r?\n/u);
+        const frames = lines.filter(line => line !== '' && !line.startsWith('#'));
+        const expectedBytes = width * height * 3 / 2;
+        const fields = frames[0]?.split(',').map(field => field.trim());
+        if (!probeSignal.aborted && decoded.code === 0 && lines.includes('#dimensions 0: ' + width + 'x' + height) &&
+            frames.length === 1 && fields?.length === 6 && fields[0] === '0' &&
+            fields[4] === String(expectedBytes) && /^[a-f0-9]{32}$/u.test(fields[5] ?? '')) return encoder;
       } catch {
         signal.throwIfAborted();
       } finally {

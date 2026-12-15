@@ -107,24 +107,65 @@ describe('FFmpegAdapter', () => {
     ]);
   });
 
-  it('requires a successful hardware encode and matching decoded stream before selecting a device', async () => {
-    const failed = { code: 1, signal: null, stdout: '', stderr: 'device unavailable' };
-    const encoded = { code: 0, signal: null, stdout: '', stderr: '' };
-    const runner = new FakeRunner([failed, encoded]);
-    const adapter = new FFmpegAdapter({ runner });
-    const check = vi.spyOn(adapter, 'probeVideo').mockResolvedValue({
-      codecName: 'h264', pixelFormat: 'yuv420p', width: 1280, height: 720, fps: 24,
-      frameCount: 1, durationSeconds: 1 / 24, hasAudio: false, audioCodecName: null,
-      audioSampleRate: null, audioChannels: null, audioStartSeconds: null, audioDurationSeconds: null,
-      formatDurationSeconds: 1 / 24, raw: null,
-    });
+  describe('hardware H.264 selection', () => {
     const options = { width: 1280, height: 720, fps: 24, videoBitrateKbps: 2000 };
-    const signal = new AbortController().signal;
-    await expect(adapter.probeRawH264Encoder('auto', temporaryRoot, options, signal)).resolves.toBe('h264_qsv');
-    expect(runner.calls.map(call => call.args[call.args.indexOf('-c:v') + 1])).toEqual(['h264_nvenc', 'h264_qsv']);
-    expect(check).toHaveBeenCalledTimes(1);
-    await expect(adapter.probeRawH264Encoder('not-a-device', temporaryRoot, options, signal)).resolves.toBeUndefined();
-    expect(runner.calls).toHaveLength(2);
+    const encoded: ProcessResult = { code: 0, signal: null, stdout: '', stderr: '' };
+    const failed = { ...encoded, code: 1, stderr: 'device unavailable' };
+    const decoded = { ...encoded, stdout: [
+      '#dimensions 0: 1280x720',
+      '0, 0, 0, 1, 1382400, b642e06b230ddaecaff0d01b09ac87c5',
+    ].join('\n') };
+    const testAdapter = (responses: FakeResponse[]) => {
+      const runner = new FakeRunner(responses);
+      const adapter = new FFmpegAdapter({ runner });
+      const metadata = vi.spyOn(adapter, 'probeVideo').mockResolvedValue({
+        codecName: 'h264', pixelFormat: 'yuv420p', width: 1280, height: 720, fps: 24,
+        frameCount: 1, durationSeconds: 1 / 24, hasAudio: false, audioCodecName: null,
+        audioSampleRate: null, audioChannels: null, audioStartSeconds: null, audioDurationSeconds: null,
+        formatDurationSeconds: 1 / 24, raw: null,
+      });
+      return { adapter, runner, metadata };
+    };
+
+    it('tries the next candidate after valid metadata but a decode error', async () => {
+      const { adapter, runner, metadata } = testAdapter([encoded, failed, encoded, decoded]);
+      const signal = new AbortController().signal;
+      await expect(adapter.probeRawH264Encoder('auto', temporaryRoot, options, signal)).resolves.toBe('h264_qsv');
+      expect(runner.calls.filter(call => call.args.includes('lavfi'))
+        .map(call => call.args[call.args.indexOf('-c:v') + 1])).toEqual(['h264_nvenc', 'h264_qsv']);
+      expect(runner.calls[3]?.args).toEqual(expect.arrayContaining(['-xerror', '-frames:v', '1', 'framemd5']));
+      expect(metadata).toHaveBeenCalledTimes(2);
+    });
+
+    it.each([encoded, failed, { ...decoded, stdout: decoded.stdout.replace('1382400', '12') }])(
+      'leaves software selected when the specified candidate has no valid decoded frame %#',
+      async outcome => {
+        const { adapter, runner } = testAdapter([encoded, outcome]);
+        const signal = new AbortController().signal;
+        await expect(adapter.probeRawH264Encoder('h264_amf', temporaryRoot, options, signal)).resolves.toBeUndefined();
+        await expect(adapter.probeRawH264Encoder('not-a-device', temporaryRoot, options, signal)).resolves.toBeUndefined();
+        expect(runner.calls).toHaveLength(2);
+      },
+    );
+
+    it('propagates cancellation during decode, cleans up and never tries another device', async () => {
+      const abort = new AbortController();
+      const reason = new Error('export canceled');
+      const { adapter, runner } = testAdapter([
+        async (_executable, args) => {
+          await writeFile(args.at(-1)!, 'candidate probe');
+          return encoded;
+        },
+        (_executable, _args, processOptions) => {
+          abort.abort(reason);
+          expect(processOptions?.signal?.aborted).toBe(true);
+          return failed;
+        },
+      ]);
+      await expect(adapter.probeRawH264Encoder('auto', temporaryRoot, options, abort.signal)).rejects.toBe(reason);
+      expect(runner.calls).toHaveLength(2);
+      await expect(stat(runner.calls[0]!.args.at(-1)!)).rejects.toMatchObject({ code: 'ENOENT' });
+    });
   });
 
   it('rejects an FFmpeg build without libx264', async () => {
