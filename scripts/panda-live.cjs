@@ -129,18 +129,22 @@ async function deliverImages(data, folder) {
 
 const storyboardHelp = {
   name: 'observe.storyboard', limit: 12, requiresImageDir: true,
-  parameters: 'session, expectedRevision, shotIds (1–12), optional sampleLimit (2–8), output, cameraMode.',
+  parameters: 'session, expectedRevision, shotIds (1–12), optional sampleLimit (2–8), frameIndexesByShot (1–8 exact frames per selected Shot), output, cameraMode.',
 };
 const htmlEscape = value => String(value).replace(/[&<>"']/gu, char =>
   ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]);
 
 async function runStoryboard(descriptor, input, folder) {
-  const { session, expectedRevision, shotIds, sampleLimit = 4, output, cameraMode } = input;
+  const { session, expectedRevision, shotIds, sampleLimit = 4, frameIndexesByShot = {}, output, cameraMode } = input;
   const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu;
   if (!folder || !session || !Number.isSafeInteger(expectedRevision) || expectedRevision < 0 ||
       !Array.isArray(shotIds) || !shotIds.length || shotIds.length > storyboardHelp.limit ||
       new Set(shotIds).size !== shotIds.length || shotIds.some(id => typeof id !== 'string' || !uuid.test(id)) ||
-      !Number.isInteger(sampleLimit) || sampleLimit < 2 || sampleLimit > 8) {
+      !Number.isInteger(sampleLimit) || sampleLimit < 2 || sampleLimit > 8 ||
+      !frameIndexesByShot || typeof frameIndexesByShot !== 'object' || Array.isArray(frameIndexesByShot) ||
+      Object.entries(frameIndexesByShot).some(([shotId, indexes]) => !shotIds.includes(shotId) ||
+        !Array.isArray(indexes) || !indexes.length || indexes.length > 8 || new Set(indexes).size !== indexes.length ||
+        indexes.some(index => !Number.isSafeInteger(index) || index < 0))) {
     throw new Error('Provide --image-dir and ' + storyboardHelp.parameters);
   }
   const dir = await fs.mkdtemp(path.join(path.resolve(folder), 'panda-storyboard-'));
@@ -148,11 +152,13 @@ async function runStoryboard(descriptor, input, folder) {
   let count = 0;
   for (const shotId of shotIds) {
     const jobId = randomUUID();
-    const record = { shotId, jobId, status: 'failed', frames: [] };
+    const frameIndexes = Object.hasOwn(frameIndexesByShot, shotId) ? frameIndexesByShot[shotId] : undefined;
+    const samples = frameIndexes ? { kind: 'frames', frameIndexes } : { kind: 'milestones', limit: sampleLimit };
+    const record = { shotId, jobId, status: 'failed', samples, frames: [] };
     shots.push(record);
     try {
       let current = await command(descriptor, 'observe.frames', { session, expectedRevision, shotId, jobId,
-        samples: { kind: 'milestones', limit: sampleLimit }, ...(output ? { output } : {}), ...(cameraMode ? { cameraMode } : {}),
+        samples, ...(output ? { output } : {}), ...(cameraMode ? { cameraMode } : {}),
       });
       const deadline = Date.now() + 90_000;
       while (current.ok && current.data.status === 'running' && Date.now() < deadline) {
@@ -167,7 +173,9 @@ async function runStoryboard(descriptor, input, folder) {
       if (data.status !== 'completed' || data.jobId !== jobId || data.shotId !== shotId ||
           data.projectId !== session.projectId || data.instanceId !== session.instanceId || data.revision !== expectedRevision ||
           typeof data.outputPath !== 'string' || !Array.isArray(data.frames) || !data.frames.length ||
-          data.frames.length > sampleLimit) {
+          (frameIndexes
+            ? data.frames.length !== frameIndexes.length || !frameIndexes.every(index => data.frames.some(frame => frame.frameIndex === index))
+            : data.frames.length > sampleLimit)) {
         throw new Error(data.error || 'No completed formal frame receipt for this exact Project, revision and Shot.');
       }
       for (const frame of data.frames) {
@@ -182,6 +190,7 @@ async function runStoryboard(descriptor, input, folder) {
           reasons: data.milestones?.find(item => item.timeMs === frame.shotTimeMs)?.reasons ?? [] });
       }
       record.snapshotId = data.snapshotId;
+      if (data.renderSettings) record.renderSettings = data.renderSettings;
       record.status = 'completed';
     } catch (error) {
       record.message = error instanceof Error ? error.message : 'Storyboard observation failed.';
@@ -190,7 +199,8 @@ async function runStoryboard(descriptor, input, folder) {
   }
   for (const shotId of shotIds.slice(shots.length)) shots.push({ shotId, status: 'not-started', frames: [] });
   const allSucceeded = shots.every(shot => shot.status === 'completed');
-  const manifest = { projectId: session.projectId, instanceId: session.instanceId, revision: expectedRevision, shots };
+  const manifest = { projectId: session.projectId, instanceId: session.instanceId, revision: expectedRevision,
+    cameraMode: cameraMode ?? 'static', ...(output ? { output } : {}), shots };
   await fs.writeFile(path.join(dir, 'manifest.json'), JSON.stringify(manifest, null, 2), { flag: 'wx' });
   const markup = shots.map((shot, index) => `<section><h2>Shot ${index + 1} · ${htmlEscape(shot.shotId)}</h2>
     ${shot.status === 'completed' ? '' : `<p>${htmlEscape(shot.status)}: ${htmlEscape(shot.message ?? '')}</p>`}

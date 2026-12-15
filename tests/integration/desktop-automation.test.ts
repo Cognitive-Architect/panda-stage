@@ -363,10 +363,27 @@ it('packages a multi-shot storyboard only from formal receipts at the requested 
     })));
     expect(await readFile(path.join(path.dirname(storyboard.data.indexPath), 'frame-1.png')))
       .toEqual(await readFile(pngPath));
+    const scopedInput = { session, expectedRevision: 10, shotIds: [shotIds[1]], frameIndexesByShot: { [shotIds[1]!]: [12] } };
+    const scoped = await run('--image-dir', dir, 'observe.storyboard', JSON.stringify(scopedInput));
+    expect(scoped).toMatchObject({ ok: true, data: { frameCount: 1, allSucceeded: true } });
+    expect(frameObservation.request).toHaveBeenLastCalledWith(expect.objectContaining({
+      shotId: shotIds[1], expectedRevision: 10, samples: { kind: 'frames', frameIndexes: [12] },
+    }), expect.any(String));
+    expect(JSON.parse(await readFile(scoped.data.manifestPath, 'utf8')).shots).toMatchObject([{
+      shotId: shotIds[1], samples: { kind: 'frames', frameIndexes: [12] }, frames: [{ frameIndex: 12 }],
+    }]);
+    const invalid = await run('--image-dir', dir, 'observe.storyboard', JSON.stringify({
+      ...scopedInput, frameIndexesByShot: { [shotIds[0]!]: [12] },
+    })).catch(error => JSON.parse(error.stdout));
+    expect(invalid).toMatchObject({ ok: false, code: 'CLI_ERROR' });
+    const mismatched = await run('--image-dir', dir, 'observe.storyboard', JSON.stringify({
+      ...scopedInput, frameIndexesByShot: { [shotIds[1]!]: [11] },
+    })).catch(error => JSON.parse(error.stdout));
+    expect(mismatched).toMatchObject({ ok: true, data: { frameCount: 0, allSucceeded: false } });
     const stale = await run('--image-dir', dir, 'observe.storyboard', JSON.stringify({ session, expectedRevision: 9, shotIds }))
       .catch(error => JSON.parse(error.stdout));
     expect(stale).toMatchObject({ ok: true, data: { frameCount: 0, allSucceeded: false } });
-    expect(frameObservation.request).toHaveBeenCalledTimes(2);
+    expect(frameObservation.request).toHaveBeenCalledTimes(4);
     expect(JSON.parse(await readFile(stale.data.manifestPath, 'utf8')).shots)
       .toMatchObject([{ status: 'failed', code: 'REVISION_CONFLICT' }, { status: 'not-started' }]);
   } finally { close(); await rm(dir, { recursive: true, force: true }); }
