@@ -64,16 +64,16 @@ it('reuses a published PNG raster in a new formal MP4 while delivering all CFR s
   const root = await mkdtemp(path.join(tmpdir(), 'panda-formal-reuse-'));
   try {
     const width = 16, height = 16, fps = 24;
-    const pngBytes = encodeRgbaPng({ width, height, data: Uint8Array.from(
+    const pngBytes = Uint8Array.from(encodeRgbaPng({ width, height, data: Uint8Array.from(
       { length: width * height * 4 }, (_, i) => [130, 70, 40, 255][i % 4]!,
-    ) });
+    ) }));
     const project = buildProject();
     const original = project.shots[0]!;
     const shot = { ...original, durationMs: 125, dialogues: [], audioClips: [], timelineEvents: [],
       layers: original.layers.filter(layer => layer.source.kind === 'asset') };
     const images = shot.layers.flatMap(layer => layer.source.kind === 'asset' ? [{
       kind: 'image', assetId: layer.source.assetId, mimeType: 'image/png',
-      bytes: Uint8Array.from(pngBytes),
+      bytes: pngBytes,
     }] : []);
     const mediaManifest = images.map(item => ({
       assetId: item.assetId, kind: item.kind, mimeType: item.mimeType,
