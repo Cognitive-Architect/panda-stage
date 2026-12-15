@@ -160,6 +160,8 @@ const ProductionContextSections = z.strictObject({
   events: ContextPage.extend({ shotId: z.uuid(), layerId: z.uuid().optional(), ...QueryWindow }).optional(),
 });
 const QueryTargetSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('production-check'), shotId: z.uuid().optional(), ...QueryPage,
+    severity: z.enum(['error', 'review', 'pending']).optional() }),
   z.strictObject({ kind: z.literal('production-context'), sections: ProductionContextSections.optional() }),
   z.strictObject({ kind: z.literal('production-needs'), script: DesktopScriptInputSchema,
     scene: GenesisSceneOverridesSchema.optional(), ...QueryPage }),

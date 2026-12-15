@@ -1,3 +1,4 @@
+import { inspectProductionCheck } from '../../src/domain/scene/productionCheck';
 import { afterEach, expect, it } from 'vitest';
 import { CharacterBoneService, CharacterService, DialogueService, ProjectSchema, ShotService } from '../../src/domain';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
@@ -205,4 +206,32 @@ it('unifies declared needs across shots while preserving project matches and ext
   if (!result.ok) throw Error(result.message);
   expect((result.data.items as unknown[])[0]).not.toHaveProperty('externalSearch');
   expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+});
+
+it('separates authored production gaps from schema errors and never inspects frames or edits the project', () => {
+  const shotId = fixtureId(27);
+  const dialogueId = fixtureId(28);
+  const base = new ShotService({ createId: () => shotId }).create(buildProject(), { name: 'Offstage', durationMs: 2500 });
+  const project = new DialogueService({ createId: () => dialogueId }).create(base, {
+    shotId, text: 'Deliberately quiet narration', pointTimeMs: 1000, speakerType: 'narrator',
+  });
+  editorProjectStore.open('C:/example/production-check.pandastage', project);
+  const before = editorProjectStore.getSnapshot();
+  const result = query({ kind: 'production-check', shotId, limit: 1 });
+  expect(result).toMatchObject({ ok: true, data: { shotId, total: 1, counts: { error: 0, review: 0, pending: 1 },
+    stateChecksCompleted: true, mediaFilesChecked: false, visualFramesChecked: false,
+    items: [{ severity: 'pending', code: 'UNVOICED_DIALOGUE', targetId: dialogueId, timeMs: 1000 }] } });
+  expect(query({ kind: 'production-check', shotId, severity: 'error' })).toMatchObject({ ok: true, data: { total: 0 } });
+  expect(query({ kind: 'production-check', shotId: IDS.shot })).toMatchObject({ ok: true, data: { total: 0 } });
+  expect(query({ kind: 'production-check', shotId: fixtureId(29) })).toMatchObject({ ok: false, code: 'NOT_FOUND' });
+  expect(editorProjectStore.getSnapshot()).toBe(before);
+
+  // Corrupt an existing layer reference without using the schema-validating service.
+  const badShot = project.shots.find(shot => shot.id === IDS.shot)!;
+  const corrupt = { ...project, shots: project.shots.map(shot => shot === badShot
+    ? { ...shot, backgroundLayerId: fixtureId(29) } : shot) };
+  expect(inspectProductionCheck(corrupt, IDS.shot)).toMatchObject({
+    stateChecksCompleted: false, findings: [{ severity: 'error', code: 'PROJECT_SCHEMA', shotId: IDS.shot }],
+  });
+  expect(inspectProductionCheck(corrupt, shotId)).toEqual({ stateChecksCompleted: false, findings: [] });
 });

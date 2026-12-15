@@ -1,3 +1,4 @@
+import { inspectProductionCheck } from '../../domain/scene/productionCheck';
 import { readDesktopActionRecipe } from './desktopAutomationReusableResource';
 import { dialogueAnchorTargetTimes } from '../../domain/models/dialogueAnchor';
 import { readNodeMotion, readPartMotion } from './desktopAutomationPartMotion';
@@ -165,6 +166,18 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
   const identity = { session: { sessionId, projectId: project.id, instanceId }, revision, dirty };
   const ok = (data: Record<string, unknown>): DesktopAutomationResult => ({ ok: true, data: { ...identity, ...data } });
   switch (target.kind) {
+    case 'production-check': {
+      if (target.shotId && !project.shots.some(shot => shot.id === target.shotId)) {
+        return { ok: false, code: 'NOT_FOUND', message: 'Shot not found.' };
+      }
+      const { findings, stateChecksCompleted } = inspectProductionCheck(project, target.shotId);
+      const counts = { error: 0, review: 0, pending: 0 };
+      for (const finding of findings) counts[finding.severity]++;
+      return ok({ shotId: target.shotId ?? null, counts, mode: 'structure-and-authored-state',
+        stateChecksCompleted, mediaFilesChecked: false, visualFramesChecked: false,
+        ...projectPage(findings.filter(item => !target.severity || item.severity === target.severity), target,
+          item => `${item.code} ${item.message} ${item.shotId ?? ''} ${item.targetId ?? ''}`, item => item) });
+    }
     case 'production-needs': {
       const { needs, parseIssues, unresolvedTemplates } = inspectProductionSceneNeeds(project, target.script, target.scene);
       return ok({ parseIssues, unresolvedTemplates,
