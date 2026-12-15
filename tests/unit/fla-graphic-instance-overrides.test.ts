@@ -419,16 +419,23 @@ describe('FLA Graphic per-instance transform overrides', () => {
           }
         : frame),
     });
+    // Two distinct instances share the edited definition, but not their
+    // instance transforms. Both must prune only their own stale path.
+    const duplicate = service.duplicateAnimationLayer(withFrameOneOverride, shotId, layerId);
+    const twoInstances = service.updateFlaGraphicInstanceTransform(
+      duplicate.project, shotId, duplicate.layer.id, 1, ['frame-one-bitmap'],
+      { ...MOVED_ROTATED_SCALED_CHILD, tx: 82 },
+    );
     const structureEditor = new EditorProjectStore();
-    structureEditor.open('D:\\PandaStage-Acceptance\\graphic-structure-update.pandastage', withFrameOneOverride);
-    structureEditor.updateProject({
-      ...withFrameOneOverride,
-      animations: withFrameOneOverride.animations.map((animation) =>
+    structureEditor.open('D:/PandaStage-Acceptance/graphic-structure-update.pandastage', twoInstances);
+    structureEditor.editProject(current => ({
+      ...current,
+      animations: current.animations.map((animation) =>
         animation.id === IDS.animation && 'kind' in animation && animation.kind === 'fla-graphic'
           ? { ...animation, structure: nextStructure }
           : animation,
       ),
-    }, 'Update Graphic structure');
+    }), 'Update Graphic structure');
     expect(layerFor(structureEditor.getSnapshot()!.project, shotId, layerId)
       .flaGraphicInstanceTransformOverrides).toEqual({
       '1': {
@@ -438,6 +445,18 @@ describe('FLA Graphic per-instance transform overrides', () => {
         },
       },
     });
+    expect(layerFor(structureEditor.getSnapshot()!.project, shotId, duplicate.layer.id)
+      .flaGraphicInstanceTransformOverrides).toEqual({
+      '1': {
+        [flaGraphicInstanceNodePathKey(['frame-one-bitmap'])]: {
+          ...MOVED_ROTATED_SCALED_CHILD,
+          tx: 82,
+        },
+      },
+    });
+    expect(structureEditor.undo()).toBe(true);
+    expect(layerFor(structureEditor.getSnapshot()!.project, shotId, duplicate.layer.id)
+      .flaGraphicInstanceTransformOverrides?.['0']).toBeDefined();
   });
 
   it('ignores stale path lookups without changing the authored fallback', () => {

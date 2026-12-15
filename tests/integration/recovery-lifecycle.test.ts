@@ -609,6 +609,33 @@ describe('crash recovery lifecycle', () => {
     await expect(access(recovery.recoveryFilePath)).resolves.toBeUndefined();
   });
 
+  it('keeps a validated pending snapshot selectable when a newer recovery has invalid Project identities', async () => {
+    const projectRoot = await newProjectRoot();
+    const { project } = await createProject(projectRoot);
+    const savedAtMs = 1000;
+    const service = new RecoveryService({ nowMs: () => savedAtMs });
+    const pendingProject = { ...project, name: 'Pending prior session' };
+    const pending = await service.writeRecovery(projectRoot, pendingProject);
+    const pendingBytes = await readFile(pending.recoveryFilePath, 'utf8');
+    const saved = JSON.parse(pendingBytes);
+    const brokenPath = path.join(projectRoot, 'recovery', `${project.id}.${RECOVERY_TIME}.recovery.json`);
+    await writeFile(brokenPath, JSON.stringify({
+      ...saved,
+      savedAtMs: RECOVERY_TIME,
+      project: {
+        ...project,
+        subtitleStyles: [...project.subtitleStyles, project.subtitleStyles[0]!],
+      },
+    }), 'utf8');
+    const options = { knownPendingFileNames: new Set([path.basename(pending.recoveryFilePath)]) };
+    const detected = await service.detectLatest(projectRoot, project, options);
+    expect(detected).toEqual({ ...pending, project: ProjectSchema.parse(pendingProject), staleAgainstFormal: true });
+    await expect(service.restore(projectRoot, brokenPath, project.id)).rejects.toMatchObject({
+      code: 'RECOVERY_SCHEMA_INVALID',
+    });
+    expect(await readFile(pending.recoveryFilePath, 'utf8')).toBe(pendingBytes);
+  });
+
   it('does not offer or restore a recovery for another project identity', async () => {
     const projectRoot = await newProjectRoot();
     const { project } = await createProject(projectRoot);

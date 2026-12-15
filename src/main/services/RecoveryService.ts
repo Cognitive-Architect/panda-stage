@@ -11,7 +11,6 @@ import { upgradeV48ShotMotion } from '../../domain/migrations/shot-motion-v48';
 import {
   RECOVERY_SCHEMA_VERSION,
   RecoveryCandidateHeaderSchema,
-  RecoveryCandidateSchema,
   RecoveryEnvelopeHeaderSchema,
   RecoveryEnvelopeSchema,
   type RecoveryCandidate,
@@ -258,15 +257,8 @@ export class RecoveryService {
             isUnsettledLegacyEnvelope ||
             knownPendingFileNames?.has(name)
           ) {
-            const staleCandidate = RecoveryCandidateSchema.parse({
-              ...candidate,
-              staleAgainstFormal: true,
-            });
-            if (
-              !latestStale ||
-              staleCandidate.savedAtMs > latestStale.savedAtMs
-            ) {
-              latestStale = staleCandidate;
+            if (!latestStale || candidate.savedAtMs > latestStale.savedAtMs) {
+              latestStale = { ...candidate, staleAgainstFormal: true };
             }
           }
         }
@@ -718,13 +710,17 @@ export class RecoveryService {
     try {
       const envelope = RecoveryEnvelopeSchema.parse(parsedRaw);
       return {
-        candidate: RecoveryCandidateSchema.parse({
-          projectRoot,
-          recoveryFilePath,
-          projectId: envelope.projectId,
-          savedAtMs: envelope.savedAtMs,
+        // The envelope already owns a validated Project. Validate the derived
+        // filesystem receipt without copying or validating the document again.
+        candidate: {
+          ...RecoveryCandidateHeaderSchema.parse({
+            projectRoot,
+            recoveryFilePath,
+            projectId: envelope.projectId,
+            savedAtMs: envelope.savedAtMs,
+          }),
           project: envelope.project,
-        }),
+        },
         baseFormalModifiedAtMs: envelope.baseFormalModifiedAtMs,
       };
     } catch (error) {
