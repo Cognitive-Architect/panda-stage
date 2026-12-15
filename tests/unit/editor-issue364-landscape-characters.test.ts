@@ -138,7 +138,8 @@ describe('Issue #364 Cloud Touch landscape Character workspace', () => {
     expect(markup).not.toContain(
       '局部修改会先应用到当前项目；请使用“保存整个项目”写入磁盘。',
     );
-    expect(manager).toContain("if (leaveAssembly()) onViewChange('list');");
+    expect(manager).toContain('const confirmAssemblyDiscard = async (): Promise<boolean> =>');
+    expect(manager).toContain('if (!(await confirmAssemblyDiscard()) || !isSameAssemblyTarget(target)) return;');
     expect(manager).toContain('presentation={presentation}');
     expect(manager).toContain('thumbnails={thumbnails}');
     expect(manager).toContain('characterStore.setDefaultTransform');

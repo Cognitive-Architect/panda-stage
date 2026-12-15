@@ -1,4 +1,5 @@
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -43,7 +44,7 @@ describe('ProjectService.saveAsCopy instance protection', () => {
 
     expect(copy.project.id).not.toBe(created.project.id);
     expect(copy.project.name).toBe('Episode Copy');
-    expect(copy.projectRoot).toBe(join(parent, 'Episode Copy.pandastage'));
+    expect(copy.projectRoot).toBe(await realpath(join(parent, 'Episode Copy.pandastage')));
     expect(snapshot.revision).toBe(1);
     expect(snapshot.project.id).toBe(created.project.id);
   });
