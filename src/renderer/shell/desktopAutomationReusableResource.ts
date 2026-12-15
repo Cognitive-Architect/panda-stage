@@ -4,7 +4,7 @@ import type { DesktopAutomationRendererRequest } from '../../shared/desktop-auto
 type Command = DesktopAutomationRendererRequest['command'];
 type Placement = Extract<Command, { name: 'animation-segment.plan' | 'animation-segment.place' }>;
 type Edit = Extract<Command, { name: 'animation-segment.save' | 'animation-segment.place'
-  | 'shot-template.save' | 'shot-template.rename' | 'shot-template.delete'
+  | 'shot-template.save' | 'shot-template.save-many' | 'shot-template.rename' | 'shot-template.delete'
   | 'recipe.save' | 'recipe.rename' | 'recipe.delete' }>;
 type RecipeRead = Extract<Extract<Command, { name: 'query' }>['target'], { kind: 'action-recipe' }>;
 
@@ -75,6 +75,15 @@ export function applyDesktopReusableResource(project: Project, command: Edit) {
       const entry = next.shotTemplates?.at(-1);
       if (!entry) throw new Error('The saved Shot template could not be resolved.');
       return { project: next, value: { templateId: entry.id, shotId: command.shotId, title: entry.name } };
+    }
+    case 'shot-template.save-many': {
+      let candidate = project;
+      const templates = command.shots.map(({ shotId, title, includeNonDialogueAudio }) => {
+        candidate = shots.saveShotTemplate(candidate, shotId, { name: title, includeNonDialogueAudio });
+        const entry = candidate.shotTemplates!.at(-1)!;
+        return { shotId, templateId: entry.id, title: entry.name, includeNonDialogueAudio: entry.includeNonDialogueAudio };
+      });
+      return { project: candidate, value: { templates } };
     }
     case 'shot-template.rename': {
       const existing = project.shotTemplates?.find(template => template.id === command.templateId);

@@ -699,6 +699,9 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('recipe.delete'), ...Scene, expectedRevision: TimeMsSchema, recipeId: z.uuid() }),
   z.strictObject({ name: z.literal('shot-template.save'), ...GuardedScene, title: NameSchema,
     includeNonDialogueAudio: z.boolean().optional() }),
+  z.strictObject({ name: z.literal('shot-template.save-many'), ...Scene, expectedRevision: TimeMsSchema,
+    shots: z.array(z.strictObject({ shotId: z.uuid(), title: NameSchema, includeNonDialogueAudio: z.boolean().optional() }))
+      .min(2).max(12).refine(items => new Set(items.map(item => item.shotId)).size === items.length, 'Select each Shot only once.') }),
   z.strictObject({ name: z.literal('shot-template.rename'), ...Scene, expectedRevision: TimeMsSchema, templateId: z.uuid(), title: NameSchema }),
   z.strictObject({ name: z.literal('shot-template.delete'), ...Scene, expectedRevision: TimeMsSchema, templateId: z.uuid() }),
   z.strictObject({ name: z.literal('animation-segment.save'), ...Scene, expectedRevision: TimeMsSchema,

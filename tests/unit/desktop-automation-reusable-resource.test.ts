@@ -116,3 +116,26 @@ it('manages recipes, lists target binding requirements and never deletes already
   expect(editorProjectStore.undo()).toBe(true);
   expect(editorProjectStore.getSnapshot()!.project.actionRecipes?.[0]?.name).toBe('登场改名');
 });
+
+it('saves an ordered batch of formal Shot templates as one undo and does not persist any partial batch', () => {
+  const project = new ShotService().create(graphicFaceProject(), { name: '后镜', durationMs: 2500 });
+  const [first, last] = project.shots;
+  const run = open(project);
+  const before = editorProjectStore.getSnapshot();
+  const second = { shotId: last!.id, title: '后一镜', includeNonDialogueAudio: true };
+  expect(run({ name: 'shot-template.save-many', shots: [second, { shotId: first!.id, title: second.title }] }))
+    .toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+  expect(editorProjectStore.getSnapshot()).toBe(before);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+  expect(run({ name: 'shot-template.save-many', expectedRevision: 100,
+    shots: [second, { shotId: first!.id, title: '前一镜' }] })).toMatchObject({ ok: false });
+  expect(run({ name: 'shot-template.save-many', shots: [second, { shotId: first!.id, title: '前一镜' }] }))
+    .toMatchObject({ ok: true, data: { changed: true, templates: [
+      { shotId: last!.id, title: '后一镜', includeNonDialogueAudio: true, templateId: expect.any(String) },
+      { shotId: first!.id, title: '前一镜', includeNonDialogueAudio: false, templateId: expect.any(String) },
+    ] } });
+  expect(editorProjectStore.getSnapshot()?.project.shots).toEqual(project.shots);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(editorProjectStore.getSnapshot()?.project).toEqual(before?.project);
+});
