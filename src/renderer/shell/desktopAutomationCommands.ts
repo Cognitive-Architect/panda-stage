@@ -1,4 +1,5 @@
-import { reverseDirectorReview } from './desktopAutomationDirector';
+import { DirectorUnitBudgetError, planDesktopDirectorUnit } from './desktopAutomationDirectorUnit';
+import { directorReverseGroups, reverseDirectorReview } from './desktopAutomationDirector';
 import { executeDesktopRehearsal } from './desktopAutomationRehearsal';
 import { applyDesktopAction, applyDesktopActionSource } from './desktopAutomationActionSource';
 import { prepareDialogueSchedule } from './desktopAutomationSchedule';
@@ -376,18 +377,49 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
   }
   try {
     editorProjectStore.assertProjectOperationIdle();
+    if (command.name === 'director.unit.apply') {
+      if (!request.productionOperationId) return fail('INVALID_REQUEST', 'A formal production operation is required.');
+      const plan = planDesktopDirectorUnit(current.project, command.revision, (target, value) => {
+        const { shotId } = command.revision;
+        if (target.kind === 'shot-title') return editProject(current.project, { name: 'shot.rename', shotId, title: value as string }).project;
+        if (target.kind === 'dialogue-text') return editProject(current.project, { name: 'dialogue.update', shotId,
+          dialogueId: target.dialogueId, text: value as string }).project;
+        return editProject(current.project, { name: 'layer.keyframe', shotId, layerId: target.layerId,
+          edit: { kind: 'upsert', timeMs: target.timeMs, values: { [target.property]: value as number } } }).project;
+      });
+      const commitStarted = performance.now();
+      if (plan.project !== current.project) editorProjectStore.editProject(() => plan.project, '导演返工');
+      const commitMs = performance.now() - commitStarted;
+      let after: string | null = null;
+      try { after = plan.verify(editorProjectStore.getSnapshot()!.project); } catch { /* Preserve the already committed edit and receipt. */ }
+      return outcome(current.revision, { directorReceipt: plan.review, revisionEvidence: { ...plan.evidence,
+        after, verification: after === null ? 'unavailable' : plan.evidence.verification, commitMs } });
+    }
     if (command.name === 'director.review') {
       const saved = request.directorReceipt;
       if (command.action.kind !== 'reverse' || !saved || saved.id !== command.action.reviewId) {
         return fail('INVALID_REQUEST', 'This review has not been verified by the desktop editor.');
       }
-      const reversed = reverseDirectorReview(current.project, saved);
+      const groups = command.action.groups;
+      const known = directorReverseGroups(saved);
+      if (groups?.some(requested => !known.some(group => group.shotId === requested.shotId && group.kind === requested.kind))) {
+        return fail('INVALID_REQUEST', 'A requested reverse group does not belong to this Director review.');
+      }
+      const reversed = reverseDirectorReview(current.project, saved, groups);
+      if (command.action.preview) {
+        const descriptions = (groups ?? known).map(group => {
+          const result = reverseDirectorReview(current.project, saved, [group]);
+          return { ...group, status: result.conflicts.length ? 'conflict' : result.project === current.project ? 'already-reversed' : 'available',
+            conflicts: result.conflicts };
+        });
+        return outcome(current.revision, { status: 'preview', reviewId: saved.id, groups: descriptions, conflicts: reversed.conflicts });
+      }
       if (reversed.conflicts.length) return { ok: true, data: { status: 'conflict', reviewId: saved.id,
         conflicts: reversed.conflicts, revision: current.revision } };
       if (reversed.project !== current.project) editorProjectStore.editProject(() => ({
         ...reversed.project, updatedAt: new Date().toISOString(),
       }), '撤回指定返工');
-      return outcome(current.revision, { status: 'reversed', reviewId: saved.id });
+      return outcome(current.revision, { status: 'reversed', reviewId: saved.id, ...(groups && { groups }) });
     }
     if (command.name === 'rehearsal') return executeDesktopRehearsal(command, {
       current, verifiedDraft: request.rehearsalDraft,
@@ -849,6 +881,7 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
     }
     return commitOne(command);
   } catch (error) {
+    if (error instanceof DirectorUnitBudgetError) return fail('BUDGET_EXHAUSTED', error.message);
     return fail('COMMAND_FAILED', error instanceof Error ? error.message : 'The requested operation failed.');
   }
 }

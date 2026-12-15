@@ -1,3 +1,4 @@
+import { DirectorUnitRevisionSchema } from './desktop-automation-revision-api';
 import { DesktopDirectorCommandSchema, DirectorReceiptSchema } from './desktop-automation-director-api';
 import { DesktopSeriesCommandSchema } from './desktop-automation-series-api';
 import { ExportObservationRegionSchema, MAX_OBSERVATION_SAMPLES } from './desktop-frame-observation';
@@ -1016,6 +1017,7 @@ export const DesktopAutomationSocketCommandSchema = z.discriminatedUnion('name',
     script: z.union([ProductionScriptSchema, z.strictObject({ staged: z.string().regex(/^[a-f0-9]{64}$/u) })]),
     expectedRevision: TimeMsSchema, operationId: z.uuid(), generation: z.uuid().optional(), allowPartialConfirm: z.boolean().optional() }),
   z.strictObject({ name: z.literal('production.status'), ...Scene, operationId: z.uuid(), generation: z.uuid().optional(),
+    view: z.literal('feedback').optional(),
     unit: z.strictObject({ id: z.string().regex(/^[a-zA-Z][\w-]{0,63}$/u),
       offset: TimeMsSchema.max(10_000).optional(), limit: z.number().int().min(1).max(50).optional() }).optional() }),
   z.strictObject({ name: z.literal('production.cancel'), ...Scene, operationId: z.uuid(), generation: z.uuid().optional() }),
@@ -1071,7 +1073,8 @@ export const DesktopAutomationRendererRequestSchema = z.object({
   sessionId: z.uuid(),
   appVersion: z.string(),
   deadlineMs: z.number().int().positive(),
-  command: DesktopAutomationCommandSchema,
+  command: z.discriminatedUnion('name', [...DesktopAutomationCommandSchema.options,
+    z.strictObject({ name: z.literal('director.unit.apply'), ...Scene, expectedRevision: TimeMsSchema, revision: DirectorUnitRevisionSchema })]),
   flaSequence: DesktopFlaSequenceManifestSchema.optional(),
   flaVideoSessionId: z.uuid().optional(),
   productionOperationId: z.uuid().optional(),
@@ -1085,7 +1088,7 @@ export const DesktopAutomationRendererRequestSchema = z.object({
 export const DesktopAutomationResultSchema = z.discriminatedUnion('ok', [
   z.object({ ok: z.literal(true), data: z.record(z.string(), z.unknown()) }).strict(),
   z.object({ ok: z.literal(false), code: z.enum([
-    'INVALID_REQUEST', 'UNAUTHORIZED', 'UNAVAILABLE', 'TIMEOUT', 'NO_PROJECT', 'STALE_SESSION', 'NOT_FOUND', 'REVISION_CONFLICT', 'PAUSED', 'UNSAVED_CHANGES', 'COMMAND_FAILED',
+    'INVALID_REQUEST', 'UNAUTHORIZED', 'UNAVAILABLE', 'TIMEOUT', 'NO_PROJECT', 'STALE_SESSION', 'NOT_FOUND', 'REVISION_CONFLICT', 'PAUSED', 'UNSAVED_CHANGES', 'COMMAND_FAILED', 'BUDGET_EXHAUSTED',
   ]), message: z.string(), recovery: ProjectResourceImportRecoverySchema.extend({
     residualPaths: z.union([ProjectResourceImportRecoverySchema.shape.residualPaths, AssetImportErrorSchema.shape.residualPaths]),
   }).optional(), outcomeUnknown: z.boolean().optional(),

@@ -293,7 +293,10 @@ it('settles a dependent formal export and cannot start delivery after the Projec
       whenPrepared: () => Promise.resolve().then(() => { if (staleDuringPrep) revision += 1; }),
       whenExportSettled: async id => {
         if (loseExportAcknowledgement) throw Error('Original completion acknowledgement lost.');
-        jobData.set(id, { ...jobData.get(id), status: 'completed', outputPath: out });
+        jobData.set(id, { ...jobData.get(id), status: 'completed', outputPath: out,
+          snapshotId: id, scope: { kind: 'project' }, plannedDurationMs: 2000, renderSettings: { audio: true },
+          media: { durationSeconds: 2, width: 640, height: 360, frameCount: 48, hasAudio: true, audioCodecName: 'aac' },
+        });
       },
     } });
   try {
@@ -308,7 +311,9 @@ it('settles a dependent formal export and cannot start delivery after the Projec
       ok: true, data: { status: 'completed', steps: [{ id: 'deliver', status: 'succeeded', revision: 7, detailCount: 1 }] },
     });
     expect(await run('production.status', { session, operationId: args.operationId, unit: { id: 'deliver' } })).toMatchObject({
-      ok: true, data: { items: [{ kind: 'media-export', outputPath: out, format: 'mp4', nativeJobId }] },
+      ok: true, data: { items: [{ kind: 'media-export', outputPath: out, format: 'mp4', nativeJobId, verification: 'formal-media-probe',
+        scopeKind: 'project', durationSeconds: 2, plannedDurationMs: 2000, audioRequested: true, audioPresent: true,
+        audioCodec: 'aac', frameCount: 48 }] },
     });
     expect(formalRequest.mock.calls.map(([command]) => command.name)).toEqual(['export.prepare', 'export.start']);
     staleDuringPrep = true;
@@ -325,9 +330,16 @@ it('settles a dependent formal export and cannot start delivery after the Projec
     await run('production.submit', { ...args, ...uncertain, expectedRevision: revision });
     const lost = await run('production.reconcile', uncertain);
     expect(lost).toMatchObject({ ok: true, data: { status: 'unknown', recoveryTarget: { kind: 'export', destination: out } } });
+    const draft = await run('production.status', { ...uncertain, view: 'feedback' });
+    expect(draft).toMatchObject({ ok: true, data: { draftOnly: true, status: 'unknown', timingEvidence: 'not-recorded',
+      issues: [{ unitId: 'deliver', status: 'unknown', next: 'reconcile-original-operation' }],
+      candidateQuestion: 'Can the original result be verified without repeating the write?',
+    } });
     const id = lost.data.recoveryTarget.jobId;
     const original = jobData.get(id)!;
     jobData.set(id, { ...original, instanceId: session.instanceId + 1, status: 'completed', outputPath: out });
+    expect(await run('production.reconcile', uncertain)).toMatchObject({ data: { status: 'unknown' } });
+    jobData.set(id, { ...original, status: 'completed', outputPath: path.join(dir, 'unrelated.mp4') });
     expect(await run('production.reconcile', uncertain)).toMatchObject({ data: { status: 'unknown' } });
     jobData.set(id, { ...original, status: 'completed', outputPath: out });
     const recovered = await run('production.reconcile', uncertain);
