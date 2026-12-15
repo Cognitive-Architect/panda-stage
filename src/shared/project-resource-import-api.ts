@@ -305,6 +305,9 @@ export const ProjectResourceImportApplyRequestSchema = z
     openInstanceId: NonNegativeIntSchema.optional(),
     sourceToken: IdSchema,
     continueSource: z.boolean().optional(),
+    expectedSourceProjectId: IdSchema.optional(),
+    expectedSourceRoot: NonEmptyPathSchema.optional(),
+    expectedSourceUpdatedAt: z.string().datetime().optional(),
     resources: z.array(ProjectResourceImportSelectionSchema).min(1).max(100),
     reuseIdenticalAssets: z.boolean().optional(),
     reuseDefinitions: z
@@ -329,6 +332,8 @@ export const ProjectResourceImportApplyResponseSchema = z.union([
       savedRevision: NonNegativeIntSchema,
       sourceProjectName: z.string().trim().min(1).max(300),
       continuation: ProjectResourceImportContinuationSchema.optional(),
+      sourceProjectId: IdSchema.optional(),
+      sourceProjectUpdatedAt: z.string().datetime().optional(),
       importedAssets: z.array(AssetSchema),
       reusedAssetIds: z.array(IdSchema),
       importedAnimations: z.array(ProjectAnimationDefinitionSchema),
