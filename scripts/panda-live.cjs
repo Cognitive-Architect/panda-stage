@@ -49,7 +49,7 @@ function command(descriptor, name, params, timeout) {
 
 async function submitProduction(descriptor, params) {
   if (Buffer.byteLength(JSON.stringify(params)) <= 60 * 1024) return command(descriptor, 'production.submit', params);
-  if (typeof params.script !== 'string' && params.script?.version !== 1) {
+  if (typeof params.script !== 'string' && params.script?.version !== 1 && !Array.isArray(params.script?.units)) {
     throw new Error('Production upload requires text or a version 1 structured script.');
   }
   const bytes = Buffer.from(JSON.stringify(params.script), 'utf8');

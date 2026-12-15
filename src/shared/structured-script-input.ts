@@ -96,3 +96,16 @@ const structuredScript = z.strictObject({
 });
 
 export const DesktopScriptInputSchema = z.union([scriptText, structuredScript]);
+
+
+const ProductionUnit = z.strictObject({
+  id: key,
+  dependsOn: z.array(key).max(31).optional(),
+  script: DesktopScriptInputSchema,
+  allowPartialConfirm: z.boolean().optional(),
+});
+export const ProductionScriptSchema = z.union([
+  DesktopScriptInputSchema,
+  z.strictObject({ units: z.array(ProductionUnit).min(1).max(32) }),
+]);
+export type ProductionScriptUnit = z.infer<typeof ProductionUnit>;

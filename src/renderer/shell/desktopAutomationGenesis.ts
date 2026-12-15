@@ -50,7 +50,8 @@ export async function executeGenesisScriptCommand(
         ...(planned.update ? { update: planned.update } : summarizeScriptPlan(planned.plan, command.includeBindings ? before.project : undefined)), changed: false, revision: before.revision, dirty: before.dirty } };
     }
     if (command.name !== 'script.apply' || (!existing && !planned?.ok)) return fail('COMMAND_FAILED', 'No valid script plan.');
-    if (!canCommit()) return fail('COMMAND_FAILED', 'Editor became busy while planning. Apply again when idle.');
+    if (!canCommit()) return fail(request.productionOperationId ? 'UNAVAILABLE' : 'COMMAND_FAILED',
+      'Editor became busy or automation paused while planning. Apply again when idle.');
     const result = await actions.commit({
       ...capture, token: existing ?? (planned?.ok ? planned.token : ''),
       script: command.script, allowPartialConfirm: command.allowPartialConfirm ?? false, updateSourceId: command.update?.sourceId,

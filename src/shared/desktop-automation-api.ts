@@ -13,7 +13,7 @@ import { GenesisCompletionChoiceSchema } from './genesis-completion-api';
 import { GenesisVisualEditSchema } from './genesis-visual-api';
 import { CharacterAppearanceShape } from './character-appearance-api';
 import { GenesisSceneOverridesSchema, GenesisScriptUpdateRequestSchema } from './genesis-script-api';
-import { DesktopScriptInputSchema } from './structured-script-input';
+import { DesktopScriptInputSchema, ProductionScriptSchema } from './structured-script-input';
 import { z } from 'zod';
 import { ProjectResourceImportRecoverySchema, ProjectResourceImportSelectionSchema, ProjectResourceImportReuseChoiceSchema } from './project-resource-import-api';
 import { FlaMediaIdSchema } from './fla-import-api';
@@ -964,9 +964,10 @@ export const DesktopAutomationSocketCommandSchema = z.discriminatedUnion('name',
     digest: z.string().regex(/^[a-f0-9]{64}$/u), index: z.number().int().min(0).max(15),
     count: z.number().int().min(1).max(16), chunk: z.base64().min(4).max(32_768) }),
   z.strictObject({ name: z.literal('production.submit'), ...Scene, ...ScriptCommandShape,
-    script: z.union([DesktopScriptInputSchema, z.strictObject({ staged: z.string().regex(/^[a-f0-9]{64}$/u) })]),
+    script: z.union([ProductionScriptSchema, z.strictObject({ staged: z.string().regex(/^[a-f0-9]{64}$/u) })]),
     expectedRevision: TimeMsSchema, operationId: z.uuid(), allowPartialConfirm: z.boolean().optional() }),
   z.strictObject({ name: z.literal('production.status'), ...Scene, operationId: z.uuid() }),
+  z.strictObject({ name: z.literal('production.cancel'), ...Scene, operationId: z.uuid() }),
   z.strictObject({
     name: z.literal('capabilities'),
     prefix: z.string().trim().min(1).max(100).optional(),
