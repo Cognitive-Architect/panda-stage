@@ -484,23 +484,59 @@ async function deliverImages(data, folder) {
 
 const storyboardHelp = {
   name: 'observe.storyboard', limit: 12, requiresImageDir: true,
-  parameters: 'session, expectedRevision, shotIds (1–12), optional sampleLimit (2–12), frameIndexesByShot (1–12 exact frames per selected Shot), output, region, cameraMode.',
+  parameters: 'session, expectedRevision, shotIds (1–12) or projectPage:{offset?,limit?} (ordered, limit 1–12); optional sampleLimit (2–12), frameIndexesByShot (1–12 exact frames per selected Shot), output, region, cameraMode.',
 };
 const htmlEscape = value => String(value).replace(/[&<>"']/gu, char =>
   ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]);
 
 async function runStoryboard(descriptor, input, folder) {
-  const { session, expectedRevision, shotIds, sampleLimit = 4, frameIndexesByShot = {}, output, region, cameraMode } = input;
+  const { session, expectedRevision, projectPage, sampleLimit = projectPage ? 2 : 4, frameIndexesByShot = {}, output, region, cameraMode } = input;
+  let { shotIds } = input;
   const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu;
-  if (!folder || !session || !Number.isSafeInteger(expectedRevision) || expectedRevision < 0 ||
-      !Array.isArray(shotIds) || !shotIds.length || shotIds.length > storyboardHelp.limit ||
-      new Set(shotIds).size !== shotIds.length || shotIds.some(id => typeof id !== 'string' || !uuid.test(id)) ||
-      !Number.isInteger(sampleLimit) || sampleLimit < 2 || sampleLimit > 12 ||
-      !frameIndexesByShot || typeof frameIndexesByShot !== 'object' || Array.isArray(frameIndexesByShot) ||
-      Object.entries(frameIndexesByShot).some(([shotId, indexes]) => !shotIds.includes(shotId) ||
-        !Array.isArray(indexes) || !indexes.length || indexes.length > 12 || new Set(indexes).size !== indexes.length ||
-        indexes.some(index => !Number.isSafeInteger(index) || index < 0))) {
+  const validIds = ids => Array.isArray(ids) && ids.length <= storyboardHelp.limit &&
+    new Set(ids).size === ids.length && ids.every(id => typeof id === 'string' && uuid.test(id));
+  if (!folder || !session || typeof session.sessionId !== 'string' || !uuid.test(session.sessionId) ||
+      typeof session.projectId !== 'string' || !uuid.test(session.projectId) || !Number.isSafeInteger(session.instanceId) ||
+      !Number.isSafeInteger(expectedRevision) || expectedRevision < 0 || !Number.isInteger(sampleLimit) || sampleLimit < 2 || sampleLimit > 12 ||
+      !frameIndexesByShot || typeof frameIndexesByShot !== 'object' || Array.isArray(frameIndexesByShot)) {
     throw new Error('Provide --image-dir and ' + storyboardHelp.parameters);
+  }
+  let page, shotDetails;
+  if (projectPage !== undefined) {
+    if (!projectPage || typeof projectPage !== 'object' || Array.isArray(projectPage) || shotIds !== undefined ||
+        Object.keys(projectPage).some(key => !['offset', 'limit'].includes(key))) {
+      throw new Error('Use exactly one of shotIds or projectPage.');
+    }
+    const { offset = 0, limit = 4 } = projectPage;
+    if (!Number.isSafeInteger(offset) || offset < 0 || offset > 1_000_000 ||
+        !Number.isSafeInteger(limit) || limit < 1 || limit > storyboardHelp.limit) {
+      throw new Error('Project storyboard page is outside the supported bounds.');
+    }
+    const snapshot = await command(descriptor, 'query', { target: { kind: 'shots', offset, limit } });
+    if (!snapshot.ok) return snapshot;
+    const { session: observed, revision, items, total, nextOffset } = snapshot.data;
+    if (observed?.sessionId !== session.sessionId || observed.projectId !== session.projectId || observed.instanceId !== session.instanceId) {
+      return { ok: false, code: 'STALE_SESSION', message: 'The storyboard Project instance changed.' };
+    }
+    if (revision !== expectedRevision) {
+      return { ok: false, code: 'REVISION_CONFLICT', message: 'The storyboard Project revision changed. Restart the overview at its new revision.' };
+    }
+    if (snapshot.data.offset !== offset || !Number.isSafeInteger(total) || total < 0 ||
+        !Array.isArray(items) || items.length !== Math.min(limit, Math.max(total - offset, 0)) ||
+        items.some((row, index) => !row || typeof row.name !== 'string' || row.index !== offset + index) ||
+        !validIds(items.map(row => row.id)) || nextOffset !== (offset + limit < total ? offset + limit : null)) {
+      return { ok: false, code: 'COMMAND_FAILED', message: 'The editor returned an invalid ordered Shot page.' };
+    }
+    shotIds = items.map(row => row.id);
+    shotDetails = new Map(items.map(({ id, name, index }) => [id, { name, index }]));
+    page = { offset, limit, total, nextOffset };
+  } else if (!validIds(shotIds) || !shotIds.length) {
+    throw new Error('Provide --image-dir and ' + storyboardHelp.parameters);
+  }
+  if (Object.entries(frameIndexesByShot).some(([shotId, indexes]) => !shotIds.includes(shotId) ||
+      !Array.isArray(indexes) || !indexes.length || indexes.length > 12 || new Set(indexes).size !== indexes.length ||
+      indexes.some(index => !Number.isSafeInteger(index) || index < 0))) {
+    throw new Error('Invalid exact frames for the requested Shot page.');
   }
   const dir = await fs.mkdtemp(path.join(path.resolve(folder), 'panda-storyboard-'));
   const shots = [];
@@ -509,7 +545,7 @@ async function runStoryboard(descriptor, input, folder) {
     const jobId = randomUUID();
     const frameIndexes = Object.hasOwn(frameIndexesByShot, shotId) ? frameIndexesByShot[shotId] : undefined;
     const samples = frameIndexes ? { kind: 'frames', frameIndexes } : { kind: 'milestones', limit: sampleLimit };
-    const record = { shotId, jobId, status: 'failed', samples, frames: [] };
+    const record = { shotId, ...shotDetails?.get(shotId), jobId, status: 'failed', samples, frames: [] };
     shots.push(record);
     try {
       let current = await command(descriptor, 'observe.frames', { session, expectedRevision, shotId, jobId,
@@ -542,22 +578,27 @@ async function runStoryboard(descriptor, input, folder) {
         await fs.copyFile(frame.path, path.join(dir, file), constants.COPYFILE_EXCL);
         count++;
         record.frames.push({ file, shotTimeMs: frame.shotTimeMs, frameIndex: frame.frameIndex, state: frame.state,
+          width: frame.width, height: frame.height,
           reasons: data.milestones?.find(item => item.timeMs === frame.shotTimeMs)?.reasons ?? [] });
       }
       record.snapshotId = data.snapshotId;
       if (data.renderSettings) record.renderSettings = data.renderSettings;
+      if (data.captureRegion) record.captureRegion = data.captureRegion;
       record.status = 'completed';
     } catch (error) {
       record.message = error instanceof Error ? error.message : 'Storyboard observation failed.';
       if (record.code === 'REVISION_CONFLICT' || record.code === 'STALE_SESSION') break;
     }
   }
-  for (const shotId of shotIds.slice(shots.length)) shots.push({ shotId, status: 'not-started', frames: [] });
+  for (const shotId of shotIds.slice(shots.length)) shots.push({ shotId, ...shotDetails?.get(shotId), status: 'not-started', frames: [] });
+  if (page && shots.some(shot => ['REVISION_CONFLICT', 'STALE_SESSION'].includes(shot.code))) {
+    page = { ...page, nextOffset: null, interrupted: true };
+  }
   const allSucceeded = shots.every(shot => shot.status === 'completed');
   const manifest = { projectId: session.projectId, instanceId: session.instanceId, revision: expectedRevision,
-    cameraMode: cameraMode ?? 'static', ...(output ? { output } : {}), shots };
+    cameraMode: cameraMode ?? 'static', ...(output ? { output } : {}), ...(region ? { region } : {}), ...(page ? { page } : {}), shots };
   await fs.writeFile(path.join(dir, 'manifest.json'), JSON.stringify(manifest, null, 2), { flag: 'wx' });
-  const markup = shots.map((shot, index) => `<section><h2>Shot ${index + 1} · ${htmlEscape(shot.shotId)}</h2>
+  const markup = shots.map((shot, index) => `<section><h2>Shot ${(shot.index ?? index) + 1} · ${htmlEscape(shot.name ?? shot.shotId)}</h2>
     ${shot.status === 'completed' ? '' : `<p>${htmlEscape(shot.status)}: ${htmlEscape(shot.message ?? '')}</p>`}
     <div class="frames">${shot.frames.map(frame => `<figure><img src="${frame.file}" alt="Shot frame">
     <figcaption>${htmlEscape(frame.shotTimeMs)} ms · ${htmlEscape(frame.reasons.join(', '))}</figcaption></figure>`).join('')}</div></section>`).join('');
@@ -565,7 +606,7 @@ async function runStoryboard(descriptor, input, folder) {
   await fs.writeFile(indexPath, '<!doctype html><meta charset="utf-8"><title>Panda Stage Storyboard</title>' +
     '<style>body{font:15px system-ui;background:#16181d;color:#eee;padding:16px} .frames{display:flex;flex-wrap:wrap;gap:12px} figure{margin:0 0 12px} img{width:300px;max-width:100%;display:block}</style>' +
     `<h1>Storyboard · revision ${expectedRevision}</h1>${markup}`, { flag: 'wx' });
-  return { ok: true, data: { indexPath, manifestPath: path.join(dir, 'manifest.json'), frameCount: count, allSucceeded } };
+  return { ok: true, data: { indexPath, manifestPath: path.join(dir, 'manifest.json'), frameCount: count, allSucceeded, ...(page ? { page } : {}) } };
 }
 
 const flaBatch = {
