@@ -118,9 +118,8 @@ async function waitForSubtitleFonts(
 }
 
 function useStageImages(
-  layers: readonly StageRenderLayer[],
+  sources: readonly StageImageLayerSource[],
   sourceKey: string,
-  projectId: string,
   prewarmSources: readonly StageImageLayerSource[],
 ): StageImageResourceState {
   const sessionRef = useRef<StageImageResourceSession | null>(null);
@@ -144,7 +143,7 @@ function useStageImages(
     layerSourcesRef.current = {
       key: sourceKey,
       prewarmKey: prewarmSourceKey,
-      layers: buildStagePartSources(layers, projectId),
+      layers: sources,
       prewarmSources,
     };
   }
@@ -303,23 +302,26 @@ export function StagePartImages({
       : null,
     [structuredImages, structuredVisual],
   );
-  const cacheInputSignature = createStageCompositeCacheSignature({
-    ownerLayerId,
-    composite,
-    complete,
-    visualBounds,
-    headGroup,
-    orderedParts,
-    images,
-    layerEffects: effects ? { effects, structuredVisual, resources } : undefined,
-    pinWarp: evaluatedPinWarp,
-  });
+  const cacheEligible = composite && complete && orderedParts.length >= 2 &&
+    visualBounds.width > 0 && visualBounds.height > 0;
+  const cacheInputSignature = (cacheEligible || (effects && (structuredCanvas || complete)))
+    ? createStageCompositeCacheSignature({
+      ownerLayerId,
+      composite,
+      complete,
+      visualBounds,
+      headGroup,
+      orderedParts,
+      images,
+      layerEffects: effects ? { effects, structuredVisual, resources } : undefined,
+      pinWarp: evaluatedPinWarp,
+    }) : null;
   const appliedEffects = useRef<{ signature: string; sources: (HTMLImageElement | undefined)[] } | null>(null);
   const forceCompositeCacheRebuild = shouldForceCompositeCacheRebuild();
   useLayoutEffect(() => {
     const visual = visualRef.current;
     if (!visual) return;
-    if (effects && (structuredCanvas || complete)) {
+    if (effects && cacheInputSignature !== null && (structuredCanvas || complete)) {
       const sources = [...orderedParts, ...resources].map(({ id }) => images.get(id));
       const previous = appliedEffects.current;
       if (!forceCompositeCacheRebuild && visual.isCached() && previous?.signature === cacheInputSignature &&
@@ -336,9 +338,6 @@ export function StagePartImages({
       visual.globalCompositeOperation('source-over');
     }
     const previouslyCached = visual.isCached();
-    const cacheEligible =
-      composite && complete && orderedParts.length >= 2 &&
-      visualBounds.width > 0 && visualBounds.height > 0;
     if (
       shouldReuseStageCompositeCache({
         forceRebuild: forceCompositeCacheRebuild,
@@ -384,9 +383,9 @@ export function StagePartImages({
       visualSignature: cacheInputSignature,
     });
   }, [
+    cacheEligible,
     cacheInputSignature,
     complete,
-    composite,
     effects,
     forceCompositeCacheRebuild,
     headGroup,
@@ -566,9 +565,8 @@ export function StageRenderer({
     }
   }, [assetUrls, camera, evaluatedShot, failedExpressionUrls, project]);
   const layers = modelResult.model?.layers ?? [];
-  const imageSourceKey = buildStageImageSourceKey(
-    buildStagePartSources(layers, project.id),
-  );
+  const sources = buildStagePartSources(layers, project.id);
+  const imageSourceKey = buildStageImageSourceKey(sources);
   const prewarmSources = useMemo(
     () => buildStagePrewarmSources(project, assetUrls, prewarmAssetIds),
     [assetUrls, prewarmAssetIds, project],
@@ -582,12 +580,7 @@ export function StageRenderer({
         camera,
       }
     : null;
-  const imageState = useStageImages(
-    layers,
-    imageSourceKey,
-    project.id,
-    prewarmSources,
-  );
+  const imageState = useStageImages(sources, imageSourceKey, prewarmSources);
   const imageStateCurrent = imageState.desiredSourceKey === imageSourceKey;
   const recoverableFailure = imageStateCurrent && !onImageResourceFailure && imageState.failures.find((failure) =>
     assetUrls[failure.assetId] === failure.sourceUrl &&
