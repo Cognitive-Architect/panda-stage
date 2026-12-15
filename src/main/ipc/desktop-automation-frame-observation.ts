@@ -547,6 +547,10 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         job.error ??= error instanceof Error ? error.message : 'Observation snapshot cleanup failed.';
       });
       else if (selectionId) await preparation.discard(selectionId).catch(() => false);
+      if (job.cancelling && terminal === 'completed') {
+        terminal = 'cancelled';
+        await clearObservation(job);
+      }
       job.status = terminal;
       delete job.saved;
       if (active === job) active = undefined;
@@ -890,20 +894,18 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
             anomalies: frame.anomalies,
           })),
         }));
+        if (job.cancelling) return;
+        const parentFiles = new Map<string, BigIntStats>();
+        job.parentFiles = parentFiles;
         const written = await writeRehearsalContactSheet(job.parent, {
           jobId: job.id, setId: input.setId, goal: input.goal, projectId: input.projectId,
           revision: input.revision, shotId: input.shotId, mode,
-        }, sheetInputs);
+        }, sheetInputs, (file, identity) => parentFiles.set(file, identity));
         contactSheetPath = written.contactSheetPath;
         manifestPath = written.manifestPath;
-        const parentFiles = new Map<string, BigIntStats>();
-        const csStat = await lstat(contactSheetPath, { bigint: true });
-        const mfStat = await lstat(manifestPath, { bigint: true });
-        parentFiles.set(contactSheetPath, csStat);
-        parentFiles.set(manifestPath, mfStat);
-        job.parentFiles = parentFiles;
       }
 
+      if (job.cancelling) return;
       job.rehearsal = {
         setId: input.setId, goal: input.goal, baseRevision: input.baseRevision, mode,
         contactSheetPath, manifestPath, candidates: results,
@@ -1108,10 +1110,11 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       const job = jobs.get(cmd.jobId);
       if (!job) return fail('NOT_FOUND', 'No matching frame observation job.');
       if (cmd.name === 'job.status') return ok(describe(job));
-      const accepted = job.status === 'running' && (job.nativeJobId ? exporter.cancelJob(job.nativeJobId) : !job.cancelling);
+      const activeNativeId = job.nativeJobId && exporter.getActiveJobId() === job.nativeJobId ? job.nativeJobId : undefined;
+      const accepted = job.status === 'running' && !job.cancelling && (!activeNativeId || exporter.cancelJob(activeNativeId));
       if (accepted) {
         job.cancelling = true;
-        if (!job.nativeJobId) {
+        if (!activeNativeId) {
           job.attemptAbort?.abort();
           preparation.cancel(job.activeAttemptId ?? job.id);
         }

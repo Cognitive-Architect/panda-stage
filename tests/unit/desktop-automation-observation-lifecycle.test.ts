@@ -1,11 +1,12 @@
 import { readdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { ProjectSchema } from '../../src/domain';
 import { createDesktopFrameObservationJobs, type RehearsalComparisonRequest } from '../../src/main/ipc/desktop-automation-frame-observation';
+import * as contactSheets from '../../src/main/ipc/desktop-automation-rehearsal-observation';
 import { ExportPreparationService } from '../../src/main/services/ExportPreparationService';
 import { ExportService, type FrameRenderer } from '../../src/main/services/ExportService';
 import { FileSystemService } from '../../src/main/services/FileSystemService';
@@ -145,4 +146,37 @@ it('cancels the second formal preparation instead of the completed first native 
     expect(native.getActiveJobId()).toBeNull();
     expect((await readdir(root)).filter(name => name.startsWith('panda-'))).toEqual([]);
   }, false);
+});
+
+it.each(['cancelled', 'failed'] as const)('settles a %s contact sheet without leaking owned output', async terminal => {
+  await withObservation(async ({ root, native, observer, comparison }) => {
+    const writeSheet = contactSheets.writeRehearsalContactSheet;
+    let writtenManifest = false;
+    let sheetDir = '';
+    const spy = vi.spyOn(contactSheets, 'writeRehearsalContactSheet').mockImplementation(async (directory, meta, candidates, owned) => {
+      sheetDir = directory;
+      if (terminal === 'failed') await writeFile(path.join(directory, 'contact-sheet.html'), 'replacement output');
+      return writeSheet(directory, meta, candidates, (file, identity) => {
+        owned(file, identity);
+        if (path.basename(file) !== 'manifest.json') return;
+        writtenManifest = true;
+        if (terminal === 'cancelled') {
+          expect(native.getActiveJobId()).toBeNull();
+          expect(observer.inspect({ name: 'job.cancel', jobId: comparison.jobId }))
+            .toMatchObject({ ok: true, data: { accepted: true } });
+        }
+      });
+    });
+    try {
+      expect(observer.requestRehearsalComparison({ ...comparison, includeContactSheet: true }).ok).toBe(true);
+      await observer.whenSettled(comparison.jobId);
+      expect(writtenManifest).toBe(true);
+      expect(observer.inspect({ name: 'job.status', jobId: comparison.jobId })).toMatchObject({ ok: true, data: { status: terminal } });
+      if (terminal === 'cancelled') expect((await readdir(root)).filter(name => name.startsWith('panda-'))).toEqual([]);
+      else {
+        expect(await readdir(sheetDir)).toEqual(['contact-sheet.html']);
+        expect(await readFile(path.join(sheetDir, 'contact-sheet.html'), 'utf8')).toBe('replacement output');
+      }
+    } finally { spy.mockRestore(); }
+  });
 });

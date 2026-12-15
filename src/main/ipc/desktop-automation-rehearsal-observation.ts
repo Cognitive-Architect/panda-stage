@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { lstat, mkdir, writeFile } from 'node:fs/promises';
+import { lstat, open } from 'node:fs/promises';
 import path from 'node:path';
 import type { BigIntStats } from 'node:fs';
 import { collectExportPreparationMedia } from '../../domain/export-preparation';
@@ -195,8 +195,16 @@ export async function writeRehearsalContactSheet(
     readonly mode: 'same-time' | 'independent-beats';
   },
   candidates: readonly ContactSheetCandidateInput[],
+  owned: (file: string, identity: BigIntStats) => void,
 ): Promise<{ contactSheetPath: string; manifestPath: string }> {
-  await mkdir(directory, { recursive: true });
+  async function writeOwned(file: string, content: string) {
+    const handle = await open(file, 'wx');
+    try { await handle.writeFile(content); }
+    finally {
+      try { owned(file, await handle.stat({ bigint: true })); }
+      finally { await handle.close(); }
+    }
+  }
   const manifestPath = path.join(directory, 'manifest.json');
   const contactSheetPath = path.join(directory, 'contact-sheet.html');
   const manifest = {
@@ -209,7 +217,7 @@ export async function writeRehearsalContactSheet(
       })),
     })),
   };
-  await writeFile(manifestPath, JSON.stringify(manifest, null, 2), { flag: 'wx' });
+  await writeOwned(manifestPath, JSON.stringify(manifest, null, 2));
 
   const sections = candidates.map((candidate, idx) => {
     const diffBadge = candidate.diffFromFirst
@@ -230,6 +238,6 @@ export async function writeRehearsalContactSheet(
     `<style>body{font:14px system-ui;background:#14161b;color:#eef;padding:18px;margin:0}h1{margin:0 0 8px}section{margin:18px 0;padding:12px;background:#1e222b;border-radius:8px}h2{margin:0 0 6px;font-size:16px}.meta{display:inline-block;margin-bottom:10px;color:#9fb4d9;font-size:12px}.row{display:flex;flex-wrap:wrap;gap:12px}figure{margin:0;width:280px}img{width:100%;display:block;border-radius:4px;background:#000}figcaption{margin-top:4px;font-size:12px;color:#cfd6e6}.anomalies{margin-top:4px;font-size:11px;color:#f5b971}.missing{height:158px;display:flex;align-items:center;justify-content:center;background:#2b2f3a;color:#f77}</style>` +
     `<h1>${escapeHtml(meta.goal)}</h1><p>Set ${escapeHtml(meta.setId)} · Shot ${escapeHtml(meta.shotId)} · rev ${meta.revision} · mode: ${escapeHtml(meta.mode)}</p>${sections}`;
 
-  await writeFile(contactSheetPath, html, { flag: 'wx' });
+  await writeOwned(contactSheetPath, html);
   return { contactSheetPath, manifestPath };
 }
