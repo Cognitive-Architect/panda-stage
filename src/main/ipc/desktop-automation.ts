@@ -1493,10 +1493,10 @@ export async function startDesktopAutomation(options: {
           reply(failure('STALE_SESSION', 'The requested desktop session is no longer active.'));
           return;
         }
-        readObservationScope(readyWindow, command.session, command.action.expectedRevision, scope => {
+        const beforeRevision = command.action.expectedRevision;
+        readObservationScope(readyWindow, command.session, beforeRevision, scope => {
           if (!scope.ok) { reply(scope); return; }
           if (socket.destroyed) return;
-          const beforeRevision = command.action.expectedRevision;
           dispatch(readyWindow, command, DESKTOP_AUTOMATION_TIMEOUT_MS, async result => {
             if (!result.ok) return result;
             const { directorReceipt, ...data } = result.data;
