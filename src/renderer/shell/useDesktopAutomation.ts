@@ -15,7 +15,7 @@ import { shotStore } from '../stores/shotStore';
 import { timelineUiStore } from '../features/timeline/timelineUiStore';
 import type { GenesisScriptActions } from '../features/shots/GenesisScriptContext';
 import { executeCharacterAppearanceAutomation } from './characterAppearanceAutomation';
-import { executeGenesisScriptCommand } from './desktopAutomationGenesis';
+import { executeGenesisScriptCommand, reconcileGenesisProduction } from './desktopAutomationGenesis';
 import { executeDesktopFlaRaster, executeDesktopFlaSound, executeDesktopFlaSnapshot, executeDesktopFlaSequence } from './desktopAutomationFlaRaster';
 import { executeDesktopResourceCommand } from './desktopAutomationResources';
 import { executeDesktopAssetDelete } from './desktopAutomationAssetDelete';
@@ -156,6 +156,16 @@ export function useDesktopAutomation(state: EditorState): void {
     window.addEventListener('drop', onDragEnd, true);
     window.addEventListener('blur', onBlur);
     const unsubscribe = bridge.onRequest(request => {
+      if (request.command.name === 'production.reconcile') {
+        const actions = latest.current.genesisScript;
+        const send = (result: import('../../shared/desktop-automation-api').DesktopAutomationResult) => {
+          if (!disposed) bridge.respond({ requestId: request.requestId, result });
+        };
+        const unavailable = () => send({ ok: false, code: 'UNAVAILABLE', message: 'Unable to verify the original production receipt.' });
+        if (!actions || Date.now() >= request.deadlineMs) unavailable();
+        else void reconcileGenesisProduction(request, actions).then(send, unavailable);
+        return;
+      }
       if (request.command.name === 'asset.image.read' || request.command.name === 'animation.frame.read' || request.command.name === 'character.appearance.read') {
         const read = request.command.name === 'asset.image.read' ? readDesktopAssetImage(request, request.command, window.pandaStage.assets)
           : request.command.name === 'character.appearance.read' ? readDesktopCharacterAppearance(request, request.command, window.pandaStage.assets)

@@ -567,7 +567,10 @@ const BatchEditSchema = z.discriminatedUnion('name', [...EditSchema.options,
   ShotCreateSchema.extend({ as: LocalNameSchema.optional() }),
   ShotRenameSchema.extend({ shotId: z.union([z.uuid(), z.strictObject({ ref: LocalNameSchema })]) }),
 ]);
+const ReconcileProduction = z.strictObject({ name: z.literal('production.reconcile'),
+  ...Scene, operationId: z.uuid(), generation: z.uuid().optional() });
 export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
+  ReconcileProduction,
   z.object({ name: z.literal('state') }).strict(),
   z.strictObject({ name: z.literal('query'), target: QueryTargetSchema }),
   z.strictObject({ name: z.literal('project.settings'), ...Scene, expectedRevision: TimeMsSchema,
@@ -1040,6 +1043,7 @@ export const DesktopAutomationRendererRequestSchema = z.object({
   flaSequence: DesktopFlaSequenceManifestSchema.optional(),
   flaVideoSessionId: z.uuid().optional(),
   productionOperationId: z.uuid().optional(),
+  productionRecoveryRequestId: z.uuid().optional(),
 }).strict();
 
 export const DesktopAutomationResultSchema = z.discriminatedUnion('ok', [

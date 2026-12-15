@@ -1,3 +1,4 @@
+import type { GenesisScriptCommitResponse } from '../../shared/genesis-script-api';
 import type { DesktopAutomationRendererRequest, DesktopAutomationResult } from '../../shared/desktop-automation-api';
 import type { GenesisScriptActions } from '../features/shots/GenesisScriptContext';
 import { editorProjectStore } from '../stores/EditorProjectStore';
@@ -7,8 +8,48 @@ import { summarizeScriptPlan } from './desktopAutomationCommands';
 const fail = (code: Extract<DesktopAutomationResult, { ok: false }>['code'], message: string): DesktopAutomationResult =>
   ({ ok: false, code, message });
 
+type Recovery = {
+  requestId: string;
+  operationId: string;
+  session: Extract<DesktopAutomationRendererRequest['command'], { name: 'script.apply' }>['session'];
+  token?: string;
+  result?: DesktopAutomationResult;
+};
+// Main dispatches at most one production write at a time. Keep the latest
+// real dispatch, bound to its request and instance, not a second save ledger.
+let lastProduction: Recovery | undefined;
+
+export async function reconcileGenesisProduction(request: DesktopAutomationRendererRequest,
+  actions: GenesisScriptActions): Promise<DesktopAutomationResult> {
+  const { command, productionRecoveryRequestId } = request;
+  const record = lastProduction;
+  const snapshot = editorProjectStore.getSnapshot();
+  if (command.name !== 'production.reconcile' || !productionRecoveryRequestId || !record ||
+      record.requestId !== productionRecoveryRequestId || record.operationId !== command.operationId ||
+      request.sessionId !== command.session.sessionId || record.session.sessionId !== command.session.sessionId ||
+      record.session.projectId !== command.session.projectId || record.session.instanceId !== command.session.instanceId ||
+      snapshot?.project.id !== command.session.projectId || editorProjectStore.getProjectInstanceId() !== command.session.instanceId) {
+    return fail('UNAVAILABLE', 'The original production dispatch is not available in this live Project instance.');
+  }
+  if (!record.result && record.token) await actions.reconcile?.(record.token);
+  return { ok: true, data: { ...(record.result ? { receipt: record.result } : {}) } };
+}
+
 export async function executeGenesisScriptCommand(
   request: DesktopAutomationRendererRequest, actions: GenesisScriptActions, canCommit: () => boolean = () => true,
+): Promise<DesktopAutomationResult> {
+  const { command, productionOperationId } = request;
+  const recovery: Recovery | undefined = command.name === 'script.apply' && productionOperationId ? {
+    requestId: request.requestId, operationId: productionOperationId, session: command.session,
+  } : undefined;
+  if (recovery) lastProduction = recovery;
+  const result = await executeGenesisScript(request, actions, canCommit, recovery);
+  if (recovery && (result.ok || !result.outcomeUnknown)) recovery.result ??= result;
+  return result;
+}
+
+async function executeGenesisScript(
+  request: DesktopAutomationRendererRequest, actions: GenesisScriptActions, canCommit: () => boolean, recovery?: Recovery,
 ): Promise<DesktopAutomationResult> {
   const command = request.command;
   if (command.name !== 'script.plan' && command.name !== 'script.apply') {
@@ -53,23 +94,33 @@ export async function executeGenesisScriptCommand(
     if (command.name !== 'script.apply' || (!existing && !planned?.ok)) return fail('COMMAND_FAILED', 'No valid script plan.');
     if (!canCommit()) return fail(request.productionOperationId ? 'UNAVAILABLE' : 'COMMAND_FAILED',
       'Editor became busy or automation paused while planning. Apply again when idle.');
+    const receipt = (result: GenesisScriptCommitResponse): DesktopAutomationResult => {
+      if (!result.ok) return { ok: false, code: 'COMMAND_FAILED', message: result.message,
+        ...(result.uncertain ? { outcomeUnknown: true } : {}) };
+      const created = new Set(result.createdShotIds);
+      const sharedSceneIds = [...new Set(result.project.shots.flatMap(shot =>
+        created.has(shot.id) && shot.sharedSceneLink ? [shot.sharedSceneLink.sharedSceneId] : []))];
+      return { ok: true, data: { command: command.name, ...(sharedSceneIds.length ? { sharedSceneIds } : {}),
+        ...(planned?.ok ? planned.update ? { update: planned.update } : summarizeScriptPlan(planned.plan, command.includeBindings ? before.project : undefined) : {}),
+        firstShotId: result.firstShotId, createdShotIds: result.createdShotIds,
+        ...(result.changedShotIds ? { changedShotIds: result.changedShotIds } : {}), changed: result.changed !== false, revision: result.savedRevision, dirty: result.changed === false ? before.dirty : false } };
+    };
+    const token = existing ?? (planned?.ok ? planned.token : '');
+    if (recovery) recovery.token = token;
     const result = await actions.commit({
-      ...capture, token: existing ?? (planned?.ok ? planned.token : ''),
-      script: command.script, allowPartialConfirm: command.allowPartialConfirm ?? false, updateSourceId: command.update?.sourceId, sharedBackground: command.sharedBackground,
+      ...capture, token, script: command.script, allowPartialConfirm: command.allowPartialConfirm ?? false,
+      updateSourceId: command.update?.sourceId, sharedBackground: command.sharedBackground,
     }, command.update ? '增量更新剧本' : '剧本布景生成', firstShotId => {
       shotStore.select(firstShotId);
       return true;
-    });
-    if (!result.ok) return { ok: false, code: 'COMMAND_FAILED', message: result.message,
-      ...(result.uncertain ? { outcomeUnknown: true } : {}) };
-    const created = new Set(result.createdShotIds);
-    const sharedSceneIds = [...new Set(result.project.shots.flatMap(shot =>
-      created.has(shot.id) && shot.sharedSceneLink ? [shot.sharedSceneLink.sharedSceneId] : []))];
-    return { ok: true, data: { command: command.name, ...(sharedSceneIds.length ? { sharedSceneIds } : {}),
-      ...(planned?.ok ? planned.update ? { update: planned.update } : summarizeScriptPlan(planned.plan, command.includeBindings ? before.project : undefined) : {}),
-      firstShotId: result.firstShotId, createdShotIds: result.createdShotIds,
-      ...(result.changedShotIds ? { changedShotIds: result.changedShotIds } : {}), changed: result.changed !== false, revision: result.savedRevision, dirty: result.changed === false ? before.dirty : false } };
+    }, recovery ? settled => {
+      if (settled.ok || !settled.uncertain) recovery.result = receipt(settled);
+    } : undefined);
+    return receipt(result);
   } catch (error) {
-    return fail('COMMAND_FAILED', error instanceof Error ? error.message : 'The requested operation failed.');
+    const message = error instanceof Error ? error.message : 'The requested operation failed.';
+    if (recovery?.result) return recovery.result;
+    return recovery?.token ? { ok: false, code: 'COMMAND_FAILED', message, outcomeUnknown: true }
+      : fail('COMMAND_FAILED', message);
   }
 }

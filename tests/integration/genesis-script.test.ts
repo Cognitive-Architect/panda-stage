@@ -16,7 +16,7 @@ import { AutosaveService } from '../../src/main/services/AutosaveService';
 import { RecoveryService } from '../../src/main/services/RecoveryService';
 import { GenesisScriptService } from '../../src/main/services/GenesisScriptService';
 import { ProjectFileSystemService } from '../../src/main/services/ProjectFileSystemService';
-import { executeGenesisScriptCommand } from '../../src/renderer/shell/desktopAutomationGenesis';
+import { executeGenesisScriptCommand, reconcileGenesisProduction } from '../../src/renderer/shell/desktopAutomationGenesis';
 import { createHash, randomUUID } from 'node:crypto';
 import { editorProjectStore, EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { GenesisActorCreationController } from '../../src/renderer/features/characters/createGenesisActor';
@@ -703,8 +703,9 @@ it('retains a detached production receipt across CLI processes without running t
   const controller = new GenesisActorCreationController(editor);
   const actions = {
     plan: async (request: Parameters<GenesisScriptService['plan']>[0]) => scripts.plan(request),
-    commit: (...[request, label, present]: Parameters<import('../../src/renderer/features/shots/GenesisScriptContext').GenesisScriptActions['commit']>) =>
-      controller.startScript(request, sync, value => scripts.commit(value), label, present),
+    reconcile: (token: string) => controller.query(token),
+    commit: (...[request, label, present, settled]: Parameters<import('../../src/renderer/features/shots/GenesisScriptContext').GenesisScriptActions['commit']>) =>
+      controller.startScript(request, sync, value => scripts.commit(value), label, present, undefined, settled),
     preview: () => false,
   };
   const ipc = Object.assign(new EventEmitter(), { handle() {}, removeHandler() {} });
@@ -713,7 +714,12 @@ it('retains a detached production receipt across CLI processes without running t
   const sender = { id: 11, mainFrame: senderFrame, isLoadingMainFrame: () => false,
     send: (channel: string, raw: unknown) => {
       expect(channel).toBe(IPC_CHANNELS.DESKTOP_AUTOMATION_REQUEST);
-      requests.push(raw);
+      const request = DesktopAutomationRendererRequestSchema.parse(raw);
+      if (request.command.name === 'production.reconcile') {
+        void reconcileGenesisProduction(request, actions).then(result => {
+          ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, { requestId: request.requestId, result });
+        });
+      } else requests.push(raw);
     } };
   const cli = path.resolve('scripts/panda-live.cjs');
   const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, userData: directory, cliFile: cli,
@@ -851,6 +857,28 @@ it('retains a detached production receipt across CLI processes without running t
       stdout: expect.stringContaining('UNAVAILABLE'),
     });
     expect(requests).toHaveLength(settledCount + 1);
+    expect(await run('production.reconcile', interrupted)).toMatchObject({ ok: true, data: { status: 'unknown' } });
+    expect(editor.getSnapshot()!.revision).toBe(next.expectedRevision);
+    // The original dispatch later reaches formal save, but its IPC response is
+    // deliberately not sent back to the socket broker.
+    const landed = await executeGenesisScriptCommand(second, actions);
+    expect(landed).toMatchObject({ ok: true, data: { revision: next.expectedRevision + 1 } });
+    expect(await run('production.reconcile', interrupted)).toMatchObject({
+      ok: true, data: { status: 'completed', result: { ok: true, data: { revision: next.expectedRevision + 1 } } },
+    });
+    expect(await submitFile()).toMatchObject({ ok: true, data: { status: 'completed' } });
+    expect(editor.getSnapshot()!.project.shots.filter(shot => shot.name === '长稿')).toHaveLength(1);
+    expect(requests).toHaveLength(settledCount + 1);
+    // A settled failure is not a save; it unlocks only after the same
+    // dispatch's actual formal result is available to recovery.
+    const failed = { session, generation: archive.data.generation, operationId: randomUUID() };
+    await run('production.submit', { ...failed, expectedRevision: next.expectedRevision + 1, script: '镜头：不会创建\n模板：没有此模板' });
+    const failRequest = DesktopAutomationRendererRequestSchema.parse(requests.at(-1));
+    ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, { requestId: failRequest.requestId,
+      result: { ok: false, code: 'TIMEOUT', outcomeUnknown: true, message: 'No response before timeout.' } });
+    expect(await executeGenesisScriptCommand(failRequest, actions)).toMatchObject({ ok: false });
+    expect(await run('production.reconcile', failed)).toMatchObject({ ok: true, data: { status: 'failed' } });
+    expect(editor.getSnapshot()!.revision).toBe(next.expectedRevision + 1);
   } finally { close(); editor.clear(); }
 });
 

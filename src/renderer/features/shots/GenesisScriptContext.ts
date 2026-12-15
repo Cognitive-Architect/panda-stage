@@ -13,6 +13,7 @@ export interface GenesisScriptActions {
   commit(request: GenesisScriptCommitRequest, label: string,
     present: (shotId: string, project: Project) => boolean,
     settled?: (response: GenesisScriptCommitResponse) => void): Promise<GenesisScriptCommitResponse>;
+  reconcile?(token: string): Promise<void>;
   chooseAppearance?(request: ProjectResourceImportChooseRequest): Promise<ProjectResourceImportChooseResponse>;
   applyAppearance?(request: ExternalAppearanceApplyRequest): Promise<ExternalAppearanceApplyResponse>;
   restoreAsset?(request: GenesisRestoreRequest): Promise<GenesisRestoreResponse>;

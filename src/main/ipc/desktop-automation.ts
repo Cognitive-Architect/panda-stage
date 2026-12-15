@@ -5,7 +5,7 @@ import { createServer, type Socket } from 'node:net';
 import path from 'node:path';
 import type { BrowserWindow, IpcMain, IpcMainEvent, IpcMainInvokeEvent } from 'electron';
 import {
-  DesktopExportCommandSchema, DesktopFrameObservationCommandSchema, DESKTOP_AUTOMATION_MAX_REQUEST_BYTES, DESKTOP_AUTOMATION_PROTOCOL, DESKTOP_AUTOMATION_TIMEOUT_MS,
+  DesktopExportCommandSchema, DesktopFrameObservationCommandSchema, DesktopAutomationResultSchema, DESKTOP_AUTOMATION_MAX_REQUEST_BYTES, DESKTOP_AUTOMATION_PROTOCOL, DESKTOP_AUTOMATION_TIMEOUT_MS,
   DesktopAutomationImportGrantSchema, DesktopAutomationAvailabilityContextSchema, DesktopAutomationSocketCommandSchema, DesktopAutomationRendererResponseSchema,
   DesktopAutomationSocketRequestSchema, type DesktopAutomationAvailabilityContext, type DesktopAutomationRendererRequest,
   type DesktopAutomationResult, type DesktopAutomationStatus, type DesktopFlaSequenceManifest,
@@ -37,6 +37,8 @@ type ScriptApplyCommand = Extract<DesktopAutomationRendererRequest['command'], {
 type ProductionReceipt = {
   signature: string;
   generation?: string;
+  lastRequestId?: string;
+  lastExpectedRevision?: number;
   session: ScriptApplyCommand['session'];
   revision: number;
   stagedDigest?: string;
@@ -87,7 +89,7 @@ function commandAvailability(name: string, context: EditorAvailability, flaAvail
   if (discoveryNames.has(name)) return { status: 'available' };
   if (name === 'production.archive') return { status: 'conditional', reason: 'PRODUCTION_GENERATION_REQUIRED' };
   if (name === 'production.stage') return { status: 'conditional', reason: 'PRODUCTION_UPLOAD_REQUIRED' };
-  if (name === 'production.status' || name === 'production.cancel') return { status: 'conditional', reason: 'PRODUCTION_OPERATION_REQUIRED' };
+  if (name === 'production.status' || name === 'production.cancel' || name === 'production.reconcile') return { status: 'conditional', reason: 'PRODUCTION_OPERATION_REQUIRED' };
   if (isLibraryCommand(name)) return name === 'library.preview' && !libraryPreviewAvailable
     ? { status: 'blocked', reason: 'THUMBNAIL_PROCESSOR_UNAVAILABLE' }
     : { status: 'conditional', reason: name === 'library.search' ? 'EXPLICIT_ROOTS_REQUIRED' : 'IMAGE_CANDIDATES_REQUIRED' };
@@ -299,8 +301,10 @@ export async function startDesktopAutomation(options: {
       ...(job.steps ? { steps: job.steps } : {}), ...(result ? { result } : {}) } };
   }
 
-  function runProduction(target: BrowserWindow, operationId: string, command: ScriptApplyCommand, onComplete: (result: DesktopAutomationResult) => void) {
+  function runProduction(target: BrowserWindow, operationId: string, command: ScriptApplyCommand, job: ProductionReceipt, onComplete: (result: DesktopAutomationResult) => void) {
     const requestId = randomUUID();
+    job.lastRequestId = requestId;
+    job.lastExpectedRevision = command.expectedRevision;
     const deadlineMs = Date.now() + PRODUCTION_SCRIPT_TIMEOUT_MS;
     const timer = setTimeout(() => complete(requestId, {
       ok: false, code: 'TIMEOUT', outcomeUnknown: true,
@@ -394,7 +398,7 @@ export async function startDesktopAutomation(options: {
         steps.push(step);
         const command: ScriptApplyCommand = { name: 'script.apply', session: job.session,
           expectedRevision: revision, script: unit.script, allowPartialConfirm: unit.allowPartialConfirm };
-        runProduction(target, operationId, command, result => {
+        runProduction(target, operationId, command, job, result => {
           if (result.ok) {
             const actual = result.data.revision;
             if (typeof actual !== 'number' || !Number.isSafeInteger(actual) || actual < revision) {
@@ -641,7 +645,7 @@ export async function startDesktopAutomation(options: {
           status: upload.chunks.length === count ? 'ready' : 'uploading' } });
         return;
       }
-      if (command.name === 'production.submit' || command.name === 'production.status' || command.name === 'production.cancel') {
+      if (command.name === 'production.submit' || command.name === 'production.status' || command.name === 'production.cancel' || command.name === 'production.reconcile') {
         if (command.session.sessionId !== sessionId) {
           reply(failure('STALE_SESSION', 'The requested desktop session is no longer active.'));
           return;
@@ -654,6 +658,52 @@ export async function startDesktopAutomation(options: {
         const prior = production.get(key);
         if (prior && !sameProductionSession(prior.session, command.session)) {
           reply(failure('NOT_FOUND', 'Production receipt not found in this Project instance.'));
+          return;
+        }
+        if (command.name === 'production.reconcile') {
+          if (!prior) { reply(failure('NOT_FOUND', 'Production receipt not found.')); return; }
+          const original = prior.result;
+          if (!original || original.ok || !original.outcomeUnknown || !prior.lastRequestId) {
+            reply(describeProduction(command.operationId, prior));
+            return;
+          }
+          if (!readyWindow) { reply(failure('UNAVAILABLE', 'The original editor is unavailable.')); return; }
+          const operationId = command.operationId;
+          dispatch(readyWindow, command, 18_000, observed => {
+            if (prior.result !== original) return describeProduction(operationId, prior);
+            const check = observed.ok ? DesktopAutomationResultSchema.safeParse(observed.data.receipt) : undefined;
+            if (!check?.success || (!check.data.ok && check.data.outcomeUnknown)) return describeProduction(operationId, prior);
+            const settled = check.data;
+            const lower = prior.lastExpectedRevision ?? prior.revision;
+            if (settled.ok && settled.data.revision !== lower && settled.data.revision !== lower + 1) {
+              return describeProduction(operationId, prior);
+            }
+            const step = prior.steps?.find(entry => entry.status === 'unknown');
+            if (step) {
+              if (settled.ok) {
+                step.status = isPartialProduction(settled) ? 'partial' : 'succeeded';
+                step.revision = settled.data.revision as number;
+                step.shotIds = Array.isArray(settled.data.createdShotIds)
+                  ? settled.data.createdShotIds.filter((id): id is string => typeof id === 'string') : [];
+                const rows = unitDetails(settled.data);
+                if (rows.length) {
+                  prior.unitDetails?.set(step.id, rows);
+                  step.detailCount = rows.length;
+                }
+                delete step.code;
+                delete step.message;
+              } else {
+                step.status = 'failed';
+                step.code = settled.code;
+                step.message = settled.message;
+              }
+            }
+            prior.result = prior.steps?.some(entry => entry.status === 'succeeded' || entry.status === 'partial')
+              ? { ok: true, data: { hasIssues: prior.steps.some(entry => entry.status !== 'succeeded'),
+                revision: Math.max(prior.revision, ...prior.steps.map(entry => entry.revision ?? prior.revision)) } }
+              : settled;
+            return describeProduction(operationId, prior);
+          }, undefined, prior.lastRequestId);
           return;
         }
         if (command.name === 'production.status' || command.name === 'production.cancel') {
@@ -747,7 +797,7 @@ export async function startDesktopAutomation(options: {
         production.set(key, receipt);
         if (typeof input === 'string') {
           const script: ScriptApplyCommand = { ...params, script: input, name: 'script.apply' };
-          runProduction(readyWindow, operationId, script, value => { receipt.result = value; });
+          runProduction(readyWindow, operationId, script, receipt, value => { receipt.result = value; });
         } else if (units) runProductionUnits(readyWindow, operationId, units, receipt);
         reply(describeProduction(operationId, receipt));
         return;
@@ -938,7 +988,8 @@ export async function startDesktopAutomation(options: {
 
       function dispatch(target: BrowserWindow, command: DesktopAutomationRendererRequest['command'],
         timeoutMs = DESKTOP_AUTOMATION_TIMEOUT_MS,
-        projectResult?: (result: DesktopAutomationResult) => DesktopAutomationResult, flaSequence?: DesktopFlaSequenceManifest): void {
+        projectResult?: (result: DesktopAutomationResult) => DesktopAutomationResult, flaSequence?: DesktopFlaSequenceManifest,
+        productionRecoveryRequestId?: string): void {
         const requestId = randomUUID();
         const deadlineMs = Date.now() + timeoutMs;
         const timer = setTimeout(() => complete(requestId, command.name === 'asset.delete'
@@ -953,6 +1004,7 @@ export async function startDesktopAutomation(options: {
         try {
           target.webContents.send(IPC_CHANNELS.DESKTOP_AUTOMATION_REQUEST, {
             requestId, sessionId, deadlineMs, appVersion: options.appVersion, command, ...(flaSequence ? { flaSequence } : {}),
+            ...(productionRecoveryRequestId ? { productionRecoveryRequestId } : {}),
           });
         } catch {
           complete(requestId, failure('UNAVAILABLE', 'The desktop editor window closed.'));
