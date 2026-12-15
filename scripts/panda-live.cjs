@@ -139,14 +139,72 @@ function withBoundProject(request, bound) {
   return { ...request, session: bound.session, expectedRevision: bound.revision };
 }
 
+const watchedReceiptCommands = new Set(['job.status', 'production.status']);
+const activeReceiptStatuses = new Set(['pending', 'running', 'cancelling']);
+const settledReceiptStatuses = new Set(['completed', 'failed', 'cancelled', 'partial', 'unknown']);
+
+function receiptWatcher(descriptor, command, id, intervalMs, timeoutMs, emit, release) {
+  const transport = streamTransport(descriptor);
+  let paused, deadline, stopped = false, last;
+  function stop() {
+    if (stopped) return;
+    stopped = true;
+    clearTimeout(paused);
+    clearTimeout(deadline);
+    transport.close();
+    release();
+  }
+  async function notify(state, result) {
+    if (stopped) return;
+    if (state !== 'progress') stop();
+    await emit({ id, event: 'receipt', state, result });
+  }
+  async function poll() {
+    try {
+      const { result } = await transport.send(command, false);
+      if (stopped) return;
+      const status = result.data?.status;
+      if (!result.ok) return await notify('unavailable', result);
+      if (settledReceiptStatuses.has(status)) return await notify('settled', result);
+      if (!activeReceiptStatuses.has(status)) return await notify('unavailable', { ok: false, code: 'UNAVAILABLE',
+        message: 'Unrecognized formal receipt state. Read its status directly before deciding on recovery.' });
+      const snapshot = JSON.stringify(result);
+      if (snapshot !== last) {
+        last = snapshot;
+        await notify('progress', result);
+      }
+      if (!stopped) paused = setTimeout(() => void poll(), intervalMs);
+    } catch {
+      if (stopped) return;
+      await notify('unavailable', { ok: false, code: 'UNAVAILABLE',
+        message: 'Could not read the original receipt. Verify its status or reconcile; no operation was repeated.' }).catch(stop);
+    }
+  }
+  return {
+    start() {
+      deadline = setTimeout(() => {
+        // Stop observation even if a poll or stdout write is still in flight.
+        stop();
+        void emit({ id, event: 'receipt', state: 'expired', result: { ok: false, code: 'TIMEOUT',
+          message: 'The local watch ended. The formal job was not stopped; read its current status.' } }).catch(() => undefined);
+      }, timeoutMs);
+      void poll();
+    },
+    stop,
+  };
+}
+
 async function runStream(descriptor, findSessions, input, output, startupTiming) {
   let transport = streamTransport(descriptor);
+  const watches = new Map();
+  function stopWatches() { for (const watch of watches.values()) watch.stop(); }
   let needsRebind = false;
   let bound;
   let first = true;
   async function recovery() {
     needsRebind = true;
     bound = undefined;
+    stopWatches();
     transport.close();
     try {
       const sessions = (await findSessions()).map(session => session.info);
@@ -167,6 +225,7 @@ async function runStream(descriptor, findSessions, input, output, startupTiming)
       if (answer.result.ok && adopt?.(answer.result.data)) {
         transport.close();
         transport = candidate;
+        descriptor = selected.descriptor;
         needsRebind = false;
       }
       return selectionDiscoveryMs === undefined ? answer : { ...answer, timing: { ...answer.timing, selectionDiscoveryMs } };
@@ -178,7 +237,7 @@ async function runStream(descriptor, findSessions, input, output, startupTiming)
   }
   try {
     for await (const line of streamLines(input)) {
-      let id = null, response;
+      let id = null, response, startWatch;
       try {
         const parsed = JSON.parse(line);
         if (parsed && typeof parsed.id === 'string' && parsed.id.length <= 128) id = parsed.id;
@@ -191,7 +250,32 @@ async function runStream(descriptor, findSessions, input, output, startupTiming)
         const request = parsed.command;
         const isBind = request.name === 'bind';
         let answer;
-        if (request.name === 'sessions') {
+        if (watches.has(id)) throw new Error('The request ID is already used by an active watch.');
+        if (request.name === 'watch') {
+          const { status, intervalMs = 500, timeoutMs = 300_000 } = request;
+          if (parsed.useBoundProject || !watchedReceiptCommands.has(status?.name) ||
+              (status.name === 'production.status' && 'unit' in status) ||
+              Object.keys(request).some(key => !['name', 'status', 'intervalMs', 'timeoutMs'].includes(key)) ||
+              !Number.isSafeInteger(intervalMs) || intervalMs < 250 || intervalMs > 10_000 ||
+              !Number.isSafeInteger(timeoutMs) || timeoutMs < 1_000 || timeoutMs > 1_800_000) {
+            throw new Error('watch accepts a formal job.status or production.status summary, intervalMs 250–10000, timeoutMs 1000–1800000.');
+          }
+          if (needsRebind) answer = { result: { ok: false, code: 'SESSION_REQUIRED', message: 'Verify then bind the intended session before watching.' } };
+          else if (watches.size >= 4) answer = { result: { ok: false, code: 'UNAVAILABLE', message: 'At most four receipt watches may be active.' } };
+          else {
+            const watch = receiptWatcher(descriptor, status, id, intervalMs, timeoutMs, frame => writeResult(output, frame), () => watches.delete(id));
+            watches.set(id, watch);
+            startWatch = watch.start;
+            answer = { result: { ok: true, data: { watching: id } } };
+          }
+        } else if (request.name === 'unwatch') {
+          if (parsed.useBoundProject || Object.keys(request).length !== 2 || typeof request.watchId !== 'string') {
+            throw new Error('unwatch requires a watchId and never cancels the formal job.');
+          }
+          const watch = watches.get(request.watchId);
+          watch?.stop();
+          answer = { result: { ok: true, data: { released: Boolean(watch) } } };
+        } else if (request.name === 'sessions') {
           if (parsed.useBoundProject || Object.keys(request).length !== 1) throw new Error('sessions takes no parameters.');
           answer = { result: { ok: true, data: { sessions: (await findSessions()).map(session => session.info) } } };
         } else if (request.name === 'inspect-session') {
@@ -249,7 +333,10 @@ async function runStream(descriptor, findSessions, input, output, startupTiming)
                 (request.sessionId !== undefined && actual.session.sessionId !== request.sessionId) ||
                 !Number.isSafeInteger(actual?.revision)) {
               answer.result = { ok: false, code: 'STALE_SESSION', message: 'The selected Project instance is not active.' };
-            } else bound = { session: actual.session, revision: actual.revision };
+            } else {
+              stopWatches();
+              bound = { session: actual.session, revision: actual.revision };
+            }
           } else if (bound && parsed.useBoundProject) {
             if (answer.result.code === 'STALE_SESSION' || answer.result.code === 'REVISION_CONFLICT' || answer.result.outcomeUnknown) bound = undefined;
             else if (answer.result.ok && Number.isSafeInteger(answer.result.data?.revision)) bound.revision = answer.result.data.revision;
@@ -262,8 +349,10 @@ async function runStream(descriptor, findSessions, input, output, startupTiming)
       }
       first = false;
       await writeResult(output, response);
+      startWatch?.();
     }
   } finally {
+    stopWatches();
     transport.close();
   }
   return 0;

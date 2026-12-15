@@ -91,17 +91,20 @@ it('keeps a correlated CLI connection, refreshes bound revisions and refuses to 
   }
 });
 
-async function openWire(dir: string, dispatch: (request: DesktopAutomationRendererRequest) => DesktopAutomationResult | undefined) {
+async function openWire(dir: string, dispatch: (request: DesktopAutomationRendererRequest) => DesktopAutomationResult | Promise<DesktopAutomationResult> | undefined,
+  exportJobs?: NonNullable<Parameters<typeof startDesktopAutomation>[0]['exportJobs']>) {
   const prior = await readdir(dir);
   const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
   const senderFrame = { routingId: 3 };
   const sender = { id: 7, mainFrame: senderFrame, isLoadingMainFrame: () => false, send: (_channel: string, raw: unknown) => {
     const request = DesktopAutomationRendererRequestSchema.parse(raw);
     const result = dispatch(request);
-    if (result) ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, { requestId: request.requestId, result });
+    if (result) void Promise.resolve(result).then(result => ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE,
+      { sender, senderFrame }, { requestId: request.requestId, result }));
   } };
   const stop = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, cliFile: path.resolve('scripts/panda-live.cjs'),
-    userData: dir, appVersion: 'stream-test', getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow });
+    userData: dir, appVersion: 'stream-test', exportJobs,
+    getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow });
   const filename = (await readdir(dir)).find(file => !prior.includes(file))!;
   return { stop, file: path.join(dir, filename), sessionId: filename.slice('desktop-automation-'.length, -'.json'.length) };
 }
@@ -109,16 +112,24 @@ async function openWire(dir: string, dispatch: (request: DesktopAutomationRender
 function startClient(file: string) {
   const child = spawn(process.execPath, [path.resolve('scripts/panda-live.cjs'), '--session-file', file, 'stream'], { stdio: ['pipe', 'pipe', 'ignore'] });
   const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  const events: unknown[] = [];
+  async function read() {
+    const line = await lines.next();
+    if (line.done) throw new Error('CLI closed before returning the response.');
+    return JSON.parse(line.value);
+  }
   return {
     async send(command: object, useBoundProject = false, timings = false) {
       const id = randomUUID();
       child.stdin.write(JSON.stringify({ id, command, useBoundProject, timings }) + '\n');
-      const line = await lines.next();
-      if (line.done) throw new Error('CLI closed before returning the response.');
-      const response = JSON.parse(line.value);
-      expect(response.id).toBe(id);
-      return response;
+      for (;;) {
+        const response = await read();
+        if (response.event) { events.push(response); continue; }
+        expect(response.id).toBe(id);
+        return response;
+      }
     },
+    event: async () => events.shift() ?? read(),
     stop: () => child.kill(),
   };
 }
@@ -287,6 +298,85 @@ it('resumes harmless reads on the same live descriptor after an idle connection 
   } finally {
     client.stop();
     await new Promise<void>(resolve => server.close(() => resolve()));
+    await rm(dir, { force: true, recursive: true });
+  }
+});
+
+it('sends correlated changes from formal receipt reads without blocking foreground commands or replaying any write', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-stream-watch-'));
+  const jobId = randomUUID(), failedId = randomUUID(), ongoingId = randomUUID(), projectId = randomUUID();
+  let polls = 0;
+  const formalRequest = vi.fn(() => { throw new Error('The watcher must not start a job.'); });
+  const inspect: NonNullable<Parameters<typeof startDesktopAutomation>[0]['exportJobs']>['inspect'] = command => {
+    if (command.name !== 'job.status') throw new Error('The watcher must not mutate a job.');
+    if (command.jobId === failedId) return { ok: true, data: { jobId: failedId, status: 'failed', error: 'Native test job failed' } };
+    if (command.jobId === ongoingId) return { ok: true, data: { jobId: ongoingId, status: 'running', phase: 'rendering' } };
+    if (++polls < 3) return { ok: true, data: { jobId, status: 'running', completedFrames: 4, totalFrames: 8 } };
+    return { ok: true, data: { jobId, status: 'completed', completedFrames: 8, totalFrames: 8 } };
+  };
+  const wire = await openWire(dir, () => { throw new Error('The watcher must only query Main.'); }, {
+    request: formalRequest, inspect, has: () => false, whenCopySettled: () => undefined,
+    whenPrepared: () => undefined, whenExportSettled: async () => {},
+  });
+  const client = startClient(wire.file);
+  const watch = (id: string) => client.send({ name: 'watch', status: { name: 'job.status', jobId: id }, intervalMs: 250, timeoutMs: 1_000 });
+  try {
+    expect((await client.send({ name: 'watch', status: { name: 'job.cancel', jobId } })).result)
+      .toMatchObject({ ok: false, code: 'CLI_ERROR' });
+    const { id } = await watch(jobId);
+    expect(await client.event()).toMatchObject({ id, event: 'receipt', state: 'progress',
+      result: { ok: true, data: { status: 'running', completedFrames: 4, totalFrames: 8 } } });
+    const identity = await client.send({ name: 'session.info' });
+    expect(identity.id).not.toBe(id);
+    expect(identity.result).toMatchObject({ ok: true, data: { sessionId: wire.sessionId } });
+    expect(await client.event()).toMatchObject({ id, event: 'receipt', state: 'settled',
+      result: { ok: true, data: { status: 'completed', completedFrames: 8 } } });
+    expect(polls).toBe(3);
+    expect((await client.send({ name: 'unwatch', watchId: id })).result.data).toEqual({ released: false });
+
+    const failed = await watch(failedId);
+    expect(await client.event()).toMatchObject({ id: failed.id, state: 'settled',
+      result: { data: { status: 'failed', error: 'Native test job failed' } } });
+    const missing = await client.send({ name: 'watch', status: { name: 'production.status', operationId: randomUUID(),
+      session: { sessionId: wire.sessionId, projectId, instanceId: 1 } } });
+    expect(await client.event()).toMatchObject({ id: missing.id, state: 'unavailable', result: { ok: false, code: 'NOT_FOUND' } });
+    const active = await watch(ongoingId);
+    expect(await client.event()).toMatchObject({ id: active.id, state: 'progress' });
+    expect((await client.send({ name: 'unwatch', watchId: active.id })).result.data).toEqual({ released: true });
+    const expired = await watch(ongoingId);
+    expect(await client.event()).toMatchObject({ id: expired.id, state: 'progress' });
+    expect(await client.event()).toMatchObject({ id: expired.id, state: 'expired', result: { ok: false, code: 'TIMEOUT' } });
+    expect(formalRequest).not.toHaveBeenCalled();
+  } finally {
+    client.stop();
+    wire.stop();
+    await rm(dir, { force: true, recursive: true });
+  }
+});
+
+it('reports a settled formal production receipt issued once by Main without re-submitting the script', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-stream-production-watch-'));
+  const projectId = randomUUID(), operationId = randomUUID();
+  let submissions = 0, finish: ((result: DesktopAutomationResult) => void) | undefined;
+  const wire = await openWire(dir, request => {
+    if (request.command.name !== 'script.apply') throw new Error('Unexpected editor request while observing production.');
+    submissions++;
+    return new Promise(resolve => { finish = resolve; });
+  });
+  const client = startClient(wire.file);
+  try {
+    const session = { sessionId: wire.sessionId, projectId, instanceId: 1 };
+    expect((await client.send({ name: 'production.submit', operationId, session, expectedRevision: 4,
+      script: '镜头：观察回执' })).result).toMatchObject({ ok: true, data: { status: 'running', operationId } });
+    const { id } = await client.send({ name: 'watch', status: { name: 'production.status', operationId, session }, intervalMs: 250 });
+    expect(await client.event()).toMatchObject({ id, state: 'progress', result: { data: { status: 'running', operationId } } });
+    finish?.({ ok: true, data: { revision: 5, editorSynced: true } });
+    expect(await client.event()).toMatchObject({ id, state: 'settled',
+      result: { data: { status: 'completed', operationId, result: { data: { revision: 5, editorSynced: true } } } } });
+    expect(submissions).toBe(1);
+  } finally {
+    client.stop();
+    wire.stop();
     await rm(dir, { force: true, recursive: true });
   }
 });
