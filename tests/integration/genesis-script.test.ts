@@ -803,8 +803,13 @@ it('retains a detached production receipt across CLI processes without running t
       stdout: expect.stringContaining('INVALID_REQUEST'),
     });
     const upload = { ...interrupted, digest, count: Math.ceil(scriptBytes.length / (24 * 1024)), index: 0, chunk: scriptBytes.subarray(0, 24 * 1024).toString('base64') };
-    expect(await run('production.stage', upload)).toMatchObject({ ok: true, data: { status: 'uploading', received: 1 } });
-    expect(await run('production.stage', upload)).toMatchObject({ ok: true, data: { status: 'uploading', received: 1 } });
+    // A base64 chunk can fit the socket protocol but exceed Windows argv.
+    const chunkFile = path.join(directory, 'chunk-params.json');
+    await writeFile(chunkFile, JSON.stringify(upload));
+    const stageChunk = async () => JSON.parse((await promisify(execFile)(process.execPath,
+      [cli, '--session-dir', directory, 'production.stage', '--params-file', chunkFile])).stdout);
+    expect(await stageChunk()).toMatchObject({ ok: true, data: { status: 'uploading', received: 1 } });
+    expect(await stageChunk()).toMatchObject({ ok: true, data: { status: 'uploading', received: 1 } });
     expect(requests).toHaveLength(settledCount);
     const file = path.join(directory, 'large-params.json');
     await writeFile(file, JSON.stringify(next));
