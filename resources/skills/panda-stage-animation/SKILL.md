@@ -53,3 +53,5 @@ For visual reads listed in `capabilities.cliImageOutput`, put `--image-dir <exis
 - 独立音乐和音效用 `audio.edit` 的 rename、reset-trim。audio.batch.plan/apply 支持分项 rename、move，检查 clampedCount 后再决定是否允许截限。
 - 查 assembly 后用 character.definition.edit 调整 default.transform、复合角色的 body.placement 和 head.set（null 解除），绑定头部后用 head.intensity。单换头图选 character-head，保留枢轴。
 - 跨镜头图层换源用 `c02.batch.plan` 预览 replace-layer-source，图片、视频、动画（含 Graphic）按同类目标替换。核对依赖、源范围、覆盖变化和 skipped，再用 c02.batch 提交。也支持批量变换、属性和 SHOT/SOURCE 键值。
+
+- `script.plan` / `script.apply` 的 `script` 也接受 `{"version":1,"shots":[{"name":"开场","durationMs":3000,"cast":[{"name":"李四","appearance":"image"}],"dialogue":[{"key":"hello","speaker":"李四","text":"早啊。"}],"beats":[{"dialogue":"hello","action":"淡入"}]}]}`。可按镜头加 `background`、`props`、`template`；节拍可引用本镜头的对白 key，或用 `atMs` 指定镜头时间；动作、可选 `parameters` 沿用正式剧本词汇。预览返回正式候选镜头 ID 与 planToken，确认请提交同一份结构和 token。它仍走 Genesis 正式事务，保留原文本接口、短请求大小与原有确认保护。

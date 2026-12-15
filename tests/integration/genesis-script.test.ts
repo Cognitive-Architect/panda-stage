@@ -1,4 +1,4 @@
-import { mkdtemp, readdir, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, expect, it } from 'vitest';
@@ -15,6 +15,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { editorProjectStore, EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { GenesisActorCreationController } from '../../src/renderer/features/characters/createGenesisActor';
 import { GenesisScriptPlanRequestSchema } from '../../src/shared/genesis-script-api';
+import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
 
 const TWO_SHOTS = `镜头：排练开场
 背景：排练室
@@ -614,4 +615,45 @@ it('keeps invalid quick rows addressable through IPC without staging them or cha
   })] });
   expect(saved.characters).toEqual([]);
   expect(await readdir(path.join(root, 'assets'))).toEqual([]);
+});
+
+it('turns a structured script into saved editable shots through the existing Genesis transaction', async () => {
+  const { root, scripts, sync, editor } = await harness(undefined, false, editorProjectStore);
+  try {
+    const controller = new GenesisActorCreationController(editor);
+    const actions = {
+      plan: async (request: Parameters<GenesisScriptService['plan']>[0]) => scripts.plan(request),
+      commit: (...[request, label, present]: Parameters<import('../../src/renderer/features/shots/GenesisScriptContext').GenesisScriptActions['commit']>) =>
+        controller.startScript(request, sync, value => scripts.commit(value), label, present),
+      preview: () => false,
+    };
+    const before = editor.getSnapshot()!;
+    const sessionId = randomUUID();
+    const session = { sessionId, projectId: before.project.id, instanceId: editor.getProjectInstanceId()! };
+    const script = { version: 1, shots: [{
+      name: '车站', durationMs: 2300, cast: [{ name: '旅人', appearance: 'image' }],
+      dialogue: [{ key: 'greeting', speaker: '旅人', text: '到站了。' }],
+      beats: [{ dialogue: 'greeting', action: '淡入' }],
+    }] };
+    const run = (command: object) => executeGenesisScriptCommand(DesktopAutomationRendererRequestSchema.parse({
+      requestId: randomUUID(), appVersion: 'test', deadlineMs: Date.now() + 10000,
+      sessionId, command: { session, script, ...command },
+    }), actions);
+    const preview = await run({ name: 'script.plan', dialogueDurationByOrdinal: { '1': 800 } });
+    if (!preview.ok) throw new Error(preview.message);
+    expect(preview.data).toMatchObject({ applicableBlockCount: 1, scheduledDialogueCount: 1, readyPerformanceCount: 1, changed: false });
+    expect(editor.getSnapshot()).toBe(before);
+    expect(await readdir(path.join(root, 'assets'))).toEqual([]);
+    const applied = await run({ name: 'script.apply', planToken: preview.data.planToken });
+    expect(applied).toMatchObject({ ok: true, data: { createdShotIds: preview.data.createdShotIds, changed: true } });
+    const current = editor.getSnapshot()!.project;
+    expect(current.shots.find(shot => shot.name === '车站')).toMatchObject({
+      durationMs: 2300, dialogues: [{ text: '到站了。' }],
+    });
+    expect(JSON.parse(await readFile(path.join(root, 'project.json'), 'utf8')).shots)
+      .toEqual(current.shots);
+    expect(editor.history.getSnapshot().undoCount).toBe(1);
+    expect(editor.undo()).toBe(true);
+    expect(editor.getSnapshot()!.project.shots).toEqual(before.project.shots);
+  } finally { editor.clear(); }
 });
