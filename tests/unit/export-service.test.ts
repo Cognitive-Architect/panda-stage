@@ -669,6 +669,26 @@ describe('ExportService', () => {
     renderer.requests.length = 0;
     await repeat('/third.mp4', changed);
     expect(renderer.requests.map(r => r.frameIndex)).toEqual([0, 3, 4, 5]);
+
+    const discreteSecond = { ...second, camera: undefined, timelineEvents: [{
+      id: '50000000-0000-4000-8000-000000000098', layerId: second.layers[0]!.id,
+      type: 'visibility' as const, startMs: 42, endMs: 42, visible: false,
+    }] };
+    const renderTwo = (name: string, nextShot = discreteSecond) => service.startFormalExport({ media: images,
+      candidate: { ...input.candidate, project: { ...project, shots: [first, nextShot] },
+        outputIntent: { ...input.candidate.outputIntent, targetPath: name } },
+    } as unknown as FrozenExportInput, async () => undefined).completion;
+    renderer.requests.length = 0;
+    await renderTwo('/discrete.mp4');
+    expect(renderer.requests.map(r => r.frameIndex)).toEqual([3, 5]);
+    renderer.requests.length = 0;
+    expect(await renderTwo('/discrete-repeat.mp4')).toMatchObject({
+      completedFrames: 6, render: { reusedVisualFrames: 6 },
+    });
+    expect(renderer.requests).toEqual([]);
+    const editedSecond = { ...discreteSecond, layers: discreteSecond.layers.map(layer => ({ ...layer, x: layer.x + 10 })) };
+    await renderTwo('/discrete-edited.mp4', editedSecond);
+    expect(renderer.requests.map(r => r.frameIndex)).toEqual([3, 5]);
   });
 
   it('bounds the raw sink at two 720p frames while consuming in capture order', async () => {

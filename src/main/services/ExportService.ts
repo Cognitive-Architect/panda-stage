@@ -1,6 +1,6 @@
 import { ExportReplacementRecoveryError } from './FileSystemService';
 import { readFrozenMediaBytes } from './ExportPreparationService';
-import { findFrozenStillShots, frozenStillKeys } from './export-still-shot';
+import { ExportVisualCache, prepareFrozenVisualReuse } from './export-still-shot';
 import { PassThrough, type Readable } from 'node:stream';
 import { randomUUID } from 'node:crypto';
 import { copyFile, link, lstat, mkdir, mkdtemp, open, opendir, rename, rm, rmdir, unlink, writeFile } from 'node:fs/promises';
@@ -220,8 +220,7 @@ export class ExportService {
   private readonly completedOutputPaths = new Map<string, string>();
   private readonly listeners = new Set<JobListener>();
   private activeJob: ActiveJob | null = null;
-  // One verified raster, not a cache of full clips or source assets.
-  private lastPublishedStill?: { key: string; bytes: Uint8Array };
+  private readonly publishedVisuals = new ExportVisualCache();
 
 
   constructor(
@@ -490,7 +489,7 @@ export class ExportService {
       rendererPrepared = true;
       const prefix = input.candidate.pngSequence?.filePrefix ?? 'frame';
       const directory = staging;
-      await this.renderPngExportFrames(active, record, input, schedule, directory,
+      const visualReuse = await this.renderPngExportFrames(active, record, input, schedule, directory,
         (fileName, bytes) => writeNewPngFrame(path.join(directory, prefix + fileName.slice('frame'.length)), bytes), observationRegion);
       await assertOutputTargetUnchanged();
       this.throwIfCancelled(active);
@@ -498,6 +497,7 @@ export class ExportService {
       record.phase = 'committing';
       this.emit(record);
       await publishPreparedPngDirectory(directory, outputPath);
+      visualReuse?.publish();
       await rm(directory, { recursive: true, force: true }).catch(error => {
         record.deliveryWarnings = [...(record.deliveryWarnings ?? []), `导出已完成；可清理暂存目录 ${directory}：${this.errorMessage(error)}`];
       });
@@ -578,7 +578,7 @@ export class ExportService {
     directory: string,
     write: (fileName: string, bytes: Uint8Array) => Promise<void>,
     observationRegion?: ExportObservationRegion,
-  ): Promise<void> {
+  ) {
     const project = { ...input.candidate.project, shots: schedule.shots };
     const videoSupply = await this.prepareVideoFrameSupply(
       project,
@@ -588,6 +588,10 @@ export class ExportService {
       active.controller.signal,
       record,
     );
+    const solidClear = !(input.candidate.pngSequence?.transparent ||
+      ('background' in input.candidate.renderSettings && input.candidate.renderSettings.background));
+    const visualReuse = !observationRegion && !schedule.selectedLayer
+      ? prepareFrozenVisualReuse(input, schedule.shots, 'png', solidClear, this.publishedVisuals) : undefined;
     const sourceProject = input.candidate.scope ? input.candidate.project : project;
     await this.renderFrames(active, record, { durationMs: schedule.durationMs, ...input.candidate.renderSettings,
       ...(observationRegion ? { width: observationRegion.width, height: observationRegion.height } : {}) },
@@ -596,14 +600,16 @@ export class ExportService {
         renderSettings: input.candidate.renderSettings,
         ...(observationRegion ? { observationRegion } : {}),
         ...(schedule.selectedLayer ? { outputLayerId: schedule.selectedLayer.id } : {}),
-        ...(input.candidate.pngSequence?.transparent || ('background' in input.candidate.renderSettings && input.candidate.renderSettings.background) ? {} : { solidClear: true }),
+        ...(solidClear ? { solidClear: true } : {}),
         ...(input.candidate.dialogueSilence ? { dialogueSilence: input.candidate.dialogueSilence } : {}),
         media: ExportService.formalImageMedia(input.media),
       }), project, {
         frames: schedule.frames(), totalFrames: schedule.totalFrames, maxPendingWrites: 1, write,
         videoSupply,
+        visualReuse,
         outputLayerId: schedule.selectedLayer?.id,
       });
+    return visualReuse;
   }
 
   private async executeSpriteSheet(
@@ -1338,10 +1344,11 @@ export class ExportService {
       }
 
       const renderDirectory = jobDirectory;
-      const frozenStillShots = rgbaAttemptId && input.candidate.cameraMode === 'static'
-        ? findFrozenStillShots(range ? { shots: range.shots } : project, input.media) : undefined;
-      const stillKeys = frozenStillShots ? frozenStillKeys(input, frozenStillShots) : undefined;
-      let capturedStill: { key: string; bytes: Uint8Array } | undefined;
+      const solidClear = 'transparent' in settings && !settings.transparent && !settings.background;
+      const createVisualReuse = () => prepareFrozenVisualReuse(
+        input, range?.shots ?? project.shots, rgbaAttemptId ? 'rgba' : 'png', solidClear, this.publishedVisuals,
+      );
+      let visualReuse = createVisualReuse();
       const renderAttempt = () => this.renderFrames(
         active,
         record,
@@ -1358,7 +1365,7 @@ export class ExportService {
             ...(rgbaAttemptId ? { rgbaAttemptId } : {}),
             cameraMode: input.candidate.cameraMode,
             renderSettings: input.candidate.renderSettings,
-            ...('transparent' in settings && !settings.transparent && !settings.background ? { solidClear: true } : {}),
+            ...(solidClear ? { solidClear: true } : {}),
             ...(input.candidate.dialogueSilence ? { dialogueSilence: input.candidate.dialogueSilence } : {}),
             media: ExportService.formalImageMedia(input.media),
           }),
@@ -1372,15 +1379,7 @@ export class ExportService {
           maxPendingWrites: pipe ? (rgbaAttemptId && rgbaFrameBytes * 2 <= MAX_RAW_EXPORT_FRAME_BYTES ? 2 : 1) : MAX_PENDING_FRAMES,
           rgbaAttemptId,
           coalesceFrameUpdates: true,
-          frozenStillShots: rgbaAttemptId ? frozenStillShots : undefined,
-          readStill: rgbaAttemptId && stillKeys?.size ? (shotId) => {
-            const entry = this.lastPublishedStill;
-            return entry && entry.key === stillKeys.get(shotId) ? entry.bytes : undefined;
-          } : undefined,
-          retainStill: rgbaAttemptId && stillKeys?.size ? (shotId, bytes) => {
-            const key = stillKeys.get(shotId);
-            if (key !== undefined) capturedStill = { key, bytes };
-          } : undefined,
+          visualReuse,
           trace,
           write: (fileName, bytes) => pipe
             ? new Promise<void>((resolve, reject) => {
@@ -1421,7 +1420,7 @@ export class ExportService {
           this.throwIfCancelled(active);
         }
         rgbaAttemptId = undefined;
-        capturedStill = undefined;
+        visualReuse = createVisualReuse();
         pipe = undefined;
         pipeCompletion = undefined;
         record.completedFrames = 0;
@@ -1500,7 +1499,7 @@ export class ExportService {
       }
       finalOutputStagingPath = null;
       mark('cleanupAndPublishMs');
-      if (capturedStill) this.lastPublishedStill = capturedStill;
+      visualReuse.publish();
       if (trace) console.info('PANDA_STAGE_O1_EXPORT ' + JSON.stringify({
         jobId: active.jobId, attemptId: record.attemptId, snapshotId: record.snapshotId,
         framePayload: rgbaAttemptId ? 'rgba8' : 'png',
@@ -1758,9 +1757,7 @@ export class ExportService {
       outputLayerId?: string;
       rgbaAttemptId?: string;
       coalesceFrameUpdates?: boolean;
-      frozenStillShots?: ReadonlySet<string>;
-      readStill?: (shotId: string) => Uint8Array | undefined;
-      retainStill?: (shotId: string, bytes: Uint8Array) => void;
+      visualReuse?: ReturnType<typeof prepareFrozenVisualReuse>;
       trace?: boolean;
       write: (fileName: string, bytes: Uint8Array) => Promise<void> },
     formalVideoSupply?: ExportVideoFrameSupply,
@@ -1781,7 +1778,7 @@ export class ExportService {
     let peakPendingWrites = 0;
     let totalBytes = 0;
     let reusedVisualFrames = 0;
-    let previousStill: { shotId: string; bytes: Uint8Array } | undefined;
+    let previousStill: { key: string; bytes: Uint8Array } | undefined;
     let writeFailure: Error | null = null;
     const timing = schedule?.trace ? {
       loadMs: 0, mediaSupplyMs: 0, renderRoundTripMs: 0, sinkBackpressureMs: 0, finalDrainMs: 0,
@@ -1868,13 +1865,16 @@ export class ExportService {
           ...videoUpdate,
         };
         let frameBytes: Uint8Array;
-        if (request.shotId && request.shotId !== previousStill?.shotId && schedule?.readStill) {
-          const bytes = schedule.readStill(request.shotId);
-          if (bytes) previousStill = { shotId: request.shotId, bytes };
-        }
-        if (previousStill && previousStill.shotId === request.shotId) {
+        const heldKey = request.shotId && request.shotLocalTimeMs !== undefined
+          ? schedule?.visualReuse?.keyFor(request.shotId, request.shotLocalTimeMs)
+          : undefined;
+        const heldBytes = heldKey
+          ? (heldKey === previousStill?.key ? previousStill.bytes : schedule?.visualReuse?.read(heldKey))
+          : undefined;
+        if (heldKey && heldBytes) {
           // Reuse only bytes: the scheduled frame and CFR slot remain unique.
-          frameBytes = previousStill.bytes;
+          frameBytes = heldBytes;
+          previousStill = { key: heldKey, bytes: heldBytes };
           reusedVisualFrames += 1;
         } else {
           previousStill = undefined;
@@ -1910,9 +1910,9 @@ export class ExportService {
             frameBytes = rendered.pngBytes;
           }
           if (timing) timing.renderedPayloadBytes += frameBytes.byteLength;
-          if (schedule?.rgbaAttemptId && request.shotId && schedule.frozenStillShots?.has(request.shotId)) {
-            previousStill = { shotId: request.shotId, bytes: frameBytes };
-            schedule.retainStill?.(request.shotId, frameBytes);
+          if (heldKey) {
+            previousStill = { key: heldKey, bytes: frameBytes };
+            schedule?.visualReuse?.retain(heldKey, frameBytes);
           }
         }
 

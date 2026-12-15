@@ -1,4 +1,7 @@
+import { createHash } from 'node:crypto';
+import { evaluatePreparedShotAtTime, prepareShotCached } from '../../domain';
 import type { Project } from '../../domain/models';
+import { MAX_RAW_EXPORT_FRAME_BYTES } from '../../shared/export-types';
 import type { FrozenExportInput, FrozenExportMedia } from './ExportPreparationService';
 
 function isFrozenStill(media: FrozenExportMedia | undefined): boolean {
@@ -21,59 +24,113 @@ function isFrozenStill(media: FrozenExportMedia | undefined): boolean {
   return false;
 }
 
-/** Only prove equivalence for plain, frozen bitmap Shots, never complex or unknown data. */
-export function findFrozenStillShots(
-  project: Pick<Project, 'shots'>,
-  media: readonly FrozenExportMedia[],
-): ReadonlySet<string> {
-  const byId = new Map(media.map(item => [item.assetId, item] as const));
-  const stillById = new Map<string, boolean>();
-  const still = new Set<string>();
-  for (const shot of project.shots) {
-    if (!shot.layers?.length || shot.camera || shot.sharedSceneLink ||
-        shot.retainedBeyondDuration || shot.dialogues?.length !== 0 ||
-        shot.timelineEvents?.length !== 0) continue;
-    if (shot.layers.every(layer => {
-      if (layer.source.kind !== 'asset' || layer.startTimeMs || layer.shotMotion || layer.pinWarp ||
-          layer.parentLayerId || layer.parentSpaceOffset || layer.parentKeys?.length || layer.depthKeys?.length ||
-          layer.visualEffects) return false;
-      const { assetId } = layer.source;
-      let safe = stillById.get(assetId);
-      if (safe === undefined) {
-        safe = isFrozenStill(byId.get(assetId));
-        stillById.set(assetId, safe);
-      }
-      return safe;
-    })) still.add(shot.id);
+const MAX_DISCRETE_EVENTS = 64;
+const MAX_ENTRIES = 24;
+const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+
+/** Derived rasters only. The cache never owns source files or output paths. */
+export class ExportVisualCache {
+  private readonly rasters = new Map<string, Uint8Array>();
+  private bytes = 0;
+
+  get(key: string): Uint8Array | undefined {
+    const hit = this.rasters.get(key);
+    if (hit) {
+      this.rasters.delete(key);
+      this.rasters.set(key, hit);
+    }
+    return hit;
   }
-  return still;
+
+  retain(key: string, bytes: Uint8Array): void {
+    if (bytes.byteLength > MAX_RAW_EXPORT_FRAME_BYTES) return;
+    const previous = this.rasters.get(key);
+    if (previous) this.bytes -= previous.byteLength;
+    this.rasters.delete(key);
+    while (this.bytes + bytes.byteLength > MAX_RAW_EXPORT_FRAME_BYTES || this.rasters.size >= MAX_ENTRIES) {
+      const oldest = this.rasters.keys().next().value!;
+      this.bytes -= this.rasters.get(oldest)!.byteLength;
+      this.rasters.delete(oldest);
+    }
+    this.rasters.set(key, bytes);
+    this.bytes += bytes.byteLength;
+  }
+
+  publishTo(target: ExportVisualCache): void {
+    for (const [key, bytes] of this.rasters) target.retain(key, bytes);
+  }
 }
 
-/** Project-local visual equivalence, using only authoritative frozen manifest hashes. */
-export function frozenStillKeys(input: FrozenExportInput, eligible: ReadonlySet<string>): ReadonlyMap<string, string> {
-  const { candidate } = input;
-  const { project } = candidate;
-  const keys = new Map<string, string>();
-  if (eligible.size === 0 || !candidate.mediaManifest || !candidate.projectRoot ||
-      project.id !== candidate.projectId || !Number.isSafeInteger(candidate.openInstanceId)) return keys;
-  const manifest = new Map(candidate.mediaManifest.filter(item => item.kind === 'image').map(item => [item.assetId, item]));
-  const assets = new Map(project.assets.map(item => [item.id, item]));
-  for (const shot of project.shots) {
-    if (!eligible.has(shot.id)) continue;
-    const sources = shot.layers.map(({ source }) => {
-      if (source.kind !== 'asset') return null;
-      const item = manifest.get(source.assetId);
-      const asset = assets.get(source.assetId);
-      return item && asset?.kind === 'image' ? [item.sha256, item.mimeType, asset] : null;
+export function prepareFrozenVisualReuse(
+  input: FrozenExportInput,
+  shots: Project['shots'],
+  payload: 'rgba' | 'png',
+  solidClear: boolean,
+  published: ExportVisualCache,
+) {
+  const { candidate, media } = input;
+  const { project, renderSettings: settings } = candidate;
+  const pending = new ExportVisualCache();
+  const scopes = new Map<string, readonly { startMs: number; key: string }[]>();
+  const byId = new Map(media.map(item => [item.assetId, item] as const));
+  const manifest = new Map(candidate.mediaManifest?.filter(item => item.kind === 'image').map(item => [item.assetId, item]));
+  const assets = new Map((project.assets ?? []).map(item => [item.id, item]));
+  const checked = new Map<string, boolean>();
+  const shared = Boolean(candidate.mediaManifest && candidate.projectRoot &&
+    project.id === candidate.projectId && Number.isSafeInteger(candidate.openInstanceId));
+  if (candidate.cameraMode === 'static') for (const shot of shots) {
+    if (!shot.layers?.length || shot.camera || shot.sharedSceneLink || shot.retainedBeyondDuration ||
+        shot.dialogues?.length !== 0 || !shot.timelineEvents || shot.timelineEvents.length > MAX_DISCRETE_EVENTS ||
+        shot.timelineEvents.some(event => event.type !== 'visibility' && event.type !== 'flip')) continue;
+    const sources = shot.layers.map(layer => {
+      if (layer.source.kind !== 'asset' || layer.startTimeMs || layer.shotMotion || layer.pinWarp ||
+          layer.parentLayerId || layer.parentSpaceOffset || layer.parentAttachment ||
+          layer.parentKeys?.length || layer.depthKeys?.length || layer.endEffectorLocks?.length ||
+          layer.visualEffects) return null;
+      const { assetId } = layer.source;
+      let still = checked.get(assetId);
+      if (still === undefined) {
+        still = isFrozenStill(byId.get(assetId));
+        checked.set(assetId, still);
+      }
+      const asset = assets.get(assetId);
+      if (!still || asset?.kind !== 'image') return null;
+      const item = manifest.get(assetId);
+      return { asset, digest: item?.sha256, mimeType: item?.mimeType };
     });
     if (sources.some(source => source === null)) continue;
-    // Audio clips and output destinations do not affect proven static pixels.
-    // Each new job still muxes, verifies and safely publishes its own output.
-    keys.set(shot.id, JSON.stringify([
-      candidate.projectRoot, candidate.projectId, candidate.openInstanceId,
-      project.width, project.height, candidate.renderSettings, candidate.cameraMode,
+    const canShare = shared && sources.every(source => source?.digest);
+    // Encoder quality/container, FPS and audio do not affect a proven held
+    // bitmap. Composition, transparent pixels and representation do.
+    const identity = canShare ? digest([
+      payload, candidate.projectRoot, candidate.projectId, candidate.openInstanceId,
+      project.width, project.height, settings.width, settings.height,
+      'fit' in settings ? [settings.fit, settings.transparent, settings.background] : null, solidClear,
       shot.id, shot.backgroundLayerId, shot.layers, sources,
-    ]));
+    ]) : 'local:' + shot.id;
+    const times = [...new Set([0, ...shot.timelineEvents.map(event => Math.ceil(event.startMs))])].sort((a, b) => a - b);
+    const prepared = prepareShotCached(project, shot);
+    scopes.set(shot.id, times.map(startMs => ({
+      startMs, key: identity + ':' + digest(evaluatePreparedShotAtTime(prepared, startMs)
+        .layers.map(layer => [layer.visible, layer.flipX])),
+    })));
   }
-  return keys;
+  return {
+    keyFor(shotId: string, timeMs: number): string | undefined {
+      const ranges = scopes.get(shotId);
+      if (!ranges || !Number.isFinite(timeMs)) return undefined;
+      const t = Math.max(0, Math.round(timeMs));
+      let lo = 0;
+      let hi = ranges.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (ranges[mid]!.startMs <= t) lo = mid + 1;
+        else hi = mid;
+      }
+      return ranges[lo - 1]?.key;
+    },
+    read: (key: string) => pending.get(key) ?? (key.startsWith('local:') ? undefined : published.get(key)),
+    retain: (key: string, bytes: Uint8Array) => { if (!key.startsWith('local:')) pending.retain(key, bytes); },
+    publish: () => pending.publishTo(published),
+  };
 }
