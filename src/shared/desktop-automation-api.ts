@@ -304,6 +304,7 @@ const IntentBindingShape = {
 
 const ObservationPixels = z.number().int().min(2).max(8192);
 const ObservationSamplesSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('milestones'), limit: z.number().int().min(2).max(8).optional() }),
   z.strictObject({ kind: z.literal('times'), timesMs: z.array(TimeMsSchema).min(1).max(8) }),
   z.strictObject({ kind: z.literal('frames'), frameIndexes: z.array(TimeMsSchema).min(1).max(8) }),
   z.strictObject({ kind: z.literal('sequence'), startFrame: TimeMsSchema, count: z.number().int().min(1).max(8),
