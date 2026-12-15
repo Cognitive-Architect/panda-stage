@@ -65,7 +65,26 @@ it('opens a local FLA through the formal preflight, exposes a bounded job and pa
   const service = new FlaImportService(manager);
   const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
   const cli = path.resolve('scripts/panda-live.cjs');
-  const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, getWindow: () => null,
+  let commit: FlaAssetCommitService | undefined;
+  const senderFrame = { routingId: 7 };
+  const sender = { id: 8, mainFrame: senderFrame, isLoadingMainFrame: () => false, send: (_channel: string, raw: unknown) => {
+    const request = DesktopAutomationRendererRequestSchema.parse(raw);
+    const respond = (result: import('../../src/shared/desktop-automation-api').DesktopAutomationResult) =>
+      ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, { requestId: request.requestId, result });
+    if (request.command.name === 'fla.raster.import' && commit) {
+      void executeDesktopFlaRaster(request, request.command, {
+        commitSelected: async input => ({ ok: true, status: 'completed', ...await commit!.commit(input) }),
+      }, async () => undefined, () => true).then(respond);
+      return;
+    }
+    const snapshot = store.getSnapshot()!;
+    respond({ ok: true, data: { session: { sessionId: request.sessionId, projectId: snapshot.project.id,
+      instanceId: store.getProjectInstanceId() }, project: { root: snapshot.projectRoot }, revision: snapshot.revision,
+      desktopAvailability: { hasProject: true, dirty: false, paused: false, busy: false,
+        navigationBlocked: false, lifecycleAvailable: true, visualAvailable: true } } });
+  } };
+  const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain,
+    getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow,
     userData: dir, cliFile: cli, appVersion: '0.1.0', flaInspection: createDesktopFlaInspectionJobs(service) });
   try {
     const descriptor = (await readdir(dir)).find(name => name.startsWith('desktop-automation-'))!;
@@ -90,25 +109,32 @@ it('opens a local FLA through the formal preflight, exposes a bounded job and pa
     const projectService = new ProjectService();
     const project = await projectService.createAt(dir, '位图目标', { name: '位图目标' });
     store.open(project.projectRoot, project.project);
-    const commit = new FlaAssetCommitService({ projectService, getSession: id => service.getSession(id),
+    const before = store.getSnapshot()!;
+    commit = new FlaAssetCommitService({ projectService, getSession: id => service.getSession(id),
       getCurrentProjectSnapshot: () => store.getSnapshot() });
     const info = await run('session.info', {});
     const done = await run('fla.inspect.status', { jobId, limit: 1 });
-    const request = DesktopAutomationRendererRequestSchema.parse({
-      requestId: jobId, sessionId: info.data.sessionId, appVersion: '0.1.0', deadlineMs: Date.now() + 4000,
-      command: { name: 'fla.raster.import', session: { sessionId: info.data.sessionId, projectId: project.project.id,
-        instanceId: store.getProjectInstanceId() }, expectedRevision: 0, mediaIds: [done.data.candidates[0].id],
-        inspectionSessionId: done.data.sessionId, sourceLabel: done.data.sourceLabel, sourceSha256: done.data.sourceSha256 },
-    });
-    if (request.command.name !== 'fla.raster.import') throw new Error('Unexpected command');
-    const result = await executeDesktopFlaRaster(request, request.command, {
-      commitSelected: async input => ({ ok: true, status: 'completed', ...await commit.commit(input) }),
-    }, async () => undefined, () => true);
-    expect(result).toMatchObject({ ok: true, data: { changed: true, editorSynced: true, results: [{ status: 'imported' }] } });
+    const session = { sessionId: info.data.sessionId, projectId: project.project.id, instanceId: store.getProjectInstanceId() };
+    const receipt = { session, operationId: randomUUID() };
+    const params = { ...receipt, expectedRevision: before.revision, script: { units: [{ id: 'fla-bitmap',
+      importFlaRaster: { inspectionSessionId: done.data.sessionId, sourceLabel: done.data.sourceLabel,
+        sourceSha256: done.data.sourceSha256, mediaIds: [done.data.candidates[0].id] },
+    }] } };
+    await run('production.submit', params);
+    await vi.waitFor(async () => expect(await run('production.status', receipt)).toMatchObject({ ok: true,
+      data: { status: 'completed', steps: [{ id: 'fla-bitmap', status: 'succeeded', detailCount: 1 }] } }));
+    expect(await run('production.status', { ...receipt, unit: { id: 'fla-bitmap' } })).toMatchObject({ ok: true, data: {
+      items: [{ kind: 'fla-raster', status: 'imported', mediaId: done.data.candidates[0].id, assetId: expect.any(String) }],
+    } });
+    expect(await run('production.submit', params)).toMatchObject({ ok: true, data: { status: 'completed' } });
+    expect(store.history.getSnapshot().undoCount).toBe(1);
     const reopened = await projectService.open(project.projectRoot);
     expect(reopened.project.assets).toEqual(store.getSnapshot()?.project.assets);
     expect(await readFile(path.join(project.projectRoot, reopened.project.assets[0]!.relativePath))).toEqual(png);
     expect(hydrate).toHaveBeenCalledTimes(1);
+    expect(await readFile(file)).toEqual(source);
+    expect(store.undo()).toBe(true);
+    expect(store.getSnapshot()?.project.assets).toEqual(before.project.assets);
   } finally {
     close();
     store.clear();

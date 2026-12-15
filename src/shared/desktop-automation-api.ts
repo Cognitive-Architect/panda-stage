@@ -13,10 +13,9 @@ import { GenesisCompletionChoiceSchema } from './genesis-completion-api';
 import { GenesisVisualEditSchema } from './genesis-visual-api';
 import { CharacterAppearanceShape } from './character-appearance-api';
 import { GenesisSceneOverridesSchema, GenesisScriptUpdateRequestSchema, GenesisSharedBackgroundSchema } from './genesis-script-api';
-import { DesktopLocalProjectPathSchema, DesktopScriptInputSchema, ProductionScriptSchema, ProductionSlotAliasesSchema, ScriptAudioByOrdinalSchema } from './structured-script-input';
+import { DesktopLocalProjectPathSchema, DesktopScriptInputSchema, FormalFlaRasterSelectionSchema, ProductionScriptSchema, ProductionSlotAliasesSchema, ScriptAudioByOrdinalSchema } from './structured-script-input';
 import { z } from 'zod';
 import { ProjectResourceImportRecoverySchema, ProjectResourceImportSelectionSchema, ProjectResourceImportReuseChoiceSchema } from './project-resource-import-api';
-import { FlaMediaIdSchema } from './fla-import-api';
 import { FlaCharacterCreateRequestSchema } from './fla-character-create-api';
 import { FlaGraphicInstanceCommitRequestSchema } from './fla-graphic-instance-api';
 import { FlaVideoImportRequestSchema, FlaVideoPreviewRequestSchema } from './fla-video-api';
@@ -597,9 +596,7 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     includeWholeShots: z.boolean().optional() }),
   z.strictObject({ name: z.literal('resource.preview'), ...ResourceSelection }),
   z.strictObject({ name: z.literal('resource.apply'), ...ResourceSelection }),
-  z.strictObject({ name: z.literal('fla.raster.import'), ...Scene, expectedRevision: TimeMsSchema, inspectionSessionId: z.uuid(),
-    sourceLabel: z.string().trim().min(1).max(260), sourceSha256: z.string().regex(/^[a-f0-9]{64}$/u),
-    mediaIds: z.array(FlaMediaIdSchema).min(1).max(100).refine(ids => new Set(ids).size === ids.length) }),
+  FormalFlaRasterSelectionSchema.extend({ name: z.literal('fla.raster.import'), ...Scene, expectedRevision: TimeMsSchema }),
   z.strictObject({ name: z.literal('fla.video.import'), ...Scene, expectedRevision: TimeMsSchema,
     jobId: z.uuid(), operationId: z.uuid(), videoName: FlaVideoImportRequestSchema.shape.videoName,
     shotId: z.uuid(), playbackMode: FlaVideoImportRequestSchema.shape.playbackMode,

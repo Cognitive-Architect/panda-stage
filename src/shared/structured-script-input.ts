@@ -4,6 +4,7 @@ import { ActionRecipePresetParametersSchema } from '../domain/models/actionRecip
 import { ProjectNameSchema } from './project-api';
 import { ExportTargetSchema } from './desktop-export-target';
 import { ExportPreparationCameraModeSchema } from './export-preparation-types';
+import { FlaMediaIdSchema } from './fla-import-api';
 
 export const DesktopLocalProjectPathSchema = z.string().trim().min(1).max(32_767).refine(
   value => /^(?:[a-z]:[\\/]|\/)/iu.test(value) && !value.startsWith('//'),
@@ -185,6 +186,10 @@ export const ProductionSavedSlotSchema = z.strictObject({
   ]),
 });
 export type ProductionSavedSlot = z.infer<typeof ProductionSavedSlotSchema>;
+export const FormalFlaRasterSelectionSchema = z.strictObject({
+  inspectionSessionId: z.uuid(), sourceLabel: z.string().trim().min(1).max(260), sourceSha256: z.string().regex(/^[a-f0-9]{64}$/u),
+  mediaIds: z.array(FlaMediaIdSchema).min(1).max(100).refine(ids => new Set(ids).size === ids.length),
+});
 const productionUnitIdentity = { id: key, dependsOn: z.array(key).max(31).optional() };
 const ProductionUnit = z.union([
   z.strictObject({
@@ -198,6 +203,10 @@ const ProductionUnit = z.union([
     slotReferences: ProductionSlotReferencesSchema.optional(),
     shotAliases: z.record(key, z.number().int().min(1).max(64))
       .refine(entries => Object.keys(entries).length <= 32, 'Declare at most 32 Shot aliases.').optional(),
+  }),
+  z.strictObject({
+    ...productionUnitIdentity,
+    importFlaRaster: FormalFlaRasterSelectionSchema,
   }),
   z.strictObject({
     ...productionUnitIdentity,

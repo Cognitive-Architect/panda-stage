@@ -22,7 +22,7 @@ async function executeGuardedFlaImport(
   command: FlaCommand<'fla.raster.import' | 'fla.sound.import' | 'fla.snapshot.import' | 'fla.sequence.import'>,
   sync: Sync,
   canStart: () => boolean,
-  commit: (before: EditorProjectSnapshot) => Promise<DesktopAutomationResult>,
+  commit: (before: EditorProjectSnapshot, lease: ReturnType<typeof editorProjectStore.acquireProjectOperationLease>) => Promise<DesktopAutomationResult>,
 ): Promise<DesktopAutomationResult> {
   const before = editorProjectStore.getSnapshot();
   const instanceId = editorProjectStore.getProjectInstanceId();
@@ -48,7 +48,7 @@ async function executeGuardedFlaImport(
       projectRoot: before.projectRoot, projectId: before.project.id, revision: before.revision, openInstanceId: instanceId,
     });
     started = true;
-    return await commit(before);
+    return await commit(before, lease);
   } catch {
     if (command.name === 'fla.sequence.import') return started ? uncertainSequenceCommit()
       : fail('UNAVAILABLE', 'The editor could not synchronize the Project before frame sequence import.');
@@ -56,6 +56,8 @@ async function executeGuardedFlaImport(
       : fail('UNAVAILABLE', 'The editor could not synchronize the Project before snapshot import.');
     if (command.name === 'fla.sound.import') return started ? uncertainSoundCommit()
       : fail('UNAVAILABLE', 'The editor could not synchronize this Project before FLA sound import.');
+    if (request.productionMediaImport && started) return { ok: false, code: 'COMMAND_FAILED', outcomeUnknown: true,
+      message: 'FLA import result could not be confirmed. Check the current Project before retrying.' };
     return fail('COMMAND_FAILED', 'FLA import result could not be confirmed. Check the current Project before retrying.');
   } finally {
     if (lease) editorProjectStore.releaseProjectOperationLease(lease);
@@ -69,20 +71,32 @@ export function executeDesktopFlaRaster(
   sync: Sync,
   canStart: () => boolean,
 ): Promise<DesktopAutomationResult> {
-  return executeGuardedFlaImport(request, command, sync, canStart, async before => {
+  return executeGuardedFlaImport(request, command, sync, canStart, async (before, lease) => {
     const response = await api.commitSelected({
       format: 'fla-raster-commit', version: 1, projectRoot: before.projectRoot, project: before.project, baseRevision: before.revision,
       sessionId: command.inspectionSessionId, source: { basename: command.sourceLabel, sha256: command.sourceSha256 },
       selectedMediaIds: command.mediaIds, selectedCount: command.mediaIds.length, confirmed: true,
     });
-    if (!response.ok) return fail(response.error.code === 'STALE_PROJECT_REVISION' ? 'REVISION_CONFLICT'
-      : response.error.code === 'SESSION_NOT_FOUND' ? 'NOT_FOUND' : 'COMMAND_FAILED', response.error.message);
+    if (!response.ok) {
+      if (request.productionMediaImport && (response.error.code === 'ROLLBACK_FAILED' || response.error.residualPaths?.length)) {
+        return { ok: false, code: 'COMMAND_FAILED', outcomeUnknown: true, message: response.error.message,
+          recovery: { reason: 'rollback', residualPaths: response.error.residualPaths } };
+      }
+      return fail(response.error.code === 'STALE_PROJECT_REVISION' ? 'REVISION_CONFLICT'
+        : response.error.code === 'SESSION_NOT_FOUND' ? 'NOT_FOUND' : 'COMMAND_FAILED', response.error.message);
+    }
     if (response.status !== 'completed') return fail('COMMAND_FAILED', 'FLA raster import was cancelled.');
-    const receipt = applyFlaAssetCommitResponse(response, editorProjectStore);
+    let applied = true;
+    if (request.productionMediaImport) {
+      if (response.projectChanged) editorProjectStore.acceptSavedProjectCommand(
+        lease, response.project, response.savedRevision, '导入 FLA 位图');
+    } else {
+      applied = applyFlaAssetCommitResponse(response, editorProjectStore).applied;
+    }
     const after = editorProjectStore.getSnapshot();
     return { ok: true, data: { changed: response.projectChanged, savedRevision: response.savedRevision,
-      revision: after?.revision ?? null, dirty: after?.dirty ?? null, editorSynced: !response.projectChanged || receipt.applied,
-      allSucceeded: !response.projectChanged || receipt.applied, summary: response.summary,
+      revision: after?.revision ?? null, dirty: after?.dirty ?? null, editorSynced: !response.projectChanged || applied,
+      allSucceeded: !response.projectChanged || applied, summary: response.summary,
       results: response.results.map(({ mediaId, sourceName, status, asset, message }) => ({
         mediaId, sourceName, status, assetId: asset.id, message,
       })) } };

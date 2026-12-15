@@ -438,7 +438,8 @@ export async function startDesktopAutomation(options: {
     }
   }
 
-  function importProductionMedia(target: BrowserWindow, command: AssetImportCommand, root: string, job: ProductionReceipt,
+  function importProductionMedia(target: BrowserWindow, command: AssetImportCommand |
+    Extract<DesktopAutomationRendererRequest['command'], { name: 'fla.raster.import' }>, root: string, job: ProductionReceipt,
     onComplete: (result: DesktopAutomationResult) => void) {
     const requestId = randomUUID();
     const deadlineMs = Date.now() + PRODUCTION_SCRIPT_TIMEOUT_MS;
@@ -447,8 +448,8 @@ export async function startDesktopAutomation(options: {
       : { ok: false, code: 'TIMEOUT', outcomeUnknown: true, message: 'The media import may already have saved. Verify the actual Project before retrying.' }),
     PRODUCTION_SCRIPT_TIMEOUT_MS);
     job.activeImportRequestId = requestId;
-    pending.set(requestId, { timer, deadlineMs, senderId: target.webContents.id, detachedImportRoot: root,
-      fileCommand: command, onComplete(result) {
+    pending.set(requestId, { timer, deadlineMs, senderId: target.webContents.id,
+      ...(command.name === 'asset.import' ? { detachedImportRoot: root, fileCommand: command } : {}), onComplete(result) {
         if (job.activeImportRequestId === requestId) job.activeImportRequestId = undefined;
         onComplete(result);
       } });
@@ -537,6 +538,18 @@ export async function startDesktopAutomation(options: {
               step.detailCount = rows.length;
             }
             step.status = isPartialProduction(result) ? 'partial' : 'succeeded';
+            if ('importFlaRaster' in unit) {
+              const items = z.array(z.object({ mediaId: z.string(), sourceName: z.string(), status: z.string(),
+                assetId: z.uuid(), message: z.string().optional() })).safeParse(result.data.results);
+              const selected = new Set(unit.importFlaRaster.mediaIds);
+              for (const item of items.success ? items.data : []) {
+                if (selected.delete(item.mediaId)) rows.push({ ...item, kind: 'fla-raster' });
+              }
+              if (selected.size || result.data.editorSynced !== true) step.status = 'partial';
+              for (const mediaId of selected) rows.push({ kind: 'fla-raster', mediaId, status: 'unavailable',
+                message: 'The selected bitmap was not confirmed in this Project.' });
+              if (rows.length) { details.set(unit.id, rows); step.detailCount = rows.length; }
+            }
             if ('importMedia' in unit) {
               const items = z.array(z.object({ status: z.string(), assetId: z.uuid().nullable(), assetKind: z.enum(['image', 'audio', 'video']).optional(),
                 sourceName: z.string(), message: z.string().nullable().optional() })).safeParse(result.data.results);
@@ -620,6 +633,20 @@ export async function startDesktopAutomation(options: {
             expectedRevision: revision, script: unit.script, allowPartialConfirm: unit.allowPartialConfirm,
             audioByOrdinal, ...(requiredSlots.length ? { scene } : {}) };
           runProduction(target, operationId, command, job, onOutcome, unit.slotAliases);
+        } else if ('importFlaRaster' in unit) {
+          readObservationScope(target, job.session, revision, scope => {
+            if (job.cancelRequested) {
+              step.status = 'cancelled'; stop(index + 1); return;
+            }
+            if (!scope.ok) { onOutcome(scope); return; }
+            job.lastRequestId = undefined;
+            job.lastExpectedRevision = undefined;
+            importProductionMedia(target, { name: 'fla.raster.import', session: job.session, expectedRevision: revision,
+              ...unit.importFlaRaster }, scope.root, job, result => {
+              // An expired catalog selection fails this unit, not independent work.
+              onOutcome(!result.ok && result.code === 'NOT_FOUND' ? { ...result, code: 'COMMAND_FAILED' } : result);
+            });
+          });
         } else if ('importMedia' in unit) {
           if (!options.importAssets) {
             onOutcome(failure('COMMAND_FAILED', 'Formal asset import is unavailable.'));
