@@ -1,3 +1,4 @@
+import { desktopAutomationSocket } from '../helpers/desktopAutomationSocket';
 import { randomUUID } from 'node:crypto';
 import { ShotService } from '../../src/domain/services/ShotService';
 import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
@@ -74,7 +75,10 @@ it('opens a local FLA through the formal preflight, exposes a bounded job and pa
     if (request.command.name === 'fla.raster.import' && commit) {
       void executeDesktopFlaRaster(request, request.command, {
         commitSelected: async input => ({ ok: true, status: 'completed', ...await commit!.commit(input) }),
-      }, async () => undefined, () => true).then(respond);
+      }, async () => undefined, () => true).then(result => {
+        respond({ ok: false, code: 'TIMEOUT', outcomeUnknown: true, message: 'Original acknowledgement lost.' });
+        respond(result); // original authenticated sender, after the broker discarded its pending request
+      });
       return;
     }
     const snapshot = store.getSnapshot()!;
@@ -88,8 +92,7 @@ it('opens a local FLA through the formal preflight, exposes a bounded job and pa
     userData: dir, cliFile: cli, appVersion: '0.1.0', flaInspection: createDesktopFlaInspectionJobs(service) });
   try {
     const descriptor = (await readdir(dir)).find(name => name.startsWith('desktop-automation-'))!;
-    const run = async (command: string, params: Record<string, unknown>) =>
-      JSON.parse((await exec(process.execPath, [cli, '--session-file', path.join(dir, descriptor), command, JSON.stringify(params)])).stdout);
+    const run = await desktopAutomationSocket(path.join(dir, descriptor));
     const started = await run('fla.inspect.start', { sourcePath: file });
     expect(started).toMatchObject({ ok: true, data: { status: 'running', jobId: expect.any(String) } });
     const jobId = started.data.jobId;
@@ -122,7 +125,9 @@ it('opens a local FLA through the formal preflight, exposes a bounded job and pa
     }] } };
     await run('production.submit', params);
     await vi.waitFor(async () => expect(await run('production.status', receipt)).toMatchObject({ ok: true,
-      data: { status: 'completed', steps: [{ id: 'fla-bitmap', status: 'succeeded', detailCount: 1 }] } }));
+      data: { status: 'unknown', recoveryTarget: { kind: 'fla.raster.import', unitId: 'fla-bitmap' } } }));
+    expect(await run('production.reconcile', receipt)).toMatchObject({ ok: true,
+      data: { status: 'completed', steps: [{ id: 'fla-bitmap', status: 'succeeded', detailCount: 1 }] } });
     expect(await run('production.status', { ...receipt, unit: { id: 'fla-bitmap' } })).toMatchObject({ ok: true, data: {
       items: [{ kind: 'fla-raster', status: 'imported', mediaId: done.data.candidates[0].id, assetId: expect.any(String) }],
     } });

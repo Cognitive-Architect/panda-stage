@@ -1,3 +1,6 @@
+import { desktopAutomationSocket } from '../helpers/desktopAutomationSocket';
+import { randomUUID } from 'node:crypto';
+import { rememberDesktopProductionMediaReceipt, readDesktopProductionMediaReceipt } from '../../src/renderer/shell/desktopAutomationMediaReceipt';
 import { execFile } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { mkdtemp, readdir, rm } from 'node:fs/promises';
@@ -91,6 +94,73 @@ it('imports real local assets once by authenticated CLI, returns item outcomes a
     store.clear();
     await rm(directory, { recursive: true, force: true });
   }
+});
+
+it('settles the original recorded media import after the strict editor acknowledgement was lost', async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'panda-media-settlement-'));
+  const projectService = new ProjectService();
+  const doc = await projectService.createAt(directory, '真实素材', { name: '真实素材' });
+  store.open(doc.projectRoot, doc.project);
+  const snapshot = (root: string) => {
+    const current = store.getSnapshot();
+    return current?.projectRoot === root ? { ...current, openInstanceId: store.getProjectInstanceId() } : null;
+  };
+  const importAssets = vi.fn(createDesktopAutomationAssetImporter(
+    new AssetImportService({ projectService, getCurrentProjectSnapshot: snapshot }), snapshot));
+  const handlers = new Map<string, (event: unknown, value: unknown) => unknown>();
+  const ipc = Object.assign(new EventEmitter(), {
+    handle: (channel: string, handler: (event: unknown, value: unknown) => unknown) => { handlers.set(channel, handler); },
+    removeHandler: (channel: string) => { handlers.delete(channel); },
+  });
+  const senderFrame = { routingId: 19 };
+  const sender = { id: 22, mainFrame: senderFrame, isLoadingMainFrame: () => false, send: (_channel: string, raw: unknown) => {
+    const request = DesktopAutomationRendererRequestSchema.parse(raw);
+    const reply = (result: import('../../src/shared/desktop-automation-api').DesktopAutomationResult) =>
+      ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, { requestId: request.requestId, result });
+    if (request.command.name === 'production.reconcile') {
+      reply(readDesktopProductionMediaReceipt(request) ?? { ok: true, data: {} }); return;
+    }
+    if (request.command.name === 'asset.import') {
+      const handler = handlers.get(IPC_CHANNELS.DESKTOP_AUTOMATION_IMPORT)!;
+      void executeDesktopAssetImport(request, request.command, {
+        importAssets: async input => AssetImportResponseSchema.parse(await handler({ sender, senderFrame }, input)),
+      }, async () => undefined, () => true).then(result => {
+        rememberDesktopProductionMediaReceipt(request, result);
+        reply({ ok: false, code: 'TIMEOUT', outcomeUnknown: true, message: 'Original editor response lost.' });
+      });
+      return;
+    }
+    reply({ ok: true, data: { session: { sessionId: request.sessionId, projectId: doc.project.id, instanceId: store.getProjectInstanceId() },
+      project: { root: doc.projectRoot }, revision: store.getSnapshot()?.revision,
+      desktopAvailability: { hasProject: true, dirty: false, paused: false, busy: false, navigationBlocked: false,
+        lifecycleAvailable: true, visualAvailable: true } } });
+  } };
+  const cli = path.resolve('scripts/panda-live.cjs');
+  const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, userData: directory, cliFile: cli,
+    appVersion: '0.1.0', getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow, importAssets });
+  try {
+    const descriptor = (await readdir(directory)).find(name => name.startsWith('desktop-automation-'))!;
+    const run = await desktopAutomationSocket(path.join(directory, descriptor));
+    const session = { sessionId: (await run('session.info', {})).data.sessionId, projectId: doc.project.id, instanceId: store.getProjectInstanceId() };
+    const generation = (await run('production.archive', { session })).data.generation;
+    const receipt = { session, operationId: randomUUID(), generation };
+    const unit = { id: 'picture', importMedia: { path: path.resolve('tests/fixtures/assets/熊猫 图片.png') } };
+    const args = { ...receipt, expectedRevision: 0, script: { units: [unit] } };
+    await run('production.submit', args);
+    await vi.waitFor(async () => expect(await run('production.status', receipt)).toMatchObject({
+      data: { status: 'unknown', recoveryTarget: { unitId: 'picture', kind: 'asset.import', revision: 0 } },
+    }));
+    const recovered = await run('production.reconcile', receipt);
+    const saved = (await projectService.openReadOnly(doc.projectRoot)).project;
+    expect(recovered).toMatchObject({ data: { status: 'completed', steps: [{ status: 'succeeded', revision: 1,
+      importedMedia: { assetId: saved.assets[0]!.id, kind: 'image' } }] } });
+    expect(await run('production.reconcile', receipt)).toEqual(recovered);
+    expect(await run('production.submit', args)).toEqual(recovered);
+    expect(importAssets).toHaveBeenCalledTimes(1);
+    expect(saved.assets).toHaveLength(1);
+    expect(store.history.getSnapshot().undoCount).toBe(1);
+    expect(await run('production.archive', { session, expectedGeneration: generation })).toMatchObject({ data: { archivedCount: 1 } });
+  } finally { close(); store.clear(); await rm(directory, { recursive: true, force: true }); }
 });
 
 it('rolls back the staged file when the same Project is reopened at the same revision before save', async () => {

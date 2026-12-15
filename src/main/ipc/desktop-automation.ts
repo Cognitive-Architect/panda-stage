@@ -20,6 +20,7 @@ import type { createDesktopFlaInspectionJobs } from './desktop-automation-fla';
 import { previewDesktopLibrary, searchDesktopLibrary } from './desktop-automation-library';
 import type { ThumbnailGenerator } from '../services/ThumbnailService';
 import { parseScriptSceneInput } from '../../domain/scene/scriptPerformanceInput';
+import { PROJECT_ROOT_EXTENSION } from '../../shared/project-api';
 import { IPC_CHANNELS } from '../../shared/ipc/channels';
 
 type VideoImportCommand = Extract<DesktopAutomationRendererRequest['command'], { name: 'fla.video.import' }>;
@@ -38,8 +39,7 @@ type ScriptApplyCommand = Extract<DesktopAutomationRendererRequest['command'], {
 type ProductionReceipt = {
   signature: string;
   generation?: string;
-  lastRequestId?: string;
-  lastExpectedRevision?: number;
+  write?: ProductionWriteReceipt;
   activeImportRequestId?: string;
   activeExportJobId?: string;
   session: ScriptApplyCommand['session'];
@@ -51,6 +51,27 @@ type ProductionReceipt = {
   cancelRequested?: true;
   cancelled?: true;
 };
+type UnitReceiptSpec = {
+  id: string;
+  shotAliases?: Extract<ProductionScriptUnit, { script: unknown }>['shotAliases'];
+  slotAliases?: Extract<ProductionScriptUnit, { script: unknown }>['slotAliases'];
+  importMedia?: true;
+  flaMediaIds?: readonly string[];
+};
+
+function productionReceiptSpec(unit: ProductionScriptUnit): UnitReceiptSpec {
+  return {
+    id: unit.id,
+    ...('script' in unit ? { shotAliases: unit.shotAliases, slotAliases: unit.slotAliases } : {}),
+    ...('importMedia' in unit ? { importMedia: true } : {}),
+    ...('importFlaRaster' in unit ? { flaMediaIds: unit.importFlaRaster.mediaIds } : {}),
+  };
+}
+
+type ProductionWriteReceipt = { revision: number; unit?: UnitReceiptSpec } & (
+  | { kind: 'genesis' | 'asset.import' | 'fla.raster.import'; requestId: string; senderId: number; source?: string; projectRoot?: string; late?: DesktopAutomationResult }
+  | { kind: 'copy' | 'export'; jobId: string; destination: string; format?: string }
+);
 type ProductionStepReceipt = {
   id: string;
   status: 'succeeded' | 'partial' | 'failed' | 'blocked' | 'unknown' | 'cancelled' | 'running';
@@ -265,8 +286,21 @@ export async function startDesktopAutomation(options: {
   const onReply = (event: IpcMainEvent, value: unknown): void => {
     if (!trustedSender(event)) return;
     const parsed = DesktopAutomationRendererResponseSchema.safeParse(value);
-    if (!parsed.success || pending.get(parsed.data.requestId)?.senderId !== event.sender.id) return;
-    complete(parsed.data.requestId, parsed.data.result);
+    if (!parsed.success) return;
+    const { requestId, result } = parsed.data;
+    const active = pending.get(requestId);
+    if (active?.senderId === event.sender.id) { complete(requestId, result); return; }
+    if (active || (!result.ok && result.outcomeUnknown)) return;
+    // The original authenticated editor may acknowledge after the request's socket deadline.
+    // Retain at most one proof on the existing bounded production receipt, never replay the command.
+    for (const job of production.values()) {
+      const proof = job.write;
+      if (proof && 'requestId' in proof && proof.requestId === requestId && proof.senderId === event.sender.id &&
+          job.result && !job.result.ok && job.result.outcomeUnknown) {
+        proof.late ??= result;
+        break;
+      }
+    }
   };
 
   function describeVideoJob(operationId: string, job: VideoImportJob): DesktopAutomationResult {
@@ -307,14 +341,18 @@ export async function startDesktopAutomation(options: {
       : result.ok ? isPartialProduction(result) ? 'partial' : 'completed' : 'failed';
     return { ok: true, data: { operationId, session: job.session, baseRevision: job.revision, status,
       ...(job.generation ? { generation: job.generation } : {}),
-      ...(job.steps ? { steps: job.steps } : {}), ...(result ? { result } : {}) } };
+      ...(job.steps ? { steps: job.steps } : {}), ...(result ? { result } : {}),
+      ...(status === 'unknown' && job.write ? { recoveryTarget: {
+        kind: job.write.kind, revision: job.write.revision, unitId: job.write.unit?.id,
+        ...('jobId' in job.write ? { jobId: job.write.jobId, destination: job.write.destination } : { requestId: job.write.requestId, source: job.write.source, projectRoot: job.write.projectRoot }),
+        nextStep: 'Use production.reconcile on this operation. If the original proof is gone, inspect the saved Project or output before replanning; do not replay the write.',
+      } } : {}) } };
   }
 
   function runProduction(target: BrowserWindow, operationId: string, command: ScriptApplyCommand, job: ProductionReceipt, onComplete: (result: DesktopAutomationResult) => void,
-    productionSlotAliases?: DesktopAutomationRendererRequest['productionSlotAliases']) {
+    productionSlotAliases?: DesktopAutomationRendererRequest['productionSlotAliases'], unit?: ProductionScriptUnit) {
     const requestId = randomUUID();
-    job.lastRequestId = requestId;
-    job.lastExpectedRevision = command.expectedRevision;
+    job.write = { kind: 'genesis', requestId, senderId: target.webContents.id, revision: command.expectedRevision, ...(unit ? { unit: productionReceiptSpec(unit) } : {}) };
     const deadlineMs = Date.now() + PRODUCTION_SCRIPT_TIMEOUT_MS;
     const timer = setTimeout(() => complete(requestId, {
       ok: false, code: 'TIMEOUT', outcomeUnknown: true,
@@ -440,8 +478,11 @@ export async function startDesktopAutomation(options: {
 
   function importProductionMedia(target: BrowserWindow, command: AssetImportCommand |
     Extract<DesktopAutomationRendererRequest['command'], { name: 'fla.raster.import' }>, root: string, job: ProductionReceipt,
-    onComplete: (result: DesktopAutomationResult) => void) {
+    onComplete: (result: DesktopAutomationResult) => void, unit: ProductionScriptUnit) {
     const requestId = randomUUID();
+    job.write = { kind: command.name, requestId, senderId: target.webContents.id, revision: command.expectedRevision,
+      unit: productionReceiptSpec(unit), projectRoot: root,
+      source: command.name === 'asset.import' ? command.paths[0] : command.sourceLabel };
     const deadlineMs = Date.now() + PRODUCTION_SCRIPT_TIMEOUT_MS;
     const timer = setTimeout(() => complete(requestId, pending.get(requestId)?.fileCommand
       ? failure('TIMEOUT', 'The media import did not start.')
@@ -460,6 +501,115 @@ export async function startDesktopAutomation(options: {
     } catch {
       complete(requestId, failure('UNAVAILABLE', 'The desktop editor window closed before media dispatch.'));
     }
+  }
+
+  function recordProductionUnit(job: ProductionReceipt, unit: UnitReceiptSpec, step: ProductionStepReceipt,
+    result: Extract<DesktopAutomationResult, { ok: true }>, revision: number): void {
+    const details = job.unitDetails ??= new Map();
+    delete step.code;
+    delete step.message;
+    step.revision = revision;
+    const rows = unitDetails(result.data);
+    const copy = z.object({ projectId: z.uuid(), projectRoot: z.string(), assetCount: z.number() }).safeParse(result.data.copy);
+    if (copy.success) rows.push({ kind: 'project-copy', ...copy.data });
+    const output = z.object({ outputPath: z.string(), nativeJobId: z.string(), format: z.string() }).safeParse(result.data.output);
+    if (output.success) rows.push({ kind: 'media-export', ...output.data });
+
+    if (rows.length) {
+      details.set(unit.id, rows);
+      step.detailCount = rows.length;
+    }
+    step.status = isPartialProduction(result) ? 'partial' : 'succeeded';
+    if (unit.flaMediaIds) {
+      const items = z.array(z.object({ mediaId: z.string(), sourceName: z.string(), status: z.string(),
+        assetId: z.uuid(), message: z.string().optional() })).safeParse(result.data.results);
+      const selected = new Set(unit.flaMediaIds);
+      for (const item of items.success ? items.data : []) {
+        if (selected.delete(item.mediaId)) rows.push({ ...item, kind: 'fla-raster' });
+      }
+      if (selected.size || result.data.editorSynced !== true) step.status = 'partial';
+      for (const mediaId of selected) rows.push({ kind: 'fla-raster', mediaId, status: 'unavailable',
+        message: 'The selected bitmap was not confirmed in this Project.' });
+      if (rows.length) { details.set(unit.id, rows); step.detailCount = rows.length; }
+    }
+    if (unit.importMedia) {
+      const items = z.array(z.object({ status: z.string(), assetId: z.uuid().nullable(), assetKind: z.enum(['image', 'audio', 'video']).optional(),
+        sourceName: z.string(), message: z.string().nullable().optional() })).safeParse(result.data.results);
+      const item = items.success && items.data.length === 1 ? items.data[0] : undefined;
+      if (item?.assetId && item.assetKind && (item.status === 'imported' || item.status === 'duplicate')) {
+        step.importedMedia = { assetId: item.assetId, kind: item.assetKind };
+        rows.push({ kind: 'imported-media', sourceName: item.sourceName, assetKind: item.assetKind,
+          assetId: item.assetId, status: item.status });
+      } else {
+        step.status = 'failed';
+        step.code = 'COMMAND_FAILED';
+        step.message = item?.message || 'No registered media asset was returned by the import.';
+        if (item) rows.push({ kind: 'imported-media', sourceName: item.sourceName, status: item.status, message: step.message });
+      }
+      if (rows.length) { details.set(unit.id, rows); step.detailCount = rows.length; }
+    }
+    if (Array.isArray(result.data.createdShotIds)) step.shotIds = result.data.createdShotIds
+      .filter((id): id is string => typeof id === 'string');
+    if ('shotAliases' in unit && unit.shotAliases) {
+      const resolved = Object.entries(unit.shotAliases).flatMap(([alias, blockIndex]) => {
+        const shotId = rows.find(row => row.kind === 'shot' && row.blockIndex === blockIndex)?.createdShotId;
+        if (typeof shotId === 'string' && step.shotIds?.includes(shotId)) return [[alias, shotId] as const];
+        rows.push({ kind: 'shot-alias', alias, blockIndex, status: 'unavailable', message: 'No formal Shot was saved for this block.' });
+        return [];
+      });
+      step.shotAliases = Object.fromEntries(resolved);
+      if (resolved.length !== Object.keys(unit.shotAliases).length) {
+        step.status = 'partial';
+        details.set(unit.id, rows);
+        step.detailCount = rows.length;
+      }
+    }
+    if ('slotAliases' in unit && unit.slotAliases) {
+      const values = z.record(z.string(), ProductionSavedSlotSchema).safeParse(result.data.slotAliases);
+      const resolved = Object.entries(unit.slotAliases).flatMap(([alias, address]) => {
+        const slot = values.success && Object.hasOwn(values.data, alias) ? values.data[alias] : undefined;
+        if (slot && step.shotIds?.includes(slot.shotId) &&
+          (slot.binding.kind === 'cast') === (address.kind === 'cast')) return [[alias, slot] as const];
+        rows.push({ kind: 'object-alias', alias, blockIndex: address.blockIndex, status: 'unavailable',
+          message: 'The named slot was not committed with a compatible source.' });
+        return [];
+      });
+      step.slotAliases = Object.fromEntries(resolved);
+      if (resolved.length !== Object.keys(unit.slotAliases).length) {
+        step.status = 'partial';
+        details.set(unit.id, rows);
+        step.detailCount = rows.length;
+      }
+    }
+  }
+
+  function readFormalOutput(proof: Extract<ProductionWriteReceipt, { jobId: string }>, job: ProductionReceipt,
+    result: DesktopAutomationResult): DesktopAutomationResult | undefined {
+    if (!result.ok || result.data.jobId !== proof.jobId || result.data.projectId !== job.session.projectId ||
+      result.data.instanceId !== job.session.instanceId || result.data.revision !== proof.revision) return undefined;
+    const data = result.data;
+    if (data.status === 'failed' || data.status === 'cancelled') {
+      if (data.incomplete || data.recoveryPath || data.cleanupError) return undefined;
+      const issues = z.array(z.object({ code: z.string(), problem: z.string(), nextStep: z.string().optional() })).safeParse(data.issues);
+      if (issues.success && issues.data.length && proof.unit) {
+        const rows = issues.data.map(issue => ({ kind: 'export-issue', ...issue }));
+        job.unitDetails?.set(proof.unit.id, rows);
+        const step = job.steps?.find(item => item.id === proof.unit?.id);
+        if (step) step.detailCount = rows.length;
+      }
+      const reason = issues.success ? issues.data[0] : undefined;
+      return failure('COMMAND_FAILED', reason ? `${reason.code}: ${reason.problem}`
+        : typeof data.error === 'string' ? data.error : 'The original formal job did not complete.');
+    }
+    if (data.status !== 'completed') return undefined;
+    if (proof.kind === 'copy') {
+      const copy = z.object({ projectId: z.uuid(), projectRoot: z.string().min(1), assetCount: z.number().int().nonnegative() }).safeParse(data.copy);
+      if (copy.success && copy.data.projectId !== job.session.projectId) return { ok: true, data: { revision: proof.revision, copy: copy.data } };
+    } else if (typeof data.outputPath === 'string' && data.outputPath && typeof data.nativeJobId === 'string' && data.nativeJobId) {
+      return { ok: true, data: { revision: proof.revision, output: { outputPath: data.outputPath,
+        nativeJobId: data.nativeJobId, format: proof.format } } };
+    }
+    return undefined;
   }
 
   function runProductionUnits(target: BrowserWindow, operationId: string, units: readonly ProductionScriptUnit[],
@@ -516,89 +666,20 @@ export async function startDesktopAutomation(options: {
         }
         const step: ProductionStepReceipt = { id: unit.id, status: 'running' };
         steps.push(step);
+        job.write = undefined;
         const onOutcome = (result: DesktopAutomationResult) => {
           if (result.ok) {
             const actual = result.data.revision;
-            if (typeof actual !== 'number' || !Number.isSafeInteger(actual) || actual < revision) {
+            const syncRequired = 'importMedia' in unit || 'importFlaRaster' in unit;
+            if (typeof actual !== 'number' || !Number.isSafeInteger(actual) || actual < revision ||
+                (syncRequired && result.data.editorSynced !== true)) {
               step.status = 'unknown';
               stop(index + 1, { ok: false, code: 'COMMAND_FAILED', outcomeUnknown: true,
                 message: 'The unit did not return a usable Project revision. Check the editor before retrying.' });
               return;
             }
             revision = actual;
-            step.revision = revision;
-            const rows = unitDetails(result.data);
-            const copy = z.object({ projectId: z.uuid(), projectRoot: z.string(), assetCount: z.number() }).safeParse(result.data.copy);
-            if (copy.success) rows.push({ kind: 'project-copy', ...copy.data });
-            const output = z.object({ outputPath: z.string(), nativeJobId: z.string(), format: z.string() }).safeParse(result.data.output);
-            if (output.success) rows.push({ kind: 'media-export', ...output.data });
-
-            if (rows.length) {
-              details.set(unit.id, rows);
-              step.detailCount = rows.length;
-            }
-            step.status = isPartialProduction(result) ? 'partial' : 'succeeded';
-            if ('importFlaRaster' in unit) {
-              const items = z.array(z.object({ mediaId: z.string(), sourceName: z.string(), status: z.string(),
-                assetId: z.uuid(), message: z.string().optional() })).safeParse(result.data.results);
-              const selected = new Set(unit.importFlaRaster.mediaIds);
-              for (const item of items.success ? items.data : []) {
-                if (selected.delete(item.mediaId)) rows.push({ ...item, kind: 'fla-raster' });
-              }
-              if (selected.size || result.data.editorSynced !== true) step.status = 'partial';
-              for (const mediaId of selected) rows.push({ kind: 'fla-raster', mediaId, status: 'unavailable',
-                message: 'The selected bitmap was not confirmed in this Project.' });
-              if (rows.length) { details.set(unit.id, rows); step.detailCount = rows.length; }
-            }
-            if ('importMedia' in unit) {
-              const items = z.array(z.object({ status: z.string(), assetId: z.uuid().nullable(), assetKind: z.enum(['image', 'audio', 'video']).optional(),
-                sourceName: z.string(), message: z.string().nullable().optional() })).safeParse(result.data.results);
-              const item = items.success && items.data.length === 1 ? items.data[0] : undefined;
-              if (item?.assetId && item.assetKind && (item.status === 'imported' || item.status === 'duplicate')) {
-                step.importedMedia = { assetId: item.assetId, kind: item.assetKind };
-                rows.push({ kind: 'imported-media', sourceName: item.sourceName, assetKind: item.assetKind,
-                  assetId: item.assetId, status: item.status });
-              } else {
-                step.status = 'failed';
-                step.code = 'COMMAND_FAILED';
-                step.message = item?.message || 'No registered media asset was returned by the import.';
-                if (item) rows.push({ kind: 'imported-media', sourceName: item.sourceName, status: item.status, message: step.message });
-              }
-              if (rows.length) { details.set(unit.id, rows); step.detailCount = rows.length; }
-            }
-            if (Array.isArray(result.data.createdShotIds)) step.shotIds = result.data.createdShotIds
-              .filter((id): id is string => typeof id === 'string');
-            if ('shotAliases' in unit && unit.shotAliases) {
-              const resolved = Object.entries(unit.shotAliases).flatMap(([alias, blockIndex]) => {
-                const shotId = rows.find(row => row.kind === 'shot' && row.blockIndex === blockIndex)?.createdShotId;
-                if (typeof shotId === 'string' && step.shotIds?.includes(shotId)) return [[alias, shotId] as const];
-                rows.push({ kind: 'shot-alias', alias, blockIndex, status: 'unavailable', message: 'No formal Shot was saved for this block.' });
-                return [];
-              });
-              step.shotAliases = Object.fromEntries(resolved);
-              if (resolved.length !== Object.keys(unit.shotAliases).length) {
-                step.status = 'partial';
-                details.set(unit.id, rows);
-                step.detailCount = rows.length;
-              }
-            }
-            if ('slotAliases' in unit && unit.slotAliases) {
-              const values = z.record(z.string(), ProductionSavedSlotSchema).safeParse(result.data.slotAliases);
-              const resolved = Object.entries(unit.slotAliases).flatMap(([alias, address]) => {
-                const slot = values.success && Object.hasOwn(values.data, alias) ? values.data[alias] : undefined;
-                if (slot && step.shotIds?.includes(slot.shotId) &&
-                  (slot.binding.kind === 'cast') === (address.kind === 'cast')) return [[alias, slot] as const];
-                rows.push({ kind: 'object-alias', alias, blockIndex: address.blockIndex, status: 'unavailable',
-                  message: 'The named slot was not committed with a compatible source.' });
-                return [];
-              });
-              step.slotAliases = Object.fromEntries(resolved);
-              if (resolved.length !== Object.keys(unit.slotAliases).length) {
-                step.status = 'partial';
-                details.set(unit.id, rows);
-                step.detailCount = rows.length;
-              }
-            }
+            recordProductionUnit(job, productionReceiptSpec(unit), step, result, revision);
           } else {
             step.status = result.outcomeUnknown ? 'unknown' : 'failed';
             step.code = result.code;
@@ -632,20 +713,18 @@ export async function startDesktopAutomation(options: {
           const command: ScriptApplyCommand = { name: 'script.apply', session: job.session,
             expectedRevision: revision, script: unit.script, allowPartialConfirm: unit.allowPartialConfirm,
             audioByOrdinal, ...(requiredSlots.length ? { scene } : {}) };
-          runProduction(target, operationId, command, job, onOutcome, unit.slotAliases);
+          runProduction(target, operationId, command, job, onOutcome, unit.slotAliases, unit);
         } else if ('importFlaRaster' in unit) {
           readObservationScope(target, job.session, revision, scope => {
             if (job.cancelRequested) {
               step.status = 'cancelled'; stop(index + 1); return;
             }
             if (!scope.ok) { onOutcome(scope); return; }
-            job.lastRequestId = undefined;
-            job.lastExpectedRevision = undefined;
             importProductionMedia(target, { name: 'fla.raster.import', session: job.session, expectedRevision: revision,
               ...unit.importFlaRaster }, scope.root, job, result => {
               // An expired catalog selection fails this unit, not independent work.
               onOutcome(!result.ok && result.code === 'NOT_FOUND' ? { ...result, code: 'COMMAND_FAILED' } : result);
-            });
+            }, unit);
           });
         } else if ('importMedia' in unit) {
           if (!options.importAssets) {
@@ -657,10 +736,8 @@ export async function startDesktopAutomation(options: {
               step.status = 'cancelled'; stop(index + 1); return;
             }
             if (!scope.ok) { onOutcome(scope); return; }
-            job.lastRequestId = undefined;
-            job.lastExpectedRevision = undefined;
             importProductionMedia(target, { name: 'asset.import', session: job.session, expectedRevision: revision,
-              paths: [unit.importMedia.path] }, scope.root, job, onOutcome);
+              paths: [unit.importMedia.path] }, scope.root, job, onOutcome, unit);
           });
         } else if ('exportMedia' in unit) {
           const jobs = options.exportJobs;
@@ -672,8 +749,6 @@ export async function startDesktopAutomation(options: {
           const matches = (data: Record<string, unknown>) => data.jobId === jobId &&
             data.projectId === job.session.projectId && data.instanceId === job.session.instanceId && data.revision === revision;
           const unknown = () => {
-            job.lastRequestId = undefined;
-            job.lastExpectedRevision = undefined;
             onOutcome({ ok: false, code: 'COMMAND_FAILED', outcomeUnknown: true,
               message: 'The formal output could not be verified. Check this export job before retrying.' });
           };
@@ -726,9 +801,9 @@ export async function startDesktopAutomation(options: {
                   else if (!confirmed.ok) onOutcome(confirmed);
                   return;
                 }
-                // This phase can publish output. Never reconcile it against an older script receipt.
-                job.lastRequestId = undefined;
-                job.lastExpectedRevision = undefined;
+                // Only the original formal job can prove delivery of this output.
+                const proof = job.write = { kind: 'export', unit: productionReceiptSpec(unit), jobId, revision,
+                  destination: unit.exportMedia.outputPath, format: unit.exportMedia.target.format } as const;
                 const start = jobs.request({ name: 'export.start', session: job.session, jobId }, confirmed.root);
                 if (!start.ok) {
                   jobs.inspect({ name: 'job.cancel', jobId });
@@ -737,15 +812,13 @@ export async function startDesktopAutomation(options: {
                 void jobs.whenExportSettled(jobId).then(() => {
                   release();
                   const result = jobs.inspect({ name: 'job.status', jobId });
-                  if (result.ok && matches(result.data) && result.data.status === 'completed' &&
-                    typeof result.data.outputPath === 'string' && typeof result.data.nativeJobId === 'string') {
-                    onOutcome({ ok: true, data: { revision, output: { outputPath: result.data.outputPath,
-                      nativeJobId: result.data.nativeJobId, format: unit.exportMedia.target.format } } });
-                  } else if (result.ok && matches(result.data) && result.data.status === 'cancelled' && job.cancelRequested) {
-                    step.status = 'cancelled'; stop(index + 1);
-                  } else if (result.ok && matches(result.data) && ['failed', 'cancelled'].includes(String(result.data.status))) {
-                    reportFailure(result);
-                  } else unknown();
+                  if (result.ok && matches(result.data) && result.data.status === 'cancelled' && job.cancelRequested &&
+                      !result.data.incomplete && !result.data.recoveryPath && !result.data.cleanupError) {
+                    step.status = 'cancelled'; stop(index + 1); return;
+                  }
+                  const settled = readFormalOutput(proof, job, result);
+                  if (settled) onOutcome(settled);
+                  else unknown();
                 }, () => { release(); unknown(); });
               });
             }, () => { release(); onOutcome(failure('COMMAND_FAILED', 'Formal export preparation failed.')); });
@@ -770,29 +843,16 @@ export async function startDesktopAutomation(options: {
               return;
             }
             step.copyJobId = jobId;
-            // An ambiguous copy can never be reconciled against an earlier script commit.
-            job.lastRequestId = undefined;
-            job.lastExpectedRevision = undefined;
+            const proof = job.write = { kind: 'copy', unit: productionReceiptSpec(unit), jobId, revision,
+              destination: path.join(unit.saveCopy.parentDirectory, unit.saveCopy.projectName + PROJECT_ROOT_EXTENSION) } as const;
             const settlement = jobs.whenCopySettled(jobId);
             const unknown = () => onOutcome({ ok: false, code: 'COMMAND_FAILED', outcomeUnknown: true,
               message: 'The native copy could not be verified. Check the exact delivery directory and job before retrying.' });
             if (!settlement) { unknown(); return; }
             void settlement.then(() => {
-              const result = jobs.inspect({ name: 'job.status', jobId });
-              if (!result.ok || result.data.jobId !== jobId || result.data.projectId !== job.session.projectId ||
-                result.data.instanceId !== job.session.instanceId || result.data.revision !== revision) {
-                unknown(); return;
-              }
-              if (result.data.status === 'failed') {
-                onOutcome(failure('COMMAND_FAILED', typeof result.data.error === 'string'
-                  ? result.data.error : 'Native Project copy failed.'));
-                return;
-              }
-              const copy = z.object({ projectId: z.uuid(), projectRoot: z.string().min(1), assetCount: z.number().int().nonnegative() })
-                .safeParse(result.data.copy);
-              if (result.data.status === 'completed' && copy.success && copy.data.projectId !== job.session.projectId) {
-                onOutcome({ ok: true, data: { revision, copy: copy.data } });
-              } else unknown();
+              const settled = readFormalOutput(proof, job, jobs.inspect({ name: 'job.status', jobId }));
+              if (settled) onOutcome(settled);
+              else unknown();
             }, unknown);
           });
         } else if (!observedShot || !options.frameObservation) {
@@ -1063,36 +1123,21 @@ export async function startDesktopAutomation(options: {
         if (command.name === 'production.reconcile') {
           if (!prior) { reply(failure('NOT_FOUND', 'Production receipt not found.')); return; }
           const original = prior.result;
-          if (!original || original.ok || !original.outcomeUnknown || !prior.lastRequestId) {
-            reply(describeProduction(command.operationId, prior));
-            return;
-          }
-          if (!readyWindow) { reply(failure('UNAVAILABLE', 'The original editor is unavailable.')); return; }
+          const proof = prior.write;
           const operationId = command.operationId;
-          dispatch(readyWindow, command, 18_000, observed => {
-            if (prior.result !== original) return describeProduction(operationId, prior);
-            const check = observed.ok ? DesktopAutomationResultSchema.safeParse(observed.data.receipt) : undefined;
-            if (!check?.success || (!check.data.ok && check.data.outcomeUnknown)) return describeProduction(operationId, prior);
-            const settled = check.data;
-            const lower = prior.lastExpectedRevision ?? prior.revision;
-            if (settled.ok && settled.data.revision !== lower && settled.data.revision !== lower + 1) {
-              return describeProduction(operationId, prior);
-            }
-            const step = prior.steps?.find(entry => entry.status === 'unknown');
-            if (step) {
-              if (settled.ok) {
-                step.status = isPartialProduction(settled) ? 'partial' : 'succeeded';
-                step.revision = settled.data.revision as number;
-                step.shotIds = Array.isArray(settled.data.createdShotIds)
-                  ? settled.data.createdShotIds.filter((id): id is string => typeof id === 'string') : [];
-                const rows = unitDetails(settled.data);
-                if (rows.length) {
-                  prior.unitDetails?.set(step.id, rows);
-                  step.detailCount = rows.length;
-                }
-                delete step.code;
-                delete step.message;
-              } else {
+          const describe = () => describeProduction(operationId, prior);
+          if (!original || original.ok || !original.outcomeUnknown || !proof) { reply(describe()); return; }
+          const settle = (settled: DesktopAutomationResult | undefined) => {
+            if (prior.result !== original || prior.write !== proof || !settled || (!settled.ok && settled.outcomeUnknown)) return describe();
+            if (settled.ok && (settled.data.revision !== proof.revision && settled.data.revision !== proof.revision + 1 ||
+              (proof.kind === 'asset.import' || proof.kind === 'fla.raster.import') && settled.data.editorSynced !== true)) return describe();
+            // No currently running/blocked dependent unit is dispatched by a read of this receipt.
+            const unit = proof.unit;
+            const step = unit ? prior.steps?.find(item => item.id === unit.id && item.status === 'unknown') : undefined;
+            if (unit && !step) return describe();
+            if (unit && step) {
+              if (settled.ok) recordProductionUnit(prior, unit, step, settled, settled.data.revision as number);
+              else {
                 step.status = 'failed';
                 step.code = settled.code;
                 step.message = settled.message;
@@ -1101,9 +1146,22 @@ export async function startDesktopAutomation(options: {
             prior.result = prior.steps?.some(entry => entry.status === 'succeeded' || entry.status === 'partial')
               ? { ok: true, data: { hasIssues: prior.steps.some(entry => entry.status !== 'succeeded'),
                 revision: Math.max(prior.revision, ...prior.steps.map(entry => entry.revision ?? prior.revision)) } }
-              : settled;
-            return describeProduction(operationId, prior);
-          }, undefined, prior.lastRequestId);
+              : step?.status === 'failed' && settled.ok
+                ? failure(step.code ?? 'COMMAND_FAILED', step.message ?? 'No production unit succeeded. Inspect the unit receipts.')
+                : settled;
+            return describe();
+          };
+          if ('jobId' in proof) {
+            const output = options.exportJobs?.inspect({ name: 'job.status', jobId: proof.jobId });
+            reply(settle(output ? readFormalOutput(proof, prior, output) : undefined));
+            return;
+          }
+          if (proof.late) { reply(settle(proof.late)); return; }
+          if (!readyWindow || proof.senderId !== readyWindow.webContents.id) { reply(describe()); return; }
+          dispatch(readyWindow, command, 18_000, observed => {
+            const check = observed.ok ? DesktopAutomationResultSchema.safeParse(observed.data.receipt) : undefined;
+            return settle(check?.success ? check.data : undefined);
+          }, undefined, proof.requestId);
           return;
         }
         if (command.name === 'production.status' || command.name === 'production.cancel') {

@@ -1,3 +1,4 @@
+import { desktopAutomationSocket } from '../helpers/desktopAutomationSocket';
 import { createDesktopAutomationAssetImporter } from '../../src/main/ipc/desktop-automation-asset-import';
 import { executeDesktopAssetImport } from '../../src/renderer/shell/desktopAutomationAssetImport';
 import { AssetImportResponseSchema } from '../../src/shared/asset-import-api';
@@ -11,7 +12,7 @@ import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
 import { mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import { collectGenesisSceneNeeds, evaluateShotAtTime, ProjectSchema, scanAssetReferences, ShotService } from '../../src/domain';
 import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExportShotAtTime';
 import { ProjectService } from '../../src/main/services/ProjectService';
@@ -728,8 +729,7 @@ async function detachedGenesisProductionHarness() {
   const cli = path.resolve('scripts/panda-live.cjs');
   const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, userData: directory, cliFile: cli,
     appVersion: 'test', getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow });
-  const run = async (name: string, params?: object) => JSON.parse((await promisify(execFile)(process.execPath,
-    [cli, '--session-dir', directory, name, ...(params ? [JSON.stringify(params)] : [])])).stdout);
+  const run = await desktopAutomationSocket(path.join(directory, (await readdir(directory)).find(name => name.startsWith('desktop-automation-'))!));
   const bootstrap = await run('session.info');
   const snap = editor.getSnapshot()!;
   const session = { sessionId: bootstrap.data.sessionId, projectId: snap.project.id, instanceId: editor.getProjectInstanceId()! };
@@ -897,6 +897,41 @@ it('settles unknown staged production without replay and rejects archiving uncon
     expect(await executeGenesisScriptCommand(failRequest, actions)).toMatchObject({ ok: false });
     expect(await run('production.reconcile', failed)).toMatchObject({ ok: true, data: { status: 'failed' } });
     expect(editor.getSnapshot()!.revision).toBe(next.expectedRevision + 1);
+  } finally { close(); editor.clear(); }
+});
+
+it('recovers declared Shot, actor and prop aliases from the original saved production unit', async () => {
+  const { root, editor, actions, ipc, sender, senderFrame, requests, close, run, session } =
+    await detachedGenesisProductionHarness();
+  try {
+    const lead = { kind: 'cast', blockIndex: 1, index: 0 }, prop = { kind: 'prop', blockIndex: 1, index: 0 };
+    const receipt = { session, operationId: randomUUID() };
+    const expectedRevision = editor.getSnapshot()!.revision;
+    await run('production.submit', { ...receipt, expectedRevision, script: { units: [
+      { id: 'create', script: '镜头：原正式镜头\n出场：李四[整图]\n道具：圆凳',
+        shotAliases: { hero: 1 }, slotAliases: { actor: lead, chair: prop } },
+      { id: 'deferred', dependsOn: ['create'], script: '镜头：不可以自动再跑' },
+    ] } });
+    const original = DesktopAutomationRendererRequestSchema.parse(requests[0]);
+    ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, { requestId: original.requestId,
+      result: { ok: false, code: 'TIMEOUT', outcomeUnknown: true, message: 'Lost acknowledgement.' } });
+    expect(await run('production.reconcile', receipt)).toMatchObject({ ok: true, data: { status: 'unknown' } });
+    expect((await executeGenesisScriptCommand(original, actions)).ok).toBe(true);
+    const disk = JSON.parse(await readFile(path.join(root, 'project.json'), 'utf8'));
+    const shot = disk.shots.find((item: { name: string }) => item.name === '原正式镜头');
+    const actor = shot.layers.find((item: { source: { kind: string } }) => item.source.kind === 'character');
+    const chair = shot.layers.find((item: { source: { kind: string } }) => item.source.kind === 'asset');
+    const result = await run('production.reconcile', receipt);
+    expect(result).toMatchObject({ ok: true, data: { status: 'partial', steps: [
+      { id: 'create', status: 'succeeded', shotAliases: { hero: shot.id }, slotAliases: {
+        actor: { shotId: shot.id, layerId: actor.id, binding: { kind: 'cast', characterId: actor.source.characterId } },
+        chair: { shotId: shot.id, layerId: chair.id, binding: { kind: 'image', assetId: chair.source.assetId } },
+      } }, { id: 'deferred', status: 'blocked' },
+    ] } });
+    expect(await run('production.reconcile', receipt)).toEqual(result);
+    expect(await run('production.status', receipt)).toEqual(result);
+    expect(editor.history.getSnapshot().undoCount).toBe(1);
+    expect(requests).toHaveLength(1);
   } finally { close(); editor.clear(); }
 });
 
@@ -1069,10 +1104,9 @@ it('binds dependent production slots by committed IDs and delivers a native copy
   } };
   const cli = path.resolve('scripts/panda-live.cjs');
   const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, userData: directory, cliFile: cli,
-    appVersion: 'test', exportJobs, importAssets, getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow });
+    appVersion: 'test', exportJobs: { ...exportJobs, whenCopySettled: () => undefined }, importAssets, getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow });
   try {
-    const run = async (name: string, params?: object) => JSON.parse((await promisify(execFile)(process.execPath,
-      [cli, '--session-dir', directory, name, ...(params ? [JSON.stringify(params)] : [])])).stdout);
+    const run = await desktopAutomationSocket(path.join(directory, (await readdir(directory)).find(name => name.startsWith('desktop-automation-'))!));
     const before = editor.getSnapshot()!;
     const session = { sessionId: (await run('session.info')).data.sessionId, projectId: before.project.id,
       instanceId: editor.getProjectInstanceId() };
@@ -1091,11 +1125,14 @@ it('binds dependent production slots by committed IDs and delivers a native copy
       .rejects.toMatchObject({ stdout: expect.stringContaining('INVALID_REQUEST') });
     expect(editor.getSnapshot()).toBe(before);
     await run('production.submit', args);
-    let status = await run('production.status', receipt);
-    for (let attempt = 0; attempt < 8 && status.data.status === 'running'; attempt++) {
-      await new Promise(resolve => setTimeout(resolve, 30));
-      status = await run('production.status', receipt);
-    }
+    let status = await vi.waitFor(async () => {
+      const reading = await run('production.status', receipt);
+      expect(reading).toMatchObject({ ok: true, data: { status: 'unknown', recoveryTarget: { kind: 'copy',
+        jobId: expect.any(String), unitId: 'handoff' } } });
+      return reading;
+    }, { timeout: 3_200, interval: 25 });
+    await exportJobs.whenCopySettled(status.data.recoveryTarget.jobId);
+    status = await run('production.reconcile', receipt);
     expect(status).toMatchObject({ ok: true, data: { status: 'completed', steps: [
       { id: 'stage', status: 'succeeded', revision: before.revision + 1, slotAliases: {
         lead: { binding: { kind: 'cast', characterId: expect.any(String) } },

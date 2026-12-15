@@ -1,3 +1,4 @@
+import { desktopAutomationSocket } from '../helpers/desktopAutomationSocket';
 import { execFile } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
@@ -261,7 +262,7 @@ it('settles a dependent formal export and cannot start delivery after the Projec
   const cli = path.resolve('scripts/panda-live.cjs');
   const projectId = randomUUID(), mainFrame = { routingId: 19 };
   const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
-  let revision = 7, staleDuringPrep = false;
+  let revision = 7, staleDuringPrep = false, loseExportAcknowledgement = false;
   const sender = { id: 11, mainFrame, isLoadingMainFrame: () => false, send: (_channel: string, raw: unknown) => {
     const request = DesktopAutomationRendererRequestSchema.parse(raw);
     expect(request.command).toEqual({ name: 'query', target: { kind: 'project' } });
@@ -290,12 +291,14 @@ it('settles a dependent formal export and cannot start delivery after the Projec
     getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow, exportJobs: {
       request: formalRequest, inspect, has: id => jobData.has(id), whenCopySettled: () => undefined,
       whenPrepared: () => Promise.resolve().then(() => { if (staleDuringPrep) revision += 1; }),
-      whenExportSettled: async id => { jobData.set(id, { ...jobData.get(id), status: 'completed', outputPath: out }); },
+      whenExportSettled: async id => {
+        if (loseExportAcknowledgement) throw Error('Original completion acknowledgement lost.');
+        jobData.set(id, { ...jobData.get(id), status: 'completed', outputPath: out });
+      },
     } });
   try {
     const descriptor = path.join(dir, (await readdir(dir))[0]!);
-    const run = async (command: string, params?: object) =>
-      JSON.parse((await exec(process.execPath, [cli, '--session-file', descriptor, command, ...(params ? [JSON.stringify(params)] : [])])).stdout);
+    const run = await desktopAutomationSocket(descriptor);
     const identity = (await run('session.info')).data;
     const session = { sessionId: identity.sessionId, projectId, instanceId: 3 };
     const item = { id: 'deliver', exportMedia: { outputPath: out, target: { format: 'mp4', scope: { kind: 'project' } } } };
@@ -316,6 +319,33 @@ it('settles a dependent formal export and cannot start delivery after the Projec
     });
     expect(formalRequest.mock.calls.map(([command]) => command.name)).toEqual(['export.prepare', 'export.start', 'export.prepare']);
     expect(inspect).toHaveBeenCalledWith(expect.objectContaining({ name: 'job.cancel' }));
+    staleDuringPrep = false;
+    loseExportAcknowledgement = true;
+    const uncertain = { session, operationId: randomUUID() };
+    await run('production.submit', { ...args, ...uncertain, expectedRevision: revision });
+    const lost = await run('production.reconcile', uncertain);
+    expect(lost).toMatchObject({ ok: true, data: { status: 'unknown', recoveryTarget: { kind: 'export', destination: out } } });
+    const id = lost.data.recoveryTarget.jobId;
+    const original = jobData.get(id)!;
+    jobData.set(id, { ...original, instanceId: session.instanceId + 1, status: 'completed', outputPath: out });
+    expect(await run('production.reconcile', uncertain)).toMatchObject({ data: { status: 'unknown' } });
+    jobData.set(id, { ...original, status: 'completed', outputPath: out });
+    const recovered = await run('production.reconcile', uncertain);
+    expect(recovered).toMatchObject({ ok: true, data: { status: 'completed', steps: [{ id: 'deliver', status: 'succeeded', exportJobId: id }] } });
+    expect(await run('production.reconcile', uncertain)).toEqual(recovered);
+    expect(formalRequest.mock.calls.filter(([command]) => command.name === 'export.start')).toHaveLength(2);
+    const failure = { session, operationId: randomUUID() };
+    await run('production.submit', { ...args, ...failure, expectedRevision: revision });
+    const uncertainFailure = await run('production.reconcile', failure);
+    const failedJob = uncertainFailure.data.recoveryTarget.jobId;
+    jobData.set(failedJob, { ...jobData.get(failedJob), status: 'failed', error: 'Formal writer refused the destination.',
+      incomplete: true, recoveryPath: path.join(dir, 'partial.mp4') });
+    expect(await run('production.reconcile', failure)).toMatchObject({ data: { status: 'unknown' } });
+    jobData.set(failedJob, { ...jobData.get(failedJob), incomplete: false, recoveryPath: undefined });
+    expect(await run('production.reconcile', failure)).toMatchObject({ data: { status: 'failed', steps: [
+      { id: 'deliver', status: 'failed', message: 'Formal writer refused the destination.' },
+    ] } });
+    expect(formalRequest.mock.calls.filter(([command]) => command.name === 'export.start')).toHaveLength(3);
   } finally {
     close();
     await rm(dir, { recursive: true, force: true });

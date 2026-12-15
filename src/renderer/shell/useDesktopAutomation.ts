@@ -19,6 +19,7 @@ import { executeGenesisScriptCommand, reconcileGenesisProduction } from './deskt
 import { executeDesktopFlaRaster, executeDesktopFlaSound, executeDesktopFlaSnapshot, executeDesktopFlaSequence } from './desktopAutomationFlaRaster';
 import { executeDesktopResourceCommand } from './desktopAutomationResources';
 import { executeDesktopAssetDelete } from './desktopAutomationAssetDelete';
+import { readDesktopProductionMediaReceipt, rememberDesktopProductionMediaReceipt } from './desktopAutomationMediaReceipt';
 import { executeDesktopAssetImport } from './desktopAutomationAssetImport';
 import type { EditorProjectSnapshot } from '../stores/EditorProjectStore';
 import { executeDesktopAutomation } from './desktopAutomationCommands';
@@ -122,6 +123,7 @@ export function useDesktopAutomation(state: EditorState): void {
         if (asynchronous) {
           dispatching = true;
           void asynchronous.then(result => {
+            rememberDesktopProductionMediaReceipt(request, result);
             if (!disposed) bridge?.respond({ requestId: request.requestId, result });
           }, () => {
             if (!disposed) bridge?.respond({ requestId: request.requestId,
@@ -162,8 +164,11 @@ export function useDesktopAutomation(state: EditorState): void {
           if (!disposed) bridge.respond({ requestId: request.requestId, result });
         };
         const unavailable = () => send({ ok: false, code: 'UNAVAILABLE', message: 'Unable to verify the original production receipt.' });
-        if (!actions || Date.now() >= request.deadlineMs) unavailable();
-        else void reconcileGenesisProduction(request, actions).then(send, unavailable);
+        if (Date.now() >= request.deadlineMs) { unavailable(); return; }
+        const media = readDesktopProductionMediaReceipt(request);
+        if (media) send(media);
+        else if (actions) void reconcileGenesisProduction(request, actions).then(send, unavailable);
+        else unavailable();
         return;
       }
       if (request.command.name === 'asset.image.read' || request.command.name === 'animation.frame.read' || request.command.name === 'character.appearance.read') {
