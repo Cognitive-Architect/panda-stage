@@ -43,6 +43,7 @@ import {
 import {
   preparedLayerEvents,
   prepareShot,
+  type LocalLayerActivity,
   type PreparedShot,
   type PreparedShotLookups,
 } from './prepared-shot';
@@ -575,11 +576,11 @@ export interface LayerEvaluationIndex {
   readonly lookups: PreparedShotLookups;
 }
 
-// One local pose per eligible Layer in the exact immutable preparation.
+// One held pose per compiled immutable layer and exact set of events.
 // World dependencies, masks, locks and caller-specific projections continue
 // through the same formal evaluation after this cache.
 const localPoseByPreparation =
-  new WeakMap<PreparedShot, Map<string, { boundary: number; pose: EvaluatedLayer }>>();
+  new WeakMap<LocalLayerActivity, { boundary: number; pose: EvaluatedLayer }>();
 
 function localPoseBoundary(boundaries: readonly number[], timeMs: number): number {
   let lo = 0;
@@ -977,17 +978,12 @@ export function evaluatePreparedShotAtTime(
   const includeShake = options?.includeShake !== false;
   const noShakes: readonly ShakeEvent[] = [];
 
-  const eligible = prepared.localPoseBoundaries;
-  let localPoses = localPoseByPreparation.get(prepared);
-  if (!localPoses && eligible.size > 0) {
-    localPoses = new Map();
-    localPoseByPreparation.set(prepared, localPoses);
-  }
   const layers = prepared.layers
     .map((layer): EvaluatedLayer => {
-      const boundaries = eligible.get(layer.id);
-      const boundary = boundaries ? localPoseBoundary(boundaries, timeMs) : undefined;
-      const cached = boundary === undefined ? undefined : localPoses?.get(layer.id);
+      const activity = prepared.localActivityByLayerId.get(layer.id);
+      const boundary = activity && Number.isFinite(timeMs) ? localPoseBoundary(activity.boundaries, timeMs) : undefined;
+      const held = boundary !== undefined && !activity!.continuous[boundary];
+      const cached = held ? localPoseByPreparation.get(activity!) : undefined;
       if (cached && cached.boundary === boundary) return { ...cached.pose };
       const preparedEvents = preparedLayerEvents(prepared, layer.id);
       const actionEvent = layer.source.kind === 'character'
@@ -1243,7 +1239,7 @@ export function evaluatePreparedShotAtTime(
         zIndex: layer.zIndex,
         ...(layer.visualEffects ? { visualEffects: layer.visualEffects } : {}),
       };
-      if (boundary !== undefined) localPoses?.set(layer.id, { boundary, pose: { ...pose } });
+      if (held) localPoseByPreparation.set(activity!, { boundary, pose: { ...pose } });
       return pose;
     });
 

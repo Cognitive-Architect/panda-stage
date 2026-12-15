@@ -55,8 +55,8 @@ export interface PreparedShot {
   readonly layers: readonly Layer[];
   readonly layersById: ReadonlyMap<string, Layer>;
   readonly eventsByLayerId: ReadonlyMap<string, PreparedLayerEvents>;
-  /** Present only for layers whose local pose has no between-boundary changes. */
-  readonly localPoseBoundaries: ReadonlyMap<string, readonly number[]>;
+  /** Local activity compiled from immutable bitmap/control layer inputs only. */
+  readonly localActivityByLayerId: ReadonlyMap<string, LocalLayerActivity>;
   /** Shared empty record for Layers without events. */
   readonly emptyLayerEvents: PreparedLayerEvents;
   readonly coverageMasks: ShotCoverageMaskResolution;
@@ -108,7 +108,7 @@ function prepareLayerEvents(events: readonly TimelineEvent[]): PreparedLayerEven
     moves: [],
     shakes: [],
     mouthCues: null,
-        characterActions: null,
+    characterActions: null,
   };
   for (const event of events) {
     bucket.all.push(event);
@@ -136,6 +136,41 @@ function prepareLayerEvents(events: readonly TimelineEvent[]): PreparedLayerEven
     // Legacy overlapping actions follow authored order, not the draw/event sort.
     characterActions: bucket.characterActions,
   };
+}
+
+export interface LocalLayerActivity {
+  readonly boundaries: readonly number[];
+  /** Interval 0 precedes the first boundary. */
+  readonly continuous: readonly boolean[];
+}
+
+const activityByLayer = new WeakMap<Layer, {
+  readonly events: readonly TimelineEvent[];
+  readonly activity: LocalLayerActivity;
+}>();
+
+function compileLocalActivity(layer: Layer, events: PreparedLayerEvents): LocalLayerActivity | undefined {
+  if ((layer.source.kind !== 'asset' && layer.source.kind !== 'control') ||
+      layer.startTimeMs || layer.shotMotion || layer.pinWarp) return undefined;
+  const cached = activityByLayer.get(layer);
+  if (cached && cached.events.length === events.authored.length &&
+      cached.events.every((event, i) => event === events.authored[i])) return cached.activity;
+  const changes = new Map<number, number>();
+  const add = (time: number, delta: number) => changes.set(time, (changes.get(time) ?? 0) + delta);
+  for (const event of events.all) {
+    if (event.type === 'visibility' || event.type === 'flip') add(event.startMs, 0);
+    else if (event.type === 'move' || event.type === 'scale' || event.type === 'opacity' || event.type === 'shake') {
+      // Last authored point is inclusive, including one-sample events.
+      add(event.startMs, 1);
+      add(Math.floor(event.endMs) + 1, -1);
+    } else return undefined;
+  }
+  const boundaries = [...changes.keys()].sort((a, b) => a - b);
+  let active = 0;
+  const continuous = [false, ...boundaries.map(time => (active += changes.get(time)!) !== 0)];
+  const activity = { boundaries, continuous };
+  activityByLayer.set(layer, { events: events.authored, activity });
+  return activity;
 }
 
 function scanLookups(project: Project): PreparedShotLookups {
@@ -193,16 +228,10 @@ export function prepareShot(project: Project, rawShot: Shot, lookups = scanLooku
   for (const [layerId, events] of grouped) {
     eventsByLayerId.set(layerId, prepareLayerEvents(events));
   }
-  const localPoseBoundaries = new Map<string, readonly number[]>();
+  const localActivityByLayerId = new Map<string, LocalLayerActivity>();
   for (const layer of layers) {
-    if ((layer.source.kind !== 'asset' && layer.source.kind !== 'control') ||
-        layer.startTimeMs || layer.shotMotion || layer.pinWarp) continue;
-    const events = eventsByLayerId.get(layer.id)?.all ?? EMPTY_EVENTS.all;
-    if (events.every(event => event.type === 'visibility' || event.type === 'flip')) {
-      // The event sort is already (startMs, id). Equal-time precedence remains
-      // in the formal evaluator; this index only determines when to rerun it.
-      localPoseBoundaries.set(layer.id, [...new Set(events.map(event => event.startMs))]);
-    }
+    const activity = compileLocalActivity(layer, eventsByLayerId.get(layer.id) ?? EMPTY_EVENTS);
+    if (activity) localActivityByLayerId.set(layer.id, activity);
   }
   return {
     project,
@@ -212,7 +241,7 @@ export function prepareShot(project: Project, rawShot: Shot, lookups = scanLooku
     layers,
     layersById,
     eventsByLayerId,
-    localPoseBoundaries,
+    localActivityByLayerId,
     emptyLayerEvents: EMPTY_EVENTS,
     coverageMasks: resolveShotCoverageMasks(shot),
     lookups,

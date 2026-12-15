@@ -375,8 +375,8 @@ it('reuses only exact discrete local intervals and re-evaluates parent space on 
     ],
   };
   const prepared = prepareShotCached(project, shot);
-  expect(prepared.localPoseBoundaries.get(IDS.layerAsset)).toEqual([120, 350]);
-  expect(prepared.localPoseBoundaries.has(IDS.layerChar)).toBe(false);
+  expect(prepared.localActivityByLayerId.get(IDS.layerAsset)?.boundaries).toEqual([120, 350]);
+  expect(prepared.localActivityByLayerId.has(IDS.layerChar)).toBe(false);
   const at = (t: number) => evaluatePreparedShotAtTime(prepared, t, { graphicFrameTimeMs: t + 1 })
     .layers.find(layer => layer.id === IDS.layerAsset)!;
   const a = at(130), b = at(245);
@@ -390,4 +390,21 @@ it('reuses only exact discrete local intervals and re-evaluates parent space on 
   const edited = { ...shot, timelineEvents: [] };
   expect(evaluatePreparedShotAtTime(prepareShotCached(project, edited), 350)
     .layers.find(layer => layer.id === IDS.layerAsset)).toMatchObject({ visible: true, flipX: false });
+});
+
+it('keeps continuous tween samples exact, across holds, reverse seeks and edited snapshots', () => {
+  const project = buildProjectWithAnimation();
+  const original = project.shots[0]!;
+  const first = { id: randomUUID(), type: 'move', layerId: IDS.layerAsset,
+    startMs: 100, endMs: 300, from: { x: 10, y: 0 }, to: { x: 210, y: 0 },
+    easing: 'linear' } as const;
+  const jump = { ...first, id: randomUUID(), startMs: 400, endMs: 400,
+    from: { x: 10, y: 0 }, to: { x: 90, y: 0 } };
+  const shot = { ...original, timelineEvents: [first, jump] };
+  const x = (s: typeof shot, t: number) => evaluatePreparedShotAtTime(prepareShotCached(project, s), t)
+    .layers.find(layer => layer.id === IDS.layerAsset)!.x;
+  expect([150, 250, 350, 400, 401, 450, 200].map(t => x(shot, t)))
+    .toEqual([60, 160, 210, 10, 90, 90, 110]);
+  expect(x({ ...shot, timelineEvents: [{ ...first, to: { x: 410, y: 0 } }, jump] }, 350)).toBe(410);
+  expect(x(shot, 350)).toBe(210);
 });
