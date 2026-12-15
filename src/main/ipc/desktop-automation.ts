@@ -53,6 +53,8 @@ type ProductionStepReceipt = {
   status: 'succeeded' | 'partial' | 'failed' | 'blocked' | 'unknown' | 'cancelled' | 'running';
   revision?: number;
   shotIds?: string[];
+  shotAliases?: Record<string, string>;
+  observationJobId?: string;
   dependency?: string;
   code?: FailureCode;
   message?: string;
@@ -203,7 +205,7 @@ function commandExamples(name: string, schema: z.ZodType) {
   return examples.filter(({ parameters }) => schema.safeParse({ ...parameters, name }).success);
 }
 
-const failure = (code: FailureCode, message: string): DesktopAutomationResult => ({ ok: false, code, message });
+const failure = (code: FailureCode, message: string): Extract<DesktopAutomationResult, { ok: false }> => ({ ok: false, code, message });
 
 /** The local socket has only this set of typed commands and never calls IPC chosen by the client. */
 export async function startDesktopAutomation(options: {
@@ -321,8 +323,14 @@ export async function startDesktopAutomation(options: {
   }
 
   function orderedProductionUnits(units: readonly ProductionScriptUnit[]) {
-    const ids = new Set(units.map(unit => unit.id));
-    if (ids.size !== units.length || units.some(unit => unit.dependsOn?.some(id => !ids.has(id)))) return null;
+    const declared = new Map(units.map(unit => [unit.id, unit]));
+    if (declared.size !== units.length || units.some(unit => unit.dependsOn?.some(id => !declared.has(id)))) return null;
+    for (const unit of units) {
+      if (!('observe' in unit)) continue;
+      const producer = declared.get(unit.observe.unitId);
+      if (!unit.dependsOn?.includes(unit.observe.unitId) || !producer || !('script' in producer) ||
+          !producer.shotAliases || !Object.hasOwn(producer.shotAliases, unit.observe.shotAlias)) return null;
+    }
     const ready = new Set<string>();
     const ordered: ProductionScriptUnit[] = [];
     while (ordered.length < units.length) {
@@ -367,6 +375,39 @@ export async function startDesktopAutomation(options: {
     return output;
   }
 
+  function checkedProjectRoot(result: DesktopAutomationResult, requested: ProductionReceipt['session'], revision?: number):
+    Extract<DesktopAutomationResult, { ok: false }> | { ok: true; root: string } {
+    if (!result.ok) return result;
+    const state = z.object({ session: z.object({ sessionId: z.uuid(), projectId: z.uuid(), instanceId: z.number() }),
+      project: z.object({ root: z.string().min(1) }), revision: z.number(), desktopAvailability: DesktopAutomationAvailabilityContextSchema })
+      .safeParse(result.data);
+    if (!state.success) return failure('NO_PROJECT', 'An active Project snapshot is required.');
+    if (!sameProductionSession(state.data.session, requested)) return failure('STALE_SESSION', 'The active Project instance changed.');
+    if (state.data.desktopAvailability.paused) return failure('PAUSED', 'Desktop automation is paused.');
+    if (state.data.desktopAvailability.busy) return failure('UNAVAILABLE', 'The editor has an active gesture or transaction.');
+    if (revision !== undefined && state.data.revision !== revision) {
+      return failure('REVISION_CONFLICT', 'The Project revision changed; query the editor before retrying.');
+    }
+    return { ok: true, root: state.data.project.root };
+  }
+
+  // Desktop state establishes the real root; the observation service checks
+  // the same revision against its synchronized Main snapshot before reading.
+  function readObservationScope(target: BrowserWindow, requested: ProductionReceipt['session'], revision: number,
+    run: (scope: Extract<DesktopAutomationResult, { ok: false }> | { ok: true; root: string }) => void) {
+    const requestId = randomUUID();
+    const deadlineMs = Date.now() + DESKTOP_AUTOMATION_TIMEOUT_MS;
+    const timer = setTimeout(() => complete(requestId, failure('TIMEOUT', 'Could not read the active Project for observation.')), DESKTOP_AUTOMATION_TIMEOUT_MS);
+    pending.set(requestId, { timer, deadlineMs, senderId: target.webContents.id,
+      onComplete: result => run(checkedProjectRoot(result, requested, revision)) });
+    try {
+      target.webContents.send(IPC_CHANNELS.DESKTOP_AUTOMATION_REQUEST, { requestId, sessionId, deadlineMs,
+        appVersion: options.appVersion, command: { name: 'query', target: { kind: 'project' } } });
+    } catch {
+      complete(requestId, failure('UNAVAILABLE', 'The desktop editor window closed.'));
+    }
+  }
+
   function runProductionUnits(target: BrowserWindow, operationId: string, units: readonly ProductionScriptUnit[],
     job: ProductionReceipt) {
     const steps: ProductionStepReceipt[] = [];
@@ -388,7 +429,12 @@ export async function startDesktopAutomation(options: {
       if (job.cancelRequested) { stop(from); return; }
       for (let index = from; index < units.length; index++) {
         const unit = units[index]!;
-        const dependency = unit.dependsOn?.find(id => outcomes.get(id) !== 'succeeded');
+        const observe = 'observe' in unit ? unit.observe : undefined;
+        const producer = observe ? steps.find(entry => entry.id === observe.unitId) : undefined;
+        const aliases = producer?.shotAliases;
+        const observedShot = observe && aliases && Object.hasOwn(aliases, observe.shotAlias) ? aliases[observe.shotAlias] : undefined;
+        const dependency = unit.dependsOn?.find(id => outcomes.get(id) !== 'succeeded' &&
+          !(id === observe?.unitId && observedShot && outcomes.get(id) === 'partial'));
         if (dependency) {
           outcomes.set(unit.id, 'blocked');
           steps.push({ id: unit.id, status: 'blocked', dependency });
@@ -396,9 +442,7 @@ export async function startDesktopAutomation(options: {
         }
         const step: ProductionStepReceipt = { id: unit.id, status: 'running' };
         steps.push(step);
-        const command: ScriptApplyCommand = { name: 'script.apply', session: job.session,
-          expectedRevision: revision, script: unit.script, allowPartialConfirm: unit.allowPartialConfirm };
-        runProduction(target, operationId, command, job, result => {
+        const onOutcome = (result: DesktopAutomationResult) => {
           if (result.ok) {
             const actual = result.data.revision;
             if (typeof actual !== 'number' || !Number.isSafeInteger(actual) || actual < revision) {
@@ -417,6 +461,20 @@ export async function startDesktopAutomation(options: {
             step.status = isPartialProduction(result) ? 'partial' : 'succeeded';
             if (Array.isArray(result.data.createdShotIds)) step.shotIds = result.data.createdShotIds
               .filter((id): id is string => typeof id === 'string');
+            if ('shotAliases' in unit && unit.shotAliases) {
+              const resolved = Object.entries(unit.shotAliases).flatMap(([alias, blockIndex]) => {
+                const shotId = rows.find(row => row.kind === 'shot' && row.blockIndex === blockIndex)?.createdShotId;
+                if (typeof shotId === 'string' && step.shotIds?.includes(shotId)) return [[alias, shotId] as const];
+                rows.push({ kind: 'shot-alias', alias, blockIndex, status: 'unavailable', message: 'No formal Shot was saved for this block.' });
+                return [];
+              });
+              step.shotAliases = Object.fromEntries(resolved);
+              if (resolved.length !== Object.keys(unit.shotAliases).length) {
+                step.status = 'partial';
+                details.set(unit.id, rows);
+                step.detailCount = rows.length;
+              }
+            }
           } else {
             step.status = result.outcomeUnknown ? 'unknown' : 'failed';
             step.code = result.code;
@@ -430,7 +488,47 @@ export async function startDesktopAutomation(options: {
           }
           outcomes.set(unit.id, step.status);
           if (status !== null) advance(index + 1);
-        });
+        };
+        if ('script' in unit) {
+          const command: ScriptApplyCommand = { name: 'script.apply', session: job.session,
+            expectedRevision: revision, script: unit.script, allowPartialConfirm: unit.allowPartialConfirm };
+          runProduction(target, operationId, command, job, onOutcome);
+        } else if (!observedShot || !options.frameObservation) {
+          step.status = 'failed';
+          step.message = !observedShot ? 'The named Shot was not formally committed.' : 'Formal frame observation is unavailable.';
+          outcomes.set(unit.id, step.status);
+          continue;
+        } else {
+          const jobs = options.frameObservation;
+          const jobId = randomUUID();
+          readObservationScope(target, job.session, revision, scope => {
+            if (job.cancelRequested) {
+              step.status = 'cancelled'; stop(index + 1); return;
+            }
+            if (!scope.ok) { onOutcome(scope); return; }
+            const requested = jobs.request({ name: 'observe.frames', session: job.session, expectedRevision: revision,
+              shotId: observedShot, jobId, samples: unit.observe.frameIndexes
+                ? { kind: 'frames', frameIndexes: unit.observe.frameIndexes } : { kind: 'milestones' } }, scope.root);
+            if (!requested.ok) {
+              onOutcome(requested.code === 'STALE_SESSION' || requested.code === 'REVISION_CONFLICT'
+                ? requested : failure('COMMAND_FAILED', requested.message));
+              return;
+            }
+            step.observationJobId = jobId;
+            step.shotIds = [observedShot];
+            void Promise.resolve(jobs.whenSettled(jobId)).then(() => {
+              const result = jobs.inspect({ name: 'job.status', jobId });
+              if (result.ok && result.data.status === 'completed' && result.data.jobId === jobId &&
+                  result.data.revision === revision && result.data.projectId === job.session.projectId &&
+                  result.data.instanceId === job.session.instanceId && result.data.shotId === observedShot) {
+                onOutcome({ ok: true, data: { revision } });
+              } else {
+                onOutcome(failure('COMMAND_FAILED', result.ok && typeof result.data.error === 'string'
+                  ? result.data.error : 'No completed formal observation for this Shot and revision.'));
+              }
+            }, () => onOutcome(failure('COMMAND_FAILED', 'Formal observation failed.')));
+          });
+        }
         return;
       }
       job.result = steps.some(step => step.status === 'succeeded' || step.status === 'partial')
@@ -790,7 +888,7 @@ export async function startDesktopAutomation(options: {
         }
         const units = typeof input !== 'string' ? orderedProductionUnits(input.units) : undefined;
         if (units === null) {
-          reply(failure('INVALID_REQUEST', 'Production units have repeated IDs, unknown dependencies, or a cycle.'));
+          reply(failure('INVALID_REQUEST', 'Production units have repeated IDs, unknown dependencies or Shot aliases, or a cycle.'));
           return;
         }
         const receipt: ProductionReceipt = { signature, generation, session: command.session, revision: command.expectedRevision, stagedDigest };
@@ -968,21 +1066,8 @@ export async function startDesktopAutomation(options: {
           return;
         }
         dispatch(target, { name: 'query', target: { kind: 'project' } }, AVAILABILITY_PROBE_TIMEOUT_MS, result => {
-          if (!result.ok) return result;
-          const state = z.object({ session: z.object({ sessionId: z.uuid(), projectId: z.uuid(), instanceId: z.number() }),
-            project: z.object({ root: z.string().min(1) }), revision: z.number(), desktopAvailability: DesktopAutomationAvailabilityContextSchema })
-            .safeParse(result.data);
-          if (!state.success) return failure('NO_PROJECT', 'An active Project snapshot is required.');
-          const { session, project, desktopAvailability } = state.data;
-          if (session.sessionId !== sessionId || session.projectId !== requested.projectId || session.instanceId !== requested.instanceId) {
-            return failure('STALE_SESSION', 'The active Project instance changed.');
-          }
-          if (desktopAvailability.paused) return failure('PAUSED', 'Desktop automation is paused.');
-          if (desktopAvailability.busy) return failure('UNAVAILABLE', 'The editor has an active gesture or transaction.');
-          if (revision !== undefined && state.data.revision !== revision) {
-            return failure('REVISION_CONFLICT', 'The Project revision changed; query the editor before retrying.');
-          }
-          return run(project.root);
+          const scope = checkedProjectRoot(result, requested, revision);
+          return scope.ok ? run(scope.root) : scope;
         });
       }
 

@@ -698,7 +698,7 @@ it('turns a structured script into saved editable shots through the existing Gen
   } finally { editor.clear(); }
 });
 
-it('retains a detached production receipt across CLI processes without running the script twice', async () => {
+async function detachedGenesisProductionHarness() {
   const { directory, root, editor, scripts, sync } = await harness(undefined, false, editorProjectStore);
   const controller = new GenesisActorCreationController(editor);
   const actions = {
@@ -724,12 +724,18 @@ it('retains a detached production receipt across CLI processes without running t
   const cli = path.resolve('scripts/panda-live.cjs');
   const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, userData: directory, cliFile: cli,
     appVersion: 'test', getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow });
+  const run = async (name: string, params?: object) => JSON.parse((await promisify(execFile)(process.execPath,
+    [cli, '--session-dir', directory, name, ...(params ? [JSON.stringify(params)] : [])])).stdout);
+  const bootstrap = await run('session.info');
+  const snap = editor.getSnapshot()!;
+  const session = { sessionId: bootstrap.data.sessionId, projectId: snap.project.id, instanceId: editor.getProjectInstanceId()! };
+  return { directory, root, editor, actions, ipc, sender, senderFrame, requests, cli, close, run, snap, session };
+}
+
+it('retains a detached production receipt across CLI processes without running the script twice', async () => {
+  const { root, editor, actions, ipc, sender, senderFrame, requests, close, run, snap, session } =
+    await detachedGenesisProductionHarness();
   try {
-    const run = async (name: string, params?: object) => JSON.parse((await promisify(execFile)(process.execPath,
-      [cli, '--session-dir', directory, name, ...(params ? [JSON.stringify(params)] : [])])).stdout);
-    const bootstrap = await run('session.info');
-    const snap = editor.getSnapshot()!;
-    const session = { sessionId: bootstrap.data.sessionId, projectId: snap.project.id, instanceId: editor.getProjectInstanceId()! };
     const receipt = { session, operationId: randomUUID() };
     const payload = { ...receipt, expectedRevision: snap.revision,
       script: { version: 1, shots: [{ name: '异步制作', durationMs: 900 }] } };
@@ -820,8 +826,16 @@ it('retains a detached production receipt across CLI processes without running t
       .rejects.toMatchObject({ stdout: expect.stringContaining('INVALID_REQUEST') });
     expect(await run('production.status', graph)).toMatchObject({ ok: true, data: { status: 'partial' } });
 
+  } finally { close(); editor.clear(); }
+});
+
+it('settles unknown staged production without replay and rejects archiving unconfirmed results', async () => {
+  const { directory, editor, actions, ipc, sender, senderFrame, requests, cli, close, run, session } =
+    await detachedGenesisProductionHarness();
+  try {
+    const generation = (await run('production.archive', { session })).data.generation;
     const settledCount = requests.length;
-    const interrupted = { session, generation: archive.data.generation, operationId: randomUUID() };
+    const interrupted = { session, generation: generation, operationId: randomUUID() };
     const largeScript = '镜头：长稿\n时长：3000ms\n对白：\n' +
       Array.from({ length: 7 }, (_, index) => `旁白：${index}${'长'.repeat(3500)}`).join('\n');
     const next = { ...interrupted, expectedRevision: editor.getSnapshot()!.revision, script: largeScript };
@@ -850,7 +864,7 @@ it('retains a detached production receipt across CLI processes without running t
     ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, { requestId: second.requestId,
       result: { ok: false, code: 'TIMEOUT', outcomeUnknown: true, message: 'Saved acknowledgement lost.' } });
     expect(await run('production.status', interrupted)).toMatchObject({ ok: true, data: { status: 'unknown' } });
-    await expect(run('production.archive', { session, expectedGeneration: archive.data.generation }))
+    await expect(run('production.archive', { session, expectedGeneration: generation }))
       .rejects.toMatchObject({ stdout: expect.stringContaining('UNAVAILABLE') });
     expect(await submitFile()).toMatchObject({ ok: true, data: { status: 'unknown' } });
     await expect(run('production.submit', { ...next, script: '镜头：再次尝试', operationId: randomUUID() })).rejects.toMatchObject({
@@ -871,7 +885,7 @@ it('retains a detached production receipt across CLI processes without running t
     expect(requests).toHaveLength(settledCount + 1);
     // A settled failure is not a save; it unlocks only after the same
     // dispatch's actual formal result is available to recovery.
-    const failed = { session, generation: archive.data.generation, operationId: randomUUID() };
+    const failed = { session, generation: generation, operationId: randomUUID() };
     await run('production.submit', { ...failed, expectedRevision: next.expectedRevision + 1, script: '镜头：不会创建\n模板：没有此模板' });
     const failRequest = DesktopAutomationRendererRequestSchema.parse(requests.at(-1));
     ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, { requestId: failRequest.requestId,
@@ -916,4 +930,79 @@ it('saves a shared background for explicitly selected new shots without rebuildi
   expect(editor.history.getSnapshot().undoCount).toBe(1);
   expect(editor.undo()).toBe(true);
   expect(editor.getSnapshot()!.project).toEqual(before.project);
+});
+
+it('resolves a forward-declared Shot alias into a formal observation only after its source is saved', async () => {
+  const { directory, root, editor, scripts, sync } = await harness(undefined, false, editorProjectStore);
+  const controller = new GenesisActorCreationController(editor);
+  const actions = {
+    plan: async (request: Parameters<GenesisScriptService['plan']>[0]) => scripts.plan(request),
+    commit: (...[request, label, present, settled]: Parameters<import('../../src/renderer/features/shots/GenesisScriptContext').GenesisScriptActions['commit']>) =>
+      controller.startScript(request, sync, value => scripts.commit(value), label, present, undefined, settled),
+    preview: () => false,
+  };
+  const ipc = Object.assign(new EventEmitter(), { handle() {}, removeHandler() {} });
+  const senderFrame = { routingId: 13 };
+  const kinds: string[] = [];
+  const sender = { id: 14, mainFrame: senderFrame, isLoadingMainFrame: () => false,
+    send: (_channel: string, raw: unknown) => {
+      const request = DesktopAutomationRendererRequestSchema.parse(raw);
+      kinds.push(request.command.name);
+      if (request.command.name === 'query') {
+        const snapshot = editor.getSnapshot()!;
+        ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame },
+          { requestId: request.requestId, result: { ok: true, data: { session: { sessionId: request.sessionId,
+            projectId: snapshot.project.id, instanceId: editor.getProjectInstanceId() }, project: { root },
+          revision: snapshot.revision, desktopAvailability: { hasProject: true, dirty: false, paused: false, busy: false,
+            navigationBlocked: false, lifecycleAvailable: true, visualAvailable: true } } } });
+      } else void executeGenesisScriptCommand(request, actions).then(result =>
+        ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, { requestId: request.requestId, result }));
+    } };
+  let observed: Record<string, unknown> = {};
+  const frameObservation = {
+    has: (jobId: string) => jobId === observed.jobId,
+    whenSettled: () => Promise.resolve(),
+    request: captureObservation,
+    inspect: () => ({ ok: true as const, data: observed }),
+  };
+  function captureObservation(cmd: import('../../src/shared/desktop-automation-api').DesktopFrameObservationCommand, projectRoot: string) {
+    expect(projectRoot).toBe(root);
+    expect(editor.getSnapshot()?.project.shots.some(shot => shot.id === cmd.shotId && shot.name === '有名镜头')).toBe(true);
+    expect(cmd.samples).toEqual({ kind: 'frames', frameIndexes: [0, 4] });
+    observed = { jobId: cmd.jobId, status: 'completed', projectId: cmd.session.projectId, instanceId: cmd.session.instanceId,
+      revision: cmd.expectedRevision, shotId: cmd.shotId };
+    return { ok: true as const, data: observed };
+  }
+  const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, userData: directory,
+    cliFile: path.resolve('scripts/panda-live.cjs'), appVersion: 'test', frameObservation,
+    getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow });
+  try {
+    const run = async (name: string, params?: object) => JSON.parse((await promisify(execFile)(process.execPath,
+      ['scripts/panda-live.cjs', '--session-dir', directory, name, ...(params ? [JSON.stringify(params)] : [])])).stdout);
+    const before = editor.getSnapshot()!;
+    const session = { sessionId: (await run('session.info')).data.sessionId,
+      projectId: before.project.id, instanceId: editor.getProjectInstanceId() };
+    const receipt = { session, operationId: randomUUID() };
+    const args = { ...receipt, expectedRevision: before.revision };
+    const create = { id: 'create', script: '镜头：有名镜头', shotAliases: { hero: 1 } };
+    const look = { id: 'review', dependsOn: ['create'], observe: { unitId: 'create', shotAlias: 'hero', frameIndexes: [0, 4] } };
+    await expect(run('production.submit', { ...args, script: { units: [{ ...look, observe: { ...look.observe, shotAlias: 'unknown' } }, create] } }))
+      .rejects.toMatchObject({ stdout: expect.stringContaining('INVALID_REQUEST') });
+    expect(kinds).toEqual([]);
+    await run('production.submit', { ...args, script: { units: [look, create] } });
+    let status = await run('production.status', receipt);
+    for (let attempt = 0; attempt < 8 && status.data.status === 'running'; attempt++) {
+      await new Promise(resolve => setTimeout(resolve, 35));
+      status = await run('production.status', receipt);
+    }
+    const target = editor.getSnapshot()!.project.shots.find(shot => shot.name === '有名镜头')!;
+    expect(status).toMatchObject({ ok: true, data: { status: 'completed', steps: [
+      { id: 'create', status: 'succeeded', shotAliases: { hero: target.id } },
+      { id: 'review', status: 'succeeded', revision: before.revision + 1, observationJobId: observed.jobId, shotIds: [target.id] },
+    ] } });
+    expect(kinds).toEqual(['script.apply', 'query']);
+    expect(editor.history.getSnapshot().undoCount).toBe(1);
+    expect(JSON.parse(await readFile(path.join(root, 'project.json'), 'utf8')).shots)
+      .toContainEqual(expect.objectContaining({ id: target.id, name: '有名镜头' }));
+  } finally { close(); editor.clear(); }
 });

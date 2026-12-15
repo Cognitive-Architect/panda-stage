@@ -133,12 +133,22 @@ const structuredScript = z.strictObject({
 export const DesktopScriptInputSchema = z.union([scriptText, structuredScript]);
 
 
-const ProductionUnit = z.strictObject({
-  id: key,
-  dependsOn: z.array(key).max(31).optional(),
-  script: DesktopScriptInputSchema,
-  allowPartialConfirm: z.boolean().optional(),
-});
+const productionUnitIdentity = { id: key, dependsOn: z.array(key).max(31).optional() };
+const ProductionUnit = z.union([
+  z.strictObject({
+    ...productionUnitIdentity,
+    script: DesktopScriptInputSchema,
+    allowPartialConfirm: z.boolean().optional(),
+    shotAliases: z.record(key, z.number().int().min(1).max(64))
+      .refine(entries => Object.keys(entries).length <= 32, 'Declare at most 32 Shot aliases.').optional(),
+  }),
+  z.strictObject({
+    ...productionUnitIdentity,
+    observe: z.strictObject({ unitId: key, shotAlias: key,
+      frameIndexes: z.array(ms).min(1).max(8)
+        .refine(indexes => new Set(indexes).size === indexes.length, 'Select each frame once.').optional() }),
+  }),
+]);
 export const ProductionScriptSchema = z.union([
   DesktopScriptInputSchema,
   z.strictObject({ units: z.array(ProductionUnit).min(1).max(32) }),
