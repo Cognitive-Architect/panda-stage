@@ -351,10 +351,12 @@ describe('Native Opt & Ext (#1393-#1403) joint regression', () => {
     });
 
     // 8. OPT-01B (#1394): Single-pass formal export evaluation
-    const evalSpy = vi.spyOn(evaluateShotModule, 'evaluateShotAtTime');
+    const evalSpy = vi.spyOn(evaluateShotModule, 'evaluatePreparedShotAtTime');
     const cues = buildDialogueSubtitleCues(currentShot().dialogues);
     const exportFrame = evaluateFormalExportFrame(currentProject(), currentShot(), 250, cues);
     expect(evalSpy).toHaveBeenCalledTimes(1);
+    expect(evalSpy.mock.calls[0]?.[0].project).toBe(currentProject());
+    expect(evalSpy.mock.calls[0]?.[1]).toBe(250);
     expect(exportFrame.subtitle?.id).toBe(fixture.dialogueId);
     evalSpy.mockRestore();
 
