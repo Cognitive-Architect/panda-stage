@@ -34,10 +34,10 @@ function streamTransport(descriptor) {
     socket = undefined;
     clear();
     if (active) {
-      const { reject, timer } = active;
+      const { id, reject, timer } = active;
       active = undefined;
       clearTimeout(timer);
-      reject(error);
+      reject(Object.assign(error, { wireRequestId: id }));
     }
     link.destroy();
   }
@@ -58,12 +58,12 @@ function streamTransport(descriptor) {
         chunks.push(chunk.subarray(0, end));
         const frame = JSON.parse(Buffer.concat(chunks).toString('utf8'));
         if (frame.id !== active.id || typeof frame.result?.ok !== 'boolean') throw new Error('Desktop reply does not match the request.');
-        const { resolve, timer, started, connected } = active;
+        const { id, resolve, timer, started, connected } = active;
         active = undefined;
         clearTimeout(timer);
         clear();
         if (['UNAUTHORIZED', 'INVALID_REQUEST'].includes(frame.result.code)) disconnect(link, new Error('Request rejected.'));
-        resolve({ result: frame.result, timing: { elapsedMs: performance.now() - started, reusedConnection: connected, ...frame.timing } });
+        resolve({ result: frame.result.outcomeUnknown ? { ...frame.result, wireRequestId: id } : frame.result, timing: { elapsedMs: performance.now() - started, reusedConnection: connected, ...frame.timing } });
       } catch (error) {
         disconnect(link, error);
       }
@@ -121,10 +121,56 @@ function writeResult(output, result) {
   });
 }
 
-async function runStream(descriptor, input, output, discoveryMs) {
-  const transport = streamTransport(descriptor);
+const rehearsalRevisionActions = new Set(['start', 'confirm', 'extract-motion']);
+
+function withBoundProject(request, bound) {
+  if (!bound || 'session' in request || 'expectedRevision' in request ||
+      (request.name === 'rehearsal' && request.action && typeof request.action === 'object' && 'expectedRevision' in request.action)) {
+    throw new Error('Use an explicit bind first, or pass explicit guards without useBoundProject.');
+  }
+  if (request.name === 'rehearsal') {
+    return { ...request, session: bound.session,
+      ...(rehearsalRevisionActions.has(request.action?.kind) ?
+        { action: { ...request.action, expectedRevision: bound.revision } } : {}) };
+  }
+  return { ...request, session: bound.session, expectedRevision: bound.revision };
+}
+
+async function runStream(descriptor, findSessions, input, output, discoveryMs) {
+  let transport = streamTransport(descriptor);
+  let needsRebind = false;
   let bound;
   let first = true;
+  async function recovery() {
+    needsRebind = true;
+    bound = undefined;
+    transport.close();
+    try {
+      const sessions = (await findSessions()).map(session => session.info);
+      return { status: sessions.length ? 'bind-required' : 'no-live-session', sessions };
+    } catch {
+      return { status: 'discovery-failed' };
+    }
+  }
+  async function inspectSession(sessionId, timings, adopt) {
+    const selected = (await findSessions()).find(session => session.info.sessionId === sessionId);
+    if (!selected) return { result: { ok: false, code: 'SESSION_REQUIRED', message: 'The explicitly selected desktop session is no longer live.' } };
+    const candidate = streamTransport(selected.descriptor);
+    try {
+      const answer = await candidate.send({ name: 'query', target: { kind: 'project' } }, timings);
+      // Never install a discovered endpoint without rechecking all requested identities.
+      if (answer.result.ok && adopt?.(answer.result.data)) {
+        transport.close();
+        transport = candidate;
+        needsRebind = false;
+      }
+      return answer;
+    } catch {
+      return { result: { ok: false, code: 'UNAVAILABLE', message: 'Could not query the explicitly selected desktop session.' } };
+    } finally {
+      if (transport !== candidate) candidate.close();
+    }
+  }
   try {
     for await (const line of streamLines(input)) {
       let id = null, response;
@@ -139,36 +185,70 @@ async function runStream(descriptor, input, output, discoveryMs) {
 
         const request = parsed.command;
         const isBind = request.name === 'bind';
-        if (isBind && (!request.projectId || !Number.isSafeInteger(request.instanceId) || Object.keys(request).length !== 3)) {
-          throw new Error('bind requires the explicitly selected projectId and instanceId.');
-        }
-        if (parsed.useBoundProject && (!bound || request.session || request.expectedRevision !== undefined)) {
-          throw new Error('Use an explicit bind first, or pass the full session and revision without useBoundProject.');
-        }
-        const command = isBind ? { name: 'query', target: { kind: 'project' } }
-          : parsed.useBoundProject ? { ...request, session: bound.session, expectedRevision: bound.revision } : request;
-        const retryable = isBind || ['query', 'state', 'session.info', 'help', 'capabilities'].includes(command.name);
         let answer;
-        try {
-          answer = await transport.send(command, parsed.timings === true);
-        } catch {
-          if (retryable) answer = await transport.send(command, parsed.timings === true);
-          else {
-            if (parsed.useBoundProject || bound?.session.projectId === command.session?.projectId) bound = undefined;
-            answer = { result: { ok: false, code: 'UNAVAILABLE', outcomeUnknown: true,
-              message: 'Connection ended before a receipt arrived. Verify the original operation or saved state; it was not repeated.' } };
+        if (request.name === 'sessions') {
+          if (parsed.useBoundProject || Object.keys(request).length !== 1) throw new Error('sessions takes no parameters.');
+          answer = { result: { ok: true, data: { sessions: (await findSessions()).map(session => session.info) } } };
+        } else if (request.name === 'inspect-session') {
+          if (parsed.useBoundProject || Object.keys(request).length !== 2 || typeof request.sessionId !== 'string' || !request.sessionId) {
+            throw new Error('inspect-session requires a sessionId and does not bind it.');
           }
-        }
-        if (isBind) {
-          const actual = answer.result.data;
-          if (actual?.session?.projectId !== request.projectId || actual?.session?.instanceId !== request.instanceId ||
-              !Number.isSafeInteger(actual?.revision)) {
+          answer = await inspectSession(request.sessionId, parsed.timings === true);
+        } else {
+          if (isBind) {
+            if (parsed.useBoundProject || typeof request.projectId !== 'string' || !request.projectId ||
+                !Number.isSafeInteger(request.instanceId) || request.instanceId < 0 ||
+                (request.sessionId !== undefined && (typeof request.sessionId !== 'string' || !request.sessionId)) ||
+                Object.keys(request).some(key => !['name', 'sessionId', 'projectId', 'instanceId'].includes(key))) {
+              throw new Error('bind requires the explicitly selected projectId and instanceId, and sessionId when recovering.');
+            }
             bound = undefined;
-            answer.result = { ok: false, code: 'STALE_SESSION', message: 'The selected Project instance is not active.' };
-          } else bound = { session: actual.session, revision: actual.revision };
-        } else if (bound && parsed.useBoundProject) {
-          if (answer.result.code === 'STALE_SESSION' || answer.result.code === 'REVISION_CONFLICT' || answer.result.outcomeUnknown) bound = undefined;
-          else if (answer.result.ok && Number.isSafeInteger(answer.result.data?.revision)) bound.revision = answer.result.data.revision;
+            if (request.sessionId !== undefined) {
+              answer = await inspectSession(request.sessionId, parsed.timings === true, actual =>
+                actual?.session?.sessionId === request.sessionId && actual.session.projectId === request.projectId &&
+                actual.session.instanceId === request.instanceId && Number.isSafeInteger(actual.revision));
+            }
+          }
+          if (!answer && needsRebind) {
+            answer = { result: { ok: false, code: 'SESSION_REQUIRED',
+              message: 'Run sessions, verify the intended Project, then bind with its sessionId, projectId and instanceId.' } };
+          }
+          if (!answer) {
+            const command = isBind ? { name: 'query', target: { kind: 'project' } }
+              : parsed.useBoundProject ? withBoundProject(request, bound) : request;
+            const retryable = isBind || ['query', 'state', 'session.info', 'help', 'capabilities'].includes(command.name);
+            try {
+              answer = await transport.send(command, parsed.timings === true);
+            } catch (error) {
+              if (retryable) {
+                try { answer = await transport.send(command, parsed.timings === true); } catch {
+                  answer = { result: { ok: false, code: 'UNAVAILABLE', message: 'Could not query the original desktop connection.' },
+                    recovery: await recovery() };
+                }
+              } else {
+                answer = { result: { ok: false, code: 'UNAVAILABLE', outcomeUnknown: true,
+                  wireRequestId: error.wireRequestId,
+                  message: 'Connection ended before a receipt arrived. Verify the original operation or saved state; it was not repeated.' } };
+              }
+            }
+            if (answer.result.outcomeUnknown) {
+              if (parsed.useBoundProject || bound?.session.projectId === command.session?.projectId) bound = undefined;
+              if (typeof command.operationId === 'string' && !answer.result.operationId) answer.result.operationId = command.operationId;
+            }
+            if (answer.result.code === 'UNAUTHORIZED') answer.recovery = await recovery();
+          }
+
+          if (isBind && answer.result.ok) {
+            const actual = answer.result.data;
+            if (actual?.session?.projectId !== request.projectId || actual?.session?.instanceId !== request.instanceId ||
+                (request.sessionId !== undefined && actual.session.sessionId !== request.sessionId) ||
+                !Number.isSafeInteger(actual?.revision)) {
+              answer.result = { ok: false, code: 'STALE_SESSION', message: 'The selected Project instance is not active.' };
+            } else bound = { session: actual.session, revision: actual.revision };
+          } else if (bound && parsed.useBoundProject) {
+            if (answer.result.code === 'STALE_SESSION' || answer.result.code === 'REVISION_CONFLICT' || answer.result.outcomeUnknown) bound = undefined;
+            else if (answer.result.ok && Number.isSafeInteger(answer.result.data?.revision)) bound.revision = answer.result.data.revision;
+          }
         }
         response = { id, ...answer, ...(parsed.timings && first && answer.timing ?
           { timing: { ...answer.timing, discoveryMs } } : {}) };
@@ -262,6 +342,26 @@ async function discover(dir) {
     for (const session of results) if (session) live.push(session);
   }
   return live.sort((a, b) => a.info.sessionId.localeCompare(b.info.sessionId));
+}
+
+async function findLiveSessions(options) {
+  const file = options['--session-file'];
+  const folder = options['--session-dir'] ?? (file && path.dirname(path.resolve(file)));
+  const sessions = (await Promise.all((folder ? [folder] : defaultSessionDirs()).map(discover))).flat();
+  if (file && !SESSION_FILENAME.test(path.basename(file))) {
+    // Explicit custom descriptor paths still participate, but only after a live identity handshake.
+    try {
+      const descriptor = await readDescriptor(file);
+      const result = await command(descriptor, 'session.info', {}, 700);
+      const data = result.ok && result.data;
+      if (data && data.protocol === descriptor.protocol &&
+          typeof data.sessionId === 'string' && SESSION_FILENAME.test(`desktop-automation-${data.sessionId}.json`) &&
+          typeof data.appVersion === 'string') {
+        sessions.push({ descriptor, info: { protocol: data.protocol, sessionId: data.sessionId, appVersion: data.appVersion } });
+      }
+    } catch { /* Original custom descriptor is no longer usable. */ }
+  }
+  return [...new Map(sessions.map(session => [session.info.sessionId, session])).values()];
 }
 
 const visualCommands = ['library.preview', 'asset.image.read', 'animation.frame.read',
@@ -456,7 +556,7 @@ async function main(args, output, input) {
   }
   if (name === 'stream') {
     if (rawParams || options['--image-dir']) throw new Error('stream reads newline-delimited JSON from stdin; do not pass command parameters.');
-    return runStream(descriptor, input, output, performance.now() - discoveryStarted);
+    return runStream(descriptor, () => findLiveSessions(options), input, output, performance.now() - discoveryStarted);
   }
   let params = {};
   const paramsLimit = name === 'production.submit' ? 256 * 1024 : 64 * 1024;
