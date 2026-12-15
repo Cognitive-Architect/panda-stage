@@ -36,6 +36,7 @@ const STAGED_PRODUCTION_TTL_MS = 5 * 60_000;
 type ScriptApplyCommand = Extract<DesktopAutomationRendererRequest['command'], { name: 'script.apply' }>;
 type ProductionReceipt = {
   signature: string;
+  generation?: string;
   session: ScriptApplyCommand['session'];
   revision: number;
   stagedDigest?: string;
@@ -84,6 +85,7 @@ type EditorAvailability = DesktopAutomationAvailabilityContext | null | undefine
 
 function commandAvailability(name: string, context: EditorAvailability, flaAvailable: boolean, exportAvailable: boolean, libraryPreviewAvailable: boolean) {
   if (discoveryNames.has(name)) return { status: 'available' };
+  if (name === 'production.archive') return { status: 'conditional', reason: 'PRODUCTION_GENERATION_REQUIRED' };
   if (name === 'production.stage') return { status: 'conditional', reason: 'PRODUCTION_UPLOAD_REQUIRED' };
   if (name === 'production.status' || name === 'production.cancel') return { status: 'conditional', reason: 'PRODUCTION_OPERATION_REQUIRED' };
   if (isLibraryCommand(name)) return name === 'library.preview' && !libraryPreviewAvailable
@@ -160,8 +162,8 @@ function describeCommand(name: string, context: EditorAvailability, flaAvailable
     : name === 'batch' || name === 'sequence' ? 'group'
     : name === 'recipe.preview' || name === 'character.appearance.source' ? 'interactive'
     : name.endsWith('.plan') ? 'plan' : 'edit';
-  return { name, category, requiresProject: name === 'project.save' || name === 'project.save-as' || (!discovery && !isFlaInspectionCommand(name) && !isLibraryCommand(name) && !isJobControl(name) && name !== 'fla.video.import.status' && name !== 'query' && name !== 'production.status' && name !== 'production.cancel' && name !== 'production.stage' && !projectLifecycleNames.has(name)),
-    requiresEditor: !discovery && name !== 'production.status' && name !== 'production.cancel' && name !== 'production.stage' && !isFlaInspectionCommand(name) && !isLibraryCommand(name) && !isJobControl(name) && name !== 'fla.video.import.status', registered: true,
+  return { name, category, requiresProject: name === 'project.save' || name === 'project.save-as' || (!discovery && !isFlaInspectionCommand(name) && !isLibraryCommand(name) && !isJobControl(name) && name !== 'fla.video.import.status' && name !== 'query' && name !== 'production.status' && name !== 'production.cancel' && name !== 'production.archive' && name !== 'production.stage' && !projectLifecycleNames.has(name)),
+    requiresEditor: !discovery && name !== 'production.status' && name !== 'production.cancel' && name !== 'production.archive' && name !== 'production.stage' && !isFlaInspectionCommand(name) && !isLibraryCommand(name) && !isJobControl(name) && name !== 'fla.video.import.status', registered: true,
     availability: commandAvailability(name, context, flaAvailable, exportAvailable, libraryPreviewAvailable) };
 }
 
@@ -222,6 +224,8 @@ export async function startDesktopAutomation(options: {
   const sockets = new Set<Socket>();
   const videoImports = new Map<string, VideoImportJob>();
   const production = new Map<string, ProductionReceipt>();
+  let productionGeneration: string | undefined;
+  const productionKey = (operationId: string, generation?: string) => `${generation ?? 'legacy'}:${operationId}`;
   const stagedProduction = new Map<string, StagedProduction>();
   const pending = new Map<string, { socket?: Socket; onComplete?: (result: DesktopAutomationResult) => void; timer: NodeJS.Timeout; senderId: number; deadlineMs: number;
     projectResult?: (result: DesktopAutomationResult) => DesktopAutomationResult; fileCommand?: ScopedFileCommand }>();
@@ -291,6 +295,7 @@ export async function startDesktopAutomation(options: {
       : !result.ok && result.outcomeUnknown ? 'unknown' : job.cancelled ? 'cancelled'
       : result.ok ? isPartialProduction(result) ? 'partial' : 'completed' : 'failed';
     return { ok: true, data: { operationId, session: job.session, baseRevision: job.revision, status,
+      ...(job.generation ? { generation: job.generation } : {}),
       ...(job.steps ? { steps: job.steps } : {}), ...(result ? { result } : {}) } };
   }
 
@@ -562,25 +567,56 @@ export async function startDesktopAutomation(options: {
       }
       const window = options.getWindow();
       const readyWindow = window && !window.isDestroyed() && !window.webContents.isLoadingMainFrame() ? window : null;
+      if (command.name === 'production.archive') {
+        if (command.session.sessionId !== sessionId) {
+          reply(failure('STALE_SESSION', 'The desktop session changed.'));
+          return;
+        }
+        if (!command.expectedGeneration) {
+          productionGeneration ??= randomUUID();
+          reply({ ok: true, data: { generation: productionGeneration, archivedCount: 0 } });
+          return;
+        }
+        if (productionGeneration !== command.expectedGeneration) {
+          reply(failure('INVALID_REQUEST', 'The production generation is no longer current. Read it again without expectedGeneration.'));
+          return;
+        }
+        const managed = [...production].filter(([, job]) => job.generation === productionGeneration);
+        pruneProductionUploads();
+        if (managed.some(([, job]) => !job.result || (!job.result.ok && job.result.outcomeUnknown)) ||
+            [...stagedProduction.keys()].some(key => key.startsWith(productionGeneration + ':'))) {
+          reply(failure('UNAVAILABLE', 'The generation has active uploads or unknown/running operations.'));
+          return;
+        }
+        for (const [key] of managed) production.delete(key);
+        productionGeneration = randomUUID();
+        reply({ ok: true, data: { generation: productionGeneration, archivedCount: managed.length } });
+        return;
+      }
       if (command.name === 'production.stage') {
         if (command.session.sessionId !== sessionId) {
           reply(failure('STALE_SESSION', 'The desktop session changed.'));
           return;
         }
         pruneProductionUploads();
-        const { operationId, digest, index, count, session, chunk } = command;
+        const { operationId, generation, digest, index, count, session, chunk } = command;
+        if (generation && generation !== productionGeneration) {
+          reply(failure('INVALID_REQUEST', 'This production generation is closed. It cannot run again.'));
+          return;
+        }
+        const key = productionKey(operationId, generation);
         if (index >= count) {
           reply(failure('INVALID_REQUEST', 'Production upload index must be less than count.'));
           return;
         }
-        const existing = production.get(operationId);
+        const existing = production.get(key);
         if (existing) {
           reply(sameProductionSession(existing.session, session) && digest === existing.stagedDigest
             ? { ok: true, data: { operationId, status: 'submitted' } }
             : failure('INVALID_REQUEST', 'This upload identity is already in use.'));
           return;
         }
-        const prior = stagedProduction.get(operationId);
+        const prior = stagedProduction.get(key);
         if (prior && (!sameProductionSession(prior.session, session) || prior.digest !== digest || prior.count !== count)) {
           reply(failure('INVALID_REQUEST', 'The staged upload is bound to different production input.'));
           return;
@@ -599,7 +635,7 @@ export async function startDesktopAutomation(options: {
         if (!same) {
           upload.chunks.push(data);
           upload.bytes += data.length;
-          stagedProduction.set(operationId, upload);
+          stagedProduction.set(key, upload);
         }
         reply({ ok: true, data: { operationId, received: upload.chunks.length, count,
           status: upload.chunks.length === count ? 'ready' : 'uploading' } });
@@ -610,7 +646,12 @@ export async function startDesktopAutomation(options: {
           reply(failure('STALE_SESSION', 'The requested desktop session is no longer active.'));
           return;
         }
-        const prior = production.get(command.operationId);
+        if (command.generation && command.generation !== productionGeneration) {
+          reply(failure('INVALID_REQUEST', 'This production generation is closed. It cannot run again.'));
+          return;
+        }
+        const key = productionKey(command.operationId, command.generation);
+        const prior = production.get(key);
         if (prior && !sameProductionSession(prior.session, command.session)) {
           reply(failure('NOT_FOUND', 'Production receipt not found in this Project instance.'));
           return;
@@ -640,7 +681,7 @@ export async function startDesktopAutomation(options: {
             : failure('NOT_FOUND', 'Production receipt not found in this desktop session.'));
           return;
         }
-        const { operationId, name, ...params } = command;
+        const { operationId, generation, name, ...params } = command;
         const signature = createHash('sha256').update(JSON.stringify([name, params])).digest('hex');
         if (prior) {
           reply(prior.signature === signature ? describeProduction(operationId, prior)
@@ -656,10 +697,10 @@ export async function startDesktopAutomation(options: {
           reply(failure('UNAVAILABLE', 'An earlier production operation is still running or must be resolved.'));
           return;
         }
-        if (production.size >= PRODUCTION_RECEIPT_LIMIT) {
-          // No eviction or silent reuse of identity. Use a new desktop session
-          // after saving instead of dropping receipts that may still be retried.
-          reply(failure('UNAVAILABLE', 'Production receipt capacity reached. Save and start a fresh desktop session.'));
+        if ([...production.values()].filter(job => job.generation === generation).length >= PRODUCTION_RECEIPT_LIMIT) {
+          reply(failure('UNAVAILABLE', generation
+            ? 'Production receipt capacity reached. Archive the settled generation before creating another.'
+            : 'Legacy receipt capacity reached. Use production.archive to start an explicit generation.'));
           return;
         }
         let input: z.infer<typeof ProductionScriptSchema>;
@@ -668,7 +709,7 @@ export async function startDesktopAutomation(options: {
         else {
           pruneProductionUploads();
           stagedDigest = params.script.staged;
-          const upload = stagedProduction.get(operationId);
+          const upload = stagedProduction.get(key);
           if (!upload || !sameProductionSession(upload.session, command.session) || upload.digest !== stagedDigest ||
               upload.chunks.length !== upload.count) {
             reply(failure('INVALID_REQUEST', 'The staged script is incomplete, expired, or bound to another Project.'));
@@ -676,7 +717,7 @@ export async function startDesktopAutomation(options: {
           }
           const bytes = Buffer.concat(upload.chunks, upload.bytes);
           if (createHash('sha256').update(bytes).digest('hex') !== stagedDigest) {
-            stagedProduction.delete(operationId);
+            stagedProduction.delete(key);
             reply(failure('INVALID_REQUEST', 'The staged script digest does not match. Upload again before submitting.'));
             return;
           }
@@ -685,12 +726,12 @@ export async function startDesktopAutomation(options: {
             catch { return undefined; }
           })();
           if (!decoded?.success) {
-            stagedProduction.delete(operationId);
+            stagedProduction.delete(key);
             reply(failure('INVALID_REQUEST', 'The staged bytes do not contain a valid script.'));
             return;
           }
           input = decoded.data;
-          stagedProduction.delete(operationId);
+          stagedProduction.delete(key);
         }
         if (typeof input !== 'string' && Object.entries(params).some(([key, value]) =>
           !['session', 'expectedRevision', 'script'].includes(key) && value !== undefined)) {
@@ -702,8 +743,8 @@ export async function startDesktopAutomation(options: {
           reply(failure('INVALID_REQUEST', 'Production units have repeated IDs, unknown dependencies, or a cycle.'));
           return;
         }
-        const receipt: ProductionReceipt = { signature, session: command.session, revision: command.expectedRevision, stagedDigest };
-        production.set(operationId, receipt);
+        const receipt: ProductionReceipt = { signature, generation, session: command.session, revision: command.expectedRevision, stagedDigest };
+        production.set(key, receipt);
         if (typeof input === 'string') {
           const script: ScriptApplyCommand = { ...params, script: input, name: 'script.apply' };
           runProduction(readyWindow, operationId, script, value => { receipt.result = value; });

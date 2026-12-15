@@ -792,18 +792,30 @@ it('retains a detached production receipt across CLI processes without running t
       ok: true, data: { step: { status: 'blocked', dependency: 'bad' }, items: [] },
     });
 
-    const stopped = { session, operationId: randomUUID() };
-    await run('production.submit', { ...stopped, expectedRevision: graphBase + 2, script: { units: [
+    const firstEpoch = (await run('production.archive', { session })).data.generation;
+    expect(await run('production.archive', { session })).toMatchObject({ ok: true, data: { generation: firstEpoch, archivedCount: 0 } });
+    const stopped = { session, generation: firstEpoch, operationId: randomUUID() };
+    const stoppedRequest = { ...stopped, expectedRevision: graphBase + 2, script: { units: [
       { id: 'active', script: '镜头：已开始' }, { id: 'queued', script: '镜头：未开始' },
-    ] } });
+    ] } };
+    await run('production.submit', stoppedRequest);
+    await expect(run('production.archive', { session, expectedGeneration: firstEpoch }))
+      .rejects.toMatchObject({ stdout: expect.stringContaining('UNAVAILABLE') });
     expect(await run('production.cancel', stopped)).toMatchObject({ ok: true, data: { status: 'cancelling' } });
     await dispatch(4, '镜头：已开始', graphBase + 2);
     expect(await run('production.status', stopped)).toMatchObject({ ok: true, data: {
       status: 'cancelled', steps: [{ id: 'active', status: 'succeeded' }, { id: 'queued', status: 'cancelled' }],
     } });
 
+    const archive = await run('production.archive', { session, expectedGeneration: firstEpoch });
+    expect(archive).toMatchObject({ ok: true, data: { generation: expect.any(String), archivedCount: 1 } });
+    expect(archive.data.generation).not.toBe(firstEpoch);
+    await expect(run('production.submit', stoppedRequest))
+      .rejects.toMatchObject({ stdout: expect.stringContaining('INVALID_REQUEST') });
+    expect(await run('production.status', graph)).toMatchObject({ ok: true, data: { status: 'partial' } });
+
     const settledCount = requests.length;
-    const interrupted = { session, operationId: randomUUID() };
+    const interrupted = { session, generation: archive.data.generation, operationId: randomUUID() };
     const largeScript = '镜头：长稿\n时长：3000ms\n对白：\n' +
       Array.from({ length: 7 }, (_, index) => `旁白：${index}${'长'.repeat(3500)}`).join('\n');
     const next = { ...interrupted, expectedRevision: editor.getSnapshot()!.revision, script: largeScript };
@@ -832,6 +844,8 @@ it('retains a detached production receipt across CLI processes without running t
     ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, { requestId: second.requestId,
       result: { ok: false, code: 'TIMEOUT', outcomeUnknown: true, message: 'Saved acknowledgement lost.' } });
     expect(await run('production.status', interrupted)).toMatchObject({ ok: true, data: { status: 'unknown' } });
+    await expect(run('production.archive', { session, expectedGeneration: archive.data.generation }))
+      .rejects.toMatchObject({ stdout: expect.stringContaining('UNAVAILABLE') });
     expect(await submitFile()).toMatchObject({ ok: true, data: { status: 'unknown' } });
     await expect(run('production.submit', { ...next, script: '镜头：再次尝试', operationId: randomUUID() })).rejects.toMatchObject({
       stdout: expect.stringContaining('UNAVAILABLE'),

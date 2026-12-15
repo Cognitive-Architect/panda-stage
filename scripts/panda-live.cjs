@@ -62,7 +62,7 @@ async function submitProduction(descriptor, params) {
   const count = Math.ceil(bytes.length / size);
   for (let index = 0; index < count; index++) {
     const answer = await command(descriptor, 'production.stage', { session: params.session,
-      operationId: params.operationId, index, count, digest,
+      operationId: params.operationId, ...(params.generation ? { generation: params.generation } : {}), index, count, digest,
       chunk: bytes.subarray(index * size, (index + 1) * size).toString('base64'),
     });
     if (!answer.ok) return answer;
