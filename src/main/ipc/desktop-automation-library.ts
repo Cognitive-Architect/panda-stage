@@ -1,17 +1,60 @@
-import { lstat, mkdtemp, readdir, readFile, realpath, rm } from 'node:fs/promises';
+import type { BigIntStats, Dirent } from 'node:fs';
+import { lstat, mkdtemp, open, readdir, readFile, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { declaredMimeTypeForAssetPath } from '../../shared/asset-import-api';
 import type { DesktopAutomationResult, DesktopLibraryCommand } from '../../shared/desktop-automation-api';
-import { MAX_IMAGE_PIXELS } from '../services/AssetMetadataService';
+import { MAX_IMAGE_PIXELS, type AudioMetadataProbe } from '../services/AssetMetadataService';
 import { MediaInspectionService } from '../services/MediaInspectionService';
 import type { ThumbnailGenerator } from '../services/ThumbnailService';
 
 type Search = Extract<DesktopLibraryCommand, { name: 'library.search' }>;
-type Preview = Extract<DesktopLibraryCommand, { name: 'library.preview' }>;
+type LibraryPreview = Extract<DesktopLibraryCommand, { name: 'library.preview' }>;
+type Preview = LibraryPreview & { mode?: 'preview' | 'select';
+  candidates: Array<LibraryPreview['candidates'][number] & { expectedSource?: string }> };
 type Diagnostic = { root: string; relativePath?: string; code: 'ROOT_UNAVAILABLE' | 'ENTRY_UNAVAILABLE' };
 const compare = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
 const fold = (value: string) => value.normalize('NFC').toLowerCase();
+
+// Index visited directory listings, not media bytes or whole libraries. The next
+// access revalidates each traversed directory and each returned candidate.
+const directoryIndex = new Map<string, { version: string; entries: Dirent[] }>();
+const MAX_INDEX_DIRECTORIES = 256;
+const MAX_INDEX_DIRECTORY_ENTRIES = 2_000;
+const MAX_AUDIO_PREVIEW_BYTES = 1024 * 1024;
+const identity = (file: BigIntStats) => [file.dev, file.ino, file.size, file.mtimeNs, file.ctimeNs]
+  .map(value => value.toString(36)).join(':');
+
+async function indexedEntries(root: string, directory: string): Promise<Dirent[]> {
+  const before = await lstat(directory, { bigint: true });
+  if (!before.isDirectory() || before.isSymbolicLink()) throw new Error('Not a directory.');
+  const canonical = await realpath(directory);
+  if (canonical !== directory || (canonical !== root && !isDescendant(root, canonical))) {
+    throw new Error('Directory escapes root or traverses a link.');
+  }
+  const key = JSON.stringify([root, directory]);
+  const version = identity(before);
+  const cached = directoryIndex.get(key);
+  directoryIndex.delete(key);
+  if (cached?.version === version) {
+    directoryIndex.set(key, cached);
+    return cached.entries;
+  }
+  const entries = (await readdir(canonical, { withFileTypes: true })).sort((a, b) => compare(a.name, b.name));
+  if (entries.length <= MAX_INDEX_DIRECTORY_ENTRIES &&
+      identity(await lstat(directory, { bigint: true })) === version) {
+    directoryIndex.set(key, { version, entries });
+    while (directoryIndex.size > MAX_INDEX_DIRECTORIES) {
+      const oldest = directoryIndex.keys().next().value;
+      if (oldest !== undefined) directoryIndex.delete(oldest);
+    }
+  }
+  return entries;
+}
+
+const formalNext = (kind: 'image' | 'audio' | 'fla', source: string) => kind === 'fla'
+  ? { name: 'fla.inspect.start', params: { sourcePath: source } }
+  : { name: 'asset.import', params: { paths: [source] } };
 
 function identify(name: string) {
   const extension = path.extname(name).slice(1).toLowerCase();
@@ -69,14 +112,17 @@ export async function searchDesktopLibrary(command: Search, signal: AbortSignal)
       const sourcePath = path.join(directory, name);
       let stats;
       try {
-        stats = await lstat(sourcePath);
-        if (!stats.isFile() || !isDescendant(root, await realpath(sourcePath))) throw new Error('Not a contained file.');
+        stats = await lstat(sourcePath, { bigint: true });
+        if (!stats.isFile() || await realpath(sourcePath) !== sourcePath || !isDescendant(root, sourcePath)) throw new Error('Not a contained file.');
       } catch {
         report({ root, relativePath, code: 'ENTRY_UNAVAILABLE' });
         continue;
       }
-      const candidate = { root, name, relativePath, sourcePath, kind, extension, bytes: stats.size, modifiedAtMs: stats.mtimeMs,
-        preview: kind === 'image' ? 'on-demand' : kind === 'fla' ? 'inspect-first' : 'no-visual-preview' };
+      const candidate = { root, name, relativePath, sourcePath, kind, extension, bytes: Number(stats.size), modifiedAtMs: Number(stats.mtimeNs) / 1e6,
+        sourceVersion: identity(stats),
+        preview: kind === 'image' ? 'on-demand' : kind === 'fla' ? 'inspect-first' : 'no-visual-preview',
+        inspection: kind === 'fla' ? { status: 'unverified', next: 'fla.inspect.start' } :
+          { status: 'unverified', next: 'library.preview' } };
       for (const group of eligible) {
         if (group.skipped < group.offset) group.skipped++;
         else if (group.candidates.length === group.limit) group.nextOffset = group.offset + group.candidates.length;
@@ -94,14 +140,12 @@ export async function searchDesktopLibrary(command: Search, signal: AbortSignal)
   }> {
     let listing;
     try {
-      const canonical = await realpath(directory);
-      if (canonical !== root && !isDescendant(root, canonical)) throw new Error('Directory escapes root.');
-      listing = await readdir(canonical, { withFileTypes: true });
+      listing = await indexedEntries(root, directory);
     } catch {
       report({ root, relativePath: prefix, code: 'ENTRY_UNAVAILABLE' });
       return;
     }
-    for (const entry of listing.sort((a, b) => compare(a.name, b.name))) {
+    for (const entry of listing) {
       signal.throwIfAborted();
       const relativePath = prefix ? `${prefix}/${entry.name}` : entry.name;
       if (entry.isDirectory()) {
@@ -116,11 +160,11 @@ export async function searchDesktopLibrary(command: Search, signal: AbortSignal)
   }
 }
 
-export async function previewDesktopLibrary(command: Preview, generator: ThumbnailGenerator,
-  signal: AbortSignal): Promise<DesktopAutomationResult> {
+export async function previewDesktopLibrary(command: Preview, generator: ThumbnailGenerator | undefined,
+  signal: AbortSignal, audioProbe?: AudioMetadataProbe): Promise<DesktopAutomationResult> {
   const inspection = new MediaInspectionService();
   const results = [];
-  const scratch = await mkdtemp(path.join(tmpdir(), 'panda-library-preview-'));
+  let scratch: string | undefined;
   try {
     for (const candidate of command.candidates) {
       signal.throwIfAborted();
@@ -139,21 +183,87 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
           }
         }
         source = await realpath(source);
-        if (!isDescendant(root, source) || !(await lstat(source)).isFile()) throw new Error('Source is not a contained file.');
+        const before = await lstat(source, { bigint: true });
+        if (!isDescendant(root, source) || !before.isFile()) throw new Error('Source is not a contained file.');
         const { kind, mime } = identify(source);
-        if (kind !== 'image' || !mime) {
-          results.push({ ...candidate, status: 'unavailable', reason: kind === 'fla' ? 'FLA_INSPECTION_REQUIRED' : 'NO_IMAGE_PREVIEW' });
+        const sourceVersion = identity(before);
+        if (!kind || (command.mode === 'select' && !candidate.expectedSource)) {
+          results.push({ ...candidate, status: 'unavailable',
+            reason: kind ? 'EXPECTED_SOURCE_REQUIRED' : 'UNSUPPORTED_SOURCE_KIND' });
           continue;
         }
+        if (candidate.expectedSource && candidate.expectedSource !== sourceVersion) {
+          results.push({ ...candidate, status: 'unavailable', reason: 'SOURCE_CHANGED' });
+          continue;
+        }
+        const nextCommand = formalNext(kind, source);
+        const assertSameSource = async () => {
+          signal.throwIfAborted();
+          if (await realpath(source) !== source || identity(await lstat(source, { bigint: true })) !== sourceVersion) {
+            throw new Error('Source changed while it was inspected.');
+          }
+        };
+        if (kind === 'fla') {
+          await assertSameSource();
+          results.push({ ...candidate, sourceVersion, status: command.mode === 'select' ? 'selected' : 'unavailable',
+            reason: 'FLA_INSPECTION_REQUIRED', capability: { flaContents: 'unverified' }, nextCommand });
+          continue;
+        }
+        if (!mime) throw new Error('Missing media kind.');
         const { width, height } = await inspection.inspect(source, mime);
+        if (command.mode === 'select') {
+          await assertSameSource();
+          results.push({ ...candidate, sourceVersion, status: 'selected', nextCommand,
+            capability: { mediaSignature: 'verified', projectCompatibility: 'unverified' } });
+          continue;
+        }
+        if (kind === 'audio') {
+          let durationMs: number | undefined;
+          if (audioProbe) {
+            try {
+              const probe = await audioProbe.probeAudioFile(source, signal);
+              const duration = Math.round(probe.durationSeconds * 1000);
+              if (Number.isSafeInteger(duration) && duration > 0) durationMs = duration;
+            } catch { signal.throwIfAborted(); }
+          }
+          const size = Number(before.size);
+          let audioBase64: string | undefined;
+          if (size > 0 && size <= MAX_AUDIO_PREVIEW_BYTES) {
+            const file = await open(source, 'r');
+            try {
+              if (identity(await file.stat({ bigint: true })) !== sourceVersion) {
+                throw new Error('Audio source changed before read.');
+              }
+              const bytes = Buffer.alloc(size);
+              const { bytesRead } = await file.read(bytes, 0, size, 0);
+              if (bytesRead !== size || identity(await file.stat({ bigint: true })) !== sourceVersion) {
+                throw new Error('Audio source changed during read.');
+              }
+              audioBase64 = bytes.toString('base64');
+            } finally { await file.close(); }
+          }
+          await assertSameSource();
+          results.push({ ...candidate, sourceVersion, status: audioBase64 ? 'ready' : 'metadata-only', mimeType: mime,
+            durationMs, audioBase64, ...(audioBase64 ? {} : { reason: 'AUDIO_PREVIEW_SIZE_LIMIT' }),
+            capability: { mediaSignature: 'verified', projectCompatibility: 'unverified' } });
+          continue;
+        }
         if (!width || !height || width * height > MAX_IMAGE_PIXELS) {
           results.push({ ...candidate, status: 'unavailable', reason: 'IMAGE_SIZE_UNSUPPORTED' });
           continue;
         }
+        if (!generator) {
+          results.push({ ...candidate, status: 'unavailable', reason: 'THUMBNAIL_PROCESSOR_UNAVAILABLE' });
+          continue;
+        }
+        scratch ??= await mkdtemp(path.join(tmpdir(), 'panda-library-preview-'));
         const output = path.join(scratch, `${results.length}.png`);
         await generator.generate(source, output, width, height, signal);
         const png = await readFile(output);
-        results.push({ ...candidate, status: 'ready', width, height, mimeType: 'image/png', pngBase64: png.toString('base64') });
+        await assertSameSource();
+        results.push({ ...candidate, sourceVersion, status: 'ready', width, height, mimeType: 'image/png',
+          pngBase64: png.toString('base64'), capability: { image: 'supported', independentRig: 'unsupported',
+            motionAndAssembly: 'unverified' } });
       } catch {
         signal.throwIfAborted();
         results.push({ ...candidate, status: 'unavailable', reason: 'SOURCE_OR_PREVIEW_UNAVAILABLE' });
@@ -161,6 +271,6 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
     }
     return { ok: true, data: { results } };
   } finally {
-    await rm(scratch, { force: true, recursive: true });
+    if (scratch) await rm(scratch, { force: true, recursive: true });
   }
 }

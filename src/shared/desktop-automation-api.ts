@@ -944,8 +944,8 @@ export const DesktopLibraryCommandSchema = z.discriminatedUnion('name', [
       offset: TimeMsSchema.max(1_000_000).optional(), limit: z.number().int().min(1).max(24).optional(),
     })).min(1).max(16).optional(),
   }),
-  z.strictObject({ name: z.literal('library.preview'), candidates: z.array(z.strictObject({
-    root: ProjectPathSchema, relativePath: z.string().min(1).max(32_767),
+  z.strictObject({ name: z.literal('library.preview'), mode: z.enum(['preview', 'select']).optional(), candidates: z.array(z.strictObject({
+    root: ProjectPathSchema, relativePath: z.string().min(1).max(32_767), expectedSource: z.string().min(1).max(256).optional(),
   })).min(1).max(6) }),
 ]);
 export type DesktopLibraryCommand = z.infer<typeof DesktopLibraryCommandSchema>;

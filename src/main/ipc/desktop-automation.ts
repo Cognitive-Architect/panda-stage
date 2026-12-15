@@ -20,6 +20,7 @@ import type { createDesktopExportJobs } from './desktop-automation-export';
 import type { createDesktopFlaInspectionJobs } from './desktop-automation-fla';
 import { previewDesktopLibrary, searchDesktopLibrary } from './desktop-automation-library';
 import type { ThumbnailGenerator } from '../services/ThumbnailService';
+import type { AudioMetadataProbe } from '../services/AssetMetadataService';
 import { parseScriptSceneInput } from '../../domain/scene/scriptPerformanceInput';
 import { PROJECT_ROOT_EXTENSION } from '../../shared/project-api';
 import { IPC_CHANNELS } from '../../shared/ipc/channels';
@@ -116,14 +117,12 @@ const commandOptions = new Map<string, z.ZodType>(
 );
 type EditorAvailability = DesktopAutomationAvailabilityContext | null | undefined;
 
-function commandAvailability(name: string, context: EditorAvailability, flaAvailable: boolean, exportAvailable: boolean, libraryPreviewAvailable: boolean) {
+function commandAvailability(name: string, context: EditorAvailability, flaAvailable: boolean, exportAvailable: boolean) {
   if (discoveryNames.has(name)) return { status: 'available' };
   if (name === 'production.archive') return { status: 'conditional', reason: 'PRODUCTION_GENERATION_REQUIRED' };
   if (name === 'production.stage') return { status: 'conditional', reason: 'PRODUCTION_UPLOAD_REQUIRED' };
   if (name === 'production.status' || name === 'production.cancel' || name === 'production.reconcile') return { status: 'conditional', reason: 'PRODUCTION_OPERATION_REQUIRED' };
-  if (isLibraryCommand(name)) return name === 'library.preview' && !libraryPreviewAvailable
-    ? { status: 'blocked', reason: 'THUMBNAIL_PROCESSOR_UNAVAILABLE' }
-    : { status: 'conditional', reason: name === 'library.search' ? 'EXPLICIT_ROOTS_REQUIRED' : 'IMAGE_CANDIDATES_REQUIRED' };
+  if (isLibraryCommand(name)) return { status: 'conditional', reason: name === 'library.search' ? 'EXPLICIT_ROOTS_REQUIRED' : 'LIBRARY_CANDIDATE_REQUIRED' };
   if (isFlaInspectionCommand(name)) return flaAvailable
     ? { status: 'conditional', reason: 'FLA_SOURCE_OR_JOB_REQUIRED' }
     : { status: 'blocked', reason: 'FLA_INSPECTION_UNAVAILABLE' };
@@ -185,7 +184,7 @@ function commandAvailability(name: string, context: EditorAvailability, flaAvail
   return { status: 'available' };
 }
 
-function describeCommand(name: string, context: EditorAvailability, flaAvailable: boolean, exportAvailable: boolean, libraryPreviewAvailable: boolean) {
+function describeCommand(name: string, context: EditorAvailability, flaAvailable: boolean, exportAvailable: boolean) {
   const discovery = discoveryNames.has(name);
   const category = discovery ? 'discovery' : (name === 'state' || name === 'query' || name === 'production.status' || name === 'asset.image.read' || name === 'animation.frame.read' || name === 'character.appearance.read' || name === 'motion-preset.list' || name === 'fla.video.import.status' || isLibraryCommand(name)) ? 'read'
     : isFlaInspectionCommand(name) ? 'inspection'
@@ -197,7 +196,7 @@ function describeCommand(name: string, context: EditorAvailability, flaAvailable
     : name.endsWith('.plan') ? 'plan' : 'edit';
   return { name, category, requiresProject: name === 'project.save' || name === 'project.save-as' || (!discovery && !isFlaInspectionCommand(name) && !isLibraryCommand(name) && !isJobControl(name) && name !== 'fla.video.import.status' && name !== 'query' && name !== 'production.status' && name !== 'production.cancel' && name !== 'production.archive' && name !== 'production.stage' && !projectLifecycleNames.has(name)),
     requiresEditor: !discovery && name !== 'production.status' && name !== 'production.cancel' && name !== 'production.archive' && name !== 'production.stage' && !isFlaInspectionCommand(name) && !isLibraryCommand(name) && !isJobControl(name) && name !== 'fla.video.import.status', registered: true,
-    availability: commandAvailability(name, context, flaAvailable, exportAvailable, libraryPreviewAvailable) };
+    availability: commandAvailability(name, context, flaAvailable, exportAvailable) };
 }
 
 /** Illustrative CLI parameter objects (the CLI supplies the command's name). */
@@ -247,6 +246,7 @@ export async function startDesktopAutomation(options: {
   exportJobs?: ReturnType<typeof createDesktopExportJobs>;
   cliLauncherFile?: string;
   thumbnailGenerator?: ThumbnailGenerator;
+  libraryAudioProbe?: AudioMetadataProbe;
   flaInspection?: ReturnType<typeof createDesktopFlaInspectionJobs>;
   importAssets?: (projectRoot: string, command: AssetImportCommand) => Promise<AssetImportResponse>;
   selectResourceSource?: (projectRoot: string, command: ResourceSourceCommand) => Promise<ProjectResourceImportChooseResponse>;
@@ -981,8 +981,7 @@ export async function startDesktopAutomation(options: {
         const timeout = setTimeout(cancel, DESKTOP_AUTOMATION_TIMEOUT_MS);
         socket.once('close', cancel);
         const result = command.name === 'library.search' ? searchDesktopLibrary(command, controller.signal)
-          : options.thumbnailGenerator ? previewDesktopLibrary(command, options.thumbnailGenerator, controller.signal)
-            : Promise.resolve(failure('UNAVAILABLE', 'The thumbnail processor is unavailable.'));
+          : previewDesktopLibrary(command, options.thumbnailGenerator, controller.signal, options.libraryAudioProbe);
         void result.then(value => {
           if (!socket.destroyed) reply(value);
         }, () => {
@@ -1299,7 +1298,7 @@ export async function startDesktopAutomation(options: {
           describe = context => {
             const matches = [...commandOptions.keys()]
               .filter(name => prefix === undefined || name.startsWith(prefix))
-              .map(name => describeCommand(name, context, flaAvailable(name), Boolean(options.exportJobs), Boolean(options.thumbnailGenerator)))
+              .map(name => describeCommand(name, context, flaAvailable(name), Boolean(options.exportJobs)))
               .filter(item => (category === undefined || item.category === category) &&
                 (availability === undefined || item.availability.status === availability));
             if (!narrow) return { ok: true, data: { ...identity, availabilityScope, commands: matches } };
@@ -1318,7 +1317,7 @@ export async function startDesktopAutomation(options: {
             const jsonSchema = z.toJSONSchema(schema, { io: 'input', unrepresentable: 'any', target: 'draft-2020-12' });
             const examples = commandExamples(command.command, schema);
             describe = context => ({ ok: true, data: { ...identity, availabilityScope, command: command.command,
-              ...describeCommand(command.command, context, flaAvailable(command.command), Boolean(options.exportJobs), Boolean(options.thumbnailGenerator)), schema: jsonSchema, ...(examples.length ? { examples } : {}) } });
+              ...describeCommand(command.command, context, flaAvailable(command.command), Boolean(options.exportJobs)), schema: jsonSchema, ...(examples.length ? { examples } : {}) } });
           } catch {
             reply(failure('COMMAND_FAILED', 'The command schema could not be described by this build.'));
             return;
