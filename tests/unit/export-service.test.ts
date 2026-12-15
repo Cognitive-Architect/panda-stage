@@ -754,7 +754,13 @@ describe('ExportService', () => {
     const job = service.startFormalExport(input, async () => undefined);
     const failed = expect(job.completion).rejects.toThrow(/取消/);
     expect(service.reservesFrameRenderer()).toBe(true);
+    const waiting = service.waitForFrameRenderer(new AbortController().signal);
+    const stop = new AbortController();
+    const aborted = expect(service.waitForFrameRenderer(stop.signal)).rejects.toMatchObject({ name: 'AbortError' });
+    stop.abort();
+    await aborted;
     await encodingStarted;
+    await waiting;
     expect(service.getActiveJobId()).toBe(job.jobId);
     expect(service.reservesFrameRenderer()).toBe(false);
     expect(renderer.releasedJobs).toEqual([job.jobId]);

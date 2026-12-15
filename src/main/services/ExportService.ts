@@ -219,6 +219,7 @@ export class ExportService {
   private readonly jobs = new Map<string, ExportJobRecord>();
   private readonly completedOutputPaths = new Map<string, string>();
   private readonly listeners = new Set<JobListener>();
+  private readonly rendererWaiters = new Set<() => void>();
   private activeJob: ActiveJob | null = null;
   private readonly publishedVisuals = new ExportVisualCache();
 
@@ -244,6 +245,26 @@ export class ExportService {
   /** The job may still be muxing, verifying or publishing after rendering ends. */
   reservesFrameRenderer(): boolean {
     return Boolean(this.activeJob && !this.activeJob.frameRendererReleased);
+  }
+
+  /** Wake the bounded foreground capture when the existing renderer lease is released. */
+  async waitForFrameRenderer(signal: AbortSignal): Promise<void> {
+    signal.throwIfAborted();
+    if (!this.reservesFrameRenderer()) return;
+    await new Promise<void>((resolve, reject) => {
+      const cleanup = () => {
+        this.rendererWaiters.delete(available);
+        signal.removeEventListener('abort', abort);
+      };
+      const available = () => { cleanup(); resolve(); };
+      const abort = () => { cleanup(); reject(signal.reason); };
+      this.rendererWaiters.add(available);
+      signal.addEventListener('abort', abort, { once: true });
+    });
+  }
+
+  private notifyRendererAvailable(): void {
+    if (!this.reservesFrameRenderer()) this.rendererWaiters.forEach(wake => wake());
   }
 
   async waitForJob(jobId: string): Promise<void> {
@@ -1438,6 +1459,7 @@ export class ExportService {
       this.renderer.releaseJob?.(active.jobId);
       rendererPrepared = false;
       active.frameRendererReleased = true;
+      this.notifyRendererAvailable();
       if (!pipe) {
         await adapter.encodePngSequence(
           { framesDirectory: jobDirectory, outputPath: silentVideoPath, fps: settings.fps,
@@ -2100,6 +2122,7 @@ export class ExportService {
   private clearActiveJob(active: ActiveJob): void {
     if (this.activeJob === active) {
       this.activeJob = null;
+      this.notifyRendererAvailable();
     }
   }
 

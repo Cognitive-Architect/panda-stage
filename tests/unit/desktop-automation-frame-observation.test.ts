@@ -35,7 +35,8 @@ async function fixture(run: (setup: {
   result(targetJobId?: string): Promise<Record<string, unknown>>;
   moveControl(x: number): void;
   readProject(): Project;
-}) => Promise<void>, authored = false, animated = false, canLeaseRenderer = () => true) {
+}) => Promise<void>, authored = false, animated = false, canLeaseRenderer = () => true,
+  waitForRenderer?: (signal: AbortSignal) => Promise<void>) {
   const root = await mkdtemp(path.join(tmpdir(), 'panda-observe-test-'));
   const base = buildProject();
   const original = { ...base.shots[0]!, backgroundLayerId: null, layers: [] };
@@ -87,7 +88,7 @@ async function fixture(run: (setup: {
   };
   const exporter = new ExportService(renderer, new FileSystemService(path.join(root, 'native')));
   const observation = createDesktopFrameObservationJobs(exporter, candidateRoot => candidateRoot !== root ? null
-    : { project, revision, dirty: true, openInstanceId: 1 }, root, canLeaseRenderer);
+    : { project, revision, dirty: true, openInstanceId: 1 }, root, canLeaseRenderer, waitForRenderer);
   const request: DesktopFrameObservationCommand = {
     name: 'observe.frames', jobId, shotId: secondShotId, expectedRevision: 8,
     session: { sessionId: IDS.project, projectId: project.id, instanceId: 1 },
@@ -129,6 +130,35 @@ describe('formal desktop frame observation', () => {
       expect(renders.map(frame => frame.shotLocalTimeMs)).toEqual([42, 1251]);
       expect(observation.hasActiveCapture()).toBe(false);
     }, false, false, () => !reservedByExport);
+  });
+
+  it.each([false, true])('queues only one frozen foreground capture and supports cancellation (%s)', async cancel => {
+    let leased = true;
+    let release!: () => void;
+    let ready!: () => void;
+    const waiting = new Promise<void>(resolve => { ready = resolve; });
+    await fixture(async ({ observation, request, root, result, renders, moveControl }) => {
+      expect(data(observation.request(request, root))).toMatchObject({ status: 'running' });
+      await waiting;
+      expect(data(observation.inspect({ name: 'job.status', jobId }))).toMatchObject({ waitingForRenderer: true });
+      expect(observation.request({ ...request, jobId: secondJobId }, root)).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+      expect(renders).toEqual([]);
+      moveControl(400);
+      if (cancel) {
+        expect(data(observation.inspect({ name: 'job.cancel', jobId }))).toMatchObject({ accepted: true });
+        expect(await result()).toMatchObject({ status: 'cancelled' });
+        expect(renders).toEqual([]);
+      } else {
+        leased = false;
+        release();
+        expect(await result()).toMatchObject({ status: 'completed', revision: 8, completedFrames: 2 });
+        expect(renders.map(frame => frame.shotLocalTimeMs)).toEqual([42, 1251]);
+      }
+    }, false, false, () => !leased, signal => new Promise((resolve, reject) => {
+      release = resolve;
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      ready();
+    }));
   });
 
   it('loads one frozen formal renderer and publishes exact shot-local samples alongside projected state', async () => {

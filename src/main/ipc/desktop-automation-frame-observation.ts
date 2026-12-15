@@ -165,7 +165,7 @@ type Job = {
   id: string; signature: string; comparisonKey: string; projectId: string; instanceId: number; revision: number;
   shotId: string; count: number; milestones?: Milestone[]; status: 'running' | 'completed' | 'failed' | 'cancelled';
   saved?: SavedObservation; savedVersion?: string;
-  cancelling: boolean; completion?: Promise<void>; nativeJobId?: string; snapshotId?: string; issues?: ExportPreparationIssue[];
+  cancelling: boolean; waitingForRenderer?: AbortController; completion?: Promise<void>; nativeJobId?: string; snapshotId?: string; issues?: ExportPreparationIssue[];
   outputPath?: string; frames?: ObservedFrame[];
   geometry?: ReturnType<typeof readGeometry>;
   comparison?: { jobId: string; snapshotId: string; revision: number; frames: PairedFrame[] };
@@ -237,7 +237,7 @@ async function clearObservation(job: Job): Promise<void> {
 
 /** A short CLI receipt around the existing trusted frozen export and formal hidden PNG pipeline. */
 export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSnapshot: GetSnapshot, tempDirectory = tmpdir(),
-  canLeaseRenderer = () => true) {
+  canLeaseRenderer = () => true, waitForRenderer?: (signal: AbortSignal) => Promise<void>) {
   // Separate single-use output selection; ordinary GUI and explicit CLI export candidates are not invalidated.
   const preparation = new ExportPreparationService({
     getCurrentProjectSnapshot: root => {
@@ -257,6 +257,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     return {
       jobId: job.id, kind: 'frame-observation', status: job.status,
       phase: job.status !== 'running' ? 'finished' : native?.phase === 'finished' ? 'committing' : native?.phase ?? 'preparing',
+      ...(job.waitingForRenderer ? { waitingForRenderer: true } : {}),
       cancelling: job.cancelling && job.status === 'running', projectId: job.projectId,
       ...(job.savedVersion ? { source: 'saved-project', sourceVersion: job.savedVersion }
         : { revision: job.revision, instanceId: job.instanceId }),
@@ -312,6 +313,22 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       if (job.cancelling) return;
       const frozen = await preparation.acquireCandidateForExport(job.snapshotId);
       if (job.cancelling) return;
+      // Freeze at the requested revision while background rendering continues.
+      // One observation waits for the exact existing lease, never starts a
+      // second hidden renderer or evicts an in-flight frame/attempt.
+      if (!canLeaseRenderer()) {
+        if (!waitForRenderer) throw new Error('The formal renderer is busy.');
+        const waiting = new AbortController();
+        job.waitingForRenderer = waiting;
+        const timeout = AbortSignal.timeout(30_000);
+        try { await waitForRenderer(AbortSignal.any([waiting.signal, timeout])); }
+        catch (error) {
+          if (timeout.aborted && !job.cancelling) throw new Error('The formal renderer did not become available within 30 seconds. Request a new observation to retry.');
+          throw error;
+        } finally { delete job.waitingForRenderer; }
+      }
+      if (job.cancelling) return;
+      if (!canLeaseRenderer()) throw new Error('The formal renderer is busy.');
       // ExportService owns hidden render exclusivity, PNG capture, and output publication.
       const native = exporter.startPngSequenceExport(frozen, () => preparation.assertOutputTargetUnchanged(job.snapshotId!), times, job.region);
       job.nativeJobId = native.jobId;
@@ -388,7 +405,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     if (geometryOnly && (cmd.region || cmd.output || cmd.compareToJobId)) {
       return fail('INVALID_REQUEST', 'Geometry observation has no pixels, output settings, crop, or image comparison.');
     }
-    if (!geometryOnly && (active || exporter.getActiveJobId() || !canLeaseRenderer())) {
+    if (!geometryOnly && (active || exporter.getActiveJobId() || (!canLeaseRenderer() && !waitForRenderer))) {
       return fail('UNAVAILABLE', 'The formal renderer is busy. Try again when the active task has settled.');
     }
     const snapshot = saved?.snapshot ?? getSnapshot(projectRoot);
@@ -505,6 +522,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     cancelActiveCapture(): void {
       if (!active) return;
       active.cancelling = true;
+      active.waitingForRenderer?.abort();
       if (active.nativeJobId) exporter.cancelJob(active.nativeJobId);
       else preparation.cancel(active.id);
     },
@@ -527,6 +545,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       const accepted = job.status === 'running' && (job.nativeJobId ? exporter.cancelJob(job.nativeJobId) : !job.cancelling);
       if (accepted) {
         job.cancelling = true;
+        job.waitingForRenderer?.abort();
         if (!job.nativeJobId) preparation.cancel(job.id);
       }
       return ok({ ...describe(job), accepted });
