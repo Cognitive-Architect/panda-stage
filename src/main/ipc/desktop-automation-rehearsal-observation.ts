@@ -165,10 +165,12 @@ export interface ContactSheetCandidateInput {
   readonly label: string;
   readonly parentIds: readonly string[];
   readonly changed: number;
+  readonly durationMs?: number;
   readonly diffFromFirst?: {
     readonly changedLayerIds: readonly string[];
     readonly cameraChanged: boolean;
     readonly pixelDifferingFrames: number;
+    readonly pixelComparedFrames?: number;
   };
   readonly frames: readonly {
     readonly path: string | null;
@@ -211,7 +213,7 @@ export async function writeRehearsalContactSheet(
 
   const sections = candidates.map((candidate, idx) => {
     const diffBadge = candidate.diffFromFirst
-      ? `<span class="meta">diff vs #1: ${candidate.diffFromFirst.pixelDifferingFrames} frame(s), layers=[${escapeHtml(candidate.diffFromFirst.changedLayerIds.join(', '))}]${candidate.diffFromFirst.cameraChanged ? ', camera' : ''}</span>`
+      ? `<span class="meta">diff vs #1: ${candidate.diffFromFirst.pixelDifferingFrames} of ${candidate.diffFromFirst.pixelComparedFrames ?? candidate.frames.length} paired frame(s), layers=[${escapeHtml(candidate.diffFromFirst.changedLayerIds.join(', '))}]${candidate.diffFromFirst.cameraChanged ? ', camera' : ''}</span>`
       : '<span class="meta">reference candidate #1</span>';
     const cells = candidate.frames.map(frame => {
       const rel = frame.path ? path.relative(directory, frame.path).replaceAll('\\', '/') : '';

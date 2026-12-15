@@ -261,7 +261,7 @@ describe('Loop I (#1730): lightweight real-pixel observation, 5-variant rehearsa
         candidates: (observeReady.data.candidates as Parameters<typeof obs.requestRehearsalComparison>[0]['candidates']).slice(0, 2),
         perCandidateSamples: [
           { candidateId: candidates[0]!.id, samples: { kind: 'times', timesMs: [250, 500] }, beatLabels: ['回头', '落位'] },
-          { candidateId: candidates[1]!.id, samples: { kind: 'times', timesMs: [250, 375] }, beatLabels: ['急退', '推镜峰'] },
+          { candidateId: candidates[1]!.id, samples: { kind: 'times', timesMs: [250, 375] }, beatLabels: ['急退', '落位'] },
         ],
         output: { width: 320, height: 180 },
       });
@@ -278,7 +278,34 @@ describe('Loop I (#1730): lightweight real-pixel observation, 5-variant rehearsa
       };
       expect(beatRehearsal.mode).toBe('independent-beats');
       expect(beatRehearsal.candidates[0]!.frames.map(f => f.beatLabel)).toEqual(['回头', '落位']);
-      expect(beatRehearsal.candidates[1]!.frames.map(f => f.beatLabel)).toEqual(['急退', '推镜峰']);
+      expect(beatRehearsal.candidates[1]!.frames.map(f => f.beatLabel)).toEqual(['急退', '落位']);
+      expect(beatRehearsal.candidates[1]).toMatchObject({ diffFromFirst: {
+        pairs: [{ firstTimeMs: 500, candidateTimeMs: 375, beatLabel: '落位' }],
+        unpairedFirstTimesMs: [250], unpairedCandidateTimesMs: [250], pixelComparedFrames: 1,
+      } });
+
+      const milestoneId = randomUUID();
+      const readyCandidates = (observeReady.data.candidates as Parameters<typeof obs.requestRehearsalComparison>[0]['candidates']).slice(0, 2);
+      const short = readyCandidates[1]!;
+      const shortDuration = 851;
+      const milestoneStart = obs.requestRehearsalComparison({
+        jobId: milestoneId, setId, goal: '共同里程碑', shotId: IDS.shot, projectRoot: root,
+        projectId: project.id, instanceId: session.instanceId, revision: initial.revision, baseRevision: initial.revision,
+        candidates: [readyCandidates[0]!, { ...short, project: { ...short.project,
+          shots: short.project.shots.map(shot => shot.id === IDS.shot ? { ...shot, durationMs: shortDuration } : shot),
+        } }],
+        samples: { kind: 'milestones', limit: 3 }, delivery: 'geometry',
+      });
+      expect(milestoneStart.ok).toBe(true);
+      if (!milestoneStart.ok) throw new Error(milestoneStart.message);
+      const milestone = milestoneStart.data.rehearsal as {
+        candidates: Array<{ geometry: { samples: { shotTimeMs: number }[] } }>;
+      };
+      const timesA = milestone.candidates[0]!.geometry.samples.map(sample => sample.shotTimeMs);
+      expect(milestone.candidates[1]!.geometry.samples.map(sample => sample.shotTimeMs)).toEqual(timesA);
+      expect(timesA).toHaveLength(3);
+      expect(timesA.every(timeMs => timeMs < shortDuration)).toBe(true);
+      expect(milestone.candidates[1]).toMatchObject({ durationMs: shortDuration, diffFromFirst: { pixelComparedFrames: 0 } });
 
       // 3. Combine D (Char A reaction + expression) + B (Char B step-back + camera + SFX) using scope + retime!
       const [, candB, candC, candD, candE] = candidates;

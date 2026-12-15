@@ -211,9 +211,14 @@ export interface RehearsalComparisonRequest {
 type RehearsalCandidateResult = {
   id: string; version: number; label: string; parentIds: readonly string[]; changed: number;
   beatLabels?: readonly string[];
+  durationMs: number;
   frames?: ObservedFrame[];
   geometry?: ReturnType<typeof readGeometry>;
-  diffFromFirst?: { changedLayerIds: string[]; cameraChanged: boolean; pixelDifferingFrames: number };
+  diffFromFirst?: {
+    changedLayerIds: string[]; cameraChanged: boolean; pixelDifferingFrames: number; pixelComparedFrames: number;
+    pairs: { firstTimeMs: number; candidateTimeMs: number; beatLabel?: string }[];
+    unpairedFirstTimesMs: number[]; unpairedCandidateTimesMs: number[];
+  };
 };
 type Job = {
   id: string; kind: 'frame-observation' | 'rehearsal-comparison';
@@ -614,48 +619,57 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     return observationTimes(samples, shot.durationMs, project.fps);
   }
 
-  function computeRehearsalDiffs(results: RehearsalCandidateResult[], frameBytesByCandidate: readonly (readonly Buffer[])[]) {
+  function computeRehearsalDiffs(results: RehearsalCandidateResult[], frameBytesByCandidate: readonly (readonly Buffer[])[],
+    mode: 'same-time' | 'independent-beats') {
     const first = results[0];
     if (!first) return;
-    const firstBytes = frameBytesByCandidate[0] ?? [];
+    const times = (candidate: RehearsalCandidateResult) =>
+      (candidate.frames ?? candidate.geometry?.samples ?? []).map(sample => sample.shotTimeMs);
+    const firstTimes = times(first);
     for (let i = 1; i < results.length; i += 1) {
       const current = results[i]!;
-      const curBytes = frameBytesByCandidate[i] ?? [];
+      const currentTimes = times(current);
       const changedLayerIds = new Set<string>();
-      let cameraChanged = false;
-      let pixelDifferingFrames = 0;
-      const firstFrames = first.frames ?? [];
-      const curFrames = current.frames ?? [];
-      const pairs = Math.min(firstFrames.length, curFrames.length);
-      for (let f = 0; f < pairs; f += 1) {
-        const a = firstFrames[f]!;
-        const b = curFrames[f]!;
-        if (JSON.stringify(a.state.camera) !== JSON.stringify(b.state.camera)) cameraChanged = true;
-        const mapA = new Map(a.state.layers.map(l => [l.layerId, l]));
-        const mapB = new Map(b.state.layers.map(l => [l.layerId, l]));
-        for (const id of new Set([...mapA.keys(), ...mapB.keys()])) {
-          if (JSON.stringify(mapA.get(id)) !== JSON.stringify(mapB.get(id))) changedLayerIds.add(id);
-        }
-        if (firstBytes[f] && curBytes[f] && !firstBytes[f]!.equals(curBytes[f]!)) {
-          pixelDifferingFrames += 1;
+      let cameraChanged = false, pixelDifferingFrames = 0, pixelComparedFrames = 0;
+      const used = new Set<number>();
+      const pairs = [], unpairedFirstTimesMs = [];
+      for (const [a, firstTimeMs] of firstTimes.entries()) {
+        const label = first.beatLabels?.[a];
+        const b = currentTimes.findIndex((candidateTimeMs, index) => !used.has(index) && (mode === 'same-time'
+          ? firstTimeMs === candidateTimeMs
+          : (first.beatLabels?.length || current.beatLabels?.length)
+            ? Boolean(label && label === current.beatLabels?.[index]) : a === index));
+        if (b < 0) { unpairedFirstTimesMs.push(firstTimeMs); continue; }
+        used.add(b);
+        pairs.push({ firstTimeMs, candidateTimeMs: currentTimes[b]!, ...(label ? { beatLabel: label } : {}) });
+        const left = first.frames?.[a], right = current.frames?.[b];
+        if (left && right) {
+          if (JSON.stringify(left.state.camera) !== JSON.stringify(right.state.camera)) cameraChanged = true;
+          const mapA = new Map(left.state.layers.map(layer => [layer.layerId, layer]));
+          const mapB = new Map(right.state.layers.map(layer => [layer.layerId, layer]));
+          for (const id of new Set([...mapA.keys(), ...mapB.keys()])) {
+            if (JSON.stringify(mapA.get(id)) !== JSON.stringify(mapB.get(id))) changedLayerIds.add(id);
+          }
+          const before = frameBytesByCandidate[0]?.[a], after = frameBytesByCandidate[i]?.[b];
+          if (before?.length && after?.length) {
+            pixelComparedFrames += 1;
+            if (!before.equals(after)) pixelDifferingFrames += 1;
+          }
+        } else if (first.geometry && current.geometry) {
+          if (JSON.stringify(first.geometry.camera[a]) !== JSON.stringify(current.geometry.camera[b])) cameraChanged = true;
+          const sample = (geometry: NonNullable<RehearsalCandidateResult['geometry']>, index: number) => new Map(
+            geometry.tracks.map(track => [track.layerId, {
+              anchor: track.anchors[index], bones: track.bones.map(bone => [bone.boneId, bone.anchors[index]]),
+            }]),
+          );
+          const mapA = sample(first.geometry, a), mapB = sample(current.geometry, b);
+          for (const id of new Set([...mapA.keys(), ...mapB.keys()])) {
+            if (JSON.stringify(mapA.get(id)) !== JSON.stringify(mapB.get(id))) changedLayerIds.add(id);
+          }
         }
       }
-      if (first.geometry && current.geometry && !pairs) {
-        const gPairs = Math.min(first.geometry.camera.length, current.geometry.camera.length);
-        for (let f = 0; f < gPairs; f += 1) {
-          if (JSON.stringify(first.geometry.camera[f]) !== JSON.stringify(current.geometry.camera[f])) cameraChanged = true;
-        }
-        const tA = new Map(first.geometry.tracks.map(t => [t.layerId, t]));
-        const tB = new Map(current.geometry.tracks.map(t => [t.layerId, t]));
-        for (const id of new Set([...tA.keys(), ...tB.keys()])) {
-          if (JSON.stringify(tA.get(id)) !== JSON.stringify(tB.get(id))) changedLayerIds.add(id);
-        }
-      }
-      current.diffFromFirst = {
-        changedLayerIds: [...changedLayerIds],
-        cameraChanged,
-        pixelDifferingFrames,
-      };
+      current.diffFromFirst = { changedLayerIds: [...changedLayerIds], cameraChanged, pixelDifferingFrames,
+        pixelComparedFrames, pairs, unpairedFirstTimesMs, unpairedCandidateTimesMs: currentTimes.filter((_, n) => !used.has(n)) };
     }
   }
 
@@ -806,13 +820,14 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           label: entry.candidate.label,
           parentIds: entry.candidate.parentIds,
           changed: entry.candidate.changed,
+          durationMs: entry.shot.durationMs,
           ...(entry.beatLabels ? { beatLabels: entry.beatLabels } : {}),
           frames,
           ...(includeTrajectory ? { geometry: readGeometry(entry.candidate.project, entry.shot, entry.times, { cameraMode, layerIds: input.layerIds }) } : {}),
         });
       }
 
-      computeRehearsalDiffs(results, frameBytesByCandidate);
+      computeRehearsalDiffs(results, frameBytesByCandidate, mode);
 
       let contactSheetPath: string | undefined;
       let manifestPath: string | undefined;
@@ -823,6 +838,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           label: candidate.label,
           parentIds: candidate.parentIds,
           changed: candidate.changed,
+          durationMs: candidate.durationMs,
           diffFromFirst: candidate.diffFromFirst,
           frames: (candidate.frames ?? []).map(frame => ({
             path: frame.path,
@@ -901,11 +917,32 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       if (!spec) return fail('INVALID_REQUEST', `Provide samples for candidate ${candidate.id}.`);
       let times: number[];
       try {
-        times = resolveCandidateSamples(candidate.project, shot, spec, input.layerIds);
+        if (!input.perCandidateSamples && spec.kind !== 'milestones' && plan.length) {
+          times = plan[0]!.times;
+          if (times.some(timeMs => timeMs >= shot.durationMs)) {
+            return fail('INVALID_REQUEST', `Shared observation samples are outside candidate ${candidate.label}'s Shot duration.`);
+          }
+        } else {
+          times = resolveCandidateSamples(candidate.project, shot, spec, input.layerIds);
+        }
       } catch (error) {
         return fail('INVALID_REQUEST', (error as Error).message);
       }
       plan.push({ candidate, shot, times, beatLabels: per?.beatLabels });
+    }
+    // Shared milestones use one plan over the intersection of actual Shot
+    // durations. Candidate-local timings stay independent only when requested.
+    if (!input.perCandidateSamples && input.samples?.kind === 'milestones' && plan.length) {
+      const shortest = plan.reduce((a, b) => a.shot.durationMs <= b.shot.durationMs ? a : b);
+      const last = shortest.times.at(-1)!;
+      const limit = input.samples.limit ?? 6;
+      const interior = [...new Set(plan.flatMap(entry => entry.times))]
+        .filter(time => time > 0 && time < last).sort((a, b) => a - b);
+      const budget = Math.max(0, limit - 2);
+      const picked = interior.length <= budget ? interior
+        : Array.from({ length: budget }, (_, i) => interior[Math.floor((i + 0.5) * interior.length / budget)]!);
+      const common = last === 0 ? [0] : [0, ...picked, last];
+      for (const entry of plan) entry.times = common;
     }
 
     const output = input.output;
@@ -940,10 +977,11 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           label: entry.candidate.label,
           parentIds: entry.candidate.parentIds,
           changed: entry.candidate.changed,
+          durationMs: entry.shot.durationMs,
           ...(entry.beatLabels ? { beatLabels: entry.beatLabels } : {}),
           geometry: readGeometry(entry.candidate.project, entry.shot, entry.times, { cameraMode: input.cameraMode, layerIds: input.layerIds }),
         }));
-        computeRehearsalDiffs(results, []);
+        computeRehearsalDiffs(results, [], mode);
         job.renderPath = 'geometry';
         job.rehearsal = { setId: input.setId, goal: input.goal, baseRevision: input.baseRevision, mode, candidates: results };
         job.status = 'completed';
