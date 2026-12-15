@@ -8,6 +8,7 @@ import {
   listAllUniversalMotions,
   mergeAutoRigImageResultIntoProject,
   planPartAutoRig,
+  verifyAutoRigAlreadyCommittedOnLiveProject,
   planUniversalMotionRetarget,
   ProjectSchema,
   resolveCharacterSemanticBoneSlots,
@@ -376,6 +377,16 @@ export async function runDesktopAutoRigCommand(
           return fail('STALE_SESSION', '工程已在操作期间关闭或切换，未写入过期结果。');
         }
         if (applied.alreadyCommitted) {
+          // R026: Verify the `alreadyCommitted` receipt STILL holds on the LIVE project after await!
+          const verified = verifyAutoRigAlreadyCommittedOnLiveProject({
+            startProject: current.project,
+            latestProject: live.project,
+            applied,
+            ...(applied.sourceAssetId ? { sourceAssetId: applied.sourceAssetId } : {}),
+          });
+          if (!verified.ok) {
+            return fail('REVISION_CONFLICT', verified.message);
+          }
           return {
             ok: true,
             data: {

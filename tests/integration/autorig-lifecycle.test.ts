@@ -6,8 +6,10 @@ import {
   applyUniversalMotionRetarget,
   captureUniversalMotion,
   evaluateShotAtTime,
+  ProjectSchema,
   resolveLayerVisualParts,
   type AdaptivePartsCharacter,
+  type Project,
 } from '../../src/domain';
 import { AssetImportService } from '../../src/main/services/AssetImportService';
 import { ProjectService } from '../../src/main/services/ProjectService';
@@ -744,5 +746,302 @@ describe('Project AutoRig Full Disk Lifecycle Integration (V1–V5 + Save/Reopen
     const worldUndo = mapPt(armAfterUndoReplace.restTransform, skinAfterUndoReplace.vertices[0]!.u, skinAfterUndoReplace.vertices[0]!.v);
     expect(worldUndo.x).toBeCloseTo(expectedWorld0.x, 3);
     expect(worldUndo.y).toBeCloseTo(expectedWorld0.y, 3);
+  }, 30_000);
+
+  it('R029 + R030: preserves zero-drift replace/restore baselines across brand-new JobService & draftId after cold restart, deduplicated shared assetIds, and explicit image visualSource (while rejecting FLA Graphic)', async () => {
+    const parent = await makeTempDir('panda-autorig-r029-r030-');
+    const projectService = new ProjectService();
+    const created = await projectService.createAt(parent, 'R029 R030 Test', { name: 'R029 R030 Test' });
+    let currentProj = created.project;
+    let currentRev = 0;
+
+    const importer = new AssetImportService({
+      projectService,
+      getCurrentProjectSnapshot: () => ({ project: currentProj, revision: currentRev }),
+    });
+
+    const heroPngPath = path.join(parent, 'hero-r29.png');
+    await writeFile(heroPngPath, makeSyntheticCharacterPng(240, 320, true));
+    const imported = await importer.importCandidates({
+      projectRoot: created.projectRoot,
+      project: currentProj,
+      baseRevision: currentRev,
+      candidates: [{ sourcePath: heroPngPath, declaredMimeType: 'image/png' }],
+    });
+    currentProj = imported.project;
+    currentRev = imported.savedRevision;
+    const sourceAssetId = imported.results[0]!.asset!.id;
+
+    // 1. JobService #1 + Draft #1: split & materialize character (stamps persisted `autoRigBaseline` on every part!)
+    const jobService1 = new AutoRigJobService({ disableWorkerThreads: true });
+    const draft1 = await jobService1.prepareImageRig({
+      project: currentProj,
+      projectRoot: created.projectRoot,
+      sourceAssetId,
+      expectedRevision: currentRev,
+      options: { includeSplitPreview: true, splitOptions: { enableInpainting: true } },
+    });
+    const splitCommit = await jobService1.materializeSplitDraft({
+      draftId: draft1.draftId,
+      project: currentProj,
+      projectRoot: created.projectRoot,
+      baseRevision: currentRev,
+      assetImportService: importer,
+      characterName: 'R029 R030 角色',
+      bindSkeleton: true,
+      operationId: 'op-r029-split',
+    });
+    currentProj = splitCommit.project;
+    currentRev = splitCommit.savedRevision;
+
+    const splitChar = currentProj.characters.find((c) => c.id === splitCommit.characterId) as AdaptivePartsCharacter;
+    const armSlot = 'upperArm.R' as const;
+    const armBone = splitChar.bones?.find((b) => b.semanticSlot === armSlot);
+    const armPart = splitChar.parts.find((p) => p.partId === armBone?.partId)!;
+    expect(armPart.autoRigBaseline).toBeDefined();
+
+    // R030: Convert armPart to explicit-only `visualSource: { kind: 'image', assetId, imageMapping }`
+    // AND apply manual rotation (30°) + scale (1.15) + translation (+40, -18)!
+    const rad = (30 * Math.PI) / 180;
+    const cos = Math.cos(rad) * 1.15;
+    const sin = Math.sin(rad) * 1.15;
+    const manualRest = {
+      a: cos,
+      b: sin,
+      c: -sin,
+      d: cos,
+      tx: armPart.restTransform.tx + 40,
+      ty: armPart.restTransform.ty - 18,
+    };
+    currentProj = ProjectSchema.parse({
+      ...currentProj,
+      characters: currentProj.characters.map((c) =>
+        c.id !== splitChar.id || c.mode !== 'adaptive-parts'
+          ? c
+          : {
+              ...c,
+              parts: c.parts.map((p) => {
+                if (p.partId !== armPart.partId) return p;
+                const { assetId: legacyAssetId, imageMapping: legacyMapping, ...restPart } = p;
+                return {
+                  ...restPart,
+                  visualSource: {
+                    kind: 'image' as const,
+                    assetId: legacyAssetId!,
+                    imageMapping: legacyMapping!,
+                  },
+                  restTransform: manualRest,
+                };
+              }),
+            },
+      ),
+    });
+
+    const skinGen = await jobService1.generateAndAttachBitmapSkin({
+      project: currentProj,
+      projectRoot: created.projectRoot,
+      characterId: splitChar.id,
+      partId: armPart.partId,
+    });
+    currentProj = skinGen.project;
+    const skinBefore = (currentProj.characters.find((c) => c.id === splitChar.id) as AdaptivePartsCharacter).bitmapSkins!.find(
+      (s) => s.partId === armPart.partId,
+    )!;
+    await projectService.save(created.projectRoot, currentProj, currentRev + 1);
+    currentRev += 1;
+
+    const mapPt = (m: { a: number; b: number; c: number; d: number; tx: number; ty: number }, x: number, y: number) => ({
+      x: m.a * x + m.c * y + m.tx,
+      y: m.b * x + m.d * y + m.ty,
+    });
+    const expectedWorld0 = mapPt(manualRest, skinBefore.vertices[0]!.u, skinBefore.vertices[0]!.v);
+
+    // 2. Replace #1 using JobService #1 + Draft #1 (changes crop origin & dimensions on explicit visualSource!)
+    const rep1 = await jobService1.regenerateAndReplaceSplitPart({
+      draftId: draft1.draftId,
+      project: currentProj,
+      projectRoot: created.projectRoot,
+      baseRevision: currentRev,
+      assetImportService: importer,
+      characterId: splitChar.id,
+      partId: armPart.partId,
+      slot: armSlot,
+      splitOptions: { enableInpainting: true, underlapRadiusPx: 14 },
+      operationId: 'op-r029-replace-1',
+    });
+    currentProj = rep1.project;
+    currentRev = rep1.savedRevision;
+    const armAfter1 = (currentProj.characters.find((c) => c.id === splitChar.id) as AdaptivePartsCharacter).parts.find(
+      (p) => p.partId === armPart.partId,
+    )!;
+    // R030: explicit visualSource.assetId & visualSource.imageMapping MUST both update cleanly!
+    expect(armAfter1.visualSource?.kind).toBe('image');
+    if (armAfter1.visualSource?.kind === 'image') {
+      expect(armAfter1.visualSource.assetId).toBe(rep1.newAssetId);
+      const asset1 = currentProj.assets.find(
+        (a): a is Extract<Project['assets'][number], { kind: 'image' }> => a.id === rep1.newAssetId && a.kind === 'image',
+      )!;
+      expect(armAfter1.visualSource.imageMapping.sourceWidth).toBe(asset1.width);
+      expect(armAfter1.visualSource.imageMapping.sourceHeight).toBe(asset1.height);
+    }
+
+    // 3. SIMULATE FULL COLD RESTART: Discard JobService #1 & Draft #1 completely!
+    //    Reopen project from disk, construct BRAND-NEW JobService #2 and BRAND-NEW Draft #2!
+    const reopened1 = await projectService.open(created.projectRoot);
+    currentProj = reopened1.project;
+    const jobService2 = new AutoRigJobService({ disableWorkerThreads: true });
+    const draft2 = await jobService2.prepareImageRig({
+      project: currentProj,
+      projectRoot: created.projectRoot,
+      sourceAssetId,
+      expectedRevision: currentRev,
+      options: { includeSplitPreview: true, splitOptions: { enableInpainting: true } },
+    });
+    expect(draft2.draftId).not.toBe(draft1.draftId);
+
+    // 4. Replace #2 using BRAND-NEW JobService #2 + BRAND-NEW Draft #2 (different crop origin & different operationId!)
+    const origCrop = armPart.autoRigBaseline!.originalCrop!;
+    const excludeEdge = { x: origCrop.x, y: origCrop.y, width: Math.max(6, Math.floor(origCrop.width * 0.25)), height: origCrop.height };
+    const rep2 = await jobService2.regenerateAndReplaceSplitPart({
+      draftId: draft2.draftId,
+      project: currentProj,
+      projectRoot: created.projectRoot,
+      baseRevision: currentRev,
+      assetImportService: importer,
+      characterId: splitChar.id,
+      partId: armPart.partId,
+      slot: armSlot,
+      splitOptions: { enableInpainting: true, underlapRadiusPx: 2, maskExcludes: { [armSlot]: [excludeEdge] } },
+      operationId: 'op-r029-replace-2-new-draft',
+    });
+    expect(rep2.alreadyCommitted).toBe(false);
+    currentProj = rep2.project;
+    currentRev = rep2.savedRevision;
+
+    const charAfter2 = currentProj.characters.find((c) => c.id === splitChar.id) as AdaptivePartsCharacter;
+    const armAfter2 = charAfter2.parts.find((p) => p.partId === armPart.partId)!;
+    const skinAfter2 = charAfter2.bitmapSkins!.find((s) => s.partId === armPart.partId)!;
+    // CRITICAL R029 assertion: ZERO drift across restart + new JobService + new draftId!
+    const world2 = mapPt(armAfter2.restTransform, skinAfter2.vertices[0]!.u, skinAfter2.vertices[0]!.v);
+    expect(world2.x).toBeCloseTo(expectedWorld0.x, 3);
+    expect(world2.y).toBeCloseTo(expectedWorld0.y, 3);
+    expect(armAfter2.restTransform.a).toBeCloseTo(cos, 3);
+    expect(armAfter2.restTransform.b).toBeCloseTo(sin, 3);
+    expect(skinAfter2.weights).toEqual(skinBefore.weights);
+
+    // 5. Restore Original (#3) from BRAND-NEW JobService #2 + Draft #2 -> exact round-trip!
+    const restored = await jobService2.regenerateAndReplaceSplitPart({
+      draftId: draft2.draftId,
+      project: currentProj,
+      projectRoot: created.projectRoot,
+      baseRevision: currentRev,
+      assetImportService: importer,
+      characterId: splitChar.id,
+      partId: armPart.partId,
+      slot: armSlot,
+      restoreOriginal: true,
+      operationId: 'op-r029-restore-new-draft',
+    });
+    currentProj = restored.project;
+    currentRev = restored.savedRevision;
+
+    const reopenedFinal = await projectService.open(created.projectRoot);
+    const finalChar = reopenedFinal.project.characters.find((c) => c.id === splitChar.id) as AdaptivePartsCharacter;
+    const finalArm = finalChar.parts.find((p) => p.partId === armPart.partId)!;
+    const finalSkin = finalChar.bitmapSkins!.find((s) => s.partId === armPart.partId)!;
+    expect(finalArm.restTransform.a).toBeCloseTo(manualRest.a, 4);
+    expect(finalArm.restTransform.b).toBeCloseTo(manualRest.b, 4);
+    expect(finalArm.restTransform.tx).toBeCloseTo(manualRest.tx, 3);
+    expect(finalArm.restTransform.ty).toBeCloseTo(manualRest.ty, 3);
+    for (let i = 0; i < skinBefore.vertices.length; i += 1) {
+      expect(finalSkin.vertices[i]!.u).toBeCloseTo(skinBefore.vertices[i]!.u, 4);
+      expect(finalSkin.vertices[i]!.v).toBeCloseTo(skinBefore.vertices[i]!.v, 4);
+    }
+
+    // 6. R029 Shared Deduplicated Asset ID Isolation:
+    //    Two DIFFERENT parts sharing the EXACT SAME deduplicated assetId with DIFFERENT part-scoped baselines!
+    const otherPart = finalChar.parts.find((p) => p.partId !== armPart.partId)!;
+    const sharedAssetId = finalArm.visualSource!.kind === 'image' ? finalArm.visualSource!.assetId : finalArm.assetId!;
+    const sharedImgMap = finalArm.visualSource!.kind === 'image' ? finalArm.visualSource!.imageMapping : finalArm.imageMapping!;
+    const dedupBaselineA = {
+      crop: { x: 140, y: 80, width: sharedImgMap.sourceWidth, height: sharedImgMap.sourceHeight },
+      restTransform: { a: 1, b: 0, c: 0, d: 1, tx: 20, ty: -80 },
+    };
+    const dedupBaselineB = {
+      crop: { x: 30, y: 80, width: sharedImgMap.sourceWidth, height: sharedImgMap.sourceHeight },
+      restTransform: { a: 1, b: 0, c: 0, d: 1, tx: -90, ty: -80 },
+    };
+    currentProj = ProjectSchema.parse({
+      ...reopenedFinal.project,
+      characters: reopenedFinal.project.characters.map((c) =>
+        c.id !== splitChar.id || c.mode !== 'adaptive-parts'
+          ? c
+          : {
+              ...c,
+              parts: c.parts.map((p) => {
+                if (p.partId === armPart.partId) {
+                  return { ...p, autoRigBaseline: dedupBaselineA };
+                }
+                if (p.partId === otherPart.partId) {
+                  return {
+                    ...p,
+                    assetId: sharedAssetId,
+                    imageMapping: sharedImgMap,
+                    visualSource: undefined,
+                    autoRigBaseline: dedupBaselineB,
+                  };
+                }
+                return p;
+              }),
+            },
+      ),
+    });
+    currentRev += 1;
+    await projectService.save(created.projectRoot, currentProj, currentRev);
+
+    const dedupReplaced = await jobService2.regenerateAndReplaceSplitPart({
+      draftId: draft2.draftId,
+      project: currentProj,
+      projectRoot: created.projectRoot,
+      baseRevision: currentRev,
+      assetImportService: importer,
+      characterId: splitChar.id,
+      partId: armPart.partId,
+      slot: armSlot,
+      splitOptions: { enableInpainting: true, underlapRadiusPx: 12 },
+      operationId: 'op-r029-dedup-partA',
+    });
+    const dedupChar = dedupReplaced.project.characters.find((c) => c.id === splitChar.id) as AdaptivePartsCharacter;
+    const dedupOtherAfter = dedupChar.parts.find((p) => p.partId === otherPart.partId)!;
+    // Part B kept its own completely isolated baseline & shared assetId untouched!
+    expect(dedupOtherAfter.assetId).toBe(sharedAssetId);
+    expect(dedupOtherAfter.autoRigBaseline).toEqual(dedupBaselineB);
+
+    // 7. R030 FLA Graphic guard: attempting single-part image replace on an `fla-graphic` part MUST reject!
+    const fakeFlaPart = {
+      ...finalArm,
+      visualSource: { kind: 'fla-graphic' as const, animationId: '99999999-0000-4000-8000-000000000001' },
+    };
+    const projWithFlaPart = {
+      ...dedupReplaced.project,
+      characters: dedupReplaced.project.characters.map((c) =>
+        c.id !== splitChar.id || c.mode !== 'adaptive-parts'
+          ? c
+          : { ...c, parts: c.parts.map((p) => (p.partId === armPart.partId ? fakeFlaPart : p)) },
+      ),
+    } as Project;
+    await expect(
+      jobService2.regenerateAndReplaceSplitPart({
+        draftId: draft2.draftId,
+        project: projWithFlaPart,
+        projectRoot: created.projectRoot,
+        baseRevision: dedupReplaced.savedRevision,
+        assetImportService: importer,
+        characterId: splitChar.id,
+        partId: armPart.partId,
+        slot: armSlot,
+        operationId: 'op-r030-reject-fla',
+      }),
+    ).rejects.toThrow(/FLA Graphic/u);
   }, 30_000);
 });

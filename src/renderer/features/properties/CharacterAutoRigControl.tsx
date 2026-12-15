@@ -24,6 +24,7 @@ import {
   planPartAutoRig,
   pointInTriangleBarycentric,
   semanticSlotLabel,
+  verifyAutoRigAlreadyCommittedOnLiveProject,
   type AdaptivePartsCharacter,
   type AutoRigApplyMode,
   type AutoRigTemplateId,
@@ -719,7 +720,19 @@ export function CharacterAutoRigControl({
         setError('工程在识别应用期间已切换或关闭，未覆盖当前工程。');
         return;
       }
-      if (!res.alreadyCommitted) {
+      if (res.alreadyCommitted) {
+        // R026: Verify the `alreadyCommitted` receipt STILL holds on the LIVE project after await!
+        const verified = verifyAutoRigAlreadyCommittedOnLiveProject({
+          startProject: startSnapshot.project,
+          latestProject: live.project,
+          applied: res,
+          sourceAssetId: res.sourceAssetId ?? trackedAssetId,
+        });
+        if (!verified.ok) {
+          setError(verified.message);
+          return;
+        }
+      } else {
         const merged = mergeAutoRigImageResultIntoProject({
           startProject: startSnapshot.project,
           latestProject: live.project,
@@ -1047,36 +1060,76 @@ export function CharacterAutoRigControl({
       : activeSkinPart?.assetId;
   const activeSkinAsset = activeSkinAssetId ? imageAssets.find((a) => a.id === activeSkinAssetId) : undefined;
   const skinPartImageUrl = activeSkinAsset ? previewImages.urls[activeSkinAsset.id] : undefined;
-  const skinPartMatrix =
+  const activeSkinImageMapping =
+    activeSkinPart?.visualSource?.kind === 'image'
+      ? activeSkinPart.visualSource.imageMapping
+      : activeSkinPart?.imageMapping;
+  const skinPartBaseMatrix =
     character.mode === 'adaptive-parts' && activeSkinPart
       ? multiplyAffineMatrices(character.sourceRootTransform, activeSkinPart.restTransform)
       : null;
-  const skinPartImgBox = activeSkinPart
-    ? activeSkinPart.visualSource?.kind === 'image'
-      ? {
-          x: activeSkinPart.visualSource.imageMapping.crop.x,
-          y: activeSkinPart.visualSource.imageMapping.crop.y,
-          width: activeSkinPart.visualSource.imageMapping.crop.width,
-          height: activeSkinPart.visualSource.imageMapping.crop.height,
-        }
-      : activeSkinPart.imageMapping
-        ? {
-            x: activeSkinPart.imageMapping.crop.x,
-            y: activeSkinPart.imageMapping.crop.y,
-            width: activeSkinPart.imageMapping.crop.width,
-            height: activeSkinPart.imageMapping.crop.height,
-          }
-        : activeSkinAsset
-          ? { x: 0, y: 0, width: activeSkinAsset.width, height: activeSkinAsset.height }
-          : null
-    : null;
-  const skinBounds = activeSkin ? computeSkinBounds(activeSkin, skinPartMatrix, skinPartImgBox) : null;
+  const skinPartCropBox = activeSkinImageMapping
+    ? {
+        x: activeSkinImageMapping.crop.x,
+        y: activeSkinImageMapping.crop.y,
+        width: activeSkinImageMapping.crop.width,
+        height: activeSkinImageMapping.crop.height,
+      }
+    : activeSkinAsset
+      ? { x: 0, y: 0, width: activeSkinAsset.width, height: activeSkinAsset.height }
+      : null;
+  // R028: Match formal Stage renderer (`visualParts.ts`) imageMapping/crop/exportScale semantics!
+  // - When asset dimensions match `round(crop * exportScale)` (cropped/scaled part PNG), place `(0..assetW, 0..assetH)`
+  //   via `sourceRootTransform * restTransform * cropToSource(crop.x, crop.y, 1/exportScale)`.
+  // - When asset is a larger uncropped source image with a sub-rect `crop`, clip `<image x=0 y=0 width=sourceW height=sourceH>`
+  //   to `crop` inside `sourceRootTransform * restTransform` so ONLY the cropped pixels display (never squashing the full image!).
+  const skinPartRenderSpec = (() => {
+    if (!skinPartBaseMatrix || !skinPartCropBox) return null;
+    if (activeSkinImageMapping && activeSkinAsset) {
+      const { crop, exportScale, sourceWidth, sourceHeight } = activeSkinImageMapping;
+      const expectedW = Math.round(crop.width * exportScale);
+      const expectedH = Math.round(crop.height * exportScale);
+      const isCroppedAsset = activeSkinAsset.width === expectedW && activeSkinAsset.height === expectedH;
+      const isSubCrop =
+        crop.x > 0 || crop.y > 0 || crop.width < sourceWidth || crop.height < sourceHeight;
+      if (!isCroppedAsset && isSubCrop) {
+        return {
+          mode: 'clipped-source' as const,
+          matrix: skinPartBaseMatrix,
+          crop: skinPartCropBox,
+          imageRect: { x: 0, y: 0, width: sourceWidth, height: sourceHeight },
+        };
+      }
+      const cropToSource: AffineMatrix2D = {
+        a: 1 / exportScale,
+        b: 0,
+        c: 0,
+        d: 1 / exportScale,
+        tx: crop.x,
+        ty: crop.y,
+      };
+      return {
+        mode: 'mapped-asset' as const,
+        matrix: multiplyAffineMatrices(skinPartBaseMatrix, cropToSource),
+        crop: skinPartCropBox,
+        imageRect: { x: 0, y: 0, width: activeSkinAsset.width, height: activeSkinAsset.height },
+      };
+    }
+    return {
+      mode: 'mapped-asset' as const,
+      matrix: skinPartBaseMatrix,
+      crop: skinPartCropBox,
+      imageRect: skinPartCropBox,
+    };
+  })();
+  const skinBounds = activeSkin ? computeSkinBounds(activeSkin, skinPartBaseMatrix, skinPartCropBox) : null;
   const boneRestWorlds =
     character.mode === 'adaptive-parts' && bones.length > 0
       ? characterBoneWorldRestTransforms(character as AdaptivePartsCharacter)
       : null;
   const draftCheckerId = `autorig-draft-checker-${svgPatternIdBase}`;
   const skinCheckerId = `autorig-skin-checker-${svgPatternIdBase}`;
+  const skinCropClipId = `autorig-skin-crop-clip-${svgPatternIdBase}`;
 
   return (
     <div className="autorig-panel" data-testid="character-autorig-control" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
@@ -1771,27 +1824,40 @@ export function CharacterAutoRigControl({
                     <rect width={8} height={8} fill="#232832" />
                     <rect x={8} y={8} width={8} height={8} fill="#232832" />
                   </pattern>
+                  {skinPartRenderSpec?.mode === 'clipped-source' ? (
+                    <clipPath id={skinCropClipId}>
+                      <rect
+                        data-testid="autorig-skin-part-crop-clip-rect"
+                        x={skinPartRenderSpec.crop.x}
+                        y={skinPartRenderSpec.crop.y}
+                        width={skinPartRenderSpec.crop.width}
+                        height={skinPartRenderSpec.crop.height}
+                      />
+                    </clipPath>
+                  ) : null}
                 </defs>
-                {skinPartMatrix && skinPartImgBox ? (
+                {skinPartRenderSpec ? (
                   <g
                     data-testid="autorig-skin-part-image-group"
-                    transform={`matrix(${skinPartMatrix.a} ${skinPartMatrix.b} ${skinPartMatrix.c} ${skinPartMatrix.d} ${skinPartMatrix.tx} ${skinPartMatrix.ty})`}
+                    data-crop-mode={skinPartRenderSpec.mode}
+                    transform={`matrix(${skinPartRenderSpec.matrix.a} ${skinPartRenderSpec.matrix.b} ${skinPartRenderSpec.matrix.c} ${skinPartRenderSpec.matrix.d} ${skinPartRenderSpec.matrix.tx} ${skinPartRenderSpec.matrix.ty})`}
+                    clipPath={skinPartRenderSpec.mode === 'clipped-source' ? `url(#${skinCropClipId})` : undefined}
                   >
                     <rect
-                      x={skinPartImgBox.x}
-                      y={skinPartImgBox.y}
-                      width={skinPartImgBox.width}
-                      height={skinPartImgBox.height}
+                      x={skinPartRenderSpec.mode === 'clipped-source' ? skinPartRenderSpec.crop.x : skinPartRenderSpec.imageRect.x}
+                      y={skinPartRenderSpec.mode === 'clipped-source' ? skinPartRenderSpec.crop.y : skinPartRenderSpec.imageRect.y}
+                      width={skinPartRenderSpec.mode === 'clipped-source' ? skinPartRenderSpec.crop.width : skinPartRenderSpec.imageRect.width}
+                      height={skinPartRenderSpec.mode === 'clipped-source' ? skinPartRenderSpec.crop.height : skinPartRenderSpec.imageRect.height}
                       fill={`url(#${skinCheckerId})`}
                     />
                     {skinPartImageUrl ? (
                       <image
                         data-testid="autorig-skin-part-image"
                         href={skinPartImageUrl}
-                        x={skinPartImgBox.x}
-                        y={skinPartImgBox.y}
-                        width={skinPartImgBox.width}
-                        height={skinPartImgBox.height}
+                        x={skinPartRenderSpec.imageRect.x}
+                        y={skinPartRenderSpec.imageRect.y}
+                        width={skinPartRenderSpec.imageRect.width}
+                        height={skinPartRenderSpec.imageRect.height}
                         preserveAspectRatio="none"
                         opacity={0.92}
                       />

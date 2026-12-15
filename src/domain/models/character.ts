@@ -361,12 +361,27 @@ function validateCharacterPartVisualSource(
   }
 }
 
+export const CharacterPartAutoRigBaselineSchema = z
+  .object({
+    crop: PartCropSchema,
+    restTransform: CharacterPartTransformV22Schema,
+    originalCrop: PartCropSchema.optional(),
+    originalRestTransform: CharacterPartTransformV22Schema.optional(),
+    sourceAssetId: IdSchema.optional(),
+    slot: CharacterSemanticSlotSchema.optional(),
+  })
+  .strict();
+
+export type CharacterPartAutoRigBaseline = z.infer<typeof CharacterPartAutoRigBaselineSchema>;
+
 const CharacterPartCurrentSchema = z
   .object({
     ...CharacterPartBaseShape,
     assetId: IdSchema.optional(),
     imageMapping: CharacterPartImageMappingV22Schema.optional(),
     visualSource: CharacterPartVisualSourceCurrentSchema.optional(),
+    /** R029: Part-scoped persisted AutoRig split baseline (v63 additive optional; survives restart/new draft/Undo/asset dedup). */
+    autoRigBaseline: CharacterPartAutoRigBaselineSchema.optional(),
   })
   .strict()
   .superRefine(validateCharacterPartVisualSource);

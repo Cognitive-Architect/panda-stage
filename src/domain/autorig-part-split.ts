@@ -46,6 +46,12 @@ export interface AutoSplitPartResult {
   readonly restTransform: { a: number; b: number; c: number; d: number; tx: number; ty: number };
 }
 
+export interface AutoSplitMaskOperation {
+  readonly slot: CharacterSemanticSlot;
+  readonly mode: 'include' | 'exclude';
+  readonly rect: SplitPartCropRect;
+}
+
 export interface AutoSplitOptions {
   /** Radius (px) of rounded joint underlap added at limb-to-parent joints (default auto-scaled). */
   readonly underlapRadiusPx?: number;
@@ -61,6 +67,8 @@ export interface AutoSplitOptions {
   readonly maskOverrides?: Readonly<Record<string, readonly SplitPartCropRect[]>>;
   /** R024: Optional explicit mask exclude overrides: slot -> array of `{x, y, width, height}` rects removed from that slot (never dumped onto torso/hips). */
   readonly maskExcludes?: Readonly<Record<string, readonly SplitPartCropRect[]>>;
+  /** R027: Ordered sequence of local include/exclude mask edits so partial overlaps preserve non-overlapping prior edits! */
+  readonly maskOperations?: readonly AutoSplitMaskOperation[];
   /** Affine mapping image pixels -> Character rest space; defaults to centered `(-w/2, -h/2)`. */
   readonly imageToCharacter?: AffineMatrix2D;
 }
@@ -391,34 +399,62 @@ export function splitCharacterImageIntoParts(
     }
   }
 
-  // R024: Apply explicit per-slot mask exclusions: removes pixels from THAT target slot
-  // (sets label to -1 instead of forcing onto torso/hips) and prevents underlap/inpaint refill!
+  // R024 + R027: Apply explicit per-slot mask exclusions & ordered mask operations!
+  // Declarative `maskExcludes` removes pixels from THAT target slot without dumping onto torso/hips;
+  // chronological `maskOperations` replays chained include/exclude edits so partial overlaps ONLY
+  // override overlapping pixels while preserving non-overlapping regions of earlier edits!
   const excludedMaskBySlot = new Map<number, Uint8Array>();
+  const ensureSlotExcludeMask = (slotIdx: number): Uint8Array => {
+    let slotExcl = excludedMaskBySlot.get(slotIdx);
+    if (!slotExcl) {
+      slotExcl = new Uint8Array(total);
+      excludedMaskBySlot.set(slotIdx, slotExcl);
+    }
+    return slotExcl;
+  };
+  const applyRectOp = (slotIdx: number, mode: 'include' | 'exclude', r: SplitPartCropRect): void => {
+    const x0 = Math.max(0, Math.floor(r.x));
+    const y0 = Math.max(0, Math.floor(r.y));
+    const x1 = Math.min(width, Math.ceil(r.x + r.width));
+    const y1 = Math.min(height, Math.ceil(r.y + r.height));
+    if (mode === 'include') {
+      const slotExcl = excludedMaskBySlot.get(slotIdx);
+      for (let y = y0; y < y1; y += 1) {
+        const row = y * width;
+        for (let x = x0; x < x1; x += 1) {
+          const idx = row + x;
+          if (personMask[idx]) {
+            labelMap[idx] = slotIdx;
+            if (slotExcl) slotExcl[idx] = 0;
+          }
+        }
+      }
+      return;
+    }
+    const slotExcl = ensureSlotExcludeMask(slotIdx);
+    for (let y = y0; y < y1; y += 1) {
+      const row = y * width;
+      for (let x = x0; x < x1; x += 1) {
+        const idx = row + x;
+        slotExcl[idx] = 1;
+        if (labelMap[idx] === slotIdx) {
+          labelMap[idx] = -1;
+        }
+      }
+    }
+  };
   if (options.maskExcludes) {
     for (const [slotKey, rects] of Object.entries(options.maskExcludes)) {
       const slotIdx = slotToIndex.get(slotKey as CharacterSemanticSlot);
       if (slotIdx === undefined || rects.length === 0) continue;
-      let slotExcl = excludedMaskBySlot.get(slotIdx);
-      if (!slotExcl) {
-        slotExcl = new Uint8Array(total);
-        excludedMaskBySlot.set(slotIdx, slotExcl);
-      }
-      for (const r of rects) {
-        const x0 = Math.max(0, Math.floor(r.x));
-        const y0 = Math.max(0, Math.floor(r.y));
-        const x1 = Math.min(width, Math.ceil(r.x + r.width));
-        const y1 = Math.min(height, Math.ceil(r.y + r.height));
-        for (let y = y0; y < y1; y += 1) {
-          const row = y * width;
-          for (let x = x0; x < x1; x += 1) {
-            const idx = row + x;
-            slotExcl[idx] = 1;
-            if (labelMap[idx] === slotIdx) {
-              labelMap[idx] = -1;
-            }
-          }
-        }
-      }
+      for (const r of rects) applyRectOp(slotIdx, 'exclude', r);
+    }
+  }
+  if (options.maskOperations?.length) {
+    for (const op of options.maskOperations) {
+      const slotIdx = slotToIndex.get(op.slot);
+      if (slotIdx === undefined) continue;
+      applyRectOp(slotIdx, op.mode, op.rect);
     }
   }
 
@@ -672,7 +708,7 @@ export function regenerateSingleSplitPart(
   previous: AutoSplitResult,
   plannedBones: readonly AutoRigPlannedBone[],
   slot: CharacterSemanticSlot,
-  options: Pick<AutoSplitOptions, 'underlapRadiusPx' | 'enableInpainting' | 'drawOrderOverrides' | 'maskOverrides' | 'maskExcludes' | 'imageToCharacter'> & {
+  options: Pick<AutoSplitOptions, 'underlapRadiusPx' | 'enableInpainting' | 'drawOrderOverrides' | 'maskOverrides' | 'maskExcludes' | 'maskOperations' | 'imageToCharacter'> & {
     readonly personMask?: Uint8Array;
   } = {},
 ): AutoSplitPartResult {

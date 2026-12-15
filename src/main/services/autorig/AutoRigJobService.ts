@@ -11,6 +11,7 @@ import {
 import {
   AdaptivePartsCharacterSchema,
   ProjectSchema,
+  resolveCharacterPartVisualSource,
   type AdaptivePartsCharacter,
   type CharacterBitmapSkin,
   type CharacterBone,
@@ -27,6 +28,7 @@ import {
 import {
   regenerateSingleSplitPart,
   splitCharacterImageIntoParts,
+  type AutoSplitMaskOperation,
   type AutoSplitOptions,
   type AutoSplitResult,
   type AutoSplitPartResult,
@@ -777,68 +779,55 @@ export class AutoRigJobService {
     let splitResult = draft.splitResult;
     let originalSplitParts = draft.originalSplitParts;
     let warnings = [...draft.warnings];
-    const rectsOverlap = (a: SplitPartCropRect, b: SplitPartCropRect): boolean =>
-      a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y;
-    const mergeMaskRectRecord = (
-      prev: Readonly<Record<string, readonly SplitPartCropRect[]>> | undefined,
-      incoming: Readonly<Record<string, readonly SplitPartCropRect[]>> | undefined,
-    ): Record<string, SplitPartCropRect[]> | undefined => {
-      if (!prev && !incoming) return undefined;
-      const out: Record<string, SplitPartCropRect[]> = {};
-      for (const [k, v] of Object.entries(prev ?? {})) {
-        if (v.length > 0) out[k] = [...v];
-      }
-      for (const [k, v] of Object.entries(incoming ?? {})) {
-        if (v.length === 0) {
-          delete out[k];
-        } else {
-          out[k] = [...(out[k] ?? []), ...v];
+    // R027: Preserve chronological local include/exclude mask operations so partial overlaps
+    // ONLY override overlapping pixels while keeping non-overlapping pixels of prior edits intact!
+    const appendRecordOps = (
+      ops: AutoSplitMaskOperation[],
+      record: Readonly<Record<string, readonly SplitPartCropRect[]>> | undefined,
+      mode: 'include' | 'exclude',
+    ): void => {
+      if (!record) return;
+      for (const [slotKey, rects] of Object.entries(record)) {
+        const slot = slotKey as CharacterSemanticSlot;
+        if (rects.length === 0) {
+          for (let i = ops.length - 1; i >= 0; i -= 1) {
+            if (ops[i]!.slot === slot && ops[i]!.mode === mode) ops.splice(i, 1);
+          }
+          continue;
+        }
+        for (const rect of rects) {
+          ops.push({ slot, mode, rect });
         }
       }
-      return Object.keys(out).length > 0 ? out : undefined;
     };
 
-    const nextMaskOverrides = mergeMaskRectRecord(
-      draft.lastSplitOptions?.maskOverrides,
-      patch.splitOptions?.maskOverrides,
-    );
-    const nextMaskExcludes = mergeMaskRectRecord(
-      draft.lastSplitOptions?.maskExcludes,
-      patch.splitOptions?.maskExcludes,
-    );
-    // R024: Keep include/exclude mutually consistent when latest edit overrides an earlier opposite rect on the same slot
-    if (patch.splitOptions?.maskOverrides && nextMaskExcludes) {
-      for (const [slotKey, rects] of Object.entries(patch.splitOptions.maskOverrides)) {
-        if (nextMaskExcludes[slotKey] && rects.length > 0) {
-          const kept = nextMaskExcludes[slotKey]!.filter((er) => !rects.some((ir) => rectsOverlap(er, ir)));
-          if (kept.length > 0) nextMaskExcludes[slotKey] = kept;
-          else delete nextMaskExcludes[slotKey];
-        }
-      }
+    const nextMaskOperations: AutoSplitMaskOperation[] = [
+      ...(draft.lastSplitOptions?.maskOperations ?? []),
+    ];
+    // Migrate any legacy unordered overrides/excludes into ordered operations once
+    if (nextMaskOperations.length === 0) {
+      appendRecordOps(nextMaskOperations, draft.lastSplitOptions?.maskOverrides, 'include');
+      appendRecordOps(nextMaskOperations, draft.lastSplitOptions?.maskExcludes, 'exclude');
     }
-    if (patch.splitOptions?.maskExcludes && nextMaskOverrides) {
-      for (const [slotKey, rects] of Object.entries(patch.splitOptions.maskExcludes)) {
-        if (nextMaskOverrides[slotKey] && rects.length > 0) {
-          const kept = nextMaskOverrides[slotKey]!.filter((ir) => !rects.some((er) => rectsOverlap(ir, er)));
-          if (kept.length > 0) nextMaskOverrides[slotKey] = kept;
-          else delete nextMaskOverrides[slotKey];
-        }
-      }
+    appendRecordOps(nextMaskOperations, patch.splitOptions?.maskOverrides, 'include');
+    appendRecordOps(nextMaskOperations, patch.splitOptions?.maskExcludes, 'exclude');
+    if (patch.splitOptions?.maskOperations?.length) {
+      nextMaskOperations.push(...patch.splitOptions.maskOperations);
     }
     if (patch.restorePartSlot) {
-      if (nextMaskOverrides) delete nextMaskOverrides[patch.restorePartSlot];
-      if (nextMaskExcludes) delete nextMaskExcludes[patch.restorePartSlot];
+      for (let i = nextMaskOperations.length - 1; i >= 0; i -= 1) {
+        if (nextMaskOperations[i]!.slot === patch.restorePartSlot) {
+          nextMaskOperations.splice(i, 1);
+        }
+      }
     }
 
     const mergedSplitOptions: AutoSplitOptions = {
       ...(draft.lastSplitOptions ?? {}),
       ...(patch.splitOptions ?? {}),
-      ...(nextMaskOverrides && Object.keys(nextMaskOverrides).length > 0
-        ? { maskOverrides: nextMaskOverrides }
-        : { maskOverrides: undefined }),
-      ...(nextMaskExcludes && Object.keys(nextMaskExcludes).length > 0
-        ? { maskExcludes: nextMaskExcludes }
-        : { maskExcludes: undefined }),
+      maskOverrides: undefined,
+      maskExcludes: undefined,
+      ...(nextMaskOperations.length > 0 ? { maskOperations: nextMaskOperations } : { maskOperations: undefined }),
       ...(patch.splitOptions?.drawOrderOverrides || draft.lastSplitOptions?.drawOrderOverrides
         ? {
             drawOrderOverrides: {
@@ -991,16 +980,30 @@ export class AutoRigJobService {
       ? character.parts.find((p) => p.partId === input.partId)
       : character.parts[0];
     if (!targetPart) throw new Error('未找到目标角色部件。');
-    const assetId = targetPart.visualSource?.kind === 'image'
-      ? targetPart.visualSource.assetId
-      : targetPart.assetId;
-    if (!assetId) throw new Error('位图蒙皮仅适用于位图图片部件。');
-    const asset = input.project.assets.find((a) => a.id === assetId && a.kind === 'image');
+    const resolvedVisual = resolveCharacterPartVisualSource(targetPart);
+    if (resolvedVisual.kind !== 'image') {
+      throw new Error('位图蒙皮仅适用于位图图片部件。');
+    }
+    const asset = input.project.assets.find((a) => a.id === resolvedVisual.assetId && a.kind === 'image');
     if (!asset) throw new Error('部件引用的图片素材不存在。');
 
     const absPath = path.resolve(input.projectRoot, asset.relativePath);
     const rgba = await decodeImageFileToRgba(absPath);
     const fg = extractForegroundMask(rgba);
+
+    // R028: Compose formal `cropToSource` (`visualParts.ts` semantics) so cropped/scaled
+    // parts align mesh vertices pixel-for-pixel with Stage rendering!
+    const mapping = resolvedVisual.imageMapping;
+    const cropToSource = {
+      a: 1 / mapping.exportScale,
+      b: 0,
+      c: 0,
+      d: 1 / mapping.exportScale,
+      tx: mapping.crop.x,
+      ty: mapping.crop.y,
+    };
+    const partToChar = multiplyAffineMatrices(character.sourceRootTransform, targetPart.restTransform);
+    const imageToCharacter = multiplyAffineMatrices(partToChar, cropToSource);
 
     const skin = generateBitmapSkinMesh(
       fg.mask,
@@ -1010,14 +1013,7 @@ export class AutoRigJobService {
       {
         ...input.options,
         partId: targetPart.partId,
-        imageToCharacter: {
-          a: character.sourceRootTransform.a * targetPart.restTransform.a + character.sourceRootTransform.c * targetPart.restTransform.b,
-          b: character.sourceRootTransform.b * targetPart.restTransform.a + character.sourceRootTransform.d * targetPart.restTransform.b,
-          c: character.sourceRootTransform.a * targetPart.restTransform.c + character.sourceRootTransform.c * targetPart.restTransform.d,
-          d: character.sourceRootTransform.b * targetPart.restTransform.c + character.sourceRootTransform.d * targetPart.restTransform.d,
-          tx: character.sourceRootTransform.a * targetPart.restTransform.tx + character.sourceRootTransform.c * targetPart.restTransform.ty + character.sourceRootTransform.tx,
-          ty: character.sourceRootTransform.b * targetPart.restTransform.tx + character.sourceRootTransform.d * targetPart.restTransform.ty + character.sourceRootTransform.ty,
-        },
+        imageToCharacter,
       },
     );
 
@@ -1210,6 +1206,14 @@ export class AutoRigJobService {
                 restTransform: part.restTransform,
                 drawOrder: part.drawOrder,
                 visible: true,
+                autoRigBaseline: {
+                  crop: part.crop,
+                  restTransform: part.restTransform,
+                  originalCrop: part.crop,
+                  originalRestTransform: part.restTransform,
+                  ...(draft.sourceAssetId ? { sourceAssetId: draft.sourceAssetId } : {}),
+                  slot: part.slot,
+                },
               });
             }
 
@@ -1355,7 +1359,8 @@ export class AutoRigJobService {
     if (prev && input.operationId) {
       const char = input.project.characters.find((c) => c.id === prev.characterId);
       const part = char?.mode === 'adaptive-parts' ? char.parts.find((p) => p.partId === prev.partId) : undefined;
-      if (part && part.assetId === prev.newAssetId) {
+      const partAssetId = part?.visualSource?.kind === 'image' ? part.visualSource.assetId : part?.assetId;
+      if (part && partAssetId === prev.newAssetId) {
         return { ...prev, project: input.project, alreadyCommitted: true };
       }
     }
@@ -1369,14 +1374,48 @@ export class AutoRigJobService {
       if (!targetPart) {
         throw new Error(`目标角色中未找到部件：${input.partId}`);
       }
+      // R030: Never treat an FLA Graphic part as a bitmap image part!
+      if (targetPart.visualSource?.kind === 'fla-graphic') {
+        throw new Error('单部件图片换源仅支持位图图片部件，不支持 FLA Graphic 部件。');
+      }
 
+      const replaceMaskOps: AutoSplitMaskOperation[] = [
+        ...(draft.lastSplitOptions?.maskOperations ?? []),
+      ];
+      if (input.splitOptions?.maskOverrides) {
+        for (const [slotKey, rects] of Object.entries(input.splitOptions.maskOverrides)) {
+          for (const rect of rects) replaceMaskOps.push({ slot: slotKey as CharacterSemanticSlot, mode: 'include', rect });
+        }
+      }
+      if (input.splitOptions?.maskExcludes) {
+        for (const [slotKey, rects] of Object.entries(input.splitOptions.maskExcludes)) {
+          for (const rect of rects) replaceMaskOps.push({ slot: slotKey as CharacterSemanticSlot, mode: 'exclude', rect });
+        }
+      }
+      if (input.splitOptions?.maskOperations?.length) {
+        replaceMaskOps.push(...input.splitOptions.maskOperations);
+      }
       const mergedOpts: AutoSplitOptions = {
         ...(draft.lastSplitOptions ?? {}),
         ...(input.splitOptions ?? {}),
+        maskOverrides: undefined,
+        maskExcludes: undefined,
+        ...(replaceMaskOps.length > 0 ? { maskOperations: replaceMaskOps } : { maskOperations: undefined }),
       };
+
       let partDraft: AutoSplitPartResult | null = null;
-      if (input.restoreOriginal && draft.originalSplitParts?.has(input.slot)) {
-        partDraft = draft.originalSplitParts.get(input.slot)!;
+      if (input.restoreOriginal) {
+        if (draft.originalSplitParts?.has(input.slot)) {
+          partDraft = draft.originalSplitParts.get(input.slot)!;
+        } else {
+          // R029: Support clean original restore even in a brand-new draft after cold restart!
+          const freshOriginalSplit = splitCharacterImageIntoParts(
+            draft.sourceRgba!,
+            draft.imageRecognition!.personMask,
+            draft.plannedBones,
+          );
+          partDraft = freshOriginalSplit.parts.find((p) => p.slot === input.slot) ?? null;
+        }
       } else {
         const baseSplit = draft.splitResult ?? splitCharacterImageIntoParts(
           draft.sourceRgba!,
@@ -1403,6 +1442,7 @@ export class AutoRigJobService {
         const previousAssetId = targetPart.visualSource?.kind === 'image'
           ? targetPart.visualSource.assetId
           : targetPart.assetId;
+        const partBaselineKey = previousAssetId ? `${input.characterId}:${input.partId}:${previousAssetId}` : undefined;
         let committedNewAssetId = '';
 
         const completion: AssetImportCompletion = {
@@ -1414,7 +1454,14 @@ export class AutoRigJobService {
               return input.settleRecoveredSave(input.projectRoot, recoveredProject, input.baseRevision, input.openInstanceId);
             }
             const c = recoveredProject.characters.find((x) => x.id === input.characterId);
-            return Boolean(c?.mode === 'adaptive-parts' && c.parts.some((p) => p.partId === input.partId && p.assetId === committedNewAssetId));
+            return Boolean(
+              c?.mode === 'adaptive-parts' &&
+                c.parts.some(
+                  (p) =>
+                    p.partId === input.partId &&
+                    (p.visualSource?.kind === 'image' ? p.visualSource.assetId : p.assetId) === committedNewAssetId,
+                ),
+            );
           },
           apply: (withAssets, results) => {
             const imported = results[0]?.asset;
@@ -1436,21 +1483,31 @@ export class AutoRigJobService {
               };
             });
 
-            // R014 + R021 + R025: Replace ONLY the target part's image source using the ACTUAL
-            // currently-effective committed baseline (keyed by targetPart's current assetId, NEVER
-            // blindly reusing originalSplitParts across chained replaces!) so manual assembly
-            // restTransform/pivot/rotation and bitmapSkin UVs accumulate ZERO drift across N replaces
-            // and exact round-trip restore!
-            const currentBaseline =
-              (previousAssetId ? draft.effectivePartBaselinesByAssetId?.get(previousAssetId) : undefined) ??
-              draft.originalSplitParts?.get(input.slot) ??
-              draft.splitResult?.parts.find((sp) => sp.slot === input.slot);
+            // R014 + R021 + R025 + R029 + R030:
+            // - Primary baseline comes from the Part's OWN persisted `p.autoRigBaseline` (survives new drafts,
+            //   cold restarts, Undo/Redo, failed rollback, AND deduplicated identical Asset IDs across parts!).
+            // - Secondary fallback checks part-scoped memory key (`charId:partId:assetId`) or dimension-matched
+            //   draft originalSplitParts for legacy parts without `autoRigBaseline` (never guessing on mismatch!).
+            // - Synchronizes explicit `visualSource` (`assetId` + `imageMapping`) AND compatible legacy fields!
             const updatedCharacters = withAssets.characters.map((c) => {
               if (c.id !== input.characterId || c.mode !== 'adaptive-parts') return c;
               let oldCropForSkin: SplitPartCropRect | null = null;
               const nextParts = c.parts.map((p) => {
                 if (p.partId !== input.partId) return p;
-                const prevImgMap = p.imageMapping;
+                const prevImgMap = p.visualSource?.kind === 'image' ? p.visualSource.imageMapping : p.imageMapping;
+                const draftFallbackCandidate =
+                  draft.originalSplitParts?.get(input.slot) ??
+                  draft.splitResult?.parts.find((sp) => sp.slot === input.slot);
+                const draftFallbackMatchesDims =
+                  draftFallbackCandidate &&
+                  (!prevImgMap ||
+                    (draftFallbackCandidate.crop.width === prevImgMap.sourceWidth &&
+                      draftFallbackCandidate.crop.height === prevImgMap.sourceHeight));
+                const currentBaseline =
+                  p.autoRigBaseline ??
+                  (partBaselineKey ? draft.effectivePartBaselinesByAssetId?.get(partBaselineKey) : undefined) ??
+                  (draftFallbackMatchesDims ? draftFallbackCandidate : undefined);
+
                 const baseRest = currentBaseline?.restTransform;
                 const invBaseRest = baseRest ? invertAffineMatrix(baseRest) : null;
                 const preservedRestTransform = invBaseRest
@@ -1463,7 +1520,10 @@ export class AutoRigJobService {
                 const sameDimensions =
                   prevImgMap &&
                   prevImgMap.sourceWidth === partDraft!.crop.width &&
-                  prevImgMap.sourceHeight === partDraft!.crop.height;
+                  prevImgMap.sourceHeight === partDraft!.crop.height &&
+                  prevImgMap.crop.x === 0 &&
+                  prevImgMap.crop.y === 0 &&
+                  prevImgMap.exportScale === 1;
                 const nextImageMapping = sameDimensions
                   ? { ...prevImgMap }
                   : {
@@ -1473,21 +1533,39 @@ export class AutoRigJobService {
                       exportScale: 1,
                     };
 
-                oldCropForSkin = currentBaseline?.crop ?? (prevImgMap ? {
-                  x: partDraft!.crop.x,
-                  y: partDraft!.crop.y,
-                  width: prevImgMap.sourceWidth,
-                  height: prevImgMap.sourceHeight,
-                } : null);
+                oldCropForSkin = currentBaseline?.crop ?? null;
+
+                const nextAutoRigBaseline = {
+                  crop: partDraft!.crop,
+                  restTransform: partDraft!.restTransform,
+                  originalCrop: p.autoRigBaseline?.originalCrop ?? currentBaseline?.crop ?? partDraft!.crop,
+                  originalRestTransform:
+                    p.autoRigBaseline?.originalRestTransform ?? currentBaseline?.restTransform ?? partDraft!.restTransform,
+                  ...(draft.sourceAssetId ? { sourceAssetId: draft.sourceAssetId } : {}),
+                  slot: partDraft!.slot,
+                };
+
+                if (p.visualSource?.kind === 'image') {
+                  return {
+                    ...p,
+                    visualSource: {
+                      kind: 'image' as const,
+                      assetId: imported.id,
+                      imageMapping: nextImageMapping,
+                    },
+                    ...(p.assetId !== undefined ? { assetId: imported.id } : {}),
+                    ...(p.imageMapping !== undefined ? { imageMapping: nextImageMapping } : {}),
+                    restTransform: preservedRestTransform,
+                    autoRigBaseline: nextAutoRigBaseline,
+                  };
+                }
 
                 return {
                   ...p,
                   assetId: imported.id,
-                  ...(p.visualSource?.kind === 'image'
-                    ? { visualSource: { ...p.visualSource, assetId: imported.id } }
-                    : {}),
                   imageMapping: nextImageMapping,
                   restTransform: preservedRestTransform,
+                  autoRigBaseline: nextAutoRigBaseline,
                 };
               });
 
@@ -1548,22 +1626,15 @@ export class AutoRigJobService {
           throw new Error('单件替换事务未提交，已保持原部件不变。');
         }
 
-        // R025: Advance effective baseline ONLY AFTER formal commit succeeded!
-        // Keep `originalSplitParts` pristine for restore, and preserve `previousAssetId`
-        // entry so Undo back to the previous asset stays in sync too.
+        // R025 + R029: Also keep part-scoped in-memory baseline map synced ONLY after commit succeeds
+        // (primary truth is persisted on `part.autoRigBaseline`, so this works across restarts & deduped assets).
         const latestDraft = this.drafts.get(draft.draftId) ?? draft;
         const nextBaselines = new Map(latestDraft.effectivePartBaselinesByAssetId ?? []);
-        if (previousAssetId && !nextBaselines.has(previousAssetId)) {
-          const fallbackOld =
-            latestDraft.originalSplitParts?.get(input.slot) ??
-            latestDraft.splitResult?.parts.find((sp) => sp.slot === input.slot);
-          if (fallbackOld) {
-            nextBaselines.set(previousAssetId, {
-              crop: fallbackOld.crop,
-              restTransform: fallbackOld.restTransform,
-            });
-          }
-        }
+        const newPartKey = `${input.characterId}:${input.partId}:${committedNewAssetId}`;
+        nextBaselines.set(newPartKey, {
+          crop: partDraft.crop,
+          restTransform: partDraft.restTransform,
+        });
         nextBaselines.set(committedNewAssetId, {
           crop: partDraft.crop,
           restTransform: partDraft.restTransform,

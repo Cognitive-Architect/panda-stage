@@ -1710,6 +1710,74 @@ export type MergeAutoRigImageResultOutcome =
       readonly message: string;
     };
 
+export type VerifyAlreadyCommittedOutcome =
+  | { readonly ok: true }
+  | {
+      readonly ok: false;
+      readonly code: 'ASSET_CONFLICT' | 'RIG_CONFLICT' | 'TARGET_MISSING';
+      readonly message: string;
+    };
+
+/**
+ * R026: Verifies that an `alreadyCommitted: true` IPC receipt from Main STILL matches the
+ * LIVE Renderer project AFTER `await`!
+ *
+ * - Rejects if the source image asset was deleted or replaced during `await` (`ASSET_CONFLICT`).
+ * - Rejects if the target character was deleted (`TARGET_MISSING`).
+ * - Rejects if the user ran Undo or mutated the target character's bones/bindPose/parts/skins
+ *   during `await` (`RIG_CONFLICT`), preserving the draft and NEVER silently overwriting edits!
+ * - Succeeds when only non-conflicting edits occurred (character rename, action library edits,
+ *   unrelated shot edits) or no edits occurred at all.
+ */
+export function verifyAutoRigAlreadyCommittedOnLiveProject(
+  input: MergeAutoRigImageResultInput,
+): VerifyAlreadyCommittedOutcome {
+  const { startProject, latestProject, applied, sourceAssetId } = input;
+
+  if (sourceAssetId) {
+    const startAsset = startProject.assets.find((a) => a.id === sourceAssetId && a.kind === 'image');
+    const latestAsset = latestProject.assets.find((a) => a.id === sourceAssetId && a.kind === 'image');
+    if (
+      !latestAsset ||
+      latestAsset.kind !== 'image' ||
+      (startAsset?.kind === 'image' &&
+        (startAsset.sha256 !== latestAsset.sha256 ||
+          startAsset.relativePath !== latestAsset.relativePath ||
+          startAsset.width !== latestAsset.width ||
+          startAsset.height !== latestAsset.height))
+    ) {
+      return {
+        ok: false,
+        code: 'ASSET_CONFLICT',
+        message: '源图片素材在确认期间已发生变更或被删除，未将旧回执视为已提交；请重新识别后再应用。',
+      };
+    }
+  }
+
+  const latestChar = latestProject.characters.find((c) => c.id === applied.characterId);
+  if (!latestChar) {
+    return {
+      ok: false,
+      code: 'TARGET_MISSING',
+      message: '目标角色在确认期间已被删除或撤销，未将旧回执视为已提交；草稿已保留。',
+    };
+  }
+
+  const startChar = startProject.characters.find((c) => c.id === applied.characterId);
+  if (
+    !isAutoRigImageResultCommitted(latestProject, applied) ||
+    (startChar && hasAffectedRigConflict(startChar, latestChar))
+  ) {
+    return {
+      ok: false,
+      code: 'RIG_CONFLICT',
+      message: '目标角色在确认期间已被撤销或修改，未将旧回执视为已提交；草稿已保留，请确认后重试。',
+    };
+  }
+
+  return { ok: true };
+}
+
 /**
  * R022 + R023: Single authoritative field-level merger & conflict guard shared by BOTH
  * GUI (`CharacterAutoRigControl`) and CLI (`desktopAutomationAutoRig`) when committing
