@@ -808,7 +808,7 @@ export function collectProjectResourceClosure(
           const action = character.actions?.find(candidate => candidate.id === rule.actionId);
           if (!action) {
             issues.push(`${ruleLabel}引用了该角色不存在的动作（${rule.actionId}）。${alternative}`);
-          } else if ('kind' in action && action.instanceScope) {
+          } else if ('instanceScope' in action && action.instanceScope) {
             // The import's action map can fall back to a shared origin for
             // placements; doing that for an editable rule could change its behavior.
             issues.push(`${ruleLabel}使用了无法原样复制的实例私有动作“${action.name}”。请改用共享动作，或跳过这个镜头。`);

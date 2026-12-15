@@ -352,7 +352,7 @@ export async function startDesktopAutomation(options: {
   function runProduction(target: BrowserWindow, operationId: string, command: ScriptApplyCommand, job: ProductionReceipt, onComplete: (result: DesktopAutomationResult) => void,
     productionSlotAliases?: DesktopAutomationRendererRequest['productionSlotAliases'], unit?: ProductionScriptUnit) {
     const requestId = randomUUID();
-    job.write = { kind: 'genesis', requestId, senderId: target.webContents.id, revision: command.expectedRevision, ...(unit ? { unit: productionReceiptSpec(unit) } : {}) };
+    job.write = { kind: 'genesis', requestId, senderId: target.webContents.id, revision: command.expectedRevision ?? job.revision, ...(unit ? { unit: productionReceiptSpec(unit) } : {}) };
     const deadlineMs = Date.now() + PRODUCTION_SCRIPT_TIMEOUT_MS;
     const timer = setTimeout(() => complete(requestId, {
       ok: false, code: 'TIMEOUT', outcomeUnknown: true,
