@@ -79,6 +79,16 @@ it('discovers a live session and describes real commands without a project or re
       name: 'dialogue.update', category: 'edit', requiresProject: true, requiresEditor: true,
       registered: true, availability: { status: 'blocked', reason: 'EDITOR_UNAVAILABLE' },
     });
+    const filtered = await run('capabilities', JSON.stringify({ prefix: 'script.', availability: 'blocked', limit: 1 }));
+    expect(filtered).toMatchObject({ ok: true, data: {
+      total: 2, nextOffset: 1, commands: [{ availability: { status: 'blocked', reason: 'EDITOR_UNAVAILABLE' } }],
+    } });
+    expect(filtered.data).not.toHaveProperty('cliFlaBatch');
+    const second = await run('capabilities', JSON.stringify({ prefix: 'script.', availability: 'blocked', limit: 1, offset: filtered.data.nextOffset }));
+    expect(second).toMatchObject({ ok: true, data: { total: 2, nextOffset: null, commands: [expect.any(Object)] } });
+    expect([filtered.data.commands[0].name, second.data.commands[0].name].sort()).toEqual(['script.apply', 'script.plan']);
+    const planning = await run('capabilities', JSON.stringify({ prefix: 'script.', category: 'plan' }));
+    expect(planning).toMatchObject({ ok: true, data: { total: 1, commands: [{ name: 'script.plan' }] } });
     for (const name of ['project.create', 'batch', 'script.apply']) {
       expect(await run('help', name)).toMatchObject({ ok: true, data: { command: name, schema: { type: 'object' } } });
     }

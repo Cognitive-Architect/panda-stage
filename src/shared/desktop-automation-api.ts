@@ -950,7 +950,14 @@ export const DesktopAutomationSocketCommandSchema = z.discriminatedUnion('name',
   z.strictObject({ name: z.literal('fla.inspect.status'), jobId: z.uuid(),
     offset: TimeMsSchema.max(1_000_000).optional(), limit: z.number().int().min(1).max(100).optional() }),
   z.strictObject({ name: z.literal('fla.inspect.cancel'), jobId: z.uuid() }),
-  z.strictObject({ name: z.literal('capabilities') }),
+  z.strictObject({
+    name: z.literal('capabilities'),
+    prefix: z.string().trim().min(1).max(100).optional(),
+    category: z.enum(['discovery', 'read', 'inspection', 'export', 'lifecycle', 'interactive', 'group', 'plan', 'edit']).optional(),
+    availability: z.enum(['available', 'conditional', 'blocked', 'unknown']).optional(),
+    offset: z.number().int().min(0).max(10_000).optional(),
+    limit: z.number().int().min(1).max(100).optional(),
+  }),
   z.strictObject({ name: z.literal('help'), command: z.string().min(1).max(100) }),
 ]);
 export const DesktopAutomationSocketRequestSchema = z.object({

@@ -353,8 +353,21 @@ export async function startDesktopAutomation(options: {
         const availabilityScope = 'command-entry'; // Inputs, targets and revision are still checked at execution.
         let describe: (context: EditorAvailability) => DesktopAutomationResult;
         if (command.name === 'capabilities') {
-          describe = context => ({ ok: true, data: { ...identity, availabilityScope,
-            commands: [...commandOptions.keys()].map(name => describeCommand(name, context, flaAvailable(name), Boolean(options.exportJobs), Boolean(options.thumbnailGenerator))) } });
+          const { prefix, category, availability, offset, limit } = command;
+          const narrow = prefix !== undefined || category !== undefined || availability !== undefined ||
+            offset !== undefined || limit !== undefined;
+          describe = context => {
+            const matches = [...commandOptions.keys()]
+              .filter(name => prefix === undefined || name.startsWith(prefix))
+              .map(name => describeCommand(name, context, flaAvailable(name), Boolean(options.exportJobs), Boolean(options.thumbnailGenerator)))
+              .filter(item => (category === undefined || item.category === category) &&
+                (availability === undefined || item.availability.status === availability));
+            if (!narrow) return { ok: true, data: { ...identity, availabilityScope, commands: matches } };
+            const start = offset ?? 0;
+            const commands = matches.slice(start, start + (limit ?? 30));
+            return { ok: true, data: { ...identity, availabilityScope, commands, total: matches.length,
+              nextOffset: start + commands.length < matches.length ? start + commands.length : null } };
+          };
         } else {
           const schema = commandOptions.get(command.command);
           if (!schema) {

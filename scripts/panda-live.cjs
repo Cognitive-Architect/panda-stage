@@ -206,9 +206,10 @@ async function main(args) {
   if (name === 'help' && params.command === 'fla.batch') return { ok: true, data: flaBatch };
   if (folder && !visualCommands.includes(name)) throw new Error('Use --image-dir only for visual reads.');
   const result = await command(descriptor, name, params);
-  if (name === 'capabilities' && result.ok) result.data.cliFlaBatch = flaBatch;
+  const fullCapabilities = name === 'capabilities' && Object.keys(params).length === 0;
+  if (fullCapabilities && result.ok) result.data.cliFlaBatch = flaBatch;
   if (result.ok && folder) await deliverImages(result.data, folder);
-  if (result.ok && (name === 'capabilities' || (name === 'help' && visualCommands.includes(params.command)))) {
+  if (result.ok && (fullCapabilities || (name === 'help' && visualCommands.includes(params.command)))) {
     result.data.cliImageOutput = { option: '--image-dir', commands: visualCommands, cleanup: 'caller' };
   }
   return result;
