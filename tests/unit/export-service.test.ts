@@ -791,26 +791,40 @@ describe('ExportService', () => {
     expect(service.getActiveJobId()).toBe(job.jobId);
     expect(service.reservesFrameRenderer()).toBe(false);
     expect(renderer.releasedJobs).toEqual([job.jobId]);
+    const root = await mkdtemp(path.join(tmpdir(), 'panda-foreground-turn-'));
+    let observedJobId = '';
     try {
-      // The foreground owns the same native renderer, with a separate job id.
-      await renderer.prepareJob('formal');
-      await renderer.loadFormal({ ...renderer.formalLoads[0]!, jobId: 'foreground' });
-      await renderer.renderFrame({ jobId: 'foreground', frameIndex: 0, timeMs: 0 });
+      // Main uses separate job owners but one shared hidden renderer. This
+      // starts a real foreground PNG export and publishes both PNG sample slots.
+      const observe = new ExportService(renderer, fs);
+      const project = buildProject();
+      const sourceShot = { ...project.shots[0]!, durationMs: 500 };
+      const targetPath = path.join(root, 'samples');
+      const foreground = observe.startPngSequenceExport({ candidate: {
+        project: { ...project, shots: [sourceShot] }, projectRoot: root, cameraMode: 'static',
+        renderSettings: configureFormalOutput(DEFAULT_EXPORT_OUTPUT_CONFIGURATION, 'images'),
+        scope: { kind: 'shot', shotId: sourceShot.id },
+        pngSequence: { shotId: sourceShot.id, transparent: true },
+        outputIntent: { targetPath, overwriteApproved: false },
+      }, media: [] } as unknown as FrozenExportInput, async () => undefined, [0, 42]);
+      observedJobId = foreground.jobId;
       if (cancel) {
         expect(service.cancelJob(job.jobId)).toBe(true);
         expect(await outcome).toMatchObject({ error: { message: expect.stringContaining('取消') } });
         expect(renderer.cancelledJobs).toEqual([]);
-      } else {
-        await new Promise(resolve => setImmediate(resolve));
-        expect(renderer.requests).toHaveLength(atYield + 1);
       }
-      renderer.releaseJob('foreground');
+      expect(await foreground.completion).toEqual({ outputPath: targetPath });
+      expect(await readdir(targetPath)).toEqual(['frame_000000.png', 'frame_000001.png']);
+      expect(renderer.requests.filter(request => request.jobId === observedJobId).map(request => request.shotLocalTimeMs))
+        .toEqual([0, 42]);
+      expect(renderer.requests).toHaveLength(atYield + 2);
     } finally {
       release();
+      await rm(root, { recursive: true, force: true });
     }
     if (!cancel) {
       expect(await outcome).toMatchObject({ result: { completedFrames: 12 } });
-      expect(renderer.formalLoads.map(load => load.jobId)).toEqual([job.jobId, 'foreground', job.jobId]);
+      expect(renderer.formalLoads.map(load => load.jobId)).toEqual([job.jobId, observedJobId, job.jobId]);
       expect(renderer.requests.filter(request => request.jobId === job.jobId).map(request => request.frameIndex))
         .toEqual(Array.from({ length: 12 }, (_, index) => index));
     }
