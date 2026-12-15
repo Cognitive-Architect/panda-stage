@@ -641,7 +641,7 @@ it('turns a structured script into saved editable shots through the existing Gen
     }), actions);
     expect(await run({ name: 'script.apply', expectedRevision: before.revision + 1 }))
       .toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
-    const preview = await run({ name: 'script.plan', expectedRevision: before.revision, dialogueDurationByOrdinal: { '1': 800 } });
+    const preview = await run({ name: 'script.plan', includeBindings: true, expectedRevision: before.revision, dialogueDurationByOrdinal: { '1': 800 } });
     if (!preview.ok) throw new Error(preview.message);
     expect(preview.data).toMatchObject({ applicableBlockCount: 1, scheduledDialogueCount: 1, readyPerformanceCount: 1, changed: false });
     expect(editor.getSnapshot()).toBe(before);
@@ -656,6 +656,9 @@ it('turns a structured script into saved editable shots through the existing Gen
     const prop = produced!.layers.find(layer => layer.source.kind === 'asset' && layer.id !== produced!.backgroundLayerId);
     expect(prop).toBeDefined();
     expect(preview.data.performances).toMatchObject([{ layerId: prop!.id, status: 'ready' }]);
+    expect(preview.data.blocks).toMatchObject([{ bindings: { scope: 'plan', props: [{ index: 0, name: '圆凳',
+      status: 'matched', layerId: prop!.id, provisional: true, selected: { kind: 'image', assetId: expect.any(String) },
+    }] } }]);
     expect(JSON.parse(await readFile(path.join(root, 'project.json'), 'utf8')).shots)
       .toEqual(current.shots);
     expect(editor.history.getSnapshot().undoCount).toBe(1);

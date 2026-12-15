@@ -47,7 +47,7 @@ export async function executeGenesisScriptCommand(
     if (planned && !planned.ok) return fail('COMMAND_FAILED', planned.message);
     if (command.name === 'script.plan' && planned?.ok) {
       return { ok: true, data: { command: command.name, planToken: planned.token,
-        ...(planned.update ? { update: planned.update } : summarizeScriptPlan(planned.plan)), changed: false, revision: before.revision, dirty: before.dirty } };
+        ...(planned.update ? { update: planned.update } : summarizeScriptPlan(planned.plan, command.includeBindings ? before.project : undefined)), changed: false, revision: before.revision, dirty: before.dirty } };
     }
     if (command.name !== 'script.apply' || (!existing && !planned?.ok)) return fail('COMMAND_FAILED', 'No valid script plan.');
     if (!canCommit()) return fail('COMMAND_FAILED', 'Editor became busy while planning. Apply again when idle.');
@@ -59,7 +59,7 @@ export async function executeGenesisScriptCommand(
       return true;
     });
     if (!result.ok) return fail('COMMAND_FAILED', result.message);
-    return { ok: true, data: { command: command.name, ...(planned?.ok ? planned.update ? { update: planned.update } : summarizeScriptPlan(planned.plan) : {}),
+    return { ok: true, data: { command: command.name, ...(planned?.ok ? planned.update ? { update: planned.update } : summarizeScriptPlan(planned.plan, command.includeBindings ? before.project : undefined) : {}),
       firstShotId: result.firstShotId, createdShotIds: result.createdShotIds,
       ...(result.changedShotIds ? { changedShotIds: result.changedShotIds } : {}), changed: result.changed !== false, revision: result.savedRevision, dirty: result.changed === false ? before.dirty : false } };
   } catch (error) {

@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import { DesktopAutomationSocketCommandSchema } from '../../src/shared/desktop-automation-api';
 import { parseScriptSceneInput } from '../../src/domain/scene/scriptPerformanceInput';
+import { planScriptPerformance, ProjectSchema } from '../../src/domain';
+import { summarizeScriptPlan } from '../../src/renderer/shell/desktopAutomationCommands';
+import { buildProject, IDS } from './domain/testProject';
 
 const sessionId = '438cef40-68eb-4749-a252-725deb0282c3';
 const session = { sessionId, projectId: sessionId, instanceId: 1 };
@@ -48,4 +51,28 @@ it('compiles a typed target to a declared slot and rejects wrong-kind and confli
     expect(parse({ version: 1, shots: [{ ...shot, beats: [{ ...shot.beats[0], target }] }] }).success).toBe(false);
   }
   expect(parse({ version: 1, shots: [{ ...shot, beats: [{ ...shot.beats[0], parameters: ['目标=角色1'] }] }] }).success).toBe(false);
+});
+
+it('shows real candidate IDs on request and resolves ambiguity through the existing explicit override', () => {
+  const base = buildProject();
+  const duplicateId = 'e5a0bc00-95d7-4205-8c7e-e099cb02226a';
+  const prop = { ...base.assets.find(asset => asset.id === IDS.assetBg)!, name: '路灯', usage: 'prop' };
+  const project = ProjectSchema.parse({ ...base, assets: base.assets.map(asset => asset.id === prop.id ? prop : asset)
+    .concat({ ...prop, id: duplicateId, relativePath: 'lamp.png' } as typeof base.assets[number]) });
+  const source = '镜头：夜路\n道具：路灯';
+  const preview = planScriptPerformance(project, source);
+  expect(summarizeScriptPlan(preview)).toMatchObject({ blocks: [expect.not.objectContaining({ bindings: expect.anything() })] });
+  expect(summarizeScriptPlan(preview, project)).toMatchObject({ blocks: [{ bindings: { scope: 'plan', props: [{
+    index: 0, name: '路灯', status: 'ambiguous', layerId: null, selected: null, candidateCount: 2,
+    candidates: [
+      { ref: { kind: 'image', assetId: prop.id } },
+      { ref: { kind: 'image', assetId: duplicateId } },
+    ],
+  }] } }] });
+  const resolved = planScriptPerformance(project, source, { overrides: { scene: { 1: { props: { 0: {
+    kind: 'image', assetId: duplicateId,
+  } } } } } });
+  expect(summarizeScriptPlan(resolved, project)).toMatchObject({ blocks: [{ bindings: { props: [{
+    status: 'matched', layerId: expect.any(String), selected: { kind: 'image', assetId: duplicateId },
+  }] } }] });
 });

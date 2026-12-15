@@ -240,7 +240,28 @@ function buildScriptPlanFromCommand(
   });
 }
 
-export function summarizeScriptPlan(plan: ScriptPerformancePlan): Record<string, unknown> {
+export function summarizeScriptPlan(plan: ScriptPerformancePlan, bindingBase?: Project): Record<string, unknown> {
+  const baseIds = bindingBase ? new Set([
+    ...bindingBase.assets.map(item => item.id), ...bindingBase.characters.map(item => item.id),
+    ...bindingBase.animations.map(item => item.id),
+  ]) : undefined;
+  type BindingRef = { assetId: string } | { characterId: string } | { animationId: string } | { kind: 'empty' };
+  const isProvisional = (ref: BindingRef) => {
+    const id = 'assetId' in ref ? ref.assetId : 'characterId' in ref ? ref.characterId : 'animationId' in ref ? ref.animationId : null;
+    return id !== null && !baseIds?.has(id);
+  };
+  const summarizeMatch = <Ref extends BindingRef>(match: {
+    queryName: string | null; status: string; selectedRef: Ref | null;
+    candidates: readonly { name: string; ref: Ref }[];
+  }) => ({
+    name: match.queryName, status: match.status, selected: match.selectedRef,
+    ...(match.selectedRef && isProvisional(match.selectedRef) ? { provisional: true } : {}),
+    ...(match.status === 'ambiguous' ? {
+      candidateCount: match.candidates.length,
+      candidates: match.candidates.slice(0, 8).map(({ name, ref }) => ({ name, ref, ...(isProvisional(ref) ? { provisional: true } : {}) })),
+    } : {}),
+  });
+
   return {
     applicableBlockCount: plan.applicableBlockCount,
     scheduledDialogueCount: plan.scheduledDialogueCount,
@@ -261,6 +282,14 @@ export function summarizeScriptPlan(plan: ScriptPerformancePlan): Record<string,
       extendedForAudio: block.extendedForAudio,
       extendedForPerformance: block.extendedForPerformance,
       issues: block.scene.issues,
+      ...(baseIds ? {
+        bindings: {
+          scope: 'plan',
+          background: { ...summarizeMatch(block.scene.background), layerId: block.scene.backgroundLayerId },
+          cast: block.scene.cast.map(({ index, match, layerId }) => ({ index, ...summarizeMatch(match), layerId })),
+          props: block.scene.props.map(({ index, match, layerId }) => ({ index, ...summarizeMatch(match), layerId })),
+        },
+      } : {}),
     })),
     dialogues: plan.dialogues.map((row) => ({
       draftRowId: row.draftRowId,
@@ -669,7 +698,7 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
     }
     if (command.name === 'script.plan') {
       const plan = buildScriptPlanFromCommand(current.project, command);
-      return outcome(current.revision, { command: command.name, ...summarizeScriptPlan(plan) });
+      return outcome(current.revision, { command: command.name, ...summarizeScriptPlan(plan, command.includeBindings ? current.project : undefined) });
     }
     if (command.name === 'script.apply') {
       type ScriptApplyOutcome =
@@ -705,7 +734,7 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         ...summarizeScriptPlan({
           ...value.plan,
           performances: value.applied.performances,
-        }),
+        }, command.includeBindings ? current.project : undefined),
       });
     }
     if ((command.name === 'batch' || command.name === 'sequence') && command.expectedRevision === undefined &&
