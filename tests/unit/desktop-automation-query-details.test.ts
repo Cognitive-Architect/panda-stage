@@ -386,3 +386,46 @@ it('previews the exact bound-voice timing fit and returns a revision-guarded sin
   expect(editorProjectStore.undo()).toBe(true);
   expect(editorProjectStore.getSnapshot()?.project.shots).toEqual(project.shots);
 });
+
+it('ranks project casting references by explicit binding and authored evidence without changing production choices', () => {
+  const project = buildProject();
+  const base = project.characters[0]!;
+  const card = { id: fixtureId(53), kind: 'image' as const, name: '道具001',
+    relativePath: 'assets/prop.png', mimeType: 'image/png', width: 100, height: 100, keywords: [] };
+  editorProjectStore.open('C:/example/casting.pandastage', ProjectSchema.parse({
+    ...project,
+    characters: [...project.characters, { ...base, id: fixtureId(51), name: '熊猫替角',
+      defaultVoiceProfileId: fixtureId(56), defaultExpressionId: fixtureId(52), expressions: [{ id: fixtureId(52), assetId: IDS.assetChar, name: '受惊' }] }],
+    voiceProfiles: [...project.voiceProfiles, { ...project.voiceProfiles[0], id: fixtureId(56), characterId: fixtureId(51) }],
+    assets: [...project.assets,
+      { ...card, usage: 'prop', keywords: ['旧木箱'] },
+      { ...card, id: fixtureId(54), name: '道具002', relativePath: 'assets/prop2.png', usage: 'prop' },
+      { ...card, id: fixtureId(55), name: '背景001', relativePath: 'assets/new-bg.png', usage: 'background' }],
+  }));
+  const before = editorProjectStore.getSnapshot();
+  const input = { kind: 'production-needs', script: '镜头：测试\n出场：熊猫@受惊\n道具：旧木箱' };
+  const plain = query(input);
+  const result = query({ ...input, includeCastingCandidates: true });
+  expect(result).toMatchObject({ ok: true, data: { items: [
+    {
+      kind: 'cast', selected: { characterId: IDS.character },
+      casting: { scope: 'current-project', mode: 'read-only', mediaFilesChecked: false, candidateCount: 2, candidates: [
+        { ref: { characterId: IDS.character }, evidence: ['existing-binding', 'exact-name'], compatibility: 'unverified',
+          capabilities: { scenePlacement: 'supported', articulatedParts: { status: 'unsupported' },
+            expressionFallback: expect.stringContaining('受惊') } },
+        { ref: { characterId: fixtureId(51), expressionId: fixtureId(52) }, evidence: ['partial-name'], compatibility: 'supported' },
+      ] },
+    },
+    {
+      kind: 'prop', status: 'missing', selected: null, externalSearch: { search: '旧木箱' },
+      casting: { candidateCount: 2, candidates: [
+        { ref: { assetId: fixtureId(53) }, evidence: ['authored-usage', 'authored-keyword'] },
+        { ref: { assetId: fixtureId(54) }, evidence: ['authored-usage'] },
+      ] },
+    },
+  ] } });
+  if (!plain.ok || !result.ok) throw new Error('Expected read-only casting results');
+  const enriched = result.data.items as Array<Record<string, unknown>>;
+  expect(enriched.map(({ casting, ...need }) => { expect(casting).toBeDefined(); return need; })).toEqual(plain.data.items);
+  expect(editorProjectStore.getSnapshot()).toBe(before);
+});

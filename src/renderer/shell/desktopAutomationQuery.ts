@@ -18,6 +18,7 @@ import type { Asset } from '../../domain/models/asset';
 import { scanAssetReferences, scanCharacterReferences } from '../../domain/validators/referenceScanner';
 import { sameAnimationTarget } from '../../domain/models/animationCore';
 import { DEFAULT_EXPORT_PREFERENCES } from '../../domain/models/exportPreferences';
+import { createProductionCastingSearch } from '../../domain/scene/productionCastingCandidates';
 import { inspectProductionSceneNeeds } from '../../domain/scene/productionSceneNeeds';
 import { prepareShotCamera } from '../../domain/shot-camera';
 import type { DesktopAutomationRendererRequest, DesktopAutomationResult } from '../../shared/desktop-automation-api';
@@ -295,8 +296,10 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
     case 'production-needs': {
       const { needs, parseIssues, unresolvedTemplates } = inspectProductionSceneNeeds(project, target.script, target.scene,
         target.includeDialogueAudio || target.audioByOrdinal ? target.audioByOrdinal ?? {} : undefined);
+      const casting = target.includeCastingCandidates ? createProductionCastingSearch(project) : null;
       return ok({ parseIssues, unresolvedTemplates,
-        ...projectPage(needs, target, need => need.name ?? '', need => need) });
+        ...projectPage(needs, target, need => need.name ?? '', need => casting
+          ? { ...need, casting: casting(need) } : need) });
     }
     case 'production-context': {
       const { shots, characters, assets, layers, dialogues, events } = target.sections ?? { shots: {} };

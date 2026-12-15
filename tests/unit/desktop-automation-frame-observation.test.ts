@@ -235,6 +235,14 @@ describe('formal desktop frame observation', () => {
         expect(review()?.status).toBe('partial');
         const after = initial.frames as Array<{ path: string }>;
         await unlink(after[1]!.path);
+        await writeFile(after[1]!.path, 'replaced current frame');
+        expect(paths(data(observation.request(compare, root)))).toEqual([true, [null, before[1]!.path]]);
+        expect(inspect()).toMatchObject({ frames: [{ path: after[0]!.path }, { path: null }],
+          comparison: { frames: [{ afterPath: after[0]!.path }, { afterPath: null }] } });
+        expect(data(observation.inspect({ name: 'job.status', jobId }))).toMatchObject({
+          frames: [{ path: null }, { path: before[1]!.path }],
+        });
+        expect(await readFile(after[1]!.path, 'utf8')).toBe('replaced current frame');
         expect(review()).toMatchObject({ status: 'unavailable', frames: [
           { beforePath: null, afterPath: after[0]!.path }, { beforePath: before[1]!.path, afterPath: null },
         ] });

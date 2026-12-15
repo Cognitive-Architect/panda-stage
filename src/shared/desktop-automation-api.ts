@@ -175,7 +175,7 @@ const QueryTargetSchema = z.discriminatedUnion('kind', [
     incremental: z.strictObject({ since: z.uuid().optional() }).optional() }),
   z.strictObject({ kind: z.literal('production-needs'), script: DesktopScriptInputSchema,
     scene: GenesisSceneOverridesSchema.optional(), includeDialogueAudio: z.boolean().optional(),
-    audioByOrdinal: ScriptAudioByOrdinalSchema.optional(), ...QueryPage }),
+    audioByOrdinal: ScriptAudioByOrdinalSchema.optional(), includeCastingCandidates: z.boolean().optional(), ...QueryPage }),
   z.strictObject({ kind: z.literal('project') }),
   z.strictObject({ kind: z.enum(['shot-templates', 'animation-segments']), ...QueryPage }),
   z.strictObject({ kind: z.literal('action-recipes'), ...QueryPage,

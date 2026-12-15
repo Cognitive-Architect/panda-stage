@@ -183,26 +183,34 @@ function localStat(file: string): BigIntStats | null {
   catch { return null; }
 }
 
-/** Check at delivery, not just when PNG output was created. */
-function retainedFrame(job: Job | undefined, file: string | null) {
+/** Recheck each directory once per delivery, then only its requested files. */
+function verifiedFrameReader(job: Job | undefined): (file: string | null) => string | null {
   const owned = job?.status === 'completed' ? job.owned : undefined;
-  if (!file || !owned || !job?.parent || !job.parentIdentity || path.dirname(file) !== owned.directory ||
-      path.dirname(owned.directory) !== job.parent ||
+  if (!owned || !job?.parent || !job.parentIdentity || path.dirname(owned.directory) !== job.parent ||
       !sameDirectoryIdentity(localStat(job.parent), job.parentIdentity) ||
-      !sameDirectoryIdentity(localStat(owned.directory), owned.identity)) return null;
-  const original = owned.files.get(file);
-  return original && sameFileIdentity(localStat(file), original) ? file : null;
+      !sameDirectoryIdentity(localStat(owned.directory), owned.identity)) return () => null;
+  return file => {
+    if (!file || path.dirname(file) !== owned.directory) return null;
+    const original = owned.files.get(file);
+    return original && sameFileIdentity(localStat(file), original) ? file : null;
+  };
 }
 
-/** Only app-allocated local paths are examined, with at most twelve prior-frame checks per receipt. */
-function retainedComparison(job: Job, prior: Job | undefined) {
+/** Only app-allocated local paths are examined, with at most twelve samples per side. */
+function retainedComparison(job: Job, prior: Job | undefined, currentPaths: ReadonlyMap<string, string | null>) {
   const comparison = job.comparison;
   if (!comparison) return undefined;
   const { snapshotId, frames, ...summary } = comparison;
   const priorRetained = prior?.status === 'completed' && prior.snapshotId === snapshotId;
+  const readBefore = verifiedFrameReader(priorRetained ? prior : undefined);
   return { ...summary, priorRetained, frames: frames.map(frame => ({
-    ...frame, beforePath: priorRetained ? retainedFrame(prior, frame.beforePath) : null,
+    ...frame, beforePath: readBefore(frame.beforePath), afterPath: currentPaths.get(frame.afterPath) ?? null,
   })) };
+}
+
+function checkedFramePaths(job: Job) {
+  const verify = verifiedFrameReader(job);
+  return new Map(job.frames?.map(frame => [frame.path, verify(frame.path)]));
 }
 
 /** App-managed temporary frames. Never follow or delete replacements in the returned folder. */
@@ -237,7 +245,9 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
   let active: Job | undefined;
   const describe = (job: Job) => {
     const native = job.nativeJobId ? exporter.getJob(job.nativeJobId) : null;
-    const comparison = job.comparison ? retainedComparison(job, jobs.get(job.comparison.jobId)) : undefined;
+    const paths = job.frames ? checkedFramePaths(job) : undefined;
+    const frames = paths && job.frames?.map(frame => ({ ...frame, path: paths.get(frame.path) ?? null }));
+    const comparison = job.comparison && paths ? retainedComparison(job, jobs.get(job.comparison.jobId), paths) : undefined;
     return {
       jobId: job.id, kind: 'frame-observation', status: job.status,
       phase: job.status !== 'running' ? 'finished' : native?.phase === 'finished' ? 'committing' : native?.phase ?? 'preparing',
@@ -249,7 +259,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       ...(job.milestones ? { milestones: job.milestones } : {}),
       diagnostics: native?.diagnostics, deliveryWarnings: native?.deliveryWarnings,
       ...(job.status === 'completed' && {
-        ...(job.geometry ? { delivery: 'geometry', geometry: job.geometry } : { outputPath: job.outputPath, frames: job.frames }),
+        ...(job.geometry ? { delivery: 'geometry', geometry: job.geometry } : { outputPath: frames?.some(frame => frame.path) ? job.outputPath : undefined, frames }),
         temporary: true, retentionMs, maxReceipts,
         ...(comparison && { comparison }),
       }),
@@ -367,9 +377,9 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       if (!job || job.status !== 'completed' || job.projectId !== scope.projectId || job.instanceId !== scope.instanceId ||
         job.revision !== scope.afterRevision || job.comparison?.revision !== scope.beforeRevision ||
         !scope.shotIds.includes(job.shotId)) return undefined;
-      const comparison = retainedComparison(job, jobs.get(job.comparison.jobId));
+      const comparison = retainedComparison(job, jobs.get(job.comparison.jobId), checkedFramePaths(job));
       if (!comparison) return undefined;
-      const frames = comparison.frames.map(frame => ({ ...frame, afterPath: retainedFrame(job, frame.afterPath) }));
+      const { frames } = comparison;
       const paired = frames.filter(frame => frame.beforePath && frame.afterPath).length;
       return { shotId: job.shotId, jobId, beforeJobId: comparison.jobId, frames,
         status: paired === frames.length ? 'available' : paired ? 'partial' : 'unavailable' };
