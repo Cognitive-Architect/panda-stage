@@ -425,17 +425,17 @@ export class AssetImportService {
                 const copiedHash =
                   await this.hashService.hashFile(targetPath);
                 if (copiedHash.hex !== sha256) {
-                  throw new Error(
-                    'Source content changed while the import copy was in progress.',
-                  );
+                  throw version
+                    ? new SelectedSourceChangedError()
+                    : new Error('Source content changed while the import copy was in progress.');
                 }
-              } catch {
+              } catch (error) {
                 // The atomic Genesis operation must verify ownership and clear
                 // all its files together, including a failed post-copy check.
-                if (completion) throw new Error('替身图片复制后校验失败。');
+                if (completion) throw new Error('替身图片复制后校验失败。', { cause: error });
                 await this.fileSystem.rollbackImportedFile(targetPath);
                 removePendingFile(pendingFiles, targetPath);
-                if (!(await matchesSelection())) {
+                if (error instanceof SelectedSourceChangedError || !(await matchesSelection())) {
                   results.push(sourceChanged());
                   continue;
                 }
