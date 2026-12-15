@@ -1279,22 +1279,34 @@ export class ExportService {
         if (!adapter.ensureWebmAlpha || !adapter.verifyWebmAlphaDecode) throw new Error('当前媒体工具未提供透明 WebM；请改用 PNG 序列。');
         await adapter.ensureWebmAlpha(jobDirectory, active.controller.signal);
       }
-      const audioMixPlan = gif || ('audio' in settings && !settings.audio) ? null : await this.prepareFormalAudioMixPlan(
-        input,
-        jobDirectory,
-        adapter,
-        active,
-      );
+      // Audio probes and embedded-video decode use disjoint job-owned
+      // staging. Run one of each, but drain both before touching the staging
+      // on failure, and never begin capture against a partially prepared plan.
+      const preparationController = new AbortController();
+      const preparationSignal = AbortSignal.any([active.controller.signal, preparationController.signal]);
+      let preparationFailure: { error: unknown } | undefined;
+      const prepareMedium = async <T>(prepare: () => Promise<T>): Promise<T> => {
+        try { return await prepare(); }
+        catch (error) {
+          preparationFailure ??= { error };
+          preparationController.abort();
+          throw error;
+        }
+      };
+      const mediaDirectory = jobDirectory;
+      const [audioPreparation, videoPreparation] = await Promise.allSettled([
+        prepareMedium(() => gif || ('audio' in settings && !settings.audio) ? Promise.resolve(null) :
+          this.prepareFormalAudioMixPlan(input, mediaDirectory, adapter, preparationSignal)),
+        prepareMedium(() => this.prepareVideoFrameSupply(
+          range ? { ...project, shots: range.shots } : project,
+          input.media, mediaDirectory, adapter, preparationSignal, record,
+        )),
+      ]);
       this.throwIfCancelled(active);
-      const videoSupply = await this.prepareVideoFrameSupply(
-        range ? { ...project, shots: range.shots } : project,
-        input.media,
-        jobDirectory,
-        adapter,
-        active.controller.signal,
-        record,
-      );
-      this.throwIfCancelled(active);
+      if (audioPreparation.status === 'rejected') throw preparationFailure?.error ?? audioPreparation.reason;
+      if (videoPreparation.status === 'rejected') throw preparationFailure?.error ?? videoPreparation.reason;
+      const audioMixPlan = audioPreparation.value;
+      const videoSupply = videoPreparation.value;
 
       mark('mediaPreparationMs');
       const silentVideoPath = audioMixPlan
@@ -1610,7 +1622,7 @@ export class ExportService {
     input: FrozenExportInput,
     jobDirectory: string,
     adapter: FullProbeMediaAdapter,
-    active: ActiveJob,
+    signal: AbortSignal,
   ): Promise<ExportAudioMixPlan | null> {
     const project = input.candidate.project;
     const range = input.candidate.scope ? resolveExportScope(project, input.candidate.scope) : null;
@@ -1639,6 +1651,7 @@ export class ExportService {
         throw new Error('Formal export Project duration exceeds the safe range.');
       }
       for (const inputClip of shot.audioClips) {
+        signal.throwIfAborted();
         const startMs = Math.max(inputClip.startMs, selectionStart - shotStartMs);
         const endMs = Math.min(inputClip.endMs, selectionEnd - shotStartMs);
         if (endMs <= startMs) continue;
@@ -1676,12 +1689,12 @@ export class ExportService {
             `audio-${asset.id}${extension}`,
             await readFrozenMediaBytes(media),
           );
-          this.throwIfCancelled(active);
+          signal.throwIfAborted();
           const probe = await adapter.probeAudioFile(
             sourcePath,
-            active.controller.signal,
+            signal,
           );
-          this.throwIfCancelled(active);
+          signal.throwIfAborted();
           if (
             !Number.isFinite(probe.durationSeconds) ||
             probe.durationSeconds <= 0 ||
