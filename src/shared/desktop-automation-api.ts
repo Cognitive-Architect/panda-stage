@@ -1,3 +1,4 @@
+import { DesktopSeriesCommandSchema } from './desktop-automation-series-api';
 import { ExportObservationRegionSchema, MAX_OBSERVATION_SAMPLES } from './desktop-frame-observation';
 import { makeDesktopRehearsalSchema } from './desktop-automation-rehearsal-api';
 import { ActionRecipeStepSchema } from '../domain/models/actionRecipe';
@@ -955,6 +956,7 @@ export const DesktopLibraryCommandSchema = z.discriminatedUnion('name', [
 ]);
 export type DesktopLibraryCommand = z.infer<typeof DesktopLibraryCommandSchema>;
 export const DesktopAutomationSocketCommandSchema = z.discriminatedUnion('name', [
+  DesktopSeriesCommandSchema,
   ...DesktopAutomationCommandSchema.options,
   ...DesktopExportCommandSchema.options,
   DesktopFrameObservationCommandSchema,

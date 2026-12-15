@@ -19,6 +19,7 @@ import type { createDesktopFrameObservationJobs } from './desktop-automation-fra
 import type { createDesktopExportJobs } from './desktop-automation-export';
 import type { createDesktopFlaInspectionJobs } from './desktop-automation-fla';
 import { previewDesktopLibrary, searchDesktopLibrary } from './desktop-automation-library';
+import { createDesktopAutomationSeries } from './desktop-automation-series';
 import type { ThumbnailGenerator } from '../services/ThumbnailService';
 import type { AudioMetadataProbe } from '../services/AssetMetadataService';
 import { parseScriptSceneInput } from '../../domain/scene/scriptPerformanceInput';
@@ -113,12 +114,13 @@ const isLibraryCommand = (name: string) => name.startsWith('library.');
 const isFlaInspectionCommand = (name: string) => name.startsWith('fla.inspect.');
 const projectLifecycleNames = new Set(['project.create', 'project.open', 'project.close', 'project.save']);
 const commandOptions = new Map<string, z.ZodType>(
-  DesktopAutomationSocketCommandSchema.options.map(schema => [schema.shape.name.value, schema]),
+  DesktopAutomationSocketCommandSchema.options.map(schema => ['shape' in schema ? schema.shape.name.value : 'series.continuity', schema]),
 );
 type EditorAvailability = DesktopAutomationAvailabilityContext | null | undefined;
 
 function commandAvailability(name: string, context: EditorAvailability, flaAvailable: boolean, exportAvailable: boolean) {
   if (discoveryNames.has(name)) return { status: 'available' };
+  if (name === 'series.continuity') return { status: 'conditional', reason: 'EXPLICIT_SERIES_SCOPE_REQUIRED' };
   if (name === 'production.archive') return { status: 'conditional', reason: 'PRODUCTION_GENERATION_REQUIRED' };
   if (name === 'production.stage') return { status: 'conditional', reason: 'PRODUCTION_UPLOAD_REQUIRED' };
   if (name === 'production.status' || name === 'production.cancel' || name === 'production.reconcile') return { status: 'conditional', reason: 'PRODUCTION_OPERATION_REQUIRED' };
@@ -185,6 +187,8 @@ function commandAvailability(name: string, context: EditorAvailability, flaAvail
 }
 
 function describeCommand(name: string, context: EditorAvailability, flaAvailable: boolean, exportAvailable: boolean) {
+  if (name === 'series.continuity') return { name, category: 'interactive', requiresProject: false, requiresEditor: false, registered: true,
+    availability: commandAvailability(name, context, flaAvailable, exportAvailable) };
   const discovery = discoveryNames.has(name);
   const category = discovery ? 'discovery' : (name === 'state' || name === 'query' || name === 'production.status' || name === 'asset.image.read' || name === 'animation.frame.read' || name === 'character.appearance.read' || name === 'motion-preset.list' || name === 'fla.video.import.status' || isLibraryCommand(name)) ? 'read'
     : isFlaInspectionCommand(name) ? 'inspection'
@@ -254,6 +258,7 @@ export async function startDesktopAutomation(options: {
   const secret = randomBytes(32);
   const sessionId = randomUUID();
   const sessionFile = path.join(options.userData, `desktop-automation-${sessionId}.json`);
+  const seriesContinuity = createDesktopAutomationSeries({ userData: options.userData });
   const sockets = new Set<Socket>();
   const videoImports = new Map<string, VideoImportJob>();
   const production = new Map<string, ProductionReceipt>();
@@ -973,6 +978,10 @@ export async function startDesktopAutomation(options: {
       };
       if (command.name === 'session.info') {
         reply({ ok: true, data: { ...identity, ...(stream ? { stream: true } : {}) } });
+        return;
+      }
+      if (command.name === 'series.continuity') {
+        void seriesContinuity(command).then(reply, () => reply(failure('COMMAND_FAILED', 'Could not complete the requested series operation.')));
         return;
       }
       if (command.name === 'library.search' || command.name === 'library.preview') {
