@@ -60,6 +60,30 @@
   color: var(--ui-color-error-text);
 }
 
+.new-project-template-summary {
+  display: grid;
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--ui-color-border);
+  border-radius: var(--ui-radius-medium);
+  background: var(--ui-color-surface-work);
+  color: var(--ui-color-text-secondary);
+  font-size: 0.8rem;
+  gap: 3px;
+}
+
+.new-project-template-summary strong {
+  color: var(--ui-color-text-primary);
+  font-size: 0.9rem;
+}
+
+.new-project-template-summary code {
+  overflow: hidden;
+  color: var(--ui-color-text-muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .new-project-status {
   min-height: 1.2em;
   font-size: 0.84rem;

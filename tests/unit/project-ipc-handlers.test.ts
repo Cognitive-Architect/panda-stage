@@ -47,6 +47,7 @@ function projectService(): ProjectService {
     createAt: vi.fn(),
     saveAsTemplate: vi.fn(),
     saveAsCopy: vi.fn(),
+    inspectTemplate: vi.fn(),
     open: vi.fn(),
     save: vi.fn(),
   } as unknown as ProjectService;
@@ -73,6 +74,7 @@ describe('project IPC handlers', () => {
       IPC_CHANNELS.PROJECT_CREATE_AT,
       IPC_CHANNELS.PROJECT_SAVE_TEMPLATE,
       IPC_CHANNELS.PROJECT_SAVE_COPY,
+      IPC_CHANNELS.PROJECT_INSPECT_TEMPLATE,
       IPC_CHANNELS.PROJECT_OPEN,
       IPC_CHANNELS.PROJECT_SAVE,
     ]);
@@ -155,6 +157,35 @@ describe('project IPC handlers', () => {
     expect(service.saveAsCopy).not.toHaveBeenCalled();
     await expect(handler(event(), request)).resolves.toEqual({ ok: true, value: document });
     expect(service.saveAsCopy).toHaveBeenCalledWith(request, expect.any(Function));
+    expect(onProjectAccessed).not.toHaveBeenCalled();
+    expect(onProjectContextChanged).not.toHaveBeenCalled();
+  });
+
+  it('reads a template summary without touching recent records or the active project', async () => {
+    const service = projectService();
+    const summary = {
+      templateRoot: 'D:/projects/Series.pandastage-template',
+      name: 'Series',
+      shotCount: 2,
+      assetCount: 5,
+      characterCount: 1,
+    };
+    vi.spyOn(service, 'inspectTemplate').mockResolvedValue(summary);
+    const onProjectAccessed = vi.fn();
+    const onProjectContextChanged = vi.fn();
+    registerProjectIpcHandlers({
+      getMainWindow: () => mainWindow(),
+      projectService: service,
+      onProjectAccessed,
+      onProjectContextChanged,
+    });
+    const handler = electronMocks.handlers.get(IPC_CHANNELS.PROJECT_INSPECT_TEMPLATE)!;
+    const request = { templateRoot: summary.templateRoot };
+    await expect(handler(event(41), request)).rejects.toThrow('untrusted sender');
+    await expect(handler(event(), { ...request, templateRoot: '' })).rejects.toThrow();
+    expect(service.inspectTemplate).not.toHaveBeenCalled();
+    await expect(handler(event(), request)).resolves.toEqual({ ok: true, value: summary });
+    expect(service.inspectTemplate).toHaveBeenCalledWith(request.templateRoot);
     expect(onProjectAccessed).not.toHaveBeenCalled();
     expect(onProjectContextChanged).not.toHaveBeenCalled();
   });

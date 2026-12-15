@@ -203,6 +203,21 @@ describe('Issue #415 Project Launcher copy cleanup', () => {
     expect(markup).toContain('保存副本');
     expect(markup).toContain('选择或输入工程副本的存放文件夹');
     expect(markup).not.toMatch(/data-testid="new-project-confirm"[^>]*disabled/u);
+    const savedTemplateMarkup = renderNewProjectDialog({
+      mode: 'from-template',
+      templateSummary: {
+        templateRoot: 'D:\\templates\\Series.pandastage-template',
+        name: 'Series',
+        shotCount: 2,
+        assetCount: 5,
+        characterCount: 1,
+      },
+    });
+    expect(savedTemplateMarkup).toContain('data-testid="new-project-template-summary"');
+    expect(savedTemplateMarkup).toContain('Series');
+    expect(savedTemplateMarkup).toContain('2 个镜头 · 5 个素材 · 1 个角色');
+    expect(savedTemplateMarkup).toContain('D:\\templates\\Series.pandastage-template');
+    expect(renderNewProjectDialog()).not.toContain('new-project-template-summary');
     const commands = readFileSync(
       'src/renderer/shell/WorkbenchCommandBar.tsx',
       'utf8',

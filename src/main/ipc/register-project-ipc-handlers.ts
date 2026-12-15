@@ -223,6 +223,22 @@ export function registerProjectIpcHandlers(
   );
 
   ipc.handle(
+    projectInvoke.inspectTemplate,
+    async (event, rawRequest: unknown) => {
+      assertChannelTrustedSender(event, dependencies.getMainWindow(), projectInvoke.inspectTemplate.channel);
+      const request = projectInvoke.inspectTemplate.request.parse(rawRequest);
+      try {
+        const value = await dependencies.projectService.inspectTemplate(request.templateRoot);
+        return projectInvoke.inspectTemplate.response.parse({ ok: true, value });
+      } catch (error) {
+        const failed = failure(error, request.templateRoot, 'OPEN_FAILED');
+        if (failed.ok) throw new Error('Unexpected template inspection result.');
+        return projectInvoke.inspectTemplate.response.parse({ ok: false, error: failed.error });
+      }
+    },
+  );
+
+  ipc.handle(
     projectInvoke.open,
     async (event, rawRequest: unknown) => {
       assertChannelTrustedSender(

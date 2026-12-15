@@ -1,3 +1,4 @@
+import type { ProjectTemplateSummary } from '../../shared/project-api';
 import { useEffect, useRef } from 'react';
 import { Button } from '../ui';
 import { trapDialogTabKey } from '../ui/dialogFocus';
@@ -12,6 +13,7 @@ export interface NewProjectDialogProps {
   mode?: 'project' | 'from-template' | 'save-template' | 'save-copy';
   parentDirectoryTouched?: boolean;
   projectNameTouched?: boolean;
+  templateSummary?: ProjectTemplateSummary | null;
   onParentDirectoryChange(value: string): void;
   onParentDirectoryBlur?(): void;
   onProjectNameChange(value: string): void;
@@ -37,6 +39,7 @@ export function NewProjectDialog({
   mode = 'project',
   parentDirectoryTouched = false,
   projectNameTouched = false,
+  templateSummary = null,
   onParentDirectoryChange,
   onParentDirectoryBlur,
   onProjectNameChange,
@@ -105,6 +108,18 @@ export function NewProjectDialog({
     >
       <div className="new-project-dialog-body">
         <h3 id="new-project-heading">{heading}</h3>
+        {mode === 'from-template' && templateSummary ? (
+          <p
+            className="new-project-template-summary"
+            data-testid="new-project-template-summary"
+          >
+            <strong>{templateSummary.name}</strong>
+            <span>
+              {templateSummary.shotCount} 个镜头 · {templateSummary.assetCount} 个素材 · {templateSummary.characterCount} 个角色
+            </span>
+            <code title={templateSummary.templateRoot}>{templateSummary.templateRoot}</code>
+          </p>
+        ) : null}
         <div
           aria-labelledby="new-project-parent-field-label"
           className="new-project-field"

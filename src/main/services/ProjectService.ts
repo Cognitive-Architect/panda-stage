@@ -230,6 +230,35 @@ export class ProjectService {
     });
   }
 
+  /** Read only template metadata for the creation dialog; no recent/session side effects. */
+  async inspectTemplate(rawTemplateRoot: string): Promise<{
+    templateRoot: string;
+    name: string;
+    shotCount: number;
+    assetCount: number;
+    characterCount: number;
+  }> {
+    const source = this.pathService.resolve(rawTemplateRoot);
+    if (!this.pathService.basename(source).toLowerCase().endsWith(PROJECT_TEMPLATE_EXTENSION)) {
+      throw new ProjectServiceError('INVALID_TEMPLATE', source, '请选择 Panda Stage 模板文件夹。');
+    }
+    return this.coordinator.runExclusive(source, async () => {
+      let template: Project;
+      try {
+        template = migrateProject(JSON.parse(await this.fileSystem.readProjectFile(source)));
+      } catch (error) {
+        throw new ProjectServiceError('INVALID_TEMPLATE', source, '无法读取模板，请选择有效的 Panda Stage 模板。', { cause: error });
+      }
+      return {
+        templateRoot: source,
+        name: template.name,
+        shotCount: template.shots.length,
+        assetCount: template.assets.length,
+        characterCount: template.characters.length,
+      };
+    });
+  }
+
   /** Publish a standalone native Project copy, without saving or switching the source editor. */
   async saveAsCopy(request: {
     projectRoot: string;

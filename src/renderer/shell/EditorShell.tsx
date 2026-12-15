@@ -149,7 +149,10 @@ import {
   projectCreateErrorMessage,
   validateNewProjectInput,
 } from './projectCreateFlow';
-import { PROJECT_TEMPLATE_EXTENSION } from '../../shared/project-api';
+import {
+  PROJECT_TEMPLATE_EXTENSION,
+  type ProjectTemplateSummary,
+} from '../../shared/project-api';
 import { projectOpenErrorMessage } from './projectOpenFlow';
 
 export type EditorShellState = 'no-project' | 'editor';
@@ -998,7 +1001,7 @@ export function EditorShell(): React.JSX.Element {
   const newProjectOpener = useRef<HTMLButtonElement | null>(null);
   const [projectTemplateMode, setProjectTemplateMode] = useState<
     | { kind: 'save-template' }
-    | { kind: 'from-template'; templateRoot: string }
+    | { kind: 'from-template'; templateRoot: string; summary: ProjectTemplateSummary }
     | { kind: 'save-copy' }
     | null
   >(null);
@@ -2259,8 +2262,23 @@ export function EditorShell(): React.JSX.Element {
         setStatus('请选择 Panda Stage 模板文件夹。');
         return;
       }
+      const inspected = await window.pandaStage.project.inspectTemplate({
+        templateRoot: response.projectRoot,
+      });
+      if (!inspected.ok) {
+        setStatus(
+          inspected.error.code === 'INVALID_TEMPLATE'
+            ? inspected.error.message
+            : '无法读取模板，请选择有效的 Panda Stage 模板。',
+        );
+        return;
+      }
       requestNewProject();
-      setProjectTemplateMode({ kind: 'from-template', templateRoot: response.projectRoot });
+      setProjectTemplateMode({
+        kind: 'from-template',
+        templateRoot: response.projectRoot,
+        summary: inspected.value,
+      });
       setNewProjectName('');
       setStatus('');
     } catch {
@@ -4106,6 +4124,7 @@ export function EditorShell(): React.JSX.Element {
           parentDirectory={newProjectParentDirectory}
           parentDirectoryTouched={newProjectParentDirectoryTouched}
           projectName={newProjectName}
+          templateSummary={projectTemplateMode?.kind === 'from-template' ? projectTemplateMode.summary : null}
           projectNameTouched={newProjectNameTouched}
           status={newProjectStatus}
         />
