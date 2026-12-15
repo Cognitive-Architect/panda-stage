@@ -38,3 +38,14 @@ describe('C09 versioned structure at the existing script command boundary', () =
     ]) expect(parse({ version: 1, shots: [invalid] }).success).toBe(false);
   });
 });
+
+it('compiles a typed target to a declared slot and rejects wrong-kind and conflicting references', () => {
+  const shot = { name: 'Target', cast: [{ key: 'actor', name: '李四' }],
+    props: [{ key: 'chair', name: '圆凳' }], beats: [{ atMs: 200, action: '淡入', target: { kind: 'prop', ref: 'chair' } }] };
+  const valid = parse({ version: 1, shots: [shot] });
+  expect(valid).toMatchObject({ success: true, data: { script: expect.stringContaining('镜头时间=200ms｜淡入｜目标=草稿道具1') } });
+  for (const target of [{ kind: 'cast', ref: 'chair' }, { kind: 'prop', ref: 'missing' }]) {
+    expect(parse({ version: 1, shots: [{ ...shot, beats: [{ ...shot.beats[0], target }] }] }).success).toBe(false);
+  }
+  expect(parse({ version: 1, shots: [{ ...shot, beats: [{ ...shot.beats[0], parameters: ['目标=角色1'] }] }] }).success).toBe(false);
+});

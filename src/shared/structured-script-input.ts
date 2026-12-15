@@ -19,6 +19,7 @@ const beat = z.strictObject({
   atMs: ms.optional(),
   action: actionToken.refine(value => !/[:：]/u.test(value)),
   parameters: z.array(actionToken).max(12).optional(),
+  target: z.strictObject({ kind: z.enum(['cast', 'prop']), ref: key }).optional(),
 }).refine(value => (value.dialogue === undefined) !== (value.atMs === undefined),
 'Specify exactly one dialogue reference or atMs.');
 const structuredScript = z.strictObject({
@@ -28,8 +29,8 @@ const structuredScript = z.strictObject({
     durationMs: ms.min(SHOT_MIN_DURATION_MS).optional(),
     background: line(160).optional(),
     template: line(160).optional(),
-    cast: z.array(z.strictObject({ name: roleName, appearance: z.enum(['rig', 'image']).optional() })).max(32).optional(),
-    props: z.array(itemName).max(32).optional(),
+    cast: z.array(z.strictObject({ key: key.optional(), name: roleName, appearance: z.enum(['rig', 'image']).optional() })).max(32).optional(),
+    props: z.array(z.union([itemName, z.strictObject({ key: key.optional(), name: itemName })])).max(32).optional(),
     dialogue: z.array(z.strictObject({ key, speaker: roleName, text: line(4000) })).max(128).optional(),
     beats: z.array(beat).max(128).optional(),
   })).min(1).max(64),
@@ -42,7 +43,18 @@ const structuredScript = z.strictObject({
     if (shot.background) rows.push(`背景：${shot.background}`);
     if (shot.template) rows.push(`模板：${shot.template}`);
     if (shot.cast?.length) rows.push(`出场：${shot.cast.map(c => c.name + (c.appearance === 'image' ? '[整图]' : '')).join('、')}`);
-    if (shot.props?.length) rows.push(`道具：${shot.props.join('、')}`);
+    if (shot.props?.length) rows.push(`道具：${shot.props.map(p => typeof p === 'string' ? p : p.name).join('、')}`);
+    const slots = { cast: new Map<string, number>(), prop: new Map<string, number>() };
+    for (const [kind, entries] of [['cast', shot.cast], ['prop', shot.props]] as const) {
+      for (const [j, entry] of (entries ?? []).entries()) {
+        if (typeof entry === 'string' || !entry.key) continue;
+        if (slots[kind].has(entry.key)) {
+          ctx.addIssue({ code: 'custom', path: ['shots', i, kind === 'prop' ? 'props' : kind, j, 'key'], message: 'Duplicate slot key in Shot.' });
+          invalid = true;
+        }
+        slots[kind].set(entry.key, j + 1);
+      }
+    }
     const ordinals = new Map<string, number>();
     if (shot.dialogue?.length) rows.push('对白：');
     for (const [j, entry] of (shot.dialogue ?? []).entries()) {
@@ -61,7 +73,18 @@ const structuredScript = z.strictObject({
         invalid = true;
         continue;
       }
-      rows.push([anchor, entry.action, ...(entry.parameters ?? [])].join('｜'));
+      const tokens = [anchor, entry.action, ...(entry.parameters ?? [])];
+      if (entry.target) {
+        const index = slots[entry.target.kind].get(entry.target.ref);
+        if (index === undefined || entry.parameters?.some(token => /^目标\s*=/u.test(token))) {
+          ctx.addIssue({ code: 'custom', path: ['shots', i, 'beats', j, 'target'],
+            message: 'Use a declared slot of this kind without a second target in parameters.' });
+          invalid = true;
+          continue;
+        }
+        tokens.push(`目标=草稿${entry.target.kind === 'cast' ? '角色' : '道具'}${index}`);
+      }
+      rows.push(tokens.join('｜'));
     }
     return rows.join('\n');
   }).join('\n---\n');

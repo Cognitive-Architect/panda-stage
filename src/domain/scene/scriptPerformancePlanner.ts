@@ -485,6 +485,7 @@ export function planScriptPerformance(
   // into dialogue reconciliation, audio matching, and the formal actor layer.
   const scenePlan = planAutoScenes(project, parsedScenes.blocks, overrides.scene ?? {}, options);
   const placedByBlock = new Map(scenePlan.blocks.map(block => [block.blockIndex, block]));
+  const blockByIndex = new Map(parsedScenes.blocks.map(block => [block.index, block]));
   const matchingSlots = (blockIndex: number, speakerName: string) => {
     const role = normalizeSceneResourceName(speakerName);
     return placedByBlock.get(blockIndex)?.cast.filter(item =>
@@ -973,10 +974,22 @@ export function planScriptPerformance(
     }
     const targetShotId = sceneBlock.createdShotId;
     const anchorBaseMs = directive.shotTimeMs ?? (directive.anchor === 'end' ? targetDialogue!.endMs! : targetDialogue!.startMs!);
-    const resolveSlot = (slot: NonNullable<ParsedPerformanceDirective['targetSlot']>) =>
-      (slot.kind === 'cast' ? sceneBlock.cast : sceneBlock.props).find(item => item.index === slot.index)?.layerId ?? null;
+    const resolveSlot = (slot: NonNullable<ParsedPerformanceDirective['targetSlot']>) => {
+      const placed = slot.kind === 'cast' ? sceneBlock.cast : sceneBlock.props;
+      if (!slot.draftRelative) return placed.find(item => item.index === slot.index)?.layerId ?? null;
+      const draft = blockByIndex.get(directive.blockIndex);
+      const declared = slot.kind === 'cast' ? draft?.cast : draft?.props;
+      // The scene planner adds template slots before (never in place of) the
+      // declared slots, and keeps placeholders for unresolved/skipped slots.
+      if (!declared || slot.index >= declared.length || placed.length < declared.length) return null;
+      return placed[placed.length - declared.length + slot.index]?.layerId ?? null;
+    };
 
     if (directive.action === 'camera-motion') {
+      if (directive.targetSlot?.draftRelative) {
+        pushIssue('TARGET_LAYER_UNRESOLVED', '运镜作用于镜头，不能指定角色或道具作为写入目标。');
+        continue;
+      }
       const cameraShot = candidate.shots.find(
         (entry) => entry.id === targetShotId,
       );

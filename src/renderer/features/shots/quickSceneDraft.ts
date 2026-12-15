@@ -221,7 +221,7 @@ export function reconcileQuickSceneDirectives(
   previous: readonly QuickSceneDraft[],
   next: readonly QuickSceneDraft[],
   copy?: DraftCopy,
-  slotsByDraft?: ReadonlyMap<string, { cast: SlotMap; prop: SlotMap }>,
+  slotsByDraft?: ReadonlyMap<string, { cast: SlotMap; prop: SlotMap; draftCast?: SlotMap; draftProps?: SlotMap }>,
 ) {
   const before = describeRows(previous);
   const after = describeRows(next);
@@ -259,11 +259,14 @@ export function reconcileQuickSceneDirectives(
           ? String(target.offset + targetIndex + 1) : `已移除对白 ${ordinal[1]}`;
         value = value.replace(/(^\s*(?:表演\s*[:：]\s*)?)\d+(?=\s*[|｜])/u, (_, prefix: string) => prefix + nextOrdinal);
       }
-      if (slots) value = value.replace(/([|｜]\s*目标\s*=\s*)(角色|道具)([1-9]\d*)(?=\s*(?:[|｜]|$))/gu,
+      if (slots) value = value.replace(/([|｜]\s*目标\s*=\s*)((?:草稿)?(?:角色|道具))([1-9]\d*)(?=\s*(?:[|｜]|$))/gu,
         (_, prefix: string, kind: string, number: string) => {
           if (!priorTokens.some(token => /^目标\s*=\s*/u.test(token) && token.replace(/^目标\s*=\s*/u, '') === kind + number))
             return prefix + kind + number;
-          const nextIndex = (kind === '角色' ? slots.cast : slots.prop).get(Number(number) - 1);
+          const map = kind === '草稿角色' ? slots.draftCast : kind === '草稿道具' ? slots.draftProps
+            : kind === '角色' ? slots.cast : slots.prop;
+          if (!map) return prefix + kind + number;
+          const nextIndex = map.get(Number(number) - 1);
           return prefix + (nextIndex === undefined ? `已移除${kind}${number}` : `${kind}${nextIndex + 1}`);
         });
       lines[index] = value;

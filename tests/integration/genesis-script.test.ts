@@ -631,9 +631,9 @@ it('turns a structured script into saved editable shots through the existing Gen
     const sessionId = randomUUID();
     const session = { sessionId, projectId: before.project.id, instanceId: editor.getProjectInstanceId()! };
     const script = { version: 1, shots: [{
-      name: '车站', durationMs: 2300, cast: [{ name: '旅人', appearance: 'image' }],
+      name: '车站', durationMs: 2300, cast: [{ name: '旅人', appearance: 'image' }], props: [{ key: 'bench', name: '圆凳' }],
       dialogue: [{ key: 'greeting', speaker: '旅人', text: '到站了。' }],
-      beats: [{ dialogue: 'greeting', action: '淡入' }],
+      beats: [{ dialogue: 'greeting', action: '淡入', target: { kind: 'prop', ref: 'bench' } }],
     }] };
     const run = (command: object) => executeGenesisScriptCommand(DesktopAutomationRendererRequestSchema.parse({
       requestId: randomUUID(), appVersion: 'test', deadlineMs: Date.now() + 10000,
@@ -649,9 +649,13 @@ it('turns a structured script into saved editable shots through the existing Gen
     const applied = await run({ name: 'script.apply', expectedRevision: before.revision, planToken: preview.data.planToken });
     expect(applied).toMatchObject({ ok: true, data: { createdShotIds: preview.data.createdShotIds, changed: true } });
     const current = editor.getSnapshot()!.project;
-    expect(current.shots.find(shot => shot.name === '车站')).toMatchObject({
+    const produced = current.shots.find(shot => shot.name === '车站');
+    expect(produced).toMatchObject({
       durationMs: 2300, dialogues: [{ text: '到站了。' }],
     });
+    const prop = produced!.layers.find(layer => layer.source.kind === 'asset' && layer.id !== produced!.backgroundLayerId);
+    expect(prop).toBeDefined();
+    expect(preview.data.performances).toMatchObject([{ layerId: prop!.id, status: 'ready' }]);
     expect(JSON.parse(await readFile(path.join(root, 'project.json'), 'utf8')).shots)
       .toEqual(current.shots);
     expect(editor.history.getSnapshot().undoCount).toBe(1);

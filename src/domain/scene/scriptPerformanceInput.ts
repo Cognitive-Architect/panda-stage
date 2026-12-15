@@ -146,12 +146,13 @@ export type PerformanceParseIssueCode =
   | 'PERFORMANCE_INVALID_TIMING'
   | 'PERFORMANCE_INVALID_CAMERA_PRESET';
 
-export type PerformanceTargetSlot = { readonly kind: 'cast' | 'prop'; readonly index: number };
+export type PerformanceTargetSlot = { readonly kind: 'cast' | 'prop'; readonly index: number; readonly draftRelative?: true };
 
 function parsePerformanceTarget(value: string): PerformanceTargetSlot | undefined {
-  const match = /^(角色|道具)([1-9]\d*)$/u.exec(value);
-  if (!match || !Number.isSafeInteger(Number(match[2]))) return undefined;
-  return { kind: match[1] === '角色' ? 'cast' : 'prop', index: Number(match[2]) - 1 };
+  const match = /^(草稿)?(角色|道具)([1-9]\d*)$/u.exec(value);
+  if (!match || !Number.isSafeInteger(Number(match[3]))) return undefined;
+  return { kind: match[2] === '角色' ? 'cast' : 'prop', index: Number(match[3]) - 1,
+    ...(match[1] ? { draftRelative: true } : {}) };
 }
 
 export interface ParsedPerformanceDirective {
@@ -486,7 +487,7 @@ function parsePerformanceDirectiveLine(
       const val = token.slice(eqIndex + 1).trim();
       if (key === '目标') {
         targetSlot = parsePerformanceTarget(val);
-        if (/^已移除(?:角色|道具)\d+$/u.test(val))
+        if (/^已移除(?:草稿)?(?:角色|道具)\d+$/u.test(val))
           return makeIssue('PERFORMANCE_EMPTY_TARGET', `第 ${line.lineNumber} 行的原对象已移除或无法确认，请重新选择目标。`);
         if (!targetSlot) return makeIssue('PERFORMANCE_EMPTY_TARGET', `第 ${line.lineNumber} 行目标须为「角色1」或「道具1」等镜头对象。`);
         continue;
