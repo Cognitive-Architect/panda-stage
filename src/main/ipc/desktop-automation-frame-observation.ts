@@ -1,4 +1,4 @@
-import { lstat, mkdtemp, realpath, rmdir, unlink } from 'node:fs/promises';
+import { lstat, mkdtemp, open, realpath, rmdir, unlink } from 'node:fs/promises';
 import { lstatSync, type BigIntStats } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -16,6 +16,8 @@ import { ExportPreparationService } from '../services/ExportPreparationService';
 import type { ExportService } from '../services/ExportService';
 
 type GetSnapshot = (root: string) => { project: Project; revision: number; dirty: boolean; openInstanceId?: number | null } | null;
+type Snapshot = NonNullable<ReturnType<GetSnapshot>>;
+type SavedObservation = { root: string; snapshot: Snapshot; sourceVersion: string };
 type JobCommand = { name: 'job.status' | 'job.cancel'; jobId: string };
 type RendererOwner = Pick<ExportService, 'getActiveJobId' | 'getJob' | 'cancelJob' | 'startPngSequenceExport'>;
 const retentionMs = 15 * 60_000;
@@ -162,6 +164,7 @@ type PairedFrame = {
 type Job = {
   id: string; signature: string; comparisonKey: string; projectId: string; instanceId: number; revision: number;
   shotId: string; count: number; milestones?: Milestone[]; status: 'running' | 'completed' | 'failed' | 'cancelled';
+  saved?: SavedObservation; savedVersion?: string;
   cancelling: boolean; completion?: Promise<void>; nativeJobId?: string; snapshotId?: string; issues?: ExportPreparationIssue[];
   outputPath?: string; frames?: ObservedFrame[];
   geometry?: ReturnType<typeof readGeometry>;
@@ -237,7 +240,9 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
   // Separate single-use output selection; ordinary GUI and explicit CLI export candidates are not invalidated.
   const preparation = new ExportPreparationService({
     getCurrentProjectSnapshot: root => {
-      const snapshot = getSnapshot(root);
+      // A saved historical observation owns its immutable input only for this one
+      // renderer job. Do not install it as the active editor Project.
+      const snapshot = active?.saved && root === active.saved.root ? active.saved.snapshot : getSnapshot(root);
       return snapshot ? { ...snapshot, openInstanceId: snapshot.openInstanceId ?? null } : null;
     },
   });
@@ -251,8 +256,10 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     return {
       jobId: job.id, kind: 'frame-observation', status: job.status,
       phase: job.status !== 'running' ? 'finished' : native?.phase === 'finished' ? 'committing' : native?.phase ?? 'preparing',
-      cancelling: job.cancelling && job.status === 'running', projectId: job.projectId, revision: job.revision,
-      instanceId: job.instanceId, shotId: job.shotId, snapshotId: job.snapshotId,
+      cancelling: job.cancelling && job.status === 'running', projectId: job.projectId,
+      ...(job.savedVersion ? { source: 'saved-project', sourceVersion: job.savedVersion }
+        : { revision: job.revision, instanceId: job.instanceId }),
+      shotId: job.shotId, snapshotId: job.snapshotId,
       nativeJobId: job.nativeJobId, totalFrames: job.count, completedFrames: native?.completedFrames ?? (job.status === 'completed' ? job.count : 0),
       ...(!job.geometry && { renderSettings: job.renderSettings }), issues: job.issues, error: job.error,
       ...(job.region ? { captureRegion: { space: 'output-pixels', ...job.region } } : {}),
@@ -364,19 +371,115 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       });
       else if (selectionId) await preparation.discard(selectionId).catch(() => false);
       job.status = terminal;
+      delete job.saved;
       if (active === job) active = undefined;
       job.expiry = setTimeout(() => retire(job), retentionMs);
       job.expiry.unref();
     }
   }
 
+  function request(cmd: ObservationCommand, projectRoot: string, saved?: SavedObservation): DesktopAutomationResult {
+    const signature = JSON.stringify([cmd, saved?.root, saved?.sourceVersion]);
+    const existing = jobs.get(cmd.jobId);
+    if (existing) return existing.signature === signature ? ok(describe(existing))
+      : fail('INVALID_REQUEST', 'This jobId is already assigned to a different observation.');
+    const geometryOnly = cmd.delivery === 'geometry';
+    if (geometryOnly && (cmd.region || cmd.output || cmd.compareToJobId)) {
+      return fail('INVALID_REQUEST', 'Geometry observation has no pixels, output settings, crop, or image comparison.');
+    }
+    if (!geometryOnly && (active || exporter.getActiveJobId())) {
+      return fail('UNAVAILABLE', 'The formal renderer is busy. Try again when the active task has settled.');
+    }
+    const snapshot = saved?.snapshot ?? getSnapshot(projectRoot);
+    if (!snapshot || snapshot.project.id !== cmd.session.projectId || snapshot.openInstanceId !== cmd.session.instanceId) {
+      return fail('STALE_SESSION', 'The Main observation snapshot is not available for this Project.');
+    }
+    if (snapshot.revision !== cmd.expectedRevision) return fail('REVISION_CONFLICT', 'Read the synchronized Project revision before observing.');
+    const shot = snapshot.project.shots.find(shot => shot.id === cmd.shotId);
+    if (!shot || cmd.layerIds?.some(id => !shot.layers.some(layer => layer.id === id))) {
+      return fail('NOT_FOUND', 'The requested Shot or Layer does not exist in this Project revision.');
+    }
+    let times: number[];
+    let milestones: Milestone[] | undefined;
+    try {
+      if (cmd.samples.kind === 'milestones') {
+        const limit = cmd.samples.limit ?? 6;
+        if (!Number.isSafeInteger(limit) || limit < 2 || limit > MAX_OBSERVATION_SAMPLES) throw new Error('Milestone limit must be two to twelve samples.');
+        milestones = milestoneSamples(shot, snapshot.project.fps, limit, cmd.layerIds);
+        times = milestones.map(sample => sample.timeMs);
+      } else times = observationTimes(cmd.samples, shot.durationMs, snapshot.project.fps);
+    } catch (error) { return fail('INVALID_REQUEST', (error as Error).message); }
+    const output = cmd.output;
+    const width = output?.width ?? 640, height = output?.height ?? 360;
+    if (cmd.region && (!ExportObservationRegionSchema.safeParse(cmd.region).success || !observationRegionFits(cmd.region, width, height))) {
+      return fail('INVALID_REQUEST', 'The observation region must fit within the composed output pixels.');
+    }
+    const renderSettings: ExportOutputConfiguration = { ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width, height,
+      fit: output?.fit ?? 'fit', transparent: output?.transparent ?? false, audio: false };
+    const region = cmd.region && [cmd.region.x, cmd.region.y, cmd.region.width, cmd.region.height];
+    const comparisonKey = JSON.stringify([saved ? 'saved-project' : 'open-project', cmd.session.projectId, cmd.session.instanceId, cmd.shotId, times,
+      cmd.cameraMode ?? 'static', renderSettings, region, cmd.layerIds ? [...cmd.layerIds].sort() : undefined]);
+    const prior = cmd.compareToJobId ? jobs.get(cmd.compareToJobId) : undefined;
+    if (cmd.compareToJobId && (prior?.status !== 'completed' || !prior.frames?.length || prior.comparisonKey !== comparisonKey)) {
+      return fail('INVALID_REQUEST', 'Comparison requires a retained completed observation on the same Project, Shot, samples, and capture settings.');
+    }
+    while (jobs.size >= maxReceipts) {
+      const oldest = [...jobs.values()].find(job => job !== prior && job.status !== 'running');
+      if (!oldest) break;
+      retire(oldest);
+    }
+    const job: Job = {
+      id: cmd.jobId, signature, comparisonKey, projectId: cmd.session.projectId, instanceId: cmd.session.instanceId,
+      revision: snapshot.revision, shotId: cmd.shotId, count: times.length, milestones, status: 'running', cancelling: false,
+      region: cmd.region, renderSettings, saved, savedVersion: saved?.sourceVersion,
+    };
+    if (geometryOnly) {
+      try { job.geometry = readGeometry(snapshot.project, shot, times, cmd); }
+      catch { return fail('COMMAND_FAILED', 'Formal trajectory evaluation could not be completed.'); }
+      job.status = 'completed';
+      jobs.set(job.id, job);
+      job.completion = Promise.resolve();
+      job.expiry = setTimeout(() => retire(job), retentionMs);
+      job.expiry.unref();
+    } else {
+      jobs.set(job.id, job);
+      active = job;
+      job.completion = run(job, projectRoot, snapshot, cmd, times, prior);
+    }
+    return ok(describe(job));
+  }
+
+  type ReviewScope = { projectId: string; instanceId: number; beforeRevision: number;
+    afterRevision: number; shotIds: readonly string[] };
+  function reviewJob(jobId: string, scope: ReviewScope) {
+    const job = jobs.get(jobId);
+    if (!job || job.savedVersion || job.status !== 'completed' || job.projectId !== scope.projectId || job.instanceId !== scope.instanceId ||
+      job.revision !== scope.afterRevision || job.comparison?.revision !== scope.beforeRevision ||
+      !scope.shotIds.includes(job.shotId)) return undefined;
+    return job;
+  }
+
+  async function readCapturedFrame(job: Job, file: string | null) {
+    const limit = 1024 * 1024;
+    const expected = file && job.owned?.files.get(file);
+    if (!file || !expected || expected.size > BigInt(limit) || !verifiedFrameReader(job)(file)) return undefined;
+    const handle = await open(file, 'r').catch(() => null);
+    if (!handle) return undefined;
+    try {
+      if (!sameFileIdentity(await handle.stat({ bigint: true }), expected)) return undefined;
+      const bytes = Buffer.alloc(Number(expected.size) + 1);
+      const read = await handle.read(bytes, 0, bytes.length, 0);
+      if (read.bytesRead !== Number(expected.size) || !sameFileIdentity(await handle.stat({ bigint: true }), expected) ||
+        jobs.get(job.id) !== job || !verifiedFrameReader(job)(file)) return undefined;
+      return bytes.subarray(0, read.bytesRead);
+    } catch { return undefined; }
+    finally { await handle.close().catch(() => undefined); }
+  }
+
   return {
-    reviewComparison(jobId: string, scope: { projectId: string; instanceId: number; beforeRevision: number;
-      afterRevision: number; shotIds: readonly string[] }) {
-      const job = jobs.get(jobId);
-      if (!job || job.status !== 'completed' || job.projectId !== scope.projectId || job.instanceId !== scope.instanceId ||
-        job.revision !== scope.afterRevision || job.comparison?.revision !== scope.beforeRevision ||
-        !scope.shotIds.includes(job.shotId)) return undefined;
+    reviewComparison(jobId: string, scope: ReviewScope) {
+      const job = reviewJob(jobId, scope);
+      if (!job?.comparison) return undefined;
       const comparison = retainedComparison(job, jobs.get(job.comparison.jobId), checkedFramePaths(job));
       if (!comparison) return undefined;
       const { frames } = comparison;
@@ -384,78 +487,30 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       return { shotId: job.shotId, jobId, beforeJobId: comparison.jobId, frames,
         status: paired === frames.length ? 'available' : paired ? 'partial' : 'unavailable' };
     },
+    async readReviewStill(jobId: string, scope: ReviewScope, shotTimeMs: number) {
+      const job = reviewJob(jobId, scope);
+      const comparison = job?.comparison;
+      if (!job || !comparison) return undefined;
+      const prior = jobs.get(comparison.jobId);
+      const frame = comparison.frames.find(row => row.shotTimeMs === shotTimeMs);
+      if (!prior || prior.snapshotId !== comparison.snapshotId || !frame) return undefined;
+      const [before, after] = await Promise.all([
+        readCapturedFrame(prior, frame.beforePath), readCapturedFrame(job, frame.afterPath),
+      ]);
+      return before && after ? { shotId: job.shotId, shotTimeMs, before, after } : undefined;
+    },
     has(jobId: string): boolean { return jobs.has(jobId); },
     /** Main-only lifecycle join; it does not change the CLI polling contract. */
     whenSettled(jobId: string): Promise<void> | undefined { return jobs.get(jobId)?.completion; },
-    request(cmd: ObservationCommand, projectRoot: string): DesktopAutomationResult {
-      const signature = JSON.stringify(cmd);
-      const existing = jobs.get(cmd.jobId);
-      if (existing) return existing.signature === signature ? ok(describe(existing))
-        : fail('INVALID_REQUEST', 'This jobId is already assigned to a different observation.');
-      const geometryOnly = cmd.delivery === 'geometry';
-      if (geometryOnly && (cmd.region || cmd.output || cmd.compareToJobId)) {
-        return fail('INVALID_REQUEST', 'Geometry observation has no pixels, output settings, crop, or image comparison.');
-      }
-      if (!geometryOnly && (active || exporter.getActiveJobId())) {
-        return fail('UNAVAILABLE', 'The formal renderer is busy. Try again when the active task has settled.');
-      }
-      const snapshot = getSnapshot(projectRoot);
-      if (!snapshot || snapshot.project.id !== cmd.session.projectId || snapshot.openInstanceId !== cmd.session.instanceId) {
-        return fail('STALE_SESSION', 'The Main observation snapshot is not available for this Project.');
-      }
-      if (snapshot.revision !== cmd.expectedRevision) return fail('REVISION_CONFLICT', 'Read the synchronized Project revision before observing.');
-      const shot = snapshot.project.shots.find(shot => shot.id === cmd.shotId);
-      if (!shot || cmd.layerIds?.some(id => !shot.layers.some(layer => layer.id === id))) {
-        return fail('NOT_FOUND', 'The requested Shot or Layer does not exist in this Project revision.');
-      }
-      let times: number[];
-      let milestones: Milestone[] | undefined;
-      try {
-        if (cmd.samples.kind === 'milestones') {
-          const limit = cmd.samples.limit ?? 6;
-          if (!Number.isSafeInteger(limit) || limit < 2 || limit > MAX_OBSERVATION_SAMPLES) throw new Error('Milestone limit must be two to twelve samples.');
-          milestones = milestoneSamples(shot, snapshot.project.fps, limit, cmd.layerIds);
-          times = milestones.map(sample => sample.timeMs);
-        } else times = observationTimes(cmd.samples, shot.durationMs, snapshot.project.fps);
-      } catch (error) { return fail('INVALID_REQUEST', (error as Error).message); }
-      const output = cmd.output;
-      const width = output?.width ?? 640, height = output?.height ?? 360;
-      if (cmd.region && (!ExportObservationRegionSchema.safeParse(cmd.region).success || !observationRegionFits(cmd.region, width, height))) {
-        return fail('INVALID_REQUEST', 'The observation region must fit within the composed output pixels.');
-      }
-      const renderSettings: ExportOutputConfiguration = { ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width, height,
-        fit: output?.fit ?? 'fit', transparent: output?.transparent ?? false, audio: false };
-      const region = cmd.region && [cmd.region.x, cmd.region.y, cmd.region.width, cmd.region.height];
-      const comparisonKey = JSON.stringify([cmd.session.projectId, cmd.session.instanceId, cmd.shotId, times,
-        cmd.cameraMode ?? 'static', renderSettings, region, cmd.layerIds ? [...cmd.layerIds].sort() : undefined]);
-      const prior = cmd.compareToJobId ? jobs.get(cmd.compareToJobId) : undefined;
-      if (cmd.compareToJobId && (prior?.status !== 'completed' || !prior.frames?.length || prior.comparisonKey !== comparisonKey)) {
-        return fail('INVALID_REQUEST', 'Comparison requires a retained completed observation on the same Project, Shot, samples, and capture settings.');
-      }
-      while (jobs.size >= maxReceipts) {
-        const oldest = [...jobs.values()].find(job => job !== prior && job.status !== 'running');
-        if (!oldest) break;
-        retire(oldest);
-      }
-      const job: Job = {
-        id: cmd.jobId, signature, comparisonKey, projectId: cmd.session.projectId, instanceId: cmd.session.instanceId,
-        revision: snapshot.revision, shotId: cmd.shotId, count: times.length, milestones, status: 'running', cancelling: false,
-        region: cmd.region, renderSettings,
-      };
-      if (geometryOnly) {
-        try { job.geometry = readGeometry(snapshot.project, shot, times, cmd); }
-        catch { return fail('COMMAND_FAILED', 'Formal trajectory evaluation could not be completed.'); }
-        job.status = 'completed';
-        jobs.set(job.id, job);
-        job.completion = Promise.resolve();
-        job.expiry = setTimeout(() => retire(job), retentionMs);
-        job.expiry.unref();
-      } else {
-        jobs.set(job.id, job);
-        active = job;
-        job.completion = run(job, projectRoot, snapshot, cmd, times, prior);
-      }
-      return ok(describe(job));
+    request,
+    /** Main only: caller has revalidated a specific saved series source and frame. */
+    requestSaved(input: { jobId: string; root: string; sourceVersion: string; project: Project;
+      shotId: string; timeMs: number }): DesktopAutomationResult {
+      const { jobId, root, sourceVersion, project, shotId, timeMs } = input;
+      const snapshot: Snapshot = { project, dirty: false, revision: 0, openInstanceId: 1 };
+      return request({ name: 'observe.frames', jobId, shotId, expectedRevision: 0,
+        session: { sessionId: project.id, projectId: project.id, instanceId: 1 },
+        samples: { kind: 'times', timesMs: [timeMs] } }, root, { root, snapshot, sourceVersion });
     },
     inspect(cmd: JobCommand): DesktopAutomationResult {
       const job = jobs.get(cmd.jobId);

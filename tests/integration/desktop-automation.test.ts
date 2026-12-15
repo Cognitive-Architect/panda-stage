@@ -443,6 +443,8 @@ it('packages a multi-shot storyboard only from formal receipts at the requested 
   };
   const frameObservation = {
     reviewComparison: () => undefined,
+    readReviewStill: async () => undefined,
+    requestSaved: vi.fn(),
     has: () => false, inspect: vi.fn(), whenSettled: () => undefined,
     request: vi.fn((request: import('../../src/shared/desktop-automation-api').DesktopFrameObservationCommand) => ({
       ok: true as const, data: { status: 'completed', jobId: request.jobId, shotId: request.shotId, snapshotId: 'frozen',

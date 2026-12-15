@@ -1,5 +1,5 @@
-import { randomUUID } from 'node:crypto';
-import { realpath } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { lstat, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
 import type { Project } from '../../domain/models';
@@ -14,6 +14,7 @@ import {
 import { readBoundedJsonFile, writeDurableJsonFile } from '../services/fla-commit-primitives';
 import { PathService } from '../services/PathService';
 import { ProjectService } from '../services/ProjectService';
+import type { createDesktopFrameObservationJobs } from './desktop-automation-frame-observation';
 
 const ProjectionSchema = z.strictObject({
   assetId: z.string(), expressionId: z.string().nullable(), x: z.number(), y: z.number(),
@@ -183,6 +184,8 @@ function findResource(project: Project, record: Series['resources'][number]) {
 /** App-local continuity metadata; native projects are opened only through the read-only service. */
 export function createDesktopAutomationSeries(options: {
   userData: string; projectService?: Pick<ProjectService, 'openReadOnly'>;
+  frameObservation?: Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestSaved'>;
+  exportUsesJobId?: (jobId: string) => boolean;
 }): (command: DesktopSeriesCommand) => Promise<DesktopAutomationResult> {
   const projectService = options.projectService ?? new ProjectService();
   const filename = path.join(options.userData, 'creative-studio-continuity.json');
@@ -201,11 +204,18 @@ export function createDesktopAutomationSeries(options: {
     }
   };
 
+  const projectFileVersion = async (root: string) => {
+    const stat = await lstat(path.join(root, 'project.json'), { bigint: true });
+    return stat.isFile() ? createHash('sha256')
+      .update([stat.dev, stat.ino, stat.ctimeNs, stat.mtimeNs, stat.size].join(':')).digest('hex') : undefined;
+  };
+
   return async (raw) => {
     const parsed = DesktopSeriesCommandSchema.safeParse(raw);
     if (!parsed.success) return reject('Invalid series continuity command.');
     const command = parsed.data;
-    if (command.action === 'query' || command.action === 'locate-evidence' || command.action === 'locate-resource') {
+    if (command.action === 'query' || command.action === 'locate-evidence' || command.action === 'locate-resource' ||
+      command.action === 'observe-evidence' || command.action === 'observe-history') {
       const precedingWrites = tail;
       return precedingWrites.then(() => execute(command)).catch(() =>
         ({ ok: false, code: 'COMMAND_FAILED', message: 'Unable to read series continuity records.' }));
@@ -239,6 +249,11 @@ export function createDesktopAutomationSeries(options: {
       return ok({ episodeId: command.episode.episodeId, projectId: command.episode.projectId });
     }
     if (!series) return reject('Link at least one episode before using its continuity.');
+    if (command.action === 'observe-history') {
+      const episode = series.episodes.find(item => item.episodeId === command.episodeId);
+      if (!episode) return reject('The historical episode is not linked.');
+      return observeSaved(episode, command);
+    }
     if (command.action === 'bind') {
       const episode = series.episodes.find(item => item.episodeId === command.binding.episodeId);
       if (!episode) return reject('Episode is not linked.');
@@ -268,16 +283,24 @@ export function createDesktopAutomationSeries(options: {
       return ok({ factId: command.factId, withdrawn: previousCount !== series.facts.length });
     }
     if (command.action === 'query') return query(series, command);
-    if (command.action === 'locate-evidence') {
+    if (command.action === 'locate-evidence' || command.action === 'observe-evidence') {
       const fact = series.facts.find(item => item.id === command.factId);
       if (!fact || !isEngineering(fact)) return reject('No formal saved observation belongs to this fact.');
       const episode = series.episodes.find(item => item.episodeId === fact.context.episodeId)!;
       const verified = await verify(episode);
-      if (verified.status !== 'verified') return ok({ evidenceStatus: verified.status });
+      if (verified.status !== 'verified') return command.action === 'observe-evidence'
+        ? { ok: false, code: 'NOT_FOUND', message: 'The saved source project is unavailable or has a different identity.' }
+        : ok({ evidenceStatus: verified.status });
       const binding = series.bindings.find(item => item.episodeId === episode.episodeId && item.identityId === fact.context.identityId);
       const projection = binding && sample(verified.project, binding, fact.state.evidence);
-      if (JSON.stringify(projection) !== JSON.stringify(fact.state.projection)) return ok({ evidenceStatus: 'stale' });
+      if (JSON.stringify(projection) !== JSON.stringify(fact.state.projection)) return command.action === 'observe-evidence'
+        ? { ok: false, code: 'REVISION_CONFLICT', message: 'Saved frame evidence is stale; recapture it explicitly before observing.' }
+        : ok({ evidenceStatus: 'stale' });
       const { shotId, timeMs } = fact.state.evidence;
+      if (command.action === 'observe-evidence') {
+        return observeSaved(episode, { jobId: command.jobId, shotId, timeMs }, project =>
+          Boolean(binding && JSON.stringify(sample(project, binding, fact.state.evidence)) === JSON.stringify(fact.state.projection)));
+      }
       return ok({ evidenceStatus: 'verified', projectId: episode.projectId, projectRoot: verified.root, shotId, timeMs,
         observe: { name: 'observe.frames', shotId, samples: { kind: 'times', timesMs: [timeMs] } },
         requiresMatchingOpenProject: true });
@@ -344,6 +367,33 @@ export function createDesktopAutomationSeries(options: {
     }
     await save(store);
     return ok({ factId: command.factId });
+  }
+
+  async function observeSaved(episode: Episode, request: { jobId: string; shotId: string; timeMs: number },
+    matchEvidence?: (project: Project) => boolean): Promise<DesktopAutomationResult> {
+    if (!options.frameObservation) {
+      return { ok: false, code: 'UNAVAILABLE', message: 'The formal frame renderer is unavailable.' };
+    }
+    const root = await realpath(episode.projectRoot).catch(() => undefined);
+    if (!root) return { ok: false, code: 'NOT_FOUND', message: 'The saved source project is unavailable.' };
+    const version = await projectFileVersion(root).catch(() => undefined);
+    const pinned = await verify(episode);
+    if (pinned.status !== 'verified') {
+      return { ok: false, code: 'NOT_FOUND', message: 'The saved source project is unavailable or has a different identity.' };
+    }
+    if (pinned.root !== root || !version || version !== await projectFileVersion(root).catch(() => undefined)) {
+      return { ok: false, code: 'REVISION_CONFLICT', message: 'The saved project changed while loading the historical frame.' };
+    }
+    const shot = pinned.project.shots.find(item => item.id === request.shotId);
+    if (!shot || request.timeMs >= shot.durationMs) return reject('Choose a shot and time inside the saved episode.');
+    if (matchEvidence && !matchEvidence(pinned.project)) {
+      return { ok: false, code: 'REVISION_CONFLICT', message: 'Saved frame evidence is stale; recapture it explicitly before observing.' };
+    }
+    if (options.exportUsesJobId?.(request.jobId)) {
+      return { ok: false, code: 'INVALID_REQUEST', message: 'This jobId belongs to another command.' };
+    }
+    return options.frameObservation.requestSaved({ project: pinned.project, root, sourceVersion: version,
+      jobId: request.jobId, shotId: request.shotId, timeMs: request.timeMs });
   }
 
   async function query(series: Series, command: Extract<DesktopSeriesCommand, {action: 'query'}>) {

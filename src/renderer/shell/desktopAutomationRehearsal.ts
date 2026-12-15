@@ -1,3 +1,5 @@
+import { ProjectSchema } from '../../domain';
+import { RehearsalDraftSchema, type RehearsalDraft } from '../../shared/desktop-automation-rehearsal-api';
 import { applyDesktopReusableResource } from './desktopAutomationReusableResource';
 import { prepareDirectorReview } from './desktopAutomationDirector';
 import type { Project } from '../../domain/models/project';
@@ -11,6 +13,7 @@ type Candidate = { id: string; label: string; version: number; parentIds: string
 type Set = { id: string; goal: string; shotIds: string[]; base: Project; revision: number; candidates: Map<string, Candidate> };
 type Editor = {
   current: { project: Project; revision: number };
+  verifiedDraft?: RehearsalDraft;
   edit: (project: Project, operation: Variant['operations'][number]) => Project;
   preview: (project: Project, shotId: string) => boolean;
   commit: (project: Project, label?: string) => number;
@@ -63,6 +66,34 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       return result({ setId: set.id, revision: set.revision, candidates });
     }
 
+    if (action.kind === 'discard-draft') return { ok: false, code: 'UNAVAILABLE', message: 'Discard is handled by the desktop draft store.' };
+
+    if (action.kind === 'resume') {
+      const draft = editor.verifiedDraft;
+      if (!draft || draft.id !== action.draftId || draft.projectId !== session.projectId) {
+        return { ok: false, code: 'INVALID_REQUEST', message: 'The desktop has not verified this draft for the active Project.' };
+      }
+      if (action.expectedRevision !== editor.current.revision || draft.projectSchemaVersion !== editor.current.project.schemaVersion) {
+        return { ok: false, code: 'REVISION_CONFLICT', message: 'Read the current revision; drafts from another Project schema cannot be resumed.' };
+      }
+      if (draft.shotIds.some(id => !editor.current.project.shots.some(shot => shot.id === id))) {
+        return { ok: false, code: 'REVISION_CONFLICT', message: 'A Shot in the retained draft no longer exists.' };
+      }
+      const changes = draft.changes.map(change => ({ ...change, before: change.before, after: change.after }));
+      const rebased = applyRehearsalChanges(editor.current.project, changes, { requireSemanticBaseline: true });
+      if (rebased.conflicts.length) return result({ status: 'conflict', conflicts: rebased.conflicts, revision: editor.current.revision });
+      if (rebased.project === editor.current.project) return result({ status: 'already-present', draftId: draft.id, revision: editor.current.revision });
+      // Validate the authored data through the native Project schema, without installing it in the Editor.
+      const verifiedProject = ProjectSchema.parse(rebased.project);
+      const set: Set = { id: crypto.randomUUID(), goal: draft.goal, shotIds: draft.shotIds,
+        revision: editor.current.revision, base: editor.current.project, candidates: new Map() };
+      const candidate = makeCandidate(set, draft.label, verifiedProject, []);
+      candidate.parentIds = [draft.source.candidateId];
+      candidate.version = draft.source.candidateVersion + 1;
+      sets.set(set.id, set);
+      return result({ status: 'resumed', draftId: draft.id, setId: set.id, revision: set.revision, candidate: summary(candidate) });
+    }
+
     const set = sets.get(action.setId);
     if (!set) return { ok: false, code: 'NOT_FOUND', message: 'This rehearsal is released or belongs to another Project instance.' };
     const find = (id: string) => {
@@ -106,6 +137,21 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           return { ok: false, code: 'COMMAND_FAILED', message: 'Select a Shot in this rehearsal and close any existing preview first.' };
         }
         return result({ status: 'previewed', candidateId: candidate.id, version: candidate.version, shotId: action.shotId });
+      }
+      case 'retain': {
+        if (action.expectedRevision !== editor.current.revision) return { ok: false, code: 'REVISION_CONFLICT', message: 'Read the current Project revision.' };
+        const candidate = find(action.candidateId);
+        const current = editor.current.project;
+        const rebased = applyRehearsalChanges(current, candidate.changes, { requireSemanticBaseline: true });
+        if (rebased.conflicts.length) return result({ status: 'conflict', conflicts: rebased.conflicts, revision: editor.current.revision });
+        const changes = rehearsalChanges(current, rebased.project, set.shotIds);
+        if (!changes.length) return result({ status: 'nothing-to-retain', revision: editor.current.revision });
+        const retainedDraft = RehearsalDraftSchema.parse({
+          version: 1, id: action.draftId ?? crypto.randomUUID(), projectId: session.projectId, projectSchemaVersion: current.schemaVersion,
+          goal: set.goal, label: candidate.label, shotIds: set.shotIds, changes,
+          source: { candidateId: candidate.id, candidateVersion: candidate.version },
+        });
+        return result({ status: 'draft-ready', retainedDraft, revision: editor.current.revision });
       }
       case 'confirm': {
         if (action.expectedRevision !== editor.current.revision) return { ok: false, code: 'REVISION_CONFLICT', message: 'Read the current Project revision.' };

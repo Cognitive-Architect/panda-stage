@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import type { Project } from '../../src/domain/models';
 import { CharacterService } from '../../src/domain/services/CharacterService';
 import { LayerService } from '../../src/domain/services/LayerService';
@@ -49,7 +49,12 @@ it('keeps a persisted series across three native projects, revalidates only requ
     const original = await readFile(path.join(source.projectRoot, 'project.json'), 'utf8');
     const firstOpenCount = opened;
     const projectService = { openReadOnly: (root: string) => { reads++; return service.openReadOnly(root); } };
-    const session = () => createDesktopAutomationSeries({ userData, projectService });
+    const requestSaved = vi.fn<NonNullable<Parameters<typeof createDesktopAutomationSeries>[0]['frameObservation']>['requestSaved']>(
+      ({ jobId }) => ({ ok: true, data: { jobId, status: 'running' } }),
+    );
+    const claimedExport = randomUUID();
+    const session = () => createDesktopAutomationSeries({ userData, projectService, frameObservation: { requestSaved },
+      exportUsesJobId: id => id === claimedExport });
     let run = session();
     type Spec = DesktopSeriesCommand extends infer C ? C extends DesktopSeriesCommand ? Omit<C, 'name' | 'seriesId'> : never : never;
     const send = (command: Spec) => run({ name: 'series.continuity', seriesId: 'demo', ...command });
@@ -170,6 +175,21 @@ it('keeps a persisted series across three native projects, revalidates only requ
       source: { name: 'resource.source' }, resources: [{ kind: 'shot-template', id: source.template.id }],
     });
 
+    const jobId = randomUUID();
+    expect(await data({ action: 'observe-evidence', factId: 'pose', jobId })).toMatchObject({ jobId, status: 'running' });
+    expect(requestSaved).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      jobId, shotId: source.shotId, timeMs: 0, sourceVersion: expect.any(String),
+      project: expect.objectContaining({ id: source.projectId }),
+    }));
+    expect(await send({ action: 'observe-history', episodeId: source.episodeId, shotId: source.shotId, timeMs: 42,
+      jobId: claimedExport })).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+    const directJob = randomUUID();
+    expect(await data({ action: 'observe-history', episodeId: source.episodeId, shotId: source.shotId, timeMs: 42,
+      jobId: directJob })).toMatchObject({ jobId: directJob, status: 'running' });
+    expect(requestSaved).toHaveBeenLastCalledWith(expect.objectContaining({ jobId: directJob, timeMs: 42 }));
+    expect(await send({ action: 'observe-history', episodeId: source.episodeId, shotId: next.shotId, timeMs: 0,
+      jobId: randomUUID() })).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+
     const moved = path.join(folder, 'moved.pandastage');
     await rename(source.projectRoot, moved);
     const poseEvidence = () => data({ action: 'query', identityIds: ['hero'], topic: 'pose', storyTime: 50 });
@@ -184,6 +204,10 @@ it('keeps a persisted series across three native projects, revalidates only requ
       ...shot, layers: shot.layers.map(layer => layer.id === source.layerId ? { ...layer, x: layer.x + 50 } : layer),
     })) });
     expect(await poseEvidence()).toMatchObject({ facts: [expect.objectContaining({ evidenceStatus: 'stale' })] });
+    expect(await send({ action: 'observe-evidence', factId: 'pose', jobId: randomUUID() })).toMatchObject({
+      ok: false, code: 'REVISION_CONFLICT',
+    });
+    expect(requestSaved).toHaveBeenCalledTimes(2);
     await data({ action: 'withdraw', factId: 'injury2' });
     await data({ action: 'withdraw-resource', resourceRecordId: 'rehearsal-provenance' });
     expect(await data({ action: 'query', topic: 'injury', resourceStatus: 'director-approved' })).toMatchObject({

@@ -14,7 +14,7 @@
 
 1. `{"id":"p","command":{"name":"query","target":{"kind":"project"}},"timings":true}`
 2. 明确选择上一步返回的 `projectId / instanceId`，再发送 `{"id":"bind","command":{"name":"bind","projectId":"<id>","instanceId":12}}`。绑定核对实际打开的工程，不会打开或切换项目。
-3. 对已有 `session / expectedRevision` 契约的命令，可发送 `{"id":"edit","useBoundProject":true,"command":{"name":"shot.rename","shotId":"<id>","title":"新镜头"}}`，由 CLI 补齐身份与版本并在成功回执后更新 revision。切换工程、版本冲突或写入回执未知时重新核对；不会将旧命令改绑新工程或自动重放写入。正式生产任务恢复继续用原操作身份调用 `production.reconcile`。 排练的 `start / confirm / extract-motion` 会把绑定版本补入 `action.expectedRevision`，比较、派生等其他排练动作只补身份；不需要绑定时仍可按 `help rehearsal` 的正式结构显式传参。
+3. 对已有 `session / expectedRevision` 契约的命令，可发送 `{"id":"edit","useBoundProject":true,"command":{"name":"shot.rename","shotId":"<id>","title":"新镜头"}}`，由 CLI 补齐身份与版本并在成功回执后更新 revision。切换工程、版本冲突或写入回执未知时重新核对；不会将旧命令改绑新工程或自动重放写入。正式生产任务恢复继续用原操作身份调用 `production.reconcile`。 排练的 `start / confirm / extract-motion / retain / resume / discard-draft` 会把绑定版本补入 `action.expectedRevision`，比较、派生等其他排练动作只补身份；不需要绑定时仍可按 `help rehearsal` 的正式结构显式传参。
 4. 空闲断线后，只读可重连原服务。服务停止或凭据失效时，回执会给出 `recovery` 和已验证的在线会话列表（不含凭据）。同一个 stream 可发送 `{"id":"list","command":{"name":"sessions"}}`，再用 `{"id":"verify","command":{"name":"inspect-session","sessionId":"<id>"}}` 只读核对工程，最后用 `{"id":"bind","command":{"name":"bind","sessionId":"<id>","projectId":"<id>","instanceId":1}}` 显式重新绑定。三个 ID 都匹配才切换，真正的业务查询失败原样返回。写入回执丢失时有 `outcomeUnknown`、原线上的 `wireRequestId`（有正式 `operationId` 时也返回），不得当成“没有执行”，须先用原 operationId 或正式状态/回执核对。
 
 5. 要持续接收正式任务回执，同一 stream 可发送 `{"id":"export-watch","command":{"name":"watch","status":{"name":"job.status","jobId":"<id>"}}}`；也支持传入含原 `session / operationId / generation?` 的 `production.status` 摘要。普通响应确认开始观察；之后用同一个 `id` 单独输出 `{event:"receipt",state,result}`。每次只报告正式状态变化，`progress` 包含实际进度字段（若正式回执有提供），`settled` 原样携带完成、失败、部分成功、取消或未知的回执。`unavailable` 或 `expired` 是观察结束，不等于任务失败；按原身份直接查询或调用正式 `production.reconcile`。观察不会阻塞前台命令或重放请求；最多 4 个活跃观察，默认每 500 ms 查询、5 分钟到期。发送 `{"id":"stop","command":{"name":"unwatch","watchId":"export-watch"}}`、重新绑定或关闭 stdin 均可释放观察，不会取消正式任务。
@@ -37,13 +37,15 @@
 
 ## 非破坏性排练
 
-`rehearsal` 要求当前工程 `session`，具体动作放在 `action`。用 `start` 声明目标、基准版本、明确的镜头列表和命名变体（复用 help 中列出的原生编辑）。用 `derive` 从现有候选继续编辑，用 `compare` 查看正式身份定位的实际差异，`combine` 只拾取已返回的差异路径。重叠冲突不提交。画面用已有草稿预览入口：先选择目标镜头，关闭已有预览，再用 `preview`。确认时传当前版本，候选会在实时工程上重新核对；正式确认产生一笔正常历史，净零不写。用 `release` 主动释放。用 `extract-motion` 可从未采用候选的明确镜头/图层/时间段提取正式根动作预设与配方，只写资源，不把候选表演写上时间轴。当前候选是会话临时数据，不能改共享定义、关联共享布景的镜头或导入素材，不将这些限制伪装为已完成的排练。
+`rehearsal` 要求当前工程 `session`，具体动作放在 `action`。用 `start` 声明目标、基准版本、明确的镜头列表和命名变体（复用 help 中列出的原生编辑）。用 `derive` 从现有候选继续编辑，用 `compare` 查看正式身份定位的实际差异，`combine` 只拾取已返回的差异路径。重叠冲突不提交。画面用已有草稿预览入口：先选择目标镜头，关闭已有预览，再用 `preview`。确认时传当前版本，候选会在实时工程上重新核对；正式确认产生一笔正常历史，净零不写。用 `release` 主动释放。用 `extract-motion` 可从未采用候选的明确镜头/图层/时间段提取正式根动作预设与配方，只写资源，不把候选表演写上时间轴。候选默认是会话临时数据。用 `retain` 显式保留单个候选的变更；建议预先传一个调用方 UUID `draftId`，回执丢失时可凭它 `resume`，同 ID 同内容只保留一份、不同内容拒绝覆盖。在同一本机原生工程重开，用 `resume` 核对当前版本后恢复为新的临时候选，不直接写时间轴。有真实冲突时不会恢复到错误对象；用 `discard-draft` 删除已保存的草稿。仍不支持候选修改共享定义、关联共享布景的镜头或导入素材。
 
 ## 系列场记
 
-`series.continuity` 按显式 `seriesId` 工作，使用 help 查看各 `action` 的字段。依次用 `link-episode` 关联合法路径及可核对的原生工程 ID，用 `bind` 明确跨集角色、道具、场景身份。制作顺序和剧情时间独立；同名不合并。用 `capture` 从输入镜头/图层/画格实际求值，用 `record` 记录有出处的声明或推测；`query` 按角色、剧情时点和主题获取来源、冲突与失效状态。支持撤回声明、显式记录并撤回导演认可。场记只保存在此安装的应用数据，不修改历史工程；无法访问或原作变动不会用其他值顶替。开镜时用 `query` 的 `episodeId` 和 `openingShotId` 定向对照上一镜；`locate-evidence` 给出在来源工程打开后可用的正式观察坐标，`locate-resource` 给出已有跨工程导入入口，不自动写旧作。
+`series.continuity` 按显式 `seriesId` 工作，使用 help 查看各 `action` 的字段。依次用 `link-episode` 关联合法路径及可核对的原生工程 ID，用 `bind` 明确跨集角色、道具、场景身份。制作顺序和剧情时间独立；同名不合并。用 `capture` 从输入镜头/图层/画格实际求值，用 `record` 记录有出处的声明或推测；`query` 按角色、剧情时点和主题获取来源、冲突与失效状态。支持撤回声明、显式记录并撤回导演认可。场记只保存在此安装的应用数据，不修改历史工程；无法访问或原作变动不会用其他值顶替。开镜时用 `query` 的 `episodeId` 和 `openingShotId` 定向对照上一镜；`locate-evidence` 给出在来源工程打开后可用的正式观察坐标，`locate-resource` 给出已有跨工程导入入口，不自动写旧作。历史工程未打开时，可显式使用 `series.continuity / observe-history` 的 `episodeId / shotId / timeMs / jobId`，或 `observe-evidence` 的 `factId / jobId`。两者只读已保存的已关联来源，并通过正式帧观察返回 PNG；用原 jobId 查询进度。
 
 ## 导演审阅与独立撤回
+
+对全工程可用 `observe.storyboard` 的 `projectPage:{offset,limit}`，按正式镜头顺序输出一页 PNG；只在同 revision 下用 `nextOffset` 继续，切换工程或有编辑后重新确认。已导入的确切图片资产或工程角色可用 `casting.apply` 放入指定镜头，或明确替换未锁定的占位角色；装配并放入为一笔正式撤销记录。默认不迁移对白。不要将临时路径、文件名或缩略图猜作正式角色 ID。
 
 要查相机、图层和可用骨骼原点的轨迹，可用 `observe.frames` 的 `delivery:"geometry"`，不占用 PNG 渲染器，也不接受区域裁剪或像素比较。真实画格仍用默认 PNG 模式。
 

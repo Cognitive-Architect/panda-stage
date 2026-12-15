@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, unlink, writeF
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
-import { DialogueService, ProjectSchema } from '../../src/domain';
+import { DialogueService, ProjectSchema, type Project } from '../../src/domain';
 import { createDesktopFrameObservationJobs } from '../../src/main/ipc/desktop-automation-frame-observation';
 import { ExportPreparationService } from '../../src/main/services/ExportPreparationService';
 import { ExportService, type FrameRenderer } from '../../src/main/services/ExportService';
@@ -34,6 +34,7 @@ async function fixture(run: (setup: {
   releaseJob: ReturnType<typeof vi.fn<(id: string) => void>>;
   result(targetJobId?: string): Promise<Record<string, unknown>>;
   moveControl(x: number): void;
+  readProject(): Project;
 }) => Promise<void>, authored = false, animated = false) {
   const root = await mkdtemp(path.join(tmpdir(), 'panda-observe-test-'));
   const base = buildProject();
@@ -102,7 +103,7 @@ async function fixture(run: (setup: {
     return current;
   };
   try {
-    await run({ request, root, observation, renders, loads, releaseJob, result, moveControl });
+    await run({ request, root, observation, renders, loads, releaseJob, result, moveControl, readProject: () => project });
   } finally {
     // Never compete with a renderer that still owns the fixture directory,
     // including when an assertion fails before polling the terminal receipt.
@@ -146,6 +147,42 @@ describe('formal desktop frame observation', () => {
       const list = await readdir(directory);
       expect(list).toHaveLength(2);
       expect((await readFile(path.join(directory, list[0]!))).readUInt32BE(16)).toBe(96);
+    });
+  });
+
+  it('publishes a formal saved-project frame without changing or borrowing the open editor snapshot', async () => {
+    await fixture(async ({ request, root, observation, loads, renders, result, moveControl, readProject }) => {
+      const historicalRoot = path.join(root, 'archived.pandastage');
+      await mkdir(historicalRoot);
+      const saved = { ...readProject(), name: 'Archived' };
+      const verified = { jobId, root: historicalRoot, sourceVersion: 'saved-v1',
+        project: saved, shotId: secondShotId, timeMs: 42 };
+      moveControl(600);
+      expect(data(observation.requestSaved(verified))).toMatchObject({
+        status: 'running', source: 'saved-project', sourceVersion: 'saved-v1',
+      });
+      expect(data(observation.requestSaved(verified))).toMatchObject({ jobId });
+      expect(observation.requestSaved({ ...verified, sourceVersion: 'saved-v2' })).toMatchObject({
+        ok: false, code: 'INVALID_REQUEST',
+      });
+      expect(observation.request({ ...request, expectedRevision: 9, jobId: secondJobId }, root))
+        .toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+      const historical = await result();
+      expect(historical.status, JSON.stringify(historical)).toBe('completed');
+      expect(historical).not.toHaveProperty('instanceId');
+      expect(historical).not.toHaveProperty('revision');
+      expect(historical).toMatchObject({
+        status: 'completed', source: 'saved-project', sourceVersion: 'saved-v1',
+        frames: [{ shotTimeMs: 42, width: 640, height: 360,
+          state: { layers: [{ layerId: controlId, x: 120 }] }, path: expect.any(String) }],
+      });
+      expect(renders).toHaveLength(1);
+      expect(loads[0]?.project).toMatchObject({ name: 'Archived' });
+      expect(data(observation.request({ ...request, expectedRevision: 9, jobId: secondJobId }, root))).toMatchObject({ status: 'running' });
+      expect(await result(secondJobId)).toMatchObject({ status: 'completed', revision: 9, instanceId: 1,
+        frames: expect.arrayContaining([expect.objectContaining({
+          state: expect.objectContaining({ layers: [expect.objectContaining({ layerId: controlId, x: 600 })] }),
+        })]) });
     });
   });
 
@@ -228,6 +265,10 @@ describe('formal desktop frame observation', () => {
           beforeRevision: 8, afterRevision: 9, shotIds: [request.shotId] };
         const review = () => observation.reviewComparison(secondJobId, scope);
         expect(review()).toMatchObject({ status: 'available', shotId: request.shotId });
+        const [firstTime, secondTime] = review()!.frames.map(frame => frame.shotTimeMs);
+        expect(await observation.readReviewStill(secondJobId, scope, firstTime!)).toMatchObject({
+          shotId: request.shotId, shotTimeMs: firstTime, before: expect.any(Buffer), after: expect.any(Buffer),
+        });
         expect(observation.reviewComparison(secondJobId, { ...scope, beforeRevision: 7 })).toBeUndefined();
         expect(observation.reviewComparison(secondJobId, { ...scope, shotIds: [] })).toBeUndefined();
         await unlink(before[0]!.path);
@@ -236,6 +277,8 @@ describe('formal desktop frame observation', () => {
         const after = initial.frames as Array<{ path: string }>;
         await unlink(after[1]!.path);
         await writeFile(after[1]!.path, 'replaced current frame');
+        expect(await observation.readReviewStill(secondJobId, scope, secondTime!)).toBeUndefined();
+        expect(await observation.readReviewStill(secondJobId, scope, firstTime!)).toBeUndefined();
         expect(paths(data(observation.request(compare, root)))).toEqual([true, [null, before[1]!.path]]);
         expect(inspect()).toMatchObject({ frames: [{ path: after[0]!.path }, { path: null }],
           comparison: { frames: [{ afterPath: after[0]!.path }, { afterPath: null }] } });

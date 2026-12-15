@@ -67,11 +67,8 @@ it('uses an authenticated receipt to reverse one of three units after a native P
   const beforeBytes = await readFile(beforePath);
   const afterBytes = await readFile(afterPath);
   let observationShotId: string;
-  const reviewComparison = vi.fn((jobId: string) => jobId === comparisonJobId ? {
-    shotId: observationShotId, jobId, beforeJobId: randomUUID(), status: 'available',
-    frames: [{ shotTimeMs: 500, beforePath, afterPath,
-      stateChanges: { camera: false, sampledLayerIds: [], truncated: false } }],
-  } : undefined);
+  const readReviewStill = vi.fn(async (jobId: string, _scope: unknown, shotTimeMs: number) => jobId === comparisonJobId && shotTimeMs === 500
+    ? { shotId: observationShotId, shotTimeMs, before: beforeBytes, after: afterBytes } : undefined);
   const senderFrame = { routingId: 3 };
   const sender = { id: 10, mainFrame: senderFrame, isLoadingMainFrame: () => false,
     send: (_channel: string, raw: unknown) => {
@@ -84,7 +81,7 @@ it('uses an authenticated receipt to reverse one of three units after a native P
       ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, { requestId: request.requestId, result });
     } };
   const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, cliFile: 'panda-live.cjs', userData: dir, appVersion: 'test',
-    frameObservation: { reviewComparison, has: () => false, request: vi.fn(), inspect: vi.fn(), whenSettled: () => undefined },
+    frameObservation: { readReviewStill, reviewComparison: () => undefined, requestSaved: vi.fn(), has: () => false, request: vi.fn(), inspect: vi.fn(), whenSettled: () => undefined },
     getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow });
   try {
     const root = path.join(dir, 'story.pandastage');
@@ -136,10 +133,10 @@ it('uses an authenticated receipt to reverse one of three units after a native P
       action: { kind: 'retain-still', reviewId: chosen.directorReviewId, comparisonJobId, shotTimeMs } });
     await expect(retain(540)).rejects.toThrow('Two verified frames');
     expect((await retain(500)).data).toMatchObject({ status: 'retained', shotId: third.id, shotTimeMs: 500 });
-    expect(reviewComparison).toHaveBeenCalledWith(comparisonJobId, {
+    expect(readReviewStill).toHaveBeenCalledWith(comparisonJobId, {
       projectId: project.id, instanceId: committed.session.instanceId,
       beforeRevision: chosen.revision - 1, afterRevision: chosen.revision, shotIds: [third.id],
-    });
+    }, 500);
     await unlink(beforePath);
     await unlink(afterPath);
     editorProjectStore.editProject(value => ({ ...value, name: '保留后续手修' }), 'Owner 精修');

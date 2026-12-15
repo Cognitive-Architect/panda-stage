@@ -1,7 +1,7 @@
 import { DesktopDirectorCommandSchema, DirectorReceiptSchema } from './desktop-automation-director-api';
 import { DesktopSeriesCommandSchema } from './desktop-automation-series-api';
 import { ExportObservationRegionSchema, MAX_OBSERVATION_SAMPLES } from './desktop-frame-observation';
-import { makeDesktopRehearsalSchema } from './desktop-automation-rehearsal-api';
+import { makeDesktopRehearsalSchema, RehearsalDraftSchema } from './desktop-automation-rehearsal-api';
 import { ActionRecipeStepSchema } from '../domain/models/actionRecipe';
 import { FlaShapeTweenEasingSchema, FlaShapeTweenHintLocationSchema } from '../domain/models/flaShapeTween';
 import { FlaGraphicTransformEasingSchema } from '../domain/models/flaGraphicTimelineSchema';
@@ -738,6 +738,17 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     templateId: z.uuid(), title: ShotTitleSchema.optional(), durationMs: TimeMsSchema.min(SHOT_MIN_DURATION_MS).optional() }),
   z.strictObject({ name: z.literal('layer.place'), ...GuardedScene, source: LayerPlacementSchema,
     position: z.strictObject({ x: z.number().finite(), y: z.number().finite() }).optional() }),
+  z.strictObject({ name: z.literal('casting.apply'), ...GuardedScene,
+    candidate: z.discriminatedUnion('kind', [
+      z.strictObject({ kind: z.literal('character'), characterId: z.uuid() }),
+      z.strictObject({ kind: z.literal('imported-image'), assetId: z.uuid(), title: NameSchema, expressionName: NameSchema.optional() }),
+    ]),
+    placement: z.discriminatedUnion('kind', [
+      z.strictObject({ kind: z.literal('place'), expressionId: z.uuid().optional(),
+        position: z.strictObject({ x: z.number().finite(), y: z.number().finite() }).optional() }),
+      z.strictObject({ kind: z.literal('replace-placeholder'), layerId: z.uuid(), migrateDialogues: z.boolean().optional() }),
+    ]),
+  }),
   z.strictObject({ name: z.literal('layer.layout.plan'), ...LayerLayoutShape }),
   z.strictObject({ name: z.literal('layer.copy.plan'), ...LayerCopyShape }),
   z.strictObject({ name: z.literal('layer.copy.apply'), ...LayerCopyShape }),
@@ -1068,6 +1079,7 @@ export const DesktopAutomationRendererRequestSchema = z.object({
   productionMediaImport: z.literal(true).optional(),
   productionRecoveryRequestId: z.uuid().optional(),
   directorReceipt: DirectorReceiptSchema.optional(),
+  rehearsalDraft: RehearsalDraftSchema.optional(),
 }).strict();
 
 export const DesktopAutomationResultSchema = z.discriminatedUnion('ok', [

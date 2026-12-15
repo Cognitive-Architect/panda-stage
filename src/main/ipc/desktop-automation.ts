@@ -1,3 +1,5 @@
+import { RehearsalDraftSchema, type RehearsalDraft } from '../../shared/desktop-automation-rehearsal-api';
+import { createRehearsalDraftStore } from './desktop-automation-rehearsal-drafts';
 import { DirectorReceiptSchema, type DirectorReceipt } from '../../shared/desktop-automation-director-api';
 import { createDirectorReviewStore } from './desktop-automation-director';
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
@@ -260,8 +262,10 @@ export async function startDesktopAutomation(options: {
   const secret = randomBytes(32);
   const sessionId = randomUUID();
   const sessionFile = path.join(options.userData, `desktop-automation-${sessionId}.json`);
-  const seriesContinuity = createDesktopAutomationSeries({ userData: options.userData });
+  const seriesContinuity = createDesktopAutomationSeries({ userData: options.userData, frameObservation: options.frameObservation,
+    exportUsesJobId: id => options.exportJobs?.has(id) === true });
   const directorReviews = createDirectorReviewStore(options.userData);
+  const rehearsalDrafts = createRehearsalDraftStore(options.userData);
   const sockets = new Set<Socket>();
   const videoImports = new Map<string, VideoImportJob>();
   const production = new Map<string, ProductionReceipt>();
@@ -1356,16 +1360,16 @@ export async function startDesktopAutomation(options: {
       if (command.name === 'observe.frames') {
         const frames = options.frameObservation;
         if (!frames) reply(failure('UNAVAILABLE', 'Formal frame observation is unavailable.'));
-        else if (options.exportJobs?.has(command.jobId)) reply(failure('INVALID_REQUEST', 'This jobId belongs to another command.'));
-        else authorizeProject(readyWindow, command.session, command.expectedRevision, root => frames.request(command, root));
+        else authorizeProject(readyWindow, command.session, command.expectedRevision, root =>
+          options.exportJobs?.has(command.jobId) ? failure('INVALID_REQUEST', 'This jobId belongs to another command.') : frames.request(command, root));
         return;
       }
       if (command.name === 'export.prepare' || command.name === 'export.start' || command.name === 'observe.clip' || command.name === 'project.save-as') {
         const jobs = options.exportJobs;
         if (!jobs) reply(failure('UNAVAILABLE', 'Formal export is unavailable.'));
-        else if (options.frameObservation?.has(command.jobId)) reply(failure('INVALID_REQUEST', 'This jobId belongs to frame observation.'));
         else authorizeProject(readyWindow, command.session, 'expectedRevision' in command ? command.expectedRevision : undefined,
-          root => jobs.request(command, root));
+          root => options.frameObservation?.has(command.jobId) ? failure('INVALID_REQUEST', 'This jobId belongs to frame observation.')
+            : jobs.request(command, root));
         return;
       }
       if (command.name === 'asset.import' && !options.importAssets) {
@@ -1478,30 +1482,34 @@ export async function startDesktopAutomation(options: {
               return;
             }
             const comparisonJobId = action.comparisonJobId;
-            const comparison = comparisonJobId && receipt.capture?.sessionId === sessionId
-              ? options.frameObservation?.reviewComparison(comparisonJobId, {
-                projectId: command.session.projectId,
-                instanceId: receipt.capture.instanceId,
-                beforeRevision: receipt.capture.beforeRevision,
-                afterRevision: receipt.capture.afterRevision,
-                shotIds: [...new Set(receipt.changes.flatMap(change => {
-                  const shot = change.path[1];
-                  return shot && 'id' in shot ? [shot.id] : [];
-                }))],
-              }) : undefined;
+            const capture = receipt.capture;
+            const evidenceScope = capture?.sessionId === sessionId ? {
+              projectId: command.session.projectId, instanceId: capture.instanceId,
+              beforeRevision: capture.beforeRevision, afterRevision: capture.afterRevision,
+              shotIds: [...new Set(receipt.changes.flatMap(change => {
+                const shot = change.path[1];
+                return shot && 'id' in shot ? [shot.id] : [];
+              }))],
+            } : undefined;
             if (action.kind === 'retain-still') {
-              const frame = comparison?.frames.find(row => row.shotTimeMs === action.shotTimeMs);
-              if (!comparison || !frame?.beforePath || !frame.afterPath) {
+              if (!evidenceScope || !options.frameObservation) {
                 reply(failure('NOT_FOUND', 'Two verified frames at that exact Shot time are required.'));
                 return;
               }
-              void directorReviews.retainStill(command.session.projectId, scope.root, action.reviewId, {
-                shotId: comparison.shotId, shotTimeMs: frame.shotTimeMs,
-                beforePath: frame.beforePath, afterPath: frame.afterPath,
-              }).then(() => reply({ ok: true, data: { status: 'retained', shotId: comparison.shotId, shotTimeMs: frame.shotTimeMs } }),
-                () => reply(failure('COMMAND_FAILED', 'The still could not be retained. Only one pair up to 1 MiB per PNG is retained per review.')));
+              void (async () => {
+                try {
+                  const still = await options.frameObservation!.readReviewStill(action.comparisonJobId, evidenceScope, action.shotTimeMs);
+                  if (!still) { reply(failure('NOT_FOUND', 'Two verified frames at that exact Shot time are required.')); return; }
+                  await directorReviews.retainStill(command.session.projectId, scope.root, action.reviewId, still);
+                  reply({ ok: true, data: { status: 'retained', shotId: still.shotId, shotTimeMs: still.shotTimeMs } });
+                } catch {
+                  reply(failure('COMMAND_FAILED', 'The still could not be retained. Only one pair up to 1 MiB per PNG is retained per review.'));
+                }
+              })();
               return;
             }
+            const comparison = comparisonJobId && evidenceScope
+              ? options.frameObservation?.reviewComparison(comparisonJobId, evidenceScope) : undefined;
             const answer = (still?: Awaited<ReturnType<typeof directorReviews.readStill>>) =>
               reply({ ok: true, data: { receipt,
                 observationStatus: comparison?.status ?? (still ? 'retained-still' : comparisonJobId || action.includeRetainedStill ? 'unavailable' : 'not-retained'),
@@ -1511,6 +1519,45 @@ export async function startDesktopAutomation(options: {
             if (action.includeRetainedStill) void directorReviews.readStill(command.session.projectId, scope.root, receipt).then(answer);
             else answer();
           }, () => reply(failure('NOT_FOUND', 'No readable review receipt belongs to this Project and root.')));
+        });
+        return;
+      }
+      if (command.name === 'rehearsal' && (command.action.kind === 'retain' || command.action.kind === 'resume' || command.action.kind === 'discard-draft')) {
+        const action = command.action;
+        if (command.session.sessionId !== sessionId) {
+          reply(failure('STALE_SESSION', 'The requested desktop session is no longer active.'));
+          return;
+        }
+        readObservationScope(readyWindow, command.session, action.expectedRevision, scope => {
+          if (!scope.ok) { reply(scope); return; }
+          if (socket.destroyed) return;
+          if (action.kind === 'retain') {
+            dispatch(readyWindow, command, DESKTOP_AUTOMATION_TIMEOUT_MS, async result => {
+              if (!result.ok || result.data.status !== 'draft-ready') return result;
+              const draft = RehearsalDraftSchema.safeParse(result.data.retainedDraft);
+              if (!draft.success || draft.data.projectId !== command.session.projectId ||
+                  draft.data.source.candidateId !== action.candidateId || (action.draftId && draft.data.id !== action.draftId) ||
+                  result.data.revision !== action.expectedRevision) {
+                return failure('COMMAND_FAILED', 'The Editor did not provide a verified rehearsal draft.');
+              }
+              try {
+                const saved = await rehearsalDrafts.retain(command.session.projectId, scope.root, draft.data);
+                if (saved === 'collision') return failure('REVISION_CONFLICT', 'This draft ID already belongs to different candidate data in this Project.');
+                return { ok: true, data: { status: 'retained', draftId: draft.data.id, revision: result.data.revision,
+                  reused: saved === 'existing' } };
+              } catch {
+                return failure('COMMAND_FAILED', 'Could not retain the rehearsal draft. No formal Project edit was made.');
+              }
+            });
+          } else if (action.kind === 'resume') {
+            void rehearsalDrafts.get(command.session.projectId, scope.root, action.draftId).then(draft => {
+              if (!socket.destroyed) dispatch(readyWindow, command, DESKTOP_AUTOMATION_TIMEOUT_MS, undefined, undefined, undefined, undefined, draft);
+            }, () => reply(failure('NOT_FOUND', 'No readable rehearsal draft belongs to this Project and root.')));
+          } else {
+            void rehearsalDrafts.discard(command.session.projectId, scope.root, action.draftId).then(
+              () => reply({ ok: true, data: { status: 'discarded', draftId: action.draftId } }),
+              () => reply(failure('NOT_FOUND', 'No removable rehearsal draft belongs to this Project and root.')));
+          }
         });
         return;
       }
@@ -1561,7 +1608,8 @@ export async function startDesktopAutomation(options: {
       function dispatch(target: BrowserWindow, command: DesktopAutomationRendererRequest['command'],
         timeoutMs = DESKTOP_AUTOMATION_TIMEOUT_MS,
         projectResult?: (result: DesktopAutomationResult) => DesktopAutomationResult | Promise<DesktopAutomationResult>,
-        flaSequence?: DesktopFlaSequenceManifest, productionRecoveryRequestId?: string, directorReceipt?: DirectorReceipt): void {
+        flaSequence?: DesktopFlaSequenceManifest, productionRecoveryRequestId?: string, directorReceipt?: DirectorReceipt,
+        rehearsalDraft?: RehearsalDraft): void {
         const requestId = randomUUID();
         const deadlineMs = Date.now() + timeoutMs;
         const timer = setTimeout(() => complete(requestId, command.name === 'asset.delete'
@@ -1587,6 +1635,7 @@ export async function startDesktopAutomation(options: {
             requestId, sessionId, deadlineMs, appVersion: options.appVersion, command, ...(flaSequence ? { flaSequence } : {}),
             ...(productionRecoveryRequestId ? { productionRecoveryRequestId } : {}),
             ...(directorReceipt ? { directorReceipt } : {}),
+            ...(rehearsalDraft ? { rehearsalDraft } : {}),
           });
         } catch {
           complete(requestId, failure('UNAVAILABLE', 'The desktop editor window closed.'));

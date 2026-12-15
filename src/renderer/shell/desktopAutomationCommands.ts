@@ -23,6 +23,7 @@ import { applyDesktopC02Command } from './desktopAutomationC02';
 import { applyDesktopGraphicEdit } from './desktopAutomationGraphic';
 import { applyDesktopSoundEdit, prepareDesktopAudioBatch } from './desktopAutomationAudio';
 import { applyDesktopCharacterEdit } from './desktopAutomationCharacter';
+import { applyDesktopCasting } from './desktopAutomationCasting';
 import { applyDesktopAssetEdit } from './desktopAutomationAssetEdit';
 import { applyDesktopStagingEdit } from './desktopAutomationStaging';
 import { applyDesktopLayerKeyframe } from './desktopAutomationLayerKeyframe';
@@ -389,7 +390,7 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       return outcome(current.revision, { status: 'reversed', reviewId: saved.id });
     }
     if (command.name === 'rehearsal') return executeDesktopRehearsal(command, {
-      current,
+      current, verifiedDraft: request.rehearsalDraft,
       edit: (project, operation) => {
         const scope = { session: command.session, expectedRevision: current.revision };
         if (operation.name === 'camera.edit') {
@@ -699,6 +700,11 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         command.name === 'recipe.save' || command.name === 'recipe.capture-motion' ||
         command.name === 'recipe.rename' || command.name === 'recipe.delete') {
       const change = editorProjectStore.editProjectWithResult<ReturnType<typeof applyDesktopReusableResource>['value']>(project => applyDesktopReusableResource(project, command), '编辑复用资源');
+      return outcome(current.revision, { command: command.name, ...change.value });
+    }
+    if (command.name === 'casting.apply') {
+      const change = editorProjectStore.editProjectWithResult(project => applyDesktopCasting(project, command,
+        assetId => editorProjectStore.assertAssetNotDeleting(assetId)));
       return outcome(current.revision, { command: command.name, ...change.value });
     }
     if (command.name === 'layer.place' || command.name === 'layer.edit' || command.name === 'layer.controller.create-and-bind' || command.name === 'shot.edit' || command.name === 'shot.from-template') {

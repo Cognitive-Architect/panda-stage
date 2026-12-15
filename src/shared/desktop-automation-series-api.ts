@@ -38,11 +38,15 @@ const saveResource = z.strictObject({ ...base, action: z.literal('save-resource'
 const withdrawResource = z.strictObject({ ...base, action: z.literal('withdraw-resource'), resourceRecordId: id });
 const withdraw = z.strictObject({ ...base, action: z.literal('withdraw'), factId: id });
 const locateEvidence = z.strictObject({ ...base, action: z.literal('locate-evidence'), factId: id });
+const observeEvidence = z.strictObject({ ...base, action: z.literal('observe-evidence'), factId: id, jobId: z.uuid() });
+const observeHistory = z.strictObject({ ...base, action: z.literal('observe-history'),
+  episodeId: id, shotId: id, timeMs: clock, jobId: z.uuid(),
+});
 const locateResource = z.strictObject({ ...base, action: z.literal('locate-resource'), resourceRecordId: id });
 const query = z.strictObject({
   ...base, action: z.literal('query'), episodeId: id.optional(), openingShotId: id.optional(), identityIds: z.array(id).max(32).optional(),
   topic: label.optional(), resourceStatus: z.enum(['unused-candidate', 'used', 'director-approved']).optional(), storyTime: clock.optional(), offset: clock.optional(),
   limit: z.number().int().min(1).max(24).optional(),
 });
-export const DesktopSeriesCommandSchema = z.discriminatedUnion('action', [link, bind, record, capture, withdraw, saveResource, withdrawResource, locateEvidence, locateResource, query]);
+export const DesktopSeriesCommandSchema = z.discriminatedUnion('action', [link, bind, record, capture, withdraw, saveResource, withdrawResource, locateEvidence, observeEvidence, observeHistory, locateResource, query]);
 export type DesktopSeriesCommand = z.infer<typeof DesktopSeriesCommandSchema>;

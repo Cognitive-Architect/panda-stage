@@ -17,22 +17,12 @@ const StoredStill = z.strictObject({
   afterPng: z.string().min(1).max(Math.ceil(MAX_STILL_BYTES / 3) * 4).regex(/^[A-Za-z0-9+/]+={0,2}$/u),
 });
 
-async function readOwnedPng(file: string): Promise<string> {
-  const before = await lstat(file, { bigint: true });
-  if (!before.isFile() || before.size > BigInt(MAX_STILL_BYTES)) throw new Error('Frame exceeds the still retention limit.');
-  const same = (now: typeof before) => now.isFile() && now.dev === before.dev && now.ino === before.ino &&
-    now.size === before.size && now.ctimeNs === before.ctimeNs && now.mtimeNs === before.mtimeNs;
-  const handle = await open(file, 'r');
-  try {
-    if (!same(await handle.stat({ bigint: true }))) throw new Error('Frame changed before retention.');
-    const bytes = Buffer.alloc(Number(before.size) + 1);
-    const { bytesRead } = await handle.read(bytes, 0, bytes.length, 0);
-    if (bytesRead !== Number(before.size) || !bytes.subarray(0, PNG.length).equals(PNG) ||
-        !same(await handle.stat({ bigint: true })) || !same(await lstat(file, { bigint: true }))) {
-      throw new Error('Frame changed or is not a PNG.');
-    }
-    return bytes.subarray(0, bytesRead).toString('base64');
-  } finally { await handle.close(); }
+function validatedPng(bytes: Uint8Array): string {
+  const buffer = Buffer.from(bytes);
+  if (buffer.length > MAX_STILL_BYTES || !buffer.subarray(0, PNG.length).equals(PNG)) {
+    throw new Error('Frame is not a PNG or exceeds the still retention limit.');
+  }
+  return buffer.toString('base64');
 }
 
 export function createDirectorReviewStore(userData: string) {
@@ -46,9 +36,9 @@ export function createDirectorReviewStore(userData: string) {
   };
   return {
     async retainStill(projectId: string, root: string, reviewId: string,
-      input: { shotId: string; shotTimeMs: number; beforePath: string; afterPath: string }) {
+      input: { shotId: string; shotTimeMs: number; before: Uint8Array; after: Uint8Array }) {
       const file = await filename(projectId, root, reviewId) + '.still';
-      const [beforePng, afterPng] = await Promise.all([readOwnedPng(input.beforePath), readOwnedPng(input.afterPath)]);
+      const beforePng = validatedPng(input.before), afterPng = validatedPng(input.after);
       const data = JSON.stringify(StoredStill.parse({ reviewId, shotId: input.shotId, shotTimeMs: input.shotTimeMs, beforePng, afterPng }));
       const handle = await open(file, 'wx', 0o600);
       try {
