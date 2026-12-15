@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   CharacterBoneService,
   LayerService,
@@ -374,6 +374,25 @@ describe('coverage mask survives the end-effector lock re-evaluation (#1464 R1)'
       role: 'masked-target',
       maskLayerId: MASK_LAYER_ID,
     });
+  });
+
+  it('does not solve an unrelated locked rig when querying an isolated layer', () => {
+    const fixture = lockedFixture(60);
+    const originalShot = fixture.project.shots.find(({ id }) => id === fixture.shotId)!;
+    const base = originalShot.layers.find(({ id }) => id === IDS.layerAsset)!;
+    const rig = originalShot.layers.find(({ id }) => id === fixture.layerId)!;
+    const shot = { ...originalShot, layers: originalShot.layers.map(layer => layer === base
+      ? { ...layer, depth: 1 } : layer) };
+    const characters = [...fixture.project.characters];
+    const project = { ...fixture.project, characters, shots: [shot] };
+    const characterScans = vi.spyOn(characters, 'find');
+    const row = evaluatePreparedShotObjectAtTime(prepareShotCached(project, shot), base.id, 1_000);
+    expect(row?.layer.effectiveDepth).toBe(1);
+    expect(row?.layer.coverageMask).toEqual({ role: 'masked-target', maskLayerId: MASK_LAYER_ID });
+    expect(characterScans).not.toHaveBeenCalled();
+    expect(evaluatePreparedShotObjectAtTime(prepareShotCached(project, shot), rig.id, 1_000)
+      ?.layer.characterBonePose?.length).toBeGreaterThan(0);
+    expect(characterScans).toHaveBeenCalled();
   });
 
   it('clips the target with the shared mask geometry after the lock solve', () => {

@@ -1,5 +1,5 @@
 import { resolveActiveSkinIdAtTime, resolveEffectiveRig, resolveLayerCharacter } from './selectors/layerCharacterAppearance';
-import { applyLayerParenting, resolveActiveLayerParentScope, resolvePreparedParentScope } from './layer-parent-space';
+import { applyLayerParenting, resolveActiveLayerParentScope, resolvePreparedConstraintGroups, resolvePreparedParentScope } from './layer-parent-space';
 import { resolveLayerAnimationTimeLink } from './animation-time-link';
 import {
   applyResolvedCoverageMasks,
@@ -993,11 +993,15 @@ function evaluatePreparedShot(
   const { project, shot, lookups } = prepared;
   const timeMs = normalizeShotTimeMs(requestedTimeMs, prepared.durationMs);
   const mayScope = queriedLayer !== undefined && !prepared.hasEndEffectorLocks;
-  const parentScope = mayScope && prepared.hasLayerWorldSpace
-    ? resolveActiveLayerParentScope(prepared.layersById, queriedLayer, timeMs)
+  const lockScope = queriedLayer && prepared.hasEndEffectorLocks && prepared.hasLayerWorldSpace &&
+      prepared.layersById.size === prepared.layers.length
+    ? resolvePreparedConstraintGroups(prepared.layersById, timeMs)?.get(queriedLayer.id)
     : undefined;
+  const parentScope = lockScope ?? (mayScope && prepared.hasLayerWorldSpace
+    ? resolveActiveLayerParentScope(prepared.layersById, queriedLayer, timeMs)
+    : undefined);
   const scopedLayers = parentScope ? Array.from(parentScope.authored.values())
-    : mayScope && !prepared.hasLayerWorldSpace ? [queriedLayer] : prepared.layers;
+    : queriedLayer && !prepared.hasLayerWorldSpace ? [queriedLayer] : prepared.layers;
   const coverageMaskResolution = prepared.coverageMasks;
   const includeShake = options?.includeShake !== false;
   const noShakes: readonly ShakeEvent[] = [];
@@ -1289,11 +1293,11 @@ function evaluatePreparedShot(
   }
   const lockedLayers = applyEndEffectorLocks(
     project,
-    shot,
     layers,
     parentedLayers,
     timeMs,
     reparent,
+    scopedLayers,
   );
   return {
     shotId: shot.id,
@@ -1318,14 +1322,14 @@ interface ActiveEndEffectorLockCandidate {
  */
 function applyEndEffectorLocks(
   project: Project,
-  shot: Shot,
   baseLayers: EvaluatedLayer[],
   parentedLayers: EvaluatedLayer[],
   timeMs: number,
   reparent: (layers: EvaluatedLayer[]) => EvaluatedLayer[],
+  authoredLayers: readonly Layer[],
 ): EvaluatedLayer[] {
   const candidates = new Map<string, ActiveEndEffectorLockCandidate>();
-  for (const layer of shot.layers) {
+  for (const layer of authoredLayers) {
     const locks = layer.endEffectorLocks;
     if (!locks?.length) continue;
     const activeLocks = locks.filter((lock) => characterEndEffectorLockActiveAt(lock, timeMs));

@@ -239,6 +239,58 @@ export function resolvePreparedParentScope(
   return scope;
 }
 
+// An exact active key interval owns the partition; it never owns solved poses.
+const constraintGroupsByScope = new WeakMap<ActiveLayerParentScope, ReadonlyMap<string, ActiveLayerParentScope> | null>();
+
+export function resolvePreparedConstraintGroups(
+  authored: ReadonlyMap<string, Layer>, timeMs: number,
+): ReadonlyMap<string, ActiveLayerParentScope> | undefined {
+  const scope = resolvePreparedParentScope(authored, timeMs);
+  if (!scope) return undefined;
+  const previous = constraintGroupsByScope.get(scope);
+  if (previous !== undefined) return previous ?? undefined;
+  const roots = new Map<string, string>();
+  const sizes = new Map<string, number>();
+  const find = (id: string): string => {
+    let root = id;
+    while (roots.has(root)) root = roots.get(root)!;
+    while (id !== root) {
+      const parent = roots.get(id)!;
+      roots.set(id, root);
+      id = parent;
+    }
+    return root;
+  };
+  for (const [id, binding] of scope.bindings) {
+    const parent = binding.parentLayerId;
+    if (!parent) continue;
+    let a = find(id), b = find(parent);
+    if (!authored.has(parent) || a === b) {
+      constraintGroupsByScope.set(scope, null);
+      return undefined;
+    }
+    const size = (sizes.get(a) ?? 1) + (sizes.get(b) ?? 1);
+    if ((sizes.get(a) ?? 1) > (sizes.get(b) ?? 1)) [a, b] = [b, a];
+    roots.set(a, b);
+    sizes.set(b, size);
+  }
+  const byRoot = new Map<string, { authored: Map<string, Layer>; bindings: Map<string, ActiveLayerParentBinding> }>();
+  const result = new Map<string, ActiveLayerParentScope>();
+  for (const [id, layer] of authored) {
+    const root = find(id);
+    let group = byRoot.get(root);
+    if (!group) {
+      group = { authored: new Map(), bindings: new Map() };
+      byRoot.set(root, group);
+    }
+    group.authored.set(id, layer);
+    group.bindings.set(id, scope.bindings.get(id)!);
+    result.set(id, group);
+  }
+  constraintGroupsByScope.set(scope, result);
+  return result;
+}
+
 export function applyLayerParenting(
   project: Project, shot: Shot, layers: EvaluatedLayer[], timeMs: number,
   scope?: ActiveLayerParentScope,
