@@ -14,14 +14,41 @@ export type ExportStageCaptureStrategy =
   | 'drawn-output-layer'
   | 'stage-composite';
 
+function captureTarget(width: number, height: number, reusable?: HTMLCanvasElement) {
+  const target = reusable ?? document.createElement('canvas');
+  const sameSize = reusable !== undefined && target.width === width && target.height === height;
+  if (!sameSize) {
+    target.width = width;
+    target.height = height;
+  }
+  return { target, reused: sameSize };
+}
+
+/** Owns two private scratch surfaces. Callers finish capture before drawing another frame. */
+export class ExportOutputSurfaces {
+  private resized?: HTMLCanvasElement;
+  private cropped?: HTMLCanvasElement;
+
+  resize(source: HTMLCanvasElement, width: number, height: number, fit?: 'fit' | 'crop', transparent = true, background?: string) {
+    const result = resizeExportOutputCanvas(source, width, height, fit, transparent, background, this.resized);
+    if (result !== source) this.resized = result;
+    return result;
+  }
+
+  crop(source: HTMLCanvasElement, region: ExportObservationRegion) {
+    const result = cropExportObservationCanvas(source, region, this.cropped);
+    if (result !== source) this.cropped = result;
+    return result;
+  }
+}
+
 /** Rasterize the already-composed project canvas at the frozen output size. */
-export function resizeExportOutputCanvas(source: HTMLCanvasElement, width: number, height: number, fit?: 'fit' | 'crop', transparent = true, background?: string): HTMLCanvasElement {
+export function resizeExportOutputCanvas(source: HTMLCanvasElement, width: number, height: number, fit?: 'fit' | 'crop', transparent = true, background?: string, reusable?: HTMLCanvasElement): HTMLCanvasElement {
   if (source.width === width && source.height === height && (!background || transparent)) return source;
-  const target = document.createElement('canvas');
-  target.width = width;
-  target.height = height;
+  const { target, reused } = captureTarget(width, height, reusable === source ? undefined : reusable);
   const context = target.getContext('2d');
   if (!context) throw new Error('Cannot prepare the export output canvas.');
+  if (reused && transparent) context.clearRect(0, 0, width, height);
   context.imageSmoothingQuality = 'high';
   if (!transparent) {
     context.fillStyle = background ?? '#000';
@@ -34,15 +61,14 @@ export function resizeExportOutputCanvas(source: HTMLCanvasElement, width: numbe
 }
 
 /** Extract output pixels without changing scene composition, camera, or scale. */
-export function cropExportObservationCanvas(source: HTMLCanvasElement, region: ExportObservationRegion): HTMLCanvasElement {
+export function cropExportObservationCanvas(source: HTMLCanvasElement, region: ExportObservationRegion, reusable?: HTMLCanvasElement): HTMLCanvasElement {
   if (!observationRegionFits(region, source.width, source.height)) throw new Error('Observation region is outside the composed frame.');
   const { x, y, width, height } = region;
   if (x === 0 && y === 0 && width === source.width && height === source.height) return source;
-  const target = document.createElement('canvas');
-  target.width = width;
-  target.height = height;
+  const { target, reused } = captureTarget(width, height, reusable === source ? undefined : reusable);
   const context = target.getContext('2d');
   if (!context) throw new Error('Cannot prepare the observation output canvas.');
+  if (reused) context.clearRect(0, 0, width, height);
   context.drawImage(source, x, y, width, height, 0, 0, width, height);
   return target;
 }

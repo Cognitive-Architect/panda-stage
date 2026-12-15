@@ -39,7 +39,7 @@ import {
   isExactExportFrameReady,
   readExportStageReadiness,
 } from './export-frame-readiness';
-import { captureExportStageCanvas, cropExportObservationCanvas, resizeExportOutputCanvas } from './stage-capture';
+import { captureExportStageCanvas, ExportOutputSurfaces } from './stage-capture';
 import { WorkerPngEncoder } from './worker-png-encoder';
 import { storeExportVideoFrame, touchExportVideoFrame } from '../shared/export-video-frame-cache';
 
@@ -161,6 +161,7 @@ export function ExportRendererApp(): React.JSX.Element {
   const activeFrameRef = useRef<ExportRenderFrameRequest | null>(null);
   const activeFrameStartedAtRef = useRef<number | null>(null);
   const captureInFlightRef = useRef(false);
+  const surfacesRef = useRef<ExportOutputSurfaces | null>(null);
   const loadedRgbaAttemptRef = useRef<string | undefined>(undefined);
   const cancelledJobIdsRef = useRef(new Set<string>());
   const workerPngEncoderRef = useRef<WorkerPngEncoder | null>(null);
@@ -274,6 +275,7 @@ export function ExportRendererApp(): React.JSX.Element {
   useEffect(() => {
     const removeLoadListener = window.pandaStageHidden.onLoadProbe((request) => {
       clearVideoFrameUrls();
+      surfacesRef.current = null;
       loadedRgbaAttemptRef.current = undefined;
       workerPngEncoderRef.current?.close('PNG encoder released for probe export.');
       workerPngEncoderRef.current = null;
@@ -293,6 +295,7 @@ export function ExportRendererApp(): React.JSX.Element {
     const removeFormalLoadListener = window.pandaStageHidden.onLoadFormal(
       (request) => {
         clearVideoFrameUrls();
+        surfacesRef.current = null;
         loadedRgbaAttemptRef.current = request.rgbaAttemptId;
         workerPngEncoderRef.current?.close('PNG encoder replaced for formal export.');
         workerPngEncoderRef.current =
@@ -403,6 +406,7 @@ export function ExportRendererApp(): React.JSX.Element {
             `Export Job ${jobId}: PNG encoding cancelled.`,
           );
           workerPngEncoderRef.current = null;
+          surfacesRef.current = null;
           loadedFormalProjectRef.current = null;
           clearFormalAssetUrls();
           setFormalLoad(null);
@@ -535,16 +539,19 @@ export function ExportRendererApp(): React.JSX.Element {
     const outputWidth = settings?.width ?? 1920;
     const outputHeight = formalRequest?.renderSettings?.height ?? 1080;
     let outputCanvas: HTMLCanvasElement;
+    const outputCompositionStartedAt = performance.now();
     try {
+      const surfaces = surfacesRef.current ?? (surfacesRef.current = new ExportOutputSurfaces());
       outputCanvas = settings && 'fit' in settings
-        ? resizeExportOutputCanvas(canvas, outputWidth, outputHeight, settings.fit, settings.transparent, settings.background)
-        : resizeExportOutputCanvas(canvas, outputWidth, outputHeight);
-      if (formalRequest?.observationRegion) outputCanvas = cropExportObservationCanvas(outputCanvas, formalRequest.observationRegion);
+        ? surfaces.resize(canvas, outputWidth, outputHeight, settings.fit, settings.transparent, settings.background)
+        : surfaces.resize(canvas, outputWidth, outputHeight);
+      if (formalRequest?.observationRegion) outputCanvas = surfaces.crop(outputCanvas, formalRequest.observationRegion);
     } catch (error) {
       failFrame(activeFrame, error);
       return;
     }
     const pngEncodingStartedAt = performance.now();
+    const outputCompositionMs = pngEncodingStartedAt - outputCompositionStartedAt;
     const activePngMode = activeFrame.rgbaAttemptId ? null : formalRequest ? exportPngMode : 'legacy-blob';
     const pngEncoder =
       activePngMode === 'worker-png' ? workerPngEncoderRef.current : null;
@@ -591,6 +598,7 @@ export function ExportRendererApp(): React.JSX.Element {
                 fontWaitMs: stageDuration('stageFontWaitMs'),
                 synchronousDrawMs: stageDuration('stageDrawDurationMs'),
                 stageCaptureMs,
+                outputCompositionMs,
                 captureStrategy: stageCapture.strategy,
                 pngMode: activePngMode,
                 framePayload: rgbaAttemptId ? 'rgba8' : 'png',
