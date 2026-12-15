@@ -50,6 +50,7 @@ describe('FLA import contracts and parser boundary', () => {
     });
     expect(FlaImportErrorCodeSchema.options).toEqual([
       'UNSUPPORTED_FLA_CONTAINER',
+      'SOURCE_CHANGED',
       'ARCHIVE_LIMIT_EXCEEDED',
       'MALFORMED_ARCHIVE',
       'MALFORMED_XFL',
