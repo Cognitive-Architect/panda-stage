@@ -1,21 +1,27 @@
 .recent-project-maintenance-menu {
+  z-index: 200;
   display: grid;
-  min-width: 0;
-  padding-top: 10px;
-  grid-column: 1 / -1;
-  gap: 8px;
-  border-top: 1px solid rgb(255 255 255 / 8%);
+  min-width: 220px;
+  max-width: min(320px, calc(100vw - 16px));
+  padding: 8px;
+  gap: 6px;
 }
 
-.recent-project-maintenance-menu p {
+.recent-project-maintenance-note {
   margin: 0;
+  padding: 2px 6px;
   color: var(--ui-color-text-secondary);
   font-size: 11px;
   line-height: 1.45;
 }
 
-.recent-project-maintenance-menu button {
-  width: fit-content;
-  min-height: 44px;
+.recent-project-maintenance-menu [role='menuitem'] {
+  width: 100%;
+  min-height: 32px;
+  padding: 0 8px;
+  font-size: 12px;
 }
 
+.recent-project-maintenance-menu [role='menuitem'][data-disabled] {
+  opacity: 0.55;
+}

@@ -176,7 +176,7 @@ describe('Issue #614 Character Detail polish', () => {
     const characterEditor = source(
       'src/renderer/features/characters/CharacterEditor.tsx',
     );
-    expect(characterEditor).toContain('!onLeaveAssembly()');
+    expect(characterEditor).toContain('const decision = onLeaveAssembly();');
     expect(characterEditor).toContain("switchDetailWorkspace('expressions')");
   });
 
@@ -312,7 +312,7 @@ describe('Issue #616 Character Detail assembly visual hierarchy', () => {
       /<button(?=[^>]*data-testid="character-assembly-mouth-clear")(?=[^>]*disabled="")[^>]*>/u,
     );
     expect(editor).toMatch(
-      /nextWorkspace !== 'assembly'[\s\S]*?!onLeaveAssembly\(\)/u,
+      /nextWorkspace !== 'assembly'[\s\S]*?const decision = onLeaveAssembly\(\);/u,
     );
     expect(editor).toContain("switchDetailWorkspace('assembly')");
   });

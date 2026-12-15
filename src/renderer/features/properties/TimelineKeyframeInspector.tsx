@@ -344,7 +344,7 @@ export function TimelineKeyframeInspector({
         <div
           role="alert"
           data-testid="keyframe-inspector-error"
-          style={{ color: 'var(--danger-text, #f87171)', fontSize: 11, marginTop: 4 }}
+          style={{ color: 'var(--ui-color-error-text)', fontSize: 11, marginTop: 4 }}
         >
           {errorMessage}
         </div>

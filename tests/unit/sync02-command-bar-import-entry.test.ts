@@ -60,6 +60,7 @@ describe('SYNC-02 command bar import entries', () => {
           onNew: noop,
           onOpen: noop,
           onSave: noop,
+          onSaveCopy: noop,
           onClose: noop,
           onProjectCenter: noop,
           onFolder: noop,

@@ -1,5 +1,6 @@
 import { Button } from '../ui';
 import { useEffect, useRef } from 'react';
+import { isTopmostModalElement, trapDialogTabKey } from '../ui/dialogFocus';
 import {
   describeCloseConfirm,
   type CloseProjectChoice,
@@ -35,6 +36,7 @@ export function CloseConfirmDialog({
   onChoose,
 }: CloseConfirmDialogProps): React.JSX.Element {
   const presentation = describeCloseConfirm(dirty);
+  const dialogRef = useRef<HTMLDivElement>(null);
   // Return keyboard focus to the control that opened the confirmation.
   const returnFocusRef = useRef<HTMLElement | null>(
     opener ?? (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
@@ -51,6 +53,7 @@ export function CloseConfirmDialog({
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
       if (event.key !== 'Escape') return;
+      if (!isTopmostModalElement(dialogRef.current)) return;
       event.preventDefault();
       event.stopPropagation();
       if (!busy) onChoose('cancel');
@@ -61,10 +64,12 @@ export function CloseConfirmDialog({
 
   return (
     <div
+      ref={dialogRef}
       aria-labelledby="close-confirm-heading"
       aria-modal="true"
       className="close-confirm-overlay"
       data-testid="close-confirm-dialog"
+      onKeyDown={(event) => trapDialogTabKey(dialogRef.current, event.nativeEvent)}
       role="dialog"
     >
       <div className="close-confirm-frame">

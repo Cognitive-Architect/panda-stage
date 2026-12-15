@@ -3,9 +3,9 @@
   max-width: 1180px;
   margin: 0 auto 18px;
   padding: 16px;
-  border: 1px dashed rgb(127 199 148 / 45%);
+  border: 1px dashed var(--ui-color-border);
   border-radius: 16px;
-  background: rgb(18 31 23 / 94%);
+  background: var(--ui-color-surface-panel);
   gap: 12px;
 }
 
@@ -56,7 +56,7 @@
 .asset-import-drop,
 .asset-import-status {
   margin: 0;
-  color: #9aaca0;
+  color: var(--ui-color-text-secondary);
   font-size: 12px;
 }
 

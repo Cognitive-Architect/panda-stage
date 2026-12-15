@@ -41,7 +41,7 @@
 .project-canvas-heading > span,
 .canvas-toolbar > span,
 .canvas-toolbar output {
-  color: #91a299;
+  color: var(--ui-color-text-secondary);
   font-size: 11px;
 }
 
@@ -76,7 +76,7 @@
 .canvas-logical-stage {
   position: absolute;
   overflow: hidden;
-  background: #111914;
+  background: var(--ui-color-surface-app);
   box-shadow: 0 0 0 1px rgb(255 255 255 / 18%), 0 16px 48px rgb(0 0 0 / 45%);
   transform-origin: 0 0;
 }
@@ -94,10 +94,10 @@
   display: grid;
   width: 820px;
   padding: 34px;
-  border: 3px dashed rgb(131 211 154 / 55%);
+  border: 2px dashed var(--ui-color-selected-border);
   border-radius: 30px;
-  color: #e7f6eb;
-  background: rgb(10 18 13 / 84%);
+  color: var(--ui-color-text-primary);
+  background: color-mix(in srgb, var(--ui-color-surface-overlay) 90%, transparent);
   pointer-events: none;
   transform: translate(-50%, -50%);
   gap: 12px;
@@ -153,7 +153,7 @@
 
 .canvas-empty-state-copy {
   display: block;
-  color: #e7f6eb;
+  color: var(--ui-color-text-primary);
   font-size: clamp(26px, 2.2vw, 30px);
   font-weight: 700;
   line-height: 1.35;
@@ -166,10 +166,10 @@
   display: grid !important;
   min-width: 250px;
   padding: 18px 24px;
-  border: 4px dashed #83d39a;
+  border: 2px dashed var(--ui-color-selected-border);
   border-radius: 20px;
-  color: #e9fff0;
-  background: rgb(22 70 38 / 78%);
+  color: var(--ui-color-text-primary);
+  background: color-mix(in srgb, var(--ui-color-selected-surface) 92%, transparent);
   pointer-events: none;
   transform: translate(-50%, -50%);
   place-items: center;
@@ -185,7 +185,7 @@
   flex-wrap: nowrap;
   gap: 12px;
   padding: 4px 2px 0;
-  color: #91a299;
+  color: var(--ui-color-text-secondary);
   font-size: 11px;
 }
 
@@ -232,7 +232,7 @@
 
 .canvas-interaction-status {
   min-height: 20px;
-  color: #a9b8ae;
+  color: var(--ui-color-text-secondary);
   font-size: 12px;
 }
 

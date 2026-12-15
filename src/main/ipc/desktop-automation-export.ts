@@ -242,7 +242,7 @@ export function createDesktopExportJobs(
           }
         };
         job.copySettlement = projectService.saveAsCopy({ projectRoot, parentDirectory: command.parentDirectory, projectName: command.projectName,
-          project: snapshot.project, revision: snapshot.revision }, assertOpenInstance).then((copy) => {
+          project: snapshot.project, revision: snapshot.revision, openInstanceId: job.instanceId }, assertOpenInstance).then((copy) => {
           job.nativeCopy = { projectId: copy.project.id, projectRoot: copy.projectRoot, assetCount: copy.project.assets.length };
           job.phase = 'completed';
         }, (error: unknown) => {

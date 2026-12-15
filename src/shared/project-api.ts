@@ -198,6 +198,30 @@ export const ProjectSaveTemplateRequestSchema = ProjectSaveRequestSchema.extend(
   templateName: ProjectNameSchema,
 });
 
+export const ProjectSaveCopyRequestSchema = ProjectSaveRequestSchema.extend({
+  parentDirectory: FileSystemPathSchema,
+  projectName: ProjectNameSchema,
+  openInstanceId: z.number().int().positive(),
+});
+
+export const ProjectInspectTemplateRequestSchema = z
+  .object({
+    templateRoot: FileSystemPathSchema,
+  })
+  .strict();
+
+export const ProjectTemplateSummarySchema = z
+  .object({
+    templateRoot: FileSystemPathSchema,
+    name: z.string().trim().min(1).max(200),
+    shotCount: z.number().int().nonnegative(),
+    assetCount: z.number().int().nonnegative(),
+    characterCount: z.number().int().nonnegative(),
+  })
+  .strict();
+
+export type ProjectTemplateSummary = z.infer<typeof ProjectTemplateSummarySchema>;
+
 export const ProjectDocumentSchema = z
   .object({
     projectRoot: FileSystemPathSchema,
@@ -218,8 +242,12 @@ export const ProjectOperationErrorSchema = z
   })
   .strict();
 
-export const ProjectOperationResponseSchema = z.discriminatedUnion('ok', [
-  z
+export const ProjectInspectTemplateResponseSchema = z.discriminatedUnion('ok', [
+  z.object({ ok: z.literal(true), value: ProjectTemplateSummarySchema }).strict(),
+  z.object({ ok: z.literal(false), error: ProjectOperationErrorSchema }).strict(),
+]);
+
+export const ProjectOperationResponseSchema = z.discriminatedUnion('ok', [  z
     .object({
       ok: z.literal(true),
       value: ProjectDocumentSchema,
