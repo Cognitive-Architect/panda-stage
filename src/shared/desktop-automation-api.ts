@@ -94,6 +94,7 @@ const ScriptAudioOverrideSchema = z.object({
 }).strict();
 const ScriptCommandShape = {
   script: DesktopScriptInputSchema,
+  expectedRevision: TimeMsSchema.optional(),
   extendShotForPerformance: z.boolean().optional(),
   speechPace: z.number().min(0.5).max(2).optional(),
   dialogueDurationByOrdinal: z.record(z.string().regex(/^[1-9]\d*$/u), TimeMsSchema.min(1)).optional(),

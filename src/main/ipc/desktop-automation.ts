@@ -136,6 +136,11 @@ function commandExamples(name: string, schema: z.ZodType) {
       projectId: '550e8400-e29b-41d4-a716-446655440001', instanceId: 1 },
     expectedRevision: 0, settings: { title: 'Opening cut' } },
     note: 'Replace session and expectedRevision with the current query values. Title does not rename the project directory.' },
+  ] : name === 'script.plan' ? [
+    { parameters: { session: { sessionId: '550e8400-e29b-41d4-a716-446655440000',
+      projectId: '550e8400-e29b-41d4-a716-446655440001', instanceId: 1 },
+    expectedRevision: 0, script: { version: 1, shots: [{ name: '开场', durationMs: 3000 }] } },
+    note: 'Replace session and expectedRevision with current state. Plan is read-only; apply the same script and planToken to commit.' },
   ] : name === 'shot.create' ? [
     { parameters: { session: { sessionId: '550e8400-e29b-41d4-a716-446655440000',
       projectId: '550e8400-e29b-41d4-a716-446655440001', instanceId: 1 },

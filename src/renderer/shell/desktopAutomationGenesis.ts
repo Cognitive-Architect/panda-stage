@@ -20,6 +20,9 @@ export async function executeGenesisScriptCommand(
     command.session.projectId !== before.project.id || command.session.instanceId !== instanceId) {
     return fail('STALE_SESSION', 'The original desktop Project session is no longer active. Read state again.');
   }
+  if (command.expectedRevision !== undefined && command.expectedRevision !== before.revision) {
+    return fail('REVISION_CONFLICT', 'Project changed. Read its revision again.');
+  }
   const expired = () => Date.now() >= request.deadlineMs;
   if (expired()) return fail('TIMEOUT', 'The desktop command expired.');
   try {
@@ -34,8 +37,12 @@ export async function executeGenesisScriptCommand(
       excludedDirectiveIds: command.excludedDirectiveIds, update: command.update,
     });
     if (expired()) return fail('TIMEOUT', 'The desktop command expired.');
-    if (editorProjectStore.getSnapshot() !== before || editorProjectStore.getProjectInstanceId() !== instanceId) {
-      return fail('STALE_SESSION', 'Project changed while planning. Read state and plan again.');
+    if (editorProjectStore.getProjectInstanceId() !== instanceId) {
+      return fail('STALE_SESSION', 'Project session changed while planning. Read state and plan again.');
+    }
+    if (editorProjectStore.getSnapshot() !== before) {
+      return fail(command.expectedRevision === undefined ? 'STALE_SESSION' : 'REVISION_CONFLICT',
+        'Project changed while planning. Read state and plan again.');
     }
     if (planned && !planned.ok) return fail('COMMAND_FAILED', planned.message);
     if (command.name === 'script.plan' && planned?.ok) {

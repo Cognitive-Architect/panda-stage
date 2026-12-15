@@ -82,6 +82,13 @@ it('discovers a live session and describes real commands without a project or re
     for (const name of ['project.create', 'batch', 'script.apply']) {
       expect(await run('help', name)).toMatchObject({ ok: true, data: { command: name, schema: { type: 'object' } } });
     }
+    const scriptHelp = await run('help', 'script.plan');
+    expect(scriptHelp).toMatchObject({ ok: true, data: { command: 'script.plan', schema: { type: 'object' },
+      examples: [{ parameters: { script: { version: 1, shots: [{ name: '开场' }] }, expectedRevision: 0 } }],
+    } });
+    for (const example of scriptHelp.data.examples) {
+      expect(DesktopAutomationSocketCommandSchema.safeParse({ name: 'script.plan', ...example.parameters }).success).toBe(true);
+    }
     const inputPath = path.join(dir, '帮助 参数.json');
     await writeFile(inputPath, JSON.stringify({ command: 'dialogue.update' }), 'utf8');
     for (const name of ['asset.replacement.plan', 'asset.replacement.apply']) {

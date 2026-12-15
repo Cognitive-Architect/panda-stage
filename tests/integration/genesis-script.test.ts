@@ -639,12 +639,14 @@ it('turns a structured script into saved editable shots through the existing Gen
       requestId: randomUUID(), appVersion: 'test', deadlineMs: Date.now() + 10000,
       sessionId, command: { session, script, ...command },
     }), actions);
-    const preview = await run({ name: 'script.plan', dialogueDurationByOrdinal: { '1': 800 } });
+    expect(await run({ name: 'script.apply', expectedRevision: before.revision + 1 }))
+      .toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    const preview = await run({ name: 'script.plan', expectedRevision: before.revision, dialogueDurationByOrdinal: { '1': 800 } });
     if (!preview.ok) throw new Error(preview.message);
     expect(preview.data).toMatchObject({ applicableBlockCount: 1, scheduledDialogueCount: 1, readyPerformanceCount: 1, changed: false });
     expect(editor.getSnapshot()).toBe(before);
     expect(await readdir(path.join(root, 'assets'))).toEqual([]);
-    const applied = await run({ name: 'script.apply', planToken: preview.data.planToken });
+    const applied = await run({ name: 'script.apply', expectedRevision: before.revision, planToken: preview.data.planToken });
     expect(applied).toMatchObject({ ok: true, data: { createdShotIds: preview.data.createdShotIds, changed: true } });
     const current = editor.getSnapshot()!.project;
     expect(current.shots.find(shot => shot.name === '车站')).toMatchObject({
