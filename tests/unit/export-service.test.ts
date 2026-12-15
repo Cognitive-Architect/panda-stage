@@ -900,7 +900,15 @@ describe('ExportService', () => {
       media: [],
     } as unknown as FrozenExportInput;
     const service = new ExportService(renderer, fileSystem, media);
-    const result = await service.startFormalExport(input, async () => undefined).completion;
+    const updates: ExportJobUpdate[] = [];
+    service.subscribe(update => updates.push(update));
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(100);
+    const result = await service.startFormalExport(input, async () => undefined).completion
+      .finally(() => clock.mockRestore());
+    expect(updates.some(update => update.completedFrames === 1)).toBe(true);
+    expect(updates.at(-1)).toMatchObject({ status: 'completed', completedFrames: frameCount });
+    expect(updates.filter(update => update.phase === 'rendering' || update.phase === 'writing').length)
+      .toBeLessThan(frameCount);
     expect(result.completedFrames).toBe(frameCount);
     expect(renderer.formalLoads[0]?.renderSettings).toEqual(renderSettings);
     expect(renderer.requests[fps]).toMatchObject({ frameIndex: fps, timeMs: 1000, shotLocalTimeMs: 1000 });

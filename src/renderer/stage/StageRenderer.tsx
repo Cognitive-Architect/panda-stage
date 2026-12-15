@@ -102,19 +102,35 @@ interface StageRendererProps {
   drawMode?: ExportDrawMode;
 }
 
+// Browser font readiness is document-scoped. A new ready generation or
+// an unloaded glyph always goes through the same exact-ready gate again.
+const readySubtitleFonts = new WeakMap<FontFaceSet, {
+  generation: Promise<FontFaceSet>; samples: Set<string>;
+}>();
+
 async function waitForSubtitleFonts(
   text: string | null,
   style?: SubtitleStyle,
 ): Promise<void> {
   if (!text?.trim() || !document.fonts) return;
+  const fonts = document.fonts;
   const resolvedStyle = subtitleStyleOrDefault(style);
   const layout = layoutSubtitleText(text, resolvedStyle);
   if (!layout.text) return;
-  await document.fonts.load(
-    `${layout.fontSize}px ${resolvedStyle.fontFamily}`,
-    layout.text,
-  );
-  await document.fonts.ready;
+  const descriptor = `${layout.fontSize}px ${resolvedStyle.fontFamily}`;
+  const sample = JSON.stringify([descriptor, layout.text]);
+  const cached = readySubtitleFonts.get(fonts);
+  if (cached?.generation === fonts.ready && cached.samples.has(sample) &&
+      fonts.status === 'loaded' && fonts.check(descriptor, layout.text)) return;
+  await fonts.load(descriptor, layout.text);
+  const generation = fonts.ready;
+  await generation;
+  if (fonts.ready !== generation || fonts.status !== 'loaded') return;
+  const current = readySubtitleFonts.get(fonts);
+  const samples = current?.generation === generation ? current.samples : new Set<string>();
+  if (samples.size >= 32) samples.clear();
+  samples.add(sample);
+  readySubtitleFonts.set(fonts, { generation, samples });
 }
 
 function useStageImages(
@@ -565,8 +581,10 @@ export function StageRenderer({
     }
   }, [assetUrls, camera, evaluatedShot, failedExpressionUrls, project]);
   const layers = modelResult.model?.layers ?? [];
-  const sources = buildStagePartSources(layers, project.id);
-  const imageSourceKey = buildStageImageSourceKey(sources);
+  const { sources, imageSourceKey } = useMemo(() => {
+    const sources = buildStagePartSources(modelResult.model?.layers ?? [], project.id);
+    return { sources, imageSourceKey: buildStageImageSourceKey(sources) };
+  }, [modelResult.model, project.id]);
   const prewarmSources = useMemo(
     () => buildStagePrewarmSources(project, assetUrls, prewarmAssetIds),
     [assetUrls, prewarmAssetIds, project],

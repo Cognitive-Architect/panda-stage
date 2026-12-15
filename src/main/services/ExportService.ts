@@ -1359,6 +1359,7 @@ export class ExportService {
           // first. Never queue more raw payload than the single-HD-frame budget.
           maxPendingWrites: pipe ? (rgbaAttemptId && rgbaFrameBytes * 2 <= MAX_RAW_EXPORT_FRAME_BYTES ? 2 : 1) : MAX_PENDING_FRAMES,
           rgbaAttemptId,
+          coalesceFrameUpdates: true,
           frozenStillShots: rgbaAttemptId ? frozenStillShots : undefined,
           readStill: rgbaAttemptId && stillKeys?.size ? (shotId) => {
             const entry = this.lastPublishedStill;
@@ -1743,6 +1744,7 @@ export class ExportService {
       videoSupply?: ExportVideoFrameSupply;
       outputLayerId?: string;
       rgbaAttemptId?: string;
+      coalesceFrameUpdates?: boolean;
       frozenStillShots?: ReadonlySet<string>;
       readStill?: (shotId: string) => Uint8Array | undefined;
       retainStill?: (shotId: string, bytes: Uint8Array) => void;
@@ -1773,13 +1775,24 @@ export class ExportService {
       renderedPayloadBytes: 0,
     } : undefined;
     const pendingWrites = new Set<Promise<void>>();
+    let lastFrameUpdate = -Infinity;
+    let announcedBackpressure = false;
+    const frameUpdate = (force = false) => {
+      if (!schedule?.coalesceFrameUpdates) { this.emit(record); return; }
+      const now = performance.now();
+      if (!force && now - lastFrameUpdate < 100) return;
+      lastFrameUpdate = now;
+      this.emit(record);
+    };
+
 
     const waitForWriteSlot = async (): Promise<void> => {
       this.throwIfCancelled(active);
       if (writeFailure) throw writeFailure;
       while (pendingWrites.size >= (schedule?.maxPendingWrites ?? MAX_PENDING_FRAMES)) {
         record.phase = 'writing';
-        this.emit(record);
+        frameUpdate(!announcedBackpressure);
+        announcedBackpressure = true;
         const before = timing ? performance.now() : 0;
         await Promise.race(pendingWrites);
         if (timing) timing.sinkBackpressureMs += performance.now() - before;
@@ -1806,7 +1819,7 @@ export class ExportService {
       for (const frame of frames) {
         await waitForWriteSlot();
         record.phase = 'rendering';
-        this.emit(record);
+        frameUpdate();
         const videoUpdate: Pick<ExportRenderFrameRequest, 'videoFrames' | 'videoFrameCacheTouches'> = {};
         if (project && activeVideoSupply) {
           const entry = frame as ProjectFrameScheduleEntry;
@@ -1896,7 +1909,7 @@ export class ExportService {
           .then(
             () => {
               record.completedFrames += 1;
-              this.emit(record);
+              frameUpdate(record.completedFrames === 1 || record.completedFrames === record.totalFrames);
             },
             (error: unknown) => {
               writeFailure =
@@ -1916,7 +1929,7 @@ export class ExportService {
 
       if (pendingWrites.size > 0) {
         record.phase = 'writing';
-        this.emit(record);
+        frameUpdate(!announcedBackpressure);
       }
       const before = timing ? performance.now() : 0;
       await Promise.all(pendingWrites);

@@ -250,7 +250,7 @@ export async function startDesktopAutomation(options: {
   userData: string;
   appVersion: string;
   cliFile: string;
-  frameObservation?: ReturnType<typeof createDesktopFrameObservationJobs>;
+  frameObservation?: Omit<ReturnType<typeof createDesktopFrameObservationJobs>, 'hasActiveCapture' | 'cancelActiveCapture'>;
   exportJobs?: ReturnType<typeof createDesktopExportJobs>;
   cliLauncherFile?: string;
   thumbnailGenerator?: ThumbnailGenerator;

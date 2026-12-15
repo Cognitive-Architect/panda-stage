@@ -369,7 +369,7 @@ it('reuses only exact discrete local intervals and re-evaluates parent space on 
     timelineEvents: [
       { id: randomUUID(), type: 'visibility', layerId: IDS.layerAsset, startMs: 120, endMs: 350, visible: false },
       { id: randomUUID(), type: 'visibility', layerId: IDS.layerAsset, startMs: 350, endMs: 600, visible: true },
-      { id: randomUUID(), type: 'flip', layerId: IDS.layerAsset, startMs: 350, endMs: 600, flipped: true },
+      { id: randomUUID(), type: 'flip', axis: 'horizontal', layerId: IDS.layerAsset, startMs: 350, endMs: 600, flipped: true },
       { id: randomUUID(), type: 'move', layerId: IDS.layerChar, startMs: 0, endMs: 600,
         from: { x: 0, y: 0 }, to: { x: 600, y: 0 }, easing: 'linear' },
     ],
