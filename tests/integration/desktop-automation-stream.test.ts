@@ -27,10 +27,11 @@ it('keeps a correlated CLI connection, refreshes bound revisions and refuses to 
     const command = request.command;
     const session = { projectId, instanceId, sessionId: request.sessionId };
     if (command.name === 'query') {
-      ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame },
-        { requestId: request.requestId, result: { ok: true, data: { session, revision } } });
+      setImmediate(() => ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame },
+        { requestId: request.requestId, result: { ok: true, data: { session, revision } } }));
       return;
     }
+    if (command.name === 'state') throw new Error('Editor dispatch channel closed.');
     if (command.name !== 'shot.rename') throw new Error('Unexpected editor command');
     const matches = command.session.instanceId === instanceId && command.session.projectId === projectId;
     if (matches) {
@@ -52,6 +53,8 @@ it('keeps a correlated CLI connection, refreshes bound revisions and refuses to 
       { id: 'query', timings: true, command: { name: 'query', target: { kind: 'project' } } },
       { id: 'bind', timings: true, command: { name: 'bind', projectId, instanceId: 12 } },
       ...[1, 2, 3, 4].map(n => ({ id: 'edit-' + n, useBoundProject: true, command: { name: 'shot.rename', shotId, title: '镜头 ' + n } })),
+      { id: 'main-only', timings: true, command: { name: 'session.info' } },
+      { id: 'without-renderer-receipt', timings: true, command: { name: 'state' } },
     ];
     const lines = await new Promise<string>((resolve, reject) => {
       const child = execFile(process.execPath, [cli, '--session-file', file, 'stream'], (error, stdout) => error ? reject(error) : resolve(stdout));
@@ -59,12 +62,28 @@ it('keeps a correlated CLI connection, refreshes bound revisions and refuses to 
     });
     const results = lines.trim().split('\n').map(line => JSON.parse(line));
     expect(results.map(row => row.id)).toEqual(frames.map(frame => frame.id));
-    expect(results[0]).toMatchObject({ result: { ok: true }, timing: { reusedConnection: false, mainMs: expect.any(Number), discoveryMs: expect.any(Number) } });
+    expect(results[0]).toMatchObject({ result: { ok: true }, timing: { reusedConnection: false, connectMs: expect.any(Number),
+      mainMs: expect.any(Number), discoveryMs: expect.any(Number), startupToReadyMs: expect.any(Number),
+      mainAuthenticateMs: expect.any(Number), mainDispatchMs: expect.any(Number), rendererRoundTripMs: expect.any(Number),
+      mainReceiptMs: expect.any(Number) } });
+    const cold = results[0].timing;
+    expect(cold.startupToReadyMs).toBeGreaterThanOrEqual(cold.discoveryMs);
+    expect(cold.elapsedMs).toBeGreaterThanOrEqual(cold.connectMs);
+    expect(cold.beforeRendererMs).toBeCloseTo(cold.mainAuthenticateMs + cold.mainDispatchMs, 8);
+    expect(cold.mainMs).toBeCloseTo(cold.beforeRendererMs + cold.rendererRoundTripMs + cold.mainReceiptMs, 8);
     expect(results[1]).toMatchObject({ result: { ok: true }, timing: { reusedConnection: true } });
+    expect(results[1].timing).not.toHaveProperty('connectMs');
+    expect(results[1].timing).not.toHaveProperty('startupToReadyMs');
     expect(results[2]).toMatchObject({ result: { ok: true, data: { revision: 5 } } });
     expect(results[3]).toMatchObject({ result: { ok: true, data: { revision: 6 } } });
     expect(results[4]).toMatchObject({ result: { ok: false, code: 'STALE_SESSION' } });
     expect(results[5]).toMatchObject({ result: { ok: false, code: 'CLI_ERROR' } });
+    expect(results[2].timing).not.toHaveProperty('mainAuthenticateMs');
+    expect(results[6]).toMatchObject({ result: { ok: true }, timing: { mainAuthenticateMs: expect.any(Number) } });
+    expect(results[6].timing).not.toHaveProperty('rendererRoundTripMs');
+    expect(results[7]).toMatchObject({ result: { ok: false, code: 'UNAVAILABLE' }, timing: { rendererAwaitMs: expect.any(Number) } });
+    expect(results[7].timing).not.toHaveProperty('rendererRoundTripMs');
+    expect(results[7].timing).not.toHaveProperty('mainReceiptMs');
     expect(accepted).toBe(2);
   } finally {
     close();
@@ -91,9 +110,9 @@ function startClient(file: string) {
   const child = spawn(process.execPath, [path.resolve('scripts/panda-live.cjs'), '--session-file', file, 'stream'], { stdio: ['pipe', 'pipe', 'ignore'] });
   const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
   return {
-    async send(command: object, useBoundProject = false) {
+    async send(command: object, useBoundProject = false, timings = false) {
       const id = randomUUID();
-      child.stdin.write(JSON.stringify({ id, command, useBoundProject }) + '\n');
+      child.stdin.write(JSON.stringify({ id, command, useBoundProject, timings }) + '\n');
       const line = await lines.next();
       if (line.done) throw new Error('CLI closed before returning the response.');
       const response = JSON.parse(line.value);
@@ -187,8 +206,9 @@ it('recovers inside one stream after a desktop restart without replaying an unce
     expect(failed).toMatchObject({ result: { ok: false, code: 'UNAVAILABLE' },
       recovery: { status: 'bind-required', sessions: [{ sessionId: second.sessionId }] } });
     expect(JSON.stringify(failed)).not.toContain('credential');
-    expect((await client.send({ name: 'inspect-session', sessionId: second.sessionId })).result)
-      .toMatchObject({ ok: true, data: { session: { projectId: newProjectId, instanceId: 1 } } });
+    expect(await client.send({ name: 'inspect-session', sessionId: second.sessionId }, false, true))
+      .toMatchObject({ result: { ok: true, data: { session: { projectId: newProjectId, instanceId: 1 } } },
+        timing: { selectionDiscoveryMs: expect.any(Number), connectMs: expect.any(Number) } });
     expect((await client.send({ name: 'bind', sessionId: second.sessionId, projectId: oldProjectId, instanceId: 1 })).result)
       .toMatchObject({ ok: false, code: 'STALE_SESSION' });
     expect((await client.send(rename, true)).result).toMatchObject({ ok: false, code: 'SESSION_REQUIRED' });

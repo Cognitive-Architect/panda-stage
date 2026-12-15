@@ -17,7 +17,7 @@
 3. 对已有 `session / expectedRevision` 契约的命令，可发送 `{"id":"edit","useBoundProject":true,"command":{"name":"shot.rename","shotId":"<id>","title":"新镜头"}}`，由 CLI 补齐身份与版本并在成功回执后更新 revision。切换工程、版本冲突或写入回执未知时重新核对；不会将旧命令改绑新工程或自动重放写入。正式生产任务恢复继续用原操作身份调用 `production.reconcile`。 排练的 `start / confirm / extract-motion` 会把绑定版本补入 `action.expectedRevision`，比较、派生等其他排练动作只补身份；不需要绑定时仍可按 `help rehearsal` 的正式结构显式传参。
 4. 空闲断线后，只读可重连原服务。服务停止或凭据失效时，回执会给出 `recovery` 和已验证的在线会话列表（不含凭据）。同一个 stream 可发送 `{"id":"list","command":{"name":"sessions"}}`，再用 `{"id":"verify","command":{"name":"inspect-session","sessionId":"<id>"}}` 只读核对工程，最后用 `{"id":"bind","command":{"name":"bind","sessionId":"<id>","projectId":"<id>","instanceId":1}}` 显式重新绑定。三个 ID 都匹配才切换，真正的业务查询失败原样返回。写入回执丢失时有 `outcomeUnknown`、原线上的 `wireRequestId`（有正式 `operationId` 时也返回），不得当成“没有执行”，须先用原 operationId 或正式状态/回执核对。
 
-`timings:true` 返回客户端收发时间、是否复用了连接和 Main 的处理时间，分派给编辑器时另报 Main 到 Renderer 回来的往返时间。第一条还报告会话发现耗时；不把这些值当作进程冷启动/退出或独立的领域执行耗时。旧的一次性入口及文件分块提交、分镜联系表封装仍有效。
+`timings:true` 按毫秒报告本次 CLI 收发（`elapsedMs`）、是否复用连接（冷连接另报 `connectMs`）、Main 验证和分派前耗时（`mainAuthenticateMs / mainDispatchMs`）、可信编辑器回执往返（`rendererRoundTripMs`）和之后 Main 整理回执（`mainReceiptMs`）。未收到编辑器回执只报告 `rendererAwaitMs`，不当作编辑成功或 Renderer 的执行耗时。首条另报当前 CLI 进程启动到就绪与会话发现（`startupToReadyMs / discoveryMs`，不含外部 Windows 启动器前置耗时）；显式探查或重绑可报告 `selectionDiscoveryMs`。Renderer 往返包含其排队及处理，尚不能拆成独立领域执行、提交时间，也不测量退出。旧的一次性入口及文件分块提交、分镜联系表封装仍有效。
 
 ## 工程、查询和人工接管
 
@@ -39,9 +39,11 @@
 
 ## 系列场记
 
-`series.continuity` 按显式 `seriesId` 工作，使用 help 查看各 `action` 的字段。依次用 `link-episode` 关联合法路径及可核对的原生工程 ID，用 `bind` 明确跨集角色、道具、场景身份。制作顺序和剧情时间独立；同名不合并。用 `capture` 从输入镜头/图层/画格实际求值，用 `record` 记录有出处的声明或推测；`query` 按角色、剧情时点和主题获取来源、冲突与失效状态。支持撤回声明、显式记录并撤回导演认可。场记只保存在此安装的应用数据，不修改历史工程；无法访问或原作变动不会用其他值顶替。
+`series.continuity` 按显式 `seriesId` 工作，使用 help 查看各 `action` 的字段。依次用 `link-episode` 关联合法路径及可核对的原生工程 ID，用 `bind` 明确跨集角色、道具、场景身份。制作顺序和剧情时间独立；同名不合并。用 `capture` 从输入镜头/图层/画格实际求值，用 `record` 记录有出处的声明或推测；`query` 按角色、剧情时点和主题获取来源、冲突与失效状态。支持撤回声明、显式记录并撤回导演认可。场记只保存在此安装的应用数据，不修改历史工程；无法访问或原作变动不会用其他值顶替。开镜时用 `query` 的 `episodeId` 和 `openingShotId` 定向对照上一镜；`locate-evidence` 给出在来源工程打开后可用的正式观察坐标，`locate-resource` 给出已有跨工程导入入口，不自动写旧作。
 
 ## 导演审阅与独立撤回
+
+要查相机、图层和可用骨骼原点的轨迹，可用 `observe.frames` 的 `delivery:"geometry"`，不占用 PNG 渲染器，也不接受区域裁剪或像素比较。真实画格仍用默认 PNG 模式。
 
 确认独立返工的排练时，可在 `rehearsal / confirm` 传 `directorNote`。成功回执含 `directorReviewId`，把它和镜头信息保留给导演；这是实际提交差异，不是整工程快照。用 `director.review` 对同工程和实时版本的该 ID 执行 `action:{kind:"detail",reviewId}` 查看差异。在正式保存重开后，仍可用 `kind:"reverse"` 选择性撤回；后续同属性变化或被锁/共享镜头会返回冲突，不会覆盖，成功的逆向操作可正常 Undo。若编辑已完成、回执记录失败，返回 `directorReviewStatus:"unavailable"`，不要重做该编辑。此回执绑定本机实际工程路径，不自动携带到副本或其他机器；前后像素仍走正式观察：修改前创建观察，修改后以相同设置用 `compareToJobId` 生成对照；读取导演回执时可附 `comparisonJobId`。只有镜头、桌面会话、工程实例和前后修改版本都匹配，才返回仍可读的画格。回执不保存图片；原观察过期或应用重启后仍可查实际编辑差异，不显示伪造的前后图。
 

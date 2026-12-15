@@ -45,6 +45,9 @@ function streamTransport(descriptor) {
   function connect() {
     const link = net.createConnection({ host: '127.0.0.1', port: descriptor.port });
     socket = link;
+    link.once('connect', () => {
+      if (link === socket && active?.timings) active.connectMs = performance.now() - active.started;
+    });
     link.on('error', error => disconnect(link, error));
     link.on('close', () => disconnect(link, new Error('Desktop connection closed.')));
     link.on('data', chunk => {
@@ -58,12 +61,12 @@ function streamTransport(descriptor) {
         chunks.push(chunk.subarray(0, end));
         const frame = JSON.parse(Buffer.concat(chunks).toString('utf8'));
         if (frame.id !== active.id || typeof frame.result?.ok !== 'boolean') throw new Error('Desktop reply does not match the request.');
-        const { id, resolve, timer, started, connected } = active;
+        const { id, resolve, timer, started, connected, connectMs } = active;
         active = undefined;
         clearTimeout(timer);
         clear();
         if (['UNAUTHORIZED', 'INVALID_REQUEST'].includes(frame.result.code)) disconnect(link, new Error('Request rejected.'));
-        resolve({ result: frame.result.outcomeUnknown ? { ...frame.result, wireRequestId: id } : frame.result, timing: { elapsedMs: performance.now() - started, reusedConnection: connected, ...frame.timing } });
+        resolve({ result: frame.result.outcomeUnknown ? { ...frame.result, wireRequestId: id } : frame.result, timing: { elapsedMs: performance.now() - started, reusedConnection: connected, ...(connectMs !== undefined ? { connectMs } : {}), ...frame.timing } });
       } catch (error) {
         disconnect(link, error);
       }
@@ -84,7 +87,7 @@ function streamTransport(descriptor) {
       const link = socket ?? connect();
       return new Promise((resolve, reject) => {
         const timer = setTimeout(() => disconnect(link, new Error('Desktop command timed out.')), 23_000);
-        active = { id, resolve, reject, timer, started, connected };
+        active = { id, resolve, reject, timer, started, connected, timings };
         link.write(frame + '\n');
       });
     },
@@ -136,7 +139,7 @@ function withBoundProject(request, bound) {
   return { ...request, session: bound.session, expectedRevision: bound.revision };
 }
 
-async function runStream(descriptor, findSessions, input, output, discoveryMs) {
+async function runStream(descriptor, findSessions, input, output, startupTiming) {
   let transport = streamTransport(descriptor);
   let needsRebind = false;
   let bound;
@@ -153,7 +156,9 @@ async function runStream(descriptor, findSessions, input, output, discoveryMs) {
     }
   }
   async function inspectSession(sessionId, timings, adopt) {
+    const selectionStarted = timings ? performance.now() : undefined;
     const selected = (await findSessions()).find(session => session.info.sessionId === sessionId);
+    const selectionDiscoveryMs = selectionStarted === undefined ? undefined : performance.now() - selectionStarted;
     if (!selected) return { result: { ok: false, code: 'SESSION_REQUIRED', message: 'The explicitly selected desktop session is no longer live.' } };
     const candidate = streamTransport(selected.descriptor);
     try {
@@ -164,7 +169,7 @@ async function runStream(descriptor, findSessions, input, output, discoveryMs) {
         transport = candidate;
         needsRebind = false;
       }
-      return answer;
+      return selectionDiscoveryMs === undefined ? answer : { ...answer, timing: { ...answer.timing, selectionDiscoveryMs } };
     } catch {
       return { result: { ok: false, code: 'UNAVAILABLE', message: 'Could not query the explicitly selected desktop session.' } };
     } finally {
@@ -251,7 +256,7 @@ async function runStream(descriptor, findSessions, input, output, discoveryMs) {
           }
         }
         response = { id, ...answer, ...(parsed.timings && first && answer.timing ?
-          { timing: { ...answer.timing, discoveryMs } } : {}) };
+          { timing: { ...answer.timing, ...startupTiming } } : {}) };
       } catch (error) {
         response = { id, result: { ok: false, code: 'CLI_ERROR', message: error.message } };
       }
@@ -527,7 +532,6 @@ async function runFlaBatch(descriptor, input, folder) {
 }
 
 async function main(args, output, input) {
-  const discoveryStarted = performance.now();
   const options = {};
   while (['--session-file', '--session-dir', '--session', '--image-dir'].includes(args[0])) {
     const flag = args.shift();
@@ -540,6 +544,7 @@ async function main(args, output, input) {
       (options['--session-file'] && (options['--session-dir'] || options['--session']))) {
     throw new Error('Usage: node panda-live.cjs [--session-dir <folder> | --session-file <file>] [--session <id>] <command> [JSON | - | --params-file <file>]');
   }
+  const discoveryStarted = performance.now();
   let descriptor;
   if (options['--session-file'] && name !== 'sessions') {
     descriptor = await readDescriptor(options['--session-file']);
@@ -556,7 +561,9 @@ async function main(args, output, input) {
   }
   if (name === 'stream') {
     if (rawParams || options['--image-dir']) throw new Error('stream reads newline-delimited JSON from stdin; do not pass command parameters.');
-    return runStream(descriptor, () => findLiveSessions(options), input, output, performance.now() - discoveryStarted);
+    return runStream(descriptor, () => findLiveSessions(options), input, output, {
+      discoveryMs: performance.now() - discoveryStarted, startupToReadyMs: process.uptime() * 1000,
+    });
   }
   let params = {};
   const paramsLimit = name === 'production.submit' ? 256 * 1024 : 64 * 1024;

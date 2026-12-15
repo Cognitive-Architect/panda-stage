@@ -268,7 +268,7 @@ export async function startDesktopAutomation(options: {
   let productionGeneration: string | undefined;
   const productionKey = (operationId: string, generation?: string) => `${generation ?? 'legacy'}:${operationId}`;
   const stagedProduction = new Map<string, StagedProduction>();
-  const pending = new Map<string, { socket?: Socket; onComplete?: (result: DesktopAutomationResult) => void; timer: NodeJS.Timeout; senderId: number; deadlineMs: number;
+  const pending = new Map<string, { socket?: Socket; onComplete?: (result: DesktopAutomationResult, fromRenderer: boolean) => void; timer: NodeJS.Timeout; senderId: number; deadlineMs: number;
     fileCommand?: ScopedFileCommand; detachedImportRoot?: string }>();
   const flaAvailable = (name: string) => name.startsWith('fla.inspect.video') || name.startsWith('fla.video.import')
     ? options.flaInspection?.hasVideo === true : name.startsWith('fla.inspect.sequence') || name === 'fla.sequence.import'
@@ -277,12 +277,12 @@ export async function startDesktopAutomation(options: {
     ? options.flaInspection?.hasSnapshotPreview === true : Boolean(options.flaInspection);
   let status: DesktopAutomationStatus = null;
 
-  function complete(requestId: string, result: DesktopAutomationResult): void {
+  function complete(requestId: string, result: DesktopAutomationResult, fromRenderer = false): void {
     const request = pending.get(requestId);
     if (!request) return;
     pending.delete(requestId);
     clearTimeout(request.timer);
-    if (request.onComplete) request.onComplete(result);
+    if (request.onComplete) request.onComplete(result, fromRenderer);
   }
 
   function trustedSender(event: IpcMainEvent | IpcMainInvokeEvent): boolean {
@@ -297,7 +297,7 @@ export async function startDesktopAutomation(options: {
     if (!parsed.success) return;
     const { requestId, result } = parsed.data;
     const active = pending.get(requestId);
-    if (active?.senderId === event.sender.id) { complete(requestId, result); return; }
+    if (active?.senderId === event.sender.id) { complete(requestId, result, true); return; }
     if (active || (!result.ok && result.outcomeUnknown)) return;
     // The original authenticated editor may acknowledge after the request's socket deadline.
     // Retain at most one proof on the existing bounded production receipt, never replay the command.
@@ -965,14 +965,20 @@ export async function startDesktopAutomation(options: {
       persistent = Boolean(stream);
       const identity = { sessionId, protocol: DESKTOP_AUTOMATION_PROTOCOL, appVersion: options.appVersion };
       input = Buffer.alloc(0);
+      const authenticated = stream?.timings ? performance.now() : undefined;
       let dispatched: number | undefined;
+      let rendererReceipt: number | undefined;
       const reply = (result: DesktopAutomationResult) => {
         activeRequestId = undefined;
         if (socket.destroyed) return;
         if (!stream) { socket.end(`${JSON.stringify(result)}\n`); return; }
         const now = performance.now();
-        const timing = stream.timings ? { mainMs: now - received,
-          ...(dispatched === undefined ? {} : { beforeRendererMs: dispatched - received, rendererRoundTripMs: now - dispatched }) } : undefined;
+        const timing = authenticated === undefined ? undefined : {
+          mainMs: now - received, mainAuthenticateMs: authenticated - received,
+          ...(dispatched === undefined ? {} : { beforeRendererMs: dispatched - received, mainDispatchMs: dispatched - authenticated,
+            ...(rendererReceipt === undefined ? { rendererAwaitMs: now - dispatched } :
+              { rendererRoundTripMs: rendererReceipt - dispatched, mainReceiptMs: now - rendererReceipt }) }),
+        };
         socket.write(`${JSON.stringify({ id: stream.id, result, ...(timing ? { timing } : {}) })}\n`, error => {
           if (error || socket.destroyed) { socket.destroy(); return; }
           socket.on('data', parseLine);
@@ -1548,7 +1554,8 @@ export async function startDesktopAutomation(options: {
               : failure('TIMEOUT', 'The editor did not complete this request in time.')), timeoutMs);
         activeRequestId = requestId;
         pending.set(requestId, { socket, timer, deadlineMs, senderId: target.webContents.id,
-          onComplete: result => {
+          onComplete: (result, fromRenderer) => {
+            if (fromRenderer && authenticated !== undefined) rendererReceipt = performance.now();
             if (!projectResult) { reply(result); return; }
             void Promise.resolve().then(() => projectResult(result)).then(reply,
               () => reply(failure('COMMAND_FAILED', 'Could not prepare the requested formal receipt.')));
