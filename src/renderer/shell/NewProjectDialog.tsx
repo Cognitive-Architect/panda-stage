@@ -1,7 +1,7 @@
 import type { ProjectTemplateSummary } from '../../shared/project-api';
 import { useEffect, useRef } from 'react';
 import { Button } from '../ui';
-import { trapDialogTabKey } from '../ui/dialogFocus';
+import { isTopmostModalElement, trapDialogTabKey } from '../ui/dialogFocus';
 import { validateNewProjectInput } from './projectCreateFlow';
 
 export interface NewProjectDialogProps {
@@ -66,6 +66,7 @@ export function NewProjectDialog({
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
       if (event.key !== 'Escape') return;
+      if (!isTopmostModalElement(dialogRef.current)) return;
       event.preventDefault();
       event.stopPropagation();
       if (!busy) onCancel();

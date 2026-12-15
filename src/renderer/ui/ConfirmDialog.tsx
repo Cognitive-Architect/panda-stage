@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { Button } from './Button';
-import { trapDialogTabKey } from './dialogFocus';
+import {
+  focusableDialogControls,
+  trapDialogTabKey,
+} from './dialogFocus';
 
 export interface ConfirmDialogOptions {
   title: string;
@@ -13,9 +16,43 @@ export interface ConfirmDialogOptions {
   busy?: boolean;
 }
 
+export type ConfirmCancelReason = 'cancel' | 'escape' | 'superseded' | 'unmounted';
+
+export type ConfirmDialogResult =
+  | { confirmed: true; reason: 'confirm' }
+  | { confirmed: false; reason: ConfirmCancelReason };
+
+type ConfirmOutcome = 'confirm' | 'cancel' | 'escape';
+
 interface PendingConfirm extends ConfirmDialogOptions {
+  id: number;
   opener: HTMLElement | null;
-  resolve(confirmed: boolean): void;
+  resolve(result: ConfirmDialogResult): void;
+}
+
+interface ConfirmStackEntry {
+  id: number;
+}
+
+const confirmStack: ConfirmStackEntry[] = [];
+
+function isTopmostConfirm(entry: ConfirmStackEntry): boolean {
+  return confirmStack[confirmStack.length - 1] === entry;
+}
+
+function focusElementSafely(element: HTMLElement | null): boolean {
+  if (!element || !element.isConnected) return false;
+  if (element.closest('[inert], [hidden]')) return false;
+  if ('disabled' in element && (element as HTMLButtonElement).disabled) return false;
+  element.focus();
+  return document.activeElement === element;
+}
+
+function focusDialogControl(container: HTMLElement | null): void {
+  if (!container) return;
+  const first = focusableDialogControls(container)[0];
+  if (focusElementSafely(first ?? container)) return;
+  container.focus?.();
 }
 
 function ConfirmDialogView({
@@ -27,36 +64,106 @@ function ConfirmDialogView({
   status,
   busy = false,
   opener,
+  requestId,
   onSettle,
 }: ConfirmDialogOptions & {
   opener: HTMLElement | null;
-  onSettle(confirmed: boolean): void;
+  requestId: number;
+  onSettle(outcome: ConfirmOutcome): void;
 }) {
   const titleId = useId();
   const descriptionId = useId();
+  const overlayRef = useRef<HTMLDivElement>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
   const returnFocusRef = useRef<HTMLElement | null>(opener);
+  const settleRef = useRef(onSettle);
+  settleRef.current = onSettle;
+  const busyRef = useRef(busy);
+  busyRef.current = busy;
 
   useEffect(() => {
-    const target = returnFocusRef.current;
-    return () => {
-      if (target?.isConnected) target.focus();
+    const overlay = overlayRef.current;
+    const dialog = dialogRef.current;
+    if (!overlay || !dialog) return undefined;
+    const entry: ConfirmStackEntry = { id: requestId };
+    confirmStack.push(entry);
+
+    // Isolate the application behind the confirm dialog without discarding
+    // inert markers owned by an outer modal. Only restore what this dialog set.
+    const disabledSiblings: HTMLElement[] = [];
+    for (const child of Array.from(document.body.children)) {
+      if (!(child instanceof HTMLElement) || child === overlay) continue;
+      if (!child.hasAttribute('inert')) {
+        child.setAttribute('inert', '');
+        disabledSiblings.push(child);
+      }
+    }
+
+    const initial = document.activeElement;
+    if (!(initial instanceof Node) || !dialog.contains(initial)) {
+      focusDialogControl(dialog);
+      if (!(document.activeElement instanceof Node) || !dialog.contains(document.activeElement)) {
+        dialog.focus();
+      }
+    }
+
+    const onFocusIn = (event: FocusEvent): void => {
+      if (!isTopmostConfirm(entry)) return;
+      const target = event.target;
+      if (target instanceof Node && dialog.contains(target)) return;
+      focusDialogControl(dialog);
+      if (!(document.activeElement instanceof Node) || !dialog.contains(document.activeElement)) {
+        dialog.focus();
+      }
     };
-  }, []);
 
-  useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
+      if (!isTopmostConfirm(entry)) return;
+      if (event.key === 'Tab') {
+        trapDialogTabKey(dialog, event);
+        event.stopPropagation();
+        return;
+      }
       if (event.key !== 'Escape') return;
       event.preventDefault();
-      event.stopPropagation();
-      if (!busy) onSettle(false);
+      event.stopImmediatePropagation();
+      if (!busyRef.current) settleRef.current('escape');
     };
+
+    document.addEventListener('focusin', onFocusIn, true);
     window.addEventListener('keydown', onKeyDown, true);
-    return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [busy, onSettle]);
+
+    return () => {
+      document.removeEventListener('focusin', onFocusIn, true);
+      window.removeEventListener('keydown', onKeyDown, true);
+      const index = confirmStack.indexOf(entry);
+      if (index >= 0) confirmStack.splice(index, 1);
+      for (const sibling of disabledSiblings) sibling.removeAttribute('inert');
+
+      const target = returnFocusRef.current;
+      if (focusElementSafely(target)) return;
+      const remainingTop = confirmStack[confirmStack.length - 1];
+      if (remainingTop) {
+        const remainingDialogs = Array.from(
+          document.querySelectorAll<HTMLElement>('[data-testid="confirm-dialog"]'),
+        );
+        const nextDialog = remainingDialogs.find((candidate) =>
+          !candidate.closest('[inert], [hidden]'),
+        );
+        if (nextDialog) {
+          focusDialogControl(nextDialog);
+          return;
+        }
+      }
+      const fallbackModal = Array.from(
+        document.querySelectorAll<HTMLElement>('[aria-modal="true"]'),
+      ).find((candidate) => !candidate.closest('[inert], [hidden]'));
+      if (fallbackModal) focusDialogControl(fallbackModal);
+    };
+  }, [requestId]);
 
   return createPortal(
-    <div className="ui-confirm-overlay" data-testid="confirm-dialog-overlay">
+    <div className="ui-confirm-overlay" data-testid="confirm-dialog-overlay" ref={overlayRef}>
       <div
         aria-describedby={description ? descriptionId : undefined}
         aria-labelledby={titleId}
@@ -66,6 +173,7 @@ function ConfirmDialogView({
         onKeyDown={(event) => trapDialogTabKey(dialogRef.current, event.nativeEvent)}
         ref={dialogRef}
         role="dialog"
+        tabIndex={-1}
       >
         <h3 id={titleId}>{title}</h3>
         {description ? <div className="ui-confirm-description" id={descriptionId}>{description}</div> : null}
@@ -75,7 +183,7 @@ function ConfirmDialogView({
             autoFocus
             data-testid="confirm-dialog-cancel"
             disabled={busy}
-            onClick={() => onSettle(false)}
+            onClick={() => settleRef.current('cancel')}
             variant="secondary"
           >
             {cancelLabel}
@@ -83,7 +191,7 @@ function ConfirmDialogView({
           <Button
             data-testid="confirm-dialog-confirm"
             disabled={busy}
-            onClick={() => onSettle(true)}
+            onClick={() => settleRef.current('confirm')}
             variant={danger ? 'danger' : 'primary'}
           >
             {confirmLabel}
@@ -99,35 +207,79 @@ function ConfirmDialogView({
  * One shared async confirmation for ordinary in-app business actions. The
  * caller keeps its own project instance/object checks after awaiting, while
  * this hook only owns consistent modal presentation, focus and Escape.
+ *
+ * A newer request supersedes the previous one (which settles as
+ * `superseded`), and unmount settles any pending request as `unmounted`.
+ * Each request settles at most once, outside React state updaters.
  */
 export function useConfirmDialog(): {
   requestConfirm(options: ConfirmDialogOptions): Promise<boolean>;
+  requestConfirmResult(options: ConfirmDialogOptions): Promise<ConfirmDialogResult>;
   confirmDialog: ReactNode;
 } {
   const [pending, setPending] = useState<PendingConfirm | null>(null);
+  const pendingRef = useRef<PendingConfirm | null>(null);
+  const sequenceRef = useRef(0);
 
-  const requestConfirm = useCallback((options: ConfirmDialogOptions): Promise<boolean> =>
-    new Promise<boolean>((resolve) => {
-      setPending({
-        ...options,
-        opener: document.activeElement instanceof HTMLElement ? document.activeElement : null,
-        resolve,
-      });
-    }), []);
-
-  const onSettle = useCallback((confirmed: boolean): void => {
-    setPending((current) => {
-      if (current) current.resolve(confirmed);
-      return null;
-    });
+  const settle = useCallback((id: number, outcome: ConfirmOutcome): void => {
+    const current = pendingRef.current;
+    if (!current || current.id !== id) return;
+    pendingRef.current = null;
+    current.resolve(
+      outcome === 'confirm'
+        ? { confirmed: true, reason: 'confirm' }
+        : { confirmed: false, reason: outcome },
+    );
+    setPending((previous) => (previous && previous.id === id ? null : previous));
   }, []);
+
+  const requestConfirmResult = useCallback(
+    (options: ConfirmDialogOptions): Promise<ConfirmDialogResult> =>
+      new Promise<ConfirmDialogResult>((resolve) => {
+        const previous = pendingRef.current;
+        if (previous) {
+          pendingRef.current = null;
+          previous.resolve({ confirmed: false, reason: 'superseded' });
+        }
+        const id = sequenceRef.current + 1;
+        sequenceRef.current = id;
+        const entry: PendingConfirm = {
+          ...options,
+          id,
+          opener: document.activeElement instanceof HTMLElement ? document.activeElement : null,
+          resolve,
+        };
+        pendingRef.current = entry;
+        setPending(entry);
+      }),
+    [],
+  );
+
+  const requestConfirm = useCallback(
+    (options: ConfirmDialogOptions): Promise<boolean> =>
+      requestConfirmResult(options).then((result) => result.confirmed),
+    [requestConfirmResult],
+  );
+
+  useEffect(
+    () => () => {
+      const current = pendingRef.current;
+      if (!current) return;
+      pendingRef.current = null;
+      current.resolve({ confirmed: false, reason: 'unmounted' });
+    },
+    [],
+  );
 
   return {
     requestConfirm,
+    requestConfirmResult,
     confirmDialog: pending ? (
       <ConfirmDialogView
+        key={pending.id}
         {...pending}
-        onSettle={onSettle}
+        requestId={pending.id}
+        onSettle={(outcome) => settle(pending.id, outcome)}
       />
     ) : null,
   };

@@ -222,7 +222,7 @@ export function AutoScenePanel({
   onDraftPresence,
 }: AutoScenePanelProps): React.JSX.Element {
   const project = snapshot?.project ?? null;
-  const { requestConfirm, confirmDialog } = useConfirmDialog();
+  const { requestConfirmResult, confirmDialog } = useConfirmDialog();
   const latestSnapshotRef = useRef(snapshot);
   latestSnapshotRef.current = snapshot;
   const genesis = useContext(GenesisScriptContext);
@@ -232,6 +232,8 @@ export function AutoScenePanel({
   const mounted = useRef(false);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   const [rawInput, setRawInput] = useState('');
+  const latestRawInputRef = useRef(rawInput);
+  latestRawInputRef.current = rawInput;
   const selectionAfterRebase = useRef<{ field: HTMLTextAreaElement; start: number; end: number } | null>(null);
   useLayoutEffect(() => {
     const selection = selectionAfterRebase.current;
@@ -951,19 +953,35 @@ export function AutoScenePanel({
           const field = event.currentTarget;
           const replace = field.selectionStart === 0 && field.selectionEnd === rawInput.length;
           if (replace && rawInput.trim()) {
-            const target = { projectRoot: snapshot?.projectRoot, projectId: project?.id, rawLength: rawInput.length };
-            void requestConfirm({
+            const target = {
+              projectRoot: snapshot?.projectRoot,
+              projectId: project?.id,
+              rawLength: rawInput.length,
+              openInstanceId: editorProjectStore.getProjectInstanceId(),
+              field,
+            };
+            void requestConfirmResult({
               title: '粘贴剧本',
               description: '以粘贴的剧本替换所有草稿？取消则追加。',
               confirmLabel: '替换草稿',
               cancelLabel: '追加',
               danger: true,
-            }).then((replaceAll) => {
+            }).then((result) => {
               if (!mounted.current) return;
+              if (result.reason !== 'confirm' && result.reason !== 'cancel') return;
               const latest = latestSnapshotRef.current;
-              if (latest?.projectRoot !== target.projectRoot || latest?.project?.id !== target.projectId ||
-                rawInput.length !== target.rawLength) return;
-              if (replaceAll) handleInputChange(pasted, true, field);
+              if (
+                target.openInstanceId === null ||
+                editorProjectStore.getProjectInstanceId() !== target.openInstanceId ||
+                latest?.projectRoot !== target.projectRoot ||
+                latest?.project?.id !== target.projectId ||
+                latestRawInputRef.current.length !== target.rawLength ||
+                !target.field.isConnected
+              ) {
+                setErrorMessage('工程会话或草稿内容已变化，未应用粘贴内容，请重新粘贴。');
+                return;
+              }
+              if (result.reason === 'confirm') handleInputChange(pasted, true, target.field);
               else appendIncomingScript(pasted);
             });
             return;

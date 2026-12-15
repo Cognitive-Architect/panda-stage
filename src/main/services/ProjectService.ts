@@ -60,6 +60,7 @@ export interface ProjectServiceOptions {
 export interface ProjectRevisionSnapshot {
   project: Project;
   revision: number;
+  openInstanceId?: number | null;
 }
 
 export interface ProjectTransaction {
@@ -260,12 +261,39 @@ export class ProjectService {
   }
 
   /** Publish a standalone native Project copy, without saving or switching the source editor. */
+  /** Verify Main still tracks the exact open instance the user asked to copy. */
+  assertOpenInstance(projectRoot: string, request: {
+    projectId: string;
+    openInstanceId: number;
+    revision: number;
+  }): void {
+    const source = this.resolveProjectRoot(projectRoot);
+    const snapshot = this.getCurrentProjectSnapshot?.(source);
+    if (!snapshot) {
+      throw new ProjectServiceError(
+        'PROJECT_SAVE_STALE_REVISION',
+        source,
+        `Cannot copy at ${source}: Main Process has no authoritative open project. Reopen the project and retry.`,
+      );
+    }
+    if (snapshot.project.id !== request.projectId || snapshot.openInstanceId !== request.openInstanceId) {
+      throw new ProjectServiceError(
+        'PROJECT_SAVE_STALE_REVISION',
+        source,
+        `Cannot copy at ${source}: the open project instance changed. Reopen the project and retry.`,
+        { currentProject: ProjectSchema.parse(snapshot.project), currentRevision: snapshot.revision },
+      );
+    }
+    this.assertAuthoritativeSaveSnapshot(source, snapshot.project, request.revision, request.openInstanceId);
+  }
+
   async saveAsCopy(request: {
     projectRoot: string;
     parentDirectory: string;
     projectName: string;
     project: Project;
     revision: number;
+    openInstanceId: number;
   }, assertOpenInstance: () => void): Promise<ProjectDocument> {
     const source = this.resolveProjectRoot(request.projectRoot);
     const [realSource, realParent] = await Promise.all([realpath(source), realpath(request.parentDirectory)]);
@@ -279,7 +307,13 @@ export class ProjectService {
         const project = ProjectSchema.parse(request.project);
         const check = () => {
           assertOpenInstance();
-          if (this.getCurrentProjectSnapshot) this.assertAuthoritativeSaveSnapshot(source, project, request.revision);
+          if (this.getCurrentProjectSnapshot) {
+            this.assertOpenInstance(source, {
+              projectId: project.id,
+              openInstanceId: request.openInstanceId,
+              revision: request.revision,
+            });
+          }
         };
         check();
         return await this.writeNewProject(destination, () => this.createCopySnapshot(project, request.projectName),
@@ -461,6 +495,7 @@ export class ProjectService {
     projectRoot: string,
     project: Project,
     revision: number,
+    expectedOpenInstanceId?: number,
   ): void {
     const snapshot = this.getCurrentProjectSnapshot?.(projectRoot);
     if (!snapshot) {
@@ -483,6 +518,8 @@ export class ProjectService {
       );
     }
     if (
+      (expectedOpenInstanceId !== undefined &&
+        snapshot.openInstanceId !== expectedOpenInstanceId) ||
       snapshot.revision !== revision ||
       !projectsEqual(currentProject, project)
     ) {

@@ -11,7 +11,7 @@ import {
 } from 'react';
 import { createPortal } from 'react-dom';
 import { ArrowLeft, Eye, EyeOff, Minus, MoreHorizontal, Pencil, Play, Plus, RefreshCw, RotateCcw, Square, X } from 'lucide-react';
-import { DecorativeIcon } from '../../ui';
+import { DecorativeIcon, useConfirmDialog } from '../../ui';
 import { CharacterBoneControl } from '../properties/CharacterBoneControl';
 import { CharacterVectorSkinControl } from '../properties/CharacterVectorSkinControl';
 import {
@@ -131,7 +131,6 @@ import { AdaptiveCharacterManagement } from './AdaptiveCharacterManagement';
 import { CharacterActionLibrary } from './CharacterActionLibrary';
 import { placeCharacterInCurrentShot } from './placeCharacterInCurrentShot';
 import type {
-  AdaptivePartsAssemblyActionResult,
   AdaptivePartsAssemblyActionsRef,
 } from './CharacterManager';
 import { characterStore } from '../../stores/characterStore';
@@ -999,6 +998,51 @@ function AdaptivePartsAssemblyWorkbench({
 }): React.JSX.Element {
   const { project, projectRoot } = projectSnapshot;
   const professionalOrigin = session.workspace === 'professional';
+  const { requestConfirm, confirmDialog } = useConfirmDialog();
+  const latestAssemblyRef = useRef({ projectSnapshot, session });
+  latestAssemblyRef.current = { projectSnapshot, session };
+  const adaptiveSessionTarget = {
+    projectRoot,
+    projectId: project.id,
+    sessionId: session.sessionId,
+    generation: session.generation,
+    characterId: session.characterId,
+  };
+  const isSameAdaptiveSession = (target: typeof adaptiveSessionTarget): boolean => {
+    const live = characterAssemblySessionStore.getSnapshot();
+    const latest = latestAssemblyRef.current;
+    return Boolean(
+      live &&
+      live.kind === 'adaptive-parts' &&
+      live.projectRoot === target.projectRoot &&
+      live.projectId === target.projectId &&
+      live.sessionId === target.sessionId &&
+      live.generation === target.generation &&
+      live.characterId === target.characterId &&
+      latest.projectSnapshot.projectRoot === target.projectRoot &&
+      latest.projectSnapshot.project.id === target.projectId &&
+      latest.projectSnapshot.project.characters.some(
+        (character) => character.id === target.characterId,
+      ),
+    );
+  };
+  const discardWithConfirm = (description: string, confirmLabel: string): void => {
+    const target = adaptiveSessionTarget;
+    void (async () => {
+      const confirmed = await requestConfirm({
+        title: '放弃组装更改',
+        description,
+        confirmLabel,
+        danger: true,
+      });
+      if (!confirmed) return;
+      if (!isSameAdaptiveSession(target)) {
+        setMessage('组装草稿已变化，请重新确认。');
+        return;
+      }
+      activeHandle()?.cancel();
+    })();
+  };
   const currentShotId = useSyncExternalStore(
     shotStore.subscribe,
     shotStore.getCurrentShotId,
@@ -1580,6 +1624,22 @@ function AdaptivePartsAssemblyWorkbench({
       setMessage('');
     }
   };
+  const applyRemovePart = (partId: string): void => {
+    const result = setDefinition((definition) =>
+      removeAdaptivePartFromDefinition(definition, partId),
+    );
+    if (result.ok) {
+      setNumericDrafts((drafts) => {
+        if (!(partId in drafts)) return drafts;
+        const next = { ...drafts };
+        delete next[partId];
+        return next;
+      });
+      delete numericInitialValuesRef.current[partId];
+      setReplacingPartId((currentPartId) => (currentPartId === partId ? null : currentPartId));
+      setMessage('');
+    }
+  };
   const removePart = (partId: string): void => {
     const current = activeHandle()?.getSnapshot()?.draft;
     if (!current) {
@@ -1607,28 +1667,24 @@ function AdaptivePartsAssemblyWorkbench({
         hasCharacterFaceTimelineEvents(project, session.characterId)
         ? '脸位也会解除，已有表情和嘴型事件将暂停播放，重新绑定后恢复。'
         : '';
-      if (
-        !window.confirm(
-          `${scope}从角色移除后，应用更改将同步清理相关动画轨道与部件挂接，不会删除源素材。${faceImpact}确认移除？`,
-        )
-      ) {
-        return;
-      }
+      const target = adaptiveSessionTarget;
+      void (async () => {
+        const confirmed = await requestConfirm({
+          title: '移除零件',
+          description: `${scope}从角色移除后，应用更改将同步清理相关动画轨道与部件挂接，不会删除源素材。${faceImpact}确认移除？`,
+          confirmLabel: '移除零件',
+          danger: true,
+        });
+        if (!confirmed) return;
+        if (!isSameAdaptiveSession(target)) {
+          setMessage('组装草稿已变化，请重新确认移除。');
+          return;
+        }
+        applyRemovePart(partId);
+      })();
+      return;
     }
-    const result = setDefinition((definition) =>
-      removeAdaptivePartFromDefinition(definition, partId),
-    );
-    if (result.ok) {
-      setNumericDrafts((drafts) => {
-        if (!(partId in drafts)) return drafts;
-        const next = { ...drafts };
-        delete next[partId];
-        return next;
-      });
-      delete numericInitialValuesRef.current[partId];
-      setReplacingPartId((currentPartId) => (currentPartId === partId ? null : currentPartId));
-      setMessage('');
-    }
+    applyRemovePart(partId);
   };
   const runImmediateCharacterMutation = (mutate: () => void): boolean => {
     if (hasPendingChanges) {
@@ -1646,15 +1702,36 @@ function AdaptivePartsAssemblyWorkbench({
   };
   const toggleFaceTargetPart = (partId: string): void => {
     if (activeFaceBinding?.targetPartId === partId) {
-      runImmediateCharacterMutation(() => {
-        if (
-          hasCharacterFaceTimelineEvents(project, session.characterId) &&
-          !window.confirm('解绑后，已有表情和嘴型事件将暂停播放，重新绑定后恢复。确认解绑？')
-        ) return;
-        characterStore.setAdaptivePartsFaceBinding(session.characterId, null);
-        setPreviewExpressionId(undefined);
-        if (inspectorContext === 'face') setInspectorContext('part');
-      });
+      const unbind = (): void => {
+        runImmediateCharacterMutation(() => {
+          characterStore.setAdaptivePartsFaceBinding(session.characterId, null);
+          setPreviewExpressionId(undefined);
+          if (inspectorContext === 'face') setInspectorContext('part');
+        });
+      };
+      if (!hasCharacterFaceTimelineEvents(project, session.characterId)) {
+        unbind();
+        return;
+      }
+      if (hasPendingChanges) {
+        setMessage('请先应用或取消零件组装更改。');
+        return;
+      }
+      const target = adaptiveSessionTarget;
+      void (async () => {
+        const confirmed = await requestConfirm({
+          title: '解除脸部绑定',
+          description: '解绑后，已有表情和嘴型事件将暂停播放，重新绑定后恢复。确认解绑？',
+          confirmLabel: '确认解绑',
+          danger: true,
+        });
+        if (!confirmed) return;
+        if (!isSameAdaptiveSession(target)) {
+          setMessage('角色组装状态已变化，请重新确认解绑。');
+          return;
+        }
+        unbind();
+      })();
       return;
     }
     runImmediateCharacterMutation(() => {
@@ -2403,65 +2480,86 @@ function AdaptivePartsAssemblyWorkbench({
     }
   };
   const cancelDraft = (): void => {
-    if (isCharacterAssemblyPending(project, session) &&
-      !window.confirm('组装更改尚未应用，取消将放弃这些更改。继续吗？')) return;
-    activeHandle()?.cancel();
+    if (!isCharacterAssemblyPending(project, session)) {
+      activeHandle()?.cancel();
+      return;
+    }
+    discardWithConfirm('组装更改尚未应用，取消将放弃这些更改。继续吗？', '放弃更改');
   };
   const returnToCharacterList = (): void => {
     if (professionalOrigin) {
-      if (
-        isCharacterAssemblyPending(project, session) &&
-        !window.confirm('组装更改尚未应用，返回将放弃这些更改。继续吗？')
-      ) return;
-      activeHandle()?.cancel();
+      if (isCharacterAssemblyPending(project, session)) {
+        discardWithConfirm('组装更改尚未应用，返回将放弃这些更改。继续吗？', '放弃并返回');
+      } else {
+        activeHandle()?.cancel();
+      }
       return;
     }
     const result = adaptivePartsActionsRef?.current?.backToCharacterList();
     if (result !== undefined) return;
     if (adaptivePartsActionsRef) {
-      if (
-        isCharacterAssemblyPending(project, session) &&
-        !window.confirm('组装更改尚未应用，返回将放弃这些更改。继续吗？')
-      ) {
-        return;
+      if (isCharacterAssemblyPending(project, session)) {
+        discardWithConfirm('组装更改尚未应用，返回将放弃这些更改。继续吗？', '放弃并返回');
+      } else {
+        activeHandle()?.cancel();
       }
-      activeHandle()?.cancel();
       return;
     }
     setMessage('\u8fd4\u56de\u89d2\u8272\u5217\u8868\u64cd\u4f5c\u4e0d\u53ef\u7528\uff0c\u8bf7\u91cd\u65b0\u6253\u5f00\u89d2\u8272\u3002');
   };
-  const fallbackJoinCurrentShot = (): AdaptivePartsAssemblyActionResult => {
-    let joinMessage = '';
-    const joined = placeCharacterInCurrentShot({
-      characterId: session.characterId,
-      getCurrentCharacterId: () => session.characterId,
-      defaultTransformPending: false,
-      leaveAssembly: () =>
-        !isCharacterAssemblyPending(project, session) ||
-        window.confirm('组装更改尚未应用，加入镜头前将放弃这些更改。继续吗？'),
-      reportStatus: (nextMessage) => {
-        joinMessage = nextMessage;
-        setMessage(nextMessage);
-      },
-    });
-    if (!joined) return { ok: false, ...(joinMessage ? { message: joinMessage } : {}) };
-    activeHandle()?.cancel();
-    return { ok: true };
-  };
   const joinCurrentShot = (): void => {
-    const joinAction =
-      adaptivePartsActionsRef?.current?.joinCurrentShot ??
-      (adaptivePartsActionsRef ? fallbackJoinCurrentShot : undefined);
-    if (!joinAction) {
-      setMessage('\u52a0\u5165\u955c\u5934\u64cd\u4f5c\u4e0d\u53ef\u7528\uff0c\u8bf7\u8fd4\u56de\u89d2\u8272\u5217\u8868\u540e\u91cd\u8bd5\u3002');
+    if (adaptivePartsActionsRef?.current) {
+      void Promise.resolve(adaptivePartsActionsRef.current.joinCurrentShot()).then((result) => {
+        if (!result?.ok) {
+          if (result?.message) setMessage(result.message);
+          return;
+        }
+        setMessage('');
+      });
       return;
     }
-    const result = joinAction();
-    if (!result?.ok) {
-      if (result?.message) setMessage(result.message);
+    if (!adaptivePartsActionsRef || !adaptivePartsActionsRef.current) {
+      const place = (): void => {
+        let joinMessage = '';
+        const joined = placeCharacterInCurrentShot({
+          characterId: session.characterId,
+          getCurrentCharacterId: () => session.characterId,
+          defaultTransformPending: false,
+          leaveAssembly: () => true,
+          reportStatus: (nextMessage) => {
+            joinMessage = nextMessage;
+            setMessage(nextMessage);
+          },
+        });
+        if (!joined) {
+          if (joinMessage) setMessage(joinMessage);
+          return;
+        }
+        activeHandle()?.cancel();
+        setMessage('');
+      };
+      if (!isCharacterAssemblyPending(project, session)) {
+        place();
+        return;
+      }
+      const target = adaptiveSessionTarget;
+      void (async () => {
+        const confirmed = await requestConfirm({
+          title: '放弃组装更改',
+          description: '组装更改尚未应用，加入镜头前将放弃这些更改。继续吗？',
+          confirmLabel: '放弃并加入镜头',
+          danger: true,
+        });
+        if (!confirmed) return;
+        if (!isSameAdaptiveSession(target)) {
+          setMessage('组装草稿已变化，请重新确认加入镜头。');
+          return;
+        }
+        place();
+      })();
       return;
     }
-    setMessage('');
+    setMessage('\u52a0\u5165\u955c\u5934\u64cd\u4f5c\u4e0d\u53ef\u7528\uff0c\u8bf7\u8fd4\u56de\u89d2\u8272\u5217\u8868\u540e\u91cd\u8bd5\u3002');
   };
   const renderAdaptiveAdjustmentField = (
     field: AdaptiveAdjustmentField,
@@ -3481,12 +3579,46 @@ function AdaptivePartsAssemblyWorkbench({
                 <AdaptiveCharacterManagement
                   key={JSON.stringify([assemblyCharacter.id, assemblyCharacter.name, assemblyCharacter.defaultScale, assemblyCharacter.defaultFlipX])}
                   character={assemblyCharacter}
-                  onManage={(action) => {
+                  onManage={async (action) => {
                     if (!professionalOrigin && adaptivePartsActionsRef.current) {
                       return adaptivePartsActionsRef.current.manage(action);
                     }
                     if (isCharacterAssemblyPending(project, session)) {
                       return { ok: false, message: '请先应用或取消零件组装更改。' };
+                    }
+                    if (action.kind === 'delete') {
+                      const target = {
+                        ...adaptiveSessionTarget,
+                        name: assemblyCharacter.name,
+                      };
+                      const confirmed = await requestConfirm({
+                        title: '删除角色',
+                        description: `确认删除角色“${assemblyCharacter.name}”？`,
+                        confirmLabel: '删除角色',
+                        danger: true,
+                      });
+                      if (!confirmed) return { ok: false };
+                      const latest = latestAssemblyRef.current;
+                      if (
+                        !isSameAdaptiveSession(target) ||
+                        isCharacterAssemblyPending(latest.projectSnapshot.project, latest.session) ||
+                        latest.projectSnapshot.project.characters.find(
+                          (character) => character.id === target.characterId,
+                        )?.name !== target.name
+                      ) {
+                        return { ok: false, message: '角色或工程会话已变化，请重新确认删除。' };
+                      }
+                      try {
+                        characterStore.deleteCharacter(assemblyCharacter.id);
+                        activeHandle()?.cancel();
+                        setMessage('');
+                        return { ok: true };
+                      } catch (error) {
+                        return {
+                          ok: false,
+                          message: error instanceof Error ? error.message : '角色操作失败。',
+                        };
+                      }
                     }
                     try {
                       switch (action.kind) {
@@ -3500,14 +3632,6 @@ function AdaptivePartsAssemblyWorkbench({
                             action.flipX,
                           );
                           break;
-                        case 'delete': {
-                          if (!window.confirm(`确认删除角色“${assemblyCharacter.name}”？`)) {
-                            return { ok: false };
-                          }
-                          characterStore.deleteCharacter(assemblyCharacter.id);
-                          activeHandle()?.cancel();
-                          break;
-                        }
                       }
                       setMessage('');
                       return { ok: true };
@@ -3774,6 +3898,7 @@ function AdaptivePartsAssemblyWorkbench({
           title={expressionSwapRequest.title}
         />
       ) : null}
+      {confirmDialog}
     </section>
   );
 }

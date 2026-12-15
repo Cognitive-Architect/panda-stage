@@ -374,7 +374,7 @@ export interface CharacterEditorProps {
   onSetMouthOpenAsset: (assetId: string | null) => void;
   assemblyDraft?: CompositeCharacterDefinition | null;
   onOpenAssembly?: () => boolean;
-  onLeaveAssembly?: () => boolean;
+  onLeaveAssembly?: () => boolean | Promise<boolean>;
   onSetAssemblyHeadAsset?: (assetId: string | null) => void;
   assemblyEditTarget?: CharacterAssemblyEditTarget;
   onSelectAssemblyEditTarget?: (target: CharacterAssemblyEditTarget) => void;
@@ -810,10 +810,16 @@ export function CharacterEditor({
     if (
       hasAssemblyWorkbench &&
       activeWorkspace === 'assembly' &&
-      nextWorkspace !== 'assembly' &&
-      !onLeaveAssembly()
+      nextWorkspace !== 'assembly'
     ) {
-      return;
+      const decision = onLeaveAssembly();
+      if (decision === false) return;
+      if (decision instanceof Promise) {
+        void decision.then((allowed) => {
+          if (allowed) setActiveWorkspace(nextWorkspace);
+        });
+        return;
+      }
     }
     if (
       hasAssemblyWorkbench &&

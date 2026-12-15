@@ -6,6 +6,7 @@ import {
   assertCharacterAppearanceConfirmed, characterAppearanceSlots, planCharacterAppearance, type CharacterAppearanceInput,
 } from '../../../domain/services/CharacterAppearanceService';
 import { promoteGenesisActor } from '../../../domain/services/GenesisActorService';
+import { useConfirmDialog } from '../../ui';
 import type { CreateGenesisActor } from './createGenesisActor';
 import {
   useContext,
@@ -205,9 +206,9 @@ export type AdaptiveCharacterManagementAction =
   | { kind: 'delete' };
 
 export interface AdaptivePartsAssemblyActions {
-  backToCharacterList: () => boolean;
-  joinCurrentShot: () => AdaptivePartsAssemblyActionResult;
-  manage: (action: AdaptiveCharacterManagementAction) => AdaptivePartsAssemblyActionResult;
+  backToCharacterList: () => boolean | Promise<boolean>;
+  joinCurrentShot: () => AdaptivePartsAssemblyActionResult | Promise<AdaptivePartsAssemblyActionResult>;
+  manage: (action: AdaptiveCharacterManagementAction) => AdaptivePartsAssemblyActionResult | Promise<AdaptivePartsAssemblyActionResult>;
 }
 
 export interface AdaptivePartsAssemblyActionsRef {
@@ -251,6 +252,7 @@ export function CharacterManager({
   onConsumeExternalCreatedCharacter,
   onStartFlaCharacterImport,
 }: CharacterManagerProps): React.JSX.Element {
+  const { requestConfirm, confirmDialog } = useConfirmDialog();
   const floatTarget = useContext(CharacterFloatHost)?.target;
   const service = useMemo(() => new CharacterService(), []);
   const project = snapshot?.project ?? null;
@@ -657,15 +659,87 @@ export function CharacterManager({
    * One dirty-exit contract for every route that truly leaves the assembly
    * context. Clean leaves immediately; dirty asks before discarding.
    */
-  const confirmAssemblyDiscard = (): boolean => {
-    // Clean exits must not raise a prompt, so never call confirm() first.
+  const latestAssemblyStateRef = useRef({
+    assemblyPending,
+    editAssemblySnapshot,
+    projectRoot: snapshot?.projectRoot ?? null,
+    projectId: snapshot?.project.id ?? null,
+  });
+  latestAssemblyStateRef.current = {
+    assemblyPending,
+    editAssemblySnapshot,
+    projectRoot: snapshot?.projectRoot ?? null,
+    projectId: snapshot?.project.id ?? null,
+  };
+  const assemblySessionTarget = () => ({
+    projectRoot: snapshot?.projectRoot ?? null,
+    projectId: snapshot?.project.id ?? null,
+    instanceId: editorProjectStore.getProjectInstanceId(),
+    sessionId: editAssemblySnapshot?.sessionId ?? null,
+    generation: editAssemblySnapshot?.generation ?? null,
+    characterId: editAssemblySnapshot?.characterId ?? null,
+  });
+  const isSameAssemblyTarget = (
+    target: ReturnType<typeof assemblySessionTarget>,
+  ): boolean => {
+    if (
+      target.projectRoot === null ||
+      target.projectId === null ||
+      target.instanceId === null ||
+      target.sessionId === null ||
+      target.generation === null ||
+      target.characterId === null
+    ) {
+      return false;
+    }
+    const live = characterAssemblySessionStore.getSnapshot();
+    const liveProject = editorProjectStore.getSnapshot();
+    if (
+      !live ||
+      isCharacterCreationSnapshot(live) ||
+      live.sessionId !== target.sessionId ||
+      live.generation !== target.generation ||
+      live.projectRoot !== target.projectRoot ||
+      live.projectId !== target.projectId ||
+      live.characterId !== target.characterId ||
+      !liveProject ||
+      liveProject.projectRoot !== target.projectRoot ||
+      liveProject.project.id !== target.projectId ||
+      editorProjectStore.getProjectInstanceId() !== target.instanceId
+    ) {
+      return false;
+    }
+    return isCharacterAssemblyPending(liveProject.project, live);
+  };
+  const confirmAssemblyDiscard = async (): Promise<boolean> => {
+    // Clean exits must not raise a prompt, so never open a dialog first.
     if (!assemblyPending) return true;
+    const target = assemblySessionTarget();
+    const confirmed = await requestConfirm({
+      title: '放弃未应用的组装更改',
+      description: ASSEMBLY_DISCARD_CONFIRM_MESSAGE,
+      confirmLabel: '放弃并离开',
+      danger: true,
+    });
+    if (!confirmed) return false;
+    if (!isSameAssemblyTarget(target)) return false;
     return (
-      resolveAssemblyExitDecision(
-        true,
-        window.confirm(ASSEMBLY_DISCARD_CONFIRM_MESSAGE),
-      ) === 'leave'
+      resolveAssemblyExitDecision(true, true) === 'leave'
     );
+  };
+  const leaveAssemblyAsync = async (): Promise<boolean> => {
+    if (!editAssemblySnapshot) return true;
+    if (assemblyPending) {
+      if (!(await confirmAssemblyDiscard())) return false;
+    }
+    discardAssemblySession();
+    return true;
+  };
+  const leaveAssemblySync = (): boolean => {
+    if (!editAssemblySnapshot) return true;
+    if (assemblyPending) return false;
+    discardAssemblySession();
+    return true;
   };
 
   const discardAssemblySession = (
@@ -693,43 +767,63 @@ export function CharacterManager({
     setStatus('');
   };
 
-  const leaveAssembly = (): boolean => {
-    if (!editAssemblySnapshot) return true;
-    if (!confirmAssemblyDiscard()) return false;
-    discardAssemblySession();
-    return true;
-  };
-
-  const joinAdaptivePartsCurrentShot = (): AdaptivePartsAssemblyActionResult => {
+  const joinAdaptivePartsCurrentShot = (): AdaptivePartsAssemblyActionResult | Promise<AdaptivePartsAssemblyActionResult> => {
     const activeSession = characterAssemblySessionStore.getSnapshot();
     const targetCharacterId =
       activeSession?.kind === 'adaptive-parts'
         ? activeSession.characterId
         : selectedCharacterIdRef.current;
-    let message = '';
-    const joined = placeCharacterInCurrentShot({
-      characterId: targetCharacterId,
-      getCurrentCharacterId: () => targetCharacterId,
-      defaultTransformPending: false,
-      // Ask before changing the layer store, but keep the editable assembly
-      // draft alive until placement has succeeded.
-      leaveAssembly: confirmAssemblyDiscard,
-      reportStatus: (nextMessage) => {
-        message = nextMessage;
-        setStatus(nextMessage);
-      },
-    });
-    if (!joined) return { ok: false, ...(message ? { message } : {}) };
-    discardAssemblySession(targetCharacterId ?? undefined);
-    onViewChange('list');
-    return { ok: true };
+    const place = (alreadyConfirmed: boolean): AdaptivePartsAssemblyActionResult => {
+      let message = '';
+      const joined = placeCharacterInCurrentShot({
+        characterId: targetCharacterId,
+        getCurrentCharacterId: () => targetCharacterId,
+        defaultTransformPending: false,
+        // The pending-edit confirmation happens before placement; keep the
+        // editable assembly draft alive until placement itself has succeeded.
+        leaveAssembly: () => {
+          if (alreadyConfirmed) discardAssemblySession(targetCharacterId ?? undefined);
+          return true;
+        },
+        reportStatus: (nextMessage) => {
+          message = nextMessage;
+          setStatus(nextMessage);
+        },
+      });
+      if (!joined) return { ok: false, ...(message ? { message } : {}) };
+      discardAssemblySession(targetCharacterId ?? undefined);
+      onViewChange('list');
+      return { ok: true };
+    };
+    if (!editAssemblySnapshot || !assemblyPending) return place(true);
+    const target = assemblySessionTarget();
+    return (async () => {
+      if (!(await confirmAssemblyDiscard())) return { ok: false };
+      if (!isSameAssemblyTarget(target)) {
+        return { ok: false, message: '组装草稿已变化，请重新确认加入镜头。' };
+      }
+      return place(true);
+    })();
   };
 
   const adaptivePartsActions: AdaptivePartsAssemblyActions = {
     backToCharacterList: () => {
-      if (!leaveAssembly()) return false;
-      onViewChange('list');
-      return true;
+      if (!editAssemblySnapshot) {
+        onViewChange('list');
+        return true;
+      }
+      if (!assemblyPending) {
+        discardAssemblySession();
+        onViewChange('list');
+        return true;
+      }
+      const target = assemblySessionTarget();
+      void (async () => {
+        if (!(await confirmAssemblyDiscard()) || !isSameAssemblyTarget(target)) return;
+        discardAssemblySession();
+        onViewChange('list');
+      })();
+      return false;
     },
     joinCurrentShot: joinAdaptivePartsCurrentShot,
     manage: (action) => {
@@ -758,11 +852,50 @@ export function CharacterManager({
             characterStore.setDefaultTransform(character.id, action.scale, action.flipX);
             break;
           case 'delete': {
-            if (!window.confirm(`确认删除角色“${character.name}”？`)) return { ok: false };
-            const next = characterStore.deleteCharacter(character.id);
-            setSelectedCharacterId(next.characters[0]?.id ?? null);
-            onViewChange('list');
-            break;
+            const target = {
+              projectRoot: current.projectRoot,
+              projectId: current.project.id,
+              instanceId: editorProjectStore.getProjectInstanceId(),
+              characterId: character.id,
+              characterName: character.name,
+              sessionId: active.sessionId,
+              generation: active.generation,
+            };
+            return (async () => {
+              const confirmed = await requestConfirm({
+                title: '删除角色',
+                description: `确认删除角色“${character.name}”？`,
+                confirmLabel: '删除角色',
+                danger: true,
+              });
+              if (!confirmed) return { ok: false };
+              const liveProject = editorProjectStore.getSnapshot();
+              const liveSession = characterAssemblySessionStore.getSnapshot();
+              if (
+                !liveProject ||
+                liveProject.projectRoot !== target.projectRoot ||
+                liveProject.project.id !== target.projectId ||
+                editorProjectStore.getProjectInstanceId() !== target.instanceId ||
+                !liveSession ||
+                liveSession.kind !== 'adaptive-parts' ||
+                liveSession.sessionId !== target.sessionId ||
+                liveSession.generation !== target.generation ||
+                liveProject.project.characters.find(
+                  (candidate) => candidate.id === target.characterId,
+                )?.name !== target.characterName
+              ) {
+                return { ok: false, message: '角色或工程会话已变化，请重新确认删除。' };
+              }
+              try {
+                const next = characterStore.deleteCharacter(target.characterId);
+                setSelectedCharacterId(next.characters[0]?.id ?? null);
+                onViewChange('list');
+                setStatus('');
+                return { ok: true };
+              } catch (error) {
+                return { ok: false, message: describeError(error) };
+              }
+            })();
           }
         }
         setStatus('');
@@ -785,18 +918,49 @@ export function CharacterManager({
   }, [adaptivePartsActionsRef]);
 
   const selectCharacter = (characterId: string): boolean => {
-    if (editAssemblySnapshot && !leaveAssembly()) return false;
+    if (editAssemblySnapshot && assemblyPending) {
+      const target = assemblySessionTarget();
+      void (async () => {
+        if (!(await confirmAssemblyDiscard()) || !isSameAssemblyTarget(target)) return;
+        discardAssemblySession();
+        setSelectedCharacterId(characterId);
+      })();
+      return false;
+    }
+    if (!leaveAssemblySync()) return false;
     setSelectedCharacterId(characterId);
     return true;
   };
 
   const editLibraryCharacter = (characterId: string): boolean => {
     const character = characters.find((candidate) => candidate.id === characterId);
-    if (!character || (editAssemblySnapshot && !leaveAssembly())) return false;
-    if (character.mode === 'adaptive-parts' && !openAssembly(characterId)) return false;
-    setSelectedCharacterId(characterId);
-    if (character.mode !== 'adaptive-parts') onViewChange('detail');
-    return true;
+    if (!character) return false;
+    const openNow = (): boolean => {
+      if (character.mode === 'adaptive-parts' && !openAssembly(characterId)) return false;
+      setSelectedCharacterId(characterId);
+      if (character.mode !== 'adaptive-parts') onViewChange('detail');
+      return true;
+    };
+    if (editAssemblySnapshot && assemblyPending) {
+      const target = assemblySessionTarget();
+      void (async () => {
+        if (!(await confirmAssemblyDiscard()) || !isSameAssemblyTarget(target)) return;
+        const liveCharacter = editorProjectStore.getSnapshot()?.project.characters.find(
+          (candidate) => candidate.id === characterId,
+        );
+        if (!liveCharacter) {
+          setStatus('角色已变化，请重新选择。');
+          return;
+        }
+        discardAssemblySession();
+        if (liveCharacter.mode === 'adaptive-parts' && !openAssembly(characterId)) return;
+        setSelectedCharacterId(characterId);
+        if (liveCharacter.mode !== 'adaptive-parts') onViewChange('detail');
+      })();
+      return false;
+    }
+    if (!leaveAssemblySync()) return false;
+    return openNow();
   };
 
   const genesisPresentation = useRef<symbol | null>(null);
@@ -889,7 +1053,16 @@ export function CharacterManager({
   };
 
   const requestCloseDrawer = (): void => {
-    if (editAssemblySnapshot && !confirmAssemblyDiscard()) return;
+    if (editAssemblySnapshot && assemblyPending) {
+      const target = assemblySessionTarget();
+      void (async () => {
+        if (!(await confirmAssemblyDiscard()) || !isSameAssemblyTarget(target)) return;
+        cancelOwnedSession();
+        onCloseDrawer();
+      })();
+      return;
+    }
+    if (editAssemblySnapshot) discardAssemblySession();
     cancelOwnedSession();
     onCloseDrawer();
   };
@@ -1093,12 +1266,38 @@ export function CharacterManager({
             }}
             onDelete={(characterId) => {
               const target = characters.find((character) => character.id === characterId);
-              if (!target || !window.confirm(`确认删除角色“${target.name}”？被镜头或对白引用时会阻止删除。`)) return;
-              if (editorProjectStore.getSnapshot() !== snapshot) {
-                setStatus('项目已变化，请重试。');
-                return;
-              }
-              mutate(() => characterStore.deleteCharacter(characterId));
+              if (!target) return;
+              const identity = {
+                projectRoot: snapshot?.projectRoot ?? null,
+                projectId: snapshot?.project.id ?? null,
+                instanceId: editorProjectStore.getProjectInstanceId(),
+                characterId: target.id,
+                name: target.name,
+              };
+              void (async () => {
+                const confirmed = await requestConfirm({
+                  title: '删除角色',
+                  description: `确认删除角色“${target.name}”？被镜头或对白引用时会阻止删除。`,
+                  confirmLabel: '删除角色',
+                  danger: true,
+                });
+                if (!confirmed) return;
+                const live = editorProjectStore.getSnapshot();
+                if (
+                  !live ||
+                  identity.instanceId === null ||
+                  live.projectRoot !== identity.projectRoot ||
+                  live.project.id !== identity.projectId ||
+                  editorProjectStore.getProjectInstanceId() !== identity.instanceId ||
+                  live.project.characters.find(
+                    (character) => character.id === identity.characterId,
+                  )?.name !== identity.name
+                ) {
+                  setStatus('项目已变化，请重试。');
+                  return;
+                }
+                mutate(() => characterStore.deleteCharacter(identity.characterId));
+              })();
             }}
             onEdit={editLibraryCharacter}
             onPlace={(characterId) => {
@@ -1201,22 +1400,45 @@ export function CharacterManager({
             return Boolean(next);
           }}
           onDeleteCharacter={() => {
-            if (
-              !selectedDisplayCharacter ||
-              !window.confirm(
-                `确认删除角色“${selectedDisplayCharacter.name}”？被镜头或对白引用时会阻止删除。`,
-              )
-            ) {
-              return;
-            }
-            const next = mutate(
-              () => characterStore.deleteCharacter(selectedDisplayCharacter.id),
-            );
-            if (next) {
-              discardAssemblySession();
-              setSelectedCharacterId(next.characters[0]?.id ?? null);
-              onViewChange('list');
-            }
+            if (!selectedDisplayCharacter) return;
+            const identity = {
+              projectRoot: snapshot?.projectRoot ?? null,
+              projectId: snapshot?.project.id ?? null,
+              instanceId: editorProjectStore.getProjectInstanceId(),
+              characterId: selectedDisplayCharacter.id,
+              name: selectedDisplayCharacter.name,
+            };
+            void (async () => {
+              const confirmed = await requestConfirm({
+                title: '删除角色',
+                description: `确认删除角色“${selectedDisplayCharacter.name}”？被镜头或对白引用时会阻止删除。`,
+                confirmLabel: '删除角色',
+                danger: true,
+              });
+              if (!confirmed) return;
+              const live = editorProjectStore.getSnapshot();
+              if (
+                !live ||
+                identity.instanceId === null ||
+                live.projectRoot !== identity.projectRoot ||
+                live.project.id !== identity.projectId ||
+                editorProjectStore.getProjectInstanceId() !== identity.instanceId ||
+                live.project.characters.find(
+                  (character) => character.id === identity.characterId,
+                )?.name !== identity.name
+              ) {
+                setStatus('项目已变化，请重试。');
+                return;
+              }
+              const next = mutate(
+                () => characterStore.deleteCharacter(identity.characterId),
+              );
+              if (next) {
+                discardAssemblySession();
+                setSelectedCharacterId(next.characters[0]?.id ?? null);
+                onViewChange('list');
+              }
+            })();
           }}
           onRemoveExpression={(expressionId) => {
             if (!selectedCharacter) return;
@@ -1321,17 +1543,34 @@ export function CharacterManager({
             ),
           )}
           onPlaceInCurrentShot={(defaultTransformPending) => {
-            const placed = placeCharacterInCurrentShot({
-              characterId: selectedCharacterId,
-              getCurrentCharacterId: () => selectedCharacterIdRef.current,
-              defaultTransformPending,
-              leaveAssembly,
-              reportStatus: setStatus,
-            });
-            if (placed && floatEnabled && floatTarget && view === 'detail') {
-              onViewChange('list');
-              onCloseDrawer();
+            const finish = (placed: boolean): void => {
+              if (placed && floatEnabled && floatTarget && view === 'detail') {
+                onViewChange('list');
+                onCloseDrawer();
+              }
+            };
+            const place = (): void => {
+              const placed = placeCharacterInCurrentShot({
+                characterId: selectedCharacterId,
+                getCurrentCharacterId: () => selectedCharacterIdRef.current,
+                defaultTransformPending,
+                leaveAssembly: () => {
+                  if (editAssemblySnapshot) discardAssemblySession();
+                  return true;
+                },
+                reportStatus: setStatus,
+              });
+              finish(placed);
+            };
+            if (editAssemblySnapshot && assemblyPending) {
+              const target = assemblySessionTarget();
+              void (async () => {
+                if (!(await confirmAssemblyDiscard()) || !isSameAssemblyTarget(target)) return;
+                place();
+              })();
+              return;
             }
+            place();
           }}
           onSetMouthOpenAsset={(assetId) => {
             if (!selectedCharacter) return;
@@ -1363,7 +1602,7 @@ export function CharacterManager({
             );
           }}
           onOpenAssembly={openAssembly}
-          onLeaveAssembly={leaveAssembly}
+          onLeaveAssembly={leaveAssemblyAsync}
           onSetAssemblyHeadAsset={(assetId) => {
             const currentHead = assemblyDraft?.head;
             const head: CharacterHead | null = assetId
@@ -1403,7 +1642,17 @@ export function CharacterManager({
           warnings={warnings}
           onBackToDetail={() => onViewChange('detail')}
           onBackToList={() => {
-            if (leaveAssembly()) onViewChange('list');
+            if (editAssemblySnapshot && assemblyPending) {
+              const target = assemblySessionTarget();
+              void (async () => {
+                if (!(await confirmAssemblyDiscard()) || !isSameAssemblyTarget(target)) return;
+                discardAssemblySession();
+                onViewChange('list');
+              })();
+              return;
+            }
+            if (editAssemblySnapshot) discardAssemblySession();
+            onViewChange('list');
           }}
           onCloseDrawer={requestCloseDrawer}
           onOpenExpressions={() => onViewChange('expression')}
@@ -1427,6 +1676,7 @@ export function CharacterManager({
       {status ? (
         <output aria-live="polite" className="character-manager-status">{status}</output>
       ) : null}
+      {confirmDialog}
     </section>
   );
 }

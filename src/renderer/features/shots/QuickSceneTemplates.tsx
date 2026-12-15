@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import { useConfirmDialog } from '../../ui';
 import { buildShotFromTemplateSnapshot, normalizeSceneResourceName, type Project, type Shot, type ShotTemplate } from '../../../domain';
 import { ShotThumbnail } from './ShotThumbnailView';
+import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { defaultShotNameFromTemplate, defaultShotTemplateName } from './ShotTemplateDialog';
 
 export interface QuickSceneTemplatesProps {
@@ -69,6 +70,9 @@ export function QuickSceneTemplates({ project, projectRoot, currentShot, disable
         <button type="button" className="auto-scene-secondary-btn" disabled={disabled} onClick={() => {
           const targetId = selected.id;
           const targetName = selected.name;
+          const targetInstance = editorProjectStore.getProjectInstanceId();
+          const targetRoot = projectRoot;
+          const targetProjectId = project.id;
           void (async () => {
             const confirmed = await requestConfirm({
               title: '删除镜头模板',
@@ -77,7 +81,19 @@ export function QuickSceneTemplates({ project, projectRoot, currentShot, disable
               danger: true,
             });
             if (!confirmed) return;
-            if (!templates.some(template => template.id === targetId)) {
+            const latest = editorProjectStore.getSnapshot();
+            if (
+              targetInstance === null ||
+              editorProjectStore.getProjectInstanceId() !== targetInstance ||
+              !latest ||
+              latest.projectRoot !== targetRoot ||
+              latest.project.id !== targetProjectId
+            ) {
+              setError('工程会话已变化，请重新选择模板。');
+              return;
+            }
+            const latestTemplate = (latest.project.shotTemplates ?? []).find(template => template.id === targetId);
+            if (!latestTemplate || latestTemplate.name !== targetName) {
               setError('模板列表已变更，请重新选择。');
               return;
             }

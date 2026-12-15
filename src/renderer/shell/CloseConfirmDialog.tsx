@@ -1,6 +1,6 @@
 import { Button } from '../ui';
 import { useEffect, useRef } from 'react';
-import { trapDialogTabKey } from '../ui/dialogFocus';
+import { isTopmostModalElement, trapDialogTabKey } from '../ui/dialogFocus';
 import {
   describeCloseConfirm,
   type CloseProjectChoice,
@@ -53,6 +53,7 @@ export function CloseConfirmDialog({
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
       if (event.key !== 'Escape') return;
+      if (!isTopmostModalElement(dialogRef.current)) return;
       event.preventDefault();
       event.stopPropagation();
       if (!busy) onChoose('cancel');

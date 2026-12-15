@@ -1,14 +1,20 @@
+import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
 import { Box, MoreHorizontal } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import type { RecentProjectEntry } from '../../../shared/recent-projects-api';
 import { DecorativeIcon } from '../../ui';
+
+export type RecentProjectOpenResult =
+  | { status: 'opened' }
+  | { status: 'blocked'; message: string }
+  | { status: 'cancelled' };
 
 export interface RecentProjectsPanelProps {
   refreshToken: number;
   onOpenProject: (
     projectRoot: string,
     expectedProjectId: string,
-  ) => Promise<void>;
+  ) => Promise<RecentProjectOpenResult>;
 }
 
 function recentProjectStatusLabel(
@@ -41,7 +47,6 @@ export function RecentProjectsPanel({
 }: RecentProjectsPanelProps): React.JSX.Element {
   const [entries, setEntries] = useState<RecentProjectEntry[]>([]);
   const [busyRoot, setBusyRoot] = useState<string | null>(null);
-  const [openMenuRoot, setOpenMenuRoot] = useState<string | null>(null);
   const [status, setStatus] = useState('正在读取最近项目…');
 
   useEffect(() => {
@@ -50,7 +55,6 @@ export function RecentProjectsPanel({
       if (!active) return;
       if (response.ok) {
         setEntries(response.entries);
-        setOpenMenuRoot(null);
         setStatus(
           response.entries.length === 0
             ? '还没有最近项目。'
@@ -67,10 +71,15 @@ export function RecentProjectsPanel({
 
   const openProject = async (entry: RecentProjectEntry): Promise<void> => {
     setBusyRoot(entry.projectRoot);
-    setOpenMenuRoot(null);
     try {
-      await onOpenProject(entry.projectRoot, entry.projectId);
-      setStatus(`已打开“${entry.projectName}”。`);
+      const result = await onOpenProject(entry.projectRoot, entry.projectId);
+      if (result.status === 'opened') {
+        setStatus(`已打开“${entry.projectName}”。`);
+      } else if (result.status === 'blocked') {
+        setStatus(result.message);
+      } else {
+        setStatus(`已取消打开“${entry.projectName}”。`);
+      }
     } catch (error) {
       setStatus(error instanceof Error ? error.message : '打开项目失败。');
     } finally {
@@ -88,7 +97,6 @@ export function RecentProjectsPanel({
       });
       if (!response.ok) throw new Error(response.error.message);
       setEntries(response.entries);
-      setOpenMenuRoot(null);
       setStatus(`已从最近项目中移除“${entry.projectName}”。`);
     } catch (error) {
       setStatus(error instanceof Error ? error.message : '移除记录失败。');
@@ -101,7 +109,6 @@ export function RecentProjectsPanel({
     entry: RecentProjectEntry,
   ): Promise<void> => {
     setBusyRoot(entry.projectRoot);
-    setOpenMenuRoot(null);
     try {
       const response = await window.pandaStage.recentProjects.relocate({
         projectRoot: entry.projectRoot,
@@ -112,11 +119,23 @@ export function RecentProjectsPanel({
         return;
       }
       setEntries(response.entries);
-      await onOpenProject(
-        response.document.projectRoot,
-        response.document.project.id,
-      );
-      setStatus(`已重新定位并打开“${entry.projectName}”。`);
+      try {
+        const result = await onOpenProject(
+          response.document.projectRoot,
+          response.document.project.id,
+        );
+        if (result.status === 'opened') {
+          setStatus(`已重新定位并打开“${entry.projectName}”。`);
+        } else if (result.status === 'blocked') {
+          setStatus(`已更新记录位置，但暂时无法打开：${result.message}`);
+        } else {
+          setStatus(`已更新记录位置，但取消了打开“${entry.projectName}”。`);
+        }
+      } catch (error) {
+        setStatus(
+          `已更新记录位置，但打开项目失败：${error instanceof Error ? error.message : '请稍后重试。'}`,
+        );
+      }
     } catch (error) {
       setStatus(
         error instanceof Error ? error.message : '重新定位项目失败。',
@@ -233,45 +252,48 @@ export function RecentProjectsPanel({
                       重新定位
                     </button>
                   ) : null}
-                  <button
-                    aria-controls={`recent-project-maintenance-${entry.projectId}`}
-                    aria-expanded={openMenuRoot === entry.projectRoot}
-                    aria-label={`打开${entry.projectName}维护菜单`}
-                    className="recent-project-more"
-                    data-project-root={entry.projectRoot}
-                    data-testid="recent-project-more"
-                    onClick={() =>
-                      setOpenMenuRoot((current) =>
-                        current === entry.projectRoot
-                          ? null
-                          : entry.projectRoot,
-                      )
-                    }
-                    type="button"
-                  >
-                    <DecorativeIcon icon={MoreHorizontal} size={20} />
-                  </button>
+                  <DropdownMenu.Root modal={false}>
+                    <DropdownMenu.Trigger asChild>
+                      <button
+                        aria-label={`打开${entry.projectName}维护菜单`}
+                        className="recent-project-more"
+                        data-project-root={entry.projectRoot}
+                        data-testid="recent-project-more"
+                        disabled={busyRoot !== null}
+                        type="button"
+                      >
+                        <DecorativeIcon icon={MoreHorizontal} size={20} />
+                      </button>
+                    </DropdownMenu.Trigger>
+                    <DropdownMenu.Portal>
+                      <DropdownMenu.Content
+                        align="end"
+                        className="workbench-menu recent-project-maintenance-menu"
+                        collisionPadding={8}
+                        data-testid="recent-project-maintenance-menu"
+                        sideOffset={4}
+                      >
+                        <DropdownMenu.Label className="recent-project-maintenance-note">
+                          从最近项目移除，不会删除磁盘上的项目。
+                        </DropdownMenu.Label>
+                        <DropdownMenu.Item
+                          asChild
+                          disabled={busyRoot !== null}
+                          onSelect={() => void removeProject(entry)}
+                        >
+                          <button
+                            className="task4-hit-target"
+                            data-task4-core="recent-remove"
+                            disabled={busyRoot !== null}
+                            type="button"
+                          >
+                            从最近项目移除
+                          </button>
+                        </DropdownMenu.Item>
+                      </DropdownMenu.Content>
+                    </DropdownMenu.Portal>
+                  </DropdownMenu.Root>
                 </div>
-                {openMenuRoot === entry.projectRoot ? (
-                  <div
-                    className="recent-project-maintenance-menu"
-                    data-testid="recent-project-maintenance-menu"
-                    id={`recent-project-maintenance-${entry.projectId}`}
-                    role="menu"
-                  >
-                    <p>从最近项目移除，不会删除磁盘上的项目。</p>
-                    <button
-                      className="task4-hit-target"
-                      data-task4-core="recent-remove"
-                      disabled={busyRoot !== null}
-                      onClick={() => void removeProject(entry)}
-                      role="menuitem"
-                      type="button"
-                    >
-                      从最近项目移除
-                    </button>
-                  </div>
-                ) : null}
               </li>
             );
           })}

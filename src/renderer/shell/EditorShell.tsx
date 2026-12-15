@@ -42,10 +42,12 @@ import type { Project } from '../../domain';
 import { projectDurationMs } from '../../domain/selectors/projectDuration';
 import {
   ProjectSessionController,
+  ProjectSessionSwitchError,
   type AutomationProjectSwitchGuard,
   type ProjectSessionApi,
   type ProjectSessionSnapshot,
 } from '../features/recovery/ProjectSessionController';
+import type { RecentProjectOpenResult } from '../features/welcome/RecentProjectsPanel';
 import {
   formatRecoveryError,
   type FormattedRecoveryError,
@@ -2068,8 +2070,15 @@ export function EditorShell(): React.JSX.Element {
   const switchToRecentProject = async (
     projectRoot: string,
     expectedProjectId: string,
-  ): Promise<void> => {
-    if (blockSessionChangeDuringExport()) return;
+  ): Promise<RecentProjectOpenResult> => {
+    if (blockSessionChangeDuringExport()) {
+      return {
+        status: 'blocked',
+        message: flaCharacterCommitActiveRef.current
+          ? '角色保存仍待核对，请先查询同一保存编号后再切换工程。'
+          : '正在导出视频，完成或取消后再打开项目。',
+      };
+    }
     try {
       const nextSession = await session.switchRecentProject(
         projectRoot,
@@ -2084,7 +2093,11 @@ export function EditorShell(): React.JSX.Element {
       setAutoCameraEnabled(false);
       setSaveActivity({ phase: 'idle', revision: null });
       setRequestedPage('editor');
+      return { status: 'opened' };
     } catch (error) {
+      if (error instanceof ProjectSessionSwitchError && error.code === 'SWITCH_CANCELLED') {
+        return { status: 'cancelled' };
+      }
       throw new Error(projectOpenErrorMessage(error), { cause: error });
     }
   };
@@ -2365,7 +2378,8 @@ export function EditorShell(): React.JSX.Element {
       if (projectTemplateMode?.kind === 'save-copy') {
         setNewProjectStatus('正在保存工程副本…');
         const snapshot = editorProjectStore.getSnapshot();
-        if (!snapshot) {
+        const openInstanceId = editorProjectStore.getProjectInstanceId();
+        if (!snapshot || openInstanceId === null) {
           setNewProjectStatus('请先打开要保存副本的工程。');
           return;
         }
@@ -2374,10 +2388,21 @@ export function EditorShell(): React.JSX.Element {
           setNewProjectStatus(synced.error.message);
           return;
         }
+        const current = editorProjectStore.getSnapshot();
+        if (
+          !current ||
+          current.projectRoot !== snapshot.projectRoot ||
+          current.project.id !== snapshot.project.id ||
+          editorProjectStore.getProjectInstanceId() !== openInstanceId
+        ) {
+          setNewProjectStatus('工程会话已变化，请重新确认保存副本。');
+          return;
+        }
         const response = await window.pandaStage.project.saveCopy({
-          projectRoot: snapshot.projectRoot,
-          project: snapshot.project,
-          revision: snapshot.revision,
+          projectRoot: current.projectRoot,
+          project: current.project,
+          revision: current.revision,
+          openInstanceId,
           parentDirectory,
           projectName,
         });
@@ -2386,7 +2411,7 @@ export function EditorShell(): React.JSX.Element {
             response.error.code === 'PROJECT_ALREADY_EXISTS'
               ? '该文件夹已存在同名项目，请更换名称。'
               : response.error.code === 'PROJECT_SAVE_STALE_REVISION'
-                ? '项目已有更新，请重试以保存最新内容。'
+                ? '工程会话或版本已变化，请重新确认保存副本。'
                 : response.error.code === 'INVALID_PROJECT_ROOT'
                   ? '工程副本不能保存在源工程文件夹内，请选择其他存放文件夹。'
                   : `无法保存工程副本：${response.error.message}`,

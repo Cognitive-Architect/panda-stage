@@ -371,7 +371,10 @@ export function ShotManager({
       return;
     }
     const targetRoot = snapshot?.projectRoot;
+    const targetProjectId = project?.id;
+    const targetInstance = editorProjectStore.getProjectInstanceId();
     const targetCount = shots.length;
+    const targetName = target.name;
     const confirmed = await requestConfirm({
       title: '移除镜头',
       description: `确认移除镜头“${target.name}”？项目素材和角色不会被删除。`,
@@ -381,10 +384,19 @@ export function ShotManager({
     if (!confirmed) return;
     const latestSnapshot = latestSnapshotRef.current;
     const latestProject = latestSnapshot?.project;
-    if (!latestProject || latestSnapshot.projectRoot !== targetRoot ||
-      !latestProject.shots.some((shot) => shot.id === shotId) ||
-      latestProject.shots.length !== targetCount) {
-      setStatus('镜头列表已变更，请重新确认移除。');
+    const latestShot = latestProject?.shots.find((shot) => shot.id === shotId);
+    if (
+      targetInstance === null ||
+      editorProjectStore.getProjectInstanceId() !== targetInstance ||
+      !latestProject ||
+      !latestSnapshot ||
+      latestSnapshot.projectRoot !== targetRoot ||
+      latestProject.id !== targetProjectId ||
+      !latestShot ||
+      latestShot.name !== targetName ||
+      latestProject.shots.length !== targetCount
+    ) {
+      setStatus('镜头列表或工程会话已变化，请重新确认移除。');
       return;
     }
     const next = mutate(() => shotStore.remove(shotId));

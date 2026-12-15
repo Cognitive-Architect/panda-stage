@@ -44,3 +44,18 @@ export function trapDialogTabKey(
     first.focus();
   }
 }
+
+
+export function focusableDialogControls(container: HTMLElement | null): HTMLElement[] {
+  return container ? dialogFocusableElements(container) : [];
+}
+
+/** DOM order place the last visible modal on top (portals append to body). */
+export function isTopmostModalElement(element: HTMLElement | null): boolean {
+  if (!element) return false;
+  const modals = Array.from(
+    document.querySelectorAll<HTMLElement>('[aria-modal="true"], dialog[open]'),
+  ).filter((modal) => !modal.closest('[inert], [hidden]'));
+  const top = modals[modals.length - 1];
+  return top === element || Boolean(top && element.contains(top));
+}

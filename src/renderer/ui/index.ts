@@ -1,5 +1,5 @@
 export { Button, IconButton } from './Button';
-export { useConfirmDialog } from './ConfirmDialog';
+export { useConfirmDialog, type ConfirmDialogResult, type ConfirmCancelReason } from './ConfirmDialog';
 export type { ConfirmDialogOptions } from './ConfirmDialog';
 export { DecorativeIcon } from './DecorativeIcon';
 export type { ButtonProps, ButtonVariant, IconButtonProps } from './Button';

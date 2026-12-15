@@ -23,7 +23,7 @@ function renderStartScreen(
       currentProject,
       newProjectDialogOpen,
       onOpenProjectFromChooser: vi.fn(async () => undefined),
-      onOpenRecentProject: vi.fn(async () => undefined),
+      onOpenRecentProject: vi.fn(async () => ({ status: 'opened' as const })),
       onRequestNewProject: vi.fn(),
       onReturnToEditor: vi.fn(),
       recentRefreshToken: 0,

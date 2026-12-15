@@ -169,6 +169,7 @@ export interface AssetLibraryProps {
   importRequestToken?: number;
   flaReviewRequestToken?: number;
   crossProjectImportRequestToken?: number;
+  browserRequestToken?: number;
   closeRequestToken?: number;
   onPreviewDraft?: (project: EditorProjectSnapshot['project'], startMs?: number) => void;
   hideHeading?: boolean;
@@ -190,6 +191,7 @@ export function AssetLibrary({
   importRequestToken,
   flaReviewRequestToken,
   crossProjectImportRequestToken,
+  browserRequestToken,
   closeRequestToken,
   onPreviewDraft,
   actionLibraryRequest = 0,
@@ -1004,13 +1006,7 @@ export function AssetLibrary({
     return () => observer?.disconnect();
   }, [compactImport, pageItems, projectIdentity, selectedAssetId, snapshot, thumbnailInputs, view]);
 
-  const selectAsset = (assetId: string, itemId?: string): boolean => {
-    if (editorProjectStore.isAssetDeletePending(assetId)) return false;
-    if (selectedDetailsOpen && selectedAssetId !== assetId) {
-      const closingDirtyDetails = hasUnsavedMetadata;
-      void closeSelectedDetails(false);
-      if (closingDirtyDetails) return false;
-    }
+  const openAssetDetails = (assetId: string, itemId?: string): void => {
     setSelectedAssetId(assetId);
     setAnimationPreview(null);
     setSelectedDetailsOpen(true);
@@ -1020,6 +1016,53 @@ export function AssetLibrary({
     pendingFocusReturnAssetId.current = null;
     if (compactImport || !hideHeading) onViewChange('details');
     else onViewChange('browser');
+  };
+
+  const selectAsset = (assetId: string, itemId?: string): boolean => {
+    if (editorProjectStore.isAssetDeletePending(assetId)) return false;
+    if (selectedDetailsOpen && selectedAssetId !== assetId) {
+      if (hasUnsavedMetadata) {
+        const target = {
+          instance: editorProjectStore.getProjectInstanceId(),
+          projectRoot: editorProjectStore.getSnapshot()?.projectRoot ?? null,
+          projectId: editorProjectStore.getSnapshot()?.project.id ?? null,
+          assetId,
+          itemId,
+        };
+        void (async () => {
+          const confirmed = await requestConfirm({
+            title: '放弃未保存的素材更改',
+            description: '放弃尚未保存的素材更改并打开所选素材？',
+            confirmLabel: '放弃并打开',
+            danger: true,
+          });
+          if (!confirmed) return;
+          const current = editorProjectStore.getSnapshot();
+          if (
+            target.instance === null ||
+            target.projectRoot === null ||
+            target.projectId === null ||
+            editorProjectStore.getProjectInstanceId() !== target.instance ||
+            !current ||
+            current.projectRoot !== target.projectRoot ||
+            current.project.id !== target.projectId
+          ) {
+            return;
+          }
+          if (
+            !current.project.assets.some((asset) => asset.id === target.assetId) ||
+            editorProjectStore.isAssetDeletePending(target.assetId)
+          ) {
+            setStatus('该素材已变更，请重新选择。');
+            return;
+          }
+          openAssetDetails(target.assetId, target.itemId);
+        })();
+        return false;
+      }
+      void closeSelectedDetails(false, true);
+    }
+    openAssetDetails(assetId, itemId);
     return true;
   };
 
@@ -1566,6 +1609,19 @@ export function AssetLibrary({
   useEffect(() => {
     if (!compactImport && view !== 'browser' && flaReviewOpen) closeFlaReview();
   }, [closeFlaReview, compactImport, flaReviewOpen, view]);
+
+  const lastBrowserRequest = useRef(browserRequestToken ?? 0);
+  useEffect(() => {
+    if (browserRequestToken === undefined || browserRequestToken === lastBrowserRequest.current) return;
+    lastBrowserRequest.current = browserRequestToken;
+    void (async () => {
+      if (!selectedDetailsOpen) {
+        onViewChange('browser');
+        return;
+      }
+      await closeSelectedDetails(true);
+    })();
+  }, [browserRequestToken, closeSelectedDetails, onViewChange, selectedDetailsOpen]);
 
   // Portrait Assets keeps operation results and errors visible, but does not
   // reserve a row for the generic steady-state guidance copy.

@@ -47,6 +47,7 @@ function projectService(): ProjectService {
     createAt: vi.fn(),
     saveAsTemplate: vi.fn(),
     saveAsCopy: vi.fn(),
+    assertOpenInstance: vi.fn(),
     inspectTemplate: vi.fn(),
     open: vi.fn(),
     save: vi.fn(),
@@ -148,6 +149,7 @@ describe('project IPC handlers', () => {
       projectRoot: 'D:/projects/Episode.pandastage',
       project,
       revision: 4,
+      openInstanceId: 7,
       parentDirectory: 'D:/projects',
       projectName: 'Copy',
     };
@@ -157,6 +159,13 @@ describe('project IPC handlers', () => {
     expect(service.saveAsCopy).not.toHaveBeenCalled();
     await expect(handler(event(), request)).resolves.toEqual({ ok: true, value: document });
     expect(service.saveAsCopy).toHaveBeenCalledWith(request, expect.any(Function));
+    const guard = vi.mocked(service.saveAsCopy).mock.calls[0]![1];
+    guard();
+    expect(service.assertOpenInstance).toHaveBeenCalledWith(request.projectRoot, {
+      projectId: project.id,
+      openInstanceId: 7,
+      revision: 4,
+    });
     expect(onProjectAccessed).not.toHaveBeenCalled();
     expect(onProjectContextChanged).not.toHaveBeenCalled();
   });

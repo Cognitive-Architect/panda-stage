@@ -201,6 +201,7 @@ export const ProjectSaveTemplateRequestSchema = ProjectSaveRequestSchema.extend(
 export const ProjectSaveCopyRequestSchema = ProjectSaveRequestSchema.extend({
   parentDirectory: FileSystemPathSchema,
   projectName: ProjectNameSchema,
+  openInstanceId: z.number().int().positive(),
 });
 
 export const ProjectInspectTemplateRequestSchema = z

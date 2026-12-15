@@ -158,6 +158,7 @@ export function ResourceActivityDock({
   const flaCharacterImportCommittingRef = useRef(false);
   const [assetImportRequest, setAssetImportRequest] = useState(0);
   const [assetFlaReviewRequest, setAssetFlaReviewRequest] = useState(0);
+  const [assetBrowserRequest, setAssetBrowserRequest] = useState(0);
   const [assetCrossProjectImportRequest, setAssetCrossProjectImportRequest] =
     useState(0);
   const [shotInlineCreateRequest, setShotInlineCreateRequest] = useState(0);
@@ -312,11 +313,11 @@ export function ResourceActivityDock({
   const [actionLibraryRequest, setActionLibraryRequest] = useState(0);
   useImperativeHandle(commandsRef, () => ({
     openAssetLibrary() {
-      if (flaCharacterImportCommittingRef.current || activeActivity === 'assets') return;
+      if (flaCharacterImportCommittingRef.current) return;
       leaveCharacterActivity(() => {
         if (flaCharacterImportCommittingRef.current) return;
         setActiveActivity('assets');
-        setAssetView('browser');
+        setAssetBrowserRequest((value) => value + 1);
       });
     },
     openCharacterAppearance(target) {
@@ -454,6 +455,7 @@ export function ResourceActivityDock({
             <div className="workbench-asset-owner" hidden={activeActivity !== 'assets'}>
               <AssetLibrary
                 actionLibraryRequest={actionLibraryRequest}
+                browserRequestToken={assetBrowserRequest}
                 compactImport
                 mediaPreviewAvailable={activeActivity === 'assets' && panelVisible && !playbackActive}
                 onPreviewDraft={onPreviewDraft}

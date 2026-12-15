@@ -193,7 +193,7 @@ describe('EditorShell project session integration', () => {
         },
         newProjectDialogOpen: false,
         onOpenProjectFromChooser: vi.fn(async () => undefined),
-        onOpenRecentProject: vi.fn(),
+        onOpenRecentProject: vi.fn(async () => ({ status: 'opened' as const })),
         onRequestNewProject: vi.fn(),
         onReturnToEditor: vi.fn(),
         recentRefreshToken: 0,
@@ -221,7 +221,7 @@ describe('EditorShell project session integration', () => {
         recentRefreshToken: 0,
         newProjectDialogOpen: false,
         onOpenProjectFromChooser: vi.fn(async () => undefined),
-        onOpenRecentProject: vi.fn(),
+        onOpenRecentProject: vi.fn(async () => ({ status: 'opened' as const })),
         onRequestNewProject: vi.fn(),
       }),
     );
@@ -251,7 +251,7 @@ describe('EditorShell project session integration', () => {
         recentRefreshToken: 0,
         newProjectDialogOpen: true,
         onOpenProjectFromChooser: vi.fn(async () => undefined),
-        onOpenRecentProject: vi.fn(),
+        onOpenRecentProject: vi.fn(async () => ({ status: 'opened' as const })),
         onRequestNewProject: vi.fn(),
       }),
     );
@@ -335,7 +335,7 @@ describe('EditorShell project session integration', () => {
         recentRefreshToken: 0,
         newProjectDialogOpen: false,
         onOpenProjectFromChooser: vi.fn(async () => undefined),
-        onOpenRecentProject: vi.fn(),
+        onOpenRecentProject: vi.fn(async () => ({ status: 'opened' as const })),
         onRequestNewProject: vi.fn(),
       }),
     );
@@ -873,7 +873,7 @@ describe('EditorShell project session integration', () => {
         recentRefreshToken: 0,
         newProjectDialogOpen: false,
         onOpenProjectFromChooser: vi.fn(async () => undefined),
-        onOpenRecentProject: vi.fn(),
+        onOpenRecentProject: vi.fn(async () => ({ status: 'opened' as const })),
         onRequestNewProject: vi.fn(),
       }),
     );
