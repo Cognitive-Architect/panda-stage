@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 const fs = require('node:fs/promises');
+const { createHash } = require('node:crypto');
 const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
@@ -21,12 +22,12 @@ function call(port, request, timeout = 23_000) {
   });
 }
 
-async function readStdin() {
+async function readStdin(maxBytes = 64 * 1024) {
   process.stdin.setEncoding('utf8');
   let input = '';
   for await (const chunk of process.stdin) {
     input += chunk;
-    if (Buffer.byteLength(input) > 64 * 1024) throw new Error('Command parameters are too large.');
+    if (Buffer.byteLength(input) > maxBytes) throw new Error('Command parameters are too large.');
   }
   return input;
 }
@@ -44,6 +45,29 @@ async function readDescriptor(file) {
 function command(descriptor, name, params, timeout) {
   const { port, protocol, credential } = descriptor;
   return call(port, { protocol, credential, command: { ...params, name } }, timeout);
+}
+
+async function submitProduction(descriptor, params) {
+  if (Buffer.byteLength(JSON.stringify(params)) <= 60 * 1024) return command(descriptor, 'production.submit', params);
+  if (typeof params.script !== 'string' && params.script?.version !== 1) {
+    throw new Error('Production upload requires text or a version 1 structured script.');
+  }
+  const bytes = Buffer.from(JSON.stringify(params.script), 'utf8');
+  if (bytes.length > 256 * 1024) throw new Error('Production script exceeds the staging size limit.');
+  const digest = createHash('sha256').update(bytes).digest('hex');
+  const staged = { ...params, script: { staged: digest } };
+  if (Buffer.byteLength(JSON.stringify(staged)) > 60 * 1024) throw new Error('Production options are too large.');
+  const size = 24 * 1024;
+  const count = Math.ceil(bytes.length / size);
+  for (let index = 0; index < count; index++) {
+    const answer = await command(descriptor, 'production.stage', { session: params.session,
+      operationId: params.operationId, index, count, digest,
+      chunk: bytes.subarray(index * size, (index + 1) * size).toString('base64'),
+    });
+    if (!answer.ok) return answer;
+    if (answer.data.status === 'submitted') break;
+  }
+  return command(descriptor, 'production.submit', staged);
 }
 
 function defaultSessionDirs() {
@@ -182,10 +206,11 @@ async function main(args) {
     descriptor = chosen.descriptor;
   }
   let params = {};
+  const paramsLimit = name === 'production.submit' ? 256 * 1024 : 64 * 1024;
   if (rawParams === '--params-file') {
     const file = await fs.open(fileParam, 'r');
     try {
-      const buffer = Buffer.alloc(64 * 1024 + 1);
+      const buffer = Buffer.alloc(paramsLimit + 1);
       if (!(await file.stat()).isFile()) throw new Error('Command parameters must be a regular file.');
       let length = 0;
       while (length < buffer.length) {
@@ -198,14 +223,14 @@ async function main(args) {
     } finally { await file.close(); }
   } else if (rawParams) {
     params = name === 'help' && /^[a-z.]+$/u.test(rawParams)
-      ? { command: rawParams } : JSON.parse(rawParams === '-' ? await readStdin() : rawParams);
+      ? { command: rawParams } : JSON.parse(rawParams === '-' ? await readStdin(paramsLimit) : rawParams);
   }
   if (!params || Array.isArray(params) || typeof params !== 'object') throw new Error('Parameters must be a JSON object.');
   const folder = options['--image-dir'];
   if (name === 'fla.batch') return runFlaBatch(descriptor, params, folder);
   if (name === 'help' && params.command === 'fla.batch') return { ok: true, data: flaBatch };
   if (folder && !visualCommands.includes(name)) throw new Error('Use --image-dir only for visual reads.');
-  const result = await command(descriptor, name, params);
+  const result = name === 'production.submit' ? await submitProduction(descriptor, params) : await command(descriptor, name, params);
   const fullCapabilities = name === 'capabilities' && Object.keys(params).length === 0;
   if (fullCapabilities && result.ok) result.data.cliFlaBatch = flaBatch;
   if (result.ok && folder) await deliverImages(result.data, folder);

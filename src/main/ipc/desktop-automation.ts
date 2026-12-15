@@ -11,6 +11,7 @@ import {
   type DesktopAutomationResult, type DesktopAutomationStatus, type DesktopFlaSequenceManifest,
 } from '../../shared/desktop-automation-api';
 import { z } from 'zod';
+import { DesktopScriptInputSchema } from '../../shared/structured-script-input';
 import { ProjectResourceImportChooseResponseSchema, type ProjectResourceImportChooseResponse } from '../../shared/project-resource-import-api';
 import { AssetImportResponseSchema, type AssetImportResponse } from '../../shared/asset-import-api';
 import type { createDesktopFrameObservationJobs } from './desktop-automation-frame-observation';
@@ -29,12 +30,24 @@ type VideoImportJob = { signature: string; result?: DesktopAutomationResult };
 // detached work, but scoped to one explicitly authorized Genesis transaction.
 const PRODUCTION_SCRIPT_TIMEOUT_MS = 120_000;
 const PRODUCTION_RECEIPT_LIMIT = 128;
+const STAGED_PRODUCTION_LIMIT = 8;
+const STAGED_PRODUCTION_MAX_BYTES = 256 * 1024;
+const STAGED_PRODUCTION_TTL_MS = 5 * 60_000;
 type ScriptApplyCommand = Extract<DesktopAutomationRendererRequest['command'], { name: 'script.apply' }>;
 type ProductionReceipt = {
   signature: string;
   session: ScriptApplyCommand['session'];
   revision: number;
+  stagedDigest?: string;
   result?: DesktopAutomationResult;
+};
+type StagedProduction = {
+  session: ProductionReceipt['session'];
+  digest: string;
+  count: number;
+  chunks: Buffer[];
+  bytes: number;
+  expiresAt: number;
 };
 
 type AssetImportCommand = Extract<DesktopAutomationRendererRequest['command'], { name: 'asset.import' }>;
@@ -56,6 +69,7 @@ type EditorAvailability = DesktopAutomationAvailabilityContext | null | undefine
 
 function commandAvailability(name: string, context: EditorAvailability, flaAvailable: boolean, exportAvailable: boolean, libraryPreviewAvailable: boolean) {
   if (discoveryNames.has(name)) return { status: 'available' };
+  if (name === 'production.stage') return { status: 'conditional', reason: 'PRODUCTION_UPLOAD_REQUIRED' };
   if (name === 'production.status') return { status: 'conditional', reason: 'PRODUCTION_OPERATION_REQUIRED' };
   if (isLibraryCommand(name)) return name === 'library.preview' && !libraryPreviewAvailable
     ? { status: 'blocked', reason: 'THUMBNAIL_PROCESSOR_UNAVAILABLE' }
@@ -131,8 +145,8 @@ function describeCommand(name: string, context: EditorAvailability, flaAvailable
     : name === 'batch' || name === 'sequence' ? 'group'
     : name === 'recipe.preview' || name === 'character.appearance.source' ? 'interactive'
     : name.endsWith('.plan') ? 'plan' : 'edit';
-  return { name, category, requiresProject: name === 'project.save' || name === 'project.save-as' || (!discovery && !isFlaInspectionCommand(name) && !isLibraryCommand(name) && !isJobControl(name) && name !== 'fla.video.import.status' && name !== 'query' && name !== 'production.status' && !projectLifecycleNames.has(name)),
-    requiresEditor: !discovery && name !== 'production.status' && !isFlaInspectionCommand(name) && !isLibraryCommand(name) && !isJobControl(name) && name !== 'fla.video.import.status', registered: true,
+  return { name, category, requiresProject: name === 'project.save' || name === 'project.save-as' || (!discovery && !isFlaInspectionCommand(name) && !isLibraryCommand(name) && !isJobControl(name) && name !== 'fla.video.import.status' && name !== 'query' && name !== 'production.status' && name !== 'production.stage' && !projectLifecycleNames.has(name)),
+    requiresEditor: !discovery && name !== 'production.status' && name !== 'production.stage' && !isFlaInspectionCommand(name) && !isLibraryCommand(name) && !isJobControl(name) && name !== 'fla.video.import.status', registered: true,
     availability: commandAvailability(name, context, flaAvailable, exportAvailable, libraryPreviewAvailable) };
 }
 
@@ -193,6 +207,7 @@ export async function startDesktopAutomation(options: {
   const sockets = new Set<Socket>();
   const videoImports = new Map<string, VideoImportJob>();
   const production = new Map<string, ProductionReceipt>();
+  const stagedProduction = new Map<string, StagedProduction>();
   const pending = new Map<string, { socket?: Socket; onComplete?: (result: DesktopAutomationResult) => void; timer: NodeJS.Timeout; senderId: number; deadlineMs: number;
     projectResult?: (result: DesktopAutomationResult) => DesktopAutomationResult; fileCommand?: ScopedFileCommand }>();
   const flaAvailable = (name: string) => name.startsWith('fla.inspect.video') || name.startsWith('fla.video.import')
@@ -273,6 +288,13 @@ export async function startDesktopAutomation(options: {
       });
     } catch {
       complete(requestId, failure('UNAVAILABLE', 'The desktop editor window closed before dispatch.'));
+    }
+  }
+
+  function pruneProductionUploads() {
+    const now = Date.now();
+    for (const [key, upload] of stagedProduction) {
+      if (now >= upload.expiresAt) stagedProduction.delete(key);
     }
   }
 
@@ -400,6 +422,49 @@ export async function startDesktopAutomation(options: {
       }
       const window = options.getWindow();
       const readyWindow = window && !window.isDestroyed() && !window.webContents.isLoadingMainFrame() ? window : null;
+      if (command.name === 'production.stage') {
+        if (command.session.sessionId !== sessionId) {
+          reply(failure('STALE_SESSION', 'The desktop session changed.'));
+          return;
+        }
+        pruneProductionUploads();
+        const { operationId, digest, index, count, session, chunk } = command;
+        if (index >= count) {
+          reply(failure('INVALID_REQUEST', 'Production upload index must be less than count.'));
+          return;
+        }
+        const existing = production.get(operationId);
+        if (existing) {
+          reply(sameProductionSession(existing.session, session) && digest === existing.stagedDigest
+            ? { ok: true, data: { operationId, status: 'submitted' } }
+            : failure('INVALID_REQUEST', 'This upload identity is already in use.'));
+          return;
+        }
+        const prior = stagedProduction.get(operationId);
+        if (prior && (!sameProductionSession(prior.session, session) || prior.digest !== digest || prior.count !== count)) {
+          reply(failure('INVALID_REQUEST', 'The staged upload is bound to different production input.'));
+          return;
+        }
+        if (!prior && (index !== 0 || stagedProduction.size >= STAGED_PRODUCTION_LIMIT)) {
+          reply(failure('UNAVAILABLE', 'Start at chunk zero, or wait for another upload slot to clear.'));
+          return;
+        }
+        const upload = prior ?? { session, digest, count, chunks: [], bytes: 0, expiresAt: Date.now() + STAGED_PRODUCTION_TTL_MS };
+        const data = Buffer.from(chunk, 'base64');
+        const same = upload.chunks[index]?.equals(data) === true;
+        if (!same && (index !== upload.chunks.length || upload.bytes + data.length > STAGED_PRODUCTION_MAX_BYTES)) {
+          reply(failure('INVALID_REQUEST', 'Chunk is out of order, conflicts with a previous chunk, or exceeds the upload size limit.'));
+          return;
+        }
+        if (!same) {
+          upload.chunks.push(data);
+          upload.bytes += data.length;
+          stagedProduction.set(operationId, upload);
+        }
+        reply({ ok: true, data: { operationId, received: upload.chunks.length, count,
+          status: upload.chunks.length === count ? 'ready' : 'uploading' } });
+        return;
+      }
       if (command.name === 'production.submit' || command.name === 'production.status') {
         if (command.session.sessionId !== sessionId) {
           reply(failure('STALE_SESSION', 'The requested desktop session is no longer active.'));
@@ -416,8 +481,7 @@ export async function startDesktopAutomation(options: {
           return;
         }
         const { operationId, name, ...params } = command;
-        const script: ScriptApplyCommand = { ...params, name: 'script.apply' };
-        const signature = createHash('sha256').update(JSON.stringify([name, script])).digest('hex');
+        const signature = createHash('sha256').update(JSON.stringify([name, params])).digest('hex');
         if (prior) {
           reply(prior.signature === signature ? describeProduction(operationId, prior)
             : failure('INVALID_REQUEST', 'This operationId is already bound to different production input.'));
@@ -438,7 +502,38 @@ export async function startDesktopAutomation(options: {
           reply(failure('UNAVAILABLE', 'Production receipt capacity reached. Save and start a fresh desktop session.'));
           return;
         }
-        const receipt = { signature, session: command.session, revision: command.expectedRevision };
+        let scriptText: string;
+        let stagedDigest: string | undefined;
+        if (typeof params.script === 'string') scriptText = params.script;
+        else {
+          pruneProductionUploads();
+          stagedDigest = params.script.staged;
+          const upload = stagedProduction.get(operationId);
+          if (!upload || !sameProductionSession(upload.session, command.session) || upload.digest !== stagedDigest ||
+              upload.chunks.length !== upload.count) {
+            reply(failure('INVALID_REQUEST', 'The staged script is incomplete, expired, or bound to another Project.'));
+            return;
+          }
+          const bytes = Buffer.concat(upload.chunks, upload.bytes);
+          if (createHash('sha256').update(bytes).digest('hex') !== stagedDigest) {
+            stagedProduction.delete(operationId);
+            reply(failure('INVALID_REQUEST', 'The staged script digest does not match. Upload again before submitting.'));
+            return;
+          }
+          const decoded = (() => {
+            try { return DesktopScriptInputSchema.safeParse(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes))); }
+            catch { return undefined; }
+          })();
+          if (!decoded?.success) {
+            stagedProduction.delete(operationId);
+            reply(failure('INVALID_REQUEST', 'The staged bytes do not contain a valid script.'));
+            return;
+          }
+          scriptText = decoded.data;
+          stagedProduction.delete(operationId);
+        }
+        const script: ScriptApplyCommand = { ...params, script: scriptText, name: 'script.apply' };
+        const receipt = { signature, session: command.session, revision: command.expectedRevision, stagedDigest };
         production.set(operationId, receipt);
         runProduction(readyWindow, operationId, script, receipt);
         reply(describeProduction(operationId, receipt));
@@ -707,6 +802,7 @@ export async function startDesktopAutomation(options: {
     pending.clear();
     videoImports.clear();
     production.clear();
+    stagedProduction.clear();
     options.flaInspection?.close();
     for (const socket of sockets) socket.destroy();
     server.close();

@@ -750,14 +750,31 @@ it('retains a detached production receipt across CLI processes without running t
     await expect(run('production.status', { ...receipt, session: { ...session, instanceId: session.instanceId + 1 } }))
       .rejects.toMatchObject({ stdout: expect.stringContaining('NOT_FOUND') });
     const interrupted = { session, operationId: randomUUID() };
-    const next = { ...interrupted, expectedRevision: editor.getSnapshot()!.revision, script: '镜头：未确认' };
-    await run('production.submit', next);
+    const largeScript = '镜头：长稿\n时长：3000ms\n对白：\n' +
+      Array.from({ length: 7 }, (_, index) => `旁白：${index}${'长'.repeat(3500)}`).join('\n');
+    const next = { ...interrupted, expectedRevision: editor.getSnapshot()!.revision, script: largeScript };
+    expect(Buffer.byteLength(JSON.stringify(next))).toBeGreaterThan(64 * 1024);
+    const scriptBytes = Buffer.from(JSON.stringify(largeScript));
+    const digest = createHash('sha256').update(scriptBytes).digest('hex');
+    await expect(run('production.submit', { ...next, script: { staged: digest } })).rejects.toMatchObject({
+      stdout: expect.stringContaining('INVALID_REQUEST'),
+    });
+    const upload = { ...interrupted, digest, count: Math.ceil(scriptBytes.length / (24 * 1024)), index: 0, chunk: scriptBytes.subarray(0, 24 * 1024).toString('base64') };
+    expect(await run('production.stage', upload)).toMatchObject({ ok: true, data: { status: 'uploading', received: 1 } });
+    expect(await run('production.stage', upload)).toMatchObject({ ok: true, data: { status: 'uploading', received: 1 } });
+    expect(requests).toHaveLength(1);
+    const file = path.join(directory, 'large-params.json');
+    await writeFile(file, JSON.stringify(next));
+    const submitFile = async () => JSON.parse((await promisify(execFile)(process.execPath,
+      [cli, '--session-dir', directory, 'production.submit', '--params-file', file])).stdout);
+    expect(await submitFile()).toMatchObject({ ok: true, data: { status: 'running' } });
     const second = DesktopAutomationRendererRequestSchema.parse(requests[1]);
+    expect(second.command).toMatchObject({ name: 'script.apply', script: largeScript });
     ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, { requestId: second.requestId,
       result: { ok: false, code: 'TIMEOUT', outcomeUnknown: true, message: 'Saved acknowledgement lost.' } });
     expect(await run('production.status', interrupted)).toMatchObject({ ok: true, data: { status: 'unknown' } });
-    expect(await run('production.submit', next)).toMatchObject({ ok: true, data: { status: 'unknown' } });
-    await expect(run('production.submit', { ...next, operationId: randomUUID() })).rejects.toMatchObject({
+    expect(await submitFile()).toMatchObject({ ok: true, data: { status: 'unknown' } });
+    await expect(run('production.submit', { ...next, script: '镜头：再次尝试', operationId: randomUUID() })).rejects.toMatchObject({
       stdout: expect.stringContaining('UNAVAILABLE'),
     });
     expect(requests).toHaveLength(2);
