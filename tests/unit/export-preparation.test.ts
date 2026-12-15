@@ -51,6 +51,7 @@ import { buildStageRenderModel } from '../../src/shared/stage/render-model';
 import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExportShotAtTime';
 import { planPngSequenceFrames } from '../../src/shared/export-types';
 import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
+import * as assetReferences from '../../src/domain/validators/referenceScanner';
 import {
   buildProject,
   buildProjectWithAnimation,
@@ -529,6 +530,30 @@ it('keeps bounded observation staging isolated and falls back to the owned disk 
   expect(store.disposeSync()).toEqual([]);
   expect(await readdir(store.rootDirectory)).toEqual([]);
   await fixture.service.dispose();
+});
+
+it('does not scan reference labels for unrelated assets in scoped visual preparation', () => {
+  const project = projectWithMedia();
+  const expected = collectExportPreparationMedia(project, IDS.layerChar);
+  const unused = Array.from({ length: 100 }, (_, index) => ({
+    ...project.assets[0]!, id: randomUUID(), name: 'Unused ' + index, relativePath: 'assets/unused-' + index + '.png',
+  }));
+  const scan = vi.spyOn(assetReferences, 'scanAssetReferences');
+  try {
+    const shots = project.shots.map(shot => ({ ...shot, layers: shot.layers.map(layer =>
+      layer.id === IDS.layerAsset
+        ? { ...layer, visible: false, source: { kind: 'asset' as const, assetId: unused[0]!.id } }
+        : layer,
+    ) }));
+    const actual = collectExportPreparationMedia({ ...project, shots, assets: [...project.assets, ...unused] }, IDS.layerChar);
+    expect(actual).toEqual(expected);
+    expect(scan.mock.calls.length).toBeGreaterThan(0);
+    const scanned = scan.mock.calls.map(([, id]) => id);
+    expect(scanned).toEqual([...new Set(scanned)]);
+    expect(scanned.every(id => actual.some(({ asset }) => asset.id === id))).toBe(true);
+  } finally {
+    scan.mockRestore();
+  }
 });
 
 describe('DL-01 export preparation domain rules', () => {

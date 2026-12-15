@@ -252,7 +252,7 @@ function addShotVisualAssets(
   project: Project,
   shot: Project['shots'][number],
   shotIndex: number,
-  referencesByAssetId: ReadonlyMap<string, readonly AssetReference[]>,
+  getAssetReferences: (assetId: string) => readonly AssetReference[],
   outputLayerId?: string,
 ): void {
   const fallbackUsage = ['镜头“' + shot.name + '”的图像素材'];
@@ -311,7 +311,7 @@ function addShotVisualAssets(
         );
         if (asset?.kind !== 'image') continue;
         const labels = referenceLabelsForShot(
-          referencesByAssetId.get(asset.id) ?? [],
+          getAssetReferences(asset.id),
           project,
           shotIndex,
         );
@@ -369,7 +369,7 @@ function addShotVisualAssets(
     );
     if (!mouthAsset || mouthAsset.kind !== 'image') continue;
     const labels = referenceLabelsForShot(
-      referencesByAssetId.get(mouthAsset.id) ?? [],
+      getAssetReferences(mouthAsset.id),
       project,
       shotIndex,
     );
@@ -387,7 +387,7 @@ function addShotAnimationMedia(
   project: Project,
   shot: Project['shots'][number],
   shotIndex: number,
-  referencesByAssetId: ReadonlyMap<string, readonly AssetReference[]>,
+  getAssetReferences: (assetId: string) => readonly AssetReference[],
   outputLayerId?: string,
 ): void {
   const sampleTimes = new Set(shotVisualSampleTimes(shot));
@@ -538,7 +538,7 @@ function addShotAnimationMedia(
       );
       if (!asset || asset.kind !== 'image') continue;
       const labels = referenceLabelsForShot(
-        referencesByAssetId.get(asset.id) ?? [],
+        getAssetReferences(asset.id),
         project,
         shotIndex,
       );
@@ -558,12 +558,17 @@ export function collectExportPreparationMedia(
   outputLayerId?: string,
 ): ExportPreparationMediaSource[] {
   const entries = new Map<string, ExportPreparationMediaSource>();
-  const referencesByAssetId = new Map(
-    project.assets.map((asset) => [
-      asset.id,
-      scanAssetReferences(project, asset.id),
-    ]),
-  );
+  // Usage labels are needed only for actual Character/FLA dependencies.
+  // Do not traverse the selected Shot and the rest of the definitions for
+  // every unrelated asset in the Project catalog on a single-frame capture.
+  const labelsByAssetId = new Map<string, readonly AssetReference[]>();
+  const getAssetReferences = (assetId: string): readonly AssetReference[] => {
+    const cached = labelsByAssetId.get(assetId);
+    if (cached) return cached;
+    const references = scanAssetReferences(project, assetId);
+    labelsByAssetId.set(assetId, references);
+    return references;
+  };
 
   project.shots.forEach((shot, shotIndex) => {
     addShotVisualAssets(
@@ -571,7 +576,7 @@ export function collectExportPreparationMedia(
       project,
       shot,
       shotIndex,
-      referencesByAssetId,
+      getAssetReferences,
       outputLayerId,
     );
     addShotAnimationMedia(
@@ -579,7 +584,7 @@ export function collectExportPreparationMedia(
       project,
       shot,
       shotIndex,
-      referencesByAssetId,
+      getAssetReferences,
       outputLayerId,
     );
 
