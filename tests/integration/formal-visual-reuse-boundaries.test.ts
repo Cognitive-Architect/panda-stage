@@ -13,7 +13,9 @@ import {
   configureFormalOutput, DEFAULT_EXPORT_OUTPUT_CONFIGURATION, fitExportRectangle,
   type ExportOutputConfiguration,
 } from '../../src/shared/export-output-profile';
-import { EXPORT_PREPARATION_SUPPORT_PROFILE, SpriteSheetAtlasOptionsSchema } from '../../src/shared/export-preparation-types';
+import {
+  EXPORT_PREPARATION_SUPPORT_PROFILE, ExportPreparationCandidateSchema, SpriteSheetAtlasOptionsSchema,
+} from '../../src/shared/export-preparation-types';
 import { formatFrameFileName, type ExportLoadFormalRequest } from '../../src/shared/export-types';
 import { buildProject, IDS } from '../unit/domain/testProject';
 
@@ -40,7 +42,7 @@ it('publishes the right PNG and atlas pixels across composition, event and froze
       ...base, durationMs: 125, backgroundLayerId: null,
       layers: base.layers.filter(layer => layer.id === IDS.layerAsset),
       timelineEvents: [
-        { id: randomUUID(), layerId: IDS.layerAsset, type: 'flip', startMs: 42, endMs: 42, flipped: true },
+        { id: randomUUID(), layerId: IDS.layerAsset, type: 'flip', axis: 'horizontal', startMs: 42, endMs: 42, flipped: true },
         { id: randomUUID(), layerId: IDS.layerAsset, type: 'visibility', startMs: 84, endMs: 84, visible: false },
       ],
     };
@@ -100,25 +102,26 @@ it('publishes the right PNG and atlas pixels across composition, event and froze
     } = {}) => {
       const { bytes = image, instance = 1, region, isolated, atlas, transparent = true } = options;
       const outputPath = path.join(root, name);
+      const candidate = ExportPreparationCandidateSchema.parse({
+        version: 1, snapshotId: randomUUID(), jobId: randomUUID(), attemptId: randomUUID(),
+        projectId: project.id, projectName: project.name, projectRoot: root,
+        openInstanceId: instance, revision: 1, dirtyAtCapture: false, capturedAt: new Date().toISOString(),
+        project: { ...project, shots: [shot] }, cameraMode: 'static', scope: { kind: 'shot', shotId: shot.id },
+        renderSettings: configureFormalOutput({ ...originalSettings, ...options.settings }, 'images'),
+        pngSequence: { shotId: shot.id, transparent, ...(isolated ? { layerId: IDS.layerAsset } : {}),
+          ...(atlas ? { spriteSheet: true, spriteSheetOptions: SpriteSheetAtlasOptionsSchema.parse({
+            trim: false, padding: 0, extrusion: 0, columns: 3,
+          }) } : {}) },
+        outputIntent: { selectionId: randomUUID(), targetPath: outputPath,
+          fileName: name, overwriteApproved: false, targetIdentity: null },
+        supportProfileVersion: support.version, supportProfile: support,
+        mediaManifest: [{ assetId: IDS.assetBg, kind: 'image', sourceRelativePath: 'bg.png',
+          contentHandleId: randomUUID(), contentRelativePath: 'frozen.png', mimeType: 'image/png',
+          usages: ['fixture'], byteLength: bytes.byteLength, sha256: createHash('sha256').update(bytes).digest('hex') }],
+        totalMediaBytes: bytes.byteLength,
+      });
       const input: FrozenExportInput = {
-        candidate: {
-          version: 1, snapshotId: randomUUID(), jobId: randomUUID(), attemptId: randomUUID(),
-          projectId: project.id, projectName: project.name, projectRoot: root,
-          openInstanceId: instance, revision: 1, dirtyAtCapture: false, capturedAt: new Date().toISOString(),
-          project: { ...project, shots: [shot] }, cameraMode: 'static', scope: { kind: 'shot', shotId: shot.id },
-          renderSettings: configureFormalOutput({ ...originalSettings, ...options.settings }, 'images'),
-          pngSequence: { shotId: shot.id, transparent, ...(isolated ? { layerId: IDS.layerAsset } : {}),
-            ...(atlas ? { spriteSheet: true, spriteSheetOptions: SpriteSheetAtlasOptionsSchema.parse({
-              trim: false, padding: 0, extrusion: 0, columns: 3,
-            }) } : {}) },
-          outputIntent: { selectionId: randomUUID(), targetPath: outputPath,
-            fileName: name, overwriteApproved: false, targetIdentity: null },
-          supportProfileVersion: support.version, supportProfile: support,
-          mediaManifest: [{ assetId: IDS.assetBg, kind: 'image', sourceRelativePath: 'bg.png',
-            contentHandleId: randomUUID(), contentRelativePath: 'frozen.png', mimeType: 'image/png',
-            usages: ['fixture'], byteLength: bytes.byteLength, sha256: createHash('sha256').update(bytes).digest('hex') }],
-          totalMediaBytes: bytes.byteLength,
-        },
+        candidate: { ...candidate, project: { ...project, shots: [shot] } },
         media: [{ assetId: IDS.assetBg, kind: 'image', mimeType: 'image/png', bytes }],
       };
       captures = [];
