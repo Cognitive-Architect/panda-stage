@@ -8,6 +8,7 @@ import {
   applyRehearsalChanges,
   matchesRehearsalChangeScope,
   rehearsalChanges,
+  rehearsalSharedSceneDependencyConflicts,
   retimeRehearsalChanges,
   type RehearsalChange,
   type RehearsalScopeOptions,
@@ -173,6 +174,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       }
       case 'combine': {
         const parents = action.picks.map(pick => find(pick.candidateId));
+        const retimeConflicts: RehearsalSelector[][] = [];
         const selectedByPick: Array<{ candidateId: string; changes: RehearsalChange[] }> = action.picks.map((pick, i) => {
           const parent = parents[i]!;
           let matched: RehearsalChange[];
@@ -183,13 +185,16 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
               return match;
             });
           } else if (pick.scope) {
-            matched = parent.changes.filter(change => matchesRehearsalChangeScope(change, pick.scope!));
+            matched = parent.changes.filter(change => matchesRehearsalChangeScope(change, pick.scope!, { base: set.base, candidate: parent.project }));
             if (!matched.length) throw new Error('No candidate changes matched the requested combine scope.');
           } else {
             throw new Error('Each pick requires paths or a scope selector.');
           }
           if (pick.retime) {
-            matched = retimeRehearsalChanges(matched, pick.retime);
+            const retimed = retimeRehearsalChanges(matched, pick.retime, { base: set.base, candidate: parent.project });
+            matched = retimed.changes.map(change => change.retimeBundle ?
+              { ...change, retimeBundle: JSON.stringify([i, change.retimeBundle]) } : change);
+            retimeConflicts.push(...retimed.conflicts);
           }
           return { candidateId: parent.id, changes: matched };
         });
@@ -209,14 +214,15 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         }
 
         const policy = action.conflictPolicy ?? 'report';
-        const resolvedChanges: RehearsalChange[] = [];
+        let resolvedChanges: RehearsalChange[] = [];
         const overlapConflictPaths: RehearsalSelector[][] = [];
         const conflictDetails: Array<{
           path: RehearsalSelector[];
           candidates: Array<{ candidateId: string; before: unknown; after: unknown }>;
         }> = [];
         const resolvedConflicts: Array<{ path: RehearsalSelector[]; winnerCandidateId: string; policy: string }> = [];
-        const skippedConflicts: RehearsalSelector[][] = [];
+        const skippedConflicts: RehearsalSelector[][] = policy === 'skip-conflicts' ? [...retimeConflicts] : [];
+        if (policy !== 'skip-conflicts') overlapConflictPaths.push(...retimeConflicts);
 
         for (const [key, entries] of byPath) {
           if (entries.length === 1) {
@@ -258,6 +264,69 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           }
         }
 
+        // Different Event IDs can still collide on an exclusive authoring range.
+        // Compare actual transformed intervals, not their ID keys.
+        const blocked = new Set<RehearsalChange>();
+        const interval = (change: RehearsalChange) => {
+          const collection = change.path[2], shot = change.path[1], value = change.after;
+          if (!collection || !('field' in collection) || collection.field !== 'timelineEvents' ||
+              !shot || !('id' in shot) || !value || typeof value !== 'object' ||
+              !('type' in value) || !('startMs' in value) || !('endMs' in value) || !('layerId' in value) ||
+              (value.type !== 'character-action' && value.type !== 'graphic-playback') ||
+              typeof value.startMs !== 'number' || typeof value.endMs !== 'number') return undefined;
+          return { shot: shot.id, type: value.type, layer: value.layerId, start: value.startMs, end: value.endMs };
+        };
+        const intervals = resolvedChanges.flatMap(change => {
+          const span = interval(change);
+          return span ? [{ change, span }] : [];
+        });
+        for (const [i, left] of intervals.entries()) {
+          for (const right of intervals.slice(i + 1)) {
+            if ((policy === 'prefer-first' || policy === 'prefer-last') && (blocked.has(left.change) || blocked.has(right.change))) continue;
+            const { span: a } = left, { span: b } = right;
+            if (a.shot !== b.shot || a.layer !== b.layer || a.type !== b.type || a.end <= b.start || b.end <= a.start) continue;
+            const candidates = [left.change, right.change].map(change => ({
+              candidateId: byPath.get(JSON.stringify(change.path))?.find(entry => entry.change === change)?.candidateId ?? '',
+              before: change.before, after: change.after,
+            }));
+            const leftWinner = resolutionMap.get(JSON.stringify(left.change.path));
+            const rightWinner = resolutionMap.get(JSON.stringify(right.change.path));
+            const explicit = leftWinner ?? rightWinner;
+            const index = explicit ? candidates.findIndex(candidate => candidate.candidateId === explicit) :
+              policy === 'prefer-first' ? 0 : policy === 'prefer-last' ? 1 : -1;
+            if (index >= 0) {
+              const winner = index === 0 ? left : right, loser = index === 0 ? right : left;
+              blocked.add(loser.change);
+              resolvedConflicts.push({ path: loser.change.path, winnerCandidateId: candidates[index]!.candidateId, policy: explicit ? 'explicit' : policy });
+              if (winner === right) break;
+            } else {
+              blocked.add(left.change);
+              blocked.add(right.change);
+              const target = policy === 'skip-conflicts' ? skippedConflicts : overlapConflictPaths;
+              target.push(left.change.path, right.change.path);
+              conflictDetails.push({ path: right.change.path, candidates });
+            }
+          }
+        }
+        const bundles = new Map<string, RehearsalChange[]>();
+        for (const pick of selectedByPick) for (const change of pick.changes) {
+          if (change.retimeBundle) {
+            const pair = bundles.get(change.retimeBundle) ?? [];
+            pair.push(change);
+            bundles.set(change.retimeBundle, pair);
+          }
+        }
+        const resolvedSet = new Set(resolvedChanges);
+        for (const pair of bundles.values()) {
+          if (pair.some(change => !resolvedSet.has(change) || blocked.has(change))) {
+            for (const change of pair) if (!blocked.has(change)) {
+              blocked.add(change);
+              skippedConflicts.push(change.path);
+            }
+          }
+        }
+        resolvedChanges = resolvedChanges.filter(change => !blocked.has(change));
+
         if (overlapConflictPaths.length > 0) {
           return result({
             status: 'conflict',
@@ -267,10 +336,26 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           });
         }
 
-        const combined = applyRehearsalChanges(set.base, resolvedChanges, {
+        const apply = () => applyRehearsalChanges(set.base, resolvedChanges, {
           ...set.scopeOptions,
           skipConflicts: policy === 'skip-conflicts',
         });
+        let combined = apply();
+        if (policy === 'skip-conflicts' && combined.conflicts.length) {
+          const applied = new Set(combined.appliedPaths?.map(path => JSON.stringify(path)));
+          const incomplete = new Set<string>();
+          for (const change of resolvedChanges) {
+            if (change.retimeBundle && !applied.has(JSON.stringify(change.path))) incomplete.add(change.retimeBundle);
+          }
+          if (incomplete.size) {
+            resolvedChanges = resolvedChanges.filter(change => {
+              if (!change.retimeBundle || !incomplete.has(change.retimeBundle)) return true;
+              skippedConflicts.push(change.path);
+              return false;
+            });
+            combined = apply();
+          }
+        }
         if (combined.conflicts.length && policy !== 'skip-conflicts') {
           return result({ status: 'conflict', conflicts: combined.conflicts });
         }
@@ -318,6 +403,11 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         const current = editor.current.project;
         const rebased = applyRehearsalChanges(current, candidate.changes, set.scopeOptions);
         if (rebased.conflicts.length) return result({ status: 'conflict', conflicts: rebased.conflicts, revision: editor.current.revision });
+        const dependencyConflicts = rehearsalSharedSceneDependencyConflicts(set.base, current, rebased.project);
+        if (dependencyConflicts.length) return result({
+          status: 'conflict', conflicts: dependencyConflicts, revision: editor.current.revision,
+          message: 'Shared Scene inheritance changed. Replan including the affected Shots before confirming.',
+        });
         // Compare the actual rebased native result, not an old link or a path
         // whose selector may be the entire collection.
         const sharedImpact = analyzeRehearsalSharedImpact(current, rebased.project);

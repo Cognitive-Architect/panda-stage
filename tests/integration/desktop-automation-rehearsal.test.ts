@@ -3,7 +3,8 @@ import { expect, it } from 'vitest';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
-import { ProjectSchema, ShotService, type Project } from '../../src/domain';
+import { LayerService, ProjectSchema, ShotService, type Project } from '../../src/domain';
+import { FACE_GRAPHIC_ID, graphicFaceProject } from '../helpers/graphicFaceProject';
 import { buildProject, IDS } from '../unit/domain/testProject';
 
 it('compares five isolated variants, derives and combines edits, then commits exactly one undoable edit', () => {
@@ -127,4 +128,141 @@ it('rehearses a formal camera and an existing audio clip across two Shots withou
   expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
   expect(editorProjectStore.undo()).toBe(true);
   expect(editorProjectStore.getSnapshot()?.project).toEqual(initial.project);
+});
+
+it('combines D and B through the formal command, with a shifted existing event, authored key, and partial grid collision', () => {
+  const project = buildProject();
+  const layer = project.shots[0]!.layers.find(row => row.id === IDS.layerChar)!;
+  const eventId = randomUUID();
+  project.shots[0]!.timelineEvents.push({ id: eventId, type: 'flip', layerId: layer.id, startMs: 500, endMs: 500, axis: 'horizontal', flipped: false });
+  layer.shotMotion = { tracks: [{ target: { kind: 'layer', layerId: layer.id }, property: 'transform.offsetX', keys: [
+    { timeMs: 0, value: 0, interpolationToNext: 'linear' },
+    { timeMs: 500, value: 10, interpolationToNext: 'ease-in' },
+    { timeMs: 1000, value: 20, interpolationToNext: 'linear' },
+  ] }] };
+  editorProjectStore.open('retimed-rehearsal.pandastage', project);
+  const initial = editorProjectStore.getSnapshot()!;
+  const session = { sessionId: randomUUID(), projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+  const run = (action: unknown) => {
+    const parsed = DesktopAutomationRendererRequestSchema.parse({
+      sessionId: session.sessionId, requestId: randomUUID(), deadlineMs: Date.now() + 5_000, appVersion: 'test',
+      command: { name: 'rehearsal', session, action },
+    });
+    const answer = executeDesktopAutomation(parsed, () => false);
+    if (!answer.ok) throw new Error(answer.message);
+    return answer.data;
+  };
+  const started = run({ kind: 'start', goal: '排练定点合成', shotIds: [IDS.shot], expectedRevision: initial.revision,
+    variants: [
+      { label: 'D', operations: [{ name: 'shot.rename', shotId: IDS.shot, title: '合成后的镜头' }] },
+      { label: 'B', operations: [
+        { name: 'layer.temporal.edit', shotId: IDS.shot, layerId: layer.id, edit: { kind: 'flip.set', timeMs: 500, flipped: true } },
+        { name: 'layer.keyframe', shotId: IDS.shot, layerId: layer.id,
+          edit: { kind: 'upsert', timeMs: 500, values: { 'transform.offsetX': 120 } } },
+      ] },
+    ] });
+  const [d, b] = started.candidates as Array<{ id: string; paths: unknown }>;
+  const setId = started.setId;
+  const pickB = { candidateId: b!.id, scope: { layerIds: [layer.id], timeRange: { startMs: 450, endMs: 650 } } };
+  const pickD = { candidateId: d!.id, paths: d!.paths };
+  const conflict = run({ kind: 'combine', setId, label: '碰撞', picks: [pickD, { ...pickB, retime: { offsetMs: 500 } }] });
+  expect(conflict).toMatchObject({ status: 'conflict', nonConflictingCount: 2 });
+  const partial = run({ kind: 'combine', setId, label: '保留无冲突项', conflictPolicy: 'skip-conflicts',
+    picks: [pickD, { ...pickB, retime: { offsetMs: 500 } }] });
+  expect(partial).toMatchObject({ appliedCount: 2, skippedConflicts: [expect.arrayContaining([{ timeMs: 1000 }])] });
+  const compatible = run({ kind: 'combine', setId, label: 'D+B', picks: [pickD, { ...pickB, retime: { offsetMs: 250 } }] });
+  const candidate = compatible.candidate as { id: string };
+  expect(editorProjectStore.getSnapshot()).toBe(initial);
+  expect(run({ kind: 'confirm', setId, candidateId: candidate.id, expectedRevision: initial.revision })).toMatchObject({ changed: true });
+  const committed = editorProjectStore.getSnapshot()!.project;
+  const shot = committed.shots[0]!;
+  expect(shot.name).toBe('合成后的镜头');
+  expect(shot.timelineEvents.find(row => row.id === eventId)).toMatchObject({ startMs: 750, endMs: 750, flipped: true });
+  expect(shot.layers.find(row => row.id === layer.id)?.shotMotion?.tracks[0]?.keys).toEqual(expect.arrayContaining([
+    expect.objectContaining({ timeMs: 500, value: 10 }), expect.objectContaining({ timeMs: 750, value: 120, interpolationToNext: 'ease-in' }),
+  ]));
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(editorProjectStore.getSnapshot()).toMatchObject({ project: initial.project });
+  expect(editorProjectStore.redo()).toBe(true);
+  expect(editorProjectStore.getSnapshot()).toMatchObject({ project: committed });
+});
+
+it.each([false, true])('keeps a native 500→750 move atomic under +250 retime (destination occupied: %s)', occupied => {
+  const project = buildProject();
+  const layer = project.shots[0]!.layers.find(row => row.id === IDS.layerChar)!;
+  layer.shotMotion = { tracks: [{ target: { kind: 'layer', layerId: layer.id }, property: 'transform.offsetX', keys: [
+    { timeMs: 0, value: 0, interpolationToNext: 'linear' },
+    { timeMs: 500, value: 70, interpolationToNext: 'ease-in' },
+    ...(occupied ? [{ timeMs: 1000, value: 99, interpolationToNext: 'linear' as const }] : []),
+  ] }] };
+  editorProjectStore.open('atomic-retime.pandastage', project);
+  const initial = editorProjectStore.getSnapshot()!;
+  const session = { sessionId: randomUUID(), projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+  const run = (action: unknown) => {
+    const input = DesktopAutomationRendererRequestSchema.parse({ sessionId: session.sessionId, requestId: randomUUID(),
+      deadlineMs: Date.now() + 5_000, appVersion: 'test', command: { name: 'rehearsal', session, action } });
+    const answer = executeDesktopAutomation(input, () => false);
+    if (!answer.ok) throw new Error(answer.message);
+    return answer.data;
+  };
+  const start = run({ kind: 'start', goal: '原生关键帧移动', expectedRevision: initial.revision, shotIds: [IDS.shot],
+    variants: [
+      { label: '位移', operations: [{ name: 'layer.keyframe', shotId: IDS.shot, layerId: layer.id,
+        edit: { kind: 'move', fromTimeMs: 500, toTimeMs: 750 } }] },
+      { label: '无关改名', operations: [{ name: 'shot.rename', shotId: IDS.shot, title: '保留改名' }] },
+    ] });
+  const [move, other] = start.candidates as Array<{ id: string; paths: unknown }>;
+  const merged = run({ kind: 'combine', setId: start.setId, label: '移动与改名', conflictPolicy: 'skip-conflicts',
+    picks: [
+      { candidateId: move!.id, paths: move!.paths, retime: { offsetMs: 250 } },
+      { candidateId: other!.id, paths: other!.paths },
+    ] });
+  expect(merged.appliedCount).toBe(occupied ? 1 : 3);
+  if (occupied) expect(merged.skippedConflicts).toEqual(expect.arrayContaining([
+    expect.arrayContaining([{ timeMs: 500 }]), expect.arrayContaining([{ timeMs: 1000 }]),
+  ]));
+  const candidate = merged.candidate as { id: string };
+  expect(run({ kind: 'confirm', setId: start.setId, candidateId: candidate.id, expectedRevision: initial.revision })).toMatchObject({ changed: true });
+  const shot = editorProjectStore.getSnapshot()!.project.shots[0]!;
+  expect(shot.name).toBe('保留改名');
+  const keys = shot.layers.find(row => row.id === layer.id)?.shotMotion?.tracks[0]?.keys;
+  expect(keys?.map(row => [row.timeMs, row.value])).toEqual(occupied ? [[0, 0], [500, 70], [1000, 99]] : [[0, 0], [1000, 70]]);
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(editorProjectStore.getSnapshot()?.project).toEqual(initial.project);
+});
+
+it('reports different Graphic event IDs whose remapped intervals collide, and skips only those intervals', () => {
+  const { project, layer } = new LayerService().createFromAnimation(graphicFaceProject(false), IDS.shot, {
+    animationId: FACE_GRAPHIC_ID, startTimeMs: 0, position: { x: 200, y: 100 }, playback: { mode: 'loop', endBehavior: 'hold' },
+  });
+  editorProjectStore.open('overlap-retime.pandastage', project);
+  const initial = editorProjectStore.getSnapshot()!;
+  const session = { sessionId: randomUUID(), projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+  const run = (action: unknown) => {
+    const input = DesktopAutomationRendererRequestSchema.parse({ sessionId: session.sessionId, requestId: randomUUID(),
+      deadlineMs: Date.now() + 5_000, appVersion: 'test', command: { name: 'rehearsal', session, action } });
+    const answer = executeDesktopAutomation(input, () => false);
+    if (!answer.ok) throw new Error(answer.message);
+    return answer.data;
+  };
+  const graphic = (timeMs: number, endMs: number) => ({ name: 'layer.temporal.edit', shotId: IDS.shot, layerId: layer.id,
+    edit: { kind: 'graphic-playback.sync', animationId: FACE_GRAPHIC_ID, timeMs, endMs,
+      settings: { firstFrame: 1, range: { firstFrame: 0, lastFrame: 2 }, playback: { mode: 'loop', endBehavior: 'hold' } } } });
+  const start = run({ kind: 'start', goal: '排练重叠图元', expectedRevision: initial.revision, shotIds: [IDS.shot], variants: [
+    { label: '第一段', operations: [graphic(250, 625)] },
+    { label: '第二段', operations: [graphic(1000, 1375)] },
+    { label: '无关改名', operations: [{ name: 'shot.rename', shotId: IDS.shot, title: '保留改名' }] },
+  ] });
+  const [a, b, other] = start.candidates as Array<{ id: string; paths: unknown }>;
+  const input = { kind: 'combine', setId: start.setId, label: '重叠排练', picks: [
+    { candidateId: a!.id, paths: a!.paths, retime: { offsetMs: 500 } },
+    { candidateId: b!.id, paths: b!.paths, retime: { offsetMs: -125 } },
+    { candidateId: other!.id, paths: other!.paths },
+  ] };
+  expect(run(input)).toMatchObject({ status: 'conflict', conflicts: [expect.any(Array), expect.any(Array)], nonConflictingCount: 1 });
+  const merged = run({ ...input, conflictPolicy: 'skip-conflicts' });
+  expect(merged).toMatchObject({ appliedCount: 1, skippedConflicts: [expect.any(Array), expect.any(Array)] });
+  const candidate = merged.candidate as { id: string };
+  expect(run({ kind: 'confirm', setId: start.setId, candidateId: candidate.id, expectedRevision: initial.revision })).toMatchObject({ changed: true });
+  expect(editorProjectStore.getSnapshot()!.project.shots[0]).toMatchObject({ name: '保留改名', timelineEvents: [] });
 });

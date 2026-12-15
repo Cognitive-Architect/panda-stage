@@ -346,7 +346,6 @@ describe('Loop I (#1730): lightweight real-pixel observation, 5-variant rehearsa
           },
         ],
       });
-      expect(mergedDB.ok).toBe(true);
       if (!mergedDB.ok) throw new Error(mergedDB.message);
       const mergedId = (mergedDB.data.candidate as { id: string }).id;
 
@@ -366,6 +365,9 @@ describe('Loop I (#1730): lightweight real-pixel observation, 5-variant rehearsa
       expect(confirmed.ok && confirmed.data).toMatchObject({ status: 'confirmed', changed: true });
       const committed = editorProjectStore.getSnapshot()!;
       expect(committed.project.shots[0]!.camera?.mode).toBe('manual');
+      expect(committed.project.shots[0]!.camera?.keys).toContainEqual(expect.objectContaining({ timeMs: 500, zoom: 1.25 }));
+      expect(committed.project.shots[0]!.layers.find(layer => layer.id === layerBId)?.shotMotion?.tracks[0]?.keys)
+        .toEqual(expect.arrayContaining([expect.objectContaining({ timeMs: 0 }), expect.objectContaining({ timeMs: 375, value: 140 })]));
       expect(committed.project.shots[0]!.audioClips).toHaveLength(1);
       expect(committed.project.shots[0]!.audioClips[0]!.startMs).toBe(375); // 250 + 125ms retime!
       expect(committed.project.shots[0]!.timelineEvents.some(e => e.type === 'flip' && e.flipped)).toBe(true);

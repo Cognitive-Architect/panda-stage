@@ -139,3 +139,55 @@ it('does not treat a separate shared definition edited after planning as affecte
   expect(editorProjectStore.undo()).toBe(true);
   expect(editorProjectStore.getSnapshot()?.project).toEqual(live.project);
 });
+
+it('rejects a stale materialized scene update when a new Shot links after rehearsal, then safely replans both', () => {
+  const project = new ShotService().create(buildProject(), { name: '独立镜', durationMs: 3000 });
+  const otherId = project.shots.at(-1)!.id;
+  editorProjectStore.open('rehearsal-new-inheritance.pandastage', project);
+  const session = { sessionId: randomUUID(), projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+  const snapshot = () => editorProjectStore.getSnapshot()!;
+  const run = (command: unknown) => {
+    const request = DesktopAutomationRendererRequestSchema.parse({
+      sessionId: session.sessionId, requestId: randomUUID(), deadlineMs: Date.now() + 5000,
+      appVersion: 'test', command,
+    });
+    const answer = executeDesktopAutomation(request, () => false);
+    if (!answer.ok) throw new Error(answer.message);
+    return answer.data;
+  };
+  const shared = (operation: unknown) => ({ name: 'c02.shared-scene', operation });
+  const apply = (operation: unknown) => run({ ...shared(operation), session, expectedRevision: snapshot().revision });
+  apply({ kind: 'extract', shotId: IDS.shot, name: '复用布景', layerIds: [IDS.layerBg], linkSourceShot: true });
+  const scene = snapshot().project.sharedScenes![0]!;
+  const memberId = scene.members[0]!.memberId;
+  const operation = shared({ kind: 'update-member', sharedSceneId: scene.id, memberId, patch: { x: 340 } });
+  const plan = (shotIds: string[]) => {
+    const draft = run({ name: 'rehearsal', session, action: {
+      kind: 'start', expectedRevision: snapshot().revision, goal: '移动已关联布景', shotIds,
+      allowSharedDefinitions: true, allowSharedScenes: true, variants: [{ label: '候选位置', operations: [operation] }],
+    } });
+    return { setId: draft.setId, candidateId: (draft.candidates as { id: string }[])[0]!.id };
+  };
+  const confirm = (ids: ReturnType<typeof plan>) => run({ name: 'rehearsal', session, action: {
+    kind: 'confirm', ...ids, expectedRevision: snapshot().revision, authorizeSharedImpact: true,
+  } });
+  const stale = plan([IDS.shot]);
+  apply({ kind: 'link', shotId: otherId, sharedSceneId: scene.id });
+  editorProjectStore.editProject(value => ({ ...value, name: '保留人工修改' }), 'owner');
+  const linked = snapshot();
+  const historyCount = editorProjectStore.history.getSnapshot().undoCount;
+  expect(confirm(stale)).toMatchObject({ status: 'conflict',
+    conflicts: [[{ field: 'shots' }, { id: otherId }, { field: 'sharedSceneLink' }]],
+  });
+  expect(snapshot()).toBe(linked);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(historyCount);
+
+  expect(confirm(plan([IDS.shot, otherId]))).toMatchObject({ status: 'confirmed', changed: true,
+    sharedImpact: { affectedShotIds: [IDS.shot, otherId] },
+  });
+  expect(snapshot().project.name).toBe('保留人工修改');
+  expect(snapshot().project.shots.map(shot =>
+    shot.layers.find(layer => layer.id === shot.sharedSceneLink?.memberLayerIds[memberId])?.x)).toEqual([340, 340]);
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(snapshot().project).toEqual(linked.project);
+});

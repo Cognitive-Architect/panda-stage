@@ -2,6 +2,7 @@ import type { Project } from '../models/project';
 import type { AnimationInterpolationSchema } from '../models/animationKeys';
 import type { z } from 'zod';
 import { snapToFrame } from '../timeline/frame-grid';
+import { materializeSharedSceneIntoShot } from './SharedSceneService';
 import { rehearsalSemanticContext } from './rehearsal-semantic-guards';
 import { animationTargetIdentity, AnimationTargetRefSchema } from '../models/animationCore';
 
@@ -13,6 +14,8 @@ export interface RehearsalChange {
   before: unknown;
   after: unknown;
   semantics?: { before: string | null; after: string | null };
+  /** Transient combine-only coupling; never part of a saved native diff. */
+  retimeBundle?: string;
 }
 
 export interface RehearsalScopeOptions {
@@ -219,6 +222,35 @@ export function analyzeRehearsalSharedImpact(before: Project, after: Project): R
   };
 }
 
+/**
+ * Shared Scene members are materialized in each Shot by C02, unlike dynamic
+ * definition references. A newly attached Shot (or changed inheritance mask)
+ * cannot be brought along merely by committing an old candidate's stored paths.
+ */
+export function rehearsalSharedSceneDependencyConflicts(base: Project, current: Project, candidate: Project): RehearsalSelector[][] {
+  const changedScenes = changedDefinitions(current.sharedScenes, candidate.sharedScenes);
+  if (!changedScenes.size) return [];
+  const baseShots = new Map(base.shots.map(shot => [shot.id, shot]));
+  const currentShots = new Map(current.shots.map(shot => [shot.id, shot]));
+  const definitions = new Map(candidate.sharedScenes?.map(scene => [scene.id, scene]));
+  const result = new Set<string>();
+  for (const id of new Set([...baseShots.keys(), ...currentShots.keys()])) {
+    const first = baseShots.get(id)?.sharedSceneLink;
+    const live = currentShots.get(id)?.sharedSceneLink;
+    if ((first && changedScenes.has(first.sharedSceneId) || live && changedScenes.has(live.sharedSceneId)) &&
+      !equal(first, live)) result.add(id);
+  }
+  for (const shot of candidate.shots) {
+    const sharedId = shot.sharedSceneLink?.sharedSceneId;
+    if (!sharedId || !changedScenes.has(sharedId)) continue;
+    const definition = definitions.get(sharedId);
+    // A resumed or composed candidate may have omitted inherited changes:
+    // check the formal materializer without writing or mutating the candidate.
+    if (!definition || !equal(materializeSharedSceneIntoShot(shot, definition), shot)) result.add(shot.id);
+  }
+  return [...result].map(id => [{ field: 'shots' }, { id }, { field: 'sharedSceneLink' }]);
+}
+
 export interface RehearsalChangeScopeFilter {
   readonly shotIds?: readonly string[];
   readonly layerIds?: readonly string[];
@@ -226,108 +258,327 @@ export interface RehearsalChangeScopeFilter {
   readonly timeRange?: { readonly startMs: number; readonly endMs: number };
 }
 
-function extractChangeTimesMs(change: RehearsalChange): number[] {
-  const times: number[] = [];
-  for (const part of change.path) {
-    if ('timeMs' in part) times.push(part.timeMs);
-  }
-  const inspect = (val: unknown) => {
-    if (!isRecord(val)) return;
-    if (typeof val.timeMs === 'number') times.push(val.timeMs);
-    if (typeof val.startMs === 'number') times.push(val.startMs);
-    if (typeof val.endMs === 'number') times.push(val.endMs);
-  };
-  inspect(change.after);
-  inspect(change.before);
-  return times;
+function fieldOf(part: RehearsalSelector | undefined) {
+  return part && 'field' in part ? part.field : undefined;
 }
 
-export function matchesRehearsalChangeScope(change: RehearsalChange, scope: RehearsalChangeScopeFilter): boolean {
+function idOf(part: RehearsalSelector | undefined) {
+  return part && 'id' in part ? part.id : undefined;
+}
+
+type RehearsalSides = { base: Project; candidate: Project };
+
+function timedOwnerPath(path: RehearsalSelector[]): RehearsalSelector[] | undefined {
+  const collection = fieldOf(path[2]);
+  if (collection && ['timelineEvents', 'audioClips', 'dialogues', 'recurringRules'].includes(collection) && idOf(path[3])) {
+    return path.slice(0, 4);
+  }
+  const timeIndex = path.findIndex(part => 'timeMs' in part);
+  if (timeIndex !== -1) return path.slice(0, timeIndex + 1);
+  const last = path.at(-1);
+  if (last && ('track' in last || fieldOf(last) === 'camera' || fieldOf(last) === 'shotMotion')) return path;
+  return undefined;
+}
+
+function timedRecords(value: unknown): Array<Record<string, unknown>> {
+  if (Array.isArray(value)) return value.flatMap(timedRecords);
+  if (!isRecord(value)) return [];
+  if (typeof value.timeMs === 'number' || typeof value.startMs === 'number') return [value];
+  return ['keys', 'tracks', 'overrides'].flatMap(field => Array.isArray(value[field]) ? timedRecords(value[field]) : []);
+}
+
+export function matchesRehearsalChangeScope(change: RehearsalChange, scope: RehearsalChangeScopeFilter, sides: RehearsalSides): boolean {
   const [root, shot, collection, member] = change.path;
-  if (scope.shotIds?.length) {
-    if (!root || !('field' in root) || root.field !== 'shots' || !shot || !('id' in shot) || !scope.shotIds.includes(shot.id)) {
-      return false;
-    }
-  }
-  if (scope.collections?.length) {
-    if (!collection || !('field' in collection) || !scope.collections.includes(collection.field)) {
-      return false;
-    }
-  }
+  if (scope.shotIds?.length && (fieldOf(root) !== 'shots' || !idOf(shot) || !scope.shotIds.includes(idOf(shot)!))) return false;
+  const collectionName = fieldOf(collection);
+  if (scope.collections?.length && (!collectionName || !scope.collections.includes(collectionName))) return false;
+
+  const timelineOwner = timedOwnerPath(change.path);
+  const ownerPath = collectionName === 'layers' && idOf(member) ? change.path.slice(0, 4) : timelineOwner;
+  const before = ownerPath ? lookup(sides.base, ownerPath).value : change.before;
+  const after = ownerPath ? lookup(sides.candidate, ownerPath).value : change.after;
   if (scope.layerIds?.length) {
-    const colName = collection && 'field' in collection ? collection.field : undefined;
-    if (colName === 'layers') {
-      if (!member || !('id' in member) || !scope.layerIds.includes(member.id)) return false;
-    } else if (colName === 'timelineEvents') {
-      const candidate = isRecord(change.after) ? change.after : isRecord(change.before) ? change.before : undefined;
-      const layerId = typeof candidate?.layerId === 'string' ? candidate.layerId : undefined;
-      if (!layerId || !scope.layerIds.includes(layerId)) return false;
-    } else {
-      return false;
-    }
+    const ids = collectionName === 'layers' ? [idOf(member)] : [before, after].flatMap(value =>
+      isRecord(value) ? [value.layerId, value.speakerLayerId] : []);
+    if (!ids.some(id => typeof id === 'string' && scope.layerIds!.includes(id))) return false;
   }
-  if (scope.timeRange) {
-    const times = extractChangeTimesMs(change);
-    if (times.length > 0 && !times.some(t => t >= scope.timeRange!.startMs && t <= scope.timeRange!.endMs)) {
-      return false;
-    }
-  }
-  return true;
+  if (!scope.timeRange) return true;
+
+  const { startMs, endMs } = scope.timeRange;
+  // Stable members carry their actual interval even when the chosen change is
+  // a property of the member. Whole containers are indivisible: don't let an
+  // in-range key silently select their unrelated out-of-range content.
+  const values = timelineOwner ? [lookup(sides.base, timelineOwner).value, lookup(sides.candidate, timelineOwner).value]
+    : [change.before, change.after];
+  const records = values.flatMap(timedRecords);
+  const intersects = (record: Record<string, unknown>) => {
+    const start = typeof record.timeMs === 'number' ? record.timeMs : record.startMs;
+    if (typeof start !== 'number') return false;
+    const end = record.endMs;
+    return typeof end === 'number' && end > start
+      ? start < endMs && end > startMs
+      : start >= startMs && start < endMs;
+  };
+  if (!records.length) return false;
+  const ownerEnd = timelineOwner?.at(-1);
+  const isWhole = !ownerEnd || 'track' in ownerEnd || 'field' in ownerEnd;
+  return isWhole ? records.every(intersects) : records.some(intersects);
 }
 
-function remapTime(value: number, options: RehearsalRetimeOptions): number {
+function remapTime(value: number, options: RehearsalRetimeOptions, grid: boolean) {
   const anchor = options.anchorMs ?? 0;
-  const scale = options.scale ?? 1;
-  const offset = options.offsetMs ?? 0;
-  return Math.max(0, snapToFrame(anchor + (value - anchor) * scale + offset));
+  const raw = anchor + (value - anchor) * (options.scale ?? 1) + (options.offsetMs ?? 0);
+  if (!Number.isFinite(raw) || raw < 0) return undefined;
+  return grid ? snapToFrame(raw) : Math.round(raw);
 }
 
-function remapTimingValue(value: unknown, options: RehearsalRetimeOptions): unknown {
-  if (Array.isArray(value)) return value.map(item => remapTimingValue(item, options));
-  if (!isRecord(value)) return value;
-  const next: Record<string, unknown> = { ...value };
-  if (typeof next.timeMs === 'number') next.timeMs = remapTime(next.timeMs, options);
-  if (typeof next.startMs === 'number') next.startMs = remapTime(next.startMs, options);
-  if (typeof next.endMs === 'number') {
-    const mappedEnd = remapTime(next.endMs, options);
-    next.endMs = typeof next.startMs === 'number' ? Math.max(next.startMs, mappedEnd) : mappedEnd;
+function timingAnchored(project: Project, path: RehearsalSelector[], record: Record<string, unknown>) {
+  if (typeof record.dialogueAnchorId === 'string') return true;
+  const shot = project.shots.find(row => row.id === idOf(path[1]));
+  const collection = fieldOf(path[2]), member = idOf(path[3]);
+  return Boolean(shot?.dialogueAnchors?.some(anchor =>
+    collection === 'timelineEvents' && anchor.target.kind === 'event' && anchor.target.eventId === member ||
+    collection === 'dialogues' && anchor.dialogueId === member));
+}
+
+function remapContainer(value: unknown, options: RehearsalRetimeOptions, durationMs: number): unknown {
+  if (Array.isArray(value)) {
+    const rows = value.map(item => remapContainer(item, options, durationMs));
+    const times = rows.filter(isRecord).flatMap(row => typeof row.timeMs === 'number' ? [row.timeMs] : []);
+    if (new Set(times).size !== times.length) throw new Error('The new frame grid collapses more than one sample into the same time.');
+    return rows;
   }
-  if (Array.isArray(next.keys)) {
-    next.keys = next.keys.map(k => remapTimingValue(k, options));
+  if (!isRecord(value)) return value;
+  if (typeof value.dialogueAnchorId === 'string') throw new Error('A coupled anchor requires its own formal retime operation.');
+  const next = { ...value };
+  if (typeof value.timeMs === 'number') {
+    const timeMs = remapTime(value.timeMs, options, true);
+    if (timeMs === undefined || timeMs > durationMs) throw new Error('The moved sample would leave its Shot.');
+    next.timeMs = timeMs;
+  }
+  if (typeof value.startMs === 'number') {
+    const startMs = remapTime(value.startMs, options, false);
+    const endMs = typeof value.endMs === 'number' ? remapTime(value.endMs, options, false) : undefined;
+    if (startMs === undefined || startMs >= durationMs || (typeof value.endMs === 'number' &&
+        (endMs === undefined || endMs > durationMs || endMs < startMs || (endMs === startMs && value.endMs > value.startMs)))) {
+      throw new Error('The relocated interval would become invalid in its Shot.');
+    }
+    next.startMs = startMs;
+    if (endMs !== undefined) next.endMs = endMs;
+  }
+  if (typeof value.playbackStartMs === 'number') {
+    const origin = remapTime(value.playbackStartMs, options, false);
+    if (origin === undefined) throw new Error('The Graphic playback origin would cross the start of its Shot.');
+    next.playbackStartMs = origin;
+  }
+  for (const key of ['keys', 'tracks', 'overrides']) {
+    const items = value[key];
+    if (!Array.isArray(items)) continue;
+    const seed = key === 'keys' && trackIdentity(value) && isRecord(items[0]) && items[0].timeMs === 0 ? items[0] : undefined;
+    if (seed) {
+      const moved = remapContainer(items.slice(1), options, durationMs) as unknown[];
+      if (moved.some(item => isRecord(item) && item.timeMs === 0)) throw new Error('A moved sample would overwrite the protected 0 ms key.');
+      next[key] = [seed, ...moved];
+    } else next[key] = remapContainer(items, options, durationMs);
   }
   return next;
 }
 
 /**
- * Retime and optionally smooth transition interpolation on a subset of rehearsal
- * changes (e.g. aligning Candidate D's reaction beats with Candidate B's follow-through).
+ * Place whole authored samples/intervals, not naked numbers or paths dangling
+ * below a nonexistent destination key. A moved property edit on a base key
+ * creates a sample at its destination without silently deleting the base key.
  */
 export function retimeRehearsalChanges(
   changes: readonly RehearsalChange[],
   options: RehearsalRetimeOptions,
-): RehearsalChange[] {
-  const hasTiming = options.offsetMs !== undefined || options.scale !== undefined;
-  if (!hasTiming && !options.transitionEasing) return [...changes];
-  return changes.map((change, index) => {
-    const path = hasTiming
-      ? change.path.map(part => ('timeMs' in part ? { timeMs: remapTime(part.timeMs, options) } : part))
-      : change.path;
-    let after = hasTiming ? remapTimingValue(change.after, options) : change.after;
-    if (options.transitionEasing && isRecord(after) && (index === 0 || index === changes.length - 1)) {
-      if ('interpolationToNext' in after || ('timeMs' in after && 'value' in after)) {
-        after = { ...after, interpolationToNext: options.transitionEasing };
-      } else if ('easing' in after && typeof after.easing === 'string') {
-        after = { ...after, easing: options.transitionEasing === 'step' ? 'linear' : options.transitionEasing };
+  sides: RehearsalSides,
+): { changes: RehearsalChange[]; conflicts: RehearsalSelector[][] } {
+  const timing = (options.offsetMs ?? 0) !== 0 || (options.scale ?? 1) !== 1;
+  if (!timing && !options.transitionEasing) return { changes: [...changes], conflicts: [] };
+  const passthrough: RehearsalChange[] = [];
+  const conflicts: RehearsalSelector[][] = [];
+  const byOwner = new Map<string, { path: RehearsalSelector[]; changes: RehearsalChange[] }>();
+  for (const change of changes) {
+    const path = timedOwnerPath(change.path);
+    if (!path) { passthrough.push(change); continue; }
+    const key = JSON.stringify(path);
+    const group = byOwner.get(key) ?? { path, changes: [] };
+    group.changes.push(change);
+    byOwner.set(key, group);
+  }
+
+  type Move = { from: RehearsalSelector[]; before: Record<string, unknown>; bundle: string };
+  const movedTo = new Map<string, Move>();
+  const handled = new Set<string>();
+  const checkedTracks = new Set<string>();
+  function withoutTime(row: Record<string, unknown>) {
+    const value = { ...row };
+    delete value.timeMs;
+    return value;
+  }
+  if (timing) for (const { path } of byOwner.values()) {
+    const tail = path.at(-1);
+    if (!tail || !('timeMs' in tail)) continue;
+    const owner = path.slice(0, -1);
+    const trackKey = JSON.stringify(owner);
+    if (checkedTracks.has(trackKey)) continue;
+    checkedTracks.add(trackKey);
+    const old = lookup(sides.base, owner).value;
+    const next = lookup(sides.candidate, owner).value;
+    const oldKeys = Array.isArray(old) ? keyed(old, 'timeMs') : undefined;
+    const nextKeys = Array.isArray(next) ? keyed(next, 'timeMs') : undefined;
+    if (!oldKeys || !nextKeys) continue;
+    const gone = [...oldKeys].filter(([time]) => !nextKeys.has(time));
+    const added = [...nextKeys].filter(([time]) => !oldKeys.has(time));
+    if (!gone.length || !added.length) continue;
+    const pathFor = (time: number | string) => [...owner, { timeMs: Number(time) }];
+    for (const [newTime, newKey] of added) {
+      const to = pathFor(newTime);
+      const toKey = JSON.stringify(to);
+      if (!isRecord(newKey)) continue;
+      const candidates = gone.filter(([, key]) => isRecord(key) && equal(withoutTime(key), withoutTime(newKey)));
+      const origin = candidates[0];
+      if (candidates.length === 1 && origin && isRecord(origin[1]) &&
+          added.filter(([, key]) => isRecord(key) && equal(withoutTime(key), withoutTime(newKey))).length === 1) {
+        const from = pathFor(origin[0]);
+        const fromKey = JSON.stringify(from);
+        const coupled = byOwner.has(fromKey) && byOwner.has(toKey);
+        handled.add(fromKey);
+        if (coupled) movedTo.set(toKey, { from, before: origin[1], bundle: JSON.stringify([from, to]) });
+        else {
+          handled.add(toKey);
+          if (byOwner.has(fromKey) || byOwner.has(toKey)) conflicts.push(from, to);
+        }
+      } else if (byOwner.has(toKey)) {
+        handled.add(toKey);
+        conflicts.push(to);
       }
     }
-    const pathShifted = JSON.stringify(path) !== JSON.stringify(change.path);
-    return {
-      ...change,
-      path,
-      before: pathShifted ? undefined : change.before,
-      after,
-    };
-  });
+    // Remaining removals cannot be matched to a unique authored destination.
+    for (const [oldTime] of gone) {
+      const from = pathFor(oldTime), key = JSON.stringify(from);
+      if (byOwner.has(key) && !handled.has(key)) { handled.add(key); conflicts.push(from); }
+    }
+  }
+  const placements: Array<{ source: RehearsalSelector[]; path: RehearsalSelector[]; value: Record<string, unknown>; baseRecord: unknown; move?: Move }> = [];
+  for (const { path, changes: group } of byOwner.values()) {
+    const key = JSON.stringify(path);
+    if (handled.has(key)) continue;
+    const move = movedTo.get(key);
+    const baseRecord = lookup(sides.base, path).value;
+    const authored = lookup(sides.candidate, path).value;
+    if (!isRecord(authored)) {
+      if (timing) conflicts.push(path);
+      else passthrough.push(...group);
+      continue;
+    }
+    const shot = sides.base.shots.find(row => row.id === idOf(path[1]));
+    const last = path.at(-1)!;
+    if (!shot || (timing && (timingAnchored(sides.candidate, path, authored) ||
+      (isRecord(baseRecord) && timingAnchored(sides.base, path, baseRecord))))) {
+      conflicts.push(path);
+      continue;
+    }
+    let selected: unknown = baseRecord;
+    for (const change of group) selected = writeAt(selected, change.path.slice(path.length), change.after);
+    if (!isRecord(selected)) { conflicts.push(path); continue; }
+    let value = selected;
+    if (timing) {
+      try { value = remapContainer(value, options, shot.durationMs) as Record<string, unknown>; }
+      catch { conflicts.push(path, ...(move ? [move.from] : [])); continue; }
+    }
+    const collection = fieldOf(path[2]);
+    if (timing && collection === 'audioClips' && typeof value.startMs === 'number' && typeof value.endMs === 'number') {
+      const asset = sides.base.assets.find(row => row.id === value.assetId);
+      if (asset?.kind !== 'audio' || asset.durationMs === undefined ||
+        Number(value.offsetMs ?? 0) + value.endMs - value.startMs > asset.durationMs) {
+        conflicts.push(path);
+        continue;
+      }
+    }
+    if (timing && collection === 'timelineEvents' && (value.type === 'character-action' || value.type === 'graphic-playback') &&
+      typeof value.startMs === 'number' && typeof value.endMs === 'number') {
+      const { startMs, endMs } = value;
+      if (shot.timelineEvents.some(event => event.id !== value.id && event.layerId === value.layerId && event.type === value.type &&
+        event.startMs < endMs && startMs < event.endMs)) {
+        conflicts.push(path);
+        continue;
+      }
+    }
+    const destination = 'timeMs' in last && typeof value.timeMs === 'number'
+      ? [...path.slice(0, -1), { timeMs: value.timeMs }] : path;
+    placements.push({ source: path, path: destination, value, baseRecord, ...(move ? { move } : {}) });
+  }
+
+  // An explicit transition alters only the authored boundary key curves.
+  // Leave the native zero seed, discrete visibility keys and other curves alone.
+  const transition = options.transitionEasing;
+  if (transition) {
+    function applyEdges(keys: Array<Record<string, unknown>>) {
+      keys.sort((a, b) => Number(a.timeMs) - Number(b.timeMs));
+      for (const edge of new Set([keys[0], keys.at(-1)])) if (edge) {
+        edge.interpolationToNext = transition;
+        delete edge.curveToNext;
+      }
+    }
+    function applyContainer(value: Record<string, unknown>): Record<string, unknown> {
+      const identity = trackIdentity(value);
+      if (identity?.endsWith('/appearance.visible')) return value;
+      const next = { ...value };
+      if (Array.isArray(value.keys)) {
+        next.keys = value.keys.map(key => isRecord(key) ? { ...key } : key);
+        applyEdges((next.keys as unknown[]).filter(isRecord).filter(key =>
+          'interpolationToNext' in key && (!identity || key.timeMs !== 0)));
+      }
+      if (Array.isArray(value.tracks)) next.tracks = value.tracks.map(track => isRecord(track) ? applyContainer(track) : track);
+      return next;
+    }
+    const tracks = new Map<string, Array<Record<string, unknown>>>();
+    for (const placement of placements) {
+      const owner = placement.path.at(-1);
+      if (owner && 'timeMs' in owner && 'interpolationToNext' in placement.value) {
+        if (placement.path.some(part => 'track' in part && part.track.endsWith('/appearance.visible'))) continue;
+        const key = JSON.stringify(placement.path.slice(0, -1));
+        const track = tracks.get(key) ?? [];
+        track.push(placement.value);
+        tracks.set(key, track);
+      } else placement.value = applyContainer(placement.value);
+    }
+    for (const keys of tracks.values()) applyEdges(keys);
+  }
+
+  const count = new Map<string, number>();
+  for (const placement of placements) {
+    const key = JSON.stringify(placement.path);
+    count.set(key, (count.get(key) ?? 0) + 1);
+  }
+  const remapped: RehearsalChange[] = [];
+  for (const { path, source, value, baseRecord, move } of placements) {
+    if (move && JSON.stringify(move.from) === JSON.stringify(path) && equal(move.before, value)) continue;
+    const shifted = JSON.stringify(path) !== JSON.stringify(source);
+    const actual = lookup(sides.base, path);
+    if (count.get(JSON.stringify(path))! > 1 || !actual.found ||
+        (shifted && actual.value !== undefined && !equal(actual.value, value))) {
+      conflicts.push(path, ...(move ? [move.from] : []));
+      continue;
+    }
+    const before = shifted ? undefined : baseRecord;
+    const guarded = rehearsalSemanticContext(sides.base, path);
+    const projected = writeAt(sides.base, path, value) as Project;
+    const context = rehearsalSemanticContext(projected, path);
+    remapped.push({ path, before, after: value, ...(move ? { retimeBundle: move.bundle } : {}), ...(guarded === undefined && context === undefined
+      ? {} : { semantics: { before: guarded ?? null, after: context ?? null } }) });
+    if (move) {
+      const fromContext = rehearsalSemanticContext(sides.base, move.from);
+      const withoutOrigin = writeAt(sides.base, move.from, undefined) as Project;
+      const removedContext = rehearsalSemanticContext(withoutOrigin, move.from);
+      remapped.push({ path: move.from, before: move.before, after: undefined, retimeBundle: move.bundle,
+        ...(fromContext === undefined && removedContext === undefined ? {} :
+          { semantics: { before: fromContext ?? null, after: removedContext ?? null } }) });
+    }
+  }
+  return { changes: [...passthrough, ...remapped], conflicts };
 }
 
 function matches(item: unknown, selector: Exclude<RehearsalSelector, { field: string }>): boolean {
