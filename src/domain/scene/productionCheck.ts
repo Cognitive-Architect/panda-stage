@@ -1,3 +1,6 @@
+import { evaluateShotAtTime } from '../evaluate-shot-at-time';
+import { evaluateExportPreparationSupport } from '../export-preparation';
+import type { ExportPreparationCameraMode } from '../../shared/export-preparation-types';
 import { ProjectSchema, type Project } from '../models/project';
 import { resolveDialogueVoice } from '../selectors/dialogue-voice';
 
@@ -9,10 +12,15 @@ type Finding = {
   targetId?: string;
   timeMs?: number;
   path?: string[];
+  nextStep?: string;
+  location?: string;
 };
 
 /** Inspect the authored snapshot without writing, playing media or inferring visual intent. */
-export function inspectProductionCheck(project: Project, shotId?: string): { findings: Finding[]; stateChecksCompleted: boolean } {
+export function inspectProductionCheck(project: Project, shotId?: string, options?: {
+  expectedVisible?: { timeMs: number; layerIds: readonly string[] };
+  exportSupport?: { kind: 'video' | 'images'; cameraMode?: ExportPreparationCameraMode };
+}): { findings: Finding[]; stateChecksCompleted: boolean } {
   const result = ProjectSchema.safeParse(project);
   const findings: Finding[] = [];
   if (!result.success) {
@@ -58,6 +66,27 @@ export function inspectProductionCheck(project: Project, shotId?: string): { fin
     for (const intent of shot.creativeIntents ?? []) {
       findings.push({ severity: 'pending', code: 'PENDING_ARRANGEMENT', shotId: shot.id, targetId: intent.id,
         message: 'An authored arrangement intent is still pending.' });
+    }
+  }
+  const selected = shotId ? project.shots.find(shot => shot.id === shotId) : undefined;
+  if (options?.expectedVisible && selected) {
+    const { timeMs, layerIds } = options.expectedVisible;
+    const evaluated = evaluateShotAtTime(selected, timeMs, project);
+    for (const targetId of new Set(layerIds)) {
+      const layer = evaluated.layers.find(item => item.id === targetId);
+      if (layer?.visible && !layer.control && layer.opacity > 0) continue;
+      findings.push({ severity: 'review', code: 'EXPECTED_LAYER_NOT_DRAWN', shotId, targetId, timeMs,
+        message: !layer ? 'The requested layer is not present in the evaluated Shot.'
+          : 'The requested layer is hidden, transparent or does not draw at this time.',
+        nextStep: 'Check the authored layer state and the actual frame before changing the Shot.' });
+    }
+  }
+  if (options?.exportSupport) {
+    const { kind, cameraMode = 'static' } = options.exportSupport;
+    for (const issue of evaluateExportPreparationSupport(selected ? { ...project, shots: [selected] } : project,
+      cameraMode, { imagesOnly: kind === 'images', workbench: true })) {
+      findings.push({ severity: issue.code === 'INVALID_PROJECT' ? 'error' : 'review',
+        code: issue.code, location: issue.location, shotId, message: issue.problem, nextStep: issue.nextStep });
     }
   }
   return { findings, stateChecksCompleted: true };

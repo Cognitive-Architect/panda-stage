@@ -156,7 +156,11 @@ const ProductionContextSections = z.strictObject({
 });
 const QueryTargetSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('production-check'), shotId: z.uuid().optional(), ...QueryPage,
-    severity: z.enum(['error', 'review', 'pending']).optional() }),
+    severity: z.enum(['error', 'review', 'pending']).optional(),
+    expectedVisible: z.strictObject({ timeMs: TimeMsSchema, layerIds: z.array(z.uuid()).min(1).max(24) }).optional(),
+    exportSupport: z.strictObject({ kind: z.enum(['video', 'images']),
+      cameraMode: ExportPreparationCameraModeSchema.optional() }).optional(),
+  }).refine(target => !target.expectedVisible || target.shotId !== undefined, 'Expected visibility requires an explicit Shot.'),
   z.strictObject({ kind: z.literal('production-context'), sections: ProductionContextSections.optional() }),
   z.strictObject({ kind: z.literal('production-needs'), script: DesktopScriptInputSchema,
     scene: GenesisSceneOverridesSchema.optional(), includeDialogueAudio: z.boolean().optional(),

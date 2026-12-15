@@ -167,14 +167,17 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
   const ok = (data: Record<string, unknown>): DesktopAutomationResult => ({ ok: true, data: { ...identity, ...data } });
   switch (target.kind) {
     case 'production-check': {
-      if (target.shotId && !project.shots.some(shot => shot.id === target.shotId)) {
-        return { ok: false, code: 'NOT_FOUND', message: 'Shot not found.' };
+      const shot = target.shotId ? project.shots.find(item => item.id === target.shotId) : undefined;
+      if (target.shotId && !shot) return { ok: false, code: 'NOT_FOUND', message: 'Shot not found.' };
+      if (target.expectedVisible && (!shot || target.expectedVisible.timeMs >= shot.durationMs)) {
+        return { ok: false, code: 'INVALID_REQUEST', message: 'Expected visibility must use a time inside the Shot.' };
       }
-      const { findings, stateChecksCompleted } = inspectProductionCheck(project, target.shotId);
+      const { findings, stateChecksCompleted } = inspectProductionCheck(project, target.shotId, target);
       const counts = { error: 0, review: 0, pending: 0 };
       for (const finding of findings) counts[finding.severity]++;
       return ok({ shotId: target.shotId ?? null, counts, mode: 'structure-and-authored-state',
-        stateChecksCompleted, mediaFilesChecked: false, visualFramesChecked: false,
+        stateChecksCompleted, exportSupportChecked: stateChecksCompleted && Boolean(target.exportSupport),
+        mediaFilesChecked: false, visualFramesChecked: false,
         ...projectPage(findings.filter(item => !target.severity || item.severity === target.severity), target,
           item => `${item.code} ${item.message} ${item.shotId ?? ''} ${item.targetId ?? ''}`, item => item) });
     }

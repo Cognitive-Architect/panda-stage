@@ -256,3 +256,22 @@ it('uses the formal dialogue matcher to separate available, silent, ambiguous an
   expect(query({ kind: 'production-needs', script })).toMatchObject({ ok: true, data: { total: 0 } });
   expect(editorProjectStore.getSnapshot()).toBe(snapshot);
 });
+
+it('checks explicit authored visibility separately from export support and leaves deliberate hiding alone', () => {
+  const base = buildProject();
+  const project = ProjectSchema.parse({ ...base, shots: base.shots.map(shot => ({ ...shot,
+    layers: shot.layers.map(layer => layer.id === IDS.layerAsset ? { ...layer, visible: false } : layer),
+  })) });
+  editorProjectStore.open('C:/example/expected-visibility.pandastage', project);
+  const snapshot = editorProjectStore.getSnapshot();
+  const check = { kind: 'production-check', shotId: IDS.shot };
+  expect(query({ ...check, search: 'EXPECTED_LAYER_NOT_DRAWN' })).toMatchObject({ ok: true, data: { total: 0 } });
+  expect(query({ ...check, search: 'EXPECTED_LAYER_NOT_DRAWN',
+    expectedVisible: { timeMs: 100, layerIds: [IDS.layerAsset] }, exportSupport: { kind: 'video' } })).toMatchObject({
+    ok: true, data: { visualFramesChecked: false, mediaFilesChecked: false, exportSupportChecked: true, total: 1,
+      items: [{ severity: 'review', code: 'EXPECTED_LAYER_NOT_DRAWN', targetId: IDS.layerAsset, timeMs: 100 }] },
+  });
+  expect(query({ ...check, expectedVisible: { timeMs: project.shots[0]!.durationMs, layerIds: [IDS.layerAsset] } }))
+    .toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+  expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+});
