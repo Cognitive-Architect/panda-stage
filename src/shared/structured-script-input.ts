@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { SHOT_MIN_DURATION_MS } from '../domain/constants';
+import { ActionRecipePresetParametersSchema } from '../domain/models/actionRecipe';
 
 // This adapter intentionally accepts the subset that can round-trip through
 // Genesis's existing source format, including its stable script update path.
@@ -18,6 +19,8 @@ const typedAction = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('camera'), preset: z.enum(['push-in', 'pull-out', 'pan-horizontal',
     'pan-vertical', 'a-to-b', 'return-to-full-stage']), amplitude: z.number().positive().optional() }),
   z.strictObject({ kind: z.literal('recipe'), id: z.uuid(),
+    presetOverrides: z.record(z.uuid(), ActionRecipePresetParametersSchema.refine(fields => Object.keys(fields).length > 0))
+      .refine(entries => Object.keys(entries).length <= 32).optional(),
     bindings: z.record(z.string().regex(/^[\w-]{1,100}$/u), z.uuid().nullable())
       .refine(value => Object.keys(value).length <= 32, 'Use at most 32 recipe step bindings.').optional() }),
   z.strictObject({ kind: z.literal('character-action'), id: z.uuid() }),
@@ -104,6 +107,9 @@ const structuredScript = z.strictObject({
       if (typeof action !== 'string' && action.kind === 'recipe') {
         for (const [stepId, targetId] of Object.entries(action.bindings ?? {}).sort(([a], [b]) => a.localeCompare(b, 'en'))) {
           tokens.push(`绑定=${stepId}:${targetId ?? 'skip'}`);
+        }
+        for (const [step, fields] of Object.entries(action.presetOverrides ?? {}).sort(([a], [b]) => a.localeCompare(b, 'en'))) {
+          for (const [field, value] of Object.entries(fields)) tokens.push(`配方参数=${step}:${field}:${value}`);
         }
       }
       if (entry.anchor !== undefined) tokens.push(`锚点=${entry.anchor}`);

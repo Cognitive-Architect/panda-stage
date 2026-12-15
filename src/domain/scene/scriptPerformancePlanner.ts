@@ -1410,7 +1410,8 @@ export function planScriptPerformance(
           pushIssue('PROPERTY_CONFLICT', '配方会覆盖已有运动关键帧，已保留原表演。', { layerId, property: 'action-recipe', startMs: rangeStartMs, endMs });
           continue;
         }
-        const appliedRecipe = applyActionRecipe(recipeProject, matchedRecipe.id, { shotId: shot.id, layerId, startMs }, bindings);
+        const appliedRecipe = applyActionRecipe(recipeProject, matchedRecipe.id, { shotId: shot.id, layerId, startMs }, bindings,
+          directive.recipePresetOverrides);
         const afterShot = appliedRecipe.shots.find(entry => entry.id === shot.id)!;
         const added = afterShot.timelineEvents.filter(event => !beforeIds.has(event.id));
         const afterById = new Map(afterShot.timelineEvents.map(event => [event.id, event]));

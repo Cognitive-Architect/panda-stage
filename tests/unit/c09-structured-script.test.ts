@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { DesktopAutomationSocketCommandSchema } from '../../src/shared/desktop-automation-api';
 import { parseScriptSceneInput } from '../../src/domain/scene/scriptPerformanceInput';
 import { planScriptPerformance, ProjectSchema, saveActionRecipe } from '../../src/domain';
+import { applyScriptPerformancePlan } from '../../src/domain/scene/scriptPerformancePlanner';
 import { summarizeScriptPlan } from '../../src/renderer/shell/desktopAutomationCommands';
 import { buildProject, IDS } from './domain/testProject';
 
@@ -141,5 +142,37 @@ it('keeps recipe step bindings explicit and rejects stale steps without guessing
   expect(skipped.candidateProject?.shots.at(-1)?.timelineEvents).not.toContainEqual(expect.objectContaining({ type: 'expression' }));
   for (const bindings of [{ [crypto.randomUUID()]: null }, { [fade]: crypto.randomUUID() }]) {
     expect(plan(bindings).performances[0]).toMatchObject({ status: 'issue', issueCode: 'VALIDATION_FAILED' });
+  }
+});
+
+it('reuses one saved recipe with different episode parameters without rewriting the library or old performances', () => {
+  const stepId = crypto.randomUUID();
+  const project = saveActionRecipe(buildProject(), { name: '主角走位', steps: [
+    { id: stepId, kind: 'preset', presetId: 'move-to', offsetMs: 0, durationMs: 400, parameters: { targetX: 500, targetY: 310 } },
+  ] });
+  const recipe = project.actionRecipes![0]!;
+  function planFor(base: typeof project, name: string, presetOverrides: Record<string, Record<string, number>>) {
+    const compiled = parse({ version: 1, shots: [{ name, durationMs: 2500,
+      cast: [{ name: '熊猫', key: 'lead' }], beats: [{ atMs: 200, target: { kind: 'cast', ref: 'lead' },
+        action: { kind: 'recipe', id: recipe.id, presetOverrides } }],
+    }] });
+    if (!compiled.success || compiled.data.name !== 'script.plan') throw Error('Expected typed preset overrides');
+    return planScriptPerformance(base, compiled.data.script);
+  }
+  const first = applyScriptPerformancePlan(project, planFor(project, '系列一', { [stepId]: { targetX: 740 } }),
+    { allowPartialConfirm: false });
+  if (!first.ok) throw Error(first.message);
+  const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(first.project)));
+  const second = applyScriptPerformancePlan(reopened, planFor(reopened, '系列二', { [stepId]: { targetX: 920 } }),
+    { allowPartialConfirm: false });
+  if (!second.ok) throw Error(second.message);
+  expect(second.project.shots.slice(-2).map(shot => shot.timelineEvents[0])).toMatchObject([
+    { type: 'move', to: { x: 740, y: 310 } }, { type: 'move', to: { x: 920, y: 310 } },
+  ]);
+  expect(second.project.actionRecipes).toEqual(project.actionRecipes);
+  for (const params of [{ [stepId]: { frequencyHz: 3 } }, { [crypto.randomUUID()]: { targetX: 800 } }]) {
+    expect(planFor(project, '错误参数', params).performances[0]).toMatchObject({
+      status: 'issue', issueCode: 'VALIDATION_FAILED',
+    });
   }
 });

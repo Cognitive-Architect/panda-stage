@@ -1,3 +1,4 @@
+import { ActionRecipePresetParametersSchema, type ActionRecipePresetParameters } from '../models/actionRecipe';
 import type { ActionPresetId } from '../actions/ActionPreset';
 import {
   CAMERA_MOTION_PRESET_LABELS,
@@ -166,6 +167,7 @@ export interface ParsedPerformanceDirective {
   readonly shotTimeMs?: number;
   readonly targetSlot?: PerformanceTargetSlot;
   readonly recipeBindings?: Readonly<Record<string, string | null>>;
+  readonly recipePresetOverrides?: Readonly<Record<string, ActionRecipePresetParameters>>;
   readonly actionLabel: string;
   readonly action: PerformanceDirectiveAction | null;
   readonly anchor: PerformanceTimeAnchor;
@@ -478,6 +480,7 @@ function parsePerformanceDirectiveLine(
   const actionTokens: string[] = [];
   let targetSlot: PerformanceTargetSlot | undefined;
   const recipeBindings: Record<string, string | null> = {};
+  const recipePresetOverrides: Record<string, ActionRecipePresetParameters> = {};
 
   for (const token of parts.slice(2)) {
     if (!token) continue;
@@ -496,6 +499,17 @@ function parsePerformanceDirectiveLine(
         const [step, slot] = val.split(':');
         if (!step || !slot || !/^[\w-]+$/u.test(step) || !/^[\w-]+$/u.test(slot)) return makeIssue('PERFORMANCE_EMPTY_TARGET', `第 ${line.lineNumber} 行配方绑定无效。`);
         recipeBindings[step] = slot === 'skip' ? null : slot;
+        continue;
+      }
+      if (key === '配方参数') {
+        const [step, field, raw, extra] = val.split(':');
+        const numeric = raw && /^[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[-+]?\d+)?$/iu.test(raw) ? Number(raw) : NaN;
+        if (action !== 'action-recipe' || !step || !/^[0-9a-f-]{36}$/iu.test(step) || !field || extra !== undefined ||
+            !Object.hasOwn(ActionRecipePresetParametersSchema.shape, field) || !Number.isFinite(numeric) ||
+            Object.hasOwn(recipePresetOverrides[step] ?? {}, field)) {
+          return makeIssue('PERFORMANCE_INVALID_NUMBER', `第 ${line.lineNumber} 行的配方参数无效或重复。`);
+        }
+        recipePresetOverrides[step] = { ...recipePresetOverrides[step], [field]: numeric };
         continue;
       }
       if (key === '锚点' || key === 'anchor') {
@@ -572,6 +586,7 @@ function parsePerformanceDirectiveLine(
     ...(shotTimeMs !== null ? { shotTimeMs } : {}),
     ...(targetSlot ? { targetSlot } : {}),
     ...(Object.keys(recipeBindings).length ? { recipeBindings } : {}),
+    ...(Object.keys(recipePresetOverrides).length ? { recipePresetOverrides } : {}),
     ...(durationMs !== undefined ? { durationMs } : {}),
   };
 

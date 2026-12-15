@@ -1,3 +1,4 @@
+import { ACTION_PRESET_BY_ID } from '../../domain/actions/ActionPreset';
 import { actionRecipeBindingOptions, deleteActionRecipe, LayerService, saveActionRecipe, ShotService, type Project } from '../../domain';
 import type { DesktopAutomationRendererRequest } from '../../shared/desktop-automation-api';
 
@@ -20,6 +21,12 @@ export function readDesktopActionRecipe(project: Project, input: RecipeRead) {
     motionDependencies: [...new Set(recipe.steps.flatMap(step => step.kind === 'motion' ? [step.presetId] : []))]
       .map(id => ({ id, name: project.userMotionPresets?.find(item => item.id === id)?.name ?? null })),
     ...(input.target ? { target: { ...input.target, editable: Boolean(canTarget) } } : {}),
+    presetParameters: recipe.steps.flatMap(step => {
+      if (step.kind !== 'preset') return [];
+      const fields = ACTION_PRESET_BY_ID[step.presetId].parameterFields
+        .filter(field => field.kind === 'number').map(field => field.name);
+      return fields.length ? [{ stepId: step.id, fields }] : [];
+    }),
     bindings: recipe.steps.flatMap(step => (step.kind === 'expression' || step.kind === 'action') ? [{
       stepId: step.id, kind: step.kind, preferredName: step.preferredName ?? null,
       ...(input.target ? { options: canTarget ? actionRecipeBindingOptions(project, input.target, step)

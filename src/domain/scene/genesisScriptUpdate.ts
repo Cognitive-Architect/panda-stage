@@ -138,7 +138,8 @@ function performanceIntent(plan: ScriptPerformancePlan, row: PlannedPerformanceR
     parsed?.targetX, parsed?.targetY, parsed?.scaleFactor, parsed?.amplitudeX, parsed?.amplitudeY,
     parsed?.frequencyHz, parsed?.expressionName, parsed?.characterActionName, parsed?.recipeName,
     parsed?.cameraPreset, parsed?.cameraAmplitude, bindings,
-    ...(parsed?.shotTimeMs === undefined ? [] : [parsed.shotTimeMs])]);
+    ...(parsed?.shotTimeMs === undefined ? [] : [parsed.shotTimeMs]),
+    ...(parsed?.recipePresetOverrides ? [parsed.recipePresetOverrides] : [])]);
 }
 
 function anchorSnapshot(shot: Shot, anchor: DialogueAnchor): string {
@@ -317,7 +318,8 @@ function applyScriptMotion(project: Project, shot: Shot, original: Shot, plan: S
   const startMs = (edge === 'end' ? line.endMs : line.startMs) + (directive?.offsetMs ?? 0);
   const bindings = resolveRecipeBindings(stripped, shot.id, layer.id, row.recipeId,
     { ...plan.overrides.recipeBindingsByDirectiveId?.[row.directiveId], ...directive?.recipeBindings });
-  const applied = applyActionRecipe(stripped, row.recipeId, { shotId: shot.id, layerId: layer.id, startMs }, bindings);
+  const applied = applyActionRecipe(stripped, row.recipeId, { shotId: shot.id, layerId: layer.id, startMs }, bindings,
+    directive?.recipePresetOverrides);
   const changed = shotAt(applied, shot.id)!;
   const resultLayer = changed.layers.find(item => item.id === layer.id)!;
   const resultingKeys = rootKeys(resultLayer);
