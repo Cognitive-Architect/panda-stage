@@ -960,6 +960,9 @@ export const DesktopAutomationSocketCommandSchema = z.discriminatedUnion('name',
   z.strictObject({ name: z.literal('fla.inspect.status'), jobId: z.uuid(),
     offset: TimeMsSchema.max(1_000_000).optional(), limit: z.number().int().min(1).max(100).optional() }),
   z.strictObject({ name: z.literal('fla.inspect.cancel'), jobId: z.uuid() }),
+  z.strictObject({ name: z.literal('production.submit'), ...Scene, ...ScriptCommandShape,
+    expectedRevision: TimeMsSchema, operationId: z.uuid(), allowPartialConfirm: z.boolean().optional() }),
+  z.strictObject({ name: z.literal('production.status'), ...Scene, operationId: z.uuid() }),
   z.strictObject({
     name: z.literal('capabilities'),
     prefix: z.string().trim().min(1).max(100).optional(),
@@ -1013,6 +1016,7 @@ export const DesktopAutomationRendererRequestSchema = z.object({
   command: DesktopAutomationCommandSchema,
   flaSequence: DesktopFlaSequenceManifestSchema.optional(),
   flaVideoSessionId: z.uuid().optional(),
+  productionOperationId: z.uuid().optional(),
 }).strict();
 
 export const DesktopAutomationResultSchema = z.discriminatedUnion('ok', [

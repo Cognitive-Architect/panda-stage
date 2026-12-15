@@ -58,7 +58,8 @@ export async function executeGenesisScriptCommand(
       shotStore.select(firstShotId);
       return true;
     });
-    if (!result.ok) return fail('COMMAND_FAILED', result.message);
+    if (!result.ok) return { ok: false, code: 'COMMAND_FAILED', message: result.message,
+      ...(result.uncertain ? { outcomeUnknown: true } : {}) };
     return { ok: true, data: { command: command.name, ...(planned?.ok ? planned.update ? { update: planned.update } : summarizeScriptPlan(planned.plan, command.includeBindings ? before.project : undefined) : {}),
       firstShotId: result.firstShotId, createdShotIds: result.createdShotIds,
       ...(result.changedShotIds ? { changedShotIds: result.changedShotIds } : {}), changed: result.changed !== false, revision: result.savedRevision, dirty: result.changed === false ? before.dirty : false } };

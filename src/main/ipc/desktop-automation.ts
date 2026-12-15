@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { unlinkSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
 import { createServer, type Socket } from 'node:net';
@@ -25,6 +25,18 @@ const FLA_VIDEO_RECEIPT_LIMIT = 32;
 const FLA_VIDEO_IMPORT_TIMEOUT_MS = 120_000;
 type VideoImportJob = { signature: string; result?: DesktopAutomationResult };
 
+// Same live Main listener and trusted renderer acknowledgement as other
+// detached work, but scoped to one explicitly authorized Genesis transaction.
+const PRODUCTION_SCRIPT_TIMEOUT_MS = 120_000;
+const PRODUCTION_RECEIPT_LIMIT = 128;
+type ScriptApplyCommand = Extract<DesktopAutomationRendererRequest['command'], { name: 'script.apply' }>;
+type ProductionReceipt = {
+  signature: string;
+  session: ScriptApplyCommand['session'];
+  revision: number;
+  result?: DesktopAutomationResult;
+};
+
 type AssetImportCommand = Extract<DesktopAutomationRendererRequest['command'], { name: 'asset.import' }>;
 type ResourceSourceCommand = Extract<DesktopAutomationRendererRequest['command'], { name: 'resource.source' }>;
 type ScopedFileCommand = AssetImportCommand | ResourceSourceCommand;
@@ -44,6 +56,7 @@ type EditorAvailability = DesktopAutomationAvailabilityContext | null | undefine
 
 function commandAvailability(name: string, context: EditorAvailability, flaAvailable: boolean, exportAvailable: boolean, libraryPreviewAvailable: boolean) {
   if (discoveryNames.has(name)) return { status: 'available' };
+  if (name === 'production.status') return { status: 'conditional', reason: 'PRODUCTION_OPERATION_REQUIRED' };
   if (isLibraryCommand(name)) return name === 'library.preview' && !libraryPreviewAvailable
     ? { status: 'blocked', reason: 'THUMBNAIL_PROCESSOR_UNAVAILABLE' }
     : { status: 'conditional', reason: name === 'library.search' ? 'EXPLICIT_ROOTS_REQUIRED' : 'IMAGE_CANDIDATES_REQUIRED' };
@@ -84,6 +97,7 @@ function commandAvailability(name: string, context: EditorAvailability, flaAvail
   if (name === 'asset.replacement.plan' || name === 'asset.replacement.apply') {
     return { status: 'conditional', reason: 'COMPATIBLE_ASSET_SCOPE_AND_REVISION_REQUIRED' };
   }
+  if (name === 'production.submit') return { status: 'conditional', reason: 'REVISION_REQUIRED' };
   if (name === 'project.settings') return { status: 'conditional', reason: 'REVISION_REQUIRED' };
   if (name === 'fla.graphic.import' || name === 'fla.parts.import' || name === 'fla.parts.import.status') return flaAvailable
     ? { status: 'conditional', reason: 'FLA_GRAPHIC_PART_PLAN_REQUIRED' }
@@ -109,7 +123,7 @@ function commandAvailability(name: string, context: EditorAvailability, flaAvail
 
 function describeCommand(name: string, context: EditorAvailability, flaAvailable: boolean, exportAvailable: boolean, libraryPreviewAvailable: boolean) {
   const discovery = discoveryNames.has(name);
-  const category = discovery ? 'discovery' : (name === 'state' || name === 'query' || name === 'asset.image.read' || name === 'animation.frame.read' || name === 'character.appearance.read' || name === 'motion-preset.list' || name === 'fla.video.import.status' || isLibraryCommand(name)) ? 'read'
+  const category = discovery ? 'discovery' : (name === 'state' || name === 'query' || name === 'production.status' || name === 'asset.image.read' || name === 'animation.frame.read' || name === 'character.appearance.read' || name === 'motion-preset.list' || name === 'fla.video.import.status' || isLibraryCommand(name)) ? 'read'
     : isFlaInspectionCommand(name) ? 'inspection'
     : desktopExportNames.has(name) ? 'export'
     : projectLifecycleNames.has(name) ? 'lifecycle'
@@ -117,8 +131,8 @@ function describeCommand(name: string, context: EditorAvailability, flaAvailable
     : name === 'batch' || name === 'sequence' ? 'group'
     : name === 'recipe.preview' || name === 'character.appearance.source' ? 'interactive'
     : name.endsWith('.plan') ? 'plan' : 'edit';
-  return { name, category, requiresProject: name === 'project.save' || name === 'project.save-as' || (!discovery && !isFlaInspectionCommand(name) && !isLibraryCommand(name) && !isJobControl(name) && name !== 'fla.video.import.status' && name !== 'query' && !projectLifecycleNames.has(name)),
-    requiresEditor: !discovery && !isFlaInspectionCommand(name) && !isLibraryCommand(name) && !isJobControl(name) && name !== 'fla.video.import.status', registered: true,
+  return { name, category, requiresProject: name === 'project.save' || name === 'project.save-as' || (!discovery && !isFlaInspectionCommand(name) && !isLibraryCommand(name) && !isJobControl(name) && name !== 'fla.video.import.status' && name !== 'query' && name !== 'production.status' && !projectLifecycleNames.has(name)),
+    requiresEditor: !discovery && name !== 'production.status' && !isFlaInspectionCommand(name) && !isLibraryCommand(name) && !isJobControl(name) && name !== 'fla.video.import.status', registered: true,
     availability: commandAvailability(name, context, flaAvailable, exportAvailable, libraryPreviewAvailable) };
 }
 
@@ -141,6 +155,12 @@ function commandExamples(name: string, schema: z.ZodType) {
       projectId: '550e8400-e29b-41d4-a716-446655440001', instanceId: 1 },
     expectedRevision: 0, script: { version: 1, shots: [{ name: '开场', durationMs: 3000 }] } },
     note: 'Replace session and expectedRevision with current state. Plan is read-only; apply the same script and planToken to commit.' },
+  ] : name === 'production.submit' ? [
+    { parameters: { session: { sessionId: '550e8400-e29b-41d4-a716-446655440000',
+      projectId: '550e8400-e29b-41d4-a716-446655440001', instanceId: 1 },
+    operationId: '550e8400-e29b-41d4-a716-446655440002', expectedRevision: 0,
+    script: { version: 1, shots: [{ name: '开场', durationMs: 3000 }] } },
+    note: 'Replace the session and revision from state; choose a new operationId once. Read production.status for the same operation instead of submitting again.' },
   ] : name === 'shot.create' ? [
     { parameters: { session: { sessionId: '550e8400-e29b-41d4-a716-446655440000',
       projectId: '550e8400-e29b-41d4-a716-446655440001', instanceId: 1 },
@@ -172,6 +192,7 @@ export async function startDesktopAutomation(options: {
   const sessionFile = path.join(options.userData, `desktop-automation-${sessionId}.json`);
   const sockets = new Set<Socket>();
   const videoImports = new Map<string, VideoImportJob>();
+  const production = new Map<string, ProductionReceipt>();
   const pending = new Map<string, { socket?: Socket; onComplete?: (result: DesktopAutomationResult) => void; timer: NodeJS.Timeout; senderId: number; deadlineMs: number;
     projectResult?: (result: DesktopAutomationResult) => DesktopAutomationResult; fileCommand?: ScopedFileCommand }>();
   const flaAvailable = (name: string) => name.startsWith('fla.inspect.video') || name.startsWith('fla.video.import')
@@ -222,6 +243,36 @@ export async function startDesktopAutomation(options: {
       });
     } catch {
       complete(requestId, failure('UNAVAILABLE', 'The desktop editor window closed.'));
+    }
+  }
+
+  function sameProductionSession(a: ProductionReceipt['session'], b: ProductionReceipt['session']) {
+    return a.sessionId === b.sessionId && a.projectId === b.projectId && a.instanceId === b.instanceId;
+  }
+
+  function describeProduction(operationId: string, job: ProductionReceipt): DesktopAutomationResult {
+    const result = job.result;
+    const partial = result?.ok && (result.data.hasIssues === true ||
+      z.object({ hasIssues: z.literal(true) }).safeParse(result.data.update).success);
+    return { ok: true, data: { operationId, session: job.session, baseRevision: job.revision,
+      status: !result ? 'running' : result.ok ? partial ? 'partial' : 'completed' : result.outcomeUnknown ? 'unknown' : 'failed',
+      ...(result ? { result } : {}) } };
+  }
+
+  function runProduction(target: BrowserWindow, operationId: string, command: ScriptApplyCommand, receipt: ProductionReceipt) {
+    const requestId = randomUUID();
+    const deadlineMs = Date.now() + PRODUCTION_SCRIPT_TIMEOUT_MS;
+    const timer = setTimeout(() => complete(requestId, {
+      ok: false, code: 'TIMEOUT', outcomeUnknown: true,
+      message: 'The script might already have been saved. Inspect its formal Project result before any new operation.',
+    }), PRODUCTION_SCRIPT_TIMEOUT_MS);
+    pending.set(requestId, { timer, deadlineMs, senderId: target.webContents.id, onComplete: value => { receipt.result = value; } });
+    try {
+      target.webContents.send(IPC_CHANNELS.DESKTOP_AUTOMATION_REQUEST, {
+        requestId, sessionId, deadlineMs, appVersion: options.appVersion, command, productionOperationId: operationId,
+      });
+    } catch {
+      complete(requestId, failure('UNAVAILABLE', 'The desktop editor window closed before dispatch.'));
     }
   }
 
@@ -349,6 +400,50 @@ export async function startDesktopAutomation(options: {
       }
       const window = options.getWindow();
       const readyWindow = window && !window.isDestroyed() && !window.webContents.isLoadingMainFrame() ? window : null;
+      if (command.name === 'production.submit' || command.name === 'production.status') {
+        if (command.session.sessionId !== sessionId) {
+          reply(failure('STALE_SESSION', 'The requested desktop session is no longer active.'));
+          return;
+        }
+        const prior = production.get(command.operationId);
+        if (prior && !sameProductionSession(prior.session, command.session)) {
+          reply(failure('NOT_FOUND', 'Production receipt not found in this Project instance.'));
+          return;
+        }
+        if (command.name === 'production.status') {
+          reply(prior ? describeProduction(command.operationId, prior)
+            : failure('NOT_FOUND', 'Production receipt not found in this desktop session.'));
+          return;
+        }
+        const { operationId, name, ...params } = command;
+        const script: ScriptApplyCommand = { ...params, name: 'script.apply' };
+        const signature = createHash('sha256').update(JSON.stringify([name, script])).digest('hex');
+        if (prior) {
+          reply(prior.signature === signature ? describeProduction(operationId, prior)
+            : failure('INVALID_REQUEST', 'This operationId is already bound to different production input.'));
+          return;
+        }
+        if (!readyWindow) {
+          reply(failure('UNAVAILABLE', 'The desktop editor window is unavailable.'));
+          return;
+        }
+        if ([...production.values()].some(job => !job.result ||
+          (sameProductionSession(job.session, command.session) && !job.result.ok && job.result.outcomeUnknown))) {
+          reply(failure('UNAVAILABLE', 'An earlier production operation is still running or must be resolved.'));
+          return;
+        }
+        if (production.size >= PRODUCTION_RECEIPT_LIMIT) {
+          // No eviction or silent reuse of identity. Use a new desktop session
+          // after saving instead of dropping receipts that may still be retried.
+          reply(failure('UNAVAILABLE', 'Production receipt capacity reached. Save and start a fresh desktop session.'));
+          return;
+        }
+        const receipt = { signature, session: command.session, revision: command.expectedRevision };
+        production.set(operationId, receipt);
+        runProduction(readyWindow, operationId, script, receipt);
+        reply(describeProduction(operationId, receipt));
+        return;
+      }
       if (command.name === 'capabilities' || command.name === 'help') {
         const availabilityScope = 'command-entry'; // Inputs, targets and revision are still checked at execution.
         let describe: (context: EditorAvailability) => DesktopAutomationResult;
@@ -611,6 +706,7 @@ export async function startDesktopAutomation(options: {
     for (const { timer } of pending.values()) clearTimeout(timer);
     pending.clear();
     videoImports.clear();
+    production.clear();
     options.flaInspection?.close();
     for (const socket of sockets) socket.destroy();
     server.close();

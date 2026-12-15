@@ -70,6 +70,11 @@ export function useDesktopAutomation(state: EditorState): void {
         const canCommit = () => !disposed && !pointers.size && !htmlDrag && !latest.current.isBusy() &&
           !isDesktopAutomationPaused() && pauseGeneration === getDesktopAutomationPauseGeneration();
         const { genesisScript, lifecycle, canNavigate, syncAssetImport } = latest.current;
+        if (request.productionOperationId && (!genesisScript || request.command.name !== 'script.apply')) {
+          bridge?.respond({ requestId: request.requestId, result: { ok: false,
+            code: 'UNAVAILABLE', message: 'Formal Genesis production is not available.' } });
+          continue;
+        }
         if (!expired && request.command.name === 'navigate' && canNavigate && !canNavigate()) {
           bridge?.respond({ requestId: request.requestId,
             result: { ok: false, code: 'UNAVAILABLE', message: 'Close the current preview or stop playback before navigating.' } });
