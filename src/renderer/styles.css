@@ -1,8 +1,8 @@
 @import './styles/tokens.css';
 @import './styles/primitives.css';
-@import './styles/confirm-dialog.css';
 @import './styles/base/native-foundation/s01-01--native-foundation.css';
 @import './styles/shell/layout/s01-02--root-frame.css';
+@import './styles/confirm-dialog.css';
 @import './styles/shell/project-entry/s01-03--project-center-start.css';
 @import './styles/shell/layout/s01-04--editor-grid.css';
 @import './styles/shell/layout/s01-06--recovery-host-and-body.css';
