@@ -773,6 +773,32 @@ describe('ProjectResourceImportService integration', () => {
       expect(shot.audioClips[0]).toMatchObject({ id: line.audioClipId, role: 'dialogue', assetId: transferredAudio[0]!.id, offsetMs: 40 });
       expect(shot.audioClips[0]!.id).not.toBe(sourceShot.audioClips[0]!.id);
     }
+    // A separate target copy can replace an addressed line without changing
+    // the original, and can explicitly remove its old voice without losing camera timing.
+    const retargetRoot = path.join(dir, 'retarget.pandastage');
+    const retarget = (await projectService.create(retargetRoot, { name: '新台词' })).project;
+    const retargetScope = { projectRoot: retargetRoot, project: retarget, baseRevision: 0, openInstanceId: 9 };
+    const retargetImporter = new ProjectResourceImportService({ projectService,
+      getCurrentProjectSnapshot: () => ({ project: retarget, revision: 0, openInstanceId: 9 }) });
+    const retargetChoice = await retargetImporter.selectSourceProject(retargetScope, sourceRoot, false, true);
+    if (!retargetChoice.ok || retargetChoice.status !== 'selected') throw new Error('No formal retarget source.');
+    const retargetInput = { ...retargetScope, sourceToken: retargetChoice.sourceToken, resources: [{
+      kind: 'whole-shot' as const, id: first!.id,
+      dialogueOverrides: [{ dialogueId: first!.dialogues[0]!.id, text: '新一集台词。', voice: 'clear' as const }],
+    }] };
+    expect(retargetImporter.previewImport({ ...retargetInput, resources: [{
+      ...retargetInput.resources[0]!,
+      dialogueOverrides: [{ dialogueId: second!.dialogues[0]!.id, text: '不能写到别的镜头', voice: 'clear' as const }],
+    }] })).toMatchObject({ ok: true, issues: [expect.stringContaining('找不到对白')] });
+    expect(retargetImporter.previewImport(retargetInput)).toMatchObject({ ok: true, issues: [] });
+    const retargetReceipt = await retargetImporter.importResources(retargetInput);
+    expect(retargetReceipt.importedAssets.some(asset => asset.kind === 'audio')).toBe(false);
+    const edited = (await projectService.openReadOnly(retargetRoot)).project.shots[0]!;
+    expect(edited.dialogues[0]).toMatchObject({ text: '新一集台词。', startMs: 500, endMs: 660 });
+    expect(edited.dialogues[0]!.audioClipId).toBeUndefined();
+    expect(edited.audioClips).toEqual([]);
+    expect(edited.dialogueAnchors![0]).toMatchObject({ dialogueId: edited.dialogues[0]!.id });
+    expect(edited.camera!.keys[0]!.dialogueAnchorId).toBe(edited.dialogueAnchors![0]!.id);
     expect(await readFile(path.join(sourceRoot, 'project.json'), 'utf8')).toBe(document);
   });
 

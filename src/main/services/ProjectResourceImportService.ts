@@ -1006,6 +1006,7 @@ export class ProjectResourceImportService {
       const mode = selection.templateMode ?? 'instantiate';
       if (seen.has(key)) {
         if (selection.kind === 'character-action') unsupported.push('Select each action only once.');
+        if (selection.kind === 'whole-shot') unsupported.push('Select each complete Shot only once.');
         if (seen.get(key) !== mode) unsupported.push('同一镜头模板只能选择一种导入方式');
         continue;
       }

@@ -31,10 +31,16 @@ export const ProjectResourceImportSelectionSchema = z
     kind: ProjectResourceImportItemKindSchema,
     id: IdSchema,
     templateMode: z.enum(['instantiate', 'retain']).optional(),
+    dialogueOverrides: z.array(z.strictObject({
+      dialogueId: IdSchema, text: z.string().trim().min(1).max(10_000),
+      voice: z.enum(['keep', 'clear']),
+    })).min(1).max(32).refine(rows => new Set(rows.map(row => row.dialogueId)).size === rows.length).optional(),
     actionTarget: z.strictObject({ characterId: IdSchema, partMap: z.record(IdSchema, IdSchema) }).optional(),
   })
   .strict().refine(item => item.templateMode === undefined || item.kind === 'shot-template',
     'templateMode applies only to Shot templates.')
+  .refine(item => item.dialogueOverrides === undefined || item.kind === 'whole-shot',
+    'dialogueOverrides applies only to complete Shots.')
   .refine(item => (item.kind === 'character-action') === Boolean(item.actionTarget), 'Specify a target only for Character actions.');
 export type ProjectResourceImportSelection = z.infer<
   typeof ProjectResourceImportSelectionSchema

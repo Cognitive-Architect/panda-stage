@@ -1,5 +1,6 @@
 import type { UserMotionPreset } from '../models/userMotionPreset';
 import { characterFaceAndMouthPartIds } from '../character-part-animation';
+import { DialogueService } from './DialogueService';
 import type { ActionRecipe } from '../models/actionRecipe';
 import type { ReusableAnimationSegment } from '../models/reusableAnimationSegment';
 import { resolveFlaGraphicPreviewTimeline } from '../selectors/animationSourceTimeline';
@@ -59,6 +60,7 @@ export interface ProjectResourceImportSelection {
   kind: ProjectResourceImportItemKind;
   id: string;
   templateMode?: 'instantiate' | 'retain';
+  dialogueOverrides?: readonly { dialogueId: string; text: string; voice: 'keep' | 'clear' }[];
   actionTarget?: { characterId: string; partMap: Record<string, string> };
 }
 
@@ -380,11 +382,39 @@ function* timelinePartVisualSources(events: Shot['timelineEvents']) {
  * multiple selected items sharing animations/assets.
  */
 /** A whole Shot explicitly opted into by desktop automation, never a stored template. */
-type ShotSource = { id: string; name: string; snapshot: ShotTemplateSnapshot & Partial<Pick<Shot, 'dialogues' | 'dialogueAnchors' | 'sharedSceneLink'>> };
+type ShotSource = { id: string; name: string; authored?: Shot; snapshot: ShotTemplateSnapshot & Partial<Pick<Shot, 'dialogues' | 'dialogueAnchors' | 'sharedSceneLink'>> };
 function shotSources(project: Project, templateIds: readonly string[], wholeIds: readonly string[] = []): ShotSource[] {
   const snapshotIds = new Set(templateIds), authoredIds = new Set(wholeIds);
   return [...(project.shotTemplates ?? []).filter(item => snapshotIds.has(item.id)),
-    ...project.shots.filter(shot => authoredIds.has(shot.id)).map(shot => ({ id: shot.id, name: shot.name, snapshot: shot }))];
+    ...project.shots.filter(shot => authoredIds.has(shot.id)).map(shot => ({ id: shot.id, name: shot.name, snapshot: shot, authored: shot }))];
+}
+
+const dialogueEditor = new DialogueService();
+function applyWholeShotDialogueOverrides(project: Project, source: Shot,
+  edits?: ProjectResourceImportSelection['dialogueOverrides']): Shot {
+  if (!edits?.length) return source;
+  let working = project;
+  for (const edit of edits) {
+    const line = source.dialogues.find(item => item.id === edit.dialogueId);
+    if (!line) throw new Error(`在来源镜头“${source.name}”中找不到对白 ${edit.dialogueId}。`);
+    working = dialogueEditor.update(working, { shotId: source.id, dialogueId: line.id, text: edit.text });
+    if (edit.voice !== 'clear') continue;
+    if (line.preparedAudio) working = dialogueEditor.prepareDialogueAudio(working, source.id, line.id, null);
+    if (line.audioClipId) {
+      working = dialogueEditor.unbindAudio(working, source.id, line.id);
+      const shot = working.shots.find(item => item.id === source.id)!;
+      const retained = shot.retainedBeyondDuration;
+      // A truncated voice may also have a retained tail of the same clip.
+      // Remove it only when no other line still owns that shared recording.
+      if (retained && !shot.dialogues.some(item => item.audioClipId === line.audioClipId)) {
+        working = { ...working, shots: working.shots.map(item => item.id !== source.id ? item : {
+          ...item, retainedBeyondDuration: { ...retained,
+            audioClips: retained.audioClips.filter(clip => clip.id !== line.audioClipId) },
+        }) };
+      }
+    }
+  }
+  return working.shots.find(shot => shot.id === source.id)!;
 }
 
 const matchesWholeShotStage = (source: Project, target: Project) =>
@@ -647,7 +677,8 @@ export function collectProjectResourceClosure(
     }
   };
 
-  const collectShotTemplate = (templateId: string, whole = false): void => {
+  const collectShotTemplate = (templateId: string, whole = false,
+    edits?: ProjectResourceImportSelection['dialogueOverrides']): void => {
     const key = `${whole ? 'whole-shot' : 'shot-template'}:${templateId}`;
     if (visited.has(key)) return;
     visited.add(key);
@@ -657,8 +688,14 @@ export function collectProjectResourceClosure(
       issues.push('所选完整镜头在来源项目中不存在。');
       return;
     }
-    const template: ShotSource | undefined = authored
-      ? { id: authored.id, name: authored.name, snapshot: authored } : shotTemplatesById.get(templateId);
+    let template: ShotSource | undefined;
+    try {
+      template = authored ? { id: authored.id, name: authored.name,
+        snapshot: applyWholeShotDialogueOverrides(sourceProject, authored, edits) } : shotTemplatesById.get(templateId);
+    } catch (error) {
+      issues.push(error instanceof Error ? error.message : '无法替换来源镜头的对白。');
+      return;
+    }
     if (!template) {
       issues.push('所选镜头模板在来源项目中不存在');
       return;
@@ -746,7 +783,7 @@ export function collectProjectResourceClosure(
     } else if (selection.kind === 'shot-template') {
       collectShotTemplate(selection.id);
     } else if (selection.kind === 'whole-shot') {
-      collectShotTemplate(selection.id, true);
+      collectShotTemplate(selection.id, true, selection.dialogueOverrides);
     } else if (selection.kind === 'character-action') {
       const action = sharedAction(sourceProject, selection.id);
       if (!action) issues.push('所选共享角色动作不存在或身份不唯一');
@@ -1052,6 +1089,7 @@ function collectTemplateDirectDependencyIds(
   sourceProject: Project,
   templateIds: readonly string[],
   wholeShotIds: readonly string[] = [],
+  selections: readonly ProjectResourceImportSelection[] = [],
 ): TemplateDirectDependencyIds {
   const assetIds = new Set<string>();
   const animationIds = new Set<string>();
@@ -1062,10 +1100,14 @@ function collectTemplateDirectDependencyIds(
     if (source.kind === 'animation') animationIds.add(source.animationId);
   };
   const scenes = new Map(sourceProject.sharedScenes?.map(scene => [scene.id, scene]));
+  const edited = new Map(selections.filter(item => item.kind === 'whole-shot' && item.dialogueOverrides?.length)
+    .map(item => [item.id, item.dialogueOverrides]));
   for (const template of shotSources(sourceProject, templateIds, wholeShotIds)) {
-    const link = template.snapshot.sharedSceneLink;
+    const snapshot = template.authored
+      ? applyWholeShotDialogueOverrides(sourceProject, template.authored, edited.get(template.id)) : template.snapshot;
+    const link = snapshot.sharedSceneLink;
     if (link) for (const member of scenes.get(link.sharedSceneId)?.members ?? []) collectSource(member.source);
-    for (const layer of template.snapshot.layers) {
+    for (const layer of snapshot.layers) {
       collectSource(layer.source);
       for (const assetId of layerAppearanceAssetIds(layer.characterAppearance)) assetIds.add(assetId);
       for (const record of parkedRigRecords(layer)) {
@@ -1077,7 +1119,7 @@ function collectTemplateDirectDependencyIds(
         else animationIds.add(visual.animationId);
       }
     }
-    const events = [...template.snapshot.timelineEvents, ...(template.snapshot.retainedBeyondDuration?.timelineEvents ?? [])];
+    const events = [...snapshot.timelineEvents, ...(snapshot.retainedBeyondDuration?.timelineEvents ?? [])];
     for (const event of events) {
       if (event.type === 'graphic-frame' || event.type === 'graphic-playback') animationIds.add(event.animationId);
     }
@@ -1085,12 +1127,12 @@ function collectTemplateDirectDependencyIds(
       if (visual.kind === 'image') assetIds.add(visual.assetId);
       else animationIds.add(visual.animationId);
     }
-    for (const clip of [...template.snapshot.audioClips, ...(template.snapshot.retainedBeyondDuration?.audioClips ?? [])]) {
+    for (const clip of [...snapshot.audioClips, ...(snapshot.retainedBeyondDuration?.audioClips ?? [])]) {
       assetIds.add(clip.assetId);
     }
-    for (const id of retainedTemplateSkinAssets(sourceProject, template.snapshot)) assetIds.add(id);
-    subtitleStyleIds.add(template.snapshot.defaultSubtitleStyleId);
-    for (const line of template.snapshot.dialogues ?? []) {
+    for (const id of retainedTemplateSkinAssets(sourceProject, snapshot)) assetIds.add(id);
+    subtitleStyleIds.add(snapshot.defaultSubtitleStyleId);
+    for (const line of snapshot.dialogues ?? []) {
       subtitleStyleIds.add(line.subtitleStyleId);
       if (line.preparedAudio) assetIds.add(line.preparedAudio.assetId);
     }
@@ -1116,6 +1158,7 @@ export function collectEffectiveImportScope(
     sourceProject,
     templateIds,
     closure.wholeShotIds,
+    selections,
   );
   // Only characters directly referenced by a template must be copied; an
   // unrelated explicitly reused character in the same batch keeps its reuse.
@@ -2595,7 +2638,8 @@ export function buildImportedProjectCandidate(options: {
     if (!template) throw new Error(`Missing source Shot or template ${templateId}.`);
     const sourceLink = whole && 'sharedSceneLink' in template ? template.sharedSceneLink : undefined;
     let layerIds: ReadonlyMap<string, string> = new Map();
-    const snapshot = 'snapshot' in template ? template.snapshot : template;
+    const snapshot = 'snapshot' in template ? template.snapshot
+      : applyWholeShotDialogueOverrides(sourceProject, template, 'dialogueOverrides' in selection ? selection.dialogueOverrides : undefined);
     const retain = !whole && retainedIds.has(templateId);
     const allocatedName = allocateUniqueResourceName(
       retain || whole ? template.name : `${template.name} 镜头`.slice(0, 200),
