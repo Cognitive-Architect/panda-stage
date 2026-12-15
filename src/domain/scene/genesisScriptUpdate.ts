@@ -132,10 +132,12 @@ function replaceStagedBackground(project: Project, scratch: Project, target: Sho
 
 function performanceIntent(plan: ScriptPerformancePlan, row: PlannedPerformanceRow, dialogueId: string): string {
   const parsed = plan.parsed.performances.find(item => item.directiveId === row.directiveId);
+  const overrides = plan.overrides.recipeBindingsByDirectiveId?.[row.directiveId];
+  const bindings = parsed?.recipeBindings ? { ...overrides, ...parsed.recipeBindings } : overrides;
   return snapshot([dialogueId, parsed?.action, parsed?.anchor, parsed?.offsetMs, parsed?.durationMs,
     parsed?.targetX, parsed?.targetY, parsed?.scaleFactor, parsed?.amplitudeX, parsed?.amplitudeY,
     parsed?.frequencyHz, parsed?.expressionName, parsed?.characterActionName, parsed?.recipeName,
-    parsed?.cameraPreset, parsed?.cameraAmplitude, plan.overrides.recipeBindingsByDirectiveId?.[row.directiveId]]);
+    parsed?.cameraPreset, parsed?.cameraAmplitude, bindings]);
 }
 
 function anchorSnapshot(shot: Shot, anchor: DialogueAnchor): string {
@@ -310,7 +312,7 @@ function applyScriptMotion(project: Project, shot: Shot, original: Shot, plan: S
   const directive = plan.parsed.performances.find(item => item.directiveId === row.directiveId);
   const startMs = (edge === 'end' ? line.endMs : line.startMs) + (directive?.offsetMs ?? 0);
   const bindings = resolveRecipeBindings(stripped, shot.id, layer.id, row.recipeId,
-    plan.overrides.recipeBindingsByDirectiveId?.[row.directiveId]);
+    { ...plan.overrides.recipeBindingsByDirectiveId?.[row.directiveId], ...directive?.recipeBindings });
   const applied = applyActionRecipe(stripped, row.recipeId, { shotId: shot.id, layerId: layer.id, startMs }, bindings);
   const changed = shotAt(applied, shot.id)!;
   const resultLayer = changed.layers.find(item => item.id === layer.id)!;

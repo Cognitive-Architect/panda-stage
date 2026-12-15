@@ -115,3 +115,31 @@ it('uses an exact recipe identity and a real camera preset in the formal timelin
     status: 'issue', issueCode: 'RECIPE_NOT_FOUND',
   });
 });
+
+it('keeps recipe step bindings explicit and rejects stale steps without guessing', () => {
+  const fade = crypto.randomUUID(), reaction = crypto.randomUUID();
+  const project = saveActionRecipe(buildProject(), { name: '反应配方', steps: [
+    { id: fade, kind: 'preset', presetId: 'fade-in', offsetMs: 0, durationMs: 300, parameters: {} },
+    { id: reaction, kind: 'expression', offsetMs: 500, durationMs: 400 },
+  ] });
+  const recipe = project.actionRecipes![0]!;
+  const shot = { name: '试演', durationMs: 2500, cast: [{ name: '熊猫', key: 'lead' }] };
+  const plan = (bindings: Record<string, string | null>) => {
+    const result = parse({ version: 1, shots: [{ ...shot, beats: [
+      { atMs: 0, target: { kind: 'cast', ref: 'lead' }, action: { kind: 'recipe', id: recipe.id, bindings } },
+    ] }] });
+    if (!result.success || result.data.name !== 'script.plan') throw Error('Expected typed recipe bindings');
+    return planScriptPerformance(project, result.data.script);
+  };
+  const expressionId = project.characters[0]!.expressions!.at(-1)!.id;
+  const bound = plan({ [reaction]: expressionId });
+  expect(bound.candidateProject?.shots.at(-1)?.timelineEvents).toContainEqual(expect.objectContaining({
+    type: 'expression', expressionId,
+  }));
+  const skipped = plan({ [reaction]: null });
+  expect(skipped.performances[0]).toMatchObject({ status: 'ready', eventIds: [expect.any(String)] });
+  expect(skipped.candidateProject?.shots.at(-1)?.timelineEvents).not.toContainEqual(expect.objectContaining({ type: 'expression' }));
+  for (const bindings of [{ [crypto.randomUUID()]: null }, { [fade]: crypto.randomUUID() }]) {
+    expect(plan(bindings).performances[0]).toMatchObject({ status: 'issue', issueCode: 'VALIDATION_FAILED' });
+  }
+});

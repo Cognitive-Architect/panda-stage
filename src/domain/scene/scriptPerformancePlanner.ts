@@ -1324,6 +1324,14 @@ export function planScriptPerformance(
         continue;
       }
 
+      if (Object.entries(directive.recipeBindings ?? {}).some(([id, target]) => {
+        const step = matchedRecipe.steps.find(item => item.id === id);
+        return !step || (target !== null && step.kind !== 'action' && step.kind !== 'expression');
+      })) {
+        pushIssue('VALIDATION_FAILED', '配方绑定引用了未知步骤，或为非动作／表情步骤指定了目标。', { layerId, property: 'action-recipe' });
+        continue;
+      }
+
       referencedRecipeIds.add(matchedRecipe.id);
       const bindings = resolveRecipeBindings(
         candidate,

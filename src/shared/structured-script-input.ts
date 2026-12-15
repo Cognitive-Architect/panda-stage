@@ -17,7 +17,9 @@ const actionToken = line(160).refine(value => !/[|｜]/u.test(value));
 const typedAction = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('camera'), preset: z.enum(['push-in', 'pull-out', 'pan-horizontal',
     'pan-vertical', 'a-to-b', 'return-to-full-stage']), amplitude: z.number().positive().optional() }),
-  z.strictObject({ kind: z.literal('recipe'), id: z.uuid() }),
+  z.strictObject({ kind: z.literal('recipe'), id: z.uuid(),
+    bindings: z.record(z.string().regex(/^[\w-]{1,100}$/u), z.uuid().nullable())
+      .refine(value => Object.keys(value).length <= 32, 'Use at most 32 recipe step bindings.').optional() }),
   z.strictObject({ kind: z.literal('character-action'), id: z.uuid() }),
   z.strictObject({ kind: z.literal('expression'), id: z.uuid() }),
 ]);
@@ -99,6 +101,11 @@ const structuredScript = z.strictObject({
           ...(action.amplitude === undefined ? [] : [`幅度=${action.amplitude}`])]
         : [action.kind === 'recipe' ? '配方' : action.kind === 'character-action' ? '角色动作' : '表情', `@id:${action.id}`];
       const tokens = [anchor, ...typedTokens];
+      if (typeof action !== 'string' && action.kind === 'recipe') {
+        for (const [stepId, targetId] of Object.entries(action.bindings ?? {}).sort(([a], [b]) => a.localeCompare(b, 'en'))) {
+          tokens.push(`绑定=${stepId}:${targetId ?? 'skip'}`);
+        }
+      }
       if (entry.anchor !== undefined) tokens.push(`锚点=${entry.anchor}`);
       if (entry.offsetMs !== undefined) tokens.push(`偏移=${entry.offsetMs}ms`);
       if (entry.durationMs !== undefined) tokens.push(`时长=${entry.durationMs}ms`);
