@@ -30,13 +30,29 @@ export interface ActiveLayerParentBinding {
   readonly cameraSpace: 'world' | 'screen' | undefined;
 }
 
+interface ParentBindingInterval {
+  fromMs: number;
+  beforeMs: number;
+}
+
 export function resolveLayerParentBindingAtTime(layer: Layer, timeMs: number): ActiveLayerParentBinding {
+  return resolveActiveBinding(layer, timeMs);
+}
+
+function resolveActiveBinding(
+  layer: Layer, timeMs: number, interval?: ParentBindingInterval,
+): ActiveLayerParentBinding {
   const keys = layer.parentKeys;
   if (keys?.length) {
     let active: LayerParentKey | undefined;
     for (const key of keys) {
-      if (key.timeMs <= timeMs) active = key;
-      else break;
+      if (key.timeMs <= timeMs) {
+        active = key;
+        if (interval) interval.fromMs = Math.max(interval.fromMs, key.timeMs);
+      } else {
+        if (interval) interval.beforeMs = Math.min(interval.beforeMs, key.timeMs);
+        break;
+      }
     }
     if (active) {
       return {
@@ -194,6 +210,33 @@ export function resolveActiveLayerParentScope(
     if (!parent) return undefined;
     layer = parent;
   }
+}
+
+const preparedParentScopes = new WeakMap<ReadonlyMap<string, Layer>, {
+  readonly interval: ParentBindingInterval;
+  readonly scope: ActiveLayerParentScope;
+}>();
+
+/**
+ * Reuse active binding topology between parent keys on an immutable
+ * PreparedShot layer index. Local poses, attachment targets, continuously
+ * keyed depths and lock results still evaluate at the current author time.
+ * Live/mutable non-prepared callers continue to resolve bindings on demand.
+ */
+export function resolvePreparedParentScope(
+  authored: ReadonlyMap<string, Layer>, timeMs: number,
+): ActiveLayerParentScope | undefined {
+  if (!Number.isFinite(timeMs)) return undefined;
+  const previous = preparedParentScopes.get(authored);
+  if (previous && timeMs >= previous.interval.fromMs && timeMs < previous.interval.beforeMs) {
+    return previous.scope;
+  }
+  const interval = { fromMs: -Infinity, beforeMs: Infinity };
+  const bindings = new Map<string, ActiveLayerParentBinding>();
+  for (const layer of authored.values()) bindings.set(layer.id, resolveActiveBinding(layer, timeMs, interval));
+  const scope = { authored, bindings };
+  preparedParentScopes.set(authored, { interval, scope });
+  return scope;
 }
 
 export function applyLayerParenting(

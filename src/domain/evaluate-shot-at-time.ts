@@ -1,5 +1,5 @@
 import { resolveActiveSkinIdAtTime, resolveEffectiveRig, resolveLayerCharacter } from './selectors/layerCharacterAppearance';
-import { applyLayerParenting, resolveActiveLayerParentScope } from './layer-parent-space';
+import { applyLayerParenting, resolveActiveLayerParentScope, resolvePreparedParentScope } from './layer-parent-space';
 import { resolveLayerAnimationTimeLink } from './animation-time-link';
 import {
   applyResolvedCoverageMasks,
@@ -1271,8 +1271,13 @@ function evaluatePreparedShot(
   // parent-space evaluation. The end-effector lock pass (#1456) re-parents the
   // Shot from the raw Layers, so projecting masks before it would drop them on
   // every solved frame (#1464 R1).
-  const parentedLayers = prepared.hasLayerWorldSpace
-    ? applyLayerParenting(project, shot, layers, timeMs, parentScope) : layers;
+  const activeParentScope = parentScope ?? (
+    prepared.hasLayerWorldSpace && prepared.layersById.size === prepared.layers.length
+      ? resolvePreparedParentScope(prepared.layersById, timeMs) : undefined
+  );
+  const reparent = (rows: EvaluatedLayer[]) => prepared.hasLayerWorldSpace
+    ? applyLayerParenting(project, shot, rows, timeMs, activeParentScope) : rows;
+  const parentedLayers = reparent(layers);
   if (!prepared.hasEndEffectorLocks) {
     // No authored locks: keep the byte-identical pre-#1456 evaluation path.
     return {
@@ -1288,6 +1293,7 @@ function evaluatePreparedShot(
     layers,
     parentedLayers,
     timeMs,
+    reparent,
   );
   return {
     shotId: shot.id,
@@ -1316,6 +1322,7 @@ function applyEndEffectorLocks(
   baseLayers: EvaluatedLayer[],
   parentedLayers: EvaluatedLayer[],
   timeMs: number,
+  reparent: (layers: EvaluatedLayer[]) => EvaluatedLayer[],
 ): EvaluatedLayer[] {
   const candidates = new Map<string, ActiveEndEffectorLockCandidate>();
   for (const layer of shot.layers) {
@@ -1401,10 +1408,10 @@ function applyEndEffectorLocks(
     if (!solvedThisPass) {
       // The reset above changed the returned pose basis, so the cached parent
       // spaces must follow it instead of describing a superseded solve.
-      if (resetThisPass) parented = applyLayerParenting(project, shot, currentLayers, timeMs);
+      if (resetThisPass) parented = reparent(currentLayers);
       break;
     }
-    const nextParented = applyLayerParenting(project, shot, currentLayers, timeMs);
+    const nextParented = reparent(currentLayers);
     const nextSpaces = new Map(nextParented.map((layer) => [layer.id, layer.parentSpace]));
     let spacesStable = true;
     for (const [layerId, space] of spacesById) {
