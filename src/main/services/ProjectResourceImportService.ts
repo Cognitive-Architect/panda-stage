@@ -116,6 +116,7 @@ export interface ProjectResourceImportOperation {
   createdShotIds: string[];
   shotTemplateResults?: Array<{ sourceId: string; targetId: string; mode: 'instantiate' | 'retain' }>;
   importedShotTemplateIds?: string[];
+  wholeShotResults?: { sourceId: string; targetId: string }[];
   importedAnimationSegmentIds?: string[];
   importedActions?: { sourceId: string; characterId: string; actionId: string }[];
   importedMotionPresetIds?: string[];
@@ -207,6 +208,7 @@ export class ProjectResourceImportService {
     rawRequest: ProjectResourceImportChooseRequest,
     rawSourceRoot: string,
     includeActions = false,
+    includeWholeShots = false,
   ): Promise<ProjectResourceImportChooseResponse> {
     const request = ProjectResourceImportChooseRequestSchema.parse(rawRequest);
     const targetRoot = this.pathService.resolve(request.projectRoot);
@@ -257,6 +259,7 @@ export class ProjectResourceImportService {
       sourceProject,
       target.project,
       includeActions,
+      includeWholeShots,
     );
     this.pruneSelections();
     while (this.selections.size >= MAX_ACTIVE_SELECTIONS) {
@@ -380,7 +383,9 @@ export class ProjectResourceImportService {
         (session.targetOpenInstanceId !== null && tracked.openInstanceId !== session.targetOpenInstanceId) ||
         (tracked.revision !== operation.savedRevision && tracked.revision !== operation.baseRevision)) return;
     const sourceToken = this.createUniqueId(new Set([...this.selections.keys(), session.sourceToken]));
-    const items = buildProjectResourceImportCatalog(source, operation.project, session.options.some(item => item.kind === 'character-action'));
+    const items = buildProjectResourceImportCatalog(source, operation.project,
+      session.options.some(item => item.kind === 'character-action'),
+      session.options.some(item => item.kind === 'whole-shot'));
     const continuation = ProjectResourceImportContinuationSchema.parse({ sourceToken, items, sourceProjectName: session.sourceProjectName });
     this.pruneSelections();
     while (this.selections.size >= MAX_ACTIVE_SELECTIONS) {
@@ -862,6 +867,7 @@ export class ProjectResourceImportService {
               importedVoiceProfiles: candidate.importedVoiceProfiles,
               createdShotIds: candidate.createdShotIds,
               ...(candidate.shotTemplateResults.length ? { shotTemplateResults: candidate.shotTemplateResults } : {}),
+              ...(candidate.wholeShotResults?.length ? { wholeShotResults: candidate.wholeShotResults } : {}),
               ...(candidate.importedAnimationSegmentIds?.length ? { importedAnimationSegmentIds: candidate.importedAnimationSegmentIds } : {}),
               ...(candidate.importedActions?.length ? { importedActions: candidate.importedActions } : {}),
               ...(candidate.importedMotionPresetIds?.length ? { importedMotionPresetIds: candidate.importedMotionPresetIds } : {}),
@@ -922,6 +928,7 @@ export class ProjectResourceImportService {
             importedVoiceProfiles: candidate.importedVoiceProfiles,
             createdShotIds: candidate.createdShotIds,
             ...(candidate.shotTemplateResults.length ? { shotTemplateResults: candidate.shotTemplateResults } : {}),
+            ...(candidate.wholeShotResults?.length ? { wholeShotResults: candidate.wholeShotResults } : {}),
             ...(candidate.importedAnimationSegmentIds?.length ? { importedAnimationSegmentIds: candidate.importedAnimationSegmentIds } : {}),
             ...(candidate.importedActions?.length ? { importedActions: candidate.importedActions } : {}),
             ...(candidate.importedMotionPresetIds?.length ? { importedMotionPresetIds: candidate.importedMotionPresetIds } : {}),

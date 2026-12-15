@@ -442,6 +442,7 @@ export interface ShotTemplateDefinitionRemap {
   partId: (characterSourceId: string, partSourceId: string) => string;
   poseId: (characterSourceId: string, poseSourceId: string) => string;
   subtitleStyleId: (sourceId: string) => string;
+  voiceProfileId: (sourceId: string) => string;
   parkedCharacterId: (sourceId: string) => string | undefined;
   parkedExpressionId: (characterId: string, sourceId: string) => string | undefined;
   parkedActionId: (characterId: string, sourceId: string) => string | undefined;
@@ -583,7 +584,7 @@ function remapShotLayerSourceDefinition(
  * allocated.
  */
 export function buildShotFromTemplateSnapshot(
-  snapshot: ShotTemplateSnapshot,
+  snapshot: ShotTemplateSnapshot & Partial<Pick<Shot, 'dialogues' | 'dialogueAnchors'>>,
   options: {
     allocateId: () => string;
     name: string;
@@ -768,7 +769,15 @@ export function buildShotFromTemplateSnapshot(
     backgroundLayerId: snapshot.backgroundLayerId,
     ...(snapshot.creativeIntents?.length ? { creativeIntents: snapshot.creativeIntents } : {}),
     audioClips: snapshot.audioClips.map(remapAudio),
-    dialogues: [],
+    dialogues: (snapshot.dialogues ?? []).map(dialogue => ({
+      ...dialogue,
+      subtitleStyleId: remap.subtitleStyleId?.(dialogue.subtitleStyleId) ?? dialogue.subtitleStyleId,
+      ...(dialogue.characterId ? { characterId: remap.characterId?.(dialogue.characterId) ?? dialogue.characterId } : {}),
+      ...(dialogue.voiceProfileId ? { voiceProfileId: remap.voiceProfileId?.(dialogue.voiceProfileId) ?? dialogue.voiceProfileId } : {}),
+      ...(dialogue.preparedAudio ? { preparedAudio: { ...dialogue.preparedAudio,
+        assetId: remap.assetId?.(dialogue.preparedAudio.assetId) ?? dialogue.preparedAudio.assetId } } : {}),
+    })),
+    ...(snapshot.dialogueAnchors?.length ? { dialogueAnchors: snapshot.dialogueAnchors } : {}),
     timelineEvents: snapshot.timelineEvents.map(event => remapEvent(event)),
     ...(snapshot.retainedBeyondDuration ? { retainedBeyondDuration: {
       ...snapshot.retainedBeyondDuration,

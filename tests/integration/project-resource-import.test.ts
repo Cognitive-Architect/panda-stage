@@ -11,6 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  DialogueService,
   LayerService,
   ShotService,
   PROJECT_FPS,
@@ -699,6 +700,79 @@ describe('ProjectResourceImportService integration', () => {
     expect(evaluateFlaGraphicInstanceTransform(remappedNode.localTransform, nestedSource.instanceTransformOverrides, 0, nestedPath))
       .toEqual(editedMatrix);
     expect(await readFile(path.join(sourceRoot, 'project.json'), 'utf8')).toBe(sourceDocument);
+  });
+
+  it('copies ordered complete Shots through the formal import without losing dialogue or sharing source IDs', async () => {
+    const dir = await makeTempDir('panda-whole-shot-import-');
+    const { sourceRoot, sourceProject, characterId } = await createSourceFixture(dir);
+    const shots = new ShotService(), voices = new DialogueService(), layers = new LayerService();
+    const voiceAsset = randomUUID();
+    const audio = await readFile(path.resolve('tests/fixtures/assets/熊猫 声音.wav'));
+    await writeFile(path.join(sourceRoot, 'assets/voice.wav'), audio);
+    const initial = shots.create({ ...sourceProject, assets: [...sourceProject.assets, {
+      id: voiceAsset, kind: 'audio', name: '短录音', relativePath: 'assets/voice.wav',
+      mimeType: 'audio/wav', durationMs: 250, sha256: sha256(audio),
+    }] }, { name: '头一镜', durationMs: 2000 });
+    const original = initial.shots[0]!;
+    const staged = layers.createFromAdaptiveCharacter(initial, original.id, characterId, { x: 300, y: 300 });
+    const pending = voices.create(staged.project, {
+      shotId: original.id, characterId, pointTimeMs: 500, text: '原生对白与配音。',
+    });
+    const dialogueId = pending.shots[0]!.dialogues[0]!.id;
+    const timed = voices.setTiming(pending, { shotId: original.id, dialogueId, startMs: 500, endMs: 660 });
+    const spoken = voices.bindAudio(timed, { shotId: original.id, dialogueId, assetId: voiceAsset,
+      sourceStartMs: 40, sourceEndMs: 200 });
+    const anchorId = randomUUID();
+    const withCamera = ProjectSchema.parse({ ...spoken, shots: spoken.shots.map(shot => ({
+      ...shot, dialogueAnchors: [{ id: anchorId, dialogueId, edge: 'start', offsetMs: -shot.dialogues[0]!.startMs,
+        target: { kind: 'camera', keyCount: 1 } }],
+      camera: { mode: 'manual', keys: [{ timeMs: 0, centerX: 960, centerY: 540, zoom: 1, rotationDeg: 0,
+        interpolationToNext: 'linear', dialogueAnchorId: anchorId }] },
+    })) });
+    const source = shots.duplicate(withCamera, original.id);
+    const [first, second] = source.shots;
+    const document = JSON.stringify(source);
+    await writeFile(path.join(sourceRoot, 'project.json'), document);
+    const projectService = new ProjectService();
+    const targetRoot = path.join(dir, 'target.pandastage');
+    const { project } = await projectService.create(targetRoot, { name: '整镜目标' });
+    const scope = { projectRoot: targetRoot, project, baseRevision: 0, openInstanceId: 8 };
+    const importer = new ProjectResourceImportService({ projectService,
+      getCurrentProjectSnapshot: () => ({ project, revision: 0, openInstanceId: 8 }) });
+    const sourceChoice = await importer.selectSourceProject(scope, sourceRoot, true, true);
+    if (!sourceChoice.ok || sourceChoice.status !== 'selected') throw new Error('No formal source.');
+    expect(sourceChoice.items.filter(item => item.kind === 'whole-shot')).toMatchObject([
+      { id: first!.id, supported: true }, { id: second!.id, supported: true },
+    ]);
+    const input = { ...scope, sourceToken: sourceChoice.sourceToken,
+      resources: [{ kind: 'whole-shot' as const, id: second!.id }, { kind: 'whole-shot' as const, id: first!.id }] };
+    expect(importer.previewImport(input)).toMatchObject({ ok: true, templateCount: 0, wholeShotCount: 2, issues: [] });
+    const receipt = await importer.importResources(input);
+    expect(receipt.wholeShotResults?.map(item => item.sourceId)).toEqual([second!.id, first!.id]);
+    const reopened = (await projectService.openReadOnly(targetRoot)).project;
+    expect(reopened.shots.map(shot => shot.id)).toEqual(receipt.wholeShotResults!.map(item => item.targetId));
+    expect(reopened.shots.map(shot => shot.name)).toEqual([second!.name, first!.name]);
+    expect(reopened.shotTemplates ?? []).toEqual([]);
+    const transferredAudio = receipt.importedAssets.filter(asset => asset.kind === 'audio');
+    expect(transferredAudio).toHaveLength(1);
+    expect(await readFile(path.join(targetRoot, transferredAudio[0]!.relativePath))).toEqual(audio);
+    for (const [n, shot] of reopened.shots.entries()) {
+      const sourceShot = [second, first][n]!;
+      expect(shot.id).not.toBe(sourceShot.id);
+      expect(shot.camera).toMatchObject({ mode: 'manual', keys: [{ timeMs: 0, centerX: 960, centerY: 540,
+        zoom: 1, dialogueAnchorId: shot.dialogueAnchors![0]!.id }] });
+      expect(shot.dialogueAnchors![0]).toMatchObject({ dialogueId: shot.dialogues[0]!.id, target: { kind: 'camera', keyCount: 1 } });
+      expect(shot.dialogueAnchors![0]!.id).not.toBe(sourceShot.dialogueAnchors![0]!.id);
+      const line = shot.dialogues[0]!;
+      expect(line.text).toBe(sourceShot.dialogues[0]!.text);
+      expect(line.id).not.toBe(sourceShot.dialogues[0]!.id);
+      expect(line.characterId).not.toBe(characterId);
+      expect(reopened.voiceProfiles.find(item => item.id === line.voiceProfileId)?.characterId).toBe(line.characterId);
+      expect(reopened.subtitleStyles.some(item => item.id === line.subtitleStyleId)).toBe(true);
+      expect(shot.audioClips[0]).toMatchObject({ id: line.audioClipId, role: 'dialogue', assetId: transferredAudio[0]!.id, offsetMs: 40 });
+      expect(shot.audioClips[0]!.id).not.toBe(sourceShot.audioClips[0]!.id);
+    }
+    expect(await readFile(path.join(sourceRoot, 'project.json'), 'utf8')).toBe(document);
   });
 
   it('imports a template as a reusable structure without creating a Shot, with remapped local dependencies', async () => {
