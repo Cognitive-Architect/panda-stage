@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { evaluatePreparedShotAtTime, prepareShotCached } from '../../domain';
 import type { Project } from '../../domain/models';
 import { MAX_RAW_EXPORT_FRAME_BYTES } from '../../shared/export-types';
+import type { ExportVisualIntermediate } from './export-visual-intermediate';
 import type { FrozenExportInput, FrozenExportMedia } from './ExportPreparationService';
 
 function isFrozenStill(media: FrozenExportMedia | undefined): boolean {
@@ -67,10 +68,12 @@ export function prepareFrozenVisualReuse(
   payload: 'rgba' | 'png',
   solidClear: boolean,
   published: ExportVisualCache,
+  intermediate?: ExportVisualIntermediate,
 ) {
   const { candidate, media } = input;
   const { project, renderSettings: settings } = candidate;
   const pending = new ExportVisualCache();
+  const durableKeys = new Map<string, string>();
   const scopes = new Map<string, readonly { startMs: number; key: string }[]>();
   const byId = new Map(media.map(item => [item.assetId, item] as const));
   const manifest = new Map(candidate.mediaManifest?.filter(item => item.kind === 'image').map(item => [item.assetId, item]));
@@ -84,8 +87,8 @@ export function prepareFrozenVisualReuse(
         shot.timelineEvents.some(event => event.type !== 'visibility' && event.type !== 'flip')) continue;
     const sources = shot.layers.map(layer => {
       if (layer.source.kind !== 'asset' || layer.startTimeMs || layer.shotMotion || layer.pinWarp ||
-          layer.parentLayerId || layer.parentSpaceOffset || layer.parentAttachment ||
-          layer.parentKeys?.length || layer.depthKeys?.length || layer.endEffectorLocks?.length ||
+          layer.parentAttachment || layer.parentKeys?.some(key => key.parentAttachment) ||
+          layer.depthKeys?.length || layer.endEffectorLocks?.length ||
           layer.visualEffects) return null;
       const { assetId } = layer.source;
       let still = checked.get(assetId);
@@ -102,18 +105,28 @@ export function prepareFrozenVisualReuse(
     const canShare = shared && sources.every(source => source?.digest);
     // Encoder quality/container, FPS and audio do not affect a proven held
     // bitmap. Composition, transparent pixels and representation do.
-    const identity = canShare ? digest([
-      payload, candidate.projectRoot, candidate.projectId, candidate.openInstanceId,
+    const inputs = [
+      payload, candidate.projectRoot, candidate.projectId,
       project.width, project.height, settings.width, settings.height,
       'fit' in settings ? [settings.fit, settings.transparent, settings.background] : null, solidClear,
       shot.id, shot.backgroundLayerId, shot.layers, sources,
-    ]) : 'local:' + shot.id;
-    const times = [...new Set([0, ...shot.timelineEvents.map(event => Math.ceil(event.startMs))])].sort((a, b) => a - b);
+    ];
+    const identity = canShare ? digest([candidate.openInstanceId, inputs]) : 'local:' + shot.id;
+    const durableIdentity = intermediate && canShare && candidate.dirtyAtCapture === false &&
+      sources.every(source => /^[0-9a-f]{64}$/u.test(source?.digest ?? ''))
+      ? digest([intermediate.rendererIdentity, inputs]) : undefined;
+    const parentTimes = shot.layers.flatMap(layer => (layer.parentKeys ?? []).map(key => key.timeMs));
+    const times = [...new Set([0, ...shot.timelineEvents.map(event => Math.ceil(event.startMs)), ...parentTimes.map(Math.ceil)])].sort((a, b) => a - b);
+    if (times.length > MAX_DISCRETE_EVENTS + 1) continue;
     const prepared = prepareShotCached(project, shot);
-    scopes.set(shot.id, times.map(startMs => ({
-      startMs, key: identity + ':' + digest(evaluatePreparedShotAtTime(prepared, startMs)
-        .layers.map(layer => [layer.visible, layer.flipX])),
-    })));
+    scopes.set(shot.id, times.map(startMs => {
+      const state = digest(evaluatePreparedShotAtTime(prepared, startMs).layers.map(layer => [
+        layer.visible, layer.flipX, layer.effectiveDepth, layer.effectiveCameraSpace, layer.parentSpace,
+      ]));
+      const key = identity + ':' + state;
+      if (durableIdentity) durableKeys.set(key, digest([durableIdentity, state]));
+      return { startMs, key };
+    }));
   }
   return {
     keyFor(shotId: string, timeMs: number): string | undefined {
@@ -130,7 +143,20 @@ export function prepareFrozenVisualReuse(
       return ranges[lo - 1]?.key;
     },
     read: (key: string) => pending.get(key) ?? (key.startsWith('local:') ? undefined : published.get(key)),
+    readIntermediate: (key: string): Promise<Uint8Array | undefined> | undefined => {
+      const durableKey = durableKeys.get(key);
+      return durableKey ? intermediate?.get(durableKey) : undefined;
+    },
     retain: (key: string, bytes: Uint8Array) => { if (!key.startsWith('local:')) pending.retain(key, bytes); },
-    publish: () => pending.publishTo(published),
+    publish: async () => {
+      pending.publishTo(published);
+      if (!intermediate || !durableKeys.size) return;
+      const additions = new Map<string, Uint8Array>();
+      for (const [key, durableKey] of durableKeys) {
+        const bytes = pending.get(key);
+        if (bytes) additions.set(durableKey, bytes);
+      }
+      await intermediate.publish(additions);
+    },
   };
 }

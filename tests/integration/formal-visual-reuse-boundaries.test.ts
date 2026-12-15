@@ -1,11 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, it } from 'vitest';
 import { evaluateFormalExportFrame } from '../../src/export-renderer/evaluateExportShotAtTime';
 import { ExportService, type FrameRenderer } from '../../src/main/services/ExportService';
 import type { FrozenExportInput } from '../../src/main/services/ExportPreparationService';
+import { ExportVisualIntermediate } from '../../src/main/services/export-visual-intermediate';
 import { FileSystemService } from '../../src/main/services/FileSystemService';
 import { decodeRgbaPng, encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
 import type { ExportObservationRegion } from '../../src/shared/desktop-frame-observation';
@@ -73,7 +74,7 @@ it('publishes the right PNG and atlas pixels across composition, event and froze
         const fill = settings.transparent ? clear : settings.background === '#ff00ff' ? magenta : black;
         const data = new Uint8Array(width * height * 4);
         for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
-          const sx = Math.floor((x + (region?.x ?? 0) + 0.5 - fitted.x) / fitted.scale);
+          const sx = Math.floor((x + (region?.x ?? 0) + 0.5 - fitted.x) / fitted.scale - (layer?.parentSpace?.tx ?? 0));
           const sy = Math.floor((y + (region?.y ?? 0) + 0.5 - fitted.y) / fitted.scale);
           let color: ArrayLike<number> = fill;
           if (sx >= 0 && sx < 4 && sy >= 0 && sy < 2) {
@@ -90,7 +91,7 @@ it('publishes the right PNG and atlas pixels across composition, event and froze
       cancelJob: () => true,
     };
     const fs = new FileSystemService(path.join(root, 'work'));
-    const service = new ExportService(renderer, fs);
+    let service = new ExportService(renderer, fs);
     const times = [0, 41, 42, 83, 84];
     const support = EXPORT_PREPARATION_SUPPORT_PROFILE;
     const originalSettings = { ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION,
@@ -98,15 +99,15 @@ it('publishes the right PNG and atlas pixels across composition, event and froze
     const deliver = async (name: string, options: {
       settings?: Partial<ExportOutputConfiguration>; transparent?: boolean; region?: ExportObservationRegion;
       isolated?: boolean; atlas?: boolean; bytes?: Uint8Array<ArrayBuffer>; instance?: number;
-      rejectPublish?: boolean;
+      rejectPublish?: boolean; dirty?: boolean; authoredShot?: typeof shot;
     } = {}) => {
       const { bytes = image, instance = 1, region, isolated, atlas, transparent = true } = options;
       const outputPath = path.join(root, name);
       const candidate = ExportPreparationCandidateSchema.parse({
         version: 1, snapshotId: randomUUID(), jobId: randomUUID(), attemptId: randomUUID(),
         projectId: project.id, projectName: project.name, projectRoot: root,
-        openInstanceId: instance, revision: 1, dirtyAtCapture: false, capturedAt: new Date().toISOString(),
-        project: { ...project, shots: [shot] }, cameraMode: 'static', scope: { kind: 'shot', shotId: shot.id },
+        openInstanceId: instance, revision: 1, dirtyAtCapture: options.dirty ?? false, capturedAt: new Date().toISOString(),
+        project: { ...project, shots: [options.authoredShot ?? shot] }, cameraMode: 'static', scope: { kind: 'shot', shotId: shot.id },
         renderSettings: configureFormalOutput({ ...originalSettings, ...options.settings }, 'images'),
         pngSequence: { shotId: shot.id, transparent, ...(isolated ? { layerId: IDS.layerAsset } : {}),
           ...(atlas ? { spriteSheet: true, spriteSheetOptions: SpriteSheetAtlasOptionsSchema.parse({
@@ -121,7 +122,7 @@ it('publishes the right PNG and atlas pixels across composition, event and froze
         totalMediaBytes: bytes.byteLength,
       });
       const input: FrozenExportInput = {
-        candidate: { ...candidate, project: { ...project, shots: [shot] } },
+        candidate: { ...candidate, project: { ...project, shots: [options.authoredShot ?? shot] } },
         media: [{ assetId: IDS.assetBg, kind: 'image', mimeType: 'image/png', bytes }],
       };
       captures = [];
@@ -192,6 +193,54 @@ it('publishes the right PNG and atlas pixels across composition, event and froze
     const afterRejection = await deliver('retry-after-rejection', { instance: 3 });
     expect(captures).toEqual([0, 42, 84]);
     expect(await afterRejection(0, 0, 1)).toEqual(red);
+
+    const cacheRoot = path.join(root, 'owned-intermediate');
+    const restart = (rendererIdentity = 'packaged-build-a') => {
+      service = new ExportService(renderer, fs, undefined, new ExportVisualIntermediate(cacheRoot, rendererIdentity));
+    };
+    restart();
+    await expect(deliver('reject-before-durable-publish', { rejectPublish: true })).rejects.toThrow('Target changed');
+    await expect(readFile(path.join(cacheRoot, 'visuals.bin'))).rejects.toMatchObject({ code: 'ENOENT' });
+    await deliver('seed-durable');
+    expect(captures).toEqual([0, 42, 84]);
+
+    // A new service and new cache opener share no memory and the saved
+    // document is reopened with a different editor instance ID.
+    restart();
+    const reused = await deliver('reopened-with-disk-cache', { instance: 5 });
+    expect(captures).toEqual([]);
+    expect(await Promise.all(times.map((_, index) => reused(index, 0, 1))))
+      .toEqual([red, red, yellow, yellow, clear]);
+
+    restart();
+    await deliver('dirty-no-disk-reuse', { dirty: true });
+    expect(captures).toEqual([0, 42, 84]);
+
+    restart('packaged-build-b');
+    await deliver('different-renderer-build');
+    expect(captures).toEqual([0, 42, 84]);
+
+    await writeFile(path.join(cacheRoot, 'visuals.bin'), 'interrupted/corrupt data');
+    restart();
+    await deliver('rebuild-corrupt-cache');
+    expect(captures).toEqual([0, 42, 84]);
+
+    const actor = shot.layers[0]!;
+    const parent = { ...actor, id: randomUUID(), x: 1, y: 0, visible: false, zIndex: actor.zIndex - 1 };
+    const parentedShot = {
+      ...shot, timelineEvents: [], layers: [
+        parent,
+        { ...actor, parentKeys: [{ timeMs: 41.5, parentLayerId: parent.id }] },
+      ],
+    };
+    const parented = await deliver('parented', { authoredShot: parentedShot });
+    expect(captures).toEqual([0, 42]);
+    expect(await Promise.all(times.map((_, index) => parented(index, 0, 1))))
+      .toEqual([red, red, clear, clear, clear]);
+    restart();
+    const continuedParented = await deliver('parented-reopened', { authoredShot: parentedShot, instance: 7 });
+    expect(captures).toEqual([]);
+    expect(await continuedParented(2, 1, 1)).toEqual(red);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

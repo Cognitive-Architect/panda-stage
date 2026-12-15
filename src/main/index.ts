@@ -16,6 +16,7 @@ import { createDesktopExportJobs } from './ipc/desktop-automation-export';
 import { startDesktopAutomation } from './ipc/desktop-automation';
 import { registerExportPreparationIpcHandlers } from './ipc/register-export-preparation-ipc-handlers';
 import { ExportService, type FullProbeExportResult } from './services/ExportService';
+import { ExportVisualIntermediate, fingerprintPackagedVisualRenderer } from './services/export-visual-intermediate';
 import { FileSystemService } from './services/FileSystemService';
 import { FormalOutputNameSeriesService } from './services/FormalOutputNameSeriesService';
 import { FFmpegAdapter } from './services/FFmpegAdapter';
@@ -311,10 +312,15 @@ async function initialize(): Promise<void> {
     ffprobePath: mediaTools.ffprobePath,
   });
   exportFileSystem = new FileSystemService();
+  const visualRendererIdentity = app.isPackaged && !process.env.VITE_DEV_SERVER_URL
+    ? await fingerprintPackagedVisualRenderer(path.join(__dirname, '../../dist/renderer/hidden.html')) : undefined;
   exportService = new ExportService(
     hiddenWindowManager,
     exportFileSystem,
     ffmpegAdapter,
+    visualRendererIdentity ? new ExportVisualIntermediate(
+      path.join(app.getPath('userData'), 'export-visual-intermediate'), visualRendererIdentity,
+    ) : undefined,
   );
   frameObservationJobs = createDesktopFrameObservationJobs(
     new ExportService(hiddenWindowManager, exportFileSystem, ffmpegAdapter),

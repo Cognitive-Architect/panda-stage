@@ -1,5 +1,6 @@
 import { ExportReplacementRecoveryError } from './FileSystemService';
 import { readFrozenMediaBytes } from './ExportPreparationService';
+import type { ExportVisualIntermediate } from './export-visual-intermediate';
 import { ExportVisualCache, prepareFrozenVisualReuse } from './export-still-shot';
 import { PassThrough, type Readable } from 'node:stream';
 import { randomUUID } from 'node:crypto';
@@ -230,6 +231,7 @@ export class ExportService {
     private readonly renderer: FrameRenderer,
     private readonly fileSystem: FrameFileSystem,
     private readonly mediaAdapter?: FullProbeMediaAdapter,
+    private readonly visualIntermediate?: ExportVisualIntermediate,
   ) {}
 
   getActiveJobId(): string | null {
@@ -550,7 +552,7 @@ export class ExportService {
       record.phase = 'committing';
       this.emit(record);
       await publishPreparedPngDirectory(directory, outputPath);
-      visualReuse?.publish();
+      await visualReuse?.publish();
       await rm(directory, { recursive: true, force: true }).catch(error => {
         record.deliveryWarnings = [...(record.deliveryWarnings ?? []), `导出已完成；可清理暂存目录 ${directory}：${this.errorMessage(error)}`];
       });
@@ -644,7 +646,7 @@ export class ExportService {
     const solidClear = !(input.candidate.pngSequence?.transparent ||
       ('background' in input.candidate.renderSettings && input.candidate.renderSettings.background));
     const visualReuse = !observationRegion && !schedule.selectedLayer
-      ? prepareFrozenVisualReuse(input, schedule.shots, 'png', solidClear, this.publishedVisuals) : undefined;
+      ? prepareFrozenVisualReuse(input, schedule.shots, 'png', solidClear, this.publishedVisuals, this.visualIntermediate) : undefined;
     const sourceProject = input.candidate.scope ? input.candidate.project : project;
     await this.renderFrames(active, record, { durationMs: schedule.durationMs, ...input.candidate.renderSettings,
       ...(observationRegion ? { width: observationRegion.width, height: observationRegion.height } : {}) },
@@ -690,7 +692,7 @@ export class ExportService {
       const solidClear = !(input.candidate.pngSequence?.transparent ||
         ('background' in input.candidate.renderSettings && input.candidate.renderSettings.background));
       const visualReuse = schedule.selectedLayer ? undefined :
-        prepareFrozenVisualReuse(input, schedule.shots, 'png', solidClear, this.publishedVisuals);
+        prepareFrozenVisualReuse(input, schedule.shots, 'png', solidClear, this.publishedVisuals, this.visualIntermediate);
       const sourceProject = input.candidate.scope ? input.candidate.project : scopedProject;
       record.phase = 'preparing';
       this.emit(record);
@@ -848,7 +850,7 @@ export class ExportService {
       const stagingWarning = await publishSpriteSheetArtifacts(outputPath, stagedPages, [
         { fileName: 'sprite-sheet.json', content: JSON.stringify(manifest, null, 2) + '\n' },
       ]);
-      visualReuse?.publish();
+      await visualReuse?.publish();
       if (stagingWarning) record.deliveryWarnings = [...(record.deliveryWarnings ?? []), stagingWarning];
       record.outputPath = outputPath;
       this.completedOutputPaths.set(active.jobId, outputPath);
@@ -890,7 +892,7 @@ export class ExportService {
       // Packed atlas composition has no explicit solidClear (unlike the
       // legacy grid). Share the decoded-frame input only for matching pixels.
       const visualReuse = schedule.selectedLayer ? undefined :
-        prepareFrozenVisualReuse(input, schedule.shots, 'png', false, this.publishedVisuals);
+        prepareFrozenVisualReuse(input, schedule.shots, 'png', false, this.publishedVisuals, this.visualIntermediate);
       const sourceProject = input.candidate.scope ? input.candidate.project : scopedProject;
       const anchor =
         atlasOptions.anchor ??
@@ -1121,7 +1123,7 @@ export class ExportService {
       record.phase = 'committing';
       this.emit(record);
       const stagingWarning = await publishSpriteSheetArtifacts(outputPath, pngOutputs, jsonOutputs);
-      visualReuse?.publish();
+      await visualReuse?.publish();
       if (stagingWarning) record.deliveryWarnings = [...(record.deliveryWarnings ?? []), stagingWarning];
       record.outputPath = outputPath;
       this.completedOutputPaths.set(active.jobId, outputPath);
@@ -1424,7 +1426,7 @@ export class ExportService {
       const renderDirectory = jobDirectory;
       const solidClear = 'transparent' in settings && !settings.transparent && !settings.background;
       const createVisualReuse = () => process.env.PANDA_STAGE_O1_MEASURE_TRANSPORT === '1' ? undefined : prepareFrozenVisualReuse(
-        input, range?.shots ?? project.shots, rgbaAttemptId ? 'rgba' : 'png', solidClear, this.publishedVisuals,
+        input, range?.shots ?? project.shots, rgbaAttemptId ? 'rgba' : 'png', solidClear, this.publishedVisuals, this.visualIntermediate,
       );
       let visualReuse = createVisualReuse();
       // Only yield between completed frame requests, never while Chromium
@@ -1613,7 +1615,7 @@ export class ExportService {
       }
       finalOutputStagingPath = null;
       mark('cleanupAndPublishMs');
-      visualReuse?.publish();
+      await visualReuse?.publish();
       if (trace) console.info('PANDA_STAGE_O1_EXPORT ' + JSON.stringify({
         jobId: active.jobId, attemptId: record.attemptId, snapshotId: record.snapshotId,
         framePayload: rgbaAttemptId ? 'rgba8' : 'png', hardwareEncoder: rgbaAttemptId ? h264Encoder : undefined,
@@ -1993,9 +1995,14 @@ export class ExportService {
         const heldKey = request.shotId && request.shotLocalTimeMs !== undefined
           ? schedule?.visualReuse?.keyFor(request.shotId, request.shotLocalTimeMs)
           : undefined;
-        const heldBytes = heldKey
+        let heldBytes = heldKey
           ? (heldKey === previousStill?.key ? previousStill.bytes : schedule?.visualReuse?.read(heldKey))
           : undefined;
+        const cached = heldKey && !heldBytes ? schedule?.visualReuse?.readIntermediate(heldKey) : undefined;
+        if (cached) {
+          heldBytes = await cached;
+          this.throwIfCancelled(active);
+        }
         if (heldKey && heldBytes) {
           // Reuse only bytes: the scheduled frame and CFR slot remain unique.
           frameBytes = heldBytes;

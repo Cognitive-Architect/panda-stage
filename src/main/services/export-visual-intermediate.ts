@@ -1,0 +1,152 @@
+import { createHash } from 'node:crypto';
+import { lstat, mkdir, open, rename, unlink } from 'node:fs/promises';
+import path from 'node:path';
+import { MAX_RAW_EXPORT_FRAME_BYTES } from '../../shared/export-types';
+
+const magic = Buffer.from('PSVF0001');
+const maxEntries = 24;
+const headerBytes = magic.length + 32;
+const entryHeaderBytes = 36;
+const maximumBytes = headerBytes + maxEntries * entryHeaderBytes + MAX_RAW_EXPORT_FRAME_BYTES;
+const abandonedStagingMs = 60 * 60 * 1000;
+const digest = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest();
+
+/** Vite gives the packaged hidden page content-addressed dependency URLs. Keep
+ * unbundled/dev renderers, other Chromium builds, and alternate draw modes out
+ * of each other's disk cache. */
+export async function fingerprintPackagedVisualRenderer(hiddenPage: string): Promise<string | undefined> {
+  try {
+    const file = await open(hiddenPage, 'r');
+    try {
+      const stat = await file.stat();
+      if (!stat.isFile() || stat.size < 1 || stat.size > 64 * 1024) return undefined;
+      const html = Buffer.alloc(stat.size);
+      if ((await file.read(html, 0, html.length, 0)).bytesRead !== html.length) return undefined;
+      if (!/assets\/[^"'\s]+-[\w-]{6,}\.js/u.test(html.toString('utf8'))) return undefined;
+      return createHash('sha256').update(html).update(JSON.stringify([
+        process.platform, process.arch, process.versions.electron, process.versions.chrome,
+        process.env.PANDA_STAGE_EXPORT_DRAW_MODE, process.env.PANDA_STAGE_EXPORT_PNG_MODE,
+      ])).digest('hex');
+    } finally { await file.close(); }
+  } catch { return undefined; }
+}
+
+/** App-owned, losable intermediate pixels. Never a Project, export receipt or
+ * authority to overwrite an output. Single bounded snapshot and exclusive
+ * staging name avoid accumulating per-export files after interruption. */
+export class ExportVisualIntermediate {
+  private reads: Promise<Map<string, Uint8Array>> | undefined;
+  private tail = Promise.resolve();
+
+  constructor(private readonly directory: string, readonly rendererIdentity: string) { }
+
+  async get(key: string): Promise<Uint8Array | undefined> {
+    const entries = await (this.reads ??= this.load());
+    const hit = entries.get(key);
+    if (hit) {
+      entries.delete(key);
+      entries.set(key, hit);
+    }
+    return hit;
+  }
+
+  publish(additions: ReadonlyMap<string, Uint8Array>): Promise<void> {
+    if (!additions.size) return Promise.resolve();
+    const operation = this.tail.then(async () => {
+      const entries = await (this.reads ??= this.load());
+      let bytes = [...entries.values()].reduce((sum, value) => sum + value.byteLength, 0);
+      for (const [key, value] of additions) {
+        if (!/^[\da-f]{64}$/u.test(key) || !value.byteLength || value.byteLength > MAX_RAW_EXPORT_FRAME_BYTES) continue;
+        bytes -= entries.get(key)?.byteLength ?? 0;
+        entries.delete(key);
+        while (bytes + value.byteLength > MAX_RAW_EXPORT_FRAME_BYTES || entries.size >= maxEntries) {
+          const oldest = entries.keys().next().value!;
+          bytes -= entries.get(oldest)!.byteLength;
+          entries.delete(oldest);
+        }
+        entries.set(key, value);
+        bytes += value.byteLength;
+      }
+      await this.save(entries, bytes);
+    }).catch(() => {
+      // A missing/locked/full cache must not turn an already published output into failure.
+    });
+    this.tail = operation;
+    return operation;
+  }
+
+  private async isOwnedDirectory(): Promise<boolean> {
+    const info = await lstat(this.directory).catch(() => null);
+    return Boolean(info?.isDirectory() && !info.isSymbolicLink());
+  }
+
+  private async load(): Promise<Map<string, Uint8Array>> {
+    const empty = new Map<string, Uint8Array>();
+    try {
+      if (!await this.isOwnedDirectory()) return empty;
+      const filename = path.join(this.directory, 'visuals.bin');
+      const entry = await lstat(filename);
+      if (!entry.isFile() || entry.isSymbolicLink() || entry.size < headerBytes || entry.size > maximumBytes) return empty;
+      const file = await open(filename, 'r');
+      try {
+        const opened = await file.stat();
+        if (!opened.isFile() || opened.dev !== entry.dev || opened.ino !== entry.ino || opened.size !== entry.size) return empty;
+        const data = Buffer.alloc(opened.size);
+        let read = 0;
+        while (read < data.length) {
+          const result = await file.read(data, read, data.length - read, read);
+          if (!result.bytesRead) return empty;
+          read += result.bytesRead;
+        }
+        if (!data.subarray(0, magic.length).equals(magic) ||
+            !digest(data.subarray(headerBytes)).equals(data.subarray(magic.length, headerBytes))) return empty;
+        const result = new Map<string, Uint8Array>();
+        let offset = headerBytes;
+        let bytes = 0;
+        while (offset < data.length) {
+          if (result.size >= maxEntries || offset + entryHeaderBytes > data.length) return empty;
+          const key = data.toString('hex', offset, offset + 32);
+          const size = data.readUInt32BE(offset + 32);
+          offset += entryHeaderBytes;
+          bytes += size;
+          if (!size || bytes > MAX_RAW_EXPORT_FRAME_BYTES || offset + size > data.length || result.has(key)) return empty;
+          // Entries own their storage so eviction does not retain the entire old snapshot.
+          result.set(key, Uint8Array.from(data.subarray(offset, offset + size)));
+          offset += size;
+        }
+        return result;
+      } finally { await file.close(); }
+    } catch { return empty; }
+  }
+
+  private async save(entries: ReadonlyMap<string, Uint8Array>, pixelBytes: number): Promise<void> {
+    await mkdir(this.directory, { recursive: true, mode: 0o700 });
+    if (!await this.isOwnedDirectory()) return;
+    const temporary = path.join(this.directory, 'visuals.pending');
+    const old = await lstat(temporary).catch(() => null);
+    if (old?.isFile() && !old.isSymbolicLink() && Date.now() - old.mtimeMs > abandonedStagingMs) {
+      await unlink(temporary).catch(() => {});
+    }
+    const file = await open(temporary, 'wx', 0o600);
+    try {
+      try {
+        const data = Buffer.alloc(headerBytes + entries.size * entryHeaderBytes + pixelBytes);
+        magic.copy(data);
+        let offset = headerBytes;
+        for (const [key, value] of entries) {
+          data.write(key, offset, 32, 'hex');
+          data.writeUInt32BE(value.byteLength, offset + 32);
+          offset += entryHeaderBytes;
+          data.set(value, offset);
+          offset += value.byteLength;
+        }
+        digest(data.subarray(headerBytes)).copy(data, magic.length);
+        await file.writeFile(data);
+        await file.sync();
+      } finally { await file.close(); }
+      await rename(temporary, path.join(this.directory, 'visuals.bin'));
+    } finally {
+      await unlink(temporary).catch(() => {});
+    }
+  }
+}
