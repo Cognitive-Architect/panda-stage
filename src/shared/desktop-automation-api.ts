@@ -459,10 +459,13 @@ const BoneKeyValuesSchema = z.partialRecord(z.enum(['transform.offsetX', 'transf
   .refine(values => Object.keys(values).length > 0, 'Provide at least one Bone pose property.');
 
 const assetEditStep = z.strictObject({ name: z.literal('asset.edit'), edit: AssetAuthorEditSchema });
+const layerKeyframeValues = z.partialRecord(TransformAnimationPropertySchema, z.number().finite())
+  .refine(values => Object.keys(values).length > 0, 'Provide at least one authored root key value.');
 const layerKeyframeStep = z.strictObject({ name: z.literal('layer.keyframe'), shotId: z.uuid(), layerId: z.uuid(), edit: z.discriminatedUnion('kind', [
-    z.strictObject({ kind: z.literal('upsert'), timeMs: TimeMsSchema,
-      values: z.partialRecord(TransformAnimationPropertySchema, z.number().finite())
-        .refine(values => Object.keys(values).length > 0, 'Provide at least one authored root key value.') }),
+    z.strictObject({ kind: z.literal('upsert'), timeMs: TimeMsSchema, values: layerKeyframeValues }),
+    z.strictObject({ kind: z.literal('upsert-many'), keys: z.array(z.strictObject({
+      timeMs: TimeMsSchema, values: layerKeyframeValues,
+    })).min(1).max(100).refine(keys => new Set(keys.map(key => key.timeMs)).size === keys.length, 'Provide unique authored frame times.') }),
     z.strictObject({ kind: z.literal('move'), fromTimeMs: TimeMsSchema, toTimeMs: TimeMsSchema }),
     z.strictObject({ kind: z.literal('copy'), fromTimeMs: TimeMsSchema, toTimeMs: TimeMsSchema }),
     z.strictObject({ kind: z.literal('delete'), timeMs: TimeMsSchema }),

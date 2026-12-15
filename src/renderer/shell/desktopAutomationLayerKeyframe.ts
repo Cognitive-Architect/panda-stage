@@ -13,6 +13,16 @@ export function applyDesktopLayerKeyframe(project: Project, command: KeyframeCom
   project: Project; label: string; value: Record<string, unknown>;
 } {
   const { shotId, layerId, edit } = command;
+  if (edit.kind === 'upsert-many') {
+    // Compose the existing domain edits in memory. The outer formal edit validates
+    // and publishes the result once; any rejected point leaves the whole request unchanged.
+    const next = edit.keys.reduce((draft, key) => applyDesktopLayerKeyframe(draft, {
+      ...command, edit: { kind: 'upsert', ...key },
+    }).project, project);
+    return { project: next, label: '批量编辑图层关键帧', value: {
+      shotId, layerId, action: edit.kind, timeDomain: 'shot-local', requestedKeyCount: edit.keys.length,
+    } };
+  }
   const shot = project.shots.find(candidate => candidate.id === shotId);
   const layer = shot?.layers.find(candidate => candidate.id === layerId);
   if (!shot || !layer) throw new Error('Layer not found in the specified Shot.');
