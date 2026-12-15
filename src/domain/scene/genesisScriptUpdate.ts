@@ -130,14 +130,15 @@ function replaceStagedBackground(project: Project, scratch: Project, target: Sho
   return { project: patchShot(expanded, shot), background: { layerId: current.id, snapshot: snapshot(current) } };
 }
 
-function performanceIntent(plan: ScriptPerformancePlan, row: PlannedPerformanceRow, dialogueId: string): string {
+function performanceIntent(plan: ScriptPerformancePlan, row: PlannedPerformanceRow, dialogueId: string | null): string {
   const parsed = plan.parsed.performances.find(item => item.directiveId === row.directiveId);
   const overrides = plan.overrides.recipeBindingsByDirectiveId?.[row.directiveId];
   const bindings = parsed?.recipeBindings ? { ...overrides, ...parsed.recipeBindings } : overrides;
   return snapshot([dialogueId, parsed?.action, parsed?.anchor, parsed?.offsetMs, parsed?.durationMs,
     parsed?.targetX, parsed?.targetY, parsed?.scaleFactor, parsed?.amplitudeX, parsed?.amplitudeY,
     parsed?.frequencyHz, parsed?.expressionName, parsed?.characterActionName, parsed?.recipeName,
-    parsed?.cameraPreset, parsed?.cameraAmplitude, bindings]);
+    parsed?.cameraPreset, parsed?.cameraAmplitude, bindings,
+    ...(parsed?.shotTimeMs === undefined ? [] : [parsed.shotTimeMs])]);
 }
 
 function anchorSnapshot(shot: Shot, anchor: DialogueAnchor): string {
@@ -162,7 +163,7 @@ function performanceBaseline(plan: ScriptPerformancePlan, shot: Shot, row: Plann
         row.motionKeys!.some(ref => key.timeMs === ref.timeMs && ref.properties.includes(track.property))));
   });
   return {
-    id, intent: performanceIntent(plan, row, row.dialogueId!), dialogueId: row.dialogueId!, layerId: row.layerId,
+    id, intent: performanceIntent(plan, row, row.dialogueId ?? null), dialogueId: row.dialogueId ?? null, layerId: row.layerId,
     events: shot.timelineEvents.filter(event => owned.has(event.id)).map(event => ({ id: event.id, snapshot: snapshot(event) })),
     keyframeDriven: Boolean(row.cameraKeyTimes?.length || row.motionKeys?.length || row.motionKeyTimes?.length),
     anchors: anchorRefs.map(anchor => ({ id: anchor.id, snapshot: anchorSnapshot(shot, anchor) })),
@@ -190,7 +191,8 @@ function shotBaseline(plan: ScriptPerformancePlan, block: ScriptPerformanceBlock
       return { ...dialogueBaseline(shot, dialogue), ...(revisionKey && row
         ? { confirmationReceipt: snapshot([revisionKey, shot.id, 'dialogue', row.ordinal]) } : {}) };
     }),
-    performances: block.performances.filter(row => row.status === 'ready' && row.dialogueId)
+    performances: block.performances.filter(row => row.status === 'ready' && (row.dialogueId ||
+      (row.eventIds.length && !row.cameraKeyTimes?.length && !row.motionKeys?.length && !row.motionKeyTimes?.length)))
       .map(row => ({ ...performanceBaseline(plan, shot, row, crypto.randomUUID()), ...(revisionKey
         ? { confirmationReceipt: snapshot([revisionKey, shot.id, 'performance:' + row.directiveId]) } : {}) })),
     ...(creationReceipt ? { creationReceipt } : {}),
@@ -712,7 +714,9 @@ export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerforman
       const remembered = requested === undefined ? shotSource.performances.find(item =>
         item.confirmationReceipt === receiptKey || item.creationReceipt === receiptKey) : undefined;
       const oldId = replayed?.id ?? remembered?.id ?? requested;
-      const lineId = row.dialogueId ? mappedDialogues.get(row.dialogueId) : undefined;
+      const directive = fresh.parsed.performances.find(item => item.directiveId === row.directiveId);
+      const isAbsolute = directive?.shotTimeMs !== undefined;
+      const lineId = isAbsolute ? null : row.dialogueId ? mappedDialogues.get(row.dialogueId) : undefined;
       const baseRow = oldId ? shotSource.performances.find(item => item.id === oldId) : undefined;
       const addRow = (status: GenesisScriptUpdateStatus, details?: string[], targetId = oldId ?? null,
         coverage?: PlannedPerformanceRow['anchorCoverage']) => rows.push({
@@ -722,7 +726,7 @@ export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerforman
           id: item.id, label: item.events.map(event => shotAt(next, found)!.timelineEvents.find(entry => entry.id === event.id)?.type).filter(Boolean).join(' / ') || '运镜／关键帧',
         })) } : {}),
       });
-      if (row.status !== 'ready' || !lineId) {
+      if (row.status !== 'ready' || lineId === undefined) {
         addRow('conflict', [row.issueMessage ?? '先明确关联的对白，本行表演不变。']);
         continue;
       }
@@ -747,12 +751,17 @@ export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerforman
       try {
         const current = currentTarget;
         const original = shotAt(project, found)!;
-        const currentLine = current.dialogues.find(line => line.id === lineId)!;
-        const temporaryLine = temporary.dialogues.find(line => line.id === row.dialogueId)!;
-        const directive = fresh.parsed.performances.find(item => item.directiveId === row.directiveId);
+        const currentLine = lineId ? current.dialogues.find(line => line.id === lineId) : undefined;
+        const temporaryLine = lineId ? temporary.dialogues.find(line => line.id === row.dialogueId) : undefined;
+        if (lineId && (!currentLine || !temporaryLine)) throw new Error('无法读取对应对白的正式时间。');
+        if (isAbsolute && (row.cameraKeyTimes?.length || row.motionKeys?.length || row.motionKeyTimes?.length)) {
+          throw new Error('此镜头时间节拍包含没有明确归属的关键帧；请保留现状并在时间轴精修。');
+        }
         const edge = directive?.anchor ?? 'start';
-        const delta = edge === 'end' ? currentLine.endMs - temporaryLine.endMs : currentLine.startMs - temporaryLine.startMs;
+        const delta = currentLine && temporaryLine
+          ? edge === 'end' ? currentLine.endMs - temporaryLine.endMs : currentLine.startMs - temporaryLine.startMs : 0;
         if (row.cameraKeyTimes?.length) {
+          if (!lineId) throw new Error('相机精修需要已确认的关键帧归属。');
           const changed = applyScriptCamera(next, current, original, row, baseRow, row.startMs! + delta,
             edge, lineId, directive?.cameraAmplitude);
           next = changed.project;
@@ -768,6 +777,7 @@ export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerforman
         if (!targetLayer || current.layers.find(layer => layer.id === targetLayer)?.locked) throw new Error('没有唯一可编辑的原表演图层。');
         if (baseRow && row.recipeId && row.motionKeys?.length) {
           const layer = current.layers.find(item => item.id === targetLayer)!;
+          if (!currentLine) throw new Error('配方关键帧精修需要已确认的关键帧归属。');
           const changed = applyScriptMotion(next, current, original, fresh, row, baseRow, layer, currentLine, edge);
           const entry = performanceBaseline(fresh, shotAt(changed.project, found)!, changed.row, baseRow.id, baseRow.creationReceipt);
           if (request.revisionKey) entry.confirmationReceipt = receiptKey;
@@ -814,7 +824,7 @@ export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerforman
             ? { ...anchor, edge } : anchor) };
         const real = { ...row, dialogueId: lineId, shotId: found, layerId: targetLayer, eventIds, anchor: edge };
         let coverage: PlannedPerformanceRow['anchorCoverage'];
-        const linked = baseRow ? patchShot(next, edited) : ProjectSchema.parse(captureScriptDialogueAnchors(
+        const linked = baseRow || isAbsolute ? patchShot(next, edited) : ProjectSchema.parse(captureScriptDialogueAnchors(
           patchShot(next, edited), [real], () => crypto.randomUUID(), (_row, actual) => { coverage = actual; }));
         const entry = performanceBaseline(fresh, shotAt(linked, found)!, { ...real, anchorCoverage: coverage }, baseRow?.id ?? crypto.randomUUID(),
           baseRow?.creationReceipt ?? receiptKey);

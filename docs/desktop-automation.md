@@ -143,6 +143,7 @@ $read = node $PandaCli --session-file $PandaSessionFile state | ConvertFrom-Json
 - `shot.create`（`title / durationMs`）和 `shot.rename`（`shotId / title`）独立执行或放入原子批次，需传 `expectedRevision`。批次内给创建项添加 `as: "next"`，后续重命名可以传 `shotId: {ref: "next"}`。结果的 `references` 返回正式 ID；临时名只在这一批有效。
 - `sequence` 也接收 `session` 和 `operations`，每项独立执行并按顺序返回结果，支持把 `undo` 作为一步。已经成功的编辑仍记录在对应历史中。
 - `script.plan` 与 `script.apply` 共用与界面一致的多镜头剧本/表演规划与提交服务。输入 `session`、`script`（含 `镜头`、`背景`、`出场`、`站位`、`对白`、`表演` 块），可选 `audioByOrdinal`、`dialogueDurationByOrdinal`、`speechPace`、`scene`（按镜头序号覆盖包含、背景及角色/道具匹配）、`excludedDirectiveIds`、`extendShotForPerformance`，以及 `script.apply` 的 `allowPartialConfirm`（默认 `false`，存在行级问题时拒绝提交而不修改工程）。`script.plan` 返回只读行级预览和 `planToken`，可把它和原 `script` 交给 `script.apply` 确认这一版（会话或修订变化后重新规划）。未传 token 时先规划再应用。一次成功提交进入一次撤销历史。
+- 增量剧本修正可识别 `atMs` 所生成的普通事件。用既有表演映射明确指定原事件或新增，未改的其它对象、对白及锚点不变；旧稿未记录归属、不独占的相机/动作键或人工改过的范围返回冲突，不借用虚假对白建立归属。
 - 结构化表演可用 `action: {kind: "recipe", id, bindings: {"<stepId>": "<actionOrExpressionId>"}}` 为配方步骤绑定实际角色动作或表情；`null` 明确跳过该步骤。先查配方与目标角色的合法 ID。未知步骤不执行，不按同名猜测；后续局部更新继续使用该绑定，已有手工修改仍受保护。
 - `query` 的 `production-check` 读取当前工程版本，可传 `shotId`、`severity` 和分页参数。正式 schema／引用失败是 `error`，可能有意保留的录音尾段静音是 `review`，占位、未挂配音和未完成的编排是 `pending`。单镜头查询仍报告工程级问题。它不会改工程，也不验证媒体文件、实际渲染画面或审美；画面用 `observe.storyboard`／`observe.frames` 分开检查。
 - 先用 `query` 的 `production-needs` 目标提交同一 `script` 和可选 `scene` 覆盖，可合并读取多个镜头的显式背景、角色和道具需求；回执区分工程已匹配、占位、歧义、跳过和缺口，并保留镜头／槽位索引。只有缺失、不可用或占位项带 `externalSearch`，可交给 `library.search` 的 `queries`（仍需明确授权 roots）。不创建场景、不自动导入；对白音频及动作需求本查询暂不推断。

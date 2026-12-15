@@ -253,3 +253,50 @@ it('does not call a different formal performer a noop when the beat itself is un
   });
   expect(changed.project).toEqual(live);
 });
+
+it('updates an owned Shot-time event after reopening without inventing a dialogue anchor', () => {
+  const script = one.replace('2｜淡出｜偏移=+200ms', '镜头时间=900ms｜淡出｜目标=角色1');
+  const { project, source } = seed(script);
+  const owned = source.shots[0]!;
+  const shot = project.shots.find(item => item.id === owned.shotId)!;
+  const baseline = owned.performances[0]!;
+  expect(baseline.dialogueId).toBeNull();
+  const event = shot.timelineEvents.find(item => item.id === baseline.events[0]!.id)!;
+  const wanted = script.replace('900ms', '1300ms');
+  const make = (live: Project, input = wanted) => {
+    const desired = fresh(live, input);
+    return planGenesisScriptUpdate(live, desired, {
+      sourceId: source.id, blocks: { 1: shot.id },
+      dialogues: Object.fromEntries(owned.dialogues.map((line, index) => [index + 1, line.dialogueId])),
+      performances: { [desired.performances[0]!.directiveId]: baseline.id },
+    });
+  };
+  expect(make(project, script).rows.find(row => row.kind === 'performance')).toMatchObject({ status: 'noop' });
+  const plan = make(project);
+  expect(plan.rows.find(row => row.kind === 'performance')).toMatchObject({ status: 'update', targetId: baseline.id });
+  const saved = ProjectSchema.parse(JSON.parse(JSON.stringify(applyGenesisScriptUpdate(project, plan))));
+  const changed = saved.shots.find(item => item.id === shot.id)!;
+  expect(changed.timelineEvents.find(item => item.id === event.id)).toMatchObject({ startMs: 1300, endMs: 1700, layerId: event.layerId });
+  expect(changed.dialogueAnchors ?? []).toEqual(shot.dialogueAnchors ?? []);
+  const edited = ProjectSchema.parse({ ...project, shots: project.shots.map(item => item.id !== shot.id ? item :
+    { ...item, timelineEvents: item.timelineEvents.map(entry => entry.id !== event.id ? entry : { ...entry, endMs: 1400 }) }) });
+  expect(make(edited).rows.find(row => row.kind === 'performance')).toMatchObject({ status: 'conflict' });
+  expect(make(edited).project).toEqual(edited);
+});
+
+it('adds a selected Shot-time event once, with a generated ownership receipt and no dialogue', () => {
+  const initial = one.split('对白：')[0]!.trim();
+  const { project, source } = seed(initial, {});
+  const shotId = source.shots[0]!.shotId;
+  const desired = fresh(project, initial + '\n表演：\n镜头时间=800ms｜淡入｜目标=角色1｜时长=400ms');
+  const request = { sourceId: source.id, blocks: { 1: shotId }, revisionKey: 'same absolute beat',
+    performances: { [desired.performances[0]!.directiveId]: null } };
+  const plan = planGenesisScriptUpdate(project, desired, request);
+  expect(plan.rows.find(row => row.kind === 'performance')).toMatchObject({ status: 'add' });
+  const saved = applyGenesisScriptUpdate(project, plan);
+  const shot = saved.shots.find(item => item.id === shotId)!;
+  expect(shot.dialogues).toHaveLength(0);
+  expect(shot.timelineEvents).toHaveLength(1);
+  expect(shot.dialogueAnchors ?? []).toEqual([]);
+  expect(planGenesisScriptUpdate(saved, fresh(saved, desired.rawInput), request).project).toBe(saved);
+});

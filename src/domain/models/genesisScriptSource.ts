@@ -18,7 +18,7 @@ const ScriptDialogueBaselineSchema = z.object({
 const ScriptPerformanceBaselineSchema = z.object({
   id: IdSchema,
   intent: z.string(),
-  dialogueId: IdSchema,
+  dialogueId: IdSchema.nullable(),
   layerId: IdSchema.nullable(),
   events: z.array(z.object({ id: IdSchema, snapshot: z.string() }).strict()),
   keyframeDriven: z.boolean(),
