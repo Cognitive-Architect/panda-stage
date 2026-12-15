@@ -8,6 +8,16 @@
 
 `node $PandaCli capabilities` 列出当前版本注册的命令及其类型；`node $PandaCli help dialogue.update` 返回该命令的 JSON Schema。结果包含已注册命令的当前可用性、受限原因或未知状态；示例不含凭据。能查询命令不表示已打开工程，也不保证每个对象、时间点或工作模式都允许执行；正式校验仍在应用内。除行内 JSON 和 stdin（`-`）外，参数可以通过 `--params-file <UTF-8 JSON 文件>` 提供。当前脚本仍需要 Node.js。
 
+## 连续交互：常驻 CLI
+
+把同一个安装版启动器作为子进程启动：`panda-live.cmd --session-file <当前会话文件> stream`。一次性调用保持原样。向 stdin 逐行写 UTF-8 JSON，从 stdout 逐行读取 `{id,result,timing?}`；等返回同一 id 后再推进依赖操作。输入 EOF 正常退出。每行一个正式命令，不向 stdin 写凭据。
+
+1. `{"id":"p","command":{"name":"query","target":{"kind":"project"}},"timings":true}`
+2. 明确选择上一步返回的 `projectId / instanceId`，再发送 `{"id":"bind","command":{"name":"bind","projectId":"<id>","instanceId":12}}`。绑定核对实际打开的工程，不会打开或切换项目。
+3. 对已有 `session / expectedRevision` 契约的命令，可发送 `{"id":"edit","useBoundProject":true,"command":{"name":"shot.rename","shotId":"<id>","title":"新镜头"}}`，由 CLI 补齐身份与版本并在成功回执后更新 revision。切换工程、版本冲突或写入回执未知时重新核对；不会将旧命令改绑新工程或自动重放写入。正式生产任务恢复继续用原操作身份调用 `production.reconcile`。
+
+`timings:true` 返回客户端收发时间、是否复用了连接和 Main 的处理时间，分派给编辑器时另报 Main 到 Renderer 回来的往返时间。第一条还报告会话发现耗时；不把这些值当作进程冷启动/退出或独立的领域执行耗时。旧的一次性入口及文件分块提交、分镜联系表封装仍有效。
+
 ## 工程、查询和人工接管
 
 - `query` 的 `target: {kind: "project"}` 返回简要工程和当前会话；无工程时返回 `project: null` 与会话 ID。其他 target 按镜头、素材、角色、图层或指定对象查询。列表可传 `offset / limit / search`；重名结果不会自动合并。对象可传 `timeMs` 读取按镜头局部毫秒计算的正式姿态，原始属性单独返回，不切换 GUI 镜头或选区。需要同步桌面视图时显式调用 `navigate`，传 `session / shotId`，可选 `layerId / timeMs`。

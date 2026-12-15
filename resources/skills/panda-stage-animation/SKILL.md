@@ -16,6 +16,8 @@ Use the running desktop and its official CLI. On installed Windows use `resource
 
 Use [command-reference.md](command-reference.md) only when a specific lower-level tool is needed. Do not edit software source or native project JSON to make a work, add tools/accounts, upload materials, bypass protections, or substitute external rendering for formal Panda Stage output. An authorized reference comparison may use an available tool read-only; label its output separately.
 
+For a sequence of interactive commands use the same installed launcher in `stream` mode. Send one JSON line with `id` and `command`; correlate its reply before acting on it. Query the actual Project, explicitly `bind` its Project/instance IDs, then use `useBoundProject:true` only on commands which take `session` and `expectedRevision`. A lost write receipt is unknown, not a failed write: reconcile a production operation by its original ID or inspect saved state before replanning. Switch back to documented one-shot helpers for staged submissions or storyboard packaging.
+
 ## Small request examples
 
 These are named request objects. Pass the command name as the CLI argument and the remaining fields via JSON or `--params-file`. Do not invent IDs for writes; obtain live IDs and a revision first.

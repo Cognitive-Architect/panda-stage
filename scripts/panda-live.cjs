@@ -5,6 +5,7 @@ const { constants } = require('node:fs');
 const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
+const { performance } = require('node:perf_hooks');
 const SESSION_FILENAME = /^desktop-automation-([a-f0-9-]{36})\.json$/u;
 
 function call(port, request, timeout = 23_000) {
@@ -21,6 +22,166 @@ function call(port, request, timeout = 23_000) {
       try { resolve(JSON.parse(response)); } catch { reject(new Error('The desktop editor returned an invalid result.')); }
     });
   });
+}
+
+// The installed bootstrap stays alive; each request still uses the formal local dispatcher.
+function streamTransport(descriptor) {
+  let socket, active;
+  let chunks = [], bytes = 0;
+  const clear = () => { chunks = []; bytes = 0; };
+  function disconnect(link, error) {
+    if (link !== socket) return;
+    socket = undefined;
+    clear();
+    if (active) {
+      const { reject, timer } = active;
+      active = undefined;
+      clearTimeout(timer);
+      reject(error);
+    }
+    link.destroy();
+  }
+
+  function connect() {
+    const link = net.createConnection({ host: '127.0.0.1', port: descriptor.port });
+    socket = link;
+    link.on('error', error => disconnect(link, error));
+    link.on('close', () => disconnect(link, new Error('Desktop connection closed.')));
+    link.on('data', chunk => {
+      if (socket !== link) return;
+      try {
+        if (!active || bytes + chunk.length > 64 * 1024 * 1024) throw new Error('Unexpected or oversized desktop reply.');
+        const end = chunk.indexOf(10);
+        bytes += chunk.length;
+        if (end === -1) { chunks.push(chunk); return; }
+        if (end !== chunk.length - 1) throw new Error('Unexpected extra desktop reply.');
+        chunks.push(chunk.subarray(0, end));
+        const frame = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        if (frame.id !== active.id || typeof frame.result?.ok !== 'boolean') throw new Error('Desktop reply does not match the request.');
+        const { resolve, timer, started, connected } = active;
+        active = undefined;
+        clearTimeout(timer);
+        clear();
+        if (['UNAUTHORIZED', 'INVALID_REQUEST'].includes(frame.result.code)) disconnect(link, new Error('Request rejected.'));
+        resolve({ result: frame.result, timing: { elapsedMs: performance.now() - started, reusedConnection: connected, ...frame.timing } });
+      } catch (error) {
+        disconnect(link, error);
+      }
+    });
+    return link;
+  }
+
+  return {
+    send(command, timings) {
+      const id = randomUUID();
+      const frame = JSON.stringify({ protocol: descriptor.protocol, credential: descriptor.credential, stream: { id, timings }, command });
+      if (Buffer.byteLength(frame) + 1 > 64 * 1024) return Promise.resolve({
+        result: { ok: false, code: 'INVALID_REQUEST', message: 'Request exceeds the local command size limit.' },
+      });
+      if (active) throw new Error('A stream request is already in flight.');
+      const started = performance.now();
+      const connected = Boolean(socket);
+      const link = socket ?? connect();
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => disconnect(link, new Error('Desktop command timed out.')), 23_000);
+        active = { id, resolve, reject, timer, started, connected };
+        link.write(frame + '\n');
+      });
+    },
+    close() { if (socket) disconnect(socket, new Error('CLI stream finished.')); },
+  };
+}
+
+async function* streamLines(input) {
+  let pieces = [], size = 0;
+  for await (const chunk of input) {
+    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8');
+    let start = 0;
+    while (start < bytes.length) {
+      const newline = bytes.indexOf(10, start);
+      const end = newline < 0 ? bytes.length : newline;
+      const part = bytes.subarray(start, end);
+      size += part.length;
+      if (size > 64 * 1024) throw new Error('Stream input line exceeds the local request size limit.');
+      pieces.push(part);
+      if (newline < 0) break;
+      const line = Buffer.concat(pieces).toString('utf8').trim();
+      pieces = [];
+      size = 0;
+      if (line) yield line;
+      start = end + 1;
+    }
+  }
+  if (size > 0) throw new Error('A stream request must end with a newline.');
+}
+
+function writeResult(output, result) {
+  return new Promise((resolve, reject) => {
+    output.write(JSON.stringify(result) + '\n', error => error ? reject(error) : resolve());
+  });
+}
+
+async function runStream(descriptor, input, output, discoveryMs) {
+  const transport = streamTransport(descriptor);
+  let bound;
+  let first = true;
+  try {
+    for await (const line of streamLines(input)) {
+      let id = null, response;
+      try {
+        const parsed = JSON.parse(line);
+        if (parsed && typeof parsed.id === 'string' && parsed.id.length <= 128) id = parsed.id;
+        if (!id || !parsed.command || Array.isArray(parsed.command) ||
+          typeof parsed.command.name !== 'string' ||
+          Object.keys(parsed).some(key => !['id', 'command', 'timings', 'useBoundProject'].includes(key)) ||
+          (parsed.timings !== undefined && typeof parsed.timings !== 'boolean') ||
+          (parsed.useBoundProject !== undefined && typeof parsed.useBoundProject !== 'boolean')) throw new Error('Expected {id,command,timings?,useBoundProject?}.');
+
+        const request = parsed.command;
+        const isBind = request.name === 'bind';
+        if (isBind && (!request.projectId || !Number.isSafeInteger(request.instanceId) || Object.keys(request).length !== 3)) {
+          throw new Error('bind requires the explicitly selected projectId and instanceId.');
+        }
+        if (parsed.useBoundProject && (!bound || request.session || request.expectedRevision !== undefined)) {
+          throw new Error('Use an explicit bind first, or pass the full session and revision without useBoundProject.');
+        }
+        const command = isBind ? { name: 'query', target: { kind: 'project' } }
+          : parsed.useBoundProject ? { ...request, session: bound.session, expectedRevision: bound.revision } : request;
+        const retryable = isBind || ['query', 'state', 'session.info', 'help', 'capabilities'].includes(command.name);
+        let answer;
+        try {
+          answer = await transport.send(command, parsed.timings === true);
+        } catch (error) {
+          if (retryable) answer = await transport.send(command, parsed.timings === true);
+          else {
+            if (parsed.useBoundProject || bound?.session.projectId === command.session?.projectId) bound = undefined;
+            answer = { result: { ok: false, code: 'UNAVAILABLE', outcomeUnknown: true,
+              message: 'Connection ended before a receipt arrived. Verify the original operation or saved state; it was not repeated.' } };
+          }
+        }
+        if (isBind) {
+          const actual = answer.result.data;
+          if (actual?.session?.projectId !== request.projectId || actual?.session?.instanceId !== request.instanceId ||
+              !Number.isSafeInteger(actual?.revision)) {
+            bound = undefined;
+            answer.result = { ok: false, code: 'STALE_SESSION', message: 'The selected Project instance is not active.' };
+          } else bound = { session: actual.session, revision: actual.revision };
+        } else if (bound && parsed.useBoundProject) {
+          if (answer.result.code === 'STALE_SESSION' || answer.result.code === 'REVISION_CONFLICT' || answer.result.outcomeUnknown) bound = undefined;
+          else if (answer.result.ok && Number.isSafeInteger(answer.result.data?.revision)) bound.revision = answer.result.data.revision;
+        }
+        response = { id, ...answer, ...(parsed.timings && first && answer.timing ?
+          { timing: { ...answer.timing, discoveryMs } } : {}) };
+      } catch (error) {
+        response = { id, result: { ok: false, code: 'CLI_ERROR', message: error.message } };
+      }
+      first = false;
+      await writeResult(output, response);
+    }
+  } finally {
+    transport.close();
+  }
+  return 0;
 }
 
 async function readStdin(maxBytes = 64 * 1024) {
@@ -265,7 +426,8 @@ async function runFlaBatch(descriptor, input, folder) {
     step.status === 'completed' && step.result?.data?.allSucceeded !== false) && !writesPaused } };
 }
 
-async function main(args) {
+async function main(args, output, input) {
+  const discoveryStarted = performance.now();
   const options = {};
   while (['--session-file', '--session-dir', '--session', '--image-dir'].includes(args[0])) {
     const flag = args.shift();
@@ -291,6 +453,10 @@ async function main(args) {
     if (!chosen) return { ok: false, code: 'SESSION_REQUIRED', message: sessions.length > 1
       ? 'Choose a live session ID from sessions with --session.' : 'No matching desktop session. Open Panda Stage or copy its session command.' };
     descriptor = chosen.descriptor;
+  }
+  if (name === 'stream') {
+    if (rawParams || options['--image-dir']) throw new Error('stream reads newline-delimited JSON from stdin; do not pass command parameters.');
+    return runStream(descriptor, input, output, performance.now() - discoveryStarted);
   }
   let params = {};
   const paramsLimit = name === 'production.submit' ? 256 * 1024 : 64 * 1024;
@@ -332,17 +498,16 @@ async function main(args) {
   return result;
 }
 
-async function runDesktopAutomationCli(args, output = process.stdout) {
+async function runDesktopAutomationCli(args, output = process.stdout, input = process.stdin) {
   let result;
   try {
-    result = await main(args);
+    result = await main(args, output, input);
+    if (typeof result === 'number') return result;
   } catch (error) {
     result = { ok: false, code: 'CLI_ERROR', message: error.message };
   }
   // app.exit() does not drain stdout, so wait for the result write in both launch modes.
-  await new Promise((resolve, reject) => {
-    output.write(`${JSON.stringify(result)}\n`, error => error ? reject(error) : resolve());
-  });
+  await writeResult(output, result);
   return !result.ok || result.data?.allSucceeded === false ? 1 : 0;
 }
 

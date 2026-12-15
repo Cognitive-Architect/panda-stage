@@ -999,9 +999,11 @@ export const DesktopAutomationSocketCommandSchema = z.discriminatedUnion('name',
   }),
   z.strictObject({ name: z.literal('help'), command: z.string().min(1).max(100) }),
 ]);
+export const DesktopAutomationStreamSchema = z.strictObject({ id: z.uuid(), timings: z.boolean().optional() });
 export const DesktopAutomationSocketRequestSchema = z.object({
   protocol: z.literal(DESKTOP_AUTOMATION_PROTOCOL),
   credential: z.string().regex(/^[a-f0-9]{64}$/u),
+  stream: DesktopAutomationStreamSchema.optional(),
   command: DesktopAutomationSocketCommandSchema,
 }).strict();
 

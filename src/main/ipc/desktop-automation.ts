@@ -3,11 +3,12 @@ import { unlinkSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
 import { createServer, type Socket } from 'node:net';
 import path from 'node:path';
+import { performance } from 'node:perf_hooks';
 import type { BrowserWindow, IpcMain, IpcMainEvent, IpcMainInvokeEvent } from 'electron';
 import {
   DesktopExportCommandSchema, DesktopFrameObservationCommandSchema, DesktopAutomationResultSchema, DESKTOP_AUTOMATION_MAX_REQUEST_BYTES, DESKTOP_AUTOMATION_PROTOCOL, DESKTOP_AUTOMATION_TIMEOUT_MS,
   DesktopAutomationImportGrantSchema, DesktopAutomationAvailabilityContextSchema, DesktopAutomationSocketCommandSchema, DesktopAutomationRendererResponseSchema,
-  DesktopAutomationSocketRequestSchema, type DesktopAutomationAvailabilityContext, type DesktopAutomationRendererRequest,
+  DesktopAutomationSocketRequestSchema, DesktopAutomationStreamSchema, type DesktopAutomationAvailabilityContext, type DesktopAutomationRendererRequest,
   type DesktopAutomationResult, type DesktopAutomationStatus, type DesktopFlaSequenceManifest,
 } from '../../shared/desktop-automation-api';
 import { z } from 'zod';
@@ -260,7 +261,7 @@ export async function startDesktopAutomation(options: {
   const productionKey = (operationId: string, generation?: string) => `${generation ?? 'legacy'}:${operationId}`;
   const stagedProduction = new Map<string, StagedProduction>();
   const pending = new Map<string, { socket?: Socket; onComplete?: (result: DesktopAutomationResult) => void; timer: NodeJS.Timeout; senderId: number; deadlineMs: number;
-    projectResult?: (result: DesktopAutomationResult) => DesktopAutomationResult; fileCommand?: ScopedFileCommand; detachedImportRoot?: string }>();
+    fileCommand?: ScopedFileCommand; detachedImportRoot?: string }>();
   const flaAvailable = (name: string) => name.startsWith('fla.inspect.video') || name.startsWith('fla.video.import')
     ? options.flaInspection?.hasVideo === true : name.startsWith('fla.inspect.sequence') || name === 'fla.sequence.import'
     ? options.flaInspection?.hasFrameSequence === true : name.startsWith('fla.inspect.parts') || name === 'fla.graphic.import' || name.startsWith('fla.parts.import')
@@ -274,7 +275,6 @@ export async function startDesktopAutomation(options: {
     pending.delete(requestId);
     clearTimeout(request.timer);
     if (request.onComplete) request.onComplete(result);
-    else if (request.socket && !request.socket.destroyed) request.socket.end(`${JSON.stringify(request.projectResult ? request.projectResult(result) : result)}\n`);
   }
 
   function trustedSender(event: IpcMainEvent | IpcMainInvokeEvent): boolean {
@@ -921,6 +921,7 @@ export async function startDesktopAutomation(options: {
       pending.delete(activeRequestId);
     });
     let input = Buffer.alloc(0);
+    let persistent = false;
 
     function parseLine(chunk: Buffer): void {
       input = Buffer.concat([input, chunk]);
@@ -931,23 +932,47 @@ export async function startDesktopAutomation(options: {
       }
       const end = input.indexOf(10);
       if (end === -1) return;
+      socket.pause();
       socket.removeListener('data', parseLine);
+      const received = performance.now();
       let value: unknown;
       try { value = JSON.parse(input.subarray(0, end).toString('utf8')); } catch { /* validated below */ }
       const parsed = DesktopAutomationSocketRequestSchema.safeParse(value);
       if (!parsed.success || input.subarray(end + 1).toString('utf8').trim()) {
-        socket.end(`${JSON.stringify(failure('INVALID_REQUEST', 'Unknown command or invalid parameters.'))}\n`);
+        const result = failure('INVALID_REQUEST', 'Unknown command or invalid parameters.');
+        const stream = DesktopAutomationStreamSchema.safeParse(value && typeof value === 'object' && 'stream' in value ? value.stream : undefined);
+        socket.end(`${JSON.stringify(stream.success ? { id: stream.data.id, result } : result)}\n`);
         return;
       }
       if (!timingSafeEqual(Buffer.from(parsed.data.credential, 'hex'), secret)) {
-        socket.end(`${JSON.stringify(failure('UNAUTHORIZED', 'The desktop session credential does not match.'))}\n`);
+        const result = failure('UNAUTHORIZED', 'The desktop session credential does not match.');
+        socket.end(`${JSON.stringify(parsed.data.stream ? { id: parsed.data.stream.id, result } : result)}\n`);
         return;
       }
-      const command = parsed.data.command;
+      const { command, stream } = parsed.data;
+      if (persistent && !stream) {
+        socket.end(`${JSON.stringify(failure('INVALID_REQUEST', 'Expected a correlated request on this connection.'))}\n`);
+        return;
+      }
+      persistent = Boolean(stream);
       const identity = { sessionId, protocol: DESKTOP_AUTOMATION_PROTOCOL, appVersion: options.appVersion };
-      const reply = (result: DesktopAutomationResult) => socket.end(`${JSON.stringify(result)}\n`);
+      input = Buffer.alloc(0);
+      let dispatched: number | undefined;
+      const reply = (result: DesktopAutomationResult) => {
+        activeRequestId = undefined;
+        if (socket.destroyed) return;
+        if (!stream) { socket.end(`${JSON.stringify(result)}\n`); return; }
+        const now = performance.now();
+        const timing = stream.timings ? { mainMs: now - received,
+          ...(dispatched === undefined ? {} : { beforeRendererMs: dispatched - received, rendererRoundTripMs: now - dispatched }) } : undefined;
+        socket.write(`${JSON.stringify({ id: stream.id, result, ...(timing ? { timing } : {}) })}\n`, error => {
+          if (error || socket.destroyed) { socket.destroy(); return; }
+          socket.on('data', parseLine);
+          socket.resume();
+        });
+      };
       if (command.name === 'session.info') {
-        reply({ ok: true, data: identity });
+        reply({ ok: true, data: { ...identity, ...(stream ? { stream: true } : {}) } });
         return;
       }
       if (command.name === 'library.search' || command.name === 'library.preview') {
@@ -1446,10 +1471,14 @@ export async function startDesktopAutomation(options: {
           : command.name === 'fla.snapshot.import' || command.name === 'fla.graphic.import' || command.name === 'fla.parts.import' || command.name === 'fla.sequence.import'
             ? { ok: false, code: 'TIMEOUT', outcomeUnknown: true, recovery: { reason: 'unknown' },
               message: 'The FLA import may have reached disk. Check the saved Project before retrying.' }
-            : failure('TIMEOUT', 'The editor did not complete this request in time.')), timeoutMs);
+            : stream && command.name !== 'query' && command.name !== 'state' && !command.name.endsWith('.status')
+              ? { ok: false, code: 'TIMEOUT', outcomeUnknown: true, message: 'No formal reply arrived. Verify the original operation or saved Project before retrying.' }
+              : failure('TIMEOUT', 'The editor did not complete this request in time.')), timeoutMs);
         activeRequestId = requestId;
-        pending.set(requestId, { socket, timer, deadlineMs, senderId: target.webContents.id, ...(projectResult ? { projectResult } : {}),
+        pending.set(requestId, { socket, timer, deadlineMs, senderId: target.webContents.id,
+          onComplete: result => reply(projectResult ? projectResult(result) : result),
           ...((command.name === 'asset.import' || command.name === 'resource.source') && command.session.sessionId === sessionId ? { fileCommand: command } : {}) });
+        dispatched = performance.now();
         try {
           target.webContents.send(IPC_CHANNELS.DESKTOP_AUTOMATION_REQUEST, {
             requestId, sessionId, deadlineMs, appVersion: options.appVersion, command, ...(flaSequence ? { flaSequence } : {}),
