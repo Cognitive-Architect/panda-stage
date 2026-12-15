@@ -1,8 +1,7 @@
 # Panda Stage 界面规范（DESIGN.md）
 
-> UI 2.0 · 产品设计合同 · v2.0（红线补全版） · 2026-11-30\
-> 基线：ReShell R06 修复后的提交 `add87854c69cbfe727967a9c70e3d8c4fd67c0d5`。\
-> Owner 已确认以本文替换仓库根目录 DESIGN.md，作为 ReShell UI 2.0 正式设计合同。#1517 的复审遗留已由 #1519 收口，独立增量源码复审 PASS；#1424、#1444、#1463 已进入 main，#1518 主线合流与 UI 适配、#1514 最终联合验收仍待完成。
+> UI 2.0 · 产品设计合同 · v2.1（RF-P7.3 全域校准） · 2026-12-15\
+> 唯一正式 UI 设计合同。按功能组织，与当前生产 tokens / primitives / 公共控件及实际入口一致；施工状态、历史验收与剩余事项由 GitHub Issues #1548 / #1714 与自然 CI 记录，不在本文宣告未验证事项通过。
 
 Panda Stage 是面向个人创作者的 Windows 桌面 2D 动画制作工作台。它把素材、角色、镜头、画布、关键帧、动作、对白、声音和成片输出组织在同一个项目内，并逐步扩展原生 FLA 创作和通用角色绑定。界面使用中性深灰的可停靠工作台、青蓝交互强调与画布直接操作；画布和时间轴是创作核心，属性与工具围绕选中的内容出现。桌面鼠标、键盘和可调窗口是正式目标，不再维护手机专用工作台。
 
@@ -10,9 +9,9 @@ Panda Stage 是面向个人创作者的 Windows 桌面 2D 动画制作工作台�
 
 本文按界面和操作组织，不按开发阶段组织。产品意图、默认布局、交互状态、反馈、操作边界和稳定视觉值属于本文；临时施工状态、研究记录、历史选型、测试回执属于 Issues / PR / Git 历史。当前任务授权由 Issue / PR 与 Owner 指示决定，工程数据与安全边界由 AGENTS.md 和正式 domain / IPC 合同决定。
 
-本文中的 **已核对** 表示在上述固定提交或既有 DESIGN v2.0 中找到了依据；**基线值** 指已经选定、允许在实际体验中统一收敛的设计值；**待定稿** 指需要在合流后的实际工作台核对或由 Owner 确认的项目，不能宣称已经实现。新增功能不能借本文自行扩大施工范围。
+本文描述当前正式产品行为与设计合同，不记录施工阶段、临时基线或历史待定项。未被自动测试、自然 CI 或 Owner 实机 UAT 证明的事项由活跃 Issue / PR 如实记账，不能因合流自动记为通过。新增功能直接遵循本文与现有实现，不另建设计系统或平行规范。
 
-全局共享值以生产 `tokens.css` 为实现事实源，公共控件以 `primitives.css` 和 `src/renderer/ui/` 为事实源；本地尺寸由所属界面维护。修改一个视觉角色时统一修改共享值及受影响消费者，并同步本文，而不是留下多套相似但不一致的值。本文不要求为每个局部数字新增 token。
+全局共享值以生产 `tokens.css` 为实现事实源，公共控件以 `primitives.css`、`ConfirmDialog` 与 `src/renderer/ui/` 为事实源；本地尺寸由所属界面维护。修改一个视觉角色时统一修改共享值及受影响消费者，并同步本文，而不是留下多套相似但不一致的值。本文不要求为每个局部数字新增 token。
 
 ### 1.1 设计红线（Design red lines · MUST NOT）
 
@@ -99,7 +98,7 @@ Panda Stage 是面向个人创作者的 Windows 桌面 2D 动画制作工作台�
 
 ### 色彩角色
 
-以下为 R06 生产 `tokens.css` 已核对值。新功能优先引用语义变量，不复制 hex。
+以下为生产 `tokens.css` 语义值。新功能优先引用语义变量，不复制 hex。
 
 | 角色 | CSS 变量后缀（`--ui-color-`） | 值 |
 | --- | --- | --- |
@@ -121,7 +120,7 @@ Panda Stage 是面向个人创作者的 Windows 桌面 2D 动画制作工作台�
 | 危险操作 | `action-danger` | `#7c2e25` |
 | 错误文字 / 边线 | `error-text` / `error-border` | `#ffd4d0` / `#ff9b8f` |
 
-画布外侧 `#141619`、停靠区 `#121418`、停靠组边界 `#2b3038` 为 D 既定局部基线；R07 后核对生产局部样式再定稿，不额外创建平行色板。成功色沿用实际生产语义；不以绿色重建第二套产品强调体系。
+画布外侧 `#141619`、停靠区 `#121418`、停靠组边界 `#2b3038` 为已核对生产局部值；不额外创建平行色板。成功色沿用实际生产语义；不以绿色重建第二套产品强调体系。
 
 | 时间轴或内容语义 | D 基线值 | 识别方式 |
 | --- | --- | --- |
@@ -133,7 +132,7 @@ Panda Stage 是面向个人创作者的 Windows 桌面 2D 动画制作工作台�
 | 角色 / 道具 / 背景图标 | `#b69bf2` / `#edb582` / `#8cb6cd` | 图标形状与内容类别 |
 | 已选片段 / 关键帧 | `#54cdf3` | 轮廓或内描边 |
 
-此表是既定视觉方向，不声称 R06 所有局部 CSS 值已逐项审计。口型、骨骼、遮罩、曲线和其他专业轨道的正式类型色以实际接线后的同一语义体系定稿；颜色之外始终保留形状、图标、名称或位置区别。
+口型、骨骼、遮罩、曲线和其他专业轨道的正式类型色以当前生产同一语义体系为准；颜色之外始终保留形状、图标、名称或位置区别。
 
 ## 3. 字体、间距、图标与公共控件
 
@@ -175,7 +174,7 @@ Panda Stage 是面向个人创作者的 Windows 桌面 2D 动画制作工作台�
 
 ## 4. 默认工作台（Default layout）
 
-布局由 Dockview 管理。以下六个面板、位置与尺寸已经在 R06 `editorWorkbenchLayout.ts` 核对。
+布局由 Dockview 管理。以下六个面板、位置与尺寸由当前 `editorWorkbenchLayout.ts` 定义。
 
 ```text
 ┌────────────────── 文件 / 编辑 / 视图 / 窗口 · 项目 ──────────────────┐
@@ -200,7 +199,7 @@ Panda Stage 是面向个人创作者的 Windows 桌面 2D 动画制作工作台�
 | `props` | 属性检查器 | 右侧，初始宽度 275px |
 | `curve` | 缓动曲线 | 与属性同组，默认显示属性，可独立拖出 |
 
-D 基线工作台外留白 5px、标签条 32px；生产 R07 完成后按实际样式复核。先划分底部时间轴，再布局上部三列，确保时间轴横跨整个工作区。资源、图层、属性各自在内部滚动，轨道增长不能自动吞掉画布。最小高度 34 / 100px 是现有布局参数，不是正常创作状态的可用性判据。
+工作台外留白 5px、标签条 32px。先划分底部时间轴，再布局上部三列，确保时间轴横跨整个工作区。资源、图层、属性各自在内部滚动，轨道增长不能自动吞掉画布。最小高度 34 / 100px 是现有布局参数，不是正常创作状态的可用性判据。
 
 用户可拖动标签、停靠、合组、分割、折叠、关闭与重新打开面板，窗口菜单提供显示与恢复默认布局。关闭面板是工作台操作，不删除项目数据。布局重置只恢复面板结构及默认尺寸，不清除项目、选区、播放头、工具草稿或历史；已经选定的用户布局不因普通窗口 resize 重置。面板偏好由 `panda-stage:editor-workbench:v1` 保存，读取需验证结构，损坏或无法存储时恢复默认并保持可编辑。这里记录当前 key 供导航，不把它锁成永久存储协议。
 
@@ -212,11 +211,11 @@ D 基线工作台外留白 5px、标签条 32px；生产 R07 完成后按实际�
 
 ## 6. 顶栏、菜单和命令（Top bar）
 
-R06 `WorkbenchCommandBar.tsx` 使用两行顶栏。第一行显示品牌、文件 / 编辑 / 视图 / 窗口菜单及项目名称；第二行提供撤销重做、镜头选择、播放控制、时间码、保存与导出。项目名称长时省略并保留完整名称的获取方式；不重复添加页面标题与 slogan。
+`WorkbenchCommandBar.tsx` 使用两行顶栏。第一行显示品牌、文件 / 编辑 / 视图 / 窗口菜单及项目名称；第二行提供撤销重做、镜头选择、播放控制、时间码、保存与导出。项目名称长时省略并保留完整名称的获取方式；不重复添加页面标题与 slogan。
 
-| 菜单 | R06 入口 |
+| 菜单 | 入口 |
 | --- | --- |
-| 文件 | 新建项目、打开项目、保存项目、打开项目文件夹；导入素材、导入 FLA / XFL、从其他工程导入；导出设置、项目中心、关闭当前项目 |
+| 文件 | 新建项目、打开项目、保存项目、保存工程副本、打开项目文件夹；导入素材、导入 FLA / XFL、从其他工程导入；导出设置、项目中心、关闭当前项目 |
 | 编辑 | 撤销、重做 |
 | 视图 | 画布适合窗口、画布实际大小、成片预览 |
 | 窗口 | 面板显示与布局恢复 |
@@ -225,9 +224,9 @@ R06 `WorkbenchCommandBar.tsx` 使用两行顶栏。第一行显示品牌、文�
 
 ## 7. 项目中心、项目创建与恢复（Home）
 
-项目中心提供创建、打开及最近项目。按 R06 的紧凑两列方向组织，最近项目以识别名称和可用路径信息为主，不为每条目重复说明用途。新建或打开交给既有项目生命周期控制器；重复打开、损坏目录、非法项目格式和未保存改动使用真实可理解的反馈。切换失败保留原会话。
+项目中心是紧凑两列桌面入口：左侧保留当前项目身份、真实保存状态、继续创作与新建 / 打开入口，新建与打开统一使用 Windows 原生文件 / 目录选择器，不提供隐藏或平行的路径输入入口；右侧最近项目只有唯一 launcher 呈现，区分可用、找不到项目、身份不匹配与项目文件无效，提供打开 / 重新定位 / 维护菜单。移除最近记录只清理记录，绝不删除磁盘工程；重新定位保留项目身份检查。新建对话框复用正式 `createAt` 校验，模板来源先通过只读摘要显示真实名称、路径、镜头 / 素材 / 角色数量，不调用带近期或会话副作用的正式打开。保存工程副本使用独立可信 IPC 生成新身份与完整素材副本，不切换或保存源工程、不清除源 dirty、不污染 History。
 
-新建与关闭确认使用模态交互。Esc 或取消不得清空先前的画布、曲线、字幕、角色工具草稿与选择；确认后按正式项目事务改变会话。恢复候选属于项目生命周期，不是普通成功通知。用户能选择恢复或忽略，错误与下一步操作保持可见；恢复不应被描述为已经正式保存。
+新建与关闭确认使用模态交互并隔离背景：Project Center 在新建对话框打开时整体 inert，编辑器顶栏与工作台主体在工程对话框打开时 inert；Escape 只由最上层适用对话框处理，Tab 圈闭在对话框内，关闭后焦点回到合法入口。Esc 或取消不得清空先前的画布、曲线、字幕、角色工具草稿与选择；确认后按正式项目事务改变会话。恢复候选属于项目生命周期，不是普通成功通知。用户能选择恢复或忽略，错误与下一步操作保持可见；恢复不应被描述为已经正式保存。
 
 ## 8. 资源库（Library）
 
@@ -320,7 +319,7 @@ R06 `WorkbenchCommandBar.tsx` 使用两行顶栏。第一行显示品牌、文�
 
 曲线面板默认与属性同组，可独立停靠。存在合法的关键帧或动画轨时显示现有缓动预设、贝塞尔手柄和坐标输入；不适用时明确空状态。拖动、精确输入与预设选择使用同一正式求值与编辑命令。D 的手柄吸附与 Shift 临时解除吸附属于既定交互参考，最终映射以生产控件为准。
 
-数值可键入、拖动、粗调、微调以及在适用时恢复默认；使用统一的公共控件适配。合法范围和精度由业务数据确定，不擅自从其他产品复制限制。**待定稿：** 两套供体粗细调倍率（×10 / ×0.1 与 ×5 / ×0.2）需核对生产行为统一；建议优先保留已成熟且一致的生产映射，不在本次文档中擅自修改快捷键。
+数值可键入、拖动、粗调、微调以及在适用时恢复默认；使用统一的公共控件适配。合法范围和精度由业务数据确定，不擅自从其他产品复制限制。两套供体粗细调倍率（×10 / ×0.1 与 ×5 / ×0.2）需核对生产行为统一；优先保留已成熟且一致的生产映射，不在本文擅自修改快捷键。
 
 ## 13. 角色、表情、口型与装配（Character）
 
@@ -371,7 +370,7 @@ FLA 候选目录只做发现，按源身份和帧位置分批读取；预览优�
 
 镜头工作区的“自动布景”以结构化文本生成布景与剧本表演，支持单 / 多镜头、背景、角色与道具、对白与真实配音、动作及正式运镜预设。计划结果、过期保护、确认与取消均使用正式 planner；只读预览与画布同源，取消或过期计划不写工程。资源面板关闭 / 折叠、切离镜头活动或播放准备 / 播放中时挂起只读预览与正式确认，剧本、配置和选中预览镜头作为合法草稿保留；恢复时按当前项目实例、revision 与引用重新校验，过期计划只提供重新解析，不恢复成可提交状态。同一 planner 与正式命令也供 CLI `script.plan` / `script.apply` 使用，两条入口结果一致。
 
-创作工具遵循一个活动工具、一个正式 owner；面板或菜单是调用入口，不是各自另起工具状态。参数草稿与正式内容分开，预览、应用、取消、撤销保持一致。低频参数在对应工具内部出现，不把所有工具参数堆在主检查器。动作与镜头模板沿用正式复用、时序和持久化规则。不能将私有修改静默推广为共享定义。
+创作工具遵循一个活动工具、一个正式 owner；面板或菜单是调用入口，不是各自另起工具状态。右侧工具区只保留启动器（动作库、工具目录与自动化卡），通过 `ActionWorkbench` 进入正式 `BuiltinActionWorkspace` / `CreativeToolsWorkspace` 专业工作区，不再维护第二套抽屉内导航或工具面板分支。参数草稿与正式内容分开，预览、应用、取消、撤销保持一致。低频参数在对应工具内部出现，不把所有工具参数堆在主检查器。动作与镜头模板沿用正式复用、时序和持久化规则。不能将私有修改静默推广为共享定义。
 
 镜头工作区对选中镜头提供完整复制、仅复制布景与动作（可选保留 BGM / 音效）与存为镜头模板。镜头模板对话框负责命名保存、从模板新建独立镜头、删除及从其他工程导入模板；模板实例化经正式镜头服务一次提交，私有动作、部件 / 口型 / 动画 / 骨本地 ID 与 Native Graphic 依赖按正式映射重建。
 
@@ -398,9 +397,11 @@ FLA 候选目录只做发现，按源身份和帧位置分批读取；预览优�
 
 默认不添加 slogan、教学段落、装饰性标签、重复解释和次要描述。字段名称、Tooltip 与布局应先完成解释；可选帮助使用 info + Tooltip。帮助若涉及真实阻塞或安全决定，则直接显示必要信息，不藏在 Tooltip。对话框有明确标题、主动作、取消及正确焦点管理；Escape 不应清空后台工具草稿。
 
+普通应用内业务确认统一使用共享异步确认对话框（`ConfirmDialog` / `useConfirmDialog`），保留明确对象、真实影响、确认、取消与危险样式。确认请求捕获原工程实例、对象 ID 及必要 revision / 快照，确认后再次核对；工程切换、目标失效或列表过期时取消或要求重新选择，不用新选区替代原目标。删除 lease、引用保护、部分成功与失败保护沿用正式事务。原生窗口退出与 renderer 不可用兜底继续由 Main 负责，不把普通应用内确认与系统退出保护混为一类。
+
 ## 18. 快捷键、鼠标与可访问性
 
-已核对 R06 顶栏中的映射：Ctrl+S 保存、Ctrl+M 导出设置、Ctrl+Z / Ctrl+Y 撤销重做、Space 播放或暂停、左右方向键逐帧；实际分发受输入框、模态、焦点、播放状态与画布上下文约束。画布处于实际大小且鼠标位于画布时，空格优先遵循画布平移语义。其他键位以现行生产命令为准，不把 D 示例中 K、Alt、Delete 等参考映射直接覆盖到正式产品。合流后按实际快捷键注册表补齐完整清单。
+顶栏映射以现行生产快捷键注册表为准：Ctrl+S 保存、Ctrl+M 导出设置、Ctrl+Z / Ctrl+Y 撤销重做、Space 播放或暂停、左右方向键逐帧；实际分发受输入框、模态、焦点、播放状态与画布上下文约束。画布处于实际大小且鼠标位于画布时，空格优先遵循画布平移语义。其他键位以现行生产命令与快捷键注册表为准，不把 D 示例中 K、Alt、Delete 等参考映射直接覆盖到正式产品。
 
 输入框与可编辑文字优先处理自身键盘输入；菜单和对话框拥有对应焦点范围，关闭后返回合理入口。按钮、字段、列表、选择、禁用和错误具备合适可访问语义，纯图标有名称。焦点可见，隐藏面板不留可 Tab 到的幽灵控件。关键功能不应只提供鼠标右键或颜色提示。
 
@@ -414,29 +415,19 @@ FLA 候选目录只做发现，按源身份和帧位置分批读取；预览优�
 
 现有技术优先：Dockview、Radix Dropdown Menu、React / HTML 控件、Lucide、Konva、正式 Panda domain 和已有数值 / 曲线组件。公共样式由 `tokens.css`、`primitives.css` 与 `src/renderer/ui/` 管理，shell 管工作台几何，feature 管本地内容布局。相同外观不代表必须抽象同一个组件；出现真实共享语义再提升为公共组件或 token。不移植 Flare 的 Rust / egui 运行时，不新增平行布局引擎或第二套正式 UI。参考外部实现遵守许可和出处记录。
 
-UI 修改根据触达的范围验证实际行为和代表性窗口，按 AGENTS.md 执行最小充分验证。源码、构建、自动测试和 Owner Windows UAT 是不同证据，不用截图替代真实功能，不新增像素级全仓门禁。已经通过验收的旧壳和移动端退役范围随 R07 正式交付清理，不提前删除共享业务。
+UI 修改根据触达的范围验证实际行为和代表性窗口，按 AGENTS.md 执行最小充分验证。源码、构建、自动测试和 Owner Windows UAT 是不同证据，不用截图替代真实功能，不新增像素级全仓门禁。已被正式实现完整替代的旧 UI、隐藏兼容入口、旧抽屉导航与专属样式/测试同步退役，历史由 Git 保留；有效业务、数据兼容、恢复凭证与发布验证保持不动。
 
-## 21. 定稿清单（合流后删除本节或移入当前 Issue）
+## 21. 合同边界与记录去向
 
-本次重写没有重新进行审美选型，也没有修改已确定的默认布局和全局生产 token。下列少量待定内容必须以实际合流结果为依据，而不是凭空写成正式值：
-
-| 区域 | 定稿动作 |
-| --- | --- |
-| R07 工作台 | 核对最终顶栏、标签条、停靠 / 折叠、局部间距、最小窗口和 DPI 行为 |
-| 时间轴 / 资源 / 属性 | 资源库已验证局部模式及尺寸见 §8.1–§8.2；其余最终 CSS、真实轨道与素材类型、数值手感及统一快捷键按对应实际消费者核对 |
-| FLA-RIG | Graphic 内部帧、结构树、曝光 / 补间 / 提示点及现有骨链 / 骨树、末端锁、私有动作源键、两骨蒙皮、位图 Pin Warp 入口已按当前实现核对；SYNC-05 补修停靠 / 播放 / 取消与工具归属接缝。独立复审和 Owner 技术确认以 #1538 / #1518 登记为准，最终真实工程 / MP4 / 联合 UAT 仍归 #1514，不在本文宣告完成 |
-| 反馈与导出 | 核对实际进度、提示停留与取消机制、支持格式来源，不增造假状态 |
-| 源码导航 | 将下方基准链接换为最终合流后的稳定实现索引；不改变本文的产品目标 |
-
-本文已按 Owner 确认替换根目录 DESIGN.md，不新增长期平行 DESIGN 文件。完成定稿时保留现有 Q1–Q48 与原型实验记录的 Git 历史，避免让日常代理重复阅读已经完成的选型与迁移日志。
+本文是唯一长期 UI 规范，不保留施工阶段待定清单或每日回执。历史选型、已验证局部值与旧版文档由 Git 历史保留；当前交付、合流、旧家具退役、剩余事项与未验证边界在活跃路线图 #1548、实施总票 #1714 与母 Draft PR #1715 中如实记账。Owner 的 Windows 实机创意 UAT 与最终行政收口不因自动测试、自然 CI 或源码复审通过而自动完成。
 
 ## 源码索引与参考
 
-- [旧版 DESIGN.md 原始设计红线（固定提交）](https://github.com/Cognitive-Architect/panda-stage/blob/804bb05f1e6db8dbde402ba2a2fec949aebe9d6d/DESIGN.md#L167-L383)：六条原始 MUST NOT 约束、首选做法及适用边界；新版第 1.1 节完整继承其语义。
+- [旧版 DESIGN.md 原始设计红线（固定提交）](https://github.com/Cognitive-Architect/panda-stage/blob/804bb05f1e6db8dbde402ba2a2fec949aebe9d6d/DESIGN.md#L167-L383)：六条原始 MUST NOT 约束、首选做法及适用边界；第 1.1 节完整继承其语义。
 - [Flare UI.md](https://github.com/Flare-Animate/Flare/blob/main/docs/UI.md)：参考按具体功能组织、记录外观值和操作合同的文档形式；不照搬 Flare 视觉或功能。
-- [现有 DESIGN v2.0，R06 固定基线](https://github.com/Cognitive-Architect/panda-stage/blob/add87854c69cbfe727967a9c70e3d8c4fd67c0d5/DESIGN.md)：既定融合方向、Owner 决策、D 局部值、反馈和工程边界。
-- [生产 tokens.css](https://github.com/Cognitive-Architect/panda-stage/blob/add87854c69cbfe727967a9c70e3d8c4fd67c0d5/src/renderer/styles/tokens.css) · [primitives.css](https://github.com/Cognitive-Architect/panda-stage/blob/add87854c69cbfe727967a9c70e3d8c4fd67c0d5/src/renderer/styles/primitives.css)：共享色彩、字体、间距、公共状态与尺寸。
-- [editorWorkbenchLayout.ts](https://github.com/Cognitive-Architect/panda-stage/blob/add87854c69cbfe727967a9c70e3d8c4fd67c0d5/src/renderer/shell/editorWorkbenchLayout.ts) · [EditorWorkbench.tsx](https://github.com/Cognitive-Architect/panda-stage/blob/add87854c69cbfe727967a9c70e3d8c4fd67c0d5/src/renderer/shell/EditorWorkbench.tsx)：默认布局、停靠及偏好。
-- [WorkbenchCommandBar.tsx](https://github.com/Cognitive-Architect/panda-stage/blob/add87854c69cbfe727967a9c70e3d8c4fd67c0d5/src/renderer/shell/WorkbenchCommandBar.tsx) · [EditorShell.tsx](https://github.com/Cognitive-Architect/panda-stage/blob/add87854c69cbfe727967a9c70e3d8c4fd67c0d5/src/renderer/shell/EditorShell.tsx)：正式顶栏、命令与项目状态接线。
-- [ReShell 母路线图 #1419](https://github.com/Cognitive-Architect/panda-stage/issues/1419) · [母 PR #1423](https://github.com/Cognitive-Architect/panda-stage/pull/1423)：R06 状态与 R07 收尾、主线合流边界。
-- [FLA-RIG 母路线图 #1447](https://github.com/Cognitive-Architect/panda-stage/issues/1447) · [母 PR #1463](https://github.com/Cognitive-Architect/panda-stage/pull/1463) · [主线合流 #1515](https://github.com/Cognitive-Architect/panda-stage/issues/1515) · [模板定点收尾 #1516](https://github.com/Cognitive-Architect/panda-stage/issues/1516)：专业能力的真实集成状态与待确认范围。
+- [tokens.css](src/renderer/styles/tokens.css) · [primitives.css](src/renderer/styles/primitives.css) · [confirm-dialog.css](src/renderer/styles/confirm-dialog.css)：共享色彩、字体、间距、公共状态、尺寸与业务确认呈现。
+- [公共控件入口](src/renderer/ui/index.ts)：Button、Field、ConfirmDialog 等正式公共原语。
+- [editorWorkbenchLayout.ts](src/renderer/shell/editorWorkbenchLayout.ts) · [EditorWorkbench.tsx](src/renderer/shell/EditorWorkbench.tsx)：默认布局、停靠及偏好。
+- [WorkbenchCommandBar.tsx](src/renderer/shell/WorkbenchCommandBar.tsx) · [EditorShell.tsx](src/renderer/shell/EditorShell.tsx)：正式顶栏、命令与项目生命周期接线。
+- [ProjectCenterScreen.tsx](src/renderer/shell/ProjectCenterScreen.tsx) · [RecentProjectsPanel.tsx](src/renderer/features/welcome/RecentProjectsPanel.tsx) · [ProjectToolsDrawer.tsx](src/renderer/shell/ProjectToolsDrawer.tsx)：项目中心与工具启动器正式入口。
+- [ReFurnish 母路线图 #1548](https://github.com/Cognitive-Architect/panda-stage/issues/1548) · [RF-P7.3 实施总票 #1714](https://github.com/Cognitive-Architect/panda-stage/issues/1714) · [母 Draft PR #1715](https://github.com/Cognitive-Architect/panda-stage/pull/1715)：当前交付、验证边界与剩余事项。

@@ -232,7 +232,7 @@ export function registerProjectIpcHandlers(
         return projectInvoke.inspectTemplate.response.parse({ ok: true, value });
       } catch (error) {
         const failed = failure(error, request.templateRoot, 'OPEN_FAILED');
-        if (failed.ok) throw new Error('Unexpected template inspection result.');
+        if (failed.ok) throw new Error('Unexpected template inspection result.', { cause: error });
         return projectInvoke.inspectTemplate.response.parse({ ok: false, error: failed.error });
       }
     },
