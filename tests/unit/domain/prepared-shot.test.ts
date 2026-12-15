@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import {
   evaluateAnimationTrackAtTime,
@@ -411,4 +411,55 @@ it('keeps continuous tween samples exact, across holds, reverse seeks and edited
   expect(x(shot, 350)).toBe(210);
   expect(evaluatePreparedShotObjectAtTime(prepareShotCached(project, shot), IDS.layerAsset, 250))
     .toMatchObject({ timeMs: 250, layer: { x: 160 } });
+});
+
+it('evaluates the active parent closure for a timed object query without evaluating other layers', () => {
+  const project = buildProjectWithAnimation();
+  const original = project.shots[0]!;
+  const target = original.layers.find(layer => layer.id === IDS.layerAsset)!;
+  const firstId = randomUUID(), secondId = randomUUID(), hingeId = randomUUID(), maskId = randomUUID();
+  const shot: Project['shots'][number] = {
+    ...original,
+    layers: [
+      ...original.layers.filter(layer => layer.id !== IDS.layerAsset),
+      { ...target, parentLayerId: hingeId },
+      { ...target, id: firstId, zIndex: 4, x: 100, y: 20, depth: 20, cameraSpace: 'screen' },
+      { ...target, id: secondId, zIndex: 5, x: 300, y: 40, depth: 40, cameraSpace: 'world' },
+      { ...target, id: hingeId, zIndex: 6, x: 30, y: 0, parentLayerId: firstId,
+        parentKeys: [
+          { timeMs: 500, parentLayerId: secondId, depthMode: 'inherit' },
+          { timeMs: 1000, parentLayerId: null, depth: 10, cameraSpace: 'screen' },
+        ] },
+      { ...target, id: maskId, zIndex: 7, maskTargets: [target.id] },
+    ],
+    timelineEvents: [],
+  };
+  const getCharacter = vi.fn((id: string) => project.characters.find(row => row.id === id));
+  const lookups = {
+    characters: { get: getCharacter },
+    assets: { get: (id: string) => project.assets.find(row => row.id === id) },
+    animations: { get: (id: string) => project.animations.find(row => row.id === id) },
+  };
+  const prepared = prepareShot(project, shot, lookups);
+  const samples = [499, 500, 1000, 300, 999];
+  expect(samples.map(time => evaluatePreparedShotObjectAtTime(prepared, target.id, time)?.layer.parentSpace?.tx))
+    .toEqual([130, 330, 30, 130, 330]);
+  expect(getCharacter).not.toHaveBeenCalled();
+  for (const timeMs of samples) {
+    const expected = evaluatePreparedShotAtTime(prepared, timeMs).layers.find(layer => layer.id === target.id);
+    expect(evaluatePreparedShotObjectAtTime(prepared, target.id, timeMs)).toStrictEqual({ timeMs, layer: expected });
+  }
+  expect(getCharacter).toHaveBeenCalled();
+  expect(evaluatePreparedShotObjectAtTime(prepared, target.id, 500)?.layer).toMatchObject({
+    effectiveDepth: 40,
+    effectiveCameraSpace: 'world',
+    coverageMask: { role: 'masked-target', maskLayerId: maskId },
+  });
+
+  // A new immutable revision moves the active parent; the old snapshot can
+  // still be queried independently (for example a frozen capture).
+  const edited = { ...shot, layers: shot.layers.map(layer => layer.id === secondId ? { ...layer, x: 700 } : layer) };
+  expect(evaluatePreparedShotObjectAtTime(prepareShot({ ...project, shots: [edited] }, edited), target.id, 500)
+    ?.layer.parentSpace?.tx).toBe(730);
+  expect(evaluatePreparedShotObjectAtTime(prepared, target.id, 500)?.layer.parentSpace?.tx).toBe(330);
 });

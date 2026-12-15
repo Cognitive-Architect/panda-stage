@@ -1,5 +1,5 @@
 import { resolveActiveSkinIdAtTime, resolveEffectiveRig, resolveLayerCharacter } from './selectors/layerCharacterAppearance';
-import { applyLayerParenting } from './layer-parent-space';
+import { applyLayerParenting, resolveActiveLayerParentScope } from './layer-parent-space';
 import { resolveLayerAnimationTimeLink } from './animation-time-link';
 import {
   applyResolvedCoverageMasks,
@@ -975,29 +975,34 @@ export function evaluatePreparedShotAtTime(
   return evaluatePreparedShot(prepared, requestedTimeMs, options);
 }
 
-/** A single-object query can skip unrelated local solvers when no scene-wide
- * parenting/depth/lock pass is needed. Masks still use the full prepared graph. */
+/** Query one object with the active parent/attachment ancestors. Authored IK
+ * locks still use the full solve, and mask metadata uses the full Shot graph. */
 export function evaluatePreparedShotObjectAtTime(
   prepared: PreparedShot, layerId: string, requestedTimeMs: number,
 ): { timeMs: number; layer: EvaluatedLayer } | undefined {
   const authored = prepared.layersById.get(layerId);
   if (!authored) return undefined;
-  const output = evaluatePreparedShot(prepared, requestedTimeMs, undefined,
-    prepared.hasLayerWorldSpace || prepared.hasEndEffectorLocks ? undefined : authored);
+  const output = evaluatePreparedShot(prepared, requestedTimeMs, undefined, authored);
   const layer = output.layers.find(entry => entry.id === layerId);
   return layer ? { timeMs: output.timeMs, layer } : undefined;
 }
 
 function evaluatePreparedShot(
-  prepared: PreparedShot, requestedTimeMs: number, options?: ShotEvaluationOptions, independentLayer?: Layer,
+  prepared: PreparedShot, requestedTimeMs: number, options?: ShotEvaluationOptions, queriedLayer?: Layer,
 ): EvaluatedShot {
   const { project, shot, lookups } = prepared;
   const timeMs = normalizeShotTimeMs(requestedTimeMs, prepared.durationMs);
+  const mayScope = queriedLayer !== undefined && !prepared.hasEndEffectorLocks;
+  const parentScope = mayScope && prepared.hasLayerWorldSpace
+    ? resolveActiveLayerParentScope(prepared.layersById, queriedLayer, timeMs)
+    : undefined;
+  const scopedLayers = parentScope ? Array.from(parentScope.authored.values())
+    : mayScope && !prepared.hasLayerWorldSpace ? [queriedLayer] : prepared.layers;
   const coverageMaskResolution = prepared.coverageMasks;
   const includeShake = options?.includeShake !== false;
   const noShakes: readonly ShakeEvent[] = [];
 
-  const layers = (independentLayer ? [independentLayer] : prepared.layers)
+  const layers = scopedLayers
     .map((layer): EvaluatedLayer => {
       const activity = prepared.localActivityByLayerId.get(layer.id);
       const boundary = activity && Number.isFinite(timeMs) ? localPoseBoundary(activity.boundaries, timeMs) : undefined;
@@ -1266,7 +1271,8 @@ function evaluatePreparedShot(
   // parent-space evaluation. The end-effector lock pass (#1456) re-parents the
   // Shot from the raw Layers, so projecting masks before it would drop them on
   // every solved frame (#1464 R1).
-  const parentedLayers = prepared.hasLayerWorldSpace ? applyLayerParenting(project, shot, layers, timeMs) : layers;
+  const parentedLayers = prepared.hasLayerWorldSpace
+    ? applyLayerParenting(project, shot, layers, timeMs, parentScope) : layers;
   if (!prepared.hasEndEffectorLocks) {
     // No authored locks: keep the byte-identical pre-#1456 evaluation path.
     return {

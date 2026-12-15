@@ -168,14 +168,45 @@ export function hasLayerWorldSpace(shot: Shot): boolean {
   );
 }
 
-export function applyLayerParenting(project: Project, shot: Shot, layers: EvaluatedLayer[], timeMs: number): EvaluatedLayer[] {
-  if (!hasLayerWorldSpace(shot)) return layers;
+interface ActiveLayerParentScope {
+  readonly authored: ReadonlyMap<string, Layer>;
+  readonly bindings: ReadonlyMap<string, ActiveLayerParentBinding>;
+}
+
+/**
+ * Resolve the currently active ancestor closure for a read-only object query.
+ * An unknown parent or cycle falls back to the full scene's existing recovery
+ * semantics. Membership follows this exact Shot revision and authoring time.
+ */
+export function resolveActiveLayerParentScope(
+  layersById: ReadonlyMap<string, Layer>, root: Layer, timeMs: number,
+): ActiveLayerParentScope | undefined {
+  const authored = new Map<string, Layer>();
+  const bindings = new Map<string, ActiveLayerParentBinding>();
+  let layer = root;
+  for (;;) {
+    if (authored.has(layer.id)) return undefined;
+    const binding = resolveLayerParentBindingAtTime(layer, timeMs);
+    authored.set(layer.id, layer);
+    bindings.set(layer.id, binding);
+    if (!binding.parentLayerId) return { authored, bindings };
+    const parent = layersById.get(binding.parentLayerId);
+    if (!parent) return undefined;
+    layer = parent;
+  }
+}
+
+export function applyLayerParenting(
+  project: Project, shot: Shot, layers: EvaluatedLayer[], timeMs: number,
+  scope?: ActiveLayerParentScope,
+): EvaluatedLayer[] {
+  if (!scope && !hasLayerWorldSpace(shot)) return layers;
   const evaluated = new Map(layers.map((layer) => [layer.id, layer]));
   const usingAttachmentFallback = new Set<string>();
   // Per-invocation, per-owner-Layer-instance attachment lookup (no cross-frame cache).
   const attachmentLookups = new Map<string, LayerAttachmentTargetLookup>();
-  const authored = new Map(shot.layers.map((layer) => [layer.id, layer]));
-  const bindings = new Map(shot.layers.map((layer) => [layer.id, resolveLayerParentBindingAtTime(layer, timeMs)]));
+  const authored = scope?.authored ?? new Map(shot.layers.map((layer) => [layer.id, layer]));
+  const bindings = scope?.bindings ?? new Map(shot.layers.map((layer) => [layer.id, resolveLayerParentBindingAtTime(layer, timeMs)]));
   const local = new Map(layers.map((layer) => [layer.id, layerPoseMatrix(layer)]));
   const depths = new Map<string, number>();
   const cameraSpaces = new Map<string, 'world' | 'screen'>();

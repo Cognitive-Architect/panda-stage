@@ -17,6 +17,8 @@ import {
   buildCoverageMaskClips,
   buildEditorStageRenderModel,
   evaluateShotAtTime,
+  evaluatePreparedShotObjectAtTime,
+  prepareShotCached,
   isDrawableStageLayer,
   type CharacterBone,
   type Project,
@@ -360,6 +362,9 @@ describe('coverage mask survives the end-effector lock re-evaluation (#1464 R1)'
     // The lock post-pass really ran and solved the leg on this frame.
     expect(character.endEffectorResiduals ?? []).toEqual([]);
     expect(character.characterBonePose?.length).toBeGreaterThan(0);
+    const shot = fixture.project.shots.find(({ id }) => id === fixture.shotId)!;
+    expect(evaluatePreparedShotObjectAtTime(prepareShotCached(fixture.project, shot), fixture.layerId, 1_000))
+      .toStrictEqual({ timeMs: 1_000, layer: character });
 
     expect(mask.coverageMask).toEqual({
       role: 'mask-layer',
