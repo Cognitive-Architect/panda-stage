@@ -437,6 +437,15 @@ export function StagePartImages({
       // on Canvas 2D. Mesh vertices already live in Layer-local coordinates.
       return <PinWarpImage image={image} key={part.id} mesh={pinWarp} />;
     }
+    if (part.bitmapSkin) {
+      // AutoRig V3: multi-bone bitmap mesh skinning shares the exact same
+      // clipped affine triangle painter so Stage, Preview, and Export match.
+      return (
+        <Group key={part.id} listening={false} opacity={render.opacity}>
+          <PinWarpImage image={image} mesh={part.bitmapSkin} />
+        </Group>
+      );
+    }
     return (
       <KonvaImage
         height={render.height}

@@ -4,9 +4,11 @@ import {
   ArrowLeftRight,
   ChevronRight,
   Layers,
+  Repeat,
   Sparkles,
   Spline,
   UserRound,
+  Wand2,
   type LucideIcon,
 } from 'lucide-react';
 import {
@@ -23,8 +25,12 @@ import { CharacterBodyPoseControl } from './CharacterBodyPoseControl';
 import { CharacterMotionMappingControl } from './CharacterMotionMappingControl';
 import { CharacterMotionTemplateControl } from './CharacterMotionTemplateControl';
 import { CharacterVectorSkinControl } from './CharacterVectorSkinControl';
+import { CharacterAutoRigControl } from './CharacterAutoRigControl';
+import { UniversalMotionControl } from './UniversalMotionControl';
 
 export type CharacterToolTaskId =
+  | 'autorig'
+  | 'universal-motion'
   | 'templates'
   | 'body-pose'
   | 'motion-mapping'
@@ -62,6 +68,24 @@ export function CharacterProfessionalTools({
 
   const entries: CharacterToolEntry[] = [];
   if (character) {
+    if (!scopedInstance && character.mode !== 'composite') {
+      const rigBoneCount = character.mode === 'adaptive-parts' ? (character.bones?.length ?? 0) : 0;
+      entries.push({
+        id: 'autorig',
+        label: '自动骨骼绑定',
+        spaceLabel: '专业装配',
+        icon: Wand2,
+        summary: rigBoneCount > 0 ? `${rigBoneCount} 骨` : undefined,
+      });
+    }
+    if (character.mode === 'adaptive-parts' && (character.bones?.length ?? 0) > 0) {
+      entries.push({
+        id: 'universal-motion',
+        label: '通用动作重定向',
+        spaceLabel: '任务子面板',
+        icon: Repeat,
+      });
+    }
     entries.push({
       id: 'templates',
       label: '动作模板',
@@ -146,9 +170,11 @@ export function CharacterProfessionalTools({
       <CharacterMotionTemplateControl {...target} taskActive={taskActive} />
       <CharacterBodyPoseControl {...target} taskActive={taskActive} />
       {!scopedInstance && <>
+        <CharacterAutoRigControl {...target} />
         <CharacterArmChainControl {...target} taskActive={taskActive} />
         <CharacterVectorSkinControl {...target} />
       </>}
+      <UniversalMotionControl {...target} />
       <CharacterMotionMappingControl {...target} taskActive={taskActive} />
     </>;
   }
@@ -166,6 +192,10 @@ export function CharacterProfessionalTools({
   const renderTaskControl = (taskId: CharacterToolTaskId): React.JSX.Element => {
     const isTaskActive = !suspended && resolvedActiveTask === taskId;
     switch (taskId) {
+      case 'autorig':
+        return <CharacterAutoRigControl {...target} embedded />;
+      case 'universal-motion':
+        return <UniversalMotionControl {...target} embedded />;
       case 'templates':
         return <CharacterMotionTemplateControl {...target} embedded taskActive={isTaskActive} />;
       case 'body-pose':

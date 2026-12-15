@@ -259,3 +259,19 @@ SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
 CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
 OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+
+## mapbox/earcut (Project AutoRig V3 contour triangulation)
+
+- Upstream: https://github.com/mapbox/earcut
+- Pinned version: `earcut@3.2.4`
+- License: ISC
+- Panda implementation: `src/domain/character-bitmap-skin.ts`
+- Packaged binary distribution notice: `resources/licenses/EARCUT-NOTICE.txt`
+  (copied into packaged Windows builds under `licenses/` by `electron-builder.yml`)
+
+## Optional Local ONNX Runtime bridge (Project AutoRig V2/V4)
+
+- Upstream reference: https://github.com/microsoft/onnxruntime (`onnxruntime-node`, MIT License)
+- Panda implementation: `src/main/services/autorig/LocalOnnxRuntimeService.ts`
+- Usage note: strictly optional local CPU inference adapter; no external model APIs, cloud uploads, Python, or CUDA are required or bundled. When an optional local ONNX artifact is not installed, Panda Stage transparently uses its built-in deterministic silhouette/pixel CV analyzer.

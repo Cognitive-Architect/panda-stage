@@ -9,6 +9,8 @@ import { listDesktopGraphics, queryDesktopGraphicNodes } from './desktopAutomati
 import { CharacterEndEffectorLockService } from '../../domain/services/CharacterEndEffectorLockService';
 import { CharacterVectorSkinService } from '../../domain/services/CharacterVectorSkinService';
 import { evaluateShotAtTime } from '../../domain/evaluate-shot-at-time';
+import { listAllUniversalMotions } from '../../domain/universal-motion-library';
+import { resolveLayerVisualParts } from '../../domain/selectors/visualParts';
 import { resolveCharacterArmChains, resolveCharacterPartVisualSource, resolveExpressionVisualSource, type Character } from '../../domain/models/character';
 import type { Asset } from '../../domain/models/asset';
 import { scanAssetReferences, scanCharacterReferences } from '../../domain/validators/referenceScanner';
@@ -91,6 +93,14 @@ function queryCharacter(character: Character, input: Extract<QueryTarget, { kind
     case 'vector-skins':
       detail = projectPage(mode === 'adaptive-parts' ? character.vectorSkins ?? [] : [], input,
         skin => skin.partId, skin => skin);
+      break;
+    case 'bitmap-skins':
+      detail = projectPage(mode === 'adaptive-parts' ? character.bitmapSkins ?? [] : [], input,
+        skin => skin.partId, skin => ({
+          id: skin.id, partId: skin.partId, mode: skin.mode,
+          vertexCount: skin.vertices.length, triangleCount: skin.triangles.length,
+          bindBoneCount: skin.bindBones.length, manualVertexCount: skin.manualVertexIndices?.length ?? 0,
+        }));
       break;
     case 'assembly':
       detail = projectPage(parts, input, part => part.displayName ?? part.partId, part => ({
@@ -214,6 +224,27 @@ export function queryDesktopProject(sessionId: string, target: QueryTarget): Des
     }
     case 'characters':
       return ok(page(project.characters.map(({ id, mode, name }) => ({ id, mode, name })), target));
+    case 'universal-motions':
+      return ok(projectPage(listAllUniversalMotions(project.universalMotions), target, m => m.name, m => ({
+        id: m.id, name: m.name, category: m.category, durationMs: m.durationMs,
+        builtIn: Boolean(m.builtInKey), builtInKey: m.builtInKey ?? null,
+        channelCount: m.channels.length, rootMotion: m.rootMotion,
+      })));
+    case 'bitmap-skin-status': {
+      const targetShot = project.shots.find(s => s.id === target.shotId);
+      const targetLayer = targetShot?.layers.find(l => l.id === target.layerId);
+      if (!targetShot || !targetLayer) return { ok: false, code: 'NOT_FOUND', message: 'Shot or Layer not found.' };
+      const evalShot = evaluateShotAtTime(targetShot, target.timeMs, project);
+      const evalLayer = evalShot.layers.find(l => l.id === targetLayer.id);
+      if (!evalLayer) return { ok: false, code: 'NOT_FOUND', message: 'Evaluated Layer not found.' };
+      const visual = resolveLayerVisualParts(project, targetShot, evalLayer, target.timeMs);
+      return ok({
+        shotId: targetShot.id,
+        layerId: targetLayer.id,
+        timeMs: target.timeMs,
+        parts: visual.parts.flatMap(p => p.bitmapSkinStatus ? [{ partId: p.partId, ...p.bitmapSkinStatus }] : []),
+      });
+    }
     case 'graphics':
       return ok(listDesktopGraphics(project, target));
     case 'action-source':

@@ -17,6 +17,9 @@ importers:
       dockview-react:
         specifier: 8.10.0
         version: 8.10.0(react-dom@19.2.7(react@19.2.7))(react@19.2.7)
+      earcut:
+        specifier: ^3.2.4
+        version: 3.2.4
       jszip:
         specifier: 3.10.1
         version: 3.10.1
@@ -1181,6 +1184,9 @@ packages:
 
   duplexer2@0.1.4:
     resolution: {integrity: sha512-asLFVfWWtJ90ZyOUHMqk7/S2w2guQKxUI2itj3d92ADHhxUSbCMGi1f1cBcJ7xM1To+pE/Khbwo1yuNbMEPKeA==}
+
+  earcut@3.2.4:
+    resolution: {integrity: sha512-FHc6yNpnTORB0tM5kmZ03iD2mDuNakDE2lvf4Hw1XkfxtEHIGVi01B/GqUSwx+NcC1WGjidAfpTXzeALtPtfpg==}
 
   ejs@3.1.10:
     resolution: {integrity: sha512-UeJmFfOrAQS8OJWPZ4qtgHyWExa088/MtK5UEyoJGFH67cDEXkZSviOiKRCZ4Xij0zxI3JECgYs3oKx+AizQBA==}
@@ -3590,6 +3596,8 @@ snapshots:
   duplexer2@0.1.4:
     dependencies:
       readable-stream: 2.3.8
+
+  earcut@3.2.4: {}
 
   ejs@3.1.10:
     dependencies:

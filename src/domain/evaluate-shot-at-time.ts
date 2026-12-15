@@ -68,6 +68,11 @@ import {
   resolveCharacterActionSourceSample,
   type CharacterActionSourceMapping,
 } from './character-action-source-time';
+import {
+  mixCharacterActionSegments,
+  resolveActionEventEffectiveWeight,
+  type CharacterActionMixSegment,
+} from './character-action-mix';
 import { evaluateLayerPinWarp, type EvaluatedPinWarp } from './pin-warp';
 
 /**
@@ -1071,14 +1076,73 @@ export function evaluateShotAtTime(
       const hasControllerDrivenBone = Boolean(
         controllerComposition?.values.some((entry) => entry.target.kind === 'character-bone'),
       );
+      // V5 / #1522: Evaluate overlapping NLA layered character action segments
+      // (including boneTracks, body masks, override/additive blends, and fades).
+      let actionMixedBoneValues: EvaluatedAnimationValue[] | undefined;
+      if (character?.mode === 'adaptive-parts' && (character.bones?.length ?? 0) > 0) {
+        const activeLayeredSegments: CharacterActionMixSegment[] = [];
+        for (const ev of layerEvents) {
+          if (ev.type !== 'character-action') continue;
+          if (timeMs < ev.startMs || timeMs > ev.endMs) continue;
+          // Half-open unless at exact shot end matching event end
+          if (timeMs === ev.endMs && timeMs < shot.durationMs) continue;
+          const act = character.actions?.find((candidate) => candidate.id === ev.actionId);
+          if (!act || !('kind' in act)) continue;
+          const sample = resolveCharacterActionSourceSample(ev, act, timeMs);
+          const localTimeMs = sample ? sample.continuousSourceTimeMs : Math.max(0, timeMs - ev.startMs);
+          const effectiveWeight = resolveActionEventEffectiveWeight(ev, timeMs);
+          if (effectiveWeight <= 0) continue;
+          activeLayeredSegments.push({
+            eventId: ev.id,
+            eventStartMs: ev.startMs,
+            priority: ev.priority ?? 0,
+            weight: effectiveWeight,
+            blendMode: ev.blendMode ?? 'override',
+            ...(ev.mask ? { mask: ev.mask } : {}),
+            action: act,
+            localTimeMs,
+            ...(ev.amplitudeScale !== undefined ? { amplitudeScale: ev.amplitudeScale } : {}),
+            ...(ev.directionSign !== undefined ? { directionSign: ev.directionSign } : {}),
+          });
+        }
+        const hasBoneActionTracks = activeLayeredSegments.some((seg) => (seg.action.boneTracks?.length ?? 0) > 0);
+        if (hasBoneActionTracks) {
+          const mixed = mixCharacterActionSegments({
+            layerId: layer.id,
+            character,
+            segments: activeLayeredSegments,
+            baseValues: animationValues ?? [],
+          });
+          const boneOnly = mixed.values.filter((v) => v.target.kind === 'character-bone');
+          if (boneOnly.length > 0) actionMixedBoneValues = boneOnly;
+        }
+      }
+
+      const boneEvalValues = actionMixedBoneValues
+        ? (() => {
+            const byKey = new Map<string, EvaluatedAnimationValue>();
+            for (const entry of animationValues ?? []) {
+              if (entry.target.kind === 'character-bone') {
+                byKey.set(`${entry.target.boneId}:${entry.property}`, entry);
+              }
+            }
+            for (const entry of actionMixedBoneValues) {
+              if (entry.target.kind === 'character-bone') {
+                byKey.set(`${entry.target.boneId}:${entry.property}`, entry);
+              }
+            }
+            return [...byKey.values()];
+          })()
+        : (animationValues ?? []);
+
       const characterBonePose =
-        (clip?.adaptiveBasis || layer.characterBoneBasePose || hasControllerDrivenBone) &&
+        (clip?.adaptiveBasis || layer.characterBoneBasePose || hasControllerDrivenBone || Boolean(actionMixedBoneValues?.length)) &&
         character?.mode === 'adaptive-parts' &&
         (character.bones?.length ?? 0) > 0
           ? evaluatedCharacterBonePoseList(
               evaluateCharacterBonePose({
                 character,
-                values: animationValues ?? [],
+                values: boneEvalValues,
                 layerId: layer.id,
               }),
             )

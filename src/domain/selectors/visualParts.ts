@@ -48,6 +48,10 @@ import { characterBonePartDeltas, characterBonePoseMap, characterBoneProtectedPa
 import type { AdaptiveShotMotion } from '../models/animationCore';
 import { evaluateAnimationTrackAtTime, type EvaluatedAnimationValue } from '../evaluate-animation-core';
 import {
+  evaluateBitmapSkinMesh,
+} from '../character-bitmap-skin';
+import type { EvaluatedPinWarpMesh } from '../pin-warp';
+import {
   evaluateVectorSkinDeformation,
   vectorSkinAnchorWeightsMap,
   vectorSkinBoneRestSegments,
@@ -204,6 +208,15 @@ export interface LayerVisualPartVectorSkinStatus {
   readonly fallback?: CharacterVectorSkinFallbackCode;
 }
 
+/** Runtime status of one evaluated multi-bone bitmap skin (V3); never persisted. */
+export interface LayerVisualPartBitmapSkinStatus {
+  readonly skinId: string;
+  readonly vertexCount: number;
+  readonly triangleCount: number;
+  readonly deformed: boolean;
+  readonly fallback?: string;
+}
+
 export interface LayerVisualPart {
   /** Stable runtime identity; never persisted as a Project Layer. */
   partId: string;
@@ -215,6 +228,10 @@ export interface LayerVisualPart {
   flaGraphic?: EvaluatedFlaGraphicVisual;
   /** Evaluated vector skin status; present only on a Part that carries a skin binding. */
   vectorSkin?: LayerVisualPartVectorSkinStatus;
+  /** Evaluated deformed bitmap skin mesh (V3); rendered via shared PinWarpImage triangle painter. */
+  bitmapSkin?: EvaluatedPinWarpMesh;
+  /** Evaluated bitmap skin status (V3). */
+  bitmapSkinStatus?: LayerVisualPartBitmapSkinStatus;
   localRect: VisualLocalRect;
   /** Static rotation about this part's center, before the shared Head Group. */
   rotationDeg: number;
@@ -514,6 +531,7 @@ export function transformVisualRectByPart(
 }
 
 function transformedPartRect(part: LayerVisualPart): VisualLocalRect {
+  if (part.bitmapSkin) return part.bitmapSkin.rect;
   return transformVisualRectByPart(part.localRect, part);
 }
 
@@ -1858,7 +1876,7 @@ export function resolveLayerVisualParts(
   if (character.mode === 'adaptive-parts') {
     const authoredClip = hasAdaptiveBasis(layer.shotMotion) ? layer.shotMotion : undefined;
     const layeredAction = evaluated.layeredCharacterAction;
-    const clip = authoredClip ?? (layeredAction || layer.characterBoneBasePose
+    const clip = authoredClip ?? (layeredAction || layer.characterBoneBasePose || (evaluated.characterBonePose?.length && !(evaluated.animationValues?.length))
       ? resolveLiveCharacterPoseBasis(project, character, layer.id, Boolean(layeredAction)) : undefined);
     const protectedParts = characterBoneProtectedPartIds(character);
     const partOverrides = layer.characterPartOverrides;
@@ -1923,6 +1941,7 @@ export function resolveLayerVisualParts(
       const rigidDeltaExcludedPartIds = new Set([
         ...protectedParts,
         ...(character.vectorSkins ?? []).filter(skin => !rigidPartIds.has(skin.partId)).map(skin => skin.partId),
+        ...(character.bitmapSkins ?? []).filter(skin => !rigidPartIds.has(skin.partId)).map(skin => skin.partId),
       ]);
       const poses = evaluated.characterBonePose
         ? characterBonePoseMap(evaluated.characterBonePose)
@@ -1965,6 +1984,52 @@ export function resolveLayerVisualParts(
         rigidPartIds,
         ...(poses ? { poses } : {}),
       });
+      if ((character.bitmapSkins?.length ?? 0) > 0) {
+        const resolvedPoses = poses ?? evaluateCharacterBonePose({
+          character,
+          values,
+          layerId: layer.id,
+        });
+        const bitmapSkinByPartId = new Map(
+          (character.bitmapSkins ?? []).map((skin) => [skin.partId, skin] as const),
+        );
+        parts = parts.map((part) => {
+          if (part.source.kind !== 'adaptive-part') return part;
+          const charPartId = part.source.characterPartId;
+          const skin = bitmapSkinByPartId.get(charPartId);
+          if (!skin || rigidPartIds.has(charPartId) || protectedParts.has(charPartId)) return part;
+          const asset = part.assetId ? resolveImageAsset(project, part.assetId) : undefined;
+          const outcome = evaluateBitmapSkinMesh({
+            skin,
+            poses: resolvedPoses,
+            fixedCharacterCenter: clip.adaptiveBasis.fixedCharacterCenter,
+            imageWidth: asset?.width ?? part.localRect.width,
+            imageHeight: asset?.height ?? part.localRect.height,
+          });
+          if (!outcome.ok) {
+            return {
+              ...part,
+              bitmapSkinStatus: {
+                skinId: skin.id,
+                vertexCount: skin.vertices.length,
+                triangleCount: skin.triangles.length,
+                deformed: false,
+                fallback: outcome.reason,
+              },
+            };
+          }
+          return {
+            ...part,
+            ...(outcome.deformed ? { bitmapSkin: outcome.mesh } : {}),
+            bitmapSkinStatus: {
+              skinId: skin.id,
+              vertexCount: outcome.vertexCount,
+              triangleCount: outcome.triangleCount,
+              deformed: outcome.deformed,
+            },
+          };
+        });
+      }
     } else {
       if (partOverrides || replacements.size) {
         // Keep the source pose and fixed Character anchor untouched; only the
@@ -2068,6 +2133,33 @@ export function resolveLayerVisualParts(
           ...(appearance.visible === undefined ? {} : { visible: appearance.visible }),
         };
       });
+    }
+    // V4.05 (Q62-Q63): Apply discrete character-part-order timeline events up to current timeMs.
+    const shotTimelineEvents = 'timelineEvents' in shot && Array.isArray(shot.timelineEvents) ? shot.timelineEvents : [];
+    const orderEvents = shotTimelineEvents
+      .filter((event) =>
+        event.type === 'character-part-order' &&
+        event.layerId === layer.id &&
+        event.startMs <= timeMs,
+      )
+      .sort((a, b) => a.startMs - b.startMs);
+    if (orderEvents.length > 0) {
+      const orderByPartId = new Map<string, number | null>();
+      for (const event of orderEvents) {
+        if (event.type === 'character-part-order') {
+          orderByPartId.set(event.partId, event.drawOrder);
+        }
+      }
+      if (orderByPartId.size > 0) {
+        parts = parts
+          .map((part) => {
+            const partId = adaptivePartIdOfSource(part.source);
+            const override = partId ? orderByPartId.get(partId) : undefined;
+            if (override === undefined || override === null) return part;
+            return { ...part, drawOrder: override };
+          })
+          .sort((a, b) => a.drawOrder - b.drawOrder);
+      }
     }
     const validImageAssetIds = new Set(
       project.assets

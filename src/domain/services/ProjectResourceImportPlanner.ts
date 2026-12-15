@@ -1483,6 +1483,14 @@ function remapCharacterActions(
           partId: remapPartId(track.partId),
           keys: track.keys.map((key) => ({ ...key })),
         })),
+        ...(action.boneTracks
+          ? {
+              boneTracks: action.boneTracks.map((track) => ({
+                ...track,
+                keys: track.keys.map((key) => ({ ...key })),
+              })),
+            }
+          : {}),
         ...(action.headAnchorPartId
           ? { headAnchorPartId: remapPartId(action.headAnchorPartId) }
           : {}),
@@ -2092,6 +2100,30 @@ export function buildImportedProjectCandidate(options: {
         ...skin,
         partId: remapPartId(skin.partId),
       }));
+      // #1712 V3: a bitmap skin's Bone ids are Character-local like `parentBoneId`,
+      // while its Part identity must reuse the same Part remap as the Parts.
+      const bitmapSkins = character.bitmapSkins?.map((skin) => ({
+        ...skin,
+        id: allocateId(),
+        partId: remapPartId(skin.partId),
+        vertices: skin.vertices.map((vertex) => ({ ...vertex })),
+        triangles: [...skin.triangles],
+        bindBones: skin.bindBones.map((entry) => ({
+          ...entry,
+          restWorld: { ...entry.restWorld },
+        })),
+        weights: skin.weights.map((entry) => ({
+          ...entry,
+          influences: entry.influences.map((inf) => ({ ...inf })),
+        })),
+        ...(skin.manualVertexIndices ? { manualVertexIndices: [...skin.manualVertexIndices] } : {}),
+        ...(skin.seamOverlap !== undefined ? { seamOverlap: skin.seamOverlap } : {}),
+      }));
+      const bindPose = character.bindPose
+        ? Object.fromEntries(
+            Object.entries(character.bindPose).map(([boneId, pose]) => [boneId, { ...pose }]),
+          )
+        : undefined;
       // Preserve motionMappings only when the referenced source character, its
       // source action, every rule's sourcePartId, the generatedActionId, and
       // every defined targetPartId are all completely remapped in this batch.
@@ -2233,7 +2265,10 @@ export function buildImportedProjectCandidate(options: {
         ...(armChain ? { armChain } : {}),
         ...(armChains ? { armChains } : {}),
         ...(bones ? { bones } : {}),
+        ...(bindPose ? { bindPose } : {}),
         ...(vectorSkins ? { vectorSkins } : {}),
+        ...(bitmapSkins ? { bitmapSkins } : {}),
+        universalMotionMappings: undefined,
         ...(retainedOwners.has(character.id) ? {
           ...(character.skins ? { skins: remapRetainedSkins(character, remapPartId,
             id => characterExpressionIdMaps.get(character.id)?.get(id) ?? id,

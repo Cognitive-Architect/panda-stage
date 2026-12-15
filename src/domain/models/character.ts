@@ -1,5 +1,14 @@
 import { CharacterBonePoseValuesSchema } from './characterBonePose';
 import {
+  CharacterBitmapSkinsSchema,
+  type CharacterBitmapSkin,
+} from './characterBitmapSkin';
+import {
+  CharacterSemanticSlotSchema,
+  CharacterUniversalMotionMappingSchema,
+  type CharacterUniversalMotionMapping,
+} from './universalMotion';
+import {
   CharacterControllerDefinitionSchema,
 } from './characterController';
 import {
@@ -664,6 +673,12 @@ export const BakedCharacterActionSchema = z.object({
 
 const ArmPointSchema = z.object({ x: FiniteNumberSchema, y: FiniteNumberSchema }).strict();
 
+export const CharacterBoneActionTrackSchema = z.object({
+  boneId: IdSchema,
+  property: TransformAnimationPropertySchema,
+  keys: z.array(AnimationKeySchema).min(2),
+}).strict();
+
 const LayeredCharacterActionV37Schema = z.object({
   id: IdSchema,
   name: NameSchema,
@@ -672,9 +687,13 @@ const LayeredCharacterActionV37Schema = z.object({
     partId: IdSchema,
     property: AnimationPropertySchema,
     keys: z.array(AnimationKeySchema).min(2),
-  }).strict()).min(1),
+  }).strict()),
+  boneTracks: z.array(CharacterBoneActionTrackSchema).optional(),
   headAnchorPartId: IdSchema.optional(),
-}).strict().superRefine(({ tracks, headAnchorPartId }, context) => {
+}).strict().superRefine(({ tracks, boneTracks, headAnchorPartId }, context) => {
+  if (tracks.length === 0 && !(boneTracks?.length)) {
+    context.addIssue({ code: 'custom', path: ['tracks'], message: 'A layered character action requires at least one Part or Bone track.' });
+  }
   const addresses = new Set<string>();
   tracks.forEach(({ partId, property, keys }, index) => {
     const address = `${partId}:${property}`;
@@ -686,6 +705,17 @@ const LayeredCharacterActionV37Schema = z.object({
       context.addIssue({ code: 'custom', path: ['tracks', index], message: 'Invalid or duplicate layered action track.' });
     }
     addresses.add(address);
+  });
+  const boneAddresses = new Set<string>();
+  (boneTracks ?? []).forEach(({ boneId, property, keys }, index) => {
+    const address = `${boneId}:${property}`;
+    const scale = property === 'transform.scaleX' || property === 'transform.scaleY';
+    if (boneAddresses.has(address) || keys[0]?.timeMs !== 0 || keys.some((key, keyIndex) =>
+      (keyIndex > 0 && key.timeMs <= keys[keyIndex - 1]!.timeMs) ||
+      (scale && (key.value < CHARACTER_PART_MIN_SCALE || key.value > CHARACTER_PART_MAX_SCALE)))) {
+      context.addIssue({ code: 'custom', path: ['boneTracks', index], message: 'Invalid or duplicate layered action bone track.' });
+    }
+    boneAddresses.add(address);
   });
   if (headAnchorPartId && !tracks.some(({ partId }) => partId === headAnchorPartId)) {
     context.addIssue({ code: 'custom', path: ['headAnchorPartId'], message: 'The head anchor must have an action track.' });
@@ -831,6 +861,11 @@ export const CharacterBoneRestLocalSchema = z
  * tracks reuse the existing Animation Core transform properties, so old Part
  * tracks keep their own local pose under a bone delta exactly once.
  */
+export const CharacterBoneRigMetaSchema = z.strictObject({
+  origin: z.enum(['auto', 'manual', 'inferred']),
+  confidence: FiniteNumberSchema.min(0).max(1).optional(),
+});
+
 export const CharacterBoneSchema = z
   .object({
     id: IdSchema,
@@ -844,6 +879,10 @@ export const CharacterBoneSchema = z
     maxDeg: FiniteNumberSchema.min(-360).max(360).optional(),
     /** Default true; when false the bone ignores its parent's accumulated rotation. */
     inheritRotation: z.boolean().optional(),
+    /** Optional canonical AutoRig semantic role (independent of local Bone ID). */
+    semanticSlot: CharacterSemanticSlotSchema.optional(),
+    /** Optional origin & confidence metadata from AutoRig planning/recognition. */
+    rigMeta: CharacterBoneRigMetaSchema.optional(),
   })
   .strict();
 
@@ -1065,15 +1104,32 @@ export const CharacterMotionMappingRuleSchema = z.object({
   properties: z.array(AnimationPropertySchema).max(AnimationPropertySchema.options.length),
 }).strict().refine(({ properties }) => new Set(properties).size === properties.length, 'Duplicate mapped properties.');
 
+export const CharacterBoneMotionMappingRuleSchema = z.object({
+  sourceBoneId: IdSchema,
+  targetBoneId: IdSchema.optional(),
+  mirror: z.boolean(),
+  translationScale: FiniteNumberSchema.min(0.01).max(100),
+  semanticRole: CharacterSemanticSlotSchema.optional(),
+  translationScaleMode: z.enum(['auto-proportion', 'explicit']).optional(),
+  properties: z.array(AnimationPropertySchema).max(AnimationPropertySchema.options.length),
+}).strict().refine(({ properties }) => new Set(properties).size === properties.length, 'Duplicate mapped properties.');
+
 export const CharacterMotionMappingSchema = z.object({
   sourceCharacterId: IdSchema,
   sourceActionId: IdSchema,
   generatedActionId: IdSchema,
-  rules: z.array(CharacterMotionMappingRuleSchema).min(1),
-}).strict().refine(({ rules }) => {
+  rules: z.array(CharacterMotionMappingRuleSchema),
+  boneRules: z.array(CharacterBoneMotionMappingRuleSchema).optional(),
+}).strict().refine(({ rules, boneRules }) =>
+  rules.length > 0 || (boneRules?.length ?? 0) > 0,
+'A saved mapping must map at least one Part or Bone.').refine(({ rules }) => {
   const targets = rules.flatMap(({ targetPartId }) => targetPartId ? [targetPartId] : []);
   return new Set(rules.map(({ sourcePartId }) => sourcePartId)).size === rules.length && new Set(targets).size === targets.length;
-}, 'Each mapped source and selected target part must be unique.');
+}, 'Each mapped source and selected target part must be unique.').refine(({ boneRules }) => {
+  const targets = (boneRules ?? []).flatMap(({ targetBoneId }) => targetBoneId ? [targetBoneId] : []);
+  return new Set((boneRules ?? []).map(({ sourceBoneId }) => sourceBoneId)).size === (boneRules?.length ?? 0) &&
+    new Set(targets).size === targets.length;
+}, 'Each mapped source and selected target Bone must be unique.');
 
 function validateNamedActions(character: { actions?: CharacterAction[] }, context: z.RefinementCtx): void {
   const actions = character.actions ?? [];
@@ -1172,6 +1228,38 @@ export const BorrowedRigSchema = z.strictObject({
 }).superRefine(validateCharacterBoneTree);
 export type BorrowedRig = z.infer<typeof BorrowedRigSchema>;
 
+function validateCharacterBitmapSkins(
+  character: {
+    parts?: readonly { partId: string }[];
+    bones?: readonly z.infer<typeof CharacterBoneSchema>[];
+    bitmapSkins?: readonly CharacterBitmapSkin[];
+  },
+  context: z.RefinementCtx,
+): void {
+  const skins = character.bitmapSkins ?? [];
+  if (skins.length === 0) return;
+  const partIds = new Set((character.parts ?? []).map(({ partId }) => partId));
+  const boneIds = new Set((character.bones ?? []).map(({ id }) => id));
+  skins.forEach((skin, index) => {
+    if (!partIds.has(skin.partId)) {
+      context.addIssue({
+        code: 'custom',
+        path: ['bitmapSkins', index, 'partId'],
+        message: `Bitmap skin references unknown Part identity: ${skin.partId}`,
+      });
+    }
+    skin.bindBones.forEach((bindBone, bindIndex) => {
+      if (!boneIds.has(bindBone.boneId)) {
+        context.addIssue({
+          code: 'custom',
+          path: ['bitmapSkins', index, 'bindBones', bindIndex, 'boneId'],
+          message: `Bitmap skin references unknown Bone identity: ${bindBone.boneId}`,
+        });
+      }
+    });
+  });
+}
+
 const AdaptivePartsCharacterCurrentSchema = AdaptivePartsCharacterV39Schema.safeExtend({
   riglessAppearance: RiglessCharacterAppearanceSchema.optional(),
   borrowedRig: BorrowedRigSchema.optional(),
@@ -1193,10 +1281,36 @@ const AdaptivePartsCharacterCurrentSchema = AdaptivePartsCharacterV39Schema.safe
   importProvenance: ResourceImportProvenanceSchema.optional(),
   armChains: CharacterArmChainsSchema.optional(),
   bones: CharacterBonesSchema,
+  /** Saved independent Bind Pose rest-local per Bone for restore-bind-pose (V3.03). */
+  bindPose: z.record(IdSchema, CharacterBoneRestLocalSchema).optional(),
   vectorSkins: CharacterVectorSkinsSchema,
+  /** Multi-bone bitmap mesh skinning bindings (V3). */
+  bitmapSkins: CharacterBitmapSkinsSchema,
+  /** Saved universal motion retargeting rules for this Character (V5). */
+  universalMotionMappings: z.array(CharacterUniversalMotionMappingSchema).max(64).refine(
+    (entries) => new Set(entries.map(({ universalMotionId }) => universalMotionId)).size === entries.length,
+    'Each universal motion may have one saved mapping per Character.',
+  ).optional(),
 })
   .superRefine(validateCharacterBoneTree)
   .superRefine(validateCharacterVectorSkins)
+  .superRefine(validateCharacterBitmapSkins)
+  .superRefine(({ bones, actions }, context) => {
+    if (!actions?.length) return;
+    const boneIds = new Set((bones ?? []).map((bone) => bone.id));
+    actions.forEach((action, actionIndex) => {
+      if (!('kind' in action) || !action.boneTracks?.length) return;
+      action.boneTracks.forEach((track, trackIndex) => {
+        if (!boneIds.has(track.boneId)) {
+          context.addIssue({
+            code: 'custom',
+            path: ['actions', actionIndex, 'boneTracks', trackIndex, 'boneId'],
+            message: `Action bone track references unknown Bone identity: ${track.boneId}`,
+          });
+        }
+      });
+    });
+  })
   .superRefine(({ bones, bodyPoses }, context) => {
     if (!bodyPoses?.some(pose => pose.bones?.length)) return;
     const boneIds = new Set(bones?.map(bone => bone.id));
@@ -1248,10 +1362,14 @@ export type LayeredCharacterAction = z.infer<typeof LayeredCharacterActionSchema
 export type CharacterBodyPose = z.infer<typeof CharacterBodyPoseSchema>;
 export type CharacterArmChain = z.infer<typeof CharacterArmChainSchema>;
 export type CharacterBone = z.infer<typeof CharacterBoneSchema>;
+export type CharacterBoneRigMeta = z.infer<typeof CharacterBoneRigMetaSchema>;
 export type CharacterBoneRestLocal = z.infer<typeof CharacterBoneRestLocalSchema>;
+export type CharacterBoneActionTrack = z.infer<typeof CharacterBoneActionTrackSchema>;
 export type CharacterVectorSkin = z.infer<typeof CharacterVectorSkinSchema>;
 export type CharacterMotionMappingRule = z.infer<typeof CharacterMotionMappingRuleSchema>;
+export type CharacterBoneMotionMappingRule = z.infer<typeof CharacterBoneMotionMappingRuleSchema>;
 export type CharacterMotionMapping = z.infer<typeof CharacterMotionMappingSchema>;
+export type { CharacterBitmapSkin, CharacterUniversalMotionMapping };
 
 /** Structural input for the migration-free multi-chain resolver. */
 export interface CharacterArmChainSource {
