@@ -229,39 +229,72 @@ export function prepareShotLookups(project: Project): PreparedShotLookups {
  * `evaluateShotAtTime` entry remains the convenience adapter for one-off reads.
  */
 export function prepareShot(project: Project, rawShot: Shot, lookups = scanLookups(project)): PreparedShot {
-  const shot = shotWithRetainedInterpolation(rawShot);
+  return { ...compileShot(rawShot, false), project, lookups };
+}
+
+type ShotProgram = Omit<PreparedShot, 'project' | 'lookups'>;
+type LayerTopology = Pick<ShotProgram, 'layers' | 'layersById' | 'coverageMasks' | 'hasLayerWorldSpace' | 'hasEndEffectorLocks'>;
+const immutableTopology = new WeakMap<Shot['layers'], LayerTopology>();
+const immutableBuckets = new WeakMap<Shot['timelineEvents'], Map<string, TimelineEvent[]>>();
+const immutableEventPrograms = new WeakMap<readonly TimelineEvent[], PreparedLayerEvents>();
+const immutableShotPrograms = new WeakMap<Shot, ShotProgram>();
+
+function compileTopology(shot: Shot): LayerTopology {
   const layers = [...shot.layers].sort((left, right) => left.zIndex - right.zIndex);
-  const layersById = new Map(layers.map((layer) => [layer.id, layer] as const));
+  return {
+    layers,
+    layersById: new Map(layers.map((layer) => [layer.id, layer] as const)),
+    coverageMasks: resolveShotCoverageMasks(shot),
+    hasLayerWorldSpace: hasLayerWorldSpace(shot),
+    hasEndEffectorLocks: layers.some((layer) => (layer.endEffectorLocks?.length ?? 0) > 0),
+  };
+}
+
+function compileBuckets(timelineEvents: readonly TimelineEvent[]): Map<string, TimelineEvent[]> {
   const grouped = new Map<string, TimelineEvent[]>();
-  for (const event of shot.timelineEvents) {
+  for (const event of timelineEvents) {
     const list = grouped.get(event.layerId);
     if (list) list.push(event);
     else grouped.set(event.layerId, [event]);
   }
+  return grouped;
+}
+
+function compileShot(rawShot: Shot, reusable: boolean): ShotProgram {
+  if (reusable) {
+    const cached = immutableShotPrograms.get(rawShot);
+    if (cached) return cached;
+  }
+  const shot = shotWithRetainedInterpolation(rawShot);
+  const topology = (reusable ? immutableTopology.get(shot.layers) : undefined) ?? compileTopology(shot);
+  const grouped = (reusable ? immutableBuckets.get(shot.timelineEvents) : undefined) ?? compileBuckets(shot.timelineEvents);
+  if (reusable) {
+    immutableTopology.set(shot.layers, topology);
+    immutableBuckets.set(shot.timelineEvents, grouped);
+  }
   const eventsByLayerId = new Map<string, PreparedLayerEvents>();
   for (const [layerId, events] of grouped) {
-    eventsByLayerId.set(layerId, reusePreparedLayerEvents(layersById.get(layerId), events));
+    const compiled = (reusable ? immutableEventPrograms.get(events) : undefined) ??
+      reusePreparedLayerEvents(topology.layersById.get(layerId), events);
+    if (reusable) immutableEventPrograms.set(events, compiled);
+    eventsByLayerId.set(layerId, compiled);
   }
   const localActivityByLayerId = new Map<string, LocalLayerActivity>();
-  for (const layer of layers) {
+  for (const layer of topology.layers) {
     const activity = compileLocalActivity(layer, eventsByLayerId.get(layer.id) ?? EMPTY_EVENTS);
     if (activity) localActivityByLayerId.set(layer.id, activity);
   }
-  return {
-    project,
+  const program = {
+    ...topology,
     shot,
     shotId: shot.id,
     durationMs: shot.durationMs,
-    layers,
-    layersById,
     eventsByLayerId,
     localActivityByLayerId,
     emptyLayerEvents: EMPTY_EVENTS,
-    coverageMasks: resolveShotCoverageMasks(shot),
-    lookups,
-    hasLayerWorldSpace: hasLayerWorldSpace(shot),
-    hasEndEffectorLocks: layers.some((layer) => (layer.endEffectorLocks?.length ?? 0) > 0),
   };
+  if (reusable) immutableShotPrograms.set(rawShot, program);
+  return program;
 }
 
 export function preparedLayerEvents(
@@ -273,6 +306,13 @@ export function preparedLayerEvents(
 
 // Only steady-state consumers of immutable Project/Shot snapshots use this.
 const preparedShotCache = new WeakMap<Project, WeakMap<Shot, PreparedShot>>();
+const immutablePreparations = new WeakSet<PreparedShot>();
+
+/** Only canonical immutable snapshot consumers retain runtime results. */
+export function hasPreparedShotRuntime(prepared: PreparedShot): boolean {
+  return immutablePreparations.has(prepared);
+}
+
 
 export function prepareShotCached(project: Project, shot: Shot): PreparedShot {
   let byShot = preparedShotCache.get(project);
@@ -282,7 +322,8 @@ export function prepareShotCached(project: Project, shot: Shot): PreparedShot {
   }
   const cached = byShot.get(shot);
   if (cached) return cached;
-  const prepared = prepareShot(project, shot, prepareShotLookups(project));
+  const prepared = { ...compileShot(shot, true), project, lookups: prepareShotLookups(project) };
+  immutablePreparations.add(prepared);
   byShot.set(shot, prepared);
   return prepared;
 }
