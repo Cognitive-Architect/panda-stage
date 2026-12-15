@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { AudioClipService, ProjectSchema } from '../../src/domain';
 import { createHash } from 'node:crypto';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -117,6 +118,41 @@ it('reuses a published PNG raster in a new formal MP4 while delivering all CFR s
     expect(projectLoads).toBe(1);
     expect(result).toMatchObject({ completedFrames: 3, render: { reusedVisualFrames: 3 },
       probe: { codecName: 'h264', width, height, fps, frameCount: 3, hasAudio: false } });
+
+    // An audio-only revision uses the same pixels, but must perform a fresh
+    // mix and publish its own sound. Exercise real codec and container paths.
+    const assetId = '10000000-0000-4000-8000-000000000777';
+    const audioPath = path.join(root, 'tone.wav');
+    const withAsset = ProjectSchema.parse({ ...candidate.project, shots: [{ ...shot, durationMs: 500 }],
+      assets: [...project.assets, {
+      id: assetId, name: 'Tone', kind: 'audio', relativePath: 'assets/tone.wav', mimeType: 'audio/wav',
+      durationMs: 200, metadata: { status: 'ready', warnings: [] },
+    }] });
+    const withAudio = new AudioClipService().create(withAsset, { shotId: shot.id, assetId, role: 'sfx', startMs: 0 });
+    const audioHashes: string[] = [];
+    for (const frequency of [440, 880]) {
+      await run(ffmpegPath, ['-v', 'error', '-y', '-f', 'lavfi', '-i',
+        'sine=frequency=' + frequency + ':duration=0.2', audioPath], { timeout: 5000 });
+      const bytes = Uint8Array.from(await readFile(audioPath));
+      const media = { assetId, kind: 'audio', mimeType: 'audio/wav', bytes };
+      const targetPath = path.join(root, 'audio-' + frequency + '.mp4');
+      const audioResult = await service.startFormalExport({ media: [...images, media], candidate: {
+        ...candidate, project: withAudio,
+        mediaManifest: [...mediaManifest, { assetId, kind: 'audio', mimeType: 'audio/wav',
+          sha256: createHash('sha256').update(bytes).digest('hex') }],
+        renderSettings: configureFormalOutput({ ...config, audio: true }, 'mp4'),
+        outputIntent: { targetPath, overwriteApproved: false },
+      } } as unknown as FrozenExportInput, async () => undefined).completion;
+      expect(audioResult).toMatchObject({ completedFrames: 12, render: { reusedVisualFrames: 12 },
+        probe: { width, height, fps, frameCount: 12, hasAudio: true, audioCodecName: 'aac' } });
+      const { stdout } = await run(ffmpegPath, ['-v', 'error', '-i', targetPath, '-map', '0:a:0', '-f', 'md5', '-'],
+        { timeout: 5000 });
+      expect(stdout).toMatch(/^MD5=[a-f0-9]{32}/u);
+      audioHashes.push(stdout.trim());
+    }
+    expect(audioHashes[0]).not.toBe(audioHashes[1]);
+    expect(captures).toBe(1);
+    expect(projectLoads).toBe(1);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
