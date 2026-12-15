@@ -23,6 +23,8 @@ type IndexedEntry = { name: string; relativePath: string } & (
   { directory: true } | { directory: false; searchable: string; extension: string; kind: 'fla' | 'image' | 'audio' }
 );
 const directoryIndex = new Map<string, { version: string; entries: readonly IndexedEntry[] }>();
+const pendingListings = new Map<string, Promise<readonly IndexedEntry[]>>();
+const MAX_SHARED_LISTINGS = 16;
 const MAX_INDEX_DIRECTORIES = 256;
 const MAX_INDEX_DIRECTORY_ENTRIES = 2_000;
 const MAX_AUDIO_PREVIEW_BYTES = 1024 * 1024;
@@ -42,6 +44,17 @@ async function indexedEntries(root: string, directory: string, prefix: string): 
     directoryIndex.set(key, cached);
     return cached.entries;
   }
+  const pendingKey = JSON.stringify([key, version]);
+  const existing = pendingListings.get(pendingKey);
+  if (existing) return existing;
+  const reading = readIndexedListing(canonical, directory, prefix, key, version);
+  if (pendingListings.size >= MAX_SHARED_LISTINGS) return reading;
+  pendingListings.set(pendingKey, reading);
+  try { return await reading; }
+  finally { pendingListings.delete(pendingKey); }
+}
+
+async function readIndexedListing(canonical: string, directory: string, prefix: string, key: string, version: string) {
   const listing = await readdir(canonical, { withFileTypes: true });
   const entries: IndexedEntry[] = [];
   for (const entry of listing) {

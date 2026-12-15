@@ -240,7 +240,9 @@ export class AutosaveService {
         if (!current || !current.dirty || current.discarding) return;
         if (current.revision <= current.lastSavedRevision) return;
         const revision = current.revision;
-        const project = structuredClone(current.project);
+        // The session replaces the validated Project reference on each update;
+        // RecoveryService owns its parsed write copy before its first await.
+        const project = current.project;
         const previousSessionFiles = new Set(current.sessionWrittenFileNames);
         if (typeof this.recoveryService.writeSessionRecovery === 'function') {
           const result = await this.recoveryService.writeSessionRecovery(
