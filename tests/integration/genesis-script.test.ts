@@ -8,7 +8,7 @@ import type { BrowserWindow, IpcMain } from 'electron';
 import { createDesktopExportJobs } from '../../src/main/ipc/desktop-automation-export';
 import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
 import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
-import { mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, expect, it } from 'vitest';
@@ -1108,7 +1108,7 @@ it('binds dependent production slots by committed IDs and delivers a native copy
     ] } });
     const detail = await run('production.status', { ...receipt, unit: { id: 'handoff' } });
     expect(detail.data.items).toEqual([expect.objectContaining({ kind: 'project-copy',
-      projectRoot: path.join(directory, '交付副本.pandastage'), assetCount: expect.any(Number) })]);
+      projectRoot: path.join(await realpath(directory), '交付副本.pandastage'), assetCount: expect.any(Number) })]);
     const copy = await projects.openReadOnly(detail.data.items[0].projectRoot);
     expect(copy.project.id).not.toBe(session.projectId);
     const sequel = copy.project.shots.find(shot => shot.name === '续集镜头')!;
