@@ -189,6 +189,34 @@ it('returns task-scoped context from one snapshot, independently paging and repo
 });
 
 
+it('returns only changed context pages against an exact scope and falls back on reopen', () => {
+  const project = buildProject(), root = 'C:/example/context-delta.pandastage';
+  editorProjectStore.open(root, project);
+  const sections = { shots: { limit: 1 }, assets: { assetKind: 'image' as const, limit: 1 } };
+  const read = (since?: string, requested = sections) => query({
+    kind: 'production-context', sections: requested, incremental: since ? { since } : {},
+  });
+  const first = read();
+  if (!first.ok) throw new Error(first.message);
+  const token = first.data.contextToken as string;
+  expect(token).toMatch(/^[0-9a-f-]{36}$/u);
+  expect(read(token)).toMatchObject({ ok: true, data: {
+    contextMode: 'delta', baseContextToken: token, baseRevision: first.data.revision, sections: {},
+  } });
+  editorProjectStore.editProject(current => ({ ...current,
+    shots: current.shots.map(shot => ({ ...shot, name: '只改镜头名' })),
+  }));
+  const delta = read(token);
+  expect(delta).toMatchObject({ ok: true, data: {
+    contextMode: 'delta', baseContextToken: token, sections: { shots: { items: [{ name: '只改镜头名' }] } },
+  } });
+  if (!delta.ok) throw new Error(delta.message);
+  expect(delta.data.sections).not.toHaveProperty('assets');
+  expect(read(token, { ...sections, shots: { limit: 2 } })).toMatchObject({ ok: true, data: { contextMode: 'snapshot' } });
+  editorProjectStore.open(root, project);
+  expect(read(token)).toMatchObject({ ok: true, data: { contextMode: 'snapshot', sections: { assets: { ok: true } } } });
+});
+
 it('unifies declared needs across shots while preserving project matches and external gaps', () => {
   editorProjectStore.open('C:/example/needs.pandastage', buildProject());
   const snapshot = editorProjectStore.getSnapshot();

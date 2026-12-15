@@ -24,6 +24,41 @@ import { shotStore } from '../stores/shotStore';
 
 type QueryTarget = Extract<DesktopAutomationRendererRequest['command'], { name: 'query' }>['target'];
 
+// Holds exact encodings of returned pages only, never a Project or History.
+const productionContextPages = new Map<string, {
+  scope: string; revision: number; at: number; sections: Record<string, string>;
+}>();
+const CONTEXT_PAGE_TTL_MS = 10 * 60_000;
+const MAX_CONTEXT_PAGES = 8;
+const MAX_CONTEXT_PAGE_CHARS = 64 * 1024;
+
+function incrementalProductionContext(input: {
+  scope: string; revision: number; since?: string; sections: Record<string, unknown>;
+}) {
+  const now = Date.now();
+  const previous = input.since ? productionContextPages.get(input.since) : undefined;
+  const base = previous?.scope === input.scope && previous.revision <= input.revision
+    && now - previous.at < CONTEXT_PAGE_TTL_MS ? previous : undefined;
+  const encoded = Object.fromEntries(Object.entries(input.sections).map(([key, page]) => [key, JSON.stringify(page)]));
+  let contextToken: string | null = null;
+  if (input.scope.length + Object.values(encoded).reduce((sum, page) => sum + page.length, 0) <= MAX_CONTEXT_PAGE_CHARS) {
+    for (const [id, page] of productionContextPages) {
+      if (now - page.at >= CONTEXT_PAGE_TTL_MS) productionContextPages.delete(id);
+    }
+    if (productionContextPages.size >= MAX_CONTEXT_PAGES) {
+      const oldest = productionContextPages.keys().next().value;
+      if (oldest) productionContextPages.delete(oldest);
+    }
+    contextToken = crypto.randomUUID();
+    productionContextPages.set(contextToken, { scope: input.scope, revision: input.revision, at: now, sections: encoded });
+  }
+  if (!base) return { contextMode: 'snapshot', contextToken, sections: input.sections };
+  return {
+    contextMode: 'delta', contextToken, baseRevision: base.revision, baseContextToken: input.since,
+    sections: Object.fromEntries(Object.entries(input.sections).filter(([key]) => encoded[key] !== base.sections[key])),
+  };
+}
+
 type QueryPage = { offset?: number; limit?: number; search?: string };
 
 function projectPage<T, U>(items: readonly T[], input: QueryPage, searchable: (item: T) => string, summarize: (item: T) => U) {
@@ -207,7 +242,9 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
       }));
       return ok({ project: { id: project.id, name: project.name, fps: project.fps, width: project.width, height: project.height,
         shotCount: project.shots.length, assetCount: project.assets.length, characterCount: project.characters.length },
-      contextMode: 'snapshot', sections });
+      ...(target.incremental ? incrementalProductionContext({
+        scope: JSON.stringify({ ...identity.session, reads }), revision, since: target.incremental.since, sections,
+      }) : { contextMode: 'snapshot', sections }) });
     }
     case 'subtitle-styles': return ok(projectPage(project.subtitleStyles, target, style => style.name, style => style));
     case 'vector-skin-status':
