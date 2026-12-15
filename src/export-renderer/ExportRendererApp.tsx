@@ -116,11 +116,16 @@ export function ExportRendererApp(): React.JSX.Element {
       ],
     };
   }, [issue47FlipEvidence, issue47FlipX]);
-  const [formalRequest, setFormalRequest] =
-    useState<ExportLoadFormalRequest | null>(null);
-  const [formalAssetUrls, setFormalAssetUrls] = useState<
-    Readonly<Record<string, string>>
-  >({});
+  const [formalLoad, setFormalLoad] = useState<{
+    request: ExportLoadFormalRequest;
+    assetUrls: Readonly<Record<string, string>>;
+  } | null>(null);
+  const formalRequest = formalLoad?.request ?? null;
+  const formalAssetUrlsRef = useRef<Readonly<Record<string, string>>>({});
+  const clearFormalAssetUrls = useCallback(() => {
+    Object.values(formalAssetUrlsRef.current).forEach(url => URL.revokeObjectURL(url));
+    formalAssetUrlsRef.current = {};
+  }, []);
   const [videoFrameUrls, setVideoFrameUrls] = useState<
     Readonly<Record<string, string>>
   >({});
@@ -168,25 +173,11 @@ export function ExportRendererApp(): React.JSX.Element {
   const shotLocalTimeMs = formalRequest
     ? formalPosition?.shotLocalTimeMs ?? 0
     : requestedTimeMs;
-  useEffect(() => {
-    if (!formalRequest) {
-      setFormalAssetUrls({});
-      return undefined;
-    }
-    const urls: Record<string, string> = {};
-    for (const entry of formalRequest.media) {
-      urls[entry.assetId] = URL.createObjectURL(
-        new Blob([entry.bytes], { type: entry.mimeType }),
-      );
-    }
-    setFormalAssetUrls(urls);
-    return () => Object.values(urls).forEach((url) => URL.revokeObjectURL(url));
-  }, [formalRequest]);
   const exportAssetUrls = useMemo(() => {
-    if (formalRequest) {
+    if (formalLoad) {
       return Object.keys(videoFrameUrls).length > 0
-        ? { ...formalAssetUrls, ...videoFrameUrls }
-        : formalAssetUrls;
+        ? { ...formalLoad.assetUrls, ...videoFrameUrls }
+        : formalLoad.assetUrls;
     }
     if (!issue573ExactFrameProbe) return PROBE_ASSET_URLS;
     const characterUrl = PROBE_ASSET_URLS[PROBE_CHARACTER_ASSET_ID];
@@ -196,7 +187,7 @@ export function ExportRendererApp(): React.JSX.Element {
       ...PROBE_ASSET_URLS,
       [PROBE_CHARACTER_ASSET_ID]: `${characterUrl}?issue573-frame=${frame}`,
     };
-  }, [formalAssetUrls, formalRequest, issue573ExactFrameProbe, requestedTimeMs, videoFrameUrls]);
+  }, [formalLoad, issue573ExactFrameProbe, requestedTimeMs, videoFrameUrls]);
   const subtitleCues = useMemo(
     () => formalRequest ? buildDialogueSubtitleCues(shot.dialogues) : PROBE_SUBTITLE_CUES,
     [formalRequest, shot.dialogues],
@@ -285,7 +276,8 @@ export function ExportRendererApp(): React.JSX.Element {
       loadedJobIdRef.current = request.jobId;
       loadedFormalProjectRef.current = null;
       pendingFormalLoadRef.current = null;
-      setFormalRequest(null);
+      clearFormalAssetUrls();
+      setFormalLoad(null);
       setProbeDurationMs(request.durationMs);
       if (stageReadyRef.current) {
         acknowledgeLoad(request);
@@ -316,7 +308,13 @@ export function ExportRendererApp(): React.JSX.Element {
         pendingFormalLoadRef.current = request;
         stageReadyRef.current = false;
         setFrameRequest(null);
-        setFormalRequest(request);
+        // CanvasStage resolves assets during its first commit. Publish this
+        // frozen project and its URLs together, not in a later React effect.
+        clearFormalAssetUrls();
+        const assetUrls = Object.fromEntries(request.media.map(entry => [entry.assetId,
+          URL.createObjectURL(new Blob([entry.bytes], { type: entry.mimeType }))]));
+        formalAssetUrlsRef.current = assetUrls;
+        setFormalLoad({ request, assetUrls });
       },
     );
     const removeFrameListener = window.pandaStageHidden.onRenderFrame(
@@ -395,7 +393,8 @@ export function ExportRendererApp(): React.JSX.Element {
           );
           workerPngEncoderRef.current = null;
           loadedFormalProjectRef.current = null;
-          setFormalRequest(null);
+          clearFormalAssetUrls();
+          setFormalLoad(null);
         }
         if (loadedJobIdRef.current === jobId) {
           loadedJobIdRef.current = null;
@@ -415,6 +414,7 @@ export function ExportRendererApp(): React.JSX.Element {
       },
     );
     const closeEncoderOnPageHide = () => {
+      clearFormalAssetUrls();
       workerPngEncoderRef.current?.close('Hidden export page is closing.');
       workerPngEncoderRef.current = null;
     };
@@ -422,6 +422,7 @@ export function ExportRendererApp(): React.JSX.Element {
 
     return () => {
       clearVideoFrameUrls();
+      clearFormalAssetUrls();
       window.removeEventListener('pagehide', closeEncoderOnPageHide);
       workerPngEncoderRef.current?.close('Hidden export renderer unmounted.');
       workerPngEncoderRef.current = null;
@@ -430,7 +431,7 @@ export function ExportRendererApp(): React.JSX.Element {
       removeFrameListener();
       removeCancelListener();
     };
-  }, [acknowledgeFormalLoad, acknowledgeLoad, clearVideoFrameUrls, failFrame]);
+  }, [acknowledgeFormalLoad, acknowledgeLoad, clearFormalAssetUrls, clearVideoFrameUrls, failFrame]);
 
   const handleStageError = useCallback(
     (error: Error) => {
