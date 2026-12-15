@@ -662,6 +662,30 @@ it('turns a structured script into saved editable shots through the existing Gen
     expect(JSON.parse(await readFile(path.join(root, 'project.json'), 'utf8')).shots)
       .toEqual(current.shots);
     expect(editor.history.getSnapshot().undoCount).toBe(1);
+    const sourceId = current.genesisScriptSources![0]!.id;
+    const line = produced!.dialogues[0]!;
+    const originalShot = script.shots[0]!;
+    const revision = editor.getSnapshot()!.revision;
+    const newScript = { ...script, shots: [{ ...originalShot, name: '未确认的镜头名',
+      dialogue: [{ ...originalShot.dialogue[0]!, text: '咱们到站了。' }] }] };
+    const update = { sourceId, blocks: { '1': produced!.id }, dialogues: { '1': line.id } };
+    const editPreview = await run({ name: 'script.plan', script: newScript, update, expectedRevision: revision });
+    if (!editPreview.ok) throw new Error(editPreview.message);
+    const changes = editPreview.data.update as { rows: { kind: string; status: string; key: string; targetId: string }[] };
+    const dialogueRow = changes.rows.find(row => row.kind === 'dialogue' && row.targetId === line.id);
+    expect(dialogueRow).toMatchObject({ status: 'update' });
+    const selected = { ...update, selected: [dialogueRow!.key] };
+    const narrow = await run({ name: 'script.plan', script: newScript, update: selected, expectedRevision: revision });
+    if (!narrow.ok) throw new Error(narrow.message);
+    expect(editor.getSnapshot()!.project).toBe(current);
+    const edited = await run({ name: 'script.apply', script: newScript, update: selected, expectedRevision: revision,
+      planToken: narrow.data.planToken, allowPartialConfirm: true });
+    expect(edited).toMatchObject({ ok: true, data: { changed: true, changedShotIds: [produced!.id] } });
+    expect(editor.getSnapshot()!.project.shots).toEqual(current.shots.map(shot => shot.id === produced!.id
+      ? { ...shot, dialogues: [{ ...line, text: '咱们到站了。' }] } : shot));
+    expect(editor.history.getSnapshot().undoCount).toBe(2);
+    expect(editor.undo()).toBe(true);
+    expect(editor.getSnapshot()!.project.shots).toEqual(current.shots);
     expect(editor.undo()).toBe(true);
     expect(editor.getSnapshot()!.project.shots).toEqual(before.project.shots);
   } finally { editor.clear(); }

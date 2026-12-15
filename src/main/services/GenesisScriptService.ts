@@ -120,6 +120,14 @@ export class GenesisScriptService {
         }
       }
       const scriptSource = request.update && request.project.genesisScriptSources?.find(item => item.id === request.update?.sourceId);
+      // CLI update callers can select preview row keys when asking for a
+      // second, narrower token. When no UI draft identities were supplied,
+      // keep those keys stable for this exact script/provenance/Project.
+      let generatedRow = 0;
+      const updateDraftPrefix = request.update && request.previousDialogueRows === undefined
+        ? createHash('sha256').update(JSON.stringify([request.project.id, request.openInstanceId,
+          request.baseRevision, request.update.sourceId, request.script])).digest('hex')
+        : undefined;
       const baseOptions = {
         previousDialogueRows: request.previousDialogueRows,
         previousDialogueRowsAreMapped: request.previousDialogueRowsAreMapped,
@@ -127,7 +135,9 @@ export class GenesisScriptService {
         speechPace: request.speechPace ?? scriptSource?.speechPace,
         extendShotForPerformance: request.extendShotForPerformance,
         bindSpeakerInstances: true,
-        createDraftRowId: randomUUID,
+        createDraftRowId: updateDraftPrefix
+          ? () => `script-update-${updateDraftPrefix}-${++generatedRow}`
+          : randomUUID,
         overrides: { scene: request.scene, pendingUnvoiced: request.pendingUnvoiced,
           retainInvalidHeaderDrafts: request.retainInvalidHeaderDrafts, audioByDraftRowId: request.audioByDraftRowId,
           dialogueDurationByDraftRowId: request.dialogueDurationByDraftRowId, excludedDirectiveIds: request.excludedDirectiveIds },
