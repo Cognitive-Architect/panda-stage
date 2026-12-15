@@ -381,3 +381,26 @@ describe('EditorProjectStore', () => {
     expect(store.getSnapshot()).toMatchObject({ dirty: false, revision: 4, project: { name: 'Drag Step 2' } });
   });
 });
+
+it('shares untouched validated catalogs across a Shot edit and keeps Undo/Redo atomic', () => {
+  const store = new EditorProjectStore();
+  store.open('D:\\project.pandastage', migrateProject(exampleProject));
+  const before = store.getSnapshot()!;
+  store.editProject(current => ({ ...current, shots: current.shots.map((shot, index) =>
+    index === 0 ? { ...shot, name: 'New shot name' } : shot) }));
+  const edited = store.getSnapshot()!;
+  expect(edited.revision).toBe(before.revision + 1);
+  expect(edited.project.assets).toBe(before.project.assets);
+  expect(edited.project.animations).toBe(before.project.animations);
+  expect(edited.project.characters).toBe(before.project.characters);
+  expect(edited.project.shots[0]?.name).toBe('New shot name');
+  expect(store.undo()).toBe(true);
+  expect(store.getSnapshot()?.project).toBe(before.project);
+  expect(store.redo()).toBe(true);
+  expect(store.getSnapshot()?.project).toBe(edited.project);
+  store.editProject(current => ({ ...current, assets: current.assets.map((asset, index) =>
+    index === 0 ? { ...asset, name: '  Renamed asset  ' } : asset) }));
+  const afterAsset = store.getSnapshot()!.project;
+  expect(afterAsset.assets).not.toBe(edited.project.assets);
+  expect(afterAsset.assets[0]?.name).toBe('Renamed asset');
+});

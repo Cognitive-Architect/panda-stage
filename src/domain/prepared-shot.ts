@@ -138,21 +138,6 @@ function prepareLayerEvents(events: readonly TimelineEvent[]): PreparedLayerEven
   };
 }
 
-/**
- * Projects the formal Project snapshot into ID indexes once per Shot.
- *
- * Structural probe callers may hand in a partial Project that only carries the
- * fields their Shot actually touches, so every collection is treated as
- * optional and degrades to an empty index instead of throwing.
- */
-export function prepareShotLookups(project: Project): PreparedShotLookups {
-  return {
-    characters: new Map((project.characters ?? []).map((entry) => [entry.id, entry])),
-    assets: new Map((project.assets ?? []).map((entry) => [entry.id, entry])),
-    animations: new Map((project.animations ?? []).map((entry) => [entry.id, entry])),
-  };
-}
-
 function scanLookups(project: Project): PreparedShotLookups {
   const lookup = <T extends { id: string }>(rows: readonly T[] | undefined) =>
     ({ get: (id: string) => rows?.find(row => row.id === id) });
@@ -163,14 +148,29 @@ function scanLookups(project: Project): PreparedShotLookups {
   };
 }
 
-const projectLookupCache = new WeakMap<Project, PreparedShotLookups>();
+function sharedCatalogIndex<T extends { id: string }>() {
+  const cache = new WeakMap<readonly T[], ReadonlyMap<string, T>>();
+  const empty = new Map<string, T>();
+  return (rows: readonly T[] | undefined) => {
+    if (!rows) return empty;
+    const hit = cache.get(rows);
+    if (hit) return hit;
+    const index = new Map(rows.map(row => [row.id, row] as const));
+    cache.set(rows, index);
+    return index;
+  };
+}
+const assetsById = sharedCatalogIndex<Project['assets'][number]>();
+const animationsById = sharedCatalogIndex<Project['animations'][number]>();
+const charactersById = sharedCatalogIndex<Project['characters'][number]>();
 
-function lookupsForProject(project: Project): PreparedShotLookups {
-  const cached = projectLookupCache.get(project);
-  if (cached) return cached;
-  const lookups = prepareShotLookups(project);
-  projectLookupCache.set(project, lookups);
-  return lookups;
+/** Weak indexes are shared by immutable catalogs, including across Shot-only revisions. */
+export function prepareShotLookups(project: Project): PreparedShotLookups {
+  return {
+    assets: assetsById(project.assets),
+    animations: animationsById(project.animations),
+    characters: charactersById(project.characters),
+  };
 }
 
 /**
@@ -238,7 +238,7 @@ export function prepareShotCached(project: Project, shot: Shot): PreparedShot {
   }
   const cached = byShot.get(shot);
   if (cached) return cached;
-  const prepared = prepareShot(project, shot, lookupsForProject(project));
+  const prepared = prepareShot(project, shot, prepareShotLookups(project));
   byShot.set(shot, prepared);
   return prepared;
 }

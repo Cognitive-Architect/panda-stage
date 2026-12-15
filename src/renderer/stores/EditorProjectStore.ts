@@ -232,9 +232,19 @@ export class EditorProjectStore {
     }
     const parsedProject = ProjectSchema.parse(rawProject);
     this.assertSameProject(current.project, parsedProject);
+    // Validated immutable catalogs that the domain transform did not replace
+    // keep their original identity across motion-only commits and History.
+    // Changed catalogs and all untrusted data keep the parsed canonical form.
+    const previous = current.project;
+    const canonical = {
+      ...parsedProject,
+      assets: rawProject.assets === previous.assets ? previous.assets : parsedProject.assets,
+      animations: rawProject.animations === previous.animations ? previous.animations : parsedProject.animations,
+      characters: rawProject.characters === previous.characters ? previous.characters : parsedProject.characters,
+    };
     const project = reconcileSharedSceneLocalOverrides(
-      current.project,
-      reconcileFlaGraphicLayerOverrides(current.project, parsedProject),
+      previous,
+      reconcileFlaGraphicLayerOverrides(previous, canonical),
     );
     const nextJson = JSON.stringify(project);
     if (nextJson === (beforeJson ?? JSON.stringify(current.project))) {
