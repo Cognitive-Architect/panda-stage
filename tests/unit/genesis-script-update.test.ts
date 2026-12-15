@@ -1,11 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { ProjectSchema, planScriptPerformance, type Project } from '../../src/domain';
+import { CharacterService, ProjectSchema, planScriptPerformance, type Project } from '../../src/domain';
 import {
   applyGenesisScriptUpdate, captureGenesisScriptSource, planGenesisScriptUpdate,
 } from '../../src/domain/scene/genesisScriptUpdate';
 import { DialogueService } from '../../src/domain/services/DialogueService';
 import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExportShotAtTime';
-import { buildProject } from './domain/testProject';
+import { buildProject, IDS } from './domain/testProject';
 
 const one = `镜头：开场
 背景：背景
@@ -230,4 +230,26 @@ describe('Genesis incremental script generation', () => {
     expect(after.camera?.keys.map(key => [key.timeMs, key.dialogueAnchorId])).toEqual([[250, oldAnchor.id], [1000, oldAnchor.id]]);
     expect(after.dialogueAnchors?.map(anchor => [anchor.id, anchor.dialogueId])).toEqual([[oldAnchor.id, left!.dialogueId]]);
   });
+});
+
+it('does not call a different formal performer a noop when the beat itself is unchanged', () => {
+  const start = new CharacterService().create(buildProject(), { name: '听众', expressions: [{ name: '默认', assetId: IDS.assetChar }] });
+  const script = one.replace('出场：熊猫', '出场：熊猫、听众').replace('偏移=+200ms', '目标=角色1｜偏移=+200ms');
+  const live = ProjectSchema.parse(JSON.parse(JSON.stringify(captureGenesisScriptSource(fresh(start, script)))));
+  const source = live.genesisScriptSources![0]!;
+  const owner = source.shots[0]!;
+  const make = (input: string) => {
+    const desired = fresh(live, input);
+    return planGenesisScriptUpdate(live, desired, {
+      sourceId: source.id, blocks: { 1: owner.shotId },
+      dialogues: Object.fromEntries(owner.dialogues.map((line, index) => [index + 1, line.dialogueId])),
+      performances: { [desired.performances[0]!.directiveId]: owner.performances[0]!.id },
+    });
+  };
+  expect(make(script).rows.find(row => row.kind === 'performance')).toMatchObject({ status: 'noop' });
+  const changed = make(script.replace('目标=角色1', '目标=角色2'));
+  expect(changed.rows.find(row => row.kind === 'performance')).toMatchObject({
+    status: 'conflict', details: [expect.stringContaining('表演目标已改变')],
+  });
+  expect(changed.project).toEqual(live);
 });

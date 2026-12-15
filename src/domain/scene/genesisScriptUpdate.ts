@@ -225,10 +225,12 @@ function patchShot(project: Project, shot: Shot): Project {
 function resolveMappedLayer(temporary: Shot, target: Shot, base: GenesisScriptShotBaseline, from: string | null | undefined) {
   if (from === null || from === undefined) return from;
   const candidate = temporary.layers.find(layer => layer.id === from);
-  if (candidate?.source.kind !== 'character') return undefined;
-  const { characterId } = candidate.source;
-  const generated = target.layers.filter(layer => base.layerIds.includes(layer.id) &&
-    layer.source.kind === 'character' && layer.source.characterId === characterId);
+  const source = candidate?.source;
+  if (source?.kind !== 'character' && source?.kind !== 'asset') return undefined;
+  const generated = target.layers.filter(layer => base.layerIds.includes(layer.id) && layer.id !== target.backgroundLayerId &&
+    (source.kind === 'character'
+      ? layer.source.kind === 'character' && layer.source.characterId === source.characterId
+      : layer.source.kind === 'asset' && layer.source.assetId === source.assetId));
   return generated.length === 1 ? generated[0]!.id : undefined;
 }
 
@@ -730,13 +732,20 @@ export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerforman
         continue;
       }
       if (oldId) claimedPerformances.add(oldId);
-      if (baseRow?.intent === performanceIntent(fresh, row, lineId) &&
+      const currentTarget = shotAt(next, found)!;
+      const mappedTarget = row.cameraKeyTimes?.length ? null : resolveMappedLayer(temporary, currentTarget, shotSource, row.layerId);
+      const stableTarget = mappedTarget !== undefined && mappedTarget === baseRow?.layerId;
+      if (stableTarget && baseRow?.intent === performanceIntent(fresh, row, lineId) &&
         (baseRow.recipeSignature === undefined || baseRow.recipeSignature === recipeSignature(fresh, row))) {
         addRow('noop'); continue;
       }
       if (selected && !selected.has(rowKey)) { addRow('retained'); continue; }
+      if (baseRow && !stableTarget) {
+        addRow('conflict', ['表演目标已改变或无法唯一映射；原表演和手工关键帧不变。请在时间轴移动，或明确新增表演。']);
+        continue;
+      }
       try {
-        const current = shotAt(next, found)!;
+        const current = currentTarget;
         const original = shotAt(project, found)!;
         const currentLine = current.dialogues.find(line => line.id === lineId)!;
         const temporaryLine = temporary.dialogues.find(line => line.id === row.dialogueId)!;
@@ -755,7 +764,7 @@ export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerforman
           addRow(baseRow ? 'update' : 'add', undefined, entry.id, changed.row.anchorCoverage);
           continue;
         }
-        const targetLayer = resolveMappedLayer(temporary, current, shotSource, row.layerId);
+        const targetLayer = mappedTarget;
         if (!targetLayer || current.layers.find(layer => layer.id === targetLayer)?.locked) throw new Error('没有唯一可编辑的原表演图层。');
         if (baseRow && row.recipeId && row.motionKeys?.length) {
           const layer = current.layers.find(item => item.id === targetLayer)!;
