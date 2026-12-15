@@ -26,7 +26,7 @@ import { FlaVideoImportRequestSchema, FlaVideoPreviewRequestSchema } from './fla
 import { FlaFrameSequenceCommitRequestSchema, FlaFrameSequenceRangeSchema } from './fla-frame-sequence-api';
 import { FlaRenderTargetIdSchema, FlaRenderableTargetDirectoryQuerySchema, FlaStaticSnapshotCommitRequestSchema } from './fla-static-snapshot-api';
 import { FlaSoundImportRequestSchema } from './fla-sound-api';
-import { AssetImportErrorSchema } from './asset-import-api';
+import { AssetImportErrorSchema, SelectedSourceVersionSchema } from './asset-import-api';
 import { ProjectNameSchema } from './project-api';
 import { SHOT_MIN_DURATION_MS } from '../domain/constants';
 import { BodyPlacementSchema, CharacterArmChainKindSchema, CharacterArmChainSchema, FacePlacementSchema, CharacterBoneSchema, CharacterFaceGraphicSourceSchema, CharacterPartSchema, CharacterPartTransformSchema, CharacterPartVisualSourceSchema, MouthPoseSetSchema } from '../domain/models/character';
@@ -599,7 +599,7 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('asset.image.read'), ...Scene, assetId: z.uuid(),
     sampleIndex: TimeMsSchema.max(1_000_000).optional() }),
   z.strictObject({ name: z.literal('asset.import'), ...Scene, expectedRevision: TimeMsSchema,
-    paths: z.array(ProjectPathSchema).min(1).max(100) }),
+    paths: z.array(ProjectPathSchema).min(1).max(100), expectedSourceVersion: SelectedSourceVersionSchema.optional() }),
   z.strictObject({ name: z.literal('asset.replacement.plan'), ...AssetReplacementShape }),
   z.strictObject({ name: z.literal('asset.replacement.apply'), ...AssetReplacementShape }),
   assetEditStep.extend({ ...Scene, expectedRevision: TimeMsSchema }),
@@ -986,7 +986,8 @@ export const DesktopAutomationSocketCommandSchema = z.discriminatedUnion('name',
     unitId: FlaGraphicInstanceCommitRequestSchema.shape.plan.shape.unitId.optional() }),
   z.strictObject({ name: z.literal('fla.inspect.parts.cancel'), jobId: z.uuid(), previewId: z.uuid() }),
   z.strictObject({ name: z.literal('fla.inspect.preview.cancel'), jobId: z.uuid(), previewId: z.uuid() }),
-  z.strictObject({ name: z.literal('fla.inspect.start'), sourcePath: ProjectPathSchema.refine(value => /\.fla$/iu.test(value)) }),
+  z.strictObject({ name: z.literal('fla.inspect.start'), sourcePath: ProjectPathSchema.refine(value => /\.fla$/iu.test(value)),
+    expectedSourceVersion: SelectedSourceVersionSchema.optional() }),
   z.strictObject({ name: z.literal('fla.inspect.status'), jobId: z.uuid(),
     offset: TimeMsSchema.max(1_000_000).optional(), limit: z.number().int().min(1).max(100).optional() }),
   z.strictObject({ name: z.literal('fla.inspect.cancel'), jobId: z.uuid() }),

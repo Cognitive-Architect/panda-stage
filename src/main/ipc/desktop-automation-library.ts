@@ -1,4 +1,4 @@
-import type { BigIntStats, Dirent } from 'node:fs';
+import type { Dirent } from 'node:fs';
 import { lstat, mkdtemp, open, readdir, readFile, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -6,6 +6,7 @@ import { declaredMimeTypeForAssetPath } from '../../shared/asset-import-api';
 import type { DesktopAutomationResult, DesktopLibraryCommand } from '../../shared/desktop-automation-api';
 import { MAX_IMAGE_PIXELS, type AudioMetadataProbe } from '../services/AssetMetadataService';
 import { MediaInspectionService } from '../services/MediaInspectionService';
+import { matchesSelectedSource, selectedSourceVersion } from '../services/selected-source-version';
 import type { ThumbnailGenerator } from '../services/ThumbnailService';
 
 type Search = Extract<DesktopLibraryCommand, { name: 'library.search' }>;
@@ -22,8 +23,6 @@ const directoryIndex = new Map<string, { version: string; entries: Dirent[] }>()
 const MAX_INDEX_DIRECTORIES = 256;
 const MAX_INDEX_DIRECTORY_ENTRIES = 2_000;
 const MAX_AUDIO_PREVIEW_BYTES = 1024 * 1024;
-const identity = (file: BigIntStats) => [file.dev, file.ino, file.size, file.mtimeNs, file.ctimeNs]
-  .map(value => value.toString(36)).join(':');
 
 async function indexedEntries(root: string, directory: string): Promise<Dirent[]> {
   const before = await lstat(directory, { bigint: true });
@@ -33,7 +32,7 @@ async function indexedEntries(root: string, directory: string): Promise<Dirent[]
     throw new Error('Directory escapes root or traverses a link.');
   }
   const key = JSON.stringify([root, directory]);
-  const version = identity(before);
+  const version = selectedSourceVersion(before);
   const cached = directoryIndex.get(key);
   directoryIndex.delete(key);
   if (cached?.version === version) {
@@ -42,7 +41,7 @@ async function indexedEntries(root: string, directory: string): Promise<Dirent[]
   }
   const entries = (await readdir(canonical, { withFileTypes: true })).sort((a, b) => compare(a.name, b.name));
   if (entries.length <= MAX_INDEX_DIRECTORY_ENTRIES &&
-      identity(await lstat(directory, { bigint: true })) === version) {
+      selectedSourceVersion(await lstat(directory, { bigint: true })) === version) {
     directoryIndex.set(key, { version, entries });
     while (directoryIndex.size > MAX_INDEX_DIRECTORIES) {
       const oldest = directoryIndex.keys().next().value;
@@ -52,9 +51,9 @@ async function indexedEntries(root: string, directory: string): Promise<Dirent[]
   return entries;
 }
 
-const formalNext = (kind: 'image' | 'audio' | 'fla', source: string) => kind === 'fla'
-  ? { name: 'fla.inspect.start', params: { sourcePath: source } }
-  : { name: 'asset.import', params: { paths: [source] } };
+const formalNext = (kind: 'image' | 'audio' | 'fla', source: string, expectedSourceVersion: string) => kind === 'fla'
+  ? { name: 'fla.inspect.start', params: { sourcePath: source, expectedSourceVersion } }
+  : { name: 'asset.import', params: { paths: [source], expectedSourceVersion } };
 
 function identify(name: string) {
   const extension = path.extname(name).slice(1).toLowerCase();
@@ -119,7 +118,7 @@ export async function searchDesktopLibrary(command: Search, signal: AbortSignal)
         continue;
       }
       const candidate = { root, name, relativePath, sourcePath, kind, extension, bytes: Number(stats.size), modifiedAtMs: Number(stats.mtimeNs) / 1e6,
-        sourceVersion: identity(stats),
+        sourceVersion: selectedSourceVersion(stats),
         preview: kind === 'image' ? 'on-demand' : kind === 'fla' ? 'inspect-first' : 'no-visual-preview',
         inspection: kind === 'fla' ? { status: 'unverified', next: 'fla.inspect.start' } :
           { status: 'unverified', next: 'library.preview' } };
@@ -186,7 +185,7 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
         const before = await lstat(source, { bigint: true });
         if (!isDescendant(root, source) || !before.isFile()) throw new Error('Source is not a contained file.');
         const { kind, mime } = identify(source);
-        const sourceVersion = identity(before);
+        const sourceVersion = selectedSourceVersion(before);
         if (!kind || (command.mode === 'select' && !candidate.expectedSource)) {
           results.push({ ...candidate, status: 'unavailable',
             reason: kind ? 'EXPECTED_SOURCE_REQUIRED' : 'UNSUPPORTED_SOURCE_KIND' });
@@ -196,10 +195,10 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
           results.push({ ...candidate, status: 'unavailable', reason: 'SOURCE_CHANGED' });
           continue;
         }
-        const nextCommand = formalNext(kind, source);
+        const nextCommand = formalNext(kind, source, sourceVersion);
         const assertSameSource = async () => {
           signal.throwIfAborted();
-          if (await realpath(source) !== source || identity(await lstat(source, { bigint: true })) !== sourceVersion) {
+          if (!(await matchesSelectedSource(source, sourceVersion))) {
             throw new Error('Source changed while it was inspected.');
           }
         };
@@ -231,12 +230,12 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
           if (size > 0 && size <= MAX_AUDIO_PREVIEW_BYTES) {
             const file = await open(source, 'r');
             try {
-              if (identity(await file.stat({ bigint: true })) !== sourceVersion) {
+              if (selectedSourceVersion(await file.stat({ bigint: true })) !== sourceVersion) {
                 throw new Error('Audio source changed before read.');
               }
               const bytes = Buffer.alloc(size);
               const { bytesRead } = await file.read(bytes, 0, size, 0);
-              if (bytesRead !== size || identity(await file.stat({ bigint: true })) !== sourceVersion) {
+              if (bytesRead !== size || selectedSourceVersion(await file.stat({ bigint: true })) !== sourceVersion) {
                 throw new Error('Audio source changed during read.');
               }
               audioBase64 = bytes.toString('base64');

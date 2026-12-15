@@ -34,6 +34,7 @@ export const FLA_IMPORT_LIMITS = {
 
 export const FlaImportErrorCodeSchema = z.enum([
   'UNSUPPORTED_FLA_CONTAINER',
+  'SOURCE_CHANGED',
   'ARCHIVE_LIMIT_EXCEEDED',
   'MALFORMED_ARCHIVE',
   'MALFORMED_XFL',

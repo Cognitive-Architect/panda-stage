@@ -24,6 +24,7 @@ import {
   type AssetCopyFileIdentity,
 } from './AssetImportFileSystemService';
 import { HashService } from './HashService';
+import { matchesSelectedSource, SelectedSourceChangedError } from './selected-source-version';
 import {
   MediaInspectionError,
   MediaInspectionService,
@@ -289,6 +290,16 @@ export class AssetImportService {
             let audioProbeSignal: AbortSignal | undefined;
             for (const candidate of request.candidates) {
               const sourceName = this.sourceName(candidate.sourcePath);
+              const version = candidate.expectedSourceVersion;
+              const matchesSelection = () => !version || matchesSelectedSource(candidate.sourcePath, version);
+              const sourceChanged = (): AssetImportResult => ({
+                sourceName, status: 'failed', sha256: null, asset: null, duplicateOfAssetId: null,
+                code: 'ASSET_IMPORT_SOURCE_CHANGED', message: `“${sourceName}”已变化，请重新选中素材后导入。`,
+              });
+              if (!(await matchesSelection())) {
+                results.push(sourceChanged());
+                continue;
+              }
               let inspected: InspectedMedia;
               try {
                 inspected = await this.inspectionService.inspect(
@@ -296,16 +307,21 @@ export class AssetImportService {
                   candidate.declaredMimeType,
                 );
               } catch (error) {
-                results.push(this.inspectionFailure(sourceName, error));
+                results.push(await matchesSelection() ? this.inspectionFailure(sourceName, error) : sourceChanged());
                 continue;
               }
 
               let sha256: string;
               try {
                 sha256 = (
-                  await this.hashService.hashFile(candidate.sourcePath)
+                  await (version ? this.hashService.hashFile(candidate.sourcePath, undefined, version)
+                    : this.hashService.hashFile(candidate.sourcePath))
                 ).hex;
-              } catch {
+              } catch (error) {
+                if (error instanceof SelectedSourceChangedError || !(await matchesSelection())) {
+                  results.push(sourceChanged());
+                  continue;
+                }
                 results.push({
                   sourceName,
                   status: 'failed',
@@ -318,6 +334,13 @@ export class AssetImportService {
                 continue;
               }
 
+              // The existing copy verification compares its bytes to this captured
+              // hash. Check before duplicate reuse too; no transaction should
+              // resolve a selected file to an unrelated existing asset.
+              if (!(await matchesSelection())) {
+                results.push(sourceChanged());
+                continue;
+              }
               const restoreTarget = completion?.restoreAssetId
                 ? baseProject.assets.find(asset => asset.id === completion.restoreAssetId) : undefined;
               if (completion?.restoreAssetId && (!restoreTarget || restoreTarget.sha256 !== sha256 ||
@@ -412,6 +435,10 @@ export class AssetImportService {
                 if (completion) throw new Error('替身图片复制后校验失败。');
                 await this.fileSystem.rollbackImportedFile(targetPath);
                 removePendingFile(pendingFiles, targetPath);
+                if (!(await matchesSelection())) {
+                  results.push(sourceChanged());
+                  continue;
+                }
                 results.push({
                   sourceName,
                   status: 'failed',

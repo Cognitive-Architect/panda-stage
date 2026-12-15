@@ -1008,7 +1008,7 @@ export async function startDesktopAutomation(options: {
       if (command.name === 'fla.inspect.start' || command.name === 'fla.inspect.status' || command.name === 'fla.inspect.cancel') {
         const jobs = options.flaInspection;
         if (!jobs) reply(failure('UNAVAILABLE', 'The formal FLA inspector is unavailable.'));
-        else if (command.name === 'fla.inspect.start') reply(jobs.start(command.sourcePath));
+        else if (command.name === 'fla.inspect.start') reply(jobs.start(command.sourcePath, command.expectedSourceVersion));
         else if (command.name === 'fla.inspect.status') reply(jobs.status(command.jobId, command.offset ?? 0, command.limit ?? 25));
         else reply(jobs.cancel(command.jobId));
         return;

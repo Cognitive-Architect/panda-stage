@@ -82,3 +82,24 @@ it('provides real bounded audio, formal selection, and does not substitute a mod
   expect(await readFile(artPath)).toEqual(art);
   expect(await readFile(audioPath, 'utf8')).toBe('changed');
 });
+
+it('passes selected FLA identity into the existing bounded inspector read', async () => {
+  const { readFlaSourceBytes } = await import('../../src/main/services/fla-import-preflight-service');
+  const { root } = await openLibrary();
+  const source = path.join(root, '猫.fla');
+  const original = await readFile('tests/fixtures/fla-object-motion/OM-2D.fla');
+  await writeFile(source, original);
+  const [found] = await search(root, '猫');
+  const selected = await previewDesktopLibrary({
+    name: 'library.preview', mode: 'select',
+    candidates: [{ root, relativePath: '猫.fla', expectedSource: found!.sourceVersion }],
+  }, undefined, signal());
+  expect(selected).toMatchObject({ ok: true, data: { results: [{ nextCommand: {
+    name: 'fla.inspect.start', params: { sourcePath: source, expectedSourceVersion: found!.sourceVersion },
+  } }] } });
+  const owned = await readFlaSourceBytes(source, signal(), found!.sourceVersion);
+  expect(Buffer.from(owned.bytes)).toEqual(original);
+  await writeFile(source, await readFile('tests/fixtures/fla-object-motion/R06-CHARACTER.fla'));
+  await expect(readFlaSourceBytes(source, signal(), found!.sourceVersion)).rejects.toMatchObject({ code: 'SOURCE_CHANGED' });
+  expect(Buffer.from(owned.bytes)).toEqual(original);
+});
