@@ -193,16 +193,25 @@ export function scanAssetReferences(
     if (character.mode === 'adaptive-parts') {
       character.parts.forEach((part, partIndex) => {
         const visualSource = resolveCharacterPartVisualSource(part);
-        if (visualSource.kind !== 'image' || visualSource.assetId !== assetId) {
-          return;
+        const matchesCurrentVisual = visualSource.kind === 'image' && visualSource.assetId === assetId;
+        if (matchesCurrentVisual) {
+          references.push({
+            kind: 'character-part',
+            path: `characters[${characterIndex}].parts[${partIndex}].${part.visualSource ? 'visualSource.assetId' : 'assetId'}`,
+            label:
+              `Character "${character.name}" Part ` +
+              `${part.displayName ?? part.partId}`,
+          });
         }
-        references.push({
-          kind: 'character-part',
-          path: `characters[${characterIndex}].parts[${partIndex}].${part.visualSource ? 'visualSource.assetId' : 'assetId'}`,
-          label:
-            `Character "${character.name}" Part ` +
-            `${part.displayName ?? part.partId}`,
-        });
+        if (part.autoRigBaseline?.originalAssetId === assetId && !matchesCurrentVisual) {
+          references.push({
+            kind: 'character-part',
+            path: `characters[${characterIndex}].parts[${partIndex}].autoRigBaseline.originalAssetId`,
+            label:
+              `Character "${character.name}" Part ` +
+              `${part.displayName ?? part.partId} (original split asset)`,
+          });
+        }
       });
       (character.expressions ?? []).forEach((expression, expressionIndex) => {
         if (expression.visualSource && resolveCharacterFaceSource(project, expression.visualSource).flaGraphic?.resourceAssetIds.includes(assetId)) {

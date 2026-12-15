@@ -56,6 +56,28 @@ import { decodeImageFileToRgba, writeRgbaToPngFile, type RgbaImageData } from '.
 import { LocalOnnxRuntimeService, type LocalModelStatus, type OnnxPoseCropBounds } from './LocalOnnxRuntimeService';
 import type { AutoRigWorkerTask } from './AutoRigComputeWorker';
 import type { AssetImportCompletion, AssetImportService } from '../AssetImportService';
+import { inspectGenesisAsset } from '../genesis-asset-health';
+
+function sameCropRect(
+  a: SplitPartCropRect | undefined,
+  b: SplitPartCropRect | undefined,
+): boolean {
+  if (!a || !b) return false;
+  return a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
+}
+
+function isImageMappingValidForAsset(
+  mapping: {
+    readonly crop: { readonly width: number; readonly height: number };
+    readonly exportScale: number;
+  },
+  asset: { readonly width: number; readonly height: number },
+): boolean {
+  return (
+    asset.width === Math.round(mapping.crop.width * mapping.exportScale) &&
+    asset.height === Math.round(mapping.crop.height * mapping.exportScale)
+  );
+}
 
 /**
  * Main-process AutoRig Job & Draft Workspace Service (Project AutoRig §4–§6, #1718 R001–R005/R013/R014).
@@ -1189,6 +1211,12 @@ export class AutoRigJobService {
               if (!assetId) continue;
               const partId = randomUUID();
               partIdBySlot.set(part.slot, partId);
+              const initialImageMapping = {
+                sourceWidth: part.crop.width,
+                sourceHeight: part.crop.height,
+                crop: { x: 0, y: 0, width: part.crop.width, height: part.crop.height },
+                exportScale: 1,
+              };
               characterParts.push({
                 partId,
                 source: {
@@ -1197,12 +1225,7 @@ export class AutoRigJobService {
                 },
                 displayName: part.displayName,
                 assetId,
-                imageMapping: {
-                  sourceWidth: part.crop.width,
-                  sourceHeight: part.crop.height,
-                  crop: { x: 0, y: 0, width: part.crop.width, height: part.crop.height },
-                  exportScale: 1,
-                },
+                imageMapping: initialImageMapping,
                 restTransform: part.restTransform,
                 drawOrder: part.drawOrder,
                 visible: true,
@@ -1211,6 +1234,8 @@ export class AutoRigJobService {
                   restTransform: part.restTransform,
                   originalCrop: part.crop,
                   originalRestTransform: part.restTransform,
+                  originalAssetId: assetId,
+                  originalImageMapping: initialImageMapping,
                   ...(draft.sourceAssetId ? { sourceAssetId: draft.sourceAssetId } : {}),
                   slot: part.slot,
                 },
@@ -1379,6 +1404,217 @@ export class AutoRigJobService {
         throw new Error('单部件图片换源仅支持位图图片部件，不支持 FLA Graphic 部件。');
       }
 
+      const previousAssetId = targetPart.visualSource?.kind === 'image'
+        ? targetPart.visualSource.assetId
+        : targetPart.assetId;
+      const partBaselineKey = previousAssetId ? `${input.characterId}:${input.partId}:${previousAssetId}` : undefined;
+
+      // R031: Exact restore from persisted original committed part asset + authentic original geometry/mapping
+      // (survives brand-new drafts with different split params/joints/masks, cold restarts, and asset dedup!).
+      if (input.restoreOriginal && targetPart.autoRigBaseline?.originalAssetId) {
+        const persistedOrigAssetId = targetPart.autoRigBaseline.originalAssetId;
+        const origAsset = input.project.assets.find(
+          (a): a is Extract<Project['assets'][number], { kind: 'image' }> =>
+            a.id === persistedOrigAssetId && a.kind === 'image',
+        );
+        if (!origAsset) {
+          throw new Error(
+            '无法精确恢复原始分件：该部件持久化的原始分件素材已不存在，当前部件保持不变；如需重新生成，请直接执行部件重生成。',
+          );
+        }
+        const assetHealth = await inspectGenesisAsset(input.projectRoot, origAsset);
+        if (assetHealth !== 'ready') {
+          throw new Error(
+            '无法精确恢复原始分件：原始分件素材文件缺失或已损坏，当前部件保持不变；如需重新生成，请直接执行部件重生成。',
+          );
+        }
+
+        const persistedOrigMapping = targetPart.autoRigBaseline.originalImageMapping;
+        const restoredImageMapping =
+          persistedOrigMapping && isImageMappingValidForAsset(persistedOrigMapping, origAsset)
+            ? { ...persistedOrigMapping }
+            : {
+                sourceWidth: origAsset.width,
+                sourceHeight: origAsset.height,
+                crop: { x: 0, y: 0, width: origAsset.width, height: origAsset.height },
+                exportScale: 1,
+              };
+        const restoredCrop: SplitPartCropRect =
+          targetPart.autoRigBaseline.originalCrop ?? {
+            x: 0,
+            y: 0,
+            width: origAsset.width,
+            height: origAsset.height,
+          };
+        const restoredRestTransform =
+          targetPart.autoRigBaseline.originalRestTransform ?? targetPart.restTransform;
+        const restoredSlot = targetPart.autoRigBaseline.slot ?? input.slot;
+
+        const restoreCompletion: AssetImportCompletion = {
+          ...(input.openInstanceId !== undefined ? { openInstanceId: input.openInstanceId } : {}),
+          operationId: input.operationId ?? randomUUID(),
+          imageHashes: new Set(),
+          settleRecoveredSave: (recoveredProject) => {
+            if (input.settleRecoveredSave && input.openInstanceId !== undefined) {
+              return input.settleRecoveredSave(input.projectRoot, recoveredProject, input.baseRevision, input.openInstanceId);
+            }
+            const c = recoveredProject.characters.find((x) => x.id === input.characterId);
+            return Boolean(
+              c?.mode === 'adaptive-parts' &&
+                c.parts.some(
+                  (p) =>
+                    p.partId === input.partId &&
+                    (p.visualSource?.kind === 'image' ? p.visualSource.assetId : p.assetId) === origAsset.id,
+                ),
+            );
+          },
+          apply: (withAssets) => {
+            const liveOrigAsset = withAssets.assets.find(
+              (a): a is Extract<Project['assets'][number], { kind: 'image' }> =>
+                a.id === origAsset.id && a.kind === 'image',
+            );
+            if (!liveOrigAsset) {
+              throw new Error('无法精确恢复原始分件：原始分件素材已不存在，当前部件保持不变。');
+            }
+            const updatedCharacters = withAssets.characters.map((c) => {
+              if (c.id !== input.characterId || c.mode !== 'adaptive-parts') return c;
+              let oldCropForSkin: SplitPartCropRect | null = null;
+              const nextParts = c.parts.map((p) => {
+                if (p.partId !== input.partId) return p;
+                const currentBaseline =
+                  p.autoRigBaseline ??
+                  (partBaselineKey ? draft.effectivePartBaselinesByAssetId?.get(partBaselineKey) : undefined);
+                const baseRest = currentBaseline?.restTransform;
+                const invBaseRest = baseRest ? invertAffineMatrix(baseRest) : null;
+                const preservedRestTransform = invBaseRest
+                  ? multiplyAffineMatrices(
+                      multiplyAffineMatrices(p.restTransform, invBaseRest),
+                      restoredRestTransform,
+                    )
+                  : p.restTransform;
+                oldCropForSkin = currentBaseline?.crop ?? null;
+
+                const nextAutoRigBaseline = {
+                  crop: restoredCrop,
+                  restTransform: restoredRestTransform,
+                  originalCrop: restoredCrop,
+                  originalRestTransform: restoredRestTransform,
+                  originalAssetId: origAsset.id,
+                  originalImageMapping: restoredImageMapping,
+                  ...(p.autoRigBaseline?.sourceAssetId
+                    ? { sourceAssetId: p.autoRigBaseline.sourceAssetId }
+                    : draft.sourceAssetId
+                      ? { sourceAssetId: draft.sourceAssetId }
+                      : {}),
+                  slot: restoredSlot,
+                };
+
+                if (p.visualSource?.kind === 'image') {
+                  return {
+                    ...p,
+                    visualSource: {
+                      kind: 'image' as const,
+                      assetId: origAsset.id,
+                      imageMapping: restoredImageMapping,
+                    },
+                    ...(p.assetId !== undefined ? { assetId: origAsset.id } : {}),
+                    ...(p.imageMapping !== undefined ? { imageMapping: restoredImageMapping } : {}),
+                    restTransform: preservedRestTransform,
+                    autoRigBaseline: nextAutoRigBaseline,
+                  };
+                }
+
+                return {
+                  ...p,
+                  assetId: origAsset.id,
+                  imageMapping: restoredImageMapping,
+                  restTransform: preservedRestTransform,
+                  autoRigBaseline: nextAutoRigBaseline,
+                };
+              });
+
+              const nextBitmapSkins =
+                oldCropForSkin && c.bitmapSkins?.some((s) => s.partId === input.partId)
+                  ? c.bitmapSkins.map((skin) => {
+                      if (skin.partId !== input.partId) return skin;
+                      const oldC = oldCropForSkin!;
+                      if (
+                        oldC.x === restoredCrop.x &&
+                        oldC.y === restoredCrop.y &&
+                        oldC.width === restoredCrop.width &&
+                        oldC.height === restoredCrop.height
+                      ) {
+                        return skin;
+                      }
+                      const dx = oldC.x - restoredCrop.x;
+                      const dy = oldC.y - restoredCrop.y;
+                      return {
+                        ...skin,
+                        vertices: skin.vertices.map((v) => ({
+                          ...v,
+                          u: v.u + dx,
+                          v: v.v + dy,
+                        })),
+                      };
+                    })
+                  : c.bitmapSkins;
+
+              return AdaptivePartsCharacterSchema.parse({
+                ...c,
+                parts: nextParts,
+                ...(nextBitmapSkins ? { bitmapSkins: nextBitmapSkins } : {}),
+              });
+            });
+
+            return ProjectSchema.parse({
+              ...withAssets,
+              updatedAt: new Date().toISOString(),
+              characters: updatedCharacters,
+            });
+          },
+        };
+
+        const restoreOp = await input.assetImportService.importCandidates({
+          projectRoot: input.projectRoot,
+          project: input.project,
+          baseRevision: input.baseRevision,
+          candidates: [],
+        }, restoreCompletion);
+
+        if (!restoreOp.projectChanged) {
+          throw new Error('原始分件恢复事务未提交，已保持当前部件不变。');
+        }
+
+        const latestDraft = this.drafts.get(draft.draftId) ?? draft;
+        const nextBaselines = new Map(latestDraft.effectivePartBaselinesByAssetId ?? []);
+        nextBaselines.set(`${input.characterId}:${input.partId}:${origAsset.id}`, {
+          crop: restoredCrop,
+          restTransform: restoredRestTransform,
+        });
+        nextBaselines.set(origAsset.id, {
+          crop: restoredCrop,
+          restTransform: restoredRestTransform,
+        });
+        this.storeDraft({
+          ...latestDraft,
+          effectivePartBaselinesByAssetId: nextBaselines,
+        });
+
+        const restoreReceipt: AutoRigReplaceSplitPartResult = {
+          project: restoreOp.project,
+          savedRevision: restoreOp.savedRevision,
+          characterId: input.characterId,
+          partId: input.partId,
+          newAssetId: origAsset.id,
+          ...(previousAssetId ? { previousAssetId } : {}),
+          slot: restoredSlot,
+          inpaintedPixelCount: 0,
+          alreadyCommitted: false,
+        };
+        this.recordCommittedReceipt(opKey, restoreReceipt);
+        return restoreReceipt;
+      }
+
       const replaceMaskOps: AutoSplitMaskOperation[] = [
         ...(draft.lastSplitOptions?.maskOperations ?? []),
       ];
@@ -1405,17 +1641,23 @@ export class AutoRigJobService {
 
       let partDraft: AutoSplitPartResult | null = null;
       if (input.restoreOriginal) {
-        if (draft.originalSplitParts?.has(input.slot)) {
-          partDraft = draft.originalSplitParts.get(input.slot)!;
-        } else {
-          // R029: Support clean original restore even in a brand-new draft after cold restart!
-          const freshOriginalSplit = splitCharacterImageIntoParts(
-            draft.sourceRgba!,
-            draft.imageRecognition!.personMask,
-            draft.plannedBones,
+        // R031: Legacy part without persisted `originalAssetId`: only restore from the SAME draft
+        // that actually materialized this character (and whose crop matches any persisted originalCrop).
+        // Never pretend an approximate regeneration from a brand-new draft is an exact restore!
+        const sameDraftOrig =
+          draft.committedCharacterId === input.characterId
+            ? draft.originalSplitParts?.get(input.slot)
+            : undefined;
+        const sameDraftMatchesOriginal =
+          sameDraftOrig &&
+          (!targetPart.autoRigBaseline?.originalCrop ||
+            sameCropRect(sameDraftOrig.crop, targetPart.autoRigBaseline.originalCrop));
+        if (!sameDraftMatchesOriginal) {
+          throw new Error(
+            '无法精确恢复原始分件：当前部件缺少持久化的原始分件引用，无法从新草稿精确还原；当前部件保持不变，如需重新生成请直接执行部件重生成。',
           );
-          partDraft = freshOriginalSplit.parts.find((p) => p.slot === input.slot) ?? null;
         }
+        partDraft = sameDraftOrig;
       } else {
         const baseSplit = draft.splitResult ?? splitCharacterImageIntoParts(
           draft.sourceRgba!,
@@ -1439,10 +1681,6 @@ export class AutoRigJobService {
       try {
         await writeRgbaToPngFile(tmpPath, partDraft.rgba);
         const sha256 = await sha256OfFile(tmpPath);
-        const previousAssetId = targetPart.visualSource?.kind === 'image'
-          ? targetPart.visualSource.assetId
-          : targetPart.assetId;
-        const partBaselineKey = previousAssetId ? `${input.characterId}:${input.partId}:${previousAssetId}` : undefined;
         let committedNewAssetId = '';
 
         const completion: AssetImportCompletion = {
@@ -1535,14 +1773,39 @@ export class AutoRigJobService {
 
                 oldCropForSkin = currentBaseline?.crop ?? null;
 
+                const isUntouchedLegacyPart =
+                  !p.autoRigBaseline ||
+                  (!p.autoRigBaseline.originalAssetId &&
+                    sameCropRect(p.autoRigBaseline.crop, p.autoRigBaseline.originalCrop));
+                const preservedOriginalAssetId =
+                  p.autoRigBaseline?.originalAssetId ??
+                  (isUntouchedLegacyPart && !input.restoreOriginal
+                    ? previousAssetId
+                    : input.restoreOriginal
+                      ? imported.id
+                      : undefined);
+                const preservedOriginalImageMapping =
+                  p.autoRigBaseline?.originalImageMapping ??
+                  (isUntouchedLegacyPart && !input.restoreOriginal
+                    ? prevImgMap
+                    : input.restoreOriginal
+                      ? nextImageMapping
+                      : undefined);
+
                 const nextAutoRigBaseline = {
                   crop: partDraft!.crop,
                   restTransform: partDraft!.restTransform,
                   originalCrop: p.autoRigBaseline?.originalCrop ?? currentBaseline?.crop ?? partDraft!.crop,
                   originalRestTransform:
                     p.autoRigBaseline?.originalRestTransform ?? currentBaseline?.restTransform ?? partDraft!.restTransform,
-                  ...(draft.sourceAssetId ? { sourceAssetId: draft.sourceAssetId } : {}),
-                  slot: partDraft!.slot,
+                  ...(preservedOriginalAssetId ? { originalAssetId: preservedOriginalAssetId } : {}),
+                  ...(preservedOriginalImageMapping ? { originalImageMapping: preservedOriginalImageMapping } : {}),
+                  ...(p.autoRigBaseline?.sourceAssetId
+                    ? { sourceAssetId: p.autoRigBaseline.sourceAssetId }
+                    : draft.sourceAssetId
+                      ? { sourceAssetId: draft.sourceAssetId }
+                      : {}),
+                  slot: p.autoRigBaseline?.slot ?? partDraft!.slot,
                 };
 
                 if (p.visualSource?.kind === 'image') {

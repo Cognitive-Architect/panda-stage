@@ -367,6 +367,10 @@ export const CharacterPartAutoRigBaselineSchema = z
     restTransform: CharacterPartTransformV22Schema,
     originalCrop: PartCropSchema.optional(),
     originalRestTransform: CharacterPartTransformV22Schema.optional(),
+    /** R031: Persisted original committed part image asset ID for exact cross-draft/cold-restart restore. */
+    originalAssetId: IdSchema.optional(),
+    /** R031+R032: Persisted authentic original imageMapping for the original part asset. */
+    originalImageMapping: CharacterPartImageMappingV22Schema.optional(),
     sourceAssetId: IdSchema.optional(),
     slot: CharacterSemanticSlotSchema.optional(),
   })

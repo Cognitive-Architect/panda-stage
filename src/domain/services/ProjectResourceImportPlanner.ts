@@ -2252,11 +2252,24 @@ export function buildImportedProjectCandidate(options: {
                 animationId: remapAnimation(part.visualSource.animationId),
               }
           : undefined;
+        const remappedBaseline = part.autoRigBaseline
+          ? (() => {
+              const { originalAssetId, sourceAssetId, ...restBaseline } = part.autoRigBaseline;
+              const nextOriginalAssetId = originalAssetId ? assetIdMap.get(originalAssetId) : undefined;
+              const nextSourceAssetId = sourceAssetId ? assetIdMap.get(sourceAssetId) : undefined;
+              return {
+                ...restBaseline,
+                ...(nextOriginalAssetId ? { originalAssetId: nextOriginalAssetId } : {}),
+                ...(nextSourceAssetId ? { sourceAssetId: nextSourceAssetId } : {}),
+              };
+            })()
+          : undefined;
         return {
           ...part,
           partId: nextPartId,
           ...(part.assetId ? { assetId: remapAsset(part.assetId) } : {}),
           ...(visualSource ? { visualSource } : {}),
+          ...(remappedBaseline ? { autoRigBaseline: remappedBaseline } : {}),
         };
       });
       const remapPartId = (sourcePartId: string): string => {

@@ -1,4 +1,4 @@
-import { mkdtemp, readdir, rm, writeFile, stat } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, unlink, writeFile, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -8,6 +8,7 @@ import {
   evaluateShotAtTime,
   ProjectSchema,
   resolveLayerVisualParts,
+  scanAssetReferences,
   type AdaptivePartsCharacter,
   type Project,
 } from '../../src/domain';
@@ -1043,5 +1044,321 @@ describe('Project AutoRig Full Disk Lifecycle Integration (V1–V5 + Save/Reopen
         operationId: 'op-r030-reject-fla',
       }),
     ).rejects.toThrow(/FLA Graphic/u);
+  }, 30_000);
+
+  it('R031: restores exact originally committed part asset & geometry across cold restart and divergent new-draft params/edits, protects reference, and rejects missing originals honestly', async () => {
+    const dir = await makeTempDir('panda-autorig-r031-');
+    const projectService = new ProjectService();
+    const created = await projectService.create(path.join(dir, 'r031.pandastage'), {
+      name: 'AutoRig R031 Exact Original Restore Test',
+    });
+
+    const pngPath = path.join(dir, 'hero_r031.png');
+    await writeFile(pngPath, makeSyntheticCharacterPng(240, 320));
+
+    let currentProj = created.project;
+    let currentRev = 0;
+    const importer = new AssetImportService({
+      projectService,
+      getCurrentProjectSnapshot: () => ({ project: currentProj, revision: currentRev }),
+    });
+
+    const imported = await importer.importCandidates({
+      projectRoot: created.projectRoot,
+      project: currentProj,
+      baseRevision: currentRev,
+      candidates: [{ sourcePath: pngPath, declaredMimeType: 'image/png' }],
+    });
+    currentProj = imported.project;
+    currentRev = imported.savedRevision;
+    const sourceAssetId = imported.results[0]!.asset!.id;
+
+    // 1. Materialize original character with NON-DEFAULT split params (`underlapRadiusPx: 14`)
+    const jobService1 = new AutoRigJobService({ disableWorkerThreads: true });
+    const draft1 = await jobService1.prepareImageRig({
+      project: currentProj,
+      projectRoot: created.projectRoot,
+      sourceAssetId,
+      expectedRevision: currentRev,
+      options: { includeSplitPreview: true, splitOptions: { enableInpainting: true, underlapRadiusPx: 14 } },
+    });
+    const splitCommit = await jobService1.materializeSplitDraft({
+      draftId: draft1.draftId,
+      project: currentProj,
+      projectRoot: created.projectRoot,
+      baseRevision: currentRev,
+      assetImportService: importer,
+      characterName: 'R031 精准原件角色',
+      bindSkeleton: true,
+      operationId: 'op-r031-initial-split',
+    });
+    currentProj = splitCommit.project;
+    currentRev = splitCommit.savedRevision;
+
+    const splitChar = currentProj.characters.find((c) => c.id === splitCommit.characterId) as AdaptivePartsCharacter;
+    const armSlot = 'upperArm.R' as const;
+    const armBone = splitChar.bones?.find((b) => b.semanticSlot === armSlot);
+    expect(armBone).toBeDefined();
+    const origArmPart = splitChar.parts.find((p) => p.partId === armBone?.partId)!;
+    const origArmAssetId = origArmPart.assetId!;
+    const origArmAsset = currentProj.assets.find(
+      (a): a is Extract<Project['assets'][number], { kind: 'image' }> => a.id === origArmAssetId && a.kind === 'image',
+    )!;
+    const origArmBytes = await readFile(path.join(created.projectRoot, origArmAsset.relativePath));
+    expect(origArmPart.autoRigBaseline?.originalAssetId).toBe(origArmAssetId);
+    expect(origArmPart.autoRigBaseline?.originalImageMapping).toEqual(origArmPart.imageMapping);
+    const origCrop = origArmPart.autoRigBaseline!.originalCrop!;
+    const origRest = origArmPart.autoRigBaseline!.originalRestTransform!;
+
+    // Apply manual transform (rotation + scale + offset) and attach bitmapSkin
+    const rad = (25 * Math.PI) / 180;
+    const cos = Math.cos(rad) * 1.1;
+    const sin = Math.sin(rad) * 1.1;
+    const manualRest = {
+      a: cos,
+      b: sin,
+      c: -sin,
+      d: cos,
+      tx: origArmPart.restTransform.tx + 32,
+      ty: origArmPart.restTransform.ty - 14,
+    };
+    currentProj = ProjectSchema.parse({
+      ...currentProj,
+      characters: currentProj.characters.map((c) =>
+        c.id !== splitChar.id || c.mode !== 'adaptive-parts'
+          ? c
+          : {
+              ...c,
+              parts: c.parts.map((p) => (p.partId === origArmPart.partId ? { ...p, restTransform: manualRest } : p)),
+            },
+      ),
+    });
+    const skinGen = await jobService1.generateAndAttachBitmapSkin({
+      project: currentProj,
+      projectRoot: created.projectRoot,
+      characterId: splitChar.id,
+      partId: origArmPart.partId,
+    });
+    currentProj = skinGen.project;
+    const skinBefore = (currentProj.characters.find((c) => c.id === splitChar.id) as AdaptivePartsCharacter).bitmapSkins!.find(
+      (s) => s.partId === origArmPart.partId,
+    )!;
+    currentRev += 1;
+    await projectService.save(created.projectRoot, currentProj, currentRev);
+
+    // 2. Replace #1 in Draft #1 -> switches part away from origArmAssetId; referenceScanner MUST still protect origArmAssetId!
+    const rep1 = await jobService1.regenerateAndReplaceSplitPart({
+      draftId: draft1.draftId,
+      project: currentProj,
+      projectRoot: created.projectRoot,
+      baseRevision: currentRev,
+      assetImportService: importer,
+      characterId: splitChar.id,
+      partId: origArmPart.partId,
+      slot: armSlot,
+      splitOptions: { enableInpainting: true, underlapRadiusPx: 4 },
+      operationId: 'op-r031-replace-1',
+    });
+    currentProj = rep1.project;
+    currentRev = rep1.savedRevision;
+    expect(rep1.newAssetId).not.toBe(origArmAssetId);
+    const refsToOrigAfterReplace = scanAssetReferences(currentProj, origArmAssetId);
+    expect(refsToOrigAfterReplace.some((r) => r.path.includes('autoRigBaseline.originalAssetId'))).toBe(true);
+
+    // 3. COLD RESTART: Discard JobService #1 & Draft #1 completely; reopen from disk and build Draft #2
+    //    with DIVERGENT split params (`underlapRadiusPx: 2`) AND edited joints + mask!
+    const reopened = await projectService.open(created.projectRoot);
+    currentProj = reopened.project;
+    const jobService2 = new AutoRigJobService({ disableWorkerThreads: true });
+    const draft2 = await jobService2.prepareImageRig({
+      project: currentProj,
+      projectRoot: created.projectRoot,
+      sourceAssetId,
+      expectedRevision: currentRev,
+      options: { includeSplitPreview: true, splitOptions: { enableInpainting: true, underlapRadiusPx: 2 } },
+    });
+    const draft2ArmBone = draft2.plannedBones.find((b) => b.semanticSlot === armSlot)!;
+    const editedDraft2 = jobService2.editDraft(draft2.draftId, {
+      jointEdits: [
+        {
+          key: draft2ArmBone.key,
+          worldTail: { x: draft2ArmBone.worldTail.x + 18, y: draft2ArmBone.worldTail.y + 12 },
+        },
+      ],
+      splitOptions: {
+        enableInpainting: true,
+        underlapRadiusPx: 2,
+        maskExcludes: {
+          [armSlot]: [{ x: origCrop.x, y: origCrop.y, width: Math.max(8, Math.floor(origCrop.width * 0.3)), height: origCrop.height }],
+        },
+      },
+      recomputeSplit: true,
+    });
+    // Confirm Draft #2's split genuinely differs from the original committed split!
+    const draft2SplitArm = editedDraft2.splitResult?.parts.find((p) => p.slot === armSlot);
+    expect(draft2SplitArm).toBeDefined();
+    expect(draft2SplitArm?.crop).not.toEqual(origCrop);
+
+    // Replace #2 on divergent Draft #2 -> originalAssetId & originalCrop MUST remain untouched!
+    const rep2 = await jobService2.regenerateAndReplaceSplitPart({
+      draftId: draft2.draftId,
+      project: currentProj,
+      projectRoot: created.projectRoot,
+      baseRevision: currentRev,
+      assetImportService: importer,
+      characterId: splitChar.id,
+      partId: origArmPart.partId,
+      slot: armSlot,
+      operationId: 'op-r031-replace-2',
+    });
+    currentProj = rep2.project;
+    currentRev = rep2.savedRevision;
+    const armAfter2 = (currentProj.characters.find((c) => c.id === splitChar.id) as AdaptivePartsCharacter).parts.find(
+      (p) => p.partId === origArmPart.partId,
+    )!;
+    expect(armAfter2.autoRigBaseline?.originalAssetId).toBe(origArmAssetId);
+    expect(armAfter2.autoRigBaseline?.originalCrop).toEqual(origCrop);
+    expect(armAfter2.autoRigBaseline?.originalRestTransform).toEqual(origRest);
+
+    // 4. Stale-revision atomic rollback check on restoreOriginal -> fails cleanly, leaves project untouched!
+    await expect(
+      jobService2.regenerateAndReplaceSplitPart({
+        draftId: draft2.draftId,
+        project: currentProj,
+        projectRoot: created.projectRoot,
+        baseRevision: currentRev - 1,
+        assetImportService: importer,
+        characterId: splitChar.id,
+        partId: origArmPart.partId,
+        slot: armSlot,
+        restoreOriginal: true,
+        operationId: 'op-r031-restore-stale',
+      }),
+    ).rejects.toThrow();
+
+    // 5. Execute restoreOriginal on DIVERGENT Draft #2 -> MUST restore exact original committed asset & geometry!
+    const restored = await jobService2.regenerateAndReplaceSplitPart({
+      draftId: draft2.draftId,
+      project: currentProj,
+      projectRoot: created.projectRoot,
+      baseRevision: currentRev,
+      assetImportService: importer,
+      characterId: splitChar.id,
+      partId: origArmPart.partId,
+      slot: armSlot,
+      restoreOriginal: true,
+      operationId: 'op-r031-restore-exact',
+    });
+    expect(restored.newAssetId).toBe(origArmAssetId);
+    currentProj = restored.project;
+    currentRev = restored.savedRevision;
+
+    const reopenedRestored = await projectService.open(created.projectRoot);
+    const finalChar = reopenedRestored.project.characters.find((c) => c.id === splitChar.id) as AdaptivePartsCharacter;
+    const finalArm = finalChar.parts.find((p) => p.partId === origArmPart.partId)!;
+    const finalSkin = finalChar.bitmapSkins!.find((s) => s.partId === origArmPart.partId)!;
+    const restoredAsset = reopenedRestored.project.assets.find(
+      (a): a is Extract<Project['assets'][number], { kind: 'image' }> => a.id === finalArm.assetId && a.kind === 'image',
+    )!;
+    const restoredBytes = await readFile(path.join(created.projectRoot, restoredAsset.relativePath));
+    expect(finalArm.assetId).toBe(origArmAssetId);
+    expect(Buffer.compare(restoredBytes, origArmBytes)).toBe(0);
+    expect(finalArm.autoRigBaseline?.crop).toEqual(origCrop);
+    expect(finalArm.autoRigBaseline?.restTransform).toEqual(origRest);
+    expect(finalArm.restTransform.a).toBeCloseTo(manualRest.a, 4);
+    expect(finalArm.restTransform.b).toBeCloseTo(manualRest.b, 4);
+    expect(finalArm.restTransform.tx).toBeCloseTo(manualRest.tx, 3);
+    expect(finalArm.restTransform.ty).toBeCloseTo(manualRest.ty, 3);
+    for (let i = 0; i < skinBefore.vertices.length; i += 1) {
+      expect(finalSkin.vertices[i]!.u).toBeCloseTo(skinBefore.vertices[i]!.u, 4);
+      expect(finalSkin.vertices[i]!.v).toBeCloseTo(skinBefore.vertices[i]!.v, 4);
+    }
+    expect(finalSkin.weights).toEqual(skinBefore.weights);
+
+    // 6. Negative path A: Legacy part without persisted originalAssetId in a brand-new draft MUST reject honestly
+    //    instead of faking an approximate regeneration!
+    const projWithoutOrigRef = ProjectSchema.parse({
+      ...currentProj,
+      characters: currentProj.characters.map((c) =>
+        c.id !== splitChar.id || c.mode !== 'adaptive-parts'
+          ? c
+          : {
+              ...c,
+              parts: c.parts.map((p) => {
+                if (p.partId !== origArmPart.partId || !p.autoRigBaseline) return p;
+                const legacyBaseline = { ...p.autoRigBaseline };
+                delete legacyBaseline.originalAssetId;
+                return { ...p, autoRigBaseline: legacyBaseline };
+              }),
+            },
+      ),
+    });
+    currentProj = projWithoutOrigRef;
+    currentRev += 1;
+    await projectService.save(created.projectRoot, currentProj, currentRev);
+    await expect(
+      jobService2.regenerateAndReplaceSplitPart({
+        draftId: draft2.draftId,
+        project: currentProj,
+        projectRoot: created.projectRoot,
+        baseRevision: currentRev,
+        assetImportService: importer,
+        characterId: splitChar.id,
+        partId: origArmPart.partId,
+        slot: armSlot,
+        restoreOriginal: true,
+        operationId: 'op-r031-missing-ref',
+      }),
+    ).rejects.toThrow(/无法精确恢复原始分件/u);
+
+    // 7. Negative path B: Missing/deleted original asset file on disk MUST reject restore honestly,
+    //    leave current part untouched, AND NOT block normal non-restore regeneration!
+    currentProj = reopenedRestored.project;
+    currentRev += 1;
+    await projectService.save(created.projectRoot, currentProj, currentRev);
+    const rep3 = await jobService2.regenerateAndReplaceSplitPart({
+      draftId: draft2.draftId,
+      project: currentProj,
+      projectRoot: created.projectRoot,
+      baseRevision: currentRev,
+      assetImportService: importer,
+      characterId: splitChar.id,
+      partId: origArmPart.partId,
+      slot: armSlot,
+      splitOptions: { enableInpainting: true, underlapRadiusPx: 6 },
+      operationId: 'op-r031-replace-before-delete',
+    });
+    currentProj = rep3.project;
+    currentRev = rep3.savedRevision;
+    await unlink(path.join(created.projectRoot, origArmAsset.relativePath));
+    await expect(
+      jobService2.regenerateAndReplaceSplitPart({
+        draftId: draft2.draftId,
+        project: currentProj,
+        projectRoot: created.projectRoot,
+        baseRevision: currentRev,
+        assetImportService: importer,
+        characterId: splitChar.id,
+        partId: origArmPart.partId,
+        slot: armSlot,
+        restoreOriginal: true,
+        operationId: 'op-r031-missing-file',
+      }),
+    ).rejects.toThrow(/缺失或已损坏/u);
+
+    // Normal non-restore regeneration STILL works cleanly!
+    const repAfterMissingOrig = await jobService2.regenerateAndReplaceSplitPart({
+      draftId: draft2.draftId,
+      project: currentProj,
+      projectRoot: created.projectRoot,
+      baseRevision: currentRev,
+      assetImportService: importer,
+      characterId: splitChar.id,
+      partId: origArmPart.partId,
+      slot: armSlot,
+      splitOptions: { enableInpainting: true, underlapRadiusPx: 8 },
+      operationId: 'op-r031-normal-regen-unblocked',
+    });
+    expect(repAfterMissingOrig.alreadyCommitted).toBe(false);
   }, 30_000);
 });
