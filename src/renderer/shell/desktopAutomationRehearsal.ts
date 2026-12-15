@@ -1,3 +1,4 @@
+import { applyDesktopReusableResource } from './desktopAutomationReusableResource';
 import { prepareDirectorReview } from './desktopAutomationDirector';
 import type { Project } from '../../domain/models/project';
 import { applyRehearsalChanges, rehearsalChanges, type RehearsalChange } from '../../domain/services/RehearsalChanges';
@@ -12,7 +13,7 @@ type Editor = {
   current: { project: Project; revision: number };
   edit: (project: Project, operation: Variant['operations'][number]) => Project;
   preview: (project: Project, shotId: string) => boolean;
-  commit: (project: Project) => number;
+  commit: (project: Project, label?: string) => number;
 };
 
 const sets = new Map<string, Set>();
@@ -117,6 +118,22 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         const revision = rebased.project === editor.current.project ? editor.current.revision : editor.commit(rebased.project);
         return result({ status: 'confirmed', candidateId: candidate.id, revision, changed: revision !== editor.current.revision,
           ...(directorReceipt && revision !== editor.current.revision ? { directorReceipt } : {}) });
+      }
+      case 'extract-motion': {
+        if (action.expectedRevision !== editor.current.revision) return { ok: false, code: 'REVISION_CONFLICT', message: 'Read the current Project revision.' };
+        const candidate = find(action.candidateId);
+        if (!set.shotIds.includes(action.shotId)) return { ok: false, code: 'INVALID_REQUEST', message: 'The Shot is not in this rehearsal.' };
+        const captured = applyDesktopReusableResource(candidate.project, { name: 'recipe.capture-motion', session,
+          expectedRevision: action.expectedRevision, shotId: action.shotId, layerId: action.layerId, title: action.title,
+          startMs: action.startMs, endMs: action.endMs });
+        const recipe = captured.project.actionRecipes?.at(-1);
+        const motion = captured.project.userMotionPresets?.at(-1);
+        if (!recipe || !motion) throw new Error('The candidate did not produce a reusable native motion.');
+        const current = editor.current.project;
+        const revision = editor.commit({ ...current, updatedAt: new Date().toISOString(),
+          actionRecipes: [...(current.actionRecipes ?? []), recipe], userMotionPresets: [...(current.userMotionPresets ?? []), motion],
+        }, '提取排练动作');
+        return result({ status: 'extracted', candidateId: candidate.id, revision, recipeId: recipe.id, presetId: motion.id });
       }
       case 'release':
         if (action.candidateId) set.candidates.delete(action.candidateId);

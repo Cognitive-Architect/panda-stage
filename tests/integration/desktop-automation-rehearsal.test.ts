@@ -56,3 +56,31 @@ it('compares five isolated variants, derives and combines edits, then commits ex
   expect(editorProjectStore.redo()).toBe(true);
   run({ kind: 'release', setId });
 });
+
+it('extracts an unused candidate into a native preset and recipe without applying its performance', () => {
+  const project = buildProject();
+  project.shots[0]!.layers.find(layer => layer.id === IDS.layerChar)!.depth = 0;
+  editorProjectStore.open('unselected-rehearsal.pandastage', project);
+  const session = { sessionId: randomUUID(), projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+  const run = (action: unknown) => {
+    const request = DesktopAutomationRendererRequestSchema.parse({ sessionId: session.sessionId, requestId: randomUUID(),
+      deadlineMs: Date.now() + 5000, appVersion: 'test', command: { name: 'rehearsal', session, action } });
+    const answer = executeDesktopAutomation(request, () => false);
+    if (!answer.ok) throw new Error(answer.message);
+    return answer.data;
+  };
+  const before = editorProjectStore.getSnapshot()!;
+  const start = run({ kind: 'start', goal: '未采用退步', shotIds: [IDS.shot], expectedRevision: before.revision,
+    variants: [{ label: '退一步', operations: [{ name: 'layer.keyframe', shotId: IDS.shot, layerId: IDS.layerChar,
+      edit: { kind: 'upsert', timeMs: 500, values: { 'transform.offsetX': -120 } } }] }] });
+  const [candidate] = start.candidates as Array<{ id: string }>;
+  const extracted = run({ kind: 'extract-motion', setId: start.setId, candidateId: candidate!.id, expectedRevision: before.revision,
+    shotId: IDS.shot, layerId: IDS.layerChar, startMs: 0, endMs: 500, title: '退一步' });
+  const after = editorProjectStore.getSnapshot()!;
+  expect(after.project.shots).toEqual(before.project.shots);
+  expect(after.project.userMotionPresets?.at(-1)).toMatchObject({ id: extracted.presetId, name: '退一步' });
+  expect(after.project.actionRecipes?.at(-1)).toMatchObject({ id: extracted.recipeId, steps: [{ kind: 'motion', presetId: extracted.presetId }] });
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(editorProjectStore.getSnapshot()?.project).toEqual(before.project);
+});
