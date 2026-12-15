@@ -1,5 +1,5 @@
 import type { Project } from '../../domain/models';
-import type { FrozenExportMedia } from './ExportPreparationService';
+import type { FrozenExportInput, FrozenExportMedia } from './ExportPreparationService';
 
 function isFrozenStill(media: FrozenExportMedia | undefined): boolean {
   if (media?.kind !== 'image') return false;
@@ -47,4 +47,33 @@ export function findFrozenStillShots(
     })) still.add(shot.id);
   }
   return still;
+}
+
+/** Project-local visual equivalence, using only authoritative frozen manifest hashes. */
+export function frozenStillKeys(input: FrozenExportInput, eligible: ReadonlySet<string>): ReadonlyMap<string, string> {
+  const { candidate } = input;
+  const { project } = candidate;
+  const keys = new Map<string, string>();
+  if (eligible.size === 0 || !candidate.mediaManifest || !candidate.projectRoot ||
+      project.id !== candidate.projectId || !Number.isSafeInteger(candidate.openInstanceId)) return keys;
+  const manifest = new Map(candidate.mediaManifest.filter(item => item.kind === 'image').map(item => [item.assetId, item]));
+  const assets = new Map(project.assets.map(item => [item.id, item]));
+  for (const shot of project.shots) {
+    if (!eligible.has(shot.id)) continue;
+    const sources = shot.layers.map(({ source }) => {
+      if (source.kind !== 'asset') return null;
+      const item = manifest.get(source.assetId);
+      const asset = assets.get(source.assetId);
+      return item && asset?.kind === 'image' ? [item.sha256, item.mimeType, asset] : null;
+    });
+    if (sources.some(source => source === null)) continue;
+    // Audio clips and output destinations do not affect proven static pixels.
+    // Each new job still muxes, verifies and safely publishes its own output.
+    keys.set(shot.id, JSON.stringify([
+      candidate.projectRoot, candidate.projectId, candidate.openInstanceId,
+      project.width, project.height, candidate.renderSettings, candidate.cameraMode,
+      shot.id, shot.backgroundLayerId, shot.layers, sources,
+    ]));
+  }
+  return keys;
 }

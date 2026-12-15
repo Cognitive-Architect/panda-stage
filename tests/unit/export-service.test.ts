@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { mkdir, mkdtemp, readFile, readdir, rm, rmdir, stat, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -614,7 +615,7 @@ describe('ExportService', () => {
     }
   });
 
-  it('reuses a proven frozen bitmap exposure but keeps CFR and renders every dynamic Shot frame', async () => {
+  it('reuses a published still across tasks, preserving CFR and invalidating changed frozen pixels', async () => {
     const renderer = Object.assign(new MemoryRenderer(), { supportsRawRgba: true });
     renderer.renderFrame = async request => {
       renderer.requests.push(request);
@@ -639,15 +640,35 @@ describe('ExportService', () => {
       kind: 'image', assetId: layer.source.assetId, mimeType: 'image/png',
       bytes: Uint8Array.from(encodeRgbaPng({ width: 2, height: 2, data: new Uint8Array(16) })),
     }] : []);
+    const manifest = (frozenImages: typeof images) => frozenImages.map(item => ({
+      ...item, sha256: createHash('sha256').update(item.bytes).digest('hex'),
+    }));
     const input = { candidate: {
       project: { ...project, shots: [first, second] }, projectRoot: '/project', cameraMode: 'static',
+      projectId: project.id, openInstanceId: 10, mediaManifest: manifest(images),
       renderSettings: configureFormalOutput({ ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width: 2, height: 2, audio: false }, 'mp4'),
       outputIntent: { targetPath: '/output.mp4', overwriteApproved: false },
     }, media: images } as unknown as FrozenExportInput;
-    const result = await new ExportService(renderer, fs, media).startFormalExport(input, async () => undefined).completion;
+    const service = new ExportService(renderer, fs, media);
+    const result = await service.startFormalExport(input, async () => undefined).completion;
     expect(renderer.requests.map(r => r.frameIndex)).toEqual([0, 3, 4, 5]);
     expect(result).toMatchObject({ completedFrames: 6, render: { reusedVisualFrames: 2 } });
     expect(output.filter((_, i) => i % 16 === 0)).toEqual([1, 1, 1, 4, 5, 6]);
+
+    const repeat = (name: string, sources = images) => service.startFormalExport({ media: sources,
+      candidate: { ...input.candidate, revision: 2, mediaManifest: manifest(sources),
+        project: { ...project, shots: [first, { ...second, name: 'Edited second shot' }] },
+        outputIntent: { ...input.candidate.outputIntent, targetPath: name } },
+    } as unknown as FrozenExportInput, async () => undefined).completion;
+    renderer.requests.length = 0;
+    expect(await repeat('/second.mp4')).toMatchObject({ completedFrames: 6, render: { reusedVisualFrames: 3 } });
+    expect(renderer.requests.map(r => r.frameIndex)).toEqual([3, 4, 5]);
+    const changed = images.map(item => item.assetId === images[0]?.assetId ? {
+      ...item, bytes: Uint8Array.from(encodeRgbaPng({ width: 2, height: 2, data: new Uint8Array(16).fill(255) })),
+    } : item);
+    renderer.requests.length = 0;
+    await repeat('/third.mp4', changed);
+    expect(renderer.requests.map(r => r.frameIndex)).toEqual([0, 3, 4, 5]);
   });
 
   it('bounds the raw sink at two 720p frames while consuming in capture order', async () => {
@@ -694,6 +715,33 @@ describe('ExportService', () => {
     const result = await job.completion;
     expect(received).toEqual([1, 2, 3]);
     expect(result.render.peakPendingWrites).toBe(2);
+  });
+
+  it('releases the single formal renderer before software encoding and does not cancel another capture', async () => {
+    const renderer = new MemoryRenderer();
+    const fs = new MemoryFileSystem();
+    const media = new MemoryMediaAdapter(fs);
+    media.blockEncode = true;
+    let encoding!: () => void;
+    const encodingStarted = new Promise<void>(resolve => { encoding = resolve; });
+    media.encodeStarted = encoding;
+    const service = new ExportService(renderer, fs, media);
+    const input = { candidate: {
+      project: { shots: [{ id: '50000000-0000-4000-8000-000000000031', durationMs: 80, audioClips: [] }] },
+      projectRoot: '/project', cameraMode: 'static', renderSettings: freezeMp4OutputProfile(),
+      outputIntent: { targetPath: '/output.mp4', overwriteApproved: false },
+    }, media: [] } as unknown as FrozenExportInput;
+    const job = service.startFormalExport(input, async () => undefined);
+    const failed = expect(job.completion).rejects.toThrow(/取消/);
+    expect(service.reservesFrameRenderer()).toBe(true);
+    await encodingStarted;
+    expect(service.getActiveJobId()).toBe(job.jobId);
+    expect(service.reservesFrameRenderer()).toBe(false);
+    expect(renderer.releasedJobs).toEqual([job.jobId]);
+    expect(service.cancelJob(job.jobId)).toBe(true);
+    await failed;
+    expect(renderer.cancelledJobs).toEqual([]);
+    expect(renderer.releasedJobs).toEqual([job.jobId]);
   });
 
   it('starts staging independently and cleans it when hidden renderer setup rejects', async () => {

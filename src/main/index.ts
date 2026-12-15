@@ -93,6 +93,7 @@ import { createFlaStaticSnapshotBitmapMediaLookup } from './services/fla-static-
 let mainWindow: BrowserWindow | null = null;
 const hiddenWindowManager = new HiddenWindowManager();
 let exportService: ExportService | null = null;
+let frameObservationJobs: ReturnType<typeof createDesktopFrameObservationJobs> | null = null;
 let exportPreparationService: ExportPreparationService | null = null;
 let exportFileSystem: FileSystemService | null = null;
 const formalOutputNameSeries = new FormalOutputNameSeriesService();
@@ -315,6 +316,12 @@ async function initialize(): Promise<void> {
     exportFileSystem,
     ffmpegAdapter,
   );
+  frameObservationJobs = createDesktopFrameObservationJobs(
+    new ExportService(hiddenWindowManager, exportFileSystem, ffmpegAdapter),
+    projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null,
+    app.getPath('temp'),
+    () => !exportService?.reservesFrameRenderer(),
+  );
   exportService.subscribe((update) => {
     const window = mainWindow;
     if (window && !window.isDestroyed()) {
@@ -333,6 +340,9 @@ async function initialize(): Promise<void> {
     );
     let handle;
     try {
+      if (frameObservationJobs?.hasActiveCapture()) {
+        throw new Error('正式取帧正在使用渲染器，请在取帧结束后再导出。');
+      }
       const assertTarget = () => preparation.assertOutputTargetUnchanged(request.snapshotId);
       handle = input.candidate.pngSequence ? exportService.startPngSequenceExport(input, assertTarget)
         : exportService.startFormalExport(input, assertTarget);
@@ -1031,8 +1041,7 @@ async function initialize(): Promise<void> {
           store: flaFrameSequenceService,
           render: renderFlaFrameSequence.bind(null, { sequenceService: flaFrameSequenceService, sourceLookup: flaSessionSourceLookup }),
         } : undefined, flaEmbeddedVideoService ?? undefined),
-      frameObservation: createDesktopFrameObservationJobs(exportService,
-        projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null, app.getPath('temp')),
+      frameObservation: frameObservationJobs ?? undefined,
       exportJobs: createDesktopExportJobs(exportPreparationService, exportService, startFormalExport,
         projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null, projectService),
       selectResourceSource: createDesktopAutomationResourceSource(projectResourceImportService,
@@ -1091,6 +1100,8 @@ app.on('before-quit', (event) => {
 app.on('will-quit', () => {
   stopDesktopAutomation?.();
   stopDesktopAutomation = null;
+  frameObservationJobs?.cancelActiveCapture();
+  frameObservationJobs = null;
   exportService?.cancelActiveJob();
   for (const failure of exportPreparationService?.disposeSync() ?? []) {
     console.error(

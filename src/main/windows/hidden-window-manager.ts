@@ -176,11 +176,11 @@ export class HiddenWindowManager {
     this.windowPngMode = pngMode;
 
     window.once('closed', () => {
-      if (this.window === window) {
-        this.window = null;
-        this.windowDrawMode = null;
-        this.windowPngMode = null;
-      }
+      if (this.window !== window) return;
+      this.window = null;
+      this.windowDrawMode = null;
+      this.windowPngMode = null;
+      this.loadedJobId = null;
       this.rejectReady(new Error('Hidden window closed before ready.'));
       this.rejectPendingRequests(
         new Error('Hidden window closed during frame export.'),
@@ -218,7 +218,7 @@ export class HiddenWindowManager {
       return window;
     } catch (error) {
       void readyPromise.catch(() => undefined);
-      this.close();
+      if (this.window === window) this.close();
       throw error;
     }
   }

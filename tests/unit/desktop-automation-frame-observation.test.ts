@@ -35,7 +35,7 @@ async function fixture(run: (setup: {
   result(targetJobId?: string): Promise<Record<string, unknown>>;
   moveControl(x: number): void;
   readProject(): Project;
-}) => Promise<void>, authored = false, animated = false) {
+}) => Promise<void>, authored = false, animated = false, canLeaseRenderer = () => true) {
   const root = await mkdtemp(path.join(tmpdir(), 'panda-observe-test-'));
   const base = buildProject();
   const original = { ...base.shots[0]!, backgroundLayerId: null, layers: [] };
@@ -87,7 +87,7 @@ async function fixture(run: (setup: {
   };
   const exporter = new ExportService(renderer, new FileSystemService(path.join(root, 'native')));
   const observation = createDesktopFrameObservationJobs(exporter, candidateRoot => candidateRoot !== root ? null
-    : { project, revision, dirty: true, openInstanceId: 1 }, root);
+    : { project, revision, dirty: true, openInstanceId: 1 }, root, canLeaseRenderer);
   const request: DesktopFrameObservationCommand = {
     name: 'observe.frames', jobId, shotId: secondShotId, expectedRevision: 8,
     session: { sessionId: IDS.project, projectId: project.id, instanceId: 1 },
@@ -117,6 +117,20 @@ async function fixture(run: (setup: {
 }
 
 describe('formal desktop frame observation', () => {
+  it('takes the existing renderer once background media work no longer reserves it', async () => {
+    let reservedByExport = true;
+    await fixture(async ({ observation, request, root, result, renders }) => {
+      expect(observation.request(request, root)).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+      expect(observation.hasActiveCapture()).toBe(false);
+      reservedByExport = false;
+      expect(data(observation.request(request, root))).toMatchObject({ status: 'running' });
+      expect(observation.hasActiveCapture()).toBe(true);
+      expect(await result()).toMatchObject({ status: 'completed', completedFrames: 2 });
+      expect(renders.map(frame => frame.shotLocalTimeMs)).toEqual([42, 1251]);
+      expect(observation.hasActiveCapture()).toBe(false);
+    }, false, false, () => !reservedByExport);
+  });
+
   it('loads one frozen formal renderer and publishes exact shot-local samples alongside projected state', async () => {
     await fixture(async ({ request, root, observation, renders, loads, releaseJob, result }) => {
       expect(DesktopAutomationSocketCommandSchema.safeParse(request).success).toBe(true);

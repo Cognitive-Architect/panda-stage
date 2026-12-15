@@ -236,7 +236,8 @@ async function clearObservation(job: Job): Promise<void> {
 }
 
 /** A short CLI receipt around the existing trusted frozen export and formal hidden PNG pipeline. */
-export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSnapshot: GetSnapshot, tempDirectory = tmpdir()) {
+export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSnapshot: GetSnapshot, tempDirectory = tmpdir(),
+  canLeaseRenderer = () => true) {
   // Separate single-use output selection; ordinary GUI and explicit CLI export candidates are not invalidated.
   const preparation = new ExportPreparationService({
     getCurrentProjectSnapshot: root => {
@@ -387,7 +388,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     if (geometryOnly && (cmd.region || cmd.output || cmd.compareToJobId)) {
       return fail('INVALID_REQUEST', 'Geometry observation has no pixels, output settings, crop, or image comparison.');
     }
-    if (!geometryOnly && (active || exporter.getActiveJobId())) {
+    if (!geometryOnly && (active || exporter.getActiveJobId() || !canLeaseRenderer())) {
       return fail('UNAVAILABLE', 'The formal renderer is busy. Try again when the active task has settled.');
     }
     const snapshot = saved?.snapshot ?? getSnapshot(projectRoot);
@@ -500,6 +501,13 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       return before && after ? { shotId: job.shotId, shotTimeMs, before, after } : undefined;
     },
     has(jobId: string): boolean { return jobs.has(jobId); },
+    hasActiveCapture(): boolean { return active !== undefined; },
+    cancelActiveCapture(): void {
+      if (!active) return;
+      active.cancelling = true;
+      if (active.nativeJobId) exporter.cancelJob(active.nativeJobId);
+      else preparation.cancel(active.id);
+    },
     /** Main-only lifecycle join; it does not change the CLI polling contract. */
     whenSettled(jobId: string): Promise<void> | undefined { return jobs.get(jobId)?.completion; },
     request,

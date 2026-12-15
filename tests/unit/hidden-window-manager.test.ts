@@ -14,6 +14,7 @@ const { FakeBrowserWindow } = vi.hoisted(() => {
     };
 
     private destroyed = false;
+    deferCloseEvent = false;
     private readonly listeners = new Map<string, () => void>();
 
     constructor() {
@@ -38,6 +39,10 @@ const { FakeBrowserWindow } = vi.hoisted(() => {
 
     destroy(): void {
       this.destroyed = true;
+      if (!this.deferCloseEvent) this.emitClosed();
+    }
+
+    emitClosed(): void {
       this.listeners.get('closed')?.();
     }
   }
@@ -108,6 +113,22 @@ describe('HiddenWindowManager frame failure correlation', () => {
     });
     manager.releaseJob();
     vi.useRealTimers();
+  });
+
+  it('does not reject the next observation handshake when an earlier window closes late', async () => {
+    const manager = new HiddenWindowManager();
+    const exporting = manager.prepareJob('formal');
+    manager.markReady(42);
+    await exporting;
+    const oldWindow = FakeBrowserWindow.instances[0]!;
+    oldWindow.deferCloseEvent = true;
+    manager.releaseJob();
+
+    const observing = manager.prepareJob('formal');
+    oldWindow.emitClosed();
+    manager.markReady(42);
+    await expect(observing).resolves.toBeUndefined();
+    manager.releaseJob();
   });
 
   it('does not treat ordinary cancellation as a draw or PNG timeout', async () => {

@@ -1,6 +1,6 @@
 import { ExportReplacementRecoveryError } from './FileSystemService';
 import { readFrozenMediaBytes } from './ExportPreparationService';
-import { findFrozenStillShots } from './export-still-shot';
+import { findFrozenStillShots, frozenStillKeys } from './export-still-shot';
 import { PassThrough, type Readable } from 'node:stream';
 import { randomUUID } from 'node:crypto';
 import { copyFile, link, lstat, mkdir, mkdtemp, open, opendir, rename, rm, rmdir, unlink, writeFile } from 'node:fs/promises';
@@ -186,6 +186,7 @@ interface ActiveJob {
   jobId: string;
   controller: AbortController;
   acceptsCancellation: boolean;
+  frameRendererReleased?: true;
   completion?: Promise<unknown>;
 }
 
@@ -219,6 +220,9 @@ export class ExportService {
   private readonly completedOutputPaths = new Map<string, string>();
   private readonly listeners = new Set<JobListener>();
   private activeJob: ActiveJob | null = null;
+  // One verified raster, not a cache of full clips or source assets.
+  private lastPublishedStill?: { key: string; bytes: Uint8Array };
+
 
   constructor(
     private readonly renderer: FrameRenderer,
@@ -236,6 +240,11 @@ export class ExportService {
       this.activeJob.acceptsCancellation &&
       !this.activeJob.controller.signal.aborted
     );
+  }
+
+  /** The job may still be muxing, verifying or publishing after rendering ends. */
+  reservesFrameRenderer(): boolean {
+    return Boolean(this.activeJob && !this.activeJob.frameRendererReleased);
   }
 
   async waitForJob(jobId: string): Promise<void> {
@@ -285,7 +294,7 @@ export class ExportService {
     record.status = 'cancelling';
     this.emit(record);
     active.controller.abort();
-    this.renderer.cancelJob(jobId);
+    if (!active.frameRendererReleased) this.renderer.cancelJob(jobId);
     return true;
   }
 
@@ -1319,6 +1328,8 @@ export class ExportService {
       const renderDirectory = jobDirectory;
       const frozenStillShots = rgbaAttemptId && input.candidate.cameraMode === 'static'
         ? findFrozenStillShots(range ? { shots: range.shots } : project, input.media) : undefined;
+      const stillKeys = frozenStillShots ? frozenStillKeys(input, frozenStillShots) : undefined;
+      let capturedStill: { key: string; bytes: Uint8Array } | undefined;
       const renderAttempt = () => this.renderFrames(
         active,
         record,
@@ -1349,6 +1360,14 @@ export class ExportService {
           maxPendingWrites: pipe ? (rgbaAttemptId && rgbaFrameBytes * 2 <= MAX_RAW_EXPORT_FRAME_BYTES ? 2 : 1) : MAX_PENDING_FRAMES,
           rgbaAttemptId,
           frozenStillShots: rgbaAttemptId ? frozenStillShots : undefined,
+          readStill: rgbaAttemptId && stillKeys?.size ? (shotId) => {
+            const entry = this.lastPublishedStill;
+            return entry && entry.key === stillKeys.get(shotId) ? entry.bytes : undefined;
+          } : undefined,
+          retainStill: rgbaAttemptId && stillKeys?.size ? (shotId, bytes) => {
+            const key = stillKeys.get(shotId);
+            if (key !== undefined) capturedStill = { key, bytes };
+          } : undefined,
           trace,
           write: (fileName, bytes) => pipe
             ? new Promise<void>((resolve, reject) => {
@@ -1389,6 +1408,7 @@ export class ExportService {
           this.throwIfCancelled(active);
         }
         rgbaAttemptId = undefined;
+        capturedStill = undefined;
         pipe = undefined;
         pipeCompletion = undefined;
         record.completedFrames = 0;
@@ -1401,6 +1421,11 @@ export class ExportService {
         record.phase = 'encoding';
         this.emit(record);
       }
+      // No remaining branch can restart capture. A short observation can
+      // now lease the same renderer while the independent media work settles.
+      this.renderer.releaseJob?.(active.jobId);
+      rendererPrepared = false;
+      active.frameRendererReleased = true;
       if (!pipe) {
         await adapter.encodePngSequence(
           { framesDirectory: jobDirectory, outputPath: silentVideoPath, fps: settings.fps,
@@ -1462,6 +1487,7 @@ export class ExportService {
       }
       finalOutputStagingPath = null;
       mark('cleanupAndPublishMs');
+      if (capturedStill) this.lastPublishedStill = capturedStill;
       if (trace) console.info('PANDA_STAGE_O1_EXPORT ' + JSON.stringify({
         jobId: active.jobId, attemptId: record.attemptId, snapshotId: record.snapshotId,
         framePayload: rgbaAttemptId ? 'rgba8' : 'png',
@@ -1718,6 +1744,8 @@ export class ExportService {
       outputLayerId?: string;
       rgbaAttemptId?: string;
       frozenStillShots?: ReadonlySet<string>;
+      readStill?: (shotId: string) => Uint8Array | undefined;
+      retainStill?: (shotId: string, bytes: Uint8Array) => void;
       trace?: boolean;
       write: (fileName: string, bytes: Uint8Array) => Promise<void> },
     formalVideoSupply?: ExportVideoFrameSupply,
@@ -1814,6 +1842,10 @@ export class ExportService {
           ...videoUpdate,
         };
         let frameBytes: Uint8Array;
+        if (request.shotId && request.shotId !== previousStill?.shotId && schedule?.readStill) {
+          const bytes = schedule.readStill(request.shotId);
+          if (bytes) previousStill = { shotId: request.shotId, bytes };
+        }
         if (previousStill && previousStill.shotId === request.shotId) {
           // Reuse only bytes: the scheduled frame and CFR slot remain unique.
           frameBytes = previousStill.bytes;
@@ -1854,6 +1886,7 @@ export class ExportService {
           if (timing) timing.renderedPayloadBytes += frameBytes.byteLength;
           if (schedule?.rgbaAttemptId && request.shotId && schedule.frozenStillShots?.has(request.shotId)) {
             previousStill = { shotId: request.shotId, bytes: frameBytes };
+            schedule.retainStill?.(request.shotId, frameBytes);
           }
         }
 
