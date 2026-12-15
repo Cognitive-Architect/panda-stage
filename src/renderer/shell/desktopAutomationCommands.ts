@@ -696,6 +696,9 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         shortened: (actionOutcome?.coveredDurationMs ?? (plan.endMs - plan.startMs)) < plan.intent.endMs - plan.intent.startMs,
         ...(plan.actionBinding ? { actionBinding: plan.actionBinding, actionOutcome } : {}) });
     }
+    if ((command.name === 'script.plan' || command.name === 'script.apply') && command.sharedBackground) {
+      return fail('UNAVAILABLE', 'Shared background production requires the formal desktop Genesis transaction.');
+    }
     if (command.name === 'script.plan') {
       const plan = buildScriptPlanFromCommand(current.project, command);
       return outcome(current.revision, { command: command.name, ...summarizeScriptPlan(plan, command.includeBindings ? current.project : undefined) });

@@ -12,7 +12,7 @@ import { CreativeIntentSourceSchema } from './creative-intent-source';
 import { GenesisCompletionChoiceSchema } from './genesis-completion-api';
 import { GenesisVisualEditSchema } from './genesis-visual-api';
 import { CharacterAppearanceShape } from './character-appearance-api';
-import { GenesisSceneOverridesSchema, GenesisScriptUpdateRequestSchema } from './genesis-script-api';
+import { GenesisSceneOverridesSchema, GenesisScriptUpdateRequestSchema, GenesisSharedBackgroundSchema } from './genesis-script-api';
 import { DesktopScriptInputSchema, ProductionScriptSchema } from './structured-script-input';
 import { z } from 'zod';
 import { ProjectResourceImportRecoverySchema, ProjectResourceImportSelectionSchema, ProjectResourceImportReuseChoiceSchema } from './project-resource-import-api';
@@ -104,6 +104,7 @@ const ScriptCommandShape = {
   defaultDurationMs: z.number().int().positive().optional(),
   scene: GenesisSceneOverridesSchema.optional(),
   update: GenesisScriptUpdateRequestSchema.optional(),
+  sharedBackground: GenesisSharedBackgroundSchema.optional(),
 };
 const GraphicNodePathSchema = z.array(z.string().trim().min(1).max(1_000)).min(1).max(FLA_GRAPHIC_STRUCTURE_MAX_DEPTH);
 const GraphicNodeTargetShape = { frameOrdinal: TimeMsSchema, nodePath: GraphicNodePathSchema };

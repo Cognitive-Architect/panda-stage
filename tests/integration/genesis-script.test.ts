@@ -823,3 +823,39 @@ it('retains a detached production receipt across CLI processes without running t
     expect(requests).toHaveLength(settledCount + 1);
   } finally { close(); editor.clear(); }
 });
+
+it('saves a shared background for explicitly selected new shots without rebuilding their layers', async () => {
+  const { editor, scripts, root, sync, capture } = await harness();
+  const before = editor.getSnapshot()!;
+  const controller = new GenesisActorCreationController(editor);
+  const script = [
+    '镜头：舞台一\n背景：排练室\n出场：甲[整图]',
+    '镜头：舞台二\n背景：排练室\n出场：乙[整图]',
+    '镜头：外景\n背景：草地',
+  ].join('\n---\n');
+  expect(scripts.plan({ ...capture(), script, sharedBackground: { name: '场景', blocks: [1, 3] } }))
+    .toMatchObject({ ok: false, message: expect.stringContaining('同一图片背景') });
+  const planned = scripts.plan({ ...capture(), script, sharedBackground: { name: '场景', blocks: [1, 2] } });
+  if (!planned.ok) throw Error(planned.message);
+  expect(planned.sharedBackground).toMatchObject({ name: '场景', shotIds: planned.plan.createdShotIds.slice(0, 2) });
+  expect(await readdir(path.join(root, 'assets'))).toEqual([]);
+  const result = await controller.startScript({ ...capture(), script, token: planned.token, allowPartialConfirm: false },
+    sync, input => scripts.commit(input), '生成共享背景', () => true);
+  if (!result.ok) throw Error(result.message);
+  const saved = editor.getSnapshot()!.project;
+  expect(saved.sharedScenes).toHaveLength(1);
+  const scene = saved.sharedScenes![0]!;
+  expect(scene).toMatchObject({ name: '场景', members: [{ role: 'background' }] });
+  expect(saved.shots[0]!.sharedSceneLink?.sharedSceneId).toBe(scene.id);
+  expect(saved.shots[1]!.sharedSceneLink?.sharedSceneId).toBe(scene.id);
+  expect(saved.shots[2]!.sharedSceneLink).toBeUndefined();
+  for (const shot of saved.shots.slice(0, 2)) {
+    expect(shot.sharedSceneLink?.memberLayerIds[scene.members[0]!.memberId]).toBe(shot.backgroundLayerId);
+    expect(shot.layers.filter(layer => layer.id === shot.backgroundLayerId)).toHaveLength(1);
+    expect(shot.layers.map(layer => layer.id)).toEqual(planned.plan.candidateProject?.shots.find(candidate => candidate.id === shot.id)?.layers.map(layer => layer.id));
+  }
+  expect(JSON.parse(await readFile(path.join(root, 'project.json'), 'utf8')).sharedScenes).toEqual(saved.sharedScenes);
+  expect(editor.history.getSnapshot().undoCount).toBe(1);
+  expect(editor.undo()).toBe(true);
+  expect(editor.getSnapshot()!.project).toEqual(before.project);
+});

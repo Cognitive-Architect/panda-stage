@@ -34,7 +34,7 @@ export async function executeGenesisScriptCommand(
       ...capture, script: command.script, scene: command.scene, defaultDurationMs: command.defaultDurationMs,
       speechPace: command.speechPace, extendShotForPerformance: command.extendShotForPerformance,
       audioByOrdinal: command.audioByOrdinal, dialogueDurationByOrdinal: command.dialogueDurationByOrdinal,
-      excludedDirectiveIds: command.excludedDirectiveIds, update: command.update,
+      excludedDirectiveIds: command.excludedDirectiveIds, update: command.update, sharedBackground: command.sharedBackground,
     });
     if (expired()) return fail('TIMEOUT', 'The desktop command expired.');
     if (editorProjectStore.getProjectInstanceId() !== instanceId) {
@@ -47,6 +47,7 @@ export async function executeGenesisScriptCommand(
     if (planned && !planned.ok) return fail('COMMAND_FAILED', planned.message);
     if (command.name === 'script.plan' && planned?.ok) {
       return { ok: true, data: { command: command.name, planToken: planned.token,
+        ...(planned.sharedBackground ? { sharedBackground: planned.sharedBackground } : {}),
         ...(planned.update ? { update: planned.update } : summarizeScriptPlan(planned.plan, command.includeBindings ? before.project : undefined)), changed: false, revision: before.revision, dirty: before.dirty } };
     }
     if (command.name !== 'script.apply' || (!existing && !planned?.ok)) return fail('COMMAND_FAILED', 'No valid script plan.');
@@ -54,14 +55,18 @@ export async function executeGenesisScriptCommand(
       'Editor became busy or automation paused while planning. Apply again when idle.');
     const result = await actions.commit({
       ...capture, token: existing ?? (planned?.ok ? planned.token : ''),
-      script: command.script, allowPartialConfirm: command.allowPartialConfirm ?? false, updateSourceId: command.update?.sourceId,
+      script: command.script, allowPartialConfirm: command.allowPartialConfirm ?? false, updateSourceId: command.update?.sourceId, sharedBackground: command.sharedBackground,
     }, command.update ? '增量更新剧本' : '剧本布景生成', firstShotId => {
       shotStore.select(firstShotId);
       return true;
     });
     if (!result.ok) return { ok: false, code: 'COMMAND_FAILED', message: result.message,
       ...(result.uncertain ? { outcomeUnknown: true } : {}) };
-    return { ok: true, data: { command: command.name, ...(planned?.ok ? planned.update ? { update: planned.update } : summarizeScriptPlan(planned.plan, command.includeBindings ? before.project : undefined) : {}),
+    const created = new Set(result.createdShotIds);
+    const sharedSceneIds = [...new Set(result.project.shots.flatMap(shot =>
+      created.has(shot.id) && shot.sharedSceneLink ? [shot.sharedSceneLink.sharedSceneId] : []))];
+    return { ok: true, data: { command: command.name, ...(sharedSceneIds.length ? { sharedSceneIds } : {}),
+      ...(planned?.ok ? planned.update ? { update: planned.update } : summarizeScriptPlan(planned.plan, command.includeBindings ? before.project : undefined) : {}),
       firstShotId: result.firstShotId, createdShotIds: result.createdShotIds,
       ...(result.changedShotIds ? { changedShotIds: result.changedShotIds } : {}), changed: result.changed !== false, revision: result.savedRevision, dirty: result.changed === false ? before.dirty : false } };
   } catch (error) {
