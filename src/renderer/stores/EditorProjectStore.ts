@@ -363,12 +363,15 @@ export class EditorProjectStore {
       current.projectRoot !== lease.projectRoot ||
       current.revision !== lease.revision ||
       this.activeProjectInstanceId !== lease.openInstanceId ||
-      savedRevision !== lease.revision + 1 ||
-      JSON.stringify(project) === JSON.stringify(current.project)
+      savedRevision !== lease.revision + 1
     ) {
       throw new Error('The saved character result no longer matches the leased Project revision.');
     }
-    this.savedProjectJson = JSON.stringify(project);
+    const savedProjectJson = JSON.stringify(project);
+    if (savedProjectJson === JSON.stringify(current.project)) {
+      throw new Error('The saved character result no longer matches the leased Project revision.');
+    }
+    this.savedProjectJson = savedProjectJson;
     this.snapshot = {
       ...current,
       project,
