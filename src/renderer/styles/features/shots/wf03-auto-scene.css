@@ -53,7 +53,7 @@
 
 .auto-scene-count {
   font-size: 11px;
-  color: var(--text-muted, #9aa6b2);
+  color: var(--ui-color-text-muted);
 }
 
 .auto-scene-input {
@@ -62,10 +62,10 @@
   min-height: 128px;
   resize: vertical;
   padding: 8px;
-  border-radius: 6px;
-  border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.14));
-  background: var(--surface-input, rgba(16, 20, 26, 0.72));
-  color: inherit;
+  border-radius: var(--ui-radius-medium);
+  border: 1px solid var(--ui-color-border);
+  background: var(--ui-color-surface-work);
+  color: var(--ui-color-text-primary);
   font: inherit;
   font-size: 12px;
   line-height: 1.5;
@@ -81,13 +81,13 @@
   display: grid;
   gap: 6px;
   padding: 8px;
-  border-radius: 6px;
-  border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.12));
-  background: var(--surface-elevated, rgba(255, 255, 255, 0.03));
+  border-radius: var(--ui-radius-medium);
+  border: 1px solid var(--ui-color-border);
+  background: var(--ui-color-surface-work);
 }
 
 .auto-scene-block.is-previewing {
-  border-color: var(--accent, #5aa7ff);
+  border-color: var(--ui-color-selected-border);
 }
 
 .auto-scene-block.is-unavailable {
@@ -137,7 +137,7 @@
 
 .auto-scene-row-label,
 .auto-scene-item-status {
-  color: var(--text-muted, #9aa6b2);
+  color: var(--ui-color-text-muted);
   font-size: 11px;
 }
 
@@ -146,12 +146,12 @@
   margin: 0;
   padding-left: 16px;
   font-size: 11px;
-  color: #e6a23c;
+  color: #f0d59a;
 }
 
 .auto-scene-block-issues .is-error,
 .auto-scene-error {
-  color: #f56c6c;
+  color: var(--ui-color-error-text);
   margin: 0;
   font-size: 12px;
 }
@@ -162,8 +162,8 @@
   justify-content: space-between;
   gap: 8px;
   padding: 6px 8px;
-  border-radius: 6px;
-  background: rgba(230, 162, 60, 0.14);
+  border-radius: var(--ui-radius-medium);
+  background: color-mix(in srgb, var(--ui-color-action-warning) 18%, transparent);
   font-size: 12px;
 }
 
@@ -182,17 +182,18 @@
 .auto-scene-primary-btn,
 .auto-scene-secondary-btn {
   padding: 6px 10px;
-  border-radius: 6px;
-  border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.16));
+  border-radius: var(--ui-radius-medium);
+  border: 1px solid var(--ui-color-border);
   font-size: 12px;
   cursor: pointer;
 }
 
 .auto-scene-primary-btn {
   flex: 1;
-  background: var(--accent, #2e7df6);
+  background: var(--ui-color-action-primary);
   border-color: transparent;
-  color: #fff;
+  color: var(--ui-color-on-accent);
+  font-weight: 600;
 }
 
 .auto-scene-primary-btn:disabled {

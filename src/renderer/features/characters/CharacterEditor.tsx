@@ -1,7 +1,7 @@
 import { MouthPoseSetEditor } from './MouthPoseSetEditor';
 import { useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
-import { ArrowLeft, Pencil, Play, Plus, RefreshCw, Square, X } from 'lucide-react';
+import { ArrowLeft, Ellipsis, Pencil, Play, Plus, RefreshCw, Square, X } from 'lucide-react';
 import { CharacterFloatHost } from './characterFloatHost';
 import { CharacterSingleImagePreview } from './CharacterSingleImagePreview';
 import { CharacterFloatPanel } from './CharacterFloatPanel';
@@ -245,7 +245,7 @@ function CharacterAssemblyMouthOverflowMenu({
         ref={triggerRef}
         type="button"
       >
-        <span aria-hidden="true">⋯</span>
+        <Ellipsis aria-hidden="true" size={16} />
       </button>
       <div
         aria-label="张嘴脸更多操作"

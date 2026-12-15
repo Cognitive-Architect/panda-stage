@@ -19,8 +19,7 @@
 .recent-projects-heading > span,
 .recent-projects-list li > div > span,
 .recent-projects-status,
-.recent-projects-empty,
-.recent-projects-safety-note {
+.recent-projects-empty {
   color: var(--ui-color-text-secondary);
   font-size: 12px;
 }
@@ -55,10 +54,6 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.recent-project-meta {
-  font-variant-numeric: tabular-nums;
 }
 
 .recent-projects-actions {

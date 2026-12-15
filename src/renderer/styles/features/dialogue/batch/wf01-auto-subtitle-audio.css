@@ -10,19 +10,19 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  min-height: 30px;
+  min-height: 28px;
   padding: 4px 9px;
-  border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.16));
-  border-radius: var(--radius-sm, 6px);
+  border: 1px solid var(--ui-color-border);
+  border-radius: var(--ui-radius-medium);
   background: transparent;
-  color: var(--text-secondary, #c2cdc6);
+  color: var(--ui-color-text-secondary);
   font-size: 12px;
   cursor: pointer;
 }
 
 .dialogue-batch-manifest-action:hover:not(:disabled) {
-  color: var(--text-primary, #eef3ef);
-  border-color: var(--accent, #22c55e);
+  color: var(--ui-color-text-primary);
+  border-color: var(--ui-color-action-primary);
 }
 
 .dialogue-batch-manifest-action:disabled {
@@ -37,15 +37,15 @@
 }
 
 .dialogue-batch-manifest-error {
-  color: var(--danger, #f87171);
+  color: var(--ui-color-error-text);
 }
 
 .dialogue-batch-manifest-notice {
-  color: var(--text-secondary, #c2cdc6);
+  color: var(--ui-color-text-secondary);
 }
 
 .dialogue-batch-recognition-audio {
-  color: var(--accent, #22c55e);
+  color: var(--ui-color-action-primary);
   font-weight: 600;
 }
 
@@ -60,31 +60,31 @@
 
 .dialogue-batch-audio-icon {
   flex: 0 0 auto;
-  color: var(--text-muted, #9aa6a0);
+  color: var(--ui-color-text-muted);
 }
 
 .dialogue-batch-audio-select {
   min-width: 160px;
   max-width: 100%;
   flex: 1 1 180px;
-  min-height: 32px;
+  min-height: 29px;
   padding: 4px 8px;
-  border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.14));
-  border-radius: var(--radius-sm, 6px);
-  background: var(--surface-work, rgba(255, 255, 255, 0.04));
-  color: var(--text-primary, #eef3ef);
+  border: 1px solid var(--ui-color-border);
+  border-radius: var(--ui-radius-medium);
+  background: var(--ui-color-surface-work);
+  color: var(--ui-color-text-primary);
   font-size: 12px;
 }
 
 .dialogue-batch-audio-timing {
   font-size: 12px;
-  color: var(--text-secondary, #c2cdc6);
+  color: var(--ui-color-text-secondary);
   white-space: nowrap;
 }
 
 .dialogue-batch-audio-issue {
   font-size: 12px;
-  color: var(--warning, #f59e0b);
+  color: #f0d59a;
 }
 
 .dialogue-batch-audio-alerts {
@@ -92,10 +92,10 @@
   flex-direction: column;
   gap: 4px;
   padding: 8px 10px;
-  border: 1px solid var(--danger, #ef4444);
-  border-radius: var(--radius-sm, 6px);
-  background: rgba(239, 68, 68, 0.08);
-  color: var(--danger, #f87171);
+  border: 1px solid var(--ui-color-error-border);
+  border-radius: var(--ui-radius-medium);
+  background: color-mix(in srgb, var(--ui-color-action-danger) 18%, transparent);
+  color: var(--ui-color-error-text);
   font-size: 12px;
 }
 
@@ -108,10 +108,10 @@
   align-items: flex-start;
   gap: 8px;
   padding: 8px 10px;
-  border: 1px solid var(--warning, #f59e0b);
-  border-radius: var(--radius-sm, 6px);
-  background: rgba(245, 158, 11, 0.08);
-  color: var(--text-primary, #eef3ef);
+  border: 1px solid var(--ui-color-action-warning);
+  border-radius: var(--ui-radius-medium);
+  background: color-mix(in srgb, var(--ui-color-action-warning) 14%, transparent);
+  color: var(--ui-color-text-primary);
   font-size: 12px;
   cursor: pointer;
 }
@@ -124,7 +124,7 @@
 .dialogue-batch-subset-note {
   margin: 0;
   font-size: 12px;
-  color: var(--text-secondary, #c2cdc6);
+  color: var(--ui-color-text-secondary);
 }
 
 .dialogue-batch-footer-actions {
@@ -135,6 +135,6 @@
 
 .dialogue-batch-plain-submit {
   background: transparent;
-  border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.16));
-  color: var(--text-primary, #eef3ef);
+  border: 1px solid var(--ui-color-border);
+  color: var(--ui-color-text-primary);
 }

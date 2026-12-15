@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { Check, Pencil, Play } from 'lucide-react';
+import { Check, Ellipsis, Pencil, Play } from 'lucide-react';
 import type {
   AdaptivePartsCharacter,
   Character,
@@ -925,7 +925,7 @@ function LandscapeExpressionEditor({
                   </button>
                 ) : null}
                 <details className="expression-overflow">
-                  <summary aria-label={`${expression.name} 更多操作`}>⋯</summary>
+                  <summary aria-label={`${expression.name} 更多操作`}><Ellipsis aria-hidden="true" size={16} /></summary>
                   <div className="expression-overflow-menu">
                     <button
                       data-testid={`expression-delete-${expression.id}`}
