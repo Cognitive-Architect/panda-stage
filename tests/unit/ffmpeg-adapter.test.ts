@@ -8,7 +8,7 @@ import {
 } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   FFmpegAdapter,
   FFmpegAdapterError,
@@ -105,6 +105,26 @@ describe('FFmpegAdapter', () => {
       ['-version'],
       ['-hide_banner', '-encoders'],
     ]);
+  });
+
+  it('requires a successful hardware encode and matching decoded stream before selecting a device', async () => {
+    const failed = { code: 1, signal: null, stdout: '', stderr: 'device unavailable' };
+    const encoded = { code: 0, signal: null, stdout: '', stderr: '' };
+    const runner = new FakeRunner([failed, encoded]);
+    const adapter = new FFmpegAdapter({ runner });
+    const check = vi.spyOn(adapter, 'probeVideo').mockResolvedValue({
+      codecName: 'h264', pixelFormat: 'yuv420p', width: 1280, height: 720, fps: 24,
+      frameCount: 1, durationSeconds: 1 / 24, hasAudio: false, audioCodecName: null,
+      audioSampleRate: null, audioChannels: null, audioStartSeconds: null, audioDurationSeconds: null,
+      formatDurationSeconds: 1 / 24, raw: null,
+    });
+    const options = { width: 1280, height: 720, fps: 24, videoBitrateKbps: 2000 };
+    const signal = new AbortController().signal;
+    await expect(adapter.probeRawH264Encoder('auto', temporaryRoot, options, signal)).resolves.toBe('h264_qsv');
+    expect(runner.calls.map(call => call.args[call.args.indexOf('-c:v') + 1])).toEqual(['h264_nvenc', 'h264_qsv']);
+    expect(check).toHaveBeenCalledTimes(1);
+    await expect(adapter.probeRawH264Encoder('not-a-device', temporaryRoot, options, signal)).resolves.toBeUndefined();
+    expect(runner.calls).toHaveLength(2);
   });
 
   it('rejects an FFmpeg build without libx264', async () => {

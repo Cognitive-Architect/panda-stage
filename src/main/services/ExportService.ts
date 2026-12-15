@@ -98,6 +98,7 @@ export interface FullProbeMediaAdapter {
     outputPath: string; fps: number; frameCount: number; quality?: 'standard' | 'high' | 'compact'; webmAlpha?: true; videoBitrateKbps?: number;
   }, input: Readable, signal?: AbortSignal): Promise<void>;
   encodeRawVideoStream?: FFmpegAdapter['encodeRawVideoStream'];
+  probeRawH264Encoder?: FFmpegAdapter['probeRawH264Encoder'];
   ensureWebmAlpha?(workDirectory: string, signal?: AbortSignal): Promise<void>;
   verifyWebmAlphaDecode?(filePath: string, signal?: AbortSignal): Promise<string>;
   encodeSpriteSheet?(request: {
@@ -1346,6 +1347,18 @@ export class ExportService {
         this.renderer.supportsRawRgba && adapter.encodeRawVideoStream &&
         !gif && !webmAlpha && !videoSupply && settings.width % 2 === 0 && settings.height % 2 === 0 &&
         rgbaFrameBytes <= MAX_RAW_EXPORT_FRAME_BYTES;
+      // Opt-in with an explicit bitrate; software quality presets and all
+      // other formats keep their existing codec. A later device failure takes
+      // the ordinary fresh PNG attempt against the same frozen inputs.
+      const hardwarePreference = process.platform === 'win32' ? process.env.PANDA_STAGE_EXPORT_H264_ENCODER : undefined;
+      const h264Encoder = useRawVideo && hardwarePreference && 'format' in settings && settings.format === 'mp4' &&
+        videoBitrateKbps !== undefined && adapter.probeRawH264Encoder
+        ? await adapter.probeRawH264Encoder(hardwarePreference, jobDirectory,
+          { width: settings.width, height: settings.height, fps: settings.fps, videoBitrateKbps }, active.controller.signal)
+        : undefined;
+      if (h264Encoder) record.diagnostics = [...(record.diagnostics ?? []), '本次已通过设备试编码：' + h264Encoder];
+      if (hardwarePreference && useRawVideo && 'format' in settings && settings.format === 'mp4') mark('hardwarePreflightMs');
+      this.throwIfCancelled(active);
       if (useRawVideo || (exportScope && !gif && adapter.encodePngStream)) {
         const inlet = new PassThrough({ highWaterMark: 64 * 1024 });
         pipe = inlet;
@@ -1356,7 +1369,8 @@ export class ExportService {
         };
         if (useRawVideo) rgbaAttemptId = randomUUID();
         const encoding = useRawVideo
-          ? adapter.encodeRawVideoStream!({ ...encodeRequest, width: settings.width, height: settings.height }, inlet, active.controller.signal)
+          ? adapter.encodeRawVideoStream!({ ...encodeRequest, width: settings.width, height: settings.height,
+              ...(h264Encoder ? { h264Encoder } : {}) }, inlet, active.controller.signal)
           : adapter.encodePngStream!({ ...encodeRequest, ...(webmAlpha ? { webmAlpha: true } : {}) }, inlet, active.controller.signal);
         pipeCompletion = encoding.catch(error => {
           pipeError = error;
@@ -1411,6 +1425,7 @@ export class ExportService {
         videoSupply,
       );
       let render: FrameExportMetrics;
+      let silentHardwareProbe: VideoProbeResult | undefined;
       try {
         render = await renderAttempt();
         mark('renderAndStreamMs');
@@ -1421,6 +1436,12 @@ export class ExportService {
           pipe.end();
           await pipeCompletion;
           if (pipeError) throw pipeError;
+          if (h264Encoder) {
+            const hardwareProbe = await adapter.probeVideo(silentVideoPath, active.controller.signal);
+            this.assertFormalProbeMatches(hardwareProbe, settings, record.totalFrames, null);
+            silentHardwareProbe = hardwareProbe;
+            mark('hardwareVerificationMs');
+          }
         }
       } catch (error) {
         if ((!rgbaAttemptId && !pipeError) || videoSupply || active.controller.signal.aborted) throw error;
@@ -1446,7 +1467,8 @@ export class ExportService {
         pipeCompletion = undefined;
         record.completedFrames = 0;
         mark('rejectedAttemptAndCleanupMs');
-        record.deliveryWarnings = [...(record.deliveryWarnings ?? []), rawFailed
+        record.deliveryWarnings = [...(record.deliveryWarnings ?? []), h264Encoder
+          ? '硬件 H.264 尝试失败，已按同一冻结输入重新用软件编码。' : rawFailed
           ? 'RGBA 视频流不可用，已重新用兼容 PNG 帧序列输出。'
           : '流式编码不可用，已重新用兼容帧序列输出。'];
         render = await renderAttempt();
@@ -1490,7 +1512,7 @@ export class ExportService {
       if (audioMixPlan) mark('muxMs');
       record.phase = 'probing';
       this.emit(record);
-      const probe = await adapter.probeVideo(
+      const probe = (!audioMixPlan ? silentHardwareProbe : undefined) ?? await adapter.probeVideo(
         finalOutputStagingPath,
         active.controller.signal,
       );
@@ -1524,7 +1546,7 @@ export class ExportService {
       visualReuse.publish();
       if (trace) console.info('PANDA_STAGE_O1_EXPORT ' + JSON.stringify({
         jobId: active.jobId, attemptId: record.attemptId, snapshotId: record.snapshotId,
-        framePayload: rgbaAttemptId ? 'rgba8' : 'png',
+        framePayload: rgbaAttemptId ? 'rgba8' : 'png', hardwareEncoder: rgbaAttemptId ? h264Encoder : undefined,
         sink: pipe ? 'pipe' : 'sequence', width: settings.width, height: settings.height, fps: settings.fps,
         frameCount: record.totalFrames, payloadBytes: render.totalBytes,
         elapsedMs: Math.round(performance.now() - startedAt), intervals, render,

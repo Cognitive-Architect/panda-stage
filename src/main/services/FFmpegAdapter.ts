@@ -39,6 +39,9 @@ import { MAX_MOUTH_POSE_ANALYSIS_MS, MOUTH_POSE_SAMPLE_RATE } from '../../shared
 const FRAME_FILE_PATTERN = /^frame_(\d{6,})\.png$/;
 const MAX_CAPTURED_OUTPUT_CHARS = 256_000;
 
+const HARDWARE_H264_ENCODERS = ['h264_nvenc', 'h264_qsv', 'h264_amf'] as const;
+type HardwareH264Encoder = typeof HARDWARE_H264_ENCODERS[number];
+
 export type FFmpegErrorCode =
   | 'EXECUTABLE_NOT_FOUND'
   | 'ENCODER_UNAVAILABLE'
@@ -1434,9 +1437,43 @@ export class FFmpegAdapter {
     return digest;
   }
 
+  /** Try a real encode and decode at the requested dimensions, not an encoder-list guess. */
+  async probeRawH264Encoder(
+    preference: string,
+    jobDirectory: string,
+    request: { width: number; height: number; fps: number; videoBitrateKbps: number },
+    signal: AbortSignal,
+  ): Promise<HardwareH264Encoder | undefined> {
+    const choices = preference === 'auto' ? HARDWARE_H264_ENCODERS : HARDWARE_H264_ENCODERS.filter(item => item === preference);
+    for (const encoder of choices) {
+      signal.throwIfAborted();
+      const temporaryPath = path.join(jobDirectory, 'hardware-check-' + randomUUID() + '.mp4');
+      const probeSignal = AbortSignal.any([signal, AbortSignal.timeout(2_500)]);
+      try {
+        const { width, height, fps, videoBitrateKbps } = request;
+        const result = await this.runProcess(this.ffmpegPath, [
+          '-nostdin', '-n', '-loglevel', 'error', '-f', 'lavfi',
+          '-i', `testsrc2=size=${width}x${height}:rate=${fps}`, '-frames:v', '1', '-an',
+          '-c:v', encoder, '-b:v', videoBitrateKbps + 'k', '-pix_fmt', 'yuv420p', temporaryPath,
+        ], { signal: probeSignal });
+        if (result.code !== 0 || probeSignal.aborted) continue;
+        const info = await this.probeVideo(temporaryPath, probeSignal);
+        if (!probeSignal.aborted && info.codecName === 'h264' && info.pixelFormat === 'yuv420p' &&
+            info.width === width && info.height === height && info.fps === fps && info.frameCount === 1 &&
+            !info.hasAudio) return encoder;
+      } catch {
+        signal.throwIfAborted();
+      } finally {
+        await rm(temporaryPath, { force: true }).catch(() => undefined);
+      }
+    }
+    signal.throwIfAborted();
+    return undefined;
+  }
+
   async encodeRawVideoStream(request: {
     outputPath: string; fps: number; frameCount: number; width: number; height: number;
-    quality?: 'standard' | 'high' | 'compact'; videoBitrateKbps?: number;
+    quality?: 'standard' | 'high' | 'compact'; videoBitrateKbps?: number; h264Encoder?: HardwareH264Encoder;
   }, input: Readable, signal?: AbortSignal): Promise<void> {
     const { width, height, ...encoding } = request;
     if (![width, height].every(size => Number.isInteger(size) && size >= 2 && size % 2 === 0) ||
@@ -1456,11 +1493,15 @@ export class FFmpegAdapter {
   }, input: Readable, signal?: AbortSignal, rawVideo?: { width: number; height: number }): Promise<void> {
     const outputPath = path.resolve(request.outputPath);
     const extension = path.extname(outputPath).toLowerCase();
+    if (request.h264Encoder && (extension !== '.mp4' || !rawVideo ||
+        !HARDWARE_H264_ENCODERS.includes(request.h264Encoder) || request.videoBitrateKbps === undefined)) {
+      throw new Error('Hardware H.264 requires an explicit bitrate and MP4 RGBA input.');
+    }
     if (extension !== '.mp4' && extension !== '.webm') throw new Error('视频流式编码仅支持 MP4 和 WebM。');
     await this.assertOutputWritable(outputPath);
     await this.assertOverwriteAllowed(outputPath, false);
     if (extension === '.webm') await this.validateWebmExecutable('libvpx-vp9', signal);
-    else await this.validateExecutable(signal);
+    else if (!request.h264Encoder) await this.validateExecutable(signal);
     if (signal?.aborted) throw this.cancelledError(this.ffmpegPath, [], null, 'SIGTERM');
     const args = this.buildEncodeArguments({
       ...request, outputPath, overwrite: false, framesDirectory: '', inputPipe: true, rawVideo,
@@ -1483,6 +1524,7 @@ export class FFmpegAdapter {
     rawVideo?: { width: number; height: number };
     videoBitrateKbps?: number;
     webmAlpha?: true;
+    h264Encoder?: HardwareH264Encoder;
     quality?: 'standard' | 'high' | 'compact';
   }, palettePath?: string): readonly string[] {
     const webm = path.extname(request.outputPath).toLowerCase() === '.webm';
@@ -1520,7 +1562,7 @@ export class FFmpegAdapter {
       ...input,
       ...output,
       '-c:v',
-      webm ? 'libvpx-vp9' : 'libx264',
+      webm ? 'libvpx-vp9' : request.h264Encoder ?? 'libx264',
       ...(request.videoBitrateKbps !== undefined ? ['-b:v', String(request.videoBitrateKbps) + 'k'] : request.quality ? ['-crf', String(webm
         ? { high: 22, standard: 31, compact: 39 }[request.quality]
         : { high: 17, standard: 23, compact: 30 }[request.quality]),
