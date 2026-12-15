@@ -80,9 +80,10 @@ it('reuses a published PNG raster in a new formal MP4 while delivering all CFR s
       sha256: createHash('sha256').update(item.bytes).digest('hex'),
     }));
     let captures = 0;
+    let projectLoads = 0;
     const renderer: FrameRenderer = {
       loadProbe: async () => { throw new Error('Expected formal export'); },
-      loadFormal: async ({ jobId }) => ({ jobId, acknowledged: true }),
+      loadFormal: async ({ jobId }) => { projectLoads++; return { jobId, acknowledged: true }; },
       renderFrame: async request => { captures++; return { ...request, width, height, pngBytes }; },
       cancelJob: () => true,
     };
@@ -105,6 +106,7 @@ it('reuses a published PNG raster in a new formal MP4 while delivering all CFR s
       outputIntent: { targetPath: sequence, overwriteApproved: false },
     } } as unknown as FrozenExportInput, async () => undefined).completion;
     expect(captures).toBe(1);
+    expect(projectLoads).toBe(1);
     expect(await readFile(path.join(sequence, 'frame_000002.png'))).toEqual(Buffer.from(pngBytes));
     const outputPath = path.join(root, 'export.mp4');
     const result = await service.startFormalExport({ media: images, candidate: {
@@ -112,6 +114,7 @@ it('reuses a published PNG raster in a new formal MP4 while delivering all CFR s
       outputIntent: { targetPath: outputPath, overwriteApproved: false },
     } } as unknown as FrozenExportInput, async () => undefined).completion;
     expect(captures).toBe(1);
+    expect(projectLoads).toBe(1);
     expect(result).toMatchObject({ completedFrames: 3, render: { reusedVisualFrames: 3 },
       probe: { codecName: 'h264', width, height, fps, frameCount: 3, hasAudio: false } });
   } finally {

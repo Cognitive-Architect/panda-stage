@@ -1868,16 +1868,22 @@ export class ExportService {
       if (writeFailure) throw writeFailure;
     };
 
+    let rendererLoaded = schedule?.skipLoad === true;
+    const ensureRendererLoaded = async () => {
+      record.phase = 'preparing';
+      this.emit(record);
+      const before = timing ? performance.now() : 0;
+      await loadProject();
+      if (timing) timing.loadMs += performance.now() - before;
+      activeVideoSupply?.resetRendererCacheMirror();
+      this.throwIfCancelled(active);
+      rendererLoaded = true;
+    };
+
     try {
-      if (!schedule?.skipLoad) {
-        record.phase = 'preparing';
-        this.emit(record);
-        const before = timing ? performance.now() : 0;
-        await loadProject();
-        if (timing) timing.loadMs += performance.now() - before;
-        activeVideoSupply?.resetRendererCacheMirror();
-        this.throwIfCancelled(active);
-      }
+      // A cache-only job must still write every frame and publish normally,
+      // but it does not need to send the frozen snapshot and media to Chromium.
+      if (!rendererLoaded && (!schedule?.visualReuse || activeVideoSupply)) await ensureRendererLoaded();
 
       const frames = schedule?.frames ?? (project
         ? iterateFormalProjectFrameSchedule(project, config.fps)
@@ -1934,6 +1940,11 @@ export class ExportService {
           reusedVisualFrames += 1;
         } else {
           previousStill = undefined;
+          if (!rendererLoaded) {
+            await ensureRendererLoaded();
+            record.phase = 'rendering';
+            frameUpdate();
+          }
           const before = timing ? performance.now() : 0;
           const rendered = await this.renderer.renderFrame(request);
           if (timing) timing.renderRoundTripMs += performance.now() - before;
