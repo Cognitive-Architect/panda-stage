@@ -337,3 +337,52 @@ it('previews truly affected shared-scene Shots and stays within the observation 
   const after = updateSharedSceneMember(project, extracted.sharedScene.id, member.memberId, op.patch).project;
   expect(after.shots.map(shot => shot.layers.find(layer => layer.id === shot.backgroundLayerId)?.x)).toEqual([711, 711, member.x]);
 });
+
+it('previews the exact bound-voice timing fit and returns a revision-guarded single Undo edit', () => {
+  const shots = new ShotService({ createId: () => fixtureId(951) });
+  const ids = [fixtureId(952), fixtureId(955)];
+  const dialogue = new DialogueService({ createId: () => ids.shift()! });
+  const empty = buildProject();
+  const assetId = fixtureId(953);
+  const staged = shots.create({ ...empty, assets: [...empty.assets, {
+    id: assetId, name: '录音', relativePath: 'voice.wav', mimeType: 'audio/wav', kind: 'audio',
+    durationMs: 700, sha256: '1'.repeat(64),
+  }] }, { name: '对白对齐', durationMs: 2800 });
+  const shotId = fixtureId(951), dialogueId = fixtureId(952);
+  const pending = dialogue.create(staged, { shotId, speakerType: 'narrator', text: '保持文本', pointTimeMs: 500 });
+  const timed = dialogue.setTiming(pending, { shotId, dialogueId, startMs: 500, endMs: 720 });
+  const bound = dialogue.bindAudio(timed, { shotId, dialogueId, assetId, sourceStartMs: 0, sourceEndMs: 500,
+    preserveRecordingLength: true });
+  const anchorId = fixtureId(954);
+  const project = ProjectSchema.parse({ ...bound, shots: bound.shots.map(shot => shot.id !== shotId ? shot : {
+    ...shot, dialogues: shot.dialogues.map(line => ({ ...line, startMs: 550, endMs: 750, audioDurationMode: 'manual' })),
+    dialogueAnchors: [{ id: anchorId, dialogueId, edge: 'end', offsetMs: 0, target: { kind: 'camera', keyCount: 1 } }],
+    camera: { mode: 'manual', keys: [{ timeMs: 750, centerX: 960, centerY: 540, rotationDeg: 0, zoom: 1,
+      interpolationToNext: 'linear', dialogueAnchorId: anchorId }] },
+  }) });
+  editorProjectStore.open('C:/example/fit-bound-voice.pandastage', project);
+  const current = editorProjectStore.getSnapshot()!;
+  const target = { kind: 'production-repair', repair: 'fit-dialogue-to-bound-voice', shotId, dialogueId };
+  const planned = query(target);
+  if (!planned.ok) throw Error(planned.message);
+  expect(planned.data).toMatchObject({ previewOnly: true, changed: true, before: { startMs: 550, endMs: 750 },
+    after: { startMs: 500, endMs: 1000, audioDurationMode: 'auto' },
+    mediaFilesChecked: false, visualFramesChecked: false, frameIndexes: expect.arrayContaining([18, 24]),
+    changedAnchorCount: 1, anchors: [{ id: anchorId, kind: 'camera', fromFirst: 750, toFirst: 1000 }],
+  });
+  expect(editorProjectStore.getSnapshot()).toBe(current);
+  const execute = (command: unknown) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+    requestId: fixtureId(1), sessionId: fixtureId(2), appVersion: '0.1.0', deadlineMs: Date.now() + 5_000, command,
+  }), () => false);
+  expect(execute(planned.data.apply)).toMatchObject({ ok: true, data: { changed: true } });
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+  const after = editorProjectStore.getSnapshot()!.project;
+  expect(after.shots[0]).toEqual(project.shots[0]);
+  expect(after.shots.at(-1)!.camera?.keys[0]?.timeMs).toBe(1000);
+  expect(after.shots.at(-1)!.audioClips).toEqual(project.shots.at(-1)!.audioClips);
+  expect(after.shots.at(-1)!.dialogues[0]).toMatchObject({ text: '保持文本', startMs: 500, endMs: 1000 });
+  expect(query(target)).toMatchObject({ ok: true, data: { changed: false, apply: null, frameIndexes: [] } });
+  expect(execute(planned.data.apply)).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(editorProjectStore.getSnapshot()?.project.shots).toEqual(project.shots);
+});

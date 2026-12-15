@@ -1,3 +1,5 @@
+import { DialogueService } from '../../domain/services/DialogueService';
+import { exportFrameIndexAtOrAfter } from '../../domain/timeline/frame-grid';
 import { updateSharedSceneDefaultCamera, updateSharedSceneMember } from '../../domain/services/SharedSceneService';
 import { inspectProductionCheck } from '../../domain/scene/productionCheck';
 import { readDesktopActionRecipe } from './desktopAutomationReusableResource';
@@ -216,6 +218,45 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
         mediaFilesChecked: false, visualFramesChecked: false,
         ...projectPage(findings.filter(item => !target.severity || item.severity === target.severity), target,
           item => `${item.code} ${item.message} ${item.shotId ?? ''} ${item.targetId ?? ''}`, item => item) });
+    }
+    case 'production-repair': {
+      const shot = project.shots.find(item => item.id === target.shotId);
+      const line = shot?.dialogues.find(item => item.id === target.dialogueId);
+      const clip = shot?.audioClips.find(item => item.id === line?.audioClipId);
+      if (!shot || !line || !clip) return { ok: false, code: 'NOT_FOUND',
+        message: 'Choose an explicit dialogue line with a bound recording in this Shot.' };
+      try {
+        const candidate = new DialogueService().fitDialogueToVoice(project, shot.id, line.id);
+        const afterShot = candidate.shots.find(item => item.id === shot.id)!;
+        const after = afterShot.dialogues.find(item => item.id === line.id)!;
+        const beforeAnchors = (shot.dialogueAnchors ?? []).filter(anchor => anchor.dialogueId === line.id);
+        const afterAnchors = new Map(afterShot.dialogueAnchors?.map(anchor => [anchor.id, anchor]));
+        const changedAnchors = beforeAnchors.flatMap(anchor => {
+          const replacement = afterAnchors.get(anchor.id);
+          const from = dialogueAnchorTargetTimes(shot, anchor), to = replacement ? dialogueAnchorTargetTimes(afterShot, replacement) : [];
+          return JSON.stringify(from) === JSON.stringify(to) ? [] : [{
+            id: anchor.id, kind: anchor.target.kind, fromCount: from.length, toCount: to.length,
+            fromFirst: from[0] ?? null, toFirst: to[0] ?? null,
+          }];
+        });
+        const endFrame = Math.max(0, exportFrameIndexAtOrAfter(shot.durationMs, project.fps) - 1);
+        const values = [line.startMs, Math.max(0, line.endMs - 1), after.startMs, Math.max(0, after.endMs - 1),
+          ...changedAnchors.flatMap(anchor => [anchor.fromFirst, anchor.toFirst])];
+        const changed = candidate !== project;
+        const frameIndexes = changed ? [...new Set(values
+          .flatMap(value => value === null ? [] : [Math.min(endFrame, exportFrameIndexAtOrAfter(value, project.fps))]))]
+          .slice(0, 8).sort((a, b) => a - b) : [];
+        return ok({ repair: target.repair, previewOnly: true, changed, shotId: shot.id, dialogueId: line.id,
+          before: { startMs: line.startMs, endMs: line.endMs, audioDurationMode: line.audioDurationMode ?? null },
+          after: { startMs: after.startMs, endMs: after.endMs, audioDurationMode: after.audioDurationMode ?? null },
+          audioClip: { id: clip.id, startMs: clip.startMs, endMs: clip.endMs, offsetMs: clip.offsetMs },
+          changedAnchorCount: changedAnchors.length, anchors: changedAnchors.slice(0, 24), frameIndexes,
+          mediaFilesChecked: false, visualFramesChecked: false,
+          apply: changed ? { name: 'dialogue.edit', session: identity.session, expectedRevision: revision, shotId: shot.id,
+            dialogueId: line.id, edit: { kind: 'voice.fit' } } : null });
+      } catch (error) {
+        return { ok: false, code: 'COMMAND_FAILED', message: error instanceof Error ? error.message : 'Could not preview dialogue fit.' };
+      }
     }
     case 'production-impact': {
       const { operation, frameBudget = 8 } = target;

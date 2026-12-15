@@ -162,6 +162,8 @@ const QueryTargetSchema = z.discriminatedUnion('kind', [
     exportSupport: z.strictObject({ kind: z.enum(['video', 'images']),
       cameraMode: ExportPreparationCameraModeSchema.optional() }).optional(),
   }).refine(target => !target.expectedVisible || target.shotId !== undefined, 'Expected visibility requires an explicit Shot.'),
+  z.strictObject({ kind: z.literal('production-repair'), repair: z.literal('fit-dialogue-to-bound-voice'),
+    shotId: z.uuid(), dialogueId: z.uuid() }),
   z.strictObject({ kind: z.literal('production-impact'), operation: DesktopSharedSceneImpactOperationSchema,
     offset: TimeMsSchema.max(100_000).optional(), limit: z.number().int().min(1).max(50).optional(),
     frameBudget: z.number().int().min(0).max(24).optional() }),
