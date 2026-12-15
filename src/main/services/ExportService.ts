@@ -1,5 +1,6 @@
 import { ExportReplacementRecoveryError } from './FileSystemService';
 import { readFrozenMediaBytes } from './ExportPreparationService';
+import { findFrozenStillShots } from './export-still-shot';
 import { PassThrough, type Readable } from 'node:stream';
 import { randomUUID } from 'node:crypto';
 import { copyFile, link, lstat, mkdir, mkdtemp, open, opendir, rename, rm, rmdir, unlink, writeFile } from 'node:fs/promises';
@@ -141,6 +142,7 @@ export interface ExportJobRecord {
 
 interface FrameExportMetrics {
   peakPendingWrites: number;
+  reusedVisualFrames?: number;
   timing?: {
     loadMs: number; mediaSupplyMs: number; renderRoundTripMs: number;
     sinkBackpressureMs: number; finalDrainMs: number;
@@ -1302,6 +1304,8 @@ export class ExportService {
       }
 
       const renderDirectory = jobDirectory;
+      const frozenStillShots = rgbaAttemptId && input.candidate.cameraMode === 'static'
+        ? findFrozenStillShots(range ? { shots: range.shots } : project, input.media) : undefined;
       const renderAttempt = () => this.renderFrames(
         active,
         record,
@@ -1329,6 +1333,7 @@ export class ExportService {
           totalFrames: record.totalFrames,
           maxPendingWrites: pipe ? 1 : MAX_PENDING_FRAMES,
           rgbaAttemptId,
+          frozenStillShots: rgbaAttemptId ? frozenStillShots : undefined,
           trace,
           write: (fileName, bytes) => pipe
             ? new Promise<void>((resolve, reject) => {
@@ -1696,6 +1701,7 @@ export class ExportService {
       videoSupply?: ExportVideoFrameSupply;
       outputLayerId?: string;
       rgbaAttemptId?: string;
+      frozenStillShots?: ReadonlySet<string>;
       trace?: boolean;
       write: (fileName: string, bytes: Uint8Array) => Promise<void> },
     formalVideoSupply?: ExportVideoFrameSupply,
@@ -1715,6 +1721,8 @@ export class ExportService {
     let rssPeak = startMemory.rss;
     let peakPendingWrites = 0;
     let totalBytes = 0;
+    let reusedVisualFrames = 0;
+    let previousStill: { shotId: string; bytes: Uint8Array } | undefined;
     let writeFailure: Error | null = null;
     const timing = schedule?.trace ? {
       loadMs: 0, mediaSupplyMs: 0, renderRoundTripMs: 0, sinkBackpressureMs: 0, finalDrainMs: 0,
@@ -1788,37 +1796,47 @@ export class ExportService {
           ...(schedule?.rgbaAttemptId ? { rgbaAttemptId: schedule.rgbaAttemptId } : {}),
           ...videoUpdate,
         };
-        const before = timing ? performance.now() : 0;
-        const rendered = await this.renderer.renderFrame(request);
-        if (timing) timing.renderRoundTripMs += performance.now() - before;
-        this.throwIfCancelled(active);
-        if (
-          rendered.jobId !== active.jobId ||
-          rendered.frameIndex !== frame.frameIndex ||
-          rendered.timeMs !== request.timeMs ||
-          rendered.shotId !== request.shotId ||
-          rendered.shotLocalTimeMs !== request.shotLocalTimeMs ||
-          rendered.width !== (config.width ?? 1920) ||
-          rendered.height !== (config.height ?? 1080)
-        ) {
-          throw new Error(
-            `Renderer returned mismatched frame ${rendered.frameIndex}.`,
-          );
-        }
         let frameBytes: Uint8Array;
-        if ('rgbaBytes' in rendered) {
-          if (!schedule?.rgbaAttemptId || rendered.rgbaAttemptId !== schedule.rgbaAttemptId ||
-              rendered.rgbaBytes.byteLength !== rendered.width * rendered.height * 4 ||
-              rendered.rgbaBytes.byteLength > MAX_RAW_EXPORT_FRAME_BYTES) {
-            throw new Error('Renderer returned an invalid RGBA export payload.');
-          }
-          frameBytes = rendered.rgbaBytes;
+        if (previousStill && previousStill.shotId === request.shotId) {
+          // Reuse only bytes: the scheduled frame and CFR slot remain unique.
+          frameBytes = previousStill.bytes;
+          reusedVisualFrames += 1;
         } else {
-          if (schedule?.rgbaAttemptId) throw new Error('Renderer did not return the negotiated RGBA payload.');
-          if (config.width !== undefined && config.height !== undefined) {
-            assertExportPngSize(rendered.pngBytes, config.width, config.height);
+          previousStill = undefined;
+          const before = timing ? performance.now() : 0;
+          const rendered = await this.renderer.renderFrame(request);
+          if (timing) timing.renderRoundTripMs += performance.now() - before;
+          this.throwIfCancelled(active);
+          if (
+            rendered.jobId !== active.jobId ||
+            rendered.frameIndex !== frame.frameIndex ||
+            rendered.timeMs !== request.timeMs ||
+            rendered.shotId !== request.shotId ||
+            rendered.shotLocalTimeMs !== request.shotLocalTimeMs ||
+            rendered.width !== (config.width ?? 1920) ||
+            rendered.height !== (config.height ?? 1080)
+          ) {
+            throw new Error(
+              `Renderer returned mismatched frame ${rendered.frameIndex}.`,
+            );
           }
-          frameBytes = rendered.pngBytes;
+          if ('rgbaBytes' in rendered) {
+            if (!schedule?.rgbaAttemptId || rendered.rgbaAttemptId !== schedule.rgbaAttemptId ||
+                rendered.rgbaBytes.byteLength !== rendered.width * rendered.height * 4 ||
+                rendered.rgbaBytes.byteLength > MAX_RAW_EXPORT_FRAME_BYTES) {
+              throw new Error('Renderer returned an invalid RGBA export payload.');
+            }
+            frameBytes = rendered.rgbaBytes;
+          } else {
+            if (schedule?.rgbaAttemptId) throw new Error('Renderer did not return the negotiated RGBA payload.');
+            if (config.width !== undefined && config.height !== undefined) {
+              assertExportPngSize(rendered.pngBytes, config.width, config.height);
+            }
+            frameBytes = rendered.pngBytes;
+          }
+          if (schedule?.rgbaAttemptId && request.shotId && schedule.frozenStillShots?.has(request.shotId)) {
+            previousStill = { shotId: request.shotId, bytes: frameBytes };
+          }
         }
 
         totalBytes += frameBytes.byteLength;
@@ -1867,6 +1885,7 @@ export class ExportService {
       peakPendingWrites,
       totalBytes,
       ...(timing ? { timing } : {}),
+      ...(reusedVisualFrames ? { reusedVisualFrames } : {}),
       elapsedMs: Math.round(performance.now() - startedAt),
       memory: {
         heapUsedStart: startMemory.heapUsed,

@@ -26,6 +26,7 @@ import type {
 } from '../../src/shared/export-types';
 import type { FrozenExportInput } from '../../src/main/services/ExportPreparationService';
 import { buildProject } from './domain/testProject';
+import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
 
 const replacementRace = vi.hoisted(() => ({ outputPath: null as string | null, writes: 0, restoreAttempts: 0 }));
 const spriteManifestWrite = vi.hoisted(() => ({ failPath: null as string | null }));
@@ -611,6 +612,42 @@ describe('ExportService', () => {
       expect(media.encodeRequests).toHaveLength(0);
       expect(fileSystem.successfulWrites).toHaveLength(0);
     }
+  });
+
+  it('reuses a proven frozen bitmap exposure but keeps CFR and renders every dynamic Shot frame', async () => {
+    const renderer = Object.assign(new MemoryRenderer(), { supportsRawRgba: true });
+    renderer.renderFrame = async request => {
+      renderer.requests.push(request);
+      return { ...request, rgbaAttemptId: request.rgbaAttemptId!, width: 2, height: 2,
+        rgbaBytes: new Uint8Array(16).fill(request.frameIndex + 1) };
+    };
+    const fs = new MemoryFileSystem();
+    const output: number[] = [];
+    const media = Object.assign(new MemoryMediaAdapter(fs), {
+      encodeRawVideoStream: vi.fn<NonNullable<FullProbeMediaAdapter['encodeRawVideoStream']>>(async (request, stream) => {
+        for await (const bytes of stream) output.push(...bytes);
+        fs.stagingFiles.set(request.outputPath, 'encoded');
+      }),
+    });
+    media.result = { ...probeResult, width: 2, height: 2, frameCount: 6,
+      durationSeconds: 6 / 24, hasAudio: false, audioStreamCount: 0 };
+    const project = buildProject();
+    const first = { ...project.shots[0]!, durationMs: 125, dialogues: [], audioClips: [], timelineEvents: [],
+      layers: project.shots[0]!.layers.filter(layer => layer.source.kind === 'asset') };
+    const second = { ...first, id: '50000000-0000-4000-8000-000000000099', camera: { mode: 'static' } };
+    const images = first.layers.flatMap(layer => layer.source.kind === 'asset' ? [{
+      kind: 'image', assetId: layer.source.assetId, mimeType: 'image/png',
+      bytes: Uint8Array.from(encodeRgbaPng({ width: 2, height: 2, data: new Uint8Array(16) })),
+    }] : []);
+    const input = { candidate: {
+      project: { ...project, shots: [first, second] }, projectRoot: '/project', cameraMode: 'static',
+      renderSettings: configureFormalOutput({ ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width: 2, height: 2, audio: false }, 'mp4'),
+      outputIntent: { targetPath: '/output.mp4', overwriteApproved: false },
+    }, media: images } as unknown as FrozenExportInput;
+    const result = await new ExportService(renderer, fs, media).startFormalExport(input, async () => undefined).completion;
+    expect(renderer.requests.map(r => r.frameIndex)).toEqual([0, 3, 4, 5]);
+    expect(result).toMatchObject({ completedFrames: 6, render: { reusedVisualFrames: 2 } });
+    expect(output.filter((_, i) => i % 16 === 0)).toEqual([1, 1, 1, 4, 5, 6]);
   });
 
   it('accepts only a tightly packed, scoped RGBA8 frame at the hidden IPC boundary', () => {
