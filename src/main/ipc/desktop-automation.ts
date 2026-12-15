@@ -1,3 +1,5 @@
+import { DirectorReceiptSchema, type DirectorReceipt } from '../../shared/desktop-automation-director-api';
+import { createDirectorReviewStore } from './desktop-automation-director';
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { unlinkSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
@@ -259,6 +261,7 @@ export async function startDesktopAutomation(options: {
   const sessionId = randomUUID();
   const sessionFile = path.join(options.userData, `desktop-automation-${sessionId}.json`);
   const seriesContinuity = createDesktopAutomationSeries({ userData: options.userData });
+  const directorReviews = createDirectorReviewStore(options.userData);
   const sockets = new Set<Socket>();
   const videoImports = new Map<string, VideoImportJob>();
   const production = new Map<string, ProductionReceipt>();
@@ -1453,6 +1456,48 @@ export async function startDesktopAutomation(options: {
           return;
         }
       }
+      if (command.name === 'director.review') {
+        if (command.session.sessionId !== sessionId) {
+          reply(failure('STALE_SESSION', 'The requested desktop session is no longer active.'));
+          return;
+        }
+        readObservationScope(readyWindow, command.session, command.expectedRevision, scope => {
+          if (!scope.ok) { reply(scope); return; }
+          if (socket.destroyed) return;
+          void directorReviews.get(command.session.projectId, scope.root, command.action.reviewId).then(receipt => {
+            if (socket.destroyed) return;
+            if (command.action.kind === 'detail') {
+              reply({ ok: true, data: { receipt, observationStatus: 'not-retained' } });
+            } else dispatch(readyWindow, command, DESKTOP_AUTOMATION_TIMEOUT_MS, undefined, undefined, undefined, receipt);
+          }, () => reply(failure('NOT_FOUND', 'No readable review receipt belongs to this Project and root.')));
+        });
+        return;
+      }
+      if (command.name === 'rehearsal' && command.action.kind === 'confirm' && command.action.directorNote) {
+        if (command.session.sessionId !== sessionId) {
+          reply(failure('STALE_SESSION', 'The requested desktop session is no longer active.'));
+          return;
+        }
+        readObservationScope(readyWindow, command.session, command.action.expectedRevision, scope => {
+          if (!scope.ok) { reply(scope); return; }
+          if (socket.destroyed) return;
+          dispatch(readyWindow, command, DESKTOP_AUTOMATION_TIMEOUT_MS, async result => {
+            if (!result.ok) return result;
+            const { directorReceipt, ...data } = result.data;
+            if (data.status !== 'confirmed' || !data.changed) return { ok: true, data };
+            const verified = DirectorReceiptSchema.safeParse(directorReceipt);
+            if (verified.success) {
+              try {
+                await directorReviews.save(command.session.projectId, scope.root, verified.data);
+                return { ok: true, data: { ...data, directorReviewId: verified.data.id, directorReviewStatus: 'recorded' } };
+              } catch { /* The Editor already committed; do not report it as a failed write. */ }
+            }
+            return { ok: true, data: { ...data, directorReviewStatus: 'unavailable',
+              warning: 'The edit was applied; its review receipt could not be retained. Do not repeat the edit.' } };
+          });
+        });
+        return;
+      }
       dispatch(readyWindow, command);
 
       function authorizeProject(target: BrowserWindow,
@@ -1470,8 +1515,8 @@ export async function startDesktopAutomation(options: {
 
       function dispatch(target: BrowserWindow, command: DesktopAutomationRendererRequest['command'],
         timeoutMs = DESKTOP_AUTOMATION_TIMEOUT_MS,
-        projectResult?: (result: DesktopAutomationResult) => DesktopAutomationResult, flaSequence?: DesktopFlaSequenceManifest,
-        productionRecoveryRequestId?: string): void {
+        projectResult?: (result: DesktopAutomationResult) => DesktopAutomationResult | Promise<DesktopAutomationResult>,
+        flaSequence?: DesktopFlaSequenceManifest, productionRecoveryRequestId?: string, directorReceipt?: DirectorReceipt): void {
         const requestId = randomUUID();
         const deadlineMs = Date.now() + timeoutMs;
         const timer = setTimeout(() => complete(requestId, command.name === 'asset.delete'
@@ -1484,13 +1529,18 @@ export async function startDesktopAutomation(options: {
               : failure('TIMEOUT', 'The editor did not complete this request in time.')), timeoutMs);
         activeRequestId = requestId;
         pending.set(requestId, { socket, timer, deadlineMs, senderId: target.webContents.id,
-          onComplete: result => reply(projectResult ? projectResult(result) : result),
+          onComplete: result => {
+            if (!projectResult) { reply(result); return; }
+            void Promise.resolve().then(() => projectResult(result)).then(reply,
+              () => reply(failure('COMMAND_FAILED', 'Could not prepare the requested formal receipt.')));
+          },
           ...((command.name === 'asset.import' || command.name === 'resource.source') && command.session.sessionId === sessionId ? { fileCommand: command } : {}) });
         dispatched = performance.now();
         try {
           target.webContents.send(IPC_CHANNELS.DESKTOP_AUTOMATION_REQUEST, {
             requestId, sessionId, deadlineMs, appVersion: options.appVersion, command, ...(flaSequence ? { flaSequence } : {}),
             ...(productionRecoveryRequestId ? { productionRecoveryRequestId } : {}),
+            ...(directorReceipt ? { directorReceipt } : {}),
           });
         } catch {
           complete(requestId, failure('UNAVAILABLE', 'The desktop editor window closed.'));

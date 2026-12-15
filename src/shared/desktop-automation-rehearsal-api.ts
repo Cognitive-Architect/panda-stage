@@ -15,7 +15,7 @@ export function makeDesktopRehearsalSchema<T extends z.ZodType>(operation: T) {
     z.strictObject({ kind: z.literal('combine'), setId: z.uuid(), label: z.string().trim().min(1).max(120),
       picks: z.array(pick).min(1).max(32) }),
     z.strictObject({ kind: z.literal('preview'), setId: z.uuid(), candidateId: z.uuid(), shotId: z.uuid() }),
-    z.strictObject({ kind: z.literal('confirm'), setId: z.uuid(), candidateId: z.uuid(), expectedRevision: z.number().int().nonnegative() }),
+    z.strictObject({ kind: z.literal('confirm'), setId: z.uuid(), candidateId: z.uuid(), expectedRevision: z.number().int().nonnegative(), directorNote: z.string().trim().min(1).max(160).optional() }),
     z.strictObject({ kind: z.literal('release'), setId: z.uuid(), candidateId: z.uuid().optional() }),
   ]) });
 }

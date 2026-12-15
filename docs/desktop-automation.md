@@ -38,6 +38,10 @@
 
 `series.continuity` 按显式 `seriesId` 工作，使用 help 查看各 `action` 的字段。依次用 `link-episode` 关联合法路径及可核对的原生工程 ID，用 `bind` 明确跨集角色、道具、场景身份。制作顺序和剧情时间独立；同名不合并。用 `capture` 从输入镜头/图层/画格实际求值，用 `record` 记录有出处的声明或推测；`query` 按角色、剧情时点和主题获取来源、冲突与失效状态。支持撤回声明、显式记录并撤回导演认可。场记只保存在此安装的应用数据，不修改历史工程；无法访问或原作变动不会用其他值顶替。
 
+## 导演审阅与独立撤回
+
+确认独立返工的排练时，可在 `rehearsal / confirm` 传 `directorNote`。成功回执含 `directorReviewId`，把它和镜头信息保留给导演；这是实际提交差异，不是整工程快照。用 `director.review` 对同工程和实时版本的该 ID 执行 `action:{kind:"detail",reviewId}` 查看差异。在正式保存重开后，仍可用 `kind:"reverse"` 选择性撤回；后续同属性变化或被锁/共享镜头会返回冲突，不会覆盖，成功的逆向操作可正常 Undo。若编辑已完成、回执记录失败，返回 `directorReviewStatus:"unavailable"`，不要重做该编辑。此回执绑定本机实际工程路径，不自动携带到副本或其他机器；前后像素仍走正式观察，不宣称本回执保存了历史画面。
+
 ## 导入本地文件和查询细节
 
 - `asset.import` 传当前 `session / expectedRevision`，以及本地绝对路径数组 `paths`。复用桌面图片/声音导入（PNG、JPG、MP3、WAV），返回每项的 `status / assetId / code / message`。同一文件复用原素材 ID；混合成功时保留成功项，但 CLI 退出码为 1。导入返回 `savedRevision`，`editorSynced: false` 时先核对已保存结果，不要重试复制。本地普通图片/音频不接受 FLA 或工程目录；这些使用下面的专用入口。

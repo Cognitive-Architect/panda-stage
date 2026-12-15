@@ -1,3 +1,4 @@
+import { reverseDirectorReview } from './desktopAutomationDirector';
 import { executeDesktopRehearsal } from './desktopAutomationRehearsal';
 import { applyDesktopAction, applyDesktopActionSource } from './desktopAutomationActionSource';
 import { prepareDialogueSchedule } from './desktopAutomationSchedule';
@@ -374,6 +375,19 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
   }
   try {
     editorProjectStore.assertProjectOperationIdle();
+    if (command.name === 'director.review') {
+      const saved = request.directorReceipt;
+      if (command.action.kind !== 'reverse' || !saved || saved.id !== command.action.reviewId) {
+        return fail('INVALID_REQUEST', 'This review has not been verified by the desktop editor.');
+      }
+      const reversed = reverseDirectorReview(current.project, saved);
+      if (reversed.conflicts.length) return { ok: true, data: { status: 'conflict', reviewId: saved.id,
+        conflicts: reversed.conflicts, revision: current.revision } };
+      if (reversed.project !== current.project) editorProjectStore.editProject(() => ({
+        ...reversed.project, updatedAt: new Date().toISOString(),
+      }), '撤回指定返工');
+      return outcome(current.revision, { status: 'reversed', reviewId: saved.id });
+    }
     if (command.name === 'rehearsal') return executeDesktopRehearsal(command, {
       current, edit: (project, operation) => editProject(project, operation).project, preview: previewDraft,
       commit: project => {

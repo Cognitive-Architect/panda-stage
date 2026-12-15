@@ -58,7 +58,11 @@ async function fixture(run: (setup: {
   const releaseJob = vi.fn<(id: string) => void>();
   const renderer: FrameRenderer = {
     loadProbe: async () => { throw new Error('Observation may not use probe rendering.'); },
-    loadFormal: async request => { loads.push(ExportLoadFormalRequestSchema.parse(request)); return { jobId: request.jobId, acknowledged: true }; },
+    loadFormal: async request => {
+      const parsed = ExportLoadFormalRequestSchema.parse(request);
+      loads.push({ ...parsed, project: ProjectSchema.parse(parsed.project) });
+      return { jobId: request.jobId, acknowledged: true };
+    },
     renderFrame: async request => {
       renders.push(request);
       const load = loads.find(entry => entry.jobId === request.jobId)!;

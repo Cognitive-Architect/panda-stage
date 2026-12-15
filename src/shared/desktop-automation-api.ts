@@ -1,3 +1,4 @@
+import { DesktopDirectorCommandSchema, DirectorReceiptSchema } from './desktop-automation-director-api';
 import { DesktopSeriesCommandSchema } from './desktop-automation-series-api';
 import { ExportObservationRegionSchema, MAX_OBSERVATION_SAMPLES } from './desktop-frame-observation';
 import { makeDesktopRehearsalSchema } from './desktop-automation-rehearsal-api';
@@ -581,6 +582,7 @@ const ReconcileProduction = z.strictObject({ name: z.literal('production.reconci
 const DesktopRehearsalSchema = makeDesktopRehearsalSchema(z.discriminatedUnion('name', [...EditSchema.options, layerKeyframeStep, ShotRenameSchema]));
 export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   DesktopRehearsalSchema,
+  DesktopDirectorCommandSchema,
   ReconcileProduction,
   z.object({ name: z.literal('state') }).strict(),
   z.strictObject({ name: z.literal('query'), target: QueryTargetSchema }),
@@ -1055,6 +1057,7 @@ export const DesktopAutomationRendererRequestSchema = z.object({
   productionSlotAliases: ProductionSlotAliasesSchema.optional(),
   productionMediaImport: z.literal(true).optional(),
   productionRecoveryRequestId: z.uuid().optional(),
+  directorReceipt: DirectorReceiptSchema.optional(),
 }).strict();
 
 export const DesktopAutomationResultSchema = z.discriminatedUnion('ok', [

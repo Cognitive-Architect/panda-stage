@@ -1,3 +1,4 @@
+import { prepareDirectorReview } from './desktopAutomationDirector';
 import type { Project } from '../../domain/models/project';
 import { applyRehearsalChanges, rehearsalChanges, type RehearsalChange } from '../../domain/services/RehearsalChanges';
 import type { DesktopAutomationRendererRequest, DesktopAutomationResult } from '../../shared/desktop-automation-api';
@@ -110,8 +111,12 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         const candidate = find(action.candidateId);
         const rebased = applyRehearsalChanges(editor.current.project, candidate.changes);
         if (rebased.conflicts.length) return result({ status: 'conflict', conflicts: rebased.conflicts, revision: editor.current.revision });
+        const directorReceipt = action.directorNote && rebased.project !== editor.current.project
+          ? prepareDirectorReview(editor.current.project, rebased.project, set.shotIds, action.directorNote)
+          : undefined;
         const revision = rebased.project === editor.current.project ? editor.current.revision : editor.commit(rebased.project);
-        return result({ status: 'confirmed', candidateId: candidate.id, revision, changed: revision !== editor.current.revision });
+        return result({ status: 'confirmed', candidateId: candidate.id, revision, changed: revision !== editor.current.revision,
+          ...(directorReceipt && revision !== editor.current.revision ? { directorReceipt } : {}) });
       }
       case 'release':
         if (action.candidateId) set.candidates.delete(action.candidateId);
