@@ -76,3 +76,13 @@ it('shows real candidate IDs on request and resolves ambiguity through the exist
     status: 'matched', layerId: expect.any(String), selected: { kind: 'image', assetId: duplicateId },
   }] } }] });
 });
+
+
+it('rejects competing time authorities and undefined anchors in typed beats', () => {
+  for (const beat of [
+    { atMs: 300, anchor: 'end' },
+    { atMs: 300, offsetMs: 120, parameters: ['OFFSET = 200ms'] },
+    { dialogue: 'intro', durationMs: 120, parameters: ['时长=2s'] },
+  ]) expect(parse({ version: 1, shots: [{ name: '测试', dialogue: [{ speaker: '旁白', key: 'intro', text: '开场' }],
+    beats: [{ action: '淡入', ...beat }] }] }).success).toBe(false);
+});

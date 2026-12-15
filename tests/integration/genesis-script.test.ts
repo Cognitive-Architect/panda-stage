@@ -639,7 +639,8 @@ it('turns a structured script into saved editable shots through the existing Gen
     const script = { version: 1, shots: [{
       name: '车站', durationMs: 2300, cast: [{ name: '旅人', appearance: 'image' }], props: [{ key: 'bench', name: '圆凳' }],
       dialogue: [{ key: 'greeting', speaker: '旅人', text: '到站了。' }],
-      beats: [{ dialogue: 'greeting', action: '淡入', target: { kind: 'prop', ref: 'bench' } }],
+      beats: [{ dialogue: 'greeting', action: '淡入', target: { kind: 'prop', ref: 'bench' },
+        anchor: 'end', offsetMs: 100, durationMs: 400 }],
     }] };
     const run = (command: object) => executeGenesisScriptCommand(DesktopAutomationRendererRequestSchema.parse({
       requestId: randomUUID(), appVersion: 'test', deadlineMs: Date.now() + 10000,
@@ -661,7 +662,7 @@ it('turns a structured script into saved editable shots through the existing Gen
     });
     const prop = produced!.layers.find(layer => layer.source.kind === 'asset' && layer.id !== produced!.backgroundLayerId);
     expect(prop).toBeDefined();
-    expect(preview.data.performances).toMatchObject([{ layerId: prop!.id, status: 'ready' }]);
+    expect(preview.data.performances).toMatchObject([{ layerId: prop!.id, status: 'ready', startMs: 900, endMs: 1300 }]);
     expect(preview.data.blocks).toMatchObject([{ bindings: { scope: 'plan', props: [{ index: 0, name: '圆凳',
       status: 'matched', layerId: prop!.id, provisional: true, selected: { kind: 'image', assetId: expect.any(String) },
     }] } }]);

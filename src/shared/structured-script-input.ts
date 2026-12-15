@@ -20,8 +20,18 @@ const beat = z.strictObject({
   action: actionToken.refine(value => !/[:：]/u.test(value)),
   parameters: z.array(actionToken).max(12).optional(),
   target: z.strictObject({ kind: z.enum(['cast', 'prop']), ref: key }).optional(),
+  anchor: z.enum(['start', 'end']).optional(),
+  offsetMs: z.number().int().min(-86_400_000).max(86_400_000).optional(),
+  durationMs: ms.min(1).optional(),
 }).refine(value => (value.dialogue === undefined) !== (value.atMs === undefined),
-'Specify exactly one dialogue reference or atMs.');
+'Specify exactly one dialogue reference or atMs.')
+  .refine(value => value.anchor === undefined || value.dialogue !== undefined,
+    'A start or end anchor requires a dialogue reference.')
+  .refine(value => !value.parameters?.some(parameter => (
+    (value.anchor !== undefined && /^(?:(?:锚点|anchor)\s*=|(?:起点|开头|结尾|结束|start|end)$)/iu.test(parameter)) ||
+    (value.offsetMs !== undefined && /^(?:(?:偏移|offset)\s*=|[+-]\d+(?:\.\d+)?\s*(?:ms|毫秒|s|sec|秒)$)/iu.test(parameter)) ||
+    (value.durationMs !== undefined && /^(?:时长|duration)\s*=/iu.test(parameter))
+  )), 'Use either typed beat timing or its equivalent in parameters, not both.');
 const structuredScript = z.strictObject({
   version: z.literal(1),
   shots: z.array(z.strictObject({
@@ -74,6 +84,9 @@ const structuredScript = z.strictObject({
         continue;
       }
       const tokens = [anchor, entry.action, ...(entry.parameters ?? [])];
+      if (entry.anchor !== undefined) tokens.push(`锚点=${entry.anchor}`);
+      if (entry.offsetMs !== undefined) tokens.push(`偏移=${entry.offsetMs}ms`);
+      if (entry.durationMs !== undefined) tokens.push(`时长=${entry.durationMs}ms`);
       if (entry.target) {
         const index = slots[entry.target.kind].get(entry.target.ref);
         if (index === undefined || entry.parameters?.some(token => /^目标\s*=/u.test(token))) {
