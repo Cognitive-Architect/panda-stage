@@ -60,25 +60,24 @@ function applyMoveAtTime(
   moveEvents: readonly MoveEvent[],
   timeMs: number,
 ): Point {
-  const mainPosition = { x: basePosition.x, y: basePosition.y };
-
-  for (const event of moveEvents) {
-    // Preserve the formal Move semantics: a future event does not overwrite
-    // the current state, while a completed event holds its final endpoint.
-    if (timeMs < event.startMs) {
-      continue;
-    }
-    const span = Math.max(1, event.endMs - event.startMs);
-    const rawProgress =
-      timeMs > event.endMs
-        ? 1
-        : (timeMs - event.startMs) / span;
-    const progress = ease(rawProgress, event.easing);
-    mainPosition.x = interpolate(event.from.x, event.to.x, progress);
-    mainPosition.y = interpolate(event.from.y, event.to.y, progress);
+  // Every started Move fully replaces Position. Only the last started
+  // event in formal (start, id) order can contribute, including overlap.
+  let low = 0;
+  let high = moveEvents.length;
+  while (low < high) {
+    const mid = low + Math.floor((high - low) / 2);
+    if (timeMs < moveEvents[mid]!.startMs) high = mid;
+    else low = mid + 1;
   }
-
-  return mainPosition;
+  const event = moveEvents[low - 1];
+  if (!event) return { ...basePosition };
+  const span = Math.max(1, event.endMs - event.startMs);
+  const rawProgress = timeMs > event.endMs ? 1 : (timeMs - event.startMs) / span;
+  const progress = ease(rawProgress, event.easing);
+  return {
+    x: interpolate(event.from.x, event.to.x, progress),
+    y: interpolate(event.from.y, event.to.y, progress),
+  };
 }
 
 /** `shakeEvents` must already follow `compareShakeEventOrder`. */
@@ -89,9 +88,8 @@ function applyShakeAtTime(
   const shakeOffset = { x: 0, y: 0 };
 
   for (const event of shakeEvents) {
-    if (timeMs < event.startMs || timeMs > event.endMs) {
-      continue;
-    }
+    if (timeMs < event.startMs) break;
+    if (timeMs > event.endMs) continue;
     const seconds = (timeMs - event.startMs) / 1_000;
     const wave = Math.sin(2 * Math.PI * event.frequencyHz * seconds);
     shakeOffset.x += event.amplitudeX * wave;

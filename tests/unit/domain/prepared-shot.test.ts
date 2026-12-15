@@ -275,6 +275,17 @@ describe('PreparedShot preparation seam (#1616)', () => {
     );
   });
 
+  it('seeks backward across overlapping Moves without changing authored tie or hold semantics', () => {
+    const moves = [
+      { id: 'a', startMs: 0, endMs: 100, from: { x: 0, y: 0 }, to: { x: 100, y: 10 } },
+      { id: 'b', startMs: 40, endMs: 60, from: { x: 400, y: 4 }, to: { x: 600, y: 6 } },
+      { id: 'c', startMs: 40, endMs: 80, from: { x: 40, y: 0 }, to: { x: 80, y: 4 } },
+    ].map(event => ({ ...event, type: 'move' as const, layerId: IDS.layerAsset, easing: 'linear' as const }));
+    const positions = [100, 55, 40, 39, 0, 82].map(time =>
+      evaluateLayerMotionFromEvents({ x: -10, y: -10 }, moves, [], time).mainPosition.x);
+    expect(positions).toEqual([80, 55, 40, 39, 0, 80]);
+  });
+
   it('resolves Position + Shake from grouped events without changing the result', () => {
     const { project, shotId } = buildFixture();
     const shot = project.shots.find((candidate) => candidate.id === shotId)!;

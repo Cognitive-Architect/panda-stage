@@ -575,6 +575,12 @@ export interface LayerEvaluationIndex {
   readonly lookups: PreparedShotLookups;
 }
 
+// Retain only the immutable pre-track result of genuinely static authored
+// bitmap/control Layers. Time, parenting, coverage, dialogue and other
+// dependent projections are still evaluated at the requested frame.
+const staticPreTrackByPreparation =
+  new WeakMap<PreparedShot, Map<string, EvaluatedLayerPreTrackState>>();
+
 export interface ShotEvaluationOptions {
   graphicFrameTimeMs?: number;
   includeShake?: boolean;
@@ -1060,7 +1066,11 @@ export function evaluatePreparedShotAtTime(
               options?.graphicFrameTimeMs ?? timeMs,
             )
           : undefined;
-      const preTrack = evaluateLayerPreTrackState(
+      const canReuseLocalPose = (layer.source.kind === 'asset' || layer.source.kind === 'control') &&
+        !layer.startTimeMs && !layer.shotMotion && !layer.pinWarp && preparedEvents.all.length === 0;
+      let staticPoses = canReuseLocalPose ? staticPreTrackByPreparation.get(prepared) : undefined;
+      const cachedLocalPose = staticPoses?.get(layer.id);
+      const preTrack = cachedLocalPose ?? evaluateLayerPreTrackState(
         shot,
         layer,
         timeMs,
@@ -1074,6 +1084,13 @@ export function evaluatePreparedShotAtTime(
           lookups,
         },
       );
+      if (canReuseLocalPose && !cachedLocalPose) {
+        if (!staticPoses) {
+          staticPoses = new Map();
+          staticPreTrackByPreparation.set(prepared, staticPoses);
+        }
+        staticPoses.set(layer.id, preTrack);
+      }
       // #1460: the pin-warp mesh is resolved once per frame by the single
       // formal evaluator; renderers never re-derive poses or deformation.
       // Asset lookup stays inside the authored-warp branch so a Layer without
