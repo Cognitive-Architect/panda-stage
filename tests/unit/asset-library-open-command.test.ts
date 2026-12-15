@@ -100,7 +100,7 @@ async function mountDock(project: Project) {
     },
   });
   editorProjectStore.open(rootPath, project);
-  shotStore.setCurrentShotId(project.shots[0]!.id);
+  shotStore.select(project.shots[0]!.id);
   const commandsRef: { current: ResourceCommands | null } = { current: null };
 
   function Harness() {

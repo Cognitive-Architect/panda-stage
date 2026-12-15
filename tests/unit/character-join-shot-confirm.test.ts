@@ -101,7 +101,7 @@ describe('Character join-current-shot confirmation locks target shot (R017)', ()
     const { project, characterId, shot1Id, shot2Id } = createTwoShotAdaptiveProject();
     editorProjectStore.open('D:/r017-direct.pandastage', project);
     const originalInstance = editorProjectStore.getProjectInstanceId();
-    shotStore.setCurrentShotId(shot2Id);
+    shotStore.select(shot2Id);
     timelineUiStore.returnToStart(2000);
 
     const leaveAssembly = vi.fn(() => true);
@@ -122,7 +122,7 @@ describe('Character join-current-shot confirmation locks target shot (R017)', ()
     expect(characterLayerCount(1, characterId)).toBe(0);
 
     // Reopen same project root (new openInstanceId) while staying on shot1Id.
-    shotStore.setCurrentShotId(shot1Id);
+    shotStore.select(shot1Id);
     editorProjectStore.open('D:/r017-direct.pandastage', project);
     const placedInstanceMismatch = placeCharacterInCurrentShot({
       characterId,
@@ -143,7 +143,7 @@ describe('Character join-current-shot confirmation locks target shot (R017)', ()
     (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
     const { project, characterId, shot1Id, shot2Id } = createTwoShotAdaptiveProject();
     editorProjectStore.open('D:/r017-standalone.pandastage', project);
-    shotStore.setCurrentShotId(shot1Id);
+    shotStore.select(shot1Id);
     timelineUiStore.returnToStart(2000);
 
     const begin = characterAssemblySessionStore.beginAdaptiveParts(characterId);
@@ -182,7 +182,7 @@ describe('Character join-current-shot confirmation locks target shot (R017)', ()
 
     // 2. Switch shot while confirmation is open -> confirm stops without placing or dropping draft.
     await act(async () => joinButton().click());
-    await act(async () => shotStore.setCurrentShotId(shot2Id));
+    await act(async () => shotStore.select(shot2Id));
     const confirmStale = document.querySelector<HTMLButtonElement>('[data-testid="confirm-dialog-confirm"]')!;
     await act(async () => confirmStale.click());
     expect(characterAssemblySessionStore.getSnapshot()).not.toBeNull();
@@ -204,7 +204,7 @@ describe('Character join-current-shot confirmation locks target shot (R017)', ()
     stubPandaStage();
     const { project, characterId, shot1Id, shot2Id } = createTwoShotAdaptiveProject();
     editorProjectStore.open('D:/r017-adaptive-actions.pandastage', project);
-    shotStore.setCurrentShotId(shot1Id);
+    shotStore.select(shot1Id);
     timelineUiStore.returnToStart(2000);
 
     const begin = characterAssemblySessionStore.beginAdaptiveParts(characterId);
@@ -242,7 +242,7 @@ describe('Character join-current-shot confirmation locks target shot (R017)', ()
     await act(async () => {
       pendingResult = Promise.resolve(actionsRef.current!.joinCurrentShot());
     });
-    await act(async () => shotStore.setCurrentShotId(shot2Id));
+    await act(async () => shotStore.select(shot2Id));
     const confirmStale = document.querySelector<HTMLButtonElement>('[data-testid="confirm-dialog-confirm"]')!;
     await act(async () => confirmStale.click());
     const staleOutcome = await pendingResult!;
@@ -270,7 +270,7 @@ describe('Character join-current-shot confirmation locks target shot (R017)', ()
     stubPandaStage();
     const { project, characterId, shot1Id, shot2Id } = createTwoShotCompositeProject();
     editorProjectStore.open('D:/r017-composite-detail.pandastage', project);
-    shotStore.setCurrentShotId(shot1Id);
+    shotStore.select(shot1Id);
     timelineUiStore.returnToStart(2000);
 
     const begin = characterAssemblySessionStore.begin(characterId);
@@ -298,7 +298,7 @@ describe('Character join-current-shot confirmation locks target shot (R017)', ()
 
     // Switch shot while confirmation is pending -> stops, preserves composite draft, places nothing.
     await act(async () => placeBtn.click());
-    await act(async () => shotStore.setCurrentShotId(shot2Id));
+    await act(async () => shotStore.select(shot2Id));
     const confirmStale = document.querySelector<HTMLButtonElement>('[data-testid="confirm-dialog-confirm"]')!;
     await act(async () => confirmStale.click());
     expect(characterAssemblySessionStore.getSnapshot()).not.toBeNull();
