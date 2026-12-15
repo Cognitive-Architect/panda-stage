@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Konva from 'konva';
 import {
-  evaluateShotAtTime,
+  evaluatePreparedShotAtTime,
   mapProjectTime,
+  prepareShotCached,
   prepareShotCamera,
   resolveExportFrameAuthoringTime,
   type Project,
@@ -117,9 +118,11 @@ export function ExportRendererApp(): React.JSX.Element {
     };
   }, [issue47FlipEvidence, issue47FlipX]);
   const [formalLoad, setFormalLoad] = useState<{
+    seq: number;
     request: ExportLoadFormalRequest;
     assetUrls: Readonly<Record<string, string>>;
   } | null>(null);
+  const formalLoadSeqRef = useRef(0);
   const formalRequest = formalLoad?.request ?? null;
   const formalAssetUrlsRef = useRef<Readonly<Record<string, string>>>({});
   const clearFormalAssetUrls = useCallback(() => {
@@ -192,6 +195,9 @@ export function ExportRendererApp(): React.JSX.Element {
     () => formalRequest ? buildDialogueSubtitleCues(shot.dialogues) : PROBE_SUBTITLE_CUES,
     [formalRequest, shot.dialogues],
   );
+  // One preparation per frozen export snapshot + Shot; every requested frame
+  // of this Job reuses it instead of rebuilding event groups and ID indexes.
+  const preparedShot = useMemo(() => prepareShotCached(project, shot), [project, shot]);
   const { subtitle, evaluatedShot } = useMemo(() => {
     if (formalRequest) {
       return evaluateFormalExportFrame(
@@ -201,15 +207,17 @@ export function ExportRendererApp(): React.JSX.Element {
         subtitleCues,
         formalRequest.dialogueSilence,
         formalRequest.outputLayerId,
+        preparedShot,
       );
     }
-    const evaluatedBaseShot = evaluateShotAtTime(shot, shotLocalTimeMs, project);
+    const evaluatedBaseShot = evaluatePreparedShotAtTime(preparedShot, shotLocalTimeMs);
     return {
       subtitle: evaluateSubtitleAtTime(subtitleCues, evaluatedBaseShot.timeMs),
       evaluatedShot: evaluatedBaseShot,
     };
   }, [
     formalRequest,
+    preparedShot,
     project,
     shot,
     shotLocalTimeMs,
@@ -314,7 +322,8 @@ export function ExportRendererApp(): React.JSX.Element {
         const assetUrls = Object.fromEntries(request.media.map(entry => [entry.assetId,
           URL.createObjectURL(new Blob([entry.bytes], { type: entry.mimeType }))]));
         formalAssetUrlsRef.current = assetUrls;
-        setFormalLoad({ request, assetUrls });
+        formalLoadSeqRef.current += 1;
+        setFormalLoad({ seq: formalLoadSeqRef.current, request, assetUrls });
       },
     );
     const removeFrameListener = window.pandaStageHidden.onRenderFrame(
@@ -635,7 +644,7 @@ export function ExportRendererApp(): React.JSX.Element {
         renderToken={
           frameRequest
             ? `${frameRequest.jobId}:${frameRequest.frameIndex}`
-            : 'initial'
+            : `initial:${formalLoad?.seq ?? 0}`
         }
       />
     </main>
