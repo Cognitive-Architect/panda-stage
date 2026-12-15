@@ -55,6 +55,8 @@ export interface PreparedShot {
   readonly layers: readonly Layer[];
   readonly layersById: ReadonlyMap<string, Layer>;
   readonly eventsByLayerId: ReadonlyMap<string, PreparedLayerEvents>;
+  /** Present only for layers whose local pose has no between-boundary changes. */
+  readonly localPoseBoundaries: ReadonlyMap<string, readonly number[]>;
   /** Shared empty record for Layers without events. */
   readonly emptyLayerEvents: PreparedLayerEvents;
   readonly coverageMasks: ShotCoverageMaskResolution;
@@ -191,6 +193,17 @@ export function prepareShot(project: Project, rawShot: Shot, lookups = scanLooku
   for (const [layerId, events] of grouped) {
     eventsByLayerId.set(layerId, prepareLayerEvents(events));
   }
+  const localPoseBoundaries = new Map<string, readonly number[]>();
+  for (const layer of layers) {
+    if ((layer.source.kind !== 'asset' && layer.source.kind !== 'control') ||
+        layer.startTimeMs || layer.shotMotion || layer.pinWarp) continue;
+    const events = eventsByLayerId.get(layer.id)?.all ?? EMPTY_EVENTS.all;
+    if (events.every(event => event.type === 'visibility' || event.type === 'flip')) {
+      // The event sort is already (startMs, id). Equal-time precedence remains
+      // in the formal evaluator; this index only determines when to rerun it.
+      localPoseBoundaries.set(layer.id, [...new Set(events.map(event => event.startMs))]);
+    }
+  }
   return {
     project,
     shot,
@@ -199,6 +212,7 @@ export function prepareShot(project: Project, rawShot: Shot, lookups = scanLooku
     layers,
     layersById,
     eventsByLayerId,
+    localPoseBoundaries,
     emptyLayerEvents: EMPTY_EVENTS,
     coverageMasks: resolveShotCoverageMasks(shot),
     lookups,

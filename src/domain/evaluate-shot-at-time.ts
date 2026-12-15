@@ -575,11 +575,22 @@ export interface LayerEvaluationIndex {
   readonly lookups: PreparedShotLookups;
 }
 
-// Retain only the immutable pre-track result of genuinely static authored
-// bitmap/control Layers. Time, parenting, coverage, dialogue and other
-// dependent projections are still evaluated at the requested frame.
-const staticPreTrackByPreparation =
-  new WeakMap<PreparedShot, Map<string, EvaluatedLayerPreTrackState>>();
+// One local pose per eligible Layer in the exact immutable preparation.
+// World dependencies, masks, locks and caller-specific projections continue
+// through the same formal evaluation after this cache.
+const localPoseByPreparation =
+  new WeakMap<PreparedShot, Map<string, { boundary: number; pose: EvaluatedLayer }>>();
+
+function localPoseBoundary(boundaries: readonly number[], timeMs: number): number {
+  let lo = 0;
+  let hi = boundaries.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (boundaries[mid]! <= timeMs) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
 
 export interface ShotEvaluationOptions {
   graphicFrameTimeMs?: number;
@@ -966,8 +977,18 @@ export function evaluatePreparedShotAtTime(
   const includeShake = options?.includeShake !== false;
   const noShakes: readonly ShakeEvent[] = [];
 
+  const eligible = prepared.localPoseBoundaries;
+  let localPoses = localPoseByPreparation.get(prepared);
+  if (!localPoses && eligible.size > 0) {
+    localPoses = new Map();
+    localPoseByPreparation.set(prepared, localPoses);
+  }
   const layers = prepared.layers
     .map((layer): EvaluatedLayer => {
+      const boundaries = eligible.get(layer.id);
+      const boundary = boundaries ? localPoseBoundary(boundaries, timeMs) : undefined;
+      const cached = boundary === undefined ? undefined : localPoses?.get(layer.id);
+      if (cached && cached.boundary === boundary) return { ...cached.pose };
       const preparedEvents = preparedLayerEvents(prepared, layer.id);
       const actionEvent = layer.source.kind === 'character'
         ? preparedEvents.characterActions?.find((event) =>
@@ -1066,11 +1087,7 @@ export function evaluatePreparedShotAtTime(
               options?.graphicFrameTimeMs ?? timeMs,
             )
           : undefined;
-      const canReuseLocalPose = (layer.source.kind === 'asset' || layer.source.kind === 'control') &&
-        !layer.startTimeMs && !layer.shotMotion && !layer.pinWarp && preparedEvents.all.length === 0;
-      let staticPoses = canReuseLocalPose ? staticPreTrackByPreparation.get(prepared) : undefined;
-      const cachedLocalPose = staticPoses?.get(layer.id);
-      const preTrack = cachedLocalPose ?? evaluateLayerPreTrackState(
+      const preTrack = evaluateLayerPreTrackState(
         shot,
         layer,
         timeMs,
@@ -1084,13 +1101,6 @@ export function evaluatePreparedShotAtTime(
           lookups,
         },
       );
-      if (canReuseLocalPose && !cachedLocalPose) {
-        if (!staticPoses) {
-          staticPoses = new Map();
-          staticPreTrackByPreparation.set(prepared, staticPoses);
-        }
-        staticPoses.set(layer.id, preTrack);
-      }
       // #1460: the pin-warp mesh is resolved once per frame by the single
       // formal evaluator; renderers never re-derive poses or deformation.
       // Asset lookup stays inside the authored-warp branch so a Layer without
@@ -1183,7 +1193,7 @@ export function evaluatePreparedShotAtTime(
           ? resolveAuthoredMouthOpenOverride(project, layer)
           : null;
 
-      return {
+      const pose: EvaluatedLayer = {
         id: layer.id,
         ...(pinWarp ? { pinWarp } : {}),
         ...(animationValues ? { animationValues, animationTimeMs: timeMs } : {}),
@@ -1233,6 +1243,8 @@ export function evaluatePreparedShotAtTime(
         zIndex: layer.zIndex,
         ...(layer.visualEffects ? { visualEffects: layer.visualEffects } : {}),
       };
+      if (boundary !== undefined) localPoses?.set(layer.id, { boundary, pose: { ...pose } });
+      return pose;
     });
 
   // The mask projection is resolved exactly once, after the final bone /

@@ -357,3 +357,37 @@ describe('Animation track key lookup (#1616)', () => {
     }
   });
 });
+
+it('reuses only exact discrete local intervals and re-evaluates parent space on each seek', () => {
+  const project = buildProjectWithAnimation();
+  const original = project.shots[0]!;
+  const shot: Project['shots'][number] = {
+    ...original,
+    layers: original.layers.map(layer => layer.id === IDS.layerAsset
+      ? { ...layer, visible: true, flipX: false, parentLayerId: IDS.layerChar }
+      : layer),
+    timelineEvents: [
+      { id: randomUUID(), type: 'visibility', layerId: IDS.layerAsset, startMs: 120, endMs: 350, visible: false },
+      { id: randomUUID(), type: 'visibility', layerId: IDS.layerAsset, startMs: 350, endMs: 600, visible: true },
+      { id: randomUUID(), type: 'flip', layerId: IDS.layerAsset, startMs: 350, endMs: 600, flipped: true },
+      { id: randomUUID(), type: 'move', layerId: IDS.layerChar, startMs: 0, endMs: 600,
+        from: { x: 0, y: 0 }, to: { x: 600, y: 0 }, easing: 'linear' },
+    ],
+  };
+  const prepared = prepareShotCached(project, shot);
+  expect(prepared.localPoseBoundaries.get(IDS.layerAsset)).toEqual([120, 350]);
+  expect(prepared.localPoseBoundaries.has(IDS.layerChar)).toBe(false);
+  const at = (t: number) => evaluatePreparedShotAtTime(prepared, t, { graphicFrameTimeMs: t + 1 })
+    .layers.find(layer => layer.id === IDS.layerAsset)!;
+  const a = at(130), b = at(245);
+  expect(a).toMatchObject({ visible: false, flipX: false });
+  expect(b).toMatchObject({ visible: false, flipX: false });
+  expect(a.parentSpace).toBeDefined();
+  expect(b.parentSpace?.tx).not.toEqual(a.parentSpace?.tx);
+  expect(at(350)).toMatchObject({ visible: true, flipX: true });
+  expect(at(349)).toMatchObject({ visible: false, flipX: false });
+  expect(at(119)).toMatchObject({ visible: true, flipX: false });
+  const edited = { ...shot, timelineEvents: [] };
+  expect(evaluatePreparedShotAtTime(prepareShotCached(project, edited), 350)
+    .layers.find(layer => layer.id === IDS.layerAsset)).toMatchObject({ visible: true, flipX: false });
+});
