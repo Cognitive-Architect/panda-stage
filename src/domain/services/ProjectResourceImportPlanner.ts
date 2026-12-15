@@ -384,7 +384,7 @@ function* timelinePartVisualSources(events: Shot['timelineEvents']) {
  * multiple selected items sharing animations/assets.
  */
 /** A whole Shot explicitly opted into by desktop automation, never a stored template. */
-type ShotSource = { id: string; name: string; authored?: Shot; snapshot: ShotTemplateSnapshot & Partial<Pick<Shot, 'dialogues' | 'dialogueAnchors' | 'sharedSceneLink'>> };
+type ShotSource = { id: string; name: string; authored?: Shot; snapshot: ShotTemplateSnapshot & Partial<Pick<Shot, 'dialogues' | 'dialogueAnchors' | 'sharedSceneLink' | 'recurringRules'>> };
 function shotSources(project: Project, templateIds: readonly string[], wholeIds: readonly string[] = []): ShotSource[] {
   const snapshotIds = new Set(templateIds), authoredIds = new Set(wholeIds);
   return [...(project.shotTemplates ?? []).filter(item => snapshotIds.has(item.id)),
@@ -757,7 +757,7 @@ export function collectProjectResourceClosure(
       issues.push('所选镜头模板在来源项目中不存在');
       return;
     }
-    const templateLabel = `镜头模板“${template.name}”`;
+    const templateLabel = `${whole ? '完整镜头' : '镜头模板'}“${template.name}”`;
     (whole ? collectedWholeShotIds : collectedShotTemplateIds).push(template.id);
     const { snapshot } = template;
     if (authored?.sharedSceneLink) {
@@ -787,6 +787,34 @@ export function collectProjectResourceClosure(
       }
       for (const assetId of layerAppearanceAssetIds(layer.characterAppearance)) collectAsset(assetId, 'image', templateLabel);
       if (layer.shotMotion?.graphicBasis) collectAnimation(layer.shotMotion.graphicBasis.animationId, templateLabel);
+    }
+    if (whole && snapshot.recurringRules?.length) {
+      const layersById = new Map(snapshot.layers.map(layer => [layer.id, layer]));
+      for (const rule of snapshot.recurringRules) {
+        const layer = layersById.get(rule.layerId);
+        const character = layer?.source.kind === 'character' ? charactersById.get(layer.source.characterId) : undefined;
+        const ruleLabel = `${templateLabel}的周期表演规则“${rule.name}”（${rule.id}）`;
+        const alternative = '请在来源镜头修复该规则，或跳过这个镜头。';
+        if (!character) {
+          issues.push(`${ruleLabel}的目标角色图层无效（${rule.layerId}）。${alternative}`);
+          continue;
+        }
+        const missingExpression = [rule.expressionId, rule.returnExpressionId].find(id =>
+          id && !character.expressions?.some(expression => expression.id === id));
+        if (missingExpression) {
+          issues.push(`${ruleLabel}引用了该角色不存在的表情（${missingExpression}）。${alternative}`);
+        }
+        if (rule.actionId) {
+          const action = character.actions?.find(candidate => candidate.id === rule.actionId);
+          if (!action) {
+            issues.push(`${ruleLabel}引用了该角色不存在的动作（${rule.actionId}）。${alternative}`);
+          } else if ('kind' in action && action.instanceScope) {
+            // The import's action map can fall back to a shared origin for
+            // placements; doing that for an editable rule could change its behavior.
+            issues.push(`${ruleLabel}使用了无法原样复制的实例私有动作“${action.name}”。请改用共享动作，或跳过这个镜头。`);
+          }
+        }
+      }
     }
     const events = [...snapshot.timelineEvents, ...(snapshot.retainedBeyondDuration?.timelineEvents ?? [])];
     for (const event of events) {
@@ -2694,7 +2722,7 @@ export function buildImportedProjectCandidate(options: {
     if (!template) throw new Error(`Missing source Shot or template ${templateId}.`);
     const sourceLink = whole && 'sharedSceneLink' in template ? template.sharedSceneLink : undefined;
     let layerIds: ReadonlyMap<string, string> = new Map();
-    const snapshot = 'snapshot' in template ? template.snapshot
+    const snapshot: ShotSource['snapshot'] = 'snapshot' in template ? template.snapshot
       : applyWholeShotOverrides(sourceProject, template, selection);
     const retain = !whole && retainedIds.has(templateId);
     const allocatedName = allocateUniqueResourceName(
@@ -2704,6 +2732,7 @@ export function buildImportedProjectCandidate(options: {
     const rebased = buildShotFromTemplateSnapshot(rebindShotContentCharacterActions(sourceProject, snapshot), {
         allocateId,
         name: allocatedName.name,
+        ...(whole && snapshot.recurringRules?.length ? { recurringRules: snapshot.recurringRules } : {}),
         ...(sourceLink ? { onLayerIds: ids => { layerIds = ids; } } : {}),
         remap: {
           assetId: remapAsset,

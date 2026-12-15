@@ -93,6 +93,7 @@ interface ShotContent {
   backgroundLayerId: string | null;
   audioClips: Shot['audioClips'];
   creativeIntents?: Shot['creativeIntents'];
+  recurringRules?: Shot['recurringRules'];
   dialogues: Shot['dialogues'];
   dialogueAnchors?: Shot['dialogueAnchors'];
   timelineEvents: Shot['timelineEvents'];
@@ -351,6 +352,11 @@ function cloneShotContent(
     ...(content.creativeIntents?.length ? { creativeIntents: content.creativeIntents.map(intent => ({
       ...intent, id: allocateId(), ...(intent.kind === 'action' ? { layerId: layerIds.get(intent.layerId)! } : {}),
     })) } : {}),
+    ...(content.recurringRules?.length ? { recurringRules: content.recurringRules.map(rule => {
+      const layerId = layerIds.get(rule.layerId);
+      if (!layerId) throw new Error(`周期表演规则“${rule.name}”的目标图层不存在。`);
+      return { ...rule, id: allocateId(), layerId };
+    }) } : {}),
     ...(dialogueAnchors.length ? { dialogueAnchors } : {}),
     dialogues: content.dialogues.map((dialogue) => ({
       ...structuredClone(dialogue),
@@ -592,6 +598,8 @@ export function buildShotFromTemplateSnapshot(
     name: string;
     durationMs?: number;
     remap?: Partial<ShotTemplateDefinitionRemap>;
+    /** Complete Shot import only; stored templates never own recurring rules. */
+    recurringRules?: Shot['recurringRules'];
     onLayerIds?: (ids: ReadonlyMap<string, string>) => void;
   },
 ): Shot {
@@ -780,6 +788,18 @@ export function buildShotFromTemplateSnapshot(
       ...(dialogue.preparedAudio ? { preparedAudio: { ...dialogue.preparedAudio,
         assetId: remap.assetId?.(dialogue.preparedAudio.assetId) ?? dialogue.preparedAudio.assetId } } : {}),
     })),
+    ...(options.recurringRules?.length ? { recurringRules: options.recurringRules.map(rule => {
+      const ownerId = layerCharacterSource.get(rule.layerId);
+      if (!ownerId) throw new Error(`周期表演规则“${rule.name}”的角色图层不存在。`);
+      return {
+        ...rule,
+        ...(rule.actionId ? { actionId: remap.actionId?.(ownerId, rule.actionId) ?? rule.actionId } : {}),
+        ...(rule.expressionId ? { expressionId: remap.expressionId?.(ownerId, rule.expressionId) ?? rule.expressionId } : {}),
+        ...(rule.returnExpressionId ? {
+          returnExpressionId: remap.expressionId?.(ownerId, rule.returnExpressionId) ?? rule.returnExpressionId,
+        } : {}),
+      };
+    }) } : {}),
     ...(snapshot.dialogueAnchors?.length ? { dialogueAnchors: snapshot.dialogueAnchors } : {}),
     timelineEvents: snapshot.timelineEvents.map(event => remapEvent(event)),
     ...(snapshot.retainedBeyondDuration ? { retainedBeyondDuration: {

@@ -34,6 +34,7 @@ import {
   type Project,
 } from '../../src/domain';
 import { extractSharedSceneFromShot, updateSharedSceneMember } from '../../src/domain/services/SharedSceneService';
+import { applyRecurringPerformanceRule } from '../../src/domain/services/TimelineIntelligenceService';
 import { evaluateFormalExportFrame } from '../../src/export-renderer/evaluateExportShotAtTime';
 import { ProjectResourceImportApplyResponseSchema } from '../../src/shared/project-resource-import-api';
 import { buildStageRenderModel } from '../../src/shared/stage/render-model';
@@ -800,6 +801,124 @@ describe('ProjectResourceImportService integration', () => {
     expect(edited.audioClips).toEqual([]);
     expect(edited.dialogueAnchors![0]).toMatchObject({ dialogueId: edited.dialogues[0]!.id });
     expect(edited.camera!.keys[0]!.dialogueAnchorId).toBe(edited.dialogueAnchors![0]!.id);
+    expect(await readFile(path.join(sourceRoot, 'project.json'), 'utf8')).toBe(document);
+  });
+
+  it('copies editable recurring expression and action rules to disk with independent complete Shot identities', async () => {
+    const dir = await makeTempDir('panda-whole-shot-recurring-');
+    const { sourceRoot, sourceProject, characterId } = await createSourceFixture(dir);
+    const actor = sourceProject.characters[0]!;
+    if (actor.mode !== 'adaptive-parts' || !actor.defaultExpressionId) throw new Error('Expected an expressive parts actor');
+    const initialExpression = actor.expressions![0]!;
+    const closedExpression = { ...initialExpression, id: randomUUID(), name: '闭眼' };
+    const actionId = randomUUID();
+    const prepared = ProjectSchema.parse({
+      ...sourceProject, characters: [{
+        ...actor, expressions: [...actor.expressions!, closedExpression],
+        faceBinding: { targetPartId: actor.parts[0]!.partId, replacePartIds: [],
+          anchorRect: { x: 0, y: 0, width: 100, height: 100 },
+          placement: { offsetX: 0, offsetY: 0, scale: 1, rotationDeg: 0, flipX: false } },
+        actions: [{
+          id: actionId, kind: 'layered', name: '待机动作',
+          tracks: [{ partId: actor.parts[0]!.partId, property: 'transform.rotationDeg',
+            keys: [{ timeMs: 0, value: 0, interpolationToNext: 'linear' },
+              { timeMs: 500, value: 20, interpolationToNext: 'linear' }] }],
+        }],
+      }],
+    });
+    const shots = new ShotService(), layers = new LayerService();
+    let fixture = prepared;
+    for (const name of ['眨眼与待机 A', '眨眼与待机 B', '旧规则残留']) {
+      fixture = shots.create(fixture, { name, durationMs: 2000 });
+      fixture = layers.createFromAdaptiveCharacter(fixture, fixture.shots.at(-1)!.id, characterId, { x: 300, y: 300 }).project;
+    }
+    const missingReturn = randomUUID();
+    for (const shot of fixture.shots) {
+      const layerId = shot.layers[0]!.id;
+      fixture = applyRecurringPerformanceRule(fixture, shot.id, {
+        id: randomUUID(), layerId, name: '周期眨眼', kind: 'expression', expressionId: closedExpression.id,
+        returnExpressionId: initialExpression.id, startMs: 0, endMs: 200, intervalMs: 200, holdMs: 40, enabled: true,
+      }).project;
+      fixture = applyRecurringPerformanceRule(fixture, shot.id, {
+        id: randomUUID(), layerId, name: '周期待机', kind: 'action', actionId,
+        startMs: 0, endMs: 1000, intervalMs: 400, holdMs: 100, enabled: false,
+      }).project;
+    }
+    const [first, second, invalid] = fixture.shots;
+    const source = ProjectSchema.parse({ ...fixture, shots: [first, second, {
+      ...invalid!, recurringRules: invalid!.recurringRules!.map(rule => rule.kind === 'expression'
+        ? { ...rule, returnExpressionId: missingReturn } : rule),
+    }] });
+    const document = JSON.stringify(source);
+    await writeFile(path.join(sourceRoot, 'project.json'), document);
+    const projectService = new ProjectService();
+    const targetRoot = path.join(dir, 'target.pandastage');
+    const { project } = await projectService.create(targetRoot, { name: '周期表演目标' });
+    const scope = { projectRoot: targetRoot, project, baseRevision: 0, openInstanceId: 8 };
+    const importer = new ProjectResourceImportService({ projectService,
+      getCurrentProjectSnapshot: () => ({ project, revision: 0, openInstanceId: 8 }) });
+    const choice = await importer.selectSourceProject(scope, sourceRoot, false, true);
+    if (!choice.ok || choice.status !== 'selected') throw new Error('No formal source.');
+    expect(choice.items.filter(item => item.kind === 'whole-shot')).toMatchObject([
+      { id: first!.id, supported: true }, { id: second!.id, supported: true }, {
+        id: invalid!.id, supported: false, reason: expect.stringContaining('周期眨眼'),
+      },
+    ]);
+    const input = { ...scope, sourceToken: choice.sourceToken };
+    const incompatible = { ...input, resources: [{ kind: 'whole-shot' as const, id: invalid!.id }] };
+    const before = await readFile(path.join(targetRoot, 'project.json'));
+    expect(importer.previewImport(incompatible)).toMatchObject({ issues: [
+      expect.stringContaining(`不存在的表情（${missingReturn}）。请在来源镜头修复该规则，或跳过这个镜头`),
+    ] });
+    await expect(importer.importResources(incompatible)).rejects.toThrow(/周期眨眼/);
+    expect(await readFile(path.join(targetRoot, 'project.json'))).toEqual(before);
+
+    const valid = { ...input, resources: [first!, second!].map(shot => ({ kind: 'whole-shot' as const, id: shot.id })) };
+    expect(importer.previewImport(valid)).toMatchObject({ issues: [], templateCount: 0, wholeShotCount: 2 });
+    const receipt = await importer.importResources(valid);
+    const reopened = (await projectService.openReadOnly(targetRoot)).project;
+    expect(reopened.characters).toHaveLength(1);
+    const targetActor = reopened.characters[0]!;
+    const targetClosed = targetActor.expressions!.find(expression => expression.name === '闭眼')!;
+    const targetAction = targetActor.actions![0]!;
+    expect(targetActor.id).not.toBe(characterId);
+    expect(targetClosed.id).not.toBe(closedExpression.id);
+    expect(targetActor.defaultExpressionId).not.toBe(initialExpression.id);
+    expect(targetAction.id).not.toBe(actionId);
+    const allTargetRuleIds = new Set<string>();
+    for (const [index, transferred] of reopened.shots.entries()) {
+      const authored = [first!, second!][index]!;
+      const [blink, idle] = transferred.recurringRules!;
+      expect(transferred.id).toBe(receipt.wholeShotResults![index]!.targetId);
+      expect(transferred.id).not.toBe(authored.id);
+      expect(transferred.layers[0]!.id).not.toBe(authored.layers[0]!.id);
+      expect(transferred.layers[0]!.source).toMatchObject({ kind: 'character', characterId: targetActor.id });
+      expect(transferred.recurringRules).toEqual([
+        { ...authored.recurringRules![0], id: blink!.id, layerId: transferred.layers[0]!.id,
+          expressionId: targetClosed.id, returnExpressionId: targetActor.defaultExpressionId },
+        { ...authored.recurringRules![1], id: idle!.id, layerId: transferred.layers[0]!.id, actionId: targetAction.id },
+      ]);
+      expect(transferred.timelineEvents).toEqual(authored.timelineEvents.map((event, i) => ({
+        ...event, id: transferred.timelineEvents[i]!.id, layerId: transferred.layers[0]!.id,
+        expressionId: i === 0 ? targetClosed.id : targetActor.defaultExpressionId,
+      })));
+      expect(evaluateShotAtTime(transferred, 0, reopened).layers[0]!.currentExpressionId).toBe(targetClosed.id);
+      expect(evaluateShotAtTime(transferred, 80, reopened).layers[0]!.currentExpressionId).toBe(targetActor.defaultExpressionId);
+      for (const [ruleIndex, rule] of transferred.recurringRules!.entries()) {
+        expect(rule.id).not.toBe(authored.recurringRules![ruleIndex]!.id);
+        allTargetRuleIds.add(rule.id);
+      }
+      const edited = applyRecurringPerformanceRule(reopened, transferred.id, { ...idle!, enabled: true, startMs: 200 });
+      const changed = edited.project.shots[index]!;
+      expect(changed.recurringRules).toContainEqual({ ...idle, enabled: true, startMs: 200 });
+      expect(changed.timelineEvents.filter(event => edited.createdEventIds.includes(event.id))).toMatchObject([
+        { type: 'character-action', actionId: targetAction.id, layerId: idle!.layerId, startMs: 200, endMs: 300 },
+        { type: 'character-action', actionId: targetAction.id, layerId: idle!.layerId, startMs: 600, endMs: 700 },
+      ]);
+      expect(evaluateShotAtTime(transferred, 250, reopened).layers[0]!.layeredCharacterAction).toBeUndefined();
+      expect(evaluateShotAtTime(changed, 250, edited.project).layers[0]!.layeredCharacterAction?.action.id).toBe(targetAction.id);
+    }
+    expect(allTargetRuleIds.size).toBe(4);
     expect(await readFile(path.join(sourceRoot, 'project.json'), 'utf8')).toBe(document);
   });
 
