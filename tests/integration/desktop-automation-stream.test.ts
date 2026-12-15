@@ -2,7 +2,7 @@ import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
-import { createServer } from 'node:net';
+import { createConnection, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
@@ -12,8 +12,43 @@ import { buildProject, IDS } from '../unit/domain/testProject';
 import type { BrowserWindow, IpcMain } from 'electron';
 import { expect, it, vi } from 'vitest';
 import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
-import { DesktopAutomationRendererRequestSchema, type DesktopAutomationRendererRequest, type DesktopAutomationResult } from '../../src/shared/desktop-automation-api';
+import { DESKTOP_AUTOMATION_PROTOCOL, DesktopAutomationRendererRequestSchema, type DesktopAutomationRendererRequest, type DesktopAutomationResult } from '../../src/shared/desktop-automation-api';
 import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
+
+it('reads a fragmented UTF-8 command, then a complete command on the same connection', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-stream-fragments-'));
+  const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+  const stop = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, getWindow: () => null,
+    userData: dir, cliFile: path.resolve('scripts/panda-live.cjs'), appVersion: 'stream-fragments' });
+  try {
+    const name = (await readdir(dir)).find(entry => entry.startsWith('desktop-automation-'))!;
+    const { port, credential } = JSON.parse(await readFile(path.join(dir, name), 'utf8'));
+    const socket = createConnection({ host: '127.0.0.1', port });
+    const lines = createInterface({ input: socket })[Symbol.asyncIterator]();
+    const id = randomUUID();
+    const nextId = randomUUID();
+    const frame = (requestId: string, command: object) => Buffer.from(JSON.stringify({
+      protocol: DESKTOP_AUTOMATION_PROTOCOL, credential, stream: { id: requestId }, command,
+    }) + '\n');
+    try {
+      const packet = frame(id, { name: 'library.search', roots: [dir], search: '中文' });
+      const split = packet.indexOf(Buffer.from('中文')) + 1;
+      socket.write(packet.subarray(0, split));
+      await new Promise(resolve => setTimeout(resolve, 15));
+      socket.write(packet.subarray(split, -1));
+      await new Promise(resolve => setTimeout(resolve, 15));
+      socket.write(packet.subarray(-1));
+      expect(JSON.parse((await lines.next()).value)).toMatchObject({ id, result: { ok: true } });
+      socket.write(frame(nextId, { name: 'session.info' }));
+      expect(JSON.parse((await lines.next()).value)).toMatchObject({ id: nextId, result: { ok: true } });
+    } finally {
+      socket.destroy();
+    }
+  } finally {
+    stop();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 it('keeps a correlated CLI connection, refreshes bound revisions and refuses to follow a changed Project', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-stream-'));

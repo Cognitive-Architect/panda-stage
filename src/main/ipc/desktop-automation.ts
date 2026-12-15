@@ -933,24 +933,43 @@ export async function startDesktopAutomation(options: {
       pending.delete(activeRequestId);
     });
     let input = Buffer.alloc(0);
+    let inputBytes = 0;
     let persistent = false;
 
     function parseLine(chunk: Buffer): void {
-      input = Buffer.concat([input, chunk]);
-      if (input.length > DESKTOP_AUTOMATION_MAX_REQUEST_BYTES) {
+      const prefixBytes = inputBytes;
+      const requestBytes = prefixBytes + chunk.byteLength;
+      if (requestBytes > DESKTOP_AUTOMATION_MAX_REQUEST_BYTES) {
         socket.removeListener('data', parseLine);
         socket.end(`${JSON.stringify(failure('INVALID_REQUEST', 'Request exceeds the local command size limit.'))}\n`);
         return;
       }
-      const end = input.indexOf(10);
-      if (end === -1) return;
+      const newline = chunk.indexOf(10);
+      let line = chunk;
+      if (prefixBytes || newline === -1) {
+        // A complete command needs no copy. Fragmented commands grow
+        // amortized-linearly instead of repeatedly copying and rescanning.
+        if (input.length < requestBytes) {
+          const expanded = Buffer.alloc(Math.min(DESKTOP_AUTOMATION_MAX_REQUEST_BYTES,
+            Math.max(requestBytes, 4096, input.length * 2)));
+          input.copy(expanded, 0, 0, prefixBytes);
+          input = expanded;
+        }
+        chunk.copy(input, prefixBytes);
+        inputBytes = requestBytes;
+        if (newline === -1) return;
+        line = input.subarray(0, requestBytes);
+      }
+      input = Buffer.alloc(0);
+      inputBytes = 0;
+      const end = prefixBytes + newline;
       socket.pause();
       socket.removeListener('data', parseLine);
       const received = performance.now();
       let value: unknown;
-      try { value = JSON.parse(input.subarray(0, end).toString('utf8')); } catch { /* validated below */ }
+      try { value = JSON.parse(line.subarray(0, end).toString('utf8')); } catch { /* validated below */ }
       const parsed = DesktopAutomationSocketRequestSchema.safeParse(value);
-      if (!parsed.success || input.subarray(end + 1).toString('utf8').trim()) {
+      if (!parsed.success || line.subarray(end + 1).toString('utf8').trim()) {
         const result = failure('INVALID_REQUEST', 'Unknown command or invalid parameters.');
         const stream = DesktopAutomationStreamSchema.safeParse(value && typeof value === 'object' && 'stream' in value ? value.stream : undefined);
         socket.end(`${JSON.stringify(stream.success ? { id: stream.data.id, result } : result)}\n`);
@@ -968,7 +987,6 @@ export async function startDesktopAutomation(options: {
       }
       persistent = Boolean(stream);
       const identity = { sessionId, protocol: DESKTOP_AUTOMATION_PROTOCOL, appVersion: options.appVersion };
-      input = Buffer.alloc(0);
       const authenticated = stream?.timings ? performance.now() : undefined;
       let dispatched: number | undefined;
       let rendererReceipt: number | undefined;
