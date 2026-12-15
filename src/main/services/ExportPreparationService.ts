@@ -149,6 +149,12 @@ export interface FrozenExportInput {
 class PreparationCancelledError extends Error {}
 
 export class MainProjectAssetReader implements ExportPreparationMediaReader {
+  // This reader is only called after Main has validated the exact preparation
+  // snapshot. Preserve file/metadata/hash checks without re-parsing the entire
+  // Project once for every image and every bound recording.
+  private readonly images = new AssetCanvasImageService({ getCurrentProjectSnapshot: () => null });
+  private readonly audio = new AssetPreviewAudioService({ getCurrentProjectSnapshot: () => null });
+
   async getByteLength(projectRoot: string, asset: Asset): Promise<number> {
     const sourcePath = await resolveProjectAssetPath(
       projectRoot,
@@ -172,11 +178,7 @@ export class MainProjectAssetReader implements ExportPreparationMediaReader {
     asset: Asset,
   ): Promise<{ bytes: Uint8Array; mimeType: string }> {
     if (asset.kind === 'image') {
-      const reader = new AssetCanvasImageService({
-        getCurrentProjectSnapshot: (root) =>
-          root === projectRoot ? { project } : null,
-      });
-      const result = await reader.read({
+      const result = await this.images.readFromValidatedProject(project, {
         projectRoot,
         assetId: asset.id,
         sha256: asset.sha256,
@@ -200,11 +202,7 @@ export class MainProjectAssetReader implements ExportPreparationMediaReader {
       return { bytes, mimeType: asset.mimeType };
     }
 
-    const reader = new AssetPreviewAudioService({
-      getCurrentProjectSnapshot: (root) =>
-        root === projectRoot ? { project } : null,
-    });
-    const result = await reader.read({
+    const result = await this.audio.readFromValidatedProject(project, {
       projectRoot,
       assetId: asset.id,
       sha256: asset.sha256,

@@ -50,6 +50,7 @@ import {
 import { buildStageRenderModel } from '../../src/shared/stage/render-model';
 import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExportShotAtTime';
 import { planPngSequenceFrames } from '../../src/shared/export-types';
+import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
 import {
   buildProject,
   buildProjectWithAnimation,
@@ -457,6 +458,45 @@ it('prepares export with a missing Adaptive Parts expression file and includes i
   expect(await prepare('corrupt.mp4')).toBe(IDS.assetChar);
   await writeFile(path.join(fixture.projectRoot, 'assets/expression.png'), png);
   expect(await prepare('repaired.mp4')).toBe(expressionId);
+  await fixture.service.dispose();
+});
+
+it('shares Main validation within each candidate but rechecks source bytes across candidates', async () => {
+  const png = encodeRgbaPng({ width: 16, height: 16, data: new Uint8Array(16 * 16 * 4).fill(255) });
+  const original = buildProject();
+  const project = ProjectSchema.parse({
+    ...original,
+    assets: original.assets.map(asset => ({
+      ...asset, width: 16, height: 16, sha256: hash(png), relativePath: 'assets/' + asset.id + '.png',
+    })),
+  });
+  const fixture = await harness({ project, reader: new MainProjectAssetReader() });
+  for (const asset of project.assets) await writeFile(path.join(fixture.projectRoot, asset.relativePath), png);
+  const first = await selectOutput(fixture, 'first-candidate.mp4');
+  const parse = vi.spyOn(ProjectSchema, 'parse');
+  try {
+    expect(await fixture.service.prepare(requestFor(fixture, first.selectionId))).toMatchObject({
+      status: 'PREPARATION_READY',
+      candidate: { mediaManifest: expect.arrayContaining([
+        expect.objectContaining({ assetId: IDS.assetBg, sha256: hash(png) }),
+        expect.objectContaining({ assetId: IDS.assetChar, sha256: hash(png) }),
+      ]) },
+    });
+    // prepare safe-parses the exact Project once, without a second Project
+    // parse in the real image reader for each of its frozen assets.
+    expect(parse).not.toHaveBeenCalled();
+  } finally {
+    parse.mockRestore();
+  }
+
+  const changed = Uint8Array.from(png);
+  changed[changed.byteLength - 1] = 0;
+  expect(hash(changed)).not.toBe(hash(png));
+  await writeFile(path.join(fixture.projectRoot, project.assets[0]!.relativePath), changed);
+  const second = await selectOutput(fixture, 'second-candidate.mp4');
+  expect(await fixture.service.prepare(requestFor(fixture, second.selectionId))).toMatchObject({
+    status: 'BLOCK', issues: expect.arrayContaining([expect.objectContaining({ code: 'REQUIRED_MEDIA_UNAVAILABLE' })]),
+  });
   await fixture.service.dispose();
 });
 

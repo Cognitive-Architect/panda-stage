@@ -106,6 +106,19 @@ export class AssetCanvasImageService {
     this.activeReads.clear();
   }
 
+  /** Main-only reuse of an exact, already validated preparation snapshot. */
+  readFromValidatedProject(project: Project, rawRequest: unknown): Promise<AssetCanvasImageReadResponse> {
+    let request: AssetCanvasImageReadRequest;
+    try {
+      request = AssetCanvasImageReadRequestSchema.parse(rawRequest);
+    } catch {
+      return Promise.resolve(this.failure(
+        'ASSET_CANVAS_IMAGE_INVALID_REQUEST', this.requestAssetId(rawRequest), 'Canvas image request is invalid.',
+      ));
+    }
+    return this.readProjectImage(project, request);
+  }
+
   private async readValidated(
     request: AssetCanvasImageReadRequest,
   ): Promise<AssetCanvasImageReadResponse> {
@@ -138,6 +151,12 @@ export class AssetCanvasImageService {
       );
     }
 
+    return this.readProjectImage(project, request);
+  }
+
+  private async readProjectImage(
+    project: Project, request: AssetCanvasImageReadRequest,
+  ): Promise<AssetCanvasImageReadResponse> {
     const videoFrameKey = parseFlaVideoFrameAssetKey(request.assetId);
     if (videoFrameKey) {
       const videoAsset = project.assets.find(
