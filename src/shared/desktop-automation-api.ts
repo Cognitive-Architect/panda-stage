@@ -149,7 +149,17 @@ const QueryPage = {
   search: z.string().trim().min(1).max(200).optional(),
 };
 const QueryWindow = { fromMs: TimeMsSchema.optional(), toMs: TimeMsSchema.optional() };
+const ContextPage = z.strictObject({ ...QueryPage, limit: z.number().int().min(1).max(20).optional() });
+const ProductionContextSections = z.strictObject({
+  shots: ContextPage.optional(),
+  characters: ContextPage.optional(),
+  assets: ContextPage.extend({ assetKind: z.enum(['image', 'audio', 'video']).optional() }).optional(),
+  layers: ContextPage.extend({ shotId: z.uuid() }).optional(),
+  dialogues: ContextPage.extend({ shotId: z.uuid(), ...QueryWindow }).optional(),
+  events: ContextPage.extend({ shotId: z.uuid(), layerId: z.uuid().optional(), ...QueryWindow }).optional(),
+});
 const QueryTargetSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('production-context'), sections: ProductionContextSections.optional() }),
   z.strictObject({ kind: z.literal('project') }),
   z.strictObject({ kind: z.enum(['shot-templates', 'animation-segments']), ...QueryPage }),
   z.strictObject({ kind: z.literal('action-recipes'), ...QueryPage }),

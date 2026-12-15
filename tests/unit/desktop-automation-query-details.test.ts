@@ -160,3 +160,29 @@ it('locates typed asset and character definition summaries by stable ID without 
     data: { items: [{ id: actionId, name: 'Walk', kind: 'baked' }], total: 1 } });
   expect(query({ kind: 'character', characterId: fixtureId(14) })).toMatchObject({ ok: false, code: 'NOT_FOUND' });
 });
+
+
+it('returns task-scoped context from one snapshot, independently paging and reporting invalid sections', () => {
+  editorProjectStore.open('C:/example/context.pandastage', buildProject());
+  const before = editorProjectStore.getSnapshot();
+  const navigation = shotStore.getCurrentShotId();
+  const result = query({ kind: 'production-context', sections: {
+    shots: { limit: 1 }, assets: { assetKind: 'image', limit: 1 }, layers: { shotId: IDS.shot, limit: 1 },
+    events: { shotId: fixtureId(903) },
+  } });
+  expect(result).toMatchObject({ ok: true, data: {
+    contextMode: 'snapshot', revision: before!.revision, project: { id: IDS.project },
+    sections: {
+      shots: { ok: true, items: [{ id: IDS.shot }] },
+      assets: { ok: true, items: [{ id: IDS.assetBg }], total: 3, nextOffset: 1 },
+      layers: { ok: true, shotId: IDS.shot, items: [{ id: IDS.layerBg }] },
+      events: { ok: false, code: 'NOT_FOUND' },
+    },
+  } });
+  expect(JSON.stringify(result)).not.toContain('context.pandastage');
+  if (!result.ok) throw new Error(result.message);
+  expect(result.data.sections).not.toHaveProperty('characters');
+  expect(result.data.sections).not.toHaveProperty('assets.revision');
+  expect(editorProjectStore.getSnapshot()).toBe(before);
+  expect(shotStore.getCurrentShotId()).toBe(navigation);
+});

@@ -16,7 +16,7 @@ import { sameAnimationTarget } from '../../domain/models/animationCore';
 import { DEFAULT_EXPORT_PREFERENCES } from '../../domain/models/exportPreferences';
 import { prepareShotCamera } from '../../domain/shot-camera';
 import type { DesktopAutomationRendererRequest, DesktopAutomationResult } from '../../shared/desktop-automation-api';
-import { editorProjectStore } from '../stores/EditorProjectStore';
+import { editorProjectStore, type EditorProjectSnapshot } from '../stores/EditorProjectStore';
 import { isDesktopAutomationPaused } from './desktopAutomationPause';
 import { shotStore } from '../stores/shotStore';
 
@@ -156,10 +156,36 @@ export function queryDesktopProject(sessionId: string, target: QueryTarget): Des
     return target.kind === 'project' ? { ok: true, data: { sessionId, project: null, paused: isDesktopAutomationPaused() } }
       : { ok: false, code: 'NO_PROJECT', message: 'Open a Project before querying its contents.' };
   }
+  return readSnapshot(sessionId, snapshot, instanceId, target);
+}
+
+function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instanceId: number, target: QueryTarget): DesktopAutomationResult {
   const { project, revision, dirty } = snapshot;
   const identity = { session: { sessionId, projectId: project.id, instanceId }, revision, dirty };
   const ok = (data: Record<string, unknown>): DesktopAutomationResult => ({ ok: true, data: { ...identity, ...data } });
   switch (target.kind) {
+    case 'production-context': {
+      const { shots, characters, assets, layers, dialogues, events } = target.sections ?? { shots: {} };
+      const reads = [
+        ...(shots ? [{ key: 'shots', target: { limit: 10, ...shots, kind: 'shots' as const } }] : []),
+        ...(characters ? [{ key: 'characters', target: { limit: 10, ...characters, kind: 'characters' as const } }] : []),
+        ...(assets ? [{ key: 'assets', target: { limit: 10, ...assets, kind: 'assets' as const } }] : []),
+        ...(layers ? [{ key: 'layers', target: { limit: 10, ...layers, kind: 'layers' as const } }] : []),
+        ...(dialogues ? [{ key: 'dialogues', target: { limit: 10, ...dialogues, kind: 'dialogues' as const } }] : []),
+        ...(events ? [{ key: 'events', target: { limit: 10, ...events, kind: 'timeline-events' as const } }] : []),
+      ];
+      const sections = Object.fromEntries(reads.map(({ key, target: part }) => {
+        const result = readSnapshot(sessionId, snapshot, instanceId, part);
+        if (!result.ok) return [key, result];
+        const { items, offset, total, nextOffset, shotId, timeDomain } = result.data;
+        return [key, { ok: true, items, offset, total, nextOffset,
+          ...(shotId === undefined ? {} : { shotId }), ...(timeDomain === undefined ? {} : { timeDomain }),
+        }];
+      }));
+      return ok({ project: { id: project.id, name: project.name, fps: project.fps, width: project.width, height: project.height,
+        shotCount: project.shots.length, assetCount: project.assets.length, characterCount: project.characters.length },
+      contextMode: 'snapshot', sections });
+    }
     case 'subtitle-styles': return ok(projectPage(project.subtitleStyles, target, style => style.name, style => style));
     case 'vector-skin-status':
       try {
