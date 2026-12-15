@@ -29,8 +29,9 @@ import { SHOT_MIN_DURATION_MS } from '../domain/constants';
 import { BodyPlacementSchema, CharacterArmChainKindSchema, CharacterArmChainSchema, FacePlacementSchema, CharacterBoneSchema, CharacterFaceGraphicSourceSchema, CharacterPartSchema, CharacterPartTransformSchema, CharacterPartVisualSourceSchema, MouthPoseSetSchema } from '../domain/models/character';
 import { NameSchema } from '../domain/models/common';
 import { AssetKeywordsSchema, AudioAssetUsageSchema, ImageAssetUsageSchema } from '../domain/models/asset';
-import { ExportOutputConfigurationSchema, ExportVideoFormatSchema } from './export-output-profile';
-import { ExportPreparationCameraModeSchema, ExportScopeSchema, PngSequenceOptionsSchema } from './export-preparation-types';
+import { ExportOutputConfigurationSchema } from './export-output-profile';
+import { ExportTargetSchema } from './desktop-export-target';
+import { ExportPreparationCameraModeSchema } from './export-preparation-types';
 import { AnimationBezierSchema, AnimationCurveSchema, AnimationInterpolationSchema, AnimationPropertySchema, TransformAnimationPropertySchema } from '../domain/models/animationKeys';
 import { AnimationTargetRefSchema } from '../domain/models/animationCore';
 import { ExportPreferencesSchema } from '../domain/models/exportPreferences';
@@ -916,12 +917,6 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('c02.timeline'), ...Scene, expectedRevision: TimeMsSchema, operation: DesktopC02TimelineOperationSchema }),
   z.strictObject({ name: z.literal('c02.controller'), ...Scene, expectedRevision: TimeMsSchema, operation: DesktopC02ControllerOperationSchema }),
   z.strictObject({ name: z.literal('c02.skin'), ...Scene, expectedRevision: TimeMsSchema, operation: DesktopC02SkinOperationSchema }),
-]);
-const ExportTargetSchema = z.discriminatedUnion('format', [
-  z.strictObject({ format: ExportVideoFormatSchema, scope: ExportScopeSchema, output: ExportOutputConfigurationSchema.optional(),
-    overwrite: z.boolean().optional(), gifLoop: z.boolean().optional() }),
-  z.strictObject({ format: z.literal('png-sequence'), options: PngSequenceOptionsSchema, output: ExportOutputConfigurationSchema.optional() }),
-  z.strictObject({ format: z.literal('sprite-sheet'), options: PngSequenceOptionsSchema.safeExtend({ spriteSheet: z.literal(true).default(true) }), output: ExportOutputConfigurationSchema.optional() }),
 ]);
 const ExportRequestShape = { ...Scene, expectedRevision: TimeMsSchema, jobId: z.uuid(), outputPath: ProjectPathSchema,
   cameraMode: ExportPreparationCameraModeSchema.optional() };

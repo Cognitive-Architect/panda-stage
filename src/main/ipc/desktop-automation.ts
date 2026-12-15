@@ -41,6 +41,7 @@ type ProductionReceipt = {
   lastRequestId?: string;
   lastExpectedRevision?: number;
   activeImportRequestId?: string;
+  activeExportJobId?: string;
   session: ScriptApplyCommand['session'];
   revision: number;
   stagedDigest?: string;
@@ -59,6 +60,7 @@ type ProductionStepReceipt = {
   slotAliases?: Record<string, ProductionSavedSlot>;
   observationJobId?: string;
   copyJobId?: string;
+  exportJobId?: string;
   importedMedia?: { assetId: string; kind: 'image' | 'audio' | 'video' };
   dependency?: string;
   code?: FailureCode;
@@ -527,6 +529,9 @@ export async function startDesktopAutomation(options: {
             const rows = unitDetails(result.data);
             const copy = z.object({ projectId: z.uuid(), projectRoot: z.string(), assetCount: z.number() }).safeParse(result.data.copy);
             if (copy.success) rows.push({ kind: 'project-copy', ...copy.data });
+            const output = z.object({ outputPath: z.string(), nativeJobId: z.string(), format: z.string() }).safeParse(result.data.output);
+            if (output.success) rows.push({ kind: 'media-export', ...output.data });
+
             if (rows.length) {
               details.set(unit.id, rows);
               step.detailCount = rows.length;
@@ -629,6 +634,94 @@ export async function startDesktopAutomation(options: {
             job.lastExpectedRevision = undefined;
             importProductionMedia(target, { name: 'asset.import', session: job.session, expectedRevision: revision,
               paths: [unit.importMedia.path] }, scope.root, job, onOutcome);
+          });
+        } else if ('exportMedia' in unit) {
+          const jobs = options.exportJobs;
+          if (!jobs) {
+            onOutcome(failure('COMMAND_FAILED', 'Formal export is unavailable.'));
+            return;
+          }
+          const jobId = randomUUID();
+          const matches = (data: Record<string, unknown>) => data.jobId === jobId &&
+            data.projectId === job.session.projectId && data.instanceId === job.session.instanceId && data.revision === revision;
+          const unknown = () => {
+            job.lastRequestId = undefined;
+            job.lastExpectedRevision = undefined;
+            onOutcome({ ok: false, code: 'COMMAND_FAILED', outcomeUnknown: true,
+              message: 'The formal output could not be verified. Check this export job before retrying.' });
+          };
+          const release = () => { if (job.activeExportJobId === jobId) job.activeExportJobId = undefined; };
+          const reportFailure = (result: DesktopAutomationResult) => {
+            if (!result.ok || !matches(result.data)) {
+              onOutcome(failure('COMMAND_FAILED', 'The formal prepared snapshot is no longer available.')); return;
+            }
+            const issues = z.array(z.object({ code: z.string(), problem: z.string(), nextStep: z.string().optional() }))
+              .safeParse(result.data.issues);
+            if (issues.success) {
+              const rows = issues.data.map(issue => ({ kind: 'export-issue', ...issue }));
+              details.set(unit.id, rows);
+              step.detailCount = rows.length;
+            }
+            const first = issues.success ? issues.data[0] : undefined;
+            onOutcome(failure('COMMAND_FAILED', first ? `${first.code}: ${first.problem}`
+              : typeof result.data.error === 'string' ? result.data.error : 'Formal export did not complete.'));
+          };
+          readObservationScope(target, job.session, revision, scope => {
+            if (job.cancelRequested) {
+              step.status = 'cancelled'; stop(index + 1); return;
+            }
+            if (!scope.ok) { onOutcome(scope); return; }
+            const requested = jobs.request({ name: 'export.prepare', session: job.session, expectedRevision: revision,
+              jobId, ...unit.exportMedia }, scope.root);
+            if (!requested.ok) {
+              onOutcome(requested.code === 'STALE_SESSION' || requested.code === 'REVISION_CONFLICT'
+                ? requested : failure('COMMAND_FAILED', requested.message));
+              return;
+            }
+            step.exportJobId = jobId;
+            job.activeExportJobId = jobId;
+            const preparation = jobs.whenPrepared(jobId);
+            if (!preparation) {
+              jobs.inspect({ name: 'job.cancel', jobId });
+              release(); onOutcome(failure('COMMAND_FAILED', 'No formal preparation job is available.')); return;
+            }
+            void preparation.then(() => {
+              if (job.cancelRequested) { release(); step.status = 'cancelled'; stop(index + 1); return; }
+              const prepared = jobs.inspect({ name: 'job.status', jobId });
+              if (!prepared.ok || !matches(prepared.data) || prepared.data.status !== 'pending' || !prepared.data.snapshotAvailable) {
+                release(); reportFailure(prepared); return;
+              }
+              readObservationScope(target, job.session, revision, confirmed => {
+                if (job.cancelRequested || !confirmed.ok) {
+                  jobs.inspect({ name: 'job.cancel', jobId });
+                  release();
+                  if (job.cancelRequested) { step.status = 'cancelled'; stop(index + 1); }
+                  else if (!confirmed.ok) onOutcome(confirmed);
+                  return;
+                }
+                // This phase can publish output. Never reconcile it against an older script receipt.
+                job.lastRequestId = undefined;
+                job.lastExpectedRevision = undefined;
+                const start = jobs.request({ name: 'export.start', session: job.session, jobId }, confirmed.root);
+                if (!start.ok) {
+                  jobs.inspect({ name: 'job.cancel', jobId });
+                  release(); onOutcome(failure('COMMAND_FAILED', start.message)); return;
+                }
+                void jobs.whenExportSettled(jobId).then(() => {
+                  release();
+                  const result = jobs.inspect({ name: 'job.status', jobId });
+                  if (result.ok && matches(result.data) && result.data.status === 'completed' &&
+                    typeof result.data.outputPath === 'string' && typeof result.data.nativeJobId === 'string') {
+                    onOutcome({ ok: true, data: { revision, output: { outputPath: result.data.outputPath,
+                      nativeJobId: result.data.nativeJobId, format: unit.exportMedia.target.format } } });
+                  } else if (result.ok && matches(result.data) && result.data.status === 'cancelled' && job.cancelRequested) {
+                    step.status = 'cancelled'; stop(index + 1);
+                  } else if (result.ok && matches(result.data) && ['failed', 'cancelled'].includes(String(result.data.status))) {
+                    reportFailure(result);
+                  } else unknown();
+                }, () => { release(); unknown(); });
+              });
+            }, () => { release(); onOutcome(failure('COMMAND_FAILED', 'Formal export preparation failed.')); });
           });
         } else if ('saveCopy' in unit) {
           const jobs = options.exportJobs;
@@ -993,6 +1086,7 @@ export async function startDesktopAutomation(options: {
               return;
             }
             prior.cancelRequested = true;
+            if (prior.activeExportJobId) options.exportJobs?.inspect({ name: 'job.cancel', jobId: prior.activeExportJobId });
             if (prior.activeImportRequestId && pending.get(prior.activeImportRequestId)?.fileCommand) {
               complete(prior.activeImportRequestId, failure('COMMAND_FAILED', 'Media import was cancelled before the file grant was used.'));
             }

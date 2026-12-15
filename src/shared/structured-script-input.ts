@@ -2,6 +2,8 @@ import { z } from 'zod';
 import { SHOT_MIN_DURATION_MS } from '../domain/constants';
 import { ActionRecipePresetParametersSchema } from '../domain/models/actionRecipe';
 import { ProjectNameSchema } from './project-api';
+import { ExportTargetSchema } from './desktop-export-target';
+import { ExportPreparationCameraModeSchema } from './export-preparation-types';
 
 export const DesktopLocalProjectPathSchema = z.string().trim().min(1).max(32_767).refine(
   value => /^(?:[a-z]:[\\/]|\/)/iu.test(value) && !value.startsWith('//'),
@@ -186,6 +188,11 @@ const ProductionUnit = z.union([
   z.strictObject({
     ...productionUnitIdentity,
     importMedia: z.strictObject({ path: DesktopLocalProjectPathSchema }),
+  }),
+  z.strictObject({
+    ...productionUnitIdentity,
+    exportMedia: z.strictObject({ outputPath: DesktopLocalProjectPathSchema, target: ExportTargetSchema,
+      cameraMode: ExportPreparationCameraModeSchema.optional() }),
   }),
   z.strictObject({
     ...productionUnitIdentity,

@@ -228,7 +228,7 @@ it('routes formal export jobs only after authenticating the live project, and po
   const inspect = vi.fn(() => ({ ok: true as const, data: { status: 'pending' } }));
   const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, userData: dir, cliFile: cli, appVersion: '1.2.3',
     getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow,
-    exportJobs: { request: formalRequest, inspect, has: () => false, whenCopySettled: () => undefined } });
+    exportJobs: { request: formalRequest, inspect, has: () => false, whenCopySettled: () => undefined, whenPrepared: () => undefined, whenExportSettled: async () => {} } });
   try {
     const descriptor = path.join(dir, (await readdir(dir))[0]!);
     const run = async (command: string, params?: object) =>
@@ -249,6 +249,73 @@ it('routes formal export jobs only after authenticating the live project, and po
     expect(await run('job.status', { jobId })).toMatchObject({ ok: true, data: { status: 'pending' } });
     expect(inspect).toHaveBeenCalledWith({ name: 'job.status', jobId });
     expect(sender.send).toHaveBeenCalledTimes(dispatches);
+  } finally {
+    close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it('settles a dependent formal export and cannot start delivery after the Project revision changes', async () => {
+  const { randomUUID } = await import('node:crypto');
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-production-export-'));
+  const cli = path.resolve('scripts/panda-live.cjs');
+  const projectId = randomUUID(), mainFrame = { routingId: 19 };
+  const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+  let revision = 7, staleDuringPrep = false;
+  const sender = { id: 11, mainFrame, isLoadingMainFrame: () => false, send: (_channel: string, raw: unknown) => {
+    const request = DesktopAutomationRendererRequestSchema.parse(raw);
+    expect(request.command).toEqual({ name: 'query', target: { kind: 'project' } });
+    ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame: mainFrame }, { requestId: request.requestId,
+      result: { ok: true, data: { session: { sessionId: request.sessionId, projectId, instanceId: 3 },
+        project: { root: dir }, revision,
+        desktopAvailability: { hasProject: true, dirty: false, paused: false, busy: false, navigationBlocked: false,
+          lifecycleAvailable: true, visualAvailable: true } } } });
+  } };
+  type ExportCommand = import('../../src/shared/desktop-automation-api').DesktopExportCommand;
+  const out = path.join(dir, 'episode.mp4');
+  const jobData = new Map<string, Record<string, unknown>>();
+  const nativeJobId = randomUUID();
+  const formalRequest = vi.fn((command: Exclude<ExportCommand, { name: 'job.status' | 'job.cancel' }>) => {
+    if (command.name === 'export.prepare') jobData.set(command.jobId, { jobId: command.jobId, revision: command.expectedRevision,
+      projectId, instanceId: 3, status: 'pending', snapshotAvailable: true });
+    if (command.name === 'export.start') jobData.set(command.jobId, { ...jobData.get(command.jobId),
+      status: 'running', nativeJobId });
+    return { ok: true as const, data: jobData.get(command.jobId)! };
+  });
+  const inspect = vi.fn((command: Extract<ExportCommand, { name: 'job.status' | 'job.cancel' }>) => {
+    if (command.name === 'job.cancel') jobData.set(command.jobId, { ...jobData.get(command.jobId), status: 'cancelled' });
+    return { ok: true as const, data: jobData.get(command.jobId)! };
+  });
+  const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, userData: dir, cliFile: cli, appVersion: '1.2.3',
+    getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow, exportJobs: {
+      request: formalRequest, inspect, has: id => jobData.has(id), whenCopySettled: () => undefined,
+      whenPrepared: () => Promise.resolve().then(() => { if (staleDuringPrep) revision += 1; }),
+      whenExportSettled: async id => { jobData.set(id, { ...jobData.get(id), status: 'completed', outputPath: out }); },
+    } });
+  try {
+    const descriptor = path.join(dir, (await readdir(dir))[0]!);
+    const run = async (command: string, params?: object) =>
+      JSON.parse((await exec(process.execPath, [cli, '--session-file', descriptor, command, ...(params ? [JSON.stringify(params)] : [])])).stdout);
+    const identity = (await run('session.info')).data;
+    const session = { sessionId: identity.sessionId, projectId, instanceId: 3 };
+    const item = { id: 'deliver', exportMedia: { outputPath: out, target: { format: 'mp4', scope: { kind: 'project' } } } };
+    const args = { session, operationId: randomUUID(), expectedRevision: 7, script: { units: [item] } };
+    await run('production.submit', args);
+    expect(await run('production.status', { session, operationId: args.operationId })).toMatchObject({
+      ok: true, data: { status: 'completed', steps: [{ id: 'deliver', status: 'succeeded', revision: 7, detailCount: 1 }] },
+    });
+    expect(await run('production.status', { session, operationId: args.operationId, unit: { id: 'deliver' } })).toMatchObject({
+      ok: true, data: { items: [{ kind: 'media-export', outputPath: out, format: 'mp4', nativeJobId }] },
+    });
+    expect(formalRequest.mock.calls.map(([command]) => command.name)).toEqual(['export.prepare', 'export.start']);
+    staleDuringPrep = true;
+    const rejected = { ...args, operationId: randomUUID() };
+    await run('production.submit', rejected);
+    expect(await run('production.status', { session, operationId: rejected.operationId })).toMatchObject({
+      ok: true, data: { status: 'failed', steps: [{ id: 'deliver', status: 'failed', code: 'REVISION_CONFLICT' }] },
+    });
+    expect(formalRequest.mock.calls.map(([command]) => command.name)).toEqual(['export.prepare', 'export.start', 'export.prepare']);
+    expect(inspect).toHaveBeenCalledWith(expect.objectContaining({ name: 'job.cancel' }));
   } finally {
     close();
     await rm(dir, { recursive: true, force: true });
