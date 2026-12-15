@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
@@ -191,13 +192,10 @@ describe('EditorShell project session integration', () => {
           dirty: true,
         },
         newProjectDialogOpen: false,
-        onChooseProjectDirectory: vi.fn(),
-        onOpenCandidatePathChange: vi.fn(),
-        onOpenProject: vi.fn(),
-        onOpenRecentProject: vi.fn(),
+        onOpenProjectFromChooser: vi.fn(async () => undefined),
+        onOpenRecentProject: vi.fn(async () => ({ status: 'opened' as const })),
         onRequestNewProject: vi.fn(),
         onReturnToEditor: vi.fn(),
-        openCandidatePath: '',
         recentRefreshToken: 0,
         status: '项目中心已打开',
       }),
@@ -218,24 +216,22 @@ describe('EditorShell project session integration', () => {
   it('renders one no-project entry, recent projects, and an enabled create entry', () => {
     const markup = renderToStaticMarkup(
       StartScreen({
-        openCandidatePath: '',
         status: 'Ready',
         busy: false,
         recentRefreshToken: 0,
         newProjectDialogOpen: false,
-        onOpenCandidatePathChange: vi.fn(),
-        onChooseProjectDirectory: vi.fn(),
-        onOpenProject: vi.fn(),
-        onOpenRecentProject: vi.fn(),
+        onOpenProjectFromChooser: vi.fn(async () => undefined),
+        onOpenRecentProject: vi.fn(async () => ({ status: 'opened' as const })),
         onRequestNewProject: vi.fn(),
       }),
     );
 
-    expect(markup.match(/class="recovery-open-row"/gu)).toHaveLength(1);
+    expect(markup).not.toContain('class="recovery-open-row"');
     expect(markup.match(/class="recent-projects-panel"/gu)).toHaveLength(1);
     expect(markup).toContain('打开项目');
-    expect(markup).toContain('浏览…');
-    expect(markup).toContain('data-testid="choose-project-directory"');
+    expect(markup).toContain('data-testid="open-project"');
+    expect(markup).not.toContain('data-testid="open-project-path"');
+    expect(markup).not.toContain('data-testid="choose-project-directory"');
     expect(markup).toContain('新建项目');
     expect(markup).not.toContain('新建项目（后续阶段启用）');
     expect(markup).not.toMatch(
@@ -250,15 +246,12 @@ describe('EditorShell project session integration', () => {
   it('disables the create entry while the dialog is already open', () => {
     const markup = renderToStaticMarkup(
       StartScreen({
-        openCandidatePath: '',
         status: 'Ready',
         busy: false,
         recentRefreshToken: 0,
         newProjectDialogOpen: true,
-        onOpenCandidatePathChange: vi.fn(),
-        onChooseProjectDirectory: vi.fn(),
-        onOpenProject: vi.fn(),
-        onOpenRecentProject: vi.fn(),
+        onOpenProjectFromChooser: vi.fn(async () => undefined),
+        onOpenRecentProject: vi.fn(async () => ({ status: 'opened' as const })),
         onRequestNewProject: vi.fn(),
       }),
     );
@@ -330,26 +323,30 @@ describe('EditorShell project session integration', () => {
     expect(ready).not.toContain('D:\\作品\\短片');
   });
 
-  it('rejects an arbitrary non-path candidate before enabling open', () => {
+  it('keeps the native chooser as the only visible project-open entry', () => {
+    const entry = readFileSync(
+      'src/renderer/shell/NewProjectEntry.tsx',
+      'utf8',
+    );
     const markup = renderToStaticMarkup(
       StartScreen({
-        openCandidatePath: '?',
         status: 'Ready',
         busy: false,
         recentRefreshToken: 0,
         newProjectDialogOpen: false,
-        onOpenCandidatePathChange: vi.fn(),
-        onChooseProjectDirectory: vi.fn(),
-        onOpenProject: vi.fn(),
-        onOpenRecentProject: vi.fn(),
+        onOpenProjectFromChooser: vi.fn(async () => undefined),
+        onOpenRecentProject: vi.fn(async () => ({ status: 'opened' as const })),
         onRequestNewProject: vi.fn(),
       }),
     );
 
-    expect(markup).toContain('项目文件夹路径包含 Windows 不允许的字符');
-    expect(markup).toMatch(
-      /class="recovery-open-row"[\s\S]*?<button disabled=""/u,
-    );
+    expect(markup).toContain('data-testid="open-project"');
+    expect(markup).not.toContain('class="recovery-open-row"');
+    expect(markup).not.toContain('打开项目路径');
+    expect(entry).not.toContain('details');
+    expect(entry).not.toContain('launcher-legacy-open-compat');
+    expect(entry).not.toContain('open-project-path');
+    expect(entry).not.toContain('validateProjectOpenCandidate');
   });
 
   it('preserves open -> track -> detect -> store.open and returns session state to the shell', async () => {
@@ -870,16 +867,13 @@ describe('EditorShell project session integration', () => {
 
     const launcherMarkup = renderToStaticMarkup(
       StartScreen({
-        openCandidatePath: '',
         status: '项目文件损坏或格式不受支持，请检查 project.json。',
         onDismissStatus: vi.fn(),
         busy: false,
         recentRefreshToken: 0,
         newProjectDialogOpen: false,
-        onOpenCandidatePathChange: vi.fn(),
-        onChooseProjectDirectory: vi.fn(),
-        onOpenProject: vi.fn(),
-        onOpenRecentProject: vi.fn(),
+        onOpenProjectFromChooser: vi.fn(async () => undefined),
+        onOpenRecentProject: vi.fn(async () => ({ status: 'opened' as const })),
         onRequestNewProject: vi.fn(),
       }),
     );

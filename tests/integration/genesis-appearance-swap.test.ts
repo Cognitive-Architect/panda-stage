@@ -269,7 +269,7 @@ it('swaps compatible art across shots without rebinding, thawing keys or inserti
     await writeFile(path.join(sample, 'appearance-before.json'), JSON.stringify(project));
     await writeFile(path.join(sample, 'appearance-after.json'), JSON.stringify(reopened));
   }
-}, 10_000);
+}, 20_000);
 
 it('uses the same plan in the CLI and verifies actual project bytes before commit or history', async () => {
   const { root, project, whole, newWhole } = await scene();

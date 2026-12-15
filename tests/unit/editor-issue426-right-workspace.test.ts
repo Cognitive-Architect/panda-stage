@@ -65,7 +65,8 @@ describe('Issue #426 unified Right Workspace R1', () => {
     expect(workspace.match(/<ProjectToolsDrawer/gu)).toHaveLength(1);
     expect(workspace).toContain('{children}');
     expect(inspector).not.toMatch(/new (?:EditorProjectStore|HistoryStore)\b/u);
-    expect(tools).toContain("{view === 'action-presets' ? '动作预设' : '工具'}");
-    expect(tools).toContain('aria-label="关闭工具"');
+    expect(tools).toContain('aria-label="创作工具"');
+    expect(tools).toContain('data-testid="project-tools-drawer"');
+    expect(tools).toContain('useActionWorkbench');
   });
 });

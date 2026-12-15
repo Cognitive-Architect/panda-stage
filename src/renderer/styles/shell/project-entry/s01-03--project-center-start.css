@@ -25,9 +25,9 @@
   align-items: center;
   justify-content: space-between;
   padding: 12px;
-  border: 1px solid rgb(127 199 148 / 28%);
-  border-radius: 12px;
-  background: rgb(17 35 24 / 72%);
+  border: 1px solid var(--ui-color-border);
+  border-radius: var(--ui-radius-medium);
+  background: var(--ui-color-surface-panel);
   gap: 14px;
 }
 
@@ -39,14 +39,14 @@
 
 .project-center-current-project h3 {
   margin: 0;
-  color: #eef8f1;
+  color: var(--ui-color-text-primary);
   font-size: 16px;
 }
 
 .project-center-current-path {
   max-width: min(100%, 720px);
   overflow: hidden;
-  color: #aebfb4;
+  color: var(--ui-color-text-muted);
   text-overflow: ellipsis;
   white-space: nowrap;
   font-family: "Cascadia Code", Consolas, monospace;

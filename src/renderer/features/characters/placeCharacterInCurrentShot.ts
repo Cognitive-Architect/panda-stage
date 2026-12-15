@@ -13,6 +13,8 @@ export function placeCharacterInCurrentShot({
   leaveAssembly,
   reportStatus,
   dropPoint,
+  expectedShotId,
+  expectedProjectInstanceId,
 }: {
   characterId: string | null;
   getCurrentCharacterId: () => string | null;
@@ -20,9 +22,21 @@ export function placeCharacterInCurrentShot({
   leaveAssembly: () => boolean;
   reportStatus: (message: string) => void;
   dropPoint?: Point;
+  expectedShotId?: string | null;
+  expectedProjectInstanceId?: number | null;
 }): boolean {
   const before = editorProjectStore.getSnapshot();
+  const liveInstanceId = editorProjectStore.getProjectInstanceId();
   const shotId = shotStore.getCurrentShotId();
+  if (
+    (expectedProjectInstanceId !== undefined &&
+      (expectedProjectInstanceId === null || liveInstanceId !== expectedProjectInstanceId)) ||
+    (expectedShotId !== undefined &&
+      (!expectedShotId || shotId !== expectedShotId))
+  ) {
+    reportStatus('项目或当前镜头已变化，未加入镜头，请重新确认。');
+    return false;
+  }
   const shot = before?.project.shots.find((candidate) => candidate.id === shotId);
   const character = before?.project.characters.find(
     (candidate) => candidate.id === characterId,
@@ -56,6 +70,7 @@ export function placeCharacterInCurrentShot({
     const snapshot = editorProjectStore.getSnapshot();
     if (
       snapshot !== before ||
+      editorProjectStore.getProjectInstanceId() !== liveInstanceId ||
       shotStore.getCurrentShotId() !== shotId ||
       getCurrentCharacterId() !== characterId
     ) return null;

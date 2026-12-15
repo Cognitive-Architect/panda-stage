@@ -69,3 +69,11 @@
   white-space: nowrap;
 }
 
+.timeline-audio-clip-error {
+  position: absolute;
+  top: 100%;
+  right: 0;
+  color: var(--ui-color-error-text);
+  font-size: 10px;
+}
+

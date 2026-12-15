@@ -42,10 +42,12 @@ import type { Project } from '../../domain';
 import { projectDurationMs } from '../../domain/selectors/projectDuration';
 import {
   ProjectSessionController,
+  ProjectSessionSwitchError,
   type AutomationProjectSwitchGuard,
   type ProjectSessionApi,
   type ProjectSessionSnapshot,
 } from '../features/recovery/ProjectSessionController';
+import type { RecentProjectOpenResult } from '../features/welcome/RecentProjectsPanel';
 import {
   formatRecoveryError,
   type FormattedRecoveryError,
@@ -149,11 +151,11 @@ import {
   projectCreateErrorMessage,
   validateNewProjectInput,
 } from './projectCreateFlow';
-import { PROJECT_TEMPLATE_EXTENSION } from '../../shared/project-api';
 import {
-  projectOpenErrorMessage,
-  validateProjectOpenCandidate,
-} from './projectOpenFlow';
+  PROJECT_TEMPLATE_EXTENSION,
+  type ProjectTemplateSummary,
+} from '../../shared/project-api';
+import { projectOpenErrorMessage } from './projectOpenFlow';
 
 export type EditorShellState = 'no-project' | 'editor';
 export type EditorShellSessionRegion =
@@ -984,7 +986,6 @@ export function EditorShell(): React.JSX.Element {
   const [sessionSnapshot, setSessionSnapshot] = useState(() =>
     session.getSnapshot(),
   );
-  const [openCandidatePath, setOpenCandidatePath] = useState('');
   const [status, setStatus] = useState('');
   const [saveFailureFeedbackDismissed, setSaveFailureFeedbackDismissed] =
     useState(false);
@@ -1001,7 +1002,10 @@ export function EditorShell(): React.JSX.Element {
   const [newProjectDialogOpen, setNewProjectDialogOpen] = useState(false);
   const newProjectOpener = useRef<HTMLButtonElement | null>(null);
   const [projectTemplateMode, setProjectTemplateMode] = useState<
-    { kind: 'save-template' } | { kind: 'from-template'; templateRoot: string } | null
+    | { kind: 'save-template' }
+    | { kind: 'from-template'; templateRoot: string; summary: ProjectTemplateSummary }
+    | { kind: 'save-copy' }
+    | null
   >(null);
   const [newProjectParentDirectory, setNewProjectParentDirectory] =
     useState('');
@@ -2041,9 +2045,6 @@ export function EditorShell(): React.JSX.Element {
     setConfirmingDiscardRecovery(null);
     setSaveFailureFeedbackDismissed(false);
     lastTransactionRedetectKeyRef.current = null;
-    if (nextSession.trackedProjectRoot) {
-      setOpenCandidatePath(nextSession.trackedProjectRoot);
-    }
     setRecentRefreshToken((current) => current + 1);
     setStatus(nextSession.recoveryCandidate ? '' : cleanStatus);
   };
@@ -2069,8 +2070,15 @@ export function EditorShell(): React.JSX.Element {
   const switchToRecentProject = async (
     projectRoot: string,
     expectedProjectId: string,
-  ): Promise<void> => {
-    if (blockSessionChangeDuringExport()) return;
+  ): Promise<RecentProjectOpenResult> => {
+    if (blockSessionChangeDuringExport()) {
+      return {
+        status: 'blocked',
+        message: flaCharacterCommitActiveRef.current
+          ? '角色保存仍待核对，请先查询同一保存编号后再切换工程。'
+          : '正在导出视频，完成或取消后再打开项目。',
+      };
+    }
     try {
       const nextSession = await session.switchRecentProject(
         projectRoot,
@@ -2085,7 +2093,11 @@ export function EditorShell(): React.JSX.Element {
       setAutoCameraEnabled(false);
       setSaveActivity({ phase: 'idle', revision: null });
       setRequestedPage('editor');
+      return { status: 'opened' };
     } catch (error) {
+      if (error instanceof ProjectSessionSwitchError && error.code === 'SWITCH_CANCELLED') {
+        return { status: 'cancelled' };
+      }
       throw new Error(projectOpenErrorMessage(error), { cause: error });
     }
   };
@@ -2207,27 +2219,6 @@ export function EditorShell(): React.JSX.Element {
     setStatus('已返回编辑器，当前镜头与编辑状态保持不变。');
   };
 
-  const openProject = async (): Promise<void> => {
-    if (blockSessionChangeDuringExport()) return;
-    const projectRoot = openCandidatePath.trim();
-    const validation = validateProjectOpenCandidate(
-      projectRoot,
-      projectSnapshot?.projectRoot,
-    );
-    if (!validation.valid) {
-      setStatus(validation.message);
-      return;
-    }
-    setBusy(true);
-    try {
-      await switchToProject(projectRoot);
-    } catch (error) {
-      setStatus(projectOpenErrorMessage(error));
-    } finally {
-      setBusy(false);
-    }
-  };
-
   const openProjectFromChooser = async (): Promise<void> => {
     if (blockSessionChangeDuringExport()) return;
     setBusy(true);
@@ -2240,27 +2231,6 @@ export function EditorShell(): React.JSX.Element {
       await switchToProject(response.projectRoot);
     } catch (error) {
       setStatus(projectOpenErrorMessage(error));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const chooseProjectDirectory = async (): Promise<void> => {
-    setBusy(true);
-    try {
-      const response = await window.pandaStage.project.chooseDirectory();
-      if (response.status === 'cancelled') {
-        setStatus('');
-        return;
-      }
-      setOpenCandidatePath(response.projectRoot);
-      setStatus('已选择项目文件夹，请确认后点击“打开项目”。');
-    } catch (error) {
-      setStatus(
-        error instanceof Error
-          ? `无法选择项目文件夹：${error.message}`
-          : '无法选择项目文件夹，请稍后重试。',
-      );
     } finally {
       setBusy(false);
     }
@@ -2287,6 +2257,14 @@ export function EditorShell(): React.JSX.Element {
     setNewProjectName('');
   };
 
+  const requestSaveCopy = (): void => {
+    if (blockSessionChangeDuringExport()) return;
+    requestNewProject(fileMenuTrigger.current);
+    setProjectTemplateMode({ kind: 'save-copy' });
+    setNewProjectName('');
+    setNewProjectStatus('');
+  };
+
   const requestCreateFromTemplate = async (): Promise<void> => {
     if (blockSessionChangeDuringExport()) return;
     setBusy(true);
@@ -2297,8 +2275,23 @@ export function EditorShell(): React.JSX.Element {
         setStatus('请选择 Panda Stage 模板文件夹。');
         return;
       }
+      const inspected = await window.pandaStage.project.inspectTemplate({
+        templateRoot: response.projectRoot,
+      });
+      if (!inspected.ok) {
+        setStatus(
+          inspected.error.code === 'INVALID_TEMPLATE'
+            ? inspected.error.message
+            : '无法读取模板，请选择有效的 Panda Stage 模板。',
+        );
+        return;
+      }
       requestNewProject();
-      setProjectTemplateMode({ kind: 'from-template', templateRoot: response.projectRoot });
+      setProjectTemplateMode({
+        kind: 'from-template',
+        templateRoot: response.projectRoot,
+        summary: inspected.value,
+      });
       setNewProjectName('');
       setStatus('');
     } catch {
@@ -2382,6 +2375,56 @@ export function EditorShell(): React.JSX.Element {
         setStatus('模板已保存。');
         return;
       }
+      if (projectTemplateMode?.kind === 'save-copy') {
+        setNewProjectStatus('正在保存工程副本…');
+        const snapshot = editorProjectStore.getSnapshot();
+        const openInstanceId = editorProjectStore.getProjectInstanceId();
+        if (!snapshot || openInstanceId === null) {
+          setNewProjectStatus('请先打开要保存副本的工程。');
+          return;
+        }
+        const synced = await session.syncAutosave(snapshot);
+        if (synced && !synced.ok) {
+          setNewProjectStatus(synced.error.message);
+          return;
+        }
+        const current = editorProjectStore.getSnapshot();
+        if (
+          !current ||
+          current.projectRoot !== snapshot.projectRoot ||
+          current.project.id !== snapshot.project.id ||
+          editorProjectStore.getProjectInstanceId() !== openInstanceId
+        ) {
+          setNewProjectStatus('工程会话已变化，请重新确认保存副本。');
+          return;
+        }
+        const response = await window.pandaStage.project.saveCopy({
+          projectRoot: current.projectRoot,
+          project: current.project,
+          revision: current.revision,
+          openInstanceId,
+          parentDirectory,
+          projectName,
+        });
+        if (!response.ok) {
+          setNewProjectStatus(
+            response.error.code === 'PROJECT_ALREADY_EXISTS'
+              ? '该文件夹已存在同名项目，请更换名称。'
+              : response.error.code === 'PROJECT_SAVE_STALE_REVISION'
+                ? '工程会话或版本已变化，请重新确认保存副本。'
+                : response.error.code === 'INVALID_PROJECT_ROOT'
+                  ? '工程副本不能保存在源工程文件夹内，请选择其他存放文件夹。'
+                  : `无法保存工程副本：${response.error.message}`,
+          );
+          return;
+        }
+        cancelNewProject();
+        setNewProjectName('');
+        setNewProjectParentDirectoryTouched(false);
+        setNewProjectNameTouched(false);
+        setStatus(`已保存工程副本“${response.value.project.name}”。`);
+        return;
+      }
       if (projectTemplateMode?.kind === 'from-template') setNewProjectStatus('正在从模板创建工程…');
       const response = await window.pandaStage.project.createAt({
         parentDirectory,
@@ -2413,7 +2456,9 @@ export function EditorShell(): React.JSX.Element {
     } catch (error) {
       setNewProjectStatus(projectTemplateMode?.kind === 'save-template'
         ? '无法保存模板，请检查项目和存放文件夹后重试。'
-        : projectCreateErrorMessage(error));
+        : projectTemplateMode?.kind === 'save-copy'
+          ? '无法保存工程副本，请检查项目和存放文件夹后重试。'
+          : projectCreateErrorMessage(error));
     } finally {
       setBusy(false);
     }
@@ -3380,7 +3425,6 @@ export function EditorShell(): React.JSX.Element {
     setAutoCameraEnabled(false);
     setCloseConfirmOpen(false);
     setCloseConfirmStatus('');
-    setOpenCandidatePath('');
     setSaveActivity({ phase: 'idle', revision: null });
     setRecentRefreshToken((current) => current + 1);
     setRequestedPage('project-center');
@@ -3744,16 +3788,12 @@ export function EditorShell(): React.JSX.Element {
           busy={busy || flaCharacterRecoveryRecord.kind !== 'none'}
           currentProject={projectSnapshot}
           newProjectDialogOpen={newProjectDialogOpen}
-          onChooseProjectDirectory={chooseProjectDirectory}
           onOpenProjectFromChooser={openProjectFromChooser}
-          onOpenProject={openProject}
           onOpenRecentProject={switchToRecentProject}
-          onOpenCandidatePathChange={setOpenCandidatePath}
           onRequestNewProject={() => requestNewProject()}
           onCreateFromTemplate={requestCreateFromTemplate}
           onRequestSaveTemplate={requestSaveTemplate}
           onReturnToEditor={returnToEditor}
-          openCandidatePath={openCandidatePath}
           recentRefreshToken={recentRefreshToken}
           recoveryBanner={
             <>
@@ -3875,6 +3915,7 @@ export function EditorShell(): React.JSX.Element {
                     fileMenuTrigger={fileMenuTrigger}
                     onNew={() => { if (!blockSessionChangeDuringExport()) requestNewProject(fileMenuTrigger.current); }}
                     onOpen={() => void openProjectFromChooser()} onSave={() => void saveProject()}
+                    onSaveCopy={requestSaveCopy}
                     onClose={requestCloseProject} onFolder={() => void openProjectFolder()}
                     onProjectCenter={openProjectCenter}
                     onImport={(kind) => {
@@ -3989,8 +4030,7 @@ export function EditorShell(): React.JSX.Element {
                         projectInstanceId={editorProjectStore.getProjectInstanceId()}
                         panelVisible={panelVisibility.props !== false}
                         dialogueAuditionEnabled={!editorPlaybackActive && !productPreviewOpen && !assemblyActive && !characterFloatMode}
-                        onAutoCameraChange={setAutoCameraEnabled} onPreviewDraft={openDraftPreview}
-                        onCurveMotionDraft={setCurveMotionStageDraft}>
+                        onAutoCameraChange={setAutoCameraEnabled}>
                         {builtinActionDraft && builtinDraftShot && builtinDraftLive
                           ? <BuiltinActionWorkspace key={builtinActionDraft.token} project={projectSnapshot.project}
                               shot={builtinDraftShot} draft={builtinActionDraft} onClose={closeCreativeDraft}
@@ -4109,6 +4149,7 @@ export function EditorShell(): React.JSX.Element {
           parentDirectory={newProjectParentDirectory}
           parentDirectoryTouched={newProjectParentDirectoryTouched}
           projectName={newProjectName}
+          templateSummary={projectTemplateMode?.kind === 'from-template' ? projectTemplateMode.summary : null}
           projectNameTouched={newProjectNameTouched}
           status={newProjectStatus}
         />

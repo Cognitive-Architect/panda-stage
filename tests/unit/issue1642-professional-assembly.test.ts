@@ -118,18 +118,21 @@ it('routes unplaced definition tools through existing assembly and keeps P6.1 re
     expect([...target.querySelectorAll('button')].find((node) => node.textContent?.trim() === '新建子骨骼')?.disabled).toBe(true);
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(history + 5);
 
-    vi.stubGlobal('confirm', vi.fn().mockReturnValueOnce(false).mockReturnValueOnce(true));
-    try {
-      await click('adaptive-parts-close');
-      const active = characterAssemblySessionStore.getSnapshot();
-      expect(active !== null && isAdaptivePartsAssemblySnapshot(active)).toBe(true);
-      await click('adaptive-parts-close');
-      expect(characterAssemblySessionStore.getSnapshot()).toBeNull();
-      expect(getDefinition().parts.find(({ partId }) => partId === fixture.imagePartId)?.visible).toBe(true);
-      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(history + 5);
-    } finally {
-      vi.unstubAllGlobals();
-    }
+    await click('adaptive-parts-close');
+    const discardDialog = document.body.querySelector<HTMLElement>('[data-testid="confirm-dialog"]');
+    expect(discardDialog).not.toBeNull();
+    await act(async () => {
+      discardDialog!.querySelector<HTMLButtonElement>('[data-testid="confirm-dialog-cancel"]')!.click();
+    });
+    const active = characterAssemblySessionStore.getSnapshot();
+    expect(active !== null && isAdaptivePartsAssemblySnapshot(active)).toBe(true);
+    await click('adaptive-parts-close');
+    await act(async () => {
+      document.body.querySelector<HTMLButtonElement>('[data-testid="confirm-dialog-confirm"]')!.click();
+    });
+    expect(characterAssemblySessionStore.getSnapshot()).toBeNull();
+    expect(getDefinition().parts.find(({ partId }) => partId === fixture.imagePartId)?.visible).toBe(true);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(history + 5);
   } finally {
     await act(async () => root.unmount());
     target.remove();

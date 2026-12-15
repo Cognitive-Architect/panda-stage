@@ -303,7 +303,7 @@ describe('EditorShell state boundary', () => {
     );
     expect(finishBody).toContain('invalidateProductPreviewSession();');
     expect(finishBody).toContain('setCloseConfirmOpen(false)');
-    expect(finishBody).toContain("setOpenCandidatePath('')");
+    expect(finishBody).toContain('setCloseConfirmStatus(\'\');');
   });
 
   it('never closes the project before a successful save completes', () => {

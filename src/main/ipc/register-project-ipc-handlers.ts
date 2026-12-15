@@ -209,6 +209,43 @@ export function registerProjectIpcHandlers(
   );
 
   ipc.handle(
+    projectInvoke.saveCopy,
+    async (event, rawRequest: unknown) => {
+      assertChannelTrustedSender(event, dependencies.getMainWindow(), projectInvoke.saveCopy.channel);
+      const request = projectInvoke.saveCopy.request.parse(rawRequest);
+      try {
+        const value = await dependencies.projectService.saveAsCopy(request, () => {
+          dependencies.projectService.assertOpenInstance(request.projectRoot, {
+            projectId: request.project.id,
+            project: request.project,
+            openInstanceId: request.openInstanceId,
+            revision: request.revision,
+          });
+        });
+        return projectInvoke.saveCopy.response.parse({ ok: true, value });
+      } catch (error) {
+        return failure(error, request.parentDirectory, 'CREATE_FAILED');
+      }
+    },
+  );
+
+  ipc.handle(
+    projectInvoke.inspectTemplate,
+    async (event, rawRequest: unknown) => {
+      assertChannelTrustedSender(event, dependencies.getMainWindow(), projectInvoke.inspectTemplate.channel);
+      const request = projectInvoke.inspectTemplate.request.parse(rawRequest);
+      try {
+        const value = await dependencies.projectService.inspectTemplate(request.templateRoot);
+        return projectInvoke.inspectTemplate.response.parse({ ok: true, value });
+      } catch (error) {
+        const failed = failure(error, request.templateRoot, 'OPEN_FAILED');
+        if (failed.ok) throw new Error('Unexpected template inspection result.', { cause: error });
+        return projectInvoke.inspectTemplate.response.parse({ ok: false, error: failed.error });
+      }
+    },
+  );
+
+  ipc.handle(
     projectInvoke.open,
     async (event, rawRequest: unknown) => {
       assertChannelTrustedSender(
