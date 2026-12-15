@@ -141,6 +141,10 @@ export interface ExportJobRecord {
 
 interface FrameExportMetrics {
   peakPendingWrites: number;
+  timing?: {
+    loadMs: number; mediaSupplyMs: number; renderRoundTripMs: number;
+    sinkBackpressureMs: number; finalDrainMs: number;
+  };
   totalBytes: number;
   elapsedMs: number;
   memory: {
@@ -1220,6 +1224,15 @@ export class ExportService {
     let pipeCompletion: Promise<void> | undefined;
     let pipeError: unknown;
     let rgbaAttemptId: string | undefined;
+    const trace = process.env.PANDA_STAGE_EXPORT_FRAME_TIMING === '1';
+    let lastMark = startedAt;
+    const intervals: Record<string, number> = {};
+    const mark = (name: string) => {
+      if (!trace) return;
+      const now = performance.now();
+      intervals[name] = Math.round(now - lastMark);
+      lastMark = now;
+    };
 
     try {
       await assertOutputTargetUnchanged();
@@ -1238,6 +1251,7 @@ export class ExportService {
       this.throwIfCancelled(active);
       jobDirectory = await this.fileSystem.createJobDirectory(active.jobId);
       record.outputDirectory = jobDirectory;
+      mark('prepareMs');
       if (webmAlpha) {
         if (!adapter.ensureWebmAlpha || !adapter.verifyWebmAlphaDecode) throw new Error('当前媒体工具未提供透明 WebM；请改用 PNG 序列。');
         await adapter.ensureWebmAlpha(jobDirectory, active.controller.signal);
@@ -1259,12 +1273,14 @@ export class ExportService {
       );
       this.throwIfCancelled(active);
 
+      mark('mediaPreparationMs');
       const silentVideoPath = audioMixPlan
         ? path.join(jobDirectory, 'formal-silent.' + ('format' in settings ? settings.format : 'mp4'))
         : finalOutputStagingPath;
       const quality = 'quality' in settings ? settings.quality : undefined;
       const videoBitrateKbps = 'videoBitrateKbps' in settings ? settings.videoBitrateKbps : undefined;
-      const useRawVideo = this.renderer.supportsRawRgba && adapter.encodeRawVideoStream &&
+      const useRawVideo = process.env.PANDA_STAGE_EXPORT_FRAME_TRANSPORT !== 'png' &&
+        this.renderer.supportsRawRgba && adapter.encodeRawVideoStream &&
         !gif && !webmAlpha && !videoSupply && settings.width % 2 === 0 && settings.height % 2 === 0 &&
         settings.width * settings.height * 4 <= MAX_RAW_EXPORT_FRAME_BYTES;
       if (useRawVideo || (exportScope && !gif && adapter.encodePngStream)) {
@@ -1313,6 +1329,7 @@ export class ExportService {
           totalFrames: record.totalFrames,
           maxPendingWrites: pipe ? 1 : MAX_PENDING_FRAMES,
           rgbaAttemptId,
+          trace,
           write: (fileName, bytes) => pipe
             ? new Promise<void>((resolve, reject) => {
               pipe!.write(bytes, error => error ? reject(pipeError ?? error) : resolve());
@@ -1324,6 +1341,7 @@ export class ExportService {
       let render: FrameExportMetrics;
       try {
         render = await renderAttempt();
+        mark('renderAndStreamMs');
         this.throwIfCancelled(active);
         record.phase = 'encoding';
         this.emit(record);
@@ -1354,10 +1372,12 @@ export class ExportService {
         pipe = undefined;
         pipeCompletion = undefined;
         record.completedFrames = 0;
+        mark('rejectedAttemptAndCleanupMs');
         record.deliveryWarnings = [...(record.deliveryWarnings ?? []), rawFailed
           ? 'RGBA 视频流不可用，已重新用兼容 PNG 帧序列输出。'
           : '流式编码不可用，已重新用兼容帧序列输出。'];
         render = await renderAttempt();
+        mark('renderAndStreamMs');
         record.phase = 'encoding';
         this.emit(record);
       }
@@ -1372,6 +1392,7 @@ export class ExportService {
       }
       this.throwIfCancelled(active);
 
+      mark(pipe ? 'encoderTailMs' : 'encodeMs');
       if (audioMixPlan) {
         record.phase = 'muxing';
         this.emit(record);
@@ -1387,6 +1408,7 @@ export class ExportService {
         this.throwIfCancelled(active);
       }
 
+      if (audioMixPlan) mark('muxMs');
       record.phase = 'probing';
       this.emit(record);
       const probe = await adapter.probeVideo(
@@ -1400,6 +1422,7 @@ export class ExportService {
         record.totalFrames,
         audioMixPlan,
       );
+      mark('probeMs');
       this.throwIfCancelled(active);
 
       await this.cleanupDirectory(record, jobDirectory);
@@ -1418,6 +1441,13 @@ export class ExportService {
         await this.fileSystem.commitFormalOutputNoReplace(finalOutputStagingPath, resolvedOutputPath);
       }
       finalOutputStagingPath = null;
+      mark('cleanupAndPublishMs');
+      if (trace) console.info('PANDA_STAGE_O1_EXPORT ' + JSON.stringify({
+        jobId: active.jobId, framePayload: rgbaAttemptId ? 'rgba8' : 'png',
+        sink: pipe ? 'pipe' : 'sequence', width: settings.width, height: settings.height, fps: settings.fps,
+        frameCount: record.totalFrames, payloadBytes: render.totalBytes,
+        elapsedMs: Math.round(performance.now() - startedAt), intervals, render,
+      }));
       this.completedOutputPaths.set(active.jobId, resolvedOutputPath);
       record.status = 'completed';
       record.phase = 'finished';
@@ -1666,6 +1696,7 @@ export class ExportService {
       videoSupply?: ExportVideoFrameSupply;
       outputLayerId?: string;
       rgbaAttemptId?: string;
+      trace?: boolean;
       write: (fileName: string, bytes: Uint8Array) => Promise<void> },
     formalVideoSupply?: ExportVideoFrameSupply,
   ): Promise<FrameExportMetrics> {
@@ -1685,6 +1716,9 @@ export class ExportService {
     let peakPendingWrites = 0;
     let totalBytes = 0;
     let writeFailure: Error | null = null;
+    const timing = schedule?.trace ? {
+      loadMs: 0, mediaSupplyMs: 0, renderRoundTripMs: 0, sinkBackpressureMs: 0, finalDrainMs: 0,
+    } : undefined;
     const pendingWrites = new Set<Promise<void>>();
 
     const waitForWriteSlot = async (): Promise<void> => {
@@ -1693,7 +1727,9 @@ export class ExportService {
       while (pendingWrites.size >= (schedule?.maxPendingWrites ?? MAX_PENDING_FRAMES)) {
         record.phase = 'writing';
         this.emit(record);
+        const before = timing ? performance.now() : 0;
         await Promise.race(pendingWrites);
+        if (timing) timing.sinkBackpressureMs += performance.now() - before;
         this.throwIfCancelled(active);
         if (writeFailure) throw writeFailure;
       }
@@ -1704,7 +1740,9 @@ export class ExportService {
       if (!schedule?.skipLoad) {
         record.phase = 'preparing';
         this.emit(record);
+        const before = timing ? performance.now() : 0;
         await loadProject();
+        if (timing) timing.loadMs += performance.now() - before;
         activeVideoSupply?.resetRendererCacheMirror();
         this.throwIfCancelled(active);
       }
@@ -1721,6 +1759,7 @@ export class ExportService {
           const entry = frame as ProjectFrameScheduleEntry;
           const shot = project.shots.find((candidate) => candidate.id === entry.shotId);
           if (shot) {
+            const before = timing ? performance.now() : 0;
             const supplied = await activeVideoSupply.collectVideoFramesForShotTime(
               project,
               shot,
@@ -1728,6 +1767,7 @@ export class ExportService {
               active.controller.signal,
               schedule?.outputLayerId,
             );
+            if (timing) timing.mediaSupplyMs += performance.now() - before;
             if (supplied.videoFrames.length > 0) videoUpdate.videoFrames = supplied.videoFrames;
             if (supplied.videoFrameCacheTouches.length > 0) videoUpdate.videoFrameCacheTouches = supplied.videoFrameCacheTouches;
             const diagnostics = activeVideoSupply.getDiagnostics();
@@ -1748,7 +1788,9 @@ export class ExportService {
           ...(schedule?.rgbaAttemptId ? { rgbaAttemptId: schedule.rgbaAttemptId } : {}),
           ...videoUpdate,
         };
+        const before = timing ? performance.now() : 0;
         const rendered = await this.renderer.renderFrame(request);
+        if (timing) timing.renderRoundTripMs += performance.now() - before;
         this.throwIfCancelled(active);
         if (
           rendered.jobId !== active.jobId ||
@@ -1807,7 +1849,9 @@ export class ExportService {
         record.phase = 'writing';
         this.emit(record);
       }
+      const before = timing ? performance.now() : 0;
       await Promise.all(pendingWrites);
+      if (timing) timing.finalDrainMs = performance.now() - before;
       if (writeFailure) throw writeFailure;
       this.throwIfCancelled(active);
     } catch (error) {
@@ -1822,6 +1866,7 @@ export class ExportService {
     return {
       peakPendingWrites,
       totalBytes,
+      ...(timing ? { timing } : {}),
       elapsedMs: Math.round(performance.now() - startedAt),
       memory: {
         heapUsedStart: startMemory.heapUsed,

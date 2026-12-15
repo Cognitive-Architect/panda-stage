@@ -77,7 +77,7 @@ export class HiddenWindowManager {
       frameTiming?: boolean;
     } = {},
   ) {
-    this.frameTiming = options.frameTiming ?? false;
+    this.frameTiming = options.frameTiming ?? (process.env.PANDA_STAGE_EXPORT_FRAME_TIMING === '1');
     this.nextFormalDrawMode =
       options.formalDrawMode ??
       resolveFormalExportDrawMode(process.env.PANDA_STAGE_EXPORT_DRAW_MODE);
