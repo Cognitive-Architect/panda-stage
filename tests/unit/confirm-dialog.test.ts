@@ -192,4 +192,68 @@ describe('useConfirmDialog', () => {
     expect(document.querySelector('[data-testid="confirm-dialog"]')!.contains(document.activeElement)).toBe(true);
     outside.remove();
   });
+
+  it('keeps background inert and preserves external inert when a lower confirm unmounts before the topmost closes', async () => {
+    const first: ConfirmDialogResult[] = [];
+    const second: ConfirmDialogResult[] = [];
+    const background = document.createElement('button');
+    background.textContent = 'background';
+    const preInert = document.createElement('div');
+    preInert.setAttribute('inert', '');
+    const firstRootContainer = document.createElement('div');
+    const secondRootContainer = document.createElement('div');
+    document.body.append(background, preInert, firstRootContainer, secondRootContainer);
+    const firstRoot = createRoot(firstRootContainer);
+    const secondRoot = createRoot(secondRootContainer);
+    (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    try {
+      await act(async () => {
+        firstRoot.render(createElement(Harness, { onResult: (result) => first.push(result), testId: 'first' }));
+        secondRoot.render(createElement(Harness, { onResult: (result) => second.push(result), testId: 'second' }));
+      });
+      const firstAsk = firstRootContainer.querySelector<HTMLButtonElement>('[data-testid="first"]')!;
+      const secondAsk = secondRootContainer.querySelector<HTMLButtonElement>('[data-testid="second"]')!;
+      background.focus();
+      await act(async () => { firstAsk.click(); });
+      expect(background.hasAttribute('inert')).toBe(true);
+      expect(preInert.hasAttribute('inert')).toBe(true);
+
+      await act(async () => { secondAsk.click(); });
+      const overlays = Array.from(document.querySelectorAll<HTMLElement>('[data-testid="confirm-dialog-overlay"]'));
+      expect(overlays).toHaveLength(2);
+      expect(overlays[0]!.hasAttribute('inert')).toBe(true);
+      expect(overlays[1]!.hasAttribute('inert')).toBe(false);
+
+      // Unmount lower confirm dialog first (non-LIFO).
+      await act(async () => { firstRoot.unmount(); });
+      expect(first).toEqual([{ confirmed: false, reason: 'unmounted' }]);
+      expect(second).toEqual([]);
+      expect(background.hasAttribute('inert')).toBe(true);
+      expect(preInert.hasAttribute('inert')).toBe(true);
+      expect(secondRootContainer.hasAttribute('inert')).toBe(true);
+      const survivingOverlay = document.querySelector<HTMLElement>('[data-testid="confirm-dialog-overlay"]')!;
+      expect(survivingOverlay.hasAttribute('inert')).toBe(false);
+      expect(survivingOverlay.contains(document.activeElement)).toBe(true);
+
+      // Cancel the surviving topmost confirm dialog; background inert restores, pre-existing inert stays.
+      const cancelBtn = survivingOverlay.querySelector<HTMLButtonElement>('[data-testid="confirm-dialog-cancel"]')!;
+      await act(async () => { cancelBtn.click(); });
+      expect(second).toEqual([{ confirmed: false, reason: 'cancel' }]);
+      expect(background.hasAttribute('inert')).toBe(false);
+      expect(secondRootContainer.hasAttribute('inert')).toBe(false);
+      expect(preInert.hasAttribute('inert')).toBe(true);
+      expect(document.activeElement).toBe(background);
+    } finally {
+      await act(async () => {
+        firstRoot.unmount();
+        secondRoot.unmount();
+      });
+      background.remove();
+      preInert.remove();
+      firstRootContainer.remove();
+      secondRootContainer.remove();
+      container = document.createElement('div');
+      root = createRoot(container);
+    }
+  });
 });

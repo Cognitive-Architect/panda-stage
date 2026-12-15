@@ -163,6 +163,7 @@ describe('project IPC handlers', () => {
     guard();
     expect(service.assertOpenInstance).toHaveBeenCalledWith(request.projectRoot, {
       projectId: project.id,
+      project,
       openInstanceId: 7,
       revision: 4,
     });

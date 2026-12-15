@@ -217,6 +217,7 @@ export function registerProjectIpcHandlers(
         const value = await dependencies.projectService.saveAsCopy(request, () => {
           dependencies.projectService.assertOpenInstance(request.projectRoot, {
             projectId: request.project.id,
+            project: request.project,
             openInstanceId: request.openInstanceId,
             revision: request.revision,
           });

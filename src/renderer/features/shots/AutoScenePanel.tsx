@@ -226,8 +226,6 @@ export function AutoScenePanel({
 }: AutoScenePanelProps): React.JSX.Element {
   const project = snapshot?.project ?? null;
   const { requestConfirmResult, confirmDialog } = useConfirmDialog();
-  const latestSnapshotRef = useRef(snapshot);
-  latestSnapshotRef.current = snapshot;
   const genesis = useContext(GenesisScriptContext);
   const [submitting, setSubmitting] = useState(false);
   const [updateMode, setUpdateMode] = useState(false);
@@ -235,8 +233,6 @@ export function AutoScenePanel({
   const mounted = useRef(false);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   const [rawInput, setRawInput] = useState('');
-  const latestRawInputRef = useRef(rawInput);
-  latestRawInputRef.current = rawInput;
   const selectionAfterRebase = useRef<{ field: HTMLTextAreaElement; start: number; end: number } | null>(null);
   useLayoutEffect(() => {
     const selection = selectionAfterRebase.current;
@@ -555,6 +551,27 @@ export function AutoScenePanel({
     }
     setRawInput(nextText);
     setErrorMessage('');
+  };
+
+  const latestPasteContextRef = useRef({
+    snapshot,
+    rawInput,
+    drafts,
+    quick,
+    textMode,
+    workspaceSuspended,
+    handleInputChange,
+    appendIncomingScript,
+  });
+  latestPasteContextRef.current = {
+    snapshot,
+    rawInput,
+    drafts,
+    quick,
+    textMode,
+    workspaceSuspended,
+    handleInputChange,
+    appendIncomingScript,
   };
 
   const updateBlockOverride = (
@@ -959,7 +976,8 @@ export function AutoScenePanel({
             const target = {
               projectRoot: snapshot?.projectRoot,
               projectId: project?.id,
-              rawLength: rawInput.length,
+              rawInput,
+              drafts,
               openInstanceId: editorProjectStore.getProjectInstanceId(),
               field,
             };
@@ -972,20 +990,25 @@ export function AutoScenePanel({
             }).then((result) => {
               if (!mounted.current) return;
               if (result.reason !== 'confirm' && result.reason !== 'cancel') return;
-              const latest = latestSnapshotRef.current;
+              const live = latestPasteContextRef.current;
               if (
+                submission.current ||
+                live.workspaceSuspended ||
+                !live.quick ||
+                !live.textMode ||
                 target.openInstanceId === null ||
                 editorProjectStore.getProjectInstanceId() !== target.openInstanceId ||
-                latest?.projectRoot !== target.projectRoot ||
-                latest?.project?.id !== target.projectId ||
-                latestRawInputRef.current.length !== target.rawLength ||
+                live.snapshot?.projectRoot !== target.projectRoot ||
+                live.snapshot?.project?.id !== target.projectId ||
+                live.rawInput !== target.rawInput ||
+                live.drafts !== target.drafts ||
                 !target.field.isConnected
               ) {
                 setErrorMessage('工程会话或草稿内容已变化，未应用粘贴内容，请重新粘贴。');
                 return;
               }
-              if (result.reason === 'confirm') handleInputChange(pasted, true, target.field);
-              else appendIncomingScript(pasted);
+              if (result.reason === 'confirm') live.handleInputChange(pasted, true, target.field);
+              else live.appendIncomingScript(pasted);
             });
             return;
           }

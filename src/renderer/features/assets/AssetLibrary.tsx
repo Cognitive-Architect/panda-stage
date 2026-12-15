@@ -694,10 +694,16 @@ export function AssetLibrary({
       ? authoritativeReferences
       : localReferences;
 
+  const latestSelectedAssetIdRef = useRef(selectedAssetId);
+  latestSelectedAssetIdRef.current = selectedAssetId;
+  const latestAnimationDetailsRef = useRef(animationDetails);
+  latestAnimationDetailsRef.current = animationDetails;
+
   const closeSelectedDetails = useCallback(
     async (returnFocus = true, discardDraft = false): Promise<boolean> => {
       const startingInstance = editorProjectStore.getProjectInstanceId();
       const startingProject = editorProjectStore.getSnapshot();
+      const startingAssetId = selectedAssetId;
       if (hasUnsavedMetadata && !discardDraft) {
         const confirmed = await requestConfirm({
           title: '放弃未保存的素材更改',
@@ -710,7 +716,10 @@ export function AssetLibrary({
         if (
           editorProjectStore.getProjectInstanceId() !== startingInstance ||
           currentProject?.projectRoot !== startingProject?.projectRoot ||
-          currentProject?.project.id !== startingProject?.project.id
+          currentProject?.project.id !== startingProject?.project.id ||
+          latestSelectedAssetIdRef.current !== startingAssetId ||
+          (startingAssetId !== null &&
+            !currentProject?.project.assets.some((asset) => asset.id === startingAssetId))
         ) {
           return false;
         }
@@ -745,6 +754,7 @@ export function AssetLibrary({
     async (itemId: string, discardDraft = false): Promise<boolean> => {
       const startingInstance = editorProjectStore.getProjectInstanceId();
       const startingProject = editorProjectStore.getSnapshot();
+      const startingDefinitionId = animationDetails?.definitionId ?? null;
       if (hasUnsavedAnimationDraft && !discardDraft) {
         const confirmed = await requestConfirm({
           title: '放弃未保存的动画更改',
@@ -754,15 +764,22 @@ export function AssetLibrary({
         });
         if (!confirmed) return false;
         const currentProject = editorProjectStore.getSnapshot();
+        const latestDetails = latestAnimationDetailsRef.current;
         if (
           editorProjectStore.getProjectInstanceId() !== startingInstance ||
           currentProject?.projectRoot !== startingProject?.projectRoot ||
-          currentProject?.project.id !== startingProject?.project.id
+          currentProject?.project.id !== startingProject?.project.id ||
+          latestDetails?.definitionId !== startingDefinitionId ||
+          latestDetails?.itemId !== itemId ||
+          (startingDefinitionId !== null &&
+            !currentProject?.project.animations.some(
+              (candidate) => candidate.id === startingDefinitionId,
+            ))
         ) {
           return false;
         }
       }
-      const position = animationDetails?.scrollTop ?? 0;
+      const position = latestAnimationDetailsRef.current?.scrollTop ?? animationDetails?.scrollTop ?? 0;
       setHasUnsavedAnimationDraft(false);
       setAnimationDetails(null);
       window.requestAnimationFrame(() => {
@@ -771,7 +788,7 @@ export function AssetLibrary({
       });
       return true;
     },
-    [animationDetails?.scrollTop, focusAssetCard, hasUnsavedAnimationDraft, requestConfirm],
+    [animationDetails?.definitionId, animationDetails?.scrollTop, focusAssetCard, hasUnsavedAnimationDraft, requestConfirm],
   );
 
   const clearSelectedAsset = useCallback(async (): Promise<boolean> => {
@@ -1615,13 +1632,21 @@ export function AssetLibrary({
     if (browserRequestToken === undefined || browserRequestToken === lastBrowserRequest.current) return;
     lastBrowserRequest.current = browserRequestToken;
     void (async () => {
-      if (!selectedDetailsOpen) {
-        onViewChange('browser');
-        return;
+      if (selectedDetailsOpen && !(await closeSelectedDetails(true))) return;
+      if (definitionDetailsAnimation && animationDetails) {
+        if (!(await closeAnimationDetails(animationDetails.itemId))) return;
       }
-      await closeSelectedDetails(true);
+      onViewChange('browser');
     })();
-  }, [browserRequestToken, closeSelectedDetails, onViewChange, selectedDetailsOpen]);
+  }, [
+    animationDetails,
+    browserRequestToken,
+    closeAnimationDetails,
+    closeSelectedDetails,
+    definitionDetailsAnimation,
+    onViewChange,
+    selectedDetailsOpen,
+  ]);
 
   // Portrait Assets keeps operation results and errors visible, but does not
   // reserve a row for the generic steady-state guidance copy.

@@ -261,13 +261,15 @@ export class ProjectService {
   }
 
   /** Publish a standalone native Project copy, without saving or switching the source editor. */
-  /** Verify Main still tracks the exact open instance the user asked to copy. */
+  /** Verify Main still tracks the exact open instance and project snapshot the user asked to copy. */
   assertOpenInstance(projectRoot: string, request: {
     projectId: string;
+    project: Project;
     openInstanceId: number;
     revision: number;
   }): void {
     const source = this.resolveProjectRoot(projectRoot);
+    const parsed = ProjectSchema.parse(request.project);
     const snapshot = this.getCurrentProjectSnapshot?.(source);
     if (!snapshot) {
       throw new ProjectServiceError(
@@ -284,7 +286,7 @@ export class ProjectService {
         { currentProject: ProjectSchema.parse(snapshot.project), currentRevision: snapshot.revision },
       );
     }
-    this.assertAuthoritativeSaveSnapshot(source, snapshot.project, request.revision, request.openInstanceId);
+    this.assertAuthoritativeSaveSnapshot(source, parsed, request.revision, request.openInstanceId);
   }
 
   async saveAsCopy(request: {
@@ -310,6 +312,7 @@ export class ProjectService {
           if (this.getCurrentProjectSnapshot) {
             this.assertOpenInstance(source, {
               projectId: project.id,
+              project,
               openInstanceId: request.openInstanceId,
               revision: request.revision,
             });
@@ -319,6 +322,9 @@ export class ProjectService {
         return await this.writeNewProject(destination, () => this.createCopySnapshot(project, request.projectName),
           source, { requireAllAssets: true, commitGuard: check });
       } catch (error) {
+        if (error instanceof AtomicWriteCommitRejectedError && error.cause instanceof ProjectServiceError) {
+          throw error.cause;
+        }
         throw this.mapError('create', destination, error);
       }
     });

@@ -32,12 +32,51 @@ interface PendingConfirm extends ConfirmDialogOptions {
 
 interface ConfirmStackEntry {
   id: number;
+  overlay: HTMLDivElement;
+  dialog: HTMLDivElement;
+  returnFocus: HTMLElement | null;
 }
 
 const confirmStack: ConfirmStackEntry[] = [];
+const confirmOwnedInert = new Set<HTMLElement>();
 
 function isTopmostConfirm(entry: ConfirmStackEntry): boolean {
   return confirmStack[confirmStack.length - 1] === entry;
+}
+
+function syncConfirmInert(unmountingOverlay?: HTMLElement): void {
+  if (unmountingOverlay && confirmOwnedInert.has(unmountingOverlay)) {
+    unmountingOverlay.removeAttribute('inert');
+    confirmOwnedInert.delete(unmountingOverlay);
+  }
+  for (const element of Array.from(confirmOwnedInert)) {
+    if (!element.isConnected) confirmOwnedInert.delete(element);
+  }
+  const top = confirmStack[confirmStack.length - 1];
+  if (!top) {
+    for (const element of Array.from(confirmOwnedInert)) {
+      element.removeAttribute('inert');
+    }
+    confirmOwnedInert.clear();
+    return;
+  }
+  if (confirmOwnedInert.has(top.overlay)) {
+    top.overlay.removeAttribute('inert');
+    confirmOwnedInert.delete(top.overlay);
+  }
+  for (const child of Array.from(document.body.children)) {
+    if (
+      !(child instanceof HTMLElement) ||
+      child === top.overlay ||
+      child === unmountingOverlay
+    ) {
+      continue;
+    }
+    if (!child.hasAttribute('inert')) {
+      child.setAttribute('inert', '');
+      confirmOwnedInert.add(child);
+    }
+  }
 }
 
 function focusElementSafely(element: HTMLElement | null): boolean {
@@ -85,19 +124,14 @@ function ConfirmDialogView({
     const overlay = overlayRef.current;
     const dialog = dialogRef.current;
     if (!overlay || !dialog) return undefined;
-    const entry: ConfirmStackEntry = { id: requestId };
+    const entry: ConfirmStackEntry = {
+      id: requestId,
+      overlay,
+      dialog,
+      returnFocus: returnFocusRef.current,
+    };
     confirmStack.push(entry);
-
-    // Isolate the application behind the confirm dialog without discarding
-    // inert markers owned by an outer modal. Only restore what this dialog set.
-    const disabledSiblings: HTMLElement[] = [];
-    for (const child of Array.from(document.body.children)) {
-      if (!(child instanceof HTMLElement) || child === overlay) continue;
-      if (!child.hasAttribute('inert')) {
-        child.setAttribute('inert', '');
-        disabledSiblings.push(child);
-      }
-    }
+    syncConfirmInert();
 
     const initial = document.activeElement;
     if (!(initial instanceof Node) || !dialog.contains(initial)) {
@@ -138,23 +172,32 @@ function ConfirmDialogView({
       window.removeEventListener('keydown', onKeyDown, true);
       const index = confirmStack.indexOf(entry);
       if (index >= 0) confirmStack.splice(index, 1);
-      for (const sibling of disabledSiblings) sibling.removeAttribute('inert');
-
-      const target = returnFocusRef.current;
-      if (focusElementSafely(target)) return;
-      const remainingTop = confirmStack[confirmStack.length - 1];
-      if (remainingTop) {
-        const remainingDialogs = Array.from(
-          document.querySelectorAll<HTMLElement>('[data-testid="confirm-dialog"]'),
-        );
-        const nextDialog = remainingDialogs.find((candidate) =>
-          !candidate.closest('[inert], [hidden]'),
-        );
-        if (nextDialog) {
-          focusDialogControl(nextDialog);
-          return;
+      for (const surviving of confirmStack) {
+        if (surviving.returnFocus && overlay.contains(surviving.returnFocus)) {
+          surviving.returnFocus = entry.returnFocus;
         }
       }
+      syncConfirmInert(overlay);
+
+      const remainingTop = confirmStack[confirmStack.length - 1];
+      if (remainingTop) {
+        if (
+          document.activeElement instanceof Node &&
+          remainingTop.dialog.contains(document.activeElement)
+        ) {
+          return;
+        }
+        if (
+          entry.returnFocus &&
+          remainingTop.dialog.contains(entry.returnFocus) &&
+          focusElementSafely(entry.returnFocus)
+        ) {
+          return;
+        }
+        focusDialogControl(remainingTop.dialog);
+        return;
+      }
+      if (focusElementSafely(entry.returnFocus)) return;
       const fallbackModal = Array.from(
         document.querySelectorAll<HTMLElement>('[aria-modal="true"]'),
       ).find((candidate) => !candidate.closest('[inert], [hidden]'));

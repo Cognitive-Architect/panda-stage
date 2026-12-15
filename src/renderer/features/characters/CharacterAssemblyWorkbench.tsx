@@ -47,9 +47,10 @@ import {
   type Project,
   type VisualLocalRect,
 } from '../../../domain';
-import type {
-  EditorProjectSnapshot,
-  SavedEditorProjectSnapshot,
+import {
+  editorProjectStore,
+  type EditorProjectSnapshot,
+  type SavedEditorProjectSnapshot,
 } from '../../stores/EditorProjectStore';
 import {
   characterAssemblySessionStore,
@@ -1004,6 +1005,7 @@ function AdaptivePartsAssemblyWorkbench({
   const adaptiveSessionTarget = {
     projectRoot,
     projectId: project.id,
+    openInstanceId: editorProjectStore.getProjectInstanceId(),
     sessionId: session.sessionId,
     generation: session.generation,
     characterId: session.characterId,
@@ -1014,6 +1016,8 @@ function AdaptivePartsAssemblyWorkbench({
     return Boolean(
       live &&
       live.kind === 'adaptive-parts' &&
+      target.openInstanceId !== null &&
+      editorProjectStore.getProjectInstanceId() === target.openInstanceId &&
       live.projectRoot === target.projectRoot &&
       live.projectId === target.projectId &&
       live.sessionId === target.sessionId &&
@@ -2519,7 +2523,12 @@ function AdaptivePartsAssemblyWorkbench({
       return;
     }
     if (!adaptivePartsActionsRef || !adaptivePartsActionsRef.current) {
-      const place = (): void => {
+      const expectedShotId = shotStore.getCurrentShotId();
+      const expectedProjectInstanceId = editorProjectStore.getProjectInstanceId();
+      const place = (
+        lockedShotId?: string | null,
+        lockedProjectInstanceId?: number | null,
+      ): void => {
         let joinMessage = '';
         const joined = placeCharacterInCurrentShot({
           characterId: session.characterId,
@@ -2530,6 +2539,10 @@ function AdaptivePartsAssemblyWorkbench({
             joinMessage = nextMessage;
             setMessage(nextMessage);
           },
+          ...(lockedShotId !== undefined ? { expectedShotId: lockedShotId } : {}),
+          ...(lockedProjectInstanceId !== undefined
+            ? { expectedProjectInstanceId: lockedProjectInstanceId }
+            : {}),
         });
         if (!joined) {
           if (joinMessage) setMessage(joinMessage);
@@ -2555,7 +2568,18 @@ function AdaptivePartsAssemblyWorkbench({
           setMessage('组装草稿已变化，请重新确认加入镜头。');
           return;
         }
-        place();
+        const liveSnapshot = editorProjectStore.getSnapshot();
+        if (
+          expectedProjectInstanceId === null ||
+          editorProjectStore.getProjectInstanceId() !== expectedProjectInstanceId ||
+          !expectedShotId ||
+          shotStore.getCurrentShotId() !== expectedShotId ||
+          !liveSnapshot?.project.shots.some((shot) => shot.id === expectedShotId)
+        ) {
+          setMessage('当前镜头已变化，未加入镜头，请重新确认。');
+          return;
+        }
+        place(expectedShotId, expectedProjectInstanceId);
       })();
       return;
     }

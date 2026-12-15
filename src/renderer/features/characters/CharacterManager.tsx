@@ -773,36 +773,55 @@ export function CharacterManager({
       activeSession?.kind === 'adaptive-parts'
         ? activeSession.characterId
         : selectedCharacterIdRef.current;
-    const place = (alreadyConfirmed: boolean): AdaptivePartsAssemblyActionResult => {
+    const expectedShotId = shotStore.getCurrentShotId();
+    const expectedProjectInstanceId = editorProjectStore.getProjectInstanceId();
+    const place = (
+      lockedShotId?: string | null,
+      lockedProjectInstanceId?: number | null,
+    ): AdaptivePartsAssemblyActionResult => {
       let message = '';
       const joined = placeCharacterInCurrentShot({
         characterId: targetCharacterId,
         getCurrentCharacterId: () => targetCharacterId,
         defaultTransformPending: false,
-        // The pending-edit confirmation happens before placement; keep the
-        // editable assembly draft alive until placement itself has succeeded.
-        leaveAssembly: () => {
-          if (alreadyConfirmed) discardAssemblySession(targetCharacterId ?? undefined);
-          return true;
-        },
+        // Keep the editable assembly draft alive until placement itself has succeeded.
+        leaveAssembly: () => true,
         reportStatus: (nextMessage) => {
           message = nextMessage;
           setStatus(nextMessage);
         },
+        ...(lockedShotId !== undefined ? { expectedShotId: lockedShotId } : {}),
+        ...(lockedProjectInstanceId !== undefined
+          ? { expectedProjectInstanceId: lockedProjectInstanceId }
+          : {}),
       });
       if (!joined) return { ok: false, ...(message ? { message } : {}) };
       discardAssemblySession(targetCharacterId ?? undefined);
       onViewChange('list');
       return { ok: true };
     };
-    if (!editAssemblySnapshot || !assemblyPending) return place(true);
+    if (!editAssemblySnapshot || !assemblyPending) return place();
     const target = assemblySessionTarget();
     return (async () => {
       if (!(await confirmAssemblyDiscard())) return { ok: false };
       if (!isSameAssemblyTarget(target)) {
-        return { ok: false, message: '组装草稿已变化，请重新确认加入镜头。' };
+        const message = '组装草稿已变化，请重新确认加入镜头。';
+        setStatus(message);
+        return { ok: false, message };
       }
-      return place(true);
+      const liveSnapshot = editorProjectStore.getSnapshot();
+      if (
+        expectedProjectInstanceId === null ||
+        editorProjectStore.getProjectInstanceId() !== expectedProjectInstanceId ||
+        !expectedShotId ||
+        shotStore.getCurrentShotId() !== expectedShotId ||
+        !liveSnapshot?.project.shots.some((shot) => shot.id === expectedShotId)
+      ) {
+        const message = '当前镜头已变化，未加入镜头，请重新确认。';
+        setStatus(message);
+        return { ok: false, message };
+      }
+      return place(expectedShotId, expectedProjectInstanceId);
     })();
   };
 
@@ -1543,30 +1562,54 @@ export function CharacterManager({
             ),
           )}
           onPlaceInCurrentShot={(defaultTransformPending) => {
+            const targetCharacterId = selectedCharacterId;
+            const expectedShotId = shotStore.getCurrentShotId();
+            const expectedProjectInstanceId = editorProjectStore.getProjectInstanceId();
             const finish = (placed: boolean): void => {
               if (placed && floatEnabled && floatTarget && view === 'detail') {
                 onViewChange('list');
                 onCloseDrawer();
               }
             };
-            const place = (): void => {
+            const place = (
+              lockedShotId?: string | null,
+              lockedProjectInstanceId?: number | null,
+            ): void => {
               const placed = placeCharacterInCurrentShot({
-                characterId: selectedCharacterId,
+                characterId: targetCharacterId,
                 getCurrentCharacterId: () => selectedCharacterIdRef.current,
                 defaultTransformPending,
-                leaveAssembly: () => {
-                  if (editAssemblySnapshot) discardAssemblySession();
-                  return true;
-                },
+                leaveAssembly: () => true,
                 reportStatus: setStatus,
+                ...(lockedShotId !== undefined ? { expectedShotId: lockedShotId } : {}),
+                ...(lockedProjectInstanceId !== undefined
+                  ? { expectedProjectInstanceId: lockedProjectInstanceId }
+                  : {}),
               });
+              if (placed && editAssemblySnapshot) discardAssemblySession();
               finish(placed);
             };
             if (editAssemblySnapshot && assemblyPending) {
               const target = assemblySessionTarget();
               void (async () => {
-                if (!(await confirmAssemblyDiscard()) || !isSameAssemblyTarget(target)) return;
-                place();
+                if (!(await confirmAssemblyDiscard())) return;
+                if (!isSameAssemblyTarget(target)) {
+                  setStatus('组装草稿已变化，请重新确认加入镜头。');
+                  return;
+                }
+                const liveSnapshot = editorProjectStore.getSnapshot();
+                if (
+                  expectedProjectInstanceId === null ||
+                  editorProjectStore.getProjectInstanceId() !== expectedProjectInstanceId ||
+                  !expectedShotId ||
+                  shotStore.getCurrentShotId() !== expectedShotId ||
+                  !liveSnapshot?.project.shots.some((shot) => shot.id === expectedShotId) ||
+                  selectedCharacterIdRef.current !== targetCharacterId
+                ) {
+                  setStatus('当前镜头或角色已变化，未加入镜头，请重新确认。');
+                  return;
+                }
+                place(expectedShotId, expectedProjectInstanceId);
               })();
               return;
             }
