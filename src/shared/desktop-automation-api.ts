@@ -12,10 +12,10 @@ import { CreativeIntentSourceSchema } from './creative-intent-source';
 import { GenesisCompletionChoiceSchema } from './genesis-completion-api';
 import { GenesisVisualEditSchema } from './genesis-visual-api';
 import { CharacterAppearanceShape } from './character-appearance-api';
-import { GenesisSceneOverridesSchema, GenesisScriptUpdateRequestSchema } from './genesis-script-api';
+import { GenesisSceneOverridesSchema, GenesisScriptUpdateRequestSchema, GenesisSharedBackgroundSchema } from './genesis-script-api';
+import { DesktopLocalProjectPathSchema, DesktopScriptInputSchema, FormalFlaRasterSelectionSchema, ProductionScriptSchema, ProductionSlotAliasesSchema, ScriptAudioByOrdinalSchema } from './structured-script-input';
 import { z } from 'zod';
 import { ProjectResourceImportRecoverySchema, ProjectResourceImportSelectionSchema, ProjectResourceImportReuseChoiceSchema } from './project-resource-import-api';
-import { FlaMediaIdSchema } from './fla-import-api';
 import { FlaCharacterCreateRequestSchema } from './fla-character-create-api';
 import { FlaGraphicInstanceCommitRequestSchema } from './fla-graphic-instance-api';
 import { FlaVideoImportRequestSchema, FlaVideoPreviewRequestSchema } from './fla-video-api';
@@ -28,8 +28,9 @@ import { SHOT_MIN_DURATION_MS } from '../domain/constants';
 import { BodyPlacementSchema, CharacterArmChainKindSchema, CharacterArmChainSchema, FacePlacementSchema, CharacterBoneSchema, CharacterFaceGraphicSourceSchema, CharacterPartSchema, CharacterPartTransformSchema, CharacterPartVisualSourceSchema, MouthPoseSetSchema } from '../domain/models/character';
 import { NameSchema } from '../domain/models/common';
 import { AssetKeywordsSchema, AudioAssetUsageSchema, ImageAssetUsageSchema } from '../domain/models/asset';
-import { ExportOutputConfigurationSchema, ExportVideoFormatSchema } from './export-output-profile';
-import { ExportPreparationCameraModeSchema, ExportScopeSchema, PngSequenceOptionsSchema } from './export-preparation-types';
+import { ExportOutputConfigurationSchema } from './export-output-profile';
+import { ExportTargetSchema } from './desktop-export-target';
+import { ExportPreparationCameraModeSchema } from './export-preparation-types';
 import { AnimationBezierSchema, AnimationCurveSchema, AnimationInterpolationSchema, AnimationPropertySchema, TransformAnimationPropertySchema } from '../domain/models/animationKeys';
 import { AnimationTargetRefSchema } from '../domain/models/animationCore';
 import { ExportPreferencesSchema } from '../domain/models/exportPreferences';
@@ -44,6 +45,7 @@ import {
   DesktopC02ConfigOperationSchema,
   DesktopC02ControllerOperationSchema,
   DesktopC02SharedSceneOperationSchema,
+  DesktopSharedSceneImpactOperationSchema,
   DesktopC02SkinOperationSchema,
   DesktopC02TimelineOperationSchema,
 } from './desktop-automation-c02';
@@ -86,21 +88,19 @@ const ShotTitleSchema = z.string().trim().min(1).max(200);
 const ShotCreateSchema = z.strictObject({ name: z.literal('shot.create'), title: ShotTitleSchema,
   durationMs: TimeMsSchema.min(SHOT_MIN_DURATION_MS) });
 const ShotRenameSchema = z.strictObject({ name: z.literal('shot.rename'), title: ShotTitleSchema, shotId: z.uuid() });
-const ScriptAudioOverrideSchema = z.object({
-  audioAssetId: z.uuid().nullable().optional(),
-  sourceStartMs: TimeMsSchema.optional(),
-  sourceEndMs: TimeMsSchema.optional(),
-}).strict();
 const ScriptCommandShape = {
-  script: z.string().trim().min(1).max(32_000),
+  script: DesktopScriptInputSchema,
+  includeBindings: z.boolean().optional(),
+  expectedRevision: TimeMsSchema.optional(),
   extendShotForPerformance: z.boolean().optional(),
   speechPace: z.number().min(0.5).max(2).optional(),
   dialogueDurationByOrdinal: z.record(z.string().regex(/^[1-9]\d*$/u), TimeMsSchema.min(1)).optional(),
   excludedDirectiveIds: z.array(z.string().min(1).max(128)).max(128).optional(),
-  audioByOrdinal: z.record(z.string().regex(/^\d+$/u), ScriptAudioOverrideSchema).optional(),
+  audioByOrdinal: ScriptAudioByOrdinalSchema.optional(),
   defaultDurationMs: z.number().int().positive().optional(),
   scene: GenesisSceneOverridesSchema.optional(),
   update: GenesisScriptUpdateRequestSchema.optional(),
+  sharedBackground: GenesisSharedBackgroundSchema.optional(),
 };
 const GraphicNodePathSchema = z.array(z.string().trim().min(1).max(1_000)).min(1).max(FLA_GRAPHIC_STRUCTURE_MAX_DEPTH);
 const GraphicNodeTargetShape = { frameOrdinal: TimeMsSchema, nodePath: GraphicNodePathSchema };
@@ -146,10 +146,36 @@ const QueryPage = {
   search: z.string().trim().min(1).max(200).optional(),
 };
 const QueryWindow = { fromMs: TimeMsSchema.optional(), toMs: TimeMsSchema.optional() };
+const ContextPage = z.strictObject({ ...QueryPage, limit: z.number().int().min(1).max(20).optional() });
+const ProductionContextSections = z.strictObject({
+  shots: ContextPage.optional(),
+  characters: ContextPage.optional(),
+  assets: ContextPage.extend({ assetKind: z.enum(['image', 'audio', 'video']).optional() }).optional(),
+  layers: ContextPage.extend({ shotId: z.uuid() }).optional(),
+  dialogues: ContextPage.extend({ shotId: z.uuid(), ...QueryWindow }).optional(),
+  events: ContextPage.extend({ shotId: z.uuid(), layerId: z.uuid().optional(), ...QueryWindow }).optional(),
+});
 const QueryTargetSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('production-check'), shotId: z.uuid().optional(), ...QueryPage,
+    severity: z.enum(['error', 'review', 'pending']).optional(),
+    expectedVisible: z.strictObject({ timeMs: TimeMsSchema, layerIds: z.array(z.uuid()).min(1).max(24) }).optional(),
+    exportSupport: z.strictObject({ kind: z.enum(['video', 'images']),
+      cameraMode: ExportPreparationCameraModeSchema.optional() }).optional(),
+  }).refine(target => !target.expectedVisible || target.shotId !== undefined, 'Expected visibility requires an explicit Shot.'),
+  z.strictObject({ kind: z.literal('production-repair'), repair: z.literal('fit-dialogue-to-bound-voice'),
+    shotId: z.uuid(), dialogueId: z.uuid() }),
+  z.strictObject({ kind: z.literal('production-impact'), operation: DesktopSharedSceneImpactOperationSchema,
+    offset: TimeMsSchema.max(100_000).optional(), limit: z.number().int().min(1).max(50).optional(),
+    frameBudget: z.number().int().min(0).max(24).optional() }),
+  z.strictObject({ kind: z.literal('production-context'), sections: ProductionContextSections.optional(),
+    incremental: z.strictObject({ since: z.uuid().optional() }).optional() }),
+  z.strictObject({ kind: z.literal('production-needs'), script: DesktopScriptInputSchema,
+    scene: GenesisSceneOverridesSchema.optional(), includeDialogueAudio: z.boolean().optional(),
+    audioByOrdinal: ScriptAudioByOrdinalSchema.optional(), ...QueryPage }),
   z.strictObject({ kind: z.literal('project') }),
   z.strictObject({ kind: z.enum(['shot-templates', 'animation-segments']), ...QueryPage }),
-  z.strictObject({ kind: z.literal('action-recipes'), ...QueryPage }),
+  z.strictObject({ kind: z.literal('action-recipes'), ...QueryPage,
+    target: z.strictObject({ shotId: z.uuid(), layerId: z.uuid() }).optional() }),
   z.strictObject({ kind: z.literal('action-recipe'), recipeId: z.uuid(),
     target: z.strictObject({ shotId: z.uuid(), layerId: z.uuid() }).optional() }),
   z.strictObject({ kind: z.literal('settings') }),
@@ -195,10 +221,7 @@ const CharacterFaceSourceSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('image'), assetId: z.uuid() }), CharacterFaceGraphicSourceSchema,
 ]);
 const CompatEditScene = { ...Scene, expectedRevision: TimeMsSchema.optional() };
-const ProjectPathSchema = z.string().trim().min(1).max(32_767).refine(
-  value => /^(?:[a-z]:[\\/]|\/)/iu.test(value) && !value.startsWith('//'),
-  'Use an absolute local path.',
-);
+const ProjectPathSchema = DesktopLocalProjectPathSchema;
 const LifecycleGuard = {
   sessionId: z.uuid(),
   expected: z.strictObject({ projectId: z.uuid(), instanceId: TimeMsSchema, revision: TimeMsSchema }).nullable(),
@@ -288,6 +311,7 @@ const IntentBindingShape = {
 
 const ObservationPixels = z.number().int().min(2).max(8192);
 const ObservationSamplesSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('milestones'), limit: z.number().int().min(2).max(8).optional() }),
   z.strictObject({ kind: z.literal('times'), timesMs: z.array(TimeMsSchema).min(1).max(8) }),
   z.strictObject({ kind: z.literal('frames'), frameIndexes: z.array(TimeMsSchema).min(1).max(8) }),
   z.strictObject({ kind: z.literal('sequence'), startFrame: TimeMsSchema, count: z.number().int().min(1).max(8),
@@ -548,7 +572,10 @@ const BatchEditSchema = z.discriminatedUnion('name', [...EditSchema.options,
   ShotCreateSchema.extend({ as: LocalNameSchema.optional() }),
   ShotRenameSchema.extend({ shotId: z.union([z.uuid(), z.strictObject({ ref: LocalNameSchema })]) }),
 ]);
+const ReconcileProduction = z.strictObject({ name: z.literal('production.reconcile'),
+  ...Scene, operationId: z.uuid(), generation: z.uuid().optional() });
 export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
+  ReconcileProduction,
   z.object({ name: z.literal('state') }).strict(),
   z.strictObject({ name: z.literal('query'), target: QueryTargetSchema }),
   z.strictObject({ name: z.literal('project.settings'), ...Scene, expectedRevision: TimeMsSchema,
@@ -567,12 +594,11 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   assetEditStep.extend({ ...Scene, expectedRevision: TimeMsSchema }),
   z.strictObject({ name: z.literal('asset.delete'), ...Scene, expectedRevision: TimeMsSchema, assetId: z.uuid(),
     confirmPermanent: z.literal(true) }),
-  z.strictObject({ name: z.literal('resource.source'), ...Scene, expectedRevision: TimeMsSchema, sourceRoot: ProjectPathSchema }),
+  z.strictObject({ name: z.literal('resource.source'), ...Scene, expectedRevision: TimeMsSchema, sourceRoot: ProjectPathSchema,
+    includeWholeShots: z.boolean().optional() }),
   z.strictObject({ name: z.literal('resource.preview'), ...ResourceSelection }),
   z.strictObject({ name: z.literal('resource.apply'), ...ResourceSelection }),
-  z.strictObject({ name: z.literal('fla.raster.import'), ...Scene, expectedRevision: TimeMsSchema, inspectionSessionId: z.uuid(),
-    sourceLabel: z.string().trim().min(1).max(260), sourceSha256: z.string().regex(/^[a-f0-9]{64}$/u),
-    mediaIds: z.array(FlaMediaIdSchema).min(1).max(100).refine(ids => new Set(ids).size === ids.length) }),
+  FormalFlaRasterSelectionSchema.extend({ name: z.literal('fla.raster.import'), ...Scene, expectedRevision: TimeMsSchema }),
   z.strictObject({ name: z.literal('fla.video.import'), ...Scene, expectedRevision: TimeMsSchema,
     jobId: z.uuid(), operationId: z.uuid(), videoName: FlaVideoImportRequestSchema.shape.videoName,
     shotId: z.uuid(), playbackMode: FlaVideoImportRequestSchema.shape.playbackMode,
@@ -676,10 +702,15 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('recipe.save'), ...Scene, expectedRevision: TimeMsSchema,
     recipe: z.strictObject({ name: NameSchema, steps: z.array(ActionRecipeStepSchema).min(1).max(32) }),
     replaceId: z.uuid().optional() }),
+  z.strictObject({ name: z.literal('recipe.capture-motion'), ...GuardedScene, layerId: z.uuid(),
+    title: NameSchema, startMs: TimeMsSchema, endMs: TimeMsSchema }),
   z.strictObject({ name: z.literal('recipe.rename'), ...Scene, expectedRevision: TimeMsSchema, recipeId: z.uuid(), title: NameSchema }),
   z.strictObject({ name: z.literal('recipe.delete'), ...Scene, expectedRevision: TimeMsSchema, recipeId: z.uuid() }),
   z.strictObject({ name: z.literal('shot-template.save'), ...GuardedScene, title: NameSchema,
     includeNonDialogueAudio: z.boolean().optional() }),
+  z.strictObject({ name: z.literal('shot-template.save-many'), ...Scene, expectedRevision: TimeMsSchema,
+    shots: z.array(z.strictObject({ shotId: z.uuid(), title: NameSchema, includeNonDialogueAudio: z.boolean().optional() }))
+      .min(2).max(12).refine(items => new Set(items.map(item => item.shotId)).size === items.length, 'Select each Shot only once.') }),
   z.strictObject({ name: z.literal('shot-template.rename'), ...Scene, expectedRevision: TimeMsSchema, templateId: z.uuid(), title: NameSchema }),
   z.strictObject({ name: z.literal('shot-template.delete'), ...Scene, expectedRevision: TimeMsSchema, templateId: z.uuid() }),
   z.strictObject({ name: z.literal('animation-segment.save'), ...Scene, expectedRevision: TimeMsSchema,
@@ -889,12 +920,6 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('c02.controller'), ...Scene, expectedRevision: TimeMsSchema, operation: DesktopC02ControllerOperationSchema }),
   z.strictObject({ name: z.literal('c02.skin'), ...Scene, expectedRevision: TimeMsSchema, operation: DesktopC02SkinOperationSchema }),
 ]);
-const ExportTargetSchema = z.discriminatedUnion('format', [
-  z.strictObject({ format: ExportVideoFormatSchema, scope: ExportScopeSchema, output: ExportOutputConfigurationSchema.optional(),
-    overwrite: z.boolean().optional(), gifLoop: z.boolean().optional() }),
-  z.strictObject({ format: z.literal('png-sequence'), options: PngSequenceOptionsSchema, output: ExportOutputConfigurationSchema.optional() }),
-  z.strictObject({ format: z.literal('sprite-sheet'), options: PngSequenceOptionsSchema.safeExtend({ spriteSheet: z.literal(true).default(true) }), output: ExportOutputConfigurationSchema.optional() }),
-]);
 const ExportRequestShape = { ...Scene, expectedRevision: TimeMsSchema, jobId: z.uuid(), outputPath: ProjectPathSchema,
   cameraMode: ExportPreparationCameraModeSchema.optional() };
 export const DesktopExportCommandSchema = z.discriminatedUnion('name', [
@@ -908,11 +933,17 @@ export const DesktopExportCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('job.cancel'), jobId: z.uuid() }),
 ]);
 export type DesktopExportCommand = z.infer<typeof DesktopExportCommandSchema>;
+const LibraryExtensions = z.array(z.enum(['png', 'jpg', 'jpeg', 'wav', 'mp3', 'fla'])).min(1).max(6);
+const LibrarySearchPhrase = z.string().trim().max(260);
 export const DesktopLibraryCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('library.search'), roots: z.array(ProjectPathSchema).min(1).max(16),
-    search: z.string().trim().max(260).optional(),
-    extensions: z.array(z.enum(['png', 'jpg', 'jpeg', 'wav', 'mp3', 'fla'])).min(1).max(6).optional(),
-    offset: TimeMsSchema.max(1_000_000).optional(), limit: z.number().int().min(1).max(100).optional() }),
+    search: LibrarySearchPhrase.optional(), extensions: LibraryExtensions.optional(),
+    offset: TimeMsSchema.max(1_000_000).optional(), limit: z.number().int().min(1).max(100).optional(),
+    queries: z.array(z.strictObject({ id: z.string().regex(/^[a-zA-Z][\w-]{0,63}$/u),
+      search: LibrarySearchPhrase.optional(), extensions: LibraryExtensions.optional(),
+      offset: TimeMsSchema.max(1_000_000).optional(), limit: z.number().int().min(1).max(24).optional(),
+    })).min(1).max(16).optional(),
+  }),
   z.strictObject({ name: z.literal('library.preview'), candidates: z.array(z.strictObject({
     root: ProjectPathSchema, relativePath: z.string().min(1).max(32_767),
   })).min(1).max(6) }),
@@ -947,7 +978,25 @@ export const DesktopAutomationSocketCommandSchema = z.discriminatedUnion('name',
   z.strictObject({ name: z.literal('fla.inspect.status'), jobId: z.uuid(),
     offset: TimeMsSchema.max(1_000_000).optional(), limit: z.number().int().min(1).max(100).optional() }),
   z.strictObject({ name: z.literal('fla.inspect.cancel'), jobId: z.uuid() }),
-  z.strictObject({ name: z.literal('capabilities') }),
+  z.strictObject({ name: z.literal('production.archive'), ...Scene, expectedGeneration: z.uuid().optional() }),
+  z.strictObject({ name: z.literal('production.stage'), ...Scene, operationId: z.uuid(), generation: z.uuid().optional(),
+    digest: z.string().regex(/^[a-f0-9]{64}$/u), index: z.number().int().min(0).max(15),
+    count: z.number().int().min(1).max(16), chunk: z.base64().min(4).max(32_768) }),
+  z.strictObject({ name: z.literal('production.submit'), ...Scene, ...ScriptCommandShape,
+    script: z.union([ProductionScriptSchema, z.strictObject({ staged: z.string().regex(/^[a-f0-9]{64}$/u) })]),
+    expectedRevision: TimeMsSchema, operationId: z.uuid(), generation: z.uuid().optional(), allowPartialConfirm: z.boolean().optional() }),
+  z.strictObject({ name: z.literal('production.status'), ...Scene, operationId: z.uuid(), generation: z.uuid().optional(),
+    unit: z.strictObject({ id: z.string().regex(/^[a-zA-Z][\w-]{0,63}$/u),
+      offset: TimeMsSchema.max(10_000).optional(), limit: z.number().int().min(1).max(50).optional() }).optional() }),
+  z.strictObject({ name: z.literal('production.cancel'), ...Scene, operationId: z.uuid(), generation: z.uuid().optional() }),
+  z.strictObject({
+    name: z.literal('capabilities'),
+    prefix: z.string().trim().min(1).max(100).optional(),
+    category: z.enum(['discovery', 'read', 'inspection', 'export', 'lifecycle', 'interactive', 'group', 'plan', 'edit']).optional(),
+    availability: z.enum(['available', 'conditional', 'blocked', 'unknown']).optional(),
+    offset: z.number().int().min(0).max(10_000).optional(),
+    limit: z.number().int().min(1).max(100).optional(),
+  }),
   z.strictObject({ name: z.literal('help'), command: z.string().min(1).max(100) }),
 ]);
 export const DesktopAutomationSocketRequestSchema = z.object({
@@ -993,6 +1042,10 @@ export const DesktopAutomationRendererRequestSchema = z.object({
   command: DesktopAutomationCommandSchema,
   flaSequence: DesktopFlaSequenceManifestSchema.optional(),
   flaVideoSessionId: z.uuid().optional(),
+  productionOperationId: z.uuid().optional(),
+  productionSlotAliases: ProductionSlotAliasesSchema.optional(),
+  productionMediaImport: z.literal(true).optional(),
+  productionRecoveryRequestId: z.uuid().optional(),
 }).strict();
 
 export const DesktopAutomationResultSchema = z.discriminatedUnion('ok', [

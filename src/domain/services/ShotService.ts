@@ -93,6 +93,7 @@ interface ShotContent {
   backgroundLayerId: string | null;
   audioClips: Shot['audioClips'];
   creativeIntents?: Shot['creativeIntents'];
+  recurringRules?: Shot['recurringRules'];
   dialogues: Shot['dialogues'];
   dialogueAnchors?: Shot['dialogueAnchors'];
   timelineEvents: Shot['timelineEvents'];
@@ -184,10 +185,12 @@ function retainShotContent(
 function cloneShotContent(
   content: ShotContent,
   allocateId: () => string,
+  onLayerIds?: (ids: ReadonlyMap<string, string>) => void,
 ): ShotContent {
   const layerIds = new Map(
     content.layers.map((layer) => [layer.id, allocateId()]),
   );
+  onLayerIds?.(layerIds);
   const hidden = content.retainedBeyondDuration;
   const retainedEvents = (hidden?.timelineEvents ?? []).filter(event => layerIds.has(event.layerId));
   const allEvents = [...content.timelineEvents, ...retainedEvents];
@@ -349,6 +352,11 @@ function cloneShotContent(
     ...(content.creativeIntents?.length ? { creativeIntents: content.creativeIntents.map(intent => ({
       ...intent, id: allocateId(), ...(intent.kind === 'action' ? { layerId: layerIds.get(intent.layerId)! } : {}),
     })) } : {}),
+    ...(content.recurringRules?.length ? { recurringRules: content.recurringRules.map(rule => {
+      const layerId = layerIds.get(rule.layerId);
+      if (!layerId) throw new Error(`周期表演规则“${rule.name}”的目标图层不存在。`);
+      return { ...rule, id: allocateId(), layerId };
+    }) } : {}),
     ...(dialogueAnchors.length ? { dialogueAnchors } : {}),
     dialogues: content.dialogues.map((dialogue) => ({
       ...structuredClone(dialogue),
@@ -442,6 +450,7 @@ export interface ShotTemplateDefinitionRemap {
   partId: (characterSourceId: string, partSourceId: string) => string;
   poseId: (characterSourceId: string, poseSourceId: string) => string;
   subtitleStyleId: (sourceId: string) => string;
+  voiceProfileId: (sourceId: string) => string;
   parkedCharacterId: (sourceId: string) => string | undefined;
   parkedExpressionId: (characterId: string, sourceId: string) => string | undefined;
   parkedActionId: (characterId: string, sourceId: string) => string | undefined;
@@ -533,7 +542,7 @@ function remapPartVisualSource(
     : { ...source, animationId: remap.animationId?.(source.animationId) ?? source.animationId };
 }
 
-function remapShotLayerSourceDefinition(
+export function remapShotLayerSourceDefinition(
   source: Shot['layers'][number]['source'],
   remap: Partial<ShotTemplateDefinitionRemap>,
 ): Shot['layers'][number]['source'] {
@@ -583,12 +592,15 @@ function remapShotLayerSourceDefinition(
  * allocated.
  */
 export function buildShotFromTemplateSnapshot(
-  snapshot: ShotTemplateSnapshot,
+  snapshot: ShotTemplateSnapshot & Partial<Pick<Shot, 'dialogues' | 'dialogueAnchors'>>,
   options: {
     allocateId: () => string;
     name: string;
     durationMs?: number;
     remap?: Partial<ShotTemplateDefinitionRemap>;
+    /** Complete Shot import only; stored templates never own recurring rules. */
+    recurringRules?: Shot['recurringRules'];
+    onLayerIds?: (ids: ReadonlyMap<string, string>) => void;
   },
 ): Shot {
   const remap = options.remap ?? {};
@@ -768,7 +780,27 @@ export function buildShotFromTemplateSnapshot(
     backgroundLayerId: snapshot.backgroundLayerId,
     ...(snapshot.creativeIntents?.length ? { creativeIntents: snapshot.creativeIntents } : {}),
     audioClips: snapshot.audioClips.map(remapAudio),
-    dialogues: [],
+    dialogues: (snapshot.dialogues ?? []).map(dialogue => ({
+      ...dialogue,
+      subtitleStyleId: remap.subtitleStyleId?.(dialogue.subtitleStyleId) ?? dialogue.subtitleStyleId,
+      ...(dialogue.characterId ? { characterId: remap.characterId?.(dialogue.characterId) ?? dialogue.characterId } : {}),
+      ...(dialogue.voiceProfileId ? { voiceProfileId: remap.voiceProfileId?.(dialogue.voiceProfileId) ?? dialogue.voiceProfileId } : {}),
+      ...(dialogue.preparedAudio ? { preparedAudio: { ...dialogue.preparedAudio,
+        assetId: remap.assetId?.(dialogue.preparedAudio.assetId) ?? dialogue.preparedAudio.assetId } } : {}),
+    })),
+    ...(options.recurringRules?.length ? { recurringRules: options.recurringRules.map(rule => {
+      const ownerId = layerCharacterSource.get(rule.layerId);
+      if (!ownerId) throw new Error(`周期表演规则“${rule.name}”的角色图层不存在。`);
+      return {
+        ...rule,
+        ...(rule.actionId ? { actionId: remap.actionId?.(ownerId, rule.actionId) ?? rule.actionId } : {}),
+        ...(rule.expressionId ? { expressionId: remap.expressionId?.(ownerId, rule.expressionId) ?? rule.expressionId } : {}),
+        ...(rule.returnExpressionId ? {
+          returnExpressionId: remap.expressionId?.(ownerId, rule.returnExpressionId) ?? rule.returnExpressionId,
+        } : {}),
+      };
+    }) } : {}),
+    ...(snapshot.dialogueAnchors?.length ? { dialogueAnchors: snapshot.dialogueAnchors } : {}),
     timelineEvents: snapshot.timelineEvents.map(event => remapEvent(event)),
     ...(snapshot.retainedBeyondDuration ? { retainedBeyondDuration: {
       ...snapshot.retainedBeyondDuration,
@@ -783,7 +815,7 @@ export function buildShotFromTemplateSnapshot(
     } } : {}),
     ...(snapshot.camera !== undefined ? { camera: snapshot.camera } : {}),
   };
-  const cloned = cloneShotContent(content, options.allocateId);
+  const cloned = cloneShotContent(content, options.allocateId, options.onLayerIds);
   return {
     id: options.allocateId(),
     name: options.name,

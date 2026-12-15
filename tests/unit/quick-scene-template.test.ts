@@ -97,3 +97,17 @@ it('replaces only the selected template character occurrence while preserving ro
   expect(untouched.layers.find(layer => layer.source.kind === 'character')?.characterAppearance).toBeUndefined();
   expect(plan.candidateProject?.characters).toEqual(project.characters);
 });
+
+it('targets a declared production slot without redirecting its beat to an inherited role', () => {
+  const project = new ShotService().saveShotTemplate(buildProject(), IDS.shot, { name: '旧场景' });
+  const script = '镜头：续场\n模板：旧场景\n出场：熊猫\n表演：镜头时间=500ms｜淡入｜目标=草稿角色1';
+  const plan = planScriptPerformance(project, script);
+  const [inherited, declared] = plan.blocks[0]!.scene.cast;
+  expect(inherited?.layerId).toBeTruthy();
+  expect(declared?.layerId).toBeTruthy();
+  expect(plan.performances).toMatchObject([{ status: 'ready', layerId: declared!.layerId }]);
+  expect(plan.candidateProject?.shots.at(-1)?.timelineEvents.map(event => event.layerId)).toEqual([declared!.layerId]);
+  const skipped = planScriptPerformance(project, script, { overrides: { scene: { 1: { cast: { 1: 'skip' } } } } });
+  expect(skipped.performances).toMatchObject([{ status: 'issue', issueCode: 'TARGET_LAYER_UNRESOLVED' }]);
+  expect(skipped.candidateProject?.shots.at(-1)?.timelineEvents).toEqual([]);
+});

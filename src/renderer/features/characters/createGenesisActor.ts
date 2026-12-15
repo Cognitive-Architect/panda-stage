@@ -160,8 +160,9 @@ export class GenesisActorCreationController {
     return this.check(pending);
   }
 
-  async query(): Promise<void> {
-    if (!this.pending || this.feedback.kind !== 'unknown') return;
+  async query(operationId?: string): Promise<void> {
+    if (!this.pending || this.feedback.kind !== 'unknown' ||
+        (operationId !== undefined && operationId !== this.pending.operationId)) return;
     await this.check(this.pending, false);
   }
 

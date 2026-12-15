@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { changeQuickSceneField, joinQuickSceneDrafts, moveQuickSceneDraft, readQuickSceneDrafts, rebaseQuickSceneDirectives } from '../../src/renderer/features/shots/quickSceneDraft';
+import { changeQuickSceneField, joinQuickSceneDrafts, moveQuickSceneDraft, readQuickSceneDrafts, rebaseQuickSceneDirectives, reconcileQuickSceneDirectives } from '../../src/renderer/features/shots/quickSceneDraft';
 
 describe('quick creation draft identity', () => {
   it('retains a uniquely identified scene across text insertion and preserves unknown and advanced text during GUI edits', () => {
@@ -40,4 +40,13 @@ it('preserves the original second cue on insertion elsewhere and makes deleted c
   expect(expanded[1]?.text).toContain('表演：4｜抖动');
   const reduced = rebaseQuickSceneDirectives(expanded, [withLine, { ...expanded[1]!, text: expanded[1]!.text.replace('旁白：第二句。\n', '') }]);
   expect(reduced[1]?.text).toContain('已移除对白 4｜抖动');
+});
+
+it('rebases authored-slot targets independently of inherited template slots', () => {
+  const prior = { id: 'scene', text: '镜头：甲\n模板：酒馆\n出场：老周\n表演：镜头时间=500ms｜淡入｜目标=草稿角色1' };
+  const next = { ...prior, text: prior.text.replace('老周', '新人、老周') };
+  const slots = new Map([['scene', {
+    cast: new Map([[0, 0], [1, 2]]), prop: new Map(), draftCast: new Map([[0, 1]]),
+  }]]);
+  expect(reconcileQuickSceneDirectives([prior], [next], undefined, slots).rows[0]?.text).toContain('目标=草稿角色2');
 });

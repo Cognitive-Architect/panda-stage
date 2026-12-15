@@ -15,10 +15,11 @@ import { shotStore } from '../stores/shotStore';
 import { timelineUiStore } from '../features/timeline/timelineUiStore';
 import type { GenesisScriptActions } from '../features/shots/GenesisScriptContext';
 import { executeCharacterAppearanceAutomation } from './characterAppearanceAutomation';
-import { executeGenesisScriptCommand } from './desktopAutomationGenesis';
+import { executeGenesisScriptCommand, reconcileGenesisProduction } from './desktopAutomationGenesis';
 import { executeDesktopFlaRaster, executeDesktopFlaSound, executeDesktopFlaSnapshot, executeDesktopFlaSequence } from './desktopAutomationFlaRaster';
 import { executeDesktopResourceCommand } from './desktopAutomationResources';
 import { executeDesktopAssetDelete } from './desktopAutomationAssetDelete';
+import { readDesktopProductionMediaReceipt, rememberDesktopProductionMediaReceipt } from './desktopAutomationMediaReceipt';
 import { executeDesktopAssetImport } from './desktopAutomationAssetImport';
 import type { EditorProjectSnapshot } from '../stores/EditorProjectStore';
 import { executeDesktopAutomation } from './desktopAutomationCommands';
@@ -70,6 +71,11 @@ export function useDesktopAutomation(state: EditorState): void {
         const canCommit = () => !disposed && !pointers.size && !htmlDrag && !latest.current.isBusy() &&
           !isDesktopAutomationPaused() && pauseGeneration === getDesktopAutomationPauseGeneration();
         const { genesisScript, lifecycle, canNavigate, syncAssetImport } = latest.current;
+        if (request.productionOperationId && (!genesisScript || request.command.name !== 'script.apply')) {
+          bridge?.respond({ requestId: request.requestId, result: { ok: false,
+            code: 'UNAVAILABLE', message: 'Formal Genesis production is not available.' } });
+          continue;
+        }
         if (!expired && request.command.name === 'navigate' && canNavigate && !canNavigate()) {
           bridge?.respond({ requestId: request.requestId,
             result: { ok: false, code: 'UNAVAILABLE', message: 'Close the current preview or stop playback before navigating.' } });
@@ -117,6 +123,7 @@ export function useDesktopAutomation(state: EditorState): void {
         if (asynchronous) {
           dispatching = true;
           void asynchronous.then(result => {
+            rememberDesktopProductionMediaReceipt(request, result);
             if (!disposed) bridge?.respond({ requestId: request.requestId, result });
           }, () => {
             if (!disposed) bridge?.respond({ requestId: request.requestId,
@@ -151,6 +158,19 @@ export function useDesktopAutomation(state: EditorState): void {
     window.addEventListener('drop', onDragEnd, true);
     window.addEventListener('blur', onBlur);
     const unsubscribe = bridge.onRequest(request => {
+      if (request.command.name === 'production.reconcile') {
+        const actions = latest.current.genesisScript;
+        const send = (result: import('../../shared/desktop-automation-api').DesktopAutomationResult) => {
+          if (!disposed) bridge.respond({ requestId: request.requestId, result });
+        };
+        const unavailable = () => send({ ok: false, code: 'UNAVAILABLE', message: 'Unable to verify the original production receipt.' });
+        if (Date.now() >= request.deadlineMs) { unavailable(); return; }
+        const media = readDesktopProductionMediaReceipt(request);
+        if (media) send(media);
+        else if (actions) void reconcileGenesisProduction(request, actions).then(send, unavailable);
+        else unavailable();
+        return;
+      }
       if (request.command.name === 'asset.image.read' || request.command.name === 'animation.frame.read' || request.command.name === 'character.appearance.read') {
         const read = request.command.name === 'asset.image.read' ? readDesktopAssetImage(request, request.command, window.pandaStage.assets)
           : request.command.name === 'character.appearance.read' ? readDesktopCharacterAppearance(request, request.command, window.pandaStage.assets)

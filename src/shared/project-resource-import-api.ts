@@ -19,6 +19,7 @@ export const ProjectResourceImportItemKindSchema = z.enum([
   'animation',
   'image',
   'shot-template',
+  'whole-shot',
   'animation-segment',
   'motion-preset',
   'action-recipe',
@@ -30,10 +31,21 @@ export const ProjectResourceImportSelectionSchema = z
     kind: ProjectResourceImportItemKindSchema,
     id: IdSchema,
     templateMode: z.enum(['instantiate', 'retain']).optional(),
+    dialogueOverrides: z.array(z.strictObject({
+      dialogueId: IdSchema, text: z.string().trim().min(1).max(10_000),
+      voice: z.enum(['keep', 'clear']),
+    })).min(1).max(32).refine(rows => new Set(rows.map(row => row.dialogueId)).size === rows.length).optional(),
+    actorOverrides: z.array(z.strictObject({
+      layerId: IdSchema, characterId: IdSchema, voice: z.enum(['keep', 'clear']),
+    })).min(1).max(8).refine(rows => new Set(rows.map(row => row.layerId)).size === rows.length).optional(),
     actionTarget: z.strictObject({ characterId: IdSchema, partMap: z.record(IdSchema, IdSchema) }).optional(),
   })
   .strict().refine(item => item.templateMode === undefined || item.kind === 'shot-template',
     'templateMode applies only to Shot templates.')
+  .refine(item => item.dialogueOverrides === undefined || item.kind === 'whole-shot',
+    'dialogueOverrides applies only to complete Shots.')
+  .refine(item => item.actorOverrides === undefined || item.kind === 'whole-shot',
+    'actorOverrides applies only to complete Shots.')
   .refine(item => (item.kind === 'character-action') === Boolean(item.actionTarget), 'Specify a target only for Character actions.');
 export type ProjectResourceImportSelection = z.infer<
   typeof ProjectResourceImportSelectionSchema
@@ -222,6 +234,7 @@ export const ProjectResourceImportPreviewResponseSchema = z.union([
       animationCount: NonNegativeIntSchema,
       assetCount: NonNegativeIntSchema,
       templateCount: NonNegativeIntSchema.optional(),
+      wholeShotCount: NonNegativeIntSchema.optional(),
       animationSegmentCount: NonNegativeIntSchema.optional(),
       motionPresetCount: NonNegativeIntSchema.optional(),
       actionRecipeCount: NonNegativeIntSchema.optional(),
@@ -325,7 +338,11 @@ export const ProjectResourceImportApplyResponseSchema = z.union([
       importedVoiceProfiles: z.array(VoiceProfileSchema),
       /** Shots instantiated from selected cross-project Shot templates. */
       createdShotIds: z.array(IdSchema).optional(),
+      shotTemplateResults: z.array(z.strictObject({
+        sourceId: IdSchema, targetId: IdSchema, mode: z.enum(['instantiate', 'retain']),
+      })).max(100).optional(),
       importedShotTemplateIds: z.array(IdSchema).optional(),
+      wholeShotResults: z.array(z.strictObject({ sourceId: IdSchema, targetId: IdSchema })).max(100).optional(),
       importedAnimationSegmentIds: z.array(IdSchema).optional(),
       importedMotionPresetIds: z.array(IdSchema).optional(),
       importedActions: z.array(z.strictObject({ sourceId: IdSchema, characterId: IdSchema, actionId: IdSchema })).optional(),
