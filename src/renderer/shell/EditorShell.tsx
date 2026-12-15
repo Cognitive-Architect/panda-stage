@@ -2530,6 +2530,7 @@ export function EditorShell(): React.JSX.Element {
         label, (id, project) => !productPreviewOpenRef.current && present(id, project),
         result => dialoguePerformanceLinkStore.capture(result.project.id, result.performanceLinks, result.project), settled);
       },
+      reconcile: token => genesisCreate.query(token),
       async chooseAppearance(request) {
         session.assertNoControllerTransition();
         const snapshot = editorProjectStore.getSnapshot();

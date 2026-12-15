@@ -1,3 +1,5 @@
+import { evaluateShotAtTime } from '../evaluate-shot-at-time';
+import { PROJECT_WIDTH, PROJECT_HEIGHT } from '../constants';
 import { captureScriptDialogueAnchors, type ScriptAnchorCoverage } from '../services/DialogueAnchorService';
 import {
   actionRecipeBindingOptions,
@@ -287,6 +289,12 @@ export type ScriptPerformanceApplyResult =
       readonly message: string;
     };
 
+function resolvePerformanceRef<T extends { id: string; name: string }>(items: readonly T[], value: string): T | undefined {
+  if (value.startsWith('@id:')) return items.find(item => item.id === value.slice(4));
+  const query = normalizeLookupName(value);
+  return items.find(item => item.id === value) ?? items.find(item => normalizeLookupName(item.name) === query);
+}
+
 function normalizeLookupName(name: string): string {
   return name.trim().toLocaleLowerCase();
 }
@@ -485,6 +493,7 @@ export function planScriptPerformance(
   // into dialogue reconciliation, audio matching, and the formal actor layer.
   const scenePlan = planAutoScenes(project, parsedScenes.blocks, overrides.scene ?? {}, options);
   const placedByBlock = new Map(scenePlan.blocks.map(block => [block.blockIndex, block]));
+  const blockByIndex = new Map(parsedScenes.blocks.map(block => [block.index, block]));
   const matchingSlots = (blockIndex: number, speakerName: string) => {
     const role = normalizeSceneResourceName(speakerName);
     return placedByBlock.get(blockIndex)?.cast.filter(item =>
@@ -973,10 +982,22 @@ export function planScriptPerformance(
     }
     const targetShotId = sceneBlock.createdShotId;
     const anchorBaseMs = directive.shotTimeMs ?? (directive.anchor === 'end' ? targetDialogue!.endMs! : targetDialogue!.startMs!);
-    const resolveSlot = (slot: NonNullable<ParsedPerformanceDirective['targetSlot']>) =>
-      (slot.kind === 'cast' ? sceneBlock.cast : sceneBlock.props).find(item => item.index === slot.index)?.layerId ?? null;
+    const resolveSlot = (slot: NonNullable<ParsedPerformanceDirective['targetSlot']>) => {
+      const placed = slot.kind === 'cast' ? sceneBlock.cast : sceneBlock.props;
+      if (!slot.draftRelative) return placed.find(item => item.index === slot.index)?.layerId ?? null;
+      const draft = blockByIndex.get(directive.blockIndex);
+      const declared = slot.kind === 'cast' ? draft?.cast : draft?.props;
+      // The scene planner adds template slots before (never in place of) the
+      // declared slots, and keeps placeholders for unresolved/skipped slots.
+      if (!declared || slot.index >= declared.length || placed.length < declared.length) return null;
+      return placed[placed.length - declared.length + slot.index]?.layerId ?? null;
+    };
 
     if (directive.action === 'camera-motion') {
+      if (directive.targetSlot?.draftRelative) {
+        pushIssue('TARGET_LAYER_UNRESOLVED', '运镜作用于镜头，不能指定角色或道具作为写入目标。');
+        continue;
+      }
       const cameraShot = candidate.shots.find(
         (entry) => entry.id === targetShotId,
       );
@@ -1177,15 +1198,12 @@ export function planScriptPerformance(
 
     // Resolve action-specific target + duration
     if (directive.action === 'character-action') {
-      const query = normalizeLookupName(directive.characterActionName ?? '');
       if (!character) {
         pushIssue('TARGET_LAYER_UNRESOLVED', '角色动作只支持角色实例。', { layerId });
         continue;
       }
       const actions = character.actions ?? [];
-      const matchedAction =
-        actions.find((a) => a.id === directive.characterActionName) ??
-        actions.find((a) => normalizeLookupName(a.name) === query);
+      const matchedAction = resolvePerformanceRef(actions, directive.characterActionName ?? '');
       if (!matchedAction) {
         pushIssue(
           'CHARACTER_ACTION_NOT_FOUND',
@@ -1297,17 +1315,22 @@ export function planScriptPerformance(
     }
 
     if (directive.action === 'action-recipe') {
-      const query = normalizeLookupName(directive.recipeName ?? '');
       const recipes = candidate.actionRecipes ?? [];
-      const matchedRecipe =
-        recipes.find((r) => r.id === directive.recipeName) ??
-        recipes.find((r) => normalizeLookupName(r.name) === query);
+      const matchedRecipe = resolvePerformanceRef(recipes, directive.recipeName ?? '');
       if (!matchedRecipe) {
         pushIssue(
           'RECIPE_NOT_FOUND',
           `工程中找不到名为「${directive.recipeName ?? ''}」的操作配方。`,
           { layerId, property: 'action-recipe' },
         );
+        continue;
+      }
+
+      if (Object.entries(directive.recipeBindings ?? {}).some(([id, target]) => {
+        const step = matchedRecipe.steps.find(item => item.id === id);
+        return !step || (target !== null && step.kind !== 'action' && step.kind !== 'expression');
+      })) {
+        pushIssue('VALIDATION_FAILED', '配方绑定引用了未知步骤，或为非动作／表情步骤指定了目标。', { layerId, property: 'action-recipe' });
         continue;
       }
 
@@ -1389,7 +1412,8 @@ export function planScriptPerformance(
           pushIssue('PROPERTY_CONFLICT', '配方会覆盖已有运动关键帧，已保留原表演。', { layerId, property: 'action-recipe', startMs: rangeStartMs, endMs });
           continue;
         }
-        const appliedRecipe = applyActionRecipe(recipeProject, matchedRecipe.id, { shotId: shot.id, layerId, startMs }, bindings);
+        const appliedRecipe = applyActionRecipe(recipeProject, matchedRecipe.id, { shotId: shot.id, layerId, startMs }, bindings,
+          directive.recipePresetOverrides);
         const afterShot = appliedRecipe.shots.find(entry => entry.id === shot.id)!;
         const added = afterShot.timelineEvents.filter(event => !beforeIds.has(event.id));
         const afterById = new Map(afterShot.timelineEvents.map(event => [event.id, event]));
@@ -1486,8 +1510,8 @@ export function planScriptPerformance(
       const expressions = character.expressions ?? [];
       const matches = expressions.filter(
         (expr) =>
-          expr.id === directive.expressionName ||
-          normalizeLookupName(expr.name) === query,
+          directive.expressionName?.startsWith('@id:') ? expr.id === directive.expressionName.slice(4)
+            : expr.id === directive.expressionName || normalizeLookupName(expr.name) === query,
       );
       if (matches.length !== 1) {
         pushIssue(
@@ -1550,6 +1574,30 @@ export function planScriptPerformance(
     if (directive.action === 'move') {
       params.targetX = directive.targetX;
       params.targetY = directive.targetY;
+      if (directive.positionReference) {
+        const referenceId = resolveSlot(directive.positionReference);
+        const nativeLayers = currentShot.layers;
+        const moving = nativeLayers.find(item => item.id === layerId);
+        const reference = nativeLayers.find(item => item.id === referenceId);
+        if (!moving || !reference || moving.id === reference.id ||
+            [moving, reference].some(item => item.parentLayerId || item.parentKeys?.length || item.cameraSpace === 'screen')) {
+          pushIssue('TARGET_LAYER_UNRESOLVED', '相对移动需要本镜头中两个不同、未挂父级的世界空间对象。',
+            { layerId, property, startMs, endMs });
+          continue;
+        }
+        const pose = evaluateShotAtTime(currentShot, startMs, targetProject).layers.find(item => item.id === reference.id);
+        if (!pose || pose.control || pose.parentSpace || pose.effectiveCameraSpace === 'screen') {
+          pushIssue('TARGET_LAYER_UNRESOLVED', '参考对象在移动开始时没有可用的舞台位置。', { layerId, property, startMs, endMs });
+          continue;
+        }
+        params.targetX = pose.x + (directive.targetX ?? 0);
+        params.targetY = pose.y + (directive.targetY ?? 0);
+        if (!Number.isFinite(params.targetX) || !Number.isFinite(params.targetY) ||
+          params.targetX < 0 || params.targetX > PROJECT_WIDTH || params.targetY < 0 || params.targetY > PROJECT_HEIGHT) {
+          pushIssue('VALIDATION_FAILED', '相对移动的目标点超出可写舞台坐标；请减小偏移或直接编辑时间轴。', { layerId, property, startMs, endMs });
+          continue;
+        }
+      }
     } else if (directive.action === 'scale') {
       params.scaleFactor = directive.scaleFactor;
     } else if (directive.action === 'shake') {

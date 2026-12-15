@@ -1,3 +1,4 @@
+import { ActionRecipePresetParametersSchema, type ActionRecipePresetParameters } from '../models/actionRecipe';
 import type { ActionPresetId } from '../actions/ActionPreset';
 import {
   CAMERA_MOTION_PRESET_LABELS,
@@ -146,12 +147,13 @@ export type PerformanceParseIssueCode =
   | 'PERFORMANCE_INVALID_TIMING'
   | 'PERFORMANCE_INVALID_CAMERA_PRESET';
 
-export type PerformanceTargetSlot = { readonly kind: 'cast' | 'prop'; readonly index: number };
+export type PerformanceTargetSlot = { readonly kind: 'cast' | 'prop'; readonly index: number; readonly draftRelative?: true };
 
 function parsePerformanceTarget(value: string): PerformanceTargetSlot | undefined {
-  const match = /^(角色|道具)([1-9]\d*)$/u.exec(value);
-  if (!match || !Number.isSafeInteger(Number(match[2]))) return undefined;
-  return { kind: match[1] === '角色' ? 'cast' : 'prop', index: Number(match[2]) - 1 };
+  const match = /^(草稿)?(角色|道具)([1-9]\d*)$/u.exec(value);
+  if (!match || !Number.isSafeInteger(Number(match[3]))) return undefined;
+  return { kind: match[2] === '角色' ? 'cast' : 'prop', index: Number(match[3]) - 1,
+    ...(match[1] ? { draftRelative: true } : {}) };
 }
 
 export interface ParsedPerformanceDirective {
@@ -164,7 +166,9 @@ export interface ParsedPerformanceDirective {
   readonly dialogueOrdinal: number | null;
   readonly shotTimeMs?: number;
   readonly targetSlot?: PerformanceTargetSlot;
+  readonly positionReference?: PerformanceTargetSlot;
   readonly recipeBindings?: Readonly<Record<string, string | null>>;
+  readonly recipePresetOverrides?: Readonly<Record<string, ActionRecipePresetParameters>>;
   readonly actionLabel: string;
   readonly action: PerformanceDirectiveAction | null;
   readonly anchor: PerformanceTimeAnchor;
@@ -476,7 +480,9 @@ function parsePerformanceDirectiveLine(
   let durationMs: number | undefined;
   const actionTokens: string[] = [];
   let targetSlot: PerformanceTargetSlot | undefined;
+  let positionReference: PerformanceTargetSlot | undefined;
   const recipeBindings: Record<string, string | null> = {};
+  const recipePresetOverrides: Record<string, ActionRecipePresetParameters> = {};
 
   for (const token of parts.slice(2)) {
     if (!token) continue;
@@ -486,15 +492,34 @@ function parsePerformanceDirectiveLine(
       const val = token.slice(eqIndex + 1).trim();
       if (key === '目标') {
         targetSlot = parsePerformanceTarget(val);
-        if (/^已移除(?:角色|道具)\d+$/u.test(val))
+        if (/^已移除(?:草稿)?(?:角色|道具)\d+$/u.test(val))
           return makeIssue('PERFORMANCE_EMPTY_TARGET', `第 ${line.lineNumber} 行的原对象已移除或无法确认，请重新选择目标。`);
         if (!targetSlot) return makeIssue('PERFORMANCE_EMPTY_TARGET', `第 ${line.lineNumber} 行目标须为「角色1」或「道具1」等镜头对象。`);
+        continue;
+      }
+      if (key === '参考') {
+        const reference = parsePerformanceTarget(val);
+        if (action !== 'move' || !reference || positionReference) {
+          return makeIssue('PERFORMANCE_EMPTY_TARGET', `第 ${line.lineNumber} 行的移动参考对象无效或重复。`);
+        }
+        positionReference = reference;
         continue;
       }
       if (key === '绑定') {
         const [step, slot] = val.split(':');
         if (!step || !slot || !/^[\w-]+$/u.test(step) || !/^[\w-]+$/u.test(slot)) return makeIssue('PERFORMANCE_EMPTY_TARGET', `第 ${line.lineNumber} 行配方绑定无效。`);
         recipeBindings[step] = slot === 'skip' ? null : slot;
+        continue;
+      }
+      if (key === '配方参数') {
+        const [step, field, raw, extra] = val.split(':');
+        const numeric = raw && /^[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[-+]?\d+)?$/iu.test(raw) ? Number(raw) : NaN;
+        if (action !== 'action-recipe' || !step || !/^[0-9a-f-]{36}$/iu.test(step) || !field || extra !== undefined ||
+            !Object.hasOwn(ActionRecipePresetParametersSchema.shape, field) || !Number.isFinite(numeric) ||
+            Object.hasOwn(recipePresetOverrides[step] ?? {}, field)) {
+          return makeIssue('PERFORMANCE_INVALID_NUMBER', `第 ${line.lineNumber} 行的配方参数无效或重复。`);
+        }
+        recipePresetOverrides[step] = { ...recipePresetOverrides[step], [field]: numeric };
         continue;
       }
       if (key === '锚点' || key === 'anchor') {
@@ -570,7 +595,9 @@ function parsePerformanceDirectiveLine(
     offsetMs,
     ...(shotTimeMs !== null ? { shotTimeMs } : {}),
     ...(targetSlot ? { targetSlot } : {}),
+    ...(positionReference ? { positionReference } : {}),
     ...(Object.keys(recipeBindings).length ? { recipeBindings } : {}),
+    ...(Object.keys(recipePresetOverrides).length ? { recipePresetOverrides } : {}),
     ...(durationMs !== undefined ? { durationMs } : {}),
   };
 
@@ -607,8 +634,10 @@ function parsePerformanceDirectiveLine(
         );
       }
       const axis = match[1]!.toLowerCase();
-      const num = parseFiniteNumber(match[2]!);
-      if (num === null) {
+      const rawNumber = match[2]!.trim();
+      const num = positionReference && /^[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[-+]?\d+)?$/iu.test(rawNumber)
+        ? Number(rawNumber) : parseFiniteNumber(rawNumber);
+      if (num === null || !Number.isFinite(num)) {
         return makeIssue(
           'PERFORMANCE_INVALID_NUMBER',
           `第 ${line.lineNumber} 行「移动」参数「${token}」不是有效数字。`,
@@ -649,6 +678,9 @@ function parsePerformanceDirectiveLine(
         actionLabel,
         action,
       );
+    }
+    if (positionReference && !targetSlot) {
+      return makeIssue('PERFORMANCE_EMPTY_TARGET', '相对移动必须指定另一个明确参照对象的表演主体。');
     }
     return { ...base, targetX, targetY };
   }

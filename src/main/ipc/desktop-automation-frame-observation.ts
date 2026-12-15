@@ -22,7 +22,10 @@ const maxReceipts = 12;
 const ok = (data: Record<string, unknown>): DesktopAutomationResult => ({ ok: true, data });
 const fail = (code: Extract<DesktopAutomationResult, { ok: false }>['code'], message: string): DesktopAutomationResult => ({ ok: false, code, message });
 
-function observationTimes(samples: DesktopFrameObservationCommand['samples'], durationMs: number, fps: number): number[] {
+type Samples = DesktopFrameObservationCommand['samples'];
+type Marker = 'opening' | 'closing' | 'dialogue-start' | 'dialogue-end' | 'event-start' | 'event-end' | 'camera-key' | 'spacing';
+type Milestone = { timeMs: number; reasons: Marker[] };
+function observationTimes(samples: Exclude<Samples, { kind: 'milestones' }>, durationMs: number, fps: number): number[] {
   const toTime = (frame: number) => frameTimeMs(frame, fps);
   const times = samples.kind === 'times' ? samples.timesMs : samples.kind === 'frames'
     ? samples.frameIndexes.map(toTime)
@@ -31,6 +34,55 @@ function observationTimes(samples: DesktopFrameObservationCommand['samples'], du
     throw new Error('Observation samples must lie inside the selected Shot [0, duration).');
   }
   return times;
+}
+
+function milestoneSamples(shot: Shot, fps: number, limit: number, layerIds?: readonly string[]): Milestone[] {
+  let last = Math.max(0, Math.ceil(shot.durationMs * fps / 1000) - 1);
+  while (last > 0 && frameTimeMs(last, fps) >= shot.durationMs) last--;
+  const markers = new Map<number, Set<Marker>>();
+  const scope = layerIds && new Set(layerIds);
+  const mark = (timeMs: number, reason: Marker) => {
+    if (timeMs < 0 || timeMs > shot.durationMs) return;
+    const frame = Math.min(last, frameIndexForTimeMs(timeMs, fps));
+    const reasons = markers.get(frame) ?? new Set<Marker>();
+    reasons.add(reason);
+    markers.set(frame, reasons);
+  };
+  mark(0, 'opening');
+  mark(frameTimeMs(last, fps), 'closing');
+  for (const row of shot.dialogues) {
+    if (scope && (!row.speakerLayerId || !scope.has(row.speakerLayerId))) continue;
+    mark(row.startMs, 'dialogue-start');
+    mark(row.endMs, 'dialogue-end');
+  }
+  for (const row of shot.timelineEvents) {
+    if (scope && !scope.has(row.layerId)) continue;
+    mark(row.startMs, 'event-start');
+    if (row.endMs !== row.startMs) mark(row.endMs, 'event-end');
+  }
+  for (const key of shot.camera?.keys ?? []) mark(key.timeMs, 'camera-key');
+  const interior = [...markers.keys()].filter(frame => frame !== 0 && frame !== last).sort((a, b) => a - b);
+  const selected = new Set([0, last]);
+  const available = limit - selected.size;
+  if (interior.length <= available) interior.forEach(frame => selected.add(frame));
+  else for (let i = 0; i < available; i++) selected.add(interior[Math.floor((i + 0.5) * interior.length / available)]!);
+  // If authored moments are sparse, add the midpoint of the largest gap
+  // until the requested budget or the actual frame count is reached.
+  while (selected.size < limit) {
+    const ordered = [...selected].sort((a, b) => a - b);
+    let start = 0, gap = 1;
+    for (let i = 1; i < ordered.length; i++) {
+      if (ordered[i]! - ordered[i - 1]! > gap) {
+        start = ordered[i - 1]!;
+        gap = ordered[i]! - start;
+      }
+    }
+    if (gap <= 1) break;
+    selected.add(start + Math.floor(gap / 2));
+  }
+  return [...selected].sort((a, b) => a - b).map(frame => ({
+    timeMs: frameTimeMs(frame, fps), reasons: [...(markers.get(frame) ?? ['spacing'] as const)],
+  }));
 }
 
 function evaluateSample(project: Project, shot: Shot, timeMs: number,
@@ -60,7 +112,7 @@ function evaluateSample(project: Project, shot: Shot, timeMs: number,
 type OwnedFrames = { directory: string; identity: BigIntStats; files: Map<string, BigIntStats> };
 type Job = {
   id: string; signature: string; projectId: string; instanceId: number; revision: number;
-  shotId: string; count: number; status: 'running' | 'completed' | 'failed' | 'cancelled';
+  shotId: string; count: number; milestones?: Milestone[]; status: 'running' | 'completed' | 'failed' | 'cancelled';
   cancelling: boolean; completion?: Promise<void>; nativeJobId?: string; snapshotId?: string; issues?: ExportPreparationIssue[];
   outputPath?: string; frames?: Array<ReturnType<typeof evaluateSample> & { path: string; width: number; height: number }>;
   renderSettings: ExportOutputConfiguration; error?: string; owned?: OwnedFrames; parent?: string; expiry?: ReturnType<typeof setTimeout>;
@@ -104,6 +156,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       instanceId: job.instanceId, shotId: job.shotId, snapshotId: job.snapshotId,
       nativeJobId: job.nativeJobId, totalFrames: job.count, completedFrames: native?.completedFrames ?? (job.status === 'completed' ? job.count : 0),
       renderSettings: job.renderSettings, issues: job.issues, error: job.error,
+      ...(job.milestones ? { milestones: job.milestones } : {}),
       diagnostics: native?.diagnostics, deliveryWarnings: native?.deliveryWarnings,
       ...(job.status === 'completed' && { outputPath: job.outputPath, frames: job.frames, temporary: true, retentionMs, maxReceipts }),
     };
@@ -211,8 +264,13 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         return fail('NOT_FOUND', 'The requested Shot or Layer does not exist in this Project revision.');
       }
       let times: number[];
-      try { times = observationTimes(cmd.samples, shot.durationMs, snapshot.project.fps); }
-      catch (error) { return fail('INVALID_REQUEST', (error as Error).message); }
+      let milestones: Milestone[] | undefined;
+      try {
+        if (cmd.samples.kind === 'milestones') {
+          milestones = milestoneSamples(shot, snapshot.project.fps, cmd.samples.limit ?? 6, cmd.layerIds);
+          times = milestones.map(sample => sample.timeMs);
+        } else times = observationTimes(cmd.samples, shot.durationMs, snapshot.project.fps);
+      } catch (error) { return fail('INVALID_REQUEST', (error as Error).message); }
       while (jobs.size >= maxReceipts) {
         const oldest = jobs.values().next().value;
         if (!oldest) break;
@@ -221,7 +279,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       const output = cmd.output;
       const job: Job = {
         id: cmd.jobId, signature, projectId: cmd.session.projectId, instanceId: cmd.session.instanceId,
-        revision: snapshot.revision, shotId: cmd.shotId, count: times.length, status: 'running', cancelling: false,
+        revision: snapshot.revision, shotId: cmd.shotId, count: times.length, milestones, status: 'running', cancelling: false,
         renderSettings: { ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width: output?.width ?? 640, height: output?.height ?? 360,
           fit: output?.fit ?? 'fit', transparent: output?.transparent ?? false, audio: false },
       };

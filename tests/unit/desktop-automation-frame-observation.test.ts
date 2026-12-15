@@ -2,7 +2,7 @@ import { mkdtemp, readFile, readdir, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
-import { ProjectSchema } from '../../src/domain';
+import { DialogueService, ProjectSchema } from '../../src/domain';
 import { createDesktopFrameObservationJobs } from '../../src/main/ipc/desktop-automation-frame-observation';
 import { ExportPreparationService } from '../../src/main/services/ExportPreparationService';
 import { ExportService, type FrameRenderer } from '../../src/main/services/ExportService';
@@ -33,7 +33,7 @@ async function fixture(run: (setup: {
   loads: ExportLoadFormalRequest[];
   releaseJob: ReturnType<typeof vi.fn<(id: string) => void>>;
   result(): Promise<Record<string, unknown>>;
-}) => Promise<void>) {
+}) => Promise<void>, authored = false) {
   const root = await mkdtemp(path.join(tmpdir(), 'panda-observe-test-'));
   const base = buildProject();
   const original = { ...base.shots[0]!, backgroundLayerId: null, layers: [] };
@@ -41,7 +41,10 @@ async function fixture(run: (setup: {
     ...base.shots[0]!.layers[1]!, id: controlId, source: { kind: 'control' as const }, x: 120, y: 90, zIndex: 0,
   };
   const second = { ...original, id: secondShotId, layers: [control] };
-  const project = ProjectSchema.parse({ ...base, assets: [], characters: [], voiceProfiles: [], shots: [original, second] });
+  let project = ProjectSchema.parse({ ...base, assets: [], characters: [], voiceProfiles: [], shots: [original, second] });
+  if (authored) project = new DialogueService().createManyTimed(project, { shotId: secondShotId, lines: [{
+    text: '开始。', speakerType: 'narrator', startMs: 500, endMs: 1000, durationMode: 'manual',
+  }] }).project;
   const loads: ExportLoadFormalRequest[] = [];
   const renders: ExportRenderFrameRequest[] = [];
   const releaseJob = vi.fn<(id: string) => void>();
@@ -124,6 +127,22 @@ describe('formal desktop frame observation', () => {
       expect(list).toHaveLength(2);
       expect((await readFile(path.join(directory, list[0]!))).readUInt32BE(16)).toBe(96);
     });
+  });
+
+  it('turns authored milestones into bounded actual render requests and reasons', async () => {
+    await fixture(async ({ request, root, observation, renders, result }) => {
+      const { layerIds: selected, ...unfiltered } = request;
+      expect(selected).toEqual([controlId]);
+      expect(data(observation.request({ ...unfiltered, samples: { kind: 'milestones', limit: 4 } }, root)))
+        .toMatchObject({ totalFrames: 4, milestones: [
+          { timeMs: 0, reasons: ['opening'] }, { timeMs: 500, reasons: ['dialogue-start'] },
+          { timeMs: 1000, reasons: ['dialogue-end'] }, { timeMs: 2958, reasons: ['closing'] },
+        ] });
+      expect(await result()).toMatchObject({ status: 'completed', frames: [
+        { shotTimeMs: 0 }, { shotTimeMs: 500 }, { shotTimeMs: 1000 }, { shotTimeMs: 2958 },
+      ] });
+      expect(renders.map(frame => frame.shotLocalTimeMs)).toEqual([0, 500, 1000, 2958]);
+    }, true);
   });
 
   it('keeps the observation active until frozen output cleanup finishes', async () => {

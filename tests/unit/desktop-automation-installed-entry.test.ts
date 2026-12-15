@@ -6,6 +6,7 @@ import { Writable } from 'node:stream';
 import { runInNewContext } from 'node:vm';
 import { expect, it, vi } from 'vitest';
 import pkg from '../../package.json';
+import { DesktopAutomationSocketCommandSchema } from '../../src/shared/desktop-automation-api';
 
 const require = createRequire(import.meta.url);
 const { load } = require('js-yaml') as { load: (text: string) => {
@@ -30,6 +31,15 @@ it('packages the fixed launcher, CLI script and actual skill next to installed a
   const skill = readFileSync('resources/skills/panda-stage-animation/SKILL.md', 'utf8');
   expect(load(skill.split('---')[1]!)).toMatchObject({ name: 'panda-stage-animation', description: expect.any(String) });
   expect(pkg.scripts['automation:cli']).toBe('node scripts/panda-live.cjs');
+});
+
+it('parses the installed skill request examples with the live command schema', () => {
+  const root = 'resources/skills/panda-stage-animation';
+  const skill = readFileSync(path.join(root, 'SKILL.md'), 'utf8');
+  const examples = [...skill.matchAll(/```json\r?\n([\s\S]*?)\r?\n```/gu)];
+  expect(examples).toHaveLength(3);
+  for (const [, example] of examples) expect(DesktopAutomationSocketCommandSchema.parse(JSON.parse(example!))).toMatchObject({ name: 'query' });
+  expect(readFileSync(path.join(root, 'command-reference.md'), 'utf8')).toContain('library.search');
 });
 
 it('routes a packaged CLI request to the bundled client before initializing the editor', async () => {

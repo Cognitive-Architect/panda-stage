@@ -8,17 +8,21 @@ const BuiltinPresetSchema = z.enum([
   'enter-left', 'enter-right', 'move-to', 'scale-emphasis', 'shake', 'fade-in', 'fade-out',
 ]);
 
+export const ActionRecipePresetParametersSchema = z.object({
+  targetX: FiniteNumberSchema.optional(),
+  targetY: FiniteNumberSchema.optional(),
+  scaleFactor: FiniteNumberSchema.optional(),
+  amplitudeX: FiniteNumberSchema.optional(),
+  amplitudeY: FiniteNumberSchema.optional(),
+  frequencyHz: FiniteNumberSchema.optional(),
+}).strict();
+export type ActionRecipePresetParameters = z.infer<typeof ActionRecipePresetParametersSchema>;
+export type ActionRecipePresetOverrides = Readonly<Record<string, ActionRecipePresetParameters>>;
+
 export const ActionRecipeStepSchema = z.discriminatedUnion('kind', [
   z.object({
     ...StepBase, ...Duration, kind: z.literal('preset'), presetId: BuiltinPresetSchema,
-    parameters: z.object({
-      targetX: FiniteNumberSchema.optional(),
-      targetY: FiniteNumberSchema.optional(),
-      scaleFactor: FiniteNumberSchema.optional(),
-      amplitudeX: FiniteNumberSchema.optional(),
-      amplitudeY: FiniteNumberSchema.optional(),
-      frequencyHz: FiniteNumberSchema.optional(),
-    }).strict().optional(),
+    parameters: ActionRecipePresetParametersSchema.optional(),
   }).strict(),
   z.object({ ...StepBase, ...Duration, kind: z.literal('expression'), preferredName: NameSchema.optional() }).strict(),
   z.object({ ...StepBase, ...Duration, kind: z.literal('action'), preferredName: NameSchema.optional() }).strict(),

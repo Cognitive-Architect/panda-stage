@@ -41,6 +41,11 @@ export const GenesisSceneOverridesSchema = z.record(RowIndex, z.object({
   propPositions: z.record(RowIndex, ScenePoint).optional(),
   stance: z.string().max(1000).optional(),
 }).strict());
+export const GenesisSharedBackgroundSchema = z.strictObject({
+  name: z.string().trim().min(1).max(100),
+  blocks: z.array(z.number().int().min(1).max(4000)).min(2).max(64)
+    .refine(blocks => new Set(blocks).size === blocks.length, 'Choose different shot blocks.'),
+});
 const AudioOverride = z.object({
   audioAssetId: Id.nullable().optional(),
   sourceStartMs: Ms.optional(),
@@ -81,6 +86,7 @@ export const GenesisScriptPlanRequestSchema = AssetImportProjectRequestSchema.ex
   previousDialogueRows: z.array(DraftRow).max(4000).optional(),
   previousDialogueRowsAreMapped: z.boolean().optional(),
   update: GenesisScriptUpdateRequestSchema.optional(),
+  sharedBackground: GenesisSharedBackgroundSchema.optional(),
 }).strict().transform(request => request.retainInvalidHeaderDrafts
   // Quick draft bindings address actual source lines, including leading blanks.
   ? request : { ...request, script: request.script.trim() });
@@ -91,6 +97,7 @@ export const GenesisScriptCommitRequestSchema = AssetImportProjectRequestSchema.
   script: z.string().trim().max(32000).optional(),
   allowPartialConfirm: z.boolean(),
   updateSourceId: Id.optional(),
+  sharedBackground: GenesisSharedBackgroundSchema.optional(),
   checkOnly: z.boolean().optional(),
 }).strict();
 
@@ -105,7 +112,9 @@ export type GenesisScriptUpdatePreview = Pick<GenesisScriptUpdatePlan,
 const ReadonlyUpdate = z.custom<GenesisScriptUpdatePreview>(value =>
   value !== null && typeof value === 'object' && 'rows' in value && Array.isArray(value.rows));
 export const GenesisScriptPlanResponseSchema = z.discriminatedUnion('ok', [
-  Failure, z.object({ ok: z.literal(true), token: Id, plan: ReadonlyScriptPlan, update: ReadonlyUpdate.optional() }).strict(),
+  Failure, z.object({ ok: z.literal(true), token: Id, plan: ReadonlyScriptPlan, update: ReadonlyUpdate.optional(),
+    sharedBackground: z.strictObject({ name: Name, shotIds: z.array(Id).max(64) }).optional(),
+  }).strict(),
 ]);
 const PerformanceLink = z.object({
   status: z.literal('ready'),

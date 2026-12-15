@@ -79,7 +79,10 @@ function quickSceneTransition(project: Project | null, before: string, after: st
     overrides && Object.fromEntries([...slots].flatMap(([oldIndex, index]) =>
       overrides[oldIndex] === undefined ? [] : [[index, overrides[oldIndex]]]));
   return {
-    slots: { cast, prop },
+    slots: { cast, prop,
+      draftCast: quickSceneSlotMap(previous?.cast ?? [], next?.cast ?? [], [], []),
+      draftProps: quickSceneSlotMap(previous?.props ?? [], next?.props ?? [], [], []),
+    },
     choice: choice && {
       included: choice.included, templateId, durationMs: choice.durationMs,
       background: previous?.backgroundName === next?.backgroundName ? choice.background : undefined,

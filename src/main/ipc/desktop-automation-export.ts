@@ -23,6 +23,9 @@ type Job = {
   cancelling?: boolean;
   issues?: ExportPreparationIssue[];
   error?: string;
+  copySettlement?: Promise<void>;
+  prepareSettlement?: Promise<void>;
+  launchSettlement?: Promise<void>;
   nativeCopy?: { projectId: string; projectRoot: string; assetCount: number };
   media?: Omit<FullProbeExportResult['probe'], 'raw'>;
 };
@@ -32,7 +35,8 @@ const missing = (): DesktopAutomationResult => ({ ok: false, code: 'NOT_FOUND', 
 /** Thin local receipts over the shared formal preflight and export owner. No second renderer or file writer. */
 export function createDesktopExportJobs(
   preparation: Pick<ExportPreparationService, 'selectOutput' | 'prepare' | 'cancel' | 'discard' | 'peekSnapshotRetryStatus'>,
-  exporter: Pick<ExportService, 'getActiveJobId' | 'getJob' | 'cancelJob' | 'getCompletedOutputPath'>,
+  exporter: Pick<ExportService, 'getActiveJobId' | 'getJob' | 'cancelJob' | 'getCompletedOutputPath'>
+    & Partial<Pick<ExportService, 'waitForJob'>>,
   startFormalExport: (request: ExportStartFormalRequest, onMedia: (metadata: FullProbeExportResult['probe']) => void) => Promise<ExportStartResponse>,
   getSnapshot: (root: string) => { project: Project; revision: number; dirty: boolean; openInstanceId?: number | null } | null,
   projectService?: Pick<ProjectService, 'saveAsCopy'>,
@@ -83,7 +87,7 @@ export function createDesktopExportJobs(
     job.error = undefined;
     job.nativeJobId = undefined;
     job.media = undefined;
-    void startFormalExport({ snapshotId: candidate.snapshotId, reuseSnapshot: false }, media => {
+    job.launchSettlement = startFormalExport({ snapshotId: candidate.snapshotId, reuseSnapshot: false }, media => {
       job.media = { codecName: media.codecName, pixelFormat: media.pixelFormat,
         width: media.width, height: media.height, fps: media.fps, frameCount: media.frameCount, durationSeconds: media.durationSeconds,
         hasAudio: media.hasAudio, audioCodecName: media.audioCodecName, audioSampleRate: media.audioSampleRate,
@@ -157,6 +161,14 @@ export function createDesktopExportJobs(
 
   return {
     has: (jobId: string) => jobs.has(jobId),
+    whenCopySettled: (jobId: string) => jobs.get(jobId)?.copySettlement,
+    whenPrepared: (jobId: string) => jobs.get(jobId)?.prepareSettlement,
+    async whenExportSettled(jobId: string) {
+      const job = jobs.get(jobId);
+      if (!job) return;
+      await job.launchSettlement;
+      if (job.nativeJobId) await exporter.waitForJob?.(job.nativeJobId);
+    },
     inspect(command: Extract<DesktopExportCommand, { name: 'job.status' | 'job.cancel' }>): DesktopAutomationResult {
       const job = jobs.get(command.jobId);
       if (!job) return missing();
@@ -229,7 +241,7 @@ export function createDesktopExportJobs(
             throw new Error('PROJECT_SNAPSHOT_CHANGED');
           }
         };
-        void projectService.saveAsCopy({ projectRoot, parentDirectory: command.parentDirectory, projectName: command.projectName,
+        job.copySettlement = projectService.saveAsCopy({ projectRoot, parentDirectory: command.parentDirectory, projectName: command.projectName,
           project: snapshot.project, revision: snapshot.revision, openInstanceId: job.instanceId }, assertOpenInstance).then((copy) => {
           job.nativeCopy = { projectId: copy.project.id, projectRoot: copy.projectRoot, assetCount: copy.project.assets.length };
           job.phase = 'completed';
@@ -237,7 +249,7 @@ export function createDesktopExportJobs(
           job.error = error instanceof Error ? error.message : 'Native Project copy failed.';
           job.phase = 'failed';
         });
-      } else void prepare(job, projectRoot, snapshot, command);
+      } else job.prepareSettlement = prepare(job, projectRoot, snapshot, command);
       return ok(describe(job));
     },
   };

@@ -1,4 +1,4 @@
-import { ActionRecipeSchema, type ActionRecipe, type ActionRecipeStep } from '../models/actionRecipe';
+import { ActionRecipePresetParametersSchema, ActionRecipeSchema, type ActionRecipe, type ActionRecipeStep, type ActionRecipePresetOverrides } from '../models/actionRecipe';
 import { ProjectSchema, type Project } from '../models/project';
 import { UserMotionPresetSchema } from '../models/userMotionPreset';
 import { upsertCharacterActionEvent } from '../services/CharacterActionEventService';
@@ -122,8 +122,27 @@ export function applyReusableActionBatch(
 }
 
 /** Computes a complete document change. The caller commits this result to its existing History once. */
+/** Per-use preset overrides are validated against the actual step and never saved back to the recipe. */
+function recipeStepsForUse(recipe: ActionRecipe, overrides?: ActionRecipePresetOverrides): readonly ActionRecipeStep[] {
+  if (!overrides) return recipe.steps;
+  for (const [id, raw] of Object.entries(overrides)) {
+    const step = recipe.steps.find(item => item.id === id);
+    if (!step || step.kind !== 'preset') throw new Error(`配方参数引用了未知或非预设步骤：${id}`);
+    const parameters = ActionRecipePresetParametersSchema.parse(raw);
+    const fields = ACTION_PRESET_BY_ID[step.presetId].parameterFields;
+    for (const name of Object.keys(parameters)) {
+      if (!fields.some(field => field.kind === 'number' && field.name === name)) {
+        throw new Error(`该配方步骤不支持参数：${name}`);
+      }
+    }
+  }
+  return recipe.steps.map(step => step.kind === 'preset' && Object.hasOwn(overrides, step.id)
+    ? { ...step, parameters: { ...step.parameters, ...overrides[step.id] } } : step);
+}
+
 export function applyActionRecipe(
   project: Project, recipeId: string, target: ActionRecipeTarget, bindings: ActionRecipeBindings,
+  presetOverrides?: ActionRecipePresetOverrides,
 ): Project {
   const recipe = project.actionRecipes?.find(({ id }) => id === recipeId);
   const shot = project.shots.find(({ id }) => id === target.shotId);
@@ -135,7 +154,7 @@ export function applyActionRecipe(
   }
 
   let draft = project;
-  recipe.steps.forEach((step, index) => {
+  recipeStepsForUse(recipe, presetOverrides).forEach((step, index) => {
     const binding = bindings[step.id];
     if (binding === null) return;
     const startMs = target.startMs + step.offsetMs;

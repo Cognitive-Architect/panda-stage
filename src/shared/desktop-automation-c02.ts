@@ -208,6 +208,28 @@ export type DesktopC02SharedSceneOperation =
   | { kind: 'detach'; shotId: string }
   | { kind: 'delete'; sharedSceneId: string };
 
+const DesktopSharedSceneMemberUpdateSchema = z.strictObject({
+  kind: z.literal('update-member'),
+  sharedSceneId: z.uuid(),
+  memberId: z.uuid(),
+  patch: z.strictObject({
+    x: z.number().finite().optional(),
+    y: z.number().finite().optional(),
+    scaleX: z.number().finite().positive().optional(),
+    scaleY: z.number().finite().positive().optional(),
+    rotationDeg: z.number().finite().optional(),
+    opacity: z.number().finite().min(0).max(1).optional(),
+    visible: z.boolean().optional(),
+  }),
+});
+const DesktopSharedSceneCameraUpdateSchema = z.strictObject({
+  kind: z.literal('update-camera'),
+  sharedSceneId: z.uuid(),
+  defaultCamera: SharedSceneDefaultCameraSchema.nullable(),
+});
+export const DesktopSharedSceneImpactOperationSchema = z.discriminatedUnion('kind', [
+  DesktopSharedSceneMemberUpdateSchema, DesktopSharedSceneCameraUpdateSchema,
+]);
 export const DesktopC02SharedSceneOperationSchema: z.ZodType<DesktopC02SharedSceneOperation> =
   z.discriminatedUnion('kind', [
     z.strictObject({
@@ -225,25 +247,8 @@ export const DesktopC02SharedSceneOperationSchema: z.ZodType<DesktopC02SharedSce
       durationMs: TimeMsSchema.min(SHOT_MIN_DURATION_MS).optional(),
     }),
     z.strictObject({ kind: z.literal('link'), shotId: z.uuid(), sharedSceneId: z.uuid(), memberMapping: z.record(z.uuid(), z.uuid()).optional() }),
-    z.strictObject({
-      kind: z.literal('update-member'),
-      sharedSceneId: z.uuid(),
-      memberId: z.uuid(),
-      patch: z.strictObject({
-        x: z.number().finite().optional(),
-        y: z.number().finite().optional(),
-        scaleX: z.number().finite().positive().optional(),
-        scaleY: z.number().finite().positive().optional(),
-        rotationDeg: z.number().finite().optional(),
-        opacity: z.number().finite().min(0).max(1).optional(),
-        visible: z.boolean().optional(),
-      }),
-    }),
-    z.strictObject({
-      kind: z.literal('update-camera'),
-      sharedSceneId: z.uuid(),
-      defaultCamera: SharedSceneDefaultCameraSchema.nullable(),
-    }),
+    DesktopSharedSceneMemberUpdateSchema,
+    DesktopSharedSceneCameraUpdateSchema,
     z.strictObject({
       kind: z.literal('pull'),
       shotId: z.uuid(),

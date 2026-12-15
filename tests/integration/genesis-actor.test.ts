@@ -304,6 +304,7 @@ it.each([[true, true], [false, true], [true, false]])(
   expect(await commit({ ...input, checkOnly: true })).toEqual(result);
 });
 
+// Allow for three real rig transactions and an injected rollback on Windows CI.
 it.each([[false, false], [true, false], [false, true]])(
   'settles failed copies before releasing the editor lease (replaced temp: %s, before link: %s)', async (replaced, beforeLink) => {
   let blocked = false;
@@ -373,4 +374,4 @@ it.each([[false, false], [true, false], [false, true]])(
   expect(controller.getSnapshot().kind).toBe('created');
   expect(store.undo()).toBe(true);
   expect(store.undo()).toBe(false);
-});
+}, 10_000);
