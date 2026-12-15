@@ -29,9 +29,13 @@ const {
 } = require('../dist-electron/main/ipc/register-export-preparation-ipc-handlers.js');
 const { IPC_CHANNELS } = require('../dist-electron/shared/ipc/channels.js');
 
-// This historical verifier compares two draw schedulers on the same PNG
-// transport. Explicit callers can opt into RGBA for separate stage traces.
+// Historical draw comparison stays on PNG. The two transport runs can use
+// the same fixture without adding evidence-file writes to either benchmark.
+const measureTransport = process.env.PANDA_STAGE_O1_MEASURE_TRANSPORT === '1';
 process.env.PANDA_STAGE_EXPORT_FRAME_TRANSPORT ??= 'png';
+if (measureTransport) process.env.PANDA_STAGE_EXPORT_FRAME_TIMING = '1';
+else process.env.PANDA_STAGE_EXPORT_FRAME_TRANSPORT = 'png';
+const expectedPayload = process.env.PANDA_STAGE_EXPORT_FRAME_TRANSPORT === 'png' ? 'png' : 'rgba8';
 
 const mode = process.env.PANDA_STAGE_O1_DRAW_MODE || process.argv[2] || 'explicit-sync';
 const fixtureRoot = path.resolve(
@@ -279,6 +283,7 @@ async function main() {
     hiddenManager.renderFrame = async (request) => {
       const startedAt = performance.now();
       const response = await originalRenderFrame(request);
+      const payload = response.rgbaBytes ?? response.pngBytes;
       frameResponseTimings.push({
         jobId: request.jobId,
         frameIndex: request.frameIndex,
@@ -286,7 +291,9 @@ async function main() {
         shotId: request.shotId ?? null,
         shotLocalTimeMs: request.shotLocalTimeMs ?? null,
         elapsedMs: performance.now() - startedAt,
-        pngByteLength: response.pngBytes.byteLength,
+        payload: response.rgbaBytes ? 'rgba8' : 'png',
+        payloadBytes: payload.byteLength,
+        pngByteLength: response.pngBytes?.byteLength,
       });
       return response;
     };
@@ -299,7 +306,7 @@ async function main() {
       ffmpegPath: mediaTools.ffmpegPath,
       ffprobePath: mediaTools.ffprobePath,
     });
-    const fileSystem = new EvidenceFileSystemService(tempJobsRoot, framesRoot);
+    const fileSystem = measureTransport ? new FileSystemService(tempJobsRoot) : new EvidenceFileSystemService(tempJobsRoot, framesRoot);
     exportService = new ExportService(hiddenManager, fileSystem, ffmpeg);
     exportService.subscribe((update) => {
       phaseUpdates.push({ at: performance.now(), update });
@@ -551,9 +558,14 @@ async function main() {
 
     const primaryFrameResponses = frameResponseTimings.filter((frame) => frame.jobId === result.jobId);
     const primaryHiddenTimings = hiddenFrameTimings.filter((frame) => frame.jobId === result.jobId);
-    const frameDirectory = path.join(framesRoot, result.jobId);
+    const frameDirectory = measureTransport ? null : path.join(framesRoot, result.jobId);
+    if (measureTransport) {
+      assert(primaryFrameResponses.length === result.totalFrames &&
+        primaryFrameResponses.every((frame, index) => frame.frameIndex === index && frame.payload === expectedPayload),
+      'The measured transport changed, fell back, or failed to return the exact scheduled frames.');
+    }
 
-    const frameHashes = await Promise.all(
+    const frameHashes = measureTransport ? [] : await Promise.all(
       primaryFrameResponses.map(async (frame) => ({
         frameIndex: frame.frameIndex,
         timeMs: frame.timeMs,
@@ -616,7 +628,9 @@ async function main() {
       frameHashes,
       probe: result.probe,
       peakMemory: result.render.memory,
-      totalPngBytes: result.render.totalBytes,
+      ...(measureTransport
+        ? { framePayload: expectedPayload, totalPayloadBytes: result.render.totalBytes, mainRenderTiming: result.render.timing }
+        : { totalPngBytes: result.render.totalBytes }),
       rendererFrameResponses: primaryFrameResponses,
       hiddenFrameTimings: primaryHiddenTimings,
       selectedJobModes: selectedModes,
@@ -700,7 +714,8 @@ function summarizeDurations(values) {
 }
 
 function summarizeFrameTiming(frames) {
-  const fields = ['readyGateMs', 'fontWaitMs', 'synchronousDrawMs', 'stageCaptureMs', 'pngEncodeMs', 'requestToPngMs'];
+  const fields = ['evaluateMs', 'readyGateMs', 'fontWaitMs', 'synchronousDrawMs', 'stageCaptureMs',
+    'outputCompositionMs', 'pixelReadbackMs', 'pngEncodeMs', 'requestToPngMs'];
   return Object.fromEntries(fields.map((field) => [
     field,
     summarizeDurations(frames.map((frame) => frame[field]).filter(Number.isFinite)),
