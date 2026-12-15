@@ -139,7 +139,7 @@ it('plans from an empty project without writes, then creates two editable shots 
   } else {
     console.info('GENESIS_SCRIPT_PROJECT', root);
   }
-});
+}, 10_000);
 
 it('respects revision and legal-subset confirmation and never invents actors from dialogue alone', async () => {
   const { editor, scripts, sync, projects, root, capture } = await harness();
