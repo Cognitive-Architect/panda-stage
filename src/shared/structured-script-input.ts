@@ -1,6 +1,12 @@
 import { z } from 'zod';
 import { SHOT_MIN_DURATION_MS } from '../domain/constants';
 import { ActionRecipePresetParametersSchema } from '../domain/models/actionRecipe';
+import { ProjectNameSchema } from './project-api';
+
+export const DesktopLocalProjectPathSchema = z.string().trim().min(1).max(32_767).refine(
+  value => /^(?:[a-z]:[\\/]|\/)/iu.test(value) && !value.startsWith('//'),
+  'Use an absolute local path.',
+);
 
 // This adapter intentionally accepts the subset that can round-trip through
 // Genesis's existing source format, including its stable script update path.
@@ -153,6 +159,10 @@ const ProductionUnit = z.union([
     audioByOrdinal: ScriptAudioByOrdinalSchema.optional(),
     shotAliases: z.record(key, z.number().int().min(1).max(64))
       .refine(entries => Object.keys(entries).length <= 32, 'Declare at most 32 Shot aliases.').optional(),
+  }),
+  z.strictObject({
+    ...productionUnitIdentity,
+    saveCopy: z.strictObject({ parentDirectory: DesktopLocalProjectPathSchema, projectName: ProjectNameSchema }),
   }),
   z.strictObject({
     ...productionUnitIdentity,

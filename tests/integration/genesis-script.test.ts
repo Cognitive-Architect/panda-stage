@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { promisify } from 'node:util';
 import type { BrowserWindow, IpcMain } from 'electron';
+import { createDesktopExportJobs } from '../../src/main/ipc/desktop-automation-export';
 import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
 import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
 import { mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
@@ -1016,5 +1017,70 @@ it('resolves a forward-declared Shot alias into a formal observation only after 
         dialogues: [expect.objectContaining({ audioClipId: expect.any(String) })],
         audioClips: [expect.objectContaining({ assetId: audioAssetId, role: 'dialogue', offsetMs: 40 })],
       }));
+  } finally { close(); editor.clear(); }
+});
+
+it('delivers a native copy from a dependent production unit without another source write', async () => {
+  const { directory, root, editor, projects, autosave, scripts, sync } = await harness(undefined, false, editorProjectStore);
+  const controller = new GenesisActorCreationController(editor);
+  const actions = {
+    plan: async (request: Parameters<GenesisScriptService['plan']>[0]) => scripts.plan(request),
+    commit: (...[request, label, present, settled]: Parameters<import('../../src/renderer/features/shots/GenesisScriptContext').GenesisScriptActions['commit']>) =>
+      controller.startScript(request, sync, value => scripts.commit(value), label, present, undefined, settled),
+    preview: () => false,
+  };
+  const unavailable = () => { throw new Error('Native copy must not use the media exporter.'); };
+  const exportJobs = createDesktopExportJobs(
+    { selectOutput: unavailable, prepare: unavailable, cancel: unavailable, discard: unavailable, peekSnapshotRetryStatus: unavailable },
+    { getActiveJobId: () => null, getJob: () => null, cancelJob: unavailable, getCompletedOutputPath: unavailable },
+    unavailable, requested => autosave.getProjectSnapshot(requested), projects,
+  );
+  const ipc = Object.assign(new EventEmitter(), { handle() {}, removeHandler() {} }), senderFrame = { routingId: 17 };
+  const sender = { id: 19, mainFrame: senderFrame, isLoadingMainFrame: () => false, send: (_channel: string, raw: unknown) => {
+    const request = DesktopAutomationRendererRequestSchema.parse(raw);
+    const respond = (result: import('../../src/shared/desktop-automation-api').DesktopAutomationResult) =>
+      ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, { requestId: request.requestId, result });
+    if (request.command.name !== 'query') { void executeGenesisScriptCommand(request, actions).then(respond); return; }
+    const snapshot = editor.getSnapshot()!;
+    respond({ ok: true, data: { session: { sessionId: request.sessionId, projectId: snapshot.project.id,
+      instanceId: editor.getProjectInstanceId() }, project: { root }, revision: snapshot.revision, desktopAvailability: {
+      hasProject: true, dirty: false, paused: false, busy: false, navigationBlocked: false, lifecycleAvailable: true, visualAvailable: true,
+    } } });
+  } };
+  const cli = path.resolve('scripts/panda-live.cjs');
+  const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, userData: directory, cliFile: cli,
+    appVersion: 'test', exportJobs, getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow });
+  try {
+    const run = async (name: string, params?: object) => JSON.parse((await promisify(execFile)(process.execPath,
+      [cli, '--session-dir', directory, name, ...(params ? [JSON.stringify(params)] : [])])).stdout);
+    const before = editor.getSnapshot()!;
+    const session = { sessionId: (await run('session.info')).data.sessionId, projectId: before.project.id,
+      instanceId: editor.getProjectInstanceId() };
+    const receipt = { session, operationId: randomUUID() };
+    const args = { ...receipt, expectedRevision: before.revision, script: { units: [
+      { id: 'handoff', dependsOn: ['stage'], saveCopy: { parentDirectory: directory, projectName: '交付副本' } },
+      { id: 'stage', script: '镜头：已保存镜头' },
+    ] } };
+    await run('production.submit', args);
+    let status = await run('production.status', receipt);
+    for (let attempt = 0; attempt < 8 && status.data.status === 'running'; attempt++) {
+      await new Promise(resolve => setTimeout(resolve, 30));
+      status = await run('production.status', receipt);
+    }
+    expect(status).toMatchObject({ ok: true, data: { status: 'completed', steps: [
+      { id: 'stage', status: 'succeeded', revision: before.revision + 1 },
+      { id: 'handoff', status: 'succeeded', revision: before.revision + 1, copyJobId: expect.any(String), detailCount: 1 },
+    ] } });
+    const detail = await run('production.status', { ...receipt, unit: { id: 'handoff' } });
+    expect(detail.data.items).toEqual([expect.objectContaining({ kind: 'project-copy',
+      projectRoot: path.join(directory, '交付副本.pandastage'), assetCount: expect.any(Number) })]);
+    const copy = await projects.openReadOnly(detail.data.items[0].projectRoot);
+    expect(copy.project.id).not.toBe(session.projectId);
+    expect(copy.project.shots.map(shot => shot.name)).toContain('已保存镜头');
+    expect(editor.getSnapshot()!.project.id).toBe(session.projectId);
+    expect(editor.history.getSnapshot().undoCount).toBe(1);
+    await expect(run('production.submit', args)).resolves.toMatchObject({
+      ok: true, data: { status: 'completed', steps: status.data.steps },
+    });
   } finally { close(); editor.clear(); }
 });

@@ -13,7 +13,7 @@ import { GenesisCompletionChoiceSchema } from './genesis-completion-api';
 import { GenesisVisualEditSchema } from './genesis-visual-api';
 import { CharacterAppearanceShape } from './character-appearance-api';
 import { GenesisSceneOverridesSchema, GenesisScriptUpdateRequestSchema, GenesisSharedBackgroundSchema } from './genesis-script-api';
-import { DesktopScriptInputSchema, ProductionScriptSchema, ScriptAudioByOrdinalSchema } from './structured-script-input';
+import { DesktopLocalProjectPathSchema, DesktopScriptInputSchema, ProductionScriptSchema, ScriptAudioByOrdinalSchema } from './structured-script-input';
 import { z } from 'zod';
 import { ProjectResourceImportRecoverySchema, ProjectResourceImportSelectionSchema, ProjectResourceImportReuseChoiceSchema } from './project-resource-import-api';
 import { FlaMediaIdSchema } from './fla-import-api';
@@ -214,10 +214,7 @@ const CharacterFaceSourceSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('image'), assetId: z.uuid() }), CharacterFaceGraphicSourceSchema,
 ]);
 const CompatEditScene = { ...Scene, expectedRevision: TimeMsSchema.optional() };
-const ProjectPathSchema = z.string().trim().min(1).max(32_767).refine(
-  value => /^(?:[a-z]:[\\/]|\/)/iu.test(value) && !value.startsWith('//'),
-  'Use an absolute local path.',
-);
+const ProjectPathSchema = DesktopLocalProjectPathSchema;
 const LifecycleGuard = {
   sessionId: z.uuid(),
   expected: z.strictObject({ projectId: z.uuid(), instanceId: TimeMsSchema, revision: TimeMsSchema }).nullable(),

@@ -55,6 +55,7 @@ type ProductionStepReceipt = {
   shotIds?: string[];
   shotAliases?: Record<string, string>;
   observationJobId?: string;
+  copyJobId?: string;
   dependency?: string;
   code?: FailureCode;
   message?: string;
@@ -397,7 +398,7 @@ export async function startDesktopAutomation(options: {
     run: (scope: Extract<DesktopAutomationResult, { ok: false }> | { ok: true; root: string }) => void) {
     const requestId = randomUUID();
     const deadlineMs = Date.now() + DESKTOP_AUTOMATION_TIMEOUT_MS;
-    const timer = setTimeout(() => complete(requestId, failure('TIMEOUT', 'Could not read the active Project for observation.')), DESKTOP_AUTOMATION_TIMEOUT_MS);
+    const timer = setTimeout(() => complete(requestId, failure('TIMEOUT', 'Could not read the active Project scope.')), DESKTOP_AUTOMATION_TIMEOUT_MS);
     pending.set(requestId, { timer, deadlineMs, senderId: target.webContents.id,
       onComplete: result => run(checkedProjectRoot(result, requested, revision)) });
     try {
@@ -454,6 +455,8 @@ export async function startDesktopAutomation(options: {
             revision = actual;
             step.revision = revision;
             const rows = unitDetails(result.data);
+            const copy = z.object({ projectId: z.uuid(), projectRoot: z.string(), assetCount: z.number() }).safeParse(result.data.copy);
+            if (copy.success) rows.push({ kind: 'project-copy', ...copy.data });
             if (rows.length) {
               details.set(unit.id, rows);
               step.detailCount = rows.length;
@@ -494,6 +497,51 @@ export async function startDesktopAutomation(options: {
             expectedRevision: revision, script: unit.script, allowPartialConfirm: unit.allowPartialConfirm,
             audioByOrdinal: unit.audioByOrdinal };
           runProduction(target, operationId, command, job, onOutcome);
+        } else if ('saveCopy' in unit) {
+          const jobs = options.exportJobs;
+          if (!jobs) {
+            onOutcome(failure('COMMAND_FAILED', 'Native Project copy is unavailable.'));
+            return;
+          }
+          const jobId = randomUUID();
+          readObservationScope(target, job.session, revision, scope => {
+            if (job.cancelRequested) {
+              step.status = 'cancelled'; stop(index + 1); return;
+            }
+            if (!scope.ok) { onOutcome(scope); return; }
+            const requested = jobs.request({ name: 'project.save-as', session: job.session, expectedRevision: revision,
+              jobId, ...unit.saveCopy }, scope.root);
+            if (!requested.ok) {
+              onOutcome(requested.code === 'STALE_SESSION' || requested.code === 'REVISION_CONFLICT'
+                ? requested : failure('COMMAND_FAILED', requested.message));
+              return;
+            }
+            step.copyJobId = jobId;
+            // An ambiguous copy can never be reconciled against an earlier script commit.
+            job.lastRequestId = undefined;
+            job.lastExpectedRevision = undefined;
+            const settlement = jobs.whenCopySettled(jobId);
+            const unknown = () => onOutcome({ ok: false, code: 'COMMAND_FAILED', outcomeUnknown: true,
+              message: 'The native copy could not be verified. Check the exact delivery directory and job before retrying.' });
+            if (!settlement) { unknown(); return; }
+            void settlement.then(() => {
+              const result = jobs.inspect({ name: 'job.status', jobId });
+              if (!result.ok || result.data.jobId !== jobId || result.data.projectId !== job.session.projectId ||
+                result.data.instanceId !== job.session.instanceId || result.data.revision !== revision) {
+                unknown(); return;
+              }
+              if (result.data.status === 'failed') {
+                onOutcome(failure('COMMAND_FAILED', typeof result.data.error === 'string'
+                  ? result.data.error : 'Native Project copy failed.'));
+                return;
+              }
+              const copy = z.object({ projectId: z.uuid(), projectRoot: z.string().min(1), assetCount: z.number().int().nonnegative() })
+                .safeParse(result.data.copy);
+              if (result.data.status === 'completed' && copy.success && copy.data.projectId !== job.session.projectId) {
+                onOutcome({ ok: true, data: { revision, copy: copy.data } });
+              } else unknown();
+            }, unknown);
+          });
         } else if (!observedShot || !options.frameObservation) {
           step.status = 'failed';
           step.message = !observedShot ? 'The named Shot was not formally committed.' : 'Formal frame observation is unavailable.';

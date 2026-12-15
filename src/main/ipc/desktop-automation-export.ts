@@ -23,6 +23,7 @@ type Job = {
   cancelling?: boolean;
   issues?: ExportPreparationIssue[];
   error?: string;
+  copySettlement?: Promise<void>;
   nativeCopy?: { projectId: string; projectRoot: string; assetCount: number };
   media?: Omit<FullProbeExportResult['probe'], 'raw'>;
 };
@@ -157,6 +158,7 @@ export function createDesktopExportJobs(
 
   return {
     has: (jobId: string) => jobs.has(jobId),
+    whenCopySettled: (jobId: string) => jobs.get(jobId)?.copySettlement,
     inspect(command: Extract<DesktopExportCommand, { name: 'job.status' | 'job.cancel' }>): DesktopAutomationResult {
       const job = jobs.get(command.jobId);
       if (!job) return missing();
@@ -229,7 +231,7 @@ export function createDesktopExportJobs(
             throw new Error('PROJECT_SNAPSHOT_CHANGED');
           }
         };
-        void projectService.saveAsCopy({ projectRoot, parentDirectory: command.parentDirectory, projectName: command.projectName,
+        job.copySettlement = projectService.saveAsCopy({ projectRoot, parentDirectory: command.parentDirectory, projectName: command.projectName,
           project: snapshot.project, revision: snapshot.revision }, assertOpenInstance).then((copy) => {
           job.nativeCopy = { projectId: copy.project.id, projectRoot: copy.projectRoot, assetCount: copy.project.assets.length };
           job.phase = 'completed';

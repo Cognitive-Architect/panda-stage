@@ -228,7 +228,7 @@ it('routes formal export jobs only after authenticating the live project, and po
   const inspect = vi.fn(() => ({ ok: true as const, data: { status: 'pending' } }));
   const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, userData: dir, cliFile: cli, appVersion: '1.2.3',
     getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow,
-    exportJobs: { request: formalRequest, inspect, has: () => false } });
+    exportJobs: { request: formalRequest, inspect, has: () => false, whenCopySettled: () => undefined } });
   try {
     const descriptor = path.join(dir, (await readdir(dir))[0]!);
     const run = async (command: string, params?: object) =>
