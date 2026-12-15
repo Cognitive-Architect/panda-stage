@@ -39,14 +39,16 @@ export async function searchDesktopLibrary(command: Search, signal: AbortSignal)
     diagnosticCount++;
     if (diagnostics.length < 100) diagnostics.push(item);
   };
-  const candidates: object[] = [];
+  if (command.queries && (new Set(command.queries.map(query => query.id)).size !== command.queries.length ||
+    [command.search, command.extensions, command.offset, command.limit].some(value => value !== undefined))) {
+    return { ok: false, code: 'INVALID_REQUEST', message: 'Use unique query IDs and put search options inside each query.' };
+  }
+  const groups = (command.queries ?? [{ ...command, id: 'default' }]).map(query => ({
+    id: query.id, query: fold(query.search ?? ''), offset: query.offset ?? 0,
+    limit: query.limit ?? (command.queries ? 12 : 25), extensions: new Set<string>(query.extensions),
+    candidates: [] as object[], skipped: 0, nextOffset: null as number | null,
+  }));
   const seenRoots = new Set<string>();
-  const offset = command.offset ?? 0;
-  const limit = command.limit ?? 25;
-  const query = fold(command.search ?? '');
-  const extensions = new Set<string>(command.extensions);
-  let skipped = 0;
-  let nextOffset: number | null = null;
 
   source: for (const requested of command.roots) {
     signal.throwIfAborted();
@@ -60,6 +62,10 @@ export async function searchDesktopLibrary(command: Search, signal: AbortSignal)
     if (seenRoots.has(root)) continue;
     seenRoots.add(root);
     for await (const { directory, relativePath, name, extension, kind } of entries(root, root, '')) {
+      const searchable = fold(relativePath);
+      const eligible = groups.filter(group => group.nextOffset === null &&
+        (!group.extensions.size || group.extensions.has(extension)) && searchable.includes(group.query));
+      if (!eligible.length) continue;
       const sourcePath = path.join(directory, name);
       let stats;
       try {
@@ -69,19 +75,19 @@ export async function searchDesktopLibrary(command: Search, signal: AbortSignal)
         report({ root, relativePath, code: 'ENTRY_UNAVAILABLE' });
         continue;
       }
-      if (skipped < offset) {
-        skipped++;
-        continue;
+      const candidate = { root, name, relativePath, sourcePath, kind, extension, bytes: stats.size, modifiedAtMs: stats.mtimeMs,
+        preview: kind === 'image' ? 'on-demand' : kind === 'fla' ? 'inspect-first' : 'no-visual-preview' };
+      for (const group of eligible) {
+        if (group.skipped < group.offset) group.skipped++;
+        else if (group.candidates.length === group.limit) group.nextOffset = group.offset + group.candidates.length;
+        else group.candidates.push(candidate);
       }
-      if (candidates.length === limit) {
-        nextOffset = offset + candidates.length;
-        break source;
-      }
-      candidates.push({ root, name, relativePath, sourcePath, kind, extension, bytes: stats.size, modifiedAtMs: stats.mtimeMs,
-        preview: kind === 'image' ? 'on-demand' : kind === 'fla' ? 'inspect-first' : 'no-visual-preview' });
+      if (groups.every(group => group.nextOffset !== null)) break source;
     }
   }
-  return { ok: true, data: { candidates, nextOffset, diagnostics, diagnosticCount } };
+  const { candidates, nextOffset } = groups[0]!;
+  return { ok: true, data: { ...(command.queries ? { groups: groups.map(({ id, candidates, nextOffset }) =>
+    ({ id, candidates, nextOffset })) } : { candidates, nextOffset }), diagnostics, diagnosticCount } };
 
   async function* entries(root: string, directory: string, prefix: string): AsyncGenerator<{
     directory: string; relativePath: string; name: string; extension: string; kind: 'fla' | 'image' | 'audio';
@@ -102,7 +108,7 @@ export async function searchDesktopLibrary(command: Search, signal: AbortSignal)
         yield* entries(root, path.join(directory, entry.name), relativePath);
       } else if (entry.isFile()) {
         const { extension, kind } = identify(entry.name);
-        if (kind && (!extensions.size || extensions.has(extension)) && fold(relativePath).includes(query)) {
+        if (kind) {
           yield { directory, relativePath, name: entry.name, extension, kind };
         }
       }

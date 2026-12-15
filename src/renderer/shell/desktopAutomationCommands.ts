@@ -241,7 +241,28 @@ function buildScriptPlanFromCommand(
   });
 }
 
-export function summarizeScriptPlan(plan: ScriptPerformancePlan): Record<string, unknown> {
+export function summarizeScriptPlan(plan: ScriptPerformancePlan, bindingBase?: Project): Record<string, unknown> {
+  const baseIds = bindingBase ? new Set([
+    ...bindingBase.assets.map(item => item.id), ...bindingBase.characters.map(item => item.id),
+    ...bindingBase.animations.map(item => item.id),
+  ]) : undefined;
+  type BindingRef = { assetId: string } | { characterId: string } | { animationId: string } | { kind: 'empty' };
+  const isProvisional = (ref: BindingRef) => {
+    const id = 'assetId' in ref ? ref.assetId : 'characterId' in ref ? ref.characterId : 'animationId' in ref ? ref.animationId : null;
+    return id !== null && !baseIds?.has(id);
+  };
+  const summarizeMatch = <Ref extends BindingRef>(match: {
+    queryName: string | null; status: string; selectedRef: Ref | null;
+    candidates: readonly { name: string; ref: Ref }[];
+  }) => ({
+    name: match.queryName, status: match.status, selected: match.selectedRef,
+    ...(match.selectedRef && isProvisional(match.selectedRef) ? { provisional: true } : {}),
+    ...(match.status === 'ambiguous' ? {
+      candidateCount: match.candidates.length,
+      candidates: match.candidates.slice(0, 8).map(({ name, ref }) => ({ name, ref, ...(isProvisional(ref) ? { provisional: true } : {}) })),
+    } : {}),
+  });
+
   return {
     applicableBlockCount: plan.applicableBlockCount,
     scheduledDialogueCount: plan.scheduledDialogueCount,
@@ -262,6 +283,14 @@ export function summarizeScriptPlan(plan: ScriptPerformancePlan): Record<string,
       extendedForAudio: block.extendedForAudio,
       extendedForPerformance: block.extendedForPerformance,
       issues: block.scene.issues,
+      ...(baseIds ? {
+        bindings: {
+          scope: 'plan',
+          background: { ...summarizeMatch(block.scene.background), layerId: block.scene.backgroundLayerId },
+          cast: block.scene.cast.map(({ index, match, layerId }) => ({ index, ...summarizeMatch(match), layerId })),
+          props: block.scene.props.map(({ index, match, layerId }) => ({ index, ...summarizeMatch(match), layerId })),
+        },
+      } : {}),
     })),
     dialogues: plan.dialogues.map((row) => ({
       draftRowId: row.draftRowId,
@@ -308,6 +337,9 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
   if (Date.now() >= request.deadlineMs) return fail('TIMEOUT', 'The desktop command expired.');
   const command = request.command;
   if (command.name === 'state') return readState(request);
+  if (command.name === 'production.reconcile') {
+    return fail('UNAVAILABLE', 'Production reconciliation requires the formal desktop Genesis transaction.');
+  }
   if (command.name === 'asset.import' || command.name === 'resource.source' || command.name === 'resource.preview' || command.name === 'resource.apply' ||
       command.name === 'fla.raster.import' || command.name === 'fla.sound.import' || command.name === 'fla.snapshot.import' || command.name === 'fla.sequence.import' || command.name === 'fla.video.import' || command.name === 'fla.graphic.import' || command.name === 'fla.parts.import' || command.name === 'fla.parts.import.status') {
     return fail('UNAVAILABLE', 'Asset import requires the guarded desktop dispatch.');
@@ -629,8 +661,10 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
     if (command.name === 'animation-segment.plan') return { ok: true, data: { revision: current.revision,
       ...planDesktopAnimationSegment(current.project, command).receipt } };
     if (command.name === 'animation-segment.save' || command.name === 'animation-segment.place' ||
-        command.name === 'shot-template.save' || command.name === 'shot-template.rename' || command.name === 'shot-template.delete' ||
-        command.name === 'recipe.save' || command.name === 'recipe.rename' || command.name === 'recipe.delete') {
+        command.name === 'shot-template.save' || command.name === 'shot-template.save-many' ||
+        command.name === 'shot-template.rename' || command.name === 'shot-template.delete' ||
+        command.name === 'recipe.save' || command.name === 'recipe.capture-motion' ||
+        command.name === 'recipe.rename' || command.name === 'recipe.delete') {
       const change = editorProjectStore.editProjectWithResult<ReturnType<typeof applyDesktopReusableResource>['value']>(project => applyDesktopReusableResource(project, command), '编辑复用资源');
       return outcome(current.revision, { command: command.name, ...change.value });
     }
@@ -671,9 +705,12 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         shortened: (actionOutcome?.coveredDurationMs ?? (plan.endMs - plan.startMs)) < plan.intent.endMs - plan.intent.startMs,
         ...(plan.actionBinding ? { actionBinding: plan.actionBinding, actionOutcome } : {}) });
     }
+    if ((command.name === 'script.plan' || command.name === 'script.apply') && command.sharedBackground) {
+      return fail('UNAVAILABLE', 'Shared background production requires the formal desktop Genesis transaction.');
+    }
     if (command.name === 'script.plan') {
       const plan = buildScriptPlanFromCommand(current.project, command);
-      return outcome(current.revision, { command: command.name, ...summarizeScriptPlan(plan) });
+      return outcome(current.revision, { command: command.name, ...summarizeScriptPlan(plan, command.includeBindings ? current.project : undefined) });
     }
     if (command.name === 'script.apply') {
       type ScriptApplyOutcome =
@@ -709,7 +746,7 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         ...summarizeScriptPlan({
           ...value.plan,
           performances: value.applied.performances,
-        }),
+        }, command.includeBindings ? current.project : undefined),
       });
     }
     if ((command.name === 'batch' || command.name === 'sequence') && command.expectedRevision === undefined &&

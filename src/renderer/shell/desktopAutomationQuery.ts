@@ -1,3 +1,7 @@
+import { DialogueService } from '../../domain/services/DialogueService';
+import { exportFrameIndexAtOrAfter } from '../../domain/timeline/frame-grid';
+import { updateSharedSceneDefaultCamera, updateSharedSceneMember } from '../../domain/services/SharedSceneService';
+import { inspectProductionCheck } from '../../domain/scene/productionCheck';
 import { readDesktopActionRecipe } from './desktopAutomationReusableResource';
 import { dialogueAnchorTargetTimes } from '../../domain/models/dialogueAnchor';
 import { readNodeMotion, readPartMotion } from './desktopAutomationPartMotion';
@@ -16,13 +20,49 @@ import type { Asset } from '../../domain/models/asset';
 import { scanAssetReferences, scanCharacterReferences } from '../../domain/validators/referenceScanner';
 import { sameAnimationTarget } from '../../domain/models/animationCore';
 import { DEFAULT_EXPORT_PREFERENCES } from '../../domain/models/exportPreferences';
+import { inspectProductionSceneNeeds } from '../../domain/scene/productionSceneNeeds';
 import { prepareShotCamera } from '../../domain/shot-camera';
 import type { DesktopAutomationRendererRequest, DesktopAutomationResult } from '../../shared/desktop-automation-api';
-import { editorProjectStore } from '../stores/EditorProjectStore';
+import { editorProjectStore, type EditorProjectSnapshot } from '../stores/EditorProjectStore';
 import { isDesktopAutomationPaused } from './desktopAutomationPause';
 import { shotStore } from '../stores/shotStore';
 
 type QueryTarget = Extract<DesktopAutomationRendererRequest['command'], { name: 'query' }>['target'];
+
+// Holds exact encodings of returned pages only, never a Project or History.
+const productionContextPages = new Map<string, {
+  scope: string; revision: number; at: number; sections: Record<string, string>;
+}>();
+const CONTEXT_PAGE_TTL_MS = 10 * 60_000;
+const MAX_CONTEXT_PAGES = 8;
+const MAX_CONTEXT_PAGE_CHARS = 64 * 1024;
+
+function incrementalProductionContext(input: {
+  scope: string; revision: number; since?: string; sections: Record<string, unknown>;
+}) {
+  const now = Date.now();
+  const previous = input.since ? productionContextPages.get(input.since) : undefined;
+  const base = previous?.scope === input.scope && previous.revision <= input.revision
+    && now - previous.at < CONTEXT_PAGE_TTL_MS ? previous : undefined;
+  const encoded = Object.fromEntries(Object.entries(input.sections).map(([key, page]) => [key, JSON.stringify(page)]));
+  let contextToken: string | null = null;
+  if (input.scope.length + Object.values(encoded).reduce((sum, page) => sum + page.length, 0) <= MAX_CONTEXT_PAGE_CHARS) {
+    for (const [id, page] of productionContextPages) {
+      if (now - page.at >= CONTEXT_PAGE_TTL_MS) productionContextPages.delete(id);
+    }
+    if (productionContextPages.size >= MAX_CONTEXT_PAGES) {
+      const oldest = productionContextPages.keys().next().value;
+      if (oldest) productionContextPages.delete(oldest);
+    }
+    contextToken = crypto.randomUUID();
+    productionContextPages.set(contextToken, { scope: input.scope, revision: input.revision, at: now, sections: encoded });
+  }
+  if (!base) return { contextMode: 'snapshot', contextToken, sections: input.sections };
+  return {
+    contextMode: 'delta', contextToken, baseRevision: base.revision, baseContextToken: input.since,
+    sections: Object.fromEntries(Object.entries(input.sections).filter(([key]) => encoded[key] !== base.sections[key])),
+  };
+}
 
 type QueryPage = { offset?: number; limit?: number; search?: string };
 
@@ -166,10 +206,132 @@ export function queryDesktopProject(sessionId: string, target: QueryTarget): Des
     return target.kind === 'project' ? { ok: true, data: { sessionId, project: null, paused: isDesktopAutomationPaused() } }
       : { ok: false, code: 'NO_PROJECT', message: 'Open a Project before querying its contents.' };
   }
+  return readSnapshot(sessionId, snapshot, instanceId, target);
+}
+
+function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instanceId: number, target: QueryTarget): DesktopAutomationResult {
   const { project, revision, dirty } = snapshot;
   const identity = { session: { sessionId, projectId: project.id, instanceId }, revision, dirty };
   const ok = (data: Record<string, unknown>): DesktopAutomationResult => ({ ok: true, data: { ...identity, ...data } });
   switch (target.kind) {
+    case 'production-check': {
+      const shot = target.shotId ? project.shots.find(item => item.id === target.shotId) : undefined;
+      if (target.shotId && !shot) return { ok: false, code: 'NOT_FOUND', message: 'Shot not found.' };
+      if (target.expectedVisible && (!shot || target.expectedVisible.timeMs >= shot.durationMs)) {
+        return { ok: false, code: 'INVALID_REQUEST', message: 'Expected visibility must use a time inside the Shot.' };
+      }
+      const { findings, stateChecksCompleted } = inspectProductionCheck(project, target.shotId, target);
+      const counts = { error: 0, review: 0, pending: 0 };
+      for (const finding of findings) counts[finding.severity]++;
+      return ok({ shotId: target.shotId ?? null, counts, mode: 'structure-and-authored-state',
+        stateChecksCompleted, exportSupportChecked: stateChecksCompleted && Boolean(target.exportSupport),
+        mediaFilesChecked: false, visualFramesChecked: false,
+        ...projectPage(findings.filter(item => !target.severity || item.severity === target.severity), target,
+          item => `${item.code} ${item.message} ${item.shotId ?? ''} ${item.targetId ?? ''}`, item => item) });
+    }
+    case 'production-repair': {
+      const shot = project.shots.find(item => item.id === target.shotId);
+      const line = shot?.dialogues.find(item => item.id === target.dialogueId);
+      const clip = shot?.audioClips.find(item => item.id === line?.audioClipId);
+      if (!shot || !line || !clip) return { ok: false, code: 'NOT_FOUND',
+        message: 'Choose an explicit dialogue line with a bound recording in this Shot.' };
+      try {
+        const candidate = new DialogueService().fitDialogueToVoice(project, shot.id, line.id);
+        const afterShot = candidate.shots.find(item => item.id === shot.id)!;
+        const after = afterShot.dialogues.find(item => item.id === line.id)!;
+        const beforeAnchors = (shot.dialogueAnchors ?? []).filter(anchor => anchor.dialogueId === line.id);
+        const afterAnchors = new Map(afterShot.dialogueAnchors?.map(anchor => [anchor.id, anchor]));
+        const changedAnchors = beforeAnchors.flatMap(anchor => {
+          const replacement = afterAnchors.get(anchor.id);
+          const from = dialogueAnchorTargetTimes(shot, anchor), to = replacement ? dialogueAnchorTargetTimes(afterShot, replacement) : [];
+          return JSON.stringify(from) === JSON.stringify(to) ? [] : [{
+            id: anchor.id, kind: anchor.target.kind, fromCount: from.length, toCount: to.length,
+            fromFirst: from[0] ?? null, toFirst: to[0] ?? null,
+          }];
+        });
+        const endFrame = Math.max(0, exportFrameIndexAtOrAfter(shot.durationMs, project.fps) - 1);
+        const values = [line.startMs, Math.max(0, line.endMs - 1), after.startMs, Math.max(0, after.endMs - 1),
+          ...changedAnchors.flatMap(anchor => [anchor.fromFirst, anchor.toFirst])];
+        const changed = candidate !== project;
+        const frameIndexes = changed ? [...new Set(values
+          .flatMap(value => value === null ? [] : [Math.min(endFrame, exportFrameIndexAtOrAfter(value, project.fps))]))]
+          .slice(0, 8).sort((a, b) => a - b) : [];
+        return ok({ repair: target.repair, previewOnly: true, changed, shotId: shot.id, dialogueId: line.id,
+          before: { startMs: line.startMs, endMs: line.endMs, audioDurationMode: line.audioDurationMode ?? null },
+          after: { startMs: after.startMs, endMs: after.endMs, audioDurationMode: after.audioDurationMode ?? null },
+          audioClip: { id: clip.id, startMs: clip.startMs, endMs: clip.endMs, offsetMs: clip.offsetMs },
+          changedAnchorCount: changedAnchors.length, anchors: changedAnchors.slice(0, 24), frameIndexes,
+          mediaFilesChecked: false, visualFramesChecked: false,
+          apply: changed ? { name: 'dialogue.edit', session: identity.session, expectedRevision: revision, shotId: shot.id,
+            dialogueId: line.id, edit: { kind: 'voice.fit' } } : null });
+      } catch (error) {
+        return { ok: false, code: 'COMMAND_FAILED', message: error instanceof Error ? error.message : 'Could not preview dialogue fit.' };
+      }
+    }
+    case 'production-impact': {
+      const { operation, frameBudget = 8 } = target;
+      if (!project.sharedScenes?.some(scene => scene.id === operation.sharedSceneId &&
+        (operation.kind === 'update-camera' || scene.members.some(item => item.memberId === operation.memberId)))) {
+        return { ok: false, code: 'NOT_FOUND', message: 'The shared scene or member no longer exists.' };
+      }
+      try {
+        const candidate = operation.kind === 'update-camera'
+          ? updateSharedSceneDefaultCamera(project, operation.sharedSceneId, operation.defaultCamera)
+          : updateSharedSceneMember(project, operation.sharedSceneId, operation.memberId, operation.patch);
+        const linked = new Set(candidate.affectedShotIds);
+        const affected = candidate.project.shots.flatMap((after, index) => {
+          if (!linked.has(after.id)) return [];
+          const before = project.shots[index]!;
+          // The materializer can return a fresh object for unchanged inherited
+          // properties: compare authored values, not allocation identities.
+          const beforeLayers = new Map(before.layers.map(layer => [layer.id, layer]));
+          const layerIds = after.layers.filter(layer =>
+            JSON.stringify(layer) !== JSON.stringify(beforeLayers.get(layer.id))).map(layer => layer.id);
+          const cameraChanged = JSON.stringify(after.camera) !== JSON.stringify(before.camera);
+          return layerIds.length || cameraChanged ? [{ shotId: after.id, name: after.name, layerIds, cameraChanged }] : [];
+        });
+        const sampled = new Set(affected.slice(0, frameBudget).map(shot => shot.shotId));
+        return ok({ previewOnly: true, visualFramesChecked: false, operation, frameBudget,
+          unplannedCount: Math.max(0, affected.length - frameBudget),
+          ...projectPage(affected, target, shot => shot.name, shot => ({
+            ...shot, ...(sampled.has(shot.shotId) ? { frameIndexes: [0] } : {}),
+          })),
+        });
+      } catch (error) {
+        return { ok: false, code: 'COMMAND_FAILED',
+          message: error instanceof Error ? error.message : 'Could not preview shared scene propagation.' };
+      }
+    }
+    case 'production-needs': {
+      const { needs, parseIssues, unresolvedTemplates } = inspectProductionSceneNeeds(project, target.script, target.scene,
+        target.includeDialogueAudio || target.audioByOrdinal ? target.audioByOrdinal ?? {} : undefined);
+      return ok({ parseIssues, unresolvedTemplates,
+        ...projectPage(needs, target, need => need.name ?? '', need => need) });
+    }
+    case 'production-context': {
+      const { shots, characters, assets, layers, dialogues, events } = target.sections ?? { shots: {} };
+      const reads = [
+        ...(shots ? [{ key: 'shots', target: { limit: 10, ...shots, kind: 'shots' as const } }] : []),
+        ...(characters ? [{ key: 'characters', target: { limit: 10, ...characters, kind: 'characters' as const } }] : []),
+        ...(assets ? [{ key: 'assets', target: { limit: 10, ...assets, kind: 'assets' as const } }] : []),
+        ...(layers ? [{ key: 'layers', target: { limit: 10, ...layers, kind: 'layers' as const } }] : []),
+        ...(dialogues ? [{ key: 'dialogues', target: { limit: 10, ...dialogues, kind: 'dialogues' as const } }] : []),
+        ...(events ? [{ key: 'events', target: { limit: 10, ...events, kind: 'timeline-events' as const } }] : []),
+      ];
+      const sections = Object.fromEntries(reads.map(({ key, target: part }) => {
+        const result = readSnapshot(sessionId, snapshot, instanceId, part);
+        if (!result.ok) return [key, result];
+        const { items, offset, total, nextOffset, shotId, timeDomain } = result.data;
+        return [key, { ok: true, items, offset, total, nextOffset,
+          ...(shotId === undefined ? {} : { shotId }), ...(timeDomain === undefined ? {} : { timeDomain }),
+        }];
+      }));
+      return ok({ project: { id: project.id, name: project.name, fps: project.fps, width: project.width, height: project.height,
+        shotCount: project.shots.length, assetCount: project.assets.length, characterCount: project.characters.length },
+      ...(target.incremental ? incrementalProductionContext({
+        scope: JSON.stringify({ ...identity.session, reads }), revision, since: target.incremental.since, sections,
+      }) : { contextMode: 'snapshot', sections }) });
+    }
     case 'subtitle-styles': return ok(projectPage(project.subtitleStyles, target, style => style.name, style => style));
     case 'vector-skin-status':
       try {
@@ -198,9 +360,25 @@ export function queryDesktopProject(sessionId: string, target: QueryTarget): Des
         exportPreferences: project.exportPreferences ?? null,
         defaultExportPreferences: DEFAULT_EXPORT_PREFERENCES,
       } });
-    case 'action-recipes':
-      return ok(projectPage(project.actionRecipes ?? [], target, item => item.name,
-        item => ({ id: item.id, name: item.name, stepCount: item.steps.length })));
+    case 'action-recipes': {
+      const address = target.target;
+      if (address && !project.shots.some(shot => shot.id === address.shotId && shot.layers.some(layer => layer.id === address.layerId))) {
+        return { ok: false, code: 'NOT_FOUND', message: 'The selected recipe target is not in this Shot.' };
+      }
+      const result = projectPage(project.actionRecipes ?? [], target, item => item.name, item => {
+        const summary = { id: item.id, name: item.name, stepCount: item.steps.length };
+        if (!address) return summary;
+        const info = readDesktopActionRecipe(project, { kind: 'action-recipe', recipeId: item.id, target: address });
+        const missingMotion = info.motionDependencies.filter(entry => entry.name === null).map(entry => entry.id);
+        const missingBindings = info.bindings.filter(step => !step.options?.length).map(step => step.stepId);
+        const status = !info.target?.editable ? 'not-editable'
+          : missingMotion.length ? 'missing-motion'
+          : missingBindings.length ? 'missing-binding'
+          : info.bindings.length ? 'binding-choice' : 'preview-required';
+        return { ...summary, candidate: { status, missingMotion, missingBindings, verifiedOnTimeline: false } };
+      });
+      return ok({ ...result, ...(address ? { target: address } : {}) });
+    }
     case 'action-recipe':
       try { return ok(readDesktopActionRecipe(project, target)); }
       catch (error) { return { ok: false, code: 'NOT_FOUND', message: error instanceof Error ? error.message : 'Recipe not found.' }; }

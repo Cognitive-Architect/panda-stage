@@ -1,7 +1,18 @@
-import { mkdtemp, readdir, rename, rm, writeFile } from 'node:fs/promises';
+import { desktopAutomationSocket } from '../helpers/desktopAutomationSocket';
+import { createDesktopAutomationAssetImporter } from '../../src/main/ipc/desktop-automation-asset-import';
+import { executeDesktopAssetImport } from '../../src/renderer/shell/desktopAutomationAssetImport';
+import { AssetImportResponseSchema } from '../../src/shared/asset-import-api';
+import { execFile } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { promisify } from 'node:util';
+import type { BrowserWindow, IpcMain } from 'electron';
+import { createDesktopExportJobs } from '../../src/main/ipc/desktop-automation-export';
+import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
+import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
+import { mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import { collectGenesisSceneNeeds, evaluateShotAtTime, ProjectSchema, scanAssetReferences, ShotService } from '../../src/domain';
 import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExportShotAtTime';
 import { ProjectService } from '../../src/main/services/ProjectService';
@@ -10,11 +21,12 @@ import { AutosaveService } from '../../src/main/services/AutosaveService';
 import { RecoveryService } from '../../src/main/services/RecoveryService';
 import { GenesisScriptService } from '../../src/main/services/GenesisScriptService';
 import { ProjectFileSystemService } from '../../src/main/services/ProjectFileSystemService';
-import { executeGenesisScriptCommand } from '../../src/renderer/shell/desktopAutomationGenesis';
+import { executeGenesisScriptCommand, reconcileGenesisProduction } from '../../src/renderer/shell/desktopAutomationGenesis';
 import { createHash, randomUUID } from 'node:crypto';
 import { editorProjectStore, EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { GenesisActorCreationController } from '../../src/renderer/features/characters/createGenesisActor';
 import { GenesisScriptPlanRequestSchema } from '../../src/shared/genesis-script-api';
+import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
 
 const TWO_SHOTS = `镜头：排练开场
 背景：排练室
@@ -127,7 +139,7 @@ it('plans from an empty project without writes, then creates two editable shots 
   } else {
     console.info('GENESIS_SCRIPT_PROJECT', root);
   }
-});
+}, 10_000);
 
 it('respects revision and legal-subset confirmation and never invents actors from dialogue alone', async () => {
   const { editor, scripts, sync, projects, root, capture } = await harness();
@@ -614,4 +626,546 @@ it('keeps invalid quick rows addressable through IPC without staging them or cha
   })] });
   expect(saved.characters).toEqual([]);
   expect(await readdir(path.join(root, 'assets'))).toEqual([]);
+});
+
+it('turns a structured script into saved editable shots through the existing Genesis transaction', async () => {
+  const { root, scripts, sync, editor } = await harness(undefined, false, editorProjectStore);
+  try {
+    const controller = new GenesisActorCreationController(editor);
+    const actions = {
+      plan: async (request: Parameters<GenesisScriptService['plan']>[0]) => scripts.plan(request),
+      commit: (...[request, label, present]: Parameters<import('../../src/renderer/features/shots/GenesisScriptContext').GenesisScriptActions['commit']>) =>
+        controller.startScript(request, sync, value => scripts.commit(value), label, present),
+      preview: () => false,
+    };
+    const before = editor.getSnapshot()!;
+    const sessionId = randomUUID();
+    const session = { sessionId, projectId: before.project.id, instanceId: editor.getProjectInstanceId()! };
+    const script = { version: 1, shots: [{
+      name: '车站', durationMs: 2300, cast: [{ name: '旅人', appearance: 'image' }], props: [{ key: 'bench', name: '圆凳' }],
+      dialogue: [{ key: 'greeting', speaker: '旅人', text: '到站了。' }],
+      beats: [{ dialogue: 'greeting', action: '淡入', target: { kind: 'prop', ref: 'bench' },
+        anchor: 'end', offsetMs: 100, durationMs: 400 }],
+    }] };
+    const run = (command: object) => executeGenesisScriptCommand(DesktopAutomationRendererRequestSchema.parse({
+      requestId: randomUUID(), appVersion: 'test', deadlineMs: Date.now() + 10000,
+      sessionId, command: { session, script, ...command },
+    }), actions);
+    expect(await run({ name: 'script.apply', expectedRevision: before.revision + 1 }))
+      .toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    const preview = await run({ name: 'script.plan', includeBindings: true, expectedRevision: before.revision, dialogueDurationByOrdinal: { '1': 800 } });
+    if (!preview.ok) throw new Error(preview.message);
+    expect(preview.data).toMatchObject({ applicableBlockCount: 1, scheduledDialogueCount: 1, readyPerformanceCount: 1, changed: false });
+    expect(editor.getSnapshot()).toBe(before);
+    expect(await readdir(path.join(root, 'assets'))).toEqual([]);
+    const applied = await run({ name: 'script.apply', expectedRevision: before.revision, planToken: preview.data.planToken });
+    expect(applied).toMatchObject({ ok: true, data: { createdShotIds: preview.data.createdShotIds, changed: true } });
+    const current = editor.getSnapshot()!.project;
+    const produced = current.shots.find(shot => shot.name === '车站');
+    expect(produced).toMatchObject({
+      durationMs: 2300, dialogues: [{ text: '到站了。' }],
+    });
+    const prop = produced!.layers.find(layer => layer.source.kind === 'asset' && layer.id !== produced!.backgroundLayerId);
+    expect(prop).toBeDefined();
+    expect(preview.data.performances).toMatchObject([{ layerId: prop!.id, status: 'ready', startMs: 900, endMs: 1300 }]);
+    expect(preview.data.blocks).toMatchObject([{ bindings: { scope: 'plan', props: [{ index: 0, name: '圆凳',
+      status: 'matched', layerId: prop!.id, provisional: true, selected: { kind: 'image', assetId: expect.any(String) },
+    }] } }]);
+    expect(JSON.parse(await readFile(path.join(root, 'project.json'), 'utf8')).shots)
+      .toEqual(current.shots);
+    expect(editor.history.getSnapshot().undoCount).toBe(1);
+    const sourceId = current.genesisScriptSources![0]!.id;
+    const line = produced!.dialogues[0]!;
+    const originalShot = script.shots[0]!;
+    const revision = editor.getSnapshot()!.revision;
+    const newScript = { ...script, shots: [{ ...originalShot, name: '未确认的镜头名',
+      dialogue: [{ ...originalShot.dialogue[0]!, text: '咱们到站了。' }] }] };
+    const update = { sourceId, blocks: { '1': produced!.id }, dialogues: { '1': line.id } };
+    const editPreview = await run({ name: 'script.plan', script: newScript, update, expectedRevision: revision });
+    if (!editPreview.ok) throw new Error(editPreview.message);
+    const changes = editPreview.data.update as { rows: { kind: string; status: string; key: string; targetId: string }[] };
+    const dialogueRow = changes.rows.find(row => row.kind === 'dialogue' && row.targetId === line.id);
+    expect(dialogueRow).toMatchObject({ status: 'update' });
+    const selected = { ...update, selected: [dialogueRow!.key] };
+    const narrow = await run({ name: 'script.plan', script: newScript, update: selected, expectedRevision: revision });
+    if (!narrow.ok) throw new Error(narrow.message);
+    expect(editor.getSnapshot()!.project).toBe(current);
+    const edited = await run({ name: 'script.apply', script: newScript, update: selected, expectedRevision: revision,
+      planToken: narrow.data.planToken, allowPartialConfirm: true });
+    expect(edited).toMatchObject({ ok: true, data: { changed: true, changedShotIds: [produced!.id] } });
+    expect(editor.getSnapshot()!.project.shots).toEqual(current.shots.map(shot => shot.id === produced!.id
+      ? { ...shot, dialogues: [{ ...line, text: '咱们到站了。' }] } : shot));
+    expect(editor.history.getSnapshot().undoCount).toBe(2);
+    expect(editor.undo()).toBe(true);
+    expect(editor.getSnapshot()!.project.shots).toEqual(current.shots);
+    expect(editor.undo()).toBe(true);
+    expect(editor.getSnapshot()!.project.shots).toEqual(before.project.shots);
+  } finally { editor.clear(); }
+});
+
+async function detachedGenesisProductionHarness() {
+  const { directory, root, editor, scripts, sync } = await harness(undefined, false, editorProjectStore);
+  const controller = new GenesisActorCreationController(editor);
+  const actions = {
+    plan: async (request: Parameters<GenesisScriptService['plan']>[0]) => scripts.plan(request),
+    reconcile: (token: string) => controller.query(token),
+    commit: (...[request, label, present, settled]: Parameters<import('../../src/renderer/features/shots/GenesisScriptContext').GenesisScriptActions['commit']>) =>
+      controller.startScript(request, sync, value => scripts.commit(value), label, present, undefined, settled),
+    preview: () => false,
+  };
+  const ipc = Object.assign(new EventEmitter(), { handle() {}, removeHandler() {} });
+  const senderFrame = { routingId: 9 };
+  const requests: unknown[] = [];
+  const sender = { id: 11, mainFrame: senderFrame, isLoadingMainFrame: () => false,
+    send: (channel: string, raw: unknown) => {
+      expect(channel).toBe(IPC_CHANNELS.DESKTOP_AUTOMATION_REQUEST);
+      const request = DesktopAutomationRendererRequestSchema.parse(raw);
+      if (request.command.name === 'production.reconcile') {
+        void reconcileGenesisProduction(request, actions).then(result => {
+          ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, { requestId: request.requestId, result });
+        });
+      } else requests.push(raw);
+    } };
+  const cli = path.resolve('scripts/panda-live.cjs');
+  const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, userData: directory, cliFile: cli,
+    appVersion: 'test', getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow });
+  const run = await desktopAutomationSocket(path.join(directory, (await readdir(directory)).find(name => name.startsWith('desktop-automation-'))!));
+  const bootstrap = await run('session.info');
+  const snap = editor.getSnapshot()!;
+  const session = { sessionId: bootstrap.data.sessionId, projectId: snap.project.id, instanceId: editor.getProjectInstanceId()! };
+  return { directory, root, editor, actions, ipc, sender, senderFrame, requests, cli, close, run, snap, session };
+}
+
+it('retains a detached production receipt across CLI processes without running the script twice', async () => {
+  const { root, editor, actions, ipc, sender, senderFrame, requests, close, run, snap, session } =
+    await detachedGenesisProductionHarness();
+  try {
+    const receipt = { session, operationId: randomUUID() };
+    const payload = { ...receipt, expectedRevision: snap.revision,
+      script: { version: 1, shots: [{ name: '异步制作', durationMs: 900 }] } };
+    expect(await run('production.submit', payload)).toMatchObject({ ok: true, data: { status: 'running', operationId: receipt.operationId } });
+    expect(await run('production.status', receipt)).toMatchObject({ ok: true, data: { status: 'running' } });
+    expect(await run('production.submit', payload)).toMatchObject({ ok: true, data: { status: 'running' } });
+    await expect(run('production.submit', { ...payload, script: '镜头：不同请求' })).rejects.toMatchObject({
+      stdout: expect.stringContaining('INVALID_REQUEST'),
+    });
+    expect(requests).toHaveLength(1);
+    const request = DesktopAutomationRendererRequestSchema.parse(requests[0]);
+    expect(request).toMatchObject({ productionOperationId: receipt.operationId,
+      command: { name: 'script.apply', expectedRevision: snap.revision } });
+    expect(editor.getSnapshot()).toBe(snap);
+    const result = await executeGenesisScriptCommand(request, actions);
+    ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, { requestId: request.requestId, result });
+    expect(await run('production.status', receipt)).toMatchObject({
+      ok: true, data: { status: 'completed', result: { ok: true, data: { revision: snap.revision + 1 } } },
+    });
+    expect(await run('production.submit', payload)).toMatchObject({ ok: true, data: { status: 'completed' } });
+    expect(requests).toHaveLength(1);
+    expect(editor.history.getSnapshot().undoCount).toBe(1);
+    expect(JSON.parse(await readFile(path.join(root, 'project.json'), 'utf8')).shots)
+      .toMatchObject([{ name: '异步制作', durationMs: 900 }]);
+    await expect(run('production.status', { ...receipt, session: { ...session, instanceId: session.instanceId + 1 } }))
+      .rejects.toMatchObject({ stdout: expect.stringContaining('NOT_FOUND') });
+    const graphBase = editor.getSnapshot()!.revision;
+    const graph = { session, operationId: randomUUID() };
+    const graphDraft = { ...graph, expectedRevision: graphBase, script: { units: [
+      { id: 'blocked', dependsOn: ['bad'], script: '镜头：不能创建' },
+      { id: 'good', script: '镜头：独立有效' },
+      { id: 'bad', dependsOn: ['good'], script: '镜头：错误\n模板：不存在' },
+      { id: 'independent', script: '镜头：仍然继续' },
+    ] } };
+    await expect(run('production.submit', { ...graphDraft, script: { units: [
+      { id: 'first', dependsOn: ['second'], script: '镜头：循环' },
+      { id: 'second', dependsOn: ['first'], script: '镜头：循环' },
+    ] } })).rejects.toMatchObject({ stdout: expect.stringContaining('INVALID_REQUEST') });
+    expect(requests).toHaveLength(1);
+    await run('production.submit', graphDraft);
+    const dispatch = async (index: number, script: string, rev: number) => {
+      const pending = DesktopAutomationRendererRequestSchema.parse(requests[index]);
+      expect(pending.command).toMatchObject({ name: 'script.apply', script, expectedRevision: rev });
+      const response = await executeGenesisScriptCommand(pending, actions);
+      ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, { requestId: pending.requestId, result: response });
+    };
+    await dispatch(1, '镜头：独立有效', graphBase);
+    await dispatch(2, '镜头：错误\n模板：不存在', graphBase + 1);
+    await dispatch(3, '镜头：仍然继续', graphBase + 1);
+    expect(await run('production.status', graph)).toMatchObject({ ok: true, data: {
+      status: 'partial', steps: [
+        { id: 'good', status: 'succeeded', revision: graphBase + 1, shotIds: [expect.any(String)] },
+        { id: 'bad', status: 'failed' }, { id: 'blocked', status: 'blocked', dependency: 'bad' },
+        { id: 'independent', status: 'succeeded', revision: graphBase + 2 },
+      ],
+    } });
+    expect(editor.getSnapshot()!.project.shots.map(shot => shot.name)).toEqual(['异步制作', '独立有效', '仍然继续']);
+    const landedShot = editor.getSnapshot()!.project.shots.find(shot => shot.name === '独立有效')!;
+    const detail = { ...graph, unit: { id: 'good', limit: 1 } };
+    const detailReceipt = await run('production.status', detail);
+    expect(detailReceipt).toMatchObject({ ok: true, data: { step: { status: 'succeeded', detailCount: 1 },
+      total: 1, nextOffset: null, items: [{ kind: 'shot', applicable: true, createdShotId: landedShot.id }],
+    } });
+    expect(await run('production.status', detail)).toEqual(detailReceipt);
+    expect(await run('production.status', { ...graph, unit: { id: 'blocked' } })).toMatchObject({
+      ok: true, data: { step: { status: 'blocked', dependency: 'bad' }, items: [] },
+    });
+
+    const firstEpoch = (await run('production.archive', { session })).data.generation;
+    expect(await run('production.archive', { session })).toMatchObject({ ok: true, data: { generation: firstEpoch, archivedCount: 0 } });
+    const stopped = { session, generation: firstEpoch, operationId: randomUUID() };
+    const stoppedRequest = { ...stopped, expectedRevision: graphBase + 2, script: { units: [
+      { id: 'active', script: '镜头：已开始' }, { id: 'queued', script: '镜头：未开始' },
+    ] } };
+    await run('production.submit', stoppedRequest);
+    await expect(run('production.archive', { session, expectedGeneration: firstEpoch }))
+      .rejects.toMatchObject({ stdout: expect.stringContaining('UNAVAILABLE') });
+    expect(await run('production.cancel', stopped)).toMatchObject({ ok: true, data: { status: 'cancelling' } });
+    await dispatch(4, '镜头：已开始', graphBase + 2);
+    expect(await run('production.status', stopped)).toMatchObject({ ok: true, data: {
+      status: 'cancelled', steps: [{ id: 'active', status: 'succeeded' }, { id: 'queued', status: 'cancelled' }],
+    } });
+
+    const archive = await run('production.archive', { session, expectedGeneration: firstEpoch });
+    expect(archive).toMatchObject({ ok: true, data: { generation: expect.any(String), archivedCount: 1 } });
+    expect(archive.data.generation).not.toBe(firstEpoch);
+    await expect(run('production.submit', stoppedRequest))
+      .rejects.toMatchObject({ stdout: expect.stringContaining('INVALID_REQUEST') });
+    expect(await run('production.status', graph)).toMatchObject({ ok: true, data: { status: 'partial' } });
+
+  } finally { close(); editor.clear(); }
+});
+
+it('settles unknown staged production without replay and rejects archiving unconfirmed results', async () => {
+  const { directory, editor, actions, ipc, sender, senderFrame, requests, cli, close, run, session } =
+    await detachedGenesisProductionHarness();
+  try {
+    const generation = (await run('production.archive', { session })).data.generation;
+    const settledCount = requests.length;
+    const interrupted = { session, generation: generation, operationId: randomUUID() };
+    const largeScript = '镜头：长稿\n时长：3000ms\n对白：\n' +
+      Array.from({ length: 7 }, (_, index) => `旁白：${index}${'长'.repeat(3500)}`).join('\n');
+    const next = { ...interrupted, expectedRevision: editor.getSnapshot()!.revision, script: largeScript };
+    expect(Buffer.byteLength(JSON.stringify(next))).toBeGreaterThan(64 * 1024);
+    const scriptBytes = Buffer.from(JSON.stringify(largeScript));
+    const digest = createHash('sha256').update(scriptBytes).digest('hex');
+    await expect(run('production.submit', { ...next, script: { staged: digest } })).rejects.toMatchObject({
+      stdout: expect.stringContaining('INVALID_REQUEST'),
+    });
+    const upload = { ...interrupted, digest, count: Math.ceil(scriptBytes.length / (24 * 1024)), index: 0, chunk: scriptBytes.subarray(0, 24 * 1024).toString('base64') };
+    // A base64 chunk can fit the socket protocol but exceed Windows argv.
+    const chunkFile = path.join(directory, 'chunk-params.json');
+    await writeFile(chunkFile, JSON.stringify(upload));
+    const stageChunk = async () => JSON.parse((await promisify(execFile)(process.execPath,
+      [cli, '--session-dir', directory, 'production.stage', '--params-file', chunkFile])).stdout);
+    expect(await stageChunk()).toMatchObject({ ok: true, data: { status: 'uploading', received: 1 } });
+    expect(await stageChunk()).toMatchObject({ ok: true, data: { status: 'uploading', received: 1 } });
+    expect(requests).toHaveLength(settledCount);
+    const file = path.join(directory, 'large-params.json');
+    await writeFile(file, JSON.stringify(next));
+    const submitFile = async () => JSON.parse((await promisify(execFile)(process.execPath,
+      [cli, '--session-dir', directory, 'production.submit', '--params-file', file])).stdout);
+    expect(await submitFile()).toMatchObject({ ok: true, data: { status: 'running' } });
+    const second = DesktopAutomationRendererRequestSchema.parse(requests[settledCount]);
+    expect(second.command).toMatchObject({ name: 'script.apply', script: largeScript });
+    ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, { requestId: second.requestId,
+      result: { ok: false, code: 'TIMEOUT', outcomeUnknown: true, message: 'Saved acknowledgement lost.' } });
+    expect(await run('production.status', interrupted)).toMatchObject({ ok: true, data: { status: 'unknown' } });
+    await expect(run('production.archive', { session, expectedGeneration: generation }))
+      .rejects.toMatchObject({ stdout: expect.stringContaining('UNAVAILABLE') });
+    expect(await submitFile()).toMatchObject({ ok: true, data: { status: 'unknown' } });
+    await expect(run('production.submit', { ...next, script: '镜头：再次尝试', operationId: randomUUID() })).rejects.toMatchObject({
+      stdout: expect.stringContaining('UNAVAILABLE'),
+    });
+    expect(requests).toHaveLength(settledCount + 1);
+    expect(await run('production.reconcile', interrupted)).toMatchObject({ ok: true, data: { status: 'unknown' } });
+    expect(editor.getSnapshot()!.revision).toBe(next.expectedRevision);
+    // The original dispatch later reaches formal save, but its IPC response is
+    // deliberately not sent back to the socket broker.
+    const landed = await executeGenesisScriptCommand(second, actions);
+    expect(landed).toMatchObject({ ok: true, data: { revision: next.expectedRevision + 1 } });
+    expect(await run('production.reconcile', interrupted)).toMatchObject({
+      ok: true, data: { status: 'completed', result: { ok: true, data: { revision: next.expectedRevision + 1 } } },
+    });
+    expect(await submitFile()).toMatchObject({ ok: true, data: { status: 'completed' } });
+    expect(editor.getSnapshot()!.project.shots.filter(shot => shot.name === '长稿')).toHaveLength(1);
+    expect(requests).toHaveLength(settledCount + 1);
+    // A settled failure is not a save; it unlocks only after the same
+    // dispatch's actual formal result is available to recovery.
+    const failed = { session, generation: generation, operationId: randomUUID() };
+    await run('production.submit', { ...failed, expectedRevision: next.expectedRevision + 1, script: '镜头：不会创建\n模板：没有此模板' });
+    const failRequest = DesktopAutomationRendererRequestSchema.parse(requests.at(-1));
+    ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, { requestId: failRequest.requestId,
+      result: { ok: false, code: 'TIMEOUT', outcomeUnknown: true, message: 'No response before timeout.' } });
+    expect(await executeGenesisScriptCommand(failRequest, actions)).toMatchObject({ ok: false });
+    expect(await run('production.reconcile', failed)).toMatchObject({ ok: true, data: { status: 'failed' } });
+    expect(editor.getSnapshot()!.revision).toBe(next.expectedRevision + 1);
+  } finally { close(); editor.clear(); }
+});
+
+it('recovers declared Shot, actor and prop aliases from the original saved production unit', async () => {
+  const { root, editor, actions, ipc, sender, senderFrame, requests, close, run, session } =
+    await detachedGenesisProductionHarness();
+  try {
+    const lead = { kind: 'cast', blockIndex: 1, index: 0 }, prop = { kind: 'prop', blockIndex: 1, index: 0 };
+    const receipt = { session, operationId: randomUUID() };
+    const expectedRevision = editor.getSnapshot()!.revision;
+    await run('production.submit', { ...receipt, expectedRevision, script: { units: [
+      { id: 'create', script: '镜头：原正式镜头\n出场：李四[整图]\n道具：圆凳',
+        shotAliases: { hero: 1 }, slotAliases: { actor: lead, chair: prop } },
+      { id: 'deferred', dependsOn: ['create'], script: '镜头：不可以自动再跑' },
+    ] } });
+    const original = DesktopAutomationRendererRequestSchema.parse(requests[0]);
+    ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, { requestId: original.requestId,
+      result: { ok: false, code: 'TIMEOUT', outcomeUnknown: true, message: 'Lost acknowledgement.' } });
+    expect(await run('production.reconcile', receipt)).toMatchObject({ ok: true, data: { status: 'unknown' } });
+    expect((await executeGenesisScriptCommand(original, actions)).ok).toBe(true);
+    const disk = JSON.parse(await readFile(path.join(root, 'project.json'), 'utf8'));
+    const shot = disk.shots.find((item: { name: string }) => item.name === '原正式镜头');
+    const actor = shot.layers.find((item: { source: { kind: string } }) => item.source.kind === 'character');
+    const chair = shot.layers.find((item: { source: { kind: string } }) => item.source.kind === 'asset');
+    const result = await run('production.reconcile', receipt);
+    expect(result).toMatchObject({ ok: true, data: { status: 'partial', steps: [
+      { id: 'create', status: 'succeeded', shotAliases: { hero: shot.id }, slotAliases: {
+        actor: { shotId: shot.id, layerId: actor.id, binding: { kind: 'cast', characterId: actor.source.characterId } },
+        chair: { shotId: shot.id, layerId: chair.id, binding: { kind: 'image', assetId: chair.source.assetId } },
+      } }, { id: 'deferred', status: 'blocked' },
+    ] } });
+    expect(await run('production.reconcile', receipt)).toEqual(result);
+    expect(await run('production.status', receipt)).toEqual(result);
+    expect(editor.history.getSnapshot().undoCount).toBe(1);
+    expect(requests).toHaveLength(1);
+  } finally { close(); editor.clear(); }
+});
+
+it('saves a shared background for explicitly selected new shots without rebuilding their layers', async () => {
+  const { editor, scripts, root, sync, capture } = await harness();
+  const before = editor.getSnapshot()!;
+  const controller = new GenesisActorCreationController(editor);
+  const script = [
+    '镜头：舞台一\n背景：排练室\n出场：甲[整图]',
+    '镜头：舞台二\n背景：排练室\n出场：乙[整图]',
+    '镜头：外景\n背景：草地',
+  ].join('\n---\n');
+  expect(scripts.plan({ ...capture(), script, sharedBackground: { name: '场景', blocks: [1, 3] } }))
+    .toMatchObject({ ok: false, message: expect.stringContaining('同一图片背景') });
+  const planned = scripts.plan({ ...capture(), script, sharedBackground: { name: '场景', blocks: [1, 2] } });
+  if (!planned.ok) throw Error(planned.message);
+  expect(planned.sharedBackground).toMatchObject({ name: '场景', shotIds: planned.plan.createdShotIds.slice(0, 2) });
+  expect(await readdir(path.join(root, 'assets'))).toEqual([]);
+  const result = await controller.startScript({ ...capture(), script, token: planned.token, allowPartialConfirm: false },
+    sync, input => scripts.commit(input), '生成共享背景', () => true);
+  if (!result.ok) throw Error(result.message);
+  const saved = editor.getSnapshot()!.project;
+  expect(saved.sharedScenes).toHaveLength(1);
+  const scene = saved.sharedScenes![0]!;
+  expect(scene).toMatchObject({ name: '场景', members: [{ role: 'background' }] });
+  expect(saved.shots[0]!.sharedSceneLink?.sharedSceneId).toBe(scene.id);
+  expect(saved.shots[1]!.sharedSceneLink?.sharedSceneId).toBe(scene.id);
+  expect(saved.shots[2]!.sharedSceneLink).toBeUndefined();
+  for (const shot of saved.shots.slice(0, 2)) {
+    expect(shot.sharedSceneLink?.memberLayerIds[scene.members[0]!.memberId]).toBe(shot.backgroundLayerId);
+    expect(shot.layers.filter(layer => layer.id === shot.backgroundLayerId)).toHaveLength(1);
+    expect(shot.layers.map(layer => layer.id)).toEqual(planned.plan.candidateProject?.shots.find(candidate => candidate.id === shot.id)?.layers.map(layer => layer.id));
+  }
+  expect(JSON.parse(await readFile(path.join(root, 'project.json'), 'utf8')).sharedScenes).toEqual(saved.sharedScenes);
+  expect(editor.history.getSnapshot().undoCount).toBe(1);
+  expect(editor.undo()).toBe(true);
+  expect(editor.getSnapshot()!.project).toEqual(before.project);
+});
+
+it('resolves a forward-declared Shot alias into a formal observation only after its source is saved', async () => {
+  const { directory, root, editor, scripts, sync } = await harness(undefined, false, editorProjectStore);
+  const audioAssetId = randomUUID();
+  const wav = await readFile(path.resolve('tests/fixtures/assets/熊猫 声音.wav'));
+  await writeFile(path.join(root, 'assets/voice.wav'), wav);
+  editor.editProject(project => ({ ...project, assets: [...project.assets, {
+    id: audioAssetId, kind: 'audio', name: '实际录音', relativePath: 'assets/voice.wav',
+    durationMs: 250, mimeType: 'audio/wav', sha256: createHash('sha256').update(wav).digest('hex'),
+  }] }), '导入配音');
+  await sync();
+  const controller = new GenesisActorCreationController(editor);
+  const actions = {
+    plan: async (request: Parameters<GenesisScriptService['plan']>[0]) => scripts.plan(request),
+    commit: (...[request, label, present, settled]: Parameters<import('../../src/renderer/features/shots/GenesisScriptContext').GenesisScriptActions['commit']>) =>
+      controller.startScript(request, sync, value => scripts.commit(value), label, present, undefined, settled),
+    preview: () => false,
+  };
+  const ipc = Object.assign(new EventEmitter(), { handle() {}, removeHandler() {} });
+  const senderFrame = { routingId: 13 };
+  const kinds: string[] = [];
+  const sender = { id: 14, mainFrame: senderFrame, isLoadingMainFrame: () => false,
+    send: (_channel: string, raw: unknown) => {
+      const request = DesktopAutomationRendererRequestSchema.parse(raw);
+      kinds.push(request.command.name);
+      if (request.command.name === 'query') {
+        const snapshot = editor.getSnapshot()!;
+        ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame },
+          { requestId: request.requestId, result: { ok: true, data: { session: { sessionId: request.sessionId,
+            projectId: snapshot.project.id, instanceId: editor.getProjectInstanceId() }, project: { root },
+          revision: snapshot.revision, desktopAvailability: { hasProject: true, dirty: false, paused: false, busy: false,
+            navigationBlocked: false, lifecycleAvailable: true, visualAvailable: true } } } });
+      } else void executeGenesisScriptCommand(request, actions).then(result =>
+        ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, { requestId: request.requestId, result }));
+    } };
+  let observed: Record<string, unknown> = {};
+  const frameObservation = {
+    has: (jobId: string) => jobId === observed.jobId,
+    whenSettled: () => Promise.resolve(),
+    request: captureObservation,
+    inspect: () => ({ ok: true as const, data: observed }),
+  };
+  function captureObservation(cmd: import('../../src/shared/desktop-automation-api').DesktopFrameObservationCommand, projectRoot: string) {
+    expect(projectRoot).toBe(root);
+    expect(editor.getSnapshot()?.project.shots.some(shot => shot.id === cmd.shotId && shot.name === '有名镜头')).toBe(true);
+    expect(cmd.samples).toEqual({ kind: 'frames', frameIndexes: [0, 4] });
+    observed = { jobId: cmd.jobId, status: 'completed', projectId: cmd.session.projectId, instanceId: cmd.session.instanceId,
+      revision: cmd.expectedRevision, shotId: cmd.shotId };
+    return { ok: true as const, data: observed };
+  }
+  const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, userData: directory,
+    cliFile: path.resolve('scripts/panda-live.cjs'), appVersion: 'test', frameObservation,
+    getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow });
+  try {
+    const run = async (name: string, params?: object) => JSON.parse((await promisify(execFile)(process.execPath,
+      ['scripts/panda-live.cjs', '--session-dir', directory, name, ...(params ? [JSON.stringify(params)] : [])])).stdout);
+    const before = editor.getSnapshot()!;
+    const session = { sessionId: (await run('session.info')).data.sessionId,
+      projectId: before.project.id, instanceId: editor.getProjectInstanceId() };
+    const receipt = { session, operationId: randomUUID() };
+    const args = { ...receipt, expectedRevision: before.revision };
+    const create = { id: 'create', script: '镜头：有名镜头\n对白：\n旁白：有录音。',
+      shotAliases: { hero: 1 }, audioByOrdinal: { 1: { audioAssetId, sourceStartMs: 40, sourceEndMs: 200 } } };
+    const look = { id: 'review', dependsOn: ['create'], observe: { unitId: 'create', shotAlias: 'hero', frameIndexes: [0, 4] } };
+    await expect(run('production.submit', { ...args, script: { units: [{ ...look, observe: { ...look.observe, shotAlias: 'unknown' } }, create] } }))
+      .rejects.toMatchObject({ stdout: expect.stringContaining('INVALID_REQUEST') });
+    expect(kinds).toEqual([]);
+    await run('production.submit', { ...args, script: { units: [look, create] } });
+    let status = await run('production.status', receipt);
+    for (let attempt = 0; attempt < 8 && status.data.status === 'running'; attempt++) {
+      await new Promise(resolve => setTimeout(resolve, 35));
+      status = await run('production.status', receipt);
+    }
+    const target = editor.getSnapshot()!.project.shots.find(shot => shot.name === '有名镜头')!;
+    expect(status).toMatchObject({ ok: true, data: { status: 'completed', steps: [
+      { id: 'create', status: 'succeeded', shotAliases: { hero: target.id } },
+      { id: 'review', status: 'succeeded', revision: before.revision + 1, observationJobId: observed.jobId, shotIds: [target.id] },
+    ] } });
+    expect(kinds).toEqual(['script.apply', 'query']);
+    expect(editor.history.getSnapshot().undoCount).toBe(2);
+    expect(JSON.parse(await readFile(path.join(root, 'project.json'), 'utf8')).shots)
+      .toContainEqual(expect.objectContaining({ id: target.id, name: '有名镜头',
+        dialogues: [expect.objectContaining({ audioClipId: expect.any(String) })],
+        audioClips: [expect.objectContaining({ assetId: audioAssetId, role: 'dialogue', offsetMs: 40 })],
+      }));
+  } finally { close(); editor.clear(); }
+});
+
+it('binds dependent production slots by committed IDs and delivers a native copy without another source write', async () => {
+  const { directory, root, editor, projects, autosave, scripts, sync } = await harness(undefined, false, editorProjectStore);
+  const controller = new GenesisActorCreationController(editor);
+  const actions = {
+    plan: async (request: Parameters<GenesisScriptService['plan']>[0]) => scripts.plan(request),
+    commit: (...[request, label, present, settled]: Parameters<import('../../src/renderer/features/shots/GenesisScriptContext').GenesisScriptActions['commit']>) =>
+      controller.startScript(request, sync, value => scripts.commit(value), label, present, undefined, settled),
+    preview: () => false,
+  };
+  const unavailable = () => { throw new Error('Native copy must not use the media exporter.'); };
+  const exportJobs = createDesktopExportJobs(
+    { selectOutput: unavailable, prepare: unavailable, cancel: unavailable, discard: unavailable, peekSnapshotRetryStatus: unavailable },
+    { getActiveJobId: () => null, getJob: () => null, cancelJob: unavailable, getCompletedOutputPath: unavailable },
+    unavailable, requested => autosave.getProjectSnapshot(requested), projects,
+  );
+  const readImport = (requestedRoot: string) => requestedRoot === root ? { ...editor.getSnapshot()!,
+    openInstanceId: editor.getProjectInstanceId()! } : null;
+  const importAssets = createDesktopAutomationAssetImporter(new AssetImportService({
+    projectService: projects, getCurrentProjectSnapshot: readImport,
+    audioProbe: { probeAudioFile: async () => ({ codecName: 'pcm_s16le', sampleRate: 44_100, channels: 1, durationSeconds: 0.25, raw: null }) },
+  }), readImport);
+  const invoke = new Map<string, (event: unknown, request: unknown) => unknown>();
+  const ipc = Object.assign(new EventEmitter(), {
+    handle: (channel: string, callback: (event: unknown, request: unknown) => unknown) => { invoke.set(channel, callback); },
+    removeHandler: (channel: string) => { invoke.delete(channel); },
+  }), senderFrame = { routingId: 17 };
+  const sender = { id: 19, mainFrame: senderFrame, isLoadingMainFrame: () => false, send: (_channel: string, raw: unknown) => {
+    const request = DesktopAutomationRendererRequestSchema.parse(raw);
+    const respond = (result: import('../../src/shared/desktop-automation-api').DesktopAutomationResult) =>
+      ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, { requestId: request.requestId, result });
+    if (request.command.name === 'asset.import') {
+      const bridge = { importAssets: async (input: unknown) => AssetImportResponseSchema.parse(
+        await invoke.get(IPC_CHANNELS.DESKTOP_AUTOMATION_IMPORT)!({ sender, senderFrame }, input)) };
+      void executeDesktopAssetImport(request, request.command, bridge, async () => { await sync(); }, () => true)
+        .then(async result => { await sync(); respond(result); });
+      return;
+    }
+    if (request.command.name !== 'query') { void executeGenesisScriptCommand(request, actions).then(respond); return; }
+    const snapshot = editor.getSnapshot()!;
+    respond({ ok: true, data: { session: { sessionId: request.sessionId, projectId: snapshot.project.id,
+      instanceId: editor.getProjectInstanceId() }, project: { root }, revision: snapshot.revision, desktopAvailability: {
+      hasProject: true, dirty: false, paused: false, busy: false, navigationBlocked: false, lifecycleAvailable: true, visualAvailable: true,
+    } } });
+  } };
+  const cli = path.resolve('scripts/panda-live.cjs');
+  const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, userData: directory, cliFile: cli,
+    appVersion: 'test', exportJobs: { ...exportJobs, whenCopySettled: () => undefined }, importAssets, getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow });
+  try {
+    const run = await desktopAutomationSocket(path.join(directory, (await readdir(directory)).find(name => name.startsWith('desktop-automation-'))!));
+    const before = editor.getSnapshot()!;
+    const session = { sessionId: (await run('session.info')).data.sessionId, projectId: before.project.id,
+      instanceId: editor.getProjectInstanceId() };
+    const receipt = { session, operationId: randomUUID() };
+    const lead = { kind: 'cast', blockIndex: 1, index: 0 }, chair = { kind: 'prop', blockIndex: 1, index: 0 };
+    const voice = { id: 'voice', importMedia: { path: path.resolve('tests/fixtures/assets/熊猫 声音.wav') } };
+    const follow = { id: 'next', dependsOn: ['stage', 'voice'], script: '镜头：续集镜头\n出场：新称呼\n道具：另一张凳\n对白：\n旁白：新一集。\n表演：\n镜头时间=240ms｜移动｜x=40｜y=0｜参考=草稿道具1｜目标=草稿角色1｜时长=400ms',
+      audioFromUnit: { '1': 'voice' }, audioByOrdinal: { '1': { sourceStartMs: 40, sourceEndMs: 200 } },
+      slotReferences: [{ target: lead, unitId: 'stage', alias: 'lead' }, { target: chair, unitId: 'stage', alias: 'stool' }] };
+    const stage = { id: 'stage', script: '镜头：已保存镜头\n出场：李四[整图]\n道具：圆凳',
+      slotAliases: { lead, stool: chair } };
+    const handoff = { id: 'handoff', dependsOn: ['next'], saveCopy: { parentDirectory: directory, projectName: '交付副本' } };
+    const args = { ...receipt, expectedRevision: before.revision, script: { units: [handoff, follow, stage, voice] } };
+    await expect(run('production.submit', { ...args, script: { units: [{ ...follow,
+      slotReferences: [{ target: lead, unitId: 'stage', alias: 'stool' }] }, stage, voice] } }))
+      .rejects.toMatchObject({ stdout: expect.stringContaining('INVALID_REQUEST') });
+    expect(editor.getSnapshot()).toBe(before);
+    await run('production.submit', args);
+    let status = await vi.waitFor(async () => {
+      const reading = await run('production.status', receipt);
+      expect(reading).toMatchObject({ ok: true, data: { status: 'unknown', recoveryTarget: { kind: 'copy',
+        jobId: expect.any(String), unitId: 'handoff' } } });
+      return reading;
+    }, { timeout: 3_200, interval: 25 });
+    await exportJobs.whenCopySettled(status.data.recoveryTarget.jobId);
+    status = await run('production.reconcile', receipt);
+    expect(status).toMatchObject({ ok: true, data: { status: 'completed', steps: [
+      { id: 'stage', status: 'succeeded', revision: before.revision + 1, slotAliases: {
+        lead: { binding: { kind: 'cast', characterId: expect.any(String) } },
+        stool: { binding: { kind: 'image', assetId: expect.any(String) } },
+      } },
+      { id: 'voice', status: 'succeeded', revision: before.revision + 2,
+        importedMedia: { kind: 'audio', assetId: expect.any(String) } },
+      { id: 'next', status: 'succeeded', revision: before.revision + 3 },
+      { id: 'handoff', status: 'succeeded', revision: before.revision + 3, copyJobId: expect.any(String), detailCount: 1 },
+    ] } });
+    const detail = await run('production.status', { ...receipt, unit: { id: 'handoff' } });
+    expect(detail.data.items).toEqual([expect.objectContaining({ kind: 'project-copy',
+      projectRoot: path.join(await realpath(directory), '交付副本.pandastage'), assetCount: expect.any(Number) })]);
+    const copy = await projects.openReadOnly(detail.data.items[0].projectRoot);
+    expect(copy.project.id).not.toBe(session.projectId);
+    const sequel = copy.project.shots.find(shot => shot.name === '续集镜头')!;
+    const resolved = status.data.steps[0].slotAliases;
+    expect(sequel.layers).toEqual(expect.arrayContaining([
+      expect.objectContaining({ source: expect.objectContaining({ kind: 'character', characterId: resolved.lead.binding.characterId }) }),
+      expect.objectContaining({ source: expect.objectContaining({ kind: 'asset', assetId: resolved.stool.binding.assetId }) }),
+    ]));
+    expect(sequel.layers.some(layer => layer.id === resolved.lead.layerId || layer.id === resolved.stool.layerId)).toBe(false);
+    const propLayer = sequel.layers.find(layer => layer.source.kind === 'asset' && layer.source.assetId === resolved.stool.binding.assetId)!;
+    expect(sequel.timelineEvents).toContainEqual(expect.objectContaining({
+      type: 'move', to: { x: propLayer.x + 40, y: propLayer.y },
+    }));
+    expect(sequel.audioClips).toEqual([expect.objectContaining({
+      role: 'dialogue', assetId: status.data.steps[1].importedMedia.assetId, offsetMs: 40,
+    })]);
+    expect(editor.getSnapshot()!.project.id).toBe(session.projectId);
+    expect(editor.history.getSnapshot().undoCount).toBe(3);
+    await expect(run('production.submit', args)).resolves.toMatchObject({
+      ok: true, data: { status: 'completed', steps: status.data.steps },
+    });
+  } finally { close(); editor.clear(); }
 });

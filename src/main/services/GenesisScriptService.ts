@@ -9,6 +9,7 @@ import type { ImageAsset } from '../../domain/models/asset';
 import { normalizeSceneResourceName } from '../../domain/scene/sceneResolver';
 import { captureGenesisScriptSource, planGenesisScriptUpdate, settleGenesisScriptMaterialization,
   type GenesisScriptUpdatePlan } from '../../domain/scene/genesisScriptUpdate';
+import { extractSharedSceneFromShot, linkExistingShotToSharedScene } from '../../domain/services/SharedSceneService';
 import { collectGenesisSceneNeeds } from '../../domain/scene/genesisSceneNeeds';
 import { createGenesisActor } from '../../domain/services/GenesisActorService';
 import type { AssetCanvasImageReadRequest, AssetCanvasImageReadResponse } from '../../shared/asset-canvas-image-api';
@@ -24,6 +25,7 @@ type Prepared = {
   plan: ScriptPerformancePlan;
   arts: ReadonlyMap<string, Art>;
   update?: GenesisScriptUpdatePlan;
+  sharedBackgroundShotIds?: readonly string[];
 };
 type Options = {
   projects: ProjectService;
@@ -57,6 +59,21 @@ function remapStagedImageReferences(model: unknown, byId: ReadonlyMap<string, st
     }
     return [key, remapStagedImageReferences(value, byId)];
   }));
+}
+
+function sharedBackgroundLayers(project: Project, ids: readonly string[]) {
+  const pairs = ids.map(id => {
+    const shot = project.shots.find(item => item.id === id);
+    const layer = shot?.layers.find(item => item.id === shot.backgroundLayerId);
+    if (!layer || layer.source.kind !== 'asset' || shot?.sharedSceneLink || layer.parentLayerId) {
+      throw new Error('共享背景限于没有继承布景、已完成布置的普通图片背景。');
+    }
+    return { shotId: id, layerId: layer.id, assetId: layer.source.assetId };
+  });
+  if (new Set(pairs.map(row => row.assetId)).size !== 1) {
+    throw new Error('选中的镜头没有使用同一图片背景；未创建共享布景。');
+  }
+  return pairs;
 }
 
 export class GenesisScriptService {
@@ -120,6 +137,14 @@ export class GenesisScriptService {
         }
       }
       const scriptSource = request.update && request.project.genesisScriptSources?.find(item => item.id === request.update?.sourceId);
+      // CLI update callers can select preview row keys when asking for a
+      // second, narrower token. When no UI draft identities were supplied,
+      // keep those keys stable for this exact script/provenance/Project.
+      let generatedRow = 0;
+      const updateDraftPrefix = request.update && request.previousDialogueRows === undefined
+        ? createHash('sha256').update(JSON.stringify([request.project.id, request.openInstanceId,
+          request.baseRevision, request.update.sourceId, request.script])).digest('hex')
+        : undefined;
       const baseOptions = {
         previousDialogueRows: request.previousDialogueRows,
         previousDialogueRowsAreMapped: request.previousDialogueRowsAreMapped,
@@ -127,7 +152,9 @@ export class GenesisScriptService {
         speechPace: request.speechPace ?? scriptSource?.speechPace,
         extendShotForPerformance: request.extendShotForPerformance,
         bindSpeakerInstances: true,
-        createDraftRowId: randomUUID,
+        createDraftRowId: updateDraftPrefix
+          ? () => `script-update-${updateDraftPrefix}-${++generatedRow}`
+          : randomUUID,
         overrides: { scene: request.scene, pendingUnvoiced: request.pendingUnvoiced,
           retainInvalidHeaderDrafts: request.retainInvalidHeaderDrafts, audioByDraftRowId: request.audioByDraftRowId,
           dialogueDurationByDraftRowId: request.dialogueDurationByDraftRowId, excludedDirectiveIds: request.excludedDirectiveIds },
@@ -149,18 +176,33 @@ export class GenesisScriptService {
           overrides: { ...baseOptions.overrides, audioByDraftRowId: audio, dialogueDurationByDraftRowId: duration },
         });
       }
+      let sharedBackgroundShotIds: string[] | undefined;
+      if (request.sharedBackground) {
+        if (request.update || !plan.candidateProject) throw new Error('共享背景仅支持本次新建的镜头。');
+        const { name, blocks } = request.sharedBackground;
+        if (candidateBase.sharedScenes?.some(scene => normalizeSceneResourceName(scene.name) === normalizeSceneResourceName(name))) {
+          throw new Error('共享布景名称已存在，请使用不同名称。');
+        }
+        sharedBackgroundShotIds = blocks.map(index => {
+          const id = plan.blocks.find(block => block.scene.blockIndex === index)?.scene.createdShotId;
+          if (!id || !plan.createdShotIds.includes(id)) throw new Error(`镜头 ${index} 未生成，不能创建共享背景。`);
+          return id;
+        });
+        sharedBackgroundLayers(plan.candidateProject, sharedBackgroundShotIds);
+      }
       const token = randomUUID();
       const update = request.update ? planGenesisScriptUpdate(request.project, plan, {
         ...request.update, revisionKey: createHash('sha256').update(request.script).digest('hex'),
       }) : undefined;
-      this.plans.set(token, { request, plan, arts, update });
+      this.plans.set(token, { request, plan, arts, update, sharedBackgroundShotIds });
       // Bound the ephemeral in-memory candidates; never evict a save being
       // reconciled. Each plan is valid only for the original formal revision.
       for (const old of this.plans.keys()) {
         if (this.plans.size <= 4) break;
         if (old !== this.settlingToken) this.plans.delete(old);
       }
-      if (!update) return { ok: true, token, plan };
+      if (!update) return { ok: true, token, plan, ...(sharedBackgroundShotIds && request.sharedBackground
+        ? { sharedBackground: { name: request.sharedBackground.name, shotIds: sharedBackgroundShotIds } } : {}) };
       const { rows, createdShotIds, changedShotIds, sourceId, changed, hasIssues } = update;
       return { ok: true, token, plan: { ...plan, candidateProject: update.project },
         update: { rows, createdShotIds, changedShotIds, sourceId, changed, hasIssues } };
@@ -190,6 +232,7 @@ export class GenesisScriptService {
     const source = prepared.request;
     if (request.updateSourceId !== source.update?.sourceId ||
       (request.script !== undefined && request.script !== source.script) ||
+      (request.sharedBackground !== undefined && JSON.stringify(request.sharedBackground) !== JSON.stringify(source.sharedBackground)) ||
       source.projectRoot !== request.projectRoot || source.baseRevision !== request.baseRevision ||
       source.openInstanceId !== request.openInstanceId || !snapshotsEqual(source.project, request.project)) {
       return { ok: false, message: '当前工程与候选不符，请重新解析。' };
@@ -295,6 +338,16 @@ export class GenesisScriptService {
             ...(update ? { genesisScriptSources: authored.genesisScriptSources?.map(item =>
               item.id === update.sourceId ? { ...item, lastOperationId: token } : item) } : {}),
           });
+          if (prepared.sharedBackgroundShotIds && request.sharedBackground) {
+            const [first, ...rest] = sharedBackgroundLayers(next, prepared.sharedBackgroundShotIds);
+            const shared = extractSharedSceneFromShot(next, first!.shotId, {
+              name: request.sharedBackground.name, layerIds: [first!.layerId],
+            });
+            next = shared.project;
+            const memberId = shared.sharedScene.members[0]!.memberId;
+            for (const row of rest) next = linkExistingShotToSharedScene(next, row.shotId, shared.sharedScene.id,
+              { [memberId]: row.layerId });
+          }
           next = update ? settleGenesisScriptMaterialization(next, update.sourceId, update.createdShotIds, authored)
             : captureGenesisScriptSource({ ...plan, candidateProject: next }, token,
               createHash('sha256').update(request.script).digest('hex')) ?? next;

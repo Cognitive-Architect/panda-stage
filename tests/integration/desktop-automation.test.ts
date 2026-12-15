@@ -1,3 +1,4 @@
+import { desktopAutomationSocket } from '../helpers/desktopAutomationSocket';
 import { execFile } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
@@ -79,8 +80,25 @@ it('discovers a live session and describes real commands without a project or re
       name: 'dialogue.update', category: 'edit', requiresProject: true, requiresEditor: true,
       registered: true, availability: { status: 'blocked', reason: 'EDITOR_UNAVAILABLE' },
     });
+    const filtered = await run('capabilities', JSON.stringify({ prefix: 'script.', availability: 'blocked', limit: 1 }));
+    expect(filtered).toMatchObject({ ok: true, data: {
+      total: 2, nextOffset: 1, commands: [{ availability: { status: 'blocked', reason: 'EDITOR_UNAVAILABLE' } }],
+    } });
+    expect(filtered.data).not.toHaveProperty('cliFlaBatch');
+    const second = await run('capabilities', JSON.stringify({ prefix: 'script.', availability: 'blocked', limit: 1, offset: filtered.data.nextOffset }));
+    expect(second).toMatchObject({ ok: true, data: { total: 2, nextOffset: null, commands: [expect.any(Object)] } });
+    expect([filtered.data.commands[0].name, second.data.commands[0].name].sort()).toEqual(['script.apply', 'script.plan']);
+    const planning = await run('capabilities', JSON.stringify({ prefix: 'script.', category: 'plan' }));
+    expect(planning).toMatchObject({ ok: true, data: { total: 1, commands: [{ name: 'script.plan' }] } });
     for (const name of ['project.create', 'batch', 'script.apply']) {
       expect(await run('help', name)).toMatchObject({ ok: true, data: { command: name, schema: { type: 'object' } } });
+    }
+    const scriptHelp = await run('help', 'script.plan');
+    expect(scriptHelp).toMatchObject({ ok: true, data: { command: 'script.plan', schema: { type: 'object' },
+      examples: [{ parameters: { script: { version: 1, shots: [{ name: '开场' }] }, expectedRevision: 0 } }],
+    } });
+    for (const example of scriptHelp.data.examples) {
+      expect(DesktopAutomationSocketCommandSchema.safeParse({ name: 'script.plan', ...example.parameters }).success).toBe(true);
     }
     const inputPath = path.join(dir, '帮助 参数.json');
     await writeFile(inputPath, JSON.stringify({ command: 'dialogue.update' }), 'utf8');
@@ -211,7 +229,7 @@ it('routes formal export jobs only after authenticating the live project, and po
   const inspect = vi.fn(() => ({ ok: true as const, data: { status: 'pending' } }));
   const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, userData: dir, cliFile: cli, appVersion: '1.2.3',
     getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow,
-    exportJobs: { request: formalRequest, inspect, has: () => false } });
+    exportJobs: { request: formalRequest, inspect, has: () => false, whenCopySettled: () => undefined, whenPrepared: () => undefined, whenExportSettled: async () => {} } });
   try {
     const descriptor = path.join(dir, (await readdir(dir))[0]!);
     const run = async (command: string, params?: object) =>
@@ -232,6 +250,102 @@ it('routes formal export jobs only after authenticating the live project, and po
     expect(await run('job.status', { jobId })).toMatchObject({ ok: true, data: { status: 'pending' } });
     expect(inspect).toHaveBeenCalledWith({ name: 'job.status', jobId });
     expect(sender.send).toHaveBeenCalledTimes(dispatches);
+  } finally {
+    close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it('settles a dependent formal export and cannot start delivery after the Project revision changes', async () => {
+  const { randomUUID } = await import('node:crypto');
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-production-export-'));
+  const cli = path.resolve('scripts/panda-live.cjs');
+  const projectId = randomUUID(), mainFrame = { routingId: 19 };
+  const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+  let revision = 7, staleDuringPrep = false, loseExportAcknowledgement = false;
+  const sender = { id: 11, mainFrame, isLoadingMainFrame: () => false, send: (_channel: string, raw: unknown) => {
+    const request = DesktopAutomationRendererRequestSchema.parse(raw);
+    expect(request.command).toEqual({ name: 'query', target: { kind: 'project' } });
+    ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame: mainFrame }, { requestId: request.requestId,
+      result: { ok: true, data: { session: { sessionId: request.sessionId, projectId, instanceId: 3 },
+        project: { root: dir }, revision,
+        desktopAvailability: { hasProject: true, dirty: false, paused: false, busy: false, navigationBlocked: false,
+          lifecycleAvailable: true, visualAvailable: true } } } });
+  } };
+  type ExportCommand = import('../../src/shared/desktop-automation-api').DesktopExportCommand;
+  const out = path.join(dir, 'episode.mp4');
+  const jobData = new Map<string, Record<string, unknown>>();
+  const nativeJobId = randomUUID();
+  const formalRequest = vi.fn((command: Exclude<ExportCommand, { name: 'job.status' | 'job.cancel' }>) => {
+    if (command.name === 'export.prepare') jobData.set(command.jobId, { jobId: command.jobId, revision: command.expectedRevision,
+      projectId, instanceId: 3, status: 'pending', snapshotAvailable: true });
+    if (command.name === 'export.start') jobData.set(command.jobId, { ...jobData.get(command.jobId),
+      status: 'running', nativeJobId });
+    return { ok: true as const, data: jobData.get(command.jobId)! };
+  });
+  const inspect = vi.fn((command: Extract<ExportCommand, { name: 'job.status' | 'job.cancel' }>) => {
+    if (command.name === 'job.cancel') jobData.set(command.jobId, { ...jobData.get(command.jobId), status: 'cancelled' });
+    return { ok: true as const, data: jobData.get(command.jobId)! };
+  });
+  const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, userData: dir, cliFile: cli, appVersion: '1.2.3',
+    getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow, exportJobs: {
+      request: formalRequest, inspect, has: id => jobData.has(id), whenCopySettled: () => undefined,
+      whenPrepared: () => Promise.resolve().then(() => { if (staleDuringPrep) revision += 1; }),
+      whenExportSettled: async id => {
+        if (loseExportAcknowledgement) throw Error('Original completion acknowledgement lost.');
+        jobData.set(id, { ...jobData.get(id), status: 'completed', outputPath: out });
+      },
+    } });
+  try {
+    const descriptor = path.join(dir, (await readdir(dir))[0]!);
+    const run = await desktopAutomationSocket(descriptor);
+    const identity = (await run('session.info')).data;
+    const session = { sessionId: identity.sessionId, projectId, instanceId: 3 };
+    const item = { id: 'deliver', exportMedia: { outputPath: out, target: { format: 'mp4', scope: { kind: 'project' } } } };
+    const args = { session, operationId: randomUUID(), expectedRevision: 7, script: { units: [item] } };
+    await run('production.submit', args);
+    expect(await run('production.status', { session, operationId: args.operationId })).toMatchObject({
+      ok: true, data: { status: 'completed', steps: [{ id: 'deliver', status: 'succeeded', revision: 7, detailCount: 1 }] },
+    });
+    expect(await run('production.status', { session, operationId: args.operationId, unit: { id: 'deliver' } })).toMatchObject({
+      ok: true, data: { items: [{ kind: 'media-export', outputPath: out, format: 'mp4', nativeJobId }] },
+    });
+    expect(formalRequest.mock.calls.map(([command]) => command.name)).toEqual(['export.prepare', 'export.start']);
+    staleDuringPrep = true;
+    const rejected = { ...args, operationId: randomUUID() };
+    await run('production.submit', rejected);
+    expect(await run('production.status', { session, operationId: rejected.operationId })).toMatchObject({
+      ok: true, data: { status: 'failed', steps: [{ id: 'deliver', status: 'failed', code: 'REVISION_CONFLICT' }] },
+    });
+    expect(formalRequest.mock.calls.map(([command]) => command.name)).toEqual(['export.prepare', 'export.start', 'export.prepare']);
+    expect(inspect).toHaveBeenCalledWith(expect.objectContaining({ name: 'job.cancel' }));
+    staleDuringPrep = false;
+    loseExportAcknowledgement = true;
+    const uncertain = { session, operationId: randomUUID() };
+    await run('production.submit', { ...args, ...uncertain, expectedRevision: revision });
+    const lost = await run('production.reconcile', uncertain);
+    expect(lost).toMatchObject({ ok: true, data: { status: 'unknown', recoveryTarget: { kind: 'export', destination: out } } });
+    const id = lost.data.recoveryTarget.jobId;
+    const original = jobData.get(id)!;
+    jobData.set(id, { ...original, instanceId: session.instanceId + 1, status: 'completed', outputPath: out });
+    expect(await run('production.reconcile', uncertain)).toMatchObject({ data: { status: 'unknown' } });
+    jobData.set(id, { ...original, status: 'completed', outputPath: out });
+    const recovered = await run('production.reconcile', uncertain);
+    expect(recovered).toMatchObject({ ok: true, data: { status: 'completed', steps: [{ id: 'deliver', status: 'succeeded', exportJobId: id }] } });
+    expect(await run('production.reconcile', uncertain)).toEqual(recovered);
+    expect(formalRequest.mock.calls.filter(([command]) => command.name === 'export.start')).toHaveLength(2);
+    const failure = { session, operationId: randomUUID() };
+    await run('production.submit', { ...args, ...failure, expectedRevision: revision });
+    const uncertainFailure = await run('production.reconcile', failure);
+    const failedJob = uncertainFailure.data.recoveryTarget.jobId;
+    jobData.set(failedJob, { ...jobData.get(failedJob), status: 'failed', error: 'Formal writer refused the destination.',
+      incomplete: true, recoveryPath: path.join(dir, 'partial.mp4') });
+    expect(await run('production.reconcile', failure)).toMatchObject({ data: { status: 'unknown' } });
+    jobData.set(failedJob, { ...jobData.get(failedJob), incomplete: false, recoveryPath: undefined });
+    expect(await run('production.reconcile', failure)).toMatchObject({ data: { status: 'failed', steps: [
+      { id: 'deliver', status: 'failed', message: 'Formal writer refused the destination.' },
+    ] } });
+    expect(formalRequest.mock.calls.filter(([command]) => command.name === 'export.start')).toHaveLength(3);
   } finally {
     close();
     await rm(dir, { recursive: true, force: true });
@@ -293,4 +407,81 @@ it('binds a project recording through the authenticated CLI, real renderer dispa
     close();
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+it('packages a multi-shot storyboard only from formal receipts at the requested revision', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-live-storyboard-'));
+  const cli = path.resolve('scripts/panda-live.cjs');
+  const projectId = IDS.project;
+  const shotIds = [IDS.shot, 'e778b11d-8746-4075-84dc-a77d2a8af64a'];
+  const pngPath = path.join(dir, 'verified.png');
+  await writeFile(pngPath, Buffer.from('89504e470d0a1a0a', 'hex'));
+  const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+  const senderFrame = { routingId: 14 };
+  const sender = { id: 21, mainFrame: senderFrame, isLoadingMainFrame: () => false,
+    send: (_channel: string, raw: unknown) => {
+      const request = DesktopAutomationRendererRequestSchema.parse(raw);
+      expect(request.command).toMatchObject({ name: 'query', target: { kind: 'project' } });
+      ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, {
+        requestId: request.requestId, result: { ok: true, data: {
+          session: { sessionId: request.sessionId, projectId, instanceId: 3 }, project: { root: dir }, revision: 10,
+          desktopAvailability: { hasProject: true, dirty: false, paused: false, busy: false,
+            navigationBlocked: false, lifecycleAvailable: true, visualAvailable: true },
+        } },
+      });
+    },
+  };
+  const frameObservation = {
+    has: () => false, inspect: vi.fn(), whenSettled: () => undefined,
+    request: vi.fn((request: import('../../src/shared/desktop-automation-api').DesktopFrameObservationCommand) => ({
+      ok: true as const, data: { status: 'completed', jobId: request.jobId, shotId: request.shotId, snapshotId: 'frozen',
+        projectId, instanceId: 3, revision: 10, outputPath: dir,
+        frames: [{ path: pngPath, frameIndex: 12, shotTimeMs: 500, state: { camera: null } }],
+        milestones: [{ timeMs: 500, reasons: ['dialogue-start'] }],
+      },
+    })),
+  };
+  const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, userData: dir, cliFile: cli,
+    appVersion: 'test', frameObservation, getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow });
+  try {
+    const run = async (...args: string[]) => JSON.parse((await exec(process.execPath,
+      [cli, '--session-dir', dir, ...args])).stdout);
+    expect(await run('help', 'observe.storyboard')).toMatchObject({ ok: true, data: { requiresImageDir: true } });
+    const info = await run('session.info');
+    const session = { sessionId: info.data.sessionId, projectId, instanceId: 3 };
+    const storyboard = await run('--image-dir', dir, 'observe.storyboard', JSON.stringify({ session, expectedRevision: 10, shotIds }));
+    expect(storyboard).toMatchObject({ ok: true, data: { frameCount: 2, allSucceeded: true } });
+    expect(frameObservation.request.mock.calls.map(([request]) => [request.shotId, request.expectedRevision, request.samples]))
+      .toEqual(shotIds.map(id => [id, 10, { kind: 'milestones', limit: 4 }]));
+    expect(await readFile(storyboard.data.indexPath, 'utf8')).toContain('dialogue-start');
+    const manifest = JSON.parse(await readFile(storyboard.data.manifestPath, 'utf8'));
+    expect(manifest.shots).toMatchObject(shotIds.map(shotId => ({
+      shotId, snapshotId: 'frozen', frames: [{ shotTimeMs: 500, state: { camera: null } }],
+    })));
+    expect(await readFile(path.join(path.dirname(storyboard.data.indexPath), 'frame-1.png')))
+      .toEqual(await readFile(pngPath));
+    const scopedInput = { session, expectedRevision: 10, shotIds: [shotIds[1]], frameIndexesByShot: { [shotIds[1]!]: [12] } };
+    const scoped = await run('--image-dir', dir, 'observe.storyboard', JSON.stringify(scopedInput));
+    expect(scoped).toMatchObject({ ok: true, data: { frameCount: 1, allSucceeded: true } });
+    expect(frameObservation.request).toHaveBeenLastCalledWith(expect.objectContaining({
+      shotId: shotIds[1], expectedRevision: 10, samples: { kind: 'frames', frameIndexes: [12] },
+    }), expect.any(String));
+    expect(JSON.parse(await readFile(scoped.data.manifestPath, 'utf8')).shots).toMatchObject([{
+      shotId: shotIds[1], samples: { kind: 'frames', frameIndexes: [12] }, frames: [{ frameIndex: 12 }],
+    }]);
+    const invalid = await run('--image-dir', dir, 'observe.storyboard', JSON.stringify({
+      ...scopedInput, frameIndexesByShot: { [shotIds[0]!]: [12] },
+    })).catch(error => JSON.parse(error.stdout));
+    expect(invalid).toMatchObject({ ok: false, code: 'CLI_ERROR' });
+    const mismatched = await run('--image-dir', dir, 'observe.storyboard', JSON.stringify({
+      ...scopedInput, frameIndexesByShot: { [shotIds[1]!]: [11] },
+    })).catch(error => JSON.parse(error.stdout));
+    expect(mismatched).toMatchObject({ ok: true, data: { frameCount: 0, allSucceeded: false } });
+    const stale = await run('--image-dir', dir, 'observe.storyboard', JSON.stringify({ session, expectedRevision: 9, shotIds }))
+      .catch(error => JSON.parse(error.stdout));
+    expect(stale).toMatchObject({ ok: true, data: { frameCount: 0, allSucceeded: false } });
+    expect(frameObservation.request).toHaveBeenCalledTimes(4);
+    expect(JSON.parse(await readFile(stale.data.manifestPath, 'utf8')).shots)
+      .toMatchObject([{ status: 'failed', code: 'REVISION_CONFLICT' }, { status: 'not-started' }]);
+  } finally { close(); await rm(dir, { recursive: true, force: true }); }
 });

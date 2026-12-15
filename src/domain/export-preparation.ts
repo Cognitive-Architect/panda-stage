@@ -328,7 +328,9 @@ function addShotVisualAssets(
   }
 
   for (const { dialogue, voice } of voices) {
-    if (!voice || dialogue.autoSpeechDisabled) continue;
+    const mouthTiming = voice ??
+      (!dialogue.audioClipId && dialogue.audioDurationMode ? dialogue : undefined);
+    if (!mouthTiming || dialogue.autoSpeechDisabled) continue;
     const speaker = resolveDialogueSpeakerLayer(shot, dialogue);
     if (!speaker || (outputLayerId && speaker.id !== outputLayerId)) continue;
     const character = resolveLayerCharacter(project, speaker);
@@ -337,7 +339,7 @@ function addShotVisualAssets(
       (character.mode === 'adaptive-parts' && !character.faceBinding) ||
       (listCharacterTalkingSources(character).length === 0 && !character.mouthOpenAssetId && !character.mouthOpenVisualSource)
     ) continue;
-    for (const { animationId } of listCharacterTalkingSources(character)) {
+    for (const { animationId } of voice ? listCharacterTalkingSources(character) : []) {
       const talking = findTalkingAnimation(project, animationId);
       if (!talking) continue;
       for (const assetId of listTalkingAnimationImageIds(talking)) {
@@ -348,7 +350,7 @@ function addShotVisualAssets(
     const visibleDuringMouthOpen = characterVisibleDuringMouthOpen(
       project,
       shot,
-      voice,
+      mouthTiming,
       speaker.id,
     );
     if (!visibleDuringMouthOpen) continue;

@@ -1396,6 +1396,16 @@ describe('DL-01 export preparation domain rules', () => {
     );
     expect(mediaIds).not.toContain(IDS.assetChar2);
 
+    const timedSilent = ProjectSchema.parse({
+      ...project,
+      shots: project.shots.map(shot => ({ ...shot, audioClips: [], dialogues: shot.dialogues.map(line => {
+        const { audioClipId: _audioClipId, ...rest } = line;
+        void _audioClipId;
+        return { ...rest, audioDurationMode: 'manual' };
+      }) })),
+    });
+    expect(collectExportPreparationMedia(timedSilent).map(({ asset }) => asset.id)).toContain(mouthAssetId);
+
     const longAudioProject = ProjectSchema.parse({
       ...project,
       assets: project.assets.map((asset) =>
