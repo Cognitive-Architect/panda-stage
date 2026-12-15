@@ -441,4 +441,175 @@ describe('Project AutoRig Full Disk Lifecycle Integration (V1–V5 + Save/Reopen
       .map((p) => ({ partId: p.partId, assetId: p.assetId, drawOrder: p.drawOrder }));
     expect(otherPartsAfter).toEqual(otherPartsBefore);
   }, 30_000);
+
+  it('R020 + R021: isolates stale runGeneration cancellation/retry races and preserves manual part restTransform & bitmapSkin UVs on single-part replace', async () => {
+    const parent = await makeTempDir('panda-autorig-r020-r021-');
+    const projectService = new ProjectService();
+    const created = await projectService.createAt(parent, 'R020 R021 Test', { name: 'R020 R021 Test' });
+    let currentProj = created.project;
+    let currentRev = 0;
+
+    const importer = new AssetImportService({
+      projectService,
+      getCurrentProjectSnapshot: () => ({ project: currentProj, revision: currentRev }),
+    });
+
+    const heroPngPath = path.join(parent, 'hero-r20.png');
+    await writeFile(heroPngPath, makeSyntheticCharacterPng(240, 320, true));
+    const imported = await importer.importCandidates({
+      projectRoot: created.projectRoot,
+      project: currentProj,
+      baseRevision: currentRev,
+      candidates: [{ sourcePath: heroPngPath, declaredMimeType: 'image/png' }],
+    });
+    currentProj = imported.project;
+    currentRev = imported.savedRevision;
+    const sourceAssetId = imported.results[0]!.asset!.id;
+
+    // --- R020: Deterministic generation isolation test ---
+    // Stall Gen 1 inside `decoding`, cancel + retry (starting Gen 2), let Gen 2 finish `completed`,
+    // then release Gen 1 (throwing a late error) and verify Gen 2's completed state is NEVER polluted!
+    let releaseGen1!: () => void;
+    let gen1Entered!: () => void;
+    const gen1EnteredPromise = new Promise<void>((r) => { gen1Entered = r; });
+    const gen1Gate = new Promise<void>((r) => { releaseGen1 = r; });
+
+    const jobService = new AutoRigJobService({
+      disableWorkerThreads: true,
+      testHookBeforePhase: async (phase, _draftId, runGen) => {
+        if (runGen === 1 && phase === 'decoding') {
+          gen1Entered();
+          await gen1Gate;
+          throw new Error('LATE_STALE_GEN1_FAILURE');
+        }
+      },
+    });
+
+    const gen1Start = jobService.startImageRigJob({
+      project: currentProj,
+      projectRoot: created.projectRoot,
+      sourceAssetId,
+      expectedRevision: currentRev,
+      options: { includeSplitPreview: true, splitOptions: { enableInpainting: true } },
+    });
+    expect(gen1Start.runGeneration).toBe(1);
+    await gen1EnteredPromise;
+
+    // Cancel Gen 1 while still blocked in decoding, then immediately retry on SAME draftId -> Gen 2!
+    const cancel1 = jobService.cancelJob(gen1Start.draftId);
+    expect(cancel1.cancelled).toBe(true);
+    const gen2Start = jobService.retryImageRigJob(gen1Start.draftId, currentProj);
+    expect(gen2Start.draftId).toBe(gen1Start.draftId);
+    expect(gen2Start.runGeneration).toBe(2);
+
+    const gen2Completed = await jobService.waitForDraft(gen2Start.draftId);
+    expect(gen2Completed.status).toBe('completed');
+    expect(gen2Completed.runGeneration).toBe(2);
+    expect(gen2Completed.plannedBones.length).toBeGreaterThanOrEqual(12);
+
+    // Now release stale Gen 1 (which throws LATE_STALE_GEN1_FAILURE!) and let microtasks flush
+    releaseGen1();
+    await new Promise((r) => setTimeout(r, 30));
+
+    const draftAfterLateGen1 = jobService.getDraft(gen1Start.draftId)!;
+    expect(draftAfterLateGen1.status).toBe('completed');
+    expect(draftAfterLateGen1.runGeneration).toBe(2);
+    expect(draftAfterLateGen1.error).toBeUndefined();
+    expect(draftAfterLateGen1.plannedBones.length).toBe(gen2Completed.plannedBones.length);
+
+    // --- R021: Single-part replace preserves manual assembly translation/rotation & bitmapSkin ---
+    const splitCommit = await jobService.materializeSplitDraft({
+      draftId: gen1Start.draftId,
+      project: currentProj,
+      projectRoot: created.projectRoot,
+      baseRevision: currentRev,
+      assetImportService: importer,
+      characterName: 'R021 手调装配角色',
+      bindSkeleton: true,
+      operationId: 'op-r021-split',
+    });
+    currentProj = splitCommit.project;
+    currentRev = splitCommit.savedRevision;
+
+    const splitChar = currentProj.characters.find((c) => c.id === splitCommit.characterId) as AdaptivePartsCharacter;
+    const armSlot = 'upperArm.R' as const;
+    const armBone = splitChar.bones?.find((b) => b.semanticSlot === armSlot);
+    const armPart = splitChar.parts.find((p) => p.partId === armBone?.partId) ?? splitChar.parts[0]!;
+
+    // Simulate user manually translating (+35, -22) AND rotating (+25 deg) the arm part in assembly!
+    const rad = (25 * Math.PI) / 180;
+    const cos = Math.cos(rad);
+    const sin = Math.sin(rad);
+    const manualRest = {
+      a: cos,
+      b: sin,
+      c: -sin,
+      d: cos,
+      tx: armPart.restTransform.tx + 35,
+      ty: armPart.restTransform.ty - 22,
+    };
+    currentProj = {
+      ...currentProj,
+      characters: currentProj.characters.map((c) =>
+        c.id !== splitChar.id || c.mode !== 'adaptive-parts'
+          ? c
+          : {
+              ...c,
+              parts: c.parts.map((p) => (p.partId === armPart.partId ? { ...p, restTransform: manualRest } : p)),
+            },
+      ),
+    };
+    // Also attach a bitmapSkin on this part so we verify UV/weight/topology preservation!
+    const skinGen = await jobService.generateAndAttachBitmapSkin({
+      project: currentProj,
+      projectRoot: created.projectRoot,
+      characterId: splitChar.id,
+      partId: armPart.partId,
+    });
+    currentProj = skinGen.project;
+    const skinBefore = (currentProj.characters.find((c) => c.id === splitChar.id) as AdaptivePartsCharacter).bitmapSkins!.find(
+      (s) => s.partId === armPart.partId,
+    )!;
+
+    await projectService.save(created.projectRoot, currentProj, currentRev + 1);
+    currentRev += 1;
+
+    // Now regenerate & replace ONLY this arm part with larger underlap (changing crop dimensions!)
+    const replaced = await jobService.regenerateAndReplaceSplitPart({
+      draftId: gen1Start.draftId,
+      project: currentProj,
+      projectRoot: created.projectRoot,
+      baseRevision: currentRev,
+      assetImportService: importer,
+      characterId: splitChar.id,
+      partId: armPart.partId,
+      slot: armSlot,
+      splitOptions: { enableInpainting: true, underlapRadiusPx: 10 },
+      operationId: 'op-r021-replace-manual-arm',
+    });
+    currentProj = replaced.project;
+    currentRev = replaced.savedRevision;
+
+    // Cold reopen from disk & verify manual rotation/translation AND bitmapSkin weights/topology survived!
+    const reopened = await projectService.open(created.projectRoot);
+    const reopenedChar = reopened.project.characters.find((c) => c.id === splitChar.id) as AdaptivePartsCharacter;
+    const reopenedArm = reopenedChar.parts.find((p) => p.partId === armPart.partId)!;
+    // Rotation components (a=cos25, b=sin25) MUST be preserved, NOT reset to identity (1, 0)!
+    expect(reopenedArm.restTransform.a).toBeCloseTo(cos, 3);
+    expect(reopenedArm.restTransform.b).toBeCloseTo(sin, 3);
+    expect(reopenedArm.restTransform.c).toBeCloseTo(-sin, 3);
+    expect(reopenedArm.restTransform.d).toBeCloseTo(cos, 3);
+    // Skin topology, vertex count & boneWeights MUST survive intact with finite clamped UVs!
+    const skinAfter = reopenedChar.bitmapSkins?.find((s) => s.partId === armPart.partId);
+    expect(skinAfter).toBeDefined();
+    expect(skinAfter!.vertices.length).toBe(skinBefore.vertices.length);
+    expect(skinAfter!.triangles.length).toBe(skinBefore.triangles.length);
+    expect(skinAfter!.weights).toEqual(skinBefore.weights);
+    for (const v of skinAfter!.vertices) {
+      expect(v.u).toBeGreaterThanOrEqual(0);
+      expect(v.u).toBeLessThanOrEqual(1);
+      expect(v.v).toBeGreaterThanOrEqual(0);
+      expect(v.v).toBeLessThanOrEqual(1);
+    }
+  }, 30_000);
 });

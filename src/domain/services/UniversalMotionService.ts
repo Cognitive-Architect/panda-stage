@@ -716,19 +716,115 @@ export function applyUniversalMotionRetarget(
         const existingTrack = nextTracks[existingIdx]!;
         const preVal = preAnchorTime !== null ? evaluateAnimationTrackAtTime(existingTrack, preAnchorTime) : null;
         const postVal = postAnchorTime !== null ? evaluateAnimationTrackAtTime(existingTrack, postAnchorTime) : null;
-        // Keep ALL existing keys strictly OUTSIDE [startMs, effectiveEndMs] untouched!
+
+        // R018: Preserve exact evaluated curve OUTSIDE [startMs, effectiveEndMs], even when a
+        // non-linear easing / cubic-bezier segment straddles the start or end bake boundary!
         const mergedMap = new Map<number, AnimationKey>();
         for (const k of existingTrack.keys) {
           if (k.timeMs < options.startMs || k.timeMs > effectiveEndMs) {
             mergedMap.set(k.timeMs, k);
           }
         }
-        if (preAnchorTime !== null && preVal !== null && !mergedMap.has(preAnchorTime)) {
-          mergedMap.set(preAnchorTime, { timeMs: preAnchorTime, value: preVal, interpolationToNext: 'linear' });
+
+        const sampleOutsideNonlinearSpan = (spanStartMs: number, spanEndMs: number, includeEndKey: boolean): void => {
+          if (spanEndMs <= spanStartMs) return;
+          const fStart = Math.ceil((spanStartMs * TIMELINE_FPS) / 1000);
+          const fEnd = Math.floor((spanEndMs * TIMELINE_FPS) / 1000);
+          const times = new Set<number>([spanStartMs]);
+          if (includeEndKey) times.add(spanEndMs);
+          for (let f = fStart; f <= fEnd; f += 1) {
+            const t = frameTimeMs(f);
+            if (t >= spanStartMs && t <= spanEndMs && (includeEndKey || t < spanEndMs)) {
+              times.add(t);
+            }
+          }
+          const orderedTimes = [...times].sort((a, b) => a - b);
+          const rawSamples = orderedTimes.map((t) => ({
+            timeMs: t,
+            value: evaluateAnimationTrackAtTime(existingTrack, t),
+          }));
+          // Adaptive thinning (epsilon = 0.02) preserves exact non-linear curve evaluation
+          // across every frame while emitting minimal native AnimationKeys.
+          const kept: { timeMs: number; value: number }[] = [];
+          for (let i = 0; i < rawSamples.length; i += 1) {
+            const cur = rawSamples[i]!;
+            if (i === 0 || i === rawSamples.length - 1) {
+              kept.push(cur);
+              continue;
+            }
+            const prev = kept[kept.length - 1]!;
+            const next = rawSamples[i + 1]!;
+            const ratio = (cur.timeMs - prev.timeMs) / Math.max(1, next.timeMs - prev.timeMs);
+            const interp = prev.value + (next.value - prev.value) * ratio;
+            if (Math.abs(cur.value - interp) > 0.02) {
+              kept.push(cur);
+            }
+          }
+          for (const pt of kept) {
+            mergedMap.set(pt.timeMs, {
+              timeMs: pt.timeMs,
+              value: pt.value,
+              interpolationToNext: 'linear',
+            });
+          }
+        };
+
+        // Check left straddling segment: last key strictly before options.startMs and the key right after it
+        let leftSegIdx = -1;
+        for (let i = 0; i < existingTrack.keys.length; i += 1) {
+          if (existingTrack.keys[i]!.timeMs < options.startMs) leftSegIdx = i;
         }
-        if (postAnchorTime !== null && postVal !== null && !mergedMap.has(postAnchorTime)) {
-          mergedMap.set(postAnchorTime, { timeMs: postAnchorTime, value: postVal, interpolationToNext: 'linear' });
+        const leftKey = leftSegIdx >= 0 ? existingTrack.keys[leftSegIdx] : undefined;
+        const leftNextKey = leftSegIdx >= 0 ? existingTrack.keys[leftSegIdx + 1] : undefined;
+        const leftStraddles = Boolean(leftKey && leftNextKey && leftNextKey.timeMs >= options.startMs);
+        const leftIsNonLinear = Boolean(
+          leftStraddles &&
+          leftKey &&
+          ((leftKey.interpolationToNext !== 'linear' && leftKey.interpolationToNext !== 'step') || leftKey.curveToNext),
+        );
+
+        if (preAnchorTime !== null && preVal !== null) {
+          if (leftIsNonLinear && leftKey && preAnchorTime > leftKey.timeMs) {
+            sampleOutsideNonlinearSpan(leftKey.timeMs, preAnchorTime, true);
+          } else if (!mergedMap.has(preAnchorTime)) {
+            mergedMap.set(preAnchorTime, {
+              timeMs: preAnchorTime,
+              value: preVal,
+              interpolationToNext: leftStraddles && leftKey?.interpolationToNext === 'step' ? 'step' : 'linear',
+            });
+          }
         }
+
+        // Check right straddling segment: last key <= effectiveEndMs and first key > effectiveEndMs
+        let rightNextIdx = -1;
+        for (let i = 0; i < existingTrack.keys.length; i += 1) {
+          if (existingTrack.keys[i]!.timeMs > effectiveEndMs) {
+            rightNextIdx = i;
+            break;
+          }
+        }
+        const rightPrevKey = rightNextIdx > 0 ? existingTrack.keys[rightNextIdx - 1] : undefined;
+        const rightNextKey = rightNextIdx >= 0 ? existingTrack.keys[rightNextIdx] : undefined;
+        const rightStraddles = Boolean(rightPrevKey && rightNextKey && rightPrevKey.timeMs <= effectiveEndMs);
+        const rightIsNonLinear = Boolean(
+          rightStraddles &&
+          rightPrevKey &&
+          ((rightPrevKey.interpolationToNext !== 'linear' && rightPrevKey.interpolationToNext !== 'step') || rightPrevKey.curveToNext),
+        );
+
+        if (postAnchorTime !== null && postVal !== null) {
+          if (rightIsNonLinear && rightNextKey && rightNextKey.timeMs > postAnchorTime) {
+            // Preserve exact non-linear tail from postAnchorTime up to rightNextKey (keeping rightNextKey untouched!)
+            sampleOutsideNonlinearSpan(postAnchorTime, rightNextKey.timeMs, false);
+          } else if (!mergedMap.has(postAnchorTime)) {
+            mergedMap.set(postAnchorTime, {
+              timeMs: postAnchorTime,
+              value: postVal,
+              interpolationToNext: rightStraddles && rightPrevKey?.interpolationToNext === 'step' ? 'step' : 'linear',
+            });
+          }
+        }
+
         for (const rk of rangeKeys) {
           mergedMap.set(rk.timeMs, rk);
         }

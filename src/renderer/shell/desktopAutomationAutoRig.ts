@@ -4,17 +4,13 @@ import {
   batchRetargetUniversalMotion,
   captureUniversalMotion,
   CharacterBitmapSkinService,
-  convertSingleImageCharacterToAdaptiveParts,
   deleteUniversalMotion,
   listAllUniversalMotions,
-  mergePlannedBonesWithExistingSkeleton,
   planPartAutoRig,
   planUniversalMotionRetarget,
   ProjectSchema,
   resolveCharacterSemanticBoneSlots,
   suggestLoosePartsTemplateLayout,
-  type AdaptivePartsCharacter,
-  type AutoRigPlannedBone,
   type Project,
 } from '../../domain';
 import type { DesktopAutomationRendererRequest, DesktopAutomationResult } from '../../shared/desktop-automation-api';
@@ -337,7 +333,9 @@ export async function runDesktopAutoRigCommand(
             ...(op.partSlotOverrides ? { partSlotOverrides: op.partSlotOverrides } : {}),
             ...(op.jointOverrides ? { jointOverrides: op.jointOverrides } : {}),
           });
-          const applied = applyAutoRigPlan(project, op.characterId, plan.bones);
+          const applied = applyAutoRigPlan(project, op.characterId, plan.bones, {
+            preserveExistingBindPose: op.mode !== 'rebind',
+          });
           return {
             project: applied.project,
             label: '应用拆件自动绑定',
@@ -391,41 +389,70 @@ export async function runDesktopAutoRigCommand(
             },
           };
         }
-        // Apply onto live project inside editProjectWithResult (never blindly replacing a diverged snapshot!)
+        // R015: Consume the EXACT single-allocated Character (with its exact primaryPartId,
+        // boneIds, bindPose, and bitmapSkins) computed by Main — NEVER re-run applyAutoRigPlan
+        // in Renderer and allocate duplicate UUIDs!
         const change = editorProjectStore.editProjectWithResult((latestProject) => {
-          let nextProj = latestProject;
-          const existingChar = nextProj.characters.find((c) => c.id === applied.characterId);
-          if (!existingChar) {
-            // New character was created from source image: insert cleanly from Main result
-            const createdChar = applied.project.characters.find((c) => c.id === applied.characterId);
-            const createdVoice = createdChar
-              ? applied.project.voiceProfiles.find((vp) => vp.id === createdChar.defaultVoiceProfileId)
-              : undefined;
-            if (!createdChar) {
-              throw new Error('未能定位新创建的角色记录。');
-            }
-            nextProj = ProjectSchema.parse({
-              ...nextProj,
-              updatedAt: new Date().toISOString(),
-              voiceProfiles: createdVoice && !nextProj.voiceProfiles.some((vp) => vp.id === createdVoice.id)
-                ? [...nextProj.voiceProfiles, createdVoice]
-                : nextProj.voiceProfiles,
-              characters: [...nextProj.characters, createdChar],
-            });
-          } else {
-            const converted = convertSingleImageCharacterToAdaptiveParts(nextProj, applied.characterId);
-            nextProj = converted.project;
-            const targetChar = nextProj.characters.find((c) => c.id === applied.characterId) as AdaptivePartsCharacter;
-            const merged = mergePlannedBonesWithExistingSkeleton(
-              targetChar,
-              applied.plannedBones as unknown as AutoRigPlannedBone[],
-              applied.mode,
-            );
-            nextProj = applyAutoRigPlan(nextProj, applied.characterId, merged.bones).project;
-            if (applied.generatedSkin) {
-              nextProj = bitmapSkinService.attachSkin(nextProj, applied.characterId, applied.generatedSkin);
-            }
+          const targetUpdatedChar = applied.project.characters.find((c) => c.id === applied.characterId);
+          if (!targetUpdatedChar) {
+            throw new Error('未能定位自动绑定提交的目标角色记录。');
           }
+          const existingChar = latestProject.characters.find((c) => c.id === applied.characterId);
+          const createdVoice = applied.project.voiceProfiles.find(
+            (vp) => vp.id === targetUpdatedChar.defaultVoiceProfileId,
+          );
+          const nextVoiceProfiles =
+            createdVoice && !latestProject.voiceProfiles.some((vp) => vp.id === createdVoice.id)
+              ? [...latestProject.voiceProfiles, createdVoice]
+              : latestProject.voiceProfiles;
+          const nextCharacters = existingChar
+            ? latestProject.characters.map((c) => (c.id === applied.characterId ? targetUpdatedChar : c))
+            : [...latestProject.characters, targetUpdatedChar];
+
+          // When rebind pruned dangling actions on this character, mirror the pruned timeline events
+          // on shots referencing this character while preserving all other shots/layers untouched.
+          const validActionIds = new Set(
+            targetUpdatedChar.mode === 'adaptive-parts'
+              ? (targetUpdatedChar.actions ?? []).map((a) => a.id)
+              : [],
+          );
+          const validBoneIds = new Set(
+            targetUpdatedChar.mode === 'adaptive-parts'
+              ? (targetUpdatedChar.bones ?? []).map((b) => b.id)
+              : [],
+          );
+          const nextShots =
+            applied.mode === 'rebind' && existingChar
+              ? latestProject.shots.map((shot) => {
+                  const charLayerIds = new Set(
+                    shot.layers
+                      .filter((l) => l.source.kind === 'character' && l.source.characterId === applied.characterId)
+                      .map((l) => l.id),
+                  );
+                  if (charLayerIds.size === 0 || !shot.timelineEvents?.length) return shot;
+                  const nextEvents = shot.timelineEvents.flatMap((ev) => {
+                    if (ev.type !== 'character-action' || !charLayerIds.has(ev.layerId)) return [ev];
+                    if (!validActionIds.has(ev.actionId)) return [];
+                    if (!ev.mask?.boneIds) return [ev];
+                    const keptMaskBones = ev.mask.boneIds.filter((id) => validBoneIds.has(id));
+                    return [
+                      {
+                        ...ev,
+                        mask: keptMaskBones.length > 0 ? { ...ev.mask, boneIds: keptMaskBones } : undefined,
+                      },
+                    ];
+                  });
+                  return { ...shot, timelineEvents: nextEvents };
+                })
+              : latestProject.shots;
+
+          const nextProj = ProjectSchema.parse({
+            ...latestProject,
+            updatedAt: new Date().toISOString(),
+            voiceProfiles: nextVoiceProfiles,
+            characters: nextCharacters,
+            shots: nextShots,
+          });
           return {
             project: nextProj,
             label: '应用图片自动骨骼绑定',

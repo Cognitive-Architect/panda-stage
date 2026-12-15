@@ -1073,45 +1073,67 @@ export function mergePlannedBonesWithExistingSkeleton(
 ): {
   readonly bones: AutoRigPlannedBone[];
   readonly reusedBoneIds: readonly string[];
+  readonly warnings: readonly string[];
 } {
   const existingBones = character.bones ?? [];
   if (existingBones.length === 0) {
     return {
       bones: recomputePlannedBonesHierarchy(incomingBones),
       reusedBoneIds: [],
+      warnings: [],
     };
   }
 
   const slotMap = resolveCharacterSemanticBoneSlots(character);
   const existingBySlot = new Map<CharacterSemanticSlot, CharacterBone>();
+  const existingSlotCounts = new Map<CharacterSemanticSlot, number>();
   for (const bone of existingBones) {
     const slot = bone.semanticSlot ?? slotMap.get(bone.id)?.slot;
-    if (slot && !existingBySlot.has(slot)) {
-      existingBySlot.set(slot, bone);
+    if (slot) {
+      existingSlotCounts.set(slot, (existingSlotCounts.get(slot) ?? 0) + 1);
+      if (!existingBySlot.has(slot)) {
+        existingBySlot.set(slot, bone);
+      }
     }
   }
+  const duplicateExistingSlots = new Set<CharacterSemanticSlot>(
+    [...existingSlotCounts.entries()].filter(([, count]) => count > 1).map(([slot]) => slot),
+  );
 
   const tree = resolveCharacterBoneTree(character);
   const existingRestWorld = tree.ok
     ? characterBoneWorldRestTransforms(tree)
     : new Map<string, AffineMatrix2D>();
+  // R017: Always key existing bones by stable unique Bone ID (`existing:${bone.id}`), NEVER
+  // by semantic slot alone, so duplicate semantic slots never collide or drop existing bones!
   const existingKeyByBoneId = new Map<string, string>();
   for (const bone of existingBones) {
-    const slot = bone.semanticSlot ?? slotMap.get(bone.id)?.slot;
-    existingKeyByBoneId.set(bone.id, slot ?? `existing:${bone.id}`);
+    existingKeyByBoneId.set(bone.id, `existing:${bone.id}`);
   }
 
   const reusedBoneIds: string[] = [];
+  const warnings: string[] = [];
+  if (duplicateExistingSlots.size > 0) {
+    warnings.push(
+      `检测到重复语义槽位骨骼（${[...duplicateExistingSlots].map((s) => semanticSlotLabel(s)).join('、')}），已全部按原 Bone ID 保留，未自动覆盖。`,
+    );
+  }
 
   if (mode === 'rebind') {
+    const usedExistingIds = new Set<string>();
     const matched = incomingBones.map((bone) => {
       if (bone.existingBoneId) {
         reusedBoneIds.push(bone.existingBoneId);
+        usedExistingIds.add(bone.existingBoneId);
         return bone;
       }
-      const existing = bone.semanticSlot ? existingBySlot.get(bone.semanticSlot) : undefined;
-      if (!existing) return bone;
+      const existing =
+        bone.semanticSlot && !duplicateExistingSlots.has(bone.semanticSlot)
+          ? existingBySlot.get(bone.semanticSlot)
+          : undefined;
+      if (!existing || usedExistingIds.has(existing.id)) return bone;
       reusedBoneIds.push(existing.id);
+      usedExistingIds.add(existing.id);
       return {
         ...bone,
         existingBoneId: existing.id,
@@ -1123,11 +1145,12 @@ export function mergePlannedBonesWithExistingSkeleton(
     return {
       bones: recomputePlannedBonesHierarchy(matched),
       reusedBoneIds,
+      warnings,
     };
   }
 
   // Default `supplement` mode: keep EVERY existing bone (exact ID, geometry, partId, limits),
-  // updating only joints explicitly edited as `status: 'manual'` in the incoming draft,
+  // updating only unambiguous joints explicitly edited as `status: 'manual'` in the incoming draft,
   // and append only genuinely missing semantic slots wired onto existing ancestors!
   const incomingBySlot = new Map<CharacterSemanticSlot, AutoRigPlannedBone>();
   for (const bone of incomingBones) {
@@ -1148,12 +1171,16 @@ export function mergePlannedBonesWithExistingSkeleton(
     const len = bone.length ?? 24;
     const worldHead = { x: rw.tx, y: rw.ty };
     const worldTail = { x: rw.tx + rw.a * len, y: rw.ty + rw.b * len };
-    const manualIncoming = slot ? incomingBySlot.get(slot) : undefined;
+    // Never auto-override ambiguous duplicate-slot bones with incoming edits
+    const isAmbiguousDuplicate = Boolean(slot && duplicateExistingSlots.has(slot));
+    const manualIncoming = slot && !isAmbiguousDuplicate ? incomingBySlot.get(slot) : undefined;
     const applyManualOverride = manualIncoming?.status === 'manual';
 
     if (slot) {
       usedSlots.add(slot);
-      keyBySlot.set(slot, key);
+      if (!keyBySlot.has(slot)) {
+        keyBySlot.set(slot, key);
+      }
     }
     reusedBoneIds.push(bone.id);
 
@@ -1209,6 +1236,7 @@ export function mergePlannedBonesWithExistingSkeleton(
   return {
     bones: recomputePlannedBonesHierarchy(merged),
     reusedBoneIds,
+    warnings,
   };
 }
 
@@ -1233,6 +1261,8 @@ export function applyAutoRigPlan(
   options: {
     readonly createId?: () => string;
     readonly saveBindPose?: boolean;
+    /** R017: When true (default), preserves existing independent `bindPose[boneId]` for preserved bones and only initializes missing/new bones. */
+    readonly preserveExistingBindPose?: boolean;
   } = {},
 ): ApplyAutoRigPlanResult {
   const createId = options.createId ?? (() => crypto.randomUUID());
@@ -1312,9 +1342,20 @@ export function applyAutoRigPlan(
   }
 
   const finalBoneIds = new Set(finalBones.map((b) => b.id));
+  const preservedUneditedIds = new Set(
+    activePlanned
+      .filter((p) => p.preserved && p.status !== 'manual')
+      .map((p) => boneIdByKey[p.key]!),
+  );
+  const preserveExistingBindPose = options.preserveExistingBindPose !== false;
   const nextBindPose: Record<string, CharacterBoneRestLocal> = { ...(character.bindPose ?? {}) };
   if (options.saveBindPose !== false) {
     for (const bone of finalBones) {
+      // R017: Preserve original independent bindPose on preserved bones during supplement;
+      // initialize bindPose only for missing/newly added bones or explicit rebind/manual edits!
+      if (preserveExistingBindPose && nextBindPose[bone.id] && preservedUneditedIds.has(bone.id)) {
+        continue;
+      }
       nextBindPose[bone.id] = { ...bone.restLocal };
     }
   }

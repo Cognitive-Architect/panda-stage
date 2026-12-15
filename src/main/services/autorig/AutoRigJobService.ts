@@ -1,7 +1,13 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { readFile, unlink } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { Worker } from 'node:worker_threads';
+import {
+  invertAffineMatrix,
+  multiplyAffineMatrices,
+} from '../../../shared/affine-matrix';
 import {
   AdaptivePartsCharacterSchema,
   ProjectSchema,
@@ -43,7 +49,8 @@ import {
 import { CharacterBitmapSkinService } from '../../../domain/services/CharacterBitmapSkinService';
 import type { CharacterSemanticSlot } from '../../../domain/character-semantic-slots';
 import { decodeImageFileToRgba, writeRgbaToPngFile, type RgbaImageData } from './RgbaImageCodec';
-import { LocalOnnxRuntimeService, type LocalModelStatus } from './LocalOnnxRuntimeService';
+import { LocalOnnxRuntimeService, type LocalModelStatus, type OnnxPoseCropBounds } from './LocalOnnxRuntimeService';
+import type { AutoRigWorkerTask } from './AutoRigComputeWorker';
 import type { AssetImportCompletion, AssetImportService } from '../AssetImportService';
 
 /**
@@ -78,10 +85,15 @@ export interface AutoRigDraftRecord {
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly sourceAssetId?: string;
+  /** R016: Recorded source image identity at prepare time so in-place asset replacement invalidates stale drafts */
+  readonly sourceAssetSha256?: string;
+  readonly sourceAssetRelativePath?: string;
+  readonly sourceAssetDimensions?: { readonly width: number; readonly height: number };
   readonly characterId?: string;
   readonly expectedRevision: number;
   readonly status: AutoRigJobStatus;
   readonly progressPhase?: 'queued' | 'decoding' | 'recognizing' | 'splitting' | 'done';
+  readonly runGeneration?: number;
   readonly error?: string;
   /** Stored prepare options so `retryJob` or `personIndex` switch can re-run cleanly */
   readonly prepareOptions?: AutoRigPrepareImageOptions;
@@ -173,18 +185,132 @@ async function sha256OfFile(filePath: string): Promise<string> {
   return createHash('sha256').update(bytes).digest('hex');
 }
 
+export interface AutoRigJobServiceOptions {
+  readonly onnxService?: LocalOnnxRuntimeService;
+  /** Disable OS Worker Thread offloading (e.g. for deterministic test instrumentation). */
+  readonly disableWorkerThreads?: boolean;
+  /** Optional deterministic hook invoked before phases in tests (R020 generation isolation tests). */
+  readonly testHookBeforePhase?: (
+    phase: 'decoding' | 'recognizing' | 'splitting',
+    draftId: string,
+    runGeneration: number,
+  ) => Promise<void>;
+}
+
 export class AutoRigJobService {
   private readonly drafts = new Map<string, AutoRigDraftRecord>();
   private readonly batchJobs = new Map<string, AutoRigBatchJob>();
   private readonly cancelledJobIds = new Set<string>();
+  /** R020: Monotonic per-run execution generation and per-run cancellation / Worker tracking */
+  private nextRunGeneration = 1;
+  private readonly activeRunGenByDraftId = new Map<string, number>();
+  private readonly cancelledRunKeys = new Set<string>();
+  private readonly activeWorkers = new Map<string, Worker>();
   private readonly runningJobPromises = new Map<string, Promise<AutoRigDraftRecord>>();
   private readonly inFlightCommits = new Map<string, Promise<unknown>>();
   private readonly committedReceipts = new Map<string, unknown>();
   private readonly onnxService: LocalOnnxRuntimeService;
   private readonly bitmapSkinService = new CharacterBitmapSkinService();
+  private readonly disableWorkerThreads: boolean;
+  private readonly testHookBeforePhase?: AutoRigJobServiceOptions['testHookBeforePhase'];
 
-  constructor(onnxService?: LocalOnnxRuntimeService) {
-    this.onnxService = onnxService ?? new LocalOnnxRuntimeService();
+  constructor(onnxOrOptions?: LocalOnnxRuntimeService | AutoRigJobServiceOptions) {
+    if (onnxOrOptions instanceof LocalOnnxRuntimeService) {
+      this.onnxService = onnxOrOptions;
+      this.disableWorkerThreads = false;
+    } else {
+      this.onnxService = onnxOrOptions?.onnxService ?? new LocalOnnxRuntimeService();
+      this.disableWorkerThreads = onnxOrOptions?.disableWorkerThreads ?? false;
+      this.testHookBeforePhase = onnxOrOptions?.testHookBeforePhase;
+    }
+  }
+
+  private runKey(draftId: string, runGeneration: number): string {
+    return `${draftId}:${runGeneration}`;
+  }
+
+  private isCurrentRunActive(draftId: string, runGeneration: number): boolean {
+    return (
+      this.activeRunGenByDraftId.get(draftId) === runGeneration &&
+      !this.cancelledRunKeys.has(this.runKey(draftId, runGeneration))
+    );
+  }
+
+  private isRunCancelled(draftId: string, runGeneration: number): boolean {
+    return this.cancelledRunKeys.has(this.runKey(draftId, runGeneration));
+  }
+
+  private updateDraftIfCurrentRun(
+    draftId: string,
+    runGeneration: number,
+    fallback: AutoRigDraftRecord,
+    patch: Partial<AutoRigDraftRecord>,
+  ): AutoRigDraftRecord | null {
+    if (this.activeRunGenByDraftId.get(draftId) !== runGeneration) {
+      return null;
+    }
+    const base = this.drafts.get(draftId) ?? fallback;
+    return this.storeDraft({
+      ...base,
+      ...patch,
+      runGeneration,
+      updatedAt: new Date().toISOString(),
+    });
+  }
+
+  private resolveCompiledWorkerScript(): string | null {
+    if (this.disableWorkerThreads) return null;
+    if (!__filename.endsWith('.js')) return null;
+    const candidate = path.join(__dirname, 'AutoRigComputeWorker.js');
+    return existsSync(candidate) ? candidate : null;
+  }
+
+  private runInWorker<T>(
+    draftId: string,
+    runGeneration: number,
+    task: AutoRigWorkerTask,
+  ): Promise<T> {
+    const workerScript = this.resolveCompiledWorkerScript();
+    if (!workerScript) {
+      throw new Error('WORKER_UNAVAILABLE');
+    }
+    const key = this.runKey(draftId, runGeneration);
+    return new Promise<T>((resolve, reject) => {
+      if (!this.isCurrentRunActive(draftId, runGeneration)) {
+        reject(new Error('AUTORIG_RUN_CANCELLED'));
+        return;
+      }
+      const worker = new Worker(workerScript, { workerData: task });
+      this.activeWorkers.set(key, worker);
+      let settled = false;
+      const finish = (cb: () => void) => {
+        if (settled) return;
+        settled = true;
+        if (this.activeWorkers.get(key) === worker) {
+          this.activeWorkers.delete(key);
+        }
+        cb();
+      };
+      worker.once('message', (msg: { ok: boolean; error?: string } & Record<string, unknown>) => {
+        finish(() => {
+          if (msg?.ok) {
+            resolve(msg as unknown as T);
+          } else {
+            reject(new Error(msg?.error ?? '自动绑定后台计算失败。'));
+          }
+        });
+      });
+      worker.once('error', (err) => {
+        finish(() => reject(err));
+      });
+      worker.once('exit', (code) => {
+        finish(() => {
+          if (code !== 0) {
+            reject(new Error(this.isRunCancelled(draftId, runGeneration) ? 'AUTORIG_RUN_CANCELLED' : `自动绑定后台进程异常退出 (${code})。`));
+          }
+        });
+      });
+    });
   }
 
   async inspectRuntimeStatus(): Promise<LocalModelStatus> {
@@ -199,14 +325,19 @@ export class AutoRigJobService {
     return this.batchJobs.get(jobId) ?? null;
   }
 
-  private isCancelled(jobId: string): boolean {
-    return this.cancelledJobIds.has(jobId);
-  }
-
   cancelJob(jobId: string): { cancelled: boolean; status: AutoRigJobStatus | 'not-found' } {
-    this.cancelledJobIds.add(jobId);
     const draft = this.drafts.get(jobId);
     if (draft) {
+      const currentGen = this.activeRunGenByDraftId.get(jobId);
+      if (currentGen !== undefined) {
+        const rKey = this.runKey(jobId, currentGen);
+        this.cancelledRunKeys.add(rKey);
+        const worker = this.activeWorkers.get(rKey);
+        if (worker) {
+          this.activeWorkers.delete(rKey);
+          void worker.terminate();
+        }
+      }
       if (draft.status === 'queued' || draft.status === 'running') {
         this.drafts.set(jobId, {
           ...draft,
@@ -217,6 +348,7 @@ export class AutoRigJobService {
       }
       return { cancelled: false, status: draft.status };
     }
+    this.cancelledJobIds.add(jobId);
     const batch = this.batchJobs.get(jobId);
     if (batch) {
       if (batch.status === 'queued' || batch.status === 'running') {
@@ -256,8 +388,20 @@ export class AutoRigJobService {
     if (projectRoot && path.resolve(draft.projectRoot) !== path.resolve(projectRoot)) {
       throw new Error('草稿工程路径与当前工程路径不一致，请重新识别。');
     }
-    if (draft.sourceAssetId && !project.assets.some((a) => a.id === draft.sourceAssetId && a.kind === 'image')) {
-      throw new Error('草稿引用的源图片素材已在当前工程中被删除或替换，请重新选择图片。');
+    if (draft.sourceAssetId) {
+      const asset = project.assets.find((a) => a.id === draft.sourceAssetId && a.kind === 'image');
+      if (!asset || asset.kind !== 'image') {
+        throw new Error('草稿引用的源图片素材已在当前工程中被删除或替换，请重新选择图片。');
+      }
+      // R016: Guard against in-place same-ID source image replacement!
+      if (
+        (draft.sourceAssetSha256 && asset.sha256 && asset.sha256 !== draft.sourceAssetSha256) ||
+        (draft.sourceAssetRelativePath && asset.relativePath !== draft.sourceAssetRelativePath) ||
+        (draft.sourceAssetDimensions &&
+          (asset.width !== draft.sourceAssetDimensions.width || asset.height !== draft.sourceAssetDimensions.height))
+      ) {
+        throw new Error('草稿引用的源图片素材内容已更新，请重新识别后再应用。');
+      }
     }
     if (draft.characterId && !project.characters.some((c) => c.id === draft.characterId)) {
       throw new Error('草稿绑定的目标角色已不存在，请重新选择角色。');
@@ -306,10 +450,24 @@ export class AutoRigJobService {
     readonly draftId?: string;
   }): AutoRigDraftRecord {
     const asset = input.project.assets.find((a) => a.id === input.sourceAssetId && a.kind === 'image');
-    if (!asset) throw new Error(`找不到图片素材：${input.sourceAssetId}`);
+    if (!asset || asset.kind !== 'image') throw new Error(`找不到图片素材：${input.sourceAssetId}`);
     const absPath = path.resolve(input.projectRoot, asset.relativePath);
     const draftId = input.draftId ?? randomUUID();
-    this.cancelledJobIds.delete(draftId);
+
+    // R020: Allocate an isolated monotonic runGeneration for this execution and terminate any
+    // superseded worker from a previous run on the same draftId (never clearing old cancel tokens!).
+    const prevGen = this.activeRunGenByDraftId.get(draftId);
+    if (prevGen !== undefined) {
+      const prevKey = this.runKey(draftId, prevGen);
+      this.cancelledRunKeys.add(prevKey);
+      const prevWorker = this.activeWorkers.get(prevKey);
+      if (prevWorker) {
+        this.activeWorkers.delete(prevKey);
+        void prevWorker.terminate();
+      }
+    }
+    const runGen = this.nextRunGeneration++;
+    this.activeRunGenByDraftId.set(draftId, runGen);
     const now = new Date().toISOString();
 
     const initial = this.storeDraft({
@@ -320,10 +478,14 @@ export class AutoRigJobService {
       createdAt: now,
       updatedAt: now,
       sourceAssetId: asset.id,
+      ...(asset.sha256 ? { sourceAssetSha256: asset.sha256 } : {}),
+      sourceAssetRelativePath: asset.relativePath,
+      sourceAssetDimensions: { width: asset.width, height: asset.height },
       ...(input.characterId ? { characterId: input.characterId } : {}),
       expectedRevision: input.expectedRevision,
       status: 'queued',
       progressPhase: 'queued',
+      runGeneration: runGen,
       prepareOptions: input.options,
       lastSplitOptions: input.options?.splitOptions,
       plannedBones: [],
@@ -333,126 +495,195 @@ export class AutoRigJobService {
     const jobPromise = (async (): Promise<AutoRigDraftRecord> => {
       try {
         await yieldEventLoop();
-        if (this.isCancelled(draftId)) {
-          return this.storeDraft({
-            ...(this.drafts.get(draftId) ?? initial),
-            status: 'cancelled',
-            updatedAt: new Date().toISOString(),
-          });
+        if (!this.isCurrentRunActive(draftId, runGen)) {
+          return (
+            this.updateDraftIfCurrentRun(draftId, runGen, initial, { status: 'cancelled' }) ??
+            this.drafts.get(draftId) ??
+            initial
+          );
         }
 
-        this.storeDraft({
-          ...(this.drafts.get(draftId) ?? initial),
+        if (this.testHookBeforePhase) {
+          await this.testHookBeforePhase('decoding', draftId, runGen);
+        }
+        if (!this.isCurrentRunActive(draftId, runGen)) {
+          return (
+            this.updateDraftIfCurrentRun(draftId, runGen, initial, { status: 'cancelled' }) ??
+            this.drafts.get(draftId) ??
+            initial
+          );
+        }
+
+        this.updateDraftIfCurrentRun(draftId, runGen, initial, {
           status: 'running',
           progressPhase: 'decoding',
-          updatedAt: new Date().toISOString(),
         });
-        const rgba = await decodeImageFileToRgba(absPath);
 
-        await yieldEventLoop();
-        if (this.isCancelled(draftId)) {
-          return this.storeDraft({
-            ...(this.drafts.get(draftId) ?? initial),
-            status: 'cancelled',
-            updatedAt: new Date().toISOString(),
+        let rgba: RgbaImageData;
+        let selectedRoiBounds: OnnxPoseCropBounds | undefined;
+        if (this.resolveCompiledWorkerScript()) {
+          const decoded = await this.runInWorker<{
+            readonly rgba: RgbaImageData;
+            readonly selectedRoiBounds: OnnxPoseCropBounds | null;
+          }>(draftId, runGen, {
+            kind: 'decode-and-roi',
+            absPath,
+            ...(input.options ? { options: input.options } : {}),
           });
+          rgba = decoded.rgba;
+          selectedRoiBounds = decoded.selectedRoiBounds ?? undefined;
+        } else {
+          rgba = await decodeImageFileToRgba(absPath);
+          const extractedForRoi = extractForegroundMask(rgba, input.options);
+          const roiPersons = detectForegroundPersons(extractedForRoi.mask, rgba.width, rgba.height).persons;
+          const targetPersonIdx = Math.max(
+            0,
+            Math.min(Math.max(0, roiPersons.length - 1), input.options?.personIndex ?? 0),
+          );
+          selectedRoiBounds = roiPersons[targetPersonIdx]?.bounds;
         }
 
-        this.storeDraft({
-          ...(this.drafts.get(draftId) ?? initial),
+        await yieldEventLoop();
+        if (this.testHookBeforePhase) {
+          await this.testHookBeforePhase('recognizing', draftId, runGen);
+        }
+        if (!this.isCurrentRunActive(draftId, runGen)) {
+          return (
+            this.updateDraftIfCurrentRun(draftId, runGen, initial, { status: 'cancelled' }) ??
+            this.drafts.get(draftId) ??
+            initial
+          );
+        }
+
+        this.updateDraftIfCurrentRun(draftId, runGen, initial, {
           status: 'running',
           progressPhase: 'recognizing',
           sourceRgba: rgba,
-          updatedAt: new Date().toISOString(),
         });
 
-        // Try local CPU ONNX pose model first if installed (cropped around selected person ROI
-        // for accurate single- and multi-person pose estimation); seamlessly degrades to silhouette CV.
-        const extractedForRoi = extractForegroundMask(rgba, input.options);
-        const roiPersons = detectForegroundPersons(extractedForRoi.mask, rgba.width, rgba.height).persons;
-        const targetPersonIdx = Math.max(
-          0,
-          Math.min(Math.max(0, roiPersons.length - 1), input.options?.personIndex ?? 0),
-        );
-        const selectedRoiBounds = roiPersons[targetPersonIdx]?.bounds;
+        // Try local CPU ONNX pose model first (native C++ async thread pool, non-blocking);
+        // cropped around selected person ROI and degrades cleanly to silhouette CV.
         const modelKeypoints = await this.onnxService.estimatePoseKeypoints(
           rgba,
           selectedRoiBounds ? { cropBounds: selectedRoiBounds } : undefined,
         );
 
         await yieldEventLoop();
-        if (this.isCancelled(draftId)) {
-          return this.storeDraft({
-            ...(this.drafts.get(draftId) ?? initial),
-            status: 'cancelled',
-            updatedAt: new Date().toISOString(),
-          });
+        if (!this.isCurrentRunActive(draftId, runGen)) {
+          return (
+            this.updateDraftIfCurrentRun(draftId, runGen, initial, { status: 'cancelled' }) ??
+            this.drafts.get(draftId) ??
+            initial
+          );
         }
 
-        const recognition = recognizeImageSkeleton(rgba, {
-          ...input.options,
-          ...(modelKeypoints ? { modelKeypoints } : {}),
-        });
-        const plannedBones = recomputePlannedBonesHierarchy(recognition.bones);
-
+        let recognition: ImageSkeletonRecognitionResult;
+        let plannedBones: AutoRigPlannedBone[];
         let splitResult: AutoSplitResult | undefined;
         let originalSplitParts: Map<CharacterSemanticSlot, AutoSplitPartResult> | undefined;
-        if (input.options?.includeSplitPreview) {
-          this.storeDraft({
-            ...(this.drafts.get(draftId) ?? initial),
-            status: 'running',
-            progressPhase: 'splitting',
-            imageRecognition: recognition,
-            sourceRgba: rgba,
-            plannedBones,
-            updatedAt: new Date().toISOString(),
-          });
-          await yieldEventLoop();
-          if (this.isCancelled(draftId)) {
-            return this.storeDraft({
-              ...(this.drafts.get(draftId) ?? initial),
-              status: 'cancelled',
-              updatedAt: new Date().toISOString(),
+
+        if (this.resolveCompiledWorkerScript()) {
+          if (input.options?.includeSplitPreview) {
+            this.updateDraftIfCurrentRun(draftId, runGen, initial, {
+              status: 'running',
+              progressPhase: 'splitting',
+              sourceRgba: rgba,
             });
           }
-          splitResult = splitCharacterImageIntoParts(
+          const computed = await this.runInWorker<{
+            readonly recognition: ImageSkeletonRecognitionResult;
+            readonly plannedBones: AutoRigPlannedBone[];
+            readonly splitResult?: AutoSplitResult;
+          }>(draftId, runGen, {
+            kind: 'recognize-and-split',
             rgba,
-            recognition.personMask,
-            plannedBones,
-            input.options.splitOptions,
-          );
-          originalSplitParts = new Map(splitResult.parts.map((p) => [p.slot, p] as const));
-        }
-
-        if (this.isCancelled(draftId)) {
-          return this.storeDraft({
-            ...(this.drafts.get(draftId) ?? initial),
-            status: 'cancelled',
-            updatedAt: new Date().toISOString(),
+            options: {
+              ...input.options,
+              ...(modelKeypoints ? { modelKeypoints } : {}),
+            },
           });
+          recognition = computed.recognition;
+          plannedBones = computed.plannedBones;
+          splitResult = computed.splitResult;
+          if (splitResult) {
+            originalSplitParts = new Map(splitResult.parts.map((p) => [p.slot, p] as const));
+          }
+        } else {
+          recognition = recognizeImageSkeleton(rgba, {
+            ...input.options,
+            ...(modelKeypoints ? { modelKeypoints } : {}),
+          });
+          plannedBones = recomputePlannedBonesHierarchy(recognition.bones);
+
+          if (input.options?.includeSplitPreview) {
+            this.updateDraftIfCurrentRun(draftId, runGen, initial, {
+              status: 'running',
+              progressPhase: 'splitting',
+              imageRecognition: recognition,
+              sourceRgba: rgba,
+              plannedBones,
+            });
+            await yieldEventLoop();
+            if (this.testHookBeforePhase) {
+              await this.testHookBeforePhase('splitting', draftId, runGen);
+            }
+            if (!this.isCurrentRunActive(draftId, runGen)) {
+              return (
+                this.updateDraftIfCurrentRun(draftId, runGen, initial, { status: 'cancelled' }) ??
+                this.drafts.get(draftId) ??
+                initial
+              );
+            }
+            splitResult = splitCharacterImageIntoParts(
+              rgba,
+              recognition.personMask,
+              plannedBones,
+              input.options.splitOptions,
+            );
+            originalSplitParts = new Map(splitResult.parts.map((p) => [p.slot, p] as const));
+          }
         }
 
-        return this.storeDraft({
-          ...(this.drafts.get(draftId) ?? initial),
-          status: 'completed',
-          progressPhase: 'done',
-          updatedAt: new Date().toISOString(),
-          imageRecognition: recognition,
-          sourceRgba: rgba,
-          ...(splitResult ? { splitResult } : {}),
-          ...(originalSplitParts ? { originalSplitParts } : {}),
-          plannedBones,
-          warnings: [...recognition.warnings, ...(splitResult?.warnings ?? [])],
-        });
+        if (!this.isCurrentRunActive(draftId, runGen)) {
+          return (
+            this.updateDraftIfCurrentRun(draftId, runGen, initial, { status: 'cancelled' }) ??
+            this.drafts.get(draftId) ??
+            initial
+          );
+        }
+
+        return (
+          this.updateDraftIfCurrentRun(draftId, runGen, initial, {
+            status: 'completed',
+            progressPhase: 'done',
+            imageRecognition: recognition,
+            sourceRgba: rgba,
+            ...(splitResult ? { splitResult } : {}),
+            ...(originalSplitParts ? { originalSplitParts } : {}),
+            plannedBones,
+            warnings: [...recognition.warnings, ...(splitResult?.warnings ?? [])],
+          }) ??
+          this.drafts.get(draftId) ??
+          initial
+        );
       } catch (err) {
-        return this.storeDraft({
-          ...(this.drafts.get(draftId) ?? initial),
-          status: this.isCancelled(draftId) ? 'cancelled' : 'failed',
-          error: err instanceof Error ? err.message : '自动识别失败。',
-          updatedAt: new Date().toISOString(),
-        });
+        // R020: Stale / superseded run errors MUST NEVER overwrite a newer runGeneration's state!
+        if (this.activeRunGenByDraftId.get(draftId) !== runGen) {
+          return this.drafts.get(draftId) ?? initial;
+        }
+        return (
+          this.updateDraftIfCurrentRun(draftId, runGen, initial, {
+            status: this.isRunCancelled(draftId, runGen) ? 'cancelled' : 'failed',
+            error: err instanceof Error ? err.message : '自动识别失败。',
+          }) ??
+          this.drafts.get(draftId) ??
+          initial
+        );
       } finally {
-        this.runningJobPromises.delete(draftId);
+        // Only remove runningJobPromises if THIS generation is still the active generation!
+        if (this.activeRunGenByDraftId.get(draftId) === runGen) {
+          this.runningJobPromises.delete(draftId);
+        }
       }
     })();
 
@@ -1134,30 +1365,91 @@ export class AutoRigJobService {
               };
             });
 
-            // Replace ONLY the target part's image source while keeping partId, boneId,
-            // drawOrder, expressions, actions, shotMotion, and all other parts untouched!
+            // R014 + R021: Replace ONLY the target part's image source while preserving manual
+            // assembly restTransform/pivot/rotation, partId, boneId, drawOrder, actions, and
+            // adapting any attached bitmapSkin UVs cleanly without rebuilding topology or weights!
+            const baselinePart =
+              draft.originalSplitParts?.get(input.slot) ??
+              draft.splitResult?.parts.find((sp) => sp.slot === input.slot);
             const updatedCharacters = withAssets.characters.map((c) => {
               if (c.id !== input.characterId || c.mode !== 'adaptive-parts') return c;
+              let oldCropForSkin: { x: number; y: number; width: number; height: number } | null = null;
               const nextParts = c.parts.map((p) => {
                 if (p.partId !== input.partId) return p;
+                const prevImgMap = p.imageMapping;
+                const baseRest = baselinePart?.restTransform;
+                const invBaseRest = baseRest ? invertAffineMatrix(baseRest) : null;
+                const preservedRestTransform = invBaseRest
+                  ? multiplyAffineMatrices(
+                      multiplyAffineMatrices(p.restTransform, invBaseRest),
+                      partDraft!.restTransform,
+                    )
+                  : p.restTransform;
+
+                const sameDimensions =
+                  prevImgMap &&
+                  prevImgMap.sourceWidth === partDraft!.crop.width &&
+                  prevImgMap.sourceHeight === partDraft!.crop.height;
+                const nextImageMapping = sameDimensions
+                  ? { ...prevImgMap }
+                  : {
+                      sourceWidth: partDraft!.crop.width,
+                      sourceHeight: partDraft!.crop.height,
+                      crop: { x: 0, y: 0, width: partDraft!.crop.width, height: partDraft!.crop.height },
+                      exportScale: prevImgMap?.exportScale ?? 1,
+                    };
+
+                oldCropForSkin = baselinePart?.crop ?? (prevImgMap ? {
+                  x: partDraft!.crop.x,
+                  y: partDraft!.crop.y,
+                  width: prevImgMap.sourceWidth,
+                  height: prevImgMap.sourceHeight,
+                } : null);
+
                 return {
                   ...p,
                   assetId: imported.id,
                   ...(p.visualSource?.kind === 'image'
                     ? { visualSource: { ...p.visualSource, assetId: imported.id } }
                     : {}),
-                  imageMapping: {
-                    sourceWidth: partDraft!.crop.width,
-                    sourceHeight: partDraft!.crop.height,
-                    crop: { x: 0, y: 0, width: partDraft!.crop.width, height: partDraft!.crop.height },
-                    exportScale: p.imageMapping?.exportScale ?? 1,
-                  },
-                  restTransform: partDraft!.restTransform,
+                  imageMapping: nextImageMapping,
+                  restTransform: preservedRestTransform,
                 };
               });
+
+              // R021: Adapt existing bitmapSkin UVs for the replaced part if crop bounds changed,
+              // keeping mesh topology, user boneWeights, manualVertexIndices, and bindBones intact!
+              const nextBitmapSkins =
+                oldCropForSkin && c.bitmapSkins?.some((s) => s.partId === input.partId)
+                  ? c.bitmapSkins.map((skin) => {
+                      if (skin.partId !== input.partId) return skin;
+                      const oldC = oldCropForSkin!;
+                      const newC = partDraft!.crop;
+                      if (
+                        oldC.x === newC.x &&
+                        oldC.y === newC.y &&
+                        oldC.width === newC.width &&
+                        oldC.height === newC.height
+                      ) {
+                        return skin;
+                      }
+                      return {
+                        ...skin,
+                        vertices: skin.vertices.map((v) => {
+                          const imgX = oldC.x + v.u * oldC.width;
+                          const imgY = oldC.y + v.v * oldC.height;
+                          const nu = Math.max(0, Math.min(1, (imgX - newC.x) / Math.max(1, newC.width)));
+                          const nv = Math.max(0, Math.min(1, (imgY - newC.y) / Math.max(1, newC.height)));
+                          return { ...v, u: nu, v: nv };
+                        }),
+                      };
+                    })
+                  : c.bitmapSkins;
+
               return AdaptivePartsCharacterSchema.parse({
                 ...c,
                 parts: nextParts,
+                ...(nextBitmapSkins ? { bitmapSkins: nextBitmapSkins } : {}),
               });
             });
 
@@ -1238,8 +1530,20 @@ export class AutoRigJobService {
       const inflight = this.inFlightCommits.get(opKey) as Promise<AutoRigApplyImageResult> | undefined;
       if (inflight) return inflight;
       const previous = this.committedReceipts.get(opKey) as AutoRigApplyImageResult | undefined;
-      if (previous && input.project.characters.some((c) => c.id === previous.characterId)) {
-        return { ...previous, project: input.project, alreadyCommitted: true };
+      // R015: Only treat a prior applyImageRigDraft receipt as `alreadyCommitted` when its actual
+      // Character, primaryPartId, every boneId, and optional skinId are genuinely present in `input.project`!
+      // If Renderer rejected the previous commit (e.g. REVISION_CONFLICT), retrying with the same
+      // operationId cleanly re-executes instead of falsely returning `alreadyCommitted: true`.
+      if (previous) {
+        const committedChar = input.project.characters.find((c) => c.id === previous.characterId);
+        const charAlreadyCommitted =
+          committedChar?.mode === 'adaptive-parts' &&
+          committedChar.parts.some((p) => p.partId === previous.primaryPartId) &&
+          previous.boneIds.every((boneId) => committedChar.bones?.some((b) => b.id === boneId)) &&
+          (!previous.skinId || committedChar.bitmapSkins?.some((s) => s.id === previous.skinId));
+        if (charAlreadyCommitted) {
+          return { ...previous, project: input.project, alreadyCommitted: true };
+        }
       }
     }
 
@@ -1302,10 +1606,13 @@ export class AutoRigJobService {
         });
       }
 
-      // R005: Inherit V1 supplement/rebind when target character already has bones!
+      // R005 + R017: Inherit V1 supplement/rebind when target character already has bones,
+      // preserving original independent `bindPose` on preserved bones in `supplement` mode!
       const targetCharBefore = nextProject.characters.find((c) => c.id === characterId) as AdaptivePartsCharacter;
       const merged = mergePlannedBonesWithExistingSkeleton(targetCharBefore, draft.plannedBones, mode);
-      const applied = applyAutoRigPlan(nextProject, characterId, merged.bones);
+      const applied = applyAutoRigPlan(nextProject, characterId, merged.bones, {
+        preserveExistingBindPose: mode === 'supplement',
+      });
       nextProject = applied.project;
 
       let skinId: string | undefined;
