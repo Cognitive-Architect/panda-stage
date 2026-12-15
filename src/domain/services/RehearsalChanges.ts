@@ -101,8 +101,8 @@ export function rehearsalChanges(
     throw new Error('Rehearsal cannot change assets or the Shot list.');
   }
   const sharedDefsChanged = !equal(baseCharacters, draftCharacters) ||
-    !equal(baseSharedScenes, draftSharedScenes) ||
-    !equal(baseSubtitleStyles, draftSubtitleStyles);
+    !equal(baseSharedScenes ?? [], draftSharedScenes ?? []) ||
+    !equal(baseSubtitleStyles ?? [], draftSubtitleStyles ?? []);
   if (sharedDefsChanged && !options.allowSharedDefinitions) {
     throw new Error('Rehearsal cannot change shared definitions, assets or the Shot list.');
   }
@@ -152,11 +152,11 @@ export function rehearsalChanges(
     if (!equal(baseCharacters, draftCharacters)) {
       diff(baseCharacters, draftCharacters, [{ field: 'characters' }]);
     }
-    if (!equal(baseSharedScenes, draftSharedScenes)) {
-      diff(baseSharedScenes ?? [], draftSharedScenes ?? [], [{ field: 'sharedScenes' }]);
+    if (!equal(baseSharedScenes ?? [], draftSharedScenes ?? [])) {
+      diff(baseSharedScenes, draftSharedScenes, [{ field: 'sharedScenes' }]);
     }
-    if (!equal(baseSubtitleStyles, draftSubtitleStyles)) {
-      diff(baseSubtitleStyles ?? [], draftSubtitleStyles ?? [], [{ field: 'subtitleStyles' }]);
+    if (!equal(baseSubtitleStyles ?? [], draftSubtitleStyles ?? [])) {
+      diff(baseSubtitleStyles, draftSubtitleStyles, [{ field: 'subtitleStyles' }]);
     }
   }
   return changes.map(change => {
@@ -166,50 +166,51 @@ export function rehearsalChanges(
   });
 }
 
-export function analyzeRehearsalSharedImpact(project: Project, changes: readonly RehearsalChange[]): RehearsalSharedImpact {
-  const sharedCharacterIds = new Set<string>();
-  const sharedSceneIds = new Set<string>();
-  const subtitleStyleIds = new Set<string>();
+function changedDefinitions<T extends { id: string }>(before: readonly T[] = [], after: readonly T[] = []): Set<string> {
+  const prior = new Map(before.map(item => [item.id, item]));
+  const next = new Map(after.map(item => [item.id, item]));
+  const shared = new Set([...prior.keys(), ...next.keys()].filter(id => !equal(prior.get(id), next.get(id))));
+  // Creation/deletion shifts positions without changing siblings; compare only
+  // relative order of retained definitions when looking for a list reorder.
+  const retainedBefore = [...prior.keys()].filter(id => next.has(id));
+  const retainedAfter = [...next.keys()].filter(id => prior.has(id));
+  retainedBefore.forEach((id, index) => { if (id !== retainedAfter[index]) shared.add(id); });
+  return shared;
+}
+
+export function analyzeRehearsalSharedImpact(before: Project, after: Project): RehearsalSharedImpact {
+  const sharedCharacterIds = changedDefinitions(before.characters, after.characters);
+  const changedSceneIds = changedDefinitions(before.sharedScenes, after.sharedScenes);
+  const sharedSceneIds = new Set(changedSceneIds);
+  const subtitleStyleIds = changedDefinitions(before.subtitleStyles, after.subtitleStyles);
   const sharedSceneShotIds = new Set<string>();
   const affectedShotIds = new Set<string>();
 
-  for (const change of changes) {
-    const root = change.path[0];
-    const target = change.path[1];
-    if (!root || !('field' in root)) continue;
-    if (root.field === 'characters' && target && 'id' in target) {
-      sharedCharacterIds.add(target.id);
-    } else if (root.field === 'sharedScenes' && target && 'id' in target) {
-      sharedSceneIds.add(target.id);
-    } else if (root.field === 'subtitleStyles' && target && 'id' in target) {
-      subtitleStyleIds.add(target.id);
-    } else if (root.field === 'shots' && target && 'id' in target) {
-      const shot = project.shots.find(item => item.id === target.id);
-      if (shot?.sharedSceneLink) {
-        sharedSceneShotIds.add(shot.id);
-        sharedSceneIds.add(shot.sharedSceneLink.sharedSceneId);
-      }
+  const beforeShots = new Map(before.shots.map(shot => [shot.id, shot]));
+  const afterShots = new Map(after.shots.map(shot => [shot.id, shot]));
+  for (const shotId of new Set([...beforeShots.keys(), ...afterShots.keys()])) {
+    const previous = beforeShots.get(shotId);
+    const current = afterShots.get(shotId);
+    const oldLink = previous?.sharedSceneLink;
+    const newLink = current?.sharedSceneLink;
+    // C02 member overrides and local camera variants stay local. Connecting,
+    // detaching or remapping a linked member changes the shared relationship.
+    if (oldLink?.sharedSceneId !== newLink?.sharedSceneId ||
+      !equal(oldLink?.memberLayerIds, newLink?.memberLayerIds)) {
+      sharedSceneShotIds.add(shotId);
+      if (oldLink) sharedSceneIds.add(oldLink.sharedSceneId);
+      if (newLink) sharedSceneIds.add(newLink.sharedSceneId);
     }
+    if (sharedSceneShotIds.has(shotId) || [previous, current].some(shot => shot && (
+      (shot.sharedSceneLink && changedSceneIds.has(shot.sharedSceneLink.sharedSceneId)) ||
+      shot.layers.some(layer => layer.source.kind === 'character' && sharedCharacterIds.has(layer.source.characterId)) ||
+      (shot.dialogues.length > 0 && subtitleStyleIds.has(shot.defaultSubtitleStyleId)) ||
+      shot.dialogues.some(dialogue => subtitleStyleIds.has(dialogue.subtitleStyleId))
+    ))) affectedShotIds.add(shotId);
   }
-
-  for (const shot of project.shots) {
-    if (shot.sharedSceneLink && sharedSceneIds.has(shot.sharedSceneLink.sharedSceneId)) {
-      affectedShotIds.add(shot.id);
-    }
-    if (sharedCharacterIds.size > 0 && shot.layers.some(layer =>
-      layer.source.kind === 'character' && sharedCharacterIds.has(layer.source.characterId))) {
-      affectedShotIds.add(shot.id);
-    }
-    if (subtitleStyleIds.size > 0 && shot.dialogues.length > 0) {
-      affectedShotIds.add(shot.id);
-    }
-  }
-
-  const hasSharedChanges = sharedCharacterIds.size > 0 || sharedSceneIds.size > 0 ||
-    subtitleStyleIds.size > 0 || sharedSceneShotIds.size > 0;
 
   return {
-    hasSharedChanges,
+    hasSharedChanges: sharedCharacterIds.size + sharedSceneIds.size + subtitleStyleIds.size + sharedSceneShotIds.size > 0,
     sharedCharacterIds: [...sharedCharacterIds],
     sharedSceneIds: [...sharedSceneIds],
     subtitleStyleIds: [...subtitleStyleIds],
@@ -377,6 +378,30 @@ function writeAt(value: unknown, [part, ...rest]: RehearsalSelector[], replaceme
   throw new Error('The stable owner is no longer present.');
 }
 
+/** A whole-list recording can safely rebase membership changes by real ID.
+ * Do not merge simultaneous authored reorders or two changes on one member. */
+function rebaseSharedCollection(change: RehearsalChange, actual: unknown): { value: unknown } | undefined {
+  const input = (value: unknown) => value === undefined ? [] : Array.isArray(value) ? value : undefined;
+  const before = input(change.before), after = input(change.after), current = input(actual);
+  if (!before || !after || !current) return undefined;
+  const old = keyed(before, 'id'), next = keyed(after, 'id'), live = keyed(current, 'id');
+  if (!old || !next || !live ||
+    !equal([...old.keys()].filter(id => next.has(id)), [...next.keys()].filter(id => old.has(id)))) return undefined;
+  const touched = new Set([...old.keys(), ...next.keys()].filter(id => !equal(old.get(id), next.get(id))));
+  for (const id of touched) {
+    if (!equal(live.get(id), old.get(id)) && !equal(live.get(id), next.get(id))) return undefined;
+  }
+  const merged = [...live.keys()].filter(id => !touched.has(id) || next.has(id));
+  const desired = [...next.keys()];
+  for (const [index, id] of desired.entries()) {
+    if (!touched.has(id) || merged.includes(id)) continue;
+    const nextSibling = desired.slice(index + 1).find(candidate => merged.includes(candidate));
+    merged.splice(nextSibling === undefined ? merged.length : merged.indexOf(nextSibling), 0, id);
+  }
+  return { value: !merged.length && change.after === undefined ? undefined :
+    merged.map(id => touched.has(id) ? next.get(id) : live.get(id)) };
+}
+
 export function applyRehearsalChanges(current: Project, changes: readonly RehearsalChange[],
   options: { requireSemanticBaseline?: boolean; allowSharedDefinitions?: boolean; allowSharedScenes?: boolean; skipConflicts?: boolean } = {}) {
   let project = current;
@@ -409,6 +434,15 @@ export function applyRehearsalChanges(current: Project, changes: readonly Rehear
       (!change.semantics || (context ?? null) === change.semantics.after)) {
       applied.push(change);
       continue;
+    }
+    if (actual.found && !equal(actual.value, change.before) && !change.semantics &&
+      change.path.length === 1 && isSharedDefinitionPath(change.path)) {
+      const rebased = rebaseSharedCollection(change, actual.value);
+      if (rebased) {
+        if (!equal(actual.value, rebased.value)) project = writeAt(project, change.path, rebased.value) as Project;
+        applied.push(change);
+        continue;
+      }
     }
     if (!actual.found || !equal(actual.value, change.before) ||
       change.semantics && (context ?? null) !== change.semantics.before) {

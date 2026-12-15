@@ -3,7 +3,7 @@ import { readFrozenMediaBytes } from './ExportPreparationService';
 import { PassThrough, type Readable } from 'node:stream';
 import { randomUUID } from 'node:crypto';
 import { copyFile, link, lstat, mkdir, mkdtemp, open, opendir, rename, rm, rmdir, unlink, writeFile } from 'node:fs/promises';
-import { constants } from 'node:fs';
+import { constants, type BigIntStats } from 'node:fs';
 import path from 'node:path';
 import { projectDurationMs } from '../../domain/selectors/projectDuration';
 import type { FFmpegAdapter } from './FFmpegAdapter';
@@ -93,6 +93,8 @@ export interface ObservationBatchRequest {
   readonly media: ExportLoadFormalRequest['media'];
   readonly observationRegion?: ExportObservationRegion;
   readonly keepWarmMs?: number;
+  readonly openedDirectory?: (directory: string, identity: BigIntStats) => void;
+  readonly openedFrame?: (file: string, identity: BigIntStats) => void;
 }
 
 export interface FullProbeMediaAdapter {
@@ -542,7 +544,10 @@ export class ExportService {
           ...(transparent || hasBackground ? {} : { solidClear: true }),
           media: request.media,
         });
-        await mkdir(entry.outputDirectory, { recursive: true });
+        await mkdir(entry.outputDirectory);
+        const directoryIdentity = await lstat(entry.outputDirectory, { bigint: true });
+        if (!directoryIdentity.isDirectory()) throw new Error('Observation output directory was replaced.');
+        request.openedDirectory?.(entry.outputDirectory, directoryIdentity);
         const files: string[] = [];
         for (const [localIndex, shotLocalTimeMs] of entry.timesMs.entries()) {
           this.throwIfCancelled(active);
@@ -553,9 +558,14 @@ export class ExportService {
             shotId: entry.shotId,
             shotLocalTimeMs,
           });
+          this.throwIfCancelled(active);
+          const directoryNow = await lstat(entry.outputDirectory, { bigint: true });
+          if (!directoryNow.isDirectory() || directoryNow.dev !== directoryIdentity.dev || directoryNow.ino !== directoryIdentity.ino) {
+            throw new Error('Observation output directory was replaced.');
+          }
           globalFrameIndex += 1;
           const filePath = path.join(entry.outputDirectory, formatFrameFileName(localIndex));
-          await writeNewPngFrame(filePath, rendered.pngBytes);
+          await writeNewPngFrame(filePath, rendered.pngBytes, request.openedFrame);
           files.push(filePath);
           record.completedFrames += 1;
           this.emit(record);
@@ -2157,14 +2167,19 @@ async function publishSpriteSheetArtifacts(
   return undefined;
 }
 
-async function writeNewPngFrame(filePath: string, bytes: Uint8Array): Promise<void> {
+async function writeNewPngFrame(filePath: string, bytes: Uint8Array, owned?: (file: string, identity: BigIntStats) => void): Promise<void> {
   const file = await open(filePath, 'wx');
   try {
     await file.writeFile(bytes);
+    if (owned) owned(filePath, await file.stat({ bigint: true }));
     await file.close();
   } catch (error) {
+    if (owned) {
+      const identity = await file.stat({ bigint: true }).catch(() => null);
+      if (identity) owned(filePath, identity);
+    }
     await file.close().catch(() => undefined);
-    await unlink(filePath).catch(() => undefined);
+    if (!owned) await unlink(filePath).catch(() => undefined);
     throw error;
   }
 }

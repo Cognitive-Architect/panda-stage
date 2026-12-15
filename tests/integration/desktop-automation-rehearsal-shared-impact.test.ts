@@ -1,0 +1,141 @@
+import { randomUUID } from 'node:crypto';
+import { expect, it } from 'vitest';
+import { ShotService } from '../../src/domain';
+import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
+import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
+import { buildProject, IDS } from '../unit/domain/testProject';
+
+it('authorizes real C02 creation, member updates, association and removal without touching unrelated local edits', () => {
+  const oneMore = new ShotService().create(buildProject(), { name: '独立镜', durationMs: 3000 });
+  const secondId = oneMore.shots.at(-1)!.id;
+  const project = new ShotService().create(oneMore, { name: '无关镜', durationMs: 3000 });
+  const unrelatedId = project.shots.at(-1)!.id;
+  editorProjectStore.open('rehearsal-shared-impact.pandastage', project);
+  const initial = editorProjectStore.getSnapshot()!;
+  const session = { sessionId: randomUUID(), projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+  const run = (action: unknown) => {
+    const request = DesktopAutomationRendererRequestSchema.parse({
+      sessionId: session.sessionId, requestId: randomUUID(), deadlineMs: Date.now() + 5000,
+      appVersion: 'test', command: { name: 'rehearsal', session, action },
+    });
+    const answer = executeDesktopAutomation(request, () => false);
+    if (!answer.ok) throw new Error(answer.message);
+    return answer.data;
+  };
+  const snapshot = () => editorProjectStore.getSnapshot()!;
+  const plan = (variants: { label: string; operations: unknown[] }[], shotIds = [IDS.shot, secondId]) => {
+    const planned = run({ kind: 'start', goal: '预演共享布景', shotIds, variants,
+      expectedRevision: snapshot().revision, allowSharedDefinitions: true, allowSharedScenes: true });
+    return { setId: planned.setId, candidates: planned.candidates as { id: string; sharedImpact?: unknown }[] };
+  };
+  const confirm = (setId: unknown, candidateId: string, authorizeSharedImpact?: boolean) =>
+    run({ kind: 'confirm', setId, candidateId, expectedRevision: snapshot().revision, authorizeSharedImpact });
+  const shared = (operation: unknown) => ({ name: 'c02.shared-scene', operation });
+
+  const extraction = plan([{ label: '建立并关联来源', operations: [
+    shared({ kind: 'extract', shotId: IDS.shot, name: '共享背景', layerIds: [IDS.layerBg], linkSourceShot: true }),
+  ] }]);
+  expect(extraction.candidates[0]?.sharedImpact).toMatchObject({
+    hasSharedChanges: true, sharedSceneIds: [expect.any(String)], sharedSceneShotIds: [IDS.shot], affectedShotIds: [IDS.shot],
+  });
+  expect(confirm(extraction.setId, extraction.candidates[0]!.id)).toMatchObject({ status: 'authorization-required' });
+  expect(snapshot()).toBe(initial);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+  expect(confirm(extraction.setId, extraction.candidates[0]!.id, true)).toMatchObject({ status: 'confirmed', changed: true });
+  const scene = snapshot().project.sharedScenes![0]!;
+  expect(snapshot().project.shots[0]!.sharedSceneLink?.sharedSceneId).toBe(scene.id);
+  expect(confirm(extraction.setId, extraction.candidates[0]!.id)).toMatchObject({ status: 'confirmed', changed: false });
+
+  const association = plan([{ label: '关联第二镜', operations: [
+    shared({ kind: 'link', shotId: secondId, sharedSceneId: scene.id }),
+  ] }]);
+  expect(confirm(association.setId, association.candidates[0]!.id)).toMatchObject({
+    status: 'authorization-required',
+    sharedImpact: { sharedSceneIds: [scene.id], sharedSceneShotIds: [secondId], affectedShotIds: [secondId] },
+  });
+  expect(snapshot().project.shots[1]!.sharedSceneLink).toBeUndefined();
+  expect(confirm(association.setId, association.candidates[0]!.id, true)).toMatchObject({ status: 'confirmed', changed: true });
+
+  const variants = plan([
+    { label: '移动共享成员', operations: [shared({ kind: 'update-member', sharedSceneId: scene.id,
+      memberId: scene.members[0]!.memberId, patch: { x: 100 } })] },
+    { label: '局部改名', operations: [{ name: 'shot.rename', shotId: IDS.shot, title: '来源镜新名' }] },
+  ]);
+  const before = snapshot();
+  const [global, local] = variants.candidates;
+  expect(global!.sharedImpact).toMatchObject({ sharedSceneIds: [scene.id], affectedShotIds: [IDS.shot, secondId] });
+  expect(local!.sharedImpact).toBeUndefined();
+  expect(confirm(variants.setId, global!.id)).toMatchObject({ status: 'authorization-required' });
+  expect(snapshot()).toBe(before);
+  expect(confirm(variants.setId, local!.id)).toMatchObject({ status: 'confirmed', changed: true });
+
+  editorProjectStore.editProject(value => ({ ...value, shots: value.shots.map(shot =>
+    shot.id === unrelatedId ? { ...shot, name: '保留人工精修' } : shot) }), 'owner edit');
+  const prior = snapshot();
+  expect(confirm(variants.setId, global!.id, true)).toMatchObject({
+    status: 'confirmed', changed: true, sharedImpact: { affectedShotIds: [IDS.shot, secondId] },
+  });
+  const applied = snapshot();
+  expect(applied.project.shots.find(shot => shot.id === unrelatedId)?.name).toBe('保留人工精修');
+  expect(applied.project.shots.find(shot => shot.id === IDS.shot)?.name).toBe('来源镜新名');
+  for (const shot of applied.project.shots.slice(0, 2)) {
+    const item = shot.layers.find(layer => layer.id === shot.sharedSceneLink?.memberLayerIds[scene.members[0]!.memberId]);
+    expect(item?.x).toBe(100);
+  }
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(snapshot().project).toEqual(prior.project);
+  expect(editorProjectStore.redo()).toBe(true);
+  expect(snapshot().project).toEqual(applied.project);
+
+  const removal = plan([{ label: '脱离再删除', operations: [
+    shared({ kind: 'detach', shotId: IDS.shot }), shared({ kind: 'detach', shotId: secondId }),
+    shared({ kind: 'delete', sharedSceneId: scene.id }),
+  ] }]);
+  expect(confirm(removal.setId, removal.candidates[0]!.id)).toMatchObject({
+    status: 'authorization-required',
+    sharedImpact: { sharedSceneIds: [scene.id], sharedSceneShotIds: [IDS.shot, secondId], affectedShotIds: [IDS.shot, secondId] },
+  });
+  expect(snapshot().project.sharedScenes).toHaveLength(1);
+  expect(confirm(removal.setId, removal.candidates[0]!.id, true)).toMatchObject({ status: 'confirmed', changed: true });
+  expect(snapshot().project.sharedScenes ?? []).toHaveLength(0);
+  expect(snapshot().project.shots.every(shot => !shot.sharedSceneLink)).toBe(true);
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(snapshot().project).toEqual(applied.project);
+});
+
+it('does not treat a separate shared definition edited after planning as affected by new collection membership', () => {
+  const project = buildProject();
+  editorProjectStore.open('rehearsal-unrelated-shared.pandastage', project);
+  const session = { sessionId: randomUUID(), projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+  const request = (command: unknown) => {
+    const parsed = DesktopAutomationRendererRequestSchema.parse({
+      sessionId: session.sessionId, requestId: randomUUID(), deadlineMs: Date.now() + 5000, appVersion: 'test', command,
+    });
+    const answer = executeDesktopAutomation(parsed, () => false);
+    if (!answer.ok) throw new Error(answer.message);
+    return answer.data;
+  };
+  const extract = (name: string) => ({ name: 'c02.shared-scene', operation: { kind: 'extract', shotId: IDS.shot,
+    name, layerIds: [IDS.layerBg], linkSourceShot: false } });
+  const revision = () => editorProjectStore.getSnapshot()!.revision;
+  const planned = request({ name: 'rehearsal', session, action: { kind: 'start', goal: '新布景',
+    shotIds: [IDS.shot], allowSharedDefinitions: true, expectedRevision: revision(),
+    variants: [{ label: '新布景', operations: [extract('候选布景')] }] } });
+  const [candidate] = planned.candidates as { id: string; sharedImpact: { sharedSceneIds: string[] } }[];
+  request({ ...extract('人工独立布景'), session, expectedRevision: revision() });
+  const live = editorProjectStore.getSnapshot()!;
+  const confirm = (authorizeSharedImpact: boolean) => request({ name: 'rehearsal', session, action: {
+    kind: 'confirm', setId: planned.setId, candidateId: candidate!.id, expectedRevision: revision(), authorizeSharedImpact,
+  } });
+  expect(confirm(false)).toMatchObject({ status: 'authorization-required', sharedImpact: {
+    sharedSceneIds: candidate!.sharedImpact.sharedSceneIds, affectedShotIds: [],
+  } });
+  expect(editorProjectStore.getSnapshot()).toBe(live);
+  expect(confirm(true)).toMatchObject({ status: 'confirmed', changed: true });
+  expect(editorProjectStore.getSnapshot()?.project.sharedScenes?.map(scene => scene.name)).toEqual([
+    '人工独立布景', '候选布景',
+  ]);
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(editorProjectStore.getSnapshot()?.project).toEqual(live.project);
+});

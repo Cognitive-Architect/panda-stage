@@ -23,13 +23,17 @@ export const RehearsalSelectorSchema = z.union([z.strictObject({ field: z.string
 const ALLOWED_ROOT_FIELDS = new Set(['shots', 'characters', 'sharedScenes', 'subtitleStyles']);
 
 export const RehearsalChangeSchema = z.strictObject({
-  path: z.array(RehearsalSelectorSchema).min(2).max(32),
+  path: z.array(RehearsalSelectorSchema).min(1).max(32),
   before: z.json().optional(),
   after: z.json().optional(),
   semantics: z.strictObject({ before: z.string().nullable(), after: z.string().nullable() }).optional(),
 }).refine(change => {
   const [root, target] = change.path;
   if (!root || !('field' in root) || !ALLOWED_ROOT_FIELDS.has(root.field)) return false;
+  if (change.path.length === 1) return root.field !== 'shots' &&
+    (change.before === undefined || Array.isArray(change.before)) &&
+    (change.after === undefined || Array.isArray(change.after)) &&
+    (Array.isArray(change.before) || Array.isArray(change.after));
   if (root.field === 'shots' && (!target || !('id' in target) || change.path.length < 3)) return false;
   return change.path.every((part, index) => {
     if (!('track' in part)) return true;

@@ -38,7 +38,7 @@ let boundProject: Command['session'] | undefined;
 
 const result = (data: Record<string, unknown>): DesktopAutomationResult => ({ ok: true, data });
 function summary(candidate: Candidate, projectForImpact?: Project) {
-  const impact = projectForImpact ? analyzeRehearsalSharedImpact(projectForImpact, candidate.changes) : undefined;
+  const impact = projectForImpact ? analyzeRehearsalSharedImpact(projectForImpact, candidate.project) : undefined;
   return {
     id: candidate.id, version: candidate.version, label: candidate.label, parentIds: candidate.parentIds,
     changed: candidate.changes.length, paths: candidate.changes.map(change => change.path),
@@ -315,7 +315,12 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       case 'confirm': {
         if (action.expectedRevision !== editor.current.revision) return { ok: false, code: 'REVISION_CONFLICT', message: 'Read the current Project revision.' };
         const candidate = find(action.candidateId);
-        const sharedImpact = analyzeRehearsalSharedImpact(editor.current.project, candidate.changes);
+        const current = editor.current.project;
+        const rebased = applyRehearsalChanges(current, candidate.changes, set.scopeOptions);
+        if (rebased.conflicts.length) return result({ status: 'conflict', conflicts: rebased.conflicts, revision: editor.current.revision });
+        // Compare the actual rebased native result, not an old link or a path
+        // whose selector may be the entire collection.
+        const sharedImpact = analyzeRehearsalSharedImpact(current, rebased.project);
         if (sharedImpact.hasSharedChanges && action.authorizeSharedImpact !== true) {
           return result({
             status: 'authorization-required',
@@ -325,8 +330,6 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
             message: 'Confirming shared character, shared scene, or subtitle style changes requires authorizeSharedImpact: true.',
           });
         }
-        const rebased = applyRehearsalChanges(editor.current.project, candidate.changes, set.scopeOptions);
-        if (rebased.conflicts.length) return result({ status: 'conflict', conflicts: rebased.conflicts, revision: editor.current.revision });
         const directorReceipt = action.directorNote && rebased.project !== editor.current.project
           ? prepareDirectorReview(editor.current.project, rebased.project, set.shotIds, action.directorNote, set.scopeOptions)
           : undefined;

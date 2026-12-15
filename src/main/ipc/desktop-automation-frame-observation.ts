@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { lstat, mkdtemp, open, readFile, realpath, rmdir, unlink } from 'node:fs/promises';
 import { lstatSync, type BigIntStats } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -300,6 +301,43 @@ function checkedFramePaths(job: Job) {
   return new Map(job.frames?.map(frame => [frame.path, verify(frame.path)]));
 }
 
+function observeOutputOwnership(job: Job, directories: readonly string[]) {
+  const recorded = new Map<string, OwnedFrames>();
+  return {
+    openedDirectory(directory: string, identity: BigIntStats) {
+      if (!directories.includes(directory) || path.dirname(directory) !== job.parent) {
+        throw new Error('Observation attempted to adopt an unexpected directory.');
+      }
+      const owned = { directory, identity, files: new Map<string, BigIntStats>() };
+      recorded.set(directory, owned);
+      (job.ownedDirs ??= []).push(owned);
+      if (directories.length === 1) job.owned = owned;
+    },
+    openedFrame(file: string, identity: BigIntStats) {
+      const owned = recorded.get(path.dirname(file));
+      if (!owned || !identity.isFile()) throw new Error('Observation frame does not belong to an allocated directory.');
+      owned.files.set(file, identity);
+    },
+  };
+}
+
+async function collectFormalOutput(job: Job, directory: string, count: number): Promise<OwnedFrames> {
+  if (!job.parent || !job.parentIdentity || path.dirname(directory) !== job.parent ||
+      !sameDirectoryIdentity(await lstat(job.parent, { bigint: true }).catch(() => null), job.parentIdentity)) {
+    throw new Error('The completed observation directory does not belong to this capture.');
+  }
+  const identity = await lstat(directory, { bigint: true });
+  if (!identity.isDirectory()) throw new Error('A completed observation directory is unavailable.');
+  const owned = { directory, identity, files: new Map<string, BigIntStats>() };
+  (job.ownedDirs ??= []).push(owned);
+  await Promise.all(Array.from({ length: count }, async (_, index) => {
+    const file = path.join(directory, formatFrameFileName(index));
+    const stat = await lstat(file, { bigint: true }).catch(() => null);
+    if (stat?.isFile()) owned.files.set(file, stat);
+  }));
+  return owned;
+}
+
 /** App-managed temporary frames. Never follow or delete replacements in the returned folder. */
 async function clearObservation(job: Job): Promise<void> {
   if (!job.parent || !job.parentIdentity ||
@@ -425,6 +463,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
             media: loaded.media,
             observationRegion: job.region,
             keepWarmMs: 30_000,
+            ...observeOutputOwnership(job, [outputPath]),
           });
           job.nativeJobId = native.jobId;
           await native.completion;
@@ -471,9 +510,10 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       if (!sameDirectoryIdentity(await lstat(job.parent, { bigint: true }).catch(() => null), job.parentIdentity)) {
         throw new Error('The completed observation directory does not belong to this capture.');
       }
-      const directory = await lstat(outputPath, { bigint: true });
-      if (!directory.isDirectory()) throw new Error('The completed observation directory is unavailable.');
-      const owned: OwnedFrames = { directory: outputPath, identity: directory, files: new Map() };
+      const owned = usedLightweight ? job.owned : await collectFormalOutput(job, outputPath, times.length);
+      if (!owned || !sameDirectoryIdentity(localStat(outputPath), owned.identity)) {
+        throw new Error('The completed observation directory is unavailable.');
+      }
       job.owned = owned;
       const shot = evaluatedProject.shots.find(shot => shot.id === cmd.shotId)!;
       const preparedShot = prepareShotCached(evaluatedProject, shot);
@@ -484,9 +524,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       const artifacts = await Promise.all(times.map(async (_, index) => {
         const file = path.join(outputPath, formatFrameFileName(index));
         const stat = await lstat(file, { bigint: true }).catch(() => null);
-        if (!stat?.isFile()) return null;
-        owned.files.set(file, stat);
-        return stat.size > 0n ? file : null;
+        const original = owned.files.get(file);
+        return original?.size && sameFileIdentity(stat, original) ? file : null;
       }));
       job.frames = times.map((timeMs, index) => {
         const file = artifacts[index];
@@ -724,6 +763,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
             media: loaded.media,
             observationRegion: job.region,
             keepWarmMs: 30_000,
+            ...observeOutputOwnership(job, candidateDirs),
           });
           job.nativeJobId = native.jobId;
           await native.completion;
@@ -751,9 +791,10 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
             return;
           }
           let snapId: string | undefined;
-          const attemptId = `${job.id}:${idx}`;
+          const attemptId = randomUUID();
           job.activeAttemptId = attemptId;
           try {
+            if (job.cancelling) return;
             const prepared = await preparation.prepare({
               selectionId: selected.selectionId, attemptId, projectRoot: input.projectRoot,
               projectId: input.projectId, openInstanceId: input.instanceId, revision: input.revision, dirty: true,
@@ -765,12 +806,19 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
               return;
             }
             snapId = prepared.candidate.snapshotId;
+            if (job.cancelling) return;
             const frozen = await preparation.acquireCandidateForExport(snapId);
+            if (job.cancelling) return;
+            job.activeAttemptId = undefined;
             const native = exporter.startPngSequenceExport(frozen, () => preparation.assertOutputTargetUnchanged(snapId!), entry.times, job.region);
             job.nativeJobId = native.jobId;
             const completed = await native.completion;
+            job.nativeJobId = undefined;
             if (completed.outputPath !== outDir) throw new Error('The completed rehearsal observation directory does not match.');
+            await collectFormalOutput(job, outDir, entry.times.length);
+            if (job.cancelling) return;
           } finally {
+            job.nativeJobId = undefined;
             if (job.activeAttemptId === attemptId) job.activeAttemptId = undefined;
             if (snapId) await preparation.finalizeCandidateExport(snapId).catch(() => undefined);
             else await preparation.discard(selected.selectionId).catch(() => false);
@@ -790,10 +838,10 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       for (let idx = 0; idx < plan.length; idx += 1) {
         const entry = plan[idx]!;
         const outDir = candidateDirs[idx]!;
-        const dirStat = await lstat(outDir, { bigint: true });
-        if (!dirStat.isDirectory()) throw new Error('A completed rehearsal observation directory is unavailable.');
-        const owned: OwnedFrames = { directory: outDir, identity: dirStat, files: new Map() };
-        ownedDirs.push(owned);
+        const owned = ownedDirs.find(entry => entry.directory === outDir);
+        if (!owned || !sameDirectoryIdentity(localStat(outDir), owned.identity)) {
+          throw new Error('A completed rehearsal observation directory is unavailable.');
+        }
         const preparedShot = prepareShotCached(entry.candidate.project, entry.shot);
         const cameraAt = prepareShotCamera(entry.candidate.project, entry.shot, cameraMode);
         const bytesList: Buffer[] = [];
@@ -802,8 +850,10 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           const timeMs = entry.times[f]!;
           const file = path.join(outDir, formatFrameFileName(f));
           const stat = await lstat(file, { bigint: true }).catch(() => null);
-          if (!stat?.isFile() || stat.size <= 0n) throw new Error('A completed rehearsal observation frame is missing.');
-          owned.files.set(file, stat);
+          const original = owned.files.get(file);
+          if (!original || original.size <= 0n || !sameFileIdentity(stat, original)) {
+            throw new Error('A completed rehearsal observation frame is missing.');
+          }
           const bytes = await readFile(file).catch(() => Buffer.alloc(0));
           bytesList.push(bytes);
           const beatLabel = entry.beatLabels?.[f];
