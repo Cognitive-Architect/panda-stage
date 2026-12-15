@@ -102,6 +102,10 @@ it('manages recipes, lists target binding requirements and never deletes already
   expect(run({ name: 'query', target: { kind: 'action-recipes', search: '登场' } })).toMatchObject({
     ok: true, data: { total: 1, items: [{ id: recipeId, name: '登场', stepCount: 2 }] },
   });
+  expect(run({ name: 'query', target: { kind: 'action-recipes', target: address, limit: 1 } })).toMatchObject({
+    ok: true, data: { target: address, total: 1, items: [{ id: recipeId,
+      candidate: { status: 'missing-binding', missingBindings: [second.id], verifiedOnTimeline: false } }] },
+  });
   expect(run({ name: 'recipe.save', recipe, replaceId: recipeId })).toMatchObject({ ok: true, data: { changed: false } });
   expect(editorProjectStore.getSnapshot()).toBe(before);
   expect(run({ name: 'recipe.rename', recipeId, title: '登场改名' })).toMatchObject({ ok: true, data: { changed: true } });
@@ -138,4 +142,42 @@ it('saves an ordered batch of formal Shot templates as one undo and does not per
   expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
   expect(editorProjectStore.undo()).toBe(true);
   expect(editorProjectStore.getSnapshot()?.project).toEqual(before?.project);
+});
+
+it('captures an authored motion into a recipe in one Undo and applies it to an independent Shot', () => {
+  const base = new ShotService().create(graphicFaceProject(), { name: '续集镜头', durationMs: 2500 });
+  const targetShot = base.shots.at(-1)!;
+  const layers = new LayerService();
+  const at = { animationId: FACE_GRAPHIC_ID, position: { x: 500, y: 400 }, startTimeMs: 0 };
+  const origin = layers.createFromAnimation(base, IDS.shot, at);
+  const target = layers.createFromAnimation(origin.project, targetShot.id, at);
+  const address = { shotId: IDS.shot, layerId: origin.layer.id };
+  const source = new LayerMotionService().applyKeys(target.project,
+    { ...address, timeMs: 500 }, { 'transform.offsetX': 75 });
+  const run = open(source);
+  const before = editorProjectStore.getSnapshot();
+  const input = { name: 'recipe.capture-motion', ...address, title: '实拍走位', startMs: 0, endMs: 500 };
+  expect(run({ ...input, endMs: 0 })).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+  expect(editorProjectStore.getSnapshot()).toBe(before);
+  const capture = run(input);
+  if (!capture.ok) throw Error(capture.message);
+  const { recipeId, presetId } = capture.data;
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+  expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(source.shots);
+  expect(run({ name: 'query', target: { kind: 'action-recipe', recipeId } })).toMatchObject({
+    ok: true, data: { recipe: { id: recipeId }, motionDependencies: [{ id: presetId, name: '实拍走位' }] },
+  });
+  expect(run({ name: 'query', target: { kind: 'action-recipes', target: { shotId: targetShot.id, layerId: target.layer.id } } }))
+    .toMatchObject({ ok: true, data: { items: [{ id: recipeId, candidate: { status: 'preview-required', verifiedOnTimeline: false } }] } });
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(editorProjectStore.getSnapshot()?.project.actionRecipes).toEqual(source.actionRecipes);
+  expect(editorProjectStore.getSnapshot()?.project.userMotionPresets).toEqual(source.userMotionPresets);
+  expect(editorProjectStore.redo()).toBe(true);
+  expect(run({ name: 'recipe.apply', recipeId, shotId: targetShot.id, layerId: target.layer.id, startMs: 500, bindings: {} }))
+    .toMatchObject({ ok: true, data: { changed: true } });
+  const after = editorProjectStore.getSnapshot()!.project;
+  expect(after.shots[0]).toEqual(source.shots[0]);
+  expect(after.shots.at(-1)!.layers.find(item => item.id === target.layer.id)?.shotMotion?.tracks)
+    .toContainEqual(expect.objectContaining({ property: 'transform.offsetX',
+      keys: expect.arrayContaining([expect.objectContaining({ timeMs: 1000, value: 75 })]) }));
 });

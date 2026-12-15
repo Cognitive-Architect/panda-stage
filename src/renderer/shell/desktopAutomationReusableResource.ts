@@ -1,12 +1,12 @@
 import { ACTION_PRESET_BY_ID } from '../../domain/actions/ActionPreset';
-import { actionRecipeBindingOptions, deleteActionRecipe, LayerService, saveActionRecipe, ShotService, type Project } from '../../domain';
+import { actionRecipeBindingOptions, deleteActionRecipe, LayerMotionService, LayerService, saveActionRecipe, ShotService, type Project } from '../../domain';
 import type { DesktopAutomationRendererRequest } from '../../shared/desktop-automation-api';
 
 type Command = DesktopAutomationRendererRequest['command'];
 type Placement = Extract<Command, { name: 'animation-segment.plan' | 'animation-segment.place' }>;
 type Edit = Extract<Command, { name: 'animation-segment.save' | 'animation-segment.place'
   | 'shot-template.save' | 'shot-template.save-many' | 'shot-template.rename' | 'shot-template.delete'
-  | 'recipe.save' | 'recipe.rename' | 'recipe.delete' }>;
+  | 'recipe.save' | 'recipe.capture-motion' | 'recipe.rename' | 'recipe.delete' }>;
 type RecipeRead = Extract<Extract<Command, { name: 'query' }>['target'], { kind: 'action-recipe' }>;
 
 export function readDesktopActionRecipe(project: Project, input: RecipeRead) {
@@ -35,6 +35,7 @@ export function readDesktopActionRecipe(project: Project, input: RecipeRead) {
   };
 }
 const layers = new LayerService();
+const motion = new LayerMotionService();
 const shots = new ShotService();
 
 export function planDesktopAnimationSegment(project: Project, input: Placement) {
@@ -67,6 +68,18 @@ export function applyDesktopReusableResource(project: Project, command: Edit) {
       const recipe = command.replaceId ? next.actionRecipes?.find(item => item.id === command.replaceId) : next.actionRecipes?.at(-1);
       if (!recipe) throw new Error('The saved recipe could not be resolved.');
       return { project: existing && JSON.stringify(existing) === JSON.stringify(recipe) ? project : next, value: { recipe } };
+    }
+    case 'recipe.capture-motion': {
+      const withPreset = motion.saveUserMotionPreset(project, { ...command, name: command.title });
+      const preset = withPreset.userMotionPresets?.at(-1);
+      if (!preset) throw new Error('The selected Shot motion could not be captured.');
+      const candidate = saveActionRecipe(withPreset, { name: command.title, steps: [
+        { id: crypto.randomUUID(), kind: 'motion', offsetMs: 0, presetId: preset.id },
+      ] });
+      const recipe = candidate.actionRecipes?.at(-1);
+      if (!recipe) throw new Error('The captured recipe could not be resolved.');
+      return { project: candidate, value: { recipeId: recipe.id, presetId: preset.id,
+        shotId: command.shotId, layerId: command.layerId, captured: { startMs: command.startMs, endMs: command.endMs } } };
     }
     case 'recipe.rename': {
       const recipe = project.actionRecipes?.find(item => item.id === command.recipeId);

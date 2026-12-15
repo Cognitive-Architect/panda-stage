@@ -309,9 +309,25 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
         exportPreferences: project.exportPreferences ?? null,
         defaultExportPreferences: DEFAULT_EXPORT_PREFERENCES,
       } });
-    case 'action-recipes':
-      return ok(projectPage(project.actionRecipes ?? [], target, item => item.name,
-        item => ({ id: item.id, name: item.name, stepCount: item.steps.length })));
+    case 'action-recipes': {
+      const address = target.target;
+      if (address && !project.shots.some(shot => shot.id === address.shotId && shot.layers.some(layer => layer.id === address.layerId))) {
+        return { ok: false, code: 'NOT_FOUND', message: 'The selected recipe target is not in this Shot.' };
+      }
+      const result = projectPage(project.actionRecipes ?? [], target, item => item.name, item => {
+        const summary = { id: item.id, name: item.name, stepCount: item.steps.length };
+        if (!address) return summary;
+        const info = readDesktopActionRecipe(project, { kind: 'action-recipe', recipeId: item.id, target: address });
+        const missingMotion = info.motionDependencies.filter(entry => entry.name === null).map(entry => entry.id);
+        const missingBindings = info.bindings.filter(step => !step.options?.length).map(step => step.stepId);
+        const status = !info.target?.editable ? 'not-editable'
+          : missingMotion.length ? 'missing-motion'
+          : missingBindings.length ? 'missing-binding'
+          : info.bindings.length ? 'binding-choice' : 'preview-required';
+        return { ...summary, candidate: { status, missingMotion, missingBindings, verifiedOnTimeline: false } };
+      });
+      return ok({ ...result, ...(address ? { target: address } : {}) });
+    }
     case 'action-recipe':
       try { return ok(readDesktopActionRecipe(project, target)); }
       catch (error) { return { ok: false, code: 'NOT_FOUND', message: error instanceof Error ? error.message : 'Recipe not found.' }; }
