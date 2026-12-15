@@ -40,6 +40,7 @@ type ProductionReceipt = {
   generation?: string;
   lastRequestId?: string;
   lastExpectedRevision?: number;
+  activeImportRequestId?: string;
   session: ScriptApplyCommand['session'];
   revision: number;
   stagedDigest?: string;
@@ -58,6 +59,7 @@ type ProductionStepReceipt = {
   slotAliases?: Record<string, ProductionSavedSlot>;
   observationJobId?: string;
   copyJobId?: string;
+  importedMedia?: { assetId: string; kind: 'image' | 'audio' | 'video' };
   dependency?: string;
   code?: FailureCode;
   message?: string;
@@ -235,7 +237,7 @@ export async function startDesktopAutomation(options: {
   const productionKey = (operationId: string, generation?: string) => `${generation ?? 'legacy'}:${operationId}`;
   const stagedProduction = new Map<string, StagedProduction>();
   const pending = new Map<string, { socket?: Socket; onComplete?: (result: DesktopAutomationResult) => void; timer: NodeJS.Timeout; senderId: number; deadlineMs: number;
-    projectResult?: (result: DesktopAutomationResult) => DesktopAutomationResult; fileCommand?: ScopedFileCommand }>();
+    projectResult?: (result: DesktopAutomationResult) => DesktopAutomationResult; fileCommand?: ScopedFileCommand; detachedImportRoot?: string }>();
   const flaAvailable = (name: string) => name.startsWith('fla.inspect.video') || name.startsWith('fla.video.import')
     ? options.flaInspection?.hasVideo === true : name.startsWith('fla.inspect.sequence') || name === 'fla.sequence.import'
     ? options.flaInspection?.hasFrameSequence === true : name.startsWith('fla.inspect.parts') || name === 'fla.graphic.import' || name.startsWith('fla.parts.import')
@@ -330,6 +332,13 @@ export async function startDesktopAutomation(options: {
     const declared = new Map(units.map(unit => [unit.id, unit]));
     if (declared.size !== units.length || units.some(unit => unit.dependsOn?.some(id => !declared.has(id)))) return null;
     for (const unit of units) {
+      if ('audioFromUnit' in unit) {
+        for (const [ordinal, unitId] of Object.entries(unit.audioFromUnit ?? {})) {
+          const source = declared.get(unitId);
+          if (!unit.dependsOn?.includes(unitId) || !source || !('importMedia' in source) ||
+            Object.hasOwn(unit.audioByOrdinal?.[ordinal] ?? {}, 'audioAssetId')) return null;
+        }
+      }
       if ('script' in unit && (unit.slotReferences?.length || unit.slotAliases)) {
         const parsed = parseScriptSceneInput(unit.script);
         const addresses = [...Object.values(unit.slotAliases ?? {}), ...(unit.slotReferences ?? []).map(ref => ref.target)];
@@ -427,6 +436,29 @@ export async function startDesktopAutomation(options: {
     }
   }
 
+  function importProductionMedia(target: BrowserWindow, command: AssetImportCommand, root: string, job: ProductionReceipt,
+    onComplete: (result: DesktopAutomationResult) => void) {
+    const requestId = randomUUID();
+    const deadlineMs = Date.now() + PRODUCTION_SCRIPT_TIMEOUT_MS;
+    const timer = setTimeout(() => complete(requestId, pending.get(requestId)?.fileCommand
+      ? failure('TIMEOUT', 'The media import did not start.')
+      : { ok: false, code: 'TIMEOUT', outcomeUnknown: true, message: 'The media import may already have saved. Verify the actual Project before retrying.' }),
+    PRODUCTION_SCRIPT_TIMEOUT_MS);
+    job.activeImportRequestId = requestId;
+    pending.set(requestId, { timer, deadlineMs, senderId: target.webContents.id, detachedImportRoot: root,
+      fileCommand: command, onComplete(result) {
+        if (job.activeImportRequestId === requestId) job.activeImportRequestId = undefined;
+        onComplete(result);
+      } });
+    try {
+      target.webContents.send(IPC_CHANNELS.DESKTOP_AUTOMATION_REQUEST, {
+        requestId, sessionId, deadlineMs, appVersion: options.appVersion, command, productionMediaImport: true,
+      });
+    } catch {
+      complete(requestId, failure('UNAVAILABLE', 'The desktop editor window closed before media dispatch.'));
+    }
+  }
+
   function runProductionUnits(target: BrowserWindow, operationId: string, units: readonly ProductionScriptUnit[],
     job: ProductionReceipt) {
     const steps: ProductionStepReceipt[] = [];
@@ -455,6 +487,15 @@ export async function startDesktopAutomation(options: {
         const requiredSlots = ('slotReferences' in unit ? unit.slotReferences ?? [] : []).map(ref => ({
           ref, saved: steps.find(item => item.id === ref.unitId)?.slotAliases,
         })).map(({ ref, saved }) => ({ ref, slot: saved && Object.hasOwn(saved, ref.alias) ? saved[ref.alias] : undefined }));
+        const requiredAudio = ('audioFromUnit' in unit ? Object.entries(unit.audioFromUnit ?? {}) : [])
+          .map(([ordinal, id]) => ({ ordinal, id, media: steps.find(item => item.id === id)?.importedMedia }));
+        const missingAudio = requiredAudio.find(item => item.media?.kind !== 'audio');
+        if (missingAudio) {
+          outcomes.set(unit.id, 'blocked');
+          steps.push({ id: unit.id, status: 'blocked', dependency: missingAudio.id,
+            message: `对白 ${missingAudio.ordinal} 需要已正式导入的录音，未找到相符的音频。` });
+          continue;
+        }
         const missingSlot = requiredSlots.find(item => !item.slot);
         if (missingSlot) {
           outcomes.set(unit.id, 'blocked');
@@ -491,6 +532,22 @@ export async function startDesktopAutomation(options: {
               step.detailCount = rows.length;
             }
             step.status = isPartialProduction(result) ? 'partial' : 'succeeded';
+            if ('importMedia' in unit) {
+              const items = z.array(z.object({ status: z.string(), assetId: z.uuid().nullable(), assetKind: z.enum(['image', 'audio', 'video']).optional(),
+                sourceName: z.string(), message: z.string().nullable().optional() })).safeParse(result.data.results);
+              const item = items.success && items.data.length === 1 ? items.data[0] : undefined;
+              if (item?.assetId && item.assetKind && (item.status === 'imported' || item.status === 'duplicate')) {
+                step.importedMedia = { assetId: item.assetId, kind: item.assetKind };
+                rows.push({ kind: 'imported-media', sourceName: item.sourceName, assetKind: item.assetKind,
+                  assetId: item.assetId, status: item.status });
+              } else {
+                step.status = 'failed';
+                step.code = 'COMMAND_FAILED';
+                step.message = item?.message || 'No registered media asset was returned by the import.';
+                if (item) rows.push({ kind: 'imported-media', sourceName: item.sourceName, status: item.status, message: step.message });
+              }
+              if (rows.length) { details.set(unit.id, rows); step.detailCount = rows.length; }
+            }
             if (Array.isArray(result.data.createdShotIds)) step.shotIds = result.data.createdShotIds
               .filter((id): id is string => typeof id === 'string');
             if ('shotAliases' in unit && unit.shotAliases) {
@@ -550,10 +607,29 @@ export async function startDesktopAutomation(options: {
               (block.props ??= {})[String(ref.target.index)] = slot.binding;
             }
           }
+          const audioByOrdinal = requiredAudio.length ? { ...unit.audioByOrdinal } : unit.audioByOrdinal;
+          for (const { ordinal, media } of requiredAudio) {
+            if (audioByOrdinal && media) audioByOrdinal[ordinal] = { ...audioByOrdinal[ordinal], audioAssetId: media.assetId };
+          }
           const command: ScriptApplyCommand = { name: 'script.apply', session: job.session,
             expectedRevision: revision, script: unit.script, allowPartialConfirm: unit.allowPartialConfirm,
-            audioByOrdinal: unit.audioByOrdinal, ...(requiredSlots.length ? { scene } : {}) };
+            audioByOrdinal, ...(requiredSlots.length ? { scene } : {}) };
           runProduction(target, operationId, command, job, onOutcome, unit.slotAliases);
+        } else if ('importMedia' in unit) {
+          if (!options.importAssets) {
+            onOutcome(failure('COMMAND_FAILED', 'Formal asset import is unavailable.'));
+            return;
+          }
+          readObservationScope(target, job.session, revision, scope => {
+            if (job.cancelRequested) {
+              step.status = 'cancelled'; stop(index + 1); return;
+            }
+            if (!scope.ok) { onOutcome(scope); return; }
+            job.lastRequestId = undefined;
+            job.lastExpectedRevision = undefined;
+            importProductionMedia(target, { name: 'asset.import', session: job.session, expectedRevision: revision,
+              paths: [unit.importMedia.path] }, scope.root, job, onOutcome);
+          });
         } else if ('saveCopy' in unit) {
           const jobs = options.exportJobs;
           if (!jobs) {
@@ -917,6 +993,9 @@ export async function startDesktopAutomation(options: {
               return;
             }
             prior.cancelRequested = true;
+            if (prior.activeImportRequestId && pending.get(prior.activeImportRequestId)?.fileCommand) {
+              complete(prior.activeImportRequestId, failure('COMMAND_FAILED', 'Media import was cancelled before the file grant was used.'));
+            }
           }
           if (command.name === 'production.status' && command.unit) {
             const { id, offset = 0, limit = 25 } = command.unit;
@@ -1235,7 +1314,8 @@ export async function startDesktopAutomation(options: {
     const { requestId, projectRoot } = DesktopAutomationImportGrantSchema.parse(value);
     const request = pending.get(requestId);
     if (!request?.fileCommand || request.senderId !== event.sender.id ||
-        !request.socket || request.socket.destroyed || Date.now() >= request.deadlineMs) {
+        Date.now() >= request.deadlineMs ||
+        !(request.detachedImportRoot === projectRoot || (request.socket && !request.socket.destroyed))) {
       throw new Error('No active desktop asset import request.');
     }
     const command = request.fileCommand;

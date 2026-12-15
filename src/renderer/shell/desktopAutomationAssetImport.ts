@@ -1,7 +1,7 @@
 import type { DesktopAutomationRendererRequest, DesktopAutomationResult } from '../../shared/desktop-automation-api';
 import type { PandaStageBridge } from '../../shared/ipc/panda-stage-bridge';
 import { applyAssetImportResponse } from '../features/assets/applyAssetImportResponse';
-import { editorProjectStore, type EditorProjectSnapshot } from '../stores/EditorProjectStore';
+import { editorProjectStore, type EditorProjectOperationLease, type EditorProjectSnapshot } from '../stores/EditorProjectStore';
 
 export async function executeDesktopAssetImport(
   request: DesktopAutomationRendererRequest,
@@ -31,23 +31,42 @@ export async function executeDesktopAssetImport(
   } catch {
     return fail('UNAVAILABLE', 'The editor could not synchronize this Project before import.');
   }
+  let lease: EditorProjectOperationLease | undefined;
+  if (request.productionMediaImport) {
+    try {
+      lease = editorProjectStore.acquireProjectOperationLease({
+        projectRoot: before.projectRoot, projectId: before.project.id, revision: before.revision, openInstanceId: instanceId,
+      });
+    } catch { return fail('UNAVAILABLE', 'The editor did not grant the media import lease.'); }
+  }
   try {
     const response = await bridge.importAssets({ requestId: request.requestId, projectRoot: before.projectRoot });
-    if (!response.ok) return fail(response.error.code === 'ASSET_IMPORT_STALE_REVISION' ? 'REVISION_CONFLICT' : 'COMMAND_FAILED', response.error.message);
+    if (!response.ok) return { ok: false,
+      code: response.error.code === 'ASSET_IMPORT_STALE_REVISION' ? 'REVISION_CONFLICT' : 'COMMAND_FAILED',
+      message: response.error.message, ...(response.error.code === 'ASSET_IMPORT_ROLLBACK_FAILED' ? { outcomeUnknown: true } : {}) };
+
     if (response.status === 'cancelled') return fail('COMMAND_FAILED', 'The import was cancelled.');
     let editorSynced = editorProjectStore.getProjectInstanceId() === instanceId;
     if (editorSynced) {
-      try { applyAssetImportResponse(response, editorProjectStore); } catch { editorSynced = false; }
+      try {
+        if (lease && response.projectChanged) {
+          editorProjectStore.acceptSavedProjectCommand(lease, response.project, response.savedRevision, '导入制作素材');
+        } else if (!lease) applyAssetImportResponse(response, editorProjectStore);
+      } catch { editorSynced = false; }
     }
     const after = editorSynced ? editorProjectStore.getSnapshot() : null;
     const results = response.results.map(result => ({
       sourceName: result.sourceName, status: result.status, assetId: result.asset?.id ?? result.duplicateOfAssetId,
+      assetKind: after?.project.assets.find(asset => asset.id === (result.asset?.id ?? result.duplicateOfAssetId))?.kind,
       code: result.code, message: result.message,
     }));
     return { ok: true, data: { changed: response.projectChanged, savedRevision: response.savedRevision,
       revision: after?.revision ?? null, dirty: after?.dirty ?? null, editorSynced,
       allSucceeded: editorSynced && results.every(({ status }) => status === 'imported' || status === 'duplicate'), results } };
   } catch {
-    return fail('COMMAND_FAILED', 'Asset import result could not be confirmed. Check the Project before retrying.');
+    return { ok: false, code: 'COMMAND_FAILED', outcomeUnknown: true,
+      message: 'Asset import result could not be confirmed. Check the Project before retrying.' };
+  } finally {
+    if (lease) editorProjectStore.releaseProjectOperationLease(lease);
   }
 }

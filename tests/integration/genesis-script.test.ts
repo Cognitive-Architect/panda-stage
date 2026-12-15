@@ -1,3 +1,6 @@
+import { createDesktopAutomationAssetImporter } from '../../src/main/ipc/desktop-automation-asset-import';
+import { executeDesktopAssetImport } from '../../src/renderer/shell/desktopAutomationAssetImport';
+import { AssetImportResponseSchema } from '../../src/shared/asset-import-api';
 import { execFile } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { promisify } from 'node:util';
@@ -1035,11 +1038,28 @@ it('binds dependent production slots by committed IDs and delivers a native copy
     { getActiveJobId: () => null, getJob: () => null, cancelJob: unavailable, getCompletedOutputPath: unavailable },
     unavailable, requested => autosave.getProjectSnapshot(requested), projects,
   );
-  const ipc = Object.assign(new EventEmitter(), { handle() {}, removeHandler() {} }), senderFrame = { routingId: 17 };
+  const readImport = (requestedRoot: string) => requestedRoot === root ? { ...editor.getSnapshot()!,
+    openInstanceId: editor.getProjectInstanceId()! } : null;
+  const importAssets = createDesktopAutomationAssetImporter(new AssetImportService({
+    projectService: projects, getCurrentProjectSnapshot: readImport,
+    audioProbe: { probeAudioFile: async () => ({ codecName: 'pcm_s16le', sampleRate: 44_100, channels: 1, durationSeconds: 0.25, raw: null }) },
+  }), readImport);
+  const invoke = new Map<string, (event: unknown, request: unknown) => unknown>();
+  const ipc = Object.assign(new EventEmitter(), {
+    handle: (channel: string, callback: (event: unknown, request: unknown) => unknown) => { invoke.set(channel, callback); },
+    removeHandler: (channel: string) => { invoke.delete(channel); },
+  }), senderFrame = { routingId: 17 };
   const sender = { id: 19, mainFrame: senderFrame, isLoadingMainFrame: () => false, send: (_channel: string, raw: unknown) => {
     const request = DesktopAutomationRendererRequestSchema.parse(raw);
     const respond = (result: import('../../src/shared/desktop-automation-api').DesktopAutomationResult) =>
       ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, { requestId: request.requestId, result });
+    if (request.command.name === 'asset.import') {
+      const bridge = { importAssets: async (input: unknown) => AssetImportResponseSchema.parse(
+        await invoke.get(IPC_CHANNELS.DESKTOP_AUTOMATION_IMPORT)!({ sender, senderFrame }, input)) };
+      void executeDesktopAssetImport(request, request.command, bridge, async () => { await sync(); }, () => true)
+        .then(async result => { await sync(); respond(result); });
+      return;
+    }
     if (request.command.name !== 'query') { void executeGenesisScriptCommand(request, actions).then(respond); return; }
     const snapshot = editor.getSnapshot()!;
     respond({ ok: true, data: { session: { sessionId: request.sessionId, projectId: snapshot.project.id,
@@ -1049,7 +1069,7 @@ it('binds dependent production slots by committed IDs and delivers a native copy
   } };
   const cli = path.resolve('scripts/panda-live.cjs');
   const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, userData: directory, cliFile: cli,
-    appVersion: 'test', exportJobs, getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow });
+    appVersion: 'test', exportJobs, importAssets, getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow });
   try {
     const run = async (name: string, params?: object) => JSON.parse((await promisify(execFile)(process.execPath,
       [cli, '--session-dir', directory, name, ...(params ? [JSON.stringify(params)] : [])])).stdout);
@@ -1058,14 +1078,16 @@ it('binds dependent production slots by committed IDs and delivers a native copy
       instanceId: editor.getProjectInstanceId() };
     const receipt = { session, operationId: randomUUID() };
     const lead = { kind: 'cast', blockIndex: 1, index: 0 }, chair = { kind: 'prop', blockIndex: 1, index: 0 };
-    const follow = { id: 'next', dependsOn: ['stage'], script: '镜头：续集镜头\n出场：新称呼\n道具：另一张凳',
+    const voice = { id: 'voice', importMedia: { path: path.resolve('tests/fixtures/assets/熊猫 声音.wav') } };
+    const follow = { id: 'next', dependsOn: ['stage', 'voice'], script: '镜头：续集镜头\n出场：新称呼\n道具：另一张凳\n对白：\n旁白：新一集。',
+      audioFromUnit: { '1': 'voice' }, audioByOrdinal: { '1': { sourceStartMs: 40, sourceEndMs: 200 } },
       slotReferences: [{ target: lead, unitId: 'stage', alias: 'lead' }, { target: chair, unitId: 'stage', alias: 'stool' }] };
     const stage = { id: 'stage', script: '镜头：已保存镜头\n出场：李四[整图]\n道具：圆凳',
       slotAliases: { lead, stool: chair } };
     const handoff = { id: 'handoff', dependsOn: ['next'], saveCopy: { parentDirectory: directory, projectName: '交付副本' } };
-    const args = { ...receipt, expectedRevision: before.revision, script: { units: [handoff, follow, stage] } };
+    const args = { ...receipt, expectedRevision: before.revision, script: { units: [handoff, follow, stage, voice] } };
     await expect(run('production.submit', { ...args, script: { units: [{ ...follow,
-      slotReferences: [{ target: lead, unitId: 'stage', alias: 'stool' }] }, stage] } }))
+      slotReferences: [{ target: lead, unitId: 'stage', alias: 'stool' }] }, stage, voice] } }))
       .rejects.toMatchObject({ stdout: expect.stringContaining('INVALID_REQUEST') });
     expect(editor.getSnapshot()).toBe(before);
     await run('production.submit', args);
@@ -1079,8 +1101,10 @@ it('binds dependent production slots by committed IDs and delivers a native copy
         lead: { binding: { kind: 'cast', characterId: expect.any(String) } },
         stool: { binding: { kind: 'image', assetId: expect.any(String) } },
       } },
-      { id: 'next', status: 'succeeded', revision: before.revision + 2 },
-      { id: 'handoff', status: 'succeeded', revision: before.revision + 2, copyJobId: expect.any(String), detailCount: 1 },
+      { id: 'voice', status: 'succeeded', revision: before.revision + 2,
+        importedMedia: { kind: 'audio', assetId: expect.any(String) } },
+      { id: 'next', status: 'succeeded', revision: before.revision + 3 },
+      { id: 'handoff', status: 'succeeded', revision: before.revision + 3, copyJobId: expect.any(String), detailCount: 1 },
     ] } });
     const detail = await run('production.status', { ...receipt, unit: { id: 'handoff' } });
     expect(detail.data.items).toEqual([expect.objectContaining({ kind: 'project-copy',
@@ -1094,8 +1118,11 @@ it('binds dependent production slots by committed IDs and delivers a native copy
       expect.objectContaining({ source: expect.objectContaining({ kind: 'asset', assetId: resolved.stool.binding.assetId }) }),
     ]));
     expect(sequel.layers.some(layer => layer.id === resolved.lead.layerId || layer.id === resolved.stool.layerId)).toBe(false);
+    expect(sequel.audioClips).toEqual([expect.objectContaining({
+      role: 'dialogue', assetId: status.data.steps[1].importedMedia.assetId, offsetMs: 40,
+    })]);
     expect(editor.getSnapshot()!.project.id).toBe(session.projectId);
-    expect(editor.history.getSnapshot().undoCount).toBe(2);
+    expect(editor.history.getSnapshot().undoCount).toBe(3);
     await expect(run('production.submit', args)).resolves.toMatchObject({
       ok: true, data: { status: 'completed', steps: status.data.steps },
     });

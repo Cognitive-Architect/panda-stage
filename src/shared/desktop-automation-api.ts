@@ -1047,6 +1047,7 @@ export const DesktopAutomationRendererRequestSchema = z.object({
   flaVideoSessionId: z.uuid().optional(),
   productionOperationId: z.uuid().optional(),
   productionSlotAliases: ProductionSlotAliasesSchema.optional(),
+  productionMediaImport: z.literal(true).optional(),
   productionRecoveryRequestId: z.uuid().optional(),
 }).strict();
 

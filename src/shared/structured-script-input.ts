@@ -177,9 +177,15 @@ const ProductionUnit = z.union([
     allowPartialConfirm: z.boolean().optional(),
     audioByOrdinal: ScriptAudioByOrdinalSchema.optional(),
     slotAliases: ProductionSlotAliasesSchema.optional(),
+    audioFromUnit: z.record(z.string().regex(/^[1-9]\d{0,3}$/u), key)
+      .refine(entries => Object.keys(entries).length <= 32).optional(),
     slotReferences: ProductionSlotReferencesSchema.optional(),
     shotAliases: z.record(key, z.number().int().min(1).max(64))
       .refine(entries => Object.keys(entries).length <= 32, 'Declare at most 32 Shot aliases.').optional(),
+  }),
+  z.strictObject({
+    ...productionUnitIdentity,
+    importMedia: z.strictObject({ path: DesktopLocalProjectPathSchema }),
   }),
   z.strictObject({
     ...productionUnitIdentity,
