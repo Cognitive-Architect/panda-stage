@@ -3,6 +3,7 @@ import { characterFaceAndMouthPartIds } from '../character-part-animation';
 import type { ActionRecipe } from '../models/actionRecipe';
 import type { ReusableAnimationSegment } from '../models/reusableAnimationSegment';
 import { resolveFlaGraphicPreviewTimeline } from '../selectors/animationSourceTimeline';
+import type { SharedSceneDefinition } from '../models/sharedScene';
 import type { ShotTemplate } from '../models/shotTemplate';
 import { remapBorrowedRigAssets } from '../selectors/layerCharacterAppearance';
 import { parkedRigRecords, parkedRigVisualSources } from '../selectors/parkedRigResources';
@@ -41,7 +42,7 @@ import {
   type ProjectResourceReuseDiagnostic,
   type ProjectResourceReuseSelection,
 } from './ProjectResourceImportReuse';
-import { buildShotFromTemplateSnapshot, rebindShotContentCharacterActions } from './ShotService';
+import { buildShotFromTemplateSnapshot, rebindShotContentCharacterActions, remapShotLayerSourceDefinition } from './ShotService';
 
 export type ProjectResourceImportItemKind =
   | 'character'
@@ -379,7 +380,7 @@ function* timelinePartVisualSources(events: Shot['timelineEvents']) {
  * multiple selected items sharing animations/assets.
  */
 /** A whole Shot explicitly opted into by desktop automation, never a stored template. */
-type ShotSource = { id: string; name: string; snapshot: ShotTemplateSnapshot & Partial<Pick<Shot, 'dialogues' | 'dialogueAnchors'>> };
+type ShotSource = { id: string; name: string; snapshot: ShotTemplateSnapshot & Partial<Pick<Shot, 'dialogues' | 'dialogueAnchors' | 'sharedSceneLink'>> };
 function shotSources(project: Project, templateIds: readonly string[], wholeIds: readonly string[] = []): ShotSource[] {
   const snapshotIds = new Set(templateIds), authoredIds = new Set(wholeIds);
   return [...(project.shotTemplates ?? []).filter(item => snapshotIds.has(item.id)),
@@ -634,14 +635,26 @@ export function collectProjectResourceClosure(
     }
   };
 
+  const collectShotLayerSource = (source: Shot['layers'][number]['source'], owner: string) => {
+    if (source.kind === 'asset') collectAsset(source.assetId, 'image', owner);
+    else if (source.kind === 'video') {
+      collectAsset(source.assetId, 'video', owner);
+      if (source.audioAssetId) collectAsset(source.audioAssetId, 'audio', owner);
+    } else if (source.kind === 'animation') collectAnimation(source.animationId, owner);
+    else if (source.kind === 'character') {
+      collectedTemplateCharacterIds.add(source.characterId);
+      collectCharacter(source.characterId);
+    }
+  };
+
   const collectShotTemplate = (templateId: string, whole = false): void => {
     const key = `${whole ? 'whole-shot' : 'shot-template'}:${templateId}`;
     if (visited.has(key)) return;
     visited.add(key);
 
     const authored = whole ? sourceProject.shots.find(shot => shot.id === templateId) : undefined;
-    if (whole && (!authored || authored.sharedSceneLink)) {
-      issues.push(!authored ? '所选完整镜头在来源项目中不存在。' : '此完整镜头关联共享布景，当前不能在保留共享关系的前提下导入。');
+    if (whole && !authored) {
+      issues.push('所选完整镜头在来源项目中不存在。');
       return;
     }
     const template: ShotSource | undefined = authored
@@ -653,21 +666,20 @@ export function collectProjectResourceClosure(
     const templateLabel = `镜头模板“${template.name}”`;
     (whole ? collectedWholeShotIds : collectedShotTemplateIds).push(template.id);
     const { snapshot } = template;
-    for (const layer of snapshot.layers) {
-      const source = layer.source;
-      if (source.kind === 'asset') {
-        collectAsset(source.assetId, 'image', templateLabel);
-      } else if (source.kind === 'video') {
-        collectAsset(source.assetId, 'video', templateLabel);
-        if (source.audioAssetId) {
-          collectAsset(source.audioAssetId, 'audio', templateLabel);
-        }
-      } else if (source.kind === 'animation') {
-        collectAnimation(source.animationId, templateLabel);
-      } else if (source.kind === 'character') {
-        collectedTemplateCharacterIds.add(source.characterId);
-        collectCharacter(source.characterId);
+    if (authored?.sharedSceneLink) {
+      const link = authored.sharedSceneLink;
+      const scene = sourceProject.sharedScenes?.find(item => item.id === link.sharedSceneId);
+      const memberIds = new Set(scene?.members.map(member => member.memberId));
+      const layerIds = new Set(authored.layers.map(layer => layer.id));
+      if (!scene || Object.entries(link.memberLayerIds).some(([id, layer]) => !memberIds.has(id) || !layerIds.has(layer))
+        || Object.keys(link.memberOverrides).some(id => !memberIds.has(id))) {
+        issues.push(`${templateLabel}引用的共享布景或实例关系已失效。`);
+        return;
       }
+      for (const member of scene.members) collectShotLayerSource(member.source, `共享布景“${scene.name}”`);
+    }
+    for (const layer of snapshot.layers) {
+      collectShotLayerSource(layer.source, templateLabel);
       for (const record of parkedRigRecords(layer)) {
         for (const id of Object.values(record.registeredPartImages ?? {})) collectAsset(id, 'image', templateLabel);
         if (record.sourceCharacterId && charactersById.has(record.sourceCharacterId)) {
@@ -1044,17 +1056,17 @@ function collectTemplateDirectDependencyIds(
   const assetIds = new Set<string>();
   const animationIds = new Set<string>();
   const subtitleStyleIds = new Set<string>();
+  const collectSource = (source: Shot['layers'][number]['source']) => {
+    if (source.kind === 'asset' || source.kind === 'video') assetIds.add(source.assetId);
+    if (source.kind === 'video' && source.audioAssetId) assetIds.add(source.audioAssetId);
+    if (source.kind === 'animation') animationIds.add(source.animationId);
+  };
+  const scenes = new Map(sourceProject.sharedScenes?.map(scene => [scene.id, scene]));
   for (const template of shotSources(sourceProject, templateIds, wholeShotIds)) {
+    const link = template.snapshot.sharedSceneLink;
+    if (link) for (const member of scenes.get(link.sharedSceneId)?.members ?? []) collectSource(member.source);
     for (const layer of template.snapshot.layers) {
-      const source = layer.source;
-      if (source.kind === 'asset') {
-        assetIds.add(source.assetId);
-      } else if (source.kind === 'video') {
-        assetIds.add(source.assetId);
-        if (source.audioAssetId) assetIds.add(source.audioAssetId);
-      } else if (source.kind === 'animation') {
-        animationIds.add(source.animationId);
-      }
+      collectSource(layer.source);
       for (const assetId of layerAppearanceAssetIds(layer.characterAppearance)) assetIds.add(assetId);
       for (const record of parkedRigRecords(layer)) {
         for (const id of Object.values(record.registeredPartImages ?? {})) assetIds.add(id);
@@ -2540,7 +2552,36 @@ export function buildImportedProjectCandidate(options: {
   }
   const wholeShotResults: { sourceId: string; targetId: string }[] = [];
   const selectedOrder = selections?.filter(item => item.kind === 'shot-template' || item.kind === 'whole-shot')
-    ?? closure.shotTemplateIds.map(id => ({ id, kind: 'shot-template' as const }));
+    ?? [...closure.shotTemplateIds.map(id => ({ id, kind: 'shot-template' as const })),
+      ...(closure.wholeShotIds ?? []).map(id => ({ id, kind: 'whole-shot' as const }))];
+  const importedScenes = new Map<string, { definition: SharedSceneDefinition; memberIds: Map<string, string> }>();
+  const occupiedSceneNames = new Set((targetProject.sharedScenes ?? []).map(scene => normalizeResourceName(scene.name)));
+  const sceneIdFor = (ids: ReadonlyMap<string, string>, id: string) => {
+    const target = ids.get(id);
+    if (!target) throw new Error(`Missing remapped shared scene identity ${id}.`);
+    return target;
+  };
+  const importScene = (id: string) => {
+    const imported = importedScenes.get(id);
+    if (imported) return imported;
+    const scene = sourceProject.sharedScenes?.find(item => item.id === id);
+    if (!scene) throw new Error(`Missing shared scene ${id}.`);
+    const memberIds = new Map(scene.members.map(member => [member.memberId, allocateId()]));
+    const definition: SharedSceneDefinition = {
+      ...scene, id: allocateId(), name: allocateUniqueResourceName(scene.name, occupiedSceneNames).name,
+      createdAt: updatedAtIso, updatedAt: updatedAtIso,
+      members: scene.members.map(member => ({
+        ...member, memberId: sceneIdFor(memberIds, member.memberId),
+        ...(member.parentMemberId ? { parentMemberId: sceneIdFor(memberIds, member.parentMemberId) } : {}),
+        source: remapShotLayerSourceDefinition(member.source, {
+          assetId: remapAsset, animationId: remapAnimation, characterId: remapCharacter, expressionId: remapExpression,
+        }),
+      })),
+    };
+    const mapped = { definition, memberIds };
+    importedScenes.set(id, mapped);
+    return mapped;
+  };
   const processedShots = new Set<string>();
   for (const selection of selectedOrder) {
     const { id: templateId, kind } = selection;
@@ -2552,9 +2593,8 @@ export function buildImportedProjectCandidate(options: {
       ? sourceProject.shots.find(item => item.id === templateId)
       : sourceProject.shotTemplates?.find(item => item.id === templateId);
     if (!template) throw new Error(`Missing source Shot or template ${templateId}.`);
-    if (whole && 'sharedSceneLink' in template && template.sharedSceneLink) {
-      throw new Error('此完整镜头关联共享布景，不能静默断开后导入。');
-    }
+    const sourceLink = whole && 'sharedSceneLink' in template ? template.sharedSceneLink : undefined;
+    let layerIds: ReadonlyMap<string, string> = new Map();
     const snapshot = 'snapshot' in template ? template.snapshot : template;
     const retain = !whole && retainedIds.has(templateId);
     const allocatedName = allocateUniqueResourceName(
@@ -2564,6 +2604,7 @@ export function buildImportedProjectCandidate(options: {
     const rebased = buildShotFromTemplateSnapshot(rebindShotContentCharacterActions(sourceProject, snapshot), {
         allocateId,
         name: allocatedName.name,
+        ...(sourceLink ? { onLayerIds: ids => { layerIds = ids; } } : {}),
         remap: {
           assetId: remapAsset,
           animationId: remapAnimation,
@@ -2586,6 +2627,16 @@ export function buildImportedProjectCandidate(options: {
     if (whole) wholeShotResults.push({ sourceId: templateId, targetId: rebased.id });
     else shotTemplateResults.push({ sourceId: templateId, targetId: rebased.id, mode: retain ? 'retain' : 'instantiate' });
     if (!retain) {
+      if (sourceLink) {
+        const scene = importScene(sourceLink.sharedSceneId);
+        rebased.sharedSceneLink = {
+          ...sourceLink, sharedSceneId: scene.definition.id,
+          memberLayerIds: Object.fromEntries(Object.entries(sourceLink.memberLayerIds)
+            .map(([member, layer]) => [sceneIdFor(scene.memberIds, member), sceneIdFor(layerIds, layer)])),
+          memberOverrides: Object.fromEntries(Object.entries(sourceLink.memberOverrides)
+            .map(([member, groups]) => [sceneIdFor(scene.memberIds, member), groups])),
+        };
+      }
       createdShots.push(rebased);
     } else {
       const { durationMs, defaultSubtitleStyleId, layers, backgroundLayerId, audioClips, creativeIntents, timelineEvents, camera, retainedBeyondDuration } = rebased;
@@ -2692,6 +2743,9 @@ export function buildImportedProjectCandidate(options: {
           ...importedSubtitleStyles,
         ],
         shots: [...targetProject.shots, ...createdShots],
+        ...(importedScenes.size ? { sharedScenes: [
+          ...targetProject.sharedScenes ?? [], ...[...importedScenes.values()].map(item => item.definition),
+        ] } : {}),
         ...(importedMotionPresets.length ? { userMotionPresets: [...targetProject.userMotionPresets ?? [], ...importedMotionPresets] } : {}),
         ...(importedActionRecipes.length ? { actionRecipes: [...targetProject.actionRecipes ?? [], ...importedActionRecipes] } : {}),
         ...(importedSegments.length ? { animationSegments: [...targetProject.animationSegments ?? [], ...importedSegments] } : {}),

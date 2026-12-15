@@ -184,10 +184,12 @@ function retainShotContent(
 function cloneShotContent(
   content: ShotContent,
   allocateId: () => string,
+  onLayerIds?: (ids: ReadonlyMap<string, string>) => void,
 ): ShotContent {
   const layerIds = new Map(
     content.layers.map((layer) => [layer.id, allocateId()]),
   );
+  onLayerIds?.(layerIds);
   const hidden = content.retainedBeyondDuration;
   const retainedEvents = (hidden?.timelineEvents ?? []).filter(event => layerIds.has(event.layerId));
   const allEvents = [...content.timelineEvents, ...retainedEvents];
@@ -534,7 +536,7 @@ function remapPartVisualSource(
     : { ...source, animationId: remap.animationId?.(source.animationId) ?? source.animationId };
 }
 
-function remapShotLayerSourceDefinition(
+export function remapShotLayerSourceDefinition(
   source: Shot['layers'][number]['source'],
   remap: Partial<ShotTemplateDefinitionRemap>,
 ): Shot['layers'][number]['source'] {
@@ -590,6 +592,7 @@ export function buildShotFromTemplateSnapshot(
     name: string;
     durationMs?: number;
     remap?: Partial<ShotTemplateDefinitionRemap>;
+    onLayerIds?: (ids: ReadonlyMap<string, string>) => void;
   },
 ): Shot {
   const remap = options.remap ?? {};
@@ -792,7 +795,7 @@ export function buildShotFromTemplateSnapshot(
     } } : {}),
     ...(snapshot.camera !== undefined ? { camera: snapshot.camera } : {}),
   };
-  const cloned = cloneShotContent(content, options.allocateId);
+  const cloned = cloneShotContent(content, options.allocateId, options.onLayerIds);
   return {
     id: options.allocateId(),
     name: options.name,

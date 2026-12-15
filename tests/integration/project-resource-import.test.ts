@@ -32,6 +32,7 @@ import {
   type FlaGraphicDefinition,
   type Project,
 } from '../../src/domain';
+import { extractSharedSceneFromShot, updateSharedSceneMember } from '../../src/domain/services/SharedSceneService';
 import { evaluateFormalExportFrame } from '../../src/export-renderer/evaluateExportShotAtTime';
 import { ProjectResourceImportApplyResponseSchema } from '../../src/shared/project-resource-import-api';
 import { buildStageRenderModel } from '../../src/shared/stage/render-model';
@@ -773,6 +774,69 @@ describe('ProjectResourceImportService integration', () => {
       expect(shot.audioClips[0]!.id).not.toBe(sourceShot.audioClips[0]!.id);
     }
     expect(await readFile(path.join(sourceRoot, 'project.json'), 'utf8')).toBe(document);
+  });
+
+  it('copies one independent shared scene for complete Shots and keeps per-Shot overrides live', async () => {
+    const dir = await makeTempDir('panda-whole-shared-scene-');
+    const { sourceRoot, sourceProject, bgAssetId, propAssetId } = await createSourceFixture(dir);
+    const shots = new ShotService(), layers = new LayerService();
+    const seeded = shots.create(sourceProject, { name: '继承镜', durationMs: 2000 });
+    const firstId = seeded.shots[0]!.id;
+    const withLayer = layers.createFromAsset(seeded, firstId, {
+      version: 2, type: 'asset-image', assetId: bgAssetId, position: { x: 340, y: 240 },
+    }).project;
+    const localId = withLayer.shots[0]!.layers[0]!.id;
+    const extracted = extractSharedSceneFromShot(withLayer, firstId, { name: '片场', layerIds: [localId] }).project;
+    const duplicated = shots.duplicate(extracted, firstId, { preserveSharedSceneLink: true });
+    const scene = duplicated.sharedScenes![0]!;
+    const member = scene.members[0]!;
+    // Both local sources override the shared source. The shared-only image
+    // still has to be transferred, even though no current shot uses it.
+    const source = ProjectSchema.parse({ ...duplicated, shots: duplicated.shots.map((shot, index) => ({
+      ...shot,
+      layers: shot.layers.map(layer => ({
+        ...layer, ...(index ? { x: 810 } : {}), source: { ...layer.source, assetId: propAssetId },
+      })),
+      sharedSceneLink: { ...shot.sharedSceneLink!,
+        memberOverrides: { [member.memberId]: index ? ['source', 'transform'] : ['source'] },
+        ...(index ? { cameraOverridden: true } : {}),
+      },
+    })) });
+    const original = JSON.stringify(source);
+    await writeFile(path.join(sourceRoot, 'project.json'), original);
+    const projectService = new ProjectService(), targetRoot = path.join(dir, 'target.pandastage');
+    const { project } = await projectService.create(targetRoot, { name: '另一剧组' });
+    const scope = { projectRoot: targetRoot, project, baseRevision: 0, openInstanceId: 8 };
+    const importer = new ProjectResourceImportService({ projectService,
+      getCurrentProjectSnapshot: () => ({ project, revision: 0, openInstanceId: 8 }) });
+    const choice = await importer.selectSourceProject(scope, sourceRoot, false, true);
+    if (!choice.ok || choice.status !== 'selected') throw new Error('No formal source.');
+    const input = { ...scope, sourceToken: choice.sourceToken,
+      resources: source.shots.map(shot => ({ kind: 'whole-shot' as const, id: shot.id })) };
+    expect(importer.previewImport(input)).toMatchObject({ ok: true, wholeShotCount: 2, issues: [] });
+    await importer.importResources(input);
+    const reopened = (await projectService.openReadOnly(targetRoot)).project;
+    expect(reopened.sharedScenes).toHaveLength(1);
+    const targetScene = reopened.sharedScenes![0]!, targetMember = targetScene.members[0]!;
+    expect(targetScene.id).not.toBe(scene.id);
+    expect(targetMember.memberId).not.toBe(member.memberId);
+    const bg = reopened.assets.find(asset => asset.name === 'MountainBg')!;
+    const prop = reopened.assets.find(asset => asset.name === 'SwordProp')!;
+    expect(targetMember.source).toMatchObject({ kind: 'asset', assetId: bg.id });
+    expect(bg.id).not.toBe(bgAssetId);
+    expect(await readFile(path.join(targetRoot, bg.relativePath))).toEqual(TINY_PNG_B);
+    expect(reopened.shots.map(shot => shot.layers[0]!.id)).not.toEqual(source.shots.map(shot => shot.layers[0]!.id));
+    for (const shot of reopened.shots) {
+      expect(shot.sharedSceneLink).toMatchObject({
+        sharedSceneId: targetScene.id, memberLayerIds: { [targetMember.memberId]: shot.layers[0]!.id },
+      });
+      expect(shot.layers[0]!.source).toMatchObject({ kind: 'asset', assetId: prop.id });
+    }
+    expect(reopened.shots[1]!.sharedSceneLink).toMatchObject({ cameraOverridden: true,
+      memberOverrides: { [targetMember.memberId]: ['source', 'transform'] } });
+    const updated = updateSharedSceneMember(reopened, targetScene.id, targetMember.memberId, { x: 540 });
+    expect(updated.project.shots.map(shot => shot.layers[0]!.x)).toEqual([540, 810]);
+    expect(await readFile(path.join(sourceRoot, 'project.json'), 'utf8')).toBe(original);
   });
 
   it('imports a template as a reusable structure without creating a Shot, with remapped local dependencies', async () => {
