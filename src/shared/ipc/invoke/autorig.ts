@@ -47,6 +47,7 @@ const SplitPartSummarySchema = z.strictObject({
   visiblePixelCount: z.number().int().nonnegative(),
   inpaintedPixelCount: z.number().int().nonnegative(),
   inpaintStatus: z.enum(['none', 'exact', 'inferred', 'uncertain']),
+  previewDataUrl: z.string().max(524_288).optional(),
 });
 
 const PersonSummarySchema = z.strictObject({
@@ -157,6 +158,7 @@ export const autorigInvoke = {
       enableInpainting: z.boolean().optional(),
       drawOrderOverrides: z.record(z.string(), z.number().int().min(-1000).max(1000)).optional(),
       maskOverrides: z.record(z.string(), z.array(RectSchema).max(32)).optional(),
+      maskExcludes: z.record(z.string(), z.array(RectSchema).max(32)).optional(),
       regeneratePartSlot: CharacterSemanticSlotSchema.optional(),
       restorePartSlot: CharacterSemanticSlotSchema.optional(),
     }),
@@ -183,6 +185,7 @@ export const autorigInvoke = {
       project: ProjectSchema,
       characterId: z.uuid(),
       primaryPartId: z.uuid(),
+      sourceAssetId: z.uuid().optional(),
       boneIds: z.array(z.uuid()),
       plannedBones: z.array(PlannedBoneSummarySchema),
       mode: z.enum(['supplement', 'rebind']),
@@ -229,6 +232,7 @@ export const autorigInvoke = {
       underlapRadiusPx: z.number().int().min(0).max(48).optional(),
       enableInpainting: z.boolean().optional(),
       maskOverrides: z.record(z.string(), z.array(RectSchema).max(32)).optional(),
+      maskExcludes: z.record(z.string(), z.array(RectSchema).max(32)).optional(),
       restoreOriginal: z.boolean().optional(),
     }),
     response: z.strictObject({

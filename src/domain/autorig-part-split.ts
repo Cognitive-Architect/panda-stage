@@ -57,8 +57,10 @@ export interface AutoSplitOptions {
   readonly excludeSlots?: readonly CharacterSemanticSlot[];
   /** Custom draw-order overrides per slot. */
   readonly drawOrderOverrides?: Readonly<Record<string, number>>;
-  /** Optional explicit mask pixel overrides: slot -> array of `{x, y, width, height}` rects. */
+  /** Optional explicit mask include overrides: slot -> array of `{x, y, width, height}` rects. */
   readonly maskOverrides?: Readonly<Record<string, readonly SplitPartCropRect[]>>;
+  /** R024: Optional explicit mask exclude overrides: slot -> array of `{x, y, width, height}` rects removed from that slot (never dumped onto torso/hips). */
+  readonly maskExcludes?: Readonly<Record<string, readonly SplitPartCropRect[]>>;
   /** Affine mapping image pixels -> Character rest space; defaults to centered `(-w/2, -h/2)`. */
   readonly imageToCharacter?: AffineMatrix2D;
 }
@@ -370,7 +372,7 @@ export function splitCharacterImageIntoParts(
     labelMap.set(scratchLabels);
   }
 
-  // Apply explicit user/agent mask overrides if supplied
+  // Apply explicit user/agent mask include overrides if supplied
   if (options.maskOverrides) {
     for (const [slotKey, rects] of Object.entries(options.maskOverrides)) {
       const slotIdx = slotToIndex.get(slotKey as CharacterSemanticSlot);
@@ -383,6 +385,37 @@ export function splitCharacterImageIntoParts(
         for (let y = y0; y < y1; y += 1) {
           for (let x = x0; x < x1; x += 1) {
             if (personMask[y * width + x]) labelMap[y * width + x] = slotIdx;
+          }
+        }
+      }
+    }
+  }
+
+  // R024: Apply explicit per-slot mask exclusions: removes pixels from THAT target slot
+  // (sets label to -1 instead of forcing onto torso/hips) and prevents underlap/inpaint refill!
+  const excludedMaskBySlot = new Map<number, Uint8Array>();
+  if (options.maskExcludes) {
+    for (const [slotKey, rects] of Object.entries(options.maskExcludes)) {
+      const slotIdx = slotToIndex.get(slotKey as CharacterSemanticSlot);
+      if (slotIdx === undefined || rects.length === 0) continue;
+      let slotExcl = excludedMaskBySlot.get(slotIdx);
+      if (!slotExcl) {
+        slotExcl = new Uint8Array(total);
+        excludedMaskBySlot.set(slotIdx, slotExcl);
+      }
+      for (const r of rects) {
+        const x0 = Math.max(0, Math.floor(r.x));
+        const y0 = Math.max(0, Math.floor(r.y));
+        const x1 = Math.min(width, Math.ceil(r.x + r.width));
+        const y1 = Math.min(height, Math.ceil(r.y + r.height));
+        for (let y = y0; y < y1; y += 1) {
+          const row = y * width;
+          for (let x = x0; x < x1; x += 1) {
+            const idx = row + x;
+            slotExcl[idx] = 1;
+            if (labelMap[idx] === slotIdx) {
+              labelMap[idx] = -1;
+            }
           }
         }
       }
@@ -429,6 +462,7 @@ export function splitCharacterImageIntoParts(
       underlapRadius,
       enableInpainting,
       imgToChar,
+      ...(excludedMaskBySlot.has(slotIndex) ? { slotExcludedMask: excludedMaskBySlot.get(slotIndex)! } : {}),
     });
     if (partResult) {
       parts.push(partResult);
@@ -472,6 +506,7 @@ function buildSingleSplitPart(input: {
   readonly underlapRadius: number;
   readonly enableInpainting: boolean;
   readonly imgToChar: AffineMatrix2D;
+  readonly slotExcludedMask?: Uint8Array;
 }): AutoSplitPartResult | null {
   const { width, height, data } = input.image;
   const { labelMap, slotIndex, slot, boneInfo, allBones, underlapRadius, enableInpainting } = input;
@@ -557,6 +592,7 @@ function buildSingleSplitPart(input: {
         const sx = cropX + cx;
         const dIdx = dRow + cx;
         if (knownMask[dIdx]) continue;
+        if (input.slotExcludedMask?.[sRow + sx]) continue;
         const ownerSlot = labelMap[sRow + sx]!;
         if (ownerSlot < 0) continue; // Don't bleed outside character silhouette!
         const ownerOrder = drawOrderBySlot.get(ownerSlot) ?? 50;
@@ -636,11 +672,13 @@ export function regenerateSingleSplitPart(
   previous: AutoSplitResult,
   plannedBones: readonly AutoRigPlannedBone[],
   slot: CharacterSemanticSlot,
-  options: Pick<AutoSplitOptions, 'underlapRadiusPx' | 'enableInpainting' | 'drawOrderOverrides' | 'maskOverrides' | 'imageToCharacter'> = {},
+  options: Pick<AutoSplitOptions, 'underlapRadiusPx' | 'enableInpainting' | 'drawOrderOverrides' | 'maskOverrides' | 'maskExcludes' | 'imageToCharacter'> & {
+    readonly personMask?: Uint8Array;
+  } = {},
 ): AutoSplitPartResult {
   const merged = splitCharacterImageIntoParts(
     image,
-    Uint8Array.from(previous.labelMap, (v) => (v >= 0 ? 1 : 0)),
+    options.personMask ?? Uint8Array.from(previous.labelMap, (v) => (v >= 0 ? 1 : 0)),
     plannedBones,
     options,
   );

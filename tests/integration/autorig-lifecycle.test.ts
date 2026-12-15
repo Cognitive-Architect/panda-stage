@@ -599,17 +599,150 @@ describe('Project AutoRig Full Disk Lifecycle Integration (V1–V5 + Save/Reopen
     expect(reopenedArm.restTransform.b).toBeCloseTo(sin, 3);
     expect(reopenedArm.restTransform.c).toBeCloseTo(-sin, 3);
     expect(reopenedArm.restTransform.d).toBeCloseTo(cos, 3);
-    // Skin topology, vertex count & boneWeights MUST survive intact with finite clamped UVs!
+    // Skin topology, vertex count & boneWeights MUST survive intact with exact pixel-space UV shift!
     const skinAfter = reopenedChar.bitmapSkins?.find((s) => s.partId === armPart.partId);
     expect(skinAfter).toBeDefined();
     expect(skinAfter!.vertices.length).toBe(skinBefore.vertices.length);
     expect(skinAfter!.triangles.length).toBe(skinBefore.triangles.length);
     expect(skinAfter!.weights).toEqual(skinBefore.weights);
-    for (const v of skinAfter!.vertices) {
-      expect(v.u).toBeGreaterThanOrEqual(0);
-      expect(v.u).toBeLessThanOrEqual(1);
-      expect(v.v).toBeGreaterThanOrEqual(0);
-      expect(v.v).toBeLessThanOrEqual(1);
+    const origCrop = jobService.getDraft(gen1Start.draftId)!.originalSplitParts!.get(armSlot)!.crop;
+    const crop1 = jobService.getDraft(gen1Start.draftId)!.effectivePartBaselinesByAssetId!.get(replaced.newAssetId)!.crop;
+    for (let i = 0; i < skinBefore.vertices.length; i += 1) {
+      expect(skinAfter!.vertices[i]!.u).toBeCloseTo(skinBefore.vertices[i]!.u + (origCrop.x - crop1.x), 4);
+      expect(skinAfter!.vertices[i]!.v).toBeCloseTo(skinBefore.vertices[i]!.v + (origCrop.y - crop1.y), 4);
     }
+
+    // --- R025: Chained 2x crop-origin-shifting single-part replaces + failed-save non-advancement + exact restore + Undo sync ---
+    // Record exact world position of source pixel `(origCrop.x + u0, origCrop.y + v0)` under original manual restTransform!
+    const mapPt = (m: { a: number; b: number; c: number; d: number; tx: number; ty: number }, x: number, y: number) => ({
+      x: m.a * x + m.c * y + m.tx,
+      y: m.b * x + m.d * y + m.ty,
+    });
+    const sampleVert0 = skinBefore.vertices[0]!;
+    const expectedWorld0 = mapPt(manualRest, sampleVert0.u, sampleVert0.v);
+    const otherPartsBeforeR025 = reopenedChar.parts
+      .filter((p) => p.partId !== armPart.partId)
+      .map((p) => ({ partId: p.partId, assetId: p.assetId, restTransform: p.restTransform }));
+
+    // Step A: Verify Replace #1 preserved exact world alignment
+    const world1 = mapPt(reopenedArm.restTransform, skinAfter!.vertices[0]!.u, skinAfter!.vertices[0]!.v);
+    expect(world1.x).toBeCloseTo(expectedWorld0.x, 3);
+    expect(world1.y).toBeCloseTo(expectedWorld0.y, 3);
+
+    // Step B: Simulate a FAILED Replace (stale baseRevision) -> MUST throw and MUST NOT advance effective baseline!
+    await expect(
+      jobService.regenerateAndReplaceSplitPart({
+        draftId: gen1Start.draftId,
+        project: currentProj,
+        projectRoot: created.projectRoot,
+        baseRevision: currentRev - 1, // stale revision!
+        assetImportService: importer,
+        characterId: splitChar.id,
+        partId: armPart.partId,
+        slot: armSlot,
+        splitOptions: { enableInpainting: true, underlapRadiusPx: 2 },
+        operationId: 'op-r025-failed-stale',
+      }),
+    ).rejects.toThrow();
+    expect(jobService.getDraft(gen1Start.draftId)!.effectivePartBaselinesByAssetId!.get(replaced.newAssetId)!.crop).toEqual(crop1);
+
+    // Step C: Replace #2 with DIFFERENT operationId and shifted crop origin (smaller underlap + maskExcludes)!
+    const excludeLeft = { x: origCrop.x, y: origCrop.y, width: Math.max(6, Math.floor(origCrop.width * 0.25)), height: origCrop.height };
+    const replaced2 = await jobService.regenerateAndReplaceSplitPart({
+      draftId: gen1Start.draftId,
+      project: currentProj,
+      projectRoot: created.projectRoot,
+      baseRevision: currentRev,
+      assetImportService: importer,
+      characterId: splitChar.id,
+      partId: armPart.partId,
+      slot: armSlot,
+      splitOptions: { enableInpainting: true, underlapRadiusPx: 2, maskExcludes: { [armSlot]: [excludeLeft] } },
+      operationId: 'op-r025-replace-2',
+    });
+    expect(replaced2.alreadyCommitted).toBe(false);
+    expect(replaced2.newAssetId).not.toBe(replaced.newAssetId);
+    const projAfterReplace1 = currentProj;
+    const revAfterReplace1 = currentRev;
+    currentProj = replaced2.project;
+    currentRev = replaced2.savedRevision;
+
+    const crop2 = jobService.getDraft(gen1Start.draftId)!.effectivePartBaselinesByAssetId!.get(replaced2.newAssetId)!.crop;
+    // Ensure Replace #1 -> Replace #2 actually shifted crop origin!
+    expect(crop2.x !== crop1.x || crop2.y !== crop1.y).toBe(true);
+    const charAfter2 = currentProj.characters.find((c) => c.id === splitChar.id) as AdaptivePartsCharacter;
+    const armAfter2 = charAfter2.parts.find((p) => p.partId === armPart.partId)!;
+    const skinAfter2 = charAfter2.bitmapSkins!.find((s) => s.partId === armPart.partId)!;
+    // ZERO cumulative drift on BOTH restTransform AND UV across chained Replace #1 -> Replace #2!
+    const world2 = mapPt(armAfter2.restTransform, skinAfter2.vertices[0]!.u, skinAfter2.vertices[0]!.v);
+    expect(world2.x).toBeCloseTo(expectedWorld0.x, 3);
+    expect(world2.y).toBeCloseTo(expectedWorld0.y, 3);
+    expect(armAfter2.restTransform.a).toBeCloseTo(cos, 3);
+    expect(armAfter2.restTransform.b).toBeCloseTo(sin, 3);
+    expect(skinAfter2.vertices[0]!.u).toBeCloseTo(sampleVert0.u + (origCrop.x - crop2.x), 4);
+    expect(skinAfter2.vertices[0]!.v).toBeCloseTo(sampleVert0.v + (origCrop.y - crop2.y), 4);
+    expect(skinAfter2.weights).toEqual(skinBefore.weights);
+
+    // Step D: Restore Original (#3) -> MUST return bit-for-bit to exact original manualRest & original UVs!
+    const restored = await jobService.regenerateAndReplaceSplitPart({
+      draftId: gen1Start.draftId,
+      project: currentProj,
+      projectRoot: created.projectRoot,
+      baseRevision: currentRev,
+      assetImportService: importer,
+      characterId: splitChar.id,
+      partId: armPart.partId,
+      slot: armSlot,
+      restoreOriginal: true,
+      operationId: 'op-r025-restore-original',
+    });
+    expect(restored.alreadyCommitted).toBe(false);
+    currentProj = restored.project;
+    currentRev = restored.savedRevision;
+
+    // Cold reopen from disk & verify ZERO drift after 2x chained replace + restore!
+    const reopenedRestored = await projectService.open(created.projectRoot);
+    const restoredChar = reopenedRestored.project.characters.find((c) => c.id === splitChar.id) as AdaptivePartsCharacter;
+    const restoredArm = restoredChar.parts.find((p) => p.partId === armPart.partId)!;
+    const restoredSkin = restoredChar.bitmapSkins!.find((s) => s.partId === armPart.partId)!;
+    expect(restoredArm.restTransform.a).toBeCloseTo(manualRest.a, 4);
+    expect(restoredArm.restTransform.b).toBeCloseTo(manualRest.b, 4);
+    expect(restoredArm.restTransform.c).toBeCloseTo(manualRest.c, 4);
+    expect(restoredArm.restTransform.d).toBeCloseTo(manualRest.d, 4);
+    expect(restoredArm.restTransform.tx).toBeCloseTo(manualRest.tx, 3);
+    expect(restoredArm.restTransform.ty).toBeCloseTo(manualRest.ty, 3);
+    for (let i = 0; i < skinBefore.vertices.length; i += 1) {
+      expect(restoredSkin.vertices[i]!.u).toBeCloseTo(skinBefore.vertices[i]!.u, 4);
+      expect(restoredSkin.vertices[i]!.v).toBeCloseTo(skinBefore.vertices[i]!.v, 4);
+    }
+    expect(
+      restoredChar.parts
+        .filter((p) => p.partId !== armPart.partId)
+        .map((p) => ({ partId: p.partId, assetId: p.assetId, restTransform: p.restTransform })),
+    ).toEqual(otherPartsBeforeR025);
+
+    // Step E: Undo simulation (re-save Replace #1 state with asset A1, then replace again -> baseline resolves via A1 with ZERO drift!)
+    await projectService.save(created.projectRoot, projAfterReplace1, currentRev + 1);
+    currentProj = projAfterReplace1;
+    currentRev += 1;
+    void revAfterReplace1;
+    const afterUndoReplace = await jobService.regenerateAndReplaceSplitPart({
+      draftId: gen1Start.draftId,
+      project: currentProj,
+      projectRoot: created.projectRoot,
+      baseRevision: currentRev,
+      assetImportService: importer,
+      characterId: splitChar.id,
+      partId: armPart.partId,
+      slot: armSlot,
+      splitOptions: { enableInpainting: true, underlapRadiusPx: 16 },
+      operationId: 'op-r025-after-undo',
+    });
+    const charAfterUndoReplace = afterUndoReplace.project.characters.find((c) => c.id === splitChar.id) as AdaptivePartsCharacter;
+    const armAfterUndoReplace = charAfterUndoReplace.parts.find((p) => p.partId === armPart.partId)!;
+    const skinAfterUndoReplace = charAfterUndoReplace.bitmapSkins!.find((s) => s.partId === armPart.partId)!;
+    const worldUndo = mapPt(armAfterUndoReplace.restTransform, skinAfterUndoReplace.vertices[0]!.u, skinAfterUndoReplace.vertices[0]!.v);
+    expect(worldUndo.x).toBeCloseTo(expectedWorld0.x, 3);
+    expect(worldUndo.y).toBeCloseTo(expectedWorld0.y, 3);
   }, 30_000);
 });

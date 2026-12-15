@@ -79,6 +79,7 @@ export const AutoRigEditOperationSchema = z.discriminatedUnion('kind', [
     enableInpainting: z.boolean().optional(),
     drawOrderOverrides: z.record(z.string(), z.number().int().min(-1000).max(1000)).optional(),
     maskOverrides: z.record(z.string(), z.array(RectSchema).max(32)).optional(),
+    maskExcludes: z.record(z.string(), z.array(RectSchema).max(32)).optional(),
     regeneratePartSlot: CharacterSemanticSlotSchema.optional(),
     restorePartSlot: CharacterSemanticSlotSchema.optional(),
   }),
@@ -164,6 +165,7 @@ export const AutoRigApplyOperationSchema = z.discriminatedUnion('kind', [
     underlapRadiusPx: z.number().int().min(0).max(48).optional(),
     enableInpainting: z.boolean().optional(),
     maskOverrides: z.record(z.string(), z.array(RectSchema).max(32)).optional(),
+    maskExcludes: z.record(z.string(), z.array(RectSchema).max(32)).optional(),
     restoreOriginal: z.boolean().optional(),
   }),
 ]);

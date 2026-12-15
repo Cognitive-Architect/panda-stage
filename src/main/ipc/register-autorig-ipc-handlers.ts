@@ -3,6 +3,7 @@ import type { Project } from '../../domain';
 import { autorigInvoke, type AutoRigDraftSummary } from '../../shared/ipc/invoke/autorig';
 import type { AssetImportService } from '../services/AssetImportService';
 import type { AutoRigDraftRecord, AutoRigJobService } from '../services/autorig/AutoRigJobService';
+import { encodeRgbaToPngBuffer } from '../services/autorig/RgbaImageCodec';
 import { createIpcRegistrar } from './registration';
 import { assertChannelTrustedSender } from './trusted-sender';
 
@@ -16,6 +17,38 @@ export interface AutoRigIpcDependencies {
     baseRevision: number,
     openInstanceId: number,
   ) => boolean;
+}
+
+function encodeSplitPartPreviewDataUrl(
+  rgba: { readonly width: number; readonly height: number; readonly data: Uint8ClampedArray },
+): string | undefined {
+  const maxDim = 256;
+  const { width, height, data } = rgba;
+  if (width <= 0 || height <= 0) return undefined;
+  let outW = width;
+  let outH = height;
+  let outData = data;
+  if (width > maxDim || height > maxDim) {
+    const scale = maxDim / Math.max(width, height);
+    outW = Math.max(1, Math.round(width * scale));
+    outH = Math.max(1, Math.round(height * scale));
+    outData = new Uint8ClampedArray(outW * outH * 4);
+    for (let y = 0; y < outH; y += 1) {
+      const sy = Math.min(height - 1, Math.floor((y + 0.5) / scale));
+      for (let x = 0; x < outW; x += 1) {
+        const sx = Math.min(width - 1, Math.floor((x + 0.5) / scale));
+        const si = (sy * width + sx) * 4;
+        const di = (y * outW + x) * 4;
+        outData[di] = data[si]!;
+        outData[di + 1] = data[si + 1]!;
+        outData[di + 2] = data[si + 2]!;
+        outData[di + 3] = data[si + 3]!;
+      }
+    }
+  }
+  const png = encodeRgbaToPngBuffer({ width: outW, height: outH, data: outData });
+  const dataUrl = `data:image/png;base64,${png.toString('base64')}`;
+  return dataUrl.length <= 524_288 ? dataUrl : undefined;
 }
 
 function summarizeDraft(draft: AutoRigDraftRecord): AutoRigDraftSummary {
@@ -61,17 +94,21 @@ function summarizeDraft(draft: AutoRigDraftRecord): AutoRigDraftSummary {
     })),
     ...(draft.splitResult
       ? {
-          splitParts: draft.splitResult.parts.map((p) => ({
-            partKey: p.partKey,
-            boneKey: p.boneKey,
-            slot: p.slot,
-            displayName: p.displayName,
-            drawOrder: p.drawOrder,
-            crop: p.crop,
-            visiblePixelCount: p.visiblePixelCount,
-            inpaintedPixelCount: p.inpaintedPixelCount,
-            inpaintStatus: p.inpaintStatus,
-          })),
+          splitParts: draft.splitResult.parts.map((p) => {
+            const previewDataUrl = encodeSplitPartPreviewDataUrl(p.rgba);
+            return {
+              partKey: p.partKey,
+              boneKey: p.boneKey,
+              slot: p.slot,
+              displayName: p.displayName,
+              drawOrder: p.drawOrder,
+              crop: p.crop,
+              visiblePixelCount: p.visiblePixelCount,
+              inpaintedPixelCount: p.inpaintedPixelCount,
+              inpaintStatus: p.inpaintStatus,
+              ...(previewDataUrl ? { previewDataUrl } : {}),
+            };
+          }),
         }
       : {}),
     warnings: [...draft.warnings],
@@ -152,6 +189,7 @@ export function registerAutoRigIpcHandlers(deps: AutoRigIpcDependencies): () => 
         ...(req.enableInpainting !== undefined ? { enableInpainting: req.enableInpainting } : {}),
         ...(req.drawOrderOverrides ? { drawOrderOverrides: req.drawOrderOverrides } : {}),
         ...(req.maskOverrides ? { maskOverrides: req.maskOverrides } : {}),
+        ...(req.maskExcludes ? { maskExcludes: req.maskExcludes } : {}),
       },
     });
     return autorigInvoke.editDraft.response.parse(summarizeDraft(draft));
@@ -181,6 +219,7 @@ export function registerAutoRigIpcHandlers(deps: AutoRigIpcDependencies): () => 
       project: result.project,
       characterId: result.characterId,
       primaryPartId: result.primaryPartId,
+      ...(result.sourceAssetId ? { sourceAssetId: result.sourceAssetId } : {}),
       boneIds: [...result.boneIds],
       plannedBones: result.plannedBones.map((b) => ({
         key: b.key,
@@ -255,6 +294,7 @@ export function registerAutoRigIpcHandlers(deps: AutoRigIpcDependencies): () => 
         ...(req.underlapRadiusPx !== undefined ? { underlapRadiusPx: req.underlapRadiusPx } : {}),
         ...(req.enableInpainting !== undefined ? { enableInpainting: req.enableInpainting } : {}),
         ...(req.maskOverrides ? { maskOverrides: req.maskOverrides } : {}),
+        ...(req.maskExcludes ? { maskExcludes: req.maskExcludes } : {}),
       },
     });
     return autorigInvoke.replaceSplitPart.response.parse({

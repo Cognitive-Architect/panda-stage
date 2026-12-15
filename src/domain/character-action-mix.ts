@@ -104,7 +104,7 @@ export function characterActionMaskPartIds(
   mask: CharacterActionChannelMask | undefined,
   character: AdaptivePartsCharacter,
 ): ReadonlySet<string> | null {
-  if (!mask?.partIds?.length && !mask?.boneIds?.length) return null;
+  if (mask?.partIds === undefined && mask?.boneIds === undefined) return null;
   const partIds = new Set<string>(mask.partIds ?? []);
   if (mask.boneIds?.length) {
     const boneIds = characterActionMaskBoneIds(mask, character);

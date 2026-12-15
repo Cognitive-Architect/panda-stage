@@ -29,6 +29,8 @@ import {
   CHARACTER_BONE_MAX_COUNT,
   CharacterBoneSchema,
   type AdaptivePartsCharacter,
+  type Character,
+  type CharacterBitmapSkin,
   type CharacterBone,
   type CharacterBoneRestLocal,
   type CharacterPart,
@@ -1363,8 +1365,54 @@ export function applyAutoRigPlan(
     if (!finalBoneIds.has(key)) delete nextBindPose[key];
   }
 
-  // Prune any dangling actions/bodyPoses/skins pointing to bones removed during explicit rebind,
-  // and track removed action IDs so shot timelineEvents/mappings stay strictly valid (R005).
+  // R005 + R022: Canonical character + shot dependent pruning BEFORE schema validation
+  // so actions/poses/skins referencing removed bones are pruned before AdaptivePartsCharacterSchema.parse!
+  const prunedChar = pruneCharacterRigDependents(
+    {
+      ...character,
+      bones: finalBones,
+      bindPose: nextBindPose,
+    },
+    finalBoneIds,
+  );
+  const nextCharacter = prunedChar.character;
+  const nextShots = pruneInvalidCharacterShotReferences(
+    project.shots,
+    characterId,
+    prunedChar.validActionIds,
+    finalBoneIds,
+  );
+
+  const nextProject = ProjectSchema.parse({
+    ...project,
+    updatedAt: new Date().toISOString(),
+    characters: project.characters.map((c) => (c.id === characterId ? nextCharacter : c)),
+    shots: nextShots,
+  });
+
+  return {
+    project: nextProject,
+    characterId,
+    boneIds: finalBones.map((b) => b.id),
+    boneIdByKey,
+    preservedBoneIds,
+    createdBoneIds,
+  };
+}
+
+/**
+ * R005 + R022: Single canonical character-level rig dependent pruner.
+ * Keeps all valid Part/Bone channels, action identities, and user edits while
+ * removing only references to bones that no longer exist in `finalBoneIds`.
+ */
+export function pruneCharacterRigDependents(
+  character: AdaptivePartsCharacter,
+  finalBoneIds: ReadonlySet<string>,
+): {
+  readonly character: AdaptivePartsCharacter;
+  readonly removedActionIds: ReadonlySet<string>;
+  readonly validActionIds: ReadonlySet<string>;
+} {
   const removedActionIds = new Set<string>();
   const nextActions = character.actions?.flatMap((action) => {
     if (!('kind' in action) || !action.boneTracks?.length) return [action];
@@ -1408,8 +1456,6 @@ export function applyAutoRigPlan(
 
   const nextCharacter = AdaptivePartsCharacterSchema.parse({
     ...character,
-    bones: finalBones,
-    bindPose: nextBindPose,
     ...(character.actions ? { actions: nextActions?.length ? nextActions : undefined } : {}),
     ...(character.motionMappings ? { motionMappings: nextMotionMappings?.length ? nextMotionMappings : undefined } : {}),
     ...(character.universalMotionMappings
@@ -1419,75 +1465,400 @@ export function applyAutoRigPlan(
     ...(character.vectorSkins ? { vectorSkins: nextVectorSkins?.length ? nextVectorSkins : undefined } : {}),
     ...(character.bitmapSkins ? { bitmapSkins: nextBitmapSkins?.length ? nextBitmapSkins : undefined } : {}),
   });
+  const validActionIds = new Set((nextCharacter.actions ?? []).map((a) => a.id));
+  return { character: nextCharacter, removedActionIds, validActionIds };
+}
 
-  // Also prune stale bone tracks / locks / base poses AND dangling action/mask refs on timeline events (R005).
-  const nextShots = project.shots.map((shot) => {
+/**
+ * R005 + R022: Single canonical Shot-level bone/action reference pruner shared by
+ * `applyAutoRigPlan`, GUI (`CharacterAutoRigControl`), and CLI (`desktopAutomationAutoRig`).
+ *
+ * Cleans ONLY invalid references to removed actions/bones on layers targeting `characterId`:
+ * - `shot.timelineEvents` (dangling actions & bone masks — NEVER expands an empty bone mask into full-body!)
+ * - `layer.endEffectorLocks`
+ * - `layer.characterBoneBasePose`
+ * - `layer.shotMotion.tracks` (`character-bone` tracks)
+ *
+ * Preserves all legal Part/Bone channels, action identities, and untouched layers/shots.
+ */
+export function pruneInvalidCharacterShotReferences(
+  shots: Project['shots'],
+  characterId: string,
+  validActionIds: ReadonlySet<string>,
+  validBoneIds: ReadonlySet<string>,
+): Project['shots'] {
+  return shots.map((shot) => {
     const ownedLayerIds = new Set(
       shot.layers
         .filter((layer) => layer.source.kind === 'character' && layer.source.characterId === characterId)
         .map((layer) => layer.id),
     );
+    if (ownedLayerIds.size === 0) return shot;
+
     const nextTimelineEvents = shot.timelineEvents.flatMap((event) => {
       if (event.type !== 'character-action' || !ownedLayerIds.has(event.layerId)) return [event];
-      if (removedActionIds.has(event.actionId)) return [];
+      if (!validActionIds.has(event.actionId)) return [];
       if (event.mask?.boneIds?.length) {
-        const keptBoneIds = event.mask.boneIds.filter((id) => finalBoneIds.has(id));
-        const nextMask = {
-          ...event.mask,
-          ...(keptBoneIds.length > 0 ? { boneIds: keptBoneIds } : { boneIds: undefined }),
-        };
-        const hasAnyMask = Boolean(nextMask.partIds?.length || nextMask.boneIds?.length);
-        return [{ ...event, ...(hasAnyMask ? { mask: nextMask } : { mask: undefined }) }];
+        const keptBoneIds = event.mask.boneIds.filter((id) => validBoneIds.has(id));
+        if (keptBoneIds.length > 0) {
+          return [{ ...event, mask: { ...event.mask, boneIds: keptBoneIds } }];
+        }
+        // R022: Never drop `mask` or `boneIds` when every masked bone was removed!
+        // If legal `partIds` remain, keep `boneIds: []` so bone scope stays empty (not all bones);
+        // if it was a bone-only mask with zero remaining targets, remove the obsolete event cleanly.
+        if (event.mask.partIds?.length) {
+          return [{ ...event, mask: { ...event.mask, boneIds: [] } }];
+        }
+        return [];
       }
       return [event];
     });
+
+    const nextLayers = shot.layers.map((layer) => {
+      if (layer.source.kind !== 'character' || layer.source.characterId !== characterId) return layer;
+      const nextLocks = layer.endEffectorLocks?.filter((l) => validBoneIds.has(l.boneId));
+      const nextBase = layer.characterBoneBasePose
+        ? Object.fromEntries(Object.entries(layer.characterBoneBasePose).filter(([id]) => validBoneIds.has(id)))
+        : undefined;
+      const nextShotMotion = layer.shotMotion
+        ? {
+            ...layer.shotMotion,
+            tracks: layer.shotMotion.tracks.filter(
+              (t) => t.target.kind !== 'character-bone' || validBoneIds.has(t.target.boneId),
+            ),
+          }
+        : undefined;
+      const nextLayer = { ...layer };
+      if (nextLocks !== undefined) {
+        if (nextLocks.length > 0) nextLayer.endEffectorLocks = nextLocks;
+        else delete nextLayer.endEffectorLocks;
+      }
+      if (nextBase !== undefined) {
+        if (Object.keys(nextBase).length > 0) nextLayer.characterBoneBasePose = nextBase;
+        else delete nextLayer.characterBoneBasePose;
+      }
+      if (nextShotMotion !== undefined) nextLayer.shotMotion = nextShotMotion;
+      return nextLayer;
+    });
+
     return {
       ...shot,
       timelineEvents: nextTimelineEvents,
-      layers: shot.layers.map((layer) => {
-        if (layer.source.kind !== 'character' || layer.source.characterId !== characterId) return layer;
-        const nextLocks = layer.endEffectorLocks?.filter((l) => finalBoneIds.has(l.boneId));
-        const nextBase = layer.characterBoneBasePose
-          ? Object.fromEntries(Object.entries(layer.characterBoneBasePose).filter(([id]) => finalBoneIds.has(id)))
-          : undefined;
-        const nextShotMotion = layer.shotMotion
-          ? {
-              ...layer.shotMotion,
-              tracks: layer.shotMotion.tracks.filter(
-                (t) => t.target.kind !== 'character-bone' || finalBoneIds.has(t.target.boneId),
-              ),
-            }
-          : undefined;
-        const nextLayer = { ...layer };
-        if (nextLocks !== undefined) {
-          if (nextLocks.length > 0) nextLayer.endEffectorLocks = nextLocks;
-          else delete nextLayer.endEffectorLocks;
-        }
-        if (nextBase !== undefined) {
-          if (Object.keys(nextBase).length > 0) nextLayer.characterBoneBasePose = nextBase;
-          else delete nextLayer.characterBoneBasePose;
-        }
-        if (nextShotMotion !== undefined) nextLayer.shotMotion = nextShotMotion;
-        return nextLayer;
-      }),
+      layers: nextLayers,
     };
   });
+}
+
+function approxEqual(a: number | undefined, b: number | undefined, eps = 1e-4): boolean {
+  if (a === undefined && b === undefined) return true;
+  if (a === undefined || b === undefined) return false;
+  return Math.abs(a - b) <= eps;
+}
+
+function sameRestLocal(a: CharacterBoneRestLocal | undefined, b: CharacterBoneRestLocal | undefined): boolean {
+  if (!a || !b) return a === b;
+  return approxEqual(a.x, b.x) && approxEqual(a.y, b.y) && approxEqual(a.rotationDeg, b.rotationDeg);
+}
+
+/**
+ * R022: Verifies whether a prior `applyImageRigDraft` result has ACTUALLY been committed
+ * into `project` (comparing real bone coordinates, hierarchy, bindPose, skin, and rebind shot
+ * cleanliness — NOT merely checking whether character/bone/skin IDs already existed!).
+ */
+export function isAutoRigImageResultCommitted(
+  project: Project,
+  receipt: {
+    readonly project: Project;
+    readonly characterId: string;
+    readonly primaryPartId: string;
+    readonly boneIds: readonly string[];
+    readonly mode: AutoRigApplyMode;
+    readonly skinId?: string;
+    readonly generatedSkin?: CharacterBitmapSkin;
+  },
+): boolean {
+  const actualChar = project.characters.find((c) => c.id === receipt.characterId);
+  const expectedChar = receipt.project.characters.find((c) => c.id === receipt.characterId);
+  if (actualChar?.mode !== 'adaptive-parts' || expectedChar?.mode !== 'adaptive-parts') {
+    return false;
+  }
+  if (!actualChar.parts.some((p) => p.partId === receipt.primaryPartId)) {
+    return false;
+  }
+
+  const actualBones = actualChar.bones ?? [];
+  const expectedBones = expectedChar.bones ?? [];
+  if (actualBones.length !== expectedBones.length) return false;
+  const actualById = new Map(actualBones.map((b) => [b.id, b] as const));
+  for (const exp of expectedBones) {
+    const act = actualById.get(exp.id);
+    if (!act) return false;
+    if (
+      act.name !== exp.name ||
+      act.parentBoneId !== exp.parentBoneId ||
+      act.partId !== exp.partId ||
+      act.semanticSlot !== exp.semanticSlot ||
+      act.inheritRotation !== exp.inheritRotation ||
+      !approxEqual(act.length, exp.length) ||
+      !approxEqual(act.minDeg, exp.minDeg) ||
+      !approxEqual(act.maxDeg, exp.maxDeg) ||
+      !sameRestLocal(act.restLocal, exp.restLocal)
+    ) {
+      return false;
+    }
+  }
+
+  const actualBind = actualChar.bindPose ?? {};
+  const expectedBind = expectedChar.bindPose ?? {};
+  const expectedBindKeys = Object.keys(expectedBind);
+  if (Object.keys(actualBind).length !== expectedBindKeys.length) return false;
+  for (const key of expectedBindKeys) {
+    if (!sameRestLocal(actualBind[key], expectedBind[key])) return false;
+  }
+
+  if (receipt.skinId) {
+    const actualSkin = actualChar.bitmapSkins?.find((s) => s.id === receipt.skinId);
+    if (!actualSkin) return false;
+    if (
+      receipt.generatedSkin &&
+      (actualSkin.partId !== receipt.generatedSkin.partId ||
+        actualSkin.vertices.length !== receipt.generatedSkin.vertices.length ||
+        actualSkin.triangles.length !== receipt.generatedSkin.triangles.length)
+    ) {
+      return false;
+    }
+  }
+
+  if (receipt.mode === 'rebind') {
+    const validBoneIds = new Set(expectedBones.map((b) => b.id));
+    for (const shot of project.shots) {
+      const ownedLayerIds = new Set(
+        shot.layers
+          .filter((l) => l.source.kind === 'character' && l.source.characterId === receipt.characterId)
+          .map((l) => l.id),
+      );
+      if (ownedLayerIds.size === 0) continue;
+      for (const layer of shot.layers) {
+        if (!ownedLayerIds.has(layer.id)) continue;
+        if (layer.endEffectorLocks?.some((l) => !validBoneIds.has(l.boneId))) return false;
+        if (layer.characterBoneBasePose && Object.keys(layer.characterBoneBasePose).some((id) => !validBoneIds.has(id))) {
+          return false;
+        }
+        if (layer.shotMotion?.tracks.some((t) => t.target.kind === 'character-bone' && !validBoneIds.has(t.target.boneId))) {
+          return false;
+        }
+      }
+      for (const ev of shot.timelineEvents) {
+        if (ev.type === 'character-action' && ownedLayerIds.has(ev.layerId)) {
+          if (ev.mask?.boneIds?.some((id) => !validBoneIds.has(id))) return false;
+        }
+      }
+    }
+  }
+
+  return true;
+}
+
+function affectedRigFieldsSnapshot(character: Character): unknown {
+  if (character.mode === 'single-image') {
+    return { mode: 'single-image', baseAssetId: character.baseAssetId };
+  }
+  if (character.mode === 'adaptive-parts') {
+    return {
+      mode: 'adaptive-parts',
+      sourceRootTransform: character.sourceRootTransform,
+      parts: character.parts,
+      bones: character.bones ?? [],
+      bindPose: character.bindPose ?? {},
+      bitmapSkins: character.bitmapSkins ?? [],
+      vectorSkins: character.vectorSkins ?? [],
+    };
+  }
+  return { mode: character.mode, id: character.id };
+}
+
+/**
+ * R023: Checks whether affected rig fields (parts, bones, bindPose, skins, baseAssetId)
+ * changed concurrently on the target character between `startChar` and `latestChar`.
+ * Non-rig edits (character rename, action library edits, expressions, etc.) do NOT conflict!
+ */
+export function hasAffectedRigConflict(startChar: Character, latestChar: Character): boolean {
+  if (startChar.mode !== latestChar.mode) return true;
+  return JSON.stringify(affectedRigFieldsSnapshot(startChar)) !== JSON.stringify(affectedRigFieldsSnapshot(latestChar));
+}
+
+export interface MergeAutoRigImageResultInput {
+  readonly startProject: Project;
+  readonly latestProject: Project;
+  readonly applied: {
+    readonly project: Project;
+    readonly characterId: string;
+    readonly primaryPartId: string;
+    readonly boneIds: readonly string[];
+    readonly mode: AutoRigApplyMode;
+    readonly skinId?: string;
+    readonly generatedSkin?: CharacterBitmapSkin;
+  };
+  readonly sourceAssetId?: string;
+}
+
+export type MergeAutoRigImageResultOutcome =
+  | { readonly ok: true; readonly project: Project }
+  | {
+      readonly ok: false;
+      readonly code: 'ASSET_CONFLICT' | 'RIG_CONFLICT' | 'TARGET_MISSING';
+      readonly message: string;
+    };
+
+/**
+ * R022 + R023: Single authoritative field-level merger & conflict guard shared by BOTH
+ * GUI (`CharacterAutoRigControl`) and CLI (`desktopAutomationAutoRig`) when committing
+ * Main's single-allocated `applyImageRigDraft` result onto live `EditorProjectStore`.
+ *
+ * - Rejects source asset deletion / in-place content replacement (`ASSET_CONFLICT`).
+ * - Rejects concurrent edits to the target character's rig fields (`RIG_CONFLICT`).
+ * - Preserves concurrent non-conflicting edits on BOTH unrelated shots/characters AND the
+ *   SAME character (rename, action library edits, expressions, voice/scale settings, etc.).
+ * - Applies complete canonical character + shot cleanup (`endEffectorLocks`,
+ *   `characterBoneBasePose`, `shotMotion.tracks`, `timelineEvents` + safe masks).
+ */
+export function mergeAutoRigImageResultIntoProject(
+  input: MergeAutoRigImageResultInput,
+): MergeAutoRigImageResultOutcome {
+  const { startProject, latestProject, applied, sourceAssetId } = input;
+
+  if (sourceAssetId) {
+    const startAsset = startProject.assets.find((a) => a.id === sourceAssetId && a.kind === 'image');
+    const latestAsset = latestProject.assets.find((a) => a.id === sourceAssetId && a.kind === 'image');
+    if (
+      !latestAsset ||
+      latestAsset.kind !== 'image' ||
+      (startAsset?.kind === 'image' &&
+        (startAsset.sha256 !== latestAsset.sha256 ||
+          startAsset.relativePath !== latestAsset.relativePath ||
+          startAsset.width !== latestAsset.width ||
+          startAsset.height !== latestAsset.height))
+    ) {
+      return {
+        ok: false,
+        code: 'ASSET_CONFLICT',
+        message: '源图片素材在应用期间已发生变更或被删除，未覆盖当前工程；请重新识别后再应用。',
+      };
+    }
+  }
+
+  const appliedChar = applied.project.characters.find((c) => c.id === applied.characterId);
+  if (!appliedChar || appliedChar.mode !== 'adaptive-parts') {
+    return {
+      ok: false,
+      code: 'TARGET_MISSING',
+      message: '未能定位自动绑定提交的目标角色记录。',
+    };
+  }
+
+  const startChar = startProject.characters.find((c) => c.id === applied.characterId);
+  const latestChar = latestProject.characters.find((c) => c.id === applied.characterId);
+
+  const createdVoice = applied.project.voiceProfiles.find(
+    (vp) => vp.id === appliedChar.defaultVoiceProfileId,
+  );
+  const nextVoiceProfiles =
+    createdVoice && !latestProject.voiceProfiles.some((vp) => vp.id === createdVoice.id)
+      ? [...latestProject.voiceProfiles, createdVoice]
+      : latestProject.voiceProfiles;
+
+  // Case A: Creating a brand-new character
+  if (!startChar) {
+    if (latestChar) {
+      return {
+        ok: false,
+        code: 'RIG_CONFLICT',
+        message: '目标角色在应用期间发生冲突，请确认后重试。',
+      };
+    }
+    const nextProject = ProjectSchema.parse({
+      ...latestProject,
+      updatedAt: new Date().toISOString(),
+      voiceProfiles: nextVoiceProfiles,
+      characters: [...latestProject.characters, appliedChar],
+    });
+    return { ok: true, project: nextProject };
+  }
+
+  // Case B: Updating an existing character
+  if (!latestChar) {
+    return {
+      ok: false,
+      code: 'TARGET_MISSING',
+      message: '目标角色在应用期间已被删除，未写入过期结果。',
+    };
+  }
+  if (hasAffectedRigConflict(startChar, latestChar)) {
+    return {
+      ok: false,
+      code: 'RIG_CONFLICT',
+      message: '目标角色的骨架、蒙皮或部件装配在应用期间已被修改，已保留草稿未静默覆盖；请确认后重试。',
+    };
+  }
+
+  let baseAdaptiveChar: AdaptivePartsCharacter;
+  if (latestChar.mode === 'single-image') {
+    // Preserve ALL latest non-rig fields (name, actions, expressions, skins, etc.) while
+    // reusing Main's exact single-allocated primaryPartId!
+    const converted = convertSingleImageCharacterToAdaptiveParts(latestProject, latestChar.id, {
+      createId: () => applied.primaryPartId,
+    });
+    baseAdaptiveChar = converted.project.characters.find(
+      (c) => c.id === latestChar.id,
+    ) as AdaptivePartsCharacter;
+  } else if (latestChar.mode === 'adaptive-parts') {
+    baseAdaptiveChar = latestChar;
+  } else {
+    return {
+      ok: false,
+      code: 'RIG_CONFLICT',
+      message: '目标角色类型不支持整图自动绑定。',
+    };
+  }
+
+  // Field-level merge: apply ONLY Main's single-allocated rig fields onto `baseAdaptiveChar`
+  // so concurrent edits to `latestChar.name`, `latestChar.actions`, `expressions`, etc. survive!
+  // Prune dependents BEFORE AdaptivePartsCharacterSchema.parse so rebind-removed bone refs never throw!
+  const mergedRawChar: AdaptivePartsCharacter = {
+    ...baseAdaptiveChar,
+    bones: appliedChar.bones,
+    bindPose: appliedChar.bindPose,
+    ...(appliedChar.bitmapSkins ? { bitmapSkins: appliedChar.bitmapSkins } : { bitmapSkins: undefined }),
+    ...(appliedChar.vectorSkins ? { vectorSkins: appliedChar.vectorSkins } : { vectorSkins: undefined }),
+  };
+
+  const finalBoneIds = new Set((mergedRawChar.bones ?? []).map((b) => b.id));
+  const pruned = pruneCharacterRigDependents(mergedRawChar, finalBoneIds);
+  const finalChar = pruned.character;
+
+  // Run canonical shot cleanup whenever rebind ran or any prior bone was removed
+  const priorBoneCount = startChar.mode === 'adaptive-parts' ? (startChar.bones ?? []).length : 0;
+  const anyBoneRemoved =
+    startChar.mode === 'adaptive-parts' &&
+    (startChar.bones ?? []).some((b) => !finalBoneIds.has(b.id));
+  const nextShots =
+    applied.mode === 'rebind' || anyBoneRemoved || (priorBoneCount > 0 && pruned.removedActionIds.size > 0)
+      ? pruneInvalidCharacterShotReferences(
+          latestProject.shots,
+          applied.characterId,
+          pruned.validActionIds,
+          finalBoneIds,
+        )
+      : latestProject.shots;
 
   const nextProject = ProjectSchema.parse({
-    ...project,
+    ...latestProject,
     updatedAt: new Date().toISOString(),
-    characters: project.characters.map((c) => (c.id === characterId ? nextCharacter : c)),
+    voiceProfiles: nextVoiceProfiles,
+    characters: latestProject.characters.map((c) => (c.id === applied.characterId ? finalChar : c)),
     shots: nextShots,
   });
-
-  return {
-    project: nextProject,
-    characterId,
-    boneIds: finalBones.map((b) => b.id),
-    boneIdByKey,
-    preservedBoneIds,
-    createdBoneIds,
-  };
+  return { ok: true, project: nextProject };
 }
 
 /**

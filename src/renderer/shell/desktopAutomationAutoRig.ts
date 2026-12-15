@@ -6,6 +6,7 @@ import {
   CharacterBitmapSkinService,
   deleteUniversalMotion,
   listAllUniversalMotions,
+  mergeAutoRigImageResultIntoProject,
   planPartAutoRig,
   planUniversalMotionRetarget,
   ProjectSchema,
@@ -270,6 +271,7 @@ export async function runDesktopAutoRigCommand(
           ...(op.enableInpainting !== undefined ? { enableInpainting: op.enableInpainting } : {}),
           ...(op.drawOrderOverrides ? { drawOrderOverrides: op.drawOrderOverrides } : {}),
           ...(op.maskOverrides ? { maskOverrides: op.maskOverrides } : {}),
+          ...(op.maskExcludes ? { maskExcludes: op.maskExcludes } : {}),
           ...(op.regeneratePartSlot ? { regeneratePartSlot: op.regeneratePartSlot } : {}),
           ...(op.restorePartSlot ? { restorePartSlot: op.restorePartSlot } : {}),
         });
@@ -354,7 +356,6 @@ export async function runDesktopAutoRigCommand(
       if (op.kind === 'image-rig') {
         const startInstanceId = editorProjectStore.getProjectInstanceId();
         const startProjectId = current.project.id;
-        const startRevision = current.revision;
         const applied = await window.pandaStage.autorig.applyImage({
           draftId: op.draftId,
           project: current.project,
@@ -365,14 +366,14 @@ export async function runDesktopAutoRigCommand(
           ...(op.operationId ? { operationId: op.operationId } : {}),
           ...(op.forceNew !== undefined ? { forceNew: op.forceNew } : {}),
         });
-        // R001: Verify active project/instance/revision STILL matches after await!
+        // R001 + R022 + R023: Verify active project/instance STILL matches after await, then
+        // merge via the SINGLE canonical domain merger shared with GUI (preserving unrelated
+        // edits + non-conflicting character rename/action edits while rejecting real rig/asset
+        // conflicts and inheriting complete canonical shot/lock/basePose/track/mask cleanup!).
         const live = editorProjectStore.getSnapshot();
         const liveInstanceId = editorProjectStore.getProjectInstanceId();
         if (!live || live.project.id !== startProjectId || liveInstanceId !== startInstanceId) {
           return fail('STALE_SESSION', '工程已在操作期间关闭或切换，未写入过期结果。');
-        }
-        if (live.revision !== startRevision) {
-          return fail('REVISION_CONFLICT', '工程在自动绑定提交期间发生了变更，请重新读取最新修订后重试（草稿已保留）。');
         }
         if (applied.alreadyCommitted) {
           return {
@@ -389,82 +390,27 @@ export async function runDesktopAutoRigCommand(
             },
           };
         }
-        // R015: Consume the EXACT single-allocated Character (with its exact primaryPartId,
-        // boneIds, bindPose, and bitmapSkins) computed by Main — NEVER re-run applyAutoRigPlan
-        // in Renderer and allocate duplicate UUIDs!
-        const change = editorProjectStore.editProjectWithResult((latestProject) => {
-          const targetUpdatedChar = applied.project.characters.find((c) => c.id === applied.characterId);
-          if (!targetUpdatedChar) {
-            throw new Error('未能定位自动绑定提交的目标角色记录。');
-          }
-          const existingChar = latestProject.characters.find((c) => c.id === applied.characterId);
-          const createdVoice = applied.project.voiceProfiles.find(
-            (vp) => vp.id === targetUpdatedChar.defaultVoiceProfileId,
-          );
-          const nextVoiceProfiles =
-            createdVoice && !latestProject.voiceProfiles.some((vp) => vp.id === createdVoice.id)
-              ? [...latestProject.voiceProfiles, createdVoice]
-              : latestProject.voiceProfiles;
-          const nextCharacters = existingChar
-            ? latestProject.characters.map((c) => (c.id === applied.characterId ? targetUpdatedChar : c))
-            : [...latestProject.characters, targetUpdatedChar];
-
-          // When rebind pruned dangling actions on this character, mirror the pruned timeline events
-          // on shots referencing this character while preserving all other shots/layers untouched.
-          const validActionIds = new Set(
-            targetUpdatedChar.mode === 'adaptive-parts'
-              ? (targetUpdatedChar.actions ?? []).map((a) => a.id)
-              : [],
-          );
-          const validBoneIds = new Set(
-            targetUpdatedChar.mode === 'adaptive-parts'
-              ? (targetUpdatedChar.bones ?? []).map((b) => b.id)
-              : [],
-          );
-          const nextShots =
-            applied.mode === 'rebind' && existingChar
-              ? latestProject.shots.map((shot) => {
-                  const charLayerIds = new Set(
-                    shot.layers
-                      .filter((l) => l.source.kind === 'character' && l.source.characterId === applied.characterId)
-                      .map((l) => l.id),
-                  );
-                  if (charLayerIds.size === 0 || !shot.timelineEvents?.length) return shot;
-                  const nextEvents = shot.timelineEvents.flatMap((ev) => {
-                    if (ev.type !== 'character-action' || !charLayerIds.has(ev.layerId)) return [ev];
-                    if (!validActionIds.has(ev.actionId)) return [];
-                    if (!ev.mask?.boneIds) return [ev];
-                    const keptMaskBones = ev.mask.boneIds.filter((id) => validBoneIds.has(id));
-                    return [
-                      {
-                        ...ev,
-                        mask: keptMaskBones.length > 0 ? { ...ev.mask, boneIds: keptMaskBones } : undefined,
-                      },
-                    ];
-                  });
-                  return { ...shot, timelineEvents: nextEvents };
-                })
-              : latestProject.shots;
-
-          const nextProj = ProjectSchema.parse({
-            ...latestProject,
-            updatedAt: new Date().toISOString(),
-            voiceProfiles: nextVoiceProfiles,
-            characters: nextCharacters,
-            shots: nextShots,
-          });
-          return {
-            project: nextProj,
-            label: '应用图片自动骨骼绑定',
-            value: {
-              characterId: applied.characterId,
-              primaryPartId: applied.primaryPartId,
-              boneIds: applied.boneIds,
-              ...(applied.skinId ? { skinId: applied.skinId } : {}),
-            },
-          };
+        const merged = mergeAutoRigImageResultIntoProject({
+          startProject: current.project,
+          latestProject: live.project,
+          applied,
+          ...(applied.sourceAssetId ? { sourceAssetId: applied.sourceAssetId } : {}),
         });
-        return outcome(startRevision, { command: command.name, ...change.value });
+        if (!merged.ok) {
+          return fail('REVISION_CONFLICT', merged.message);
+        }
+        const liveBeforeCommitRevision = live.revision;
+        const change = editorProjectStore.editProjectWithResult(() => ({
+          project: merged.project,
+          label: '应用图片自动骨骼绑定',
+          value: {
+            characterId: applied.characterId,
+            primaryPartId: applied.primaryPartId,
+            boneIds: applied.boneIds,
+            ...(applied.skinId ? { skinId: applied.skinId } : {}),
+          },
+        }));
+        return outcome(liveBeforeCommitRevision, { command: command.name, ...change.value });
       }
       if (!projectRoot) return fail('UNAVAILABLE', 'Project root path is unavailable.');
       const openInstanceId = editorProjectStore.getProjectInstanceId();
@@ -490,6 +436,7 @@ export async function runDesktopAutoRigCommand(
             ...(op.underlapRadiusPx !== undefined ? { underlapRadiusPx: op.underlapRadiusPx } : {}),
             ...(op.enableInpainting !== undefined ? { enableInpainting: op.enableInpainting } : {}),
             ...(op.maskOverrides ? { maskOverrides: op.maskOverrides } : {}),
+            ...(op.maskExcludes ? { maskExcludes: op.maskExcludes } : {}),
             ...(op.restoreOriginal !== undefined ? { restoreOriginal: op.restoreOriginal } : {}),
           });
           if (!replaced.alreadyCommitted) {

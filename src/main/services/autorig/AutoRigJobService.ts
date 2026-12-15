@@ -30,6 +30,7 @@ import {
   type AutoSplitOptions,
   type AutoSplitResult,
   type AutoSplitPartResult,
+  type SplitPartCropRect,
 } from '../../../domain/autorig-part-split';
 import {
   generateBitmapSkinMesh,
@@ -38,6 +39,7 @@ import {
 import {
   applyAutoRigPlan,
   convertSingleImageCharacterToAdaptiveParts,
+  isAutoRigImageResultCommitted,
   mergePlannedBonesWithExistingSkeleton,
   planPartAutoRig,
   recomputePlannedBonesHierarchy,
@@ -107,8 +109,13 @@ export interface AutoRigDraftRecord {
   lastSplitOptions?: AutoSplitOptions;
   /** V4 split parts draft */
   splitResult?: AutoSplitResult;
-  /** Snapshot of original auto-split parts before manual single-part regen (for R014 restore) */
+  /** Snapshot of original auto-split parts before manual single-part regen (for R014/R025 restore) */
   originalSplitParts?: ReadonlyMap<CharacterSemanticSlot, AutoSplitPartResult>;
+  /** R025: Committed effective crop & restTransform baselines keyed by actual committed part `assetId` (only updated after transaction commit, synced naturally with Undo/Redo/failed rollback). */
+  effectivePartBaselinesByAssetId?: ReadonlyMap<
+    string,
+    { readonly crop: SplitPartCropRect; readonly restTransform: AutoSplitPartResult['restTransform'] }
+  >;
   /** User/Agent editable planned bones (shared by V1/V2/V4) */
   plannedBones: AutoRigPlannedBone[];
   /** Warnings from latest computation */
@@ -122,6 +129,7 @@ export interface AutoRigApplyImageResult {
   readonly project: Project;
   readonly characterId: string;
   readonly primaryPartId: string;
+  readonly sourceAssetId?: string;
   readonly boneIds: readonly string[];
   readonly plannedBones: readonly AutoRigPlannedBone[];
   readonly mode: AutoRigApplyMode;
@@ -769,17 +777,68 @@ export class AutoRigJobService {
     let splitResult = draft.splitResult;
     let originalSplitParts = draft.originalSplitParts;
     let warnings = [...draft.warnings];
+    const rectsOverlap = (a: SplitPartCropRect, b: SplitPartCropRect): boolean =>
+      a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y;
+    const mergeMaskRectRecord = (
+      prev: Readonly<Record<string, readonly SplitPartCropRect[]>> | undefined,
+      incoming: Readonly<Record<string, readonly SplitPartCropRect[]>> | undefined,
+    ): Record<string, SplitPartCropRect[]> | undefined => {
+      if (!prev && !incoming) return undefined;
+      const out: Record<string, SplitPartCropRect[]> = {};
+      for (const [k, v] of Object.entries(prev ?? {})) {
+        if (v.length > 0) out[k] = [...v];
+      }
+      for (const [k, v] of Object.entries(incoming ?? {})) {
+        if (v.length === 0) {
+          delete out[k];
+        } else {
+          out[k] = [...(out[k] ?? []), ...v];
+        }
+      }
+      return Object.keys(out).length > 0 ? out : undefined;
+    };
+
+    const nextMaskOverrides = mergeMaskRectRecord(
+      draft.lastSplitOptions?.maskOverrides,
+      patch.splitOptions?.maskOverrides,
+    );
+    const nextMaskExcludes = mergeMaskRectRecord(
+      draft.lastSplitOptions?.maskExcludes,
+      patch.splitOptions?.maskExcludes,
+    );
+    // R024: Keep include/exclude mutually consistent when latest edit overrides an earlier opposite rect on the same slot
+    if (patch.splitOptions?.maskOverrides && nextMaskExcludes) {
+      for (const [slotKey, rects] of Object.entries(patch.splitOptions.maskOverrides)) {
+        if (nextMaskExcludes[slotKey] && rects.length > 0) {
+          const kept = nextMaskExcludes[slotKey]!.filter((er) => !rects.some((ir) => rectsOverlap(er, ir)));
+          if (kept.length > 0) nextMaskExcludes[slotKey] = kept;
+          else delete nextMaskExcludes[slotKey];
+        }
+      }
+    }
+    if (patch.splitOptions?.maskExcludes && nextMaskOverrides) {
+      for (const [slotKey, rects] of Object.entries(patch.splitOptions.maskExcludes)) {
+        if (nextMaskOverrides[slotKey] && rects.length > 0) {
+          const kept = nextMaskOverrides[slotKey]!.filter((ir) => !rects.some((er) => rectsOverlap(ir, er)));
+          if (kept.length > 0) nextMaskOverrides[slotKey] = kept;
+          else delete nextMaskOverrides[slotKey];
+        }
+      }
+    }
+    if (patch.restorePartSlot) {
+      if (nextMaskOverrides) delete nextMaskOverrides[patch.restorePartSlot];
+      if (nextMaskExcludes) delete nextMaskExcludes[patch.restorePartSlot];
+    }
+
     const mergedSplitOptions: AutoSplitOptions = {
       ...(draft.lastSplitOptions ?? {}),
       ...(patch.splitOptions ?? {}),
-      ...(patch.splitOptions?.maskOverrides || draft.lastSplitOptions?.maskOverrides
-        ? {
-            maskOverrides: {
-              ...(draft.lastSplitOptions?.maskOverrides ?? {}),
-              ...(patch.splitOptions?.maskOverrides ?? {}),
-            },
-          }
-        : {}),
+      ...(nextMaskOverrides && Object.keys(nextMaskOverrides).length > 0
+        ? { maskOverrides: nextMaskOverrides }
+        : { maskOverrides: undefined }),
+      ...(nextMaskExcludes && Object.keys(nextMaskExcludes).length > 0
+        ? { maskExcludes: nextMaskExcludes }
+        : { maskExcludes: undefined }),
       ...(patch.splitOptions?.drawOrderOverrides || draft.lastSplitOptions?.drawOrderOverrides
         ? {
             drawOrderOverrides: {
@@ -856,7 +915,7 @@ export class AutoRigJobService {
         baseSplit,
         plannedBones,
         patch.regeneratePartSlot,
-        mergedSplitOptions,
+        { ...mergedSplitOptions, personMask: imageRecognition.personMask },
       );
       if (!regenerated) {
         throw new Error(`未能重新生成部位“${patch.regeneratePartSlot}”，请调整蒙版或骨骼后再试。`);
@@ -1040,6 +1099,9 @@ export class AutoRigJobService {
 
       let committedAssetIds: string[] = [];
       let committedBoneIds: readonly string[] | undefined;
+      let committedPartBaselines: Array<
+        readonly [string, { readonly crop: SplitPartCropRect; readonly restTransform: AutoSplitPartResult['restTransform'] }]
+      > = [];
 
       try {
         for (const part of split.parts) {
@@ -1115,6 +1177,10 @@ export class AutoRigJobService {
             });
 
             committedAssetIds = partAssetIds;
+            committedPartBaselines = tempFiles.flatMap(({ part }, i) => {
+              const asset = results[i]?.asset;
+              return asset ? [[asset.id, { crop: part.crop, restTransform: part.restTransform }] as const] : [];
+            });
 
             if (input.extractOnly) {
               return nextProject;
@@ -1215,10 +1281,15 @@ export class AutoRigJobService {
           throw new Error('拆件事务未成功提交，已安全回滚。');
         }
 
+        const nextEffectiveBaselines = new Map(draft.effectivePartBaselinesByAssetId ?? []);
+        for (const [assetId, baseline] of committedPartBaselines) {
+          nextEffectiveBaselines.set(assetId, baseline);
+        }
         this.storeDraft({
           ...draft,
           ...(plannedCharacterId ? { committedCharacterId: plannedCharacterId } : {}),
           committedAssetIds,
+          effectivePartBaselinesByAssetId: nextEffectiveBaselines,
         });
 
         const receipt: AutoRigMaterializeSplitResult = {
@@ -1318,7 +1389,7 @@ export class AutoRigJobService {
           baseSplit,
           draft.plannedBones,
           input.slot,
-          mergedOpts,
+          { ...mergedOpts, personMask: draft.imageRecognition!.personMask },
         );
       }
       if (!partDraft) {
@@ -1365,19 +1436,22 @@ export class AutoRigJobService {
               };
             });
 
-            // R014 + R021: Replace ONLY the target part's image source while preserving manual
-            // assembly restTransform/pivot/rotation, partId, boneId, drawOrder, actions, and
-            // adapting any attached bitmapSkin UVs cleanly without rebuilding topology or weights!
-            const baselinePart =
+            // R014 + R021 + R025: Replace ONLY the target part's image source using the ACTUAL
+            // currently-effective committed baseline (keyed by targetPart's current assetId, NEVER
+            // blindly reusing originalSplitParts across chained replaces!) so manual assembly
+            // restTransform/pivot/rotation and bitmapSkin UVs accumulate ZERO drift across N replaces
+            // and exact round-trip restore!
+            const currentBaseline =
+              (previousAssetId ? draft.effectivePartBaselinesByAssetId?.get(previousAssetId) : undefined) ??
               draft.originalSplitParts?.get(input.slot) ??
               draft.splitResult?.parts.find((sp) => sp.slot === input.slot);
             const updatedCharacters = withAssets.characters.map((c) => {
               if (c.id !== input.characterId || c.mode !== 'adaptive-parts') return c;
-              let oldCropForSkin: { x: number; y: number; width: number; height: number } | null = null;
+              let oldCropForSkin: SplitPartCropRect | null = null;
               const nextParts = c.parts.map((p) => {
                 if (p.partId !== input.partId) return p;
                 const prevImgMap = p.imageMapping;
-                const baseRest = baselinePart?.restTransform;
+                const baseRest = currentBaseline?.restTransform;
                 const invBaseRest = baseRest ? invertAffineMatrix(baseRest) : null;
                 const preservedRestTransform = invBaseRest
                   ? multiplyAffineMatrices(
@@ -1396,10 +1470,10 @@ export class AutoRigJobService {
                       sourceWidth: partDraft!.crop.width,
                       sourceHeight: partDraft!.crop.height,
                       crop: { x: 0, y: 0, width: partDraft!.crop.width, height: partDraft!.crop.height },
-                      exportScale: prevImgMap?.exportScale ?? 1,
+                      exportScale: 1,
                     };
 
-                oldCropForSkin = baselinePart?.crop ?? (prevImgMap ? {
+                oldCropForSkin = currentBaseline?.crop ?? (prevImgMap ? {
                   x: partDraft!.crop.x,
                   y: partDraft!.crop.y,
                   width: prevImgMap.sourceWidth,
@@ -1417,8 +1491,9 @@ export class AutoRigJobService {
                 };
               });
 
-              // R021: Adapt existing bitmapSkin UVs for the replaced part if crop bounds changed,
-              // keeping mesh topology, user boneWeights, manualVertexIndices, and bindBones intact!
+              // R021 + R025: Adapt existing bitmapSkin pixel-space UVs for the replaced part using
+              // exact translation `(oldC.x - newC.x, oldC.y - newC.y)` from the currently-effective crop
+              // so vertices sample the EXACT same source art pixel with zero clamping distortion or drift!
               const nextBitmapSkins =
                 oldCropForSkin && c.bitmapSkins?.some((s) => s.partId === input.partId)
                   ? c.bitmapSkins.map((skin) => {
@@ -1433,15 +1508,15 @@ export class AutoRigJobService {
                       ) {
                         return skin;
                       }
+                      const dx = oldC.x - newC.x;
+                      const dy = oldC.y - newC.y;
                       return {
                         ...skin,
-                        vertices: skin.vertices.map((v) => {
-                          const imgX = oldC.x + v.u * oldC.width;
-                          const imgY = oldC.y + v.v * oldC.height;
-                          const nu = Math.max(0, Math.min(1, (imgX - newC.x) / Math.max(1, newC.width)));
-                          const nv = Math.max(0, Math.min(1, (imgY - newC.y) / Math.max(1, newC.height)));
-                          return { ...v, u: nu, v: nv };
-                        }),
+                        vertices: skin.vertices.map((v) => ({
+                          ...v,
+                          u: v.u + dx,
+                          v: v.v + dy,
+                        })),
                       };
                     })
                   : c.bitmapSkins;
@@ -1472,6 +1547,31 @@ export class AutoRigJobService {
         if (!importOp.projectChanged) {
           throw new Error('单件替换事务未提交，已保持原部件不变。');
         }
+
+        // R025: Advance effective baseline ONLY AFTER formal commit succeeded!
+        // Keep `originalSplitParts` pristine for restore, and preserve `previousAssetId`
+        // entry so Undo back to the previous asset stays in sync too.
+        const latestDraft = this.drafts.get(draft.draftId) ?? draft;
+        const nextBaselines = new Map(latestDraft.effectivePartBaselinesByAssetId ?? []);
+        if (previousAssetId && !nextBaselines.has(previousAssetId)) {
+          const fallbackOld =
+            latestDraft.originalSplitParts?.get(input.slot) ??
+            latestDraft.splitResult?.parts.find((sp) => sp.slot === input.slot);
+          if (fallbackOld) {
+            nextBaselines.set(previousAssetId, {
+              crop: fallbackOld.crop,
+              restTransform: fallbackOld.restTransform,
+            });
+          }
+        }
+        nextBaselines.set(committedNewAssetId, {
+          crop: partDraft.crop,
+          restTransform: partDraft.restTransform,
+        });
+        this.storeDraft({
+          ...latestDraft,
+          effectivePartBaselinesByAssetId: nextBaselines,
+        });
 
         const receipt: AutoRigReplaceSplitPartResult = {
           project: importOp.project,
@@ -1530,20 +1630,11 @@ export class AutoRigJobService {
       const inflight = this.inFlightCommits.get(opKey) as Promise<AutoRigApplyImageResult> | undefined;
       if (inflight) return inflight;
       const previous = this.committedReceipts.get(opKey) as AutoRigApplyImageResult | undefined;
-      // R015: Only treat a prior applyImageRigDraft receipt as `alreadyCommitted` when its actual
-      // Character, primaryPartId, every boneId, and optional skinId are genuinely present in `input.project`!
-      // If Renderer rejected the previous commit (e.g. REVISION_CONFLICT), retrying with the same
-      // operationId cleanly re-executes instead of falsely returning `alreadyCommitted: true`.
-      if (previous) {
-        const committedChar = input.project.characters.find((c) => c.id === previous.characterId);
-        const charAlreadyCommitted =
-          committedChar?.mode === 'adaptive-parts' &&
-          committedChar.parts.some((p) => p.partId === previous.primaryPartId) &&
-          previous.boneIds.every((boneId) => committedChar.bones?.some((b) => b.id === boneId)) &&
-          (!previous.skinId || committedChar.bitmapSkins?.some((s) => s.id === previous.skinId));
-        if (charAlreadyCommitted) {
-          return { ...previous, project: input.project, alreadyCommitted: true };
-        }
+      // R015 + R022: Treat a prior applyImageRigDraft receipt as `alreadyCommitted` ONLY when
+      // its ACTUAL target rig state (bone coordinates, hierarchy, bindPose, skin, and rebind shot
+      // cleanliness) is genuinely committed in `input.project` — NOT merely because old IDs exist!
+      if (previous && isAutoRigImageResultCommitted(input.project, previous)) {
+        return { ...previous, project: input.project, alreadyCommitted: true };
       }
     }
 
@@ -1658,6 +1749,7 @@ export class AutoRigJobService {
         project: nextProject,
         characterId,
         primaryPartId,
+        ...(draft.sourceAssetId ? { sourceAssetId: draft.sourceAssetId } : {}),
         boneIds: applied.boneIds,
         plannedBones: merged.bones,
         mode,

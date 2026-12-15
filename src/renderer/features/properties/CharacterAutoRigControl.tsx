@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -19,9 +19,10 @@ import {
   CHARACTER_SEMANTIC_SLOTS,
   CharacterBitmapSkinService,
   characterBoneWorldRestTransforms,
+  hasAffectedRigConflict,
+  mergeAutoRigImageResultIntoProject,
   planPartAutoRig,
   pointInTriangleBarycentric,
-  ProjectSchema,
   semanticSlotLabel,
   type AdaptivePartsCharacter,
   type AutoRigApplyMode,
@@ -32,7 +33,9 @@ import {
   type Project,
   type Shot,
 } from '../../../domain';
+import { multiplyAffineMatrices, type AffineMatrix2D } from '../../../shared/affine-matrix';
 import type { AutoRigDraftSummary } from '../../../shared/ipc/invoke/autorig';
+import { useProductPreviewImages, type ProductPreviewImageSessionOptions } from '../../shell/productPreviewImages';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { Button, DecorativeIcon } from '../../ui';
 
@@ -41,6 +44,7 @@ interface CharacterAutoRigControlProps {
   shot: Shot;
   layer: Layer;
   embedded?: boolean;
+  readCanvasImage?: ProductPreviewImageSessionOptions['readCanvasImage'];
 }
 
 const bitmapSkinService = new CharacterBitmapSkinService();
@@ -130,8 +134,12 @@ interface ViewBounds {
   readonly height: number;
 }
 
-function computeDraftBounds(bones: AutoRigDraftSummary['bones']): ViewBounds {
-  if (bones.length === 0) return { minX: -120, minY: -180, width: 240, height: 360 };
+function computeDraftBounds(
+  bones: AutoRigDraftSummary['bones'],
+  sourceImage?: { readonly width: number; readonly height: number },
+  selectedPersonBounds?: { readonly minX: number; readonly minY: number; readonly maxX: number; readonly maxY: number },
+  frameSelectedPersonOnly = false,
+): ViewBounds {
   let minX = Infinity;
   let minY = Infinity;
   let maxX = -Infinity;
@@ -142,7 +150,25 @@ function computeDraftBounds(bones: AutoRigDraftSummary['bones']): ViewBounds {
     maxX = Math.max(maxX, b.worldHead.x, b.worldTail.x);
     maxY = Math.max(maxY, b.worldHead.y, b.worldTail.y);
   }
-  const pad = Math.max(24, Math.max(maxX - minX, maxY - minY) * 0.16);
+  if (sourceImage && sourceImage.width > 0 && sourceImage.height > 0) {
+    const hw = sourceImage.width / 2;
+    const hh = sourceImage.height / 2;
+    if (frameSelectedPersonOnly && selectedPersonBounds) {
+      minX = Math.min(minX, selectedPersonBounds.minX - hw);
+      minY = Math.min(minY, selectedPersonBounds.minY - hh);
+      maxX = Math.max(maxX, selectedPersonBounds.maxX - hw);
+      maxY = Math.max(maxY, selectedPersonBounds.maxY - hh);
+    } else {
+      minX = Math.min(minX, -hw);
+      minY = Math.min(minY, -hh);
+      maxX = Math.max(maxX, hw);
+      maxY = Math.max(maxY, hh);
+    }
+  }
+  if (!Number.isFinite(minX) || !Number.isFinite(minY)) {
+    return { minX: -120, minY: -180, width: 240, height: 360 };
+  }
+  const pad = Math.max(16, Math.max(maxX - minX, maxY - minY) * 0.1);
   return {
     minX: minX - pad,
     minY: minY - pad,
@@ -151,8 +177,11 @@ function computeDraftBounds(bones: AutoRigDraftSummary['bones']): ViewBounds {
   };
 }
 
-function computeSkinBounds(skin: CharacterBitmapSkin): ViewBounds {
-  if (skin.vertices.length === 0) return { minX: -120, minY: -180, width: 240, height: 360 };
+function computeSkinBounds(
+  skin: CharacterBitmapSkin,
+  partMatrix?: AffineMatrix2D | null,
+  partImgBox?: { readonly x: number; readonly y: number; readonly width: number; readonly height: number } | null,
+): ViewBounds {
   let minX = Infinity;
   let minY = Infinity;
   let maxX = -Infinity;
@@ -163,7 +192,26 @@ function computeSkinBounds(skin: CharacterBitmapSkin): ViewBounds {
     if (v.x > maxX) maxX = v.x;
     if (v.y > maxY) maxY = v.y;
   }
-  const pad = Math.max(18, Math.max(maxX - minX, maxY - minY) * 0.14);
+  if (partMatrix && partImgBox && partImgBox.width > 0 && partImgBox.height > 0) {
+    const corners = [
+      { x: partImgBox.x, y: partImgBox.y },
+      { x: partImgBox.x + partImgBox.width, y: partImgBox.y },
+      { x: partImgBox.x + partImgBox.width, y: partImgBox.y + partImgBox.height },
+      { x: partImgBox.x, y: partImgBox.y + partImgBox.height },
+    ];
+    for (const c of corners) {
+      const wx = partMatrix.a * c.x + partMatrix.c * c.y + partMatrix.tx;
+      const wy = partMatrix.b * c.x + partMatrix.d * c.y + partMatrix.ty;
+      if (wx < minX) minX = wx;
+      if (wy < minY) minY = wy;
+      if (wx > maxX) maxX = wx;
+      if (wy > maxY) maxY = wy;
+    }
+  }
+  if (!Number.isFinite(minX) || !Number.isFinite(minY)) {
+    return { minX: -120, minY: -180, width: 240, height: 360 };
+  }
+  const pad = Math.max(14, Math.max(maxX - minX, maxY - minY) * 0.1);
   return {
     minX: minX - pad,
     minY: minY - pad,
@@ -206,9 +254,11 @@ export function CharacterAutoRigControl({
   snapshot,
   shot,
   layer,
+  readCanvasImage,
 }: CharacterAutoRigControlProps): React.JSX.Element | null {
   const characterId = layer.source.kind === 'character' ? layer.source.characterId : undefined;
   const character = snapshot.project.characters.find((c) => c.id === characterId);
+  const svgPatternIdBase = useId().replace(/:/gu, '');
 
   const [template, setTemplate] = useState<AutoRigTemplateId>('standard-humanoid');
   const [applyMode, setApplyMode] = useState<AutoRigApplyMode>('supplement');
@@ -220,8 +270,9 @@ export function CharacterAutoRigControl({
   const [selectedBoneKey, setSelectedBoneKey] = useState<string>('');
   const [selectedReplacePartId, setSelectedReplacePartId] = useState<string>('');
   const [draftTool, setDraftTool] = useState<DraftCanvasTool>('joint-drag');
-  const [maskBrushMode, setMaskBrushMode] = useState<'include' | 'exclude'>('include');
+  const [maskBrushMode, setMaskBrushMode] = useState<'include' | 'exclude' | 'transfer'>('include');
   const [maskSlot, setMaskSlot] = useState<CharacterSemanticSlot>('upperArm.L');
+  const [maskTransferTargetSlot, setMaskTransferTargetSlot] = useState<CharacterSemanticSlot>('torso');
 
   // Direct drag states for draft canvas (R019)
   const [draggingJoint, setDraggingJoint] = useState<{ key: string; x: number; y: number } | null>(null);
@@ -272,6 +323,53 @@ export function CharacterAutoRigControl({
       setSelectedBoneKey('');
     }
   }, [draft, snapshot.project.id]);
+
+  // R024: Reuse existing trusted ProductPreviewImages session for BOTH draft source image & active skin part image!
+  const activeCharacter = character && character.mode !== 'composite' ? character : undefined;
+  const hookDefaultSourceAssetId = activeCharacter
+    ? activeCharacter.mode === 'single-image'
+      ? activeCharacter.baseAssetId
+      : activeCharacter.parts[0]?.visualSource?.kind === 'image'
+        ? activeCharacter.parts[0].visualSource.assetId
+        : activeCharacter.parts[0]?.assetId ?? imageAssets[0]?.id
+    : undefined;
+  const hookEffectiveSourceAssetId =
+    (selectedSourceAssetId && imageAssets.some((a) => a.id === selectedSourceAssetId)
+      ? selectedSourceAssetId
+      : hookDefaultSourceAssetId) ?? '';
+  const hookDraftSourceAssetId = draft?.sourceAssetId ?? hookEffectiveSourceAssetId;
+  const hookBitmapSkins = activeCharacter?.mode === 'adaptive-parts' ? (activeCharacter.bitmapSkins ?? []) : [];
+  const hookActiveSkin = hookBitmapSkins.find((s) => s.partId === selectedSkinPartId) ?? hookBitmapSkins[0];
+  const hookActiveSkinPart =
+    activeCharacter?.mode === 'adaptive-parts' && hookActiveSkin
+      ? activeCharacter.parts.find((p) => p.partId === hookActiveSkin.partId)
+      : undefined;
+  const hookActiveSkinAssetId =
+    hookActiveSkinPart?.visualSource?.kind === 'image'
+      ? hookActiveSkinPart.visualSource.assetId
+      : hookActiveSkinPart?.assetId;
+  const canReadPreviewImages = Boolean(
+    snapshot.projectRoot &&
+      (readCanvasImage || (typeof window !== 'undefined' && window.pandaStage?.assets?.readCanvasImage)),
+  );
+  const previewAssetScope = useMemo(() => {
+    if (!canReadPreviewImages) return [] as string[];
+    const ids: string[] = [];
+    if (hookDraftSourceAssetId && imageAssets.some((a) => a.id === hookDraftSourceAssetId)) {
+      ids.push(hookDraftSourceAssetId);
+    }
+    if (hookActiveSkinAssetId && !ids.includes(hookActiveSkinAssetId) && imageAssets.some((a) => a.id === hookActiveSkinAssetId)) {
+      ids.push(hookActiveSkinAssetId);
+    }
+    return ids;
+  }, [canReadPreviewImages, hookDraftSourceAssetId, hookActiveSkinAssetId, imageAssets]);
+  const previewImages = useProductPreviewImages(
+    snapshot.projectRoot ?? '',
+    snapshot.project,
+    previewAssetScope,
+    [],
+    readCanvasImage,
+  );
 
   if (!character || character.mode === 'composite') return null;
 
@@ -513,7 +611,7 @@ export function CharacterAutoRigControl({
     }
   };
 
-  // R019: Paint include/exclude split mask region directly on canvas
+  // R019 + R024: Paint include / true exclude / explicit-target transfer split mask region directly on canvas
   const runCommitSplitMaskRect = async (slot: CharacterSemanticSlot, p1: Point2D, p2: Point2D): Promise<void> => {
     if (!draft) return;
     const sourceAsset = imageAssets.find((a) => a.id === (draft.sourceAssetId ?? effectiveSourceAssetId));
@@ -528,15 +626,26 @@ export function CharacterAutoRigControl({
     setBusy(true);
     setError(null);
     try {
-      const targetSlot: CharacterSemanticSlot =
-        maskBrushMode === 'include' ? slot : (slot === 'torso' ? 'hips' : 'torso');
-      const updated = await window.pandaStage.autorig.editDraft({
-        draftId: draft.draftId,
-        recomputeSplit: true,
-        maskOverrides: {
-          [targetSlot]: [rect],
-        },
-      });
+      let updated: AutoRigDraftSummary;
+      if (maskBrushMode === 'exclude') {
+        updated = await window.pandaStage.autorig.editDraft({
+          draftId: draft.draftId,
+          recomputeSplit: true,
+          maskExcludes: {
+            [slot]: [rect],
+          },
+        });
+      } else {
+        const targetSlot: CharacterSemanticSlot =
+          maskBrushMode === 'transfer' ? effectiveTransferTargetSlot : slot;
+        updated = await window.pandaStage.autorig.editDraft({
+          draftId: draft.draftId,
+          recomputeSplit: true,
+          maskOverrides: {
+            [targetSlot]: [rect],
+          },
+        });
+      }
       setDraft(updated);
     } catch (e) {
       setError(e instanceof Error ? e.message : '更新拆件蒙版失败');
@@ -584,17 +693,15 @@ export function CharacterAutoRigControl({
     }
   };
 
-  // R015 + R016: Single identity allocation from Main + live revision/asset/character conflict protection!
+  // R015 + R016 + R022 + R023: Single identity allocation from Main + unified field-level merge &
+  // complete canonical shot/lock/basePose/track/mask cleanup shared with CLI!
   const runApplyImageRig = async (): Promise<void> => {
     if (!draft) return;
     const startSnapshot = editorProjectStore.getSnapshot();
     const startInstanceId = editorProjectStore.getProjectInstanceId();
     if (!startSnapshot || startInstanceId === null) return;
     const startProjectId = startSnapshot.project.id;
-    const startRevision = startSnapshot.revision;
     const trackedAssetId = draft.sourceAssetId ?? effectiveSourceAssetId;
-    const startAssetFp = imageAssetFingerprint(startSnapshot.project, trackedAssetId);
-    const startCharFp = characterRigFingerprint(startSnapshot.project, draft.characterId ?? character.id);
     setBusy(true);
     setError(null);
     try {
@@ -612,80 +719,22 @@ export function CharacterAutoRigControl({
         setError('工程在识别应用期间已切换或关闭，未覆盖当前工程。');
         return;
       }
-      // R016: Guard against concurrent edits to the same source asset or target character during await!
-      if (live.revision !== startRevision) {
-        const liveAssetFp = imageAssetFingerprint(live.project, trackedAssetId);
-        if (liveAssetFp !== startAssetFp) {
-          setError('源图片素材在应用期间已发生变更，未覆盖当前工程；请重新识别后再应用。');
-          return;
-        }
-        const liveCharFp = characterRigFingerprint(live.project, res.characterId);
-        if (liveCharFp !== startCharFp) {
-          setError('目标角色的骨架、蒙皮或装配在应用期间已被修改，已保留草稿未静默覆盖；请确认后重试。');
-          return;
-        }
-      }
       if (!res.alreadyCommitted) {
-        // R015: Consume Main's EXACT single-allocated Character (exact primaryPartId, boneIds,
-        // bindPose, bitmapSkins) — NEVER re-run applyAutoRigPlan in Renderer!
-        editorProjectStore.editProjectWithResult((latestProject) => {
-          const updatedChar = res.project.characters.find((c) => c.id === res.characterId);
-          if (!updatedChar) throw new Error('未能定位自动绑定提交的目标角色。');
-          const existingChar = latestProject.characters.find((c) => c.id === res.characterId);
-          const createdVoice = res.project.voiceProfiles.find(
-            (vp) => vp.id === updatedChar.defaultVoiceProfileId,
-          );
-          const nextVoiceProfiles =
-            createdVoice && !latestProject.voiceProfiles.some((vp) => vp.id === createdVoice.id)
-              ? [...latestProject.voiceProfiles, createdVoice]
-              : latestProject.voiceProfiles;
-          const nextCharacters = existingChar
-            ? latestProject.characters.map((c) => (c.id === res.characterId ? updatedChar : c))
-            : [...latestProject.characters, updatedChar];
-          const validActionIds = new Set(
-            updatedChar.mode === 'adaptive-parts' ? (updatedChar.actions ?? []).map((a) => a.id) : [],
-          );
-          const validBoneIds = new Set(
-            updatedChar.mode === 'adaptive-parts' ? (updatedChar.bones ?? []).map((b) => b.id) : [],
-          );
-          const nextShots =
-            res.mode === 'rebind' && existingChar
-              ? latestProject.shots.map((s) => {
-                  const charLayerIds = new Set(
-                    s.layers
-                      .filter((l) => l.source.kind === 'character' && l.source.characterId === res.characterId)
-                      .map((l) => l.id),
-                  );
-                  if (charLayerIds.size === 0 || !s.timelineEvents?.length) return s;
-                  const nextEvents = s.timelineEvents.flatMap((ev) => {
-                    if (ev.type !== 'character-action' || !charLayerIds.has(ev.layerId)) return [ev];
-                    if (!validActionIds.has(ev.actionId)) return [];
-                    if (!ev.mask?.boneIds) return [ev];
-                    const keptMaskBones = ev.mask.boneIds.filter((id) => validBoneIds.has(id));
-                    return [
-                      {
-                        ...ev,
-                        mask: keptMaskBones.length > 0 ? { ...ev.mask, boneIds: keptMaskBones } : undefined,
-                      },
-                    ];
-                  });
-                  return { ...s, timelineEvents: nextEvents };
-                })
-              : latestProject.shots;
-
-          const nextProj = ProjectSchema.parse({
-            ...latestProject,
-            updatedAt: new Date().toISOString(),
-            voiceProfiles: nextVoiceProfiles,
-            characters: nextCharacters,
-            shots: nextShots,
-          });
-          return {
-            project: nextProj,
-            label: '应用图片自动骨骼绑定',
-            value: res,
-          };
+        const merged = mergeAutoRigImageResultIntoProject({
+          startProject: startSnapshot.project,
+          latestProject: live.project,
+          applied: res,
+          sourceAssetId: res.sourceAssetId ?? trackedAssetId,
         });
+        if (!merged.ok) {
+          setError(merged.message);
+          return;
+        }
+        editorProjectStore.editProjectWithResult(() => ({
+          project: merged.project,
+          label: '应用图片自动骨骼绑定',
+          value: res,
+        }));
       }
       setDraft(null);
     } catch (e) {
@@ -791,7 +840,6 @@ export function CharacterAutoRigControl({
     const targetAssetId =
       targetPart?.visualSource?.kind === 'image' ? targetPart.visualSource.assetId : targetPart?.assetId;
     const startAssetFp = imageAssetFingerprint(startSnapshot.project, targetAssetId);
-    const startCharFp = characterRigFingerprint(startSnapshot.project, character.id);
     setBusy(true);
     setError(null);
     try {
@@ -813,7 +861,9 @@ export function CharacterAutoRigControl({
           setError('部件源图片在生成蒙皮期间已被替换，未覆盖当前工程；请重新生成。');
           return;
         }
-        if (characterRigFingerprint(live.project, character.id) !== startCharFp) {
+        const startChar = startSnapshot.project.characters.find((c) => c.id === character.id);
+        const liveChar = live.project.characters.find((c) => c.id === character.id);
+        if (!startChar || !liveChar || hasAffectedRigConflict(startChar, liveChar)) {
           setError('目标角色的骨架或蒙皮在生成期间已被修改，未静默覆盖；请重新生成。');
           return;
         }
@@ -965,12 +1015,68 @@ export function CharacterAutoRigControl({
   };
 
   const activeBone = draft?.bones.find((b) => b.key === selectedBoneKey) ?? draft?.bones[0];
-  const draftBounds = draft?.bones ? computeDraftBounds(draft.bones) : null;
-  const skinBounds = activeSkin ? computeSkinBounds(activeSkin) : null;
+  const draftSourceAsset = imageAssets.find((a) => a.id === (draft?.sourceAssetId ?? effectiveSourceAssetId));
+  const draftSourceImageUrl = draftSourceAsset ? previewImages.urls[draftSourceAsset.id] : undefined;
+  const draftSelectedPerson = draft?.detectedPersons?.find(
+    (p) => p.personIndex === (draft.selectedPersonIndex ?? personIndex),
+  ) ?? draft?.detectedPersons?.[0];
+  const isMultiPersonDraft = Boolean(draft?.detectedPersons && draft.detectedPersons.length > 1);
+  const activeSplitPart = draft?.splitParts?.find((p) => p.slot === maskSlot) ?? draft?.splitParts?.[0];
+  const otherSplitParts = (draft?.splitParts ?? []).filter((p) => p.slot !== maskSlot);
+  const effectiveTransferTargetSlot: CharacterSemanticSlot =
+    otherSplitParts.some((p) => p.slot === maskTransferTargetSlot)
+      ? maskTransferTargetSlot
+      : (otherSplitParts[0]?.slot ?? (maskSlot === 'torso' ? 'hips' : 'torso'));
+
+  const draftBounds = draft?.bones
+    ? computeDraftBounds(
+        draft.bones,
+        draftSourceAsset ? { width: draftSourceAsset.width, height: draftSourceAsset.height } : undefined,
+        draftSelectedPerson?.bounds,
+        isMultiPersonDraft,
+      )
+    : null;
+
+  const activeSkinPart =
+    character.mode === 'adaptive-parts' && activeSkin
+      ? character.parts.find((p) => p.partId === activeSkin.partId)
+      : undefined;
+  const activeSkinAssetId =
+    activeSkinPart?.visualSource?.kind === 'image'
+      ? activeSkinPart.visualSource.assetId
+      : activeSkinPart?.assetId;
+  const activeSkinAsset = activeSkinAssetId ? imageAssets.find((a) => a.id === activeSkinAssetId) : undefined;
+  const skinPartImageUrl = activeSkinAsset ? previewImages.urls[activeSkinAsset.id] : undefined;
+  const skinPartMatrix =
+    character.mode === 'adaptive-parts' && activeSkinPart
+      ? multiplyAffineMatrices(character.sourceRootTransform, activeSkinPart.restTransform)
+      : null;
+  const skinPartImgBox = activeSkinPart
+    ? activeSkinPart.visualSource?.kind === 'image'
+      ? {
+          x: activeSkinPart.visualSource.imageMapping.crop.x,
+          y: activeSkinPart.visualSource.imageMapping.crop.y,
+          width: activeSkinPart.visualSource.imageMapping.crop.width,
+          height: activeSkinPart.visualSource.imageMapping.crop.height,
+        }
+      : activeSkinPart.imageMapping
+        ? {
+            x: activeSkinPart.imageMapping.crop.x,
+            y: activeSkinPart.imageMapping.crop.y,
+            width: activeSkinPart.imageMapping.crop.width,
+            height: activeSkinPart.imageMapping.crop.height,
+          }
+        : activeSkinAsset
+          ? { x: 0, y: 0, width: activeSkinAsset.width, height: activeSkinAsset.height }
+          : null
+    : null;
+  const skinBounds = activeSkin ? computeSkinBounds(activeSkin, skinPartMatrix, skinPartImgBox) : null;
   const boneRestWorlds =
     character.mode === 'adaptive-parts' && bones.length > 0
       ? characterBoneWorldRestTransforms(character as AdaptivePartsCharacter)
       : null;
+  const draftCheckerId = `autorig-draft-checker-${svgPatternIdBase}`;
+  const skinCheckerId = `autorig-skin-checker-${svgPatternIdBase}`;
 
   return (
     <div className="autorig-panel" data-testid="character-autorig-control" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
@@ -1175,6 +1281,84 @@ export function CharacterAutoRigControl({
                       }
                     }}
                   >
+                    <defs>
+                      <pattern id={draftCheckerId} width={16} height={16} patternUnits="userSpaceOnUse">
+                        <rect width={16} height={16} fill="#181c22" />
+                        <rect width={8} height={8} fill="#232832" />
+                        <rect x={8} y={8} width={8} height={8} fill="#232832" />
+                      </pattern>
+                    </defs>
+                    {draftSourceAsset ? (
+                      <>
+                        <rect
+                          x={-draftSourceAsset.width / 2}
+                          y={-draftSourceAsset.height / 2}
+                          width={draftSourceAsset.width}
+                          height={draftSourceAsset.height}
+                          fill={`url(#${draftCheckerId})`}
+                        />
+                        {draftSourceImageUrl ? (
+                          <image
+                            data-testid="autorig-draft-source-image"
+                            href={draftSourceImageUrl}
+                            x={-draftSourceAsset.width / 2}
+                            y={-draftSourceAsset.height / 2}
+                            width={draftSourceAsset.width}
+                            height={draftSourceAsset.height}
+                            preserveAspectRatio="none"
+                            opacity={draftTool === 'split-mask' && activeSplitPart?.previewDataUrl ? 0.32 : 0.96}
+                          />
+                        ) : null}
+                      </>
+                    ) : null}
+                    {draftSourceAsset && isMultiPersonDraft && draftSelectedPerson ? (
+                      <rect
+                        data-testid="autorig-draft-person-roi"
+                        x={draftSelectedPerson.bounds.minX - draftSourceAsset.width / 2}
+                        y={draftSelectedPerson.bounds.minY - draftSourceAsset.height / 2}
+                        width={draftSelectedPerson.bounds.width}
+                        height={draftSelectedPerson.bounds.height}
+                        fill="none"
+                        stroke="#54cdf3"
+                        strokeWidth={Math.max(1.2, draftBounds.width * 0.007)}
+                        strokeDasharray="6 4"
+                      />
+                    ) : null}
+                    {draftSourceAsset && draftTool === 'split-mask' && draft.splitParts ? (
+                      <>
+                        {draft.splitParts.map((part) => {
+                          const isTarget = part.slot === maskSlot;
+                          const cx = part.crop.x - draftSourceAsset.width / 2;
+                          const cy = part.crop.y - draftSourceAsset.height / 2;
+                          return (
+                            <g key={part.partKey}>
+                              {isTarget && part.previewDataUrl ? (
+                                <image
+                                  data-testid="autorig-draft-split-part-preview"
+                                  href={part.previewDataUrl}
+                                  x={cx}
+                                  y={cy}
+                                  width={part.crop.width}
+                                  height={part.crop.height}
+                                  preserveAspectRatio="none"
+                                />
+                              ) : null}
+                              <rect
+                                data-testid={isTarget ? 'autorig-draft-split-part-crop' : undefined}
+                                x={cx}
+                                y={cy}
+                                width={part.crop.width}
+                                height={part.crop.height}
+                                fill="none"
+                                stroke={isTarget ? '#54cdf3' : 'rgba(148,163,184,0.35)'}
+                                strokeWidth={Math.max(1, draftBounds.width * (isTarget ? 0.008 : 0.004))}
+                                strokeDasharray={isTarget ? undefined : '3 3'}
+                              />
+                            </g>
+                          );
+                        })}
+                      </>
+                    ) : null}
                     {draft.bones.map((b) => {
                       const isDraggingThis = draggingJoint?.key === b.key;
                       const head = isDraggingThis ? { x: draggingJoint.x, y: draggingJoint.y } : b.worldHead;
@@ -1225,8 +1409,20 @@ export function CharacterAutoRigControl({
                         y={Math.min(maskDragRect.start.y, maskDragRect.current.y)}
                         width={Math.abs(maskDragRect.current.x - maskDragRect.start.x)}
                         height={Math.abs(maskDragRect.current.y - maskDragRect.start.y)}
-                        fill={maskBrushMode === 'include' ? 'rgba(34,197,94,0.28)' : 'rgba(239,68,68,0.28)'}
-                        stroke={maskBrushMode === 'include' ? '#22c55e' : '#ef4444'}
+                        fill={
+                          maskBrushMode === 'include'
+                            ? 'rgba(34,197,94,0.28)'
+                            : maskBrushMode === 'exclude'
+                              ? 'rgba(239,68,68,0.28)'
+                              : 'rgba(84,205,243,0.28)'
+                        }
+                        stroke={
+                          maskBrushMode === 'include'
+                            ? '#22c55e'
+                            : maskBrushMode === 'exclude'
+                              ? '#ef4444'
+                              : '#54cdf3'
+                        }
                         strokeWidth={Math.max(1.5, draftBounds.width * 0.008)}
                       />
                     ) : null}
@@ -1287,12 +1483,28 @@ export function CharacterAutoRigControl({
                         aria-label="蒙版修正模式"
                         className="ui-select"
                         value={maskBrushMode}
-                        onChange={(e) => setMaskBrushMode(e.target.value as 'include' | 'exclude')}
+                        onChange={(e) => setMaskBrushMode(e.target.value as 'include' | 'exclude' | 'transfer')}
                         disabled={busy}
                       >
                         <option value="include">框选纳入</option>
                         <option value="exclude">框选排除</option>
+                        {otherSplitParts.length > 0 ? <option value="transfer">转移至部件</option> : null}
                       </select>
+                      {maskBrushMode === 'transfer' && otherSplitParts.length > 0 ? (
+                        <select
+                          aria-label="转移目标部件"
+                          className="ui-select"
+                          value={effectiveTransferTargetSlot}
+                          onChange={(e) => setMaskTransferTargetSlot(e.target.value as CharacterSemanticSlot)}
+                          disabled={busy}
+                        >
+                          {otherSplitParts.map((p) => (
+                            <option key={p.slot} value={p.slot}>
+                              {semanticSlotLabel(p.slot)}
+                            </option>
+                          ))}
+                        </select>
+                      ) : null}
                       <Button variant="secondary" type="button" onClick={() => void runUpdatePartDrawOrder(maskSlot, 1)} disabled={busy}>
                         上移层
                       </Button>
@@ -1553,6 +1765,39 @@ export function CharacterAutoRigControl({
                   }
                 }}
               >
+                <defs>
+                  <pattern id={skinCheckerId} width={16} height={16} patternUnits="userSpaceOnUse">
+                    <rect width={16} height={16} fill="#181c22" />
+                    <rect width={8} height={8} fill="#232832" />
+                    <rect x={8} y={8} width={8} height={8} fill="#232832" />
+                  </pattern>
+                </defs>
+                {skinPartMatrix && skinPartImgBox ? (
+                  <g
+                    data-testid="autorig-skin-part-image-group"
+                    transform={`matrix(${skinPartMatrix.a} ${skinPartMatrix.b} ${skinPartMatrix.c} ${skinPartMatrix.d} ${skinPartMatrix.tx} ${skinPartMatrix.ty})`}
+                  >
+                    <rect
+                      x={skinPartImgBox.x}
+                      y={skinPartImgBox.y}
+                      width={skinPartImgBox.width}
+                      height={skinPartImgBox.height}
+                      fill={`url(#${skinCheckerId})`}
+                    />
+                    {skinPartImageUrl ? (
+                      <image
+                        data-testid="autorig-skin-part-image"
+                        href={skinPartImageUrl}
+                        x={skinPartImgBox.x}
+                        y={skinPartImgBox.y}
+                        width={skinPartImgBox.width}
+                        height={skinPartImgBox.height}
+                        preserveAspectRatio="none"
+                        opacity={0.92}
+                      />
+                    ) : null}
+                  </g>
+                ) : null}
                 {activeSkin.triangles.map(([a, b, c], idx) => {
                   const va = draggingVertex?.index === a ? draggingVertex : activeSkin.vertices[a];
                   const vb = draggingVertex?.index === b ? draggingVertex : activeSkin.vertices[b];
@@ -1562,8 +1807,8 @@ export function CharacterAutoRigControl({
                     <polygon
                       key={idx}
                       points={`${va.x},${va.y} ${vb.x},${vb.y} ${vc.x},${vc.y}`}
-                      fill="rgba(148,163,184,0.12)"
-                      stroke="rgba(148,163,184,0.35)"
+                      fill="rgba(148,163,184,0.08)"
+                      stroke="rgba(226,232,240,0.42)"
                       strokeWidth={Math.max(0.6, skinBounds.width * 0.003)}
                     />
                   );
