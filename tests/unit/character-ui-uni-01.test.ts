@@ -243,22 +243,25 @@ describe('Floating single-image and composite detail (#1181)', () => {
     click(button('character-assembly-body-picker-selected'));
     expect(button('character-float-right-toggle').getAttribute('aria-expanded')).toBe('false');
 
-    const confirm = vi.fn(() => false);
-    vi.stubGlobal('confirm', confirm);
     const expressions = [...target.querySelectorAll<HTMLButtonElement>('.character-float-left-nav button')][1]!;
     click(expressions);
     expect(expressions.getAttribute('aria-pressed')).toBe('true');
-    expect(confirm).not.toHaveBeenCalled();
+    expect(document.querySelector('[data-testid="confirm-dialog"]')).toBeNull();
     const expressionId = compositeCharacter.defaultExpressionId!;
     expect(button(`expression-edit-${expressionId}`).disabled).toBe(true);
     click(button(`expression-preview-${expressionId}`));
     expect(button(`expression-preview-${expressionId}`).getAttribute('aria-pressed')).toBe('true');
     expect(characterAssemblySessionStore.getActiveAssemblySessionHandle()!.getSnapshot()!.draft).toEqual(draft);
     click(button('character-detail-back'));
-    expect(confirm).toHaveBeenCalledTimes(1);
+    const cancelDiscard = document.querySelector<HTMLButtonElement>('[data-testid="confirm-dialog-cancel"]');
+    expect(cancelDiscard).not.toBeNull();
     expect(characterAssemblySessionStore.getActiveAssemblySessionHandle()!.getSnapshot()!.draft).toEqual(draft);
-    confirm.mockReturnValue(true);
+    await act(async () => { cancelDiscard!.click(); });
+    expect(characterAssemblySessionStore.getActiveAssemblySessionHandle()).not.toBeNull();
     click(button('character-detail-back'));
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>('[data-testid="confirm-dialog-confirm"]')!.click();
+    });
     expect(characterAssemblySessionStore.getActiveAssemblySessionHandle()).toBeNull();
     expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(project.shots);
   });
@@ -666,7 +669,7 @@ describe('Character Detail and original Adaptive Parts workbench (#1179)', () =>
     }
   });
 
-  it('opens the standalone workbench and preserves role management, dirty drafts, and reference checks', () => {
+  it('opens the standalone workbench and preserves role management, dirty drafts, and reference checks', async () => {
     const { project, adaptiveCharacter } = buildAdaptiveProject();
     editorProjectStore.open('F:/tmp/project', project);
     shotStore.select(project.shots[0]!.id);
@@ -692,9 +695,16 @@ describe('Character Detail and original Adaptive Parts workbench (#1179)', () =>
     const session = characterAssemblySessionStore.getSnapshot();
     expect(session).toMatchObject({ characterId: adaptiveCharacter.id, kind: 'adaptive-parts' });
     const manage = (action: AdaptiveCharacterManagementAction) => {
-      let result: AdaptivePartsAssemblyActionResult | undefined;
+      let result: AdaptivePartsAssemblyActionResult | Promise<AdaptivePartsAssemblyActionResult> | undefined;
       act(() => { result = actionsRef.current!.manage(action); });
       return result;
+    };
+    const confirmPendingDialog = async (confirmed: boolean) => {
+      const button = document.querySelector<HTMLButtonElement>(
+        confirmed ? '[data-testid="confirm-dialog-confirm"]' : '[data-testid="confirm-dialog-cancel"]',
+      );
+      expect(button).not.toBeNull();
+      await act(async () => { button!.click(); });
     };
     const draft = characterAssemblySessionStore.getActiveAdaptivePartsAssemblySessionHandle()!;
     const original = draft.getSnapshot()!.draft;
@@ -709,14 +719,17 @@ describe('Character Detail and original Adaptive Parts workbench (#1179)', () =>
       .toMatchObject({ name: 'Renamed Adaptive', defaultScale: 1.25, defaultFlipX: true });
 
     act(() => { layerStore.createAdaptiveCharacter(adaptiveCharacter.id, { x: 0, y: 0 }); });
-    const confirm = vi.fn(() => true);
-    vi.stubGlobal('confirm', confirm);
-    expect(manage({ kind: 'delete' })).toMatchObject({
+    let blocked: Promise<AdaptivePartsAssemblyActionResult> | AdaptivePartsAssemblyActionResult | undefined;
+    act(() => { blocked = actionsRef.current!.manage({ kind: 'delete' }); });
+    await confirmPendingDialog(true);
+    expect(await blocked).toMatchObject({
       ok: false, message: expect.stringContaining('不能删除'),
     });
-    expect(confirm).toHaveBeenCalledTimes(1);
     act(() => { editorProjectStore.undo(); });
-    expect(manage({ kind: 'delete' })).toEqual({ ok: true });
+    let deleted: Promise<AdaptivePartsAssemblyActionResult> | AdaptivePartsAssemblyActionResult | undefined;
+    act(() => { deleted = actionsRef.current!.manage({ kind: 'delete' }); });
+    await confirmPendingDialog(true);
+    expect(await deleted).toEqual({ ok: true });
     expect(editorProjectStore.getSnapshot()?.project.characters.some(c => c.id === adaptiveCharacter.id)).toBe(false);
     expect(onViewChange).toHaveBeenLastCalledWith('list');
   });

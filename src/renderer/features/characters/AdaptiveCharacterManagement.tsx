@@ -8,7 +8,7 @@ import type {
 
 interface AdaptiveCharacterManagementProps {
   character: AdaptivePartsCharacter;
-  onManage: (action: AdaptiveCharacterManagementAction) => AdaptivePartsAssemblyActionResult;
+  onManage: (action: AdaptiveCharacterManagementAction) => AdaptivePartsAssemblyActionResult | Promise<AdaptivePartsAssemblyActionResult>;
 }
 
 export function AdaptiveCharacterManagement({
@@ -26,8 +26,9 @@ export function AdaptiveCharacterManagement({
     (scaleValue !== character.defaultScale || flipX !== character.defaultFlipX);
 
   const submit = (action: AdaptiveCharacterManagementAction): void => {
-    const result = onManage(action);
-    setError(result.message ?? '');
+    void Promise.resolve(onManage(action)).then((result) => {
+      setError(result.message ?? '');
+    });
   };
 
   return (

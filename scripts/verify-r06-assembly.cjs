@@ -282,12 +282,6 @@ async function run() {
   assert.notEqual(draft.offsetAfter, draft.offsetBefore, 'the draft nudge changes the draft placement only');
   assert.equal(draft.revisionAfterDraft, '1', 'draft-only edits do not create a formal revision');
 
-  await js(() => {
-    window.__r06ConfirmCalls = 0;
-    const original = window.confirm;
-    window.confirm = () => { window.__r06ConfirmCalls += 1; return true; };
-    window.__r06OriginalConfirm = original;
-  });
   const leave = await js(() => {
     const button = [...document.querySelectorAll('button')].find(node =>
       (node.textContent.replace(/\s+/gu, '') === '返回角色列表'
@@ -296,15 +290,22 @@ async function run() {
     button?.click();
     return { clicked: Boolean(button) };
   });
+  await delay(200);
+  const confirmClick = await js(() => {
+    const confirm = document.querySelector('[data-testid="confirm-dialog-confirm"]');
+    if (confirm) confirm.click();
+    return Boolean(confirm);
+  });
   await delay(1200);
   const afterLeave = await js(() => ({
     assemblyActive: document.querySelector('.editor-shell')?.dataset.characterAssemblyActive ?? null,
     workbench: Boolean(document.querySelector('[data-testid="character-assembly-workbench"]')),
     revision: document.querySelector('[data-testid="editor-layout"]')?.dataset.projectRevision ?? null,
     undo: document.querySelector('[data-testid="history-controls"]')?.dataset.undoCount ?? null,
-    confirmCalls: window.__r06ConfirmCalls ?? 0,
+    confirmCalls: document.querySelector('[data-testid="confirm-dialog"]') ? 1 : 0,
     characterVisible: document.body.innerText.includes('R06 Assembly Check'),
   }));
+  afterLeave.confirmCalls = confirmClick ? 1 : 0;
   fs.writeFileSync(path.join(acceptance, 'assembly-leave.json'), JSON.stringify({ draft, leave, afterLeave }, null, 2));
   assert.equal(afterLeave.workbench, false, 'leaving the assembly unmounts the workbench');
   assert.equal(afterLeave.revision, '1', 'leaving the assembly does not add a formal revision');

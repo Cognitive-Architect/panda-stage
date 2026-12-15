@@ -35,15 +35,23 @@ describe('Docked resource activity ownership', () => {
 
   it('protects busy imports and unconfirmed pending edits during activity changes without writing Project', () => {
     const dock = source('src/renderer/shell/ResourceActivityDock.tsx');
-    const start = dock.indexOf('const selectActivity');
+    const start = dock.indexOf('const hasPendingAssemblyExit');
     const end = dock.indexOf('const [actionLibraryRequest', start);
     const changeActivity = dock.slice(start, end);
 
-    expect(changeActivity.indexOf('flaCharacterImportCommittingRef.current')).toBeGreaterThanOrEqual(0);
-    expect(changeActivity.indexOf('!confirmLeavingCharacterActivity()')).toBeGreaterThanOrEqual(0);
-    expect(changeActivity.indexOf('!confirmLeavingCharacterActivity()')).toBeLessThan(
-      changeActivity.indexOf('setActiveActivity(activity)'),
+    expect(changeActivity).toContain('flaCharacterImportCommittingRef.current');
+    expect(changeActivity).toContain('await requestConfirm({');
+    const selectBody = changeActivity.slice(changeActivity.indexOf('const selectActivity'));
+    const commitIndex = selectBody.indexOf('const commit');
+    const callIndex = selectBody.indexOf('leaveCharacterActivity(commit)');
+    expect(commitIndex).toBeGreaterThanOrEqual(0);
+    expect(callIndex).toBeGreaterThan(commitIndex);
+    expect(selectBody.slice(commitIndex, callIndex)).toContain('setActiveActivity(activity)');
+    expect(selectBody.slice(0, commitIndex)).toContain('flaCharacterImportCommittingRef.current');
+    expect(changeActivity.indexOf('await requestConfirm({')).toBeGreaterThan(
+      changeActivity.indexOf('if (!hasPendingAssemblyExit()) return true;'),
     );
+    expect(dock).not.toContain('window.confirm');
     expect(dock).not.toContain('updateProject');
     expect(dock).not.toContain('new HistoryStore');
   });

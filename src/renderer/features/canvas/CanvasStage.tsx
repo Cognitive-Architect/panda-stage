@@ -104,6 +104,7 @@ import {
 } from '../../../domain';
 import type { AffineMatrix2D } from '../../../shared/affine-matrix';
 import type { EditorProjectSnapshot } from '../../stores/EditorProjectStore';
+import { useConfirmDialog } from '../../ui';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import {
   canvasViewportStore,
@@ -457,6 +458,7 @@ export function CanvasStage({
     editorProjectStore.getSnapshot,
   );
   const projectInstanceId = editorProjectStore.getProjectInstanceId();
+  const { requestConfirm, confirmDialog } = useConfirmDialog();
   const currentShotId = useSyncExternalStore(
     shotStore.subscribe,
     shotStore.getCurrentShotId,
@@ -2681,14 +2683,24 @@ export function CanvasStage({
     onCharacterPartSelected?.();
     const target = captureCharacterPartInstanceEditTarget(partId);
     if (!target) return;
-    const isCurrent = () => latestInstanceDropSession.current === instanceDropSession;
+    const targetInstance = editorProjectStore.getProjectInstanceId();
+    const targetShot = shotStore.getCurrentShotId();
+    const isCurrent = () => latestInstanceDropSession.current === instanceDropSession &&
+      editorProjectStore.getProjectInstanceId() === targetInstance &&
+      shotStore.getCurrentShotId() === targetShot;
     reportDropError('');
     try {
       await replaceCharacterPartInstanceSource({ target, source, isCurrent });
     } catch (error) {
       if (!isCurrent()) return;
       if (error instanceof CharacterPartRigidFallbackRequired) {
-        if (window.confirm(`${error.message} 要继续吗？`)) {
+        const confirmed = await requestConfirm({
+          title: '替换角色部件',
+          description: `${error.message} 要继续吗？`,
+          confirmLabel: '继续替换',
+          danger: true,
+        });
+        if (confirmed && isCurrent()) {
           try {
             await replaceCharacterPartInstanceSource({ target, source, allowRigidFallback: true, isCurrent });
           } catch (retryError) {
@@ -3873,6 +3885,7 @@ export function CanvasStage({
       {subtitleStackNeedsRoom(activeCaptions, PROJECT_HEIGHT) && (
         <span className="p63-subtitle-room-warning" role="status">字幕空间不足，请调整位置、字号或显示时间。</span>
       )}
+      {confirmDialog}
     </section>
   );
 }

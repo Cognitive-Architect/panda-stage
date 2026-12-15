@@ -10,7 +10,7 @@ import {
   type Project,
   type ProjectAnimationDefinition,
 } from '../../../domain';
-import { DecorativeIcon, IconButton } from '../../ui';
+import { DecorativeIcon, IconButton, useConfirmDialog } from '../../ui';
 import { formatAssetDuration } from './AssetCard';
 import { ANIMATION_USAGE_OPTIONS } from './assetUsage';
 import { AnimationPreviewDialog, useAnimationCover } from './AnimationLibraryPanel';
@@ -81,6 +81,9 @@ export function AnimationDefinitionDetails({
   const [referencesExpanded, setReferencesExpanded] = useState(false);
   const [previewOpen, setPreviewOpen] = useState(false);
   const referencesListId = useId();
+  const { requestConfirm, confirmDialog } = useConfirmDialog();
+  const latestIdentityRef = useRef({ projectRoot, projectId: project.id, projectInstanceId, animationId: animation.id });
+  latestIdentityRef.current = { projectRoot, projectId: project.id, projectInstanceId, animationId: animation.id };
   const previewTriggerRef = useRef<HTMLButtonElement | null>(null);
   const baselineRef = useRef<Baseline>({
     definitionId: animation.id,
@@ -259,20 +262,39 @@ export function AnimationDefinitionDetails({
     onClose();
   };
 
-  const handleBack = (): void => {
-    if (draftIsDirty && !window.confirm('放弃尚未保存的动画更改？')) return;
+  const handleBack = async (): Promise<void> => {
+    const target = { projectRoot, projectId: project.id, projectInstanceId, animationId: animation.id };
+    if (draftIsDirty) {
+      const confirmed = await requestConfirm({
+        title: '放弃未保存的动画更改',
+        description: '放弃尚未保存的动画更改？',
+        confirmLabel: '放弃更改',
+        danger: true,
+      });
+      if (!confirmed) return;
+      const latest = latestIdentityRef.current;
+      if (latest.projectRoot !== target.projectRoot || latest.projectId !== target.projectId ||
+        latest.projectInstanceId !== target.projectInstanceId || latest.animationId !== target.animationId) return;
+    }
     onDraftChange?.(animation.id, false);
     onClose();
   };
 
-  const handleDeleteNative = (): void => {
+  const handleDeleteNative = async (): Promise<void> => {
     if (!native || !onDeleteNative) return;
+    const target = { projectRoot, projectId: project.id, projectInstanceId, animationId: animation.id };
     setMoreOpen(false);
-    if (
-      draftIsDirty &&
-      !window.confirm('当前有未保存的动画更改，确认放弃更改并删除此原生元件？')
-    ) {
-      return;
+    if (draftIsDirty) {
+      const confirmed = await requestConfirm({
+        title: '删除原生元件',
+        description: '当前有未保存的动画更改，确认放弃更改并删除此原生元件？',
+        confirmLabel: '放弃并删除',
+        danger: true,
+      });
+      if (!confirmed) return;
+      const latest = latestIdentityRef.current;
+      if (latest.projectRoot !== target.projectRoot || latest.projectId !== target.projectId ||
+        latest.projectInstanceId !== target.projectInstanceId || latest.animationId !== target.animationId) return;
     }
     setFormError('');
     const result = onDeleteNative(animation.id);
@@ -293,7 +315,7 @@ export function AnimationDefinitionDetails({
         if (event.key !== 'Escape' || event.nativeEvent.isComposing || inlinePreviewOpen) return;
         event.preventDefault();
         event.stopPropagation();
-        handleBack();
+        void handleBack();
       }}
     >
       <aside
@@ -309,7 +331,7 @@ export function AnimationDefinitionDetails({
             title="返回素材库"
             variant="secondary"
             icon={<DecorativeIcon icon={ArrowLeft} size={16} />}
-            onClick={handleBack}
+            onClick={() => { void handleBack(); }}
           />
           <h2
             id="asset-details-title"
@@ -354,7 +376,7 @@ export function AnimationDefinitionDetails({
                   <button
                     className="asset-details-delete-action"
                     data-testid="animation-details-delete-native"
-                    onClick={handleDeleteNative}
+                    onClick={() => { void handleDeleteNative(); }}
                     type="button"
                   >
                     删除原生元件
@@ -539,6 +561,7 @@ export function AnimationDefinitionDetails({
         projectRoot={projectRoot}
         returnFocusRef={previewTriggerRef}
       />
+      {confirmDialog}
     </section>
   );
 }

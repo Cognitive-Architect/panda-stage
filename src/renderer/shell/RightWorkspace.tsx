@@ -1,4 +1,3 @@
-import type { CurveMotionStageDraft } from '../features/canvas/CurveMotionStageOverlay';
 import {
   useCallback,
   useEffect,
@@ -20,7 +19,6 @@ import { hasVisibleModal } from '../ui/hasVisibleModal';
 import { usePendingDialoguePlacement } from '../features/timeline/PendingDialoguePlacement';
 import { ProjectToolsDrawer } from './ProjectToolsDrawer';
 import { RightInspector } from './RightInspector';
-import type { Project } from '../../domain';
 
 export type RightActivity = 'subtitles' | 'properties' | 'tools';
 
@@ -53,8 +51,6 @@ export interface RightWorkspaceProps {
   /** Clears the suspended subtitle draft when the open project instance changes. */
   projectInstanceId?: number | null;
   onAutoCameraChange(enabled: boolean): void;
-  onPreviewDraft?(project: Project): void;
-  onCurveMotionDraft?(draft: CurveMotionStageDraft | null): void;
 }
 
 export function RightWorkspace({
@@ -65,8 +61,6 @@ export function RightWorkspace({
   dialogueAuditionEnabled = true,
   projectInstanceId = null,
   onAutoCameraChange,
-  onPreviewDraft,
-  onCurveMotionDraft,
 }: RightWorkspaceProps): React.JSX.Element {
   const pendingPlacement = usePendingDialoguePlacement();
   const { cancelDrag } = pendingPlacement;
@@ -164,11 +158,7 @@ export function RightWorkspace({
         {activeActivity === 'properties' ? (
           <RightInspector onClose={closeSurface} editingSuspended={!panelVisible || !dialogueAuditionEnabled} />
         ) : activeActivity === 'tools' ? (
-          <ProjectToolsDrawer
-            onClose={closeSurface}
-            onPreview={onPreviewDraft}
-            onCurveMotionDraft={onCurveMotionDraft}
-          />
+          <ProjectToolsDrawer onClose={closeSurface} />
         ) : null}
       </div>
       <div className="right-rail-stack">

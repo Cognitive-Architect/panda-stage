@@ -1,6 +1,8 @@
 import { useMemo, useState } from 'react';
+import { useConfirmDialog } from '../../ui';
 import { buildShotFromTemplateSnapshot, normalizeSceneResourceName, type Project, type Shot, type ShotTemplate } from '../../../domain';
 import { ShotThumbnail } from './ShotThumbnailView';
+import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { defaultShotNameFromTemplate, defaultShotTemplateName } from './ShotTemplateDialog';
 
 export interface QuickSceneTemplatesProps {
@@ -28,6 +30,7 @@ function TemplateCard({ template, project, projectRoot, selected, onSelect }: {
 }
 
 export function QuickSceneTemplates({ project, projectRoot, currentShot, disabled, onAdd, onPreview, onSave, onRename, onDelete }: QuickSceneTemplatesProps) {
+  const { requestConfirm, confirmDialog } = useConfirmDialog();
   const [query, setQuery] = useState('');
   const [limit, setLimit] = useState(8);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -65,7 +68,38 @@ export function QuickSceneTemplates({ project, projectRoot, currentShot, disable
         })}>预览模板</button>
         <button type="button" className="auto-scene-secondary-btn" disabled={disabled} onClick={() => setRename(value => !value)}>重命名</button>
         <button type="button" className="auto-scene-secondary-btn" disabled={disabled} onClick={() => {
-          if (window.confirm(`删除模板「${selected.name}」？已生成的镜头不会变化。`)) run(() => onDelete(selected.id));
+          const targetId = selected.id;
+          const targetName = selected.name;
+          const targetInstance = editorProjectStore.getProjectInstanceId();
+          const targetRoot = projectRoot;
+          const targetProjectId = project.id;
+          void (async () => {
+            const confirmed = await requestConfirm({
+              title: '删除镜头模板',
+              description: `删除模板「${targetName}」？已生成的镜头不会变化。`,
+              confirmLabel: '删除模板',
+              danger: true,
+            });
+            if (!confirmed) return;
+            const latest = editorProjectStore.getSnapshot();
+            if (
+              targetInstance === null ||
+              editorProjectStore.getProjectInstanceId() !== targetInstance ||
+              !latest ||
+              latest.projectRoot !== targetRoot ||
+              latest.project.id !== targetProjectId
+            ) {
+              setError('工程会话已变化，请重新选择模板。');
+              return;
+            }
+            const latestTemplate = (latest.project.shotTemplates ?? []).find(template => template.id === targetId);
+            if (!latestTemplate || latestTemplate.name !== targetName) {
+              setError('模板列表已变更，请重新选择。');
+              return;
+            }
+            run(() => onDelete(targetId));
+            if (selectedId === targetId) setSelectedId(null);
+          })();
         }}>删除模板</button>
       </div>
       {rename && <form className="quick-scene-fields" onSubmit={event => {
@@ -106,5 +140,6 @@ export function QuickSceneTemplates({ project, projectRoot, currentShot, disable
       </form>}
     </div>}
     {error && <p role="alert" className="auto-scene-error">{error}</p>}
+    {confirmDialog}
   </div>;
 }

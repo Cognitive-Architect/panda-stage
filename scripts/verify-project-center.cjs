@@ -92,6 +92,16 @@ async function run() {
   await center();
 
   await click(test('new-project-button'));
+  await wait(() => document.querySelector('[data-testid="new-project-dialog"]')?.contains(document.activeElement),
+    'new project dialog owns focus');
+  assert(await js(() => {
+    const background = document.querySelector('[data-testid="open-project"]');
+    background.focus();
+    return document.querySelector('[data-testid="new-project-dialog"]').contains(document.activeElement);
+  }), 'project chooser is not focusable while the dialog is open');
+  await click(test('new-project-cancel'));
+  await wait(() => document.activeElement?.dataset.testid === 'new-project-button', 'focus returns to opener');
+  await click(test('new-project-button'));
   await click(test('new-project-choose-directory'));
   await wait(dir => document.querySelector('[data-testid="new-project-parent-directory"]')?.value === dir, 'target directory', runRoot);
   await click(test('new-project-name'));

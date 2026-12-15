@@ -90,46 +90,6 @@
   gap: 10px;
 }
 
-.project-center-screen .project-launcher-welcome {
-  position: relative;
-  min-height: 136px;
-  padding: 24px 28px;
-  overflow: hidden;
-  border-color: var(--ui-color-border);
-  border-radius: var(--ui-radius-large);
-  background: var(--ui-color-surface-panel);
-  gap: 18px;
-}
-
-.project-center-screen .project-launcher-welcome-mark {
-  position: relative;
-  z-index: 1;
-  width: 56px;
-  min-width: 56px;
-  height: 56px;
-  border-color: var(--ui-color-border);
-  border-radius: var(--ui-radius-large);
-  background: var(--ui-color-surface-work);
-}
-
-.project-center-screen .project-launcher-welcome-content {
-  position: relative;
-  z-index: 1;
-  min-width: 0;
-}
-
-.project-center-screen .project-launcher-welcome h2 {
-  font-size: 22px;
-  line-height: 1.25;
-}
-
-.project-center-screen .project-launcher-welcome p:last-child {
-  margin-top: 8px;
-  color: var(--ui-color-text-secondary);
-  font-size: 14px;
-  line-height: 1.5;
-}
-
 .project-center-screen .project-launcher-actions {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -170,80 +130,6 @@
   font-size: 14px;
   font-weight: 400;
   line-height: 1.4;
-}
-
-.project-center-screen .launcher-advanced-open {
-  width: min(100%, 720px);
-  border-top: 0;
-}
-
-.project-center-screen .launcher-advanced-open summary {
-  min-height: var(--ui-touch-icon);
-  padding: 8px 2px;
-  color: var(--ui-color-text-secondary);
-  font-size: 14px;
-  font-weight: 700;
-  gap: 8px;
-}
-
-.project-center-screen .launcher-advanced-open summary::-webkit-details-marker {
-  display: none;
-}
-
-.project-center-screen .launcher-advanced-open summary::after {
-  color: var(--ui-color-text-secondary);
-  content: '⌄';
-  font-size: 16px;
-  line-height: 1;
-  transition: transform 120ms ease;
-}
-
-.project-center-screen .launcher-advanced-open[open] summary::after {
-  transform: rotate(180deg);
-}
-
-.project-center-screen .launcher-advanced-open .recovery-open-row {
-  display: grid;
-  padding: 16px;
-  border: 1px solid var(--ui-color-border);
-  border-radius: var(--ui-radius-large);
-  background: var(--ui-color-surface-work);
-  grid-template-columns: minmax(0, 1fr) auto auto;
-  align-items: end;
-  gap: 10px;
-}
-
-.project-center-screen .launcher-advanced-open .recovery-open-row label {
-  display: grid;
-  min-width: 0;
-  color: var(--ui-color-text-primary);
-  gap: 6px;
-  font-size: 14px;
-  font-weight: 700;
-}
-
-.project-center-screen .launcher-advanced-field-note {
-  color: var(--ui-color-text-muted);
-  font-size: 13px;
-  font-weight: 400;
-}
-
-.project-center-screen .launcher-advanced-open .recovery-open-row input {
-  min-height: 44px;
-  padding: 10px 12px;
-  border-radius: var(--ui-radius-large);
-  font-size: 14px;
-}
-
-.project-center-screen .launcher-advanced-open .open-path-hint {
-  color: var(--ui-color-text-secondary);
-  font-size: 13px;
-}
-
-.project-center-screen .launcher-advanced-open .recovery-open-row > button {
-  min-height: var(--ui-touch-icon);
-  padding: 10px 14px;
-  white-space: nowrap;
 }
 
 .project-center-screen .project-launcher-status {
@@ -446,14 +332,6 @@
 
 .project-center-screen
   .recent-projects-panel[data-presentation='launcher']
-  .recent-project-maintenance-menu {
-  grid-column: 1 / -1;
-  padding: 12px 0 0;
-  border-top: 1px solid rgb(255 255 255 / 9%);
-}
-
-.project-center-screen
-  .recent-projects-panel[data-presentation='launcher']
   .recent-projects-empty-state {
   display: grid;
   padding: 16px;
@@ -499,17 +377,6 @@
 
   .project-center-screen .project-launcher-actions {
     grid-template-columns: minmax(0, 1fr);
-  }
-
-  .project-center-screen .launcher-advanced-open .recovery-open-row {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  .project-center-screen
-    .launcher-advanced-open
-    .recovery-open-row
-    > button {
-    width: 100%;
   }
 
   .project-center-screen
@@ -566,26 +433,11 @@
   border-bottom: 1px solid var(--ui-color-border);
 }
 
-.project-launcher-header .eyebrow,
-.project-launcher-section-label,
-.project-launcher-lede,
-.project-launcher-welcome p,
-.project-launcher-welcome h2 {
-  margin: 0;
-}
-
 .project-launcher-header .eyebrow {
   color: var(--ui-color-text-secondary);
   font-size: 11px;
   font-weight: 800;
   letter-spacing: 0.18em;
-}
-
-.project-launcher-section-label {
-  margin-top: 14px;
-  color: var(--ui-color-text-secondary);
-  font-size: 13px;
-  font-weight: 700;
 }
 
 .project-launcher-lede {
@@ -639,42 +491,6 @@
   min-width: 156px;
 }
 
-.project-launcher-welcome {
-  display: flex;
-  min-height: 112px;
-  padding: 20px 24px;
-  align-items: center;
-  border: 1px solid var(--ui-color-border);
-  border-radius: var(--ui-radius-large);
-  background: var(--ui-color-surface-work);
-  gap: 16px;
-}
-
-.project-launcher-welcome-mark {
-  display: grid;
-  width: 52px;
-  min-width: 52px;
-  height: 52px;
-  border: 1px solid var(--ui-color-border);
-  border-radius: var(--ui-radius-large);
-  color: var(--ui-color-text-secondary);
-  background: var(--ui-color-surface-work);
-  place-items: center;
-  font-size: 28px;
-  font-weight: 300;
-}
-
-.project-launcher-welcome h2 {
-  color: var(--ui-color-text-primary);
-  font-size: 18px;
-}
-
-.project-launcher-welcome p:last-child {
-  margin-top: 6px;
-  color: var(--ui-color-text-secondary);
-  font-size: 13px;
-}
-
 .project-launcher-actions {
   display: flex;
   min-width: 0;
@@ -689,32 +505,6 @@
   align-items: center;
   justify-content: center;
   gap: 8px;
-}
-
-.launcher-advanced-open {
-  min-width: 0;
-  border-top: 1px solid var(--ui-color-border);
-}
-
-.launcher-advanced-open summary {
-  display: flex;
-  width: fit-content;
-  min-height: var(--ui-touch-icon);
-  padding: 10px 2px;
-  align-items: center;
-  color: var(--ui-color-text-secondary);
-  font-size: 12px;
-  cursor: pointer;
-  user-select: none;
-}
-
-.launcher-advanced-open summary:hover,
-.launcher-advanced-open summary:focus-visible {
-  color: var(--ui-color-text-primary);
-}
-
-.launcher-advanced-open .recovery-open-row {
-  padding: 4px 0 0;
 }
 
 .project-launcher-status {
@@ -854,22 +644,10 @@
   white-space: nowrap;
 }
 
-.recent-projects-panel[data-presentation='launcher']
-  .recent-project-maintenance-menu {
-  padding: 12px 0 0;
-  border-top: 1px solid rgb(255 255 255 / 9%);
-}
-
 @media (max-width: 720px) {
   .project-center-screen > .start-screen.project-launcher {
     padding: 24px 16px 32px;
     gap: 22px;
-  }
-
-  .launcher-current-project,
-  .project-launcher-welcome {
-    align-items: stretch;
-    flex-direction: column;
   }
 
   .launcher-continue-button,
@@ -889,11 +667,6 @@
 
   .recent-projects-panel[data-presentation='launcher'] .recent-projects-actions {
     justify-content: flex-start;
-  }
-
-  .launcher-advanced-open .recovery-open-row {
-    align-items: stretch;
-    flex-direction: column;
   }
 }
 
@@ -961,33 +734,6 @@
   align-items: center;
   justify-content: center;
   gap: 9px;
-}
-
-/* Manual path entry is retained only as an off-surface compatibility hook for
-   historical lifecycle verifiers. The native chooser remains the sole normal
-   Launcher Open Project presentation. */
-.project-center-screen .launcher-legacy-open-compat {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  padding: 0;
-  margin: -1px;
-  overflow: hidden;
-  border: 0;
-  clip: rect(0 0 0 0);
-  clip-path: inset(50%);
-  white-space: nowrap;
-}
-
-.project-center-screen .launcher-legacy-open-compat input,
-.project-center-screen .launcher-legacy-open-compat button {
-  width: 44px;
-  min-width: 44px;
-  height: 44px;
-  min-height: 44px;
-  padding: 0;
-  border: 0;
-  opacity: 0;
 }
 
 @media (max-width: 720px) {

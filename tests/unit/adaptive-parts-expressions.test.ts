@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { act, createElement, useSyncExternalStore } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   CharacterService,
   LayerService,
@@ -511,7 +511,7 @@ describe('Phase A: AdaptiveParts face binding & static expressions (#1211)', () 
     expect(editorProjectStore.getSnapshot()!.project).toEqual(projectAfterExtraRemoved);
   });
 
-  it('supports UI binding -> expression add/preview/default/placement -> History Undo/Redo inside AdaptivePartsAssemblyWorkbench', () => {
+  it('supports UI binding -> expression add/preview/default/placement -> History Undo/Redo inside AdaptivePartsAssemblyWorkbench', async () => {
     const { project, characterId } = buildAdaptiveExpressionProject();
     editorProjectStore.open(PROJECT_ROOT, project);
     const begin = characterAssemblySessionStore.beginAdaptiveParts(characterId);
@@ -652,20 +652,22 @@ describe('Phase A: AdaptiveParts face binding & static expressions (#1211)', () 
     act(() => (container.querySelector(
       `[data-part-id="${PART_FACE}"] [data-testid="adaptive-parts-assembly-row-select"]`,
     ) as HTMLButtonElement).click());
-    const confirm = vi.fn(() => false);
-    vi.stubGlobal('confirm', confirm);
-    try {
-      const unbindButton = () => container.querySelector('[data-testid="adaptive-parts-set-face-button"]') as HTMLButtonElement;
-      act(() => unbindButton().click());
-      expect(confirm).toHaveBeenCalledWith(expect.stringContaining('暂停播放'));
-      expect(editorProjectStore.getSnapshot()!.project).toEqual(withEvent);
-      confirm.mockReturnValue(true);
-      act(() => unbindButton().click());
-      const unbound = editorProjectStore.getSnapshot()!.project;
-      expect((unbound.characters.find(({ id }) => id === characterId) as AdaptivePartsCharacter).faceBinding).toBeUndefined();
-      expect(unbound.shots).toEqual(withEvent.shots);
-    } finally {
-      vi.unstubAllGlobals();
-    }
+    const unbindButton = () => container.querySelector('[data-testid="adaptive-parts-set-face-button"]') as HTMLButtonElement;
+    act(() => unbindButton().click());
+    const dialog = document.body.querySelector<HTMLElement>('[data-testid="confirm-dialog"]');
+    expect(dialog).not.toBeNull();
+    expect(dialog!.textContent).toContain('暂停播放');
+    expect(editorProjectStore.getSnapshot()!.project).toEqual(withEvent);
+    await act(async () => {
+      dialog!.querySelector<HTMLButtonElement>('[data-testid="confirm-dialog-cancel"]')!.click();
+    });
+    expect(editorProjectStore.getSnapshot()!.project).toEqual(withEvent);
+    act(() => unbindButton().click());
+    await act(async () => {
+      document.body.querySelector<HTMLButtonElement>('[data-testid="confirm-dialog-confirm"]')!.click();
+    });
+    const unbound = editorProjectStore.getSnapshot()!.project;
+    expect((unbound.characters.find(({ id }) => id === characterId) as AdaptivePartsCharacter).faceBinding).toBeUndefined();
+    expect(unbound.shots).toEqual(withEvent.shots);
   });
 });

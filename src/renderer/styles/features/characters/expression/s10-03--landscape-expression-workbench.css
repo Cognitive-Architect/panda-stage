@@ -29,7 +29,7 @@
 }
 
 .expression-editor-landscape-heading h4 {
-  color: #eef6f0;
+  color: var(--ui-color-text-primary);
   font-size: 16px;
 }
 
@@ -45,9 +45,9 @@
   min-width: 104px;
   min-height: 44px;
   padding: 8px 9px;
-  border-color: rgb(127 199 148 / 34%);
-  color: #d7f0dc;
-  background: rgb(127 199 148 / 14%);
+  border-color: var(--ui-color-border);
+  color: var(--ui-color-text-primary);
+  background: var(--ui-color-action-hover);
   font-size: 11px;
 }
 
@@ -55,9 +55,9 @@
   display: grid;
   min-width: 0;
   padding: 10px;
-  border: 1px solid rgb(127 199 148 / 28%);
+  border: 1px solid var(--ui-color-border);
   border-radius: 11px;
-  background: rgb(127 199 148 / 6%);
+  background: var(--ui-color-action-hover);
   gap: 8px;
 }
 
@@ -86,7 +86,7 @@
   padding: 7px 8px;
   border: 1px solid rgb(154 216 172 / 25%);
   border-radius: 8px;
-  color: #eef6f0;
+  color: var(--ui-color-text-primary);
   background: #0b100e;
   font: inherit;
 }
@@ -106,8 +106,8 @@
 }
 
 .expression-form-actions button:last-child {
-  border-color: rgb(127 199 148 / 40%);
-  color: #d7f0dc;
+  border-color: var(--ui-color-border);
+  color: var(--ui-color-text-primary);
   background: rgb(55 122 73 / 28%);
 }
 
@@ -133,7 +133,7 @@
 }
 
 .expression-editor-landscape .expression-card.expression-default {
-  border-color: rgb(127 199 148 / 40%);
+  border-color: var(--ui-color-border);
   background: rgb(45 104 62 / 10%);
 }
 
@@ -149,7 +149,7 @@
 .expression-editor-landscape .expression-current-asset-preview {
   display: grid;
   overflow: hidden;
-  border: 1px solid rgb(127 199 148 / 18%);
+  border: 1px solid var(--ui-color-border);
   border-radius: 9px;
   background: #08100b;
   place-items: center;
@@ -179,7 +179,7 @@
   background:
     repeating-linear-gradient(
       135deg,
-      rgb(127 199 148 / 7%) 0 2px,
+      var(--ui-color-border) 0 2px,
       transparent 2px 8px
     ),
     #0b140e;
@@ -235,7 +235,7 @@
 .expression-editor-landscape .expression-card-title-row > strong {
   min-width: 0;
   overflow: hidden;
-  color: #eef6f0;
+  color: var(--ui-color-text-primary);
   font-size: 13px;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -293,14 +293,14 @@
 
 .expression-editor-landscape .expression-card-actions > button:hover:not(:disabled),
 .expression-editor-landscape .expression-card-actions > button:focus-visible {
-  border-color: rgb(127 199 148 / 38%);
-  background: rgb(127 199 148 / 8%);
+  border-color: var(--ui-color-border);
+  background: var(--ui-color-action-hover);
 }
 
 .expression-editor-landscape .expression-edit-trigger {
-  border-color: rgb(127 199 148 / 30%) !important;
-  color: #d6eddb !important;
-  background: rgb(127 199 148 / 9%) !important;
+  border-color: var(--ui-color-border) !important;
+  color: var(--ui-color-text-primary) !important;
+  background: var(--ui-color-action-hover) !important;
 }
 
 .expression-editor-landscape .expression-overflow {
@@ -335,7 +335,7 @@
   display: grid;
   min-width: 104px;
   padding: 5px;
-  border: 1px solid rgb(127 199 148 / 28%);
+  border: 1px solid var(--ui-color-border);
   border-radius: 9px;
   background: #111b15;
   box-shadow: 0 12px 28px rgb(0 0 0 / 42%);
@@ -358,14 +358,14 @@
 }
 
 .expression-editor-landscape .expression-card-editing {
-  border-color: rgb(127 199 148 / 40%);
+  border-color: var(--ui-color-border);
 }
 
 .expression-editor-landscape .expression-edit-panel {
   display: grid;
   min-width: 0;
   padding-top: 8px;
-  border-top: 1px solid rgb(127 199 148 / 17%);
+  border-top: 1px solid var(--ui-color-border);
   grid-column: 1 / -1;
   gap: 9px;
 }
@@ -436,15 +436,15 @@
   min-width: 72px;
   min-height: 44px;
   padding: 6px 7px;
-  color: #cce3d1;
-  background: rgb(127 199 148 / 8%);
+  color: var(--ui-color-text-secondary);
+  background: var(--ui-color-action-hover);
   font-size: 10px;
   white-space: nowrap;
 }
 
 .expression-editor-landscape .expression-asset-picker {
   padding: 7px;
-  border: 1px dashed rgb(127 199 148 / 22%);
+  border: 1px dashed var(--ui-color-border);
   border-radius: 8px;
   background: rgb(255 255 255 / 2%);
 }

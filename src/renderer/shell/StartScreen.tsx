@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react';
 import { ArrowRight, Box, Check, X } from 'lucide-react';
-import { RecentProjectsPanel } from '../features/welcome/RecentProjectsPanel';
+import { RecentProjectsPanel, type RecentProjectOpenResult } from '../features/welcome/RecentProjectsPanel';
 import { Button, DecorativeIcon, IconButton } from '../ui';
 import { NewProjectEntry } from './NewProjectEntry';
 
@@ -13,20 +13,16 @@ export interface ProjectCenterCurrentProject {
 }
 
 export interface StartScreenProps {
-  openCandidatePath: string;
   status: string;
   onDismissStatus?(): void;
   busy: boolean;
   recentRefreshToken: number;
   newProjectDialogOpen: boolean;
-  onOpenCandidatePathChange(value: string): void;
-  onChooseProjectDirectory(): Promise<void>;
-  onOpenProjectFromChooser?(): Promise<void>;
-  onOpenProject(): Promise<void>;
+  onOpenProjectFromChooser(): Promise<void>;
   onOpenRecentProject(
     projectRoot: string,
     expectedProjectId: string,
-  ): Promise<void>;
+  ): Promise<RecentProjectOpenResult>;
   onRequestNewProject(): void;
   onCreateFromTemplate?(): Promise<void>;
   onRequestSaveTemplate?(): void;
@@ -36,16 +32,12 @@ export interface StartScreenProps {
 }
 
 export function StartScreen({
-  openCandidatePath,
   status,
   onDismissStatus,
   busy,
   recentRefreshToken,
   newProjectDialogOpen,
-  onOpenCandidatePathChange,
-  onChooseProjectDirectory,
   onOpenProjectFromChooser,
-  onOpenProject,
   onOpenRecentProject,
   onRequestNewProject,
   onCreateFromTemplate,
@@ -54,9 +46,6 @@ export function StartScreen({
   onReturnToEditor,
   recoveryBanner,
 }: StartScreenProps): React.JSX.Element {
-  const openProjectFromChooser =
-    onOpenProjectFromChooser ?? onChooseProjectDirectory;
-
   return (
     <div className="launcher-columns" data-testid="project-launcher-columns">
       <section
@@ -152,12 +141,8 @@ export function StartScreen({
           busy={busy}
           hasCurrentProject={Boolean(currentProject)}
           newProjectDialogOpen={newProjectDialogOpen}
-          onChooseProjectDirectory={onChooseProjectDirectory}
-          onOpenProjectFromChooser={openProjectFromChooser}
-          onOpenProject={onOpenProject}
-          onOpenCandidatePathChange={onOpenCandidatePathChange}
+          onOpenProjectFromChooser={onOpenProjectFromChooser}
           onRequestNewProject={onRequestNewProject}
-          openCandidatePath={openCandidatePath}
         />
         {onCreateFromTemplate || (currentProject && onRequestSaveTemplate) ? (
           <div className="project-launcher-template-actions">
@@ -202,7 +187,6 @@ export function StartScreen({
       <div className="launcher-recent">
         <RecentProjectsPanel
           onOpenProject={onOpenRecentProject}
-          presentation="launcher"
           refreshToken={recentRefreshToken}
         />
       </div>

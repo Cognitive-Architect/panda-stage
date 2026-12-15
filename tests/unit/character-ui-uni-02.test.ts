@@ -110,9 +110,6 @@ describe('Issue #1175 UI-02 – Adaptive Part row overflow menu and safe removal
     expect(began.ok).toBe(true);
     if (!began.ok) return;
 
-    const confirmSpy = vi.fn<(message?: string) => boolean>(() => true);
-    window.confirm = confirmSpy;
-
     const renderWorkbench = () => {
       const snap = characterAssemblySessionStore.getSnapshot();
       if (!snap) return;
@@ -145,7 +142,7 @@ describe('Issue #1175 UI-02 – Adaptive Part row overflow menu and safe removal
     act(() => {
       removeButton.click();
     });
-    expect(confirmSpy).not.toHaveBeenCalled();
+    expect(document.querySelector('[data-testid="confirm-dialog"]')).toBeNull();
 
     renderWorkbench();
     const updatedRows = container.querySelectorAll('[data-testid="adaptive-parts-assembly-row"]');
@@ -299,7 +296,7 @@ describe('Issue #1175 UI-02 – Adaptive Part row overflow menu and safe removal
     }
   });
 
-  it('prompts with impact scope, prunes removed Part from Character Clip v1 without wiping other Parts, and restores cleanly on Undo/Redo', () => {
+  it('prompts with impact scope, prunes removed Part from Character Clip v1 without wiping other Parts, and restores cleanly on Undo/Redo', async () => {
     const { project, character } = buildFivePartAdaptiveProject();
     editorProjectStore.open('F:/tmp/project', project);
     const shotId = project.shots[0]!.id;
@@ -336,9 +333,6 @@ describe('Issue #1175 UI-02 – Adaptive Part row overflow menu and safe removal
     expect(began.ok).toBe(true);
     if (!began.ok) return;
 
-    const confirmSpy = vi.fn<(message?: string) => boolean>(() => true);
-    window.confirm = confirmSpy;
-
     const renderWorkbench = () => {
       const snap = characterAssemblySessionStore.getSnapshot();
       if (!snap) return;
@@ -359,9 +353,13 @@ describe('Issue #1175 UI-02 – Adaptive Part row overflow menu and safe removal
     act(() => targetRow.querySelector<HTMLButtonElement>('[data-testid="adaptive-parts-assembly-row-select"]')!.click());
     renderWorkbench();
     act(() => container.querySelector<HTMLButtonElement>('[data-testid="adaptive-parts-remove-button"]')!.click());
-    expect(confirmSpy).toHaveBeenCalledTimes(1);
-    expect(confirmSpy.mock.calls[0]?.[0]).toContain('1 个镜头');
-    expect(confirmSpy.mock.calls[0]?.[0]).toContain('关键帧');
+    const dialog = document.body.querySelector<HTMLElement>('[data-testid="confirm-dialog"]');
+    expect(dialog).not.toBeNull();
+    expect(dialog!.textContent).toContain('1 个镜头');
+    expect(dialog!.textContent).toContain('关键帧');
+    await act(async () => {
+      dialog!.querySelector<HTMLButtonElement>('[data-testid="confirm-dialog-confirm"]')!.click();
+    });
 
     renderWorkbench();
     act(() => {

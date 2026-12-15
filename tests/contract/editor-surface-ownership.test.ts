@@ -46,11 +46,12 @@ describe('Active editor surface ownership', () => {
     expect(right).toContain('<ProjectToolsDrawer');
     expect(tools).toContain('data-testid="project-tools-drawer"');
     expect(tools).toContain('data-testid="project-tools-action-presets"');
-    expect(tools).toContain('data-testid="project-tools-back"');
-    expect(tools).not.toContain("project-tools-view-mode-card");
+    expect(tools).toContain('useActionWorkbench');
+    expect(tools).not.toContain('project-tools-back');
+    expect(tools).not.toContain('project-tools-view-mode-card');
     expect(tools).not.toContain('HistoryControls');
     expect(tools).not.toContain('updateProject');
-    expect(tools).toContain('<ActionPresetPanel');
+    expect(tools).not.toContain('<ActionPresetPanel');
     expect(action).toContain('actionPresetStore.apply');
 
     expect(editorShell).toContain('data-testid="editor-body"');

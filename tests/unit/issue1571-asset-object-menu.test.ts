@@ -76,15 +76,21 @@ describe('asset object commands for shared images', () => {
     expect(second.querySelector<HTMLInputElement>('[data-testid="asset-inline-rename"]')?.value).toBe('Panda neutral');
   });
 
-  it('confirms irreversible file deletion once for the shared image and preserves the project on cancel', () => {
-    const confirm = vi.fn(() => false);
-    vi.stubGlobal('confirm', confirm);
+  it('confirms irreversible file deletion once for the shared image and preserves the project on cancel', async () => {
     select(sharedRows[0]!);
     select(sharedRows[1]!, true);
     contextMenu(sharedRows[1]!);
     const before = editorProjectStore.getSnapshot();
-    act(() => command('delete')!.click());
-    expect(confirm).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/Panda neutral.*文件删除后无法撤销/u));
+    await act(async () => { command('delete')!.click(); });
+    const dialog = document.querySelector('[data-testid="confirm-dialog"]');
+    expect(dialog).not.toBeNull();
+    expect(dialog?.textContent).toMatch(/Panda neutral.*文件删除后无法撤销/u);
+    expect(dialog?.getAttribute('aria-modal')).toBe('true');
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    await act(async () => {
+      dialog!.querySelector<HTMLButtonElement>('[data-testid="confirm-dialog-cancel"]')!.click();
+    });
+    expect(document.querySelector('[data-testid="confirm-dialog"]')).toBeNull();
     expect(editorProjectStore.getSnapshot()).toBe(before);
   });
 

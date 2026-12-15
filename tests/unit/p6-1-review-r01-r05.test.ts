@@ -612,18 +612,26 @@ describe('#1609 R01–R05 regression coverage', () => {
         expect(handle.updateDraft({ facePlacement: { ...draft.facePlacement, offsetX: draft.facePlacement.offsetX + 10 } }).ok).toBe(true);
       });
       const pending = handle.getSnapshot();
-      const confirm = vi.fn(() => false);
-      vi.stubGlobal('confirm', confirm);
       act(() => close().click());
-      expect(confirm).toHaveBeenCalledTimes(1);
+      const discardDialog = document.body.querySelector<HTMLElement>('[data-testid="confirm-dialog"]');
+      expect(discardDialog).not.toBeNull();
       expect(handle.getSnapshot()).toBe(pending);
       expect(preview().getAttribute('aria-pressed')).toBe('true');
       expect(activeRafs.size).toBe(1);
-      confirm.mockReturnValue(true);
+      await act(async () => {
+        discardDialog!.querySelector<HTMLButtonElement>('[data-testid="confirm-dialog-cancel"]')!.click();
+      });
+      expect(handle.getSnapshot()).toBe(pending);
     }
 
     const stale = [...activeRafs.values()][0]!;
     await act(async () => close().click());
+    const pendingClose = document.body.querySelector<HTMLElement>('[data-testid="confirm-dialog"]');
+    if (pendingClose) {
+      await act(async () => {
+        pendingClose.querySelector<HTMLButtonElement>('[data-testid="confirm-dialog-confirm"]')!.click();
+      });
+    }
     expect(canvas()).toBeNull();
     expect(container.querySelector('[data-testid="character-manager"]')).toBe(manager);
     expect(container.querySelector('[data-activity="characters"]')?.getAttribute('aria-pressed')).toBe('true');

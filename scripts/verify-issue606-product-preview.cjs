@@ -1,5 +1,5 @@
 const { PROJECT_SCHEMA_VERSION } = require('../dist-electron/domain/constants.js');
-const { app, ipcMain } = require('electron');
+const { app, ipcMain, dialog } = require('electron');
 const { execFileSync } = require('node:child_process');
 const { deflateSync } = require('node:zlib');
 const { mkdirSync, writeFileSync } = require('node:fs');
@@ -544,18 +544,15 @@ function configureElectronPaths() {
 }
 
 async function openProject(window) {
+  dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [projectRoot] });
   await waitForDom(
     window,
-    `document.querySelector('[data-testid="project-center-screen"] .recovery-open-row input')`,
+    `document.querySelector('[data-testid="project-center-screen"] [data-testid="open-project"]')`,
     'Project Center did not render.',
   );
-  await window.webContents.executeJavaScript(`(() => {
-    const input = document.querySelector('[data-testid="project-center-screen"] .recovery-open-row input');
-    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
-    setter.call(input, ${JSON.stringify(projectRoot)});
-    input.dispatchEvent(new Event('input', { bubbles: true }));
-    document.querySelector('[data-testid="project-center-screen"] .recovery-open-row button').click();
-  })()`);
+  await window.webContents.executeJavaScript(
+    `document.querySelector('[data-testid="project-center-screen"] [data-testid="open-project"]').click()`,
+  );
   await waitForDom(
     window,
     `document.querySelector('.editor-shell')?.dataset.editorPage === 'editor' && document.querySelector('[data-testid="project-canvas-stage"]')`,

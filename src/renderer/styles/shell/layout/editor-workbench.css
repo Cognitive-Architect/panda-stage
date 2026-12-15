@@ -2463,3 +2463,15 @@
 }
 
 .workbench-tool-menu-label { padding-inline: 8px; }
+
+
+/* Compact Project Tools launcher card shared with DesktopAutomationCard. */
+.creative-tool-launcher .project-tools-action-preset-card {
+  display: grid;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--ui-color-border);
+  border-radius: var(--ui-radius-medium);
+  background: var(--ui-color-surface-work);
+  gap: 8px;
+}

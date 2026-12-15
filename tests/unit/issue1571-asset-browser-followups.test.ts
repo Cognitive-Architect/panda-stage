@@ -71,7 +71,7 @@ function Harness({ showHistory }: { showHistory?: boolean }) {
       windowMenu: null, snapshot, shotId, busy: false, navigationBlocked: false,
       modalOpen: false, previewOpen: false, exportBusy: false, exportOpen: false,
       saveState: snapshot.dirty ? 'dirty' : 'saved', status: 'Ready',
-      onShotChange: noop, onNew: noop, onOpen: noop, onSave: noop, onClose: noop,
+      onShotChange: noop, onNew: noop, onOpen: noop, onSave: noop, onSaveCopy: noop, onClose: noop,
       onProjectCenter: noop, onFolder: noop, onImport: noop, onPreview: noop,
       onExport: noop, onExportSettings: noop, onCanvasView: noop,
     }) : null,
@@ -103,6 +103,8 @@ describe('#1571 added asset browser fixes', () => {
   const deleteFromMenu = async (id: string) => {
     await act(async () => card(id).dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })));
     await act(async () => document.querySelector<HTMLElement>('[data-asset-command="delete"]')!.click());
+    const confirm = document.querySelector<HTMLButtonElement>('[data-testid="confirm-dialog-confirm"]');
+    if (confirm) await act(async () => { confirm.click(); });
   };
   const canvas = () => container.querySelector('[data-testid="test-canvas"]')!;
   const audioLane = () => container.querySelector('[data-testid="timeline-sfx-track"] .timeline-lane-content')!;
