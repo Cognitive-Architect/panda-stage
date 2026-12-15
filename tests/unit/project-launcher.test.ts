@@ -7,7 +7,7 @@ import {
   NewProjectDialog,
   type NewProjectDialogProps,
 } from '../../src/renderer/shell/NewProjectDialog';
-import { StartScreen } from '../../src/renderer/shell/StartScreen';
+import { ProjectCenterScreen } from '../../src/renderer/shell/ProjectCenterScreen';
 
 function renderStartScreen(
   currentProject: {
@@ -15,12 +15,13 @@ function renderStartScreen(
     project: { name: string };
     dirty: boolean;
   } | null = null,
+  newProjectDialogOpen = false,
 ): string {
   return renderToStaticMarkup(
-    createElement(StartScreen, {
+    createElement(ProjectCenterScreen, {
       busy: false,
       currentProject,
-      newProjectDialogOpen: false,
+      newProjectDialogOpen,
       onChooseProjectDirectory: vi.fn(async () => undefined),
       onOpenCandidatePathChange: vi.fn(),
       onOpenProject: vi.fn(async () => undefined),
@@ -55,6 +56,11 @@ function renderNewProjectDialog(
 }
 
 describe('Issue #414 Project Launcher visual refinement presentation', () => {
+  it('isolates the Project Center while the sibling project dialog is open', () => {
+    expect(renderStartScreen(null, true)).toMatch(/<section[^>]+data-testid="project-center-screen"[^>]+\binert=""/u);
+    expect(renderStartScreen()).not.toContain('inert=""');
+  });
+
   it('makes Continue Creating the focal action for an open clean project', () => {
     const markup = renderStartScreen({
       projectRoot: 'D:\\projects\\story.pandastage',
