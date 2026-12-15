@@ -301,8 +301,6 @@ describe('Issue #1586 review fixes R01, R02, R04, R05, R06', () => {
     const onBeforeOpenPreview = vi.fn();
     const onDeleteNative = vi.fn().mockReturnValue({ ok: false, message: '原生元件仍被镜头引用，无法删除。' });
     const onClose = vi.fn();
-    const confirmSpy = vi.fn().mockReturnValue(false);
-    Object.defineProperty(window, 'confirm', { configurable: true, value: confirmSpy });
 
     const container = document.createElement('div');
     document.body.appendChild(container);
@@ -364,14 +362,21 @@ describe('Issue #1586 review fixes R01, R02, R04, R05, R06', () => {
     await act(async () => {
       deleteBtn.click();
     });
-    expect(confirmSpy).toHaveBeenCalledTimes(1);
+    const firstDialog = document.body.querySelector<HTMLElement>('[data-testid="confirm-dialog"]');
+    expect(firstDialog?.textContent).toContain('确认放弃更改并删除此原生元件');
+    expect(onDeleteNative).not.toHaveBeenCalled();
+    await act(async () => {
+      firstDialog!.querySelector<HTMLButtonElement>('[data-testid="confirm-dialog-cancel"]')!.click();
+    });
     expect(onDeleteNative).not.toHaveBeenCalled();
     expect(nameInput.value).toBe('未保存草稿名称');
 
     // R06: Native delete confirmed, but reference protection fails -> preserves draft & shows error
-    confirmSpy.mockReturnValue(true);
     await act(async () => {
       deleteBtn.click();
+    });
+    await act(async () => {
+      document.body.querySelector<HTMLButtonElement>('[data-testid="confirm-dialog-confirm"]')!.click();
     });
     expect(onDeleteNative).toHaveBeenCalledWith(nativeAnim.id);
     expect(onClose).not.toHaveBeenCalled();
