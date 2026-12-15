@@ -1,5 +1,6 @@
+import { readdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, readdir, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, it, vi } from 'vitest';
@@ -93,6 +94,25 @@ it.each(['cancelled', 'failed'] as const)('cleans owned partial lightweight fram
   });
 });
 
+it('does not adopt or remove a replacement written just after formal fallback capture', async () => {
+  await withObservation(async ({ root, observer, request, renderer }) => {
+    let replacement: string | undefined;
+    vi.mocked(renderer.releaseJob).mockImplementationOnce(() => {
+      const dir = readdirSync(root).find(name => name.startsWith('panda-observe-'))!;
+      const frameDir = path.join(root, dir, 'frames');
+      replacement = path.join(frameDir, readdirSync(frameDir)[0]!);
+      unlinkSync(replacement);
+      writeFileSync(replacement, 'foreign replacement', { flag: 'wx' });
+    });
+    expect(observer.request(request, root).ok).toBe(true);
+    await observer.whenSettled(request.jobId);
+    expect(replacement).toBeDefined();
+    expect(observer.inspect({ name: 'job.status', jobId: request.jobId })).toMatchObject({ ok: true, data: { status: 'failed' } });
+    expect(await readFile(replacement!, 'utf8')).toBe('foreign replacement');
+    expect(await readdir(path.dirname(replacement!))).toEqual([path.basename(replacement!)]);
+  }, false);
+});
+
 it('cancels the second formal preparation instead of the completed first native job', async () => {
   await withObservation(async ({ root, native, observer, comparison, renderer }) => {
     const original = ExportPreparationService.prototype.prepare;
@@ -102,9 +122,9 @@ it('cancels the second formal preparation instead of the completed first native 
     let leave!: () => void;
     const barrier = new Promise<void>(resolve => { leave = resolve; });
     let count = 0;
-    const prepare = vi.spyOn(ExportPreparationService.prototype, 'prepare').mockImplementation(async function (this: ExportPreparationService, input) {
+    const prepare = vi.spyOn(ExportPreparationService.prototype, 'prepare').mockImplementation(async function (this: ExportPreparationService, input, signal) {
       if (++count === 2) { entered(); await barrier; }
-      return original.call(this, input);
+      return original.call(this, input, signal);
     });
     try {
       expect(observer.requestRehearsalComparison(comparison).ok).toBe(true);
@@ -112,6 +132,7 @@ it('cancels the second formal preparation instead of the completed first native 
       expect(count).toBe(2);
       expect(observer.inspect({ name: 'job.cancel', jobId: comparison.jobId })).toMatchObject({ ok: true, data: { accepted: true } });
       expect(cancel).toHaveBeenCalledWith((prepare.mock.calls[1]![0] as { attemptId: string }).attemptId);
+      expect(prepare.mock.calls[1]![1]?.aborted).toBe(true);
       expect(renderer.cancelJob).not.toHaveBeenCalled();
     } finally {
       leave();

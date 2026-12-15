@@ -424,10 +424,12 @@ export class ExportPreparationService {
 
   async prepare(
     rawRequest: unknown,
+    signal?: AbortSignal,
   ): Promise<ExportPreparationResponse> {
     const request = ExportPreparationRequestSchema.parse(
       rawRequest,
     ) as ExportPreparationRequest;
+    if (signal?.aborted) return { status: 'CANCELLED', attemptId: request.attemptId };
     if (
       this.activePreparation ||
       this.activeExportSnapshots.size > 0 ||
@@ -571,7 +573,10 @@ export class ExportPreparationService {
           .join('\n'),
       );
     }
+    if (signal?.aborted) return { status: 'CANCELLED', attemptId: request.attemptId };
     const controller = new AbortController();
+    const abort = () => controller.abort();
+    signal?.addEventListener('abort', abort, { once: true });
     const snapshotId = randomUUID();
     let settle!: () => void;
     const completion = new Promise<void>((resolve) => {
@@ -888,6 +893,7 @@ export class ExportPreparationService {
           }
         }
       }
+      signal?.removeEventListener('abort', abort);
       if (this.activePreparation === active) this.activePreparation = null;
       active.settle();
     }

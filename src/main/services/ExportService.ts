@@ -427,10 +427,12 @@ export class ExportService {
   }
 
   startPngSequenceExport(input: FrozenExportInput, assertOutputTargetUnchanged: () => Promise<void>,
-    observationTimesMs?: readonly number[], observationRegion?: ExportObservationRegion): {
+    observationTimesMs?: readonly number[], observationRegion?: ExportObservationRegion,
+    observationOwnership?: Required<Pick<ObservationBatchRequest, 'openedDirectory' | 'openedFrame'>>): {
     jobId: string;
     completion: Promise<{ outputPath: string }>;
   } {
+    if (observationOwnership && !observationTimesMs) throw new Error('Only explicit observations record temporary ownership.');
     const settings = input.candidate.pngSequence;
     if (!settings || !this.renderer.loadFormal) throw new Error('PNG export requires a frozen Shot and the formal renderer.');
     const normal = planPngSequenceFrames(input.candidate.project, settings, input.candidate.scope, input.candidate.renderSettings.fps);
@@ -471,7 +473,7 @@ export class ExportService {
       ? this.executePackedSpriteSheet(active, input, schedule, atlasOptions, assertOutputTargetUnchanged)
       : spriteSheetPlan
         ? this.executeSpriteSheet(active, input, schedule, spriteSheetPlan, assertOutputTargetUnchanged)
-        : this.executePngSequence(active, input, schedule, assertOutputTargetUnchanged, observationRegion);
+        : this.executePngSequence(active, input, schedule, assertOutputTargetUnchanged, observationRegion, observationOwnership);
     active.completion = completion;
     return { jobId: active.jobId, completion };
   }
@@ -593,7 +595,8 @@ export class ExportService {
   }
 
   private async executePngSequence(active: ActiveJob, input: FrozenExportInput, schedule: ReturnType<typeof planPngSequenceFrames>,
-    assertOutputTargetUnchanged: () => Promise<void>, observationRegion?: ExportObservationRegion): Promise<{ outputPath: string }> {
+    assertOutputTargetUnchanged: () => Promise<void>, observationRegion?: ExportObservationRegion,
+    observationOwnership?: Required<Pick<ObservationBatchRequest, 'openedDirectory' | 'openedFrame'>>): Promise<{ outputPath: string }> {
     const record = this.requireJob(active.jobId);
     const outputPath = input.candidate.outputIntent.targetPath;
     let staging: string | null = null;
@@ -601,23 +604,42 @@ export class ExportService {
     try {
       await assertOutputTargetUnchanged();
       this.throwIfCancelled(active);
-      staging = await mkdtemp(path.join(path.dirname(outputPath), '.panda-png-'));
+      let identity: BigIntStats | undefined;
+      if (observationOwnership) {
+        // The observer owns a private temporary parent and withholds its
+        // receipt until completion. Register producer ownership immediately;
+        // do not adopt files by looking up their names after publishing.
+        await mkdir(outputPath);
+        identity = await lstat(outputPath, { bigint: true });
+        observationOwnership.openedDirectory(outputPath, identity);
+      } else {
+        staging = await mkdtemp(path.join(path.dirname(outputPath), '.panda-png-'));
+      }
       await this.renderer.prepareJob?.('formal');
       rendererPrepared = true;
       const prefix = input.candidate.pngSequence?.filePrefix ?? 'frame';
-      const directory = staging;
-      await this.renderPngExportFrames(active, record, input, schedule, directory,
-        (fileName, bytes) => writeNewPngFrame(path.join(directory, prefix + fileName.slice('frame'.length)), bytes), observationRegion);
-      await assertOutputTargetUnchanged();
+      const directory = staging ?? outputPath;
+      await this.renderPngExportFrames(active, record, input, schedule, directory, async (fileName, bytes) => {
+        if (identity) {
+          const current = await lstat(directory, { bigint: true });
+          if (!current.isDirectory() || current.dev !== identity.dev || current.ino !== identity.ino) {
+            throw new Error('Observation output directory changed during capture.');
+          }
+        }
+        await writeNewPngFrame(path.join(directory, prefix + fileName.slice('frame'.length)), bytes, observationOwnership?.openedFrame);
+      }, observationRegion);
+      if (!observationOwnership) await assertOutputTargetUnchanged();
       this.throwIfCancelled(active);
       active.acceptsCancellation = false;
       record.phase = 'committing';
       this.emit(record);
-      await publishPreparedPngDirectory(directory, outputPath);
-      await rm(directory, { recursive: true, force: true }).catch(error => {
-        record.deliveryWarnings = [...(record.deliveryWarnings ?? []), `导出已完成；可清理暂存目录 ${directory}：${this.errorMessage(error)}`];
-      });
-      staging = null;
+      if (staging) {
+        await publishPreparedPngDirectory(directory, outputPath);
+        await rm(directory, { recursive: true, force: true }).catch(error => {
+          record.deliveryWarnings = [...(record.deliveryWarnings ?? []), `导出已完成；可清理暂存目录 ${directory}：${this.errorMessage(error)}`];
+        });
+        staging = null;
+      }
       record.outputPath = outputPath;
       record.incomplete = false;
       record.status = 'completed';

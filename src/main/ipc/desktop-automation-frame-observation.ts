@@ -226,7 +226,7 @@ type Job = {
   signature: string; comparisonKey: string; projectId: string; instanceId: number; revision: number;
   shotId: string; count: number; milestones?: Milestone[]; status: 'running' | 'completed' | 'failed' | 'cancelled';
   saved?: SavedObservation; savedVersion?: string;
-  cancelling: boolean; completion?: Promise<void>; nativeJobId?: string; activeAttemptId?: string; snapshotId?: string; issues?: ExportPreparationIssue[];
+  cancelling: boolean; completion?: Promise<void>; nativeJobId?: string; activeAttemptId?: string; attemptAbort?: AbortController; snapshotId?: string; issues?: ExportPreparationIssue[];
   outputPath?: string; frames?: ObservedFrame[];
   geometry?: ReturnType<typeof readGeometry>;
   comparison?: { jobId: string; snapshotId: string; revision: number; frames: PairedFrame[] };
@@ -319,23 +319,6 @@ function observeOutputOwnership(job: Job, directories: readonly string[]) {
       owned.files.set(file, identity);
     },
   };
-}
-
-async function collectFormalOutput(job: Job, directory: string, count: number): Promise<OwnedFrames> {
-  if (!job.parent || !job.parentIdentity || path.dirname(directory) !== job.parent ||
-      !sameDirectoryIdentity(await lstat(job.parent, { bigint: true }).catch(() => null), job.parentIdentity)) {
-    throw new Error('The completed observation directory does not belong to this capture.');
-  }
-  const identity = await lstat(directory, { bigint: true });
-  if (!identity.isDirectory()) throw new Error('A completed observation directory is unavailable.');
-  const owned = { directory, identity, files: new Map<string, BigIntStats>() };
-  (job.ownedDirs ??= []).push(owned);
-  await Promise.all(Array.from({ length: count }, async (_, index) => {
-    const file = path.join(directory, formatFrameFileName(index));
-    const stat = await lstat(file, { bigint: true }).catch(() => null);
-    if (stat?.isFile()) owned.files.set(file, stat);
-  }));
-  return owned;
 }
 
 /** App-managed temporary frames. Never follow or delete replacements in the returned folder. */
@@ -499,7 +482,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         if (job.cancelling) return;
         evaluatedProject = frozen.candidate.project;
         // ExportService owns hidden render exclusivity, PNG capture, and output publication.
-        const native = exporter.startPngSequenceExport(frozen, () => preparation.assertOutputTargetUnchanged(job.snapshotId!), times, job.region);
+        const native = exporter.startPngSequenceExport(frozen, () => preparation.assertOutputTargetUnchanged(job.snapshotId!),
+          times, job.region, observeOutputOwnership(job, [outputPath]));
         job.nativeJobId = native.jobId;
         const completed = await native.completion;
         if (completed.outputPath !== outputPath) {
@@ -510,7 +494,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       if (!sameDirectoryIdentity(await lstat(job.parent, { bigint: true }).catch(() => null), job.parentIdentity)) {
         throw new Error('The completed observation directory does not belong to this capture.');
       }
-      const owned = usedLightweight ? job.owned : await collectFormalOutput(job, outputPath, times.length);
+      const owned = job.owned;
       if (!owned || !sameDirectoryIdentity(localStat(outputPath), owned.identity)) {
         throw new Error('The completed observation directory is unavailable.');
       }
@@ -792,14 +776,16 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           }
           let snapId: string | undefined;
           const attemptId = randomUUID();
+          const attemptAbort = new AbortController();
           job.activeAttemptId = attemptId;
+          job.attemptAbort = attemptAbort;
           try {
             if (job.cancelling) return;
             const prepared = await preparation.prepare({
               selectionId: selected.selectionId, attemptId, projectRoot: input.projectRoot,
               projectId: input.projectId, openInstanceId: input.instanceId, revision: input.revision, dirty: true,
               project: entry.candidate.project, cameraMode, scope: { kind: 'shot', shotId: input.shotId }, output: job.renderSettings,
-            });
+            }, attemptAbort.signal);
             if (prepared.status !== 'PREPARATION_READY') {
               if (prepared.status === 'BLOCK') job.issues = prepared.issues;
               else job.cancelling = true;
@@ -810,16 +796,20 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
             const frozen = await preparation.acquireCandidateForExport(snapId);
             if (job.cancelling) return;
             job.activeAttemptId = undefined;
-            const native = exporter.startPngSequenceExport(frozen, () => preparation.assertOutputTargetUnchanged(snapId!), entry.times, job.region);
+            job.attemptAbort = undefined;
+            const native = exporter.startPngSequenceExport(frozen, () => preparation.assertOutputTargetUnchanged(snapId!),
+              entry.times, job.region, observeOutputOwnership(job, [outDir]));
             job.nativeJobId = native.jobId;
             const completed = await native.completion;
             job.nativeJobId = undefined;
             if (completed.outputPath !== outDir) throw new Error('The completed rehearsal observation directory does not match.');
-            await collectFormalOutput(job, outDir, entry.times.length);
             if (job.cancelling) return;
           } finally {
             job.nativeJobId = undefined;
-            if (job.activeAttemptId === attemptId) job.activeAttemptId = undefined;
+            if (job.activeAttemptId === attemptId) {
+              job.activeAttemptId = undefined;
+              job.attemptAbort = undefined;
+            }
             if (snapId) await preparation.finalizeCandidateExport(snapId).catch(() => undefined);
             else await preparation.discard(selected.selectionId).catch(() => false);
             delete job.saved;
@@ -1121,7 +1111,10 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       const accepted = job.status === 'running' && (job.nativeJobId ? exporter.cancelJob(job.nativeJobId) : !job.cancelling);
       if (accepted) {
         job.cancelling = true;
-        if (!job.nativeJobId) preparation.cancel(job.activeAttemptId ?? job.id);
+        if (!job.nativeJobId) {
+          job.attemptAbort?.abort();
+          preparation.cancel(job.activeAttemptId ?? job.id);
+        }
       }
       return ok({ ...describe(job), accepted });
     },
