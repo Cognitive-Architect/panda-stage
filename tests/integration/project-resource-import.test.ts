@@ -11,6 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  CharacterService,
   DialogueService,
   LayerService,
   ShotService,
@@ -800,6 +801,68 @@ describe('ProjectResourceImportService integration', () => {
     expect(edited.dialogueAnchors![0]).toMatchObject({ dialogueId: edited.dialogues[0]!.id });
     expect(edited.camera!.keys[0]!.dialogueAnchorId).toBe(edited.dialogueAnchors![0]!.id);
     expect(await readFile(path.join(sourceRoot, 'project.json'), 'utf8')).toBe(document);
+  });
+
+  it('replaces a compatible plain character only in a complete Shot copy and keeps the original performance', async () => {
+    const dir = await makeTempDir('panda-whole-shot-actor-');
+    const { sourceRoot, sourceProject, characterId: rigId, bgAssetId, propAssetId } = await createSourceFixture(dir);
+    const characters = new CharacterService();
+    const first = characters.create(sourceProject, { name: '原来演员', expressions: [{ name: '默认', assetId: bgAssetId }] });
+    const second = characters.create(first, { name: '客串演员', expressions: [{ name: '默认', assetId: propAssetId }] });
+    const oldActor = first.characters.at(-1)!, newActor = second.characters.at(-1)!;
+    if (oldActor.mode !== 'single-image') throw Error('Expected a plain character.');
+    const seeded = new ShotService().create(second, { name: '原来演出', durationMs: 2400 });
+    const shotId = seeded.shots[0]!.id;
+    const placed = new LayerService().createFromAsset(seeded, shotId, {
+      version: 2, type: 'character-expression', characterId: oldActor.id, expressionId: oldActor.defaultExpressionId,
+      assetId: bgAssetId, position: { x: 350, y: 450 },
+    });
+    const voices = new DialogueService();
+    const authored = voices.create(placed.project, {
+      shotId, characterId: oldActor.id, speakerLayerId: placed.layer.id, pointTimeMs: 620, text: '还没结束。',
+    });
+    const recording = await readFile(path.resolve('tests/fixtures/assets/熊猫 声音.wav'));
+    const audioId = randomUUID(), lineId = authored.shots[0]!.dialogues[0]!.id;
+    await writeFile(path.join(sourceRoot, 'assets', 'actor.wav'), recording);
+    const ready = voices.setTiming({ ...authored, assets: [...authored.assets, {
+      id: audioId, name: '旧演员录音', kind: 'audio', relativePath: 'assets/actor.wav',
+      mimeType: 'audio/wav', durationMs: 250, sha256: sha256(recording),
+    }] }, { shotId, dialogueId: lineId, startMs: 620, endMs: 780 });
+    const withVoice = voices.bindAudio(ready, { shotId, dialogueId: lineId, assetId: audioId, sourceStartMs: 40, sourceEndMs: 200 });
+    const source = ProjectSchema.parse({ ...withVoice, shots: withVoice.shots.map(shot => ({
+      ...shot, timelineEvents: [{ type: 'move', id: randomUUID(), layerId: placed.layer.id, startMs: 300, endMs: 550,
+        from: { x: 350, y: 450 }, to: { x: 530, y: 470 }, easing: 'linear' }],
+    })) });
+    const sourceDocument = JSON.stringify(source);
+    await writeFile(path.join(sourceRoot, 'project.json'), sourceDocument);
+    const projectService = new ProjectService(), targetRoot = path.join(dir, 'target.pandastage');
+    const { project } = await projectService.create(targetRoot, { name: '客串实验场' });
+    const scope = { projectRoot: targetRoot, project, baseRevision: 0, openInstanceId: 8 };
+    const importer = new ProjectResourceImportService({ projectService,
+      getCurrentProjectSnapshot: () => ({ project, revision: 0, openInstanceId: 8 }) });
+    const choice = await importer.selectSourceProject(scope, sourceRoot, false, true);
+    if (!choice.ok || choice.status !== 'selected') throw Error('Expected a source selection.');
+    const input = { ...scope, sourceToken: choice.sourceToken, resources: [{ kind: 'whole-shot' as const, id: shotId,
+      actorOverrides: [{ layerId: placed.layer.id, characterId: newActor.id, voice: 'clear' as const }],
+    }] };
+    expect(importer.previewImport({ ...input, resources: [{ ...input.resources[0]!,
+      actorOverrides: [{ ...input.resources[0]!.actorOverrides[0]!, characterId: rigId }],
+    }] })).toMatchObject({ ok: true, issues: [expect.stringContaining('找不到')] });
+    expect(importer.previewImport(input)).toMatchObject({ ok: true, wholeShotCount: 1, issues: [] });
+    await importer.importResources(input);
+    const reopened = (await projectService.openReadOnly(targetRoot)).project;
+    const after = reopened.shots[0]!, imported = reopened.characters[0]!;
+    expect(reopened.characters.map(actor => actor.name)).toEqual([newActor.name]);
+    const layer = after.layers[0]!;
+    expect(layer).toMatchObject({ source: { kind: 'character', characterId: imported.id }, x: 350, y: 450 });
+    expect(layer.id).not.toBe(placed.layer.id);
+    expect(after.timelineEvents).toMatchObject([{ type: 'move', layerId: layer.id, startMs: 300, endMs: 550,
+      to: { x: 530, y: 470 } }]);
+    expect(after.dialogues[0]).toMatchObject({ characterId: imported.id, speakerLayerId: layer.id,
+      voiceProfileId: imported.defaultVoiceProfileId, text: '还没结束。', startMs: 620, endMs: 780 });
+    expect(after.audioClips).toEqual([]);
+    expect(reopened.assets.some(asset => asset.kind === 'audio')).toBe(false);
+    expect(await readFile(path.join(sourceRoot, 'project.json'), 'utf8')).toBe(sourceDocument);
   });
 
   it('copies one independent shared scene for complete Shots and keeps per-Shot overrides live', async () => {

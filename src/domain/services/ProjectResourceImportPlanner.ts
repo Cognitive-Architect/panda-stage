@@ -61,6 +61,7 @@ export interface ProjectResourceImportSelection {
   id: string;
   templateMode?: 'instantiate' | 'retain';
   dialogueOverrides?: readonly { dialogueId: string; text: string; voice: 'keep' | 'clear' }[];
+  actorOverrides?: readonly { layerId: string; characterId: string; voice: 'keep' | 'clear' }[];
   actionTarget?: { characterId: string; partMap: Record<string, string> };
 }
 
@@ -390,31 +391,86 @@ function shotSources(project: Project, templateIds: readonly string[], wholeIds:
 }
 
 const dialogueEditor = new DialogueService();
-function applyWholeShotDialogueOverrides(project: Project, source: Shot,
-  edits?: ProjectResourceImportSelection['dialogueOverrides']): Shot {
-  if (!edits?.length) return source;
+type WholeShotOverrides = Pick<ProjectResourceImportSelection, 'actorOverrides' | 'dialogueOverrides'>;
+
+function applyWholeShotOverrides(project: Project, source: Shot, options?: WholeShotOverrides): Shot {
+  if (!options?.actorOverrides?.length && !options?.dialogueOverrides?.length) return source;
   let working = project;
-  for (const edit of edits) {
-    const line = source.dialogues.find(item => item.id === edit.dialogueId);
-    if (!line) throw new Error(`在来源镜头“${source.name}”中找不到对白 ${edit.dialogueId}。`);
-    working = dialogueEditor.update(working, { shotId: source.id, dialogueId: line.id, text: edit.text });
-    if (edit.voice !== 'clear') continue;
+  const currentShot = () => working.shots.find(shot => shot.id === source.id)!;
+  const replace = (shot: Shot) => { working = { ...working, shots: working.shots.map(item => item.id === source.id ? shot : item) }; };
+  const clearVoice = (line: Shot['dialogues'][number]) => {
     if (line.preparedAudio) working = dialogueEditor.prepareDialogueAudio(working, source.id, line.id, null);
-    if (line.audioClipId) {
-      working = dialogueEditor.unbindAudio(working, source.id, line.id);
-      const shot = working.shots.find(item => item.id === source.id)!;
-      const retained = shot.retainedBeyondDuration;
-      // A truncated voice may also have a retained tail of the same clip.
-      // Remove it only when no other line still owns that shared recording.
-      if (retained && !shot.dialogues.some(item => item.audioClipId === line.audioClipId)) {
-        working = { ...working, shots: working.shots.map(item => item.id !== source.id ? item : {
-          ...item, retainedBeyondDuration: { ...retained,
-            audioClips: retained.audioClips.filter(clip => clip.id !== line.audioClipId) },
-        }) };
-      }
+    if (!line.audioClipId) return;
+    working = dialogueEditor.unbindAudio(working, source.id, line.id);
+    const shot = currentShot();
+    const retained = shot.retainedBeyondDuration;
+    // Remove only the retired voice's hidden tail, not audio shared with another line.
+    if (retained && !shot.dialogues.some(item => item.audioClipId === line.audioClipId)) {
+      replace({ ...shot, retainedBeyondDuration: { ...retained,
+        audioClips: retained.audioClips.filter(clip => clip.id !== line.audioClipId),
+      } });
+    }
+  };
+
+  const plainEvents = new Set<TimelineEvent['type']>(['move', 'scale', 'opacity', 'shake', 'flip', 'visibility']);
+  for (const edit of options.actorOverrides ?? []) {
+    const authoredLayer = source.layers.find(layer => layer.id === edit.layerId);
+    const layer = currentShot().layers.find(item => item.id === edit.layerId);
+    const replacement = project.characters.find(character => character.id === edit.characterId);
+    if (!authoredLayer || authoredLayer.source.kind !== 'character' || !layer || replacement?.mode !== 'single-image') {
+      throw new Error(`找不到完整镜头中的角色实例或所选整图角色：${edit.layerId}。`);
+    }
+    const originalId = authoredLayer.source.characterId;
+    const original = project.characters.find(character => character.id === originalId);
+    if (original?.id === replacement.id) continue;
+    if (original?.mode !== 'single-image') throw new Error(`角色“${layer.name}”不是可独立替换的整图角色。`);
+    const retained = source.retainedBeyondDuration;
+    const map = source.sharedSceneLink?.memberLayerIds;
+    const outOfScope = layer.locked || layer.id === source.backgroundLayerId ||
+      (layer.source.kind === 'character' && layer.source.expressionId !== undefined && layer.source.expressionId !== original.defaultExpressionId) ||
+      Boolean(layer.characterAppearance || layer.characterPartOverrides || layer.characterBoneBasePose || layer.pinWarp ||
+        layer.endEffectorLocks || layer.controllerValues || layer.controllerTracks?.length || layer.controllerUnboundRanges?.length ||
+        layer.creativeActionBindings?.length || layer.parkedRigPerformance || layer.parkedRigBacklog?.length ||
+        layer.parkedRigParents?.length || layer.parkedRigActionLink || layer.animationTimeLink || layer.parentLayerId ||
+        layer.parentKeys?.length || layer.parentAttachment || layer.parentSpaceOffset || layer.shotMotion?.adaptiveBasis ||
+        layer.shotMotion?.graphicBasis || layer.shotMotion?.tracks.some(track => track.target.kind !== 'layer')) ||
+      (map && Object.values(map).includes(layer.id)) || source.creativeIntents?.length || source.recurringRules?.length ||
+      [...source.timelineEvents, ...retained?.timelineEvents ?? []].some(event => event.layerId === layer.id && !plainEvents.has(event.type)) ||
+      retained?.motionKeys.some(key => key.layerId === layer.id && key.target.kind !== 'layer') ||
+      retained?.controllerKeys?.some(key => key.layerId === layer.id) ||
+      retained?.parentKeys?.some(key => key.layerId === layer.id || key.key.parentLayerId === layer.id) ||
+      source.layers.some(child => child.id !== layer.id && (child.parentLayerId === layer.id ||
+        child.parentKeys?.some(key => key.parentLayerId === layer.id) || child.parkedRigParents?.some(parent => parent.parentId === layer.id)));
+    if (outOfScope) throw new Error(`角色“${layer.name}”有受保护的实例、共享布景或专属表演；仅支持普通整图角色的独立副本替换。`);
+    const sameSource = source.layers.filter(item => item.source.kind === 'character' && item.source.characterId === original.id);
+    const following = source.dialogues.filter(line => line.characterId === original.id && line.speakerLayerId !== null &&
+      (line.speakerLayerId === undefined || line.speakerLayerId === layer.id));
+    if (sameSource.length !== 1 && following.some(line => line.speakerLayerId === undefined)) {
+      throw new Error(`角色“${layer.name}”有未指明说话实例的对白，请先确认归属再替换。`);
+    }
+    for (const line of following) {
+      working = dialogueEditor.update(working, { shotId: source.id, dialogueId: line.id, useAutomaticSpeaker: true });
+    }
+    const shot = currentShot();
+    const { visualPlaceholder, ...instance } = layer;
+    void visualPlaceholder;
+    replace({ ...shot, layers: shot.layers.map(item => item.id !== layer.id ? item : {
+      ...instance, source: { kind: 'character', characterId: replacement.id, expressionId: replacement.defaultExpressionId },
+    }) });
+    for (const line of following) {
+      working = dialogueEditor.update(working, { shotId: source.id, dialogueId: line.id,
+        characterId: replacement.id, speakerLayerId: layer.id });
+      if (edit.voice === 'clear') clearVoice(line);
     }
   }
-  return working.shots.find(shot => shot.id === source.id)!;
+
+  for (const edit of options.dialogueOverrides ?? []) {
+    const line = currentShot().dialogues.find(item => item.id === edit.dialogueId);
+    if (!line) throw new Error(`在来源镜头“${source.name}”中找不到对白 ${edit.dialogueId}。`);
+    working = dialogueEditor.update(working, { shotId: source.id, dialogueId: line.id, text: edit.text });
+    if (edit.voice === 'clear') clearVoice(line);
+  }
+  return currentShot();
 }
 
 const matchesWholeShotStage = (source: Project, target: Project) =>
@@ -678,7 +734,7 @@ export function collectProjectResourceClosure(
   };
 
   const collectShotTemplate = (templateId: string, whole = false,
-    edits?: ProjectResourceImportSelection['dialogueOverrides']): void => {
+    edits?: WholeShotOverrides): void => {
     const key = `${whole ? 'whole-shot' : 'shot-template'}:${templateId}`;
     if (visited.has(key)) return;
     visited.add(key);
@@ -691,7 +747,7 @@ export function collectProjectResourceClosure(
     let template: ShotSource | undefined;
     try {
       template = authored ? { id: authored.id, name: authored.name,
-        snapshot: applyWholeShotDialogueOverrides(sourceProject, authored, edits) } : shotTemplatesById.get(templateId);
+        snapshot: applyWholeShotOverrides(sourceProject, authored, edits) } : shotTemplatesById.get(templateId);
     } catch (error) {
       issues.push(error instanceof Error ? error.message : '无法替换来源镜头的对白。');
       return;
@@ -783,7 +839,7 @@ export function collectProjectResourceClosure(
     } else if (selection.kind === 'shot-template') {
       collectShotTemplate(selection.id);
     } else if (selection.kind === 'whole-shot') {
-      collectShotTemplate(selection.id, true, selection.dialogueOverrides);
+      collectShotTemplate(selection.id, true, selection);
     } else if (selection.kind === 'character-action') {
       const action = sharedAction(sourceProject, selection.id);
       if (!action) issues.push('所选共享角色动作不存在或身份不唯一');
@@ -1100,11 +1156,10 @@ function collectTemplateDirectDependencyIds(
     if (source.kind === 'animation') animationIds.add(source.animationId);
   };
   const scenes = new Map(sourceProject.sharedScenes?.map(scene => [scene.id, scene]));
-  const edited = new Map(selections.filter(item => item.kind === 'whole-shot' && item.dialogueOverrides?.length)
-    .map(item => [item.id, item.dialogueOverrides]));
+  const edited = new Map(selections.filter(item => item.kind === 'whole-shot').map(item => [item.id, item]));
   for (const template of shotSources(sourceProject, templateIds, wholeShotIds)) {
     const snapshot = template.authored
-      ? applyWholeShotDialogueOverrides(sourceProject, template.authored, edited.get(template.id)) : template.snapshot;
+      ? applyWholeShotOverrides(sourceProject, template.authored, edited.get(template.id)) : template.snapshot;
     const link = snapshot.sharedSceneLink;
     if (link) for (const member of scenes.get(link.sharedSceneId)?.members ?? []) collectSource(member.source);
     for (const layer of snapshot.layers) {
@@ -2594,7 +2649,7 @@ export function buildImportedProjectCandidate(options: {
     throw new Error('完整镜头要求相同舞台尺寸和帧率。');
   }
   const wholeShotResults: { sourceId: string; targetId: string }[] = [];
-  const selectedOrder = selections?.filter(item => item.kind === 'shot-template' || item.kind === 'whole-shot')
+  const selectedOrder: readonly ProjectResourceImportSelection[] = selections?.filter(item => item.kind === 'shot-template' || item.kind === 'whole-shot')
     ?? [...closure.shotTemplateIds.map(id => ({ id, kind: 'shot-template' as const })),
       ...(closure.wholeShotIds ?? []).map(id => ({ id, kind: 'whole-shot' as const }))];
   const importedScenes = new Map<string, { definition: SharedSceneDefinition; memberIds: Map<string, string> }>();
@@ -2639,7 +2694,7 @@ export function buildImportedProjectCandidate(options: {
     const sourceLink = whole && 'sharedSceneLink' in template ? template.sharedSceneLink : undefined;
     let layerIds: ReadonlyMap<string, string> = new Map();
     const snapshot = 'snapshot' in template ? template.snapshot
-      : applyWholeShotDialogueOverrides(sourceProject, template, 'dialogueOverrides' in selection ? selection.dialogueOverrides : undefined);
+      : applyWholeShotOverrides(sourceProject, template, selection);
     const retain = !whole && retainedIds.has(templateId);
     const allocatedName = allocateUniqueResourceName(
       retain || whole ? template.name : `${template.name} 镜头`.slice(0, 200),
