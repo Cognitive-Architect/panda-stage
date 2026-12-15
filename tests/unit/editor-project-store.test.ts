@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
-import { ProjectSchema, migrateProject } from '../../src/domain';
+import { DialogueService, ProjectSchema, migrateProject, type Project } from '../../src/domain';
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import exampleProject from '../../demo-project/project-v1.example.json';
+import { buildProject, IDS } from './domain/testProject';
 
 describe('EditorProjectStore', () => {
   it('exposes the last saved Project snapshot while newer edits remain dirty', () => {
@@ -406,4 +407,68 @@ it('shares untouched validated catalogs across a Shot edit and keeps Undo/Redo a
   const afterAsset = store.getSnapshot()!.project;
   expect(afterAsset.assets).not.toBe(edited.project.assets);
   expect(afterAsset.assets[0]?.name).toBe('Renamed asset');
+});
+
+it('shares validated motion layers and ordered arrays across an event-only edit, without reviving detached dialogue ownership', () => {
+  const lineId = '71000000-0000-4000-8000-000000000001';
+  const anchorId = '71000000-0000-4000-8000-000000000002';
+  const visibilityId = '71000000-0000-4000-8000-000000000003';
+  const project = new DialogueService({ createId: () => lineId }).create(buildProject(), {
+    shotId: IDS.shot, text: 'Motion cue', pointTimeMs: 0, speakerType: 'narrator',
+  });
+  const store = new EditorProjectStore();
+  store.open('D:/project.pandastage', ProjectSchema.parse({
+    ...project, shots: project.shots.map(shot => ({
+      ...shot, dialogueAnchors: [{ id: anchorId, dialogueId: lineId, edge: 'start', offsetMs: 125,
+        target: { kind: 'motion', layerId: IDS.layerChar, keyCount: 1 } }],
+      layers: shot.layers.map(layer => layer.id !== IDS.layerChar && layer.id !== IDS.layerAsset ? layer : {
+        ...layer, shotMotion: { tracks: [{
+          target: { kind: 'layer', layerId: layer.id }, property: 'transform.offsetX',
+          keys: [
+            { timeMs: 0, value: 0, interpolationToNext: 'linear' },
+            { timeMs: 125, value: 15, interpolationToNext: 'linear',
+              ...(layer.id === IDS.layerChar ? { dialogueAnchorId: anchorId } : {}) },
+          ],
+        }] },
+      }),
+    })),
+  }));
+
+  const current = () => store.getSnapshot()!.project;
+  const rig = (value: Project) => value.shots[0]!.layers.find(layer => layer.id === IDS.layerChar)!;
+  const prop = (value: Project) => value.shots[0]!.layers.find(layer => layer.id === IDS.layerAsset)!;
+  const owner = (value: Project) => rig(value).shotMotion?.tracks[0]?.keys[1]?.dialogueAnchorId;
+
+  const opened = current();
+  expect(owner(opened)).toBe(anchorId);
+  store.editProject(value => ({ ...value, shots: value.shots.map(shot => ({
+    ...shot, timelineEvents: [...shot.timelineEvents, { id: visibilityId, layerId: IDS.layerAsset,
+      type: 'visibility', startMs: 500, endMs: 500, visible: false }],
+  })) }), 'Change timeline only');
+  const edited = current();
+  expect(rig(edited)).toBe(rig(opened));
+  expect(prop(edited)).toBe(prop(opened));
+  expect(edited.shots[0]!.layers).toBe(opened.shots[0]!.layers);
+  expect(edited.shots[0]!.timelineEvents[0]).toMatchObject({ id: visibilityId, visible: false });
+  expect(owner(edited)).toBe(anchorId);
+  expect(ProjectSchema.parse(edited)).toEqual(edited);
+
+  const withoutLine = (value: Project): Project => ({ ...value, shots: value.shots.map(shot => ({
+    ...shot, dialogues: [], timelineEvents: [...shot.timelineEvents],
+  })) });
+  const expected = ProjectSchema.parse(withoutLine(edited));
+  store.editProject(withoutLine, 'Delete dialogue');
+  const detached = current();
+  expect(detached).toEqual(expected);
+  expect(owner(detached)).toBeUndefined();
+  expect(detached.shots[0]!.dialogueAnchors).toBeUndefined();
+  expect(rig(detached)).not.toBe(rig(edited));
+  expect(prop(detached)).toBe(prop(edited));
+  expect(detached.shots[0]!.timelineEvents).toBe(edited.shots[0]!.timelineEvents);
+  expect(store.undo()).toBe(true);
+  expect(current()).toBe(edited);
+  expect(owner(current())).toBe(anchorId);
+  expect(store.redo()).toBe(true);
+  expect(current()).toBe(detached);
+  expect(owner(current())).toBeUndefined();
 });
