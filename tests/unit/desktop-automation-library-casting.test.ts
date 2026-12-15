@@ -17,8 +17,8 @@ async function openLibrary() {
 }
 async function search(root: string, query: string) {
   const result = await searchDesktopLibrary({ name: 'library.search', roots: [root], search: query }, signal());
-  expect(result.ok).toBe(true);
-  return (result as { data: { candidates: Array<{ relativePath: string; sourceVersion: string }> } }).data.candidates;
+  if (!result.ok) throw new Error(result.message);
+  return result.data.candidates as Array<{ relativePath: string; sourceVersion: string }>;
 }
 
 it('keeps short Chinese queries and per-source identities correct after changes in visited subdirectories', async () => {

@@ -1,3 +1,4 @@
+import { executeDesktopRehearsal } from './desktopAutomationRehearsal';
 import { applyDesktopAction, applyDesktopActionSource } from './desktopAutomationActionSource';
 import { prepareDialogueSchedule } from './desktopAutomationSchedule';
 import { editFaceMotion, editPartMotion, prepareMotionMapping } from './desktopAutomationPartMotion';
@@ -373,6 +374,13 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
   }
   try {
     editorProjectStore.assertProjectOperationIdle();
+    if (command.name === 'rehearsal') return executeDesktopRehearsal(command, {
+      current, edit: (project, operation) => editProject(project, operation).project, preview: previewDraft,
+      commit: project => {
+        editorProjectStore.editProject(() => ({ ...project, updatedAt: new Date().toISOString() }), '确认排练候选');
+        return editorProjectStore.getSnapshot()!.revision;
+      },
+    });
     if (command.name === 'motion.template.plan' || command.name === 'motion.template.apply') {
       const { shotId, layerId, edit } = command;
       const project = edit.kind === 'expression'

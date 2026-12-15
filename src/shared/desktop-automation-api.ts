@@ -1,3 +1,4 @@
+import { makeDesktopRehearsalSchema } from './desktop-automation-rehearsal-api';
 import { ActionRecipeStepSchema } from '../domain/models/actionRecipe';
 import { FlaShapeTweenEasingSchema, FlaShapeTweenHintLocationSchema } from '../domain/models/flaShapeTween';
 import { FlaGraphicTransformEasingSchema } from '../domain/models/flaGraphicTimelineSchema';
@@ -574,7 +575,9 @@ const BatchEditSchema = z.discriminatedUnion('name', [...EditSchema.options,
 ]);
 const ReconcileProduction = z.strictObject({ name: z.literal('production.reconcile'),
   ...Scene, operationId: z.uuid(), generation: z.uuid().optional() });
+const DesktopRehearsalSchema = makeDesktopRehearsalSchema(z.discriminatedUnion('name', [...EditSchema.options, layerKeyframeStep, ShotRenameSchema]));
 export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
+  DesktopRehearsalSchema,
   ReconcileProduction,
   z.object({ name: z.literal('state') }).strict(),
   z.strictObject({ name: z.literal('query'), target: QueryTargetSchema }),
