@@ -321,7 +321,7 @@ async function initialize(): Promise<void> {
     projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null,
     app.getPath('temp'),
     () => !exportService?.reservesFrameRenderer(),
-    async signal => { await exportService?.waitForFrameRenderer(signal); },
+    signal => exportService!.acquireForegroundRenderer(signal),
   );
   exportService.subscribe((update) => {
     const window = mainWindow;

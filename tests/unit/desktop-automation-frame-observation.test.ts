@@ -36,7 +36,7 @@ async function fixture(run: (setup: {
   moveControl(x: number): void;
   readProject(): Project;
 }) => Promise<void>, authored = false, animated = false, canLeaseRenderer = () => true,
-  waitForRenderer?: (signal: AbortSignal) => Promise<void>) {
+  waitForRenderer?: (signal: AbortSignal) => Promise<(() => void) | void>) {
   const root = await mkdtemp(path.join(tmpdir(), 'panda-observe-test-'));
   const base = buildProject();
   const original = { ...base.shots[0]!, backgroundLayerId: null, layers: [] };
@@ -137,6 +137,7 @@ describe('formal desktop frame observation', () => {
     let release!: () => void;
     let ready!: () => void;
     const waiting = new Promise<void>(resolve => { ready = resolve; });
+    const turnReleased = vi.fn();
     await fixture(async ({ observation, request, root, result, renders, moveControl }) => {
       expect(data(observation.request(request, root))).toMatchObject({ status: 'running' });
       await waiting;
@@ -153,9 +154,10 @@ describe('formal desktop frame observation', () => {
         release();
         expect(await result()).toMatchObject({ status: 'completed', revision: 8, completedFrames: 2 });
         expect(renders.map(frame => frame.shotLocalTimeMs)).toEqual([42, 1251]);
+        expect(turnReleased).toHaveBeenCalledOnce();
       }
     }, false, false, () => !leased, signal => new Promise((resolve, reject) => {
-      release = resolve;
+      release = () => resolve(turnReleased);
       signal.addEventListener('abort', () => reject(signal.reason), { once: true });
       ready();
     }));

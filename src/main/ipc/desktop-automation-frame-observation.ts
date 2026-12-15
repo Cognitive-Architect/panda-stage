@@ -237,7 +237,7 @@ async function clearObservation(job: Job): Promise<void> {
 
 /** A short CLI receipt around the existing trusted frozen export and formal hidden PNG pipeline. */
 export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSnapshot: GetSnapshot, tempDirectory = tmpdir(),
-  canLeaseRenderer = () => true, waitForRenderer?: (signal: AbortSignal) => Promise<void>) {
+  canLeaseRenderer = () => true, waitForRenderer?: (signal: AbortSignal) => Promise<(() => void) | void>) {
   // Separate single-use output selection; ordinary GUI and explicit CLI export candidates are not invalidated.
   const preparation = new ExportPreparationService({
     getCurrentProjectSnapshot: root => {
@@ -314,25 +314,29 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       const frozen = await preparation.acquireCandidateForExport(job.snapshotId);
       if (job.cancelling) return;
       // Freeze at the requested revision while background rendering continues.
-      // One observation waits for the exact existing lease, never starts a
-      // second hidden renderer or evicts an in-flight frame/attempt.
-      if (!canLeaseRenderer()) {
-        if (!waitForRenderer) throw new Error('The formal renderer is busy.');
-        const waiting = new AbortController();
-        job.waitingForRenderer = waiting;
-        const timeout = AbortSignal.timeout(30_000);
-        try { await waitForRenderer(AbortSignal.any([waiting.signal, timeout])); }
-        catch (error) {
-          if (timeout.aborted && !job.cancelling) throw new Error('The formal renderer did not become available within 30 seconds. Request a new observation to retry.', { cause: error });
-          throw error;
-        } finally { delete job.waitingForRenderer; }
-      }
-      if (job.cancelling) return;
-      if (!canLeaseRenderer()) throw new Error('The formal renderer is busy.');
-      // ExportService owns hidden render exclusivity, PNG capture, and output publication.
-      const native = exporter.startPngSequenceExport(frozen, () => preparation.assertOutputTargetUnchanged(job.snapshotId!), times, job.region);
-      job.nativeJobId = native.jobId;
-      const completed = await native.completion;
+      // One batch gets a turn between completed frames (or at the encode
+      // tail), never a second renderer or an in-flight capture.
+      let releaseRenderer: (() => void) | void = undefined;
+      let completed: Awaited<ReturnType<RendererOwner['startPngSequenceExport']>['completion']>;
+      try {
+        if (!canLeaseRenderer()) {
+          if (!waitForRenderer) throw new Error('The formal renderer is busy.');
+          const waiting = new AbortController();
+          job.waitingForRenderer = waiting;
+          const timeout = AbortSignal.timeout(30_000);
+          try { releaseRenderer = await waitForRenderer(AbortSignal.any([waiting.signal, timeout])); }
+          catch (error) {
+            if (timeout.aborted && !job.cancelling) throw new Error('The formal renderer did not become available within 30 seconds. Request a new observation to retry.', { cause: error });
+            throw error;
+          } finally { delete job.waitingForRenderer; }
+        }
+        if (job.cancelling) return;
+        if (!canLeaseRenderer()) throw new Error('The formal renderer is busy.');
+        // ExportService owns hidden render exclusivity, PNG capture, and output publication.
+        const native = exporter.startPngSequenceExport(frozen, () => preparation.assertOutputTargetUnchanged(job.snapshotId!), times, job.region);
+        job.nativeJobId = native.jobId;
+        completed = await native.completion;
+      } finally { releaseRenderer?.(); }
       if (completed.outputPath !== outputPath ||
           !sameDirectoryIdentity(await lstat(job.parent, { bigint: true }).catch(() => null), job.parentIdentity)) {
         throw new Error('The completed observation directory does not belong to this capture.');

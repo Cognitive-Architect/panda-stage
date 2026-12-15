@@ -754,13 +754,13 @@ describe('ExportService', () => {
     const job = service.startFormalExport(input, async () => undefined);
     const failed = expect(job.completion).rejects.toThrow(/取消/);
     expect(service.reservesFrameRenderer()).toBe(true);
-    const waiting = service.waitForFrameRenderer(new AbortController().signal);
     const stop = new AbortController();
-    const aborted = expect(service.waitForFrameRenderer(stop.signal)).rejects.toMatchObject({ name: 'AbortError' });
+    const aborted = expect(service.acquireForegroundRenderer(stop.signal)).rejects.toMatchObject({ name: 'AbortError' });
     stop.abort();
     await aborted;
+    const waiting = service.acquireForegroundRenderer(new AbortController().signal);
     await encodingStarted;
-    await waiting;
+    const release = await waiting;
     expect(service.getActiveJobId()).toBe(job.jobId);
     expect(service.reservesFrameRenderer()).toBe(false);
     expect(renderer.releasedJobs).toEqual([job.jobId]);
@@ -768,6 +768,52 @@ describe('ExportService', () => {
     await failed;
     expect(renderer.cancelledJobs).toEqual([]);
     expect(renderer.releasedJobs).toEqual([job.jobId]);
+    release();
+  });
+
+  it.each([false, true])('hands a foreground batch the only renderer mid-export; cancel background=%s', async cancel => {
+    const renderer = new MemoryRenderer();
+    const fs = new MemoryFileSystem();
+    const media = new MemoryMediaAdapter(fs);
+    media.result = { ...probeResult, frameCount: 12, durationSeconds: 0.5, hasAudio: false, audioStreamCount: 0 };
+    const service = new ExportService(renderer, fs, media);
+    const input = { candidate: {
+      project: { shots: [{ id: '50000000-0000-4000-8000-000000000031', durationMs: 500, audioClips: [] }] },
+      projectRoot: '/project', cameraMode: 'static', renderSettings: freezeMp4OutputProfile(),
+      outputIntent: { targetPath: '/output.mp4', overwriteApproved: false },
+    }, media: [] } as unknown as FrozenExportInput;
+    const job = service.startFormalExport(input, async () => undefined);
+    const outcome = job.completion.then(result => ({ result }), error => ({ error: error as Error }));
+    const release = await service.acquireForegroundRenderer(new AbortController().signal);
+    const atYield = renderer.requests.length;
+    expect(atYield).toBeGreaterThan(0);
+    expect(atYield).toBeLessThan(12);
+    expect(service.getActiveJobId()).toBe(job.jobId);
+    expect(service.reservesFrameRenderer()).toBe(false);
+    expect(renderer.releasedJobs).toEqual([job.jobId]);
+    try {
+      // The foreground owns the same native renderer, with a separate job id.
+      await renderer.prepareJob('formal');
+      await renderer.loadFormal({ ...renderer.formalLoads[0]!, jobId: 'foreground' });
+      await renderer.renderFrame({ jobId: 'foreground', frameIndex: 0, timeMs: 0 });
+      if (cancel) {
+        expect(service.cancelJob(job.jobId)).toBe(true);
+        expect(await outcome).toMatchObject({ error: { message: expect.stringContaining('取消') } });
+        expect(renderer.cancelledJobs).toEqual([]);
+      } else {
+        await new Promise(resolve => setImmediate(resolve));
+        expect(renderer.requests).toHaveLength(atYield + 1);
+      }
+      renderer.releaseJob('foreground');
+    } finally {
+      release();
+    }
+    if (!cancel) {
+      expect(await outcome).toMatchObject({ result: { completedFrames: 12 } });
+      expect(renderer.formalLoads.map(load => load.jobId)).toEqual([job.jobId, 'foreground', job.jobId]);
+      expect(renderer.requests.filter(request => request.jobId === job.jobId).map(request => request.frameIndex))
+        .toEqual(Array.from({ length: 12 }, (_, index) => index));
+    }
   });
 
   it('starts staging independently and cleans it when hidden renderer setup rejects', async () => {

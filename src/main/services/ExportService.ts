@@ -220,7 +220,8 @@ export class ExportService {
   private readonly jobs = new Map<string, ExportJobRecord>();
   private readonly completedOutputPaths = new Map<string, string>();
   private readonly listeners = new Set<JobListener>();
-  private readonly rendererWaiters = new Set<() => void>();
+  private foregroundRequest?: () => Promise<void>;
+  private foregroundOwnsRenderer = false;
   private activeJob: ActiveJob | null = null;
   private readonly publishedVisuals = new ExportVisualCache();
 
@@ -248,24 +249,54 @@ export class ExportService {
     return Boolean(this.activeJob && !this.activeJob.frameRendererReleased);
   }
 
-  /** Wake the bounded foreground capture when the existing renderer lease is released. */
-  async waitForFrameRenderer(signal: AbortSignal): Promise<void> {
+  /**
+   * Hand one short foreground batch the existing renderer. Acquiring a turn
+   * does not start rendering; its owner must release after its native job
+   * settles, including cancellation or publication failure.
+   */
+  async acquireForegroundRenderer(signal: AbortSignal): Promise<() => void> {
     signal.throwIfAborted();
-    if (!this.reservesFrameRenderer()) return;
-    await new Promise<void>((resolve, reject) => {
-      const cleanup = () => {
-        this.rendererWaiters.delete(available);
-        signal.removeEventListener('abort', abort);
+    if (this.foregroundRequest || this.foregroundOwnsRenderer) {
+      throw new Error('A foreground renderer turn is already requested.');
+    }
+    return new Promise((resolve, reject) => {
+      const abort = () => {
+        this.foregroundRequest = undefined;
+        reject(signal.reason);
       };
-      const available = () => { cleanup(); resolve(); };
-      const abort = () => { cleanup(); reject(signal.reason); };
-      this.rendererWaiters.add(available);
+      this.foregroundRequest = () => {
+        signal.removeEventListener('abort', abort);
+        this.foregroundRequest = undefined;
+        this.foregroundOwnsRenderer = true;
+        return new Promise<void>(finished => {
+          let released = false;
+          resolve(() => {
+            if (released) return;
+            released = true;
+            this.foregroundOwnsRenderer = false;
+            finished();
+          });
+        });
+      };
       signal.addEventListener('abort', abort, { once: true });
+      this.notifyRendererAvailable();
     });
   }
 
   private notifyRendererAvailable(): void {
-    if (!this.reservesFrameRenderer()) this.rendererWaiters.forEach(wake => wake());
+    if (!this.reservesFrameRenderer()) void this.foregroundRequest?.();
+  }
+
+  private waitOutForeground(turn: Promise<void>, signal: AbortSignal): Promise<void> {
+    signal.throwIfAborted();
+    return new Promise((resolve, reject) => {
+      const abort = () => reject(signal.reason);
+      signal.addEventListener('abort', abort, { once: true });
+      void turn.then(() => {
+        signal.removeEventListener('abort', abort);
+        resolve();
+      });
+    });
   }
 
   async waitForJob(jobId: string): Promise<void> {
@@ -1396,6 +1427,31 @@ export class ExportService {
         input, range?.shots ?? project.shots, rgbaAttemptId ? 'rgba' : 'png', solidClear, this.publishedVisuals,
       );
       let visualReuse = createVisualReuse();
+      // Only yield between completed frame requests, never while Chromium
+      // owns an in-flight readback. Give the resumed export a bounded share of
+      // real capture before granting another observation. A tiny/final batch
+      // can fall through to the normal post-render handoff.
+      let framesInTurn = 0;
+      let lastTurnStarted = performance.now();
+      const yieldToObservation = () => {
+        if (!this.foregroundRequest || !rendererPrepared || framesInTurn === 0 ||
+            (framesInTurn < 8 && performance.now() - lastTurnStarted < 200)) return;
+        this.throwIfCancelled(active);
+        this.renderer.releaseJob?.(active.jobId);
+        rendererPrepared = false;
+        active.frameRendererReleased = true;
+        const turn = this.foregroundRequest();
+        return (async () => {
+          await this.waitOutForeground(turn, active.controller.signal);
+          this.throwIfCancelled(active);
+          delete active.frameRendererReleased;
+          await this.renderer.prepareJob?.('formal');
+          rendererPrepared = true;
+          this.throwIfCancelled(active);
+          framesInTurn = 0;
+          lastTurnStarted = performance.now();
+        })();
+      };
       const renderAttempt = () => this.renderFrames(
         active,
         record,
@@ -1426,6 +1482,8 @@ export class ExportService {
           maxPendingWrites: pipe ? (rgbaAttemptId && rgbaFrameBytes * 2 <= MAX_RAW_EXPORT_FRAME_BYTES ? 2 : 1) : MAX_PENDING_FRAMES,
           rgbaAttemptId,
           coalesceFrameUpdates: true,
+          beforeCapture: yieldToObservation,
+          captureCompleted: () => { framesInTurn++; },
           visualReuse,
           trace,
           write: (fileName, bytes) => pipe
@@ -1813,6 +1871,8 @@ export class ExportService {
       outputLayerId?: string;
       rgbaAttemptId?: string;
       coalesceFrameUpdates?: boolean;
+      beforeCapture?: () => Promise<void> | undefined;
+      captureCompleted?: () => void;
       visualReuse?: ReturnType<typeof prepareFrozenVisualReuse>;
       trace?: boolean;
       write: (fileName: string, bytes: Uint8Array) => Promise<void> },
@@ -1894,6 +1954,9 @@ export class ExportService {
         frameUpdate();
         const videoUpdate: Pick<ExportRenderFrameRequest, 'videoFrames' | 'videoFrameCacheTouches'> = {};
         if (project && activeVideoSupply) {
+          const turn = schedule?.beforeCapture?.();
+          if (turn) { await turn; await ensureRendererLoaded(); }
+          record.phase = 'rendering';
           const entry = frame as ProjectFrameScheduleEntry;
           const shot = project.shots.find((candidate) => candidate.id === entry.shotId);
           if (shot) {
@@ -1940,6 +2003,8 @@ export class ExportService {
           reusedVisualFrames += 1;
         } else {
           previousStill = undefined;
+          const turn = activeVideoSupply ? undefined : schedule?.beforeCapture?.();
+          if (turn) { await turn; rendererLoaded = false; }
           if (!rendererLoaded) {
             await ensureRendererLoaded();
             record.phase = 'rendering';
@@ -1947,6 +2012,7 @@ export class ExportService {
           }
           const before = timing ? performance.now() : 0;
           const rendered = await this.renderer.renderFrame(request);
+          schedule?.captureCompleted?.();
           if (timing) timing.renderRoundTripMs += performance.now() - before;
           this.throwIfCancelled(active);
           if (
@@ -2049,6 +2115,7 @@ export class ExportService {
     snapshotId?: string;
     totalFrames?: number;
   }): ActiveJob {
+    if (this.foregroundOwnsRenderer) throw new Error('The foreground observation still owns the renderer.');
     if (this.activeJob) {
       throw new ExportJobError(
         this.activeJob.jobId,
