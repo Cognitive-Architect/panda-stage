@@ -1008,6 +1008,32 @@ interface ConstraintFrameSample {
 // authored input invalidates only the connected groups it actually affects.
 const constraintFrameByLeader = new WeakMap<Layer, ConstraintFrameSample>();
 
+type RuntimeConstraintScope = NonNullable<ReturnType<typeof resolvePreparedParentScope>>;
+type RuntimeGroupProgram = {
+  readonly reusable: readonly { scope: RuntimeConstraintScope; members: readonly Layer[] }[];
+  readonly remainder: readonly Layer[];
+};
+const constraintPrograms = new WeakMap<ReadonlyMap<string, RuntimeConstraintScope>, RuntimeGroupProgram>();
+
+function constraintProgram(groups: ReadonlyMap<string, RuntimeConstraintScope>, ordered: readonly Layer[]): RuntimeGroupProgram {
+  const existing = constraintPrograms.get(groups);
+  if (existing) return existing;
+  const reusable: { scope: RuntimeConstraintScope; members: readonly Layer[] }[] = [];
+  const covered = new Set<string>();
+  for (const scope of new Set(groups.values())) {
+    const members = [...scope.authored.values()];
+    // Time-linked Graphics can consult external layer/event state.
+    if ((members.length === 1 && !members[0]?.endEffectorLocks?.length) ||
+        members.some(member => member.animationTimeLink)) continue;
+    reusable.push({ scope, members });
+    for (const member of members) covered.add(member.id);
+  }
+  const program = { reusable, remainder: ordered.filter(layer => !covered.has(layer.id)) };
+  constraintPrograms.set(groups, program);
+  return program;
+}
+
+
 function evaluatePreparedShot(
   prepared: PreparedShot, requestedTimeMs: number, options?: ShotEvaluationOptions, queriedLayer?: Layer,
 ): EvaluatedShot {
@@ -1312,22 +1338,12 @@ function evaluatePreparedShot(
       (prepared.hasLayerWorldSpace || prepared.hasEndEffectorLocks) &&
       prepared.layersById.size === prepared.layers.length
     ? resolvePreparedConstraintGroups(prepared.layersById, timeMs) : undefined;
+  const program = groups && constraintProgram(groups, scopedLayers);
   let lockedLayers: EvaluatedLayer[];
-  if (groups) {
+  if (program?.reusable.length) {
     const byId = new Map<string, EvaluatedLayer>();
-    const remainder: Layer[] = [];
-    const visited = new Set<NonNullable<ReturnType<typeof groups.get>>>();
-    for (const layer of scopedLayers) {
-      const group = groups.get(layer.id)!;
-      if (visited.has(group)) continue;
-      visited.add(group);
-      const members = Array.from(group.authored.values());
-      // Time-linked Graphics can consult external layer/event state.
-      if ((members.length === 1 && !layer.endEffectorLocks?.length) ||
-          members.some(member => member.animationTimeLink)) {
-        remainder.push(...members);
-        continue;
-      }
+    for (const { scope: group, members } of program.reusable) {
+      const layer = members[0]!;
       const heldAcrossTime = members.every(member => !member.endEffectorLocks?.length &&
         !member.parentKeys?.length && !member.depthKeys?.length &&
         prepared.localActivityByLayerId.get(member.id)?.boundaries.length === 0);
@@ -1356,7 +1372,7 @@ function evaluatePreparedShot(
       }
       for (const row of rows) byId.set(row.id, { ...row });
     }
-    for (const row of solve(remainder)) byId.set(row.id, row);
+    for (const row of solve(program.remainder)) byId.set(row.id, row);
     lockedLayers = scopedLayers.map(layer => byId.get(layer.id)!);
   } else {
     lockedLayers = solve(scopedLayers);
