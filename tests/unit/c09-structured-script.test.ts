@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { DesktopAutomationSocketCommandSchema } from '../../src/shared/desktop-automation-api';
 import { parseScriptSceneInput } from '../../src/domain/scene/scriptPerformanceInput';
-import { planScriptPerformance, ProjectSchema, saveActionRecipe } from '../../src/domain';
+import { evaluateShotAtTime, planScriptPerformance, ProjectSchema, saveActionRecipe } from '../../src/domain';
 import { applyScriptPerformancePlan } from '../../src/domain/scene/scriptPerformancePlanner';
 import { summarizeScriptPlan } from '../../src/renderer/shell/desktopAutomationCommands';
 import { buildProject, IDS } from './domain/testProject';
@@ -175,4 +175,34 @@ it('reuses one saved recipe with different episode parameters without rewriting 
       status: 'issue', issueCode: 'VALIDATION_FAILED',
     });
   }
+});
+
+it('moves toward the authored pose of a separate declared object, not its name or camera coordinates', () => {
+  const project = buildProject();
+  const subject = { kind: 'cast', ref: 'lead' }, reference = { kind: 'cast', ref: 'listener' };
+  const draft = { name: '标记舞台相对位置', durationMs: 2500,
+    cast: [{ name: '熊猫', key: 'lead' }, { name: '熊猫', key: 'listener' }],
+  };
+  function input(dx: number, to = reference) { return parse({ version: 1, shots: [{ ...draft, beats: [
+    { atMs: 300, durationMs: 400, target: reference, action: '移动', parameters: ['x=730', 'y=310'] },
+    { atMs: 500, durationMs: 700, target: subject, action: { kind: 'move-relative', reference: to, dx, dy: 12 } },
+  ] }] }); }
+  const compiled = input(70);
+  if (!compiled.success || compiled.data.name !== 'script.plan') throw Error('Expected a typed move.');
+  const plan = planScriptPerformance(project, compiled.data.script);
+  expect(plan.performances.map(row => row.status)).toEqual(['ready', 'ready']);
+  const final = applyScriptPerformancePlan(project, plan, { allowPartialConfirm: false });
+  if (!final.ok) throw Error(final.message);
+  const shot = final.project.shots.at(-1)!;
+  const [refMove, subjectMove] = shot.timelineEvents;
+  const pose = evaluateShotAtTime(shot, 500, final.project).layers.find(item => item.id === refMove!.layerId)!;
+  expect(subjectMove).toMatchObject({ type: 'move', to: { x: pose.x + 70, y: pose.y + 12 } });
+  expect(subjectMove!.layerId).not.toBe(refMove!.layerId);
+  expect(input(70, subject).success).toBe(false);
+  expect(input(70, { kind: 'cast', ref: 'missing' }).success).toBe(false);
+  const outside = input(-3000);
+  if (!outside.success || outside.data.name !== 'script.plan') throw Error('Expected valid shape before planning.');
+  expect(planScriptPerformance(project, outside.data.script).performances[1]).toMatchObject({
+    status: 'issue', issueCode: 'VALIDATION_FAILED',
+  });
 });

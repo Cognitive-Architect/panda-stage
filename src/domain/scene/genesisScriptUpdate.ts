@@ -139,7 +139,8 @@ function performanceIntent(plan: ScriptPerformancePlan, row: PlannedPerformanceR
     parsed?.frequencyHz, parsed?.expressionName, parsed?.characterActionName, parsed?.recipeName,
     parsed?.cameraPreset, parsed?.cameraAmplitude, bindings,
     ...(parsed?.shotTimeMs === undefined ? [] : [parsed.shotTimeMs]),
-    ...(parsed?.recipePresetOverrides ? [parsed.recipePresetOverrides] : [])]);
+    ...(parsed?.recipePresetOverrides ? [parsed.recipePresetOverrides] : []),
+    ...(parsed?.positionReference ? [parsed.positionReference] : [])]);
 }
 
 function anchorSnapshot(shot: Shot, anchor: DialogueAnchor): string {
@@ -741,6 +742,11 @@ export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerforman
       const currentTarget = shotAt(next, found)!;
       const mappedTarget = row.cameraKeyTimes?.length ? null : resolveMappedLayer(temporary, currentTarget, shotSource, row.layerId);
       const stableTarget = mappedTarget !== undefined && mappedTarget === baseRow?.layerId;
+      if (directive?.positionReference) {
+        if (selected && !selected.has(rowKey)) { addRow('retained'); continue; }
+        addRow('conflict', ['不会用剧本预览位置覆盖存量镜头的相对走位；请在时间轴检查当前参照对象后调整。']);
+        continue;
+      }
       if (stableTarget && baseRow?.intent === performanceIntent(fresh, row, lineId) &&
         (baseRow.recipeSignature === undefined || baseRow.recipeSignature === recipeSignature(fresh, row))) {
         addRow('noop'); continue;

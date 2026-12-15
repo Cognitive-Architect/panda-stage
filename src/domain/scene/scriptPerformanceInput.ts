@@ -166,6 +166,7 @@ export interface ParsedPerformanceDirective {
   readonly dialogueOrdinal: number | null;
   readonly shotTimeMs?: number;
   readonly targetSlot?: PerformanceTargetSlot;
+  readonly positionReference?: PerformanceTargetSlot;
   readonly recipeBindings?: Readonly<Record<string, string | null>>;
   readonly recipePresetOverrides?: Readonly<Record<string, ActionRecipePresetParameters>>;
   readonly actionLabel: string;
@@ -479,6 +480,7 @@ function parsePerformanceDirectiveLine(
   let durationMs: number | undefined;
   const actionTokens: string[] = [];
   let targetSlot: PerformanceTargetSlot | undefined;
+  let positionReference: PerformanceTargetSlot | undefined;
   const recipeBindings: Record<string, string | null> = {};
   const recipePresetOverrides: Record<string, ActionRecipePresetParameters> = {};
 
@@ -493,6 +495,14 @@ function parsePerformanceDirectiveLine(
         if (/^已移除(?:草稿)?(?:角色|道具)\d+$/u.test(val))
           return makeIssue('PERFORMANCE_EMPTY_TARGET', `第 ${line.lineNumber} 行的原对象已移除或无法确认，请重新选择目标。`);
         if (!targetSlot) return makeIssue('PERFORMANCE_EMPTY_TARGET', `第 ${line.lineNumber} 行目标须为「角色1」或「道具1」等镜头对象。`);
+        continue;
+      }
+      if (key === '参考') {
+        const reference = parsePerformanceTarget(val);
+        if (action !== 'move' || !reference || positionReference) {
+          return makeIssue('PERFORMANCE_EMPTY_TARGET', `第 ${line.lineNumber} 行的移动参考对象无效或重复。`);
+        }
+        positionReference = reference;
         continue;
       }
       if (key === '绑定') {
@@ -585,6 +595,7 @@ function parsePerformanceDirectiveLine(
     offsetMs,
     ...(shotTimeMs !== null ? { shotTimeMs } : {}),
     ...(targetSlot ? { targetSlot } : {}),
+    ...(positionReference ? { positionReference } : {}),
     ...(Object.keys(recipeBindings).length ? { recipeBindings } : {}),
     ...(Object.keys(recipePresetOverrides).length ? { recipePresetOverrides } : {}),
     ...(durationMs !== undefined ? { durationMs } : {}),
@@ -623,8 +634,10 @@ function parsePerformanceDirectiveLine(
         );
       }
       const axis = match[1]!.toLowerCase();
-      const num = parseFiniteNumber(match[2]!);
-      if (num === null) {
+      const rawNumber = match[2]!.trim();
+      const num = positionReference && /^[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[-+]?\d+)?$/iu.test(rawNumber)
+        ? Number(rawNumber) : parseFiniteNumber(rawNumber);
+      if (num === null || !Number.isFinite(num)) {
         return makeIssue(
           'PERFORMANCE_INVALID_NUMBER',
           `第 ${line.lineNumber} 行「移动」参数「${token}」不是有效数字。`,
@@ -665,6 +678,9 @@ function parsePerformanceDirectiveLine(
         actionLabel,
         action,
       );
+    }
+    if (positionReference && !targetSlot) {
+      return makeIssue('PERFORMANCE_EMPTY_TARGET', '相对移动必须指定另一个明确参照对象的表演主体。');
     }
     return { ...base, targetX, targetY };
   }

@@ -1,3 +1,5 @@
+import { evaluateShotAtTime } from '../evaluate-shot-at-time';
+import { PROJECT_WIDTH, PROJECT_HEIGHT } from '../constants';
 import { captureScriptDialogueAnchors, type ScriptAnchorCoverage } from '../services/DialogueAnchorService';
 import {
   actionRecipeBindingOptions,
@@ -1572,6 +1574,30 @@ export function planScriptPerformance(
     if (directive.action === 'move') {
       params.targetX = directive.targetX;
       params.targetY = directive.targetY;
+      if (directive.positionReference) {
+        const referenceId = resolveSlot(directive.positionReference);
+        const nativeLayers = currentShot.layers;
+        const moving = nativeLayers.find(item => item.id === layerId);
+        const reference = nativeLayers.find(item => item.id === referenceId);
+        if (!moving || !reference || moving.id === reference.id ||
+            [moving, reference].some(item => item.parentLayerId || item.parentKeys?.length || item.cameraSpace === 'screen')) {
+          pushIssue('TARGET_LAYER_UNRESOLVED', '相对移动需要本镜头中两个不同、未挂父级的世界空间对象。',
+            { layerId, property, startMs, endMs });
+          continue;
+        }
+        const pose = evaluateShotAtTime(currentShot, startMs, targetProject).layers.find(item => item.id === reference.id);
+        if (!pose || pose.control || pose.parentSpace || pose.effectiveCameraSpace === 'screen') {
+          pushIssue('TARGET_LAYER_UNRESOLVED', '参考对象在移动开始时没有可用的舞台位置。', { layerId, property, startMs, endMs });
+          continue;
+        }
+        params.targetX = pose.x + (directive.targetX ?? 0);
+        params.targetY = pose.y + (directive.targetY ?? 0);
+        if (!Number.isFinite(params.targetX) || !Number.isFinite(params.targetY) ||
+          params.targetX < 0 || params.targetX > PROJECT_WIDTH || params.targetY < 0 || params.targetY > PROJECT_HEIGHT) {
+          pushIssue('VALIDATION_FAILED', '相对移动的目标点超出可写舞台坐标；请减小偏移或直接编辑时间轴。', { layerId, property, startMs, endMs });
+          continue;
+        }
+      }
     } else if (directive.action === 'scale') {
       params.scaleFactor = directive.scaleFactor;
     } else if (directive.action === 'shake') {

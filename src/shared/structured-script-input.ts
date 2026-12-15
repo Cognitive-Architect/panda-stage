@@ -23,7 +23,9 @@ const itemName = line(160).refine(value =>
 const key = z.string().regex(/^[a-zA-Z][\w-]{0,63}$/u);
 const ms = z.number().int().min(0).max(86_400_000);
 const actionToken = line(160).refine(value => !/[|｜]/u.test(value));
+const objectSlot = z.strictObject({ kind: z.enum(['cast', 'prop']), ref: key });
 const typedAction = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('move-relative'), reference: objectSlot, dx: z.number().finite(), dy: z.number().finite() }),
   z.strictObject({ kind: z.literal('camera'), preset: z.enum(['push-in', 'pull-out', 'pan-horizontal',
     'pan-vertical', 'a-to-b', 'return-to-full-stage']), amplitude: z.number().positive().optional() }),
   z.strictObject({ kind: z.literal('recipe'), id: z.uuid(),
@@ -39,7 +41,7 @@ const beat = z.strictObject({
   atMs: ms.optional(),
   action: z.union([actionToken.refine(value => !/[:：]/u.test(value)), typedAction]),
   parameters: z.array(actionToken).max(12).optional(),
-  target: z.strictObject({ kind: z.enum(['cast', 'prop']), ref: key }).optional(),
+  target: objectSlot.optional(),
   anchor: z.enum(['start', 'end']).optional(),
   offsetMs: z.number().int().min(-86_400_000).max(86_400_000).optional(),
   durationMs: ms.min(1).optional(),
@@ -48,6 +50,8 @@ const beat = z.strictObject({
   .refine(value => typeof value.action === 'string' ||
     (!value.parameters?.length && (value.action.kind !== 'camera' || value.target === undefined)),
   'Typed actions cannot have text parameters; a camera does not target an object slot.')
+  .refine(value => typeof value.action === 'string' || value.action.kind !== 'move-relative' || value.target !== undefined,
+    'Relative moves require a separate declared subject slot.')
   .refine(value => value.anchor === undefined || value.dialogue !== undefined,
     'A start or end anchor requires a dialogue reference.')
   .refine(value => !value.parameters?.some(parameter => (
@@ -107,9 +111,19 @@ const structuredScript = z.strictObject({
         continue;
       }
       const action = entry.action;
+      const reference = typeof action === 'object' && action.kind === 'move-relative' ? action.reference : undefined;
+      const referenceIndex = reference ? slots[reference.kind].get(reference.ref) : undefined;
+      if (reference && (referenceIndex === undefined || (entry.target?.kind === reference.kind && entry.target.ref === reference.ref))) {
+        ctx.addIssue({ code: 'custom', path: ['shots', i, 'beats', j, 'action', 'reference'],
+          message: 'Use a different declared object slot in this Shot as the position reference.' });
+        invalid = true;
+        continue;
+      }
       const typedTokens = typeof action === 'string' ? [action, ...(entry.parameters ?? [])]
         : action.kind === 'camera' ? ['运镜', `预设=${action.preset}`,
           ...(action.amplitude === undefined ? [] : [`幅度=${action.amplitude}`])]
+        : action.kind === 'move-relative' ? ['移动', `x=${action.dx}`, `y=${action.dy}`,
+          `参考=草稿${action.reference.kind === 'cast' ? '角色' : '道具'}${referenceIndex}`]
         : [action.kind === 'recipe' ? '配方' : action.kind === 'character-action' ? '角色动作' : '表情', `@id:${action.id}`];
       const tokens = [anchor, ...typedTokens];
       if (typeof action !== 'string' && action.kind === 'recipe') {

@@ -300,3 +300,17 @@ it('adds a selected Shot-time event once, with a generated ownership receipt and
   expect(shot.dialogueAnchors ?? []).toEqual([]);
   expect(planGenesisScriptUpdate(saved, fresh(saved, desired.rawInput), request).project).toBe(saved);
 });
+
+it('does not replay relative preview positions over an already authored Shot', () => {
+  const script = '镜头：走位\n出场：熊猫、熊猫\n时长：2s\n表演：\n镜头时间=250ms｜移动｜x=30｜y=0｜目标=草稿角色1｜参考=草稿角色2';
+  const { project, source } = seed(script, {});
+  const block = source.shots[0]!;
+  const desired = fresh(project, script.replace('x=30', 'x=90'));
+  const plan = planGenesisScriptUpdate(project, desired, {
+    sourceId: source.id, blocks: { 1: block.shotId },
+    performances: { [desired.performances[0]!.directiveId]: block.performances[0]!.id },
+  });
+  expect(plan.rows).toContainEqual(expect.objectContaining({ kind: 'performance', status: 'conflict',
+    details: [expect.stringContaining('不会用剧本预览位置覆盖')] }));
+  expect(plan.project.shots[0]!.timelineEvents).toEqual(project.shots[0]!.timelineEvents);
+});

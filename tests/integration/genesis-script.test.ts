@@ -1079,7 +1079,7 @@ it('binds dependent production slots by committed IDs and delivers a native copy
     const receipt = { session, operationId: randomUUID() };
     const lead = { kind: 'cast', blockIndex: 1, index: 0 }, chair = { kind: 'prop', blockIndex: 1, index: 0 };
     const voice = { id: 'voice', importMedia: { path: path.resolve('tests/fixtures/assets/熊猫 声音.wav') } };
-    const follow = { id: 'next', dependsOn: ['stage', 'voice'], script: '镜头：续集镜头\n出场：新称呼\n道具：另一张凳\n对白：\n旁白：新一集。',
+    const follow = { id: 'next', dependsOn: ['stage', 'voice'], script: '镜头：续集镜头\n出场：新称呼\n道具：另一张凳\n对白：\n旁白：新一集。\n表演：\n镜头时间=240ms｜移动｜x=40｜y=0｜参考=草稿道具1｜目标=草稿角色1｜时长=400ms',
       audioFromUnit: { '1': 'voice' }, audioByOrdinal: { '1': { sourceStartMs: 40, sourceEndMs: 200 } },
       slotReferences: [{ target: lead, unitId: 'stage', alias: 'lead' }, { target: chair, unitId: 'stage', alias: 'stool' }] };
     const stage = { id: 'stage', script: '镜头：已保存镜头\n出场：李四[整图]\n道具：圆凳',
@@ -1118,6 +1118,10 @@ it('binds dependent production slots by committed IDs and delivers a native copy
       expect.objectContaining({ source: expect.objectContaining({ kind: 'asset', assetId: resolved.stool.binding.assetId }) }),
     ]));
     expect(sequel.layers.some(layer => layer.id === resolved.lead.layerId || layer.id === resolved.stool.layerId)).toBe(false);
+    const propLayer = sequel.layers.find(layer => layer.source.kind === 'asset' && layer.source.assetId === resolved.stool.binding.assetId)!;
+    expect(sequel.timelineEvents).toContainEqual(expect.objectContaining({
+      type: 'move', to: { x: propLayer.x + 40, y: propLayer.y },
+    }));
     expect(sequel.audioClips).toEqual([expect.objectContaining({
       role: 'dialogue', assetId: status.data.steps[1].importedMedia.assetId, offsetMs: 40,
     })]);
