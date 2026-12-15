@@ -31,6 +31,7 @@ import {
   type Shot,
   type ShotTemplateSnapshot,
   type SubtitleStyle,
+  type TimelineEvent,
   type VoiceProfile,
 } from '../models';
 import {

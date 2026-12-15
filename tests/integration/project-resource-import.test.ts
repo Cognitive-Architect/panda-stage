@@ -818,9 +818,10 @@ describe('ProjectResourceImportService integration', () => {
       assetId: bgAssetId, position: { x: 350, y: 450 },
     });
     const voices = new DialogueService();
-    const authored = voices.create(placed.project, {
-      shotId, characterId: oldActor.id, speakerLayerId: placed.layer.id, pointTimeMs: 620, text: '还没结束。',
+    const pending = voices.create(placed.project, {
+      shotId, characterId: oldActor.id, pointTimeMs: 620, text: '还没结束。',
     });
+    const authored = voices.update(pending, { shotId, dialogueId: pending.shots[0]!.dialogues[0]!.id, speakerLayerId: placed.layer.id });
     const recording = await readFile(path.resolve('tests/fixtures/assets/熊猫 声音.wav'));
     const audioId = randomUUID(), lineId = authored.shots[0]!.dialogues[0]!.id;
     await writeFile(path.join(sourceRoot, 'assets', 'actor.wav'), recording);
