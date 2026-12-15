@@ -11,7 +11,7 @@ import {
   type DesktopAutomationResult, type DesktopAutomationStatus, type DesktopFlaSequenceManifest,
 } from '../../shared/desktop-automation-api';
 import { z } from 'zod';
-import { ProductionScriptSchema, type ProductionScriptUnit } from '../../shared/structured-script-input';
+import { ProductionSavedSlotSchema, ProductionScriptSchema, type ProductionSavedSlot, type ProductionScriptUnit } from '../../shared/structured-script-input';
 import { ProjectResourceImportChooseResponseSchema, type ProjectResourceImportChooseResponse } from '../../shared/project-resource-import-api';
 import { AssetImportResponseSchema, type AssetImportResponse } from '../../shared/asset-import-api';
 import type { createDesktopFrameObservationJobs } from './desktop-automation-frame-observation';
@@ -19,6 +19,7 @@ import type { createDesktopExportJobs } from './desktop-automation-export';
 import type { createDesktopFlaInspectionJobs } from './desktop-automation-fla';
 import { previewDesktopLibrary, searchDesktopLibrary } from './desktop-automation-library';
 import type { ThumbnailGenerator } from '../services/ThumbnailService';
+import { parseScriptSceneInput } from '../../domain/scene/scriptPerformanceInput';
 import { IPC_CHANNELS } from '../../shared/ipc/channels';
 
 type VideoImportCommand = Extract<DesktopAutomationRendererRequest['command'], { name: 'fla.video.import' }>;
@@ -54,6 +55,7 @@ type ProductionStepReceipt = {
   revision?: number;
   shotIds?: string[];
   shotAliases?: Record<string, string>;
+  slotAliases?: Record<string, ProductionSavedSlot>;
   observationJobId?: string;
   copyJobId?: string;
   dependency?: string;
@@ -304,7 +306,8 @@ export async function startDesktopAutomation(options: {
       ...(job.steps ? { steps: job.steps } : {}), ...(result ? { result } : {}) } };
   }
 
-  function runProduction(target: BrowserWindow, operationId: string, command: ScriptApplyCommand, job: ProductionReceipt, onComplete: (result: DesktopAutomationResult) => void) {
+  function runProduction(target: BrowserWindow, operationId: string, command: ScriptApplyCommand, job: ProductionReceipt, onComplete: (result: DesktopAutomationResult) => void,
+    productionSlotAliases?: DesktopAutomationRendererRequest['productionSlotAliases']) {
     const requestId = randomUUID();
     job.lastRequestId = requestId;
     job.lastExpectedRevision = command.expectedRevision;
@@ -316,7 +319,7 @@ export async function startDesktopAutomation(options: {
     pending.set(requestId, { timer, deadlineMs, senderId: target.webContents.id, onComplete });
     try {
       target.webContents.send(IPC_CHANNELS.DESKTOP_AUTOMATION_REQUEST, {
-        requestId, sessionId, deadlineMs, appVersion: options.appVersion, command, productionOperationId: operationId,
+        requestId, sessionId, deadlineMs, appVersion: options.appVersion, command, productionOperationId: operationId, ...(productionSlotAliases ? { productionSlotAliases } : {}),
       });
     } catch {
       complete(requestId, failure('UNAVAILABLE', 'The desktop editor window closed before dispatch.'));
@@ -327,6 +330,21 @@ export async function startDesktopAutomation(options: {
     const declared = new Map(units.map(unit => [unit.id, unit]));
     if (declared.size !== units.length || units.some(unit => unit.dependsOn?.some(id => !declared.has(id)))) return null;
     for (const unit of units) {
+      if ('script' in unit && (unit.slotReferences?.length || unit.slotAliases)) {
+        const parsed = parseScriptSceneInput(unit.script);
+        const addresses = [...Object.values(unit.slotAliases ?? {}), ...(unit.slotReferences ?? []).map(ref => ref.target)];
+        if (addresses.some(address => {
+          const block = parsed.blocks.find(item => item.index === address.blockIndex);
+          return !block || block.templateName || !(address.kind === 'cast' ? block.cast : block.props)
+            .some(item => item.index === address.index);
+        })) return null;
+        for (const ref of unit.slotReferences ?? []) {
+          const source = declared.get(ref.unitId);
+          if (!unit.dependsOn?.includes(ref.unitId) || !source || !('slotAliases' in source) ||
+            !source.slotAliases || !Object.hasOwn(source.slotAliases, ref.alias) ||
+            source.slotAliases[ref.alias]?.kind !== ref.target.kind) return null;
+        }
+      }
       if (!('observe' in unit)) continue;
       const producer = declared.get(unit.observe.unitId);
       if (!unit.dependsOn?.includes(unit.observe.unitId) || !producer || !('script' in producer) ||
@@ -434,8 +452,19 @@ export async function startDesktopAutomation(options: {
         const producer = observe ? steps.find(entry => entry.id === observe.unitId) : undefined;
         const aliases = producer?.shotAliases;
         const observedShot = observe && aliases && Object.hasOwn(aliases, observe.shotAlias) ? aliases[observe.shotAlias] : undefined;
+        const requiredSlots = ('slotReferences' in unit ? unit.slotReferences ?? [] : []).map(ref => ({
+          ref, saved: steps.find(item => item.id === ref.unitId)?.slotAliases,
+        })).map(({ ref, saved }) => ({ ref, slot: saved && Object.hasOwn(saved, ref.alias) ? saved[ref.alias] : undefined }));
+        const missingSlot = requiredSlots.find(item => !item.slot);
+        if (missingSlot) {
+          outcomes.set(unit.id, 'blocked');
+          steps.push({ id: unit.id, status: 'blocked', dependency: missingSlot.ref.unitId,
+            message: `正式产物未提供别名 ${missingSlot.ref.alias}；没有按名称推测替代对象。` });
+          continue;
+        }
         const dependency = unit.dependsOn?.find(id => outcomes.get(id) !== 'succeeded' &&
-          !(id === observe?.unitId && observedShot && outcomes.get(id) === 'partial'));
+          !(outcomes.get(id) === 'partial' && ((id === observe?.unitId && observedShot) ||
+            requiredSlots.some(item => item.ref.unitId === id))));
         if (dependency) {
           outcomes.set(unit.id, 'blocked');
           steps.push({ id: unit.id, status: 'blocked', dependency });
@@ -478,6 +507,23 @@ export async function startDesktopAutomation(options: {
                 step.detailCount = rows.length;
               }
             }
+            if ('slotAliases' in unit && unit.slotAliases) {
+              const values = z.record(z.string(), ProductionSavedSlotSchema).safeParse(result.data.slotAliases);
+              const resolved = Object.entries(unit.slotAliases).flatMap(([alias, address]) => {
+                const slot = values.success && Object.hasOwn(values.data, alias) ? values.data[alias] : undefined;
+                if (slot && step.shotIds?.includes(slot.shotId) &&
+                  (slot.binding.kind === 'cast') === (address.kind === 'cast')) return [[alias, slot] as const];
+                rows.push({ kind: 'object-alias', alias, blockIndex: address.blockIndex, status: 'unavailable',
+                  message: 'The named slot was not committed with a compatible source.' });
+                return [];
+              });
+              step.slotAliases = Object.fromEntries(resolved);
+              if (resolved.length !== Object.keys(unit.slotAliases).length) {
+                step.status = 'partial';
+                details.set(unit.id, rows);
+                step.detailCount = rows.length;
+              }
+            }
           } else {
             step.status = result.outcomeUnknown ? 'unknown' : 'failed';
             step.code = result.code;
@@ -493,10 +539,21 @@ export async function startDesktopAutomation(options: {
           if (status !== null) advance(index + 1);
         };
         if ('script' in unit) {
+          const scene: NonNullable<ScriptApplyCommand['scene']> = {};
+          for (const { ref, slot } of requiredSlots) {
+            if (!slot) continue;
+            const block = scene[String(ref.target.blockIndex)] ??= {};
+            if (slot.binding.kind === 'cast') {
+              (block.cast ??= {})[String(ref.target.index)] = { characterId: slot.binding.characterId,
+                ...(slot.binding.expressionId ? { expressionId: slot.binding.expressionId } : {}) };
+            } else {
+              (block.props ??= {})[String(ref.target.index)] = slot.binding;
+            }
+          }
           const command: ScriptApplyCommand = { name: 'script.apply', session: job.session,
             expectedRevision: revision, script: unit.script, allowPartialConfirm: unit.allowPartialConfirm,
-            audioByOrdinal: unit.audioByOrdinal };
-          runProduction(target, operationId, command, job, onOutcome);
+            audioByOrdinal: unit.audioByOrdinal, ...(requiredSlots.length ? { scene } : {}) };
+          runProduction(target, operationId, command, job, onOutcome, unit.slotAliases);
         } else if ('saveCopy' in unit) {
           const jobs = options.exportJobs;
           if (!jobs) {

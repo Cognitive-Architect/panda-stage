@@ -13,7 +13,7 @@ import { GenesisCompletionChoiceSchema } from './genesis-completion-api';
 import { GenesisVisualEditSchema } from './genesis-visual-api';
 import { CharacterAppearanceShape } from './character-appearance-api';
 import { GenesisSceneOverridesSchema, GenesisScriptUpdateRequestSchema, GenesisSharedBackgroundSchema } from './genesis-script-api';
-import { DesktopLocalProjectPathSchema, DesktopScriptInputSchema, ProductionScriptSchema, ScriptAudioByOrdinalSchema } from './structured-script-input';
+import { DesktopLocalProjectPathSchema, DesktopScriptInputSchema, ProductionScriptSchema, ProductionSlotAliasesSchema, ScriptAudioByOrdinalSchema } from './structured-script-input';
 import { z } from 'zod';
 import { ProjectResourceImportRecoverySchema, ProjectResourceImportSelectionSchema, ProjectResourceImportReuseChoiceSchema } from './project-resource-import-api';
 import { FlaMediaIdSchema } from './fla-import-api';
@@ -1046,6 +1046,7 @@ export const DesktopAutomationRendererRequestSchema = z.object({
   flaSequence: DesktopFlaSequenceManifestSchema.optional(),
   flaVideoSessionId: z.uuid().optional(),
   productionOperationId: z.uuid().optional(),
+  productionSlotAliases: ProductionSlotAliasesSchema.optional(),
   productionRecoveryRequestId: z.uuid().optional(),
 }).strict();
 

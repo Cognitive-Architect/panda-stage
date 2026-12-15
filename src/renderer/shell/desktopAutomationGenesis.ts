@@ -1,3 +1,4 @@
+import type { ProductionSavedSlot } from '../../shared/structured-script-input';
 import type { GenesisScriptCommitResponse } from '../../shared/genesis-script-api';
 import type { DesktopAutomationRendererRequest, DesktopAutomationResult } from '../../shared/desktop-automation-api';
 import type { GenesisScriptActions } from '../features/shots/GenesisScriptContext';
@@ -98,9 +99,26 @@ async function executeGenesisScript(
       if (!result.ok) return { ok: false, code: 'COMMAND_FAILED', message: result.message,
         ...(result.uncertain ? { outcomeUnknown: true } : {}) };
       const created = new Set(result.createdShotIds);
+      const slotAliases = Object.fromEntries(Object.entries(request.productionSlotAliases ?? {}).flatMap(([alias, address]) => {
+        if (!planned?.ok) return [];
+        const block = planned.plan.blocks.find(item => item.scene.blockIndex === address.blockIndex)?.scene;
+        if (!block?.createdShotId || !created.has(block.createdShotId)) return [];
+        const plannedSlot = (address.kind === 'cast' ? block.cast : block.props).find(item => item.index === address.index);
+        const shot = result.project.shots.find(item => item.id === block.createdShotId);
+        const layer = shot?.layers.find(item => item.id === plannedSlot?.layerId);
+        if (!shot || !layer) return [];
+        const source = layer.source;
+        const binding: ProductionSavedSlot['binding'] | undefined =
+          address.kind === 'cast' && source.kind === 'character' ?
+            { kind: 'cast', characterId: source.characterId, ...(source.expressionId ? { expressionId: source.expressionId } : {}) }
+          : address.kind === 'prop' && source.kind === 'asset' ? { kind: 'image', assetId: source.assetId }
+          : address.kind === 'prop' && source.kind === 'animation' ? { kind: 'animation', animationId: source.animationId }
+          : undefined;
+        return binding ? [[alias, { shotId: shot.id, layerId: layer.id, binding }] as const] : [];
+      }));
       const sharedSceneIds = [...new Set(result.project.shots.flatMap(shot =>
         created.has(shot.id) && shot.sharedSceneLink ? [shot.sharedSceneLink.sharedSceneId] : []))];
-      return { ok: true, data: { command: command.name, ...(sharedSceneIds.length ? { sharedSceneIds } : {}),
+      return { ok: true, data: { command: command.name, ...(request.productionSlotAliases ? { slotAliases } : {}), ...(sharedSceneIds.length ? { sharedSceneIds } : {}),
         ...(planned?.ok ? planned.update ? { update: planned.update } : summarizeScriptPlan(planned.plan, command.includeBindings ? before.project : undefined) : {}),
         firstShotId: result.firstShotId, createdShotIds: result.createdShotIds,
         ...(result.changedShotIds ? { changedShotIds: result.changedShotIds } : {}), changed: result.changed !== false, revision: result.savedRevision, dirty: result.changed === false ? before.dirty : false } };

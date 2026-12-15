@@ -1020,7 +1020,7 @@ it('resolves a forward-declared Shot alias into a formal observation only after 
   } finally { close(); editor.clear(); }
 });
 
-it('delivers a native copy from a dependent production unit without another source write', async () => {
+it('binds dependent production slots by committed IDs and delivers a native copy without another source write', async () => {
   const { directory, root, editor, projects, autosave, scripts, sync } = await harness(undefined, false, editorProjectStore);
   const controller = new GenesisActorCreationController(editor);
   const actions = {
@@ -1057,10 +1057,17 @@ it('delivers a native copy from a dependent production unit without another sour
     const session = { sessionId: (await run('session.info')).data.sessionId, projectId: before.project.id,
       instanceId: editor.getProjectInstanceId() };
     const receipt = { session, operationId: randomUUID() };
-    const args = { ...receipt, expectedRevision: before.revision, script: { units: [
-      { id: 'handoff', dependsOn: ['stage'], saveCopy: { parentDirectory: directory, projectName: '交付副本' } },
-      { id: 'stage', script: '镜头：已保存镜头' },
-    ] } };
+    const lead = { kind: 'cast', blockIndex: 1, index: 0 }, chair = { kind: 'prop', blockIndex: 1, index: 0 };
+    const follow = { id: 'next', dependsOn: ['stage'], script: '镜头：续集镜头\n出场：新称呼\n道具：另一张凳',
+      slotReferences: [{ target: lead, unitId: 'stage', alias: 'lead' }, { target: chair, unitId: 'stage', alias: 'stool' }] };
+    const stage = { id: 'stage', script: '镜头：已保存镜头\n出场：李四[整图]\n道具：圆凳',
+      slotAliases: { lead, stool: chair } };
+    const handoff = { id: 'handoff', dependsOn: ['next'], saveCopy: { parentDirectory: directory, projectName: '交付副本' } };
+    const args = { ...receipt, expectedRevision: before.revision, script: { units: [handoff, follow, stage] } };
+    await expect(run('production.submit', { ...args, script: { units: [{ ...follow,
+      slotReferences: [{ target: lead, unitId: 'stage', alias: 'stool' }] }, stage] } }))
+      .rejects.toMatchObject({ stdout: expect.stringContaining('INVALID_REQUEST') });
+    expect(editor.getSnapshot()).toBe(before);
     await run('production.submit', args);
     let status = await run('production.status', receipt);
     for (let attempt = 0; attempt < 8 && status.data.status === 'running'; attempt++) {
@@ -1068,17 +1075,27 @@ it('delivers a native copy from a dependent production unit without another sour
       status = await run('production.status', receipt);
     }
     expect(status).toMatchObject({ ok: true, data: { status: 'completed', steps: [
-      { id: 'stage', status: 'succeeded', revision: before.revision + 1 },
-      { id: 'handoff', status: 'succeeded', revision: before.revision + 1, copyJobId: expect.any(String), detailCount: 1 },
+      { id: 'stage', status: 'succeeded', revision: before.revision + 1, slotAliases: {
+        lead: { binding: { kind: 'cast', characterId: expect.any(String) } },
+        stool: { binding: { kind: 'image', assetId: expect.any(String) } },
+      } },
+      { id: 'next', status: 'succeeded', revision: before.revision + 2 },
+      { id: 'handoff', status: 'succeeded', revision: before.revision + 2, copyJobId: expect.any(String), detailCount: 1 },
     ] } });
     const detail = await run('production.status', { ...receipt, unit: { id: 'handoff' } });
     expect(detail.data.items).toEqual([expect.objectContaining({ kind: 'project-copy',
       projectRoot: path.join(directory, '交付副本.pandastage'), assetCount: expect.any(Number) })]);
     const copy = await projects.openReadOnly(detail.data.items[0].projectRoot);
     expect(copy.project.id).not.toBe(session.projectId);
-    expect(copy.project.shots.map(shot => shot.name)).toContain('已保存镜头');
+    const sequel = copy.project.shots.find(shot => shot.name === '续集镜头')!;
+    const resolved = status.data.steps[0].slotAliases;
+    expect(sequel.layers).toEqual(expect.arrayContaining([
+      expect.objectContaining({ source: expect.objectContaining({ kind: 'character', characterId: resolved.lead.binding.characterId }) }),
+      expect.objectContaining({ source: expect.objectContaining({ kind: 'asset', assetId: resolved.stool.binding.assetId }) }),
+    ]));
+    expect(sequel.layers.some(layer => layer.id === resolved.lead.layerId || layer.id === resolved.stool.layerId)).toBe(false);
     expect(editor.getSnapshot()!.project.id).toBe(session.projectId);
-    expect(editor.history.getSnapshot().undoCount).toBe(1);
+    expect(editor.history.getSnapshot().undoCount).toBe(2);
     await expect(run('production.submit', args)).resolves.toMatchObject({
       ok: true, data: { status: 'completed', steps: status.data.steps },
     });

@@ -150,6 +150,25 @@ export const ScriptAudioByOrdinalSchema = z.record(z.string().regex(/^\d+$/u), z
   sourceStartMs: z.number().int().nonnegative().optional(),
   sourceEndMs: z.number().int().nonnegative().optional(),
 }));
+const ProductionSlotAddress = z.strictObject({
+  blockIndex: z.number().int().min(1).max(64), kind: z.enum(['cast', 'prop']),
+  index: z.number().int().min(0).max(31),
+});
+export const ProductionSlotAliasesSchema = z.record(key, ProductionSlotAddress)
+  .refine(entries => Object.keys(entries).length <= 32, 'Declare at most 32 object aliases.');
+const ProductionSlotReferencesSchema = z.array(z.strictObject({
+  target: ProductionSlotAddress, unitId: key, alias: key,
+})).min(1).max(32).refine(entries => new Set(entries.map(({ target }) =>
+  `${target.blockIndex}:${target.kind}:${target.index}`)).size === entries.length, 'Bind each destination slot at most once.');
+export const ProductionSavedSlotSchema = z.strictObject({
+  shotId: z.uuid(), layerId: z.uuid(),
+  binding: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('cast'), characterId: z.uuid(), expressionId: z.uuid().optional() }),
+    z.strictObject({ kind: z.literal('image'), assetId: z.uuid() }),
+    z.strictObject({ kind: z.literal('animation'), animationId: z.uuid() }),
+  ]),
+});
+export type ProductionSavedSlot = z.infer<typeof ProductionSavedSlotSchema>;
 const productionUnitIdentity = { id: key, dependsOn: z.array(key).max(31).optional() };
 const ProductionUnit = z.union([
   z.strictObject({
@@ -157,6 +176,8 @@ const ProductionUnit = z.union([
     script: DesktopScriptInputSchema,
     allowPartialConfirm: z.boolean().optional(),
     audioByOrdinal: ScriptAudioByOrdinalSchema.optional(),
+    slotAliases: ProductionSlotAliasesSchema.optional(),
+    slotReferences: ProductionSlotReferencesSchema.optional(),
     shotAliases: z.record(key, z.number().int().min(1).max(64))
       .refine(entries => Object.keys(entries).length <= 32, 'Declare at most 32 Shot aliases.').optional(),
   }),
