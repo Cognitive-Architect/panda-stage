@@ -23,7 +23,7 @@ const maxReceipts = 12;
 const ok = (data: Record<string, unknown>): DesktopAutomationResult => ({ ok: true, data });
 const fail = (code: Extract<DesktopAutomationResult, { ok: false }>['code'], message: string): DesktopAutomationResult => ({ ok: false, code, message });
 
-type ObservationCommand = DesktopFrameObservationCommand & { region?: ExportObservationRegion; compareToJobId?: string };
+type ObservationCommand = DesktopFrameObservationCommand;
 type Samples = ObservationCommand['samples'];
 type Marker = 'opening' | 'closing' | 'dialogue-start' | 'dialogue-end' | 'event-start' | 'event-end' | 'camera-key' | 'spacing';
 type Milestone = { timeMs: number; reasons: Marker[] };
@@ -108,11 +108,48 @@ function evaluateSample(project: Project, shot: Shot, timeMs: number,
         const { id: layerId, x, y, scaleX, scaleY, rotationDeg, opacity, visible, assetId, flipX, currentExpressionId, characterBonePose, control } = layer;
         return { layerId, x, y, scaleX, scaleY, rotationDeg, opacity, visible, assetId, flipX,
           expressionId: currentExpressionId ?? null, world: evaluatedLayerWorldMatrix(layer), control: control === true,
+          cameraSpace: layer.effectiveCameraSpace ?? 'world',
           ...(characterBonePose && { boneCount: characterBonePose.length,
             bones: characterBonePose.slice(0, 32).map(({ boneId, values, world }) => ({ boneId, values, world })),
             bonesTruncated: characterBonePose.length > 32 }) };
       }),
     },
+  };
+}
+
+function readGeometry(project: Project, shot: Shot, times: readonly number[], cmd: ObservationCommand) {
+  const cameraAt = prepareShotCamera(project, shot, cmd.cameraMode ?? 'static');
+  const selected = cmd.layerIds ? new Set(cmd.layerIds) : undefined;
+  const samples = times.map(time => evaluateSample(project, shot, time, cameraAt, selected));
+  const layerIds = new Set(samples.flatMap(sample => sample.state.layers.map(layer => layer.layerId)));
+  return {
+    source: 'formal-evaluation',
+    pixelCapture: false,
+    samples: samples.map(({ frameIndex, shotTimeMs, evaluatedTimeMs }) => ({ frameIndex, shotTimeMs, evaluatedTimeMs })),
+    camera: samples.map(sample => sample.state.camera ?? {
+      centerX: project.width / 2, centerY: project.height / 2, zoom: 1, rotationDeg: 0,
+    }),
+    layersTruncated: layerIds.size > 24 || samples.some(sample => sample.state.truncated),
+    tracks: [...layerIds].slice(0, 24).map(layerId => {
+      const layers = samples.map(sample => sample.state.layers.find(layer => layer.layerId === layerId));
+      const boneIds = new Set(layers.flatMap(layer => layer?.bones?.map(bone => bone.boneId) ?? []));
+      return {
+        layerId,
+        anchors: layers.map(layer => layer ? {
+          x: layer.world.tx, y: layer.world.ty, space: layer.cameraSpace === 'screen' ? 'stage-screen' : 'stage-world',
+          visible: layer.visible && !layer.control,
+        } : null),
+        // Bone origins reported by formal evaluation are in Character space, not screen pixels or tips.
+        boneSpace: 'character',
+        bonesTruncated: boneIds.size > 32 || layers.some(layer => layer?.bonesTruncated),
+        bones: [...boneIds].slice(0, 32).map(boneId => ({
+          boneId, anchors: layers.map(layer => {
+            const bone = layer?.bones?.find(bone => bone.boneId === boneId);
+            return bone ? { x: bone.world.tx, y: bone.world.ty } : null;
+          }),
+        })),
+      };
+    }),
   };
 }
 
@@ -127,6 +164,7 @@ type Job = {
   shotId: string; count: number; milestones?: Milestone[]; status: 'running' | 'completed' | 'failed' | 'cancelled';
   cancelling: boolean; completion?: Promise<void>; nativeJobId?: string; snapshotId?: string; issues?: ExportPreparationIssue[];
   outputPath?: string; frames?: ObservedFrame[];
+  geometry?: ReturnType<typeof readGeometry>;
   comparison?: { jobId: string; snapshotId: string; revision: number; frames: PairedFrame[] };
   renderSettings: ExportOutputConfiguration; region?: ExportObservationRegion; error?: string; owned?: OwnedFrames; parent?: string; parentIdentity?: BigIntStats; expiry?: ReturnType<typeof setTimeout>;
 };
@@ -206,11 +244,13 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       cancelling: job.cancelling && job.status === 'running', projectId: job.projectId, revision: job.revision,
       instanceId: job.instanceId, shotId: job.shotId, snapshotId: job.snapshotId,
       nativeJobId: job.nativeJobId, totalFrames: job.count, completedFrames: native?.completedFrames ?? (job.status === 'completed' ? job.count : 0),
-      renderSettings: job.renderSettings, issues: job.issues, error: job.error,
+      ...(!job.geometry && { renderSettings: job.renderSettings }), issues: job.issues, error: job.error,
       ...(job.region ? { captureRegion: { space: 'output-pixels', ...job.region } } : {}),
       ...(job.milestones ? { milestones: job.milestones } : {}),
       diagnostics: native?.diagnostics, deliveryWarnings: native?.deliveryWarnings,
-      ...(job.status === 'completed' && { outputPath: job.outputPath, frames: job.frames, temporary: true, retentionMs, maxReceipts,
+      ...(job.status === 'completed' && {
+        ...(job.geometry ? { delivery: 'geometry', geometry: job.geometry } : { outputPath: job.outputPath, frames: job.frames }),
+        temporary: true, retentionMs, maxReceipts,
         ...(comparison && { comparison }),
       }),
     };
@@ -342,7 +382,13 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       const existing = jobs.get(cmd.jobId);
       if (existing) return existing.signature === signature ? ok(describe(existing))
         : fail('INVALID_REQUEST', 'This jobId is already assigned to a different observation.');
-      if (active || exporter.getActiveJobId()) return fail('UNAVAILABLE', 'The formal renderer is busy. Try again when the active task has settled.');
+      const geometryOnly = cmd.delivery === 'geometry';
+      if (geometryOnly && (cmd.region || cmd.output || cmd.compareToJobId)) {
+        return fail('INVALID_REQUEST', 'Geometry observation has no pixels, output settings, crop, or image comparison.');
+      }
+      if (!geometryOnly && (active || exporter.getActiveJobId())) {
+        return fail('UNAVAILABLE', 'The formal renderer is busy. Try again when the active task has settled.');
+      }
       const snapshot = getSnapshot(projectRoot);
       if (!snapshot || snapshot.project.id !== cmd.session.projectId || snapshot.openInstanceId !== cmd.session.instanceId) {
         return fail('STALE_SESSION', 'The Main observation snapshot is not available for this Project.');
@@ -373,11 +419,11 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       const comparisonKey = JSON.stringify([cmd.session.projectId, cmd.session.instanceId, cmd.shotId, times,
         cmd.cameraMode ?? 'static', renderSettings, region, cmd.layerIds ? [...cmd.layerIds].sort() : undefined]);
       const prior = cmd.compareToJobId ? jobs.get(cmd.compareToJobId) : undefined;
-      if (cmd.compareToJobId && (prior?.status !== 'completed' || prior.comparisonKey !== comparisonKey)) {
+      if (cmd.compareToJobId && (prior?.status !== 'completed' || !prior.frames?.length || prior.comparisonKey !== comparisonKey)) {
         return fail('INVALID_REQUEST', 'Comparison requires a retained completed observation on the same Project, Shot, samples, and capture settings.');
       }
       while (jobs.size >= maxReceipts) {
-        const oldest = [...jobs.values()].find(job => job !== prior);
+        const oldest = [...jobs.values()].find(job => job !== prior && job.status !== 'running');
         if (!oldest) break;
         retire(oldest);
       }
@@ -386,9 +432,19 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         revision: snapshot.revision, shotId: cmd.shotId, count: times.length, milestones, status: 'running', cancelling: false,
         region: cmd.region, renderSettings,
       };
-      jobs.set(job.id, job);
-      active = job;
-      job.completion = run(job, projectRoot, snapshot, cmd, times, prior);
+      if (geometryOnly) {
+        try { job.geometry = readGeometry(snapshot.project, shot, times, cmd); }
+        catch { return fail('COMMAND_FAILED', 'Formal trajectory evaluation could not be completed.'); }
+        job.status = 'completed';
+        jobs.set(job.id, job);
+        job.completion = Promise.resolve();
+        job.expiry = setTimeout(() => retire(job), retentionMs);
+        job.expiry.unref();
+      } else {
+        jobs.set(job.id, job);
+        active = job;
+        job.completion = run(job, projectRoot, snapshot, cmd, times, prior);
+      }
       return ok(describe(job));
     },
     inspect(cmd: JobCommand): DesktopAutomationResult {

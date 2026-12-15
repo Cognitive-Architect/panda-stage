@@ -34,14 +34,21 @@ async function fixture(run: (setup: {
   releaseJob: ReturnType<typeof vi.fn<(id: string) => void>>;
   result(targetJobId?: string): Promise<Record<string, unknown>>;
   moveControl(x: number): void;
-}) => Promise<void>, authored = false) {
+}) => Promise<void>, authored = false, animated = false) {
   const root = await mkdtemp(path.join(tmpdir(), 'panda-observe-test-'));
   const base = buildProject();
   const original = { ...base.shots[0]!, backgroundLayerId: null, layers: [] };
   const control = {
     ...base.shots[0]!.layers[1]!, id: controlId, source: { kind: 'control' as const }, x: 120, y: 90, zIndex: 0,
   };
-  const second = { ...original, id: secondShotId, layers: [control] };
+  const second = { ...original, id: secondShotId, layers: [control], ...(animated ? {
+    camera: { mode: 'manual', keys: [
+      { timeMs: 0, centerX: 960, centerY: 540, zoom: 1.5, rotationDeg: 0, interpolationToNext: 'linear' },
+      { timeMs: 1000, centerX: 1160, centerY: 540, zoom: 1.5, rotationDeg: 0, interpolationToNext: 'linear' },
+    ] },
+    timelineEvents: [{ id: '10000000-0000-4000-8000-000000000118', type: 'move', layerId: controlId,
+      startMs: 0, endMs: 1500, from: { x: 120, y: 90 }, to: { x: 270, y: 90 }, easing: 'linear' }],
+  } : {}) };
   let project = ProjectSchema.parse({ ...base, assets: [], characters: [], voiceProfiles: [], shots: [original, second] });
   if (authored) project = new DialogueService().createManyTimed(project, { shotId: secondShotId, lines: [{
     text: '开始。', speakerType: 'narrator', startMs: 500, endMs: 1000, durationMode: 'manual',
@@ -261,6 +268,33 @@ describe('formal desktop frame observation', () => {
       expect(receipt).toMatchObject({ comparison: { priorRetained: true, frames: [{ beforePath: null }, { beforePath: null }] } });
       expect(await readFile(foreign, 'utf8')).toBe('replacement folder');
     });
+  });
+
+  it('returns changing formal layer and camera trajectories without pixels while a PNG job owns the renderer', async () => {
+    await fixture(async ({ request, root, observation, result, loads }) => {
+      const { output, ...sampleRequest } = request;
+      const geometry = { ...sampleRequest, jobId: secondJobId, delivery: 'geometry' as const,
+        samples: { kind: 'times' as const, timesMs: [0, 1000] } };
+      expect(DesktopAutomationSocketCommandSchema.safeParse(geometry).success).toBe(true);
+      expect(observation.request({ ...geometry, output }, root)).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+      expect(observation.request({ ...geometry, expectedRevision: 7 }, root)).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+      expect(await readdir(root)).toEqual([]);
+      expect(observation.request(request, root).ok).toBe(true);
+      const receipt = data(observation.request(geometry, root));
+      expect(receipt).toMatchObject({
+        delivery: 'geometry', completedFrames: 2, status: 'completed', revision: 8,
+        geometry: { pixelCapture: false, source: 'formal-evaluation',
+          samples: [{ shotTimeMs: 0 }, { shotTimeMs: 1000 }], camera: [{ centerX: 960 }, { centerX: 1160 }],
+          tracks: [{ layerId: controlId, anchors: [{ x: 120, y: 90 }, { x: 220, y: 90 }], bones: [] }],
+        },
+      });
+      expect(receipt).not.toHaveProperty('outputPath');
+      expect(receipt).not.toHaveProperty('frames');
+      expect(receipt).not.toHaveProperty('renderSettings');
+      expect(data(observation.inspect({ name: 'job.status', jobId: secondJobId }))).toEqual(receipt);
+      expect((await result()).status).toBe('completed');
+      expect(loads).toHaveLength(1);
+    }, false, true);
   });
 
   it('turns authored milestones into bounded actual render requests and reasons', async () => {

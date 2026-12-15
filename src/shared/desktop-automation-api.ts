@@ -327,6 +327,7 @@ export const DesktopFrameObservationCommandSchema = z.strictObject({
     transparent: z.boolean().optional() }).refine(({ width, height }) => width * height <= 32 * 1024 * 1024,
     'Observation output exceeds the pixel budget.').optional(),
   region: ExportObservationRegionSchema.optional(), compareToJobId: z.uuid().optional(),
+  delivery: z.enum(['png', 'geometry']).optional(),
   cameraMode: z.enum(['static', 'speaker-focus']).optional(),
   layerIds: z.array(z.uuid()).min(1).max(24).optional(),
 });
