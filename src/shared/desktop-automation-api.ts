@@ -45,6 +45,7 @@ import {
   DesktopC02ConfigOperationSchema,
   DesktopC02ControllerOperationSchema,
   DesktopC02SharedSceneOperationSchema,
+  DesktopSharedSceneImpactOperationSchema,
   DesktopC02SkinOperationSchema,
   DesktopC02TimelineOperationSchema,
 } from './desktop-automation-c02';
@@ -161,6 +162,9 @@ const QueryTargetSchema = z.discriminatedUnion('kind', [
     exportSupport: z.strictObject({ kind: z.enum(['video', 'images']),
       cameraMode: ExportPreparationCameraModeSchema.optional() }).optional(),
   }).refine(target => !target.expectedVisible || target.shotId !== undefined, 'Expected visibility requires an explicit Shot.'),
+  z.strictObject({ kind: z.literal('production-impact'), operation: DesktopSharedSceneImpactOperationSchema,
+    offset: TimeMsSchema.max(100_000).optional(), limit: z.number().int().min(1).max(50).optional(),
+    frameBudget: z.number().int().min(0).max(24).optional() }),
   z.strictObject({ kind: z.literal('production-context'), sections: ProductionContextSections.optional(),
     incremental: z.strictObject({ since: z.uuid().optional() }).optional() }),
   z.strictObject({ kind: z.literal('production-needs'), script: DesktopScriptInputSchema,

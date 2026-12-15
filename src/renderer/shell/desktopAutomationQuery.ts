@@ -1,3 +1,4 @@
+import { updateSharedSceneDefaultCamera, updateSharedSceneMember } from '../../domain/services/SharedSceneService';
 import { inspectProductionCheck } from '../../domain/scene/productionCheck';
 import { readDesktopActionRecipe } from './desktopAutomationReusableResource';
 import { dialogueAnchorTargetTimes } from '../../domain/models/dialogueAnchor';
@@ -215,6 +216,40 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
         mediaFilesChecked: false, visualFramesChecked: false,
         ...projectPage(findings.filter(item => !target.severity || item.severity === target.severity), target,
           item => `${item.code} ${item.message} ${item.shotId ?? ''} ${item.targetId ?? ''}`, item => item) });
+    }
+    case 'production-impact': {
+      const { operation, frameBudget = 8 } = target;
+      if (!project.sharedScenes?.some(scene => scene.id === operation.sharedSceneId &&
+        (operation.kind === 'update-camera' || scene.members.some(item => item.memberId === operation.memberId)))) {
+        return { ok: false, code: 'NOT_FOUND', message: 'The shared scene or member no longer exists.' };
+      }
+      try {
+        const candidate = operation.kind === 'update-camera'
+          ? updateSharedSceneDefaultCamera(project, operation.sharedSceneId, operation.defaultCamera)
+          : updateSharedSceneMember(project, operation.sharedSceneId, operation.memberId, operation.patch);
+        const linked = new Set(candidate.affectedShotIds);
+        const affected = candidate.project.shots.flatMap((after, index) => {
+          if (!linked.has(after.id)) return [];
+          const before = project.shots[index]!;
+          // The materializer can return a fresh object for unchanged inherited
+          // properties: compare authored values, not allocation identities.
+          const beforeLayers = new Map(before.layers.map(layer => [layer.id, layer]));
+          const layerIds = after.layers.filter(layer =>
+            JSON.stringify(layer) !== JSON.stringify(beforeLayers.get(layer.id))).map(layer => layer.id);
+          const cameraChanged = JSON.stringify(after.camera) !== JSON.stringify(before.camera);
+          return layerIds.length || cameraChanged ? [{ shotId: after.id, name: after.name, layerIds, cameraChanged }] : [];
+        });
+        const sampled = new Set(affected.slice(0, frameBudget).map(shot => shot.shotId));
+        return ok({ previewOnly: true, visualFramesChecked: false, operation, frameBudget,
+          unplannedCount: Math.max(0, affected.length - frameBudget),
+          ...projectPage(affected, target, shot => shot.name, shot => ({
+            ...shot, ...(sampled.has(shot.shotId) ? { frameIndexes: [0] } : {}),
+          })),
+        });
+      } catch (error) {
+        return { ok: false, code: 'COMMAND_FAILED',
+          message: error instanceof Error ? error.message : 'Could not preview shared scene propagation.' };
+      }
     }
     case 'production-needs': {
       const { needs, parseIssues, unresolvedTemplates } = inspectProductionSceneNeeds(project, target.script, target.scene,

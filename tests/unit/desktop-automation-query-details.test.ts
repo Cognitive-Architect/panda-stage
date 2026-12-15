@@ -1,3 +1,4 @@
+import { extractSharedSceneFromShot, updateSharedSceneMember } from '../../src/domain/services/SharedSceneService';
 import { inspectProductionCheck } from '../../src/domain/scene/productionCheck';
 import { afterEach, expect, it } from 'vitest';
 import { CharacterBoneService, CharacterService, DialogueService, ProjectSchema, ShotService } from '../../src/domain';
@@ -302,4 +303,37 @@ it('checks explicit authored visibility separately from export support and leave
   expect(query({ ...check, expectedVisible: { timeMs: project.shots[0]!.durationMs, layerIds: [IDS.layerAsset] } }))
     .toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
   expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+});
+
+it('previews truly affected shared-scene Shots and stays within the observation budget', () => {
+  const extracted = extractSharedSceneFromShot(buildProject(), IDS.shot, {
+    name: '街景', layerIds: [IDS.layerBg],
+  });
+  const linked = new ShotService().duplicate(extracted.project, IDS.shot, { preserveSharedSceneLink: true });
+  const twice = new ShotService().duplicate(linked, IDS.shot, { preserveSharedSceneLink: true });
+  const [first, follow, local] = twice.shots;
+  const member = extracted.sharedScene.members[0]!;
+  const project = ProjectSchema.parse({ ...twice, shots: [
+    first, follow, { ...local, sharedSceneLink: { ...local!.sharedSceneLink!,
+      memberOverrides: { [member.memberId]: ['transform'] },
+    } },
+  ] });
+  editorProjectStore.open('C:/example/impact.pandastage', project);
+  const before = editorProjectStore.getSnapshot()!;
+  const op = { kind: 'update-member', sharedSceneId: extracted.sharedScene.id, memberId: member.memberId, patch: { x: 711 } };
+  expect(query({ kind: 'production-impact', operation: op, frameBudget: 1 })).toMatchObject({ ok: true, data: {
+    revision: before.revision, previewOnly: true, visualFramesChecked: false, total: 2, unplannedCount: 1,
+    items: [{ shotId: first!.id, layerIds: [IDS.layerBg], cameraChanged: false, frameIndexes: [0] },
+      { shotId: follow!.id, cameraChanged: false }],
+  } });
+  const later = query({ kind: 'production-impact', operation: op, frameBudget: 1, offset: 1, limit: 1 });
+  if (!later.ok) throw Error(later.message);
+  expect(later.data.items).toMatchObject([{ shotId: follow!.id }]);
+  expect(later.data.items).not.toHaveProperty('0.frameIndexes');
+  expect(query({ kind: 'production-impact', operation: { ...op, patch: { x: member.x } } })).toMatchObject({
+    ok: true, data: { total: 0, unplannedCount: 0 },
+  });
+  expect(editorProjectStore.getSnapshot()).toBe(before);
+  const after = updateSharedSceneMember(project, extracted.sharedScene.id, member.memberId, op.patch).project;
+  expect(after.shots.map(shot => shot.layers.find(layer => layer.id === shot.backgroundLayerId)?.x)).toEqual([711, 711, member.x]);
 });
