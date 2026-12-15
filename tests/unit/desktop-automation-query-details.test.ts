@@ -186,3 +186,23 @@ it('returns task-scoped context from one snapshot, independently paging and repo
   expect(editorProjectStore.getSnapshot()).toBe(before);
   expect(shotStore.getCurrentShotId()).toBe(navigation);
 });
+
+
+it('unifies declared needs across shots while preserving project matches and external gaps', () => {
+  editorProjectStore.open('C:/example/needs.pandastage', buildProject());
+  const snapshot = editorProjectStore.getSnapshot();
+  const result = query({ kind: 'production-needs', script: { version: 1, shots: [
+    { name: '第一场', cast: [{ name: '熊猫' }], props: ['旧木箱'] },
+    { name: '第二场', cast: [{ name: '熊猫' }], props: ['旧木箱'] },
+    { name: '跳过', props: ['未选'] },
+  ] }, scene: { 3: { included: false } } });
+  expect(result).toMatchObject({ ok: true, data: { total: 2, items: [
+    { kind: 'cast', name: '熊猫', status: 'matched', selected: { characterId: IDS.character },
+      occurrences: [{ blockIndex: 1, index: 0 }, { blockIndex: 2, index: 0 }] },
+    { kind: 'prop', name: '旧木箱', status: 'missing', selected: null, externalSearch: { search: '旧木箱' },
+      occurrences: [{ blockIndex: 1, index: 0 }, { blockIndex: 2, index: 0 }] },
+  ] } });
+  if (!result.ok) throw Error(result.message);
+  expect((result.data.items as unknown[])[0]).not.toHaveProperty('externalSearch');
+  expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+});

@@ -160,6 +160,8 @@ const ProductionContextSections = z.strictObject({
 });
 const QueryTargetSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('production-context'), sections: ProductionContextSections.optional() }),
+  z.strictObject({ kind: z.literal('production-needs'), script: DesktopScriptInputSchema,
+    scene: GenesisSceneOverridesSchema.optional(), ...QueryPage }),
   z.strictObject({ kind: z.literal('project') }),
   z.strictObject({ kind: z.enum(['shot-templates', 'animation-segments']), ...QueryPage }),
   z.strictObject({ kind: z.literal('action-recipes'), ...QueryPage }),

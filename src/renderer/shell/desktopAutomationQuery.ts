@@ -14,6 +14,7 @@ import type { Asset } from '../../domain/models/asset';
 import { scanAssetReferences, scanCharacterReferences } from '../../domain/validators/referenceScanner';
 import { sameAnimationTarget } from '../../domain/models/animationCore';
 import { DEFAULT_EXPORT_PREFERENCES } from '../../domain/models/exportPreferences';
+import { inspectProductionSceneNeeds } from '../../domain/scene/productionSceneNeeds';
 import { prepareShotCamera } from '../../domain/shot-camera';
 import type { DesktopAutomationRendererRequest, DesktopAutomationResult } from '../../shared/desktop-automation-api';
 import { editorProjectStore, type EditorProjectSnapshot } from '../stores/EditorProjectStore';
@@ -164,6 +165,11 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
   const identity = { session: { sessionId, projectId: project.id, instanceId }, revision, dirty };
   const ok = (data: Record<string, unknown>): DesktopAutomationResult => ({ ok: true, data: { ...identity, ...data } });
   switch (target.kind) {
+    case 'production-needs': {
+      const { needs, parseIssues, unresolvedTemplates } = inspectProductionSceneNeeds(project, target.script, target.scene);
+      return ok({ parseIssues, unresolvedTemplates,
+        ...projectPage(needs, target, need => need.name ?? '', need => need) });
+    }
     case 'production-context': {
       const { shots, characters, assets, layers, dialogues, events } = target.sections ?? { shots: {} };
       const reads = [
