@@ -1467,7 +1467,22 @@ export async function startDesktopAutomation(options: {
           void directorReviews.get(command.session.projectId, scope.root, command.action.reviewId).then(receipt => {
             if (socket.destroyed) return;
             if (command.action.kind === 'detail') {
-              reply({ ok: true, data: { receipt, observationStatus: 'not-retained' } });
+              const comparisonJobId = command.action.comparisonJobId;
+              const comparison = comparisonJobId && receipt.capture?.sessionId === sessionId
+                ? options.frameObservation?.reviewComparison(comparisonJobId, {
+                  projectId: command.session.projectId,
+                  instanceId: receipt.capture.instanceId,
+                  beforeRevision: receipt.capture.beforeRevision,
+                  afterRevision: receipt.capture.afterRevision,
+                  shotIds: receipt.changes.flatMap(change => {
+                    const shot = change.path[1];
+                    return shot && 'id' in shot ? [shot.id] : [];
+                  }),
+                }) : undefined;
+              reply({ ok: true, data: { receipt,
+                observationStatus: comparison?.status ?? (comparisonJobId ? 'unavailable' : 'not-retained'),
+                ...(comparison ? { comparison } : {}),
+              } });
             } else dispatch(readyWindow, command, DESKTOP_AUTOMATION_TIMEOUT_MS, undefined, undefined, undefined, receipt);
           }, () => reply(failure('NOT_FOUND', 'No readable review receipt belongs to this Project and root.')));
         });
@@ -1481,6 +1496,7 @@ export async function startDesktopAutomation(options: {
         readObservationScope(readyWindow, command.session, command.action.expectedRevision, scope => {
           if (!scope.ok) { reply(scope); return; }
           if (socket.destroyed) return;
+          const beforeRevision = command.action.expectedRevision;
           dispatch(readyWindow, command, DESKTOP_AUTOMATION_TIMEOUT_MS, async result => {
             if (!result.ok) return result;
             const { directorReceipt, ...data } = result.data;
@@ -1488,7 +1504,10 @@ export async function startDesktopAutomation(options: {
             const verified = DirectorReceiptSchema.safeParse(directorReceipt);
             if (verified.success) {
               try {
-                await directorReviews.save(command.session.projectId, scope.root, verified.data);
+                const withCapture = DirectorReceiptSchema.parse({ ...verified.data, capture: {
+                  sessionId, instanceId: command.session.instanceId, beforeRevision, afterRevision: data.revision,
+                } });
+                await directorReviews.save(command.session.projectId, scope.root, withCapture);
                 return { ok: true, data: { ...data, directorReviewId: verified.data.id, directorReviewStatus: 'recorded' } };
               } catch { /* The Editor already committed; do not report it as a failed write. */ }
             }

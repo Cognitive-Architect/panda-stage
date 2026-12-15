@@ -122,7 +122,12 @@ it('uses an authenticated receipt to reverse one of three units after a native P
     const state = await getState();
     const details = (await run('director.review', { session: state.session, expectedRevision: state.revision,
       action: { kind: 'detail', reviewId: chosen.directorReviewId } })).data;
-    expect(details).toMatchObject({ receipt: { shotIds: [third.id], title: '意见 2' }, observationStatus: 'not-retained' });
+    expect(details).toMatchObject({ receipt: { shotIds: [third.id], title: '意见 2',
+      capture: { sessionId: state.session.sessionId, beforeRevision: expect.any(Number), afterRevision: chosen.revision },
+    }, observationStatus: 'not-retained' });
+    const withoutComparison = (await run('director.review', { session: state.session, expectedRevision: state.revision,
+      action: { kind: 'detail', reviewId: chosen.directorReviewId, comparisonJobId: randomUUID() } })).data;
+    expect(withoutComparison).toMatchObject({ observationStatus: 'unavailable' });
     expect(trackValue()).toBe(400);
     const reversed = (await run('director.review', { session: state.session, expectedRevision: state.revision,
       action: { kind: 'reverse', reviewId: chosen.directorReviewId } })).data;

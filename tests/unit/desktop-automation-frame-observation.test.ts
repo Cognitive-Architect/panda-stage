@@ -217,8 +217,20 @@ describe('formal desktop frame observation', () => {
         };
         const inspect = () => data(observation.inspect({ name: 'job.status', jobId: secondJobId }));
         expect(paths(initial)).toEqual([true, before.map(frame => frame.path)]);
+        const scope = { projectId: request.session.projectId, instanceId: request.session.instanceId,
+          beforeRevision: 8, afterRevision: 9, shotIds: [request.shotId] };
+        const review = () => observation.reviewComparison(secondJobId, scope);
+        expect(review()).toMatchObject({ status: 'available', shotId: request.shotId });
+        expect(observation.reviewComparison(secondJobId, { ...scope, beforeRevision: 7 })).toBeUndefined();
+        expect(observation.reviewComparison(secondJobId, { ...scope, shotIds: [] })).toBeUndefined();
         await unlink(before[0]!.path);
         expect(paths(inspect())).toEqual([true, [null, before[1]!.path]]);
+        expect(review()?.status).toBe('partial');
+        const after = initial.frames as Array<{ path: string }>;
+        await unlink(after[1]!.path);
+        expect(review()).toMatchObject({ status: 'unavailable', frames: [
+          { beforePath: null, afterPath: after[0]!.path }, { beforePath: before[1]!.path, afterPath: null },
+        ] });
         await unlink(before[1]!.path);
         await writeFile(before[1]!.path, 'not an owned frame');
         expect(paths(data(observation.request(compare, root)))).toEqual([true, [null, null]]);

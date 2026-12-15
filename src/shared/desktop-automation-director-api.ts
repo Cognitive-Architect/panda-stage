@@ -20,6 +20,12 @@ export const DirectorReceiptSchema = z.strictObject({
   title: z.string().trim().min(1).max(160),
   shotIds: z.array(z.uuid()).min(1).max(32),
   changes: z.array(ChangeSchema).min(1).max(512),
+  capture: z.strictObject({
+    sessionId: z.uuid(),
+    instanceId: z.number().int().nonnegative(),
+    beforeRevision: z.number().int().nonnegative(),
+    afterRevision: z.number().int().positive(),
+  }).refine(capture => capture.afterRevision > capture.beforeRevision).optional(),
 }).refine(receipt => receipt.changes.every(change => {
   const shot = change.path[1];
   return shot && 'id' in shot && receipt.shotIds.includes(shot.id);
@@ -29,7 +35,7 @@ const session = z.strictObject({ sessionId: z.uuid(), projectId: z.uuid(), insta
 export const DesktopDirectorCommandSchema = z.strictObject({
   name: z.literal('director.review'), session, expectedRevision: z.number().int().nonnegative(),
   action: z.discriminatedUnion('kind', [
-    z.strictObject({ kind: z.literal('detail'), reviewId: z.uuid() }),
+    z.strictObject({ kind: z.literal('detail'), reviewId: z.uuid(), comparisonJobId: z.uuid().optional() }),
     z.strictObject({ kind: z.literal('reverse'), reviewId: z.uuid() }),
   ]),
 });

@@ -145,23 +145,26 @@ function localStat(file: string): BigIntStats | null {
   catch { return null; }
 }
 
-/** Only app-allocated local paths are examined, with at most twelve frame stats per receipt. */
+/** Check at delivery, not just when PNG output was created. */
+function retainedFrame(job: Job | undefined, file: string | null) {
+  const owned = job?.status === 'completed' ? job.owned : undefined;
+  if (!file || !owned || !job?.parent || !job.parentIdentity || path.dirname(file) !== owned.directory ||
+      path.dirname(owned.directory) !== job.parent ||
+      !sameDirectoryIdentity(localStat(job.parent), job.parentIdentity) ||
+      !sameDirectoryIdentity(localStat(owned.directory), owned.identity)) return null;
+  const original = owned.files.get(file);
+  return original && sameFileIdentity(localStat(file), original) ? file : null;
+}
+
+/** Only app-allocated local paths are examined, with at most twelve prior-frame checks per receipt. */
 function retainedComparison(job: Job, prior: Job | undefined) {
   const comparison = job.comparison;
   if (!comparison) return undefined;
   const { snapshotId, frames, ...summary } = comparison;
   const priorRetained = prior?.status === 'completed' && prior.snapshotId === snapshotId;
-  const owned = priorRetained ? prior.owned : undefined;
-  const exactDirectory = owned && prior?.parent && prior.parentIdentity &&
-    path.dirname(owned.directory) === prior.parent &&
-    sameDirectoryIdentity(localStat(prior.parent), prior.parentIdentity) &&
-    sameDirectoryIdentity(localStat(owned.directory), owned.identity);
-  return { ...summary, priorRetained, frames: frames.map(frame => {
-    const original = exactDirectory && frame.beforePath && path.dirname(frame.beforePath) === owned.directory
-      ? owned.files.get(frame.beforePath) : undefined;
-    return { ...frame, beforePath: original && frame.beforePath && sameFileIdentity(localStat(frame.beforePath), original)
-      ? frame.beforePath : null };
-  }) };
+  return { ...summary, priorRetained, frames: frames.map(frame => ({
+    ...frame, beforePath: priorRetained ? retainedFrame(prior, frame.beforePath) : null,
+  })) };
 }
 
 /** App-managed temporary frames. Never follow or delete replacements in the returned folder. */
@@ -318,6 +321,19 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
   }
 
   return {
+    reviewComparison(jobId: string, scope: { projectId: string; instanceId: number; beforeRevision: number;
+      afterRevision: number; shotIds: readonly string[] }) {
+      const job = jobs.get(jobId);
+      if (!job || job.status !== 'completed' || job.projectId !== scope.projectId || job.instanceId !== scope.instanceId ||
+        job.revision !== scope.afterRevision || job.comparison?.revision !== scope.beforeRevision ||
+        !scope.shotIds.includes(job.shotId)) return undefined;
+      const comparison = retainedComparison(job, jobs.get(job.comparison.jobId));
+      if (!comparison) return undefined;
+      const frames = comparison.frames.map(frame => ({ ...frame, afterPath: retainedFrame(job, frame.afterPath) }));
+      const paired = frames.filter(frame => frame.beforePath && frame.afterPath).length;
+      return { shotId: job.shotId, jobId, beforeJobId: comparison.jobId, frames,
+        status: paired === frames.length ? 'available' : paired ? 'partial' : 'unavailable' };
+    },
     has(jobId: string): boolean { return jobs.has(jobId); },
     /** Main-only lifecycle join; it does not change the CLI polling contract. */
     whenSettled(jobId: string): Promise<void> | undefined { return jobs.get(jobId)?.completion; },
