@@ -715,7 +715,7 @@ function summarizeDurations(values) {
 
 function summarizeFrameTiming(frames) {
   const fields = ['evaluateMs', 'readyGateMs', 'fontWaitMs', 'synchronousDrawMs', 'stageCaptureMs',
-    'outputCompositionMs', 'pixelReadbackMs', 'pngEncodeMs', 'requestToPngMs'];
+    'outputCompositionMs', 'pixelReadbackMs', 'pngEncodeMs', 'requestToPayloadMs', 'requestToPngMs'];
   return Object.fromEntries(fields.map((field) => [
     field,
     summarizeDurations(frames.map((frame) => frame[field]).filter(Number.isFinite)),

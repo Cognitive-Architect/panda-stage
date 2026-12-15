@@ -656,6 +656,10 @@ export class ExportService {
       rendererPrepared = true;
       const directory = jobDirectory;
       const scopedProject = { ...input.candidate.project, shots: schedule.shots };
+      const solidClear = !(input.candidate.pngSequence?.transparent ||
+        ('background' in input.candidate.renderSettings && input.candidate.renderSettings.background));
+      const visualReuse = schedule.selectedLayer ? undefined :
+        prepareFrozenVisualReuse(input, schedule.shots, 'png', solidClear, this.publishedVisuals);
       const sourceProject = input.candidate.scope ? input.candidate.project : scopedProject;
       record.phase = 'preparing';
       this.emit(record);
@@ -674,7 +678,7 @@ export class ExportService {
         cameraMode: schedule.selectedLayer ? 'static' : input.candidate.cameraMode,
         renderSettings: input.candidate.renderSettings,
         ...(schedule.selectedLayer ? { outputLayerId: schedule.selectedLayer.id } : {}),
-        ...(input.candidate.pngSequence?.transparent || ('background' in input.candidate.renderSettings && input.candidate.renderSettings.background) ? {} : { solidClear: true }),
+        ...(solidClear ? { solidClear: true } : {}),
         ...(input.candidate.dialogueSilence ? { dialogueSilence: input.candidate.dialogueSilence } : {}),
         media: ExportService.formalImageMedia(input.media),
       });
@@ -715,6 +719,7 @@ export class ExportService {
             skipLoad: true,
             maxPendingWrites: 1,
             videoSupply,
+            visualReuse,
             outputLayerId: schedule.selectedLayer?.id,
             write: (fileName, bytes) => {
               assertExportPngSize(bytes, width, height);
@@ -812,6 +817,7 @@ export class ExportService {
       const stagingWarning = await publishSpriteSheetArtifacts(outputPath, stagedPages, [
         { fileName: 'sprite-sheet.json', content: JSON.stringify(manifest, null, 2) + '\n' },
       ]);
+      visualReuse?.publish();
       if (stagingWarning) record.deliveryWarnings = [...(record.deliveryWarnings ?? []), stagingWarning];
       record.outputPath = outputPath;
       this.completedOutputPaths.set(active.jobId, outputPath);
@@ -850,6 +856,10 @@ export class ExportService {
       rendererPrepared = true;
       const directory = jobDirectory;
       const scopedProject = { ...input.candidate.project, shots: schedule.shots };
+      // Packed atlas composition has no explicit solidClear (unlike the
+      // legacy grid). Share the decoded-frame input only for matching pixels.
+      const visualReuse = schedule.selectedLayer ? undefined :
+        prepareFrozenVisualReuse(input, schedule.shots, 'png', false, this.publishedVisuals);
       const sourceProject = input.candidate.scope ? input.candidate.project : scopedProject;
       const anchor =
         atlasOptions.anchor ??
@@ -918,6 +928,7 @@ export class ExportService {
           totalFrames: schedule.totalFrames,
           maxPendingWrites: 1,
           videoSupply: packedVideoSupply,
+          visualReuse,
           outputLayerId: schedule.selectedLayer?.id,
           write: async (_fileName, bytes) => {
             assertExportPngSize(bytes, width, height);
@@ -1079,6 +1090,7 @@ export class ExportService {
       record.phase = 'committing';
       this.emit(record);
       const stagingWarning = await publishSpriteSheetArtifacts(outputPath, pngOutputs, jsonOutputs);
+      visualReuse?.publish();
       if (stagingWarning) record.deliveryWarnings = [...(record.deliveryWarnings ?? []), stagingWarning];
       record.outputPath = outputPath;
       this.completedOutputPaths.set(active.jobId, outputPath);
@@ -1380,7 +1392,7 @@ export class ExportService {
 
       const renderDirectory = jobDirectory;
       const solidClear = 'transparent' in settings && !settings.transparent && !settings.background;
-      const createVisualReuse = () => prepareFrozenVisualReuse(
+      const createVisualReuse = () => process.env.PANDA_STAGE_O1_MEASURE_TRANSPORT === '1' ? undefined : prepareFrozenVisualReuse(
         input, range?.shots ?? project.shots, rgbaAttemptId ? 'rgba' : 'png', solidClear, this.publishedVisuals,
       );
       let visualReuse = createVisualReuse();
@@ -1543,7 +1555,7 @@ export class ExportService {
       }
       finalOutputStagingPath = null;
       mark('cleanupAndPublishMs');
-      visualReuse.publish();
+      visualReuse?.publish();
       if (trace) console.info('PANDA_STAGE_O1_EXPORT ' + JSON.stringify({
         jobId: active.jobId, attemptId: record.attemptId, snapshotId: record.snapshotId,
         framePayload: rgbaAttemptId ? 'rgba8' : 'png', hardwareEncoder: rgbaAttemptId ? h264Encoder : undefined,

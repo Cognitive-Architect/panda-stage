@@ -562,17 +562,19 @@ export function ExportRendererApp(): React.JSX.Element {
     const rgbaAttemptId = activeFrame.rgbaAttemptId;
     const encoding = rgbaAttemptId
       ? Promise.resolve().then(() => {
+          const readStartedAt = performance.now();
           const context = outputCanvas.getContext('2d');
           if (!context) throw new Error('Cannot read the composed video frame.');
           // ImageData is unpremultiplied sRGB RGBA8, in top-to-bottom row order.
           const pixels = context.getImageData(0, 0, outputCanvas.width, outputCanvas.height).data;
-          return { payload: { rgbaAttemptId, rgbaBytes: new Uint8Array(pixels.buffer, pixels.byteOffset, pixels.byteLength) }, timing: null };
+          return { payload: { rgbaAttemptId, rgbaBytes: new Uint8Array(pixels.buffer, pixels.byteOffset, pixels.byteLength) },
+            timing: null, readbackMs: performance.now() - readStartedAt };
         })
       : pngEncoder
-        ? pngEncoder.encode(outputCanvas, activeFrame).then((result) => ({ payload: { pngBytes: result.pngBytes }, timing: result.timing }))
-        : canvasToPngBytes(outputCanvas).then((pngBytes) => ({ payload: { pngBytes }, timing: null }));
+        ? pngEncoder.encode(outputCanvas, activeFrame).then((result) => ({ payload: { pngBytes: result.pngBytes }, timing: result.timing, readbackMs: null }))
+        : canvasToPngBytes(outputCanvas).then((pngBytes) => ({ payload: { pngBytes }, timing: null, readbackMs: null }));
     void encoding
-      .then(({ payload, timing }) => {
+      .then(({ payload, timing, readbackMs }) => {
         if (
           cancelledJobIdsRef.current.has(activeFrame.jobId) ||
           activeFrameRef.current !== activeFrame
@@ -602,7 +604,9 @@ export function ExportRendererApp(): React.JSX.Element {
                 captureStrategy: stageCapture.strategy,
                 pngMode: activePngMode,
                 framePayload: rgbaAttemptId ? 'rgba8' : 'png',
-                pixelReadbackMs: rgbaAttemptId ? performance.now() - pngEncodingStartedAt : null,
+                pixelReadbackMs: readbackMs,
+                requestToPayloadMs: activeFrameStartedAtRef.current === null ? null
+                  : performance.now() - activeFrameStartedAtRef.current,
                 pngEncodeMs: rgbaAttemptId ? null : timing?.workerEncodeMs ?? performance.now() - pngEncodingStartedAt,
                 pngSnapshotMs: timing?.snapshotMs ?? null,
                 pngTransferDispatchMs: timing?.transferDispatchMs ?? null,
