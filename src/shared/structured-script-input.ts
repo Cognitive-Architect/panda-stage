@@ -14,10 +14,17 @@ const itemName = line(160).refine(value =>
 const key = z.string().regex(/^[a-zA-Z][\w-]{0,63}$/u);
 const ms = z.number().int().min(0).max(86_400_000);
 const actionToken = line(160).refine(value => !/[|｜]/u.test(value));
+const typedAction = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('camera'), preset: z.enum(['push-in', 'pull-out', 'pan-horizontal',
+    'pan-vertical', 'a-to-b', 'return-to-full-stage']), amplitude: z.number().positive().optional() }),
+  z.strictObject({ kind: z.literal('recipe'), id: z.uuid() }),
+  z.strictObject({ kind: z.literal('character-action'), id: z.uuid() }),
+  z.strictObject({ kind: z.literal('expression'), id: z.uuid() }),
+]);
 const beat = z.strictObject({
   dialogue: key.optional(),
   atMs: ms.optional(),
-  action: actionToken.refine(value => !/[:：]/u.test(value)),
+  action: z.union([actionToken.refine(value => !/[:：]/u.test(value)), typedAction]),
   parameters: z.array(actionToken).max(12).optional(),
   target: z.strictObject({ kind: z.enum(['cast', 'prop']), ref: key }).optional(),
   anchor: z.enum(['start', 'end']).optional(),
@@ -25,6 +32,9 @@ const beat = z.strictObject({
   durationMs: ms.min(1).optional(),
 }).refine(value => (value.dialogue === undefined) !== (value.atMs === undefined),
 'Specify exactly one dialogue reference or atMs.')
+  .refine(value => typeof value.action === 'string' ||
+    (!value.parameters?.length && (value.action.kind !== 'camera' || value.target === undefined)),
+  'Typed actions cannot have text parameters; a camera does not target an object slot.')
   .refine(value => value.anchor === undefined || value.dialogue !== undefined,
     'A start or end anchor requires a dialogue reference.')
   .refine(value => !value.parameters?.some(parameter => (
@@ -83,7 +93,12 @@ const structuredScript = z.strictObject({
         invalid = true;
         continue;
       }
-      const tokens = [anchor, entry.action, ...(entry.parameters ?? [])];
+      const action = entry.action;
+      const typedTokens = typeof action === 'string' ? [action, ...(entry.parameters ?? [])]
+        : action.kind === 'camera' ? ['运镜', `预设=${action.preset}`,
+          ...(action.amplitude === undefined ? [] : [`幅度=${action.amplitude}`])]
+        : [action.kind === 'recipe' ? '配方' : action.kind === 'character-action' ? '角色动作' : '表情', `@id:${action.id}`];
+      const tokens = [anchor, ...typedTokens];
       if (entry.anchor !== undefined) tokens.push(`锚点=${entry.anchor}`);
       if (entry.offsetMs !== undefined) tokens.push(`偏移=${entry.offsetMs}ms`);
       if (entry.durationMs !== undefined) tokens.push(`时长=${entry.durationMs}ms`);

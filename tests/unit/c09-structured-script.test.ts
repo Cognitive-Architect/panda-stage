@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { DesktopAutomationSocketCommandSchema } from '../../src/shared/desktop-automation-api';
 import { parseScriptSceneInput } from '../../src/domain/scene/scriptPerformanceInput';
-import { planScriptPerformance, ProjectSchema } from '../../src/domain';
+import { planScriptPerformance, ProjectSchema, saveActionRecipe } from '../../src/domain';
 import { summarizeScriptPlan } from '../../src/renderer/shell/desktopAutomationCommands';
 import { buildProject, IDS } from './domain/testProject';
 
@@ -85,4 +85,33 @@ it('rejects competing time authorities and undefined anchors in typed beats', ()
     { dialogue: 'intro', durationMs: 120, parameters: ['时长=2s'] },
   ]) expect(parse({ version: 1, shots: [{ name: '测试', dialogue: [{ speaker: '旁白', key: 'intro', text: '开场' }],
     beats: [{ action: '淡入', ...beat }] }] }).success).toBe(false);
+});
+
+it('uses an exact recipe identity and a real camera preset in the formal timeline', () => {
+  const project = saveActionRecipe(buildProject(), { name: '入场配方', steps: [{
+    id: crypto.randomUUID(), kind: 'preset', presetId: 'fade-in', offsetMs: 0, durationMs: 400, parameters: {},
+  }] });
+  const recipe = project.actionRecipes![0]!;
+  const structured = { version: 1, shots: [{ name: '工作镜头', durationMs: 3000,
+    cast: [{ name: '熊猫', key: 'lead' }], beats: [
+      { atMs: 0, target: { kind: 'cast', ref: 'lead' }, action: { kind: 'recipe', id: recipe.id } },
+      { atMs: 1000, durationMs: 500, action: { kind: 'camera', preset: 'push-in', amplitude: 1.2 } },
+    ],
+  }] };
+  const read = parse(structured);
+  if (!read.success || read.data.name !== 'script.plan') throw Error('Expected structured script compiler success');
+  const plan = planScriptPerformance(project, read.data.script);
+  expect(plan.performances).toMatchObject([
+    { status: 'ready', recipeId: recipe.id, eventIds: [expect.any(String)] },
+    { status: 'ready', cameraPreset: 'push-in', cameraKeyTimes: expect.any(Array) },
+  ]);
+  const shot = plan.candidateProject!.shots.at(-1)!;
+  expect(shot.timelineEvents).toHaveLength(1);
+  expect(shot.camera?.keys.length).toBeGreaterThan(1);
+  const misleading = ProjectSchema.parse({
+    ...project, actionRecipes: [{ ...recipe, name: recipe.id, id: crypto.randomUUID() }],
+  });
+  expect(planScriptPerformance(misleading, read.data.script).performances[0]).toMatchObject({
+    status: 'issue', issueCode: 'RECIPE_NOT_FOUND',
+  });
 });

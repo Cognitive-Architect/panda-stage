@@ -287,6 +287,12 @@ export type ScriptPerformanceApplyResult =
       readonly message: string;
     };
 
+function resolvePerformanceRef<T extends { id: string; name: string }>(items: readonly T[], value: string): T | undefined {
+  if (value.startsWith('@id:')) return items.find(item => item.id === value.slice(4));
+  const query = normalizeLookupName(value);
+  return items.find(item => item.id === value) ?? items.find(item => normalizeLookupName(item.name) === query);
+}
+
 function normalizeLookupName(name: string): string {
   return name.trim().toLocaleLowerCase();
 }
@@ -1190,15 +1196,12 @@ export function planScriptPerformance(
 
     // Resolve action-specific target + duration
     if (directive.action === 'character-action') {
-      const query = normalizeLookupName(directive.characterActionName ?? '');
       if (!character) {
         pushIssue('TARGET_LAYER_UNRESOLVED', '角色动作只支持角色实例。', { layerId });
         continue;
       }
       const actions = character.actions ?? [];
-      const matchedAction =
-        actions.find((a) => a.id === directive.characterActionName) ??
-        actions.find((a) => normalizeLookupName(a.name) === query);
+      const matchedAction = resolvePerformanceRef(actions, directive.characterActionName ?? '');
       if (!matchedAction) {
         pushIssue(
           'CHARACTER_ACTION_NOT_FOUND',
@@ -1310,11 +1313,8 @@ export function planScriptPerformance(
     }
 
     if (directive.action === 'action-recipe') {
-      const query = normalizeLookupName(directive.recipeName ?? '');
       const recipes = candidate.actionRecipes ?? [];
-      const matchedRecipe =
-        recipes.find((r) => r.id === directive.recipeName) ??
-        recipes.find((r) => normalizeLookupName(r.name) === query);
+      const matchedRecipe = resolvePerformanceRef(recipes, directive.recipeName ?? '');
       if (!matchedRecipe) {
         pushIssue(
           'RECIPE_NOT_FOUND',
@@ -1499,8 +1499,8 @@ export function planScriptPerformance(
       const expressions = character.expressions ?? [];
       const matches = expressions.filter(
         (expr) =>
-          expr.id === directive.expressionName ||
-          normalizeLookupName(expr.name) === query,
+          directive.expressionName?.startsWith('@id:') ? expr.id === directive.expressionName.slice(4)
+            : expr.id === directive.expressionName || normalizeLookupName(expr.name) === query,
       );
       if (matches.length !== 1) {
         pushIssue(
