@@ -311,3 +311,63 @@ it('binds a project recording through the authenticated CLI, real renderer dispa
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+it('packages a multi-shot storyboard only from formal receipts at the requested revision', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-live-storyboard-'));
+  const cli = path.resolve('scripts/panda-live.cjs');
+  const projectId = IDS.project;
+  const shotIds = [IDS.shot, 'e778b11d-8746-4075-84dc-a77d2a8af64a'];
+  const pngPath = path.join(dir, 'verified.png');
+  await writeFile(pngPath, Buffer.from('89504e470d0a1a0a', 'hex'));
+  const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+  const senderFrame = { routingId: 14 };
+  const sender = { id: 21, mainFrame: senderFrame, isLoadingMainFrame: () => false,
+    send: (_channel: string, raw: unknown) => {
+      const request = DesktopAutomationRendererRequestSchema.parse(raw);
+      expect(request.command).toMatchObject({ name: 'query', target: { kind: 'project' } });
+      ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, {
+        requestId: request.requestId, result: { ok: true, data: {
+          session: { sessionId: request.sessionId, projectId, instanceId: 3 }, project: { root: dir }, revision: 10,
+          desktopAvailability: { hasProject: true, dirty: false, paused: false, busy: false,
+            navigationBlocked: false, lifecycleAvailable: true, visualAvailable: true },
+        } },
+      });
+    },
+  };
+  const frameObservation = {
+    has: () => false, inspect: vi.fn(), whenSettled: () => undefined,
+    request: vi.fn((request: import('../../src/shared/desktop-automation-api').DesktopFrameObservationCommand) => ({
+      ok: true as const, data: { status: 'completed', jobId: request.jobId, shotId: request.shotId, snapshotId: 'frozen',
+        projectId, instanceId: 3, revision: 10, outputPath: dir,
+        frames: [{ path: pngPath, frameIndex: 12, shotTimeMs: 500, state: { camera: null } }],
+        milestones: [{ timeMs: 500, reasons: ['dialogue-start'] }],
+      },
+    })),
+  };
+  const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, userData: dir, cliFile: cli,
+    appVersion: 'test', frameObservation, getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow });
+  try {
+    const run = async (...args: string[]) => JSON.parse((await exec(process.execPath,
+      [cli, '--session-dir', dir, ...args])).stdout);
+    expect(await run('help', 'observe.storyboard')).toMatchObject({ ok: true, data: { requiresImageDir: true } });
+    const info = await run('session.info');
+    const session = { sessionId: info.data.sessionId, projectId, instanceId: 3 };
+    const storyboard = await run('--image-dir', dir, 'observe.storyboard', JSON.stringify({ session, expectedRevision: 10, shotIds }));
+    expect(storyboard).toMatchObject({ ok: true, data: { frameCount: 2, allSucceeded: true } });
+    expect(frameObservation.request.mock.calls.map(([request]) => [request.shotId, request.expectedRevision, request.samples]))
+      .toEqual(shotIds.map(id => [id, 10, { kind: 'milestones', limit: 4 }]));
+    expect(await readFile(storyboard.data.indexPath, 'utf8')).toContain('dialogue-start');
+    const manifest = JSON.parse(await readFile(storyboard.data.manifestPath, 'utf8'));
+    expect(manifest.shots).toMatchObject(shotIds.map(shotId => ({
+      shotId, snapshotId: 'frozen', frames: [{ shotTimeMs: 500, state: { camera: null } }],
+    })));
+    expect(await readFile(path.join(path.dirname(storyboard.data.indexPath), 'frame-1.png')))
+      .toEqual(await readFile(pngPath));
+    const stale = await run('--image-dir', dir, 'observe.storyboard', JSON.stringify({ session, expectedRevision: 9, shotIds }))
+      .catch(error => JSON.parse(error.stdout));
+    expect(stale).toMatchObject({ ok: true, data: { frameCount: 0, allSucceeded: false } });
+    expect(frameObservation.request).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(await readFile(stale.data.manifestPath, 'utf8')).shots)
+      .toMatchObject([{ status: 'failed', code: 'REVISION_CONFLICT' }, { status: 'not-started' }]);
+  } finally { close(); await rm(dir, { recursive: true, force: true }); }
+});

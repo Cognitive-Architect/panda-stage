@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 const fs = require('node:fs/promises');
-const { createHash } = require('node:crypto');
+const { createHash, randomUUID } = require('node:crypto');
+const { constants } = require('node:fs');
 const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
@@ -126,6 +127,82 @@ async function deliverImages(data, folder) {
   await visit(data);
 }
 
+const storyboardHelp = {
+  name: 'observe.storyboard', limit: 12, requiresImageDir: true,
+  parameters: 'session, expectedRevision, shotIds (1–12), optional sampleLimit (2–8), output, cameraMode.',
+};
+const htmlEscape = value => String(value).replace(/[&<>"']/gu, char =>
+  ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]);
+
+async function runStoryboard(descriptor, input, folder) {
+  const { session, expectedRevision, shotIds, sampleLimit = 4, output, cameraMode } = input;
+  const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu;
+  if (!folder || !session || !Number.isSafeInteger(expectedRevision) || expectedRevision < 0 ||
+      !Array.isArray(shotIds) || !shotIds.length || shotIds.length > storyboardHelp.limit ||
+      new Set(shotIds).size !== shotIds.length || shotIds.some(id => typeof id !== 'string' || !uuid.test(id)) ||
+      !Number.isInteger(sampleLimit) || sampleLimit < 2 || sampleLimit > 8) {
+    throw new Error('Provide --image-dir and ' + storyboardHelp.parameters);
+  }
+  const dir = await fs.mkdtemp(path.join(path.resolve(folder), 'panda-storyboard-'));
+  const shots = [];
+  let count = 0;
+  for (const shotId of shotIds) {
+    const jobId = randomUUID();
+    const record = { shotId, jobId, status: 'failed', frames: [] };
+    shots.push(record);
+    try {
+      let current = await command(descriptor, 'observe.frames', { session, expectedRevision, shotId, jobId,
+        samples: { kind: 'milestones', limit: sampleLimit }, ...(output ? { output } : {}), ...(cameraMode ? { cameraMode } : {}),
+      });
+      const deadline = Date.now() + 90_000;
+      while (current.ok && current.data.status === 'running' && Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 250));
+        current = await command(descriptor, 'job.status', { jobId });
+      }
+      if (!current.ok) {
+        record.code = current.code;
+        throw new Error(current.message);
+      }
+      const data = current.data;
+      if (data.status !== 'completed' || data.jobId !== jobId || data.shotId !== shotId ||
+          data.projectId !== session.projectId || data.instanceId !== session.instanceId || data.revision !== expectedRevision ||
+          typeof data.outputPath !== 'string' || !Array.isArray(data.frames) || !data.frames.length ||
+          data.frames.length > sampleLimit) {
+        throw new Error(data.error || 'No completed formal frame receipt for this exact Project, revision and Shot.');
+      }
+      for (const frame of data.frames) {
+        if (typeof frame.path !== 'string' || path.dirname(path.resolve(frame.path)) !== path.resolve(data.outputPath) ||
+          !(await fs.lstat(frame.path)).isFile() || path.extname(frame.path).toLowerCase() !== '.png') {
+          throw new Error('An observation artifact is missing or outside its returned frame directory.');
+        }
+        const file = `frame-${count + 1}.png`;
+        await fs.copyFile(frame.path, path.join(dir, file), constants.COPYFILE_EXCL);
+        count++;
+        record.frames.push({ file, shotTimeMs: frame.shotTimeMs, frameIndex: frame.frameIndex, state: frame.state,
+          reasons: data.milestones?.find(item => item.timeMs === frame.shotTimeMs)?.reasons ?? [] });
+      }
+      record.snapshotId = data.snapshotId;
+      record.status = 'completed';
+    } catch (error) {
+      record.message = error instanceof Error ? error.message : 'Storyboard observation failed.';
+      if (record.code === 'REVISION_CONFLICT' || record.code === 'STALE_SESSION') break;
+    }
+  }
+  for (const shotId of shotIds.slice(shots.length)) shots.push({ shotId, status: 'not-started', frames: [] });
+  const allSucceeded = shots.every(shot => shot.status === 'completed');
+  const manifest = { projectId: session.projectId, instanceId: session.instanceId, revision: expectedRevision, shots };
+  await fs.writeFile(path.join(dir, 'manifest.json'), JSON.stringify(manifest, null, 2), { flag: 'wx' });
+  const markup = shots.map((shot, index) => `<section><h2>Shot ${index + 1} · ${htmlEscape(shot.shotId)}</h2>
+    ${shot.status === 'completed' ? '' : `<p>${htmlEscape(shot.status)}: ${htmlEscape(shot.message ?? '')}</p>`}
+    <div class="frames">${shot.frames.map(frame => `<figure><img src="${frame.file}" alt="Shot frame">
+    <figcaption>${htmlEscape(frame.shotTimeMs)} ms · ${htmlEscape(frame.reasons.join(', '))}</figcaption></figure>`).join('')}</div></section>`).join('');
+  const indexPath = path.join(dir, 'index.html');
+  await fs.writeFile(indexPath, '<!doctype html><meta charset="utf-8"><title>Panda Stage Storyboard</title>' +
+    '<style>body{font:15px system-ui;background:#16181d;color:#eee;padding:16px} .frames{display:flex;flex-wrap:wrap;gap:12px} figure{margin:0 0 12px} img{width:300px;max-width:100%;display:block}</style>' +
+    `<h1>Storyboard · revision ${expectedRevision}</h1>${markup}`, { flag: 'wx' });
+  return { ok: true, data: { indexPath, manifestPath: path.join(dir, 'manifest.json'), frameCount: count, allSucceeded } };
+}
+
 const flaBatch = {
   name: 'fla.batch', limit: 4, atomic: false,
   operations: ['fla.inspect.start', 'fla.inspect.preview', 'fla.raster.import', 'fla.snapshot.import',
@@ -228,11 +305,16 @@ async function main(args) {
   if (!params || Array.isArray(params) || typeof params !== 'object') throw new Error('Parameters must be a JSON object.');
   const folder = options['--image-dir'];
   if (name === 'fla.batch') return runFlaBatch(descriptor, params, folder);
+  if (name === 'observe.storyboard') return runStoryboard(descriptor, params, folder);
+  if (name === 'help' && params.command === 'observe.storyboard') return { ok: true, data: storyboardHelp };
   if (name === 'help' && params.command === 'fla.batch') return { ok: true, data: flaBatch };
   if (folder && !visualCommands.includes(name)) throw new Error('Use --image-dir only for visual reads.');
   const result = name === 'production.submit' ? await submitProduction(descriptor, params) : await command(descriptor, name, params);
   const fullCapabilities = name === 'capabilities' && Object.keys(params).length === 0;
-  if (fullCapabilities && result.ok) result.data.cliFlaBatch = flaBatch;
+  if (fullCapabilities && result.ok) {
+    result.data.cliFlaBatch = flaBatch;
+    result.data.cliStoryboard = storyboardHelp;
+  }
   if (result.ok && folder) await deliverImages(result.data, folder);
   if (result.ok && (fullCapabilities || (name === 'help' && visualCommands.includes(params.command)))) {
     result.data.cliImageOutput = { option: '--image-dir', commands: visualCommands, cleanup: 'caller' };
