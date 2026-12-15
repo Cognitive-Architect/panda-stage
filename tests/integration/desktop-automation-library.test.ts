@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { mkdtemp, mkdir, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, readdir, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -82,6 +82,14 @@ it('discovers two authorized roots without an editor, keeping duplicate names an
     expect(await readFile(delivered.imagePath)).toEqual(png);
     expect(await readFile(path.join(b, '走路 02.png'))).toEqual(image);
     expect(await readFile(file)).toEqual(source);
+    // A warm directory index must not hide a rename, including normalized search.
+    await rename(file, path.join(a, '子目录', '新 café.FLA'));
+    expect(await run('library.search', { roots: [a], search: '子目录/新 CAFE\u0301' })).toMatchObject({
+      ok: true, data: { candidates: [{ relativePath: '子目录/新 café.FLA', kind: 'fla' }], nextOffset: null },
+    });
+    expect(await run('library.search', { roots: [a], search: '走路' })).toMatchObject({
+      ok: true, data: { candidates: [], nextOffset: null },
+    });
   } finally {
     close();
     await rm(dir, { recursive: true, force: true });

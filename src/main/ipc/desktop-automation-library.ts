@@ -1,4 +1,3 @@
-import type { Dirent } from 'node:fs';
 import { lstat, mkdtemp, open, readdir, readFile, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -20,12 +19,15 @@ const fold = (value: string) => value.normalize('NFC').toLowerCase();
 
 // Index visited directory listings, not media bytes or whole libraries. The next
 // access revalidates each traversed directory and each returned candidate.
-const directoryIndex = new Map<string, { version: string; entries: Dirent[] }>();
+type IndexedEntry = { name: string; relativePath: string } & (
+  { directory: true } | { directory: false; searchable: string; extension: string; kind: 'fla' | 'image' | 'audio' }
+);
+const directoryIndex = new Map<string, { version: string; entries: readonly IndexedEntry[] }>();
 const MAX_INDEX_DIRECTORIES = 256;
 const MAX_INDEX_DIRECTORY_ENTRIES = 2_000;
 const MAX_AUDIO_PREVIEW_BYTES = 1024 * 1024;
 
-async function indexedEntries(root: string, directory: string): Promise<Dirent[]> {
+async function indexedEntries(root: string, directory: string, prefix: string): Promise<readonly IndexedEntry[]> {
   const before = await lstat(directory, { bigint: true });
   if (!before.isDirectory() || before.isSymbolicLink()) throw new Error('Not a directory.');
   const canonical = await realpath(directory);
@@ -40,8 +42,19 @@ async function indexedEntries(root: string, directory: string): Promise<Dirent[]
     directoryIndex.set(key, cached);
     return cached.entries;
   }
-  const entries = (await readdir(canonical, { withFileTypes: true })).sort((a, b) => compare(a.name, b.name));
-  if (entries.length <= MAX_INDEX_DIRECTORY_ENTRIES &&
+  const listing = await readdir(canonical, { withFileTypes: true });
+  const entries: IndexedEntry[] = [];
+  for (const entry of listing) {
+    const relativePath = prefix ? `${prefix}/${entry.name}` : entry.name;
+    if (entry.isDirectory()) {
+      entries.push({ name: entry.name, relativePath, directory: true });
+    } else if (entry.isFile()) {
+      const { extension, kind } = identify(entry.name);
+      if (kind) entries.push({ name: entry.name, relativePath, searchable: fold(relativePath), directory: false, extension, kind });
+    }
+  }
+  entries.sort((a, b) => compare(a.name, b.name));
+  if (listing.length <= MAX_INDEX_DIRECTORY_ENTRIES &&
       selectedSourceVersion(await lstat(directory, { bigint: true })) === version) {
     directoryIndex.set(key, { version, entries });
     while (directoryIndex.size > MAX_INDEX_DIRECTORIES) {
@@ -104,8 +117,7 @@ export async function searchDesktopLibrary(command: Search, signal: AbortSignal)
     }
     if (seenRoots.has(root)) continue;
     seenRoots.add(root);
-    for await (const { directory, relativePath, name, extension, kind } of entries(root, root, '')) {
-      const searchable = fold(relativePath);
+    for await (const { directory, relativePath, searchable, name, extension, kind } of entries(root, root, '')) {
       const eligible = groups.filter(group => group.nextOffset === null &&
         (!group.extensions.size || group.extensions.has(extension)) && searchable.includes(group.query));
       if (!eligible.length) continue;
@@ -136,25 +148,22 @@ export async function searchDesktopLibrary(command: Search, signal: AbortSignal)
     ({ id, candidates, nextOffset })) } : { candidates, nextOffset }), diagnostics, diagnosticCount } };
 
   async function* entries(root: string, directory: string, prefix: string): AsyncGenerator<{
-    directory: string; relativePath: string; name: string; extension: string; kind: 'fla' | 'image' | 'audio';
+    directory: string; relativePath: string; searchable: string; name: string; extension: string; kind: 'fla' | 'image' | 'audio';
   }> {
     let listing;
     try {
-      listing = await indexedEntries(root, directory);
+      listing = await indexedEntries(root, directory, prefix);
     } catch {
       report({ root, relativePath: prefix, code: 'ENTRY_UNAVAILABLE' });
       return;
     }
     for (const entry of listing) {
       signal.throwIfAborted();
-      const relativePath = prefix ? `${prefix}/${entry.name}` : entry.name;
-      if (entry.isDirectory()) {
-        yield* entries(root, path.join(directory, entry.name), relativePath);
-      } else if (entry.isFile()) {
-        const { extension, kind } = identify(entry.name);
-        if (kind) {
-          yield { directory, relativePath, name: entry.name, extension, kind };
-        }
+      if (entry.directory) {
+        yield* entries(root, path.join(directory, entry.name), entry.relativePath);
+      } else {
+        yield { directory, relativePath: entry.relativePath, searchable: entry.searchable, name: entry.name,
+          extension: entry.extension, kind: entry.kind };
       }
     }
   }
