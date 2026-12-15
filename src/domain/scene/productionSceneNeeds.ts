@@ -1,13 +1,16 @@
 import type { Project } from '../models';
 import type { ScenePlanOverrides } from './scenePlanner';
 import { normalizeSceneResourceName, resolveBackgroundMatch, resolveCharacterMatch, resolvePropMatch } from './sceneResolver';
-import { parseScriptSceneInput } from './scriptPerformanceInput';
+import { parseScriptPerformanceScenes, parseScriptSceneInput } from './scriptPerformanceInput';
+import { matchDialogueAudioRows } from '../services/AutoSubtitleAudioService';
+import type { ScriptDialogueAudioOverride } from './scriptPerformancePlanner';
 import { findSceneTemplate, templateSceneSlots } from './templateScene';
 
 type Match = ReturnType<typeof resolveBackgroundMatch> | ReturnType<typeof resolveCharacterMatch> | ReturnType<typeof resolvePropMatch>;
 type Kind = 'background' | 'cast' | 'prop';
 
-export function inspectProductionSceneNeeds(project: Project, script: string, scene: ScenePlanOverrides = {}) {
+export function inspectProductionSceneNeeds(project: Project, script: string, scene: ScenePlanOverrides = {},
+  audioByOrdinal?: Readonly<Record<string, ScriptDialogueAudioOverride>>) {
   const parsed = parseScriptSceneInput(script);
   const projected = new Map(project.characters.map(item => [item.id, item]));
   const needs = new Map<string, {
@@ -60,5 +63,31 @@ export function inspectProductionSceneNeeds(project: Project, script: string, sc
       collect('prop', resolvePropMatch(project, index, object.name, choice?.props?.[index]), block.index, index);
     }
   }
-  return { needs: [...needs.values()], parseIssues: parsed.issues, unresolvedTemplates };
+  if (!audioByOrdinal) return { needs: [...needs.values()], parseIssues: parsed.issues, unresolvedTemplates };
+  const dialogueAudio = parseScriptPerformanceScenes(parsed, project.characters).dialogues
+    .filter(line => scene[line.blockIndex]?.included !== false && !unresolvedTemplates.some(item => item.blockIndex === line.blockIndex)
+      && (!line.parseIssue || line.parseIssue.code === 'DIALOGUE_UNKNOWN_SPEAKER' || line.parseIssue.code === 'DIALOGUE_AMBIGUOUS_SPEAKER'));
+  const matches = matchDialogueAudioRows(project, dialogueAudio.map(line => {
+    const selected = audioByOrdinal[line.ordinal];
+    return { ...line, draftRowId: String(line.ordinal), manualAudioAssetId: selected?.audioAssetId,
+      sourceStartMs: selected?.sourceStartMs, sourceEndMs: selected?.sourceEndMs };
+  }));
+  const audio = matches.rows.map((match, index) => {
+    const line = dialogueAudio[index]!;
+    const id = `voice${line.ordinal}`;
+    const key = `${line.ordinal}_${line.speakerName}`;
+    const status = match.ready ? 'matched' : match.issue === 'AUDIO_UNSELECTED' ? 'explicit-silent'
+      : match.issue === 'AUDIO_AMBIGUOUS' ? 'ambiguous' : match.issue === 'AUDIO_NOT_FOUND' ? 'missing' : 'unusable';
+    return { id, kind: 'dialogue-audio' as const, status, name: match.audioAsset?.name ?? key,
+      occurrences: [{ blockIndex: line.blockIndex, ordinal: line.ordinal }], speaker: line.speakerName,
+      speakerIssue: line.parseIssue?.code ?? null,
+      selected: match.audioAssetId ? { assetId: match.audioAssetId } : null,
+      candidates: match.ambiguousCandidates.slice(0, 8).map(asset => ({ name: asset.name, ref: { assetId: asset.id } })),
+      candidateCount: match.ambiguousCandidates.length,
+      sourceStartMs: match.sourceStartMs, sourceEndMs: match.sourceEndMs,
+      matchSource: match.matchSource, issueCode: match.issue, issueMessage: match.issueMessage,
+      ...(status === 'missing' ? { externalSearch: { id, search: key } } : {}),
+    };
+  });
+  return { needs: [...needs.values(), ...audio], parseIssues: parsed.issues, unresolvedTemplates };
 }

@@ -179,7 +179,8 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
           item => `${item.code} ${item.message} ${item.shotId ?? ''} ${item.targetId ?? ''}`, item => item) });
     }
     case 'production-needs': {
-      const { needs, parseIssues, unresolvedTemplates } = inspectProductionSceneNeeds(project, target.script, target.scene);
+      const { needs, parseIssues, unresolvedTemplates } = inspectProductionSceneNeeds(project, target.script, target.scene,
+        target.includeDialogueAudio || target.audioByOrdinal ? target.audioByOrdinal ?? {} : undefined);
       return ok({ parseIssues, unresolvedTemplates,
         ...projectPage(needs, target, need => need.name ?? '', need => need) });
     }

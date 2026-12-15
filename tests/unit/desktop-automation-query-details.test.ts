@@ -235,3 +235,24 @@ it('separates authored production gaps from schema errors and never inspects fra
   });
   expect(inspectProductionCheck(corrupt, shotId)).toEqual({ stateChecksCompleted: false, findings: [] });
 });
+
+it('uses the formal dialogue matcher to separate available, silent, ambiguous and missing recordings', () => {
+  const project = buildProject();
+  const audio = (id: number, name: string) => ({ kind: 'audio' as const, id: fixtureId(id), name,
+    relativePath: `assets/voice${id}.wav`, mimeType: 'audio/wav', durationMs: 1000 });
+  editorProjectStore.open('C:/example/voice-needs.pandastage', { ...project,
+    assets: [...project.assets, audio(35, '1_旁白'), audio(36, '2_旁白'), audio(37, '3_旁白'), audio(38, '3_旁白')] });
+  const snapshot = editorProjectStore.getSnapshot();
+  const script = '镜头：测试\n对白：\n旁白：找到。\n旁白：静音。\n旁白：两个候选。\n旁白：尚无。';
+  const input = { kind: 'production-needs', script, audioByOrdinal: { 2: { audioAssetId: null } } };
+  expect(query(input)).toMatchObject({ ok: true, data: { total: 4, items: [
+    { kind: 'dialogue-audio', status: 'matched', selected: { assetId: fixtureId(35) }, sourceEndMs: 1000 },
+    { kind: 'dialogue-audio', status: 'explicit-silent', selected: null },
+    { kind: 'dialogue-audio', status: 'ambiguous', selected: null, candidateCount: 2 },
+    { kind: 'dialogue-audio', status: 'missing', externalSearch: { search: '4_旁白' } },
+  ] } });
+  expect(query({ ...input, limit: 1, audioByOrdinal: { 1: { audioAssetId: fixtureId(35), sourceEndMs: 1200 } } }))
+    .toMatchObject({ ok: true, data: { items: [{ status: 'unusable', issueCode: 'SOURCE_RANGE_INVALID' }] } });
+  expect(query({ kind: 'production-needs', script })).toMatchObject({ ok: true, data: { total: 0 } });
+  expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+});

@@ -491,7 +491,8 @@ export async function startDesktopAutomation(options: {
         };
         if ('script' in unit) {
           const command: ScriptApplyCommand = { name: 'script.apply', session: job.session,
-            expectedRevision: revision, script: unit.script, allowPartialConfirm: unit.allowPartialConfirm };
+            expectedRevision: revision, script: unit.script, allowPartialConfirm: unit.allowPartialConfirm,
+            audioByOrdinal: unit.audioByOrdinal };
           runProduction(target, operationId, command, job, onOutcome);
         } else if (!observedShot || !options.frameObservation) {
           step.status = 'failed';

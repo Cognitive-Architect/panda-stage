@@ -934,6 +934,14 @@ it('saves a shared background for explicitly selected new shots without rebuildi
 
 it('resolves a forward-declared Shot alias into a formal observation only after its source is saved', async () => {
   const { directory, root, editor, scripts, sync } = await harness(undefined, false, editorProjectStore);
+  const audioAssetId = randomUUID();
+  const wav = await readFile(path.resolve('tests/fixtures/assets/熊猫 声音.wav'));
+  await writeFile(path.join(root, 'assets/voice.wav'), wav);
+  editor.editProject(project => ({ ...project, assets: [...project.assets, {
+    id: audioAssetId, kind: 'audio', name: '实际录音', relativePath: 'assets/voice.wav',
+    durationMs: 250, mimeType: 'audio/wav', sha256: createHash('sha256').update(wav).digest('hex'),
+  }] }), '导入配音');
+  await sync();
   const controller = new GenesisActorCreationController(editor);
   const actions = {
     plan: async (request: Parameters<GenesisScriptService['plan']>[0]) => scripts.plan(request),
@@ -984,7 +992,8 @@ it('resolves a forward-declared Shot alias into a formal observation only after 
       projectId: before.project.id, instanceId: editor.getProjectInstanceId() };
     const receipt = { session, operationId: randomUUID() };
     const args = { ...receipt, expectedRevision: before.revision };
-    const create = { id: 'create', script: '镜头：有名镜头', shotAliases: { hero: 1 } };
+    const create = { id: 'create', script: '镜头：有名镜头\n对白：\n旁白：有录音。',
+      shotAliases: { hero: 1 }, audioByOrdinal: { 1: { audioAssetId, sourceStartMs: 40, sourceEndMs: 200 } } };
     const look = { id: 'review', dependsOn: ['create'], observe: { unitId: 'create', shotAlias: 'hero', frameIndexes: [0, 4] } };
     await expect(run('production.submit', { ...args, script: { units: [{ ...look, observe: { ...look.observe, shotAlias: 'unknown' } }, create] } }))
       .rejects.toMatchObject({ stdout: expect.stringContaining('INVALID_REQUEST') });
@@ -1001,8 +1010,11 @@ it('resolves a forward-declared Shot alias into a formal observation only after 
       { id: 'review', status: 'succeeded', revision: before.revision + 1, observationJobId: observed.jobId, shotIds: [target.id] },
     ] } });
     expect(kinds).toEqual(['script.apply', 'query']);
-    expect(editor.history.getSnapshot().undoCount).toBe(1);
+    expect(editor.history.getSnapshot().undoCount).toBe(2);
     expect(JSON.parse(await readFile(path.join(root, 'project.json'), 'utf8')).shots)
-      .toContainEqual(expect.objectContaining({ id: target.id, name: '有名镜头' }));
+      .toContainEqual(expect.objectContaining({ id: target.id, name: '有名镜头',
+        dialogues: [expect.objectContaining({ audioClipId: expect.any(String) })],
+        audioClips: [expect.objectContaining({ assetId: audioAssetId, role: 'dialogue', offsetMs: 40 })],
+      }));
   } finally { close(); editor.clear(); }
 });

@@ -133,12 +133,18 @@ const structuredScript = z.strictObject({
 export const DesktopScriptInputSchema = z.union([scriptText, structuredScript]);
 
 
+export const ScriptAudioByOrdinalSchema = z.record(z.string().regex(/^\d+$/u), z.strictObject({
+  audioAssetId: z.uuid().nullable().optional(),
+  sourceStartMs: z.number().int().nonnegative().optional(),
+  sourceEndMs: z.number().int().nonnegative().optional(),
+}));
 const productionUnitIdentity = { id: key, dependsOn: z.array(key).max(31).optional() };
 const ProductionUnit = z.union([
   z.strictObject({
     ...productionUnitIdentity,
     script: DesktopScriptInputSchema,
     allowPartialConfirm: z.boolean().optional(),
+    audioByOrdinal: ScriptAudioByOrdinalSchema.optional(),
     shotAliases: z.record(key, z.number().int().min(1).max(64))
       .refine(entries => Object.keys(entries).length <= 32, 'Declare at most 32 Shot aliases.').optional(),
   }),

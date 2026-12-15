@@ -13,7 +13,7 @@ import { GenesisCompletionChoiceSchema } from './genesis-completion-api';
 import { GenesisVisualEditSchema } from './genesis-visual-api';
 import { CharacterAppearanceShape } from './character-appearance-api';
 import { GenesisSceneOverridesSchema, GenesisScriptUpdateRequestSchema, GenesisSharedBackgroundSchema } from './genesis-script-api';
-import { DesktopScriptInputSchema, ProductionScriptSchema } from './structured-script-input';
+import { DesktopScriptInputSchema, ProductionScriptSchema, ScriptAudioByOrdinalSchema } from './structured-script-input';
 import { z } from 'zod';
 import { ProjectResourceImportRecoverySchema, ProjectResourceImportSelectionSchema, ProjectResourceImportReuseChoiceSchema } from './project-resource-import-api';
 import { FlaMediaIdSchema } from './fla-import-api';
@@ -87,11 +87,6 @@ const ShotTitleSchema = z.string().trim().min(1).max(200);
 const ShotCreateSchema = z.strictObject({ name: z.literal('shot.create'), title: ShotTitleSchema,
   durationMs: TimeMsSchema.min(SHOT_MIN_DURATION_MS) });
 const ShotRenameSchema = z.strictObject({ name: z.literal('shot.rename'), title: ShotTitleSchema, shotId: z.uuid() });
-const ScriptAudioOverrideSchema = z.object({
-  audioAssetId: z.uuid().nullable().optional(),
-  sourceStartMs: TimeMsSchema.optional(),
-  sourceEndMs: TimeMsSchema.optional(),
-}).strict();
 const ScriptCommandShape = {
   script: DesktopScriptInputSchema,
   includeBindings: z.boolean().optional(),
@@ -100,7 +95,7 @@ const ScriptCommandShape = {
   speechPace: z.number().min(0.5).max(2).optional(),
   dialogueDurationByOrdinal: z.record(z.string().regex(/^[1-9]\d*$/u), TimeMsSchema.min(1)).optional(),
   excludedDirectiveIds: z.array(z.string().min(1).max(128)).max(128).optional(),
-  audioByOrdinal: z.record(z.string().regex(/^\d+$/u), ScriptAudioOverrideSchema).optional(),
+  audioByOrdinal: ScriptAudioByOrdinalSchema.optional(),
   defaultDurationMs: z.number().int().positive().optional(),
   scene: GenesisSceneOverridesSchema.optional(),
   update: GenesisScriptUpdateRequestSchema.optional(),
@@ -164,7 +159,8 @@ const QueryTargetSchema = z.discriminatedUnion('kind', [
     severity: z.enum(['error', 'review', 'pending']).optional() }),
   z.strictObject({ kind: z.literal('production-context'), sections: ProductionContextSections.optional() }),
   z.strictObject({ kind: z.literal('production-needs'), script: DesktopScriptInputSchema,
-    scene: GenesisSceneOverridesSchema.optional(), ...QueryPage }),
+    scene: GenesisSceneOverridesSchema.optional(), includeDialogueAudio: z.boolean().optional(),
+    audioByOrdinal: ScriptAudioByOrdinalSchema.optional(), ...QueryPage }),
   z.strictObject({ kind: z.literal('project') }),
   z.strictObject({ kind: z.enum(['shot-templates', 'animation-segments']), ...QueryPage }),
   z.strictObject({ kind: z.literal('action-recipes'), ...QueryPage }),
