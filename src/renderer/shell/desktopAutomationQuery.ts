@@ -12,7 +12,7 @@ import { summarizeDesktopLayerVisual } from './desktopAutomationLayerVisual';
 import { listDesktopGraphics, queryDesktopGraphicNodes } from './desktopAutomationGraphic';
 import { CharacterEndEffectorLockService } from '../../domain/services/CharacterEndEffectorLockService';
 import { CharacterVectorSkinService } from '../../domain/services/CharacterVectorSkinService';
-import { evaluatePreparedShotAtTime } from '../../domain/evaluate-shot-at-time';
+import { evaluatePreparedShotObjectAtTime } from '../../domain/evaluate-shot-at-time';
 import { prepareShotCached } from '../../domain/prepared-shot';
 import { resolveCharacterArmChains, resolveCharacterPartVisualSource, resolveExpressionVisualSource, type Character } from '../../domain/models/character';
 import type { Asset } from '../../domain/models/asset';
@@ -567,12 +567,11 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
       animationFirstFrame: layer.animationFirstFrame, animationSourceRange: layer.animationSourceRange } : {}) };
   if (target.timeMs === undefined) return ok({ shotId: shot.id, object });
   try {
-    const evaluatedShot = evaluatePreparedShotAtTime(prepareShotCached(project, shot), target.timeMs);
-    const evaluatedLayer = evaluatedShot.layers.find(entry => entry.id === id);
-    if (!evaluatedLayer) return { ok: false, code: 'NOT_FOUND', message: 'Object not found in the evaluated Shot.' };
+    const evaluated = evaluatePreparedShotObjectAtTime(prepareShotCached(project, shot), id, target.timeMs);
+    if (!evaluated) return { ok: false, code: 'NOT_FOUND', message: 'Object not found in the evaluated Shot.' };
     const { x, y, scaleX, scaleY, rotationDeg, flipX, opacity, visible, currentExpressionId, characterBonePose,
-      effectiveCameraSpace, assetId } = evaluatedLayer;
-    const timeMs = evaluatedShot.timeMs;
+      effectiveCameraSpace, assetId } = evaluated.layer;
+    const { timeMs } = evaluated;
     return ok({ shotId: shot.id, object: { ...object, timeDomain: 'shot-local', timeMs,
       evaluated: { x, y, scaleX, scaleY, rotationDeg, flipX, opacity, visible, currentExpressionId, assetId,
         ...(characterBonePose ? { characterBonePose } : {}), cameraSpace: effectiveCameraSpace ?? 'world' } },

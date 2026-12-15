@@ -394,6 +394,9 @@ it('shares untouched validated catalogs across a Shot edit and keeps Undo/Redo a
   expect(edited.project.animations).toBe(before.project.animations);
   expect(edited.project.characters).toBe(before.project.characters);
   expect(edited.project.shots[0]?.name).toBe('New shot name');
+  expect(edited.project.shots[0]?.layers[0]).toBe(before.project.shots[0]?.layers[0]);
+  expect(edited.project.shots[0]?.timelineEvents).toBe(before.project.shots[0]?.timelineEvents);
+  expect(edited.project.shots[1]).toBe(before.project.shots[1]);
   expect(store.undo()).toBe(true);
   expect(store.getSnapshot()?.project).toBe(before.project);
   expect(store.redo()).toBe(true);

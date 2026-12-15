@@ -33,6 +33,7 @@ export {
   assertLayerClipFinalScalesInBounds,
   evaluateLayerPreTrackState,
   evaluatePreparedShotAtTime,
+  evaluatePreparedShotObjectAtTime,
   evaluateShotAtTime,
   normalizeShotTimeMs,
   resolveEffectiveMouthCue,

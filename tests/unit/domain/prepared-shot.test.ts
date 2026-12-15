@@ -5,6 +5,7 @@ import {
   evaluateLayerMotionAtTime,
   evaluateLayerMotionFromEvents,
   evaluatePreparedShotAtTime,
+  evaluatePreparedShotObjectAtTime,
   evaluateShotAtTime,
   preparedLayerEvents,
   prepareShot,
@@ -385,6 +386,7 @@ it('reuses only exact discrete local intervals and re-evaluates parent space on 
   expect(a.parentSpace).toBeDefined();
   expect(b.parentSpace?.tx).not.toEqual(a.parentSpace?.tx);
   expect(at(350)).toMatchObject({ visible: true, flipX: true });
+  expect(evaluatePreparedShotObjectAtTime(prepared, IDS.layerAsset, 350)?.layer.parentSpace?.tx).toBe(350);
   expect(at(349)).toMatchObject({ visible: false, flipX: false });
   expect(at(119)).toMatchObject({ visible: true, flipX: false });
   const edited = { ...shot, timelineEvents: [] };
@@ -407,4 +409,6 @@ it('keeps continuous tween samples exact, across holds, reverse seeks and edited
     .toEqual([60, 160, 210, 10, 90, 90, 110]);
   expect(x({ ...shot, timelineEvents: [{ ...first, to: { x: 410, y: 0 } }, jump] }, 350)).toBe(410);
   expect(x(shot, 350)).toBe(210);
+  expect(evaluatePreparedShotObjectAtTime(prepareShotCached(project, shot), IDS.layerAsset, 250))
+    .toMatchObject({ timeMs: 250, layer: { x: 160 } });
 });

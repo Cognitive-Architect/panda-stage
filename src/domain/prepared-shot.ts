@@ -13,6 +13,7 @@ import {
   type ShotCoverageMaskResolution,
 } from './coverage-mask';
 import { compareShakeEventOrder, compareTimelineEventOrder } from './evaluate-layer-motion';
+import { hasLayerWorldSpace } from './layer-parent-space';
 import { shotWithRetainedInterpolation } from './retained-shot-interpolation';
 
 /**
@@ -63,6 +64,7 @@ export interface PreparedShot {
   readonly lookups: PreparedShotLookups;
   /** Potential parent/attachment participation, resolved once. */
   readonly hasEndEffectorLocks: boolean;
+  readonly hasLayerWorldSpace: boolean;
 }
 
 const EMPTY_EVENTS: PreparedLayerEvents = {
@@ -136,6 +138,18 @@ function prepareLayerEvents(events: readonly TimelineEvent[]): PreparedLayerEven
     // Legacy overlapping actions follow authored order, not the draw/event sort.
     characterActions: bucket.characterActions,
   };
+}
+
+const compiledEventsByLayer = new WeakMap<Layer, PreparedLayerEvents>();
+
+function reusePreparedLayerEvents(layer: Layer | undefined, events: readonly TimelineEvent[]): PreparedLayerEvents {
+  if (!layer) return prepareLayerEvents(events);
+  const previous = compiledEventsByLayer.get(layer);
+  if (previous && previous.authored.length === events.length &&
+      previous.authored.every((event, i) => event === events[i])) return previous;
+  const prepared = prepareLayerEvents(events);
+  compiledEventsByLayer.set(layer, prepared);
+  return prepared;
 }
 
 export interface LocalLayerActivity {
@@ -226,7 +240,7 @@ export function prepareShot(project: Project, rawShot: Shot, lookups = scanLooku
   }
   const eventsByLayerId = new Map<string, PreparedLayerEvents>();
   for (const [layerId, events] of grouped) {
-    eventsByLayerId.set(layerId, prepareLayerEvents(events));
+    eventsByLayerId.set(layerId, reusePreparedLayerEvents(layersById.get(layerId), events));
   }
   const localActivityByLayerId = new Map<string, LocalLayerActivity>();
   for (const layer of layers) {
@@ -245,6 +259,7 @@ export function prepareShot(project: Project, rawShot: Shot, lookups = scanLooku
     emptyLayerEvents: EMPTY_EVENTS,
     coverageMasks: resolveShotCoverageMasks(shot),
     lookups,
+    hasLayerWorldSpace: hasLayerWorldSpace(shot),
     hasEndEffectorLocks: layers.some((layer) => (layer.endEffectorLocks?.length ?? 0) > 0),
   };
 }

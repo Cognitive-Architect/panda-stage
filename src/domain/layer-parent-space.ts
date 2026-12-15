@@ -161,11 +161,15 @@ export function validBatchLayerParentTargets(
   );
 }
 
-export function applyLayerParenting(project: Project, shot: Shot, layers: EvaluatedLayer[], timeMs: number): EvaluatedLayer[] {
-  if (!shot.layers.some((layer) =>
+export function hasLayerWorldSpace(shot: Shot): boolean {
+  return shot.layers.some(layer =>
     layer.parentLayerId || layer.parentSpaceOffset || layer.parentKeys?.length ||
     layer.depth !== undefined || layer.depthKeys || layer.cameraSpace,
-  )) return layers;
+  );
+}
+
+export function applyLayerParenting(project: Project, shot: Shot, layers: EvaluatedLayer[], timeMs: number): EvaluatedLayer[] {
+  if (!hasLayerWorldSpace(shot)) return layers;
   const evaluated = new Map(layers.map((layer) => [layer.id, layer]));
   const usingAttachmentFallback = new Set<string>();
   // Per-invocation, per-owner-Layer-instance attachment lookup (no cross-frame cache).

@@ -13,6 +13,35 @@ import type {
 import { HistoryStore } from '../../history/HistoryStore';
 import { ProjectCommand } from '../../history/commands/ProjectCommand';
 
+// Full Project validation still owns cross-object constraints. Recover only
+// exact references already accepted by the previous transaction, after parsing.
+function shareValidatedShotInputs(previous: Project, proposed: Project, parsed: Project): Project['shots'] {
+  if (proposed.shots === previous.shots) return previous.shots;
+  const oldShots = new Map(previous.shots.map(shot => [shot.id, shot]));
+  return parsed.shots.map((shot, i) => {
+    const candidate = proposed.shots[i];
+    const prior = oldShots.get(shot.id);
+    if (!prior || candidate?.id !== shot.id) return shot;
+    if (prior === candidate) return prior;
+    const oldLayers = new Set(prior.layers);
+    const oldEvents = new Set(prior.timelineEvents);
+    return {
+      ...shot,
+      layers: shot.layers.map((layer, j) => {
+        const input = candidate.layers[j];
+        // Shot normalization can remove a dialogue-anchor ID from unchanged
+        // motion tracks after another field changes. Leave those to the parser.
+        return input && layer.id === input.id && !input.shotMotion && oldLayers.has(input) ? input : layer;
+      }),
+      timelineEvents: candidate.timelineEvents === prior.timelineEvents ? prior.timelineEvents :
+        shot.timelineEvents.map((event, j) => {
+          const input = candidate.timelineEvents?.[j];
+          return input && event.id === input.id && oldEvents.has(input) ? input : event;
+        }),
+    };
+  });
+}
+
 export interface EditorProjectSnapshot {
   projectRoot: string;
   project: Project;
@@ -238,6 +267,7 @@ export class EditorProjectStore {
     const previous = current.project;
     const canonical = {
       ...parsedProject,
+      shots: shareValidatedShotInputs(previous, rawProject, parsedProject),
       assets: rawProject.assets === previous.assets ? previous.assets : parsedProject.assets,
       animations: rawProject.animations === previous.animations ? previous.animations : parsedProject.animations,
       characters: rawProject.characters === previous.characters ? previous.characters : parsedProject.characters,

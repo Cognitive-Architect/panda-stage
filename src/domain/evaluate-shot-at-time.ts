@@ -972,13 +972,32 @@ export function evaluatePreparedShotAtTime(
   requestedTimeMs: number,
   options?: ShotEvaluationOptions,
 ): EvaluatedShot {
+  return evaluatePreparedShot(prepared, requestedTimeMs, options);
+}
+
+/** A single-object query can skip unrelated local solvers when no scene-wide
+ * parenting/depth/lock pass is needed. Masks still use the full prepared graph. */
+export function evaluatePreparedShotObjectAtTime(
+  prepared: PreparedShot, layerId: string, requestedTimeMs: number,
+): { timeMs: number; layer: EvaluatedLayer } | undefined {
+  const authored = prepared.layersById.get(layerId);
+  if (!authored) return undefined;
+  const output = evaluatePreparedShot(prepared, requestedTimeMs, undefined,
+    prepared.hasLayerWorldSpace || prepared.hasEndEffectorLocks ? undefined : authored);
+  const layer = output.layers.find(entry => entry.id === layerId);
+  return layer ? { timeMs: output.timeMs, layer } : undefined;
+}
+
+function evaluatePreparedShot(
+  prepared: PreparedShot, requestedTimeMs: number, options?: ShotEvaluationOptions, independentLayer?: Layer,
+): EvaluatedShot {
   const { project, shot, lookups } = prepared;
   const timeMs = normalizeShotTimeMs(requestedTimeMs, prepared.durationMs);
   const coverageMaskResolution = prepared.coverageMasks;
   const includeShake = options?.includeShake !== false;
   const noShakes: readonly ShakeEvent[] = [];
 
-  const layers = prepared.layers
+  const layers = (independentLayer ? [independentLayer] : prepared.layers)
     .map((layer): EvaluatedLayer => {
       const activity = prepared.localActivityByLayerId.get(layer.id);
       const boundary = activity && Number.isFinite(timeMs) ? localPoseBoundary(activity.boundaries, timeMs) : undefined;
@@ -1247,7 +1266,7 @@ export function evaluatePreparedShotAtTime(
   // parent-space evaluation. The end-effector lock pass (#1456) re-parents the
   // Shot from the raw Layers, so projecting masks before it would drop them on
   // every solved frame (#1464 R1).
-  const parentedLayers = applyLayerParenting(project, shot, layers, timeMs);
+  const parentedLayers = prepared.hasLayerWorldSpace ? applyLayerParenting(project, shot, layers, timeMs) : layers;
   if (!prepared.hasEndEffectorLocks) {
     // No authored locks: keep the byte-identical pre-#1456 evaluation path.
     return {
