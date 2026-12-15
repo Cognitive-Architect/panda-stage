@@ -30,7 +30,7 @@ async function withObservation(work: (context: Context) => Promise<void>, lightw
   const projectId = project.id, instanceId = 1, revision = 0;
   const renderer: FrameRenderer = {
     loadProbe: vi.fn(),
-    loadFormal: vi.fn(async req => ({ jobId: req.jobId, acknowledged: true })),
+    loadFormal: vi.fn(async req => ({ jobId: req.jobId, acknowledged: true as const })),
     renderFrame: vi.fn(async req => {
       const bytes = Buffer.alloc(26);
       Buffer.from('89504e470d0a1a0a', 'hex').copy(bytes);
@@ -98,7 +98,7 @@ it.each(['cancelled', 'failed'] as const)('cleans owned partial lightweight fram
 it('does not adopt or remove a replacement written just after formal fallback capture', async () => {
   await withObservation(async ({ root, observer, request, renderer }) => {
     let replacement: string | undefined;
-    vi.mocked(renderer.releaseJob).mockImplementationOnce(() => {
+    vi.mocked(renderer.releaseJob!).mockImplementationOnce(() => {
       const dir = readdirSync(root).find(name => name.startsWith('panda-observe-'))!;
       const frameDir = path.join(root, dir, 'frames');
       replacement = path.join(frameDir, readdirSync(frameDir)[0]!);
