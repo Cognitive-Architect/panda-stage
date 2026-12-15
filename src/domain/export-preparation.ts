@@ -11,7 +11,8 @@ import {
 } from './models/flaGraphicStructure';
 import { evaluateFlaGraphicVisual } from './evaluate-fla-graphic';
 import { selectFlaGraphicSubtreeVisual } from './fla-graphic-subtree';
-import { evaluateShotAtTime } from './evaluate-shot-at-time';
+import { evaluatePreparedShotAtTime } from './evaluate-shot-at-time';
+import { prepareShotCached } from './prepared-shot';
 import { resolveLayerAnimationTimeLink } from './animation-time-link';
 import { listCharacterActionVisualAssetIds, MOUTH_FLAP_PERIOD_MS, MOUTH_OPEN_MS, projectShotMouth } from './selectors/temporalRender';
 import { resolveDialogueSpeakerLayer } from './selectors/dialogue-speaker';
@@ -231,7 +232,7 @@ function characterVisibleDuringMouthOpen(
     const segmentStartMs = stateChangeTimes[index]!;
     const segmentEndMs = stateChangeTimes[index + 1] ?? activeEndMs;
     if (segmentStartMs >= segmentEndMs) continue;
-    const visible = evaluateShotAtTime(shot, segmentStartMs, project).layers.some(
+    const visible = evaluatePreparedShotAtTime(prepareShotCached(project, shot), segmentStartMs).layers.some(
       (layer) => layer.id === speakerLayerId && layer.visible,
     );
     if (!visible) continue;
@@ -272,7 +273,7 @@ function addShotVisualAssets(
     visualTimes.add((voice ?? dialogue).endMs);
   }
   for (const timeMs of visualTimes) {
-    const evaluatedShot = evaluateShotAtTime(shot, timeMs, project);
+    const evaluatedShot = evaluatePreparedShotAtTime(prepareShotCached(project, shot), timeMs);
     const projected = projectShotMouth(project, shot, evaluatedShot);
     for (const [layerIndex, baseLayer] of evaluatedShot.layers.entries()) {
       const poseLayer = projected.layers[layerIndex];
@@ -413,7 +414,7 @@ function addShotAnimationMedia(
     return bucket;
   };
   for (const timeMs of [...sampleTimes].sort((left, right) => left - right)) {
-    const evaluatedShot = evaluateShotAtTime(shot, timeMs, project);
+    const evaluatedShot = evaluatePreparedShotAtTime(prepareShotCached(project, shot), timeMs);
     for (const evaluatedLayer of evaluatedShot.layers) {
       if (!evaluatedLayer.visible || (outputLayerId && evaluatedLayer.id !== outputLayerId)) continue;
       const layer = shot.layers.find((candidate) => candidate.id === evaluatedLayer.id);

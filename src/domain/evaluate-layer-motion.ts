@@ -16,7 +16,11 @@ export interface EvaluatedLayerMotion {
   readonly displayPosition: Point;
 }
 
-function timelineEventOrder(left: TimelineEvent, right: TimelineEvent): number {
+/** Formal per-Layer event order used by Move accumulation. */
+export function compareTimelineEventOrder(
+  left: Pick<TimelineEvent, 'startMs' | 'id'>,
+  right: Pick<TimelineEvent, 'startMs' | 'id'>,
+): number {
   return left.startMs - right.startMs || left.id.localeCompare(right.id);
 }
 
@@ -25,7 +29,7 @@ function timelineEventOrder(left: TimelineEvent, right: TimelineEvent): number {
  * event id. This keeps floating-point accumulation stable when persisted
  * event ids or the input array order changes.
  */
-function shakeEventOrder(left: ShakeEvent, right: ShakeEvent): number {
+export function compareShakeEventOrder(left: ShakeEvent, right: ShakeEvent): number {
   return (
     left.startMs - right.startMs ||
     left.endMs - right.endMs ||
@@ -34,6 +38,8 @@ function shakeEventOrder(left: ShakeEvent, right: ShakeEvent): number {
     left.amplitudeY - right.amplitudeY
   );
 }
+
+const NO_EVENTS: readonly never[] = [];
 
 function interpolate(from: number, to: number, progress: number): number {
   return from + (to - from) * progress;
@@ -48,14 +54,15 @@ function ease(progress: number, easing: MoveEvent['easing']): number {
     : 1 - Math.pow(-2 * progress + 2, 2) / 2;
 }
 
-function evaluateMoveAtTime(
+/** `moveEvents` must already follow `compareTimelineEventOrder`. */
+function applyMoveAtTime(
   basePosition: Point,
   moveEvents: readonly MoveEvent[],
   timeMs: number,
 ): Point {
   const mainPosition = { x: basePosition.x, y: basePosition.y };
 
-  for (const event of [...moveEvents].sort(timelineEventOrder)) {
+  for (const event of moveEvents) {
     // Preserve the formal Move semantics: a future event does not overwrite
     // the current state, while a completed event holds its final endpoint.
     if (timeMs < event.startMs) {
@@ -74,13 +81,14 @@ function evaluateMoveAtTime(
   return mainPosition;
 }
 
-function evaluateShakeAtTime(
+/** `shakeEvents` must already follow `compareShakeEventOrder`. */
+function applyShakeAtTime(
   shakeEvents: readonly ShakeEvent[],
   timeMs: number,
 ): Point {
   const shakeOffset = { x: 0, y: 0 };
 
-  for (const event of [...shakeEvents].sort(shakeEventOrder)) {
+  for (const event of shakeEvents) {
     if (timeMs < event.startMs || timeMs > event.endMs) {
       continue;
     }
@@ -94,6 +102,38 @@ function evaluateShakeAtTime(
 }
 
 /**
+ * Resolve Position + Shake from already grouped, already ordered event lists.
+ *
+ * This is the steady-state seam used by PreparedShot: callers group/sort once
+ * per Snapshot instead of per rendered frame. The result is runtime-only and
+ * never written back into the Project.
+ */
+export function evaluateLayerMotionFromEvents(
+  basePosition: Point,
+  moveEvents: readonly MoveEvent[],
+  shakeEvents: readonly ShakeEvent[],
+  timeMs: number,
+): EvaluatedLayerMotion {
+  const mainPosition = applyMoveAtTime(
+    basePosition,
+    moveEvents.length > 0 ? moveEvents : NO_EVENTS,
+    timeMs,
+  );
+  const shakeOffset = applyShakeAtTime(
+    shakeEvents.length > 0 ? shakeEvents : NO_EVENTS,
+    timeMs,
+  );
+  return {
+    mainPosition,
+    shakeOffset,
+    displayPosition: {
+      x: mainPosition.x + shakeOffset.x,
+      y: mainPosition.y + shakeOffset.y,
+    },
+  };
+}
+
+/**
  * Resolve Position + Shake once for one layer. The result is runtime-only:
  * it is never written into the Project or treated as an authored key.
  *
@@ -101,29 +141,25 @@ function evaluateShakeAtTime(
  * Shot evaluator. Move events keep their existing start/id ordering, while
  * Shake is evaluated independently and added only after main Position is
  * complete.
+ *
+ * This convenience entry filters and orders an arbitrary event list; the Shot
+ * hot path consumes `evaluateLayerMotionFromEvents` with prepared lists.
  */
 export function evaluateLayerMotionAtTime(
   layer: Pick<Layer, 'id' | 'x' | 'y'>,
   events: readonly TimelineEvent[],
   timeMs: number,
 ): EvaluatedLayerMotion {
-  const layerEvents = events.filter((event) => event.layerId === layer.id);
-  const moveEvents = layerEvents.filter(
-    (event): event is MoveEvent => event.type === 'move',
-  );
-  const shakeEvents = layerEvents.filter(
-    (event): event is ShakeEvent => event.type === 'shake',
-  );
-  const mainPosition = evaluateMoveAtTime(
+  const moveEvents = events
+    .filter((event): event is MoveEvent => event.layerId === layer.id && event.type === 'move')
+    .sort(compareTimelineEventOrder);
+  const shakeEvents = events
+    .filter((event): event is ShakeEvent => event.layerId === layer.id && event.type === 'shake')
+    .sort(compareShakeEventOrder);
+  return evaluateLayerMotionFromEvents(
     { x: layer.x, y: layer.y },
     moveEvents,
+    shakeEvents,
     timeMs,
   );
-  const shakeOffset = evaluateShakeAtTime(shakeEvents, timeMs);
-  const displayPosition = {
-    x: mainPosition.x + shakeOffset.x,
-    y: mainPosition.y + shakeOffset.y,
-  };
-
-  return { mainPosition, shakeOffset, displayPosition };
 }

@@ -29,7 +29,8 @@ import {
   useState,
 } from 'react';
 import {
-  evaluateShotAtTime,
+  evaluatePreparedShotAtTime,
+  prepareShotCached,
   mapProjectTime,
   prepareShotCamera,
   projectDurationMs,
@@ -624,7 +625,7 @@ export function ProductPreviewOverlay({
       const startedAt = previewDiagnosticNow();
       const evaluated = outputLayerId
         ? selectExportDrawingLayers(evaluateExportShotAtTime(project, shot, activeShotTimeMs, undefined, dialogueSilence, outputLayerId))
-        : evaluateShotAtTime(shot, activeShotTimeMs, project);
+        : evaluatePreparedShotAtTime(prepareShotCached(project, shot), activeShotTimeMs);
       recordPreviewDuration('evaluate-shot', startedAt, {
         timeMs: activeShotTimeMs,
         layerCount: evaluated.layers.length,

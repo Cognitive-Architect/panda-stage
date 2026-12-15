@@ -2,7 +2,8 @@ import {
   applyResolvedCoverageMasks,
   evaluateLayerMotionAtTime,
   buildEditorStageRenderModel,
-  evaluateShotAtTime,
+  evaluatePreparedShotAtTime,
+  prepareShotCached,
   projectShotDialogueVisual,
   resolveLayerImageAsset,
   resolveShotCoverageMasks,
@@ -68,7 +69,7 @@ export interface EditorTemporalCanvasModel {
  */
 function buildBaseEditorShot(project: Project, shot: Shot): EvaluatedShot {
   const evaluatedAtZero = new Map(
-    evaluateShotAtTime(shot, 0, project).layers.map((layer) => [layer.id, layer]),
+    evaluatePreparedShotAtTime(prepareShotCached(project, shot), 0).layers.map((layer) => [layer.id, layer]),
   );
   const layers = [...shot.layers]
     .sort((left, right) => left.zIndex - right.zIndex)
@@ -157,7 +158,7 @@ export function evaluateEditorCanvasShot(
     return projectShotDialogueVisual(
       project,
       shot,
-      evaluateShotAtTime(shot, currentTimeMs, project),
+      evaluatePreparedShotAtTime(prepareShotCached(project, shot), currentTimeMs),
       activeDialogueId,
       dialogueSilence,
     );
@@ -180,7 +181,7 @@ export function evaluateEditorCanvasShot(
       event.startMs === 0,
   )
     ? (() => {
-        const atZero = evaluateShotAtTime(shot, 0, project);
+        const atZero = evaluatePreparedShotAtTime(prepareShotCached(project, shot), 0);
         const formal = hasConfiguredTalkingFace || manualAtZero.size > 0
           ? projectShotDialogueVisual(project, shot, atZero, activeDialogueId, dialogueSilence) : atZero;
         return {
@@ -212,7 +213,7 @@ export function evaluateEditorCanvasShot(
       parentLayerId || parentSpaceOffset || parentKeys?.length || shotMotion?.tracks.some(({ target }) => target.kind === 'layer'))
     .flatMap((layer) => [layer.id, layer.parentLayerId, ...(layer.parentKeys?.map((key) => key.parentLayerId ?? undefined) ?? [])]));
   if (members.size) {
-    const formal = projectShotDialogueVisual(project, shot, evaluateShotAtTime(shot, 0, project), activeDialogueId, dialogueSilence);
+    const formal = projectShotDialogueVisual(project, shot, evaluatePreparedShotAtTime(prepareShotCached(project, shot), 0), activeDialogueId, dialogueSilence);
     const evaluatedById = new Map(formal.layers.map((layer) => [layer.id, layer]));
     return { ...zeroTimeExpressionShot, layers: zeroTimeExpressionShot.layers.map((layer) =>
       members.has(layer.id) ? evaluatedById.get(layer.id)! : layer) };
