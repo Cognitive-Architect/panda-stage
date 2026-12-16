@@ -1,5 +1,6 @@
 import type { Shot } from '../../../domain';
 import {
+  Clapperboard,
   Copy,
   Clock3,
   Layers3,
@@ -31,6 +32,7 @@ export interface ShotObjectCommandHandlers {
   onEdit: (kind: ShotObjectEditorKind) => boolean;
   onDuplicate: () => void;
   onDuplicateStructure: (includeNonDialogueAudio: boolean) => void;
+  onTakes?: () => boolean;
   onSaveTemplate: () => void;
   onRemove: () => void;
 }
@@ -92,6 +94,14 @@ export function buildShotObjectCommands(
           },
         ]
       : []),
+    ...(handlers.onTakes ? [{
+      id: 'takes',
+      label: '镜头方案…',
+      icon: Clapperboard,
+      group: 'template' as const,
+      transfersFocus: true,
+      run: handlers.onTakes,
+    }] : []),
     {
       id: 'save-template',
       label: '存为镜头模板…',

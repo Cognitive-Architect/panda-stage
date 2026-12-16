@@ -19,6 +19,8 @@ import {
   isMenuOrModalKeyboardTarget,
 } from '../../ui/keyboard';
 import { useConfirmDialog } from '../../ui';
+import { editShotTake } from '../../../domain/services/ShotTakeService';
+import { ShotTakesDialog } from './ShotTakesDialog';
 import { AutoScenePanel } from './AutoScenePanel';
 import { SHOT_CREATE_DEFAULT_DURATION_MS } from './shotCreateDuration';
 import {
@@ -117,6 +119,9 @@ export function ShotManager({
     editorProjectStore.getProjectInstanceId,
   );
   const [status, setStatus] = useState('');
+  const [takeRequest, setTakeRequest] = useState<{
+    shotId: string; projectInstanceId: number; revision: number;
+  } | null>(null);
   const [templateRequest, setTemplateRequest] =
     useState<ShotTemplateRequest | null>(null);
   const [objectEdit, setObjectEdit] = useState<ShotObjectEditSession | null>(
@@ -144,6 +149,12 @@ export function ShotManager({
   const shotById = (shotId: string | null | undefined): Shot | null =>
     (shotId && project?.shots.find((shot) => shot.id === shotId)) || null;
   const objectEditShot = objectEdit ? shotById(objectEdit.shotId) : null;
+  const takeShot = shotById(takeRequest?.shotId);
+  useEffect(() => {
+    if (takeRequest && (!takeShot || takeRequest.projectInstanceId !== projectInstanceId)) {
+      setTakeRequest(null);
+    }
+  }, [takeRequest, takeShot, projectInstanceId]);
   const templateShot = templateRequest
     ? shotById(templateRequest.shotId)
     : null;
@@ -808,6 +819,12 @@ export function ShotManager({
           { mode: 'structure-only', includeNonDialogueAudio },
           'preserve-current',
         ),
+      onTakes: () => {
+        if (!snapshot || projectInstanceId === null || !active || !panelVisible || playbackActive) return false;
+        setTakeRequest({ shotId: shot.id, projectInstanceId, revision: snapshot.revision });
+        setStatus('');
+        return true;
+      },
       onSaveTemplate: () => openTemplateRequest('save', shot.id),
       onRemove: () => { void removeShot(shot.id, { focusNeighbor: true }); },
     });
@@ -999,6 +1016,30 @@ export function ShotManager({
           {status}
         </output>
       ) : null}
+      {takeRequest && takeShot && project && takeRequest.projectInstanceId === projectInstanceId && (
+        <ShotTakesDialog
+          key={takeRequest.shotId}
+          project={project}
+          shot={takeShot}
+          onClose={() => setTakeRequest(null)}
+          onCommit={action => {
+            if (!active || !panelVisible || playbackActive) return '请先停止播放并回到镜头列表。';
+            const stale = validateShotSessionCommit(editorProjectStore, takeRequest);
+            if (stale) return stale;
+            if (editorProjectStore.getSnapshot()?.revision !== takeRequest.revision) {
+              return '工程已变化，请重新打开镜头方案。';
+            }
+            try {
+              editorProjectStore.editProject(live => editShotTake(live, takeShot.id, action), '编辑镜头方案');
+              const next = editorProjectStore.getSnapshot();
+              if (next) setTakeRequest({ ...takeRequest, revision: next.revision });
+              return null;
+            } catch (error) {
+              return error instanceof Error ? error.message : '编辑镜头方案失败。';
+            }
+          }}
+        />
+      )}
       {templateRequest &&
       templateRequest.projectInstanceId === projectInstanceId &&
       (templateRequest.mode === 'create' || templateShot) ? (
