@@ -1,3 +1,5 @@
+import type { SeriesEpisodeOptions, SeriesTemplateOptions } from '../../domain/models/seriesTemplate';
+import { planSeriesTemplate } from '../../domain/services/SeriesTemplateService';
 import { NativeGraphicDrawingControls } from './NativeGraphicDrawingControls';
 import { AdjustmentLayerControls } from './AdjustmentLayerControls';
 import { ParticleEmitterControls } from './ParticleEmitterControls';
@@ -1066,6 +1068,11 @@ export function EditorShell(): React.JSX.Element {
     | { kind: 'save-copy' }
     | null
   >(null);
+  const [seriesTemplateInput, setSeriesTemplateInput] = useState<SeriesTemplateOptions>();
+  const [episodeInput, setEpisodeInput] = useState<Pick<SeriesEpisodeOptions, 'productionOrder' | 'storyStart' | 'storyEnd' | 'resourceMode' | 'storyNote' | 'bindings'>>({
+    productionOrder: 1, storyStart: 0, storyEnd: 1, resourceMode: 'frozen',
+  });
+  const [seriesPlanMessage, setSeriesPlanMessage] = useState('');
   const [newProjectParentDirectory, setNewProjectParentDirectory] =
     useState('');
   const [newProjectParentDirectoryTouched, setNewProjectParentDirectoryTouched] =
@@ -2422,6 +2429,7 @@ export function EditorShell(): React.JSX.Element {
           revision: snapshot.revision,
           parentDirectory,
           templateName: projectName,
+          ...(seriesTemplateInput ? { series: seriesTemplateInput } : {}),
         });
         if (!response.ok) {
           const message = response.error.code === 'PROJECT_ALREADY_EXISTS'
@@ -2488,10 +2496,14 @@ export function EditorShell(): React.JSX.Element {
         return;
       }
       if (projectTemplateMode?.kind === 'from-template') setNewProjectStatus('正在从模板创建工程…');
+      const seriesBase = projectTemplateMode?.kind === 'from-template' ? projectTemplateMode.summary.series : undefined;
+      const episode = seriesBase?.kind === 'template' ? { ...episodeInput, episodeId: crypto.randomUUID(),
+        operationId: crypto.randomUUID(), templateVersionId: seriesBase.spec.versionId } : undefined;
       const response = await window.pandaStage.project.createAt({
         parentDirectory,
         projectName,
         metadata: { name: projectName },
+        ...(episode ? { seriesEpisode: episode } : {}),
         ...(projectTemplateMode?.kind === 'from-template' ? { templateRoot: projectTemplateMode.templateRoot } : {}),
       });
       if (!response.ok) {
@@ -4268,6 +4280,68 @@ export function EditorShell(): React.JSX.Element {
           templateSummary={projectTemplateMode?.kind === 'from-template' ? projectTemplateMode.summary : null}
           projectNameTouched={newProjectNameTouched}
           status={newProjectStatus}
+          seriesFields={projectTemplateMode?.kind === 'save-template' ? <fieldset disabled={busy}>
+            <legend>可复用系列模板</legend>
+            <label><input type="checkbox" checked={!!seriesTemplateInput} onChange={event => {
+              setSeriesPlanMessage('');
+              setSeriesTemplateInput(event.target.checked ? {
+                seriesId: crypto.randomUUID(), templateId: crypto.randomUUID(), versionId: crypto.randomUUID(), version: 1,
+                retain: { actors: true, sets: true, recipes: true, director: true, subtitles: true, delivery: true }, slots: [],
+              } : undefined);
+            }} />建立带版本与可替换槽位的系列模板</label>
+            {seriesTemplateInput && <>
+              <label>系列 ID<input value={seriesTemplateInput.seriesId} onChange={event =>
+                setSeriesTemplateInput({ ...seriesTemplateInput, seriesId: event.target.value })} /></label>
+              <label>模板 ID<input value={seriesTemplateInput.templateId} onChange={event =>
+                setSeriesTemplateInput({ ...seriesTemplateInput, templateId: event.target.value })} /></label>
+              <label>版本号<input type="number" min={1} value={seriesTemplateInput.version} onChange={event =>
+                setSeriesTemplateInput({ ...seriesTemplateInput, version: Number(event.target.value) })} /></label>
+              {Object.entries({ actors: '演员和变体', sets: '可复用布景', recipes: '多人配方', director: '导演规则',
+                subtitles: '字幕样式', delivery: '交付包装及片头尾' }).map(([key, label]) => {
+                const policy = key as keyof SeriesTemplateOptions['retain'];
+                return <label key={key}><input type="checkbox" checked={seriesTemplateInput.retain[policy]} onChange={event =>
+                  setSeriesTemplateInput({ ...seriesTemplateInput, retain: { ...seriesTemplateInput.retain, [policy]: event.target.checked } })} />{label}</label>;
+              })}
+              <button type="button" onClick={() => {
+                const project = editorProjectStore.getSnapshot()?.project;
+                if (!project) return;
+                const newSlots = project.characters.slice(0, 16).map(actor => ({ id: crypto.randomUUID(), label: actor.name,
+                  kind: 'actor' as const, defaultId: actor.id, required: true }));
+                setSeriesTemplateInput({ ...seriesTemplateInput, slots: newSlots });
+              }}>把现有演员设为本集可替换槽位</button>
+              <button type="button" onClick={() => {
+                const project = editorProjectStore.getSnapshot()?.project;
+                if (!project) return;
+                try {
+                  const plan = planSeriesTemplate(project, seriesTemplateInput);
+                  const d = plan.dependencies;
+                  setSeriesPlanMessage(plan.issues.join('；') || `将带走 ${d.actors.length} 个演员、${d.sets.length} 套布景、${d.recipes.length} 个配方、${d.deliveries.length} 个包装；${plan.missing.length} 个槽位需在分集指定。`);
+                } catch (error) { setSeriesPlanMessage(error instanceof Error ? error.message : String(error)); }
+              }}>预览依赖与槽位</button>
+              {seriesPlanMessage && <p role="status">{seriesPlanMessage}</p>}
+            </>}
+          </fieldset> : projectTemplateMode?.kind === 'from-template' && projectTemplateMode.summary.series?.kind === 'template'
+          ? <fieldset disabled={busy}>
+            <legend>从系列模板 v{projectTemplateMode.summary.series.spec.version} 创建新集</legend>
+            {([['productionOrder', '制作顺序'], ['storyStart', '剧情起点'], ['storyEnd', '剧情终点']] as const).map(([key, label]) =>
+              <label key={key}>{label}<input type="number" min={0} value={episodeInput[key]} onChange={event =>
+                setEpisodeInput({ ...episodeInput, [key]: Number(event.target.value) })} /></label>)}
+            <label>资源方式<select value={episodeInput.resourceMode} onChange={event =>
+              setEpisodeInput({ ...episodeInput, resourceMode: event.target.value as SeriesEpisodeOptions['resourceMode'] })}>
+              <option value="frozen">冻结当前版本</option><option value="follow">跟随资源库</option><option value="independent">独立使用</option></select></label>
+            <label>剧情依据<textarea value={episodeInput.storyNote ?? ''} maxLength={4000} onChange={event =>
+              setEpisodeInput({ ...episodeInput, storyNote: event.target.value })} /></label>
+            {projectTemplateMode.summary.series.spec.slots.map(slot => <label key={slot.id}>{slot.label}
+              <select value={episodeInput.bindings?.[slot.id] ?? slot.defaultId ?? ''} onChange={event => {
+                const bindings = { ...episodeInput.bindings };
+                if (event.target.value) bindings[slot.id] = event.target.value; else delete bindings[slot.id];
+                setEpisodeInput({ ...episodeInput, bindings });
+              }}>
+                <option value="">使用模板默认或留空</option>
+                {projectTemplateMode.summary.seriesChoices?.find(row => row.slotId === slot.id)?.values.map(row =>
+                  <option key={row.id} value={row.id}>{row.name}</option>)}
+              </select></label>)}
+          </fieldset> : undefined}
         />
       ) : null}
       {exportQueueOpen && <ExportQueueDialog onClose={() => setExportQueueOpen(false)} />}

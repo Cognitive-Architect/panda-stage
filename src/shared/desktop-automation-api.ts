@@ -1,3 +1,4 @@
+import { SeriesEpisodeOptionsSchema, SeriesTemplateOptionsSchema } from '../domain/models/seriesTemplate';
 import { EditorialPresentationSchema, EditorialSubtitleSchema } from '../domain/models/editorialPresentation';
 import { EditorialAudioMixSchema } from '../domain/models/editorialAudioMix';
 import { EditorialOccurrenceSchema, EditorialSequenceSchema } from '../domain/models/editorialSequence';
@@ -1252,6 +1253,15 @@ export const DesktopLibraryCommandSchema = z.discriminatedUnion('name', [
 ]);
 export type DesktopLibraryCommand = z.infer<typeof DesktopLibraryCommandSchema>;
 export const DesktopAutomationSocketCommandSchema = z.discriminatedUnion('name', [
+  z.strictObject({ name: z.literal('series.template'), sessionId: z.uuid(), action: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('preview'), ...Scene, expectedRevision: TimeMsSchema, series: SeriesTemplateOptionsSchema }),
+    z.strictObject({ kind: z.literal('save'), ...Scene, expectedRevision: TimeMsSchema, series: SeriesTemplateOptionsSchema,
+      parentDirectory: ProjectPathSchema, name: ProjectNameSchema }),
+    z.strictObject({ kind: z.literal('inspect'), templateRoot: ProjectPathSchema }),
+    z.strictObject({ kind: z.literal('episode.preview'), templateRoot: ProjectPathSchema, episode: SeriesEpisodeOptionsSchema }),
+    z.strictObject({ kind: z.literal('episode.create'), templateRoot: ProjectPathSchema, episode: SeriesEpisodeOptionsSchema,
+      parentDirectory: ProjectPathSchema, name: ProjectNameSchema }),
+  ]) }),
   DesktopSeriesCommandSchema,
   ...DesktopAutomationCommandSchema.options,
   ...DesktopExportCommandSchema.options,

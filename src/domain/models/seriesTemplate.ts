@@ -1,0 +1,46 @@
+import { z } from 'zod';
+import { IdSchema, NameSchema } from './common';
+import { ResourceLibraryModeSchema } from './importProvenance';
+
+const Version = z.number().int().min(1).max(100000);
+const clock = z.number().int().nonnegative().safe();
+export const SeriesTemplateSlotSchema = z.strictObject({
+  id: IdSchema,
+  label: NameSchema,
+  kind: z.enum(['actor', 'background', 'prop', 'voice', 'recipe', 'director']),
+  defaultId: z.string().trim().min(1).max(160).optional(),
+  required: z.boolean().default(false),
+});
+
+export const SeriesTemplateOptionsSchema = z.strictObject({
+  seriesId: IdSchema,
+  templateId: IdSchema,
+  versionId: IdSchema,
+  version: Version,
+  retain: z.strictObject({
+    actors: z.boolean(), sets: z.boolean(), recipes: z.boolean(), director: z.boolean(),
+    subtitles: z.boolean(), delivery: z.boolean(),
+  }),
+  slots: z.array(SeriesTemplateSlotSchema).max(64),
+});
+
+export const SeriesEpisodeOptionsSchema = z.strictObject({
+  episodeId: IdSchema, operationId: IdSchema,
+  templateVersionId: IdSchema.optional(),
+  productionOrder: clock, storyStart: clock, storyEnd: clock,
+  resourceMode: ResourceLibraryModeSchema,
+  bindings: z.record(IdSchema, z.string().trim().min(1).max(160)).optional(),
+  storyNote: z.string().max(4000).optional(),
+  previousEpisodeIds: z.array(IdSchema).max(32).optional(),
+}).refine(data => data.storyEnd > data.storyStart, '剧情时间要有明确起止。');
+
+export const SeriesTemplateStateSchema = z.strictObject({
+  kind: z.enum(['template', 'episode']),
+  spec: SeriesTemplateOptionsSchema,
+  source: z.strictObject({ projectId: IdSchema, projectName: NameSchema, updatedAt: z.string() }),
+  episode: SeriesEpisodeOptionsSchema.optional(),
+  resolved: z.record(IdSchema, z.string()).optional(),
+});
+export type SeriesTemplateOptions = z.infer<typeof SeriesTemplateOptionsSchema>;
+export type SeriesEpisodeOptions = z.infer<typeof SeriesEpisodeOptionsSchema>;
+export type SeriesTemplateSlot = z.infer<typeof SeriesTemplateSlotSchema>;

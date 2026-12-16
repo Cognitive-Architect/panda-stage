@@ -183,7 +183,7 @@ export function registerProjectIpcHandlers(
           request.parentDirectory,
           request.projectName,
           request.metadata,
-          ...(request.templateRoot ? [request.templateRoot] : []),
+          request.templateRoot, request.seriesEpisode,
         );
         dependencies.onProjectContextChanged?.();
         await recordProjectAccess(dependencies, value);

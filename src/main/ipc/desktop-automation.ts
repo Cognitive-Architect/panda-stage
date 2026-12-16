@@ -1,3 +1,4 @@
+import { planSeriesEpisode, planSeriesTemplate, seriesSlotValues } from '../../domain/services/SeriesTemplateService';
 import { QueueCommandError, type ExportQueue } from '../services/ExportQueue';
 import { RehearsalDraftSchema, RehearsalObservationSourceSchema, type RehearsalDraft } from '../../shared/desktop-automation-rehearsal-api';
 import { createRehearsalDraftStore } from './desktop-automation-rehearsal-drafts';
@@ -302,6 +303,8 @@ export async function startDesktopAutomation(options: {
   idleRenderer?: import('../services/IdleRenderService').IdleRenderService;
   cliLauncherFile?: string;
   thumbnailGenerator?: ThumbnailGenerator;
+  seriesTemplates?: { projects: import('../services/ProjectService').ProjectService;
+    snapshot: import('../services/ExportPreparationService').ExportPreparationServiceOptions['getCurrentProjectSnapshot'] };
   libraryAudioProbe?: AudioMetadataProbe;
   readLiveSeriesSnapshot?: Parameters<typeof createDesktopAutomationSeries>[0]['readLiveOpeningSnapshot'];
   flaInspection?: ReturnType<typeof createDesktopFlaInspectionJobs>;
@@ -1636,6 +1639,43 @@ export async function startDesktopAutomation(options: {
         if (!frames) reply(failure('UNAVAILABLE', 'Formal frame observation is unavailable.'));
         else authorizeProject(readyWindow, command.session, command.expectedRevision, root =>
           options.exportJobs?.has(command.jobId) ? failure('INVALID_REQUEST', 'This jobId belongs to another command.') : frames.request(command, root));
+        return;
+      }
+      if (command.name === 'series.template') {
+        const service = options.seriesTemplates, { action } = command;
+        if (!service) { reply(failure('UNAVAILABLE', 'Series templates are unavailable.')); return; }
+        if (command.sessionId !== sessionId) { reply(failure('STALE_SESSION', 'Read the current desktop session.')); return; }
+        const perform = async (root?: string): Promise<DesktopAutomationResult> => {
+          try {
+            if (action.kind === 'preview' || action.kind === 'save') {
+              const snapshot = root && service.snapshot(root);
+              if (!snapshot || snapshot.revision !== action.expectedRevision || snapshot.project.id !== action.session.projectId ||
+                snapshot.openInstanceId !== action.session.instanceId) return failure('REVISION_CONFLICT', '请重新读取工程修订。');
+              if (action.kind === 'preview') {
+                const { project: candidate, ...summary } = planSeriesTemplate(snapshot.project, action.series);
+                return { ok: true, data: { ...summary, ready: candidate !== null } };
+              }
+              const document = await service.projects.saveAsTemplate({ projectRoot: root!, project: snapshot.project,
+                revision: snapshot.revision, parentDirectory: action.parentDirectory, templateName: action.name, series: action.series });
+              return { ok: true, data: { templateRoot: document.projectRoot, template: document.project.seriesTemplate } };
+            }
+            const template = await service.projects.readSeriesTemplate(action.templateRoot);
+            if (action.kind === 'inspect') return { ok: true, data: { templateRoot: action.templateRoot, template: template.seriesTemplate,
+              choices: template.seriesTemplate?.spec.slots.map(slot => ({ slotId: slot.id, choices: seriesSlotValues(template, slot.kind) })) } };
+            if (action.kind === 'episode.preview') {
+              const { project: candidate, ...summary } = planSeriesEpisode(template, action.episode);
+              return { ok: true, data: { ...summary, ready: candidate !== null } };
+            }
+            const document = await service.projects.createAt(action.parentDirectory, action.name, { name: action.name },
+              action.templateRoot, action.episode);
+            return { ok: true, data: { projectRoot: document.projectRoot, projectId: document.project.id, episode: document.project.seriesTemplate?.episode } };
+          } catch (error) {
+            return failure('COMMAND_FAILED', (error instanceof Error ? error.message : String(error)).slice(0, 1200));
+          }
+        };
+        if (action.kind === 'preview' || action.kind === 'save')
+          authorizeProject(readyWindow, action.session, action.expectedRevision, root => perform(root));
+        else void perform().then(result => { if (!socket.destroyed) reply(result); });
         return;
       }
       if (command.name === 'export.cache') {

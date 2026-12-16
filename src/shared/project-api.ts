@@ -1,3 +1,4 @@
+import { SeriesEpisodeOptionsSchema, SeriesTemplateOptionsSchema, SeriesTemplateStateSchema } from '../domain/models/seriesTemplate';
 import { z } from 'zod';
 import { READABLE_PROJECT_SCHEMA_VERSIONS, ProjectSchema } from '../domain';
 
@@ -176,6 +177,7 @@ export const ProjectCreateAtRequestSchema = z
     projectName: ProjectNameSchema,
     metadata: ProjectCreateMetadataSchema,
     templateRoot: FileSystemPathSchema.optional(),
+    seriesEpisode: SeriesEpisodeOptionsSchema.optional(),
   })
   .strict();
 
@@ -207,6 +209,7 @@ export const ProjectSaveInvokeRequestSchema = z.union([ProjectSaveRequestSchema,
 export const ProjectSaveTemplateRequestSchema = ProjectSaveRequestSchema.extend({
   parentDirectory: FileSystemPathSchema,
   templateName: ProjectNameSchema,
+  series: SeriesTemplateOptionsSchema.optional(),
 });
 
 export const ProjectSaveCopyRequestSchema = ProjectSaveRequestSchema.extend({
@@ -228,6 +231,8 @@ export const ProjectTemplateSummarySchema = z
     shotCount: z.number().int().nonnegative(),
     assetCount: z.number().int().nonnegative(),
     characterCount: z.number().int().nonnegative(),
+    series: SeriesTemplateStateSchema.optional(),
+    seriesChoices: z.array(z.strictObject({ slotId: z.uuid(), values: z.array(z.strictObject({ id: z.string(), name: z.string() })) })).optional(),
   })
   .strict();
 

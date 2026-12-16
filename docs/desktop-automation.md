@@ -393,3 +393,7 @@ Use `recipe.ensemble.save` for a reusable role-slot recipe and `recipe.ensemble.
 `editorial.mix` 的 `inspect` 会返回作品时钟上的真实音频出现和可选时点响度，`save` 保存混音总线、跨镜头片段、关键帧、淡入淡出及自动压低配乐设置。给引用设负的 `dialogueOffsetMs` 可前置下一镜对白，正值可让前镜尾音后移；画面位置不变。同一文件的明确重复引用仍各有声音身份。只改配乐的版本可复用画面签名仍相同的已验证帧或画轨，当前未保存稿不能借用该身份。
 
 `editorial.presentation` 支持 `srt.inspect`、`subtitle.save`、`srt.export`、包装 `save`／`list` 和 `play`。SRT 交换保留文字、顺序和合法的时点，不交换样式与屏幕位置；每个问题明确到条目。包装使用独立宽高、横竖裁切、字幕锚点、片头尾、水印和统一调色。正式导出把包装 ID 放进 `{kind:"sequence",sequenceId,profileId}`。片头加长会向后移字幕、标记和跨镜音轨；源镜头、原序列和已冻结候选不改。
+
+### 系列模板
+
+`series.template` 用 `preview` 核对保留内容、依赖和待绑定槽位，用 `save` 写入新的带版本模板文件夹；不会写回试播集。同一系列各版本沿用 `seriesId` / `templateId`，每次新版本使用新的 `versionId`。`inspect` 列出模板来源、版本和该版本的槽位选项。先用 `episode.preview` 检查绑定，再用 `episode.create` 创建独立工程。制作顺序独立于剧情起止；分集保存剧情依据、上集身份及跟随／冻结／独立使用策略。旧项目和无版本旧模板沿用原流程。
