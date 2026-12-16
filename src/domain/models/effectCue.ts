@@ -53,7 +53,7 @@ export function normalizeEffectCues(shot: Shot): Shot {
     if (layerIds.length === cue.layerIds.length && eventIds.length === cue.eventIds.length && audioClipIds.length === cue.audioClipIds.length && cameraKeyTimes?.length === cue.cameraKeyTimes?.length) return [cue];
     return [{ ...cue, layerIds, eventIds, audioClipIds, ...(cameraKeyTimes?.length ? { cameraKeyTimes } : {}) }];
   });
-  if (!cues.length) { const { effectCues: _removed, ...rest } = shot; return rest; }
+  if (!cues.length) { const rest = { ...shot }; delete rest.effectCues; return rest; }
   return cues.length === shot.effectCues.length && cues.every((cue, i) => cue === shot.effectCues?.[i])
     ? shot : { ...shot, effectCues: cues };
 }
