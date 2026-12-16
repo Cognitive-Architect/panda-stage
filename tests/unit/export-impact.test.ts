@@ -156,8 +156,8 @@ it('reserves later cache hits first when a new shot displaces an older one', asy
       await mkdir(folder, { recursive: true });
       await new EncodedExportCheckpoint(folder, key).retain(file, new AbortController().signal);
     }
-    project.shots.reverse();
-    const reordered = await plan(project);
+    // Reorders in the editor produce a new immutable project snapshot.
+    const reordered = await plan({ ...project, shots: [...project.shots].reverse() });
     const found = await matchSegmentSlots(root, reordered, true);
     expect(found.matches.map(m => m.hit && m.slot)).toEqual([2, 3, 0, 1]);
     reordered[0]!.cacheKey = 'new content';

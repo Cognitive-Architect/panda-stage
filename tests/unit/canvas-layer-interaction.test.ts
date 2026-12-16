@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { createElement } from 'react';
+import { Children, createElement, isValidElement, type ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import exampleProject from '../../demo-project/project-v1.example.json';
@@ -346,11 +346,14 @@ describe('SelectableLayer interaction adapter', () => {
       draggable: boolean;
       listening: boolean;
       onClick: (event: { cancelBubble: boolean }) => void;
-      children: [{ props: { listening: boolean } }];
+      children: ReactNode;
     };
     expect(backgroundProps.draggable).toBe(false);
     expect(backgroundProps.listening).toBe(true);
-    expect(backgroundProps.children[0].props.listening).toBe(true);
+    const hitSurface = Children.toArray(backgroundProps.children).find(
+      (node) => isValidElement<{ listening?: boolean }>(node) && node.props.listening === true,
+    );
+    expect(hitSurface).toBeDefined();
 
     const event = { cancelBubble: false };
     backgroundProps.onClick(event);

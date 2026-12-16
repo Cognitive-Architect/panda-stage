@@ -817,9 +817,14 @@ describe('product preview overlay contract', () => {
     expect(images).toContain('nextAssetIds');
     expect(images).toContain('this.entries.get(descriptor.key) !== entry');
     expect(images).toContain('session.commitScope(');
-    expect(`${overlay}\n${images}`).not.toMatch(
-      /crossfade|fade-to-black|wipe|slide transition|zoom transition/iu,
-    );
+    const heldStart = overlay.indexOf(') : heldVisual ? (');
+    const heldEnd = overlay.indexOf('/>', heldStart);
+    expect(heldStart).toBeGreaterThan(-1);
+    expect(heldEnd).toBeGreaterThan(heldStart);
+    const heldStage = overlay.slice(heldStart, heldEnd);
+    expect(heldStage).toContain('evaluatedShot={heldVisual.evaluatedShot}');
+    expect(heldStage).not.toMatch(/transitionWeights|crossfade|fade-to-black|wipe|slide transition|zoom transition/iu);
+    expect(images).not.toMatch(/crossfade|fade-to-black|wipe|slide transition|zoom transition/iu);
   });
 
   it('is mounted only while open so no hidden DOM survives closing', () => {

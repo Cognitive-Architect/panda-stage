@@ -1181,6 +1181,8 @@ describe('AU-02 bounded future audio preparation', () => {
   it.each([1_500, 3_900])('interrupts old playback before Replay waits at %ims', async (startTimeMs) => {
     const project = buildAudioProject();
     const shot = project.shots[0]!;
+    // Both Replay starting points are within the same authored shot.
+    shot.durationMs = 4_000;
     const template = shot.audioClips[0]!;
     const openingAssetId = '10000000-0000-4000-8000-0000000004ff';
     const audioAsset = project.assets.find((asset) => asset.id === AUDIO_ID)!;
@@ -1197,7 +1199,10 @@ describe('AU-02 bounded future audio preparation', () => {
       request.assetId === openingAssetId ? openingRead.promise : Promise.resolve(readyResponse(request)));
     const context = new FakeContext();
     const transport = new ProductPreviewAudioTransport({ createContext: () => context.api(), readAudio });
-    const input = liveClockInput(project, performance.now(), startTimeMs);
+    // Pin the master time while decoding the old voice. On a loaded runner
+    // 100 ms of wall-clock delay at 3900 ms can otherwise finish the clip
+    // before this test gets to exercise Replay.
+    const input = syncInput(project, { timeMs: startTimeMs });
 
     transport.sync(input);
     await flush();

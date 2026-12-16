@@ -76,6 +76,7 @@ describe('project IPC handlers', () => {
       IPC_CHANNELS.PROJECT_CREATE_AT,
       IPC_CHANNELS.PROJECT_SAVE_TEMPLATE,
       IPC_CHANNELS.PROJECT_SAVE_COPY,
+      IPC_CHANNELS.PROJECT_SERIES_PRODUCTION,
       IPC_CHANNELS.PROJECT_INSPECT_TEMPLATE,
       IPC_CHANNELS.PROJECT_OPEN,
       IPC_CHANNELS.PROJECT_SAVE,
@@ -285,6 +286,8 @@ describe('project IPC handlers', () => {
       'D:\\projects',
       '新项目',
       { name: '新项目' },
+      undefined,
+      undefined,
     );
     expect(service.create).not.toHaveBeenCalled();
     expect(onProjectAccessed).toHaveBeenCalledWith(document);
