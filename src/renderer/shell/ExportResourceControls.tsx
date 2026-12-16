@@ -33,6 +33,7 @@ function Controls({ context: { projectRoot, projectId, openInstanceId, revision 
   const [problem, setProblem] = useState('');
   const [pending, setPending] = useState(false);
   const serial = useRef(0);
+  const previousPhase = useRef<ExportIdleStatus['phase']>(undefined);
   const control = useCallback(async (command: { operation: 'idle'; action: IdleRenderAction }
     | { operation: 'cache'; action: ExportCacheAction }, poll = false) => {
     const id = ++serial.current;
@@ -55,6 +56,14 @@ function Controls({ context: { projectRoot, projectId, openInstanceId, revision 
     await control({ operation: 'cache', action: { kind: 'inspect' } });
   }, [control]);
   useEffect(() => { void refresh(); }, [refresh]);
+  useEffect(() => {
+    const last = previousPhase.current;
+    previousPhase.current = idle?.phase;
+    if (last && idle && last !== idle.phase && !pending && !confirm &&
+        ['ready', 'partial', 'paused', 'cancelled', 'inactive'].includes(idle.phase)) {
+      void control({ operation: 'cache', action: { kind: 'inspect' } });
+    }
+  }, [idle, control, pending, confirm]);
   useEffect(() => {
     if (pending || !idle || confirm) return;
     const timer = window.setInterval(() => {
@@ -96,7 +105,8 @@ function Controls({ context: { projectRoot, projectId, openInstanceId, revision 
     </div>}
     {cache && <>
       <div>
-        <select aria-label="缓存策略" value={setting} disabled={pending} onChange={event => {
+        <select aria-label="缓存策略" value={setting} aria-disabled={pending} onChange={event => {
+          if (pending) return;
           const profile = event.target.value as Exclude<ExportCachePolicy['profile'], 'custom'>;
           manage({ kind: 'configure', policy: { profile } });
         }}>
