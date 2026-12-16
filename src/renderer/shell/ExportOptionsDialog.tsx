@@ -25,7 +25,7 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, initial, p
   autoCameraEnabled: boolean;
   onCancel: () => void;
   onOpenCompletion?: () => void;
-  onExport: (preferences: ExportPreferences, png: PngSequenceOptions | undefined, scope: ExportScope, output: ExportOutputConfiguration) => void;
+  onExport: (preferences: ExportPreferences, png: PngSequenceOptions | undefined, scope: ExportScope, output: ExportOutputConfiguration, enqueue?: boolean) => void;
 }): React.JSX.Element {
   const dialog = useRef<HTMLDialogElement>(null);
   const [preferences, setPreferences] = useState<ExportPreferences>(initial);
@@ -180,11 +180,12 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, initial, p
   const codecProblem = codecKey && codecStatus?.key === codecKey ? codecStatus.problem : null;
   const codecPending = Boolean(codecKey && typeof window.pandaStage?.exportPreparation?.probe === 'function' && codecStatus?.key !== codecKey);
 
-  function begin(): void {
+  function begin(enqueue = false): void {
     if (!validation.values || codecProblem || codecPending) return;
     const { config, sequence } = validation.values;
     exportOutputPreference.write({ ...output, transparent: webmAlpha });
-    onExport(preferences, sequence, scope, config);
+    if (enqueue) onExport(preferences, sequence, scope, config, true);
+    else onExport(preferences, sequence, scope, config);
   }
 
   return <dialog ref={dialog} className="export-options-dialog" aria-labelledby="export-options-title"
@@ -321,6 +322,8 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, initial, p
       </div>
       <div className="export-options-actions">
         <Button type="button" onClick={onCancel} variant="secondary">取消</Button>
+        <Button type="button" variant="secondary" disabled={!validation.values || !!codecProblem || codecPending}
+          onClick={() => begin(true)}>加入队列…</Button>
         <Button type="submit" disabled={!validation.values || !!codecProblem || codecPending}>选择输出位置</Button>
       </div>
     </form>

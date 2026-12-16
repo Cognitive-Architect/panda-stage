@@ -42,6 +42,7 @@ interface WorkbenchCommandBarProps {
   onPlaybackStep?(direction: -1 | 1): void;
   onExport(): void;
   onExportSettings(): void;
+  onExportQueue?(): void;
   onCanvasView(mode: 'fit' | 'actual'): void;
   onOpenTool?(tool: CreativeToolId): void;
 }
@@ -73,7 +74,7 @@ export function WorkbenchCommandBar({
   windowMenu, fileMenuTrigger, snapshot, shotId, busy, navigationBlocked, modalOpen, previewOpen,
   exportBusy, exportOpen, saveState, saveFailureFeedbackDismissed = false, status, onDismissStatus, onShotChange, onNew, onOpen,
   onSave, onSaveCopy, onClose, onProjectCenter, onFolder, onImport, onPreview, onExport,
-  onExportSettings, onCanvasView, onOpenTool, playbackStatus = 'idle', playbackAvailable = true, onPlaybackToggle, onPlaybackStep,
+  onExportSettings, onExportQueue, onCanvasView, onOpenTool, playbackStatus = 'idle', playbackAvailable = true, onPlaybackToggle, onPlaybackStep,
 }: WorkbenchCommandBarProps) {
   const blocked = busy || modalOpen || previewOpen;
   const navigationDisabled = blocked || navigationBlocked;
@@ -146,6 +147,7 @@ export function WorkbenchCommandBar({
         <Menu.Item disabled={navigationDisabled} onSelect={() => onImport('project')} data-testid="quick-action-import-project">从其他工程导入…</Menu.Item>
         <Menu.Separator />
         <Menu.Item disabled={settingsDisabled} onSelect={onExportSettings} data-testid="quick-action-export-settings">导出设置… <kbd>Ctrl+M</kbd></Menu.Item>
+        {onExportQueue && <Menu.Item disabled={blocked} onSelect={onExportQueue}>导出队列…</Menu.Item>}
         <Menu.Item disabled={navigationDisabled} onSelect={onProjectCenter} data-testid="quick-action-home" data-task4-core="project-center">项目中心</Menu.Item>
         <Menu.Item disabled={navigationDisabled} onSelect={onClose} data-testid="quick-action-close" data-task4-core="close-project">关闭当前项目…</Menu.Item>
       </CommandMenu>

@@ -195,7 +195,7 @@ export class ExportQueue {
         if (!item) throw new QueueCommandError('UNKNOWN_JOB');
         return this.receipt(item);
       }
-      const items = this.index.items;
+      const items = [...this.index.items.filter(item => !finished(item)), ...this.index.items.filter(finished).reverse()];
       const offset = action.kind === 'list' ? action.offset ?? 0 : 0;
       const limit = action.kind === 'list' ? action.limit ?? 20 : 20;
       const counts: Record<string, number> = {};
