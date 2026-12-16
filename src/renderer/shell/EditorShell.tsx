@@ -2568,7 +2568,13 @@ export function EditorShell(): React.JSX.Element {
 
   const openGenesisPreview = useRef<GenesisScriptActions['preview']>(() => false);
   openGenesisPreview.current = (draft, shotId) => {
-    if (productPreviewOpenRef.current || !draft.shots.some(shot => shot.id === shotId)) return false;
+    const switching = productPreviewOpenRef.current;
+    if (switching && !genesisPreviewShotRef.current || !draft.shots.some(shot => shot.id === shotId)) return false;
+    if (switching) {
+      const sessionId = ++productPreviewSessionRef.current;
+      if (productPreviewOpenerRef.current) productPreviewOpenerRef.current.sessionId = sessionId;
+      setProductPreviewSurfaceActive(false);
+    }
     draftPreviewTime.current = 0;
     genesisPreviewShotRef.current = shotId;
     setProductPreviewDraft(draft);
@@ -4166,6 +4172,7 @@ export function EditorShell(): React.JSX.Element {
           </ActionWorkbenchContext.Provider>
           {productPreviewOpen ? (
             <ProductPreviewOverlay
+              key={productPreviewSessionRef.current}
               autoPlay={productPreviewDraft !== null}
               autoCameraEnabled={autoCameraEnabled}
               initialRange="shot"
@@ -4173,7 +4180,7 @@ export function EditorShell(): React.JSX.Element {
               dialogueSilence={dialogueSilence}
               onAutoCameraChange={setAutoCameraEnabled}
               onClose={closeProductPreview}
-              onExport={range => {
+              onExport={productPreviewDraft ? undefined : range => {
                 closeProductPreview();
                 cancelProductPreviewFocusRestore();
                 setExportFromPreview(range);

@@ -1186,3 +1186,45 @@ it('commits an alternate director take through Main, with materialized images af
   expect(reopened.shotTakes?.map(set => set.shotId)).toEqual(saved.createdShotIds);
   expect(reopened.shotTakes).toEqual(saved.project.shotTakes);
 });
+
+it('previews a structured director candidate without writing and commits only its live token', async () => {
+  const { root, projects, scripts, sync, editor } = await harness(undefined, false, editorProjectStore);
+  try {
+    const controller = new GenesisActorCreationController(editor);
+    const preview = vi.fn(() => true);
+    const actions = {
+      plan: async (request: Parameters<GenesisScriptService['plan']>[0]) => scripts.plan(request),
+      commit: (...[request, label, present]: Parameters<import('../../src/renderer/features/shots/GenesisScriptContext').GenesisScriptActions['commit']>) =>
+        controller.startScript(request, sync, value => scripts.commit(value), label, present),
+      preview,
+    };
+    const sessionId = randomUUID();
+    const session = { sessionId, projectId: editor.getSnapshot()!.project.id, instanceId: editor.getProjectInstanceId()! };
+    const run = (command: object) => executeGenesisScriptCommand(DesktopAutomationRendererRequestSchema.parse({
+      requestId: randomUUID(), sessionId, appVersion: 'test', deadlineMs: Date.now() + 10000, command: { ...command, session },
+    }), actions);
+    const script = TWO_SHOTS.replaceAll('1s', '3s');
+    const direction = { styleId: 'exaggerated', alternateStyleId: 'restrained', keepTake: true,
+      intent: { focus: '张三抢笑点，李四只探身', preserve: ['camera'],
+        roles: [{ actor: '张三', mode: 'accent' }, { actor: '李四', mode: 'lean' }] } };
+    const planned = await run({ name: 'script.plan', script, direction,
+      directorPreview: { variant: 'alternate', choose: true, sampleTimesMs: [300, 700] } });
+    if (!planned.ok) throw new Error(planned.message);
+    expect(planned.data).toMatchObject({ changed: false, previewed: true, selectedCandidate: 'alternate',
+      director: { shots: expect.arrayContaining([expect.objectContaining({ candidates: expect.arrayContaining([
+        expect.objectContaining({ style: '克制', poses: expect.any(Array), cameraKeys: [] }),
+        expect.objectContaining({ style: '夸张', poses: expect.any(Array), cameraKeys: [] }),
+      ]) })]) } });
+    expect(preview).toHaveBeenCalledOnce();
+    expect(await readdir(path.join(root, 'assets'))).toEqual([]);
+    const token = planned.data.planToken;
+    const applied = await run({ name: 'script.apply', script, planToken: token, allowPartialConfirm: true, expectedRevision: 0 });
+    if (!applied.ok) throw new Error(applied.message);
+    const reopened = (await projects.openReadOnly(root)).project;
+    expect(reopened.shots.every(shot => shot.direction?.style.id === 'restrained' && !shot.camera?.keys.length)).toBe(true);
+    expect(await run({ name: 'script.apply', script, planToken: token, expectedRevision: 0 }))
+      .toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+  } finally {
+    editor.clear();
+  }
+});

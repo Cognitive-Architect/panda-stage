@@ -497,7 +497,8 @@ export function planScriptPerformance(
   const extendShotForPerformance = options.extendShotForPerformance ?? false;
   const speechPace = options.speechPace ?? 1;
   const directionStyle = options.direction && resolveDirectorStyle(project, options.direction.styleId);
-  const effectiveSpeechPace = directionStyle ? Math.max(0.5, Math.min(2, speechPace * directionStyle.pace)) : speechPace;
+  const preserveDialogueTiming = options.direction?.intent?.preserve?.some(item => item === 'audio' || item === 'dialogue');
+  const effectiveSpeechPace = directionStyle && !preserveDialogueTiming ? Math.max(0.5, Math.min(2, speechPace * directionStyle.pace)) : speechPace;
   const beatByOrdinal = new Map((options.direction?.beats ?? []).map(row => [row.ordinal, row]));
   const createId = options.createId ?? (() => crypto.randomUUID());
 
@@ -823,7 +824,7 @@ export function planScriptPerformance(
         shotId,
         startMs: 0,
         speechPace: effectiveSpeechPace,
-        gapMs: directionStyle ? Math.round(directionStyle.reactionMs / 3) : undefined,
+        gapMs: directionStyle && !preserveDialogueTiming ? Math.round(directionStyle.reactionMs / 3) : undefined,
         rows: scheduleRows,
       });
 
@@ -832,7 +833,7 @@ export function planScriptPerformance(
           shotId,
           startMs: 0,
           speechPace: effectiveSpeechPace,
-        gapMs: directionStyle ? Math.round(directionStyle.reactionMs / 3) : undefined,
+        gapMs: directionStyle && !preserveDialogueTiming ? Math.round(directionStyle.reactionMs / 3) : undefined,
           rows: scheduleRows,
           ...(schedulePlan.needsShotExtension && schedulePlan.extensionToMs !== null
             ? { extendShotToMs: schedulePlan.extensionToMs }

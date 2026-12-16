@@ -133,6 +133,8 @@ const ScriptCommandShape = {
   includeBindings: z.boolean().optional(),
   direction: ScriptDirectionSchema.optional(),
   previewCandidate: z.boolean().optional(),
+  directorPreview: z.strictObject({ variant: z.enum(['primary', 'alternate']).default('primary'),
+    choose: z.boolean().optional(), shotId: z.uuid().optional(), sampleTimesMs: z.array(TimeMsSchema).max(12).optional() }).optional(),
   expectedRevision: TimeMsSchema.optional(),
   extendShotForPerformance: z.boolean().optional(),
   speechPace: z.number().min(0.5).max(2).optional(),

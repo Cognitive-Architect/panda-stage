@@ -1,3 +1,4 @@
+import { directorPreviewProject, summarizeDirectorIntent } from '../../domain/scene/director-intent-report';
 import type { ProductionSavedSlot } from '../../shared/structured-script-input';
 import type { GenesisScriptCommitResponse } from '../../shared/genesis-script-api';
 import type { DesktopAutomationRendererRequest, DesktopAutomationResult } from '../../shared/desktop-automation-api';
@@ -72,9 +73,14 @@ async function executeGenesisScript(
     const capture = { projectRoot: before.projectRoot, project: before.project,
       baseRevision: before.revision, openInstanceId: instanceId };
     const existing = command.name === 'script.apply' ? command.planToken : undefined;
+    const alternateChosen = command.directorPreview?.choose === true && command.directorPreview.variant === 'alternate';
+    if (!existing && alternateChosen && !command.direction?.alternateStyleId)
+      return fail('INVALID_REQUEST', '选择替代方案之前请指定备选导演规则。');
+    const direction = alternateChosen && command.direction?.alternateStyleId ? { ...command.direction,
+      styleId: command.direction.alternateStyleId, alternateStyleId: command.direction.styleId, keepTake: true } : command.direction;
     const planned = existing ? undefined : await actions.plan({
       ...capture, script: command.script, scene: command.scene, defaultDurationMs: command.defaultDurationMs,
-      speechPace: command.speechPace, direction: command.direction, extendShotForPerformance: command.extendShotForPerformance,
+      speechPace: command.speechPace, direction, extendShotForPerformance: command.extendShotForPerformance,
       audioByOrdinal: command.audioByOrdinal, dialogueDurationByOrdinal: command.dialogueDurationByOrdinal,
       excludedDirectiveIds: command.excludedDirectiveIds, update: command.update, sharedBackground: command.sharedBackground,
     });
@@ -89,9 +95,14 @@ async function executeGenesisScript(
     if (planned && !planned.ok) return fail('COMMAND_FAILED', planned.message);
     if (command.name === 'script.plan' && planned?.ok) {
       const candidate = planned.plan.candidateProject;
-      const first = planned.update?.changedShotIds[0] ?? planned.plan.createdShotIds[0];
-      const previewed = command.previewCandidate && candidate && first ? actions.preview(candidate, first) : false;
+      const shotIds = planned.update?.changedShotIds ?? planned.plan.createdShotIds;
+      const first = command.directorPreview?.shotId ?? shotIds[0];
+      if (first && !shotIds.includes(first)) return fail('INVALID_REQUEST', '预览镜头不属于这个候选。');
+      const display = candidate && first ? directorPreviewProject(candidate, first, alternateChosen ? 'primary' : command.directorPreview?.variant ?? 'primary') : null;
+      const previewed = (command.previewCandidate || command.directorPreview) && display && first ? actions.preview(display, first) : false;
+      const director = summarizeDirectorIntent(planned.plan, shotIds, command.directorPreview?.sampleTimesMs);
       return { ok: true, data: { command: command.name, planToken: planned.token, previewed,
+        ...(director ? { director, selectedCandidate: alternateChosen ? 'alternate' : 'primary' } : {}),
         ...(planned.sharedBackground ? { sharedBackground: planned.sharedBackground } : {}),
         ...(planned.update ? { update: planned.update } : summarizeScriptPlan(planned.plan, command.includeBindings ? before.project : undefined)), changed: false, revision: before.revision, dirty: before.dirty } };
     }

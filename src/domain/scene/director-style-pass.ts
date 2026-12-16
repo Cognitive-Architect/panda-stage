@@ -43,14 +43,31 @@ export function applyDirectorStylePass(
 ): { project: Project; reactions: DirectorGeneratedReaction[] } {
   const created = new Set(createdIds);
   const reactions: DirectorGeneratedReaction[] = [];
+  const intent = direction.intent;
+  const retain = new Set(intent?.preserve ?? []);
+  const simplify = new Set(intent?.simplify ?? []);
+  const rhythmScale = intent?.rhythm === 'snappy' ? 0.75 : intent?.rhythm === 'patient' ? 1.3 : 1;
+  const moodScale = intent?.mood === 'comic' ? 1.35 : intent?.mood === 'restrained' ? 0.75 : intent?.mood === 'tense' ? 1.12 : 1;
   const beats = new Map((direction.beats ?? []).map(row => [row.ordinal, row]));
   let priorCast = new Map<string, number>();
   const edited = project.shots.map((shot): Shot => {
     if (!created.has(shot.id)) return shot;
+    const available = dialogues.filter(line => line.shotId === shot.id && line.dialogueId && line.startMs !== null && line.endMs !== null);
+    const belongs = available.filter(line => (!intent?.blocks || intent.blocks.includes(line.blockIndex)) &&
+      (!intent?.ordinals || intent.ordinals.includes(line.ordinal)));
+    if (intent && (intent.blocks || intent.ordinals) && !belongs.length) return shot;
     const cast = shot.layers.filter(layer => layer.source.kind === 'character');
+    const roleByLayer = new Map(cast.flatMap(actor => {
+      if (actor.source.kind !== 'character') return [];
+      const character = project.characters.find(row => row.id === (actor.source.kind === 'character' ? actor.source.characterId : null));
+      const role = intent?.roles?.find(row => [actor.id, character?.id, character?.name, actor.name].some(name =>
+        name?.normalize('NFKC').toLocaleLowerCase() === row.actor.normalize('NFKC').toLocaleLowerCase()));
+      return role ? [[actor.id, role] as const] : [];
+    }));
     const midpoint = cast.length ? cast.reduce((sum, layer) => sum + layer.x, 0) / cast.length : project.width / 2;
     const castIds = new Set(cast.map(layer => layer.id));
-    const nextLayers = shot.layers.map(layer => castIds.has(layer.id) && !layer.parentLayerId ? {
+    const nextLayers = shot.layers.map(layer => castIds.has(layer.id) && !layer.parentLayerId && roleByLayer.get(layer.id)?.mode !== 'retain' &&
+      !retain.has('blocking') && !intent?.ordinals ? {
       ...layer, x: clamp(midpoint + (layer.x - midpoint) * style.spacing, 0, project.width),
     } : layer);
     const currentCast = new Map(nextLayers.flatMap(layer => layer.source.kind === 'character'
@@ -63,16 +80,23 @@ export function applyDirectorStylePass(
         if (!continuityWarnings.length) continuityWarnings.push('相邻镜头的同组演员左右次序翻转，请检查视线与出入画方向。');
     }
     priorCast = currentCast;
-    const belongs = dialogues.filter(line => line.shotId === shot.id && line.dialogueId && line.startMs !== null && line.endMs !== null);
     const existingEvents: Shot['timelineEvents'] = shot.timelineEvents.map(event => {
-      if (!castIds.has(event.layerId)) return event;
-      if (event.type === 'shake') return { ...event, amplitudeX: event.amplitudeX * style.intensity, amplitudeY: event.amplitudeY * style.intensity };
-      if (event.type === 'scale') return { ...event, to: { x: Math.max(0.05, event.from.x + (event.to.x - event.from.x) * style.intensity),
-        y: Math.max(0.05, event.from.y + (event.to.y - event.from.y) * style.intensity) } };
+      if (!castIds.has(event.layerId) || intent?.ordinals && !belongs.some(line =>
+        event.startMs < line.endMs! && event.endMs > line.startMs!)) return event;
+      const role = roleByLayer.get(event.layerId);
+      if (role?.mode === 'retain' || intent?.roles?.length && !role) return event;
+      const strength = role?.mode === 'lean' ? role.amount ?? 0.38 :
+        (role?.amount ?? 1) * style.intensity * moodScale;
+      if (!retain.has('blocking') && role?.mode === 'lean' && event.type === 'move') return { ...event,
+        to: { x: event.from.x + (event.to.x - event.from.x) * Math.min(strength, 0.65),
+          y: event.from.y + (event.to.y - event.from.y) * Math.min(strength, 0.65) } };
+      if (event.type === 'shake') return { ...event, amplitudeX: event.amplitudeX * strength, amplitudeY: event.amplitudeY * strength };
+      if (event.type === 'scale') return { ...event, to: { x: Math.max(0.05, event.from.x + (event.to.x - event.from.x) * strength),
+        y: Math.max(0.05, event.from.y + (event.to.y - event.from.y) * strength) } };
       if (event.type === 'character-action') {
         const actor = shot.layers.find(layer => layer.id === event.layerId)?.source;
         const action = actor?.kind === 'character' && project.characters.find(row => row.id === actor.characterId)?.actions?.find(row => row.id === event.actionId);
-        if (action && 'kind' in action) return { ...event, amplitudeScale: clamp((event.amplitudeScale ?? 1) * style.intensity, 0, 5) };
+        if (action && 'kind' in action) return { ...event, amplitudeScale: clamp((event.amplitudeScale ?? 1) * strength, 0, 5) };
       }
       return event;
     });
@@ -80,16 +104,21 @@ export function applyDirectorStylePass(
     for (const line of belongs) {
       const spoken = shot.dialogues.find(row => row.id === line.dialogueId);
       const speaker = spoken?.speakerLayerId ?? cast.find(actor => actor.source.kind === 'character' && actor.source.characterId === line.characterId)?.id;
-      const listener = cast.find(actor => actor.id !== speaker);
+      const partners = cast.filter(actor => actor.id !== speaker && roleByLayer.get(actor.id)?.mode !== 'retain');
+      const listener = partners.find(actor => roleByLayer.get(actor.id)?.mode === 'accent') ??
+        partners.find(actor => roleByLayer.has(actor.id)) ?? (intent?.roles?.length ? undefined : partners[0]);
+      const role = listener && roleByLayer.get(listener.id);
+      if (simplify.has('extra-reactions') && role?.mode !== 'accent') continue;
       const beat = beats.get(line.ordinal);
       if (!speaker || !listener || line.speakerType === 'narrator') continue;
-      const shift = Math.max(0, style.reactionMs + (beat?.kind === 'pause' ? beat.pauseMs ?? 250
+      const shift = Math.max(0, style.reactionMs * rhythmScale + (role?.mode === 'accent' ? -35 : 0) + (beat?.kind === 'pause' ? beat.pauseMs ?? 250
         : beat?.kind === 'conflict' ? -85 : beat?.kind === 'turn' ? -44 : beat?.kind === 'emotion' ? 55 : 0));
       const beatGain = beat?.importance ?? (beat?.kind === 'punchline' ? 1.45 : beat?.kind === 'conflict'
         ? 1.58 : beat?.kind === 'turn' ? 1.24 : beat?.kind === 'emotion' ? 1.12 : 1);
       const t = resolveTimelineFrameTime(line.endMs! + shift, shot.durationMs, project.fps);
-      const endMs = Math.min(shot.durationMs, t + Math.max(82, Math.round(220 / style.pace)));
-      const multiplier = 1 + style.intensity * beatGain * 0.09;
+      const endMs = Math.min(shot.durationMs, t + Math.max(82, Math.round(220 / style.pace * rhythmScale)));
+      const multiplier = 1 + (role?.mode === 'lean' ? Math.min(role.amount ?? 0.38, 0.65)
+        : style.intensity * (role?.amount ?? 1) * moodScale) * beatGain * 0.09;
       if (t >= endMs || existingEvents.some(event => event.layerId === listener.id && event.type === 'scale' && event.startMs < endMs && event.endMs > t))
         continue;
       const reactionId = createId();
@@ -98,7 +127,7 @@ export function applyDirectorStylePass(
       // A bounded reaction must recover before the next line instead of
       // leaving the actor permanently enlarged.
       const recoverId = createId();
-      const recoverEnd = Math.min(shot.durationMs, endMs + 110);
+      const recoverEnd = Math.min(shot.durationMs, endMs + (simplify.has('reaction-tail') ? 55 : 110));
       if (recoverEnd > endMs) existingEvents.push({ id: recoverId, layerId: listener.id, type: 'scale', startMs: endMs, endMs: recoverEnd,
         from: { x: listener.scaleX * multiplier, y: listener.scaleY * multiplier }, to: { x: listener.scaleX, y: listener.scaleY }, easing: 'ease-in-out' });
       reactions.push({ shotId: shot.id, layerId: listener.id, dialogueId: line.dialogueId!, ordinal: line.ordinal,
@@ -110,7 +139,7 @@ export function applyDirectorStylePass(
     const durationMs = Math.max(shot.durationMs,
       Math.max(0, ...belongs.map(line => line.endMs ?? 0), ...existingEvents.map(event => event.endMs)) + style.tailMs);
     let camera = shot.camera;
-    if (!camera?.keys.length && directionSources.length) {
+    if (!retain.has('camera') && !camera?.keys.length && directionSources.length) {
       const centerX = project.width / 2, centerY = project.height / 2;
       const keys = new Map<number, { timeMs: number; centerX: number; centerY: number; zoom: number; rotationDeg: number }>();
       keys.set(0, { timeMs: 0, centerX, centerY, zoom: 1, rotationDeg: 0 });
@@ -128,7 +157,7 @@ export function applyDirectorStylePass(
         .map(key => ({ ...key, interpolationToNext: 'ease-in-out' as const })) };
     }
     return { ...shot, durationMs, layers: nextLayers, timelineEvents: existingEvents, ...(camera ? { camera } : {}),
-      direction: { style, sourceKey: sourceKey(rawScript), beats: direction.beats?.filter(beat => belongs.some(line => line.ordinal === beat.ordinal)),
+      direction: { style, sourceKey: sourceKey(rawScript), ...(intent ? { intent } : {}), beats: direction.beats?.filter(beat => belongs.some(line => line.ordinal === beat.ordinal)),
         continuityWarnings: continuityWarnings.length ? continuityWarnings : undefined } };
   });
   return { project: ProjectSchema.parse({ ...project, shots: edited }), reactions };

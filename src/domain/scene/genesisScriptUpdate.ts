@@ -821,7 +821,7 @@ export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerforman
         if (isAbsolute && (row.cameraKeyTimes?.length || row.motionKeys?.length || row.motionKeyTimes?.length)) {
           throw new Error('此镜头时间节拍包含没有明确归属的关键帧；请保留现状并在时间轴精修。');
         }
-        const edge = directive?.anchor ?? 'start';
+        const edge = directive?.anchor ?? (row.directiveId.startsWith('director:') ? 'end' : 'start');
         const delta = currentLine && temporaryLine
           ? edge === 'end' ? currentLine.endMs - temporaryLine.endMs : currentLine.startMs - temporaryLine.startMs : 0;
         if (row.cameraKeyTimes?.length) {
@@ -870,9 +870,10 @@ export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerforman
         // action on a scratch Stage must not reset manually edited stage geometry.
         const originalLayer = original.layers.find(layer => layer.id === targetLayer)!;
         const freshLayer = temporary.layers.find(layer => layer.id === row.layerId)!;
-        if (incoming.some(event => event.type === 'move' || event.type === 'scale') &&
-          [originalLayer.x, originalLayer.y, originalLayer.scaleX, originalLayer.scaleY].some((value, index) =>
-            value !== [freshLayer.x, freshLayer.y, freshLayer.scaleX, freshLayer.scaleY][index])) {
+        if (incoming.some(event => event.type === 'move') &&
+          (originalLayer.x !== freshLayer.x || originalLayer.y !== freshLayer.y) ||
+          incoming.some(event => event.type === 'scale') &&
+          (originalLayer.scaleX !== freshLayer.scaleX || originalLayer.scaleY !== freshLayer.scaleY)) {
           throw new Error('此表演依赖站位或缩放基准，保留当前构图与表演。');
         }
         const newEvents = incoming.map((event, index): TimelineEvent => ({

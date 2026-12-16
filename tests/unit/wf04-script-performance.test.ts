@@ -1,3 +1,4 @@
+import { directorPreviewProject, summarizeDirectorIntent } from '../../src/domain/scene/director-intent-report';
 import { editShotTake } from '../../src/domain/services/ShotTakeService';
 import { saveDirectorStyle, BUILTIN_DIRECTOR_STYLES } from '../../src/domain/scene/director-style-pass';
 import { prepareShotCamera } from '../../src/domain/shot-camera';
@@ -1290,4 +1291,40 @@ it('saves a reusable directing rule without replacing the built-in profiles or t
   expect(planScriptPerformance(saved, script, { direction: { styleId: style.id } }).candidateProject?.shots.at(-1)?.direction?.style)
     .toEqual(style);
   expect(project.directorStyles).toBeUndefined();
+});
+
+it('translates structured director intent into bounded, voiced candidates without reauthoring the camera', () => {
+  const project = buildWf04Project();
+  const before = JSON.stringify(project);
+  const input = [
+    '镜头：交接', '时长：6000ms', '背景：背景', '出场：师兄、小师妹', '站位：双人对话',
+    '对白：', '师兄：你送到哪儿了？', '小师妹：就是这里。', '表演：', '1｜抖动｜时长=300ms',
+  ].join('\n');
+  const direction = { styleId: 'exaggerated', alternateStyleId: 'restrained', keepTake: true,
+    intent: { focus: '师兄抢笑点，小师妹只探身，保留运镜', mood: 'comic' as const, rhythm: 'snappy' as const,
+      preserve: ['camera', 'audio', 'blocking'] as const, roles: [
+        { actor: '师兄', mode: 'accent' as const }, { actor: '小师妹', mode: 'lean' as const, amount: 0.3 },
+      ] } };
+  const plan = planScriptPerformance(project, input, { bindSpeakerInstances: true,
+    direction: { ...direction, intent: { ...direction.intent, preserve: [...direction.intent.preserve] } } });
+  const firstId = plan.createdShotIds[0]!;
+  const report = summarizeDirectorIntent(plan, [firstId], [1500, 2700])!;
+  const [summary] = report.shots;
+  const [primary, alternate] = summary!.candidates;
+  expect(summary!.actors.map(actor => [actor.name, actor.mode])).toEqual([['师兄', 'accent'], ['小师妹', 'lean']]);
+  expect(primary?.cameraKeys).toEqual([]);
+  expect(alternate?.cameraKeys).toEqual([]);
+  expect(primary?.audio).toHaveLength(2);
+  expect(primary?.audio).toEqual(alternate?.audio);
+  expect(primary?.poses).toHaveLength(2);
+  const primaryShot = plan.candidateProject!.shots.find(row => row.id === firstId)!;
+  const alternateShot = directorPreviewProject(plan.candidateProject!, firstId, 'alternate')!.shots.find(row => row.id === firstId)!;
+  const primaryGuard = { id: summary!.actors[0]!.layerId };
+  const partner = { id: summary!.actors[1]!.layerId };
+  const gain = (shot: typeof primaryShot, layerId: string) => Math.max(...shot.timelineEvents.flatMap(row => row.layerId === layerId && row.type === 'scale' ?
+    [row.to.x / row.from.x, row.from.x / row.to.x] : []));
+  expect(gain(primaryShot, primaryGuard.id)).toBeGreaterThan(gain(alternateShot, primaryGuard.id));
+  expect(gain(primaryShot, primaryGuard.id)).toBeGreaterThan(gain(primaryShot, partner.id));
+  expect(gain(primaryShot, partner.id)).toBeLessThan(1.08);
+  expect(JSON.stringify(project)).toBe(before);
 });
