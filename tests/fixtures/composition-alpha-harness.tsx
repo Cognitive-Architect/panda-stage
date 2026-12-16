@@ -1,3 +1,4 @@
+import { traceBitmapToNativeGraphic } from '../../src/domain/native-bitmap-trace';
 import { exportNativeGraphicSvg, planEditableSvg } from '../../src/domain/native-graphic-svg';
 import { createBlankNativeGraphicDefinition, createNativeGraphicFromSvgPlan, nativeGraphicBoolean, setNativeGraphicDrawing } from '../../src/domain/services/NativeGraphicDefinitionService';
 import { evaluateFlaGraphicVisual } from '../../src/domain/evaluate-fla-graphic';
@@ -172,7 +173,25 @@ async function verify() {
     Math.floor(y - svgVisual.anchor.y - svgVisual.canvas.height / 2 - svgPixels.rect.y), 1, 1).data];
   const nativeSvg = { outer: svgPixel(15, 24), hole: svgPixel(30, 24),
     warnings: svgPlan.warnings.length, size: [rereadDef.source.canvas.width, rereadDef.source.canvas.height] };
-  output.textContent = JSON.stringify({ ...alpha, effects, trail, adjusted, nativeArt, nativeBoolean, nativeSvg, particles: { same: throughPlayback.encoded === throughSeek.encoded,
+  const rgba = new Uint8ClampedArray(48 * 32 * 4);
+  for (let y = 4; y < 28; y++) for (let x = 4; x < 44; x++) {
+    if (x >= 12 && x < 18 && y >= 10 && y < 20) continue;
+    rgba.set(x < 27 ? [255, 0, 0, 255] : [0, 0, 255, 255], 4 * (y * 48 + x));
+  }
+  const bitmapTrace = traceBitmapToNativeGraphic({ data: rgba, width: 48, height: 32 }, { width: 48, height: 32 },
+    { colors: 2, precision: 0.65, smoothing: 0.4 });
+  const tracedArt = createNativeGraphicFromSvgPlan(native.project, bitmapTrace);
+  const tracedDef = tracedArt.project.animations.find(item => item.id === tracedArt.animationId);
+  if (!tracedDef || !isNativeFlaGraphicDefinition(tracedDef)) throw new Error('Missing traced path definition.');
+  const tracedVisual = evaluateFlaGraphicVisual({ definition: tracedDef, frameOrdinal: 0, mode: 'definition' });
+  const tracedRaster = tracedVisual && renderFlaGraphicCanvas(tracedVisual, new Map());
+  if (!tracedVisual || !tracedRaster) throw new Error('Traced native path did not render.');
+  const tracedContext = tracedRaster.canvas.getContext('2d')!;
+  const tracedPixel = (x: number, y: number) => [...tracedContext.getImageData(
+    Math.floor(x - tracedVisual.anchor.x - tracedVisual.canvas.width / 2 - tracedRaster.rect.x),
+    Math.floor(y - tracedVisual.anchor.y - tracedVisual.canvas.height / 2 - tracedRaster.rect.y), 1, 1).data];
+  const nativeTrace = { left: tracedPixel(8, 15), right: tracedPixel(38, 15), hole: tracedPixel(15, 15), elements: bitmapTrace.shapes.length };
+  output.textContent = JSON.stringify({ ...alpha, effects, trail, adjusted, nativeArt, nativeBoolean, nativeSvg, nativeTrace, particles: { same: throughPlayback.encoded === throughSeek.encoded,
     differs: throughSeek.encoded !== captureParticles(2500, 89).encoded, translucent: throughSeek.translucent, corner: throughSeek.corner } });
   tree.unmount();
 }

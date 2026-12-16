@@ -376,6 +376,8 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       command.name === 'fla.raster.import' || command.name === 'fla.sound.import' || command.name === 'fla.snapshot.import' || command.name === 'fla.sequence.import' || command.name === 'fla.video.import' || command.name === 'fla.graphic.import' || command.name === 'fla.parts.import' || command.name === 'fla.parts.import.status') {
     return fail('UNAVAILABLE', 'Asset import requires the guarded desktop dispatch.');
   }
+  if (command.name === 'graphic.native.trace.plan' || command.name === 'graphic.native.trace.apply')
+    return fail('UNAVAILABLE', 'Bitmap tracing requires the guarded image decoder.');
   if (command.name === 'asset.image.read' || command.name === 'animation.frame.read' || command.name === 'character.appearance.read') return fail('UNAVAILABLE', 'Image observation requires the official desktop dispatch.');
   if (command.name === 'asset.delete') return fail('UNAVAILABLE', 'Asset deletion requires the guarded desktop dispatch.');
   if (command.name === 'query') return queryDesktopProject(request.sessionId, command.target, command.snapshot);

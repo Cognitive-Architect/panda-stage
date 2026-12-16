@@ -322,3 +322,10 @@ union, difference, intersection, and exclusion. The resulting curve commands
 are saved in Panda Stage's existing editable vector model; no Paper project or
 raster output is persisted. [Upstream reference](https://paperjs.org/reference/pathitem/)
 and [packaged MIT notice](../resources/licenses/PAPER-JS-MIT.txt).
+
+## ImageTracerJS 1.2.6
+
+Native bitmap tracing uses [ImageTracerJS](https://github.com/jankovicsandras/imagetracerjs)
+on local RGBA pixels. The fitted contours are mapped into Panda Stage's existing
+native Graphic model; the imported source image is not modified. Pinned
+`imagetracerjs@1.2.6`; [packaged Unlicense notice](../resources/licenses/IMAGETRACERJS-UNLICENSE.txt).

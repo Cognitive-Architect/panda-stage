@@ -1,3 +1,4 @@
+import { runDesktopNativeBitmapTrace } from './nativeBitmapTraceSource';
 import { runDesktopGraphicShapeSource } from './desktopAutomationGraphicShape';
 import { executeDesktopFlaParts, readDesktopFlaPartsImportStatus } from './desktopAutomationFlaParts';
 import { executeDesktopFlaVideo } from './desktopAutomationFlaVideo';
@@ -86,6 +87,8 @@ export function useDesktopAutomation(state: EditorState): void {
         const name = request.command.name;
         const asynchronous = request.command.name === 'asset.import' && syncAssetImport
           ? executeDesktopAssetImport(request, request.command, bridge!, syncAssetImport, canCommit)
+          : request.command.name === 'graphic.native.trace.plan' || request.command.name === 'graphic.native.trace.apply'
+          ? runDesktopNativeBitmapTrace(request, request.command, window.pandaStage.assets, canCommit)
           : request.command.name === 'graphic.shape.edit'
           ? runDesktopGraphicShapeSource(request, request.command, window.pandaStage.assets,
             svg => executeDesktopAutomation(request, latest.current.previewDraft, undefined, svg), canCommit)

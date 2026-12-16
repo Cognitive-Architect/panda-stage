@@ -1,3 +1,5 @@
+import { previewNativeBitmapTrace } from './nativeBitmapTraceSource';
+import type { NativeBitmapTraceOptions } from '../../domain/models/nativeBitmapTrace';
 import { exportNativeGraphicSvg, planEditableSvg, type NativeSvgPlan, type NativeSvgWarning } from '../../domain/native-graphic-svg';
 import type { NativeGraphicBooleanOperation } from '../../domain/native-graphic-boolean';
 import { useRef, useState, useSyncExternalStore, type PointerEvent } from 'react';
@@ -10,7 +12,7 @@ import {
   addNativeGraphicBlankKeyframe, attachNativeGraphicPart, createBlankNativeGraphicDefinition, createNativeGraphicFromSvgPlan, extendNativeGraphicExposure, setNativeGraphicDrawing, groupNativeGraphicNodes, nativeGraphicBoolean,
 } from '../../domain/services/NativeGraphicDefinitionService';
 import { resolveFlaGraphicStructureFrame } from '../../domain/models/flaGraphicStructure';
-import { editorProjectStore } from '../stores/EditorProjectStore';
+import { editorProjectStore, type EditorProjectSnapshot } from '../stores/EditorProjectStore';
 import { Button } from '../ui';
 
 type Point = { x: number; y: number };
@@ -266,6 +268,83 @@ function SvgWarnings({ warnings }: { warnings: NativeSvgWarning[] }) {
   </details> : null;
 }
 
+function EditableGeometryPreview({ plan, label }: { plan: NativeSvgPlan; label: string }) {
+  return <svg aria-label={label} viewBox={`0 0 ${plan.width} ${plan.height}`}
+        style={{ width: '100%', maxHeight: 220 }}>
+        {plan.shapes.map(({ matrix: m, region }, index) => <g key={index} transform={`matrix(${m.a} ${m.b} ${m.c} ${m.d} ${m.tx} ${m.ty})`}>
+          <path d={region.contours.map(row => commandsToSvgPathD(row.commands)).join(' ')}
+            fill={region.fill.color ?? 'none'} fillOpacity={region.fill.opacity} fillRule={region.fill.fillRule} />
+          {region.strokes.map((stroke, i) => <path key={i} d={commandsToSvgPathD(stroke.commands)} fill="none"
+            stroke={stroke.color} strokeWidth={stroke.lineWidth} strokeOpacity={stroke.opacity}
+            strokeLinecap={stroke.lineCap} strokeLinejoin={stroke.lineJoin} strokeMiterlimit={stroke.miterLimit} />)}
+        </g>)}
+      </svg>;
+}
+
+function NativeBitmapTraceControls({ snapshot, disabled, onCreated }: {
+  snapshot: EditorProjectSnapshot; disabled: boolean; onCreated: (id: string) => void;
+}) {
+  const [assetId, chooseAsset] = useState('');
+  const [settings, setSettings] = useState<NativeBitmapTraceOptions>({ colors: 4, precision: 0.65, smoothing: 0.4 });
+  const [result, setResult] = useState<{ plan: NativeSvgPlan; name: string; revision: number; instanceId: number | null }>();
+  const [comparison, setComparison] = useState<NativeSvgPlan>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const requestId = useRef(0);
+  const imageAssets = snapshot.project.assets.filter(asset => asset.kind === 'image' && asset.sha256);
+  const clear = () => { requestId.current++; setResult(undefined); setError(''); setBusy(false); };
+  const change = (next: NativeBitmapTraceOptions) => { if (result) setComparison(result.plan); clear(); setSettings(next); };
+  if (!imageAssets.length) return null;
+  return <details>
+    <summary>位图描摹</summary>
+    <div className="animation-curve-fields">
+      <label>工程位图<select value={assetId} onChange={event => { clear(); setComparison(undefined); chooseAsset(event.target.value); }}>
+        <option value="">选择原图</option>
+        {imageAssets.map(asset => <option value={asset.id} key={asset.id}>{asset.name}</option>)}
+      </select></label>
+      <label>色数<input type="number" min={1} max={12} value={settings.colors} onChange={event =>
+        change({ ...settings, colors: Math.min(12, Math.max(1, Math.round(Number(event.target.value)))) })} /></label>
+      <label>轮廓精度<input type="range" min={0} max={1} step={0.05} value={settings.precision}
+        onChange={event => change({ ...settings, precision: Number(event.target.value) })} /></label>
+      <label>平滑<input type="range" min={0} max={1} step={0.05} value={settings.smoothing}
+        onChange={event => change({ ...settings, smoothing: Number(event.target.value) })} /></label>
+      <Button type="button" variant="secondary" disabled={disabled || !assetId || busy} onClick={() => {
+        const token = ++requestId.current;
+        const revision = snapshot.revision, instanceId = editorProjectStore.getProjectInstanceId();
+        setBusy(true); setError(''); setResult(undefined);
+        const api = window.pandaStage?.assets;
+        if (!api) { setError('仅桌面工程可读取实际位图。'); setBusy(false); return; }
+        void previewNativeBitmapTrace(snapshot, assetId, settings, api).then(preview => {
+          if (requestId.current === token) setResult({ ...preview, revision, instanceId });
+        }, cause => {
+          if (requestId.current === token) setError(cause instanceof Error ? cause.message : '无法描摹此位图。');
+        }).finally(() => { if (requestId.current === token) setBusy(false); });
+      }}>{busy ? '正在计算轮廓' : '比较描摹预览'}</Button>
+      {(result || busy) && <Button type="button" variant="secondary" onClick={() => { clear(); setComparison(undefined); }}>取消描摹</Button>}
+    </div>
+    {result && <>
+      <small role="status">可编辑轮廓：{result.plan.shapes.length} 项。原图不变。</small>
+      {comparison ? <div className="animation-curve-fields">
+        <div><small>上次设置</small><EditableGeometryPreview plan={comparison} label="上次位图描摹预览" /></div>
+        <div><small>当前设置</small><EditableGeometryPreview plan={result.plan} label="当前位图描摹预览" /></div>
+      </div> : <EditableGeometryPreview plan={result.plan} label="位图描摹预览" />}
+      <SvgWarnings warnings={result.plan.warnings} />
+      <Button type="button" disabled={disabled || !result.plan.shapes.length} onClick={() => {
+        try {
+          if (editorProjectStore.getSnapshot()?.revision !== result.revision ||
+            editorProjectStore.getProjectInstanceId() !== result.instanceId) throw new Error('原工程已变化，请重新描摹比较。');
+          const committed = editorProjectStore.editProjectWithResult(project => {
+            const next = createNativeGraphicFromSvgPlan(project, result.plan, { name: result.name });
+            return { project: next.project, value: next.animationId };
+          }, '确认位图描摹');
+          clear(); setComparison(undefined); onCreated(committed.value);
+        } catch (cause) { setError(cause instanceof Error ? cause.message : '未能提交描摹。'); }
+      }}>确认并生成原生图形</Button>
+    </>}
+    {error && <p role="alert">{error}</p>}
+  </details>;
+}
+
 export function NativeGraphicDrawingControls({ disabled = false }: { disabled?: boolean }) {
   const snapshot = useSyncExternalStore(editorProjectStore.subscribe, editorProjectStore.getSnapshot);
   const [selectedId, setSelected] = useState('');
@@ -314,16 +393,7 @@ export function NativeGraphicDrawingControls({ disabled = false }: { disabled?: 
     </label>
     {svgDraft && <>
       <span role="status">可编辑几何：{svgDraft.plan.shapes.length} 项 · {svgDraft.plan.width} × {svgDraft.plan.height}</span>
-      <svg aria-label="安全 SVG 几何预览" viewBox={`0 0 ${svgDraft.plan.width} ${svgDraft.plan.height}`}
-        style={{ width: '100%', maxHeight: 220 }}>
-        {svgDraft.plan.shapes.map(({ matrix: m, region }, index) => <g key={index} transform={`matrix(${m.a} ${m.b} ${m.c} ${m.d} ${m.tx} ${m.ty})`}>
-          <path d={region.contours.map(row => commandsToSvgPathD(row.commands)).join(' ')}
-            fill={region.fill.color ?? 'none'} fillOpacity={region.fill.opacity} fillRule={region.fill.fillRule} />
-          {region.strokes.map((stroke, i) => <path key={i} d={commandsToSvgPathD(stroke.commands)} fill="none"
-            stroke={stroke.color} strokeWidth={stroke.lineWidth} strokeOpacity={stroke.opacity}
-            strokeLinecap={stroke.lineCap} strokeLinejoin={stroke.lineJoin} strokeMiterlimit={stroke.miterLimit} />)}
-        </g>)}
-      </svg>
+      <EditableGeometryPreview plan={svgDraft.plan} label="安全 SVG 几何预览" />
       <SvgWarnings warnings={svgDraft.plan.warnings} />
       <Button type="button" variant="secondary" onClick={() => { svgRequest.current++; setSvgDraft(undefined); }}>取消 SVG 预览</Button>
       <Button type="button" disabled={disabled || !svgDraft.plan.shapes.length} onClick={() => {
@@ -337,6 +407,7 @@ export function NativeGraphicDrawingControls({ disabled = false }: { disabled?: 
         } catch (cause) { setError(cause instanceof Error ? cause.message : '无法导入 SVG。'); }
       }}>导入为原生图形</Button>
     </>}
+    <NativeBitmapTraceControls snapshot={snapshot} disabled={disabled} onCreated={setSelected} />
     {graphics.length > 0 && <label>原生定义<select value={selectedId} onChange={event => setSelected(event.target.value)}>
       <option value="">选择要编辑的定义</option>{graphics.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}
     </select></label>}

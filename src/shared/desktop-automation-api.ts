@@ -1,3 +1,4 @@
+import { NativeBitmapTraceOptionsSchema } from '../domain/models/nativeBitmapTrace';
 import { NativeGraphicBooleanOperationSchema } from '../domain/native-graphic-boolean';
 import { NativeGraphicDrawingSchema } from '../domain/models/nativeGraphicDrawing';
 import { LayerAdjustmentSchema } from '../domain/models/layerAdjustment';
@@ -676,6 +677,10 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('graphic.native.draw'), ...Scene, expectedRevision: TimeMsSchema,
     animationId: z.uuid(), frameOrdinal: TimeMsSchema, layerIndex: TimeMsSchema.optional(),
     nodePath: GraphicNodePathSchema.optional(), drawing: NativeGraphicDrawingSchema, geometryOnly: z.boolean().optional() }),
+  z.strictObject({ name: z.literal('graphic.native.trace.plan'), ...Scene, expectedRevision: TimeMsSchema, assetId: z.uuid(),
+    settings: NativeBitmapTraceOptionsSchema }),
+  z.strictObject({ name: z.literal('graphic.native.trace.apply'), ...Scene, expectedRevision: TimeMsSchema, assetId: z.uuid(),
+    settings: NativeBitmapTraceOptionsSchema, title: NameSchema.optional() }),
   z.strictObject({ name: z.literal('graphic.native.svg.inspect'), ...Scene, expectedRevision: TimeMsSchema,
     svg: z.string().min(1).max(1_000_000) }),
   z.strictObject({ name: z.literal('graphic.native.svg.import'), ...Scene, expectedRevision: TimeMsSchema,
