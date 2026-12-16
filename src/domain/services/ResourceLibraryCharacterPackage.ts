@@ -8,7 +8,7 @@ export function packResourceLibraryCharacter(project: Project, characterId: stri
   if (!source || closure.issues.length) throw new Error(closure.issues[0] ?? '待发布角色不存在。');
   // Per-placement SOURCE edits and cross-actor mappings are authored in the
   // source project, not part of a portable library Character definition.
-  const actions = source.actions?.filter(action => !('kind' in action) || !action.instanceScope);
+  const actions = source.actions?.filter(action => !('instanceScope' in action) || !action.instanceScope);
   const character = source.mode === 'adaptive-parts'
     ? { ...source, actions, structureMappings: undefined, motionMappings: undefined, importProvenance: undefined }
     : { ...source, actions, importProvenance: undefined };
