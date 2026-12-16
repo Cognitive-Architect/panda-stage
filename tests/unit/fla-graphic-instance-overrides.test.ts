@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   FlaGraphicStructureSchema,
   LayerService,
@@ -176,6 +176,40 @@ describe('FLA Graphic per-instance transform overrides', () => {
       },
     });
     expect(reopened.animations[0]).toEqual(project.animations[0]);
+  });
+
+  it('does not reconcile Graphic overrides against an equal Layer ID in another Shot', () => {
+    const { project, shotId, layerId } = graphicProject();
+    const original = project.shots[0]!;
+    const otherShotId = '50000000-0000-4000-8000-000000000009';
+    const otherLayer = {
+      ...original.layers.find(layer => layer.id === IDS.layerAsset)!,
+      id: layerId,
+      zIndex: layerFor(project, shotId, layerId).zIndex,
+    };
+    const editor = new EditorProjectStore();
+    editor.open('D:/same-layer-id-in-two-shots.pandastage', {
+      ...project,
+      shots: [original, {
+        ...original, id: otherShotId,
+        layers: original.layers.map(layer => layer.id === layerId ? otherLayer : layer),
+      }],
+    });
+    const initialOtherShot = editor.getSnapshot()!.project.shots[1]!;
+    const formalLayers = new LayerStore(editor, { getCurrentShotId: () => shotId });
+    const fullParse = vi.spyOn(ProjectSchema, 'parse');
+    let edited: Project;
+    try {
+      edited = formalLayers.updateFlaGraphicInstanceTransform(layerId, 0, CHILD_PATH, MOVED_ROTATED_SCALED_CHILD);
+      expect(fullParse).not.toHaveBeenCalled();
+    } finally {
+      fullParse.mockRestore();
+    }
+    expect(layerFor(edited, shotId, layerId).flaGraphicInstanceTransformOverrides).toEqual({
+      '0': { [flaGraphicInstanceNodePathKey(CHILD_PATH)]: MOVED_ROTATED_SCALED_CHILD },
+    });
+    expect(edited.shots[1]).toBe(initialOtherShot);
+    expect(layerFor(edited, otherShotId, layerId).flaGraphicInstanceTransformOverrides).toBeUndefined();
   });
 
   it('evaluates the instance matrix over immutable authored Definition data', () => {

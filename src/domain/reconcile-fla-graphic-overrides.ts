@@ -1,10 +1,23 @@
 import {
   pruneFlaGraphicInstanceTransformOverrides,
   type Project,
+  type Shot,
 } from './models';
 
 function equalSnapshotValue(previous: unknown, next: unknown): boolean {
   return previous === next || JSON.stringify(previous) === JSON.stringify(next);
+}
+
+const hasGraphicOverridesByShot = new WeakMap<Shot, boolean>();
+
+function hasGraphicOverrides(shot: Shot): boolean {
+  const prior = hasGraphicOverridesByShot.get(shot);
+  if (prior !== undefined) return prior;
+  const result = shot.layers.some(layer => Boolean(
+    layer.flaGraphicInstanceTransformOverrides || layer.flaGraphicInstanceShapeOverrides,
+  ));
+  hasGraphicOverridesByShot.set(shot, result);
+  return result;
 }
 
 /**
@@ -18,7 +31,6 @@ export function reconcileFlaGraphicLayerOverrides(
   next: Project,
 ): Project {
   const previousShots = new Map(previous.shots.map(shot => [shot.id, shot]));
-  const sameAnimations = previous.animations === next.animations;
   const indexAnimations = (project: Project) => new Map(
     project.animations.map((animation) => [animation.id, animation]),
   );
@@ -28,7 +40,10 @@ export function reconcileFlaGraphicLayerOverrides(
   let projectChanged = false;
   const shots = next.shots.map((shot) => {
     const previousShot = previousShots.get(shot.id);
-    if (previousShot === shot && sameAnimations) return shot;
+    // A legal older document can carry stale Graphic fields on a non-FLA
+    // animation. Keep the established reconciliation for those Shots; only
+    // skip an unmodified Shot known to contain no instance overrides at all.
+    if (previousShot === shot && !hasGraphicOverrides(shot)) return shot;
     let previousLayers: Map<string, Project['shots'][number]['layers'][number]> | undefined;
     let shotChanged = false;
     const layers = shot.layers.map((layer) => {

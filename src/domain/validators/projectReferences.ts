@@ -76,9 +76,10 @@ export function validateProjectReferences(
   scope: 'whole-project' | 'changed-shots' = 'whole-project',
 ): void {
   // Local parsing is private to edits whose catalog references and ordered
-  // Shot IDs match a previously validated Project. Cross-Shot constraints
-  // must stay in the full branch; everything below the Shot checks is
-  // exercised by both the local and full paths.
+  // Shot IDs match a previously validated Project. Both paths run the same
+  // Shot and linked-scene constraints. If a future cross-Shot rule reads
+  // mutable Shot content, extend this scope's proof or disable local parsing
+  // for affected edits; do not silently leave the rule full-only.
   const validateCatalogs = scope === 'whole-project';
   if (validateCatalogs) {
     validateUniqueIds(project.assets, ['assets'], context);

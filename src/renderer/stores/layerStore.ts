@@ -80,7 +80,9 @@ export class LayerStore {
   constructor(
     private readonly editorStore: EditorProjectStore,
     private readonly shotSelection: CurrentShotSelection,
-    private readonly service: LayerService,
+    private readonly service = new LayerService({
+      ownsValidatedSnapshot: project => editorStore.getSnapshot()?.project === project,
+    }),
     private readonly layerSelection: LayerSelection = noopLayerSelection,
   ) {}
 
@@ -915,4 +917,4 @@ export class LayerStore {
   }
 }
 
-export const layerStore = new LayerStore(editorProjectStore, shotStore, new LayerService(), selectionStore);
+export const layerStore = new LayerStore(editorProjectStore, shotStore, undefined, selectionStore);

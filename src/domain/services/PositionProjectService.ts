@@ -22,6 +22,7 @@ import {
 } from '../layer-animation';
 import {
   ProjectSchema,
+  tryParseProjectShotEdit,
   type Layer,
   type MoveEvent,
   type Project,
@@ -84,6 +85,7 @@ export interface PositionProjectCommandResult {
 
 export interface PositionProjectServiceOptions {
   now?: () => Date;
+  ownsValidatedSnapshot?: (project: Project) => boolean;
 }
 
 function operationChanged(
@@ -160,9 +162,11 @@ function assertNewEventIdsAvailable(
 
 export class PositionProjectService {
   private readonly now: () => Date;
+  private readonly ownsValidatedSnapshot?: (project: Project) => boolean;
 
   constructor(options: PositionProjectServiceOptions = {}) {
     this.now = options.now ?? (() => new Date());
+    this.ownsValidatedSnapshot = options.ownsValidatedSnapshot;
   }
 
   /**
@@ -365,13 +369,15 @@ export class PositionProjectService {
     shot: Shot,
     patch: Partial<Pick<Shot, 'layers' | 'timelineEvents'>>,
   ): Project {
-    return ProjectSchema.parse({
+    const proposed = {
       ...project,
       shots: project.shots.map((candidate) =>
         candidate.id === shot.id ? { ...shot, ...patch } : candidate,
       ),
       updatedAt: this.now().toISOString(),
-    });
+    };
+    const local = this.ownsValidatedSnapshot?.(project) ? tryParseProjectShotEdit(project, proposed) : null;
+    return local ?? ProjectSchema.parse(proposed);
   }
 }
 
