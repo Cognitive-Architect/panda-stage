@@ -1595,7 +1595,7 @@ export class ExportService {
             if (shotId && renderedByShot) renderedByShot.set(shotId, (renderedByShot.get(shotId) ?? 0) + 1);
           },
           visualReuse: segments ? undefined : visualReuse,
-          checkpoint: () => !segments && this.visualIntermediate?.active &&
+          checkpoint: () => !segments && !checkpoint?.trackOnly && this.visualIntermediate?.active &&
             checkpointPath === this.renderer.visualCacheIdentity ? checkpoint : undefined,
           trace,
           write: (fileName, bytes, frameIndex) => {
@@ -1817,7 +1817,7 @@ export class ExportService {
       const elapsedMs = Math.round(performance.now() - startedAt);
       const route = restoredVideo ? 'track' : segmented ? 'segments' : pipe ? 'pipe' : 'sequence';
       record.exportStats = {
-        elapsedMs, intervals, route, checkpoint: checkpointStatus, fallbacks,
+        elapsedMs, intervals, route, checkpoint: checkpoint?.trackOnly ? 'track-only' : checkpointStatus, fallbacks,
         renderedFrames, discardedCaptures, encoderInputFrames, encoderInputBytes: render.totalBytes,
         ...(renderedByShot && { renderedByShot: Object.fromEntries(renderedByShot) }),
         visualReuseFrames: render.reusedVisualFrames ?? 0, checkpointFrames: render.resumedFrames ?? 0,

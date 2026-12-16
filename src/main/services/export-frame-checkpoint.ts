@@ -6,7 +6,7 @@ import { deflateRaw, inflateRaw } from 'node:zlib';
 import type { Project } from '../../domain/models';
 import { MAX_RAW_EXPORT_FRAME_BYTES } from '../../shared/export-types';
 import type { FrozenExportInput } from './ExportPreparationService';
-import { isFrozenStill } from './export-still-shot';
+import { frozenVisualInputs } from './export-visual-inputs';
 import { EncodedExportCheckpoint } from './export-encoded-checkpoint';
 
 const digest = (bytes: Uint8Array | string) => createHash('sha256').update(bytes).digest();
@@ -23,9 +23,7 @@ type FrameType = 'png' | 'rgba';
 
 interface CheckpointFile { size: number; device: number; inode: number }
 
-/** Independent render inputs only: never stores output authority, a partial
- * encoder stream, audio, or a renderer's live state. Ignore unknown sources
- * and any scene that can depend on ambient fonts or advancing media state. */
+/** Never stores output authority, a partial encoder stream or live state. */
 export async function openExportFrameCheckpoint(
   directory: string,
   rendererIdentity: string,
@@ -35,36 +33,20 @@ export async function openExportFrameCheckpoint(
   solidClear: boolean,
   unavailable?: (reason: string) => void,
 ): Promise<ExportFrameCheckpoint | undefined> {
-  const { candidate, media } = input;
+  const { candidate } = input;
   const miss = (reason: string) => { unavailable?.(reason); return undefined; };
-  if (candidate.dirtyAtCapture !== false || !candidate.projectRoot || candidate.projectId !== candidate.project.id ||
-      !Array.isArray(candidate.mediaManifest) || shots.length === 0) return miss('snapshot-ineligible');
-  if (shots.some(shot => shot.sharedSceneLink)) return miss('shared-scene');
-  if (shots.some(shot => shot.dialogues.length)) return miss('dialogue');
-  if (shots.some(shot => shot.layers.some(layer => layer.source.kind !== 'asset'))) return miss('non-image-layer');
-
-  const manifest = new Map(candidate.mediaManifest.filter(entry => entry.kind === 'image').map(entry => [entry.assetId, entry]));
-  const images = new Map(media.filter(item => item.kind === 'image').map(item => [item.assetId, item]));
-  const sources = new Set(shots.flatMap(shot => shot.layers.flatMap(layer => layer.source.kind === 'asset' ? [layer.source.assetId] : [])));
-  const mediaIdentity: Array<[string, string, string]> = [];
-  for (const id of [...sources].sort()) {
-    const item = manifest.get(id);
-    const frozen = images.get(id);
-    if (!item || !frozen || item.mimeType !== frozen.mimeType || !/^[0-9a-f]{64}$/u.test(item.sha256) ||
-        !isFrozenStill(frozen)) return miss('unverified-still');
-    mediaIdentity.push([id, item.mimeType, item.sha256]);
-  }
+  const visual = frozenVisualInputs(input, shots);
+  if (visual.reason) return miss(visual.reason);
   // The formal preparation store has already verified these exact frozen bytes.
   // A retry must establish that again. Output pathname, approval and attempt
   // IDs are deliberately not credentials or part of this derived pixel key.
   const identity = digest(JSON.stringify([
-    'export-frame-checkpoint-1', rendererIdentity, candidate.projectRoot, candidate.projectId,
-    candidate.project, candidate.scope, candidate.renderSettings, candidate.cameraMode,
-    candidate.dialogueSilence, mediaIdentity, type, solidClear,
+    'export-frame-checkpoint-2', rendererIdentity, visual.common, visual.visualShots,
+    candidate.scope, candidate.renderSettings, type, solidClear,
   ])).toString('hex');
   const { width, height } = candidate.renderSettings;
   try {
-    return await ExportFrameCheckpoint.open(directory, identity, type, width * height * 4) ?? miss('checkpoint-storage');
+    return await ExportFrameCheckpoint.open(directory, identity, type, width * height * 4, visual.complex) ?? miss('checkpoint-storage');
   } catch { return miss('checkpoint-storage'); }
 }
 
@@ -82,9 +64,10 @@ export class ExportFrameCheckpoint {
     private readonly attemptIdentity: string,
     private readonly type: FrameType,
     private readonly rgbaSize: number,
+    readonly trackOnly: boolean,
   ) {}
 
-  static async open(directory: string, identity: string, type: FrameType, rgbaSize: number) {
+  static async open(directory: string, identity: string, type: FrameType, rgbaSize: number, trackOnly = false) {
     const baseDirectory = path.dirname(directory);
     await mkdir(baseDirectory, { recursive: true, mode: 0o700 });
     const base = await lstat(baseDirectory);
@@ -92,7 +75,10 @@ export class ExportFrameCheckpoint {
     await mkdir(directory, { recursive: true, mode: 0o700 });
     const dir = await lstat(directory);
     if (!dir.isDirectory() || dir.isSymbolicLink()) return undefined;
-    const checkpoint = new ExportFrameCheckpoint(directory, identity, type, rgbaSize);
+    const checkpoint = new ExportFrameCheckpoint(directory, identity, type, rgbaSize, trackOnly);
+    // Keep complex animation at encoded granularity. Compressing every RGBA
+    // frame would exhaust the journal within the first few seconds.
+    if (trackOnly) return checkpoint;
     const candidates: Array<{ name: string; info: CheckpointFile; modified: number }> = [];
     const cutoff = Date.now() - expiryMs;
     for await (const entry of await opendir(directory)) {

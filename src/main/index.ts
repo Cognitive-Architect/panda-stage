@@ -218,6 +218,10 @@ async function createApplicationWindows(): Promise<void> {
       !app.isPackaged && process.env.PANDA_STAGE_ISSUE816_ACCEPTANCE === '1',
   });
   mainWindow = window;
+  if (process.platform === 'win32') {
+    // WM_FONTCHANGE invalidates cached subtitle rasters, including fallback glyphs.
+    window.hookWindowMessage(0x001d, () => hiddenWindowManager.invalidateVisualCache());
+  }
   if (unsavedCloseController) {
     const guard = new UnsavedCloseGuard({
       controller: unsavedCloseController,

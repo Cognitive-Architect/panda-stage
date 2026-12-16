@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
-import { createReadStream } from 'node:fs';
-import { link, lstat, open, rename, unlink } from 'node:fs/promises';
+import { constants, createReadStream } from 'node:fs';
+import { copyFile, link, lstat, open, rename, unlink } from 'node:fs/promises';
 import path from 'node:path';
 
 const limit = 64 * 1024 * 1024;
@@ -13,9 +13,20 @@ async function digestFile(file: string, signal: AbortSignal) {
   return digest.digest('hex');
 }
 
-/** One complete independent video track, never partial GOPs or the final
- * user output. Links require local same-volume storage; other volumes simply
- * render/encode normally. No unbounded copy or media staging is introduced. */
+// Both paths are private staging files. Only a volume boundary justifies a
+// bounded copy. In particular, never retry EEXIST by replacing a destination.
+async function stageTrack(source: string, destination: string) {
+  try {
+    await link(source, destination);
+    return 'link';
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EXDEV') throw error;
+    await copyFile(source, destination, constants.COPYFILE_EXCL);
+    return 'copy';
+  }
+}
+
+/** One complete independent video track, never partial GOPs or the final user output. */
 export class EncodedExportCheckpoint {
   constructor(private readonly directory: string, private readonly identity: string, private readonly byteLimit = limit) {}
 
@@ -41,10 +52,11 @@ export class EncodedExportCheckpoint {
       const original = await lstat(video);
       if (!original.isFile() || original.isSymbolicLink() || original.size !== parsed.size) return false;
       signal.throwIfAborted();
-      await link(video, destination);
+      const mode = await stageTrack(video, destination);
       ownsDestination = true;
       const staged = await lstat(destination);
-      if (!staged.isFile() || staged.isSymbolicLink() || staged.ino !== original.ino || staged.dev !== original.dev ||
+      if (!staged.isFile() || staged.isSymbolicLink() ||
+          (mode === 'link' && (staged.ino !== original.ino || staged.dev !== original.dev)) ||
           staged.size !== parsed.size || await digestFile(destination, signal) !== parsed.digest) return false;
       ownsDestination = false;
       return true;
@@ -71,10 +83,11 @@ export class EncodedExportCheckpoint {
         if (old?.isFile() && !old.isSymbolicLink() && Date.now() - old.mtimeMs > ttlMs) await unlink(pending);
       }
       signal.throwIfAborted();
-      await link(source, temporary);
+      const mode = await stageTrack(source, temporary);
       ownsTemporary = true;
       const staged = await lstat(temporary);
-      if (!staged.isFile() || staged.isSymbolicLink() || staged.ino !== original.ino || staged.dev !== original.dev ||
+      if (!staged.isFile() || staged.isSymbolicLink() ||
+          (mode === 'link' && (staged.ino !== original.ino || staged.dev !== original.dev)) ||
           staged.size !== original.size) return;
       const digest = await digestFile(temporary, signal);
       const fd = await open(pendingMarker, 'wx', 0o600);
