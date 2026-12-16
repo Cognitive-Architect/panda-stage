@@ -71,7 +71,12 @@ it('isolates picture from music while tracking character art, speech, captions a
       change(data);
       expect(await (await open(data))?.restore(miss(), signal), change.toString()).toBe(false);
     }
-    expect(await open({ ...input, candidate: { ...input.candidate, dirtyAtCapture: true } })).toBeUndefined();
+    const draft = { ...input, candidate: { ...input.candidate, dirtyAtCapture: true } };
+    expect(await open(draft)).toBeUndefined();
+    const queued = structuredClone({ ...draft, allowFrozenDraftReuse: true as const });
+    expect(await (await open(queued))?.restore(miss(), signal)).toBe(true);
+    queued.candidate.project.shots[0]!.dialogues[0]!.subtitleAnchorY = 0.2;
+    expect(await (await open(queued))?.restore(miss(), signal)).toBe(false);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

@@ -326,7 +326,7 @@ export class ExportService {
     if (!this.visualIntermediate?.active || !this.mediaAdapter || !this.renderer.loadFormal ||
         this.renderer.directTargetOutput || !('format' in settings) || settings.format !== 'mp4' ||
         process.env.PANDA_STAGE_O1_MEASURE_TRANSPORT === '1') return skip('unsupported-route');
-    const frozen = { ...input, idleRender: true as const };
+    const frozen = { ...input, allowFrozenDraftReuse: true as const };
     const visual = frozenVisualInputs(frozen, shots, this.visualIntermediate.subtitleEnvironment);
     if (visual.reason) return skip(visual.reason);
     if (!(await this.cacheBudget?.plan())?.writable) return skip('low-space');
@@ -1518,7 +1518,7 @@ export class ExportService {
       // normal fresh export preserves parallel renderer/staging startup.
       const marker = this.visualIntermediate?.active && !this.renderer.directTargetOutput &&
         process.env.PANDA_STAGE_O1_MEASURE_TRANSPORT !== '1' &&
-        input.candidate.dirtyAtCapture === false && 'audio' in settings && settings.audio &&
+        (input.candidate.dirtyAtCapture === false || input.allowFrozenDraftReuse) && 'audio' in settings && settings.audio &&
         project.shots.some(shot => shot.audioClips.length > 0)
         ? await lstat(path.join(this.visualIntermediate.checkpointDirectory, 'silent.json')).catch(() => undefined)
         : undefined;

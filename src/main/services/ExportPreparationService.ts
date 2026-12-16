@@ -142,8 +142,8 @@ export async function readFrozenMediaBytes(media: { bytes?: Uint8Array; readByte
 }
 
 export interface FrozenExportInput {
-  /** Main-only hint, set after acquiring a verified snapshot for private warm-up. */
-  idleRender?: true;
+  /** Main-only, after a private warm-up or sealed queue ticket passes frozen input checks. */
+  allowFrozenDraftReuse?: true;
   candidate: ExportPreparationCandidate;
   media: FrozenExportMedia[];
 }

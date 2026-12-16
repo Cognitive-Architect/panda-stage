@@ -162,7 +162,7 @@ export class ExportQueueStore {
       if (!await checkFile(file)) throw new Error('FROZEN_MEDIA_UNAVAILABLE');
       return readFrozenAssetFile(file, mime);
     } });
-    return { candidate, media };
+    return { candidate, media, allowFrozenDraftReuse: true };
   }
 
   /** An abandoned or foreign file must not be swept up with our media. */
