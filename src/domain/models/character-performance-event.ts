@@ -17,6 +17,7 @@ export type CharacterActionBlendMode = z.infer<typeof CharacterActionBlendModeSc
 export const CharacterActionChannelMaskSchema = z.strictObject({
   partIds: z.array(IdSchema).max(128).optional(),
   boneIds: z.array(IdSchema).max(64).optional(),
+  includeBoneDescendants: z.boolean().optional(),
   properties: z.array(AnimationPropertySchema).max(AnimationPropertySchema.options.length).optional(),
 });
 export type CharacterActionChannelMask = z.infer<typeof CharacterActionChannelMaskSchema>;
@@ -57,6 +58,8 @@ export const CharacterActionEventSchema = z.object({
   weight: FiniteNumberSchema.min(0).max(1).optional(),
   /** V5 / #1522 NLA blend mode (`override` or `additive`). */
   blendMode: CharacterActionBlendModeSchema.optional(),
+  /** Explicit source pose for additive deltas; absent uses each track's first key. */
+  referenceTimeMs: MillisecondsSchema.optional(),
   /** Optional transition fade-in duration inside this event range (ms). */
   fadeInMs: MillisecondsSchema.optional(),
   /** Optional transition fade-out duration inside this event range (ms). */
@@ -110,3 +113,12 @@ export const CharacterPartAttachmentEventSchema = z.strictObject({
     context.addIssue({ code: 'custom', path: ['endMs'], message: 'Character Part attachment switches are point events.' });
   }
 });
+
+/** The ordinary action editor and Animator patch just these authored mixing settings. */
+export const CharacterActionBlendEditSchema = z.strictObject({
+  priority: CharacterActionEventSchema.shape.priority,
+  blendMode: CharacterActionEventSchema.shape.blendMode,
+  mask: CharacterActionChannelMaskSchema.nullable().optional(),
+  referenceTimeMs: MillisecondsSchema.nullable().optional(),
+});
+export type CharacterActionBlendEdit = z.infer<typeof CharacterActionBlendEditSchema>;

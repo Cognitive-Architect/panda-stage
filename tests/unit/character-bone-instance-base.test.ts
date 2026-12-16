@@ -2,10 +2,10 @@ import { describe, expect, it } from 'vitest';
 import {
   CharacterBoneService, CharacterEndEffectorLockService, CharacterPartAttachmentEventService, LayerService, ProjectSchema, ShotService,
   characterBonePoseValues, characterBoneWorldRestTransforms, characterEndEffectorLayerStageMatrix, evaluateShotAtTime, planCharacterBodyPose, resolveLayerAttachmentTargets,
-  resolveCharacterPartInstanceVisualSelection, resolveLayerVisualParts, saveCharacterBodyPose, type Project,
+  resolveCharacterPartInstanceVisualSelection, resolveLayerVisualParts, saveCharacterBodyPose, upsertCharacterActionEvent, type Project,
 } from '../../src/domain';
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
-import { evaluateFormalExportFrame } from '../../src/export-renderer/evaluateExportShotAtTime';
+import { evaluateExportShotAtTime, evaluateFormalExportFrame } from '../../src/export-renderer/evaluateExportShotAtTime';
 import { adaptiveCharacterOf, buildBoneFixture, buildLegPairFixture, LEG_PAIR_BONE_IDS, withBones } from '../helpers/boneTreeFixtures';
 
 import { CharacterPartInstanceService } from '../../src/domain/services/CharacterPartInstanceService';
@@ -150,6 +150,34 @@ describe('#1642 instance Bone base pose', () => {
     const tip = (p: Project) => evaluated(p, rig.layerId).characterBonePose?.find(pose => pose.boneId === leftFoot)!.world;
     expect(tip(solvedBase)?.tx).toBeCloseTo(tip(solvedKeys)!.tx, 8);
     expect(tip(solvedBase)?.ty).toBeCloseTo(tip(solvedKeys)!.ty, 8);
+  });
+
+  it('applies the half-weight foot lock once to the mixed action pose, including after reopening and export', () => {
+    const rig = buildLegPairFixture();
+    const { pelvis, leftFoot, leftThigh } = LEG_PAIR_BONE_IDS;
+    const address = { shotId: rig.shotId, layerId: rig.layerId, timeMs: 500 };
+    const locks = new CharacterEndEffectorLockService();
+    const bent = bones.applyBonePose(rig.project, { ...address, boneId: leftThigh, autoKey: false },
+      { 'transform.rotationDeg': 18 });
+    const target = evaluated(bent, rig.layerId, 500).characterBonePose!.find(pose => pose.boneId === leftFoot)!.world;
+    const locked = locks.addLock(bent, address, { boneId: leftFoot, space: 'character',
+      target: { x: target.tx, y: target.ty }, weight: 0.5 });
+    const expected = bones.applyBonePose(locked, { ...address, boneId: pelvis, autoKey: true },
+      { 'transform.offsetY': 18 });
+    const actionId = 'a6201642-0000-4000-8000-000000000004';
+    const authored = ProjectSchema.parse({ ...locked, characters: locked.characters.map(character => character.id !== rig.characterId
+      ? character : { ...character, actions: [{ id: actionId, kind: 'layered', name: '根骨抬升',
+        tracks: [], boneTracks: [{ boneId: pelvis, property: 'transform.offsetY', keys: [
+          { timeMs: 0, value: 0, interpolationToNext: 'linear' },
+          { timeMs: 500, value: 36, interpolationToNext: 'linear' },
+        ] }] }] }) });
+    const mixed = upsertCharacterActionEvent(authored, rig.shotId, rig.layerId,
+      { actionId, startMs: 0, endMs: 1000, weight: 0.5, blend: { priority: 9 } });
+    const expectedLayer = evaluated(expected, rig.layerId, 500);
+    expect(evaluated(mixed, rig.layerId, 500).characterBonePose).toEqual(expectedLayer.characterBonePose);
+    const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(mixed)));
+    const exported = evaluateExportShotAtTime(reopened, reopened.shots[0]!, 500).layers.find(layer => layer.id === rig.layerId)!;
+    expect(exported.characterBonePose).toEqual(expectedLayer.characterBonePose);
   });
 
   it('pins a base-only pose in one command and keeps the foot fixed when the static root moves', () => {

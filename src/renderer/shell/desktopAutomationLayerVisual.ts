@@ -7,7 +7,7 @@ import type { DesktopAutomationRendererRequest } from '../../shared/desktop-auto
 type Command = Extract<DesktopAutomationRendererRequest['command'], { name: 'layer.visual.edit' }>;
 
 export function summarizeDesktopLayerVisual(project: Project, shot: Shot, layer: Layer, timeMs?: number) {
-  const sampled = timeMs === undefined ? undefined : evaluateShotAtTime(shot, timeMs, project);
+  const sampled = timeMs === undefined ? undefined : evaluateShotAtTime(shot, timeMs, project, { observeActionMix: true });
   const active = sampled?.layers.find(item => item.id === layer.id);
   const warp = active?.pinWarp;
   return {
@@ -23,6 +23,7 @@ export function summarizeDesktopLayerVisual(project: Project, shot: Shot, layer:
           actionContributions: active.layeredCharacterAction.mix.map(({ action, eventId, weight, localTimeMs }) =>
             ({ actionId: action.id, eventId, weight, localTimeMs })),
         } : {}),
+        ...(active.layeredCharacterAction?.channelMix ? { actionChannels: active.layeredCharacterAction.channelMix } : {}),
         warp: warp?.status === 'valid' ? { status: warp.status, pins: warp.pins, poseMode: warp.mode,
           flippedTriangleCount: warp.mesh.flippedTriangleCount } : warp ?? null } } : {}),
   };

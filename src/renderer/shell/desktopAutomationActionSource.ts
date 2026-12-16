@@ -66,6 +66,8 @@ export function readDesktopActionSource(project: Project, address: Address) {
     },
     shotRange: { startMs: event.startMs, endMs: event.endMs },
     editable: !layer.locked && layered && (!action.instanceScope || action.instanceScope.layerId === layer.id),
+    blend: layered ? { weight: event.weight ?? 1, priority: event.priority ?? 0, blendMode: event.blendMode ?? 'override',
+      mask: event.mask ?? null, referenceTimeMs: event.referenceTimeMs ?? null } : null,
     source: layered ? {
       tracks: action.tracks,
       extentMs: characterActionSourceExtentMs(action),

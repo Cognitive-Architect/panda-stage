@@ -37,6 +37,7 @@ import { ProjectNameSchema } from './project-api';
 import { CHARACTER_ACTION_SOURCE_MAX_RATE, CHARACTER_ACTION_SOURCE_MIN_RATE, SHOT_MIN_DURATION_MS } from '../domain/constants';
 import { BodyPlacementSchema, CharacterArmChainKindSchema, CharacterArmChainSchema, FacePlacementSchema, CharacterBoneSchema, CharacterFaceGraphicSourceSchema, CharacterPartSchema, CharacterPartTransformSchema, CharacterPartVisualSourceSchema, MouthPoseSetSchema } from '../domain/models/character';
 import { NameSchema } from '../domain/models/common';
+import { CharacterActionBlendEditSchema } from '../domain/models/character-performance-event';
 import { AssetKeywordsSchema, AudioAssetUsageSchema, ImageAssetUsageSchema } from '../domain/models/asset';
 import { ExportOutputConfigurationSchema } from './export-output-profile';
 import { ExportTargetSchema } from './desktop-export-target';
@@ -912,6 +913,7 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
       partIds: z.array(z.uuid()).min(1), headAnchorPartId: z.uuid().optional() }),
     z.strictObject({ kind: z.literal('place'), actionId: z.uuid(), eventId: z.uuid().optional(), name: NameSchema.optional(),
       startMs: TimeMsSchema, endMs: TimeMsSchema, weight: z.number().min(0).max(1).optional(),
+      blend: CharacterActionBlendEditSchema.optional(),
       playbackRate: z.number().min(CHARACTER_ACTION_SOURCE_MIN_RATE).max(CHARACTER_ACTION_SOURCE_MAX_RATE).optional() }),
     z.strictObject({ kind: z.literal('remove'), eventId: z.uuid() }),
   ]) }),

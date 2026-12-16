@@ -457,10 +457,12 @@ it('captures authored part tracks and places the returned shared action as a rea
   const saved = apply({ kind: 'capture', name: 'Wave', partIds: [partId], startMs: 0, endMs: 500 });
   if (!saved.ok) throw new Error(saved.message);
   expect(saved.data).toMatchObject({ changed: true, characterId, actionId: expect.any(String) });
-  const placed = apply({ kind: 'place', actionId: saved.data.actionId, startMs: 500, endMs: 1000, weight: 0.5, playbackRate: 2 });
+  const placed = apply({ kind: 'place', actionId: saved.data.actionId, startMs: 500, endMs: 1000, weight: 0.5, playbackRate: 2,
+    blend: { blendMode: 'additive', priority: 6, referenceTimeMs: 0, mask: { partIds: [partId] } } });
   if (!placed.ok) throw new Error(placed.message);
   expect(editorProjectStore.getSnapshot()!.project.shots[0]!.timelineEvents).toContainEqual(
-    expect.objectContaining({ id: placed.data.eventId, layerId, actionId: saved.data.actionId, weight: 0.5, playbackRate: 2 }));
+    expect.objectContaining({ id: placed.data.eventId, layerId, actionId: saved.data.actionId, weight: 0.5, playbackRate: 2,
+      blendMode: 'additive', priority: 6, referenceTimeMs: 0, mask: { partIds: [partId] } }));
   expect(placed.data.source).toMatchObject({ supported: true, mapping: { playbackRate: 2 } });
   expect(apply({ kind: 'remove', eventId: placed.data.eventId })).toMatchObject({ ok: true, data: { changed: true } });
 });

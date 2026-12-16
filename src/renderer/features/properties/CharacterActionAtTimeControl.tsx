@@ -12,6 +12,10 @@ import {
   type Project,
   type Shot,
 } from '../../../domain';
+import { characterActionMaskBoneIds, characterActionMaskPartIds } from '../../../domain/character-action-mix';
+import { BODY_MASK_PRESETS, resolveCharacterSemanticBoneSlots, resolveCharacterSemanticPartSlots, type BodyMaskPreset } from '../../../domain/character-semantic-slots';
+import type { CharacterActionBlendEdit } from '../../../domain/models/character-performance-event';
+import { AnimationPropertySchema } from '../../../domain/models/animationKeys';
 import { isFlaGraphicDefinition, type ProjectAnimationDefinition } from '../../../domain/models/animation';
 import { resolveFlaGraphicPreviewTimeline } from '../../../domain/selectors/animationSourceTimeline';
 import { formatTimecode } from '../timeline/timeGeometry';
@@ -59,6 +63,7 @@ export function CharacterActionAtTimeControl({
     !('instanceScope' in action) || action.instanceScope?.layerId === layer.id);
   const [selectedActionId, setSelectedActionId] = useState(actions[0]?.id ?? '');
   const [weightDraft, setWeightDraft] = useState<number | undefined>();
+  const [blendDraft, setBlendDraft] = useState<CharacterActionBlendEdit | undefined>();
   const [editing, setEditing] = useState<{ id: string; actionId: string } | null>(null);
   const [manualRange, setManualRange] = useState<{ startMs: number; endMs: number } | null>(null);
   const [adjusting, setAdjusting] = useState(false);
@@ -121,7 +126,7 @@ export function CharacterActionAtTimeControl({
       externalEdit.current = null;
       return;
     }
-    if (externalEdit.current !== selectedEvent.id) setWeightDraft(undefined);
+    if (externalEdit.current !== selectedEvent.id) { setWeightDraft(undefined); setBlendDraft(undefined); }
     externalEdit.current = selectedEvent.id;
     if (section.current) section.current.open = true;
     setEditing({ id: selectedEvent.id, actionId: selectedEvent.actionId });
@@ -155,7 +160,14 @@ export function CharacterActionAtTimeControl({
     filteredActions[0] ?? actions[0]!;
   const weight = 'kind' in selectedAction ? weightDraft : undefined;
   const animation = 'animationId' in selectedAction ? project.animations.find((entry) => entry.id === selectedAction.animationId) : undefined;
-  const layeredDuration = 'kind' in selectedAction ? Math.max(...selectedAction.tracks.map(({ keys }) => keys.at(-1)!.timeMs)) : undefined;
+  const layeredDuration = 'kind' in selectedAction ? characterActionSourceExtentMs(selectedAction) : undefined;
+  const blend = 'kind' in selectedAction ? blendDraft : undefined;
+  const existingBlend = events.find(event => event.id === editing?.id && event.actionId === selectedAction.id);
+  const authoredMask = blend?.mask !== undefined ? blend.mask : existingBlend?.mask;
+  const patchBlend = (patch: CharacterActionBlendEdit) => {
+    stopAudition();
+    setBlendDraft(current => ({ ...current, ...patch }));
+  };
   const playhead = resolveTimelineFrameTime(currentTimeMs, shot.durationMs);
   const { startMs, endMs } = manualRange ?? {
     startMs: playhead,
@@ -171,7 +183,7 @@ export function CharacterActionAtTimeControl({
         layer.locked || !validRange || !filteredActions.length || scope.layerId !== layer.id || scope.shotId !== shot.id) return;
     try {
       const candidate = upsertCharacterActionEvent(project, shot.id, layer.id, {
-        actionId: selectedAction.id, startMs, endMs, eventId: editing?.id, ...(weight === undefined ? {} : { weight }),
+        actionId: selectedAction.id, startMs, endMs, eventId: editing?.id, ...(weight === undefined ? {} : { weight }), ...(blend ? { blend } : {}),
       });
       clearStagePreview();
       setError('');
@@ -210,13 +222,14 @@ export function CharacterActionAtTimeControl({
     if (editing?.id === selectionStore.getSelectedCharacterActionId()) selectionStore.selectCharacterAction(null);
     setEditing(null);
     setWeightDraft(undefined);
+    setBlendDraft(undefined);
     setManualRange(null);
     setAdjusting(false);
     setError('');
   };
   const save = (): void => {
     stopAudition();
-    const result = characterActionAuthoringStore.upsert(selectedAction.id, startMs, endMs, editing?.id, weight);
+    const result = characterActionAuthoringStore.upsert(selectedAction.id, startMs, endMs, editing?.id, weight, blend);
     if (result.ok) resetRange();
     else setError(result.error ?? '无法设置角色动作段。');
   };
@@ -368,6 +381,7 @@ export function CharacterActionAtTimeControl({
             value={filteredActions.length ? selectedAction.id : ''}
             onChange={(event) => {
               stopAudition();
+              setBlendDraft(undefined);
               if (editing) setEditing({ ...editing, actionId: event.target.value });
               else setSelectedActionId(event.target.value);
               setError('');
@@ -390,6 +404,64 @@ export function CharacterActionAtTimeControl({
                 setWeightDraft(Math.min(100, Math.max(0, event.currentTarget.valueAsNumber || 0)) / 100);
               }} />
           </label>}
+          {'kind' in selectedAction && (editing || adjusting) && character.mode === 'adaptive-parts' && <details className="character-action-blend">
+            <summary>混合与范围</summary>
+            <fieldset disabled={layer.locked || suspended}>
+              <label>混合 <select value={blend?.blendMode ?? existingBlend?.blendMode ?? 'override'}
+                onChange={event => patchBlend({ blendMode: event.currentTarget.value === 'additive' ? 'additive' : 'override' })}>
+                <option value="override">覆盖</option><option value="additive">附加</option>
+              </select></label>
+              <label>优先级 <input type="number" min={-1000} max={1000} step={1}
+                value={blend?.priority ?? existingBlend?.priority ?? 0}
+                onChange={event => patchBlend({ priority: event.currentTarget.valueAsNumber || 0 })} /></label>
+              {(blend?.blendMode ?? existingBlend?.blendMode) === 'additive' && <label>参考姿态（源毫秒）
+                <input type="number" min={0} max={layeredDuration} step={1} placeholder="动作首帧"
+                  value={(blend?.referenceTimeMs !== undefined ? blend.referenceTimeMs : existingBlend?.referenceTimeMs) ?? ''}
+                  onChange={event => patchBlend({ referenceTimeMs: event.currentTarget.value === '' ? null : event.currentTarget.valueAsNumber })} />
+              </label>}
+              <label>身体区域 <select aria-label="动作身体区域" value=""
+                onChange={event => {
+                  const preset = event.currentTarget.value as BodyMaskPreset;
+                  if (preset === 'full') { patchBlend({ mask: null }); return; }
+                  const slots = BODY_MASK_PRESETS[preset];
+                  if (!slots) return;
+                  patchBlend({ mask: {
+                    boneIds: [...resolveCharacterSemanticBoneSlots(character).values()].filter(row => slots.has(row.slot)).map(row => row.boneId),
+                    partIds: [...resolveCharacterSemanticPartSlots(character).values()].filter(row => slots.has(row.slot)).map(row => row.partId),
+                    includeBoneDescendants: false,
+                    ...(authoredMask?.properties ? { properties: authoredMask.properties } : {}),
+                  } });
+                }}>
+                <option value="" disabled>选择后可细调</option><option value="full">全身</option>
+                <option value="leftArm">左臂</option><option value="rightArm">右臂</option>
+                <option value="upperBody">上身</option><option value="lowerBody">下身</option><option value="headOnly">头部</option>
+              </select></label>
+              <details><summary>骨骼、部件和属性</summary>
+                {(() => {
+                  const bones = character.bones ?? [];
+                  const boneIds = [...(characterActionMaskBoneIds(authoredMask ?? undefined, character) ?? bones.map(bone => bone.id))];
+                  const partIds = [...(characterActionMaskPartIds(authoredMask ?? undefined, character) ?? character.parts.map(part => part.partId))];
+                  const properties = authoredMask?.properties ?? [...AnimationPropertySchema.options];
+                  const toggle = <T extends string,>(ids: readonly T[], id: T, checked: boolean) =>
+                    checked ? [...ids, id] : ids.filter(item => item !== id);
+                  const setTargets = (nextBones: string[], nextParts: string[]) => patchBlend({ mask: {
+                    ...authoredMask, boneIds: nextBones, partIds: nextParts, includeBoneDescendants: false,
+                  } });
+                  const labels = ['横移', '纵移', '旋转', '横向缩放', '纵向缩放', '不透明度', '可见性'];
+                  return <>
+                    {bones.map(bone => <label key={bone.id}><input type="checkbox" checked={boneIds.includes(bone.id)}
+                      onChange={event => setTargets(toggle(boneIds, bone.id, event.currentTarget.checked), partIds)} />{bone.name}</label>)}
+                    {character.parts.map(part => <label key={part.partId}><input type="checkbox" checked={partIds.includes(part.partId)}
+                      onChange={event => setTargets(boneIds, toggle(partIds, part.partId, event.currentTarget.checked))} />{part.displayName}</label>)}
+                    {AnimationPropertySchema.options.map((property, index) => <label key={property}>
+                      <input type="checkbox" checked={properties.includes(property)} onChange={event => patchBlend({
+                        mask: { ...authoredMask, properties: toggle(properties, property, event.currentTarget.checked) },
+                      })} />{labels[index]}</label>)}
+                  </>;
+                })()}
+              </details>
+            </fieldset>
+          </details>}
           {enableStageAudition && <Button type="button" variant="secondary" aria-pressed={auditioning}
             disabled={suspended || layer.locked || !validRange || !filteredActions.length}
             data-testid="character-stage-action-preview" onClick={auditioning ? stopAudition : startAudition}>
@@ -426,6 +498,7 @@ export function CharacterActionAtTimeControl({
                     }
                     focusStartInput.current = true;
                     setWeightDraft(undefined);
+                    setBlendDraft(undefined);
                     setEditing({ id: event.id, actionId: event.actionId });
                     setManualRange({ startMs: event.startMs, endMs: event.endMs }); setError('');
                   }}>{docked ? <DecorativeIcon icon={Pencil} size={14} /> : '编辑'}</button>

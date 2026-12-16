@@ -27,12 +27,26 @@ export interface CharacterActionMixSegment {
   readonly visibilityTimeMs?: number;
   readonly amplitudeScale?: number;
   readonly directionSign?: 1 | -1;
+  readonly referenceTimeMs?: number;
+}
+
+export interface CharacterActionChannelContribution {
+  readonly eventId: string;
+  readonly actionId: string;
+  readonly blendMode: CharacterActionBlendMode;
+  readonly weight: number;
+}
+export interface CharacterActionChannelMix {
+  readonly target: EvaluatedAnimationValue['target'];
+  readonly property: AnimationProperty;
+  readonly contributors: readonly CharacterActionChannelContribution[];
 }
 
 export interface CharacterActionMixResult {
   readonly values: EvaluatedAnimationValue[];
   readonly touchedPartIds: string[];
   readonly touchedBoneIds: string[];
+  readonly channelMix: CharacterActionChannelMix[];
 }
 
 function neutralValue(property: AnimationProperty): number {
@@ -78,7 +92,7 @@ export function characterActionMaskBoneIds(
   mask: CharacterActionChannelMask | undefined,
   character: AdaptivePartsCharacter,
 ): ReadonlySet<string> | null {
-  if (!mask?.boneIds) return null;
+  if (mask?.boneIds === undefined) return mask?.partIds !== undefined && mask.includeBoneDescendants === false ? new Set() : null;
   const bones = character.bones ?? [];
   const known = new Set(bones.map((bone) => bone.id));
   const descendants = new Map<string, string[]>();
@@ -91,6 +105,7 @@ export function characterActionMaskBoneIds(
   const selected = new Set<string>();
   for (const boneId of mask.boneIds) {
     if (!known.has(boneId)) continue;
+    if (mask.includeBoneDescendants === false) { selected.add(boneId); continue; }
     const pending = [boneId];
     while (pending.length) {
       const current = pending.pop()!;
@@ -108,7 +123,7 @@ export function characterActionMaskPartIds(
 ): ReadonlySet<string> | null {
   if (mask?.partIds === undefined && mask?.boneIds === undefined) return null;
   const partIds = new Set<string>(mask.partIds ?? []);
-  if (mask.boneIds?.length) {
+  if (mask.boneIds?.length && (mask.partIds === undefined || mask.includeBoneDescendants !== false)) {
     const boneIds = characterActionMaskBoneIds(mask, character);
     if (boneIds) {
       for (const bone of character.bones ?? []) {
@@ -143,6 +158,7 @@ export function mixCharacterActionSegments(input: {
   readonly character: AdaptivePartsCharacter;
   readonly segments: readonly CharacterActionMixSegment[];
   readonly baseValues?: readonly EvaluatedAnimationValue[];
+  readonly observe?: boolean;
 }): CharacterActionMixResult {
   const ordered = [...input.segments].sort(compareCharacterActionMixSegments);
   const channels = new Map<string, { target: EvaluatedAnimationValue['target']; property: AnimationProperty; value: number }>();
@@ -158,6 +174,7 @@ export function mixCharacterActionSegments(input: {
     if (key) baseLookup.set(key, entry.value);
   }
 
+  const channelMix = new Map<string, CharacterActionChannelMix>();
   const touchedPartIds = new Set<string>();
   const touchedBoneIds = new Set<string>();
 
@@ -170,7 +187,8 @@ export function mixCharacterActionSegments(input: {
   for (const segments of priorities.values()) {
     const writers = new Map<string, {
       target: EvaluatedAnimationValue['target']; property: AnimationProperty;
-      totalWeight: number; weighted: number; additive: number;
+      totalWeight: number; weighted: number; additive: number; scaleFactor: number;
+      contributors?: CharacterActionChannelContribution[];
     }>();
     for (const segment of segments) {
       const weight = Math.max(0, Math.min(1, segment.weight));
@@ -181,11 +199,20 @@ export function mixCharacterActionSegments(input: {
       const maskedBones = characterActionMaskBoneIds(segment.mask, input.character);
       const write = (key: string, target: EvaluatedAnimationValue['target'], property: AnimationProperty,
         sampled: number, reference: number) => {
-        if (segment.mask?.properties?.length && !segment.mask.properties.includes(property)) return;
-        const entry = writers.get(key) ?? { target, property, totalWeight: 0, weighted: 0, additive: 0 };
+        if (segment.mask?.properties !== undefined && !segment.mask.properties.includes(property)) return;
+        const entry = writers.get(key) ?? { target, property, totalWeight: 0, weighted: 0, additive: 0, scaleFactor: 1 };
+        if (input.observe) (entry.contributors ??= []).push({
+          eventId: segment.eventId, actionId: segment.action.id, blendMode: segment.blendMode, weight,
+        });
         const value = applyAmplitudeAndSign(sampled, property, amp, sign);
         if (segment.blendMode === 'additive') {
-          entry.additive += (value - applyAmplitudeAndSign(reference, property, amp, sign)) * weight;
+          const adjustedReference = applyAmplitudeAndSign(reference, property, amp, sign);
+          if (property === 'transform.scaleX' || property === 'transform.scaleY') {
+            // Weight a multiplicative change against identity, not against a zero scale.
+            if (adjustedReference !== 0) entry.scaleFactor *= 1 + (value / adjustedReference - 1) * weight;
+          } else {
+            entry.additive += (value - adjustedReference) * weight;
+          }
         } else {
           entry.totalWeight += weight;
           entry.weighted += value * weight;
@@ -196,21 +223,33 @@ export function mixCharacterActionSegments(input: {
         if (maskedParts && !maskedParts.has(track.partId)) continue;
         const time = track.property === 'appearance.visible' ? segment.visibilityTimeMs ?? segment.localTimeMs : segment.localTimeMs;
         write(`part:${track.partId}:${track.property}`, { kind: 'character-part', layerId: input.layerId, partId: track.partId },
-          track.property, evaluateAnimationTrackAtTime(track, time), track.keys[0]?.value ?? neutralValue(track.property));
+          track.property, evaluateAnimationTrackAtTime(track, time), segment.referenceTimeMs === undefined ? track.keys[0]?.value ?? neutralValue(track.property)
+            : evaluateAnimationTrackAtTime(track, segment.referenceTimeMs));
       }
       for (const track of segment.action.boneTracks ?? []) {
         if (maskedBones && !maskedBones.has(track.boneId)) continue;
         write(`bone:${track.boneId}:${track.property}`, { kind: 'character-bone', layerId: input.layerId, boneId: track.boneId },
-          track.property, evaluateAnimationTrackAtTime(track, segment.localTimeMs), track.keys[0]?.value ?? neutralValue(track.property));
+          track.property, evaluateAnimationTrackAtTime(track, segment.localTimeMs), segment.referenceTimeMs === undefined ? track.keys[0]?.value ?? neutralValue(track.property)
+            : evaluateAnimationTrackAtTime(track, segment.referenceTimeMs));
       }
     }
-    for (const [key, { target, property, totalWeight, weighted, additive }] of writers) {
+    for (const [key, { target, property, totalWeight, weighted, additive, scaleFactor, contributors }] of writers) {
       const authoredVisible = target.kind === 'character-part' && property === 'appearance.visible'
         ? input.character.parts.find(part => part.partId === target.partId)?.visible : undefined;
       const base = channels.get(key)?.value ?? baseLookup.get(key) ??
         (authoredVisible === undefined ? neutralValue(property) : Number(authoredVisible));
       const blended = totalWeight > 1 ? weighted / totalWeight : base * (1 - totalWeight) + weighted;
-      channels.set(key, { target, property, value: blended + additive });
+      channels.set(key, { target, property, value: blended * scaleFactor + additive });
+      if (contributors) {
+        const retained = (channelMix.get(key)?.contributors ?? []).map(segment => ({
+          ...segment, weight: segment.weight * Math.max(0, 1 - totalWeight),
+        })).filter(segment => segment.weight > 0);
+        channelMix.set(key, { target, property, contributors: [
+          ...retained,
+          ...contributors.map(segment => segment.blendMode === 'override' && totalWeight > 1
+            ? { ...segment, weight: segment.weight / totalWeight } : segment),
+        ] });
+      }
       if (target.kind === 'character-part') touchedPartIds.add(target.partId);
       if (target.kind === 'character-bone') touchedBoneIds.add(target.boneId);
     }
@@ -223,5 +262,6 @@ export function mixCharacterActionSegments(input: {
     values: [...channels.values()],
     touchedPartIds: [...touchedPartIds],
     touchedBoneIds: [...touchedBoneIds],
+    channelMix: [...channelMix.values()],
   };
 }

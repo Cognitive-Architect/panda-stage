@@ -1,5 +1,7 @@
 import { activeRiglessAppearance } from '../selectors/layerCharacterAppearance';
 import { ProjectSchema, type Project, type Shot } from '../models';
+import { CharacterActionBlendEditSchema, type CharacterActionBlendEdit } from '../models/character-performance-event';
+import { characterActionSourceExtentMs } from '../character-action-source-time';
 import { TimelineEventSchema, type CharacterActionEvent } from '../models/timeline-event';
 import { LayeredCharacterActionSchema, type CharacterAction } from '../models/character';
 import { characterFaceAndMouthPartIds } from '../character-part-animation';
@@ -68,7 +70,7 @@ export function upsertCharacterActionEvent(
   project: Project,
   shotId: string,
   layerId: string,
-  values: { actionId: string; startMs: number; endMs: number; eventId?: string; name?: string; weight?: number },
+  values: { actionId: string; startMs: number; endMs: number; eventId?: string; name?: string; weight?: number; blend?: CharacterActionBlendEdit },
   createId: () => string = () => crypto.randomUUID(),
 ): Project {
   const { shot, characterId } = selectedCharacterShot(project, shotId, layerId);
@@ -103,11 +105,29 @@ export function upsertCharacterActionEvent(
     (!('kind' in action) || !character?.actions?.some(candidate => candidate.id === event.actionId && 'kind' in candidate)),
   );
   if (conflict) throw new Error('整图动作不能重叠。请调整冲突的动作段。');
-  if (values.weight !== undefined && !('kind' in action)) throw new Error('整图动作不支持设置混合权重。');
+  if ((values.weight !== undefined || values.blend) && !('kind' in action)) throw new Error('整图动作不支持混合设置。');
+  const blend = values.blend && CharacterActionBlendEditSchema.parse(values.blend);
+  const sameAction = existing?.actionId === action.id;
+  const priority = blend?.priority ?? existing?.priority;
+  const blendMode = blend?.blendMode ?? existing?.blendMode;
+  const mask = blend?.mask === null ? undefined : blend?.mask ?? (sameAction ? existing?.mask : undefined);
+  const referenceTimeMs = blend?.referenceTimeMs === null ? undefined :
+    blend?.referenceTimeMs ?? (sameAction ? existing?.referenceTimeMs : undefined);
+  if (blend?.mask && character?.mode === 'adaptive-parts' &&
+      (blend.mask.partIds?.some(id => !character.parts.some(part => part.partId === id)) ||
+       blend.mask.boneIds?.some(id => !character.bones?.some(bone => bone.id === id)))) {
+    throw new Error('动作遮罩包含不属于当前角色的骨骼或部件。');
+  }
+  if ('kind' in action && referenceTimeMs !== undefined && referenceTimeMs > characterActionSourceExtentMs(action)) {
+    throw new Error('参考姿态必须位于动作的源时间范围内。');
+  }
   if (existing && existing.actionId === values.actionId &&
       existing.startMs === values.startMs && existing.endMs === values.endMs &&
       (values.name === undefined || values.name === existing.name) &&
-      (values.weight === undefined || values.weight === (existing.weight ?? 1))) return project;
+      (values.weight === undefined || values.weight === (existing.weight ?? 1)) &&
+      priority === existing.priority && blendMode === existing.blendMode &&
+      referenceTimeMs === existing.referenceTimeMs &&
+      JSON.stringify(mask) === JSON.stringify(existing.mask)) return project;
 
   const name = values.name ?? existing?.name;
   const event = TimelineEventSchema.parse({
@@ -120,7 +140,13 @@ export function upsertCharacterActionEvent(
     actionId: values.actionId,
     ...(name !== undefined ? { name } : {}),
     // Segment edits preserve unmodified playback parameters.
-    weight: undefined,
+    weight: undefined, priority: undefined, blendMode: undefined, mask: undefined, referenceTimeMs: undefined,
+    ...('kind' in action ? {
+      ...(priority !== undefined ? { priority } : {}),
+      ...(blendMode !== undefined ? { blendMode } : {}),
+      ...(mask ? { mask } : {}),
+      ...(referenceTimeMs !== undefined ? { referenceTimeMs } : {}),
+    } : {}),
     ...('kind' in action && (values.weight ?? existing?.weight) !== undefined
       ? { weight: values.weight ?? existing?.weight } : {}),
   });

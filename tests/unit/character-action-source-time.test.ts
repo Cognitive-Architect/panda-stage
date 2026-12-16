@@ -824,6 +824,25 @@ describe('Expansion #1772 ordinary Part action blend', () => {
   });
 });
 
+it('does not give a masked action the head anchor or expose a false channel driver', () => {
+  const rig = sourceRig({ withFaceBinding: true });
+  const original = layeredAction(rig.project, rig.characterId, ACTION_ID);
+  const authored = ProjectSchema.parse({ ...rig.project, characters: rig.project.characters.map(character =>
+    character.id !== rig.characterId ? character : { ...character,
+      actions: [{ ...original, headAnchorPartId: rig.armId, partPivotOffsets: [{ partId: rig.armId, offset: { x: 12, y: 20 } }] }],
+    }) });
+  const muted = upsertCharacterActionEvent(authored, IDS.shot, rig.layerA, {
+    actionId: ACTION_ID, startMs: 0, endMs: 1000,
+    blend: { mask: { partIds: [rig.foreArmId], boneIds: [], includeBoneDescendants: false } },
+  }, () => EVENT_A);
+  const frame = (project: Project) => evaluateShotAtTime(shot(project), 500, project).layers.find(layer => layer.id === rig.layerA)!;
+  const visual = (project: Project) => resolveLayerVisualParts(project, shot(project), frame(project), 500).parts
+    .map(part => [part.partId, part.imageTransform]);
+  expect(visual(muted)).toEqual(visual(authored));
+  const state = summarizeDesktopLayerVisual(muted, shot(muted), shot(muted).layers.find(layer => layer.id === rig.layerA)!, 500);
+  expect(state.evaluated?.actionChannels).toEqual([]);
+});
+
 describe('Expansion #1775 finite and reverse source clock', () => {
   it('keeps forward numeric samples, reverses from the last included frame and projects to the selected pass', () => {
     const rig = sourceRig();

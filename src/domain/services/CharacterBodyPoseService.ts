@@ -163,8 +163,8 @@ export function planCharacterBodyPose(project: Project, address: BodyPoseAddress
       continue;
     }
     // A pose edit cannot pick an implicit owner among overlapping source tracks.
-    if (layered?.mix?.some(sample => sample.action.tracks.some(track =>
-      track.partId === partId && track.property.startsWith('transform.')))) {
+    if (layered?.mixedPartValues?.some(value =>
+      value.target.kind === 'character-part' && value.target.partId === partId && value.property.startsWith('transform.'))) {
       actionPartIds.push(partId);
       continue;
     }
@@ -177,7 +177,8 @@ export function planCharacterBodyPose(project: Project, address: BodyPoseAddress
       const fixedCenter = clip.adaptiveBasis.fixedCharacterCenter;
       const desired = composeAnimatedCharacterPartTransform(basis, fixedCenter, partPoseValues(basis, properties));
       const instanceBasis = instanceClip?.adaptiveBasis.parts.find(entry => entry.target.partId === partId);
-      const animatedBasis = resolveCharacterActionPartBasis(instanceBasis ?? basis, layered?.action, faceAndMouth);
+      const partAction = layered?.mixedPartValues ? layered.mixedPartActions?.get(partId) : layered?.action;
+      const animatedBasis = resolveCharacterActionPartBasis(instanceBasis ?? basis, partAction, faceAndMouth);
       if (keyed) {
         const rest = composeAnimatedCharacterPartTransform(animatedBasis, fixedCenter, []);
         const inverse = invertAffineMatrix(rest);
@@ -185,7 +186,7 @@ export function planCharacterBodyPose(project: Project, address: BodyPoseAddress
           multiplyAffineMatrices(desired, inverse), characterPartPivotInClip(animatedBasis, fixedCenter),
         ) : undefined;
       } else {
-        const sampledAction: EvaluatedAnimationValue[] = (layered?.action.tracks ?? []).flatMap(track =>
+        const sampledAction: EvaluatedAnimationValue[] = (partAction?.tracks ?? []).flatMap(track =>
           track.partId === partId && track.property.startsWith('transform.') ? [{
             target: basis.target, property: track.property,
             value: evaluateAnimationTrackAtTime(track, layered!.localTimeMs),

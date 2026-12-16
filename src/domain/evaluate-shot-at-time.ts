@@ -86,7 +86,8 @@ import {
 import {
   mixCharacterActionSegments,
   resolveActionEventEffectiveWeight,
-  type CharacterActionMixSegment,
+  compareCharacterActionMixSegments,
+  type CharacterActionMixSegment, type CharacterActionChannelMix,
 } from './character-action-mix';
 import { evaluateLayerPinWarp, type EvaluatedPinWarp } from './pin-warp';
 
@@ -161,6 +162,7 @@ export interface EvaluatedLayer {
     visibilityTimeMs?: number;
     /** Present for overlaps or partial-weight playback; each source keeps its own clock. */
     mix?: readonly CharacterActionMixSegment[];
+    channelMix?: readonly CharacterActionChannelMix[];
     action: LayeredCharacterAction;
     localTimeMs: number;
     sourceFrameTimeMs: number;
@@ -169,6 +171,8 @@ export interface EvaluatedLayer {
     mapping: CharacterActionSourceMapping;
     /** R006: Full NLA-mixed Part values across overlapping/masked/blended layered action segments. */
     mixedPartValues?: EvaluatedAnimationValue[];
+    mixedPartActions?: ReadonlyMap<string, LayeredCharacterAction>;
+    mixedHeadAnchorPartId?: string | null;
   };
   talkingAnimationElapsedMs?: number | 'rest';
   /** Transient source-canvas projection for a formal animation instance. */
@@ -606,6 +610,7 @@ function localPoseBoundary(boundaries: readonly number[], timeMs: number): numbe
 }
 
 export interface ShotEvaluationOptions {
+  readonly observeActionMix?: boolean;
   graphicFrameTimeMs?: number;
   includeShake?: boolean;
 }
@@ -1073,7 +1078,7 @@ function evaluatePreparedShot(
   const evaluateLocalLayer = (layer: Layer): EvaluatedLayer => {
     const activity = prepared.localActivityByLayerId.get(layer.id);
     const boundary = activity && Number.isFinite(timeMs) ? localPoseBoundary(activity.boundaries, timeMs) : undefined;
-    const held = boundary !== undefined && !activity!.continuous[boundary];
+    const held = boundary !== undefined && !activity!.continuous[boundary] && !options?.observeActionMix;
     const cached = held ? localPoseByPreparation.get(activity!) : undefined;
     if (cached && cached.boundary === boundary) return { ...cached.pose };
     const preparedEvents = preparedLayerEvents(prepared, layer.id);
@@ -1242,6 +1247,9 @@ function evaluatePreparedShot(
     // across BOTH Part tracks AND Bone tracks (even for pure-Part characters without bones!).
     let actionMixedBoneValues: EvaluatedAnimationValue[] | undefined;
     let actionMixedPartValues: EvaluatedAnimationValue[] | undefined;
+    let channelMix: readonly CharacterActionChannelMix[] | undefined;
+    let mixedPartActions: ReadonlyMap<string, LayeredCharacterAction> | undefined;
+    let mixedHeadAnchorPartId: string | null | undefined;
     const activeLayeredSegments: CharacterActionMixSegment[] = [];
     if (character?.mode === 'adaptive-parts') {
       for (const ev of preparedEvents.characterActions ?? []) {
@@ -1262,6 +1270,7 @@ function evaluatePreparedShot(
           weight: effectiveWeight,
           blendMode: ev.blendMode ?? 'override',
           ...(ev.mask ? { mask: ev.mask } : {}),
+          ...(ev.referenceTimeMs !== undefined ? { referenceTimeMs: ev.referenceTimeMs } : {}),
           action: act,
           localTimeMs,
           ...(options?.graphicFrameTimeMs !== undefined ? {
@@ -1284,13 +1293,35 @@ function evaluatePreparedShot(
               seg.amplitudeScale !== undefined ||
               seg.directionSign !== undefined,
           ));
-      if ((hasBoneActionTracks && (character.bones?.length ?? 0) > 0) || requiresNlaPartMix) {
+      const needsPartAnchors = requiresNlaPartMix && activeLayeredSegments.some(({ action }) =>
+        action.headAnchorPartId !== undefined || Boolean(action.partPivotOffsets?.length));
+      if ((hasBoneActionTracks && (character.bones?.length ?? 0) > 0) || requiresNlaPartMix || options?.observeActionMix) {
         const mixed = mixCharacterActionSegments({
           layerId: layer.id,
           character,
           segments: activeLayeredSegments,
           baseValues: animationValues ?? [],
+          observe: options?.observeActionMix || needsPartAnchors,
         });
+        if (options?.observeActionMix) channelMix = mixed.channelMix;
+        if (needsPartAnchors) {
+          const segments = new Map(activeLayeredSegments.map(segment => [segment.eventId, segment]));
+          const drivers = new Map<string, CharacterActionMixSegment>();
+          let anchor: CharacterActionMixSegment | undefined;
+          for (const { target, property, contributors } of mixed.channelMix) {
+            if (target.kind !== 'character-part' || !property.startsWith('transform.')) continue;
+            const partId = target.partId;
+            for (const contributor of contributors) {
+              const segment = segments.get(contributor.eventId)!;
+              const incumbent = drivers.get(partId);
+              if (!incumbent || compareCharacterActionMixSegments(incumbent, segment) < 0) drivers.set(partId, segment);
+              if (segment.action.headAnchorPartId === partId &&
+                  (!anchor || compareCharacterActionMixSegments(anchor, segment) < 0)) anchor = segment;
+            }
+          }
+          mixedPartActions = new Map([...drivers].map(([partId, segment]) => [partId, segment.action]));
+          mixedHeadAnchorPartId = anchor?.action.headAnchorPartId ?? null;
+        }
         if (hasBoneActionTracks && (character.bones?.length ?? 0) > 0) {
           const boneOnly = mixed.values.filter((v) => v.target.kind === 'character-bone');
           if (boneOnly.length > 0) actionMixedBoneValues = boneOnly;
@@ -1319,6 +1350,11 @@ function evaluatePreparedShot(
         })()
       : (animationValues ?? []);
 
+    // The post-parenting IK/foot-lock pass consumes these unconstrained
+    // values. Passing the earlier clip values would erase mixed bone actions.
+    const preConstraintValues = actionMixedBoneValues
+      ? [...(animationValues ?? []).filter(value => value.target.kind !== 'character-bone'), ...boneEvalValues]
+      : animationValues;
     const characterBonePose =
       (clip?.adaptiveBasis || layer.characterBoneBasePose || hasControllerDrivenBone || Boolean(actionMixedBoneValues?.length)) &&
       character?.mode === 'adaptive-parts' &&
@@ -1367,7 +1403,7 @@ function evaluatePreparedShot(
     const pose: EvaluatedLayer = {
       id: layer.id,
       ...(pinWarp ? { pinWarp } : {}),
-      ...(animationValues ? { animationValues, animationTimeMs: timeMs } : {}),
+      ...(preConstraintValues ? { animationValues: preConstraintValues, animationTimeMs: timeMs } : {}),
       ...(characterPartAttachments?.length ? { characterPartAttachments } : {}),
       ...(activeSkinId !== undefined ? { activeSkinId } : {}),
       ...(faceTransform ? { faceTransform } : {}),
@@ -1381,8 +1417,10 @@ function evaluatePreparedShot(
       ...(primaryLayeredAction ? {
         layeredCharacterAction: {
           ...primaryLayeredAction,
+          ...(channelMix ? { channelMix } : {}),
+          ...(mixedPartActions ? { mixedPartActions, mixedHeadAnchorPartId } : {}),
           ...(actionMixedPartValues ? { mixedPartValues: actionMixedPartValues } : {}),
-          ...(activeLayeredSegments.length > 1 || activeLayeredSegments.some(segment => segment.weight < 1)
+          ...(options?.observeActionMix || activeLayeredSegments.length > 1 || activeLayeredSegments.some(segment => segment.weight < 1)
             ? { mix: activeLayeredSegments } : {}),
         },
       } : {}),

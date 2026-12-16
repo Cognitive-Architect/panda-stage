@@ -164,9 +164,19 @@ it('authors overlapping Part segments from the inspector and undoes/redoes the s
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field, '50');
       field.dispatchEvent(new Event('input', { bubbles: true }));
     });
+    const select = [...element.querySelectorAll('select')].find(entry => entry.closest('label')?.textContent?.startsWith('混合'))!;
+    await act(async () => {
+      select.value = 'additive';
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    const rotation = [...element.querySelectorAll('label')].find(label => label.textContent === '旋转')!
+      .querySelector<HTMLInputElement>('input')!;
+    await act(async () => rotation.click());
     await act(async () => button('添加动作').click());
     expect(events()).toHaveLength(2);
-    expect(events()[1]).toMatchObject({ startMs: 0, weight: 0.5 });
+    expect(events()[1]).toMatchObject({ startMs: 0, weight: 0.5, blendMode: 'additive',
+      mask: { properties: expect.arrayContaining(['transform.offsetX']) } });
+    expect(events()[1]!.mask?.properties).not.toContain('transform.rotationDeg');
     expect(events()[1]!.id).not.toBe(events()[0]!.id);
     await act(async () => { historyStore.undo(); });
     expect(events()).toHaveLength(1);
