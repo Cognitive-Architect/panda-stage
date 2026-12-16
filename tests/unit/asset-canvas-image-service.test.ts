@@ -135,6 +135,30 @@ afterEach(async () => {
 });
 
 describe('AssetCanvasImageService', () => {
+  it('revalidates a watched original after an external file replacement without trusting new bytes', async () => {
+    const input = await createPngProject();
+    const onSourceChanges = vi.fn();
+    const service = new AssetCanvasImageService({
+      getCurrentProjectSnapshot: root => root === input.projectRoot ? { project: input.project } : null,
+      onSourceChanges,
+    });
+    try {
+      await expect(service.read(request(input))).resolves.toMatchObject({ ok: true });
+      await writeFile(path.join(path.dirname(input.sourcePath), 'unrelated.png'), input.bytes);
+      await writeFile(input.sourcePath, Buffer.concat([input.bytes, Buffer.from([0])]));
+      await expect.poll(() => onSourceChanges.mock.calls).toEqual([[[request(input)]]]);
+      await expect(service.read(request(input))).resolves.toMatchObject({
+        ok: false, error: { code: 'ASSET_CANVAS_IMAGE_HASH_MISMATCH' },
+      });
+      onSourceChanges.mockClear();
+      await writeFile(input.sourcePath, input.bytes);
+      await expect.poll(() => onSourceChanges.mock.calls).toEqual([[[request(input)]]]);
+      await expect(service.read(request(input))).resolves.toMatchObject({ ok: true });
+    } finally {
+      service.clearActiveReads();
+    }
+  });
+
   it('rejects malformed, untracked, unknown-asset, and request-hash inputs structurally', async () => {
     const input = await createPngProject();
     const service = new AssetCanvasImageService({

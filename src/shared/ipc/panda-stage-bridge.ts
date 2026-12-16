@@ -7,6 +7,7 @@ import type { flaInvoke } from './invoke/fla';
 import type { recoveryInvoke } from './invoke/recovery';
 import type { recentProjectsInvoke } from './invoke/recent-projects';
 import type { projectResourceImportInvoke } from './invoke/project-resource-import';
+import type { AssetCanvasImageSourceChanges } from '../asset-canvas-image-api';
 import type { AssetImportProjectRequest, AssetImportResponse } from '../asset-import-api';
 import type { AutosaveTrackRequest, AutosaveUpdateRequest, RecoveryError } from '../recovery-api';
 import type { ExportJobUpdate } from '../export-types';
@@ -86,6 +87,7 @@ export interface PandaStageBridge {
     deleteBatch?: ContractInvoke<typeof assetsInvoke.removeBatch>;
     readThumbnail: ContractInvoke<typeof assetsInvoke.readThumbnail>;
     readCanvasImage: ContractInvoke<typeof assetsInvoke.readCanvasImage>;
+    onCanvasImageSourceChanges?(callback: (changes: AssetCanvasImageSourceChanges) => void): Unsubscribe;
     readAudio: ContractInvoke<typeof assetsInvoke.readAudio>;
     analyzeMouthPoses: ContractInvoke<typeof assetsInvoke.analyzeMouthPoses>;
     /** Fire-and-forget: the channel answers with nothing. */

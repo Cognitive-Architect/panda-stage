@@ -10,12 +10,14 @@ import {
   CANVAS_IMAGE_MAX_BYTES,
   type AssetCanvasImageReadRequest,
   type AssetCanvasImageReadResponse,
+  type AssetCanvasImageSourceChanges,
 } from '../../shared/asset-canvas-image-api';
 import { MediaInspectionService } from './MediaInspectionService';
 import { filesystemPermissionErrorCode } from './filesystem-permission-error';
 import { resolveProjectAssetPath } from './project-asset-path';
 import { parseFlaVideoFrameAssetKey } from '../../shared/fla-video-clock';
 import type { FlaEmbeddedVideoService } from './FlaEmbeddedVideoService';
+import { canvasImageRequestKey, createAssetCanvasSourceWatch } from './asset-canvas-source-watch';
 
 export function isSafeGeneratedFlaSvg(
   bytes: Uint8Array,
@@ -50,6 +52,7 @@ export interface AssetCanvasImageServiceOptions {
   ) => { project: Project } | null;
   inspectionService?: MediaInspectionService;
   embeddedVideoService?: Pick<FlaEmbeddedVideoService, 'readSampleFrame'>;
+  onSourceChanges?: (changes: AssetCanvasImageSourceChanges) => void;
 }
 
 /**
@@ -65,6 +68,8 @@ export class AssetCanvasImageService {
   ) => { project: Project } | null;
   private readonly inspectionService: MediaInspectionService;
   private readonly embeddedVideoService?: Pick<FlaEmbeddedVideoService, 'readSampleFrame'>;
+  private readonly sourceWatch?: ReturnType<typeof createAssetCanvasSourceWatch>;
+  private watchEpoch = 0;
   private readonly activeReads = new Map<
     string,
     Promise<AssetCanvasImageReadResponse>
@@ -75,6 +80,20 @@ export class AssetCanvasImageService {
     this.inspectionService =
       options.inspectionService ?? new MediaInspectionService();
     this.embeddedVideoService = options.embeddedVideoService;
+    const onSourceChanges = options.onSourceChanges;
+    if (onSourceChanges) {
+      this.sourceWatch = createAssetCanvasSourceWatch(requests => {
+        const active = requests.filter(request => {
+          this.activeReads.delete(canvasImageRequestKey(request));
+          try {
+            const snapshot = this.getCurrentProjectSnapshot(request.projectRoot);
+            return Boolean(snapshot?.project.assets.some(asset => asset.id === request.assetId &&
+              asset.sha256 === request.sha256));
+          } catch { return false; }
+        });
+        if (active.length) onSourceChanges(active);
+      });
+    }
   }
 
   read(rawRequest: unknown): Promise<AssetCanvasImageReadResponse> {
@@ -91,7 +110,7 @@ export class AssetCanvasImageService {
       );
     }
 
-    const key = `${request.projectRoot}\u0000${request.assetId}\u0000${request.sha256}`;
+    const key = canvasImageRequestKey(request);
     const active = this.activeReads.get(key);
     if (active) return active;
 
@@ -104,6 +123,8 @@ export class AssetCanvasImageService {
 
   clearActiveReads(): void {
     this.activeReads.clear();
+    this.watchEpoch++;
+    this.sourceWatch?.clear();
   }
 
   /** Main-only reuse of an exact, already validated preparation snapshot. */
@@ -151,11 +172,11 @@ export class AssetCanvasImageService {
       );
     }
 
-    return this.readProjectImage(project, request);
+    return this.readProjectImage(project, request, this.watchEpoch);
   }
 
   private async readProjectImage(
-    project: Project, request: AssetCanvasImageReadRequest,
+    project: Project, request: AssetCanvasImageReadRequest, watchEpoch?: number,
   ): Promise<AssetCanvasImageReadResponse> {
     const videoFrameKey = parseFlaVideoFrameAssetKey(request.assetId);
     if (videoFrameKey) {
@@ -269,6 +290,8 @@ export class AssetCanvasImageService {
         generatedFlaSvg ? asset.relativePath : undefined,
       );
     }
+
+    if (watchEpoch === this.watchEpoch) this.sourceWatch?.track(sourcePath, request);
 
     try {
       const sourceStats = await stat(sourcePath);

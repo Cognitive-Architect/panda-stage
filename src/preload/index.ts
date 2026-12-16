@@ -15,6 +15,7 @@
 
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import { ProjectSchema } from '../domain';
+import { AssetCanvasImageSourceChangesSchema, type AssetCanvasImageSourceChanges } from '../shared/asset-canvas-image-api';
 import { IPC_CHANNELS } from '../shared/ipc/channels';
 import {
   AssetImportProjectRequestSchema,
@@ -148,6 +149,9 @@ const pandaStageApi = {
     deleteBatch: invokeContract(assetsInvoke.removeBatch),
     readThumbnail: invokeContract(assetsInvoke.readThumbnail),
     readCanvasImage: invokeContract(assetsInvoke.readCanvasImage),
+    onCanvasImageSourceChanges: (callback: (changes: AssetCanvasImageSourceChanges) => void) =>
+      subscribeStrict(IPC_CHANNELS.ASSET_CANVAS_IMAGE_SOURCE_CHANGES,
+        raw => AssetCanvasImageSourceChangesSchema.parse(raw), callback),
     readAudio: invokeContract(assetsInvoke.readAudio),
     analyzeMouthPoses: invokeContract(assetsInvoke.analyzeMouthPoses),
     /** Fire-and-forget: the channel answers with nothing. */

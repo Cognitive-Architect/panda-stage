@@ -749,6 +749,13 @@ async function initialize(): Promise<void> {
       thumbnailService,
     }),
     assetCanvasImageService: (assetCanvasImageService = new AssetCanvasImageService({
+      onSourceChanges: changes => {
+        const window = mainWindow;
+        if (window && !window.isDestroyed() && !window.webContents.isDestroyed()) {
+          try { window.webContents.send(IPC_CHANNELS.ASSET_CANVAS_IMAGE_SOURCE_CHANGES, changes); }
+          catch { /* A window reload/close has no retained Canvas resources to invalidate. */ }
+        }
+      },
       getCurrentProjectSnapshot: (projectRoot) =>
         autosaveService?.getProjectSnapshot(projectRoot) ?? null,
       embeddedVideoService: (flaEmbeddedVideoService = new FlaEmbeddedVideoService({

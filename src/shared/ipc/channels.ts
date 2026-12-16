@@ -51,6 +51,7 @@ export const IPC_CHANNELS = Object.freeze({
   ASSET_DELETE_BATCH: 'asset:delete-batch',
   ASSET_THUMBNAIL_READ: 'asset-thumbnail:read',
   ASSET_CANVAS_IMAGE_READ: 'asset-canvas-image:read',
+  ASSET_CANVAS_IMAGE_SOURCE_CHANGES: 'asset-canvas-image:source-changes',
   ASSET_PREVIEW_AUDIO_READ: 'asset-preview-audio:read',
   ASSET_PREVIEW_AUDIO_INFO: 'asset-preview-audio:info',
   ASSET_MOUTH_POSE_ANALYSIS: 'asset-preview-audio:mouth-pose-analysis',

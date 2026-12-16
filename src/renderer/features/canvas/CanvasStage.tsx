@@ -326,7 +326,11 @@ function useCanvasImages(
   useEffect(() => {
     const session = new CanvasImageResourceSession();
     sessionRef.current = session;
+    const unsubscribe = window.pandaStage?.assets?.onCanvasImageSourceChanges?.(
+      changes => session.invalidateSourceChanges(changes),
+    );
     return () => {
+      unsubscribe?.();
       session.dispose();
       if (sessionRef.current === session) sessionRef.current = null;
     };

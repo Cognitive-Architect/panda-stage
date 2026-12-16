@@ -39,6 +39,10 @@ export const AssetCanvasImageReadRequestSchema = z
   })
   .strict();
 
+/** A hint to re-check only these exact previously requested source versions. */
+export const AssetCanvasImageSourceChangesSchema = z.array(AssetCanvasImageReadRequestSchema).min(1).max(128);
+export type AssetCanvasImageSourceChanges = z.infer<typeof AssetCanvasImageSourceChangesSchema>;
+
 const AssetCanvasImageReadyResponseSchema = z
   .object({
     ok: z.literal(true),
