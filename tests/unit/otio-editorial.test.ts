@@ -4,6 +4,7 @@ import { ProjectSchema, ShotService, mapProjectTime } from '../../src/domain';
 import { exportEditorialOtio, importEditorialOtio } from '../../src/domain/editorial/otio';
 import { saveEditorialSequence } from '../../src/domain/services/EditorialSequenceService';
 import { editorialSequence, editorialView } from '../../src/domain/selectors/editorialClock';
+import { editorialMixClips } from '../../src/domain/selectors/editorialMix';
 import { buildProject, IDS } from './domain/testProject';
 
 const id = (suffix: string) => 'e0190000-0000-4000-8000-' + suffix.padStart(12, '0');
@@ -50,6 +51,39 @@ describe('OpenTimelineIO editorial interchange', () => {
     expect(cut.occurrences[3]).toMatchObject({ sourceInMs: 100, sourceOutMs: 900 });
     expect(exportEditorialOtio(restored.project, restored.sequenceId).durationMs).toBe(8150);
     expect(decorated.editorialSequences).toHaveLength(1);
+  });
+
+  it('uses an externally trimmed standard range instead of stale private source points', () => {
+    const project = editable(false);
+    const parsed = JSON.parse(exportEditorialOtio(project, seq).text);
+    // Edit the cut without touching Panda Stage identity or its private ranges.
+    const [a] = parsed.tracks.children[0].children;
+    parsed.tracks.children[0].children = [a];
+    a.source_range.start_time.value = 24;
+    a.source_range.duration.value = 48;
+    const result = importEditorialOtio(project, JSON.stringify(parsed));
+    expect(result.durationMs).toBe(2000);
+    expect(editorialSequence(result.project, result.sequenceId)?.occurrences).toMatchObject([
+      { id: first, shotId: IDS.shot, sourceInMs: 1000, sourceOutMs: 3000 },
+    ]);
+  });
+
+  it('does not import native shot audio twice but preserves a deliberate extra copy', () => {
+    const root = editable(false), audioId = id('30'), clipId = id('31');
+    const audio = { id: audioId, kind: 'audio', name: '台词', relativePath: 'assets/voices/line.wav',
+      mimeType: 'audio/wav', durationMs: 4000, sha256: 'a'.repeat(64) };
+    const project = ProjectSchema.parse({ ...root, assets: [...root.assets, audio],
+      shots: root.shots.map(shot => shot.id !== IDS.shot ? shot : { ...shot, audioClips: [{
+        id: clipId, name: '台词', assetId: audioId, role: 'dialogue', startMs: 0, endMs: 3000, offsetMs: 0, volume: 1,
+      }] }) });
+    const parsed = JSON.parse(exportEditorialOtio(project, seq, { includeAudio: true }).text);
+    const result = importEditorialOtio(project, JSON.stringify(parsed));
+    expect(editorialMixClips(result.project)).toMatchObject([{ assetId: audioId, role: 'dialogue' }]);
+    expect(editorialSequence(result.project, result.sequenceId)?.audioMix).toBeUndefined();
+    const audioTrack = parsed.tracks.children.find((value: { kind: string }) => value.kind === 'Audio');
+    parsed.tracks.children.push(structuredClone(audioTrack));
+    const copied = importEditorialOtio(project, JSON.stringify(parsed));
+    expect(editorialMixClips(copied.project)?.map(row => row.assetId)).toEqual([audioId, audioId]);
   });
 
   it('does not silently rasterize a native rig; a selected replacement only relinks its one repeat', () => {

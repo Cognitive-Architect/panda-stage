@@ -65,7 +65,8 @@ export function exportEditorialOtio(project: Project, sequenceId: string, option
     const tailHandle = nextOverlap - Math.floor(nextOverlap / 2);
     const cutDuration = span.endMs - span.startMs - ownLead - tailHandle;
     const original = { occurrenceId: row.id, shotId: row.shotId, sourceInMs: row.sourceInMs, sourceOutMs: row.sourceOutMs,
-      rate: row.rate, reverse: row.reverse, takeId: row.takeId, gap: row.exchange?.gap, spanMs: span.endMs - span.startMs };
+      rate: row.rate, reverse: row.reverse, takeId: row.takeId, gap: row.exchange?.gap, spanMs: span.endMs - span.startMs, standardDurationMs: cutDuration,
+      standardStartMs: row.sourceInMs + ownLead };
     if (span.transitionMs > 0) {
       const authored = row.transitionIn!;
       if (authored.kind === 'dissolve' || options.simplifyTransitions) {
@@ -189,7 +190,10 @@ export function importEditorialOtio(project: Project, text: string, options: Imp
   const names = new Set(project.shots.map(shot => shot.name.toLocaleLowerCase()));
   const order = tracks.map((row, index) => ({ id: String(index + 1), kind: row.kind === 'Audio' ? 'Audio' as const : 'Video' as const,
     name: label(row.name, 'Track ' + (index + 1)), primary: index === first }));
-  const nodes = list(tracks[first]!.children).map(object).filter(row => row.enabled !== false);
+  const allVideoNodes = list(tracks[first]!.children).map(object);
+  const nodes = allVideoNodes.filter(row => row.enabled !== false);
+  if (nodes.length !== allVideoNodes.length)
+    findings.push({ status: 'unexchanged', at: label(tracks[first]!.name, 'V1'), details: '未导入已禁用的视频片段或转场，时间轴可能缩短。' });
   if (object(root.tracks).source_range || tracks[first]!.source_range || list(tracks[first]!.effects).length)
     findings.push({ status: 'unexchanged', at: label(tracks[first]!.name, 'V1'), details: '外部轨道级裁剪或效果须在源工具处理；不会静默烘焙。' });
   const resolveAsset = (node: Json, reference: Json, key: string) => {
@@ -247,9 +251,16 @@ export function importEditorialOtio(project: Project, text: string, options: Imp
     const authored = !explicit && !baked && typeof nativeId === 'string' ? project.shots.find(shot => shot.id === nativeId) : undefined;
     const availableRange = object(reference.available_range);
     const mediaStart = availableRange.start_time ? ms(availableRange.start_time) : 0;
-    const sourceInMs = authored && typeof metadata.sourceInMs === 'number' ? metadata.sourceInMs :
+    const retimed = !!authored && (metadata.reverse === true || typeof metadata.rate === 'number' && metadata.rate !== 1);
+    // Private identity can restore the source object, but the standard track
+    // controls ordinary editing ranges. Retime metadata has no such direct mapping.
+    if (retimed && (trimmed.startMs !== (metadata.standardStartMs ?? Number(metadata.sourceInMs) + lead) ||
+        trimmed.durationMs !== (metadata.standardDurationMs ?? Number(metadata.spanMs) - lead - endHandle)))
+      findings.push({ status: 'unexchanged', at: name, occurrenceId: id,
+        details: '外部工具改了变速或倒放段的标准范围，无法无损映射；保留原生源入出点。' });
+    const sourceInMs = retimed && typeof metadata.sourceInMs === 'number' ? metadata.sourceInMs :
       kind === 'Gap' ? 0 : Math.max(0, trimmed.startMs - lead - mediaStart);
-    let sourceOutMs = authored && typeof metadata.sourceOutMs === 'number' ? metadata.sourceOutMs : trimmed.endMs + endHandle - mediaStart;
+    let sourceOutMs = retimed && typeof metadata.sourceOutMs === 'number' ? metadata.sourceOutMs : trimmed.endMs + endHandle - mediaStart;
     if (kind === 'Gap') sourceOutMs = trimmed.durationMs + lead + endHandle;
     const mediaDuration = asset?.kind === 'video' ? asset.durationMs : undefined;
     if (mediaDuration !== undefined && sourceOutMs > mediaDuration) {
@@ -259,6 +270,8 @@ export function importEditorialOtio(project: Project, text: string, options: Imp
     const shot = authored ?? makeShot(kind === 'Gap' ? 'gap' : asset && available ? asset.id :
       `missing:${cleanCode(reference.target_url) || name}:${sourceOutMs}`, name,
       Math.max(sourceOutMs, mediaDuration ?? 0), available ? asset : undefined);
+    if (authored && sourceOutMs > shot.durationMs)
+      findings.push({ status: 'unexchanged', at: name, occurrenceId: id, details: '交换出点超出当前原镜头，已限制在原镜头的可用范围。' });
     sourceOutMs = Math.min(sourceOutMs, shot.durationMs);
     if (!authored && (!asset || !available) && kind !== 'Gap') findings.push({ status: 'missing', at: name, occurrenceId: id,
       details: `待重连：${cleanCode(reference.target_url) || '原生／未烘焙画面'}。不自动读取外部路径。` });
@@ -285,6 +298,11 @@ export function importEditorialOtio(project: Project, text: string, options: Imp
     });
   }
   const audio: NonNullable<NonNullable<EditorialSequence['audioMix']>['clips']> = [];
+  const audioReferenceView = { ...project, shots: [...project.shots, ...shots], activeEditorialSequenceId: sequenceId,
+    editorialSequences: [...project.editorialSequences ?? [], { id: sequenceId, name: 'OTIO', occurrences }] };
+  const nativeAudio = new Map(meta(root).projectId === project.id ?
+    (editorialMixClips(audioReferenceView) ?? []).map(row => [row.id, row]) : []);
+  const matchedAudio = new Set<string>();
   tracks.forEach((record, index) => {
     if (index === first) return;
     if (record.kind !== 'Audio') {
@@ -293,6 +311,10 @@ export function importEditorialOtio(project: Project, text: string, options: Imp
     let cursor = 0;
     for (const [at, raw] of list(record.children).entries()) {
       const node = object(raw);
+      if (node.enabled === false) {
+        findings.push({ status: 'unexchanged', at: `A${index + 1}/${at + 1}`, details: '未导入已禁用的音频元素，轨道时长可能变化。' });
+        continue;
+      }
       if (schema(node) === 'Transition') {
         findings.push({ status: 'unexchanged', at: `A${index + 1}/${at + 1}`, details: '音频转场效果未交换。' }); continue;
       }
@@ -302,6 +324,21 @@ export function importEditorialOtio(project: Project, text: string, options: Imp
       const key = `audio:${index + 1}:${at + 1}`;
       if (schema(node) === 'Clip' && range.durationMs > 0) {
         const asset = resolveAsset(node, ref, key);
+        const localId = meta(node).id;
+        const authored = typeof localId === 'string' ? nativeAudio.get(localId) : undefined;
+        if (authored && !matchedAudio.has(authored.id)) {
+          matchedAudio.add(authored.id);
+          const source = project.assets.find(row => row.id === authored.assetId);
+          const requestedUrl = cleanCode(ref.target_url);
+          if (asset?.id !== authored.assetId || requestedUrl !== source?.relativePath ||
+              authored.startMs !== cursor || authored.endMs !== cursor + range.durationMs ||
+              authored.offsetMs !== range.startMs || authored.volume !== (meta(node).volume ?? 1)) {
+            findings.push({ status: 'unexchanged', at: label(node.name, key), occurrenceId: key,
+              details: '交换音频与仍保留的原生声音不同；保留原生声音，没有叠加额外音轨。' });
+          }
+          cursor += range.durationMs;
+          continue;
+        }
         if (asset?.kind === 'audio' && (asset.durationMs === undefined || range.endMs <= asset.durationMs)) {
           audio.push({ id: generated(), name: label(node.name, key), assetId: asset.id, bus: meta(node).role === 'bgm' ? 'music' : 'effects',
             startMs: cursor, endMs: cursor + range.durationMs, offsetMs: range.startMs,
