@@ -1,3 +1,4 @@
+import { SeriesDeliveryPanel } from './SeriesDeliveryPanel';
 import { useEffect, useState } from 'react';
 import type { ProjectTemplateSummary } from '../../shared/project-api';
 import { GenesisScriptUpdateRequestSchema } from '../../shared/genesis-script-api';
@@ -90,6 +91,8 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen }: {
           } catch (error) { setIssue(error instanceof Error ? error.message : String(error)); }
         }}>只续作这一集</button>
       </fieldset>}
+      {receipt?.episodes.some(row => row.state === 'completed') && <SeriesDeliveryPanel
+        roots={receipt.episodes.flatMap(row => row.state === 'completed' && row.projectRoot ? [row.projectRoot] : [])} />}
       {issue && <p role="alert">{issue}</p>}
     </>}
   </details>;

@@ -1,3 +1,4 @@
+import { SeriesDeliveryService } from './services/SeriesDeliveryService';
 import { SeriesProductionService } from './services/SeriesProductionService';
 import {
   app,
@@ -623,6 +624,7 @@ async function initialize(): Promise<void> {
   }
   removeExportPreparationIpcHandlers =
     registerExportPreparationIpcHandlers({
+      getSeriesDelivery: () => projectService && productionQueue ? new SeriesDeliveryService(projectService, productionQueue) : undefined,
       getMainWindow: () => mainWindow,
       service: exportPreparationService,
       queue: productionQueue,
@@ -1169,6 +1171,7 @@ async function initialize(): Promise<void> {
       libraryAudioProbe: ffmpegAdapter,
       seriesTemplates: { projects: projectService, snapshot: preparationOptions.getCurrentProjectSnapshot },
       seriesProduction,
+      seriesDelivery: productionQueue ? new SeriesDeliveryService(projectService, productionQueue) : undefined,
       readLiveSeriesSnapshot: projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null,
       flaInspection: createDesktopFlaInspectionJobs(flaImportService, flaSnapshotSession, flaPartPreviewService,
         flaFrameSequenceService ? {

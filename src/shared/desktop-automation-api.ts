@@ -1,3 +1,4 @@
+import { SeriesDeliveryActionSchema } from './series-delivery-api';
 import { SeriesBatchActionSchema } from './series-production-api';
 import { SeriesEpisodeOptionsSchema, SeriesTemplateOptionsSchema } from '../domain/models/seriesTemplate';
 import { EditorialPresentationSchema, EditorialSubtitleSchema } from '../domain/models/editorialPresentation';
@@ -1254,6 +1255,7 @@ export const DesktopLibraryCommandSchema = z.discriminatedUnion('name', [
 ]);
 export type DesktopLibraryCommand = z.infer<typeof DesktopLibraryCommandSchema>;
 export const DesktopAutomationSocketCommandSchema = z.discriminatedUnion('name', [
+  z.strictObject({ name: z.literal('series.delivery'), sessionId: z.uuid(), action: SeriesDeliveryActionSchema }),
   z.strictObject({ name: z.literal('series.production'), sessionId: z.uuid(), action: SeriesBatchActionSchema }),
   z.strictObject({ name: z.literal('series.template'), sessionId: z.uuid(), action: z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('preview'), ...Scene, expectedRevision: TimeMsSchema, series: SeriesTemplateOptionsSchema }),

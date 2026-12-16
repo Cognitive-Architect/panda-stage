@@ -1,0 +1,111 @@
+import { createHash } from 'node:crypto';
+import { lstat, readFile, realpath, stat } from 'node:fs/promises';
+import path from 'node:path';
+import { occurrenceId } from '../../domain/composition-audio-occurrences';
+import { resolveExportScope } from '../../shared/export-types';
+import { QueuePageSchema, QueueReceiptSchema, QueueSubmissionSchema, type QueueSubmission } from '../../shared/export-queue';
+import { SeriesDeliveryBatchSchema, type SeriesDeliveryAction } from '../../shared/series-delivery-api';
+import { PROJECT_FILE_NAME } from './ProjectFileSystemService';
+import type { ExportQueue } from './ExportQueue';
+import type { ProjectService } from './ProjectService';
+
+const digest = (raw: string | Uint8Array) => createHash('sha256').update(raw).digest('hex');
+const windowsReserved = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/iu;
+const sanitize = (label: string) => label.normalize('NFKC').replace(/[<>:"/\\|?*\u0000-\u001f]/gu, '_').trim().replace(/[. ]+$/u, '').slice(0, 74) || '未命名';
+const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error)).slice(0, 500);
+
+export class SeriesDeliveryService {
+  constructor(private readonly projects: ProjectService, private readonly queue: Pick<ExportQueue, 'command' | 'submitMany'>) {}
+
+  async command(action: SeriesDeliveryAction) {
+    if (action.kind === 'status') return QueuePageSchema.parse(await this.queue.command({ kind: 'list', batchId: action.batchId, limit: 100 }));
+    if (action.kind === 'list-source') {
+      if (!path.isAbsolute(action.root)) throw new Error('请选择已保存工程的绝对路径。');
+      const document = await this.projects.openReadOnly(action.root);
+      const project = document.project;
+      return { root: document.projectRoot, projectId: project.id, name: project.name, updatedAt: project.updatedAt,
+        productionOrder: project.seriesTemplate?.episode?.productionOrder, sequences: project.editorialSequences?.map(row => ({
+          id: row.id, name: row.name, selectedRange: row.range, presentations: row.presentations,
+        })) ?? [] };
+    }
+    const batch = SeriesDeliveryBatchSchema.parse(action.batch);
+    const fingerprint = digest(JSON.stringify(batch));
+    if (!path.isAbsolute(batch.directory)) throw new Error('请选择输出目录的绝对路径。');
+    const directory = await realpath(batch.directory);
+    if (!(await stat(directory)).isDirectory()) throw new Error('交付目标不是文件夹。');
+    if (/[<>:"/\\|?*]/u.test(batch.pattern) || /\{(?!episode\}|sequence\}|preset\}|order\})/u.test(batch.pattern))
+      throw new Error('文件名规则只能使用 {episode}、{sequence}、{preset}、{order}；不能包含路径符号。');
+    const existing = QueuePageSchema.parse(await this.queue.command({ kind: 'list', batchId: batch.batchId, limit: 100 })).items;
+    if (existing.some(item => item.series?.requestFingerprint !== fingerprint)) throw new Error('该批次 ID 已绑定另一份交付规则。');
+    const existingById = new Map(existing.map(row => [row.jobId, row]));
+    const destinations = new Set<string>();
+    const ready = [];
+    const result: Record<string, unknown>[] = [];
+    for (const [sourceIndex, source] of batch.sources.entries()) {
+      const expectedJobs = source.presets.map(preset => occurrenceId(batch.batchId, [], [source.projectId, source.sequenceId, preset.id].join('/')));
+      if (action.kind === 'submit' && expectedJobs.every(job => existingById.has(job))) {
+        result.push(...expectedJobs.map(job => ({ jobId: job, existing: true, ...existingById.get(job) })));
+        continue;
+      }
+      try {
+        if (!path.isAbsolute(source.projectRoot)) throw new Error('工程目录必须是绝对路径。');
+        const root = await realpath(source.projectRoot);
+        const file = path.join(root, PROJECT_FILE_NAME);
+        const sourceSignature = digest(await readFile(file));
+        const document = await this.projects.openReadOnly(root);
+        if (sourceSignature !== digest(await readFile(file)) || document.project.id !== source.projectId ||
+          document.project.updatedAt !== source.expectedUpdatedAt) throw new Error('已保存工程版本已变化，请重新预览。');
+        const project = document.project;
+        const episode = project.seriesTemplate?.episode;
+        const sequence = project.editorialSequences?.find(row => row.id === source.sequenceId);
+        if (source.sequenceId && !sequence) throw new Error('找不到交付要求的作品序列。');
+        const sourceView = !sequence ? { ...project, activeEditorialSequenceId: undefined } : project;
+        const libraryVersions = [...new Set((project.libraryInstallations ?? []).map(row => row.versionId))].slice(0, 256);
+        const assignments: QueueSubmission[] = [];
+        for (const [presetIndex, preset] of source.presets.entries()) {
+          try {
+            const jobId = expectedJobs[presetIndex]!;
+            const previous = existingById.get(jobId);
+            if (previous) { result.push({ jobId, existing: true, ...previous }); continue; }
+            const profile = preset.profileId ? sequence?.presentations?.find(row => row.id === preset.profileId) : undefined;
+            if (preset.profileId && !profile) throw new Error('该序列不存在选定的横竖包装。');
+            const output = profile ? { ...preset.output, width: profile.width, height: profile.height,
+              fit: profile.fit === 'cover' ? 'crop' as const : 'fit' as const } : preset.output;
+            const scope = sequence ? { kind: 'sequence' as const, sequenceId: sequence.id,
+              selectedRange: source.selectedRange, profileId: profile?.id } : { kind: 'project' as const };
+            const durationMs = resolveExportScope(sourceView, scope).durationMs;
+            const values: Record<string, string> = { episode: project.name, sequence: sequence?.name ?? '源镜头',
+              preset: preset.label, order: String(episode?.productionOrder ?? sourceIndex + 1).padStart(2, '0') };
+            const filename = sanitize(batch.pattern.replace(/\{(episode|sequence|preset|order)\}/gu, (_, key: string) => sanitize(values[key]!)));
+            if (windowsReserved.test(filename)) throw new Error('文件名是系统保留名。');
+            const outputPath = path.join(directory, `${filename}.${preset.format}`);
+            const key = outputPath.normalize('NFKC').toLocaleLowerCase();
+            const exists = await lstat(outputPath).then(() => true, error => { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false; throw error; });
+            if (destinations.has(key) || existing.some(item => item.outputPath.toLocaleLowerCase() === key))
+              throw new Error('同一批次有重复目标，请让文件名规则包含分集与规格。');
+            destinations.add(key);
+            const series = { batchId: batch.batchId, requestFingerprint: fingerprint, projectRoot: root,
+              sourceUpdatedAt: source.expectedUpdatedAt, sourceSignature, sequenceId: sequence?.id, sequenceName: sequence?.name ?? '源镜头',
+              profileId: profile?.id, presetId: preset.id, presetName: preset.label, libraryVersions, output,
+              productionOrder: episode?.productionOrder ?? sourceIndex + 1, priority: sourceIndex * 8 + presetIndex };
+            const request = QueueSubmissionSchema.parse({ jobId, outputPath, series, target: { format: preset.format, output, scope },
+              startPaused: batch.startPaused });
+            result.push({ jobId, projectId: project.id, projectName: project.name, durationMs, outputPath,
+              conflict: exists, series });
+            assignments.push(request);
+          } catch (error) { result.push({ jobId: expectedJobs[presetIndex], projectRoot: root, error: errorText(error) }); }
+        }
+        if (assignments.length) ready.push({ root, snapshot: { project: sourceView, dirty: false, openInstanceId: 1,
+          revision: Number.parseInt(sourceSignature.slice(0, 12), 16) }, assignments });
+      } catch (error) { result.push(...expectedJobs.map(jobId => ({ jobId, projectRoot: source.projectRoot, error: errorText(error) }))); }
+    }
+    if (action.kind === 'preview') return { batchId: batch.batchId, results: result };
+    const submitted = new Map<string, unknown>();
+    for (const { root, snapshot, assignments } of ready) {
+      const rows = await this.queue.submitMany(root, snapshot, assignments);
+      for (const row of rows.deliveries) submitted.set(row.jobId, row.ok ? QueueReceiptSchema.parse(row.data) : row);
+    }
+    return { batchId: batch.batchId, results: result.map(row => submitted.has(String(row.jobId))
+      ? { ...row, queue: submitted.get(String(row.jobId)) } : row) };
+  }
+}

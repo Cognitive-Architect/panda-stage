@@ -141,6 +141,7 @@ export interface PandaStageBridge {
   readonly exportPreparation: {
     resources: ContractInvoke<typeof exportPreparationInvoke.resources>;
     queue: ContractInvoke<typeof exportPreparationInvoke.queue>;
+    seriesDelivery: ContractInvoke<typeof exportPreparationInvoke.seriesDelivery>;
     probe: ContractInvoke<typeof exportPreparationInvoke.probe>;
     selectOutput: ContractInvoke<typeof exportPreparationInvoke.selectOutput>;
     /**

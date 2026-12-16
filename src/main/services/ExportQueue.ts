@@ -229,7 +229,8 @@ export class ExportQueue {
       }
       const item: QueueItem = { jobId, signature, state: 'preparing', attempts: 0,
         projectId: snapshot.project.id, projectName: snapshot.project.name, revision: snapshot.revision,
-        dirty: snapshot.dirty, capturedAt: new Date().toISOString(), outputPath: request.outputPath, format: target.format };
+        dirty: snapshot.dirty, capturedAt: new Date().toISOString(), outputPath: request.outputPath, format: target.format,
+        ...(request.series ? { series: request.series } : {}) };
       draft.items.push(item);
       return { item, created: true };
     });
@@ -256,6 +257,8 @@ export class ExportQueue {
         item.snapshotId = candidate.snapshotId;
         item.capturedAt = candidate.capturedAt;
         item.outputPath = candidate.outputIntent.targetPath;
+        if (item.series) item.series.mediaFingerprint = createHash('sha256').update(JSON.stringify(candidate.mediaManifest
+          .map(row => [row.assetId, row.sha256]).sort((a, b) => a[0]!.localeCompare(b[0]!)))).digest('hex');
         return true;
       }).catch(async error => {
         await this.store.release(candidate.snapshotId, id).catch(() => undefined);
@@ -285,7 +288,8 @@ export class ExportQueue {
         if (!item) throw new QueueCommandError('UNKNOWN_JOB');
         return this.receipt(item);
       }
-      const items = [...this.index.items.filter(item => !finished(item)), ...this.index.items.filter(finished).reverse()];
+      const filter = action.kind === 'list' && action.batchId ? this.index.items.filter(item => item.series?.batchId === action.batchId) : this.index.items;
+      const items = [...filter.filter(item => !finished(item)), ...filter.filter(finished).reverse()];
       const offset = action.kind === 'list' ? action.offset ?? 0 : 0;
       const limit = action.kind === 'list' ? action.limit ?? 20 : 20;
       const counts: Record<string, number> = {};

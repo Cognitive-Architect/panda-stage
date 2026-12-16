@@ -14,6 +14,7 @@ export const IPC_CHANNELS = Object.freeze({
   EXPORT_REVEAL_OUTPUT: 'export:reveal-output',
   EXPORT_JOB_UPDATE: 'export:job-update',
   EXPORT_RESOURCE_CONTROL: 'export:resources',
+  EXPORT_SERIES_DELIVERY: 'export:series-delivery',
   EXPORT_QUEUE_CONTROL: 'export:queue',
   EXPORT_PREPARATION_PROBE: 'export-preparation:probe',
   EXPORT_PREPARATION_SELECT_OUTPUT: 'export-preparation:select-output',

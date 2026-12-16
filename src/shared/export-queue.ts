@@ -1,3 +1,4 @@
+import { SeriesDeliveryTagSchema } from './series-delivery-api';
 import { z } from 'zod';
 import { DeliveryCopySchema, DeliveryOptionsSchema } from './export-delivery';
 import { ExportTargetSchema } from './desktop-export-target';
@@ -9,11 +10,12 @@ export const QueueSubmissionSchema = z.strictObject({
   jobId: z.uuid(), outputPath: DesktopLocalProjectPathSchema, target: ExportTargetSchema,
   cameraMode: ExportPreparationCameraModeSchema.optional(), startPaused: z.boolean().optional(),
   edition: DeliveryOptionsSchema.optional(),
+  series: SeriesDeliveryTagSchema.optional(),
 });
 export type QueueSubmission = z.infer<typeof QueueSubmissionSchema>;
 
 export const QueueActionSchema = z.discriminatedUnion('kind', [
-  z.strictObject({ kind: z.literal('list'), offset: z.number().int().nonnegative().optional(),
+  z.strictObject({ kind: z.literal('list'), batchId: z.uuid().optional(), offset: z.number().int().nonnegative().optional(),
     limit: z.number().int().min(1).max(100).optional() }),
   z.strictObject({ kind: z.literal('status'), jobId: z.uuid() }),
   z.strictObject({ kind: z.literal('move'), jobId: z.uuid(), before: z.uuid().nullable() }),
@@ -31,6 +33,7 @@ export const QueueItemSchema = z.strictObject({
   projectId: z.uuid(), projectName: z.string(), revision: z.number().int().nonnegative(),
   capturedAt: z.string().datetime(), dirty: z.boolean(), outputPath: z.string(), format: z.string(),
   state: z.enum(['preparing', 'queued', 'paused', 'running', 'failed', 'completed', 'cancelled', 'attention']),
+  series: SeriesDeliveryTagSchema.optional(),
   released: z.boolean().optional(), attempts: z.number().int().nonnegative(), reason: z.string().max(500).optional(),
   work: ReviewWorkSchema.optional(), sourceJobId: z.uuid().optional(), review: ReviewResultSchema.optional(),
   sourceIdentity: ExportOutputTargetIdentitySchema.optional(), media: DeliveryMediaSchema.optional(),

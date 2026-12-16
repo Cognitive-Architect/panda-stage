@@ -1,3 +1,6 @@
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { PROJECT_FILE_NAME } from './ProjectFileSystemService';
 import { randomUUID } from 'node:crypto';
 import { lstat, mkdir, rmdir, unlink } from 'node:fs/promises';
 import path from 'node:path';
@@ -127,7 +130,13 @@ export class ExportQueueStore {
     // The live instance has been authorized before submission. Subsequent
     // edits may proceed against the editor without changing this snapshot.
     const service = new ExportPreparationService({ ...this.preparation, mediaReader, fileStore: files,
-      getCurrentProjectSnapshot: () => snapshot });
+      getCurrentProjectSnapshot: () => {
+        if (!request.series) return snapshot;
+        try {
+          const live = createHash('sha256').update(readFileSync(path.join(root, PROJECT_FILE_NAME))).digest('hex');
+          return live === request.series.sourceSignature ? snapshot : null;
+        } catch { return null; }
+      } });
     const cancel = () => service.cancel(request.jobId);
     signal.addEventListener('abort', cancel, { once: true });
     try {

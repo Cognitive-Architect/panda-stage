@@ -1,8 +1,13 @@
+import { ExportQueue } from '../../src/main/services/ExportQueue';
+import { ExportQueueStore } from '../../src/main/services/ExportQueueStore';
+import { SeriesDeliveryService } from '../../src/main/services/SeriesDeliveryService';
+import { QueuePageSchema } from '../../src/shared/export-queue';
+import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../src/shared/export-output-profile';
 import { mkdtemp, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { it, expect } from 'vitest';
+import { it, expect, vi } from 'vitest';
 import { ProjectSchema } from '../../src/domain/models/project';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { SeriesProductionService } from '../../src/main/services/SeriesProductionService';
@@ -71,5 +76,51 @@ it('creates five real projects, durably retains an incomplete third, and resumes
     await recovery.settled(batchId);
     expect((await projects.openReadOnly(three!.projectRoot!)).project).toEqual(modified);
     expect((await readdir(parent)).filter(name => name.startsWith('分集 ') && name.endsWith('.pandastage'))).toHaveLength(5);
+    const preparedQueue = new ExportQueueStore(path.join(parent, 'export-queue'), {
+      encryptStringAsync: async (value: string) => Buffer.from(value), decryptStringAsync: async (bytes: Buffer) => ({ result: bytes.toString() }),
+    }, { getCurrentProjectSnapshot: () => null });
+    const neverRender = vi.fn(() => { throw new Error('paused jobs must not start'); });
+    const queue = new ExportQueue(preparedQueue, { getActiveJobId: () => null, getJob: () => null, startFormalExport: neverRender,
+      startPngSequenceExport: neverRender, cancelJob: () => false, interruptIdle: async () => undefined });
+    await queue.open();
+    try {
+      const delivery = new SeriesDeliveryService(projects, queue);
+      const deliveryBatchId = randomUUID();
+      const batch = { batchId: deliveryBatchId, directory: parent, pattern: '{order}-{episode}-{preset}', startPaused: true,
+        sources: await Promise.all(completed.episodes.map(async row => {
+          const open = (await projects.openReadOnly(row.projectRoot!)).project;
+          return { projectRoot: row.projectRoot!, projectId: open.id, expectedUpdatedAt: open.updatedAt,
+            sequenceId: open.editorialSequences![0]!.id, presets: [
+              { id: randomUUID(), label: '横版', format: 'mp4' as const, output: { ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION,
+                width: 64, height: 36 } },
+              { id: randomUUID(), label: '竖版', format: 'mp4' as const, output: { ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION,
+                width: 36, height: 64, fit: 'crop' as const } },
+            ] };
+        })),
+      };
+      const preview = await delivery.command({ kind: 'preview', batch });
+      expect(preview).toMatchObject({ results: Array.from({ length: 10 }, () => expect.objectContaining({ conflict: false, durationMs: 3000 })) });
+      await delivery.command({ kind: 'submit', batch });
+      const get = async () => QueuePageSchema.parse(await delivery.command({ kind: 'status', batchId: deliveryBatchId }));
+      await vi.waitFor(async () => expect((await get()).counts).toEqual({ paused: 10 }), { timeout: 4000 });
+      const page = await get();
+      for (const row of page.items) {
+        const candidate = await preparedQueue.candidate(row.snapshotId!, row.jobId);
+        expect(candidate.project.id).toBe(row.projectId);
+        expect(candidate.project.activeEditorialSequenceId).toBe(row.series?.sequenceId);
+        expect(candidate.renderSettings).toMatchObject({ width: row.series!.output.width, height: row.series!.output.height });
+        expect(candidate.scope).toMatchObject({ kind: 'sequence', sequenceId: row.series!.sequenceId });
+        expect(row.series?.mediaFingerprint).toMatch(/^[0-9a-f]{64}$/u);
+      }
+      await projects.save(three!.projectRoot!, ProjectSchema.parse({ ...modified, name: '后续另改标题' }));
+      await delivery.command({ kind: 'submit', batch });
+      expect((await get()).items.map(row => row.jobId)).toEqual(page.items.map(row => row.jobId));
+      const oldThird = page.items.find(row => row.projectId === modified.id)!;
+      expect((await preparedQueue.candidate(oldThird.snapshotId!, oldThird.jobId)).project.name).toBe(modified.name);
+      expect(neverRender).not.toHaveBeenCalled();
+    } finally {
+      queue.close();
+    }
+
   } finally { await rm(parent, { recursive: true, force: true }); }
 }, 30000);

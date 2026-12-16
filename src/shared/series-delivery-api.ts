@@ -1,0 +1,44 @@
+import { z } from 'zod';
+import { ExportOutputConfigurationSchema } from './export-output-profile';
+
+const Id = z.uuid();
+const Path = z.string().trim().min(1).max(4096);
+export const SeriesDeliveryPresetSchema = z.strictObject({
+  id: Id, label: z.string().trim().min(1).max(90),
+  format: z.enum(['mp4', 'webm', 'gif']),
+  output: ExportOutputConfigurationSchema,
+  profileId: Id.optional(),
+});
+export const SeriesDeliverySourceSchema = z.strictObject({
+  projectRoot: Path, projectId: Id, expectedUpdatedAt: z.string().min(1).max(80),
+  sequenceId: Id.optional(), selectedRange: z.boolean().optional(),
+  presets: z.array(SeriesDeliveryPresetSchema).min(1).max(8)
+    .refine(rows => new Set(rows.map(row => row.id)).size === rows.length, '同一个源不能重复提交同一规格。'),
+});
+export const SeriesDeliveryBatchSchema = z.strictObject({
+  batchId: Id, directory: Path, pattern: z.string().trim().min(1).max(200).default('{episode}-{sequence}-{preset}'),
+  sources: z.array(SeriesDeliverySourceSchema).min(1).max(30)
+    .refine(rows => new Set(rows.map(row => JSON.stringify([row.projectId, row.sequenceId]))).size === rows.length, '同一工程和剪法只需提交一次。'),
+  startPaused: z.boolean().optional(),
+});
+export const SeriesDeliveryTagSchema = z.strictObject({
+  batchId: Id, requestFingerprint: z.string().regex(/^[a-f0-9]{64}$/u),
+  projectRoot: Path, sourceUpdatedAt: z.string(), sourceSignature: z.string().regex(/^[a-f0-9]{64}$/u),
+  sequenceId: Id.optional(), sequenceName: z.string(), profileId: Id.optional(), presetId: Id, presetName: z.string(),
+  productionOrder: z.number().int().nonnegative(), priority: z.number().int().nonnegative(),
+  output: ExportOutputConfigurationSchema,
+  libraryVersions: z.array(Id).max(256),
+  mediaFingerprint: z.string().regex(/^[a-f0-9]{64}$/u).optional(),
+});
+export const SeriesDeliveryActionSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('list-source'), root: Path }),
+  z.strictObject({ kind: z.literal('preview'), batch: SeriesDeliveryBatchSchema }),
+  z.strictObject({ kind: z.literal('submit'), batch: SeriesDeliveryBatchSchema }),
+  z.strictObject({ kind: z.literal('status'), batchId: Id }),
+]);
+export type SeriesDeliveryAction = z.infer<typeof SeriesDeliveryActionSchema>;
+
+export const SeriesDeliveryResponseSchema = z.discriminatedUnion('ok', [
+  z.strictObject({ ok: z.literal(true), value: z.record(z.string(), z.unknown()) }),
+  z.strictObject({ ok: z.literal(false), message: z.string() }),
+]);
