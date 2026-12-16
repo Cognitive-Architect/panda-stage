@@ -56,9 +56,12 @@ export class ExportVisualIntermediate {
   private tail = Promise.resolve();
   private unusable = false;
 
-  constructor(private readonly directory: string, readonly rendererIdentity: string) { }
+  constructor(private readonly directory: string, private identity?: string) { }
 
-  get active(): boolean { return !this.unusable; }
+  get rendererIdentity(): string { return this.identity ?? ''; }
+  get active(): boolean { return Boolean(this.identity) && !this.unusable; }
+
+  initializeIdentity(identity: string): void { this.identity ??= identity; }
 
   disable(): void {
     this.unusable = true;

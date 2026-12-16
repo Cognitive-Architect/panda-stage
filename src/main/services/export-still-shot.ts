@@ -114,7 +114,7 @@ export function prepareFrozenVisualReuse(
       shot.id, shot.backgroundLayerId, shot.layers, sources,
     ];
     const identity = canShare ? digest([candidate.openInstanceId, inputs]) : 'local:' + shot.id;
-    const durableIdentity = intermediate && canShare && candidate.dirtyAtCapture === false &&
+    const durableIdentity = intermediate?.active && canShare && candidate.dirtyAtCapture === false &&
       sources.every(source => /^[0-9a-f]{64}$/u.test(source?.digest ?? ''))
       ? digest([intermediate.rendererIdentity, inputs]) : undefined;
     const parentTimes = shot.layers.flatMap(layer => (layer.parentKeys ?? []).map(key => key.timeMs));

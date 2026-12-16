@@ -313,24 +313,27 @@ async function initialize(): Promise<void> {
     ffprobePath: mediaTools.ffprobePath,
   });
   exportFileSystem = new FileSystemService();
-  let visualRendererIdentity: string | undefined;
-  if (app.isPackaged && !process.env.VITE_DEV_SERVER_URL) {
-    const gpu = await Promise.race([
-      app.getGPUInfo('complete').catch(() => undefined),
-      delay(800, undefined, { ref: false }),
-    ]);
-    if (gpu) {
+  const visualIntermediate = app.isPackaged && !process.env.VITE_DEV_SERVER_URL ? new ExportVisualIntermediate(
+    path.join(app.getPath('userData'), 'export-visual-intermediate'),
+  ) : undefined;
+  if (visualIntermediate) {
+    // The cache is disposable. Don't block the Editor or bundled CLI's
+    // cold launch while Chromium discovers its actual raster backend.
+    void (async () => {
+      const gpu = await Promise.race([
+        app.getGPUInfo('complete').catch(() => undefined),
+        delay(800, undefined, { ref: false }),
+      ]);
+      if (!gpu) return;
       const switches = ['disable-gpu', 'disable-gpu-compositing', 'use-gl', 'use-angle', 'use-vulkan',
         'force-color-profile', 'enable-features', 'disable-features'];
-      visualRendererIdentity = await fingerprintPackagedVisualRenderer(
+      const identity = await fingerprintPackagedVisualRenderer(
         path.join(__dirname, '../../dist/renderer/hidden.html'), gpu, app.getGPUFeatureStatus(),
         switches.flatMap(flag => app.commandLine.hasSwitch(flag) ? [flag + '=' + app.commandLine.getSwitchValue(flag)] : []),
       );
-    }
+      if (identity) visualIntermediate.initializeIdentity(identity);
+    })().catch(() => {});
   }
-  const visualIntermediate = visualRendererIdentity ? new ExportVisualIntermediate(
-    path.join(app.getPath('userData'), 'export-visual-intermediate'), visualRendererIdentity,
-  ) : undefined;
   app.on('child-process-gone', (_event, details) => {
     if (details.type !== 'GPU') return;
     // Chromium may change raster backends for the rest of this process.
