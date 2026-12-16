@@ -230,8 +230,9 @@ function projectionWatcher(descriptor, command, id, intervalMs, timeoutMs, emit,
     return result;
   }
   function accept(result) {
-    const { contextMode, contextToken, baseRevision: _baseRevision, baseContextToken: _baseToken,
-      sections, ...header } = result.data;
+    const { contextMode, contextToken, sections, ...header } = result.data;
+    delete header.baseRevision;
+    delete header.baseContextToken;
     const encoded = JSON.stringify(result);
     const encodedHeader = JSON.stringify(header);
     const changed = contextMode === 'delta'
