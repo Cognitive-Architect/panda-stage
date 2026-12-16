@@ -23,7 +23,7 @@ export function planIndependentMp4Segments(input: FrozenExportInput, frames: Ite
   const { project, renderSettings: settings } = candidate;
   const size = settings.fps * 2;
   if (!candidate.projectRoot || project.id !== candidate.projectId || candidate.dirtyAtCapture !== false ||
-      !('format' in settings) || settings.format !== 'mp4' || settings.videoBitrateKbps !== undefined ||
+      !('format' in settings) || settings.format !== 'mp4' || ('videoBitrateKbps' in settings && settings.videoBitrateKbps !== undefined) ||
       candidate.cameraMode !== 'static' || settings.width % 2 || settings.height % 2 ||
       frameCount <= size || frameCount > size * maximumSegments) return undefined;
   const manifest = new Map(candidate.mediaManifest.filter(item => item.kind === 'image').map(item => [item.assetId, item]));

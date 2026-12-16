@@ -1515,7 +1515,7 @@ export class FFmpegAdapter {
   async encodeIndependentMp4Segment(request: {
     outputPath: string; fps: number; frameCount: number; quality?: 'standard' | 'high' | 'compact';
   }, input: Readable, signal: AbortSignal): Promise<void> {
-    if (![24, 30, 60].includes(request.fps) || request.frameCount < 1 || request.frameCount > request.fps * 2 ||
+    if (![8, 12, 15, 24, 25, 30, 48, 50, 60].includes(request.fps) || request.frameCount < 1 || request.frameCount > request.fps * 2 ||
         !/^segment-[0-9]{3}\.mp4$/u.test(path.basename(request.outputPath))) {
       throw new Error('Invalid independent video segment.');
     }
@@ -1753,9 +1753,7 @@ export class FFmpegAdapter {
         '-c:v',
         'copy',
         '-an',
-        ...(request.independent ? ['-g', String(request.fps * 2), '-bf', '0',
-        '-x264-params', 'open-gop=0:scenecut=0', '-video_track_timescale', String(request.fps * 1000)] : []),
-      ...(webm ? [] : ['-movflags', '+faststart']),
+        ...(webm ? [] : ['-movflags', '+faststart']),
         request.outputPath,
       );
       return args;
@@ -1801,8 +1799,6 @@ export class FFmpegAdapter {
       webm ? 'libopus' : 'aac',
       '-b:a',
       '192k',
-      ...(request.independent ? ['-g', String(request.fps * 2), '-bf', '0',
-        '-x264-params', 'open-gop=0:scenecut=0', '-video_track_timescale', String(request.fps * 1000)] : []),
       ...(webm ? [] : ['-movflags', '+faststart']),
       request.outputPath,
     );
