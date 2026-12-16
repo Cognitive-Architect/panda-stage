@@ -43,6 +43,7 @@ import {
 } from './export-frame-readiness';
 import { captureExportStageCanvas, composeCapturedExportOutput, ExportOutputSurfaces } from './stage-capture';
 import { resolveDirectExportViewport } from '../shared/stage/direct-export-viewport';
+import { FormalImageUrls } from './formal-image-urls';
 import { WorkerPngEncoder } from './worker-png-encoder';
 import { storeExportVideoFrame, touchExportVideoFrame } from '../shared/export-video-frame-cache';
 
@@ -127,10 +128,9 @@ export function ExportRendererApp(): React.JSX.Element {
     assetUrls: Readonly<Record<string, string>>;
   } | null>(null);
   const formalRequest = formalLoad?.request ?? null;
-  const formalAssetUrlsRef = useRef<Readonly<Record<string, string>>>({});
+  const formalImagesRef = useRef<FormalImageUrls | null>(null);
   const clearFormalAssetUrls = useCallback(() => {
-    Object.values(formalAssetUrlsRef.current).forEach(url => URL.revokeObjectURL(url));
-    formalAssetUrlsRef.current = {};
+    formalImagesRef.current?.clear();
   }, []);
   const [videoFrameUrls, setVideoFrameUrls] = useState<
     Readonly<Record<string, string>>
@@ -328,13 +328,14 @@ export function ExportRendererApp(): React.JSX.Element {
         pendingLoadRef.current = null;
         pendingFormalLoadRef.current = request;
         stageReadyRef.current = false;
+        activeFrameRef.current = null;
+        activeFrameStartedAtRef.current = null;
+        captureInFlightRef.current = false;
         setFrameRequest(null);
         // CanvasStage resolves assets during its first commit. Publish this
         // frozen project and its URLs together, not in a later React effect.
-        clearFormalAssetUrls();
-        const assetUrls = Object.fromEntries(request.media.map(entry => [entry.assetId,
-          URL.createObjectURL(new Blob([entry.bytes], { type: entry.mimeType }))]));
-        formalAssetUrlsRef.current = assetUrls;
+        const formalImages = formalImagesRef.current ?? (formalImagesRef.current = new FormalImageUrls());
+        const assetUrls = formalImages.replace(request.project.id, request.media);
         setFormalLoad({ request, assetUrls });
       },
     );
@@ -496,7 +497,11 @@ export function ExportRendererApp(): React.JSX.Element {
       acknowledgeLoad(pendingLoad);
     }
     const pendingFormalLoad = pendingFormalLoadRef.current;
+    const stage = document.querySelector<HTMLElement>('[data-testid="stage-renderer"]');
     if (pendingFormalLoad) {
+      const token = `${pendingFormalLoad.jobId}:initial`;
+      if (!stage || stage.dataset.stageRenderToken !== token ||
+        (exportStageDrawMode === 'explicit-sync' && stage.dataset.stageDrawnRenderToken !== token)) return;
       pendingFormalLoadRef.current = null;
       acknowledgeFormalLoad(pendingFormalLoad);
     }
@@ -507,9 +512,6 @@ export function ExportRendererApp(): React.JSX.Element {
     }
     captureInFlightRef.current = true;
 
-    const stage = document.querySelector<HTMLElement>(
-      '[data-testid="stage-renderer"]',
-    );
     if (!stage) {
       failFrame(activeFrame, new Error('Hidden stage element not found.'));
       return;
@@ -673,7 +675,7 @@ export function ExportRendererApp(): React.JSX.Element {
         renderToken={
           frameRequest
             ? `${frameRequest.jobId}:${frameRequest.frameIndex}`
-            : 'initial'
+            : formalRequest ? `${formalRequest.jobId}:initial` : 'initial'
         }
       />
     </main>

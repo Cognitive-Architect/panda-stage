@@ -115,6 +115,86 @@ describe('HiddenWindowManager frame failure correlation', () => {
     vi.useRealTimers();
   });
 
+  it('retains one quiet formal Window between authorized batch turns but releases the previous frame owner', async () => {
+    const manager = new HiddenWindowManager();
+    const finishBatch = manager.beginBoundedFormalReuse();
+    const first = manager.prepareJob('formal');
+    manager.markReady(42);
+    await first;
+    const jobA = randomUUID();
+    const loadA = manager.loadFormal({ jobId: jobA, cameraMode: 'static', project: {} as Project, media: [] });
+    manager.markFormalLoaded(42, { jobId: jobA, acknowledged: true });
+    await loadA;
+    manager.releaseJob();
+    expect(manager.getDiagnostics()).toMatchObject({ windowOpen: true, loadedJobId: null });
+    await expect(manager.renderFrame({ jobId: jobA, frameIndex: 0, timeMs: 0 })).rejects.toThrow(/has not loaded/);
+
+    await manager.prepareJob('formal');
+    const jobB = randomUUID();
+    const loadB = manager.loadFormal({ jobId: jobB, cameraMode: 'static', project: {} as Project, media: [] });
+    expect(() => manager.markFormalLoaded(42, { jobId: jobA, acknowledged: true })).toThrow(/Unexpected formal-loaded response/);
+    manager.markFormalLoaded(42, { jobId: jobB, acknowledged: true });
+    await loadB;
+    expect(FakeBrowserWindow.instances).toHaveLength(1);
+    manager.releaseJob(jobA);
+    expect(manager.getDiagnostics().loadedJobId).toBe(jobB);
+    // Finishing the foreground batch while a formal background tab has
+    // reacquired the Window must not close that new owner.
+    finishBatch();
+    finishBatch();
+    expect(manager.getDiagnostics()).toMatchObject({ windowOpen: true, loadedJobId: jobB });
+    manager.releaseJob();
+    expect(manager.getDiagnostics().windowOpen).toBe(false);
+  });
+
+  it('rotates webContents on same-ID fallback even during a warm batch', async () => {
+    const manager = new HiddenWindowManager();
+    const finishBatch = manager.beginBoundedFormalReuse();
+    const first = manager.prepareJob('formal');
+    manager.markReady(42);
+    await first;
+    const jobId = randomUUID();
+    const request = { jobId, cameraMode: 'static' as const, project: {} as Project, media: [] };
+    const loading = manager.loadFormal(request);
+    manager.markFormalLoaded(42, { jobId, acknowledged: true });
+    await loading;
+    manager.releaseJob(jobId);
+    await manager.prepareJob('formal');
+    const retry = manager.loadFormal(request);
+    manager.markReady(42);
+    // loadFormal waits for the cold window handshake before it can send LOAD.
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(FakeBrowserWindow.instances).toHaveLength(2);
+    manager.markFormalLoaded(42, { jobId, acknowledged: true });
+    await retry;
+    manager.releaseJob(jobId);
+    finishBatch();
+  });
+
+  it.each(['idle', 'generation', 'cancel'] as const)('uses a cold formal Window after a %s boundary', async boundary => {
+    vi.useFakeTimers();
+    const manager = new HiddenWindowManager();
+    const finishBatch = manager.beginBoundedFormalReuse();
+    const first = manager.prepareJob('formal');
+    manager.markReady(42);
+    await first;
+    const job = randomUUID();
+    const loading = manager.loadFormal({ jobId: job, cameraMode: 'static', project: {} as Project, media: [] });
+    manager.markFormalLoaded(42, { jobId: job, acknowledged: true });
+    await loading;
+    if (boundary === 'cancel') expect(manager.cancelJob(job)).toBe(true);
+    manager.releaseJob();
+    if (boundary === 'idle') await vi.advanceTimersByTimeAsync(2_001);
+    if (boundary === 'generation') manager.invalidateVisualCache();
+    expect(manager.getDiagnostics().windowOpen).toBe(false);
+    const next = manager.prepareJob('formal');
+    manager.markReady(42);
+    await next;
+    expect(FakeBrowserWindow.instances).toHaveLength(2);
+    manager.releaseJob();
+    finishBatch();
+  });
+
   it('does not reject the next observation handshake when an earlier window closes late', async () => {
     const manager = new HiddenWindowManager();
     const exporting = manager.prepareJob('formal');

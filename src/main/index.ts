@@ -347,6 +347,7 @@ async function initialize(): Promise<void> {
     app.getPath('temp'),
     () => !exportService?.reservesFrameRenderer(),
     signal => exportService!.acquireForegroundRenderer(signal),
+    () => hiddenWindowManager!.beginBoundedFormalReuse(),
   );
   exportService.subscribe((update) => {
     const window = mainWindow;

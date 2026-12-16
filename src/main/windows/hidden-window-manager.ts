@@ -34,6 +34,7 @@ import { IPC_CHANNELS } from '../../shared/ipc/channels';
 const READY_TIMEOUT_MS = 10_000;
 const LOAD_TIMEOUT_MS = 10_000;
 const FRAME_TIMEOUT_MS = 15_000;
+const FORMAL_REUSE_IDLE_MS = 2_000;
 
 interface PendingRequest<TRequest, TResponse> {
   request: TRequest;
@@ -53,6 +54,7 @@ export class HiddenWindowManager {
   private jobModeLock: {
     drawMode: ExportDrawMode;
     pngMode: ExportPngMode;
+    kind: 'probe' | 'formal';
   } | null = null;
   private windowDrawMode: ExportDrawMode | null = null;
   private windowPngMode: ExportPngMode | null = null;
@@ -73,6 +75,11 @@ export class HiddenWindowManager {
     ExportRenderFrameRequest,
     ExportFrameReady
   > | null = null;
+  private formalReuseScopes = 0;
+  private formalReuseIdle: NodeJS.Timeout | null = null;
+  private canRetainLoadedWindow = false;
+  private formalLoadVisualGeneration = 0;
+  private retiredWindowJobId: string | null = null;
   private readonly cancelledJobIds = new Set<string>();
 
   constructor(
@@ -115,7 +122,31 @@ export class HiddenWindowManager {
     return draw + ':' + png + (this.dirtyRects ? ':dirty-rects' : '') + ':' + this.visualCacheGeneration;
   }
 
-  invalidateVisualCache(): void { this.visualCacheGeneration += 1; }
+  invalidateVisualCache(): void {
+    this.visualCacheGeneration += 1;
+    this.canRetainLoadedWindow = false;
+    if (!this.jobModeLock && this.formalReuseIdle) this.close();
+  }
+
+  /** One existing renderer, no extra reservation. Each formal job still owns
+   * its normal lease; keep a healthy idle process only between batch turns. */
+  beginBoundedFormalReuse(): () => void {
+    this.formalReuseScopes++;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.formalReuseScopes--;
+      // Background render may already own the same Window again. Do not
+      // dispose an active owner as part of the foreground batch cleanup.
+      if (this.formalReuseScopes === 0 && !this.jobModeLock && this.formalReuseIdle) this.close();
+    };
+  }
+
+  private clearFormalReuseIdle(): void {
+    if (this.formalReuseIdle) clearTimeout(this.formalReuseIdle);
+    this.formalReuseIdle = null;
+  }
 
   async prepareJob(kind: 'probe' | 'formal' = 'probe'): Promise<void> {
     const drawMode = kind === 'formal' ? this.nextFormalDrawMode : 'legacy-raf';
@@ -123,7 +154,10 @@ export class HiddenWindowManager {
     if (this.jobModeLock) {
       throw new Error('Hidden window is already prepared for another Job.');
     }
-    const jobModeLock = { drawMode, pngMode };
+    // Do not change the legacy probe's window/handshake lifecycle.
+    if ((kind === 'probe' && this.formalReuseIdle) || this.getWindow()?.webContents.isCrashed?.()) this.close();
+    this.clearFormalReuseIdle();
+    const jobModeLock = { drawMode, pngMode, kind };
     this.jobModeLock = jobModeLock;
     try {
       await this.create(drawMode, pngMode);
@@ -133,9 +167,28 @@ export class HiddenWindowManager {
     }
   }
 
-  releaseJob(): void {
+  releaseJob(jobId?: string): void {
+    const ownedJobId = this.loadedJobId ?? this.pendingFormalLoad?.request.jobId ?? this.pendingLoad?.request.jobId;
+    if (jobId && ownedJobId && jobId !== ownedJobId) return;
+    const lock = this.jobModeLock;
     this.jobModeLock = null;
-    this.close();
+    const window = this.getWindow();
+    const retain = this.formalReuseScopes > 0 && lock?.kind === 'formal' && window &&
+      !window.webContents.isCrashed?.() && this.canRetainLoadedWindow && this.loadedJobId &&
+      !this.pendingLoad && !this.pendingFormalLoad && !this.pendingFrame;
+    if (!retain) {
+      this.close();
+      return;
+    }
+    this.retiredWindowJobId = this.loadedJobId;
+    this.loadedJobId = null; // released identity cannot request another frame
+    this.canRetainLoadedWindow = false; // a fresh formal load must acknowledge
+    this.cancelledJobIds.clear();
+    this.clearFormalReuseIdle();
+    this.formalReuseIdle = setTimeout(() => {
+      if (!this.jobModeLock && this.getWindow() === window) this.close();
+    }, FORMAL_REUSE_IDLE_MS);
+    this.formalReuseIdle.unref();
   }
 
   getWindow(): BrowserWindow | null {
@@ -194,6 +247,9 @@ export class HiddenWindowManager {
       this.windowDrawMode = null;
       this.windowPngMode = null;
       this.loadedJobId = null;
+      this.retiredWindowJobId = null;
+      this.canRetainLoadedWindow = false;
+      this.clearFormalReuseIdle();
       this.rejectReady(new Error('Hidden window closed before ready.'));
       this.rejectPendingRequests(
         new Error('Hidden window closed during frame export.'),
@@ -250,6 +306,9 @@ export class HiddenWindowManager {
       throw new Error('Hidden window is busy with another export request.');
     }
 
+    this.canRetainLoadedWindow = false;
+    this.loadedJobId = null;
+
     const promise = new Promise<ExportProbeLoaded>((resolve, reject) => {
       this.pendingLoad = {
         request,
@@ -285,10 +344,27 @@ export class HiddenWindowManager {
         }),
     );
     this.cancelledJobIds.delete(request.jobId);
-    const window = this.requireWindow();
     if (this.pendingLoad || this.pendingFormalLoad || this.pendingFrame) {
       throw new Error('Hidden window is busy with another export request.');
     }
+
+    // Fallback encoders can retry the same Job and frame numbers. A fresh
+    // webContents is the generation fence for a same-ID retry, not just the
+    // on-wire job or attempt fields. G handoffs to a different ID stay warm.
+    if (this.retiredWindowJobId === request.jobId) {
+      const lock = this.jobModeLock;
+      if (!lock) throw new Error('A formal retry requires an active render lease.');
+      this.close();
+      await this.create(lock.drawMode, lock.pngMode);
+      if (this.jobModeLock !== lock || this.cancelledJobIds.has(request.jobId)) {
+        throw new Error('The formal retry lost its render lease.');
+      }
+    }
+    const window = this.requireWindow();
+    this.retiredWindowJobId = null;
+    this.canRetainLoadedWindow = false;
+    this.loadedJobId = null;
+    this.formalLoadVisualGeneration = this.visualCacheGeneration;
 
     const promise = new Promise<ExportFormalLoaded>((resolve, reject) => {
       this.pendingFormalLoad = {
@@ -373,6 +449,7 @@ export class HiddenWindowManager {
     clearTimeout(pending.timeout);
     this.pendingFormalLoad = null;
     this.loadedJobId = payload.jobId;
+    this.canRetainLoadedWindow = this.formalLoadVisualGeneration === this.visualCacheGeneration;
     pending.resolve(payload);
   }
 
@@ -398,6 +475,7 @@ export class HiddenWindowManager {
     this.pendingFrame = null;
     const responseAttempt = 'rgbaAttemptId' in payload ? payload.rgbaAttemptId : undefined;
     if (pending.request.rgbaAttemptId !== responseAttempt) {
+      this.canRetainLoadedWindow = false;
       pending.reject(new Error('Frame payload did not match the active export transport.'));
       return;
     }
@@ -439,6 +517,7 @@ export class HiddenWindowManager {
       this.pendingLoad?.request.jobId === jobId ||
       this.pendingFormalLoad?.request.jobId === jobId ||
       this.pendingFrame?.request.jobId === jobId;
+    if (ownsJob) this.canRetainLoadedWindow = false;
     this.cancelledJobIds.add(jobId);
 
     const window = this.getWindow();
@@ -471,12 +550,15 @@ export class HiddenWindowManager {
   }
 
   close(): void {
+    this.clearFormalReuseIdle();
+    this.canRetainLoadedWindow = false;
     const cleanupError = new Error('Hidden window closed during cleanup.');
     this.rejectReady(cleanupError);
     this.rejectPendingRequests(cleanupError);
     this.loadedJobId = null;
     this.windowDrawMode = null;
     this.windowPngMode = null;
+    this.retiredWindowJobId = null;
     this.cancelledJobIds.clear();
     const window = this.getWindow();
     this.window = null;
@@ -494,6 +576,7 @@ export class HiddenWindowManager {
   }
 
   private selectFallbacksForNextFormalJob(): void {
+    this.canRetainLoadedWindow = false;
     if (this.windowDrawMode === 'explicit-sync') {
       // The current Job still fails and is cleaned up. Only the next formal
       // Job may use the retained rAF mode.

@@ -1,0 +1,34 @@
+import { expect, it, vi } from 'vitest';
+import { FormalImageUrls } from '../../src/export-renderer/formal-image-urls';
+
+it('retains decoded source URLs only for equal frozen bytes, MIME and Project', () => {
+  let number = 0;
+  const create = vi.fn(() => 'blob:owned-' + ++number);
+  const revoke = vi.fn();
+  const session = new FormalImageUrls(create, revoke);
+  const image = (assetId: string, rgba: number[], mimeType: 'image/png' | 'image/jpeg' = 'image/png') =>
+    ({ assetId, mimeType, bytes: Uint8Array.from(rgba) });
+  const a = image('a', [27, 1, 2, 4, 7]), b = image('b', [3]);
+  expect(session.replace('project', [a, b])).toEqual({ a: 'blob:owned-1', b: 'blob:owned-2' });
+  const equalA = image('a', [...a.bytes]);
+  expect(session.replace('project', [equalA, image('b', [3], 'image/jpeg')])).toEqual({
+    a: 'blob:owned-1', b: 'blob:owned-3',
+  });
+  expect(revoke.mock.calls).toEqual([['blob:owned-2']]);
+  expect(session.replace('project', [image('a', [27, 1, 2, 4, 6])])).toEqual({ a: 'blob:owned-4' });
+  expect(session.replace('other-project', [image('a', [27, 1, 2, 4, 6])])).toEqual({ a: 'blob:owned-5' });
+  session.clear();
+  expect(create).toHaveBeenCalledTimes(5);
+  expect(revoke.mock.calls).toEqual([['blob:owned-2'], ['blob:owned-1'], ['blob:owned-3'], ['blob:owned-4'], ['blob:owned-5']]);
+});
+
+it('revokes new provisional URLs if a formal load cannot finish building its media generation', () => {
+  const revoke = vi.fn();
+  const create = vi.fn().mockReturnValueOnce('blob:1').mockReturnValueOnce('blob:2').mockImplementationOnce(() => { throw new Error('unavailable'); });
+  const session = new FormalImageUrls(create, revoke);
+  const image = (assetId: string) => ({ assetId, mimeType: 'image/png' as const, bytes: Uint8Array.of(1) });
+  session.replace('project', [image('a')]);
+  expect(() => session.replace('project', [image('a'), image('b'), image('c')])).toThrow('unavailable');
+  expect(revoke.mock.calls).toEqual([['blob:2']]);
+  expect(session.replace('project', [image('a')])).toEqual({ a: 'blob:1' });
+});

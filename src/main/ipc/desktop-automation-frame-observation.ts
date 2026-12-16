@@ -300,7 +300,8 @@ async function clearObservation(job: Job): Promise<void> {
 
 /** A short CLI receipt around the existing trusted frozen export and formal hidden PNG pipeline. */
 export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSnapshot: GetSnapshot, tempDirectory = tmpdir(),
-  canLeaseRenderer = () => true, waitForRenderer?: (signal: AbortSignal) => Promise<(() => void) | void>) {
+  canLeaseRenderer = () => true, waitForRenderer?: (signal: AbortSignal) => Promise<(() => void) | void>,
+  beginBoundedRendererReuse?: () => () => void) {
   const mediaReader = new MainProjectAssetReader();
   const jobs = new Map<string, Job>();
   const batches = new Map<string, Batch>();
@@ -635,7 +636,9 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     batch.completion = runCandidates(baseline);
 
     async function runCandidates(frozenBaseline: Snapshot) {
+      let releaseRendererReuse: (() => void) | undefined;
       try {
+        releaseRendererReuse = beginBoundedRendererReuse?.();
         for (const [index, variant] of variants.entries()) {
           if (batch.cancelling) break;
           const row = batch.assessment[index]!;
@@ -678,6 +681,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         if (activeBatch === batch) activeBatch = undefined;
         batch.expiry = setTimeout(() => retireBatch(batch), retentionMs);
         batch.expiry.unref();
+        releaseRendererReuse?.();
       }
     }
 
