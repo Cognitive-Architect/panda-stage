@@ -2066,9 +2066,11 @@ export class ExportService {
         if (cached) {
           heldBytes = await cached;
           this.throwIfCancelled(active);
+          if (heldKey !== schedule?.visualReuse?.keyFor(request.shotId!, request.shotLocalTimeMs!)) heldBytes = undefined;
         }
         const frameCheckpoint = heldBytes ? undefined : schedule?.checkpoint?.();
         let checkpointBytes = frameCheckpoint ? await frameCheckpoint.read(frame.frameIndex) : undefined;
+        if (checkpointBytes && frameCheckpoint !== schedule?.checkpoint?.()) checkpointBytes = undefined;
         if (checkpointBytes && !schedule?.rgbaAttemptId && config.width !== undefined && config.height !== undefined) {
           try { assertExportPngSize(checkpointBytes, config.width, config.height); }
           catch { checkpointBytes = undefined; }
