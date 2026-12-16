@@ -83,7 +83,7 @@ it.skipIf(process.env.PANDA_STAGE_REAL_ALPHA !== '1')('flattens a real rendered 
     const png = decodeRgbaPng(Buffer.from(pixels.png.split(',')[1]!, 'base64'));
     const read = (image: typeof png, x: number, y: number) => [...image.data.slice((y * image.width + x) * 4, (y * image.width + x) * 4 + 4)];
     expect(read(png, 16, 8)).toEqual(pixels.top);
-    const packer = new StreamingSpriteSheetPacker({ padding: 2, extrusion: 1, anchor: { x: 0.5, y: 0.5 } });
+    const packer = new StreamingSpriteSheetPacker({ trim: true, scale: 1, padding: 2, extrusion: 1, anchor: { x: 0.5, y: 0.5 } });
     packer.addFrame({ index: 0, name: 'Composition', timeMs: 0, durationMs: 42 }, trimRgbaImage(png, true));
     const atlasPage = packer.flushCurrentPage()!;
     const packed = atlasPage.frames[0]!;
