@@ -910,6 +910,31 @@ export function EditorShell(): React.JSX.Element {
     shotStore.subscribe,
     shotStore.getCurrentShotId,
   );
+  useEffect(() => {
+    if (!currentShotId || !openInstanceId || !window.pandaStage?.exportPreparation?.resources) return;
+    const shotId = currentShotId;
+    let timer: number;
+    let last = -1;
+    const focus = () => {
+      const timeMs = Math.max(0, Math.round(timelineUiStore.getSnapshot().currentTimeMs));
+      if (timeMs === last) return;
+      last = timeMs;
+      window.clearTimeout(timer);
+      // Coalesce scrubbing and playback. Main ignores this for manual plans.
+      timer = window.setTimeout(() => {
+        const snapshot = editorProjectStore.getSnapshot();
+        if (shotStore.getCurrentShotId() !== shotId || !snapshot ||
+            editorProjectStore.getProjectInstanceId() !== openInstanceId) return;
+        void window.pandaStage.exportPreparation.resources({
+          context: { projectRoot: snapshot.projectRoot, projectId: snapshot.project.id, openInstanceId, revision: snapshot.revision },
+          operation: 'idle', action: { kind: 'focus', focus: { shotId, timeMs } },
+        }).catch(() => {});
+      }, 250);
+    };
+    focus();
+    const off = timelineUiStore.subscribe(focus);
+    return () => { off(); window.clearTimeout(timer); };
+  }, [currentShotId, openInstanceId]);
   const [session] = useState(createBrowserSession);
   const [genesisCreate] = useState(() => new GenesisActorCreationController());
   const createGenesisActor = useCallback<CreateGenesisActor>(async (input, present) => {
@@ -4163,6 +4188,10 @@ export function EditorShell(): React.JSX.Element {
             initial={recentExportPreferences ?? projectSnapshot.project.exportPreferences ?? DEFAULT_EXPORT_PREFERENCES}
             projectRoot={projectSnapshot.projectRoot}
             dialogueSilence={dialogueSilence}
+            resourceContext={openInstanceId === null ? undefined : {
+              projectRoot: projectSnapshot.projectRoot, projectId: projectSnapshot.project.id,
+              openInstanceId, revision: projectSnapshot.revision,
+            }}
             initialPreviewRange={exportFromPreview}
             autoCameraEnabled={autoCameraEnabled}
             playheadMs={timelineUiStore.getSnapshot().currentTimeMs}

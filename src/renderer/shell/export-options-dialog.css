@@ -62,6 +62,27 @@
   gap: var(--ui-space-3);
 }
 
+.export-resource-controls {
+  display: grid;
+  min-width: 0;
+  gap: var(--ui-space-2);
+  margin-top: var(--ui-space-2);
+}
+
+.export-resource-controls > div {
+  display: flex;
+  gap: var(--ui-space-2);
+  align-items: center;
+}
+
+.export-resource-controls :is(span, select) {
+  flex: 1;
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.export-resource-controls progress { width: 100%; }
+
 .export-options-preview {
   min-width: 0;
   min-height: 18rem;

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { DeliveryOptionsSchema } from './export-delivery';
 import { DialogueSilenceSchema } from './dialogue-silence';
 import { ExportOutputConfigurationSchema } from './export-output-profile';
 import { ExportPreparationCameraModeSchema, ExportScopeSchema } from './export-preparation-types';
@@ -15,7 +16,7 @@ export type IdleShotHints = z.infer<typeof Hints>;
 
 export const IdleRenderActionSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('schedule'), mode: IdleModeSchema.optional(),
-    dialogueSilence: DialogueSilenceSchema.optional(),
+    dialogueSilence: DialogueSilenceSchema.optional(), edition: DeliveryOptionsSchema.optional(),
     hints: Hints.optional(), scope: ExportScopeSchema, output: ExportOutputConfigurationSchema.optional(), cameraMode: ExportPreparationCameraModeSchema.optional() }),
   z.strictObject({ kind: z.literal('focus'), focus: Focus }),
   z.strictObject({ kind: z.literal('status') }),

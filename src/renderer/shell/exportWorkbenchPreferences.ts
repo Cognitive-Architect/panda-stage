@@ -1,3 +1,4 @@
+import { IdleModeSchema } from '../../shared/export-idle';
 import { ExportPreferencesSchema } from '../../domain/models/exportPreferences';
 import { ExportOutputConfigurationSchema } from '../../shared/export-output-profile';
 import type { z } from 'zod';
@@ -17,5 +18,6 @@ function userPreference<T extends z.ZodType>(key: string, schema: T) {
   };
 }
 
+export const idleModePreference = userPreference('panda-stage:export-idle-mode', IdleModeSchema);
 export const exportFormatPreference = userPreference('panda-stage:export-preferences', ExportPreferencesSchema);
 export const exportOutputPreference = userPreference('panda-stage:output-configuration', ExportOutputConfigurationSchema);

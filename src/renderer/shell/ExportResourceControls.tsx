@@ -1,0 +1,129 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { Pause, Play, RefreshCw, Square, Trash2 } from 'lucide-react';
+import type { IdleRenderAction, IdleRenderPlan } from '../../shared/export-idle';
+import type { ExportCacheAction, ExportCachePolicy } from '../../shared/export-cache';
+import type { ExportCacheStatus, ExportIdleStatus, ExportResourceContext } from '../../shared/export-resources';
+import { Button, IconButton } from '../ui/Button';
+import { idleModePreference } from './exportWorkbenchPreferences';
+
+type Props = { context: ExportResourceContext; plan?: IdleRenderPlan };
+type Mode = NonNullable<IdleRenderPlan['mode']>;
+const modeNames = { quiet: '安静', balanced: '均衡', full: '全速' };
+const phases = {
+  inactive: '', cancelled: '', waiting: '等待空闲', preparing: '检查中', rendering: '准备中', paused: '已暂停',
+  ready: '画面已备好', partial: '已准备部分画面', skipped: '本次未准备', failed: '准备失败',
+};
+const problems = { STALE: '工程已变化，请重新打开导出设置。', BUSY: '导出正在使用缓存，请稍后再试。', UNAVAILABLE: '此环境暂不支持后台准备。' };
+const size = (bytes: number) => bytes === 0 ? '0 MB' : bytes < 1024 ** 2 ? '<1 MB' :
+  bytes < 1024 ** 3 ? Math.round(bytes / 1024 ** 2) + ' MB' : (bytes / 1024 ** 3).toFixed(1) + ' GB';
+
+export function ExportResourceControls(props: Props) {
+  const [open, setOpen] = useState(false);
+  return <details className="export-resources" onToggle={event => setOpen(event.currentTarget.open)}>
+    <summary>预渲染与缓存</summary>
+    {open && <Controls {...props} />}
+  </details>;
+}
+
+function Controls({ context: { projectRoot, projectId, openInstanceId, revision }, plan }: Props) {
+  const [idle, setIdle] = useState<ExportIdleStatus>();
+  const [cache, setCache] = useState<ExportCacheStatus>();
+  const [mode, setMode] = useState<Mode>(() => idleModePreference.read() ?? 'balanced');
+  const [confirm, setConfirm] = useState<'project' | 'all'>();
+  const [problem, setProblem] = useState('');
+  const [pending, setPending] = useState(false);
+  const serial = useRef(0);
+  const control = useCallback(async (command: { operation: 'idle'; action: IdleRenderAction }
+    | { operation: 'cache'; action: ExportCacheAction }, poll = false) => {
+    const id = ++serial.current;
+    if (!poll) { setPending(true); setProblem(''); setConfirm(undefined); }
+    const context = { projectRoot, projectId, openInstanceId, revision };
+    try {
+      const reply = await window.pandaStage.exportPreparation.resources({ context, ...command });
+      if (id !== serial.current) return;
+      if (reply.kind === 'idle') setIdle(reply.data);
+      else if (reply.kind === 'cache') {
+        setCache(reply.data);
+        if (command.action.kind === 'clear') setIdle({ phase: 'inactive' });
+        if (reply.data.failed) setProblem('部分缓存文件正在使用，请稍后再试。');
+      } else setProblem(problems[reply.problem]);
+    } catch { if (id === serial.current) setProblem(problems.UNAVAILABLE); }
+    finally { if (!poll && id === serial.current) setPending(false); }
+  }, [projectRoot, projectId, openInstanceId, revision]);
+  const refresh = useCallback(async () => {
+    await control({ operation: 'idle', action: { kind: 'status' } });
+    await control({ operation: 'cache', action: { kind: 'inspect' } });
+  }, [control]);
+  useEffect(() => { void refresh(); }, [refresh]);
+  useEffect(() => {
+    if (pending || !idle || confirm) return;
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void control({ operation: 'idle', action: { kind: 'status' } }, true);
+    }, 1500);
+    return () => window.clearInterval(timer);
+  }, [control, idle, pending, confirm]);
+
+  const run = (action: IdleRenderAction) => void control({ operation: 'idle', action });
+  const manage = (action: ExportCacheAction) => void control({ operation: 'cache', action });
+  const active = idle && idle.phase !== 'inactive' && idle.phase !== 'cancelled';
+  const working = active && ['preparing', 'rendering', 'waiting', 'paused'].includes(idle.phase);
+  const paused = idle?.phase === 'paused';
+  const scope = idle?.scope?.kind;
+  const setting = cache?.policy.profile;
+  const low = cache && (!cache.writable || idle?.result?.reason === 'low-space');
+  const total = cache ? cache.encodedBytes + cache.frameBytes + cache.pixelBytes : 0;
+  return <div className="export-resource-controls">
+    {active && <div>
+      <span>{scope === 'project' ? '全片' : scope === 'range' ? '选段' : '单镜头'} · {modeNames[idle.mode ?? 'balanced']} · {phases[idle.phase]}</span>
+      {working && <IconButton variant="secondary" disabled={pending}
+        title={paused ? '继续准备' : '暂停准备'} aria-label={paused ? '继续准备' : '暂停准备'}
+        icon={paused ? <Play size={15} /> : <Pause size={15} />} onClick={() => run({ kind: paused ? 'resume' : 'pause' })} />}
+      <IconButton variant="secondary" title="停止后台准备" aria-label="停止后台准备" icon={<Square size={14} />}
+        disabled={pending} onClick={() => run({ kind: 'cancel' })} />
+    </div>}
+    {idle?.phase === 'rendering' && !!idle.totalFrames &&
+      <progress aria-label="预渲染进度" value={idle.completedFrames} max={idle.totalFrames} />}
+    {!working && <div>
+      <select aria-label="后台准备速度" value={mode} onChange={event => {
+        const value = event.target.value as Mode;
+        setMode(value);
+        idleModePreference.write(value);
+      }}>
+        <option value="quiet">安静</option><option value="balanced">均衡</option><option value="full">全速</option>
+      </select>
+      <Button variant="secondary" disabled={pending || !plan || !cache?.rendererReady || !cache.writable}
+        onClick={() => plan && run({ ...plan, mode })}>{active ? '重新准备' : '后台准备'}</Button>
+    </div>}
+    {cache && <>
+      <div>
+        <select aria-label="缓存策略" value={setting} disabled={pending} onChange={event => {
+          const profile = event.target.value as Exclude<ExportCachePolicy['profile'], 'custom'>;
+          manage({ kind: 'configure', policy: { profile } });
+        }}>
+          <option value="compact">节省空间</option><option value="balanced">均衡缓存</option><option value="frequent">高频导出</option>
+          {setting === 'custom' && <option value="custom" disabled>自定义</option>}
+        </select>
+        <IconButton variant="secondary" title="刷新缓存用量" aria-label="刷新缓存用量" icon={<RefreshCw size={14} />}
+          disabled={pending} onClick={() => void refresh()} />
+      </div>
+      {(['project', 'all'] as const).map(key => {
+        const name = key === 'project' ? '本工程缓存' : '本机全部缓存';
+        const bytes = key === 'project' ? cache.projectBytes : total;
+        return <div key={key}>
+          <span title={'磁盘可用 ' + size(cache.availableBytes)}>{name} · {size(bytes)}</span>
+          <IconButton variant="secondary" icon={<Trash2 size={14} />} title={'清理' + name} aria-label={'清理' + name}
+            disabled={pending || !bytes} onClick={() => setConfirm(key)} />
+        </div>;
+      })}
+      {confirm && <div>
+        <span>{active ? '停止准备并' : ''}清理{confirm === 'all' ? '本机全部' : '本工程'}缓存？</span>
+        <Button variant="secondary" onClick={() => setConfirm(undefined)}>取消</Button>
+        <Button variant="danger" disabled={pending} onClick={() => manage({ kind: 'clear', scope: confirm, confirm: true })}>清理</Button>
+      </div>}
+    </>}
+    {problem ? <div><small role="alert">{problem}</small>
+      {!cache && <Button variant="secondary" disabled={pending} onClick={() => void refresh()}>重试</Button>}</div> : low ?
+      <small role="status">空间不足，请清理缓存后再试。</small> :
+      cache && !cache.rendererReady && <small role="status">预渲染暂不可用。</small>}
+  </div>;
+}

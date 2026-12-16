@@ -1,4 +1,6 @@
 import { CopyNames, deliveryProject, type DeliveryCopy, type EditorDelivery } from '../../shared/export-delivery';
+import type { ExportResourceContext } from '../../shared/export-resources';
+import { ExportResourceControls } from './ExportResourceControls';
 import { exportOutputPreference } from './exportWorkbenchPreferences';
 import { inspectGenesisFiles } from '../features/assets/inspectGenesisFiles';
 import { editorProjectStore } from '../stores/EditorProjectStore';
@@ -14,13 +16,14 @@ import { ProductPreviewOverlay } from './ProductPreviewOverlay';
 import { Button } from '../ui/Button';
 import './export-options-dialog.css';
 
-export function ExportOptionsDialog({ project, shot, selectedLayerId, initial, playheadMs, projectRoot, dialogueSilence, initialPreviewRange, autoCameraEnabled, onCancel, onExport, onOpenCompletion }: {
+export function ExportOptionsDialog({ project, shot, selectedLayerId, initial, playheadMs, projectRoot, resourceContext, dialogueSilence, initialPreviewRange, autoCameraEnabled, onCancel, onExport, onOpenCompletion }: {
   project: Project;
   shot: Shot | undefined;
   selectedLayerId?: string | null;
   initial: Readonly<ExportPreferences>;
   playheadMs: number;
   projectRoot: string;
+  resourceContext?: ExportResourceContext;
   dialogueSilence?: DialogueSilence;
   initialPreviewRange: 'project' | 'shot';
   autoCameraEnabled: boolean;
@@ -331,6 +334,14 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, initial, p
         {subtitleAnchorY !== undefined && <input aria-label="字幕位置" type="range" min={0} max={100}
           value={Math.round(100 * subtitleAnchorY)} onChange={event => setSubtitleAnchorY(Number(event.target.value) / 100)} />}
       </details>}
+      {preferences.format === 'mp4' && resourceContext && <ExportResourceControls
+        key={resourceContext.revision} context={resourceContext}
+        plan={validatedOutput && !codecPending && !codecProblem ? {
+          kind: 'schedule', scope, output: validatedOutput, cameraMode: autoCameraEnabled ? 'speaker-focus' : 'static',
+          edition, dialogueSilence, hints: { followEditor: true,
+            focus: shot ? { shotId: shot.id, timeMs: Math.max(0, Math.round(playheadMs)) } : undefined },
+        } : undefined}
+      />}
       {(!alpha || (!png && !gif)) && <details>
         <summary>高级设置</summary>
         {!alpha && <label>底色<input type="color" value={output.background ?? '#000000'}
