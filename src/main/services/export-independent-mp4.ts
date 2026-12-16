@@ -6,6 +6,7 @@ import { PassThrough } from 'node:stream';
 import { setImmediate } from 'node:timers/promises';
 import { evaluateAnimationTrackAtTime } from '../../domain/evaluate-animation-core';
 import { normalizeShotTimeMs } from '../../domain/evaluate-shot-at-time';
+import { approvedShotIds } from '../../domain/services/ShotFinalService';
 import type { Shot } from '../../domain/models';
 import type { ProjectFrameScheduleEntry } from '../../shared/export-types';
 import type { ExportOutputFps } from '../../shared/export-output-profile';
@@ -21,7 +22,7 @@ import { frozenVisualInputs, visualManifest } from './export-visual-inputs';
 import { prepareRepeatFrame } from './export-repeat-frame';
 
 type Adapter = Pick<FFmpegAdapter, 'encodeIndependentMp4Segment' | 'inspectIndependentMp4' | 'joinIndependentMp4Segments'>;
-type Layout = { from: number; count: number; cacheKey: string; legacyKey?: string; name: string; shotId?: string };
+type Layout = { from: number; count: number; cacheKey: string; legacyKey?: string; name: string; shotId?: string; priority?: boolean };
 type Profile = { width: number; height: number; fps: ExportOutputFps; quality?: 'standard' | 'high' | 'compact'; raw?: boolean };
 type FailureStage = '分段渲染与编码' | '片段校验' | '片段拼接' | '成轨校验';
 export class IndependentMp4Error extends Error {
@@ -66,6 +67,7 @@ export async function planShotSegments(candidate: FrozenExportInput['candidate']
   const images = Object.fromEntries([...visual.images].map(([id, value]) => [id, value.join(':')]));
   const sources = new Map(visual.visualShots.map(shot => [shot.id, shot]));
   const originals = new Map(project.shots.map(shot => [shot.id, shot]));
+  const approved = approvedShotIds(project);
   const layout: Layout[] = [];
   let index = 0;
   let current: Shot | undefined;
@@ -82,6 +84,7 @@ export async function planShotSegments(candidate: FrozenExportInput['candidate']
       ? hash([projection, drawings])
       : hash([common, keyFor(times)]);
     layout.push({ from: index - times.length, count: times.length, cacheKey, shotId: current.id,
+      ...(approved.has(current.id) && { priority: true }),
       name: 'segment-' + String(layout.length).padStart(3, '0') + '.mp4' });
     times = [];
     await setImmediate();
@@ -193,14 +196,34 @@ async function ownedFolder(directory: string): Promise<boolean> {
   return existingCacheFolder(directory);
 }
 
+/** Background rendering can visit approved scenes first, with the original
+ * frame numbers and source times. The muxer always receives timeline order. */
+export function segmentSchedule(plan: Layout[], frames: () => Iterable<ProjectFrameScheduleEntry>, idle: boolean) {
+  if (!idle || !plan.some(chunk => chunk.priority) || plan.every(chunk => chunk.priority)) {
+    return { layout: plan, frames };
+  }
+  const approved = new Set(plan.filter(chunk => chunk.priority).map(chunk => chunk.shotId));
+  return {
+    layout: [...plan].sort((a, b) => Number(Boolean(b.priority)) - Number(Boolean(a.priority))),
+    frames: function* () {
+      for (const preferred of [true, false]) {
+        for (const frame of frames()) if (approved.has(frame.shotId) === preferred) yield frame;
+      }
+    },
+  };
+}
+
 /** Reserve all hits before choosing slots for misses. Moving a shot must
  * never overwrite a later shot's still usable segment. */
 export async function matchSegmentSlots(cacheRoot: string, layout: Layout[], raw: boolean, slotLimit = 192) {
   const reordered = raw && layout.every(chunk => chunk.count >= 3);
   const records = slotLimit ? await readSegmentSlots(cacheRoot) : [];
-  // A smaller budget keeps the newest slots, even when they have high indices.
+  // Keep approvals before ordinary slots while still honoring a reduced budget.
+  const compareSlots = (a: number, b: number) =>
+    Number(Boolean(records[a]?.priority)) - Number(Boolean(records[b]?.priority)) ||
+    (records[a]?.modified ?? 0) - (records[b]?.modified ?? 0);
   const free = new Set(records.map((_, i) => i)
-    .sort((a, b) => (records[b]?.modified ?? 0) - (records[a]?.modified ?? 0)).slice(0, slotLimit));
+    .sort((a, b) => compareSlots(b, a)).slice(0, slotLimit));
   const seen = new Map<string, number>();
   const matches = layout.map((chunk, index) => {
     const key = reordered ? hash(['closed-b3', chunk.cacheKey]) : chunk.cacheKey;
@@ -213,9 +236,12 @@ export async function matchSegmentSlots(cacheRoot: string, layout: Layout[], raw
     return { key, hit: slot >= 0, slot };
   });
   // Retain previous versions when space permits, evict oldest entries first.
-  const unused = [...free].sort((a, b) => (records[a]?.modified ?? 0) - (records[b]?.modified ?? 0));
-  for (const match of matches) if (!match.hit) match.slot = unused.shift() ?? -1;
-  return { reordered, matches };
+  const unused = [...free].sort(compareSlots);
+  const priorityKeys = new Set(layout.flatMap((chunk, i) => chunk.priority ? [matches[i]!.key] : []));
+  const misses = matches.filter(match => !match.hit)
+    .sort((a, b) => Number(priorityKeys.has(b.key)) - Number(priorityKeys.has(a.key)));
+  for (const match of misses) match.slot = unused.shift() ?? -1;
+  return { reordered, matches, priorityKeys };
 }
 
 export async function runIndependentMp4<T>(options: {
@@ -230,7 +256,7 @@ export async function runIndependentMp4<T>(options: {
   const { layout, directory, cacheRoot, outputPath, profile, adapter, fs, signal, verifyRoute, render } = options;
   // x264 emits a different decoding delay for a 1–2 frame tail. Pick one
   // clock for the entire track, including every retained segment.
-  const { reordered, matches } = await matchSegmentSlots(cacheRoot, layout, Boolean(profile.raw), options.cachePlan?.slotLimit);
+  const { reordered, matches, priorityKeys } = await matchSegmentSlots(cacheRoot, layout, Boolean(profile.raw), options.cachePlan?.slotLimit);
   let writes = options.cachePlan?.writes ?? maximumSegments;
   const privateCache = options.cachePlan?.slotLimit !== 0 && await ownedFolder(cacheRoot) && await ownedFolder(path.join(cacheRoot, 'segments'))
     ? path.join(cacheRoot, 'segments') : undefined;
@@ -262,7 +288,7 @@ export async function runIndependentMp4<T>(options: {
     if (!await existingCacheFolder(folder)) return;
     const chunk = layout[index]!;
     const file = path.join(directory, chunk.name);
-    const cache = new EncodedExportCheckpoint(folder, key, segmentCacheBytes, options.cacheOwner);
+    const cache = new EncodedExportCheckpoint(folder, key, segmentCacheBytes, options.cacheOwner, priorityKeys.has(key));
     const current = await cache.restore(file, signal);
     const legacy = !current && chunk.legacyKey
       ? await new EncodedExportCheckpoint(folder, chunk.legacyKey, segmentCacheBytes).restore(file, signal) : false;
@@ -313,7 +339,7 @@ export async function runIndependentMp4<T>(options: {
           }
           if (!restored && !cache && privateCache && writes > 0 && slotIndex >= 0) {
             const slot = path.join(privateCache, String(slotIndex));
-            if (await ownedFolder(slot)) cache = new EncodedExportCheckpoint(slot, key, segmentCacheBytes, options.cacheOwner);
+            if (await ownedFolder(slot)) cache = new EncodedExportCheckpoint(slot, key, segmentCacheBytes, options.cacheOwner, priorityKeys.has(key));
           }
           assertRoute();
         }
@@ -356,11 +382,12 @@ export async function runIndependentMp4<T>(options: {
     if (currentIndex !== layout.length) throw new Error('Independent MP4 segment count mismatch.');
     assertRoute();
     stage = '片段拼接';
-    await adapter.joinIndependentMp4Segments({ directory, outputPath, names: layout.map(chunk => chunk.name),
-      frameCounts: layout.map(chunk => chunk.count), fps: profile.fps }, signal);
+    const timeline = [...layout].sort((a, b) => a.from - b.from);
+    await adapter.joinIndependentMp4Segments({ directory, outputPath, names: timeline.map(chunk => chunk.name),
+      frameCounts: timeline.map(chunk => chunk.count), fps: profile.fps }, signal);
     stage = '成轨校验';
     const assembled = await adapter.inspectIndependentMp4(outputPath, { ...profile, reordered,
-      frameCount: layout.reduce((n, chunk) => n + chunk.count, 0), keyFrames: layout.map(chunk => chunk.from),
+      frameCount: layout.reduce((n, chunk) => n + chunk.count, 0), keyFrames: timeline.map(chunk => chunk.from),
     }, signal);
     if (assembled !== signature) throw new Error('Joined track changed the verified decoder configuration.');
     assertRoute();

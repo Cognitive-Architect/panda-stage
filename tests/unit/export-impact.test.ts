@@ -6,7 +6,8 @@ import { expect, it } from 'vitest';
 import { DialogueService, ProjectSchema, type Project } from '../../src/domain';
 import type { FrozenExportInput } from '../../src/main/services/ExportPreparationService';
 import { EncodedExportCheckpoint } from '../../src/main/services/export-encoded-checkpoint';
-import { matchSegmentSlots, planShotSegments } from '../../src/main/services/export-independent-mp4';
+import { editShotApproval } from '../../src/domain/services/ShotFinalService';
+import { matchSegmentSlots, planShotSegments, segmentSchedule } from '../../src/main/services/export-independent-mp4';
 import { visualManifest } from '../../src/main/services/export-visual-inputs';
 import { configureFormalOutput, DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../src/shared/export-output-profile';
 import { iterateFormalProjectFrameSchedule } from '../../src/shared/export-types';
@@ -35,6 +36,32 @@ async function plan(project: Project, changeAsset?: string, fonts = 'original', 
   expect(result).toHaveLength(4);
   return result!;
 }
+
+it('renders approved shots first in the background, retaining authored clocks, layout and reuse keys', async () => {
+  const base = sample();
+  const final = base.shots[1]!;
+  const project = editShotApproval(base, final.id, 'finalize');
+  const previous = await plan(base);
+  const current = await plan(project);
+  expect(current.map(c => c.cacheKey)).toEqual(previous.map(c => c.cacheKey));
+  expect(current.map(c => Boolean(c.priority))).toEqual([false, false, true, true]);
+  const frames = () => iterateFormalProjectFrameSchedule(project, DEFAULT_EXPORT_OUTPUT_CONFIGURATION.fps);
+  const original = [...frames()];
+  const background = segmentSchedule(current, frames, true);
+  const rendered = [...background.frames()];
+  expect(background.layout.map(chunk => chunk.shotId)).toEqual([final.id, final.id, IDS.shot, IDS.shot]);
+  expect(rendered[0]?.shotId).toBe(final.id);
+  expect(rendered.sort((a, b) => a.frameIndex - b.frameIndex)).toEqual(original);
+  const foreground = segmentSchedule(current, frames, false);
+  expect(foreground.layout).toEqual(previous.map((chunk, i) => i < 2 ? chunk : { ...chunk, priority: true }));
+  expect([...foreground.frames()]).toEqual(original);
+
+  const root = await mkdtemp(path.join(tmpdir(), 'panda-approved-'));
+  try {
+    const match = await matchSegmentSlots(root, current, true, 1);
+    expect(match.matches.map(item => item.slot)).toEqual([-1, -1, 0, -1]);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
 
 it('localizes captions and changed source images, ignoring invisible edits and display names', async () => {
   const source = sample();

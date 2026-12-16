@@ -6,7 +6,7 @@ import type { ExportCacheAction } from '../../shared/export-cache';
 import { cacheOwner, ExportCacheBudget } from './export-cache-budget';
 import {
   IndependentMp4Error, matchSegmentSlots, planIndependentMp4Segments, planShotSegments,
-  runIndependentMp4, supportsIndependentMp4,
+  runIndependentMp4, segmentSchedule, supportsIndependentMp4,
 } from './export-independent-mp4';
 import { frozenVisualInputs, visualManifest } from './export-visual-inputs';
 import { ExportVisualCache, prepareFrozenVisualReuse } from './export-still-shot';
@@ -1709,7 +1709,7 @@ export class ExportService {
       const renderAttempt = (segments?: {
         skip: (index: number) => Promise<boolean>;
         write: (index: number, bytes: Uint8Array) => Promise<void>;
-      }) => this.renderFrames(
+      }, frames: () => Iterable<ProjectFrameScheduleEntry> = frameSchedule) => this.renderFrames(
         active,
         record,
         {
@@ -1731,7 +1731,7 @@ export class ExportService {
           }),
         project,
         {
-          frames: frameSchedule(),
+          frames: frames(),
           skipFrame: segments?.skip,
           totalFrames: record.totalFrames,
           // A small second frame can render while the sink consumes the
@@ -1781,8 +1781,9 @@ export class ExportService {
           const ordinaryAttempt = rgbaAttemptId;
           if (shotPayload !== 'rgba') rgbaAttemptId = undefined;
           try {
+            const schedule = segmentSchedule(plan, frameSchedule, idle);
             const result = await runIndependentMp4({
-              layout: plan, directory: jobDirectory, outputPath: silentVideoPath,
+              layout: schedule.layout, directory: jobDirectory, outputPath: silentVideoPath,
               cacheRoot: path.dirname(this.visualIntermediate.checkpointDirectory), cacheOwner: owner, cachePlan,
               profile: { width: settings.width, height: settings.height, fps: settings.fps, quality, raw: shotPayload === 'rgba' },
               adapter: {
@@ -1790,7 +1791,7 @@ export class ExportService {
                 inspectIndependentMp4: adapter.inspectIndependentMp4.bind(adapter),
                 joinIndependentMp4Segments: adapter.joinIndependentMp4Segments.bind(adapter),
               },
-              fs: this.fileSystem, signal, render: renderAttempt,
+              fs: this.fileSystem, signal, render: io => renderAttempt(io, schedule.frames),
               verifyRoute: () => Boolean(this.visualIntermediate?.active) && rendererPath === this.renderer.visualCacheIdentity,
             });
             segmented = { ...result.renderResult, encodedSegmentsReused: result.encodedSegmentsReused,

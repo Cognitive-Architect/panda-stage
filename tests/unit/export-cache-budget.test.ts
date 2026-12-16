@@ -67,6 +67,25 @@ it('keeps a recent high-numbered slot after shrinking and persists a zero segmen
   expect(await recent.available()).toBe(false);
 });
 
+it('keeps an older approved segment before ordinary ones after a verified hit, still honoring explicit cleanup', async () => {
+  const { root, retain, dir, cache } = await fixture();
+  const owner = cacheOwner(root, 'test');
+  const old = await retain(0, owner);
+  const folder = path.join(root, 'segments', '0');
+  const approved = new EncodedExportCheckpoint(folder, 'key0', undefined, owner, true);
+  expect(await approved.restore(path.join(dir, 'warm.mp4'), new AbortController().signal)).toBe(true);
+  const recent = await retain(1, owner);
+  const past = new Date(Date.now() - 60_000);
+  await utimes(path.join(folder, 'silent.json'), past, past);
+  const policy = { profile: 'custom' as const, segmentMiB: 2, memoryMiB: 8 };
+  expect(await cache.manage({ kind: 'configure', policy }, owner)).toMatchObject({ segments: 1, removedBytes: 4 });
+  expect(await old.available()).toBe(true);
+  expect(await recent.available()).toBe(false);
+  expect(await cache.manage({ kind: 'clear', scope: 'project', confirm: true }, owner))
+    .toMatchObject({ segments: 0, removedBytes: 4 });
+  expect(await old.available()).toBe(false);
+});
+
 it('leaves redirected slots alone and does not accept an unconfirmed clear, a path or a partial slot', async () => {
   const { dir, root, cache } = await fixture();
   const other = path.join(dir, 'elsewhere');

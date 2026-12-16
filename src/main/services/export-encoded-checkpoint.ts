@@ -29,7 +29,7 @@ async function stageTrack(source: string, destination: string) {
 /** One complete independent video track, never partial GOPs or the final user output. */
 export class EncodedExportCheckpoint {
   constructor(private readonly directory: string, private readonly identity: string, private readonly byteLimit = limit,
-    private readonly owner?: string) {}
+    private readonly owner?: string, private readonly priority = false) {}
 
   /** Read-only hint for planning. Never authorizes publishing a track. */
   static async inspect(directory: string, byteLimit = limit, includeExpired = false) {
@@ -42,7 +42,7 @@ export class EncodedExportCheckpoint {
       if (!record.isFile() || record.isSymbolicLink() || record.size > 512 ||
           (!includeExpired && Date.now() - record.mtimeMs > ttlMs)) return;
       const fd = await open(marker, 'r');
-      let parsed: { owner?: unknown; key?: unknown; digest?: unknown; size?: unknown };
+      let parsed: { priority?: unknown; owner?: unknown; key?: unknown; digest?: unknown; size?: unknown };
       try {
         const opened = await fd.stat();
         if (!opened.isFile() || opened.dev !== record.dev || opened.ino !== record.ino || opened.size !== record.size) return;
@@ -55,7 +55,7 @@ export class EncodedExportCheckpoint {
       const original = await lstat(video);
       if (!original.isFile() || original.isSymbolicLink() || original.size !== parsed.size) return;
       const owner = typeof parsed.owner === 'string' && validDigest.test(parsed.owner) ? parsed.owner : undefined;
-      return { owner, markerInfo: record, key: parsed.key, digest: parsed.digest, size: parsed.size, original, modified: record.mtimeMs };
+      return { owner, priority: parsed.priority === true, markerInfo: record, key: parsed.key, digest: parsed.digest, size: parsed.size, original, modified: record.mtimeMs };
     } catch { return; }
   }
 
@@ -80,7 +80,11 @@ export class EncodedExportCheckpoint {
       ownsDestination = false;
       // A verified hit keeps a frequently used segment warm. Never refresh on
       // an estimate or touch a different file that raced the marker read.
-      if (Date.now() - parsed.modified > 60_000) {
+      // Change the hint only on a verified hit for this owner. Keep the track,
+      // digest and original ownership untouched, including across episodes.
+      if (parsed.owner === this.owner && this.priority !== parsed.priority) {
+        await this.updatePriority(parsed.digest, parsed.size, parsed.markerInfo.ino);
+      } else if (Date.now() - parsed.modified > 60_000) {
         const handle = await open(path.join(this.directory, 'silent.json'), 'r+').catch(() => undefined);
         if (handle) {
           try {
@@ -98,6 +102,27 @@ export class EncodedExportCheckpoint {
     finally {
       if (ownsDestination) await unlink(destination).catch(() => {});
     }
+  }
+
+  private marker(digest: string, size: number) {
+    return JSON.stringify({ key: this.identity, digest, size, owner: this.owner, priority: this.priority || undefined });
+  }
+
+  private async updatePriority(digest: string, size: number, inode: number) {
+    const marker = path.join(this.directory, 'silent.json');
+    const pending = marker + '.pending';
+    const fd = await open(pending, 'wx', 0o600).catch(() => undefined);
+    if (!fd) return;
+    try {
+      try { await fd.writeFile(this.marker(digest, size)); }
+      finally { await fd.close(); }
+      const current = await lstat(marker);
+      if (current.isFile() && !current.isSymbolicLink() && current.ino === inode) {
+        await rename(pending, marker);
+        return;
+      }
+    } catch { /* Priority is advisory. */ }
+    await unlink(pending).catch(() => {});
   }
 
   async retain(source: string, signal: AbortSignal): Promise<void> {
@@ -127,7 +152,7 @@ export class EncodedExportCheckpoint {
       const fd = await open(pendingMarker, 'wx', 0o600);
       ownsMarker = true;
       try {
-        await fd.writeFile(JSON.stringify({ key: this.identity, digest, size: staged.size, owner: this.owner }));
+        await fd.writeFile(this.marker(digest, staged.size));
       } finally { await fd.close(); }
       signal.throwIfAborted();
       await rename(temporary, video);

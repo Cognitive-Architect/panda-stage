@@ -103,7 +103,8 @@ export class ExportCacheBudget {
     const slots = await readSegmentSlots(this.root, true);
     const entries = slots.flatMap((record, slot) => record ?
       [{ record, dir: path.join(this.root, 'segments', String(slot)), segment: true }] : []);
-    entries.sort((a, b) => b.record.modified - a.record.modified);
+    entries.sort((a, b) => Number(b.record.priority) - Number(a.record.priority) ||
+      b.record.modified - a.record.modified);
     if (track) entries.push({ dir: frames, record: track, segment: false });
     let encodedBytes = 0, projectBytes = 0, segments = 0, projectSegments = 0, removedBytes = 0, failed = 0;
     for (const [index, { record, dir, segment }] of entries.entries()) {

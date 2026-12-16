@@ -134,6 +134,7 @@
 - 给 `export.prepare` 加 `checkProduction: true`，选择输出位置后先检查，直到 `export.start` 才真正出片。桌面单份导出点「先检查」。`job.status` 保留正式阻塞原因 `issues`，`preflight.notes` 另列可继续交付的提醒，附建议操作、可用的镜头／对白 ID 和工程时间（毫秒）。可核对所选范围的素材、声音、未完成的角色和动作、导入滤镜、字幕截断、堆叠和裁切风险。`fonts` 只查本机首选字体名称，字形覆盖和实际字幕边界仍需目视确认。检查未能完成的项目会标明。
 - `preflight.space` 显示输出盘可用字节。视频估算按指定码率或画幅、帧率和画质粗估，未包含缓存与暂存文件，图片或 GIF 不估成品体积。准备就绪的检查同时返回 `reuseEstimate`，无需再发一次。检查不会启动导出。
 - 轮询 `job.status {jobId}`，预检得到 `phase: "prepared"` 后，用 `export.start {jobId, session}` 启动这一冻结版本。最终只有 `status: "completed"` 才确认打开回执中的产物；完成的视频回执含实测媒体信息。可用 `job.cancel {jobId}`；进入最终文件提交或原生工程复制时可能无法取消。断线先查同一 `jobId`，不要盲目换 ID 重跑。准备或失败回执若显示 `snapshotAvailable: false`，请用新 jobId 重新 `export.prepare`。快照仍有效的失败任务可检查恢复路径/目标后，尝试 `export.start {jobId, session, retry: true}`；版本或目标变化须重新预检。
+- 在支持按镜头独立分段的 MP4 路径，后台准备会优先计算所选范围内仍然有效的定稿镜头，成片按原时间线拼接。定稿片段优先获得空闲槽位，同等条件下优先保留。预算、过期和主动清理继续生效。定稿状态不计入画面内容键。
 - 正式包的 `export.idle` 使用当前 `session`、`expectedRevision` 与 `action`。例如 `{"kind":"schedule","scope":{"kind":"project"},"mode":"balanced"}`。可传与正式 MP4 一致的 `scope`、`output` 和 `cameraMode`，省略时使用正式默认输出与静态相机。它在当前工程实例内跟随修改，关闭或换工程后结束。不会保存工程、生成用户成片或占用输出文件名。
 - 通过 `{"kind":"status"}` 查询最近版本、进度和让路次数。用 `pause`、`resume`、`cancel` 暂停、恢复或撤销安排。安静 `quiet`、均衡 `balanced`、全速 `full` 分别等待 18 秒、4 秒、0.4 秒空闲，安静模式使用电池时不启动。编辑或正式工作优先，停止后沿用可验证的完整片段。收到 `ready` 表示已备好画轨，`partial` 表示完成预计算但整轨不可用，`skipped` 或 `failed` 不影响正常导出。真正交付请继续执行正式预检与启动。
 - 正式包中使用 `export.cache`，传当前 `session` 和 `action`。用 `{"kind":"inspect"}` 查询本机可用空间、已编码画面的总用量 `encodedBytes` 和本工程占用 `projectBytes`，共享帧与像素另计。只统计可识别的缓存，旧版无归属记录不会计入本工程。
