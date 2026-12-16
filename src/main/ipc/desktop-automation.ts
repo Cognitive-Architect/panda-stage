@@ -1,3 +1,4 @@
+import { QueueCommandError, type ExportQueue } from '../services/ExportQueue';
 import { RehearsalDraftSchema, RehearsalObservationSourceSchema, type RehearsalDraft } from '../../shared/desktop-automation-rehearsal-api';
 import { createRehearsalDraftStore } from './desktop-automation-rehearsal-drafts';
 import { DirectorReceiptSchema, type DirectorReceipt } from '../../shared/desktop-automation-director-api';
@@ -112,9 +113,13 @@ type ResourceSourceCommand = Extract<DesktopAutomationRendererRequest['command']
 type ScopedFileCommand = AssetImportCommand | ResourceSourceCommand;
 type FailureCode = Extract<DesktopAutomationResult, { ok: false }>['code'];
 const AVAILABILITY_PROBE_TIMEOUT_MS = 750;
+function queueFailure(error: unknown) {
+  return error instanceof QueueCommandError ? failure('INVALID_REQUEST', error.message)
+    : failure('UNAVAILABLE', 'The local export queue could not save this request. Check its status before retrying.');
+}
 const discoveryNames = new Set<string>(['session.info', 'capabilities', 'help']);
 const desktopExportNames = new Set<string>([...DesktopExportCommandSchema.options.map(schema => schema.shape.name.value),
-  DesktopFrameObservationCommandSchema.shape.name.value, 'export.cache', 'export.idle']);
+  DesktopFrameObservationCommandSchema.shape.name.value, 'export.cache', 'export.idle', 'export.enqueue', 'export.queue']);
 const isJobControl = (name: string) => name === 'job.status' || name === 'job.cancel';
 const isLibraryCommand = (name: string) => name.startsWith('library.');
 const isFlaInspectionCommand = (name: string) => name.startsWith('fla.inspect.');
@@ -135,6 +140,7 @@ function commandAvailability(name: string, context: EditorAvailability, flaAvail
     ? { status: 'conditional', reason: 'FLA_SOURCE_OR_JOB_REQUIRED' }
     : { status: 'blocked', reason: 'FLA_INSPECTION_UNAVAILABLE' };
   if (desktopExportNames.has(name) && !exportAvailable) return { status: 'blocked', reason: 'EXPORT_UNAVAILABLE' };
+  if (name === 'export.queue') return { status: 'conditional', reason: 'DESKTOP_SESSION_REQUIRED' };
   if (isJobControl(name)) return { status: 'conditional', reason: 'EXPORT_JOB_REQUIRED' };
   if (name === 'fla.video.import.status') return flaAvailable
     ? { status: 'conditional', reason: 'FLA_VIDEO_OPERATION_REQUIRED' }
@@ -204,8 +210,8 @@ function describeCommand(name: string, context: EditorAvailability, flaAvailable
     : name === 'batch' || name === 'sequence' || name === 'edit.submit' ? 'group'
     : name === 'recipe.preview' || name === 'character.appearance.source' ? 'interactive'
     : name.endsWith('.plan') ? 'plan' : 'edit';
-  return { name, category, requiresProject: name === 'project.save' || name === 'project.save-as' || (!discovery && !isFlaInspectionCommand(name) && !isLibraryCommand(name) && !isJobControl(name) && name !== 'fla.video.import.status' && name !== 'query' && name !== 'production.status' && name !== 'production.cancel' && name !== 'production.archive' && name !== 'production.stage' && !projectLifecycleNames.has(name)),
-    requiresEditor: !discovery && name !== 'production.status' && name !== 'production.cancel' && name !== 'production.archive' && name !== 'production.stage' && !isFlaInspectionCommand(name) && !isLibraryCommand(name) && !isJobControl(name) && name !== 'fla.video.import.status', registered: true,
+  return { name, category, requiresProject: name === 'project.save' || name === 'project.save-as' || (!discovery && !isFlaInspectionCommand(name) && !isLibraryCommand(name) && name !== 'export.queue' && !isJobControl(name) && name !== 'fla.video.import.status' && name !== 'query' && name !== 'production.status' && name !== 'production.cancel' && name !== 'production.archive' && name !== 'production.stage' && !projectLifecycleNames.has(name)),
+    requiresEditor: !discovery && name !== 'production.status' && name !== 'production.cancel' && name !== 'production.archive' && name !== 'production.stage' && !isFlaInspectionCommand(name) && !isLibraryCommand(name) && name !== 'export.queue' && !isJobControl(name) && name !== 'fla.video.import.status', registered: true,
     availability: commandAvailability(name, context, flaAvailable, exportAvailable) };
 }
 
@@ -255,6 +261,8 @@ export async function startDesktopAutomation(options: {
   frameObservation?: Omit<ReturnType<typeof createDesktopFrameObservationJobs>, 'hasActiveCapture' | 'cancelActiveCapture' | 'requestRehearsal'>
     & Partial<Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestRehearsal'>>;
   exportJobs?: ReturnType<typeof createDesktopExportJobs>;
+  exportQueue?: { worker: Pick<ExportQueue, 'command' | 'submit'>;
+    snapshot: import('../services/ExportPreparationService').ExportPreparationServiceOptions['getCurrentProjectSnapshot'] };
   idleRenderer?: import('../services/IdleRenderService').IdleRenderService;
   cliLauncherFile?: string;
   thumbnailGenerator?: ThumbnailGenerator;
@@ -1031,6 +1039,13 @@ export async function startDesktopAutomation(options: {
         reply({ ok: true, data: { ...identity, ...(stream ? { stream: true } : {}) } });
         return;
       }
+      if (command.name === 'export.queue') {
+        if (command.sessionId !== sessionId) reply(failure('STALE_SESSION', 'The selected desktop session is no longer active.'));
+        else if (!options.exportQueue) reply(failure('UNAVAILABLE', 'The local export queue is unavailable.'));
+        else void options.exportQueue.worker.command(command.action).then(data => reply({ ok: true, data }),
+          error => reply(queueFailure(error)));
+        return;
+      }
       if (command.name === 'series.continuity') {
         void seriesContinuity(command).then(reply, () => reply(failure('COMMAND_FAILED', 'Could not complete the requested series operation.')));
         return;
@@ -1369,6 +1384,8 @@ export async function startDesktopAutomation(options: {
         return;
       }
       if (command.name === 'capabilities' || command.name === 'help') {
+        const available = (name: string) => name === 'export.enqueue' || name === 'export.queue'
+          ? Boolean(options.exportQueue) : Boolean(options.exportJobs);
         const availabilityScope = 'command-entry'; // Inputs, targets and revision are still checked at execution.
         let describe: (context: EditorAvailability) => DesktopAutomationResult;
         if (command.name === 'capabilities') {
@@ -1378,7 +1395,7 @@ export async function startDesktopAutomation(options: {
           describe = context => {
             const matches = [...commandOptions.keys()]
               .filter(name => prefix === undefined || name.startsWith(prefix))
-              .map(name => describeCommand(name, context, flaAvailable(name), Boolean(options.exportJobs)))
+              .map(name => describeCommand(name, context, flaAvailable(name), available(name)))
               .filter(item => (category === undefined || item.category === category) &&
                 (availability === undefined || item.availability.status === availability));
             if (!narrow) return { ok: true, data: { ...identity, availabilityScope, commands: matches } };
@@ -1397,7 +1414,7 @@ export async function startDesktopAutomation(options: {
             const jsonSchema = z.toJSONSchema(schema, { io: 'input', unrepresentable: 'any', target: 'draft-2020-12' });
             const examples = commandExamples(command.command, schema);
             describe = context => ({ ok: true, data: { ...identity, availabilityScope, command: command.command,
-              ...describeCommand(command.command, context, flaAvailable(command.command), Boolean(options.exportJobs)), schema: jsonSchema, ...(examples.length ? { examples } : {}) } });
+              ...describeCommand(command.command, context, flaAvailable(command.command), available(command.command)), schema: jsonSchema, ...(examples.length ? { examples } : {}) } });
           } catch {
             reply(failure('COMMAND_FAILED', 'The command schema could not be described by this build.'));
             return;
@@ -1413,6 +1430,23 @@ export async function startDesktopAutomation(options: {
       }
       if (!readyWindow) {
         reply(failure('UNAVAILABLE', 'The desktop editor window is unavailable.'));
+        return;
+      }
+      if (command.name === 'export.enqueue') {
+        const queue = options.exportQueue;
+        if (!queue) reply(failure('UNAVAILABLE', 'The local export queue is unavailable.'));
+        else authorizeProject(readyWindow, command.session, command.expectedRevision, async root => {
+          const snapshot = queue.snapshot(root);
+          if (!snapshot || snapshot.openInstanceId !== command.session.instanceId || snapshot.project.id !== command.session.projectId) {
+            return failure('STALE_SESSION', 'The active Project instance changed.');
+          }
+          if (snapshot.revision !== command.expectedRevision) return failure('REVISION_CONFLICT', 'Query the current Project revision.');
+          const { jobId, target, outputPath, cameraMode, startPaused } = command;
+          try {
+            const data = await queue.worker.submit(root, snapshot, { jobId, target, outputPath, cameraMode, startPaused });
+            return { ok: true, data };
+          } catch (error) { return queueFailure(error); }
+        });
         return;
       }
       if (command.name === 'export.idle') {

@@ -4,6 +4,7 @@ import {
   ipcMain,
   Menu,
   powerMonitor,
+  safeStorage,
   shell,
   type BrowserWindow,
   type IpcMainEvent,
@@ -91,6 +92,8 @@ import { registerFlaFrameSequenceIpcHandlers, renderFlaFrameSequence } from './i
 import { FlaGraphicInstanceCommitService } from './services/FlaGraphicInstanceCommitService';
 import { registerFlaGraphicInstanceIpcHandlers } from './ipc/register-fla-graphic-instance-ipc-handlers';
 import { ExportPreparationService, type ExportPreparationServiceOptions } from './services/ExportPreparationService';
+import { claimQueueProfile, ExportQueue } from './services/ExportQueue';
+import { ExportQueueStore } from './services/ExportQueueStore';
 import { idleRenderer, IdleRenderService } from './services/IdleRenderService';
 import { buildRenderableTargetCatalog } from './services/fla-static-snapshot-svg-builder';
 import { createFlaStaticSnapshotBitmapMediaLookup } from './services/fla-static-snapshot-media-resolver';
@@ -100,6 +103,8 @@ const hiddenWindowManager = new HiddenWindowManager();
 let exportService: ExportService | null = null;
 let frameObservationJobs: ReturnType<typeof createDesktopFrameObservationJobs> | null = null;
 let exportPreparationService: ExportPreparationService | null = null;
+let productionQueue: ExportQueue | undefined;
+let releaseQueueProfile: (() => void) | undefined;
 let idleRendering: IdleRenderService | undefined;
 let exportFileSystem: FileSystemService | null = null;
 const formalOutputNameSeries = new FormalOutputNameSeriesService();
@@ -588,6 +593,20 @@ async function initialize(): Promise<void> {
       Boolean(mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isCurrentlyAudible() &&
         !frameObservationJobs?.hasActiveCapture() && !exportService?.getActiveJobId() &&
         (mode !== 'quiet' || !powerMonitor.isOnBatteryPower())));
+  }
+  try {
+    const profile = app.getPath('userData');
+    releaseQueueProfile = await claimQueueProfile(profile);
+    const store = new ExportQueueStore(path.join(profile, 'production-queue'), safeStorage, preparationOptions);
+    const queue = new ExportQueue(store, exportService,
+      () => !mainWindow || mainWindow.isDestroyed() || Boolean(frameObservationJobs?.hasActiveCapture()),
+      output => formalOutputNameSeries.recordCompletedOutput(output), () => idleRendering?.activity());
+    await queue.open();
+    productionQueue = queue;
+  } catch {
+    releaseQueueProfile?.();
+    releaseQueueProfile = undefined;
+    console.warn('The local export queue is already in use or could not be opened. Direct export remains available.');
   }
   removeExportPreparationIpcHandlers =
     registerExportPreparationIpcHandlers({
@@ -1107,6 +1126,7 @@ async function initialize(): Promise<void> {
         } : undefined, flaEmbeddedVideoService ?? undefined),
       frameObservation: frameObservationJobs ?? undefined,
       idleRenderer: idleRendering,
+      exportQueue: productionQueue ? { worker: productionQueue, snapshot: preparationOptions.getCurrentProjectSnapshot } : undefined,
       exportJobs: createDesktopExportJobs(exportPreparationService, exportService, startFormalExport,
         projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null, projectService),
       selectResourceSource: createDesktopAutomationResourceSource(projectResourceImportService,
@@ -1163,6 +1183,10 @@ app.on('before-quit', (event) => {
 });
 
 app.on('will-quit', () => {
+  productionQueue?.close();
+  productionQueue = undefined;
+  releaseQueueProfile?.();
+  releaseQueueProfile = undefined;
   idleRendering?.stop();
   idleRendering = undefined;
   stopDesktopAutomation?.();

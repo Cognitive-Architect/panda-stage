@@ -1,4 +1,5 @@
 import { ExportCacheActionSchema } from './export-cache';
+import { QueueActionSchema, QueueSubmissionSchema } from './export-queue';
 import { IdleRenderActionSchema } from './export-idle';
 import { DesktopDirectorCommandSchema, DirectorReceiptSchema } from './desktop-automation-director-api';
 import { DesktopSeriesCommandSchema } from './desktop-automation-series-api';
@@ -980,6 +981,8 @@ export const DesktopAutomationSocketCommandSchema = z.discriminatedUnion('name',
   DesktopSeriesCommandSchema,
   ...DesktopAutomationCommandSchema.options,
   ...DesktopExportCommandSchema.options,
+  z.strictObject({ name: z.literal('export.enqueue'), ...Scene, expectedRevision: TimeMsSchema, ...QueueSubmissionSchema.shape }),
+  z.strictObject({ name: z.literal('export.queue'), sessionId: z.uuid(), action: QueueActionSchema }),
   z.strictObject({ name: z.literal('export.cache'), ...Scene, action: ExportCacheActionSchema }),
   z.strictObject({ name: z.literal('export.idle'), ...Scene, expectedRevision: TimeMsSchema, action: IdleRenderActionSchema }),
   DesktopFrameObservationCommandSchema,

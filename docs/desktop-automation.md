@@ -138,6 +138,13 @@
 - 正式视频完成后，`job.status` 的 `exportStats` 记录成功路径。新绘 `renderedFrames`、画面复用 `visualReuseFrames`、帧检查点 `checkpointFrames`、已编码复用 `encodedReuseFrames` 合计为总帧数。前三项仍需送入编码器，见 `encoderInputFrames / encoderInputBytes`。最多 64 镜时另列 `renderedByShot`。缺失表示未采集，0 表示实测为零。回退原因及废弃尝试收到的画面单列为 `fallbacks / discardedCaptures`。另可查看输出方式 `route`、帧检查点可用性 `checkpoint`、正式导出内部耗时 `elapsedMs` 和阶段耗时 `intervals`，耗时均为毫秒，不含提交前的预检。
 - `project.save-as`：传 `session / expectedRevision / jobId / parentDirectory / projectName`，以当前版本生成独立的 `.pandastage` 工程和引用的素材。它不覆盖同名工程、不切换当前窗口、不把原工程标成已保存；缺失或非法素材会阻止复制成功。完成后用 `job.status` 里的 `copy.projectRoot` 打开副本。
 
+## 本机交付队列
+
+- 用 `export.enqueue` 提交当前工程。沿用 `export.prepare` 的 `session`、`expectedRevision`、`jobId`、绝对 `outputPath`、`target` 和可选 `cameraMode`，可加 `startPaused:true`。相同请求和任务编号可以重发。若回执丢失，先查该编号。`preparing` 表示正在复制，等到 `queued`、`paused` 或 `running` 才具备脱离原工程的条件。
+- 用 `export.queue` 传本次 `session.info` 的 `sessionId` 和 `action`，可在关闭工程后操作。例如 `{"kind":"list","offset":0,"limit":20}` 或 `{"kind":"status","jobId":"…"}`。列表返回总数、各状态数量、队列暂停状态、本机启动偏好及当前页，单页最多 100 条。结果包含工程名、版本、是否含未保存改动、输出位置和可用的帧进度。
+- `pause` / `resume` 省略 `jobId` 时控制整个队列，附加编号时控制指定任务。`move` 另传 `before` 指定插入位置，传 null 移到末尾。`cancel` 放弃该任务，`dismiss` 移除已结束的记录，保留交付文件。`retry` 沿用原快照，`SUBMIT_AGAIN` 需回到工程以新编号提交。目标被改动时保留现场，请核实文件或改用新路径。
+- 默认重开后恢复记录，手动恢复队列才继续。用 `{"kind":"preferences","resumeOnStartup":true}` 允许以后自动接续。主动暂停仍有效。中断的工作会重新核对目标及素材，兼容的片段可以复用。临时占用等错误最多尝试三次，独立任务继续。队列保存在本机应用数据目录，关闭应用后不会在后台继续。
+
 ## 读取、改台词、撤销
 
 在 PowerShell 中，把工具面板命令里的两个路径分别填入 `$PandaCli` 和 `$PandaSessionFile`。先打开一段有台词的镜头。

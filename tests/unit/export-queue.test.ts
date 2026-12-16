@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { ExportQueue } from '../../src/main/services/ExportQueue';
+import { claimQueueProfile, ExportQueue } from '../../src/main/services/ExportQueue';
 import type { FrozenExportInput, TrackedProjectSnapshot } from '../../src/main/services/ExportPreparationService';
 import type { FullProbeExportResult } from '../../src/main/services/ExportService';
 import { QueueIndexSchema, QueuePageSchema, QueueReceiptSchema, type QueueIndex, type QueueSubmission } from '../../src/shared/export-queue';
@@ -57,6 +57,16 @@ function queueHarness() {
     reopen: async () => { queue.close(); await tick(); queue = make(); await queue.open(); },
   };
 }
+
+it('reserves only one production worker for the Windows profile', async () => {
+  vi.useRealTimers();
+  const profile = randomUUID();
+  const release = await claimQueueProfile(profile);
+  try { await expect(claimQueueProfile(profile.toUpperCase())).rejects.toThrow(); }
+  finally { release(); }
+  const next = await claimQueueProfile(profile);
+  next();
+});
 
 it('deduplicates an exact submission, guards the ticket and gives one worker the new order', async () => {
   const q = queueHarness();

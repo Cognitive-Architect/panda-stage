@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { createServer } from 'node:net';
 import { z } from 'zod';
 import type { QueueAction, QueueIndex, QueueItem, QueueSubmission } from '../../shared/export-queue';
 import { assertFrozenOutputUnchanged, type TrackedProjectSnapshot } from './ExportPreparationService';
@@ -11,6 +12,19 @@ type Exporter = Pick<ExportService, 'getJob' | 'getActiveJobId' | 'startFormalEx
 type Current = { id: string; nativeId?: string; stop?: boolean };
 const find = (index: QueueIndex, id: string) => index.items.find(i => i.jobId === id);
 const finished = (item: QueueItem) => item.state === 'completed' || item.state === 'cancelled';
+
+/** Windows releases this named pipe even if the owner process is killed.
+ * No commands or job data pass through it. A second editor remains usable. */
+export async function claimQueueProfile(profile: string) {
+  const key = createHash('sha256').update(profile.toLowerCase()).digest('hex');
+  const server = createServer(socket => socket.destroy());
+  const pipe = process.platform === 'win32' ? String.raw`\\.\pipe\panda-stage-queue-${key}` : '\0panda-stage-queue-' + key;
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(pipe, () => { server.unref(); resolve(); });
+  });
+  return () => { server.close(); };
+}
 
 export class QueueCommandError extends Error {}
 
