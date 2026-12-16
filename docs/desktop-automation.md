@@ -47,6 +47,8 @@
 
 `series.continuity` 按显式 `seriesId` 工作，使用 help 查看各 `action` 的字段。依次用 `link-episode` 关联合法路径及可核对的原生工程 ID，用 `bind` 明确跨集角色、道具、场景身份。制作顺序和剧情时间独立；同名不合并。用 `capture` 从输入镜头/图层/画格实际求值，用 `record` 记录有出处的声明或推测；`query` 按角色、剧情时点和主题获取来源、冲突与失效状态。支持撤回声明、显式记录并撤回导演认可。场记只保存在此安装的应用数据，不修改历史工程；无法访问或原作变动不会用其他值顶替。开镜时用 `query` 的 `episodeId` 和 `openingShotId` 定向对照上一镜；`locate-evidence` 给出在来源工程打开后可用的正式观察坐标，`locate-resource` 给出已有跨工程导入入口，不自动写旧作。历史工程未打开时，可显式使用 `series.continuity / observe-history` 的 `episodeId / shotId / timeMs / jobId`，或 `observe-evidence` 的 `factId / jobId`。两者只读已保存的已关联来源，并通过正式帧观察返回 PNG；用原 jobId 查询进度。
 
+已关联但未打开的旧作可用 `series.continuity / asset-references`，传 `episodeId / assetIds`（最多 12 个不同的正式 ID）和可选 `offset / limit`。只读已保存版本，按素材返回引用类型、工程内逻辑位置和分页；不返回源路径、对白文字及未保存草稿。索引是应用数据中的可重建提示：工件缺失、坏损或工程引用输入变化走实时扫描，不授权导入、修改或删除。
+
 ## 导演审阅与独立撤回
 
 对全工程可用 `observe.storyboard` 的 `projectPage:{offset,limit}`，按正式镜头顺序输出一页 PNG；只在同 revision 下用 `nextOffset` 继续，切换工程或有编辑后重新确认。已导入的确切图片资产或工程角色可用 `casting.apply` 放入指定镜头，或明确替换未锁定的占位角色；装配并放入为一笔正式撤销记录。默认不迁移对白。不要将临时路径、文件名或缩略图猜作正式角色 ID。
