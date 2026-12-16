@@ -1,3 +1,4 @@
+import { editorialMixClips } from '../../domain/selectors/editorialMix';
 import { editorialSourceLimits } from '../../domain/selectors/editorialTiming';
 import { editorialView } from '../../domain/selectors/editorialClock';
 import { projectCompositionExport } from '../../shared/composition-export';
@@ -700,7 +701,15 @@ export class ExportPreparationService {
       const media = collectExportPreparationMedia(visualProject, sequence?.selectedLayer?.id, request.checkProduction
         ? notice => { advisory.set([notice.kind, notice.shotId, notice.location].join('/'), notice); } : undefined)
         .filter(({ asset }) => !imagesOnly || asset.kind === 'image' || asset.kind === 'video');
-      const overlapShots = scope?.spans.flatMap((span, index, all) => span.transitionMs > 0
+      if (!imagesOnly) {
+        const existing = new Set(media.map(row => row.asset.id));
+        for (const clip of editorialMixClips(project) ?? []) {
+          if (existing.has(clip.assetId) || scope && (clip.startMs >= scope.endMs || clip.endMs <= scope.startMs)) continue;
+          const asset = project.assets.find(row => row.id === clip.assetId && row.kind === 'audio');
+          if (asset) { media.push({ asset, usages: [`作品混音“${asset.name}”`] }); existing.add(asset.id); }
+        }
+      }
+      const overlapShots = scope?.spans.flatMap((span, index, all) => span.transitionMs > 0 && (scope?.startMs ?? Infinity) < span.startMs + span.transitionMs && (scope?.endMs ?? 0) > span.startMs
         ? [span.shot, ...(all[index - 1] ? [all[index - 1]!.shot] : [])] : []) ?? [];
       if (overlapShots.length && collectExportPreparationMedia({ ...project, shots: overlapShots }).some(({ asset }) => asset.kind === 'video'))
         return this.block(request.attemptId, [{ code: 'INVALID_PROJECT', location: '作品过渡',

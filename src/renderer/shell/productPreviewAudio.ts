@@ -1,3 +1,4 @@
+import { editorialMixClips, gainEnvelopeAt, type EditorialMixClip } from '../../domain/selectors/editorialMix';
 import { editorialTimeForSource } from '../../domain/selectors/editorialTiming';
 import { editorialClock } from '../../domain/selectors/editorialClock';
 import { mapProjectTime } from '../../domain/selectors/projectTime';
@@ -15,7 +16,7 @@ import {
 } from '../../shared/asset-preview-audio-api';
 
 export interface ProductPreviewAudioSelection {
-  clip: CompositionAudioOccurrence;
+  clip: EditorialMixClip;
   asset: AudioAsset;
   dialogue?: Dialogue;
 }
@@ -29,7 +30,7 @@ export interface EditorAudioClipSamples {
   stop(): void;
 }
 
-function selectionFor(project: Project, clip: CompositionAudioOccurrence): ProductPreviewAudioSelection | null {
+function selectionFor(project: Project, clip: EditorialMixClip): ProductPreviewAudioSelection | null {
   const asset = project.assets.find((candidate) => candidate.id === clip.assetId);
   if (!asset || asset.kind !== 'audio' || asset.durationMs === undefined || !asset.sha256 ||
       (asset.mimeType !== 'audio/mpeg' && asset.mimeType !== 'audio/wav')) return null;
@@ -605,7 +606,7 @@ export class ProductPreviewAudioTransport {
           voice = undefined;
         }
       }
-      if (voice?.gain) voice.gain.gain.value = audioClipGain(item.selection.clip.volume) * (snapshot.volume ?? 1);
+      if (voice?.gain) voice.gain.gain.value = audioClipGain(item.selection.clip.volume) * gainEnvelopeAt(item.selection.clip.gainEnvelope, position) * (snapshot.volume ?? 1);
       if (!voice) {
         voice = {
           ...item,
@@ -834,7 +835,7 @@ export class ProductPreviewAudioTransport {
       this.removeIdleRecord(record);
       source.buffer = buffer;
       if (playbackRate * clipRate !== 1) source.playbackRate.value = playbackRate * clipRate;
-      gain.gain.value = audioClipGain(voice.selection.clip.volume) * (snapshot.volume ?? 1);
+      gain.gain.value = audioClipGain(voice.selection.clip.volume) * gainEnvelopeAt(voice.selection.clip.gainEnvelope, deltaMs > 0 ? voice.clipStartMasterMs : position) * (snapshot.volume ?? 1);
       source.connect(gain);
       gain.connect(context.destination);
       voice.startedAt = scheduledAt;
@@ -1841,6 +1842,17 @@ export class ProductPreviewAudioTransport {
       return this.splitLongWaveVoices(plan, input, position, horizon, freezeWaveStreamDecisions);
     }
 
+    const mix = editorialMixClips(input.project);
+    const owner = input.project.shots[0];
+    if (mix && owner) {
+      for (const clip of mix) {
+        if (clip.endMs <= position || clip.startMs >= horizon) continue;
+        const selection = selectionFor(input.project, clip);
+        if (selection) plan.push({ selection, shot: owner, shotStartMs: 0, clipStartMasterMs: clip.startMs,
+          clipEndMasterMs: clip.endMs, priority: clip.startMs <= position ? CURRENT_PLAYBACK_PRIORITY : PREFETCH_PRIORITY });
+      }
+      return this.splitLongWaveVoices(plan, input, position, horizon, freezeWaveStreamDecisions);
+    }
     for (const span of editorialClock(input.project).spans) {
       const shot = span.shot, shotStartMs = span.startMs;
       if (span.startMs >= horizon || span.endMs <= position) continue;
@@ -2071,7 +2083,7 @@ export class ProductPreviewAudioTransport {
   private voiceKey(item: PlannedVoice, range: 'project' | 'shot'): string {
     const { clip } = item.selection;
     return [range, item.shot.id, clip.id, item.selection.asset.id, item.selection.asset.sha256,
-      clip.startMs, clip.endMs, clip.offsetMs, clip.volume, clip.playbackRate, clip.reverse, clip.sourceEndMs].join('\u0000');
+      clip.startMs, clip.endMs, clip.offsetMs, clip.volume, clip.playbackRate, clip.reverse, clip.sourceEndMs, JSON.stringify(clip.gainEnvelope)].join('\u0000');
   }
 
   private assetKey(selection: ProductPreviewAudioSelection, input: ProjectAudioAssetContext): string {

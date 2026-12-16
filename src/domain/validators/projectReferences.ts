@@ -536,6 +536,13 @@ export function validateProjectReferences(
           addIssue(context, [...path, 'occurrences', occurrence], '引用超出源镜头或演法不存在。');
         if (!shot && validateCatalogs) addIssue(context, [...path, 'occurrences', occurrence], '引用的源镜头不存在。');
       });
+      validateUniqueIds(sequence.audioMix?.clips ?? [], [...path, 'audioMix', 'clips'], context);
+      sequence.audioMix?.clips?.forEach((clip, i) => {
+        const asset = assets.get(clip.assetId);
+        if (asset?.kind !== 'audio' || asset.durationMs !== undefined && clip.offsetMs + clip.endMs - clip.startMs > asset.durationMs)
+          addIssue(context, [...path, 'audioMix', 'clips', i], '跨镜头音轨的素材不存在或没有足够声音。');
+        if (clip.endMs > length) addIssue(context, [...path, 'audioMix', 'clips', i, 'endMs'], '跨镜头音轨超出作品时钟。');
+      });
       if (sequence.range && sequence.range.endMs > length) addIssue(context, [...path, 'range'], '作品选区超出序列。');
       sequence.markers?.forEach((marker, i) => {
         const span = marker.occurrenceId ? spanByOccurrence.get(marker.occurrenceId) : undefined;

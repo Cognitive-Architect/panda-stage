@@ -1,3 +1,4 @@
+import { EditorialMixerPanel } from './EditorialMixerPanel';
 import { useContext, useState } from 'react';
 import { mapProjectTime } from '../../../domain/selectors/projectTime';
 import { editorialClock, editorialSequence, editorialView } from '../../../domain/selectors/editorialClock';
@@ -87,6 +88,11 @@ export function EditorialSequencePanel({ snapshot, disabled }: { snapshot: Edito
                 <option value="left">从左到右</option><option value="right">从右到左</option>
               </select></label>}
             </>}
+            <label>对白前置／延后（毫秒）<input type="number" min={-20000} max={20000}
+              key={row.dialogueOffsetMs ?? 0} defaultValue={row.dialogueOffsetMs ?? 0} onBlur={event => {
+                const offset = Number(event.target.value);
+                if (offset !== (row.dialogueOffsetMs ?? 0)) change({ dialogueOffsetMs: offset });
+              }} /></label>
             <label>演法<select value={row.takeId ?? ''} onChange={event => change({ takeId: event.target.value || undefined })}>
               <option value="">镜头当前演法</option>
               {project.shotTakes?.find(set => set.shotId === row.shotId)?.takes.map(take => <option value={take.id} key={take.id}>{take.name}</option>)}
@@ -97,6 +103,8 @@ export function EditorialSequencePanel({ snapshot, disabled }: { snapshot: Edito
               active.occurrences.filter(item => item.id !== row.id)), '移除引用')}>移除引用</button>
           </li>;
         })}</ol>
+        <EditorialMixerPanel key={active.id} project={project} sequence={active} durationMs={clock.durationMs}
+          save={audioMix => catchEdit(model => saveEditorialSequence(model, { ...active, audioMix }), '编辑作品混音')} />
         <p>作品时长 {clock.durationMs}ms{active.range && ` · 选区 ${active.range.startMs}–${active.range.endMs}ms`}</p>
         <label>作品时间（毫秒）<input type="number" min={0} max={clock.durationMs} value={position} onChange={event => setPosition(event.target.value)} /></label>
         <button type="button" disabled={!active.occurrences.length} onClick={() => {

@@ -1,3 +1,4 @@
+import { EditorialAudioMixSchema } from '../domain/models/editorialAudioMix';
 import { EditorialOccurrenceSchema, EditorialSequenceSchema } from '../domain/models/editorialSequence';
 import { ShotStoryboardSchema } from '../domain/models/shotStoryboard';
 import { DirectorStyleSchema, ScriptDirectionSchema } from '../domain/models/directorStyle';
@@ -890,6 +891,10 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
       operationId: z.uuid(), commit: z.boolean().default(false) }),
     z.strictObject({ kind: z.literal('merge'), expectedRevision: TimeMsSchema, operationId: z.uuid(), commit: z.boolean().default(false) }),
     z.strictObject({ kind: z.literal('list') }),
+  ]) }),
+  z.strictObject({ name: z.literal('editorial.mix'), ...Scene, action: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('inspect'), sequenceId: z.uuid(), atMs: TimeMsSchema.optional() }),
+    z.strictObject({ kind: z.literal('save'), sequenceId: z.uuid(), expectedRevision: TimeMsSchema, mix: EditorialAudioMixSchema }),
   ]) }),
   z.strictObject({ name: z.literal('editorial.sequence'), ...Scene, action: z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('inspect'), sequenceId: z.uuid().optional() }),

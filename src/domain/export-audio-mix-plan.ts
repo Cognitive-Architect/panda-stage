@@ -32,6 +32,7 @@ export function buildExportAudioMixPlan(
         endMs,
         sourceOffsetMs: audioClipSourceTimeMs(clip, startMs),
         volume: audioClipGain(clip.volume),
+    ...(clip.gainEnvelope ? { gainEnvelope: clip.gainEnvelope } : {}),
       },
     ];
   });
@@ -59,6 +60,7 @@ export function buildFormalExportAudioMixPlan(
     endMs: clip.endMs,
     sourceOffsetMs: audioClipSourceTimeMs(clip, clip.startMs),
     volume: audioClipGain(clip.volume),
+    ...(clip.gainEnvelope ? { gainEnvelope: clip.gainEnvelope } : {}),
     ...(clip.playbackRate ? { playbackRate: clip.playbackRate } : {}),
     ...(clip.reverse ? { reverse: clip.reverse } : {}),
     ...(clip.sourceEndMs !== undefined ? { sourceEndMs: clip.sourceEndMs } : {}),

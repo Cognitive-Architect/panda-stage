@@ -1,3 +1,4 @@
+import { EditorialAudioMixSchema } from './editorialAudioMix';
 import { z } from 'zod';
 import { IdSchema, NameSchema } from './common';
 
@@ -16,6 +17,7 @@ export const EditorialOccurrenceSchema = z.strictObject({
   sourceInMs: Time, sourceOutMs: Time,
   rate: z.number().finite().min(0.125).max(8).optional(), reverse: z.literal(true).optional(),
   transitionIn: EditorialTransitionSchema.optional(),
+  dialogueOffsetMs: z.number().int().min(-20_000).max(20_000).optional(),
 }).refine(row => row.sourceOutMs > row.sourceInMs, '引用需要正时长。');
 export const EditorialMarkerSchema = z.strictObject({ id: IdSchema, timeMs: Time, label: NameSchema,
   occurrenceId: IdSchema.optional(),
@@ -25,6 +27,7 @@ export const EditorialSequenceSchema = z.strictObject({
   occurrences: z.array(EditorialOccurrenceSchema).max(2048),
   markers: z.array(EditorialMarkerSchema).max(512).optional(),
   range: EditorialRangeSchema.optional(),
+  audioMix: EditorialAudioMixSchema.optional(),
 });
 export type EditorialSequence = z.infer<typeof EditorialSequenceSchema>;
 export type EditorialOccurrence = z.infer<typeof EditorialOccurrenceSchema>;

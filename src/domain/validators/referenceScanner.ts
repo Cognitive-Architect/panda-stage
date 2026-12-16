@@ -20,6 +20,7 @@ export type AssetReferenceKind =
   | 'shot-background'
   | 'shot-layer'
   | 'shot-storyboard'
+  | 'editorial-audio'
   | 'shot-clip-visual'
   | 'shot-template-background'
   | 'shot-template-layer'
@@ -486,6 +487,10 @@ function visitAssetReferences(project: Project, register: RegisterReference, onl
     for (const [ids, reference] of cached.edges) register(ids, reference);
   });
 
+  project.editorialSequences?.forEach((sequence, i) => sequence.audioMix?.clips?.forEach((clip, j) => {
+    add(clip.assetId, { kind: 'editorial-audio', path: `editorialSequences[${i}].audioMix.clips[${j}].assetId`,
+      label: `序列“${sequence.name}”的跨镜头音轨“${clip.name}”` });
+  }));
   project.shotTemplates?.forEach((template, templateIndex) => {
     const snapshot = template.snapshot;
     scanPartAttachments(snapshot.timelineEvents, `shotTemplates[${templateIndex}].snapshot`, `镜头模板“${template.name}”`);

@@ -1,3 +1,4 @@
+import { editorialSequence } from '../../domain/selectors/editorialClock';
 import { createHash, randomUUID } from 'node:crypto';
 import type { Project } from '../../domain/models';
 import type { FrozenExportInput } from './ExportPreparationService';
@@ -60,6 +61,13 @@ export function visualManifest(candidate: FrozenExportInput['candidate'], shots:
   Reflect.deleteProperty(catalog, 'shots');
   Reflect.deleteProperty(catalog, 'shotTakes');
   Reflect.deleteProperty(catalog, 'shotFinals');
+  Reflect.deleteProperty(catalog, 'shotSplitReceipts');
+  Reflect.deleteProperty(catalog, 'editorialSequences');
+  const sequence = editorialSequence(project);
+  const visualSequence = sequence ? { id: sequence.id, occurrences: sequence.occurrences.map(row => ({
+    id: row.id, shotId: row.shotId, takeId: row.takeId, sourceInMs: row.sourceInMs, sourceOutMs: row.sourceOutMs,
+    rate: row.rate, reverse: row.reverse, transitionIn: row.transitionIn,
+  })), range: candidate.scope?.kind === 'sequence' && candidate.scope.selectedRange ? sequence.range : undefined } : undefined;
   Reflect.deleteProperty(catalog, 'updatedAt');
   Reflect.deleteProperty(catalog, 'name');
   // Voice timing, silence analysis and the voice asset can affect lips,
@@ -75,7 +83,7 @@ export function visualManifest(candidate: FrozenExportInput['candidate'], shots:
   });
   const hasDialogue = shots.some(shot => shot.dialogues.length > 0);
   const common = digest([
-    'visual-inputs-v4', catalog, candidate.cameraMode, candidate.dialogueSilence,
+    'visual-inputs-v5', catalog, visualSequence, candidate.cameraMode, candidate.dialogueSilence,
     hasDialogue ? fontSession : null,
     assets.filter(asset => asset.kind !== 'audio' || voices.has(asset.id)),
     [...images].sort(([a], [b]) => a.localeCompare(b)),

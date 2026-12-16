@@ -389,3 +389,5 @@ Use `recipe.ensemble.save` for a reusable role-slot recipe and `recipe.ensemble.
 `shot.structure` 用 `split` 和 `merge` 先预览再确认。同一拆分的预览与确认传相同的 `operationId` 与 `expectedRevision`，只有 `commit:true` 写入并产生一笔撤销记录。回执列出每一版受影响的源范围；切点时刻只属于右段。两段未被重新编辑且仍相邻时可按记录合并；有手工改动、定稿、复杂跨点动作或无法无损重定位的轨道时，返回原因和处理建议，不覆盖原作。
 
 单次引用还可以设 `rate`、`reverse:true`、`transitionIn:{kind,durationMs,direction?}`。相邻引用按作品钟重叠，输入 4 秒加 4 秒、叠化 1 秒只输出 7 秒。过渡观察返回前一镜的源时刻；实际能重叠的长度取两边可用素材，当前过渡单独缩短。视频层参与重叠时正式输出会指出限制，改该处硬切或先渲染组合；普通视频引用无需改动。
+
+`editorial.mix` 的 `inspect` 会返回作品时钟上的真实音频出现和可选时点响度，`save` 保存混音总线、跨镜头片段、关键帧、淡入淡出及自动压低配乐设置。给引用设负的 `dialogueOffsetMs` 可前置下一镜对白，正值可让前镜尾音后移；画面位置不变。同一文件的明确重复引用仍各有声音身份。只改配乐的版本可复用画面签名仍相同的已验证帧或画轨，当前未保存稿不能借用该身份。

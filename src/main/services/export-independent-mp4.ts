@@ -114,7 +114,7 @@ export async function planShotSegments(candidate: FrozenExportInput['candidate']
 
 export function supportsIndependentMp4(candidate: FrozenExportInput['candidate'], frameCount: number, allowFrozenDraftReuse = false) {
   const { project, renderSettings: settings } = candidate;
-  return candidate.projectRoot && project.id === candidate.projectId && (candidate.dirtyAtCapture === false || allowFrozenDraftReuse) &&
+  return !project.activeEditorialSequenceId && candidate.projectRoot && project.id === candidate.projectId && (candidate.dirtyAtCapture === false || allowFrozenDraftReuse) &&
     'format' in settings && settings.format === 'mp4' && !('videoBitrateKbps' in settings && settings.videoBitrateKbps !== undefined) &&
     candidate.cameraMode === 'static' && !(settings.width % 2 || settings.height % 2) &&
     frameCount <= settings.fps * 2 * maximumSegments;

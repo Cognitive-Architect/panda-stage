@@ -1,3 +1,4 @@
+import { AudioGainEnvelopeSchema } from '../domain/models/editorialAudioMix';
 import { z } from 'zod';
 
 const AudioClipIdSchema = z.uuid();
@@ -17,6 +18,7 @@ export const ExportAudioClipInputSchema = z
     endMs: MillisecondsSchema,
     offsetMs: MillisecondsSchema,
     volume: GainSchema,
+    gainEnvelope: AudioGainEnvelopeSchema.optional(),
     playbackRate: z.number().finite().positive().optional(),
     reverse: z.literal(true).optional(),
     sourceEndMs: MillisecondsSchema.optional(),
@@ -45,6 +47,7 @@ export const ExportAudioMixPlanClipSchema = z
     endMs: MillisecondsSchema,
     sourceOffsetMs: MillisecondsSchema,
     volume: GainSchema,
+    gainEnvelope: AudioGainEnvelopeSchema.optional(),
     playbackRate: z.number().finite().positive().optional(),
     reverse: z.literal(true).optional(),
     sourceEndMs: MillisecondsSchema.optional(),

@@ -777,9 +777,17 @@ export class FFmpegAdapter {
       outputPath: temporaryOutputPath,
       overwrite: request.overwrite,
     });
+    const filterIndex = args.indexOf('-filter_complex');
+    const expandedFilters = args[filterIndex + 1];
+    const filterScript = filterIndex >= 0 && expandedFilters && expandedFilters.length > 12_000
+      ? `${temporaryOutputPath}.filters` : undefined;
     const startedAt = performance.now();
     let result: ProcessResult;
     try {
+      if (filterScript) {
+        await writeFile(filterScript, expandedFilters!, { flag: 'wx', mode: 0o600 });
+        args.splice(filterIndex, 2, '-filter_complex_script', filterScript);
+      }
       result = await this.runProcess(this.ffmpegPath, args, { signal });
       if (signal?.aborted) {
         throw this.cancelledError(
@@ -826,6 +834,8 @@ export class FFmpegAdapter {
     } catch (error) {
       await this.cleanupTemporaryOutput(temporaryOutputPath, error);
       throw error;
+    } finally {
+      if (filterScript) await rm(filterScript, { force: true }).catch(() => undefined);
     }
 
     return {
@@ -1853,6 +1863,21 @@ export class FFmpegAdapter {
         { length: channels },
         () => clip.startMs,
       ).join('|');
+      const points = clip.gainEnvelope;
+      const gainExpression = points && points.length > 1 ? (() => {
+        const decimal = (value: number) => Number(value.toFixed(6)).toString();
+        const build = (from: number, to: number): string => {
+          if (from + 1 >= to) {
+            const a = points[from]!, b = points[to]!;
+            const start = a.timeMs / 1000, width = (b.timeMs - a.timeMs) / 1000;
+            return a.gain === b.gain || width <= 0 ? decimal(a.gain)
+              : `(${decimal(a.gain)}+(${decimal(b.gain - a.gain)})*clip((t-${decimal(start)})/${decimal(width)},0,1))`;
+          }
+          const split = (from + to) >>> 1;
+          return `if(lt(t,${decimal(points[split]!.timeMs / 1000)}),${build(from, split)},${build(split, to)})`;
+        };
+        return `volume='${clip.volume}*(${build(0, points.length - 1)})':eval=frame`;
+      })() : `volume=${clip.volume * (points?.[0]?.gain ?? 1)}`;
       if (clip.sourceEndMs !== undefined || clip.reverse || clip.playbackRate) {
         const rate = clip.playbackRate ?? 1;
         const sampleRate = Math.round(rate * 48000);
@@ -1862,9 +1887,9 @@ export class FFmpegAdapter {
           : clip.sourceEndMs - clip.sourceOffsetMs;
         return `[${inputIndex}:a:0]atrim=start=${this.seconds(clip.sourceOffsetMs)}:duration=${this.seconds(duration)},asetpts=PTS-STARTPTS`
           + (clip.reverse ? ',areverse,asetpts=PTS-STARTPTS' : '') + rateFilter
-          + `,atrim=duration=${this.seconds(clipDurationMs)},volume=${clip.volume},aresample=48000,adelay=${channelDelays},apad=whole_len=${durationSamples}[clip_${index}]`;
+          + `,atrim=duration=${this.seconds(clipDurationMs)},${gainExpression},aresample=48000,adelay=${channelDelays},apad=whole_len=${durationSamples}[clip_${index}]`;
       }
-      return `[${inputIndex}:a:0]atrim=start=${this.seconds(clip.sourceOffsetMs)}:duration=${this.seconds(clipDurationMs)},asetpts=PTS-STARTPTS,volume=${clip.volume},aresample=48000,adelay=${channelDelays},apad=whole_len=${durationSamples}[clip_${index}]`;
+      return `[${inputIndex}:a:0]atrim=start=${this.seconds(clip.sourceOffsetMs)}:duration=${this.seconds(clipDurationMs)},asetpts=PTS-STARTPTS,${gainExpression},aresample=48000,adelay=${channelDelays},apad=whole_len=${durationSamples}[clip_${index}]`;
     });
     const mixedInputs = request.audioInputs
       .map((_, index) => `[clip_${index}]`)

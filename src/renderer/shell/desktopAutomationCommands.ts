@@ -1,3 +1,4 @@
+import { editorialMixClips, gainEnvelopeAt } from '../../domain/selectors/editorialMix';
 import { planShotMerge, planShotSplit } from '../../domain/services/ShotStructureService';
 import { editorialClock, editorialSequence, editorialView } from '../../domain/selectors/editorialClock';
 import { mapProjectTime } from '../../domain/selectors/projectTime';
@@ -623,6 +624,21 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       const committed = action.commit && project !== current.project;
       if (committed) editorProjectStore.editProject(() => project, action.kind === 'split' ? '拆分镜头与剪辑引用' : '合并镜头与剪辑引用');
       return outcome(current.revision, { ...result, committed });
+    }
+    if (command.name === 'editorial.mix') {
+      const { action } = command, project = current.project;
+      const sequence = editorialSequence(project, action.sequenceId);
+      if (!sequence) return fail('INVALID_REQUEST', '找不到要混音的作品序列。');
+      if (action.kind === 'inspect') {
+        const view = editorialView(project, sequence.id), at = action.atMs;
+        return outcome(current.revision, { mix: sequence.audioMix, clips: editorialMixClips(view)?.slice(0, 128).map(clip => ({
+          id: clip.id, assetId: clip.assetId, role: clip.role, startMs: clip.startMs, endMs: clip.endMs,
+          ...(at === undefined ? {} : { playing: clip.startMs <= at && at < clip.endMs, gain: clip.volume * gainEnvelopeAt(clip.gainEnvelope, at) }),
+        })) });
+      }
+      if (action.expectedRevision !== current.revision) return fail('REVISION_CONFLICT', 'Project changed. Read its revision again.');
+      editorProjectStore.editProject(() => saveEditorialSequence(project, { ...sequence, audioMix: action.mix }), '编辑作品混音');
+      return outcome(current.revision, { sequenceId: sequence.id });
     }
     if (command.name === 'editorial.sequence') {
       const { action } = command, project = current.project;
