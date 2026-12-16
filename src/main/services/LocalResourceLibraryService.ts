@@ -49,18 +49,26 @@ export class LocalResourceLibraryService {
     private readonly now: () => Date = () => new Date(),
     private readonly preferencesRoot?: string) {}
 
+  private async preferencesDirectory(name: 'resource-library-location-v1' | 'resource-library-projects-v1', create: boolean) {
+    if (!this.preferencesRoot) return null;
+    // User data may be reached through a Windows short path or a relocated parent.
+    // Check children against the canonical parent, still rejecting redirected children.
+    const parent = await realpath(this.preferencesRoot);
+    const directory = path.join(parent, name);
+    await assertRealDirectory(directory, parent, create);
+    return directory;
+  }
+
   async rememberDirectory(directory: string) {
-    if (!this.preferencesRoot) return;
-    const root = path.join(this.preferencesRoot, 'resource-library-location-v1');
-    await assertRealDirectory(root, this.preferencesRoot, true);
+    const root = await this.preferencesDirectory('resource-library-location-v1', true);
+    if (!root) return;
     await this.fileSystem.writeProjectFileAtomically(root, JSON.stringify({ directory: await realpath(directory) }));
   }
 
   async knownDirectory(): Promise<string | null> {
-    if (!this.preferencesRoot) return null;
-    const root = path.join(this.preferencesRoot, 'resource-library-location-v1');
     try {
-      await assertRealDirectory(root, this.preferencesRoot, false);
+      const root = await this.preferencesDirectory('resource-library-location-v1', false);
+      if (!root) return null;
       const info = await lstat(this.fileSystem.projectFilePath(root));
       if (!info.isFile() || info.isSymbolicLink()) return null;
       const parsed = z.strictObject({ directory: z.string().min(1) }).parse(JSON.parse(await this.fileSystem.readProjectFile(root)));
@@ -71,9 +79,8 @@ export class LocalResourceLibraryService {
   }
 
   private async projectRegistry(entryId: string, create: boolean) {
-    if (!this.preferencesRoot) return null;
-    const registry = path.join(this.preferencesRoot, 'resource-library-projects-v1');
-    await assertRealDirectory(registry, this.preferencesRoot, create);
+    const registry = await this.preferencesDirectory('resource-library-projects-v1', create);
+    if (!registry) return null;
     const root = path.join(registry, z.uuid().parse(entryId));
     await assertRealDirectory(root, registry, create);
     return root;

@@ -82,12 +82,18 @@ it('discovers a live session and describes real commands without a project or re
     });
     const filtered = await run('capabilities', JSON.stringify({ prefix: 'script.', availability: 'blocked', limit: 1 }));
     expect(filtered).toMatchObject({ ok: true, data: {
-      total: 2, nextOffset: 1, commands: [{ availability: { status: 'blocked', reason: 'EDITOR_UNAVAILABLE' } }],
+      total: 7, nextOffset: 1, commands: [{ availability: { status: 'blocked', reason: 'EDITOR_UNAVAILABLE' } }],
     } });
     expect(filtered.data).not.toHaveProperty('cliFlaBatch');
-    const second = await run('capabilities', JSON.stringify({ prefix: 'script.', availability: 'blocked', limit: 1, offset: filtered.data.nextOffset }));
-    expect(second).toMatchObject({ ok: true, data: { total: 2, nextOffset: null, commands: [expect.any(Object)] } });
-    expect([filtered.data.commands[0].name, second.data.commands[0].name].sort()).toEqual(['script.apply', 'script.plan']);
+    const remaining = await run('capabilities', JSON.stringify({ prefix: 'script.', availability: 'blocked', limit: 6, offset: filtered.data.nextOffset }));
+    expect(remaining).toMatchObject({ ok: true, data: { total: 7, nextOffset: null } });
+    expect(remaining.data.commands).toHaveLength(6);
+    const scriptCommands = [...filtered.data.commands, ...remaining.data.commands];
+    expect(scriptCommands.map(({ name }) => name).sort()).toEqual([
+      'script.apply', 'script.plan', 'script.rework.list', 'script.rework.withdraw',
+      'script.rework.withdraw.preview', 'script.style.list', 'script.style.save',
+    ]);
+    expect(scriptCommands.every(command => command.availability.status === 'blocked')).toBe(true);
     const planning = await run('capabilities', JSON.stringify({ prefix: 'script.', category: 'plan' }));
     expect(planning).toMatchObject({ ok: true, data: { total: 1, commands: [{ name: 'script.plan' }] } });
     for (const name of ['project.create', 'batch', 'script.apply']) {

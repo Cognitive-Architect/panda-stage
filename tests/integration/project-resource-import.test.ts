@@ -9,8 +9,10 @@ import {
   mkdtemp,
   readdir,
   readFile,
+  realpath,
   rename,
   rm,
+  symlink,
   writeFile,
 } from 'node:fs/promises';
 import os from 'node:os';
@@ -604,6 +606,30 @@ describe('ProjectResourceImportService integration', () => {
     await expect(runLibraryOperation(access, libraryDirectory, { kind: 'sync-installation', installationId: soundBinding!.id }, scope))
       .rejects.toThrow(/本地有修改/);
     expect(await readFile(sourceFile, 'utf8')).toBe(original);
+  });
+
+  it('uses the canonical preferences parent without trusting redirected library children', async () => {
+    const dir = await makeTempDir('panda-library-preferences-');
+    const stable = path.join(dir, 'preferences');
+    const alias = path.join(dir, 'preferences-alias');
+    const catalog = path.join(dir, 'catalog');
+    await mkdir(stable);
+    await mkdir(catalog);
+    await symlink(stable, alias, 'junction');
+    const library = new LocalResourceLibraryService(new ProjectService(), undefined, undefined, undefined, alias);
+    await library.rememberDirectory(catalog);
+    expect(await library.knownDirectory()).toBe(await realpath(catalog));
+    const entryId = randomUUID();
+    await library.rememberProject(entryId, catalog);
+    const registry = path.join(stable, 'resource-library-projects-v1');
+    expect(JSON.parse(await readFile(path.join(registry, entryId, 'project.json'), 'utf8'))).toEqual([await realpath(catalog)]);
+
+    const outside = path.join(dir, 'outside');
+    await mkdir(outside);
+    const otherId = randomUUID();
+    await symlink(outside, path.join(registry, otherId), 'junction');
+    await expect(library.rememberProject(otherId, catalog)).rejects.toThrow(/不是可信的本地目录/);
+    expect(await readdir(outside)).toEqual([]);
   });
 
   it('syncs a following actor in place and keeps frozen and independent projects offline-safe', async () => {

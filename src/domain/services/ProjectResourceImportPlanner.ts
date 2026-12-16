@@ -422,11 +422,12 @@ function alternateShotTakes(project: Project, shot: Shot) {
   }) ?? [];
 }
 
-const dialogueEditor = new DialogueService();
 type WholeShotOverrides = Pick<ProjectResourceImportSelection, 'actorOverrides' | 'dialogueOverrides'>;
 
 function applyWholeShotOverrides(project: Project, source: Shot, options?: WholeShotOverrides): Shot {
   if (!options?.actorOverrides?.length && !options?.dialogueOverrides?.length) return source;
+  // DialogueService's domain dependencies can load this planner before the class initializes.
+  const dialogueEditor = new DialogueService();
   let working = project;
   const currentShot = () => working.shots.find(shot => shot.id === source.id)!;
   const replace = (shot: Shot) => { working = { ...working, shots: working.shots.map(item => item.id === source.id ? shot : item) }; };
