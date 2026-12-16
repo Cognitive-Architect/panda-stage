@@ -115,6 +115,7 @@ it('uses the native frame and clock for a definition and the sound and playback 
   const { projectCompositionExport } = await import('../../src/shared/composition-export');
   const { setCompositionCrop, setCompositionTiming } = await import('../../src/domain/services/CompositionService');
   const { resolveExportScope } = await import('../../src/shared/export-types');
+  const { saveEditorialSequence } = await import('../../src/domain/services/EditorialSequenceService');
   const { sampleCompositionSource } = await import('../../src/domain/composition-source-time');
   const raw = buildProject();
   const clipId = randomUUID(), otherClipId = randomUUID(), wave = randomUUID();
@@ -128,10 +129,20 @@ it('uses the native frame and clock for a definition and the sound and playback 
   });
   const sealed = sealComposition(fixture, IDS.shot, { name: 'Native performance', layerIds: [IDS.layerChar], audioClipIds: [clipId] });
   const cropped = setCompositionCrop(sealed.project, sealed.definition.id, { x: 10, y: 12, width: 640, height: 480 });
-  const timed = setCompositionTiming(cropped, IDS.shot, sealed.instance.id, { startMs: 200, firstFrame: 0, endFrameExclusive: 24,
+  const localTiming = setCompositionTiming(cropped, IDS.shot, sealed.instance.id, { startMs: 200, firstFrame: 0, endFrameExclusive: 24,
     rate: 2, reverse: true, loop: false, endBehavior: 'release' });
+  const secondShot = { ...localTiming.shots[0]!, id: randomUUID(), layers: [], audioClips: [], backgroundLayerId: null };
+  const sequenceId = randomUUID();
+  const timed = saveEditorialSequence({ ...localTiming, shots: [...localTiming.shots, secondShot] }, {
+    id: sequenceId, name: '完整序列', occurrences: [localTiming.shots[0]!, secondShot].map(shot => ({
+      id: randomUUID(), shotId: shot.id, sourceInMs: 0, sourceOutMs: shot.durationMs,
+    })),
+  });
   const definition = projectCompositionExport(timed, { kind: 'definition', compositionId: sealed.definition.id });
   const instance = projectCompositionExport(timed, { kind: 'instance', shotId: IDS.shot, layerId: sealed.instance.id });
+  expect(definition.project.editorialSequences).toBeUndefined();
+  expect(instance.project.editorialSequences).toBeUndefined();
+  expect(timed.editorialSequences?.[0]?.occurrences.map(row => row.shotId)).toEqual([IDS.shot, secondShot.id]);
   expect(definition.stageSize).toEqual({ width: 640, height: 480 });
   expect(instance.stageSize).toBeUndefined();
   expect(resolveExportScope(definition.project, definition.scope).durationMs).toBe(sealed.definition.content.durationMs);

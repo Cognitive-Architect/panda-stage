@@ -51,3 +51,53 @@ it('chooses a directory, publishes explicitly, and hands the selected version to
     vi.unstubAllGlobals();
   }
 });
+
+it('discards a delayed purge preview after deselection and requires a named confirmation for a fresh one', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const entry = { id: entryId, kind: 'character' as const, name: '邮差', category: '演员', tags: [],
+    favorite: false, retired: true, sourceProjectId: IDS.project, definitionId: IDS.character,
+    versions: [{ id: version, publishedAt: '2026-12-16T15:15:00.000Z' }] };
+  const plan = { status: 'purge-plan' as const, plan: { entryId, versionId: version, retired: true,
+    knownProjectCount: 1, unavailableProjectCount: 0, registryAvailable: true, activeSelection: false,
+    canPurge: true, references: [] } };
+  let complete: (value: ResourceLibraryNativeResponse) => void = () => undefined;
+  const delayed = new Promise<ResourceLibraryNativeResponse>(resolve => { complete = resolve; });
+  let checks = 0;
+  const submit = vi.fn<(request: ResourceLibraryNativeRequest) => Promise<ResourceLibraryNativeResponse>>(async request => {
+    if (request.kind === 'resume') return { status: 'catalog', directoryName: 'Library', libraryToken: token, entries: [entry] };
+    if (request.kind === 'purge-plan') return ++checks === 1 ? delayed : plan;
+    if (request.kind === 'purge') return { status: 'purged', entryId, entry: null, residual: false };
+    return { status: 'error', message: 'Unexpected request in test.' };
+  });
+  vi.stubGlobal('pandaStage', { projectResourceImport: { library: submit } });
+  editorProjectStore.open('D:/actor.pandastage', buildProject());
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  const button = (label: string) => Array.from(document.querySelectorAll('button')).find(item => item.textContent?.trim() === label);
+  const retired = () => Array.from(document.querySelectorAll('label')).find(label => label.textContent === '显示退役')!
+    .querySelector('input')!;
+  try {
+    await act(async () => root.render(createElement(LocalResourceLibraryDialog, {
+      snapshot: editorProjectStore.getSnapshot()!, onClose: vi.fn(), onSelect: vi.fn(),
+    })));
+    await act(async () => retired().click());
+    await act(async () => button('邮差（已退役）')!.click());
+    await act(async () => button('检查永久清理')!.click());
+    await act(async () => retired().click());
+    await act(async () => complete(plan));
+    expect(button('确认永久删除此版本')).toBeUndefined();
+    await act(async () => retired().click());
+    await act(async () => button('邮差（已退役）')!.click());
+    await act(async () => button('检查永久清理')!.click());
+    await act(async () => button('确认永久删除此版本')!.click());
+    expect(document.body.textContent).toContain('永久删除「邮差」第 1 版');
+    expect(submit.mock.calls.some(([request]) => request.kind === 'purge')).toBe(false);
+    await act(async () => button('永久删除')!.click());
+    expect(submit).toHaveBeenLastCalledWith({ kind: 'purge', libraryToken: token, entryId, versionId: version, confirmPermanent: true });
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    editorProjectStore.clear();
+    vi.unstubAllGlobals();
+  }
+});

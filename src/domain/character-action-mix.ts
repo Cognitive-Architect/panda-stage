@@ -92,7 +92,7 @@ export function characterActionMaskBoneIds(
   mask: CharacterActionChannelMask | undefined,
   character: AdaptivePartsCharacter,
 ): ReadonlySet<string> | null {
-  if (mask?.boneIds === undefined) return mask?.partIds !== undefined && mask.includeBoneDescendants === false ? new Set() : null;
+  if (mask?.boneIds === undefined) return mask?.partIds !== undefined ? new Set() : null;
   const bones = character.bones ?? [];
   const known = new Set(bones.map((bone) => bone.id));
   const descendants = new Map<string, string[]>();

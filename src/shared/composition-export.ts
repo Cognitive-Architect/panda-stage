@@ -58,6 +58,6 @@ export function projectCompositionExport(project: Project, choice: CompositionEx
     scope = { kind: 'range', startMs, endMs };
   }
   const snapshot = ProjectSchema.parse({ ...project, shots: [shot], shotFinals: undefined, shotTakes: undefined,
-    libraryInstallations: undefined, genesisScriptSources: undefined });
+    libraryInstallations: undefined, genesisScriptSources: undefined, editorialSequences: undefined, activeEditorialSequenceId: undefined });
   return { project: snapshot, scope, shotId: shot.id, stageSize };
 }

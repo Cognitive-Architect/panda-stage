@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
 import { createPortal } from 'react-dom';
 import type { ResourceLibraryEntry, ResourceLibraryNativeRequest, ResourceLibraryNativeResponse, ResourceLibraryResourceKind } from '../../../shared/resource-library-api';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
@@ -6,9 +6,14 @@ import { editNativeLibraryMode, nativeLibraryDefinitions } from '../../../domain
 import { nativeActorResources } from '../../../domain/services/ProjectActorResourceTransfer';
 import { setResourceLibraryCharacterMode } from '../../../domain/services/ResourceLibraryCharacterSync';
 import type { ResourceLibraryMode } from '../../../domain/models/importProvenance';
-import { Button } from '../../ui';
+import { Button, useConfirmDialog } from '../../ui';
 import { trapDialogTabKey } from '../../ui/dialogFocus';
 import type { ProjectResourceImportSessionState } from './ProjectResourceImportDialog';
+
+type PurgePlan = Extract<ResourceLibraryNativeResponse, { status: 'purge-plan' }>['plan'];
+type PurgeTarget = { libraryToken: string; entryId: string; versionId: string; name: string; versionNumber: number };
+const samePurgeTarget = (a: PurgeTarget | undefined, b: PurgeTarget | undefined) =>
+  !!a && !!b && a.libraryToken === b.libraryToken && a.entryId === b.entryId && a.versionId === b.versionId;
 
 type Catalog = { libraryToken: string; directoryName: string; entries: ResourceLibraryEntry[] };
 
@@ -33,7 +38,14 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
   const [category, setCategory] = useState('');
   const [tag, setTag] = useState('');
   const [showRetired, setShowRetired] = useState(false);
-  const [purgePlan, setPurgePlan] = useState<Extract<ResourceLibraryNativeResponse, { status: 'purge-plan' }>['plan']>();
+  const [checkedPurge, setCheckedPurge] = useState<{ plan: PurgePlan; target: PurgeTarget }>();
+  const { requestConfirm, confirmDialog } = useConfirmDialog();
+  const purgeGeneration = useRef(0);
+  const purgeSelection = useRef<PurgeTarget | undefined>(undefined);
+  const invalidatePurge = () => {
+    purgeGeneration.current += 1;
+    setCheckedPurge(undefined);
+  };
   const [notice, setNotice] = useState('');
   const [favoriteOnly, setFavoriteOnly] = useState(false);
   const [characterId, setCharacterId] = useState(snapshot.project.characters[0]?.id ?? '');
@@ -73,6 +85,12 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
   const entries = catalog?.entries.filter(item =>
     (!typeFilter || item.kind === typeFilter) && (showRetired || !item.retired) && (!query || [item.name, item.category, ...item.tags].some(value => value.normalize('NFKC').toLowerCase().includes(query))) &&
     (!category || item.category === category) && (!tag || item.tags.includes(tag)) && (!favoriteOnly || item.favorite)) ?? [];
+  const visibleVersion = entry?.versions.findIndex(version => version.id === (versionId || entry.versions.at(-1)?.id)) ?? -1;
+  const purgeTarget = catalog && entry?.retired && entries.some(item => item.id === entry.id) && visibleVersion >= 0
+    ? { libraryToken: catalog.libraryToken, entryId: entry.id, versionId: entry.versions[visibleVersion]!.id,
+      name: entry.name, versionNumber: visibleVersion + 1 } : undefined;
+  useLayoutEffect(() => { purgeSelection.current = purgeTarget; });
+  const purgePlan = samePurgeTarget(checkedPurge?.target, purgeTarget) ? checkedPurge?.plan : undefined;
   const isCurrent = () => alive.current && editorProjectStore.getProjectInstanceId() === currentInstance &&
     editorProjectStore.getSnapshot()?.project.id === snapshot.project.id;
   const scope = () => {
@@ -100,7 +118,7 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
     const api = window.pandaStage.projectResourceImport.library;
     if (!api || busy || !isCurrent()) return;
     setBusy(true);
-    setPurgePlan(undefined);
+    setCheckedPurge(undefined);
     setInstallation(undefined);
     setNotice('');
     setSyncResult(undefined);
@@ -108,6 +126,10 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
     setError('');
     try {
       const request = build();
+      const generation = purgeGeneration.current;
+      const target = request.kind === 'purge-plan' ? purgeSelection.current : undefined;
+      if (request.kind === 'purge-plan' && (!target || request.libraryToken !== target.libraryToken ||
+          request.entryId !== target.entryId || request.versionId !== target.versionId)) return;
       const response = await api(request);
       if (!isCurrent()) return;
       if (response.status === 'error') setError(response.message);
@@ -134,7 +156,9 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
         if (response.retired) setNotice('此来源已退役，保持当前版本，不会同步。');
       }
       if (response.status === 'installation') setInstallation(response.installation);
-      if (response.status === 'purge-plan') setPurgePlan(response.plan);
+      if (response.status === 'purge-plan' && target && generation === purgeGeneration.current &&
+          samePurgeTarget(target, purgeSelection.current) && response.plan.entryId === target.entryId &&
+          response.plan.versionId === target.versionId) setCheckedPurge({ plan: response.plan, target });
       if (response.status === 'purged') {
         setCatalog(previous => previous ? { ...previous, entries: previous.entries.flatMap(item =>
           item.id === response.entryId ? response.entry ? [response.entry] : [] : [item]) } : previous);
@@ -159,6 +183,23 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
     } finally {
       if (isCurrent()) setBusy(false);
     }
+  }
+
+  async function confirmPurge() {
+    if (!checkedPurge?.plan.canPurge || busy || !isCurrent() ||
+        !samePurgeTarget(checkedPurge.target, purgeSelection.current)) return;
+    const { target } = checkedPurge;
+    const generation = purgeGeneration.current;
+    const confirmed = await requestConfirm({
+      title: '永久删除资源版本',
+      description: `永久删除「${target.name}」第 ${target.versionNumber} 版的库文件？此操作无法撤销。`,
+      confirmLabel: '永久删除',
+      danger: true,
+    });
+    if (!confirmed || !isCurrent() || generation !== purgeGeneration.current ||
+        !samePurgeTarget(target, purgeSelection.current)) return;
+    await operate(() => ({ kind: 'purge', libraryToken: target.libraryToken, entryId: target.entryId,
+      versionId: target.versionId, confirmPermanent: true }));
   }
 
   const choose = () => void operate(() => ({ kind: 'choose' }));
@@ -221,24 +262,24 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
         <div className="animation-curve-fields">
           <Button disabled={busy} variant="secondary" onClick={choose}>{catalog ? '重新定位目录' : '选择资源库目录'}</Button>
           {catalog && <>
-            <label>搜索<input type="search" value={search} onChange={event => setSearch(event.target.value)} /></label>
-            <label>类型<select value={typeFilter} onChange={event => setTypeFilter(event.target.value)}>
+            <label>搜索<input type="search" value={search} onChange={event => { invalidatePurge(); setSearch(event.target.value); }} /></label>
+            <label>类型<select value={typeFilter} onChange={event => { invalidatePurge(); setTypeFilter(event.target.value); }}>
               <option value="">全部类型</option>
               {(Object.entries(resourceNames) as Array<[ResourceLibraryResourceKind, string]>).map(([kind, name]) =>
                 <option key={kind} value={kind}>{name}</option>)}
             </select></label>
-            <label>分类<select value={category} onChange={event => setCategory(event.target.value)}>
+            <label>分类<select value={category} onChange={event => { invalidatePurge(); setCategory(event.target.value); }}>
               <option value="">全部分类</option>
               {[...new Set(catalog.entries.map(item => item.category).filter(Boolean))].map(value => <option key={value}>{value}</option>)}
             </select></label>
-            <label>标签<select value={tag} onChange={event => setTag(event.target.value)}>
+            <label>标签<select value={tag} onChange={event => { invalidatePurge(); setTag(event.target.value); }}>
               <option value="">全部标签</option>
               {[...new Set(catalog.entries.flatMap(item => item.tags))].map(value => <option key={value}>{value}</option>)}
             </select></label>
-            <label><input type="checkbox" checked={favoriteOnly} onChange={event => setFavoriteOnly(event.target.checked)} />仅收藏</label>
+            <label><input type="checkbox" checked={favoriteOnly} onChange={event => { invalidatePurge(); setFavoriteOnly(event.target.checked); }} />仅收藏</label>
             <label><input type="checkbox" checked={showRetired} onChange={event => {
               setShowRetired(event.target.checked);
-              setPurgePlan(undefined);
+              invalidatePurge();
               if (!event.target.checked && entry?.retired) setSelected('');
             }} />显示退役</label>
           </>}
@@ -247,7 +288,7 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
           <ul aria-label="资源条目">
             {entries.map(item => <li key={item.id}>
               <Button variant="secondary" aria-pressed={selected === item.id} disabled={busy} onClick={() => {
-                setPurgePlan(undefined);
+                invalidatePurge();
                 setImportMode('');
                 setSelected(item.id);
                 setVersionId('');
@@ -258,7 +299,7 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
           </ul>
           {entries.length === 0 && <p>没有匹配的资源。</p>}
           {entry && <div className="animation-curve-fields">
-            <label>版本<select value={versionId || entry.versions.at(-1)?.id} disabled={busy} onChange={event => { setPurgePlan(undefined); setVersionId(event.target.value); }}>
+            <label>版本<select value={versionId || entry.versions.at(-1)?.id} disabled={busy} onChange={event => { invalidatePurge(); setVersionId(event.target.value); }}>
               {entry.versions.map((version, i) => <option key={version.id} value={version.id}>第 {i + 1} 版</option>)}
             </select></label>
             <label>导入关系<select value={importMode || (entry.kind === 'character' ? 'follow' : 'independent')} disabled={busy || !!entry.retired}
@@ -274,8 +315,8 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
               void operate(() => ({ kind: 'edit', libraryToken: catalog.libraryToken,
                 entryId: entry.id, patch: { retired: !entry.retired } }));
             }}>{entry.retired ? '恢复条目' : '退役条目'}</Button>
-            {entry.retired && <Button variant="secondary" disabled={busy} onClick={() => void operate(() => ({
-              kind: 'purge-plan', libraryToken: catalog.libraryToken, entryId: entry.id, versionId: versionId || entry.versions.at(-1)!.id,
+            {purgeTarget && <Button variant="secondary" disabled={busy} onClick={() => void operate(() => ({
+              kind: 'purge-plan', libraryToken: purgeTarget.libraryToken, entryId: purgeTarget.entryId, versionId: purgeTarget.versionId,
             }))}>检查永久清理</Button>}
             <label>名称<input value={editName} maxLength={200} onChange={event => setEditName(event.target.value)} /></label>
             <Button variant="secondary" disabled={busy || !editName.trim() || editName.trim() === entry.name}
@@ -283,14 +324,13 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
                 entryId: entry.id, patch: { name: editName } }))}>保存名称</Button>
           </div>}
           {purgePlan && <section aria-label="永久清理预检">
+            <p>{purgeTarget?.name} · 第 {purgeTarget?.versionNumber} 版</p>
             <p>已核对 {purgePlan.knownProjectCount - purgePlan.unavailableProjectCount} 个已登记的工程。其他设备和未登记工程不在检查范围内。</p>
             {purgePlan.activeSelection && <p>此版本还有未结束的预览，未允许清理。</p>}
             {!purgePlan.registryAvailable && <p>此设备没有可核对的登记记录，未允许清理。</p>}
             {purgePlan.unavailableProjectCount > 0 && <p>{purgePlan.unavailableProjectCount} 个工程不可用，未允许清理。</p>}
             <ul>{purgePlan.references.map((row, index) => <li key={index}>{row.projectName} · {row.characterName}（{row.mode === 'frozen' ? '冻结' : '跟随'}）</li>)}</ul>
-            {purgePlan.canPurge && <Button disabled={busy} onClick={() => void operate(() => ({
-              kind: 'purge', libraryToken: catalog.libraryToken, entryId: purgePlan.entryId, versionId: purgePlan.versionId, confirmPermanent: true,
-            }))}>确认永久删除此版本</Button>}
+            {purgePlan.canPurge && <Button disabled={busy} onClick={() => void confirmPurge()}>确认永久删除此版本</Button>}
           </section>}
           <details className="animation-key-selection">
             <summary>发布当前工程的角色</summary>
@@ -409,5 +449,6 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
         {error && <p role="alert">{error}</p>}
       </div>
     </div>
+    {confirmDialog}
   </div>, document.body);
 }

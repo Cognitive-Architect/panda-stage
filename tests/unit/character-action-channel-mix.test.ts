@@ -57,6 +57,14 @@ describe('Expansion #1774 action channel mix', () => {
     expect(excluded.touchedPartIds).toEqual([wristPart]);
     expect(arm(excluded)).toBe(40);
   });
+  it('limits a part-only mask to parts while a property-only mask still includes bones', () => {
+    const masked = mix({ ...segment, mask: { partIds: [wristPart] } });
+    expect(masked.touchedPartIds).toEqual([wristPart]);
+    expect(masked.touchedBoneIds).toEqual([]);
+    expect(masked.channelMix.map(row => row.target.kind)).toEqual(['character-part']);
+    expect(arm(masked)).toBe(40);
+    expect(mix({ ...segment, mask: { properties: ['transform.rotationDeg'] } }).touchedBoneIds).toContain(foot);
+  });
   it('applies same-priority overrides before additive and only suppresses overlapping earlier channels', () => {
     const additive = { ...segment, eventId: id(19), blendMode: 'additive' as const, referenceTimeMs: 500 };
     expect(arm(mix(additive, segment))).toBe(120);
