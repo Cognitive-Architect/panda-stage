@@ -1,5 +1,5 @@
-import { trimCompositionAudioOccurrence, type CompositionAudioOccurrence } from '../composition-audio-occurrences';
-import type { AudioGainPoint, EditorialAudioBus, EditorialAudioMix } from '../models/editorialAudioMix';
+import { occurrenceId, trimCompositionAudioOccurrence, type CompositionAudioOccurrence } from '../composition-audio-occurrences';
+import { MAX_AUDIO_GAIN_POINTS, type AudioGainPoint, type EditorialAudioBus, type EditorialAudioMix } from '../models/editorialAudioMix';
 import type { Project } from '../models/project';
 import { editorialAudioForSpan } from './editorialAudio';
 import { editorialClock, editorialSequence } from './editorialClock';
@@ -40,20 +40,30 @@ function mergeSpeech(voices: readonly Voice[]) {
   return intervals;
 }
 
+function compactLinearPoints(points: readonly AudioGainPoint[] = []): AudioGainPoint[] {
+  const output: AudioGainPoint[] = [];
+  for (const point of points) {
+    const a = output.at(-2), b = output.at(-1);
+    if (a && b && Math.abs((b.gain - a.gain) * (point.timeMs - a.timeMs) -
+      (point.gain - a.gain) * (b.timeMs - a.timeMs)) <= Number.EPSILON * (point.timeMs - a.timeMs)) output.pop();
+    output.push(point);
+  }
+  return output;
+}
+
 function modelGains(mix: EditorialAudioMix, voice: Voice, speech: ReturnType<typeof mergeSpeech>) {
   const channel = mix.buses?.[voice.bus], master = mix.buses?.master, duck = mix.duck;
   const { startMs, endMs } = voice.clip, fade = voice.fade;
   const relevant = voice.bus === 'music' && duck?.enabled
     ? speech.filter(span => span.endMs + duck.releaseMs > startMs && span.startMs - duck.attackMs < endMs) : [];
   const shifted = relevant.flatMap(span => duck ? [span.startMs - Math.max(1, duck.attackMs), span.startMs, span.endMs - (duck.releaseMs === 0 ? 1 : 0), span.endMs, span.endMs + duck.releaseMs] : []);
-  const boundaries = new Set([startMs, endMs, ...shifted, ...(channel?.keys ?? []).map(key => key.timeMs),
-    ...(master?.keys ?? []).map(key => key.timeMs), ...(fade ? [startMs + fade.inMs, endMs - fade.outMs] : [])]);
+  const channelKeys = compactLinearPoints(channel?.keys), masterKeys = compactLinearPoints(master?.keys);
+  const boundaries = new Set([startMs, endMs, ...shifted, ...channelKeys.map(key => key.timeMs),
+    ...masterKeys.map(key => key.timeMs), ...(fade ? [startMs + fade.inMs, endMs - fade.outMs] : [])]);
   const points = [...boundaries].filter(time => time >= startMs && time <= endMs).sort((a, b) => a - b);
-  const samples = new Set(points.length > 740 ? points.filter((_, index) => index === 0 || index === points.length - 1 || index % Math.ceil(points.length / 740) === 0) : points);
-  const sparse = [...samples].sort((a, b) => a - b);
-  const fine = [...new Set([...sparse, ...sparse.slice(1).flatMap((time, i) => time - sparse[i]! > 2 ? [Math.round((time + sparse[i]!) / 2)] : [])])]
+  const fine = [...new Set([...points, ...points.slice(1).flatMap((time, i) => time - points[i]! > 2 ? [Math.round((time + points[i]!) / 2)] : [])])]
     .sort((a, b) => a - b);
-  return fine.map(time => {
+  return compactLinearPoints(fine.map(time => {
     const dip = duck?.enabled && relevant.length ? Math.min(1, ...relevant.map(span => {
       if (time >= span.startMs && time < span.endMs || time === span.endMs && duck.releaseMs > 0) return duck.gain;
       if (time >= span.startMs - duck.attackMs && time < span.startMs && duck.attackMs)
@@ -64,8 +74,8 @@ function modelGains(mix: EditorialAudioMix, voice: Voice, speech: ReturnType<typ
     })) : 1;
     const faded = fade ? Math.min(1, fade.inMs ? (time - startMs) / fade.inMs : 1, fade.outMs ? (endMs - time) / fade.outMs : 1) : 1;
     return { timeMs: time, gain: Math.max(0, Math.min(2, voice.clip.volume * (channel?.gain ?? 1) *
-      (master?.gain ?? 1) * gainEnvelopeAt(channel?.keys, time) * gainEnvelopeAt(master?.keys, time) * faded * dip)) };
-  });
+      (master?.gain ?? 1) * gainEnvelopeAt(channelKeys, time) * gainEnvelopeAt(masterKeys, time) * faded * dip)) };
+  }));
 }
 
 /** All mix clips use absolute sequence time. Shared by preview and frozen out-of-process export. */
@@ -97,7 +107,17 @@ export function editorialMixClips(project: Project): readonly EditorialMixClip[]
     const gains = modelGains(mix, row, speech);
     if (gains.every(key => key.gain === 0)) return [];
     if (gains.every(key => key.gain === gains[0]?.gain)) return [{ ...row.clip, volume: gains[0]!.gain }];
-    return [{ ...row.clip, volume: 1, gainEnvelope: gains }];
+    if (gains.length <= MAX_AUDIO_GAIN_POINTS) return [{ ...row.clip, volume: 1, gainEnvelope: gains }];
+    // Adjacent half-open segments share a boundary for interpolation, not
+    // an audible sample. No authored mute or duck boundary is discarded.
+    const portions: EditorialMixClip[] = [];
+    for (let index = 0; index < gains.length - 1; index += MAX_AUDIO_GAIN_POINTS - 1) {
+      const keys = gains.slice(index, index + MAX_AUDIO_GAIN_POINTS);
+      const start = keys[0]!.timeMs, end = keys.at(-1)!.timeMs;
+      portions.push({ ...trimCompositionAudioOccurrence(row.clip, start, end),
+        id: occurrenceId(row.clip.id, [], `gain-envelope:${start}`), volume: 1, gainEnvelope: keys });
+    }
+    return portions;
   }).sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
   cache.set(project, result);
   return result;

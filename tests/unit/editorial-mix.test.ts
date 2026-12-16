@@ -50,6 +50,19 @@ describe('editorial sound buses', () => {
     expect(editorialMixClips(solo)?.map(clip => clip.role)).toEqual(['dialogue', 'dialogue']);
   });
 
+  it('preserves a zero-gain key surrounded by hundreds of redundant keys', () => {
+    const project = editorialView(arrange(), sequenceId);
+    const sequence = project.editorialSequences![0]!;
+    const keys = [{ timeMs: 0, gain: 1 }, { timeMs: 500, gain: 0 },
+      ...Array.from({ length: 740 }, (_, index) => ({ timeMs: 2000 + index * 6, gain: 1 }))];
+    const mixed = saveEditorialSequence(project, { ...sequence, audioMix: { ...sequence.audioMix,
+      buses: { music: { gain: 1, keys } }, duck: undefined } });
+    const clip = editorialMixClips(mixed)?.find(row => row.id === bed);
+    expect(gainEnvelopeAt(clip?.gainEnvelope, 500)).toBe(0);
+    expect(gainEnvelopeAt(clip?.gainEnvelope, 250)).toBeCloseTo(0.5);
+    expect(gainEnvelopeAt(clip?.gainEnvelope, 4000)).toBe(1);
+  });
+
   it('keeps soundtrack edits out of the frozen picture key and source voice timing in it', () => {
     const original = editorialView(arrange(), sequenceId);
     const sequence = original.editorialSequences![0]!;

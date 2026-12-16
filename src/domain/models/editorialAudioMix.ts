@@ -5,7 +5,8 @@ const Time = z.number().int().nonnegative().safe();
 const Gain = z.number().finite().min(0).max(2);
 export const EditableAudioBusNameSchema = z.enum(['dialogue', 'music', 'effects', 'ambience', 'master']);
 export const AudioGainPointSchema = z.strictObject({ timeMs: Time, gain: Gain });
-export const AudioGainEnvelopeSchema = z.array(AudioGainPointSchema).min(1).max(1536)
+export const MAX_AUDIO_GAIN_POINTS = 1536;
+export const AudioGainEnvelopeSchema = z.array(AudioGainPointSchema).min(1).max(MAX_AUDIO_GAIN_POINTS)
   .refine(points => points.every((point, index) => index === 0 || point.timeMs > points[index - 1]!.timeMs));
 export type AudioGainPoint = z.infer<typeof AudioGainPointSchema>;
 export const EditorialBusSchema = z.strictObject({
