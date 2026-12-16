@@ -1,3 +1,4 @@
+import { EditorialOccurrenceSchema, EditorialSequenceSchema } from '../domain/models/editorialSequence';
 import { ShotStoryboardSchema } from '../domain/models/shotStoryboard';
 import { DirectorStyleSchema, ScriptDirectionSchema } from '../domain/models/directorStyle';
 import { EnsembleRecipeRunSchema, EnsembleRecipeSchema } from '../domain/models/actionRecipe';
@@ -883,6 +884,17 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     z.strictObject({ kind: z.literal('move'), index: TimeMsSchema }),
     z.strictObject({ kind: z.literal('delete'), confirm: z.literal(true) }),
     z.strictObject({ kind: z.literal('duplicate'), mode: z.enum(['full', 'structure-only']).optional(), includeNonDialogueAudio: z.boolean().optional() }),
+  ]) }),
+  z.strictObject({ name: z.literal('sequence'), ...Scene, action: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('inspect'), sequenceId: z.uuid().optional() }),
+    z.strictObject({ kind: z.literal('select'), expectedRevision: TimeMsSchema, sequenceId: z.uuid().optional() }),
+    z.strictObject({ kind: z.literal('save'), expectedRevision: TimeMsSchema, sequence: EditorialSequenceSchema }),
+    z.strictObject({ kind: z.literal('occurrences'), expectedRevision: TimeMsSchema, sequenceId: z.uuid(),
+      occurrences: z.array(EditorialOccurrenceSchema).max(2048) }),
+    z.strictObject({ kind: z.literal('references'), shotId: z.uuid() }),
+    z.strictObject({ kind: z.literal('rebind'), expectedRevision: TimeMsSchema, sequenceId: z.uuid(), occurrenceId: z.uuid(), shotId: z.uuid() }),
+    z.strictObject({ kind: z.literal('locate'), sequenceId: z.uuid(), timeMs: TimeMsSchema, jump: z.boolean().optional() }),
+    z.strictObject({ kind: z.literal('play'), sequenceId: z.uuid(), expectedRevision: TimeMsSchema }),
   ]) }),
   z.strictObject({ name: z.literal('storyboard'), ...Scene, action: z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('inspect'), shotId: z.uuid().optional() }),

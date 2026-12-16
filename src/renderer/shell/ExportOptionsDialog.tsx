@@ -1,3 +1,4 @@
+import { editorialView } from '../../domain/selectors/editorialClock';
 import { projectCompositionExport, type CompositionExportSelection } from '../../shared/composition-export';
 import { CopyNames, deliveryProject, type DeliveryCopy, type EditorDelivery } from '../../shared/export-delivery';
 import type { ExportResourceContext } from '../../shared/export-resources';
@@ -52,8 +53,14 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, editingCom
   const [subtitleAnchorY, setSubtitleAnchorY] = useState<number>();
   const edition = useMemo(() => preferences.format === 'mp4' && subtitleAnchorY !== undefined
     ? { subtitleAnchorY } : undefined, [preferences.format, subtitleAnchorY]);
-  const previewProject = useMemo(() => deliveryProject(project, edition), [project, edition]);
   const [scopeMode, setScopeMode] = useState<ExportScope['kind']>(shot ? initialPreviewRange : 'project');
+  const [sequenceId, setSequenceId] = useState(project.activeEditorialSequenceId ?? project.editorialSequences?.[0]?.id ?? '');
+  const [selectedSequenceRange, setSelectedSequenceRange] = useState(false);
+  const previewProject = useMemo(() => {
+    const view = deliveryProject(project, edition);
+    return scopeMode === 'sequence' && sequenceId ? editorialView(view, sequenceId)
+      : scopeMode === 'shot' ? editorialView(view) : view;
+  }, [project, edition, scopeMode, sequenceId]);
   const projectDuration = projectDurationMs(project);
   const projectShotStart = (() => {
     let start = 0;
@@ -100,13 +107,15 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, editingCom
   const shotId = shot?.id;
   const scope = useMemo<ExportScope>(() => scopeMode === 'shot' && shotId
     ? { kind: 'shot', shotId }
-    : scopeMode === 'range' ? { kind: 'range', startMs, endMs } : { kind: 'project' }, [endMs, scopeMode, shotId, startMs]);
+    : scopeMode === 'range' ? { kind: 'range', startMs, endMs } : scopeMode === 'sequence' && sequenceId
+      ? { kind: 'sequence', sequenceId, selectedRange: selectedSequenceRange } : { kind: 'project' },
+    [endMs, scopeMode, shotId, startMs, sequenceId, selectedSequenceRange]);
   const resolved = useMemo(() => {
     try { return resolveExportScope(projected?.project ?? project, projected?.scope ?? scope); }
     catch { return null; }
   }, [project, projected, scope]);
-  const previewClip = useMemo(() => scope.kind === 'range' && resolved
-    ? { startMs: resolved.startMs, endMs: resolved.endMs } : undefined, [resolved, scope.kind]);
+  const previewClip = useMemo(() => (scope.kind === 'range' || scope.kind === 'sequence' && scope.selectedRange) && resolved
+    ? { startMs: resolved.startMs, endMs: resolved.endMs } : undefined, [resolved, scope]);
   const alpha = Boolean(layerId) || (Boolean(chosen) && png) || spriteSheet || ((png || gif) && preferences.transparent) || (preferences.format === 'webm' && webmAlpha);
   const scopeKey = JSON.stringify([preferences.format, scope, layerId, output.audio, project.updatedAt]);
   const shotIds = useMemo(() => new Set(resolved?.shots.map(shot => shot.id) ?? []), [resolved]);
@@ -162,6 +171,8 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, editingCom
       formalFrameCount(resolved.durationMs, config.fps);
       let sequence: PngSequenceOptions | undefined;
       if (png) {
+        if (scope.kind === 'sequence' || scope.kind === 'project' && project.activeEditorialSequenceId)
+          throw new Error('作品序列请选用视频格式；图片序列可选择单个源镜头。');
         const selectedLayer = layerId ? exportableLayers.find(layer => layer.id === layerId) : undefined;
         sequence = {
           shotId: (selectedLayer ? shot : resolved.shots[0])!.id,
@@ -231,7 +242,7 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, editingCom
         {chosen ? <p>{resolved ? `输出 ${(resolved.durationMs / 1000).toFixed(2)} 秒` : '无可输出区间'}。
           {projected?.stageSize ? ` 原合成画幅 ${projected.stageSize.width} × ${projected.stageSize.height}，按源时间输出。`
             : '按实例的实际变速、方向和镜头画幅输出。'}</p> : <ProductPreviewOverlay
-          key={scope.kind === 'shot' ? `shot:${shotId}:${layerId ?? ''}` : 'project'}
+          key={scope.kind === 'shot' ? `shot:${shotId}:${layerId ?? ''}` : scope.kind === 'sequence' ? `sequence:${sequenceId}:${selectedSequenceRange}` : 'project'}
           outputLayerId={layerId}
           project={previewProject} projectRoot={projectRoot} shotId={shotId ?? null}
           embedded surfaceActive initialRange={scope.kind === 'shot' ? 'shot' : 'project'}
@@ -279,7 +290,15 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, editingCom
         <option value="project">整个项目</option>
         <option value="shot" disabled={!shot}>当前镜头</option>
         <option value="range">自定义区间</option>
+        {project.editorialSequences?.length ? <option value="sequence">指定作品序列</option> : null}
       </select></label>}
+      {!chosen && scope.kind === 'sequence' && <>
+        <label>作品序列<select value={sequenceId} onChange={event => { setSequenceId(event.target.value); setSelectedSequenceRange(false); }}>
+          {project.editorialSequences?.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+        </select></label>
+        {project.editorialSequences?.find(item => item.id === sequenceId)?.range && <label><input type="checkbox"
+          checked={selectedSequenceRange} onChange={event => setSelectedSequenceRange(event.target.checked)} />只导出已保存选区</label>}
+      </>}
       {ranged && <div className="export-options-range">
         <label>入点（毫秒）<input type="number" min={0} max={projectDuration} value={startMs}
           onChange={event => { setStartMs(Number(event.target.value)); setError(''); }} /></label>

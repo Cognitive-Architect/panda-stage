@@ -3279,3 +3279,23 @@ describe('ExportPreparationService', () => {
     });
   });
 });
+
+it('freezes a chosen repeated sequence on its own clock without replacing the saved source selection', async () => {
+  const media = new Map<string, Uint8Array>();
+  const original = projectWithMedia(media);
+  const sequenceId = randomUUID();
+  const project = ProjectSchema.parse({ ...original, editorialSequences: [{ id: sequenceId, name: '预告',
+    occurrences: [{ id: randomUUID(), shotId: IDS.shot, sourceInMs: 100, sourceOutMs: 900 },
+      { id: randomUUID(), shotId: IDS.shot, sourceInMs: 1200, sourceOutMs: 2200 }],
+    range: { startMs: 800, endMs: 1600 },
+  }] });
+  const f = await harness({ media, project });
+  const chosen = await selectOutput(f);
+  const result = await f.service.prepare({ ...requestFor(f, chosen.selectionId),
+    scope: { kind: 'sequence', sequenceId, selectedRange: true } });
+  if (result.status !== 'PREPARATION_READY') throw new Error(JSON.stringify(result));
+  expect(result.candidate.project.activeEditorialSequenceId).toBe(sequenceId);
+  expect(result.candidate.project.shots).toEqual(project.shots);
+  expect(f.getCurrent().project.activeEditorialSequenceId).toBeUndefined();
+  expect(result.candidate.scope).toEqual({ kind: 'sequence', sequenceId, selectedRange: true });
+});

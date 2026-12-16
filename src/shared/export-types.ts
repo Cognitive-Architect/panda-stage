@@ -1,7 +1,8 @@
+import { editorialClock, editorialSequence, editorialView } from '../domain/selectors/editorialClock';
+import { mapProjectTime } from '../domain/selectors/projectTime';
 import { CompositionExportStageSizeSchema } from './composition-export';
 import { z } from 'zod';
 import type { Layer, Project, Shot } from '../domain';
-import { mapProjectTime } from '../domain/selectors/projectTime';
 import { projectDurationMs } from '../domain/selectors/projectDuration';
 import { exportFrameIndexAtOrAfter, exportFrameTimeMs } from '../domain/timeline/frame-grid';
 import { ExportPreparationCameraModeSchema, type ExportScope, type PngSequenceOptions } from './export-preparation-types';
@@ -478,46 +479,43 @@ export function* iterateFormalProjectFrameSchedule(
   }
 }
 
-/** Resolve a requested export range on the original, unmodified Project clock. */
+/** Resolve a requested export range on the same clock used by Preview. */
 export function resolveExportScope(project: Project, scope: ExportScope) {
-  const projectEnd = projectDurationMs(project);
+  const view = scope.kind === 'sequence' ? editorialView(project, scope.sequenceId)
+    : scope.kind === 'shot' ? editorialView(project) : project;
+  const clock = editorialClock(view), projectEnd = clock.durationMs;
   let startMs = 0;
   let endMs = projectEnd;
   if (scope.kind === 'shot') {
-    const index = project.shots.findIndex(shot => shot.id === scope.shotId);
-    if (index < 0) throw new Error('要导出的镜头已不存在。');
-    startMs = project.shots.slice(0, index).reduce((time, shot) => time + shot.durationMs, 0);
-    endMs = startMs + project.shots[index]!.durationMs;
+    const span = clock.spans.find(row => row.shot.id === scope.shotId);
+    if (!span) throw new Error('要导出的镜头已不存在。');
+    startMs = span.startMs;
+    endMs = span.endMs;
   } else if (scope.kind === 'range') {
     ({ startMs, endMs } = scope);
+  } else if (scope.kind === 'sequence' && scope.selectedRange) {
+    const range = editorialSequence(view)?.range;
+    if (!range) throw new Error('所选序列没有保存的导出区间。');
+    ({ startMs, endMs } = range);
   }
-  if (!Number.isSafeInteger(startMs) || !Number.isSafeInteger(endMs) || startMs < 0 || endMs > projectEnd || endMs <= startMs) {
+  if (!Number.isSafeInteger(startMs) || !Number.isSafeInteger(endMs) || startMs < 0 || endMs > projectEnd || endMs <= startMs)
     throw new Error('请选择作品范围内有效的连续导出区间。');
-  }
-  let cursor = 0;
-  const shots = project.shots.filter(shot => {
-    const shotStart = cursor;
-    cursor += shot.durationMs;
-    return shotStart < endMs && cursor > startMs;
-  });
-  return { startMs, endMs, durationMs: endMs - startMs, shots };
+  const spans = clock.spans.filter(span => span.startMs < endMs && span.endMs > startMs);
+  return { startMs, endMs, durationMs: endMs - startMs, shots: spans.map(span => span.shot), spans };
 }
 
 export function* iterateScopedExportFrames(project: Project, scope: ExportScope, fps: number): Generator<ProjectFrameScheduleEntry> {
   const { startMs, durationMs } = resolveExportScope(project, scope);
+  const clock = scope.kind === 'sequence' ? editorialView(project, scope.sequenceId)
+    : scope.kind === 'shot' ? editorialView(project) : project;
   const count = formalFrameCount(durationMs, fps);
-  let shotIndex = 0;
-  let shotStartMs = 0;
   for (let frameIndex = 0; frameIndex < count; frameIndex += 1) {
     const timeMs = exportFrameTimeMs(frameIndex, fps);
     const sourceTime = startMs + timeMs;
-    while (shotIndex < project.shots.length && sourceTime >= shotStartMs + project.shots[shotIndex]!.durationMs) {
-      shotStartMs += project.shots[shotIndex++]!.durationMs;
-    }
-    const shot = project.shots[shotIndex];
-    if (!shot) throw new Error('导出帧没有对应镜头。');
-    yield { frameIndex, timeMs, sourceTimeMs: sourceTime, fileName: formatFrameFileName(frameIndex), shotIndex,
-      shotId: shot.id, shotStartMs, shotLocalTimeMs: sourceTime - shotStartMs };
+    const position = mapProjectTime(clock, sourceTime);
+    if (!position.shot || position.shotIndex === null) throw new Error('导出帧没有对应镜头。');
+    yield { frameIndex, timeMs, sourceTimeMs: sourceTime, fileName: formatFrameFileName(frameIndex), shotIndex: position.shotIndex,
+      shotId: position.shot.id, shotStartMs: position.shotStartMs, shotLocalTimeMs: position.shotLocalTimeMs };
   }
 }
 

@@ -1,3 +1,7 @@
+import { editorialClock, editorialSequence, editorialView } from '../../domain/selectors/editorialClock';
+import { mapProjectTime } from '../../domain/selectors/projectTime';
+import { rebindEditorialOccurrence, replaceEditorialOccurrences, saveEditorialSequence,
+  sequencesReferencingShot, switchEditorialSequence } from '../../domain/services/EditorialSequenceService';
 import { editStoryboard, planStoryboardDurations, storyboardPlayback } from '../../domain/services/StoryboardService';
 import { withdrawScriptRework } from '../../domain/scene/scriptReworkWithdrawal';
 import { BUILTIN_DIRECTOR_STYLES, saveDirectorStyle } from '../../domain/scene/director-style-pass';
@@ -606,6 +610,32 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         return { project: result.project, value: { animationId: result.animationId, frameOrdinal: result.authoredFrameOrdinal, nodePath: result.nodePath } };
       }, '绘制原生轮廓');
       return outcome(current.revision, { command: command.name, ...changed.value });
+    }
+    if (command.name === 'sequence') {
+      const { action } = command, project = current.project;
+      if ('expectedRevision' in action && action.expectedRevision !== current.revision)
+        return fail('REVISION_CONFLICT', 'Project changed. Read its revision again.');
+      if (action.kind === 'inspect') return outcome(current.revision, {
+        activeId: project.activeEditorialSequenceId, sequences: action.sequenceId
+          ? [editorialSequence(project, action.sequenceId)].filter(Boolean) : project.editorialSequences ?? [],
+      });
+      if (action.kind === 'references') return outcome(current.revision, { references: sequencesReferencingShot(project, action.shotId) });
+      if (action.kind === 'play' || action.kind === 'locate') {
+        const view = editorialView(project, action.sequenceId);
+        if (action.kind === 'locate') {
+          const { shot, ...position } = mapProjectTime(view, action.timeMs);
+          if (action.jump && shot) { shotStore.select(shot.id); timelineUiStore.seek(position.shotLocalTimeMs, shot.durationMs); }
+          return outcome(current.revision, { ...position, shotId: shot?.id });
+        }
+        const first = editorialClock(view).spans[0];
+        return outcome(current.revision, { previewed: !!first && previewDraft(view, first.shot.id, 'project') });
+      }
+      const next = action.kind === 'save' ? saveEditorialSequence(project, action.sequence)
+        : action.kind === 'select' ? switchEditorialSequence(project, action.sequenceId)
+        : action.kind === 'rebind' ? rebindEditorialOccurrence(project, action.sequenceId, action.occurrenceId, action.shotId)
+        : replaceEditorialOccurrences(project, action.sequenceId, action.occurrences);
+      editorProjectStore.editProject(() => next, '编辑作品序列');
+      return outcome(current.revision, { activeId: next.activeEditorialSequenceId });
     }
     if (command.name === 'storyboard') {
       const { action } = command;

@@ -1,3 +1,4 @@
+import { editorialView } from '../../domain/selectors/editorialClock';
 import { projectCompositionExport } from '../../shared/composition-export';
 import { createHash, randomUUID } from 'node:crypto';
 import type { ProductionCheck, ExportReuseEstimate } from '../../shared/export-production-check';
@@ -657,8 +658,11 @@ export class ExportPreparationService {
 
     try {
       const projection = request.composition ? projectCompositionExport(sourceProject, request.composition) : undefined;
-      const project = projection?.project ?? sourceProject;
       const requestedScope = projection?.scope ?? request.scope;
+      const project = projection?.project ?? (requestedScope?.kind === 'sequence'
+        ? editorialView(sourceProject, requestedScope.sequenceId)
+        : requestedScope?.kind === 'shot' || selection.pngSequence ? editorialView(sourceProject) : sourceProject);
+      if (selection.pngSequence && requestedScope?.kind === 'sequence') throw new Error('请先选择视频格式以导出作品序列。');
       const pngSequence = selection.pngSequence && projection
         ? { ...selection.pngSequence, shotId: projection.shotId, layerId: undefined, range: undefined }
         : selection.pngSequence;
@@ -681,17 +685,13 @@ export class ExportPreparationService {
       }
       const sequence = pngSequence ? planPngSequenceFrames(project, pngSequence, requestedScope, renderSettings.fps) : undefined;
       const selectedShots = scope?.shots ?? sequence?.shots ?? project.shots;
-      const imagesOnly = Boolean(pngSequence) || selection.videoFormat === 'gif' || output?.audio === false;
-      let shotStart = 0;
       const visibleAudioShots = new Set(selectedShots.map(shot => shot.id));
-      const shots = project.shots.flatMap(shot => {
-        const prefix = shotStart;
-        shotStart += shot.durationMs;
-        if (!visibleAudioShots.has(shot.id)) return [];
-        if (imagesOnly || !scope) return [shot];
-        return [{ ...shot, audioClips: shot.audioClips.filter(clip =>
-          prefix + clip.endMs > scope.startMs && prefix + clip.startMs < scope.endMs) }];
-      });
+      const imagesOnly = Boolean(pngSequence) || selection.videoFormat === 'gif' || output?.audio === false;
+      const shots = scope && !imagesOnly ? scope.spans.map(span => {
+        const sourceStart = span.sourceInMs + Math.max(0, scope.startMs - span.startMs);
+        const sourceEnd = span.sourceOutMs - Math.max(0, span.endMs - scope.endMs);
+        return { ...span.shot, audioClips: span.shot.audioClips.filter(clip => clip.endMs > sourceStart && clip.startMs < sourceEnd) };
+      }) : selectedShots;
       const visualProject = { ...project, shots };
       const outputProject = sequence?.selectedLayer ? { ...project, shots: [sequence.outputShot] } : visualProject;
       const issues = evaluateExportPreparationSupport(outputProject, cameraMode,
@@ -964,7 +964,7 @@ export class ExportPreparationService {
       }
       this.candidates.set(snapshotId, {
         candidate: structuredClone(candidate),
-        ...(projection ? { sourceSignature: projectSignature(sourceProject) } : {}),
+        ...(project !== sourceProject ? { sourceSignature: projectSignature(sourceProject) } : {}),
         retryExpiresAt: this.now().getTime() + EXPORT_RETRY_RETENTION_MS,
       });
       this.scheduleCandidateExpiry(snapshotId);

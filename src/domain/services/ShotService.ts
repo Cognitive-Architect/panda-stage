@@ -1,3 +1,4 @@
+import { sequencesReferencingShot } from './EditorialSequenceService';
 import { withoutDialogueAnchorKey } from '../models/dialogueAnchor';
 import { remapBorrowedRigAssets } from '../selectors/layerCharacterAppearance';
 import { parkedRigRecords } from '../selectors/parkedRigResources';
@@ -1143,6 +1144,8 @@ export class ShotService {
 
   remove(project: Project, shotId: string): Project {
     assertShotEditable(project, shotId);
+    const references = sequencesReferencingShot(project, shotId);
+    if (references.length) throw new Error(`镜头仍被下列序列引用：${references.map(row => `${row.name}（${row.occurrenceIds.length} 次）`).join('、')}。请先改绑或移除引用。`);
     const index = this.shotIndex(project, shotId);
     const next = { ...project };
     if (next.shotTakes) {

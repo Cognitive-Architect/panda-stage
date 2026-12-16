@@ -381,3 +381,7 @@ Use `recipe.ensemble.save` for a reusable role-slot recipe and `recipe.ensemble.
 ### 动态分镜
 
 `storyboard` 接受 `action.kind` 为 `inspect`、`edit`、`play`、`duration`。分镜文字、意图、草图、参考和角色／动作计划保存在原镜头；对白与声音继续用正式轨道。草稿的草图只替换连续试播里的背景，不覆盖正式画面。选为 `formal` 保留笔记和镜头（包括有效对白锚点）。排序、复制沿用 `shot.edit`。批量时长先传 `commit:false` 观察越界事件与受保护的对白，再以同一 revision 传 `commit:true`；缩短后延长可恢复移出范围的事件。
+
+### 作品剪辑引用
+
+`sequence` 可保存和选择多条作品序列，一个源镜头可以出现多次。每次引用都有独立 ID、源入点、出点和可选演法。用 `action.kind:"occurrences"` 替换有序引用时，标记按各自的引用和源时刻重新定位。用 `locate` 返回作品时间对应的引用 ID、源镜头及局部时间，`jump:true` 可定位原镜头。删除源镜头前用 `references` 查引用并使用 `rebind` 改绑。选择原镜头顺序时不改变素材或序列。正式交付范围可用 `{kind:"sequence",sequenceId,selectedRange:true}`，其中 `selectedRange` 省略时输出全序列。

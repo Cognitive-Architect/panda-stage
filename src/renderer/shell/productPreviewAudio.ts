@@ -1,3 +1,6 @@
+import { editorialClock } from '../../domain/selectors/editorialClock';
+import { mapProjectTime } from '../../domain/selectors/projectTime';
+import { editorialAudioForSpan } from '../../domain/selectors/editorialAudio';
 import type { CompositionAudioOccurrence } from '../../domain/composition-audio-occurrences';
 import { resolveCompositionAudioClips } from '../../domain/composition-playback';
 import { useCallback, useEffect, useRef, useState } from 'react';
@@ -1837,9 +1840,10 @@ export class ProductPreviewAudioTransport {
       return this.splitLongWaveVoices(plan, input, position, horizon, freezeWaveStreamDecisions);
     }
 
-    let shotStartMs = 0;
-    for (const shot of input.project.shots) {
-      for (const clip of resolveCompositionAudioClips(input.project, shot)) {
+    for (const span of editorialClock(input.project).spans) {
+      const shot = span.shot, shotStartMs = span.startMs;
+      if (span.startMs >= horizon || span.endMs <= position) continue;
+      for (const clip of editorialAudioForSpan(input.project, span)) {
         const clipStartMasterMs = shotStartMs + clip.startMs;
         const clipEndMasterMs = shotStartMs + clip.endMs;
         if (clipEndMasterMs <= position || clipStartMasterMs >= horizon) continue;
@@ -1848,7 +1852,6 @@ export class ProductPreviewAudioTransport {
         plan.push({ selection, shot, shotStartMs, clipStartMasterMs, clipEndMasterMs,
           priority: clipStartMasterMs <= position ? CURRENT_PLAYBACK_PRIORITY : PREFETCH_PRIORITY });
       }
-      shotStartMs += shot.durationMs;
     }
     return this.splitLongWaveVoices(plan, input, position, horizon, freezeWaveStreamDecisions);
   }
@@ -2042,7 +2045,7 @@ export class ProductPreviewAudioTransport {
         : 0;
       return { ...current, shotId: shot?.id ?? null, timeMs, projectTimeMs: null, playing: false };
     }
-    const position = projectPosition(input.project, requestedTimeMs);
+    const position = mapProjectTime(input.project, requestedTimeMs);
     return {
       ...current,
       shotId: position.shot?.id ?? null,
@@ -2145,33 +2148,9 @@ export class ProductPreviewAudioTransport {
   }
 }
 
-function projectPosition(project: Project, requestedTimeMs: number): {
-  projectTimeMs: number;
-  shot: Shot | null;
-  shotStartMs: number;
-  shotLocalTimeMs: number;
-} {
-  const totalDurationMs = project.shots.reduce((total, shot) => total + shot.durationMs, 0);
-  const projectTimeMs = Math.min(totalDurationMs, Math.max(0, Number.isFinite(requestedTimeMs) ? requestedTimeMs : 0));
-  let shotStartMs = 0;
-  for (let index = 0; index < project.shots.length; index += 1) {
-    const shot = project.shots[index]!;
-    const shotEndMs = shotStartMs + shot.durationMs;
-    if (projectTimeMs < shotEndMs || index === project.shots.length - 1) {
-      return { projectTimeMs, shot, shotStartMs, shotLocalTimeMs: Math.min(shot.durationMs, Math.max(0, projectTimeMs - shotStartMs)) };
-    }
-    shotStartMs = shotEndMs;
-  }
-  return { projectTimeMs, shot: null, shotStartMs: 0, shotLocalTimeMs: 0 };
-}
-
 function projectPositionFromShot(project: Project, shotId: string | null, shotLocalTimeMs: number): number {
-  let shotStartMs = 0;
-  for (const shot of project.shots) {
-    if (shot.id === shotId) return shotStartMs + shotLocalTimeMs;
-    shotStartMs += shot.durationMs;
-  }
-  return shotLocalTimeMs;
+  const span = editorialClock(project).spans.find(row => row.shot.id === shotId && shotLocalTimeMs >= row.sourceInMs && shotLocalTimeMs <= row.sourceOutMs);
+  return span ? span.startMs + shotLocalTimeMs - span.sourceInMs : shotLocalTimeMs;
 }
 
 export interface ProductPreviewAudioController {

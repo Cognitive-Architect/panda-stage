@@ -1,3 +1,5 @@
+import { editorialAudioForSpan } from '../../domain/selectors/editorialAudio';
+import { editorialClock } from '../../domain/selectors/editorialClock';
 import { trimCompositionAudioOccurrence, type CompositionAudioOccurrence } from '../../domain/composition-audio-occurrences';
 import { resolveCompositionAudioClips } from '../../domain/composition-playback';
 import type { IdleShotHints } from '../../shared/export-idle';
@@ -2189,7 +2191,8 @@ export class ExportService {
     const durationMs = range?.durationMs ?? projectDurationMs(project);
     const selectionStart = range?.startMs ?? 0;
     const selectionEnd = range?.endMs ?? durationMs;
-    if (!project.shots.some((shot) => resolveCompositionAudioClips(project, shot).length > 0)) return null;
+    const spans = range?.spans ?? editorialClock(project).spans;
+    if (!spans.some(span => editorialAudioForSpan(project, span).length > 0)) return null;
     if (!adapter.probeAudioFile || !adapter.muxAudioMix) {
       throw new Error('Formal export requires audio preflight and mixing.');
     }
@@ -2205,12 +2208,12 @@ export class ExportService {
       shotStartMs: number;
       clip: CompositionAudioOccurrence;
     }> = [];
-    let shotStartMs = 0;
-    for (const shot of project.shots) {
-      if (!Number.isSafeInteger(shotStartMs + shot.durationMs)) {
+    for (const span of spans) {
+      const shotStartMs = span.startMs;
+      if (!Number.isSafeInteger(span.endMs)) {
         throw new Error('Formal export Project duration exceeds the safe range.');
       }
-      for (const inputClip of resolveCompositionAudioClips(project, shot)) {
+      for (const inputClip of editorialAudioForSpan(project, span)) {
         signal.throwIfAborted();
         const startMs = Math.max(inputClip.startMs, selectionStart - shotStartMs);
         const endMs = Math.min(inputClip.endMs, selectionEnd - shotStartMs);
@@ -2223,7 +2226,7 @@ export class ExportService {
           clip.startMs < 0 ||
           clip.offsetMs < 0 ||
           clip.startMs >= clip.endMs ||
-          clip.endMs > shot.durationMs
+          clip.endMs > span.endMs - span.startMs
         ) {
           throw new Error(`Audio clip ${clip.id} has an invalid Shot range.`);
         }
@@ -2278,7 +2281,6 @@ export class ExportService {
         }
         mappedClips.push({ shotStartMs, clip });
       }
-      shotStartMs += shot.durationMs;
     }
 
     if (mappedClips.length === 0) return null;

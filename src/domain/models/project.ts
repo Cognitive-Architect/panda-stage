@@ -1,3 +1,4 @@
+import { EditorialSequenceSchema } from './editorialSequence';
 import { DirectorStyleSchema } from './directorStyle';
 import { z } from 'zod';
 import { NativeResourceLibraryInstallationSchema } from './importProvenance';
@@ -47,6 +48,8 @@ const ProjectDataSchema = z
     voiceProfiles: z.array(VoiceProfileSchema),
     subtitleStyles: z.array(SubtitleStyleSchema).min(1),
     shots: z.array(ShotSchema),
+    editorialSequences: z.array(EditorialSequenceSchema).max(64).optional(),
+    activeEditorialSequenceId: z.uuid().optional(),
     shotFinals: z.array(ShotFinalSchema).refine(items => new Set(items.map(s => s.shotId)).size === items.length,
       'Each Shot has at most one approval.').optional(),
     shotTakes: z.array(ShotTakeSetSchema).refine(sets => new Set(sets.map(s => s.shotId)).size === sets.length,

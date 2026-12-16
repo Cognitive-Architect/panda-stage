@@ -514,6 +514,38 @@ export function validateProjectReferences(
     }
   });
 
+  const sequences = project.editorialSequences ?? [];
+  if (project.activeEditorialSequenceId && !sequences.some(row => row.id === project.activeEditorialSequenceId))
+    addIssue(context, ['activeEditorialSequenceId'], 'Unknown active Editorial Sequence.');
+  if (sequences.length) {
+    validateUniqueIds(sequences, ['editorialSequences'], context);
+    validateUniqueNames(sequences, ['editorialSequences'], context);
+    const sourceShots = new Map(project.shots.map(shot => [shot.id, shot]));
+    sequences.forEach((sequence, index) => {
+      const path = ['editorialSequences', index] as const;
+      validateUniqueIds(sequence.occurrences, [...path, 'occurrences'], context);
+      validateUniqueIds(sequence.markers ?? [], [...path, 'markers'], context);
+      const spanByOccurrence = new Map<string, { start: number; end: number }>();
+      let length = 0;
+      sequence.occurrences.forEach((row, occurrence) => {
+        const shot = sourceShots.get(row.shotId);
+        if (shot && (row.sourceOutMs > shot.durationMs ||
+          row.takeId && !project.shotTakes?.some(set => set.shotId === row.shotId && set.takes.some(take => take.id === row.takeId))))
+          addIssue(context, [...path, 'occurrences', occurrence], '引用超出源镜头或演法不存在。');
+        if (!shot && validateCatalogs) addIssue(context, [...path, 'occurrences', occurrence], '引用的源镜头不存在。');
+        const start = length;
+        length += row.sourceOutMs - row.sourceInMs;
+        spanByOccurrence.set(row.id, { start, end: length });
+      });
+      if (sequence.range && sequence.range.endMs > length) addIssue(context, [...path, 'range'], '作品选区超出序列。');
+      sequence.markers?.forEach((marker, i) => {
+        const span = marker.occurrenceId ? spanByOccurrence.get(marker.occurrenceId) : undefined;
+        if (marker.timeMs > length || marker.occurrenceId && (!span || marker.timeMs < span.start || marker.timeMs >= span.end))
+          addIssue(context, [...path, 'markers', i], '作品标记不在指定出现范围。');
+      });
+    });
+  }
+
   if (validateCatalogs && project.shotTemplates) {
     validateUniqueIds(project.shotTemplates, ['shotTemplates'], context);
     validateUniqueNames(project.shotTemplates, ['shotTemplates'], context);
