@@ -663,6 +663,8 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     confirmPermanent: z.literal(true) }),
   z.strictObject({ name: z.literal('character.library.mode'), ...Scene, expectedRevision: TimeMsSchema,
     characterId: z.uuid(), entryId: z.uuid(), expectedVersionId: z.uuid(), mode: ResourceLibraryModeSchema }),
+  z.strictObject({ name: z.literal('resource.library.installation.mode'), ...Scene, expectedRevision: TimeMsSchema,
+    installationId: z.uuid(), expectedVersionId: z.uuid(), mode: ResourceLibraryModeSchema }),
   z.strictObject({ name: z.literal('resource.library'), ...Scene, expectedRevision: TimeMsSchema,
     libraryDirectory: DesktopLocalProjectPathSchema, operation: ResourceLibraryOperationSchema }),
   z.strictObject({ name: z.literal('resource.source'), ...Scene, expectedRevision: TimeMsSchema, sourceRoot: ProjectPathSchema,

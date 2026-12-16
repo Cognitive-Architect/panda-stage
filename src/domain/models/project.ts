@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { NativeResourceLibraryInstallationSchema } from './importProvenance';
 import { ShotTakeSetSchema } from './shotTake';
 import { ExportPreferencesSchema } from './exportPreferences';
 import {
@@ -73,6 +74,8 @@ const ProjectDataSchema = z
       uniqueIds,
       'Project rule IDs must be unique.',
     ).optional(),
+    libraryInstallations: z.array(NativeResourceLibraryInstallationSchema).refine(uniqueIds,
+      'Library installation IDs must be unique.').optional(),
     sharedScenes: z.array(SharedSceneDefinitionSchema).refine(
       uniqueIds,
       'Shared scene IDs must be unique.',

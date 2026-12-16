@@ -336,10 +336,13 @@ export function AssetLibrary({
     let alive = true;
     const current = editorProjectStore.getSnapshot();
     const api = window.pandaStage?.projectResourceImport?.library;
-    const followers = current?.project.characters.flatMap(character => {
-      const link = character.importProvenance?.library;
-      return link?.mode === 'follow' ? [link] : [];
-    }) ?? [];
+    const followers = [
+      ...(current?.project.characters.flatMap(character => {
+        const link = character.importProvenance?.library;
+        return link?.mode === 'follow' ? [link] : [];
+      }) ?? []),
+      ...(current?.project.libraryInstallations ?? []).filter(link => link.mode === 'follow'),
+    ];
     setLibraryUpdates(0);
     if (api && followers.length) void api({ kind: 'resume' }).then(result => {
       if (!alive || result.status !== 'catalog') return;
@@ -1876,7 +1879,7 @@ export function AssetLibrary({
         />
       ) : null}
       {snapshot && !localLibraryOpen && view === 'browser' && libraryUpdates > 0 && <Button variant="secondary"
-        onClick={() => setLocalLibraryOpen(true)}>资源库：{libraryUpdates} 个角色有新版</Button>}
+        onClick={() => setLocalLibraryOpen(true)}>资源库：{libraryUpdates} 项资源有新版</Button>}
       {snapshot && localLibraryOpen ? <LocalResourceLibraryDialog key={snapshot.project.id} snapshot={snapshot}
         onClose={() => setLocalLibraryOpen(false)}
         onSelect={(session) => { setLocalLibraryOpen(false); setCrossProjectImportSession(session); }}

@@ -23,6 +23,8 @@ export interface ProjectResourceImportSessionState {
   sourceToken: string;
   sourceProjectName: string;
   items: readonly ProjectResourceImportOption[];
+  recommendedResource?: ProjectResourceImportSelection;
+  preferVerifiedAssetReuse?: true;
 }
 
 export interface ProjectResourceImportDialogProps {
@@ -186,10 +188,12 @@ export function ProjectResourceImportDialog({
   const rangeAnchor = useRef<string | null>(null);
   const [selectedOnly, setSelectedOnly] = useState(false);
   const [selectedKeys, setSelectedKeys] = useState<Set<string>>(
-    () => new Set(),
+    () => new Set(initialSession.recommendedResource ? [optionKey(initialSession.recommendedResource)] : []),
   );
 
-  const [actionBindings, setActionBindings] = useState<Record<string, NonNullable<ProjectResourceImportSelection['actionTarget']>>>({});
+  const [actionBindings, setActionBindings] = useState<Record<string, NonNullable<ProjectResourceImportSelection['actionTarget']>>>(
+    () => initialSession.recommendedResource?.actionTarget ? { [initialSession.recommendedResource.id]: initialSession.recommendedResource.actionTarget } : {},
+  );
   const [choosing, setChoosing] = useState(false);
   const [cannotContinue, setCannotContinue] = useState(false);
   const [recovery, setRecovery] = useState<Extract<CrossProjectResourceImportCommitResult, { ok: false }>['recovery']>();
@@ -245,7 +249,7 @@ export function ProjectResourceImportDialog({
   }, [cannotContinue, focus, session.sourceToken, snapshot.projectRoot, visualKey]);
 
   const [reuseIdenticalAssets, setReuseIdenticalAssets] = useState(
-    () =>
+    () => initialSession.preferVerifiedAssetReuse ??
       resolveDefaultPriority({
         projectDefault: snapshot.project.projectDefaults?.importReuseIdenticalAssets,
         userPreference: operationPreferences.read().importReuseIdenticalAssets,

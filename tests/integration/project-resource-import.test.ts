@@ -41,7 +41,7 @@ import {
   type FlaGraphicDefinition,
   type Project,
 } from '../../src/domain';
-import { extractSharedSceneFromShot, updateSharedSceneMember } from '../../src/domain/services/SharedSceneService';
+import { createShotFromSharedScene, extractSharedSceneFromShot, updateSharedSceneMember } from '../../src/domain/services/SharedSceneService';
 import { applyRecurringPerformanceRule } from '../../src/domain/services/TimelineIntelligenceService';
 import { BUILTIN_UNIVERSAL_MOTIONS } from '../../src/domain/universal-motion-library';
 import { applyUniversalMotionRetarget } from '../../src/domain/services/UniversalMotionService';
@@ -550,7 +550,7 @@ describe('ProjectResourceImportService integration', () => {
     const importer = new ProjectResourceImportService({ projectService: projects, getCurrentProjectSnapshot: readSnapshot });
     for (const { entry } of [sound!, graphic, firstImage, secondImage]) {
       const result = await runLibraryOperation({ library, resources: importer, readSnapshot },
-        libraryDirectory, { kind: 'select', entryId: entry.id }, scope);
+        libraryDirectory, { kind: 'select', entryId: entry.id, mode: entry.kind === 'audio' ? 'follow' : entry.kind === 'image' ? 'frozen' : 'independent' }, scope);
       if (!result.selection?.ok || result.selection.status !== 'selected') throw new Error('No selected package.');
       expect(result.selection.items).toMatchObject([{ id: entry.definitionId, kind: entry.kind }]);
       expect(result.selection.items).toHaveLength(1);
@@ -560,8 +560,49 @@ describe('ProjectResourceImportService integration', () => {
     }
     const opened = (await projects.openReadOnly(doc.projectRoot)).project;
     expect(opened.assets.find(asset => asset.kind === 'audio')?.sha256).toBe(sha256(bytes));
-    expect(opened.assets.filter(asset => asset.name.startsWith('同名图'))).toHaveLength(2);
+    const images = opened.libraryInstallations?.filter(row => row.kind === 'image') ?? [];
+    expect(images).toHaveLength(2);
+    expect(images.map(row => opened.assets.find(asset => asset.id === row.targetId)?.sha256)).toEqual([sha256(TINY_PNG_B), sha256(TINY_PNG_A)]);
     expect(opened.animations[0]).toMatchObject({ kind: 'fla-graphic', name: 'HeroGraphic' });
+    const soundBinding = opened.libraryInstallations?.find(row => row.kind === 'audio');
+    expect(soundBinding).toMatchObject({ targetId: opened.assets.find(asset => asset.kind === 'audio')?.id, mode: 'follow' });
+    expect(opened.libraryInstallations?.map(row => row.mode)).toEqual(['follow', 'independent', 'frozen', 'frozen']);
+    const updatedAudio = Buffer.from(bytes);
+    updatedAudio.writeInt16LE(1400, 44);
+    await writeFile(path.join(sourceRoot, 'assets', 'cue.wav'), updatedAudio);
+    await writeFile(sourceFile, JSON.stringify(ProjectSchema.parse({ ...source, assets: source.assets.map(asset =>
+      asset.id === audioId ? { ...asset, sha256: sha256(updatedAudio) } : asset),
+    })));
+    const nextSound = await library.publishResource({ ...input, resource: { kind: 'audio', id: audioId } });
+    const access = { library, resources: importer, readSnapshot };
+    const inspect = await runLibraryOperation(access, libraryDirectory,
+      { kind: 'inspect-installation', installationId: soundBinding!.id }, scope);
+    expect(inspect.installation).toMatchObject({ canUpgrade: true, localChanged: false });
+    const requested = await runLibraryOperation(access, libraryDirectory,
+      { kind: 'sync-installation', installationId: soundBinding!.id }, scope);
+    if (!requested.selection?.ok || requested.selection.status !== 'selected' || !requested.selection.recommendedResource) {
+      throw new Error('Expected published update.');
+    }
+    const following = await importer.importResources({ ...scope, sourceToken: requested.selection.sourceToken,
+      resources: [requested.selection.recommendedResource] });
+    expect(following.project.assets.filter(item => item.kind === 'audio')).toMatchObject([
+      { id: soundBinding!.targetId, sha256: sha256(updatedAudio) },
+    ]);
+    expect(following.project.libraryInstallations?.find(row => row.id === soundBinding!.id)?.versionId).toBe(nextSound.version.id);
+    scope = { ...scope, project: following.project, baseRevision: following.savedRevision };
+
+    await writeFile(path.join(sourceRoot, 'assets', 'cue.wav'), bytes);
+    await writeFile(sourceFile, original);
+    await library.publishResource({ ...input, resource: { kind: 'audio', id: audioId } });
+    const edited = await projects.save(doc.projectRoot, { ...scope.project, assets: scope.project.assets.map(asset =>
+      asset.id === soundBinding?.targetId ? { ...asset, name: '手改提示音' } : asset) }, scope.baseRevision + 1);
+    scope = { ...scope, project: edited.project, baseRevision: scope.baseRevision + 1 };
+    const changed = await runLibraryOperation({ library, resources: importer, readSnapshot }, libraryDirectory,
+      { kind: 'inspect-installation', installationId: soundBinding!.id }, scope);
+    expect(changed.installation).toMatchObject({ name: '手改提示音', localChanged: true,
+      installedVersionId: nextSound.version.id, sourceAvailable: true, canUpgrade: false });
+    await expect(runLibraryOperation(access, libraryDirectory, { kind: 'sync-installation', installationId: soundBinding!.id }, scope))
+      .rejects.toThrow(/本地有修改/);
     expect(await readFile(sourceFile, 'utf8')).toBe(original);
   });
 
@@ -1587,21 +1628,43 @@ describe('ProjectResourceImportService integration', () => {
     const published = await library.publishResource({ libraryDirectory: catalog, sourceProjectRoot: sourceRoot,
       resource: { kind: 'shared-scene', id: scene.id } });
     const standalone = await projectService.createAt(dir, 'standalone', { name: '独立片场' });
-    const libraryScope = { projectRoot: standalone.projectRoot, project: standalone.project, baseRevision: 0, openInstanceId: 9 };
-    const readSnapshot = () => ({ ...libraryScope, revision: 0 });
+    let libraryScope = { projectRoot: standalone.projectRoot, project: standalone.project, baseRevision: 0, openInstanceId: 9 };
+    const readSnapshot = () => ({ ...libraryScope, revision: libraryScope.baseRevision });
     const libraryImporter = new ProjectResourceImportService({ projectService, getCurrentProjectSnapshot: readSnapshot });
     const picked = await runLibraryOperation({ library, resources: libraryImporter, readSnapshot }, catalog,
-      { kind: 'select', entryId: published.entry.id }, libraryScope);
+      { kind: 'select', entryId: published.entry.id, mode: 'follow' }, libraryScope);
     if (!picked.selection?.ok || picked.selection.status !== 'selected') throw new Error('No standalone scene.');
     const sceneInput = { ...libraryScope, sourceToken: picked.selection.sourceToken, resources: [{ kind: 'shared-scene' as const, id: scene.id }] };
     expect(libraryImporter.previewImport(sceneInput)).toMatchObject({ ok: true, assetCount: 1 });
-    await libraryImporter.importResources(sceneInput);
+    const imported = await libraryImporter.importResources(sceneInput);
     const standaloneScene = (await projectService.openReadOnly(standalone.projectRoot)).project;
     expect(standaloneScene.shots).toEqual([]);
     const standaloneArt = standaloneScene.assets[0]!;
     expect(standaloneArt.name).toBe('MountainBg');
     expect(standaloneScene.sharedScenes?.[0]?.members[0]?.source).toMatchObject({ kind: 'asset', assetId: standaloneArt.id });
     expect(standaloneScene.sharedScenes?.[0]?.id).not.toBe(scene.id);
+    const fresh = standaloneScene.sharedScenes![0]!;
+    const linked = createShotFromSharedScene(standaloneScene, fresh.id, { name: '实例' });
+    const editedSource = updateSharedSceneMember(source, scene.id, member.memberId, { x: 620 }).project;
+    await writeFile(path.join(sourceRoot, 'project.json'), JSON.stringify(editedSource));
+    const newer = await library.publishResource({ libraryDirectory: catalog, sourceProjectRoot: sourceRoot,
+      resource: { kind: 'shared-scene', id: scene.id } });
+    const localRevision = imported.savedRevision + 1;
+    const stored = await projectService.save(standalone.projectRoot, linked.project, localRevision);
+    libraryScope = { ...libraryScope, baseRevision: localRevision, project: stored.project };
+    const lease = stored.project.libraryInstallations?.find(item => item.kind === 'shared-scene');
+    if (!lease) throw new Error('Missing persisted scene installation.');
+    const update = await runLibraryOperation({ library, resources: libraryImporter, readSnapshot }, catalog,
+      { kind: 'sync-installation', installationId: lease.id }, libraryScope);
+    if (!update.selection?.ok || update.selection.status !== 'selected' || !update.selection.recommendedResource)
+      throw new Error('No compatible scene update.');
+    const upgraded = await libraryImporter.importResources({ ...libraryScope, sourceToken: update.selection.sourceToken,
+      resources: [update.selection.recommendedResource] });
+    expect(upgraded.project.sharedScenes).toMatchObject([{ id: fresh.id, members: [{ memberId: fresh.members[0]!.memberId, x: 620 }] }]);
+    expect(upgraded.project.shots[0]?.layers[0]).toMatchObject({ id: linked.shot.layers[0]!.id, x: 620 });
+    expect(upgraded.project.assets).toHaveLength(1);
+    expect(upgraded.project.libraryInstallations?.[0]?.versionId).toBe(newer.version.id);
+    await writeFile(path.join(sourceRoot, 'project.json'), original);
     expect(await readFile(path.join(sourceRoot, 'project.json'), 'utf8')).toBe(original);
   });
 

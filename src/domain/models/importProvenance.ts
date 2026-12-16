@@ -10,6 +10,22 @@ export const ResourceLibraryBindingSchema = z.strictObject({
 export type ResourceLibraryMode = z.infer<typeof ResourceLibraryModeSchema>;
 export type ResourceLibraryBinding = z.infer<typeof ResourceLibraryBindingSchema>;
 
+export const ResourceLibraryResourceKindSchema = z.enum([
+  'character', 'image', 'audio', 'animation', 'shot-template', 'whole-shot', 'shared-scene',
+  'animation-segment', 'motion-preset', 'action-recipe', 'universal-motion', 'character-action', 'character-pose', 'character-skin',
+]);
+export type ResourceLibraryResourceKind = z.infer<typeof ResourceLibraryResourceKindSchema>;
+export const NativeResourceLibraryKindSchema = ResourceLibraryResourceKindSchema.exclude(['character']);
+export type NativeResourceLibraryKind = z.infer<typeof NativeResourceLibraryKindSchema>;
+export const NativeResourceLibraryInstallationSchema = ResourceLibraryBindingSchema.omit({ pendingSlots: true }).extend({
+  id: IdSchema, kind: NativeResourceLibraryKindSchema, sourceId: IdSchema, targetId: IdSchema, actorId: IdSchema.optional(),
+  sourceMemberIds: z.array(IdSchema).optional(),
+  installedSignature: z.string().regex(/^[a-f0-9]{64}$/),
+  actorBinding: z.strictObject({ characterId: IdSchema, partMap: z.record(IdSchema, IdSchema),
+    boneMap: z.record(IdSchema, IdSchema).optional() }).optional(),
+});
+export type NativeResourceLibraryInstallation = z.infer<typeof NativeResourceLibraryInstallationSchema>;
+
 /**
  * Minimal cross-project import provenance stored optionally on imported
  * Animation and Character definitions.

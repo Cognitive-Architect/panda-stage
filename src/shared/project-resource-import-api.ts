@@ -198,6 +198,8 @@ export const ProjectResourceImportChooseResponseSchema = z.union([
       sourceToken: IdSchema,
       sourceProjectName: z.string().trim().min(1).max(300),
       items: z.array(ProjectResourceImportOptionSchema).max(2_000),
+      recommendedResource: ProjectResourceImportSelectionSchema.optional(),
+      preferVerifiedAssetReuse: z.literal(true).optional(),
       appearanceImages: z.array(ImageAssetSchema).optional(),
       appearanceRoles: z.array(z.strictObject({
         id: IdSchema, name: z.string(), whole: IdSchema.optional(), rig: BorrowedRigSchema.optional(),

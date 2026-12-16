@@ -1,3 +1,4 @@
+import { nativeLibraryDefinitions } from '../../domain/services/NativeResourceLibraryInstallation';
 import type { Project } from '../../domain/models/project';
 import { randomUUID } from 'node:crypto';
 import { lstat, mkdir, realpath, rename } from 'node:fs/promises';
@@ -216,6 +217,10 @@ export class LocalResourceLibraryService {
         const info = await lstat(this.fileSystem.projectFilePath(root));
         if (!info.isFile() || info.isSymbolicLink()) throw new Error('工程文件不可用。');
         const { project } = await this.projectService.openReadOnly(root);
+        for (const link of project.libraryInstallations ?? []) if (link.entryId === entry.id && link.versionId === versionId && link.mode !== 'independent') {
+          const definition = nativeLibraryDefinitions(project, link.kind, link.actorId).find(item => item.id === link.targetId);
+          if (definition) references.push({ projectName: project.name, characterName: definition.name, mode: link.mode });
+        }
         for (const character of project.characters) {
           const link = character.importProvenance?.library;
           if (link && link.entryId === entry.id && link.mode !== 'independent' &&

@@ -1,3 +1,5 @@
+import { nativeLibraryDefinitions } from '../../domain/services/NativeResourceLibraryInstallation';
+import { libraryDefinitionDigest, nativeLibraryUpgradeReason } from '../services/NativeLibraryInstallationService';
 import { librarySlotKey, previewResourceLibraryCharacterSync } from '../../domain/services/ResourceLibraryCharacterSync';
 import path from 'node:path';
 import type { ProjectResourceImportChooseRequest } from '../../shared/project-resource-import-api';
@@ -27,6 +29,35 @@ export async function runLibraryOperation(access: ResourceLibraryAccess, directo
   const snapshot = access.readSnapshot(scope.projectRoot);
   if (!snapshot || snapshot.project.id !== scope.project.id || snapshot.revision !== scope.baseRevision ||
       snapshot.openInstanceId !== scope.openInstanceId) throw new Error('工程版本已变化，请重新打开资源库操作。');
+  if (operation.kind === 'inspect-installation' || operation.kind === 'sync-installation') {
+    const binding = snapshot.project.libraryInstallations?.find(row => row.id === operation.installationId);
+    if (!binding) throw new Error('此资源未安装或已被移除。');
+    const target = nativeLibraryDefinitions(snapshot.project, binding.kind, binding.actorId).find(row => row.id === binding.targetId);
+    const entry = (await access.library.list(directory, { includeRetired: true }).catch(() => []))
+      .find(row => row.id === binding.entryId && row.definitionId === binding.sourceId && row.kind === binding.kind);
+    const availableVersion = entry?.versions.at(-1);
+    const sourceAvailable = !!entry?.versions.some(row => row.id === binding.versionId);
+    const reason = nativeLibraryUpgradeReason(snapshot.project, binding);
+    const canUpgrade = sourceAvailable && !entry?.retired && !!availableVersion && availableVersion.id !== binding.versionId && !reason;
+    if (operation.kind === 'sync-installation') {
+      if (!canUpgrade) throw new Error(reason ?? '没有可安全同步的来源版本。');
+      const { projectRoot, version } = await access.library.resolveVersion(directory, binding.entryId, availableVersion?.id);
+      const selection = await access.resources.selectSourceProject(
+        { projectRoot: snapshot.projectRoot, project: snapshot.project, baseRevision: snapshot.revision, openInstanceId: scope.openInstanceId },
+        projectRoot, ['character-action', 'character-pose', 'character-skin'].includes(binding.kind), binding.kind === 'whole-shot',
+        { entryId: binding.entryId, versionId: version.id, characterId: binding.sourceId,
+          resource: { kind: binding.kind, id: binding.sourceId },
+          nativeUpgrade: { installationId: binding.id, recommendation: { kind: binding.kind, id: binding.sourceId,
+            ...(binding.actorBinding ? { actionTarget: binding.actorBinding } : {}) } } });
+      return { selection };
+    }
+    return { installation: {
+      installationId: binding.id, entryId: binding.entryId, kind: binding.kind, mode: binding.mode,
+      installedVersionId: binding.versionId, availableVersionId: entry?.versions.at(-1)?.id ?? null, retired: !!entry?.retired,
+      localPresent: !!target, localChanged: !!target && libraryDefinitionDigest(snapshot.project, binding.kind, target) !== binding.installedSignature,
+      canUpgrade, ...(reason ? { reason } : {}), sourceAvailable, name: target?.name ?? entry?.name ?? '已移除资源',
+    } };
+  }
   if (operation.kind === 'publish') {
     const published = await access.library.publishCharacter({ ...operation, libraryDirectory: directory,
       sourceProjectRoot: snapshot.projectRoot, expectedProject: snapshot.project });
@@ -73,6 +104,6 @@ export async function runLibraryOperation(access: ResourceLibraryAccess, directo
   const selection = await access.resources.selectSourceProject(
     { projectRoot: snapshot.projectRoot, project: snapshot.project, baseRevision: snapshot.revision, openInstanceId: scope.openInstanceId },
     projectRoot, ['character-action', 'character-pose', 'character-skin'].includes(entry.kind), entry.kind === 'whole-shot', { entryId: entry.id, versionId: version.id,
-      characterId, resource: { kind: entry.kind, id: entry.definitionId } });
+      characterId, mode: operation.mode, resource: { kind: entry.kind, id: entry.definitionId } });
   return { selection };
 }

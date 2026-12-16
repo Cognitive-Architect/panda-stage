@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
 import { createPortal } from 'react-dom';
 import type { ResourceLibraryEntry, ResourceLibraryNativeRequest, ResourceLibraryNativeResponse, ResourceLibraryResourceKind } from '../../../shared/resource-library-api';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
+import { editNativeLibraryMode, nativeLibraryDefinitions } from '../../../domain/services/NativeResourceLibraryInstallation';
 import { nativeActorResources } from '../../../domain/services/ProjectActorResourceTransfer';
 import { setResourceLibraryCharacterMode } from '../../../domain/services/ResourceLibraryCharacterSync';
 import type { ResourceLibraryMode } from '../../../domain/models/importProvenance';
@@ -25,6 +26,8 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
 }) {
   const [catalog, setCatalog] = useState<Catalog>();
   const [selected, setSelected] = useState('');
+  const [importMode, setImportMode] = useState<ResourceLibraryMode | ''>('');
+  const [installation, setInstallation] = useState<Extract<ResourceLibraryNativeResponse, { status: 'installation' }>['installation']>();
   const [versionId, setVersionId] = useState('');
   const [search, setSearch] = useState('');
   const [category, setCategory] = useState('');
@@ -98,6 +101,7 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
     if (!api || busy || !isCurrent()) return;
     setBusy(true);
     setPurgePlan(undefined);
+    setInstallation(undefined);
     setNotice('');
     setSyncResult(undefined);
     setSyncSelection(undefined);
@@ -129,6 +133,7 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
         setSyncResult(response.sync);
         if (response.retired) setNotice('此来源已退役，保持当前版本，不会同步。');
       }
+      if (response.status === 'installation') setInstallation(response.installation);
       if (response.status === 'purge-plan') setPurgePlan(response.plan);
       if (response.status === 'purged') {
         setCatalog(previous => previous ? { ...previous, entries: previous.entries.flatMap(item =>
@@ -141,7 +146,8 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
         const result = response.selection;
         if (!result.ok) setError(result.error.message);
         else if (result.status === 'selected') {
-          const selection = { sourceToken: result.sourceToken, sourceProjectName: result.sourceProjectName, items: result.items };
+          const selection = { sourceToken: result.sourceToken, sourceProjectName: result.sourceProjectName, items: result.items, ...(result.recommendedResource ? { recommendedResource: result.recommendedResource } : {}),
+            ...(result.preferVerifiedAssetReuse ? { preferVerifiedAssetReuse: result.preferVerifiedAssetReuse } : {}) };
           if (response.sync) {
             setSyncResult(response.sync);
             setSyncSelection(selection);
@@ -242,6 +248,7 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
             {entries.map(item => <li key={item.id}>
               <Button variant="secondary" aria-pressed={selected === item.id} disabled={busy} onClick={() => {
                 setPurgePlan(undefined);
+                setImportMode('');
                 setSelected(item.id);
                 setVersionId('');
                 setEditName(item.name);
@@ -254,8 +261,12 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
             <label>版本<select value={versionId || entry.versions.at(-1)?.id} disabled={busy} onChange={event => { setPurgePlan(undefined); setVersionId(event.target.value); }}>
               {entry.versions.map((version, i) => <option key={version.id} value={version.id}>第 {i + 1} 版</option>)}
             </select></label>
+            <label>导入关系<select value={importMode || (entry.kind === 'character' ? 'follow' : 'independent')} disabled={busy || !!entry.retired}
+              onChange={event => setImportMode(event.target.value as ResourceLibraryMode)}>
+              <option value="follow">跟随</option><option value="frozen">冻结</option><option value="independent">独立</option>
+            </select></label>
             <Button disabled={busy || !!entry.retired} onClick={() => void operate(() => ({ kind: 'select', libraryToken: catalog.libraryToken,
-              scope: scope(), entryId: entry.id, ...(versionId ? { versionId } : {}) }))}>预览并导入</Button>
+              scope: scope(), entryId: entry.id, mode: importMode || (entry.kind === 'character' ? 'follow' : 'independent'), ...(versionId ? { versionId } : {}) }))}>预览并导入</Button>
             <Button variant="secondary" disabled={busy} onClick={() => void operate(() => ({ kind: 'edit', libraryToken: catalog.libraryToken,
               entryId: entry.id, patch: { favorite: !entry.favorite } }))}>{entry.favorite ? '取消收藏' : '收藏'}</Button>
             <Button variant="secondary" disabled={busy} onClick={() => {
@@ -326,6 +337,41 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
             })}
           </ul>
         </details>}
+        {!!snapshot.project.libraryInstallations?.length && <details className="animation-key-selection">
+          <summary>已安装的其他资源</summary>
+          <ul>{snapshot.project.libraryInstallations.map(row => {
+            const local = nativeLibraryDefinitions(snapshot.project, row.kind, row.actorId).find(definition => definition.id === row.targetId);
+            const source = catalog?.entries.find(entry => entry.id === row.entryId);
+            return <li key={row.id}>
+              <span>{local?.name ?? source?.name ?? '已移除资源'} · {resourceNames[row.kind]}</span>
+              <label>版本关系<select value={row.mode} disabled={busy || row.mode === 'independent'}
+                onChange={event => {
+                  try {
+                    const current = scope();
+                    const updated = editNativeLibraryMode(current.project, row.id, row.versionId, event.target.value as ResourceLibraryMode);
+                    if (updated !== current.project) editorProjectStore.updateProject(updated, '设置资源库版本关系');
+                    setInstallation(undefined);
+                  } catch (cause) {
+                    setError(cause instanceof Error ? cause.message : '无法更改资源的版本关系。');
+                  }
+                }}>
+                <option value="follow">跟随</option><option value="frozen">冻结</option><option value="independent">独立</option>
+              </select></label>
+              <Button disabled={busy || !catalog} variant="secondary" onClick={() => void operate(() => ({
+                kind: 'inspect-installation', libraryToken: catalog!.libraryToken, installationId: row.id, scope: scope(),
+              }))}>查看安装版本与差异</Button>
+            </li>;
+          })}</ul>
+        </details>}
+        {installation && <section aria-label="已安装资源的版本差异">
+          <p>{installation.name}：{!installation.localPresent ? '本地定义已移除。' : installation.localChanged ? '本地定义已修改。' : '本地定义与安装时一致。'}</p>
+          <p>{installation.retired ? '来源已退役。' : !installation.sourceAvailable ? '原始来源不可用；保留本地内容。'
+            : installation.availableVersionId !== installation.installedVersionId ? '来源已有新版。' : '已安装版本与库中最新版本相同。'}</p>
+          {installation.reason && <p>{installation.reason}</p>}
+          {installation.canUpgrade && catalog && <Button disabled={busy} onClick={() => void operate(() => ({
+            kind: 'sync-installation', libraryToken: catalog.libraryToken, installationId: installation.installationId, scope: scope(),
+          }))}>预检新版并同步</Button>}
+        </section>}
         {syncResult && <section aria-label="资源版本差异">
           <p>{syncResult.availableVersionId === syncResult.installedVersionId && !syncResult.changes.some(row => row.status !== 'unchanged')
             ? '已是所选版本' : syncResult.mode === 'frozen' ? '此角色保持冻结；切回跟随后可同步。' : '同步将保留本地覆盖。'}</p>

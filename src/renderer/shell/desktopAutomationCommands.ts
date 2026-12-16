@@ -1,3 +1,4 @@
+import { editNativeLibraryMode } from '../../domain/services/NativeResourceLibraryInstallation';
 import { setResourceLibraryCharacterMode } from '../../domain/services/ResourceLibraryCharacterSync';
 import { shotApproval } from '../../domain/services/ShotFinalService';
 import { listShotTakes } from '../../domain/services/ShotTakeService';
@@ -888,6 +889,13 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       }, '桌面自动化批量编辑');
       return outcome(current.revision, { command: command.name, steps,
         ...(references.size > 0 ? { references: Object.fromEntries(references) } : {}) });
+    }
+    if (command.name === 'resource.library.installation.mode') {
+      const change = editorProjectStore.editProjectWithResult(project => ({
+        project: editNativeLibraryMode(project, command.installationId, command.expectedVersionId, command.mode),
+        value: { installationId: command.installationId, mode: command.mode },
+      }), '设置资源库版本关系');
+      return outcome(current.revision, { command: command.name, ...change.value });
     }
     if (command.name === 'character.library.mode') {
       const change = editorProjectStore.editProjectWithResult(project => ({

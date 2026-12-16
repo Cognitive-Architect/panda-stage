@@ -81,6 +81,7 @@ export function registerProjectResourceImportIpcHandlers(
         const result = await runLibraryOperation(libraryAccess, chosen.directory, request, 'scope' in request ? request.scope : undefined);
         if ('selection' in result && result.selection) return contract.response.parse({ status: 'source', selection: result.selection, sync: result.sync });
         if ('sync' in result && result.sync) return contract.response.parse({ status: 'sync-plan', sync: result.sync, retired: result.retired });
+        if ('installation' in result && result.installation) return contract.response.parse({ status: 'installation', installation: result.installation });
         if ('plan' in result && result.plan) return contract.response.parse({ status: 'purge-plan', plan: result.plan });
         if ('purged' in result && result.purged) return contract.response.parse({ status: 'purged', ...result.purged });
         if ('entries' in result) return contract.response.parse({ status: 'catalog', libraryToken: chosen.token, ...result });
