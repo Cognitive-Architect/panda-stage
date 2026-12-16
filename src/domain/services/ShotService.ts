@@ -89,6 +89,8 @@ export interface CreateShotFromTemplateInput {
  * Structure-only content has no dialogues; a full duplicate keeps them.
  */
 interface ShotContent {
+  timelineMarkers?: Shot['timelineMarkers'];
+  effectCues?: Shot['effectCues'];
   durationMs: number;
   defaultSubtitleStyleId: string;
   layers: Shot['layers'];
@@ -174,6 +176,8 @@ function retainShotContent(
     dialogues: retainedDialogues,
     ...(!structureOnly && source.dialogueAnchors?.length ? { dialogueAnchors: source.dialogueAnchors } : {}),
     timelineEvents: retainedTimelineEvents,
+    ...(!structureOnly && source.timelineMarkers?.length ? { timelineMarkers: source.timelineMarkers } : {}),
+    ...(!structureOnly && source.effectCues?.length ? { effectCues: source.effectCues } : {}),
     ...(hidden ? { retainedBeyondDuration: { ...hidden, timelineEvents: hidden.timelineEvents.filter(keepEvent),
       audioClips: hidden.audioClips.filter(keepAudio) } } : {}),
     ...(source.camera !== undefined ? { camera: source.camera } : {}),
@@ -186,7 +190,7 @@ function retainShotContent(
  * time links are remapped to the new IDs; unknown internal references degrade to
  * their safe form instead of leaking the old identity.
  */
-type ShotContentIdentity = 'layer' | 'event' | 'audio' | 'dialogue' | 'anchor' | 'camera' | 'intent' | 'rule';
+type ShotContentIdentity = 'layer' | 'event' | 'audio' | 'dialogue' | 'anchor' | 'camera' | 'intent' | 'rule' | 'marker' | 'effect';
 
 function cloneShotContent(
   content: ShotContent,
@@ -205,6 +209,7 @@ function cloneShotContent(
     [...new Set(items.map(item => item.id))].map(id => [id, instanceId(kind, id)]),
   );
   const audioClipIds = instanceIds('audio', [...content.audioClips, ...(hidden?.audioClips ?? [])]);
+  const markerIds = instanceIds('marker', content.timelineMarkers ?? []);
   const dialogueIds = instanceIds('dialogue', content.dialogues);
   const eventIds = instanceIds('event', [...allEvents, ...content.layers.flatMap(layer => parkedRigRecords(layer)
     .flatMap(record => [...record.events, ...(record.expressionEvents ?? []), ...(record.skinEvents ?? [])]))]);
@@ -376,6 +381,19 @@ function cloneShotContent(
           ? undefined
           : audioClipIds.get(dialogue.audioClipId),
     })),
+    ...(content.timelineMarkers?.length ? { timelineMarkers: content.timelineMarkers.map(marker => ({
+      ...marker, id: markerIds.get(marker.id)!,
+    })) } : {}),
+    ...(content.effectCues?.length ? { effectCues: content.effectCues.flatMap(cue => {
+      const ids = { event: eventIds, audio: audioClipIds, dialogue: dialogueIds, 'dialogue-anchor': anchorIds, marker: markerIds };
+      const id = ids[cue.driver.kind].get(cue.driver.id);
+      if (!id) return [];
+      const remap = (items: string[], map: ReadonlyMap<string, string>) => items.flatMap(id => map.get(id) ?? []);
+      return [{ ...cue, id: instanceId('effect', cue.id), driver: { ...cue.driver, id },
+        layerIds: remap(cue.layerIds, layerIds), eventIds: remap(cue.eventIds, eventIds), audioClipIds: remap(cue.audioClipIds, audioClipIds),
+        ...(cue.sourceLayerId ? { sourceLayerId: layerIds.get(cue.sourceLayerId) } : {}),
+      }];
+    }) } : {}),
     timelineEvents: content.timelineEvents.map(cloneEvent),
     ...(hidden ? { retainedBeyondDuration: {
       timelineEvents: retainedEvents.map(cloneEvent),
@@ -603,7 +621,7 @@ export function remapShotLayerSourceDefinition(
  * allocated.
  */
 export function buildShotFromTemplateSnapshot(
-  snapshot: ShotTemplateSnapshot & Partial<Pick<Shot, 'dialogues' | 'dialogueAnchors'>>,
+  snapshot: ShotTemplateSnapshot & Partial<Pick<Shot, 'dialogues' | 'dialogueAnchors' | 'timelineMarkers' | 'effectCues'>>,
   options: {
     allocateId: () => string;
     name: string;
@@ -833,6 +851,8 @@ export function buildShotFromTemplateSnapshot(
       };
     }) } : {}),
     ...(snapshot.dialogueAnchors?.length ? { dialogueAnchors: snapshot.dialogueAnchors } : {}),
+    ...(snapshot.timelineMarkers?.length ? { timelineMarkers: snapshot.timelineMarkers } : {}),
+    ...(snapshot.effectCues?.length ? { effectCues: snapshot.effectCues } : {}),
     timelineEvents: snapshot.timelineEvents.map(event => remapEvent(event)),
     ...(snapshot.retainedBeyondDuration ? { retainedBeyondDuration: {
       ...snapshot.retainedBeyondDuration,

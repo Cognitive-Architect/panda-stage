@@ -318,3 +318,25 @@ it('guards v1 editing envelopes against a GUI revision change and preserves ungu
   expect(command({ ...edit, session })).toMatchObject({ ok: true, data: { changed: true, dirty: true } });
   expect(editorProjectStore.getSnapshot()!.project.shots[0]!.dialogues[0]!.text).toBe('CLI edit');
 });
+
+it('generates an editable linked flash through Animator and follows its marker in the same revision', () => {
+  editorProjectStore.open('C:/tmp/cli-effect.pandastage', buildProject());
+  shotStore.select(IDS.shot);
+  const state = command({ name: 'state' });
+  if (!state.ok) throw new Error(state.message);
+  const context = { session: state.data.session, shotId: IDS.shot };
+  const mark = command({ ...context, name: 'effects.marker.set', title: 'Beat', timeMs: 500,
+    expectedRevision: editorProjectStore.getSnapshot()!.revision });
+  expect(mark.ok).toBe(true);
+  const beat = editorProjectStore.getSnapshot()!.project.shots[0]!.timelineMarkers![0]!;
+  const generated = command({ ...context, name: 'effects.burst.generate', sourceLayerId: IDS.layerAsset, anchorLayerId: IDS.layerChar,
+    style: 'flash', driver: { kind: 'marker', id: beat.id }, durationFrames: 4, radius: 80, seed: 1,
+    expectedRevision: editorProjectStore.getSnapshot()!.revision });
+  expect(generated).toMatchObject({ ok: true, data: { cue: { name: '冲击闪光', lastDriverMs: 500 } } });
+  const before = editorProjectStore.getSnapshot()!;
+  const moved = command({ ...context, name: 'effects.marker.set', markerId: beat.id, title: 'Beat', timeMs: 625,
+    expectedRevision: before.revision });
+  expect(moved).toMatchObject({ ok: true, data: { revision: before.revision + 1 } });
+  expect(command({ ...context, name: 'effects.inspect' })).toMatchObject({ ok: true,
+    data: { cues: [{ lastDriverMs: 625 }], markers: [{ timeMs: 625 }] } });
+});

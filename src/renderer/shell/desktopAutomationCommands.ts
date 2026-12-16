@@ -1,3 +1,4 @@
+import { bindEffectCue, effectDrivers, generateLinkedBurst, setEffectMarker, unbindEffectCue } from '../../domain/services/EffectCueService';
 import { collectCompositionAudioOccurrences } from '../../domain/composition-audio-occurrences';
 import { locateCompositionSourceFrame, observeCompositionPath } from '../../domain/services/CompositionPathService';
 import { exposeCompositionParameter, setCompositionParameterOverride } from '../../domain/services/CompositionParameterService';
@@ -897,6 +898,33 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       }, '桌面自动化批量编辑');
       return outcome(current.revision, { command: command.name, steps,
         ...(references.size > 0 ? { references: Object.fromEntries(references) } : {}) });
+    }
+    if (command.name === 'effects.inspect') {
+      const shot = current.project.shots.find(row => row.id === command.shotId);
+      if (!shot) return fail('NOT_FOUND', '找不到所选镜头。');
+      return outcome(current.revision, { command: command.name, drivers: effectDrivers(shot),
+        markers: shot.timelineMarkers ?? [], cues: shot.effectCues ?? [] });
+    }
+    if (command.name === 'effects.marker.set') {
+      const result = editorProjectStore.editProjectWithResult(project => {
+        const edited = setEffectMarker(project, command.shotId, { id: command.markerId, name: command.title, timeMs: command.timeMs });
+        return { project: edited.project, value: edited.marker };
+      }, '设置特效时间标记');
+      return outcome(current.revision, { command: command.name, marker: result.value });
+    }
+    if (command.name === 'effects.bind' || command.name === 'effects.burst.generate') {
+      const result = editorProjectStore.editProjectWithResult(project => {
+        const changed = command.name === 'effects.burst.generate'
+          ? generateLinkedBurst(project, command)
+          : bindEffectCue(project, command.shotId, { driver: command.driver, name: command.title, sourceLayerId: command.sourceLayerId,
+            layerIds: command.layerIds, eventIds: command.eventIds, audioClipIds: command.audioClipIds });
+        return { project: changed.project, value: changed.cue };
+      }, '生成并关联特效');
+      return outcome(current.revision, { command: command.name, cue: result.value });
+    }
+    if (command.name === 'effects.unbind') {
+      editorProjectStore.editProject(project => unbindEffectCue(project, command.shotId, command.cueId), '解除特效关联');
+      return outcome(current.revision, { command: command.name, cueId: command.cueId });
     }
     if (command.name === 'composition.list') return outcome(current.revision, {
       command: command.name, compositions: (current.project.compositions ?? []).map(item =>

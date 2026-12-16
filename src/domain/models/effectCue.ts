@@ -1,0 +1,59 @@
+import { z } from 'zod';
+import { IdSchema, NameSchema } from './common';
+import { dialogueAnchorTargetTimes } from './dialogueAnchor';
+import type { Shot } from './shot';
+
+const ms = z.number().int().nonnegative().safe();
+const edge = z.enum(['start', 'end']);
+export const EffectDriverSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('event'), id: IdSchema, edge }),
+  z.strictObject({ kind: z.literal('marker'), id: IdSchema }),
+  z.strictObject({ kind: z.literal('dialogue'), id: IdSchema, edge }),
+  z.strictObject({ kind: z.literal('dialogue-anchor'), id: IdSchema }),
+  z.strictObject({ kind: z.literal('audio'), id: IdSchema, edge }),
+]);
+export type EffectDriver = z.infer<typeof EffectDriverSchema>;
+export const TimelineMarkerSchema = z.strictObject({ id: IdSchema, name: NameSchema, timeMs: ms });
+export const EffectCueSchema = z.strictObject({
+  id: IdSchema,
+  name: NameSchema,
+  driver: EffectDriverSchema,
+  lastDriverMs: ms,
+  sourceLayerId: IdSchema.optional(),
+  layerIds: z.array(IdSchema).max(128),
+  eventIds: z.array(IdSchema).max(2048),
+  audioClipIds: z.array(IdSchema).max(128),
+  cameraKeyTimes: z.array(ms).max(128).optional(),
+});
+export type EffectCue = z.infer<typeof EffectCueSchema>;
+
+export function effectDriverTime(shot: Shot, driver: EffectDriver): number | undefined {
+  if (driver.kind === 'marker') return shot.timelineMarkers?.find(row => row.id === driver.id)?.timeMs;
+  if (driver.kind === 'dialogue-anchor') {
+    const anchor = shot.dialogueAnchors?.find(row => row.id === driver.id);
+    return anchor && dialogueAnchorTargetTimes(shot, anchor)[0];
+  }
+  const record = (driver.kind === 'event' ? shot.timelineEvents : driver.kind === 'audio' ? shot.audioClips : shot.dialogues)
+    .find(row => row.id === driver.id);
+  return record?.[driver.edge === 'start' ? 'startMs' : 'endMs'];
+}
+
+export function normalizeEffectCues(shot: Shot): Shot {
+  if (!shot.effectCues?.length) return shot;
+  const layers = new Set(shot.layers.map(row => row.id));
+  const events = new Set(shot.timelineEvents.map(row => row.id));
+  const clips = new Set(shot.audioClips.map(row => row.id));
+  const cues = shot.effectCues.flatMap(cue => {
+    if (effectDriverTime(shot, cue.driver) === undefined) return [];
+    const layerIds = cue.layerIds.filter(id => layers.has(id));
+    const eventIds = cue.eventIds.filter(id => events.has(id));
+    const audioClipIds = cue.audioClipIds.filter(id => clips.has(id));
+    const cameraKeyTimes = cue.cameraKeyTimes?.filter(time => shot.camera?.keys.some(key => key.timeMs === time));
+    if (!layerIds.length && !eventIds.length && !audioClipIds.length && !cameraKeyTimes?.length) return [];
+    if (layerIds.length === cue.layerIds.length && eventIds.length === cue.eventIds.length && audioClipIds.length === cue.audioClipIds.length && cameraKeyTimes?.length === cue.cameraKeyTimes?.length) return [cue];
+    return [{ ...cue, layerIds, eventIds, audioClipIds, ...(cameraKeyTimes?.length ? { cameraKeyTimes } : {}) }];
+  });
+  if (!cues.length) { const { effectCues: _removed, ...rest } = shot; return rest; }
+  return cues.length === shot.effectCues.length && cues.every((cue, i) => cue === shot.effectCues?.[i])
+    ? shot : { ...shot, effectCues: cues };
+}

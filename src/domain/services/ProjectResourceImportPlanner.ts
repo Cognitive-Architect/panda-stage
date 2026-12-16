@@ -402,7 +402,7 @@ function* timelinePartVisualSources(events: Shot['timelineEvents']) {
  * multiple selected items sharing animations/assets.
  */
 /** A whole Shot explicitly opted into by desktop automation, never a stored template. */
-type ShotSource = { id: string; name: string; authored?: Shot; snapshot: ShotTemplateSnapshot & Partial<Pick<Shot, 'dialogues' | 'dialogueAnchors' | 'sharedSceneLink' | 'recurringRules'>> };
+type ShotSource = { id: string; name: string; authored?: Shot; snapshot: ShotTemplateSnapshot & Partial<Pick<Shot, 'dialogues' | 'dialogueAnchors' | 'sharedSceneLink' | 'recurringRules' | 'timelineMarkers' | 'effectCues'>> };
 function shotSources(project: Project, templateIds: readonly string[], wholeIds: readonly string[] = [], compositionIds: readonly string[] = []): ShotSource[] {
   const snapshotIds = new Set(templateIds), authoredIds = new Set(wholeIds), nativeIds = new Set(compositionIds);
   return [...(project.shotTemplates ?? []).filter(item => snapshotIds.has(item.id)),

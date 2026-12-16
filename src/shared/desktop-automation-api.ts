@@ -1,3 +1,4 @@
+import { EffectDriverSchema } from '../domain/models/effectCue';
 import { CompositionCropSchema } from '../domain/models/composition';
 import { CompositionPlaybackSchema } from '../domain/models/compositionPlayback';
 import { CompositionParameterTargetSchema, CompositionParameterValueSchema } from '../domain/models/compositionParameters';
@@ -664,6 +665,20 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   assetEditStep.extend({ ...Scene, expectedRevision: TimeMsSchema }),
   z.strictObject({ name: z.literal('asset.delete'), ...Scene, expectedRevision: TimeMsSchema, assetId: z.uuid(),
     confirmPermanent: z.literal(true) }),
+  z.strictObject({ name: z.literal('effects.inspect'), ...Scene, shotId: z.uuid() }),
+  z.strictObject({ name: z.literal('effects.marker.set'), ...Scene, shotId: z.uuid(), expectedRevision: TimeMsSchema,
+    markerId: z.uuid().optional(), title: NameSchema, timeMs: TimeMsSchema }),
+  z.strictObject({ name: z.literal('effects.bind'), ...Scene, shotId: z.uuid(), expectedRevision: TimeMsSchema, driver: EffectDriverSchema,
+    title: NameSchema, sourceLayerId: z.uuid().optional(), layerIds: z.array(z.uuid()).max(128).default([]),
+    eventIds: z.array(z.uuid()).max(2048).default([]), audioClipIds: z.array(z.uuid()).max(128).default([]) }),
+  z.strictObject({ name: z.literal('effects.unbind'), ...Scene, shotId: z.uuid(), expectedRevision: TimeMsSchema, cueId: z.uuid() }),
+  z.strictObject({ name: z.literal('effects.burst.generate'), ...Scene, shotId: z.uuid(), expectedRevision: TimeMsSchema,
+    sourceLayerId: z.uuid(), anchorLayerId: z.uuid().optional(), driver: EffectDriverSchema,
+    startFrame: z.number().int().nonnegative().optional(), offsetFrames: z.number().int().min(-2400).max(2400).optional(),
+    center: z.strictObject({ x: z.number().finite(), y: z.number().finite() }).optional(), radius: z.number().positive().finite(),
+    durationFrames: z.number().int().min(1).max(2400), count: z.number().int().min(1).max(128).optional(),
+    seed: z.number().int().safe(), style: z.enum(['burst', 'speed-lines', 'flash']).optional(),
+    shakeStrength: z.number().finite().min(0).max(96).optional(), audioClipIds: z.array(z.uuid()).max(128).optional() }),
   z.strictObject({ name: z.literal('composition.create'), ...Scene, expectedRevision: TimeMsSchema,
     title: z.string().trim().min(1).max(200), durationMs: z.number().int().min(100),
     width: z.number().int().min(1).max(8192).optional(), height: z.number().int().min(1).max(8192).optional() }),

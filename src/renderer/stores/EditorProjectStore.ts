@@ -1,3 +1,4 @@
+import { followEffectCues } from '../../domain/services/EffectCueService';
 import { guardFinalShots } from '../../domain/services/ShotFinalService';
 import { preserveShotTakes } from '../../domain/services/ShotTakeService';
 import {
@@ -346,6 +347,7 @@ export class EditorProjectStore {
     if (rawProject === current.project) {
       return { project: current.project, changed: false };
     }
+    rawProject = followEffectCues(current.project, rawProject);
     const parsedProject = tryParseProjectShotEdit(current.project, rawProject) ?? ProjectSchema.parse(rawProject);
     this.assertSameProject(current.project, parsedProject);
     // Validated immutable catalogs that the domain transform did not replace

@@ -1,3 +1,4 @@
+import { EffectCueSchema, TimelineMarkerSchema, normalizeEffectCues } from './effectCue';
 import { CreativeIntentSchema, validateCreativeIntents } from './creativeIntent';
 import { z } from 'zod';
 import { DialogueAnchorSchema, normalizeDialogueAnchors } from './dialogueAnchor';
@@ -114,6 +115,8 @@ const ShotDataSchema = z
     audioClips: z.array(AudioClipSchema),
     creativeIntents: z.array(CreativeIntentSchema).optional(),
     timelineEvents: z.array(TimelineEventSchema).default([]),
+    timelineMarkers: z.array(TimelineMarkerSchema).max(512).refine(rows => new Set(rows.map(row => row.id)).size === rows.length).optional(),
+    effectCues: z.array(EffectCueSchema).max(512).refine(rows => new Set(rows.map(row => row.id)).size === rows.length).optional(),
     layers: z.array(LayerSchema),
     /** The only layer rendered with the background cover contract. */
     backgroundLayerId: IdSchema.nullable(),
@@ -130,4 +133,4 @@ const ShotDataSchema = z
   .superRefine(validateCreativeIntents);
 
 export type Shot = z.infer<typeof ShotDataSchema>;
-export const ShotSchema = ShotDataSchema.transform(normalizeDialogueAnchors);
+export const ShotSchema = ShotDataSchema.transform(shot => normalizeEffectCues(normalizeDialogueAnchors(shot)));
