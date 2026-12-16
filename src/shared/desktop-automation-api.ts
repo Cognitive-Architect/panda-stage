@@ -1,3 +1,4 @@
+import { ExportCacheActionSchema } from './export-cache';
 import { DesktopDirectorCommandSchema, DirectorReceiptSchema } from './desktop-automation-director-api';
 import { DesktopSeriesCommandSchema } from './desktop-automation-series-api';
 import { ExportObservationRegionSchema, ObservationOutputSchema, ObservationSamplesSchema } from './desktop-frame-observation';
@@ -978,6 +979,7 @@ export const DesktopAutomationSocketCommandSchema = z.discriminatedUnion('name',
   DesktopSeriesCommandSchema,
   ...DesktopAutomationCommandSchema.options,
   ...DesktopExportCommandSchema.options,
+  z.strictObject({ name: z.literal('export.cache'), ...Scene, action: ExportCacheActionSchema }),
   DesktopFrameObservationCommandSchema,
   ...DesktopLibraryCommandSchema.options,
   z.strictObject({ name: z.literal('edit.submit'), ...Scene, expectedRevision: TimeMsSchema,

@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { link, lstat, mkdir, readdir, unlink } from 'node:fs/promises';
+import { link, mkdir, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { setImmediate } from 'node:timers/promises';
@@ -12,7 +12,9 @@ import type { FrameFileSystem } from './FileSystemService';
 import type { FFmpegAdapter } from './FFmpegAdapter';
 import type { FrozenExportInput } from './ExportPreparationService';
 import { EncodedExportCheckpoint } from './export-encoded-checkpoint';
-import { MAX_EXPORT_SEGMENTS as maximumSegments, SEGMENT_CACHE_BYTES as segmentCacheBytes } from './export-cache-budget';
+import {
+  existingCacheFolder, MAX_EXPORT_SEGMENTS as maximumSegments, readSegmentSlots, SEGMENT_CACHE_BYTES as segmentCacheBytes,
+} from './export-cache-budget';
 import { isFrozenStill } from './export-still-shot';
 import { frozenVisualInputs, visualManifest } from './export-visual-inputs';
 import { prepareRepeatFrame } from './export-repeat-frame';
@@ -187,24 +189,17 @@ export async function planIndependentMp4Segments(input: FrozenExportInput, frame
 
 async function ownedFolder(directory: string): Promise<boolean> {
   await mkdir(directory, { recursive: false, mode: 0o700 }).catch(() => {});
-  return existingFolder(directory);
-}
-
-async function existingFolder(directory: string): Promise<boolean> {
-  const entry = await lstat(directory).catch(() => undefined);
-  return Boolean(entry?.isDirectory() && !entry.isSymbolicLink());
+  return existingCacheFolder(directory);
 }
 
 /** Reserve all hits before choosing slots for misses. Moving a shot must
  * never overwrite a later shot's still usable segment. */
 export async function matchSegmentSlots(cacheRoot: string, layout: Layout[], raw: boolean, slotLimit = 192) {
   const reordered = raw && layout.every(chunk => chunk.count >= 3);
-  const directory = path.join(cacheRoot, 'segments');
-  const readable = await existingFolder(cacheRoot) && await existingFolder(directory);
-  const occupied = new Set(readable ? await readdir(directory).catch(() => []) : []);
-  const records = await Promise.all(Array.from({ length: slotLimit }, (_, i) =>
-    occupied.has(String(i)) ? EncodedExportCheckpoint.inspect(path.join(directory, String(i)), segmentCacheBytes) : undefined));
-  const free = new Set(records.map((_, i) => i));
+  const records = slotLimit ? await readSegmentSlots(cacheRoot) : [];
+  // A smaller budget keeps the newest slots, even when they have high indices.
+  const free = new Set(records.map((_, i) => i)
+    .sort((a, b) => (records[b]?.modified ?? 0) - (records[a]?.modified ?? 0)).slice(0, slotLimit));
   const seen = new Map<string, number>();
   const matches = layout.map((chunk, index) => {
     const key = reordered ? hash(['closed-b3', chunk.cacheKey]) : chunk.cacheKey;
@@ -223,6 +218,7 @@ export async function matchSegmentSlots(cacheRoot: string, layout: Layout[], raw
 }
 
 export async function runIndependentMp4<T>(options: {
+  cacheOwner?: string; cachePlan?: { slotLimit: number; writes: number };
   layout: Layout[]; directory: string; cacheRoot: string; outputPath: string; profile: Profile;
   adapter: Adapter; fs: FrameFileSystem; signal: AbortSignal; verifyRoute: () => boolean;
   render: (io: {
@@ -233,8 +229,9 @@ export async function runIndependentMp4<T>(options: {
   const { layout, directory, cacheRoot, outputPath, profile, adapter, fs, signal, verifyRoute, render } = options;
   // x264 emits a different decoding delay for a 1–2 frame tail. Pick one
   // clock for the entire track, including every retained segment.
-  const { reordered, matches } = await matchSegmentSlots(cacheRoot, layout, Boolean(profile.raw));
-  const privateCache = await ownedFolder(cacheRoot) && await ownedFolder(path.join(cacheRoot, 'segments'))
+  const { reordered, matches } = await matchSegmentSlots(cacheRoot, layout, Boolean(profile.raw), options.cachePlan?.slotLimit);
+  let writes = options.cachePlan?.writes ?? maximumSegments;
+  const privateCache = options.cachePlan?.slotLimit !== 0 && await ownedFolder(cacheRoot) && await ownedFolder(path.join(cacheRoot, 'segments'))
     ? path.join(cacheRoot, 'segments') : undefined;
   let stage: FailureStage = '分段渲染与编码';
   let currentIndex = 0;
@@ -259,7 +256,7 @@ export async function runIndependentMp4<T>(options: {
         const chunk = layout[currentIndex]!;
         if (index === chunk.from) {
           restored = false;
-          const { key, slot: slotIndex, repeatOf } = matches[currentIndex]!;
+          const { key, slot: slotIndex, repeatOf, hit } = matches[currentIndex]!;
           const file = path.join(directory, chunk.name);
           if (repeatOf !== undefined) {
             // Identical closed GOP, already validated inside this private job.
@@ -272,11 +269,11 @@ export async function runIndependentMp4<T>(options: {
               encodedFramesReused += chunk.count;
             } catch { /* A filesystem without links can render this occurrence. */ }
           }
-          const slot = privateCache && slotIndex >= 0 && path.join(privateCache, String(slotIndex));
+          const slot = privateCache && (hit || writes > 0) && slotIndex >= 0 && path.join(privateCache, String(slotIndex));
           const usableSlot = slot && await ownedFolder(slot) ? slot : undefined;
-          cache = usableSlot ? new EncodedExportCheckpoint(usableSlot, key, segmentCacheBytes) : undefined;
-          const currentHit = await cache?.restore(file, signal);
-          const priorHit = !currentHit && usableSlot && chunk.legacyKey
+          cache = usableSlot ? new EncodedExportCheckpoint(usableSlot, key, segmentCacheBytes, options.cacheOwner) : undefined;
+          const currentHit = hit && await cache?.restore(file, signal);
+          const priorHit = hit && !currentHit && usableSlot && chunk.legacyKey
             ? await new EncodedExportCheckpoint(usableSlot, chunk.legacyKey, segmentCacheBytes).restore(file, signal)
             : false;
           if (currentHit || priorHit) {
@@ -286,7 +283,7 @@ export async function runIndependentMp4<T>(options: {
               if (restored) {
                 signature ??= found;
                 assertRoute();
-                if (priorHit) await cache?.retain(file, signal);
+                if (priorHit && writes > 0 && cache) { writes--; await cache.retain(file, signal); }
                 encodedSegmentsReused++;
                 encodedFramesReused += chunk.count;
               }
@@ -326,7 +323,7 @@ export async function runIndependentMp4<T>(options: {
         if (signature && signature !== found) throw new Error('Independent MP4 segments have different decoder configuration.');
         signature ??= found;
         assertRoute();
-        await cache?.retain(file, signal);
+        if (writes > 0 && cache) { writes--; await cache.retain(file, signal); }
         currentIndex++;
         stage = '分段渲染与编码';
       },

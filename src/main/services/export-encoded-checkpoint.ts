@@ -28,10 +28,11 @@ async function stageTrack(source: string, destination: string) {
 
 /** One complete independent video track, never partial GOPs or the final user output. */
 export class EncodedExportCheckpoint {
-  constructor(private readonly directory: string, private readonly identity: string, private readonly byteLimit = limit) {}
+  constructor(private readonly directory: string, private readonly identity: string, private readonly byteLimit = limit,
+    private readonly owner?: string) {}
 
   /** Read-only hint for planning. Never authorizes publishing a track. */
-  static async inspect(directory: string, byteLimit = limit) {
+  static async inspect(directory: string, byteLimit = limit, includeExpired = false) {
     const video = path.join(directory, 'silent.track');
     const marker = path.join(directory, 'silent.json');
     try {
@@ -39,9 +40,9 @@ export class EncodedExportCheckpoint {
       if (!dir.isDirectory() || dir.isSymbolicLink()) return;
       const record = await lstat(marker);
       if (!record.isFile() || record.isSymbolicLink() || record.size > 512 ||
-          Date.now() - record.mtimeMs > ttlMs) return;
+          (!includeExpired && Date.now() - record.mtimeMs > ttlMs)) return;
       const fd = await open(marker, 'r');
-      let parsed: { key?: unknown; digest?: unknown; size?: unknown };
+      let parsed: { owner?: unknown; key?: unknown; digest?: unknown; size?: unknown };
       try {
         const opened = await fd.stat();
         if (!opened.isFile() || opened.dev !== record.dev || opened.ino !== record.ino || opened.size !== record.size) return;
@@ -53,7 +54,8 @@ export class EncodedExportCheckpoint {
           typeof parsed.size !== 'number' || parsed.size <= 0 || parsed.size > byteLimit) return;
       const original = await lstat(video);
       if (!original.isFile() || original.isSymbolicLink() || original.size !== parsed.size) return;
-      return { key: parsed.key, digest: parsed.digest, size: parsed.size, original, modified: record.mtimeMs };
+      const owner = typeof parsed.owner === 'string' && validDigest.test(parsed.owner) ? parsed.owner : undefined;
+      return { owner, markerInfo: record, key: parsed.key, digest: parsed.digest, size: parsed.size, original, modified: record.mtimeMs };
     } catch { return; }
   }
 
@@ -76,6 +78,21 @@ export class EncodedExportCheckpoint {
           (mode === 'link' && (staged.ino !== original.ino || staged.dev !== original.dev)) ||
           staged.size !== parsed.size || await digestFile(destination, signal) !== parsed.digest) return false;
       ownsDestination = false;
+      // A verified hit keeps a frequently used segment warm. Never refresh on
+      // an estimate or touch a different file that raced the marker read.
+      if (Date.now() - parsed.modified > 60_000) {
+        const handle = await open(path.join(this.directory, 'silent.json'), 'r+').catch(() => undefined);
+        if (handle) {
+          try {
+            const live = await handle.stat();
+            if (live.dev === parsed.markerInfo.dev && live.ino === parsed.markerInfo.ino) {
+              const now = new Date();
+              await handle.utimes(now, now);
+            }
+          } catch { /* Cache recency is advisory. */ }
+          finally { await handle.close().catch(() => {}); }
+        }
+      }
       return true;
     } catch { return false; }
     finally {
@@ -110,7 +127,7 @@ export class EncodedExportCheckpoint {
       const fd = await open(pendingMarker, 'wx', 0o600);
       ownsMarker = true;
       try {
-        await fd.writeFile(JSON.stringify({ key: this.identity, digest, size: staged.size }));
+        await fd.writeFile(JSON.stringify({ key: this.identity, digest, size: staged.size, owner: this.owner }));
       } finally { await fd.close(); }
       signal.throwIfAborted();
       await rename(temporary, video);

@@ -114,7 +114,7 @@ type FailureCode = Extract<DesktopAutomationResult, { ok: false }>['code'];
 const AVAILABILITY_PROBE_TIMEOUT_MS = 750;
 const discoveryNames = new Set<string>(['session.info', 'capabilities', 'help']);
 const desktopExportNames = new Set<string>([...DesktopExportCommandSchema.options.map(schema => schema.shape.name.value),
-  DesktopFrameObservationCommandSchema.shape.name.value]);
+  DesktopFrameObservationCommandSchema.shape.name.value, 'export.cache']);
 const isJobControl = (name: string) => name === 'job.status' || name === 'job.cancel';
 const isLibraryCommand = (name: string) => name.startsWith('library.');
 const isFlaInspectionCommand = (name: string) => name.startsWith('fla.inspect.');
@@ -1421,6 +1421,13 @@ export async function startDesktopAutomation(options: {
           options.exportJobs?.has(command.jobId) ? failure('INVALID_REQUEST', 'This jobId belongs to another command.') : frames.request(command, root));
         return;
       }
+      if (command.name === 'export.cache') {
+        const jobs = options.exportJobs;
+        if (!jobs) reply(failure('UNAVAILABLE', 'Formal export is unavailable.'));
+        else authorizeProject(readyWindow, command.session, undefined,
+          root => jobs.cache(command.action, root, command.session.projectId));
+        return;
+      }
       if (command.name === 'export.prepare' || command.name === 'export.start' || command.name === 'observe.clip' || command.name === 'project.save-as') {
         const jobs = options.exportJobs;
         if (!jobs) reply(failure('UNAVAILABLE', 'Formal export is unavailable.'));
@@ -1678,7 +1685,7 @@ export async function startDesktopAutomation(options: {
 
       function authorizeProject(target: BrowserWindow,
         requested: { sessionId: string; projectId: string; instanceId: number }, revision: number | undefined,
-        run: (root: string) => DesktopAutomationResult): void {
+        run: (root: string) => DesktopAutomationResult | Promise<DesktopAutomationResult>): void {
         if (requested.sessionId !== sessionId) {
           reply(failure('STALE_SESSION', 'The requested desktop session is no longer active.'));
           return;

@@ -17,7 +17,7 @@ const maxBytes = 64 * 1024 * 1024;
 const expiryMs = 24 * 60 * 60 * 1000;
 const digestBytes = 32;
 const frameDigest = (name: string, bytes: Uint8Array) => createHash('sha256').update(name).update(bytes).digest();
-const ownedName = /^[0-9a-f]{64}-[0-9]{1,4}\.frame(?:\.[0-9a-f-]{36}\.pending)?$/u;
+export const checkpointFileName = /^[0-9a-f]{64}-[0-9]{1,4}\.frame(?:\.[0-9a-f-]{36}\.pending)?$/u;
 
 type FrameType = 'png' | 'rgba';
 
@@ -32,9 +32,9 @@ export function frameCheckpointIdentity(candidate: FrozenExportInput['candidate'
   ])).toString('hex');
 }
 
-export function encodedTrack(directory: string, attemptIdentity: string, encoderIdentity: string) {
+export function encodedTrack(directory: string, attemptIdentity: string, encoderIdentity: string, owner?: string) {
   const identity = digest(JSON.stringify(['silent-track-1', attemptIdentity, encoderIdentity])).toString('hex');
-  return new EncodedExportCheckpoint(directory, identity);
+  return new EncodedExportCheckpoint(directory, identity, undefined, owner);
 }
 
 /** Never stores output authority, a partial encoder stream or live state. */
@@ -94,7 +94,7 @@ export class ExportFrameCheckpoint {
     const candidates: Array<{ name: string; info: CheckpointFile; modified: number }> = [];
     const cutoff = Date.now() - expiryMs;
     for await (const entry of await opendir(directory)) {
-      if (!entry.isFile() || !ownedName.test(entry.name)) continue;
+      if (!entry.isFile() || !checkpointFileName.test(entry.name)) continue;
       const file = path.join(directory, entry.name);
       const stat = await lstat(file).catch(() => undefined);
       if (!stat?.isFile() || stat.isSymbolicLink()) continue;
@@ -121,8 +121,8 @@ export class ExportFrameCheckpoint {
     return checkpoint;
   }
 
-  encodedVideo(encoderIdentity: string): EncodedExportCheckpoint {
-    return encodedTrack(this.directory, this.attemptIdentity, encoderIdentity);
+  encodedVideo(encoderIdentity: string, owner?: string): EncodedExportCheckpoint {
+    return encodedTrack(this.directory, this.attemptIdentity, encoderIdentity, owner);
   }
 
   private name(index: number): string | undefined {

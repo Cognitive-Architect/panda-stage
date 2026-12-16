@@ -1,6 +1,8 @@
 import { ExportReplacementRecoveryError } from './FileSystemService';
 import { readFrozenMediaBytes } from './ExportPreparationService';
 import type { ExportVisualIntermediate } from './export-visual-intermediate';
+import type { ExportCacheAction } from '../../shared/export-cache';
+import { cacheOwner, ExportCacheBudget } from './export-cache-budget';
 import {
   IndependentMp4Error, matchSegmentSlots, planIndependentMp4Segments, planShotSegments,
   runIndependentMp4, supportsIndependentMp4,
@@ -265,6 +267,8 @@ export class ExportService {
   private foregroundOwnsRenderer = false;
   private activeJob: ActiveJob | null = null;
   private readonly publishedVisuals = new ExportVisualCache();
+  private readonly cacheBudget?: ExportCacheBudget;
+  private cacheChange?: Promise<unknown>;
 
 
   constructor(
@@ -272,7 +276,26 @@ export class ExportService {
     private readonly fileSystem: FrameFileSystem,
     private readonly mediaAdapter?: FullProbeMediaAdapter,
     private readonly visualIntermediate?: ExportVisualIntermediate,
-  ) {}
+  ) {
+    if (visualIntermediate) this.cacheBudget = new ExportCacheBudget(path.dirname(visualIntermediate.checkpointDirectory));
+  }
+
+  async manageExportCache(action: ExportCacheAction, root: string, projectId: string) {
+    const budget = this.cacheBudget;
+    const storage = this.visualIntermediate;
+    if (!budget || !storage || this.cacheChange || (action.kind !== 'inspect' && this.activeJob)) return;
+    const clear = action.kind === 'clear' && action.scope === 'all';
+    const run = async () => {
+      const result = await budget.manage(action, cacheOwner(root, projectId));
+      if (clear) this.publishedVisuals.clear();
+      const pixels = await storage.inspectPixels(clear).catch(() => { result.failed++; return 0; });
+      return { ...result, rendererReady: storage.active, pixelBytes: clear ? 0 : pixels,
+        removedBytes: result.removedBytes + (clear ? pixels : 0) };
+    };
+    if (action.kind === 'inspect') return run();
+    const pending = this.cacheChange = run();
+    try { return await pending; } finally { this.cacheChange = undefined; }
+  }
 
   getActiveJobId(): string | null {
     return this.activeJob?.jobId ?? null;
@@ -323,7 +346,7 @@ export class ExportService {
     const frames = iterateScopedExportFrames(project, scope, settings.fps);
     const layout = await planShotSegments(candidate, visual, frames, totalFrames, renderer, encoder, raw, signal);
     if (!layout) return { status: 'unavailable', reason: 'no-segment-plan' };
-    const { matches } = await matchSegmentSlots(root, layout, raw);
+    const { matches } = await matchSegmentSlots(root, layout, raw, (await this.cacheBudget?.plan())?.slotLimit);
     const ranges: Extract<ExportReuseEstimate, { status: 'estimated' }>['ranges'] = [];
     let encoderInputFrames = 0;
     layout.forEach(({ from, count, shotId }, i) => {
@@ -1429,6 +1452,9 @@ export class ExportService {
         resolvedOutputPath,
       );
       this.throwIfCancelled(active);
+      if (this.cacheChange) await this.cacheChange.catch(() => undefined);
+      const cachePlan = await this.cacheBudget?.plan();
+      const owner = cacheOwner(input.candidate.projectRoot, project.id);
       // A fully encoded track can finish without a Chromium window. Only
       // defer its launch when a local marker makes that path plausible; the
       // normal fresh export preserves parallel renderer/staging startup.
@@ -1514,7 +1540,7 @@ export class ExportService {
       // A direct-target rollout changes the sampling path; don't reuse author-raster output.
       const createVisualReuse = () => this.renderer.directTargetOutput || process.env.PANDA_STAGE_O1_MEASURE_TRANSPORT === '1' ? undefined : prepareFrozenVisualReuse(
         input, range?.shots ?? project.shots, rgbaAttemptId ? 'rgba' : 'png', solidClear, this.publishedVisuals, this.visualIntermediate,
-        () => this.renderer.visualCacheIdentity,
+        () => this.renderer.visualCacheIdentity, cachePlan,
       );
       let visualReuse = createVisualReuse();
       let checkpointPath = this.renderer.visualCacheIdentity;
@@ -1540,7 +1566,7 @@ export class ExportService {
         : undefined;
       const getEncodedCheckpoint = () => encoderIdentity && renderPathStable && this.visualIntermediate?.active &&
         checkpointPath === this.renderer.visualCacheIdentity
-        ? checkpoint?.encodedVideo(encoderIdentity) : undefined;
+        ? checkpoint?.encodedVideo(encoderIdentity, owner) : undefined;
       const signal = active.controller.signal;
       let restoredVideo = false;
       if (await getEncodedCheckpoint()?.restore(silentVideoPath, signal)) {
@@ -1665,7 +1691,7 @@ export class ExportService {
           // The legacy opt-in bitmap route can force PNG on an RGBA attempt.
           // Shot-local segments always use the negotiated representation.
           visualReuse: segments && !shotPayload ? undefined : visualReuse,
-          checkpoint: () => !segments && !checkpoint?.trackOnly && this.visualIntermediate?.active &&
+          checkpoint: () => !segments && cachePlan?.writable !== false && !checkpoint?.trackOnly && this.visualIntermediate?.active &&
             checkpointPath === this.renderer.visualCacheIdentity ? checkpoint : undefined,
           trace,
           write: (fileName, bytes, frameIndex) => {
@@ -1700,7 +1726,7 @@ export class ExportService {
           try {
             const result = await runIndependentMp4({
               layout: plan, directory: jobDirectory, outputPath: silentVideoPath,
-              cacheRoot: path.dirname(this.visualIntermediate.checkpointDirectory),
+              cacheRoot: path.dirname(this.visualIntermediate.checkpointDirectory), cacheOwner: owner, cachePlan,
               profile: { width: settings.width, height: settings.height, fps: settings.fps, quality, raw: shotPayload === 'rgba' },
               adapter: {
                 encodeIndependentMp4Segment: adapter.encodeIndependentMp4Segment.bind(adapter),
@@ -1836,7 +1862,7 @@ export class ExportService {
 
       if (!restoredVideo) {
         if (!segmented) mark(pipe ? 'encoderTailMs' : 'encodeMs');
-        if (this.visualIntermediate?.active) await encodedToRetain?.retain(silentVideoPath, signal);
+        if (this.visualIntermediate?.active && cachePlan?.writable !== false) await encodedToRetain?.retain(silentVideoPath, signal);
         this.throwIfCancelled(active);
       }
       if (audioMixPlan) {

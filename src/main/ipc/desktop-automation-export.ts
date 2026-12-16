@@ -1,5 +1,6 @@
 import path from 'node:path';
 import type { Project } from '../../domain';
+import type { ExportCacheAction } from '../../shared/export-cache';
 import type { DesktopAutomationResult, DesktopExportCommand } from '../../shared/desktop-automation-api';
 import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../shared/export-output-profile';
 import type { ExportPreparationCandidate, ExportPreparationIssue } from '../../shared/export-preparation-types';
@@ -38,7 +39,7 @@ const missing = (): DesktopAutomationResult => ({ ok: false, code: 'NOT_FOUND', 
 export function createDesktopExportJobs(
   preparation: Pick<ExportPreparationService, 'selectOutput' | 'prepare' | 'cancel' | 'discard' | 'peekSnapshotRetryStatus'>,
   exporter: Pick<ExportService, 'getActiveJobId' | 'getJob' | 'cancelJob' | 'getCompletedOutputPath'>
-    & Partial<Pick<ExportService, 'waitForJob' | 'estimateReuse'>>,
+    & Partial<Pick<ExportService, 'waitForJob' | 'estimateReuse' | 'manageExportCache'>>,
   startFormalExport: (request: ExportStartFormalRequest, onMedia: (metadata: FullProbeExportResult['probe']) => void) => Promise<ExportStartResponse>,
   getSnapshot: (root: string) => { project: Project; revision: number; dirty: boolean; openInstanceId?: number | null } | null,
   projectService?: Pick<ProjectService, 'saveAsCopy'>,
@@ -174,6 +175,14 @@ export function createDesktopExportJobs(
 
   return {
     has: (jobId: string) => jobs.has(jobId),
+    async cache(action: ExportCacheAction, root: string, projectId: string): Promise<DesktopAutomationResult> {
+      if (action.kind !== 'inspect' && busy()) return { ok: false, code: 'UNAVAILABLE', message: 'Another formal export is active.' };
+      try {
+        const data = await exporter.manageExportCache?.(action, root, projectId);
+        if (data) return { ok: true, data };
+      } catch { /* Do not expose local cache paths in automation errors. */ }
+      return { ok: false, code: 'UNAVAILABLE', message: 'Export cache unavailable or busy.' };
+    },
     whenCopySettled: (jobId: string) => jobs.get(jobId)?.copySettlement,
     whenPrepared: (jobId: string) => jobs.get(jobId)?.prepareSettlement,
     async whenExportSettled(jobId: string) {

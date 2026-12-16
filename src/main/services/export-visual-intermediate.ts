@@ -115,6 +115,19 @@ export class ExportVisualIntermediate {
     return operation;
   }
 
+  async inspectPixels(clear: boolean) {
+    await this.tail;
+    if (clear) this.reads = undefined;
+    if (!await this.isOwnedDirectory()) return 0;
+    const filename = path.join(this.directory, 'visuals.bin');
+    const info = await lstat(filename).catch(() => undefined);
+    if (!info?.isFile() || info.isSymbolicLink() || info.size > maximumBytes) return 0;
+    // Never remove an unfamiliar file with the same name.
+    if (!(await this.load()).size) return 0;
+    if (clear) await unlink(filename);
+    return info.size;
+  }
+
   private async isOwnedDirectory(): Promise<boolean> {
     const info = await lstat(this.directory).catch(() => null);
     return Boolean(info?.isDirectory() && !info.isSymbolicLink());

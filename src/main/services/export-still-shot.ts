@@ -35,6 +35,13 @@ export class ExportVisualCache {
   private readonly rasters = new Map<string, Uint8Array>();
   private bytes = 0;
 
+  constructor(private readonly budget = MAX_RAW_EXPORT_FRAME_BYTES) {}
+
+  clear() {
+    this.rasters.clear();
+    this.bytes = 0;
+  }
+
   get(key: string): Uint8Array | undefined {
     const hit = this.rasters.get(key);
     if (hit) {
@@ -45,11 +52,11 @@ export class ExportVisualCache {
   }
 
   retain(key: string, bytes: Uint8Array): void {
-    if (bytes.byteLength > MAX_RAW_EXPORT_FRAME_BYTES) return;
+    if (bytes.byteLength > MAX_RAW_EXPORT_FRAME_BYTES || bytes.byteLength > this.budget) return;
     const previous = this.rasters.get(key);
     if (previous) this.bytes -= previous.byteLength;
     this.rasters.delete(key);
-    while (this.bytes + bytes.byteLength > MAX_RAW_EXPORT_FRAME_BYTES || this.rasters.size >= MAX_ENTRIES) {
+    while (this.bytes + bytes.byteLength > this.budget || this.rasters.size >= MAX_ENTRIES) {
       const oldest = this.rasters.keys().next().value!;
       this.bytes -= this.rasters.get(oldest)!.byteLength;
       this.rasters.delete(oldest);
@@ -71,11 +78,12 @@ export function prepareFrozenVisualReuse(
   published: ExportVisualCache,
   intermediate?: ExportVisualIntermediate,
   readRenderPath: () => string | undefined = () => undefined,
+  plan?: { memoryBytes: number; writable: boolean },
 ) {
   const renderPath = readRenderPath();
   const { candidate, media } = input;
   const { project, renderSettings: settings } = candidate;
-  const pending = new ExportVisualCache();
+  const pending = new ExportVisualCache(plan?.memoryBytes);
   const durableKeys = new Map<string, string>();
   const scopes = new Map<string, readonly { startMs: number; key: string }[]>();
   const byId = new Map(media.map(item => [item.assetId, item] as const));
@@ -179,7 +187,7 @@ export function prepareFrozenVisualReuse(
     },
     publish: async () => {
       pending.publishTo(published);
-      if (!intermediate || !durableKeys.size) return;
+      if (!intermediate || !durableKeys.size || plan?.writable === false) return;
       const additions = new Map<string, Uint8Array>();
       for (const [key, durableKey] of durableKeys) {
         const bytes = pending.get(key);

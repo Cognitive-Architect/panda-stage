@@ -1,4 +1,144 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { lstat, mkdir, open, readdir, rename, statfs, unlink } from 'node:fs/promises';
+import path from 'node:path';
+import {
+  exportCacheLimits, ExportCachePolicySchema, type ExportCacheAction, type ExportCachePolicy,
+} from '../../shared/export-cache';
+import { EncodedExportCheckpoint } from './export-encoded-checkpoint';
+import { checkpointFileName } from './export-frame-checkpoint';
+
 /** Two-second closed segments, with room for a ten-minute film and cuts
  * that fall between regular boundaries. Only derived files use these slots. */
 export const MAX_EXPORT_SEGMENTS = 384;
 export const SEGMENT_CACHE_BYTES = 2 * 1024 * 1024;
+
+const MiB = 1024 * 1024;
+const reserve = 256 * MiB;
+const fixedCaches = (64 + 64 + 8) * MiB;
+const defaultPolicy: ExportCachePolicy = { profile: 'balanced' };
+
+export function cacheOwner(root: string, projectId: string) {
+  return createHash('sha256').update(JSON.stringify([root, projectId])).digest('hex');
+}
+
+export function planCacheWrites(policy: ExportCachePolicy, freeBytes: number) {
+  const { segmentMiB, memoryMiB } = exportCacheLimits(policy);
+  const remaining = freeBytes - reserve - fixedCaches;
+  return { memoryBytes: memoryMiB * MiB, slotLimit: segmentMiB / 2,
+    writable: remaining >= 0, writes: Math.max(0, Math.floor(remaining / SEGMENT_CACHE_BYTES)) };
+}
+
+export async function existingCacheFolder(directory: string) {
+  const info = await lstat(directory).catch(() => undefined);
+  return Boolean(info?.isDirectory() && !info.isSymbolicLink());
+}
+
+async function safePolicyFile(filename: string) {
+  const stat = await lstat(filename).catch(() => undefined);
+  if (!stat) return;
+  if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 512) throw new Error('Unavailable cache preferences.');
+  const file = await open(filename, 'r');
+  try {
+    const current = await file.stat();
+    if (current.dev !== stat.dev || current.ino !== stat.ino || current.size !== stat.size) throw new Error('Preferences changed.');
+    const bytes = Buffer.alloc(current.size);
+    await file.read(bytes, 0, bytes.length, 0);
+    return ExportCachePolicySchema.parse(JSON.parse(bytes.toString()));
+  } finally { await file.close(); }
+}
+
+export async function readSegmentSlots(root: string, includeExpired = false) {
+  const directory = path.join(root, 'segments');
+  const readable = await existingCacheFolder(root) && await existingCacheFolder(directory);
+  const names = new Set(readable ? await readdir(directory).catch(() => []) : []);
+  return Promise.all(Array.from({ length: MAX_EXPORT_SEGMENTS }, (_, slot) =>
+    names.has(String(slot)) ? EncodedExportCheckpoint.inspect(path.join(directory, String(slot)),
+      SEGMENT_CACHE_BYTES, includeExpired) : undefined));
+}
+
+/** Private derived files only. A content key alone cannot establish project ownership. */
+export class ExportCacheBudget {
+  private policy?: ExportCachePolicy;
+
+  constructor(private readonly root: string) {}
+
+  private async load() {
+    if (!this.policy && await existingCacheFolder(this.root)) {
+      const stored = await safePolicyFile(path.join(this.root, 'policy.json')).catch(() => undefined);
+      this.policy ??= stored ?? defaultPolicy;
+    }
+    return this.policy ?? defaultPolicy;
+  }
+
+  async plan() {
+    const volume = await statfs(path.dirname(this.root)).catch(() => undefined);
+    const available = volume ? volume.bavail * volume.bsize : 0;
+    return { ...planCacheWrites(await this.load(), available), available };
+  }
+
+  private async configure(policy: ExportCachePolicy) {
+    await mkdir(this.root, { recursive: true, mode: 0o700 });
+    if (!await existingCacheFolder(this.root)) throw new Error('Unavailable cache directory.');
+    const filename = path.join(this.root, 'policy.json');
+    await safePolicyFile(filename);
+    const tmp = path.join(this.root, randomUUID() + '.policy');
+    const file = await open(tmp, 'wx', 0o600);
+    try {
+      try { await file.writeFile(JSON.stringify(policy)); } finally { await file.close(); }
+      await rename(tmp, filename);
+      this.policy = policy;
+    } catch (error) {
+      await unlink(tmp).catch(() => undefined);
+      throw error;
+    }
+  }
+
+  async manage(action: ExportCacheAction, owner: string) {
+    if (action.kind === 'configure') await this.configure(action.policy);
+    const policy = await this.load();
+    const plan = await this.plan();
+    const frames = path.join(this.root, 'frames');
+    const hasFrames = await existingCacheFolder(this.root) && await existingCacheFolder(frames);
+    const track = hasFrames && await EncodedExportCheckpoint.inspect(frames, undefined, true);
+    const slots = await readSegmentSlots(this.root, true);
+    const entries = slots.flatMap((record, slot) => record ?
+      [{ record, dir: path.join(this.root, 'segments', String(slot)), segment: true }] : []);
+    entries.sort((a, b) => b.record.modified - a.record.modified);
+    if (track) entries.push({ dir: frames, record: track, segment: false });
+    let encodedBytes = 0, projectBytes = 0, segments = 0, projectSegments = 0, removedBytes = 0, failed = 0;
+    for (const [index, { record, dir, segment }] of entries.entries()) {
+      const own = record.owner === owner;
+      const discard = action.kind === 'configure' ? segment && index >= plan.slotLimit :
+        action.kind === 'clear' && (action.scope === 'all' || own);
+      if (discard) {
+        try {
+          await unlink(path.join(dir, 'silent.track'));
+          removedBytes += record.size;
+          await unlink(path.join(dir, 'silent.json')).catch(() => { failed++; });
+          continue;
+        } catch { failed++; }
+      }
+      encodedBytes += record.size;
+      if (segment) segments++;
+      if (own) {
+        projectBytes += record.size;
+        if (segment) projectSegments++;
+      }
+    }
+    let frameBytes = 0;
+    if (hasFrames) {
+      for (const name of await readdir(frames)) {
+        if (!checkpointFileName.test(name) || name.endsWith('.pending')) continue;
+        const filename = path.join(frames, name);
+        const file = await lstat(filename).catch(() => undefined);
+        if (!file?.isFile() || file.isSymbolicLink()) continue;
+        if (action.kind === 'clear' && action.scope === 'all') {
+          try { await unlink(filename); removedBytes += file.size; continue; } catch { failed++; }
+        }
+        frameBytes += file.size;
+      }
+    }
+    return { policy, limits: exportCacheLimits(policy), availableBytes: plan.available, reserveBytes: reserve,
+      writable: plan.writable, segments, encodedBytes, projectSegments, projectBytes, frameBytes, removedBytes, failed };
+  }
+}
