@@ -885,7 +885,7 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     z.strictObject({ kind: z.literal('delete'), confirm: z.literal(true) }),
     z.strictObject({ kind: z.literal('duplicate'), mode: z.enum(['full', 'structure-only']).optional(), includeNonDialogueAudio: z.boolean().optional() }),
   ]) }),
-  z.strictObject({ name: z.literal('sequence'), ...Scene, action: z.discriminatedUnion('kind', [
+  z.strictObject({ name: z.literal('editorial.sequence'), ...Scene, action: z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('inspect'), sequenceId: z.uuid().optional() }),
     z.strictObject({ kind: z.literal('select'), expectedRevision: TimeMsSchema, sequenceId: z.uuid().optional() }),
     z.strictObject({ kind: z.literal('save'), expectedRevision: TimeMsSchema, sequence: EditorialSequenceSchema }),

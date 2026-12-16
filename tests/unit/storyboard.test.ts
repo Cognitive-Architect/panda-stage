@@ -32,7 +32,7 @@ describe('formal shot storyboards', () => {
     expect(copy.dialogues[0]?.id).not.toBe(duplicate.shots[0]!.dialogues[0]?.id);
     const reversed = shots.move(duplicate, copy.id, 0);
     const preview = storyboardPlayback(reversed);
-    const [first, second] = preview.shots;
+    const [first] = preview.shots;
     expect(first?.layers.find(layer => layer.id === first.backgroundLayerId)?.source).toEqual({ kind: 'asset', assetId: sketch });
     expect(reversed.shots[0]?.backgroundLayerId).toBe(copy.backgroundLayerId);
     expect(preview.shots.map(row => row.audioClips.map(clip => clip.assetId))).toEqual([[voice], [voice]]);

@@ -48,7 +48,7 @@ describe('editorial occurrence clock', () => {
     expect(frames).toHaveLength(48);
     expect(frames[0]).toMatchObject({ sourceTimeMs: 1500, shotId: IDS.shot, shotLocalTimeMs: 750 });
     for (const frame of frames) {
-      const preview = mapProjectTime(view, frame.sourceTimeMs);
+      const preview = mapProjectTime(view, frame.sourceTimeMs ?? frame.timeMs);
       expect(frame).toMatchObject({ shotId: preview.shot?.id, shotLocalTimeMs: preview.shotLocalTimeMs });
     }
   });

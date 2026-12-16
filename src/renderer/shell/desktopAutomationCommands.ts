@@ -611,7 +611,7 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       }, '绘制原生轮廓');
       return outcome(current.revision, { command: command.name, ...changed.value });
     }
-    if (command.name === 'sequence') {
+    if (command.name === 'editorial.sequence') {
       const { action } = command, project = current.project;
       if ('expectedRevision' in action && action.expectedRevision !== current.revision)
         return fail('REVISION_CONFLICT', 'Project changed. Read its revision again.');
