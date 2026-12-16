@@ -62,6 +62,8 @@ const PinWarpTopologySchema = z.strictObject({
   ids: z.array(PinWarpIdSchema).min(PIN_WARP_MIN_PINS).max(PIN_WARP_MAX_PINS),
   /** Local detail entries store offsets from the existing deformation, not new global MLS constraints. */
   detailIds: z.array(PinWarpIdSchema).max(PIN_WARP_MAX_PINS),
+  /** New undragged detail handles read the underlying field rather than constraining it to zero. */
+  passiveZeroIds: z.array(PinWarpIdSchema).max(PIN_WARP_MAX_PINS).optional(),
   /** Retired influential controls become support samples so deleting a handle does not repaint all poses. */
   retiredIds: z.array(PinWarpIdSchema).max(PIN_WARP_MAX_PINS),
 });
@@ -112,6 +114,7 @@ export const PinWarpAuthoringSchema = PinWarpSchema.superRefine(
     const topology = pinWarp.topology;
     if (topology && (topology.ids.length !== restPins.length || new Set(topology.ids).size !== topology.ids.length ||
       [...topology.detailIds, ...topology.retiredIds].some(id => !topology.ids.includes(id)) ||
+      topology.passiveZeroIds?.some(id => !topology.detailIds.includes(id)) ||
       topology.ids.filter(id => !topology.retiredIds.includes(id)).length < PIN_WARP_MIN_PINS ||
       topology.ids.filter(id => !topology.detailIds.includes(id)).length < PIN_WARP_MIN_PINS)) {
       context.addIssue({ code: 'custom', path: ['topology'], message: '控制点身份和姿态数据不一致。' });

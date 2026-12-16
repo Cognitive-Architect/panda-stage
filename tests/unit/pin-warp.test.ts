@@ -815,6 +815,13 @@ it('keeps three original meshes exact while inserting and retiring controls, the
   expect(changed.mesh.vertices[0]).toEqual(original.mesh.vertices[0]);
   expect(changed.mesh.vertices[40]!.y).toBeCloseTo(original.mesh.vertices[40]!.y + 8);
   expect(pinWarpRestPointForPaintedPoint(changed.mesh, changed.mesh.vertices[40]!)).toEqual(centre);
+  const near = addPinWarpHandle(edited, { x: 12.5, y: 0 }, 'nearby-cuff');
+  expect([0, 100, 200, 300, 400].map(time => evaluatePinWarpAtTime(near, time, rect)))
+    .toEqual([0, 100, 200, 300, 400].map(time => evaluatePinWarpAtTime(edited, time, rect)));
+  const nearby = resolvePinWarpPoseAtTime(near, 200, rect);
+  if (nearby.status !== 'valid') throw new Error('Expected valid detail pose.');
+  expect(nearby.pins[requirePinWarpHandleIndex(near, 'nearby-cuff')]).toEqual(changed.mesh.vertices[41]);
+  expect(PinWarpAuthoringSchema.parse(JSON.parse(JSON.stringify(near)))).toEqual(near);
   const remodel = setPinWarpMeshDensity(edited, { columns: 10, rows: 10 });
   expect(readPinWarpTopology(remodel).version).toBe(3);
   const remeshed = evaluatePinWarpAtTime(remodel, 200, rect);

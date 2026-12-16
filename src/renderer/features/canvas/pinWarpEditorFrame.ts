@@ -179,7 +179,7 @@ export function resolvePinWarpEditorFrame(input: {
   let evaluated;
   if (authored && timeMs !== undefined && changedIndex >= 0) {
     try {
-      const next = setPinWarpPinAtTime({ pinWarp: authored, timeMs, pinIndex: changedIndex, point: pins[changedIndex]! });
+      const next = setPinWarpPinAtTime({ pinWarp: authored, timeMs, pinIndex: changedIndex, point: pins[changedIndex]!, rect: pinWarp.rect });
       evaluated = evaluatePinWarpAtTime(next, timeMs, pinWarp.rect);
     } catch { evaluated = { status: 'invalid' as const }; }
   } else {

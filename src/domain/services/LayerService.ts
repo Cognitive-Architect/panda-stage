@@ -3316,7 +3316,7 @@ export class LayerService {
     pinIndex: number,
     point: PinWarpPoint,
   ): Project {
-    const { shot, layer } = this.pinWarpTarget(project, shotId, layerId);
+    const { shot, layer, rect } = this.pinWarpTarget(project, shotId, layerId);
     if (!layer.pinWarp) {
       throw new LayerServiceError('PIN_WARP_INVALID', '图层尚未启用控制点变形。');
     }
@@ -3324,7 +3324,7 @@ export class LayerService {
       pinWarp: layer.pinWarp,
       timeMs: this.pinWarpAuthoringTimeMs(shot, requestedTimeMs),
       pinIndex,
-      point,
+      point, rect,
     });
     return this.commitPinWarp(project, shot, layer, next);
   }
