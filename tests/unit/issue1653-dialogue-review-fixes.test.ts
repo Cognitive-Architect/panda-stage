@@ -1,8 +1,9 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   DialogueService, ProjectSchema, evaluateShotAtTime, projectShotDialogueVisual,
   applyMouthPoseDraft, selectMouthPoseGeneration, setManualMouthPose,
 } from '../../src/domain';
+import * as evaluator from '../../src/domain/evaluate-shot-at-time';
 import { collectExportPreparationMedia } from '../../src/domain/export-preparation';
 import { evaluateFormalExportFrame } from '../../src/export-renderer/evaluateExportShotAtTime';
 import { evaluateEditorCanvasShot } from '../../src/renderer/features/canvas/editorTemporalCanvasModel';
@@ -218,4 +219,21 @@ describe('#1653 dialogue protection', () => {
     expect(subtitleStackNeedsRoom(conflict, 1080)).toBe(true);
     expect(layoutSubtitleStack(conflict, 1080).map(({ text }) => text)).toEqual(['手动底部', '保留内容', '自动避让']);
   });
+});
+
+
+it('reuses one formal zero-time evaluation for authoring, the talking face, and parenting', () => {
+  const { project } = setup();
+  const draft = project.shots[0]!;
+  const shot = { ...draft, layers: draft.layers.map(layer => layer.id === IDS.layerAsset
+    ? { ...layer, parentLayerId: IDS.layerChar } : layer) };
+  const evaluate = vi.spyOn(evaluator, 'evaluatePreparedShotAtTime');
+  try {
+    const actual = evaluateEditorCanvasShot(project, shot, 0);
+    expect(actual.layers.find(layer => layer.id === IDS.layerChar)?.mouthPose?.id).toBe(REST);
+    expect(actual.layers.find(layer => layer.id === IDS.layerAsset)?.parentSpace).toBeDefined();
+    expect(evaluate).toHaveBeenCalledTimes(1);
+  } finally {
+    evaluate.mockRestore();
+  }
 });

@@ -1,6 +1,6 @@
 import { readFrozenMediaBytes } from './ExportPreparationService';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, open, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
@@ -1031,6 +1031,7 @@ export class FlaEmbeddedVideoService {
 
 const MAX_MAIN_EXPORT_PNG_CACHE_BYTES = 32 * 1024 * 1024;
 const MAX_EXPORT_DIAGNOSTICS = 32;
+const MAX_VIDEO_READ_AHEAD_BYTES = 4 * 1024 * 1024;
 
 export interface ExportVideoFramePayload {
   readonly assetId: string;
@@ -1052,6 +1053,11 @@ export class ExportVideoFrameSupply {
   private readonly diagnostics = new Set<string>();
   private totalFramesTransferred = 0;
   private peakFramesPerTransfer = 0;
+  private readAhead: {
+    project: Project; shot: Shot; timeMs: number; layerId?: string;
+    selection: { readonly keys: string[]; readonly truncated: boolean };
+    abort: AbortController; done: Promise<void>;
+  } | undefined;
 
   constructor(
     private readonly decodedByAssetId: ReadonlyMap<
@@ -1092,6 +1098,65 @@ export class ExportVideoFrameSupply {
     this.rendererCache.clear();
   }
 
+  private select(project: Project, shot: Shot, timeMs: number, layerId?: string) {
+    const needed = new Set<string>();
+    for (const layer of evaluateShotAtTime(shot, timeMs, project).layers) {
+      if (!layer.visible || (layerId && layer.id !== layerId) || !layer.assetId ||
+          !parseFlaVideoFrameAssetKey(layer.assetId)) continue;
+      needed.add(layer.assetId);
+    }
+    return { keys: [...needed].slice(0, EXPORT_VIDEO_FRAME_CACHE_LIMIT), truncated: needed.size > EXPORT_VIDEO_FRAME_CACHE_LIMIT };
+  }
+
+  /** One next slot; prefetch never touches the renderer mirror or diagnostics.
+   * Only Main's existing bounded PNG cache receives the exact on-disk sample. */
+  primeVideoFrame(
+    project: Project, shot: Shot, timeMs: number, signal: AbortSignal, layerId?: string,
+  ): void {
+    if (this.readAhead || signal.aborted || this.decodedByAssetId.size === 0) return;
+    let selection: ReturnType<ExportVideoFrameSupply['select']>;
+    try { selection = this.select(project, shot, timeMs, layerId); }
+    catch { return; } // Speculation cannot interrupt the current capture.
+    const abort = new AbortController();
+    const readSignal = AbortSignal.any([signal, abort.signal]);
+    const done = (async () => {
+      for (const frameKey of selection.keys) {
+        if (readSignal.aborted || this.rendererCache.has(frameKey)) continue;
+        const sample = parseFlaVideoFrameAssetKey(frameKey);
+        const entry = sample && this.decodedByAssetId.get(sample.assetId);
+        const pathname = sample && entry?.framePaths[sample.sampleIndex];
+        if (!pathname || !entry) continue;
+        const key = `${entry.sha256}\u0000${frameKey}`;
+        if (this.pngCache.has(key)) continue;
+        let file: Awaited<ReturnType<typeof open>> | undefined;
+        try {
+          file = await open(pathname, 'r');
+          const stat = await file.stat();
+          if (readSignal.aborted || !stat.isFile() || stat.size <= 0 || stat.size > MAX_VIDEO_READ_AHEAD_BYTES) return;
+          const bytes = new Uint8Array(stat.size);
+          for (let at = 0; at < bytes.length;) {
+            if (readSignal.aborted) return;
+            const { bytesRead } = await file.read(bytes, at, bytes.length - at, at);
+            if (bytesRead === 0) return;
+            at += bytesRead;
+          }
+          if (!readSignal.aborted) this.retainPng(key, bytes);
+        } catch { /* A demanded read owns any diagnostic and fallback. */ }
+        finally { await file?.close().catch(() => {}); }
+        return; // At most one independent disk sample per frame in flight.
+      }
+    })();
+    this.readAhead = { project, shot, timeMs, layerId, selection, abort, done };
+  }
+
+  async stopReadAhead(): Promise<void> {
+    const previous = this.readAhead;
+    if (!previous) return;
+    previous.abort.abort();
+    await previous.done;
+    if (this.readAhead === previous) this.readAhead = undefined;
+  }
+
   async collectVideoFramesForShotTime(
     project: Project,
     shot: Shot,
@@ -1103,20 +1168,21 @@ export class ExportVideoFrameSupply {
     const videoFrameCacheTouches: string[] = [];
     const update = { videoFrames, videoFrameCacheTouches };
     if (!this.hasVideoAssets) return update;
-    const evaluated = evaluateShotAtTime(shot, shotLocalTimeMs, project);
-    const neededKeys: string[] = [];
-    for (const layer of evaluated.layers) {
-      if (!layer.visible || (outputLayerId && layer.id !== outputLayerId)) continue;
-      if (!layer.assetId) continue;
-      const parsed = parseFlaVideoFrameAssetKey(layer.assetId);
-      if (!parsed) continue;
-      if (!neededKeys.includes(layer.assetId)) neededKeys.push(layer.assetId);
+    const previous = this.readAhead;
+    const sameSlot = previous?.project === project && previous.shot === shot &&
+      previous.timeMs === shotLocalTimeMs && previous.layerId === outputLayerId;
+    if (previous) {
+      if (!sameSlot) previous.abort.abort();
+      await previous.done;
+      if (this.readAhead === previous) this.readAhead = undefined;
     }
-    if (neededKeys.length > EXPORT_VIDEO_FRAME_CACHE_LIMIT) {
+    signal?.throwIfAborted();
+    const selected = sameSlot ? previous.selection : this.select(project, shot, shotLocalTimeMs, outputLayerId);
+    const neededKeys = selected.keys;
+    if (selected.truncated) {
       this.addDiagnostic(
         `单帧导出视频样本数超出 ${EXPORT_VIDEO_FRAME_CACHE_LIMIT} 帧预算，已跳过多余视频画面。`,
       );
-      neededKeys.length = EXPORT_VIDEO_FRAME_CACHE_LIMIT;
     }
     // Touch current hits before adding any misses so a frame being drawn cannot be evicted by this update.
     const misses = neededKeys.filter((key) => {
@@ -1186,20 +1252,7 @@ export class ExportVideoFrameSupply {
     try {
       const raw = await readFile(framePath);
       const bytes = Uint8Array.from(raw);
-      if (bytes.byteLength <= MAX_MAIN_EXPORT_PNG_CACHE_BYTES) {
-        while (
-          this.pngCache.size >= EXPORT_VIDEO_FRAME_CACHE_LIMIT ||
-          this.pngCacheBytes + bytes.byteLength > MAX_MAIN_EXPORT_PNG_CACHE_BYTES
-        ) {
-          const oldest = this.pngCache.keys().next().value;
-          if (!oldest) break;
-          const evicted = this.pngCache.get(oldest);
-          this.pngCache.delete(oldest);
-          if (evicted) this.pngCacheBytes -= evicted.byteLength;
-        }
-        this.pngCache.set(cacheKey, bytes);
-        this.pngCacheBytes += bytes.byteLength;
-      }
+      this.retainPng(cacheKey, bytes);
       return bytes;
     } catch (error) {
       this.addDiagnostic(
@@ -1207,6 +1260,21 @@ export class ExportVideoFrameSupply {
       );
       return null;
     }
+  }
+
+  private retainPng(cacheKey: string, bytes: Uint8Array<ArrayBuffer>): void {
+    if (bytes.byteLength > MAX_MAIN_EXPORT_PNG_CACHE_BYTES) return;
+    this.pngCacheBytes -= this.pngCache.get(cacheKey)?.byteLength ?? 0;
+    this.pngCache.delete(cacheKey);
+    while (this.pngCache.size >= EXPORT_VIDEO_FRAME_CACHE_LIMIT ||
+           this.pngCacheBytes + bytes.byteLength > MAX_MAIN_EXPORT_PNG_CACHE_BYTES) {
+      const oldest = this.pngCache.keys().next().value;
+      if (!oldest) break;
+      this.pngCacheBytes -= this.pngCache.get(oldest)!.byteLength;
+      this.pngCache.delete(oldest);
+    }
+    this.pngCache.set(cacheKey, bytes);
+    this.pngCacheBytes += bytes.byteLength;
   }
 
   private addDiagnostic(message: string): void {

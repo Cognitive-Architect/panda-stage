@@ -1,5 +1,6 @@
 import type { ActiveSubtitleCaption } from '../../shared/preview/dialogue-subtitle';
 import {
+  memo,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -14,6 +15,7 @@ import { resolveLayerCameraTransform } from '../../domain/shot-camera';
 import { StageLayerSpace } from './StageLayerSpace';
 import type { SubtitleStyle } from '../../domain';
 import type { ExportDrawMode } from '../../shared/export-draw-mode';
+import type { DirectExportViewport } from '../../shared/stage/direct-export-viewport';
 import {
   visualHeadGroupRenderTransform,
   type LayerVisualHeadGroup,
@@ -32,6 +34,7 @@ import {
 } from '../../domain/selectors/coverageMaskGeometry';
 import { CoverageMaskClipGroup } from './coverageMaskClip';
 import { renderFlaGraphicCanvas } from '../features/canvas/flaGraphicCanvasRenderer';
+import { canRetainStagePartNodes } from './persistent-stage-parts';
 import {
   layoutSubtitleText,
   subtitleStyleOrDefault,
@@ -71,6 +74,8 @@ import type { LayerVisualEffects } from '../../domain/models/layerVisualEffects'
 import type { LayerEffectPreview } from './LayerEffectPreview';
 import { cacheLayerVisualEffects } from './layerVisualEffects';
 import { drawStageLayersSynchronously } from './stage-draw-completion';
+import { StageDirtyRectPainter } from './stage-dirty-rects';
+import { attachProductPreviewDirtyCanvas } from './product-preview-dirty-canvas';
 import { PinWarpImage } from './PinWarpImage';
 import {
   pinWarpMeshDrawBounds,
@@ -79,6 +84,9 @@ import {
 
 interface StageRendererProps {
   solidClear?: boolean;
+  directOutput?: DirectExportViewport;
+  dirtyRectScope?: string;
+  previewDirtyRectScope?: string;
   layerEffectPreview?: LayerEffectPreview;
   project: Project;
   evaluatedShot: EvaluatedShot;
@@ -102,25 +110,40 @@ interface StageRendererProps {
   drawMode?: ExportDrawMode;
 }
 
+// Browser font readiness is document-scoped. A new ready generation or
+// an unloaded glyph always goes through the same exact-ready gate again.
+const readySubtitleFonts = new WeakMap<FontFaceSet, {
+  generation: Promise<FontFaceSet>; samples: Set<string>;
+}>();
+
 async function waitForSubtitleFonts(
   text: string | null,
   style?: SubtitleStyle,
 ): Promise<void> {
   if (!text?.trim() || !document.fonts) return;
+  const fonts = document.fonts;
   const resolvedStyle = subtitleStyleOrDefault(style);
   const layout = layoutSubtitleText(text, resolvedStyle);
   if (!layout.text) return;
-  await document.fonts.load(
-    `${layout.fontSize}px ${resolvedStyle.fontFamily}`,
-    layout.text,
-  );
-  await document.fonts.ready;
+  const descriptor = `${layout.fontSize}px ${resolvedStyle.fontFamily}`;
+  const sample = JSON.stringify([descriptor, layout.text]);
+  const cached = readySubtitleFonts.get(fonts);
+  if (cached?.generation === fonts.ready && cached.samples.has(sample) &&
+      fonts.status === 'loaded' && fonts.check(descriptor, layout.text)) return;
+  await fonts.load(descriptor, layout.text);
+  const generation = fonts.ready;
+  await generation;
+  if (fonts.ready !== generation || fonts.status !== 'loaded') return;
+  const current = readySubtitleFonts.get(fonts);
+  const samples = current?.generation === generation ? current.samples : new Set<string>();
+  if (samples.size >= 32) samples.clear();
+  samples.add(sample);
+  readySubtitleFonts.set(fonts, { generation, samples });
 }
 
 function useStageImages(
-  layers: readonly StageRenderLayer[],
+  sources: readonly StageImageLayerSource[],
   sourceKey: string,
-  projectId: string,
   prewarmSources: readonly StageImageLayerSource[],
 ): StageImageResourceState {
   const sessionRef = useRef<StageImageResourceSession | null>(null);
@@ -144,7 +167,7 @@ function useStageImages(
     layerSourcesRef.current = {
       key: sourceKey,
       prewarmKey: prewarmSourceKey,
-      layers: buildStagePartSources(layers, projectId),
+      layers: sources,
       prewarmSources,
     };
   }
@@ -303,23 +326,26 @@ export function StagePartImages({
       : null,
     [structuredImages, structuredVisual],
   );
-  const cacheInputSignature = createStageCompositeCacheSignature({
-    ownerLayerId,
-    composite,
-    complete,
-    visualBounds,
-    headGroup,
-    orderedParts,
-    images,
-    layerEffects: effects ? { effects, structuredVisual, resources } : undefined,
-    pinWarp: evaluatedPinWarp,
-  });
+  const cacheEligible = composite && complete && orderedParts.length >= 2 &&
+    visualBounds.width > 0 && visualBounds.height > 0;
+  const cacheInputSignature = (cacheEligible || (effects && (structuredCanvas || complete)))
+    ? createStageCompositeCacheSignature({
+      ownerLayerId,
+      composite,
+      complete,
+      visualBounds,
+      headGroup,
+      orderedParts,
+      images,
+      layerEffects: effects ? { effects, structuredVisual, resources } : undefined,
+      pinWarp: evaluatedPinWarp,
+    }) : null;
   const appliedEffects = useRef<{ signature: string; sources: (HTMLImageElement | undefined)[] } | null>(null);
   const forceCompositeCacheRebuild = shouldForceCompositeCacheRebuild();
   useLayoutEffect(() => {
     const visual = visualRef.current;
     if (!visual) return;
-    if (effects && (structuredCanvas || complete)) {
+    if (effects && cacheInputSignature !== null && (structuredCanvas || complete)) {
       const sources = [...orderedParts, ...resources].map(({ id }) => images.get(id));
       const previous = appliedEffects.current;
       if (!forceCompositeCacheRebuild && visual.isCached() && previous?.signature === cacheInputSignature &&
@@ -336,9 +362,6 @@ export function StagePartImages({
       visual.globalCompositeOperation('source-over');
     }
     const previouslyCached = visual.isCached();
-    const cacheEligible =
-      composite && complete && orderedParts.length >= 2 &&
-      visualBounds.width > 0 && visualBounds.height > 0;
     if (
       shouldReuseStageCompositeCache({
         forceRebuild: forceCompositeCacheRebuild,
@@ -384,9 +407,9 @@ export function StagePartImages({
       visualSignature: cacheInputSignature,
     });
   }, [
+    cacheEligible,
     cacheInputSignature,
     complete,
-    composite,
     effects,
     forceCompositeCacheRebuild,
     headGroup,
@@ -495,6 +518,12 @@ export function StagePartImages({
   );
 }
 
+const PersistentStageParts = memo(StagePartImages, (before, after) => {
+  if (shouldForceCompositeCacheRebuild() || before.effects || after.effects ||
+      before.pinWarp || after.pinWarp || before.evaluatedPinWarp || after.evaluatedPinWarp) return false;
+  return canRetainStagePartNodes(before, after);
+});
+
 export function StageRenderer({
   project,
   evaluatedShot,
@@ -513,6 +542,9 @@ export function StageRenderer({
   showStageLabel = true,
   drawMode = 'legacy-raf',
   solidClear = false,
+  directOutput,
+  dirtyRectScope,
+  previewDirtyRectScope,
   layerEffectPreview,
 }: StageRendererProps): React.JSX.Element {
   const renderStartedAt = previewDiagnosticNow();
@@ -520,13 +552,18 @@ export function StageRenderer({
     () => new Map(),
   );
   const stageRef = useRef<Konva.Stage | null>(null);
+  const dirtyRectPainter = useRef<StageDirtyRectPainter | null>(null);
   const stageRendererRef = useRef<HTMLDivElement | null>(null);
+  const currentPreviewDirtyScope = useRef<string | undefined>(undefined);
+  const detachPreviewDirtyCanvas = useRef<(() => void) | undefined>(undefined);
   const instrumentedLayers = useRef(new WeakSet<Konva.Layer>());
   const configurePreviewLayer = useCallback((layer: Konva.Layer | null) => {
+    detachPreviewDirtyCanvas.current?.();
+    detachPreviewDirtyCanvas.current = undefined;
     if (layer) {
       configureKonvaScenePixelRatio(
         layer,
-        PREVIEW_CANVAS_PIXEL_RATIO * previewDiagnosticScenePixelRatio(),
+        directOutput ? 1 : PREVIEW_CANVAS_PIXEL_RATIO * previewDiagnosticScenePixelRatio(),
         drawMode === 'legacy-raf',
       );
       if (previewDiagnosticNow() !== null && !instrumentedLayers.current.has(layer)) {
@@ -539,8 +576,16 @@ export function StageRenderer({
           return result;
         }) as Konva.Layer['drawScene'];
       }
+      if (previewDirtyRectScope && drawMode === 'legacy-raf') {
+        detachPreviewDirtyCanvas.current = attachProductPreviewDirtyCanvas(layer, () => currentPreviewDirtyScope.current, paint => {
+          const surface = stageRendererRef.current;
+          if (!surface) return;
+          surface.dataset.previewDirtyPaintMode = paint.mode;
+          surface.dataset.previewDirtyPixelUpperBound = paint.pixelUpperBound == null ? '' : String(paint.pixelUpperBound);
+        });
+      }
     }
-  }, [drawMode]);
+  }, [directOutput, drawMode, previewDirtyRectScope]);
   const modelResult = useMemo(() => {
     const startedAt = previewDiagnosticNow();
     try {
@@ -566,9 +611,10 @@ export function StageRenderer({
     }
   }, [assetUrls, camera, evaluatedShot, failedExpressionUrls, project]);
   const layers = modelResult.model?.layers ?? [];
-  const imageSourceKey = buildStageImageSourceKey(
-    buildStagePartSources(layers, project.id),
-  );
+  const { sources, imageSourceKey } = useMemo(() => {
+    const sources = buildStagePartSources(modelResult.model?.layers ?? [], project.id);
+    return { sources, imageSourceKey: buildStageImageSourceKey(sources) };
+  }, [modelResult.model, project.id]);
   const prewarmSources = useMemo(
     () => buildStagePrewarmSources(project, assetUrls, prewarmAssetIds),
     [assetUrls, prewarmAssetIds, project],
@@ -582,12 +628,7 @@ export function StageRenderer({
         camera,
       }
     : null;
-  const imageState = useStageImages(
-    layers,
-    imageSourceKey,
-    project.id,
-    prewarmSources,
-  );
+  const imageState = useStageImages(sources, imageSourceKey, prewarmSources);
   const imageStateCurrent = imageState.desiredSourceKey === imageSourceKey;
   const recoverableFailure = imageStateCurrent && !onImageResourceFailure && imageState.failures.find((failure) =>
     assetUrls[failure.assetId] === failure.sourceUrl &&
@@ -687,6 +728,19 @@ export function StageRenderer({
     [displayCamera, displayModel, imageSizes],
   );
 
+  const dirtyEligible = (dirtyRectScope !== undefined || previewDirtyRectScope !== undefined) && !directOutput && !displayCaption && !displayCaptions?.length &&
+    !layerEffectPreview && !coverageMaskClips.clips.size && !displayModel?.layers.some(layer =>
+      layer.visualEffects || layer.pinWarp?.status === 'valid');
+  const dirtyScope = dirtyEligible && !showStageLabel ? dirtyRectScope : undefined;
+  useLayoutEffect(() => {
+    currentPreviewDirtyScope.current = ready && dirtyEligible && !shouldForceCompositeCacheRebuild()
+      ? previewDirtyRectScope : undefined;
+    if (!previewDirtyRectScope && stageRendererRef.current) {
+      delete stageRendererRef.current.dataset.previewDirtyPaintMode;
+      delete stageRendererRef.current.dataset.previewDirtyPixelUpperBound;
+    }
+  }, [ready, dirtyEligible, previewDirtyRectScope]);
+
   useEffect(() => {
     if (modelResult.error) {
       onError?.(modelResult.error);
@@ -738,9 +792,31 @@ export function StageRenderer({
         }
         const fontWaitMs = performance.now() - fontWaitStartedAt;
         const drawStartedAt = performance.now();
-        const drawnLayerCount = drawStageLayersSynchronously(
-          stage.getLayers(),
-        );
+        const sceneLayers = stage.getLayers();
+        if (directOutput) {
+          for (const layer of sceneLayers) {
+            const context = layer.getNativeCanvasElement().getContext('2d');
+            if (!context) throw new Error('The target output canvas has no 2D context.');
+            context.imageSmoothingQuality = 'high';
+          }
+        }
+        stageRenderer.dataset.stagePreviousDrawnRenderToken = stageRenderer.dataset.stageDrawnRenderToken ?? '';
+        stageRenderer.dataset.stageRasterPatch = '';
+        let drawnLayerCount: number;
+        if (dirtyScope && sceneLayers.length === 1) {
+          const painter = dirtyRectPainter.current ?? (dirtyRectPainter.current = new StageDirtyRectPainter());
+          const paint = painter.draw(sceneLayers, dirtyScope);
+          const patch = painter.rasterPatch();
+          if (patch !== undefined) stageRenderer.dataset.stageRasterPatch = JSON.stringify(patch);
+          stageRenderer.dataset.stageDirtyPaintMode = paint.mode;
+          stageRenderer.dataset.stageDirtyPixelUpperBound = paint.pixelUpperBound == null ? '' : String(paint.pixelUpperBound);
+          drawnLayerCount = sceneLayers.length;
+        } else {
+          dirtyRectPainter.current?.reset();
+          drawnLayerCount = drawStageLayersSynchronously(sceneLayers);
+          stageRenderer.dataset.stageDirtyPaintMode = 'full';
+          stageRenderer.dataset.stageDirtyPixelUpperBound = '';
+        }
         const drawDurationMs = performance.now() - drawStartedAt;
         stageRenderer.dataset.stageReadyWaitMs = String(
           performance.now() - readyEffectStartedAt,
@@ -768,6 +844,8 @@ export function StageRenderer({
     displayCaption,
     displayCaptionStyle,
     displayCaptions,
+    directOutput,
+    dirtyScope,
     drawMode,
     imageState.error,
     imageState.failures,
@@ -864,17 +942,27 @@ export function StageRenderer({
         <span className="p63-subtitle-room-warning" role="status">字幕空间不足，请在对白属性中调整位置、字号或显示时间。</span>
       )}
       <Stage
-        height={displayModel!.height}
+        height={directOutput?.height ?? displayModel!.height}
         listening={false}
         ref={stageRef}
-        width={displayModel!.width}
+        width={directOutput?.width ?? displayModel!.width}
       >
         <Layer listening={false} ref={configurePreviewLayer}>
-          {solidClear ? <Rect width={displayModel!.width} height={displayModel!.height} fill="black" listening={false} /> : null}
+          {directOutput?.fill ? <Rect width={directOutput.width} height={directOutput.height} fill={directOutput.fill} listening={false} /> : null}
+          {!directOutput && solidClear ? <Rect width={displayModel!.width} height={displayModel!.height} fill="black" listening={false} /> : null}
           <Group
             name="camera-world"
             listening={false}
+            {...(directOutput ? {
+              x: directOutput.x,
+              y: directOutput.y,
+              scaleX: directOutput.scale,
+              scaleY: directOutput.scale,
+              clipWidth: displayModel!.width,
+              clipHeight: displayModel!.height,
+            } : {})}
           >
+          {directOutput && solidClear ? <Rect width={displayModel!.width} height={displayModel!.height} fill="black" listening={false} /> : null}
           {displayModel!.layers.map((layer) => {
             const render = layer.render;
             // Author-level mask Layers are authoring-only; their coverage is
@@ -937,7 +1025,7 @@ export function StageRenderer({
                 x={render.x}
                 y={render.y}
               >
-                <StagePartImages
+                <PersistentStageParts
                   composite={
                     layer.visual.kind === 'composite-character' ||
                     layer.visual.kind === 'adaptive-parts-character'
@@ -968,6 +1056,7 @@ export function StageRenderer({
             fill="#e3e7ed"
             fontFamily="Segoe UI, sans-serif"
             fontSize={24}
+            name="stage-preview-label"
             text="PANDA STAGE · 1920 × 1080"
             visible={showStageLabel}
             x={42}

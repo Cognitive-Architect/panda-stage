@@ -1,0 +1,186 @@
+import { createHash } from 'node:crypto';
+import { constants, createReadStream } from 'node:fs';
+import { copyFile, link, lstat, open, rename, unlink } from 'node:fs/promises';
+import path from 'node:path';
+
+const limit = 64 * 1024 * 1024;
+const ttlMs = 24 * 60 * 60_000;
+const validDigest = /^[0-9a-f]{64}$/u;
+
+async function digestFile(file: string, signal: AbortSignal) {
+  const digest = createHash('sha256');
+  for await (const chunk of createReadStream(file, { signal })) digest.update(chunk);
+  return digest.digest('hex');
+}
+
+// Both paths are private staging files. Only a volume boundary justifies a
+// bounded copy. In particular, never retry EEXIST by replacing a destination.
+async function stageTrack(source: string, destination: string, independent: boolean) {
+  // A file that may become a user's editable deliverable must not share its
+  // filesystem identity with a private checkpoint, even on the same volume.
+  if (independent) {
+    await copyFile(source, destination, constants.COPYFILE_EXCL);
+    return 'copy';
+  }
+  try {
+    await link(source, destination);
+    return 'link';
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EXDEV') throw error;
+    await copyFile(source, destination, constants.COPYFILE_EXCL);
+    return 'copy';
+  }
+}
+
+/** One complete independent video track, never partial GOPs or the final user output. */
+export class EncodedExportCheckpoint {
+  constructor(private readonly directory: string, private readonly identity: string, private readonly byteLimit = limit,
+    private readonly owner?: string, private readonly priority = false) {}
+
+  /** Read-only hint for planning. Never authorizes publishing a track. */
+  static async inspect(directory: string, byteLimit = limit, includeExpired = false) {
+    const video = path.join(directory, 'silent.track');
+    const marker = path.join(directory, 'silent.json');
+    try {
+      const dir = await lstat(directory);
+      if (!dir.isDirectory() || dir.isSymbolicLink()) return;
+      const record = await lstat(marker);
+      if (!record.isFile() || record.isSymbolicLink() || record.size > 512 ||
+          (!includeExpired && Date.now() - record.mtimeMs > ttlMs)) return;
+      const fd = await open(marker, 'r');
+      let parsed: { priority?: unknown; owner?: unknown; key?: unknown; digest?: unknown; size?: unknown };
+      try {
+        const opened = await fd.stat();
+        if (!opened.isFile() || opened.dev !== record.dev || opened.ino !== record.ino || opened.size !== record.size) return;
+        const bytes = Buffer.alloc(record.size);
+        if ((await fd.read(bytes, 0, bytes.length, 0)).bytesRead !== bytes.length) return;
+        parsed = JSON.parse(bytes.toString('utf8'));
+      } finally { await fd.close(); }
+      if (typeof parsed.key !== 'string' || typeof parsed.digest !== 'string' || !validDigest.test(parsed.digest) ||
+          typeof parsed.size !== 'number' || parsed.size <= 0 || parsed.size > byteLimit) return;
+      const original = await lstat(video);
+      if (!original.isFile() || original.isSymbolicLink() || original.size !== parsed.size) return;
+      const owner = typeof parsed.owner === 'string' && validDigest.test(parsed.owner) ? parsed.owner : undefined;
+      return { owner, priority: parsed.priority === true, markerInfo: record, key: parsed.key, digest: parsed.digest, size: parsed.size, original, modified: record.mtimeMs };
+    } catch { return; }
+  }
+
+  async available() {
+    return (await EncodedExportCheckpoint.inspect(this.directory, this.byteLimit))?.key === this.identity;
+  }
+
+  async restore(destination: string, signal: AbortSignal, independent = false): Promise<boolean> {
+    const video = path.join(this.directory, 'silent.track');
+    let ownsDestination = false;
+    try {
+      const parsed = await EncodedExportCheckpoint.inspect(this.directory, this.byteLimit);
+      if (!parsed || parsed.key !== this.identity) return false;
+      const { original } = parsed;
+      signal.throwIfAborted();
+      const mode = await stageTrack(video, destination, independent);
+      ownsDestination = true;
+      const staged = await lstat(destination);
+      if (!staged.isFile() || staged.isSymbolicLink() ||
+          (mode === 'link' && (staged.ino !== original.ino || staged.dev !== original.dev)) ||
+          staged.size !== parsed.size || await digestFile(destination, signal) !== parsed.digest) return false;
+      if (independent) {
+        // On Windows copyFile preserves the cache's mtime. Only stamp a new
+        // delivery, never a private hard link or the original cached track.
+        const delivery = await open(destination, 'r+');
+        try {
+          const live = await delivery.stat();
+          if (live.dev !== staged.dev || live.ino !== staged.ino) return false;
+          const now = new Date();
+          await delivery.utimes(now, now);
+        } finally { await delivery.close(); }
+      }
+      ownsDestination = false;
+      // A verified hit keeps a frequently used segment warm. Never refresh on
+      // an estimate or touch a different file that raced the marker read.
+      // Change the hint only on a verified hit for this owner. Keep the track,
+      // digest and original ownership untouched, including across episodes.
+      if (parsed.owner === this.owner && this.priority !== parsed.priority) {
+        await this.updatePriority(parsed.digest, parsed.size, parsed.markerInfo.ino);
+      } else if (Date.now() - parsed.modified > 60_000) {
+        const handle = await open(path.join(this.directory, 'silent.json'), 'r+').catch(() => undefined);
+        if (handle) {
+          try {
+            const live = await handle.stat();
+            if (live.dev === parsed.markerInfo.dev && live.ino === parsed.markerInfo.ino) {
+              const now = new Date();
+              await handle.utimes(now, now);
+            }
+          } catch { /* Cache recency is advisory. */ }
+          finally { await handle.close().catch(() => {}); }
+        }
+      }
+      return true;
+    } catch { return false; }
+    finally {
+      if (ownsDestination) await unlink(destination).catch(() => {});
+    }
+  }
+
+  private marker(digest: string, size: number) {
+    return JSON.stringify({ key: this.identity, digest, size, owner: this.owner, priority: this.priority || undefined });
+  }
+
+  private async updatePriority(digest: string, size: number, inode: number) {
+    const marker = path.join(this.directory, 'silent.json');
+    const pending = marker + '.pending';
+    const fd = await open(pending, 'wx', 0o600).catch(() => undefined);
+    if (!fd) return;
+    try {
+      try { await fd.writeFile(this.marker(digest, size)); }
+      finally { await fd.close(); }
+      const current = await lstat(marker);
+      if (current.isFile() && !current.isSymbolicLink() && current.ino === inode) {
+        await rename(pending, marker);
+        return;
+      }
+    } catch { /* Priority is advisory. */ }
+    await unlink(pending).catch(() => {});
+  }
+
+  async retain(source: string, signal: AbortSignal, independent = false): Promise<void> {
+    const video = path.join(this.directory, 'silent.track');
+    const marker = path.join(this.directory, 'silent.json');
+    // Fixed, exclusive names ensure two attempts cannot replace each other's
+    // staged files. The marker is published last; a mixed pair fails digest.
+    const temporary = video + '.pending';
+    const pendingMarker = marker + '.pending';
+    let ownsTemporary = false;
+    let ownsMarker = false;
+    try {
+      const original = await lstat(source);
+      if (!original.isFile() || original.isSymbolicLink() || original.size <= 0 || original.size > this.byteLimit) return;
+      for (const pending of [temporary, pendingMarker]) {
+        const old = await lstat(pending).catch(() => undefined);
+        if (old?.isFile() && !old.isSymbolicLink() && Date.now() - old.mtimeMs > ttlMs) await unlink(pending);
+      }
+      signal.throwIfAborted();
+      const mode = await stageTrack(source, temporary, independent);
+      ownsTemporary = true;
+      const staged = await lstat(temporary);
+      if (!staged.isFile() || staged.isSymbolicLink() ||
+          (mode === 'link' && (staged.ino !== original.ino || staged.dev !== original.dev)) ||
+          staged.size !== original.size) return;
+      const digest = await digestFile(temporary, signal);
+      const fd = await open(pendingMarker, 'wx', 0o600);
+      ownsMarker = true;
+      try {
+        await fd.writeFile(this.marker(digest, staged.size));
+      } finally { await fd.close(); }
+      signal.throwIfAborted();
+      await rename(temporary, video);
+      ownsTemporary = false;
+      await rename(pendingMarker, marker);
+      ownsMarker = false;
+    } catch {
+      // Cache I/O cannot keep a formal export from proceeding.
+    } finally {
+      if (ownsTemporary) await unlink(temporary).catch(() => {});
+      if (ownsMarker) await unlink(pendingMarker).catch(() => {});
+    }
+  }
+}

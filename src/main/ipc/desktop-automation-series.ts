@@ -14,6 +14,7 @@ import {
 import { readBoundedJsonFile, writeDurableJsonFile } from '../services/fla-commit-primitives';
 import { PathService } from '../services/PathService';
 import { ProjectService } from '../services/ProjectService';
+import { createSavedProjectAssetGraph } from '../services/saved-project-asset-graph';
 import { openingShotFacts, suggestOpeningEdits, type LiveSeriesSnapshot } from './desktop-automation-series-opening';
 import type { createDesktopFrameObservationJobs } from './desktop-automation-frame-observation';
 
@@ -229,6 +230,7 @@ export function createDesktopAutomationSeries(options: {
   readLiveOpeningSnapshot?: (projectRoot: string) => LiveSeriesSnapshot | null;
 }): (command: DesktopSeriesCommand) => Promise<DesktopAutomationResult> {
   const projectService = options.projectService ?? new ProjectService();
+  const assetGraph = createSavedProjectAssetGraph(options.userData);
   const filename = path.join(options.userData, 'creative-studio-continuity.json');
   let tail: Promise<unknown> = Promise.resolve();
   const read = async () => await readBoundedJsonFile(filename, MAX_STORE_BYTES, SeriesStoreSchema, 'Series continuity') ??
@@ -256,7 +258,7 @@ export function createDesktopAutomationSeries(options: {
     if (!parsed.success) return reject('Invalid series continuity command.');
     const command = parsed.data;
     if (command.action === 'query' || command.action === 'locate-evidence' || command.action === 'locate-resource' ||
-      command.action === 'observe-evidence' || command.action === 'observe-history') {
+      command.action === 'observe-evidence' || command.action === 'observe-history' || command.action === 'asset-references') {
       const precedingWrites = tail;
       return precedingWrites.then(() => execute(command)).catch(() =>
         ({ ok: false, code: 'COMMAND_FAILED', message: 'Unable to read series continuity records.' }));
@@ -290,6 +292,26 @@ export function createDesktopAutomationSeries(options: {
       return ok({ episodeId: command.episode.episodeId, projectId: command.episode.projectId });
     }
     if (!series) return reject('Link at least one episode before using its continuity.');
+    if (command.action === 'asset-references') {
+      const episode = series.episodes.find(item => item.episodeId === command.episodeId);
+      if (!episode) return reject('Link the exact saved episode before reading its asset references.');
+      const verified = await verify(episode);
+      if (verified.status !== 'verified') return { ok: false, code: 'NOT_FOUND',
+        message: 'The saved source project is unavailable or has a different identity.' };
+      const { edges, indexMode } = await assetGraph.read(verified.root, verified.project);
+      const present = new Set(verified.project.assets.map(asset => asset.id));
+      const { offset = 0, limit = 5 } = command;
+      return ok({ scope: 'saved-project', episodeId: episode.episodeId, projectId: episode.projectId, indexMode,
+        items: command.assetIds.map(assetId => {
+          if (!present.has(assetId)) return { ok: false, code: 'NOT_FOUND', assetId };
+          const uses = edges.get(assetId) ?? [];
+          return { ok: true, assetId, referenceCount: uses.length, offset,
+            nextOffset: offset + limit < uses.length ? offset + limit : null,
+            references: uses.slice(offset, offset + limit),
+          };
+        }),
+      });
+    }
     if (command.action === 'observe-history') {
       const episode = series.episodes.find(item => item.episodeId === command.episodeId);
       if (!episode) return reject('The historical episode is not linked.');

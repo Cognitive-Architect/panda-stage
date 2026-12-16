@@ -1,0 +1,144 @@
+import { randomUUID } from 'node:crypto';
+import { mkdir, mkdtemp, readFile, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { afterEach, expect, it } from 'vitest';
+import { cacheOwner, ExportCacheBudget, planCacheWrites } from '../../src/main/services/export-cache-budget';
+import { EncodedExportCheckpoint } from '../../src/main/services/export-encoded-checkpoint';
+import { ExportVisualCache } from '../../src/main/services/export-still-shot';
+import { DesktopAutomationSocketCommandSchema } from '../../src/shared/desktop-automation-api';
+
+const roots: string[] = [];
+afterEach(async () => {
+  for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true });
+});
+
+async function fixture() {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-cache-budget-'));
+  roots.push(dir);
+  const root = path.join(dir, 'cache');
+  const source = path.join(dir, 'finished.mp4');
+  await writeFile(source, 'film');
+  const retain = async (slot: number | 'track', owner?: string) => {
+    const folder = slot === 'track' ? path.join(root, 'frames') : path.join(root, 'segments', String(slot));
+    await mkdir(folder, { recursive: true });
+    const checkpoint = new EncodedExportCheckpoint(folder, 'key' + slot, undefined, owner);
+    await checkpoint.retain(source, new AbortController().signal);
+    expect(await checkpoint.available()).toBe(true);
+    return checkpoint;
+  };
+  return { dir, root, source, retain, cache: new ExportCacheBudget(root) };
+}
+
+it('restricts clear to the selected cache records and retains unknown names and the original file', async () => {
+  const { root, cache, source, retain } = await fixture();
+  const owner = cacheOwner('C:/film', 'one');
+  const first = await retain(0, owner);
+  const shared = await retain(1);
+  const second = await retain(2, cacheOwner('D:/copy', 'one'));
+  const track = await retain('track', owner);
+  const note = path.join(root, 'segments', '0', 'keep.txt');
+  await writeFile(note, 'untouched');
+  expect(await cache.manage({ kind: 'inspect' }, owner)).toMatchObject({ encodedBytes: 16, projectBytes: 8,
+    projectSegments: 1, segments: 3, failed: 0 });
+  expect(await cache.manage({ kind: 'clear', scope: 'project', confirm: true }, owner)).toMatchObject({
+    encodedBytes: 8, projectBytes: 0, segments: 2, removedBytes: 8, failed: 0 });
+  expect(await Promise.all([first, second, shared, track].map(c => c.available()))).toEqual([false, true, true, false]);
+  expect(await cache.manage({ kind: 'clear', scope: 'all', confirm: true }, owner)).toMatchObject({
+    encodedBytes: 0, removedBytes: 8, failed: 0 });
+  expect(await readFile(note, 'utf8')).toBe('untouched');
+  expect(await readFile(source, 'utf8')).toBe('film');
+});
+
+it('keeps a recent high-numbered slot after shrinking and persists a zero segment allowance', async () => {
+  const { root, cache, retain } = await fixture();
+  const old = await retain(0);
+  const recent = await retain(312);
+  const past = new Date(Date.now() - 60_000);
+  await utimes(path.join(root, 'segments', '0', 'silent.json'), past, past);
+  const policy = { profile: 'custom' as const, segmentMiB: 2, memoryMiB: 8 };
+  expect(await cache.manage({ kind: 'configure', policy }, 'test')).toMatchObject({ segments: 1, removedBytes: 4 });
+  expect(await old.available()).toBe(false);
+  expect(await recent.available()).toBe(true);
+  const reopened = new ExportCacheBudget(root);
+  expect(await reopened.plan()).toMatchObject({ slotLimit: 1, memoryBytes: 8 * 1024 * 1024 });
+  await reopened.manage({ kind: 'configure', policy: { ...policy, segmentMiB: 0 } }, 'test');
+  expect(await new ExportCacheBudget(root).plan()).toMatchObject({ slotLimit: 0 });
+  expect(await recent.available()).toBe(false);
+});
+
+it('keeps published files independent of private cache bytes in both directions', async () => {
+  const { dir, source, root } = await fixture();
+  await mkdir(root);
+  const entry = new EncodedExportCheckpoint(root, 'delivered');
+  const { signal } = new AbortController();
+  const old = new Date('2020-01-01T00:00:00Z');
+  await utimes(source, old, old);
+  await entry.retain(source, signal, true);
+  await writeFile(source, 'edited original');
+  const copy = path.join(dir, 'copy.mp4');
+  expect(await entry.restore(copy, signal, true)).toBe(true);
+  expect(await readFile(copy, 'utf8')).toBe('film');
+  expect((await stat(copy)).mtimeMs).toBeGreaterThan(old.getTime());
+  await writeFile(copy, 'edited copy');
+  const last = path.join(dir, 'last.mp4');
+  expect(await entry.restore(last, signal, true)).toBe(true);
+  expect(await readFile(last, 'utf8')).toBe('film');
+  expect(await entry.restore(copy, signal, true)).toBe(false);
+  expect(await readFile(copy, 'utf8')).toBe('edited copy');
+});
+
+it('keeps an older approved segment before ordinary ones after a verified hit, still honoring explicit cleanup', async () => {
+  const { root, retain, dir, cache } = await fixture();
+  const owner = cacheOwner(root, 'test');
+  const old = await retain(0, owner);
+  const folder = path.join(root, 'segments', '0');
+  const approved = new EncodedExportCheckpoint(folder, 'key0', undefined, owner, true);
+  expect(await approved.restore(path.join(dir, 'warm.mp4'), new AbortController().signal)).toBe(true);
+  const recent = await retain(1, owner);
+  const past = new Date(Date.now() - 60_000);
+  await utimes(path.join(folder, 'silent.json'), past, past);
+  const policy = { profile: 'custom' as const, segmentMiB: 2, memoryMiB: 8 };
+  expect(await cache.manage({ kind: 'configure', policy }, owner)).toMatchObject({ segments: 1, removedBytes: 4 });
+  expect(await old.available()).toBe(true);
+  expect(await recent.available()).toBe(false);
+  expect(await cache.manage({ kind: 'clear', scope: 'project', confirm: true }, owner))
+    .toMatchObject({ segments: 0, removedBytes: 4 });
+  expect(await old.available()).toBe(false);
+});
+
+it('leaves redirected slots alone and does not accept an unconfirmed clear, a path or a partial slot', async () => {
+  const { dir, root, cache } = await fixture();
+  const other = path.join(dir, 'elsewhere');
+  await mkdir(other);
+  await mkdir(path.join(root, 'segments'), { recursive: true });
+  await symlink(other, path.join(root, 'segments', '0'), 'junction');
+  const source = path.join(dir, 'finished.mp4');
+  const outside = new EncodedExportCheckpoint(other, 'unrelated');
+  await outside.retain(source, new AbortController().signal);
+  expect(await cache.manage({ kind: 'clear', scope: 'all', confirm: true }, 'test')).toMatchObject({ removedBytes: 0 });
+  expect(await outside.available()).toBe(true);
+  const command = { name: 'export.cache', session: { sessionId: randomUUID(), instanceId: 1, projectId: randomUUID() } };
+  for (const action of [{ kind: 'clear', scope: 'all' }, { kind: 'inspect', path: other },
+    { kind: 'configure', policy: { profile: 'custom', memoryMiB: 30, segmentMiB: 3 } }]) {
+    expect(DesktopAutomationSocketCommandSchema.safeParse({ ...command, action }).success).toBe(false);
+  }
+  expect(DesktopAutomationSocketCommandSchema.safeParse({ ...command, action: { kind: 'inspect' } }).success).toBe(true);
+});
+
+it('keeps cache reads and per-job memory bounded even when disk writes no longer fit', () => {
+  expect(planCacheWrites({ profile: 'balanced' }, 128 * 1024 * 1024)).toMatchObject({
+    writable: false, writes: 0, slotLimit: 192 });
+  const held = new ExportVisualCache(4);
+  held.retain('first', new Uint8Array(2));
+  held.retain('second', new Uint8Array(2));
+  held.get('first');
+  held.retain('third', new Uint8Array(2));
+  held.retain('oversize', new Uint8Array(6));
+  expect(held.get('first')).toBeDefined();
+  expect(held.get('second')).toBeUndefined();
+  expect(held.get('oversize')).toBeUndefined();
+  const disabled = new ExportVisualCache(0);
+  disabled.retain('value', new Uint8Array(1));
+  expect(disabled.get('value')).toBeUndefined();
+});

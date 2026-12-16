@@ -2,6 +2,8 @@ import {
   evaluateLayerPreTrackState, evaluateShotAtTime, LAYER_MAX_SCALE, LAYER_MIN_SCALE, LayerService,
   normalizeLayerRotation, PositionProjectService, recognizePositionChain, ShotService, type Layer, type Project, type Shot,
 } from '../../domain';
+import { editShotApproval, shotApproval } from '../../domain/services/ShotFinalService';
+import { editShotTake, listShotTakes } from '../../domain/services/ShotTakeService';
 import type { DesktopAutomationRendererRequest } from '../../shared/desktop-automation-api';
 
 const layers = new LayerService();
@@ -83,6 +85,15 @@ export function applyDesktopStagingEdit(project: Project, command: StagingComman
   if (!shot) throw new Error('Shot not found in the current Project.');
   if (command.name === 'shot.edit') {
     const { edit } = command;
+    if (edit.kind === 'finalize' || edit.kind === 'unlock') {
+      const next = editShotApproval(project, shotId, edit.kind);
+      return { project: next, label: edit.kind === 'unlock' ? '解除定稿' : '定稿镜头',
+        value: { shotId, approval: shotApproval(next, shotId) ?? null } };
+    }
+    if (edit.kind === 'take') {
+      const next = editShotTake(project, shotId, edit.action);
+      return { project: next, label: '编辑镜头方案', value: { shotId, takes: listShotTakes(next, shotId) } };
+    }
     if (edit.kind === 'duration') {
       const next = shot.durationMs === edit.durationMs ? project : shots.setDuration(project, shotId, edit.durationMs);
       return { project: next, label: '设置镜头时长', value: { shotId, durationMs: edit.durationMs } };

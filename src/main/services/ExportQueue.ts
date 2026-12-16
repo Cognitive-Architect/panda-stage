@@ -1,0 +1,475 @@
+import { createHash, randomUUID } from 'node:crypto';
+import path from 'node:path';
+import { createServer } from 'node:net';
+import { z } from 'zod';
+import { CopyNames, deliveryProject, type DeliveryCopy, type DeliveryOptions } from '../../shared/export-delivery';
+import { QueueSubmissionSchema, type QueueAction, type QueueIndex, type QueueItem, type QueueSubmission } from '../../shared/export-queue';
+import { type DeliveryProcessor, derivativeExtension } from './delivery-processor';
+import { DeliveryError } from './delivery-review';
+import type { Derivative, Master } from '../../shared/export-review';
+import { deliveryMedia } from './delivery-media';
+import { readDeliveryIdentity, assertFrozenOutputUnchanged, type FrozenExportInput, type TrackedProjectSnapshot } from './ExportPreparationService';
+import { QueuePreparationError, type ExportQueueStore } from './ExportQueueStore';
+import type { ExportService } from './ExportService';
+
+type Store = Pick<ExportQueueStore, 'load' | 'save' | 'batchReader' | 'freeze' | 'retain' | 'acquire' | 'release'>;
+type Exporter = Pick<ExportService, 'getJob' | 'getActiveJobId' | 'startFormalExport' | 'startPngSequenceExport' |
+  'interruptIdle' | 'cancelJob'>;
+type Batch = { media: ReturnType<Store['batchReader']>; pending: Promise<void>;
+  dialogueSilence?: FrozenExportInput['candidate']['dialogueSilence'] };
+type Current = { id: string; nativeId?: string; stop?: boolean; work?: AbortController; publishing?: boolean };
+const find = (index: QueueIndex, id: string) => index.items.find(i => i.jobId === id);
+const finished = (item: QueueItem) => item.state === 'completed' || item.state === 'cancelled';
+
+/** Windows releases this named pipe even if the owner process is killed.
+ * No commands or job data pass through it. A second editor remains usable. */
+export async function claimQueueProfile(profile: string) {
+  const key = createHash('sha256').update(profile.toLowerCase()).digest('hex');
+  const server = createServer(socket => socket.destroy());
+  const pipe = process.platform === 'win32' ? String.raw`\\.\pipe\panda-stage-queue-${key}` : '\0panda-stage-queue-' + key;
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(pipe, () => { server.unref(); resolve(); });
+  });
+  return () => { server.close(); };
+}
+
+export class QueueCommandError extends Error {}
+
+function failure(error: unknown) {
+  if (error instanceof DeliveryError) return { reason: error.message, attention: true };
+  if (error instanceof QueuePreparationError) return { reason: error.message, attention: true };
+  for (let e = error; e instanceof Error; e = e.cause) {
+    if (/OUTPUT_TARGET_CHANGED|output target already exists/u.test(e.message)) return { reason: 'OUTPUT_TARGET_CHANGED', attention: true };
+    if (e.message === 'DELIVERY_LAYER_CHANGED') return { reason: e.message, attention: true };
+    if (/FROZEN_MEDIA_|QUEUE_.*MISMATCH/u.test(e.message)) return { reason: 'FROZEN_INPUT_UNAVAILABLE', attention: true };
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code === 'ENOSPC') return { reason: 'DISK_FULL', attention: true };
+    if (code && ['EBUSY', 'EAGAIN', 'EMFILE', 'ETIMEDOUT'].includes(code)) return { reason: code, retry: true };
+    if (e instanceof z.ZodError) return { reason: 'SNAPSHOT_INCOMPATIBLE', attention: true };
+  }
+  return { reason: 'EXPORT_FAILED' };
+}
+
+/** A single worker owns the formal renderer. Only small state changes are
+ * serialized. Media preparation and encoding never hold the control lock. */
+export class ExportQueue {
+  private index: QueueIndex = { version: 1, resumeOnStartup: false, paused: false, items: [] };
+  private current?: Current;
+  private readonly freezing = new Map<string, AbortController>();
+  private pending = Promise.resolve();
+  private timer?: ReturnType<typeof setTimeout>;
+  private stopped = false;
+  private storageError = false;
+
+  constructor(private readonly store: Store, private readonly exporter: Exporter,
+    private readonly foregroundBusy: () => boolean = () => false,
+    private readonly onCompleted?: (output: string) => void,
+    private readonly onPriority?: () => void,
+    private readonly processDelivery?: DeliveryProcessor) {}
+
+  async open() {
+    const index = await this.store.load();
+    let changed = false;
+    for (const item of index.items) {
+      if (item.state === 'running') {
+        item.state = 'queued';
+        item.reason = 'INTERRUPTED';
+        changed = true;
+      } else if (item.state === 'preparing') {
+        item.state = 'attention';
+        item.reason = 'SUBMIT_AGAIN';
+        changed = true;
+      }
+    }
+    if (!index.resumeOnStartup && index.items.some(item => item.state === 'queued')) {
+      index.paused = true;
+      changed = true;
+    }
+    if (changed) await this.store.save(index);
+    this.index = index;
+    for (const item of index.items) if (finished(item) && item.snapshotId) await this.release(item.jobId);
+    this.wake();
+  }
+
+  private change<T>(fn: (draft: QueueIndex) => T) {
+    const next = this.pending.then(async () => {
+      const draft = structuredClone(this.index);
+      const result = fn(draft);
+      try { await this.store.save(draft); }
+      catch (error) { this.storageError = true; throw error; }
+      this.storageError = false;
+      this.index = draft;
+      return result;
+    });
+    this.pending = next.then(() => undefined, () => undefined);
+    return next;
+  }
+
+  private receipt(item: QueueItem) {
+    const active = this.current?.id === item.jobId && this.current.nativeId;
+    const live = active && this.exporter.getJob(active);
+    const { signature, sourceIdentity, work, ...result } = item;
+    void work;
+    void signature;
+    return { ...result, ...(sourceIdentity && item.media && { canReview: true }), ...(live && item.state === 'running' && { phase: live.phase,
+      totalFrames: live.totalFrames, completedFrames: live.completedFrames }) };
+  }
+
+  async derive(request: Derivative) {
+    if (!this.processDelivery || this.stopped) throw new QueueCommandError('QUEUE_UNAVAILABLE');
+    const { sourceJobId, jobId, target, outputPath } = request;
+    const ext = derivativeExtension(target);
+    if (ext ? !outputPath || !path.isAbsolute(outputPath) || path.extname(outputPath).toLowerCase() !== ext : outputPath !== undefined) {
+      throw new QueueCommandError('INVALID_OUTPUT');
+    }
+    const signature = createHash('sha256').update(JSON.stringify(request)).digest('hex');
+    const result = await this.change(index => {
+      const existing = find(index, jobId);
+      if (existing) {
+        if (existing.signature !== signature) throw new QueueCommandError('JOB_ID_CONFLICT');
+        return existing;
+      }
+      const master = (id: string): Master => {
+        const source = find(index, id);
+        if (source?.state !== 'completed' || !source.media || !source.sourceIdentity) throw new QueueCommandError('MASTER_REQUIRED');
+        return { jobId: source.jobId, media: source.media, identity: source.sourceIdentity };
+      };
+      const source = master(sourceJobId);
+      const previous = target.kind === 'compare' ? master(target.previousJobId) : undefined;
+      const { projectId, projectName, revision, dirty } = find(index, sourceJobId)!;
+      const entry: QueueItem = { jobId, signature, projectId, projectName, revision, dirty, sourceJobId, attempts: 0,
+        capturedAt: new Date().toISOString(), state: 'queued', format: target.kind,
+        work: { master: source, previous, target }, outputPath: outputPath ?? source.identity.canonicalPath };
+      index.items.push(entry);
+      return entry;
+    });
+    this.wake();
+    return this.receipt(result);
+  }
+
+  async accept(source: FrozenExportInput, edition?: DeliveryOptions, copies?: DeliveryCopy[]) {
+    const input = edition ? { ...source, candidate: { ...source.candidate,
+      project: deliveryProject(source.candidate.project, edition) } } : source;
+    if (this.stopped) throw new QueueCommandError('QUEUE_STOPPED');
+    const { snapshotId, attemptId: jobId, outputIntent, renderSettings, pngSequence, revision, capturedAt,
+      project, dirtyAtCapture: dirty } = input.candidate;
+    const format = pngSequence ? pngSequence.spriteSheet ? 'sprite-sheet' : 'png-sequence'
+      : 'format' in renderSettings ? renderSettings.format : 'mp4';
+    const additions: QueueSubmission[] = [];
+    if (copies?.length) {
+      if (pngSequence || !('fit' in renderSettings) || format !== 'mp4') throw new QueueCommandError('INVALID_FORMAT');
+      const { width, height, fit, fps, audio, transparent, background, cropPosition, quality, videoBitrateKbps } = renderSettings;
+      const { dir, name } = path.parse(outputIntent.targetPath);
+      for (const cut of new Set(copies)) {
+        const scale = cut === 'proof' ? Math.min(1, 960 / Math.max(width, height)) : 1;
+        const resize = (pixels: number) => Math.max(2, Math.round((pixels * scale) / 2) * 2);
+        additions.push({ jobId: randomUUID(), outputPath: path.join(dir, name + '-' + CopyNames[cut] + '.mp4'),
+          target: { format: 'mp4', scope: input.candidate.scope ?? { kind: 'project' },
+            output: { width: resize(width), height: resize(height), fit, fps, audio, transparent, background, cropPosition,
+              quality: cut === 'proof' ? 'compact' : quality, videoBitrateKbps: cut === 'proof' ? undefined : videoBitrateKbps } },
+          cameraMode: input.candidate.cameraMode, edition: cut === 'clean' ? { hideSubtitles: true } :
+            cut === 'unvoiced' ? { mutedRoles: ['dialogue'] } : undefined });
+      }
+    }
+    await this.store.retain(input);
+    try {
+      const item = await this.change(index => {
+        if (find(index, jobId)) throw new QueueCommandError('JOB_ID_CONFLICT');
+        const entry: QueueItem = { jobId, snapshotId, projectId: project.id, projectName: project.name, dirty,
+          signature: createHash('sha256').update(snapshotId).digest('hex'), revision, capturedAt, format,
+          outputPath: outputIntent.targetPath, attempts: 0, state: 'queued' };
+        index.items.push(entry);
+        return entry;
+      });
+      this.wake();
+      if (additions.length) {
+        const result = await this.submitMany(input.candidate.projectRoot, { project, revision, dirty,
+          openInstanceId: input.candidate.openInstanceId }, additions, input);
+        if (result.deliveries.some(entry => !entry.ok)) throw new QueueCommandError('COPIES_INCOMPLETE');
+      }
+      return this.receipt(item);
+    } catch (error) {
+      if (find(this.index, jobId)?.snapshotId !== snapshotId) await this.store.release(snapshotId, jobId);
+      throw error;
+    }
+  }
+
+  async submitMany(root: string, snapshot: TrackedProjectSnapshot, requests: QueueSubmission[], source?: FrozenExportInput) {
+    const deliveries = [];
+    const batch = { media: this.store.batchReader(source), pending: Promise.resolve(), dialogueSilence: source?.candidate.dialogueSilence };
+    for (const request of requests) {
+      try {
+        const data = await this.submit(root, snapshot, request, batch);
+        deliveries.push({ ok: true as const, jobId: request.jobId, data });
+      } catch (error) {
+        deliveries.push({ ok: false as const, jobId: request.jobId,
+          reason: error instanceof QueueCommandError ? error.message : 'QUEUE_STORAGE_UNAVAILABLE' });
+      }
+    }
+    // Editor copies still read the original preflight. Finish freezing before releasing it.
+    if (source) await batch.pending;
+    return { deliveries };
+  }
+
+  /** Capturing a snapshot does not reserve the renderer. A preparing receipt
+   * is never proof of a durable, runnable task. */
+  async submit(root: string, snapshot: TrackedProjectSnapshot, request: QueueSubmission,
+    batch?: Batch) {
+    if (this.stopped) throw new QueueCommandError('QUEUE_STOPPED');
+    const { jobId, target } = request;
+    const signature = createHash('sha256').update(JSON.stringify([root, snapshot.project.id, snapshot.openInstanceId,
+      snapshot.revision, QueueSubmissionSchema.parse(request)])).digest('hex');
+    const controller = new AbortController();
+    const { item, created } = await this.change(draft => {
+      const previous = find(draft, jobId);
+      if (previous) {
+        if (previous.signature !== signature) throw new QueueCommandError('JOB_ID_CONFLICT');
+        return { item: previous, created: false };
+      }
+      const item: QueueItem = { jobId, signature, state: 'preparing', attempts: 0,
+        projectId: snapshot.project.id, projectName: snapshot.project.name, revision: snapshot.revision,
+        dirty: snapshot.dirty, capturedAt: new Date().toISOString(), outputPath: request.outputPath, format: target.format };
+      draft.items.push(item);
+      return { item, created: true };
+    });
+    if (created) {
+      this.freezing.set(jobId, controller);
+      // Sequence copying inside one batch, without blocking the next command or renderer.
+      const task = (batch?.pending ?? Promise.resolve()).then(() =>
+        this.prepare(root, snapshot, request, controller, batch)).catch(() => { this.storageError = true; });
+      if (batch) batch.pending = task;
+    }
+    return this.receipt(item);
+  }
+
+  private async prepare(root: string, snapshot: TrackedProjectSnapshot, request: QueueSubmission, controller: AbortController,
+    batch?: Batch) {
+    const id = request.jobId;
+    try {
+      controller.signal.throwIfAborted();
+      const candidate = await this.store.freeze(root, snapshot, request, controller.signal, batch?.media, batch?.dialogueSilence);
+      const retained = await this.change(index => {
+        const item = find(index, id);
+        if (!item || item.state === 'cancelled') return false;
+        item.state = request.startPaused ? 'paused' : 'queued';
+        item.snapshotId = candidate.snapshotId;
+        item.capturedAt = candidate.capturedAt;
+        item.outputPath = candidate.outputIntent.targetPath;
+        return true;
+      }).catch(async error => {
+        await this.store.release(candidate.snapshotId, id).catch(() => undefined);
+        throw error;
+      });
+      if (!retained) await this.store.release(candidate.snapshotId, id);
+    } catch (error) {
+      if (controller.signal.aborted || this.stopped) return;
+      const { reason } = failure(error);
+      await this.change(index => {
+        const item = find(index, id);
+        if (!item || finished(item)) return;
+        item.state = 'attention';
+        item.reason = reason === 'EXPORT_FAILED' ? 'PREPARATION_FAILED' : reason;
+      });
+    } finally {
+      this.freezing.delete(id);
+      this.wake();
+    }
+  }
+
+  async command(action: QueueAction) {
+    await this.pending;
+    const view = () => {
+      if ('jobId' in action && action.jobId && action.kind !== 'dismiss') {
+        const item = find(this.index, action.jobId);
+        if (!item) throw new QueueCommandError('UNKNOWN_JOB');
+        return this.receipt(item);
+      }
+      const items = [...this.index.items.filter(item => !finished(item)), ...this.index.items.filter(finished).reverse()];
+      const offset = action.kind === 'list' ? action.offset ?? 0 : 0;
+      const limit = action.kind === 'list' ? action.limit ?? 20 : 20;
+      const counts: Record<string, number> = {};
+      for (const item of items) counts[item.state] = (counts[item.state] ?? 0) + 1;
+      return { paused: this.index.paused, resumeOnStartup: this.index.resumeOnStartup, storageError: this.storageError,
+        counts, total: items.length, offset, items: items.slice(offset, offset + limit).map(item => this.receipt(item)) };
+    };
+    if (action.kind === 'list' || action.kind === 'status') return view();
+    if (this.stopped) throw new QueueCommandError('QUEUE_STOPPED');
+    await this.change(index => {
+      if (action.kind === 'preferences') { index.resumeOnStartup = action.resumeOnStartup; return; }
+      if (!action.jobId && (action.kind === 'pause' || action.kind === 'resume')) {
+        index.paused = action.kind === 'pause';
+        if (index.paused && this.current) {
+          const item = find(index, this.current.id);
+          if (item && item.state === 'running') { this.interrupt(item.jobId); item.state = 'queued'; }
+        }
+        return;
+      }
+      const item = find(index, action.jobId!);
+      if (!item) throw new QueueCommandError('UNKNOWN_JOB');
+      if (action.kind === 'dismiss') {
+        if (!finished(item) || (item.snapshotId && !item.released)) throw new QueueCommandError('NOT_SETTLED');
+        index.items.splice(index.items.indexOf(item), 1);
+      } else if (action.kind === 'move') {
+        if (action.before === item.jobId) return;
+        if (!['paused', 'queued'].includes(item.state)) throw new QueueCommandError('NOT_WAITING');
+        index.items.splice(index.items.indexOf(item), 1);
+        const at = action.before ? index.items.findIndex(i => i.jobId === action.before) : index.items.length;
+        if (at < 0) throw new QueueCommandError('UNKNOWN_JOB');
+        index.items.splice(at, 0, item);
+      } else if (action.kind === 'cancel') {
+        if (finished(item)) return;
+        this.interrupt(item.jobId);
+        item.state = 'cancelled';
+      } else if (action.kind === 'pause' && ['queued', 'running'].includes(item.state)) {
+        this.interrupt(item.jobId);
+        item.state = 'paused';
+      } else if (action.kind === 'resume' && item.state === 'paused') {
+        item.state = 'queued';
+      } else if (action.kind === 'retry' && ['failed', 'attention'].includes(item.state)) {
+        if (!item.snapshotId && !item.work) throw new QueueCommandError('SUBMIT_AGAIN');
+        item.attempts = 0;
+        item.state = 'queued';
+        delete item.reason;
+      } else if (!finished(item)) throw new QueueCommandError('INVALID_STATE');
+    });
+    if (action.kind === 'cancel' && this.current?.id !== action.jobId) await this.release(action.jobId);
+    this.wake();
+    return view();
+  }
+
+  private interrupt(id: string) {
+    this.freezing.get(id)?.abort();
+    const current = this.current;
+    if (!current || current.id !== id || current.stop) return;
+    if (current.publishing) throw new QueueCommandError('FINISHING');
+    current.work?.abort();
+    if (current.nativeId && !this.exporter.cancelJob(current.nativeId)) throw new QueueCommandError('FINISHING');
+    current.stop = true;
+  }
+
+  private async release(id: string) {
+    const item = find(this.index, id);
+    if (!item?.snapshotId || !finished(item) || item.released) return;
+    const snapshotId = item.snapshotId;
+    try { await this.store.release(snapshotId, id); }
+    catch {
+      await this.change(index => { const entry = find(index, id); if (entry) entry.reason = 'CLEANUP_PENDING'; });
+      return;
+    }
+    await this.change(index => {
+      const entry = find(index, id);
+      if (entry) { entry.released = true; delete entry.reason; }
+    });
+  }
+
+  private wake(delay = 0) {
+    if (this.stopped || this.current || this.index.paused || this.storageError || this.timer ||
+        !this.index.items.some(i => i.state === 'queued')) return;
+    this.timer = setTimeout(() => {
+      this.timer = undefined;
+      void this.advance().catch(() => { this.storageError = true; });
+    }, delay);
+    this.timer.unref?.();
+  }
+
+  private async advance() {
+    if (this.stopped || this.current || this.index.paused || this.storageError) return;
+    if (this.foregroundBusy() || this.exporter.getActiveJobId()) { this.wake(500); return; }
+    const item = this.index.items.find(i => i.state === 'queued' || i.state === 'preparing');
+    if (item?.state !== 'queued') return;
+    const id = item.jobId;
+    const current: Current = { id };
+    this.current = current;
+    let retry = false;
+    try {
+      const started = await this.change(index => {
+        const entry = find(index, id);
+        if (!entry || entry.state !== 'queued' || index.paused) return false;
+        entry.state = 'running';
+        delete entry.reason;
+        return true;
+      });
+      if (!started || this.stopped || current.stop) return;
+      if (item.work) {
+        if (!this.processDelivery) throw new DeliveryError('QUEUE_UNAVAILABLE');
+        current.work = new AbortController();
+        const result = await this.processDelivery(id, item.work, item.outputPath, current.work.signal,
+          () => { current.publishing = true; });
+        if (current.stop || this.stopped) return;
+        await this.change(index => {
+          const entry = find(index, id)!;
+          if (entry.state !== 'running') return;
+          entry.state = 'completed';
+          entry.attempts++;
+          entry.completedAt = new Date().toISOString();
+          entry.review = result.review;
+          if (result.media) entry.media = result.media;
+          if (!result.published) entry.outputPath = item.work!.master.identity.canonicalPath;
+          delete entry.work;
+        });
+        return;
+      }
+      if (!item.snapshotId) throw new DeliveryError('SUBMIT_AGAIN');
+      const input = await this.store.acquire(item.snapshotId, id);
+      this.onPriority?.();
+      await this.exporter.interruptIdle();
+      await this.pending;
+      if (current.stop || this.stopped) return;
+      if (this.foregroundBusy() || this.exporter.getActiveJobId()) {
+        await this.change(index => { const e = find(index, id)!; if (e.state === 'running') e.state = 'queued'; });
+        return;
+      }
+      const check = () => assertFrozenOutputUnchanged(input.candidate);
+      const handle = input.candidate.pngSequence ? this.exporter.startPngSequenceExport(input, check) :
+        this.exporter.startFormalExport(input, check);
+      current.nativeId = handle.jobId;
+      const result: { outputPath: string; probe?: import('../../shared/ffmpeg-types').VideoProbeResult } = await handle.completion;
+      const { outputPath } = result;
+      const identity = result.probe ? await readDeliveryIdentity(outputPath).catch(() => null) : null;
+      const media = result.probe && deliveryMedia(result.probe);
+      const record = this.exporter.getJob(handle.jobId);
+      await this.change(index => {
+        const entry = find(index, id)!;
+        entry.state = 'completed';
+        entry.attempts++;
+        entry.outputPath = outputPath;
+        if (media) entry.media = media;
+        if (identity) entry.sourceIdentity = identity;
+        entry.completedAt = new Date().toISOString();
+        if (record) { entry.totalFrames = record.totalFrames; entry.completedFrames = record.completedFrames; }
+        if (record?.exportStats) {
+          const { elapsedMs, renderedFrames, encoderInputFrames, encodedReuseFrames, route } = record.exportStats;
+          entry.stats = { elapsedMs, renderedFrames, encoderInputFrames, encodedReuseFrames, route };
+        }
+      });
+      if (!input.candidate.pngSequence) this.onCompleted?.(outputPath);
+    } catch (error) {
+      if (current.stop || this.stopped || this.storageError) return;
+      const { reason, attention, retry: temporary } = failure(error);
+      await this.change(index => {
+        const entry = find(index, id)!;
+        if (entry.state !== 'running') return;
+        const native = current.nativeId && this.exporter.getJob(current.nativeId);
+        if (native && native.status === 'cancelled') { entry.state = 'cancelled'; return; }
+        entry.attempts++;
+        entry.reason = reason;
+        retry = Boolean(temporary && entry.attempts < 3);
+        entry.state = retry ? 'queued' : attention ? 'attention' : 'failed';
+        if (retry) index.items.push(...index.items.splice(index.items.indexOf(entry), 1));
+      });
+    } finally {
+      await this.pending;
+      try { await this.release(id); } finally { this.current = undefined; }
+      this.wake(retry ? 750 : 0);
+    }
+  }
+
+  close() {
+    this.stopped = true;
+    clearTimeout(this.timer);
+    for (const controller of this.freezing.values()) controller.abort();
+    this.current?.work?.abort();
+    if (this.current?.nativeId) this.exporter.cancelJob(this.current.nativeId);
+  }
+}

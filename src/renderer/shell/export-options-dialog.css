@@ -34,7 +34,16 @@
 }
 
 .export-options-range label { flex: 1; min-width: 0; }
-.export-options-actions { justify-content: flex-end; }
+.export-options-actions { justify-content: flex-end; flex-wrap: wrap; }
+
+.export-options-dialog .export-cuts > div,
+.export-options-dialog .export-cuts label {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--ui-space-2);
+  align-items: center;
+}
+.export-options-dialog .export-cuts > :is(div, label) { margin-top: var(--ui-space-2); }
 
 .export-options-dialog {
   width: min(72rem, calc(100% - 2rem));
@@ -52,6 +61,27 @@
   align-content: start;
   gap: var(--ui-space-3);
 }
+
+.export-resource-controls {
+  display: grid;
+  min-width: 0;
+  gap: var(--ui-space-2);
+  margin-top: var(--ui-space-2);
+}
+
+.export-resource-controls > div {
+  display: flex;
+  gap: var(--ui-space-2);
+  align-items: center;
+}
+
+.export-resource-controls :is(span, select) {
+  flex: 1;
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.export-resource-controls progress { width: 100%; }
 
 .export-options-preview {
   min-width: 0;
@@ -88,6 +118,7 @@
 
 .export-options-preview .product-preview-stage[data-output-fit='crop'] .stage-viewport {
   flex: none;
+  translate: var(--preview-crop-x) var(--preview-crop-y);
   width: var(--preview-crop-width);
   height: var(--preview-crop-height);
 }

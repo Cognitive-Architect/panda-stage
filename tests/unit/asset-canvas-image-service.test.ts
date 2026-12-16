@@ -6,6 +6,7 @@ import {
   open,
   readFile,
   rm,
+  symlink,
   writeFile,
 } from 'node:fs/promises';
 import os from 'node:os';
@@ -15,6 +16,7 @@ import { ProjectSchema, type Project } from '../../src/domain';
 import { AssetCanvasImageService } from '../../src/main/services/AssetCanvasImageService';
 import { MediaInspectionError } from '../../src/main/services/MediaInspectionService';
 import type { MediaInspectionService } from '../../src/main/services/MediaInspectionService';
+import { resolveMissingProjectAssetWatchPath } from '../../src/main/services/project-asset-path';
 import {
   CANVAS_IMAGE_MAX_BYTES,
 } from '../../src/shared/asset-canvas-image-api';
@@ -135,6 +137,75 @@ afterEach(async () => {
 });
 
 describe('AssetCanvasImageService', () => {
+  it('revalidates a watched original after an external file replacement without trusting new bytes', async () => {
+    const input = await createPngProject();
+    const onSourceChanges = vi.fn();
+    const service = new AssetCanvasImageService({
+      getCurrentProjectSnapshot: root => root === input.projectRoot ? { project: input.project } : null,
+      onSourceChanges,
+    });
+    try {
+      await expect(service.read(request(input))).resolves.toMatchObject({ ok: true });
+      await writeFile(path.join(path.dirname(input.sourcePath), 'unrelated.png'), input.bytes);
+      await writeFile(input.sourcePath, Buffer.concat([input.bytes, Buffer.from([0])]));
+      await expect.poll(() => onSourceChanges.mock.calls.flat(2)).toContainEqual(request(input));
+      await expect(service.read(request(input))).resolves.toMatchObject({
+        ok: false, error: { code: 'ASSET_CANVAS_IMAGE_HASH_MISMATCH' },
+      });
+      onSourceChanges.mockClear();
+      await writeFile(input.sourcePath, input.bytes);
+      await expect.poll(() => onSourceChanges.mock.calls.flat(2)).toContainEqual(request(input));
+      await expect(service.read(request(input))).resolves.toMatchObject({ ok: true });
+      for (const change of onSourceChanges.mock.calls.flat(2)) expect(change).toEqual(request(input));
+    } finally {
+      service.clearActiveReads();
+    }
+  });
+
+  it('notifies the live canvas and preview when an initially missing original is restored', async () => {
+    const input = await createPngProject({ writeSource: false, relativePath: 'assets/nested/source.png' });
+    await mkdir(path.dirname(input.sourcePath), { recursive: true });
+    const onSourceChanges = vi.fn();
+    const service = new AssetCanvasImageService({
+      getCurrentProjectSnapshot: root => root === input.projectRoot ? { project: input.project } : null,
+      onSourceChanges,
+    });
+    try {
+      await expect(service.read(request(input))).resolves.toMatchObject({ ok: false });
+      await writeFile(path.join(path.dirname(input.sourcePath), 'unrelated.png'), input.bytes);
+      await writeFile(input.sourcePath, Buffer.concat([input.bytes, Buffer.from([0])]));
+      await expect.poll(() => onSourceChanges.mock.calls.flat(2)).toContainEqual(request(input));
+      await expect(service.read(request(input))).resolves.toMatchObject({
+        ok: false, error: { code: 'ASSET_CANVAS_IMAGE_HASH_MISMATCH' },
+      });
+      onSourceChanges.mockClear();
+      await writeFile(input.sourcePath, input.bytes);
+      await expect.poll(() => onSourceChanges.mock.calls.flat(2)).toContainEqual(request(input));
+      await expect(service.read(request(input))).resolves.toMatchObject({ ok: true });
+      for (const change of onSourceChanges.mock.calls.flat(2)) expect(change).toEqual(request(input));
+    } finally {
+      service.clearActiveReads();
+    }
+  });
+
+  it('does not observe a missing original through a link out of the assets directory', async () => {
+    const input = await createPngProject({ writeSource: false, relativePath: 'assets/linked/source.png' });
+    const assetsRoot = path.join(input.projectRoot, 'assets');
+    const outside = path.join(input.projectRoot, 'outside');
+    await mkdir(assetsRoot);
+    await mkdir(outside);
+    const link = path.join(assetsRoot, 'linked');
+    await symlink(outside, link, 'junction');
+    try {
+      await expect(resolveMissingProjectAssetWatchPath(input.projectRoot, 'assets/linked/source.png'))
+        .resolves.toBeNull();
+      await expect(resolveMissingProjectAssetWatchPath(input.projectRoot, 'assets/../outside/source.png'))
+        .resolves.toBeNull();
+    } finally {
+      await rm(link);
+    }
+  });
+
   it('rejects malformed, untracked, unknown-asset, and request-hash inputs structurally', async () => {
     const input = await createPngProject();
     const service = new AssetCanvasImageService({

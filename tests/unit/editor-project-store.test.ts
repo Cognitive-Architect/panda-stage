@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
-import { ProjectSchema, migrateProject } from '../../src/domain';
+import { DialogueService, ProjectSchema, migrateProject, type Project } from '../../src/domain';
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import exampleProject from '../../demo-project/project-v1.example.json';
+import { buildProject, IDS } from './domain/testProject';
 
 describe('EditorProjectStore', () => {
   it('exposes the last saved Project snapshot while newer edits remain dirty', () => {
@@ -380,4 +381,186 @@ describe('EditorProjectStore', () => {
     expect(store.redo()).toBe(true);
     expect(store.getSnapshot()).toMatchObject({ dirty: false, revision: 4, project: { name: 'Drag Step 2' } });
   });
+});
+
+it('shares untouched validated catalogs across a Shot edit and keeps Undo/Redo atomic', () => {
+  const store = new EditorProjectStore();
+  store.open('D:\\project.pandastage', migrateProject(exampleProject));
+  const before = store.getSnapshot()!;
+  store.editProject(current => ({ ...current, shots: current.shots.map((shot, index) =>
+    index === 0 ? { ...shot, name: 'New shot name' } : shot) }));
+  const edited = store.getSnapshot()!;
+  expect(edited.revision).toBe(before.revision + 1);
+  expect(edited.project.assets).toBe(before.project.assets);
+  expect(edited.project.animations).toBe(before.project.animations);
+  expect(edited.project.characters).toBe(before.project.characters);
+  expect(edited.project.shots[0]?.name).toBe('New shot name');
+  expect(edited.project.shots[0]?.layers[0]).toBe(before.project.shots[0]?.layers[0]);
+  expect(edited.project.shots[0]?.timelineEvents).toBe(before.project.shots[0]?.timelineEvents);
+  expect(edited.project.shots[1]).toBe(before.project.shots[1]);
+  expect(store.undo()).toBe(true);
+  expect(store.getSnapshot()?.project).toBe(before.project);
+  expect(store.redo()).toBe(true);
+  expect(store.getSnapshot()?.project).toBe(edited.project);
+  store.editProject(current => ({ ...current, assets: current.assets.map((asset, index) =>
+    index === 0 ? { ...asset, name: '  Renamed asset  ' } : asset) }));
+  const afterAsset = store.getSnapshot()!.project;
+  expect(afterAsset.assets).not.toBe(edited.project.assets);
+  expect(afterAsset.assets[0]?.name).toBe('Renamed asset');
+});
+
+it('shares validated motion layers and ordered arrays across an event-only edit, without reviving detached dialogue ownership', () => {
+  const lineId = '71000000-0000-4000-8000-000000000001';
+  const anchorId = '71000000-0000-4000-8000-000000000002';
+  const visibilityId = '71000000-0000-4000-8000-000000000003';
+  const project = new DialogueService({ createId: () => lineId }).create(buildProject(), {
+    shotId: IDS.shot, text: 'Motion cue', pointTimeMs: 0, speakerType: 'narrator',
+  });
+  const store = new EditorProjectStore();
+  store.open('D:/project.pandastage', ProjectSchema.parse({
+    ...project, shots: project.shots.map(shot => ({
+      ...shot, dialogueAnchors: [{ id: anchorId, dialogueId: lineId, edge: 'start', offsetMs: 125,
+        target: { kind: 'motion', layerId: IDS.layerChar, keyCount: 1 } }],
+      layers: shot.layers.map(layer => layer.id !== IDS.layerChar && layer.id !== IDS.layerAsset ? layer : {
+        ...layer, shotMotion: { tracks: [{
+          target: { kind: 'layer', layerId: layer.id }, property: 'transform.offsetX',
+          keys: [
+            { timeMs: 0, value: 0, interpolationToNext: 'linear' },
+            { timeMs: 125, value: 15, interpolationToNext: 'linear',
+              ...(layer.id === IDS.layerChar ? { dialogueAnchorId: anchorId } : {}) },
+          ],
+        }] },
+      }),
+    })),
+  }));
+
+  const current = () => store.getSnapshot()!.project;
+  const rig = (value: Project) => value.shots[0]!.layers.find(layer => layer.id === IDS.layerChar)!;
+  const prop = (value: Project) => value.shots[0]!.layers.find(layer => layer.id === IDS.layerAsset)!;
+  const owner = (value: Project) => rig(value).shotMotion?.tracks[0]?.keys[1]?.dialogueAnchorId;
+
+  const opened = current();
+  expect(owner(opened)).toBe(anchorId);
+  store.editProject(value => ({ ...value, shots: value.shots.map(shot => ({
+    ...shot, timelineEvents: [...shot.timelineEvents, { id: visibilityId, layerId: IDS.layerAsset,
+      type: 'visibility', startMs: 500, endMs: 500, visible: false }],
+  })) }), 'Change timeline only');
+  const edited = current();
+  expect(rig(edited)).toBe(rig(opened));
+  expect(prop(edited)).toBe(prop(opened));
+  expect(edited.shots[0]!.layers).toBe(opened.shots[0]!.layers);
+  expect(edited.shots[0]!.timelineEvents[0]).toMatchObject({ id: visibilityId, visible: false });
+  expect(owner(edited)).toBe(anchorId);
+  expect(ProjectSchema.parse(edited)).toEqual(edited);
+
+  const withoutLine = (value: Project): Project => ({ ...value, shots: value.shots.map(shot => ({
+    ...shot, dialogues: [], timelineEvents: [...shot.timelineEvents],
+  })) });
+  const expected = ProjectSchema.parse(withoutLine(edited));
+  store.editProject(withoutLine, 'Delete dialogue');
+  const detached = current();
+  expect(detached).toEqual(expected);
+  expect(owner(detached)).toBeUndefined();
+  expect(detached.shots[0]!.dialogueAnchors).toBeUndefined();
+  expect(rig(detached)).not.toBe(rig(edited));
+  expect(prop(detached)).toBe(prop(edited));
+  expect(detached.shots[0]!.timelineEvents).toBe(edited.shots[0]!.timelineEvents);
+  expect(store.undo()).toBe(true);
+  expect(current()).toBe(edited);
+  expect(owner(current())).toBe(anchorId);
+  expect(store.redo()).toBe(true);
+  expect(current()).toBe(detached);
+  expect(owner(current())).toBeUndefined();
+});
+
+it('publishes canonical, revision-scoped ChangeSets on the existing edit and history path', () => {
+  const store = new EditorProjectStore();
+  const project = buildProject();
+  const otherShot = { ...project.shots[0]!, id: '50000000-0000-4000-8000-000000000008', name: 'Elsewhere' };
+  const changes = vi.fn();
+  const release = store.subscribeChanges(changes);
+  store.open('D:/project.pandastage', { ...project, shots: [project.shots[0]!, otherShot] });
+  expect(changes).toHaveBeenLastCalledWith(expect.objectContaining({
+    instanceChanged: true, previousRevision: null, revision: 0, shotListChanged: true,
+  }));
+
+  const initial = store.getSnapshot()!.project;
+  const editSecond = store.editProject(current => ({
+    ...current, shots: [current.shots[0]!, { ...current.shots[1]!, name: '  Revised  ' }],
+  }));
+  expect(editSecond.shots[1]?.name).toBe('Revised');
+  expect(editSecond.shots[0]).toBe(initial.shots[0]);
+  expect(changes).toHaveBeenLastCalledWith({
+    instanceId: store.getProjectInstanceId(), instanceChanged: false,
+    previousRevision: 0, revision: 1, dirtyChanged: true,
+    changedFields: ['shots'], shotListChanged: false, changedShotIds: [otherShot.id],
+  });
+
+  const beforeNoOp = changes.mock.calls.length;
+  store.editProject(current => ({
+    ...current, shots: [current.shots[0]!, { ...current.shots[1]!, name: ' Revised ' }],
+  }));
+  expect(changes).toHaveBeenCalledTimes(beforeNoOp);
+  expect(store.history.getSnapshot().undoCount).toBe(1);
+  expect(store.undo()).toBe(true);
+  expect(changes).toHaveBeenLastCalledWith(expect.objectContaining({
+    previousRevision: 1, revision: 2, changedFields: ['shots'], changedShotIds: [otherShot.id],
+  }));
+  expect(store.redo()).toBe(true);
+  store.markSaved(store.getSnapshot()!.project, 3);
+  expect(changes).toHaveBeenLastCalledWith(expect.objectContaining({
+    previousRevision: 3, revision: 3, changedFields: [], changedShotIds: [],
+    dirtyChanged: true, shotListChanged: false,
+  }));
+
+  store.editProject(current => ({ ...current, shots: [...current.shots].reverse() }));
+  expect(changes).toHaveBeenLastCalledWith(expect.objectContaining({
+    changedShotIds: [], changedFields: ['shots'], shotListChanged: true,
+  }));
+  store.clear();
+  expect(changes).toHaveBeenLastCalledWith(expect.objectContaining({
+    revision: null, instanceChanged: true, shotListChanged: true,
+    changedShotIds: [otherShot.id, IDS.shot],
+  }));
+  release();
+});
+
+it('validates changed Shots locally and falls back to full guards on reference or topology changes', () => {
+  const store = new EditorProjectStore();
+  const project = buildProject();
+  const otherShot = { ...project.shots[0]!, id: '50000000-0000-4000-8000-000000000008' };
+  store.open('D:/project.pandastage', { ...project, shots: [project.shots[0]!, otherShot] });
+  const fullParse = vi.spyOn(ProjectSchema, 'parse');
+  try {
+    const changed = store.editProject(current => ({
+      ...current,
+      shots: [current.shots[0]!, { ...current.shots[1]!, name: 'Edited locally' }],
+    }));
+    expect(fullParse).not.toHaveBeenCalled();
+    expect(changed.shots[1]?.name).toBe('Edited locally');
+
+    const beforeFailure = store.getSnapshot();
+    expect(() => store.editProject(current => ({
+      ...current,
+      shots: [current.shots[0]!, {
+        ...current.shots[1]!,
+        defaultSubtitleStyleId: '40000000-0000-4000-8000-000000000099',
+      }],
+    }))).toThrow('unknown subtitle style');
+    expect(store.getSnapshot()).toBe(beforeFailure);
+
+    // Changing a shared catalog must revalidate even an unchanged reference
+    // in a different Shot, with the original full-project issue paths.
+    expect(() => store.editProject(current => ({
+      ...current, assets: current.assets.filter(asset => asset.id !== IDS.assetBg),
+    }))).toThrow('unknown or non-image asset');
+    expect(() => store.editProject(current => ({
+      ...current, shots: [current.shots[0]!, { ...current.shots[1]!, id: IDS.shot }],
+    }))).toThrow('Duplicate id');
+    expect(fullParse).toHaveBeenCalledTimes(3);
+    expect(store.getSnapshot()).toBe(beforeFailure);
+    expect(store.history.getSnapshot().undoCount).toBe(1);
+  } finally {
+    fullParse.mockRestore();
+  }
 });

@@ -1,3 +1,8 @@
+import { inspectProduction } from '../../src/main/services/export-production-check';
+import { configureFormalOutput } from '../../src/shared/export-output-profile';
+import { deliveryProject } from '../../src/shared/export-delivery';
+import { ExportQueue } from '../../src/main/services/ExportQueue';
+import { ExportQueueStore } from '../../src/main/services/ExportQueueStore';
 import { asExpressionCharacter } from '../helpers/characterAssertions';
 import { createHash, randomUUID } from 'node:crypto';
 import {
@@ -50,6 +55,8 @@ import {
 import { buildStageRenderModel } from '../../src/shared/stage/render-model';
 import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExportShotAtTime';
 import { planPngSequenceFrames } from '../../src/shared/export-types';
+import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
+import * as assetReferences from '../../src/domain/validators/referenceScanner';
 import {
   buildProject,
   buildProjectWithAnimation,
@@ -323,6 +330,156 @@ afterEach(async () => {
   );
 });
 
+it('checks the chosen cut with actual subtitle wrapping, crop, primary font and disk estimate without blocking', async () => {
+  const project = projectWithMedia();
+  const shot = project.shots[0]!;
+  const cue = shot.dialogues[0]!;
+  project.subtitleStyles[0]!.fontFamily = '"Planned Font", sans-serif';
+  cue.text = '字幕要说的话实在太多。'.repeat(13);
+  const render = configureFormalOutput({ width: 360, height: 640, fit: 'crop', fps: 24, audio: true,
+    videoBitrateKbps: 8000, quality: 'standard', transparent: false }, 'mp4');
+  const input = { project, render, shotIds: new Set([shot.id]), imagesOnly: false, assets: 2, audioAssets: 1,
+    startMs: 400, endMs: 1400 };
+  const fonts = vi.fn(async () => new Set(['microsoft yahei']));
+  const report = await inspectProduction(input, Promise.resolve(32), fonts);
+  expect(report).toMatchObject({ captions: 1, fonts: 'checked', space: { basis: 'target-bitrate', estimatedBytes: 1024000 } });
+  expect(report.notes.map(n => n.code)).toEqual(expect.arrayContaining([
+    'SUBTITLE_CROPPED', 'SUBTITLE_TRUNCATED', 'FONT_FALLBACK', 'DISK_LOW',
+  ]));
+  expect(report.notes.find(n => n.code === 'FONT_FALLBACK')).toMatchObject({
+    shotId: shot.id, dialogueId: cue.id, timeMs: 400,
+  });
+  expect(await inspectProduction({ ...input, startMs: 0, endMs: 100 }, Promise.resolve(1e9), fonts))
+    .toMatchObject({ captions: 0, fonts: 'not-needed' });
+  expect(fonts).toHaveBeenCalledTimes(1);
+  const partial = await inspectProduction(input, Promise.resolve(undefined), async () => undefined);
+  expect(partial.notes.map(n => n.code)).toEqual(expect.arrayContaining(['FONT_CHECK_UNAVAILABLE', 'DISK_UNKNOWN']));
+});
+
+it('flags an imported filter at the referenced shot without changing the export media list', () => {
+  const project = projectWithFlaGraphicAnimation(new Map());
+  const definition = project.animations[0]!;
+  if (!('kind' in definition) || definition.kind !== 'fla-graphic') throw new Error('expected graphic');
+  const layer = definition.structure!.frames[0]!.layers[0]!;
+  layer.nodes.push({ type: 'opaque', opaqueKind: 'filter', id: 'filter', drawOrder: 1,
+    localTransform: { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 } });
+  const note = vi.fn();
+  expect(collectExportPreparationMedia(project, undefined, note)).toEqual(collectExportPreparationMedia(project));
+  expect(note).toHaveBeenCalledWith(expect.objectContaining({ kind: 'filter', shotId: project.shots[0]!.id }));
+});
+
+it('reports media failures alongside advisory checks, and never needs a render for the report', async () => {
+  const f = await harness();
+  f.project.shots[0]!.dialogues[0]!.subtitleHidden = true;
+  f.media.clear();
+  const chosen = await selectOutput(f);
+  const result = await f.service.prepare({ ...requestFor(f, chosen.selectionId), checkProduction: true });
+  expect(result).toMatchObject({ status: 'BLOCK', preflight: { shots: 1, fonts: 'not-needed' },
+    issues: expect.arrayContaining([expect.objectContaining({ code: 'REQUIRED_MEDIA_UNAVAILABLE' })]) });
+  expect(await readdir(f.outputDirectory)).toEqual([]);
+});
+
+it('keeps submitted bytes for a closed project and refuses a changed destination, ticket or frozen image', async () => {
+  const fixture = await harness();
+  const active = fixture.getCurrent();
+  const location = path.join(fixture.root, 'production');
+  const targetPath = path.join(fixture.outputDirectory, 'queued.mp4');
+  const jobId = randomUUID();
+  const ticket = { jobId, outputPath: targetPath, target: { format: 'mp4', scope: { kind: 'project' } } } as const;
+  const storage = () => new ExportQueueStore(location, {
+    encryptStringAsync: async content => Buffer.from(content),
+    decryptStringAsync: async bytes => ({ result: bytes.toString(), shouldReEncrypt: false }),
+  }, { getCurrentProjectSnapshot: () => null, mediaReader: mediaReader(fixture.media) });
+  try {
+    const queue = storage();
+    const snapshot = await queue.freeze(fixture.projectRoot, active, ticket, new AbortController().signal);
+    const media = snapshot.mediaManifest.find(m => m.kind === 'image')!;
+    const original = fixture.media.get(media.assetId)!;
+    fixture.media.set(media.assetId, Buffer.from('newly edited'));
+    fixture.setCurrent({ ...active, project: { ...active.project, name: 'new cut' }, revision: 8 });
+    const reopened = storage();
+    const frozen = await reopened.acquire(snapshot.snapshotId, jobId);
+    expect(frozen.candidate.project.name).toBe(active.project.name);
+    expect(frozen.candidate.revision).toBe(7);
+    const transfer = new ExportQueueStore(path.join(location, 'editor-handoff'), {
+      encryptStringAsync: async content => Buffer.from(content),
+      decryptStringAsync: async bytes => ({ result: bytes.toString(), shouldReEncrypt: false }),
+    }, { getCurrentProjectSnapshot: () => null });
+    await transfer.retain(frozen);
+    const copy = await transfer.acquire(snapshot.snapshotId, jobId);
+    expect(copy.candidate.outputIntent).toEqual(frozen.candidate.outputIntent);
+    expect(copy.media.map(m => m.assetId)).toEqual(frozen.media.map(m => m.assetId));
+    await transfer.release(snapshot.snapshotId, jobId);
+    const worker = new ExportQueue(transfer, { getJob: vi.fn(), getActiveJobId: vi.fn(), interruptIdle: vi.fn(),
+      cancelJob: vi.fn(), startFormalExport: vi.fn(), startPngSequenceExport: vi.fn() });
+    await worker.command({ kind: 'pause' });
+    const extra = path.join(fixture.outputDirectory, 'queued-无配音.mp4');
+    await writeFile(extra, 'keep existing output');
+    await worker.accept(frozen, { subtitleAnchorY: 0.33 }, ['clean', 'unvoiced', 'proof']);
+    const list = await transfer.load();
+    expect(list.items.map(i => i.state), JSON.stringify(list.items.map(i => i.reason))).toEqual(['queued', 'queued', 'attention', 'queued']);
+    const [first, second, , fourth] = list.items;
+    const sourceEdition = await transfer.acquire(first!.snapshotId!, first!.jobId);
+    const edition = await transfer.acquire(second!.snapshotId!, second!.jobId);
+    const review = await transfer.acquire(fourth!.snapshotId!, fourth!.jobId);
+    expect(sourceEdition.candidate.project.shots[0]!.dialogues[0]!.subtitleAnchorY).toBe(0.33);
+    expect(edition.candidate.project.shots[0]!.dialogues[0]!.subtitleHidden).toBe(true);
+    expect(review.candidate.renderSettings).toMatchObject({ width: 960, height: 540, quality: 'compact' });
+    expect(await readFile(extra, 'utf8')).toBe('keep existing output');
+    for (const item of list.items) await worker.command({ kind: 'cancel', jobId: item.jobId });
+    worker.close();
+    expect(Buffer.from(await readFrozenMediaBytes(frozen.media.find(m => m.assetId === media.assetId)!))).toEqual(Buffer.from(original));
+    await expect(reopened.acquire(snapshot.snapshotId, randomUUID())).rejects.toThrow('QUEUE_TICKET_MISMATCH');
+    await writeFile(targetPath, 'original user output');
+    await expect(reopened.acquire(snapshot.snapshotId, jobId)).rejects.toThrow('OUTPUT_TARGET_CHANGED');
+    expect(await readFile(targetPath, 'utf8')).toBe('original user output');
+    await rm(targetPath);
+    const directory = path.join(location, snapshot.snapshotId);
+    await writeFile(path.join(directory, media.contentRelativePath), 'different');
+    await expect(reopened.acquire(snapshot.snapshotId, jobId)).rejects.toThrow('FROZEN_MEDIA_CHANGED');
+    const other = path.join(directory, 'media', 'private.txt');
+    await writeFile(other, 'keep me');
+    await reopened.release(snapshot.snapshotId, jobId);
+    await reopened.release(snapshot.snapshotId, jobId);
+    expect(await readFile(other, 'utf8')).toBe('keep me');
+    expect(await readdir(directory)).toEqual(['media']);
+  } finally { await fixture.service.dispose(); }
+});
+
+it('keeps the master untouched while alternative cuts use one set of source bytes', async () => {
+  const fixture = await harness();
+  const source = fixture.getCurrent();
+  const first = source.project.shots[0]!;
+  const original = structuredClone(source.project);
+  const edition = { hideSubtitles: true, hideLayers: [{ shotId: first.id, layerId: IDS.layerChar }] };
+  const variant = deliveryProject(source.project, edition);
+  expect(variant.shots[0]!.dialogues[0]!.subtitleHidden).toBe(true);
+  expect(variant.shots[0]!.layers.find(layer => layer.id === IDS.layerChar)?.visible).toBe(false);
+  expect(() => deliveryProject(source.project, { hideLayers: [{ shotId: first.id, layerId: randomUUID() }] })).toThrow('DELIVERY_LAYER_CHANGED');
+  const reader = mediaReader(fixture.media);
+  const read = vi.spyOn(reader, 'read');
+  const storage = new ExportQueueStore(path.join(fixture.root, 'editions'), {
+    encryptStringAsync: async content => Buffer.from(content),
+    decryptStringAsync: async bytes => ({ result: bytes.toString(), shouldReEncrypt: false }),
+  }, { getCurrentProjectSnapshot: () => null, mediaReader: reader });
+  const shared = storage.batchReader();
+  const make = (name: string) => storage.freeze(fixture.projectRoot, source, { jobId: randomUUID(),
+    outputPath: path.join(fixture.outputDirectory, name + '.mp4'), target: { format: 'mp4', scope: { kind: 'project' } },
+    edition: name === 'clean' ? edition : undefined }, new AbortController().signal, shared);
+  try {
+    const master = await make('master');
+    const reads = read.mock.calls.length;
+    const clean = await make('clean');
+    expect(reads).toBeGreaterThan(0);
+    expect(read).toHaveBeenCalledTimes(reads);
+    expect(clean.project.shots[0]!.dialogues[0]!.subtitleHidden).toBe(true);
+    expect(master.project).toEqual(original);
+    expect(source.project).toEqual(original);
+    await storage.release(master.snapshotId, master.attemptId);
+    await storage.release(clean.snapshotId, clean.attemptId);
+  } finally { await fixture.service.dispose(); }
+});
+
 it('prepares more than 512 workbench sources without materializing all audio at acquisition', async () => {
   const media = new Map<string, Uint8Array>();
   const base = projectWithMedia(media);
@@ -458,6 +615,100 @@ it('prepares export with a missing Adaptive Parts expression file and includes i
   await writeFile(path.join(fixture.projectRoot, 'assets/expression.png'), png);
   expect(await prepare('repaired.mp4')).toBe(expressionId);
   await fixture.service.dispose();
+});
+
+it('shares Main validation within each candidate but rechecks source bytes across candidates', async () => {
+  const png = encodeRgbaPng({ width: 16, height: 16, data: new Uint8Array(16 * 16 * 4).fill(255) });
+  const original = buildProject();
+  const project = ProjectSchema.parse({
+    ...original,
+    assets: original.assets.map(asset => ({
+      ...asset, width: 16, height: 16, sha256: hash(png), relativePath: 'assets/' + asset.id + '.png',
+    })),
+  });
+  const fixture = await harness({ project, reader: new MainProjectAssetReader() });
+  for (const asset of project.assets) await writeFile(path.join(fixture.projectRoot, asset.relativePath), png);
+  const first = await selectOutput(fixture, 'first-candidate.mp4');
+  const parse = vi.spyOn(ProjectSchema, 'parse');
+  try {
+    expect(await fixture.service.prepare(requestFor(fixture, first.selectionId))).toMatchObject({
+      status: 'PREPARATION_READY',
+      candidate: { mediaManifest: expect.arrayContaining([
+        expect.objectContaining({ assetId: IDS.assetBg, sha256: hash(png) }),
+        expect.objectContaining({ assetId: IDS.assetChar, sha256: hash(png) }),
+      ]) },
+    });
+    // prepare safe-parses the exact Project once, without a second Project
+    // parse in the real image reader for each of its frozen assets.
+    expect(parse).not.toHaveBeenCalled();
+  } finally {
+    parse.mockRestore();
+  }
+
+  const changed = Uint8Array.from(png);
+  changed[changed.byteLength - 1] = 0;
+  expect(hash(changed)).not.toBe(hash(png));
+  await writeFile(path.join(fixture.projectRoot, project.assets[0]!.relativePath), changed);
+  const second = await selectOutput(fixture, 'second-candidate.mp4');
+  expect(await fixture.service.prepare(requestFor(fixture, second.selectionId))).toMatchObject({
+    status: 'BLOCK', issues: expect.arrayContaining([expect.objectContaining({ code: 'REQUIRED_MEDIA_UNAVAILABLE' })]),
+  });
+  await fixture.service.dispose();
+});
+
+it('keeps bounded observation staging isolated and falls back to the owned disk store', async () => {
+  const fixture = await harness();
+  const store = new NodeExportPreparationFileStore(path.join(fixture.root, 'observation-staging'), 4);
+  const first = randomUUID(), second = randomUUID(), third = randomUUID(), handle = randomUUID();
+  const source = Uint8Array.from([1, 2, 3, 4]);
+  await store.create(first);
+  const relative = await store.writeAsset(first, handle, 'image/png', source);
+  await expect(readFile(path.join(store.getOwnedPath(first)!, relative))).rejects.toMatchObject({ code: 'ENOENT' });
+  source.fill(7);
+  const acquired = await store.readAsset(first, handle, 'image/png');
+  expect(acquired).toEqual(Uint8Array.from([1, 2, 3, 4]));
+  acquired.fill(8);
+  expect(await store.readAsset(first, handle, 'image/png')).toEqual(Uint8Array.from([1, 2, 3, 4]));
+
+  await store.create(second);
+  await expect(store.readAsset(second, handle, 'image/png')).rejects.toMatchObject({ code: 'ENOENT' });
+  const spilled = await store.writeAsset(second, handle, 'image/png', source);
+  expect(await readFile(path.join(store.getOwnedPath(second)!, spilled))).toEqual(Buffer.from(source));
+  await store.delete(first);
+  await expect(store.readAsset(first, handle, 'image/png')).rejects.toThrow('not owned');
+
+  await store.create(third);
+  const residentAgain = await store.writeAsset(third, handle, 'image/png', Uint8Array.from([5]));
+  await expect(readFile(path.join(store.getOwnedPath(third)!, residentAgain))).rejects.toMatchObject({ code: 'ENOENT' });
+  expect(await store.readAsset(second, handle, 'image/png')).toEqual(source);
+  expect(await store.readAsset(third, handle, 'image/png')).toEqual(Uint8Array.from([5]));
+  expect(store.disposeSync()).toEqual([]);
+  expect(await readdir(store.rootDirectory)).toEqual([]);
+  await fixture.service.dispose();
+});
+
+it('does not scan reference labels for unrelated assets in scoped visual preparation', () => {
+  const project = projectWithMedia();
+  const expected = collectExportPreparationMedia(project, IDS.layerChar);
+  const unused = Array.from({ length: 100 }, (_, index) => ({
+    ...project.assets[0]!, id: randomUUID(), name: 'Unused ' + index, relativePath: 'assets/unused-' + index + '.png',
+  }));
+  const scan = vi.spyOn(assetReferences, 'scanAssetReferences');
+  try {
+    const shots = project.shots.map(shot => ({ ...shot, layers: shot.layers.map(layer =>
+      layer.id === IDS.layerAsset
+        ? { ...layer, visible: false, source: { kind: 'asset' as const, assetId: unused[0]!.id } }
+        : layer,
+    ) }));
+    const actual = collectExportPreparationMedia({ ...project, shots, assets: [...project.assets, ...unused] }, IDS.layerChar);
+    expect(actual).toEqual(expected);
+    expect(scan.mock.calls.length).toBeGreaterThan(0);
+    const scanned = scan.mock.calls.map(([, id]) => id);
+    expect(scanned).toEqual([...new Set(scanned)]);
+    expect(scanned.every(id => actual.some(({ asset }) => asset.id === id))).toBe(true);
+  } finally {
+    scan.mockRestore();
+  }
 });
 
 describe('DL-01 export preparation domain rules', () => {

@@ -64,7 +64,7 @@ it('locates a series performance, previews and binds its imported ID to the form
         deadlineMs: Date.now() + 10_000, command: { name, session, expectedRevision: store.getSnapshot()!.revision, ...input } });
       if (command.command.name !== 'resource.preview' && command.command.name !== 'resource.apply') throw new Error('unexpected command');
       return executeDesktopResourceCommand(command, command.command, { selectResourceSource: async () => { throw new Error('unused'); } }, {
-        preview: params => importer.previewImport(params),
+        preview: async params => importer.previewImport(params),
         apply: async params => {
           try {
             const result = await importer.importResources(params);
@@ -210,7 +210,7 @@ it('maps a saved role action to explicitly different Part IDs and evaluates the 
     if (raw.command.name !== 'resource.apply') throw new Error();
     expect(await authorizeDesktopHistoricalSource(raw.command, series)).toBe(true);
     const result = await executeDesktopResourceCommand(raw, raw.command, { selectResourceSource: async () => { throw new Error('unused'); } }, {
-      preview: params => importer.previewImport(params),
+      preview: async params => importer.previewImport(params),
       apply: async params => ProjectResourceImportApplyResponseSchema.parse({
         ok: true, status: 'completed', ...await importer.importResources(params),
       }),

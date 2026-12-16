@@ -1,72 +1,48 @@
-import type { Dirent } from 'node:fs';
-import { lstat, mkdtemp, open, readdir, readFile, realpath, rm } from 'node:fs/promises';
+import { lstat, mkdtemp, open, readFile, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { declaredMimeTypeForAssetPath } from '../../shared/asset-import-api';
 import type { DesktopAutomationResult, DesktopLibraryCommand } from '../../shared/desktop-automation-api';
 import { MAX_IMAGE_PIXELS, type AudioMetadataProbe } from '../services/AssetMetadataService';
 import { MediaInspectionService } from '../services/MediaInspectionService';
 import { HashService } from '../services/HashService';
 import { matchesSelectedSource, selectedSourceVersion, withSelectedSourceDigest } from '../services/selected-source-version';
 import type { ThumbnailGenerator } from '../services/ThumbnailService';
+import { createDesktopLibraryDirectoryIndex, identifyLibrarySource, isLibraryDescendant } from './desktop-automation-library-index';
 
 type Search = Extract<DesktopLibraryCommand, { name: 'library.search' }>;
 type LibraryPreview = Extract<DesktopLibraryCommand, { name: 'library.preview' }>;
 type Preview = LibraryPreview & { mode?: 'preview' | 'select';
   candidates: Array<LibraryPreview['candidates'][number] & { expectedSource?: string }> };
 type Diagnostic = { root: string; relativePath?: string; code: 'ROOT_UNAVAILABLE' | 'ENTRY_UNAVAILABLE' };
-const compare = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
 const fold = (value: string) => value.normalize('NFC').toLowerCase();
+const inMemoryDirectoryIndex = createDesktopLibraryDirectoryIndex();
+type DirectoryRows = Awaited<ReturnType<typeof inMemoryDirectoryIndex.read>>;
+type SearchEntry = DirectoryRows[number] & (
+  { directory: true; relativePath: string } |
+  { directory: false; relativePath: string; searchable: string; extension: string; kind: 'fla' | 'image' | 'audio' }
+);
+const searchEntries = new WeakMap<DirectoryRows, readonly SearchEntry[]>();
 
-// Index visited directory listings, not media bytes or whole libraries. The next
-// access revalidates each traversed directory and each returned candidate.
-const directoryIndex = new Map<string, { version: string; entries: Dirent[] }>();
-const MAX_INDEX_DIRECTORIES = 256;
-const MAX_INDEX_DIRECTORY_ENTRIES = 2_000;
-const MAX_AUDIO_PREVIEW_BYTES = 1024 * 1024;
-
-async function indexedEntries(root: string, directory: string): Promise<Dirent[]> {
-  const before = await lstat(directory, { bigint: true });
-  if (!before.isDirectory() || before.isSymbolicLink()) throw new Error('Not a directory.');
-  const canonical = await realpath(directory);
-  if (canonical !== directory || (canonical !== root && !isDescendant(root, canonical))) {
-    throw new Error('Directory escapes root or traverses a link.');
-  }
-  const key = JSON.stringify([root, directory]);
-  const version = selectedSourceVersion(before);
-  const cached = directoryIndex.get(key);
-  directoryIndex.delete(key);
-  if (cached?.version === version) {
-    directoryIndex.set(key, cached);
-    return cached.entries;
-  }
-  const entries = (await readdir(canonical, { withFileTypes: true })).sort((a, b) => compare(a.name, b.name));
-  if (entries.length <= MAX_INDEX_DIRECTORY_ENTRIES &&
-      selectedSourceVersion(await lstat(directory, { bigint: true })) === version) {
-    directoryIndex.set(key, { version, entries });
-    while (directoryIndex.size > MAX_INDEX_DIRECTORIES) {
-      const oldest = directoryIndex.keys().next().value;
-      if (oldest !== undefined) directoryIndex.delete(oldest);
+function prepareSearchEntries(rows: DirectoryRows, prefix: string): readonly SearchEntry[] {
+  const cached = searchEntries.get(rows);
+  if (cached) return cached;
+  const entries: SearchEntry[] = [];
+  for (const { name, directory } of rows) {
+    const relativePath = prefix ? `${prefix}/${name}` : name;
+    if (directory) entries.push({ name, directory, relativePath });
+    else {
+      const { extension, kind } = identifyLibrarySource(name);
+      if (kind) entries.push({ name, directory, relativePath, searchable: fold(relativePath), extension, kind });
     }
   }
+  searchEntries.set(rows, entries);
   return entries;
 }
+const MAX_AUDIO_PREVIEW_BYTES = 1024 * 1024;
 
 const formalNext = (kind: 'image' | 'audio' | 'fla', source: string, expectedSourceVersion: string) => kind === 'fla'
   ? { name: 'fla.inspect.start', params: { sourcePath: source, expectedSourceVersion } }
   : { name: 'asset.import', params: { paths: [source], expectedSourceVersion } };
-
-function identify(name: string) {
-  const extension = path.extname(name).slice(1).toLowerCase();
-  const mime = declaredMimeTypeForAssetPath(name);
-  const kind: 'fla' | 'image' | 'audio' | null = extension === 'fla' ? 'fla' : mime?.startsWith('image/') ? 'image' : mime?.startsWith('audio/') ? 'audio' : null;
-  return { extension, kind, mime };
-}
-
-function isDescendant(root: string, child: string): boolean {
-  const relative = path.relative(root, child);
-  return Boolean(relative && relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
-}
 
 async function openRoot(input: string): Promise<string> {
   if (!path.isAbsolute(input)) throw new Error('Expected a local absolute directory.');
@@ -75,7 +51,11 @@ async function openRoot(input: string): Promise<string> {
   return root;
 }
 
-export async function searchDesktopLibrary(command: Search, signal: AbortSignal): Promise<DesktopAutomationResult> {
+export async function searchDesktopLibrary(
+  command: Search,
+  signal: AbortSignal,
+  directoryIndex = inMemoryDirectoryIndex,
+): Promise<DesktopAutomationResult> {
   const diagnostics: Diagnostic[] = [];
   let diagnosticCount = 0;
   const report = (item: Diagnostic) => {
@@ -104,8 +84,7 @@ export async function searchDesktopLibrary(command: Search, signal: AbortSignal)
     }
     if (seenRoots.has(root)) continue;
     seenRoots.add(root);
-    for await (const { directory, relativePath, name, extension, kind } of entries(root, root, '')) {
-      const searchable = fold(relativePath);
+    for await (const { directory, relativePath, searchable, name, extension, kind } of entries(root, root, '')) {
       const eligible = groups.filter(group => group.nextOffset === null &&
         (!group.extensions.size || group.extensions.has(extension)) && searchable.includes(group.query));
       if (!eligible.length) continue;
@@ -113,7 +92,7 @@ export async function searchDesktopLibrary(command: Search, signal: AbortSignal)
       let stats;
       try {
         stats = await lstat(sourcePath, { bigint: true });
-        if (!stats.isFile() || await realpath(sourcePath) !== sourcePath || !isDescendant(root, sourcePath)) throw new Error('Not a contained file.');
+        if (!stats.isFile() || await realpath(sourcePath) !== sourcePath || !isLibraryDescendant(root, sourcePath)) throw new Error('Not a contained file.');
       } catch {
         report({ root, relativePath, code: 'ENTRY_UNAVAILABLE' });
         continue;
@@ -131,30 +110,30 @@ export async function searchDesktopLibrary(command: Search, signal: AbortSignal)
       if (groups.every(group => group.nextOffset !== null)) break source;
     }
   }
+  signal.throwIfAborted();
+  await directoryIndex.flush();
+  signal.throwIfAborted();
   const { candidates, nextOffset } = groups[0]!;
   return { ok: true, data: { ...(command.queries ? { groups: groups.map(({ id, candidates, nextOffset }) =>
     ({ id, candidates, nextOffset })) } : { candidates, nextOffset }), diagnostics, diagnosticCount } };
 
   async function* entries(root: string, directory: string, prefix: string): AsyncGenerator<{
-    directory: string; relativePath: string; name: string; extension: string; kind: 'fla' | 'image' | 'audio';
+    directory: string; relativePath: string; searchable: string; name: string; extension: string; kind: 'fla' | 'image' | 'audio';
   }> {
     let listing;
     try {
-      listing = await indexedEntries(root, directory);
+      listing = await directoryIndex.read(root, directory);
     } catch {
       report({ root, relativePath: prefix, code: 'ENTRY_UNAVAILABLE' });
       return;
     }
-    for (const entry of listing) {
+    for (const entry of prepareSearchEntries(listing, prefix)) {
       signal.throwIfAborted();
-      const relativePath = prefix ? `${prefix}/${entry.name}` : entry.name;
-      if (entry.isDirectory()) {
-        yield* entries(root, path.join(directory, entry.name), relativePath);
-      } else if (entry.isFile()) {
-        const { extension, kind } = identify(entry.name);
-        if (kind) {
-          yield { directory, relativePath, name: entry.name, extension, kind };
-        }
+      if (entry.directory) {
+        yield* entries(root, path.join(directory, entry.name), entry.relativePath);
+      } else {
+        yield { directory, relativePath: entry.relativePath, name: entry.name,
+          searchable: entry.searchable, extension: entry.extension, kind: entry.kind };
       }
     }
   }
@@ -179,14 +158,14 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
         let source = root;
         for (const part of parts) {
           source = path.join(source, part);
-          if ((await lstat(source)).isSymbolicLink() || !isDescendant(root, await realpath(source))) {
+          if ((await lstat(source)).isSymbolicLink() || !isLibraryDescendant(root, await realpath(source))) {
             throw new Error('Source is outside the selected root or traverses a link.');
           }
         }
         source = await realpath(source);
         const before = await lstat(source, { bigint: true });
-        if (!isDescendant(root, source) || !before.isFile()) throw new Error('Source is not a contained file.');
-        const { kind, mime } = identify(source);
+        if (!isLibraryDescendant(root, source) || !before.isFile()) throw new Error('Source is not a contained file.');
+        const { kind, mime } = identifyLibrarySource(source);
         const sourceVersion = selectedSourceVersion(before);
         if (!kind || (command.mode === 'select' && !candidate.expectedSource)) {
           results.push({ ...candidate, status: 'unavailable',

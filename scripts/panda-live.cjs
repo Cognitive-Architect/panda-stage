@@ -124,12 +124,15 @@ function writeResult(output, result) {
   });
 }
 
-const rehearsalRevisionActions = new Set(['start', 'confirm', 'extract-motion', 'retain', 'resume', 'discard-draft']);
+const rehearsalRevisionActions = new Set(['start', 'confirm', 'extract-motion', 'retain', 'resume', 'discard-draft', 'observe']);
 
 function withBoundProject(request, bound) {
-  if (!bound || 'session' in request || 'expectedRevision' in request ||
+  if (!bound || 'session' in request || 'expectedRevision' in request || 'snapshot' in request ||
       (request.name === 'rehearsal' && request.action && typeof request.action === 'object' && 'expectedRevision' in request.action)) {
     throw new Error('Use an explicit bind first, or pass explicit guards without useBoundProject.');
+  }
+  if (request.name === 'query') {
+    return { ...request, snapshot: { ...bound.session, revision: bound.revision } };
   }
   if (request.name === 'rehearsal') {
     return { ...request, session: bound.session,
@@ -194,6 +197,92 @@ function receiptWatcher(descriptor, command, id, intervalMs, timeoutMs, emit, re
   };
 }
 
+const projectionUnavailable = message => ({ ok: false, code: 'UNAVAILABLE', message });
+
+function projectionWatcher(descriptor, command, id, intervalMs, timeoutMs, emit, release, delta = false) {
+  const transport = streamTransport(descriptor);
+  const { revision, ...identity } = command.snapshot;
+  let pending, deadline, stopped = false, lastRevision = -1, last, lastToken, lastHeader;
+  function stop() {
+    if (stopped) return;
+    stopped = true;
+    clearTimeout(pending);
+    clearTimeout(deadline);
+    transport.close();
+    release();
+  }
+  async function read(guard) {
+    const target = delta ? { ...command.target, incremental: lastToken ? { since: lastToken } : {} } : command.target;
+    const { result } = await transport.send({ ...command, snapshot: guard, target }, false);
+    if (!result.ok) return result;
+    const actual = result.data;
+    const scope = actual?.session;
+    const modeMatches = actual?.contextMode === 'snapshot' || (delta && actual?.contextMode === 'delta' &&
+      lastToken && actual.baseContextToken === lastToken && actual.baseRevision === lastRevision);
+    if (!scope || scope.sessionId !== identity.sessionId || scope.projectId !== identity.projectId ||
+        scope.instanceId !== identity.instanceId || !Number.isSafeInteger(actual.revision) ||
+        actual.revision < lastRevision || (guard.revision !== undefined && actual.revision !== guard.revision) ||
+        !modeMatches || !actual.sections || typeof actual.sections !== 'object' ||
+        (delta && actual.contextToken !== null && typeof actual.contextToken !== 'string') ||
+        Array.isArray(actual.sections)) {
+      return { ok: false, code: 'STALE_SESSION', message: 'The projection no longer matches the selected Project snapshot.' };
+    }
+    return result;
+  }
+  function accept(result) {
+    const { contextMode, contextToken, sections, ...header } = result.data;
+    delete header.baseRevision;
+    delete header.baseContextToken;
+    const encoded = JSON.stringify(result);
+    const encodedHeader = JSON.stringify(header);
+    const changed = contextMode === 'delta'
+      ? encodedHeader !== lastHeader || Object.keys(sections).length > 0 || contextToken !== lastToken
+      : encoded !== last || lastToken !== contextToken;
+    last = encoded;
+    lastHeader = encodedHeader;
+    lastRevision = header.revision;
+    lastToken = contextToken;
+    return changed;
+  }
+  async function terminal(state, result) {
+    stop();
+    await emit({ id, event: 'projection', state, result });
+  }
+  async function poll() {
+    try {
+      const result = await read(identity);
+      if (stopped) return;
+      if (!result.ok) return await terminal('unavailable', result);
+      if (accept(result)) await emit({ id, event: 'projection', state: 'updated', result });
+      if (!stopped) pending = setTimeout(() => void poll(), intervalMs);
+    } catch {
+      if (!stopped) await terminal('unavailable', projectionUnavailable(
+        'Could not read the original Project projection; it was not rebound.')).catch(stop);
+    }
+  }
+  return {
+    async prime() {
+      try {
+        const result = await read({ ...identity, ...(revision === undefined ? {} : { revision }) });
+        if (result.ok) accept(result);
+        else stop();
+        return result;
+      } catch {
+        stop();
+        return projectionUnavailable('Could not verify the initial Project projection.');
+      }
+    },
+    start() {
+      if (stopped) return;
+      deadline = setTimeout(() => {
+        if (!stopped) void terminal('expired', { ok: false, code: 'TIMEOUT', message: 'The local Project watch ended.' }).catch(stop);
+      }, timeoutMs);
+      pending = setTimeout(() => void poll(), intervalMs);
+    },
+    stop,
+  };
+}
+
 async function runStream(descriptor, findSessions, input, output, startupTiming) {
   let transport = streamTransport(descriptor);
   const watches = new Map();
@@ -252,17 +341,36 @@ async function runStream(descriptor, findSessions, input, output, startupTiming)
         let answer;
         if (watches.has(id)) throw new Error('The request ID is already used by an active watch.');
         if (request.name === 'watch') {
-          const { status, intervalMs = 500, timeoutMs = 300_000 } = request;
-          if (parsed.useBoundProject || !watchedReceiptCommands.has(status?.name) ||
-              (status.name === 'production.status' && 'unit' in status) ||
-              Object.keys(request).some(key => !['name', 'status', 'intervalMs', 'timeoutMs'].includes(key)) ||
+          const { status, projection, delivery, intervalMs = 500, timeoutMs = 300_000 } = request;
+          if (Object.keys(request).some(key => !['name', 'status', 'projection', 'delivery', 'intervalMs', 'timeoutMs'].includes(key)) ||
+              Boolean(status) === Boolean(projection) || (delivery !== undefined && (!projection || delivery !== 'delta')) ||
               !Number.isSafeInteger(intervalMs) || intervalMs < 250 || intervalMs > 10_000 ||
               !Number.isSafeInteger(timeoutMs) || timeoutMs < 1_000 || timeoutMs > 1_800_000) {
-            throw new Error('watch accepts a formal job.status or production.status summary, intervalMs 250–10000, timeoutMs 1000–1800000.');
+            throw new Error('watch requires exactly one receipt status or Project projection, intervalMs 250–10000, timeoutMs 1000–1800000.');
           }
           if (needsRebind) answer = { result: { ok: false, code: 'SESSION_REQUIRED', message: 'Verify then bind the intended session before watching.' } };
-          else if (watches.size >= 4) answer = { result: { ok: false, code: 'UNAVAILABLE', message: 'At most four receipt watches may be active.' } };
-          else {
+          else if (watches.size >= 4) answer = { result: { ok: false, code: 'UNAVAILABLE', message: 'At most four watches may be active.' } };
+          else if (projection) {
+            const query = parsed.useBoundProject ? withBoundProject(projection, bound) : projection;
+            if (query.name !== 'query' || query.target?.kind !== 'production-context' ||
+                query.target.incremental !== undefined || !query.snapshot ||
+                Object.keys(query).some(key => !['name', 'snapshot', 'target'].includes(key))) {
+              throw new Error('watch projection requires a full production-context query with a snapshot identity or useBoundProject.');
+            }
+            const watch = projectionWatcher(descriptor, query, id, intervalMs, timeoutMs,
+              frame => writeResult(output, frame), () => watches.delete(id), delivery === 'delta');
+            const initial = await watch.prime();
+            if (!initial.ok) answer = { result: initial };
+            else {
+              watches.set(id, watch);
+              startWatch = watch.start;
+              answer = { result: { ok: true, data: { watching: id, kind: 'projection', initial: initial.data } } };
+            }
+          } else {
+            if (parsed.useBoundProject || !watchedReceiptCommands.has(status.name) ||
+                (status.name === 'production.status' && 'unit' in status)) {
+              throw new Error('watch status only accepts a formal job.status or production.status summary.');
+            }
             const watch = receiptWatcher(descriptor, status, id, intervalMs, timeoutMs, frame => writeResult(output, frame), () => watches.delete(id));
             watches.set(id, watch);
             startWatch = watch.start;
@@ -305,7 +413,7 @@ async function runStream(descriptor, findSessions, input, output, startupTiming)
           if (!answer) {
             const command = isBind ? { name: 'query', target: { kind: 'project' } }
               : parsed.useBoundProject ? withBoundProject(request, bound) : request;
-            const retryable = isBind || ['query', 'state', 'session.info', 'help', 'capabilities'].includes(command.name);
+            const retryable = isBind || ['query', 'state', 'session.info', 'help', 'capabilities', 'production.status', 'production.reconcile'].includes(command.name);
             try {
               answer = await transport.send(command, parsed.timings === true);
             } catch (error) {

@@ -12,6 +12,8 @@
 | `export:cancel-job` | Main Renderer → Main | 携带 Job ID，只取消当前匹配 Job；返回是否接受及当前状态 |
 | `export:job-update` | Main → Main Renderer | 推送状态、阶段、帧进度和用户可读错误 |
 
+主窗口的 `exportPreparation.resources`（`export:resources`）只接受已打开的工程目录、工程 ID、打开实例和版本。Main 核对发件窗口与当前快照，分别转给 `IdleRenderService` 或 `ExportService.manageExportCache`。清理必须传明确范围及确认，返回状态只包含界面需要的字段。后台能力不可用、忙或上下文过期只影响本次请求，直接导出保持可用。
+
 主窗口通过 `window.pandaStage.exportPreparation` 选择输出并准备快照；通过 `window.pandaStage.export.startFormal()`、`cancel()` 和 `onUpdate()` 启动、取消与跟踪任务。准备候选、路径、覆盖确认和并发校验由 Main 负责。发行 Gate A 由 Main 直接发起探针任务，不需要主窗口提供探针启动接口。
 
 ## 隐藏 Renderer API
@@ -40,13 +42,14 @@ Job 状态为 `running → cancelling → cancelled`，或从 `running` 进入 `
 export const projectInvoke = {
   save: {
     channel: IPC_CHANNELS.PROJECT_SAVE,
-    request: ProjectSaveRequestSchema,
+    request: ProjectSaveInvokeRequestSchema,
     response: ProjectOperationResponseSchema,
   },
 } as const satisfies Record<string, InvokeContract>;
 ```
 
 - 契约只把已存在的 schema 与已存在的 channel 关联起来，不复制、不包装、不放宽任何 schema。
+- `project:save` 保留完整工程请求，也支持不携带工程正文的快照回执请求。`saveTracked` 是同一白名单通道的桥接方法，不是新的保存实现；Main 在原子替换前重新验证回执、实例与修订号，不在结果未知时自动重放保存。
 - Preload 只用 `invokeContract(contract)` 绑定：请求校验一次 → 调用固定 channel → 响应校验一次。renderer 拿不到 channel 参数，也拿不到 `ipcRenderer`。
 - `window.pandaStage` 的类型由 `src/shared/ipc/panda-stage-bridge.ts` 从这些契约推导；该文件是纯类型模块，renderer 只做 `import type`，不会把 Electron 或 preload 打进 bundle。
 - Main 与 Preload 消费同一份契约。`createIpcRegistrar().handle(contract, handler)` 用契约的 channel 注册，handler 内用 `contract.request.parse` / `contract.response.parse`，sender 检查用 `contract.channel`。**解析位置不变**：请求解析仍在 handler 自己的 try/catch 里，业务校验仍在 service 里，契约不提供统一错误 envelope，也不改变原有结构化失败。

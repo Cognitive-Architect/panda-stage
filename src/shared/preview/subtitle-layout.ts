@@ -1,5 +1,6 @@
 import {
   DEFAULT_SUBTITLE_STROKE_COLOR,
+  PROJECT_HEIGHT,
   type SubtitleStyle,
 } from '../../domain';
 import { STAGE_CAPTION_SAFE_AREA } from '../stage/layout';
@@ -35,6 +36,18 @@ export const DEFAULT_SUBTITLE_STYLE = {
 
 function characterUnits(character: string): number {
   return (character.codePointAt(0) ?? 0) <= 0xff ? 0.58 : 1;
+}
+
+export function subtitleY(position: SubtitleStyle['position']): number {
+  if (position === 'top') return 40;
+  if (position === 'center') {
+    return (PROJECT_HEIGHT - STAGE_CAPTION_SAFE_AREA.height) / 2;
+  }
+  return STAGE_CAPTION_SAFE_AREA.y;
+}
+
+export function estimateSubtitleLineWidth(line: string, fontSize: number) {
+  return Array.from(line).reduce((width, character) => width + characterUnits(character), 0) * fontSize;
 }
 
 function wrapLine(line: string, maxUnits: number): string[] {

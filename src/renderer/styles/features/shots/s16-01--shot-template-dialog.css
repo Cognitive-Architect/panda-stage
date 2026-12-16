@@ -70,6 +70,11 @@
   outline-offset: 1px;
 }
 
+.shot-take-name {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
 .shot-template-list {
   display: grid;
   max-height: 240px;

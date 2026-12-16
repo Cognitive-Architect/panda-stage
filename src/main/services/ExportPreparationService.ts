@@ -1,4 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
+import type { ProductionCheck, ExportReuseEstimate } from '../../shared/export-production-check';
+import { inspectProduction, installedFamilies, outputSpace } from './export-production-check';
 import {
   lstat,
   open,
@@ -16,6 +18,7 @@ import {
 } from '../../domain';
 import {
   collectExportPreparationMedia,
+  type ExportMediaAdvisory,
   evaluateExportPreparationBudget,
   evaluateExportPreparationSupport,
 } from '../../domain/export-preparation';
@@ -73,6 +76,7 @@ export interface ExportPreparationMediaReader {
 }
 
 export interface ExportPreparationServiceOptions {
+  estimateReuse?: (candidate: ExportPreparationCandidate, signal: AbortSignal) => Promise<ExportReuseEstimate>;
   getCurrentProjectSnapshot: (
     projectRoot: string,
   ) => TrackedProjectSnapshot | null;
@@ -142,13 +146,81 @@ export async function readFrozenMediaBytes(media: { bytes?: Uint8Array; readByte
 }
 
 export interface FrozenExportInput {
+  /** Main-only, after a private warm-up or sealed queue ticket passes frozen input checks. */
+  allowFrozenDraftReuse?: true;
   candidate: ExportPreparationCandidate;
   media: FrozenExportMedia[];
+}
+
+/** Both a current export and a previously accepted queue item must recheck
+ * their actual frozen media and the exact original output selection. */
+export async function readVerifiedExportMedia(candidate: ExportPreparationCandidate,
+  store: Pick<ExportPreparationFileStore, 'readAsset'>, invalidate?: () => void): Promise<FrozenExportMedia[]> {
+  const { snapshotId } = candidate;
+  if (!store.readAsset && candidate.mediaManifest.length > 0) {
+    throw new Error('FROZEN_MEDIA_UNAVAILABLE');
+  }
+  const media: FrozenExportMedia[] = [];
+  for (const entry of candidate.mediaManifest) {
+    const readBytes = async (): Promise<Uint8Array<ArrayBuffer>> => {
+      try {
+        const bytes = await store.readAsset?.(snapshotId, entry.contentHandleId, entry.mimeType);
+        if (!bytes) throw new Error('FROZEN_MEDIA_UNAVAILABLE');
+        if (bytes.byteLength !== entry.byteLength || createHash('sha256').update(bytes).digest('hex') !== entry.sha256) {
+          throw new Error('FROZEN_MEDIA_CHANGED');
+        }
+        return bytes;
+      } catch (error) {
+        invalidate?.();
+        if (error instanceof Error && error.message.startsWith('FROZEN_MEDIA_')) throw error;
+        throw new Error('FROZEN_MEDIA_UNAVAILABLE', { cause: error });
+      }
+    };
+    const meta = { assetId: entry.assetId };
+    const lazy = 'fit' in candidate.renderSettings;
+    if (entry.kind === 'image' && (entry.mimeType === 'image/png' || entry.mimeType === 'image/jpeg' || entry.mimeType === 'image/svg+xml')) {
+      media.push({ ...meta, kind: 'image', mimeType: entry.mimeType, bytes: await readBytes() });
+    } else if (entry.kind === 'video' && (entry.mimeType === 'video/mp4' || entry.mimeType === 'video/quicktime' || entry.mimeType === 'video/webm')) {
+      media.push({ ...meta, kind: 'video', mimeType: entry.mimeType, ...(lazy ? { readBytes } : { bytes: await readBytes() }) });
+    } else if (entry.kind === 'audio' && (entry.mimeType === 'audio/mpeg' || entry.mimeType === 'audio/wav')) {
+      media.push({ ...meta, kind: 'audio', mimeType: entry.mimeType, ...(lazy ? { readBytes } : { bytes: await readBytes() }) });
+    } else throw new Error('FROZEN_MEDIA_CHANGED');
+  }
+  if (media.length !== candidate.mediaManifest.length) {
+    throw new Error('FROZEN_MEDIA_UNAVAILABLE');
+  }
+  return media;
+}
+
+export async function assertFrozenOutputUnchanged(candidate: ExportPreparationCandidate): Promise<void> {
+  const expected: OutputSelection = {
+    selectionId: candidate.outputIntent.selectionId,
+    projectRoot: candidate.projectRoot,
+    projectId: candidate.projectId,
+    openInstanceId: candidate.openInstanceId,
+    targetPath: candidate.outputIntent.targetPath,
+    fileName: candidate.outputIntent.fileName,
+    overwriteApproved: candidate.outputIntent.overwriteApproved,
+    targetIdentity: candidate.outputIntent.targetIdentity,
+  };
+  let current: CapturedTarget;
+  try {
+    current = await captureTargetIdentity(candidate.outputIntent.targetPath, Boolean(candidate.pngSequence));
+  } catch {
+    throw new Error('OUTPUT_TARGET_CHANGED');
+  }
+  if (!sameTarget(expected, current)) throw new Error('OUTPUT_TARGET_CHANGED');
 }
 
 class PreparationCancelledError extends Error {}
 
 export class MainProjectAssetReader implements ExportPreparationMediaReader {
+  // This reader is only called after Main has validated the exact preparation
+  // snapshot. Preserve file/metadata/hash checks without re-parsing the entire
+  // Project once for every image and every bound recording.
+  private readonly images = new AssetCanvasImageService({ getCurrentProjectSnapshot: () => null });
+  private readonly audio = new AssetPreviewAudioService({ getCurrentProjectSnapshot: () => null });
+
   async getByteLength(projectRoot: string, asset: Asset): Promise<number> {
     const sourcePath = await resolveProjectAssetPath(
       projectRoot,
@@ -172,11 +244,7 @@ export class MainProjectAssetReader implements ExportPreparationMediaReader {
     asset: Asset,
   ): Promise<{ bytes: Uint8Array; mimeType: string }> {
     if (asset.kind === 'image') {
-      const reader = new AssetCanvasImageService({
-        getCurrentProjectSnapshot: (root) =>
-          root === projectRoot ? { project } : null,
-      });
-      const result = await reader.read({
+      const result = await this.images.readFromValidatedProject(project, {
         projectRoot,
         assetId: asset.id,
         sha256: asset.sha256,
@@ -200,11 +268,7 @@ export class MainProjectAssetReader implements ExportPreparationMediaReader {
       return { bytes, mimeType: asset.mimeType };
     }
 
-    const reader = new AssetPreviewAudioService({
-      getCurrentProjectSnapshot: (root) =>
-        root === projectRoot ? { project } : null,
-    });
-    const result = await reader.read({
+    const result = await this.audio.readFromValidatedProject(project, {
       projectRoot,
       assetId: asset.id,
       sha256: asset.sha256,
@@ -425,6 +489,7 @@ export class ExportPreparationService {
   async prepare(
     rawRequest: unknown,
   ): Promise<ExportPreparationResponse> {
+    const startedAt = process.env.PANDA_STAGE_EXPORT_FRAME_TIMING === '1' ? performance.now() : null;
     const request = ExportPreparationRequestSchema.parse(
       rawRequest,
     ) as ExportPreparationRequest;
@@ -616,7 +681,9 @@ export class ExportPreparationService {
       const outputProject = sequence?.selectedLayer ? { ...project, shots: [sequence.outputShot] } : visualProject;
       const issues = evaluateExportPreparationSupport(outputProject, request.cameraMode,
         { imagesOnly, workbench: request.output !== undefined });
-      const media = collectExportPreparationMedia(visualProject, sequence?.selectedLayer?.id)
+      const advisory = new Map<string, ExportMediaAdvisory>();
+      const media = collectExportPreparationMedia(visualProject, sequence?.selectedLayer?.id, request.checkProduction
+        ? notice => { advisory.set([notice.kind, notice.shotId, notice.location].join('/'), notice); } : undefined)
         .filter(({ asset }) => !imagesOnly || asset.kind === 'image' || asset.kind === 'video');
       const mediaSizes = new Map<string, number>();
       const budgetEntries: Array<{ byteLength: number; location: string; kind: Asset['kind'] }> = [];
@@ -702,6 +769,21 @@ export class ExportPreparationService {
         }
       }
 
+      let preflight: ProductionCheck | undefined;
+      if (request.checkProduction) {
+        const range = scope ?? resolveExportScope(project, selection.pngSequence
+          ? { kind: 'shot', shotId: selection.pngSequence.shotId } : { kind: 'project' });
+        const local = !scope ? selection.pngSequence?.range : undefined;
+        const counts = { assets: media.length, audioAssets: media.filter(e => e.asset.kind === 'audio').length };
+        preflight = await inspectProduction({
+          project, render: renderSettings, imagesOnly, ...counts, advisory: advisory.values(), shotIds: visibleAudioShots, layerId: sequence?.selectedLayer?.id,
+          startMs: range.startMs + (local?.startMs ?? 0), endMs: local ? range.startMs + local.endMs : range.endMs,
+        }, outputSpace(selection.targetPath), () => installedFamilies(controller.signal)).catch((): ProductionCheck => ({
+          ...counts, shots: visibleAudioShots.size, captions: 0, fonts: 'unavailable', space: { basis: 'unknown' },
+          notes: [{ code: 'INSPECTION_INCOMPLETE', location: '导出检查', problem: '部分附加检查未完成。', nextStep: '请核对字幕和可用空间。' }],
+        }));
+        this.throwIfCancelled(active);
+      }
       const overBudget = issues.some(
         (item) => item.code === 'PREPARATION_BUDGET_EXCEEDED',
       );
@@ -709,7 +791,7 @@ export class ExportPreparationService {
         !entry.optionalExpression && !mediaSizes.has(entry.asset.id),
       );
       if (overBudget || (missingSize && mediaSizes.size === 0)) {
-        return this.block(request.attemptId, issues, diagnosticDetails.join('\n'));
+        return this.block(request.attemptId, issues, diagnosticDetails.join('\n'), preflight);
       }
 
       await this.fileStore.create(snapshotId);
@@ -823,7 +905,7 @@ export class ExportPreparationService {
         return this.block(
           request.attemptId,
           issues,
-          diagnosticDetails.join('\n'),
+          diagnosticDetails.join('\n'), preflight,
         );
       }
 
@@ -857,13 +939,23 @@ export class ExportPreparationService {
         mediaManifest,
         totalMediaBytes: mediaManifest.reduce((total, entry) => total + entry.byteLength, 0),
       }) as ExportPreparationCandidate;
+      if (preflight) {
+        preflight.reuse = await this.options.estimateReuse?.(candidate, controller.signal)
+          .catch(() => ({ status: 'unavailable' as const, reason: 'estimate-failed' })) ??
+          { status: 'unavailable', reason: 'estimator-unavailable' };
+        this.throwIfCancelled(active);
+      }
       this.candidates.set(snapshotId, {
         candidate: structuredClone(candidate),
         retryExpiresAt: this.now().getTime() + EXPORT_RETRY_RETENTION_MS,
       });
       this.scheduleCandidateExpiry(snapshotId);
       await this.pruneCandidateLimit();
-      return { status: 'PREPARATION_READY', candidate: structuredClone(candidate) };
+      if (startedAt !== null) console.info('PANDA_STAGE_O1_FREEZE ' + JSON.stringify({
+        attemptId: request.attemptId, snapshotId, mediaCount: mediaManifest.length,
+        frozenBytes: candidate.totalMediaBytes, elapsedMs: Math.round(performance.now() - startedAt),
+      }));
+      return { status: 'PREPARATION_READY', candidate: structuredClone(candidate), ...(preflight && { preflight }) };
     } catch (error) {
       if (error instanceof PreparationCancelledError) {
         return { status: 'CANCELLED', attemptId: request.attemptId };
@@ -930,6 +1022,7 @@ export class ExportPreparationService {
     snapshotId: string,
     allowStaleRevision = false,
   ): Promise<FrozenExportInput> {
+    const startedAt = process.env.PANDA_STAGE_EXPORT_FRAME_TIMING === '1' ? performance.now() : null;
     await this.pruneExpiredCandidates();
     if (this.activeExportSnapshots.has(snapshotId)) {
       throw new Error('PREPARATION_BUSY');
@@ -958,38 +1051,11 @@ export class ExportPreparationService {
     this.activeExportSnapshots.add(snapshotId);
     try {
       await this.assertOutputTargetUnchanged(snapshotId);
-      if (!this.fileStore.readAsset && candidate.mediaManifest.length > 0) {
-        throw new Error('FROZEN_MEDIA_UNAVAILABLE');
-      }
-      const media: FrozenExportMedia[] = [];
-      for (const entry of candidate.mediaManifest) {
-        const readBytes = async (): Promise<Uint8Array<ArrayBuffer>> => {
-          try {
-            const bytes = await this.fileStore.readAsset?.(snapshotId, entry.contentHandleId, entry.mimeType);
-            if (!bytes) throw new Error('FROZEN_MEDIA_UNAVAILABLE');
-            if (bytes.byteLength !== entry.byteLength || createHash('sha256').update(bytes).digest('hex') !== entry.sha256) {
-              throw new Error('FROZEN_MEDIA_CHANGED');
-            }
-            return bytes;
-          } catch (error) {
-            stored.invalid = true;
-            if (error instanceof Error && error.message.startsWith('FROZEN_MEDIA_')) throw error;
-            throw new Error('FROZEN_MEDIA_UNAVAILABLE', { cause: error });
-          }
-        };
-        const meta = { assetId: entry.assetId };
-        const lazy = 'fit' in candidate.renderSettings;
-        if (entry.kind === 'image' && (entry.mimeType === 'image/png' || entry.mimeType === 'image/jpeg' || entry.mimeType === 'image/svg+xml')) {
-          media.push({ ...meta, kind: 'image', mimeType: entry.mimeType, bytes: await readBytes() });
-        } else if (entry.kind === 'video' && (entry.mimeType === 'video/mp4' || entry.mimeType === 'video/quicktime' || entry.mimeType === 'video/webm')) {
-          media.push({ ...meta, kind: 'video', mimeType: entry.mimeType, ...(lazy ? { readBytes } : { bytes: await readBytes() }) });
-        } else if (entry.kind === 'audio' && (entry.mimeType === 'audio/mpeg' || entry.mimeType === 'audio/wav')) {
-          media.push({ ...meta, kind: 'audio', mimeType: entry.mimeType, ...(lazy ? { readBytes } : { bytes: await readBytes() }) });
-        } else throw new Error('FROZEN_MEDIA_CHANGED');
-      }
-      if (media.length !== candidate.mediaManifest.length) {
-        throw new Error('FROZEN_MEDIA_UNAVAILABLE');
-      }
+      const media = await readVerifiedExportMedia(candidate, this.fileStore, () => { stored.invalid = true; });
+      if (startedAt !== null) console.info('PANDA_STAGE_O1_ACQUIRE ' + JSON.stringify({
+        snapshotId, imageBytes: media.reduce((n, item) => n + (item.kind === 'image' ? item.bytes.byteLength : 0), 0),
+        elapsedMs: Math.round(performance.now() - startedAt),
+      }));
       return { candidate, media };
     } catch (error) {
       this.activeExportSnapshots.delete(snapshotId);
@@ -1014,23 +1080,7 @@ export class ExportPreparationService {
     const stored = this.candidates.get(snapshotId);
     if (!stored) throw new Error('EXPORT_SNAPSHOT_UNAVAILABLE');
     const candidate = stored.candidate;
-    const expected: OutputSelection = {
-      selectionId: candidate.outputIntent.selectionId,
-      projectRoot: candidate.projectRoot,
-      projectId: candidate.projectId,
-      openInstanceId: candidate.openInstanceId,
-      targetPath: candidate.outputIntent.targetPath,
-      fileName: candidate.outputIntent.fileName,
-      overwriteApproved: candidate.outputIntent.overwriteApproved,
-      targetIdentity: candidate.outputIntent.targetIdentity,
-    };
-    let current: CapturedTarget;
-    try {
-      current = await captureTargetIdentity(candidate.outputIntent.targetPath, Boolean(candidate.pngSequence));
-    } catch {
-      throw new Error('OUTPUT_TARGET_CHANGED');
-    }
-    if (!sameTarget(expected, current)) throw new Error('OUTPUT_TARGET_CHANGED');
+    await assertFrozenOutputUnchanged(candidate);
   }
 
   releaseCandidateExport(snapshotId: string): void {
@@ -1349,6 +1399,7 @@ export class ExportPreparationService {
     attemptId: string,
     issues: ExportPreparationIssue[],
     diagnostic: string,
+    preflight?: ProductionCheck,
   ): ExportPreparationResponse {
     const diagnosticId = randomUUID();
     this.diagnostics.set(diagnosticId, [diagnostic].filter(Boolean));
@@ -1357,6 +1408,7 @@ export class ExportPreparationService {
       attemptId,
       diagnosticId,
       issues: issues.slice(0, 200),
+      ...(preflight && { preflight }),
     };
   }
 
@@ -1541,6 +1593,18 @@ async function captureTargetIdentity(
   }
   const parentDirectory = await realpath(path.dirname(absoluteTargetPath));
   await assertOutputDirectoryWritable(parentDirectory);
+  return inspectDeliveryTarget(absoluteTargetPath, parentDirectory, directoryTarget);
+}
+
+/** Reading an already published file must not require writing to its directory. */
+export async function readDeliveryIdentity(file: string) {
+  const absolute = path.resolve(file);
+  const parent = await realpath(path.dirname(absolute));
+  const { identity } = await inspectDeliveryTarget(absolute, parent, false);
+  return identity;
+}
+
+async function inspectDeliveryTarget(absoluteTargetPath: string, parentDirectory: string, directoryTarget: boolean): Promise<CapturedTarget> {
   const canonicalPath = path.join(parentDirectory, path.basename(absoluteTargetPath));
   let linkDetails;
   try {
@@ -1596,7 +1660,7 @@ function sameTarget(
   return sameTargetIdentity(selection.targetIdentity, current.identity);
 }
 
-function sameTargetIdentity(
+export function sameTargetIdentity(
   expected: ExportOutputTargetIdentity | null,
   current: ExportOutputTargetIdentity | null,
 ): boolean {

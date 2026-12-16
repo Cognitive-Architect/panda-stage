@@ -74,7 +74,7 @@ ticks skip it until a newer revision arrives.
 
 ```text
 EditorProjectStore (single dirty/revision source)
-  -> frozen Preload autosave.track/update/stop
+  -> frozen Preload autosave.track/update/updateShots/stop
   -> trusted-window IPC + on-disk project-ID validation
   -> AutosaveService (one timer and one in-flight write per project root)
   -> RecoveryService (schema, detection, restore/ignore, retention)
@@ -82,11 +82,24 @@ EditorProjectStore (single dirty/revision source)
   -> recovery/<project-id>.<saved-at-ms>.recovery.json
 ```
 
-Recovery files use a strict envelope containing `schemaVersion`, `projectId`,
-integer `savedAtMs`, and a complete `ProjectSchema` project. Writes use a
-same-directory temporary file followed by sync, close, and rename. A successful
-write retains only the newest recovery for that project. A failed write keeps
-the previous recovery and removes the failed temporary file.
+The first session recovery, a large change, or a file system without the
+required hardlink support still writes a complete v1 Project envelope using the
+existing atomic writer. For an eligible same-catalog edit, a v2 receipt stores
+only replacement Shots and their timestamp. It has its own UUID-named sibling
+hardlink to a complete synced v1 checkpoint, authenticated by its digest.
+Restore validates and reconstructs the Project through the formal migration and
+schema. It needs that pair, not previous receipts or current `project.json`.
+Keep both files when copying unresolved recovery work. Older app releases do
+not understand v2 receipts; recover and formally save in a compatible version
+before downgrading.
+
+The synced v2 receipt is made visible only after the companion is ready. A
+failed publish keeps the older owned candidate. Once a new candidate is visible,
+rotation removes the superseded session-owned manifest, then its exact companion.
+Interrupted cleanup retries known companions in-process. An abrupt process loss
+can leave an invisible, unowned companion; recovery detection ignores it and
+does not guess whether another process is still writing it. Formal
+`project.json` saves still use the original self-contained atomic replacement.
 
 Detection runs immediately after an explicit project open, including an
 identity-checked recent-project open; automatic startup reopening remains out
@@ -105,6 +118,13 @@ The coordinator waits for an in-flight recovery write before replacing
 `project.json`, then keeps recovery cleanup and autosave session reconciliation
 inside the same critical section. It does not serialize unrelated project
 roots. A failed formal write never runs cleanup or marks the live session clean.
+When an ordinary Save exactly matches an acknowledged autosave snapshot,
+the same formal save channel sends its Project ID, open instance, revision and
+acknowledgement token instead of sending the full Project again. Main borrows
+its validated snapshot and verifies the proof again at the atomic replace
+boundary. It can reuse unchanged Shot/catalog JSON fragments while still writing
+the same complete formatted `project.json`. The full-snapshot request remains
+valid; a stale proof is rejected rather than replayed after an uncertain write.
 Renderer save acknowledgement is revision-aware as well. The save workflow
 captures the request revision before awaiting Main. A matching response may
 refresh the saved project and mark the store clean; a response older than the

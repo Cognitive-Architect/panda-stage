@@ -1,5 +1,6 @@
 import {
-  evaluateShotAtTime,
+  evaluatePreparedShotAtTime,
+  prepareShotCached,
   normalizeShotTimeMs,
   projectShotDialogueVisual,
   resolveExportFrameAuthoringTime,
@@ -28,7 +29,7 @@ export function evaluateExportShotAtTime(
   const visual = projectShotDialogueVisual(
     project,
     shot,
-    evaluateShotAtTime(shot, requestedTimeMs, project, {
+    evaluatePreparedShotAtTime(prepareShotCached(project, shot), requestedTimeMs, {
       graphicFrameTimeMs: resolveExportFrameAuthoringTime(requestedTimeMs, shot.durationMs),
     }),
     activeDialogueId,

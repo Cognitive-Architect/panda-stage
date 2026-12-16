@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { mkdtemp, mkdir, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, readdir, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -82,8 +82,113 @@ it('discovers two authorized roots without an editor, keeping duplicate names an
     expect(await readFile(delivered.imagePath)).toEqual(png);
     expect(await readFile(path.join(b, '走路 02.png'))).toEqual(image);
     expect(await readFile(file)).toEqual(source);
+    // A warm directory index must not hide a rename, including normalized search.
+    await rename(file, path.join(a, '子目录', '新 café.FLA'));
+    expect(await run('library.search', { roots: [a], search: '子目录/新 CAFE\u0301' })).toMatchObject({
+      ok: true, data: { candidates: [{ relativePath: '子目录/新 café.FLA', kind: 'fla' }], nextOffset: null },
+    });
+    expect(await run('library.search', { roots: [a], search: '走路' })).toMatchObject({
+      ok: true, data: { candidates: [], nextOffset: null },
+    });
   } finally {
     close();
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+it('reuses the authorized library index across Main sessions and rebuilds stale or invalid hints', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-cli-library-index-'));
+  const userData = path.join(dir, 'app data');
+  const root = path.join(dir, '素材');
+  const nested = path.join(root, '分镜');
+  const sibling = path.join(dir, '另一个根');
+  await Promise.all([mkdir(nested, { recursive: true }), mkdir(userData), mkdir(sibling)]);
+  const original = path.join(nested, '走路 café.FLA');
+  const replacement = path.join(nested, '跑步 café.FLA');
+  await Promise.all([
+    writeFile(original, 'owned'), writeFile(path.join(sibling, '走路 不授权.fla'), 'excluded'),
+    writeFile(path.join(nested, '与素材无关.txt'), 'not indexed'),
+  ]);
+  const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+  const cli = path.resolve('scripts/panda-live.cjs');
+  const cachePath = path.join(userData, 'desktop-library-index-v1.json');
+  const search = async (searchText: string, roots = [root]) => {
+    const close = await startDesktopAutomation({
+      ipcMain: ipc as unknown as IpcMain, getWindow: () => null, userData, appVersion: '0.1.0', cliFile: cli,
+    });
+    let sessionFile: string | undefined;
+    try {
+      const descriptor = (await readdir(userData)).find(name => name.startsWith('desktop-automation-'))!;
+      sessionFile = path.join(userData, descriptor);
+      return JSON.parse((await exec(process.execPath, [
+        cli, '--session-file', sessionFile,
+        'library.search', JSON.stringify({ roots, search: searchText }),
+      ])).stdout);
+    } finally {
+      close();
+      // Descriptor deletion is asynchronous on Main shutdown.
+      if (sessionFile) await rm(sessionFile, { force: true });
+    }
+  };
+  try {
+    expect(await search('走路 CAFE\u0301')).toMatchObject({
+      ok: true, data: { candidates: [{ relativePath: '分镜/走路 café.FLA', bytes: 5 }] },
+    });
+    const firstIndex = await readFile(cachePath, 'utf8');
+    expect(firstIndex).not.toContain(root);
+    expect(firstIndex).not.toContain('excluded');
+    expect(firstIndex).not.toContain('与素材无关.txt');
+    const first = JSON.parse(firstIndex);
+    expect(first).toMatchObject({ version: 1, listings: expect.arrayContaining([
+      { key: expect.any(String), version: expect.any(String), indexedAtMs: expect.any(Number),
+        rows: [{ name: '走路 café.FLA', directory: false }] },
+    ]) });
+
+    // A new Main session returns the same pages without writing the index
+    // again. Returned file metadata still comes from the live candidate.
+    expect(await search('走路')).toMatchObject({
+      ok: true, data: { candidates: [{ relativePath: '分镜/走路 café.FLA', bytes: 5 }] },
+    });
+    expect(await readFile(cachePath, 'utf8')).toBe(firstIndex);
+    await writeFile(original, 'new content length');
+    expect(await search('走路')).toMatchObject({
+      ok: true, data: { candidates: [{ relativePath: '分镜/走路 café.FLA', bytes: 'new content length'.length }] },
+    });
+    expect(await search('走路', [sibling])).toMatchObject({
+      ok: true, data: { candidates: [{ relativePath: '走路 不授权.fla' }] },
+    });
+    expect(await search('不授权')).toMatchObject({ ok: true, data: { candidates: [] } });
+
+    await rename(original, replacement);
+    expect(await search('走路')).toMatchObject({ ok: true, data: { candidates: [] } });
+    expect(await search('跑步 CAFE\u0301')).toMatchObject({
+      ok: true, data: { candidates: [{ relativePath: '分镜/跑步 café.FLA' }] },
+    });
+
+    // A syntactically valid-looking traversal row is never trusted; malformed
+    // cache data and missing cache are equivalent to a cold live listing.
+    await writeFile(cachePath, JSON.stringify({
+      ...first, listings: first.listings.map((listing: object) => ({
+        ...listing, rows: [{ name: '../另一个根', directory: true }],
+      })),
+    }));
+    expect(await search('跑步')).toMatchObject({ ok: true, data: { candidates: [{ relativePath: '分镜/跑步 café.FLA' }] } });
+    expect(await readFile(cachePath, 'utf8')).not.toContain('../另一个根');
+
+    // The cache is only a hint even for filesystems whose metadata might not
+    // notice a directory change: an expired but otherwise matching row is rebuilt.
+    const refreshed = JSON.parse(await readFile(cachePath, 'utf8'));
+    await writeFile(cachePath, JSON.stringify({
+      ...refreshed, listings: refreshed.listings.map((listing: object) => ({ ...listing, indexedAtMs: 0, rows: [] })),
+    }));
+    expect(await search('跑步')).toMatchObject({ ok: true, data: { candidates: [{ relativePath: '分镜/跑步 café.FLA' }] } });
+
+    // Unavailable cache writes must never prevent legitimate searches.
+    await rm(cachePath, { force: true });
+    await mkdir(cachePath);
+    expect(await search('跑步')).toMatchObject({ ok: true, data: { candidates: [{ relativePath: '分镜/跑步 café.FLA' }] } });
+    expect((await readdir(userData)).filter(name => name.startsWith('.library-index-'))).toEqual([]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 15_000);

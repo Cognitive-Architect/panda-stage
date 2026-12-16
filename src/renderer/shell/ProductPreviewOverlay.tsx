@@ -1,3 +1,4 @@
+import { PRODUCT_PREVIEW_DIRTY_RECTS_QUERY } from '../../shared/preview/dirty-rects';
 import { evaluateExportShotAtTime, selectExportDrawingLayers } from '../../export-renderer/evaluateExportShotAtTime';
 import { scopeShotForLayerExport } from '../../shared/export-types';
 import { resolveActiveSubtitleCaptions } from '../../shared/preview/dialogue-subtitle';
@@ -29,7 +30,8 @@ import {
   useState,
 } from 'react';
 import {
-  evaluateShotAtTime,
+  evaluatePreparedShotAtTime,
+  prepareShotCached,
   mapProjectTime,
   prepareShotCamera,
   projectDurationMs,
@@ -112,7 +114,7 @@ export interface ProductPreviewOverlayProps {
   embedded?: boolean;
   previewClip?: { startMs: number; endMs: number };
   outputLayerId?: string;
-  previewGeometry?: { width: number; height: number; fit: 'fit' | 'crop'; transparent: boolean; background?: string };
+  previewGeometry?: { width: number; height: number; fit: 'fit' | 'crop'; transparent: boolean; background?: string; cropPosition?: number };
   onPosition?(timeMs: number): void;
 }
 
@@ -141,6 +143,9 @@ export function ProductPreviewOverlay({
   onPosition,
 }: ProductPreviewOverlayProps): React.JSX.Element {
   const project = draftProject ?? formalProject;
+  const [previewDirtyRectsEnabled] = useState(() => typeof window !== 'undefined' &&
+    new URLSearchParams(window.location.search).get(PRODUCT_PREVIEW_DIRTY_RECTS_QUERY) === '1');
+  const incrementalPreview = previewDirtyRectsEnabled && !draftProject && !embedded && !outputLayerId && !previewClip;
   const renderStartedAt = previewDiagnosticNow();
   const currentShot = useMemo(
     () => resolveProductPreviewShot(project, shotId),
@@ -624,7 +629,7 @@ export function ProductPreviewOverlay({
       const startedAt = previewDiagnosticNow();
       const evaluated = outputLayerId
         ? selectExportDrawingLayers(evaluateExportShotAtTime(project, shot, activeShotTimeMs, undefined, dialogueSilence, outputLayerId))
-        : evaluateShotAtTime(shot, activeShotTimeMs, project);
+        : evaluatePreparedShotAtTime(prepareShotCached(project, shot), activeShotTimeMs);
       recordPreviewDuration('evaluate-shot', startedAt, {
         timeMs: activeShotTimeMs,
         layerCount: evaluated.layers.length,
@@ -972,9 +977,12 @@ export function ProductPreviewOverlay({
   const atEnd = durationMs > 0 && displayedTimeMs >= durationMs;
   const sourceRatio = project.width / project.height;
   const frameRatio = previewGeometry ? previewGeometry.width / previewGeometry.height : sourceRatio;
+  const pan = 0.5 - (previewGeometry?.cropPosition ?? 0.5);
   const displayGeometry = actualSize
     ? { width: project.width, height: project.height, maxWidth: 'none', maxHeight: 'none', flex: 'none' }
     : { aspectRatio: frameRatio, width: `min(100cqw, calc(100cqh * ${frameRatio}))`,
+        '--preview-crop-x': `${pan * (1 - Math.min(1, frameRatio / sourceRatio)) * 100}%`,
+        '--preview-crop-y': `${pan * (1 - Math.min(1, sourceRatio / frameRatio)) * 100}%`,
         '--preview-matte': previewGeometry?.background ?? '#000',
         '--preview-crop-width': `${Math.max(1, sourceRatio / frameRatio) * 100}%`,
         '--preview-crop-height': `${Math.max(1, frameRatio / sourceRatio) * 100}%` } as CSSProperties;
@@ -1154,6 +1162,7 @@ export function ProductPreviewOverlay({
                           : undefined
                       }
                       project={project}
+                      previewDirtyRectScope={incrementalPreview && previewSurfaceActive ? project.id + ':' + renderedShot.shotId : undefined}
                     />
                     {(assets.optionalFailedAssetIds?.length ?? 0) > 0 ? (
                       <div

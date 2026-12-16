@@ -6,7 +6,7 @@ import {
 import type {
   ExportCancelResponse,
   ExportFrameFailed,
-  ExportFrameReady,
+  ExportFrameTransportReady,
   ExportStartResponse,
   ExportProbeLoaded,
   ExportFormalLoaded,
@@ -25,7 +25,7 @@ interface IpcHandlerDependencies {
   markHiddenReady: (senderId: number) => void;
   markProbeLoaded: (senderId: number, payload: ExportProbeLoaded) => void;
   markFormalLoaded?: (senderId: number, payload: ExportFormalLoaded) => void;
-  markFrameReady: (senderId: number, payload: ExportFrameReady) => void;
+  markFrameReady: (senderId: number, payload: ExportFrameTransportReady) => void;
   markFrameFailed: (senderId: number, payload: ExportFrameFailed) => void;
   startFormalExport?: (
     request: ExportStartFormalRequest,
@@ -61,7 +61,7 @@ export function registerIpcHandlers(
     }
     dependencies.markFormalLoaded(event.sender.id, payload);
   };
-  const onFrameReady = (event: IpcMainEvent, payload: ExportFrameReady) => {
+  const onFrameReady = (event: IpcMainEvent, payload: ExportFrameTransportReady) => {
     assertChannelTrustedSender(
       event,
       dependencies.getHiddenWindow(),

@@ -4,6 +4,23 @@ import { describe, expect, it, vi } from 'vitest';
 import { ExportTaskSurface } from '../../src/renderer/shell/ExportTaskSurface';
 
 describe('ExportTaskSurface', () => {
+  it('offers start only after preparation and presents advice alongside the actual reuse estimate', () => {
+    const markup = renderToStaticMarkup(createElement(ExportTaskSurface, {
+      onCancel: vi.fn(), onHide: vi.fn(), onRetryCurrentContent: vi.fn(), onRetrySameSnapshot: vi.fn(),
+      onRevealOutput: vi.fn(), onStartNewExport: vi.fn(), open: true,
+      task: { status: 'prepared', completedFrames: 0, totalFrames: 0, issues: [], preflight: {
+        shots: 2, assets: 5, audioAssets: 1, fonts: 'checked', captions: 10,
+        notes: [{ code: 'SUBTITLE_CROPPED', location: '镜头二', problem: '字幕越界', nextStep: '调整取景' }],
+        reuse: { status: 'estimated', route: 'segments', totalFrames: 960, encoderInputFrames: 96,
+          encodedReuseFrames: 864, ranges: [] }, space: { availableBytes: 2 ** 30, basis: 'unknown' },
+      } },
+    }));
+    expect(markup).toContain('开始导出');
+    expect(markup).toContain('字幕越界');
+    expect(markup).toContain('预计复用 864 / 960 帧');
+    expect(markup).not.toContain('导出完成');
+  });
+
   it('displays the full selectable recovery path and directory action on failure', () => {
     const recoveryPath = 'D:\\工程 01\\.panda-old-example\\旧成片.mp4';
     const markup = renderToStaticMarkup(createElement(ExportTaskSurface, {

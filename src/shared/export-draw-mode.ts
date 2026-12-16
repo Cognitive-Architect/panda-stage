@@ -1,3 +1,5 @@
+export const EXPORT_DIRECT_TARGET_QUERY_PARAM = 'pandaStageDirectTarget';
+export const EXPORT_DIRTY_RECTS_QUERY_PARAM = 'pandaStageDirtyRects';
 export const EXPORT_DRAW_MODE_QUERY_PARAM = 'pandaStageDrawMode';
 export const EXPORT_FRAME_TIMING_QUERY_PARAM = 'pandaStageFrameTiming';
 

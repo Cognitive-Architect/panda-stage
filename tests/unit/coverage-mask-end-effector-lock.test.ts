@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   CharacterBoneService,
   LayerService,
@@ -17,10 +17,13 @@ import {
   buildCoverageMaskClips,
   buildEditorStageRenderModel,
   evaluateShotAtTime,
+  evaluatePreparedShotAtTime, evaluatePreparedShotObjectAtTime,
+  prepareShotCached,
   isDrawableStageLayer,
   type CharacterBone,
   type Project,
 } from '../../src/domain';
+import * as lockSolver from '../../src/domain/character-end-effector-lock';
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import {
   buildSourceGraphicFixture,
@@ -360,6 +363,9 @@ describe('coverage mask survives the end-effector lock re-evaluation (#1464 R1)'
     // The lock post-pass really ran and solved the leg on this frame.
     expect(character.endEffectorResiduals ?? []).toEqual([]);
     expect(character.characterBonePose?.length).toBeGreaterThan(0);
+    const shot = fixture.project.shots.find(({ id }) => id === fixture.shotId)!;
+    expect(evaluatePreparedShotObjectAtTime(prepareShotCached(fixture.project, shot), fixture.layerId, 1_000))
+      .toStrictEqual({ timeMs: 1_000, layer: character });
 
     expect(mask.coverageMask).toEqual({
       role: 'mask-layer',
@@ -369,6 +375,93 @@ describe('coverage mask survives the end-effector lock re-evaluation (#1464 R1)'
       role: 'masked-target',
       maskLayerId: MASK_LAYER_ID,
     });
+  });
+
+  it('does not solve an unrelated locked rig when querying an isolated layer', () => {
+    const fixture = lockedFixture(60);
+    const originalShot = fixture.project.shots.find(({ id }) => id === fixture.shotId)!;
+    const base = originalShot.layers.find(({ id }) => id === IDS.layerAsset)!;
+    const rig = originalShot.layers.find(({ id }) => id === fixture.layerId)!;
+    const shot = { ...originalShot, layers: originalShot.layers.map(layer => layer === base
+      ? { ...layer, depth: 1 } : layer) };
+    const characters = [...fixture.project.characters];
+    const project = { ...fixture.project, characters, shots: [shot] };
+    const characterScans = vi.spyOn(characters, 'find');
+    const row = evaluatePreparedShotObjectAtTime(prepareShotCached(project, shot), base.id, 1_000);
+    expect(row?.layer.effectiveDepth).toBe(1);
+    expect(row?.layer.coverageMask).toEqual({ role: 'masked-target', maskLayerId: MASK_LAYER_ID });
+    expect(characterScans).not.toHaveBeenCalled();
+    expect(evaluatePreparedShotObjectAtTime(prepareShotCached(project, shot), rig.id, 1_000)
+      ?.layer.characterBonePose?.length).toBeGreaterThan(0);
+    expect(characterScans).toHaveBeenCalled();
+  });
+
+  it('retains the evaluated lock group across an unrelated edit and rebuilds on a new parent edge', () => {
+    const fixture = lockedFixture(60);
+    const original = fixture.project.shots.find(({ id }) => id === fixture.shotId)!;
+    const prop = original.layers.find(({ id }) => id === IDS.layerAsset)!;
+    const chars = [...fixture.project.characters];
+    const project = { ...fixture.project, characters: chars };
+    const solve = vi.spyOn(lockSolver, 'applyCharacterEndEffectorLocksToValues');
+    const evaluate = (shot: typeof original) => {
+      const owner = { ...project, shots: [shot] };
+      return evaluatePreparedShotAtTime(prepareShotCached(owner, shot), 1_000);
+    };
+    const before = evaluate(original);
+    expect(solve).toHaveBeenCalled();
+    solve.mockClear();
+    const editedProp = { ...prop, x: prop.x + 40 };
+    const edited = { ...original, layers: original.layers.map(layer => layer === prop ? editedProp : layer) };
+    const after = evaluate(edited);
+    expect(solve).not.toHaveBeenCalled();
+    expect(after.layers.find(layer => layer.id === prop.id)?.x).toBe(prop.x + 40);
+    expect(after.layers.find(layer => layer.id === fixture.layerId))
+      .toStrictEqual(before.layers.find(layer => layer.id === fixture.layerId));
+    const linked = { ...edited, layers: edited.layers.map(layer => layer === editedProp
+      ? { ...editedProp, parentLayerId: fixture.layerId } : layer) };
+    const linkedResult = evaluate(linked);
+    expect(solve).toHaveBeenCalled();
+    expect(linkedResult.layers.find(layer => layer.id === prop.id)?.parentSpace).toBeDefined();
+    expect(linkedResult).toStrictEqual(evaluateShotAtTime(linked, 1_000, { ...project, shots: [linked] }));
+    expect(evaluate(edited).layers.find(layer => layer.id === prop.id)?.parentSpace).toBeUndefined();
+    solve.mockRestore();
+  });
+
+  it('invalidates the solved IK component when an ancestor or timed attachment changes', () => {
+    const fixture = lockedFixture(60);
+    const original = fixture.project.shots.find(({ id }) => id === fixture.shotId)!;
+    const rig = original.layers.find(({ id }) => id === fixture.layerId)!;
+    const prop = original.layers.find(({ id }) => id === IDS.layerAsset)!;
+    const characterId = rig.source.kind === 'character' ? rig.source.characterId : undefined;
+    const character = fixture.project.characters.find(({ id }) => id === characterId);
+    const partId = character?.mode === 'adaptive-parts' ? character.parts.at(-1)?.partId : undefined;
+    if (!partId) throw new Error('Expected the locked rig Part.');
+    const anchor = { ...prop, id: randomUUID(), zIndex: 7, x: 20, y: 0, rotationDeg: 0 };
+    const attach = {
+      target: { kind: 'character-part' as const, partId },
+      ownerLocalFallback: { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 },
+    };
+    const shot = { ...original, layers: [
+      ...original.layers.map(layer => layer === rig ? { ...rig, parentLayerId: anchor.id }
+        : layer === prop ? { ...prop, parentLayerId: rig.id, parentAttachment: attach,
+          parentKeys: [{ timeMs: 900, parentLayerId: anchor.id }] } : layer),
+      anchor,
+    ] };
+    const shifted = { ...shot, layers: shot.layers.map(layer => layer === anchor
+      ? { ...anchor, x: anchor.x + 60, rotationDeg: 30 } : layer) };
+    const sample = (candidate: typeof shot, timeMs: number) => {
+      const project = { ...fixture.project, shots: [candidate] };
+      const result = evaluatePreparedShotAtTime(prepareShotCached(project, candidate), timeMs);
+      expect(result).toStrictEqual(evaluateShotAtTime(candidate, timeMs, project));
+      return result.layers.find(({ id }) => id === prop.id);
+    };
+    const originalSpace = sample(shot, 800)?.parentSpace;
+    const shiftedSpace = sample(shifted, 800)?.parentSpace;
+    expect(shiftedSpace).toBeDefined();
+    expect(shiftedSpace).not.toEqual(originalSpace);
+    expect(sample(shifted, 900)?.parentSpace).not.toEqual(shiftedSpace);
+    expect(sample(shifted, 800)?.parentSpace).toEqual(shiftedSpace);
+    expect(sample(shot, 800)?.parentSpace).toEqual(originalSpace);
   });
 
   it('clips the target with the shared mask geometry after the lock solve', () => {
