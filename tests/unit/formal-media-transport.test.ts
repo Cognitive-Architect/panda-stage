@@ -8,7 +8,7 @@ import {
 import { planFormalMediaTransport } from '../../src/main/windows/formal-media-transport';
 
 type Medium = ExportLoadFormalRequest['media'][number];
-const media = (bytes: Uint8Array, assetId = randomUUID(), mimeType: Medium['mimeType'] = 'image/png') =>
+const media = (bytes: Medium['bytes'], assetId = randomUUID(), mimeType: Medium['mimeType'] = 'image/png') =>
   ({ assetId, mimeType, bytes });
 const project = { id: randomUUID() } as Project;
 const load = (media: Medium[], withProject = project): ExportLoadFormalRequest =>
