@@ -1573,6 +1573,35 @@ const ordinaryBitmapLocal = new WeakMap<Layer, {
   readonly visual: LayerVisualParts;
 }>();
 
+// One local pose per immutable layer. Resolve expression, mouth, skin, and
+// any animated face placement before considering reuse. Keep the owner's
+// world transform and head group live, even when all three bitmaps are held.
+const lastCharacterParts = new WeakMap<Layer, {
+  character: Project['characters'][number];
+  assets: Project['assets'];
+  pose?: EvaluatedCharacterNodePose;
+  visual: LayerVisualParts;
+}>();
+
+function sameFacePose(a?: EvaluatedCharacterNodePose, b?: EvaluatedCharacterNodePose) {
+  return a === b || Boolean(a && b && a.offsetX === b.offsetX && a.offsetY === b.offsetY &&
+    a.scaleX === b.scaleX && a.scaleY === b.scaleY && a.flipX === b.flipX && a.rotationDeg === b.rotationDeg);
+}
+
+function heldCharacterVisual(visual: LayerVisualParts, evaluated: EvaluatedLayer): LayerVisualParts {
+  const updated = { ...visual, ownerTransform: ownerTransform(evaluated) };
+  if (visual.headGroup) {
+    const transform = evaluated.headGroupTransform ?? IDENTITY_HEAD_GROUP_TRANSFORM;
+    const old = visual.headGroup.transform;
+    if (old.translateX !== transform.translateX || old.translateY !== transform.translateY ||
+        old.scaleX !== transform.scaleX || old.scaleY !== transform.scaleY || old.rotationDeg !== transform.rotationDeg) {
+      updated.headGroup = { ...visual.headGroup, transform: { ...transform } };
+      updated.combinedLocalBounds = visualPartBounds(visual.parts, updated.headGroup);
+    }
+  }
+  return updated;
+}
+
 export function resolveLayerVisualParts(
   project: Project,
   shot: { layers: readonly Layer[] },
@@ -2230,6 +2259,32 @@ export function resolveLayerVisualParts(
     source.expressionId ?? character.defaultExpressionId,
     isImageUnavailable,
   );
+  const pose = character.mode === 'composite' ? evaluated.faceTransform ??
+    evaluateCompositeFacePoseAtTime(project, layer, evaluated.animationTimeMs ?? 0, evaluated.animationValues) ?? {
+      offsetX: character.facePlacement.offsetX,
+      offsetY: character.facePlacement.offsetY,
+      scaleX: character.facePlacement.scale,
+      scaleY: character.facePlacement.scale,
+      rotationDeg: character.facePlacement.rotationDeg,
+      flipX: character.facePlacement.flipX,
+    } : undefined;
+
+  const bitmap = resolved.visualSource.kind === 'image' && !resolved.face.fallbackVisualSource &&
+    !resolved.asset.flaGraphic && !resolved.asset.rasterFrame;
+  const previous = bitmap ? lastCharacterParts.get(layer) : undefined;
+  const face = previous?.visual.activeFace;
+  if (previous && previous.character === character && previous.assets === project.assets && face &&
+      previous.visual.ownerTransform.zIndex === evaluated.zIndex && sameFacePose(previous.pose, pose) &&
+      face.currentExpressionId === resolved.face.currentExpressionId && face.source === resolved.face.source &&
+      face.assetId === resolved.face.assetId && face.currentExpressionAssetId === resolved.face.currentExpressionAssetId &&
+      face.fallbackAssetId === resolved.face.fallbackAssetId) {
+    return heldCharacterVisual(previous.visual, evaluated);
+  }
+  const remember = (visual: LayerVisualParts) => {
+    if (bitmap) lastCharacterParts.set(layer, { character, assets: project.assets, pose, visual });
+    return visual;
+  };
+
   const requiredAssetIds = new Set<string>();
   const fallbackAssetIds = new Set<string>();
 
@@ -2265,7 +2320,7 @@ export function resolveLayerVisualParts(
       offsetX: framing?.offsetX ?? 0, offsetY: framing?.offsetY ?? 0,
       scaleX: factor, scaleY: factor, rotationDeg: 0, flipX: false,
     }, 0);
-    return baseResult(
+    return remember(baseResult(
       evaluated,
       'single-image-character',
       null,
@@ -2279,7 +2334,7 @@ export function resolveLayerVisualParts(
         requiredAssetIds,
         fallbackAssetIds,
       ),
-    );
+    ));
   }
 
   const body = imageAsset(project, character.bodyAssetId, layer.id);
@@ -2308,21 +2363,7 @@ export function resolveLayerVisualParts(
     drawOrder: 0,
     ownerZIndex: evaluated.zIndex,
   };
-  const facePose: EvaluatedCharacterNodePose =
-    evaluated.faceTransform ??
-    evaluateCompositeFacePoseAtTime(
-      project,
-      layer,
-      evaluated.animationTimeMs ?? 0,
-      evaluated.animationValues,
-    ) ?? {
-      offsetX: character.facePlacement.offsetX,
-      offsetY: character.facePlacement.offsetY,
-      scaleX: character.facePlacement.scale,
-      scaleY: character.facePlacement.scale,
-      rotationDeg: character.facePlacement.rotationDeg,
-      flipX: character.facePlacement.flipX,
-    };
+  const facePose = pose!;
   const facePart = faceVisualPart(project, resolved, evaluated, 'face', facePose, headAsset ? 2 : 1);
   const headPart: LayerVisualPart | null =
     headAsset && character.head
@@ -2356,7 +2397,7 @@ export function resolveLayerVisualParts(
           },
         }
       : null;
-  return baseResult(
+  return remember(baseResult(
     evaluated,
     'composite-character',
     {
@@ -2377,7 +2418,7 @@ export function resolveLayerVisualParts(
       fallbackAssetIds,
     ),
     headGroup,
-  );
+  ));
 }
 
 /** Resolves all evaluated layers through the same production boundary. */
