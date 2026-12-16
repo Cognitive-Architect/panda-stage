@@ -6,10 +6,12 @@ type Props = ReadonlyMap<string, Value>;
 type SceneNode = Konva.Node & { getChildren?(): readonly SceneNode[] };
 type NodeSignature = { node: SceneNode; props: Props; cached: boolean; children: readonly NodeSignature[] };
 type Item = { signature: NodeSignature; bounds: Rect | null };
+type StaticLabel = { node: SceneNode; props: Props; index: number };
 type Scene = {
   scope: string; layer: Konva.Layer; world: SceneNode; layerProps: Props; worldProps: Props;
   canvas: HTMLCanvasElement; width: number; height: number; ratio: number;
   order: ReadonlyMap<SceneNode, Item>;
+  staticLabel?: StaticLabel;
 };
 export type StageDirtyDraw = { mode: 'full' | 'partial' | 'reused'; pixelUpperBound: number | null };
 
@@ -82,10 +84,12 @@ function physicalBounds(node: SceneNode, ratio: number, width: number, height: n
 function sameSurface(a: Omit<Scene, 'order'>, b: Scene | null): b is Scene {
   return b !== null && a.scope === b.scope && a.layer === b.layer && a.canvas === b.canvas &&
     a.width === b.width && a.height === b.height && a.ratio === b.ratio && a.world === b.world &&
-    sameProps(a.layerProps, b.layerProps) && sameProps(a.worldProps, b.worldProps);
+    sameProps(a.layerProps, b.layerProps) && sameProps(a.worldProps, b.worldProps) &&
+    (a.staticLabel === b.staticLabel || (a.staticLabel !== undefined && b.staticLabel !== undefined &&
+      a.staticLabel.node === b.staticLabel.node && a.staticLabel.index === b.staticLabel.index && sameProps(a.staticLabel.props, b.staticLabel.props)));
 }
 
-function readScene(layer: Konva.Layer, scope: string, previous: Scene | null): Scene | null {
+function readScene(layer: Konva.Layer, scope: string, previous: Scene | null, allowStaticLabel: boolean): Scene | null {
   if (!layer.clearBeforeDraw() || !layer.isVisible() || layer.isCached()) return null;
   const canvas = layer.getNativeCanvasElement();
   const ratio = layer.getCanvas().getPixelRatio();
@@ -97,13 +101,21 @@ function readScene(layer: Konva.Layer, scope: string, previous: Scene | null): S
   if (world.isCached()) return null;
   const layerProps = readProps(layer), worldProps = readProps(world);
   if (!layerProps || !worldProps || worldProps.has('clipWidth') || worldProps.has('clipHeight')) return null;
-  const scene = { scope, layer, canvas, ratio, world, layerProps, worldProps, width: canvas.width, height: canvas.height };
+  // Preview's one fixed chrome label can accompany the world only if its
+  // exact native identity, z position and inputs are unchanged. Never derive
+  // a patch from Text geometry; other text stays on the full path.
+  const labelIndex = allowStaticLabel ? children.findIndex(node => node.getClassName() === 'Text' && node.name() === 'stage-preview-label') : -1;
+  const label = labelIndex >= 0 ? children[labelIndex] : undefined;
+  const labelProps = label && readProps(label);
+  if (label && !labelProps) return null;
+  const staticLabel = label && labelProps ? { node: label, props: labelProps, index: labelIndex } : undefined;
+  const scene = { scope, layer, canvas, ratio, world, layerProps, worldProps, width: canvas.width, height: canvas.height, staticLabel };
   const prior = sameSurface(scene, previous) ? previous.order : null;
   const order = new Map<SceneNode, Item>();
   // Global order matches Layer → camera scope → the actual ordered visual
   // children. Coverage masks and special blend groups use the old draw.
   for (const node of children.flatMap(node => node === world ? node.getChildren?.() ?? [] : [node])) {
-    if (!node.isVisible()) continue;
+    if (!node.isVisible() || node === label) continue;
     const signature = readSignature(node);
     if (!signature) return null;
     const old = prior?.get(node);
@@ -137,7 +149,7 @@ function planDirtyRegions(previous: Scene, next: Scene): Rect[] | null {
     ? rects : null;
 }
 
-function drawClipped(layer: Konva.Layer, context: CanvasRenderingContext2D, rects: readonly Rect[]) {
+function drawClipped(drawScene: () => void, context: CanvasRenderingContext2D, rects: readonly Rect[]) {
   const transform = context.getTransform();
   context.save();
   try {
@@ -148,7 +160,7 @@ function drawClipped(layer: Konva.Layer, context: CanvasRenderingContext2D, rect
     context.setTransform(transform);
     // Normal Konva scene draw and z ordering repaint all overlapping items,
     // while the native clip constrains both clear and paint to dirty pixels.
-    layer.drawScene();
+    drawScene();
   } finally {
     context.restore();
     context.beginPath();
@@ -156,7 +168,7 @@ function drawClipped(layer: Konva.Layer, context: CanvasRenderingContext2D, rect
 }
 
 /** Owns no pixel copy, only the previous successfully drawn Stage signature.
- * Instances belong to a single hidden, explicit-sync renderer. */
+ * Each instance belongs to exactly one noninteractive render surface. */
 export class StageDirtyRectPainter {
   private previous: Scene | null = null;
   private patchBounds: Rect | null | undefined;
@@ -168,14 +180,24 @@ export class StageDirtyRectPainter {
 
   draw(layers: readonly Konva.Layer[], scope?: string): StageDirtyDraw {
     const layer = layers.length === 1 ? layers[0] : undefined;
-    const previous = this.previous;
-    this.previous = null;
-    this.patchBounds = undefined;
     if (!layer || !scope) {
+      this.reset();
       for (const current of layers) current.draw();
       return { mode: 'full', pixelUpperBound: null };
     }
-    const next = readScene(layer, scope, previous);
+    return this.drawLayer(layer, scope, false, () => layer.draw(), () => layer.drawScene());
+  }
+
+  /** Product Preview uses Konva's existing normal RAF writer (including its
+   * hit housekeeping). Only the owned native scene draw is clipped. */
+  drawPreviewScene(layer: Konva.Layer, scope: string, drawScene: () => void): StageDirtyDraw {
+    return this.drawLayer(layer, scope, true, drawScene, drawScene);
+  }
+
+  private drawLayer(layer: Konva.Layer, scope: string, allowStaticLabel: boolean, drawFull: () => void, drawScene: () => void): StageDirtyDraw {
+    const previous = this.previous;
+    this.reset();
+    const next = readScene(layer, scope, previous, allowStaticLabel);
     if (next && sameSurface(next, previous)) {
       const dirty = planDirtyRegions(previous, next);
       if (dirty?.length === 0) {
@@ -185,7 +207,7 @@ export class StageDirtyRectPainter {
       }
       const context = dirty && next.canvas.getContext('2d');
       if (context && dirty) {
-        drawClipped(layer, context, dirty);
+        drawClipped(drawScene, context, dirty);
         const x = Math.min(...dirty.map(rect => rect.x));
         const y = Math.min(...dirty.map(rect => rect.y));
         const width = Math.max(...dirty.map(rect => rect.x + rect.width)) - x;
@@ -195,7 +217,7 @@ export class StageDirtyRectPainter {
         return { mode: 'partial', pixelUpperBound: dirty.reduce((sum, rect) => sum + rect.width * rect.height, 0) };
       }
     }
-    layer.draw();
+    drawFull();
     this.previous = next;
     return { mode: 'full', pixelUpperBound: next ? next.width * next.height : null };
   }

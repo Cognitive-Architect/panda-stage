@@ -34,6 +34,7 @@ interface CanvasStageProps {
   solidClear?: boolean;
   directOutput?: DirectExportViewport;
   dirtyRectScope?: string;
+  previewDirtyRectScope?: string;
   layerEffectPreview?: LayerEffectPreview;
 }
 

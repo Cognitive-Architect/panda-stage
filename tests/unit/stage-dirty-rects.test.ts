@@ -1,6 +1,7 @@
 import type Konva from 'konva';
 import { describe, expect, it, vi } from 'vitest';
-import { StageDirtyRectPainter } from '../../src/renderer/stage/stage-dirty-rects';
+import { StageDirtyRectPainter, type StageDirtyDraw } from '../../src/renderer/stage/stage-dirty-rects';
+import { attachProductPreviewDirtyCanvas } from '../../src/renderer/stage/product-preview-dirty-canvas';
 
 type Row = { x: number; y: number; width: number; height: number };
 const row = (x: number, y: number, width: number, height: number): Row => ({ x, y, width, height });
@@ -22,13 +23,17 @@ class SceneNode {
   }
 }
 
-function plate() {
+function plate(label?: SceneNode) {
   const width = 80, height = 24;
   const pixels = new Uint8Array(width * height);
   let working: Row[] = [], clip: Row[] | undefined;
   const paths: Row[][] = [];
+  const events = new Map<string, () => void>();
+  const fonts = { status: 'loaded', ready: Promise.resolve() };
   const surface = {
-    width, height,
+    width, height, ownerDocument: { fonts },
+    addEventListener(event: string, callback: () => void) { events.set(event, callback); },
+    removeEventListener(event: string) { events.delete(event); },
     getContext: () => ({
       getTransform: () => Object.freeze({ scale: 1 }),
       save: () => undefined,
@@ -49,18 +54,20 @@ function plate() {
       if (regions && !regions.some(area => contains(area, x, y))) continue;
       let shade = 0;
       for (const node of world.children) if (node.isVisible() && contains(node.area, x, y)) shade = node.shade;
-      out[y * width + x] = shade;
+      out[y * width + x] = label?.isVisible() && contains(label.area, x, y) ? label.shade : shade;
     }
   }
   const drawFull = vi.fn(() => paint(pixels));
   const drawPartial = vi.fn(() => paint(pixels, clip));
-  const layer = Object.assign(new SceneNode('Layer', {}, undefined, 0, [world]), {
+  const canvas = { getPixelRatio: () => 1 };
+  const layer = Object.assign(new SceneNode('Layer', {}, undefined, 0, label ? [world, label] : [world]), {
     clearBeforeDraw: () => true,
     getNativeCanvasElement: () => surface,
-    getCanvas: () => ({ getPixelRatio: () => 1 }),
+    getCanvas: () => canvas,
     draw: drawFull, drawScene: drawPartial,
+    setSize: vi.fn(() => undefined), clear: vi.fn(() => pixels.fill(0)), batchDraw: vi.fn(),
   }) as unknown as Konva.Layer;
-  return { layer, world, pixels, paths, drawFull, drawPartial,
+  return { layer, world, pixels, paths, drawFull, drawPartial, fonts, events,
     reference: () => { const output = new Uint8Array(pixels.length); paint(output); return output; } };
 }
 
@@ -104,5 +111,54 @@ describe('guarded hidden Stage dirty pixels', () => {
     scene.world.children[0]!.shade = 4;
     expect(painter.draw([scene.layer], 'job-a').mode).toBe('full');
     expect(scene.pixels).toEqual(scene.reference());
+  });
+});
+
+
+describe('read-only Product Preview Stage draw ownership', () => {
+  it('uses the unchanged Konva scene order with static chrome while leaving ordinary draw and hit ownership alone', () => {
+    const label = new SceneNode('Text', { name: 'stage-preview-label', text: 'stage' }, row(7, 5, 17, 7), 4);
+    const scene = plate(label);
+    const originalDraw = scene.layer.draw;
+    const paints: StageDirtyDraw[] = [];
+    const detach = attachProductPreviewDirtyCanvas(scene.layer, () => 'preview-shot', paint => paints.push(paint));
+    scene.layer.drawScene();
+    scene.world.children[1]!.move(55);
+    scene.layer.drawScene();
+    expect(paints.map(paint => paint.mode)).toEqual(['full', 'partial']);
+    expect(scene.pixels).toEqual(scene.reference());
+    expect(scene.layer.draw).toBe(originalDraw);
+
+    label.attrs.text = 'new overlay';
+    scene.layer.drawScene();
+    expect(paints.at(-1)?.mode).toBe('full');
+    detach();
+    expect(scene.layer.drawScene).toBe(scene.drawPartial);
+    expect(scene.events.size).toBe(0);
+  });
+
+  it('does not reuse a baseline after clear, same-size resize, font generation or canvas restoration', () => {
+    const scene = plate();
+    const paints: StageDirtyDraw[] = [];
+    let scope: string | undefined = 'preview-shot';
+    const detach = attachProductPreviewDirtyCanvas(scene.layer, () => scope, paint => paints.push(paint));
+    const checkReset = (reset: () => void) => {
+      scene.layer.drawScene();
+      expect(paints.at(-1)?.mode).toBe('reused');
+      reset();
+      scene.layer.drawScene();
+      expect(paints.at(-1)?.mode).toBe('full');
+      expect(scene.pixels).toEqual(scene.reference());
+    };
+    scene.layer.drawScene();
+    checkReset(() => scene.layer.clear());
+    checkReset(() => scene.layer.setSize({ width: 80, height: 24 }));
+    checkReset(() => { scene.fonts.ready = Promise.resolve(); });
+    checkReset(() => scene.events.get('contextrestored')?.());
+    expect(scene.layer.batchDraw).toHaveBeenCalledOnce();
+    checkReset(() => { scope = undefined; });
+    scene.layer.drawScene();
+    expect(paints.at(-1)?.mode).toBe('full');
+    detach();
   });
 });

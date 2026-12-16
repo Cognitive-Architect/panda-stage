@@ -75,6 +75,7 @@ import type { LayerEffectPreview } from './LayerEffectPreview';
 import { cacheLayerVisualEffects } from './layerVisualEffects';
 import { drawStageLayersSynchronously } from './stage-draw-completion';
 import { StageDirtyRectPainter } from './stage-dirty-rects';
+import { attachProductPreviewDirtyCanvas } from './product-preview-dirty-canvas';
 import { PinWarpImage } from './PinWarpImage';
 import {
   pinWarpMeshDrawBounds,
@@ -85,6 +86,7 @@ interface StageRendererProps {
   solidClear?: boolean;
   directOutput?: DirectExportViewport;
   dirtyRectScope?: string;
+  previewDirtyRectScope?: string;
   layerEffectPreview?: LayerEffectPreview;
   project: Project;
   evaluatedShot: EvaluatedShot;
@@ -542,6 +544,7 @@ export function StageRenderer({
   solidClear = false,
   directOutput,
   dirtyRectScope,
+  previewDirtyRectScope,
   layerEffectPreview,
 }: StageRendererProps): React.JSX.Element {
   const renderStartedAt = previewDiagnosticNow();
@@ -551,8 +554,12 @@ export function StageRenderer({
   const stageRef = useRef<Konva.Stage | null>(null);
   const dirtyRectPainter = useRef<StageDirtyRectPainter | null>(null);
   const stageRendererRef = useRef<HTMLDivElement | null>(null);
+  const currentPreviewDirtyScope = useRef<string | undefined>(undefined);
+  const detachPreviewDirtyCanvas = useRef<(() => void) | undefined>(undefined);
   const instrumentedLayers = useRef(new WeakSet<Konva.Layer>());
   const configurePreviewLayer = useCallback((layer: Konva.Layer | null) => {
+    detachPreviewDirtyCanvas.current?.();
+    detachPreviewDirtyCanvas.current = undefined;
     if (layer) {
       configureKonvaScenePixelRatio(
         layer,
@@ -569,8 +576,16 @@ export function StageRenderer({
           return result;
         }) as Konva.Layer['drawScene'];
       }
+      if (previewDirtyRectScope && drawMode === 'legacy-raf') {
+        detachPreviewDirtyCanvas.current = attachProductPreviewDirtyCanvas(layer, () => currentPreviewDirtyScope.current, paint => {
+          const surface = stageRendererRef.current;
+          if (!surface) return;
+          surface.dataset.previewDirtyPaintMode = paint.mode;
+          surface.dataset.previewDirtyPixelUpperBound = paint.pixelUpperBound == null ? '' : String(paint.pixelUpperBound);
+        });
+      }
     }
-  }, [directOutput, drawMode]);
+  }, [directOutput, drawMode, previewDirtyRectScope]);
   const modelResult = useMemo(() => {
     const startedAt = previewDiagnosticNow();
     try {
@@ -713,9 +728,18 @@ export function StageRenderer({
     [displayCamera, displayModel, imageSizes],
   );
 
-  const dirtyScope = dirtyRectScope && !directOutput && !showStageLabel && !displayCaption && !displayCaptions?.length &&
+  const dirtyEligible = (dirtyRectScope !== undefined || previewDirtyRectScope !== undefined) && !directOutput && !displayCaption && !displayCaptions?.length &&
     !layerEffectPreview && !coverageMaskClips.clips.size && !displayModel?.layers.some(layer =>
-      layer.visualEffects || layer.pinWarp?.status === 'valid') ? dirtyRectScope : undefined;
+      layer.visualEffects || layer.pinWarp?.status === 'valid');
+  const dirtyScope = dirtyEligible && !showStageLabel ? dirtyRectScope : undefined;
+  useLayoutEffect(() => {
+    currentPreviewDirtyScope.current = ready && dirtyEligible && !shouldForceCompositeCacheRebuild()
+      ? previewDirtyRectScope : undefined;
+    if (!previewDirtyRectScope && stageRendererRef.current) {
+      delete stageRendererRef.current.dataset.previewDirtyPaintMode;
+      delete stageRendererRef.current.dataset.previewDirtyPixelUpperBound;
+    }
+  }, [ready, dirtyEligible, previewDirtyRectScope]);
 
   useEffect(() => {
     if (modelResult.error) {
@@ -1032,6 +1056,7 @@ export function StageRenderer({
             fill="#e3e7ed"
             fontFamily="Segoe UI, sans-serif"
             fontSize={24}
+            name="stage-preview-label"
             text="PANDA STAGE · 1920 × 1080"
             visible={showStageLabel}
             x={42}
