@@ -80,11 +80,12 @@ export class SeriesProductionService {
         }
         const template = await this.projects.readSeriesTemplate(request.templateRoot);
         const templateVersionId = template.seriesTemplate!.spec.versionId;
-        if (request.episodes.some(row => row.episode.templateVersionId && row.episode.templateVersionId !== templateVersionId)) {
-          throw new Error('系列模板版本已变化，请重新预览后提交。');
-        }
-        const episodes: Receipt[] = request.episodes.map(row => ({ ...row, state: 'pending', pastOperations: [],
-          attempt: { operationId: row.episode.operationId, input: row.input, fingerprint: digest(row.input) } }));
+        const episodes: Receipt[] = request.episodes.map(row => {
+          const stale = row.episode.templateVersionId !== undefined && row.episode.templateVersionId !== templateVersionId;
+          return { ...row, state: stale ? 'failed' : 'pending', pastOperations: [],
+            ...(stale ? { notices: ['系列模板版本已变化，请重新预览后提交这一集。'] } : {}),
+            attempt: { operationId: row.episode.operationId, input: row.input, fingerprint: digest(row.input) } };
+        });
         const record: Journal = { batchId: request.batchId, fingerprint, parentDirectory: request.parentDirectory,
           templateRoot: request.templateRoot, templateVersionId, templateSignature: digest(template), episodes };
         await this.write(record);

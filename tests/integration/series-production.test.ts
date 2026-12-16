@@ -44,11 +44,20 @@ it('creates five real projects, durably retains an incomplete third, and resumes
         productionOrder: i + 1, storyStart: i, storyEnd: i + 1, resourceMode: 'frozen' as const },
       input: { script: script(i + 1, i === 2), allowPartial: true },
     })) };
-    const wrongVersion = randomUUID(), wrongBatchId = randomUUID();
-    await expect(worker.command({ kind: 'submit', value: { ...value, batchId: wrongBatchId, episodes: [{
-      ...value.episodes[0]!, episode: { ...value.episodes[0]!.episode, templateVersionId: wrongVersion },
-    }] } })).rejects.toThrow(/版本已变化/);
-    await expect(worker.command({ kind: 'status', batchId: wrongBatchId })).rejects.toThrow(/找不到系列批次/);
+    const wrongVersion = randomUUID(), mixedVersionBatchId = randomUUID();
+    const mismatch = await worker.command({ kind: 'submit', value: { ...value, batchId: mixedVersionBatchId, episodes: [{
+      ...value.episodes[0]!, name: '旧预览不应落盘',
+      episode: { ...value.episodes[0]!.episode, episodeId: randomUUID(), operationId: randomUUID(), templateVersionId: wrongVersion },
+    }, {
+      ...value.episodes[1]!, name: '同批正确版本',
+      episode: { ...value.episodes[1]!.episode, episodeId: randomUUID(), operationId: randomUUID() },
+    }] } });
+    expect(mismatch.episodes.map(row => row.state)).toEqual(['failed', 'pending']);
+    expect(mismatch.episodes[0]?.notices).toEqual([expect.stringContaining('版本已变化')]);
+    await worker.settled(mixedVersionBatchId);
+    const mixedResults = await worker.command({ kind: 'status', batchId: mixedVersionBatchId });
+    expect(mixedResults.episodes.map(row => row.state)).toEqual(['failed', 'completed']);
+    expect(await readdir(parent)).not.toContain('旧预览不应落盘.pandastage');
     const commit = GenesisScriptService.prototype.commit;
     const interrupted = vi.spyOn(GenesisScriptService.prototype, 'commit').mockImplementation(async function (
       this: GenesisScriptService, request,
