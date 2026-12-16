@@ -42,7 +42,7 @@ it('shares pictures with a muted copy without ignoring speech timing, captions o
   const project = sample();
   const shot = project.shots[0]!;
   const assetId = randomUUID();
-  const clip = { id: randomUUID(), assetId, role: 'dialogue' as const, startMs: 0, endMs: 1200, offsetMs: 0, volume: 1 };
+  const clip = { id: randomUUID(), name: '问候', assetId, role: 'dialogue' as const, startMs: 0, endMs: 1200, offsetMs: 0, volume: 1 };
   shot.audioClips = [clip];
   shot.dialogues[0]!.audioClipId = clip.id;
   const candidate = (audio: boolean, width = 1920) => ({
