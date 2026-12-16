@@ -39,7 +39,7 @@ export function registerExportPreparationIpcHandlers(
         const { snapshotId } = action;
         const input = await service.acquireCandidateForExport(snapshotId);
         try {
-          const data = await queue.accept(input, action.edition);
+          const data = await queue.accept(input, action.edition, action.copies);
           return contract.response.parse({ ok: true, data });
         } finally {
           await service.finalizeCandidateExport(snapshotId).catch(() => {

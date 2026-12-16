@@ -9,6 +9,8 @@ const labels: Record<QueueReceipt['state'], string> = {
   cancelled: '已取消', attention: '待处理', completed: '已完成',
 };
 const reasons: Record<string, string> = {
+  COPIES_INCOMPLETE: '原片已加入队列，部分副本未提交。请从导出队列核对。',
+  DELIVERY_LAYER_CHANGED: '图层已变更，请确认要隐藏的图层。',
   QUEUE_UNAVAILABLE: '队列暂不可用，请检查是否已在其他窗口打开。',
   FINISHING: '正在提交文件，完成后可查看结果。',
   NOT_SETTLED: '任务还在收尾，请稍后再试。',

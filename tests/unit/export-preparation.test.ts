@@ -1,4 +1,5 @@
 import { deliveryProject } from '../../src/shared/export-delivery';
+import { ExportQueue } from '../../src/main/services/ExportQueue';
 import { ExportQueueStore } from '../../src/main/services/ExportQueueStore';
 import { asExpressionCharacter } from '../helpers/characterAssertions';
 import { createHash, randomUUID } from 'node:crypto';
@@ -358,6 +359,24 @@ it('keeps submitted bytes for a closed project and refuses a changed destination
     expect(copy.candidate.outputIntent).toEqual(frozen.candidate.outputIntent);
     expect(copy.media.map(m => m.assetId)).toEqual(frozen.media.map(m => m.assetId));
     await transfer.release(snapshot.snapshotId, jobId);
+    const worker = new ExportQueue(transfer, { getJob: vi.fn(), getActiveJobId: vi.fn(), interruptIdle: vi.fn(),
+      cancelJob: vi.fn(), startFormalExport: vi.fn(), startPngSequenceExport: vi.fn() });
+    await worker.command({ kind: 'pause' });
+    const extra = path.join(fixture.outputDirectory, 'queued-无配音.mp4');
+    await writeFile(extra, 'keep existing output');
+    await worker.accept(frozen, { subtitleAnchorY: 0.33 }, ['clean', 'unvoiced', 'proof']);
+    const list = await transfer.load();
+    expect(list.items.map(i => i.state), JSON.stringify(list.items.map(i => i.reason))).toEqual(['queued', 'queued', 'attention', 'queued']);
+    const [first, second, , fourth] = list.items;
+    const sourceEdition = await transfer.acquire(first!.snapshotId!, first!.jobId);
+    const edition = await transfer.acquire(second!.snapshotId!, second!.jobId);
+    const review = await transfer.acquire(fourth!.snapshotId!, fourth!.jobId);
+    expect(sourceEdition.candidate.project.shots[0]!.dialogues[0]!.subtitleAnchorY).toBe(0.33);
+    expect(edition.candidate.project.shots[0]!.dialogues[0]!.subtitleHidden).toBe(true);
+    expect(review.candidate.renderSettings).toMatchObject({ width: 960, height: 540, quality: 'compact' });
+    expect(await readFile(extra, 'utf8')).toBe('keep existing output');
+    for (const item of list.items) await worker.command({ kind: 'cancel', jobId: item.jobId });
+    worker.close();
     expect(Buffer.from(await readFrozenMediaBytes(frozen.media.find(m => m.assetId === media.assetId)!))).toEqual(Buffer.from(original));
     await expect(reopened.acquire(snapshot.snapshotId, randomUUID())).rejects.toThrow('QUEUE_TICKET_MISMATCH');
     await writeFile(targetPath, 'original user output');

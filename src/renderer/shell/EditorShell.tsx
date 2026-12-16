@@ -110,6 +110,7 @@ import type { AdaptivePartsAssemblyActionsRef } from '../features/characters/Cha
 import { PendingDialoguePlacementProvider } from '../features/timeline/PendingDialoguePlacement';
 import { GraphicFrameTargetProvider } from '../features/properties/GraphicFrameAtTimeControl';
 import { CloseConfirmDialog } from './CloseConfirmDialog';
+import type { EditorDelivery } from '../../shared/export-delivery';
 import { ExportQueueDialog, queueProblem } from './ExportQueueDialog';
 import { ExportOptionsDialog } from './ExportOptionsDialog';
 import {
@@ -2826,7 +2827,7 @@ export function EditorShell(): React.JSX.Element {
     }
   };
 
-  const beginFormalExportFlow = async (pngSequence?: PngSequenceOptions, configured?: ExportPreferences, scope?: ExportScope, output?: ExportOutputConfiguration, enqueue = false): Promise<void> => {
+  const beginFormalExportFlow = async (pngSequence?: PngSequenceOptions, configured?: ExportPreferences, scope?: ExportScope, output?: ExportOutputConfiguration, enqueue?: EditorDelivery): Promise<void> => {
     if (exportTaskIsActive(exportTaskRef.current)) {
       setExportSurfaceOpen(true);
       return;
@@ -3110,7 +3111,7 @@ export function EditorShell(): React.JSX.Element {
       if (enqueue) {
         const { snapshotId } = result.candidate;
         setExportTaskState({ ...exportTaskRef.current, status: 'starting', message: '正在加入队列…' });
-        const reply = await window.pandaStage.exportPreparation.queue({ kind: 'accept', snapshotId });
+        const reply = await window.pandaStage.exportPreparation.queue({ kind: 'accept', snapshotId, ...enqueue });
         if (!reply.ok) {
           await window.pandaStage.exportPreparation.discard({ snapshotId }).catch(() => undefined);
           setExportTaskState({ ...exportTaskRef.current, status: 'failed', message: queueProblem(reply.problem) });
@@ -3146,7 +3147,7 @@ export function EditorShell(): React.JSX.Element {
     }
   };
 
-  const confirmExportOptions = (preferences: ExportPreferences, pngSequence: PngSequenceOptions | undefined, scope: ExportScope, output: ExportOutputConfiguration, enqueue = false): void => {
+  const confirmExportOptions = (preferences: ExportPreferences, pngSequence: PngSequenceOptions | undefined, scope: ExportScope, output: ExportOutputConfiguration, enqueue?: EditorDelivery): void => {
     const snapshot = editorProjectStore.getSnapshot();
     if (!snapshot) return;
     setRecentExportPreferences(preferences);

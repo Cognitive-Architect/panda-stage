@@ -2,6 +2,10 @@ import { z } from 'zod';
 import type { Project } from '../domain/models';
 import { AudioClipRoleSchema } from '../domain/models/audio';
 
+export const CopyNames = { clean: '无字幕', unvoiced: '无配音', proof: '审片' } as const;
+export const DeliveryCopySchema = z.enum(['clean', 'unvoiced', 'proof']);
+export type DeliveryCopy = z.infer<typeof DeliveryCopySchema>;
+
 export const DeliveryOptionsSchema = z.strictObject({
   hideSubtitles: z.boolean().optional(),
   subtitleAnchorY: z.number().min(0).max(1).optional(),
@@ -9,6 +13,7 @@ export const DeliveryOptionsSchema = z.strictObject({
   hideLayers: z.array(z.strictObject({ shotId: z.uuid(), layerId: z.uuid() })).optional(),
 });
 export type DeliveryOptions = z.infer<typeof DeliveryOptionsSchema>;
+export interface EditorDelivery { edition?: DeliveryOptions; copies?: DeliveryCopy[] }
 
 /** Project a particular cut of the captured content. Keep the speech and clip
  * identities for lip sync even when that output is mixed without voices. */

@@ -37,6 +37,22 @@ async function checkFile(file: string) {
   return Boolean(info);
 }
 
+function verifiedReader(input: FrozenExportInput): ExportPreparationMediaReader {
+  const assets = new Map(input.media.map((item, index) => [item.assetId, { item, entry: input.candidate.mediaManifest[index]! }]));
+  function get(id: string) {
+    const asset = assets.get(id);
+    if (!asset || asset.entry.assetId !== id) throw new Error('FROZEN_MEDIA_UNAVAILABLE');
+    return asset;
+  }
+  return {
+    getByteLength: async (_root, asset) => get(asset.id).entry.byteLength,
+    read: async (_root, _project, asset) => {
+      const { item } = get(asset.id);
+      return { bytes: await readFrozenMediaBytes(item), mimeType: item.mimeType };
+    },
+  };
+}
+
 /** Only the Main process opens the protected job ticket. Neither a project
  * file nor a command can supply a persisted path, credential or frozen handle. */
 export class ExportQueueStore {
@@ -80,8 +96,8 @@ export class ExportQueueStore {
 
   /** Bounded reuse for a single bulk submission. All the requests have the
    * same authorized root and source revision. Nothing survives the batch. */
-  batchReader(): ExportPreparationMediaReader {
-    const source = this.preparation.mediaReader ?? new MainProjectAssetReader();
+  batchReader(frozen?: FrozenExportInput): ExportPreparationMediaReader {
+    const source = frozen ? verifiedReader(frozen) : this.preparation.mediaReader ?? new MainProjectAssetReader();
     const cache = new Map<string, Awaited<ReturnType<ExportPreparationMediaReader['read']>>>();
     let bytes = 0;
     return {
@@ -100,8 +116,11 @@ export class ExportQueueStore {
   }
 
   async freeze(root: string, original: TrackedProjectSnapshot, request: QueueSubmission, signal: AbortSignal,
-    mediaReader = this.preparation.mediaReader) {
-    const snapshot = { ...original, project: deliveryProject(original.project, request.edition) };
+    mediaReader = this.preparation.mediaReader, dialogueSilence?: ExportPreparationCandidate['dialogueSilence']) {
+    // Keep the same schema order as formal preflight, even when a cut adds
+    // optional fields to a dialogue already carrying a position override.
+    const snapshot = request.edition ? { ...original,
+      project: ProjectSchema.parse(deliveryProject(original.project, request.edition)) } : original;
     await this.ensureRoot();
     if (snapshot.openInstanceId === null) throw new QueuePreparationError('PROJECT_SESSION_CHANGED');
     const files = new NodeExportPreparationFileStore(this.root);
@@ -126,7 +145,7 @@ export class ExportQueueStore {
       }
       signal.throwIfAborted();
       const prepared = await service.prepare({ ...context, selectionId: selected.selectionId, attemptId: request.jobId,
-        project, revision, dirty, cameraMode: request.cameraMode ?? 'static', output: target.output ?? DEFAULT_EXPORT_OUTPUT_CONFIGURATION,
+        project, revision, dirty, dialogueSilence, cameraMode: request.cameraMode ?? 'static', output: target.output ?? DEFAULT_EXPORT_OUTPUT_CONFIGURATION,
         ...(images ? {} : { scope: target.scope, ...(target.gifLoop !== undefined && { gifLoop: target.gifLoop }) }) });
       if (prepared.status !== 'PREPARATION_READY') {
         throw new QueuePreparationError(prepared.status === 'BLOCK' ? prepared.issues[0]!.code : 'PREPARATION_CANCELLED');

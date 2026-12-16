@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { DeliveryOptionsSchema } from './export-delivery';
+import { DeliveryCopySchema, DeliveryOptionsSchema } from './export-delivery';
 import { ExportTargetSchema } from './desktop-export-target';
 import { ExportPreparationCameraModeSchema } from './export-preparation-types';
 import { DesktopLocalProjectPathSchema } from './structured-script-input';
@@ -46,7 +46,8 @@ export const QueuePageSchema = z.strictObject({
 });
 export type QueuePage = z.infer<typeof QueuePageSchema>;
 export const QueueControlSchema = z.union([QueueActionSchema,
-  z.strictObject({ kind: z.literal('accept'), snapshotId: z.uuid(), edition: DeliveryOptionsSchema.optional() }),
+  z.strictObject({ kind: z.literal('accept'), snapshotId: z.uuid(), edition: DeliveryOptionsSchema.optional(),
+    copies: z.array(DeliveryCopySchema).optional() }),
   z.strictObject({ kind: z.literal('reveal'), jobId: z.uuid() }),
 ]);
 export const QueueResponseSchema = z.discriminatedUnion('ok', [

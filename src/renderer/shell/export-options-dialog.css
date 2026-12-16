@@ -34,7 +34,16 @@
 }
 
 .export-options-range label { flex: 1; min-width: 0; }
-.export-options-actions { justify-content: flex-end; }
+.export-options-actions { justify-content: flex-end; flex-wrap: wrap; }
+
+.export-options-dialog .export-cuts > div,
+.export-options-dialog .export-cuts label {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--ui-space-2);
+  align-items: center;
+}
+.export-options-dialog .export-cuts > :is(div, label) { margin-top: var(--ui-space-2); }
 
 .export-options-dialog {
   width: min(72rem, calc(100% - 2rem));

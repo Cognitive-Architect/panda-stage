@@ -79,7 +79,9 @@ it('submits independent deliveries of one revision, sharing one reader and repor
   expect(deliveries[1]).toMatchObject({ reason: 'JOB_ID_CONFLICT' });
   await tick();
   expect(q.store.freeze).toHaveBeenCalledTimes(2);
-  expect(q.store.freeze.mock.calls[1]!.at(-1)).toBe(q.store.freeze.mock.calls[0]!.at(-1));
+  const reader = q.store.freeze.mock.calls[0]!.at(4);
+  expect(reader).toBeDefined();
+  expect(q.store.freeze.mock.calls[1]!.at(4)).toBe(reader);
   q.finish();
   await tick();
   q.finish();

@@ -1,3 +1,4 @@
+import { CopyNames, deliveryProject, type DeliveryCopy, type EditorDelivery } from '../../shared/export-delivery';
 import { exportOutputPreference } from './exportWorkbenchPreferences';
 import { inspectGenesisFiles } from '../features/assets/inspectGenesisFiles';
 import { editorProjectStore } from '../stores/EditorProjectStore';
@@ -25,10 +26,15 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, initial, p
   autoCameraEnabled: boolean;
   onCancel: () => void;
   onOpenCompletion?: () => void;
-  onExport: (preferences: ExportPreferences, png: PngSequenceOptions | undefined, scope: ExportScope, output: ExportOutputConfiguration, enqueue?: boolean) => void;
+  onExport: (preferences: ExportPreferences, png: PngSequenceOptions | undefined, scope: ExportScope, output: ExportOutputConfiguration, enqueue?: EditorDelivery) => void;
 }): React.JSX.Element {
   const dialog = useRef<HTMLDialogElement>(null);
   const [preferences, setPreferences] = useState<ExportPreferences>(initial);
+  const [copies, setCopies] = useState<DeliveryCopy[]>([]);
+  const [subtitleAnchorY, setSubtitleAnchorY] = useState<number>();
+  const edition = useMemo(() => preferences.format === 'mp4' && subtitleAnchorY !== undefined
+    ? { subtitleAnchorY } : undefined, [preferences.format, subtitleAnchorY]);
+  const previewProject = useMemo(() => deliveryProject(project, edition), [project, edition]);
   const [scopeMode, setScopeMode] = useState<ExportScope['kind']>(shot ? initialPreviewRange : 'project');
   const projectDuration = projectDurationMs(project);
   const projectShotStart = (() => {
@@ -180,11 +186,15 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, initial, p
   const codecProblem = codecKey && codecStatus?.key === codecKey ? codecStatus.problem : null;
   const codecPending = Boolean(codecKey && typeof window.pandaStage?.exportPreparation?.probe === 'function' && codecStatus?.key !== codecKey);
 
+  const availableCuts = (Object.keys(CopyNames) as DeliveryCopy[]).filter(cut =>
+    cut !== 'unvoiced' || output.audio);
+  const requested = preferences.format === 'mp4' ? copies.filter(cut => availableCuts.includes(cut)) : [];
+  const batch = requested.length > 0 || Boolean(edition);
   function begin(enqueue = false): void {
     if (!validation.values || codecProblem || codecPending) return;
     const { config, sequence } = validation.values;
     exportOutputPreference.write({ ...output, transparent: webmAlpha });
-    if (enqueue) onExport(preferences, sequence, scope, config, true);
+    if (enqueue || batch) onExport(preferences, sequence, scope, config, { edition, copies: requested });
     else onExport(preferences, sequence, scope, config);
   }
 
@@ -197,7 +207,7 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, initial, p
         <ProductPreviewOverlay
           key={scope.kind === 'shot' ? `shot:${shotId}:${layerId ?? ''}` : 'project'}
           outputLayerId={layerId}
-          project={project} projectRoot={projectRoot} shotId={shotId ?? null}
+          project={previewProject} projectRoot={projectRoot} shotId={shotId ?? null}
           embedded surfaceActive initialRange={scope.kind === 'shot' ? 'shot' : 'project'}
           initialTimeMs={previewClip?.startMs ?? 0} previewClip={previewClip}
           previewGeometry={{ ...output, transparent: alpha }}
@@ -306,6 +316,20 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, initial, p
         {preferences.format === 'webm' && <label className="export-options-alpha"><input type="checkbox" checked={webmAlpha}
           onChange={event => setWebmAlpha(event.target.checked)} />透明底（由媒体工具实测；不支持时请用 PNG 序列）</label>}
       </>}
+      {preferences.format === 'mp4' && <details className="export-cuts">
+        <summary>交付版本{requested.length > 0 ? ` · ${requested.length + 1} 份` : ''}</summary>
+        <div>
+          {availableCuts.map(cut => <label key={cut}>
+            <input type="checkbox" checked={copies.includes(cut)} onChange={event => {
+              setCopies(event.target.checked ? [...copies, cut] : copies.filter(item => item !== cut));
+            }} />另存{CopyNames[cut]}版
+          </label>)}
+        </div>
+        <label><input type="checkbox" checked={subtitleAnchorY !== undefined}
+          onChange={event => setSubtitleAnchorY(event.target.checked ? 0.82 : undefined)} />统一字幕高度</label>
+        {subtitleAnchorY !== undefined && <input aria-label="字幕位置" type="range" min={0} max={100}
+          value={Math.round(100 * subtitleAnchorY)} onChange={event => setSubtitleAnchorY(Number(event.target.value) / 100)} />}
+      </details>}
       {(!alpha || (!png && !gif)) && <details>
         <summary>高级设置</summary>
         {!alpha && <label>底色<input type="color" value={output.background ?? '#000000'}
@@ -327,9 +351,11 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, initial, p
       </div>
       <div className="export-options-actions">
         <Button type="button" onClick={onCancel} variant="secondary">取消</Button>
-        <Button type="button" variant="secondary" disabled={!validation.values || !!codecProblem || codecPending}
-          onClick={() => begin(true)}>加入队列…</Button>
-        <Button type="submit" disabled={!validation.values || !!codecProblem || codecPending}>选择输出位置</Button>
+        {!batch && <Button type="button" variant="secondary" disabled={!validation.values || !!codecProblem || codecPending}
+          onClick={() => begin(true)}>加入队列…</Button>}
+        <Button type="submit" disabled={!validation.values || !!codecProblem || codecPending}>
+          {batch ? `选择位置并排队（${requested.length + 1} 份）` : '选择输出位置'}
+        </Button>
       </div>
     </form>
   </dialog>;
