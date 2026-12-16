@@ -1,4 +1,5 @@
-import { fitExportRectangle } from '../shared/export-output-profile';
+import { fitExportRectangle, type ExportRenderSettings } from '../shared/export-output-profile';
+import type { DirectExportViewport } from '../shared/stage/direct-export-viewport';
 import { observationRegionFits, type ExportObservationRegion } from '../shared/desktop-frame-observation';
 
 export interface ExportSceneLayerCanvas {
@@ -14,35 +15,118 @@ export type ExportStageCaptureStrategy =
   | 'drawn-output-layer'
   | 'stage-composite';
 
+function captureTarget(width: number, height: number, reusable?: HTMLCanvasElement) {
+  const target = reusable ?? document.createElement('canvas');
+  const sameSize = reusable !== undefined && target.width === width && target.height === height;
+  if (!sameSize) {
+    target.width = width;
+    target.height = height;
+  }
+  return { target, reused: sameSize };
+}
+
+/** Owns two private scratch surfaces. Callers finish capture before drawing another frame. */
+export class ExportOutputSurfaces {
+  private resized?: HTMLCanvasElement;
+  private cropped?: HTMLCanvasElement;
+
+  resize(source: HTMLCanvasElement, width: number, height: number, fit?: 'fit' | 'crop', transparent = true, background?: string, cropPosition?: number) {
+    const result = resizeExportOutputCanvas(source, width, height, fit, transparent, background, this.resized, cropPosition);
+    if (result !== source) this.resized = result;
+    return result;
+  }
+
+  composeAlignedRegion(source: HTMLCanvasElement, width: number, height: number,
+    region: ExportObservationRegion, fit: 'fit' | 'crop', transparent: boolean, background?: string, cropPosition?: number) {
+    if (!observationRegionFits(region, width, height) || (source.width === width && source.height === height) ||
+        (region.width === width && region.height === height)) return undefined;
+    const output = fitExportRectangle(source.width, source.height, width, height, fit, cropPosition);
+    // Translation by whole output pixels keeps the original source sampling
+    // grid. Fractional destinations can filter differently at clipped edges
+    // and must retain resize-then-crop.
+    if (![output.x, output.y, output.width, output.height].every(Number.isInteger)) return undefined;
+    const { target, reused } = captureTarget(region.width, region.height, this.cropped);
+    const context = target.getContext('2d');
+    if (!context) throw new Error('Cannot prepare the observation output canvas.');
+    context.imageSmoothingQuality = 'high';
+    if (transparent) {
+      if (reused) context.clearRect(0, 0, region.width, region.height);
+    } else {
+      context.fillStyle = background ?? '#000';
+      context.fillRect(0, 0, region.width, region.height);
+    }
+    context.drawImage(source, output.x - region.x, output.y - region.y, output.width, output.height);
+    this.cropped = target;
+    return target;
+  }
+
+  crop(source: HTMLCanvasElement, region: ExportObservationRegion) {
+    const result = cropExportObservationCanvas(source, region, this.cropped);
+    if (result !== source) this.cropped = result;
+    return result;
+  }
+}
+
+/** The target surface already has the negotiated geometry and pixels. */
+export function composeCapturedExportOutput(
+  source: HTMLCanvasElement,
+  surfaces: ExportOutputSurfaces,
+  config: {
+    authorWidth: number;
+    authorHeight: number;
+    settings?: ExportRenderSettings;
+    observationRegion?: ExportObservationRegion;
+    directOutput?: DirectExportViewport;
+    localizedObservationComposite?: boolean;
+  },
+): HTMLCanvasElement {
+  const { authorWidth, authorHeight, settings, observationRegion, directOutput } = config;
+  const expectedWidth = directOutput?.width ?? authorWidth;
+  const expectedHeight = directOutput?.height ?? authorHeight;
+  if (source.width !== expectedWidth || source.height !== expectedHeight) {
+    throw new Error(`隐藏舞台尺寸错误：${source.width}x${source.height}，应为 ${expectedWidth}x${expectedHeight}。`);
+  }
+  if (directOutput) return source;
+  const width = settings?.width ?? authorWidth;
+  const height = settings?.height ?? authorHeight;
+  if (observationRegion && config.localizedObservationComposite && settings && 'fit' in settings) {
+    const local = surfaces.composeAlignedRegion(source, width, height, observationRegion, settings.fit,
+      settings.transparent, settings.background, settings.cropPosition);
+    if (local) return local;
+  }
+  const output = settings && 'fit' in settings
+    ? surfaces.resize(source, width, height, settings.fit, settings.transparent, settings.background, settings.cropPosition)
+    : surfaces.resize(source, width, height);
+  return observationRegion ? surfaces.crop(output, observationRegion) : output;
+}
+
 /** Rasterize the already-composed project canvas at the frozen output size. */
-export function resizeExportOutputCanvas(source: HTMLCanvasElement, width: number, height: number, fit?: 'fit' | 'crop', transparent = true, background?: string): HTMLCanvasElement {
+export function resizeExportOutputCanvas(source: HTMLCanvasElement, width: number, height: number, fit?: 'fit' | 'crop', transparent = true, background?: string, reusable?: HTMLCanvasElement, cropPosition?: number): HTMLCanvasElement {
   if (source.width === width && source.height === height && (!background || transparent)) return source;
-  const target = document.createElement('canvas');
-  target.width = width;
-  target.height = height;
+  const { target, reused } = captureTarget(width, height, reusable === source ? undefined : reusable);
   const context = target.getContext('2d');
   if (!context) throw new Error('Cannot prepare the export output canvas.');
+  if (reused && transparent) context.clearRect(0, 0, width, height);
   context.imageSmoothingQuality = 'high';
   if (!transparent) {
     context.fillStyle = background ?? '#000';
     context.fillRect(0, 0, width, height);
   }
-  const output = fit ? fitExportRectangle(source.width, source.height, width, height, fit)
+  const output = fit ? fitExportRectangle(source.width, source.height, width, height, fit, cropPosition)
     : { x: 0, y: 0, width, height };
   context.drawImage(source, output.x, output.y, output.width, output.height);
   return target;
 }
 
 /** Extract output pixels without changing scene composition, camera, or scale. */
-export function cropExportObservationCanvas(source: HTMLCanvasElement, region: ExportObservationRegion): HTMLCanvasElement {
+export function cropExportObservationCanvas(source: HTMLCanvasElement, region: ExportObservationRegion, reusable?: HTMLCanvasElement): HTMLCanvasElement {
   if (!observationRegionFits(region, source.width, source.height)) throw new Error('Observation region is outside the composed frame.');
   const { x, y, width, height } = region;
   if (x === 0 && y === 0 && width === source.width && height === source.height) return source;
-  const target = document.createElement('canvas');
-  target.width = width;
-  target.height = height;
+  const { target, reused } = captureTarget(width, height, reusable === source ? undefined : reusable);
   const context = target.getContext('2d');
   if (!context) throw new Error('Cannot prepare the observation output canvas.');
+  if (reused) context.clearRect(0, 0, width, height);
   context.drawImage(source, x, y, width, height, 0, 0, width, height);
   return target;
 }

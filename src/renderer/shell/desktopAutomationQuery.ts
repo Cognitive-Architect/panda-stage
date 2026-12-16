@@ -1,4 +1,7 @@
+import { shotApproval } from '../../domain/services/ShotFinalService';
+import { listShotTakes } from '../../domain/services/ShotTakeService';
 import { DialogueService } from '../../domain/services/DialogueService';
+import { projectShotAssetClosure } from '../../domain/services/ProjectResourceImportPlanner';
 import { exportFrameIndexAtOrAfter } from '../../domain/timeline/frame-grid';
 import { updateSharedSceneDefaultCamera, updateSharedSceneMember } from '../../domain/services/SharedSceneService';
 import { inspectProductionCheck } from '../../domain/scene/productionCheck';
@@ -12,10 +15,11 @@ import { summarizeDesktopLayerVisual } from './desktopAutomationLayerVisual';
 import { listDesktopGraphics, queryDesktopGraphicNodes } from './desktopAutomationGraphic';
 import { CharacterEndEffectorLockService } from '../../domain/services/CharacterEndEffectorLockService';
 import { CharacterVectorSkinService } from '../../domain/services/CharacterVectorSkinService';
-import { evaluateShotAtTime } from '../../domain/evaluate-shot-at-time';
+import { evaluatePreparedShotObjectAtTime } from '../../domain/evaluate-shot-at-time';
+import { prepareShotCached } from '../../domain/prepared-shot';
 import { resolveCharacterArmChains, resolveCharacterPartVisualSource, resolveExpressionVisualSource, type Character } from '../../domain/models/character';
 import type { Asset } from '../../domain/models/asset';
-import { scanAssetReferences, scanCharacterReferences } from '../../domain/validators/referenceScanner';
+import { indexProjectAssetReferences, scanAssetReferences, scanCharacterReferences } from '../../domain/validators/referenceScanner';
 import { sameAnimationTarget } from '../../domain/models/animationCore';
 import { DEFAULT_EXPORT_PREFERENCES } from '../../domain/models/exportPreferences';
 import { createProductionCastingSearch } from '../../domain/scene/productionCastingCandidates';
@@ -26,7 +30,8 @@ import { editorProjectStore, type EditorProjectSnapshot } from '../stores/Editor
 import { isDesktopAutomationPaused } from './desktopAutomationPause';
 import { shotStore } from '../stores/shotStore';
 
-type QueryTarget = Extract<DesktopAutomationRendererRequest['command'], { name: 'query' }>['target'];
+type QueryCommand = Extract<DesktopAutomationRendererRequest['command'], { name: 'query' }>;
+type QueryTarget = QueryCommand['target'];
 
 // Holds exact encodings of returned pages only, never a Project or History.
 const productionContextPages = new Map<string, {
@@ -44,6 +49,13 @@ function incrementalProductionContext(input: {
   const base = previous?.scope === input.scope && previous.revision <= input.revision
     && now - previous.at < CONTEXT_PAGE_TTL_MS ? previous : undefined;
   const encoded = Object.fromEntries(Object.entries(input.sections).map(([key, page]) => [key, JSON.stringify(page)]));
+  // Re-reading the exact same bounded page must not spend another cache slot.
+  // This lets a live sparse subscriber keep an acknowledged base during idle polls.
+  if (base?.revision === input.revision && Object.keys(encoded).length === Object.keys(base.sections).length &&
+      Object.keys(encoded).every(key => encoded[key] === base.sections[key])) {
+    return { contextMode: 'delta', contextToken: input.since, baseRevision: base.revision,
+      baseContextToken: input.since, sections: {} };
+  }
   let contextToken: string | null = null;
   if (input.scope.length + Object.values(encoded).reduce((sum, page) => sum + page.length, 0) <= MAX_CONTEXT_PAGE_CHARS) {
     for (const [id, page] of productionContextPages) {
@@ -190,9 +202,17 @@ function queryCharacter(character: Character, input: Extract<QueryTarget, { kind
 }
 
 /** Read the live formal snapshot; a requested target never changes editor navigation. */
-export function queryDesktopProject(sessionId: string, target: QueryTarget): DesktopAutomationResult {
+export function queryDesktopProject(sessionId: string, target: QueryTarget, guard?: QueryCommand['snapshot']): DesktopAutomationResult {
   const snapshot = editorProjectStore.getSnapshot();
   const instanceId = editorProjectStore.getProjectInstanceId();
+  if (guard) {
+    if (guard.sessionId !== sessionId || !snapshot || guard.projectId !== snapshot.project.id || guard.instanceId !== instanceId) {
+      return { ok: false, code: 'STALE_SESSION', message: 'The selected Project instance is no longer active.' };
+    }
+    if (guard.revision !== undefined && guard.revision !== snapshot.revision) {
+      return { ok: false, code: 'REVISION_CONFLICT', message: 'The selected Project snapshot has changed.' };
+    }
+  }
   if (!snapshot || instanceId === null) {
     return target.kind === 'project' ? { ok: true, data: { sessionId, project: null, paused: isDesktopAutomationPaused() } }
       : { ok: false, code: 'NO_PROJECT', message: 'Open a Project before querying its contents.' };
@@ -302,7 +322,7 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
           ? { ...need, casting: casting(need) } : need) });
     }
     case 'production-context': {
-      const { shots, characters, assets, layers, dialogues, events } = target.sections ?? { shots: {} };
+      const { shots, characters, assets, assetReferences, layers, dialogues, events } = target.sections ?? { shots: {} };
       const reads = [
         ...(shots ? [{ key: 'shots', target: { limit: 10, ...shots, kind: 'shots' as const } }] : []),
         ...(characters ? [{ key: 'characters', target: { limit: 10, ...characters, kind: 'characters' as const } }] : []),
@@ -311,7 +331,7 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
         ...(dialogues ? [{ key: 'dialogues', target: { limit: 10, ...dialogues, kind: 'dialogues' as const } }] : []),
         ...(events ? [{ key: 'events', target: { limit: 10, ...events, kind: 'timeline-events' as const } }] : []),
       ];
-      const sections = Object.fromEntries(reads.map(({ key, target: part }) => {
+      const sections: Record<string, unknown> = Object.fromEntries(reads.map(({ key, target: part }) => {
         const result = readSnapshot(sessionId, snapshot, instanceId, part);
         if (!result.ok) return [key, result];
         const { items, offset, total, nextOffset, shotId, timeDomain } = result.data;
@@ -319,10 +339,40 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
           ...(shotId === undefined ? {} : { shotId }), ...(timeDomain === undefined ? {} : { timeDomain }),
         }];
       }));
+      if (assetReferences) {
+        const assetIds = new Set(project.assets.map(({ id }) => id));
+        const requested = assetReferences.assetIds;
+        const indexed = requested.filter(id => assetIds.has(id)).length > 1
+          ? indexProjectAssetReferences(project) : undefined;
+        sections.assetReferences = {
+          ok: true,
+          ...(assetReferences.impactShotIds ? {
+            impactScope: 'whole-shot-resource-closure',
+            mediaFilesChecked: false,
+            visualFramesChecked: false,
+            impacts: assetReferences.impactShotIds.map(shotId => {
+              const closure = projectShotAssetClosure(project, shotId);
+              if (!closure) return { ok: false, code: 'NOT_FOUND', shotId };
+              return { ok: true, shotId, assetIds: requested.filter(assetId => closure.assetIds.has(assetId)),
+                complete: closure.issueCount === 0, issueCount: closure.issueCount };
+            }),
+          } : {}),
+          items: requested.map(assetId => {
+            if (!assetIds.has(assetId)) {
+              return { ok: false, assetId, code: 'NOT_FOUND', message: 'Asset not found in this Project.' };
+            }
+            const references = indexed ? indexed.get(assetId) ?? [] : scanAssetReferences(project, assetId);
+            return { ok: true, assetId, referenced: references.length > 0, referenceCount: references.length,
+              ...projectPage(references, { limit: 5, ...assetReferences },
+                ref => `${ref.kind} ${ref.label} ${ref.path}`, ref => ref),
+            };
+          }),
+        };
+      }
       return ok({ project: { id: project.id, name: project.name, fps: project.fps, width: project.width, height: project.height,
         shotCount: project.shots.length, assetCount: project.assets.length, characterCount: project.characters.length },
       ...(target.incremental ? incrementalProductionContext({
-        scope: JSON.stringify({ ...identity.session, reads }), revision, since: target.incremental.since, sections,
+        scope: JSON.stringify({ ...identity.session, reads, assetReferences }), revision, since: target.incremental.since, sections,
       }) : { contextMode: 'snapshot', sections }) });
     }
     case 'subtitle-styles': return ok(projectPage(project.subtitleStyles, target, style => style.name, style => style));
@@ -382,7 +432,11 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
         ({ id, name, includeNonDialogueAudio, snapshot }) => ({ id, name, includeNonDialogueAudio,
           durationMs: snapshot.durationMs, layerCount: snapshot.layers.length, audioClipCount: snapshot.audioClips.length })));
     case 'shots':
-      return ok(page(project.shots.map(({ id, name, durationMs }, index) => ({ id, name, durationMs, index })), target));
+      return ok(page(project.shots.map(({ id, name, durationMs }, index) => ({
+        id, name, durationMs, index,
+        ...(project.shotTakes && { takes: listShotTakes(project, id) }),
+        ...(project.shotFinals && { approval: shotApproval(project, id) }),
+      })), target));
     case 'assets': {
       const assets = project.assets.filter(asset =>
         (target.assetKind === undefined || asset.kind === target.assetKind) &&
@@ -448,6 +502,8 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
   if (!shot) return { ok: false, code: 'NOT_FOUND', message: 'Shot not found in this Project.' };
   if (target.kind === 'shot') {
     return ok({ shot: { id: shot.id, name: shot.name, durationMs: shot.durationMs,
+      ...(project.shotTakes && { takes: listShotTakes(project, shot.id) }),
+      ...(project.shotFinals && { approval: shotApproval(project, shot.id) }),
       backgroundLayerId: shot.backgroundLayerId, layerCount: shot.layers.length,
       dialogueCount: shot.dialogues.length, timelineEventCount: shot.timelineEvents.length,
       audioClipCount: shot.audioClips.length, cameraMode: shot.camera?.mode ?? 'static',
@@ -566,12 +622,11 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
       animationFirstFrame: layer.animationFirstFrame, animationSourceRange: layer.animationSourceRange } : {}) };
   if (target.timeMs === undefined) return ok({ shotId: shot.id, object });
   try {
-    const evaluatedShot = evaluateShotAtTime(shot, target.timeMs, project);
-    const evaluatedLayer = evaluatedShot.layers.find(entry => entry.id === id);
-    if (!evaluatedLayer) return { ok: false, code: 'NOT_FOUND', message: 'Object not found in the evaluated Shot.' };
+    const evaluated = evaluatePreparedShotObjectAtTime(prepareShotCached(project, shot), id, target.timeMs);
+    if (!evaluated) return { ok: false, code: 'NOT_FOUND', message: 'Object not found in the evaluated Shot.' };
     const { x, y, scaleX, scaleY, rotationDeg, flipX, opacity, visible, currentExpressionId, characterBonePose,
-      effectiveCameraSpace, assetId } = evaluatedLayer;
-    const timeMs = evaluatedShot.timeMs;
+      effectiveCameraSpace, assetId } = evaluated.layer;
+    const { timeMs } = evaluated;
     return ok({ shotId: shot.id, object: { ...object, timeDomain: 'shot-local', timeMs,
       evaluated: { x, y, scaleX, scaleY, rotationDeg, flipX, opacity, visible, currentExpressionId, assetId,
         ...(characterBonePose ? { characterBonePose } : {}), cameraSpace: effectiveCameraSpace ?? 'world' } },

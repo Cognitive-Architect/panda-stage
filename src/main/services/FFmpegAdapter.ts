@@ -1,11 +1,14 @@
-import { tmpdir } from 'node:os';
+import type { ReviewWork } from '../../shared/export-review';
+import { processDelivery } from './delivery-review';
+import { availableParallelism, tmpdir } from 'node:os';
 import { configureFormalOutput, type ExportOutputConfiguration, type ExportVideoFormat } from '../../shared/export-output-profile';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
+import { MAX_RAW_EXPORT_FRAME_BYTES } from '../../shared/export-types';
 import { encodeRgbaPng } from './sprite-sheet-atlas';
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { access, mkdtemp, readdir, rename, rm, stat } from 'node:fs/promises';
+import { access, mkdtemp, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -34,9 +37,13 @@ import {
 } from './fla-native-video-probe';
 
 import { MAX_MOUTH_POSE_ANALYSIS_MS, MOUTH_POSE_SAMPLE_RATE } from '../../shared/mouth-pose-analysis-api';
+import { MAX_EXPORT_SEGMENTS } from './export-cache-budget';
 
 const FRAME_FILE_PATTERN = /^frame_(\d{6,})\.png$/;
 const MAX_CAPTURED_OUTPUT_CHARS = 256_000;
+
+const HARDWARE_H264_ENCODERS = ['h264_nvenc', 'h264_qsv', 'h264_amf'] as const;
+type HardwareH264Encoder = typeof HARDWARE_H264_ENCODERS[number];
 
 export type FFmpegErrorCode =
   | 'EXECUTABLE_NOT_FOUND'
@@ -62,6 +69,7 @@ export interface ProcessRunOptions {
   cwd?: string;
   signal?: AbortSignal;
   input?: Readable;
+  packetTable?: boolean;
 }
 
 export interface ProcessRunner {
@@ -149,11 +157,11 @@ export interface FFmpegAdapterOptions {
   runner?: ProcessRunner;
 }
 
-function appendBounded(current: string, chunk: Buffer | string): string {
+function appendBounded(current: string, chunk: Buffer | string, limit = MAX_CAPTURED_OUTPUT_CHARS): string {
   const combined = `${current}${chunk.toString()}`;
-  return combined.length <= MAX_CAPTURED_OUTPUT_CHARS
+  return combined.length <= limit
     ? combined
-    : combined.slice(-MAX_CAPTURED_OUTPUT_CHARS);
+    : combined.slice(-limit);
 }
 
 export class NodeProcessRunner implements ProcessRunner {
@@ -224,7 +232,8 @@ export class NodeProcessRunner implements ProcessRunner {
         });
       }
       child.stdout!.on('data', (chunk: Buffer) => {
-        stdout = appendBounded(stdout, chunk);
+        // Only the joined-track CSV needs up to 46,080 short rows.
+        stdout = appendBounded(stdout, chunk, options.packetTable ? 2 * 1024 * 1024 : MAX_CAPTURED_OUTPUT_CHARS);
       });
       child.stderr!.on('data', (chunk: Buffer) => {
         stderr = appendBounded(stderr, chunk);
@@ -278,9 +287,14 @@ function createTemporaryOutputPath(outputPath: string): string {
 }
 
 export class FFmpegAdapter {
+  processDelivery(work: ReviewWork, output: string, signal: AbortSignal) {
+    return processDelivery(args => this.runProcess(this.ffmpegPath, args, { signal }), work, output);
+  }
+
   readonly ffmpegPath: string;
   readonly ffprobePath: string;
   private readonly runner: ProcessRunner;
+  private validatedSegmentEncoder?: string;
 
   constructor(options: FFmpegAdapterOptions = {}) {
     this.ffmpegPath = executableFromEnvironment(
@@ -308,6 +322,16 @@ export class FFmpegAdapter {
       active: this.runner.getActiveProcesses?.() ?? [],
       totalStarted: this.runner.getTotalProcessesStarted?.() ?? 0,
     };
+  }
+
+  async getResumeEncoderIdentity(): Promise<string | undefined> {
+    // Limit disk reuse to a concrete installed executable, never an
+    // ambiguous PATH lookup. File replacement selects a fresh checkpoint.
+    if (!path.isAbsolute(this.ffmpegPath)) return undefined;
+    const executable = await stat(this.ffmpegPath, { bigint: true }).catch(() => undefined);
+    if (!executable?.isFile()) return undefined;
+    return JSON.stringify(['software-encoder-v1', this.ffmpegPath, executable.dev.toString(),
+      executable.ino.toString(), executable.size.toString(), executable.mtimeNs.toString(), executable.ctimeNs.toString()]);
   }
 
   async getVersion(signal?: AbortSignal): Promise<string> {
@@ -671,6 +695,18 @@ export class FFmpegAdapter {
     };
   }
 
+  /** Both inputs have been verified and belong to the current private job. */
+  async attachVerifiedSoundtrack(video: string, source: string, output: string, signal: AbortSignal): Promise<void> {
+    signal.throwIfAborted();
+    await this.assertOverwriteAllowed(output, false);
+    const args = ['-v', 'error', '-xerror', '-n', '-protocol_whitelist', 'file', '-i', video,
+      '-protocol_whitelist', 'file', '-i', source, '-map', '0:v:0', '-map', '1:a:0', '-c', 'copy',
+      '-movflags', '+faststart', output];
+    const result = await this.runProcess(this.ffmpegPath, args, { signal });
+    signal.throwIfAborted();
+    if (result.code !== 0 || result.stderr.trim()) throw new Error('Could not attach the retained MP4 soundtrack.');
+  }
+
   async muxAudioMix(
     rawRequest: MuxAudioMixRequest,
     signal?: AbortSignal,
@@ -1027,6 +1063,10 @@ export class FFmpegAdapter {
     const args = [
       '-v',
       'error',
+      // Count decoded frames on both retained tracks and final outputs.
+      // Bound the decoder's parallelism instead of trusting container counts.
+      '-threads:v',
+      String(Math.min(4, availableParallelism())),
       '-count_frames',
       '-show_streams',
       '-show_format',
@@ -1433,20 +1473,217 @@ export class FFmpegAdapter {
     return digest;
   }
 
+  /** Try a real encode and decode at the requested dimensions, not an encoder-list guess. */
+  async probeRawH264Encoder(
+    preference: string,
+    jobDirectory: string,
+    request: { width: number; height: number; fps: number; videoBitrateKbps: number },
+    signal: AbortSignal,
+  ): Promise<HardwareH264Encoder | undefined> {
+    const choices = preference === 'auto' ? HARDWARE_H264_ENCODERS : HARDWARE_H264_ENCODERS.filter(item => item === preference);
+    for (const encoder of choices) {
+      signal.throwIfAborted();
+      const temporaryPath = path.join(jobDirectory, 'hardware-check-' + randomUUID() + '.mp4');
+      const probeSignal = AbortSignal.any([signal, AbortSignal.timeout(2_500)]);
+      try {
+        const { width, height, fps, videoBitrateKbps } = request;
+        const result = await this.runProcess(this.ffmpegPath, [
+          '-nostdin', '-n', '-loglevel', 'error', '-f', 'lavfi',
+          '-i', `testsrc2=size=${width}x${height}:rate=${fps}`, '-frames:v', '1', '-an',
+          '-c:v', encoder, '-b:v', videoBitrateKbps + 'k', '-pix_fmt', 'yuv420p', temporaryPath,
+        ], { signal: probeSignal });
+        if (result.code !== 0 || probeSignal.aborted) continue;
+        const info = await this.probeVideo(temporaryPath, probeSignal);
+        if (probeSignal.aborted || info.codecName !== 'h264' || info.pixelFormat !== 'yuv420p' ||
+            info.width !== width || info.height !== height || info.fps !== fps || info.frameCount !== 1 ||
+            info.hasAudio) continue;
+        // Use FFmpeg's real decoder and hash its raw output, not the compressed
+        // packet or ffprobe metadata. One frame keeps probe output bounded.
+        const decoded = await this.runProcess(this.ffmpegPath, [
+          '-nostdin', '-v', 'error', '-xerror', '-i', temporaryPath, '-map', '0:v:0',
+          '-frames:v', '1', '-c:v', 'rawvideo', '-threads:v', '1', '-pix_fmt', 'yuv420p',
+          '-f', 'framemd5', 'pipe:1',
+        ], { signal: probeSignal });
+        const lines = decoded.stdout.trim().split(/\r?\n/u);
+        const frames = lines.filter(line => line !== '' && !line.startsWith('#'));
+        const expectedBytes = width * height * 3 / 2;
+        const fields = frames[0]?.split(',').map(field => field.trim());
+        if (!probeSignal.aborted && decoded.code === 0 && lines.includes('#dimensions 0: ' + width + 'x' + height) &&
+            frames.length === 1 && fields?.length === 6 && fields[0] === '0' &&
+            fields[4] === String(expectedBytes) && /^[a-f0-9]{32}$/u.test(fields[5] ?? '')) return encoder;
+      } catch {
+        signal.throwIfAborted();
+      } finally {
+        await rm(temporaryPath, { force: true }).catch(() => undefined);
+      }
+    }
+    signal.throwIfAborted();
+    return undefined;
+  }
+
+  async encodeRawVideoStream(request: {
+    outputPath: string; fps: number; frameCount: number; width: number; height: number;
+    quality?: 'standard' | 'high' | 'compact'; videoBitrateKbps?: number; h264Encoder?: HardwareH264Encoder;
+  }, input: Readable, signal?: AbortSignal): Promise<void> {
+    const { width, height, ...encoding } = request;
+    if (![width, height].every(size => Number.isInteger(size) && size >= 2 && size % 2 === 0) ||
+        width * height * 4 > MAX_RAW_EXPORT_FRAME_BYTES) throw new Error('Unsupported RGBA video frame dimensions.');
+    return this.encodeVideoStream(encoding, input, signal, { width, height });
+  }
+
   /** Encode an already ordered, backpressured PNG stream into a task-owned staging file. */
   async encodePngStream(request: {
     outputPath: string; fps: number; frameCount: number; quality?: 'standard' | 'high' | 'compact'; webmAlpha?: true; videoBitrateKbps?: number;
   }, input: Readable, signal?: AbortSignal): Promise<void> {
+    return this.encodeVideoStream(request, input, signal);
+  }
+
+  async encodeIndependentMp4Segment(request: {
+    outputPath: string; fps: number; frameCount: number; quality?: 'standard' | 'high' | 'compact';
+    rawVideo?: { width: number; height: number };
+    reordered?: boolean;
+  }, input: Readable, signal: AbortSignal): Promise<void> {
+    if (![8, 12, 15, 24, 25, 30, 48, 50, 60].includes(request.fps) || request.frameCount < 1 || request.frameCount > request.fps * 2 ||
+        !/^segment-[0-9]{3}\.mp4$/u.test(path.basename(request.outputPath))) {
+      throw new Error('Invalid independent video segment.');
+    }
+    const { rawVideo, ...encoding } = request;
+    const segment = { ...encoding, independent: true as const };
+    return rawVideo
+      ? this.encodeRawVideoStream({ ...segment, ...rawVideo }, input, signal)
+      : this.encodeVideoStream(segment, input, signal);
+  }
+
+  async inspectIndependentMp4(file: string, expected: {
+    fps: number; width: number; height: number; frameCount: number; keyFrames: readonly number[];
+    reordered?: boolean;
+  }, signal: AbortSignal): Promise<string> {
+    const input = ['-v', 'error', '-protocol_whitelist', 'file', '-enable_drefs', '0', '-f', 'mov'];
+    const single = expected.keyFrames.length === 1;
+    const stream = await this.runProcess(this.ffprobePath, [...input, '-show_data_hash', 'sha256',
+      '-show_entries', 'stream=codec_type,codec_name,codec_tag_string,profile,level,pix_fmt,width,height,time_base,start_pts,duration_ts,extradata_hash,field_order,color_space,color_transfer,color_primaries,color_range' +
+        (single ? ':packet=pts,dts,duration,flags' : ''),
+      '-of', 'json', file], { signal });
+    signal.throwIfAborted();
+    if (stream.code !== 0 || stream.stderr.trim()) throw new Error('Cannot inspect independent MP4 track.');
+    const parsed = JSON.parse(stream.stdout) as { streams?: Array<Record<string, string | number>>;
+      packets?: Array<{ pts: number; dts: number; duration: number; flags: string }> };
+    const row = parsed.streams?.[0];
+    if (parsed.streams?.length !== 1 || !row || row.codec_type !== 'video' || row.codec_name !== 'h264' ||
+        row.codec_tag_string !== 'avc1' || row.pix_fmt !== 'yuv420p' || row.width !== expected.width ||
+        row.height !== expected.height || row.time_base !== '1/' + expected.fps * 1000 || row.start_pts !== 0 ||
+        row.duration_ts !== expected.frameCount * 1000 || typeof row.extradata_hash !== 'string' ||
+        !/^SHA256:[\da-f]{64}$/iu.test(row.extradata_hash)) {
+      throw new Error('Independent MP4 stream configuration or duration did not match.');
+    }
+    // A short segment fits in one JSON response. Use compact CSV for the
+    // joined track so a long packet list stays within the process budget.
+    let packets = parsed.packets;
+    if (!single) {
+      const packetProbe = await this.runProcess(this.ffprobePath, [...input, '-select_streams', 'v:0',
+        '-show_entries', 'packet=pts,dts,duration,flags', '-of', 'csv=p=0', file], { signal, packetTable: true });
+      signal.throwIfAborted();
+      if (packetProbe.code !== 0 || packetProbe.stderr.trim()) throw new Error('Cannot inspect joined MP4 packets.');
+      packets = packetProbe.stdout.trim().split(/\r?\n/u).map(line => {
+        const [pts, dts, duration, flags] = line.split(',');
+        return { pts: Number(pts || NaN), dts: Number(dts || NaN), duration: Number(duration), flags: flags ?? '' };
+      });
+    }
+    const seen = new Set<number>();
+    let cut = 0;
+    if (!packets || packets.length !== expected.frameCount || packets.some(({ pts, dts, duration, flags }, index) => {
+      if (index === expected.keyFrames[cut + 1]) cut++;
+      const start = expected.keyFrames[cut]!;
+      const end = expected.keyFrames[cut + 1] ?? expected.frameCount;
+      const slot = pts / 1000;
+      // B frames may permute presentation order *inside* a closed GOP.
+      // Require every slot exactly once, a continuous decode clock and
+      // a key packet at the exact first presentation time of each cut.
+      if (!Number.isInteger(slot) || slot < start || slot >= end || seen.has(slot) ||
+          dts !== (index - (expected.reordered ? 2 : 0)) * 1000 || duration !== 1000 ||
+          (!expected.reordered && slot !== index) || (index === start && (slot !== start || !flags.startsWith('K')))) return true;
+      seen.add(slot);
+      return false;
+    })) throw new Error('Independent MP4 packet clock or key boundaries did not match.');
+    if (single) {
+      const first = await this.runProcess(this.ffmpegPath, ['-hide_banner', '-loglevel', 'info', '-xerror',
+        '-protocol_whitelist', 'file', '-enable_drefs', '0', '-f', 'mov', '-i', file,
+        '-map', '0:v:0', '-frames:v', '1', '-an', '-c:v', 'copy', '-bsf:v', 'trace_headers', '-f', 'null', '-'], { signal });
+      signal.throwIfAborted();
+      // A generic key flag is not evidence of an H.264 IDR. Check the
+      // bitstream parser's reports for the first VCL packet (NAL type 5).
+      const packet = first.stderr.slice(first.stderr.indexOf('Packet:'));
+      const vcl = [...packet.matchAll(/\bnal_unit_type\s+[01]+\s*=\s*([1-5])\s*$/gmu)];
+      if (first.code !== 0 || !packet.startsWith('Packet:') || !vcl.length || vcl.some(match => match[1] !== '5')) {
+        throw new Error('Independent video segment did not begin with a verified H.264 IDR.');
+      }
+    }
+    const signature = { ...row };
+    delete signature.duration_ts;
+    return JSON.stringify(Object.entries(signature).sort(([left], [right]) => left.localeCompare(right)));
+  }
+
+  async joinIndependentMp4Segments(request: {
+    directory: string; outputPath: string; names: readonly string[]; frameCounts: readonly number[]; fps: number;
+  }, signal: AbortSignal): Promise<void> {
+    if (request.names.length < 2 || request.names.length > MAX_EXPORT_SEGMENTS ||
+        request.frameCounts.length !== request.names.length ||
+        request.frameCounts.some(n => !Number.isSafeInteger(n) || n <= 0 || n > request.fps * 2) ||
+        request.names.some((name, index) => name !== 'segment-' + String(index).padStart(3, '0') + '.mp4')) {
+      throw new Error('Invalid closed segment order.');
+    }
+    const directory = path.resolve(request.directory);
+    const outputPath = path.resolve(request.outputPath);
+    const listName = 'segments.ffconcat';
+    const list = path.join(directory, listName);
+    // Round the cumulative CFR clock, not each shot independently. The
+    // concat demuxer uses microseconds, including at fractional shot cuts.
+    let frames = 0;
+    let previousUs = 0;
+    const lines = ['ffconcat version 1.0'];
+    request.names.forEach((name, index) => {
+      lines.push(`file '${name}'`);
+      frames += request.frameCounts[index]!;
+      const endUs = Math.round(frames * 1_000_000 / request.fps);
+      if (index + 1 < request.names.length) lines.push('duration ' + ((endUs - previousUs) / 1_000_000).toFixed(6));
+      previousUs = endUs;
+    });
+    await writeFile(list, lines.join('\n') + '\n', { flag: 'wx' });
+    signal.throwIfAborted();
+    await this.assertOverwriteAllowed(outputPath, false);
+    // The bundled legacy concat demuxer resolves entries using only '/', so
+    // a backslash-form absolute list silently resolves them in the app's cwd.
+    const args = ['-v', 'error', '-xerror', '-n', '-protocol_whitelist', 'file', '-f', 'concat', '-safe', '1',
+      '-auto_convert', '0', '-i', listName, '-map', '0:v:0', '-an', '-c:v', 'copy',
+      '-video_track_timescale', String(request.fps * 1000), '-movflags', '+faststart', outputPath];
+    const result = await this.runProcess(this.ffmpegPath, args, { signal, cwd: directory });
+    signal.throwIfAborted();
+    if (result.code !== 0 || result.stderr.trim()) throw new Error('Could not join independent MP4 segments.');
+  }
+
+  private async encodeVideoStream(request: {
+    outputPath: string; fps: number; frameCount: number; quality?: 'standard' | 'high' | 'compact'; webmAlpha?: true; h264Encoder?: HardwareH264Encoder; videoBitrateKbps?: number; independent?: true;
+  }, input: Readable, signal?: AbortSignal, rawVideo?: { width: number; height: number }): Promise<void> {
     const outputPath = path.resolve(request.outputPath);
     const extension = path.extname(outputPath).toLowerCase();
+    if (request.h264Encoder && (extension !== '.mp4' || !rawVideo ||
+        !HARDWARE_H264_ENCODERS.includes(request.h264Encoder) || request.videoBitrateKbps === undefined)) {
+      throw new Error('Hardware H.264 requires an explicit bitrate and MP4 RGBA input.');
+    }
     if (extension !== '.mp4' && extension !== '.webm') throw new Error('视频流式编码仅支持 MP4 和 WebM。');
     await this.assertOutputWritable(outputPath);
     await this.assertOverwriteAllowed(outputPath, false);
     if (extension === '.webm') await this.validateWebmExecutable('libvpx-vp9', signal);
-    else await this.validateExecutable(signal);
+    else if (request.independent) {
+      const identity = await this.getResumeEncoderIdentity();
+      if (!identity || identity !== this.validatedSegmentEncoder) {
+        await this.validateExecutable(signal);
+        this.validatedSegmentEncoder = identity;
+      }
+    } else if (!request.h264Encoder) await this.validateExecutable(signal);
     if (signal?.aborted) throw this.cancelledError(this.ffmpegPath, [], null, 'SIGTERM');
     const args = this.buildEncodeArguments({
-      ...request, outputPath, overwrite: false, framesDirectory: '', inputPipe: true,
+      ...request, outputPath, overwrite: false, framesDirectory: '', inputPipe: true, rawVideo,
     });
     const result = await this.runProcess(this.ffmpegPath, args, { input, signal });
     if (signal?.aborted) throw this.cancelledError(this.ffmpegPath, args, result.code, result.signal, result.stderr);
@@ -1463,9 +1700,13 @@ export class FFmpegAdapter {
     frameCount: number;
     gifLoop?: boolean;
     inputPipe?: boolean;
+    rawVideo?: { width: number; height: number };
     videoBitrateKbps?: number;
     webmAlpha?: true;
+    h264Encoder?: HardwareH264Encoder;
     quality?: 'standard' | 'high' | 'compact';
+    independent?: true;
+    reordered?: boolean;
   }, palettePath?: string): readonly string[] {
     const webm = path.extname(request.outputPath).toLowerCase() === '.webm';
     const input = [
@@ -1475,7 +1716,9 @@ export class FFmpegAdapter {
       'info',
       '-framerate',
       String(request.fps),
-      ...(request.inputPipe
+      ...(request.rawVideo
+        ? ['-f', 'rawvideo', '-pixel_format', 'rgba', '-video_size', `${request.rawVideo.width}x${request.rawVideo.height}`, '-i', 'pipe:0']
+        : request.inputPipe
         ? ['-f', 'image2pipe', '-c:v', 'png', '-i', 'pipe:0']
         : ['-start_number', '0', '-i', path.join(request.framesDirectory, 'frame_%06d.png')]),
     ];
@@ -1500,7 +1743,7 @@ export class FFmpegAdapter {
       ...input,
       ...output,
       '-c:v',
-      webm ? 'libvpx-vp9' : 'libx264',
+      webm ? 'libvpx-vp9' : request.h264Encoder ?? 'libx264',
       ...(request.videoBitrateKbps !== undefined ? ['-b:v', String(request.videoBitrateKbps) + 'k'] : request.quality ? ['-crf', String(webm
         ? { high: 22, standard: 31, compact: 39 }[request.quality]
         : { high: 17, standard: 23, compact: 30 }[request.quality]),
@@ -1510,6 +1753,8 @@ export class FFmpegAdapter {
       ...(request.webmAlpha ? ['-auto-alt-ref', '0'] : []),
       '-r',
       String(request.fps),
+      ...(request.independent ? ['-g', String(request.fps * 2), '-bf', request.reordered ? '3' : '0',
+        '-x264-params', 'open-gop=0:scenecut=0', '-video_track_timescale', String(request.fps * 1000)] : []),
       ...(webm ? [] : ['-movflags', '+faststart']),
       request.outputPath,
     ];

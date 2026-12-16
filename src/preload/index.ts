@@ -15,6 +15,7 @@
 
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import { ProjectSchema } from '../domain';
+import { AssetCanvasImageSourceChangesSchema, type AssetCanvasImageSourceChanges } from '../shared/asset-canvas-image-api';
 import { IPC_CHANNELS } from '../shared/ipc/channels';
 import {
   AssetImportProjectRequestSchema,
@@ -101,6 +102,7 @@ const pandaStageApi = {
     createAt: invokeContract(projectInvoke.createAt),
     open: invokeContract(projectInvoke.open),
     save: invokeContract(projectInvoke.save),
+    saveTracked: invokeContract(projectInvoke.save),
     saveTemplate: invokeContract(projectInvoke.saveTemplate),
     saveCopy: invokeContract(projectInvoke.saveCopy),
     inspectTemplate: invokeContract(projectInvoke.inspectTemplate),
@@ -148,6 +150,9 @@ const pandaStageApi = {
     deleteBatch: invokeContract(assetsInvoke.removeBatch),
     readThumbnail: invokeContract(assetsInvoke.readThumbnail),
     readCanvasImage: invokeContract(assetsInvoke.readCanvasImage),
+    onCanvasImageSourceChanges: (callback: (changes: AssetCanvasImageSourceChanges) => void) =>
+      subscribeStrict(IPC_CHANNELS.ASSET_CANVAS_IMAGE_SOURCE_CHANGES,
+        raw => AssetCanvasImageSourceChangesSchema.parse(raw), callback),
     readAudio: invokeContract(assetsInvoke.readAudio),
     analyzeMouthPoses: invokeContract(assetsInvoke.analyzeMouthPoses),
     /** Fire-and-forget: the channel answers with nothing. */
@@ -175,6 +180,7 @@ const pandaStageApi = {
   autosave: {
     track: invokeContract(recoveryInvoke.autosaveTrack),
     update: invokeContract(recoveryInvoke.autosaveUpdate),
+    updateShots: invokeContract(recoveryInvoke.autosaveUpdateShots),
     stop: (projectRoot: string) => invokeContract(recoveryInvoke.autosaveStop)({ projectRoot }),
     onError: (callback: (error: RecoveryError) => void): Unsubscribe =>
       subscribeStrict(IPC_CHANNELS.AUTOSAVE_ERROR, AutosaveErrorEventSchema.parse, callback),
@@ -206,6 +212,8 @@ const pandaStageApi = {
       subscribeStrict(IPC_CHANNELS.EXPORT_JOB_UPDATE, ExportJobUpdateSchema.parse, callback),
   },
   exportPreparation: {
+    resources: invokeContract(exportPreparationInvoke.resources),
+    queue: invokeContract(exportPreparationInvoke.queue),
     probe: invokeContract(exportPreparationInvoke.probe),
     selectOutput: invokeContract(exportPreparationInvoke.selectOutput),
     prepare: async (rawRequest: Parameters<typeof prepareExport>[0]) => {

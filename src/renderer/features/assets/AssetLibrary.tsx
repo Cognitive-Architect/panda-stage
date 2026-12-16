@@ -18,6 +18,7 @@ import {
 import * as Menu from '@radix-ui/react-dropdown-menu';
 import { ArrowDownWideNarrow, Check, ChevronLeft, ChevronRight, Filter, Link2Off, Search, X } from 'lucide-react';
 import {
+  indexProjectAssetReferences,
   scanAssetReferences,
   updateAnimationDefinitionAuthorMetadata,
   updateAudioAssetAuthorMetadata,
@@ -497,7 +498,8 @@ export function AssetLibrary({
   const unusedFilterApplies = compactImport && workbenchCategory !== 'animation' && workbenchCategory !== 'actions';
   const unusedAssetIds = useMemo(() => {
     if (!snapshot || !unusedFilterApplies || !unusedOnly) return null;
-    return new Set(snapshot.project.assets.filter(asset => !scanAssetReferences(snapshot.project, asset.id).length).map(asset => asset.id));
+    const references = indexProjectAssetReferences(snapshot.project);
+    return new Set(snapshot.project.assets.filter(asset => !references.has(asset.id)).map(asset => asset.id));
   }, [snapshot, unusedFilterApplies, unusedOnly]);
   const visibleItems = useMemo(() => {
     const matches = filterAssetLibraryItems(items, searchQuery, usageApplies ? usageFilter : 'all');

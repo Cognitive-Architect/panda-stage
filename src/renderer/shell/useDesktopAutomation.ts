@@ -23,6 +23,7 @@ import { readDesktopProductionMediaReceipt, rememberDesktopProductionMediaReceip
 import { executeDesktopAssetImport } from './desktopAutomationAssetImport';
 import type { EditorProjectSnapshot } from '../stores/EditorProjectStore';
 import { executeDesktopAutomation } from './desktopAutomationCommands';
+import { executeDesktopAutomationEdit, readDesktopAutomationEditReceipt } from './desktopAutomationEditReceipt';
 import { executeDesktopProjectLifecycle, type DesktopProjectLifecycle } from './desktopAutomationLifecycle';
 import { getDesktopAutomationPauseGeneration, isDesktopAutomationPaused, subscribeDesktopAutomationPause } from './desktopAutomationPause';
 
@@ -134,7 +135,7 @@ export function useDesktopAutomation(state: EditorState): void {
           });
           return;
         }
-        bridge?.respond({ requestId: request.requestId, result: executeDesktopAutomation(request, latest.current.previewDraft) });
+        bridge?.respond({ requestId: request.requestId, result: executeDesktopAutomationEdit(request, latest.current.previewDraft) });
       }
     }
 
@@ -165,8 +166,8 @@ export function useDesktopAutomation(state: EditorState): void {
         };
         const unavailable = () => send({ ok: false, code: 'UNAVAILABLE', message: 'Unable to verify the original production receipt.' });
         if (Date.now() >= request.deadlineMs) { unavailable(); return; }
-        const media = readDesktopProductionMediaReceipt(request);
-        if (media) send(media);
+        const retained = readDesktopAutomationEditReceipt(request) ?? readDesktopProductionMediaReceipt(request);
+        if (retained) send(retained);
         else if (actions) void reconcileGenesisProduction(request, actions).then(send, unavailable);
         else unavailable();
         return;

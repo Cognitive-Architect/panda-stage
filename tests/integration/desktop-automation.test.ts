@@ -227,9 +227,15 @@ it('routes formal export jobs only after authenticating the live project, and po
   }) };
   const formalRequest = vi.fn(() => ({ ok: true as const, data: { status: 'running' } }));
   const inspect = vi.fn(() => ({ ok: true as const, data: { status: 'pending' } }));
+  const cache = vi.fn(async () => ({ ok: true as const, data: { projectBytes: 200 } }));
+  const worker = { command: vi.fn(), submit: vi.fn(), submitMany: vi.fn(), derive: vi.fn() };
+  const snapshot = vi.fn().mockReturnValue({ openInstanceId: 3, project: { id: projectId }, revision: 7 });
+  worker.submit.mockResolvedValue({ state: 'preparing' });
+  worker.command.mockResolvedValue({ items: [] });
   const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, userData: dir, cliFile: cli, appVersion: '1.2.3',
     getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow,
-    exportJobs: { request: formalRequest, inspect, has: () => false, whenCopySettled: () => undefined, whenPrepared: () => undefined, whenExportSettled: async () => {} } });
+    exportQueue: { worker, snapshot },
+    exportJobs: { request: formalRequest, inspect, cache, has: () => false, whenCopySettled: () => undefined, whenPrepared: () => undefined, whenExportSettled: async () => {} } });
   try {
     const descriptor = path.join(dir, (await readdir(dir))[0]!);
     const run = async (command: string, params?: object) =>
@@ -244,11 +250,36 @@ it('routes formal export jobs only after authenticating the live project, and po
     await expect(run('export.prepare', params)).rejects.toMatchObject({ stdout: expect.stringContaining('PAUSED') });
     paused = false;
     expect(formalRequest).not.toHaveBeenCalled();
-    expect(await run('export.prepare', params)).toMatchObject({ ok: true, data: { status: 'running' } });
-    expect(formalRequest).toHaveBeenCalledWith({ name: 'export.prepare', ...params }, dir);
+    expect(await run('export.prepare', { ...params, checkProduction: true })).toMatchObject({ ok: true, data: { status: 'running' } });
+    expect(formalRequest).toHaveBeenCalledWith({ name: 'export.prepare', ...params, checkProduction: true }, dir);
+    const action = { kind: 'inspect' };
+    await expect(run('export.cache', { session: { ...session, instanceId: 2 }, action }))
+      .rejects.toMatchObject({ stdout: expect.stringContaining('STALE_SESSION') });
+    expect(cache).not.toHaveBeenCalled();
+    expect(await run('export.cache', { session, action })).toMatchObject({ ok: true, data: { projectBytes: 200 } });
+    expect(cache).toHaveBeenCalledWith(action, dir, projectId);
+    await expect(run('export.enqueue', { ...params, expectedRevision: 6 }))
+      .rejects.toMatchObject({ stdout: expect.stringContaining('REVISION_CONFLICT') });
+    expect(worker.submit).not.toHaveBeenCalled();
+    expect(await run('export.enqueue', params)).toMatchObject({ ok: true, data: { state: 'preparing' } });
+    expect(worker.submit).toHaveBeenCalledWith(dir, expect.objectContaining({ revision: 7 }), expect.objectContaining({ jobId }));
+    worker.submitMany.mockResolvedValue({ deliveries: [{ ok: true, jobId }] });
+    const items = [{ jobId, outputPath: params.outputPath, target: params.target, edition: { hideSubtitles: true } }];
+    expect(await run('export.deliver', { session, expectedRevision: 7, items }))
+      .toMatchObject({ ok: true, data: { deliveries: [{ ok: true, jobId }] } });
+    expect(worker.submitMany).toHaveBeenCalledWith(dir, expect.objectContaining({ revision: 7 }), items);
     const dispatches = sender.send.mock.calls.length;
     expect(await run('job.status', { jobId })).toMatchObject({ ok: true, data: { status: 'pending' } });
     expect(inspect).toHaveBeenCalledWith({ name: 'job.status', jobId });
+    await expect(run('export.queue', { sessionId: randomUUID(), action: { kind: 'list' } }))
+      .rejects.toMatchObject({ stdout: expect.stringContaining('STALE_SESSION') });
+    expect(worker.command).not.toHaveBeenCalled();
+    const derived = { jobId: randomUUID(), sourceJobId: jobId, target: { kind: 'audit' } };
+    worker.derive.mockResolvedValue({ state: 'queued' });
+    expect(await run('export.derive', { sessionId: session.sessionId, ...derived })).toMatchObject({ ok: true, data: { state: 'queued' } });
+    expect(worker.derive).toHaveBeenCalledWith(derived);
+    expect(await run('export.queue', { sessionId: session.sessionId, action: { kind: 'list' } }))
+      .toMatchObject({ ok: true, data: { items: [] } });
     expect(sender.send).toHaveBeenCalledTimes(dispatches);
   } finally {
     close();
@@ -289,7 +320,8 @@ it('settles a dependent formal export and cannot start delivery after the Projec
   });
   const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, userData: dir, cliFile: cli, appVersion: '1.2.3',
     getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow, exportJobs: {
-      request: formalRequest, inspect, has: id => jobData.has(id), whenCopySettled: () => undefined,
+      request: formalRequest, inspect, cache: async () => { throw new Error('Unexpected cache request'); },
+      has: id => jobData.has(id), whenCopySettled: () => undefined,
       whenPrepared: () => Promise.resolve().then(() => { if (staleDuringPrep) revision += 1; }),
       whenExportSettled: async id => {
         if (loseExportAcknowledgement) throw Error('Original completion acknowledgement lost.');

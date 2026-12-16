@@ -28,11 +28,46 @@ const FRAME_NAME_PATTERN = /^frame_(\d{6,})\.png$/u;
 const execFileAsync = promisify(execFile);
 const FORMAL_OUTPUT_STAGING_STEM =
   `.panda-stage-export-${'0'.repeat(36)}-${'0'.repeat(36)}`;
-const WINDOWS_VOLUME_INFO_SCRIPT = [
-  "$volumes = @(Get-Volume -FilePath $env:PANDA_STAGE_EXPORT_VOLUME_PATH -ErrorAction Stop)",
-  'if ($volumes.Count -ne 1) { exit 21 }',
-  "[Console]::Out.Write($volumes[0].DriveType.ToString() + '|' + $volumes[0].FileSystem)",
-].join('; ');
+// Query the resolved folder every time, including just before publication.
+// GetVolumePathName finds nested volume mounts. DRIVE_FIXED is 3. Keep the
+// Storage cmdlet for hosts where Add-Type or native inspection is unavailable.
+const WINDOWS_VOLUME_INFO_SCRIPT = String.raw`
+$ErrorActionPreference = 'Stop'
+$folder = $env:PANDA_STAGE_EXPORT_VOLUME_PATH
+try {
+  Add-Type -TypeDefinition @'
+using System;
+using System.Text;
+using System.Runtime.InteropServices;
+public static class PandaVolume {
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+  public static extern bool GetVolumePathName(string folder, StringBuilder root, uint size);
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+  public static extern uint GetDriveType(string root);
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+  public static extern bool GetVolumeInformation(string root, IntPtr name, uint length,
+    IntPtr serial, IntPtr component, IntPtr flags, StringBuilder fs, uint size);
+}
+'@
+  $root = [Text.StringBuilder]::new(32768)
+  if (![PandaVolume]::GetVolumePathName($folder, $root, $root.Capacity)) { throw 'Missing volume' }
+  $mount = $root.ToString()
+  $type = [PandaVolume]::GetDriveType($mount)
+  if ($type -le 1) { throw 'Unknown drive' }
+  if ($type -ne 3) { [Console]::Out.Write('Other|Unknown'); exit 0 }
+  $fs = [Text.StringBuilder]::new(256)
+  $nullPtr = [IntPtr]::Zero
+  if (![PandaVolume]::GetVolumeInformation($mount, $nullPtr, 0, $nullPtr, $nullPtr, $nullPtr, $fs, $fs.Capacity)) {
+    throw 'Missing volume information'
+  }
+  if (!$fs.Length) { throw 'Unknown file system' }
+  [Console]::Out.Write('Fixed|' + $fs.ToString())
+} catch {
+  $volumes = @(Get-Volume -FilePath $folder -ErrorAction Stop)
+  if ($volumes.Count -ne 1) { exit 21 }
+  [Console]::Out.Write($volumes[0].DriveType.ToString() + '|' + $volumes[0].FileSystem)
+}
+`;
 
 export interface FileSystemServiceOptions {
   inspectWindowsVolume?: (directoryPath: string) => Promise<{
@@ -532,7 +567,7 @@ async function inspectWindowsVolumeWithPowerShell(
   directoryPath: string,
 ): Promise<{ driveType: string; fileSystem: string }> {
   const { stdout } = await execFileAsync(
-    'powershell.exe',
+    path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
     [
       '-NoLogo',
       '-NoProfile',

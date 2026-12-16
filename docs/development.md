@@ -240,6 +240,10 @@ Thumbnail decode memory belongs primarily to the FFmpeg child process; the
 40,000,000-pixel header preflight prevents oversized inputs from starting that
 decode.
 
+## Product Preview pixel comparison
+
+For an explicit installed or development comparison, set `PANDA_STAGE_PREVIEW_DIRTY_RECTS=1` before launching Panda Stage. This selects retained local redraw only in the active, read-only formal Product Preview; the interactive Editor canvas, drafts, isolated/embedded previews and export keep their existing settings. Complex blend effects, masks, pin warp, subtitle text, pending assets and unknown paint inputs use the full draw. Remove the environment variable to return to default Preview drawing. Compare the same Project, Shot and time with the same viewport; a partial repaint is not a playback-speed claim.
+
 ## FLA parser compatibility
 
 Before changing the parser pin or runtime, run the real-sample compatibility verifier with the original, authorized 158-bitmap FLA fixture (156 placements, 2 library-only images). The fixture is external to Git. Its identity is pinned by SHA-256 in the [corpus manifest](research/fla-corpus-manifest.json) as `fla-84682edcd49b8fcc`. On Windows PowerShell:

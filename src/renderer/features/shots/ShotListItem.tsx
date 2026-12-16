@@ -22,7 +22,12 @@ import {
   SHOT_DRAG_TYPE,
   type ShotDropEdge,
 } from './shotReorder';
-import { Check, GripVertical, X } from 'lucide-react';
+import { Check, GripVertical, LockKeyhole, TriangleAlert, X } from 'lucide-react';
+import { shotApproval } from '../../../domain/services/ShotFinalService';
+
+const changedSource = {
+  shot: '镜头', assets: '素材', cast: '角色或动画', dialogue: '对白或字幕', scene: '共享布景',
+};
 
 export interface ShotInlineEditDraft {
   readonly kind: ShotObjectEditorKind;
@@ -330,12 +335,17 @@ export function ShotListItem({
   };
 
   const durationText = formatLosslessShotDuration(shot.durationMs);
+  const approval = project ? shotApproval(project, shot.id) : undefined;
+  const approvalLabel = approval?.status === 'review'
+    ? approval.changed.map(input => changedSource[input]).join('、') + '已变化，请复看后重新定稿'
+    : '已定稿';
   const row = (
     <li
       className={`${selected ? 'shot-list-item shot-list-item-selected' : 'shot-list-item'}${dragging ? ' shot-list-item-dragging' : ''}${isEditing ? ' shot-list-item-editing' : ''}`}
       data-shot-drop-edge={dropEdge ?? undefined}
       data-shot-editing={inlineEditDraft?.kind ?? undefined}
       data-shot-id={shot.id}
+      data-shot-approval={approval?.status}
       data-shot-dragging={dragging ? 'true' : undefined}
       draggable={!disabled && !dragDisabled && !isEditing}
       onDragStart={startDrag}
@@ -397,6 +407,11 @@ export function ShotListItem({
             onStartInlineEdit?.(shot.id, 'rename');
           }}
         >
+          {approval && (
+            <span className="shot-approval" role="img" aria-label={approvalLabel} title={approvalLabel}>
+              {approval.status === 'approved' ? <LockKeyhole size={13} /> : <TriangleAlert size={14} />}
+            </span>
+          )}
           <strong
             data-testid="shot-inline-name-trigger"
             title={shot.name}

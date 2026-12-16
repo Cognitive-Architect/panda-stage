@@ -366,6 +366,22 @@ describe('FileSystemService Unicode paths and cleanup', () => {
     await expect(readdir(parent)).resolves.toEqual([]);
   });
 
+  it('rechecks the actual output volume on publish even when the folder string has not changed', async () => {
+    const parent = await mkdtemp(path.join(process.env.RUNNER_TEMP ?? os.tmpdir(), 'panda-stage-remount-'));
+    temporaryRoots.push(parent);
+    let driveType = 'Fixed';
+    const service = new FileSystemService(path.join(parent, 'frames'), {
+      inspectWindowsVolume: async () => ({ driveType, fileSystem: 'NTFS' }),
+    });
+    const target = await service.prepareFormalOutput(path.join(parent, 'output.mp4'));
+    const staging = service.createFinalOutputStagingPath(randomUUID(), target);
+    await writeFile(staging, 'verified export');
+    driveType = 'Network';
+    await expect(service.commitFormalOutputNoReplace(staging, target)).rejects.toThrow(/local NTFS/);
+    await expect(stat(target)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(await readFile(staging, 'utf8')).toBe('verified export');
+  });
+
   it('rejects a formal staging file from a different directory', async () => {
     const parent = await mkdtemp(path.join(process.env.RUNNER_TEMP ?? os.tmpdir(), 'panda-stage-cross-directory-'));
     temporaryRoots.push(parent);

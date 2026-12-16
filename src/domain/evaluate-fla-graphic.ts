@@ -643,7 +643,17 @@ export function evaluateFlaGraphicVisual(input: {
       ? Math.max(0, input.internalTimeMs)
       : Math.round(frameOrdinal * (1_000 / fps));
   const instanceColor = mode === 'instance' ? input.instanceColor : undefined;
-  const cacheKey = `${frameOrdinal}:${effectiveInternalTimeMs}:${instanceColor ? JSON.stringify(instanceColor) : ''}`;
+  // A baked frame or a structured frame without any authored temporal
+  // systems has the same local pixels throughout its exposure cell. Keep
+  // the exact ordinal and override/resource partitions; continuous tracks,
+  // nested Definitions and Shape Tweens retain the exact fractional clock.
+  const cacheStructure = definition.structure;
+  const timeDependent = Boolean(cacheStructure && (
+    cacheStructure.timeline?.tracks.length || cacheStructure.shapeTweenTracks?.length ||
+    Object.keys(cacheStructure.symbolDefinitions ?? {}).length
+  ));
+  const cacheTimeMs = timeDependent ? effectiveInternalTimeMs : 0;
+  const cacheKey = `${frameOrdinal}:${cacheTimeMs}:${instanceColor ? JSON.stringify(instanceColor) : ''}`;
   const textOverrides = mode === 'instance' ? input.instanceTextOverrides : undefined;
   let cache = visualCacheFor(input);
   if (textOverrides) {

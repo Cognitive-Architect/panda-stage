@@ -1,0 +1,36 @@
+import { z } from 'zod';
+import { ExportPreparationRequestSchema, ExportScopeSchema } from './export-preparation-types';
+import { ExportCacheActionSchema, ExportCachePolicySchema } from './export-cache';
+import { IdleModeSchema, IdleRenderActionSchema } from './export-idle';
+
+const context = ExportPreparationRequestSchema.pick({
+  projectRoot: true, projectId: true, openInstanceId: true, revision: true,
+});
+export const ExportResourceRequestSchema = z.discriminatedUnion('operation', [
+  z.strictObject({ operation: z.literal('idle'), context, action: IdleRenderActionSchema }),
+  z.strictObject({ operation: z.literal('cache'), context, action: ExportCacheActionSchema }),
+]);
+export type ExportResourceRequest = z.infer<typeof ExportResourceRequestSchema>;
+export type ExportResourceContext = z.infer<typeof context>;
+
+const count = z.number().int().nonnegative();
+// Project only fields used in the workbench. No file paths, raw diagnostics or project data.
+const idle = z.object({
+  phase: z.enum(['inactive', 'cancelled', 'waiting', 'preparing', 'rendering', 'paused', 'ready', 'partial', 'skipped', 'failed']),
+  mode: IdleModeSchema.optional(), scope: ExportScopeSchema.optional(), revision: count.optional(),
+  completedFrames: count.optional(), totalFrames: count.optional(),
+  result: z.object({ reason: z.string().max(120).optional() }).optional(),
+});
+const cache = z.object({
+  policy: ExportCachePolicySchema, writable: z.boolean(), rendererReady: z.boolean(),
+  encodedBytes: count, projectBytes: count, frameBytes: count, pixelBytes: count,
+  removedBytes: count, failed: count, availableBytes: count,
+});
+export const ExportResourceResponseSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('idle'), data: idle }),
+  z.strictObject({ kind: z.literal('cache'), data: cache }),
+  z.strictObject({ kind: z.literal('error'), problem: z.enum(['BUSY', 'STALE', 'UNAVAILABLE']) }),
+]);
+export type ExportResourceResponse = z.infer<typeof ExportResourceResponseSchema>;
+export type ExportIdleStatus = z.infer<typeof idle>;
+export type ExportCacheStatus = z.infer<typeof cache>;

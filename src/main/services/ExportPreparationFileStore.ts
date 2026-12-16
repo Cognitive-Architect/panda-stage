@@ -49,11 +49,43 @@ export interface ExportPreparationCleanupFailure {
   error: string;
 }
 
+export function frozenAssetPath(directory: string, contentHandleId: string, mimeType: string): string {
+  if (!UUID_PATTERN.test(contentHandleId)) throw new Error('Invalid export preparation content handle.');
+  const extension = EXTENSION_BY_MIME_TYPE[mimeType];
+  if (typeof extension !== 'string') throw new Error('Unsupported export preparation media type.');
+  return path.join(directory, 'media', contentHandleId + extension);
+}
+
+export async function readFrozenAssetFile(target: string, mimeType: string): Promise<Uint8Array<ArrayBuffer>> {
+  const handle = await open(target, 'r');
+  try {
+    const details = await handle.stat();
+    if (!details.isFile() || details.size <= 0 || details.size > frozenFileLimit(mimeType)) {
+      throw new Error('Export preparation asset exceeds its file budget.');
+    }
+    const bytes = new Uint8Array(details.size);
+    let read = 0;
+    while (read < bytes.length) {
+      const next = await handle.read(bytes, read, bytes.length - read, read);
+      if (next.bytesRead === 0) throw new Error('Frozen media ended during read.');
+      read += next.bytesRead;
+    }
+    if ((await handle.stat()).size !== bytes.length) throw new Error('Frozen media size changed during read.');
+    return bytes;
+  } finally {
+    await handle.close();
+  }
+}
+
 export class NodeExportPreparationFileStore
   implements ExportPreparationFileStore
 {
   readonly rootDirectory: string;
   private readonly ownedSnapshotIds = new Set<string>();
+  // Only the dedicated short observation store enables this tier. A null
+  // value reserves a disk-backed location; disk fallback is not a second copy.
+  private readonly residentImages = new Map<string, Map<string, Uint8Array<ArrayBuffer> | null>>();
+  private residentBytes = 0;
 
   constructor(
     rootDirectory = path.join(
@@ -61,6 +93,7 @@ export class NodeExportPreparationFileStore
       'panda-stage',
       'export-preparations',
     ),
+    private readonly residentImageBudgetBytes = 0,
   ) {
     this.rootDirectory = path.resolve(rootDirectory);
   }
@@ -95,9 +128,39 @@ export class NodeExportPreparationFileStore
     if (!target.startsWith(directory + path.sep)) {
       throw new Error('Export preparation path escapes its owned directory.');
     }
-    await mkdir(path.dirname(target), { recursive: true });
-    await writeFile(target, bytes, { flag: 'wx' });
+    let resident: Map<string, Uint8Array<ArrayBuffer> | null> | undefined;
+    if (mimeType.startsWith('image/') && this.residentImageBudgetBytes > 0) {
+      resident = this.residentImages.get(snapshotId);
+      if (!resident) {
+        resident = new Map();
+        this.residentImages.set(snapshotId, resident);
+      }
+      if (resident.has(target)) throw new Error('Frozen image already exists.');
+      if (this.residentBytes + bytes.byteLength <= this.residentImageBudgetBytes) {
+        // The store owns its bytes. Each acquisition still receives an
+        // independent copy validated against its formal frozen manifest.
+        resident.set(target, Uint8Array.from(bytes));
+        this.residentBytes += bytes.byteLength;
+        return relativePath.replaceAll(path.sep, '/');
+      }
+      resident.set(target, null);
+    }
+    try {
+      await mkdir(path.dirname(target), { recursive: true });
+      await writeFile(target, bytes, { flag: 'wx' });
+    } catch (error) {
+      resident?.delete(target);
+      throw error;
+    }
     return relativePath.replaceAll(path.sep, '/');
+  }
+
+  /** Transfer only a complete, disk-backed selection. No in-memory bytes
+   * may be left behind when the short-lived preflight service disposes. */
+  detachSnapshot(snapshotId: string): void {
+    this.requireOwnedSnapshot(snapshotId);
+    if (this.residentImages.has(snapshotId)) throw new Error('Cannot transfer resident media.');
+    this.releaseSnapshot(snapshotId);
   }
 
   async readAsset(
@@ -105,38 +168,9 @@ export class NodeExportPreparationFileStore
     contentHandleId: string,
     mimeType: string,
   ): Promise<Uint8Array<ArrayBuffer>> {
-    const directory = this.requireOwnedSnapshot(snapshotId);
-    if (!UUID_PATTERN.test(contentHandleId)) {
-      throw new Error('Invalid export preparation content handle.');
-    }
-    const extension = EXTENSION_BY_MIME_TYPE[mimeType];
-    if (!extension) throw new Error('Unsupported export preparation media type.');
-    const target = path.resolve(
-      directory,
-      'media',
-      contentHandleId + extension,
-    );
-    if (!target.startsWith(directory + path.sep)) {
-      throw new Error('Export preparation path escapes its owned directory.');
-    }
-    const handle = await open(target, 'r');
-    try {
-      const details = await handle.stat();
-      if (!details.isFile() || details.size <= 0 || details.size > frozenFileLimit(mimeType)) {
-        throw new Error('Export preparation asset exceeds its file budget.');
-      }
-      const bytes = new Uint8Array(details.size);
-      let read = 0;
-      while (read < bytes.length) {
-        const next = await handle.read(bytes, read, bytes.length - read, read);
-        if (next.bytesRead === 0) throw new Error('Frozen media ended during read.');
-        read += next.bytesRead;
-      }
-      if ((await handle.stat()).size !== bytes.length) throw new Error('Frozen media size changed during read.');
-      return bytes;
-    } finally {
-      await handle.close();
-    }
+    const target = frozenAssetPath(this.requireOwnedSnapshot(snapshotId), contentHandleId, mimeType);
+    const resident = this.residentImages.get(snapshotId)?.get(target);
+    return resident ? Uint8Array.from(resident) : readFrozenAssetFile(target, mimeType);
   }
 
   async delete(snapshotId: string): Promise<void> {
@@ -155,7 +189,7 @@ export class NodeExportPreparationFileStore
         { cause: error },
       );
     }
-    this.ownedSnapshotIds.delete(snapshotId);
+    this.releaseSnapshot(snapshotId);
   }
 
   getOwnedPath(snapshotId: string): string | null {
@@ -198,7 +232,7 @@ export class NodeExportPreparationFileStore
           maxRetries: 3,
           retryDelay: 75,
         });
-        this.ownedSnapshotIds.delete(snapshotId);
+        this.releaseSnapshot(snapshotId);
       } catch (error) {
         failures.push({
           snapshotId,
@@ -208,6 +242,14 @@ export class NodeExportPreparationFileStore
       }
     }
     return failures;
+  }
+
+  private releaseSnapshot(snapshotId: string): void {
+    this.ownedSnapshotIds.delete(snapshotId);
+    for (const bytes of this.residentImages.get(snapshotId)?.values() ?? []) {
+      this.residentBytes -= bytes?.byteLength ?? 0;
+    }
+    this.residentImages.delete(snapshotId);
   }
 
   private requireOwnedSnapshot(snapshotId: string): string {

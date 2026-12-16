@@ -267,6 +267,13 @@ function buildLegacyStageRenderModel(
   };
 }
 
+const bitmapSceneParts = new WeakMap<LayerVisualPart, {
+  readonly asset: RenderModelAsset;
+  readonly visible: boolean;
+  readonly material: LayerVisualPart[];
+  readonly parts: StageRenderPart[];
+}>();
+
 function buildFormalStageRenderModel(
   project: FormalProject,
   evaluatedShot: EvaluatedShot,
@@ -327,7 +334,7 @@ function buildFormalStageRenderModel(
       evaluatedShot.backgroundLayerId === layer.id,
     );
 
-    const parts: StageRenderPart[] = visual.parts.map((part): StageRenderPart => {
+    const buildParts = () => visual.parts.map((part): StageRenderPart => {
       const isBackground =
         evaluatedShot.backgroundLayerId === layer.id &&
         part.slot === 'single' &&
@@ -369,6 +376,17 @@ function buildFormalStageRenderModel(
         render: partRender,
       };
     });
+    const bitmap = evaluatedShot.backgroundLayerId !== layer.id && !visual.flaGraphic &&
+      (visual.kind === 'ordinary-image' || visual.kind === 'single-image-character' || visual.kind === 'composite-character') &&
+      visual.parts.every(part => part.assetId && !part.flaGraphic && !parseFlaVideoFrameAssetKey(part.assetId));
+    const previous = bitmap ? bitmapSceneParts.get(primaryPart) : undefined;
+    const visible = visual.ownerTransform.visible;
+    const parts = previous && previous.asset === primaryAsset && previous.material === visual.parts &&
+      previous.visible === visible && previous.parts.every(part => assetUrls[part.asset.id] === part.sourceUrl)
+      ? previous.parts : buildParts();
+    if (bitmap && parts !== previous?.parts) {
+      bitmapSceneParts.set(primaryPart, { asset: primaryAsset, material: visual.parts, visible, parts });
+    }
     const hasPartGraphic = visual.parts.some((part) => Boolean(part.flaGraphic));
     const resourceAssetIds =
       visual.flaGraphic || hasPartGraphic
@@ -397,7 +415,7 @@ function buildFormalStageRenderModel(
       render,
       parts,
       visual,
-      resources,
+      ...(resources.length > 0 ? { resources } : {}),
     };
   });
 

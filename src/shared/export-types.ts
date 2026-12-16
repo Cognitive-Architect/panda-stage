@@ -66,6 +66,10 @@ export const ExportVideoFrameMediaSchema = z
   })
   .strict();
 
+// Initial raw transport is bounded to one HD frame in flight. UHD and
+// transparency-sensitive jobs continue to use the PNG compatibility path.
+export const MAX_RAW_EXPORT_FRAME_BYTES = 8 * 1024 * 1024;
+
 export const ExportLoadFormalRequestSchema = z
   .object({
     jobId: JobIdSchema,
@@ -75,6 +79,7 @@ export const ExportLoadFormalRequestSchema = z
     renderSettings: ExportRenderSettingsSchema.optional(),
     observationRegion: ExportObservationRegionSchema.optional(),
     solidClear: z.literal(true).optional(),
+    rgbaAttemptId: JobIdSchema.optional(),
     outputLayerId: z.uuid().optional(),
     dialogueSilence: DialogueSilenceSchema.optional(),
     media: z.array(ExportLoadFormalMediaSchema).max(2_048),
@@ -84,6 +89,11 @@ export const ExportLoadFormalRequestSchema = z
     if (request.observationRegion && (!request.renderSettings || request.outputLayerId ||
         !observationRegionFits(request.observationRegion, request.renderSettings.width, request.renderSettings.height))) {
       context.addIssue({ code: 'custom', message: 'Observation region must fit the whole composed output.', path: ['observationRegion'] });
+    }
+    if (request.rgbaAttemptId && (!request.renderSettings ||
+        request.renderSettings.width * request.renderSettings.height * 4 > MAX_RAW_EXPORT_FRAME_BYTES ||
+        request.observationRegion || request.outputLayerId)) {
+      context.addIssue({ code: 'custom', message: 'Unsupported RGBA export load.' });
     }
     const totalBytes = request.media.reduce(
       (total, entry) => total + entry.bytes.byteLength,
@@ -98,9 +108,37 @@ export const ExportLoadFormalRequestSchema = z
     }
   });
 
-export const ExportFormalLoadedSchema = z
-  .object({ jobId: JobIdSchema, acknowledged: z.literal(true) })
-  .strict();
+// Hidden preload only. Formal callers always submit a full frozen payload;
+// Main may elide identical assets in a proven acknowledged render lineage.
+export const MAX_RETAINED_FORMAL_MEDIA_BYTES = 4 * 1024 * 1024;
+export const MAX_RETAINED_FORMAL_MEDIA_ENTRIES = 128;
+const RetainedFormalMediaSchema = z.strictObject({
+  fromJobId: JobIdSchema,
+  projectId: z.uuid(),
+  assets: z.array(z.strictObject({
+    assetId: z.uuid(), mimeType: ExportLoadFormalMediaSchema.shape.mimeType,
+    byteLength: z.int().positive().max(MAX_RETAINED_FORMAL_MEDIA_BYTES),
+  })).min(1).max(MAX_RETAINED_FORMAL_MEDIA_ENTRIES),
+}).refine(({ assets }) => assets.reduce((total, asset) => total + asset.byteLength, 0) <= MAX_RETAINED_FORMAL_MEDIA_BYTES,
+  'Retained formal media exceeds its byte budget.');
+
+export const HiddenExportLoadFormalRequestSchema = ExportLoadFormalRequestSchema.safeExtend({
+  retainedMedia: RetainedFormalMediaSchema.optional(),
+}).superRefine((request, context) => {
+  const retained = request.retainedMedia;
+  if (!retained) return;
+  const ids = [...request.media.map(asset => asset.assetId), ...retained.assets.map(asset => asset.assetId)];
+  const bytes = request.media.reduce((total, asset) => total + asset.bytes.byteLength, 0) +
+    retained.assets.reduce((total, asset) => total + asset.byteLength, 0);
+  if (retained.fromJobId === request.jobId || new Set(ids).size !== ids.length || ids.length > 2_048 || bytes > 256 * 1024 * 1024) {
+    context.addIssue({ code: 'custom', message: 'Invalid inherited formal media set.', path: ['retainedMedia'] });
+  }
+});
+
+export const ExportFormalLoadedSchema = z.discriminatedUnion('acknowledged', [
+  z.strictObject({ jobId: JobIdSchema, acknowledged: z.literal(true) }),
+  z.strictObject({ jobId: JobIdSchema, acknowledged: z.literal(false), reason: z.literal('INHERITED_MEDIA_UNAVAILABLE') }),
+]);
 
 export const ExportProbeLoadedSchema = z
   .object({
@@ -116,6 +154,8 @@ export const ExportRenderFrameRequestSchema = z
     timeMs: FrameTimeSchema,
     shotId: z.uuid().optional(),
     shotLocalTimeMs: FrameTimeSchema.optional(),
+    rgbaAttemptId: JobIdSchema.optional(),
+    rgbaBaseFrameIndex: FrameIndexSchema.optional(),
     videoFrames: z.array(ExportVideoFrameMediaSchema).max(EXPORT_VIDEO_FRAME_CACHE_LIMIT).optional(),
     videoFrameCacheTouches: z.array(ExportVideoFrameKeySchema).max(EXPORT_VIDEO_FRAME_CACHE_LIMIT).optional(),
   })
@@ -126,6 +166,10 @@ export const ExportRenderFrameRequestSchema = z
         code: 'custom',
         message: 'Shot identity and Shot-local time must be supplied together.',
       });
+    }
+    if (frame.rgbaBaseFrameIndex !== undefined &&
+        (!frame.rgbaAttemptId || !frame.shotId || frame.rgbaBaseFrameIndex >= frame.frameIndex)) {
+      context.addIssue({ code: 'custom', message: 'Invalid RGBA patch base.' });
     }
     const keys = [...(frame.videoFrameCacheTouches ?? []), ...(frame.videoFrames ?? []).map(({ assetId }) => assetId)];
     if ((keys.length > 0 && frame.shotId === undefined) || keys.length > EXPORT_VIDEO_FRAME_CACHE_LIMIT ||
@@ -144,8 +188,7 @@ export const ExportRenderFrameRequestSchema = z
     }
   });
 
-export const ExportFrameReadySchema = z
-  .object({
+const frameReadyShape = {
     jobId: JobIdSchema,
     frameIndex: FrameIndexSchema,
     timeMs: FrameTimeSchema,
@@ -153,12 +196,17 @@ export const ExportFrameReadySchema = z
     shotLocalTimeMs: FrameTimeSchema.optional(),
     width: z.number().int().min(2).max(8192),
     height: z.number().int().min(2).max(8192),
-    pngBytes: z
-      .instanceof(Uint8Array)
-      .refine((bytes) => bytes.byteLength > 8, 'PNG payload is empty.'),
-  })
-  .strict()
-  .superRefine((frame, context) => {
+};
+export const ExportFrameReadySchema = z.union([
+  z.object({ ...frameReadyShape, pngBytes: z.instanceof(Uint8Array)
+    .refine((bytes) => bytes.byteLength > 8, 'PNG payload is empty.') }).strict(),
+  z.object({ ...frameReadyShape, rgbaAttemptId: JobIdSchema, rgbaBytes: z.instanceof(Uint8Array) }).strict(),
+]).superRefine((frame, context) => {
+    if ('rgbaBytes' in frame && (!frame.shotId ||
+        frame.rgbaBytes.byteLength !== frame.width * frame.height * 4 ||
+        frame.rgbaBytes.byteLength > MAX_RAW_EXPORT_FRAME_BYTES)) {
+      context.addIssue({ code: 'custom', message: 'RGBA frame must have tightly packed 8-bit pixels within the byte budget.' });
+    }
     if (frame.width * frame.height > 32 * 1024 * 1024 ||
         (!frame.shotId && (frame.width !== 1920 || frame.height !== 1080))) {
       context.addIssue({ code: 'custom', message: 'Frame does not match a supported export resolution.', path: ['width'] });
@@ -170,6 +218,26 @@ export const ExportFrameReadySchema = z
       });
     }
   });
+
+const ExportFramePatchSchema = z.object({
+  ...frameReadyShape, shotId: z.uuid(), shotLocalTimeMs: FrameTimeSchema,
+  rgbaAttemptId: JobIdSchema, rgbaBaseFrameIndex: FrameIndexSchema,
+  rgbaPatch: z.object({
+    x: z.number().int().nonnegative(), y: z.number().int().nonnegative(),
+    width: z.number().int().positive(), height: z.number().int().positive(),
+    bytes: z.instanceof(Uint8Array),
+  }).strict().nullable(),
+}).strict().superRefine((frame, context) => {
+  const patch = frame.rgbaPatch;
+  if (frame.rgbaBaseFrameIndex >= frame.frameIndex || frame.width * frame.height * 4 > MAX_RAW_EXPORT_FRAME_BYTES ||
+      (patch && (patch.x + patch.width > frame.width || patch.y + patch.height > frame.height ||
+        patch.width * patch.height * 4 !== patch.bytes.byteLength || patch.width * patch.height > frame.width * frame.height / 3))) {
+    context.addIssue({ code: 'custom', message: 'Invalid bounded RGBA raster patch.' });
+  }
+});
+
+/** Only the hidden IPC transport uses patches; the formal encoder still consumes full CFR slots. */
+export const ExportFrameTransportReadySchema = z.union([ExportFrameReadySchema, ExportFramePatchSchema]);
 
 export const ExportFrameFailedSchema = z
   .object({
@@ -294,12 +362,15 @@ export type ExportLoadFormalRequest = Omit<
   z.infer<typeof ExportLoadFormalRequestSchema>,
   'project'
 > & { project: Project };
+export type RetainedFormalMedia = z.infer<typeof RetainedFormalMediaSchema>;
+export type HiddenExportLoadFormalRequest = ExportLoadFormalRequest & { retainedMedia?: RetainedFormalMedia };
 export type ExportFormalLoaded = z.infer<typeof ExportFormalLoadedSchema>;
 export type ExportProbeLoaded = z.infer<typeof ExportProbeLoadedSchema>;
 export type ExportRenderFrameRequest = z.infer<
   typeof ExportRenderFrameRequestSchema
 >;
 export type ExportFrameReady = z.infer<typeof ExportFrameReadySchema>;
+export type ExportFrameTransportReady = z.infer<typeof ExportFrameTransportReadySchema>;
 export type ExportFrameFailed = z.infer<typeof ExportFrameFailedSchema>;
 export type ExportJobStatus = z.infer<typeof ExportJobStatusSchema>;
 export type ExportJobPhase = z.infer<typeof ExportJobPhaseSchema>;

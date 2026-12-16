@@ -112,8 +112,8 @@ export function registerRecoveryIpcHandlers(
       );
       const request = recoveryInvoke.autosaveUpdate.request.parse(rawRequest);
       try {
-        dependencies.autosaveService.update(request);
-        return recoveryInvoke.autosaveUpdate.response.parse({ ok: true });
+        const updateToken = dependencies.autosaveService.update(request);
+        return recoveryInvoke.autosaveUpdate.response.parse({ ok: true, updateToken });
       } catch (error) {
         return recoveryInvoke.autosaveUpdate.response.parse({
           ok: false,
@@ -122,6 +122,27 @@ export function registerRecoveryIpcHandlers(
             request.projectRoot,
             'RECOVERY_WRITE_FAILED',
           ),
+        });
+      }
+    },
+  );
+
+  ipc.handle(
+    recoveryInvoke.autosaveUpdateShots,
+    (event, rawRequest: unknown) => {
+      assertChannelTrustedSender(
+        event,
+        dependencies.getMainWindow(),
+        recoveryInvoke.autosaveUpdateShots.channel,
+      );
+      const request = recoveryInvoke.autosaveUpdateShots.request.parse(rawRequest);
+      try {
+        const updateToken = dependencies.autosaveService.updateShots(request);
+        return recoveryInvoke.autosaveUpdateShots.response.parse({ ok: true, updateToken });
+      } catch (error) {
+        return recoveryInvoke.autosaveUpdateShots.response.parse({
+          ok: false,
+          error: recoveryError(error, request.projectRoot, 'RECOVERY_WRITE_FAILED'),
         });
       }
     },

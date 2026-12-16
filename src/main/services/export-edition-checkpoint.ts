@@ -1,0 +1,53 @@
+import { createHash } from 'node:crypto';
+import { lstat, mkdir } from 'node:fs/promises';
+import path from 'node:path';
+import type { ExportAudioMixPlan } from '../../shared/audio-mix-types';
+import type { FrozenExportInput } from './ExportPreparationService';
+import { EncodedExportCheckpoint } from './export-encoded-checkpoint';
+
+const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+
+/** Paths are temporary. The ordered inputs to the actual mixer, the verified
+ * media bytes and encoder decide whether its single output track can travel. */
+export function soundtrackKey(plan: ExportAudioMixPlan,
+  manifest: readonly Pick<FrozenExportInput['candidate']['mediaManifest'][number], 'assetId' | 'kind' | 'sha256'>[],
+  encoder: string): string | undefined {
+  const sources = new Map(manifest.filter(item => item.kind === 'audio').map(item => [item.assetId, item.sha256]));
+  const clips = [];
+  for (const clip of plan.clips) {
+    const source = sources.get(clip.assetId);
+    if (!source || !/^[0-9a-f]{64}$/u.test(source)) return;
+    clips.push([source, clip.startMs, clip.endMs, clip.sourceOffsetMs, clip.volume, clip.role]);
+  }
+  if (!clips.length) return;
+  return digest(['mp4-mix-1', encoder, plan.durationMs, plan.preserveSilentTail ?? false, clips]);
+}
+
+/** One private, expiring copy. Never open the user's previous delivery or
+ * use its filename/overwrite permission. All restores still verify bytes. */
+export async function openEditionCheckpoint(cacheRoot: string, pictureKey: string, mixKey: string, owner: string,
+  writable: boolean) {
+  const directory = path.join(cacheRoot, 'edition');
+  const existing = async (folder: string) => {
+    const stat = await lstat(folder).catch(() => undefined);
+    return stat?.isDirectory() && !stat.isSymbolicLink();
+  };
+  if (!await existing(cacheRoot)) return;
+  if (writable) await mkdir(directory, { mode: 0o700 }).catch(() => {});
+  if (!await existing(directory)) return;
+
+  const prefix = 'mp4-' + mixKey + '-';
+  const key = prefix + pictureKey;
+  const entry = new EncodedExportCheckpoint(directory, key, undefined, owner);
+  return {
+    restore: (output: string, signal: AbortSignal) => entry.restore(output, signal, true),
+    async restoreSoundtrack(file: string, signal: AbortSignal) {
+      const prior = await EncodedExportCheckpoint.inspect(directory);
+      if (!prior || prior.key === key || !prior.key.startsWith(prefix)) return false;
+      return new EncodedExportCheckpoint(directory, prior.key).restore(file, signal);
+    },
+    async retain(file: string, signal: AbortSignal) {
+      if (writable) await entry.retain(file, signal, true);
+    },
+  };
+}

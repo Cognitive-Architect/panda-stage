@@ -8,7 +8,7 @@ import {
 } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   FFmpegAdapter,
   FFmpegAdapterError,
@@ -89,6 +89,46 @@ describe('FFmpegAdapter', () => {
     await rm(temporaryRoot, { recursive: true, force: true });
   });
 
+  it('opens a portable relative concat list in its owned working directory', async () => {
+    const directory = path.join(temporaryRoot, 'staging with spaces');
+    await mkdir(directory);
+    const outputPath = path.join(temporaryRoot, 'joined.mp4');
+    const runner = new FakeRunner([{ code: 0, signal: null, stdout: '', stderr: '' }]);
+    const adapter = new FFmpegAdapter({ runner });
+    const { signal } = new AbortController();
+    await adapter.joinIndependentMp4Segments({
+      directory, outputPath, names: ['segment-000.mp4', 'segment-001.mp4', 'segment-002.mp4', 'segment-003.mp4'],
+      frameCounts: [48, 25, 25, 12], fps: 24,
+    }, signal);
+    expect(await readFile(path.join(directory, 'segments.ffconcat'), 'utf8')).toBe([
+      'ffconcat version 1.0', "file 'segment-000.mp4'", 'duration 2.000000',
+      "file 'segment-001.mp4'", 'duration 1.041667', "file 'segment-002.mp4'", 'duration 1.041666',
+      "file 'segment-003.mp4'", '',
+    ].join('\n'));
+    expect(runner.calls).toHaveLength(1);
+    expect(runner.calls[0]).toMatchObject({ options: { cwd: directory, signal } });
+    expect(runner.calls[0]?.args).toEqual([
+      '-v', 'error', '-xerror', '-n', '-protocol_whitelist', 'file', '-f', 'concat', '-safe', '1',
+      '-auto_convert', '0', '-i', 'segments.ffconcat', '-map', '0:v:0', '-an', '-c:v', 'copy',
+      '-video_track_timescale', '24000', '-movflags', '+faststart', outputPath,
+    ]);
+  });
+
+  it.each([
+    ['duplicate presentation slot', [0, 2, 2, 3, 5, 4], -2],
+    ['cross-cut reorder', [0, 4, 1, 3, 5, 2], -2],
+    ['wrong decode delay', [0, 2, 1, 3, 5, 4], -1],
+  ] as const)('rejects an independent track with %s', async (_name, slots, delay) => {
+    const stream = { codec_type: 'video', codec_name: 'h264', codec_tag_string: 'avc1', pix_fmt: 'yuv420p',
+      width: 16, height: 16, time_base: '1/24000', start_pts: 0, duration_ts: 6000, extradata_hash: 'SHA256:' + 'a'.repeat(64) };
+    const csv = slots.map((pts, i) => [pts * 1000, (i + delay) * 1000, 1000, i % 3 ? '___' : 'K__'].join(',')).join('\n');
+    const runner = new FakeRunner([JSON.stringify({ streams: [stream] }), csv].map(stdout =>
+      ({ stdout, stderr: '', code: 0, signal: null })));
+    await expect(new FFmpegAdapter({ runner }).inspectIndependentMp4('joined.mp4', {
+      fps: 24, width: 16, height: 16, frameCount: 6, keyFrames: [0, 3], reordered: true,
+    }, new AbortController().signal)).rejects.toThrow('packet clock');
+  });
+
   it('reads the FFmpeg version and requires libx264', async () => {
     const runner = new FakeRunner([VERSION_RESULT, ENCODERS_RESULT]);
     const adapter = new FFmpegAdapter({
@@ -105,6 +145,67 @@ describe('FFmpegAdapter', () => {
       ['-version'],
       ['-hide_banner', '-encoders'],
     ]);
+  });
+
+  describe('hardware H.264 selection', () => {
+    const options = { width: 1280, height: 720, fps: 24, videoBitrateKbps: 2000 };
+    const encoded: ProcessResult = { code: 0, signal: null, stdout: '', stderr: '' };
+    const failed = { ...encoded, code: 1, stderr: 'device unavailable' };
+    const decoded = { ...encoded, stdout: [
+      '#dimensions 0: 1280x720',
+      '0, 0, 0, 1, 1382400, b642e06b230ddaecaff0d01b09ac87c5',
+    ].join('\n') };
+    const testAdapter = (responses: FakeResponse[]) => {
+      const runner = new FakeRunner(responses);
+      const adapter = new FFmpegAdapter({ runner });
+      const metadata = vi.spyOn(adapter, 'probeVideo').mockResolvedValue({
+        codecName: 'h264', pixelFormat: 'yuv420p', width: 1280, height: 720, fps: 24,
+        frameCount: 1, durationSeconds: 1 / 24, hasAudio: false, audioCodecName: null,
+        audioSampleRate: null, audioChannels: null, audioStartSeconds: null, audioDurationSeconds: null,
+        formatDurationSeconds: 1 / 24, raw: null,
+      });
+      return { adapter, runner, metadata };
+    };
+
+    it('tries the next candidate after valid metadata but a decode error', async () => {
+      const { adapter, runner, metadata } = testAdapter([encoded, failed, encoded, decoded]);
+      const signal = new AbortController().signal;
+      await expect(adapter.probeRawH264Encoder('auto', temporaryRoot, options, signal)).resolves.toBe('h264_qsv');
+      expect(runner.calls.filter(call => call.args.includes('lavfi'))
+        .map(call => call.args[call.args.indexOf('-c:v') + 1])).toEqual(['h264_nvenc', 'h264_qsv']);
+      expect(runner.calls[3]?.args).toEqual(expect.arrayContaining(['-xerror', '-frames:v', '1', 'framemd5']));
+      expect(metadata).toHaveBeenCalledTimes(2);
+    });
+
+    it.each([encoded, failed, { ...decoded, stdout: decoded.stdout.replace('1382400', '12') }])(
+      'leaves software selected when the specified candidate has no valid decoded frame %#',
+      async outcome => {
+        const { adapter, runner } = testAdapter([encoded, outcome]);
+        const signal = new AbortController().signal;
+        await expect(adapter.probeRawH264Encoder('h264_amf', temporaryRoot, options, signal)).resolves.toBeUndefined();
+        await expect(adapter.probeRawH264Encoder('not-a-device', temporaryRoot, options, signal)).resolves.toBeUndefined();
+        expect(runner.calls).toHaveLength(2);
+      },
+    );
+
+    it('propagates cancellation during decode, cleans up and never tries another device', async () => {
+      const abort = new AbortController();
+      const reason = new Error('export canceled');
+      const { adapter, runner } = testAdapter([
+        async (_executable, args) => {
+          await writeFile(args.at(-1)!, 'candidate probe');
+          return encoded;
+        },
+        (_executable, _args, processOptions) => {
+          abort.abort(reason);
+          expect(processOptions?.signal?.aborted).toBe(true);
+          return failed;
+        },
+      ]);
+      await expect(adapter.probeRawH264Encoder('auto', temporaryRoot, options, abort.signal)).rejects.toBe(reason);
+      expect(runner.calls).toHaveLength(2);
+      await expect(stat(runner.calls[0]!.args.at(-1)!)).rejects.toMatchObject({ code: 'ENOENT' });
+    });
   });
 
   it('rejects an FFmpeg build without libx264', async () => {
@@ -673,6 +774,7 @@ describe('FFmpegAdapter', () => {
     ]);
     const adapter = new FFmpegAdapter({ runner });
     const probe = await adapter.probeVideo(path.join(temporaryRoot, 'out.mp4'));
+    expect(runner.calls[0]?.args.join(' ')).toMatch(/-threads:v [1-4] -count_frames/u);
 
     expect(probe).toMatchObject({
       codecName: 'h264',

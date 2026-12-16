@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import type { Project } from '../domain';
+import { ProductionCheckSchema, type ProductionCheck } from './export-production-check';
 import { DialogueSilenceSchema } from './dialogue-silence';
 import { ExportOutputConfigurationSchema, ExportRenderSettingsSchema, ExportVideoFormatSchema, ExportVideoOptionsSchema } from './export-output-profile';
 import supportSource from './export-preparation-support-source.json';
@@ -216,6 +217,7 @@ export const ExportPreparationRequestSchema = z
     gifLoop: z.boolean().optional(),
     scope: ExportScopeSchema.optional(),
     output: ExportOutputConfigurationSchema.optional(),
+    checkProduction: z.boolean().optional(),
     project: z.unknown(),
   })
   .strict();
@@ -431,6 +433,7 @@ export const ExportPreparationResponseSchema = z.discriminatedUnion('status', [
     .object({
       status: z.literal('PREPARATION_READY'),
       candidate: ExportPreparationCandidateSchema,
+      preflight: ProductionCheckSchema.optional(),
     })
     .strict(),
   z
@@ -439,6 +442,7 @@ export const ExportPreparationResponseSchema = z.discriminatedUnion('status', [
       attemptId: z.uuid(),
       diagnosticId: z.uuid(),
       issues: z.array(ExportPreparationIssueSchema).min(1).max(200),
+      preflight: ProductionCheckSchema.optional(),
     })
     .strict(),
   z
@@ -514,12 +518,13 @@ export type ExportPreparationCandidate = Omit<
   'project'
 > & { project: Project };
 export type ExportPreparationResponse =
-  | { status: 'PREPARATION_READY'; candidate: ExportPreparationCandidate }
+  | { status: 'PREPARATION_READY'; candidate: ExportPreparationCandidate; preflight?: ProductionCheck }
   | {
       status: 'BLOCK';
       attemptId: string;
       diagnosticId: string;
       issues: ExportPreparationIssue[];
+      preflight?: ProductionCheck;
     }
   | { status: 'CANCELLED'; attemptId: string };
 export type ExportPreparationDiscardRequest = z.infer<

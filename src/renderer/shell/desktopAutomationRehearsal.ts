@@ -120,6 +120,17 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
             return { ...summary(candidate), ...(action.includeValues ? { details, omittedDetailCount: candidate.changes.length - details.length } : {}) };
           }) });
       }
+      case 'observe': {
+        if (action.expectedRevision !== editor.current.revision || set.revision !== editor.current.revision) {
+          return { ok: false, code: 'REVISION_CONFLICT', message: 'Rebase the rehearsal on the current revision before rendering candidates.' };
+        }
+        if (!set.shotIds.includes(action.shotId)) return { ok: false, code: 'INVALID_REQUEST', message: 'The Shot is not in this rehearsal.' };
+        return result({ status: 'observation-ready', setId: set.id, shotId: action.shotId, revision: set.revision,
+          variants: action.candidateIds.map(id => {
+            const { label, version, changes } = find(id);
+            return { id, label, version, changes };
+          }) });
+      }
       case 'combine': {
         const parents = action.picks.map(pick => find(pick.candidateId));
         const changes = action.picks.flatMap((pick, i) => pick.paths.map(path => {

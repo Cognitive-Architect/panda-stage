@@ -51,8 +51,11 @@ export class ShotStore {
     private readonly editorStore: EditorProjectStore,
     private readonly service: ShotService,
   ) {
-    this.unsubscribeEditor = editorStore.subscribe(() => {
-      this.reconcileSelection();
+    this.unsubscribeEditor = editorStore.subscribeChanges(change => {
+      if (change.instanceChanged || change.shotListChanged ||
+          (this.currentShotId !== null && change.changedShotIds.includes(this.currentShotId))) {
+        this.reconcileSelection();
+      }
     });
     this.reconcileSelection();
   }

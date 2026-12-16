@@ -11,20 +11,13 @@ import {
   layoutSubtitleText,
   layoutSubtitleStack,
   subtitleStyleOrDefault,
+  subtitleY,
 } from '../../../shared/preview/subtitle-layout';
 
 export interface SubtitleRendererProps {
   text: string | null;
   style?: SubtitleStyle;
   placement?: { y: number; height: number };
-}
-
-function subtitleY(position: SubtitleStyle['position']): number {
-  if (position === 'top') return 40;
-  if (position === 'center') {
-    return (PROJECT_HEIGHT - STAGE_CAPTION_SAFE_AREA.height) / 2;
-  }
-  return STAGE_CAPTION_SAFE_AREA.y;
 }
 
 /** Shared, non-listening Konva subtitle projection for editor and preview. */

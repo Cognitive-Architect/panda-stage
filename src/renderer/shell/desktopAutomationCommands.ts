@@ -1,3 +1,5 @@
+import { shotApproval } from '../../domain/services/ShotFinalService';
+import { listShotTakes } from '../../domain/services/ShotTakeService';
 import { DirectorUnitBudgetError, planDesktopDirectorUnit } from './desktopAutomationDirectorUnit';
 import { directorReverseGroups, reverseDirectorReview } from './desktopAutomationDirector';
 import { executeDesktopRehearsal } from './desktopAutomationRehearsal';
@@ -52,7 +54,13 @@ const fail = (code: Extract<DesktopAutomationResult, { ok: false }>['code'], mes
 
 function outcome(beforeRevision: number, data: Record<string, unknown>): DesktopAutomationResult {
   const snapshot = editorProjectStore.getSnapshot()!;
-  return { ok: true, data: { ...data, changed: snapshot.revision !== beforeRevision, revision: snapshot.revision, dirty: snapshot.dirty } };
+  const changed = snapshot.revision !== beforeRevision;
+  const reviewShots = changed && snapshot.project.shotFinals?.flatMap(({ shotId }) => {
+    const approval = shotApproval(snapshot.project, shotId);
+    return approval?.status === 'review' ? [{ shotId, changed: approval.changed }] : [];
+  });
+  return { ok: true, data: { ...data, changed, revision: snapshot.revision, dirty: snapshot.dirty,
+    ...(reviewShots && reviewShots.length && { reviewShots }) } };
 }
 
 function readState(request: DesktopAutomationRendererRequest): DesktopAutomationResult {
@@ -67,7 +75,9 @@ function readState(request: DesktopAutomationRendererRequest): DesktopAutomation
     appVersion: request.appVersion,
     session: { sessionId: request.sessionId, projectId: project.id, instanceId },
     project: { id: project.id, name: project.name, schemaVersion: project.schemaVersion, revision, dirty },
-    shots: project.shots.map(({ id, name, durationMs }) => ({ id, name, durationMs })),
+    shots: project.shots.map(({ id, name, durationMs }) => ({ id, name, durationMs,
+      ...(project.shotTakes && { takes: listShotTakes(project, id) }),
+      ...(project.shotFinals && { approval: shotApproval(project, id) }) })),
     shot: shot ? { id: shot.id, name: shot.name, durationMs: shot.durationMs,
       playheadMs: timelineUiStore.getSnapshot().currentTimeMs,
       ...(shot.creativeIntents?.length ? { arrangements: shot.creativeIntents } : {}),
@@ -349,7 +359,7 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
   }
   if (command.name === 'asset.image.read' || command.name === 'animation.frame.read' || command.name === 'character.appearance.read') return fail('UNAVAILABLE', 'Image observation requires the official desktop dispatch.');
   if (command.name === 'asset.delete') return fail('UNAVAILABLE', 'Asset deletion requires the guarded desktop dispatch.');
-  if (command.name === 'query') return queryDesktopProject(request.sessionId, command.target);
+  if (command.name === 'query') return queryDesktopProject(request.sessionId, command.target, command.snapshot);
   if (command.name === 'project.create' || command.name === 'project.open' || command.name === 'project.close' || command.name === 'project.save') {
     return fail('UNAVAILABLE', 'Project lifecycle commands require the official desktop dispatch.');
   }

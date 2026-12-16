@@ -553,7 +553,7 @@ describe('SelectableLayer interaction adapter', () => {
     expect(resources).toContain('disposeResource');
     expect(stage).toContain('listShotRuntimeImageAssets');
     expect(stage).toContain('buildEditorTemporalCanvasModel');
-    expect(temporalModel).toContain('evaluateShotAtTime(');
+    expect(temporalModel).toMatch(/evaluatePreparedShotAtTime\(prepareShotCached\(project, shot\), currentTimeMs\)/u);
     expect(temporalModel).toContain('projectShotDialogueVisual(');
     expect(stage).toContain('data-temporal-inspection');
     expect(stage).toContain('dropDisabled={!snapshot || !shot}');

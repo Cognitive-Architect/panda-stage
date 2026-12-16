@@ -43,10 +43,15 @@ const observeHistory = z.strictObject({ ...base, action: z.literal('observe-hist
   episodeId: id, shotId: id, timeMs: clock, jobId: z.uuid(),
 });
 const locateResource = z.strictObject({ ...base, action: z.literal('locate-resource'), resourceRecordId: id });
+const assetReferences = z.strictObject({
+  ...base, action: z.literal('asset-references'), episodeId: id,
+  assetIds: z.array(z.uuid()).min(1).max(12).refine(ids => new Set(ids).size === ids.length, 'Use unique asset IDs.'),
+  offset: clock.max(100_000).optional(), limit: z.number().int().min(1).max(20).optional(),
+});
 const query = z.strictObject({
   ...base, action: z.literal('query'), episodeId: id.optional(), openingShotId: id.optional(), identityIds: z.array(id).max(32).optional(),
   topic: label.optional(), resourceStatus: z.enum(['unused-candidate', 'used', 'director-approved']).optional(), storyTime: clock.optional(), offset: clock.optional(),
   limit: z.number().int().min(1).max(24).optional(),
 });
-export const DesktopSeriesCommandSchema = z.discriminatedUnion('action', [link, bind, record, capture, withdraw, saveResource, withdrawResource, locateEvidence, observeEvidence, observeHistory, locateResource, query]);
+export const DesktopSeriesCommandSchema = z.discriminatedUnion('action', [link, bind, record, capture, withdraw, saveResource, withdrawResource, locateEvidence, observeEvidence, observeHistory, locateResource, assetReferences, query]);
 export type DesktopSeriesCommand = z.infer<typeof DesktopSeriesCommandSchema>;

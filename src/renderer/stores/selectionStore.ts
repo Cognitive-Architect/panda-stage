@@ -485,9 +485,14 @@ export class LayerSelectionStore {
       'getCurrentShotId' | 'subscribe'
     >,
   ) {
-    this.unsubscribeEditor = editorStore.subscribe(() =>
-      this.reconcileSelection(),
-    );
+    this.unsubscribeEditor = editorStore.subscribeChanges(change => {
+      const shotId = currentShot.getCurrentShotId();
+      if (change.instanceChanged || change.shotListChanged ||
+          (shotId !== null && change.changedShotIds.includes(shotId)) ||
+          change.changedFields.some(field => field === 'characters' || field === 'animations' || field === 'assets')) {
+        this.reconcileSelection();
+      }
+    });
     this.unsubscribeShot = currentShot.subscribe(() =>
       this.reconcileSelection(),
     );

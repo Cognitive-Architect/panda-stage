@@ -2,7 +2,8 @@ import {
   applyResolvedCoverageMasks,
   evaluateLayerMotionAtTime,
   buildEditorStageRenderModel,
-  evaluateShotAtTime,
+  evaluatePreparedShotAtTime,
+  prepareShotCached,
   projectShotDialogueVisual,
   resolveLayerImageAsset,
   resolveShotCoverageMasks,
@@ -66,10 +67,8 @@ export interface EditorTemporalCanvasModel {
  * Inspector edits agree. Authored Expression events at 0:00 are projected
  * separately; Preview and Export use the formal runtime evaluator.
  */
-function buildBaseEditorShot(project: Project, shot: Shot): EvaluatedShot {
-  const evaluatedAtZero = new Map(
-    evaluateShotAtTime(shot, 0, project).layers.map((layer) => [layer.id, layer]),
-  );
+function buildBaseEditorShot(project: Project, shot: Shot, formalAtZero: EvaluatedShot): EvaluatedShot {
+  const evaluatedAtZero = new Map(formalAtZero.layers.map((layer) => [layer.id, layer]));
   const layers = [...shot.layers]
     .sort((left, right) => left.zIndex - right.zIndex)
     .map((layer): EvaluatedLayer => {
@@ -157,12 +156,16 @@ export function evaluateEditorCanvasShot(
     return projectShotDialogueVisual(
       project,
       shot,
-      evaluateShotAtTime(shot, currentTimeMs, project),
+      evaluatePreparedShotAtTime(prepareShotCached(project, shot), currentTimeMs),
       activeDialogueId,
       dialogueSilence,
     );
   }
-  const baseEditorShot = buildBaseEditorShot(project, shot);
+  const atZero = evaluatePreparedShotAtTime(prepareShotCached(project, shot), 0);
+  const baseEditorShot = buildBaseEditorShot(project, shot, atZero);
+  let projectedAtZero: EvaluatedShot | undefined;
+  const dialogueAtZero = (): EvaluatedShot => projectedAtZero ??=
+    projectShotDialogueVisual(project, shot, atZero, activeDialogueId, dialogueSilence);
   // Keep base transform editing at 0:00, while showing any formally authored
   // Expression switch or configured talking face at zero. Only the face
   // state is projected so the base transforms remain editable.
@@ -180,9 +183,8 @@ export function evaluateEditorCanvasShot(
       event.startMs === 0,
   )
     ? (() => {
-        const atZero = evaluateShotAtTime(shot, 0, project);
         const formal = hasConfiguredTalkingFace || manualAtZero.size > 0
-          ? projectShotDialogueVisual(project, shot, atZero, activeDialogueId, dialogueSilence) : atZero;
+          ? dialogueAtZero() : atZero;
         return {
           ...baseEditorShot,
           layers: baseEditorShot.layers.map((layer) => {
@@ -212,7 +214,7 @@ export function evaluateEditorCanvasShot(
       parentLayerId || parentSpaceOffset || parentKeys?.length || shotMotion?.tracks.some(({ target }) => target.kind === 'layer'))
     .flatMap((layer) => [layer.id, layer.parentLayerId, ...(layer.parentKeys?.map((key) => key.parentLayerId ?? undefined) ?? [])]));
   if (members.size) {
-    const formal = projectShotDialogueVisual(project, shot, evaluateShotAtTime(shot, 0, project), activeDialogueId, dialogueSilence);
+    const formal = dialogueAtZero();
     const evaluatedById = new Map(formal.layers.map((layer) => [layer.id, layer]));
     return { ...zeroTimeExpressionShot, layers: zeroTimeExpressionShot.layers.map((layer) =>
       members.has(layer.id) ? evaluatedById.get(layer.id)! : layer) };

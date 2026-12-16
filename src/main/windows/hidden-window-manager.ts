@@ -1,8 +1,9 @@
 import { BrowserWindow } from 'electron';
+import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import {
   ExportFrameFailedSchema,
-  ExportFrameReadySchema,
+  ExportFrameTransportReadySchema,
   ExportLoadProbeRequestSchema,
   ExportLoadFormalRequestSchema,
   ExportFormalLoadedSchema,
@@ -10,14 +11,18 @@ import {
   ExportRenderFrameRequestSchema,
   type ExportFrameFailed,
   type ExportFrameReady,
+  type ExportFrameTransportReady,
   type ExportLoadProbeRequest,
   type ExportLoadFormalRequest,
+  type HiddenExportLoadFormalRequest,
   type ExportFormalLoaded,
   type ExportProbeLoaded,
   type ExportRenderFrameRequest,
 } from '../../shared/export-types';
 import {
   EXPORT_DRAW_MODE_QUERY_PARAM,
+  EXPORT_DIRTY_RECTS_QUERY_PARAM,
+  EXPORT_DIRECT_TARGET_QUERY_PARAM,
   EXPORT_FRAME_TIMING_QUERY_PARAM,
   resolveFormalExportDrawMode,
   type ExportDrawMode,
@@ -28,10 +33,12 @@ import {
   type ExportPngMode,
 } from '../../shared/export-png-mode';
 import { IPC_CHANNELS } from '../../shared/ipc/channels';
+import { planFormalMediaTransport, type FormalMediaLineage } from './formal-media-transport';
 
 const READY_TIMEOUT_MS = 10_000;
 const LOAD_TIMEOUT_MS = 10_000;
 const FRAME_TIMEOUT_MS = 15_000;
+const FORMAL_REUSE_IDLE_MS = 2_000;
 
 interface PendingRequest<TRequest, TResponse> {
   request: TRequest;
@@ -40,13 +47,24 @@ interface PendingRequest<TRequest, TResponse> {
   timeout: NodeJS.Timeout;
 }
 
+type FormalLoadAck = Extract<ExportFormalLoaded, { acknowledged: true }>;
+type PendingFormalLoad = PendingRequest<HiddenExportLoadFormalRequest, ExportFormalLoaded> & {
+  nextMediaLineage?: FormalMediaLineage;
+};
+
 export class HiddenWindowManager {
+  readonly supportsRawRgba = true;
+  readonly directTargetOutput = process.env.PANDA_STAGE_EXPORT_DIRECT_TARGET === '1';
+  private rawFrameBase: Extract<ExportFrameReady, { rgbaBytes: Uint8Array }> | undefined;
+  private visualCacheGeneration = '0';
+  private readonly dirtyRects = process.env.PANDA_STAGE_EXPORT_DIRTY_RECTS === '1';
   private readonly frameTiming: boolean;
   private nextFormalDrawMode: ExportDrawMode;
   private nextFormalPngMode: ExportPngMode;
   private jobModeLock: {
     drawMode: ExportDrawMode;
     pngMode: ExportPngMode;
+    kind: 'probe' | 'formal';
   } | null = null;
   private windowDrawMode: ExportDrawMode | null = null;
   private windowPngMode: ExportPngMode | null = null;
@@ -59,14 +77,17 @@ export class HiddenWindowManager {
     ExportLoadProbeRequest,
     ExportProbeLoaded
   > | null = null;
-  private pendingFormalLoad: PendingRequest<
-    ExportLoadFormalRequest,
-    ExportFormalLoaded
-  > | null = null;
+  private pendingFormalLoad: PendingFormalLoad | null = null;
+  private previousFormalMedia: FormalMediaLineage | undefined;
   private pendingFrame: PendingRequest<
     ExportRenderFrameRequest,
     ExportFrameReady
   > | null = null;
+  private formalReuseScopes = 0;
+  private formalReuseIdle: NodeJS.Timeout | null = null;
+  private canRetainLoadedWindow = false;
+  private formalLoadVisualGeneration = '0';
+  private retiredWindowJobId: string | null = null;
   private readonly cancelledJobIds = new Set<string>();
 
   constructor(
@@ -76,7 +97,7 @@ export class HiddenWindowManager {
       frameTiming?: boolean;
     } = {},
   ) {
-    this.frameTiming = options.frameTiming ?? false;
+    this.frameTiming = options.frameTiming ?? (process.env.PANDA_STAGE_EXPORT_FRAME_TIMING === '1');
     this.nextFormalDrawMode =
       options.formalDrawMode ??
       resolveFormalExportDrawMode(process.env.PANDA_STAGE_EXPORT_DRAW_MODE);
@@ -103,13 +124,52 @@ export class HiddenWindowManager {
     };
   }
 
+  get visualCacheIdentity(): string {
+    const draw = this.jobModeLock?.drawMode ?? this.nextFormalDrawMode;
+    const png = this.jobModeLock?.pngMode ?? this.nextFormalPngMode;
+    return draw + ':' + png + (this.dirtyRects ? ':dirty-rects' : '') + ':' + this.visualCacheGeneration;
+  }
+
+  invalidateVisualCache(): void {
+    this.rawFrameBase = undefined;
+    // A runtime font or GPU change invalidates the startup fingerprint.
+    // Different processes must not collide after the same number of events.
+    this.visualCacheGeneration = randomUUID();
+    this.canRetainLoadedWindow = false;
+    this.previousFormalMedia = undefined;
+    if (!this.jobModeLock && this.formalReuseIdle) this.close();
+  }
+
+  /** One existing renderer, no extra reservation. Each formal job still owns
+   * its normal lease; keep a healthy idle process only between batch turns. */
+  beginBoundedFormalReuse(): () => void {
+    this.formalReuseScopes++;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.formalReuseScopes--;
+      // Background render may already own the same Window again. Do not
+      // dispose an active owner as part of the foreground batch cleanup.
+      if (this.formalReuseScopes === 0 && !this.jobModeLock && this.formalReuseIdle) this.close();
+    };
+  }
+
+  private clearFormalReuseIdle(): void {
+    if (this.formalReuseIdle) clearTimeout(this.formalReuseIdle);
+    this.formalReuseIdle = null;
+  }
+
   async prepareJob(kind: 'probe' | 'formal' = 'probe'): Promise<void> {
     const drawMode = kind === 'formal' ? this.nextFormalDrawMode : 'legacy-raf';
     const pngMode = kind === 'formal' ? this.nextFormalPngMode : 'legacy-blob';
     if (this.jobModeLock) {
       throw new Error('Hidden window is already prepared for another Job.');
     }
-    const jobModeLock = { drawMode, pngMode };
+    // Do not change the legacy probe's window/handshake lifecycle.
+    if ((kind === 'probe' && this.formalReuseIdle) || this.getWindow()?.webContents.isCrashed?.()) this.close();
+    this.clearFormalReuseIdle();
+    const jobModeLock = { drawMode, pngMode, kind };
     this.jobModeLock = jobModeLock;
     try {
       await this.create(drawMode, pngMode);
@@ -119,9 +179,29 @@ export class HiddenWindowManager {
     }
   }
 
-  releaseJob(): void {
+  releaseJob(jobId?: string): void {
+    const ownedJobId = this.loadedJobId ?? this.pendingFormalLoad?.request.jobId ?? this.pendingLoad?.request.jobId;
+    if (jobId && ownedJobId && jobId !== ownedJobId) return;
+    this.rawFrameBase = undefined;
+    const lock = this.jobModeLock;
     this.jobModeLock = null;
-    this.close();
+    const window = this.getWindow();
+    const retain = this.formalReuseScopes > 0 && lock?.kind === 'formal' && window &&
+      !window.webContents.isCrashed?.() && this.canRetainLoadedWindow && this.loadedJobId &&
+      !this.pendingLoad && !this.pendingFormalLoad && !this.pendingFrame;
+    if (!retain) {
+      this.close();
+      return;
+    }
+    this.retiredWindowJobId = this.loadedJobId;
+    this.loadedJobId = null; // released identity cannot request another frame
+    this.canRetainLoadedWindow = false; // a fresh formal load must acknowledge
+    this.cancelledJobIds.clear();
+    this.clearFormalReuseIdle();
+    this.formalReuseIdle = setTimeout(() => {
+      if (!this.jobModeLock && this.getWindow() === window) this.close();
+    }, FORMAL_REUSE_IDLE_MS);
+    this.formalReuseIdle.unref();
   }
 
   getWindow(): BrowserWindow | null {
@@ -175,11 +255,15 @@ export class HiddenWindowManager {
     this.windowPngMode = pngMode;
 
     window.once('closed', () => {
-      if (this.window === window) {
-        this.window = null;
-        this.windowDrawMode = null;
-        this.windowPngMode = null;
-      }
+      if (this.window !== window) return;
+      this.window = null;
+      this.windowDrawMode = null;
+      this.windowPngMode = null;
+      this.loadedJobId = null;
+      this.retiredWindowJobId = null;
+      this.canRetainLoadedWindow = false;
+      this.previousFormalMedia = undefined;
+      this.clearFormalReuseIdle();
       this.rejectReady(new Error('Hidden window closed before ready.'));
       this.rejectPendingRequests(
         new Error('Hidden window closed during frame export.'),
@@ -192,6 +276,8 @@ export class HiddenWindowManager {
         const hiddenUrl = new URL('hidden.html', developmentUrl);
         hiddenUrl.searchParams.set(EXPORT_DRAW_MODE_QUERY_PARAM, drawMode);
         hiddenUrl.searchParams.set(EXPORT_PNG_MODE_QUERY_PARAM, pngMode);
+        if (this.directTargetOutput) hiddenUrl.searchParams.set(EXPORT_DIRECT_TARGET_QUERY_PARAM, '1');
+        if (this.dirtyRects) hiddenUrl.searchParams.set(EXPORT_DIRTY_RECTS_QUERY_PARAM, 'true');
         if (this.frameTiming) {
           hiddenUrl.searchParams.set(EXPORT_FRAME_TIMING_QUERY_PARAM, 'true');
         }
@@ -200,6 +286,8 @@ export class HiddenWindowManager {
         const query = {
           [EXPORT_DRAW_MODE_QUERY_PARAM]: drawMode,
           [EXPORT_PNG_MODE_QUERY_PARAM]: pngMode,
+          ...(this.directTargetOutput ? { [EXPORT_DIRECT_TARGET_QUERY_PARAM]: '1' } : {}),
+          ...(this.dirtyRects ? { [EXPORT_DIRTY_RECTS_QUERY_PARAM]: 'true' } : {}),
           ...(this.frameTiming
             ? { [EXPORT_FRAME_TIMING_QUERY_PARAM]: 'true' }
             : {}),
@@ -217,7 +305,7 @@ export class HiddenWindowManager {
       return window;
     } catch (error) {
       void readyPromise.catch(() => undefined);
-      this.close();
+      if (this.window === window) this.close();
       throw error;
     }
   }
@@ -231,6 +319,10 @@ export class HiddenWindowManager {
     if (this.pendingLoad || this.pendingFormalLoad || this.pendingFrame) {
       throw new Error('Hidden window is busy with another export request.');
     }
+
+    this.canRetainLoadedWindow = false;
+    this.previousFormalMedia = undefined;
+    this.loadedJobId = null;
 
     const promise = new Promise<ExportProbeLoaded>((resolve, reject) => {
       this.pendingLoad = {
@@ -251,7 +343,7 @@ export class HiddenWindowManager {
 
   async loadFormal(
     rawRequest: ExportLoadFormalRequest,
-  ): Promise<ExportFormalLoaded> {
+  ): Promise<FormalLoadAck> {
     const request = ExportLoadFormalRequestSchema.parse(rawRequest) as ExportLoadFormalRequest;
     console.info('Hidden formal export draw mode selected.', {
       jobId: request.jobId,
@@ -267,17 +359,60 @@ export class HiddenWindowManager {
         }),
     );
     this.cancelledJobIds.delete(request.jobId);
-    const window = this.requireWindow();
     if (this.pendingLoad || this.pendingFormalLoad || this.pendingFrame) {
       throw new Error('Hidden window is busy with another export request.');
     }
 
+    // Fallback encoders can retry the same Job and frame numbers. A fresh
+    // webContents is the generation fence for a same-ID retry, not just the
+    // on-wire job or attempt fields. G handoffs to a different ID stay warm.
+    if (this.retiredWindowJobId === request.jobId) await this.reopenForFormalLoad(request.jobId);
+
+    const initialWindow = this.requireWindow();
+    const lock = this.jobModeLock;
+    const plan: ReturnType<typeof planFormalMediaTransport> = this.formalReuseScopes > 0 && lock?.kind === 'formal'
+      ? planFormalMediaTransport(request, this.previousFormalMedia) : { request, next: undefined };
+    const ack = await this.sendFormalLoad(initialWindow, plan.request, plan.next);
+    if (ack.acknowledged) return ack;
+
+    // A previous generation may have been dropped (e.g. reload). Main still
+    // owns the complete frozen payload. Repair once with a fresh sender and
+    // full bytes before any frame is accepted; never discard asset identities.
+    if (!plan.request.retainedMedia || !lock || this.jobModeLock !== lock ||
+      this.getWindow() !== initialWindow || this.cancelledJobIds.has(request.jobId)) {
+      throw new Error('The inherited formal media load lost its render lease.');
+    }
+    await this.reopenForFormalLoad(request.jobId);
+    const fallbackPlan = this.formalReuseScopes > 0 ? planFormalMediaTransport(request, undefined) : { request, next: undefined };
+    const fallback = await this.sendFormalLoad(this.requireWindow(), fallbackPlan.request, fallbackPlan.next);
+    if (!fallback.acknowledged) throw new Error('The renderer rejected a full formal media load.');
+    return fallback;
+  }
+
+  private async reopenForFormalLoad(jobId: string): Promise<void> {
+    const lock = this.jobModeLock;
+    if (!lock) throw new Error('A formal retry requires an active render lease.');
+    this.close();
+    await this.create(lock.drawMode, lock.pngMode);
+    if (this.jobModeLock !== lock || this.cancelledJobIds.has(jobId)) {
+      throw new Error('The formal retry lost its render lease.');
+    }
+  }
+
+  private sendFormalLoad(window: BrowserWindow, request: HiddenExportLoadFormalRequest, nextMediaLineage?: FormalMediaLineage): Promise<ExportFormalLoaded> {
+    this.retiredWindowJobId = null;
+    this.canRetainLoadedWindow = false;
+    this.previousFormalMedia = undefined;
+    this.loadedJobId = null;
+    this.formalLoadVisualGeneration = this.visualCacheGeneration;
     const promise = new Promise<ExportFormalLoaded>((resolve, reject) => {
       this.pendingFormalLoad = {
         request,
+        nextMediaLineage,
         resolve,
         reject,
         timeout: setTimeout(() => {
+          if (this.pendingFormalLoad?.request !== request) return;
           this.pendingFormalLoad = null;
           reject(
             new Error(`Job ${request.jobId} formal-load handshake timed out.`),
@@ -285,7 +420,15 @@ export class HiddenWindowManager {
         }, LOAD_TIMEOUT_MS),
       };
     });
-    window.webContents.send(IPC_CHANNELS.EXPORT_LOAD_FORMAL, request);
+    try { window.webContents.send(IPC_CHANNELS.EXPORT_LOAD_FORMAL, request); }
+    catch (error) {
+      const pending = this.pendingFormalLoad;
+      if (pending?.request === request) {
+        clearTimeout(pending.timeout);
+        this.pendingFormalLoad = null;
+        pending.reject(error instanceof Error ? error : new Error('The formal media load could not be sent.'));
+      }
+    }
     return promise;
   }
 
@@ -293,6 +436,15 @@ export class HiddenWindowManager {
     rawRequest: ExportRenderFrameRequest,
   ): Promise<ExportFrameReady> {
     const request = ExportRenderFrameRequestSchema.parse(rawRequest);
+    const base = this.rawFrameBase;
+    const offerBase = this.dirtyRects && this.windowDrawMode === 'explicit-sync' && !this.directTargetOutput &&
+      request.rgbaAttemptId && base?.rgbaAttemptId === request.rgbaAttemptId &&
+      base.jobId === request.jobId && base.frameIndex < request.frameIndex;
+    if (offerBase) request.rgbaBaseFrameIndex = base.frameIndex;
+    else {
+      delete request.rgbaBaseFrameIndex;
+      this.rawFrameBase = undefined;
+    }
     const window = this.requireWindow();
     if (this.loadedJobId !== request.jobId) {
       throw new Error(`Hidden window has not loaded Job ${request.jobId}.`);
@@ -354,13 +506,20 @@ export class HiddenWindowManager {
     }
     clearTimeout(pending.timeout);
     this.pendingFormalLoad = null;
+    if (!payload.acknowledged) {
+      if (!pending.request.retainedMedia) pending.reject(new Error('The renderer rejected a full formal media load.'));
+      else pending.resolve(payload);
+      return;
+    }
     this.loadedJobId = payload.jobId;
+    this.canRetainLoadedWindow = this.formalLoadVisualGeneration === this.visualCacheGeneration;
+    if (this.canRetainLoadedWindow && this.formalReuseScopes > 0) this.previousFormalMedia = pending.nextMediaLineage;
     pending.resolve(payload);
   }
 
-  markFrameReady(senderId: number, rawPayload: ExportFrameReady): void {
+  markFrameReady(senderId: number, rawPayload: ExportFrameTransportReady): void {
     this.assertSender(senderId);
-    const payload = ExportFrameReadySchema.parse(rawPayload);
+    const payload = ExportFrameTransportReadySchema.parse(rawPayload);
     if (this.cancelledJobIds.has(payload.jobId)) return;
     const pending = this.pendingFrame;
     if (
@@ -378,6 +537,39 @@ export class HiddenWindowManager {
 
     clearTimeout(pending.timeout);
     this.pendingFrame = null;
+    const responseAttempt = 'rgbaAttemptId' in payload ? payload.rgbaAttemptId : undefined;
+    if (pending.request.rgbaAttemptId !== responseAttempt) {
+      this.canRetainLoadedWindow = false;
+      pending.reject(new Error('Frame payload did not match the active export transport.'));
+      return;
+    }
+    if ('rgbaPatch' in payload) {
+      const base = this.rawFrameBase;
+      if (!base || payload.rgbaBaseFrameIndex !== pending.request.rgbaBaseFrameIndex || payload.rgbaBaseFrameIndex !== base.frameIndex ||
+          payload.jobId !== base.jobId || payload.rgbaAttemptId !== base.rgbaAttemptId ||
+          payload.width !== base.width || payload.height !== base.height) {
+        this.rawFrameBase = undefined;
+        this.canRetainLoadedWindow = false;
+        pending.reject(new Error('Hidden RGBA patch does not match the accepted base frame.'));
+        return;
+      }
+      const { rgbaPatch, ...identity } = payload;
+      const { jobId, frameIndex, timeMs, shotId, shotLocalTimeMs, width, height, rgbaAttemptId } = identity;
+      // The encoder or a frame checkpoint can still hold the old immutable
+      // bytes. Only allocate a new full buffer if pixels actually changed.
+      const rgbaBytes = rgbaPatch ? Uint8Array.from(base.rgbaBytes) : base.rgbaBytes;
+      if (rgbaPatch) for (let row = 0; row < rgbaPatch.height; row++) {
+        const rowBytes = rgbaPatch.width * 4;
+        rgbaBytes.set(rgbaPatch.bytes.subarray(row * rowBytes, (row + 1) * rowBytes),
+          ((rgbaPatch.y + row) * identity.width + rgbaPatch.x) * 4);
+      }
+      const complete = { jobId, frameIndex, timeMs, shotId, shotLocalTimeMs, width, height, rgbaAttemptId, rgbaBytes };
+      this.rawFrameBase = complete;
+      pending.resolve(complete);
+      return;
+    }
+    this.rawFrameBase = this.dirtyRects && !this.directTargetOutput && this.windowDrawMode === 'explicit-sync' &&
+      'rgbaBytes' in payload ? payload : undefined;
     pending.resolve(payload);
   }
 
@@ -416,6 +608,10 @@ export class HiddenWindowManager {
       this.pendingLoad?.request.jobId === jobId ||
       this.pendingFormalLoad?.request.jobId === jobId ||
       this.pendingFrame?.request.jobId === jobId;
+    if (ownsJob) {
+      this.canRetainLoadedWindow = false;
+      this.previousFormalMedia = undefined;
+    }
     this.cancelledJobIds.add(jobId);
 
     const window = this.getWindow();
@@ -448,12 +644,17 @@ export class HiddenWindowManager {
   }
 
   close(): void {
+    this.rawFrameBase = undefined;
+    this.clearFormalReuseIdle();
+    this.canRetainLoadedWindow = false;
+    this.previousFormalMedia = undefined;
     const cleanupError = new Error('Hidden window closed during cleanup.');
     this.rejectReady(cleanupError);
     this.rejectPendingRequests(cleanupError);
     this.loadedJobId = null;
     this.windowDrawMode = null;
     this.windowPngMode = null;
+    this.retiredWindowJobId = null;
     this.cancelledJobIds.clear();
     const window = this.getWindow();
     this.window = null;
@@ -471,6 +672,7 @@ export class HiddenWindowManager {
   }
 
   private selectFallbacksForNextFormalJob(): void {
+    this.canRetainLoadedWindow = false;
     if (this.windowDrawMode === 'explicit-sync') {
       // The current Job still fails and is cleaned up. Only the next formal
       // Job may use the retained rAF mode.

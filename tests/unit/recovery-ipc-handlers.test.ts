@@ -70,6 +70,7 @@ function dependencies(): {
     autosaveService: {
       track: vi.fn(),
       update: vi.fn(),
+      updateShots: vi.fn(),
       stop: vi.fn().mockResolvedValue(undefined),
     } as unknown as AutosaveService,
   };
@@ -90,6 +91,7 @@ describe('recovery IPC handlers', () => {
     expect([...electronMocks.handlers.keys()]).toEqual([
       IPC_CHANNELS.AUTOSAVE_TRACK,
       IPC_CHANNELS.AUTOSAVE_UPDATE,
+      IPC_CHANNELS.AUTOSAVE_UPDATE_SHOTS,
       IPC_CHANNELS.AUTOSAVE_STOP,
       IPC_CHANNELS.RECOVERY_DETECT,
       IPC_CHANNELS.RECOVERY_RESTORE,
@@ -120,6 +122,25 @@ describe('recovery IPC handlers', () => {
       }),
     ).rejects.toThrow();
     expect(services.autosaveService.track).not.toHaveBeenCalled();
+  });
+
+  it('keeps incremental autosave on the same trusted renderer boundary', () => {
+    const services = dependencies();
+    vi.mocked(services.autosaveService.updateShots).mockReturnValue('f1000000-0000-4000-8000-000000000002');
+    registerRecoveryIpcHandlers({ getMainWindow: () => mainWindow(42), ...services });
+    const handler = electronMocks.handlers.get(IPC_CHANNELS.AUTOSAVE_UPDATE_SHOTS)!;
+    const request = {
+      projectRoot, projectId: project.id, openInstanceId: 4, dirty: true,
+      baseToken: 'f1000000-0000-4000-8000-000000000001', baseRevision: 2, revision: 3,
+      updatedAt: project.updatedAt, replacements: [{ index: 0, shot: project.shots[0] }],
+    };
+    expect(() => handler(event(7), request)).toThrow('untrusted sender');
+    expect(() => handler(event(), { ...request, baseRevision: -1 })).toThrow();
+    expect(services.autosaveService.updateShots).not.toHaveBeenCalled();
+    expect(handler(event(), request)).toEqual({
+      ok: true, updateToken: 'f1000000-0000-4000-8000-000000000002',
+    });
+    expect(services.autosaveService.updateShots).toHaveBeenCalledOnce();
   });
 
   it('rejects an untrusted renderer before recovery detection', async () => {

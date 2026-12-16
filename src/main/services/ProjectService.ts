@@ -23,6 +23,7 @@ import {
   type ProjectDocument,
   type ProjectErrorCode,
   type ProjectSaveTemplateRequest,
+  type ProjectTrackedSaveRequest,
 } from '../../shared/project-api';
 import {
   AtomicWriteCommitRejectedError,
@@ -32,6 +33,7 @@ import {
 } from './ProjectFileSystemService';
 import { ProjectOperationCoordinator } from './ProjectOperationCoordinator';
 import { PathService } from './PathService';
+import { ProjectSnapshotEncoder } from './project-snapshot-encoder';
 
 export type ProjectSaveSource = 'explicit-save' | 'transaction';
 
@@ -55,6 +57,7 @@ export interface ProjectServiceOptions {
   getCurrentProjectSnapshot?: (
     projectRoot: string,
   ) => ProjectRevisionSnapshot | null;
+  borrowTrackedProjectForSave?: (request: ProjectTrackedSaveRequest) => Project | null;
 }
 
 export interface ProjectRevisionSnapshot {
@@ -115,6 +118,9 @@ export class ProjectService {
     | ((projectRoot: string) => ProjectRevisionSnapshot | null)
     | null;
 
+  private readonly borrowTrackedProjectForSave: ProjectServiceOptions['borrowTrackedProjectForSave'];
+  private readonly trackedSaveEncoder = new ProjectSnapshotEncoder();
+
   constructor(options: ProjectServiceOptions = {}) {
     this.fileSystem = options.fileSystem ?? new ProjectFileSystemService();
     this.now = options.now ?? (() => new Date());
@@ -127,6 +133,7 @@ export class ProjectService {
     this.pathService = options.pathService ?? new PathService();
     this.getCurrentProjectSnapshot =
       options.getCurrentProjectSnapshot ?? null;
+    this.borrowTrackedProjectForSave = options.borrowTrackedProjectForSave;
   }
 
   async create(
@@ -404,6 +411,33 @@ export class ProjectService {
     );
   }
 
+  /** Use the existing formal save writer with the exact acknowledged Main-owned Project. */
+  async saveTracked(request: ProjectTrackedSaveRequest): Promise<ProjectDocument> {
+    const projectRoot = this.resolveProjectRoot(request.projectRoot);
+    return this.coordinator.runExclusive(projectRoot, async () => {
+      const existingDocument = await this.open(projectRoot);
+      const proof = { ...request, projectRoot };
+      const project = this.borrowTrackedProjectForSave?.(proof);
+      const stale = () => {
+        const current = this.getCurrentProjectSnapshot?.(projectRoot);
+        return new ProjectServiceError(
+          'PROJECT_SAVE_STALE_REVISION', projectRoot,
+          `Cannot save revision ${request.revision} at ${projectRoot}: the acknowledged open Project changed. Refresh and retry without discarding newer changes.`,
+          { currentProject: current?.project, currentRevision: current?.revision },
+        );
+      };
+      if (!project) throw stale();
+      this.assertSaveIdentity(projectRoot, existingDocument, project);
+      return this.commitValidatedProject(
+        projectRoot, project, request.revision, 'explicit-save',
+        () => {
+          if (this.borrowTrackedProjectForSave?.(proof) !== project) throw stale();
+        },
+        true,
+      );
+    });
+  }
+
   async transact<T>(
     rawProjectRoot: string,
     operation: (transaction: ProjectTransaction) => Promise<T>,
@@ -444,14 +478,7 @@ export class ProjectService {
       throw this.mapError('save', projectRoot, error);
     }
 
-    if (existingDocument.project.id !== project.id) {
-      throw new ProjectServiceError(
-        'PROJECT_ID_MISMATCH',
-        projectRoot,
-        `Cannot save project at ${projectRoot}: project identity mismatch; the existing project ID is ${existingDocument.project.id}, but the incoming project ID is ${project.id}.`,
-      );
-    }
-
+    this.assertSaveIdentity(projectRoot, existingDocument, project);
     const authoritativeGuard =
       enforceAuthoritativeSnapshot &&
       revision !== undefined &&
@@ -472,20 +499,43 @@ export class ProjectService {
           }
         : undefined;
 
+    return this.commitValidatedProject(
+      projectRoot, project, revision,
+      enforceAuthoritativeSnapshot ? 'explicit-save' : 'transaction', combinedCommitGuard,
+    );
+  }
+
+  private assertSaveIdentity(projectRoot: string, existingDocument: ProjectDocument, project: Project): void {
+    if (existingDocument.project.id !== project.id) {
+      throw new ProjectServiceError(
+        'PROJECT_ID_MISMATCH',
+        projectRoot,
+        `Cannot save project at ${projectRoot}: project identity mismatch; the existing project ID is ${existingDocument.project.id}, but the incoming project ID is ${project.id}.`,
+      );
+    }
+  }
+
+  private async commitValidatedProject(
+    projectRoot: string,
+    project: Project,
+    revision: number | undefined,
+    source: ProjectSaveSource,
+    commitGuard?: () => void,
+    tracked = false,
+  ): Promise<ProjectDocument> {
     try {
       await this.fileSystem.writeProjectFileAtomically(
         projectRoot,
-        this.serialize(project),
-        combinedCommitGuard,
+        tracked ? this.trackedSaveEncoder.encode(project) : this.serialize(project),
+        commitGuard,
       );
       try {
-        await this.onProjectSaved?.(projectRoot, project, revision, {
-          source: enforceAuthoritativeSnapshot ? 'explicit-save' : 'transaction',
-        });
+        await this.onProjectSaved?.(projectRoot, project, revision, { source });
       } catch (error) {
         this.onPostSaveError(error);
       }
-      return this.document(projectRoot, project);
+      // Return a detached result to callers, not the borrowed Main snapshot.
+      return this.document(projectRoot, tracked ? structuredClone(project) : project);
     } catch (error) {
       if (error instanceof AtomicWriteCommitRejectedError) {
         if (error.cause instanceof ProjectServiceError) {

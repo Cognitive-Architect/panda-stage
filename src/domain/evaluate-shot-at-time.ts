@@ -1,10 +1,8 @@
-import { shotWithRetainedInterpolation } from './retained-shot-interpolation';
 import { resolveActiveSkinIdAtTime, resolveEffectiveRig, resolveLayerCharacter } from './selectors/layerCharacterAppearance';
-import { applyLayerParenting } from './layer-parent-space';
+import { applyLayerParenting, resolveActiveLayerParentScope, resolvePreparedConstraintGroups, resolvePreparedParentScope } from './layer-parent-space';
 import { resolveLayerAnimationTimeLink } from './animation-time-link';
 import {
   applyResolvedCoverageMasks,
-  resolveShotCoverageMasks,
   type EvaluatedCoverageMask,
 } from './coverage-mask';
 import type { AffineMatrix2D } from '../shared/affine-matrix';
@@ -14,8 +12,11 @@ import type {
   BakedCharacterAction,
   LayeredCharacterAction,
   Layer,
+  LayerParentKey,
   MouthPose,
+  MoveEvent,
   Project,
+  ShakeEvent,
   Shot,
   TimelineEvent,
   GraphicPlaybackEvent,
@@ -34,7 +35,21 @@ import {
 } from './models/flaGraphicTimeline';
 import { LAYER_MAX_SCALE, LAYER_MIN_SCALE } from './constants';
 import { TIMELINE_FPS, frameTimeMs, isValidFrameTime, isValidSignedFrameTime } from './timeline/frame-grid';
-import { evaluateLayerMotionAtTime, type EvaluatedLayerMotion } from './evaluate-layer-motion';
+import {
+  compareTimelineEventOrder,
+  evaluateLayerMotionAtTime,
+  evaluateLayerMotionFromEvents,
+  type EvaluatedLayerMotion,
+} from './evaluate-layer-motion';
+import {
+  hasPreparedShotRuntime,
+  preparedLayerEvents,
+  prepareShot,
+  type LocalLayerActivity,
+  type PreparedLayerEvents,
+  type PreparedShot,
+  type PreparedShotLookups,
+} from './prepared-shot';
 import { evaluateAnimationClipAtTime, evaluateAnimationEase, type EvaluatedAnimationValue } from './evaluate-animation-core';
 import { composeCharacterControllerValues } from './evaluate-character-controller';
 import {
@@ -549,6 +564,43 @@ export interface EvaluatedLayerPreTrackState {
   readonly animationFrame?: EvaluatedLayer['animationFrame'];
 }
 
+function lastPreparedMouthCue(cues: readonly MouthCueEvent[], timeMs: number): MouthCueState | 'none' {
+  for (let i = cues.length - 1; i >= 0; i--) {
+    const cue = cues[i]!;
+    if (cue.startMs <= timeMs) return cue.state;
+  }
+  return 'none';
+}
+
+export interface LayerEvaluationIndex {
+  readonly events: readonly TimelineEvent[];
+  readonly moves: readonly MoveEvent[];
+  readonly shakes: readonly ShakeEvent[];
+  readonly lookups: PreparedShotLookups;
+}
+
+// One held pose per compiled immutable layer and exact set of events.
+// World dependencies, masks, locks and caller-specific projections continue
+// through the same formal evaluation after this cache.
+const localPoseByPreparation =
+  new WeakMap<LocalLayerActivity, { boundary: number; pose: EvaluatedLayer }>();
+
+function localPoseBoundary(boundaries: readonly number[], timeMs: number): number {
+  let lo = 0;
+  let hi = boundaries.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (boundaries[mid]! <= timeMs) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+export interface ShotEvaluationOptions {
+  graphicFrameTimeMs?: number;
+  includeShake?: boolean;
+}
+
 /**
  * Evaluate `Static/Basis -> legacy TimelineEvents -> legacy Shake` before any
  * Layer Property Track composition. Shared by the Shot evaluator and
@@ -561,11 +613,13 @@ export function evaluateLayerPreTrackState(
   project: Project,
   eventsOverride?: readonly TimelineEvent[],
   graphicFrameTimeMs?: number,
+  index?: LayerEvaluationIndex,
 ): EvaluatedLayerPreTrackState {
   const timeMs = Math.max(
     0,
     Math.min(Math.round(requestedTimeMs), shot.durationMs),
   );
+  const lookups = index?.lookups;
   const layerBasis = layer.shotMotion?.graphicBasis;
   const basePose: LayerBasePose = layerBasis
     ? { ...layerBasis.baseTransform }
@@ -585,7 +639,9 @@ export function evaluateLayerPreTrackState(
   const animationSource =
     layer.source.kind === 'animation' ? layer.source : null;
   const animation = animationSource
-    ? project.animations.find((entry) => entry.id === animationSource.animationId)
+    ? (lookups
+        ? lookups.animations.get(animationSource.animationId)
+        : project.animations.find((entry) => entry.id === animationSource.animationId))
     : undefined;
   const graphicTimeMs = animation && isFlaGraphicDefinition(animation)
     ? graphicFrameTimeMs ?? timeMs
@@ -603,10 +659,11 @@ export function evaluateLayerPreTrackState(
       graphicTimeMs >= activeTimeLink.visibleStartMs &&
       graphicTimeMs < activeTimeLink.visibleEndMs
     : true;
-  const events = [...(eventsOverride ?? shot.timelineEvents.filter((event) => event.layerId === layer.id))].sort(
-    (left, right) =>
-      left.startMs - right.startMs || left.id.localeCompare(right.id),
-  );
+  const events = index
+    ? index.events
+    : [...(eventsOverride ?? shot.timelineEvents.filter((event) => event.layerId === layer.id))].sort(
+        compareTimelineEventOrder,
+      );
   const playbackRange = animationSource && graphicTimeMs >= effectiveStartTimeMs
     ? findGraphicPlaybackAtTime(events, layer.id, animationSource.animationId, graphicTimeMs)
     : undefined;
@@ -630,11 +687,18 @@ export function evaluateLayerPreTrackState(
   let assetId = initialVisual.assetId;
   let currentExpressionId = initialVisual.currentExpressionId;
 
-  const motion = evaluateLayerMotionAtTime(
-    { id: layer.id, x: basePose.x, y: basePose.y },
-    events,
-    graphicTimeMs,
-  );
+  const motion = index
+    ? evaluateLayerMotionFromEvents(
+        { x: basePose.x, y: basePose.y },
+        index.moves,
+        index.shakes,
+        graphicTimeMs,
+      )
+    : evaluateLayerMotionAtTime(
+        { id: layer.id, x: basePose.x, y: basePose.y },
+        events,
+        graphicTimeMs,
+      );
   let controlledByMove = false;
   let controlledByScale = false;
 
@@ -896,297 +960,452 @@ export function evaluateShotAtTime(
   shot: Shot,
   requestedTimeMs: number,
   project: Project,
-  options?: { graphicFrameTimeMs?: number; includeShake?: boolean },
+  options?: ShotEvaluationOptions,
 ): EvaluatedShot {
-  shot = shotWithRetainedInterpolation(shot);
-  const timeMs = normalizeShotTimeMs(requestedTimeMs, shot.durationMs);
-  // Author-level coverage mask relations are resolved once from the authored
-  // Shot and projected onto the evaluated Layers; Renderers never re-derive
-  // them. Invalid relations degrade locally instead of failing the frame.
-  const coverageMaskResolution = resolveShotCoverageMasks(shot);
+  return evaluatePreparedShotAtTime(prepareShot(project, shot), requestedTimeMs, options);
+}
 
-  const eventsByLayer = new Map<string, TimelineEvent[]>();
-  for (const event of shot.timelineEvents) {
-    if (options?.includeShake === false && event.type === 'shake') continue;
-    const list = eventsByLayer.get(event.layerId) ?? [];
-    list.push(event);
-    eventsByLayer.set(event.layerId, list);
+/**
+ * Evaluates a pre-indexed Shot snapshot at one exact moment (#1616 P100).
+ * Steady-state consumers (hidden export, observation, rehearsal comparison)
+ * build a PreparedShot once per Snapshot/Shot and call this per frame.
+ */
+export function evaluatePreparedShotAtTime(
+  prepared: PreparedShot,
+  requestedTimeMs: number,
+  options?: ShotEvaluationOptions,
+): EvaluatedShot {
+  return evaluatePreparedShot(prepared, requestedTimeMs, options);
+}
+
+/** Query one object and the exact active parent/lock component. Unknown
+ * topology uses the full solve; mask projection always uses the full graph. */
+export function evaluatePreparedShotObjectAtTime(
+  prepared: PreparedShot, layerId: string, requestedTimeMs: number,
+): { timeMs: number; layer: EvaluatedLayer } | undefined {
+  const authored = prepared.layersById.get(layerId);
+  if (!authored) return undefined;
+  const output = evaluatePreparedShot(prepared, requestedTimeMs, undefined, authored);
+  const layer = output.layers.find(entry => entry.id === layerId);
+  return layer ? { timeMs: output.timeMs, layer } : undefined;
+}
+
+interface ConstraintFrameSample {
+  readonly shotId: string;
+  readonly projectId: string;
+  readonly durationMs: number;
+  readonly timeMs: number | null;
+  readonly graphicTimeMs: number | undefined;
+  readonly shake: boolean;
+  readonly worldSpace: boolean;
+  readonly catalog?: {
+    readonly assets: Project['assets'];
+    readonly animations: Project['animations'];
+    readonly characters: Project['characters'];
+  };
+  readonly inputs: readonly {
+    readonly layer: Layer;
+    readonly events: PreparedLayerEvents;
+    readonly holdBoundary?: number;
+    readonly bindingKey?: LayerParentKey;
+  }[];
+  readonly rows: readonly EvaluatedLayer[];
+}
+
+// One derived sample per live leader, owned weakly. A new parent edge or
+// authored input invalidates only the connected groups it actually affects.
+const constraintFrameByLeader = new WeakMap<Layer, ConstraintFrameSample>();
+
+type RuntimeConstraintScope = NonNullable<ReturnType<typeof resolvePreparedParentScope>>;
+type RuntimeGroupProgram = {
+  readonly reusable: readonly { scope: RuntimeConstraintScope; members: readonly Layer[] }[];
+  readonly remainder: readonly Layer[];
+};
+const constraintPrograms = new WeakMap<ReadonlyMap<string, RuntimeConstraintScope>, RuntimeGroupProgram>();
+
+function constraintProgram(groups: ReadonlyMap<string, RuntimeConstraintScope>, ordered: readonly Layer[]): RuntimeGroupProgram {
+  const existing = constraintPrograms.get(groups);
+  if (existing) return existing;
+  const reusable: { scope: RuntimeConstraintScope; members: readonly Layer[] }[] = [];
+  const covered = new Set<string>();
+  for (const scope of new Set(groups.values())) {
+    const members = [...scope.authored.values()];
+    // Time-linked Graphics can consult external layer/event state.
+    if ((members.length === 1 && !members[0]?.endEffectorLocks?.length) ||
+        members.some(member => member.animationTimeLink)) continue;
+    reusable.push({ scope, members });
+    for (const member of members) covered.add(member.id);
   }
+  const program = { reusable, remainder: ordered.filter(layer => !covered.has(layer.id)) };
+  constraintPrograms.set(groups, program);
+  return program;
+}
 
-  const layers = [...shot.layers]
-    .sort((left, right) => left.zIndex - right.zIndex)
-    .map((layer): EvaluatedLayer => {
-      const actionEvent = layer.source.kind === 'character'
-        ? (eventsByLayer.get(layer.id) ?? []).find((event) =>
-            event.type === 'character-action' &&
-            event.startMs <= timeMs &&
-            timeMs < event.endMs,
-          )
-        : undefined;
-      const characterId = layer.source.kind === 'character'
-        ? layer.source.characterId
-        : undefined;
-      const rawCharacter = characterId ? project.characters.find(candidate => candidate.id === characterId) : undefined;
-      const character = rawCharacter?.mode === 'adaptive-parts' ? resolveEffectiveRig(rawCharacter, layer) : rawCharacter;
-      // #1449: an instance-scoped action copy is only playable by the Layer
-      // that owns it. A foreign reference degrades to the shared origin action
-      // and never silently shares the private copy.
-      const characterAction = actionEvent?.type === 'character-action'
-        ? resolveCharacterActionForLayer(character, actionEvent.actionId, layer.id)
-        : undefined;
-      const bakedAction = characterAction && 'animationId' in characterAction ? characterAction : undefined;
-      const actionAnimation = bakedAction
-        ? project.animations.find((candidate) => candidate.id === bakedAction.animationId)
-        : undefined;
-      const actionFrame = actionEvent?.type === 'character-action' && actionAnimation
-        ? resolveAnimationPlaybackFrameState(
-            actionAnimation,
-            actionEvent.startMs,
-            0,
-            { mode: 'once', endBehavior: 'hold' },
-            timeMs,
-          )
-        : null;
-      const activeCharacterAction = bakedAction && actionAnimation && actionFrame
-        ? bakedAction
-        : undefined;
-      // #1492: the layered action always samples the single pure source-time
-      // resolver. Unsupported authored windows degrade to the legacy
-      // `shotTimeMs - event.startMs` clock rather than guessing a window.
-      const layeredCharacterAction = characterAction && 'kind' in characterAction && actionEvent
-        ? (() => {
-            const sample = resolveCharacterActionSourceSample(actionEvent, characterAction, timeMs);
-            if (!sample) {
-              return {
-                action: characterAction,
-                localTimeMs: timeMs - actionEvent.startMs,
-                sourceFrameTimeMs: frameTimeMs(Math.round(((timeMs - actionEvent.startMs) * TIMELINE_FPS) / 1_000)),
-                loopIndex: 0,
-                holding: false,
-                mapping: {
-                  sourceStartMs: 0,
-                  sourceEndMs: actionEvent.endMs - actionEvent.startMs,
-                  playbackRate: 1,
-                  loop: false,
-                  passDurationMs: actionEvent.endMs - actionEvent.startMs,
-                  lineage: 'legacy',
-                  sourceStartFrameIndex: 0,
-                  sourceEndFrameIndex: Math.max(
-                    0,
-                    Math.round((((actionEvent.endMs - actionEvent.startMs) * TIMELINE_FPS) / 1_000)),
-                  ),
-                  lastEditableFrameIndex: Math.max(
-                    0,
-                    Math.round((((actionEvent.endMs - actionEvent.startMs) * TIMELINE_FPS) / 1_000)),
-                  ),
-                  usesAuthoredSource: false,
-                } as CharacterActionSourceMapping,
-              };
-            }
+
+function evaluatePreparedShot(
+  prepared: PreparedShot, requestedTimeMs: number, options?: ShotEvaluationOptions, queriedLayer?: Layer,
+): EvaluatedShot {
+  const { project, shot, lookups } = prepared;
+  const timeMs = normalizeShotTimeMs(requestedTimeMs, prepared.durationMs);
+  const mayScope = queriedLayer !== undefined && !prepared.hasEndEffectorLocks;
+  const lockScope = queriedLayer && prepared.hasEndEffectorLocks && prepared.hasLayerWorldSpace &&
+      prepared.layersById.size === prepared.layers.length
+    ? resolvePreparedConstraintGroups(prepared.layersById, timeMs)?.get(queriedLayer.id)
+    : undefined;
+  const parentScope = lockScope ?? (mayScope && prepared.hasLayerWorldSpace
+    ? resolveActiveLayerParentScope(prepared.layersById, queriedLayer, timeMs)
+    : undefined);
+  const scopedLayers = parentScope ? Array.from(parentScope.authored.values())
+    : queriedLayer && !prepared.hasLayerWorldSpace ? [queriedLayer] : prepared.layers;
+  const coverageMaskResolution = prepared.coverageMasks;
+  const includeShake = options?.includeShake !== false;
+  const noShakes: readonly ShakeEvent[] = [];
+
+  const evaluateLocalLayer = (layer: Layer): EvaluatedLayer => {
+    const activity = prepared.localActivityByLayerId.get(layer.id);
+    const boundary = activity && Number.isFinite(timeMs) ? localPoseBoundary(activity.boundaries, timeMs) : undefined;
+    const held = boundary !== undefined && !activity!.continuous[boundary];
+    const cached = held ? localPoseByPreparation.get(activity!) : undefined;
+    if (cached && cached.boundary === boundary) return { ...cached.pose };
+    const preparedEvents = preparedLayerEvents(prepared, layer.id);
+    const actionEvent = layer.source.kind === 'character'
+      ? preparedEvents.characterActions?.find((event) =>
+          event.startMs <= timeMs &&
+          timeMs < event.endMs,
+        )
+      : undefined;
+    const characterId = layer.source.kind === 'character'
+      ? layer.source.characterId
+      : undefined;
+    const rawCharacter = characterId ? lookups.characters.get(characterId) : undefined;
+    const character = rawCharacter?.mode === 'adaptive-parts' ? resolveEffectiveRig(rawCharacter, layer) : rawCharacter;
+    // #1449: an instance-scoped action copy is only playable by the Layer
+    // that owns it. A foreign reference degrades to the shared origin action
+    // and never silently shares the private copy.
+    const characterAction = actionEvent?.type === 'character-action'
+      ? resolveCharacterActionForLayer(character, actionEvent.actionId, layer.id)
+      : undefined;
+    const bakedAction = characterAction && 'animationId' in characterAction ? characterAction : undefined;
+    const actionAnimation = bakedAction
+      ? lookups.animations.get(bakedAction.animationId)
+      : undefined;
+    const actionFrame = actionEvent?.type === 'character-action' && actionAnimation
+      ? resolveAnimationPlaybackFrameState(
+          actionAnimation,
+          actionEvent.startMs,
+          0,
+          { mode: 'once', endBehavior: 'hold' },
+          timeMs,
+        )
+      : null;
+    const activeCharacterAction = bakedAction && actionAnimation && actionFrame
+      ? bakedAction
+      : undefined;
+    // #1492: the layered action always samples the single pure source-time
+    // resolver. Unsupported authored windows degrade to the legacy
+    // `shotTimeMs - event.startMs` clock rather than guessing a window.
+    const layeredCharacterAction = characterAction && 'kind' in characterAction && actionEvent
+      ? (() => {
+          const sample = resolveCharacterActionSourceSample(actionEvent, characterAction, timeMs);
+          if (!sample) {
             return {
               action: characterAction,
-              localTimeMs: sample.continuousSourceTimeMs,
-              ...(options?.graphicFrameTimeMs !== undefined && options.graphicFrameTimeMs !== timeMs &&
-                characterAction.tracks.some(track => track.property === 'appearance.visible') ? {
-                visibilityTimeMs: resolveCharacterActionSourceSample(actionEvent, characterAction, options.graphicFrameTimeMs)
-                  ?.continuousSourceTimeMs ?? sample.continuousSourceTimeMs,
-              } : {}),
-              sourceFrameTimeMs: sample.sourceFrameTimeMs,
-              loopIndex: sample.loopIndex,
-              holding: sample.holding,
-              mapping: sample.mapping,
+              localTimeMs: timeMs - actionEvent.startMs,
+              sourceFrameTimeMs: frameTimeMs(Math.round(((timeMs - actionEvent.startMs) * TIMELINE_FPS) / 1_000)),
+              loopIndex: 0,
+              holding: false,
+              mapping: {
+                sourceStartMs: 0,
+                sourceEndMs: actionEvent.endMs - actionEvent.startMs,
+                playbackRate: 1,
+                loop: false,
+                passDurationMs: actionEvent.endMs - actionEvent.startMs,
+                lineage: 'legacy',
+                sourceStartFrameIndex: 0,
+                sourceEndFrameIndex: Math.max(
+                  0,
+                  Math.round((((actionEvent.endMs - actionEvent.startMs) * TIMELINE_FPS) / 1_000)),
+                ),
+                lastEditableFrameIndex: Math.max(
+                  0,
+                  Math.round((((actionEvent.endMs - actionEvent.startMs) * TIMELINE_FPS) / 1_000)),
+                ),
+                usesAuthoredSource: false,
+              } as CharacterActionSourceMapping,
             };
-          })()
+          }
+          return {
+            action: characterAction,
+            localTimeMs: sample.continuousSourceTimeMs,
+            ...(options?.graphicFrameTimeMs !== undefined && options.graphicFrameTimeMs !== timeMs &&
+              characterAction.tracks.some(track => track.property === 'appearance.visible') ? {
+              visibilityTimeMs: resolveCharacterActionSourceSample(actionEvent, characterAction, options.graphicFrameTimeMs)
+                ?.continuousSourceTimeMs ?? sample.continuousSourceTimeMs,
+            } : {}),
+            sourceFrameTimeMs: sample.sourceFrameTimeMs,
+            loopIndex: sample.loopIndex,
+            holding: sample.holding,
+            mapping: sample.mapping,
+          };
+        })()
+      : undefined;
+    const layerEvents = preparedEvents.authored;
+    const characterPartAttachments = character?.mode === 'adaptive-parts' &&
+      layerEvents.some(event => event.type === 'character-part-attachment')
+      // A floored Export sample (41ms) and authoring Frame 1 (42ms) are
+      // the same raster frame; use the existing visual-switch clock.
+      ? [...resolveCharacterPartAttachmentsAtTime(layerEvents, layer.id, options?.graphicFrameTimeMs ?? timeMs).values()]
+      : undefined;
+    const activeSkinId =
+      layer.source.kind === 'character' && rawCharacter && rawCharacter.mode !== 'composite'
+        ? resolveActiveSkinIdAtTime(
+            rawCharacter,
+            layer,
+            layerEvents,
+            options?.graphicFrameTimeMs ?? timeMs,
+          )
         : undefined;
-      const layerEvents = eventsByLayer.get(layer.id) ?? [];
-      const characterPartAttachments = character?.mode === 'adaptive-parts' &&
-        layerEvents.some(event => event.type === 'character-part-attachment')
-        // A floored Export sample (41ms) and authoring Frame 1 (42ms) are
-        // the same raster frame; use the existing visual-switch clock.
-        ? [...resolveCharacterPartAttachmentsAtTime(layerEvents, layer.id, options?.graphicFrameTimeMs ?? timeMs).values()]
+    const preTrack = evaluateLayerPreTrackState(
+      shot,
+      layer,
+      timeMs,
+      project,
+      layerEvents,
+      options?.graphicFrameTimeMs,
+      {
+        events: preparedEvents.all,
+        moves: preparedEvents.moves,
+        shakes: includeShake ? preparedEvents.shakes : noShakes,
+        lookups,
+      },
+    );
+    // #1460: the pin-warp mesh is resolved once per frame by the single
+    // formal evaluator; renderers never re-derive poses or deformation.
+    // Asset lookup stays inside the authored-warp branch so a Layer without
+    // `pinWarp` takes the exact pre-#1460 evaluation path (and structural
+    // probe callers without a full Project are unaffected).
+    let pinWarpAsset: { readonly width: number; readonly height: number; readonly kind: string } | null = null;
+    if (layer.pinWarp && layer.source.kind === 'asset') {
+      const sourceAssetId = layer.source.assetId;
+      const sourceAsset = lookups.assets.get(sourceAssetId);
+      if (sourceAsset?.kind === 'image') pinWarpAsset = sourceAsset;
+    }
+    const pinWarp = layer.pinWarp
+      ? evaluateLayerPinWarp({
+          pinWarp: layer.pinWarp,
+          sourceKind: layer.source.kind,
+          asset: pinWarpAsset,
+          timeMs,
+        })
+      : undefined;
+    const clip = layer.shotMotion;
+    const clipTimeMs =
+      clip?.graphicBasis && options?.graphicFrameTimeMs !== undefined
+        ? options.graphicFrameTimeMs
+        : timeMs;
+    const rootMotionClip = layerRootMotionClip(layer);
+    const shotMotionValues = clip ? evaluateAnimationClipAtTime(clip, clipTimeMs, options?.graphicFrameTimeMs ?? clipTimeMs) : undefined;
+    const authoredAnimationValues = clip?.graphicBasis ? shotMotionValues
+      : clip?.adaptiveBasis || clip?.nodeBases
+        ? shotMotionValues?.filter(({ target }) => target.kind !== 'layer')
         : undefined;
-      const activeSkinId =
-        layer.source.kind === 'character' && rawCharacter && rawCharacter.mode !== 'composite'
-          ? resolveActiveSkinIdAtTime(
-              rawCharacter,
-              layer,
-              layerEvents,
-              options?.graphicFrameTimeMs ?? timeMs,
-            )
-          : undefined;
-      const preTrack = evaluateLayerPreTrackState(
-        shot,
-        layer,
-        timeMs,
-        project,
-        layerEvents,
-        options?.graphicFrameTimeMs,
-      );
-      // #1460: the pin-warp mesh is resolved once per frame by the single
-      // formal evaluator; renderers never re-derive poses or deformation.
-      // Asset lookup stays inside the authored-warp branch so a Layer without
-      // `pinWarp` takes the exact pre-#1460 evaluation path (and structural
-      // probe callers without a full Project are unaffected).
-      let pinWarpAsset: { readonly width: number; readonly height: number; readonly kind: string } | null = null;
-      if (layer.pinWarp && layer.source.kind === 'asset') {
-        const sourceAssetId = layer.source.assetId;
-        const sourceAsset = project.assets.find(
-          (candidate) => candidate.id === sourceAssetId,
-        );
-        if (sourceAsset?.kind === 'image') pinWarpAsset = sourceAsset;
-      }
-      const pinWarp = layer.pinWarp
-        ? evaluateLayerPinWarp({
-            pinWarp: layer.pinWarp,
-            sourceKind: layer.source.kind,
-            asset: pinWarpAsset,
-            timeMs,
-          })
+    const baseAnimationValues = character?.mode === 'adaptive-parts' && layer.characterBoneBasePose
+      ? composeCharacterBoneBasePoseValues(authoredAnimationValues ?? [], layer.id, character, layer.characterBoneBasePose)
+      : authoredAnimationValues;
+    const controllerComposition = character?.mode === 'adaptive-parts' && character.controllers?.length
+      ? composeCharacterControllerValues(character, layer, timeMs, baseAnimationValues ?? [])
+      : undefined;
+    const animationValues = controllerComposition
+      ? (controllerComposition.values.length > 0 ? controllerComposition.values : baseAnimationValues)
+      : baseAnimationValues;
+    const faceTransform =
+      clip?.nodeBases
+        ? evaluateCompositeFacePoseAtTime(project, layer, timeMs, animationValues) ??
+          undefined
         : undefined;
-      const clip = layer.shotMotion;
-      const clipTimeMs =
-        clip?.graphicBasis && options?.graphicFrameTimeMs !== undefined
-          ? options.graphicFrameTimeMs
-          : timeMs;
-      const rootMotionClip = layerRootMotionClip(layer);
-      const shotMotionValues = clip ? evaluateAnimationClipAtTime(clip, clipTimeMs, options?.graphicFrameTimeMs ?? clipTimeMs) : undefined;
-      const authoredAnimationValues = clip?.graphicBasis ? shotMotionValues
-        : clip?.adaptiveBasis || clip?.nodeBases
-          ? shotMotionValues?.filter(({ target }) => target.kind !== 'layer')
-          : undefined;
-      const baseAnimationValues = character?.mode === 'adaptive-parts' && layer.characterBoneBasePose
-        ? composeCharacterBoneBasePoseValues(authoredAnimationValues ?? [], layer.id, character, layer.characterBoneBasePose)
-        : authoredAnimationValues;
-      const controllerComposition = character?.mode === 'adaptive-parts' && character.controllers?.length
-        ? composeCharacterControllerValues(character, layer, timeMs, baseAnimationValues ?? [])
+    const hasControllerDrivenBone = Boolean(
+      controllerComposition?.values.some((entry) => entry.target.kind === 'character-bone'),
+    );
+    const characterBonePose =
+      (clip?.adaptiveBasis || layer.characterBoneBasePose || hasControllerDrivenBone) &&
+      character?.mode === 'adaptive-parts' &&
+      (character.bones?.length ?? 0) > 0
+        ? evaluatedCharacterBonePoseList(
+            evaluateCharacterBonePose({
+              character,
+              values: animationValues ?? [],
+              layerId: layer.id,
+            }),
+          )
         : undefined;
-      const animationValues = controllerComposition
-        ? (controllerComposition.values.length > 0 ? controllerComposition.values : baseAnimationValues)
-        : baseAnimationValues;
-      const faceTransform =
-        clip?.nodeBases
-          ? evaluateCompositeFacePoseAtTime(project, layer, timeMs, animationValues) ??
-            undefined
-          : undefined;
-      const hasControllerDrivenBone = Boolean(
-        controllerComposition?.values.some((entry) => entry.target.kind === 'character-bone'),
-      );
-      const characterBonePose =
-        (clip?.adaptiveBasis || layer.characterBoneBasePose || hasControllerDrivenBone) &&
-        character?.mode === 'adaptive-parts' &&
-        (character.bones?.length ?? 0) > 0
-          ? evaluatedCharacterBonePoseList(
-              evaluateCharacterBonePose({
-                character,
-                values: animationValues ?? [],
-                layerId: layer.id,
-              }),
-            )
-          : undefined;
-      const finalTransform: LayerBasePose =
-        rootMotionClip
-          ? composeAnimatedLayerTransform(
-              rootMotionClip.graphicBasis ?? { kind: 'layer', layerId: layer.id },
-              {
-                x: preTrack.motion.displayPosition.x,
-                y: preTrack.motion.displayPosition.y,
-                scaleX: preTrack.scaleX,
-                scaleY: preTrack.scaleY,
-                rotationDeg: preTrack.rotationDeg,
-              },
-              preTrack.flipX,
-              shotMotionValues ?? [],
-            )
-          : {
+    const finalTransform: LayerBasePose =
+      rootMotionClip
+        ? composeAnimatedLayerTransform(
+            rootMotionClip.graphicBasis ?? { kind: 'layer', layerId: layer.id },
+            {
               x: preTrack.motion.displayPosition.x,
               y: preTrack.motion.displayPosition.y,
               scaleX: preTrack.scaleX,
               scaleY: preTrack.scaleY,
               rotationDeg: preTrack.rotationDeg,
-            };
+            },
+            preTrack.flipX,
+            shotMotionValues ?? [],
+          )
+        : {
+            x: preTrack.motion.displayPosition.x,
+            y: preTrack.motion.displayPosition.y,
+            scaleX: preTrack.scaleX,
+            scaleY: preTrack.scaleY,
+            rotationDeg: preTrack.rotationDeg,
+          };
 
-      const mouthCue =
-        layer.source.kind === 'character'
-          ? resolveEffectiveMouthCue(shot, layer.id, timeMs)
-          : 'none';
-      const mouthOpenOverride =
-        mouthCue === 'open'
-          ? resolveAuthoredMouthOpenOverride(project, layer)
-          : null;
+    const mouthCue =
+      layer.source.kind === 'character'
+        ? (preparedEvents.mouthCues
+            ? lastPreparedMouthCue(preparedEvents.mouthCues, timeMs)
+            : 'none')
+        : 'none';
+    const mouthOpenOverride =
+      mouthCue === 'open'
+        ? resolveAuthoredMouthOpenOverride(project, layer)
+        : null;
 
-      return {
-        id: layer.id,
-        ...(pinWarp ? { pinWarp } : {}),
-        ...(animationValues ? { animationValues, animationTimeMs: timeMs } : {}),
-        ...(characterPartAttachments?.length ? { characterPartAttachments } : {}),
-        ...(activeSkinId !== undefined ? { activeSkinId } : {}),
-        ...(faceTransform ? { faceTransform } : {}),
-        ...(characterBonePose?.length ? { characterBonePose } : {}),
-        assetId: actionFrame?.frame.assetId ?? mouthOpenOverride?.assetId ?? preTrack.assetId ?? '',
-        currentExpressionId:
-          layerEvents.some((event) => event.type === 'expression' && event.startMs <= timeMs)
-            ? preTrack.currentExpressionId
-            : controllerComposition?.expressionId ?? preTrack.currentExpressionId,
-        ...(activeCharacterAction ? { characterAction: activeCharacterAction } : {}),
-        ...(layeredCharacterAction ? { layeredCharacterAction } : {}),
-        mouthOverrideAssetId: mouthOpenOverride?.mouthOverrideAssetId ?? null,
-        ...(mouthOpenOverride?.mouthOpen ? { mouthOpen: true } : {}),
-        ...(actionFrame && actionAnimation
-          ? {
-              animationFrame: {
-                animationId: actionAnimation.id,
-                frameOrdinal: actionFrame.frame.ordinal,
-                internalTimeMs: Math.min(
-                  actionFrame.internalTimeMs,
-                  resolveCharacterActionHoldTimeMs(actionAnimation),
-                ),
-                offset: actionFrame.frame.offset,
-                viewport: {
-                  width: actionFrame.frame.sourceViewport.width,
-                  height: actionFrame.frame.sourceViewport.height,
-                },
-                canvas: actionAnimation.source.canvas,
+    const pose: EvaluatedLayer = {
+      id: layer.id,
+      ...(pinWarp ? { pinWarp } : {}),
+      ...(animationValues ? { animationValues, animationTimeMs: timeMs } : {}),
+      ...(characterPartAttachments?.length ? { characterPartAttachments } : {}),
+      ...(activeSkinId !== undefined ? { activeSkinId } : {}),
+      ...(faceTransform ? { faceTransform } : {}),
+      ...(characterBonePose?.length ? { characterBonePose } : {}),
+      assetId: actionFrame?.frame.assetId ?? mouthOpenOverride?.assetId ?? preTrack.assetId ?? '',
+      currentExpressionId:
+        layerEvents.some((event) => event.type === 'expression' && event.startMs <= timeMs)
+          ? preTrack.currentExpressionId
+          : controllerComposition?.expressionId ?? preTrack.currentExpressionId,
+      ...(activeCharacterAction ? { characterAction: activeCharacterAction } : {}),
+      ...(layeredCharacterAction ? { layeredCharacterAction } : {}),
+      mouthOverrideAssetId: mouthOpenOverride?.mouthOverrideAssetId ?? null,
+      ...(mouthOpenOverride?.mouthOpen ? { mouthOpen: true } : {}),
+      ...(actionFrame && actionAnimation
+        ? {
+            animationFrame: {
+              animationId: actionAnimation.id,
+              frameOrdinal: actionFrame.frame.ordinal,
+              internalTimeMs: Math.min(
+                actionFrame.internalTimeMs,
+                resolveCharacterActionHoldTimeMs(actionAnimation),
+              ),
+              offset: actionFrame.frame.offset,
+              viewport: {
+                width: actionFrame.frame.sourceViewport.width,
+                height: actionFrame.frame.sourceViewport.height,
               },
-            }
-          : preTrack.animationFrame
-          ? { animationFrame: preTrack.animationFrame }
-          : {}),
-        ...(layer.source.kind === 'control' ? { control: true } : {}),
-        anchor: layer.anchor,
-        x: finalTransform.x,
-        y: finalTransform.y,
-        scaleX: finalTransform.scaleX,
-        scaleY: finalTransform.scaleY,
-        flipX: preTrack.flipX,
-        rotationDeg: finalTransform.rotationDeg,
-        opacity: preTrack.opacity,
-        visible: preTrack.visible && preTrack.animationVisible,
-        zIndex: layer.zIndex,
-        ...(layer.visualEffects ? { visualEffects: layer.visualEffects } : {}),
-      };
-    });
+              canvas: actionAnimation.source.canvas,
+            },
+          }
+        : preTrack.animationFrame
+        ? { animationFrame: preTrack.animationFrame }
+        : {}),
+      ...(layer.source.kind === 'control' ? { control: true } : {}),
+      anchor: layer.anchor,
+      x: finalTransform.x,
+      y: finalTransform.y,
+      scaleX: finalTransform.scaleX,
+      scaleY: finalTransform.scaleY,
+      flipX: preTrack.flipX,
+      rotationDeg: finalTransform.rotationDeg,
+      opacity: preTrack.opacity,
+      visible: preTrack.visible && preTrack.animationVisible,
+      zIndex: layer.zIndex,
+      ...(layer.visualEffects ? { visualEffects: layer.visualEffects } : {}),
+    };
+    if (held) localPoseByPreparation.set(activity!, { boundary, pose: { ...pose } });
+    return pose;
+  };
 
   // The mask projection is resolved exactly once, after the final bone /
   // parent-space evaluation. The end-effector lock pass (#1456) re-parents the
   // Shot from the raw Layers, so projecting masks before it would drop them on
   // every solved frame (#1464 R1).
-  const parentedLayers = applyLayerParenting(project, shot, layers, timeMs);
-  if (!shot.layers.some((layer) => (layer.endEffectorLocks?.length ?? 0) > 0)) {
-    // No authored locks: keep the byte-identical pre-#1456 evaluation path.
-    return {
-      shotId: shot.id,
-      timeMs,
-      backgroundLayerId: shot.backgroundLayerId,
-      layers: applyResolvedCoverageMasks(parentedLayers, coverageMaskResolution),
-    };
-  }
-  const lockedLayers = applyEndEffectorLocks(
-    project,
-    shot,
-    layers,
-    parentedLayers,
-    timeMs,
+  const activeParentScope = parentScope ?? (
+    prepared.hasLayerWorldSpace && prepared.layersById.size === prepared.layers.length
+      ? resolvePreparedParentScope(prepared.layersById, timeMs) : undefined
   );
+  const solve = (members: readonly Layer[], scope = activeParentScope): EvaluatedLayer[] => {
+    const local = members.map(evaluateLocalLayer);
+    const reparent = (rows: EvaluatedLayer[]) => prepared.hasLayerWorldSpace
+      ? applyLayerParenting(project, shot, rows, timeMs, scope) : rows;
+    const parented = reparent(local);
+    return prepared.hasEndEffectorLocks
+      ? applyEndEffectorLocks(project, local, parented, timeMs, reparent, members)
+      : parented;
+  };
+  const groups = queriedLayer === undefined && hasPreparedShotRuntime(prepared) &&
+      (prepared.hasLayerWorldSpace || prepared.hasEndEffectorLocks) &&
+      prepared.layersById.size === prepared.layers.length
+    ? resolvePreparedConstraintGroups(prepared.layersById, timeMs) : undefined;
+  const program = groups && constraintProgram(groups, scopedLayers);
+  let lockedLayers: EvaluatedLayer[];
+  if (program?.reusable.length) {
+    const byId = new Map<string, EvaluatedLayer>();
+    for (const { scope: group, members } of program.reusable) {
+      const layer = members[0]!;
+      const inputs = members.map(member => {
+        const activity = prepared.localActivityByLayerId.get(member.id);
+        const boundary = activity && !member.endEffectorLocks?.length && !member.depthKeys?.length &&
+          Number.isFinite(timeMs) ? localPoseBoundary(activity.boundaries, timeMs) : undefined;
+        return {
+          layer: member,
+          events: preparedLayerEvents(prepared, member.id),
+          holdBoundary: boundary !== undefined && !activity!.continuous[boundary] ? boundary : undefined,
+          bindingKey: group.bindings.get(member.id)?.key,
+        };
+      });
+      const heldAcrossTime = inputs.every(input => input.holdBoundary !== undefined);
+      const clock = heldAcrossTime ? null : timeMs;
+      const graphicClock = heldAcrossTime ? undefined : options?.graphicFrameTimeMs;
+      // Simple image/control poses and ordinary parent edges never read the
+      // catalog. Do not drop their solved worlds for an unrelated media edit.
+      // Rich sources, attachment targets and pin-warps keep the conservative
+      // catalog identity; the mask projection below always runs on the frame.
+      const usesCatalog = members.some(member =>
+        (member.source.kind !== 'asset' && member.source.kind !== 'control') ||
+        member.pinWarp || group.bindings.get(member.id)?.parentAttachment);
+      const previous = constraintFrameByLeader.get(layer);
+      let rows: readonly EvaluatedLayer[];
+      if (previous && previous.projectId === project.id && previous.shotId === shot.id &&
+          previous.durationMs === prepared.durationMs && previous.timeMs === clock &&
+          previous.graphicTimeMs === graphicClock && previous.shake === includeShake &&
+          previous.worldSpace === prepared.hasLayerWorldSpace &&
+          (usesCatalog
+            ? previous.catalog?.assets === project.assets && previous.catalog.animations === project.animations &&
+              previous.catalog.characters === project.characters
+            : !previous.catalog) &&
+          previous.inputs.length === inputs.length && previous.inputs.every((saved, index) => {
+            const input = inputs[index]!;
+            return saved.layer === input.layer && saved.events === input.events &&
+              saved.holdBoundary === input.holdBoundary && saved.bindingKey === input.bindingKey;
+          })) {
+        rows = previous.rows;
+      } else {
+        rows = solve(members, group);
+        constraintFrameByLeader.set(layer, {
+          projectId: project.id, shotId: shot.id, durationMs: prepared.durationMs,
+          timeMs: clock, graphicTimeMs: graphicClock, shake: includeShake, worldSpace: prepared.hasLayerWorldSpace,
+          catalog: usesCatalog ? { assets: project.assets, animations: project.animations, characters: project.characters } : undefined,
+          inputs,
+          rows,
+        });
+      }
+      for (const row of rows) byId.set(row.id, { ...row });
+    }
+    for (const row of solve(program.remainder)) byId.set(row.id, row);
+    lockedLayers = scopedLayers.map(layer => byId.get(layer.id)!);
+  } else {
+    lockedLayers = solve(scopedLayers);
+  }
   return {
     shotId: shot.id,
     timeMs,
@@ -1210,13 +1429,14 @@ interface ActiveEndEffectorLockCandidate {
  */
 function applyEndEffectorLocks(
   project: Project,
-  shot: Shot,
   baseLayers: EvaluatedLayer[],
   parentedLayers: EvaluatedLayer[],
   timeMs: number,
+  reparent: (layers: EvaluatedLayer[]) => EvaluatedLayer[],
+  authoredLayers: readonly Layer[],
 ): EvaluatedLayer[] {
   const candidates = new Map<string, ActiveEndEffectorLockCandidate>();
-  for (const layer of shot.layers) {
+  for (const layer of authoredLayers) {
     const locks = layer.endEffectorLocks;
     if (!locks?.length) continue;
     const activeLocks = locks.filter((lock) => characterEndEffectorLockActiveAt(lock, timeMs));
@@ -1299,10 +1519,10 @@ function applyEndEffectorLocks(
     if (!solvedThisPass) {
       // The reset above changed the returned pose basis, so the cached parent
       // spaces must follow it instead of describing a superseded solve.
-      if (resetThisPass) parented = applyLayerParenting(project, shot, currentLayers, timeMs);
+      if (resetThisPass) parented = reparent(currentLayers);
       break;
     }
-    const nextParented = applyLayerParenting(project, shot, currentLayers, timeMs);
+    const nextParented = reparent(currentLayers);
     const nextSpaces = new Map(nextParented.map((layer) => [layer.id, layer.parentSpace]));
     let spacesStable = true;
     for (const [layerId, space] of spacesById) {

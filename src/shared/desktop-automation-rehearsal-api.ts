@@ -1,8 +1,8 @@
 import { z } from 'zod';
+import { ExportObservationRegionSchema, ObservationOutputSchema, ObservationSamplesSchema } from './desktop-frame-observation';
 
-export const RehearsalSelectorSchema = z.union([z.strictObject({ field: z.string().min(1).max(100)
-  .refine(field => !['__proto__', 'constructor', 'prototype'].includes(field)) }),
-  z.strictObject({ id: z.string().min(1).max(100) }), z.strictObject({ track: z.string().min(1).max(240) }), z.strictObject({ timeMs: z.number().nonnegative() })]);
+import { RehearsalSelectorSchema } from '../domain/models/shotTake';
+export { RehearsalSelectorSchema };
 export const RehearsalChangeSchema = z.strictObject({
   path: z.array(RehearsalSelectorSchema).min(3).max(32),
   before: z.json().optional(),
@@ -33,6 +33,23 @@ export type RehearsalDraft = z.infer<typeof RehearsalDraftSchema>;
 const pick = z.strictObject({ candidateId: z.uuid(), paths: z.array(z.array(RehearsalSelectorSchema).min(1).max(32)).min(1).max(256) });
 const scope = { session: z.strictObject({ sessionId: z.uuid(), projectId: z.uuid(), instanceId: z.number().int().nonnegative() }) };
 
+const ObserveRehearsalActionSchema = z.strictObject({
+  kind: z.literal('observe'), setId: z.uuid(), shotId: z.uuid(), jobId: z.uuid(), expectedRevision: z.int().nonnegative(),
+  candidateIds: z.array(z.uuid()).min(1).max(5).refine(ids => new Set(ids).size === ids.length),
+  samples: ObservationSamplesSchema, output: ObservationOutputSchema.optional(), region: ExportObservationRegionSchema.optional(),
+  cameraMode: z.enum(['static', 'speaker-focus']).optional(),
+});
+export type ObserveRehearsalAction = z.infer<typeof ObserveRehearsalActionSchema>;
+
+/** Renderer-to-Main only; never included in a socket job receipt. */
+export const RehearsalObservationSourceSchema = z.strictObject({
+  status: z.literal('observation-ready'), setId: z.uuid(), shotId: z.uuid(), revision: z.int().nonnegative(),
+  variants: z.array(z.strictObject({
+    id: z.uuid(), version: z.int().positive(), label: z.string().min(1).max(120), changes: z.array(RehearsalChangeSchema),
+  })).min(1).max(5),
+});
+export type RehearsalObservationVariant = z.infer<typeof RehearsalObservationSourceSchema>['variants'][number];
+
 export function makeDesktopRehearsalSchema<T extends z.ZodType>(operation: T) {
   const variant = z.strictObject({ label: z.string().trim().min(1).max(120), operations: z.array(operation).min(1).max(32) });
   return z.strictObject({ name: z.literal('rehearsal'), ...scope, action: z.discriminatedUnion('kind', [
@@ -40,6 +57,7 @@ export function makeDesktopRehearsalSchema<T extends z.ZodType>(operation: T) {
       goal: z.string().trim().min(1).max(240), shotIds: z.array(z.uuid()).min(1).max(32), variants: z.array(variant).min(1).max(32) }),
     z.strictObject({ kind: z.literal('derive'), setId: z.uuid(), candidateId: z.uuid(), variant }),
     z.strictObject({ kind: z.literal('compare'), setId: z.uuid(), candidateIds: z.array(z.uuid()).min(1).max(32), includeValues: z.boolean().optional() }),
+    ObserveRehearsalActionSchema,
     z.strictObject({ kind: z.literal('combine'), setId: z.uuid(), label: z.string().trim().min(1).max(120),
       picks: z.array(pick).min(1).max(32) }),
     z.strictObject({ kind: z.literal('preview'), setId: z.uuid(), candidateId: z.uuid(), shotId: z.uuid() }),

@@ -3,12 +3,15 @@ import {
   dialog,
   ipcMain,
   Menu,
+  powerMonitor,
+  safeStorage,
   shell,
   type BrowserWindow,
   type IpcMainEvent,
 } from 'electron';
 import { lstat, mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { registerIpcHandlers } from './ipc/register-ipc-handlers';
 import type { ExportStartFormalRequest, ExportStartResponse } from '../shared/export-types';
 import { createDesktopFrameObservationJobs } from './ipc/desktop-automation-frame-observation';
@@ -16,6 +19,8 @@ import { createDesktopExportJobs } from './ipc/desktop-automation-export';
 import { startDesktopAutomation } from './ipc/desktop-automation';
 import { registerExportPreparationIpcHandlers } from './ipc/register-export-preparation-ipc-handlers';
 import { ExportService, type FullProbeExportResult } from './services/ExportService';
+import { ExportVisualIntermediate, fingerprintPackagedVisualRenderer } from './services/export-visual-intermediate';
+import { windowsSubtitleEnvironment } from './services/export-subtitle-environment';
 import { FileSystemService } from './services/FileSystemService';
 import { FormalOutputNameSeriesService } from './services/FormalOutputNameSeriesService';
 import { FFmpegAdapter } from './services/FFmpegAdapter';
@@ -86,14 +91,22 @@ import { FlaFrameSequenceCommitService } from './services/FlaFrameSequenceCommit
 import { registerFlaFrameSequenceIpcHandlers, renderFlaFrameSequence } from './ipc/register-fla-frame-sequence-ipc-handlers';
 import { FlaGraphicInstanceCommitService } from './services/FlaGraphicInstanceCommitService';
 import { registerFlaGraphicInstanceIpcHandlers } from './ipc/register-fla-graphic-instance-ipc-handlers';
-import { ExportPreparationService } from './services/ExportPreparationService';
+import { ExportPreparationService, type ExportPreparationServiceOptions } from './services/ExportPreparationService';
+import { deliveryProcessor, derivativeExtension } from './services/delivery-processor';
+import { claimQueueProfile, ExportQueue } from './services/ExportQueue';
+import { ExportQueueStore } from './services/ExportQueueStore';
+import { idleRenderer, IdleRenderService } from './services/IdleRenderService';
 import { buildRenderableTargetCatalog } from './services/fla-static-snapshot-svg-builder';
 import { createFlaStaticSnapshotBitmapMediaLookup } from './services/fla-static-snapshot-media-resolver';
 
 let mainWindow: BrowserWindow | null = null;
 const hiddenWindowManager = new HiddenWindowManager();
 let exportService: ExportService | null = null;
+let frameObservationJobs: ReturnType<typeof createDesktopFrameObservationJobs> | null = null;
 let exportPreparationService: ExportPreparationService | null = null;
+let productionQueue: ExportQueue | undefined;
+let releaseQueueProfile: (() => void) | undefined;
+let idleRendering: IdleRenderService | undefined;
 let exportFileSystem: FileSystemService | null = null;
 const formalOutputNameSeries = new FormalOutputNameSeriesService();
 let removeIpcHandlers: (() => void) | null = null;
@@ -215,6 +228,15 @@ async function createApplicationWindows(): Promise<void> {
       !app.isPackaged && process.env.PANDA_STAGE_ISSUE816_ACCEPTANCE === '1',
   });
   mainWindow = window;
+  window.webContents.on('before-input-event', () => idleRendering?.activity());
+  window.webContents.on('before-mouse-event', (_event, input) => {
+    if (input.type !== 'mouseMove') idleRendering?.activity();
+  });
+  window.webContents.on('media-started-playing', () => idleRendering?.activity());
+  if (process.platform === 'win32') {
+    // WM_FONTCHANGE invalidates cached subtitle rasters, including fallback glyphs.
+    window.hookWindowMessage(0x001d, () => hiddenWindowManager.invalidateVisualCache());
+  }
   if (unsavedCloseController) {
     const guard = new UnsavedCloseGuard({
       controller: unsavedCloseController,
@@ -267,6 +289,7 @@ async function createApplicationWindows(): Promise<void> {
   window.once('closed', () => {
     if (mainWindow === window) {
       mainWindow = null;
+      idleRendering?.stop();
       disposeProjectVideoResources();
     }
     if (unsavedCloseGuard) unsavedCloseGuard = null;
@@ -310,10 +333,42 @@ async function initialize(): Promise<void> {
     ffprobePath: mediaTools.ffprobePath,
   });
   exportFileSystem = new FileSystemService();
-  exportService = new ExportService(
-    hiddenWindowManager,
-    exportFileSystem,
-    ffmpegAdapter,
+  const visualIntermediate = app.isPackaged && !process.env.VITE_DEV_SERVER_URL ? new ExportVisualIntermediate(
+    path.join(app.getPath('userData'), 'export-visual-intermediate'),
+  ) : undefined;
+  if (visualIntermediate) {
+    // The cache is disposable. Don't block the Editor or bundled CLI's
+    // cold launch while Chromium discovers its actual raster backend.
+    void (async () => {
+      const gpu = await Promise.race([
+        app.getGPUInfo('complete').catch(() => undefined),
+        delay(800, undefined, { ref: false }),
+      ]);
+      if (!gpu) return;
+      const switches = ['disable-gpu', 'disable-gpu-compositing', 'use-gl', 'use-angle', 'use-vulkan',
+        'force-color-profile', 'enable-features', 'disable-features'];
+      const identity = await fingerprintPackagedVisualRenderer(
+        path.join(__dirname, '../../dist/renderer/hidden.html'), gpu, app.getGPUFeatureStatus(),
+        switches.flatMap(flag => app.commandLine.hasSwitch(flag) ? [flag + '=' + app.commandLine.getSwitchValue(flag)] : []),
+      );
+      if (identity) visualIntermediate.initializeIdentity(identity, await windowsSubtitleEnvironment(app.getLocale()));
+    })().catch(() => {});
+  }
+  app.on('child-process-gone', (_event, details) => {
+    if (details.type !== 'GPU') return;
+    // Chromium may change raster backends for the rest of this process.
+    hiddenWindowManager.invalidateVisualCache();
+    visualIntermediate?.disable();
+  });
+  exportService = new ExportService(hiddenWindowManager, exportFileSystem, ffmpegAdapter, visualIntermediate,
+    (root, projectId, all) => idleRendering?.clearing(root, projectId, all));
+  frameObservationJobs = createDesktopFrameObservationJobs(
+    new ExportService(hiddenWindowManager, exportFileSystem, ffmpegAdapter),
+    projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null,
+    app.getPath('temp'),
+    () => !exportService?.reservesFrameRenderer(),
+    signal => exportService!.acquireForegroundRenderer(signal),
+    () => hiddenWindowManager!.beginBoundedFormalReuse(),
   );
   exportService.subscribe((update) => {
     const window = mainWindow;
@@ -327,12 +382,18 @@ async function initialize(): Promise<void> {
     if (!preparation || !exportService) {
       throw new Error('Formal export is unavailable.');
     }
+    idleRendering?.activity();
     const input = await preparation.acquireCandidateForExport(
       request.snapshotId,
       request.reuseSnapshot,
     );
     let handle;
     try {
+      if (frameObservationJobs?.hasActiveCapture()) {
+        throw new Error('正式取帧正在使用渲染器，请在取帧结束后再导出。');
+      }
+      idleRendering?.activity();
+      await exportService.interruptIdle();
       const assertTarget = () => preparation.assertOutputTargetUnchanged(request.snapshotId);
       handle = input.candidate.pngSequence ? exportService.startPngSequenceExport(input, assertTarget)
         : exportService.startFormalExport(input, assertTarget);
@@ -424,6 +485,8 @@ async function initialize(): Promise<void> {
   const projectOperationCoordinator = new ProjectOperationCoordinator();
   autosaveService = new AutosaveService({
     recoveryService,
+    onSnapshotChange: (root, projectId, instanceId, revision) =>
+      idleRendering?.changed(root, projectId, instanceId, revision),
     coordinator: projectOperationCoordinator,
     onError: (error) => {
       const window = mainWindow;
@@ -437,6 +500,8 @@ async function initialize(): Promise<void> {
     pathService,
     getCurrentProjectSnapshot: (projectRoot) =>
       autosaveService?.getProjectSnapshot(projectRoot) ?? null,
+    borrowTrackedProjectForSave: (request) =>
+      autosaveService?.borrowTrackedProjectForSave(request) ?? null,
     onProjectOpened: async (projectRoot, project) => {
       await flaAssetCommitService?.recoverProjectArtifacts(projectRoot, project);
       await flaCharacterCreateService?.recoverProjectArtifacts(projectRoot, project);
@@ -499,11 +564,13 @@ async function initialize(): Promise<void> {
       console.error('Recent project update failed.', error);
     },
     onProjectContextChanged: () => {
+      idleRendering?.stop();
       flaPartPreviewService?.invalidateAll();
       disposeProjectVideoResources();
     },
   });
-  exportPreparationService = new ExportPreparationService({
+  const preparationOptions: ExportPreparationServiceOptions = {
+    estimateReuse: (candidate, signal) => exportService!.estimateReuse(candidate, signal),
     getCurrentProjectSnapshot: (projectRoot) => {
       const snapshot = autosaveService?.getProjectSnapshot(projectRoot);
       return snapshot
@@ -522,11 +589,49 @@ async function initialize(): Promise<void> {
       }
       return exportFileSystem.assertFormalOutputLocation(outputPath);
     },
-  });
+  };
+  exportPreparationService = new ExportPreparationService(preparationOptions);
+  if (visualIntermediate) {
+    idleRendering = new IdleRenderService(idleRenderer(preparationOptions, exportService), mode =>
+      Boolean(mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isCurrentlyAudible() &&
+        !frameObservationJobs?.hasActiveCapture() && !exportService?.getActiveJobId() &&
+        (mode !== 'quiet' || !powerMonitor.isOnBatteryPower())));
+  }
+  try {
+    const profile = app.getPath('userData');
+    releaseQueueProfile = await claimQueueProfile(profile);
+    const store = new ExportQueueStore(path.join(profile, 'production-queue'), safeStorage, preparationOptions);
+    const queue = new ExportQueue(store, exportService,
+      () => !mainWindow || mainWindow.isDestroyed() || Boolean(frameObservationJobs?.hasActiveCapture()),
+      output => formalOutputNameSeries.recordCompletedOutput(output), () => idleRendering?.activity(),
+      deliveryProcessor(exportFileSystem, ffmpegAdapter));
+    await queue.open();
+    productionQueue = queue;
+  } catch {
+    releaseQueueProfile?.();
+    releaseQueueProfile = undefined;
+    console.warn('The local export queue is already in use or could not be opened. Direct export remains available.');
+  }
   removeExportPreparationIpcHandlers =
     registerExportPreparationIpcHandlers({
       getMainWindow: () => mainWindow,
       service: exportPreparationService,
+      queue: productionQueue,
+      resources: idleRendering ? {
+        getCurrentProjectSnapshot: preparationOptions.getCurrentProjectSnapshot,
+        idle: idleRendering, exporter: exportService,
+      } : undefined,
+      reveal: output => shell.showItemInFolder(output),
+      chooseSideOutput: async (window, source, target) => {
+        const ext = derivativeExtension(target);
+        const { dir, name } = path.parse(source);
+        const suffix = target.kind === 'still' ? '画格-' + target.timeMs : target.kind === 'audio' ? '音轨' : '改动对照';
+        const choice = await dialog.showSaveDialog(window, {
+          defaultPath: path.join(dir, name + '-' + suffix + ext),
+          filters: [{ name: suffix, extensions: [ext.slice(1)] }],
+        });
+        return choice.canceled ? undefined : choice.filePath;
+      },
       probeOutput: request => ffmpegAdapter.validateWorkbenchOutput(request.format, request.output),
       confirmReplaceOutput: async (window, canonicalPath) => {
         const result = await dialog.showMessageBox(window, {
@@ -603,6 +708,7 @@ async function initialize(): Promise<void> {
     autosaveService,
     coordinator: projectOperationCoordinator,
     onProjectContextChanged: () => {
+      idleRendering?.stop();
       flaPartPreviewService?.invalidateAll();
       disposeProjectVideoResources();
     },
@@ -713,6 +819,13 @@ async function initialize(): Promise<void> {
       thumbnailService,
     }),
     assetCanvasImageService: (assetCanvasImageService = new AssetCanvasImageService({
+      onSourceChanges: changes => {
+        const window = mainWindow;
+        if (window && !window.isDestroyed() && !window.webContents.isDestroyed()) {
+          try { window.webContents.send(IPC_CHANNELS.ASSET_CANVAS_IMAGE_SOURCE_CHANGES, changes); }
+          catch { /* A window reload/close has no retained Canvas resources to invalidate. */ }
+        }
+      },
       getCurrentProjectSnapshot: (projectRoot) =>
         autosaveService?.getProjectSnapshot(projectRoot) ?? null,
       embeddedVideoService: (flaEmbeddedVideoService = new FlaEmbeddedVideoService({
@@ -1031,8 +1144,9 @@ async function initialize(): Promise<void> {
           store: flaFrameSequenceService,
           render: renderFlaFrameSequence.bind(null, { sequenceService: flaFrameSequenceService, sourceLookup: flaSessionSourceLookup }),
         } : undefined, flaEmbeddedVideoService ?? undefined),
-      frameObservation: createDesktopFrameObservationJobs(exportService,
-        projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null, app.getPath('temp')),
+      frameObservation: frameObservationJobs ?? undefined,
+      idleRenderer: idleRendering,
+      exportQueue: productionQueue ? { worker: productionQueue, snapshot: preparationOptions.getCurrentProjectSnapshot } : undefined,
       exportJobs: createDesktopExportJobs(exportPreparationService, exportService, startFormalExport,
         projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null, projectService),
       selectResourceSource: createDesktopAutomationResourceSource(projectResourceImportService,
@@ -1089,8 +1203,16 @@ app.on('before-quit', (event) => {
 });
 
 app.on('will-quit', () => {
+  productionQueue?.close();
+  productionQueue = undefined;
+  releaseQueueProfile?.();
+  releaseQueueProfile = undefined;
+  idleRendering?.stop();
+  idleRendering = undefined;
   stopDesktopAutomation?.();
   stopDesktopAutomation = null;
+  frameObservationJobs?.cancelActiveCapture();
+  frameObservationJobs = null;
   exportService?.cancelActiveJob();
   for (const failure of exportPreparationService?.disposeSync() ?? []) {
     console.error(

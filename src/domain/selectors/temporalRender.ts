@@ -648,12 +648,12 @@ export function projectShotDialogueVisual(
   const active = resolveFrameDialoguePerformance(project, shot, evaluatedShot, explicitActiveDialogueId);
   const withMouth = projectResolvedMouth(project, shot, evaluatedShot, active, explicitActiveDialogueId, dialogueSilence);
   const withHead = projectResolvedHeadMotion(project, withMouth, active);
+  if (!withHead.layers.some(({ headGroupTransform }) => headGroupTransform)) return withHead;
   const hasActiveAttachment = shot.layers.some((layer) => {
     const binding = resolveLayerParentBindingAtTime(layer, withHead.timeMs);
     return Boolean(binding.parentLayerId && binding.parentAttachment);
   });
-  return hasActiveAttachment &&
-      withHead.layers.some(({ headGroupTransform }) => headGroupTransform)
+  return hasActiveAttachment
     ? { ...withHead, layers: applyLayerParenting(project, shot, withHead.layers, withHead.timeMs) }
     : withHead;
 }
