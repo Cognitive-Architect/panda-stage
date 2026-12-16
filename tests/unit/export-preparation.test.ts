@@ -1,3 +1,5 @@
+import { inspectProduction } from '../../src/main/services/export-production-check';
+import { configureFormalOutput } from '../../src/shared/export-output-profile';
 import { deliveryProject } from '../../src/shared/export-delivery';
 import { ExportQueue } from '../../src/main/services/ExportQueue';
 import { ExportQueueStore } from '../../src/main/services/ExportQueueStore';
@@ -326,6 +328,55 @@ afterEach(async () => {
   await Promise.all(
     roots.splice(0).map((root) => rm(root, { recursive: true, force: true })),
   );
+});
+
+it('checks the chosen cut with actual subtitle wrapping, crop, primary font and disk estimate without blocking', async () => {
+  const project = projectWithMedia();
+  const shot = project.shots[0]!;
+  const cue = shot.dialogues[0]!;
+  project.subtitleStyles[0]!.fontFamily = '"Planned Font", sans-serif';
+  cue.text = '字幕要说的话实在太多。'.repeat(13);
+  const render = configureFormalOutput({ width: 360, height: 640, fit: 'crop', fps: 24, audio: true,
+    videoBitrateKbps: 8000, quality: 'standard', transparent: false }, 'mp4');
+  const input = { project, render, shotIds: new Set([shot.id]), imagesOnly: false, assets: 2, audioAssets: 1,
+    startMs: 400, endMs: 1400 };
+  const fonts = vi.fn(async () => new Set(['microsoft yahei']));
+  const report = await inspectProduction(input, Promise.resolve(32), fonts);
+  expect(report).toMatchObject({ captions: 1, fonts: 'checked', space: { basis: 'target-bitrate', estimatedBytes: 1024000 } });
+  expect(report.notes.map(n => n.code)).toEqual(expect.arrayContaining([
+    'SUBTITLE_CROPPED', 'SUBTITLE_TRUNCATED', 'FONT_FALLBACK', 'DISK_LOW',
+  ]));
+  expect(report.notes.find(n => n.code === 'FONT_FALLBACK')).toMatchObject({
+    shotId: shot.id, dialogueId: cue.id, timeMs: 400,
+  });
+  expect(await inspectProduction({ ...input, startMs: 0, endMs: 100 }, Promise.resolve(1e9), fonts))
+    .toMatchObject({ captions: 0, fonts: 'not-needed' });
+  expect(fonts).toHaveBeenCalledTimes(1);
+  const partial = await inspectProduction(input, Promise.resolve(undefined), async () => undefined);
+  expect(partial.notes.map(n => n.code)).toEqual(expect.arrayContaining(['FONT_CHECK_UNAVAILABLE', 'DISK_UNKNOWN']));
+});
+
+it('flags an imported filter at the referenced shot without changing the export media list', () => {
+  const project = projectWithFlaGraphicAnimation(new Map());
+  const definition = project.animations[0]!;
+  if (!('kind' in definition) || definition.kind !== 'fla-graphic') throw new Error('expected graphic');
+  const layer = definition.structure!.frames[0]!.layers[0]!;
+  layer.nodes.push({ type: 'opaque', opaqueKind: 'filter', id: 'filter', drawOrder: 1,
+    localTransform: { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 } });
+  const note = vi.fn();
+  expect(collectExportPreparationMedia(project, undefined, note)).toEqual(collectExportPreparationMedia(project));
+  expect(note).toHaveBeenCalledWith(expect.objectContaining({ kind: 'filter', shotId: project.shots[0]!.id }));
+});
+
+it('reports media failures alongside advisory checks, and never needs a render for the report', async () => {
+  const f = await harness();
+  f.project.shots[0]!.dialogues[0]!.subtitleHidden = true;
+  f.media.clear();
+  const chosen = await selectOutput(f);
+  const result = await f.service.prepare({ ...requestFor(f, chosen.selectionId), checkProduction: true });
+  expect(result).toMatchObject({ status: 'BLOCK', preflight: { shots: 1, fonts: 'not-needed' },
+    issues: expect.arrayContaining([expect.objectContaining({ code: 'REQUIRED_MEDIA_UNAVAILABLE' })]) });
+  expect(await readdir(f.outputDirectory)).toEqual([]);
 });
 
 it('keeps submitted bytes for a closed project and refuses a changed destination, ticket or frozen image', async () => {

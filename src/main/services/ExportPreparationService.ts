@@ -1,4 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
+import type { ProductionCheck, ExportReuseEstimate } from '../../shared/export-production-check';
+import { inspectProduction, installedFamilies, outputSpace } from './export-production-check';
 import {
   lstat,
   open,
@@ -16,6 +18,7 @@ import {
 } from '../../domain';
 import {
   collectExportPreparationMedia,
+  type ExportMediaAdvisory,
   evaluateExportPreparationBudget,
   evaluateExportPreparationSupport,
 } from '../../domain/export-preparation';
@@ -73,6 +76,7 @@ export interface ExportPreparationMediaReader {
 }
 
 export interface ExportPreparationServiceOptions {
+  estimateReuse?: (candidate: ExportPreparationCandidate, signal: AbortSignal) => Promise<ExportReuseEstimate>;
   getCurrentProjectSnapshot: (
     projectRoot: string,
   ) => TrackedProjectSnapshot | null;
@@ -677,7 +681,9 @@ export class ExportPreparationService {
       const outputProject = sequence?.selectedLayer ? { ...project, shots: [sequence.outputShot] } : visualProject;
       const issues = evaluateExportPreparationSupport(outputProject, request.cameraMode,
         { imagesOnly, workbench: request.output !== undefined });
-      const media = collectExportPreparationMedia(visualProject, sequence?.selectedLayer?.id)
+      const advisory = new Map<string, ExportMediaAdvisory>();
+      const media = collectExportPreparationMedia(visualProject, sequence?.selectedLayer?.id, request.checkProduction
+        ? notice => { advisory.set([notice.kind, notice.shotId, notice.location].join('/'), notice); } : undefined)
         .filter(({ asset }) => !imagesOnly || asset.kind === 'image' || asset.kind === 'video');
       const mediaSizes = new Map<string, number>();
       const budgetEntries: Array<{ byteLength: number; location: string; kind: Asset['kind'] }> = [];
@@ -763,6 +769,21 @@ export class ExportPreparationService {
         }
       }
 
+      let preflight: ProductionCheck | undefined;
+      if (request.checkProduction) {
+        const range = scope ?? resolveExportScope(project, selection.pngSequence
+          ? { kind: 'shot', shotId: selection.pngSequence.shotId } : { kind: 'project' });
+        const local = !scope ? selection.pngSequence?.range : undefined;
+        const counts = { assets: media.length, audioAssets: media.filter(e => e.asset.kind === 'audio').length };
+        preflight = await inspectProduction({
+          project, render: renderSettings, imagesOnly, ...counts, advisory: advisory.values(), shotIds: visibleAudioShots, layerId: sequence?.selectedLayer?.id,
+          startMs: range.startMs + (local?.startMs ?? 0), endMs: local ? range.startMs + local.endMs : range.endMs,
+        }, outputSpace(selection.targetPath), () => installedFamilies(controller.signal)).catch((): ProductionCheck => ({
+          ...counts, shots: visibleAudioShots.size, captions: 0, fonts: 'unavailable', space: { basis: 'unknown' },
+          notes: [{ code: 'INSPECTION_INCOMPLETE', location: '导出检查', problem: '部分附加检查未完成。', nextStep: '请核对字幕和可用空间。' }],
+        }));
+        this.throwIfCancelled(active);
+      }
       const overBudget = issues.some(
         (item) => item.code === 'PREPARATION_BUDGET_EXCEEDED',
       );
@@ -770,7 +791,7 @@ export class ExportPreparationService {
         !entry.optionalExpression && !mediaSizes.has(entry.asset.id),
       );
       if (overBudget || (missingSize && mediaSizes.size === 0)) {
-        return this.block(request.attemptId, issues, diagnosticDetails.join('\n'));
+        return this.block(request.attemptId, issues, diagnosticDetails.join('\n'), preflight);
       }
 
       await this.fileStore.create(snapshotId);
@@ -884,7 +905,7 @@ export class ExportPreparationService {
         return this.block(
           request.attemptId,
           issues,
-          diagnosticDetails.join('\n'),
+          diagnosticDetails.join('\n'), preflight,
         );
       }
 
@@ -918,6 +939,12 @@ export class ExportPreparationService {
         mediaManifest,
         totalMediaBytes: mediaManifest.reduce((total, entry) => total + entry.byteLength, 0),
       }) as ExportPreparationCandidate;
+      if (preflight) {
+        preflight.reuse = await this.options.estimateReuse?.(candidate, controller.signal)
+          .catch(() => ({ status: 'unavailable' as const, reason: 'estimate-failed' })) ??
+          { status: 'unavailable', reason: 'estimator-unavailable' };
+        this.throwIfCancelled(active);
+      }
       this.candidates.set(snapshotId, {
         candidate: structuredClone(candidate),
         retryExpiresAt: this.now().getTime() + EXPORT_RETRY_RETENTION_MS,
@@ -928,7 +955,7 @@ export class ExportPreparationService {
         attemptId: request.attemptId, snapshotId, mediaCount: mediaManifest.length,
         frozenBytes: candidate.totalMediaBytes, elapsedMs: Math.round(performance.now() - startedAt),
       }));
-      return { status: 'PREPARATION_READY', candidate: structuredClone(candidate) };
+      return { status: 'PREPARATION_READY', candidate: structuredClone(candidate), ...(preflight && { preflight }) };
     } catch (error) {
       if (error instanceof PreparationCancelledError) {
         return { status: 'CANCELLED', attemptId: request.attemptId };
@@ -1372,6 +1399,7 @@ export class ExportPreparationService {
     attemptId: string,
     issues: ExportPreparationIssue[],
     diagnostic: string,
+    preflight?: ProductionCheck,
   ): ExportPreparationResponse {
     const diagnosticId = randomUUID();
     this.diagnostics.set(diagnosticId, [diagnostic].filter(Boolean));
@@ -1380,6 +1408,7 @@ export class ExportPreparationService {
       attemptId,
       diagnosticId,
       issues: issues.slice(0, 200),
+      ...(preflight && { preflight }),
     };
   }
 

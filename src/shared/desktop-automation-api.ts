@@ -952,7 +952,7 @@ const ExportRequestShape = { ...Scene, expectedRevision: TimeMsSchema, jobId: z.
   cameraMode: ExportPreparationCameraModeSchema.optional() };
 export const DesktopExportCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('export.prepare'), ...ExportRequestShape, target: ExportTargetSchema,
-    estimateReuse: z.boolean().optional() }),
+    estimateReuse: z.boolean().optional(), checkProduction: z.boolean().optional() }),
   z.strictObject({ name: z.literal('observe.clip'), ...ExportRequestShape,
     range: z.strictObject({ startMs: TimeMsSchema, endMs: TimeMsSchema }), output: ExportOutputConfigurationSchema.optional() }),
   z.strictObject({ name: z.literal('project.save-as'), ...Scene, expectedRevision: TimeMsSchema, jobId: z.uuid(),

@@ -1,5 +1,6 @@
 import path from 'node:path';
 import type { Project } from '../../domain';
+import type { ProductionCheck } from '../../shared/export-production-check';
 import type { ExportCacheAction } from '../../shared/export-cache';
 import type { DesktopAutomationResult, DesktopExportCommand } from '../../shared/desktop-automation-api';
 import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../shared/export-output-profile';
@@ -21,6 +22,7 @@ type Job = {
   phase: 'preparing' | 'prepared' | 'starting' | 'running' | 'copying' | 'completed' | 'failed' | 'cancelled';
   candidate?: FrozenReceipt;
   estimate?: ExportReuseEstimate;
+  preflight?: ProductionCheck;
   estimating?: AbortController;
   nativeJobId?: string;
   cancelling?: boolean;
@@ -60,6 +62,7 @@ export function createDesktopExportJobs(
       ...(retry && !retry.available && { recovery: 'Run export.prepare with a new jobId.' }),
       projectId: job.projectId, instanceId: job.instanceId, revision: job.revision,
       ...(job.estimate && { reuseEstimate: job.estimate }),
+      ...(job.preflight && { preflight: job.preflight }),
       ...(candidate && { snapshotId: candidate.snapshotId, scope: candidate.scope ?? { kind: 'project' },
         renderSettings: candidate.renderSettings, plannedDurationMs: candidate.plannedDurationMs,
         ...(candidate.pngSequence && { pngSequence: candidate.pngSequence }) }),
@@ -141,13 +144,19 @@ export function createDesktopExportJobs(
         project, dirty, revision, cameraMode: cmd.cameraMode ?? 'static',
         ...(images ? {} : { scope: target.scope, ...(target.gifLoop !== undefined && { gifLoop: target.gifLoop }) }),
         output: target.output ?? DEFAULT_EXPORT_OUTPUT_CONFIGURATION,
+        ...(cmd.name === 'export.prepare' && cmd.checkProduction && { checkProduction: true }),
       });
+      if (prepared.status !== 'CANCELLED' && prepared.preflight) {
+        const { reuse, ...preflight } = prepared.preflight;
+        job.preflight = preflight;
+        job.estimate = reuse;
+      }
       if (prepared.status !== 'PREPARATION_READY') {
         job.phase = prepared.status === 'CANCELLED' || job.cancelling ? 'cancelled' : 'failed';
         if (prepared.status === 'BLOCK') job.issues = prepared.issues;
         return;
       }
-      if (!job.cancelling && cmd.name === 'export.prepare' && cmd.estimateReuse) {
+      if (!job.cancelling && !job.estimate && cmd.name === 'export.prepare' && cmd.estimateReuse) {
         job.estimating = new AbortController();
         try {
           job.estimate = await exporter.estimateReuse?.(prepared.candidate, job.estimating.signal) ??

@@ -24,7 +24,7 @@ async function harness(estimateReuse?: ExportService['estimateReuse']) {
     shots: fixture.shots.map(shot => ({ ...shot, backgroundLayerId: null, layers: [], dialogues: [], audioClips: [] })) });
   let revision = 3;
   const snapshot = () => ({ project, revision, dirty: true, openInstanceId: 4 });
-  const preparation = new ExportPreparationService({ getCurrentProjectSnapshot: snapshot });
+  const preparation = new ExportPreparationService({ getCurrentProjectSnapshot: snapshot, estimateReuse });
   cleanups.push(() => preparation.dispose());
   const start = vi.fn(async ({ snapshotId }: { snapshotId: string }) => {
     const input = await preparation.acquireCandidateForExport(snapshotId);
@@ -48,6 +48,22 @@ async function harness(estimateReuse?: ExportService['estimateReuse']) {
 }
 
 describe('CLI over formal export preparation (native renderer start observed at its seam)', () => {
+  it('checks once without starting, then launches the prepared snapshot', async () => {
+    const reuse = { status: 'estimated', route: 'track', totalFrames: 240, encodedReuseFrames: 240,
+      encoderInputFrames: 0, ranges: [] } as const;
+    const estimate = vi.fn<ExportService['estimateReuse']>().mockResolvedValue({ ...reuse, ranges: [] });
+    const h = await harness(estimate);
+    const jobId = randomUUID();
+    h.request({ name: 'export.prepare', ...h.parameters, jobId, outputPath: path.join(h.root, 'check.mp4'),
+      checkProduction: true, estimateReuse: true, target: { format: 'mp4', scope: { kind: 'project' } } });
+    await vi.waitFor(() => expect(h.status(jobId)).toMatchObject({ ok: true, data: { phase: 'prepared',
+      reuseEstimate: reuse, preflight: { fonts: 'not-needed', captions: 0, assets: 0, notes: [] } } }));
+    expect(estimate).toHaveBeenCalledTimes(1);
+    expect(h.start).not.toHaveBeenCalled();
+    h.request({ name: 'export.start', jobId, session: h.session });
+    await vi.waitFor(() => expect(h.start).toHaveBeenCalledTimes(1));
+  });
+
   it('keeps optional estimates separate from actual receipts and leaves failures exportable', async () => {
     const estimate = vi.fn<ExportService['estimateReuse']>().mockRejectedValue(new Error('missing index'));
     const h = await harness(estimate);

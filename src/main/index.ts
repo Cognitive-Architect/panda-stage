@@ -569,6 +569,7 @@ async function initialize(): Promise<void> {
     },
   });
   const preparationOptions: ExportPreparationServiceOptions = {
+    estimateReuse: (candidate, signal) => exportService!.estimateReuse(candidate, signal),
     getCurrentProjectSnapshot: (projectRoot) => {
       const snapshot = autosaveService?.getProjectSnapshot(projectRoot);
       return snapshot

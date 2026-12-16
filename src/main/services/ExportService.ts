@@ -1,3 +1,4 @@
+import type { ExportReuseEstimate } from '../../shared/export-production-check';
 import { ExportReplacementRecoveryError } from './FileSystemService';
 import { readFrozenMediaBytes } from './ExportPreparationService';
 import type { ExportVisualIntermediate } from './export-visual-intermediate';
@@ -93,11 +94,7 @@ export interface FrameRenderer {
   beginBoundedFormalReuse?(): () => void;
 }
 
-export type ExportReuseEstimate =
-  | { status: 'unavailable'; reason: string }
-  | { status: 'estimated'; route: 'track' | 'segments'; totalFrames: number;
-      encodedReuseFrames: number; encoderInputFrames: number;
-      ranges: Array<{ shotId: string; fromFrame: number; endFrameExclusive: number }> };
+export type { ExportReuseEstimate } from '../../shared/export-production-check';
 
 export interface FullProbeMediaAdapter {
   encodePngSequence(
