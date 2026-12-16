@@ -340,3 +340,22 @@ it('generates an editable linked flash through Animator and follows its marker i
   expect(command({ ...context, name: 'effects.inspect' })).toMatchObject({ ok: true,
     data: { cues: [{ lastDriverMs: 625 }], markers: [{ timeMs: 625 }] } });
 });
+
+it('places and seeks a single native emitter through Animator', async () => {
+  const { DEFAULT_PARTICLE_EMITTER } = await import('../../src/domain/models/particleEmitter');
+  editorProjectStore.open('C:/tmp/cli-particles.pandastage', buildProject());
+  shotStore.select(IDS.shot);
+  const state = command({ name: 'state' });
+  if (!state.ok) throw new Error(state.message);
+  const context = { session: state.data.session, shotId: IDS.shot };
+  const placed = command({ ...context, name: 'effects.emitter.set', assetId: IDS.assetBg, title: 'Smoke',
+    emitter: { ...DEFAULT_PARTICLE_EMITTER, mode: 'continuous', durationMs: 2800 },
+    expectedRevision: editorProjectStore.getSnapshot()!.revision });
+  if (!placed.ok) throw new Error(placed.message);
+  const layerId = placed.data.layerId;
+  const a = command({ ...context, name: 'effects.emitter.sample', layerId, timeMs: 2500 });
+  const b = command({ ...context, name: 'effects.emitter.sample', layerId, timeMs: 2500 });
+  expect(a).toEqual(b);
+  expect(a).toMatchObject({ ok: true, data: { particles: expect.arrayContaining([expect.objectContaining({ ageMs: expect.any(Number) })]) } });
+  expect(editorProjectStore.getSnapshot()!.project.shots[0]?.layers.filter(layer => layer.particleEmitter)).toHaveLength(1);
+});

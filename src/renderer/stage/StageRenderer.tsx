@@ -1,3 +1,4 @@
+import { ParticleSprites } from './ParticleSprites';
 import type { ActiveSubtitleCaption } from '../../shared/preview/dialogue-subtitle';
 import {
   memo,
@@ -456,6 +457,12 @@ export function StagePartImages({
     }
     const image = images.get(part.id);
     if (!image) return null;
+    if (part.particleBatch) return <Group key={part.id} listening={false} opacity={render.opacity}
+      x={render.x} y={render.y} offsetX={render.offsetX} offsetY={render.offsetY}
+      scaleX={render.scaleX} scaleY={render.scaleY} rotation={render.rotationDeg}
+      skewX={render.skewX ?? 0} skewY={render.skewY ?? 0}>
+      <ParticleSprites image={image} batch={part.particleBatch} width={render.width} height={render.height} />
+    </Group>;
     if (pinWarp && orderedParts.length === 1) {
       // #1460: one shared evaluated mesh, painted as clipped affine triangles
       // on Canvas 2D. Mesh vertices already live in Layer-local coordinates.

@@ -1,3 +1,4 @@
+import { ParticleEmitterSchema } from './particleEmitter';
 import { CompositionPlaybackSchema } from './compositionPlayback';
 import { CompositionParameterOverridesSchema } from './compositionParameters';
 import { CreativeActionBindingSchema } from './creativeActionBinding';
@@ -445,6 +446,7 @@ export const LayerSchema = z
     parentKeys: z.array(LayerParentKeySchema).optional(),
     animationTimeLink: LayerAnimationTimeLinkSchema.optional(),
     visualEffects: LayerVisualEffectsSchema.optional(),
+    particleEmitter: ParticleEmitterSchema.optional(),
     /**
      * Author-level coverage mask targets (#1454). Present (possibly empty) means
      * this Layer is a mask layer: it clips the listed layers and is never drawn as
@@ -468,6 +470,9 @@ export const LayerSchema = z
     pinWarp: PinWarpSchema.optional(),
   })
   .superRefine((layer, context) => {
+    if (layer.particleEmitter && (layer.source.kind !== 'asset' || layer.pinWarp || layer.maskTargets?.length)) {
+      context.addIssue({ code: 'custom', path: ['particleEmitter'], message: '粒子发射器须使用图片，且不能兼作网格蒙皮或遮罩来源。' });
+    }
     validateAnimationLayerFields(layer, context);
     validateShotMotionOwnership(layer, context);
     for (const parked of [layer.parkedRigPerformance, ...(layer.parkedRigBacklog ?? [])]) {

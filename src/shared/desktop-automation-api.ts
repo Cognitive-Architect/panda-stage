@@ -1,3 +1,4 @@
+import { ParticleEmitterSchema } from '../domain/models/particleEmitter';
 import { EffectDriverSchema } from '../domain/models/effectCue';
 import { CompositionCropSchema } from '../domain/models/composition';
 import { CompositionPlaybackSchema } from '../domain/models/compositionPlayback';
@@ -665,6 +666,11 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   assetEditStep.extend({ ...Scene, expectedRevision: TimeMsSchema }),
   z.strictObject({ name: z.literal('asset.delete'), ...Scene, expectedRevision: TimeMsSchema, assetId: z.uuid(),
     confirmPermanent: z.literal(true) }),
+  z.strictObject({ name: z.literal('effects.emitter.set'), ...Scene, shotId: z.uuid(), expectedRevision: TimeMsSchema,
+    layerId: z.uuid().optional(), assetId: z.uuid().optional(), title: NameSchema.optional(),
+    position: z.strictObject({ x: z.number().finite(), y: z.number().finite() }).optional(),
+    emitter: ParticleEmitterSchema.nullable() }),
+  z.strictObject({ name: z.literal('effects.emitter.sample'), ...Scene, shotId: z.uuid(), layerId: z.uuid(), timeMs: TimeMsSchema }),
   z.strictObject({ name: z.literal('effects.inspect'), ...Scene, shotId: z.uuid() }),
   z.strictObject({ name: z.literal('effects.marker.set'), ...Scene, shotId: z.uuid(), expectedRevision: TimeMsSchema,
     markerId: z.uuid().optional(), title: NameSchema, timeMs: TimeMsSchema }),

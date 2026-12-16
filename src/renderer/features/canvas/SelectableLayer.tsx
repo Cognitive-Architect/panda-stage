@@ -1,3 +1,4 @@
+import { ParticleSprites } from '../../stage/ParticleSprites';
 import { wrapCompositionPartClips } from '../../stage/coverageMaskClip';
 import { readCanvasControlColor } from './canvasControlColors';
 import { Fragment, useLayoutEffect, useRef } from 'react';
@@ -491,6 +492,11 @@ export function SelectableLayer({
         />
       );
     }
+    if (part.particleBatch && partImage) return <Group key={part.partId} listening={listening}
+      opacity={part.opacity ?? 1} {...visualPartRenderTransform(part)} onClick={select} onTap={select}>
+      <Rect width={part.localRect.width} height={part.localRect.height} fill="transparent" />
+      <ParticleSprites image={partImage} batch={part.particleBatch} width={part.localRect.width} height={part.localRect.height} />
+    </Group>;
     if (part.bitmapSkin && partImage) {
       return (
         <Group

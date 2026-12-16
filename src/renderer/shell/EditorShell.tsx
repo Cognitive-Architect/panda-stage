@@ -1,3 +1,4 @@
+import { ParticleEmitterControls } from './ParticleEmitterControls';
 import type { CompositionExportSelection } from '../../shared/composition-export';
 import { CompositionWorkspaceControls } from './CompositionWorkspaceControls';
 import { exportFormatPreference } from './exportWorkbenchPreferences';
@@ -4094,6 +4095,7 @@ export function EditorShell(): React.JSX.Element {
                         data-character-assembly-inactive={assemblyActive ? 'true' : 'false'}
                         inert={Boolean(characterFloatMode) || assemblyActive || undefined}>
                         <CompositionWorkspaceControls disabled={productPreviewOpen || editorPlaybackActive || assemblyActive} />
+                        <ParticleEmitterControls disabled={productPreviewOpen || editorPlaybackActive || assemblyActive} />
                         <CanvasWorkspace showHeading={false} dialogueSilence={dialogueSilence}
                           objectToolbarSuspended={productPreviewOpen || editorPlaybackActive || assemblyActive || Boolean(characterFloatMode)}
                           playbackActive={editorPlaybackActive}

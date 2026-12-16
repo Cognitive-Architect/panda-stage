@@ -1,3 +1,5 @@
+import { sampleParticleEmitter } from '../../domain/particle-emitter';
+import { setParticleEmitter } from '../../domain/services/ParticleEmitterService';
 import { bindEffectCue, effectDrivers, generateLinkedBurst, setEffectMarker, unbindEffectCue } from '../../domain/services/EffectCueService';
 import { collectCompositionAudioOccurrences } from '../../domain/composition-audio-occurrences';
 import { locateCompositionSourceFrame, observeCompositionPath } from '../../domain/services/CompositionPathService';
@@ -898,6 +900,21 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       }, '桌面自动化批量编辑');
       return outcome(current.revision, { command: command.name, steps,
         ...(references.size > 0 ? { references: Object.fromEntries(references) } : {}) });
+    }
+    if (command.name === 'effects.emitter.set') {
+      const result = editorProjectStore.editProjectWithResult(project => {
+        const edited = setParticleEmitter(project, command.shotId, { layerId: command.layerId, assetId: command.assetId,
+          name: command.title, position: command.position, emitter: command.emitter });
+        return { project: edited.project, value: edited.layer };
+      }, '设置粒子发射器');
+      return outcome(current.revision, { command: command.name, layerId: result.value.id, emitter: result.value.particleEmitter });
+    }
+    if (command.name === 'effects.emitter.sample') {
+      const shot = current.project.shots.find(row => row.id === command.shotId);
+      const layer = shot?.layers.find(row => row.id === command.layerId);
+      if (!shot || !layer?.particleEmitter) return fail('NOT_FOUND', '找不到粒子发射器。');
+      const particles = sampleParticleEmitter(layer.particleEmitter, Math.min(command.timeMs, shot.durationMs));
+      return outcome(current.revision, { command: command.name, layerId: layer.id, timeMs: command.timeMs, particles });
     }
     if (command.name === 'effects.inspect') {
       const shot = current.project.shots.find(row => row.id === command.shotId);

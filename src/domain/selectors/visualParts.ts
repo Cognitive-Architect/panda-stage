@@ -1,3 +1,4 @@
+import { sampleParticleEmitter, type ParticleBatch } from '../particle-emitter';
 import { buildStageLayerRenderInstruction } from '../../shared/stage/layer-render-contract';
 import { buildCoverageMaskClips, type CoverageMaskClip, type CoverageMaskGeometryIssue } from './coverageMaskGeometry';
 import { sampleCompositionSource } from '../composition-source-time';
@@ -118,6 +119,7 @@ export type LayerVisualKind =
   | 'composite-character'
   | 'adaptive-parts-character'
   | 'fla-graphic'
+  | 'particle-emitter'
   | 'composition'
   | 'unsupported-character';
 
@@ -231,6 +233,7 @@ export interface VisualCompositionClip {
 }
 
 export interface LayerVisualPart {
+  particleBatch?: ParticleBatch;
   compositionClips?: readonly VisualCompositionClip[];
   /** Stable runtime identity; never persisted as a Project Layer. */
   partId: string;
@@ -1767,6 +1770,26 @@ export function resolveLayerVisualParts(
   }
   if (source.kind === 'asset') {
     const asset = imageAsset(project, evaluated.assetId || source.assetId, layer.id);
+    if (layer.particleEmitter) {
+      const localTime = timeMs;
+      const sprites = sampleParticleEmitter(layer.particleEmitter, localTime);
+      const width = asset.width, height = asset.height;
+      let left = -width / 2, right = width / 2, top = -height / 2, bottom = height / 2;
+      for (const sprite of sprites) {
+        left = Math.min(left, sprite.x - width * sprite.scale / 2);
+        right = Math.max(right, sprite.x + width * sprite.scale / 2);
+        top = Math.min(top, sprite.y - height * sprite.scale / 2);
+        bottom = Math.max(bottom, sprite.y + height * sprite.scale / 2);
+      }
+      const part: LayerVisualPart = { partId: `${layer.id}:particle-batch`, ownerLayerId: layer.id, slot: 'single',
+        source: { kind: 'asset', assetId: asset.id }, assetId: asset.id, localRect: centeredRect(asset),
+        rotationDeg: 0, flipX: false, drawOrder: 0, ownerZIndex: evaluated.zIndex,
+        particleBatch: { frameKey: `${localTime}:${JSON.stringify(layer.particleEmitter)}`, sprites },
+      };
+      return { ...baseResult(evaluated, 'particle-emitter', null, [part], null, {
+        required: [{ assetId: asset.id, reason: 'current-layer' }], candidates: [], fallback: [],
+      }), combinedLocalBounds: { x: left, y: top, width: right - left, height: bottom - top } };
+    }
     const previous = ordinaryBitmapLocal.get(layer);
     if (previous?.asset === asset && previous.zIndex === evaluated.zIndex) {
       return { ...previous.visual, ownerTransform: ownerTransform(evaluated) };
