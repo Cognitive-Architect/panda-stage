@@ -30,8 +30,8 @@ it('only retains delivery metadata and flags audio skew without blocking a valid
 it('merges changed intervals with context, bounds EOF and reports intentional silence for review', () => {
   expect(mergeIntervals([{ startMs: 1800, endMs: 1950 }, { startMs: 10, endMs: 200 },
     { startMs: 400, endMs: 750 }], 2000, 100)).toEqual([{ startMs: 0, endMs: 850 }, { startMs: 1700, endMs: 2000 }]);
-  expect(parseSignals('black_start:1 black_end:3.95833 black_duration:2.95\nsilence_start: 0\nsilence_end: 4.011\n' +
-    '[Parsed_showinfo_1] n:   0 pts_time:2.5', 4000, 24)).toEqual({ black: [{ startMs: 1000, endMs: 4000 }],
+  expect(parseSignals('black_start:1 black_end:4 black_duration:3\nsilence_start: 0\nsilence_end: 4.011\n' +
+    '[Parsed_showinfo_1] n:   0 pts_time:2.5', 4000)).toEqual({ black: [{ startMs: 1000, endMs: 4000 }],
     quiet: [{ startMs: 0, endMs: 4000 }], timingGapsMs: [2500] });
 });
 
@@ -75,9 +75,18 @@ it('compares selected cuts, publishes atomically, and protects an intervening ed
     expect((await readdir(dir)).sort()).toEqual(['cover.png', 'master.mp4']);
     const compare = { master, previous: master, target: { kind: 'compare', previousJobId: master.jobId } } as const;
     const same = vi.fn(async () => ({ code: 0, signal: null, stdout: '',
-      stderr: 'black_start:0 black_end:9.95833\nsilence_start: 0\nsilence_end: 10.001' }));
+      stderr: 'black_start:0 black_end:10\nsilence_start: 0\nsilence_end: 10.001' }));
     expect(await processDelivery(same, compare, output)).toMatchObject({ noChanges: true, excerpts: [] });
     expect(same).toHaveBeenCalledTimes(1);
+    expect(same).toHaveBeenCalledWith(expect.arrayContaining([expect.stringContaining('tpad=stop=1:stop_mode=clone')]));
+    const lastOnly = vi.fn(async () => ({ code: 0, signal: null, stdout: '',
+      stderr: 'black_start:0 black_end:9.95833\nsilence_start: 0\nsilence_end: 10.001' }));
+    expect(await processDelivery(lastOnly, compare, output)).toMatchObject({
+      visual: [{ startMs: 9958, endMs: 10000 }], excerpts: [{ startMs: 8458, endMs: 10000 }],
+    });
+    const ranges = Array.from({ length: 220 }, (_, index) => ({ startMs: index * 44, endMs: index * 44 + 40 }));
+    expect(await processDelivery(same, { ...compare, target: { ...compare.target, ranges, contextMs: 0 } }, output))
+      .toMatchObject({ truncated: true, excerpts: [{ startMs: 0, endMs: 9676 }] });
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 it('detects a replaced master even when the path still exists', async () => {

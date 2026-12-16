@@ -10,6 +10,9 @@ const capture = ['-v', 'info', '-nostats', '-hide_banner', '-xerror'];
 const sink = ['-vsync', '0', '-f', 'null', '-'];
 const encode = ['-v', 'error', '-nostdin', '-n', '-xerror'];
 const maxSignals = 200;
+// blackdetect reports the timestamp of the last sample at EOF. A single
+// cloned sample makes the end exclusive without hiding a changed final frame.
+const detectBlack = 'tpad=stop=1:stop_mode=clone,blackdetect=d=0';
 
 export function mergeIntervals(list: ReviewInterval[], length: number, padding = 0) {
   const spans: ReviewInterval[] = [];
@@ -24,7 +27,7 @@ export function mergeIntervals(list: ReviewInterval[], length: number, padding =
   return spans;
 }
 
-export function parseSignals(log: string, duration: number, fps: number): ReviewResult {
+export function parseSignals(log: string, duration: number): ReviewResult {
   const dark: ReviewInterval[] = [];
   const quiet: ReviewInterval[] = [];
   const timingGapsMs: number[] = [];
@@ -33,9 +36,7 @@ export function parseSignals(log: string, duration: number, fps: number): Review
     const picture = /black_start:([\d.]+)\s+black_end:([\d.]+)/u.exec(row);
     if (picture) {
       const startMs = ms(picture[1]!);
-      const end = ms(picture[2]!);
-      // At EOF ffmpeg reports the last frame timestamp instead of the following frame.
-      const endMs = duration - end <= Math.ceil(1000 / fps) + 1 ? duration : end;
+      const endMs = ms(picture[2]!);
       if (endMs > startMs) dark.push({ startMs, endMs });
     }
     const audio = /silence_(start|end):\s*([\d.]+)/u.exec(row);
@@ -80,13 +81,13 @@ async function differences(run: Runner, before: Master, after: Master): Promise<
   const audio = Boolean(a.audio && b.audio);
   // Detect where the decoded difference is near black / near silent. The
   // complement is the footage worth showing, not a claim of bit equality.
-  const filters = ['[0:v][1:v]blend=all_mode=difference:shortest=1,blackdetect=d=0:pic_th=0.999:pix_th=0[v]'];
+  const filters = ['[0:v][1:v]blend=all_mode=difference:shortest=1,' + detectBlack + ':pic_th=0.999:pix_th=0[v]'];
   if (audio) filters.push('[0:a]aformat=sample_rates=48000:channel_layouts=stereo[l]',
     '[1:a]aformat=sample_rates=48000:channel_layouts=stereo[r]',
     '[l][r]amerge=inputs=2,pan=stereo|c0=c0-c2|c1=c1-c3,silencedetect=n=-40dB:d=0.03[a]');
   const log = await check(run, [...capture, ...input(before), ...input(after), '-filter_complex', filters.join(';'),
     '-map', '[v]', ...(audio ? ['-map', '[a]'] : []), ...sink]);
-  const equal = parseSignals(log, overlap, b.fps);
+  const equal = parseSignals(log, overlap);
   if (equal.truncated) return { visual: [{ startMs: 0, endMs: duration }], truncated: true };
   const visual = outside(equal.black!, duration);
   const sound = audio ? outside(equal.quiet!, duration) : a.audio || b.audio ? [{ startMs: 0, endMs: duration }] : [];
@@ -127,10 +128,10 @@ export async function processDelivery(run: Runner, work: ReviewWork, output: str
   const { master, previous, target } = work;
   const { durationMs, fps, audio } = master.media;
   if (target.kind === 'audit') {
-    const filters = "blackdetect=d=0:pic_th=0.99:pix_th=0.04,select='gt(abs(t-prev_t-1/" + fps + "),0.5/" + fps + ")',showinfo";
+    const filters = detectBlack + ":pic_th=0.99:pix_th=0.04,select='gt(abs(t-prev_t-1/" + fps + "),0.5/" + fps + ")',showinfo";
     const log = await check(run, [...capture, ...input(master), '-vf', filters,
       ...(audio ? ['-af', 'silencedetect=n=-50dB:d=1'] : []), ...sink]);
-    return parseSignals(log, durationMs, fps);
+    return parseSignals(log, durationMs);
   }
   if (target.kind === 'audio') {
     if (!audio) throw new DeliveryError('NO_AUDIO');
@@ -153,6 +154,12 @@ export async function processDelivery(run: Runner, work: ReviewWork, output: str
   const excerpts = mergeIntervals(requested, matched, target.contextMs ?? 1500);
   if (durationMs !== previous.media.durationMs) changes.truncated = true;
   if (!excerpts.length) return { ...changes, excerpts, noChanges: !requested.length };
+  // Long lists of separate cuts can exceed the Windows command line limit.
+  // Include the intervening footage and report the actual range in this case.
+  if (excerpts.length > 160) {
+    excerpts.splice(0, excerpts.length, { startMs: excerpts[0]!.startMs, endMs: excerpts.at(-1)!.endMs });
+    changes.truncated = true;
+  }
   await check(run, previewArguments(previous, master, excerpts, output));
   return { ...changes, excerpts };
 }
