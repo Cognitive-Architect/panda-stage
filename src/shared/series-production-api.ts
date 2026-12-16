@@ -31,6 +31,7 @@ export const SeriesBatchActionSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('submit'), value: SeriesBatchSubmissionSchema }),
   z.strictObject({ kind: z.literal('status'), batchId: z.uuid() }),
   z.strictObject({ kind: z.literal('recover'), batchId: z.uuid() }),
+  z.strictObject({ kind: z.literal('inspect-episode'), batchId: z.uuid(), episodeId: z.uuid() }),
   z.strictObject({ kind: z.literal('continue'), value: SeriesBatchContinueSchema }),
 ]);
 export type SeriesBatchAction = z.infer<typeof SeriesBatchActionSchema>;
@@ -41,7 +42,16 @@ const EpisodeResult = z.strictObject({
   projectRoot: z.string().optional(), projectId: z.uuid().optional(), projectUpdatedAt: z.string().optional(),
   sourceId: z.uuid().optional(), resultingShotIds: z.array(z.uuid()).optional(), notices: z.array(z.string()).optional(),
 });
-export const SeriesBatchReceiptSchema = z.strictObject({ batchId: z.uuid(), templateVersionId: z.uuid(), episodes: z.array(EpisodeResult) });
+export const SeriesEpisodeEditingSchema = z.strictObject({
+  episodeId: z.uuid(), savedAt: z.string(), sourceId: z.uuid().optional(),
+  shots: z.array(z.strictObject({ id: z.uuid(), name: z.string(), dialogues: z.array(z.strictObject({
+    id: z.uuid(), text: z.string(), hasRecording: z.boolean(),
+  })) })),
+  recordings: z.array(z.strictObject({ id: z.uuid(), name: z.string() })),
+});
+export type SeriesEpisodeEditing = z.infer<typeof SeriesEpisodeEditingSchema>;
+export const SeriesBatchReceiptSchema = z.strictObject({ batchId: z.uuid(), templateVersionId: z.uuid(),
+  episodes: z.array(EpisodeResult), editing: SeriesEpisodeEditingSchema.optional() });
 export const SeriesBatchResponseSchema = z.discriminatedUnion('ok', [
   z.strictObject({ ok: z.literal(true), value: SeriesBatchReceiptSchema }),
   z.strictObject({ ok: z.literal(false), message: z.string() }),

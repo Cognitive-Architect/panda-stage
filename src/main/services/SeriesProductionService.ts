@@ -9,7 +9,7 @@ import type { Project } from '../../domain/models/project';
 import { planSeriesEpisode } from '../../domain/services/SeriesTemplateService';
 import { PROJECT_ROOT_EXTENSION } from '../../shared/project-api';
 import { SeriesBatchContinueSchema, SeriesBatchSubmissionSchema, SeriesEpisodeProductionInputSchema, SeriesScriptInputSchema,
-  type SeriesBatchAction } from '../../shared/series-production-api';
+  type SeriesBatchAction, type SeriesBatchReceipt } from '../../shared/series-production-api';
 import { AssetImportService, type AssetImportRevisionSnapshot } from './AssetImportService';
 import { GenesisScriptService } from './GenesisScriptService';
 import { PROJECT_FILE_NAME } from './ProjectFileSystemService';
@@ -67,7 +67,7 @@ export class SeriesProductionService {
     return result;
   }
 
-  async command(action: SeriesBatchAction) {
+  async command(action: SeriesBatchAction): Promise<SeriesBatchReceipt> {
     if (action.kind === 'submit') {
       const request = SeriesBatchSubmissionSchema.parse(action.value);
       if (!path.isAbsolute(request.parentDirectory) || !path.isAbsolute(request.templateRoot))
@@ -128,6 +128,24 @@ export class SeriesProductionService {
     }
     const journal = await this.require(action.batchId);
     if (action.kind === 'recover') this.kick(action.batchId);
+    if (action.kind === 'inspect-episode') {
+      const row = journal.episodes.find(item => item.episode.episodeId === action.episodeId);
+      if (!row?.projectRoot || !row.projectId || row.state === 'uncertain') throw new Error('分集没有可续作的已确认版本。');
+      const project = (await this.projects.openReadOnly(row.projectRoot)).project;
+      if (project.id !== row.projectId) throw new Error('分集路径已指向其他工程，未读取内容。');
+      const source = project.genesisScriptSources?.find(item => item.id === row.sourceId);
+      if (row.sourceId && !source) throw new Error('分集原剧本来源已经不存在。');
+      const shots = (source?.shots ?? []).flatMap(owned => {
+        const shot = project.shots.find(item => item.id === owned.shotId);
+        if (!shot) return [];
+        const ids = new Set(owned.dialogues.map(line => line.dialogueId));
+        return [{ id: shot.id, name: shot.name, dialogues: shot.dialogues.filter(line => ids.has(line.id))
+          .map(line => ({ id: line.id, text: line.text, hasRecording: !!line.audioClipId || !!line.preparedAudio })) }];
+      });
+      return { ...publicReceipt(journal), editing: { episodeId: action.episodeId, savedAt: project.updatedAt, sourceId: source?.id,
+        shots, recordings: project.assets.flatMap(asset => asset.kind === 'audio' && asset.durationMs
+          ? [{ id: asset.id, name: asset.name }] : []) } };
+    }
     return publicReceipt(journal);
   }
 

@@ -96,6 +96,10 @@ it('creates five real projects, durably retains an incomplete third, and resumes
         mimeType: 'audio/wav', durationMs: 500, sha256: createHash('sha256').update(pcm).digest('hex') }],
       shots: third.shots.map(row => row.id === original.id ? { ...row, camera } : row) }));
     const recovery = new SeriesProductionService(journalDirectory, projects);
+    expect((await recovery.command({ kind: 'inspect-episode', batchId, episodeId: three!.episodeId })).editing)
+      .toMatchObject({ savedAt: edited.project.updatedAt, sourceId: three!.sourceId,
+        shots: [{ id: original.id, name: original.name, dialogues: [{ id: original.dialogues[0]!.id, hasRecording: false }] }],
+        recordings: [{ id: replacementAudio, name: '第三集补录' }] });
     const operationId = randomUUID();
     const continuation = { batchId, episodeId: three!.episodeId, operationId, expectedProjectUpdatedAt: edited.project.updatedAt,
       input: { script: script(3, false, true), allowPartial: true, audioByOrdinal: { '1': { audioAssetId: replacementAudio } }, update: { sourceId: three!.sourceId!,

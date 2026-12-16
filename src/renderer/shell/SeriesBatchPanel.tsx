@@ -1,9 +1,8 @@
 import { SeriesDeliveryPanel } from './SeriesDeliveryPanel';
 import { useEffect, useState } from 'react';
 import type { ProjectTemplateSummary } from '../../shared/project-api';
-import { GenesisScriptUpdateRequestSchema } from '../../shared/genesis-script-api';
 import type { SeriesEpisodeOptions } from '../../domain/models/seriesTemplate';
-import type { SeriesBatchAction, SeriesBatchReceipt } from '../../shared/series-production-api';
+import type { SeriesBatchAction, SeriesBatchReceipt, SeriesEpisodeEditing } from '../../shared/series-production-api';
 
 export function SeriesBatchPanel({ template, directory, defaults, onOpen }: {
   template: ProjectTemplateSummary; directory: string;
@@ -16,17 +15,19 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen }: {
     episodeId: crypto.randomUUID(), operationId: crypto.randomUUID(), name: `第 ${i + 1} 集`, script: '', start: i, end: i + 1,
   })));
   const [receipt, setReceipt] = useState<SeriesBatchReceipt>();
-  const [reflection, setReflection] = useState('');
+  const [editing, setEditing] = useState<SeriesEpisodeEditing>();
   const [script, setScript] = useState('');
-  const [update, setUpdate] = useState('');
-  const [selected, setSelected] = useState('');
+  const [shotId, setShotId] = useState('');
+  const [dialogueId, setDialogueId] = useState('');
+  const [recording, setRecording] = useState('');
   const [busy, setBusy] = useState(false);
   const [issue, setIssue] = useState('');
   async function invoke(action: SeriesBatchAction) {
     setBusy(true); setIssue('');
     try {
       const response = await window.pandaStage.project.seriesProduction(action);
-      if (response.ok) setReceipt(response.value); else setIssue(response.message);
+      if (response.ok) { setReceipt(response.value); return response.value; }
+      setIssue(response.message);
     } catch (error) { setIssue(error instanceof Error ? error.message : String(error)); }
     finally { setBusy(false); }
   }
@@ -36,7 +37,16 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen }: {
     const poll = window.setTimeout(() => void invoke({ kind: 'status', batchId: receipt.batchId }), 900);
     return () => window.clearTimeout(poll);
   }, [receipt, running, expanded]);
-  const selectedEpisode = receipt?.episodes.find(row => row.episodeId === selected);
+  const selectedEpisode = receipt?.episodes.find(row => row.episodeId === editing?.episodeId);
+  const selectedShot = editing?.shots.find(row => row.id === shotId);
+  const selectedDialogue = selectedShot?.dialogues.find(row => row.id === dialogueId);
+  async function selectEpisode(episodeId: string) {
+    if (!receipt) return;
+    setEditing(undefined);
+    const model = (await invoke({ kind: 'inspect-episode', batchId: receipt.batchId, episodeId }))?.editing;
+    if (!model || model.episodeId !== episodeId) return;
+    setEditing(model); setShotId(''); setDialogueId(''); setRecording(''); setScript('');
+  }
   const request = () => {
     const versionId = template.series?.spec.versionId;
     if (!versionId) return;
@@ -76,22 +86,40 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen }: {
       })[row.state]}
         {row.notices?.length ? <span> · {row.notices.join('；')}</span> : null}
         {row.projectRoot && <button type="button" onClick={() => onOpen(row.projectRoot!)}>打开此集</button>}
-        {row.projectUpdatedAt && row.state !== 'uncertain' && <button type="button" onClick={() => {
-          setSelected(row.episodeId); setReflection(row.projectUpdatedAt!);
-          setUpdate(row.sourceId ? JSON.stringify({ sourceId: row.sourceId, scope: { shotIds: row.resultingShotIds?.slice(0, 1) } }, null, 2) : '');
-        }}>局部续作</button>}
+        {row.projectUpdatedAt && row.state !== 'uncertain' && <button type="button" disabled={busy || !!running}
+          onClick={() => void selectEpisode(row.episodeId)}>局部续作</button>}
       </li>)}</ul>}
-      {selectedEpisode && <fieldset disabled={busy || !!running}>
+      {selectedEpisode && editing && <fieldset disabled={busy || !!running}>
         <legend>续作 {selectedEpisode.name}</legend>
-        <label>已保存版本<input value={reflection} onChange={event => setReflection(event.target.value)} /></label>
+        {editing.sourceId && <>
+          <label>镜头<select value={shotId} onChange={event => {
+            setShotId(event.target.value); setDialogueId(''); setRecording('');
+          }}>
+            <option value="">选择本次修改的镜头</option>
+            {editing.shots.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}
+          </select></label>
+          {selectedShot && <label>对白<select value={dialogueId} onChange={event => {
+            setDialogueId(event.target.value); setRecording('');
+          }}>
+            <option value="">选择本次修改的一句对白</option>
+            {selectedShot.dialogues.map(line => <option key={line.id} value={line.id}>{line.text}</option>)}
+          </select></label>}
+          {selectedDialogue && !selectedDialogue.hasRecording && <label>补录音频<select value={recording}
+            onChange={event => setRecording(event.target.value)}>
+            <option value="">不附录音</option>
+            {editing.recordings.map(asset => <option key={asset.id} value={asset.id}>{asset.name}</option>)}
+          </select></label>}
+        </>}
         <label>补充剧本<textarea rows={4} value={script} onChange={event => setScript(event.target.value)} /></label>
-        <label>局部范围与正式镜头对应<textarea rows={5} value={update} onChange={event => setUpdate(event.target.value)} /></label>
-        <button type="button" disabled={!script.trim() || !reflection} onClick={() => {
-          try {
-            const scope = update.trim() ? GenesisScriptUpdateRequestSchema.parse(JSON.parse(update)) : undefined;
-            void invoke({ kind: 'continue', value: { batchId: receipt!.batchId, episodeId: selectedEpisode.episodeId,
-              operationId: crypto.randomUUID(), expectedProjectUpdatedAt: reflection, input: { script, update: scope, allowPartial: true } } });
-          } catch (error) { setIssue(error instanceof Error ? error.message : String(error)); }
+        <button type="button" disabled={!script.trim() || !!editing.sourceId && !selectedDialogue} onClick={() => {
+          const operationId = crypto.randomUUID();
+          const update = editing.sourceId && selectedShot && selectedDialogue ? { sourceId: editing.sourceId,
+            blocks: { '1': selectedShot.id }, dialogues: { '1': selectedDialogue.id },
+            scope: { shotIds: [selectedShot.id], dialogueIds: [selectedDialogue.id], properties: ['dialogue' as const], operationId },
+          } : undefined;
+          void invoke({ kind: 'continue', value: { batchId: receipt!.batchId, episodeId: selectedEpisode.episodeId,
+            operationId, expectedProjectUpdatedAt: editing.savedAt, input: { script, update, allowPartial: true,
+              ...(recording ? { audioByOrdinal: { '1': { audioAssetId: recording } } } : {}) } } });
         }}>只续作这一集</button>
       </fieldset>}
       {receipt?.episodes.some(row => row.state === 'completed') && <SeriesDeliveryPanel
