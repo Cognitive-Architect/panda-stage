@@ -54,13 +54,23 @@ export async function fingerprintPackagedVisualRenderer(
 export class ExportVisualIntermediate {
   private reads: Promise<Map<string, Uint8Array>> | undefined;
   private tail = Promise.resolve();
+  private unusable = false;
 
   constructor(private readonly directory: string, readonly rendererIdentity: string) { }
+
+  get active(): boolean { return !this.unusable; }
+
+  disable(): void {
+    this.unusable = true;
+    this.reads = undefined;
+  }
 
   get checkpointDirectory(): string { return path.join(this.directory, 'frames'); }
 
   async get(key: string): Promise<Uint8Array | undefined> {
+    if (!this.active) return undefined;
     const entries = await (this.reads ??= this.load());
+    if (!this.active) return undefined;
     const hit = entries.get(key);
     if (hit) {
       entries.delete(key);
@@ -70,9 +80,11 @@ export class ExportVisualIntermediate {
   }
 
   publish(additions: ReadonlyMap<string, Uint8Array>): Promise<void> {
-    if (!additions.size) return Promise.resolve();
+    if (!this.active || !additions.size) return Promise.resolve();
     const operation = this.tail.then(async () => {
+      if (!this.active) return;
       const entries = await (this.reads ??= this.load());
+      if (!this.active) return;
       let bytes = [...entries.values()].reduce((sum, value) => sum + value.byteLength, 0);
       for (const [key, value] of additions) {
         if (!/^[\da-f]{64}$/u.test(key) || !value.byteLength || value.byteLength > MAX_RAW_EXPORT_FRAME_BYTES) continue;
@@ -163,7 +175,7 @@ export class ExportVisualIntermediate {
         await file.writeFile(data);
         await file.sync();
       } finally { await file.close(); }
-      await rename(temporary, path.join(this.directory, 'visuals.bin'));
+      if (this.active) await rename(temporary, path.join(this.directory, 'visuals.bin'));
     } finally {
       await unlink(temporary).catch(() => {});
     }

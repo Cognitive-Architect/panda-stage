@@ -1423,7 +1423,7 @@ export class ExportService {
       let checkpointPath = this.renderer.visualCacheIdentity;
       const openCheckpoint = () => {
         checkpointPath = this.renderer.visualCacheIdentity;
-        return this.visualIntermediate && !videoSupply && !this.renderer.directTargetOutput &&
+        return this.visualIntermediate?.active && !videoSupply && !this.renderer.directTargetOutput &&
           process.env.PANDA_STAGE_O1_MEASURE_TRANSPORT !== '1'
           ? openExportFrameCheckpoint(this.visualIntermediate.checkpointDirectory,
             JSON.stringify([this.visualIntermediate.rendererIdentity, checkpointPath]),
@@ -1435,7 +1435,8 @@ export class ExportService {
       const encoderIdentity = audioMixPlan && checkpoint && !h264Encoder && !webmAlpha
         ? await adapter.getResumeEncoderIdentity?.().catch(() => undefined)
         : undefined;
-      const getEncodedCheckpoint = () => encoderIdentity && renderPathStable
+      const getEncodedCheckpoint = () => encoderIdentity && renderPathStable && this.visualIntermediate?.active &&
+        checkpointPath === this.renderer.visualCacheIdentity
         ? checkpoint?.encodedVideo(encoderIdentity) : undefined;
       const signal = active.controller.signal;
       let restoredVideo = false;
@@ -1530,7 +1531,8 @@ export class ExportService {
           beforeCapture: yieldToObservation,
           captureCompleted: () => { framesInTurn++; },
           visualReuse,
-          checkpoint: () => checkpointPath === this.renderer.visualCacheIdentity ? checkpoint : undefined,
+          checkpoint: () => this.visualIntermediate?.active &&
+            checkpointPath === this.renderer.visualCacheIdentity ? checkpoint : undefined,
           trace,
           write: (fileName, bytes) => pipe
             ? new Promise<void>((resolve, reject) => {
@@ -1604,6 +1606,7 @@ export class ExportService {
       }
       // No remaining branch can restart capture. A short observation can
       // now lease the same renderer while the independent media work settles.
+      const encodedToRetain = getEncodedCheckpoint();
       this.renderer.releaseJob?.(active.jobId);
       rendererPrepared = false;
       active.frameRendererReleased = true;
@@ -1621,7 +1624,7 @@ export class ExportService {
 
       if (!restoredVideo) {
         mark(pipe ? 'encoderTailMs' : 'encodeMs');
-        await getEncodedCheckpoint()?.retain(silentVideoPath, signal);
+        if (this.visualIntermediate?.active) await encodedToRetain?.retain(silentVideoPath, signal);
         this.throwIfCancelled(active);
       }
       if (audioMixPlan) {

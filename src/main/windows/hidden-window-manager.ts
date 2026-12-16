@@ -45,6 +45,7 @@ interface PendingRequest<TRequest, TResponse> {
 export class HiddenWindowManager {
   readonly supportsRawRgba = true;
   readonly directTargetOutput = process.env.PANDA_STAGE_EXPORT_DIRECT_TARGET === '1';
+  private visualCacheGeneration = 0;
   private readonly dirtyRects = process.env.PANDA_STAGE_EXPORT_DIRTY_RECTS === '1';
   private readonly frameTiming: boolean;
   private nextFormalDrawMode: ExportDrawMode;
@@ -111,8 +112,10 @@ export class HiddenWindowManager {
   get visualCacheIdentity(): string {
     const draw = this.jobModeLock?.drawMode ?? this.nextFormalDrawMode;
     const png = this.jobModeLock?.pngMode ?? this.nextFormalPngMode;
-    return draw + ':' + png + (this.dirtyRects ? ':dirty-rects' : '');
+    return draw + ':' + png + (this.dirtyRects ? ':dirty-rects' : '') + ':' + this.visualCacheGeneration;
   }
+
+  invalidateVisualCache(): void { this.visualCacheGeneration += 1; }
 
   async prepareJob(kind: 'probe' | 'formal' = 'probe'): Promise<void> {
     const drawMode = kind === 'formal' ? this.nextFormalDrawMode : 'legacy-raf';

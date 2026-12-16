@@ -328,14 +328,16 @@ async function initialize(): Promise<void> {
       );
     }
   }
-  exportService = new ExportService(
-    hiddenWindowManager,
-    exportFileSystem,
-    ffmpegAdapter,
-    visualRendererIdentity ? new ExportVisualIntermediate(
-      path.join(app.getPath('userData'), 'export-visual-intermediate'), visualRendererIdentity,
-    ) : undefined,
-  );
+  const visualIntermediate = visualRendererIdentity ? new ExportVisualIntermediate(
+    path.join(app.getPath('userData'), 'export-visual-intermediate'), visualRendererIdentity,
+  ) : undefined;
+  app.on('child-process-gone', (_event, details) => {
+    if (details.type !== 'GPU') return;
+    // Chromium may change raster backends for the rest of this process.
+    hiddenWindowManager.invalidateVisualCache();
+    visualIntermediate?.disable();
+  });
+  exportService = new ExportService(hiddenWindowManager, exportFileSystem, ffmpegAdapter, visualIntermediate);
   frameObservationJobs = createDesktopFrameObservationJobs(
     new ExportService(hiddenWindowManager, exportFileSystem, ffmpegAdapter),
     projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null,
