@@ -1,9 +1,13 @@
 import { ExportReplacementRecoveryError } from './FileSystemService';
 import { readFrozenMediaBytes } from './ExportPreparationService';
 import type { ExportVisualIntermediate } from './export-visual-intermediate';
-import { IndependentMp4Error, planIndependentMp4Segments, runIndependentMp4 } from './export-independent-mp4';
+import {
+  IndependentMp4Error, matchSegmentSlots, planIndependentMp4Segments, planShotSegments,
+  runIndependentMp4, supportsIndependentMp4,
+} from './export-independent-mp4';
+import { visualManifest } from './export-visual-inputs';
 import { ExportVisualCache, prepareFrozenVisualReuse } from './export-still-shot';
-import { openExportFrameCheckpoint, type ExportFrameCheckpoint } from './export-frame-checkpoint';
+import { encodedTrack, frameCheckpointIdentity, openExportFrameCheckpoint, type ExportFrameCheckpoint } from './export-frame-checkpoint';
 import { PassThrough, type Readable } from 'node:stream';
 import { randomUUID } from 'node:crypto';
 import { copyFile, link, lstat, mkdir, mkdtemp, open, opendir, rename, rm, rmdir, unlink, writeFile } from 'node:fs/promises';
@@ -86,6 +90,12 @@ export interface FrameRenderer {
   releaseJob?(jobId: string): void;
   beginBoundedFormalReuse?(): () => void;
 }
+
+export type ExportReuseEstimate =
+  | { status: 'unavailable'; reason: string }
+  | { status: 'estimated'; route: 'track' | 'segments'; totalFrames: number;
+      encodedReuseFrames: number; encoderInputFrames: number;
+      ranges: Array<{ shotId: string; fromFrame: number; endFrameExclusive: number }> };
 
 export interface FullProbeMediaAdapter {
   encodePngSequence(
@@ -264,6 +274,65 @@ export class ExportService {
 
   getActiveJobId(): string | null {
     return this.activeJob?.jobId ?? null;
+  }
+
+  private supportsRawFrames(settings: { width: number; height: number }) {
+    return process.env.PANDA_STAGE_EXPORT_FRAME_TRANSPORT !== 'png' &&
+      Boolean(this.renderer.supportsRawRgba && this.mediaAdapter?.encodeRawVideoStream) &&
+      settings.width % 2 === 0 && settings.height % 2 === 0 &&
+      settings.width * settings.height * 4 <= MAX_RAW_EXPORT_FRAME_BYTES;
+  }
+
+  /** Optional, read-only preflight. Count encoder slots, not renderer calls:
+   * identical drawings may still reduce captures on a segment miss. */
+  async estimateReuse(candidate: FrozenExportInput['candidate'], signal?: AbortSignal): Promise<ExportReuseEstimate> {
+    const { project, renderSettings: settings } = candidate;
+    const storage = this.visualIntermediate;
+    const adapter = this.mediaAdapter;
+    if (!storage?.active || !adapter || this.renderer.directTargetOutput ||
+        process.env.PANDA_STAGE_O1_MEASURE_TRANSPORT === '1' || !('format' in settings) ||
+        settings.format !== 'mp4' || ('videoBitrateKbps' in settings && settings.videoBitrateKbps !== undefined)) {
+      return { status: 'unavailable', reason: 'unsupported-profile' };
+    }
+    const scope = candidate.scope ?? { kind: 'project' as const };
+    const { shots, durationMs } = resolveExportScope(project, scope);
+    const visual = visualManifest(candidate, shots);
+    if (visual.reason) return { status: 'unavailable', reason: visual.reason };
+    const encoder = await adapter.getResumeEncoderIdentity?.();
+    if (!encoder) return { status: 'unavailable', reason: 'encoder-identity' };
+    const renderer = JSON.stringify([storage.rendererIdentity, this.renderer.visualCacheIdentity]);
+    const totalFrames = formalFrameCount(durationMs, settings.fps);
+    const raw = this.supportsRawFrames(settings);
+    const directory = storage.checkpointDirectory;
+    const root = path.dirname(directory);
+    const parent = await lstat(root).catch(() => undefined);
+    if (parent && (!parent.isDirectory() || parent.isSymbolicLink())) return { status: 'unavailable', reason: 'checkpoint-storage' };
+    if ('audio' in settings && settings.audio && shots.some(shot => shot.audioClips.length)) {
+      const solidClear = 'transparent' in settings && !settings.transparent && !settings.background;
+      const key = frameCheckpointIdentity(candidate, visual, renderer, raw ? 'rgba' : 'png', solidClear);
+      if (await encodedTrack(directory, key, encoder).available()) {
+        return { status: 'estimated', route: 'track', totalFrames, encodedReuseFrames: totalFrames, encoderInputFrames: 0, ranges: [] };
+      }
+    }
+    const preference = process.env.PANDA_STAGE_EXPORT_INDEPENDENT_MP4;
+    if (!visual.complex || preference === '0' || (!raw && preference !== '1') ||
+        !adapter.encodeIndependentMp4Segment || !adapter.inspectIndependentMp4 || !adapter.joinIndependentMp4Segments ||
+        !supportsIndependentMp4(candidate, totalFrames)) return { status: 'unavailable', reason: 'no-segment-plan' };
+    const frames = iterateScopedExportFrames(project, scope, settings.fps);
+    const layout = await planShotSegments(candidate, visual, frames, totalFrames, renderer, encoder, raw, signal);
+    if (!layout) return { status: 'unavailable', reason: 'no-segment-plan' };
+    const { matches } = await matchSegmentSlots(root, layout, raw);
+    const ranges: Extract<ExportReuseEstimate, { status: 'estimated' }>['ranges'] = [];
+    let encoderInputFrames = 0;
+    layout.forEach(({ from, count, shotId }, i) => {
+      if (matches[i]!.hit) return;
+      encoderInputFrames += count;
+      const last = ranges.at(-1);
+      if (last && last.shotId === shotId && last.endFrameExclusive === from) last.endFrameExclusive += count;
+      else ranges.push({ shotId: shotId!, fromFrame: from, endFrameExclusive: from + count });
+    });
+    return { status: 'estimated', route: 'segments', totalFrames, encodedReuseFrames: totalFrames - encoderInputFrames,
+      encoderInputFrames, ranges };
   }
 
   canCancelJob(jobId: string): boolean {
@@ -1423,10 +1492,7 @@ export class ExportService {
       const quality = 'quality' in settings ? settings.quality : undefined;
       const videoBitrateKbps = 'videoBitrateKbps' in settings ? settings.videoBitrateKbps : undefined;
       const rgbaFrameBytes = settings.width * settings.height * 4;
-      const useRawVideo = process.env.PANDA_STAGE_EXPORT_FRAME_TRANSPORT !== 'png' &&
-        this.renderer.supportsRawRgba && adapter.encodeRawVideoStream &&
-        !gif && !webmAlpha && !videoSupply && settings.width % 2 === 0 && settings.height % 2 === 0 &&
-        rgbaFrameBytes <= MAX_RAW_EXPORT_FRAME_BYTES;
+      const useRawVideo = this.supportsRawFrames(settings) && !gif && !webmAlpha && !videoSupply;
       // Opt-in with an explicit bitrate; software quality presets and all
       // other formats keep their existing codec. A later device failure takes
       // the ordinary fresh PNG attempt against the same frozen inputs.

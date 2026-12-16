@@ -6,7 +6,7 @@ import { deflateRaw, inflateRaw } from 'node:zlib';
 import type { Project } from '../../domain/models';
 import { MAX_RAW_EXPORT_FRAME_BYTES } from '../../shared/export-types';
 import type { FrozenExportInput } from './ExportPreparationService';
-import { frozenVisualInputs } from './export-visual-inputs';
+import { frozenVisualInputs, type visualManifest } from './export-visual-inputs';
 import { EncodedExportCheckpoint } from './export-encoded-checkpoint';
 
 const digest = (bytes: Uint8Array | string) => createHash('sha256').update(bytes).digest();
@@ -22,6 +22,20 @@ const ownedName = /^[0-9a-f]{64}-[0-9]{1,4}\.frame(?:\.[0-9a-f-]{36}\.pending)?$
 type FrameType = 'png' | 'rgba';
 
 interface CheckpointFile { size: number; device: number; inode: number }
+
+export function frameCheckpointIdentity(candidate: FrozenExportInput['candidate'],
+  visual: Extract<ReturnType<typeof visualManifest>, { common: string }>, rendererIdentity: string,
+  type: FrameType, solidClear: boolean) {
+  return digest(JSON.stringify([
+    'export-frame-checkpoint-2', rendererIdentity, visual.common, visual.visualShots,
+    candidate.scope, candidate.renderSettings, type, solidClear,
+  ])).toString('hex');
+}
+
+export function encodedTrack(directory: string, attemptIdentity: string, encoderIdentity: string) {
+  const identity = digest(JSON.stringify(['silent-track-1', attemptIdentity, encoderIdentity])).toString('hex');
+  return new EncodedExportCheckpoint(directory, identity);
+}
 
 /** Never stores output authority, a partial encoder stream or live state. */
 export async function openExportFrameCheckpoint(
@@ -40,10 +54,7 @@ export async function openExportFrameCheckpoint(
   // The formal preparation store has already verified these exact frozen bytes.
   // A retry must establish that again. Output pathname, approval and attempt
   // IDs are deliberately not credentials or part of this derived pixel key.
-  const identity = digest(JSON.stringify([
-    'export-frame-checkpoint-2', rendererIdentity, visual.common, visual.visualShots,
-    candidate.scope, candidate.renderSettings, type, solidClear,
-  ])).toString('hex');
+  const identity = frameCheckpointIdentity(candidate, visual, rendererIdentity, type, solidClear);
   const { width, height } = candidate.renderSettings;
   try {
     return await ExportFrameCheckpoint.open(directory, identity, type, width * height * 4, visual.complex) ?? miss('checkpoint-storage');
@@ -110,8 +121,7 @@ export class ExportFrameCheckpoint {
   }
 
   encodedVideo(encoderIdentity: string): EncodedExportCheckpoint {
-    const identity = digest(JSON.stringify(['silent-track-1', this.attemptIdentity, encoderIdentity])).toString('hex');
-    return new EncodedExportCheckpoint(this.directory, identity);
+    return encodedTrack(this.directory, this.attemptIdentity, encoderIdentity);
   }
 
   private name(index: number): string | undefined {

@@ -213,17 +213,23 @@ it('keeps fractional shot cuts and reuses unaffected RGBA segments around an int
       };
       const service = new ExportService(renderer, fs, adapter, new ExportVisualIntermediate(path.join(root, cache), 'gpu'));
       const targetPath = path.join(root, name + '.mp4');
-      const result = await service.startFormalExport({ media, candidate: {
+      const input = { media, candidate: {
         project, projectId: project.id, openInstanceId: 1, projectRoot: root, dirtyAtCapture: false,
         cameraMode: 'static', mediaManifest, outputIntent: { targetPath, overwriteApproved: false },
         renderSettings: configureFormalOutput({ ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width, height, fps, audio: false }, 'mp4'),
-      } } as unknown as FrozenExportInput, async () => {}).completion;
+      } } as unknown as FrozenExportInput;
+      const estimate = await service.estimateReuse(input.candidate);
+      expect(captures).toEqual([]);
+      const result = await service.startFormalExport(input, async () => {}).completion;
       const decoded = (await run(executable, ['-v', 'error', '-i', targetPath, '-f', 'framemd5', '-'])).stdout;
-      return { captures, result, decoded };
+      return { captures, result, decoded, estimate };
     };
     const cold = await deliver('cold', 0, 'reuse');
+    expect(cold.estimate).toMatchObject({ status: 'estimated', totalFrames: 127, encoderInputFrames: 127, encodedReuseFrames: 0 });
     expect(cold.result.exportStats, cold.result.diagnostics?.join(' ')).toMatchObject({ route: 'segments', renderedFrames: 127 });
     const changed = await deliver('changed', 90, 'reuse');
+    expect(changed.estimate).toMatchObject({ status: 'estimated', encoderInputFrames: 6, encodedReuseFrames: 121,
+      ranges: [{ shotId: secondId, fromFrame: 121, endFrameExclusive: 127 }] });
     expect(changed.captures).toEqual([121, 122, 123, 124, 125, 126]);
     expect(changed.result.exportStats).toMatchObject({ renderedByShot: { [first.id]: 0, [secondId]: 6 },
       encodedReuseFrames: 121, encoderInputFrames: 6, fallbacks: [] });

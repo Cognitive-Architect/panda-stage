@@ -6,7 +6,7 @@ import type { ExportPreparationCandidate, ExportPreparationIssue } from '../../s
 import { resolveExportScope, type ExportStartFormalRequest, type ExportStartResponse } from '../../shared/export-types';
 import type { ExportPreparationService } from '../services/ExportPreparationService';
 import type { ProjectService } from '../services/ProjectService';
-import type { ExportService, FullProbeExportResult } from '../services/ExportService';
+import type { ExportReuseEstimate, ExportService, FullProbeExportResult } from '../services/ExportService';
 
 type PrepareCommand = Extract<DesktopExportCommand, { name: 'export.prepare' | 'observe.clip' }>;
 type Receipt = Extract<DesktopAutomationResult, { ok: true }>['data'];
@@ -19,6 +19,8 @@ type Job = {
   signature: string;
   phase: 'preparing' | 'prepared' | 'starting' | 'running' | 'copying' | 'completed' | 'failed' | 'cancelled';
   candidate?: FrozenReceipt;
+  estimate?: ExportReuseEstimate;
+  estimating?: AbortController;
   nativeJobId?: string;
   cancelling?: boolean;
   issues?: ExportPreparationIssue[];
@@ -36,7 +38,7 @@ const missing = (): DesktopAutomationResult => ({ ok: false, code: 'NOT_FOUND', 
 export function createDesktopExportJobs(
   preparation: Pick<ExportPreparationService, 'selectOutput' | 'prepare' | 'cancel' | 'discard' | 'peekSnapshotRetryStatus'>,
   exporter: Pick<ExportService, 'getActiveJobId' | 'getJob' | 'cancelJob' | 'getCompletedOutputPath'>
-    & Partial<Pick<ExportService, 'waitForJob'>>,
+    & Partial<Pick<ExportService, 'waitForJob' | 'estimateReuse'>>,
   startFormalExport: (request: ExportStartFormalRequest, onMedia: (metadata: FullProbeExportResult['probe']) => void) => Promise<ExportStartResponse>,
   getSnapshot: (root: string) => { project: Project; revision: number; dirty: boolean; openInstanceId?: number | null } | null,
   projectService?: Pick<ProjectService, 'saveAsCopy'>,
@@ -56,6 +58,7 @@ export function createDesktopExportJobs(
       ...(retry && { snapshotAvailable: retry.available, expiresAt: retry.expiresAt }),
       ...(retry && !retry.available && { recovery: 'Run export.prepare with a new jobId.' }),
       projectId: job.projectId, instanceId: job.instanceId, revision: job.revision,
+      ...(job.estimate && { reuseEstimate: job.estimate }),
       ...(candidate && { snapshotId: candidate.snapshotId, scope: candidate.scope ?? { kind: 'project' },
         renderSettings: candidate.renderSettings, plannedDurationMs: candidate.plannedDurationMs,
         ...(candidate.pngSequence && { pngSequence: candidate.pngSequence }) }),
@@ -143,6 +146,15 @@ export function createDesktopExportJobs(
         if (prepared.status === 'BLOCK') job.issues = prepared.issues;
         return;
       }
+      if (!job.cancelling && cmd.name === 'export.prepare' && cmd.estimateReuse) {
+        job.estimating = new AbortController();
+        try {
+          job.estimate = await exporter.estimateReuse?.(prepared.candidate, job.estimating.signal) ??
+            { status: 'unavailable', reason: 'estimator-unavailable' };
+        } catch {
+          job.estimate = { status: 'unavailable', reason: 'estimate-failed' };
+        } finally { delete job.estimating; }
+      }
       if (job.cancelling) {
         await discard(job, prepared.candidate);
         job.phase = 'cancelled';
@@ -178,6 +190,7 @@ export function createDesktopExportJobs(
       if (job.nativeJobId) accepted = exporter.cancelJob(job.nativeJobId);
       else if (job.phase === 'preparing' || job.phase === 'starting') {
         job.cancelling = true;
+        job.estimating?.abort();
         preparation.cancel(job.id);
         accepted = true;
       } else if (job.phase === 'prepared' && job.candidate) {
