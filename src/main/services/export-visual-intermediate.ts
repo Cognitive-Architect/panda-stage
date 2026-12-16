@@ -55,13 +55,19 @@ export class ExportVisualIntermediate {
   private reads: Promise<Map<string, Uint8Array>> | undefined;
   private tail = Promise.resolve();
   private unusable = false;
+  private fontIdentity?: string;
 
   constructor(private readonly directory: string, private identity?: string) { }
 
   get rendererIdentity(): string { return this.identity ?? ''; }
   get active(): boolean { return Boolean(this.identity) && !this.unusable; }
 
-  initializeIdentity(identity: string): void { this.identity ??= identity; }
+  get subtitleEnvironment(): string | undefined { return this.fontIdentity; }
+
+  initializeIdentity(identity: string, fonts?: string): void {
+    this.identity ??= identity;
+    this.fontIdentity ??= fonts;
+  }
 
   disable(): void {
     this.unusable = true;
@@ -107,6 +113,19 @@ export class ExportVisualIntermediate {
     });
     this.tail = operation;
     return operation;
+  }
+
+  async inspectPixels(clear: boolean) {
+    await this.tail;
+    if (clear) this.reads = undefined;
+    if (!await this.isOwnedDirectory()) return 0;
+    const filename = path.join(this.directory, 'visuals.bin');
+    const info = await lstat(filename).catch(() => undefined);
+    if (!info?.isFile() || info.isSymbolicLink() || info.size > maximumBytes) return 0;
+    // Never remove an unfamiliar file with the same name.
+    if (!(await this.load()).size) return 0;
+    if (clear) await unlink(filename);
+    return info.size;
   }
 
   private async isOwnedDirectory(): Promise<boolean> {

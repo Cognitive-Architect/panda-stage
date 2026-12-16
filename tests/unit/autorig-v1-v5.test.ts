@@ -326,9 +326,12 @@ describe('Project AutoRig V1–V5 End-to-End Domain Verification', () => {
     expect(looseLayout[1]!.slot).toBe('head');
     expect(looseLayout[1]!.restTransform.ty).toBeLessThan(looseLayout[0]!.restTransform.ty);
 
-    // 5. Schema v62 -> v63 migration compatibility
-    const migrated = migrateProject({ ...appliedChibi.project, schemaVersion: 62 });
-    expect(migrated.schemaVersion).toBe(PROJECT_SCHEMA_VERSION);
+    // Pre-merge V63 AutoRig projects and older files keep the generated skeleton.
+    for (const schemaVersion of [62, 63]) {
+      const migrated = migrateProject({ ...appliedChibi.project, schemaVersion });
+      expect(migrated.schemaVersion).toBe(PROJECT_SCHEMA_VERSION);
+      expect(migrated.characters).toEqual(appliedChibi.project.characters);
+    }
   });
 
   it('V2 (U02): recognizes real skeletons from transparent, opaque, chibi, and multi-person RGBA images & validates SVG/WebP safety', () => {

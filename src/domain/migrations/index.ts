@@ -29,9 +29,9 @@ export function detectSchemaVersion(input: unknown): DetectedSchemaVersion {
 export function migrateProject(input: unknown): Project {
   const version = detectSchemaVersion(input);
   if (version === 48 || version === 49) return ProjectSchema.parse(upgradeV48ShotMotion(input));
-  // V53–V63 add optional Part overrides, attachment/draw-order keys, appearance edits,
-  // Bone poses/semantics/bitmapSkins, NLA action blending, universalMotions, and persistent script authorship.
-  // Older data needs no synthesized records.
+  // V65 combines AutoRig data (also written by its V63 builds) with V63 takes
+  // and V64 approvals. The fields are optional, so preserve them without inventing defaults.
+  // V53–V62 added optional animation, framing, appearance, and authorship fields.
   return ProjectSchema.parse(version !== PROJECT_SCHEMA_VERSION
     ? { ...ProjectEnvelope.parse(input), schemaVersion: PROJECT_SCHEMA_VERSION }
     : input);

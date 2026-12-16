@@ -70,6 +70,7 @@ export interface AutosaveServiceOptions {
   clock?: AutosaveClock;
   onError?: (error: RecoveryError) => void;
   coordinator?: ProjectOperationCoordinator;
+  onSnapshotChange?: (root: string, projectId: string, instanceId: number | null, revision: number) => void;
 }
 
 const defaultClock: AutosaveClock = {
@@ -84,9 +85,11 @@ export class AutosaveService {
   private readonly onError: (error: RecoveryError) => void;
   private readonly sessions = new Map<string, AutosaveSession>();
   private readonly coordinator: ProjectOperationCoordinator;
+  private readonly onSnapshotChange?: AutosaveServiceOptions['onSnapshotChange'];
 
   constructor(options: AutosaveServiceOptions) {
     this.recoveryService = options.recoveryService;
+    this.onSnapshotChange = options.onSnapshotChange;
     this.clock = options.clock ?? defaultClock;
     this.onError = options.onError ?? (() => undefined);
     this.coordinator =
@@ -369,6 +372,7 @@ export class AutosaveService {
       }
     }
     this.sessions.delete(projectRoot);
+    this.onSnapshotChange?.(projectRoot, session.project.id, null, session.revision);
   }
 
   async discard(
@@ -409,6 +413,7 @@ export class AutosaveService {
         }
       });
       this.sessions.delete(projectRoot);
+      this.onSnapshotChange?.(projectRoot, session.project.id, null, session.revision);
     } catch (error) {
       session.discarding = false;
       session.timer = this.createTimer(projectRoot);
@@ -614,6 +619,9 @@ export class AutosaveService {
     if (!sameContent) session.project = request.project;
     session.dirty = request.dirty;
     session.revision = request.revision;
+    if (!sameContent || session.openInstanceId !== previousInstanceId) {
+      this.onSnapshotChange?.(session.projectRoot, session.project.id, session.openInstanceId, session.revision);
+    }
     for (const [token, receipt] of session.issuedRestoreReceipts) {
       if (receipt.issuedAtRevision < session.revision) {
         session.issuedRestoreReceipts.delete(token);

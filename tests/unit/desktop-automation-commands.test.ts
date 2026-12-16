@@ -218,6 +218,49 @@ it('places existing art and a character in a specified non-current Shot with nat
   expect(editorProjectStore.getSnapshot()?.project.shots.find(shot => shot.id === shotId)?.layers).toHaveLength(1);
 });
 
+it('reports shot approvals and protects both direct and atomic CLI edits until explicitly unlocked', () => {
+  editorProjectStore.open('C:/tmp/finals.pandastage', buildProject());
+  shotStore.select(IDS.shot);
+  const state = command({ name: 'state' });
+  if (!state.ok) throw new Error(state.message);
+  const run = (args: Record<string, unknown>) => command({
+    ...args, session: state.data.session, expectedRevision: editorProjectStore.getSnapshot()!.revision,
+  });
+  const approval = (kind: string) => run({ name: 'shot.edit', shotId: IDS.shot, edit: { kind } });
+  const rename = { name: 'shot.rename', shotId: IDS.shot, title: '偷偷改' };
+  expect(approval('finalize')).toMatchObject({ ok: true, data: { approval: { status: 'approved' } } });
+  const snapshot = editorProjectStore.getSnapshot();
+  expect(run(rename)).toMatchObject({ ok: false, message: expect.stringContaining('解除定稿') });
+  expect(run({ name: 'batch', operations: [{ name: 'shot.create', title: '另一镜', durationMs: 2000 }, rename] })).toMatchObject({ ok: false });
+  expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+  expect(command({ name: 'state' })).toMatchObject({ ok: true, data: { shots: [{ approval: { status: 'approved' } }] } });
+  expect(approval('unlock')).toMatchObject({ ok: true, data: { approval: null } });
+  expect(run(rename)).toMatchObject({ ok: true, data: { changed: true } });
+});
+
+it('uses live shot takes in the formal history, rejects stale switches and keeps state compact', () => {
+  editorProjectStore.open('C:/tmp/takes.pandastage', buildProject());
+  shotStore.select(IDS.shot);
+  const state = command({ name: 'state' });
+  if (!state.ok) throw new Error(state.message);
+  const take = (action: unknown, expectedRevision = editorProjectStore.getSnapshot()!.revision) =>
+    command({ name: 'shot.edit', session: state.data.session, expectedRevision, shotId: IDS.shot, edit: { kind: 'take', action } });
+  const revision = editorProjectStore.getSnapshot()!.revision;
+  expect(take({ kind: 'fork', name: '后跳' })).toMatchObject({ ok: true, data: {
+    takes: [{ name: '原版', active: false }, { name: '后跳', active: true }],
+  } });
+  const snapshot = editorProjectStore.getSnapshot()!;
+  const takeId = snapshot.project.shotTakes![0]!.takes[0]!.id;
+  expect(take({ kind: 'switch', takeId }, revision)).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+  expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+  expect(command({ name: 'state' })).toMatchObject({ ok: true, data: {
+    shots: [{ takes: [{ id: takeId, active: false }, { active: true }] }],
+  } });
+  expect(take({ kind: 'switch', takeId })).toMatchObject({ ok: true });
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(editorProjectStore.getSnapshot()!.project.shotTakes![0]!.activeId).toBe(snapshot.project.shotTakes![0]!.activeId);
+});
+
 it('explicitly selects a different Shot’s protected background without changing the Project or History', () => {
   const project = buildProject();
   editorProjectStore.open('C:/tmp/cli-bg.pandastage', project);

@@ -1,3 +1,5 @@
+import { shotApproval } from '../../domain/services/ShotFinalService';
+import { listShotTakes } from '../../domain/services/ShotTakeService';
 import { DialogueService } from '../../domain/services/DialogueService';
 import { projectShotAssetClosure } from '../../domain/services/ProjectResourceImportPlanner';
 import { exportFrameIndexAtOrAfter } from '../../domain/timeline/frame-grid';
@@ -440,7 +442,11 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
         ({ id, name, includeNonDialogueAudio, snapshot }) => ({ id, name, includeNonDialogueAudio,
           durationMs: snapshot.durationMs, layerCount: snapshot.layers.length, audioClipCount: snapshot.audioClips.length })));
     case 'shots':
-      return ok(page(project.shots.map(({ id, name, durationMs }, index) => ({ id, name, durationMs, index })), target));
+      return ok(page(project.shots.map(({ id, name, durationMs }, index) => ({
+        id, name, durationMs, index,
+        ...(project.shotTakes && { takes: listShotTakes(project, id) }),
+        ...(project.shotFinals && { approval: shotApproval(project, id) }),
+      })), target));
     case 'assets': {
       const assets = project.assets.filter(asset =>
         (target.assetKind === undefined || asset.kind === target.assetKind) &&
@@ -528,6 +534,8 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
   if (!shot) return { ok: false, code: 'NOT_FOUND', message: 'Shot not found in this Project.' };
   if (target.kind === 'shot') {
     return ok({ shot: { id: shot.id, name: shot.name, durationMs: shot.durationMs,
+      ...(project.shotTakes && { takes: listShotTakes(project, shot.id) }),
+      ...(project.shotFinals && { approval: shotApproval(project, shot.id) }),
       backgroundLayerId: shot.backgroundLayerId, layerCount: shot.layers.length,
       dialogueCount: shot.dialogues.length, timelineEventCount: shot.timelineEvents.length,
       audioClipCount: shot.audioClips.length, cameraMode: shot.camera?.mode ?? 'static',

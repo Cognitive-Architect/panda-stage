@@ -1,0 +1,189 @@
+import { randomUUID } from 'node:crypto';
+import { mkdtemp, rmdir } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { deliveryProject } from '../../shared/export-delivery';
+import type { IdleRenderAction, IdleRenderPlan } from '../../shared/export-idle';
+import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../shared/export-output-profile';
+import { ExportPreparationService, type ExportPreparationServiceOptions } from './ExportPreparationService';
+import type { ExportService, IdleRenderResult } from './ExportService';
+
+type Identity = { root: string; projectId: string; instanceId: number };
+type Target = Identity & { revision: number };
+type Work = Target & { plan: IdleRenderPlan };
+type Render = (work: Work, signal: AbortSignal, progress: (completed: number, total: number) => void) => Promise<IdleRenderResult>;
+type Phase = 'waiting' | 'preparing' | 'rendering' | 'paused' | IdleRenderResult['status'] | 'failed';
+type Task = Work & {
+  phase: Phase; interruptions: number; completedFrames: number; totalFrames: number;
+  result?: IdleRenderResult; reason?: string;
+};
+const idleMs = { quiet: 18_000, balanced: 4_000, full: 400 };
+
+const same = (a: Identity, b: Identity) =>
+  a.root === b.root && a.projectId === b.projectId && a.instanceId === b.instanceId;
+
+/** One opt-in plan for the current editor instance. No queue, output path or saved state. */
+export class IdleRenderService {
+  private task?: Task;
+  private timer?: ReturnType<typeof setTimeout>;
+  private running?: AbortController;
+
+  constructor(private readonly render: Render,
+    private readonly canStart: (mode: NonNullable<IdleRenderPlan['mode']>) => boolean) {}
+
+  command(target: Target, action: IdleRenderAction) {
+    if (action.kind === 'schedule') {
+      this.stop();
+      this.task = { ...target, plan: action, phase: 'waiting', completedFrames: 0, totalFrames: 0, interruptions: 0 };
+      this.arm();
+    }
+    const task = this.task;
+    if (!task || !same(task, target)) return { phase: 'inactive' as const };
+    if (action.kind === 'cancel') {
+      this.stop();
+      return { phase: 'cancelled' as const };
+    }
+    if (action.kind === 'focus' && task.plan.hints?.followEditor) {
+      task.plan = { ...task.plan, hints: { ...task.plan.hints, focus: action.focus } };
+      if (task.phase === 'preparing' || task.phase === 'rendering') this.activity();
+    }
+    if (action.kind === 'pause') {
+      task.phase = 'paused';
+      this.interrupt();
+    } else if (action.kind === 'resume' && task.phase === 'paused') {
+      task.revision = target.revision;
+      task.phase = 'waiting';
+      this.arm();
+    }
+    return { phase: task.phase, revision: task.revision, mode: task.plan.mode ?? 'balanced', scope: task.plan.scope,
+      ...(task.plan.hints && { hints: task.plan.hints }),
+      completedFrames: task.completedFrames, totalFrames: task.totalFrames, interruptions: task.interruptions,
+      ...(task.result && { result: task.result }), ...(task.reason && { reason: task.reason }) };
+  }
+
+  changed(root: string, projectId: string, instanceId: number | null, revision: number) {
+    const task = this.task;
+    if (!task || root !== task.root) return;
+    if (task.projectId !== projectId || task.instanceId !== instanceId) { this.stop(); return; }
+    task.revision = revision;
+    task.completedFrames = task.totalFrames = 0;
+    task.result = task.reason = undefined;
+    if (task.phase === 'paused') return;
+    task.phase = 'waiting';
+    this.activity();
+  }
+
+  activity() {
+    const task = this.task;
+    if (!task || !['waiting', 'preparing', 'rendering'].includes(task.phase)) return;
+    task.phase = 'waiting';
+    this.interrupt();
+    this.arm();
+  }
+
+  clearing(root: string, projectId: string, all: boolean) {
+    const task = this.task;
+    if (task && (all || (task.root === root && task.projectId === projectId))) this.stop();
+  }
+
+  stop() {
+    this.interrupt();
+    this.task = undefined;
+  }
+
+  private interrupt() {
+    clearTimeout(this.timer);
+    this.timer = undefined;
+    if (this.running && !this.running.signal.aborted) {
+      if (this.task) this.task.interruptions++;
+      this.running.abort();
+    }
+  }
+
+  private arm() {
+    const task = this.task;
+    if (!task || this.running || task.phase !== 'waiting') return;
+    clearTimeout(this.timer);
+    const mode = task.plan.mode ?? 'balanced';
+    this.timer = setTimeout(() => {
+      this.timer = undefined;
+      if (this.task !== task || task.phase !== 'waiting') return;
+      if (!this.canStart(mode)) { this.arm(); return; }
+      void this.run(task);
+    }, idleMs[mode]);
+    this.timer.unref?.();
+  }
+
+  private async run(task: Task) {
+    const controller = this.running = new AbortController();
+    const { signal } = controller;
+    task.phase = 'preparing';
+    task.completedFrames = 0;
+    task.reason = undefined;
+    task.result = undefined;
+    try {
+      const result = await this.render({ ...task }, signal, (completed, total) => {
+        if (signal.aborted || this.task !== task) return;
+        task.phase = 'rendering';
+        task.completedFrames = completed;
+        task.totalFrames = total;
+      });
+      if (signal.aborted || this.task !== task) return;
+      if (result.reason === 'busy') { task.phase = 'waiting'; return; }
+      task.phase = result.status;
+      task.result = result;
+      task.totalFrames = result.totalFrames;
+    } catch {
+      if (!signal.aborted && this.task === task) {
+        task.phase = 'failed';
+        task.reason = 'preparation-or-render-failed';
+      }
+    } finally {
+      this.running = undefined;
+      this.arm();
+    }
+  }
+}
+
+/** The private selection must never replace the editor's open export dialog.
+ * Reuse the exact same preparation checks and the one foreground renderer. */
+export function idleRenderer(options: ExportPreparationServiceOptions, service: Pick<ExportService, 'renderIdle'>): Render {
+  return async ({ root, projectId, instanceId, revision, plan }, signal, progress) => {
+    const snapshot = options.getCurrentProjectSnapshot(root);
+    const skip = (reason: string): IdleRenderResult => ({ status: 'skipped', reason, totalFrames: 0,
+      renderedFrames: 0, encoderInputFrames: 0, encodedReuseFrames: 0, elapsedMs: 0 });
+    if (!snapshot || snapshot.project.id !== projectId || snapshot.openInstanceId !== instanceId ||
+        snapshot.revision !== revision) return skip('stale-project');
+    signal.throwIfAborted();
+    const { project, dirty } = snapshot;
+    const preparation = new ExportPreparationService(options);
+    const attemptId = randomUUID();
+    const cancel = () => preparation.cancel(attemptId);
+    const directory = await mkdtemp(path.join(tmpdir(), 'ps-idle-'));
+    signal.addEventListener('abort', cancel, { once: true });
+    try {
+      signal.throwIfAborted();
+      const context = { projectRoot: root, projectId, openInstanceId: instanceId };
+      const selected = await preparation.selectOutput({ ...context, projectName: project.name, videoFormat: 'mp4' },
+        path.join(directory, 'warm.mp4'), undefined, true);
+      if (selected.status !== 'selected') return skip('selection-unavailable');
+      signal.throwIfAborted();
+      const prepared = await preparation.prepare({ ...context, project, dirty, revision, attemptId,
+        selectionId: selected.selectionId, scope: plan.scope, dialogueSilence: plan.dialogueSilence, cameraMode: plan.cameraMode ?? 'static',
+        output: plan.output ?? DEFAULT_EXPORT_OUTPUT_CONFIGURATION });
+      if (prepared.status !== 'PREPARATION_READY') return skip('preflight-unavailable');
+      signal.throwIfAborted();
+      const id = prepared.candidate.snapshotId;
+      const input = await preparation.acquireCandidateForExport(id);
+      try {
+        signal.throwIfAborted();
+        const cut = plan.edition ? { ...input, candidate: { ...input.candidate,
+          project: deliveryProject(input.candidate.project, plan.edition) } } : input;
+        return await service.renderIdle(cut, signal, progress, plan.hints);
+      } finally { await preparation.finalizeCandidateExport(id); }
+    } finally {
+      signal.removeEventListener('abort', cancel);
+      try { await preparation.dispose(); } finally { await rmdir(directory); }
+    }
+  };
+}

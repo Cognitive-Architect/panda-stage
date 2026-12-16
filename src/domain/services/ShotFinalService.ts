@@ -1,0 +1,83 @@
+import { sha256 } from '@noble/hashes/sha256';
+import { bytesToHex } from '@noble/hashes/utils';
+import type { Project } from '../models/project';
+import { assertShotEditable } from '../models/shotFinal';
+import type { Shot } from '../models/shot';
+import { collectProjectResourceClosure } from './ProjectResourceImportPlanner';
+import { materializeSharedSceneIntoShot } from './SharedSceneService';
+
+const digest = (value: unknown) => bytesToHex(sha256(JSON.stringify(value)));
+const inputs = ['shot', 'assets', 'cast', 'dialogue', 'scene'] as const;
+export type ShotApproval = { status: 'approved' | 'review'; changed: (typeof inputs[number])[] };
+
+// Capture only the referenced catalogue, including media that cannot be
+// copied between projects. This is a record of authored inputs, not a file audit.
+function sign(project: Project, shot: Shot) {
+  const assets: Project['assets'] = [];
+  const dependencies = collectProjectResourceClosure(project, [{ kind: 'whole-shot', id: shot.id }],
+    asset => assets.push(asset));
+  const scene = shot.sharedSceneLink?.sharedSceneId;
+  return {
+    shotId: shot.id,
+    shot: digest(shot),
+    assets: digest(assets),
+    cast: digest([dependencies.characters, dependencies.animations]),
+    dialogue: digest([dependencies.voiceProfiles, dependencies.subtitleStyles]),
+    scene: digest(scene ? project.sharedScenes?.find(s => s.id === scene)?.members ?? null : null),
+  };
+}
+
+const approvals = new WeakMap<Project, Map<string, ShotApproval>>();
+
+export function shotApproval(project: Project, shotId: string): ShotApproval | undefined {
+  const record = project.shotFinals?.find(item => item.shotId === shotId);
+  if (!record) return undefined;
+  let cached = approvals.get(project);
+  if (!cached) approvals.set(project, cached = new Map());
+  const prior = cached.get(shotId);
+  if (prior) return prior;
+  const shot = project.shots.find(s => s.id === shotId);
+  if (!shot) return undefined;
+  const live = sign(project, shot);
+  const changed = inputs.filter(key => record[key] !== live[key]);
+  const result: ShotApproval = { status: changed.length ? 'review' : 'approved', changed };
+  cached.set(shotId, result);
+  return result;
+}
+
+export function editShotApproval(project: Project, shotId: string, kind: 'finalize' | 'unlock'): Project {
+  const shot = project.shots.find(s => s.id === shotId);
+  if (!shot) throw new Error('找不到目标镜头。');
+  const others = project.shotFinals?.filter(item => item.shotId !== shotId) ?? [];
+  const result = { ...project };
+  if (kind === 'finalize') {
+    if (shotApproval(project, shotId)?.status === 'approved') return project;
+    result.shotFinals = [...others, sign(project, shot)];
+  } else if (others.length) result.shotFinals = others;
+  else delete result.shotFinals;
+  return result;
+}
+
+export function approvedShotIds(project: Project): Set<string> {
+  return new Set(project.shotFinals?.flatMap(({ shotId }) =>
+    shotApproval(project, shotId)?.status === 'approved' ? [shotId] : []));
+}
+
+// A shared set may legitimately change its inherited layers. Only accept
+// precisely the projection produced by the shared scene service, never a
+// simultaneous local edit. A changed receipt remains locked pending review.
+export function guardFinalShots(previous: Project, next: Project): void {
+  if (!previous.shotFinals?.length) return;
+  for (const { shotId } of previous.shotFinals) {
+    const before = previous.shots.find(s => s.id === shotId);
+    const after = next.shots.find(s => s.id === shotId);
+    if (!before) continue;
+    const takes = (project: Project) => project.shotTakes?.find(set => set.shotId === shotId);
+    if (JSON.stringify(takes(previous)) !== JSON.stringify(takes(next))) assertShotEditable(previous, shotId);
+    if (before === after || JSON.stringify(before) === JSON.stringify(after)) continue;
+    const sceneId = before.sharedSceneLink?.sharedSceneId;
+    const scene = sceneId && next.sharedScenes?.find(item => item.id === sceneId);
+    if (scene && JSON.stringify(materializeSharedSceneIntoShot(before, scene)) === JSON.stringify(after)) continue;
+    assertShotEditable(previous, shotId);
+  }
+}

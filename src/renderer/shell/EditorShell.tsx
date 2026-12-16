@@ -110,6 +110,8 @@ import type { AdaptivePartsAssemblyActionsRef } from '../features/characters/Cha
 import { PendingDialoguePlacementProvider } from '../features/timeline/PendingDialoguePlacement';
 import { GraphicFrameTargetProvider } from '../features/properties/GraphicFrameAtTimeControl';
 import { CloseConfirmDialog } from './CloseConfirmDialog';
+import type { EditorDelivery } from '../../shared/export-delivery';
+import { ExportQueueDialog, queueProblem } from './ExportQueueDialog';
 import { ExportOptionsDialog } from './ExportOptionsDialog';
 import {
   ExportTaskSurface,
@@ -908,6 +910,31 @@ export function EditorShell(): React.JSX.Element {
     shotStore.subscribe,
     shotStore.getCurrentShotId,
   );
+  useEffect(() => {
+    if (!currentShotId || !openInstanceId || !window.pandaStage?.exportPreparation?.resources) return;
+    const shotId = currentShotId;
+    let timer: number;
+    let last = -1;
+    const focus = () => {
+      const timeMs = Math.max(0, Math.round(timelineUiStore.getSnapshot().currentTimeMs));
+      if (timeMs === last) return;
+      last = timeMs;
+      window.clearTimeout(timer);
+      // Coalesce scrubbing and playback. Main ignores this for manual plans.
+      timer = window.setTimeout(() => {
+        const snapshot = editorProjectStore.getSnapshot();
+        if (shotStore.getCurrentShotId() !== shotId || !snapshot ||
+            editorProjectStore.getProjectInstanceId() !== openInstanceId) return;
+        void window.pandaStage.exportPreparation.resources({
+          context: { projectRoot: snapshot.projectRoot, projectId: snapshot.project.id, openInstanceId, revision: snapshot.revision },
+          operation: 'idle', action: { kind: 'focus', focus: { shotId, timeMs } },
+        }).catch(() => {});
+      }, 250);
+    };
+    focus();
+    const off = timelineUiStore.subscribe(focus);
+    return () => { off(); window.clearTimeout(timer); };
+  }, [currentShotId, openInstanceId]);
   const [session] = useState(createBrowserSession);
   const [genesisCreate] = useState(() => new GenesisActorCreationController());
   const createGenesisActor = useCallback<CreateGenesisActor>(async (input, present) => {
@@ -1125,6 +1152,7 @@ export function EditorShell(): React.JSX.Element {
   });
   const exportTaskRef = useRef(exportTask);
   const [exportSurfaceOpen, setExportSurfaceOpen] = useState(false);
+  const [exportQueueOpen, setExportQueueOpen] = useState(false);
   const [exportOptionsOpen, setExportOptionsOpen] = useState(false);
   const [exportFromPreview, setExportFromPreview] = useState<'project' | 'shot'>('project');
   const [recentExportPreferences, setRecentExportPreferences] = useState(exportFormatPreference.read);
@@ -2492,7 +2520,7 @@ export function EditorShell(): React.JSX.Element {
 
   const timelineAuditionStop = useRef<(() => void) | null>(null);
   const editorPlaybackAvailable = !productPreviewOpen && !busy && !assemblyActive && !characterFloatMode &&
-    !closeConfirmOpen && !newProjectDialogOpen && !exportOptionsOpen &&
+    !closeConfirmOpen && !newProjectDialogOpen && !exportQueueOpen && !exportOptionsOpen &&
     (panelVisibility.stage !== false || panelVisibility.timeline !== false);
   const editorPlayback = useEditorPlayback(projectSnapshot,
     projectSnapshot?.project.shots.find(shot => shot.id === currentShotId),
@@ -2824,7 +2852,7 @@ export function EditorShell(): React.JSX.Element {
     }
   };
 
-  const beginFormalExportFlow = async (pngSequence?: PngSequenceOptions, configured?: ExportPreferences, scope?: ExportScope, output?: ExportOutputConfiguration): Promise<void> => {
+  const beginFormalExportFlow = async (pngSequence?: PngSequenceOptions, configured?: ExportPreferences, scope?: ExportScope, output?: ExportOutputConfiguration, enqueue?: EditorDelivery, checkProduction = false): Promise<void> => {
     if (exportTaskIsActive(exportTaskRef.current)) {
       setExportSurfaceOpen(true);
       return;
@@ -3043,6 +3071,7 @@ export function EditorShell(): React.JSX.Element {
         ...(!pngSequence && outputPreferences?.gifLoop !== undefined ? { gifLoop: outputPreferences.gifLoop } : {}),
         ...(scope ? { scope } : {}),
         ...(output ? { output } : {}),
+        ...(checkProduction && { checkProduction: true }),
         ...(Object.keys(silenceAtCapture).length > 0 ? { dialogueSilence: silenceAtCapture } : {}),
         project: structuredClone(captured.project),
       });
@@ -3075,6 +3104,7 @@ export function EditorShell(): React.JSX.Element {
           completedFrames: 0,
           totalFrames: 0,
           issues: result.issues,
+          preflight: result.preflight,
         });
         return;
       }
@@ -3105,20 +3135,37 @@ export function EditorShell(): React.JSX.Element {
         });
         return;
       }
-      await startCandidateExport(
-        {
-          attemptId: result.candidate.attemptId,
-          snapshotId: result.candidate.snapshotId,
-          projectRoot: result.candidate.projectRoot,
-          projectId: result.candidate.projectId,
-          openInstanceId: result.candidate.openInstanceId,
-          fileName: result.candidate.outputIntent.fileName,
-          durationMs: projectDurationMs(result.candidate.project),
-          cameraMode: result.candidate.cameraMode,
-          pngSequence: result.candidate.pngSequence,
-        },
-        false,
-      );
+      if (enqueue) {
+        const { snapshotId } = result.candidate;
+        setExportTaskState({ ...exportTaskRef.current, status: 'starting', message: '正在加入队列…' });
+        const reply = await window.pandaStage.exportPreparation.queue({ kind: 'accept', snapshotId, ...enqueue });
+        if (!reply.ok) {
+          await window.pandaStage.exportPreparation.discard({ snapshotId }).catch(() => undefined);
+          setExportTaskState({ ...exportTaskRef.current, status: 'failed', message: queueProblem(reply.problem) });
+          return;
+        }
+        setExportTaskState({ status: 'idle', completedFrames: 0, totalFrames: 0, issues: [] });
+        setExportSurfaceOpen(false);
+        setExportQueueOpen(true);
+        return;
+      }
+      const candidate = {
+        attemptId: result.candidate.attemptId,
+        snapshotId: result.candidate.snapshotId,
+        projectRoot: result.candidate.projectRoot,
+        projectId: result.candidate.projectId,
+        openInstanceId: result.candidate.openInstanceId,
+        fileName: result.candidate.outputIntent.fileName,
+        durationMs: projectDurationMs(result.candidate.project),
+        cameraMode: result.candidate.cameraMode,
+        pngSequence: result.candidate.pngSequence,
+      };
+      if (checkProduction) {
+        setExportTaskState({ ...candidate, status: 'prepared', preflight: result.preflight,
+          completedFrames: 0, totalFrames: 0, issues: [] });
+        return;
+      }
+      await startCandidateExport(candidate);
     } catch (error) {
       const currentTask = exportTaskRef.current;
       setExportTaskState({
@@ -3130,13 +3177,13 @@ export function EditorShell(): React.JSX.Element {
     }
   };
 
-  const confirmExportOptions = (preferences: ExportPreferences, pngSequence: PngSequenceOptions | undefined, scope: ExportScope, output: ExportOutputConfiguration): void => {
+  const confirmExportOptions = (preferences: ExportPreferences, pngSequence: PngSequenceOptions | undefined, scope: ExportScope, output: ExportOutputConfiguration, enqueue?: EditorDelivery, checkProduction = false): void => {
     const snapshot = editorProjectStore.getSnapshot();
     if (!snapshot) return;
     setRecentExportPreferences(preferences);
     exportFormatPreference.write(preferences);
     setExportOptionsOpen(false);
-    void beginFormalExportFlow(pngSequence, preferences, scope, output);
+    void beginFormalExportFlow(pngSequence, preferences, scope, output, enqueue, checkProduction);
   };
 
   const onExportVideo = (): void => {
@@ -3149,6 +3196,7 @@ export function EditorShell(): React.JSX.Element {
 
   const cancelExportTask = async (): Promise<void> => {
     const task = exportTaskRef.current;
+    if (task.status === 'prepared') return clearExportTask();
     if (task.status === 'preparing' && task.attemptId) {
       if (pendingSilenceWaitRef.current?.attemptId === task.attemptId) {
         pendingSilenceWaitRef.current.cancelledByUser = true;
@@ -3248,6 +3296,14 @@ export function EditorShell(): React.JSX.Element {
           status: 'failed',
           snapshotRetryAvailable: false,
           message: safeExportFailureMessage('EXPORT_SNAPSHOT_UNAVAILABLE'),
+        });
+        return;
+      }
+      if (task.status === 'prepared') {
+        await startCandidateExport({
+          attemptId: task.attemptId, snapshotId: task.snapshotId, projectRoot: task.projectRoot,
+          projectId: task.projectId, openInstanceId: task.openInstanceId, fileName: task.fileName!,
+          durationMs: task.durationMs!, cameraMode: task.cameraMode!, pngSequence: task.pngSequence,
         });
         return;
       }
@@ -3767,7 +3823,7 @@ export function EditorShell(): React.JSX.Element {
       if (result && !result.ok) throw new Error(result.error.message);
     },
     canNavigate: () => !editorPlaybackActive && !productPreviewOpenRef.current && !assemblyActive && !characterFloatMode &&
-      !newProjectDialogOpen && !exportOptionsOpen,
+      !newProjectDialogOpen && !exportQueueOpen && !exportOptionsOpen,
     lifecycle: {
       save: saveWithActivity,
       begin: () => { setBusy(true); return () => setBusy(false); },
@@ -3811,6 +3867,7 @@ export function EditorShell(): React.JSX.Element {
     >
       {page === 'project-center' ? (
         <ProjectCenterScreen
+          onExportQueue={() => setExportQueueOpen(true)}
           busy={busy || flaCharacterRecoveryRecord.kind !== 'none'}
           currentProject={projectSnapshot}
           newProjectDialogOpen={newProjectDialogOpen}
@@ -3930,7 +3987,7 @@ export function EditorShell(): React.JSX.Element {
                   header={(windowMenu) => <WorkbenchCommandBar
                     windowMenu={windowMenu} snapshot={projectSnapshot} shotId={currentShotId}
                     busy={busy} previewOpen={productPreviewOpen}
-                    modalOpen={closeConfirmOpen || newProjectDialogOpen || exportOptionsOpen}
+                    modalOpen={closeConfirmOpen || newProjectDialogOpen || exportOptionsOpen || exportQueueOpen}
                     navigationBlocked={assemblyActive || Boolean(characterFloatMode) || flaCharacterRecoveryRecord.kind !== 'none'}
                     exportBusy={exportTaskIsActive(exportTask)} exportOpen={exportSurfaceOpen}
                     saveState={saveState}
@@ -3953,6 +4010,7 @@ export function EditorShell(): React.JSX.Element {
                     playbackStatus={editorPlayback.status} playbackAvailable={editorPlaybackAvailable}
                     onPlaybackToggle={editorPlayback.toggle} onPlaybackStep={editorPlayback.step}
                     onExportSettings={onExportVideo}
+                    onExportQueue={() => setExportQueueOpen(true)}
                     onCanvasView={(mode) => {
                       workbench.current?.show('stage');
                       canvasViewportStore.setMode(mode);
@@ -4130,6 +4188,10 @@ export function EditorShell(): React.JSX.Element {
             initial={recentExportPreferences ?? projectSnapshot.project.exportPreferences ?? DEFAULT_EXPORT_PREFERENCES}
             projectRoot={projectSnapshot.projectRoot}
             dialogueSilence={dialogueSilence}
+            resourceContext={openInstanceId === null ? undefined : {
+              projectRoot: projectSnapshot.projectRoot, projectId: projectSnapshot.project.id,
+              openInstanceId, revision: projectSnapshot.revision,
+            }}
             initialPreviewRange={exportFromPreview}
             autoCameraEnabled={autoCameraEnabled}
             playheadMs={timelineUiStore.getSnapshot().currentTimeMs}
@@ -4180,6 +4242,7 @@ export function EditorShell(): React.JSX.Element {
           status={newProjectStatus}
         />
       ) : null}
+      {exportQueueOpen && <ExportQueueDialog onClose={() => setExportQueueOpen(false)} />}
     </main>
   );
   return (

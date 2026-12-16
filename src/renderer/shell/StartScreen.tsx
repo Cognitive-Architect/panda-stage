@@ -18,6 +18,7 @@ export interface StartScreenProps {
   busy: boolean;
   recentRefreshToken: number;
   newProjectDialogOpen: boolean;
+  onExportQueue?(): void;
   onOpenProjectFromChooser(): Promise<void>;
   onOpenRecentProject(
     projectRoot: string,
@@ -38,6 +39,7 @@ export function StartScreen({
   recentRefreshToken,
   newProjectDialogOpen,
   onOpenProjectFromChooser,
+  onExportQueue,
   onOpenRecentProject,
   onRequestNewProject,
   onCreateFromTemplate,
@@ -144,8 +146,9 @@ export function StartScreen({
           onOpenProjectFromChooser={onOpenProjectFromChooser}
           onRequestNewProject={onRequestNewProject}
         />
-        {onCreateFromTemplate || (currentProject && onRequestSaveTemplate) ? (
+        {onExportQueue || onCreateFromTemplate || (currentProject && onRequestSaveTemplate) ? (
           <div className="project-launcher-template-actions">
+            {onExportQueue && <Button variant="secondary" disabled={newProjectDialogOpen} onClick={onExportQueue}>导出队列</Button>}
             {onCreateFromTemplate ? <Button variant="secondary" disabled={busy || newProjectDialogOpen}
               onClick={() => void onCreateFromTemplate()}>从模板创建工程</Button> : null}
             {currentProject && onRequestSaveTemplate ? <Button variant="secondary" disabled={busy || newProjectDialogOpen}

@@ -146,6 +146,17 @@
 }
 
 .shot-list-item-details { min-width: 0; }
+[data-shot-approval] .shot-list-item-details {
+  display: flex;
+  align-items: center;
+  gap: var(--ui-space-1);
+}
+.shot-approval {
+  display: inline-flex;
+  flex-shrink: 0;
+  color: var(--ui-color-action-primary);
+}
+[data-shot-approval="review"] .shot-approval { color: var(--ui-color-error-border); }
 .shot-list-item-details strong {
   display: block;
   min-width: 0;

@@ -1,0 +1,98 @@
+import { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { Check, Pencil, Trash2, X } from 'lucide-react';
+import type { Project, Shot } from '../../../domain';
+import type { ShotTakeAction } from '../../../domain/models/shotTake';
+import { listShotTakes } from '../../../domain/services/ShotTakeService';
+import { Button, IconButton } from '../../ui';
+import { trapDialogTabKey } from '../../ui/dialogFocus';
+
+interface Props {
+  project: Project;
+  shot: Shot;
+  onCommit: (action: ShotTakeAction) => string | null;
+  onClose: () => void;
+}
+
+export function ShotTakesDialog({ project, shot, onClose, onCommit }: Props) {
+  const [name, setName] = useState('');
+  const [rename, setRename] = useState<string>();
+  const [removing, setRemoving] = useState<string>();
+  const [error, setError] = useState<string | null>(null);
+  const input = useRef<HTMLInputElement>(null);
+  const takes = listShotTakes(project, shot.id);
+
+  useEffect(() => {
+    const previous = document.activeElement;
+    input.current?.focus();
+    return () => {
+      if (previous instanceof HTMLElement && previous.isConnected) previous.focus();
+    };
+  }, []);
+  function edit(take?: { id: string; name: string }) {
+    setRemoving(undefined);
+    setRename(take?.id);
+    setName(take?.name ?? '');
+    setError(null);
+    input.current?.focus();
+    requestAnimationFrame(() => input.current?.select());
+  }
+  function commit(action: ShotTakeAction) {
+    const failure = onCommit(action);
+    if (failure) setError(failure);
+    else if (action.kind === 'fork' || action.kind === 'switch') onClose();
+    else edit();
+  }
+  return createPortal(
+    <div className="shot-template-dialog-backdrop">
+      <div className="shot-template-dialog" role="dialog" aria-modal="true"
+        aria-labelledby="shot-takes-title" data-testid="shot-takes"
+        onKeyDown={event => {
+          trapDialogTabKey(event.currentTarget, event);
+          if (event.key !== 'Escape' || event.nativeEvent.isComposing) return;
+          event.stopPropagation();
+          if (removing) setRemoving(undefined);
+          else if (rename) edit();
+          else onClose();
+        }}>
+        <header className="shot-template-dialog-heading">
+          <h3 id="shot-takes-title" className="shot-template-list-name">镜头方案 · {shot.name}</h3>
+          <IconButton aria-label="关闭镜头方案" icon={<X size={16} />} onClick={onClose} variant="secondary" />
+        </header>
+        {takes && (
+          <ul className="shot-template-list">
+            {takes.map(take => (
+              <li key={take.id} className="shot-template-list-item" data-selected={take.active}>
+                <button className="shot-template-list-select" type="button" aria-pressed={take.active}
+                  onClick={() => take.active ? onClose() : commit({ kind: 'switch', takeId: take.id })}>
+                  {take.active ? <Check size={16} aria-hidden /> : <span />}
+                  <span className="shot-template-list-name">{take.name}</span>
+                </button>
+                {removing === take.id ? <>
+                  <Button variant="secondary" onClick={() => setRemoving(undefined)}>取消</Button>
+                  <Button variant="danger" onClick={() => commit({ kind: 'delete', takeId: take.id, confirm: true })}>确认删除</Button>
+                </> : <>
+                  <IconButton aria-label={'重命名方案 ' + take.name} icon={<Pencil size={15} />}
+                    variant="secondary" onClick={() => edit(take)} />
+                  {!take.active && <IconButton aria-label={'删除方案 ' + take.name} icon={<Trash2 size={15} />}
+                    variant="secondary" onClick={() => setRemoving(take.id)} />}
+                </>}
+              </li>
+            ))}
+          </ul>
+        )}
+        <form className="shot-template-list-item" onSubmit={event => {
+          event.preventDefault();
+          if (name.trim()) commit(rename ? { kind: 'rename', takeId: rename, name } : { kind: 'fork', name });
+        }}>
+          <input ref={input} aria-label="方案名称" placeholder={rename ? '方案名称' : '新方案名称'}
+            maxLength={200} value={name} className="shot-take-name"
+            onChange={event => { setName(event.target.value); setError(null); setRemoving(undefined); }} />
+          {rename && <Button variant="secondary" onClick={() => edit()}>取消</Button>}
+          <Button type="submit" disabled={!name.trim()}>{rename ? '重命名' : '新建方案'}</Button>
+        </form>
+        {error && <p role="alert" className="shot-template-dialog-error">{error}</p>}
+      </div>
+    </div>, document.body,
+  );
+}

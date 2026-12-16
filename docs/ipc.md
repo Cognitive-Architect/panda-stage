@@ -12,6 +12,8 @@
 | `export:cancel-job` | Main Renderer → Main | 携带 Job ID，只取消当前匹配 Job；返回是否接受及当前状态 |
 | `export:job-update` | Main → Main Renderer | 推送状态、阶段、帧进度和用户可读错误 |
 
+主窗口的 `exportPreparation.resources`（`export:resources`）只接受已打开的工程目录、工程 ID、打开实例和版本。Main 核对发件窗口与当前快照，分别转给 `IdleRenderService` 或 `ExportService.manageExportCache`。清理必须传明确范围及确认，返回状态只包含界面需要的字段。后台能力不可用、忙或上下文过期只影响本次请求，直接导出保持可用。
+
 主窗口通过 `window.pandaStage.exportPreparation` 选择输出并准备快照；通过 `window.pandaStage.export.startFormal()`、`cancel()` 和 `onUpdate()` 启动、取消与跟踪任务。准备候选、路径、覆盖确认和并发校验由 Main 负责。发行 Gate A 由 Main 直接发起探针任务，不需要主窗口提供探针启动接口。
 
 ## 隐藏 Renderer API

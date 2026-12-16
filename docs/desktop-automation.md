@@ -69,6 +69,9 @@
 
 - `character.create` 用已有项目图片 `assetId` 和 `title` 创建整图角色，返回角色和默认表情 ID。`character.bone.create` 对已有分件骨骼角色按 `characterId` 创建骨骼，`bone` 中显式指定父骨骼（根为 null）；两者共享原有领域校验、会话版本与撤销历史。
 
+- 定稿或解除用 `shot.edit` 携带 `shotId` 和 `edit: {"kind":"finalize"}` 或 `edit: {"kind":"unlock"}`。`state`、`query` 中相应镜头的 `approval.status` 为 `approved` 或 `review`，未定稿时省略。定稿后可复制，直接改动或删除需先单独解除。依赖变化后仍保护该镜，常规编辑回执的 `reviewShots` 和查询中的 `approval.changed` 告知受影响的镜头及来源（`shot`、`assets`、`cast`、`dialogue`、`scene`）。复看后明确再次 `finalize`。记录基于工程中引用的完整定义，包括角色尚未出镜的动作。外部文件可用性仍由导出时核对。
+- 用 `state` 或 `production-context` 的 `shots` 查询每镜的 `takes`。有方案时列出 `id / name / active`。在 `shot.edit` 中传 `shotId` 和 `edit: {"kind":"take","action":{"kind":"fork","name":"后跳"}}`，第一次会保留「原版」并进入新方案。照常做动作、对白或运镜，更改会跟着当前演法保留。
+- 切换用 `action: {"kind":"switch","takeId":"…"}`。可按 ID `rename` 并传新 `name`，或 `delete` 未启用的方案并传 `confirm: true`。与普通编辑共用修订号和撤销重做。切换后重新读取当前对象和时间范围。方案随工程保存，清空渲染缓存不丢方案。删除镜头会一并移除其方案。共享场景请先独立，引用失效或涉及已锁定图层时按提示处理。
 - `shot.from-template` 从工程已有模板建镜头；`shot.edit` 支持时长、顺序、复制（完整或只复制结构）。`edit: {kind: "delete", confirm: true}` 显式删除已指定镜头，素材和角色保留；删除当前镜头时走正式的相邻镜头选择。
 - `layer.place` 传正式 `shotId`，用 `source.kind` 选择已有图片、角色、动画或控制层。图片可以在同次提交中设为背景；动画需传镜头局部 `startTimeMs`。角色可指定已存在的表情。成功返回正式镜头、图层 ID，不跳转当前视图。
 - `layer.edit` 提供重命名、锁定、调整层序、安全删除；删除需要明确 `timeMs` 以计算依附物的有效位置，受保护的背景或锁定层不能直接删。以上写入需要当前 `session` 和 `expectedRevision`。`layer.edit` 的 `edit: {kind: "transform", scope: "base", mode: "relative", transform: {x: 30}}` 在原有坐标基础上加 30 像素。也可用 `absolute` 指定基值；旋转用度、缩放用倍率、透明度用 0–1，不把现有关键帧改成基础值。
@@ -128,8 +131,44 @@
 - `observe.frames`：传 `session / expectedRevision / jobId / shotId`。例如 `samples: {kind: "times", timesMs: [0, 450, 900]}`，也可传帧号或连续帧。使用正式停帧渲染，返回 PNG 路径、采样时间、尺寸与有效状态，不移动播放头或改动工程。临时观察图完成后约 15 分钟到期（`retentionMs`），最多保留 12 组任务回执（`maxReceipts`）。满额接收新任务时提前回收最旧一组，以先发生者为准。需继续分析的图片请及时复制到用户明确指定的位置。
 - `observe.clip`：传 `session / expectedRevision / jobId / outputPath`，以及工程时间 `range: {startMs, endMs}`。默认 640×360 MP4，使用正式范围导出及现有音频混合；默认不覆盖、不会自动删除这个显式指定的文件。
 - `export.prepare`：同样传版本和本机绝对 `outputPath`。视频 `target` 包含 `format: "mp4" | "webm" | "gif"` 和 `scope: {kind: "project"} | {kind: "shot", shotId} | {kind: "range", startMs, endMs}`。PNG 序列、精灵图用 `format: "png-sequence" | "sprite-sheet"`，传 `options.shotId / transparent` 与可选的镜头局部 `options.range`。精灵图用透明帧，可设 `options.spriteSheetOptions.format` 为 `panda` 或 `pixi`。文件默认不覆盖，视频只有显式 `target.overwrite: true` 才检查是否允许替换；序列与精灵图始终用新目录。格式、编码器、输出位置规则以正式预检结果为准。
+- 给 `export.prepare` 加 `checkProduction: true`，选择输出位置后先检查，直到 `export.start` 才真正出片。桌面单份导出点「先检查」。`job.status` 保留正式阻塞原因 `issues`，`preflight.notes` 另列可继续交付的提醒，附建议操作、可用的镜头／对白 ID 和工程时间（毫秒）。可核对所选范围的素材、声音、未完成的角色和动作、导入滤镜、字幕截断、堆叠和裁切风险。`fonts` 只查本机首选字体名称，字形覆盖和实际字幕边界仍需目视确认。检查未能完成的项目会标明。
+- `preflight.space` 显示输出盘可用字节。视频估算按指定码率或画幅、帧率和画质粗估，未包含缓存与暂存文件，图片或 GIF 不估成品体积。准备就绪的检查同时返回 `reuseEstimate`，无需再发一次。检查不会启动导出。
 - 轮询 `job.status {jobId}`，预检得到 `phase: "prepared"` 后，用 `export.start {jobId, session}` 启动这一冻结版本。最终只有 `status: "completed"` 才确认打开回执中的产物；完成的视频回执含实测媒体信息。可用 `job.cancel {jobId}`；进入最终文件提交或原生工程复制时可能无法取消。断线先查同一 `jobId`，不要盲目换 ID 重跑。准备或失败回执若显示 `snapshotAvailable: false`，请用新 jobId 重新 `export.prepare`。快照仍有效的失败任务可检查恢复路径/目标后，尝试 `export.start {jobId, session, retry: true}`；版本或目标变化须重新预检。
+- 在支持按镜头独立分段的 MP4 路径，后台准备会优先计算所选范围内仍然有效的定稿镜头，成片按原时间线拼接。定稿片段优先获得空闲槽位，同等条件下优先保留。预算、过期和主动清理继续生效。定稿状态不计入画面内容键。
+- Windows 正式包的 MP4 导出设置内展开「预渲染与缓存」，可按当前设置准备、暂停、恢复、停止及调整资源偏好。桌面与 CLI 共用同一个计划。只记住速度偏好，开始准备需要主动选择。清理本工程或全部缓存会停止对应的空闲计划。缓存用量中本机合计包含已编码画轨、共享帧和像素，本工程仅计有明确归属的已编码输出。
+- 正式包的 `export.idle` 使用当前 `session`、`expectedRevision` 与 `action`。例如 `{"kind":"schedule","scope":{"kind":"project"},"mode":"balanced"}`。可传与正式 MP4 一致的 `scope`、`output`、`cameraMode` 和 `dialogueSilence`，也支持以 `edition` 指定与生产队列一致的单个交付版本。省略时使用正式默认输出与静态相机。它在当前工程实例内跟随修改，关闭或换工程后结束。不会保存工程、生成用户成片或占用输出文件名。
+- 可选 `hints` 决定空闲准备顺序。`first` 按给定的镜头 ID 顺序先处理，`later` 把指定镜头排在普通镜头后面，两者重叠以 `first` 为准。其余按 `focus: {shotId, timeMs}` 所在片段、已定稿镜头、当前镜头和其他镜头依次准备。`timeMs` 使用镜头内时间。`followEditor: true` 时允许 `{"kind":"focus","focus":{"shotId":"…","timeMs":0}}` 更新关注点，保留暂停和手动优先级。范围外提示会被忽略。分段完成时 `result.firstSegment` 可核对准备起点，正式成片总按原时间顺序拼接。
+- 通过 `{"kind":"status"}` 查询最近版本、进度和让路次数。用 `pause`、`resume`、`cancel` 暂停、恢复或撤销安排。安静 `quiet`、均衡 `balanced`、全速 `full` 分别等待 18 秒、4 秒、0.4 秒空闲，安静模式使用电池时不启动。编辑或正式工作优先，停止后沿用可验证的完整片段。收到 `ready` 表示已备好画轨，`partial` 表示完成预计算但整轨不可用，`skipped` 或 `failed` 不影响正常导出。真正交付请继续执行正式预检与启动。
+- 正式包中使用 `export.cache`，传当前 `session` 和 `action`。用 `{"kind":"inspect"}` 查询本机可用空间、已编码画面的总用量 `encodedBytes` 和本工程占用 `projectBytes`，共享帧与像素另计。只统计可识别的缓存，旧版无归属记录不会计入本工程。
+- 用 `{"kind":"configure","policy":{"profile":"compact"}}` 调整并记住预算。节省空间 `compact`、默认均衡 `balanced`、高频创作 `frequent` 的片段磁盘预算分别为 64、384、768 MiB，单次任务画面复用内存分别为 8、16、32 MiB。`custom` 另传 `segmentMiB`（0–768 的偶数）和 `memoryMiB`（0–64 的整数）。零只关闭对应预算。整轨、断点帧、共享像素另有 64、64、8 MiB 上限。缩小时优先保留最近使用的片段，空间紧张时减少写入，仍可正式导出。
+- 确认范围后，用 `{"kind":"clear","scope":"project","confirm":true}` 清理当前工程名下的已编码画轨和片段。把 `scope` 改为 `all` 才会清理其他工程及可识别的共享帧和像素。返回 `removedBytes` 与 `failed`。正式导出中只查询，工程及用户成片始终保留。
+- 同一台电脑、同一个应用用户目录下，`project.save-as` 保存的下一集可以沿用已核实的相同画面。普通位图和角色片段还按实际绘制结果匹配，部分 ID 或镜头位置改变也能复用。字幕字体、相机、有效图像、渲染环境和编码设置都参与核对。每个工程重新确认素材、混音和输出位置，缓存清理由原写入工程归属决定。复杂效果或不匹配的内容按正常流程计算。
+- 在 `export.prepare` 顶层加 `estimateReuse: true`，预检完成后读 `job.status.reuseEstimate`。支持的 MP4 返回 `status: "estimated"`、预计沿用的 `encodedReuseFrames`、仍需送入编码器的 `encoderInputFrames` 和相应 `ranges`。每段包含 `shotId`、从本次输出第 0 帧算起的 `fromFrame` 和不含末帧的 `endFrameExclusive`。仅查本机缓存清单，发现损坏时正式导出会重算。同一姿势可以少绘制多次，实际重画量看完成回执。`status: "unavailable"` 附原因，仍可正常启动导出。
+- 在支持画轨复用的 MP4 路径，`route: "edition"` 表示直接复用了已核对的完整音画版本。带混音的任务可查 `soundtrack: "reused" | "mixed"`。声音不变时可沿用已编码音轨，关闭声音可单独复用画面。所有交付仍需正式探测并核准输出位置。应用在本机另留最多一份 64 MiB 以内的混合版本，沿用 24 小时保留期，计入 `export.cache` 的 `encodedBytes`，可按工程或全局清理。已交付文件与临时副本相互独立。
+- 正式视频完成后，`job.status` 的 `exportStats` 记录成功路径。新绘 `renderedFrames`、画面复用 `visualReuseFrames`、帧检查点 `checkpointFrames`、已编码复用 `encodedReuseFrames` 合计为总帧数。前三项仍需送入编码器，见 `encoderInputFrames / encoderInputBytes`。最多 64 镜时另列 `renderedByShot`。缺失表示未采集，0 表示实测为零。回退原因及废弃尝试收到的画面单列为 `fallbacks / discardedCaptures`。另可查看输出方式 `route`、帧检查点可用性 `checkpoint`、正式导出内部耗时 `elapsedMs` 和阶段耗时 `intervals`，耗时均为毫秒，不含提交前的预检。
 - `project.save-as`：传 `session / expectedRevision / jobId / parentDirectory / projectName`，以当前版本生成独立的 `.pandastage` 工程和引用的素材。它不覆盖同名工程、不切换当前窗口、不把原工程标成已保存；缺失或非法素材会阻止复制成功。完成后用 `job.status` 里的 `copy.projectRoot` 打开副本。
+
+## 本机交付队列
+
+- 用 `export.enqueue` 提交当前工程。沿用 `export.prepare` 的 `session`、`expectedRevision`、`jobId`、绝对 `outputPath`、`target` 和可选 `cameraMode`，可加 `startPaused:true`。相同请求和任务编号可以重发。若回执丢失，先查该编号。`preparing` 表示正在复制，等到 `queued`、`paused` 或 `running` 才具备脱离原工程的条件。
+- 用 `export.deliver` 一次捕获当前工程。传 `session`、`expectedRevision` 和非空 `items`，每项填写单份任务的 `jobId`、`outputPath`、`target` 及可选参数。按输入顺序返回 `deliveries`，分别检查 `ok` 和后续任务状态，保留已接受的任务。重新提交时沿用原编号；同一编号更改规格会收到 `JOB_ID_CONFLICT`。同批次可共享已读取的素材，磁盘副本由各任务独立释放。
+- 可以给每份任务加 `edition`，例如 `{"hideSubtitles":true,"mutedRoles":["dialogue"]}`。支持 `subtitleAnchorY`（0 到 1）、`hideLayers`（每项含 `shotId` 与 `layerId`）和静音 `dialogue`、`bgm` 或 `sfx`。只改交付副本。输出 `target.output.fit` 为 `crop` 时，可用 `cropPosition` 从 0 到 1 调整取景，0 取左边或上边，默认 0.5 居中。
+- 用 `export.queue` 传本次 `session.info` 的 `sessionId` 和 `action`，可在关闭工程后操作。例如 `{"kind":"list","offset":0,"limit":20}` 或 `{"kind":"status","jobId":"…"}`。列表返回总数、各状态数量、队列暂停状态、本机启动偏好及当前页，单页最多 100 条。结果包含工程名、版本、是否含未保存改动、输出位置和可用的帧进度。
+- `pause` / `resume` 省略 `jobId` 时控制整个队列，附加编号时控制指定任务。`move` 另传 `before` 指定插入位置，传 null 移到末尾。`cancel` 放弃该任务，`dismiss` 移除已结束的记录，保留交付文件。`retry` 沿用原快照，`SUBMIT_AGAIN` 需回到工程以新编号提交。目标被改动时保留现场，请核实文件或改用新路径。
+- 默认重开后恢复记录，手动恢复队列才继续。用 `{"kind":"preferences","resumeOnStartup":true}` 允许以后自动接续。主动暂停仍有效。中断的工作会重新核对目标及素材，兼容的片段可以复用。临时占用等错误最多尝试三次，独立任务继续。队列保存在本机应用数据目录，关闭应用后不会在后台继续。
+
+## 质检、画格、独立音轨与改动对照
+
+`export.queue` 的视频回执中，`media` 给出实际尺寸、帧率、帧数、时长、编码和可用的音轨偏移。用 `export.derive` 继续处理已完成的本机视频。传本次 `sessionId`、新 `jobId`、原片 `sourceJobId` 和 `target`。除质检外，另传不存在的绝对 `outputPath`。用同一个 `export.queue` 查看进度、重试或取消。原片已被替换时请核对源文件。
+
+| target | 交付 |
+| --- | --- |
+| `{"kind":"audit"}` | 解码检查，回执 `review` 记录黑场、长静音和可疑帧间隔。有意设计的黑场或停顿只提示复核。 |
+| `{"kind":"still","timeMs":800}` | 取指定时刻的画格，另存 PNG。时间相对已交付片段的开头。 |
+| `{"kind":"audio"}` | 输出整条混音 WAV。可在制片时配合 `mutedRoles` 单独保留所需声部。 |
+| `{"kind":"compare","previousJobId":"…","contextMs":1500}` | 对照 MP4，左画面和左声道为旧版，右侧为新版。两个版本使用相同时间原点。 |
+
+自动对照根据解码后的画面和声音差异寻找变化，回执分别给出 `visual`、`sound` 和合并上下文后的 `excerpts` 毫秒区间。轻微压缩差异可能漏报或多报。可在 compare 中直接提供 `ranges:[{startMs,endMs}]` 指定要看的时段。几何或帧率不同会扩大到共同区间，时长不同只生成共同部分并标记 `truncated`。没有可对照片段时不写空视频。未记录文件身份的历史回执可保留，衍生任务请使用新版交付。
 
 ## 读取、改台词、撤销
 

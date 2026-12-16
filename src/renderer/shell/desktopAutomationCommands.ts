@@ -1,3 +1,5 @@
+import { shotApproval } from '../../domain/services/ShotFinalService';
+import { listShotTakes } from '../../domain/services/ShotTakeService';
 import { reverseDirectorReview } from './desktopAutomationDirector';
 import { executeDesktopRehearsal } from './desktopAutomationRehearsal';
 import { applyDesktopAction, applyDesktopActionSource } from './desktopAutomationActionSource';
@@ -52,7 +54,13 @@ const fail = (code: Extract<DesktopAutomationResult, { ok: false }>['code'], mes
 
 function outcome(beforeRevision: number, data: Record<string, unknown>): DesktopAutomationResult {
   const snapshot = editorProjectStore.getSnapshot()!;
-  return { ok: true, data: { ...data, changed: snapshot.revision !== beforeRevision, revision: snapshot.revision, dirty: snapshot.dirty } };
+  const changed = snapshot.revision !== beforeRevision;
+  const reviewShots = changed && snapshot.project.shotFinals?.flatMap(({ shotId }) => {
+    const approval = shotApproval(snapshot.project, shotId);
+    return approval?.status === 'review' ? [{ shotId, changed: approval.changed }] : [];
+  });
+  return { ok: true, data: { ...data, changed, revision: snapshot.revision, dirty: snapshot.dirty,
+    ...(reviewShots && reviewShots.length && { reviewShots }) } };
 }
 
 function readState(request: DesktopAutomationRendererRequest): DesktopAutomationResult {
@@ -67,7 +75,9 @@ function readState(request: DesktopAutomationRendererRequest): DesktopAutomation
     appVersion: request.appVersion,
     session: { sessionId: request.sessionId, projectId: project.id, instanceId },
     project: { id: project.id, name: project.name, schemaVersion: project.schemaVersion, revision, dirty },
-    shots: project.shots.map(({ id, name, durationMs }) => ({ id, name, durationMs })),
+    shots: project.shots.map(({ id, name, durationMs }) => ({ id, name, durationMs,
+      ...(project.shotTakes && { takes: listShotTakes(project, id) }),
+      ...(project.shotFinals && { approval: shotApproval(project, id) }) })),
     shot: shot ? { id: shot.id, name: shot.name, durationMs: shot.durationMs,
       playheadMs: timelineUiStore.getSnapshot().currentTimeMs,
       ...(shot.creativeIntents?.length ? { arrangements: shot.creativeIntents } : {}),

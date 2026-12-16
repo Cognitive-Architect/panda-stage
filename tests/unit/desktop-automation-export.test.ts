@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ProjectSchema } from '../../src/domain';
 import { createDesktopExportJobs } from '../../src/main/ipc/desktop-automation-export';
 import { ExportPreparationService } from '../../src/main/services/ExportPreparationService';
+import type { ExportService } from '../../src/main/services/ExportService';
 import { DesktopExportCommandSchema } from '../../src/shared/desktop-automation-api';
 import { buildProject } from './domain/testProject';
 
@@ -15,7 +16,7 @@ afterEach(async () => {
   for (const cleanup of cleanups.splice(0)) await cleanup();
   for (const root of roots.splice(0)) await rm(root, { force: true, recursive: true });
 });
-async function harness() {
+async function harness(estimateReuse?: ExportService['estimateReuse']) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'panda-cli-export-'));
   roots.push(root);
   const fixture = buildProject();
@@ -23,7 +24,7 @@ async function harness() {
     shots: fixture.shots.map(shot => ({ ...shot, backgroundLayerId: null, layers: [], dialogues: [], audioClips: [] })) });
   let revision = 3;
   const snapshot = () => ({ project, revision, dirty: true, openInstanceId: 4 });
-  const preparation = new ExportPreparationService({ getCurrentProjectSnapshot: snapshot });
+  const preparation = new ExportPreparationService({ getCurrentProjectSnapshot: snapshot, estimateReuse });
   cleanups.push(() => preparation.dispose());
   const start = vi.fn(async ({ snapshotId }: { snapshotId: string }) => {
     const input = await preparation.acquireCandidateForExport(snapshotId);
@@ -33,7 +34,7 @@ async function harness() {
   });
   const getActiveJobId = vi.fn<() => string | null>(() => null);
   const jobs = createDesktopExportJobs(preparation,
-    { getActiveJobId, getJob: () => null, cancelJob: () => false, getCompletedOutputPath: () => null }, start, snapshot);
+    { getActiveJobId, estimateReuse, getJob: () => null, cancelJob: () => false, getCompletedOutputPath: () => null }, start, snapshot);
   const session = { sessionId: randomUUID(), projectId: project.id, instanceId: 4 };
   const parameters = { session, expectedRevision: 3 };
   const request = (raw: unknown) => {
@@ -47,6 +48,55 @@ async function harness() {
 }
 
 describe('CLI over formal export preparation (native renderer start observed at its seam)', () => {
+  it('checks once without starting, then launches the prepared snapshot', async () => {
+    const reuse = { status: 'estimated', route: 'track', totalFrames: 240, encodedReuseFrames: 240,
+      encoderInputFrames: 0, ranges: [] } as const;
+    const estimate = vi.fn<ExportService['estimateReuse']>().mockResolvedValue({ ...reuse, ranges: [] });
+    const h = await harness(estimate);
+    const jobId = randomUUID();
+    h.request({ name: 'export.prepare', ...h.parameters, jobId, outputPath: path.join(h.root, 'check.mp4'),
+      checkProduction: true, estimateReuse: true, target: { format: 'mp4', scope: { kind: 'project' } } });
+    await vi.waitFor(() => expect(h.status(jobId)).toMatchObject({ ok: true, data: { phase: 'prepared',
+      reuseEstimate: reuse, preflight: { fonts: 'not-needed', captions: 0, assets: 0, notes: [] } } }));
+    expect(estimate).toHaveBeenCalledTimes(1);
+    expect(h.start).not.toHaveBeenCalled();
+    h.request({ name: 'export.start', jobId, session: h.session });
+    await vi.waitFor(() => expect(h.start).toHaveBeenCalledTimes(1));
+  });
+
+  it('keeps optional estimates separate from actual receipts and leaves failures exportable', async () => {
+    const estimate = vi.fn<ExportService['estimateReuse']>().mockRejectedValue(new Error('missing index'));
+    const h = await harness(estimate);
+    const jobId = randomUUID();
+    const prepare = { name: 'export.prepare', ...h.parameters, jobId, outputPath: path.join(h.root, 'estimate.mp4'),
+      target: { format: 'mp4', scope: { kind: 'project' } }, estimateReuse: true };
+    h.request(prepare);
+    await vi.waitFor(() => expect(h.status(jobId)).toMatchObject({ ok: true, data: {
+      status: 'pending', reuseEstimate: { status: 'unavailable', reason: 'estimate-failed' } } }));
+    expect(h.status(jobId)).not.toHaveProperty('data.exportStats');
+    expect(estimate).toHaveBeenCalledTimes(1);
+    h.request({ name: 'export.start', jobId, session: h.session });
+    await vi.waitFor(() => expect(h.start).toHaveBeenCalledTimes(1));
+  });
+
+  it('cancels planning without starting the renderer or leaving the queue busy', async () => {
+    const estimate = vi.fn<ExportService['estimateReuse']>((_, signal) =>
+      new Promise((_, reject) => signal!.addEventListener('abort', () => reject(new Error('cancelled')))));
+    const h = await harness(estimate);
+    const jobId = randomUUID();
+    const prepare = { name: 'export.prepare', ...h.parameters, jobId, outputPath: path.join(h.root, 'cancel-plan.mp4'),
+      target: { format: 'mp4', scope: { kind: 'project' } } };
+    h.request({ ...prepare, estimateReuse: true });
+    await vi.waitFor(() => expect(estimate).toHaveBeenCalledTimes(1));
+    h.request({ name: 'job.cancel', jobId });
+    await vi.waitFor(() => expect(h.status(jobId)).toMatchObject({ ok: true, data: { status: 'cancelled' } }));
+    expect(h.start).not.toHaveBeenCalled();
+    const next = randomUUID();
+    h.request({ ...prepare, jobId: next });
+    await vi.waitFor(() => expect(h.status(next)).toMatchObject({ ok: true, data: { phase: 'prepared' } }));
+    expect(estimate).toHaveBeenCalledTimes(1);
+  });
+
   it.each(['mp4', 'webm', 'gif', 'png-sequence', 'sprite-sheet'] as const)('freezes the actual Project and options for %s without publishing at preflight', async format => {
     const h = await harness();
     const jobId = randomUUID();

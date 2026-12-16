@@ -1,0 +1,182 @@
+import { randomUUID } from 'node:crypto';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { expect, it } from 'vitest';
+import { DialogueService, ProjectSchema, type Project } from '../../src/domain';
+import type { FrozenExportInput } from '../../src/main/services/ExportPreparationService';
+import { EncodedExportCheckpoint } from '../../src/main/services/export-encoded-checkpoint';
+import { frameCheckpointIdentity } from '../../src/main/services/export-frame-checkpoint';
+import { editShotApproval } from '../../src/domain/services/ShotFinalService';
+import { matchSegmentSlots, planShotSegments, segmentSchedule } from '../../src/main/services/export-independent-mp4';
+import { visualManifest } from '../../src/main/services/export-visual-inputs';
+import { configureFormalOutput, DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../src/shared/export-output-profile';
+import { iterateFormalProjectFrameSchedule } from '../../src/shared/export-types';
+import { buildProject, IDS } from './domain/testProject';
+
+function sample() {
+  const base = new DialogueService().createMany(buildProject(), { shotId: IDS.shot, pointTimeMs: 0,
+    lines: [{ characterId: IDS.character, text: '早上好' }] });
+  const first = base.shots[0]!;
+  first.durationMs = 4000;
+  first.dialogues[0]!.endMs = 1200;
+  first.dialogues[0]!.autoSpeechDisabled = true;
+  // A second, independent shot with no visible character.
+  return ProjectSchema.parse({ ...base, shots: [first, { ...first, id: randomUUID(), dialogues: [],
+    layers: first.layers.map(layer => layer.id === IDS.layerChar ? { ...layer, visible: false } : layer) }] });
+}
+
+async function plan(project: Project, changeAsset?: string, fonts = 'original', projectRoot = 'test-root') {
+  const candidate = { project, projectId: project.id, projectRoot, dirtyAtCapture: false,
+    cameraMode: 'static', renderSettings: configureFormalOutput(DEFAULT_EXPORT_OUTPUT_CONFIGURATION, 'mp4'),
+    mediaManifest: project.assets.map(asset => ({ assetId: asset.id, kind: asset.kind,
+      mimeType: asset.mimeType, sha256: (changeAsset === asset.id ? 'b' : 'a').repeat(64) })),
+  } as FrozenExportInput['candidate'];
+  const frames = [...iterateFormalProjectFrameSchedule(project, candidate.renderSettings.fps)];
+  const result = await planShotSegments(candidate, visualManifest(candidate, project.shots, fonts), frames, frames.length, 'gpu', 'encoder', true);
+  expect(result).toHaveLength(4);
+  return result!;
+}
+
+it('shares pictures with a muted copy without ignoring speech timing, captions or output size', async () => {
+  const project = sample();
+  const shot = project.shots[0]!;
+  const assetId = randomUUID();
+  const clip = { id: randomUUID(), name: '问候', assetId, role: 'dialogue' as const, startMs: 0, endMs: 1200, offsetMs: 0, volume: 1 };
+  shot.audioClips = [clip];
+  shot.dialogues[0]!.audioClipId = clip.id;
+  const candidate = (audio: boolean, width = 1920) => ({
+    project, projectId: project.id, projectRoot: 'test', dirtyAtCapture: false, cameraMode: 'static',
+    renderSettings: configureFormalOutput({ ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width, audio }, 'mp4'),
+    mediaManifest: [...project.assets.map(asset => ({ assetId: asset.id, kind: asset.kind, mimeType: asset.mimeType,
+      sha256: 'c'.repeat(64) })), ...(audio ? [{ assetId, kind: 'audio', sha256: 'e'.repeat(64) }] : [])],
+  } as FrozenExportInput['candidate']);
+  async function keys(input: FrozenExportInput['candidate']) {
+    const visual = visualManifest(input, project.shots, 'fonts');
+    if (visual.reason) throw new Error(visual.reason);
+    const frames = [...iterateFormalProjectFrameSchedule(project, input.renderSettings.fps)];
+    const layout = await planShotSegments(input, visual, frames, frames.length, 'gpu', 'encoder', true);
+    return [frameCheckpointIdentity(input, visual, 'gpu', 'rgba', true), ...layout!.map(c => c.cacheKey)];
+  }
+  const baseline = await keys(candidate(true));
+  expect(await keys(candidate(false))).toEqual(baseline);
+  const silence = { [assetId]: { sha256: 'e'.repeat(64), intervals: [[0, 1200] as [number, number]] } };
+  expect((await keys({ ...candidate(false), dialogueSilence: silence }))[0]).not.toBe(baseline[0]);
+  expect((await keys(candidate(false, 1280)))[0]).not.toBe(baseline[0]);
+  shot.dialogues[0]!.text = '改字幕';
+  expect((await keys(candidate(false)))[0]).not.toBe(baseline[0]);
+});
+
+it('renders approved shots first in the background, retaining authored clocks, layout and reuse keys', async () => {
+  const base = sample();
+  const final = base.shots[1]!;
+  const project = editShotApproval(base, final.id, 'finalize');
+  const previous = await plan(base);
+  const current = await plan(project);
+  expect(current.map(c => c.cacheKey)).toEqual(previous.map(c => c.cacheKey));
+  expect(current.map(c => Boolean(c.priority))).toEqual([false, false, true, true]);
+  const frames = () => iterateFormalProjectFrameSchedule(project, DEFAULT_EXPORT_OUTPUT_CONFIGURATION.fps);
+  const original = [...frames()];
+  const background = segmentSchedule(current, frames, true);
+  const rendered = [...background.frames()];
+  expect(background.layout.map(chunk => chunk.shotId)).toEqual([final.id, final.id, IDS.shot, IDS.shot]);
+  expect(rendered[0]?.shotId).toBe(final.id);
+  expect(rendered.sort((a, b) => a.frameIndex - b.frameIndex)).toEqual(original);
+  const hints = { first: [IDS.shot], later: [final.id], focus: { shotId: final.id, timeMs: 2300 } };
+  const manual = segmentSchedule(current, frames, true, hints);
+  expect(manual.layout.map(chunk => chunk.shotId)).toEqual([IDS.shot, IDS.shot, final.id, final.id]);
+  const focus = segmentSchedule(current, frames, true, { focus: hints.focus });
+  expect(focus.layout[0]).toEqual(current[3]);
+  expect([...focus.frames()][0]).toEqual(original[current[3]!.from]);
+  expect([...focus.frames()].sort((a, b) => a.frameIndex - b.frameIndex)).toEqual(original);
+  expect(segmentSchedule(current, frames, false, hints).layout).toBe(current);
+  const foreground = segmentSchedule(current, frames, false);
+  expect(foreground.layout).toEqual(previous.map((chunk, i) => i < 2 ? chunk : { ...chunk, priority: true }));
+  expect([...foreground.frames()]).toEqual(original);
+
+  const root = await mkdtemp(path.join(tmpdir(), 'panda-approved-'));
+  try {
+    const match = await matchSegmentSlots(root, current, true, 1);
+    expect(match.matches.map(item => item.slot)).toEqual([-1, -1, 0, -1]);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+it('localizes captions and changed source images, ignoring invisible edits and display names', async () => {
+  const source = sample();
+  const original = await plan(source);
+  const diff = async (project: Project, asset?: string) => (await plan(project, asset))
+    .flatMap((item, i) => item.cacheKey === original[i]!.cacheKey ? [] : [i]);
+  const edited = structuredClone(source);
+  edited.name = '改名';
+  edited.shots[0]!.name = '第一场';
+  edited.shots[0]!.layers[0]!.name = '远景';
+  edited.shots[1]!.layers[2]!.x += 35;
+  expect(await diff(edited)).toEqual([]);
+  edited.shots[0]!.dialogues[0]!.text = '晚上好';
+  expect(await diff(edited)).toEqual([0]);
+  expect(await diff(source, IDS.assetChar)).toEqual([0, 1]);
+  expect(await diff(source, IDS.assetBg)).toEqual([0, 1, 2, 3]);
+  const fontChange = await plan(source, undefined, 'new-fonts');
+  expect(fontChange.flatMap((entry, i) => entry.cacheKey === original[i]!.cacheKey ? [] : [i])).toEqual([0]);
+});
+
+it('reuses actual drawings across episodes without treating source identifiers as proof of content', async () => {
+  const first = sample();
+  const original = (await plan(first)).map(item => item.cacheKey);
+  const identities = new Map<string, string>();
+  const second = ProjectSchema.parse(JSON.parse(JSON.stringify(first, (_, value) => {
+    if (typeof value !== 'string' || !/^[0-9a-f]{8}-[0-9a-f-]{27}$/iu.test(value)) return value;
+    if (!identities.has(value)) identities.set(value, randomUUID());
+    return identities.get(value);
+  })));
+  expect(second.id).not.toBe(first.id);
+  expect(second.shots[0]!.id).not.toBe(first.shots[0]!.id);
+  const keys = async (asset?: string) => (await plan(second, asset, 'original', 'new-root')).map(item => item.cacheKey);
+  expect(await keys()).toEqual(original);
+  const other = second.shots[0]!.layers[0]!.source;
+  if (other.kind !== 'asset') throw new Error('Expected image');
+  expect(await keys(other.assetId)).not.toEqual(original);
+  second.shots[0]!.dialogues[0]!.subtitleAnchorY = 0.25;
+  expect((await keys()).map((key, i) => key === original[i])).toEqual([false, true, true, true]);
+});
+
+it('reserves later cache hits first when a new shot displaces an older one', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'panda-reorder-'));
+  try {
+    const project = sample();
+    const prop = project.shots[1]!.layers[1]!;
+    prop.shotMotion = { tracks: [{ target: { kind: 'layer', layerId: prop.id }, property: 'transform.offsetX',
+      keys: [0, 2000].map(timeMs => ({ timeMs, value: timeMs / 30, interpolationToNext: 'step' })) }] };
+    const original = await plan(project);
+    const { matches } = await matchSegmentSlots(root, original, true);
+    const file = path.join(root, 'source');
+    await writeFile(file, 'abc');
+    for (const { slot, key } of matches) {
+      const folder = path.join(root, 'segments', String(slot));
+      await mkdir(folder, { recursive: true });
+      await new EncodedExportCheckpoint(folder, key).retain(file, new AbortController().signal);
+    }
+    project.shots.reverse();
+    const reordered = await plan(project);
+    const found = await matchSegmentSlots(root, reordered, true);
+    expect(found.matches.map(m => m.hit && m.slot)).toEqual([2, 3, 0, 1]);
+    reordered[0]!.cacheKey = 'new content';
+    const moved = await matchSegmentSlots(root, reordered, true);
+    expect(moved.matches.map(m => m.hit && m.slot)).toEqual([false, 3, 0, 1]);
+    expect(moved.matches[0]!.slot).not.toBe(0);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it('reuses an earlier identical segment even if there is no disk allowance', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'panda-repeat-'));
+  try {
+    const { matches } = await matchSegmentSlots(root, await plan(sample()), true, 0);
+    expect(matches.map(item => item.hit)).toEqual([false, false, false, true]);
+    expect(matches.every(item => item.slot === -1)).toBe(true);
+    expect(matches[3]!.repeatOf).toBe(2);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
