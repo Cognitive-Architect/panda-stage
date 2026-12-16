@@ -510,6 +510,21 @@ export function drawPinWarpImage(
  * editor to keep its pin handles visible even when a rest mesh draws as the plain
  * bitmap.
  */
+/** Rasterize the editable Graphic into its authoring canvas only at paint time. */
+export function createStructuredWarpTexture(
+  rendered: { canvas: HTMLCanvasElement; rect: VisualLocalRect },
+  rect: VisualLocalRect,
+): HTMLCanvasElement | null {
+  if (typeof document === 'undefined' || rect.width <= 0 || rect.height <= 0 || rect.width * rect.height > MAX_SCRATCH_PIXELS) return null;
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.ceil(rect.width);
+  canvas.height = Math.ceil(rect.height);
+  const context = canvas.getContext('2d');
+  if (!context) return null;
+  context.drawImage(rendered.canvas, rendered.rect.x - rect.x, rendered.rect.y - rect.y, rendered.rect.width, rendered.rect.height);
+  return canvas;
+}
+
 export function resolvePinWarpMesh(
   evaluated: Pick<EvaluatedLayer, 'pinWarp'>,
   visual: Pick<LayerVisualParts, 'kind' | 'parts'> | null | undefined,
@@ -518,9 +533,10 @@ export function resolvePinWarpMesh(
   if (options?.isBackground) return null;
   const pinWarp = evaluated.pinWarp;
   if (!pinWarp || pinWarp.status !== 'valid') return null;
-  if (!visual || visual.kind !== 'ordinary-image' || visual.parts.length !== 1) {
+  if (!visual || (visual.kind !== 'ordinary-image' && visual.kind !== 'fla-graphic') || visual.parts.length !== 1) {
     return null;
   }
+  if (visual.kind === 'fla-graphic') return pinWarp.mesh;
   const part = visual.parts[0]!;
   if (
     part.flaGraphic ||

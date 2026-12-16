@@ -56,10 +56,22 @@ export const PinWarpPoseSchema = z.strictObject({
  * and every evaluation returns an explicit invalid result so a broken warp
  * degrades to the ordinary un-warped image locally (never NaN, never a crash).
  */
+export const PinWarpIdSchema = z.string().trim().min(1).max(128);
+const PinWarpTopologySchema = z.strictObject({
+  version: z.number().int().nonnegative(),
+  ids: z.array(PinWarpIdSchema).min(PIN_WARP_MIN_PINS).max(PIN_WARP_MAX_PINS),
+  /** Local detail entries store offsets from the existing deformation, not new global MLS constraints. */
+  detailIds: z.array(PinWarpIdSchema).max(PIN_WARP_MAX_PINS),
+  /** Retired influential controls become support samples so deleting a handle does not repaint all poses. */
+  retiredIds: z.array(PinWarpIdSchema).max(PIN_WARP_MAX_PINS),
+});
+export type PinWarpTopology = z.infer<typeof PinWarpTopologySchema>;
+
 export const PinWarpSchema = z.strictObject({
   mesh: PinWarpMeshDensitySchema,
   restPins: z.array(PinWarpPointSchema).max(PIN_WARP_MAX_PINS),
   poses: z.array(PinWarpPoseSchema).min(1).max(PIN_WARP_MAX_POSES),
+  topology: PinWarpTopologySchema.optional(),
 });
 export type PinWarp = z.infer<typeof PinWarpSchema>;
 
@@ -96,6 +108,13 @@ export const PinWarpAuthoringSchema = PinWarpSchema.superRefine(
         path: ['restPins'],
         message: '控制点坐标必须是有限数字。',
       });
+    }
+    const topology = pinWarp.topology;
+    if (topology && (topology.ids.length !== restPins.length || new Set(topology.ids).size !== topology.ids.length ||
+      [...topology.detailIds, ...topology.retiredIds].some(id => !topology.ids.includes(id)) ||
+      topology.ids.filter(id => !topology.retiredIds.includes(id)).length < PIN_WARP_MIN_PINS ||
+      topology.ids.filter(id => !topology.detailIds.includes(id)).length < PIN_WARP_MIN_PINS)) {
+      context.addIssue({ code: 'custom', path: ['topology'], message: '控制点身份和姿态数据不一致。' });
     }
     let previousTimeMs = -1;
     for (const [poseIndex, pose] of poses.entries()) {

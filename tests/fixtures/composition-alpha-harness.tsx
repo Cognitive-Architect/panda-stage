@@ -1,3 +1,5 @@
+import { addPinWarpHandle, createPinWarp, evaluatePinWarpAtTime, pinWarpRectForGraphic, setPinWarpPinAtTime } from '../../src/domain/pin-warp';
+import { createStructuredWarpTexture, drawPinWarpImage } from '../../src/renderer/stage/pinWarpCanvas';
 import { traceBitmapToNativeGraphic } from '../../src/domain/native-bitmap-trace';
 import { exportNativeGraphicSvg, planEditableSvg } from '../../src/domain/native-graphic-svg';
 import { createBlankNativeGraphicDefinition, createNativeGraphicFromSvgPlan, nativeGraphicBoolean, setNativeGraphicDrawing } from '../../src/domain/services/NativeGraphicDefinitionService';
@@ -139,6 +141,23 @@ async function verify() {
   const ctx = result.canvas.getContext('2d')!;
   const nativeArt = { mid: [...ctx.getImageData(Math.floor(result.canvas.width / 2), Math.floor(result.canvas.height / 2), 1, 1).data],
     corner: [...ctx.getImageData(0, 0, 1, 1).data], noRasterSource: authored.frames[0]?.assetId === undefined };
+  const nativeWarp = (() => {
+    const rect = pinWarpRectForGraphic(authored);
+    const texture = rect && createStructuredWarpTexture(result, rect);
+    if (!rect || !texture) throw new Error('Missing native vector texture for Pin Warp.');
+    let warp = createPinWarp(rect, 0);
+    warp = warp.restPins.reduce((draft, p, pinIndex) =>
+      setPinWarpPinAtTime({ pinWarp: draft, timeMs: 0, pinIndex, point: { x: p.x + 10, y: p.y } }), warp);
+    warp = addPinWarpHandle(warp, { x: 0, y: 0 }, 'neutral-cuff');
+    const moved = evaluatePinWarpAtTime(warp, 0, rect);
+    if (moved.status !== 'valid') throw new Error('Native structured warp did not evaluate.');
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 80;
+    const target = canvas.getContext('2d')!;
+    target.translate(40, 40);
+    drawPinWarpImage(target, texture, moved.mesh);
+    return { moved: [...target.getImageData(52, 40, 1, 1).data], vacated: [...target.getImageData(24, 40, 1, 1).data] };
+  })();
   const cutter = setNativeGraphicDrawing(painted.project, { animationId: native.animationId, frameOrdinal: 0, drawing: {
     geometry: { kind: 'rectangle', x: 30, y: 0, width: 30, height: 45 }, fill: '#ffffff', stroke: null, opacity: 1,
   } });
@@ -191,7 +210,7 @@ async function verify() {
     Math.floor(x - tracedVisual.anchor.x - tracedVisual.canvas.width / 2 - tracedRaster.rect.x),
     Math.floor(y - tracedVisual.anchor.y - tracedVisual.canvas.height / 2 - tracedRaster.rect.y), 1, 1).data];
   const nativeTrace = { left: tracedPixel(8, 15), right: tracedPixel(38, 15), hole: tracedPixel(15, 15), elements: bitmapTrace.shapes.length };
-  output.textContent = JSON.stringify({ ...alpha, effects, trail, adjusted, nativeArt, nativeBoolean, nativeSvg, nativeTrace, particles: { same: throughPlayback.encoded === throughSeek.encoded,
+  output.textContent = JSON.stringify({ ...alpha, effects, trail, adjusted, nativeArt, nativeBoolean, nativeSvg, nativeTrace, nativeWarp, particles: { same: throughPlayback.encoded === throughSeek.encoded,
     differs: throughSeek.encoded !== captureParticles(2500, 89).encoded, translucent: throughSeek.translucent, corner: throughSeek.corner } });
   tree.unmount();
 }

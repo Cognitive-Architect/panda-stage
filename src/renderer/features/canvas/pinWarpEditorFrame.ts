@@ -1,3 +1,4 @@
+import { evaluatePinWarpAtTime, readPinWarpTopology, setPinWarpPinAtTime } from '../../../domain/pin-warp';
 import {
   evaluatePinWarpMesh,
   type EvaluatedPinWarpMesh,
@@ -33,6 +34,7 @@ export interface PinWarpEditorDraft {
  */
 export interface PinWarpEditSessionDescriptor {
   readonly projectInstanceId?: number | null;
+  readonly topologyVersion?: number;
   readonly sessionId: number;
   readonly shotId: string;
   readonly layerId: string;
@@ -45,6 +47,7 @@ export interface PinWarpEditSessionDescriptor {
  */
 export interface PinWarpEditOwnership {
   readonly projectInstanceId?: number | null;
+  readonly topologyVersion?: number;
   readonly shotId: string | null;
   readonly layerId: string | null;
   /** Frame-normalised authoring time (`resolvePinWarpAuthoringTimeMs`). */
@@ -66,7 +69,7 @@ export interface PinWarpEditorFrame {
 
 /** Identity of the committed pin state a draft belongs to. */
 export function pinWarpEditorStateKey(pinWarp: SelectableLayerPinWarp): string {
-  return `${pinWarp.rect.x},${pinWarp.rect.y},${pinWarp.rect.width},${pinWarp.rect.height}|${pinWarp.restPins
+  return `${pinWarp.authoredWarp ? readPinWarpTopology(pinWarp.authoredWarp).version : 0}|${pinWarp.rect.x},${pinWarp.rect.y},${pinWarp.rect.width},${pinWarp.rect.height}|${pinWarp.restPins
     .map((pin) => `${pin.x},${pin.y}`)
     .join(';')}|${pinWarp.pins.map((pin) => `${pin.x},${pin.y}`).join(';')}`;
 }
@@ -89,6 +92,7 @@ export function createPinWarpEditSession(
   }
   return {
     ...(ownership.projectInstanceId !== undefined ? { projectInstanceId: ownership.projectInstanceId } : {}),
+    ...(ownership.topologyVersion === undefined ? {} : { topologyVersion: ownership.topologyVersion }),
     sessionId,
     shotId: ownership.shotId,
     layerId: ownership.layerId,
@@ -108,6 +112,7 @@ export function isPinWarpEditSessionCurrent(
   if (!session || !ownership || !ownership.eligible) return false;
   return (
     session.projectInstanceId === ownership.projectInstanceId &&
+    (session.topologyVersion === undefined || session.topologyVersion === ownership.topologyVersion) &&
     session.shotId === ownership.shotId &&
     session.layerId === ownership.layerId &&
     session.timeMs === ownership.timeMs
@@ -169,12 +174,18 @@ export function resolvePinWarpEditorFrame(input: {
     };
   }
   const pins = activeDraft.pins;
-  const evaluated = evaluatePinWarpMesh({
-    restPins: pinWarp.restPins,
-    pins,
-    mesh: pinWarp.mesh,
-    rect: pinWarp.rect,
-  });
+  const authored = pinWarp.authoredWarp, timeMs = pinWarp.sampleTimeMs;
+  const changedIndex = pins.findIndex((pin, index) => pin.x !== pinWarp.pins[index]?.x || pin.y !== pinWarp.pins[index]?.y);
+  let evaluated;
+  if (authored && timeMs !== undefined && changedIndex >= 0) {
+    try {
+      const next = setPinWarpPinAtTime({ pinWarp: authored, timeMs, pinIndex: changedIndex, point: pins[changedIndex]! });
+      evaluated = evaluatePinWarpAtTime(next, timeMs, pinWarp.rect);
+    } catch { evaluated = { status: 'invalid' as const }; }
+  } else {
+    evaluated = authored && timeMs !== undefined ? evaluatePinWarpAtTime(authored, timeMs, pinWarp.rect)
+      : evaluatePinWarpMesh({ restPins: pinWarp.restPins, pins, mesh: pinWarp.mesh, rect: pinWarp.rect });
+  }
   const mesh = evaluated.status === 'valid' ? evaluated.mesh : pinWarp.committed;
   return {
     pins,

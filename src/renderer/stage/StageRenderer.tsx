@@ -82,6 +82,7 @@ import { attachProductPreviewDirtyCanvas } from './product-preview-dirty-canvas'
 import { PinWarpImage } from './PinWarpImage';
 import {
   pinWarpMeshDrawBounds,
+  createStructuredWarpTexture,
   resolvePinWarpDrawPlan,
 } from './pinWarpCanvas';
 
@@ -346,6 +347,10 @@ export function StagePartImages({
       : null,
     [structuredImages, structuredVisual],
   );
+
+  const structuredWarpSource = useMemo(() => structuredCanvas && pinWarp
+    ? createStructuredWarpTexture(structuredCanvas, pinWarp.rect)
+    : null, [structuredCanvas, pinWarp]);
   const cacheEligible = composite && complete && orderedParts.length + (historyGroups?.length ?? 0) >= 2 &&
     visualBounds.width > 0 && visualBounds.height > 0;
   const withEffects = Boolean(effects || effectStack?.length);
@@ -526,7 +531,8 @@ export function StagePartImages({
     <Group listening={false} ref={visualRef}>
       <Group listening={false} {...(sourceClip ? { clipX: sourceClip.x, clipY: sourceClip.y, clipWidth: sourceClip.width, clipHeight: sourceClip.height } : {})}>
       {historyGroups?.length ? <StageHistoryImages groups={historyGroups} images={images} /> : null}
-      {structuredCanvas && structuredVisual
+      {structuredWarpSource && pinWarp ? <PinWarpImage image={structuredWarpSource} mesh={pinWarp} />
+        : structuredCanvas && structuredVisual
         ? (
             <KonvaImage
               {...structuredCanvas.rect}

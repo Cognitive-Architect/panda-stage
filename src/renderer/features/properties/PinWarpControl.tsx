@@ -2,11 +2,14 @@ import { useState, useSyncExternalStore } from 'react';
 import {
   PIN_WARP_MAX_MESH_CELLS,
   PIN_WARP_MIN_MESH_CELLS,
+  listPinWarpHandles,
+  pinWarpRectForGraphic,
   resolvePinWarpAuthoringTimeMs,
   resolvePinWarpPoseAtTime,
   type Layer,
   type Shot,
 } from '../../../domain';
+import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { layerStore } from '../../stores/layerStore';
 import { selectionStore } from '../../stores/selectionStore';
 import { Button, Stepper } from '../../ui';
@@ -48,9 +51,12 @@ export function PinWarpControl({
 }): React.JSX.Element | null {
   const { currentTimeMs } = useTimelineUi();
   const [error, setError] = useState('');
+  const [pointId, setPointId] = useState('');
   const editing = useSyncExternalStore(selectionStore.subscribe, selectionStore.isPinWarpEditActive);
 
-  if (layer.source.kind !== 'asset' || shot.backgroundLayerId === layer.id) {
+  const animationId = layer.source.kind === 'animation' ? layer.source.animationId : null;
+  const native = animationId && pinWarpRectForGraphic(editorProjectStore.getSnapshot()?.project.animations.find(animation => animation.id === animationId));
+  if ((layer.source.kind !== 'asset' && !native) || shot.backgroundLayerId === layer.id) {
     return null;
   }
 
@@ -80,7 +86,7 @@ export function PinWarpControl({
       >
         <summary>控制点变形</summary>
         <p data-testid="layer-pin-warp-empty">
-          把这张位图变成可拖动的柔性网格。小样范围：只作用于当前位图图层，不改变位置与缩放。
+          把当前位图或原生 Graphic 变成可拖动的柔性网格，不改原稿、图层位置和缩放。
         </p>
         <Button
           disabled={layer.locked}
@@ -101,6 +107,7 @@ export function PinWarpControl({
   }
 
   const { columns, rows } = pinWarp.mesh;
+  const handles = listPinWarpHandles(pinWarp);
   const setDensity = (nextColumns: number, nextRows: number): void => {
     run(() =>
       layerStore.setPinWarpMeshDensity(layer.id, {
@@ -119,6 +126,14 @@ export function PinWarpControl({
   return (
     <details className="animation-key-selection inspector-layer-tool" data-testid="layer-pin-warp">
       <summary>控制点变形</summary>
+      <p>编辑模式下双击变形后的画布添加控制点；原有姿态保持不变。</p>
+      <label>要删除的控制点<select value={pointId} onChange={event => setPointId(event.target.value)}>
+        <option value="">选择控制点</option>
+        {handles.map((handle, index) => <option key={handle.id} value={handle.id}>{index + 1} · {Math.round(handle.rest.x)}, {Math.round(handle.rest.y)}</option>)}
+      </select></label>
+      <Button type="button" variant="secondary" disabled={layer.locked || handles.length <= 2 || !handles.some(handle => handle.id === pointId)}
+        onClick={() => run(() => { layerStore.removePinWarpControl(layer.id, pointId); setPointId(''); })}>删除点（保形）</Button>
+
       <Button
         aria-pressed={editing}
         disabled={layer.locked || !layer.visible}

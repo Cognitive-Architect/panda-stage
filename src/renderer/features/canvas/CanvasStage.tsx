@@ -2528,9 +2528,9 @@ export function CanvasStage({
   // The generic Transformer sits above content. Its edge/corner anchors would
   // otherwise cover the bitmap's six Pin Warp handles at those same positions.
   const pinWarpToolActive = Boolean(pinWarpEditActive && !playbackActive && !rigToolsSuspended &&
-    selectedStageLayer?.layer.source.kind === 'asset' && selectedStageLayer.render.visible &&
+    (selectedStageLayer?.layer.source.kind === 'asset' || selectedStageLayer?.visual?.kind === 'fla-graphic') && selectedStageLayer.render.visible &&
     !selectedStageLayer.render.isBackground && isStageLayerVisualReady(selectedStageLayer) &&
-    imageForStageLayer(selectedStageLayer) &&
+    (selectedStageLayer.visual?.kind === 'fla-graphic' || imageForStageLayer(selectedStageLayer)) &&
     resolvePinWarpMesh(selectedStageLayer.evaluated, selectedStageLayer.visual, { isBackground: false }) &&
     selectedStageLayer.evaluated.pinWarp?.status === 'valid' && !selectedStageLayer.layer.locked &&
     !displayCamera && !cameraTool && !pickingParent && !armAssembly && !selectedBoneId &&
@@ -3234,6 +3234,8 @@ export function CanvasStage({
                           evaluatedPinWarp?.status === 'valid'
                             ? {
                                 mesh: layer.pinWarp.mesh,
+                                authoredWarp: layer.pinWarp,
+                                sampleTimeMs: pinWarpEditingTimeMs ?? undefined,
                                 restPins: layer.pinWarp.restPins,
                                 pins: evaluatedPinWarp.pins,
                                 rect: pinWarpMesh.rect,
@@ -3260,6 +3262,10 @@ export function CanvasStage({
                                 shotId: shot.id,
                                 projectInstanceId,
                                 timeMs: pinWarpEditingTimeMs,
+                                onAddPin: (rest) => {
+                                  try { layerStore.addPinWarpControl(layer.id, rest); setInteractionStatus('已在旧姿态中添加中性控制点。'); }
+                                  catch (error) { setInteractionStatus(error instanceof Error ? error.message : '无法添加控制点。'); }
+                                },
                                 // One owned gesture = at most one write: the
                                 // session descriptor captured at drag start must
                                 // still match the live shot/layer/frame (#1479 G2).

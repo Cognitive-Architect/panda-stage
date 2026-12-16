@@ -61,6 +61,10 @@ import { LayerCoverageMaskTargetsSchema } from '../models/layerCoverageMask';
 import {
   PIN_WARP_DEFAULT_MESH,
   addPinWarpPoseAtTime,
+  addPinWarpHandle,
+  retirePinWarpHandle,
+  pinWarpRectForGraphic,
+  requirePinWarpHandleIndex,
   createPinWarp,
   pinWarpRectForImage,
   removePinWarpPoseAtTime,
@@ -3187,10 +3191,16 @@ export class LayerService {
         '背景图层不支持控制点变形。',
       );
     }
+    if (layer.source.kind === 'animation') {
+      const animationId = layer.source.animationId;
+      const rect = pinWarpRectForGraphic(project.animations.find(entry => entry.id === animationId));
+      if (!rect) throw new LayerServiceError('PIN_WARP_LAYER_INVALID', '矢量变形仅支持可编辑的原生 Graphic。');
+      return { shot, layer, rect };
+    }
     if (layer.source.kind !== 'asset') {
       throw new LayerServiceError(
         'PIN_WARP_LAYER_INVALID',
-        '只有普通位图图层支持控制点变形。',
+        '仅普通位图和原生 Graphic 图层支持控制点变形。',
       );
     }
     const source = layer.source;
@@ -3300,6 +3310,26 @@ export class LayerService {
       point,
     });
     return this.commitPinWarp(project, shot, layer, next);
+  }
+
+  addPinWarpControl(project: Project, shotId: string, layerId: string, rest: PinWarpPoint): Project {
+    const { shot, layer, rect } = this.pinWarpTarget(project, shotId, layerId);
+    if (!layer.pinWarp) throw new LayerServiceError('PIN_WARP_INVALID', '图层尚未启用控制点变形。');
+    if (rest.x < rect.x || rest.y < rect.y || rest.x > rect.x + rect.width || rest.y > rect.y + rect.height)
+      throw new LayerServiceError('PIN_WARP_INVALID', '请在原始画幅内添加控制点。');
+    return this.commitPinWarp(project, shot, layer, addPinWarpHandle(layer.pinWarp, rest, crypto.randomUUID()));
+  }
+
+  removePinWarpControl(project: Project, shotId: string, layerId: string, pinId: string): Project {
+    const { shot, layer } = this.pinWarpTarget(project, shotId, layerId);
+    if (!layer.pinWarp) throw new LayerServiceError('PIN_WARP_INVALID', '图层尚未启用控制点变形。');
+    return this.commitPinWarp(project, shot, layer, retirePinWarpHandle(layer.pinWarp, pinId));
+  }
+
+  setPinWarpControl(project: Project, shotId: string, layerId: string, timeMs: number, pinId: string, point: PinWarpPoint): Project {
+    const { layer } = this.pinWarpTarget(project, shotId, layerId);
+    if (!layer.pinWarp) throw new LayerServiceError('PIN_WARP_INVALID', '图层尚未启用控制点变形。');
+    return this.setPinWarpPin(project, shotId, layerId, timeMs, requirePinWarpHandleIndex(layer.pinWarp, pinId), point);
   }
 
   /** Explicitly records the currently evaluated pins as a pose key. */

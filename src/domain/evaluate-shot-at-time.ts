@@ -91,7 +91,7 @@ import {
   compareCharacterActionMixSegments,
   type CharacterActionMixSegment, type CharacterActionChannelMix,
 } from './character-action-mix';
-import { evaluateLayerPinWarp, type EvaluatedPinWarp } from './pin-warp';
+import { evaluateLayerPinWarp, pinWarpRectForGraphic, type EvaluatedPinWarp } from './pin-warp';
 
 /**
  * A single evaluated layer at one exact moment. Its formal fields remain
@@ -1218,6 +1218,7 @@ function evaluatePreparedShot(
           pinWarp: layer.pinWarp,
           sourceKind: layer.source.kind,
           asset: pinWarpAsset,
+          vectorRect: layer.source.kind === 'animation' ? pinWarpRectForGraphic(lookups.animations.get(layer.source.animationId)) : null,
           timeMs,
         })
       : undefined;

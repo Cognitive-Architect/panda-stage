@@ -1,4 +1,4 @@
-import { resolvePinWarpAuthoringTimeMs, type PinWarpPoint } from '../../../domain';
+import { readPinWarpTopology, resolvePinWarpAuthoringTimeMs, type PinWarpPoint } from '../../../domain';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { layerStore } from '../../stores/layerStore';
 import { selectionStore } from '../../stores/selectionStore';
@@ -27,10 +27,13 @@ export function currentPinWarpEditOwnership(): PinWarpEditOwnership {
   const shot = editorProjectStore
     .getSnapshot()
     ?.project.shots.find((candidate) => candidate.id === shotId);
+  const layerId = selectionStore.getSelectedLayerId();
+  const warp = shot?.layers.find(layer => layer.id === layerId)?.pinWarp;
   return {
+    ...(warp ? { topologyVersion: readPinWarpTopology(warp).version } : {}),
     projectInstanceId: editorProjectStore.getProjectInstanceId(),
     shotId,
-    layerId: selectionStore.getSelectedLayerId(),
+    layerId,
     timeMs: shot
       ? resolvePinWarpAuthoringTimeMs(
           timelineUiStore.getSnapshot().currentTimeMs,

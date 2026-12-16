@@ -27,7 +27,7 @@ import { FlaGraphicTransformEasingSchema } from '../domain/models/flaGraphicTime
 import { FlaGraphicTextValueSchema } from '../domain/models/flaGraphicInstanceText';
 import { LayerCoverageMaskTargetsSchema } from '../domain/models/layerCoverageMask';
 import { LayerVisualEffectsSchema } from '../domain/models/layerVisualEffects';
-import { PIN_WARP_MAX_PINS, PinWarpMeshDensitySchema, PinWarpPointSchema } from '../domain/models/pinWarp';
+import { PIN_WARP_MAX_PINS, PinWarpIdSchema, PinWarpMeshDensitySchema, PinWarpPointSchema } from '../domain/models/pinWarp';
 import { ReusableAnimationSegmentSchema } from '../domain/models/reusableAnimationSegment';
 import { AnimationSourceRangeSchema } from '../domain/models/animationSourceRange';
 import { ManualCameraPoseSchema, ShotCameraAutoFramingSchema, ShotCameraKeySchema, ShotCameraModeSchema } from '../domain/models/shotCamera';
@@ -1004,7 +1004,11 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
       z.strictObject({ kind: z.literal('depth.key'), timeMs: TimeMsSchema, depth: LayerDepthSchema.optional() }),
       z.strictObject({ kind: z.literal('depth.remove-key'), timeMs: TimeMsSchema }),
       z.strictObject({ kind: z.enum(['warp.bind', 'warp.add-pose', 'warp.remove-pose', 'warp.reset-pose']), timeMs: TimeMsSchema }),
-      z.strictObject({ kind: z.literal('warp.pin'), timeMs: TimeMsSchema, pinIndex: TimeMsSchema.max(PIN_WARP_MAX_PINS - 1), point: PinWarpPointSchema }),
+      z.strictObject({ kind: z.literal('warp.pin'), timeMs: TimeMsSchema, pinIndex: TimeMsSchema.max(PIN_WARP_MAX_PINS - 1).optional(),
+        pinId: PinWarpIdSchema.optional(), topologyVersion: TimeMsSchema.optional(), point: PinWarpPointSchema })
+        .refine(edit => (edit.pinId === undefined) !== (edit.pinIndex === undefined), 'Specify the stable point ID or the versioned ordinal, not both.'),
+      z.strictObject({ kind: z.literal('warp.pin.add'), rest: PinWarpPointSchema }),
+      z.strictObject({ kind: z.literal('warp.pin.remove'), pinId: PinWarpIdSchema }),
       z.strictObject({ kind: z.literal('warp.density'), density: PinWarpMeshDensitySchema }),
       z.strictObject({ kind: z.literal('warp.clear') }),
     ]) }),

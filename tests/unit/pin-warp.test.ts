@@ -1,3 +1,5 @@
+import { createBlankNativeGraphicDefinition, setNativeGraphicDrawing } from '../../src/domain/services/NativeGraphicDefinitionService';
+import { addPinWarpHandle, evaluatePinWarpAtTime, listPinWarpHandles, pinWarpRestPointForPaintedPoint, readPinWarpTopology, requirePinWarpHandleIndex, retirePinWarpHandle } from '../../src/domain/pin-warp';
 import { describe, expect, it } from 'vitest';
 import exampleProject from '../../demo-project/project-v1.example.json';
 import {
@@ -571,7 +573,7 @@ describe('pin-warp editor store: independence, seek, persistence, undo', () => {
     const shot = input.project.shots[0]!;
     const characterLayer = shot.layers.find((layer) => layer.source.kind === 'character')!;
     expect(() => input.layers.bindPinWarp(characterLayer.id, 0)).toThrow(
-      '只有普通位图图层支持控制点变形。',
+      '仅普通位图和原生 Graphic 图层支持控制点变形。',
     );
     const layerId = addBitmapLayer(input);
     input.layers.bindPinWarp(layerId, 0);
@@ -783,4 +785,61 @@ describe('pin-warp net-zero pin writes (#1471 R5)', () => {
     // An existing exact-time pose still makes the explicit action idempotent.
     expect(addPinWarpPoseAtTime(added, 500)).toBe(added);
   });
+});
+
+it('keeps three original meshes exact while inserting and retiring controls, then scopes a correction to its neighborhood', () => {
+  const rect = pinWarpRectForImage(100, 100)!;
+  let warp = createPinWarp(rect, 0, { columns: 8, rows: 8 });
+  for (const [timeMs, dy] of [[0, 5], [200, 13], [400, 18]] as const) {
+    const initial = warp.restPins[1]!;
+    warp = setPinWarpPinAtTime({ pinWarp: warp, timeMs, pinIndex: 1, point: { x: initial.x, y: initial.y + dy } });
+  }
+  const times = [0, 200, 400], before = times.map(time => evaluatePinWarpAtTime(warp, time, rect));
+  expect(before.every(result => result.status === 'valid')).toBe(true);
+  const centre = { x: 0, y: 0 };
+  const withPoint = addPinWarpHandle(warp, centre, 'new-cuff');
+  const removed = retirePinWarpHandle(withPoint, 'legacy-pin-2');
+  expect(times.map(time => evaluatePinWarpAtTime(removed, time, rect))).toEqual(before);
+  expect(listPinWarpHandles(removed)[1]?.id).toBe('legacy-pin-3');
+  expect(requirePinWarpHandleIndex(removed, 'legacy-pin-3')).toBe(2);
+  expect(() => requirePinWarpHandleIndex(removed, 'legacy-pin-2')).toThrow(/移除/);
+  const mid = resolvePinWarpPoseAtTime(removed, 200);
+  if (mid.status !== 'valid') throw new Error('Cannot sample fixture pose');
+  const index = requirePinWarpHandleIndex(removed, 'new-cuff');
+  const point = mid.pins[index]!;
+  expect(point.y).toBeGreaterThan(0);
+  const edited = setPinWarpPinAtTime({ pinWarp: removed, timeMs: 200, pinIndex: index, point: { x: point.x, y: point.y + 8 } });
+  const changed = evaluatePinWarpAtTime(edited, 200, rect);
+  const original = before[1]!;
+  if (changed.status !== 'valid' || original.status !== 'valid') throw new Error('Mesh changed to invalid');
+  expect(changed.mesh.vertices[0]).toEqual(original.mesh.vertices[0]);
+  expect(changed.mesh.vertices[40]!.y).toBeCloseTo(original.mesh.vertices[40]!.y + 8);
+  expect(pinWarpRestPointForPaintedPoint(changed.mesh, changed.mesh.vertices[40]!)).toEqual(centre);
+  const remodel = setPinWarpMeshDensity(edited, { columns: 10, rows: 10 });
+  expect(readPinWarpTopology(remodel).version).toBe(3);
+  const remeshed = evaluatePinWarpAtTime(remodel, 200, rect);
+  if (remeshed.status !== 'valid') throw new Error('Remesh changed to invalid');
+  expect(remeshed.mesh.vertices[0]).toEqual(changed.mesh.vertices[0]);
+  expect(remeshed.mesh.vertices[60]).toEqual(changed.mesh.vertices[40]);
+  expect(PinWarpAuthoringSchema.parse(JSON.parse(JSON.stringify(remodel)))).toEqual(remodel);
+});
+
+it('evaluates one reusable native Graphic through the same formal warp without altering its definition', () => {
+  const base = migrateProject(exampleProject);
+  const author = createBlankNativeGraphicDefinition(base, { width: 80, height: 64 });
+  const painted = setNativeGraphicDrawing(author.project, { animationId: author.animationId, frameOrdinal: 0,
+    drawing: { geometry: { kind: 'rectangle', x: 10, y: 10, width: 50, height: 40 },
+      fill: '#4488cc', stroke: null, opacity: 1 } });
+  const service = new LayerService();
+  const shotId = painted.project.shots[0]!.id;
+  const placed = service.createFromAnimation(painted.project, shotId, { animationId: author.animationId, startTimeMs: 0, position: { x: 200, y: 200 } });
+  const bound = service.bindPinWarp(placed.project, shotId, placed.layer.id, 0);
+  const added = service.addPinWarpControl(bound, shotId, placed.layer.id, { x: 0, y: 0 });
+  const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(added)));
+  expect(reopened.animations).toEqual(painted.project.animations);
+  const sample = (project: Project) => evaluateShotAtTime(project.shots[0]!, 0, project).layers.find(row => row.id === placed.layer.id)?.pinWarp;
+  expect(sample(reopened)).toMatchObject({ status: 'valid', mesh: { rect: { x: -40, y: -32, width: 80, height: 64 } } });
+  const old = sample(bound), next = sample(reopened);
+  if (old?.status !== 'valid' || next?.status !== 'valid') throw new Error('Vector mesh is invalid');
+  expect(next.mesh).toEqual(old.mesh);
 });

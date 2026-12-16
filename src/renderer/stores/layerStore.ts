@@ -747,6 +747,14 @@ export class LayerStore {
   }
 
   /** One pin drag = one pose write / one undo entry; an unchanged drag writes nothing. */
+  addPinWarpControl(layerId: string, rest: PinWarpPoint): Project {
+    return this.editShot((project, shotId) => this.service.addPinWarpControl(project, shotId, layerId, rest), '新增控制点');
+  }
+
+  removePinWarpControl(layerId: string, pinId: string): Project {
+    return this.editShot((project, shotId) => this.service.removePinWarpControl(project, shotId, layerId, pinId), '删除控制点（保留已有形变）');
+  }
+
   setPinWarpPin(layerId: string, timeMs: number, pinIndex: number, point: PinWarpPoint): Project {
     return this.editShot((project, shotId) => this.service.setPinWarpPin(project, shotId, layerId, timeMs, pinIndex, point), '拖动控制点');
   }

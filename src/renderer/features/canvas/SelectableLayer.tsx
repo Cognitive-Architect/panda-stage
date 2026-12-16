@@ -1,3 +1,4 @@
+import { createStructuredWarpTexture } from '../../stage/pinWarpCanvas';
 import { StageHistoryImages } from '../../stage/StageRenderer';
 import { buildStageHistoryGroups, buildStageNestedGroup, type RenderModelAsset } from '../../../shared/stage/render-model';
 import type { EvaluatedLayerEffect } from '../../../domain/models/layerEffectStack';
@@ -69,6 +70,8 @@ export interface AxisTransformInput {
  * source; the drag preview below only recomputes the same pure function.
  */
 export interface SelectableLayerPinWarp {
+  readonly authoredWarp?: NonNullable<Layer['pinWarp']>;
+  readonly sampleTimeMs?: number;
   readonly mesh: PinWarpMeshDensity;
   readonly restPins: readonly PinWarpPoint[];
   readonly pins: readonly PinWarpPoint[];
@@ -89,6 +92,7 @@ export interface SelectableLayerPinWarpEditing {
   readonly shotId: string;
   /** Frame-normalised authoring time the pin drag is bound to (#1479 G2). */
   readonly timeMs: number;
+  readonly onAddPin?: (rest: PinWarpPoint) => void;
   /** The single write of an owned gesture; the session identifies its frame. */
   readonly onCommitPin: (
     pinIndex: number,
@@ -497,7 +501,7 @@ export function SelectableLayer({
           layerId={layer.id}
           onSelect={select}
           pinWarp={pinWarp}
-          plainBounds={plainVisualBounds}
+          plainBounds={visual?.combinedLocalBounds ?? visualBounds}
         />
       );
     }
@@ -684,12 +688,16 @@ export function SelectableLayer({
         : visiblePartImages.map(renderHitArea)
       : null;
 
-  const structuredVisual = structuredCanvas && visual?.flaGraphic ? (
+  const structuredTexture = structuredCanvas && pinWarp && createStructuredWarpTexture(structuredCanvas, pinWarp.rect);
+  const structuredVisual = structuredTexture && pinWarp ? <PinWarpEditorLayer image={structuredTexture} layerId={layer.id}
+    pinWarp={pinWarp} editing={pinWarpEditing} canSelect={canSelect} plainBounds={visual?.combinedLocalBounds ?? visualBounds}
+    effects={effects} onSelect={event => stopAndSelect(event, layer.id, onSelect)} />
+    : structuredCanvas && visual?.flaGraphic ? (
     <KonvaImage {...structuredCanvas.rect} image={structuredCanvas.canvas} listening={canSelect}
       onClick={(event) => stopAndSelect(event, layer.id, onSelect)}
       onTap={(event) => stopAndSelect(event, layer.id, onSelect)} />
   ) : null;
-  const effectBounds = structuredCanvas?.rect ?? visualBounds;
+  const effectBounds = pinWarp ? visualBounds : structuredCanvas?.rect ?? visualBounds;
   const clampNode = (node: Konva.Node): void => {
     if (inheritedSpace) return;
     const position = clampLayerPosition({

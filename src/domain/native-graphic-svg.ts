@@ -6,6 +6,23 @@ import { nativeGraphicContours } from './native-graphic-drawing';
 import { resolveFlaGraphicStructureFrame, type FlaGraphicStructureNode } from './models/flaGraphicStructure';
 import type { FlaGraphicDefinition } from './models/animation';
 
+// The renderer supplies a detached DOMParser. Keep the domain contract
+// structural so the shared Electron main-process build needs no DOM lib.
+interface DetachedSvgElement {
+  localName: string;
+  namespaceURI: string | null;
+  children: Iterable<DetachedSvgElement>;
+  attributes: Iterable<{ name: string }>;
+  getAttribute(name: string): string | null;
+  hasAttribute(name: string): boolean;
+}
+interface DetachedSvgParser {
+  parseFromString(source: string, mimeType: 'image/svg+xml'): {
+    documentElement: DetachedSvgElement;
+    getElementsByTagName(name: string): { length: number };
+  };
+}
+
 const identity: AffineMatrix2D = { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 };
 const NUM = /[-+]?(?:\d*\.\d+|\d+\.?\d*)(?:[eE][-+]?\d+)?/gu;
 const MD = 16_000;
@@ -107,7 +124,7 @@ function checkedPath(path: string, scope: paper.PaperScope) {
   return contoursFromCommands(parseSvgPathCommands(native));
 }
 
-function localContours(node: Element, scope: paper.PaperScope): FlaVectorContour[] {
+function localContours(node: DetachedSvgElement, scope: paper.PaperScope): FlaVectorContour[] {
   const shape = node.localName;
   const attr = (key: string, otherwise = 0) => scalar(node.getAttribute(key), otherwise);
   if (shape === 'path') return checkedPath(node.getAttribute('d') ?? '', scope);
@@ -137,8 +154,9 @@ const unsupported = new Set(['clip-path', 'mask', 'filter', 'clip', 'stroke-dash
 export function planEditableSvg(svg: string): NativeSvgPlan {
   if (svg.length > MAX_CHARS) throw new Error('SVG 超过 1 MB；请先拆分绘图。');
   if (/<!\s*(DOCTYPE|ENTITY)\b/iu.test(svg)) throw new Error('不读取带 DTD 或外部实体的 SVG。');
-  if (typeof DOMParser === 'undefined') throw new Error('请在桌面图形编辑器中预览 SVG。');
-  const xml = new DOMParser().parseFromString(svg.replace(/<\?[^?]*\?>/gu, ''), 'image/svg+xml');
+  const Parser = (globalThis as { DOMParser?: new () => DetachedSvgParser }).DOMParser;
+  if (!Parser) throw new Error('请在桌面图形编辑器中预览 SVG。');
+  const xml = new Parser().parseFromString(svg.replace(/<\?[^?]*\?>/gu, ''), 'image/svg+xml');
   if (xml.getElementsByTagName('parsererror').length || xml.documentElement.localName !== 'svg') throw new Error('文件不是有效的 SVG。');
   const root = xml.documentElement;
   const view = numbers(root.getAttribute('viewBox') ?? '');
@@ -163,7 +181,7 @@ export function planEditableSvg(svg: string): NativeSvgPlan {
   scope.setup(new scope.Size(1, 1));
   const primitive = new Set(['path', 'rect', 'circle', 'ellipse', 'polyline', 'polygon', 'line']);
   let visited = 0;
-  function walk(node: Element, inherited: Record<string, string>, parent: AffineMatrix2D, depth: number) {
+  function walk(node: DetachedSvgElement, inherited: Record<string, string>, parent: AffineMatrix2D, depth: number) {
     const name = node.localName, id = node.getAttribute('id');
     const label = (id ? `${name}#${id}` : `${name} ${++visited}`).slice(0, 120);
     const skip = (reason: string) => { if (warnings.length < 256) warnings.push({ element: label, reason }); };
