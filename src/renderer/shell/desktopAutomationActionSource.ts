@@ -31,7 +31,15 @@ export function applyDesktopAction(project: Project, command: Extract<DesktopAut
     value: { characterId, eventId: edit.eventId } };
   const next = upsertCharacterActionEvent(project, shotId, layerId, edit);
   const eventId = edit.eventId ?? next.shots.find(item => item.id === shotId)?.timelineEvents.at(-1)?.id;
-  return { project: next, value: { characterId, actionId: edit.actionId, eventId } };
+  if (edit.playbackRate === undefined) return { project: next, value: { characterId, actionId: edit.actionId, eventId } };
+  if (!eventId) throw new Error('The placed Character action is missing its event ID.');
+  const address = { shotId, layerId, eventId };
+  const withRate = applyCharacterActionEventSourceMapping(next, { ...address, expectedActionId: edit.actionId }, {
+    playbackRate: edit.playbackRate,
+  });
+  const source = readDesktopActionSource(withRate, address).source?.effective;
+  if (!source?.supported) throw new Error('The selected Character action has no supported source timing for this rate.');
+  return { project: withRate, value: { characterId, actionId: edit.actionId, eventId, source } };
 }
 
 function sourceAt(project: Project, address: Address) {

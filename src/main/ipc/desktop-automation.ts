@@ -26,6 +26,7 @@ import type { createDesktopFlaInspectionJobs } from './desktop-automation-fla';
 import { previewDesktopLibrary, searchDesktopLibrary } from './desktop-automation-library';
 import { createDesktopLibraryDirectoryIndex } from './desktop-automation-library-index';
 import { createDesktopAutomationSeries } from './desktop-automation-series';
+import { authorizeDesktopHistoricalSource } from './desktop-automation-historical-source';
 import type { ThumbnailGenerator } from '../services/ThumbnailService';
 import type { AudioMetadataProbe } from '../services/AssetMetadataService';
 import { parseScriptSceneInput } from '../../domain/scene/scriptPerformanceInput';
@@ -268,6 +269,7 @@ export async function startDesktopAutomation(options: {
   cliLauncherFile?: string;
   thumbnailGenerator?: ThumbnailGenerator;
   libraryAudioProbe?: AudioMetadataProbe;
+  readLiveSeriesSnapshot?: Parameters<typeof createDesktopAutomationSeries>[0]['readLiveOpeningSnapshot'];
   flaInspection?: ReturnType<typeof createDesktopFlaInspectionJobs>;
   importAssets?: (projectRoot: string, command: AssetImportCommand) => Promise<AssetImportResponse>;
   selectResourceSource?: (projectRoot: string, command: ResourceSourceCommand) => Promise<ProjectResourceImportChooseResponse>;
@@ -276,7 +278,7 @@ export async function startDesktopAutomation(options: {
   const sessionId = randomUUID();
   const sessionFile = path.join(options.userData, `desktop-automation-${sessionId}.json`);
   const seriesContinuity = createDesktopAutomationSeries({ userData: options.userData, frameObservation: options.frameObservation,
-    exportUsesJobId: id => options.exportJobs?.has(id) === true });
+    exportUsesJobId: id => options.exportJobs?.has(id) === true, readLiveOpeningSnapshot: options.readLiveSeriesSnapshot });
   const directorReviews = createDirectorReviewStore(options.userData);
   const rehearsalDrafts = createRehearsalDraftStore(options.userData);
   const libraryDirectoryIndex = createDesktopLibraryDirectoryIndex(options.userData);
@@ -1052,6 +1054,10 @@ export async function startDesktopAutomation(options: {
         return;
       }
       if (command.name === 'series.continuity') {
+        if (command.action === 'query' && command.openingSession && command.openingSession.sessionId !== sessionId) {
+          reply(failure('STALE_SESSION', 'Read the current desktop session before querying its opening.'));
+          return;
+        }
         void seriesContinuity(command).then(reply, () => reply(failure('COMMAND_FAILED', 'Could not complete the requested series operation.')));
         return;
       }
@@ -1494,6 +1500,18 @@ export async function startDesktopAutomation(options: {
         reply(failure('UNAVAILABLE', 'Asset import is unavailable in this session.'));
         return;
       }
+      if (command.name === 'resource.apply' && command.historicalUse) {
+        if (command.session.sessionId !== sessionId) {
+          reply(failure('STALE_SESSION', 'The requested desktop session is no longer active.'));
+          return;
+        }
+        void authorizeDesktopHistoricalSource(command, seriesContinuity).then(accepted => {
+          if (socket.destroyed) return;
+          if (!accepted) reply(failure('REVISION_CONFLICT', 'The series resource or saved source changed. Locate the exact resource again.'));
+          else dispatch(readyWindow, command);
+        }, () => reply(failure('COMMAND_FAILED', 'Unable to verify the series resource. No import started.')));
+        return;
+      }
       if (command.name === 'resource.source' && !options.selectResourceSource) {
         reply(failure('UNAVAILABLE', 'Cross-project source selection is unavailable in this session.'));
         return;
@@ -1762,6 +1780,9 @@ export async function startDesktopAutomation(options: {
           : command.name === 'fla.snapshot.import' || command.name === 'fla.graphic.import' || command.name === 'fla.parts.import' || command.name === 'fla.sequence.import'
             ? { ok: false, code: 'TIMEOUT', outcomeUnknown: true, recovery: { reason: 'unknown' },
               message: 'The FLA import may have reached disk. Check the saved Project before retrying.' }
+            : command.name === 'resource.apply' && command.historicalUse
+              ? { ok: false, code: 'TIMEOUT', outcomeUnknown: true, recovery: { reason: 'unknown' },
+                message: 'Historical import or placement may have completed. Check the saved Project and editor before retrying.' }
             : stream && command.name !== 'query' && command.name !== 'state' && !command.name.endsWith('.status')
               ? { ok: false, code: 'TIMEOUT', outcomeUnknown: true, message: 'No formal reply arrived. Verify the original operation or saved Project before retrying.' }
               : failure('TIMEOUT', 'The editor did not complete this request in time.')), timeoutMs);
