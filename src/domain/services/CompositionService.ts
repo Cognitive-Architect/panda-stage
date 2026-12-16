@@ -107,9 +107,20 @@ export function planCompositionSeal(project: Project, shotId: string, selection:
         blockers.add(`“${layer.name}”的网格蒙皮暂不能无损封装。`);
     }
     if (inside && layer.source.kind === 'video') blockers.add(`视频层“${layer.name}”暂不能无损封装。`);
-    if (inside && (layer.visualEffects || layer.effectStack?.length || layer.cameraSpace === 'screen' || layer.depth ||
+    if (inside && (layer.cameraSpace === 'screen' || layer.depth ||
       layer.depthKeys?.length || layer.endEffectorLocks?.some(lock => lock.space === 'stage')))
       blockers.add(`“${layer.name}”包含暂不能等效封装的效果或舞台空间设置。`);
+    if (inside && (layer.visualEffects && layer.visualEffects.blend !== 'normal' ||
+      layer.effectStack?.some(row => row.settings.kind === 'blend' && row.settings.mode !== 'normal')))
+      blockers.add(`“${layer.name}”依赖外层混合背景；请先在合成内部选定背景再应用混合。`);
+    const particleTarget = layer.particleEmitter?.anchor?.layerId;
+    if (particleTarget && picked.has(particleTarget) !== inside) blockers.add(`“${layer.name}”的粒子挂点跨越选区。`);
+    const scope = layer.adjustment?.scope;
+    if (scope) {
+      const affected = scope.layerIds ?? shot.layers.filter(row => row.source.kind !== 'control' && row.zIndex < layer.zIndex).map(row => row.id);
+      if ([...affected, ...(scope.kind === 'mask' ? [scope.maskLayerId] : [])].some(id => picked.has(id) !== inside))
+        blockers.add(`“${layer.name}”的调整作用域跨越选区；请把作用对象放在同一侧。`);
+    }
   }
   if (shot.creativeIntents?.some(intent => intent.kind === 'action' && picked.has(intent.layerId))) {
     blockers.add('选中图层还有外层创作意图；请先将其明确应用或移除。');
@@ -128,7 +139,27 @@ export function planCompositionSeal(project: Project, shotId: string, selection:
       : anchor.target.kind === 'motion' ? anchor.target.layerId : undefined;
     if (dialogues.has(anchor.dialogueId) !== Boolean(layer && picked.has(layer))) blockers.add('对白锚点跨越选区；请保持对白和目标运动在同一侧。');
   }
-  return { shot, picked, sounds, dialogues, indexes, forwarded, blockers: [...blockers] };
+  const insideEffectCueIds = new Set<string>();
+  const sourceSide = (driver: NonNullable<Shot['effectCues']>[number]['driver']) => {
+    if (driver.kind === 'marker') return undefined;
+    if (driver.kind === 'event') return picked.has(eventLayers.get(driver.id) ?? '');
+    if (driver.kind === 'audio') return sounds.has(driver.id);
+    if (driver.kind === 'dialogue') return dialogues.has(driver.id);
+    return dialogues.has(shot.dialogueAnchors?.find(row => row.id === driver.id)?.dialogueId ?? '');
+  };
+  for (const layer of shot.layers) if (layer.particleEmitter?.driver) {
+    const side = sourceSide(layer.particleEmitter.driver);
+    if (side !== undefined && side !== picked.has(layer.id)) blockers.add(`“${layer.name}”的粒子时间驱动跨越选区。`);
+  }
+  for (const cue of shot.effectCues ?? []) {
+    const sides = new Set([...cue.layerIds.map(id => picked.has(id)), ...cue.eventIds.map(id => picked.has(eventLayers.get(id) ?? '')),
+      ...cue.audioClipIds.map(id => sounds.has(id))]);
+    const driver = sourceSide(cue.driver);
+    if (driver !== undefined) sides.add(driver);
+    if (sides.size > 1) blockers.add(`“${cue.name}”的效果和时间驱动必须在选区同一侧。`);
+    if (sides.has(true)) insideEffectCueIds.add(cue.id);
+  }
+  return { shot, picked, sounds, dialogues, indexes, forwarded, insideEffectCueIds, blockers: [...blockers] };
 }
 
 function retainedFor(value: ShotRetainedBeyondDuration | undefined, inside: (layerId: string) => boolean,
@@ -145,7 +176,7 @@ export function sealComposition(project: Project, shotId: string, selection: Sea
   dependencies: CompositionDependencies = {}) {
   const plan = planCompositionSeal(project, shotId, selection);
   if (!plan.shot || plan.blockers.length) throw new Error(plan.blockers.join('；'));
-  const { shot, picked, sounds, dialogues, indexes, forwarded } = plan;
+  const { shot, picked, sounds, dialogues, indexes, forwarded, insideEffectCueIds } = plan;
   const parent = project.compositions?.find(item => item.content.id === shotId);
   const width = parent?.width ?? project.width, height = parent?.height ?? project.height;
   const createId = dependencies.createId ?? (() => crypto.randomUUID());
@@ -156,6 +187,9 @@ export function sealComposition(project: Project, shotId: string, selection: Sea
     layers: shot.layers.filter(layer => inside(layer.id)), timelineEvents: shot.timelineEvents.filter(event => inside(event.layerId)),
     audioClips: shot.audioClips.filter(clip => containsSound(clip.id)), dialogues: shot.dialogues.filter(line => dialogues.has(line.id)),
     dialogueAnchors: shot.dialogueAnchors?.filter(anchor => dialogues.has(anchor.dialogueId)),
+    ...(shot.timelineMarkers?.length ? { timelineMarkers: shot.timelineMarkers } : {}),
+    ...(insideEffectCueIds.size ? { effectCues: shot.effectCues?.filter(cue => insideEffectCueIds.has(cue.id)).map(cue =>
+      cue.sourceLayerId && !inside(cue.sourceLayerId) ? { ...cue, sourceLayerId: undefined } : cue) } : {}),
     recurringRules: shot.recurringRules?.filter(rule => inside(rule.layerId)),
     retainedBeyondDuration: retainedFor(shot.retainedBeyondDuration, inside, containsSound, false),
   });
@@ -185,6 +219,7 @@ export function sealComposition(project: Project, shotId: string, selection: Sea
   const outer = { ...shot, layers, timelineEvents: shot.timelineEvents.filter(event => !inside(event.layerId)),
     audioClips: shot.audioClips.filter(clip => !containsSound(clip.id)), dialogues: shot.dialogues.filter(line => !dialogues.has(line.id)),
     dialogueAnchors: shot.dialogueAnchors?.filter(anchor => !dialogues.has(anchor.dialogueId)),
+    effectCues: shot.effectCues?.filter(cue => !insideEffectCueIds.has(cue.id)),
     recurringRules: shot.recurringRules?.filter(rule => !inside(rule.layerId)),
     retainedBeyondDuration: retainedFor(shot.retainedBeyondDuration, id => !inside(id), id => !containsSound(id), true),
   };

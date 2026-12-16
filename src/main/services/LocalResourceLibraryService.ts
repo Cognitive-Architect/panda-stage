@@ -136,9 +136,6 @@ export class LocalResourceLibraryService {
     const root = await this.root(parent, true);
     return this.operations.runExclusive(root, () => this.projectService.withSavedSnapshot(sourceRoot, async document => {
       const project = document.project;
-      if (input.expectedProject && JSON.stringify(project) !== JSON.stringify({ ...input.expectedProject, updatedAt: project.updatedAt })) {
-        throw new Error('请先保存当前工程，再发布资源。');
-      }
       const catalog = await this.read(root);
       const requested = input.entryId ? catalog.entries.find(entry => entry.id === input.entryId) :
         catalog.entries.find(entry => entry.sourceProjectId === project.id && entry.definitionId === input.resource.id && entry.kind === input.resource.kind);
@@ -152,6 +149,9 @@ export class LocalResourceLibraryService {
           if (issued.id !== requested?.id) throw new Error('发布请求编号已被其他资源使用。');
           return { entry: issued, version: issued.versions.find(version => version.requestId === input.requestId)! };
         }
+      }
+      if (input.expectedProject && JSON.stringify(project) !== JSON.stringify({ ...input.expectedProject, updatedAt: project.updatedAt })) {
+        throw new Error('请先保存当前工程，再发布资源。');
       }
       if (requested?.retired) throw new Error('请先恢复已退役的条目，再发布新版本。');
       const version = VersionSchema.parse({ id: this.createId(), publishedAt: this.now().toISOString(), ...(input.requestId ? { requestId: input.requestId } : {}) });

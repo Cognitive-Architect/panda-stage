@@ -721,6 +721,8 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     shotId: z.uuid(), layerId: z.uuid(), timing: CompositionPlaybackSchema.nullable() }),
   z.strictObject({ name: z.literal('composition.audio.volume'), ...Scene, expectedRevision: TimeMsSchema,
     shotId: z.uuid(), layerId: z.uuid(), volume: z.number().finite().min(0).max(2) }),
+  z.strictObject({ name: z.literal('composition.audio.nudge'), ...GuardedScene,
+    layerId: z.uuid(), parameterId: z.uuid(), parentFrames: z.number().int().min(-240).max(240) }),
   z.strictObject({ name: z.literal('composition.audio.inspect'), ...Scene, expectedRevision: TimeMsSchema,
     shotId: z.uuid(), layerId: z.uuid().optional(), timeMs: z.number().finite().nonnegative().optional() }),
   z.strictObject({ name: z.literal('composition.path.trace'), ...Scene, expectedRevision: TimeMsSchema,

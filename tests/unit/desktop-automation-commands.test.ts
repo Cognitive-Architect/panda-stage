@@ -378,3 +378,29 @@ it('creates duplicate ordered glows atomically on two layers and queries a keyed
     ok: true, data: { evaluated: [{ id: stack[0]!.id }] },
   });
 });
+
+it('refuses a stale instance-only landing correction after the editor changes the public parameter', async () => {
+  const { randomUUID } = await import('node:crypto');
+  const { ProjectSchema } = await import('../../src/domain/models/project');
+  const { sealComposition } = await import('../../src/domain/services/CompositionService');
+  const { exposeCompositionParameter, setCompositionParameterOverride } = await import('../../src/domain/services/CompositionParameterService');
+  const raw = buildProject(), audio = randomUUID(), clip = randomUUID();
+  const scented = ProjectSchema.parse({ ...raw, assets: [...raw.assets, { id: audio, kind: 'audio', name: 'Hit',
+    relativePath: 'hit.wav', mimeType: 'audio/wav', sha256: 'c'.repeat(64), durationMs: 400 }],
+    shots: raw.shots.map(shot => ({ ...shot, audioClips: [{ id: clip, assetId: audio, name: 'Hit', role: 'sfx',
+      startMs: 700, endMs: 1000, offsetMs: 0, volume: 1 }] })),
+  });
+  const sealed = sealComposition(scented, IDS.shot, { name: 'Hit', layerIds: [IDS.layerAsset], audioClipIds: [clip] });
+  const exposed = exposeCompositionParameter(sealed.project, sealed.definition.id, 'Local timing', { kind: 'audio-delay', clipId: clip });
+  editorProjectStore.open('C:/tmp/landing.pandastage', exposed.project);
+  const state = command({ name: 'state' });
+  if (!state.ok) throw new Error(state.message);
+  const expectedRevision = editorProjectStore.getSnapshot()!.revision;
+  editorProjectStore.editProject(project => setCompositionParameterOverride(project, IDS.shot, sealed.instance.id, exposed.parameter.id,
+    { kind: 'audio-delay', milliseconds: 25 }), 'Human edit');
+  const request = { name: 'composition.audio.nudge', session: state.data.session, shotId: IDS.shot, layerId: sealed.instance.id,
+    parameterId: exposed.parameter.id, parentFrames: 2 };
+  expect(command({ ...request, expectedRevision })).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+  expect(command({ ...request, expectedRevision: editorProjectStore.getSnapshot()!.revision }))
+    .toMatchObject({ ok: true, data: { milliseconds: 108, deltaMs: 83 } });
+});

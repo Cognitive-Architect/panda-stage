@@ -2484,3 +2484,49 @@ describe('ProjectResourceImportService integration', () => {
     ).toBe(true);
   });
 });
+
+it('publishes a real reusable composition package once even when retry arrives after a later save', async () => {
+  const { createBlankComposition, saveCompositionContent } = await import('../../src/domain/services/CompositionService');
+  const { LayerSchema } = await import('../../src/domain/models/layer');
+  const { DEFAULT_PARTICLE_EMITTER } = await import('../../src/domain/models/particleEmitter');
+  const dir = await makeTempDir('panda-publish-effect-preset-');
+  const source = await createSourceFixture(dir);
+  const folder = path.join(dir, 'library');
+  await mkdir(folder);
+  const blank = createBlankComposition(source.sourceProject, { name: 'Smoke preset', durationMs: 2400, width: 600, height: 400 });
+  const particle = LayerSchema.parse({ id: randomUUID(), name: 'Smoke', source: { kind: 'asset', assetId: source.propAssetId },
+    x: 120, y: 200, anchor: 'center', zIndex: 0, locked: false, flipX: false,
+    particleEmitter: { ...DEFAULT_PARTICLE_EMITTER, mode: 'continuous', seed: 71 },
+  });
+  const snapshot = saveCompositionContent(blank.project, blank.definition.id, { ...blank.definition.content, layers: [particle] });
+  const file = path.join(source.sourceRoot, 'project.json');
+  await writeFile(file, JSON.stringify(snapshot));
+  const projects = new ProjectService(), library = new LocalResourceLibraryService(projects);
+  const operation = { libraryDirectory: folder, sourceProjectRoot: source.sourceRoot,
+    resource: { kind: 'composition' as const, id: blank.definition.id }, requestId: randomUUID(), expectedProject: snapshot };
+  const published = await library.publishResource(operation);
+  const edited = saveCompositionContent(snapshot, blank.definition.id, {
+    ...snapshot.compositions![0]!.content, layers: [{ ...particle, opacity: 0.4 }],
+  });
+  await writeFile(file, JSON.stringify(edited));
+  const retry = await library.publishResource(operation);
+  expect(retry.version.id).toBe(published.version.id);
+  expect(retry.entry.versions).toHaveLength(1);
+  await expect(library.publishResource({ ...operation, requestId: randomUUID() })).rejects.toThrow(/保存当前工程/);
+
+  const destination = await projects.create(path.join(dir, 'episode-two.pandastage'), { name: 'Episode two' });
+  const scope = { projectRoot: destination.projectRoot, project: destination.project, baseRevision: 0, openInstanceId: 44 };
+  const readSnapshot = () => ({ ...scope, revision: scope.baseRevision });
+  const importer = new ProjectResourceImportService({ projectService: projects, getCurrentProjectSnapshot: readSnapshot });
+  const selected = await runLibraryOperation({ library, resources: importer, readSnapshot }, folder,
+    { kind: 'select', entryId: published.entry.id, mode: 'follow' }, scope);
+  if (!selected.selection?.ok || selected.selection.status !== 'selected') throw new Error('No selected composition package.');
+  const receipt = await importer.importResources({ ...scope, sourceToken: selected.selection.sourceToken,
+    resources: [{ kind: 'composition', id: blank.definition.id }] });
+  const reopened = (await projects.openReadOnly(destination.projectRoot)).project;
+  expect(reopened.compositions?.[0]?.content.layers[0]).toMatchObject({ opacity: 1, particleEmitter: { seed: 71 } });
+  expect(receipt.compositionResults).toMatchObject([{ sourceId: blank.definition.id }]);
+  expect(reopened.libraryInstallations?.[0]).toMatchObject({ kind: 'composition', mode: 'follow', versionId: published.version.id });
+  const media = reopened.assets.find(row => row.name === source.sourceProject.assets.find(asset => asset.id === source.propAssetId)?.name)!;
+  expect(await readFile(path.join(destination.projectRoot, media.relativePath))).toEqual(TINY_PNG_A);
+});

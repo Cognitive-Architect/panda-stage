@@ -1,3 +1,4 @@
+import { nudgeCompositionAudio } from '../../domain/services/CompositionParameterService';
 import { setAdjustmentLayer } from '../../domain/services/AdjustmentLayerService';
 import { editLayerEffectStack } from '../../domain/services/LayerEffectStackService';
 import { evaluateLayerEffectStack } from '../../domain/layer-effect-stack';
@@ -1025,6 +1026,13 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
     if (command.name === 'composition.audio.volume') {
       editorProjectStore.editProject(project => setCompositionVolume(project, command.shotId, command.layerId, command.volume), '设置合成实例音量');
       return outcome(current.revision, { command: command.name, layerId: command.layerId, volume: command.volume });
+    }
+    if (command.name === 'composition.audio.nudge') {
+      const changed = editorProjectStore.editProjectWithResult(project => {
+        const result = nudgeCompositionAudio(project, command);
+        return { project: result.project, value: { deltaMs: result.deltaMs, milliseconds: result.milliseconds, signedRate: result.signedRate } };
+      }, '校正此合成实例声音');
+      return outcome(current.revision, { command: command.name, layerId: command.layerId, parameterId: command.parameterId, ...changed.value });
     }
     if (command.name === 'composition.audio.inspect') {
       const shot = current.project.shots.find(shot => shot.id === command.shotId);

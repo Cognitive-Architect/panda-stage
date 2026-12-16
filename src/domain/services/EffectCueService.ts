@@ -84,8 +84,8 @@ export function effectDrivers(shot: Shot): { driver: EffectDriver; label: string
 /** Move the same ordinary editable tracks in the originating editor transaction. */
 export function followEffectCues(previous: Project, edited: Project): Project {
   let changed = false;
-  const oldShots = new Map(previous.shots.map(shot => [shot.id, shot]));
-  const shots = edited.shots.map(raw => {
+  const oldShots = new Map([...previous.shots, ...(previous.compositions ?? []).map(row => row.content)].map(shot => [shot.id, shot]));
+  const apply = (raw: Shot): Shot => {
     const old = oldShots.get(raw.id);
     if (!old?.effectCues?.length || old === raw || !raw.effectCues?.length) return raw;
     let shot = normalizeEffectCues(raw);
@@ -148,8 +148,13 @@ export function followEffectCues(previous: Project, edited: Project): Project {
     if (shot === raw && cues.every((cue, i) => cue === raw.effectCues?.[i])) return raw;
     changed = true;
     return { ...shot, effectCues: cues.length ? cues : undefined };
+  };
+  const shots = edited.shots.map(apply);
+  const compositions = edited.compositions?.map(definition => {
+    const content = apply(definition.content);
+    return content === definition.content ? definition : { ...definition, content };
   });
-  return changed ? { ...edited, shots } : edited;
+  return changed ? { ...edited, shots, ...(compositions ? { compositions } : {}) } : edited;
 }
 
 export type LinkedEffectKind = 'burst' | 'speed-lines' | 'flash';

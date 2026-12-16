@@ -144,3 +144,92 @@ it('uses the native frame and clock for a definition and the sound and playback 
   expect(instance.project.shots[0]?.layers.find(layer => layer.id === IDS.layerBg)?.visible).toBe(false);
   expect(timed.shots[0]?.audioClips.map(row => row.id)).toEqual([otherClipId]);
 });
+
+it('ships the effects graph as a native library preset and nudges one nested reversed occurrence without changing its sibling', async () => {
+  const { nudgeCompositionAudio } = await import('../../src/domain/services/CompositionParameterService');
+  const { setParticleEmitter } = await import('../../src/domain/services/ParticleEmitterService');
+  const { DEFAULT_PARTICLE_EMITTER } = await import('../../src/domain/models/particleEmitter');
+  const { orderedEffectDefaults } = await import('../../src/domain/models/layerEffectStack');
+  const { editLayerEffectStack } = await import('../../src/domain/services/LayerEffectStackService');
+  const { setAdjustmentLayer } = await import('../../src/domain/services/AdjustmentLayerService');
+  const { setCompositionTiming } = await import('../../src/domain/services/CompositionService');
+  const { projectCompositionExport } = await import('../../src/shared/composition-export');
+  const { EditorProjectStore } = await import('../../src/renderer/stores/EditorProjectStore');
+  const raw = buildProject();
+  const audioId = randomUUID(), clipId = randomUUID();
+  const source = ProjectSchema.parse({ ...raw,
+    assets: [...raw.assets, { id: audioId, kind: 'audio', name: 'Landing', relativePath: 'landing.wav',
+      mimeType: 'audio/wav', durationMs: 400, sha256: 'c'.repeat(64) }],
+    shots: raw.shots.map(shot => ({ ...shot,
+      audioClips: [{ id: clipId, assetId: audioId, name: 'Landing', role: 'sfx', startMs: 900, endMs: 1160, offsetMs: 0, volume: 1 }],
+      timelineEvents: [{ id: randomUUID(), type: 'move', layerId: IDS.layerChar, startMs: 200, endMs: 1250,
+        from: { x: 620, y: 600 }, to: { x: 900, y: 600 }, easing: 'linear' }],
+    })),
+  });
+  const emitted = setParticleEmitter(source, IDS.shot, { layerId: IDS.layerAsset, emitter: {
+    ...DEFAULT_PARTICLE_EMITTER, mode: 'continuous', speed: 30, durationMs: 1800, seed: 83, space: 'world',
+    anchor: { layerId: IDS.layerChar, target: { kind: 'object' } },
+    appearance: { kind: 'disc', color: '#aaaaaa' }, frequencyKeys: [{ time: 0, value: 7, interpolation: 'linear' }],
+  } });
+  const trailed = editLayerEffectStack(emitted.project, IDS.shot, [IDS.layerChar], { kind: 'add', settings: orderedEffectDefaults.trail });
+  const adjusted = setAdjustmentLayer(trailed, IDS.shot, { title: 'Just the actor',
+    adjustment: { enabled: true, scope: { kind: 'objects', layerIds: [IDS.layerChar] } },
+    effectStack: [{ id: randomUUID(), settings: orderedEffectDefaults.grade, enabled: true }],
+  });
+  const inner = sealComposition(adjusted.project, IDS.shot, { name: 'Landing effect',
+    layerIds: [IDS.layerAsset, IDS.layerChar, adjusted.layer.id], audioClipIds: [clipId] });
+  const actor = exposeCompositionParameter(inner.project, inner.definition.id, 'Actor', { kind: 'actor', layerId: IDS.layerChar });
+  const color = exposeCompositionParameter(actor.project, inner.definition.id, 'Smoke color', { kind: 'emitter-color', layerId: IDS.layerAsset });
+  const delay = exposeCompositionParameter(color.project, inner.definition.id, 'Landing timing', { kind: 'audio-delay', clipId });
+  const outer = sealComposition(delay.project, IDS.shot, { name: 'Reusable effect preset', layerIds: [inner.instance.id] });
+  const rootColor = exposeCompositionParameter(outer.project, outer.definition.id, 'Smoke color slot', {
+    kind: 'relay', layerId: inner.instance.id, parameterId: color.parameter.id, valueKind: 'emitter-color',
+  });
+  const rootDelay = exposeCompositionParameter(rootColor.project, outer.definition.id, 'Landing timing slot', {
+    kind: 'relay', layerId: inner.instance.id, parameterId: delay.parameter.id, valueKind: 'audio-delay',
+  });
+  const packed = packLibraryResource(rootDelay.project, { kind: 'composition', id: outer.definition.id }, randomUUID(), when);
+  const target = { ...buildProject(), id: randomUUID() };
+  const imported = prepareImport(packed, target, outer.definition.id);
+  const installed = installNativeLibraryDefinition(target, imported.candidate, 'composition', imported.selection,
+    { entryId: randomUUID(), versionId: randomUUID(), mode: 'follow' }, packed);
+  const root = installed.compositions!.find(row => row.id === installed.libraryInstallations?.[0]?.targetId)!;
+  const childSource = root.content.layers[0]!.source;
+  if (childSource.kind !== 'composition') throw new Error('Expected a native nested effect.');
+  const innerId = childSource.compositionId;
+  const importedInner = installed.compositions!.find(row => row.id === innerId)!;
+  expect(importedInner.content.layers.find(row => row.id === IDS.layerAsset)?.particleEmitter).toMatchObject({ seed: 83, frequencyKeys: [{ value: 7 }] });
+  expect(importedInner.content.layers.find(row => row.id === IDS.layerChar)?.effectStack?.[0]?.settings.kind).toBe('trail');
+  expect(importedInner.content.layers.find(row => row.adjustment)?.adjustment?.scope).toEqual({ kind: 'objects', layerIds: [IDS.layerChar] });
+
+  const one = addCompositionInstance(installed, IDS.shot, root.id);
+  const two = addCompositionInstance(one.project, IDS.shot, root.id);
+  const reversed = setCompositionTiming(two.project, IDS.shot, two.layer.id, {
+    startMs: 0, firstFrame: 0, endFrameExclusive: 72, rate: 1, reverse: true, loop: false, endBehavior: 'release',
+  });
+  const colored = setCompositionParameterOverride(reversed, IDS.shot, two.layer.id, rootColor.parameter.id, { kind: 'emitter-color', color: '#33ccff' });
+  const sourceAt = (project: Project, layerId: string) => collectCompositionAudioOccurrences(project, project.shots[0]!)
+    .find(clip => clip.instancePath?.[0]?.layerId === layerId)!;
+  const firstMs = sourceAt(colored, one.layer.id).startMs;
+  const secondMs = sourceAt(colored, two.layer.id).startMs;
+  const editor = new EditorProjectStore();
+  editor.open('effect-preset-next-episode', colored);
+  const changed = editor.editProject(project => nudgeCompositionAudio(project, {
+    shotId: IDS.shot, layerId: two.layer.id, parameterId: rootDelay.parameter.id, parentFrames: 2,
+  }).project, 'Nudge landing');
+  expect(sourceAt(changed, one.layer.id).startMs).toBe(firstMs);
+  expect(sourceAt(changed, two.layer.id).startMs).toBe(secondMs + 83);
+  expect(changed.compositions).toEqual(colored.compositions);
+  const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(changed)));
+  const actualRoot = reopened.compositions!.find(row => row.id === root.id)!;
+  const secondPlacement = reopened.shots[0]!.layers.find(row => row.id === two.layer.id)!;
+  const nested = effectiveCompositionContent(reopened, actualRoot, secondPlacement).content.layers[0]!;
+  const applied = effectiveCompositionContent(reopened, importedInner, nested).content;
+  expect(applied.layers.find(row => row.id === IDS.layerAsset)?.particleEmitter?.colorKeys?.[0]?.color).toBe('#33ccff');
+  expect(sourceAt(reopened, one.layer.id).startMs).toBe(firstMs);
+  expect(projectCompositionExport(reopened, { kind: 'instance', shotId: IDS.shot, layerId: two.layer.id }).project.shots).toHaveLength(1);
+  expect(editor.undo()).toBe(true);
+  expect(sourceAt(editor.getSnapshot()!.project, two.layer.id).startMs).toBe(secondMs);
+  expect(editor.redo()).toBe(true);
+  expect(sourceAt(editor.getSnapshot()!.project, two.layer.id).startMs).toBe(secondMs + 83);
+});
