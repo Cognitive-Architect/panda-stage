@@ -1,3 +1,6 @@
+import { propertyOfType } from '../../../domain/actions/createPresetEvents';
+import { ScriptReworkScopeSchema } from '../../../domain/models/scriptRework';
+import { withdrawScriptRework } from '../../../domain/scene/scriptReworkWithdrawal';
 import { useEffect, useRef, useState } from 'react';
 import type { GenesisScriptCommitResponse, GenesisScriptPlanResponse, GenesisScriptUpdateSelection } from '../../../shared/genesis-script-api';
 import type { GenesisScriptUpdateRow } from '../../../domain/scene/genesisScriptUpdate';
@@ -22,6 +25,12 @@ export function GenesisScriptUpdatePanel({ snapshot, actions, disabled, initialS
   const [script, setScript] = useState(initialScript);
   const [request, setRequest] = useState<GenesisScriptUpdateSelection>({ sourceId: '' });
   const [preview, setPreview] = useState<{ result: Preview; snapshot: EditorProjectSnapshot; script: string; author: string }>();
+  const [scoped, setScoped] = useState(false);
+  const [windowStart, setWindowStart] = useState('');
+  const [windowEnd, setWindowEnd] = useState('');
+  const [withdrawal, setWithdrawal] = useState<{ receiptId: string; snapshot: EditorProjectSnapshot;
+    result: ReturnType<typeof withdrawScriptRework> }>();
+  const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const generation = useRef(0);
@@ -30,6 +39,32 @@ export function GenesisScriptUpdatePanel({ snapshot, actions, disabled, initialS
   const sources = snapshot.project.genesisScriptSources ?? [];
   const source = sources.find(row => row.id === request.sourceId);
   const signature = JSON.stringify(request);
+  const scope = request.scope;
+  const scopedShot = snapshot.project.shots.find(shot => shot.id === scope?.shotIds?.[0]);
+  const activeLayerId = scope?.layerIds?.[0];
+  const properties = [...new Set(['dialogue', 'camera', ...(scopedShot?.timelineEvents
+    .filter(event => !activeLayerId || event.layerId === activeLayerId).map(event => propertyOfType(event.type)) ?? [])])];
+  const validScope = !scoped || ScriptReworkScopeSchema.safeParse(scope).success &&
+    (!windowStart && !windowEnd || Boolean(scope?.window));
+  const setScope = (next: GenesisScriptUpdateSelection['scope']) => {
+    setRequest({ ...request, scope: next, selected: undefined }); scenePreviewStore.clear();
+  };
+  function setRange(start: string, end: string) {
+    setWindowStart(start); setWindowEnd(end);
+    setScope({ ...scope, window: start && end && Number.isSafeInteger(Number(start)) && Number.isSafeInteger(Number(end)) &&
+      Number(start) >= 0 && Number(end) > Number(start) ? { startMs: Number(start), endMs: Number(end) } : undefined });
+  }
+  function reverse(receiptId: string, confirm: boolean) {
+    if (disabled || !source || editorProjectStore.getSnapshot() !== snapshot) return;
+    try {
+      const result = withdrawScriptRework(snapshot.project, source.id, receiptId);
+      if (!confirm) { setWithdrawal({ receiptId, snapshot, result }); setError(''); return; }
+      if (withdrawal?.snapshot !== snapshot || withdrawal.receiptId !== receiptId) return;
+      if (result.applied) editorProjectStore.editProject(() => result.project, '撤回局部剧本返工');
+      setWithdrawal(undefined); setNotice(`已撤回 ${result.applied} 处，保留 ${result.conflicts.length} 处有冲突的修改。`);
+      scenePreviewStore.clear();
+    } catch (failure) { setError(failure instanceof Error ? failure.message : '无法撤回局部返工。'); }
+  }
   const stale = Boolean(preview && (snapshot !== preview.snapshot || script !== preview.script || signature !== preview.author));
   const result = preview?.result;
   const rows = result?.update?.rows ?? [];
@@ -42,7 +77,7 @@ export function GenesisScriptUpdatePanel({ snapshot, actions, disabled, initialS
   useEffect(() => { if (disabled) scenePreviewStore.clear(); }, [disabled]);
 
   async function plan() {
-    if (operation.current || busy || disabled || !source || instanceId === null || !script.trim()) return;
+    if (operation.current || busy || disabled || !source || instanceId === null || !script.trim() || !validScope) return;
     const token = ++generation.current;
     operation.current = true;
     setBusy(true); setError('');
@@ -116,17 +151,62 @@ export function GenesisScriptUpdatePanel({ snapshot, actions, disabled, initialS
     <div className="auto-scene-toolbar">
       <button className="auto-scene-secondary-btn" type="button" onClick={back} disabled={busy}>返回生成新内容</button>
       <label>作品<select aria-label="选择已有剧本来源" value={request.sourceId} disabled={busy}
-        onChange={event => { scenePreviewStore.clear(); setPreview(undefined); setRequest({ sourceId: event.target.value }); }}>
+        onChange={event => { scenePreviewStore.clear(); setPreview(undefined); setRequest({ sourceId: event.target.value }); setWindowStart(''); setWindowEnd(''); setWithdrawal(undefined); setNotice(''); }}>
         <option value="">选择此前生成的作品</option>
         {sources.map(item => <option value={item.id} key={item.id}>{item.name} · {item.shots.length} 镜头</option>)}
       </select></label>
     </div>
     <textarea aria-label="更新后的剧本" className="auto-scene-input" rows={8} value={script}
-      onChange={event => { if (!operation.current) { scenePreviewStore.clear(); setPreview(undefined); setRequest({ sourceId: request.sourceId }); setScript(event.target.value); } }}
+      onChange={event => { if (!operation.current) { scenePreviewStore.clear(); setPreview(undefined); setRequest({ sourceId: request.sourceId, scope: request.scope }); setScript(event.target.value); } }}
       readOnly={busy || disabled} />
+    {source && <label><input type="checkbox" checked={scoped} disabled={disabled || busy}
+      onChange={event => { setScoped(event.target.checked); setScope(undefined); setWindowStart(''); setWindowEnd(''); }}
+    />仅返工指定范围</label>}
+    {source && scoped && <fieldset disabled={disabled || busy}>
+      <legend>局部返工范围</legend>
+      <label>镜头<select value={scope?.shotIds?.[0] ?? ''} onChange={event => setScope({ ...scope,
+        shotIds: event.target.value ? [event.target.value] : undefined, layerIds: undefined, dialogueIds: undefined,
+        overwritePerformanceIds: undefined })}>
+        <option value="">所有镜头</option>
+        {source.shots.map(shot => <option key={shot.shotId} value={shot.shotId}>{shot.name}</option>)}
+      </select></label>
+      <label>角色<select disabled={!scopedShot} value={activeLayerId ?? ''} onChange={event => setScope({ ...scope,
+        layerIds: event.target.value ? [event.target.value] : undefined, dialogueIds: undefined, overwritePerformanceIds: undefined })}>
+        <option value="">所有角色</option>
+        {scopedShot?.layers.filter(layer => layer.source.kind === 'character').map(layer =>
+          <option key={layer.id} value={layer.id}>{layer.name}</option>)}
+      </select></label>
+      <label>对白<select disabled={!scopedShot} value={scope?.dialogueIds?.[0] ?? ''} onChange={event => setScope({ ...scope,
+        dialogueIds: event.target.value ? [event.target.value] : undefined, overwritePerformanceIds: undefined })}>
+        <option value="">全部对白</option>
+        {scopedShot?.dialogues.filter(line => !activeLayerId || line.speakerLayerId === activeLayerId)
+          .map(line => <option key={line.id} value={line.id}>{line.text}</option>)}
+      </select></label>
+      <label>属性<select value={scope?.properties?.[0] ?? ''} onChange={event => setScope({ ...scope,
+        properties: event.target.value ? [event.target.value] : undefined, overwritePerformanceIds: undefined })}>
+        <option value="">全部属性</option>
+        {properties.map(property => <option key={property} value={property}>{({
+          dialogue: '对白', camera: '运镜', position: '位置', scale: '缩放', opacity: '不透明度', expression: '表情',
+          'character-action': '动作', flip: '翻转', visibility: '可见性',
+        } as Record<string, string>)[property] ?? property}</option>)}
+      </select></label>
+      <label>开始（毫秒）<input type="number" min={0} value={windowStart} onChange={event => setRange(event.target.value, windowEnd)} /></label>
+      <label>结束（毫秒）<input type="number" min={1} value={windowEnd} onChange={event => setRange(windowStart, event.target.value)} /></label>
+      {!validScope && <p>至少选择一项范围；时间段需要完整且结束晚于开始。</p>}
+    </fieldset>}
+    {source?.reworkReceipts?.some(row => row.changes.length > (row.reverted?.length ?? 0)) && <details>
+      <summary>撤回已保存的局部返工</summary>
+      {[...source.reworkReceipts].reverse().filter(row => row.changes.length > (row.reverted?.length ?? 0))
+        .map((row, index) => <button type="button" key={row.id} disabled={busy || disabled}
+          onClick={() => reverse(row.id, false)}>预览撤回记录 {index + 1}（{row.changes.length - (row.reverted?.length ?? 0)} 处）</button>)}
+      {withdrawal && <p>可撤回 {withdrawal.result.applied} 处，保留 {withdrawal.result.conflicts.length} 处冲突。
+        <button type="button" disabled={disabled || busy || withdrawal.snapshot !== snapshot || !withdrawal.result.applied}
+          onClick={() => reverse(withdrawal.receiptId, true)}>确认撤回</button></p>}
+    </details>}
+    {notice && <p role="status">{notice}</p>}
     <div className="auto-scene-toolbar-actions">
       <button type="button" className="auto-scene-secondary-btn" onClick={() => void plan()}
-        disabled={disabled || busy || !source || !script.trim()}>{stale ? '重新预览差异' : '预览差异'}</button>
+        disabled={disabled || busy || !source || !script.trim() || !validScope}>{stale ? '重新预览差异' : '预览差异'}</button>
       <button type="button" className="auto-scene-primary-btn" onClick={() => void commit()}
         disabled={disabled || busy || stale || !result?.update?.changed}>确认选中的更新</button>
     </div>
@@ -158,10 +238,10 @@ export function GenesisScriptUpdatePanel({ snapshot, actions, disabled, initialS
               else entries[key.key] = value === 'new' ? null : value;
               setRequest({ ...request, [key.type]: entries, selected: undefined }); scenePreviewStore.clear();
             }}>
-            <option value="">保留，待指定</option><option value="new">新增</option>
+            <option value="">保留，待指定</option>{!scoped && <option value="new">新增</option>}
             {options.map(item => <option value={item.id} key={item.id}>{item.label}</option>)}
           </select>}
-          {removalId && (row.status === 'remove-candidate' || row.status === 'remove') && <label><input type="checkbox"
+          {!scoped && removalId && (row.status === 'remove-candidate' || row.status === 'remove') && <label><input type="checkbox"
             checked={request.removals?.includes(removalId) ?? false} disabled={busy}
             onChange={event => {
               setRequest({ ...request, selected: undefined, removals: event.target.checked
@@ -176,6 +256,12 @@ export function GenesisScriptUpdatePanel({ snapshot, actions, disabled, initialS
               if (event.target.checked) keys.add(selectedKey); else keys.delete(selectedKey);
               setRequest({ ...request, selected: [...keys] }); scenePreviewStore.clear();
             }} />更新此项</label>}
+          {scoped && row.kind === 'performance' && row.targetId && scope?.shotIds && scope.layerIds && scope.dialogueIds &&
+            scope.properties && scope.window && (row.status === 'conflict' || scope.overwritePerformanceIds?.includes(row.targetId)) &&
+            <label><input type="checkbox" disabled={busy} checked={scope.overwritePerformanceIds?.includes(row.targetId) ?? false}
+              onChange={event => setScope({ ...scope, overwritePerformanceIds: event.target.checked
+                ? [...(scope.overwritePerformanceIds ?? []), row.targetId!]
+                : scope.overwritePerformanceIds?.filter(id => id !== row.targetId) })} />仅对此项授权尝试覆盖手工表演</label>}
           {row.shotId && canApply(row) && row.status !== 'remove' && <button type="button" onClick={() => previewShot(row)}
             disabled={stale || disabled}>查看画面</button>}
         </li>;

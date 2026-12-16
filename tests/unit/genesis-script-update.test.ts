@@ -1,3 +1,4 @@
+import { withdrawScriptRework } from '../../src/domain/scene/scriptReworkWithdrawal';
 import { describe, expect, it } from 'vitest';
 import { CharacterService, ProjectSchema, planScriptPerformance, type Project } from '../../src/domain';
 import {
@@ -313,4 +314,46 @@ it('does not replay relative preview positions over an already authored Shot', (
   expect(plan.rows).toContainEqual(expect.objectContaining({ kind: 'performance', status: 'conflict',
     details: [expect.stringContaining('不会用剧本预览位置覆盖')] }));
   expect(plan.project.shots[0]!.timelineEvents).toEqual(project.shots[0]!.timelineEvents);
+});
+
+describe('scoped script rework', () => {
+  it('changes only the selected reaction, rejects stale edits and withdraws safely after reopen', () => {
+    const script = one.replace('2｜淡出', '1｜淡出｜偏移=+0ms｜时长=200ms\n2｜淡出');
+    const { project, source } = seed(script);
+    const shot = project.shots[0]!;
+    const base = source.shots[0]!;
+    const [first, last] = shot.timelineEvents;
+    const operationId = crypto.randomUUID();
+    const desired = fresh(project, script.replace('时长=200ms', '时长=300ms')
+      .replace('请进。', '不要改这句对白。').replace('+200ms｜时长=400ms', '+240ms｜时长=420ms'), { 1: 600, 2: 700 });
+    const request = { sourceId: source.id, blocks: { 1: shot.id },
+      dialogues: { 1: base.dialogues[0]!.dialogueId, 2: base.dialogues[1]!.dialogueId },
+      performances: Object.fromEntries(desired.performances.map((row, index) => [row.directiveId, base.performances[index]!.id])),
+      scope: { shotIds: [shot.id], layerIds: [last!.layerId], dialogueIds: [base.dialogues[1]!.dialogueId],
+        properties: ['opacity'], window: { startMs: 700, endMs: 1400 }, operationId } };
+    const preview = planGenesisScriptUpdate(project, desired, request);
+    expect(preview.rows.map(row => row.status)).toContain('retained');
+    expect(preview.receiptId).toEqual(operationId);
+    expect(preview.project.shots[0]?.dialogues).toEqual(shot.dialogues);
+    expect(preview.project.shots[0]?.timelineEvents).toEqual([first,
+      { ...last, startMs: last!.startMs + 40, endMs: last!.endMs + 60 }]);
+    const manualEdit = (value: Project, eventId = last!.id) => ProjectSchema.parse({ ...value, shots: value.shots.map(row => row.id !== shot.id ? row :
+      { ...row, timelineEvents: row.timelineEvents.map(event => event.id === eventId
+        ? { ...event, endMs: event.endMs + 100 } : event) }) });
+    expect(() => applyGenesisScriptUpdate(manualEdit(project), preview)).toThrow(/重新预览/);
+    const manuallyEdited = manualEdit(project);
+    const conflict = planGenesisScriptUpdate(manuallyEdited, desired, request);
+    expect(conflict.changed).toBe(false);
+    expect(conflict.rows).toContainEqual(expect.objectContaining({ status: 'conflict', targetId: base.performances[1]!.id }));
+    const opened = ProjectSchema.parse(JSON.parse(JSON.stringify(applyGenesisScriptUpdate(project, preview))));
+    expect(planGenesisScriptUpdate(opened, desired, request)).toMatchObject({ replayed: true, changed: false, receiptId: operationId });
+    const withManualChange = manualEdit(opened, first!.id);
+    const reversed = withdrawScriptRework(withManualChange, source.id, operationId);
+    expect(reversed).toMatchObject({ applied: 3, conflicts: [] });
+    expect(reversed.project.shots[0]?.timelineEvents).toEqual([{ ...first, endMs: first!.endMs + 100 }, last]);
+    const sameEventChanged = manualEdit(opened);
+    expect(withdrawScriptRework(sameEventChanged, source.id, operationId)).toMatchObject({ project: sameEventChanged,
+      applied: 0, conflicts: expect.arrayContaining([expect.any(Array)]) });
+    expect(withdrawScriptRework(reversed.project, source.id, operationId).project).toBe(reversed.project);
+  });
 });

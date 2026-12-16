@@ -1,3 +1,4 @@
+import { withdrawScriptRework } from '../../domain/scene/scriptReworkWithdrawal';
 import { BUILTIN_DIRECTOR_STYLES, saveDirectorStyle } from '../../domain/scene/director-style-pass';
 import { extractEnsembleRecipe, planEnsembleExtraction } from '../../domain/actions/extract-ensemble-recipe';
 import { applyEnsembleRecipe } from '../../domain/actions/ensemble-recipe';
@@ -604,6 +605,20 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         return { project: result.project, value: { animationId: result.animationId, frameOrdinal: result.authoredFrameOrdinal, nodePath: result.nodePath } };
       }, '绘制原生轮廓');
       return outcome(current.revision, { command: command.name, ...changed.value });
+    }
+    if (command.name === 'script.rework.list') {
+      const source = current.project.genesisScriptSources?.find(row => row.id === command.sourceId);
+      if (!source) throw new Error('没有找到此剧本。');
+      return outcome(current.revision, { receipts: source.reworkReceipts?.map(row => ({
+        id: row.id, scope: row.scope, shotIds: row.changedShotIds,
+        remainingChanges: row.changes.length - (row.reverted?.length ?? 0),
+      })) ?? [] });
+    }
+    if (command.name === 'script.rework.withdraw.preview' || command.name === 'script.rework.withdraw') {
+      const { project, applied, conflicts } = withdrawScriptRework(current.project, command.sourceId, command.receiptId);
+      if (command.name === 'script.rework.withdraw' && applied > 0)
+        editorProjectStore.editProject(() => project, '撤回局部剧本返工');
+      return outcome(current.revision, { receiptId: command.receiptId, reversibleChanges: applied, conflicts });
     }
     if (command.name === 'script.style.list')
       return outcome(current.revision, { styles: [...BUILTIN_DIRECTOR_STYLES, ...(current.project.directorStyles ?? [])] });

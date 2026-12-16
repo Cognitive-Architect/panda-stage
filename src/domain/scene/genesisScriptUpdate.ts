@@ -1,3 +1,5 @@
+import { rehearsalChanges } from '../services/RehearsalChanges';
+import { ScriptReworkReceiptSchema, type ScriptReworkReceipt, type ScriptReworkScope } from '../models/scriptRework';
 import { applyActionRecipe } from '../actions/action-recipe';
 import { resolveRecipeBindings } from './scriptPerformancePlanner';
 import { propertyOfType } from '../actions/createPresetEvents';
@@ -31,6 +33,7 @@ export interface GenesisScriptUpdateRequest {
   readonly selected?: readonly string[];
   /** Explicit opt-in; never estimates over an authored duration or recording. */
   readonly reestimateDialogueTiming?: boolean;
+  readonly scope?: ScriptReworkScope;
   /** Main supplies the digest of the exact input for replay-safe explicit adds. */
   readonly revisionKey?: string;
 }
@@ -58,6 +61,8 @@ export interface GenesisScriptUpdatePlan {
   readonly changedShotIds: readonly string[];
   readonly changed: boolean;
   readonly hasIssues: boolean;
+  readonly receiptId?: string;
+  readonly replayed?: boolean;
 }
 
 const dialogues = new DialogueService();
@@ -132,6 +137,11 @@ function replaceStagedBackground(project: Project, scratch: Project, target: Sho
 
 function performanceIntent(plan: ScriptPerformancePlan, row: PlannedPerformanceRow, dialogueId: string | null): string {
   const parsed = plan.parsed.performances.find(item => item.directiveId === row.directiveId);
+  if (!parsed && row.directiveId.startsWith('director:')) {
+    const shot = plan.candidateProject?.shots.find(item => item.id === row.shotId);
+    return snapshot([dialogueId, row.action, row.property, shot?.direction?.style, row.startMs,
+      row.endMs, ...(shot?.timelineEvents.filter(event => row.eventIds.includes(event.id)).map(({ id: _id, layerId: _layer, ...event }) => event) ?? [])]);
+  }
   const overrides = plan.overrides.recipeBindingsByDirectiveId?.[row.directiveId];
   const bindings = parsed?.recipeBindings ? { ...overrides, ...parsed.recipeBindings } : overrides;
   return snapshot([dialogueId, parsed?.action, parsed?.anchor, parsed?.offsetMs, parsed?.durationMs,
@@ -401,12 +411,22 @@ function applyScriptCamera(project: Project, shot: Shot, original: Shot,
 export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerformancePlan,
   request: GenesisScriptUpdateRequest): GenesisScriptUpdatePlan {
   const source = project.genesisScriptSources?.find(item => item.id === request.sourceId);
+  const scope = request.scope;
+  const properties = new Set(scope?.properties ?? []);
+  const inList = (list: readonly string[] | undefined, id: string | null | undefined) => !list || !!id && list.includes(id);
+  const within = (start: number | null | undefined, end: number | null | undefined) =>
+    !scope?.window || start != null && end != null && start >= scope.window.startMs && end <= scope.window.endMs;
+  const includesProperty = (property: string) => !properties.size || properties.has(property);
+  const operationKey = scope ? scope.operationId ?? snapshot([request.revisionKey ?? fresh.rawInput, scope,
+    request.blocks, request.dialogues, request.performances, request.selected]) : undefined;
+  let receiptId: string | undefined;
+  let replayed = false;
   const rows: GenesisScriptUpdateRow[] = [];
   const createdShotIds: string[] = [];
   const changedShotIds = new Set<string>();
   const result = (next: Project): GenesisScriptUpdatePlan => ({
     baseProject: project, project: next, sourceId: request.sourceId, rows, createdShotIds,
-    changedShotIds: [...changedShotIds], changed: next !== project,
+    changedShotIds: [...changedShotIds], changed: next !== project, ...(receiptId ? { receiptId } : {}), ...(replayed ? { replayed: true } : {}),
     hasIssues: rows.some(row => row.status === 'conflict' || row.status === 'ambiguous' ||
       ((row.status === 'update' || row.status === 'add') && !!row.details?.length)),
   });
@@ -414,6 +434,10 @@ export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerforman
     rows.push({ key: 'source', kind: 'shot', status: 'conflict', label: '剧本来源', shotId: null, targetId: null,
       details: ['找不到本工程的已生成来源；不会自动接管已有作品。'] });
     return result(project);
+  }
+  if (operationKey) {
+    const prior = source.reworkReceipts?.find(receipt => receipt.operationKey === operationKey);
+    if (prior) { receiptId = prior.id; replayed = true; return result(project); }
   }
   if (!fresh.blocks.length && fresh.parsed.sceneParseIssues.length) {
     rows.push({ key: 'script', kind: 'shot', status: 'conflict', label: '解析剧本', shotId: null, targetId: null,
@@ -469,7 +493,7 @@ export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerforman
       continue;
     }
     if (found === null) {
-      if (selected && !selected.has(key)) {
+      if (scope || selected && !selected.has(key)) {
         rows.push({ key, kind: 'shot', label, status: 'retained', shotId: null, targetId: null });
         continue;
       }
@@ -508,15 +532,23 @@ export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerforman
       continue;
     }
     claimed.add(found);
+    if (scope && !inList(scope.shotIds, found)) {
+      rows.push({ key, kind: 'shot', label, status: 'retained', shotId: found, targetId: found, details: ['镜头在返工范围之外。'] });
+      continue;
+    }
     if (replay) {
       rows.push({ key, kind: 'shot', label, status: 'noop', shotId: found, targetId: found });
       continue;
     }
     const live = shotAt(next, found)!;
+    if (next.shotFinals?.some(final => final.shotId === found) || scope && live.sharedSceneLink) {
+      rows.push({ key, kind: 'shot', label, status: 'conflict', shotId: found, targetId: found, details: ['镜头已定稿或关联共享布景，保持现状。'] });
+      continue;
+    }
     const cleanShot = shotSource.snapshot === snapshot(live);
     const shotIssues: string[] = [];
     let shotStatus: GenesisScriptUpdateStatus = 'noop';
-    const applyShot = !selected || selected.has(key);
+    const applyShot = !scope && (!selected || selected.has(key));
     const desiredName = fresh.overrides.scene?.[block.scene.blockIndex]?.shotName ?? label;
     if (desiredName !== shotSource.scriptName) {
       const nameStatus = classify(shotSource.name, live.name, desiredName);
@@ -599,7 +631,7 @@ export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerforman
       }
       const currentShot = shotAt(next, found)!;
       if (lineId === null) {
-        if (selected && !selected.has(rowKey)) {
+        if (scope || selected && !selected.has(rowKey)) {
           rows.push({ key: rowKey, kind: 'dialogue', label: lineLabel, status: 'retained', shotId: found, targetId: null });
           continue;
         }
@@ -648,7 +680,17 @@ export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerforman
         ? classify({ startMs: baseline.startMs, endMs: baseline.endMs }, timing(actual), incomingTime)
         : 'noop'];
       const issues: string[] = [];
-      const allowed = !selected || selected.has(rowKey);
+      const inDialogueScope = !scope || includesProperty('dialogue') &&
+        inList(scope.layerIds, actual.speakerLayerId) && inList(scope.dialogueIds, lineId) &&
+        within(actual.startMs, actual.endMs) && (!timingRequested || within(incomingTime.startMs, incomingTime.endMs));
+      const lockedSpeaker = scope && currentShot.layers.some(layer => layer.id === actual.speakerLayerId && layer.locked);
+      const allowed = inDialogueScope && !lockedSpeaker && (!selected || selected.has(rowKey));
+      if (lockedSpeaker) issues.push('角色图层已锁定，保留原对白。');
+      if (!inDialogueScope) {
+        rows.push({ key: rowKey, kind: 'dialogue', label: lineLabel, shotId: found, targetId: lineId,
+          status: 'retained', timing: timing(actual), details: ['对白或属性在返工范围之外。'] });
+        continue;
+      }
       if (statuses[0] === 'conflict') issues.push('对白文字也被手改，保留原文。');
       if (statuses[1] === 'conflict') issues.push('对白时间也被手改，保留当前时间。');
       let speakerUpdate: ReturnType<typeof sourceSpeaker> | undefined;
@@ -658,7 +700,7 @@ export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerforman
           speakerLayerId: baseline.speakerLayerId }, speaker(actual), target);
         statuses.push(status);
         if (status === 'update') {
-          if (actual.audioClipId || actual.preparedAudio) issues.push('更换说话人会影响已选配音，保留当前说话人和配音。');
+          if (scope || actual.audioClipId || actual.preparedAudio) issues.push('更换说话人会影响已选配音，保留当前说话人和配音。');
           else speakerUpdate = target;
         } else if (status === 'conflict') issues.push('说话对象也被手动修改，保留当前绑定。');
       } catch (error) { issues.push(errorText(error)); }
@@ -680,7 +722,8 @@ export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerforman
           applied = true;
         } catch (error) { issues.push(errorText(error)); }
       }
-      if (allowed && statuses[1] === 'update') {
+      if (scope && statuses[1] === 'update') issues.push('局部返工不移动对白时段或其关联轨道；请单独确认对白重定时。');
+      if (!scope && allowed && statuses[1] === 'update') {
         try {
           const wouldRetimeRecording = actual.audioClipId &&
             (actual.audioDurationMode !== 'manual' || actual.startMs !== incomingTime.startMs);
@@ -742,6 +785,19 @@ export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerforman
       const currentTarget = shotAt(next, found)!;
       const mappedTarget = row.cameraKeyTimes?.length ? null : resolveMappedLayer(temporary, currentTarget, shotSource, row.layerId);
       const stableTarget = mappedTarget !== undefined && mappedTarget === baseRow?.layerId;
+      if (scope) {
+        const existingEvents = currentTarget.timelineEvents.filter(event => baseRow?.events.some(saved => saved.id === event.id));
+        const anchors = (currentTarget.dialogueAnchors ?? []).filter(anchor => baseRow?.anchors?.some(saved => saved.id === anchor.id));
+        const rangeFits = existingEvents.every(event => within(event.startMs, event.endMs)) &&
+          (!scope.window || existingEvents.length > 0 || anchors.length > 0 && within(row.startMs, row.endMs));
+        if (!baseRow || !inList(scope.layerIds, mappedTarget) || !inList(scope.dialogueIds, lineId) || !rangeFits ||
+          !includesProperty(row.property ?? 'other') ||
+          existingEvents.some(event => !includesProperty(propertyOfType(event.type) ?? 'other'))) {
+          addRow('retained', ['动作、角色、对白、时段或属性在授权返工范围之外。']);
+          continue;
+        }
+      }
+      const overwrite = !!(scope?.overwritePerformanceIds?.includes(baseRow?.id ?? '') && stableTarget);
       if (directive?.positionReference) {
         if (selected && !selected.has(rowKey)) { addRow('retained'); continue; }
         addRow('conflict', ['不会用剧本预览位置覆盖存量镜头的相对走位；请在时间轴检查当前参照对象后调整。']);
@@ -769,6 +825,7 @@ export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerforman
         const delta = currentLine && temporaryLine
           ? edge === 'end' ? currentLine.endMs - temporaryLine.endMs : currentLine.startMs - temporaryLine.startMs : 0;
         if (row.cameraKeyTimes?.length) {
+          if (scope) throw new Error('局部表演返工保留既有运镜；运镜须单独确认。');
           if (!lineId) throw new Error('相机精修需要已确认的关键帧归属。');
           const changed = applyScriptCamera(next, current, original, row, baseRow, row.startMs! + delta,
             edge, lineId, directive?.cameraAmplitude);
@@ -786,6 +843,10 @@ export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerforman
         if (baseRow && row.recipeId && row.motionKeys?.length) {
           const layer = current.layers.find(item => item.id === targetLayer)!;
           if (!currentLine) throw new Error('配方关键帧精修需要已确认的关键帧归属。');
+          if (scope && (!row.motionKeys.every(key => within(key.timeMs + delta, key.timeMs + delta) &&
+            key.properties.every(includesProperty)) || !within(row.startMs === undefined ? undefined : row.startMs + delta,
+              row.endMs === undefined ? undefined : row.endMs + delta)))
+            throw new Error('生成关键帧会越出指定时段或属性，保留现状。');
           const changed = applyScriptMotion(next, current, original, fresh, row, baseRow, layer, currentLine, edge);
           const entry = performanceBaseline(fresh, shotAt(changed.project, found)!, changed.row, baseRow.id, baseRow.creationReceipt);
           if (request.revisionKey) entry.confirmationReceipt = receiptKey;
@@ -795,7 +856,7 @@ export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerforman
           continue;
         }
         if (row.motionKeyTimes?.length || row.motionKeys?.length ||
-          (baseRow && (baseRow.keyframeDriven || !cleanPerformance(original, baseRow)))) {
+          (baseRow && (baseRow.keyframeDriven || (!overwrite && !cleanPerformance(original, baseRow))))) {
           throw new Error('表演关键帧归属不足，或原动作已手改；保留当前表演，请在时间轴调整。');
         }
         const incomingIds = new Set(row.eventIds);
@@ -818,6 +879,8 @@ export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerforman
           ...event, id: replacing[index]?.id ?? event.id, layerId: targetLayer,
           startMs: event.startMs + delta, endMs: event.endMs + delta,
         }));
+        if (scope && newEvents.some(event => !within(event.startMs, event.endMs) || !includesProperty(propertyOfType(event.type) ?? 'other')))
+          throw new Error('实际生成的动作会越出选定时段或属性，未写入。');
         const other = current.timelineEvents.filter(event => !replacing.some(item => item.id === event.id));
         if (newEvents.some(event => other.some(item => item.layerId === event.layerId &&
           propertyOfType(item.type) === propertyOfType(event.type) && sameWindow(item, event)))) {
@@ -827,7 +890,9 @@ export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerforman
         const guard = validatePresetApplication(stripped, found, targetLayer, newEvents);
         if (!guard.ok) throw new Error(guard.errors.join(' '));
         const eventIds = newEvents.map(event => event.id);
-        const edited = { ...current, timelineEvents: [...other, ...newEvents],
+        const replacements = new Map(newEvents.map(event => [event.id, event]));
+        const edited = { ...current, timelineEvents: baseRow ? current.timelineEvents.map(event => replacements.get(event.id) ?? event)
+          : [...other, ...newEvents],
           dialogueAnchors: current.dialogueAnchors?.map(anchor => anchor.target.kind === 'event' && eventIds.includes(anchor.target.eventId)
             ? { ...anchor, edge } : anchor) };
         const real = { ...row, dialogueId: lineId, shotId: found, layerId: targetLayer, eventIds, anchor: edge };
@@ -883,7 +948,7 @@ export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerforman
       if (!actual) continue;
       const removeRow: GenesisScriptUpdateRow = { key: 'remove:' + actual.id, kind: 'dialogue', label: actual.text, status: 'remove-candidate',
         shotId: found, targetId: actual.id, details: ['新剧本未认领这条生成对白；默认保留。'] };
-      if (!removals.has(actual.id) || (selected && !selected.has(removeRow.key))) { rows.push(removeRow); continue; }
+      if (scope || !removals.has(actual.id) || (selected && !selected.has(removeRow.key))) { rows.push(removeRow); continue; }
       if (block.dialogues.some(draft => {
         const key = 'dialogue:' + draft.draftRowId;
         return rows.some(row => row.key === key && (row.status === 'conflict' || row.status === 'ambiguous'));
@@ -904,7 +969,7 @@ export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerforman
       const key = 'remove:' + baseline.id;
       const removeRow: GenesisScriptUpdateRow = { key, kind: 'performance', label: '未认领的已生成表演', status: 'remove-candidate',
         shotId: found, targetId: baseline.id, details: ['新剧本未认领该表演；默认保留。'] };
-      if (!removals.has(baseline.id) || (selected && !selected.has(key))) { rows.push(removeRow); continue; }
+      if (scope || !removals.has(baseline.id) || (selected && !selected.has(key))) { rows.push(removeRow); continue; }
       const currentShot = shotAt(next, found)!;
       const cameraAnchor = currentShot.dialogueAnchors?.find(item => item.target.kind === 'camera' &&
         baseline.anchors?.some(saved => saved.id === item.id));
@@ -935,7 +1000,7 @@ export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerforman
     if (!live) continue;
     const row: GenesisScriptUpdateRow = { key: 'remove:' + live.id, kind: 'shot', label: live.name, status: 'remove-candidate',
       shotId: live.id, targetId: live.id, details: ['新剧本未认领此镜头；默认保留。'] };
-    if (!removals.has(live.id) || (selected && !selected.has(row.key))) { rows.push(row); continue; }
+    if (scope || !removals.has(live.id) || (selected && !selected.has(row.key))) { rows.push(row); continue; }
     if (baseline.snapshot !== snapshot(live) || rows.some(item => item.kind === 'shot' && item.status === 'ambiguous')) {
       rows.push({ ...row, status: 'conflict', details: ['镜头含人工改动或存在未解决的镜头对应，保留作品。'] });
       continue;
@@ -948,6 +1013,25 @@ export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerforman
     } catch (error) { rows.push({ ...row, status: 'conflict', details: [errorText(error)] }); }
   }
 
+  if (scope && operationKey && next !== project) {
+    const shotIds = project.shots.filter(before => snapshot(before) !== snapshot(shotAt(next, before.id))).map(shot => shot.id);
+    const changes = rehearsalChanges(project, { ...project, shots: next.shots }, shotIds);
+    if (changes.length) {
+      const previousRows: NonNullable<ScriptReworkReceipt['previousRows']> = rows.flatMap(row => {
+        if (row.status !== 'update' || row.kind === 'shot' || !row.shotId || !row.targetId) return [];
+        const a = source.shots.find(shot => shot.shotId === row.shotId), b = nextSource.shots.find(shot => shot.shotId === row.shotId);
+        const old = row.kind === 'dialogue' ? a?.dialogues.find(entry => entry.dialogueId === row.targetId) : a?.performances.find(entry => entry.id === row.targetId);
+        const updated = row.kind === 'dialogue' ? b?.dialogues.find(entry => entry.dialogueId === row.targetId) : b?.performances.find(entry => entry.id === row.targetId);
+        return [{ shotId: row.shotId, kind: row.kind, id: row.targetId, before: old, after: updated }];
+      });
+      const receipt = ScriptReworkReceiptSchema.parse({ id: scope.operationId ?? crypto.randomUUID(), operationKey, scope,
+        changedShotIds: shotIds, changes, previousRows });
+      if (new TextEncoder().encode(JSON.stringify(receipt)).byteLength > 256_000) throw new Error('返工记录过大，请缩小选区。');
+      nextSource.reworkReceipts = [...(source.reworkReceipts ?? []).slice(-23), receipt];
+      receiptId = receipt.id;
+    }
+  }
+  if (scope && next === project) return result(project);
   const changedProvenance = snapshot(source) !== snapshot(nextSource);
   if (changedProvenance || next !== project) {
     next = ProjectSchema.parse({ ...next, updatedAt: new Date().toISOString(),

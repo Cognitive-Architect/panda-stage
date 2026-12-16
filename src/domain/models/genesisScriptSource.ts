@@ -1,3 +1,4 @@
+import { ScriptReworkReceiptSchema } from './scriptRework';
 import { ScriptDirectionSchema } from './directorStyle';
 import { z } from 'zod';
 import { IdSchema } from './common';
@@ -52,6 +53,7 @@ export const GenesisScriptSourceSchema = z.object({
   name: z.string(),
   lastOperationId: IdSchema.optional(),
   direction: ScriptDirectionSchema.optional(),
+  reworkReceipts: z.array(ScriptReworkReceiptSchema).max(24).optional(),
   speechPace: z.number().min(0.5).max(2).optional(),
   shots: z.array(ScriptShotBaselineSchema),
 }).strict();
@@ -60,3 +62,5 @@ export type GenesisScriptSource = z.infer<typeof GenesisScriptSourceSchema>;
 export type GenesisScriptShotBaseline = z.infer<typeof ScriptShotBaselineSchema>;
 export type GenesisScriptDialogueBaseline = z.infer<typeof ScriptDialogueBaselineSchema>;
 export type GenesisScriptPerformanceBaseline = z.infer<typeof ScriptPerformanceBaselineSchema>;
+
+export { ScriptDialogueBaselineSchema, ScriptPerformanceBaselineSchema };

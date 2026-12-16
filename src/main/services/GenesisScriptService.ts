@@ -193,7 +193,7 @@ export class GenesisScriptService {
       }
       const token = randomUUID();
       const update = request.update ? planGenesisScriptUpdate(request.project, plan, {
-        ...request.update, revisionKey: createHash('sha256').update(request.script).digest('hex'),
+        ...request.update, revisionKey: createHash('sha256').update(request.direction ? JSON.stringify([request.script, request.direction]) : request.script).digest('hex'),
       }) : undefined;
       this.plans.set(token, { request, plan, arts, update, sharedBackgroundShotIds });
       // Bound the ephemeral in-memory candidates; never evict a save being
@@ -204,9 +204,9 @@ export class GenesisScriptService {
       }
       if (!update) return { ok: true, token, plan, ...(sharedBackgroundShotIds && request.sharedBackground
         ? { sharedBackground: { name: request.sharedBackground.name, shotIds: sharedBackgroundShotIds } } : {}) };
-      const { rows, createdShotIds, changedShotIds, sourceId, changed, hasIssues } = update;
+      const { rows, createdShotIds, changedShotIds, sourceId, changed, hasIssues, receiptId, replayed } = update;
       return { ok: true, token, plan: { ...plan, candidateProject: update.project },
-        update: { rows, createdShotIds, changedShotIds, sourceId, changed, hasIssues } };
+        update: { rows, createdShotIds, changedShotIds, sourceId, changed, hasIssues, receiptId, replayed } };
     } catch (error) {
       return { ok: false, message: error instanceof Error ? error.message : '无法解析剧本。' };
     }
@@ -252,7 +252,8 @@ export class GenesisScriptService {
         !snapshotsEqual(active.project, request.project)) return { ok: false, message: '工程已变化，请重新预览。' };
       if (update.hasIssues && !request.allowPartialConfirm) return { ok: false, message: '没有可确认的差异，请先选择要更新或保留的内容。' };
       return { ok: true, operationId: request.token, updateSourceId: update.sourceId, changed: false,
-        firstShotId, createdShotIds, changedShotIds: [], savedRevision: request.baseRevision, project: request.project, performanceLinks: [] };
+        firstShotId, createdShotIds, changedShotIds: [], ...(update.receiptId ? { receiptId: update.receiptId } : {}),
+        ...(update.replayed ? { replayed: true as const } : {}), savedRevision: request.baseRevision, project: request.project, performanceLinks: [] };
     }
     if (!request.checkOnly && (update?.hasIssues ?? prepared.plan.hasIssues) && !request.allowPartialConfirm) {
       return { ok: false, message: '请修正行级问题，或明确确认仅生成合法内容。' };
@@ -269,7 +270,8 @@ export class GenesisScriptService {
           ? project.genesisScriptSources?.some(item => item.id === update.sourceId && item.lastOperationId === request.token) === true
           : createdShotIds.every(id => project.shots.some(shot => shot.id === id)),
         success: project => ({ ok: true as const, operationId: request.token, firstShotId, createdShotIds,
-          ...(update ? { updateSourceId: update.sourceId, changedShotIds: [...update.changedShotIds] } : {}),
+          ...(update ? { updateSourceId: update.sourceId, changedShotIds: [...update.changedShotIds],
+            ...(update.receiptId ? { receiptId: update.receiptId } : {}) } : {}),
           savedRevision: request.baseRevision + 1, project,
           performanceLinks: (update ? [] : prepared.plan.performances).flatMap(row =>
             row.status === 'ready' && row.shotId && row.dialogueId ? [{
@@ -331,7 +333,13 @@ export class GenesisScriptService {
           const materialized = new Map(createdShots.map(shot => [shot.id, remapStagedImageReferences(shot, assetIds)]));
           const savedShots = update ? authored.shots.map(shot => materialized.get(shot.id) ?? shot)
             : [...project.shots, ...materialized.values()];
+          const savedShotIds = new Set(savedShots.map(shot => shot.id));
+          const candidateTakes = (authored.shotTakes ?? []).filter(set => savedShotIds.has(set.shotId) && shotIds.has(set.shotId));
+          const stagedTakeIds = new Set(candidateTakes.map(set => set.shotId));
+          const shotTakes = [...(project.shotTakes ?? []).filter(set => savedShotIds.has(set.shotId) && !stagedTakeIds.has(set.shotId)),
+            ...candidateTakes.map(set => remapStagedImageReferences(set, assetIds))];
           let next = ProjectSchema.parse({ ...project,
+            ...(shotTakes.length || project.shotTakes ? { shotTakes } : {}),
             assets: project.assets.map(asset => newAssets.get(asset.id) ?? asset),
             characters: [...project.characters, ...newActors.map(actor => remapStagedImageReferences(actor, assetIds))],
             shots: savedShots,

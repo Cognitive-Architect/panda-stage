@@ -89,7 +89,7 @@ async function executeGenesisScript(
     if (planned && !planned.ok) return fail('COMMAND_FAILED', planned.message);
     if (command.name === 'script.plan' && planned?.ok) {
       const candidate = planned.plan.candidateProject;
-      const first = planned.plan.createdShotIds[0];
+      const first = planned.update?.changedShotIds[0] ?? planned.plan.createdShotIds[0];
       const previewed = command.previewCandidate && candidate && first ? actions.preview(candidate, first) : false;
       return { ok: true, data: { command: command.name, planToken: planned.token, previewed,
         ...(planned.sharedBackground ? { sharedBackground: planned.sharedBackground } : {}),
@@ -124,6 +124,7 @@ async function executeGenesisScript(
       return { ok: true, data: { command: command.name, ...(request.productionSlotAliases ? { slotAliases } : {}), ...(sharedSceneIds.length ? { sharedSceneIds } : {}),
         ...(planned?.ok ? planned.update ? { update: planned.update } : summarizeScriptPlan(planned.plan, command.includeBindings ? before.project : undefined) : {}),
         firstShotId: result.firstShotId, createdShotIds: result.createdShotIds,
+        ...(result.receiptId ? { receiptId: result.receiptId } : {}), ...(result.replayed ? { replayed: true } : {}),
         ...(result.changedShotIds ? { changedShotIds: result.changedShotIds } : {}), changed: result.changed !== false, revision: result.savedRevision, dirty: result.changed === false ? before.dirty : false } };
     };
     const token = existing ?? (planned?.ok ? planned.token : '');

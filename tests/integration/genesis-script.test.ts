@@ -1172,3 +1172,17 @@ it('binds dependent production slots by committed IDs and delivers a native copy
     });
   } finally { close(); editor.clear(); }
 });
+
+it('commits an alternate director take through Main, with materialized images after reopen', async () => {
+  const { root, projects, scripts, capture } = await harness();
+  const before = capture();
+  const planned = scripts.plan({ ...before, script: TWO_SHOTS,
+    direction: { styleId: 'exaggerated', alternateStyleId: 'restrained', keepTake: true } });
+  if (!planned.ok) throw new Error(planned.message);
+  expect(planned.plan.candidateProject?.shotTakes).toHaveLength(2);
+  const saved = await scripts.commit({ ...before, token: planned.token, allowPartialConfirm: true });
+  if (!saved.ok) throw new Error(saved.message);
+  const reopened = (await projects.openReadOnly(root)).project;
+  expect(reopened.shotTakes?.map(set => set.shotId)).toEqual(saved.createdShotIds);
+  expect(reopened.shotTakes).toEqual(saved.project.shotTakes);
+});

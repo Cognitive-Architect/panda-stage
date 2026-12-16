@@ -1,3 +1,4 @@
+import { ScriptReworkScopeSchema } from '../domain/models/scriptRework';
 import { ScriptDirectionSchema } from '../domain/models/directorStyle';
 import { z } from 'zod';
 import { ProjectSchema } from '../domain/models/project';
@@ -16,6 +17,7 @@ export const GenesisScriptUpdateRequestSchema = z.strictObject({
   removals: z.array(Id).max(1024).optional(),
   selected: z.array(RowId).max(4000).optional(),
   reestimateDialogueTiming: z.boolean().optional(),
+  scope: ScriptReworkScopeSchema.optional(),
 });
 export type GenesisScriptUpdateSelection = z.infer<typeof GenesisScriptUpdateRequestSchema>;
 const Name = z.string().max(160);
@@ -110,7 +112,7 @@ const ReadonlyScriptPlan = z.custom<ScriptPerformancePlan>(value =>
   value !== null && typeof value === 'object' && 'candidateProject' in value &&
   'parsed' in value && 'blocks' in value && Array.isArray(value.blocks));
 export type GenesisScriptUpdatePreview = Pick<GenesisScriptUpdatePlan,
-  'rows' | 'createdShotIds' | 'changedShotIds' | 'sourceId' | 'changed' | 'hasIssues'>;
+  'rows' | 'createdShotIds' | 'changedShotIds' | 'sourceId' | 'changed' | 'hasIssues' | 'receiptId' | 'replayed'>;
 const ReadonlyUpdate = z.custom<GenesisScriptUpdatePreview>(value =>
   value !== null && typeof value === 'object' && 'rows' in value && Array.isArray(value.rows));
 export const GenesisScriptPlanResponseSchema = z.discriminatedUnion('ok', [
@@ -134,6 +136,7 @@ const PerformanceLink = z.object({
 export const GenesisScriptCommitResponseSchema = z.discriminatedUnion('ok', [
   Failure, z.object({ ok: z.literal(true), operationId: Id, firstShotId: Id, createdShotIds: z.array(Id),
     updateSourceId: Id.optional(), changed: z.literal(false).optional(), changedShotIds: z.array(Id).optional(),
+    receiptId: Id.optional(), replayed: z.literal(true).optional(),
     savedRevision: z.number().int().nonnegative(), project: ProjectSchema, performanceLinks: z.array(PerformanceLink) }).strict(),
 ]);
 
