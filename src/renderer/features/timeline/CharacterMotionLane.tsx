@@ -27,6 +27,7 @@ import {
   CharacterBoneService,
   CharacterMotionService,
   characterMotionValues,
+  pasteCharacterActionInstancePose,
   characterNodeCompositeKeyEasing,
   characterNodeCompositeKeyTimes,
   CharacterNodeMotionService,
@@ -525,6 +526,7 @@ export function CharacterMotionLane({
   const instanceId = editorProjectStore.getProjectInstanceId();
   const nodeId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedCharacterNodeId);
   const selectedBoneId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedBoneId);
+  const selectedActionEventId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedCharacterActionId);
   const partId = adaptivePartIdForNodeId(nodeId);
   const revealNonce = useSyncExternalStore(
     timelineUiStore.subscribe,
@@ -560,11 +562,12 @@ export function CharacterMotionLane({
    * gestures store their own captured identity and are only valid while this
    * still resolves to the very same event/action/layer.
    */
+  const actionEventId = selectedActionEventId ?? selectedKey?.instance?.eventId ?? undefined;
   const instanceEdit = layer && laneMode === 'v1'
     ? resolveCharacterActionInstanceEditForInput(project, {
         shotId: shot.id,
         layerId: layer.id,
-        timeMs: currentTimeMs,
+        timeMs: currentTimeMs, eventId: actionEventId,
       })
     : undefined;
   /** #1507 G1: track the displayed copy (and its loop cycle) or clear the selection. */
@@ -1145,13 +1148,11 @@ export function CharacterMotionLane({
     if (!activeTarget || singleSelectedKeyTime === null) return;
     try {
       setError(null);
-      const pose = activeTargetAdapter.readPose(
-        project,
-        shot.id,
-        layer.id,
-        activeTarget,
-        singleSelectedKeyTime,
-      );
+      const sourceEdit = instanceSelectionActive ? resolveSelectionInstanceEdit(project) : undefined;
+      const pose = sourceEdit ? characterMotionValues(project, {
+        shotId: shot.id, layerId: layer.id, partId: activeTarget, timeMs: currentTimeMs,
+        autoKey: true, actionEdit: sourceEdit,
+      }) : activeTargetAdapter.readPose(project, shot.id, layer.id, activeTarget, singleSelectedKeyTime);
       setClipboard({ scope: clipboardScope, pose });
     } catch (operationError) {
       setError(errorText(operationError));
@@ -1184,7 +1185,9 @@ export function CharacterMotionLane({
         snapshot,
         instanceId,
         activeTargetAdapter.undoLabels.paste,
-        (project) => activeTargetAdapter.pastePose(project, {
+        (project) => sourceClipboardEdit
+          ? pasteCharacterActionInstancePose(project, sourceClipboardEdit, activeTarget, clipboard.pose)
+          : activeTargetAdapter.pastePose(project, {
           shotId: shot.id,
           layerId: layer.id,
           targetId: activeTarget,
@@ -1197,7 +1200,7 @@ export function CharacterMotionLane({
         ? resolveCharacterActionInstanceEditForInput(next, {
             shotId: shot.id,
             layerId: layer.id,
-            timeMs: currentTimeMs,
+            timeMs: currentTimeMs, eventId: instanceEdit.event.id,
           })
         : undefined;
       setSelectedKey(pastedEdit
@@ -1240,6 +1243,7 @@ export function CharacterMotionLane({
       actionEdit: {
         eventId: identity.eventId,
         actionId: identity.actionId,
+        loopIndex: identity.loopIndex,
         localTimeMs: sourceFrameTimeMs,
         sourceTimeMs: sourceFrameTimeMs,
       },
@@ -1587,6 +1591,7 @@ export function CharacterMotionLane({
                   actionEdit: {
                     eventId: capturedIdentity.eventId,
                     actionId: capturedIdentity.actionId,
+                    loopIndex: capturedIdentity.loopIndex,
                     localTimeMs: anchorSourceFrameTimeMs ?? 0,
                     sourceTimeMs: anchorSourceFrameTimeMs,
                   },

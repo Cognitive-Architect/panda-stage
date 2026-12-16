@@ -824,6 +824,30 @@ describe('Expansion #1772 ordinary Part action blend', () => {
   });
 });
 
+it('addresses a selected private source in the second overlapping segment and rejects a stale loop or action', () => {
+  const rig = sourceRig();
+  const base = placeEvents(rig.project, rig, { startMs: 0, endMs: 2500 });
+  const overlapped = upsertCharacterActionEvent(base, IDS.shot, rig.layerA, {
+    actionId: ACTION_ID, startMs: 0, endMs: 2500,
+  }, () => EVENT_A2);
+  const address = { shotId: IDS.shot, layerId: rig.layerA, eventId: EVENT_A2 };
+  const copy = duplicateCharacterActionForInstance(overlapped, address, () => COPY_ID).project;
+  const loop = setCharacterActionEventLoop(copy, address, true);
+  const target = { shotId: IDS.shot, layerId: rig.layerA, timeMs: 1250, actionEdit: {
+    eventId: EVENT_A2, actionId: COPY_ID, localTimeMs: 250, sourceTimeMs: 250, loopIndex: 1,
+  } };
+  const resolved = resolveCharacterActionInstanceEditForInput(loop, target)!;
+  expect(resolved.event.id).toBe(EVENT_A2);
+  expect(resolved.loopIndex).toBe(1);
+  expect(resolveCharacterActionInstanceEditForInput(loop, { ...target, actionEdit: { ...target.actionEdit, loopIndex: 0 } })).toBeUndefined();
+  const written = writeCharacterActionInstanceValues(loop, resolved, rig.armId, { 'transform.rotationDeg': 65 });
+  expect(layeredAction(written, rig.characterId, COPY_ID).tracks[0]!.keys).toContainEqual(expect.objectContaining({ timeMs: 250, value: 65 }));
+  expect(layeredAction(written, rig.characterId, ACTION_ID)).toEqual(layeredAction(base, rig.characterId, ACTION_ID));
+  expect(actionEvent(written, EVENT_A)).toEqual(actionEvent(base, EVENT_A));
+  const reattached = revertCharacterActionForInstance(written, address);
+  expect(resolveCharacterActionInstanceEditForInput(reattached, target)).toBeUndefined();
+});
+
 it('does not give a masked action the head anchor or expose a false channel driver', () => {
   const rig = sourceRig({ withFaceBinding: true });
   const original = layeredAction(rig.project, rig.characterId, ACTION_ID);

@@ -74,6 +74,8 @@ export interface CharacterActionInstanceEdit {
    * alone cannot distinguish them.
    */
   eventId?: string;
+  /** Explicit repetition captured by a source-key selection. */
+  loopIndex?: number;
   /**
    * Historically `shotTimeMs - event.startMs`, matching the evaluated
    * layered-action time. Since #1492 this is the action SOURCE clock; the
@@ -345,6 +347,7 @@ export function resolveCharacterActionInstanceEditForInput(
     shotId: string;
     layerId: string;
     timeMs: number;
+    eventId?: string;
     actionEdit?: CharacterActionInstanceEdit;
   },
 ): ResolvedCharacterActionInstanceEdit | undefined {
@@ -356,10 +359,13 @@ export function resolveCharacterActionInstanceEditForInput(
     (candidate) => candidate.id === characterId,
   );
   if (character?.mode !== 'adaptive-parts') return undefined;
+  const wantedEventId = input.actionEdit?.eventId ?? input.eventId;
   const event = shot.timelineEvents.find(
     (candidate): candidate is CharacterActionEvent =>
       candidate.type === 'character-action' &&
       candidate.layerId === layer.id &&
+      (wantedEventId === undefined || candidate.id === wantedEventId) &&
+      (wantedEventId !== undefined || input.actionEdit?.actionId === undefined || candidate.actionId === input.actionEdit.actionId) &&
       candidate.startMs <= input.timeMs &&
       input.timeMs < candidate.endMs,
   );
@@ -374,6 +380,8 @@ export function resolveCharacterActionInstanceEditForInput(
     const requestedSourceTimeMs = input.actionEdit.sourceTimeMs ?? input.actionEdit.localTimeMs;
     if (!Number.isFinite(requestedSourceTimeMs) || requestedSourceTimeMs < 0) return undefined;
     const mappingResult = resolveCharacterActionSourceMapping(event, action);
+    const sample = resolveCharacterActionSourceSample(event, action, input.timeMs);
+    if (input.actionEdit.loopIndex !== undefined && sample?.loopIndex !== input.actionEdit.loopIndex) return undefined;
     const sourceFrameIndex = Math.max(0, Math.round((requestedSourceTimeMs * TIMELINE_FPS) / 1_000));
     return {
       actionId: action.id,
@@ -381,8 +389,8 @@ export function resolveCharacterActionInstanceEditForInput(
       sourceTimeMs: requestedSourceTimeMs,
       sourceFrameIndex,
       sourceFrameTimeMs: frameTimeMs(sourceFrameIndex),
-      loopIndex: 0,
-      holding: false,
+      loopIndex: sample?.loopIndex ?? 0,
+      holding: sample?.holding ?? false,
       ...(mappingResult.supported
         ? { mapping: mappingResult.mapping }
         : { sourceMappingError: mappingResult.reason }),
