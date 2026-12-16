@@ -234,7 +234,7 @@ export function registerProjectIpcHandlers(
     projectInvoke.seriesProduction,
     async (event, rawRequest: unknown) => {
       assertChannelTrustedSender(event, dependencies.getMainWindow(), projectInvoke.seriesProduction.channel);
-      const action = SeriesBatchActionSchema.parse(rawRequest);
+      const action = projectInvoke.seriesProduction.request.parse(rawRequest);
       try {
         if (!dependencies.seriesProduction) throw new Error('当前设备没有系列批量生产服务。');
         return projectInvoke.seriesProduction.response.parse({ ok: true, value: await dependencies.seriesProduction.command(action) });

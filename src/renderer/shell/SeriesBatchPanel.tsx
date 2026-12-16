@@ -10,7 +10,7 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen }: {
   onOpen: (root: string) => void;
 }) {
   const [expanded, setExpanded] = useState(false);
-  const [batchId, setBatchId] = useState(() => crypto.randomUUID());
+  const [batchId, setBatchId] = useState<string>(() => crypto.randomUUID());
   const [rows, setRows] = useState(() => Array.from({ length: 5 }, (_, i) => ({
     episodeId: crypto.randomUUID(), operationId: crypto.randomUUID(), name: `第 ${i + 1} 集`, script: '', start: i, end: i + 1,
   })));
