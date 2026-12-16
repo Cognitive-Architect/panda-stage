@@ -227,9 +227,10 @@ it('routes formal export jobs only after authenticating the live project, and po
   }) };
   const formalRequest = vi.fn(() => ({ ok: true as const, data: { status: 'running' } }));
   const inspect = vi.fn(() => ({ ok: true as const, data: { status: 'pending' } }));
+  const cache = vi.fn(async () => ({ ok: true as const, data: { projectBytes: 200 } }));
   const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, userData: dir, cliFile: cli, appVersion: '1.2.3',
     getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow,
-    exportJobs: { request: formalRequest, inspect, has: () => false, whenCopySettled: () => undefined, whenPrepared: () => undefined, whenExportSettled: async () => {} } });
+    exportJobs: { request: formalRequest, inspect, cache, has: () => false, whenCopySettled: () => undefined, whenPrepared: () => undefined, whenExportSettled: async () => {} } });
   try {
     const descriptor = path.join(dir, (await readdir(dir))[0]!);
     const run = async (command: string, params?: object) =>
@@ -246,6 +247,12 @@ it('routes formal export jobs only after authenticating the live project, and po
     expect(formalRequest).not.toHaveBeenCalled();
     expect(await run('export.prepare', params)).toMatchObject({ ok: true, data: { status: 'running' } });
     expect(formalRequest).toHaveBeenCalledWith({ name: 'export.prepare', ...params }, dir);
+    const action = { kind: 'inspect' };
+    await expect(run('export.cache', { session: { ...session, instanceId: 2 }, action }))
+      .rejects.toMatchObject({ stdout: expect.stringContaining('STALE_SESSION') });
+    expect(cache).not.toHaveBeenCalled();
+    expect(await run('export.cache', { session, action })).toMatchObject({ ok: true, data: { projectBytes: 200 } });
+    expect(cache).toHaveBeenCalledWith(action, dir, projectId);
     const dispatches = sender.send.mock.calls.length;
     expect(await run('job.status', { jobId })).toMatchObject({ ok: true, data: { status: 'pending' } });
     expect(inspect).toHaveBeenCalledWith({ name: 'job.status', jobId });
@@ -289,7 +296,8 @@ it('settles a dependent formal export and cannot start delivery after the Projec
   });
   const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, userData: dir, cliFile: cli, appVersion: '1.2.3',
     getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow, exportJobs: {
-      request: formalRequest, inspect, has: id => jobData.has(id), whenCopySettled: () => undefined,
+      request: formalRequest, inspect, cache: async () => { throw new Error('Unexpected cache request'); },
+      has: id => jobData.has(id), whenCopySettled: () => undefined,
       whenPrepared: () => Promise.resolve().then(() => { if (staleDuringPrep) revision += 1; }),
       whenExportSettled: async id => {
         if (loseExportAcknowledgement) throw Error('Original completion acknowledgement lost.');
