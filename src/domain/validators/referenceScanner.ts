@@ -111,6 +111,8 @@ function visitAssetReferences(project: Project, register: RegisterReference, onl
     if (only === undefined) sink(ids, reference);
     else if (typeof ids === 'string') {
       if (ids === only) register(only, reference);
+    } else if (ids instanceof Set) {
+      if (ids.has(only)) register(only, reference);
     } else if (ids) {
       for (const id of ids) {
         if (id !== only) continue;
@@ -129,6 +131,7 @@ function visitAssetReferences(project: Project, register: RegisterReference, onl
       });
     }
     animation.frames.forEach((frame, frameIndex) => {
+      if (frame.assetId === undefined || (only !== undefined && frame.assetId !== only)) return;
       add(frame.assetId, {
         kind: 'animation-frame',
         path: `animations[${animationIndex}].frames[${frameIndex}].assetId`,
@@ -288,12 +291,16 @@ function visitAssetReferences(project: Project, register: RegisterReference, onl
   const scanPartInstance = (
     layer: Project['shots'][number]['layers'][number], layerPath: string, label: string,
   ): void => {
-    add([
-      ...[...parkedRigVisualSources(layer)].flatMap(source => source.kind === 'image' ? [source.assetId] : []),
-      ...parkedRigRecords(layer).flatMap(record => Object.values(record.registeredPartImages ?? {})),
-    ], { kind: 'character-part-instance', path: `${layerPath}.parkedRigPerformance`, label: `${label}的待恢复部件素材` });
-    add(layerAppearanceAssetIds(layer.characterAppearance), { kind: 'character-part-instance', path: `${layerPath}.characterAppearance`,
-      label: `${label}的角色实例“${layer.name}”外观` });
+    if (layer.parkedRigPerformance || layer.parkedRigBacklog?.length) {
+      add([
+        ...[...parkedRigVisualSources(layer)].flatMap(source => source.kind === 'image' ? [source.assetId] : []),
+        ...parkedRigRecords(layer).flatMap(record => Object.values(record.registeredPartImages ?? {})),
+      ], { kind: 'character-part-instance', path: `${layerPath}.parkedRigPerformance`, label: `${label}的待恢复部件素材` });
+    }
+    if (layer.characterAppearance) {
+      add(layerAppearanceAssetIds(layer.characterAppearance), { kind: 'character-part-instance', path: `${layerPath}.characterAppearance`,
+        label: `${label}的角色实例“${layer.name}”外观` });
+    }
     for (const [partId, { visual }] of Object.entries(layer.characterPartOverrides ?? {})) {
       if (visual?.source.kind === 'image') {
         add(visual.source.assetId, {
@@ -369,7 +376,9 @@ function visitAssetReferences(project: Project, register: RegisterReference, onl
         if (bound) bound.push(dialogueIndex);
         else dialoguesByClip.set(dialogue.audioClipId, [dialogueIndex]);
       }
-      add(dialogue.preparedAudio?.assetId, {
+      const preparedAssetId = dialogue.preparedAudio?.assetId;
+      if (preparedAssetId === undefined || (only !== undefined && preparedAssetId !== only)) return;
+      add(preparedAssetId, {
         kind: 'dialogue-audio',
         path: `shots[${shotIndex}].dialogues[${dialogueIndex}].preparedAudio.assetId`,
         label: `镜头“${shot.name}”的待安排对白“${dialoguePreview(dialogue.text)}”`,
@@ -409,7 +418,6 @@ function visitAssetReferences(project: Project, register: RegisterReference, onl
       });
     });
   };
-
 
   project.shots.forEach((shot, shotIndex) => {
     if (only !== undefined) {
