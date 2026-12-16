@@ -3,6 +3,7 @@ import { evaluatePreparedShotAtTime, prepareShotCached } from '../../domain';
 import type { Project } from '../../domain/models';
 import { MAX_RAW_EXPORT_FRAME_BYTES } from '../../shared/export-types';
 import type { ExportVisualIntermediate } from './export-visual-intermediate';
+import { prepareRepeatFrame } from './export-repeat-frame';
 import type { FrozenExportInput, FrozenExportMedia } from './ExportPreparationService';
 
 export function isFrozenStill(media: FrozenExportMedia | undefined): boolean {
@@ -58,7 +59,7 @@ export class ExportVisualCache {
   }
 
   publishTo(target: ExportVisualCache): void {
-    for (const [key, bytes] of this.rasters) target.retain(key, bytes);
+    for (const [key, bytes] of this.rasters) if (!key.startsWith('local:')) target.retain(key, bytes);
   }
 }
 
@@ -130,10 +131,34 @@ export function prepareFrozenVisualReuse(
       return { startMs, key };
     }));
   }
+  const repeats = new Map<string, ReturnType<typeof prepareRepeatFrame>>();
+  if ('format' in settings && settings.format === 'mp4' &&
+      media.every(item => item.kind === 'audio' || isFrozenStill(item))) {
+    const images = Object.fromEntries(media.filter(item => item.kind === 'image').map(item => [item.assetId, item.assetId]));
+    for (const shot of shots) {
+      if (scopes.has(shot.id) || !shot.layers?.length ||
+          (!shot.dialogues?.length && (!shot.camera || shot.camera.mode === 'static') &&
+            !shot.layers.some(layer => layer.source.kind === 'character' || layer.shotMotion))) continue;
+      // Prepare only on a miss. A retained track or segment needs no evaluation.
+      repeats.set(shot.id, time => {
+        const keyFor = prepareRepeatFrame(candidate, shot, images);
+        repeats.set(shot.id, keyFor);
+        return keyFor?.(time);
+      });
+    }
+  }
   return {
     keyFor(shotId: string, timeMs: number): string | undefined {
       const ranges = scopes.get(shotId);
-      if (!ranges || !Number.isFinite(timeMs) || readRenderPath() !== renderPath) return undefined;
+      if (!Number.isFinite(timeMs) || readRenderPath() !== renderPath) return undefined;
+      if (!ranges) {
+        try { return repeats.get(shotId)?.(timeMs); }
+        catch {
+          // Let the normal renderer handle unsupported input or report errors.
+          repeats.delete(shotId);
+          return undefined;
+        }
+      }
       const t = Math.max(0, Math.round(timeMs));
       let lo = 0;
       let hi = ranges.length;
@@ -150,7 +175,7 @@ export function prepareFrozenVisualReuse(
       return durableKey ? intermediate?.get(durableKey) : undefined;
     },
     retain: (key: string, bytes: Uint8Array) => {
-      if (!key.startsWith('local:') && readRenderPath() === renderPath) pending.retain(key, bytes);
+      if (readRenderPath() === renderPath) pending.retain(key, bytes);
     },
     publish: async () => {
       pending.publishTo(published);

@@ -169,8 +169,14 @@ it('keeps fractional shot cuts and reuses unaffected RGBA segments around an int
     const first = { ...base.shots[0]!, durationMs: 1041 };
     const secondId = randomUUID();
     const character = first.layers.find(layer => layer.source.kind === 'character')!;
-    const make = (value: number) => ProjectSchema.parse({ ...base, shots: [first, {
-      ...first, id: secondId, durationMs: 4250, layers: first.layers.map(layer => layer !== character ? layer : {
+    // The green channel below is a moving frame marker. Represent its motion
+    // in the project too, so each frame genuinely needs a different drawing.
+    const movingMarker = (lastKeyMs: number) => first.layers.map(layer => layer.zIndex !== 1 ? layer : {
+      ...layer, shotMotion: { tracks: [{ target: { kind: 'layer', layerId: layer.id }, property: 'transform.offsetY',
+        keys: [0, lastKeyMs].map(timeMs => ({ timeMs, value: timeMs / 40, interpolationToNext: 'linear' })) }] },
+    });
+    const make = (value: number) => ProjectSchema.parse({ ...base, shots: [{ ...first, layers: movingMarker(1000) }, {
+      ...first, id: secondId, durationMs: 4250, layers: movingMarker(4208).map(layer => layer !== character ? layer : {
         ...layer, shotMotion: { tracks: [{ target: { kind: 'layer', layerId: layer.id }, property: 'transform.offsetX',
           keys: [{ timeMs: 0, value: 0 }, { timeMs: 4000, value: 0 }, { timeMs: 4125, value }]
             .map(key => ({ ...key, interpolationToNext: 'linear' })) }] },

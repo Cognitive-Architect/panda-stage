@@ -1594,7 +1594,9 @@ export class ExportService {
             renderedFrames++;
             if (shotId && renderedByShot) renderedByShot.set(shotId, (renderedByShot.get(shotId) ?? 0) + 1);
           },
-          visualReuse: segments ? undefined : visualReuse,
+          // The legacy opt-in bitmap route can force PNG on an RGBA attempt.
+          // Shot-local segments always use the negotiated representation.
+          visualReuse: segments && !shotPayload ? undefined : visualReuse,
           checkpoint: () => !segments && !checkpoint?.trackOnly && this.visualIntermediate?.active &&
             checkpointPath === this.renderer.visualCacheIdentity ? checkpoint : undefined,
           trace,
@@ -2295,7 +2297,8 @@ export class ExportService {
           if (heldKey && heldKey === schedule?.visualReuse?.keyFor(request.shotId!, request.shotLocalTimeMs!)) {
             previousStill = { key: heldKey, bytes: frameBytes };
             schedule?.visualReuse?.retain(heldKey, frameBytes);
-          } else if (frameCheckpoint && frameCheckpoint === schedule?.checkpoint?.()) {
+          }
+          if ((!heldKey || heldKey.startsWith('local:')) && frameCheckpoint && frameCheckpoint === schedule?.checkpoint?.()) {
             // Journal and encode the same accepted bytes concurrently within
             // the existing pending-frame limit. Neither owns the other's state.
             checkpointWrite = frameCheckpoint.retain(frame.frameIndex, frameBytes);
