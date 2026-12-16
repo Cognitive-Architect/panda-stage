@@ -1760,10 +1760,11 @@ function resolveCompositionLayer(project: Project, layer: Layer, evaluated: Eval
       });
     }
   }
-  const crop = definition.crop ?? { x: 0, y: 0, width: definition.width, height: definition.height };
+  const authoredCrop = layer.compositionCrop ?? definition.crop;
+  const crop = authoredCrop ?? { x: 0, y: 0, width: definition.width, height: definition.height };
   const bounds = { ...crop, x: crop.x - definition.width / 2, y: crop.y - definition.height / 2 };
   return { ...baseResult(evaluated, 'composition', null, parts, null, resources),
-    ...(history.length ? { history } : {}), combinedLocalBounds: bounds, compositionCrop: bounds, explicitCompositionCrop: Boolean(definition.crop), ...(maskIssues.length ? { compositionMaskIssues: maskIssues } : {}), compositionSize: { width: definition.width, height: definition.height },
+    ...(history.length ? { history } : {}), combinedLocalBounds: bounds, compositionCrop: bounds, explicitCompositionCrop: Boolean(authoredCrop), ...(maskIssues.length ? { compositionMaskIssues: maskIssues } : {}), compositionSize: { width: definition.width, height: definition.height },
   };
 }
 

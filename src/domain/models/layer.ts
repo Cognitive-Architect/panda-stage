@@ -1,3 +1,4 @@
+import { CompositionCropSchema } from './compositionCrop';
 import { LayerProceduralControllersSchema } from './layerProceduralMotion';
 import { LayerAdjustmentSchema } from './layerAdjustment';
 import { LayerEffectStackSchema } from './layerEffectStack';
@@ -397,6 +398,7 @@ export const LayerSchema = z
     source: LayerSourceSchema,
     compositionOverrides: CompositionParameterOverridesSchema.optional(),
     compositionTiming: CompositionPlaybackSchema.optional(),
+    compositionCrop: CompositionCropSchema.optional(),
     compositionVolume: z.number().finite().min(0).max(2).optional(),
     /** Explicit unfinished visual, independent of file availability. */
     visualPlaceholder: z.literal(true).optional(),
@@ -522,7 +524,7 @@ export const LayerSchema = z
     if (layer.compositionOverrides && layer.source.kind !== 'composition') {
       context.addIssue({ code: 'custom', path: ['compositionOverrides'], message: 'Only a composition instance can override public parameters.' });
     }
-    if ((layer.compositionTiming || layer.compositionVolume !== undefined) && layer.source.kind !== 'composition') {
+    if ((layer.compositionTiming || layer.compositionCrop || layer.compositionVolume !== undefined) && layer.source.kind !== 'composition') {
       context.addIssue({ code: 'custom', path: ['compositionTiming'], message: 'Only a composition instance provides independent playback.' });
     }
     if (layer.animationTimeLink && layer.source.kind !== 'animation') {

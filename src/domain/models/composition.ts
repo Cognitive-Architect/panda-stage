@@ -3,9 +3,8 @@ import { IdSchema, IsoDateTimeSchema, NameSchema } from './common';
 import { CompositionParameterSchema } from './compositionParameters';
 import { ShotSchema } from './shot';
 
-export const CompositionCropSchema = z.strictObject({ x: z.number().int().nonnegative(), y: z.number().int().nonnegative(),
-  width: z.number().int().positive(), height: z.number().int().positive() });
-export type CompositionCrop = z.infer<typeof CompositionCropSchema>;
+import { CompositionCropSchema } from './compositionCrop';
+export { CompositionCropSchema, type CompositionCrop } from './compositionCrop';
 
 /** Independent transparent stage, stored separately from the episode's output Shots. */
 export const CompositionDefinitionSchema = z.strictObject({

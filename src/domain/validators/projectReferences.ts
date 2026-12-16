@@ -714,6 +714,10 @@ export function validateProjectReferences(
           Math.ceil(definition.content.durationMs * project.fps / 1000) || layer.compositionTiming.startMs >= shot.durationMs)) {
           addIssue(context, [...pathPrefix, 'layers', layerIndex, 'compositionTiming'], 'The composition source range or placement is outside its stage duration.');
         }
+        const crop = layer.compositionCrop;
+        if (definition && crop && (crop.x + crop.width > definition.width || crop.y + crop.height > definition.height)) {
+          addIssue(context, [...pathPrefix, 'layers', layerIndex, 'compositionCrop'], 'The instance crop must stay within its composition canvas.');
+        }
         for (const [id, value] of Object.entries(layer.compositionOverrides ?? {})) {
           const parameter = definition?.parameters?.find(item => item.id === id);
           if (!parameter || compositionParameterKind(parameter.target) !== value.kind || (value.kind === 'actor' && !characters.has(value.characterId))) {

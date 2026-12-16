@@ -28,7 +28,7 @@ import { bindEffectCue, effectDrivers, generateLinkedBurst, setEffectMarker, unb
 import { collectCompositionAudioOccurrences } from '../../domain/composition-audio-occurrences';
 import { locateCompositionSourceFrame, observeCompositionPath } from '../../domain/services/CompositionPathService';
 import { exposeCompositionParameter, setCompositionParameterOverride } from '../../domain/services/CompositionParameterService';
-import { addCompositionInstance, createBlankComposition, forkCompositionInstance, planCompositionSeal, planCompositionUnwrap, sealComposition, setCompositionCrop, setCompositionTiming, setCompositionVolume, unwrapCompositionInstance } from '../../domain/services/CompositionService';
+import { addCompositionInstance, createBlankComposition, forkCompositionInstance, planCompositionSeal, planCompositionUnwrap, sealComposition, setCompositionCrop, setCompositionInstanceCrop, setCompositionTiming, setCompositionVolume, unwrapCompositionInstance } from '../../domain/services/CompositionService';
 import { enterCompositionEditor, exitCompositionEditor } from './compositionEditorContext';
 import { editNativeLibraryMode } from '../../domain/services/NativeResourceLibraryInstallation';
 import { setResourceLibraryCharacterMode } from '../../domain/services/ResourceLibraryCharacterSync';
@@ -1240,6 +1240,10 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
     if (command.name === 'composition.crop') {
       editorProjectStore.editProject(project => setCompositionCrop(project, command.compositionId, command.crop), '设置合成裁剪');
       return outcome(current.revision, { command: command.name, definitionId: command.compositionId, crop: command.crop });
+    }
+    if (command.name === 'composition.crop.instance') {
+      editorProjectStore.editProject(project => setCompositionInstanceCrop(project, command.shotId, command.layerId, command.crop), '裁剪这个合成实例');
+      return outcome(current.revision, { command: command.name, layerId: command.layerId, crop: command.crop });
     }
     if (command.name === 'composition.timing') {
       editorProjectStore.editProject(project => setCompositionTiming(project, command.shotId, command.layerId, command.timing), '设置合成实例播放');

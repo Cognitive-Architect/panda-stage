@@ -768,6 +768,8 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     shotId: z.uuid(), layerId: z.uuid(), parameterId: z.uuid(), value: CompositionParameterValueSchema.nullable() }),
   z.strictObject({ name: z.literal('composition.crop'), ...Scene, expectedRevision: TimeMsSchema,
     compositionId: z.uuid(), crop: CompositionCropSchema.nullable() }),
+  z.strictObject({ name: z.literal('composition.crop.instance'), ...Scene, expectedRevision: TimeMsSchema,
+    shotId: z.uuid(), layerId: z.uuid(), crop: CompositionCropSchema.nullable() }),
   z.strictObject({ name: z.literal('composition.timing'), ...Scene, expectedRevision: TimeMsSchema,
     shotId: z.uuid(), layerId: z.uuid(), timing: CompositionPlaybackSchema.nullable() }),
   z.strictObject({ name: z.literal('composition.audio.volume'), ...Scene, expectedRevision: TimeMsSchema,

@@ -1,6 +1,6 @@
 import { CompositionTimingControls } from './CompositionTimingControls';
 import { useState, useSyncExternalStore } from 'react';
-import { addCompositionInstance, createBlankComposition, forkCompositionInstance, sealComposition, setCompositionCrop, unwrapCompositionInstance } from '../../domain/services/CompositionService';
+import { addCompositionInstance, createBlankComposition, forkCompositionInstance, sealComposition, setCompositionCrop, setCompositionInstanceCrop, unwrapCompositionInstance } from '../../domain/services/CompositionService';
 import { editorProjectStore } from '../stores/EditorProjectStore';
 import { selectionStore } from '../stores/selectionStore';
 import { shotStore } from '../stores/shotStore';
@@ -27,6 +27,7 @@ export function CompositionWorkspaceControls({ disabled = false }: { disabled?: 
   const timingDefinitionId = instance?.source.kind === 'composition' ? instance.source.compositionId : undefined;
   const timingDefinition = snapshot.project.compositions?.find(item => item.id === timingDefinitionId);
 
+  const instanceCrop = instance?.compositionCrop ?? timingDefinition?.crop;
   return <details className="animation-key-selection">
     <summary>{current ? `正在编辑合成 · ${current.name}` : '合成'}</summary>
     <div className="animation-curve-fields">
@@ -107,8 +108,29 @@ export function CompositionWorkspaceControls({ disabled = false }: { disabled?: 
             editorProjectStore.editProject(project => setCompositionCrop(project, current.id, null), '恢复合成完整画幅'))}>恢复完整画幅</Button>
         </form>
       </details>}
-      {instance && shotId && timingDefinition && <CompositionTimingControls disabled={disabled} definition={timingDefinition}
-        shotId={shotId} layer={instance} fps={snapshot.project.fps} />}
+      {instance && shotId && timingDefinition && <>
+        <details>
+          <summary>只裁剪此实例</summary>
+          <form key={instance.id + JSON.stringify(instanceCrop)} onSubmit={event => {
+            event.preventDefault();
+            const form = new FormData(event.currentTarget);
+            run(() => editorProjectStore.editProject(project => setCompositionInstanceCrop(project, shotId, instance.id, {
+              x: Number(form.get('x')), y: Number(form.get('y')), width: Number(form.get('w')), height: Number(form.get('h')),
+            }), '只裁剪此实例'));
+          }}>
+            <label>左<input name="x" type="number" min="0" defaultValue={instanceCrop?.x ?? 0} required /></label>
+            <label>上<input name="y" type="number" min="0" defaultValue={instanceCrop?.y ?? 0} required /></label>
+            <label>宽<input name="w" type="number" min="1" defaultValue={instanceCrop?.width ?? timingDefinition.width} required /></label>
+            <label>高<input name="h" type="number" min="1" defaultValue={instanceCrop?.height ?? timingDefinition.height} required /></label>
+            <Button type="submit" disabled={disabled || instance.locked}>应用到此实例</Button>
+            <Button type="button" variant="secondary" disabled={disabled || instance.locked || !instance.compositionCrop}
+              onClick={() => run(() => editorProjectStore.editProject(project => setCompositionInstanceCrop(project, shotId, instance.id, null),
+                '恢复定义的默认裁剪'))}>恢复定义裁剪</Button>
+          </form>
+        </details>
+        <CompositionTimingControls disabled={disabled} definition={timingDefinition}
+          shotId={shotId} layer={instance} fps={snapshot.project.fps} />
+      </>}
       <CompositionParameterControls disabled={disabled} editing={current} instance={instance} shotId={shotId} project={snapshot.project} />
       {error && <p role="alert">{error}</p>}
     </div>

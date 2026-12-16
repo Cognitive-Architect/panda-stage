@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { expect, it } from 'vitest';
 import { collectExportPreparationMedia } from '../../src/domain/export-preparation';
 import { evaluateShotAtTime, ProjectSchema, scanAssetReferences } from '../../src/domain';
-import { addCompositionInstance, createBlankComposition, forkCompositionInstance, planCompositionSeal, planCompositionUnwrap, saveCompositionContent, sealComposition, setCompositionCrop, unwrapCompositionInstance } from '../../src/domain/services/CompositionService';
+import { addCompositionInstance, createBlankComposition, forkCompositionInstance, planCompositionSeal, planCompositionUnwrap, saveCompositionContent, sealComposition, setCompositionCrop, setCompositionInstanceCrop, unwrapCompositionInstance } from '../../src/domain/services/CompositionService';
 import { resolveCompositionAudioClips } from '../../src/domain/composition-playback';
 import { buildStageRenderModel } from '../../src/shared/stage/render-model';
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
@@ -68,6 +68,24 @@ it('restores inner markers and linked effects without widening the adjustment to
   expect(followEffectCues(flat, moved.project).shots[0]?.effectCues?.[0]?.lastDriverMs).toBe(500);
   const conflicting = ProjectSchema.parse({ ...reopened, shots: reopened.shots.map(shot => ({ ...shot, timelineMarkers: [{ ...marker, timeMs: 400 }] })) });
   expect(planCompositionUnwrap(conflicting, IDS.shot, fixture.instance.id).blockers).toEqual([expect.stringContaining('不同修改')]);
+});
+
+it('applies an independent crop to one reused instance and restores the shared default', () => {
+  const raw = buildProject();
+  const first = sealComposition(raw, IDS.shot, { name: '两处复用', layerIds: [IDS.layerAsset] });
+  const second = addCompositionInstance(first.project, IDS.shot, first.definition.id);
+  const defaults = setCompositionCrop(second.project, first.definition.id, { x: 0, y: 0, width: 600, height: 480 });
+  const different = setCompositionInstanceCrop(defaults, IDS.shot, second.layer.id, { x: 10, y: 20, width: 300, height: 120 });
+  const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(different)));
+  const model = buildStageRenderModel(reopened, evaluateShotAtTime(reopened.shots[0]!, 0, reopened),
+    Object.fromEntries(reopened.assets.map(asset => [asset.id, asset.relativePath])));
+  expect(model.layers.find(layer => layer.id === first.instance.id)?.visual?.compositionCrop?.width).toBe(600);
+  expect(model.layers.find(layer => layer.id === second.layer.id)?.visual?.compositionCrop?.width).toBe(300);
+  expect(reopened.compositions?.[0]?.crop?.width).toBe(600);
+  expect(() => setCompositionInstanceCrop(reopened, IDS.shot, first.instance.id, { x: 1919, y: 0, width: 9, height: 8 }))
+    .toThrow(/画幅内/);
+  const reset = setCompositionInstanceCrop(reopened, IDS.shot, second.layer.id, null);
+  expect(reset.shots[0]?.layers.find(layer => layer.id === second.layer.id)?.compositionCrop).toBeUndefined();
 });
 
 it('starts with a transparent separate stage, edits the same definition through a projected Shot and undoes a seal in one step', () => {

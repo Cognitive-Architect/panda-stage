@@ -7,7 +7,7 @@ import { layerPoseMatrix } from '../layer-parent-space';
 import { resolveCharacterActionRenderTransform } from '../selectors/visualParts';
 import { effectiveCompositionContent } from './CompositionParameterService';
 import { LAYER_ANCHOR, SHOT_MIN_DURATION_MS } from '../constants';
-import { CompositionDefinitionSchema, type CompositionCrop } from '../models/composition';
+import { CompositionCropSchema, CompositionDefinitionSchema, type CompositionCrop } from '../models/composition';
 import { LayerSchema, type Layer } from '../models/layer';
 import { ProjectSchema, type Project } from '../models/project';
 import { ShotSchema, type Shot } from '../models/shot';
@@ -305,7 +305,7 @@ export function planCompositionUnwrap(project: Project, shotId: string, layerId:
   if (shotApproval(project, shotId)?.status === 'approved') blockers.add('请先解除镜头定稿。');
   if (project.shotTakes?.some(item => item.shotId === shotId && item.takes.length > 1))
     blockers.add('此镜头含备用演法；展开会影响方案中的稳定身份，请先独立复制镜头。');
-  if (definition.width !== width || definition.height !== height || definition.crop || source.durationMs !== shot.durationMs ||
+  if (definition.width !== width || definition.height !== height || layer.compositionCrop || definition.crop || source.durationMs !== shot.durationMs ||
     layer.x !== width / 2 || layer.y !== height / 2 || layer.scaleX !== 1 || layer.scaleY !== 1 ||
     layer.rotationDeg !== 0 || layer.opacity !== 1 || layer.flipX || !layer.visible || layer.shotMotion || layer.compositionTiming || layer.compositionVolume !== undefined || layer.parentLayerId ||
     layer.parentKeys?.length || layer.maskTargets || layer.visualEffects || layer.effectStack?.length || layer.depth || layer.depthKeys?.length || layer.cameraSpace === 'screen') {
@@ -402,6 +402,21 @@ export function setCompositionTiming(project: Project, shotId: string, layerId: 
   const updated = { ...shot, layers: shot.layers.map(item => item.id === layer.id ? { ...item, compositionTiming: timing } : item) };
   if (parent) return saveCompositionContent(project, parent.id, updated, dependencies);
   return ProjectSchema.parse({ ...project, updatedAt: at, shots: project.shots.map(item => item.id === shotId ? updated : item) });
+}
+
+export function setCompositionInstanceCrop(project: Project, shotId: string, layerId: string, raw: CompositionCrop | null,
+  dependencies: CompositionDependencies = {}) {
+  const { shot, parent, layer, definition } = compositionInstance(project, shotId, layerId);
+  if (shotApproval(project, shotId)?.status === 'approved' || layer.locked) throw new Error('已定稿或锁定的合成实例不可裁剪。');
+  const crop = raw ? CompositionCropSchema.parse(raw) : undefined;
+  if (crop && (crop.x + crop.width > definition.width || crop.y + crop.height > definition.height))
+    throw new Error('实例裁剪需位于合成画幅内。');
+  if (JSON.stringify(crop) === JSON.stringify(layer.compositionCrop)) return project;
+  const updated = { ...shot, layers: shot.layers.map(item => item.id === layerId ? { ...item, compositionCrop: crop } : item) };
+  return parent ? saveCompositionContent(project, parent.id, updated, dependencies) : ProjectSchema.parse({
+    ...project, updatedAt: (dependencies.now ?? (() => new Date()))().toISOString(),
+    shots: project.shots.map(item => item.id === shotId ? updated : item),
+  });
 }
 
 export function setCompositionVolume(project: Project, shotId: string, layerId: string, volume: number) {
