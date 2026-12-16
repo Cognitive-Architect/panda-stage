@@ -38,7 +38,7 @@ it('recovers a missing renderer ACK from the real atomic edit, without replaying
     cliFile: path.resolve('scripts/panda-live.cjs'), appVersion: 'test',
     getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow });
   const realTimeout = setTimeout;
-  const timer = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((handler, ms, ...args) =>
+  const timer = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((handler: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) =>
     realTimeout(handler, ms === DESKTOP_AUTOMATION_TIMEOUT_MS ? 50 : ms, ...args)) as typeof setTimeout);
   try {
     const descriptor = (await readdir(dir)).find(file => file.startsWith('desktop-automation-'))!;

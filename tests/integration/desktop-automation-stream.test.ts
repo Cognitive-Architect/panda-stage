@@ -481,7 +481,7 @@ it('streams opt-in scoped projection deltas and safely reseeds when the base was
       shots: value.shots.map(shot => shot.id === IDS.shot ? { ...shot, name } : shot),
     }), 'Rename');
     rename('Delta 1');
-    const update = await client.event();
+    const update = await client.event() as { result: { data: { sections: Record<string, unknown> } } };
     expect(update).toMatchObject({ id, event: 'projection', state: 'updated', result: { data: {
       revision: revision + 1, contextMode: 'delta', contextToken: expect.any(String), baseContextToken: base, baseRevision: revision,
       sections: { shots: { items: [expect.objectContaining({ name: 'Delta 1' })] } },
@@ -493,7 +493,7 @@ it('streams opt-in scoped projection deltas and safely reseeds when the base was
         sections: { shots: { offset, limit: 2 } }, incremental: {} } })).result.ok).toBe(true);
     }
     rename('After eviction');
-    const reset = await client.event();
+    const reset = await client.event() as { result: { data: { contextToken: string } } };
     expect(reset).toMatchObject({ id, event: 'projection', state: 'updated', result: { data: {
       revision: revision + 2, contextMode: 'snapshot', contextToken: expect.any(String),
       sections: { shots: { items: [expect.objectContaining({ name: 'After eviction' })] }, characters: expect.any(Object) },
