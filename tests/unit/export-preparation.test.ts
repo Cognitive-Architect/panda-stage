@@ -1,3 +1,4 @@
+import { ExportQueueStore } from '../../src/main/services/ExportQueueStore';
 import { asExpressionCharacter } from '../helpers/characterAssertions';
 import { createHash, randomUUID } from 'node:crypto';
 import {
@@ -323,6 +324,45 @@ afterEach(async () => {
   await Promise.all(
     roots.splice(0).map((root) => rm(root, { recursive: true, force: true })),
   );
+});
+
+it('keeps submitted bytes for a closed project and refuses a changed destination, ticket or frozen image', async () => {
+  const fixture = await harness();
+  const active = fixture.getCurrent();
+  const location = path.join(fixture.root, 'production');
+  const targetPath = path.join(fixture.outputDirectory, 'queued.mp4');
+  const jobId = randomUUID();
+  const ticket = { jobId, outputPath: targetPath, target: { format: 'mp4', scope: { kind: 'project' } } } as const;
+  const storage = () => new ExportQueueStore(location, {
+    encryptStringAsync: async content => Buffer.from(content),
+    decryptStringAsync: async bytes => ({ result: bytes.toString(), shouldReEncrypt: false }),
+  }, { getCurrentProjectSnapshot: () => null, mediaReader: mediaReader(fixture.media) });
+  try {
+    const queue = storage();
+    const snapshot = await queue.freeze(fixture.projectRoot, active, ticket, new AbortController().signal);
+    const media = snapshot.mediaManifest.find(m => m.kind === 'image')!;
+    const original = fixture.media.get(media.assetId)!;
+    fixture.media.set(media.assetId, Buffer.from('newly edited'));
+    fixture.setCurrent({ ...active, project: { ...active.project, name: 'new cut' }, revision: 8 });
+    const reopened = storage();
+    const frozen = await reopened.acquire(snapshot.snapshotId, jobId);
+    expect(frozen.candidate.project.name).toBe(active.project.name);
+    expect(frozen.candidate.revision).toBe(7);
+    expect(Buffer.from(await readFrozenMediaBytes(frozen.media.find(m => m.assetId === media.assetId)!))).toEqual(Buffer.from(original));
+    await expect(reopened.acquire(snapshot.snapshotId, randomUUID())).rejects.toThrow('QUEUE_TICKET_MISMATCH');
+    await writeFile(targetPath, 'original user output');
+    await expect(reopened.acquire(snapshot.snapshotId, jobId)).rejects.toThrow('OUTPUT_TARGET_CHANGED');
+    expect(await readFile(targetPath, 'utf8')).toBe('original user output');
+    await rm(targetPath);
+    const directory = path.join(location, snapshot.snapshotId);
+    await writeFile(path.join(directory, media.contentRelativePath), 'different');
+    await expect(reopened.acquire(snapshot.snapshotId, jobId)).rejects.toThrow('FROZEN_MEDIA_CHANGED');
+    const other = path.join(directory, 'media', 'private.txt');
+    await writeFile(other, 'keep me');
+    await reopened.release(snapshot.snapshotId, jobId);
+    expect(await readFile(other, 'utf8')).toBe('keep me');
+    expect(await readdir(directory)).toEqual(['media']);
+  } finally { await fixture.service.dispose(); }
 });
 
 it('prepares more than 512 workbench sources without materializing all audio at acquisition', async () => {

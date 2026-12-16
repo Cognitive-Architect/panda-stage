@@ -148,6 +148,66 @@ export interface FrozenExportInput {
   media: FrozenExportMedia[];
 }
 
+/** Both a current export and a previously accepted queue item must recheck
+ * their actual frozen media and the exact original output selection. */
+export async function readVerifiedExportMedia(candidate: ExportPreparationCandidate,
+  store: Pick<ExportPreparationFileStore, 'readAsset'>, invalidate?: () => void): Promise<FrozenExportMedia[]> {
+  const { snapshotId } = candidate;
+  if (!store.readAsset && candidate.mediaManifest.length > 0) {
+    throw new Error('FROZEN_MEDIA_UNAVAILABLE');
+  }
+  const media: FrozenExportMedia[] = [];
+  for (const entry of candidate.mediaManifest) {
+    const readBytes = async (): Promise<Uint8Array<ArrayBuffer>> => {
+      try {
+        const bytes = await store.readAsset?.(snapshotId, entry.contentHandleId, entry.mimeType);
+        if (!bytes) throw new Error('FROZEN_MEDIA_UNAVAILABLE');
+        if (bytes.byteLength !== entry.byteLength || createHash('sha256').update(bytes).digest('hex') !== entry.sha256) {
+          throw new Error('FROZEN_MEDIA_CHANGED');
+        }
+        return bytes;
+      } catch (error) {
+        invalidate?.();
+        if (error instanceof Error && error.message.startsWith('FROZEN_MEDIA_')) throw error;
+        throw new Error('FROZEN_MEDIA_UNAVAILABLE', { cause: error });
+      }
+    };
+    const meta = { assetId: entry.assetId };
+    const lazy = 'fit' in candidate.renderSettings;
+    if (entry.kind === 'image' && (entry.mimeType === 'image/png' || entry.mimeType === 'image/jpeg' || entry.mimeType === 'image/svg+xml')) {
+      media.push({ ...meta, kind: 'image', mimeType: entry.mimeType, bytes: await readBytes() });
+    } else if (entry.kind === 'video' && (entry.mimeType === 'video/mp4' || entry.mimeType === 'video/quicktime' || entry.mimeType === 'video/webm')) {
+      media.push({ ...meta, kind: 'video', mimeType: entry.mimeType, ...(lazy ? { readBytes } : { bytes: await readBytes() }) });
+    } else if (entry.kind === 'audio' && (entry.mimeType === 'audio/mpeg' || entry.mimeType === 'audio/wav')) {
+      media.push({ ...meta, kind: 'audio', mimeType: entry.mimeType, ...(lazy ? { readBytes } : { bytes: await readBytes() }) });
+    } else throw new Error('FROZEN_MEDIA_CHANGED');
+  }
+  if (media.length !== candidate.mediaManifest.length) {
+    throw new Error('FROZEN_MEDIA_UNAVAILABLE');
+  }
+  return media;
+}
+
+export async function assertFrozenOutputUnchanged(candidate: ExportPreparationCandidate): Promise<void> {
+  const expected: OutputSelection = {
+    selectionId: candidate.outputIntent.selectionId,
+    projectRoot: candidate.projectRoot,
+    projectId: candidate.projectId,
+    openInstanceId: candidate.openInstanceId,
+    targetPath: candidate.outputIntent.targetPath,
+    fileName: candidate.outputIntent.fileName,
+    overwriteApproved: candidate.outputIntent.overwriteApproved,
+    targetIdentity: candidate.outputIntent.targetIdentity,
+  };
+  let current: CapturedTarget;
+  try {
+    current = await captureTargetIdentity(candidate.outputIntent.targetPath, Boolean(candidate.pngSequence));
+  } catch {
+    throw new Error('OUTPUT_TARGET_CHANGED');
+  }
+  if (!sameTarget(expected, current)) throw new Error('OUTPUT_TARGET_CHANGED');
+}
+
 class PreparationCancelledError extends Error {}
 
 export class MainProjectAssetReader implements ExportPreparationMediaReader {
@@ -964,38 +1024,7 @@ export class ExportPreparationService {
     this.activeExportSnapshots.add(snapshotId);
     try {
       await this.assertOutputTargetUnchanged(snapshotId);
-      if (!this.fileStore.readAsset && candidate.mediaManifest.length > 0) {
-        throw new Error('FROZEN_MEDIA_UNAVAILABLE');
-      }
-      const media: FrozenExportMedia[] = [];
-      for (const entry of candidate.mediaManifest) {
-        const readBytes = async (): Promise<Uint8Array<ArrayBuffer>> => {
-          try {
-            const bytes = await this.fileStore.readAsset?.(snapshotId, entry.contentHandleId, entry.mimeType);
-            if (!bytes) throw new Error('FROZEN_MEDIA_UNAVAILABLE');
-            if (bytes.byteLength !== entry.byteLength || createHash('sha256').update(bytes).digest('hex') !== entry.sha256) {
-              throw new Error('FROZEN_MEDIA_CHANGED');
-            }
-            return bytes;
-          } catch (error) {
-            stored.invalid = true;
-            if (error instanceof Error && error.message.startsWith('FROZEN_MEDIA_')) throw error;
-            throw new Error('FROZEN_MEDIA_UNAVAILABLE', { cause: error });
-          }
-        };
-        const meta = { assetId: entry.assetId };
-        const lazy = 'fit' in candidate.renderSettings;
-        if (entry.kind === 'image' && (entry.mimeType === 'image/png' || entry.mimeType === 'image/jpeg' || entry.mimeType === 'image/svg+xml')) {
-          media.push({ ...meta, kind: 'image', mimeType: entry.mimeType, bytes: await readBytes() });
-        } else if (entry.kind === 'video' && (entry.mimeType === 'video/mp4' || entry.mimeType === 'video/quicktime' || entry.mimeType === 'video/webm')) {
-          media.push({ ...meta, kind: 'video', mimeType: entry.mimeType, ...(lazy ? { readBytes } : { bytes: await readBytes() }) });
-        } else if (entry.kind === 'audio' && (entry.mimeType === 'audio/mpeg' || entry.mimeType === 'audio/wav')) {
-          media.push({ ...meta, kind: 'audio', mimeType: entry.mimeType, ...(lazy ? { readBytes } : { bytes: await readBytes() }) });
-        } else throw new Error('FROZEN_MEDIA_CHANGED');
-      }
-      if (media.length !== candidate.mediaManifest.length) {
-        throw new Error('FROZEN_MEDIA_UNAVAILABLE');
-      }
+      const media = await readVerifiedExportMedia(candidate, this.fileStore, () => { stored.invalid = true; });
       if (startedAt !== null) console.info('PANDA_STAGE_O1_ACQUIRE ' + JSON.stringify({
         snapshotId, imageBytes: media.reduce((n, item) => n + (item.kind === 'image' ? item.bytes.byteLength : 0), 0),
         elapsedMs: Math.round(performance.now() - startedAt),
@@ -1024,23 +1053,7 @@ export class ExportPreparationService {
     const stored = this.candidates.get(snapshotId);
     if (!stored) throw new Error('EXPORT_SNAPSHOT_UNAVAILABLE');
     const candidate = stored.candidate;
-    const expected: OutputSelection = {
-      selectionId: candidate.outputIntent.selectionId,
-      projectRoot: candidate.projectRoot,
-      projectId: candidate.projectId,
-      openInstanceId: candidate.openInstanceId,
-      targetPath: candidate.outputIntent.targetPath,
-      fileName: candidate.outputIntent.fileName,
-      overwriteApproved: candidate.outputIntent.overwriteApproved,
-      targetIdentity: candidate.outputIntent.targetIdentity,
-    };
-    let current: CapturedTarget;
-    try {
-      current = await captureTargetIdentity(candidate.outputIntent.targetPath, Boolean(candidate.pngSequence));
-    } catch {
-      throw new Error('OUTPUT_TARGET_CHANGED');
-    }
-    if (!sameTarget(expected, current)) throw new Error('OUTPUT_TARGET_CHANGED');
+    await assertFrozenOutputUnchanged(candidate);
   }
 
   releaseCandidateExport(snapshotId: string): void {

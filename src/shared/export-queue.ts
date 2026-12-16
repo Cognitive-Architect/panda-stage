@@ -1,0 +1,41 @@
+import { z } from 'zod';
+import { ExportTargetSchema } from './desktop-export-target';
+import { ExportPreparationCameraModeSchema } from './export-preparation-types';
+import { DesktopLocalProjectPathSchema } from './structured-script-input';
+
+export const QueueSubmissionSchema = z.strictObject({
+  jobId: z.uuid(), outputPath: DesktopLocalProjectPathSchema, target: ExportTargetSchema,
+  cameraMode: ExportPreparationCameraModeSchema.optional(), startPaused: z.boolean().optional(),
+});
+export type QueueSubmission = z.infer<typeof QueueSubmissionSchema>;
+
+export const QueueActionSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('list'), offset: z.number().int().nonnegative().optional(),
+    limit: z.number().int().min(1).max(100).optional() }),
+  z.strictObject({ kind: z.literal('status'), jobId: z.uuid() }),
+  z.strictObject({ kind: z.literal('move'), jobId: z.uuid(), before: z.uuid().nullable() }),
+  z.strictObject({ kind: z.literal('pause'), jobId: z.uuid().optional() }),
+  z.strictObject({ kind: z.literal('resume'), jobId: z.uuid().optional() }),
+  z.strictObject({ kind: z.literal('retry'), jobId: z.uuid() }),
+  z.strictObject({ kind: z.literal('cancel'), jobId: z.uuid() }),
+  z.strictObject({ kind: z.literal('dismiss'), jobId: z.uuid() }),
+  z.strictObject({ kind: z.literal('preferences'), resumeOnStartup: z.boolean() }),
+]);
+export type QueueAction = z.infer<typeof QueueActionSchema>;
+
+export const QueueItemSchema = z.strictObject({
+  jobId: z.uuid(), signature: z.string().regex(/^[a-f0-9]{64}$/u), snapshotId: z.uuid().optional(),
+  projectId: z.uuid(), projectName: z.string(), revision: z.number().int().nonnegative(),
+  capturedAt: z.string().datetime(), dirty: z.boolean(), outputPath: z.string(), format: z.string(),
+  state: z.enum(['preparing', 'queued', 'paused', 'running', 'failed', 'completed', 'cancelled', 'attention']),
+  attempts: z.number().int().nonnegative(), reason: z.string().max(500).optional(),
+  completedAt: z.string().datetime().optional(), totalFrames: z.number().int().nonnegative().optional(),
+  completedFrames: z.number().int().nonnegative().optional(),
+  stats: z.strictObject({ elapsedMs: z.number(), renderedFrames: z.number(), encoderInputFrames: z.number(),
+    encodedReuseFrames: z.number(), route: z.string() }).optional(),
+});
+export type QueueItem = z.infer<typeof QueueItemSchema>;
+export const QueueIndexSchema = z.strictObject({
+  version: z.literal(1), resumeOnStartup: z.boolean(), paused: z.boolean(), items: z.array(QueueItemSchema),
+});
+export type QueueIndex = z.infer<typeof QueueIndexSchema>;

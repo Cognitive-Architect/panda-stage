@@ -49,6 +49,34 @@ export interface ExportPreparationCleanupFailure {
   error: string;
 }
 
+export function frozenAssetPath(directory: string, contentHandleId: string, mimeType: string): string {
+  if (!UUID_PATTERN.test(contentHandleId)) throw new Error('Invalid export preparation content handle.');
+  const extension = EXTENSION_BY_MIME_TYPE[mimeType];
+  if (typeof extension !== 'string') throw new Error('Unsupported export preparation media type.');
+  return path.join(directory, 'media', contentHandleId + extension);
+}
+
+export async function readFrozenAssetFile(target: string, mimeType: string): Promise<Uint8Array<ArrayBuffer>> {
+  const handle = await open(target, 'r');
+  try {
+    const details = await handle.stat();
+    if (!details.isFile() || details.size <= 0 || details.size > frozenFileLimit(mimeType)) {
+      throw new Error('Export preparation asset exceeds its file budget.');
+    }
+    const bytes = new Uint8Array(details.size);
+    let read = 0;
+    while (read < bytes.length) {
+      const next = await handle.read(bytes, read, bytes.length - read, read);
+      if (next.bytesRead === 0) throw new Error('Frozen media ended during read.');
+      read += next.bytesRead;
+    }
+    if ((await handle.stat()).size !== bytes.length) throw new Error('Frozen media size changed during read.');
+    return bytes;
+  } finally {
+    await handle.close();
+  }
+}
+
 export class NodeExportPreparationFileStore
   implements ExportPreparationFileStore
 {
@@ -127,45 +155,22 @@ export class NodeExportPreparationFileStore
     return relativePath.replaceAll(path.sep, '/');
   }
 
+  /** Transfer only a complete, disk-backed selection. No in-memory bytes
+   * may be left behind when the short-lived preflight service disposes. */
+  detachSnapshot(snapshotId: string): void {
+    this.requireOwnedSnapshot(snapshotId);
+    if (this.residentImages.has(snapshotId)) throw new Error('Cannot transfer resident media.');
+    this.releaseSnapshot(snapshotId);
+  }
+
   async readAsset(
     snapshotId: string,
     contentHandleId: string,
     mimeType: string,
   ): Promise<Uint8Array<ArrayBuffer>> {
-    const directory = this.requireOwnedSnapshot(snapshotId);
-    if (!UUID_PATTERN.test(contentHandleId)) {
-      throw new Error('Invalid export preparation content handle.');
-    }
-    const extension = EXTENSION_BY_MIME_TYPE[mimeType];
-    if (!extension) throw new Error('Unsupported export preparation media type.');
-    const target = path.resolve(
-      directory,
-      'media',
-      contentHandleId + extension,
-    );
-    if (!target.startsWith(directory + path.sep)) {
-      throw new Error('Export preparation path escapes its owned directory.');
-    }
+    const target = frozenAssetPath(this.requireOwnedSnapshot(snapshotId), contentHandleId, mimeType);
     const resident = this.residentImages.get(snapshotId)?.get(target);
-    if (resident) return Uint8Array.from(resident);
-    const handle = await open(target, 'r');
-    try {
-      const details = await handle.stat();
-      if (!details.isFile() || details.size <= 0 || details.size > frozenFileLimit(mimeType)) {
-        throw new Error('Export preparation asset exceeds its file budget.');
-      }
-      const bytes = new Uint8Array(details.size);
-      let read = 0;
-      while (read < bytes.length) {
-        const next = await handle.read(bytes, read, bytes.length - read, read);
-        if (next.bytesRead === 0) throw new Error('Frozen media ended during read.');
-        read += next.bytesRead;
-      }
-      if ((await handle.stat()).size !== bytes.length) throw new Error('Frozen media size changed during read.');
-      return bytes;
-    } finally {
-      await handle.close();
-    }
+    return resident ? Uint8Array.from(resident) : readFrozenAssetFile(target, mimeType);
   }
 
   async delete(snapshotId: string): Promise<void> {

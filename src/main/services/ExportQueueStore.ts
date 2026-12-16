@@ -1,0 +1,162 @@
+import { randomUUID } from 'node:crypto';
+import { lstat, mkdir, rmdir, unlink } from 'node:fs/promises';
+import path from 'node:path';
+import { z } from 'zod';
+import { ProjectSchema } from '../../domain';
+import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../shared/export-output-profile';
+import { ExportPreparationCandidateSchema, type ExportPreparationCandidate } from '../../shared/export-preparation-types';
+import { QueueIndexSchema, type QueueIndex, type QueueSubmission } from '../../shared/export-queue';
+import { readBoundedJsonFile, writeDurableJsonFile } from './fla-commit-primitives';
+import { NodeExportPreparationFileStore, frozenAssetPath, readFrozenAssetFile } from './ExportPreparationFileStore';
+import {
+  ExportPreparationService, assertFrozenOutputUnchanged, readVerifiedExportMedia,
+  type ExportPreparationServiceOptions, type FrozenExportInput, type TrackedProjectSnapshot,
+} from './ExportPreparationService';
+
+const envelope = z.strictObject({ version: z.literal(1), sealed: z.string().min(1) });
+const manifestLimit = 128 * 1024 * 1024;
+const indexLimit = 8 * 1024 * 1024;
+type Protection = Pick<Electron.SafeStorage, 'encryptStringAsync' | 'decryptStringAsync'>;
+export class QueuePreparationError extends Error {}
+
+async function directory(folder: string) {
+  const info = await lstat(folder);
+  if (!info.isDirectory() || info.isSymbolicLink()) throw new Error('QUEUE_STORAGE_UNAVAILABLE');
+}
+
+async function checkFile(file: string) {
+  const info = await lstat(file).catch(error => {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  });
+  if (info && (!info.isFile() || info.isSymbolicLink())) throw new Error('QUEUE_STORAGE_UNAVAILABLE');
+  return Boolean(info);
+}
+
+/** Only the Main process opens the protected job ticket. Neither a project
+ * file nor a command can supply a persisted path, credential or frozen handle. */
+export class ExportQueueStore {
+  constructor(private readonly root: string, private readonly protection: Protection,
+    private readonly preparation: ExportPreparationServiceOptions) {}
+
+  private async ensureRoot() {
+    await mkdir(this.root, { recursive: true, mode: 0o700 });
+    await directory(this.root);
+  }
+
+  private snapshot(id: string) { return path.join(this.root, z.uuid().parse(id)); }
+
+  private async write(targetPath: string, value: unknown, maxBytes: number) {
+    const sealed = await this.protection.encryptStringAsync(JSON.stringify(value));
+    await checkFile(targetPath);
+    await writeDurableJsonFile({ version: 1, sealed: sealed.toString('base64') }, {
+      label: 'Production queue', maxBytes, targetPath, temporaryPath: targetPath + '.' + randomUUID() + '.tmp',
+    });
+  }
+
+  private async read(file: string, maxBytes: number): Promise<unknown> {
+    if (!await checkFile(file)) return;
+    const record = await readBoundedJsonFile(file, maxBytes, envelope, 'Production queue');
+    if (!record) throw new Error('QUEUE_STORAGE_UNAVAILABLE');
+    const decrypted = await this.protection.decryptStringAsync(Buffer.from(record.sealed, 'base64'));
+    return JSON.parse(decrypted.result);
+  }
+
+  async load(): Promise<QueueIndex> {
+    await this.ensureRoot();
+    const stored = await this.read(path.join(this.root, 'queue.json'), indexLimit);
+    if (stored === undefined) return { version: 1, paused: false, resumeOnStartup: false, items: [] };
+    return QueueIndexSchema.parse(stored);
+  }
+
+  async save(index: QueueIndex) {
+    await this.ensureRoot();
+    await this.write(path.join(this.root, 'queue.json'), QueueIndexSchema.parse(index), indexLimit);
+  }
+
+  async freeze(root: string, snapshot: TrackedProjectSnapshot, request: QueueSubmission, signal: AbortSignal) {
+    await this.ensureRoot();
+    if (snapshot.openInstanceId === null) throw new QueuePreparationError('PROJECT_SESSION_CHANGED');
+    const files = new NodeExportPreparationFileStore(this.root);
+    // The live instance has been authorized before submission. Subsequent
+    // edits may proceed against the editor without changing this snapshot.
+    const service = new ExportPreparationService({ ...this.preparation, fileStore: files,
+      getCurrentProjectSnapshot: () => snapshot });
+    const cancel = () => service.cancel(request.jobId);
+    signal.addEventListener('abort', cancel, { once: true });
+    try {
+      signal.throwIfAborted();
+      const { project, revision, dirty, openInstanceId } = snapshot;
+      const context = { projectId: project.id, projectRoot: root, openInstanceId };
+      const { target } = request;
+      const images = 'options' in target;
+      const selected = await service.selectOutput({ ...context, projectName: project.name,
+        ...(images ? { pngSequence: { ...target.options,
+          ...(target.format === 'sprite-sheet' ? { spriteSheet: true as const } : {}) } } : { videoFormat: target.format }),
+      }, request.outputPath, !images && target.overwrite ? async () => true : undefined, true);
+      if (selected.status !== 'selected') {
+        throw new QueuePreparationError(selected.status === 'blocked' ? selected.issue.code : 'SELECTION_CANCELLED');
+      }
+      signal.throwIfAborted();
+      const prepared = await service.prepare({ ...context, selectionId: selected.selectionId, attemptId: request.jobId,
+        project, revision, dirty, cameraMode: request.cameraMode ?? 'static', output: target.output ?? DEFAULT_EXPORT_OUTPUT_CONFIGURATION,
+        ...(images ? {} : { scope: target.scope, ...(target.gifLoop !== undefined && { gifLoop: target.gifLoop }) }) });
+      if (prepared.status !== 'PREPARATION_READY') {
+        throw new QueuePreparationError(prepared.status === 'BLOCK' ? prepared.issues[0]!.code : 'PREPARATION_CANCELLED');
+      }
+      signal.throwIfAborted();
+      const { candidate } = prepared;
+      const folder = this.snapshot(candidate.snapshotId);
+      await directory(folder);
+      await this.write(path.join(folder, 'selection.json'), candidate, manifestLimit);
+      signal.throwIfAborted();
+      files.detachSnapshot(candidate.snapshotId);
+      return candidate;
+    } finally {
+      signal.removeEventListener('abort', cancel);
+      await service.dispose();
+    }
+  }
+
+  async candidate(id: string, jobId: string): Promise<ExportPreparationCandidate> {
+    await directory(this.root);
+    const folder = this.snapshot(id);
+    await directory(folder);
+    const saved = ExportPreparationCandidateSchema.parse(await this.read(path.join(folder, 'selection.json'), manifestLimit));
+    if (saved.snapshotId !== id || saved.attemptId !== jobId) throw new Error('QUEUE_TICKET_MISMATCH');
+    const project = ProjectSchema.parse(saved.project);
+    if (project.id !== saved.projectId) throw new Error('QUEUE_PROJECT_MISMATCH');
+    return { ...saved, project };
+  }
+
+  async acquire(id: string, jobId: string): Promise<FrozenExportInput> {
+    const candidate = await this.candidate(id, jobId);
+    await assertFrozenOutputUnchanged(candidate);
+    const folder = this.snapshot(id);
+    const media = await readVerifiedExportMedia(candidate, { readAsset: async (_snapshotId, handle, mime) => {
+      await directory(this.root);
+      await directory(folder);
+      await directory(path.join(folder, 'media'));
+      const file = frozenAssetPath(folder, handle, mime);
+      if (!await checkFile(file)) throw new Error('FROZEN_MEDIA_UNAVAILABLE');
+      return readFrozenAssetFile(file, mime);
+    } });
+    return { candidate, media };
+  }
+
+  /** An abandoned or foreign file must not be swept up with our media. */
+  async release(id: string, jobId: string) {
+    const candidate = await this.candidate(id, jobId);
+    const folder = this.snapshot(id);
+    const media = path.join(folder, 'media');
+    if (candidate.mediaManifest.length) {
+      await directory(media);
+      for (const entry of candidate.mediaManifest) {
+        const file = frozenAssetPath(folder, entry.contentHandleId, entry.mimeType);
+        if (await checkFile(file)) await unlink(file);
+      }
+      await rmdir(media).catch(() => undefined);
+    }
+    await unlink(path.join(folder, 'selection.json'));
+    await rmdir(folder).catch(() => undefined);
+  }
+}
