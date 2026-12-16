@@ -1030,18 +1030,17 @@ export function replaceCharacterDefinitionInPlace(
   const srcActionById = new Map(srcActions.map((a) => [a.id, a]));
   const generatedActions: LayeredCharacterAction[] = [];
   const generatedMappings: CharacterUniversalMotionMapping[] = [];
-  const generatedByMotion = new Map<string, string>();
+  const generatedByAction = new Map<string, string>();
+  const nextPreferredMappings = new Map<string, CharacterUniversalMotionMapping>();
   const resolveActionId = (srcActionId: string): string | null => {
     const byId = dstActions.find(a => a.id === srcActionId && (!('kind' in a) || !a.instanceScope));
     if (byId) return byId.id;
     const source = srcActionById.get(srcActionId);
     const sourceMotion = sourceChar.mode === 'adaptive-parts' && source && 'kind' in source && !source.instanceScope
-      ? sourceChar.universalMotionMappings?.find(item => item.generatedActionId === source.id) : undefined;
+      ? (sourceChar.universalMotionActionSources?.find(item => item.generatedActionId === source.id) ??
+        sourceChar.universalMotionMappings?.find(item => item.generatedActionId === source.id)) : undefined;
     if (sourceMotion && targetChar.mode === 'adaptive-parts' && targetChar.bones?.length) {
-      const matching = targetChar.universalMotionMappings?.find(item => item.universalMotionId === sourceMotion.universalMotionId);
-      const existing = matching && dstActions.find(a => a.id === matching.generatedActionId && 'kind' in a && !a.instanceScope);
-      if (existing && !Object.keys(input.targetOverrides?.boneMap ?? {}).length) return existing.id;
-      const generated = generatedByMotion.get(sourceMotion.universalMotionId);
+      const generated = generatedByAction.get(srcActionId);
       if (generated) return generated;
       if (dstActions.length + generatedActions.length >= 64) return null;
       const sourceRules = new Map(sourceMotion.rules.map(rule => [rule.sourceSlot, rule]));
@@ -1061,8 +1060,11 @@ export function replaceCharacterDefinitionInPlace(
         id: crypto.randomUUID(), name, kind: 'layered', tracks: [], boneTracks: plan.boneTracks,
       });
       generatedActions.push(action);
-      generatedMappings.push(CharacterUniversalMotionMappingSchema.parse({ ...sourceMotion, generatedActionId: action.id, rules: plan.rules }));
-      generatedByMotion.set(sourceMotion.universalMotionId, action.id);
+      const mapping = CharacterUniversalMotionMappingSchema.parse({ ...sourceMotion, generatedActionId: action.id, rules: plan.rules });
+      generatedMappings.push(mapping);
+      if (sourceChar.mode === 'adaptive-parts' && sourceChar.universalMotionMappings?.some(item => item.generatedActionId === srcActionId))
+        nextPreferredMappings.set(sourceMotion.universalMotionId, mapping);
+      generatedByAction.set(srcActionId, action.id);
       return action.id;
     }
     const srcName = source?.name.trim().toLowerCase();
@@ -1306,9 +1308,11 @@ export function replaceCharacterDefinitionInPlace(
     const mappings = character.structureMappings?.filter(item => item.sourceCharacterId !== sourceChar.id) ?? [];
     return { ...character,
       ...(generatedActions.length ? { actions: [...(character.actions ?? []), ...generatedActions] } : {}),
-      ...(generatedMappings.length ? { universalMotionMappings: [
-        ...(character.universalMotionMappings ?? []).filter(item => !generatedByMotion.has(item.universalMotionId)),
-        ...generatedMappings,
+      ...(generatedMappings.length ? { universalMotionActionSources: [...(character.universalMotionActionSources ?? [])
+        .filter(item => character.actions?.some(action => action.id === item.generatedActionId)), ...generatedMappings] } : {}),
+      ...(nextPreferredMappings.size ? { universalMotionMappings: [
+        ...(character.universalMotionMappings ?? []).filter(item => !nextPreferredMappings.has(item.universalMotionId)),
+        ...nextPreferredMappings.values(),
       ] } : {}),
       ...(replacementMapping && input.targetOverrides ? { structureMappings: [...mappings, replacementMapping] } : {}),
     };

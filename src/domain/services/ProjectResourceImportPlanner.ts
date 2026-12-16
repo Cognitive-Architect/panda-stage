@@ -731,7 +731,7 @@ function collectResourceClosure(
       }
       // R010: Collect any project-level UniversalMotionAsset referenced by this Character's
       // universalMotionMappings so cross-project import preserves independent universal motions!
-      for (const mapping of character.universalMotionMappings ?? []) {
+      for (const mapping of [...character.universalMotionMappings ?? [], ...character.universalMotionActionSources ?? []]) {
         const isBuiltin = BUILTIN_UNIVERSAL_MOTIONS.some(
           (b) => b.id === mapping.universalMotionId || b.builtInKey === mapping.universalMotionId,
         );
@@ -2704,7 +2704,7 @@ export function buildImportedProjectCandidate(options: {
 
       // R010: Preserve & remap Character universalMotionMappings (both builtin:* and imported
       // project-level UniversalMotionAssets, plus remapped generatedActionId and local bone rules).
-      const universalMotionMappings = character.universalMotionMappings?.flatMap((mapping) => {
+      const remapUniversalMapping = (mapping: NonNullable<typeof character.universalMotionMappings>[number]) => {
         const isBuiltin = BUILTIN_UNIVERSAL_MOTIONS.some(
           (b) => b.id === mapping.universalMotionId || b.builtInKey === mapping.universalMotionId,
         );
@@ -2725,7 +2725,9 @@ export function buildImportedProjectCandidate(options: {
           generatedActionId: mappedGenActionId,
           rules: mapping.rules.map((rule) => ({ ...rule })),
         }];
-      });
+      };
+      const universalMotionMappings = character.universalMotionMappings?.flatMap(remapUniversalMapping);
+      const universalMotionActionSources = character.universalMotionActionSources?.flatMap(remapUniversalMapping);
 
       return {
         ...character,
@@ -2785,6 +2787,7 @@ export function buildImportedProjectCandidate(options: {
         ...(bindPose ? { bindPose } : {}),
         ...(vectorSkins ? { vectorSkins } : {}),
         ...(bitmapSkins ? { bitmapSkins } : {}),
+        universalMotionActionSources,
         ...(universalMotionMappings && universalMotionMappings.length > 0
           ? { universalMotionMappings }
           : { universalMotionMappings: undefined }),
@@ -3123,6 +3126,9 @@ export function buildImportedProjectCandidate(options: {
     return { ...source, id, content, name: allocateUniqueResourceName(source.name, occupiedCompositionNames).name,
       createdAt: updatedAtIso, updatedAt: updatedAtIso };
   });
+  const importedPrivateActions = new Map<string, CharacterAction[]>();
+  const sourceCharactersById = new Map(sourceProject.characters.map(actor => [actor.id, actor]));
+  const targetCharactersById = new Map([...targetProject.characters, ...importedCharacters].map(actor => [actor.id, actor]));
   const processedShots = new Set<string>();
   const importedTakeSets: NonNullable<Project['shotTakes']> = [];
   for (const selection of selectedOrder) {
@@ -3154,15 +3160,48 @@ export function buildImportedProjectCandidate(options: {
       instanceIds.set(key, mapped);
       return mapped;
     };
-    const build = (content: ShotSource['snapshot'], captureSceneIds = false) =>
-      buildShotFromTemplateSnapshot(rebindShotContentCharacterActions(sourceProject, content), {
+    const privateIds = new Map<string, string>();
+    const build = (content: ShotSource['snapshot'], captureSceneIds = false) => {
+      const carried = new Set<string>();
+      if (whole) {
+        const layers = new Map(content.layers.map(item => [item.id, item]));
+        for (const event of [...content.timelineEvents, ...content.retainedBeyondDuration?.timelineEvents ?? []]) {
+          if (event.type !== 'character-action') continue;
+          const layer = layers.get(event.layerId);
+          if (layer?.source.kind !== 'character') continue;
+          const sourceId = layer.source.characterId;
+          const action = sourceCharactersById.get(sourceId)?.actions?.find(item => item.id === event.actionId);
+          if (!action || !('kind' in action) || action.instanceScope?.layerId !== event.layerId || !action.originActionId) continue;
+          carried.add(action.id);
+          if (privateIds.has(action.id)) continue;
+          const targetId = remapCharacter(sourceId);
+          const owner = targetCharactersById.get(targetId);
+          const originId = remapAction(sourceId, action.originActionId);
+          if (owner?.mode !== 'adaptive-parts' || !owner.actions?.some(row => row.id === originId))
+            throw new Error(`“${action.name}”的共享原动作没有随完整镜头导入。`);
+          const carriedActions = importedPrivateActions.get(targetId) ?? [];
+          const names = new Set([...owner.actions, ...carriedActions].map(item => normalizeResourceName(item.name)));
+          const name = names.has(normalizeResourceName(action.name))
+            ? allocateUniqueResourceName(action.name.slice(0, 54), names).name : action.name;
+          const newId = allocateId();
+          const clean = { ...action, originActionId: undefined, instanceScope: undefined };
+          const moved = remapCharacterActions([clean], remapAnimation, id => remapPart(sourceId, id), () => newId).actions?.[0];
+          if (!moved || !('kind' in moved)) throw new Error('无法复制完整镜头的私有动作。');
+          carriedActions.push({ ...moved, name, originActionId: originId, instanceScope: { layerId: instanceId('layer', event.layerId) } });
+          importedPrivateActions.set(targetId, carriedActions);
+          privateIds.set(action.id, newId);
+        }
+      }
+      return buildShotFromTemplateSnapshot(rebindShotContentCharacterActions(sourceProject, content, carried), {
         allocateId,
         name: allocatedName.name,
         ...(whole && content.recurringRules?.length ? { recurringRules: content.recurringRules } : {}),
         ...(captureSceneIds && sourceLink ? { onLayerIds: ids => { layerIds = ids; } } : {}),
-        ...(sourceTakeSet ? { instanceId } : {}),
-        remap: definitionRemap,
+        ...(whole ? { instanceId } : {}),
+        remap: whole ? { ...definitionRemap, actionId: (owner, source) => carried.has(source)
+          ? privateIds.get(source)! : remapAction(owner, source) } : definitionRemap,
       });
+    };
     const rebased = build(snapshot, true);
     if (sourceTakeSet && !('snapshot' in template)) {
       const activeId = allocateId();
@@ -3199,10 +3238,13 @@ export function buildImportedProjectCandidate(options: {
 
   // Strip undefined optional fields cleanly before strict Zod parse.
   const cleanedCharacters = importedCharacters.map((character) => {
-    const rest = { ...character };
+    const privateActions = importedPrivateActions.get(character.id);
+    const rest = privateActions && character.mode === 'adaptive-parts'
+      ? { ...character, actions: [...character.actions ?? [], ...privateActions] } : { ...character };
     if (rest.mode === 'adaptive-parts') {
       if (rest.motionMappings === undefined) delete rest.motionMappings;
       if (rest.universalMotionMappings === undefined) delete rest.universalMotionMappings;
+      if (rest.universalMotionActionSources === undefined) delete rest.universalMotionActionSources;
     }
     if (rest.actions === undefined) delete rest.actions;
     return rest;
@@ -3268,6 +3310,7 @@ export function buildImportedProjectCandidate(options: {
       importedActions.push({ sourceId: source.id, characterId: owner.id, actionId: mapped.id });
       return { ...mapped, name: plan.name };
     });
+    additions.push(...importedPrivateActions.get(owner.id) ?? []);
     const resources = actorResources.plans.filter(plan => plan.binding.characterId === owner.id).map(plan =>
       remapActorResource(plan.resource, plan.binding, allocateId(), plan.name, remapAsset));
     const poses = resources.flatMap(item => item.kind === 'character-pose' ? [item.definition] : []);

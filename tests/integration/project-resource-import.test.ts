@@ -1,3 +1,4 @@
+import { duplicateCharacterActionForInstance } from '../../src/domain/services/CharacterActionCopyService';
 import { planCharacterBodyPose } from '../../src/domain/services/CharacterBodyPoseService';
 import { setResourceLibraryCharacterMode } from '../../src/domain/services/ResourceLibraryCharacterSync';
 import { ExportQueueStore } from '../../src/main/services/ExportQueueStore';
@@ -1344,7 +1345,16 @@ describe('ProjectResourceImportService integration', () => {
       position: { x: 240, y: 240 } }).project;
     const acted = applyUniversalMotionRetarget(withAsset, motion.id,
       { shotId, layerId: lead.layer.id, startMs: 1000, weight: 0.5 }).project;
-    const alternate = preserveShotTakes(fork, acted);
+    const secondPlacement = acted.shots[0]!.timelineEvents.find(event => event.type === 'character-action' && event.startMs === 1000)!;
+    const privateCopy = duplicateCharacterActionForInstance(acted, { shotId, layerId: lead.layer.id, eventId: secondPlacement.id });
+    const privateEvent = privateCopy.project.shots[0]!.timelineEvents.find(event => event.id === secondPlacement.id)!;
+    if (privateEvent.type !== 'character-action') throw new Error('Expected a private bone action.');
+    const retuned = ProjectSchema.parse({ ...privateCopy.project, characters: privateCopy.project.characters.map(owner =>
+      owner.mode === 'adaptive-parts' ? { ...owner, actions: owner.actions?.map(action =>
+        action.id === privateEvent.actionId && 'kind' in action ? { ...action, boneTracks: action.boneTracks?.map(track => ({
+          ...track, keys: track.keys.map(frame => track.property === 'transform.rotationDeg' ? { ...frame, value: 65 } : frame),
+        })) } : action) } : owner) });
+    const alternate = preserveShotTakes(fork, retuned);
     const mixed = editShotTake(alternate, shotId, { kind: 'switch', takeId: originalId });
     const locked = editShotApproval(mixed, shotId, 'finalize');
     const fixtures = [
@@ -1410,7 +1420,11 @@ describe('ProjectResourceImportService integration', () => {
     expect(changed.timelineEvents[0]?.id).toBe(copied.timelineEvents[0]?.id);
     const evt = changed.timelineEvents.find(event => event.startMs === 1000)!;
     expect(readDesktopActionSource(switched, { shotId: changed.id, layerId: changed.layers[0]!.id, eventId: evt.id }))
-      .toMatchObject({ characterId: outActor.id, editable: true, shotRange: { startMs: 1000 } });
+      .toMatchObject({ characterId: outActor.id, editable: true, shotRange: { startMs: 1000 },
+        action: { instanceScope: { layerId: changed.layers[0]!.id } },
+        source: { boneTracks: expect.arrayContaining([expect.objectContaining({ boneId, property: 'transform.rotationDeg',
+          keys: expect.arrayContaining([expect.objectContaining({ value: 65 })]) })]) } });
+    expect(copied.timelineEvents).not.toContainEqual(expect.objectContaining({ startMs: 1000 }));
     await projectService.save(targetRoot, switched);
     const saved = (await projectService.openReadOnly(targetRoot)).project;
     expect(editShotTake(saved, copied.id, { kind: 'switch', takeId: copySet.activeId }).shots[0]).toEqual(copied);

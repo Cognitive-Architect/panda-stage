@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   applyUniversalMotionRetarget, evaluateAnimationTrackAtTime, evaluateShotAtTime, planUniversalMotionRetarget,
-  ProjectSchema, type Project,
+  ProjectSchema, replaceCharacterDefinitionInPlace, type Project,
 } from '../../src/domain';
 import { buildBoneFixture, withBones } from '../helpers/boneTreeFixtures';
 
@@ -65,6 +65,41 @@ describe('Expansion #1777 axis retargeting', () => {
     const saved = planUniversalMotionRetarget(reopened, motionId, characterId);
     expect(saved.matchedSlots).toEqual(['torso']);
     expect(saved.boneTracks.every(track => track.boneId === duplicate)).toBe(true);
+  });
+
+  it('replaces both earlier and later placements of the same motion with their own authored rules', () => {
+    const { project, characterId, shotId, layerId } = rig();
+    const source = project.characters.find(item => item.id === characterId);
+    if (source?.mode !== 'adaptive-parts') throw new Error('Missing source rig.');
+    const targetId = crypto.randomUUID(), profileId = crypto.randomUUID();
+    const aliases = new Map(source.parts.map(part => [part.partId, crypto.randomUUID()]));
+    const boneIds = new Map(source.bones?.map(bone => [bone.id, crypto.randomUUID()]));
+    const profile = project.voiceProfiles.find(row => row.id === source.defaultVoiceProfileId)!;
+    const withTarget = ProjectSchema.parse({ ...project, characters: [...project.characters, {
+      ...source, id: targetId, name: '不同的演员', defaultVoiceProfileId: profileId,
+      parts: source.parts.map(part => ({ ...part, partId: aliases.get(part.partId) })),
+      bones: source.bones?.map(bone => ({ ...bone, id: boneIds.get(bone.id),
+        parentBoneId: bone.parentBoneId ? boneIds.get(bone.parentBoneId) : null,
+        partId: bone.partId ? aliases.get(bone.partId) : undefined })),
+    }], voiceProfiles: [...project.voiceProfiles, { ...profile, id: profileId, characterId: targetId }] });
+    const first = applyUniversalMotionRetarget(withTarget, motionId, { shotId, layerId, startMs: 0, endMs: 1000, weight: 0.8 }).project;
+    const both = applyUniversalMotionRetarget(first, motionId, { shotId, layerId, startMs: 1000, endMs: 2000, weight: 0.6,
+      rules: [{ sourceSlot: 'torso', targetBoneId: torso, mirror: false, amplitudeScale: 0.5, translationScale: 1,
+        translationScaleMode: 'auto-proportion' }] }).project;
+    const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(both)));
+    const result = replaceCharacterDefinitionInPlace(reopened, { shotId, layerId, targetCharacterId: targetId }).project;
+    const placed = result.shots[0]!.timelineEvents.filter(row => row.type === 'character-action');
+    expect(placed.map(event => [event.startMs, event.endMs, event.weight])).toEqual([[0, 1000, 0.8], [1000, 2000, 0.6]]);
+    const actor = result.characters.find(row => row.id === targetId);
+    if (actor?.mode !== 'adaptive-parts') throw new Error('Missing target rig.');
+    const finalTrackValues = placed.map(event => {
+      const action = actor.actions?.find(row => row.id === event.actionId);
+      if (!action || !('kind' in action)) throw new Error('Lost placed action.');
+      const y = action.boneTracks?.find(row => row.boneId === boneIds.get(torso) && row.property === 'transform.offsetY');
+      return y && evaluateAnimationTrackAtTime(y, 500);
+    });
+    expect(finalTrackValues).toEqual([5, 2.5]);
+    expect(actor.universalMotionActionSources).toHaveLength(2);
   });
 
   it('flags combined easing after a rotation and preserves the explicit interval bake', () => {

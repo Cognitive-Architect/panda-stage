@@ -94,6 +94,7 @@ export interface UniversalMotionRetargetPlan {
   readonly universalMotionName: string;
   readonly targetCharacterId: string;
   readonly durationMs: number;
+  readonly rootMotionMode: 'preserve' | 'in-place';
   readonly rules: readonly UniversalMotionRetargetRule[];
   readonly matchedSlots: readonly CharacterSemanticSlot[];
   readonly skippedSlots: readonly CharacterSemanticSlot[];
@@ -551,6 +552,7 @@ export function planUniversalMotionRetarget(
     universalMotionName: motion.name,
     targetCharacterId: target.id,
     durationMs: motion.durationMs,
+    rootMotionMode,
     rules,
     matchedSlots,
     skippedSlots,
@@ -917,25 +919,26 @@ export function applyUniversalMotionRetarget(
     boneTracks: plan.boneTracks,
   });
 
-  // R007: Do NOT overwrite the character's canonical non-mirrored saved mapping when applying a mirrored pass!
+  // Keep the provenance of each generated action. The canonical mapping is
+  // still a single non-mirrored preference per universal motion.
   const existingMappings = target.universalMotionMappings ?? [];
-  let nextMappings = existingMappings;
-  if (!options.mirror) {
-    const savedMapping = CharacterUniversalMotionMappingSchema.parse({
-      universalMotionId: plan.universalMotionId,
-      generatedActionId: actionId,
-      rules: plan.rules,
-      rootMotionMode: options.rootMotionMode ?? 'preserve',
-      allowExaggeration: options.allowExaggeration === true,
-    });
-    nextMappings = existingMappings.some((m) => m.universalMotionId === plan.universalMotionId)
-      ? existingMappings.map((m) => (m.universalMotionId === plan.universalMotionId ? savedMapping : m))
-      : [...existingMappings, savedMapping];
-  }
-
+  const savedMapping = CharacterUniversalMotionMappingSchema.parse({
+    universalMotionId: plan.universalMotionId,
+    generatedActionId: actionId,
+    rules: plan.rules,
+    rootMotionMode: plan.rootMotionMode,
+    allowExaggeration: options.allowExaggeration === true,
+  });
+  const nextMappings = options.mirror ? existingMappings :
+    [...existingMappings.filter(row => row.universalMotionId !== plan.universalMotionId), savedMapping];
+  const livingActions = new Set(actions.map(row => row.id));
+  const actionSources = new Map([...existingMappings, ...target.universalMotionActionSources ?? []]
+    .filter(row => livingActions.has(row.generatedActionId)).map(row => [row.generatedActionId, row]));
+  actionSources.set(actionId, savedMapping);
   const nextTarget = AdaptivePartsCharacterSchema.parse({
     ...target,
     actions: [...actions, action],
+    universalMotionActionSources: [...actionSources.values()],
     ...(nextMappings.length > 0 ? { universalMotionMappings: nextMappings } : {}),
   });
 

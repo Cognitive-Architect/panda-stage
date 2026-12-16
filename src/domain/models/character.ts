@@ -1321,6 +1321,11 @@ const AdaptivePartsCharacterCurrentSchema = AdaptivePartsCharacterV39Schema.safe
   /** Multi-bone bitmap mesh skinning bindings (V3). */
   bitmapSkins: CharacterBitmapSkinsSchema,
   /** Saved universal motion retargeting rules for this Character (V5). */
+  /** Provenance for each generated shared action, independent of the latest reusable mapping. */
+  universalMotionActionSources: z.array(CharacterUniversalMotionMappingSchema).max(64).refine(
+    entries => new Set(entries.map(item => item.generatedActionId)).size === entries.length,
+    'Each generated action may have one universal-motion source.',
+  ).optional(),
   universalMotionMappings: z.array(CharacterUniversalMotionMappingSchema).max(64).refine(
     (entries) => new Set(entries.map(({ universalMotionId }) => universalMotionId)).size === entries.length,
     'Each universal motion may have one saved mapping per Character.',
