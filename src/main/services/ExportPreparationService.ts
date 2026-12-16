@@ -1,3 +1,4 @@
+import { projectCompositionExport } from '../../shared/composition-export';
 import { createHash, randomUUID } from 'node:crypto';
 import type { ProductionCheck, ExportReuseEstimate } from '../../shared/export-production-check';
 import { inspectProduction, installedFamilies, outputSpace } from './export-production-check';
@@ -10,7 +11,7 @@ import {
   unlink,
 } from 'node:fs/promises';
 import path from 'node:path';
-import { configureFormalOutput, freezeVideoOutputProfile, type ExportVideoFormat } from '../../shared/export-output-profile';
+import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION, configureFormalOutput, freezeVideoOutputProfile, type ExportVideoFormat } from '../../shared/export-output-profile';
 import {
   ProjectSchema,
   type Asset,
@@ -111,6 +112,7 @@ interface ActivePreparation {
 
 interface StoredCandidate {
   candidate: ExportPreparationCandidate;
+  sourceSignature?: string;
   invalid?: boolean;
   retryExpiresAt: number;
   expiryTimer?: ReturnType<typeof setTimeout>;
@@ -579,8 +581,8 @@ export class ExportPreparationService {
         projectResult.error.message,
       );
     }
-    const project = projectResult.data;
-    if (project.id !== request.projectId) {
+    const sourceProject = projectResult.data;
+    if (sourceProject.id !== request.projectId) {
       return this.block(
         request.attemptId,
         [
@@ -597,7 +599,7 @@ export class ExportPreparationService {
     if (
       tracked.revision !== request.revision ||
       tracked.dirty !== request.dirty ||
-      !projectsEqual(tracked.project, project)
+      !projectsEqual(tracked.project, sourceProject)
     ) {
       return this.block(
         request.attemptId,
@@ -654,19 +656,32 @@ export class ExportPreparationService {
     let snapshotDirectoryCreated = false;
 
     try {
-      const scope = request.scope && resolveExportScope(project, request.scope);
-      const renderSettings = request.output
-        ? configureFormalOutput(request.output, selection.pngSequence ? 'images' : selection.videoFormat ?? 'mp4', request.gifLoop)
-        : selection.pngSequence ? EXPORT_PREPARATION_RENDER_SETTINGS
+      const projection = request.composition ? projectCompositionExport(sourceProject, request.composition) : undefined;
+      const project = projection?.project ?? sourceProject;
+      const requestedScope = projection?.scope ?? request.scope;
+      const pngSequence = selection.pngSequence && projection
+        ? { ...selection.pngSequence, shotId: projection.shotId, layerId: undefined, range: undefined }
+        : selection.pngSequence;
+      const output = request.output ?? (projection ? {
+        ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION,
+        width: projection.stageSize ? Math.max(2, Math.ceil(projection.stageSize.width / 2) * 2) : sourceProject.width,
+        height: projection.stageSize ? Math.max(2, Math.ceil(projection.stageSize.height / 2) * 2) : sourceProject.height,
+        ...(pngSequence ? { audio: false, transparent: pngSequence.transparent } : {}),
+      } : undefined);
+      const cameraMode = projection?.stageSize ? 'static' : request.cameraMode;
+      const scope = requestedScope && resolveExportScope(project, requestedScope);
+      const renderSettings = output
+        ? configureFormalOutput(output, pngSequence ? 'images' : selection.videoFormat ?? 'mp4', request.gifLoop)
+        : pngSequence ? EXPORT_PREPARATION_RENDER_SETTINGS
           : freezeVideoOutputProfile(selection.videoFormat ?? 'mp4', request.videoOutput, request.gifLoop ?? project.exportPreferences?.gifLoop);
       if (scope) formalFrameCount(scope.durationMs, renderSettings.fps);
-      if (request.output && !selection.pngSequence) {
-        await this.options.validateVideoOutput?.(selection.videoFormat ?? 'mp4', request.output);
+      if (output && !pngSequence) {
+        await this.options.validateVideoOutput?.(selection.videoFormat ?? 'mp4', output);
         this.throwIfCancelled(active);
       }
-      const sequence = selection.pngSequence ? planPngSequenceFrames(project, selection.pngSequence, request.scope, renderSettings.fps) : undefined;
+      const sequence = pngSequence ? planPngSequenceFrames(project, pngSequence, requestedScope, renderSettings.fps) : undefined;
       const selectedShots = scope?.shots ?? sequence?.shots ?? project.shots;
-      const imagesOnly = Boolean(selection.pngSequence) || selection.videoFormat === 'gif' || request.output?.audio === false;
+      const imagesOnly = Boolean(pngSequence) || selection.videoFormat === 'gif' || output?.audio === false;
       let shotStart = 0;
       const visibleAudioShots = new Set(selectedShots.map(shot => shot.id));
       const shots = project.shots.flatMap(shot => {
@@ -679,8 +694,8 @@ export class ExportPreparationService {
       });
       const visualProject = { ...project, shots };
       const outputProject = sequence?.selectedLayer ? { ...project, shots: [sequence.outputShot] } : visualProject;
-      const issues = evaluateExportPreparationSupport(outputProject, request.cameraMode,
-        { imagesOnly, workbench: request.output !== undefined });
+      const issues = evaluateExportPreparationSupport(outputProject, cameraMode,
+        { imagesOnly, workbench: output !== undefined });
       const advisory = new Map<string, ExportMediaAdvisory>();
       const media = collectExportPreparationMedia(visualProject, sequence?.selectedLayer?.id, request.checkProduction
         ? notice => { advisory.set([notice.kind, notice.shotId, notice.location].join('/'), notice); } : undefined)
@@ -688,12 +703,12 @@ export class ExportPreparationService {
       const mediaSizes = new Map<string, number>();
       const budgetEntries: Array<{ byteLength: number; location: string; kind: Asset['kind'] }> = [];
 
-      const targetAtStart = await captureTargetIdentity(selection.targetPath, Boolean(selection.pngSequence));
+      const targetAtStart = await captureTargetIdentity(selection.targetPath, Boolean(pngSequence));
       if (!sameTarget(selection, targetAtStart)) {
         issues.push(this.outputChangedIssue());
         return this.block(request.attemptId, issues, 'target changed before preflight');
       }
-      if (await outputConflictsWithProject(selection, project)) {
+      if (await outputConflictsWithProject(selection, sourceProject)) {
         issues.push({
           code: 'OUTPUT_TARGET_CHANGED',
           location: '输出位置',
@@ -703,7 +718,7 @@ export class ExportPreparationService {
         return this.block(request.attemptId, issues, 'output target aliases a project file');
       }
 
-      const workbench = request.output !== undefined;
+      const workbench = output !== undefined;
       const maxEntries = workbench ? EXPORT_WORKBENCH_RESOURCE_BOUNDS.maximumFrozenEntries : EXPORT_PREPARATION_MAX_ASSETS;
       if (media.length > maxEntries) {
         issues.push({
@@ -771,9 +786,9 @@ export class ExportPreparationService {
 
       let preflight: ProductionCheck | undefined;
       if (request.checkProduction) {
-        const range = scope ?? resolveExportScope(project, selection.pngSequence
-          ? { kind: 'shot', shotId: selection.pngSequence.shotId } : { kind: 'project' });
-        const local = !scope ? selection.pngSequence?.range : undefined;
+        const range = scope ?? resolveExportScope(project, pngSequence
+          ? { kind: 'shot', shotId: pngSequence.shotId } : { kind: 'project' });
+        const local = !scope ? pngSequence?.range : undefined;
         const counts = { assets: media.length, audioAssets: media.filter(e => e.asset.kind === 'audio').length };
         preflight = await inspectProduction({
           project, render: renderSettings, imagesOnly, ...counts, advisory: advisory.values(), shotIds: visibleAudioShots, layerId: sequence?.selectedLayer?.id,
@@ -877,7 +892,7 @@ export class ExportPreparationService {
       }
 
       this.throwIfCancelled(active);
-      const targetAtEnd = await captureTargetIdentity(selection.targetPath, Boolean(selection.pngSequence));
+      const targetAtEnd = await captureTargetIdentity(selection.targetPath, Boolean(pngSequence));
       if (!sameTarget(selection, targetAtEnd)) {
         issues.push(this.outputChangedIssue());
       }
@@ -894,7 +909,7 @@ export class ExportPreparationService {
       } else if (
         currentAtEnd.revision !== request.revision ||
         currentAtEnd.dirty !== request.dirty ||
-        !projectsEqual(currentAtEnd.project, project)
+        !projectsEqual(currentAtEnd.project, sourceProject)
       ) {
         issues.push(this.projectChangedIssue());
       }
@@ -920,12 +935,14 @@ export class ExportPreparationService {
         openInstanceId: request.openInstanceId,
         revision: request.revision,
         dirtyAtCapture: request.dirty,
-        ...(selection.pngSequence ? { pngSequence: selection.pngSequence } : {}),
+        ...(pngSequence ? { pngSequence: pngSequence } : {}),
         capturedAt: this.now().toISOString(),
         project,
-        ...(request.scope ? { scope: request.scope } : {}),
+        ...(requestedScope ? { scope: requestedScope } : {}),
         renderSettings,
-        cameraMode: request.cameraMode,
+        cameraMode,
+        ...(request.composition ? { composition: request.composition } : {}),
+        ...(projection?.stageSize ? { stageSize: projection.stageSize } : {}),
         ...(request.dialogueSilence ? { dialogueSilence: request.dialogueSilence } : {}),
         supportProfileVersion: EXPORT_PREPARATION_SUPPORT_PROFILE.version,
         supportProfile: EXPORT_PREPARATION_SUPPORT_PROFILE,
@@ -947,6 +964,7 @@ export class ExportPreparationService {
       }
       this.candidates.set(snapshotId, {
         candidate: structuredClone(candidate),
+        ...(projection ? { sourceSignature: projectSignature(sourceProject) } : {}),
         retryExpiresAt: this.now().getTime() + EXPORT_RETRY_RETENTION_MS,
       });
       this.scheduleCandidateExpiry(snapshotId);
@@ -1043,7 +1061,8 @@ export class ExportPreparationService {
       !allowStaleRevision &&
       (current.revision !== candidate.revision ||
         current.dirty !== candidate.dirtyAtCapture ||
-        !projectsEqual(current.project, candidate.project))
+        (stored.sourceSignature ? projectSignature(current.project) !== stored.sourceSignature
+          : !projectsEqual(current.project, candidate.project)))
     ) {
       throw new Error('PROJECT_SNAPSHOT_CHANGED');
     }
@@ -1569,6 +1588,10 @@ export class ExportPreparationService {
       nextStep: '\u8bf7\u9009\u62e9\u201c\u6309\u5f53\u524d\u5185\u5bb9\u91cd\u65b0\u5bfc\u51fa\u201d\uff0c\u521b\u5efa\u65b0\u7684\u5185\u5bb9\u5feb\u7167\u3002',
     };
   }
+}
+
+function projectSignature(project: Project): string {
+  return createHash('sha256').update(JSON.stringify(project)).digest('hex');
 }
 
 function projectsEqual(left: Project, right: Project): boolean {

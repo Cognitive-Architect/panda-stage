@@ -1,3 +1,4 @@
+import type { CompositionExportSelection } from '../../shared/composition-export';
 import { CompositionWorkspaceControls } from './CompositionWorkspaceControls';
 import { exportFormatPreference } from './exportWorkbenchPreferences';
 import type { DynamicToolGuide } from '../features/canvas/DynamicToolStageGuide';
@@ -2854,7 +2855,7 @@ export function EditorShell(): React.JSX.Element {
     }
   };
 
-  const beginFormalExportFlow = async (pngSequence?: PngSequenceOptions, configured?: ExportPreferences, scope?: ExportScope, output?: ExportOutputConfiguration, enqueue?: EditorDelivery, checkProduction = false): Promise<void> => {
+  const beginFormalExportFlow = async (pngSequence?: PngSequenceOptions, configured?: ExportPreferences, scope?: ExportScope, output?: ExportOutputConfiguration, enqueue?: EditorDelivery, checkProduction = false, composition?: CompositionExportSelection): Promise<void> => {
     if (exportTaskIsActive(exportTaskRef.current)) {
       setExportSurfaceOpen(true);
       return;
@@ -3074,6 +3075,7 @@ export function EditorShell(): React.JSX.Element {
         ...(scope ? { scope } : {}),
         ...(output ? { output } : {}),
         ...(checkProduction && { checkProduction: true }),
+        ...(composition ? { composition } : {}),
         ...(Object.keys(silenceAtCapture).length > 0 ? { dialogueSilence: silenceAtCapture } : {}),
         project: structuredClone(captured.project),
       });
@@ -3179,13 +3181,13 @@ export function EditorShell(): React.JSX.Element {
     }
   };
 
-  const confirmExportOptions = (preferences: ExportPreferences, pngSequence: PngSequenceOptions | undefined, scope: ExportScope, output: ExportOutputConfiguration, enqueue?: EditorDelivery, checkProduction = false): void => {
+  const confirmExportOptions = (preferences: ExportPreferences, pngSequence: PngSequenceOptions | undefined, scope: ExportScope, output: ExportOutputConfiguration, enqueue?: EditorDelivery, checkProduction = false, composition?: CompositionExportSelection): void => {
     const snapshot = editorProjectStore.getSnapshot();
     if (!snapshot) return;
     setRecentExportPreferences(preferences);
     exportFormatPreference.write(preferences);
     setExportOptionsOpen(false);
-    void beginFormalExportFlow(pngSequence, preferences, scope, output, enqueue, checkProduction);
+    void beginFormalExportFlow(pngSequence, preferences, scope, output, enqueue, checkProduction, composition);
   };
 
   const onExportVideo = (): void => {
@@ -4188,6 +4190,7 @@ export function EditorShell(): React.JSX.Element {
             project={projectSnapshot.project}
             shot={projectSnapshot.project.shots.find(({ id }) => id === currentShotId)}
             selectedLayerId={selectionStore.getSelectedLayerId()}
+            editingCompositionId={editorProjectStore.getCompositionDefinition()?.id}
             initial={recentExportPreferences ?? projectSnapshot.project.exportPreferences ?? DEFAULT_EXPORT_PREFERENCES}
             projectRoot={projectSnapshot.projectRoot}
             dialogueSilence={dialogueSilence}

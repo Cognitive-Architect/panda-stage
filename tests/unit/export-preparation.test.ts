@@ -1970,6 +1970,29 @@ describe('DL-01 export preparation domain rules', () => {
 });
 
 describe('ExportPreparationService', () => {
+  it('freezes the original dirty snapshot but gives the formal export an isolated native stage and media', async () => {
+    const { sealComposition, setCompositionCrop } = await import('../../src/domain/services/CompositionService');
+    const media = new Map<string, Uint8Array>();
+    const base = projectWithMedia(media);
+    const sealed = sealComposition(base, IDS.shot, { name: 'Reusable performance', layerIds: [IDS.layerAsset] });
+    const project = setCompositionCrop(sealed.project, sealed.definition.id, { x: 60, y: 40, width: 640, height: 480 });
+    const fixture = await harness({ project, media });
+    const selection = await selectOutput(fixture);
+    const request = requestFor(fixture, selection.selectionId);
+    const result = await fixture.service.prepare({ ...request, composition: { kind: 'definition', compositionId: sealed.definition.id } });
+    expect(result.status === 'BLOCK' ? result.issues : result.status).toBe('PREPARATION_READY');
+    if (result.status !== 'PREPARATION_READY') return;
+    const { snapshotId } = result.candidate;
+    const acquired = await fixture.service.acquireCandidateForExport(snapshotId);
+    expect(acquired.candidate.stageSize).toEqual({ width: 640, height: 480 });
+    expect(acquired.candidate.project.shots.map(shot => shot.id)).toEqual([sealed.definition.id]);
+    expect(acquired.candidate.mediaManifest).toHaveLength(1);
+    expect(fixture.getCurrent().project.shots[0]?.id).toBe(IDS.shot);
+    fixture.service.releaseCandidateExport(snapshotId);
+    fixture.setCurrent({ ...fixture.getCurrent(), project: { ...project, name: 'Changed source' } });
+    await expect(fixture.service.acquireCandidateForExport(snapshotId)).rejects.toThrow('PROJECT_SNAPSHOT_CHANGED');
+  });
+
   it('freezes the actual dirty Project revision and copies verified source content', async () => {
     const fixture = await harness();
     const selection = await selectOutput(fixture);

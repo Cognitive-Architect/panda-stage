@@ -556,8 +556,8 @@ export function ExportRendererApp(): React.JSX.Element {
     try {
       const surfaces = surfacesRef.current ?? (surfacesRef.current = new ExportOutputSurfaces());
       outputCanvas = composeCapturedExportOutput(canvas, surfaces, {
-        authorWidth: project.width,
-        authorHeight: project.height,
+        authorWidth: formalRequest?.stageSize?.width ?? project.width,
+        authorHeight: formalRequest?.stageSize?.height ?? project.height,
         settings: formalRequest?.renderSettings,
         observationRegion: formalRequest?.observationRegion,
         localizedObservationComposite: exportDirtyRects,
@@ -690,6 +690,7 @@ export function ExportRendererApp(): React.JSX.Element {
         captions={captions}
         showStageLabel={false}
         solidClear={formalRequest?.solidClear}
+        stageSize={formalRequest?.stageSize}
         drawMode={exportStageDrawMode}
         directOutput={directOutput}
         dirtyRectScope={exportDirtyRects && exportStageDrawMode === 'explicit-sync' ? formalRequest?.jobId : undefined}

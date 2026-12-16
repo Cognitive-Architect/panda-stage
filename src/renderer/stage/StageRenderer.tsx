@@ -84,6 +84,7 @@ import {
 
 interface StageRendererProps {
   solidClear?: boolean;
+  stageSize?: { width: number; height: number };
   directOutput?: DirectExportViewport;
   dirtyRectScope?: string;
   previewDirtyRectScope?: string;
@@ -551,6 +552,7 @@ export function StageRenderer({
   showStageLabel = true,
   drawMode = 'legacy-raf',
   solidClear = false,
+  stageSize,
   directOutput,
   dirtyRectScope,
   previewDirtyRectScope,
@@ -603,7 +605,7 @@ export function StageRenderer({
           .filter(([assetId, url]) => assetUrls[assetId] === url)
           .map(([assetId]) => assetId),
       );
-      const model = buildStageRenderModel(project, evaluatedShot, assetUrls, failedImageAssetIds, { camera });
+      const model = buildStageRenderModel(stageSize ? { ...project, ...stageSize } : project, evaluatedShot, assetUrls, failedImageAssetIds, { camera });
       recordPreviewDuration('stage-render-model', startedAt, {
         timeMs: evaluatedShot.timeMs,
         layerCount: model.layers.length,
@@ -618,7 +620,7 @@ export function StageRenderer({
         error: error instanceof Error ? error : new Error('舞台模型无效。'),
       };
     }
-  }, [assetUrls, camera, evaluatedShot, failedExpressionUrls, project]);
+  }, [assetUrls, camera, evaluatedShot, failedExpressionUrls, project, stageSize]);
   const layers = modelResult.model?.layers ?? [];
   const { sources, imageSourceKey } = useMemo(() => {
     const sources = buildStagePartSources(modelResult.model?.layers ?? [], project.id);

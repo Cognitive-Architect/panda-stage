@@ -66,7 +66,8 @@ it('packages editable nested choreography once, remapping both actors and sound 
   const [a, b] = imported.content.layers;
   if (a?.source.kind !== 'composition' || b?.source.kind !== 'composition') throw new Error('Expected shared children.');
   expect(a.source.compositionId).toBe(b.source.compositionId);
-  const shared = installed.compositions!.find(row => row.id === a.source.compositionId)!;
+  const childId = a.source.compositionId;
+  const shared = installed.compositions!.find(row => row.id === childId)!;
   expect(shared.id).not.toBe(duo.definition.id);
   expect(shared.content.layers.map(layer => layer.source.kind)).toEqual(['character', 'character']);
   expect(shared.content.layers.find(row => row.id === partnerLayerId)?.parentLayerId).toBe(IDS.layerChar);
@@ -95,7 +96,8 @@ it('packages editable nested choreography once, remapping both actors and sound 
   const upgradedInstance = upgradedRoot.content.layers[0]!;
   expect(upgradedInstance.source.kind).toBe('composition');
   if (upgradedInstance.source.kind !== 'composition') throw new Error('Expected nested composition.');
-  expect(upgraded.compositions!.find(row => row.id === upgradedInstance.source.compositionId)?.content.layers[1]?.opacity).toBe(0.62);
+  const upgradedChildId = upgradedInstance.source.compositionId;
+  expect(upgraded.compositions!.find(row => row.id === upgradedChildId)?.content.layers[1]?.opacity).toBe(0.62);
   expect(upgraded.shots[0]?.layers.find(row => row.id === withInstance.layer.id)?.source).toEqual(withInstance.layer.source);
   const frozen = editNativeLibraryMode(reopened, binding.id, binding.versionId, 'frozen');
   const independent = editNativeLibraryMode(reopened, binding.id, binding.versionId, 'independent');
@@ -103,4 +105,42 @@ it('packages editable nested choreography once, remapping both actors and sound 
   expect(nativeLibraryUpgradeReason(independent, independent.libraryInstallations![0]!)).toMatch(/跟随/);
   const editedLocally = saveCompositionContent(reopened, shared.id, { ...shared.content, name: 'Local edit' });
   expect(nativeLibraryUpgradeReason(editedLocally, binding)).toMatch(/本地有修改/);
+});
+
+it('uses the native frame and clock for a definition and the sound and playback clock of a slowed or reversed instance', async () => {
+  const { projectCompositionExport } = await import('../../src/shared/composition-export');
+  const { setCompositionCrop, setCompositionTiming } = await import('../../src/domain/services/CompositionService');
+  const { resolveExportScope } = await import('../../src/shared/export-types');
+  const { sampleCompositionSource } = await import('../../src/domain/composition-source-time');
+  const raw = buildProject();
+  const clipId = randomUUID(), otherClipId = randomUUID(), wave = randomUUID();
+  const fixture = ProjectSchema.parse({ ...raw,
+    assets: [...raw.assets, { id: wave, name: 'Two beats', kind: 'audio', mimeType: 'audio/wav', durationMs: 2000,
+      relativePath: 'beats.wav', sha256: 'c'.repeat(64) }],
+    shots: raw.shots.map(shot => ({ ...shot, audioClips: [
+      { id: clipId, name: 'Inside', assetId: wave, startMs: 200, endMs: 1000, offsetMs: 100, role: 'sfx', volume: 1 },
+      { id: otherClipId, name: 'Outside', assetId: wave, startMs: 100, endMs: 500, offsetMs: 0, role: 'sfx', volume: 1 },
+    ] })),
+  });
+  const sealed = sealComposition(fixture, IDS.shot, { name: 'Native performance', layerIds: [IDS.layerChar], audioClipIds: [clipId] });
+  const cropped = setCompositionCrop(sealed.project, sealed.definition.id, { x: 10, y: 12, width: 640, height: 480 });
+  const timed = setCompositionTiming(cropped, IDS.shot, sealed.instance.id, { startMs: 200, firstFrame: 0, endFrameExclusive: 24,
+    rate: 2, reverse: true, loop: false, endBehavior: 'release' });
+  const definition = projectCompositionExport(timed, { kind: 'definition', compositionId: sealed.definition.id });
+  const instance = projectCompositionExport(timed, { kind: 'instance', shotId: IDS.shot, layerId: sealed.instance.id });
+  expect(definition.stageSize).toEqual({ width: 640, height: 480 });
+  expect(instance.stageSize).toBeUndefined();
+  expect(resolveExportScope(definition.project, definition.scope).durationMs).toBe(sealed.definition.content.durationMs);
+  expect(resolveExportScope(instance.project, instance.scope)).toMatchObject({ startMs: 200, endMs: 700, durationMs: 500 });
+  const preserved = definition.project.shots[0]!.layers[0]!;
+  const reversed = instance.project.shots[0]!.layers.find(row => row.id === sealed.instance.id)!;
+  expect(preserved).toMatchObject({ x: (sealed.definition.width / 2) - 10, y: (sealed.definition.height / 2) - 12 });
+  expect(sampleCompositionSource(sealed.definition.content.durationMs, timed.fps, 0, preserved.compositionTiming)?.frameIndex).toBe(0);
+  expect(sampleCompositionSource(sealed.definition.content.durationMs, timed.fps, 200, reversed.compositionTiming)?.frameIndex).toBe(23);
+  const forwardSound = collectCompositionAudioOccurrences(definition.project, definition.project.shots[0]!);
+  const actualSound = collectCompositionAudioOccurrences(instance.project, instance.project.shots[0]!);
+  expect(forwardSound).toMatchObject([{ name: 'Inside', startMs: 200, endMs: 1000, offsetMs: 100 }]);
+  expect(actualSound).toMatchObject([{ name: 'Inside', startMs: 200, endMs: 600, offsetMs: 100, sourceEndMs: 900, reverse: true, playbackRate: 2 }]);
+  expect(instance.project.shots[0]?.layers.find(layer => layer.id === IDS.layerBg)?.visible).toBe(false);
+  expect(timed.shots[0]?.audioClips.map(row => row.id)).toEqual([otherClipId]);
 });

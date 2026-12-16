@@ -332,7 +332,7 @@ export class ExportService {
     const totalFrames = formalFrameCount(durationMs, settings.fps);
     const skip = (reason: string): IdleRenderResult => ({ status: 'skipped', reason, totalFrames, elapsedMs: 0,
       renderedFrames: 0, encoderInputFrames: 0, encodedReuseFrames: 0 });
-    if (!this.visualIntermediate?.active || !this.mediaAdapter || !this.renderer.loadFormal ||
+    if (candidate.stageSize || !this.visualIntermediate?.active || !this.mediaAdapter || !this.renderer.loadFormal ||
         this.renderer.directTargetOutput || !('format' in settings) || settings.format !== 'mp4' ||
         process.env.PANDA_STAGE_O1_MEASURE_TRANSPORT === '1') return skip('unsupported-route');
     const frozen = { ...input, allowFrozenDraftReuse: true as const };
@@ -375,7 +375,7 @@ export class ExportService {
     const { project, renderSettings: settings } = candidate;
     const storage = this.visualIntermediate;
     const adapter = this.mediaAdapter;
-    if (!storage?.active || !adapter || this.renderer.directTargetOutput ||
+    if (candidate.stageSize || !storage?.active || !adapter || this.renderer.directTargetOutput ||
         process.env.PANDA_STAGE_O1_MEASURE_TRANSPORT === '1' || !('format' in settings) ||
         settings.format !== 'mp4' || ('videoBitrateKbps' in settings && settings.videoBitrateKbps !== undefined)) {
       return { status: 'unavailable', reason: 'unsupported-profile' };
@@ -830,7 +830,7 @@ export class ExportService {
     );
     const solidClear = !(input.candidate.pngSequence?.transparent ||
       ('background' in input.candidate.renderSettings && input.candidate.renderSettings.background));
-    const visualReuse = !this.renderer.directTargetOutput && !observationRegion && !schedule.selectedLayer
+    const visualReuse = !input.candidate.stageSize && !this.renderer.directTargetOutput && !observationRegion && !schedule.selectedLayer
       ? prepareFrozenVisualReuse(input, schedule.shots, 'png', solidClear, this.publishedVisuals, this.visualIntermediate, () => this.renderer.visualCacheIdentity) : undefined;
     const sourceProject = input.candidate.scope ? input.candidate.project : project;
     await this.renderFrames(active, record, { durationMs: schedule.durationMs, ...input.candidate.renderSettings,
@@ -838,6 +838,7 @@ export class ExportService {
       directory, () => this.renderer.loadFormal!({
         jobId: active.jobId, project: sourceProject, initialSourceTimeMs: this.firstPngSourceTime(schedule), cameraMode: schedule.selectedLayer ? 'static' : input.candidate.cameraMode,
         renderSettings: input.candidate.renderSettings,
+        ...(input.candidate.stageSize ? { stageSize: input.candidate.stageSize } : {}),
         ...(observationRegion ? { observationRegion } : {}),
         ...(schedule.selectedLayer ? { outputLayerId: schedule.selectedLayer.id } : {}),
         ...(solidClear ? { solidClear: true } : {}),
@@ -876,7 +877,7 @@ export class ExportService {
       const scopedProject = { ...input.candidate.project, shots: schedule.shots };
       const solidClear = !(input.candidate.pngSequence?.transparent ||
         ('background' in input.candidate.renderSettings && input.candidate.renderSettings.background));
-      const visualReuse = this.renderer.directTargetOutput || schedule.selectedLayer ? undefined :
+      const visualReuse = input.candidate.stageSize || this.renderer.directTargetOutput || schedule.selectedLayer ? undefined :
         prepareFrozenVisualReuse(input, schedule.shots, 'png', solidClear, this.publishedVisuals, this.visualIntermediate, () => this.renderer.visualCacheIdentity);
       const sourceProject = input.candidate.scope ? input.candidate.project : scopedProject;
       record.phase = 'preparing';
@@ -895,6 +896,7 @@ export class ExportService {
         initialSourceTimeMs: this.firstPngSourceTime(schedule),
         cameraMode: schedule.selectedLayer ? 'static' : input.candidate.cameraMode,
         renderSettings: input.candidate.renderSettings,
+        ...(input.candidate.stageSize ? { stageSize: input.candidate.stageSize } : {}),
         ...(schedule.selectedLayer ? { outputLayerId: schedule.selectedLayer.id } : {}),
         ...(solidClear ? { solidClear: true } : {}),
         ...(input.candidate.dialogueSilence ? { dialogueSilence: input.candidate.dialogueSilence } : {}),
@@ -1076,7 +1078,7 @@ export class ExportService {
       const scopedProject = { ...input.candidate.project, shots: schedule.shots };
       // Packed atlas composition has no explicit solidClear (unlike the
       // legacy grid). Share the decoded-frame input only for matching pixels.
-      const visualReuse = this.renderer.directTargetOutput || schedule.selectedLayer ? undefined :
+      const visualReuse = input.candidate.stageSize || this.renderer.directTargetOutput || schedule.selectedLayer ? undefined :
         prepareFrozenVisualReuse(input, schedule.shots, 'png', false, this.publishedVisuals, this.visualIntermediate, () => this.renderer.visualCacheIdentity);
       const sourceProject = input.candidate.scope ? input.candidate.project : scopedProject;
       const anchor =
@@ -1135,7 +1137,8 @@ export class ExportService {
             project: sourceProject,
             initialSourceTimeMs: this.firstPngSourceTime(schedule),
             cameraMode: schedule.selectedLayer ? 'static' : input.candidate.cameraMode,
-        renderSettings: input.candidate.renderSettings,
+            renderSettings: input.candidate.renderSettings,
+            ...(input.candidate.stageSize ? { stageSize: input.candidate.stageSize } : {}),
             ...(schedule.selectedLayer ? { outputLayerId: schedule.selectedLayer.id } : {}),
             ...(input.candidate.dialogueSilence ? { dialogueSilence: input.candidate.dialogueSilence } : {}),
             media: ExportService.formalImageMedia(input.media),
@@ -1606,7 +1609,7 @@ export class ExportService {
       const renderDirectory = jobDirectory;
       const solidClear = 'transparent' in settings && !settings.transparent && !settings.background;
       // A direct-target rollout changes the sampling path; don't reuse author-raster output.
-      const createVisualReuse = () => this.renderer.directTargetOutput || process.env.PANDA_STAGE_O1_MEASURE_TRANSPORT === '1' ? undefined : prepareFrozenVisualReuse(
+      const createVisualReuse = () => input.candidate.stageSize || this.renderer.directTargetOutput || process.env.PANDA_STAGE_O1_MEASURE_TRANSPORT === '1' ? undefined : prepareFrozenVisualReuse(
         input, range?.shots ?? project.shots, rgbaAttemptId ? 'rgba' : 'png', solidClear, this.publishedVisuals, this.visualIntermediate,
         () => this.renderer.visualCacheIdentity, cachePlan,
       );
@@ -1615,9 +1618,9 @@ export class ExportService {
       let checkpointStatus = 'inactive';
       const openCheckpoint = () => {
         checkpointPath = this.renderer.visualCacheIdentity;
-        if (!this.visualIntermediate?.active || videoSupply || this.renderer.directTargetOutput ||
+        if (input.candidate.stageSize || !this.visualIntermediate?.active || videoSupply || this.renderer.directTargetOutput ||
             process.env.PANDA_STAGE_O1_MEASURE_TRANSPORT === '1') {
-          checkpointStatus = !this.visualIntermediate?.active ? 'inactive' : videoSupply ? 'video-supply' :
+          checkpointStatus = input.candidate.stageSize ? 'native-composition-stage' : !this.visualIntermediate?.active ? 'inactive' : videoSupply ? 'video-supply' :
             this.renderer.directTargetOutput ? 'direct-target' : 'transport-measurement';
           return undefined;
         }
@@ -1765,6 +1768,7 @@ export class ExportService {
             ...(rgbaAttemptId ? { rgbaAttemptId } : {}),
             cameraMode: input.candidate.cameraMode,
             renderSettings: input.candidate.renderSettings,
+            ...(input.candidate.stageSize ? { stageSize: input.candidate.stageSize } : {}),
             ...(solidClear ? { solidClear: true } : {}),
             ...(input.candidate.dialogueSilence ? { dialogueSilence: input.candidate.dialogueSilence } : {}),
             media: ExportService.formalImageMedia(input.media),
@@ -1806,7 +1810,7 @@ export class ExportService {
       const shotPayload = checkpoint?.trackOnly && segmentPreference !== '0'
         ? rgbaAttemptId ? 'rgba' : segmentPreference === '1' ? 'png' : undefined
         : undefined;
-      if (!restoredVideo && !videoSupply && !h264Encoder && !this.renderer.directTargetOutput &&
+      if (!input.candidate.stageSize && !restoredVideo && !videoSupply && !h264Encoder && !this.renderer.directTargetOutput &&
           this.visualIntermediate?.active && (shotPayload || segmentPreference === '1') &&
           process.env.PANDA_STAGE_O1_MEASURE_TRANSPORT !== '1' &&
           adapter.getResumeEncoderIdentity && adapter.encodeIndependentMp4Segment &&

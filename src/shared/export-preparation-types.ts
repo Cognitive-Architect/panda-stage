@@ -1,3 +1,4 @@
+import { CompositionExportSelectionSchema, CompositionExportStageSizeSchema } from './composition-export';
 import { z } from 'zod';
 import type { Project } from '../domain';
 import { ProductionCheckSchema, type ProductionCheck } from './export-production-check';
@@ -218,6 +219,7 @@ export const ExportPreparationRequestSchema = z
     scope: ExportScopeSchema.optional(),
     output: ExportOutputConfigurationSchema.optional(),
     checkProduction: z.boolean().optional(),
+    composition: CompositionExportSelectionSchema.optional(),
     project: z.unknown(),
   })
   .strict();
@@ -397,6 +399,8 @@ export const ExportPreparationCandidateSchema = z
     openInstanceId: OpenInstanceIdSchema,
     revision: RevisionSchema,
     dirtyAtCapture: z.boolean(),
+    composition: CompositionExportSelectionSchema.optional(),
+    stageSize: CompositionExportStageSizeSchema.optional(),
     pngSequence: PngSequenceOptionsSchema.optional(),
     scope: ExportScopeSchema.optional(),
     capturedAt: z.string().datetime(),

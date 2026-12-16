@@ -1,3 +1,4 @@
+import { CompositionExportStageSizeSchema } from './composition-export';
 import { z } from 'zod';
 import type { Layer, Project, Shot } from '../domain';
 import { mapProjectTime } from '../domain/selectors/projectTime';
@@ -77,6 +78,7 @@ export const ExportLoadFormalRequestSchema = z
     initialSourceTimeMs: FrameTimeSchema.optional(),
     cameraMode: ExportPreparationCameraModeSchema,
     renderSettings: ExportRenderSettingsSchema.optional(),
+    stageSize: CompositionExportStageSizeSchema.optional(),
     observationRegion: ExportObservationRegionSchema.optional(),
     solidClear: z.literal(true).optional(),
     rgbaAttemptId: JobIdSchema.optional(),
