@@ -32,6 +32,9 @@ import {
   type LayeredCharacterAction,
   type Project,
 } from '../../src/domain';
+import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExportShotAtTime';
+import { applyDesktopAction } from '../../src/renderer/shell/desktopAutomationActionSource';
+import { summarizeDesktopLayerVisual } from '../../src/renderer/shell/desktopAutomationLayerVisual';
 import { adaptivePartsFixture } from '../helpers/adaptivePartsFixtures';
 import { characterPartAnimationFixture } from '../helpers/characterPartAnimationFixture';
 import { IDS, buildProject } from './domain/testProject';
@@ -773,5 +776,50 @@ describe('character action source-time validator (#1492)', () => {
     };
     raw.shots[0]!.timelineEvents[0]!.playbackRate = 2;
     expect(() => ProjectSchema.parse(raw)).toThrow(/Baked character actions do not support/);
+  });
+});
+
+describe('Expansion #1772 ordinary Part action blend', () => {
+  it('blends both edit paths per channel, independently of placement order, and shares the export pose', () => {
+    const rig = sourceRig();
+    const source = layeredAction(rig.project, rig.characterId, ACTION_ID);
+    const constant = (id: string, name: string, value: number) => ({
+      ...source, id, name,
+      tracks: source.tracks.map(track => ({ ...track, keys: track.keys.map(key => ({ ...key, value })) })),
+    });
+    const base = ProjectSchema.parse({ ...rig.project, characters: rig.project.characters.map(character =>
+      character.id === rig.characterId ? { ...character, actions: [
+        constant(ACTION_ID, 'Walk', 20), constant(COPY_ID, 'Wave', 80),
+      ] } : character) });
+    const angle = (project: Project, exportSample = false) => {
+      const current = shot(project);
+      const frame = exportSample ? evaluateExportShotAtTime(project, current, 500)
+        : evaluateShotAtTime(current, 500, project);
+      const layer = frame.layers.find(layer => layer.id === rig.layerA)!;
+      const part = resolveLayerVisualParts(project, current, layer, 500).parts
+        .find(part => part.partId === `${rig.layerA}:${rig.armId}`)!;
+      return Math.atan2(part.imageTransform!.b, part.imageTransform!.a) * 180 / Math.PI;
+    };
+    for (const [first, second] of [[ACTION_ID, COPY_ID], [COPY_ID, ACTION_ID]] as const) {
+      for (const weight of [0.5, 1]) {
+        const range = { startMs: 0, endMs: 1000, weight };
+        const authored = upsertCharacterActionEvent(base, IDS.shot, rig.layerA, { actionId: first, ...range }, () => EVENT_A);
+        const result = applyDesktopAction(authored, {
+          name: 'action.edit', shotId: IDS.shot, layerId: rig.layerA, expectedRevision: 0,
+          session: { sessionId: EVENT_A, projectId: authored.id, instanceId: 1 },
+          edit: { kind: 'place', actionId: second, ...range },
+        });
+        const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(result.project)));
+        expect(angle(reopened)).toBeCloseTo(50);
+        expect(angle(reopened, true)).toBeCloseTo(50);
+        expect(summarizeDesktopLayerVisual(reopened, shot(reopened), shot(reopened).layers.find(layer => layer.id === rig.layerA)!, 500)
+          .evaluated?.actionContributions).toHaveLength(2);
+        expect(angle(deleteCharacterActionEvent(reopened, IDS.shot, rig.layerA, result.value.eventId!)))
+          .toBeCloseTo((first === ACTION_ID ? 20 : 80) * weight);
+      }
+    }
+    const quiet = upsertCharacterActionEvent(base, IDS.shot, rig.layerA,
+      { actionId: COPY_ID, startMs: 0, endMs: 1000, weight: 0 }, () => EVENT_A);
+    expect(angle(quiet)).toBeCloseTo(0);
   });
 });

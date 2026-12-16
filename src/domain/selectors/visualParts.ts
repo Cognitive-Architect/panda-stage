@@ -42,7 +42,7 @@ import {
   stripCropTransformFromAdaptivePartMatrix,
 } from '../geometry/characterPartLayout';
 import {
-  captureCharacterPartAnimationBasis, composeAnimatedCharacterPartTransform, resolveLayeredCharacterPartTransforms,
+  captureCharacterPartAnimationBasis, composeAnimatedCharacterPartTransform, resolveLayeredCharacterPartTransforms, mixLayeredPartActionValues,
 } from '../character-part-animation';
 import { characterBonePartDeltas, characterBonePoseMap, characterBoneProtectedPartIds, evaluateCharacterBonePose, type EvaluatedCharacterBonePose } from '../character-bone-pose';
 import type { AdaptiveShotMotion } from '../models/animationCore';
@@ -2092,7 +2092,13 @@ export function resolveLayerVisualParts(
     for (const { target, property, value } of evaluated.animationValues ?? []) {
       if (target.kind === 'character-part' && target.layerId === layer.id) setEvaluatedAppearance(target.partId, property, value);
     }
-    if (layeredAction) {
+    if (layeredAction?.mix) {
+      for (const { partId, property, value } of mixLayeredPartActionValues(layeredAction.mix,
+        (id, prop) => !protectedParts.has(id) && (prop === 'appearance.opacity' || prop === 'appearance.visible'),
+        (id, prop) => prop === 'appearance.opacity' ? appearanceByPart.get(id)?.opacity ?? 1
+          : Number(appearanceByPart.get(id)?.visible ?? visualDefinition.parts.find(part => part.partId === id)?.visible ?? true),
+      )) setEvaluatedAppearance(partId, property, value);
+    } else if (layeredAction) {
       for (const track of layeredAction.action.tracks) {
         if (track.property !== 'appearance.opacity' && track.property !== 'appearance.visible') continue;
         const sampleTimeMs = track.property === 'appearance.visible'

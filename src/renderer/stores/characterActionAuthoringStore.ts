@@ -41,10 +41,10 @@ export class CharacterActionAuthoringStore {
     }
   }
 
-  upsert(actionId: string, startMs: number, endMs: number, eventId?: string): CharacterActionAuthoringResult {
+  upsert(actionId: string, startMs: number, endMs: number, eventId?: string, weight?: number): CharacterActionAuthoringResult {
     return this.editSelectedLayer(
       (project, shotId, layerId) =>
-        upsertCharacterActionEvent(project, shotId, layerId, { actionId, startMs, endMs, ...(eventId ? { eventId } : {}) }),
+        upsertCharacterActionEvent(project, shotId, layerId, { actionId, startMs, endMs, ...(eventId ? { eventId } : {}), ...(weight === undefined ? {} : { weight }) }),
       '设置角色动作段',
       '无法设置角色动作段。',
     );

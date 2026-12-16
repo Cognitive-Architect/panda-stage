@@ -70,9 +70,7 @@ export function planClipGroupMove(
   let commonMinDeltaMs = Number.NEGATIVE_INFINITY;
   let commonMaxDeltaMs = Number.POSITIVE_INFINITY;
 
-  const selectedActionIds = new Set(
-    uniqueClips.filter((c) => c.kind === 'character-action').map((c) => c.clipId),
-  );
+  const selectedActionIds = new Set(uniqueClips.filter(c => c.kind === 'character-action').map(c => c.clipId));
   const selectedDialogueIds: string[] = [];
 
   for (const ref of uniqueClips) {
@@ -88,21 +86,16 @@ export function planClipGroupMove(
 
       let minD = -event.startMs;
       let maxD = shot.durationMs - event.endMs;
-
-      // Respect non-overlap with unselected actions on the same layer.
-      const siblings = shot.timelineEvents.filter(
-        (e): e is CharacterActionEvent =>
-          e.type === 'character-action' &&
-          e.layerId === ref.layerId &&
-          !selectedActionIds.has(e.id),
-      );
-      for (const sibling of siblings) {
-        if (sibling.endMs <= event.startMs) {
-          minD = Math.max(minD, sibling.endMs - event.startMs);
-        } else if (sibling.startMs >= event.endMs) {
-          maxD = Math.min(maxD, sibling.startMs - event.endMs);
-        }
+      const source = layer.source;
+      const owner = source.kind === 'character' ? project.characters.find(c => c.id === source.characterId) : undefined;
+      const layered = (id: string) => owner?.actions?.some(action => action.id === id && 'kind' in action);
+      for (const sibling of shot.timelineEvents) {
+        if (sibling.type !== 'character-action' || sibling.layerId !== ref.layerId ||
+            selectedActionIds.has(sibling.id) || (layered(event.actionId) && layered(sibling.actionId))) continue;
+        if (sibling.endMs <= event.startMs) minD = Math.max(minD, sibling.endMs - event.startMs);
+        else if (sibling.startMs >= event.endMs) maxD = Math.min(maxD, sibling.startMs - event.endMs);
       }
+
       commonMinDeltaMs = Math.max(commonMinDeltaMs, minD);
       commonMaxDeltaMs = Math.min(commonMaxDeltaMs, maxD);
     } else if (ref.kind === 'dialogue') {

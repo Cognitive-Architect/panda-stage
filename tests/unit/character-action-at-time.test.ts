@@ -2,14 +2,15 @@
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { expect, it, vi } from 'vitest';
-import { CharacterService } from '../../src/domain';
+import { CharacterService, LayerService, ProjectSchema } from '../../src/domain';
 import { CharacterActionAtTimeControl } from '../../src/renderer/features/properties/CharacterActionAtTimeControl';
 import { timelineUiStore } from '../../src/renderer/features/timeline/timelineUiStore';
-import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { editorProjectStore, historyStore } from '../../src/renderer/stores/EditorProjectStore';
 import { selectionStore } from '../../src/renderer/stores/selectionStore';
 import { shotStore } from '../../src/renderer/stores/shotStore';
 import { characterActionGraphicFixture } from '../helpers/characterActionGraphicFixture';
-import { buildProjectWithAnimation, IDS } from './domain/testProject';
+import { adaptivePartsFixture } from '../helpers/adaptivePartsFixtures';
+import { buildProject, buildProjectWithAnimation, IDS } from './domain/testProject';
 
 it.each([
   { name: 'nested Graphic', project: characterActionGraphicFixture, durationMs: 542 },
@@ -118,6 +119,63 @@ it('does not pull focus into the range fields when selection arrives without an 
     await act(async () => root.unmount());
     element.remove();
     outside.remove();
+    selectionStore.clear();
+    editorProjectStore.clear();
+    vi.unstubAllGlobals();
+  }
+});
+
+
+it('authors overlapping Part segments from the inspector and undoes/redoes the second placement', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const parts = adaptivePartsFixture(IDS.assetChar);
+  const created = new CharacterService().createAdaptiveParts(buildProject(), { name: '演员', parts });
+  const actor = created.characters.at(-1)!;
+  const { project, layer } = new LayerService().createFromAdaptiveCharacter(created, IDS.shot, actor.id, { x: 650, y: 450 });
+  const rig = ProjectSchema.parse({ ...project, characters: project.characters.map(character =>
+    character.id !== actor.id ? character : { ...character, actions: [{
+      id: crypto.randomUUID(), kind: 'layered', name: '挥手', tracks: [{
+        partId: parts[0]!.partId, property: 'transform.rotationDeg', keys: [
+          { timeMs: 0, value: 0, interpolationToNext: 'linear' },
+          { timeMs: 1000, value: 20, interpolationToNext: 'linear' },
+        ],
+      }],
+    }] }) });
+  const element = document.createElement('div');
+  document.body.append(element);
+  const root = createRoot(element);
+  const current = () => editorProjectStore.getSnapshot()!.project;
+  const events = () => current().shots[0]!.timelineEvents.filter(event => event.type === 'character-action');
+  const draw = () => root.render(createElement(CharacterActionAtTimeControl, {
+    project: current(), shot: current().shots[0]!, layer,
+  }));
+  const button = (label: string) => [...element.querySelectorAll('button')].find(entry => entry.textContent === label)!;
+  try {
+    editorProjectStore.open('D:/action-blend-test', rig);
+    shotStore.select(IDS.shot);
+    selectionStore.select(layer.id);
+    timelineUiStore.seek(0, 3000);
+    await act(async () => draw());
+    await act(async () => button('添加动作').click());
+    await act(async () => draw());
+    await act(async () => button('调整时间').click());
+    const field = element.querySelector<HTMLInputElement>('input[aria-label="动作占比（百分比）"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field, '50');
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => button('添加动作').click());
+    expect(events()).toHaveLength(2);
+    expect(events()[1]).toMatchObject({ startMs: 0, weight: 0.5 });
+    expect(events()[1]!.id).not.toBe(events()[0]!.id);
+    await act(async () => { historyStore.undo(); });
+    expect(events()).toHaveLength(1);
+    await act(async () => { historyStore.redo(); });
+    expect(events()).toHaveLength(2);
+    expect(ProjectSchema.parse(JSON.parse(JSON.stringify(current()))).shots[0]!.timelineEvents).toEqual(events());
+  } finally {
+    await act(async () => root.unmount());
+    element.remove();
     selectionStore.clear();
     editorProjectStore.clear();
     vi.unstubAllGlobals();

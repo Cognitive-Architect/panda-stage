@@ -58,6 +58,7 @@ export function CharacterActionAtTimeControl({
   const actions = allActions.filter((action) =>
     !('instanceScope' in action) || action.instanceScope?.layerId === layer.id);
   const [selectedActionId, setSelectedActionId] = useState(actions[0]?.id ?? '');
+  const [weightDraft, setWeightDraft] = useState<number | undefined>();
   const [editing, setEditing] = useState<{ id: string; actionId: string } | null>(null);
   const [manualRange, setManualRange] = useState<{ startMs: number; endMs: number } | null>(null);
   const [adjusting, setAdjusting] = useState(false);
@@ -117,6 +118,7 @@ export function CharacterActionAtTimeControl({
       externalEdit.current = null;
       return;
     }
+    if (externalEdit.current !== selectedEvent.id) setWeightDraft(undefined);
     externalEdit.current = selectedEvent.id;
     if (section.current) section.current.open = true;
     setEditing({ id: selectedEvent.id, actionId: selectedEvent.actionId });
@@ -148,6 +150,7 @@ export function CharacterActionAtTimeControl({
     : actions;
   const selectedAction = filteredActions.find((action) => action.id === (editing?.actionId ?? selectedActionId)) ??
     filteredActions[0] ?? actions[0]!;
+  const weight = 'kind' in selectedAction ? weightDraft : undefined;
   const animation = 'animationId' in selectedAction ? project.animations.find((entry) => entry.id === selectedAction.animationId) : undefined;
   const layeredDuration = 'kind' in selectedAction ? Math.max(...selectedAction.tracks.map(({ keys }) => keys.at(-1)!.timeMs)) : undefined;
   const playhead = resolveTimelineFrameTime(currentTimeMs, shot.durationMs);
@@ -165,7 +168,7 @@ export function CharacterActionAtTimeControl({
         layer.locked || !validRange || !filteredActions.length || scope.layerId !== layer.id || scope.shotId !== shot.id) return;
     try {
       const candidate = upsertCharacterActionEvent(project, shot.id, layer.id, {
-        actionId: selectedAction.id, startMs, endMs, eventId: editing?.id,
+        actionId: selectedAction.id, startMs, endMs, eventId: editing?.id, ...(weight === undefined ? {} : { weight }),
       });
       clearStagePreview();
       setError('');
@@ -203,13 +206,14 @@ export function CharacterActionAtTimeControl({
     stopAudition();
     if (editing?.id === selectionStore.getSelectedCharacterActionId()) selectionStore.selectCharacterAction(null);
     setEditing(null);
+    setWeightDraft(undefined);
     setManualRange(null);
     setAdjusting(false);
     setError('');
   };
   const save = (): void => {
     stopAudition();
-    const result = characterActionAuthoringStore.upsert(selectedAction.id, startMs, endMs, editing?.id);
+    const result = characterActionAuthoringStore.upsert(selectedAction.id, startMs, endMs, editing?.id, weight);
     if (result.ok) resetRange();
     else setError(result.error ?? '无法设置角色动作段。');
   };
@@ -368,6 +372,15 @@ export function CharacterActionAtTimeControl({
             <label>结束（毫秒） <input aria-label="动作结束时间" type="number" min={1} max={shot.durationMs} step={1}
               disabled={layer.locked} value={endMs} onChange={(event) => { stopAudition(); setManualRange({ startMs, endMs: Number(event.target.value) }); }} /></label>
           </> : null}
+          {'kind' in selectedAction && (editing || adjusting) && <label>占比
+            <input type="number" aria-label="动作占比（百分比）" min={0} max={100} step={1}
+              disabled={layer.locked || suspended}
+              value={Math.round((weight ?? (editing ? events.find(event => event.id === editing.id)?.weight : undefined) ?? 1) * 100)}
+              onChange={event => {
+                stopAudition();
+                setWeightDraft(Math.min(100, Math.max(0, event.currentTarget.valueAsNumber || 0)) / 100);
+              }} />
+          </label>}
           {enableStageAudition && <Button type="button" variant="secondary" aria-pressed={auditioning}
             disabled={suspended || layer.locked || !validRange || !filteredActions.length}
             data-testid="character-stage-action-preview" onClick={auditioning ? stopAudition : startAudition}>
@@ -403,6 +416,7 @@ export function CharacterActionAtTimeControl({
                       return;
                     }
                     focusStartInput.current = true;
+                    setWeightDraft(undefined);
                     setEditing({ id: event.id, actionId: event.actionId });
                     setManualRange({ startMs: event.startMs, endMs: event.endMs }); setError('');
                   }}>{docked ? <DecorativeIcon icon={Pencil} size={14} /> : '编辑'}</button>

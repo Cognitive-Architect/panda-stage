@@ -14,6 +14,8 @@ export const CharacterActionEventSchema = z.object({
   ...TimelineEventBaseShape,
   type: z.literal('character-action'),
   actionId: IdSchema,
+  /** Share of a Part channel at this priority; absent is full weight. */
+  weight: FiniteNumberSchema.min(0).max(1).optional(),
   /** Optional editorial label retained when an action arrangement is bound. */
   name: NameSchema.optional(),
   /**

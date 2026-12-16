@@ -884,7 +884,7 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     z.strictObject({ kind: z.literal('capture'), name: NameSchema, startMs: TimeMsSchema, endMs: TimeMsSchema,
       partIds: z.array(z.uuid()).min(1), headAnchorPartId: z.uuid().optional() }),
     z.strictObject({ kind: z.literal('place'), actionId: z.uuid(), eventId: z.uuid().optional(), name: NameSchema.optional(),
-      startMs: TimeMsSchema, endMs: TimeMsSchema }),
+      startMs: TimeMsSchema, endMs: TimeMsSchema, weight: z.number().min(0).max(1).optional() }),
     z.strictObject({ kind: z.literal('remove'), eventId: z.uuid() }),
   ]) }),
   z.strictObject({ name: z.literal('action.source.edit'), ...GuardedScene, layerId: z.uuid(), eventId: z.uuid(), expectedActionId: z.uuid(),

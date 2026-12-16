@@ -118,25 +118,75 @@ export function resolveCharacterActionPartBasis(
     : basis;
 }
 
+export interface LayeredPartActionSample {
+  eventId: string;
+  action: LayeredCharacterAction;
+  weight: number;
+  localTimeMs: number;
+  visibilityTimeMs?: number | undefined;
+}
+
+/** Same-priority overrides are combined before writing the channel (Expansion #1526 CORE02). */
+export function mixLayeredPartActionValues(
+  samples: readonly LayeredPartActionSample[],
+  accept: (partId: string, property: EvaluatedAnimationValue['property']) => boolean,
+  base: (partId: string, property: EvaluatedAnimationValue['property']) => number,
+) {
+  const channels = new Map<string, {
+    partId: string; property: EvaluatedAnimationValue['property']; weight: number; weighted: number;
+  }>();
+  for (const sample of samples) {
+    if (sample.weight <= 0) continue;
+    for (const track of sample.action.tracks) {
+      if (!accept(track.partId, track.property)) continue;
+      const key = `${track.partId}:${track.property}`;
+      const entry = channels.get(key) ?? { partId: track.partId, property: track.property, weight: 0, weighted: 0 };
+      const time = track.property === 'appearance.visible' ? sample.visibilityTimeMs ?? sample.localTimeMs : sample.localTimeMs;
+      entry.weight += sample.weight;
+      entry.weighted += sample.weight * evaluateAnimationTrackAtTime(track, time);
+      channels.set(key, entry);
+    }
+  }
+  return [...channels.values()].map(({ partId, property, weight, weighted }) => {
+    const value = weight < 1 ? base(partId, property) * (1 - weight) + weighted : weighted / weight;
+    return { partId, property, value: property === 'appearance.visible' ? Number(value >= 0.5) : value };
+  });
+}
+
 /** Overlay owned properties on the instance pose, then carry the head with the authored anchor. */
 export function resolveLayeredCharacterPartTransforms(
   clip: AdaptiveShotMotion,
   character: AdaptivePartsCharacter,
   baseValues: readonly EvaluatedAnimationValue[],
-  layered: { action: LayeredCharacterAction; localTimeMs: number },
+  layered: { action: LayeredCharacterAction; localTimeMs: number; mix?: readonly LayeredPartActionSample[] },
 ): ReadonlyMap<string, CharacterPartTransform> {
   const layerId = clip.adaptiveBasis.parts[0]?.target.layerId;
   if (!layerId) return new Map();
   const protectedParts = characterFaceAndMouthPartIds(character);
-  const actionValues: EvaluatedAnimationValue[] = layered.action.tracks
+  const actionValues: EvaluatedAnimationValue[] = layered.mix
+    ? mixLayeredPartActionValues(layered.mix,
+        (partId, property) => !protectedParts.has(partId) && property.startsWith('transform.'),
+        (partId, property) => [...baseValues].reverse().find(value => value.target.kind === 'character-part' &&
+          value.target.partId === partId && value.property === property)?.value ??
+          (property === 'transform.scaleX' || property === 'transform.scaleY' ? 1 : 0),
+      ).map(({ partId, property, value }) => ({ target: { kind: 'character-part', layerId, partId }, property, value }))
+    : layered.action.tracks
     .filter(({ partId, property }) => !protectedParts.has(partId) && property.startsWith('transform.'))
     .map((track) => ({ target: { kind: 'character-part', layerId, partId: track.partId },
       property: track.property, value: evaluateAnimationTrackAtTime(track, layered.localTimeMs) }));
   const values = [...baseValues, ...actionValues];
   function calibratedBasis(basis: CharacterPartTargetBasis): CharacterPartTargetBasis {
-    return resolveCharacterActionPartBasis(basis, layered.action, protectedParts);
+    const contributor = layered.mix
+      ? layered.mix.find(sample => sample.action.tracks.some(track => track.partId === basis.target.partId &&
+          (track.property === 'transform.rotationDeg' || track.property.startsWith('transform.scale'))))?.action
+      : layered.action;
+    return resolveCharacterActionPartBasis(basis, contributor, protectedParts);
   }
-  const anchor = clip.adaptiveBasis.parts.find(({ target }) => target.partId === layered.action.headAnchorPartId);
+  const anchorId = layered.mix
+    ? layered.mix.find(sample => sample.action.headAnchorPartId &&
+        sample.action.tracks.some(track => track.partId === sample.action.headAnchorPartId && track.property.startsWith('transform.')))?.action.headAnchorPartId
+    : layered.action.headAnchorPartId;
+  const anchor = clip.adaptiveBasis.parts.find(({ target }) => target.partId === anchorId);
   let headDelta: CharacterPartTransform | undefined;
   if (anchor && !protectedParts.has(anchor.target.partId)) {
     const before = composeAnimatedCharacterPartTransform(anchor, clip.adaptiveBasis.fixedCharacterCenter, baseValues);

@@ -68,7 +68,7 @@ export function upsertCharacterActionEvent(
   project: Project,
   shotId: string,
   layerId: string,
-  values: { actionId: string; startMs: number; endMs: number; eventId?: string; name?: string },
+  values: { actionId: string; startMs: number; endMs: number; eventId?: string; name?: string; weight?: number },
   createId: () => string = () => crypto.randomUUID(),
 ): Project {
   const { shot, characterId } = selectedCharacterShot(project, shotId, layerId);
@@ -99,15 +99,19 @@ export function upsertCharacterActionEvent(
   if (values.eventId && !existing) throw new Error('该角色动作段已不存在。');
   const conflict = shot.timelineEvents.find((event) =>
     event.type === 'character-action' && event.layerId === layerId && event.id !== existing?.id &&
-    event.startMs < values.endMs && values.startMs < event.endMs,
+    event.startMs < values.endMs && values.startMs < event.endMs &&
+    (!('kind' in action) || !character?.actions?.some(candidate => candidate.id === event.actionId && 'kind' in candidate)),
   );
-  if (conflict) throw new Error('同一角色图层的动作时间段不能重叠。');
+  if (conflict) throw new Error('整图动作不能重叠。请调整冲突的动作段。');
+  if (values.weight !== undefined && !('kind' in action)) throw new Error('整图动作不支持设置混合权重。');
   if (existing && existing.actionId === values.actionId &&
       existing.startMs === values.startMs && existing.endMs === values.endMs &&
-      (values.name === undefined || values.name === existing.name)) return project;
+      (values.name === undefined || values.name === existing.name) &&
+      (values.weight === undefined || values.weight === (existing.weight ?? 1))) return project;
 
   const name = values.name ?? existing?.name;
   const event = TimelineEventSchema.parse({
+    ...existing,
     id: existing?.id ?? createId(),
     type: 'character-action',
     layerId,
@@ -115,12 +119,10 @@ export function upsertCharacterActionEvent(
     endMs: values.endMs,
     actionId: values.actionId,
     ...(name !== undefined ? { name } : {}),
-    // Whole-segment moves must not silently drop the optional #1492 source
-    // window / rate / loop fields.
-    ...(existing?.sourceStartMs !== undefined ? { sourceStartMs: existing.sourceStartMs } : {}),
-    ...(existing?.sourceEndMs !== undefined ? { sourceEndMs: existing.sourceEndMs } : {}),
-    ...(existing?.playbackRate !== undefined ? { playbackRate: existing.playbackRate } : {}),
-    ...(existing?.loop !== undefined ? { loop: existing.loop } : {}),
+    // Segment edits preserve unmodified playback parameters.
+    weight: undefined,
+    ...('kind' in action && (values.weight ?? existing?.weight) !== undefined
+      ? { weight: values.weight ?? existing?.weight } : {}),
   });
   const timelineEvents = existing
     ? shot.timelineEvents.map((candidate) => candidate.id === existing.id ? event : candidate)

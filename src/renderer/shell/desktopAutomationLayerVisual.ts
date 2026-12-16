@@ -19,6 +19,10 @@ export function summarizeDesktopLayerVisual(project: Project, shot: Shot, layer:
     ...(active ? { timeDomain: 'shot-local', timeMs: sampled?.timeMs,
       evaluated: { coverageMask: active.coverageMask ?? null, effects: active.visualEffects ?? null,
         depth: active.effectiveDepth ?? 0, cameraSpace: active.effectiveCameraSpace ?? 'world',
+        ...(active.layeredCharacterAction?.mix ? {
+          actionContributions: active.layeredCharacterAction.mix.map(({ action, eventId, weight, localTimeMs }) =>
+            ({ actionId: action.id, eventId, weight, localTimeMs })),
+        } : {}),
         warp: warp?.status === 'valid' ? { status: warp.status, pins: warp.pins, poseMode: warp.mode,
           flippedTriangleCount: warp.mesh.flippedTriangleCount } : warp ?? null } } : {}),
   };

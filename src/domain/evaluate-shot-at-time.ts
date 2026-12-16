@@ -154,6 +154,8 @@ export interface EvaluatedLayer {
   layeredCharacterAction?: {
     /** Export can floor the continuous sample below the authored on-frame visibility switch. */
     visibilityTimeMs?: number;
+    /** Present for overlaps or partial-weight playback; each source keeps its own clock. */
+    mix?: readonly import('./character-part-animation').LayeredPartActionSample[];
     action: LayeredCharacterAction;
     localTimeMs: number;
     sourceFrameTimeMs: number;
@@ -1068,12 +1070,13 @@ function evaluatePreparedShot(
     const cached = held ? localPoseByPreparation.get(activity!) : undefined;
     if (cached && cached.boundary === boundary) return { ...cached.pose };
     const preparedEvents = preparedLayerEvents(prepared, layer.id);
-    const actionEvent = layer.source.kind === 'character'
-      ? preparedEvents.characterActions?.find((event) =>
+    const activeActions = layer.source.kind === 'character'
+      ? preparedEvents.characterActions?.filter((event) =>
           event.startMs <= timeMs &&
           timeMs < event.endMs,
         )
       : undefined;
+    const actionEvent = activeActions?.[0];
     const characterId = layer.source.kind === 'character'
       ? layer.source.characterId
       : undefined;
@@ -1104,7 +1107,7 @@ function evaluatePreparedShot(
     // #1492: the layered action always samples the single pure source-time
     // resolver. Unsupported authored windows degrade to the legacy
     // `shotTimeMs - event.startMs` clock rather than guessing a window.
-    const layeredCharacterAction = characterAction && 'kind' in characterAction && actionEvent
+    const primaryLayeredAction = characterAction && 'kind' in characterAction && actionEvent
       ? (() => {
           const sample = resolveCharacterActionSourceSample(actionEvent, characterAction, timeMs);
           if (!sample) {
@@ -1149,6 +1152,24 @@ function evaluatePreparedShot(
           };
         })()
       : undefined;
+    const mixedSamples = primaryLayeredAction && activeActions &&
+      (activeActions.length > 1 || (actionEvent?.weight ?? 1) !== 1)
+      ? [...activeActions].sort((a, b) => a.id.localeCompare(b.id)).flatMap(event => {
+          const action = resolveCharacterActionForLayer(character, event.actionId, layer.id);
+          if (!action || !('kind' in action) || event.weight === 0) return [];
+          return [{
+            eventId: event.id, action, weight: event.weight ?? 1,
+            localTimeMs: resolveCharacterActionSourceSample(event, action, timeMs)?.continuousSourceTimeMs
+              ?? timeMs - event.startMs,
+            visibilityTimeMs: options?.graphicFrameTimeMs === undefined ? undefined
+              : resolveCharacterActionSourceSample(event, action, options.graphicFrameTimeMs)?.continuousSourceTimeMs
+                ?? options.graphicFrameTimeMs - event.startMs,
+          }];
+        })
+      : undefined;
+    const layeredCharacterAction = mixedSamples === undefined
+      ? primaryLayeredAction
+      : mixedSamples.length && primaryLayeredAction ? { ...primaryLayeredAction, mix: mixedSamples } : undefined;
     const layerEvents = preparedEvents.authored;
     const characterPartAttachments = character?.mode === 'adaptive-parts' &&
       layerEvents.some(event => event.type === 'character-part-attachment')

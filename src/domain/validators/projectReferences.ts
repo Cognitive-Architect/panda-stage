@@ -1074,7 +1074,7 @@ export function validateProjectReferences(
               event.sourceStartMs !== undefined ||
               event.sourceEndMs !== undefined ||
               event.playbackRate !== undefined ||
-              event.loop !== undefined
+              event.loop !== undefined || event.weight !== undefined
             ) {
               addIssue(
                 context,
@@ -1093,15 +1093,20 @@ export function validateProjectReferences(
             }
           }
         }
+        const actionOwner = layer?.source.kind === 'character' ? characters.get(layer.source.characterId) : undefined;
+        const layered = (actionId: string) => actionOwner?.actions?.some(
+          action => action.id === actionId && 'kind' in action,
+        );
         const overlap = shot.timelineEvents.find((candidate, candidateIndex) =>
           candidateIndex !== eventIndex &&
           candidate.type === 'character-action' &&
           candidate.layerId === event.layerId &&
           candidate.startMs < event.endMs &&
-          event.startMs < candidate.endMs,
+          event.startMs < candidate.endMs &&
+          (!layered(event.actionId) || !layered(candidate.actionId)),
         );
         if (overlap) {
-          addIssue(context, [...path, 'startMs'], 'Character action events on one layer must not overlap.');
+          addIssue(context, [...path, 'startMs'], 'Baked character action events on one layer must not overlap.');
         }
       }
     });

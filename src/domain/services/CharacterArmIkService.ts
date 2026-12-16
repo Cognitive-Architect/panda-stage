@@ -239,6 +239,10 @@ export function characterArmTipOnStage(project: Project, address: CharacterArmIk
 function checkActionOwnership(instance: ReturnType<typeof resolveArmInstance>, chain: CharacterArmChain): void {
   const { evaluated, layer } = instance;
   const layered = evaluated.layeredCharacterAction;
+  if (layered?.mix?.some(sample => sample.action.tracks.some(({ partId }) =>
+    chain.segments.some(segment => segment.partId === partId)))) {
+    throw new Error('混合动作控制该骨链，请在段外摆姿势。');
+  }
   const controlledByAction = Boolean(layered && layered.action.tracks.some(({ partId }) =>
     chain.segments.some(segment => segment.partId === partId)));
   // An instance-scoped copy for this layer is the designed local-edit surface;

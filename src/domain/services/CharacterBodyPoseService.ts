@@ -162,6 +162,12 @@ export function planCharacterBodyPose(project: Project, address: BodyPoseAddress
       unrepresentablePartIds.push(partId);
       continue;
     }
+    // A pose edit cannot pick an implicit owner among overlapping source tracks.
+    if (layered?.mix?.some(sample => sample.action.tracks.some(track =>
+      track.partId === partId && track.property.startsWith('transform.')))) {
+      actionPartIds.push(partId);
+      continue;
+    }
     const input = { ...address, partId, autoKey: keyed, editScope: 'instance' as const };
     const basis = clip?.adaptiveBasis.parts.find(entry => entry.target.partId === partId);
     const sampledValues = overlays?.animationValues ?? [];
