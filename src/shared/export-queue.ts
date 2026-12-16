@@ -40,7 +40,7 @@ export const QueueItemSchema = z.strictObject({
     encodedReuseFrames: z.number(), route: z.string() }).optional(),
 });
 export type QueueItem = z.infer<typeof QueueItemSchema>;
-export const QueueReceiptSchema = QueueItemSchema.omit({ signature: true, sourceIdentity: true, work: true }).extend({ phase: z.string().optional() });
+export const QueueReceiptSchema = QueueItemSchema.omit({ signature: true, sourceIdentity: true, work: true }).extend({ canReview: z.boolean().optional(), phase: z.string().optional() });
 export type QueueReceipt = z.infer<typeof QueueReceiptSchema>;
 export const QueuePageSchema = z.strictObject({
   paused: z.boolean(), resumeOnStartup: z.boolean(), storageError: z.boolean(),

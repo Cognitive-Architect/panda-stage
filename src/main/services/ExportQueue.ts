@@ -112,8 +112,7 @@ export class ExportQueue {
     const { signature, sourceIdentity, work, ...result } = item;
     void work;
     void signature;
-    void sourceIdentity;
-    return { ...result, ...(live && item.state === 'running' && { phase: live.phase,
+    return { ...result, ...(sourceIdentity && item.media && { canReview: true }), ...(live && item.state === 'running' && { phase: live.phase,
       totalFrames: live.totalFrames, completedFrames: live.completedFrames }) };
   }
 

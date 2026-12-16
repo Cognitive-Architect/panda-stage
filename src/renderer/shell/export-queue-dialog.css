@@ -29,6 +29,20 @@
 .export-queue-output .export-queue-reason, .export-queue [role='alert'] { margin: 0; color: var(--ui-color-error-text); }
 .export-queue progress { width: 100%; height: 5px; accent-color: var(--ui-color-selected-border); }
 .export-queue-tools { justify-content: end; }
+.export-review-actions, .export-review-report, .export-review-previous {
+  display: flex;
+  gap: var(--ui-space-2);
+  flex-wrap: wrap;
+  grid-column: 1 / -1;
+  align-items: center;
+  color: var(--ui-color-text-secondary);
+}
+.export-review-previous { padding: 0 var(--ui-space-4) var(--ui-space-2); }
+.export-review-previous span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 85%; }
+.export-review-actions input { width: 6.5rem; }
+.export-review-report { display: grid; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.export-review-report > div { display: grid; grid-template-columns: 6rem minmax(0, 1fr); }
+.export-review-report strong { color: var(--ui-color-text-primary); }
 @media (max-width: 590px) {
   .export-queue li { grid-template-columns: minmax(0, 1fr) 7rem; }
   .export-queue-tools { grid-column: 1 / -1; }
