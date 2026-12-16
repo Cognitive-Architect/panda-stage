@@ -1,9 +1,10 @@
+import { canvasViewportStore, type CanvasViewportSnapshot } from '../stores/canvasViewportStore';
 import { editorProjectStore } from '../stores/EditorProjectStore';
 import { selectionStore } from '../stores/selectionStore';
 import { shotStore } from '../stores/shotStore';
 import { timelineUiStore } from '../features/timeline/timelineUiStore';
 
-const parentContexts: Array<{ instanceId: number | null; shotId: string | null; layers: readonly string[]; timeMs: number }> = [];
+const parentContexts: Array<{ instanceId: number | null; shotId: string | null; layers: readonly string[]; timeMs: number; viewport: CanvasViewportSnapshot }> = [];
 
 export function enterCompositionEditor(definitionId: string, layerId?: string) {
   const instanceId = editorProjectStore.getProjectInstanceId();
@@ -13,18 +14,21 @@ export function enterCompositionEditor(definitionId: string, layerId?: string) {
   if (layerId && !view?.project.shots.find(shot => shot.id === shotId)?.layers.some(layer =>
     layer.id === layerId && layer.source.kind === 'composition' && layer.source.compositionId === definitionId))
     throw new Error('此合成实例已变化。');
-  const parent = { shotId, instanceId, layers: layerId ? [layerId] : selectionStore.getSelectedLayerIds(),
-    timeMs: timelineUiStore.getSnapshot().currentTimeMs };
+  const selected = selectionStore.getSelectedLayerIds();
+  const parent = { shotId, instanceId, layers: layerId && !selected.includes(layerId) ? [layerId] : selected,
+    timeMs: timelineUiStore.getSnapshot().currentTimeMs, viewport: canvasViewportStore.getSnapshot() };
   const editShotId = editorProjectStore.enterComposition(definitionId);
   parentContexts.push(parent);
   shotStore.select(editShotId);
   selectionStore.setSelectedLayerIds([]);
+  canvasViewportStore.reset();
   const composition = editorProjectStore.getCompositionDefinition()!;
   timelineUiStore.seek(layerId ? Math.min(parent.timeMs, composition.content.durationMs) : 0, composition.content.durationMs);
   return { editShotId, definitionId, contentId: composition.content.id };
 }
 
 export function exitCompositionEditor() {
+  if (!editorProjectStore.getCompositionDefinition()) return { shotId: shotStore.getCurrentShotId() };
   const parent = parentContexts.pop();
   editorProjectStore.exitComposition();
   const snapshot = editorProjectStore.getEditingSnapshot();
@@ -33,6 +37,9 @@ export function exitCompositionEditor() {
     shotStore.select(target.id);
     selectionStore.setSelectedLayerIds(parent.layers.filter(id => target.layers.some(layer => layer.id === id)));
     timelineUiStore.seek(parent.timeMs, target.durationMs);
+    canvasViewportStore.setMode(parent.viewport.mode);
+    canvasViewportStore.navigate(parent.viewport.navigation.zoom, parent.viewport.navigation.pan);
+    canvasViewportStore.recordStagePoint(parent.viewport.lastStagePoint);
   }
   return { shotId: target?.id ?? null };
 }

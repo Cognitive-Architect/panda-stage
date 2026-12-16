@@ -79,6 +79,7 @@ it('uses the normal Animator edit path inside a stable composition and restores 
     await Promise.all([import('../../src/renderer/shell/desktopAutomationCommands'),
       import('../../src/renderer/stores/EditorProjectStore'), import('../../src/renderer/stores/shotStore'),
       import('../../src/renderer/stores/selectionStore'), import('../../src/shared/desktop-automation-api')]);
+  const { canvasViewportStore } = await import('../../src/renderer/stores/canvasViewportStore');
   const sessionId = randomUUID();
   editorProjectStore.open('D:/sandbox-composition-animator', buildProject());
   function run(command: Record<string, unknown>) {
@@ -96,14 +97,17 @@ it('uses the normal Animator edit path inside a stable composition and restores 
     const sealed = call('composition.seal', { title: 'Native Duo', shotId: IDS.shot, layerIds: [IDS.layerAsset, IDS.layerChar] });
     shotStore.select(IDS.shot);
     selectionStore.select(sealed.layerId as string);
+    canvasViewportStore.navigate(1.6, { x: 47, y: -12 });
     const entered = call('composition.enter', { compositionId: sealed.definitionId, layerId: sealed.layerId });
     expect(shotStore.getCurrentShotId()).toBe(entered.editShotId);
     expect(editorProjectStore.getSnapshot()!.project.shots).toHaveLength(1);
+    expect(canvasViewportStore.getSnapshot().navigation.zoom).toBe(1);
     call('layer.edit', { shotId: entered.editShotId, layerId: IDS.layerAsset,
       edit: { kind: 'transform', scope: 'base', mode: 'absolute', transform: { x: 712 } } });
     expect(editorProjectStore.getSnapshot()!.project.compositions?.find(item => item.id === sealed.definitionId)?.content.layers[0]?.x).toBe(712);
     call('composition.exit');
     expect(shotStore.getCurrentShotId()).toBe(IDS.shot);
     expect(selectionStore.getSelectedLayerId()).toBe(sealed.layerId);
-  } finally { editorProjectStore.clear(); }
+    expect(canvasViewportStore.getSnapshot().navigation).toMatchObject({ zoom: 1.6, pan: { x: 47, y: -12 } });
+  } finally { editorProjectStore.clear(); canvasViewportStore.reset(); }
 });

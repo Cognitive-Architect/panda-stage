@@ -459,6 +459,7 @@ export function CanvasStage({
   const compositionStage = editorProjectStore.getCompositionDefinition();
   const stageWidth = compositionStage?.width ?? PROJECT_WIDTH;
   const stageHeight = compositionStage?.height ?? PROJECT_HEIGHT;
+  const compositionViewportSize = useMemo(() => ({ width: stageWidth, height: stageHeight }), [stageWidth, stageHeight]);
   const configureEditorLayer = useCallback((layer: Konva.Layer | null) => {
     if (layer) {
       configureKonvaScenePixelRatio(layer, editorCanvasPixelRatio);
@@ -2771,6 +2772,7 @@ export function CanvasStage({
         {waitingForArmVisual ? '等待角色画面更新…' : characterArmAssemblyPrompt(armAssembly)}
       </div> : null}
       <CanvasViewport
+        stageSize={compositionViewportSize}
         onActionDrop={creativeWorkbench && !objectToolbarSuspended && !displayCamera ? (presetId, point) => {
           const layerId = stageHitLayerId(point);
           if (!layerId || !creativeWorkbench.openPreset(presetId, layerId)) {
