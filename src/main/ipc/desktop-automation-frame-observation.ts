@@ -644,7 +644,9 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
               row.error = 'The Project revision changed before this candidate could freeze.';
               continue;
             }
-            const candidate = applyRehearsalChanges(frozenBaseline.project, variant.changes);
+            // Optional JSON fields become explicit undefined at the domain seam.
+            const changes = variant.changes.map(change => ({ ...change, before: change.before, after: change.after }));
+            const candidate = applyRehearsalChanges(frozenBaseline.project, changes);
             if (candidate.conflicts.length) throw new Error('The rehearsal changes no longer apply to the baseline.');
             // Recheck authoritative identities and read-only Shot scope after
             // applying the normal rehearsal change contract in Main.
