@@ -1,0 +1,336 @@
+import { sha256 } from '@noble/hashes/sha256';
+import { bytesToHex } from '@noble/hashes/utils';
+import { z } from 'zod';
+import { SHOT_MIN_DURATION_MS } from '../constants';
+import { occurrenceId } from '../composition-audio-occurrences';
+import type { EditorialOccurrence, EditorialSequence } from '../models/editorialSequence';
+import { LayerSchema } from '../models/layer';
+import { ProjectSchema, type Project } from '../models/project';
+import { ShotSchema, type Shot } from '../models/shot';
+import { editorialClock, editorialSequence, editorialView } from '../selectors/editorialClock';
+import { editorialMixClips } from '../selectors/editorialMix';
+
+type Json = Record<string, unknown>;
+type Finding = { status: 'native' | 'baked' | 'simplified' | 'unexchanged' | 'missing'; at: string; details: string; occurrenceId?: string };
+export type OtioBake = { assetId: string; sourceInMs: number; sourceOutMs: number };
+type ExportOptions = { bakes?: Readonly<Record<string, OtioBake>>; simplifyTransitions?: boolean; includeAudio?: boolean };
+type ImportOptions = { relink?: Readonly<Record<string, string>>; simplify?: boolean; operationId?: string };
+const uuid = z.uuid();
+const object = (value: unknown): Json => value && typeof value === 'object' && !Array.isArray(value) ? value as Json : {};
+const list = (value: unknown): unknown[] => Array.isArray(value) ? value : [];
+const label = (value: unknown, fallback: string) => typeof value === 'string' && value.trim() ? value.trim().slice(0, 160) : fallback;
+const schema = (node: Json) => typeof node.OTIO_SCHEMA === 'string' ? node.OTIO_SCHEMA.split('.')[0] : '';
+const meta = (node: Json) => object(object(node.metadata).PandaStage);
+const cleanCode = (value: unknown) => String(value ?? '').replace(/[\u0000-\u001f]/gu, '').slice(0, 4096);
+const rational = (timeMs: number, rate: number): Json => ({ OTIO_SCHEMA: 'RationalTime.1', rate, value: timeMs * rate / 1000 });
+const timeRange = (start: number, duration: number, rate: number): Json =>
+  ({ OTIO_SCHEMA: 'TimeRange.1', start_time: rational(start, rate), duration: rational(duration, rate) });
+const item = (type: string, name: string, range: Json | null, metadata: Json = {}): Json =>
+  ({ OTIO_SCHEMA: type, metadata, name, source_range: range, effects: [], markers: [], enabled: true, color: null });
+const gap = (ms: number, rate: number, metadata = {}): Json => item('Gap.1', 'Gap', timeRange(0, ms, rate), metadata);
+const media = (target: string | undefined, durationMs: number | undefined, rate: number): Json => target
+  ? { OTIO_SCHEMA: 'ExternalReference.1', metadata: {}, name: '', available_image_bounds: null,
+    target_url: target, available_range: durationMs === undefined ? null : timeRange(0, durationMs, rate) }
+  : { OTIO_SCHEMA: 'MissingReference.1', metadata: {}, name: '', available_image_bounds: null,
+    available_range: durationMs === undefined ? null : timeRange(0, durationMs, rate) };
+const clip = (name: string, range: Json, reference: Json, metadata: Json): Json => ({
+  ...item('Clip.2', name, range, metadata), media_references: { DEFAULT_MEDIA: reference }, active_media_reference_key: 'DEFAULT_MEDIA',
+});
+const track = (kind: 'Audio' | 'Video', name: string, children: Json[], metadata: Json = {}): Json =>
+  ({ ...item('Track.1', name, null, metadata), kind, children });
+
+function reasons(shot: Shot, span: ReturnType<typeof editorialClock>['spans'][number]) {
+  const details = new Set<string>();
+  if (shot.layers.some(layer => layer.source.kind === 'character')) details.add('原生角色／骨骼及口型');
+  if (shot.layers.some(layer => layer.source.kind === 'composition')) details.add('嵌套合成');
+  if (shot.layers.some(layer => layer.particleEmitter)) details.add('粒子');
+  if (shot.layers.some(layer => layer.shotMotion || layer.effectStack?.length || layer.proceduralMotion) || shot.effectCues?.length) details.add('原生运动与效果');
+  if (shot.camera?.keys.length || shot.direction || shot.timelineEvents.length) details.add('运镜与表演');
+  if (span.rate !== 1 || span.reverse) details.add('变速或倒放');
+  if (span.occurrence?.takeId) details.add('独立演法');
+  return [...details];
+}
+
+export function exportEditorialOtio(project: Project, sequenceId: string, options: ExportOptions = {}) {
+  const view = editorialView(project, sequenceId), sequence = editorialSequence(view)!;
+  const clock = editorialClock(view);
+  const rate = sequence.exchange?.rate ?? project.fps;
+  const findings: Finding[] = [];
+  const video: Json[] = [];
+  const statuses = new Map<string, Finding['status']>();
+  for (const [index, span] of clock.spans.entries()) {
+    const row = span.occurrence!;
+    const ownLead = Math.floor(span.transitionMs / 2);
+    const nextOverlap = clock.spans[index + 1]?.transitionMs ?? 0;
+    const tailHandle = nextOverlap - Math.floor(nextOverlap / 2);
+    const cutDuration = span.endMs - span.startMs - ownLead - tailHandle;
+    const original = { occurrenceId: row.id, shotId: row.shotId, sourceInMs: row.sourceInMs, sourceOutMs: row.sourceOutMs,
+      rate: row.rate, reverse: row.reverse, takeId: row.takeId, gap: row.exchange?.gap, spanMs: span.endMs - span.startMs };
+    if (span.transitionMs > 0) {
+      const authored = row.transitionIn!;
+      if (authored.kind === 'dissolve' || options.simplifyTransitions) {
+        if (authored.kind !== 'dissolve') findings.push({ status: 'simplified', at: row.id, occurrenceId: row.id, details: `${authored.kind} 交换为 SMPTE 叠化。` });
+        video.push({ OTIO_SCHEMA: 'Transition.1', metadata: { PandaStage: { kind: authored.kind } }, name: 'Dissolve',
+          in_offset: rational(ownLead, rate), out_offset: rational(span.transitionMs - ownLead, rate),
+          transition_type: 'SMPTE_Dissolve' });
+      } else {
+        findings.push({ status: 'unexchanged', at: row.id, occurrenceId: row.id, details: `${authored.kind} 未转成叠化；标准轨道保留剪辑时长与原过渡标注。` });
+        video.push({ OTIO_SCHEMA: 'Transition.1', metadata: { PandaStage: { kind: authored.kind, direction: authored.direction } }, name: authored.kind,
+          in_offset: rational(ownLead, rate), out_offset: rational(span.transitionMs - ownLead, rate), transition_type: 'Custom_Transition' });
+      }
+    }
+    if (row.exchange?.gap) { video.push(gap(cutDuration, rate, { PandaStage: original })); continue; }
+    const unknown = reasons(span.shot, span);
+    const bake = options.bakes?.[row.id], baked = bake && project.assets.find(asset => asset.id === bake.assetId && asset.kind === 'video');
+    const drawable = span.shot.layers.filter(layer => layer.visible && layer.source.kind !== 'control');
+    if (drawable.length > 1) unknown.push('多层画面');
+    if (drawable.some(layer => layer.source.kind === 'video' && (layer.source.trimStartMs || layer.source.trimEndMs || layer.source.playbackMode && layer.source.playbackMode !== 'play-once')))
+      unknown.push('视频自定义裁剪或循环');
+    const raw = drawable.length === 1 && (drawable[0]?.source.kind === 'asset' || drawable[0]?.source.kind === 'video') ? drawable[0].source : undefined;
+    const source = !unknown.length && raw ? project.assets.find(asset => asset.id === raw.assetId) : undefined;
+    const mediaAsset = baked ?? source;
+    let status: Finding['status'] = baked ? 'baked' : source ? 'native' : unknown.length ? 'unexchanged' : 'missing';
+    if (bake && (!baked || !Number.isSafeInteger(bake.sourceInMs) || !Number.isSafeInteger(bake.sourceOutMs) ||
+      bake.sourceInMs < 0 || bake.sourceOutMs - bake.sourceInMs !== span.endMs - span.startMs ||
+      baked.kind === 'video' && baked.durationMs !== undefined && bake.sourceOutMs > baked.durationMs)) {
+      findings.push({ status: 'missing', at: span.shot.name, occurrenceId: row.id, details: '烘焙媒体不存在或不足完整出入点；未引用该烘焙。' });
+      status = 'missing';
+    }
+    statuses.set(row.id, status);
+    findings.push({ status, at: span.shot.name, occurrenceId: row.id, details: status === 'unexchanged'
+      ? `${unknown.join('、') || '多层画面'}不能直接交换。原工程保留；导出该段为媒体后可显式绑定烘焙素材。`
+      : status === 'baked' ? '已用操作者提供的正式视频替代这一处引用。' : status === 'native'
+        ? '直接保留媒体与可用范围。' : '没有可直接交换的单一画面媒体。' });
+    const target = status === 'native' || status === 'baked' ? mediaAsset?.relativePath : undefined;
+    const bakedStart = status === 'baked' ? bake!.sourceInMs : row.sourceInMs;
+    const available = mediaAsset?.kind === 'video' ? mediaAsset.durationMs : span.shot.durationMs;
+    video.push(clip(span.shot.name, timeRange(bakedStart + ownLead, cutDuration, rate), media(target, available, rate),
+      { PandaStage: { ...original, assetId: target ? mediaAsset?.id : undefined, baked: status === 'baked',
+        bakedInMs: bake?.sourceInMs, bakedOutMs: bake?.sourceOutMs } }));
+  }
+
+  const audio: Json[] = [];
+  const audioTrackPositions = new Map<string, { children: Json[]; cursor: number }>();
+  if (options.includeAudio) for (const row of editorialMixClips(view) ?? []) {
+    const asset = project.assets.find(item => item.id === row.assetId && item.kind === 'audio');
+    const fidelity = !asset ? 'missing' : row.reverse || row.playbackRate && row.playbackRate !== 1 || row.gainEnvelope ? 'unexchanged' : 'native';
+    if (fidelity !== 'native') findings.push({ status: fidelity, at: row.name, details: '复杂调速、倒放或混音增益不作为普通可编辑音频片段交换。可先显式烘焙混音。' });
+    const importedTrackId = sequence.audioMix?.clips?.find(item => item.id === row.id)?.otioTrackId;
+    const lane = importedTrackId ? audioTrackPositions.get(importedTrackId) : undefined;
+    const joined = lane && lane.cursor <= row.startMs;
+    const nodes = joined ? lane.children : [];
+    const cursor = joined ? lane.cursor : 0;
+    if (row.startMs > cursor) nodes.push(gap(row.startMs - cursor, rate));
+    nodes.push(clip(row.name, timeRange(row.offsetMs, row.endMs - row.startMs, rate),
+      media(fidelity === 'native' ? asset?.relativePath : undefined, asset?.kind === 'audio' ? asset.durationMs : undefined, rate),
+      { PandaStage: { id: row.id, assetId: fidelity === 'native' ? asset?.id : undefined, role: row.role, volume: row.volume } }));
+    if (joined) lane.cursor = row.endMs;
+    else {
+      if (importedTrackId && !lane) audioTrackPositions.set(importedTrackId, { children: nodes, cursor: row.endMs });
+      audio.push(track('Audio', sequence.exchange?.tracks.find(row => row.id === importedTrackId)?.name ?? row.name, nodes,
+        { PandaStage: { importedTrackId } }));
+    }
+  }
+  if (!options.includeAudio && (editorialMixClips(view)?.length ?? 0) > 0)
+    findings.push({ status: 'unexchanged', at: '混音', details: '未勾选音频交换；不会自动烘焙总线、压低或淡入淡出。' });
+  const catalog = sequence.exchange?.tracks ?? [];
+  const primary = track('Video', catalog.find(row => row.primary)?.name ?? 'V1', video);
+  const tracks: Json[] = catalog.length ? catalog.flatMap(row => row.primary ? [primary] : row.kind === 'Audio'
+    ? audio.filter(variant => meta(variant).importedTrackId === row.id) : [track('Video', row.name, [], { PandaStage: { unexchanged: true } })])
+    : [primary];
+  if (!tracks.includes(primary)) tracks.unshift(primary);
+  tracks.push(...audio.filter(row => !tracks.includes(row)));
+  const json = { OTIO_SCHEMA: 'Timeline.1', metadata: { PandaStage: { projectId: project.id, durationMs: clock.durationMs,
+    rate, exchangeFindings: findings, nativeMarkers: sequence.markers ?? [] } }, name: sequence.name,
+    global_start_time: rational(0, rate), tracks: { ...item('Stack.1', 'Tracks', null), children: tracks } };
+  return { text: JSON.stringify(json, null, 2) + '\n', durationMs: clock.durationMs, rate, findings,
+    bakeRequests: clock.spans.filter(span => statuses.get(span.occurrence?.id ?? '') === 'unexchanged')
+      .map(span => ({ occurrenceId: span.occurrence!.id, sequenceId, startMs: span.startMs, endMs: span.endMs, shotId: span.shot.id })) };
+}
+
+function ms(value: unknown): number {
+  const time = object(value), rate = Number(time.rate), frames = Number(time.value);
+  if (schema(time) !== 'RationalTime' || !Number.isFinite(rate) || rate <= 0 || rate > 100_000 || !Number.isFinite(frames))
+    throw new Error('OTIO 时间基准无效。');
+  const n = Math.round(frames * 1000 / rate);
+  if (!Number.isSafeInteger(n) || n < 0 || n > 86400000 * 7) throw new Error('OTIO 时间超出支持范围。');
+  return n;
+}
+function readMedia(row: Json) {
+  const refs = object(row.media_references);
+  const active = cleanCode(row.active_media_reference_key);
+  return object(active && Object.hasOwn(refs, active) ? refs[active] : row.media_reference);
+}
+function readRange(row: Json, ref: Json) {
+  const range = object(row.source_range ?? ref.available_range);
+  if (schema(range) !== 'TimeRange') throw new Error('出现缺少可用媒体长度或源入出点的片段。');
+  const startMs = ms(range.start_time), durationMs = ms(range.duration);
+  return { startMs, durationMs, endMs: startMs + durationMs };
+}
+
+export function importEditorialOtio(project: Project, text: string, options: ImportOptions = {}) {
+  if (text.length > 5_000_000) throw new Error('OTIO 超出 5 MB 的交换预算。');
+  const root = object(JSON.parse(text));
+  if (schema(root) !== 'Timeline') throw new Error('需要一个 OTIO Timeline。');
+  const tracks = list(object(root.tracks).children).map(object);
+  if (tracks.length > 128 || tracks.some(row => list(row.children).length > 4096)) throw new Error('OTIO 轨道或片段数超过预算。');
+  const rateRaw = Number(object(root.global_start_time).rate ?? meta(root).rate ?? project.fps);
+  const rate = Number.isFinite(rateRaw) && rateRaw > 0 && rateRaw <= 1000 ? rateRaw : project.fps;
+  const first = tracks.findIndex(row => schema(row) === 'Track' && (row.kind === 'Video' || !row.kind));
+  if (first < 0) throw new Error('未发现可导入的视频轨道。');
+  const findings: Finding[] = [], shots: Shot[] = [], occurrences: EditorialOccurrence[] = [];
+  const importId = options.operationId ?? occurrenceId(project.id, [], bytesToHex(sha256(text)));
+  const sequenceId = occurrenceId(importId, [], 'sequence');
+  if (editorialSequence(project, sequenceId)) throw new Error('这份交换已导入；再次导入副本请使用新操作 ID。');
+  let token = 0;
+  const generated = () => occurrenceId(importId, [], 'element-' + ++token);
+  const references = new Map<string, Shot>();
+  const seen = new Set<string>();
+  const names = new Set(project.shots.map(shot => shot.name.toLocaleLowerCase()));
+  const order = tracks.map((row, index) => ({ id: String(index + 1), kind: row.kind === 'Audio' ? 'Audio' as const : 'Video' as const,
+    name: label(row.name, 'Track ' + (index + 1)), primary: index === first }));
+  const nodes = list(tracks[first]!.children).map(object).filter(row => row.enabled !== false);
+  if (object(root.tracks).source_range || tracks[first]!.source_range || list(tracks[first]!.effects).length)
+    findings.push({ status: 'unexchanged', at: label(tracks[first]!.name, 'V1'), details: '外部轨道级裁剪或效果须在源工具处理；不会静默烘焙。' });
+  const resolveAsset = (node: Json, reference: Json, key: string) => {
+    const url = cleanCode(reference.target_url), m = meta(node);
+    const relinked = options.relink && Object.hasOwn(options.relink, key) ? options.relink[key] : undefined;
+    if (relinked) return project.assets.find(row => row.id === relinked);
+    const localId = meta(root).projectId === project.id && uuid.safeParse(m.assetId).success ? m.assetId : undefined;
+    return project.assets.find(asset => localId ? asset.id === localId : !!url && asset.relativePath === url);
+  };
+
+  const makeShot = (key: string, name: string, durationMs: number, asset?: Project['assets'][number]) => {
+    const cached = references.get(key);
+    if (cached) {
+      if (cached.durationMs >= durationMs) return cached;
+      const extended = { ...cached, durationMs };
+      shots[shots.indexOf(cached)] = extended;
+      references.set(key, extended);
+      return extended;
+    }
+    let title = name, suffix = 2;
+    while (names.has(title.toLocaleLowerCase())) title = `${name.slice(0, 150)} ${suffix++}`;
+    names.add(title.toLocaleLowerCase());
+    const layer = asset?.kind === 'image' || asset?.kind === 'video' ? LayerSchema.parse({ id: generated(),
+      name: asset.name, source: { kind: asset.kind === 'image' ? 'asset' : 'video', assetId: asset.id },
+      anchor: 'center', x: project.width / 2, y: project.height / 2, zIndex: 0, locked: false, flipX: false }) : undefined;
+    const shot = ShotSchema.parse({ id: generated(), name: title, durationMs: Math.max(SHOT_MIN_DURATION_MS, durationMs),
+      defaultSubtitleStyleId: project.subtitleStyles[0]?.id, dialogues: [], audioClips: [], layers: layer ? [layer] : [],
+      timelineEvents: [], backgroundLayerId: asset?.kind === 'image' ? layer?.id : null });
+    shots.push(shot); references.set(key, shot); return shot;
+  };
+
+  for (const [index, node] of nodes.entries()) {
+    const kind = schema(node);
+    if (kind === 'Transition') continue;
+    if (kind !== 'Clip' && kind !== 'Gap') {
+      findings.push({ status: 'unexchanged', at: label(node.name, `V1/${index + 1}`), details: '嵌套轨道、叠层或未知对象未导入。' }); continue;
+    }
+    const metadata = meta(node), provided = uuid.safeParse(metadata.occurrenceId);
+    const id = provided.success && !seen.has(provided.data) ? provided.data : occurrenceId(importId, [], 'video-' + index);
+    seen.add(id);
+    const name = label(node.name, kind === 'Gap' ? '间隙' : `片段 ${index + 1}`);
+    const incoming = nodes[index - 1], outgoing = nodes[index + 1];
+    const previous = incoming && schema(incoming) === 'Transition' ? incoming : undefined;
+    const following = outgoing && schema(outgoing) === 'Transition' ? outgoing : undefined;
+    const lead = previous ? ms(previous.in_offset) : 0;
+    const overlap = previous ? lead + ms(previous.out_offset) : 0;
+    const endHandle = following ? ms(following.out_offset) : 0;
+    const reference = readMedia(node);
+    const trimmed = readRange(node, reference);
+    if (trimmed.durationMs === 0 && !lead && !endHandle) continue;
+    const asset = resolveAsset(node, reference, id);
+    const nativeId = meta(root).projectId === project.id ? metadata.shotId : undefined;
+    const baked = metadata.baked === true;
+    const explicit = !!options.relink && Object.hasOwn(options.relink, id);
+    const authored = !explicit && !baked && typeof nativeId === 'string' ? project.shots.find(shot => shot.id === nativeId) : undefined;
+    const availableRange = object(reference.available_range);
+    const mediaStart = availableRange.start_time ? ms(availableRange.start_time) : 0;
+    const sourceInMs = authored && typeof metadata.sourceInMs === 'number' ? metadata.sourceInMs :
+      kind === 'Gap' ? 0 : Math.max(0, trimmed.startMs - lead - mediaStart);
+    let sourceOutMs = authored && typeof metadata.sourceOutMs === 'number' ? metadata.sourceOutMs : trimmed.endMs + endHandle - mediaStart;
+    if (kind === 'Gap') sourceOutMs = trimmed.durationMs + lead + endHandle;
+    const mediaDuration = asset?.kind === 'video' ? asset.durationMs : undefined;
+    if (mediaDuration !== undefined && sourceOutMs > mediaDuration) {
+      findings.push({ status: 'missing', at: name, occurrenceId: id, details: '媒体可用范围不足；保留空占位，不扩展原素材。' });
+    }
+    const available = mediaDuration === undefined || sourceOutMs <= mediaDuration;
+    const shot = authored ?? makeShot(kind === 'Gap' ? 'gap' : asset && available ? asset.id :
+      `missing:${cleanCode(reference.target_url) || name}:${sourceOutMs}`, name,
+      Math.max(sourceOutMs, mediaDuration ?? 0), available ? asset : undefined);
+    sourceOutMs = Math.min(sourceOutMs, shot.durationMs);
+    if (!authored && (!asset || !available) && kind !== 'Gap') findings.push({ status: 'missing', at: name, occurrenceId: id,
+      details: `待重连：${cleanCode(reference.target_url) || '原生／未烘焙画面'}。不自动读取外部路径。` });
+    if (list(node.effects).length) findings.push({ status: 'unexchanged', at: name, occurrenceId: id, details: 'OTIO 自定义效果未展开。' });
+    const transitionMeta = previous ? meta(previous) : {};
+    const known = previous?.transition_type === 'SMPTE_Dissolve';
+    const nativeTransition = ['fade', 'dissolve', 'flash', 'wipe'].find(value => value === transitionMeta.kind) as
+      NonNullable<EditorialOccurrence['transitionIn']>['kind'] | undefined;
+    const canKeepNative = authored && !!nativeTransition;
+    const keepTransition = overlap > 0;
+    if (keepTransition && !known && !canKeepNative) findings.push({
+      status: options.simplify ? 'simplified' : 'unexchanged', at: name, occurrenceId: id,
+      details: options.simplify ? '未知转场显式替换为叠化。' : '未知转场画面未交换，保留重叠时钟并显示硬切。',
+    });
+    if (sourceOutMs <= sourceInMs) throw new Error(`片段“${name}”没有可用时长。`);
+    occurrences.push({ id, shotId: shot.id, sourceInMs, sourceOutMs,
+      ...(authored && typeof metadata.rate === 'number' ? { rate: metadata.rate } : {}),
+      ...(authored && metadata.reverse === true ? { reverse: true } : {}),
+      ...(authored && typeof metadata.takeId === 'string' && project.shotTakes?.some(set => set.shotId === authored.id && set.takes.some(take => take.id === metadata.takeId)) ? { takeId: metadata.takeId } : {}),
+      ...(keepTransition ? { transitionIn: { kind: canKeepNative ? nativeTransition! : known || options.simplify ? 'dissolve' : 'cut',
+        durationMs: overlap, ...(!known && !canKeepNative && !options.simplify ? { preserveTiming: true } : {}),
+        ...(transitionMeta.direction === 'right' ? { direction: 'right' } : {}) } } : {}),
+      exchange: { gap: kind === 'Gap', ...(typeof reference.target_url === 'string' ? { targetUrl: cleanCode(reference.target_url) } : {}) },
+    });
+  }
+  const audio: NonNullable<NonNullable<EditorialSequence['audioMix']>['clips']> = [];
+  tracks.forEach((record, index) => {
+    if (index === first) return;
+    if (record.kind !== 'Audio') {
+      findings.push({ status: 'unexchanged', at: label(record.name, `V${index + 1}`), details: '额外视频轨道只保留轨序记录，未将叠层擅自压平。' }); return;
+    }
+    let cursor = 0;
+    for (const [at, raw] of list(record.children).entries()) {
+      const node = object(raw);
+      if (schema(node) === 'Transition') {
+        findings.push({ status: 'unexchanged', at: `A${index + 1}/${at + 1}`, details: '音频转场效果未交换。' }); continue;
+      }
+      if (schema(node) !== 'Gap' && schema(node) !== 'Clip') continue;
+      const ref = readMedia(node);
+      const range = readRange(node, ref);
+      const key = `audio:${index + 1}:${at + 1}`;
+      if (schema(node) === 'Clip' && range.durationMs > 0) {
+        const asset = resolveAsset(node, ref, key);
+        if (asset?.kind === 'audio' && (asset.durationMs === undefined || range.endMs <= asset.durationMs)) {
+          audio.push({ id: generated(), name: label(node.name, key), assetId: asset.id, bus: meta(node).role === 'bgm' ? 'music' : 'effects',
+            startMs: cursor, endMs: cursor + range.durationMs, offsetMs: range.startMs,
+            gain: typeof meta(node).volume === 'number' ? Math.max(0, Math.min(2, meta(node).volume as number)) : 1, otioTrackId: String(index + 1) });
+        } else findings.push({ status: 'missing', at: label(node.name, key), occurrenceId: key, details: `待重连音频：${cleanCode(ref.target_url)}` });
+      }
+      cursor += range.durationMs;
+    }
+  });
+
+  if (!occurrences.length && !audio.length) throw new Error('未发现可以交换的画面或声音时间段。');
+  const baseName = label(root.name, 'OTIO 剪辑');
+  const existingNames = new Set((project.editorialSequences ?? []).map(row => row.name.toLocaleLowerCase()));
+  let name = baseName, suffix = 2;
+  while (existingNames.has(name.toLocaleLowerCase())) name = `${baseName.slice(0, 150)} ${suffix++}`;
+  const draftSequence: EditorialSequence = { id: sequenceId, name, occurrences, exchange: { rate, tracks: order } };
+  const draftProject = { ...project, shots: [...project.shots, ...shots],
+    editorialSequences: [...(project.editorialSequences ?? []), draftSequence], activeEditorialSequenceId: sequenceId };
+  let durationMs = editorialClock(draftProject).durationMs;
+  const lastAudio = Math.max(durationMs, ...audio.map(row => row.endMs), 0);
+  if (lastAudio > durationMs) {
+    const gapShot = makeShot('audio-tail-gap-' + lastAudio, '声音尾部空镜', lastAudio - durationMs);
+    occurrences.push({ id: generated(), shotId: gapShot.id, sourceInMs: 0, sourceOutMs: lastAudio - durationMs, exchange: { gap: true } });
+    durationMs = lastAudio;
+  }
+  draftSequence.audioMix = audio.length ? { clips: audio } : undefined;
+  const validMarkers = z.array(z.strictObject({ id: z.uuid(), timeMs: z.int().nonnegative(), label: z.string().min(1).max(160),
+    occurrenceId: z.uuid().optional() })).max(512).safeParse(meta(root).nativeMarkers);
+  if (validMarkers.success) draftSequence.markers = validMarkers.data.filter(row => row.timeMs <= durationMs && (!row.occurrenceId || seen.has(row.occurrenceId)));
+  const final = ProjectSchema.parse({ ...draftProject, shots: [...project.shots, ...shots], updatedAt: new Date().toISOString() });
+  return { project: final, sequenceId, durationMs, rate, findings, tracks: order };
+}

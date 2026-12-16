@@ -1,3 +1,4 @@
+import { exportEditorialOtio, importEditorialOtio } from '../../domain/editorial/otio';
 import { editorialSubtitles, inspectSrt, projectEditorialPresentation, saveSequencePresentation,
   saveSequenceSubtitles, writeSrt } from '../../domain/services/EditorialPresentationService';
 import { editorialMixClips, gainEnvelopeAt } from '../../domain/selectors/editorialMix';
@@ -626,6 +627,15 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       const committed = action.commit && project !== current.project;
       if (committed) editorProjectStore.editProject(() => project, action.kind === 'split' ? '拆分镜头与剪辑引用' : '合并镜头与剪辑引用');
       return outcome(current.revision, { ...result, committed });
+    }
+    if (command.name === 'editorial.otio') {
+      const { action } = command;
+      if (action.kind === 'export') return outcome(current.revision, exportEditorialOtio(current.project, action.sequenceId, action.options));
+      if (action.kind === 'import' && action.expectedRevision !== current.revision)
+        return fail('REVISION_CONFLICT', 'Project changed. Read its revision again.');
+      const { project, ...report } = importEditorialOtio(current.project, action.text, action.options);
+      if (action.kind === 'import') editorProjectStore.editProject(() => project, '导入可编辑 OTIO 剪辑');
+      return outcome(current.revision, report);
     }
     if (command.name === 'editorial.presentation') {
       const { action } = command, project = current.project;

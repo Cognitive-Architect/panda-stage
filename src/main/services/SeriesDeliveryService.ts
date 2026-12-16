@@ -1,3 +1,4 @@
+import { editorialSequence, editorialView } from '../../domain/selectors/editorialClock';
 import { createHash } from 'node:crypto';
 import { lstat, readFile, realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
@@ -18,6 +19,33 @@ export class SeriesDeliveryService {
   constructor(private readonly projects: ProjectService, private readonly queue: Pick<ExportQueue, 'command' | 'submitMany' | 'retarget'>) {}
 
   async command(action: SeriesDeliveryAction) {
+    if (action.kind === 'otio.bake') {
+      if (!path.isAbsolute(action.projectRoot) || !path.isAbsolute(action.outputPath) ||
+          path.extname(action.outputPath).toLowerCase() !== '.mp4') throw new Error('请选择绝对工程路径和 MP4 烘焙目标。');
+      const root = await realpath(action.projectRoot), file = path.join(root, PROJECT_FILE_NAME);
+      const sourceSignature = digest(await readFile(file));
+      const { project } = await this.projects.openReadOnly(root);
+      if (project.id !== action.projectId || project.updatedAt !== action.expectedSavedAt || sourceSignature !== digest(await readFile(file)))
+        throw new Error('请先保存该剪辑并重新读取版本，再请求烘焙。');
+      const original = editorialSequence(project, action.sequenceId);
+      const occurrence = original?.occurrences.find(row => row.id === action.occurrenceId);
+      if (!occurrence || occurrence.exchange?.gap) throw new Error('找不到要烘焙的可见引用。');
+      const id = occurrenceId(action.jobId, [], 'otio-isolated-bake');
+      const baked = editorialView({ ...project, editorialSequences: [...(project.editorialSequences ?? []), {
+        id, name: 'OTIO 单段烘焙 ' + id.slice(0, 8),
+        occurrences: [{ ...occurrence, transitionIn: undefined, dialogueOffsetMs: undefined }],
+        subtitleCues: [],
+      }] }, id);
+      const output = { ...action.output, audio: false, transparent: false };
+      const request = QueueSubmissionSchema.parse({ jobId: action.jobId, outputPath: action.outputPath,
+        target: { format: 'mp4', output, scope: { kind: 'sequence', sequenceId: id } },
+        series: { batchId: action.jobId, requestFingerprint: digest(JSON.stringify(action)), projectRoot: root,
+          sourceUpdatedAt: project.updatedAt, sourceSignature, sequenceId: action.sequenceId, sequenceName: original?.name ?? '',
+          presetName: 'OTIO 烘焙', presetId: action.jobId, output, libraryVersions: [], productionOrder: 0, priority: 0 } });
+      const submitted = await this.queue.submitMany(root, { project: baked, dirty: false, openInstanceId: 1,
+        revision: Number.parseInt(sourceSignature.slice(0, 12), 16) }, [request]);
+      return { jobId: action.jobId, results: submitted.deliveries, originalOccurrenceId: occurrence.id };
+    }
     if (action.kind === 'retarget') {
       const request = action.request;
       const row = QueueReceiptSchema.parse(await this.queue.command({ kind: 'status', jobId: request.jobId }));
@@ -100,7 +128,7 @@ export class SeriesDeliveryService {
           try {
             const jobId = expectedJobs[presetIndex]!;
             const previous = existingById.get(jobId);
-            if (previous) { result.push({ jobId, existing: true, ...previous }); continue; }
+            if (previous) { result.push({ existing: true, ...previous }); continue; }
             const profile = preset.profileId ? sequence?.presentations?.find(row => row.id === preset.profileId) : undefined;
             if (preset.profileId && !profile) throw new Error('该序列不存在选定的横竖包装。');
             const output = profile ? { ...preset.output, width: profile.width, height: profile.height,

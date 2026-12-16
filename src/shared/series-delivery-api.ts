@@ -42,7 +42,8 @@ export const SeriesDeliveryActionSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('submit'), batch: SeriesDeliveryBatchSchema }),
   z.strictObject({ kind: z.literal('status'), batchId: Id }),
   z.strictObject({ kind: z.literal('retarget'), request: SeriesRetargetSchema }),
-
+  z.strictObject({ kind: z.literal('otio.bake'), jobId: Id, projectRoot: Path, projectId: Id,
+    expectedSavedAt: z.string(), sequenceId: Id, occurrenceId: Id, outputPath: Path, output: ExportOutputConfigurationSchema }),
 ]);
 export type SeriesDeliveryAction = z.infer<typeof SeriesDeliveryActionSchema>;
 

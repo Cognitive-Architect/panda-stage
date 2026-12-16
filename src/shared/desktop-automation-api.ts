@@ -1,3 +1,4 @@
+import { OtioActionSchema } from './otio-exchange-api';
 import { SeriesDeliveryActionSchema } from './series-delivery-api';
 import { SeriesBatchActionSchema } from './series-production-api';
 import { SeriesEpisodeOptionsSchema, SeriesTemplateOptionsSchema } from '../domain/models/seriesTemplate';
@@ -896,6 +897,7 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     z.strictObject({ kind: z.literal('merge'), expectedRevision: TimeMsSchema, operationId: z.uuid(), commit: z.boolean().default(false) }),
     z.strictObject({ kind: z.literal('list') }),
   ]) }),
+  z.strictObject({ name: z.literal('editorial.otio'), ...Scene, action: OtioActionSchema }),
   z.strictObject({ name: z.literal('editorial.presentation'), ...Scene, action: z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('list'), sequenceId: z.uuid() }),
     z.strictObject({ kind: z.literal('save'), sequenceId: z.uuid(), expectedRevision: TimeMsSchema, profile: EditorialPresentationSchema }),

@@ -405,3 +405,9 @@ Use `recipe.ensemble.save` for a reusable role-slot recipe and `recipe.ensemble.
 `series.delivery` 的 `list-source` 读取已保存工程的精确修订、序列和包装规格；`preview` 展开目录、文件名、先后顺序、画幅、帧率、编码、时长和同名风险；`submit` 把多个工程各自冻结并提交同一个队列。不覆写既有文件，准备时工程变化则停下这一项。规则支持 `{order}`、`{episode}`、`{sequence}`、`{preset}`，同 UUID 和同输入不会重复入队。状态保留原工程版本、序列、资源版本、目标位置和已冻结媒体指纹；调序、暂停、恢复和取消沿用已有出片队列。
 
 `series.delivery.retarget` 只处理单个暂停、失败或需处理的任务。新目标必须安全且不存在。 `mode:"frozen"` 保留原修订、素材和规格，即使源项目已有新编辑；若原来未冻结成功或冻结数据不可用，需以 `mode:"reprepare"` 和明确的 `expectedSavedAt` 选择保存版本。用同一 `operationId` 查询或重放不会再次投递，回执区别原冻结稿与重新准备，并保留原输出文件。取消的任务不得复活。
+
+### OpenTimelineIO 交换
+
+`editorial.otio` 可 `export`、`inspect` 和 `import`。导入创建一条新的可编辑作品序列，不写回当前剪法；不会读取或下载外部媒体路径。按返回的出现 ID 精确重连到已导入的素材。报告单列原生骨骼、粒子、合成、特殊过渡、变速倒放及自动混音中未直接交换的内容。普通溶解使用 [OpenTimelineIO 官方时间范围](https://opentimelineio.readthedocs.io/en/latest/tutorials/time-ranges.html)：片段显式给出源范围与可用范围，叠化取把手但不再加一次时长。
+
+要带走不能直接交换的原生画面，先选该次引用，通过 `series.delivery` 的 `otio.bake` 将已保存版的单段画面明确交给正式编码队列，不含相邻转场和混音。导入实际生成的 MP4 后，将它的 asset ID 与源范围传入 `export` 的 `bakes`，这才记录为“已烘焙”。原工程及原始表演不变。额外的视频轨道、未知效果和缺少把手的外部媒体会列明，不会默认压平。

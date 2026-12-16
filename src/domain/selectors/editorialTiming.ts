@@ -16,7 +16,7 @@ export function placeEditorialOccurrences(occurrences: readonly EditorialOccurre
     const rate = occurrence.rate ?? 1;
     const durationMs = Math.max(1, Math.round((occurrence.sourceOutMs - occurrence.sourceInMs) / rate));
     const previous = placed.at(-1);
-    const requested = occurrence.transitionIn?.kind === 'cut' ? 0 : occurrence.transitionIn?.durationMs ?? 0;
+    const requested = occurrence.transitionIn?.kind === 'cut' && !occurrence.transitionIn.preserveTiming ? 0 : occurrence.transitionIn?.durationMs ?? 0;
     // Never allow simultaneous triple overlaps or eliminate either occurrence.
     const transitionMs = previous ? Math.max(0, Math.min(requested, durationMs - 1,
       previous.durationMs - previous.transitionMs - 1)) : 0;

@@ -16,6 +16,7 @@ export const EditorialMixerClipSchema = z.strictObject({
   id: IdSchema, assetId: IdSchema, name: NameSchema,
   bus: z.enum(['music', 'effects', 'ambience']),
   startMs: Time, endMs: Time, offsetMs: Time, gain: Gain,
+  otioTrackId: z.string().max(160).optional(),
   fadeInMs: Time.optional(), fadeOutMs: Time.optional(),
 }).refine(clip => clip.endMs > clip.startMs && (clip.fadeInMs ?? 0) + (clip.fadeOutMs ?? 0) <= clip.endMs - clip.startMs,
   '跨镜头音频必须有长度，淡入与淡出不能超出区间。');
