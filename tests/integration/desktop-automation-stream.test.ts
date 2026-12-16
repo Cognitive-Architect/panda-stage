@@ -415,3 +415,46 @@ it('reports a settled formal production receipt issued once by Main without re-s
     await rm(dir, { force: true, recursive: true });
   }
 });
+
+it('ACKs only an actually captured projection, reports versioned updates and stops on an instance switch', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-stream-projection-'));
+  const project = buildProject();
+  editorProjectStore.open(path.join(dir, 'first.pandastage'), project);
+  const wire = await openWire(dir, request => executeDesktopAutomation(request, () => false));
+  const client = startClient(wire.file);
+  try {
+    const session = { sessionId: wire.sessionId, projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+    const revision = editorProjectStore.getSnapshot()!.revision;
+    const query = { name: 'query', target: { kind: 'production-context', sections: { shots: { limit: 1 }, characters: { limit: 1 } } } };
+    const pinned = { ...query, snapshot: { ...session, revision } };
+    expect((await client.send({ ...pinned, snapshot: { ...session, sessionId: randomUUID(), revision } })).result)
+      .toMatchObject({ ok: false, code: 'STALE_SESSION' });
+    const mismatch = await client.send({ name: 'watch', projection: { ...pinned, snapshot: { ...session, revision: revision + 1 } },
+      intervalMs: 250, timeoutMs: 1500 });
+    expect(mismatch.result).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    expect((await client.send({ name: 'unwatch', watchId: mismatch.id })).result.data).toEqual({ released: false });
+    expect((await client.send({ name: 'bind', projectId: session.projectId, instanceId: session.instanceId })).result.ok).toBe(true);
+    expect((await client.send(query, true)).result).toMatchObject({ ok: true, data: { session, revision,
+      sections: { shots: { items: [expect.objectContaining({ id: IDS.shot })] }, characters: { items: expect.any(Array) } },
+    } });
+    const subscription = await client.send({ name: 'watch', projection: query, intervalMs: 250, timeoutMs: 2000 }, true);
+    expect(subscription).toMatchObject({ result: { ok: true, data: { kind: 'projection',
+      initial: { session, revision, contextMode: 'snapshot', sections: { shots: { items: expect.any(Array) } } } } } });
+
+    editorProjectStore.editProject(value => ({ ...value, shots: value.shots.map(shot =>
+      shot.id === IDS.shot ? { ...shot, name: '修订后的镜头' } : shot) }), 'author change');
+    expect(await client.event()).toMatchObject({ id: subscription.id, event: 'projection', state: 'updated', result: {
+      ok: true, data: { session, revision: revision + 1, sections: { shots: { items: [expect.objectContaining({ name: '修订后的镜头' })] } } },
+    } });
+    expect((await client.send(pinned)).result).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+
+    editorProjectStore.open(path.join(dir, 'second.pandastage'), project);
+    expect(await client.event()).toMatchObject({ id: subscription.id, event: 'projection', state: 'unavailable',
+      result: { ok: false, code: 'STALE_SESSION' } });
+    expect((await client.send({ name: 'unwatch', watchId: subscription.id })).result.data).toEqual({ released: false });
+  } finally {
+    client.stop();
+    wire.stop();
+    await rm(dir, { force: true, recursive: true });
+  }
+}, 10_000);

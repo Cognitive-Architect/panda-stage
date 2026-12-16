@@ -1010,6 +1010,10 @@ export async function startDesktopAutomation(options: {
           socket.resume();
         });
       };
+      if (command.name === 'query' && command.snapshot && command.snapshot.sessionId !== sessionId) {
+        reply(failure('STALE_SESSION', 'The selected desktop session is no longer active.'));
+        return;
+      }
       if (command.name === 'session.info') {
         reply({ ok: true, data: { ...identity, ...(stream ? { stream: true } : {}) } });
         return;

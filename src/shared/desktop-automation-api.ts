@@ -605,7 +605,8 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   DesktopDirectorCommandSchema,
   ReconcileProduction,
   z.object({ name: z.literal('state') }).strict(),
-  z.strictObject({ name: z.literal('query'), target: QueryTargetSchema }),
+  z.strictObject({ name: z.literal('query'), target: QueryTargetSchema,
+    snapshot: SessionSchema.extend({ revision: TimeMsSchema.optional() }).optional() }),
   z.strictObject({ name: z.literal('project.settings'), ...Scene, expectedRevision: TimeMsSchema,
     settings: z.strictObject({ title: NameSchema.optional(), exportPreferences: ExportPreferencesSchema.nullable().optional() })
       .refine(settings => settings.title !== undefined || settings.exportPreferences !== undefined, 'Provide at least one setting.') }),

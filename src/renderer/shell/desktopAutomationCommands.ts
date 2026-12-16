@@ -348,7 +348,7 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
   }
   if (command.name === 'asset.image.read' || command.name === 'animation.frame.read' || command.name === 'character.appearance.read') return fail('UNAVAILABLE', 'Image observation requires the official desktop dispatch.');
   if (command.name === 'asset.delete') return fail('UNAVAILABLE', 'Asset deletion requires the guarded desktop dispatch.');
-  if (command.name === 'query') return queryDesktopProject(request.sessionId, command.target);
+  if (command.name === 'query') return queryDesktopProject(request.sessionId, command.target, command.snapshot);
   if (command.name === 'project.create' || command.name === 'project.open' || command.name === 'project.close' || command.name === 'project.save') {
     return fail('UNAVAILABLE', 'Project lifecycle commands require the official desktop dispatch.');
   }

@@ -27,7 +27,8 @@ import { editorProjectStore, type EditorProjectSnapshot } from '../stores/Editor
 import { isDesktopAutomationPaused } from './desktopAutomationPause';
 import { shotStore } from '../stores/shotStore';
 
-type QueryTarget = Extract<DesktopAutomationRendererRequest['command'], { name: 'query' }>['target'];
+type QueryCommand = Extract<DesktopAutomationRendererRequest['command'], { name: 'query' }>;
+type QueryTarget = QueryCommand['target'];
 
 // Holds exact encodings of returned pages only, never a Project or History.
 const productionContextPages = new Map<string, {
@@ -191,9 +192,17 @@ function queryCharacter(character: Character, input: Extract<QueryTarget, { kind
 }
 
 /** Read the live formal snapshot; a requested target never changes editor navigation. */
-export function queryDesktopProject(sessionId: string, target: QueryTarget): DesktopAutomationResult {
+export function queryDesktopProject(sessionId: string, target: QueryTarget, guard?: QueryCommand['snapshot']): DesktopAutomationResult {
   const snapshot = editorProjectStore.getSnapshot();
   const instanceId = editorProjectStore.getProjectInstanceId();
+  if (guard) {
+    if (guard.sessionId !== sessionId || !snapshot || guard.projectId !== snapshot.project.id || guard.instanceId !== instanceId) {
+      return { ok: false, code: 'STALE_SESSION', message: 'The selected Project instance is no longer active.' };
+    }
+    if (guard.revision !== undefined && guard.revision !== snapshot.revision) {
+      return { ok: false, code: 'REVISION_CONFLICT', message: 'The selected Project snapshot has changed.' };
+    }
+  }
   if (!snapshot || instanceId === null) {
     return target.kind === 'project' ? { ok: true, data: { sessionId, project: null, paused: isDesktopAutomationPaused() } }
       : { ok: false, code: 'NO_PROJECT', message: 'Open a Project before querying its contents.' };
