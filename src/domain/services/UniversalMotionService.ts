@@ -102,6 +102,7 @@ export interface UniversalMotionRetargetPlan {
   readonly maskedBoneIds: readonly string[];
   readonly boneTracks: readonly CharacterBoneActionTrack[];
   readonly translationBakeSlots: readonly CharacterSemanticSlot[];
+  readonly translationBakeChannels: readonly { boneId: string; property: 'transform.offsetX' | 'transform.offsetY' }[];
   readonly warnings: readonly string[];
 }
 
@@ -440,6 +441,7 @@ export function planUniversalMotionRetarget(
   const boneTracks: CharacterBoneActionTrack[] = [];
   const maskedBoneIds: string[] = [];
   const translationBakeSlots: CharacterSemanticSlot[] = [];
+  const translationBakeChannels: Array<{ boneId: string; property: 'transform.offsetX' | 'transform.offsetY' }> = [];
   const channelByAddr = new Map(motion.channels.map((c) => [`${c.slot}:${c.property}`, c] as const));
 
   for (const rule of rules) {
@@ -491,6 +493,7 @@ export function planUniversalMotionRetarget(
           }));
         } else {
           requiresMixedAxisBake = true;
+          translationBakeChannels.push({ boneId: rule.targetBoneId, property });
           const authoredTimes = terms.flatMap(({ channel }) => channel.keys.map(key => key.timeMs));
           const sourceEnd = Math.max(...authoredTimes);
           // On explicit bake, include the mapped source samples for the chosen Shot interval.
@@ -560,6 +563,7 @@ export function planUniversalMotionRetarget(
     maskedBoneIds,
     boneTracks,
     translationBakeSlots,
+    translationBakeChannels,
     warnings,
   };
 }

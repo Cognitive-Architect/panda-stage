@@ -251,6 +251,11 @@ export function CharacterSkinInspectorSection({
               })}
             </div>)}
           </details>}
+          {character.mode === 'adaptive-parts' && swapTarget?.mode === 'adaptive-parts' && <label>
+            <input type="checkbox" checked={targetOverrides?.bakeMixedAxes ?? false} disabled={locked}
+              onChange={event => setSwapDraft({ scope, overrides: { ...targetOverrides, bakeMixedAxes: event.target.checked } })} />
+            仅对缓动不兼容的动作位移轴逐帧烘焙
+          </label>}
           <Button
             type="button"
             variant="secondary"
@@ -266,7 +271,9 @@ export function CharacterSkinInspectorSection({
                 });
                 return {
                   project: res.project,
-                  message: `已替换角色（迁移 ${res.migratedTrackCount} 条轨道，无损停靠 ${res.parkedTrackCount} 条不兼容轨道）。`,
+                  message: `已替换角色（迁移 ${res.migratedTrackCount} 条轨道，无损停靠 ${res.parkedTrackCount} 条不兼容轨道）。` +
+                    res.mixedAxisSegments.map(item => ` ${item.startMs}–${item.endMs} 毫秒：${item.slots.join('、')}${item.baked
+                      ? '的混合轴已烘焙。' : '的混合轴未迁移；其他兼容动作保留。'}`).join(''),
                 };
               })
             }

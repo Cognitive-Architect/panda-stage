@@ -458,7 +458,7 @@ export function rebindShotContentCharacterActions<T extends Pick<Shot, 'layers' 
     const character = source?.kind === 'character' ? characters.get(source.characterId) : undefined;
     const actions = new Map(character?.actions?.map((action) => [action.id, action]));
     const original = actions.get(event.actionId);
-    if (original && 'kind' in original && original.instanceScope?.layerId === event.layerId &&
+    if (original && 'instanceScope' in original && original.instanceScope?.layerId === event.layerId &&
         carriedPrivateActions?.has(original.id)) return [event];
     const shared = original && resolveSharedActionForImport(original, actions);
     if (!shared) {

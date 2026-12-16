@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  applyUniversalMotionRetarget, evaluateAnimationTrackAtTime, evaluateShotAtTime, planUniversalMotionRetarget,
+  applyUniversalMotionRetarget, createCharacterPartAnimationClip, evaluateAnimationTrackAtTime, evaluateShotAtTime, planUniversalMotionRetarget,
   ProjectSchema, replaceCharacterDefinitionInPlace, type Project,
 } from '../../src/domain';
 import { buildBoneFixture, withBones } from '../helpers/boneTreeFixtures';
@@ -100,6 +100,70 @@ describe('Expansion #1777 axis retargeting', () => {
     });
     expect(finalTrackValues).toEqual([5, 2.5]);
     expect(actor.universalMotionActionSources).toHaveLength(2);
+  });
+
+  it('converts a native bone offset into the rotated and shorter target parent frame', () => {
+    const { project, characterId, shotId, layerId } = rig();
+    const source = project.characters.find(item => item.id === characterId);
+    if (source?.mode !== 'adaptive-parts') throw new Error('Missing source rig.');
+    const targetId = crypto.randomUUID(), profileId = crypto.randomUUID();
+    const aliases = new Map(source.parts.map(part => [part.partId, crypto.randomUUID()]));
+    const boneIds = new Map(source.bones?.map(bone => [bone.id, crypto.randomUUID()]));
+    const profile = project.voiceProfiles.find(row => row.id === source.defaultVoiceProfileId)!;
+    const authored = ProjectSchema.parse({ ...project, characters: [...project.characters, {
+      ...source, id: targetId, name: '父骨旋转后的演员', defaultVoiceProfileId: profileId,
+      parts: source.parts.map(part => ({ ...part, partId: aliases.get(part.partId) })),
+      bones: source.bones?.map(bone => ({ ...bone, id: boneIds.get(bone.id),
+        parentBoneId: bone.parentBoneId ? boneIds.get(bone.parentBoneId) : null,
+        partId: bone.partId ? aliases.get(bone.partId) : undefined, length: 10,
+        restLocal: { ...bone.restLocal, rotationDeg: bone.parentBoneId ? 0 : 90 } })),
+    }], voiceProfiles: [...project.voiceProfiles, { ...profile, id: profileId, characterId: targetId }],
+    shots: project.shots.map(shot => ({ ...shot, layers: shot.layers.map(layer => layer.id !== layerId ? layer : { ...layer,
+      shotMotion: { ...createCharacterPartAnimationClip(project, shotId, layerId), tracks: [{ target: { kind: 'character-bone', layerId, boneId: torso }, property: 'transform.offsetX',
+        keys: [{ timeMs: 0, value: 0, interpolationToNext: 'step' }, { timeMs: 500, value: 10, interpolationToNext: 'linear' }] }] },
+    }) })) });
+    const result = replaceCharacterDefinitionInPlace(authored, { shotId, layerId, targetCharacterId: targetId });
+    const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(result.project)));
+    const tracks = reopened.shots[0]!.layers.find(layer => layer.id === layerId)?.shotMotion?.tracks;
+    expect(tracks).toMatchObject([{ target: { kind: 'character-bone', boneId: boneIds.get(torso) },
+      property: 'transform.offsetY', keys: [{ interpolationToNext: 'step' }, { value: -5 }] }]);
+    expect(result.parkedTrackCount).toBe(0);
+  });
+
+  it('keeps compatible rotation while omitting only mixed displacement axes unless baking is chosen', () => {
+    const { project, characterId, shotId, layerId } = rig();
+    const actor = project.characters.find(item => item.id === characterId);
+    if (actor?.mode !== 'adaptive-parts') throw new Error('Missing actor');
+    const targetId = crypto.randomUUID(), voice = crypto.randomUUID();
+    const boneIds = new Map(actor.bones?.map(bone => [bone.id, crypto.randomUUID()]));
+    const aliases = new Map(actor.parts.map(part => [part.partId, crypto.randomUUID()]));
+    const profile = project.voiceProfiles.find(row => row.id === actor.defaultVoiceProfileId)!;
+    const ready = ProjectSchema.parse({ ...project,
+      characters: [...project.characters, { ...actor, id: targetId, name: '旋转后的目标骨架', defaultVoiceProfileId: voice,
+        parts: actor.parts.map(part => ({ ...part, partId: aliases.get(part.partId) })),
+        bones: actor.bones?.map(bone => ({ ...bone, id: boneIds.get(bone.id),
+          parentBoneId: bone.parentBoneId ? boneIds.get(bone.parentBoneId) : null, partId: bone.partId ? aliases.get(bone.partId) : undefined,
+          restLocal: { ...bone.restLocal, rotationDeg: bone.parentBoneId ? 0 : 45 } })) }],
+      voiceProfiles: [...project.voiceProfiles, { ...profile, id: voice, characterId: targetId }],
+      universalMotions: project.universalMotions?.map(motion => ({ ...motion, channels: [...motion.channels,
+        { slot: 'torso', property: 'transform.rotationDeg', keys: [
+          { timeMs: 0, value: 0, interpolationToNext: 'linear' }, { timeMs: 1000, value: 20, interpolationToNext: 'linear' },
+        ] },
+      ] })) });
+    const placed = applyUniversalMotionRetarget(ready, motionId, { shotId, layerId, startMs: 125, endMs: 1125 }).project;
+    function replace(bakeMixedAxes: boolean) {
+      const result = replaceCharacterDefinitionInPlace(placed, { shotId, layerId, targetCharacterId: targetId, targetOverrides: { bakeMixedAxes } });
+      expect(result.mixedAxisSegments).toMatchObject([{ startMs: 125, endMs: 1125, slots: ['torso'], baked: bakeMixedAxes }]);
+      const event = result.project.shots[0]!.timelineEvents.find(row => row.type === 'character-action');
+      if (!event || event.type !== 'character-action') throw new Error('The rest of the action should still play.');
+      const action = result.project.characters.find(item => item.id === targetId)?.actions?.find(row => row.id === event.actionId);
+      if (!action || !('kind' in action)) throw new Error('Missing converted action.');
+      return action.boneTracks!;
+    }
+    expect(replace(false).map(row => row.property)).toEqual(['transform.rotationDeg']);
+    const baked = replace(true);
+    expect(baked.map(row => row.property)).toEqual(['transform.offsetX', 'transform.offsetY', 'transform.rotationDeg']);
+    expect(evaluateAnimationTrackAtTime(baked[0]!, 500)).toBeCloseTo(5 / Math.sqrt(2), 3);
   });
 
   it('flags combined easing after a rotation and preserves the explicit interval bake', () => {

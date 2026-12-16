@@ -3170,7 +3170,8 @@ export function buildImportedProjectCandidate(options: {
           const layer = layers.get(event.layerId);
           if (layer?.source.kind !== 'character') continue;
           const sourceId = layer.source.characterId;
-          const action = sourceCharactersById.get(sourceId)?.actions?.find(item => item.id === event.actionId);
+          const sourceActor = sourceCharactersById.get(sourceId);
+          const action = sourceActor?.mode === 'adaptive-parts' ? sourceActor.actions?.find(item => item.id === event.actionId) : undefined;
           if (!action || !('kind' in action) || action.instanceScope?.layerId !== event.layerId || !action.originActionId) continue;
           carried.add(action.id);
           if (privateIds.has(action.id)) continue;

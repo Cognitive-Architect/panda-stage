@@ -1,3 +1,4 @@
+import { characterBoneOffsetBasis, characterBoneParentRestFrame, characterBoneWorldRestTransforms } from '../character-bone-pose';
 import { resolveCharacterSemanticBoneSlots, resolveCharacterSemanticPartSlots } from '../character-semantic-slots';
 import { planUniversalMotionRetarget } from './UniversalMotionService';
 import { CharacterUniversalMotionMappingSchema, type CharacterUniversalMotionMapping } from '../models/universalMotion';
@@ -831,6 +832,7 @@ export interface ReplaceCharacterDefinitionResult {
   readonly migratedTrackCount: number;
   readonly parkedTrackCount: number;
   readonly migratedDialogueIds: readonly string[];
+  readonly mixedAxisSegments: readonly { actionId: string; slots: readonly string[]; startMs: number; endMs: number; baked: boolean }[];
 }
 
 /**
@@ -859,8 +861,8 @@ export function replaceCharacterDefinitionInPlace(
 
   const replacement = previewCharacterDefinitionReplacement(sourceChar, targetChar, input.targetOverrides);
   const compatibility = replacement;
-  const migratedTracks = [];
-  const incompatibleTracks = [];
+  const migratedTracks: AnimationTrack[] = [];
+  const incompatibleTracks: AnimationTrack[] = [];
 
   const partMap: Record<string, string> = {};
   const boneMap: Record<string, string> = {};
@@ -905,7 +907,49 @@ export function replaceCharacterDefinitionInPlace(
       const matched = candidates.find(ctrl => ctrl.id === sourceCtrl.id) ?? (candidates.length === 1 ? candidates[0] : undefined);
       if (matched) { ctrlMap.set(sourceCtrl.id, matched.id); assignedControllers.add(matched.id); }
     }
+    const boneOffsetTracks = new Map<string, AnimationTrack[]>();
+    for (const track of layer.shotMotion?.tracks ?? []) {
+      if (track.target.kind !== 'character-bone' ||
+          (track.property !== 'transform.offsetX' && track.property !== 'transform.offsetY')) continue;
+      const tracks = boneOffsetTracks.get(track.target.boneId) ?? [];
+      tracks.push(track);
+      boneOffsetTracks.set(track.target.boneId, tracks);
+    }
+    const sourceRest = characterBoneWorldRestTransforms(sourceChar);
+    const targetRest = characterBoneWorldRestTransforms(targetChar);
+    const migratedOffsets = new Set<AnimationTrack>();
+    const sourceBones = new Map(sourceChar.bones?.map(bone => [bone.id, bone]));
+    const targetBones = new Map(targetChar.bones?.map(bone => [bone.id, bone]));
+    for (const [sourceBoneId, tracks] of boneOffsetTracks) {
+      const src = sourceBones.get(sourceBoneId), targetId = boneMap[sourceBoneId], dst = targetBones.get(targetId ?? '');
+      if (!src || !dst || !targetId || tracks.some(track => track.localControllerBakeId && !ctrlMap.has(track.localControllerBakeId))) continue;
+      const basis = characterBoneOffsetBasis(characterBoneParentRestFrame(sourceRest, src), characterBoneParentRestFrame(targetRest, dst), false);
+      const proportion = src.length && dst.length ? dst.length / src.length : 1;
+      const parked = new Set<AnimationTrack>();
+      for (const axis of ['x', 'y'] as const) {
+        const terms = tracks.map(track => ({ track, factor: (track.property === 'transform.offsetX' ? basis.x : basis.y)[axis] }))
+          .filter(({ factor }) => Math.abs(factor) > 1e-9);
+        const first = terms[0]?.track;
+        if (!first) continue;
+        const jointTiming = terms.every(({ track }) => track.localControllerBakeId === first.localControllerBakeId &&
+          track.keys.length === first.keys.length && track.keys.every((key, index) => {
+            return JSON.stringify({ ...key, value: 0 }) === JSON.stringify({ ...first.keys[index]!, value: 0 });
+          }));
+        if (!jointTiming) { for (const { track } of terms) parked.add(track); continue; }
+        const property = axis === 'x' ? 'transform.offsetX' : 'transform.offsetY';
+        const bakeOwner = first.localControllerBakeId ? ctrlMap.get(first.localControllerBakeId) : undefined;
+        migratedTracks.push({ ...first, target: { kind: 'character-bone', layerId: layer.id, boneId: targetId }, property,
+          ...(bakeOwner ? { localControllerBakeId: bakeOwner } : {}),
+          keys: first.keys.map((key, index) => ({ ...key, value: terms.reduce((sum, { track, factor }) =>
+            sum + factor * track.keys[index]!.value, 0) * proportion * mapping.scaleRatio })) });
+      }
+      for (const track of tracks) {
+        migratedOffsets.add(track);
+        if (parked.has(track)) incompatibleTracks.push(track);
+      }
+    }
     for (const oldTrack of layer.shotMotion?.tracks ?? []) {
+      if (migratedOffsets.has(oldTrack)) continue;
       const bakeOwner = oldTrack.localControllerBakeId ? ctrlMap.get(oldTrack.localControllerBakeId) : undefined;
       if (oldTrack.localControllerBakeId && !bakeOwner) {
         incompatibleTracks.push(oldTrack);
@@ -1032,6 +1076,8 @@ export function replaceCharacterDefinitionInPlace(
   const generatedMappings: CharacterUniversalMotionMapping[] = [];
   const generatedByAction = new Map<string, string>();
   const nextPreferredMappings = new Map<string, CharacterUniversalMotionMapping>();
+  const mixedActions = new Map<string, { slots: readonly string[]; baked: boolean }>();
+  const mixedAxisSegments: ReplaceCharacterDefinitionResult['mixedAxisSegments'][number][] = [];
   const resolveActionId = (srcActionId: string): string | null => {
     const byId = dstActions.find(a => a.id === srcActionId && (!('kind' in a) || !a.instanceScope));
     if (byId) return byId.id;
@@ -1048,16 +1094,25 @@ export function replaceCharacterDefinitionInPlace(
       try {
         const rules = [...sourceRules.values()].map(rule =>
           ({ ...rule, targetBoneId: rule.targetBoneId ? boneMap[rule.targetBoneId] : undefined }));
-        plan = planUniversalMotionRetarget(project, sourceMotion.universalMotionId, targetChar.id,
-          { rules, rootMotionMode: sourceMotion.rootMotionMode, allowExaggeration: sourceMotion.allowExaggeration });
+        const options = { rules, rootMotionMode: sourceMotion.rootMotionMode, allowExaggeration: sourceMotion.allowExaggeration };
+        plan = planUniversalMotionRetarget(project, sourceMotion.universalMotionId, targetChar.id, options);
+        if (plan.translationBakeSlots.length) {
+          const samples = Math.ceil(plan.durationMs * project.fps / 1000);
+          const baked = !!input.targetOverrides?.bakeMixedAxes && samples <= 1200;
+          mixedActions.set(srcActionId, { slots: plan.translationBakeSlots, baked });
+          if (baked) plan = planUniversalMotionRetarget(project, sourceMotion.universalMotionId, targetChar.id, options,
+            Array.from({ length: samples + 1 }, (_, index) => Math.min(plan.durationMs, frameTimeMs(index, project.fps))));
+        }
       } catch { return null; }
-      if (!plan.boneTracks.length || plan.translationBakeSlots.length) return null;
+      const tracks = mixedActions.get(srcActionId)?.baked ? plan.boneTracks : plan.boneTracks.filter(track =>
+        !plan.translationBakeChannels.some(channel => channel.boneId === track.boneId && channel.property === track.property));
+      if (!tracks.length) return null;
       const names = new Set([...dstActions, ...generatedActions].map(item => item.name.toLowerCase()));
       const baseName = plan.universalMotionName.slice(0, 52);
       let name = baseName;
       for (let i = 2; names.has(name.toLowerCase()); i += 1) name = `${baseName} (${i})`;
       const action = LayeredCharacterActionSchema.parse({
-        id: crypto.randomUUID(), name, kind: 'layered', tracks: [], boneTracks: plan.boneTracks,
+        id: crypto.randomUUID(), name, kind: 'layered', tracks: [], boneTracks: tracks,
       });
       generatedActions.push(action);
       const mapping = CharacterUniversalMotionMappingSchema.parse({ ...sourceMotion, generatedActionId: action.id, rules: plan.rules });
@@ -1101,6 +1156,8 @@ export function replaceCharacterDefinitionInPlace(
       else parkedExpressionEvents.push(ev);
     } else if (ev.type === 'character-action') {
       const mapped = resolveActionId(ev.actionId);
+      const mixed = mixedActions.get(ev.actionId);
+      if (mixed) mixedAxisSegments.push({ actionId: ev.actionId, startMs: ev.startMs, endMs: ev.endMs, ...mixed });
       if (mapped) nextEvents.push({ ...ev, actionId: mapped, ...(ev.mask ? { mask: { ...ev.mask,
         ...(ev.mask.boneIds ? { boneIds: ev.mask.boneIds.flatMap(id => boneMap[id] ? [boneMap[id]!] : []) } : {}),
         ...(ev.mask.partIds ? { partIds: ev.mask.partIds.flatMap(id => partMap[id] ? [partMap[id]!] : []) } : {}),
@@ -1328,6 +1385,7 @@ export function replaceCharacterDefinitionInPlace(
     migratedTrackCount: migratedTracks.length,
     parkedTrackCount: incompatibleTracks.length,
     migratedDialogueIds,
+    mixedAxisSegments,
   };
 }
 

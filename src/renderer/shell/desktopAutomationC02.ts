@@ -393,6 +393,7 @@ export function applyDesktopC02Command(
         compatibility: res.compatibility.grade,
         migratedTrackCount: res.migratedTrackCount,
         parkedTrackCount: res.parkedTrackCount,
+        mixedAxisSegments: res.mixedAxisSegments,
       },
     };
   }

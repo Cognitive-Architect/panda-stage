@@ -64,6 +64,7 @@ export const CharacterStructureMappingSchema = z.strictObject({
 export const CharacterReplacementMappingOverridesSchema = z.strictObject({
   partMap: z.record(IdSchema, IdSchema.nullable()).optional(),
   boneMap: z.record(IdSchema, IdSchema.nullable()).optional(),
+  bakeMixedAxes: z.boolean().optional(),
 });
 export type CharacterReplacementMappingOverrides = z.infer<typeof CharacterReplacementMappingOverridesSchema>;
 
