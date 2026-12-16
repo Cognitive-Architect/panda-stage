@@ -903,8 +903,11 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('action.source.edit'), ...GuardedScene, layerId: z.uuid(), eventId: z.uuid(), expectedActionId: z.uuid(),
     edit: z.discriminatedUnion('kind', [
       z.strictObject({ kind: z.literal('mapping.set'), sourceStartMs: TimeMsSchema.optional(), sourceEndMs: TimeMsSchema.optional(),
-        playbackRate: z.number().positive().optional(), loop: z.boolean().optional() })
-        .refine(edit => edit.sourceStartMs !== undefined || (edit.sourceEndMs === undefined && (edit.playbackRate !== undefined || edit.loop !== undefined)),
+        playbackRate: z.number().positive().optional(), loop: z.boolean().optional(), reverse: z.boolean().optional(),
+        loopCount: z.number().int().min(1).max(1000).nullable().optional(), sourceEndBehavior: z.enum(['hold', 'release']).optional() })
+        .refine(edit => edit.sourceStartMs !== undefined || (edit.sourceEndMs === undefined &&
+          (edit.playbackRate !== undefined || edit.loop !== undefined || edit.reverse !== undefined ||
+            edit.loopCount !== undefined || edit.sourceEndBehavior !== undefined)),
           'Provide a playback property, or set the source range with an explicit sourceStartMs.'),
       z.strictObject({ kind: z.literal('mapping.reset') }),
       z.strictObject({ kind: z.literal('instance.copy') }),

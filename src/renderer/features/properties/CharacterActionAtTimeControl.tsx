@@ -75,6 +75,9 @@ export function CharacterActionAtTimeControl({
     sourceEndMs: number;
     playbackRate: number;
     loop: boolean;
+    reverse: boolean;
+    loopCount: number | null;
+    sourceEndBehavior: 'hold' | 'release';
   } | null>(null);
   const [error, setError] = useState('');
   const startInput = useRef<HTMLInputElement>(null);
@@ -248,6 +251,9 @@ export function CharacterActionAtTimeControl({
       sourceEndMs: event.sourceEndMs ?? (authored ? extent : Math.min(extent, eventDuration)),
       playbackRate: event.playbackRate ?? 1,
       loop: event.loop === true,
+      reverse: event.reverse === true,
+      loopCount: event.loopCount ?? null,
+      sourceEndBehavior: event.sourceEndBehavior ?? 'hold' as const,
     };
   };
   const applySourceDraft = (): void => {
@@ -257,6 +263,9 @@ export function CharacterActionAtTimeControl({
       sourceEndMs: sourceDraft.sourceEndMs,
       playbackRate: sourceDraft.playbackRate,
       loop: sourceDraft.loop,
+      reverse: sourceDraft.reverse,
+      loopCount: sourceDraft.loop ? sourceDraft.loopCount : null,
+      sourceEndBehavior: sourceDraft.sourceEndBehavior,
     });
     if (result.ok) setSourceDraft(null);
     setError(result.ok ? '' : result.error ?? '无法调整动作源时间段。');
@@ -522,6 +531,15 @@ export function CharacterActionAtTimeControl({
                       onChange={(change) => setSourceDraft((current) => current
                         ? { ...current, loop: change.target.checked }
                         : current)} />循环</label>
+                    <label><input type="checkbox" aria-label="倒放动作" disabled={layer.locked} checked={sourceDraft.reverse}
+                      onChange={change => setSourceDraft({ ...sourceDraft, reverse: change.target.checked })} />倒放</label>
+                    {sourceDraft.loop && <label>循环次数 <input type="number" aria-label="循环次数（留空不限）" min={1} max={1000} step={1}
+                      disabled={layer.locked} placeholder="不限" value={sourceDraft.loopCount ?? ''}
+                      onChange={change => setSourceDraft({ ...sourceDraft, loopCount: change.target.valueAsNumber || null })} /></label>}
+                    <label>播放结束 <select aria-label="动作播放结束行为" disabled={layer.locked} value={sourceDraft.sourceEndBehavior}
+                      onChange={change => setSourceDraft({ ...sourceDraft, sourceEndBehavior: change.target.value === 'release' ? 'release' : 'hold' })}>
+                      <option value="hold">保持末姿</option><option value="release">恢复底层动作</option>
+                    </select></label>
                     <Button disabled={layer.locked} onClick={applySourceDraft}>应用</Button>
                     <Button variant="secondary" onClick={() => setSourceDraft(null)}>取消</Button>
                     <Button variant="secondary" disabled={layer.locked} onClick={resetSourceDraft}>恢复默认</Button>

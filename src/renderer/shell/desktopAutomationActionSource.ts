@@ -62,7 +62,8 @@ export function readDesktopActionSource(project: Project, address: Address) {
       tracks: action.tracks,
       extentMs: characterActionSourceExtentMs(action),
       authored: { sourceStartMs: event.sourceStartMs ?? null, sourceEndMs: event.sourceEndMs ?? null,
-        playbackRate: event.playbackRate ?? null, loop: event.loop ?? null },
+        playbackRate: event.playbackRate ?? null, loop: event.loop ?? null, reverse: event.reverse ?? false,
+        loopCount: event.loopCount ?? null, sourceEndBehavior: event.sourceEndBehavior ?? 'hold' },
       effective: resolveCharacterActionSourceMapping(event, action),
     } : null,
   };

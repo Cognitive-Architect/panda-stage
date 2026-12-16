@@ -84,7 +84,6 @@ it('confirms a trim/rate/loop draft in one Undo entry and cancels without writin
     .find((entry) => entry.textContent === label)!;
   const inputByLabel = (label: string) =>
     element.querySelector<HTMLInputElement>(`input[aria-label="${label}"]`)!;
-  const fields = () => [...element.querySelectorAll<HTMLInputElement>('[data-testid="character-action-source-fields"] input')];
   const draw = () => {
     const snapshot = editorProjectStore.getSnapshot()!;
     const shot = snapshot.project.shots[0]!;
@@ -100,7 +99,9 @@ it('confirms a trim/rate/loop draft in one Undo entry and cancels without writin
     await act(async () => draw());
     expect(button('裁剪/变速')).toBeDefined();
     await act(async () => button('裁剪/变速').click());
-    expect(fields().map((field) => field.value)).toEqual(['0', '1000', '1', 'on']);
+    expect(['源起点时间', '源终点时间', '动作播放速率'].map(label => inputByLabel(label).value)).toEqual(['0', '1000', '1']);
+    expect(inputByLabel('循环播放源片段').checked).toBe(false);
+    expect(inputByLabel('倒放动作').checked).toBe(false);
     const undoBefore = editorProjectStore.history.getSnapshot().undoCount;
     // Cancel leaves the project and History untouched.
     await act(async () => {
@@ -117,6 +118,15 @@ it('confirms a trim/rate/loop draft in one Undo entry and cancels without writin
       setInputValue(inputByLabel('源终点时间'), '1000');
       setInputValue(inputByLabel('动作播放速率'), '2');
       inputByLabel('循环播放源片段').click();
+      inputByLabel('倒放动作').click();
+    });
+    await act(async () => {
+      setInputValue(inputByLabel('循环次数（留空不限）'), '2');
+      const ending = element.querySelector<HTMLSelectElement>('select[aria-label="动作播放结束行为"]')!;
+      ending.value = 'release';
+      ending.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await act(async () => {
       button('应用').click();
     });
     const committed = eventOf(editorProjectStore.getSnapshot()!.project);
@@ -124,7 +134,7 @@ it('confirms a trim/rate/loop draft in one Undo entry and cancels without writin
       sourceStartMs: 500,
       sourceEndMs: 1000,
       playbackRate: 2,
-      loop: true,
+      loop: true, reverse: true, loopCount: 2, sourceEndBehavior: 'release',
     });
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(undoBefore + 1);
     act(() => editorProjectStore.undo());

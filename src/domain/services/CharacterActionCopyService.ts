@@ -681,7 +681,7 @@ function sourceEditContext(
 function replaceCharacterActionEvent(
   project: Project,
   context: CharacterActionSourceEditContext,
-  patch: Partial<Pick<CharacterActionEvent, 'sourceStartMs' | 'sourceEndMs' | 'playbackRate' | 'loop'>>,
+  patch: Partial<Pick<CharacterActionEvent, 'sourceStartMs' | 'sourceEndMs' | 'playbackRate' | 'loop' | 'reverse' | 'loopCount' | 'sourceEndBehavior'>>,
 ): Project {
   const nextEvent: Record<string, unknown> = { ...context.event };
   for (const [key, value] of Object.entries(patch)) {
@@ -787,14 +787,15 @@ export function resetCharacterActionEventSourceMapping(
   if (context.event.sourceStartMs === undefined &&
       context.event.sourceEndMs === undefined &&
       context.event.playbackRate === undefined &&
-      context.event.loop === undefined) {
+      context.event.loop === undefined && context.event.reverse === undefined &&
+      context.event.loopCount === undefined && context.event.sourceEndBehavior === undefined) {
     return project;
   }
   return replaceCharacterActionEvent(project, context, {
     sourceStartMs: undefined,
     sourceEndMs: undefined,
     playbackRate: undefined,
-    loop: undefined,
+    loop: undefined, reverse: undefined, loopCount: undefined, sourceEndBehavior: undefined,
   });
 }
 
@@ -1362,6 +1363,9 @@ export interface CharacterActionEventSourceMappingInput {
   sourceEndMs?: number;
   playbackRate?: number;
   loop?: boolean;
+  reverse?: boolean;
+  loopCount?: number | null;
+  sourceEndBehavior?: 'hold' | 'release';
 }
 
 /**
@@ -1385,6 +1389,17 @@ export function applyCharacterActionEventSourceMapping(
   }
   if (input.loop !== undefined) {
     next = setCharacterActionEventLoop(next, address, input.loop);
+  }
+  if (input.reverse !== undefined || input.loopCount !== undefined || input.sourceEndBehavior !== undefined) {
+    const context = sourceEditContext(next, address);
+    const reverse = input.reverse === undefined ? context.event.reverse : input.reverse || undefined;
+    const loopCount = input.loopCount === undefined ? context.event.loopCount : input.loopCount ?? undefined;
+    const sourceEndBehavior = input.sourceEndBehavior === undefined ? context.event.sourceEndBehavior
+      : input.sourceEndBehavior === 'release' ? 'release' : undefined;
+    if (reverse !== context.event.reverse || loopCount !== context.event.loopCount ||
+        sourceEndBehavior !== context.event.sourceEndBehavior) {
+      next = replaceCharacterActionEvent(next, context, { reverse, loopCount, sourceEndBehavior });
+    }
   }
   return next;
 }

@@ -1084,7 +1084,7 @@ export function validateProjectReferences(
             event.sourceStartMs !== undefined ||
             event.sourceEndMs !== undefined ||
             event.playbackRate !== undefined ||
-            event.loop !== undefined
+            event.loop !== undefined || event.reverse !== undefined || event.sourceEndBehavior !== undefined
           ) {
             addIssue(
               context,

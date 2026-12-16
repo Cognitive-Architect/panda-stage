@@ -1077,18 +1077,20 @@ function evaluatePreparedShot(
     const cached = held ? localPoseByPreparation.get(activity!) : undefined;
     if (cached && cached.boundary === boundary) return { ...cached.pose };
     const preparedEvents = preparedLayerEvents(prepared, layer.id);
-    const activeActions = layer.source.kind === 'character'
-      ? preparedEvents.characterActions?.filter((event) =>
-          event.startMs <= timeMs &&
-          timeMs < event.endMs && resolveActionEventEffectiveWeight(event, timeMs) > 0,
-        )
-      : undefined;
-    const actionEvent = activeActions?.[0];
     const characterId = layer.source.kind === 'character'
       ? layer.source.characterId
       : undefined;
     const rawCharacter = characterId ? lookups.characters.get(characterId) : undefined;
     const character = rawCharacter?.mode === 'adaptive-parts' ? resolveEffectiveRig(rawCharacter, layer) : rawCharacter;
+    const activeActions = layer.source.kind === 'character'
+      ? preparedEvents.characterActions?.filter(event => {
+          if (event.startMs > timeMs || timeMs >= event.endMs || resolveActionEventEffectiveWeight(event, timeMs) <= 0) return false;
+          if (event.sourceEndBehavior !== 'release') return true;
+          const action = resolveCharacterActionForLayer(character, event.actionId, layer.id);
+          return !action || !('kind' in action) || !resolveCharacterActionSourceSample(event, action, timeMs)?.released;
+        })
+      : undefined;
+    const actionEvent = activeActions?.[0];
     // #1449: an instance-scoped action copy is only playable by the Layer
     // that owns it. A foreign reference degrades to the shared origin action
     // and never silently shares the private copy.
@@ -1249,6 +1251,7 @@ function evaluatePreparedShot(
         const act = resolveCharacterActionForLayer(character, ev.actionId, layer.id);
         if (!act || !('kind' in act)) continue;
         const sample = resolveCharacterActionSourceSample(ev, act, timeMs);
+        if (sample?.released) continue;
         const localTimeMs = sample ? sample.continuousSourceTimeMs : Math.max(0, timeMs - ev.startMs);
         const effectiveWeight = resolveActionEventEffectiveWeight(ev, timeMs);
         if (effectiveWeight <= 0) continue;

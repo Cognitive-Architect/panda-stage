@@ -33,7 +33,7 @@ import {
   type Project,
 } from '../../src/domain';
 import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExportShotAtTime';
-import { applyDesktopAction } from '../../src/renderer/shell/desktopAutomationActionSource';
+import { applyDesktopAction, applyDesktopActionSource } from '../../src/renderer/shell/desktopAutomationActionSource';
 import { summarizeDesktopLayerVisual } from '../../src/renderer/shell/desktopAutomationLayerVisual';
 import { adaptivePartsFixture } from '../helpers/adaptivePartsFixtures';
 import { characterPartAnimationFixture } from '../helpers/characterPartAnimationFixture';
@@ -821,5 +821,53 @@ describe('Expansion #1772 ordinary Part action blend', () => {
     const quiet = upsertCharacterActionEvent(base, IDS.shot, rig.layerA,
       { actionId: COPY_ID, startMs: 0, endMs: 1000, weight: 0 }, () => EVENT_A);
     expect(angle(quiet)).toBeCloseTo(0);
+  });
+});
+
+describe('Expansion #1775 finite and reverse source clock', () => {
+  it('keeps forward numeric samples, reverses from the last included frame and projects to the selected pass', () => {
+    const rig = sourceRig();
+    const source = layeredAction(rig.project, rig.characterId, ACTION_ID);
+    const action = { ...source, tracks: source.tracks.map(track => ({ ...track, keys: [
+      track.keys[0]!, { timeMs: 3000, value: 72, interpolationToNext: 'linear' as const },
+    ] })) };
+    const event = { startMs: 0, endMs: 3000, sourceStartMs: 1000, sourceEndMs: 3000, playbackRate: 2, loop: true };
+    expect([0, 250, 1000].map(time => resolveCharacterActionSourceSample(event, action, time)?.sourceFrameIndex))
+      .toEqual([24, 36, 24]);
+    const reverse = { ...event, reverse: true, loopCount: 2 };
+    const first = resolveCharacterActionSourceSample(reverse, action, 0)!;
+    expect(first.sourceFrameIndex).toBe(71);
+    expect(resolveCharacterActionSourceSample(reverse, action, 1000)?.sourceFrameIndex).toBe(71);
+    expect(resolveShotTimeForCharacterActionSource(reverse, first.mapping, frameTimeMs(71), 1))
+      .toEqual({ shotTimeMs: 1000, loopIndex: 1 });
+    expect(resolveShotTimeForCharacterActionSource(reverse, first.mapping, frameTimeMs(71), 2)).toBeNull();
+    expect(resolveCharacterActionSourceSample(reverse, action, 2100)).toMatchObject({ sourceFrameIndex: 24, holding: true });
+  });
+
+  it('writes through Animator, preserves segment attributes on move and releases to the formal base', () => {
+    const rig = sourceRig();
+    const authored = placeEvents(rig.project, rig, { startMs: 0, endMs: 2000 });
+    const session = { sessionId: EVENT_A, projectId: authored.id, instanceId: 1 };
+    const edited = applyDesktopActionSource(authored, {
+      name: 'action.source.edit', session, expectedRevision: 0, shotId: IDS.shot, layerId: rig.layerA,
+      eventId: EVENT_A, expectedActionId: ACTION_ID,
+      edit: { kind: 'mapping.set', sourceStartMs: 0, sourceEndMs: 1000, playbackRate: 2,
+        loop: true, loopCount: 1, reverse: true, sourceEndBehavior: 'release' },
+    }).project;
+    const moved = upsertCharacterActionEvent(edited, IDS.shot, rig.layerA, {
+      eventId: EVENT_A, actionId: ACTION_ID, startMs: 100, endMs: 2100,
+    });
+    const saved = ProjectSchema.parse(JSON.parse(JSON.stringify(moved)));
+    expect(actionEvent(saved, EVENT_A)).toMatchObject({ startMs: 100, reverse: true, loopCount: 1, sourceEndBehavior: 'release' });
+    const current = shot(saved);
+    const layerAt = (time: number, output: boolean) => (output ? evaluateExportShotAtTime(saved, current, time)
+      : evaluateShotAtTime(current, time, saved)).layers.find(layer => layer.id === rig.layerA)!;
+    for (const time of [100, 350, 600, 800]) {
+      expect(resolveLayerVisualParts(saved, current, layerAt(time, true), time).parts)
+        .toEqual(resolveLayerVisualParts(saved, current, layerAt(time, false), time).parts);
+    }
+    expect(layerAt(350, false).layeredCharacterAction).toBeDefined();
+    expect(layerAt(600, false).layeredCharacterAction).toBeUndefined();
+    expect(layerAt(600, true).layeredCharacterAction).toBeUndefined();
   });
 });

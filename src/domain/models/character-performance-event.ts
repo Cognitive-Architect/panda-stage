@@ -42,6 +42,9 @@ export const CharacterActionEventSchema = z.object({
     .optional(),
   /** Half-open loop over the source window while the event is on screen. */
   loop: z.boolean().optional(),
+  /** Source-clock direction, independent of motion directionSign. */
+  reverse: z.boolean().optional(),
+  sourceEndBehavior: z.enum(['hold', 'release']).optional(),
   /** Q53: Optional finite cycle termination count for rule-based loops. */
   loopCount: z.number().int().positive().max(1_000).optional(),
   /** Q63: Optional instance-level motion amplitude multiplier (never mutates shared source action). */
