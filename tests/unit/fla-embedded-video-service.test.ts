@@ -1528,3 +1528,49 @@ describe('E-F04 real Windows FFmpeg embedded-video formal loop', () => {
     }
   }, 60_000);
 });
+
+it('prepares one exact next PTS sample on disk without advancing the accepted renderer mirror', async () => {
+  const work = await makeTempDir('panda-video-read-ahead-');
+  const root = path.join(work, 'project.pandastage');
+  const { project: initial } = await new ProjectService().create(root, { name: 'Read ahead' });
+  const ids = [randomUUID(), randomUUID()];
+  const media = ids.map((id, index) => ({
+    id, kind: 'video', name: 'Clip ' + index, relativePath: 'assets/clip-' + index + '.mp4',
+    mimeType: 'video/mp4', sha256: String(index + 1).repeat(64), width: 4, height: 4, durationMs: 500,
+    videoTiming: { codec: 'h264', streamIndex: 0, timeBase: { numerator: 1, denominator: 1000 },
+      startTick: 0, endTick: 500, presentationTicks: [0, 80, 210], hasAudio: false },
+  }));
+  const project = ProjectSchema.parse({
+    ...initial, assets: media, shots: [{ id: randomUUID(), name: 'Two PTS layers', durationMs: 500,
+      defaultSubtitleStyleId: initial.subtitleStyles[0]!.id, backgroundLayerId: null, dialogues: [], audioClips: [], timelineEvents: [],
+      layers: ids.map((assetId, index) => ({
+        id: randomUUID(), name: 'Layer ' + index, source: { kind: 'video', assetId, playbackMode: 'play-once' },
+        anchor: 'center', x: 100, y: 100, scaleX: 1, scaleY: 1, rotationDeg: 0, opacity: 1,
+        visible: true, locked: false, flipX: false, zIndex: index,
+      })),
+    }],
+  });
+  const good = path.join(work, 'valid.png');
+  const future = path.join(work, 'future.png');
+  await Promise.all([writeFile(good, TINY_PNG), writeFile(future, TINY_PNG)]);
+  const supply = new ExportVideoFrameSupply(new Map(media.map((entry, index) => [entry.id, {
+    assetName: entry.name, sha256: entry.sha256, framePaths: [good, index === 0 ? future : good, good],
+  }])), []);
+  const shot = project.shots[0]!;
+  const signal = new AbortController().signal;
+  try {
+    expect((await supply.collectVideoFramesForShotTime(project, shot, 0)).videoFrames).toHaveLength(2);
+    supply.primeVideoFrame(project, shot, 90, signal);
+    await vi.waitFor(() => expect(supply.getTransferStats().cachedEntries).toBe(3));
+    expect(supply.getTransferStats().totalFramesTransferred).toBe(2);
+    await rm(future);
+    supply.resetRendererCacheMirror();
+    const delivered = await supply.collectVideoFramesForShotTime(project, shot, 90);
+    expect(delivered.videoFrames.map(entry => entry.assetId)).toEqual(ids.map(id => flaVideoFrameAssetKey(id, 1)));
+    expect(delivered.videoFrames.map(entry => Buffer.from(entry.bytes))).toEqual([TINY_PNG, TINY_PNG]);
+    expect(delivered.videoFrameCacheTouches).toEqual([]);
+    expect(supply.getDiagnostics()).toEqual([]);
+    expect((await supply.collectVideoFramesForShotTime(project, shot, 91)).videoFrameCacheTouches)
+      .toEqual(ids.map(id => flaVideoFrameAssetKey(id, 1)));
+  } finally { await supply.stopReadAhead(); }
+});

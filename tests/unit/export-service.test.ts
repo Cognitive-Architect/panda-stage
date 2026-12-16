@@ -772,7 +772,13 @@ describe('ExportService', () => {
   });
 
   it.each([false, true])('hands a foreground batch the only renderer mid-export; cancel background=%s', async cancel => {
-    const renderer = new MemoryRenderer();
+    let warmTurns = 0;
+    const renderer = Object.assign(new MemoryRenderer(), {
+      beginBoundedFormalReuse: () => {
+        warmTurns++;
+        return () => { warmTurns--; };
+      },
+    });
     const fs = new MemoryFileSystem();
     const media = new MemoryMediaAdapter(fs);
     media.result = { ...probeResult, frameCount: 12, durationSeconds: 0.5, hasAudio: false, audioStreamCount: 0 };
@@ -785,6 +791,7 @@ describe('ExportService', () => {
     const job = service.startFormalExport(input, async () => undefined);
     const outcome = job.completion.then(result => ({ result }), error => ({ error: error as Error }));
     const release = await service.acquireForegroundRenderer(new AbortController().signal);
+    expect(warmTurns).toBe(1);
     const atYield = renderer.requests.length;
     expect(atYield).toBeGreaterThan(0);
     expect(atYield).toBeLessThan(12);
@@ -812,6 +819,7 @@ describe('ExportService', () => {
         expect(service.cancelJob(job.jobId)).toBe(true);
         expect(await outcome).toMatchObject({ error: { message: expect.stringContaining('取消') } });
         expect(renderer.cancelledJobs).toEqual([]);
+        expect(warmTurns).toBe(0);
       }
       expect(await foreground.completion).toEqual({ outputPath: targetPath });
       expect(await readdir(targetPath)).toEqual(['frame_000000.png', 'frame_000001.png']);
@@ -824,6 +832,7 @@ describe('ExportService', () => {
     }
     if (!cancel) {
       expect(await outcome).toMatchObject({ result: { completedFrames: 12 } });
+      expect(warmTurns).toBe(0);
       expect(renderer.formalLoads.map(load => load.jobId)).toEqual([job.jobId, observedJobId, job.jobId]);
       expect(renderer.requests.filter(request => request.jobId === job.jobId).map(request => request.frameIndex))
         .toEqual(Array.from({ length: 12 }, (_, index) => index));

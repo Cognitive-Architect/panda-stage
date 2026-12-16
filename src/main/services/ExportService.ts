@@ -84,6 +84,7 @@ export interface FrameRenderer {
   cancelJob(jobId: string): boolean;
   prepareJob?(kind?: 'probe' | 'formal'): Promise<void>;
   releaseJob?(jobId: string): void;
+  beginBoundedFormalReuse?(): () => void;
 }
 
 export interface FullProbeMediaAdapter {
@@ -1492,20 +1493,30 @@ export class ExportService {
         if (!this.foregroundRequest || !rendererPrepared || framesInTurn === 0 ||
             (framesInTurn < 8 && performance.now() - lastTurnStarted < 200)) return;
         this.throwIfCancelled(active);
-        this.renderer.releaseJob?.(active.jobId);
-        rendererPrepared = false;
-        active.frameRendererReleased = true;
-        const turn = this.foregroundRequest();
         return (async () => {
-          await this.waitOutForeground(turn, active.controller.signal);
-          this.throwIfCancelled(active);
-          delete active.frameRendererReleased;
-          await this.renderer.prepareJob?.('formal');
-          rendererPrepared = true;
-          renderPathStable &&= checkpointPath === this.renderer.visualCacheIdentity;
-          this.throwIfCancelled(active);
-          framesInTurn = 0;
-          lastTurnStarted = performance.now();
+          // Reuse the existing one-window lease across the actual transfer,
+          // not across independent jobs. Each job still reloads its own
+          // frozen snapshot and independently acknowledges its identity.
+          const finishWarmTurn = this.renderer.beginBoundedFormalReuse?.();
+          try {
+            this.renderer.releaseJob?.(active.jobId);
+            rendererPrepared = false;
+            active.frameRendererReleased = true;
+            const turn = this.foregroundRequest?.();
+            if (turn) await this.waitOutForeground(turn, active.controller.signal);
+            this.throwIfCancelled(active);
+            delete active.frameRendererReleased;
+            await this.renderer.prepareJob?.('formal');
+            rendererPrepared = true;
+            renderPathStable &&= checkpointPath === this.renderer.visualCacheIdentity;
+            this.throwIfCancelled(active);
+            framesInTurn = 0;
+            lastTurnStarted = performance.now();
+          } finally {
+            // Cancellation while the foreground has taken ownership may
+            // end the warm scope, never close that active foreground Job.
+            finishWarmTurn?.();
+          }
         })();
       };
       const frameSchedule = () => exportScope ? iterateScopedExportFrames(project, exportScope, settings.fps)
@@ -2073,6 +2084,7 @@ export class ExportService {
       if (writeFailure) throw writeFailure;
     };
 
+    const videoShots = activeVideoSupply && project ? new Map(project.shots.map(shot => [shot.id, shot])) : undefined;
     let rendererLoaded = schedule?.skipLoad === true;
     const ensureRendererLoaded = async () => {
       record.phase = 'preparing';
@@ -2093,7 +2105,7 @@ export class ExportService {
       const frames = schedule?.frames ?? (project
         ? iterateFormalProjectFrameSchedule(project, config.fps)
         : iterateFormalFrameSchedule(config.durationMs, config.fps));
-      for (const frame of frames) {
+      for (const [frame, nextFrame] of activeVideoSupply ? pairNextFrame(frames) : plainExportFrames(frames)) {
         await waitForWriteSlot();
         record.phase = 'rendering';
         frameUpdate();
@@ -2108,7 +2120,7 @@ export class ExportService {
           if (turn) { await turn; await ensureRendererLoaded(); }
           record.phase = 'rendering';
           const entry = frame as ProjectFrameScheduleEntry;
-          const shot = project.shots.find((candidate) => candidate.id === entry.shotId);
+          const shot = videoShots?.get(entry.shotId);
           if (shot) {
             const before = timing ? performance.now() : 0;
             const supplied = await activeVideoSupply.collectVideoFramesForShotTime(
@@ -2180,7 +2192,15 @@ export class ExportService {
             frameUpdate();
           }
           const before = timing ? performance.now() : 0;
-          const rendered = await this.renderer.renderFrame(request);
+          const capturing = this.renderer.renderFrame(request);
+          if (project && activeVideoSupply && nextFrame && 'shotId' in nextFrame && typeof nextFrame.shotId === 'string' &&
+              'shotLocalTimeMs' in nextFrame && typeof nextFrame.shotLocalTimeMs === 'number') {
+            const nextShot = videoShots?.get(nextFrame.shotId);
+            if (nextShot) activeVideoSupply.primeVideoFrame(
+              project, nextShot, nextFrame.shotLocalTimeMs, active.controller.signal, schedule?.outputLayerId,
+            );
+          }
+          const rendered = await capturing;
           schedule?.captureCompleted?.();
           if (timing) timing.renderRoundTripMs += performance.now() - before;
           this.throwIfCancelled(active);
@@ -2266,6 +2286,8 @@ export class ExportService {
         throw new ExportCancelledError('cancel requested');
       }
       throw error;
+    } finally {
+      await activeVideoSupply?.stopReadAhead();
     }
 
     const endMemory = process.memoryUsage();
@@ -2460,6 +2482,24 @@ function assertExportPngSize(bytes: Uint8Array, width: number, height: number): 
   if (header.length !== 26 || header.subarray(0, 8).toString('hex') !== '89504e470d0a1a0a' ||
       header.readUInt32BE(16) !== width || header.readUInt32BE(20) !== height) {
     throw new Error('A PNG did not match the scheduled export dimensions.');
+  }
+}
+
+function* plainExportFrames<T>(frames: Iterable<T>): Iterable<[T, undefined]> {
+  for (const frame of frames) yield [frame, undefined];
+}
+
+function* pairNextFrame<T>(frames: Iterable<T>): Iterable<[T, T | undefined]> {
+  const iterator = frames[Symbol.iterator]();
+  let next = iterator.next();
+  try {
+    while (!next.done) {
+      const value = next.value;
+      next = iterator.next();
+      yield [value, next.done ? undefined : next.value];
+    }
+  } finally {
+    if (!next.done) iterator.return?.();
   }
 }
 
