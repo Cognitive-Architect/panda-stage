@@ -1,4 +1,5 @@
 import { DialogueService } from '../../domain/services/DialogueService';
+import { projectShotAssetClosure } from '../../domain/services/ProjectResourceImportPlanner';
 import { exportFrameIndexAtOrAfter } from '../../domain/timeline/frame-grid';
 import { updateSharedSceneDefaultCamera, updateSharedSceneMember } from '../../domain/services/SharedSceneService';
 import { inspectProductionCheck } from '../../domain/scene/productionCheck';
@@ -343,6 +344,17 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
           ? indexProjectAssetReferences(project) : undefined;
         sections.assetReferences = {
           ok: true,
+          ...(assetReferences.impactShotIds ? {
+            impactScope: 'whole-shot-resource-closure',
+            mediaFilesChecked: false,
+            visualFramesChecked: false,
+            impacts: assetReferences.impactShotIds.map(shotId => {
+              const closure = projectShotAssetClosure(project, shotId);
+              if (!closure) return { ok: false, code: 'NOT_FOUND', shotId };
+              return { ok: true, shotId, assetIds: requested.filter(assetId => closure.assetIds.has(assetId)),
+                complete: closure.issueCount === 0, issueCount: closure.issueCount };
+            }),
+          } : {}),
           items: requested.map(assetId => {
             if (!assetIds.has(assetId)) {
               return { ok: false, assetId, code: 'NOT_FOUND', message: 'Asset not found in this Project.' };

@@ -1,4 +1,5 @@
 import { extractSharedSceneFromShot, updateSharedSceneMember } from '../../src/domain/services/SharedSceneService';
+import { projectShotAssetClosure } from '../../src/domain/services/ProjectResourceImportPlanner';
 import { inspectProductionCheck } from '../../src/domain/scene/productionCheck';
 import { afterEach, expect, it } from 'vitest';
 import { CharacterBoneService, CharacterService, DialogueService, ProjectSchema, ShotService } from '../../src/domain';
@@ -230,6 +231,59 @@ it('groups exact asset dependency pages in one revision and returns only changed
   if (!delta.ok) throw new Error(delta.message);
   expect(delta.data.sections).not.toHaveProperty('shots');
   expect(() => parseQuery({ kind: 'production-context', sections: { assetReferences: { assetIds: [IDS.assetBg, IDS.assetBg] } } })).toThrow();
+});
+
+it('projects transitive live Shot resource impact and invalidates it when the exact animation dependency changes', () => {
+  const source = buildProjectWithAnimation();
+  const frameId = fixtureId(955);
+  const missingShot = fixtureId(956);
+  const sourceFrame = source.assets.find(asset => asset.id === IDS.assetChar)!;
+  const project = ProjectSchema.parse({
+    ...source,
+    assets: [...source.assets, { ...sourceFrame, id: frameId, relativePath: 'assets/private-frame.png' }],
+    animations: source.animations.map(animation => ({
+      ...animation, frames: animation.frames.map(frame => ({ ...frame, assetId: frameId })),
+    })),
+    characters: source.characters.map(character => ({
+      ...character, actions: [...character.actions ?? [], { id: fixtureId(957), name: 'Transitive', animationId: IDS.animation,
+        placement: { offsetX: 0, offsetY: 0, scale: 1 } }],
+    })),
+  });
+  const beforeClosure = projectShotAssetClosure(project, IDS.shot);
+  expect(beforeClosure?.assetIds.has(frameId)).toBe(true);
+  expect(projectShotAssetClosure({ ...project, name: 'A different title' }, IDS.shot)).toBe(beforeClosure);
+  editorProjectStore.open('C:/private/live-impact.pandastage', project);
+  const before = editorProjectStore.getSnapshot()!;
+  const read = (since?: string) => query({
+    kind: 'production-context', incremental: since ? { since } : {},
+    sections: { assetReferences: { assetIds: [frameId], impactShotIds: [IDS.shot, missingShot], limit: 1 } },
+  });
+  const first = read();
+  expect(first).toMatchObject({ ok: true, data: { revision: before.revision, sections: {
+    assetReferences: { impactScope: 'whole-shot-resource-closure', mediaFilesChecked: false, visualFramesChecked: false,
+      items: [{ assetId: frameId, items: [{ kind: 'animation-frame' }] }],
+      impacts: [
+        { ok: true, shotId: IDS.shot, assetIds: [frameId], complete: true, issueCount: 0 },
+        { ok: false, shotId: missingShot, code: 'NOT_FOUND' },
+      ] },
+  } } });
+  expect(JSON.stringify(first)).not.toContain('private-frame.png');
+  if (!first.ok) throw new Error(first.message);
+  const token = first.data.contextToken as string;
+  expect(read(token)).toMatchObject({ ok: true, data: { contextMode: 'delta', sections: {} } });
+  editorProjectStore.editProject(current => ProjectSchema.parse({
+    ...current,
+    animations: current.animations.map(animation => ({
+      ...animation, frames: animation.frames.map(frame => ({ ...frame, assetId: IDS.assetChar })),
+    })),
+  }));
+  expect(read(token)).toMatchObject({ ok: true, data: { contextMode: 'delta', sections: { assetReferences: {
+    items: [{ assetId: frameId, referenceCount: 0 }], impacts: [
+      { ok: true, shotId: IDS.shot, assetIds: [], complete: true },
+      { ok: false, shotId: missingShot, code: 'NOT_FOUND' },
+    ],
+  } } } });
+  expect(projectShotAssetClosure(project, IDS.shot)).toBe(beforeClosure);
 });
 
 it('returns only changed context pages against an exact scope and falls back on reopen', () => {

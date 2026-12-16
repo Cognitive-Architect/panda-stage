@@ -157,6 +157,8 @@ const ProductionContextSections = z.strictObject({
   assets: ContextPage.extend({ assetKind: z.enum(['image', 'audio', 'video']).optional() }).optional(),
   assetReferences: ContextPage.extend({
     assetIds: z.array(z.uuid()).min(1).max(12).refine(ids => new Set(ids).size === ids.length, 'Use unique asset IDs.'),
+    impactShotIds: z.array(z.uuid()).min(1).max(12)
+      .refine(ids => new Set(ids).size === ids.length, 'Use unique shot IDs.').optional(),
   }).optional(),
   layers: ContextPage.extend({ shotId: z.uuid() }).optional(),
   dialogues: ContextPage.extend({ shotId: z.uuid(), ...QueryWindow }).optional(),
