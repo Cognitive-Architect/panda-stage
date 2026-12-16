@@ -1,3 +1,4 @@
+import { LayerProceduralMotionControl } from '../features/properties/LayerProceduralMotionControl';
 import { LayerEffectStackControl } from '../features/properties/LayerEffectStackControl';
 import { GenesisVisualControls } from '../features/properties/GenesisVisualControls';
 import { characterPartInstanceBaseVisualSource } from '../../domain/services/CharacterPartInstanceService';
@@ -910,6 +911,7 @@ export function RightInspector({
         layer={selection.layer}
         shot={currentShot}
       />
+      <LayerProceduralMotionControl key={`procedural:${projectInstance}:${currentShot.id}:${selection.layer.id}`} layer={selection.layer} shot={currentShot} />
       <PinWarpControl
         key={`pin-warp:${projectInstance}:${currentShot.id}:${selection.layer.id}`}
         layer={selection.layer}

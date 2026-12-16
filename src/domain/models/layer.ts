@@ -1,3 +1,4 @@
+import { LayerProceduralControllersSchema } from './layerProceduralMotion';
 import { LayerAdjustmentSchema } from './layerAdjustment';
 import { LayerEffectStackSchema } from './layerEffectStack';
 import { ParticleEmitterSchema } from './particleEmitter';
@@ -459,6 +460,7 @@ export const LayerSchema = z
     maskTargets: LayerCoverageMaskTargetsSchema.optional(),
     /** Per-instance end-effector locks (#1456). Optional so old projects stay byte-identical. */
     endEffectorLocks: CharacterEndEffectorLocksSchema.optional(),
+    proceduralMotion: LayerProceduralControllersSchema.optional(),
     /** Sparse instance-only Bone base pose; rest topology belongs to the Character definition. */
     characterBoneBasePose: z.record(IdSchema, CharacterBonePoseValuesSchema).optional(),
     /** Q60/Q61: Per-instance high-level controller base values, keyframed tracks & baked unbound ranges. */

@@ -1,3 +1,4 @@
+import { LayerProceduralControllersSchema } from '../domain/models/layerProceduralMotion';
 import { VectorSkinBrushStrokeSchema } from '../domain/models/vectorSkinBrush';
 import { NativeBitmapTraceOptionsSchema } from '../domain/models/nativeBitmapTrace';
 import { NativeGraphicBooleanOperationSchema } from '../domain/native-graphic-boolean';
@@ -1016,6 +1017,7 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
       z.strictObject({ kind: z.literal('warp.pin.add'), rest: PinWarpPointSchema }),
       z.strictObject({ kind: z.literal('warp.pin.remove'), pinId: PinWarpIdSchema }),
       z.strictObject({ kind: z.literal('warp.density'), density: PinWarpMeshDensitySchema }),
+      z.strictObject({ kind: z.literal('motion.controllers'), controllers: LayerProceduralControllersSchema }),
       z.strictObject({ kind: z.literal('warp.clear') }),
     ]) }),
   z.strictObject({ name: z.literal('layer.temporal.edit'), ...GuardedScene, layerId: z.uuid(),

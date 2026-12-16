@@ -1,3 +1,4 @@
+import { LayerProceduralControllersSchema, type LayerProceduralController } from '../models/layerProceduralMotion';
 import { parkedRigRecords } from '../selectors/parkedRigResources';
 import { resolveLayerAnimationTimeLink } from '../animation-time-link';
 import { layerAttachmentTargetKey, resolveLayerAttachmentLocalMatrix } from '../layer-attachment';
@@ -3170,6 +3171,21 @@ export class LayerService {
         entry === layer ? { ...entry, maskTargets: parsed } : entry,
       ),
     });
+  }
+
+  setProceduralMotion(project: Project, shotId: string, layerId: string, controllers: readonly LayerProceduralController[]) {
+    const shot = this.shot(project, shotId);
+    const layer = shot.layers[this.layerIndex(shot, layerId)]!;
+    this.assertContentLayer(shot, layer);
+    this.assertEditable(shot, layer);
+    if (layer.source.kind === 'control') throw new Error('请为实际绘制图层添加动作控制器。');
+    const parsed = LayerProceduralControllersSchema.parse(controllers);
+    if (parsed.some(row => row.endMs > shot.durationMs)) throw new Error('控制器区间超出镜头。');
+    if (JSON.stringify(layer.proceduralMotion ?? []) === JSON.stringify(parsed)) return project;
+    const { proceduralMotion: _old, ...base } = layer;
+    void _old;
+    return this.replaceShot(project, { ...shot, layers: shot.layers.map(row =>
+      row.id === layerId ? { ...base, ...(parsed.length ? { proceduralMotion: parsed } : {}) } : row) });
   }
 
   /**

@@ -1,3 +1,4 @@
+import { sampleLayerProceduralRoot, sampleLayerProceduralSurface } from './layer-procedural-motion';
 import { layerAdjustmentPasses, type LayerAdjustmentPass } from './adjustment-layer-effects';
 import { evaluateLayerEffectStack } from './layer-effect-stack';
 import { resolveActiveSkinIdAtTime, resolveEffectiveRig, resolveLayerCharacter } from './selectors/layerCharacterAppearance';
@@ -115,6 +116,7 @@ export interface EvaluatedLayer {
   parentSpaceUnavailable?: true;
   parentAttachmentFallback?: true;
   control?: true;
+  proceduralMotion?: { readonly activeIds: readonly string[]; readonly contactId?: string; readonly surfaceLimited?: 'multiple-locked-contacts' };
   effectiveDepth?: number;
   effectiveCameraSpace?: 'world' | 'screen';
   /** Transient Animation Core values at the same absolute Shot time. */
@@ -1084,7 +1086,7 @@ function evaluatePreparedShot(
   const evaluateLocalLayer = (layer: Layer): EvaluatedLayer => {
     const activity = prepared.localActivityByLayerId.get(layer.id);
     const boundary = activity && Number.isFinite(timeMs) ? localPoseBoundary(activity.boundaries, timeMs) : undefined;
-    const held = boundary !== undefined && !activity!.continuous[boundary] && !options?.observeActionMix;
+    const held = boundary !== undefined && !activity!.continuous[boundary] && !options?.observeActionMix && !layer.proceduralMotion?.some(row => row.enabled);
     const cached = held ? localPoseByPreparation.get(activity!) : undefined;
     if (cached && cached.boundary === boundary) return { ...cached.pose };
     const preparedEvents = preparedLayerEvents(prepared, layer.id);
@@ -1404,6 +1406,8 @@ function evaluatePreparedShot(
 
     const effectStack = evaluateLayerEffectStack(layer.effectStack, timeMs);
     const adjustments = shot.layers.some(row => row.adjustment?.enabled) ? layerAdjustmentPasses(shot, layer, timeMs) : undefined;
+    const controllerRoot = layer.proceduralMotion?.length
+      ? sampleLayerProceduralRoot(finalTransform, layer.proceduralMotion, timeMs) : undefined;
     const pose: EvaluatedLayer = {
       ...(effectStack ? { effectStack } : {}),
       ...(adjustments?.length ? { adjustments } : {}),
@@ -1456,8 +1460,9 @@ function evaluatePreparedShot(
         : {}),
       ...(layer.source.kind === 'control' ? { control: true } : {}),
       anchor: layer.anchor,
-      x: finalTransform.x,
-      y: finalTransform.y,
+      x: controllerRoot?.x ?? finalTransform.x,
+      y: controllerRoot?.y ?? finalTransform.y,
+      ...(controllerRoot?.activeIds.length ? { proceduralMotion: { activeIds: controllerRoot.activeIds, contactId: controllerRoot.contactId } } : {}),
       scaleX: finalTransform.scaleX,
       scaleY: finalTransform.scaleY,
       flipX: preTrack.flipX,
@@ -1500,7 +1505,7 @@ function evaluatePreparedShot(
       const layer = members[0]!;
       const inputs = members.map(member => {
         const activity = prepared.localActivityByLayerId.get(member.id);
-        const boundary = activity && !member.endEffectorLocks?.length && !member.depthKeys?.length &&
+        const boundary = activity && !member.endEffectorLocks?.length && !member.depthKeys?.length && !member.proceduralMotion?.some(row => row.enabled) &&
           Number.isFinite(timeMs) ? localPoseBoundary(activity.boundaries, timeMs) : undefined;
         return {
           layer: member,
@@ -1556,7 +1561,20 @@ function evaluatePreparedShot(
     shotId: shot.id,
     timeMs,
     backgroundLayerId: shot.backgroundLayerId,
-    layers: applyResolvedCoverageMasks(lockedLayers, coverageMaskResolution),
+    layers: applyResolvedCoverageMasks(lockedLayers.map(row => {
+      const authored = prepared.layersById.get(row.id);
+      const controllers = authored?.proceduralMotion;
+      if (!controllers?.some(controller => controller.kind === 'squash' && controller.enabled &&
+        controller.strength > 0 && timeMs > controller.startMs && timeMs < controller.endMs)) return row;
+      const center = authored?.shotMotion?.adaptiveBasis?.fixedCharacterCenter;
+      const lockedIds = new Set(authored?.endEffectorLocks?.filter(lock => characterEndEffectorLockActiveAt(lock, timeMs)).map(lock => lock.boneId));
+      const locks = center ? row.characterBonePose?.filter(pose => lockedIds.has(pose.boneId)) ?? [] : [];
+      if (locks.length > 1 && row.proceduralMotion)
+        return { ...row, proceduralMotion: { ...row.proceduralMotion, surfaceLimited: 'multiple-locked-contacts' as const } };
+      const foot = locks[0]?.world;
+      return sampleLayerProceduralSurface(row, controllers, timeMs, foot && center
+        ? { x: foot.tx - center.x, y: foot.ty - center.y } : undefined);
+    }), coverageMaskResolution),
   };
 }
 

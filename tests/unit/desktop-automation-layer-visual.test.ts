@@ -86,3 +86,15 @@ it('rejects stale point ordinals after a topology edit and accepts the surviving
   expect(run(IDS.layerAsset, { kind: 'warp.pin', timeMs: 500, pinId: 'legacy-pin-3', point })).toMatchObject({ ok: true });
   expect(query(IDS.layerAsset, 500)).toMatchObject({ ok: true, data: { evaluated: { warp: { pins: expect.arrayContaining([point]) } } } });
 });
+
+it('configures or disables one live contact controller without baking the layer tracks', () => {
+  const { run, query } = setup();
+  const id = '72300000-0000-4000-8000-000000000005';
+  const controller = { kind: 'contact', id, enabled: true, startMs: 250, endMs: 750, anchor: { x: 410, y: 360 } };
+  expect(run(IDS.layerChar, { kind: 'motion.controllers', controllers: [controller] })).toMatchObject({
+    ok: true, data: { changed: true, authored: { proceduralMotion: [{ id }] } },
+  });
+  expect(query(IDS.layerChar, 500)).toMatchObject({ ok: true, data: { evaluated: { proceduralMotion: { activeIds: [id], contactId: id } } } });
+  expect(run(IDS.layerChar, { kind: 'motion.controllers', controllers: [{ ...controller, enabled: false }] })).toMatchObject({ ok: true });
+  expect(query(IDS.layerChar, 500)).toMatchObject({ ok: true, data: { evaluated: { proceduralMotion: null } } });
+});

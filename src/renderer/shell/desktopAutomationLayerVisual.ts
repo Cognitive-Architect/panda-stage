@@ -13,12 +13,13 @@ export function summarizeDesktopLayerVisual(project: Project, shot: Shot, layer:
   return {
     shotId: shot.id, layerId: layer.id,
     authored: { maskTargets: layer.maskTargets ?? null, effects: layer.visualEffects ?? null,
+      proceduralMotion: layer.proceduralMotion ?? [],
       depth: layer.depth ?? null, cameraSpace: layer.cameraSpace ?? null, depthKeys: layer.depthKeys ?? [],
       warp: layer.pinWarp ? { density: layer.pinWarp.mesh, restPins: listPinWarpHandles(layer.pinWarp).map(handle => handle.rest),
         topologyVersion: readPinWarpTopology(layer.pinWarp).version, handles: listPinWarpHandles(layer.pinWarp).map((handle, index) => ({ ...handle, index })),
         poseTimesMs: layer.pinWarp.poses.map(pose => pose.timeMs) } : null },
     ...(active ? { timeDomain: 'shot-local', timeMs: sampled?.timeMs,
-      evaluated: { coverageMask: active.coverageMask ?? null, effects: active.visualEffects ?? null,
+      evaluated: { proceduralMotion: active.proceduralMotion ?? null, coverageMask: active.coverageMask ?? null, effects: active.visualEffects ?? null,
         depth: active.effectiveDepth ?? 0, cameraSpace: active.effectiveCameraSpace ?? 'world',
         ...(active.layeredCharacterAction?.mix ? {
           actionContributions: active.layeredCharacterAction.mix.map(({ action, eventId, weight, localTimeMs }) =>
@@ -58,6 +59,9 @@ export function applyDesktopLayerVisual(project: Project, { shotId, layerId, edi
     case 'depth.remove-key':
       timeMs = edit.timeMs;
       updated = removeLayerDepthKey(project, shotId, layerId, timeMs);
+      break;
+    case 'motion.controllers':
+      updated = service.setProceduralMotion(project, shotId, layerId, edit.controllers);
       break;
     case 'warp.bind':
       timeMs = resolvePinWarpAuthoringTimeMs(edit.timeMs, shot.durationMs);

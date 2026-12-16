@@ -661,3 +661,20 @@ describe('character end-effector lock evaluation', () => {
       .toEqual(locked.shots[0]!.layers.find(({ id }) => id === fixture.layerId)!.shotMotion);
   });
 });
+
+it('squashes the surface around the already solved foot without reapplying the end-effector constraint', () => {
+  const fixture = legFixture();
+  const locked = addStageLock(fixture.project, fixture, 0).project;
+  const moving = withPelvisKeys(locked, fixture, 0, -30);
+  const withSurface = new LayerService().setProceduralMotion(moving, fixture.shotId, fixture.layerId, [{
+    id: '90000000-0000-4000-8000-000000000099', kind: 'squash', enabled: true, strength: 1,
+    startMs: 0, endMs: 1_000, squeeze: 0.25, pivot: { x: 0, y: 0 },
+  }]);
+  const before = footSample(moving, fixture, 500);
+  const after = footSample(withSurface, fixture, 500);
+  expect(after.character).toEqual(before.character);
+  expect(after.residual).toEqual(before.residual);
+  expectClose(after.stage.x, before.stage.x, 1e-6, 'solved foot x');
+  expectClose(after.stage.y, before.stage.y, 1e-6, 'solved foot y');
+  expect(after.localToStage.d).not.toBe(before.localToStage.d);
+});
