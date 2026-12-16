@@ -43,3 +43,6 @@ export * from './SharedSceneService';
 export * from './TimelineIntelligenceService';
 export * from './CharacterControllerService';
 export * from './CharacterSkinAndMigrationService';
+export * from './AutoRigPartPlanService';
+export * from './CharacterBitmapSkinService';
+export * from './UniversalMotionService';

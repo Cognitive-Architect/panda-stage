@@ -1,6 +1,9 @@
 import { inspectGenesisAsset } from './genesis-asset-health';
 import { randomUUID } from 'node:crypto';
+import { unlink } from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
+import { convertImageToDerivedPng } from './SafeImageConversionService';
 import {
   AssetSchema,
   ProjectSchema,
@@ -72,7 +75,7 @@ export interface AssetImportServiceOptions {
 
 /** Internal composition only. IPC cannot supply a function or file path. */
 export interface AssetImportCompletion {
-  openInstanceId: number;
+  openInstanceId?: number;
   operationId: string;
   hasCommitted?: (project: Project) => boolean;
   imageHashes: ReadonlySet<string>;
@@ -311,13 +314,42 @@ export class AssetImportService {
                 continue;
               }
 
+              let effectiveSourcePath = candidate.sourcePath;
+              let tempDerivedPngPath: string | null = null;
+              let derivedOriginFormat: 'webp' | 'svg' | undefined;
+              if (inspected.requiresDerivedPngConversion && (inspected.extension === '.webp' || inspected.extension === '.svg')) {
+                derivedOriginFormat = inspected.extension === '.webp' ? 'webp' : 'svg';
+                tempDerivedPngPath = path.join(os.tmpdir(), `panda-stage-derived-${randomUUID()}.png`);
+                try {
+                  const convertedDims = await convertImageToDerivedPng(
+                    candidate.sourcePath,
+                    derivedOriginFormat,
+                    tempDerivedPngPath,
+                  );
+                  effectiveSourcePath = tempDerivedPngPath;
+                  inspected = {
+                    extension: '.png',
+                    mimeType: 'image/png',
+                    kind: 'image',
+                    width: convertedDims.width,
+                    height: convertedDims.height,
+                  };
+                } catch (error) {
+                  await unlink(tempDerivedPngPath).catch(() => undefined);
+                  results.push(await matchesSelection() ? this.inspectionFailure(sourceName, error) : sourceChanged());
+                  continue;
+                }
+              }
+
               let sha256: string;
               try {
                 sha256 = (
-                  await (version ? this.hashService.hashFile(candidate.sourcePath, undefined, version)
-                    : this.hashService.hashFile(candidate.sourcePath))
+                  await (version && !tempDerivedPngPath
+                    ? this.hashService.hashFile(effectiveSourcePath, undefined, version)
+                    : this.hashService.hashFile(effectiveSourcePath))
                 ).hex;
               } catch (error) {
+                if (tempDerivedPngPath) await unlink(tempDerivedPngPath).catch(() => undefined);
                 if (error instanceof SelectedSourceChangedError || !(await matchesSelection())) {
                   results.push(sourceChanged());
                   continue;
@@ -338,6 +370,7 @@ export class AssetImportService {
               // hash. Check before duplicate reuse too; no transaction should
               // resolve a selected file to an unrelated existing asset.
               if (!(await matchesSelection())) {
+                if (tempDerivedPngPath) await unlink(tempDerivedPngPath).catch(() => undefined);
                 results.push(sourceChanged());
                 continue;
               }
@@ -346,10 +379,12 @@ export class AssetImportService {
               if (completion?.restoreAssetId && (!restoreTarget || restoreTarget.sha256 !== sha256 ||
                 restoreTarget.kind !== inspected.kind ||
                 !['missing', 'damaged'].includes(await inspectGenesisAsset(transaction.projectRoot, restoreTarget)))) {
+                if (tempDerivedPngPath) await unlink(tempDerivedPngPath).catch(() => undefined);
                 throw new Error('所选文件不匹配，或原素材已可用；原引用未变。');
               }
               const duplicate = hashToAsset.get(sha256);
               if (duplicate && !restoreTarget) {
+                if (tempDerivedPngPath) await unlink(tempDerivedPngPath).catch(() => undefined);
                 results.push({
                   sourceName,
                   status: 'duplicate',
@@ -377,7 +412,7 @@ export class AssetImportService {
                 targetPath =
                   await this.fileSystem.copyIntoAssetsAtomically(
                     transaction.projectRoot,
-                    candidate.sourcePath,
+                    effectiveSourcePath,
                     targetFileName,
                     completion ? (filePath, identity) => { ownedCopies.set(filePath, identity); } : undefined,
                   );
@@ -404,6 +439,8 @@ export class AssetImportService {
                   message: `无法把“${sourceName}”安全复制到项目 assets 目录。`,
                 });
                 continue;
+              } finally {
+                if (tempDerivedPngPath) await unlink(tempDerivedPngPath).catch(() => undefined);
               }
 
               const pending: PendingFile = {
@@ -474,6 +511,7 @@ export class AssetImportService {
                 targetFileName,
                 sha256,
                 durationMs,
+                derivedOriginFormat,
               );
               const resultIndex = results.length;
               results.push({
@@ -706,6 +744,7 @@ export class AssetImportService {
     targetFileName: string,
     sha256: string,
     durationMs?: number,
+    derivedOriginFormat?: 'webp' | 'svg',
   ): Asset {
     const base = {
       id: this.createId(),
@@ -723,6 +762,15 @@ export class AssetImportService {
             height: inspected.height,
             usage: 'uncategorized',
             keywords: [],
+            ...(derivedOriginFormat
+              ? {
+                  derivedSource: {
+                    originalFormat: derivedOriginFormat,
+                    origin: 'format-conversion' as const,
+                    originalBasename: sourceName,
+                  },
+                }
+              : {}),
           }
         : {
             ...base,

@@ -288,3 +288,29 @@ SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
 CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
 OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+
+## mapbox/earcut (Project AutoRig V3 contour triangulation)
+
+- Upstream: https://github.com/mapbox/earcut
+- Pinned version: `earcut@3.2.4`
+- License: ISC
+- Panda implementation: `src/domain/character-bitmap-skin.ts`
+- Packaged binary distribution notice: `resources/licenses/EARCUT-NOTICE.txt`
+  (copied into packaged Windows builds under `licenses/` by `electron-builder.yml`)
+
+## Local CPU ONNX Runtime & Pose Model (Project AutoRig V2/V4, #1718 R011)
+
+- **ONNX Runtime (`onnxruntime-node`)**:
+  - Upstream: https://github.com/microsoft/onnxruntime
+  - Pinned version: `onnxruntime-node@1.31.1`
+  - License: MIT
+  - Panda implementation: `src/main/services/autorig/LocalOnnxRuntimeService.ts`
+  - Packaged binary distribution notice: `resources/licenses/ONNXRUNTIME-MIT.txt` (unpacked win32-x64 CPU binding only in `electron-builder.yml`)
+- **MoveNet SinglePose Lightning v4 (`resources/models/pose-lite.onnx`)**:
+  - Upstream model: Google TensorFlow Hub MoveNet SinglePose Lightning v4 (17 COCO keypoints, 192×192 RGB `int32` input)
+  - ONNX conversion source: https://github.com/Kazuhito00/MoveNet-Python-Example (`onnx/movenet_singlepose_lightning_4.onnx`, 9,466,715 bytes)
+  - License: Apache-2.0
+  - Packaged model path: `resources/models/pose-lite.onnx` (bundled via `electron-builder.yml` `extraResources` into `models/pose-lite.onnx`)
+  - Packaged binary distribution notice: `resources/licenses/MOVENET-APACHE-2.0.txt`
+- Usage note: strictly local CPU inference; zero external model APIs, zero cloud uploads, and zero Python/CUDA requirements. If the model file or native binding is absent, Panda Stage degrades transparently to its built-in deterministic `silhouette-cv` analyzer.

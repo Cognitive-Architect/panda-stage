@@ -1,6 +1,7 @@
 import type { DesktopAutomationRendererRequest, DesktopAutomationResult } from '../../shared/desktop-automation-api';
 import type { PandaStageBridge } from '../../shared/ipc/panda-stage-bridge';
 import type { ProjectResourceImportErrorCode } from '../../shared/project-resource-import-api';
+import { finishHistoricalUse, validateHistoricalUse } from './desktopAutomationHistoricalUse';
 import { commitCrossProjectResourceImport } from '../features/assets/projectResourceImportFlow';
 import { editorProjectStore, type EditorProjectSnapshot } from '../stores/EditorProjectStore';
 
@@ -66,13 +67,25 @@ export async function executeDesktopResourceCommand(
       return { ok: true, data: { ...receipt, changed: false, revision: before.revision } };
     }
 
+    const history = command.historicalUse;
+    if (history) {
+      if (resources.length !== 1) return fail('INVALID_REQUEST', 'Select exactly one historical performance resource.');
+      if (history.sourceProjectId === before.project.id) return fail('INVALID_REQUEST', 'Historical import requires a distinct source project.');
+      const incompatible = validateHistoricalUse(before.project, resources[0]!, history.placement);
+      if (incompatible) return fail('INVALID_REQUEST', incompatible);
+    }
     const ids: Record<string, unknown> = {};
+    let savedRevision = before.revision;
     let errorCode: ProjectResourceImportErrorCode | undefined;
     const result = await commitCrossProjectResourceImport({ sourceToken, resources, reuseIdenticalAssets, reuseDefinitions,
-      continueSource: true, api: {
+      continueSource: true, expectedSourceProjectId: history?.sourceProjectId, expectedSourceRoot: history?.sourceRoot,
+      expectedSourceUpdatedAt: history?.sourceProjectUpdatedAt, api: {
         apply: async input => {
           const response = await api.apply(input);
-          if (response.ok) Object.assign(ids, {
+          if (response.ok) {
+            savedRevision = response.savedRevision;
+            Object.assign(ids, {
+            ...(history ? { sourceProjectId: response.sourceProjectId, sourceProjectUpdatedAt: response.sourceProjectUpdatedAt } : {}),
             importedAssetIds: response.importedAssets.map(({ id }) => id), reusedAssetIds: response.reusedAssetIds,
             importedCharacterIds: response.importedCharacters.map(({ id }) => id), reusedCharacterIds: response.reusedCharacterIds ?? [],
             importedAnimationIds: response.importedAnimations.map(({ id }) => id), reusedAnimationIds: response.reusedAnimationIds ?? [],
@@ -83,8 +96,8 @@ export async function executeDesktopResourceCommand(
             ...(response.wholeShotResults?.length ? { wholeShotResults: response.wholeShotResults } : {}),
             ...(response.shotTemplateResults?.length ? { shotTemplateResults: response.shotTemplateResults } : {}),
             ...(response.importedShotTemplateIds?.length ? { importedShotTemplateIds: response.importedShotTemplateIds } : {}),
-          });
-          else errorCode = response.error.code;
+            });
+          } else errorCode = response.error.code;
           return response;
         },
       } });
@@ -93,11 +106,18 @@ export async function executeDesktopResourceCommand(
       ...(result.recovery ? { recovery: result.recovery } : {}),
       ...(result.outcomeUnknown !== undefined ? { outcomeUnknown: result.outcomeUnknown } : {}),
     };
-    const after = editorProjectStore.getSnapshot()!;
-    const { ok: _ok, ...receipt } = result;
+    const historicalUse = history ? finishHistoricalUse(request, command, history, ids, savedRevision, canStart) : undefined;
+    const after = editorProjectStore.getSnapshot();
+    const sameTarget = after?.project.id === before.project.id && editorProjectStore.getProjectInstanceId() === instanceId;
+    const revision = sameTarget && after ? after.revision : savedRevision;
+    const { ok: _ok, continuation, ...receipt } = result;
     void _ok;
-    return { ok: true, data: { ...receipt, ...ids, changed: after.revision !== before.revision,
-      revision: after.revision, dirty: after.dirty } };
+    // A continuation is valid only for the post-import snapshot, not after a
+    // separate formal placement changed that snapshot or the editor switched.
+    return { ok: true, data: { ...receipt, ...ids,
+      ...(continuation && sameTarget && revision === savedRevision ? { continuation } : {}),
+      ...(historicalUse ? { historicalUse, ...(revision !== savedRevision ? { refreshSourceRequired: true } : {}) } : {}),
+      changed: revision !== before.revision, revision, dirty: sameTarget && Boolean(after?.dirty) } };
   } catch {
     return fail('COMMAND_FAILED', 'Cross-project operation did not return a result. Check the active Project before retrying.');
   }

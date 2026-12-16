@@ -91,6 +91,8 @@ import { FlaFrameSequenceCommitService } from './services/FlaFrameSequenceCommit
 import { registerFlaFrameSequenceIpcHandlers, renderFlaFrameSequence } from './ipc/register-fla-frame-sequence-ipc-handlers';
 import { FlaGraphicInstanceCommitService } from './services/FlaGraphicInstanceCommitService';
 import { registerFlaGraphicInstanceIpcHandlers } from './ipc/register-fla-graphic-instance-ipc-handlers';
+import { registerAutoRigIpcHandlers } from './ipc/register-autorig-ipc-handlers';
+import { AutoRigJobService } from './services/autorig/AutoRigJobService';
 import { ExportPreparationService, type ExportPreparationServiceOptions } from './services/ExportPreparationService';
 import { deliveryProcessor, derivativeExtension } from './services/delivery-processor';
 import { claimQueueProfile, ExportQueue } from './services/ExportQueue';
@@ -138,6 +140,7 @@ let flaGraphicInstanceCommitService: FlaGraphicInstanceCommitService | null = nu
 let flaEmbeddedVideoService: FlaEmbeddedVideoService | null = null;
 let assetCanvasImageService: AssetCanvasImageService | null = null;
 let removeFlaGraphicInstanceIpcHandlers: (() => void) | null = null;
+let removeAutoRigIpcHandlers: (() => void) | null = null;
 let unsavedCloseController: UnsavedCloseController | null = null;
 let unsavedCloseGuard: UnsavedCloseGuard | null = null;
 let rendererCloseSynchronizer: RendererCloseSynchronizer | null = null;
@@ -773,8 +776,8 @@ async function initialize(): Promise<void> {
         properties: ['openFile', 'multiSelections'],
         filters: [
           {
-            name: 'PNG / JPG / MP3 / WAV',
-            extensions: ['png', 'jpg', 'jpeg', 'mp3', 'wav'],
+            name: 'PNG / JPG / WebP / SVG / MP3 / WAV',
+            extensions: ['png', 'jpg', 'jpeg', 'webp', 'svg', 'mp3', 'wav'],
           },
         ],
       });
@@ -786,6 +789,14 @@ async function initialize(): Promise<void> {
           : [];
       });
     },
+  });
+  const autoRigJobService = new AutoRigJobService();
+  removeAutoRigIpcHandlers = registerAutoRigIpcHandlers({
+    getMainWindow: () => mainWindow,
+    autoRigJobService,
+    assetImportService,
+    settleRecoveredSave: (root, saved, baseRevision, openInstanceId) =>
+      autosaveService?.settleRecoveredFormalSave(root, saved, baseRevision, openInstanceId) ?? false,
   });
   const thumbnailCache = new CacheService();
   const thumbnailGenerator = new FFmpegThumbnailGenerator(mediaTools.ffmpegPath);
@@ -1139,6 +1150,7 @@ async function initialize(): Promise<void> {
         projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null),
       thumbnailGenerator,
       libraryAudioProbe: ffmpegAdapter,
+      readLiveSeriesSnapshot: projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null,
       flaInspection: createDesktopFlaInspectionJobs(flaImportService, flaSnapshotSession, flaPartPreviewService,
         flaFrameSequenceService ? {
           store: flaFrameSequenceService,
@@ -1264,6 +1276,8 @@ app.on('will-quit', () => {
   flaFrameSequenceCommitService = null;
   removeFlaGraphicInstanceIpcHandlers?.();
   removeFlaGraphicInstanceIpcHandlers = null;
+  removeAutoRigIpcHandlers?.();
+  removeAutoRigIpcHandlers = null;
   flaGraphicInstanceCommitService = null;
   removeNativeCloseSyncListener?.();
   removeNativeCloseSyncListener = null;

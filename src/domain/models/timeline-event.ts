@@ -2,9 +2,28 @@ import { z } from 'zod';
 import { AnimationCurveSchema, AnimationInterpolationSchema } from './animationCore';
 import { AnimationSourceRangeSchema } from './animationSourceRange';
 import { AnimationPlaybackSchema } from './layer';
-import { CharacterActionEventSchema, CharacterPartAttachmentSchema, CharacterPartAttachmentEventSchema } from './character-performance-event';
+import {
+  CharacterActionBlendModeSchema,
+  CharacterActionChannelMaskSchema,
+  CharacterActionEventSchema,
+  CharacterPartAttachmentSchema,
+  CharacterPartAttachmentEventSchema,
+  CharacterPartOrderEventSchema,
+  type CharacterActionBlendMode,
+  type CharacterActionChannelMask,
+} from './character-performance-event';
 import { CharacterSkinEventSchema } from './characterSkin';
-export { CharacterActionEventSchema, CharacterPartAttachmentSchema, CharacterPartAttachmentEventSchema, CharacterSkinEventSchema };
+export {
+  CharacterActionBlendModeSchema,
+  CharacterActionChannelMaskSchema,
+  CharacterActionEventSchema,
+  CharacterPartAttachmentSchema,
+  CharacterPartAttachmentEventSchema,
+  CharacterPartOrderEventSchema,
+  CharacterSkinEventSchema,
+  type CharacterActionBlendMode,
+  type CharacterActionChannelMask,
+};
 import {
   FiniteNumberSchema,
   IdSchema,
@@ -210,6 +229,7 @@ export const TimelineEventSchema = z.discriminatedUnion('type', [
   ...timelineEventV40Options,
   GraphicPlaybackEventSchema,
   CharacterPartAttachmentEventSchema,
+  CharacterPartOrderEventSchema,
   CharacterSkinEventSchema,
 ]).superRefine(validateRange);
 
@@ -227,5 +247,6 @@ export type GraphicFrameEvent = z.infer<typeof GraphicFrameEventSchema>;
 export type GraphicPlaybackEvent = z.infer<typeof GraphicPlaybackEventSchema>;
 export type CharacterPartAttachment = z.infer<typeof CharacterPartAttachmentSchema>;
 export type CharacterPartAttachmentEvent = z.infer<typeof CharacterPartAttachmentEventSchema>;
+export type CharacterPartOrderEvent = z.infer<typeof CharacterPartOrderEventSchema>;
 export type CharacterSkinEvent = z.infer<typeof CharacterSkinEventSchema>;
 export type TimelineEvent = z.infer<typeof TimelineEventSchema>;

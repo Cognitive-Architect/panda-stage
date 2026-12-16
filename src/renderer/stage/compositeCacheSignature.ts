@@ -140,6 +140,7 @@ export function createStageCompositeCacheSignature({
       assetHeight: part.asset.height,
       sourceUrl: part.sourceUrl,
       flaGraphic: graphicCacheInput(part.flaGraphic),
+      ...(part.bitmapSkin ? { bitmapSkin: meshCacheInput(part.bitmapSkin) } : {}),
       render: part.render,
       imageReady: images.has(part.id),
     })),

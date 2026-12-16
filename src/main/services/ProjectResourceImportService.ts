@@ -105,6 +105,8 @@ export interface ProjectResourceImportOperation {
   baseRevision: number;
   savedRevision: number;
   sourceProjectName: string;
+  sourceProjectId?: string;
+  sourceProjectUpdatedAt?: string;
   continuation?: ProjectResourceImportContinuation;
   importedAssets: Asset[];
   reusedAssetIds: string[];
@@ -226,6 +228,8 @@ export class ProjectResourceImportService {
           '当前项目不能作为导入来源。',
         );
       }
+      // Pin the same canonical directory as series provenance, even through a Windows alias.
+      sourceRoot = realSourceRoot;
     } catch (error) {
       if (error instanceof ProjectResourceImportServiceError) throw error;
       throw this.error(
@@ -586,6 +590,16 @@ export class ProjectResourceImportService {
         '来源选择已过期，请重新选择来源项目。',
       );
     }
+    if ((request.expectedSourceProjectId && request.expectedSourceProjectId !== session.sourceProject.id) ||
+        (request.expectedSourceRoot && !this.pathService.same(request.expectedSourceRoot, session.sourceRoot)) ||
+        (request.expectedSourceUpdatedAt && request.expectedSourceUpdatedAt !== session.sourceProject.updatedAt)) {
+      throw this.error('PROJECT_RESOURCE_SELECTION_STALE', targetRoot,
+        '所选来源令牌与历史表演的来源工程不匹配，请重新定位。');
+    }
+    const provenance = request.expectedSourceProjectId ? {
+      sourceProjectId: session.sourceProject.id,
+      sourceProjectUpdatedAt: session.sourceProject.updatedAt,
+    } : {};
     if (
       request.baseRevision !== session.targetRevision ||
       (request.openInstanceId !== undefined && session.targetOpenInstanceId !== null && request.openInstanceId !== session.targetOpenInstanceId) ||
@@ -858,6 +872,7 @@ export class ProjectResourceImportService {
               baseRevision: request.baseRevision,
               savedRevision: request.baseRevision,
               sourceProjectName: session.sourceProjectName,
+              ...provenance,
               importedAssets: candidate.importedAssets,
               reusedAssetIds: candidate.reusedAssetIds,
               importedAnimations: candidate.importedAnimations,
@@ -919,6 +934,7 @@ export class ProjectResourceImportService {
             baseRevision: request.baseRevision,
             savedRevision,
             sourceProjectName: session.sourceProjectName,
+            ...provenance,
             importedAssets: candidate.importedAssets,
             reusedAssetIds: candidate.reusedAssetIds,
             importedAnimations: candidate.importedAnimations,

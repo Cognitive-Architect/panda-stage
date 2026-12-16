@@ -34,7 +34,7 @@ import { FlaRenderTargetIdSchema, FlaRenderableTargetDirectoryQuerySchema, FlaSt
 import { FlaSoundImportRequestSchema } from './fla-sound-api';
 import { AssetImportErrorSchema, SelectedSourceVersionSchema } from './asset-import-api';
 import { ProjectNameSchema } from './project-api';
-import { SHOT_MIN_DURATION_MS } from '../domain/constants';
+import { CHARACTER_ACTION_SOURCE_MAX_RATE, CHARACTER_ACTION_SOURCE_MIN_RATE, SHOT_MIN_DURATION_MS } from '../domain/constants';
 import { BodyPlacementSchema, CharacterArmChainKindSchema, CharacterArmChainSchema, FacePlacementSchema, CharacterBoneSchema, CharacterFaceGraphicSourceSchema, CharacterPartSchema, CharacterPartTransformSchema, CharacterPartVisualSourceSchema, MouthPoseSetSchema } from '../domain/models/character';
 import { NameSchema } from '../domain/models/common';
 import { AssetKeywordsSchema, AudioAssetUsageSchema, ImageAssetUsageSchema } from '../domain/models/asset';
@@ -59,6 +59,17 @@ import {
   DesktopC02SkinOperationSchema,
   DesktopC02TimelineOperationSchema,
 } from './desktop-automation-c02';
+import {
+  AutoRigApplyOperationSchema,
+  AutoRigEditOperationSchema,
+  AutoRigInspectOperationSchema,
+  AutoRigMeshGenerateOperationSchema,
+  AutoRigPrepareOperationSchema,
+  UniversalMotionBatchParamsSchema,
+  UniversalMotionCaptureParamsSchema,
+  UniversalMotionRetargetApplyParamsSchema,
+  UniversalMotionRetargetPlanParamsSchema,
+} from './desktop-automation-autorig';
 
 export const DESKTOP_AUTOMATION_PROTOCOL = 1 as const;
 export const DESKTOP_AUTOMATION_MAX_REQUEST_BYTES = 64 * 1024;
@@ -209,7 +220,9 @@ const QueryTargetSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('graphic-nodes'), animationId: z.uuid(), frameOrdinal: TimeMsSchema,
     parentPath: GraphicNodePathSchema.optional(), ...QueryPage }),
   z.strictObject({ kind: z.literal('character'), characterId: z.uuid(),
-    section: z.enum(['expressions', 'parts', 'assembly', 'bones', 'actions', 'mouth', 'body-poses', 'arm-chains', 'vector-skins']).optional(), ...QueryPage }),
+    section: z.enum(['expressions', 'parts', 'assembly', 'bones', 'actions', 'mouth', 'body-poses', 'arm-chains', 'vector-skins', 'bitmap-skins']).optional(), ...QueryPage }),
+  z.strictObject({ kind: z.literal('universal-motions'), ...QueryPage }),
+  z.strictObject({ kind: z.literal('bitmap-skin-status'), shotId: z.uuid(), layerId: z.uuid(), timeMs: TimeMsSchema }),
   z.strictObject({ kind: z.literal('character-references'), characterId: z.uuid(), ...QueryPage }),
   z.strictObject({ kind: z.literal('dialogues'), shotId: z.uuid(), ...QueryPage, ...QueryWindow }),
   z.strictObject({ kind: z.literal('audio-clips'), shotId: z.uuid(), ...QueryPage, ...QueryWindow }),
@@ -637,7 +650,20 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('resource.source'), ...Scene, expectedRevision: TimeMsSchema, sourceRoot: ProjectPathSchema,
     includeWholeShots: z.boolean().optional() }),
   z.strictObject({ name: z.literal('resource.preview'), ...ResourceSelection }),
-  z.strictObject({ name: z.literal('resource.apply'), ...ResourceSelection }),
+  z.strictObject({ name: z.literal('resource.apply'), ...ResourceSelection,
+    historicalUse: z.strictObject({ seriesId: z.string().min(1).max(128), resourceRecordId: z.string().min(1).max(128),
+      sourceProjectId: z.uuid(), sourceRoot: ProjectPathSchema, sourceProjectUpdatedAt: z.string().datetime(),
+      placement: z.discriminatedUnion('kind', [
+        z.strictObject({ kind: z.literal('new-shot') }),
+        z.strictObject({ kind: z.literal('segment'), shotId: z.uuid(), startMs: TimeMsSchema }),
+        z.strictObject({ kind: z.literal('motion-preset'), shotId: z.uuid(), layerId: z.uuid(), timeMs: TimeMsSchema }),
+        z.strictObject({ kind: z.literal('recipe'), shotId: z.uuid(), layerId: z.uuid(), startMs: TimeMsSchema,
+          bindings: RecipeShape.bindings }),
+        z.strictObject({ kind: z.literal('character-action'), shotId: z.uuid(), layerId: z.uuid(), startMs: TimeMsSchema,
+          endMs: TimeMsSchema, playbackRate: z.number().min(CHARACTER_ACTION_SOURCE_MIN_RATE).max(CHARACTER_ACTION_SOURCE_MAX_RATE).optional() }).refine(input => input.startMs < input.endMs, 'Choose a positive action interval.'),
+      ]),
+    }).optional(),
+  }).refine(input => !input.historicalUse || input.resources.length === 1, 'Historical application requires exactly one explicit resource.'),
   FormalFlaRasterSelectionSchema.extend({ name: z.literal('fla.raster.import'), ...Scene, expectedRevision: TimeMsSchema }),
   z.strictObject({ name: z.literal('fla.video.import'), ...Scene, expectedRevision: TimeMsSchema,
     jobId: z.uuid(), operationId: z.uuid(), videoName: FlaVideoImportRequestSchema.shape.videoName,
@@ -885,7 +911,8 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     z.strictObject({ kind: z.literal('capture'), name: NameSchema, startMs: TimeMsSchema, endMs: TimeMsSchema,
       partIds: z.array(z.uuid()).min(1), headAnchorPartId: z.uuid().optional() }),
     z.strictObject({ kind: z.literal('place'), actionId: z.uuid(), eventId: z.uuid().optional(), name: NameSchema.optional(),
-      startMs: TimeMsSchema, endMs: TimeMsSchema }),
+      startMs: TimeMsSchema, endMs: TimeMsSchema,
+      playbackRate: z.number().min(CHARACTER_ACTION_SOURCE_MIN_RATE).max(CHARACTER_ACTION_SOURCE_MAX_RATE).optional() }),
     z.strictObject({ kind: z.literal('remove'), eventId: z.uuid() }),
   ]) }),
   z.strictObject({ name: z.literal('action.source.edit'), ...GuardedScene, layerId: z.uuid(), eventId: z.uuid(), expectedActionId: z.uuid(),
@@ -952,6 +979,32 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('c02.timeline'), ...Scene, expectedRevision: TimeMsSchema, operation: DesktopC02TimelineOperationSchema }),
   z.strictObject({ name: z.literal('c02.controller'), ...Scene, expectedRevision: TimeMsSchema, operation: DesktopC02ControllerOperationSchema }),
   z.strictObject({ name: z.literal('c02.skin'), ...Scene, expectedRevision: TimeMsSchema, operation: DesktopC02SkinOperationSchema }),
+
+  // Project AutoRig (V1–V5): Unified AutoRig & Universal Motion Retargeting commands.
+  z.strictObject({ name: z.literal('character.autorig.prepare'), ...Scene, operation: AutoRigPrepareOperationSchema }),
+  z.strictObject({ name: z.literal('character.autorig.inspect'), ...Scene, operation: AutoRigInspectOperationSchema }),
+  z.strictObject({ name: z.literal('character.autorig.edit'), ...Scene, expectedRevision: TimeMsSchema, operation: AutoRigEditOperationSchema }),
+  z.strictObject({ name: z.literal('character.autorig.apply'), ...Scene, expectedRevision: TimeMsSchema, operation: AutoRigApplyOperationSchema }),
+  z.strictObject({ name: z.literal('character.skin.mesh.generate'), ...Scene, expectedRevision: TimeMsSchema, ...AutoRigMeshGenerateOperationSchema.shape }),
+  z.strictObject({ name: z.literal('motion.universal.list'), ...Scene }),
+  z.strictObject({
+    name: z.literal('motion.universal.capture'),
+    ...Scene,
+    expectedRevision: TimeMsSchema,
+    nameValue: UniversalMotionCaptureParamsSchema.shape.name,
+    category: UniversalMotionCaptureParamsSchema.shape.category,
+    sourceCharacterId: UniversalMotionCaptureParamsSchema.shape.sourceCharacterId,
+    sourceActionId: UniversalMotionCaptureParamsSchema.shape.sourceActionId,
+    shotId: UniversalMotionCaptureParamsSchema.shape.shotId,
+    layerId: UniversalMotionCaptureParamsSchema.shape.layerId,
+    startMs: UniversalMotionCaptureParamsSchema.shape.startMs,
+    endMs: UniversalMotionCaptureParamsSchema.shape.endMs,
+    defaultRootMotionMode: UniversalMotionCaptureParamsSchema.shape.defaultRootMotionMode,
+  }),
+  z.strictObject({ name: z.literal('motion.universal.retarget.plan'), ...Scene, ...UniversalMotionRetargetPlanParamsSchema.shape }),
+  z.strictObject({ name: z.literal('motion.universal.retarget.apply'), ...Scene, expectedRevision: TimeMsSchema, ...UniversalMotionRetargetApplyParamsSchema.shape }),
+  z.strictObject({ name: z.literal('motion.universal.batch'), ...Scene, expectedRevision: TimeMsSchema, ...UniversalMotionBatchParamsSchema.shape }),
+  z.strictObject({ name: z.literal('motion.universal.delete'), ...Scene, expectedRevision: TimeMsSchema, universalMotionId: z.uuid() }),
 ]);
 const ExportRequestShape = { ...Scene, expectedRevision: TimeMsSchema, jobId: z.uuid(), outputPath: ProjectPathSchema,
   cameraMode: ExportPreparationCameraModeSchema.optional() };
@@ -967,7 +1020,7 @@ export const DesktopExportCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('job.cancel'), jobId: z.uuid() }),
 ]);
 export type DesktopExportCommand = z.infer<typeof DesktopExportCommandSchema>;
-const LibraryExtensions = z.array(z.enum(['png', 'jpg', 'jpeg', 'wav', 'mp3', 'fla'])).min(1).max(6);
+const LibraryExtensions = z.array(z.enum(['png', 'jpg', 'jpeg', 'webp', 'svg', 'wav', 'mp3', 'fla'])).min(1).max(8);
 const LibrarySearchPhrase = z.string().trim().max(260);
 export const DesktopLibraryCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('library.search'), roots: z.array(ProjectPathSchema).min(1).max(16),

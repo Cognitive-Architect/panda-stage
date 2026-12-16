@@ -160,6 +160,17 @@ describe('IPC channel registry', () => {
       'desktop-automation:request',
       'desktop-automation:response',
       'desktop-automation:import',
+      'autorig:runtime-status',
+      'autorig:prepare-image',
+      'autorig:start-image-job',
+      'autorig:retry-job',
+      'autorig:edit-draft',
+      'autorig:inspect-draft',
+      'autorig:apply-image',
+      'autorig:materialize-split',
+      'autorig:replace-split-part',
+      'autorig:generate-bitmap-skin',
+      'autorig:job-cancel',
     ]);
   });
 });

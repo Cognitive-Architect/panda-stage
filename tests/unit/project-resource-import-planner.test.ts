@@ -20,6 +20,7 @@ import {
   type ImageAsset,
   type Project,
 } from '../../src/domain';
+import { collectEffectiveImportScope } from '../../src/domain/services/ProjectResourceImportPlanner';
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { commitCrossProjectResourceImport } from '../../src/renderer/features/assets/projectResourceImportFlow';
 
@@ -464,6 +465,61 @@ describe('ProjectResourceImportPlanner', () => {
         src.propAssetId,
       ]),
     );
+  });
+
+  it('R034: transfers and remaps a replaced part’s original image when only its character is selected', () => {
+    const { project, characterId, bitmapAssetId } = createGraphicSourceProject();
+    const original = makeImageAsset({ id: randomUUID(), name: 'Original', sha256: SHA_D });
+    const role = project.characters[0]!;
+    if (role.mode !== 'adaptive-parts') throw new Error('Expected parts fixture');
+    const crop = { x: 0, y: 0, width: 128, height: 128 };
+    const imageMapping = { sourceWidth: 128, sourceHeight: 128, crop, exportScale: 1 };
+    const restTransform = role.parts[0]!.restTransform;
+    const part = {
+      partId: randomUUID(), source: { kind: 'manual', sourceId: 'original-test' },
+      drawOrder: 2, visible: true, assetId: bitmapAssetId, imageMapping, restTransform,
+      autoRigBaseline: {
+        crop, restTransform, originalCrop: crop, originalRestTransform: restTransform,
+        originalAssetId: original.id, originalImageMapping: imageMapping,
+      },
+    };
+    const sourceProject = ProjectSchema.parse({
+      ...project, assets: [...project.assets, original],
+      characters: [{ ...role, parts: [...role.parts, part] }],
+    });
+    const selections = [{ kind: 'character' as const, id: characterId }];
+    const closure = collectProjectResourceClosure(sourceProject, selections);
+    expect(closure.issues).toEqual([]);
+    const scope = collectEffectiveImportScope(sourceProject, selections, closure);
+    const plannedAssets = scope.assetsToTransfer.map((asset, index) => ({
+      sourceAsset: asset, targetId: randomUUID(), reused: false, sha256: asset.sha256,
+      targetRelativePath: `assets/copied-${index}${asset.mimeType === 'image/svg+xml' ? '.svg' : '.png'}`,
+    }));
+    const copies = plannedAssets.filter((a) => a.sourceAsset.id === original.id);
+    expect(copies).toHaveLength(1);
+    const candidate = buildImportedProjectCandidate({
+      sourceProject, targetProject: makeBaseProject(), closure, plannedAssets, selections,
+      createId: randomUUID, updatedAtIso: '2026-11-27T01:00:00.000Z',
+    });
+    const imported = ProjectSchema.parse(candidate.project).characters[0]!;
+    if (imported.mode !== 'adaptive-parts') throw new Error('Expected imported parts');
+    const copied = imported.parts.find((p) => p.source.sourceId === part.source.sourceId);
+    expect(copied?.autoRigBaseline).toEqual({ ...part.autoRigBaseline, originalAssetId: copies[0]!.targetId });
+    expect(copied?.assetId).not.toBe(copies[0]!.targetId);
+    const withoutOriginal = { ...sourceProject, assets: project.assets };
+    const missing = collectProjectResourceClosure(withoutOriginal, selections);
+    expect(missing.issues).toEqual([]);
+    expect(missing.assetIds).not.toContain(original.id);
+    const degraded = buildImportedProjectCandidate({
+      sourceProject: withoutOriginal, targetProject: makeBaseProject(), closure: missing,
+      plannedAssets: plannedAssets.filter((a) => a.sourceAsset.id !== original.id), selections,
+      createId: randomUUID, updatedAtIso: '2026-11-27T01:00:00.000Z',
+    });
+    const retained = ProjectSchema.parse(degraded.project).characters[0]!;
+    if (retained.mode !== 'adaptive-parts') throw new Error('Expected imported parts');
+    const current = retained.parts.find((p) => p.source.sourceId === part.source.sourceId);
+    expect(current?.assetId).toBe(degraded.assetIdMap.get(bitmapAssetId));
+    expect(current?.autoRigBaseline?.originalAssetId).toBeUndefined();
   });
 
   it('performs two-phase project-level ID remapping while preserving local node/source identities and conflict-safe naming', () => {

@@ -99,6 +99,9 @@ export async function commitCrossProjectResourceImport(options: {
   reuseIdenticalAssets: boolean;
   reuseDefinitions?: readonly ProjectResourceImportReuseChoice[];
   continueSource?: boolean;
+  expectedSourceProjectId?: string;
+  expectedSourceRoot?: string;
+  expectedSourceUpdatedAt?: string;
   api?: ProjectResourceImportApi;
   store?: EditorProjectStore;
 }): Promise<CrossProjectResourceImportCommitResult> {
@@ -130,6 +133,9 @@ export async function commitCrossProjectResourceImport(options: {
       openInstanceId,
       sourceToken: options.sourceToken,
       ...(options.continueSource ? { continueSource: true } : {}),
+      ...(options.expectedSourceProjectId ? { expectedSourceProjectId: options.expectedSourceProjectId } : {}),
+      ...(options.expectedSourceRoot ? { expectedSourceRoot: options.expectedSourceRoot } : {}),
+      ...(options.expectedSourceUpdatedAt ? { expectedSourceUpdatedAt: options.expectedSourceUpdatedAt } : {}),
       resources: [...options.resources],
       reuseIdenticalAssets: options.reuseIdenticalAssets,
       ...(options.reuseDefinitions && options.reuseDefinitions.length > 0

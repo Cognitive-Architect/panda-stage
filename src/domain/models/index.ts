@@ -2,7 +2,9 @@ export * from './asset';
 export * from './animation';
 export * from './audio';
 export * from './character';
+export * from './characterBitmapSkin';
 export * from './characterController';
+export * from './universalMotion';
 export {
   CharacterSemanticSlotRoleSchema,
   CharacterStructureMappingSchema,
