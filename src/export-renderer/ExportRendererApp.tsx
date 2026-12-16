@@ -14,6 +14,7 @@ import type {
 } from '../shared/export-types';
 import {
   EXPORT_DRAW_MODE_QUERY_PARAM,
+  EXPORT_DIRTY_RECTS_QUERY_PARAM,
   EXPORT_DIRECT_TARGET_QUERY_PARAM,
   EXPORT_FRAME_TIMING_QUERY_PARAM,
   parseExportDrawMode,
@@ -48,9 +49,9 @@ import { storeExportVideoFrame, touchExportVideoFrame } from '../shared/export-v
 const exportStageDrawMode = parseExportDrawMode(
   new URLSearchParams(window.location.search).get(EXPORT_DRAW_MODE_QUERY_PARAM),
 ) ?? 'legacy-raf';
-// This renderer seam is intentionally opt-in until real Chrome/Windows
-// visual parity is measured. Production launch does not set this parameter.
-const exportDirtyRects = new URLSearchParams(window.location.search).get('pandaStageDirtyRects') === 'true';
+// Compare on the formal path without making unverified installed Windows
+// behavior the default.
+const exportDirtyRects = new URLSearchParams(window.location.search).get(EXPORT_DIRTY_RECTS_QUERY_PARAM) === 'true';
 const exportFrameTimingEnabled =
   new URLSearchParams(window.location.search).get(
     EXPORT_FRAME_TIMING_QUERY_PARAM,

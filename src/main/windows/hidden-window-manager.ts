@@ -18,6 +18,7 @@ import {
 } from '../../shared/export-types';
 import {
   EXPORT_DRAW_MODE_QUERY_PARAM,
+  EXPORT_DIRTY_RECTS_QUERY_PARAM,
   EXPORT_DIRECT_TARGET_QUERY_PARAM,
   EXPORT_FRAME_TIMING_QUERY_PARAM,
   resolveFormalExportDrawMode,
@@ -44,6 +45,7 @@ interface PendingRequest<TRequest, TResponse> {
 export class HiddenWindowManager {
   readonly supportsRawRgba = true;
   readonly directTargetOutput = process.env.PANDA_STAGE_EXPORT_DIRECT_TARGET === '1';
+  private readonly dirtyRects = process.env.PANDA_STAGE_EXPORT_DIRTY_RECTS === '1';
   private readonly frameTiming: boolean;
   private nextFormalDrawMode: ExportDrawMode;
   private nextFormalPngMode: ExportPngMode;
@@ -109,7 +111,7 @@ export class HiddenWindowManager {
   get visualCacheIdentity(): string {
     const draw = this.jobModeLock?.drawMode ?? this.nextFormalDrawMode;
     const png = this.jobModeLock?.pngMode ?? this.nextFormalPngMode;
-    return draw + ':' + png;
+    return draw + ':' + png + (this.dirtyRects ? ':dirty-rects' : '');
   }
 
   async prepareJob(kind: 'probe' | 'formal' = 'probe'): Promise<void> {
@@ -202,6 +204,7 @@ export class HiddenWindowManager {
         hiddenUrl.searchParams.set(EXPORT_DRAW_MODE_QUERY_PARAM, drawMode);
         hiddenUrl.searchParams.set(EXPORT_PNG_MODE_QUERY_PARAM, pngMode);
         if (this.directTargetOutput) hiddenUrl.searchParams.set(EXPORT_DIRECT_TARGET_QUERY_PARAM, '1');
+        if (this.dirtyRects) hiddenUrl.searchParams.set(EXPORT_DIRTY_RECTS_QUERY_PARAM, 'true');
         if (this.frameTiming) {
           hiddenUrl.searchParams.set(EXPORT_FRAME_TIMING_QUERY_PARAM, 'true');
         }
@@ -211,6 +214,7 @@ export class HiddenWindowManager {
           [EXPORT_DRAW_MODE_QUERY_PARAM]: drawMode,
           [EXPORT_PNG_MODE_QUERY_PARAM]: pngMode,
           ...(this.directTargetOutput ? { [EXPORT_DIRECT_TARGET_QUERY_PARAM]: '1' } : {}),
+          ...(this.dirtyRects ? { [EXPORT_DIRTY_RECTS_QUERY_PARAM]: 'true' } : {}),
           ...(this.frameTiming
             ? { [EXPORT_FRAME_TIMING_QUERY_PARAM]: 'true' }
             : {}),
