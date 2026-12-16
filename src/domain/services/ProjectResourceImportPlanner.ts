@@ -657,6 +657,10 @@ function collectResourceClosure(
       return;
     }
     collectedCharacters.set(character.id, character);
+    // A standalone Character is also an offline package, not only its default outfit.
+    if (character.mode !== 'composite') for (const skin of character.skins ?? []) {
+      for (const assetId of layerAppearanceAssetIds(skin)) collectAsset(assetId, 'image', `${charLabel}的皮肤“${skin.name}”`);
+    }
     if (!visited.has(`voiceProfile:${voiceProfile.id}`)) {
       visited.add(`voiceProfile:${voiceProfile.id}`);
       collectedVoiceProfiles.set(voiceProfile.id, voiceProfile);
@@ -1191,6 +1195,9 @@ function collectCharacterDirectAssetIds(
   character: Character,
   out: Set<string>,
 ): void {
+  if (character.mode !== 'composite') for (const skin of character.skins ?? []) {
+    for (const assetId of layerAppearanceAssetIds(skin)) out.add(assetId);
+  }
   for (const pose of character.mouthPoseSet?.poses ?? []) {
     if (pose.source.kind === 'image') out.add(pose.source.assetId);
   }
@@ -2577,6 +2584,8 @@ export function buildImportedProjectCandidate(options: {
         name: targetName,
         defaultVoiceProfileId: targetVoiceProfileId,
         parts,
+        ...(character.semanticSlotRoles ? { semanticSlotRoles: Object.fromEntries(Object.entries(character.semanticSlotRoles)
+          .map(([id, role]) => [remapPartId(id), role])) } : {}),
         ...(character.faceBinding
           ? {
               faceBinding: {
@@ -2630,10 +2639,10 @@ export function buildImportedProjectCandidate(options: {
         ...(universalMotionMappings && universalMotionMappings.length > 0
           ? { universalMotionMappings }
           : { universalMotionMappings: undefined }),
+        ...(character.skins ? { skins: remapRetainedSkins(character, remapPartId,
+          id => characterExpressionIdMaps.get(character.id)?.get(id) ?? id,
+          id => characterMouthPoseIdMaps.get(character.id)?.get(id) ?? id) } : {}),
         ...(retainedOwners.has(character.id) ? {
-          ...(character.skins ? { skins: remapRetainedSkins(character, remapPartId,
-            id => characterExpressionIdMaps.get(character.id)?.get(id) ?? id,
-            id => characterMouthPoseIdMaps.get(character.id)?.get(id) ?? id) } : {}),
           ...(character.controllers ? { controllers: character.controllers.map(controller => ({
             ...controller, samples: controller.samples.map(sample => ({
               ...sample,
@@ -2759,7 +2768,7 @@ export function buildImportedProjectCandidate(options: {
     return {
       ...character,
       ...common,
-      ...(retainedOwners.has(character.id) && character.skins ? {
+      ...(character.skins ? {
         skins: remapRetainedSkins(character, unusedPartRemapper, id => expressionIdMap.get(id) ?? id,
           id => mouthPoseIdMap.get(id) ?? id),
       } : {}),

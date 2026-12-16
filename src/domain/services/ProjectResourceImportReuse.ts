@@ -928,6 +928,12 @@ function evaluateCharacterCompatibility(options: {
       reason: '角色结构模式已变化，将复制为独立定义。',
     };
   }
+  // Existing definition reuse proves only the default visual; never discard
+  // named wardrobe variants on the assumption that those assets also match.
+  if (sourceChar.mode !== 'composite' && targetChar.mode !== 'composite' &&
+      (sourceChar.skins?.length || targetChar.skins?.length)) {
+    return { ok: false, code: 'SOURCE_OR_DEPENDENCY_CHANGED', reason: '请复制完整的具名皮肤，避免覆盖目标角色的本地外观。' };
+  }
   if (
     targetChar.importProvenance?.importedName !== undefined &&
     targetChar.name !== targetChar.importProvenance.importedName

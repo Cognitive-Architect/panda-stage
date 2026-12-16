@@ -438,6 +438,12 @@ export class ProjectService {
     });
   }
 
+  /** Read a saved snapshot and its media under the same per-Project lock, without opening an editor session. */
+  async withSavedSnapshot<T>(rawProjectRoot: string, read: (document: ProjectDocument) => Promise<T>): Promise<T> {
+    const projectRoot = this.resolveProjectRoot(rawProjectRoot);
+    return this.coordinator.runExclusive(projectRoot, async () => read(await this.openReadOnly(projectRoot)));
+  }
+
   async transact<T>(
     rawProjectRoot: string,
     operation: (transaction: ProjectTransaction) => Promise<T>,
