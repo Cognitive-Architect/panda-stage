@@ -83,6 +83,17 @@ export class EncodedExportCheckpoint {
       if (!staged.isFile() || staged.isSymbolicLink() ||
           (mode === 'link' && (staged.ino !== original.ino || staged.dev !== original.dev)) ||
           staged.size !== parsed.size || await digestFile(destination, signal) !== parsed.digest) return false;
+      if (independent) {
+        // On Windows copyFile preserves the cache's mtime. Only stamp a new
+        // delivery, never a private hard link or the original cached track.
+        const delivery = await open(destination, 'r+');
+        try {
+          const live = await delivery.stat();
+          if (live.dev !== staged.dev || live.ino !== staged.ino) return false;
+          const now = new Date();
+          await delivery.utimes(now, now);
+        } finally { await delivery.close(); }
+      }
       ownsDestination = false;
       // A verified hit keeps a frequently used segment warm. Never refresh on
       // an estimate or touch a different file that raced the marker read.

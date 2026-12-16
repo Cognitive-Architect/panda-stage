@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, rm, symlink, utimes, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, expect, it } from 'vitest';
@@ -72,11 +72,14 @@ it('keeps published files independent of private cache bytes in both directions'
   await mkdir(root);
   const entry = new EncodedExportCheckpoint(root, 'delivered');
   const { signal } = new AbortController();
+  const old = new Date('2020-01-01T00:00:00Z');
+  await utimes(source, old, old);
   await entry.retain(source, signal, true);
   await writeFile(source, 'edited original');
   const copy = path.join(dir, 'copy.mp4');
   expect(await entry.restore(copy, signal, true)).toBe(true);
   expect(await readFile(copy, 'utf8')).toBe('film');
+  expect((await stat(copy)).mtimeMs).toBeGreaterThan(old.getTime());
   await writeFile(copy, 'edited copy');
   const last = path.join(dir, 'last.mp4');
   expect(await entry.restore(last, signal, true)).toBe(true);
