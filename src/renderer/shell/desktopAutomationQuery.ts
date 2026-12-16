@@ -46,6 +46,13 @@ function incrementalProductionContext(input: {
   const base = previous?.scope === input.scope && previous.revision <= input.revision
     && now - previous.at < CONTEXT_PAGE_TTL_MS ? previous : undefined;
   const encoded = Object.fromEntries(Object.entries(input.sections).map(([key, page]) => [key, JSON.stringify(page)]));
+  // Re-reading the exact same bounded page must not spend another cache slot.
+  // This lets a live sparse subscriber keep an acknowledged base during idle polls.
+  if (base?.revision === input.revision && Object.keys(encoded).length === Object.keys(base.sections).length &&
+      Object.keys(encoded).every(key => encoded[key] === base.sections[key])) {
+    return { contextMode: 'delta', contextToken: input.since, baseRevision: base.revision,
+      baseContextToken: input.since, sections: {} };
+  }
   let contextToken: string | null = null;
   if (input.scope.length + Object.values(encoded).reduce((sum, page) => sum + page.length, 0) <= MAX_CONTEXT_PAGE_CHARS) {
     for (const [id, page] of productionContextPages) {

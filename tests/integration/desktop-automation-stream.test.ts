@@ -458,3 +458,54 @@ it('ACKs only an actually captured projection, reports versioned updates and sto
     await rm(dir, { force: true, recursive: true });
   }
 }, 10_000);
+
+it('streams opt-in scoped projection deltas and safely reseeds when the base was evicted', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-stream-delta-'));
+  const project = buildProject();
+  editorProjectStore.open(path.join(dir, 'episode.pandastage'), project);
+  const wire = await openWire(dir, request => executeDesktopAutomation(request, () => false));
+  const client = startClient(wire.file);
+  try {
+    const identity = { sessionId: wire.sessionId, projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+    const revision = editorProjectStore.getSnapshot()!.revision;
+    const projection = { name: 'query', snapshot: { ...identity, revision },
+      target: { kind: 'production-context', sections: { shots: { limit: 1 }, characters: { limit: 1 } } } };
+    const { id, result } = await client.send({ name: 'watch', projection, delivery: 'delta', intervalMs: 500, timeoutMs: 4000 });
+    expect(result).toMatchObject({ ok: true, data: { initial: { revision, contextMode: 'snapshot', contextToken: expect.any(String),
+      sections: { shots: expect.any(Object), characters: expect.any(Object) } } } });
+    const base = result.data.initial.contextToken;
+    // An unchanged read neither advances the chain nor evicts its own live base.
+    expect((await client.send({ ...projection, target: { ...projection.target, incremental: { since: base } } })).result.data)
+      .toMatchObject({ contextMode: 'delta', contextToken: base, baseContextToken: base, baseRevision: revision, sections: {} });
+    const rename = (name: string) => editorProjectStore.editProject(value => ({ ...value,
+      shots: value.shots.map(shot => shot.id === IDS.shot ? { ...shot, name } : shot),
+    }), 'Rename');
+    rename('Delta 1');
+    const update = await client.event();
+    expect(update).toMatchObject({ id, event: 'projection', state: 'updated', result: { data: {
+      revision: revision + 1, contextMode: 'delta', contextToken: expect.any(String), baseContextToken: base, baseRevision: revision,
+      sections: { shots: { items: [expect.objectContaining({ name: 'Delta 1' })] } },
+    } } });
+    expect(Object.keys(update.result.data.sections)).toEqual(['shots']);
+
+    for (let offset = 0; offset < 8; offset++) {
+      expect((await client.send({ name: 'query', snapshot: identity, target: { kind: 'production-context',
+        sections: { shots: { offset, limit: 2 } }, incremental: {} } })).result.ok).toBe(true);
+    }
+    rename('After eviction');
+    const reset = await client.event();
+    expect(reset).toMatchObject({ id, event: 'projection', state: 'updated', result: { data: {
+      revision: revision + 2, contextMode: 'snapshot', contextToken: expect.any(String),
+      sections: { shots: { items: [expect.objectContaining({ name: 'After eviction' })] }, characters: expect.any(Object) },
+    } } });
+    rename('Delta 2');
+    expect(await client.event()).toMatchObject({ id, state: 'updated', result: { data: {
+      revision: revision + 3, contextMode: 'delta', baseContextToken: reset.result.data.contextToken,
+    } } });
+  } finally {
+    client.stop();
+    wire.stop();
+    editorProjectStore.clear();
+    await rm(dir, { force: true, recursive: true });
+  }
+});
