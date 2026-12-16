@@ -844,6 +844,12 @@ export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerforman
         if (baseRow && row.recipeId && row.motionKeys?.length) {
           const layer = current.layers.find(item => item.id === targetLayer)!;
           if (!currentLine) throw new Error('配方关键帧精修需要已确认的关键帧归属。');
+          if (scope) {
+            const owners = new Set(baseRow.anchors?.map(anchor => anchor.id));
+            const currentKeys = rootKeys(layer).filter(({ key }) => key.dialogueAnchorId && owners.has(key.dialogueAnchorId));
+            if (currentKeys.some(({ key, property }) => !within(key.timeMs, key.timeMs) || !includesProperty(property)))
+              throw new Error('旧关键帧超出授权时段或属性，保留原表演。');
+          }
           if (scope && (!row.motionKeys.every(key => within(key.timeMs + delta, key.timeMs + delta) &&
             key.properties.every(includesProperty)) || !within(row.startMs == null ? undefined : row.startMs + delta,
               row.endMs == null ? undefined : row.endMs + delta)))

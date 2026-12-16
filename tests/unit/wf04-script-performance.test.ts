@@ -322,6 +322,13 @@ describe('WF-04 shared script & performance planner and applier', () => {
     const sample = (project: Project) => evaluateExportShotAtTime(project, project.shots[0]!, 417).layers
       .find(item => item.id === before.layers[0]!.id);
     expect(sample(planned.project)).not.toEqual(sample(live));
+    if (!mixed) {
+      const scoped = planGenesisScriptUpdate(live, fresh, { ...request, scope: { window: { startMs: 500, endMs: 2600 } } });
+      expect(scoped.rows.find(row => row.kind === 'performance')).toMatchObject({ status: 'conflict',
+        details: [expect.stringContaining('旧关键帧')] });
+      expect(scoped.project.shots[0]!.layers[0]!.shotMotion).toEqual(before.layers[0]!.shotMotion);
+      expect(sample(scoped.project)).toEqual(sample(live));
+    }
     const layer = before.layers[0]!;
     const manual = ProjectSchema.parse({ ...live, shots: [{ ...before, layers: before.layers.map(item => item.id !== layer.id ? item : {
       ...item, shotMotion: { ...layer.shotMotion!, tracks: [...layer.shotMotion!.tracks, {

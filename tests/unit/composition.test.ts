@@ -74,6 +74,29 @@ it('starts with a transparent separate stage, edits the same definition through 
   expect(store.getSnapshot()!.project.compositions?.[0]?.content.layers[0]?.x).toBe(786);
 });
 
+it('keeps a formal composition edit when an unchanged temporary editing shot exists', async () => {
+  const { setAdjustmentLayer } = await import('../../src/domain/services/AdjustmentLayerService');
+  const project = buildProject();
+  const seed = sealComposition(project, IDS.shot, { name: '可编辑合成', layerIds: [IDS.layerAsset] });
+  const store = new EditorProjectStore();
+  store.open('D:/sandbox-formal-composition', seed.project);
+  const editShotId = store.enterComposition(seed.definition.id);
+  const original = store.getSnapshot()!.project;
+  store.editProject(view => {
+    const next = setAdjustmentLayer(view, seed.definition.content.id, {
+      title: '正式效果', adjustment: { enabled: true, scope: { kind: 'objects', layerIds: [IDS.layerAsset] } },
+    });
+    return next.project;
+  }, 'Formal adjustment');
+  const saved = store.getSnapshot()!.project;
+  expect(saved.compositions![0]!.content.layers.some(layer => layer.name === '正式效果')).toBe(true);
+  expect(store.getEditingSnapshot()!.project.shots.find(shot => shot.id === editShotId)?.layers.some(layer => layer.name === '正式效果')).toBe(true);
+  expect(ProjectSchema.parse(JSON.parse(JSON.stringify(saved))).compositions).toEqual(saved.compositions);
+  expect(store.history.getSnapshot().undoCount).toBe(1);
+  expect(store.undo()).toBe(true);
+  expect(store.getSnapshot()?.project).toEqual(original);
+});
+
 it('uses the normal Animator edit path inside a stable composition and restores the outer selection', async () => {
   const [{ executeDesktopAutomation }, { editorProjectStore }, { shotStore }, { selectionStore }, { DesktopAutomationRendererRequestSchema }] =
     await Promise.all([import('../../src/renderer/shell/desktopAutomationCommands'),

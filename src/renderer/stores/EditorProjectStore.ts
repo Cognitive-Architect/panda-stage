@@ -188,11 +188,20 @@ export class EditorProjectStore {
     const content = scope && view.shots.find(shot => shot.id === scope.editShotId);
     const definition = scope && current.compositions?.find(item => item.id === scope.definitionId);
     if (!content || !definition) return view;
-    const updatedAt = view.updatedAt;
-    return { ...view, shots: view.shots.filter(shot => shot.id !== scope.editShotId),
-      compositions: view.compositions?.map(item => item.id === definition.id
-        ? { ...item, updatedAt, content: { ...content, id: definition.content.id } } : item),
-    };
+    const formal = view.compositions?.find(item => item.id === definition.id);
+    const unwrapped = { ...view, shots: view.shots.filter(shot => shot.id !== scope.editShotId) };
+    const edited = { ...content, id: definition.content.id };
+    const serialized = JSON.stringify(edited);
+    // A formal command can modify the definition while the temporary editor
+    // shot is still present. An unchanged projection must never replace it.
+    if (serialized === JSON.stringify(definition.content)) return unwrapped;
+    if (!formal) throw new Error('合成已被移除，未保存临时镜头的修改。');
+    if (formal.content !== definition.content && JSON.stringify(formal.content) !== JSON.stringify(definition.content)) {
+      if (JSON.stringify(formal.content) === serialized) return unwrapped;
+      throw new Error('同一操作同时更改了正式合成与临时镜头，未覆盖任何修改。');
+    }
+    return { ...unwrapped, compositions: view.compositions?.map(item => item.id === definition.id
+      ? { ...item, updatedAt: view.updatedAt, content: edited } : item) };
   }
 
   /** Read the last acknowledged save from this store's existing saved baseline. */

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { DialogueService, ProjectSchema, evaluateShotAtTime, mapProjectTime } from '../../src/domain';
+import { DialogueService, ProjectSchema, ShotService, evaluateShotAtTime, mapProjectTime } from '../../src/domain';
 import { editorialClock, editorialView } from '../../src/domain/selectors/editorialClock';
 import { editorialAudioForSpan } from '../../src/domain/selectors/editorialAudio';
 import { saveEditorialSequence } from '../../src/domain/services/EditorialSequenceService';
@@ -67,6 +67,44 @@ describe('formal Shot split surgery', () => {
     expect(merged.issues).toEqual([]);
     expect(merged.project.shots).toEqual(project.shots);
     expect(merged.project.editorialSequences).toEqual(project.editorialSequences);
+  });
+
+  it('retains an independently retimed right reference when restoring the original shot', () => {
+    const original = seed();
+    const split = planShotSplit(original, IDS.shot, cut, receipt);
+    const edit = split.project.editorialSequences!.find(sequence => sequence.id === seq)!;
+    const [first, second] = edit.occurrences;
+    const changed = saveEditorialSequence(split.project, { ...edit, occurrences: edit.occurrences.map(row =>
+      row.id === second!.id ? { ...row, rate: 2, reverse: true, dialogueOffsetMs: 60 } : row) });
+    const before = editorialClock(editorialView(changed, seq)).durationMs;
+    const merged = planShotMerge(ProjectSchema.parse(JSON.parse(JSON.stringify(changed))), receipt);
+    expect(merged.issues).toEqual([]);
+    expect(merged.project.shots).toEqual(original.shots);
+    expect(editorialClock(editorialView(merged.project, seq)).durationMs).toBe(before);
+    expect(merged.project.editorialSequences!.find(sequence => sequence.id === seq)?.occurrences.slice(0, 2)).toMatchObject([
+      { id: first!.id, shotId: IDS.shot, sourceInMs: 1000, sourceOutMs: 1500 },
+      { id: second!.id, shotId: IDS.shot, sourceInMs: 1500, sourceOutMs: 2100, rate: 2, reverse: true, dialogueOffsetMs: 60 },
+    ]);
+  });
+
+  it('assigns split markers on the actual clock after a faster earlier occurrence', () => {
+    const source = seed();
+    const withLeadingShot = new ShotService().create(source, { name: '快速前镜', durationMs: 4000 });
+    const leading = withLeadingShot.shots.at(-1)!;
+    const ref = uuid('31'), rapid = uuid('30');
+    const markers = [3499, 3500, 3501].map((timeMs, i) => ({ id: uuid(String(32 + i)),
+      label: String(timeMs), timeMs, occurrenceId: ref }));
+    const sequenceId = uuid('29');
+    const timed = saveEditorialSequence(withLeadingShot, { id: sequenceId, name: '实际剪辑时钟',
+      occurrences: [{ id: rapid, shotId: leading.id, sourceInMs: 0, sourceOutMs: 4000, rate: 2 },
+        { id: ref, shotId: IDS.shot, sourceInMs: 0, sourceOutMs: 3000 }], markers });
+    const split = planShotSplit(timed, IDS.shot, cut, receipt);
+    expect(split.issues).toEqual([]);
+    const sequence = split.project.editorialSequences!.find(row => row.id === sequenceId)!;
+    expect(sequence.markers?.map(row => [row.timeMs, row.occurrenceId])).toEqual([
+      [3499, ref], [3500, sequence.occurrences[2]!.id], [3501, sequence.occurrences[2]!.id],
+    ]);
+    expect(editorialClock(editorialView(split.project, sequenceId)).durationMs).toBe(5000);
   });
 
   it('does not overwrite hand edits after split or attempt to cut an unsupported action', () => {

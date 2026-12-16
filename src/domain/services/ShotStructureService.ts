@@ -9,6 +9,7 @@ import { ShotSchema, type Shot } from '../models/shot';
 import { assertShotEditable } from '../models/shotFinal';
 import type { ShotCameraKey } from '../models/shotCamera';
 import type { TimelineEvent } from '../models/timeline-event';
+import { editorialTimeForSource, placeEditorialOccurrences } from '../selectors/editorialTiming';
 import { evaluateManualCamera } from '../shot-camera';
 import { ShotService } from './ShotService';
 import { sequencesReferencingShot } from './EditorialSequenceService';
@@ -177,17 +178,19 @@ export function planShotSplit(project: Project, shotId: string, cutMs: number, o
       splitPairs.push({ sequenceId: sequence.id, leftReferenceId: row.id, rightReferenceId: rightId });
       return [{ ...row, sourceOutMs: cutMs }, { ...rebind, id: rightId }];
     });
-    let cursor = 0;
-    const crossingAt = new Map<string, number>();
-    for (const row of sequence.occurrences) {
-      if (identities.has(row.id)) crossingAt.set(row.id, cursor + cutMs - row.sourceInMs);
-      cursor += row.sourceOutMs - row.sourceInMs;
-    }
+    const before = placeEditorialOccurrences(sequence.occurrences);
+    const after = placeEditorialOccurrences(occurrences);
+    if (before.at(-1)?.endMs !== after.at(-1)?.endMs)
+      issues.push(`作品“${sequence.name}”的转场与切点相互影响。请先保留副本或改用不改变过渡范围的切点。`);
+    const crossingAt = new Map(before.flatMap(placed => identities.has(placed.occurrence.id) ? [
+      [placed.occurrence.id, editorialTimeForSource({ ...placed, ...placed.occurrence, rate: placed.rate, reverse: placed.reverse }, cutMs)] as const,
+    ] : []));
     return { ...sequence, occurrences, markers: sequence.markers?.map(marker => {
       const id = marker.occurrenceId;
       return id && marker.timeMs >= (crossingAt.get(id) ?? Infinity) ? { ...marker, occurrenceId: identities.get(id) } : marker;
     }) };
   });
+  if (issues.length) return { project, issues, references, impacts, operationId };
   const receipt = { id: operationId, leftId: shotId, rightId: right.id, cutMs, original: source,
     leftSignature: signature(left), rightSignature: signature(right), splitPairs };
   if (new TextEncoder().encode(stable(receipt)).byteLength > 4_000_000)
@@ -222,7 +225,11 @@ export function planShotMerge(project: Project, operationId: string) {
         sourceInMs: entry.sourceInMs + receipt.cutMs, sourceOutMs: entry.sourceOutMs + receipt.cutMs };
       const previous = occurrences.at(-1);
       if (previous && receipt.splitPairs.some(link => link.sequenceId === sequence.id && link.leftReferenceId === previous.id &&
-        link.rightReferenceId === row.id) && previous.sourceOutMs === row.sourceInMs) {
+        link.rightReferenceId === row.id) && entry.shotId === receipt.rightId && previous.shotId === receipt.leftId &&
+        previous.sourceOutMs === row.sourceInMs && (previous.rate ?? 1) === 1 && (row.rate ?? 1) === 1 &&
+        !previous.reverse && !row.reverse && !previous.transitionIn?.durationMs && !row.transitionIn?.durationMs &&
+        previous.takeId === row.takeId && (previous.dialogueOffsetMs ?? 0) === (row.dialogueOffsetMs ?? 0) &&
+        stable(previous.exchange) === stable(row.exchange)) {
         occurrences[occurrences.length - 1] = { ...previous, sourceOutMs: row.sourceOutMs };
         remap.set(row.id, previous.id);
       } else occurrences.push(row);
