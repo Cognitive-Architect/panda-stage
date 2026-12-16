@@ -8,7 +8,7 @@ import { applyParticleTextures, particleTextures, sampleAttachedParticles } from
 import type { Shot } from '../models/shot';
 import { sampleParticleEmitter, type ParticleBatch } from '../particle-emitter';
 import { buildStageLayerRenderInstruction } from '../../shared/stage/layer-render-contract';
-import { buildCoverageMaskClips, type CoverageMaskClip, type CoverageMaskGeometryIssue } from './coverageMaskGeometry';
+import { buildCoverageMaskClips, resolveCoverageMaskGeometry, type CoverageMaskClip, type CoverageMaskGeometryIssue } from './coverageMaskGeometry';
 import { sampleCompositionSource } from '../composition-source-time';
 import { effectiveCompositionContent } from '../services/CompositionParameterService';
 import { projectShotDialogueVisual } from './temporalRender';
@@ -240,6 +240,7 @@ export interface VisualCompositionClip {
 }
 
 export interface LayerVisualPart {
+  nestedGroup?: LayerHistoryVisual;
   particleBatch?: ParticleBatch;
   compositionClips?: readonly VisualCompositionClip[];
   /** Stable runtime identity; never persisted as a Project Layer. */
@@ -325,6 +326,8 @@ export interface LayerHistoryVisual {
 }
 export interface LayerVisualParts {
   history?: readonly LayerHistoryVisual[];
+  adjustedEffects?: readonly EvaluatedLayerEffect[];
+  explicitCompositionCrop?: boolean;
   ownerLayerId: string;
   kind: LayerVisualKind;
   ownerTransform: VisualOwnerTransform;
@@ -1716,6 +1719,17 @@ function resolveCompositionLayer(project: Project, layer: Layer, evaluated: Eval
     const direct = groupAffine(x, y, flipX ? -scaleX : scaleX, scaleY, rotationDeg);
     const position = composeAffine(origin, child.parentSpace ? composeAffine(child.parentSpace, direct) : direct);
     for (const key of ['required', 'candidates', 'fallback'] as const) resources[key].push(...inner.resources[key]);
+    const ordered = (inner.adjustedEffects ?? child.effectStack ?? []).filter(entry => !isTemporalLayerEffect(entry.settings));
+    const primary = inner.parts[0];
+    if (primary && (ordered.length || child.visualEffects)) {
+      const clips: VisualCompositionClip[] = mask ? [{ clip: mask, matrix: origin }] : [];
+      parts.push({ ...primary, partId: `${evaluated.id}:${child.id}:scoped-effects`, ownerLayerId: evaluated.id,
+        ownerZIndex: evaluated.zIndex, drawOrder: parts.length, compositionClips: clips, visible: true, opacity: 1,
+        nestedGroup: { id: child.id, matrix: position, sourceMs: frameTime, opacity: child.opacity,
+          visual: inner, prefix: ordered, legacy: child.visualEffects },
+      });
+      continue;
+    }
     if (!mask) for (const ghost of inner.history ?? []) history.push({ ...ghost,
       id: `${child.id}:${ghost.id}`, matrix: multiplyAffineMatrices(position, ghost.matrix), opacity: child.opacity * ghost.opacity,
     });
@@ -1739,23 +1753,60 @@ function resolveCompositionLayer(project: Project, layer: Layer, evaluated: Eval
         ...(graphic ? { flaGraphic: graphic, assetId: undefined } : {}),
         localRect: { ...part.localRect, x: 0, y: 0 },
         ...(compositionClips.length ? { compositionClips } : {}),
+        ...(part.nestedGroup ? { nestedGroup: { ...part.nestedGroup,
+          matrix: multiplyAffineMatrices(position, part.nestedGroup.matrix), opacity: child.opacity * part.nestedGroup.opacity,
+        } } : {}),
       });
     }
   }
   const crop = definition.crop ?? { x: 0, y: 0, width: definition.width, height: definition.height };
   const bounds = { ...crop, x: crop.x - definition.width / 2, y: crop.y - definition.height / 2 };
   return { ...baseResult(evaluated, 'composition', null, parts, null, resources),
-    ...(history.length ? { history } : {}), combinedLocalBounds: bounds, compositionCrop: bounds, ...(maskIssues.length ? { compositionMaskIssues: maskIssues } : {}), compositionSize: { width: definition.width, height: definition.height },
+    ...(history.length ? { history } : {}), combinedLocalBounds: bounds, compositionCrop: bounds, explicitCompositionCrop: Boolean(definition.crop), ...(maskIssues.length ? { compositionMaskIssues: maskIssues } : {}), compositionSize: { width: definition.width, height: definition.height },
   };
 }
 
 type LayerVisualOptions = { collectCandidates?: boolean; quantizeComposition?: boolean; omitTemporalEffects?: boolean };
 
+function withLayerAdjustmentVisuals(project: Project, shot: Shot, evaluated: EvaluatedLayer, timeMs: number,
+  visual: LayerVisualParts, options: LayerVisualOptions | undefined): LayerVisualParts {
+  if (!evaluated.adjustments?.length) return visual;
+  const own = layerPoseMatrix({ ...evaluated, ...visual.ownerTransform });
+  const inverse = invertAffineMatrix(evaluated.parentSpace ? multiplyAffineMatrices(evaluated.parentSpace, own) : own);
+  const needsMask = evaluated.adjustments.some(pass => pass.maskLayerId);
+  const poses = needsMask ? evaluateShotAtTime(shot, timeMs, project).layers : [];
+  const images = needsMask ? new Map(project.assets.flatMap(asset => asset.kind === 'image' ? [[asset.id, asset] as const] : [])) : undefined;
+  const byMask = new Map<string, CoverageMaskClip | undefined>();
+  const adjust = evaluated.adjustments.flatMap(pass => {
+    const bare = pass.effects.map(entry => ({ ...entry, id: pass.id + ':' + entry.id }));
+    if (!pass.maskLayerId) return bare;
+    if (!inverse) return [];
+    if (!byMask.has(pass.maskLayerId)) {
+      const mate = poses.find(row => row.id === pass.maskLayerId);
+      if (mate) {
+        const maskVisual = resolveLayerVisualPartsBase(project, shot, mate, timeMs, undefined, { ...options, omitTemporalEffects: true });
+        const geometry = resolveCoverageMaskGeometry({ layer: { evaluated: mate, visual: maskVisual,
+          render: buildStageLayerRenderInstruction({ ...maskVisual.ownerTransform, id: mate.id, assetId: mate.assetId,
+            assetWidth: Math.max(1, maskVisual.combinedLocalBounds.width), assetHeight: Math.max(1, maskVisual.combinedLocalBounds.height) },
+          { width: project.width, height: project.height }, false) },
+          width: project.width, height: project.height, imageSizes: images });
+        byMask.set(pass.maskLayerId, geometry.status === 'unsupported' ? undefined : { maskLayerId: pass.maskLayerId,
+          paths: geometry.paths, empty: geometry.status === 'empty', issues: geometry.issues, fillRule: geometry.fillRule });
+      } else byMask.set(pass.maskLayerId, undefined);
+    }
+    const clip = byMask.get(pass.maskLayerId);
+    return clip && !clip.empty ? bare.map(entry => ({ ...entry, coverage: { clip, local: inverse } })) : [];
+  });
+  return adjust.length ? { ...visual, adjustedEffects: [...evaluated.effectStack ?? [], ...adjust] } : visual;
+}
+
 export function resolveLayerVisualParts(
   project: Project, shot: { layers: readonly Layer[] }, evaluated: EvaluatedLayer, timeMs = 0,
   unavailable?: (assetId: string) => boolean, options?: LayerVisualOptions,
 ): LayerVisualParts {
-  const visual = resolveLayerVisualPartsBase(project, shot, evaluated, timeMs, unavailable, options);
+  const base = resolveLayerVisualPartsBase(project, shot, evaluated, timeMs, unavailable, options);
+  const visual = 'durationMs' in shot && 'timelineEvents' in shot
+    ? withLayerAdjustmentVisuals(project, shot as Shot, evaluated, timeMs, base, options) : base;
   if (options?.omitTemporalEffects || !evaluated.effectStack?.some(effect => isTemporalLayerEffect(effect.settings)) ||
       !('durationMs' in shot) || !('timelineEvents' in shot)) return visual;
   const layer = shot.layers.find(row => row.id === evaluated.id);

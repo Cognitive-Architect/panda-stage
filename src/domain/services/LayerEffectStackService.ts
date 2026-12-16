@@ -1,3 +1,4 @@
+import { saveCompositionContent } from './CompositionService';
 import { z } from 'zod';
 import { LayerEffectKeySchema, LayerEffectSettingsSchema, LayerEffectStackSchema } from '../models/layerEffectStack';
 import { ProjectSchema, type Project } from '../models/project';
@@ -15,16 +16,17 @@ export const LayerEffectStackEditSchema = z.discriminatedUnion('kind', [
 export type LayerEffectStackEdit = z.infer<typeof LayerEffectStackEditSchema>;
 
 export function editLayerEffectStack(project: Project, shotId: string, layerIds: readonly string[], requested: LayerEffectStackEdit) {
-  const shot = project.shots.find(row => row.id === shotId);
+  const root = project.shots.find(row => row.id === shotId);
+  const composition = root ? undefined : project.compositions?.find(row => row.content.id === shotId);
+  const shot = root ?? composition?.content;
   if (!shot) throw new Error('找不到效果所属镜头。');
   const edit = LayerEffectStackEditSchema.parse(requested);
   const targets = new Set(layerIds);
-  if (!targets.size || [...targets].some(id => !shot.layers.some(row => row.id === id && !row.locked && row.source.kind !== 'control' && row.id !== shot.backgroundLayerId)))
+  if (!targets.size || [...targets].some(id => !shot.layers.some(row => row.id === id && !row.locked && (row.source.kind !== 'control' || row.adjustment) && row.id !== shot.backgroundLayerId)))
     throw new Error('请选择同一镜头未锁定的可见对象图层。');
   const copy = edit.kind === 'copy' ? shot.layers.find(row => row.id === edit.sourceLayerId)?.effectStack?.filter(row => edit.effectIds.includes(row.id)) : undefined;
   if (edit.kind === 'copy' && (!copy?.length || copy.length !== new Set(edit.effectIds).size)) throw new Error('要复制的效果不存在。');
-  return ProjectSchema.parse({ ...project, updatedAt: new Date().toISOString(),
-    shots: project.shots.map(row => row.id === shotId ? { ...shot, layers: shot.layers.map(layer => {
+  const updated = { ...shot, layers: shot.layers.map(layer => {
       if (!targets.has(layer.id)) return layer;
       const before = layer.effectStack ?? [];
       const require = (effectId: string) => {
@@ -53,6 +55,8 @@ export function editLayerEffectStack(project: Project, shotId: string, layerIds:
           return { ...effect, keys: keys.length ? keys : undefined };
         });
       return { ...layer, effectStack: next.length ? LayerEffectStackSchema.parse(next) : undefined };
-    }) } : row),
+  }) };
+  return composition ? saveCompositionContent(project, composition.id, updated) : ProjectSchema.parse({ ...project,
+    shots: project.shots.map(row => row.id === shotId ? updated : row), updatedAt: new Date().toISOString(),
   });
 }

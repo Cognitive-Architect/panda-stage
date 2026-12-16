@@ -170,8 +170,26 @@ function nextSpatialPass(image: ImageData, settings: LayerEffectSettings, bounds
   image.data.set(out.getImageData(0, 0, width, height).data);
 }
 
-export function processOrderedLayerEffects(image: ImageData, stack: readonly EvaluatedLayerEffect[], bounds: Rect) {
-  for (const entry of stack) nextSpatialPass(image, entry.settings, bounds);
+export function processOrderedLayerEffects(image: ImageData, stack: readonly EvaluatedLayerEffect[], bounds: Rect, origin = { x: 0, y: 0 }) {
+  for (const entry of stack) {
+    if (!entry.coverage) { nextSpatialPass(image, entry.settings, bounds); continue; }
+    const { local, clip } = entry.coverage;
+    if (clip.empty || !clip.paths.length || typeof Path2D === 'undefined') continue;
+    const mask = localCanvas(image.width, image.height);
+    mask.setTransform(local.a, local.b, local.c, local.d, local.tx - origin.x, local.ty - origin.y);
+    mask.fill(new Path2D(clip.paths.map(row => row.d).join(' ')), clip.fillRule);
+    const coverage = mask.getImageData(0, 0, image.width, image.height).data;
+    const original = new Uint8ClampedArray(image.data);
+    nextSpatialPass(image, entry.settings, bounds);
+    for (let i = 0; i < original.length; i += 4) {
+      const m = coverage[i + 3]! / 255;
+      const beforeAlpha = original[i + 3]! * (1 - m), afterAlpha = image.data[i + 3]! * m;
+      const alpha = beforeAlpha + afterAlpha;
+      for (let c = 0; c < 3; c++) image.data[i + c] = alpha > 0
+        ? (original[i + c]! * beforeAlpha + image.data[i + c]! * afterAlpha) / alpha : 0;
+      image.data[i + 3] = alpha;
+    }
+  }
 }
 
 function effectPadding(stack: readonly EvaluatedLayerEffect[]): number {
@@ -200,8 +218,8 @@ export function cacheLayerVisualEffects(node: Konva.Group, bounds: Rect, effects
   node.filters(spatial || ordered.length ? [function filter(image: ImageData) {
     const localBounds = { ...bounds, x: bounds.x - x, y: bounds.y - y };
     if (spatial) applySpatialEffects(image, effects, localBounds);
-    processOrderedLayerEffects(image, ordered, localBounds);
+    processOrderedLayerEffects(image, ordered, localBounds, { x, y });
   }] : []);
-  const lastBlend = [...ordered].reverse().map(entry => entry.settings).find(settings => settings.kind === 'blend' && settings.strength > 0);
+  const lastBlend = [...ordered].reverse().filter(entry => !entry.coverage).map(entry => entry.settings).find(settings => settings.kind === 'blend' && settings.strength > 0);
   node.globalCompositeOperation(lastBlend?.kind === 'blend' ? stackBlend[lastBlend.mode] : blendModes[effects.blend]);
 }

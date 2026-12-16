@@ -74,9 +74,12 @@ it('keeps history in deterministic source time inside a genuinely reversed compo
     startMs: 0, reverse: true, rate: 1, loop: false, endBehavior: 'release' });
   const original = reversed.shots[0]!;
   const urls = Object.fromEntries(reversed.assets.map(asset => [asset.id, asset.relativePath]));
-  const at = (time: number, formal: boolean) => buildStageRenderModel(reversed, formal
-    ? evaluateExportShotAtTime(reversed, original, time) : evaluateShotAtTime(original, time, reversed), urls)
-    .layers.find(layer => layer.id === composed.instance.id)?.historyGroups?.map(group => group.sample.sourceMs);
+  const at = (time: number, formal: boolean) => {
+    const row = buildStageRenderModel(reversed, formal
+      ? evaluateExportShotAtTime(reversed, original, time) : evaluateShotAtTime(original, time, reversed), urls)
+      .layers.find(layer => layer.id === composed.instance.id);
+    return [...row?.historyGroups ?? [], ...row?.parts.flatMap(part => part.nestedGroup?.histories ?? []) ?? []].map(group => group.sample.sourceMs);
+  };
   const first = at(250, false);
   expect(first).toHaveLength(3);
   expect(at(500, true)?.[0]).toBeLessThan(first![0]!);

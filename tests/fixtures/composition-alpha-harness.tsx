@@ -100,7 +100,27 @@ async function verify() {
   captureTrail(700);
   const backwards = captureTrail(400);
   const trail = { absent, historic, backwards };
-  output.textContent = JSON.stringify({ ...alpha, effects, trail, particles: { same: throughPlayback.encoded === throughSeek.encoded,
+  const captureGlow = (explicit: boolean) => {
+    const sourceClip = { x: 2, y: 2, width: 24, height: 20 };
+    flushSync(() => tree.render(<Stage width={48} height={32} ref={node => { stage = node; }}>
+      <Layer><Group {...(explicit ? { clipX: 2, clipY: 2, clipWidth: 24, clipHeight: 20 } : {})}>
+        <StagePartImages ownerLayerId="glow-aperture" parts={[parts[0]!]} images={images} composite={false}
+          scheduleLayerDraw={false} headGroup={null} visualBounds={sourceClip} sourceClip={sourceClip}
+          effectStack={[{ id: 'halo', settings: { kind: 'glow', radius: 7, color: '#ffb52e' } }]} />
+      </Group></Layer>
+    </Stage>));
+    return [...(stage as Konva.Stage | null)!.toCanvas({ pixelRatio: 1 }).getContext('2d')!.getImageData(29, 10, 1, 1).data];
+  };
+  const halo = captureGlow(false);
+  const croppedHalo = captureGlow(true);
+  const maskedCanvas = new ImageData(new Uint8ClampedArray(before.data), before.width, before.height);
+  processOrderedLayerEffects(maskedCanvas, [{ id: 'local-grade', settings: { kind: 'silhouette', color: '#22ccff' },
+    coverage: { clip: { maskLayerId: 'stencil', paths: [{ d: 'M 4 2 L 15 2 L 15 15 L 4 15 Z' }], empty: false,
+      issues: [], fillRule: 'nonzero' }, local: { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 } } }],
+    { x: 0, y: 0, width: 48, height: 27 });
+  const maskSample = (x: number) => [...maskedCanvas.data.slice((8 * 48 + x) * 4, (8 * 48 + x) * 4 + 4)];
+  const adjusted = { halo, croppedHalo, inside: maskSample(6), outside: maskSample(29) };
+  output.textContent = JSON.stringify({ ...alpha, effects, trail, adjusted, particles: { same: throughPlayback.encoded === throughSeek.encoded,
     differs: throughSeek.encoded !== captureParticles(2500, 89).encoded, translucent: throughSeek.translucent, corner: throughSeek.corner } });
   tree.unmount();
 }

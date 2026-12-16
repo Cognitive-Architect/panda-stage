@@ -62,6 +62,7 @@ export interface StageRenderPart {
   readonly bitmapSkin?: EvaluatedPinWarpMesh;
   readonly compositionClips?: LayerVisualPart['compositionClips'];
   readonly particleBatch?: LayerVisualPart['particleBatch'];
+  readonly nestedGroup?: StageHistoryGroup;
   /** Local geometry; the owning logical Layer owns the root transform. */
   readonly render: StageLayerRenderInstruction;
 }
@@ -77,6 +78,7 @@ export interface StageHistoryGroup {
   readonly sample: LayerHistoryVisual;
   readonly parts: readonly StageRenderPart[];
   readonly resources: readonly StageRenderResource[];
+  readonly histories?: readonly StageHistoryGroup[];
 }
 
 export interface StageRenderLayer extends EvaluatedLayer {
@@ -193,15 +195,20 @@ function localPartRender(
 export function buildStageHistoryGroups(
   project: Pick<RenderModelProject, 'assets'>, visual: LayerVisualParts, assetUrls: StageAssetUrlMap = {},
 ): StageHistoryGroup[] {
-  return (visual.history ?? []).map(sample => {
-    const owner = `${visual.ownerLayerId}:history:${sample.id}`;
+  return (visual.history ?? []).map(sample => buildStageNestedGroup(project, sample, assetUrls, `${visual.ownerLayerId}:${sample.id}`));
+}
+
+export function buildStageNestedGroup(project: Pick<RenderModelProject, 'assets'>, sample: LayerHistoryVisual,
+  assetUrls: StageAssetUrlMap = {}, identity?: string): StageHistoryGroup {
+    const owner = identity ?? `${sample.visual.ownerLayerId}:visual-group:${sample.id}`;
     const parts = sample.visual.parts.map((part): StageRenderPart => {
       const asset = part.assetId ? project.assets.find(row => row.id === part.assetId) : undefined;
       const id = `${owner}:${part.partId}`;
       return { id, slot: part.slot, drawOrder: part.drawOrder,
         asset: asset ?? { id: part.partId, kind: 'image', name: part.partId, relativePath: '', mimeType: 'image/png',
           width: part.localRect.width, height: part.localRect.height },
-        sourceUrl: asset ? assetUrls[asset.id] ?? '' : '',
+        sourceUrl: asset && !part.nestedGroup ? assetUrls[asset.id] ?? '' : '',
+        ...(part.nestedGroup ? { nestedGroup: buildStageNestedGroup(project, part.nestedGroup, assetUrls, id) } : {}),
         render: localPartRender(part, part.visible !== false),
         flaGraphic: part.flaGraphic, bitmapSkin: part.bitmapSkin, compositionClips: part.compositionClips, particleBatch: part.particleBatch,
       };
@@ -209,11 +216,11 @@ export function buildStageHistoryGroups(
     const ids = new Set(sample.visual.resources.required.map(row => row.assetId));
     const resources = [...ids].flatMap(assetId => {
       const asset = project.assets.find(row => row.id === assetId);
-      return asset && !parts.some(part => !part.flaGraphic && part.asset.id === assetId)
+      return asset && !parts.some(part => !part.flaGraphic && !part.nestedGroup && part.asset.id === assetId)
         ? [{ id: `${owner}:resource:${assetId}`, asset, sourceUrl: assetUrls[assetId] ?? '' }] : [];
     });
-    return { sample, parts, resources };
-  });
+    const histories = sample.visual.history?.map(child => buildStageNestedGroup(project, child, assetUrls, `${owner}:${child.id}`));
+    return { sample, parts, resources, ...(histories?.length ? { histories } : {}) };
 }
 
 function isFormalCompositeProject(
@@ -393,6 +400,7 @@ function buildFormalStageRenderModel(
           asset: syntheticGraphicAsset(part),
           sourceUrl: '',
           flaGraphic: part.flaGraphic,
+          ...(part.nestedGroup ? { nestedGroup: buildStageNestedGroup(project, part.nestedGroup, assetUrls, part.partId) } : {}),
           ...(part.compositionClips ? { compositionClips: part.compositionClips } : {}),
           render: partRender,
         };
@@ -404,7 +412,7 @@ function buildFormalStageRenderModel(
       const unusedBakedFrame = graphic?.structureFrame && graphic.frameAssetId === asset.id &&
         !graphic.resourceAssetIds.includes(asset.id);
       const isVideoFrame = Boolean(parseFlaVideoFrameAssetKey(asset.id));
-      const sourceUrl = (unusedBakedFrame || isVideoFrame)
+      const sourceUrl = part.nestedGroup ? '' : (unusedBakedFrame || isVideoFrame)
         ? (assetUrls[asset.id] ?? '')
         : sourceUrlFor(assetUrls, asset, layer.id);
       return {
@@ -416,6 +424,7 @@ function buildFormalStageRenderModel(
         ...(part.flaGraphic ? { flaGraphic: part.flaGraphic } : {}),
         ...(part.bitmapSkin ? { bitmapSkin: part.bitmapSkin } : {}),
         ...(part.particleBatch ? { particleBatch: part.particleBatch } : {}),
+        ...(part.nestedGroup ? { nestedGroup: buildStageNestedGroup(project, part.nestedGroup, assetUrls, part.partId) } : {}),
         ...(part.compositionClips ? { compositionClips: part.compositionClips } : {}),
         render: partRender,
       };

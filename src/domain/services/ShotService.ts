@@ -342,6 +342,15 @@ function cloneShotContent(
           ...(emitter.driver && driverId ? { driver: { ...emitter.driver, id: driverId } } : {}),
         };
       }
+      if (cloned.adjustment) {
+        const scope = cloned.adjustment.scope;
+        const ids = scope.layerIds?.flatMap(id => layerIds.get(id) ?? []);
+        const mask = scope.kind === 'mask' ? layerIds.get(scope.maskLayerId) : undefined;
+        if ((scope.layerIds && !ids?.length) || (scope.kind === 'mask' && !mask)) delete cloned.adjustment;
+        else cloned.adjustment = { ...cloned.adjustment, scope: scope.kind === 'objects' ? { kind: 'objects', layerIds: ids! }
+          : scope.kind === 'mask' ? { kind: 'mask', maskLayerId: mask!, ...(ids ? { layerIds: ids } : {}) }
+          : { kind: 'below', ...(ids ? { layerIds: ids } : {}) } };
+      }
       if (cloned.maskTargets) {
         cloned.maskTargets = cloned.maskTargets
           .map((id) => layerIds.get(id))

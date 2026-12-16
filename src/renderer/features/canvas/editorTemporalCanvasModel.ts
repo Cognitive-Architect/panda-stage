@@ -84,6 +84,7 @@ function buildBaseEditorShot(project: Project, shot: Shot, formalAtZero: Evaluat
         // only; the formal evaluation still owns the pin-warp mesh (#1460).
         ...(evaluatedLayer?.pinWarp ? { pinWarp: evaluatedLayer.pinWarp } : {}),
         ...(evaluatedLayer?.effectStack ? { effectStack: evaluatedLayer.effectStack } : {}),
+        ...(evaluatedLayer?.adjustments ? { adjustments: evaluatedLayer.adjustments } : {}),
         ...(layer.source.kind === 'control' ? { control: true } : {}),
         ...(evaluatedLayer?.effectiveDepth !== undefined ? { effectiveDepth: evaluatedLayer.effectiveDepth } : {}),
         ...(evaluatedLayer?.effectiveCameraSpace ? { effectiveCameraSpace: evaluatedLayer.effectiveCameraSpace } : {}),

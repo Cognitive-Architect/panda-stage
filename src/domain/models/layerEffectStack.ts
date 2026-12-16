@@ -1,3 +1,5 @@
+import type { AffineMatrix2D } from '../../shared/affine-matrix';
+import type { CoverageMaskClip } from '../selectors/coverageMaskGeometry';
 import { z } from 'zod';
 import { AnimationCurveSchema, AnimationInterpolationSchema } from './animationKeys';
 
@@ -54,7 +56,7 @@ export const LayerEffectStackSchema = z.array(LayerEffectEntrySchema).max(16)
 export type LayerEffectSettings = z.infer<typeof LayerEffectSettingsSchema>;
 export type LayerEffectEntry = z.infer<typeof LayerEffectEntrySchema>;
 export type LayerEffectKey = z.infer<typeof LayerEffectKeySchema>;
-export type EvaluatedLayerEffect = { id: string; settings: LayerEffectSettings };
+export type EvaluatedLayerEffect = { id: string; settings: LayerEffectSettings; coverage?: { clip: CoverageMaskClip; local: AffineMatrix2D } };
 
 export const orderedEffectDefaults: Record<LayerEffectSettings['kind'], LayerEffectSettings> = {
   glow: { kind: 'glow', radius: 6, color: '#ffe172' }, outline: { kind: 'outline', radius: 3, color: '#202020' },

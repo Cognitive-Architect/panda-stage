@@ -1,3 +1,4 @@
+import { layerAdjustmentPasses, type LayerAdjustmentPass } from './adjustment-layer-effects';
 import { evaluateLayerEffectStack } from './layer-effect-stack';
 import { resolveActiveSkinIdAtTime, resolveEffectiveRig, resolveLayerCharacter } from './selectors/layerCharacterAppearance';
 import { applyLayerParenting, resolveActiveLayerParentScope, resolvePreparedConstraintGroups, resolvePreparedParentScope } from './layer-parent-space';
@@ -102,6 +103,7 @@ import { evaluateLayerPinWarp, type EvaluatedPinWarp } from './pin-warp';
 export interface EvaluatedLayer {
   visualEffects?: import('./models/layerVisualEffects').LayerVisualEffects;
   effectStack?: import('./models/layerEffectStack').EvaluatedLayerEffect[];
+  adjustments?: LayerAdjustmentPass[];
   /**
    * Resolved author-level coverage mask relation for this exact frame (#1454).
    * A `mask-layer` Layer supplies coverage and must not be drawn as ordinary
@@ -1400,8 +1402,10 @@ function evaluatePreparedShot(
         : null;
 
     const effectStack = evaluateLayerEffectStack(layer.effectStack, timeMs);
+    const adjustments = shot.layers.some(row => row.adjustment?.enabled) ? layerAdjustmentPasses(shot, layer, timeMs) : undefined;
     const pose: EvaluatedLayer = {
       ...(effectStack ? { effectStack } : {}),
+      ...(adjustments?.length ? { adjustments } : {}),
       id: layer.id,
       ...(pinWarp ? { pinWarp } : {}),
       ...(animationValues ? { animationValues, animationTimeMs: timeMs } : {}),

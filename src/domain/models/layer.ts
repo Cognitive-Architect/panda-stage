@@ -1,3 +1,4 @@
+import { LayerAdjustmentSchema } from './layerAdjustment';
 import { LayerEffectStackSchema } from './layerEffectStack';
 import { ParticleEmitterSchema } from './particleEmitter';
 import { CompositionPlaybackSchema } from './compositionPlayback';
@@ -448,6 +449,7 @@ export const LayerSchema = z
     animationTimeLink: LayerAnimationTimeLinkSchema.optional(),
     visualEffects: LayerVisualEffectsSchema.optional(),
     effectStack: LayerEffectStackSchema.optional(),
+    adjustment: LayerAdjustmentSchema.optional(),
     particleEmitter: ParticleEmitterSchema.optional(),
     /**
      * Author-level coverage mask targets (#1454). Present (possibly empty) means
@@ -475,6 +477,9 @@ export const LayerSchema = z
     if (layer.particleEmitter && (layer.source.kind !== 'asset' || layer.pinWarp || layer.maskTargets?.length)) {
       context.addIssue({ code: 'custom', path: ['particleEmitter'], message: '粒子发射器须使用图片，且不能兼作网格蒙皮或遮罩来源。' });
     }
+    if (layer.adjustment && layer.source.kind !== 'control') context.addIssue({
+      code: 'custom', path: ['adjustment'], message: '调整层必须是不可见的控制图层。',
+    });
     validateAnimationLayerFields(layer, context);
     validateShotMotionOwnership(layer, context);
     for (const parked of [layer.parkedRigPerformance, ...(layer.parkedRigBacklog ?? [])]) {

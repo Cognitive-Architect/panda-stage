@@ -1,5 +1,5 @@
 import { StageHistoryImages } from '../../stage/StageRenderer';
-import { buildStageHistoryGroups, type RenderModelAsset } from '../../../shared/stage/render-model';
+import { buildStageHistoryGroups, buildStageNestedGroup, type RenderModelAsset } from '../../../shared/stage/render-model';
 import type { EvaluatedLayerEffect } from '../../../domain/models/layerEffectStack';
 import { ParticleSprites } from '../../stage/ParticleSprites';
 import { wrapCompositionPartClips } from '../../stage/coverageMaskClip';
@@ -366,7 +366,7 @@ export function SelectableLayer({
   });
   const completeVisualReady = resolvedPartImages.every(
     ({ part, image: partImage, flaGraphicCanvas }) =>
-      part.flaGraphic
+      part.nestedGroup ? true : part.flaGraphic
         ? Boolean(flaGraphicCanvas) ||
           part.flaGraphic.resourceAssetIds.every(
             (assetId) => !visual?.resources.required.some((r) => r.assetId === assetId) || images?.has(assetId),
@@ -448,6 +448,8 @@ export function SelectableLayer({
     flaGraphicCanvas,
   }: (typeof resolvedPartImages)[number], listening = canSelect): React.JSX.Element | null => {
     const select = (event: Konva.KonvaEventObject<MouseEvent | TouchEvent>) => selectVisualPart(event, part);
+    if (part.nestedGroup && historyAssets && images) return <StageHistoryImages key={part.partId}
+      groups={[buildStageNestedGroup({ assets: historyAssets }, part.nestedGroup)]} images={images} />;
     if (part.flaGraphic) {
       if (flaGraphicEditProjection && flaGraphicEditPartId &&
           part.source.kind === 'adaptive-part-fla-graphic' &&
@@ -862,6 +864,8 @@ export function SelectableLayer({
             <Line points={[0, -36, 0, 36]} stroke={selected ? selectionStroke : guideStroke} strokeWidth={4} />
           </Group>
         ) : visual?.compositionCrop ? (
+          <Group {...(visual.explicitCompositionCrop ? { clipX: visual.compositionCrop.x, clipY: visual.compositionCrop.y,
+            clipWidth: visual.compositionCrop.width, clipHeight: visual.compositionCrop.height } : {})}>
           <Group ref={effects || effectStack?.length ? node => {
             if (node) cacheLayerVisualEffects(node, visual.compositionCrop!, effects, effectStack);
           } : cacheCompositeVisual}>
@@ -872,6 +876,7 @@ export function SelectableLayer({
                 ? <StageHistoryImages groups={buildStageHistoryGroups({ assets: historyAssets }, visual)} images={images} /> : null}
               {visiblePartImages.map(entry => wrapCompositionPartClips(renderMotionPart(entry), entry.part.compositionClips, entry.part.partId))}
             </Group>
+          </Group>
           </Group>
         ) : flaGraphicEditProjection && !flaGraphicEditPartId ? (
           <FlaGraphicStructureProjection {...flaGraphicEditProjection} />

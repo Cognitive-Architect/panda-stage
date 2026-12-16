@@ -196,6 +196,11 @@ function useStageImages(
   return state;
 }
 
+function groupedStageSources(groups: readonly StageHistoryGroup[]): StageRenderResource[] {
+  return groups.flatMap(group => [...group.parts, ...group.resources,
+    ...groupedStageSources([...(group.histories ?? []), ...group.parts.flatMap(part => part.nestedGroup ? [part.nestedGroup] : [])])]);
+}
+
 function buildStagePartSources(
   layers: readonly StageRenderLayer[],
   projectId: string,
@@ -210,10 +215,10 @@ function buildStagePartSources(
         sha256: asset.sha256,
         sourceUrl,
       })),
-    ...(layer.historyGroups ?? []).flatMap(group => [...group.parts, ...group.resources]
+    ...groupedStageSources([...(layer.historyGroups ?? []), ...layer.parts.flatMap(part => part.nestedGroup ? [part.nestedGroup] : [])])
       .filter(row => row.sourceUrl).map(({ id, asset, sourceUrl }) => ({
         id, assetId: asset.id, projectId, sha256: asset.sha256, sourceUrl,
-      }))),
+      })),
     ...(layer.resources ?? []).map(({ id, asset, sourceUrl }) => ({
       id,
       assetId: asset.id,
@@ -258,6 +263,7 @@ interface StagePartImagesProps {
   effects?: LayerVisualEffects;
   effectStack?: readonly EvaluatedLayerEffect[];
   historyGroups?: readonly StageHistoryGroup[];
+  sourceClip?: VisualLocalRect;
   parts: readonly StageRenderPart[];
   images: ReadonlyMap<string, HTMLImageElement>;
   composite: boolean;
@@ -277,6 +283,7 @@ export function StagePartImages({
   effects,
   effectStack,
   historyGroups,
+  sourceClip,
   parts,
   images,
   composite,
@@ -325,6 +332,7 @@ export function StagePartImages({
     return result;
   }, [orderedParts, structuredImages]);
   const complete = orderedParts.every((part) => {
+    if (part.nestedGroup) return true;
     if (!part.flaGraphic) {
       return images.has(part.id);
     }
@@ -426,7 +434,7 @@ export function StagePartImages({
     complete,
     effects,
     forceCompositeCacheRebuild,
-    effectStack, withEffects, historyGroups,
+    effectStack, withEffects, historyGroups, sourceClip,
     headGroup,
     images,
     orderedParts,
@@ -439,6 +447,7 @@ export function StagePartImages({
   const renderPart = (part: StageRenderPart): React.JSX.Element | null => {
     const render = part.render;
     if (!render.visible) return null;
+    if (part.nestedGroup) return <StageHistoryImages key={part.id} groups={[part.nestedGroup]} images={images} />;
     if (part.flaGraphic) {
       const partCanvas = partStructuredCanvases.get(part.id);
       if (!partCanvas) return null;
@@ -515,6 +524,7 @@ export function StagePartImages({
 
   return (
     <Group listening={false} ref={visualRef}>
+      <Group listening={false} {...(sourceClip ? { clipX: sourceClip.x, clipY: sourceClip.y, clipWidth: sourceClip.width, clipHeight: sourceClip.height } : {})}>
       {historyGroups?.length ? <StageHistoryImages groups={historyGroups} images={images} /> : null}
       {structuredCanvas && structuredVisual
         ? (
@@ -545,6 +555,7 @@ export function StagePartImages({
             )
           : orderedParts.map(part => wrapCompositionPartClips(renderPart(part), part.compositionClips, part.id))
         : null}
+      </Group>
     </Group>
   );
 }
@@ -553,19 +564,20 @@ export function StageHistoryImages({ groups, images }: {
   groups: readonly StageHistoryGroup[];
   images: ReadonlyMap<string, HTMLImageElement>;
 }) {
-  return <>{groups.map(({ sample, parts, resources }) => {
+  return <>{groups.map(({ sample, parts, resources, histories }) => {
     const { a, b, c, d, tx, ty } = sample.matrix;
     const transform = new Konva.Transform([a, b, c, d, tx, ty]).decompose();
-    const localImages = new Map<string, HTMLImageElement>();
+    const localImages = new Map(images);
     for (const part of [...parts, ...resources]) {
       const image = images.get(part.id) ?? images.get(part.asset.id);
       if (image) localImages.set(part.id, image);
     }
-    const crop = sample.visual.compositionCrop;
+    const crop = sample.visual.explicitCompositionCrop ? sample.visual.compositionCrop : undefined;
     return <Group key={sample.id} {...transform} opacity={sample.opacity} listening={false}>
       <Group {...(crop ? { clipX: crop.x, clipY: crop.y, clipWidth: crop.width, clipHeight: crop.height } : {})} listening={false}>
+        {histories?.length ? <StageHistoryImages groups={histories} images={images} /> : null}
         <StagePartImages ownerLayerId={`${sample.visual.ownerLayerId}:history:${sample.id}`} parts={parts} resources={resources} images={localImages}
-          effects={sample.legacy} effectStack={sample.prefix} composite={parts.length > 1} scheduleLayerDraw={false}
+          effects={sample.legacy} effectStack={sample.prefix} sourceClip={sample.visual.compositionCrop} composite={parts.length > 1} scheduleLayerDraw={false}
           headGroup={sample.visual.headGroup} visualBounds={sample.visual.combinedLocalBounds} structuredVisual={sample.visual.flaGraphic} />
       </Group>
     </Group>;
@@ -573,7 +585,7 @@ export function StageHistoryImages({ groups, images }: {
 }
 
 const PersistentStageParts = memo(StagePartImages, (before, after) => {
-  if (shouldForceCompositeCacheRebuild() || before.effects || after.effects || before.effectStack || after.effectStack || before.historyGroups || after.historyGroups ||
+  if (shouldForceCompositeCacheRebuild() || before.effects || after.effects || before.effectStack || after.effectStack || before.sourceClip || after.sourceClip || before.historyGroups || after.historyGroups ||
       before.pinWarp || after.pinWarp || before.evaluatedPinWarp || after.evaluatedPinWarp) return false;
   return canRetainStagePartNodes(before, after);
 });
@@ -785,7 +797,7 @@ export function StageRenderer({
 
   const dirtyEligible = (dirtyRectScope !== undefined || previewDirtyRectScope !== undefined) && !directOutput && !displayCaption && !displayCaptions?.length &&
     !layerEffectPreview && !coverageMaskClips.clips.size && !displayModel?.layers.some(layer =>
-      layer.visualEffects || layer.effectStack?.length || layer.pinWarp?.status === 'valid');
+      layer.visualEffects || layer.effectStack?.length || layer.adjustments?.length || layer.pinWarp?.status === 'valid');
   const dirtyScope = dirtyEligible && !showStageLabel ? dirtyRectScope : undefined;
   useLayoutEffect(() => {
     currentPreviewDirtyScope.current = ready && dirtyEligible && !shouldForceCompositeCacheRebuild()
@@ -1073,7 +1085,7 @@ export function StageRenderer({
               <StageLayerSpace key={layer.id} space={layer.parentSpace} projection={projection}>
               <Group
                 listening={render.listening}
-                {...(layer.visual.compositionCrop ? { clipX: layer.visual.compositionCrop.x,
+                {...(layer.visual.explicitCompositionCrop && layer.visual.compositionCrop ? { clipX: layer.visual.compositionCrop.x,
                   clipY: layer.visual.compositionCrop.y, clipWidth: layer.visual.compositionCrop.width,
                   clipHeight: layer.visual.compositionCrop.height } : {})}
                 opacity={render.opacity}
@@ -1092,7 +1104,8 @@ export function StageRenderer({
                   }
                   effects={layerEffectPreview?.shotId === displayModel!.shotId &&
                     layerEffectPreview.layerId === layer.id ? layerEffectPreview.effects : layer.visualEffects}
-                  effectStack={layer.effectStack}
+                  effectStack={layer.visual.adjustedEffects ?? layer.effectStack}
+                  sourceClip={layer.visual.compositionCrop}
                   historyGroups={layer.visual.kind === 'composition' ? layer.historyGroups : undefined}
                   evaluatedPinWarp={layer.pinWarp ?? null}
                   headGroup={layer.visual.headGroup}

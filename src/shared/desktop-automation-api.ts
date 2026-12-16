@@ -1,3 +1,5 @@
+import { LayerAdjustmentSchema } from '../domain/models/layerAdjustment';
+import { LayerEffectStackSchema } from '../domain/models/layerEffectStack';
 import { LayerEffectStackEditSchema } from '../domain/services/LayerEffectStackService';
 import { ParticleEmitterSchema } from '../domain/models/particleEmitter';
 import { EffectDriverSchema } from '../domain/models/effectCue';
@@ -667,6 +669,10 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   assetEditStep.extend({ ...Scene, expectedRevision: TimeMsSchema }),
   z.strictObject({ name: z.literal('asset.delete'), ...Scene, expectedRevision: TimeMsSchema, assetId: z.uuid(),
     confirmPermanent: z.literal(true) }),
+  z.strictObject({ name: z.literal('effects.adjustment.set'), ...GuardedScene, layerId: z.uuid().optional(),
+    title: NameSchema.optional(), adjustment: LayerAdjustmentSchema, zIndex: z.number().int().nonnegative().safe().optional(),
+    effectStack: LayerEffectStackSchema.optional() }),
+  z.strictObject({ name: z.literal('effects.adjustment.inspect'), ...Scene, shotId: z.uuid() }),
   z.strictObject({ name: z.literal('effects.stack.edit'), ...GuardedScene,
     layerIds: z.array(z.uuid()).min(1).max(128), edit: LayerEffectStackEditSchema }),
   z.strictObject({ name: z.literal('effects.stack.inspect'), ...Scene, shotId: z.uuid(), layerId: z.uuid(), timeMs: TimeMsSchema.optional() }),
