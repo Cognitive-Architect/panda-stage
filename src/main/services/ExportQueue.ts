@@ -2,11 +2,11 @@ import { createHash } from 'node:crypto';
 import { createServer } from 'node:net';
 import { z } from 'zod';
 import type { QueueAction, QueueIndex, QueueItem, QueueSubmission } from '../../shared/export-queue';
-import { assertFrozenOutputUnchanged, type TrackedProjectSnapshot } from './ExportPreparationService';
+import { assertFrozenOutputUnchanged, type FrozenExportInput, type TrackedProjectSnapshot } from './ExportPreparationService';
 import { QueuePreparationError, type ExportQueueStore } from './ExportQueueStore';
 import type { ExportService } from './ExportService';
 
-type Store = Pick<ExportQueueStore, 'load' | 'save' | 'freeze' | 'acquire' | 'release'>;
+type Store = Pick<ExportQueueStore, 'load' | 'save' | 'freeze' | 'retain' | 'acquire' | 'release'>;
 type Exporter = Pick<ExportService, 'getJob' | 'getActiveJobId' | 'startFormalExport' | 'startPngSequenceExport' |
   'interruptIdle' | 'cancelJob'>;
 type Current = { id: string; nativeId?: string; stop?: boolean };
@@ -102,6 +102,30 @@ export class ExportQueue {
     void signature;
     return { ...result, ...(live && item.state === 'running' && { phase: live.phase,
       totalFrames: live.totalFrames, completedFrames: live.completedFrames }) };
+  }
+
+  async accept(input: FrozenExportInput) {
+    if (this.stopped) throw new QueueCommandError('QUEUE_STOPPED');
+    const { snapshotId, attemptId: jobId, outputIntent, renderSettings, pngSequence, revision, capturedAt,
+      project, dirtyAtCapture: dirty } = input.candidate;
+    const format = pngSequence ? pngSequence.spriteSheet ? 'sprite-sheet' : 'png-sequence'
+      : 'format' in renderSettings ? renderSettings.format : 'mp4';
+    await this.store.retain(input);
+    try {
+      const item = await this.change(index => {
+        if (find(index, jobId)) throw new QueueCommandError('JOB_ID_CONFLICT');
+        const entry: QueueItem = { jobId, snapshotId, projectId: project.id, projectName: project.name, dirty,
+          signature: createHash('sha256').update(snapshotId).digest('hex'), revision, capturedAt, format,
+          outputPath: outputIntent.targetPath, attempts: 0, state: 'queued' };
+        index.items.push(entry);
+        return entry;
+      });
+      this.wake();
+      return this.receipt(item);
+    } catch (error) {
+      await this.store.release(snapshotId, jobId);
+      throw error;
+    }
   }
 
   /** Capturing a snapshot does not reserve the renderer. A preparing receipt

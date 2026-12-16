@@ -348,6 +348,15 @@ it('keeps submitted bytes for a closed project and refuses a changed destination
     const frozen = await reopened.acquire(snapshot.snapshotId, jobId);
     expect(frozen.candidate.project.name).toBe(active.project.name);
     expect(frozen.candidate.revision).toBe(7);
+    const transfer = new ExportQueueStore(path.join(location, 'editor-handoff'), {
+      encryptStringAsync: async content => Buffer.from(content),
+      decryptStringAsync: async bytes => ({ result: bytes.toString(), shouldReEncrypt: false }),
+    }, { getCurrentProjectSnapshot: () => null });
+    await transfer.retain(frozen);
+    const copy = await transfer.acquire(snapshot.snapshotId, jobId);
+    expect(copy.candidate.outputIntent).toEqual(frozen.candidate.outputIntent);
+    expect(copy.media.map(m => m.assetId)).toEqual(frozen.media.map(m => m.assetId));
+    await transfer.release(snapshot.snapshotId, jobId);
     expect(Buffer.from(await readFrozenMediaBytes(frozen.media.find(m => m.assetId === media.assetId)!))).toEqual(Buffer.from(original));
     await expect(reopened.acquire(snapshot.snapshotId, randomUUID())).rejects.toThrow('QUEUE_TICKET_MISMATCH');
     await writeFile(targetPath, 'original user output');

@@ -6,6 +6,7 @@ import {
   type ExportWorkbenchProbeRequestSchema,
 } from '../../shared/export-preparation-types';
 import { exportPreparationInvoke } from '../../shared/ipc/invoke/export';
+import { type ExportQueue, QueueCommandError } from '../services/ExportQueue';
 import { ExportPreparationService } from '../services/ExportPreparationService';
 import { assertChannelTrustedSender } from './trusted-sender';
 import { createIpcRegistrar } from './registration';
@@ -13,6 +14,8 @@ import { createIpcRegistrar } from './registration';
 interface ExportPreparationIpcDependencies {
   getMainWindow: () => BrowserWindow | null;
   service: ExportPreparationService;
+  queue?: Pick<ExportQueue, 'command' | 'accept'>;
+  reveal?: (output: string) => void;
   probeOutput?: (request: ReturnType<typeof ExportWorkbenchProbeRequestSchema.parse>) => Promise<void>;
   confirmReplaceOutput?: (window: BrowserWindow, canonicalPath: string) => Promise<boolean>;
   selectOutputPath: (
@@ -25,6 +28,39 @@ export function registerExportPreparationIpcHandlers(
   dependencies: ExportPreparationIpcDependencies,
 ): () => void {
   const ipc = createIpcRegistrar();
+  ipc.handle(exportPreparationInvoke.queue, async (event, raw: unknown) => {
+    const { queue, service } = dependencies;
+    const contract = exportPreparationInvoke.queue;
+    assertChannelTrustedSender(event, dependencies.getMainWindow(), contract.channel);
+    const action = contract.request.parse(raw);
+    if (!queue) return contract.response.parse({ ok: false, problem: 'QUEUE_UNAVAILABLE' });
+    try {
+      if (action.kind === 'accept') {
+        const { snapshotId } = action;
+        const input = await service.acquireCandidateForExport(snapshotId);
+        try {
+          const data = await queue.accept(input);
+          return contract.response.parse({ ok: true, data });
+        } finally {
+          await service.finalizeCandidateExport(snapshotId).catch(() => {
+            console.warn('Could not release the original export preflight after queue handoff.');
+          });
+        }
+      }
+      if (action.kind === 'reveal') {
+        const data = await queue.command({ kind: 'status', jobId: action.jobId });
+        if (!('state' in data) || data.state !== 'completed' || !dependencies.reveal) throw new QueueCommandError('NOT_SETTLED');
+        dependencies.reveal(data.outputPath);
+        return contract.response.parse({ ok: true, data });
+      }
+      return contract.response.parse({ ok: true, data: await queue.command(action) });
+    } catch (error) {
+      const problem = error instanceof QueueCommandError ? error.message : error instanceof Error &&
+        /^(OUTPUT_TARGET_CHANGED|PROJECT_SNAPSHOT_CHANGED|PROJECT_SESSION_CHANGED|FROZEN_MEDIA_CHANGED)$/u.test(error.message)
+        ? error.message : 'QUEUE_COMMAND_FAILED';
+      return contract.response.parse({ ok: false, problem });
+    }
+  });
   ipc.handle(exportPreparationInvoke.probe, async (event, rawRequest: unknown) => {
     assertChannelTrustedSender(event, dependencies.getMainWindow(), exportPreparationInvoke.probe.channel);
     const request = exportPreparationInvoke.probe.request.parse(rawRequest);

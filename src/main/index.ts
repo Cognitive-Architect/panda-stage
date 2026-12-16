@@ -612,6 +612,8 @@ async function initialize(): Promise<void> {
     registerExportPreparationIpcHandlers({
       getMainWindow: () => mainWindow,
       service: exportPreparationService,
+      queue: productionQueue,
+      reveal: output => shell.showItemInFolder(output),
       probeOutput: request => ffmpegAdapter.validateWorkbenchOutput(request.format, request.output),
       confirmReplaceOutput: async (window, canonicalPath) => {
         const result = await dialog.showMessageBox(window, {

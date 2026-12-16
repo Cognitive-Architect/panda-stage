@@ -43,6 +43,14 @@ export const QueuePageSchema = z.strictObject({
   offset: z.number().int().nonnegative(), items: z.array(QueueReceiptSchema),
 });
 export type QueuePage = z.infer<typeof QueuePageSchema>;
+export const QueueControlSchema = z.union([QueueActionSchema,
+  z.strictObject({ kind: z.literal('accept'), snapshotId: z.uuid() }),
+  z.strictObject({ kind: z.literal('reveal'), jobId: z.uuid() }),
+]);
+export const QueueResponseSchema = z.discriminatedUnion('ok', [
+  z.strictObject({ ok: z.literal(true), data: z.union([QueuePageSchema, QueueReceiptSchema]) }),
+  z.strictObject({ ok: z.literal(false), problem: z.string().max(120) }),
+]);
 export const QueueIndexSchema = z.strictObject({
   version: z.literal(1), resumeOnStartup: z.boolean(), paused: z.boolean(), items: z.array(QueueItemSchema),
 });

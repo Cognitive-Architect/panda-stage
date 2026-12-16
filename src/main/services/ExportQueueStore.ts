@@ -9,7 +9,7 @@ import { QueueIndexSchema, type QueueIndex, type QueueSubmission } from '../../s
 import { readBoundedJsonFile, writeDurableJsonFile } from './fla-commit-primitives';
 import { NodeExportPreparationFileStore, frozenAssetPath, readFrozenAssetFile } from './ExportPreparationFileStore';
 import {
-  ExportPreparationService, assertFrozenOutputUnchanged, readVerifiedExportMedia,
+  ExportPreparationService, assertFrozenOutputUnchanged, readFrozenMediaBytes, readVerifiedExportMedia,
   type ExportPreparationServiceOptions, type FrozenExportInput, type TrackedProjectSnapshot,
 } from './ExportPreparationService';
 
@@ -119,6 +119,24 @@ export class ExportQueueStore {
       signal.removeEventListener('abort', cancel);
       await service.dispose();
     }
+  }
+
+  /** Use the editor's existing, approved output and frozen dialogue/media.
+   * The source snapshot remains owned by the normal preflight until copied. */
+  async retain({ candidate, media }: FrozenExportInput) {
+    await this.ensureRoot();
+    const files = new NodeExportPreparationFileStore(this.root);
+    const { snapshotId, mediaManifest } = candidate;
+    try {
+      await files.create(snapshotId);
+      for (const [index, entry] of mediaManifest.entries()) {
+        const input = media[index];
+        if (input?.assetId !== entry.assetId || input.mimeType !== entry.mimeType) throw new Error('FROZEN_MEDIA_CHANGED');
+        await files.writeAsset(snapshotId, entry.contentHandleId, entry.mimeType, await readFrozenMediaBytes(input));
+      }
+      await this.write(path.join(this.snapshot(snapshotId), 'selection.json'), candidate, manifestLimit);
+      files.detachSnapshot(snapshotId);
+    } finally { await files.dispose(); }
   }
 
   async candidate(id: string, jobId: string): Promise<ExportPreparationCandidate> {

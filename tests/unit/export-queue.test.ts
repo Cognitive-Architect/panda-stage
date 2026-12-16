@@ -17,6 +17,7 @@ function queueHarness() {
   const inputs = new Map<string, FrozenExportInput>();
   const errors = new Map<string, Error>();
   const store = {
+    retain: vi.fn(async () => undefined),
     load: async () => QueueIndexSchema.parse(disk),
     save: async (index: QueueIndex) => { disk = QueueIndexSchema.parse(index); },
     freeze: vi.fn(async (_root: string, _snapshot: TrackedProjectSnapshot, request: QueueSubmission) => {

@@ -13,6 +13,7 @@ export const IPC_CHANNELS = Object.freeze({
   EXPORT_CANCEL_JOB: 'export:cancel-job',
   EXPORT_REVEAL_OUTPUT: 'export:reveal-output',
   EXPORT_JOB_UPDATE: 'export:job-update',
+  EXPORT_QUEUE_CONTROL: 'export:queue',
   EXPORT_PREPARATION_PROBE: 'export-preparation:probe',
   EXPORT_PREPARATION_SELECT_OUTPUT: 'export-preparation:select-output',
   EXPORT_PREPARATION_START: 'export-preparation:start',
