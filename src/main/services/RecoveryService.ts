@@ -16,7 +16,14 @@ import {
   type RecoveryCandidate,
   type RecoveryErrorCode,
 } from '../../shared/recovery-api';
-import { RecoveryFileSystemService } from './RecoveryFileSystemService';
+import {
+  RecoveryFileSystemService, recoveryCheckpointDigest, recoveryCheckpointPath,
+} from './RecoveryFileSystemService';
+import {
+  RECOVERY_SHOT_DELTA_VERSION, RecoveryDeltaCheckpointSchema, RecoveryShotDeltaSchema,
+  encodeRecoveryShotDelta, materializeRecoveryShotDelta,
+  type RecoveryCheckpoint, type RecoveryHeader,
+} from './recovery-shot-delta';
 import { RecoverySnapshotEncoder } from './recovery-snapshot-encoder';
 
 const RECOVERY_FILE_PATTERN =
@@ -50,6 +57,7 @@ export interface SessionRecoveryCleanupFailure {
 
 export interface SessionRecoveryWriteResult {
   candidate: RecoveryCandidate;
+  checkpoint?: RecoveryCheckpoint;
   removedFileNames: string[];
   cleanupFailures: SessionRecoveryCleanupFailure[];
 }
@@ -140,29 +148,33 @@ export class RecoveryService {
     rawProjectRoot: string,
     project: Project,
     ownedFileNames: ReadonlySet<string>,
+    previousCheckpoint?: RecoveryCheckpoint,
   ): Promise<SessionRecoveryWriteResult> {
     const projectRoot = path.resolve(rawProjectRoot);
-    const savedAtMs = Math.trunc(this.nowMs());
+    const checkpointTime = previousCheckpoint
+      ? Number(RECOVERY_FILE_PATTERN.exec(previousCheckpoint.candidateName)?.groups?.savedAtMs) : NaN;
+    const savedAtMs = Math.max(Math.trunc(this.nowMs()), Number.isFinite(checkpointTime) ? checkpointTime + 1 : 0);
     const fileName = this.fileName(project.id, savedAtMs);
 
     let candidate: RecoveryCandidate;
+    let checkpoint: RecoveryCheckpoint;
     try {
       const baseFormalModifiedAtMs =
         await this.fileSystem.projectModifiedAtMs(projectRoot);
-      // Preserve the self-contained on-disk contract while encoding only
-      // changed JSON fragments of the validated immutable Project.
+      // Compatible whole snapshot or one independent, checkpointed delta.
+      // Both keep the formal Project and existing recovery ownership intact.
       const header = RecoveryEnvelopeHeaderSchema.parse({
         schemaVersion: RECOVERY_SCHEMA_VERSION,
         projectId: project.id,
         savedAtMs,
         baseFormalModifiedAtMs,
       });
-      const recoveryFilePath =
-        await this.fileSystem.writeRecoveryAtomically(
-          projectRoot,
-          fileName,
-          this.sessionEncoder.encode(header, project),
-        );
+      const written = await this.publishSessionRecovery(
+        projectRoot, fileName, header, project,
+        previousCheckpoint && ownedFileNames.has(previousCheckpoint.candidateName) ? previousCheckpoint : undefined,
+      );
+      checkpoint = written.checkpoint;
+      const recoveryFilePath = written.recoveryFilePath;
       candidate = { ...RecoveryCandidateHeaderSchema.parse({
         projectRoot,
         recoveryFilePath,
@@ -188,7 +200,7 @@ export class RecoveryService {
     const recoveryDir = this.fileSystem.recoveryDirectory(projectRoot);
     for (const targetName of targets) {
       try {
-        await this.fileSystem.removeFile(path.join(recoveryDir, targetName));
+        await this.fileSystem.removeRecoveryCandidate(path.join(recoveryDir, targetName));
         removedFileNames.push(targetName);
       } catch (error) {
         cleanupFailures.push({
@@ -201,8 +213,46 @@ export class RecoveryService {
 
     return {
       candidate,
+      checkpoint,
       removedFileNames,
       cleanupFailures,
+    };
+  }
+
+  private async publishSessionRecovery(
+    projectRoot: string,
+    fileName: string,
+    header: RecoveryHeader,
+    project: Project,
+    previous?: RecoveryCheckpoint,
+  ): Promise<{ recoveryFilePath: string; checkpoint: RecoveryCheckpoint }> {
+    const target = path.join(this.fileSystem.recoveryDirectory(projectRoot), fileName);
+    if (previous) {
+      const delta = encodeRecoveryShotDelta(header, previous, project);
+      if (delta) {
+        const prior = path.join(path.dirname(target), previous.candidateName);
+        const source = previous.kind === 'linked' ? recoveryCheckpointPath(prior) : prior;
+        if (await this.fileSystem.linkRecoveryCheckpoint(projectRoot, source, target, previous.sha256)) {
+          try {
+            const recoveryFilePath = await this.fileSystem.writeRecoveryAtomically(projectRoot, fileName, delta, true);
+            return { recoveryFilePath, checkpoint: { ...previous, candidateName: fileName, kind: 'linked' } };
+          } catch (error) {
+            // This transaction owns only the companion until the atomic
+            // manifest is committed. The prior candidate must stay usable.
+            await this.fileSystem.removeFile(recoveryCheckpointPath(target)).catch(() => undefined);
+            throw error;
+          }
+        }
+      }
+    }
+    const serialized = this.sessionEncoder.encode(header, project);
+    const recoveryFilePath = await this.fileSystem.writeRecoveryAtomically(projectRoot, fileName, serialized);
+    return {
+      recoveryFilePath,
+      checkpoint: {
+        candidateName: fileName, kind: 'full', project,
+        byteLength: Buffer.byteLength(serialized), sha256: recoveryCheckpointDigest(serialized),
+      },
     };
   }
 
@@ -374,9 +424,9 @@ export class RecoveryService {
       );
     }
     try {
-      await this.fileSystem.removeFile(recoveryFilePath);
+      await this.fileSystem.removeRecoveryCandidate(recoveryFilePath);
       const remaining = await this.fileSystem.listRecoveryFiles(projectRoot);
-      if (remaining.includes(fileName)) {
+      if (remaining.includes(fileName) || remaining.includes(path.basename(recoveryCheckpointPath(recoveryFilePath)))) {
         throw new Error(`Recovery artifact remains: ${fileName}`);
       }
     } catch (error) {
@@ -404,7 +454,7 @@ export class RecoveryService {
       );
       await Promise.all(
         targets.map((name) =>
-          this.fileSystem.removeFile(
+          this.fileSystem.removeRecoveryCandidate(
             path.join(this.fileSystem.recoveryDirectory(projectRoot), name),
           ),
         ),
@@ -420,7 +470,7 @@ export class RecoveryService {
             RECOVERY_FILE_PATTERN.exec(name)?.groups?.projectId === projectId,
         )
         .map((name) =>
-          this.fileSystem.removeFile(
+          this.fileSystem.removeRecoveryCandidate(
             path.join(this.fileSystem.recoveryDirectory(projectRoot), name),
           ),
         ),
@@ -488,7 +538,7 @@ export class RecoveryService {
       );
       await Promise.all(
         targets.map((name) =>
-          this.fileSystem.removeFile(
+          this.fileSystem.removeRecoveryCandidate(
             path.join(this.fileSystem.recoveryDirectory(projectRoot), name),
           ),
         ),
@@ -505,7 +555,7 @@ export class RecoveryService {
             RECOVERY_FILE_PATTERN.exec(name)?.groups?.projectId === projectId,
         )
         .map((name) =>
-          this.fileSystem.removeFile(
+          this.fileSystem.removeRecoveryCandidate(
             path.join(this.fileSystem.recoveryDirectory(projectRoot), name),
           ),
         ),
@@ -610,6 +660,9 @@ export class RecoveryService {
     }
 
     const record = raw as Record<string, unknown>;
+    if (record.schemaVersion === RECOVERY_SHOT_DELTA_VERSION) {
+      return this.readShotDelta(projectRoot, recoveryFilePath, record, expectedProjectId);
+    }
     if (
       'schemaVersion' in record &&
       record.schemaVersion !== RECOVERY_SCHEMA_VERSION
@@ -740,6 +793,47 @@ export class RecoveryService {
         );
       }
       throw error;
+    }
+  }
+
+  private async readShotDelta(
+    projectRoot: string, recoveryFilePath: string, record: Record<string, unknown>, expectedProjectId?: string,
+  ): Promise<ParsedRecoveryCandidate> {
+    if (expectedProjectId && typeof record.projectId === 'string' && record.projectId !== expectedProjectId) {
+      throw new RecoveryServiceError('RECOVERY_PROJECT_MISMATCH', projectRoot, 'Recovery delta belongs to another Project.');
+    }
+    try {
+      const delta = RecoveryShotDeltaSchema.parse(record);
+      if (path.basename(recoveryFilePath) !== this.fileName(delta.projectId, delta.savedAtMs)) {
+        throw new Error('Recovery delta filename does not match its identity.');
+      }
+      const checkpointJson = await this.fileSystem.readRecoveryCheckpoint(
+        projectRoot, recoveryFilePath, delta.checkpointSha256,
+      );
+      const checkpoint = RecoveryDeltaCheckpointSchema.parse(JSON.parse(checkpointJson));
+      // A checkpoint is a complete project, not another delta or a reference
+      // back to current project.json (external saves may already have changed it).
+      const project = materializeRecoveryShotDelta(checkpoint, delta);
+      return {
+        candidate: {
+          ...RecoveryCandidateHeaderSchema.parse({
+            projectRoot, recoveryFilePath, projectId: delta.projectId, savedAtMs: delta.savedAtMs,
+          }),
+          project,
+        },
+        baseFormalModifiedAtMs: delta.baseFormalModifiedAtMs,
+      };
+    } catch (error) {
+      if (error instanceof UnsupportedSchemaVersionError) {
+        throw new RecoveryServiceError(
+          'RECOVERY_UNSUPPORTED_VERSION', projectRoot,
+          'The Project version in this recovery checkpoint is not supported.', { cause: error },
+        );
+      }
+      throw new RecoveryServiceError(
+        'RECOVERY_SCHEMA_INVALID', projectRoot,
+        'Cannot validate the recovery delta and its self-contained checkpoint.', { cause: error },
+      );
     }
   }
 

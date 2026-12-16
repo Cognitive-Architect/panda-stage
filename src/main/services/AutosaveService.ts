@@ -20,6 +20,7 @@ import {
 import { RECOVERY_DIRECTORY_NAME } from './RecoveryFileSystemService';
 import { ProjectOperationCoordinator } from './ProjectOperationCoordinator';
 import type { ProjectSaveSource } from './ProjectService';
+import type { RecoveryCheckpoint } from './recovery-shot-delta';
 
 const RECOVERY_FILE_PATTERN =
   /^(?<projectId>[0-9a-f-]{36})\.(?<savedAtMs>\d+)\.recovery\.json$/iu;
@@ -57,6 +58,7 @@ interface AutosaveSession {
   recoveryCleanup: Promise<void> | null;
   discarding: boolean;
   sessionWrittenFileNames: Set<string>;
+  recoveryCheckpoint?: RecoveryCheckpoint;
   adoptedRecoveryFileNames: Set<string>;
   knownPendingHistoricalFileNames: Set<string>;
   issuedRestoreReceipts: Map<string, IssuedRestoreReceipt>;
@@ -216,6 +218,7 @@ export class AutosaveService {
     if (!session) return;
     for (const fileName of settledFileNames) {
       session.sessionWrittenFileNames.delete(fileName);
+      if (session.recoveryCheckpoint?.candidateName === fileName) session.recoveryCheckpoint = undefined;
       session.adoptedRecoveryFileNames.delete(fileName);
       session.knownPendingHistoricalFileNames.delete(fileName);
     }
@@ -283,6 +286,7 @@ export class AutosaveService {
             projectRoot,
             project,
             previousSessionFiles,
+            ...(current.recoveryCheckpoint ? [current.recoveryCheckpoint] as const : []),
           );
           const latest = this.sessions.get(projectRoot);
           if (!latest) return;
@@ -297,6 +301,7 @@ export class AutosaveService {
           if (writtenFileName) {
             latest.sessionWrittenFileNames.add(writtenFileName);
           }
+          latest.recoveryCheckpoint = result.checkpoint;
           latest.lastSavedRevision = Math.max(
             latest.lastSavedRevision,
             revision,
@@ -672,6 +677,7 @@ export class AutosaveService {
         );
         for (const fileName of sessionOwned) {
           session.sessionWrittenFileNames.delete(fileName);
+          if (session.recoveryCheckpoint?.candidateName === fileName) session.recoveryCheckpoint = undefined;
         }
       }),
     );
