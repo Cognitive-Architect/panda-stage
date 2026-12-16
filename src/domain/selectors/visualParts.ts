@@ -1,3 +1,4 @@
+import { effectiveCompositionContent } from '../services/CompositionParameterService';
 import { projectShotDialogueVisual } from './temporalRender';
 import { resolveLayerCharacter } from './layerCharacterAppearance';
 import { hasAdaptiveBasis } from '../models/animationCore';
@@ -1639,11 +1640,11 @@ function compositionPartSourceMatrix(part: LayerVisualPart) {
   return groupAffine(t.x, t.y, t.scaleX, t.scaleY, t.rotation, t.offsetX, t.offsetY);
 }
 
-function resolveCompositionLayer(project: Project, evaluated: EvaluatedLayer, compositionId: string, timeMs: number,
+function resolveCompositionLayer(project: Project, layer: Layer, evaluated: EvaluatedLayer, compositionId: string, timeMs: number,
   unavailable: ((id: string) => boolean) | undefined, options?: { collectCandidates?: boolean }): LayerVisualParts {
   const definition = project.compositions?.find(item => item.id === compositionId);
   if (!definition) throw new Error('找不到合成定义。');
-  const content = definition.content;
+  const { content } = effectiveCompositionContent(project, definition, layer);
   const localTime = Math.min(Math.max(0, timeMs), Math.max(0, content.durationMs - 1e-6));
   const frame = evaluateShotAtTime(content, localTime, project);
   const internal = content.dialogues.length ? projectShotDialogueVisual(project, content, frame) : frame;
@@ -1714,7 +1715,7 @@ export function resolveLayerVisualParts(
   }
 
   const source = layer.source;
-  if (source.kind === 'composition') return resolveCompositionLayer(project, evaluated, source.compositionId, timeMs, isImageUnavailable, options);
+  if (source.kind === 'composition') return resolveCompositionLayer(project, layer, evaluated, source.compositionId, timeMs, isImageUnavailable, options);
   if (source.kind === 'control') {
     return {
       ...baseResult(evaluated, 'ordinary-image', null, [], null, { required: [], candidates: [], fallback: [] }),

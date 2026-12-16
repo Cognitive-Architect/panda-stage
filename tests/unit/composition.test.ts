@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { expect, it } from 'vitest';
 import { collectExportPreparationMedia } from '../../src/domain/export-preparation';
 import { evaluateShotAtTime, ProjectSchema, scanAssetReferences } from '../../src/domain';
-import { addCompositionInstance, createBlankComposition, planCompositionSeal, sealComposition } from '../../src/domain/services/CompositionService';
+import { addCompositionInstance, createBlankComposition, forkCompositionInstance, planCompositionSeal, planCompositionUnwrap, saveCompositionContent, sealComposition, unwrapCompositionInstance } from '../../src/domain/services/CompositionService';
 import { resolveCompositionAudioClips } from '../../src/domain/composition-playback';
 import { buildStageRenderModel } from '../../src/shared/stage/render-model';
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
@@ -21,7 +21,7 @@ it('keeps the original draw order, keyframe time, sound and linked parent when s
         from: { x: 300, y: 330 }, to: { x: 600, y: 390 }, easing: 'linear' }],
     }],
   });
-  expect(planCompositionSeal(withSound, shot.id, { layerIds: [IDS.layerAsset] }).blockers.join()).toContain('跨选区');
+  expect(planCompositionSeal(withSound, shot.id, { layerIds: [IDS.layerChar] }).blockers.join()).toContain('跨选区');
   const { project, instance, definition } = sealComposition(withSound, shot.id, {
     name: 'Action', layerIds: [IDS.layerAsset, IDS.layerChar], audioClipIds: [clipId],
   });
@@ -110,4 +110,111 @@ it('uses the normal Animator edit path inside a stable composition and restores 
     expect(selectionStore.getSelectedLayerId()).toBe(sealed.layerId);
     expect(canvasViewportStore.getSnapshot().navigation).toMatchObject({ zoom: 1.6, pan: { x: 47, y: -12 } });
   } finally { editorProjectStore.clear(); canvasViewportStore.reset(); }
+});
+
+
+it('forks a definition without disturbing the original and unwraps only an unmodified compatible instance', () => {
+  const base = buildProject();
+  const sealed = sealComposition(base, IDS.shot, { name: 'Duo', layerIds: [IDS.layerAsset, IDS.layerChar] });
+  const forked = forkCompositionInstance(sealed.project, IDS.shot, sealed.instance.id, 'Duo independent');
+  expect(forked.instance.id).toBe(sealed.instance.id);
+  expect(forked.definition.content.id).not.toBe(sealed.definition.content.id);
+  const updated = saveCompositionContent(forked.project, sealed.definition.id, { ...sealed.definition.content,
+    layers: sealed.definition.content.layers.map(layer => layer.id === IDS.layerAsset ? { ...layer, x: 123 } : layer),
+  });
+  expect(updated.compositions?.find(item => item.id === forked.definition.id)?.content.layers[0]?.x)
+    .toBe(base.shots[0]?.layers.find(layer => layer.id === IDS.layerAsset)?.x);
+  const restored = unwrapCompositionInstance(updated, IDS.shot, sealed.instance.id);
+  expect(restored.project.shots[0]?.layers).toEqual(base.shots[0]?.layers);
+  expect(restored.project.compositions).toHaveLength(2);
+  const altered = ProjectSchema.parse({ ...sealed.project, shots: sealed.project.shots.map(shot => ({ ...shot,
+    layers: shot.layers.map(layer => layer.id === sealed.instance.id ? { ...layer, scaleX: 1.3 } : layer),
+  })) });
+  expect(planCompositionUnwrap(altered, IDS.shot, sealed.instance.id).blockers.join()).toContain('不能无损展开');
+  expect(() => unwrapCompositionInstance(altered, IDS.shot, sealed.instance.id)).toThrow();
+});
+
+it('keeps public overrides local and preserves their effective values when making a composition independent', async () => {
+  const { effectiveCompositionContent, exposeCompositionParameter, setCompositionParameterOverride } =
+    await import('../../src/domain/services/CompositionParameterService');
+  const source = buildProject();
+  const first = sealComposition(source, IDS.shot, { name: 'Actor and prop', layerIds: [IDS.layerAsset, IDS.layerChar] });
+  const second = addCompositionInstance(first.project, IDS.shot, first.definition.id, { x: 1100 });
+  const exposed = exposeCompositionParameter(second.project, first.definition.id, 'Prop strength', { kind: 'opacity', layerId: IDS.layerAsset });
+  const withOverride = setCompositionParameterOverride(exposed.project, IDS.shot, first.instance.id, exposed.parameter.id, { kind: 'opacity', opacity: 0.4 });
+  const shared = withOverride.compositions![0]!;
+  const changed = saveCompositionContent(withOverride, shared.id, { ...shared.content,
+    layers: shared.content.layers.map(layer => layer.id === IDS.layerAsset ? { ...layer, opacity: 0.7 } : layer),
+  });
+  const current = changed.compositions![0]!;
+  const occurrences = changed.shots[0]!.layers.filter(layer => layer.source.kind === 'composition');
+  expect(occurrences.map(layer => effectiveCompositionContent(changed, current, layer).content.layers[0]?.opacity)).toEqual([0.4, 0.7]);
+  const forked = forkCompositionInstance(changed, IDS.shot, first.instance.id, 'Independent');
+  expect(forked.instance.compositionOverrides).toBeUndefined();
+  expect(forked.definition.content.layers[0]?.opacity).toBe(0.4);
+  expect(forked.project.compositions![0]!.content.layers[0]?.opacity).toBe(0.7);
+  expect(() => setCompositionParameterOverride(changed, IDS.shot, first.instance.id, exposed.parameter.id,
+    { kind: 'subtitle-text', text: 'Wrong unit' })).toThrow(/类型/);
+});
+
+it('forwards an outside prop to an internal moving layer and restores its original parent on unwrap', () => {
+  const raw = buildProject();
+  const base = ProjectSchema.parse({ ...raw, shots: raw.shots.map(shot => ({
+    ...shot, layers: shot.layers.map(layer => layer.id === IDS.layerChar ? { ...layer, parentLayerId: IDS.layerAsset } : layer),
+    timelineEvents: [{ id: randomUUID(), type: 'move', layerId: IDS.layerAsset, startMs: 0, endMs: 1200,
+      from: { x: 300, y: 380 }, to: { x: 500, y: 610 }, easing: 'linear' }],
+  })) });
+  const sealed = sealComposition(base, IDS.shot, { name: 'Moving attachment', layerIds: [IDS.layerAsset] });
+  const child = sealed.project.shots[0]?.layers.find(layer => layer.id === IDS.layerChar);
+  expect(child).toMatchObject({ parentLayerId: sealed.instance.id, parentAttachment: {
+    target: { kind: 'composition-child', layerId: IDS.layerAsset },
+  } });
+  for (const at of [0, 500, 1199]) {
+    const original = evaluateShotAtTime(base.shots[0]!, at, base).layers.find(layer => layer.id === IDS.layerChar);
+    const resolved = evaluateShotAtTime(sealed.project.shots[0]!, at, sealed.project).layers.find(layer => layer.id === IDS.layerChar);
+    expect(resolved?.parentAttachmentFallback).toBeUndefined();
+    expect(resolved?.parentSpace?.tx).toBeCloseTo(original!.parentSpace!.tx);
+    expect(resolved?.parentSpace?.ty).toBeCloseTo(original!.parentSpace!.ty);
+  }
+  const restored = unwrapCompositionInstance(sealed.project, IDS.shot, sealed.instance.id).project;
+  expect(restored.shots[0]?.layers.find(layer => layer.id === IDS.layerChar)?.parentLayerId).toBe(IDS.layerAsset);
+  expect(restored.shots[0]?.layers.find(layer => layer.id === IDS.layerChar)?.parentAttachment).toBeUndefined();
+});
+
+it('uses the formal cast swap only for the composition occurrence receiving an actor parameter', async () => {
+  const { effectiveCompositionContent, exposeCompositionParameter, setCompositionParameterOverride } =
+    await import('../../src/domain/services/CompositionParameterService');
+  const raw = buildProject();
+  const original = raw.characters[0]!;
+  if (original.mode !== 'single-image') throw new Error('Expected flat actors.');
+  const actorId = randomUUID(), voiceId = randomUUID(), expressionId = randomUUID();
+  const source = ProjectSchema.parse({ ...raw,
+    characters: [...raw.characters, { ...original, id: actorId, name: 'Stand-in',
+      baseAssetId: IDS.assetChar2, defaultVoiceProfileId: voiceId, defaultExpressionId: expressionId,
+      expressions: [{ id: expressionId, name: '正常', assetId: IDS.assetChar2 }] }],
+    voiceProfiles: [...raw.voiceProfiles, { ...raw.voiceProfiles[0], id: voiceId, characterId: actorId }],
+  });
+  const sealed = sealComposition(source, IDS.shot, { name: 'Actor', layerIds: [IDS.layerChar] });
+  const second = addCompositionInstance(sealed.project, IDS.shot, sealed.definition.id);
+  const exposed = exposeCompositionParameter(second.project, sealed.definition.id, '主演', { kind: 'actor', layerId: IDS.layerChar });
+  const changed = setCompositionParameterOverride(exposed.project, IDS.shot, second.layer.id, exposed.parameter.id,
+    { kind: 'actor', characterId: actorId });
+  const definition = changed.compositions![0]!;
+  const instances = changed.shots[0]!.layers.filter(layer => layer.source.kind === 'composition');
+  const shown = instances.map(instance => effectiveCompositionContent(changed, definition, instance));
+  expect(shown.map(item => item.warnings)).toEqual([[], []]);
+  expect(shown.map(item => item.content.layers[0]?.source)).toMatchObject([{ characterId: IDS.character }, { characterId: actorId }]);
+  expect(shown[1]?.content.layers[0]?.id).toBe(IDS.layerChar);
+});
+
+it('reports an unsupported cross-boundary mask without modifying any original layers', () => {
+  const raw = buildProject();
+  const project = ProjectSchema.parse({ ...raw, shots: raw.shots.map(shot => ({
+    ...shot, layers: shot.layers.map(layer => layer.id === IDS.layerAsset ? { ...layer, maskTargets: [IDS.layerChar] } : layer),
+  })) });
+  const original = JSON.stringify(project);
+  const selection = { name: 'Masked', layerIds: [IDS.layerAsset] };
+  expect(planCompositionSeal(project, IDS.shot, selection).blockers.join(' ')).toContain('遮罩');
+  expect(() => sealComposition(project, IDS.shot, selection)).toThrow(/遮罩/);
+  expect(JSON.stringify(project)).toBe(original);
 });

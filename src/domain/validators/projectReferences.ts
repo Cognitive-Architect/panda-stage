@@ -647,8 +647,15 @@ export function validateProjectReferences(
       }
       if (layer.source.kind === 'control') return;
       if (layer.source.kind === 'composition') {
-        if (!compositions.has(layer.source.compositionId)) addIssue(context,
+        const definition = compositions.get(layer.source.compositionId);
+        if (!definition) addIssue(context,
           [...pathPrefix, 'layers', layerIndex, 'source', 'compositionId'], 'Unknown composition definition.');
+        for (const [id, value] of Object.entries(layer.compositionOverrides ?? {})) {
+          const parameter = definition?.parameters?.find(item => item.id === id);
+          if (!parameter || parameter.target.kind !== value.kind || (value.kind === 'actor' && !characters.has(value.characterId))) {
+            addIssue(context, [...pathPrefix, 'layers', layerIndex, 'compositionOverrides', id], 'Unknown or incompatible composition parameter.');
+          }
+        }
         return;
       }
       const characterSource = layer.source;
@@ -1183,6 +1190,12 @@ export function validateProjectReferences(
       contentIds.add(definition.content.id);
       if (definition.content.sharedSceneLink) addIssue(context, [...prefix, 'sharedSceneLink'], 'A composition does not directly link a Shot shared scene.');
       validateShotContent(definition.content, prefix);
+      for (const [parameterIndex, { target }] of (definition.parameters ?? []).entries()) {
+        const valid = 'dialogueId' in target ? definition.content.dialogues.some(line => line.id === target.dialogueId)
+          : 'clipId' in target ? definition.content.audioClips.some(clip => clip.id === target.clipId)
+          : definition.content.layers.some(layer => layer.id === target.layerId && (target.kind !== 'actor' || layer.source.kind === 'character'));
+        if (!valid) addIssue(context, ['compositions', index, 'parameters', parameterIndex, 'target'], 'Unknown composition parameter target.');
+      }
       const edges = new Set(definition.content.layers.flatMap(layer => layer.source.kind === 'composition' && compositions.has(layer.source.compositionId)
         ? [layer.source.compositionId] : []));
       dependencies.set(definition.id, edges);

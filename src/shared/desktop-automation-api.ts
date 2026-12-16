@@ -1,3 +1,4 @@
+import { CompositionParameterTargetSchema, CompositionParameterValueSchema } from '../domain/models/compositionParameters';
 import { ResourceLibraryModeSchema } from '../domain/models/importProvenance';
 import { ResourceLibraryOperationSchema } from './resource-library-api';
 import { CharacterReplacementMappingOverridesSchema } from '../domain/models/characterSkin';
@@ -671,6 +672,16 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('composition.seal'), ...Scene, expectedRevision: TimeMsSchema,
     shotId: z.uuid(), title: z.string().trim().min(1).max(200), layerIds: z.array(z.uuid()).min(1).max(400),
     audioClipIds: z.array(z.uuid()).max(400).optional() }),
+  z.strictObject({ name: z.literal('composition.independent'), ...Scene, expectedRevision: TimeMsSchema,
+    shotId: z.uuid(), layerId: z.uuid(), title: z.string().trim().min(1).max(200) }),
+  z.strictObject({ name: z.literal('composition.plan-unwrap'), ...Scene, expectedRevision: TimeMsSchema,
+    shotId: z.uuid(), layerId: z.uuid() }),
+  z.strictObject({ name: z.literal('composition.unwrap'), ...Scene, expectedRevision: TimeMsSchema,
+    shotId: z.uuid(), layerId: z.uuid() }),
+  z.strictObject({ name: z.literal('composition.parameter.expose'), ...Scene, expectedRevision: TimeMsSchema,
+    compositionId: z.uuid(), title: z.string().trim().min(1).max(200), target: CompositionParameterTargetSchema }),
+  z.strictObject({ name: z.literal('composition.parameter.set'), ...Scene, expectedRevision: TimeMsSchema,
+    shotId: z.uuid(), layerId: z.uuid(), parameterId: z.uuid(), value: CompositionParameterValueSchema.nullable() }),
   z.strictObject({ name: z.literal('composition.enter'), ...Scene, expectedRevision: TimeMsSchema,
     compositionId: z.uuid(), layerId: z.uuid().optional() }),
   z.strictObject({ name: z.literal('composition.exit'), ...Scene, expectedRevision: TimeMsSchema }),

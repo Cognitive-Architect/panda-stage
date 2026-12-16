@@ -1,4 +1,5 @@
-import { addCompositionInstance, createBlankComposition, planCompositionSeal, sealComposition } from '../../domain/services/CompositionService';
+import { exposeCompositionParameter, setCompositionParameterOverride } from '../../domain/services/CompositionParameterService';
+import { addCompositionInstance, createBlankComposition, forkCompositionInstance, planCompositionSeal, planCompositionUnwrap, sealComposition, unwrapCompositionInstance } from '../../domain/services/CompositionService';
 import { enterCompositionEditor, exitCompositionEditor } from './compositionEditorContext';
 import { editNativeLibraryMode } from '../../domain/services/NativeResourceLibraryInstallation';
 import { setResourceLibraryCharacterMode } from '../../domain/services/ResourceLibraryCharacterSync';
@@ -899,6 +900,35 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       command: command.name, compositions: (current.project.compositions ?? []).map(item =>
         ({ id: item.id, name: item.name, contentId: item.content.id, width: item.width, height: item.height, durationMs: item.content.durationMs })),
     });
+    if (command.name === 'composition.plan-unwrap') return outcome(current.revision, { command: command.name,
+      blockers: planCompositionUnwrap(editorProjectStore.getEditingSnapshot()!.project, command.shotId, command.layerId).blockers,
+    });
+    if (command.name === 'composition.independent') {
+      const changed = editorProjectStore.editProjectWithResult(project => {
+        const result = forkCompositionInstance(project, command.shotId, command.layerId, command.title);
+        return { project: result.project, value: { definitionId: result.definition.id, layerId: result.instance.id } };
+      }, '独立化合成实例');
+      return outcome(current.revision, { command: command.name, ...changed.value });
+    }
+    if (command.name === 'composition.unwrap') {
+      const changed = editorProjectStore.editProjectWithResult(project => {
+        const result = unwrapCompositionInstance(project, command.shotId, command.layerId);
+        return { project: result.project, value: { layerIds: result.layerIds } };
+      }, '展开合成实例');
+      return outcome(current.revision, { command: command.name, ...changed.value });
+    }
+    if (command.name === 'composition.parameter.expose') {
+      const result = editorProjectStore.editProjectWithResult(project => {
+        const exposed = exposeCompositionParameter(project, command.compositionId, command.title, command.target);
+        return { project: exposed.project, value: exposed.parameter };
+      }, '公开合成参数');
+      return outcome(current.revision, { command: command.name, parameter: result.value });
+    }
+    if (command.name === 'composition.parameter.set') {
+      editorProjectStore.editProject(project =>
+        setCompositionParameterOverride(project, command.shotId, command.layerId, command.parameterId, command.value), '覆盖合成实例');
+      return outcome(current.revision, { command: command.name, parameterId: command.parameterId, layerId: command.layerId });
+    }
     if (command.name === 'composition.enter') return outcome(current.revision, {
       command: command.name, ...enterCompositionEditor(command.compositionId, command.layerId),
     });

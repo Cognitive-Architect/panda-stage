@@ -1,14 +1,16 @@
 import { useState, useSyncExternalStore } from 'react';
-import { addCompositionInstance, createBlankComposition, sealComposition } from '../../domain/services/CompositionService';
+import { addCompositionInstance, createBlankComposition, forkCompositionInstance, sealComposition, unwrapCompositionInstance } from '../../domain/services/CompositionService';
 import { editorProjectStore } from '../stores/EditorProjectStore';
 import { selectionStore } from '../stores/selectionStore';
 import { shotStore } from '../stores/shotStore';
+import { CompositionParameterControls } from './CompositionParameterControls';
 import { Button } from '../ui';
 import { enterCompositionEditor, exitCompositionEditor } from './compositionEditorContext';
 
 export function CompositionWorkspaceControls({ disabled = false }: { disabled?: boolean }) {
   const snapshot = useSyncExternalStore(editorProjectStore.subscribe, editorProjectStore.getEditingSnapshot);
   const shotId = useSyncExternalStore(shotStore.subscribe, shotStore.getCurrentShotId);
+  const layerId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedLayerId, selectionStore.getSelectedLayerId);
   const [name, setName] = useState('');
   const [width, setWidth] = useState('1920'), [height, setHeight] = useState('1080'), [duration, setDuration] = useState('2');
   const [selected, setSelected] = useState('');
@@ -20,6 +22,7 @@ export function CompositionWorkspaceControls({ disabled = false }: { disabled?: 
     catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); }
   };
   const compositionId = selected || snapshot.project.compositions?.[0]?.id;
+  const instance = snapshot.project.shots.find(shot => shot.id === shotId)?.layers.find(layer => layer.id === layerId && layer.source.kind === 'composition');
   return <details className="animation-key-selection">
     <summary>{current ? `正在编辑合成 · ${current.name}` : '合成'}</summary>
     <div className="animation-curve-fields">
@@ -66,6 +69,23 @@ export function CompositionWorkspaceControls({ disabled = false }: { disabled?: 
           selectionStore.setSelectedLayerIds([result.value], result.value);
         })}>放置实例</Button>
       </>}
+      {instance && shotId && <>
+        <Button disabled={disabled} variant="secondary" onClick={() => run(() => {
+          const forked = editorProjectStore.editProjectWithResult(project => {
+            const result = forkCompositionInstance(project, shotId, instance.id, name.trim() || `${instance.name} 副本`);
+            return { project: result.project, value: result.definition.id };
+          }, '独立化合成实例');
+          setSelected(forked.value);
+        })}>独立化选中实例</Button>
+        <Button disabled={disabled} variant="secondary" onClick={() => run(() => {
+          const expanded = editorProjectStore.editProjectWithResult(project => {
+            const result = unwrapCompositionInstance(project, shotId, instance.id);
+            return { project: result.project, value: result.layerIds };
+          }, '展开合成实例');
+          selectionStore.setSelectedLayerIds(expanded.value);
+        })}>原位展开</Button>
+      </>}
+      <CompositionParameterControls disabled={disabled} editing={current} instance={instance} shotId={shotId} project={snapshot.project} />
       {error && <p role="alert">{error}</p>}
     </div>
   </details>;

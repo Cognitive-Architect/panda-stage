@@ -1,3 +1,4 @@
+import { CompositionParameterOverridesSchema } from './compositionParameters';
 import { CreativeActionBindingSchema } from './creativeActionBinding';
 import { CharacterBonePoseValuesSchema } from './characterBonePose';
 import { z } from 'zod';
@@ -216,9 +217,17 @@ const GraphicNodeAttachmentTargetSchema = z
     'Graphic attachment target requires a stable identity path or legacy node path.',
   );
 
-export const LayerAttachmentTargetSchema = z.discriminatedUnion('kind', [
+export const LeafLayerAttachmentTargetSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('character-part'), partId: z.string().min(1) }),
   GraphicNodeAttachmentTargetSchema,
+]);
+
+export const LayerAttachmentTargetSchema = z.discriminatedUnion('kind', [
+  ...LeafLayerAttachmentTargetSchema.options,
+  z.strictObject({ kind: z.literal('composition-child'), layerId: IdSchema,
+    inner: LeafLayerAttachmentTargetSchema.optional(),
+    innerFallback: LayerSpaceMatrixSchema.optional(),
+  }),
 ]);
 
 export const LayerParentAttachmentSchema = z.strictObject({
@@ -381,6 +390,7 @@ export const LayerSchema = z
     id: IdSchema,
     name: NameSchema,
     source: LayerSourceSchema,
+    compositionOverrides: CompositionParameterOverridesSchema.optional(),
     /** Explicit unfinished visual, independent of file availability. */
     visualPlaceholder: z.literal(true).optional(),
     /** x/y are always the visual center of the layer on the 1920×1080 canvas. */
@@ -491,6 +501,9 @@ export const LayerSchema = z
         path: ['animationSourceRange'],
         message: 'Animation source ranges require an animation layer.',
       });
+    }
+    if (layer.compositionOverrides && layer.source.kind !== 'composition') {
+      context.addIssue({ code: 'custom', path: ['compositionOverrides'], message: 'Only a composition instance can override public parameters.' });
     }
     if (layer.animationTimeLink && layer.source.kind !== 'animation') {
       context.addIssue({

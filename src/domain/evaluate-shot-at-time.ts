@@ -1401,6 +1401,7 @@ function evaluatePreparedShot(
       id: layer.id,
       ...(pinWarp ? { pinWarp } : {}),
       ...(animationValues ? { animationValues, animationTimeMs: timeMs } : {}),
+      ...(layer.source.kind === 'composition' ? { animationTimeMs: timeMs } : {}),
       ...(actionMixedBoneValues && layer.endEffectorLocks?.length ? { actionBoneValues: boneEvalValues } : {}),
       ...(characterPartAttachments?.length ? { characterPartAttachments } : {}),
       ...(activeSkinId !== undefined ? { activeSkinId } : {}),

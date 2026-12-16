@@ -1,6 +1,11 @@
+import { multiplyAffineMatrices } from '../../shared/affine-matrix';
+import { evaluateShotAtTime } from '../evaluate-shot-at-time';
+import { layerPoseMatrix } from '../layer-parent-space';
+import { resolveCharacterActionRenderTransform } from '../selectors/visualParts';
+import { effectiveCompositionContent } from './CompositionParameterService';
 import { LAYER_ANCHOR } from '../constants';
 import { CompositionDefinitionSchema } from '../models/composition';
-import { LayerSchema } from '../models/layer';
+import { LayerSchema, type Layer } from '../models/layer';
 import { ProjectSchema, type Project } from '../models/project';
 import { ShotSchema, type Shot } from '../models/shot';
 import type { ShotRetainedBeyondDuration } from '../models/timelineIntelligence';
@@ -67,6 +72,7 @@ export function planCompositionSeal(project: Project, shotId: string, selection:
   const picked = new Set(selection.layerIds);
   const sounds = new Set(selection.audioClipIds ?? []);
   const blockers = new Set<string>();
+  const forwarded = new Set<string>();
   const ordered = [...shot.layers].sort((a, b) => a.zIndex - b.zIndex);
   const indexes = ordered.flatMap((layer, index) => picked.has(layer.id) ? [index] : []);
   const clipIds = new Set([...shot.audioClips, ...(shot.retainedBeyondDuration?.audioClips ?? [])].map(clip => clip.id));
@@ -83,7 +89,10 @@ export function planCompositionSeal(project: Project, shotId: string, selection:
     blockers.add('请保留与共享布景直接关联的图层。');
   for (const layer of shot.layers) {
     const inside = picked.has(layer.id);
-    const parentIds = [layer.parentLayerId, ...((layer.parentKeys ?? []).map(key => key.parentLayerId)),
+    const canForward = !inside && !!layer.parentLayerId && picked.has(layer.parentLayerId) &&
+      !layer.parentKeys?.length && layer.parentAttachment?.target.kind !== 'composition-child';
+    if (canForward) forwarded.add(layer.id);
+    const parentIds = [canForward ? undefined : layer.parentLayerId, ...((layer.parentKeys ?? []).map(key => key.parentLayerId)),
       ...((shot.retainedBeyondDuration?.parentKeys ?? []).filter(entry => entry.layerId === layer.id).map(entry => entry.key.parentLayerId)),
       ...((layer.parkedRigParents ?? []).map(key => key.parentId))].filter((id): id is string => !!id);
     const targetIds = [...parentIds, ...(layer.maskTargets ?? []), layer.animationTimeLink?.sourceLayerId,
@@ -100,6 +109,9 @@ export function planCompositionSeal(project: Project, shotId: string, selection:
       layer.depthKeys?.length || layer.endEffectorLocks?.some(lock => lock.space === 'stage')))
       blockers.add(`“${layer.name}”包含暂不能等效封装的遮罩、效果或舞台空间设置。`);
   }
+  if (shot.creativeIntents?.some(intent => intent.kind === 'action' && picked.has(intent.layerId))) {
+    blockers.add('选中图层还有外层创作意图；请先将其明确应用或移除。');
+  }
   const events = [...shot.timelineEvents, ...(shot.retainedBeyondDuration?.timelineEvents ?? [])];
   const eventLayers = new Map(events.map(event => [event.id, event.layerId]));
   const dialogues = new Set(shot.dialogues.filter(line => line.speakerLayerId && picked.has(line.speakerLayerId)).map(line => line.id));
@@ -114,7 +126,7 @@ export function planCompositionSeal(project: Project, shotId: string, selection:
       : anchor.target.kind === 'motion' ? anchor.target.layerId : undefined;
     if (dialogues.has(anchor.dialogueId) !== Boolean(layer && picked.has(layer))) blockers.add('对白锚点跨越选区；请保持对白和目标运动在同一侧。');
   }
-  return { shot, picked, sounds, dialogues, indexes, blockers: [...blockers] };
+  return { shot, picked, sounds, dialogues, indexes, forwarded, blockers: [...blockers] };
 }
 
 function retainedFor(value: ShotRetainedBeyondDuration | undefined, inside: (layerId: string) => boolean,
@@ -131,7 +143,7 @@ export function sealComposition(project: Project, shotId: string, selection: Sea
   dependencies: CompositionDependencies = {}) {
   const plan = planCompositionSeal(project, shotId, selection);
   if (!plan.shot || plan.blockers.length) throw new Error(plan.blockers.join('；'));
-  const { shot, picked, sounds, dialogues, indexes } = plan;
+  const { shot, picked, sounds, dialogues, indexes, forwarded } = plan;
   const parent = project.compositions?.find(item => item.content.id === shotId);
   const width = parent?.width ?? project.width, height = parent?.height ?? project.height;
   const createId = dependencies.createId ?? (() => crypto.randomUUID());
@@ -150,8 +162,24 @@ export function sealComposition(project: Project, shotId: string, selection: Sea
     anchor: LAYER_ANCHOR, x: width / 2, y: height / 2, locked: false, flipX: false, zIndex: indexes[0]!,
   });
   const ordered = [...shot.layers].sort((a, b) => a.zIndex - b.zIndex);
+  const frame = forwarded.size ? evaluateShotAtTime(shot, 0, project) : undefined;
+  const centered = { a: 1, b: 0, c: 0, d: 1, tx: -width / 2, ty: -height / 2 };
   const layers = [...ordered.slice(0, indexes[0]), instance, ...ordered.slice(indexes.at(-1)! + 1)]
-    .map((layer, zIndex) => layer.zIndex === zIndex ? layer : { ...layer, zIndex });
+    .map((layer, zIndex): Layer => {
+      if (!forwarded.has(layer.id)) return layer.zIndex === zIndex ? layer : { ...layer, zIndex };
+      const owner = frame?.layers.find(item => item.id === layer.parentLayerId);
+      if (!owner) throw new Error('无法在封装前验证外层挂接目标。');
+      const oldAttachment = layer.parentAttachment;
+      if (oldAttachment?.target.kind === 'composition-child') throw new Error('暂不支持转接多级合成挂点。');
+      const pose = layerPoseMatrix(resolveCharacterActionRenderTransform(owner));
+      const ownerInSource = owner.parentSpace ? multiplyAffineMatrices(owner.parentSpace, pose) : pose;
+      const localOwner = multiplyAffineMatrices(centered, ownerInSource);
+      return { ...layer, zIndex, parentLayerId: instance.id, parentAttachment: {
+        target: { kind: 'composition-child', layerId: owner.id,
+          ...(oldAttachment ? { inner: oldAttachment.target, innerFallback: oldAttachment.ownerLocalFallback } : {}) },
+        ownerLocalFallback: oldAttachment ? multiplyAffineMatrices(localOwner, oldAttachment.ownerLocalFallback) : localOwner,
+      } };
+    });
   const outer = { ...shot, layers, timelineEvents: shot.timelineEvents.filter(event => !inside(event.layerId)),
     audioClips: shot.audioClips.filter(clip => !containsSound(clip.id)), dialogues: shot.dialogues.filter(line => !dialogues.has(line.id)),
     dialogueAnchors: shot.dialogueAnchors?.filter(anchor => !dialogues.has(anchor.dialogueId)),
@@ -163,4 +191,104 @@ export function sealComposition(project: Project, shotId: string, selection: Sea
     compositions: [...(project.compositions ?? []).map(item => item.id === parent?.id ? { ...item, content: outer, updatedAt: definition.updatedAt } : item), definition],
   });
   return { project: result, definition: result.compositions!.find(item => item.id === definition.id)!, instance };
+}
+
+function compositionInstance(project: Project, shotId: string, layerId: string) {
+  const parent = project.compositions?.find(item => item.content.id === shotId);
+  const shot = parent?.content ?? project.shots.find(item => item.id === shotId);
+  const layer = shot?.layers.find(item => item.id === layerId);
+  const definitionId = layer?.source.kind === 'composition' ? layer.source.compositionId : null;
+  const definition = project.compositions?.find(item => item.id === definitionId);
+  if (!shot || !layer || !definition) throw new Error('找不到选定的合成实例。');
+  return { parent, shot, layer, definition };
+}
+
+export function forkCompositionInstance(project: Project, shotId: string, layerId: string, name: string, dependencies: CompositionDependencies = {}) {
+  const { shot, parent, layer, definition } = compositionInstance(project, shotId, layerId);
+  if (shotApproval(project, shotId)?.status === 'approved') throw new Error('请先解除镜头定稿。');
+  const id = dependencies.createId ?? (() => crypto.randomUUID());
+  const resolved = effectiveCompositionContent(project, definition, layer);
+  if (resolved.warnings.length) throw new Error(resolved.warnings.join('；'));
+  const clone = { ...makeComposition(project, { name, width: definition.width, height: definition.height, durationMs: definition.content.durationMs },
+    dependencies, { ...structuredClone(resolved.content), id: id(), name }), parameters: structuredClone(definition.parameters) };
+  const instance = { ...layer, compositionOverrides: undefined, source: { kind: 'composition' as const, compositionId: clone.id } };
+  const updated = { ...shot, layers: shot.layers.map(item => item.id === layerId ? instance : item) };
+  return { instance, definition: clone, project: ProjectSchema.parse({ ...project, updatedAt: clone.updatedAt,
+    shots: parent ? project.shots : project.shots.map(item => item.id === shotId ? updated : item),
+    compositions: [...(project.compositions ?? []).map(item => item.id === parent?.id
+      ? { ...item, content: updated, updatedAt: clone.updatedAt } : item), clone],
+  }) };
+}
+
+export function planCompositionUnwrap(project: Project, shotId: string, layerId: string) {
+  const { parent, shot, layer, definition } = compositionInstance(project, shotId, layerId);
+  const effective = effectiveCompositionContent(project, definition, layer);
+  const source = effective.content;
+  const blockers = new Set<string>(effective.warnings);
+  const width = parent?.width ?? project.width, height = parent?.height ?? project.height;
+  if (shotApproval(project, shotId)?.status === 'approved') blockers.add('请先解除镜头定稿。');
+  if (project.shotTakes?.some(item => item.shotId === shotId && item.takes.length > 1))
+    blockers.add('此镜头含备用演法；展开会影响方案中的稳定身份，请先独立复制镜头。');
+  if (definition.width !== width || definition.height !== height || source.durationMs !== shot.durationMs ||
+    layer.x !== width / 2 || layer.y !== height / 2 || layer.scaleX !== 1 || layer.scaleY !== 1 ||
+    layer.rotationDeg !== 0 || layer.opacity !== 1 || layer.flipX || !layer.visible || layer.shotMotion || layer.parentLayerId ||
+    layer.parentKeys?.length || layer.maskTargets || layer.visualEffects || layer.depth || layer.depthKeys?.length || layer.cameraSpace === 'screen') {
+    blockers.add('实例有独立变形、时间范围、裁剪画幅或效果，当前不能无损展开；可保留合成。');
+  }
+  if (source.camera || source.backgroundLayerId) blockers.add('合成有独立机位或背景规则，当前不能无损展开。');
+  const restoredBindings = new Set(shot.layers.filter(item => item.parentLayerId === layerId &&
+    item.parentAttachment?.target.kind === 'composition-child'
+    && source.layers.some(inner => item.parentAttachment?.target.kind === 'composition-child' && inner.id === item.parentAttachment.target.layerId))
+    .filter(item => !item.parentKeys?.length).map(item => item.id));
+  if (shot.timelineEvents.some(event => event.layerId === layerId) || shot.retainedBeyondDuration?.timelineEvents.some(event => event.layerId === layerId) ||
+      shot.layers.some(item => item.id !== layerId && ((item.parentLayerId === layerId && !restoredBindings.has(item.id)) ||
+        item.parentKeys?.some(key => key.parentLayerId === layerId) || item.maskTargets?.includes(layerId) ||
+        item.animationTimeLink?.sourceLayerId === layerId || item.parkedRigParents?.some(key => key.parentId === layerId))) ||
+      Object.values(shot.sharedSceneLink?.memberLayerIds ?? {}).includes(layerId))
+    blockers.add('外层仍有事件、层级、时间链接或遮罩指向此实例；请处理这些关系后再展开。');
+  const collides = (a: readonly { id: string }[], b: readonly { id: string }[]) => {
+    const ids = new Set(a.map(item => item.id));
+    return b.some(item => ids.has(item.id));
+  };
+  if (collides(shot.layers, source.layers) || collides(shot.timelineEvents, source.timelineEvents) ||
+    collides(shot.audioClips, source.audioClips) || collides(shot.dialogues, source.dialogues) ||
+    collides(shot.dialogueAnchors ?? [], source.dialogueAnchors ?? []) ||
+    collides(shot.recurringRules ?? [], source.recurringRules ?? []))
+    blockers.add('已有同一来源的层、事件或对白身份；现有结构不会被覆盖。');
+  return { parent, shot, layer, definition, source, restoredBindings, blockers: [...blockers] };
+}
+
+export function unwrapCompositionInstance(project: Project, shotId: string, layerId: string, dependencies: CompositionDependencies = {}) {
+  const planned = planCompositionUnwrap(project, shotId, layerId);
+  if (planned.blockers.length) throw new Error(planned.blockers.join('；'));
+  const { shot, parent, source, restoredBindings } = planned;
+  const at = (dependencies.now ?? (() => new Date()))().toISOString();
+  const rawTail = (shot.retainedBeyondDuration || source.retainedBeyondDuration) ? {
+    timelineEvents: [...shot.retainedBeyondDuration?.timelineEvents ?? [], ...source.retainedBeyondDuration?.timelineEvents ?? []],
+    audioClips: [...shot.retainedBeyondDuration?.audioClips ?? [], ...source.retainedBeyondDuration?.audioClips ?? []],
+    motionKeys: [...shot.retainedBeyondDuration?.motionKeys ?? [], ...source.retainedBeyondDuration?.motionKeys ?? []],
+    cameraKeys: shot.retainedBeyondDuration?.cameraKeys ?? [],
+    depthKeys: [...shot.retainedBeyondDuration?.depthKeys ?? [], ...source.retainedBeyondDuration?.depthKeys ?? []],
+    parentKeys: [...shot.retainedBeyondDuration?.parentKeys ?? [], ...source.retainedBeyondDuration?.parentKeys ?? []],
+    controllerKeys: [...shot.retainedBeyondDuration?.controllerKeys ?? [], ...source.retainedBeyondDuration?.controllerKeys ?? []],
+  } : undefined;
+  const inside = [...source.layers].sort((a, b) => a.zIndex - b.zIndex);
+  const updated = ShotSchema.parse({ ...shot,
+    layers: [...shot.layers].sort((a, b) => a.zIndex - b.zIndex).flatMap(item => item.id === layerId ? inside : [item])
+      .map((item, zIndex) => {
+        const target = item.parentAttachment?.target;
+        if (!restoredBindings.has(item.id) || target?.kind !== 'composition-child') return { ...item, zIndex };
+        return { ...item, zIndex, parentLayerId: target.layerId, parentAttachment: target.inner && target.innerFallback
+          ? { target: target.inner, ownerLocalFallback: target.innerFallback } : undefined };
+      }),
+    timelineEvents: [...shot.timelineEvents, ...source.timelineEvents], audioClips: [...shot.audioClips, ...source.audioClips],
+    dialogues: [...shot.dialogues, ...source.dialogues],
+    ...(shot.dialogueAnchors || source.dialogueAnchors ? { dialogueAnchors: [...shot.dialogueAnchors ?? [], ...source.dialogueAnchors ?? []] } : {}),
+    ...(shot.recurringRules || source.recurringRules ? { recurringRules: [...shot.recurringRules ?? [], ...source.recurringRules ?? []] } : {}),
+    ...(rawTail ? { retainedBeyondDuration: rawTail } : {}),
+  });
+  return { layerIds: inside.map(item => item.id), project: ProjectSchema.parse({ ...project, updatedAt: at,
+    shots: parent ? project.shots : project.shots.map(item => item.id === shotId ? updated : item),
+    compositions: project.compositions?.map(item => item.id === parent?.id ? { ...item, content: updated, updatedAt: at } : item),
+  }) };
 }

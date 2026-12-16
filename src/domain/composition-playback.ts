@@ -1,3 +1,4 @@
+import { effectiveCompositionContent } from './services/CompositionParameterService';
 import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex } from '@noble/hashes/utils';
 import type { Dialogue } from './models/dialogue';
@@ -31,15 +32,16 @@ function occurrenceUuid(path: string) {
 }
 
 function walkOrdinaryOccurrences(project: Project, origin: Shot, visit: (shot: Shot, path: string, endMs: number) => void) {
-  const definitions = new Map((project.compositions ?? []).map(item => [item.id, item.content]));
+  const definitions = new Map((project.compositions ?? []).map(item => [item.id, item]));
   const visited = new Set<string>();
   const walk = (source: Shot, path: string, visibleEnd: number) => {
     for (const layer of source.layers) {
       if (layer.source.kind !== 'composition' || !layer.visible) continue;
       const composition = layer.source.compositionId;
       if (visited.has(composition)) continue;
-      const content = definitions.get(composition);
-      if (!content) continue;
+      const definition = definitions.get(composition);
+      if (!definition) continue;
+      const { content } = effectiveCompositionContent(project, definition, layer);
       const occurrence = path + ':' + layer.id;
       const end = Math.min(visibleEnd, content.durationMs);
       visit(content, occurrence, end);
