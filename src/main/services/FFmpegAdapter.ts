@@ -1576,16 +1576,21 @@ export class FFmpegAdapter {
         request.names.some((name, index) => name !== 'segment-' + String(index).padStart(3, '0') + '.mp4')) {
       throw new Error('Invalid closed segment order.');
     }
-    const list = path.join(request.directory, 'segments.ffconcat');
+    const directory = path.resolve(request.directory);
+    const outputPath = path.resolve(request.outputPath);
+    const listName = 'segments.ffconcat';
+    const list = path.join(directory, listName);
     await writeFile(list, ['ffconcat version 1.0',
       ...request.names.flatMap((name, index) => index < request.names.length - 1
         ? [`file '${name}'`, 'duration 2.000000'] : [`file '${name}'`]), ''].join('\n'), { flag: 'wx' });
     signal.throwIfAborted();
-    await this.assertOverwriteAllowed(request.outputPath, false);
+    await this.assertOverwriteAllowed(outputPath, false);
+    // The bundled legacy concat demuxer resolves entries using only '/', so
+    // a backslash-form absolute list silently resolves them in the app's cwd.
     const args = ['-v', 'error', '-xerror', '-n', '-protocol_whitelist', 'file', '-f', 'concat', '-safe', '1',
-      '-auto_convert', '0', '-i', list, '-map', '0:v:0', '-an', '-c:v', 'copy',
-      '-video_track_timescale', String(request.fps * 1000), '-movflags', '+faststart', request.outputPath];
-    const result = await this.runProcess(this.ffmpegPath, args, { signal });
+      '-auto_convert', '0', '-i', listName, '-map', '0:v:0', '-an', '-c:v', 'copy',
+      '-video_track_timescale', String(request.fps * 1000), '-movflags', '+faststart', outputPath];
+    const result = await this.runProcess(this.ffmpegPath, args, { signal, cwd: directory });
     signal.throwIfAborted();
     if (result.code !== 0 || result.stderr.trim()) throw new Error('Could not join independent MP4 segments.');
   }

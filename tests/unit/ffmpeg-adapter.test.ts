@@ -89,6 +89,28 @@ describe('FFmpegAdapter', () => {
     await rm(temporaryRoot, { recursive: true, force: true });
   });
 
+  it('opens a portable relative concat list in its owned working directory', async () => {
+    const directory = path.join(temporaryRoot, 'staging with spaces');
+    await mkdir(directory);
+    const outputPath = path.join(temporaryRoot, 'joined.mp4');
+    const runner = new FakeRunner([{ code: 0, signal: null, stdout: '', stderr: '' }]);
+    const adapter = new FFmpegAdapter({ runner });
+    const { signal } = new AbortController();
+    await adapter.joinIndependentMp4Segments({
+      directory, outputPath, names: ['segment-000.mp4', 'segment-001.mp4'], fps: 24,
+    }, signal);
+    expect(await readFile(path.join(directory, 'segments.ffconcat'), 'utf8')).toBe([
+      'ffconcat version 1.0', "file 'segment-000.mp4'", 'duration 2.000000', "file 'segment-001.mp4'", '',
+    ].join('\n'));
+    expect(runner.calls).toHaveLength(1);
+    expect(runner.calls[0]).toMatchObject({ options: { cwd: directory, signal } });
+    expect(runner.calls[0]?.args).toEqual([
+      '-v', 'error', '-xerror', '-n', '-protocol_whitelist', 'file', '-f', 'concat', '-safe', '1',
+      '-auto_convert', '0', '-i', 'segments.ffconcat', '-map', '0:v:0', '-an', '-c:v', 'copy',
+      '-video_track_timescale', '24000', '-movflags', '+faststart', outputPath,
+    ]);
+  });
+
   it('reads the FFmpeg version and requires libx264', async () => {
     const runner = new FakeRunner([VERSION_RESULT, ENCODERS_RESULT]);
     const adapter = new FFmpegAdapter({

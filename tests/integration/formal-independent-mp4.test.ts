@@ -104,7 +104,7 @@ it('joins verified independent GOPs, rerenders only the edited interval and reco
       return { result, outputPath, captures: [...captures] };
     };
     const initial = await deliver('first', project);
-    expect(initial.result.deliveryWarnings ?? []).toEqual([]);
+    expect(initial.result.deliveryWarnings ?? [], initial.result.diagnostics?.join('；')).toEqual([]);
     expect(initial.result.render).toMatchObject({ encodedSegmentsReused: 0, encodedFramesReused: 0 });
     expect(initial.captures).toHaveLength(108);
     const revised = await deliver('revised', edited);
@@ -139,6 +139,7 @@ it('joins verified independent GOPs, rerenders only the edited interval and reco
     const fallback = await deliver('safe-fallback', edited);
     expect(fallback.result.render).not.toHaveProperty('encodedSegmentsReused');
     expect(fallback.result.deliveryWarnings?.join(' ')).toContain('按原方式导出');
+    expect(fallback.result.diagnostics).toContain('独立 MP4：片段拼接失败。');
     expect(fallback.result.probe).toMatchObject({ hasAudio: true, frameCount: 108, fps });
   } finally {
     vi.unstubAllEnvs();

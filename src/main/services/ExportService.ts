@@ -1,7 +1,7 @@
 import { ExportReplacementRecoveryError } from './FileSystemService';
 import { readFrozenMediaBytes } from './ExportPreparationService';
 import type { ExportVisualIntermediate } from './export-visual-intermediate';
-import { planIndependentMp4Segments, runIndependentMp4 } from './export-independent-mp4';
+import { IndependentMp4Error, planIndependentMp4Segments, runIndependentMp4 } from './export-independent-mp4';
 import { ExportVisualCache, prepareFrozenVisualReuse } from './export-still-shot';
 import { openExportFrameCheckpoint, type ExportFrameCheckpoint } from './export-frame-checkpoint';
 import { PassThrough, type Readable } from 'node:stream';
@@ -1598,7 +1598,7 @@ export class ExportService {
               encodedFramesReused: result.encodedFramesReused };
             record.diagnostics = [...(record.diagnostics ?? []), `独立 MP4 画轨：复用 ${result.encodedSegmentsReused} 段 / ${result.encodedFramesReused} 帧。`];
             mark('independentSegmentsMs');
-          } catch {
+          } catch (error) {
             this.throwIfCancelled(active);
             await assertOutputTargetUnchanged();
             this.throwIfCancelled(active);
@@ -1607,6 +1607,9 @@ export class ExportService {
             visualReuse = createVisualReuse();
             checkpoint = await openCheckpoint();
             renderPathStable = true;
+            if (error instanceof IndependentMp4Error) {
+              record.diagnostics = [...(record.diagnostics ?? []), error.message];
+            }
             record.deliveryWarnings = [...(record.deliveryWarnings ?? []), '独立片段输出不可用，已用同一冻结工程按原方式导出。'];
           }
         }

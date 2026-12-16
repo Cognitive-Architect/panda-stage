@@ -13,6 +13,13 @@ import { isFrozenStill } from './export-still-shot';
 type Adapter = Pick<FFmpegAdapter, 'encodeIndependentMp4Segment' | 'inspectIndependentMp4' | 'joinIndependentMp4Segments'>;
 type Layout = { from: number; count: number; cacheKey: string; legacyKey?: string; name: string };
 type Profile = { width: number; height: number; fps: ExportOutputFps; quality?: 'standard' | 'high' | 'compact' };
+type FailureStage = '分段渲染与编码' | '片段校验' | '片段拼接' | '成轨校验';
+export class IndependentMp4Error extends Error {
+  constructor(readonly stage: FailureStage, cause: unknown) {
+    super('独立 MP4：' + stage + '失败。', { cause });
+  }
+}
+
 const maximumSegments = 48;
 const segmentCacheBytes = 2 * 1024 * 1024;
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -107,6 +114,7 @@ export async function runIndependentMp4<T>(options: {
   const { layout, directory, cacheRoot, outputPath, profile, adapter, fs, signal, verifyRoute, render } = options;
   const privateCache = await ownedFolder(cacheRoot) && await ownedFolder(path.join(cacheRoot, 'segments'))
     ? path.join(cacheRoot, 'segments') : undefined;
+  let stage: FailureStage = '分段渲染与编码';
   let currentIndex = 0;
   let stream: PassThrough | undefined;
   let running: Promise<void> | undefined;
@@ -177,17 +185,21 @@ export async function runIndependentMp4<T>(options: {
         stream = undefined;
         running = undefined;
         if (encodeError) throw encodeError;
+        stage = '片段校验';
         const found = await validate(file, chunk);
         if (signature && signature !== found) throw new Error('Independent MP4 segments have different decoder configuration.');
         signature ??= found;
         assertRoute();
         await cache?.retain(file, signal);
         currentIndex++;
+        stage = '分段渲染与编码';
       },
     });
     if (currentIndex !== layout.length) throw new Error('Independent MP4 segment count mismatch.');
     assertRoute();
+    stage = '片段拼接';
     await adapter.joinIndependentMp4Segments({ directory, outputPath, names: layout.map(chunk => chunk.name), fps: profile.fps }, signal);
+    stage = '成轨校验';
     const assembled = await adapter.inspectIndependentMp4(outputPath, { ...profile,
       frameCount: layout.reduce((n, chunk) => n + chunk.count, 0), keyFrames: layout.map(chunk => chunk.from),
     }, signal);
@@ -196,7 +208,7 @@ export async function runIndependentMp4<T>(options: {
     return { renderResult, encodedSegmentsReused, encodedFramesReused };
   } catch (error) {
     await fs.cleanupFinalOutputStaging(outputPath);
-    throw error;
+    throw new IndependentMp4Error(stage, error);
   } finally {
     stream?.destroy();
     await running;
