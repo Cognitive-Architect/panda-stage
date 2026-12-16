@@ -19,6 +19,7 @@ export const ExportOutputConfigurationSchema = z.object({
   height: z.number().int().min(2).max(8192),
   fps: ExportOutputFpsSchema,
   fit: z.enum(['fit', 'crop']),
+  cropPosition: z.number().min(0).max(1).optional(),
   quality: z.enum(['standard', 'high', 'compact']),
   videoBitrateKbps: z.number().int().min(100).max(100_000).optional(),
   background: z.string().regex(/^#[0-9a-f]{6}$/iu).optional(),
@@ -97,9 +98,11 @@ export function configureFormalOutput(
 }
 
 export function fitExportRectangle(sourceWidth: number, sourceHeight: number,
-  width: number, height: number, fit: 'fit' | 'crop') {
+  width: number, height: number, fit: 'fit' | 'crop', cropPosition = 0.5) {
   const scale = (fit === 'crop' ? Math.max : Math.min)(width / sourceWidth, height / sourceHeight);
   const w = sourceWidth * scale;
   const h = sourceHeight * scale;
-  return { x: (width - w) / 2, y: (height - h) / 2, width: w, height: h, scale };
+  // Only the overflowing axis moves. A missing position is the original centered crop.
+  const position = fit === 'crop' ? cropPosition : 0.5;
+  return { x: (width - w) * position, y: (height - h) * position, width: w, height: h, scale };
 }

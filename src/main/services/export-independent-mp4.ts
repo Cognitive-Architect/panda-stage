@@ -1,18 +1,31 @@
 import { createHash } from 'node:crypto';
-import { lstat, mkdir, unlink } from 'node:fs/promises';
+import { link, mkdir, unlink } from 'node:fs/promises';
+import { availableParallelism } from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
+import { setImmediate } from 'node:timers/promises';
+import { writeEncoderFrame } from './export-encoder-write';
+import { evaluateAnimationTrackAtTime } from '../../domain/evaluate-animation-core';
+import { normalizeShotTimeMs } from '../../domain/evaluate-shot-at-time';
+import { approvedShotIds } from '../../domain/services/ShotFinalService';
+import type { Shot } from '../../domain/models';
+import type { IdleShotHints } from '../../shared/export-idle';
 import type { ProjectFrameScheduleEntry } from '../../shared/export-types';
 import type { ExportOutputFps } from '../../shared/export-output-profile';
 import type { FrameFileSystem } from './FileSystemService';
 import type { FFmpegAdapter } from './FFmpegAdapter';
 import type { FrozenExportInput } from './ExportPreparationService';
 import { EncodedExportCheckpoint } from './export-encoded-checkpoint';
+import {
+  existingCacheFolder, MAX_EXPORT_SEGMENTS as maximumSegments, readSegmentSlots, SEGMENT_CACHE_BYTES as segmentCacheBytes,
+} from './export-cache-budget';
 import { isFrozenStill } from './export-still-shot';
+import { frozenVisualInputs, pictureSettings, visualManifest } from './export-visual-inputs';
+import { prepareRepeatFrame } from './export-repeat-frame';
 
 type Adapter = Pick<FFmpegAdapter, 'encodeIndependentMp4Segment' | 'inspectIndependentMp4' | 'joinIndependentMp4Segments'>;
-type Layout = { from: number; count: number; cacheKey: string; legacyKey?: string; name: string };
-type Profile = { width: number; height: number; fps: ExportOutputFps; quality?: 'standard' | 'high' | 'compact' };
+type Layout = { from: number; count: number; cacheKey: string; legacyKey?: string; name: string; shotId?: string; localStartMs?: number; priority?: boolean };
+type Profile = { width: number; height: number; fps: ExportOutputFps; quality?: 'standard' | 'high' | 'compact'; raw?: boolean };
 type FailureStage = '分段渲染与编码' | '片段校验' | '片段拼接' | '成轨校验';
 export class IndependentMp4Error extends Error {
   constructor(readonly stage: FailureStage, cause: unknown) {
@@ -20,19 +33,104 @@ export class IndependentMp4Error extends Error {
   }
 }
 
-const maximumSegments = 48;
-const segmentCacheBytes = 2 * 1024 * 1024;
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
-export function planIndependentMp4Segments(input: FrozenExportInput, frames: Iterable<ProjectFrameScheduleEntry>,
-  frameCount: number, route: string, encoder: string): Layout[] | undefined {
-  const { candidate } = input;
+/** A root key can affect both adjacent intervals. Compare the actual values
+ * on the formal shot clock. Keep all authored keys for cameras and bindings
+ * that may sample motion outside this interval. */
+function shotSegmentInputs(shot: Shot) {
+  const canSample = (!shot.camera || shot.camera.mode === 'static' || shot.camera.mode === 'manual') &&
+    !shot.retainedBeyondDuration && !shot.layers.some(layer =>
+      layer.endEffectorLocks?.length || layer.parentKeys?.length || layer.parentAttachment);
+  const samples: Array<Parameters<typeof evaluateAnimationTrackAtTime>[0]> = [];
+  const layers = shot.layers.map(layer => {
+    const motion = layer.shotMotion;
+    if (!canSample || !motion || motion.graphicBasis || motion.adaptiveBasis || motion.nodeBases) return layer;
+    const tracks = motion.tracks.map(track => {
+      if (track.target.kind !== 'layer' || !track.property.startsWith('transform.')) return track;
+      samples.push(track);
+      return { ...track, keys: [] };
+    });
+    return { ...layer, shotMotion: { ...motion, tracks } };
+  });
+  const fixed = hash({ ...shot, layers });
+  return (times: number[]) => hash([fixed, times, samples.map(track =>
+    times.map(t => evaluateAnimationTrackAtTime(track, normalizeShotTimeMs(t, shot.durationMs))))]);
+}
+
+export async function planShotSegments(candidate: FrozenExportInput['candidate'], visual: ReturnType<typeof visualManifest>,
+  frames: Iterable<ProjectFrameScheduleEntry>, frameCount: number, route: string, encoder: string,
+  raw: boolean, signal?: AbortSignal): Promise<Layout[] | undefined> {
+  const { project } = candidate;
+  const renderSettings = pictureSettings(candidate.renderSettings);
+  if (visual.reason) return undefined;
+  const common = hash(['shot-segments-v2', visual.common, route, encoder, renderSettings, raw]);
+  const projection = hash(['drawings-v2', route, encoder, renderSettings, raw,
+    project.schemaVersion, project.width, project.height, project.fps]);
+  const images = Object.fromEntries([...visual.images].map(([id, value]) => [id, value.join(':')]));
+  const sources = new Map(visual.visualShots.map(shot => [shot.id, shot]));
+  const originals = new Map(project.shots.map(shot => [shot.id, shot]));
+  const approved = approvedShotIds(project);
+  const layout: Layout[] = [];
+  let index = 0;
+  let current: Shot | undefined;
+  let keyFor: ReturnType<typeof shotSegmentInputs> | undefined;
+  let drawingAt: ReturnType<typeof prepareRepeatFrame>;
+  let times: number[] = [];
+  async function flush() {
+    if (!times.length || !keyFor || !current) return;
+    let drawings: (string | undefined)[] | undefined;
+    try { if (drawingAt) drawings = times.map(drawingAt); }
+    catch { drawingAt = undefined; }
+    // Complex content retains the conservative authored-input signature.
+    const cacheKey = drawings?.every(Boolean)
+      ? hash([projection, drawings])
+      : hash([common, keyFor(times)]);
+    layout.push({ from: index - times.length, count: times.length, cacheKey, shotId: current.id, localStartMs: times[0],
+      ...(approved.has(current.id) && { priority: true }),
+      name: 'segment-' + String(layout.length).padStart(3, '0') + '.mp4' });
+    times = [];
+    await setImmediate();
+    signal?.throwIfAborted();
+  }
+  for (const frame of frames) {
+    const shot = sources.get(frame.shotId);
+    if (!shot || index !== frame.frameIndex) return undefined;
+    if (shot !== current) {
+      await flush();
+      current = shot;
+      keyFor = shotSegmentInputs(shot);
+      try { drawingAt = prepareRepeatFrame(candidate, originals.get(shot.id)!, images, visual.fontSession); }
+      catch { drawingAt = undefined; }
+    }
+    if (layout.length >= maximumSegments) return undefined;
+    times.push(frame.shotLocalTimeMs);
+    index++;
+    if (times.length === renderSettings.fps * 2) await flush();
+  }
+  await flush();
+  return index === frameCount && layout.length > 1 ? layout : undefined;
+}
+
+export function supportsIndependentMp4(candidate: FrozenExportInput['candidate'], frameCount: number, allowFrozenDraftReuse = false) {
   const { project, renderSettings: settings } = candidate;
+  return candidate.projectRoot && project.id === candidate.projectId && (candidate.dirtyAtCapture === false || allowFrozenDraftReuse) &&
+    'format' in settings && settings.format === 'mp4' && !('videoBitrateKbps' in settings && settings.videoBitrateKbps !== undefined) &&
+    candidate.cameraMode === 'static' && !(settings.width % 2 || settings.height % 2) &&
+    frameCount <= settings.fps * 2 * maximumSegments;
+}
+
+export async function planIndependentMp4Segments(input: FrozenExportInput, frames: Iterable<ProjectFrameScheduleEntry>,
+  frameCount: number, route: string, encoder: string, shotPayload?: 'rgba' | 'png',
+  scopedShots = input.candidate.project.shots, signal?: AbortSignal, fontEnvironment?: string): Promise<Layout[] | undefined> {
+  const { candidate } = input;
+  const { project } = candidate;
+  const settings = pictureSettings(candidate.renderSettings);
   const size = settings.fps * 2;
-  if (!candidate.projectRoot || project.id !== candidate.projectId || candidate.dirtyAtCapture !== false ||
-      !('format' in settings) || settings.format !== 'mp4' || ('videoBitrateKbps' in settings && settings.videoBitrateKbps !== undefined) ||
-      candidate.cameraMode !== 'static' || settings.width % 2 || settings.height % 2 ||
-      frameCount <= size || frameCount > size * maximumSegments) return undefined;
+  if (!supportsIndependentMp4(candidate, frameCount, input.allowFrozenDraftReuse)) return undefined;
+  if (shotPayload) return planShotSegments(candidate, frozenVisualInputs(input, scopedShots, fontEnvironment), frames,
+    frameCount, route, encoder, shotPayload === 'rgba', signal);
+  if (frameCount <= size) return undefined;
   const manifest = new Map(candidate.mediaManifest.filter(item => item.kind === 'image').map(item => [item.assetId, item]));
   const sources: Array<[string, string, string]> = [];
   for (const image of input.media.filter(item => item.kind === 'image')) {
@@ -45,7 +143,7 @@ export function planIndependentMp4Segments(input: FrozenExportInput, frames: Ite
   const { shots, ...catalog } = project;
   Reflect.deleteProperty(catalog, 'updatedAt');
   const identity = hash(['closed-h264-cfr-v1', route, encoder, candidate.projectRoot, catalog, settings, sources]);
-  const preciseIdentity = hash(['closed-h264-cfr-v2', route, encoder, candidate.projectRoot, project.id,
+  const preciseIdentity = hash(['closed-h264-cfr-v3', route, encoder,
     project.schemaVersion, project.width, project.height, project.fps, settings]);
   const sourceById = new Map(sources.map(row => [row[0], row]));
   const projectAssets = new Map(project.assets.map(asset => [asset.id, asset]));
@@ -99,11 +197,75 @@ export function planIndependentMp4Segments(input: FrozenExportInput, frames: Ite
 
 async function ownedFolder(directory: string): Promise<boolean> {
   await mkdir(directory, { recursive: false, mode: 0o700 }).catch(() => {});
-  const entry = await lstat(directory).catch(() => undefined);
-  return Boolean(entry?.isDirectory() && !entry.isSymbolicLink());
+  return existingCacheFolder(directory);
+}
+
+/** Background rendering can visit approved scenes first, with the original
+ * frame numbers and source times. The muxer always receives timeline order. */
+export function segmentSchedule(plan: Layout[], frames: () => Iterable<ProjectFrameScheduleEntry>, idle: boolean,
+  hints?: IdleShotHints) {
+  if (!idle || (!hints && !plan.some(chunk => chunk.priority))) return { layout: plan, frames };
+  const first = new Map([...new Set(hints?.first)].map((id, index) => [id, index]));
+  const later = new Set(hints?.later);
+  const focus = hints?.focus;
+  const near = focus && [...plan].reverse().find(chunk => chunk.shotId === focus.shotId &&
+    (chunk.localStartMs ?? 0) <= focus.timeMs);
+  const rank = (chunk: Layout) => {
+    const id = chunk.shotId;
+    if (id && first.has(id)) return first.get(id)!;
+    if (id && later.has(id)) return first.size + 4;
+    if (chunk === near) return first.size;
+    if (chunk.priority) return first.size + 1;
+    if (id && id === focus?.shotId) return first.size + 2;
+    return first.size + 3;
+  };
+  const layout = [...plan].sort((a, b) => rank(a) - rank(b));
+  if (layout.every((chunk, index) => chunk === plan[index])) return { layout: plan, frames };
+  return {
+    layout,
+    frames: function* () {
+      // Bounded by maximumSegments. Keep only frame descriptors, not pixels.
+      const timeline = [...frames()];
+      for (const chunk of layout) {
+        for (let i = chunk.from; i < chunk.from + chunk.count; i++) yield timeline[i]!;
+      }
+    },
+  };
+}
+
+/** Reserve all hits before choosing slots for misses. Moving a shot must
+ * never overwrite a later shot's still usable segment. */
+export async function matchSegmentSlots(cacheRoot: string, layout: Layout[], raw: boolean, slotLimit = 192) {
+  const reordered = raw && layout.every(chunk => chunk.count >= 3);
+  const records = slotLimit ? await readSegmentSlots(cacheRoot) : [];
+  // Keep approvals before ordinary slots while still honoring a reduced budget.
+  const compareSlots = (a: number, b: number) =>
+    Number(Boolean(records[a]?.priority)) - Number(Boolean(records[b]?.priority)) ||
+    (records[a]?.modified ?? 0) - (records[b]?.modified ?? 0);
+  const free = new Set(records.map((_, i) => i)
+    .sort((a, b) => compareSlots(b, a)).slice(0, slotLimit));
+  const seen = new Map<string, number>();
+  const matches = layout.map((chunk, index) => {
+    const key = reordered ? hash(['closed-b3', chunk.cacheKey]) : chunk.cacheKey;
+    const repeatOf = chunk.shotId ? seen.get(key) : undefined;
+    if (repeatOf !== undefined) return { key, hit: true, slot: -1, repeatOf };
+    seen.set(key, index);
+    const slot = records.findIndex((record, index) => free.has(index) && record &&
+      (record.key === key || record.key === chunk.legacyKey));
+    free.delete(slot);
+    return { key, hit: slot >= 0, slot };
+  });
+  // Retain previous versions when space permits, evict oldest entries first.
+  const unused = [...free].sort(compareSlots);
+  const priorityKeys = new Set(layout.flatMap((chunk, i) => chunk.priority ? [matches[i]!.key] : []));
+  const misses = matches.filter(match => !match.hit)
+    .sort((a, b) => Number(priorityKeys.has(b.key)) - Number(priorityKeys.has(a.key)));
+  for (const match of misses) match.slot = unused.shift() ?? -1;
+  return { reordered, matches, priorityKeys };
 }
 
 export async function runIndependentMp4<T>(options: {
+  cacheOwner?: string; cachePlan?: { slotLimit: number; writes: number };
   layout: Layout[]; directory: string; cacheRoot: string; outputPath: string; profile: Profile;
   adapter: Adapter; fs: FrameFileSystem; signal: AbortSignal; verifyRoute: () => boolean;
   render: (io: {
@@ -112,7 +274,11 @@ export async function runIndependentMp4<T>(options: {
   }) => Promise<T>;
 }) {
   const { layout, directory, cacheRoot, outputPath, profile, adapter, fs, signal, verifyRoute, render } = options;
-  const privateCache = await ownedFolder(cacheRoot) && await ownedFolder(path.join(cacheRoot, 'segments'))
+  // x264 emits a different decoding delay for a 1–2 frame tail. Pick one
+  // clock for the entire track, including every retained segment.
+  const { reordered, matches, priorityKeys } = await matchSegmentSlots(cacheRoot, layout, Boolean(profile.raw), options.cachePlan?.slotLimit);
+  let writes = options.cachePlan?.writes ?? maximumSegments;
+  const privateCache = options.cachePlan?.slotLimit !== 0 && await ownedFolder(cacheRoot) && await ownedFolder(path.join(cacheRoot, 'segments'))
     ? path.join(cacheRoot, 'segments') : undefined;
   let stage: FailureStage = '分段渲染与编码';
   let currentIndex = 0;
@@ -124,10 +290,40 @@ export async function runIndependentMp4<T>(options: {
   let signature: string | undefined;
   let encodedSegmentsReused = 0;
   let encodedFramesReused = 0;
+  let repeatedSegmentFrames = 0;
 
   const assertRoute = () => { signal.throwIfAborted(); if (!verifyRoute()) throw new Error('Raster route changed before segment commit.'); };
   async function validate(segmentPath: string, chunk: Layout) {
-    return adapter.inspectIndependentMp4(segmentPath, { ...profile, frameCount: chunk.count, keyFrames: [0] }, signal);
+    return adapter.inspectIndependentMp4(segmentPath, { ...profile, reordered, frameCount: chunk.count, keyFrames: [0] }, signal);
+  }
+  // Every hit still has to pass the digest, decoder, IDR and clock checks.
+  // Probe a handful together, but accept their signatures in timeline order.
+  const batchSize = Math.max(1, Math.min(4, Math.floor(availableParallelism() / 2)));
+  const hits = matches.flatMap(({ hit, slot }, index) => hit && slot >= 0 ? [index] : []);
+  const checked = new Map<number, Awaited<ReturnType<typeof probe>>>();
+  async function probe(index: number) {
+    if (!privateCache) return;
+    const { slot, key } = matches[index]!;
+    const folder = path.join(privateCache, String(slot));
+    if (!await existingCacheFolder(folder)) return;
+    const chunk = layout[index]!;
+    const file = path.join(directory, chunk.name);
+    const cache = new EncodedExportCheckpoint(folder, key, segmentCacheBytes, options.cacheOwner, priorityKeys.has(key));
+    const current = await cache.restore(file, signal);
+    const legacy = !current && chunk.legacyKey
+      ? await new EncodedExportCheckpoint(folder, chunk.legacyKey, segmentCacheBytes).restore(file, signal) : false;
+    const staged = current || legacy;
+    const found = staged ? await validate(file, chunk).catch(() => undefined) : undefined;
+    return { cache, staged, legacy, found };
+  }
+  async function readChecked(index: number) {
+    if (!checked.size) {
+      await Promise.all(hits.splice(0, batchSize).map(async i => checked.set(i, await probe(i))));
+      assertRoute();
+    }
+    const result = checked.get(index);
+    checked.delete(index);
+    return result;
   }
   try {
     const renderResult = await render({
@@ -136,27 +332,34 @@ export async function runIndependentMp4<T>(options: {
         const chunk = layout[currentIndex]!;
         if (index === chunk.from) {
           restored = false;
-          const slot = privateCache && path.join(privateCache, String(currentIndex));
-          const usableSlot = slot && await ownedFolder(slot) ? slot : undefined;
-          cache = usableSlot ? new EncodedExportCheckpoint(usableSlot, chunk.cacheKey, segmentCacheBytes) : undefined;
+          const { key, slot: slotIndex, repeatOf, hit } = matches[currentIndex]!;
           const file = path.join(directory, chunk.name);
-          const currentHit = await cache?.restore(file, signal);
-          const priorHit = !currentHit && usableSlot && chunk.legacyKey
-            ? await new EncodedExportCheckpoint(usableSlot, chunk.legacyKey, segmentCacheBytes).restore(file, signal)
-            : false;
-          if (currentHit || priorHit) {
+          if (repeatOf !== undefined) {
+            // Identical closed GOP, already validated inside this private job.
+            // Keep a separate concat entry, so its new clock remains explicit.
             try {
-              const found = await validate(file, chunk);
-              restored = !signature || signature === found;
-              if (restored) {
-                signature ??= found;
-                assertRoute();
-                if (priorHit) await cache?.retain(file, signal);
-                encodedSegmentsReused++;
-                encodedFramesReused += chunk.count;
-              }
-            } catch { /* Rebuild the invalid or incompatible segment. */ }
-            if (!restored) await unlink(file);
+              await link(path.join(directory, layout[repeatOf]!.name), file);
+              restored = true;
+              repeatedSegmentFrames += chunk.count;
+              encodedSegmentsReused++;
+              encodedFramesReused += chunk.count;
+            } catch { /* A filesystem without links can render this occurrence. */ }
+          }
+          const checked = hit && slotIndex >= 0 ? await readChecked(currentIndex) : undefined;
+          cache = checked?.cache;
+          if (checked?.staged) {
+            restored = Boolean(checked.found && (!signature || signature === checked.found));
+            if (restored) {
+              signature ??= checked.found;
+              assertRoute();
+              if (checked.legacy && writes > 0 && cache) { writes--; await cache.retain(file, signal); }
+              encodedSegmentsReused++;
+              encodedFramesReused += chunk.count;
+            } else await unlink(file);
+          }
+          if (!restored && !cache && privateCache && writes > 0 && slotIndex >= 0) {
+            const slot = path.join(privateCache, String(slotIndex));
+            if (await ownedFolder(slot)) cache = new EncodedExportCheckpoint(slot, key, segmentCacheBytes, options.cacheOwner, priorityKeys.has(key));
           }
           assertRoute();
         }
@@ -173,12 +376,11 @@ export async function runIndependentMp4<T>(options: {
           stream = input;
           encodeError = undefined;
           running = adapter.encodeIndependentMp4Segment({
-            outputPath: file, fps: profile.fps, frameCount: chunk.count, quality: profile.quality,
+            outputPath: file, fps: profile.fps, frameCount: chunk.count, quality: profile.quality, reordered,
+            ...(profile.raw && { rawVideo: { width: profile.width, height: profile.height } }),
           }, input, signal).catch(error => { encodeError = error; input.destroy(error instanceof Error ? error : new Error(String(error))); });
         }
-        await new Promise<void>((resolve, reject) => {
-          stream!.write(bytes, error => error ? reject(encodeError ?? error) : resolve());
-        });
+        await writeEncoderFrame(stream, bytes, signal);
         if (index + 1 !== chunk.from + chunk.count) return;
         stream.end();
         await running;
@@ -190,7 +392,7 @@ export async function runIndependentMp4<T>(options: {
         if (signature && signature !== found) throw new Error('Independent MP4 segments have different decoder configuration.');
         signature ??= found;
         assertRoute();
-        await cache?.retain(file, signal);
+        if (writes > 0 && cache) { writes--; await cache.retain(file, signal); }
         currentIndex++;
         stage = '分段渲染与编码';
       },
@@ -198,14 +400,16 @@ export async function runIndependentMp4<T>(options: {
     if (currentIndex !== layout.length) throw new Error('Independent MP4 segment count mismatch.');
     assertRoute();
     stage = '片段拼接';
-    await adapter.joinIndependentMp4Segments({ directory, outputPath, names: layout.map(chunk => chunk.name), fps: profile.fps }, signal);
+    const timeline = [...layout].sort((a, b) => a.from - b.from);
+    await adapter.joinIndependentMp4Segments({ directory, outputPath, names: timeline.map(chunk => chunk.name),
+      frameCounts: timeline.map(chunk => chunk.count), fps: profile.fps }, signal);
     stage = '成轨校验';
-    const assembled = await adapter.inspectIndependentMp4(outputPath, { ...profile,
-      frameCount: layout.reduce((n, chunk) => n + chunk.count, 0), keyFrames: layout.map(chunk => chunk.from),
+    const assembled = await adapter.inspectIndependentMp4(outputPath, { ...profile, reordered,
+      frameCount: layout.reduce((n, chunk) => n + chunk.count, 0), keyFrames: timeline.map(chunk => chunk.from),
     }, signal);
     if (assembled !== signature) throw new Error('Joined track changed the verified decoder configuration.');
     assertRoute();
-    return { renderResult, encodedSegmentsReused, encodedFramesReused };
+    return { renderResult, encodedSegmentsReused, encodedFramesReused, repeatedSegmentFrames };
   } catch (error) {
     await fs.cleanupFinalOutputStaging(outputPath);
     throw new IndependentMp4Error(stage, error);

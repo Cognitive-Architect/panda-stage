@@ -1,12 +1,14 @@
 import path from 'node:path';
 import type { Project } from '../../domain';
+import type { ProductionCheck } from '../../shared/export-production-check';
+import type { ExportCacheAction } from '../../shared/export-cache';
 import type { DesktopAutomationResult, DesktopExportCommand } from '../../shared/desktop-automation-api';
 import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../shared/export-output-profile';
 import type { ExportPreparationCandidate, ExportPreparationIssue } from '../../shared/export-preparation-types';
 import { resolveExportScope, type ExportStartFormalRequest, type ExportStartResponse } from '../../shared/export-types';
 import type { ExportPreparationService } from '../services/ExportPreparationService';
 import type { ProjectService } from '../services/ProjectService';
-import type { ExportService, FullProbeExportResult } from '../services/ExportService';
+import type { ExportReuseEstimate, ExportService, FullProbeExportResult } from '../services/ExportService';
 
 type PrepareCommand = Extract<DesktopExportCommand, { name: 'export.prepare' | 'observe.clip' }>;
 type Receipt = Extract<DesktopAutomationResult, { ok: true }>['data'];
@@ -19,6 +21,9 @@ type Job = {
   signature: string;
   phase: 'preparing' | 'prepared' | 'starting' | 'running' | 'copying' | 'completed' | 'failed' | 'cancelled';
   candidate?: FrozenReceipt;
+  estimate?: ExportReuseEstimate;
+  preflight?: ProductionCheck;
+  estimating?: AbortController;
   nativeJobId?: string;
   cancelling?: boolean;
   issues?: ExportPreparationIssue[];
@@ -36,7 +41,7 @@ const missing = (): DesktopAutomationResult => ({ ok: false, code: 'NOT_FOUND', 
 export function createDesktopExportJobs(
   preparation: Pick<ExportPreparationService, 'selectOutput' | 'prepare' | 'cancel' | 'discard' | 'peekSnapshotRetryStatus'>,
   exporter: Pick<ExportService, 'getActiveJobId' | 'getJob' | 'cancelJob' | 'getCompletedOutputPath'>
-    & Partial<Pick<ExportService, 'waitForJob'>>,
+    & Partial<Pick<ExportService, 'waitForJob' | 'estimateReuse' | 'manageExportCache'>>,
   startFormalExport: (request: ExportStartFormalRequest, onMedia: (metadata: FullProbeExportResult['probe']) => void) => Promise<ExportStartResponse>,
   getSnapshot: (root: string) => { project: Project; revision: number; dirty: boolean; openInstanceId?: number | null } | null,
   projectService?: Pick<ProjectService, 'saveAsCopy'>,
@@ -56,6 +61,8 @@ export function createDesktopExportJobs(
       ...(retry && { snapshotAvailable: retry.available, expiresAt: retry.expiresAt }),
       ...(retry && !retry.available && { recovery: 'Run export.prepare with a new jobId.' }),
       projectId: job.projectId, instanceId: job.instanceId, revision: job.revision,
+      ...(job.estimate && { reuseEstimate: job.estimate }),
+      ...(job.preflight && { preflight: job.preflight }),
       ...(candidate && { snapshotId: candidate.snapshotId, scope: candidate.scope ?? { kind: 'project' },
         renderSettings: candidate.renderSettings, plannedDurationMs: candidate.plannedDurationMs,
         ...(candidate.pngSequence && { pngSequence: candidate.pngSequence }) }),
@@ -67,6 +74,7 @@ export function createDesktopExportJobs(
         diagnostics: native.diagnostics, deliveryWarnings: native.deliveryWarnings, recoveryPath: native.recoveryPath,
         incomplete: native.incomplete,
         ...(native.status === 'completed' && { outputPath: exporter.getCompletedOutputPath(native.jobId) ?? native.outputPath ?? native.outputDirectory,
+          ...(native.exportStats && { exportStats: native.exportStats }),
           ...(job.media && { media: job.media }) }) }),
     };
   };
@@ -136,11 +144,26 @@ export function createDesktopExportJobs(
         project, dirty, revision, cameraMode: cmd.cameraMode ?? 'static',
         ...(images ? {} : { scope: target.scope, ...(target.gifLoop !== undefined && { gifLoop: target.gifLoop }) }),
         output: target.output ?? DEFAULT_EXPORT_OUTPUT_CONFIGURATION,
+        ...(cmd.name === 'export.prepare' && cmd.checkProduction && { checkProduction: true }),
       });
+      if (prepared.status !== 'CANCELLED' && prepared.preflight) {
+        const { reuse, ...preflight } = prepared.preflight;
+        job.preflight = preflight;
+        job.estimate = reuse;
+      }
       if (prepared.status !== 'PREPARATION_READY') {
         job.phase = prepared.status === 'CANCELLED' || job.cancelling ? 'cancelled' : 'failed';
         if (prepared.status === 'BLOCK') job.issues = prepared.issues;
         return;
+      }
+      if (!job.cancelling && !job.estimate && cmd.name === 'export.prepare' && cmd.estimateReuse) {
+        job.estimating = new AbortController();
+        try {
+          job.estimate = await exporter.estimateReuse?.(prepared.candidate, job.estimating.signal) ??
+            { status: 'unavailable', reason: 'estimator-unavailable' };
+        } catch {
+          job.estimate = { status: 'unavailable', reason: 'estimate-failed' };
+        } finally { delete job.estimating; }
       }
       if (job.cancelling) {
         await discard(job, prepared.candidate);
@@ -161,6 +184,14 @@ export function createDesktopExportJobs(
 
   return {
     has: (jobId: string) => jobs.has(jobId),
+    async cache(action: ExportCacheAction, root: string, projectId: string): Promise<DesktopAutomationResult> {
+      if (action.kind !== 'inspect' && busy()) return { ok: false, code: 'UNAVAILABLE', message: 'Another formal export is active.' };
+      try {
+        const data = await exporter.manageExportCache?.(action, root, projectId);
+        if (data) return { ok: true, data };
+      } catch { /* Do not expose local cache paths in automation errors. */ }
+      return { ok: false, code: 'UNAVAILABLE', message: 'Export cache unavailable or busy.' };
+    },
     whenCopySettled: (jobId: string) => jobs.get(jobId)?.copySettlement,
     whenPrepared: (jobId: string) => jobs.get(jobId)?.prepareSettlement,
     async whenExportSettled(jobId: string) {
@@ -177,6 +208,7 @@ export function createDesktopExportJobs(
       if (job.nativeJobId) accepted = exporter.cancelJob(job.nativeJobId);
       else if (job.phase === 'preparing' || job.phase === 'starting') {
         job.cancelling = true;
+        job.estimating?.abort();
         preparation.cancel(job.id);
         accepted = true;
       } else if (job.phase === 'prepared' && job.candidate) {

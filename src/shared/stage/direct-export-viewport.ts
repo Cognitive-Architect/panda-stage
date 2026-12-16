@@ -28,7 +28,7 @@ export function resolveDirectExportViewport(
       (settings.width === project.width && settings.height === project.height)) return undefined;
   const { width, height, fit, transparent, background } = settings;
   const { x, y, width: fittedWidth, height: fittedHeight, scale } =
-    fitExportRectangle(project.width, project.height, width, height, fit);
+    fitExportRectangle(project.width, project.height, width, height, fit, settings.cropPosition);
   // Whole-pixel clip and letterbox edges have deterministic placement.
   const aligned = (n: number) => Math.abs(n - Math.round(n)) < 1e-7;
   if (scale > 1 || ![x, y, fittedWidth, fittedHeight].every(aligned)) return undefined;

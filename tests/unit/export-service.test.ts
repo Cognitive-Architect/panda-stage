@@ -596,6 +596,10 @@ describe('ExportService', () => {
     }, media: [] } as unknown as FrozenExportInput;
     const result = await new ExportService(renderer, fileSystem, media).startFormalExport(input, async () => undefined).completion;
     expect(result.completedFrames).toBe(2);
+    expect(result.exportStats).toMatchObject({
+      renderedFrames: 2, discardedCaptures: stale ? 2 : 0, encoderInputFrames: 2,
+      fallbacks: stale ? ['rgba'] : [], route: stale ? 'sequence' : 'pipe',
+    });
     expect(media.encodeRawVideoStream).toHaveBeenCalledTimes(1);
     expect(media.encodeRawVideoStream.mock.calls[0]?.[0]).toMatchObject({ width: 2, height: 2, fps: 24, frameCount: 2 });
     expect(renderer.formalLoads[0]?.rgbaAttemptId).toBeTruthy();
@@ -653,6 +657,10 @@ describe('ExportService', () => {
     const result = await service.startFormalExport(input, async () => undefined).completion;
     expect(renderer.requests.map(r => r.frameIndex)).toEqual([0, 3, 4, 5]);
     expect(result).toMatchObject({ completedFrames: 6, render: { reusedVisualFrames: 2 } });
+    expect(service.getJob(result.jobId)?.exportStats).toMatchObject({
+      renderedFrames: 4, visualReuseFrames: 2, checkpointFrames: 0, encodedReuseFrames: 0,
+      encoderInputFrames: 6, encoderInputBytes: 96, renderedByShot: { [first.id]: 1, [second.id]: 3 },
+    });
     expect(output.filter((_, i) => i % 16 === 0)).toEqual([1, 1, 1, 4, 5, 6]);
 
     const repeat = (name: string, sources = images) => service.startFormalExport({ media: sources,

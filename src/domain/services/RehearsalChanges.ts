@@ -2,7 +2,9 @@ import type { Project } from '../models/project';
 import { rehearsalSemanticContext } from './rehearsal-semantic-guards';
 import { animationTargetIdentity, AnimationTargetRefSchema } from '../models/animationCore';
 
-export type RehearsalSelector = { field: string } | { id: string } | { timeMs: number } | { track: string };
+import type { RehearsalSelector, ShotTake } from '../models/shotTake';
+import type { Shot } from '../models/shot';
+export type { RehearsalSelector } from '../models/shotTake';
 export interface RehearsalChange {
   path: RehearsalSelector[];
   before: unknown;
@@ -38,15 +40,7 @@ function keyed(value: unknown[], key: 'id' | 'timeMs' | 'track') {
   return result;
 }
 
-export function rehearsalChanges(base: Project, draft: Project, shotIds: readonly string[]): RehearsalChange[] {
-  // Shared definitions, formal assets and the list of Shot identities are not candidate-owned.
-  const { shots: before, updatedAt: baseUpdatedAt, ...baseDefinitions } = base;
-  const { shots: after, updatedAt: draftUpdatedAt, ...draftDefinitions } = draft;
-  void baseUpdatedAt;
-  void draftUpdatedAt;
-  if (!equal(baseDefinitions, draftDefinitions) || before.length !== after.length ||
-    before.some((shot, index) => shot.id !== after[index]?.id)) throw new Error('Rehearsal cannot change shared definitions, assets or the Shot list.');
-  const allowed = new Set(shotIds);
+function structuralChanges(left: Shot, right: Shot, path: RehearsalSelector[]) {
   const changes: RehearsalChange[] = [];
   function diff(a: unknown, b: unknown, path: RehearsalSelector[]): void {
     if (Object.is(a, b)) return;
@@ -78,12 +72,26 @@ export function rehearsalChanges(base: Project, draft: Project, shotIds: readonl
     }
     if (!equal(a, b)) changes.push({ path, before: a, after: b });
   }
+  diff(left, right, path);
+  return changes;
+}
+
+export function rehearsalChanges(base: Project, draft: Project, shotIds: readonly string[]): RehearsalChange[] {
+  // Shared definitions, formal assets and the list of Shot identities are not candidate-owned.
+  const { shots: before, updatedAt: baseUpdatedAt, ...baseDefinitions } = base;
+  const { shots: after, updatedAt: draftUpdatedAt, ...draftDefinitions } = draft;
+  void baseUpdatedAt;
+  void draftUpdatedAt;
+  if (!equal(baseDefinitions, draftDefinitions) || before.length !== after.length ||
+    before.some((shot, index) => shot.id !== after[index]?.id)) throw new Error('Rehearsal cannot change shared definitions, assets or the Shot list.');
+  const allowed = new Set(shotIds);
+  const changes: RehearsalChange[] = [];
   before.forEach((shot, index) => {
     const changed = after[index]!;
     if (equal(shot, changed)) return;
     if (!allowed.has(shot.id)) throw new Error('Rehearsal would change a Shot outside its declared scope.');
     if (shot.sharedSceneLink || changed.sharedSceneLink) throw new Error('An attached shared-scene Shot cannot be independently rehearsed yet.');
-    diff(shot, changed, [{ field: 'shots' }, { id: shot.id }]);
+    for (const change of structuralChanges(shot, changed, [{ field: 'shots' }, { id: shot.id }])) changes.push(change);
   });
   return changes.map(change => {
     const before = rehearsalSemanticContext(base, change.path);
@@ -137,6 +145,21 @@ function writeAt(value: unknown, [part, ...rest]: RehearsalSelector[], replaceme
     return next;
   }
   throw new Error('The stable owner is no longer present.');
+}
+
+/** A saved take keeps just its distinct values, never a second Project or a copy of the baseline. */
+export function shotTakeOverrides(current: Shot, alternate: Shot): ShotTake['overrides'] {
+  const differences = structuralChanges(current, alternate, []).filter(change => {
+    const root = change.path[0];
+    return root && 'field' in root && !['id', 'name', 'sharedSceneLink'].includes(root.field);
+  });
+  return differences.map(({ path, after }) => after === undefined ? { path } : { path, value: JSON.parse(JSON.stringify(after)) });
+}
+
+export function readShotTake(shot: Shot, overrides: ShotTake['overrides']): Shot {
+  let result: unknown = shot;
+  for (const { path, value } of overrides) result = writeAt(result, path, value);
+  return result as Shot;
 }
 
 export function applyRehearsalChanges(current: Project, changes: readonly RehearsalChange[],

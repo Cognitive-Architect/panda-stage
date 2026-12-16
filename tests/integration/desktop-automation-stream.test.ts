@@ -350,7 +350,8 @@ it('sends correlated changes from formal receipt reads without blocking foregrou
     return { ok: true, data: { jobId, status: 'completed', completedFrames: 8, totalFrames: 8 } };
   };
   const wire = await openWire(dir, () => { throw new Error('The watcher must only query Main.'); }, {
-    request: formalRequest, inspect, has: () => false, whenCopySettled: () => undefined,
+    request: formalRequest, inspect, cache: async () => { throw new Error('Unexpected cache request'); },
+    has: () => false, whenCopySettled: () => undefined,
     whenPrepared: () => undefined, whenExportSettled: async () => {},
   });
   const client = startClient(wire.file);

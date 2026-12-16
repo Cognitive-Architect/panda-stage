@@ -545,8 +545,9 @@ function animationDependencyIds(animation: ProjectAnimationDefinition, catalogs:
 export function collectProjectResourceClosure(
   sourceProject: Project,
   selections: readonly ProjectResourceImportSelection[],
+  observeAsset?: (asset: Asset) => void,
 ): ProjectResourceImportClosure {
-  return collectResourceClosure(sourceProject, selections, createResourceClosureCatalogs(sourceProject));
+  return collectResourceClosure(sourceProject, selections, createResourceClosureCatalogs(sourceProject), observeAsset);
 }
 
 function collectResourceClosure(

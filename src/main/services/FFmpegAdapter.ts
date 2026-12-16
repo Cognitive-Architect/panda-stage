@@ -1,4 +1,6 @@
-import { tmpdir } from 'node:os';
+import type { ReviewWork } from '../../shared/export-review';
+import { processDelivery } from './delivery-review';
+import { availableParallelism, tmpdir } from 'node:os';
 import { configureFormalOutput, type ExportOutputConfiguration, type ExportVideoFormat } from '../../shared/export-output-profile';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
@@ -35,6 +37,7 @@ import {
 } from './fla-native-video-probe';
 
 import { MAX_MOUTH_POSE_ANALYSIS_MS, MOUTH_POSE_SAMPLE_RATE } from '../../shared/mouth-pose-analysis-api';
+import { MAX_EXPORT_SEGMENTS } from './export-cache-budget';
 
 const FRAME_FILE_PATTERN = /^frame_(\d{6,})\.png$/;
 const MAX_CAPTURED_OUTPUT_CHARS = 256_000;
@@ -66,6 +69,7 @@ export interface ProcessRunOptions {
   cwd?: string;
   signal?: AbortSignal;
   input?: Readable;
+  packetTable?: boolean;
 }
 
 export interface ProcessRunner {
@@ -153,11 +157,11 @@ export interface FFmpegAdapterOptions {
   runner?: ProcessRunner;
 }
 
-function appendBounded(current: string, chunk: Buffer | string): string {
+function appendBounded(current: string, chunk: Buffer | string, limit = MAX_CAPTURED_OUTPUT_CHARS): string {
   const combined = `${current}${chunk.toString()}`;
-  return combined.length <= MAX_CAPTURED_OUTPUT_CHARS
+  return combined.length <= limit
     ? combined
-    : combined.slice(-MAX_CAPTURED_OUTPUT_CHARS);
+    : combined.slice(-limit);
 }
 
 export class NodeProcessRunner implements ProcessRunner {
@@ -228,7 +232,8 @@ export class NodeProcessRunner implements ProcessRunner {
         });
       }
       child.stdout!.on('data', (chunk: Buffer) => {
-        stdout = appendBounded(stdout, chunk);
+        // Only the joined-track CSV needs up to 46,080 short rows.
+        stdout = appendBounded(stdout, chunk, options.packetTable ? 2 * 1024 * 1024 : MAX_CAPTURED_OUTPUT_CHARS);
       });
       child.stderr!.on('data', (chunk: Buffer) => {
         stderr = appendBounded(stderr, chunk);
@@ -282,9 +287,14 @@ function createTemporaryOutputPath(outputPath: string): string {
 }
 
 export class FFmpegAdapter {
+  processDelivery(work: ReviewWork, output: string, signal: AbortSignal) {
+    return processDelivery(args => this.runProcess(this.ffmpegPath, args, { signal }), work, output);
+  }
+
   readonly ffmpegPath: string;
   readonly ffprobePath: string;
   private readonly runner: ProcessRunner;
+  private validatedSegmentEncoder?: string;
 
   constructor(options: FFmpegAdapterOptions = {}) {
     this.ffmpegPath = executableFromEnvironment(
@@ -685,6 +695,18 @@ export class FFmpegAdapter {
     };
   }
 
+  /** Both inputs have been verified and belong to the current private job. */
+  async attachVerifiedSoundtrack(video: string, source: string, output: string, signal: AbortSignal): Promise<void> {
+    signal.throwIfAborted();
+    await this.assertOverwriteAllowed(output, false);
+    const args = ['-v', 'error', '-xerror', '-n', '-protocol_whitelist', 'file', '-i', video,
+      '-protocol_whitelist', 'file', '-i', source, '-map', '0:v:0', '-map', '1:a:0', '-c', 'copy',
+      '-movflags', '+faststart', output];
+    const result = await this.runProcess(this.ffmpegPath, args, { signal });
+    signal.throwIfAborted();
+    if (result.code !== 0 || result.stderr.trim()) throw new Error('Could not attach the retained MP4 soundtrack.');
+  }
+
   async muxAudioMix(
     rawRequest: MuxAudioMixRequest,
     signal?: AbortSignal,
@@ -1041,6 +1063,10 @@ export class FFmpegAdapter {
     const args = [
       '-v',
       'error',
+      // Count decoded frames on both retained tracks and final outputs.
+      // Bound the decoder's parallelism instead of trusting container counts.
+      '-threads:v',
+      String(Math.min(4, availableParallelism())),
       '-count_frames',
       '-show_streams',
       '-show_format',
@@ -1514,24 +1540,34 @@ export class FFmpegAdapter {
 
   async encodeIndependentMp4Segment(request: {
     outputPath: string; fps: number; frameCount: number; quality?: 'standard' | 'high' | 'compact';
+    rawVideo?: { width: number; height: number };
+    reordered?: boolean;
   }, input: Readable, signal: AbortSignal): Promise<void> {
     if (![8, 12, 15, 24, 25, 30, 48, 50, 60].includes(request.fps) || request.frameCount < 1 || request.frameCount > request.fps * 2 ||
         !/^segment-[0-9]{3}\.mp4$/u.test(path.basename(request.outputPath))) {
       throw new Error('Invalid independent video segment.');
     }
-    await this.encodeVideoStream({ ...request, independent: true }, input, signal);
+    const { rawVideo, ...encoding } = request;
+    const segment = { ...encoding, independent: true as const };
+    return rawVideo
+      ? this.encodeRawVideoStream({ ...segment, ...rawVideo }, input, signal)
+      : this.encodeVideoStream(segment, input, signal);
   }
 
   async inspectIndependentMp4(file: string, expected: {
     fps: number; width: number; height: number; frameCount: number; keyFrames: readonly number[];
+    reordered?: boolean;
   }, signal: AbortSignal): Promise<string> {
     const input = ['-v', 'error', '-protocol_whitelist', 'file', '-enable_drefs', '0', '-f', 'mov'];
+    const single = expected.keyFrames.length === 1;
     const stream = await this.runProcess(this.ffprobePath, [...input, '-show_data_hash', 'sha256',
-      '-show_entries', 'stream=codec_type,codec_name,codec_tag_string,profile,level,pix_fmt,width,height,time_base,start_pts,duration_ts,extradata_hash,field_order,color_space,color_transfer,color_primaries,color_range',
+      '-show_entries', 'stream=codec_type,codec_name,codec_tag_string,profile,level,pix_fmt,width,height,time_base,start_pts,duration_ts,extradata_hash,field_order,color_space,color_transfer,color_primaries,color_range' +
+        (single ? ':packet=pts,dts,duration,flags' : ''),
       '-of', 'json', file], { signal });
     signal.throwIfAborted();
     if (stream.code !== 0 || stream.stderr.trim()) throw new Error('Cannot inspect independent MP4 track.');
-    const parsed = JSON.parse(stream.stdout) as { streams?: Array<Record<string, string | number>> };
+    const parsed = JSON.parse(stream.stdout) as { streams?: Array<Record<string, string | number>>;
+      packets?: Array<{ pts: number; dts: number; duration: number; flags: string }> };
     const row = parsed.streams?.[0];
     if (parsed.streams?.length !== 1 || !row || row.codec_type !== 'video' || row.codec_name !== 'h264' ||
         row.codec_tag_string !== 'avc1' || row.pix_fmt !== 'yuv420p' || row.width !== expected.width ||
@@ -1540,18 +1576,36 @@ export class FFmpegAdapter {
         !/^SHA256:[\da-f]{64}$/iu.test(row.extradata_hash)) {
       throw new Error('Independent MP4 stream configuration or duration did not match.');
     }
-    const packetProbe = await this.runProcess(this.ffprobePath, [...input, '-select_streams', 'v:0',
-      '-show_entries', 'packet=pts,dts,duration,flags', '-of', 'csv=p=0', file], { signal });
-    signal.throwIfAborted();
-    const packets = packetProbe.stdout.trim().split(/\r?\n/u);
-    const keys = new Set(expected.keyFrames);
-    if (packetProbe.code !== 0 || packetProbe.stderr.trim() || packets.length !== expected.frameCount ||
-        packets.some((line, index) => {
-          const [pts, dts, duration, flags] = line.split(',');
-          return pts !== String(index * 1000) || dts !== pts || duration !== '1000' ||
-            (keys.has(index) && !flags?.startsWith('K'));
-        })) throw new Error('Independent MP4 packet clock or key boundaries did not match.');
-    if (expected.keyFrames.length === 1) {
+    // A short segment fits in one JSON response. Use compact CSV for the
+    // joined track so a long packet list stays within the process budget.
+    let packets = parsed.packets;
+    if (!single) {
+      const packetProbe = await this.runProcess(this.ffprobePath, [...input, '-select_streams', 'v:0',
+        '-show_entries', 'packet=pts,dts,duration,flags', '-of', 'csv=p=0', file], { signal, packetTable: true });
+      signal.throwIfAborted();
+      if (packetProbe.code !== 0 || packetProbe.stderr.trim()) throw new Error('Cannot inspect joined MP4 packets.');
+      packets = packetProbe.stdout.trim().split(/\r?\n/u).map(line => {
+        const [pts, dts, duration, flags] = line.split(',');
+        return { pts: Number(pts || NaN), dts: Number(dts || NaN), duration: Number(duration), flags: flags ?? '' };
+      });
+    }
+    const seen = new Set<number>();
+    let cut = 0;
+    if (!packets || packets.length !== expected.frameCount || packets.some(({ pts, dts, duration, flags }, index) => {
+      if (index === expected.keyFrames[cut + 1]) cut++;
+      const start = expected.keyFrames[cut]!;
+      const end = expected.keyFrames[cut + 1] ?? expected.frameCount;
+      const slot = pts / 1000;
+      // B frames may permute presentation order *inside* a closed GOP.
+      // Require every slot exactly once, a continuous decode clock and
+      // a key packet at the exact first presentation time of each cut.
+      if (!Number.isInteger(slot) || slot < start || slot >= end || seen.has(slot) ||
+          dts !== (index - (expected.reordered ? 2 : 0)) * 1000 || duration !== 1000 ||
+          (!expected.reordered && slot !== index) || (index === start && (slot !== start || !flags.startsWith('K')))) return true;
+      seen.add(slot);
+      return false;
+    })) throw new Error('Independent MP4 packet clock or key boundaries did not match.');
+    if (single) {
       const first = await this.runProcess(this.ffmpegPath, ['-hide_banner', '-loglevel', 'info', '-xerror',
         '-protocol_whitelist', 'file', '-enable_drefs', '0', '-f', 'mov', '-i', file,
         '-map', '0:v:0', '-frames:v', '1', '-an', '-c:v', 'copy', '-bsf:v', 'trace_headers', '-f', 'null', '-'], { signal });
@@ -1570,9 +1624,11 @@ export class FFmpegAdapter {
   }
 
   async joinIndependentMp4Segments(request: {
-    directory: string; outputPath: string; names: readonly string[]; fps: number;
+    directory: string; outputPath: string; names: readonly string[]; frameCounts: readonly number[]; fps: number;
   }, signal: AbortSignal): Promise<void> {
-    if (request.names.length < 2 || request.names.length > 48 ||
+    if (request.names.length < 2 || request.names.length > MAX_EXPORT_SEGMENTS ||
+        request.frameCounts.length !== request.names.length ||
+        request.frameCounts.some(n => !Number.isSafeInteger(n) || n <= 0 || n > request.fps * 2) ||
         request.names.some((name, index) => name !== 'segment-' + String(index).padStart(3, '0') + '.mp4')) {
       throw new Error('Invalid closed segment order.');
     }
@@ -1580,9 +1636,19 @@ export class FFmpegAdapter {
     const outputPath = path.resolve(request.outputPath);
     const listName = 'segments.ffconcat';
     const list = path.join(directory, listName);
-    await writeFile(list, ['ffconcat version 1.0',
-      ...request.names.flatMap((name, index) => index < request.names.length - 1
-        ? [`file '${name}'`, 'duration 2.000000'] : [`file '${name}'`]), ''].join('\n'), { flag: 'wx' });
+    // Round the cumulative CFR clock, not each shot independently. The
+    // concat demuxer uses microseconds, including at fractional shot cuts.
+    let frames = 0;
+    let previousUs = 0;
+    const lines = ['ffconcat version 1.0'];
+    request.names.forEach((name, index) => {
+      lines.push(`file '${name}'`);
+      frames += request.frameCounts[index]!;
+      const endUs = Math.round(frames * 1_000_000 / request.fps);
+      if (index + 1 < request.names.length) lines.push('duration ' + ((endUs - previousUs) / 1_000_000).toFixed(6));
+      previousUs = endUs;
+    });
+    await writeFile(list, lines.join('\n') + '\n', { flag: 'wx' });
     signal.throwIfAborted();
     await this.assertOverwriteAllowed(outputPath, false);
     // The bundled legacy concat demuxer resolves entries using only '/', so
@@ -1608,7 +1674,13 @@ export class FFmpegAdapter {
     await this.assertOutputWritable(outputPath);
     await this.assertOverwriteAllowed(outputPath, false);
     if (extension === '.webm') await this.validateWebmExecutable('libvpx-vp9', signal);
-    else if (!request.h264Encoder) await this.validateExecutable(signal);
+    else if (request.independent) {
+      const identity = await this.getResumeEncoderIdentity();
+      if (!identity || identity !== this.validatedSegmentEncoder) {
+        await this.validateExecutable(signal);
+        this.validatedSegmentEncoder = identity;
+      }
+    } else if (!request.h264Encoder) await this.validateExecutable(signal);
     if (signal?.aborted) throw this.cancelledError(this.ffmpegPath, [], null, 'SIGTERM');
     const args = this.buildEncodeArguments({
       ...request, outputPath, overwrite: false, framesDirectory: '', inputPipe: true, rawVideo,
@@ -1634,6 +1706,7 @@ export class FFmpegAdapter {
     h264Encoder?: HardwareH264Encoder;
     quality?: 'standard' | 'high' | 'compact';
     independent?: true;
+    reordered?: boolean;
   }, palettePath?: string): readonly string[] {
     const webm = path.extname(request.outputPath).toLowerCase() === '.webm';
     const input = [
@@ -1680,7 +1753,7 @@ export class FFmpegAdapter {
       ...(request.webmAlpha ? ['-auto-alt-ref', '0'] : []),
       '-r',
       String(request.fps),
-      ...(request.independent ? ['-g', String(request.fps * 2), '-bf', '0',
+      ...(request.independent ? ['-g', String(request.fps * 2), '-bf', request.reordered ? '3' : '0',
         '-x264-params', 'open-gop=0:scenecut=0', '-video_track_timescale', String(request.fps * 1000)] : []),
       ...(webm ? [] : ['-movflags', '+faststart']),
       request.outputPath,

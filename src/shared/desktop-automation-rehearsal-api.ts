@@ -1,9 +1,8 @@
 import { z } from 'zod';
 import { ExportObservationRegionSchema, ObservationOutputSchema, ObservationSamplesSchema } from './desktop-frame-observation';
 
-export const RehearsalSelectorSchema = z.union([z.strictObject({ field: z.string().min(1).max(100)
-  .refine(field => !['__proto__', 'constructor', 'prototype'].includes(field)) }),
-  z.strictObject({ id: z.string().min(1).max(100) }), z.strictObject({ track: z.string().min(1).max(240) }), z.strictObject({ timeMs: z.number().nonnegative() })]);
+import { RehearsalSelectorSchema } from '../domain/models/shotTake';
+export { RehearsalSelectorSchema };
 export const RehearsalChangeSchema = z.strictObject({
   path: z.array(RehearsalSelectorSchema).min(3).max(32),
   before: z.json().optional(),

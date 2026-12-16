@@ -1,4 +1,5 @@
 import Konva from 'konva';
+import { buildStageRenderModel } from '../../../src/shared/stage/render-model';
 import { describe, expect, it } from 'vitest';
 import {
   evaluateShotAtTime,
@@ -270,6 +271,44 @@ describe('BFM-S03 unified visual-parts resolver', () => {
     expect(atExpression.activeFace?.currentExpressionId).toBe(
       IDS.expressionAngry,
     );
+  });
+
+  it('retains bitmap assembly across placement changes and refreshes head bounds, mouth, face pose and sources', () => {
+    const project = compositeProject({ head: true });
+    const shot = project.shots[0]!;
+    const shotPose = evaluateShotAtTime(shot, 0, project);
+    const layer = shotPose.layers.find(item => item.id === IDS.layerChar)!;
+    const rest = { ...layer, mouthOpen: false, currentExpressionId: IDS.expressionNormal };
+    const urls = Object.fromEntries(project.assets.map(asset => [asset.id, 'test:' + asset.id]));
+    const display = (changes: Partial<typeof layer>, sources = urls) => buildStageRenderModel(project,
+      { ...shotPose, layers: [{ ...rest, ...changes }] }, sources).layers[0]!;
+    const first = display({});
+    const moved = display({ x: rest.x + 30, rotationDeg: 25 });
+    expect(moved.x).toBe(rest.x + 30);
+    expect(moved.visual?.ownerTransform.rotationDeg).toBe(25);
+    expect(moved.parts).toBe(first.parts);
+    expect(moved.visual?.parts).toBe(first.visual?.parts);
+    const headGroupTransform = { translateX: 900, translateY: 20, scaleX: 1, scaleY: 1, rotationDeg: 7 };
+    const shifted = display({ headGroupTransform });
+    expect(shifted.parts).toBe(first.parts);
+    expect(shifted.visual?.headGroup?.transform).toEqual(headGroupTransform);
+    expect(shifted.visual?.combinedLocalBounds).not.toEqual(first.visual?.combinedLocalBounds);
+    const fresh = structuredClone(project);
+    expect(shifted.visual).toEqual(resolveLayerVisualParts(fresh, fresh.shots[0]!, { ...rest, headGroupTransform }));
+    const newUrl = display({}, { ...urls, [FACE_NORMAL_ID]: 'changed-source' });
+    expect(newUrl.parts.find(part => part.slot === 'face')?.sourceUrl).toBe('changed-source');
+    const open = display({ mouthOpen: true });
+    expect(open.visual?.activeFace?.assetId).toBe(MOUTH_ID);
+    expect(open.parts).not.toBe(first.parts);
+    const angry = display({ currentExpressionId: IDS.expressionAngry });
+    expect(angry.visual?.activeFace?.assetId).toBe(FACE_ANGRY_ID);
+    expect(angry.parts).not.toBe(open.parts);
+    const faceTransform = { offsetX: 80, offsetY: 0, scaleX: 1, scaleY: 2, flipX: true, rotationDeg: 7 };
+    const resized = display({ currentExpressionId: IDS.expressionAngry, faceTransform });
+    expect(resized.parts).not.toBe(angry.parts);
+    expect(resized.visual?.facePlacement?.offsetX).toBe(80);
+    expect(display({ currentExpressionId: IDS.expressionAngry, faceTransform: { ...faceTransform } }).parts).toBe(resized.parts);
+    expect(display({ zIndex: 50 }).visual?.parts.every(part => part.ownerZIndex === 50)).toBe(true);
   });
 
   it('resolves composite Body plus one placed Face and keeps root transform out of local geometry', () => {

@@ -23,6 +23,8 @@ import {
   type ApplyCameraMotionPresetInput,
 } from '../camera-motion-presets';
 
+import { assertShotEditable } from '../models/shotFinal';
+
 export type ShotServiceErrorCode =
   | 'SHOT_NOT_FOUND'
   | 'DUPLICATE_SHOT_NAME'
@@ -1057,11 +1059,14 @@ export class ShotService {
   }
 
   remove(project: Project, shotId: string): Project {
+    assertShotEditable(project, shotId);
     const index = this.shotIndex(project, shotId);
-    return this.replaceShots(
-      project,
-      project.shots.filter((_, candidateIndex) => candidateIndex !== index),
-    );
+    const next = { ...project };
+    if (next.shotTakes) {
+      next.shotTakes = next.shotTakes.filter(set => set.shotId !== shotId);
+      if (!next.shotTakes.length) delete next.shotTakes;
+    }
+    return this.replaceShots(next, project.shots.filter((_, candidateIndex) => candidateIndex !== index));
   }
 
   move(project: Project, shotId: string, targetIndex: number): Project {

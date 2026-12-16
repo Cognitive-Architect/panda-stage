@@ -219,6 +219,9 @@ button.export-task-hide[data-ui-button][data-ui-variant='secondary']:hover:not(:
 
 .export-task-issues {
   display: grid;
+  overflow-wrap: anywhere;
+  max-height: 18vh;
+  overflow-y: auto;
   padding: 0;
   margin: 0;
   gap: var(--ui-space-2, 8px);

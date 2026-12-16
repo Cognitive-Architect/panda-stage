@@ -1,0 +1,88 @@
+import { createHash, randomUUID } from 'node:crypto';
+import type { Project } from '../../domain/models';
+import type { FrozenExportInput } from './ExportPreparationService';
+import { isFrozenStill } from './export-still-shot';
+
+// Without a verified font environment, only trust subtitles in this process.
+const localFontSession = randomUUID();
+const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+
+/** The MP4 mix switch never reaches the painter. Keep the normal profile's
+ * shape so the same encoded pictures can also supply a muted edition. */
+export function pictureSettings(settings: FrozenExportInput['candidate']['renderSettings']) {
+  return 'format' in settings && settings.format === 'mp4' && 'audio' in settings && !settings.audio
+    ? { ...settings, audio: true } : settings;
+}
+
+/** Shared visual dependencies for a frozen video. Preparation already
+ * verified each media digest. A mixed soundtrack never bypasses that step. */
+export function frozenVisualInputs(input: FrozenExportInput, shots: Project['shots'], fontEnvironment?: string) {
+  const { candidate, media } = input;
+  const visual = visualManifest(candidate, shots, fontEnvironment, input.allowFrozenDraftReuse);
+  if (visual.reason) return visual;
+  const images = media.filter(item => item.kind === 'image');
+  if (new Set(images.map(item => item.assetId)).size !== visual.images.size || media.some(item => item.kind === 'video') ||
+      images.some(item => visual.images.get(item.assetId)?.[0] !== item.mimeType || !isFrozenStill(item))) {
+    return { reason: 'unverified-still' } as const;
+  }
+  return visual;
+}
+
+/** Metadata alone suffices for an estimate. Formal restoration always goes
+ * through frozenVisualInputs and verifies the actual media and cached bytes. */
+export function visualManifest(candidate: FrozenExportInput['candidate'], shots: Project['shots'], fontSession: string = localFontSession,
+  allowFrozenDraftReuse = false) {
+  const { project } = candidate;
+  if ((candidate.dirtyAtCapture !== false && !allowFrozenDraftReuse) || !candidate.projectRoot || candidate.projectId !== project.id ||
+      !Array.isArray(candidate.mediaManifest) || !shots.length) return { reason: 'snapshot-ineligible' } as const;
+  if (shots.some(shot => shot.sharedSceneLink)) return { reason: 'shared-scene' } as const;
+  if (shots.some(shot => shot.layers.some(layer =>
+    layer.source.kind !== 'asset' && layer.source.kind !== 'character' && layer.source.kind !== 'control'
+  ))) return { reason: 'unsupported-layer' } as const;
+
+  const manifest = new Map(candidate.mediaManifest.map(item => [item.assetId, item]));
+  const images = new Map<string, [string, string]>();
+  for (const item of manifest.values()) {
+    if (item.kind === 'audio') continue;
+    if (item.kind !== 'image' || !['image/png', 'image/jpeg'].includes(item.mimeType) ||
+        !/^[0-9a-f]{64}$/u.test(item.sha256)) return { reason: 'unverified-still' } as const;
+    images.set(item.assetId, [item.mimeType, item.sha256]);
+  }
+  if (shots.some(shot => shot.layers.some(layer => layer.source.kind === 'asset' && !images.has(layer.source.assetId)))) {
+    return { reason: 'unverified-still' } as const;
+  }
+
+  const { assets, ...catalog } = project;
+  // Session and cache ownership are verified separately. A local copy of
+  // an episode can have a new root, project identity and creation time.
+  Reflect.deleteProperty(catalog, 'id');
+  Reflect.deleteProperty(catalog, 'createdAt');
+  Reflect.deleteProperty(catalog, 'shots');
+  Reflect.deleteProperty(catalog, 'shotTakes');
+  Reflect.deleteProperty(catalog, 'shotFinals');
+  Reflect.deleteProperty(catalog, 'updatedAt');
+  Reflect.deleteProperty(catalog, 'name');
+  // Voice timing, silence analysis and the voice asset can affect lips,
+  // head motion and subtitles. BGM and independent SFX only affect the mix.
+  const voices = new Set<string>();
+  const visualShots = shots.map(shot => {
+    const referenced = new Set(shot.dialogues.map(line => line.audioClipId));
+    const audioClips = shot.audioClips.filter(clip => clip.role === 'dialogue' || referenced.has(clip.id));
+    for (const clip of audioClips) voices.add(clip.assetId);
+    // Volume is applied by the mixer. Mouth timing uses source silence, not gain.
+    return { ...shot, name: '', layers: shot.layers.map(layer => ({ ...layer, name: '', locked: false })),
+      audioClips: audioClips.map(clip => ({ ...clip, volume: 1 })) };
+  });
+  const hasDialogue = shots.some(shot => shot.dialogues.length > 0);
+  const common = digest([
+    'visual-inputs-v4', catalog, candidate.cameraMode, candidate.dialogueSilence,
+    hasDialogue ? fontSession : null,
+    assets.filter(asset => asset.kind !== 'audio' || voices.has(asset.id)),
+    [...images].sort(([a], [b]) => a.localeCompare(b)),
+    // The frozen mouth, head and caption evaluator consumes the authored
+    // voice metadata and dialogueSilence above, never mux input bytes. Those
+    // bytes are absent for muted editions. They remain part of the mix key.
+  ]);
+  return { common, visualShots, images, fontSession, complex: hasDialogue || shots.some(shot =>
+    shot.layers.some(layer => layer.source.kind !== 'asset')) };
+}

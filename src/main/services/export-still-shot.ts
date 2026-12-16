@@ -3,6 +3,7 @@ import { evaluatePreparedShotAtTime, prepareShotCached } from '../../domain';
 import type { Project } from '../../domain/models';
 import { MAX_RAW_EXPORT_FRAME_BYTES } from '../../shared/export-types';
 import type { ExportVisualIntermediate } from './export-visual-intermediate';
+import { prepareRepeatFrame } from './export-repeat-frame';
 import type { FrozenExportInput, FrozenExportMedia } from './ExportPreparationService';
 
 export function isFrozenStill(media: FrozenExportMedia | undefined): boolean {
@@ -34,6 +35,13 @@ export class ExportVisualCache {
   private readonly rasters = new Map<string, Uint8Array>();
   private bytes = 0;
 
+  constructor(private readonly budget = MAX_RAW_EXPORT_FRAME_BYTES) {}
+
+  clear() {
+    this.rasters.clear();
+    this.bytes = 0;
+  }
+
   get(key: string): Uint8Array | undefined {
     const hit = this.rasters.get(key);
     if (hit) {
@@ -44,11 +52,11 @@ export class ExportVisualCache {
   }
 
   retain(key: string, bytes: Uint8Array): void {
-    if (bytes.byteLength > MAX_RAW_EXPORT_FRAME_BYTES) return;
+    if (bytes.byteLength > MAX_RAW_EXPORT_FRAME_BYTES || bytes.byteLength > this.budget) return;
     const previous = this.rasters.get(key);
     if (previous) this.bytes -= previous.byteLength;
     this.rasters.delete(key);
-    while (this.bytes + bytes.byteLength > MAX_RAW_EXPORT_FRAME_BYTES || this.rasters.size >= MAX_ENTRIES) {
+    while (this.bytes + bytes.byteLength > this.budget || this.rasters.size >= MAX_ENTRIES) {
       const oldest = this.rasters.keys().next().value!;
       this.bytes -= this.rasters.get(oldest)!.byteLength;
       this.rasters.delete(oldest);
@@ -58,7 +66,7 @@ export class ExportVisualCache {
   }
 
   publishTo(target: ExportVisualCache): void {
-    for (const [key, bytes] of this.rasters) target.retain(key, bytes);
+    for (const [key, bytes] of this.rasters) if (!key.startsWith('local:')) target.retain(key, bytes);
   }
 }
 
@@ -70,11 +78,12 @@ export function prepareFrozenVisualReuse(
   published: ExportVisualCache,
   intermediate?: ExportVisualIntermediate,
   readRenderPath: () => string | undefined = () => undefined,
+  plan?: { memoryBytes: number; writable: boolean },
 ) {
   const renderPath = readRenderPath();
   const { candidate, media } = input;
   const { project, renderSettings: settings } = candidate;
-  const pending = new ExportVisualCache();
+  const pending = new ExportVisualCache(plan?.memoryBytes);
   const durableKeys = new Map<string, string>();
   const scopes = new Map<string, readonly { startMs: number; key: string }[]>();
   const byId = new Map(media.map(item => [item.assetId, item] as const));
@@ -108,12 +117,13 @@ export function prepareFrozenVisualReuse(
     // Encoder quality/container, FPS and audio do not affect a proven held
     // bitmap. Composition, transparent pixels and representation do.
     const inputs = [
-      payload, renderPath, candidate.projectRoot, candidate.projectId,
+      payload, renderPath, project.schemaVersion,
       project.width, project.height, settings.width, settings.height,
-      'fit' in settings ? [settings.fit, settings.transparent, settings.background] : null, solidClear,
+      'fit' in settings ? [settings.fit, settings.transparent, settings.background,
+        ...(settings.fit === 'crop' && settings.cropPosition !== undefined ? [settings.cropPosition] : [])] : null, solidClear,
       shot.id, shot.backgroundLayerId, shot.layers, sources,
     ];
-    const identity = canShare ? digest([candidate.openInstanceId, inputs]) : 'local:' + shot.id;
+    const identity = canShare ? digest([candidate.projectRoot, candidate.projectId, candidate.openInstanceId, inputs]) : 'local:' + shot.id;
     const durableIdentity = intermediate?.active && canShare && candidate.dirtyAtCapture === false &&
       sources.every(source => /^[0-9a-f]{64}$/u.test(source?.digest ?? ''))
       ? digest([intermediate.rendererIdentity, inputs]) : undefined;
@@ -130,10 +140,34 @@ export function prepareFrozenVisualReuse(
       return { startMs, key };
     }));
   }
+  const repeats = new Map<string, ReturnType<typeof prepareRepeatFrame>>();
+  if ('format' in settings && settings.format === 'mp4' &&
+      media.every(item => item.kind === 'audio' || isFrozenStill(item))) {
+    const images = Object.fromEntries(media.filter(item => item.kind === 'image').map(item => [item.assetId, item.assetId]));
+    for (const shot of shots) {
+      if (scopes.has(shot.id) || !shot.layers?.length ||
+          (!shot.dialogues?.length && (!shot.camera || shot.camera.mode === 'static') &&
+            !shot.layers.some(layer => layer.source.kind === 'character' || layer.shotMotion))) continue;
+      // Prepare only on a miss. A retained track or segment needs no evaluation.
+      repeats.set(shot.id, time => {
+        const keyFor = prepareRepeatFrame(candidate, shot, images);
+        repeats.set(shot.id, keyFor);
+        return keyFor?.(time);
+      });
+    }
+  }
   return {
     keyFor(shotId: string, timeMs: number): string | undefined {
       const ranges = scopes.get(shotId);
-      if (!ranges || !Number.isFinite(timeMs) || readRenderPath() !== renderPath) return undefined;
+      if (!Number.isFinite(timeMs) || readRenderPath() !== renderPath) return undefined;
+      if (!ranges) {
+        try { return repeats.get(shotId)?.(timeMs); }
+        catch {
+          // Let the normal renderer handle unsupported input or report errors.
+          repeats.delete(shotId);
+          return undefined;
+        }
+      }
       const t = Math.max(0, Math.round(timeMs));
       let lo = 0;
       let hi = ranges.length;
@@ -150,11 +184,11 @@ export function prepareFrozenVisualReuse(
       return durableKey ? intermediate?.get(durableKey) : undefined;
     },
     retain: (key: string, bytes: Uint8Array) => {
-      if (!key.startsWith('local:') && readRenderPath() === renderPath) pending.retain(key, bytes);
+      if (readRenderPath() === renderPath) pending.retain(key, bytes);
     },
     publish: async () => {
       pending.publishTo(published);
-      if (!intermediate || !durableKeys.size) return;
+      if (!intermediate || !durableKeys.size || plan?.writable === false) return;
       const additions = new Map<string, Uint8Array>();
       for (const [key, durableKey] of durableKeys) {
         const bytes = pending.get(key);

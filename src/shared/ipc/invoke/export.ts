@@ -1,3 +1,5 @@
+import { ExportResourceRequestSchema, ExportResourceResponseSchema } from '../../export-resources';
+import { QueueControlSchema, QueueResponseSchema } from '../../export-queue';
 import { IPC_CHANNELS } from '../channels';
 import {
   ExportCancelRequestSchema,
@@ -49,6 +51,10 @@ export const exportInvoke = {
 } as const satisfies Record<string, InvokeContract>;
 
 export const exportPreparationInvoke = {
+  resources: {
+    channel: IPC_CHANNELS.EXPORT_RESOURCE_CONTROL, request: ExportResourceRequestSchema, response: ExportResourceResponseSchema,
+  },
+  queue: { channel: IPC_CHANNELS.EXPORT_QUEUE_CONTROL, request: QueueControlSchema, response: QueueResponseSchema },
   probe: {
     channel: IPC_CHANNELS.EXPORT_PREPARATION_PROBE,
     request: ExportWorkbenchProbeRequestSchema,

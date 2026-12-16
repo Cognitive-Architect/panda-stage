@@ -1,18 +1,29 @@
-import {
-  type BrowserWindow,
-} from 'electron';
+import { randomUUID } from 'node:crypto';
+import type { BrowserWindow } from 'electron';
+import type { ReviewTarget } from '../../shared/export-review';
 import {
   type ExportPreparationSelectOutputRequest,
   type ExportWorkbenchProbeRequestSchema,
 } from '../../shared/export-preparation-types';
 import { exportPreparationInvoke } from '../../shared/ipc/invoke/export';
-import { ExportPreparationService } from '../services/ExportPreparationService';
+import { type ExportQueue, QueueCommandError } from '../services/ExportQueue';
+import type { ExportService } from '../services/ExportService';
+import type { IdleRenderService } from '../services/IdleRenderService';
+import { ExportPreparationService, type ExportPreparationServiceOptions } from '../services/ExportPreparationService';
 import { assertChannelTrustedSender } from './trusted-sender';
 import { createIpcRegistrar } from './registration';
 
 interface ExportPreparationIpcDependencies {
   getMainWindow: () => BrowserWindow | null;
   service: ExportPreparationService;
+  resources?: {
+    getCurrentProjectSnapshot: ExportPreparationServiceOptions['getCurrentProjectSnapshot'];
+    idle: Pick<IdleRenderService, 'command'>;
+    exporter: Pick<ExportService, 'manageExportCache'>;
+  };
+  queue?: Pick<ExportQueue, 'command' | 'accept' | 'derive'>;
+  chooseSideOutput?: (window: BrowserWindow, source: string, target: ReviewTarget) => Promise<string | undefined>;
+  reveal?: (output: string) => void;
   probeOutput?: (request: ReturnType<typeof ExportWorkbenchProbeRequestSchema.parse>) => Promise<void>;
   confirmReplaceOutput?: (window: BrowserWindow, canonicalPath: string) => Promise<boolean>;
   selectOutputPath: (
@@ -25,6 +36,68 @@ export function registerExportPreparationIpcHandlers(
   dependencies: ExportPreparationIpcDependencies,
 ): () => void {
   const ipc = createIpcRegistrar();
+  ipc.handle(exportPreparationInvoke.resources, async (event, raw: unknown) => {
+    const { resources } = dependencies;
+    const contract = exportPreparationInvoke.resources;
+    assertChannelTrustedSender(event, dependencies.getMainWindow(), contract.channel);
+    const request = contract.request.parse(raw);
+    const { projectRoot: root, projectId, openInstanceId: instanceId, revision } = request.context;
+    const error = (problem: 'STALE' | 'BUSY' | 'UNAVAILABLE') => contract.response.parse({ kind: 'error', problem });
+    if (!resources) return error('UNAVAILABLE');
+    try {
+      const current = resources.getCurrentProjectSnapshot(root);
+      if (!current || current.project.id !== projectId || current.openInstanceId !== instanceId ||
+          current.revision !== revision) return error('STALE');
+      if (request.operation === 'idle') {
+        const data = resources.idle.command({ root, projectId, instanceId, revision }, request.action);
+        return contract.response.parse({ kind: 'idle', data });
+      }
+      const data = await resources.exporter.manageExportCache(request.action, root, projectId);
+      return data ? contract.response.parse({ kind: 'cache', data }) : error('BUSY');
+    } catch { return error('UNAVAILABLE'); }
+  });
+  ipc.handle(exportPreparationInvoke.queue, async (event, raw: unknown) => {
+    const { queue, service } = dependencies;
+    const contract = exportPreparationInvoke.queue;
+    const window = assertChannelTrustedSender(event, dependencies.getMainWindow(), contract.channel);
+    const action = contract.request.parse(raw);
+    if (!queue) return contract.response.parse({ ok: false, problem: 'QUEUE_UNAVAILABLE' });
+    try {
+      if (action.kind === 'derive') {
+        const { sourceJobId, target } = action;
+        const source = await queue.command({ kind: 'status', jobId: sourceJobId });
+        if (!('state' in source) || source.state !== 'completed' || !source.media) throw new QueueCommandError('MASTER_REQUIRED');
+        const outputPath = target.kind === 'audit' ? undefined : await dependencies.chooseSideOutput?.(window, source.outputPath, target);
+        if (!outputPath && target.kind !== 'audit') return contract.response.parse({ ok: false, problem: 'CANCELLED' });
+        const data = await queue.derive({ jobId: randomUUID(), sourceJobId, target, outputPath });
+        return contract.response.parse({ ok: true, data });
+      }
+      if (action.kind === 'accept') {
+        const { snapshotId } = action;
+        const input = await service.acquireCandidateForExport(snapshotId);
+        try {
+          const data = await queue.accept(input, action.edition, action.copies);
+          return contract.response.parse({ ok: true, data });
+        } finally {
+          await service.finalizeCandidateExport(snapshotId).catch(() => {
+            console.warn('Could not release the original export preflight after queue handoff.');
+          });
+        }
+      }
+      if (action.kind === 'reveal') {
+        const data = await queue.command({ kind: 'status', jobId: action.jobId });
+        if (!('state' in data) || data.state !== 'completed' || !dependencies.reveal) throw new QueueCommandError('NOT_SETTLED');
+        dependencies.reveal(data.outputPath);
+        return contract.response.parse({ ok: true, data });
+      }
+      return contract.response.parse({ ok: true, data: await queue.command(action) });
+    } catch (error) {
+      const problem = error instanceof QueueCommandError ? error.message : error instanceof Error &&
+        /^(OUTPUT_TARGET_CHANGED|PROJECT_SNAPSHOT_CHANGED|PROJECT_SESSION_CHANGED|FROZEN_MEDIA_CHANGED)$/u.test(error.message)
+        ? error.message : 'QUEUE_COMMAND_FAILED';
+      return contract.response.parse({ ok: false, problem });
+    }
+  });
   ipc.handle(exportPreparationInvoke.probe, async (event, rawRequest: unknown) => {
     assertChannelTrustedSender(event, dependencies.getMainWindow(), exportPreparationInvoke.probe.channel);
     const request = exportPreparationInvoke.probe.request.parse(rawRequest);

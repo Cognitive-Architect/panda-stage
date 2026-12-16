@@ -1,0 +1,59 @@
+import { createHash } from 'node:crypto';
+import { prepareShotCamera, resolveExportFrameAuthoringTime, resolveLayerCameraTransform,
+  visualHeadGroupRenderTransform, type Shot } from '../../domain';
+import { evaluateFormalExportFrame } from '../../export-renderer/evaluateExportShotAtTime';
+import { buildDialogueSubtitleCues, resolveActiveSubtitleCaptions } from '../../shared/preview/dialogue-subtitle';
+import { buildStageRenderModel } from '../../shared/stage/render-model';
+import type { FrozenExportInput } from './ExportPreparationService';
+
+/** Use the formal bitmap draw instructions after resolving the camera,
+ * speech, head groups, and part order. A cross-job caller must provide
+ * verified content digests as source URLs. A local job can use its own IDs. */
+export function prepareRepeatFrame(candidate: FrozenExportInput['candidate'], shot: Shot,
+  images: Readonly<Record<string, string>>, fontEnvironment?: string) {
+  const { project } = candidate;
+  if (shot.sharedSceneLink || shot.layers.some(layer => {
+    if (layer.pinWarp || layer.visualEffects || layer.maskTargets?.length) return true;
+    const { source } = layer;
+    if (source.kind === 'asset') return !images[source.assetId];
+    if (source.kind !== 'character') return source.kind !== 'control';
+    const character = project.characters.find(item => item.id === source.characterId);
+    return !character || character.mode === 'adaptive-parts';
+  })) return;
+  const cues = buildDialogueSubtitleCues(shot.dialogues);
+  const cameraAt = prepareShotCamera(project, shot, candidate.cameraMode);
+  const authoringClock = shot.camera?.mode === 'manual' || shot.camera?.mode === 'hybrid';
+  let last: { time: number; key: string } | undefined;
+  return (time: number) => {
+    if (last?.time === time) return last.key;
+    const { evaluatedShot } = evaluateFormalExportFrame(project, shot, time, cues, candidate.dialogueSilence);
+    if (evaluatedShot.layers.some(layer => layer.characterAction || layer.layeredCharacterAction || layer.animationFrame)) return;
+    const { timeMs } = evaluatedShot;
+    const camera = cameraAt(authoringClock ? resolveExportFrameAuthoringTime(timeMs, shot.durationMs) : timeMs);
+    const captions = resolveActiveSubtitleCaptions(project.subtitleStyles, cues, timeMs, shot, project.characters);
+    const model = buildStageRenderModel(project, evaluatedShot, images, undefined, { camera });
+    if (model.layers.some(layer => layer.visual?.flaGraphic || layer.parts.some(part => part.flaGraphic))) return;
+    const layers = model.layers.map(layer => {
+      const head = layer.visual?.headGroup;
+      return {
+        space: layer.parentSpace,
+        projection: resolveLayerCameraTransform(layer, camera, model.width, model.height),
+        render: { ...layer.render, id: undefined, assetId: undefined },
+        kind: layer.visual?.kind, bounds: layer.visual?.combinedLocalBounds,
+        head: head && visualHeadGroupRenderTransform(head),
+        parts: layer.parts.map(part => ({
+          source: part.sourceUrl, order: part.drawOrder, head: head?.partIds.includes(part.id),
+          render: { ...part.render, id: undefined, assetId: undefined },
+        })),
+      };
+    });
+    const text = captions.map(({ text, anchorY, style }) => ({
+      text, anchorY, style: style && { ...style, name: undefined, id: undefined },
+    }));
+    const key = 'local:pose:' + createHash('sha256').update(JSON.stringify([
+      camera, layers, text, captions.length ? fontEnvironment : null,
+    ])).digest('hex');
+    last = { time, key };
+    return key;
+  };
+}

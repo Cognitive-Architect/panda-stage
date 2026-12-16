@@ -25,6 +25,7 @@ export function safeExportFailureMessage(
   if (/EXPORT_SNAPSHOT_UNAVAILABLE|FROZEN_MEDIA_UNAVAILABLE|FROZEN_MEDIA_CHANGED/iu.test(message)) {
     return '\u539f\u51bb\u7ed3\u5185\u5bb9\u5df2\u8fc7\u671f\u3001\u7f3a\u5931\u6216\u6821\u9a8c\u5931\u8d25\uff0c\u65e0\u6cd5\u91cd\u8bd5\u65e7\u5185\u5bb9\u3002\u8bf7\u6309\u5f53\u524d\u5185\u5bb9\u91cd\u65b0\u5bfc\u51fa\u3002';
   }
+  if (/PROJECT_SNAPSHOT_CHANGED/iu.test(message)) return '工程在检查后已修改，请按当前内容重新检查。';
   if (/PROJECT_SESSION_CHANGED/iu.test(message)) {
     return '\u539f\u9879\u76ee\u4f1a\u8bdd\u5df2\u5173\u95ed\u6216\u5207\u6362\uff0c\u65e0\u6cd5\u4f7f\u7528\u65e7\u5185\u5bb9\u91cd\u8bd5\u3002\u6253\u5f00\u539f\u9879\u76ee\u53ef\u91cd\u8bd5\uff0c\u6216\u6309\u5f53\u524d\u5185\u5bb9\u91cd\u65b0\u5bfc\u51fa\u3002';
   }

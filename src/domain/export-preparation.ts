@@ -382,6 +382,8 @@ function addShotVisualAssets(
  * shot's visual state changes. Preview-only alternate-expression preloads are
  * excluded; audio-bound Mouth assets are included when the shot can use them.
  */
+export type ExportMediaAdvisory = { kind: 'empty-part' | 'filter'; shotId: string; location: string };
+
 function addShotAnimationMedia(
   entries: Map<string, ExportPreparationMediaSource>,
   project: Project,
@@ -389,6 +391,7 @@ function addShotAnimationMedia(
   shotIndex: number,
   getAssetReferences: (assetId: string) => readonly AssetReference[],
   outputLayerId?: string,
+  onAdvisory?: (issue: ExportMediaAdvisory) => void,
 ): void {
   const sampleTimes = new Set(shotVisualSampleTimes(shot));
   for (const layer of shot.layers) {
@@ -475,6 +478,8 @@ function addShotAnimationMedia(
                     }
                   : undefined,
               );
+              if (subtree.layers?.length === 0) onAdvisory?.({ kind: 'empty-part', shotId: shot.id,
+                location: shot.name + ' · ' + layer.name });
               const bucket = ensureAnimationResources(flaGraphic.id);
               for (const assetId of subtree.resourceAssetIds) {
                 bucket.add(assetId);
@@ -500,6 +505,9 @@ function addShotAnimationMedia(
     const collectNodeResources = (nodes: readonly FlaGraphicStructureNode[]): void => {
       for (const node of nodes) {
         if (node.type === 'bitmap' && node.assetId) resourceIds.add(node.assetId);
+        if (node.type === 'opaque' && node.opaqueKind === 'filter') {
+          onAdvisory?.({ kind: 'filter', shotId: shot.id, location: shot.name + ' · ' + animation.name });
+        }
         if (
           node.type === 'opaque' &&
           node.fallbackAssetId &&
@@ -556,6 +564,7 @@ function addShotAnimationMedia(
 export function collectExportPreparationMedia(
   project: Project,
   outputLayerId?: string,
+  onAdvisory?: (issue: ExportMediaAdvisory) => void,
 ): ExportPreparationMediaSource[] {
   const entries = new Map<string, ExportPreparationMediaSource>();
   // Usage labels are needed only for actual Character/FLA dependencies.
@@ -586,6 +595,7 @@ export function collectExportPreparationMedia(
       shotIndex,
       getAssetReferences,
       outputLayerId,
+      onAdvisory,
     );
 
     shot.layers.forEach((layer) => {
