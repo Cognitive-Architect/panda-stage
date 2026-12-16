@@ -471,8 +471,16 @@ const CharacterArmAddressShape = { ...GuardedScene, layerId: z.uuid(), timeMs: T
 const CharacterArmAimShape = { ...CharacterArmAddressShape, chainId: z.uuid(),
   stagePoint: z.strictObject({ x: z.number().finite(), y: z.number().finite() }) };
 const BodyPoseShape = { ...GuardedScene, layerId: z.uuid(), timeMs: TimeMsSchema };
-const BodyPosePlacementShape = { ...BodyPoseShape, poseId: z.uuid(), editMode: z.enum(['base', 'keyframe']) };
 const BodyPoseTargetIds = z.array(z.uuid()).max(100).optional();
+const BodyPosePlacementFields = {
+  mirrorX: z.boolean().optional(), partIds: BodyPoseTargetIds, boneIds: BodyPoseTargetIds,
+  partMap: z.record(z.uuid(), z.uuid()).optional(), boneMap: z.record(z.uuid(), z.uuid()).optional(),
+};
+const BodyPosePlacementShape = { ...BodyPoseShape, poseId: z.uuid(),
+  editMode: z.enum(['base', 'keyframe', 'private-source']), ...BodyPosePlacementFields,
+  privateAction: z.strictObject({ eventId: z.uuid(), expectedActionId: z.uuid() }).optional() };
+const BodyPosePlacementValid = (mode: { editMode: string; privateAction?: unknown }) =>
+  (mode.editMode === 'private-source') === Boolean(mode.privateAction);
 const BoneKeyValuesSchema = z.partialRecord(z.enum(['transform.offsetX', 'transform.offsetY', 'transform.rotationDeg',
   'transform.scaleX', 'transform.scaleY']), z.number().finite())
   .refine(values => Object.keys(values).length > 0, 'Provide at least one Bone pose property.');
@@ -832,8 +840,17 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('character.body-pose.save'), ...BodyPoseShape, title: z.string().trim().min(1).max(64),
     partIds: BodyPoseTargetIds, boneIds: BodyPoseTargetIds })
     .refine(command => (command.partIds?.length ?? 0) + (command.boneIds?.length ?? 0) > 0, 'Select at least one Part or Bone.'),
-  z.strictObject({ name: z.literal('character.body-pose.plan'), ...BodyPosePlacementShape }),
-  z.strictObject({ name: z.literal('character.body-pose.apply'), ...BodyPosePlacementShape }),
+  z.strictObject({ name: z.literal('character.body-pose.plan'), ...BodyPosePlacementShape }).refine(BodyPosePlacementValid),
+  z.strictObject({ name: z.literal('character.body-pose.apply'), ...BodyPosePlacementShape }).refine(BodyPosePlacementValid),
+  z.strictObject({ name: z.literal('character.body-pose.action'), ...BodyPoseShape, title: NameSchema,
+    source: z.discriminatedUnion('kind', [
+      z.strictObject({ kind: z.literal('pose'), poseId: z.uuid(), durationMs: TimeMsSchema, ...BodyPosePlacementFields }),
+      z.strictObject({ kind: z.literal('range'), startMs: TimeMsSchema, endMs: TimeMsSchema,
+        partIds: z.array(z.uuid()).max(100), boneIds: z.array(z.uuid()).max(100) }),
+      z.strictObject({ kind: z.literal('bake'), startMs: TimeMsSchema, endMs: TimeMsSchema,
+        partIds: z.array(z.uuid()).max(100), boneIds: z.array(z.uuid()).max(100) }),
+    ]),
+  }),
   z.strictObject({ name: z.literal('character.body-pose.delete'), ...BodyPoseShape, poseId: z.uuid() }),
   z.strictObject({ name: z.literal('character.face.keyframe'), ...GuardedScene, layerId: z.uuid(),
     edit: z.discriminatedUnion('kind', [

@@ -3,7 +3,8 @@ import { describe, expect, it } from 'vitest';
 import {
   CharacterBoneService, CharacterMotionService, LayerService, ProjectSchema,
   characterBonePoseValues, characterMotionValues, evaluateShotAtTime, planCharacterBodyPose,
-  resolveLayerVisualParts, saveCharacterBodyPose, upsertCharacterActionEvent, type Project,
+  resolveLayerVisualParts, saveCharacterBodyPose, saveCharacterBodyPoseAsAction, upsertCharacterActionEvent,
+  duplicateCharacterActionForInstance, type Project,
 } from '../../src/domain';
 import { adaptiveCharacterOf, buildBoneFixture, withBones } from '../helpers/boneTreeFixtures';
 
@@ -39,6 +40,61 @@ function equalMatrix(actual: ReturnType<typeof matrix>, expected: ReturnType<typ
 }
 
 describe('#1642 Body Pose effective Part and Bone application', () => {
+  it('mirrors only the selected wrist onto the opposite private source and rejects a stale owner', () => {
+    const f = fixture();
+    const root = randomUUID(), left = randomUUID(), right = randomUUID();
+    const rig = withBones(f.project, f.characterId, [
+      { id: root, parentBoneId: null, restLocal: { x: 0, y: 0, rotationDeg: 0 } },
+      { id: left, parentBoneId: root, semanticSlot: 'hand.L', partId: f.partIds[0], restLocal: { x: 0, y: 0, rotationDeg: 0 } },
+      { id: right, parentBoneId: root, semanticSlot: 'hand.R', partId: f.partIds[1], restLocal: { x: 0, y: 0, rotationDeg: 0 } },
+    ]);
+    const address = { shotId: f.shotId, layerId: f.layerId, timeMs: 500 };
+    const keyed = new CharacterBoneService().applyBonePose(rig, { ...address, boneId: left }, { [P.x]: 10, [P.y]: 20, [P.angle]: 12 });
+    const poseId = randomUUID(), actionId = randomUUID(), eventId = randomUUID(), copyId = randomUUID();
+    const saved = saveCharacterBodyPose(keyed, { ...address, boneIds: [left, root] }, 'Wrist', [], () => poseId);
+    const action = saveCharacterBodyPoseAsAction(saved, address,
+      { kind: 'pose', poseId, durationMs: 1000 }, 'Wrist action', () => actionId);
+    const placed = upsertCharacterActionEvent(action, f.shotId, f.layerId, { actionId, startMs: 0, endMs: 1000 }, () => eventId);
+    const copy = duplicateCharacterActionForInstance(placed, { shotId: f.shotId, layerId: f.layerId, eventId }, () => copyId).project;
+    const placement = { mirrorX: true, boneIds: [left], privateAction: { eventId, expectedActionId: copyId } };
+    const result = planCharacterBodyPose(copy, address, poseId, placement).project;
+    expect(result.shots).toEqual(copy.shots);
+    const actor = adaptiveCharacterOf(result, f.characterId);
+    expect(actor.actions?.find(row => row.id === actionId)).toEqual(adaptiveCharacterOf(placed, f.characterId).actions?.[0]);
+    const edited = actor.actions?.find(row => row.id === copyId);
+    if (!edited || !('kind' in edited)) throw new Error('Missing copy');
+    const rightValues = edited.boneTracks!.filter(row => row.boneId === right).map(row =>
+      [row.property, row.keys.find(key => key.timeMs === 500)?.value]);
+    expect(Object.fromEntries(rightValues)).toMatchObject({ [P.x]: -10, [P.y]: 20, [P.angle]: -12 });
+    expect(edited.boneTracks?.filter(row => row.boneId === root)).toEqual(
+      (adaptiveCharacterOf(copy, f.characterId).actions?.find(row => row.id === copyId) as typeof edited).boneTracks?.filter(row => row.boneId === root));
+    const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(result)));
+    expect(layerOf(reopened, f.layerId).layer.characterBonePose?.find(bone => bone.boneId === right)?.values)
+      .toMatchObject({ offsetX: -10, offsetY: 20 });
+    expect(() => planCharacterBodyPose(copy, address, poseId, { ...placement, privateAction: { eventId, expectedActionId: actionId } }))
+      .toThrow(/已变化/);
+  });
+
+  it('keeps native curves when saving a range and only samples a composite on explicit bake', () => {
+    const f = fixture();
+    const address = { shotId: f.shotId, layerId: f.layerId, timeMs: 500 };
+    const keyed = motion.apply(f.project, { ...address, autoKey: true, partId: f.partId }, { [P.x]: 30 });
+    const authored = ProjectSchema.parse({ ...keyed, shots: keyed.shots.map(shot => ({ ...shot, layers: shot.layers.map(layer =>
+      layer.id !== f.layerId ? layer : { ...layer, shotMotion: { ...layer.shotMotion!,
+        tracks: layer.shotMotion!.tracks.map(track => ({ ...track, keys: track.keys.map((key, i) =>
+          i === 0 ? { ...key, interpolationToNext: 'ease-in' } : key) })) } }) })) });
+    const range = { startMs: 0, endMs: 500, partIds: [f.partId], boneIds: [] };
+    const native = saveCharacterBodyPoseAsAction(authored, address, { kind: 'range', ...range }, 'Native');
+    const baked = saveCharacterBodyPoseAsAction(native, address, { kind: 'bake', ...range }, 'Baked');
+    expect(baked.shots).toEqual(authored.shots);
+    const [editable, rasterized] = adaptiveCharacterOf(baked, f.characterId).actions!;
+    if (!editable || !('kind' in editable) || !rasterized || !('kind' in rasterized)) throw new Error('Missing actions');
+    expect(editable.tracks.find(track => track.property === P.x)?.keys[0]?.interpolationToNext).toBe('ease-in');
+    expect(rasterized.tracks.find(track => track.property === P.x)?.keys).toHaveLength(13);
+    expect(rasterized.tracks.find(track => track.property === P.x)?.keys.at(-1)?.value).toBeCloseTo(30);
+    expect(ProjectSchema.parse(JSON.parse(JSON.stringify(baked)))).toEqual(baked);
+  });
+
   it('captures the displayed Part pose and does not double it or write on a same-frame reapply', () => {
     const f = fixture();
     const address = { shotId: f.shotId, layerId: f.layerId, partId: f.partId, timeMs: 500, editScope: 'instance' as const };

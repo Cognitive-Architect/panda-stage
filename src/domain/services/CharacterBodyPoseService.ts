@@ -7,15 +7,19 @@ import {
 import { evaluateAnimationTrackAtTime, type EvaluatedAnimationValue } from '../evaluate-animation-core';
 import { CHARACTER_PART_MAX_SCALE, CHARACTER_PART_MIN_SCALE } from '../constants';
 import { evaluateShotAtTime } from '../evaluate-shot-at-time';
-import { CharacterBodyPoseSchema, type CharacterBodyPose } from '../models/character';
+import { CharacterBodyPoseSchema, LayeredCharacterActionSchema, type CharacterBodyPose, type LayeredCharacterAction } from '../models/character';
 import type { AdaptiveShotMotion, CharacterPartTargetBasis } from '../models/animationCore';
 import { composeAffineMatrix, decomposeAffineMatrix, isAffineMatrixTrsSafe } from '../models/flaGraphicTimeline';
 import { ProjectSchema, type Project } from '../models/project';
-import { isValidFrameTime } from '../timeline/frame-grid';
+import { frameIndexForTimeMs, frameTimeMs, isValidFrameTime } from '../timeline/frame-grid';
 import { CharacterMotionService, characterMotionValues } from './CharacterMotionService';
 import { CharacterBoneService, characterBonePoseValues } from './CharacterBoneService';
-import { characterBonePoseTrackValues, characterBoneProtectedPartIds, NEUTRAL_CHARACTER_BONE_POSE } from '../character-bone-pose';
+import { characterBoneMirroredParentSpaceOffset, characterBoneParentRestFrame, characterBonePoseTrackValues, characterBoneProtectedPartIds, characterBoneWorldRestTransforms, NEUTRAL_CHARACTER_BONE_POSE } from '../character-bone-pose';
 import { characterPartSourcePoint, withCharacterPartInstanceBasisAdjustments } from '../character-part-instance';
+import { resolveCharacterActionInstanceEditForInput, writeCharacterActionInstanceValues } from './CharacterActionCopyService';
+import { resolveCharacterSemanticBoneSlots, resolveCharacterSemanticPartSlots, mirrorSemanticSlot } from '../character-semantic-slots';
+import { captureMotionTrackRange } from '../user-motion-presets';
+import { TransformAnimationPropertySchema } from '../models/animationKeys';
 import { CharacterPartInstanceAdjustmentSchema } from '../models/layer';
 
 type PartPoseProperties = CharacterBodyPose['parts'][number]['properties'];
@@ -64,6 +68,70 @@ interface BodyPoseAddress {
   autoKey?: boolean;
 }
 
+export interface CharacterBodyPosePlacement {
+  readonly mirrorX?: boolean;
+  readonly partIds?: readonly string[];
+  readonly boneIds?: readonly string[];
+  readonly partMap?: Readonly<Record<string, string>>;
+  readonly boneMap?: Readonly<Record<string, string>>;
+  readonly privateAction?: { readonly eventId: string; readonly expectedActionId: string };
+}
+
+function projectedBodyPose(character: ReturnType<typeof resolveBodyPoseTarget>['character'],
+  original: CharacterBodyPose, placement: CharacterBodyPosePlacement) {
+  const partSlots = resolveCharacterSemanticPartSlots(character);
+  const boneSlots = resolveCharacterSemanticBoneSlots(character);
+  const worlds = characterBoneWorldRestTransforms(character);
+  const missingPartIds: string[] = [], missingBoneIds: string[] = [];
+  const partTargets = new Set<string>(), boneTargets = new Set<string>();
+  const mappedPart = (id: string) => {
+    if (placement.partMap?.[id]) return placement.partMap[id];
+    const slot = partSlots.get(id)?.slot;
+    if (!placement.mirrorX || !slot || slot === mirrorSemanticSlot(slot)) return id;
+    const candidates = [...partSlots.values()].filter(item => item.slot === mirrorSemanticSlot(slot));
+    return candidates.length === 1 ? candidates[0]!.partId : undefined;
+  };
+  const mappedBone = (id: string) => {
+    if (placement.boneMap?.[id]) return placement.boneMap[id];
+    const slot = boneSlots.get(id)?.slot;
+    if (!placement.mirrorX || !slot || slot === mirrorSemanticSlot(slot)) return id;
+    const candidates = [...boneSlots.values()].filter(item => item.slot === mirrorSemanticSlot(slot));
+    return candidates.length === 1 ? candidates[0]!.boneId : undefined;
+  };
+  const parts = original.parts.flatMap(part => {
+    if (placement.partIds && !placement.partIds.includes(part.partId)) return [];
+    const targetId = mappedPart(part.partId);
+    if (!targetId || !character.parts.some(item => item.partId === targetId)) { missingPartIds.push(part.partId); return []; }
+    if (partTargets.has(targetId)) throw new Error('同一个目标部件不能接收多个姿势。');
+    partTargets.add(targetId);
+    if (!placement.mirrorX && targetId === part.partId) return [part];
+    const properties = { ...part.properties };
+    if (placement.mirrorX) {
+      if (properties['transform.offsetX'] !== undefined) properties['transform.offsetX'] *= -1;
+      if (properties['transform.rotationDeg'] !== undefined) properties['transform.rotationDeg'] *= -1;
+    }
+    // A different Part has its own pivot; reflect the stored local values around that pivot.
+    const { referencePivot, ...rest } = part;
+    return [{ ...rest, partId: targetId, properties, ...(targetId === part.partId && referencePivot ? { referencePivot } : {}) }];
+  });
+  const bones = (original.bones ?? []).flatMap(entry => {
+    if (placement.boneIds && !placement.boneIds.includes(entry.boneId)) return [];
+    const targetId = mappedBone(entry.boneId);
+    const src = character.bones?.find(item => item.id === entry.boneId);
+    const dst = character.bones?.find(item => item.id === targetId);
+    if (!src || !dst) { missingBoneIds.push(entry.boneId); return []; }
+    if (boneTargets.has(dst.id)) throw new Error('同一个目标骨骼不能接收多个姿势。');
+    boneTargets.add(dst.id);
+    if (!placement.mirrorX) return [{ ...entry, boneId: dst.id }];
+    const offset = characterBoneMirroredParentSpaceOffset(
+      characterBoneParentRestFrame(worlds, src), characterBoneParentRestFrame(worlds, dst),
+      { x: entry.pose.offsetX, y: entry.pose.offsetY },
+    );
+    return [{ boneId: dst.id, pose: { ...entry.pose, offsetX: offset.x, offsetY: offset.y, rotationDeg: -entry.pose.rotationDeg } }];
+  });
+  return { pose: { ...original, parts, bones }, missingPartIds, missingBoneIds };
+}
+
 function resolveBodyPoseTarget(project: Project, address: BodyPoseAddress) {
   const shot = project.shots.find(({ id }) => id === address.shotId);
   const layer = shot?.layers.find(({ id }) => id === address.layerId);
@@ -81,17 +149,27 @@ function resolveBodyPoseTarget(project: Project, address: BodyPoseAddress) {
 
 export function saveCharacterBodyPose(project: Project, address: BodyPoseAddress & { boneIds?: readonly string[] }, nameInput: string, partIds: readonly string[],
   createId: () => string = () => crypto.randomUUID()): Project {
-  const { character, layer, overlays, availableParts } = resolveBodyPoseTarget(project, address);
-  if (overlays?.characterAction) throw new Error('请在整人动作段外保存身体姿势。');
+  const context = resolveBodyPoseTarget(project, address);
+  const { character } = context;
   const name = nameInput.trim();
   const saved = character.bodyPoses ?? [];
   if (saved.length >= 64) throw new Error('一个角色最多可保存 64 个身体姿势。');
   if (!name || name.length > 64 || saved.some(pose => pose.name.toLocaleLowerCase() === name.toLocaleLowerCase())) {
     throw new Error('请输入 1 到 64 个字符的未使用姿势名称。');
   }
+  const { parts, bones } = capturePoseContents(project, address, partIds, address.boneIds ?? [], context);
+  const pose = CharacterBodyPoseSchema.parse({ id: createId(), name, parts, ...(bones.length ? { bones } : {}) });
+  return ProjectSchema.parse({ ...project, characters: project.characters.map(entry => entry === character
+    ? { ...character, bodyPoses: [...saved, pose] } : entry) });
+}
+
+function capturePoseContents(project: Project, address: BodyPoseAddress, partIds: readonly string[], boneIds: readonly string[],
+  context = resolveBodyPoseTarget(project, address)) {
+  const { character, layer, overlays, availableParts } = context;
+  if (overlays?.characterAction) throw new Error('请在整人动作段外保存身体姿势。');
   const layered = overlays?.layeredCharacterAction;
   const selected = [...new Set(partIds)].filter(id => availableParts.has(id));
-  const selectedBoneIds = new Set(address.boneIds ?? []);
+  const selectedBoneIds = new Set(boneIds);
   const bones = (character.bones ?? []).flatMap(bone => {
     if (!selectedBoneIds.has(bone.id)) return [];
     const pose = overlays?.characterBonePose?.find(entry => entry.boneId === bone.id)?.values ?? NEUTRAL_CHARACTER_BONE_POSE;
@@ -123,25 +201,26 @@ export function saveCharacterBodyPose(project: Project, address: BodyPoseAddress
   if (parts.length === 0 && bones.length === 0) {
     throw new Error('所选部件的姿态超出可保存的变换范围。请改选一帧，或缩小选区。');
   }
-  const pose = CharacterBodyPoseSchema.parse({ id: createId(), name, parts, ...(bones.length ? { bones } : {}) });
-  return ProjectSchema.parse({ ...project, characters: project.characters.map(entry => entry === character
-    ? { ...character, bodyPoses: [...saved, pose] } : entry) });
+  return { parts, bones };
 }
 
-export function planCharacterBodyPose(project: Project, address: BodyPoseAddress, poseId: string): {
+export function planCharacterBodyPose(project: Project, address: BodyPoseAddress, poseId: string, placement: CharacterBodyPosePlacement = {}): {
   project: Project;
   missingPartIds: string[];
   missingBoneIds: string[];
   actionPartIds: string[];
   unrepresentablePartIds: string[];
+  targetPartIds: string[];
+  targetBoneIds: string[];
 } {
   const { character, layer, overlays, availableParts } = resolveBodyPoseTarget(project, address);
-  const pose = character.bodyPoses?.find(({ id }) => id === poseId);
-  if (!pose) throw new Error('该身体姿势不属于当前角色。');
+  const original = character.bodyPoses?.find(({ id }) => id === poseId);
+  if (!original) throw new Error('该身体姿势不属于当前角色。');
+  const { pose, missingPartIds, missingBoneIds } = projectedBodyPose(character, original, placement);
   if (overlays?.characterAction) throw new Error('请在整人动作段外应用身体姿势。');
-  const missingPartIds: string[] = [];
   const actionPartIds: string[] = [];
-  const missingBoneIds: string[] = [];
+  const targetPartIds = pose.parts.map(entry => entry.partId);
+  const targetBoneIds = (pose.bones ?? []).map(entry => entry.boneId);
   const unrepresentablePartIds: string[] = [];
   const service = new CharacterMotionService();
   const keyed = address.autoKey !== false;
@@ -152,6 +231,26 @@ export function planCharacterBodyPose(project: Project, address: BodyPoseAddress
     ? createCharacterPartAnimationClip(project, address.shotId, address.layerId) : undefined;
   const instanceClip = keyed && clip ? withCharacterPartInstanceBasisAdjustments(clip, layer, protectedParts) : undefined;
   let next = project;
+  if (placement.privateAction) {
+    const { eventId, expectedActionId } = placement.privateAction;
+    const resolve = (candidate: Project) => {
+      const edit = resolveCharacterActionInstanceEditForInput(candidate, { ...address, eventId });
+      if (!edit || edit.actionId !== expectedActionId || edit.holding) {
+        throw new Error('所选私有动作段已变化，或当前播放头位于保持区。请重新选择。');
+      }
+      return edit;
+    };
+    resolve(project);
+    for (const part of pose.parts) {
+      if (!availableParts.has(part.partId)) { missingPartIds.push(part.partId); continue; }
+      next = writeCharacterActionInstanceValues(next, resolve(next), part.partId,
+        resolveBodyPosePartProperties(part, clip));
+    }
+    for (const { boneId, pose: bone } of pose.bones ?? []) {
+      next = writeCharacterActionInstanceValues(next, resolve(next), { boneId }, characterBonePoseTrackValues(bone));
+    }
+    return { project: next, missingPartIds, missingBoneIds, actionPartIds, unrepresentablePartIds, targetPartIds, targetBoneIds };
+  }
   for (const part of pose.parts) {
     const { partId } = part;
     if (!availableParts.has(partId)) {
@@ -223,7 +322,91 @@ export function planCharacterBodyPose(project: Project, address: BodyPoseAddress
     next = boneService.applyBonePose(next, input,
       stabilizePartPose(characterBonePoseTrackValues(writable), characterBonePoseValues(project, input), false));
   }
-  return { project: next, missingPartIds, missingBoneIds, actionPartIds, unrepresentablePartIds };
+  return { project: next, missingPartIds, missingBoneIds, actionPartIds, unrepresentablePartIds, targetPartIds, targetBoneIds };
+}
+
+export type CharacterBodyPoseActionInput =
+  | { readonly kind: 'pose'; readonly poseId: string; readonly durationMs: number; readonly placement?: CharacterBodyPosePlacement }
+  | { readonly kind: 'range' | 'bake'; readonly startMs: number; readonly endMs: number; readonly partIds: readonly string[]; readonly boneIds: readonly string[] };
+
+export function saveCharacterBodyPoseAsAction(project: Project, address: BodyPoseAddress, input: CharacterBodyPoseActionInput,
+  title: string, createId: () => string = () => crypto.randomUUID()): Project {
+  const { character, layer, availableParts } = resolveBodyPoseTarget(project, address);
+  const shot = project.shots.find(shot => shot.id === address.shotId)!;
+  const name = title.trim();
+  const actions = character.actions ?? [];
+  if (!name || name.length > 64 || actions.length >= 64 || actions.some(action => action.name.toLowerCase() === name.toLowerCase()))
+    throw new Error('请使用未占用的动作名称，并保留一个动作槽位。');
+  const tracks: LayeredCharacterAction['tracks'] = [];
+  const boneTracks: NonNullable<LayeredCharacterAction['boneTracks']> = [];
+  if (input.kind === 'pose') {
+    const original = character.bodyPoses?.find(pose => pose.id === input.poseId);
+    if (!original || !isValidFrameTime(input.durationMs) || input.durationMs <= 0 || input.durationMs > shot.durationMs)
+      throw new Error('请选择当前角色的姿势以及有效动作时长。');
+    const { pose } = projectedBodyPose(character, original, input.placement ?? {});
+    const keys = (value: number) => [0, input.durationMs].map(timeMs => ({ timeMs, value, interpolationToNext: 'linear' as const }));
+    const clip = pose.parts.length ? createCharacterPartAnimationClip(project, shot.id, layer.id) : undefined;
+    for (const part of pose.parts) if (availableParts.has(part.partId)) {
+      for (const [property, value] of Object.entries(resolveBodyPosePartProperties(part, clip))) {
+        tracks.push({ partId: part.partId, property: TransformAnimationPropertySchema.parse(property), keys: keys(value) });
+      }
+    }
+    for (const entry of pose.bones ?? []) {
+      for (const [property, value] of Object.entries(characterBonePoseTrackValues(entry.pose))) {
+        boneTracks.push({ boneId: entry.boneId, property: TransformAnimationPropertySchema.parse(property), keys: keys(value) });
+      }
+    }
+  } else {
+    const { startMs, endMs } = input;
+    if (!isValidFrameTime(startMs) || !isValidFrameTime(endMs) || startMs >= endMs || endMs > shot.durationMs)
+      throw new Error('请选择镜头内的有效起止帧。');
+    if (input.kind === 'bake') {
+      const startFrame = frameIndexForTimeMs(startMs);
+      const endFrame = frameIndexForTimeMs(endMs);
+      const partTracks = new Map<string, LayeredCharacterAction['tracks'][number]>();
+      const bonesByChannel = new Map<string, NonNullable<LayeredCharacterAction['boneTracks']>[number]>();
+      for (let frame = startFrame; frame <= endFrame; frame += 1) {
+        const capture = capturePoseContents(project, { ...address, timeMs: frameTimeMs(frame) }, input.partIds, input.boneIds);
+        const timeMs = frameTimeMs(frame - startFrame);
+        for (const { partId, properties } of capture.parts) for (const [key, value] of Object.entries(properties)) {
+          const property = TransformAnimationPropertySchema.parse(key);
+          const address = `${partId}:${property}`;
+          const track = partTracks.get(address) ?? { partId, property, keys: [] };
+          track.keys.push({ timeMs, value, interpolationToNext: 'linear' });
+          partTracks.set(address, track);
+        }
+        for (const { boneId, pose } of capture.bones) for (const [key, value] of Object.entries(characterBonePoseTrackValues(pose))) {
+          const property = TransformAnimationPropertySchema.parse(key);
+          const address = `${boneId}:${property}`;
+          const track = bonesByChannel.get(address) ?? { boneId, property, keys: [] };
+          track.keys.push({ timeMs, value, interpolationToNext: 'linear' });
+          bonesByChannel.set(address, track);
+        }
+      }
+      const complete = (track: { keys: readonly { timeMs: number }[] }) => track.keys.length === endFrame - startFrame + 1;
+      if ([...partTracks.values(), ...bonesByChannel.values()].some(track => !complete(track)))
+        throw new Error('所选范围存在无法稳定采样的部件。请缩小范围或改用原生轨道。');
+      tracks.push(...partTracks.values());
+      boneTracks.push(...bonesByChannel.values());
+    } else {
+      for (const track of layer.shotMotion?.tracks ?? []) {
+        const target = track.target;
+        const part = target.kind === 'character-part' && input.partIds.includes(target.partId) && availableParts.has(target.partId);
+        const bone = target.kind === 'character-bone' && input.boneIds.includes(target.boneId);
+        if (!part && !bone) continue;
+        const captured = captureMotionTrackRange(track, startMs, endMs, false);
+        const keys = captured.keys.map(({ frameOffset, ...key }) => ({ ...key, timeMs: frameTimeMs(frameOffset) }));
+        if (part && target.kind === 'character-part') tracks.push({ partId: target.partId, property: captured.property, keys });
+        if (bone && target.kind === 'character-bone') boneTracks.push({ boneId: target.boneId,
+          property: TransformAnimationPropertySchema.parse(captured.property), keys });
+      }
+    }
+  }
+  if (!tracks.length && !boneTracks.length) throw new Error('选区中没有可另存的骨骼或部件动作。');
+  const action = LayeredCharacterActionSchema.parse({ id: createId(), name, kind: 'layered', tracks,
+    ...(boneTracks.length ? { boneTracks } : {}) });
+  return ProjectSchema.parse({ ...project, characters: project.characters.map(row => row.id === character.id
+    ? { ...row, actions: [...actions, action] } : row) });
 }
 
 function solveBaseBelowPartKeys(

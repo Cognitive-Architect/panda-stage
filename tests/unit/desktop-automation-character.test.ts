@@ -539,3 +539,30 @@ it('addresses private Bone keys in the selected overlapping reverse loop and pre
   expect(edit(expected, { kind: 'instance.restore' })).toMatchObject({ ok: true });
   expect(edit(expected, { kind: 'key.upsert', boneId, sourceTimeMs: 500, loopIndex: 1, values: { 'transform.rotationDeg': 20 } })).toMatchObject({ ok: false });
 });
+
+it('plans a selected mirrored body pose and saves it as a reusable action through Animator', () => {
+  const fixture = buildBoneFixture(2);
+  const { project, shotId, layerId, characterId } = fixture;
+  const [a, b] = fixture.partIds;
+  const posed = new CharacterMotionService().apply(project, { shotId, layerId, partId: a!, timeMs: 500, autoKey: true },
+    { 'transform.offsetX': 10, 'transform.offsetY': 20 });
+  const session = open(posed);
+  const state = () => editorProjectStore.getSnapshot()!;
+  const body = { session, shotId, layerId, timeMs: 500 };
+  const saved = run({ name: 'character.body-pose.save', ...body, expectedRevision: state().revision, title: 'One Wrist', partIds: [a] });
+  if (!saved.ok) throw new Error(saved.message);
+  const selection = { mirrorX: true, partIds: [a], partMap: { [a!]: b } };
+  const before = state();
+  expect(run({ name: 'character.body-pose.plan', ...body, expectedRevision: state().revision, poseId: saved.data.poseId,
+    editMode: 'keyframe', ...selection })).toMatchObject({ ok: true, data: { changed: true, targetPartIds: [b] } });
+  expect(state()).toBe(before);
+  const action = run({ name: 'character.body-pose.action', ...body, expectedRevision: state().revision, title: 'Reflected Wrist',
+    source: { kind: 'pose', poseId: saved.data.poseId, durationMs: 500, ...selection } });
+  if (!action.ok) throw new Error(action.message);
+  expect(adaptiveCharacterOf(state().project, characterId).actions?.find(row => row.id === action.data.actionId))
+    .toMatchObject({ tracks: expect.arrayContaining([
+      expect.objectContaining({ partId: b, property: 'transform.offsetX', keys: expect.arrayContaining([expect.objectContaining({ value: -10 })]) }),
+      expect.objectContaining({ partId: b, property: 'transform.offsetY', keys: expect.arrayContaining([expect.objectContaining({ value: 20 })]) }),
+    ]) });
+  expect(state().project.shots).toEqual(posed.shots);
+});
