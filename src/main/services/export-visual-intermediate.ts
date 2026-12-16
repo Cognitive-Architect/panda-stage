@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { lstat, mkdir, open, rename, unlink } from 'node:fs/promises';
 import path from 'node:path';
+import { release } from 'node:os';
 import { MAX_RAW_EXPORT_FRAME_BYTES } from '../../shared/export-types';
 
 const magic = Buffer.from('PSVF0001');
@@ -14,7 +15,21 @@ const digest = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest(
 /** Vite gives the packaged hidden page content-addressed dependency URLs. Keep
  * unbundled/dev renderers, other Chromium builds, and alternate draw modes out
  * of each other's disk cache. */
-export async function fingerprintPackagedVisualRenderer(hiddenPage: string): Promise<string | undefined> {
+export async function fingerprintPackagedVisualRenderer(
+  hiddenPage: string,
+  gpuInfo: unknown,
+  featureStatus: object,
+  launchFlags: readonly string[],
+): Promise<string | undefined> {
+  const info = gpuInfo as { gpuDevice?: unknown[]; auxAttributes?: Record<string, unknown> } | null | undefined;
+  const capabilities = Object.entries(featureStatus).sort(([left], [right]) => left.localeCompare(right));
+  if (!Array.isArray(info?.gpuDevice) || !info.gpuDevice.length || !capabilities.length) return undefined;
+  // Omit changing counters and addresses. Driver, active device, GL/ANGLE
+  // configuration and Chromium's enabled raster/compositing features matter.
+  const drivers = Object.entries(info.auxAttributes ?? {}).filter(([key, value]) =>
+    /^(?:gl(?:Renderer|Vendor|Version|ImplementationParts)|driver(?:Vendor|Version)|displayType|skiaBackendType|inProcessGpu|softwareRendering)$/iu.test(key) &&
+    (typeof value === 'string' || typeof value === 'boolean')).sort(([left], [right]) => left.localeCompare(right));
+  if (drivers.length === 0) return undefined;
   try {
     const file = await open(hiddenPage, 'r');
     try {
@@ -24,8 +39,10 @@ export async function fingerprintPackagedVisualRenderer(hiddenPage: string): Pro
       if ((await file.read(html, 0, html.length, 0)).bytesRead !== html.length) return undefined;
       if (!/assets\/[^"'\s]+-[\w-]{6,}\.js/u.test(html.toString('utf8'))) return undefined;
       return createHash('sha256').update(html).update(JSON.stringify([
-        process.platform, process.arch, process.versions.electron, process.versions.chrome,
+        process.platform, process.arch, release(), process.versions.electron, process.versions.chrome,
+        info.gpuDevice, drivers, capabilities, launchFlags,
         process.env.PANDA_STAGE_EXPORT_DRAW_MODE, process.env.PANDA_STAGE_EXPORT_PNG_MODE,
+        process.env.PANDA_STAGE_EXPORT_DIRECT_TARGET,
       ])).digest('hex');
     } finally { await file.close(); }
   } catch { return undefined; }
@@ -39,6 +56,8 @@ export class ExportVisualIntermediate {
   private tail = Promise.resolve();
 
   constructor(private readonly directory: string, readonly rendererIdentity: string) { }
+
+  get checkpointDirectory(): string { return path.join(this.directory, 'frames'); }
 
   async get(key: string): Promise<Uint8Array | undefined> {
     const entries = await (this.reads ??= this.load());

@@ -106,6 +106,12 @@ export class HiddenWindowManager {
     };
   }
 
+  get visualCacheIdentity(): string {
+    const draw = this.jobModeLock?.drawMode ?? this.nextFormalDrawMode;
+    const png = this.jobModeLock?.pngMode ?? this.nextFormalPngMode;
+    return draw + ':' + png;
+  }
+
   async prepareJob(kind: 'probe' | 'formal' = 'probe'): Promise<void> {
     const drawMode = kind === 'formal' ? this.nextFormalDrawMode : 'legacy-raf';
     const pngMode = kind === 'formal' ? this.nextFormalPngMode : 'legacy-blob';

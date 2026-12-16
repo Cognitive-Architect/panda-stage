@@ -9,6 +9,7 @@ import {
 } from 'electron';
 import { lstat, mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { registerIpcHandlers } from './ipc/register-ipc-handlers';
 import type { ExportStartFormalRequest, ExportStartResponse } from '../shared/export-types';
 import { createDesktopFrameObservationJobs } from './ipc/desktop-automation-frame-observation';
@@ -312,8 +313,21 @@ async function initialize(): Promise<void> {
     ffprobePath: mediaTools.ffprobePath,
   });
   exportFileSystem = new FileSystemService();
-  const visualRendererIdentity = app.isPackaged && !process.env.VITE_DEV_SERVER_URL
-    ? await fingerprintPackagedVisualRenderer(path.join(__dirname, '../../dist/renderer/hidden.html')) : undefined;
+  let visualRendererIdentity: string | undefined;
+  if (app.isPackaged && !process.env.VITE_DEV_SERVER_URL) {
+    const gpu = await Promise.race([
+      app.getGPUInfo('complete').catch(() => undefined),
+      delay(800, undefined, { ref: false }),
+    ]);
+    if (gpu) {
+      const switches = ['disable-gpu', 'disable-gpu-compositing', 'use-gl', 'use-angle', 'use-vulkan',
+        'force-color-profile', 'enable-features', 'disable-features'];
+      visualRendererIdentity = await fingerprintPackagedVisualRenderer(
+        path.join(__dirname, '../../dist/renderer/hidden.html'), gpu, app.getGPUFeatureStatus(),
+        switches.flatMap(flag => app.commandLine.hasSwitch(flag) ? [flag + '=' + app.commandLine.getSwitchValue(flag)] : []),
+      );
+    }
+  }
   exportService = new ExportService(
     hiddenWindowManager,
     exportFileSystem,

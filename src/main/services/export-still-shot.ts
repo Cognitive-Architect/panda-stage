@@ -5,7 +5,7 @@ import { MAX_RAW_EXPORT_FRAME_BYTES } from '../../shared/export-types';
 import type { ExportVisualIntermediate } from './export-visual-intermediate';
 import type { FrozenExportInput, FrozenExportMedia } from './ExportPreparationService';
 
-function isFrozenStill(media: FrozenExportMedia | undefined): boolean {
+export function isFrozenStill(media: FrozenExportMedia | undefined): boolean {
   if (media?.kind !== 'image') return false;
   const { bytes } = media;
   if (media.mimeType === 'image/jpeg') return bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
@@ -69,7 +69,9 @@ export function prepareFrozenVisualReuse(
   solidClear: boolean,
   published: ExportVisualCache,
   intermediate?: ExportVisualIntermediate,
+  readRenderPath: () => string | undefined = () => undefined,
 ) {
+  const renderPath = readRenderPath();
   const { candidate, media } = input;
   const { project, renderSettings: settings } = candidate;
   const pending = new ExportVisualCache();
@@ -106,7 +108,7 @@ export function prepareFrozenVisualReuse(
     // Encoder quality/container, FPS and audio do not affect a proven held
     // bitmap. Composition, transparent pixels and representation do.
     const inputs = [
-      payload, candidate.projectRoot, candidate.projectId,
+      payload, renderPath, candidate.projectRoot, candidate.projectId,
       project.width, project.height, settings.width, settings.height,
       'fit' in settings ? [settings.fit, settings.transparent, settings.background] : null, solidClear,
       shot.id, shot.backgroundLayerId, shot.layers, sources,
@@ -131,7 +133,7 @@ export function prepareFrozenVisualReuse(
   return {
     keyFor(shotId: string, timeMs: number): string | undefined {
       const ranges = scopes.get(shotId);
-      if (!ranges || !Number.isFinite(timeMs)) return undefined;
+      if (!ranges || !Number.isFinite(timeMs) || readRenderPath() !== renderPath) return undefined;
       const t = Math.max(0, Math.round(timeMs));
       let lo = 0;
       let hi = ranges.length;
@@ -147,7 +149,9 @@ export function prepareFrozenVisualReuse(
       const durableKey = durableKeys.get(key);
       return durableKey ? intermediate?.get(durableKey) : undefined;
     },
-    retain: (key: string, bytes: Uint8Array) => { if (!key.startsWith('local:')) pending.retain(key, bytes); },
+    retain: (key: string, bytes: Uint8Array) => {
+      if (!key.startsWith('local:') && readRenderPath() === renderPath) pending.retain(key, bytes);
+    },
     publish: async () => {
       pending.publishTo(published);
       if (!intermediate || !durableKeys.size) return;

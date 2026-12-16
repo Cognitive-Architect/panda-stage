@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { AudioClipService, ProjectSchema } from '../../src/domain';
 import { createHash } from 'node:crypto';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
@@ -9,6 +9,7 @@ import { promisify } from 'node:util';
 import { expect, it } from 'vitest';
 import { FileSystemService } from '../../src/main/services/FileSystemService';
 import { ExportService, type FrameRenderer } from '../../src/main/services/ExportService';
+import { ExportVisualIntermediate } from '../../src/main/services/export-visual-intermediate';
 import type { FrozenExportInput } from '../../src/main/services/ExportPreparationService';
 import { configureFormalOutput, DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../src/shared/export-output-profile';
 import { buildProject } from '../unit/domain/testProject';
@@ -153,6 +154,93 @@ it('reuses a published PNG raster in a new formal MP4 while delivering all CFR s
     expect(audioHashes[0]).not.toBe(audioHashes[1]);
     expect(captures).toBe(1);
     expect(projectLoads).toBe(1);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}, 15_000);
+
+it('resumes accepted pixels after a failed formal video, redraws a damaged entry and remuxes audio on the normal clock', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'panda-export-checkpoint-'));
+  try {
+    const width = 16, height = 16, fps = 24;
+    const pixels = (frame: number) => Uint8Array.from({ length: width * height * 4 },
+      (_, i) => [(frame * 19 + (i >> 2)) % 256, 108, 16, 255][i % 4]!);
+    const audioPath = path.join(root, 'checkpoint-tone.wav');
+    await run(ffmpegPath, ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'sine=frequency=740:duration=0.15', audioPath], { timeout: 5000 });
+    const assetId = '10000000-0000-4000-8000-000000000778';
+    const base = buildProject();
+    const shot = base.shots[0]!;
+    const project = new AudioClipService().create(ProjectSchema.parse({
+      ...base,
+      assets: [...base.assets, { id: assetId, name: 'Tone', kind: 'audio', relativePath: 'assets/tone.wav', mimeType: 'audio/wav',
+        durationMs: 150, metadata: { status: 'ready', warnings: [] } }],
+      shots: [{ ...shot, durationMs: 500, dialogues: [], audioClips: [], timelineEvents: [],
+        layers: shot.layers.filter(layer => layer.source.kind === 'asset') }],
+    }), { shotId: shot.id, assetId, role: 'sfx', startMs: 42 });
+    const pngBytes = Uint8Array.from(encodeRgbaPng({ width, height, data: pixels(0) }));
+    const media: FrozenExportInput['media'] = [
+      ...shot.layers.flatMap(layer => layer.source.kind === 'asset' ? [{
+        assetId: layer.source.assetId, kind: 'image' as const, mimeType: 'image/png' as const, bytes: pngBytes,
+      }] : []),
+      { assetId, kind: 'audio', mimeType: 'audio/wav', bytes: Uint8Array.from(await readFile(audioPath)) },
+    ];
+    const mediaManifest = media.map(item => ({
+      assetId: item.assetId, kind: item.kind, mimeType: item.mimeType,
+      sha256: createHash('sha256').update(item.bytes!).digest('hex'),
+    }));
+    const cache = path.join(root, 'private');
+    const adapter = new FFmpegAdapter({ ffmpegPath, ffprobePath });
+    const fs = new FileSystemService(path.join(root, 'work'), {
+      inspectWindowsVolume: async () => ({ driveType: 'Fixed', fileSystem: 'NTFS' }),
+    });
+    const input = (targetPath: string, instance: number) => ({ media, candidate: {
+      project, projectId: project.id, projectRoot: root, dirtyAtCapture: false, openInstanceId: instance, cameraMode: 'speaker-focus',
+      mediaManifest, scope: { kind: 'shot', shotId: shot.id },
+      renderSettings: configureFormalOutput({ ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width, height, fps, audio: true }, 'mp4'),
+      outputIntent: { targetPath, overwriteApproved: false },
+    } } as unknown as FrozenExportInput);
+    let captures: number[] = [];
+    const makeService = (abortAt?: number, driver = 'driver-a', checkpoint = true) => {
+      const renderer: FrameRenderer = {
+        loadProbe: async () => { throw new Error('Expected formal render'); },
+        loadFormal: async ({ jobId }) => ({ jobId, acknowledged: true }),
+        renderFrame: async request => {
+          captures.push(request.frameIndex);
+          if (request.frameIndex === abortAt) throw new Error('Simulated renderer loss');
+          return { ...request, width, height,
+            pngBytes: Uint8Array.from(encodeRgbaPng({ width, height, data: pixels(request.frameIndex) })),
+          };
+        },
+        cancelJob: () => true,
+      };
+      return new ExportService(renderer, fs, adapter, checkpoint ? new ExportVisualIntermediate(cache, driver) : undefined);
+    };
+    const failed = path.join(root, 'failed.mp4');
+    await expect(makeService(3).startFormalExport(input(failed, 1), async () => {}).completion).rejects.toThrow('Simulated renderer loss');
+    await expect(readFile(failed)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(captures).toEqual([0, 1, 2, 3]);
+    const checkpointDirectory = path.join(cache, 'frames');
+    const damaged = (await readdir(checkpointDirectory)).find(name => name.endsWith('-1.frame'))!;
+    await writeFile(path.join(checkpointDirectory, damaged), Buffer.alloc(512));
+
+    captures = [];
+    const resumed = path.join(root, 'resumed.mp4');
+    const result = await makeService().startFormalExport(input(resumed, 2), async () => {}).completion;
+    expect(captures).toEqual([1, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+    expect(result).toMatchObject({ completedFrames: 12, render: { resumedFrames: 2 },
+      probe: { frameCount: 12, hasAudio: true, audioCodecName: 'aac', fps } });
+
+    captures = [];
+    const otherDriver = path.join(root, 'other-driver.mp4');
+    await makeService(undefined, 'driver-b').startFormalExport(input(otherDriver, 3), async () => {}).completion;
+    expect(captures).toEqual(Array.from({ length: 12 }, (_, i) => i));
+
+    const baseline = path.join(root, 'baseline.mp4');
+    await makeService(undefined, 'driver-a', false).startFormalExport(input(baseline, 4), async () => {}).completion;
+    const decoded = async (file: string) => (
+      await run(ffmpegPath, ['-v', 'error', '-i', file, '-map', '0:v:0', '-map', '0:a:0', '-f', 'framemd5', '-'], { timeout: 5000 })
+    ).stdout;
+    expect(await decoded(resumed)).toEqual(await decoded(baseline));
   } finally {
     await rm(root, { recursive: true, force: true });
   }

@@ -2,6 +2,7 @@ import { ExportReplacementRecoveryError } from './FileSystemService';
 import { readFrozenMediaBytes } from './ExportPreparationService';
 import type { ExportVisualIntermediate } from './export-visual-intermediate';
 import { ExportVisualCache, prepareFrozenVisualReuse } from './export-still-shot';
+import { openExportFrameCheckpoint, type ExportFrameCheckpoint } from './export-frame-checkpoint';
 import { PassThrough, type Readable } from 'node:stream';
 import { randomUUID } from 'node:crypto';
 import { copyFile, link, lstat, mkdir, mkdtemp, open, opendir, rename, rm, rmdir, unlink, writeFile } from 'node:fs/promises';
@@ -75,6 +76,7 @@ import { ExportObservationRegionSchema, MAX_OBSERVATION_SAMPLES, observationRegi
 export interface FrameRenderer {
   readonly supportsRawRgba?: boolean;
   readonly directTargetOutput?: boolean;
+  readonly visualCacheIdentity?: string;
   loadProbe(request: ExportLoadProbeRequest): Promise<ExportProbeLoaded>;
   loadFormal?(request: ExportLoadFormalRequest): Promise<{ jobId: string; acknowledged: true }>;
   renderFrame(request: ExportRenderFrameRequest): Promise<ExportFrameReady>;
@@ -146,6 +148,7 @@ export interface ExportJobRecord {
 interface FrameExportMetrics {
   peakPendingWrites: number;
   reusedVisualFrames?: number;
+  resumedFrames?: number;
   timing?: {
     loadMs: number; mediaSupplyMs: number; renderRoundTripMs: number;
     sinkBackpressureMs: number; finalDrainMs: number;
@@ -647,7 +650,7 @@ export class ExportService {
     const solidClear = !(input.candidate.pngSequence?.transparent ||
       ('background' in input.candidate.renderSettings && input.candidate.renderSettings.background));
     const visualReuse = !this.renderer.directTargetOutput && !observationRegion && !schedule.selectedLayer
-      ? prepareFrozenVisualReuse(input, schedule.shots, 'png', solidClear, this.publishedVisuals, this.visualIntermediate) : undefined;
+      ? prepareFrozenVisualReuse(input, schedule.shots, 'png', solidClear, this.publishedVisuals, this.visualIntermediate, () => this.renderer.visualCacheIdentity) : undefined;
     const sourceProject = input.candidate.scope ? input.candidate.project : project;
     await this.renderFrames(active, record, { durationMs: schedule.durationMs, ...input.candidate.renderSettings,
       ...(observationRegion ? { width: observationRegion.width, height: observationRegion.height } : {}) },
@@ -693,7 +696,7 @@ export class ExportService {
       const solidClear = !(input.candidate.pngSequence?.transparent ||
         ('background' in input.candidate.renderSettings && input.candidate.renderSettings.background));
       const visualReuse = this.renderer.directTargetOutput || schedule.selectedLayer ? undefined :
-        prepareFrozenVisualReuse(input, schedule.shots, 'png', solidClear, this.publishedVisuals, this.visualIntermediate);
+        prepareFrozenVisualReuse(input, schedule.shots, 'png', solidClear, this.publishedVisuals, this.visualIntermediate, () => this.renderer.visualCacheIdentity);
       const sourceProject = input.candidate.scope ? input.candidate.project : scopedProject;
       record.phase = 'preparing';
       this.emit(record);
@@ -893,7 +896,7 @@ export class ExportService {
       // Packed atlas composition has no explicit solidClear (unlike the
       // legacy grid). Share the decoded-frame input only for matching pixels.
       const visualReuse = this.renderer.directTargetOutput || schedule.selectedLayer ? undefined :
-        prepareFrozenVisualReuse(input, schedule.shots, 'png', false, this.publishedVisuals, this.visualIntermediate);
+        prepareFrozenVisualReuse(input, schedule.shots, 'png', false, this.publishedVisuals, this.visualIntermediate, () => this.renderer.visualCacheIdentity);
       const sourceProject = input.candidate.scope ? input.candidate.project : scopedProject;
       const anchor =
         atlasOptions.anchor ??
@@ -1429,8 +1432,21 @@ export class ExportService {
       // A direct-target rollout changes the sampling path; don't reuse author-raster output.
       const createVisualReuse = () => this.renderer.directTargetOutput || process.env.PANDA_STAGE_O1_MEASURE_TRANSPORT === '1' ? undefined : prepareFrozenVisualReuse(
         input, range?.shots ?? project.shots, rgbaAttemptId ? 'rgba' : 'png', solidClear, this.publishedVisuals, this.visualIntermediate,
+        () => this.renderer.visualCacheIdentity,
       );
       let visualReuse = createVisualReuse();
+      let checkpointPath = this.renderer.visualCacheIdentity;
+      const openCheckpoint = () => {
+        checkpointPath = this.renderer.visualCacheIdentity;
+        return this.visualIntermediate && !videoSupply && !this.renderer.directTargetOutput &&
+          process.env.PANDA_STAGE_O1_MEASURE_TRANSPORT !== '1'
+          ? openExportFrameCheckpoint(this.visualIntermediate.checkpointDirectory,
+            JSON.stringify([this.visualIntermediate.rendererIdentity, checkpointPath]),
+            input, range?.shots ?? project.shots, rgbaAttemptId ? 'rgba' : 'png', solidClear)
+          : undefined;
+      };
+      let checkpoint = await openCheckpoint();
+
       // Only yield between completed frame requests, never while Chromium
       // owns an in-flight readback. Give the resumed export a bounded share of
       // real capture before granting another observation. A tiny/final batch
@@ -1489,6 +1505,7 @@ export class ExportService {
           beforeCapture: yieldToObservation,
           captureCompleted: () => { framesInTurn++; },
           visualReuse,
+          checkpoint: () => checkpointPath === this.renderer.visualCacheIdentity ? checkpoint : undefined,
           trace,
           write: (fileName, bytes) => pipe
             ? new Promise<void>((resolve, reject) => {
@@ -1537,6 +1554,7 @@ export class ExportService {
         }
         rgbaAttemptId = undefined;
         visualReuse = createVisualReuse();
+        checkpoint = await openCheckpoint();
         pipe = undefined;
         pipeCompletion = undefined;
         record.completedFrames = 0;
@@ -1878,6 +1896,7 @@ export class ExportService {
       beforeCapture?: () => Promise<void> | undefined;
       captureCompleted?: () => void;
       visualReuse?: ReturnType<typeof prepareFrozenVisualReuse>;
+      checkpoint?: () => ExportFrameCheckpoint | undefined;
       trace?: boolean;
       write: (fileName: string, bytes: Uint8Array) => Promise<void> },
     formalVideoSupply?: ExportVideoFrameSupply,
@@ -1898,6 +1917,7 @@ export class ExportService {
     let peakPendingWrites = 0;
     let totalBytes = 0;
     let reusedVisualFrames = 0;
+    let resumedFrames = 0;
     let previousStill: { key: string; bytes: Uint8Array } | undefined;
     let writeFailure: Error | null = null;
     const timing = schedule?.trace ? {
@@ -1947,7 +1967,7 @@ export class ExportService {
     try {
       // A cache-only job must still write every frame and publish normally,
       // but it does not need to send the frozen snapshot and media to Chromium.
-      if (!rendererLoaded && (!schedule?.visualReuse || activeVideoSupply)) await ensureRendererLoaded();
+      if (!rendererLoaded && ((!schedule?.visualReuse && !schedule?.checkpoint?.()) || activeVideoSupply)) await ensureRendererLoaded();
 
       const frames = schedule?.frames ?? (project
         ? iterateFormalProjectFrameSchedule(project, config.fps)
@@ -2005,7 +2025,18 @@ export class ExportService {
           heldBytes = await cached;
           this.throwIfCancelled(active);
         }
-        if (heldKey && heldBytes) {
+        const frameCheckpoint = heldBytes ? undefined : schedule?.checkpoint?.();
+        let checkpointBytes = frameCheckpoint ? await frameCheckpoint.read(frame.frameIndex) : undefined;
+        if (checkpointBytes && !schedule?.rgbaAttemptId && config.width !== undefined && config.height !== undefined) {
+          try { assertExportPngSize(checkpointBytes, config.width, config.height); }
+          catch { checkpointBytes = undefined; }
+        }
+        if (checkpointBytes) {
+          this.throwIfCancelled(active);
+          frameBytes = checkpointBytes;
+          if (heldKey) previousStill = { key: heldKey, bytes: frameBytes };
+          resumedFrames += 1;
+        } else if (heldKey && heldBytes) {
           // Reuse only bytes: the scheduled frame and CFR slot remain unique.
           frameBytes = heldBytes;
           previousStill = { key: heldKey, bytes: heldBytes };
@@ -2052,9 +2083,14 @@ export class ExportService {
             frameBytes = rendered.pngBytes;
           }
           if (timing) timing.renderedPayloadBytes += frameBytes.byteLength;
-          if (heldKey) {
+          if (heldKey && heldKey === schedule?.visualReuse?.keyFor(request.shotId!, request.shotLocalTimeMs!)) {
             previousStill = { key: heldKey, bytes: frameBytes };
             schedule?.visualReuse?.retain(heldKey, frameBytes);
+          } else if (frameCheckpoint && frameCheckpoint === schedule?.checkpoint?.()) {
+            // Record accepted source pixels, not the result of a sink write.
+            // Keep this single bounded writer off the encoder's ownership.
+            await frameCheckpoint.retain(frame.frameIndex, frameBytes);
+            this.throwIfCancelled(active);
           }
         }
 
@@ -2105,6 +2141,7 @@ export class ExportService {
       totalBytes,
       ...(timing ? { timing } : {}),
       ...(reusedVisualFrames ? { reusedVisualFrames } : {}),
+      ...(resumedFrames ? { resumedFrames } : {}),
       elapsedMs: Math.round(performance.now() - startedAt),
       memory: {
         heapUsedStart: startMemory.heapUsed,
