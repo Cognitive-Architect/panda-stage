@@ -253,8 +253,11 @@ export function resolveCharacterActionSourceSample(
 ): CharacterActionSourceSample | null {
   const resolved = resolveCharacterActionSourceMapping(event, action);
   if (!resolved.supported) return null;
-  const { mapping } = resolved;
-  const elapsedMs = Math.max(0, shotTimeMs - event.startMs);
+  return sampleActionMapping(resolved.mapping, event.startMs, shotTimeMs);
+}
+
+function sampleActionMapping(mapping: CharacterActionSourceMapping, eventStartMs: number, shotTimeMs: number): CharacterActionSourceSample {
+  const elapsedMs = Math.max(0, shotTimeMs - eventStartMs);
   const passDurationMs = mapping.passDurationMs;
   const passes = mapping.loop ? mapping.loopCount ?? Number.POSITIVE_INFINITY : 1;
   const holding = elapsedMs >= passes * passDurationMs;
@@ -295,15 +298,22 @@ export function resolveShotTimeForCharacterActionSource(
   if (mapping.loop ? sourceTimeMs >= mapping.sourceEndMs : sourceTimeMs > mapping.sourceEndMs) {
     return null;
   }
-  const shotTimeMs = Math.round(
-    event.startMs +
-      (mapping.reverse
-        ? (mapping.loop ? frameTimeMs(mapping.lastEditableFrameIndex) : mapping.sourceEndMs) - sourceTimeMs
-        : sourceTimeMs - mapping.sourceStartMs) / mapping.playbackRate +
-      loopIndex * mapping.passDurationMs,
-  );
-  if (shotTimeMs < event.startMs || shotTimeMs >= event.endMs) return null;
-  return { shotTimeMs, loopIndex };
+  const passStart = event.startMs + loopIndex * mapping.passDurationMs;
+  const passEnd = mapping.loop ? Math.min(event.endMs, passStart + mapping.passDurationMs) : event.endMs;
+  const exact = passStart + (mapping.reverse
+    ? (mapping.loop ? frameTimeMs(mapping.lastEditableFrameIndex) : mapping.sourceEndMs) - sourceTimeMs
+    : sourceTimeMs - mapping.sourceStartMs) / mapping.playbackRate;
+  const first = Math.ceil(passStart), last = Math.ceil(passEnd) - 1;
+  if (last < first) return null;
+  const frame = sourceFrameIndexForMs(sourceTimeMs);
+  const closest = Math.max(first, Math.min(last, Math.round(exact)));
+  for (const shotTimeMs of [closest, closest + 1, closest - 1]) {
+    if (shotTimeMs < first || shotTimeMs > last) continue;
+    const sample = sampleActionMapping(mapping, event.startMs, shotTimeMs);
+    if (sample.loopIndex === loopIndex && !sample.released && sample.sourceFrameIndex === frame)
+      return { shotTimeMs, loopIndex };
+  }
+  return null;
 }
 
 /** Sorted distinct source frame times that carry a key for `partId` inside `mapping`. */

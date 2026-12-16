@@ -824,6 +824,19 @@ describe('Expansion #1772 ordinary Part action blend', () => {
   });
 });
 
+it.each([false, true])('round-trips the first source frame in a fractional loop seam (reverse %s)', reverse => {
+  const rig = sourceRig();
+  const action = layeredAction(rig.project, rig.characterId, ACTION_ID);
+  const event = { startMs: 0, endMs: 2500, sourceStartMs: 0, sourceEndMs: 1000, playbackRate: 1.5,
+    loop: true, loopCount: 3, reverse };
+  const mapping = resolveCharacterActionSourceMapping(event, action);
+  if (!mapping.supported) throw new Error('Expected editable source mapping');
+  const frame = reverse ? 23 : 0;
+  const projected = resolveShotTimeForCharacterActionSource(event, mapping.mapping, frameTimeMs(frame), 2);
+  expect(projected).toEqual({ shotTimeMs: 1334, loopIndex: 2 });
+  expect(resolveCharacterActionSourceSample(event, action, projected!.shotTimeMs)).toMatchObject({ loopIndex: 2, sourceFrameIndex: frame });
+});
+
 it('addresses a selected private source in the second overlapping segment and rejects a stale loop or action', () => {
   const rig = sourceRig();
   const base = placeEvents(rig.project, rig, { startMs: 0, endMs: 2500 });

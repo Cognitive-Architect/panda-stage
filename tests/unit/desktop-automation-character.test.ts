@@ -1,3 +1,4 @@
+import { upsertCharacterActionEvent } from '../../src/domain/services/CharacterActionEventService';
 import { afterEach, expect, it } from 'vitest';
 import { CharacterBoneService, CharacterEndEffectorLockService, CharacterMotionService, LayerService, ShotService, characterBoneWorldRestTransforms, type Project } from '../../src/domain';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
@@ -536,6 +537,17 @@ it('addresses private Bone keys in the selected overlapping reverse loop and pre
   ]) }] });
   expect(current().project.shots[0]!.timelineEvents.find(event => event.id === first!.id)).toEqual(first);
   expect(current().project.shots[0]!.layers).toEqual(rig.shots[0]!.layers);
+  expect(edit(expected, { kind: 'mapping.set', sourceStartMs: 0, sourceEndMs: 1000,
+    reverse: false, loop: true, loopCount: 2 })).toMatchObject({ ok: true });
+  const shortened = upsertCharacterActionEvent(current().project, shotId, layerId, {
+    eventId: second!.id, actionId: expected, startMs: 0, endMs: 1500,
+  });
+  editorProjectStore.updateProject(shortened);
+  const beforeMove = current();
+  for (const sourceTimesMs of [[0, 542], [542, 0]]) {
+    expect(edit(expected, { kind: 'keys.move', boneId, sourceTimesMs, deltaFrames: 1, loopIndex: 1 })).toMatchObject({ ok: false });
+    expect(current()).toBe(beforeMove);
+  }
   expect(edit(expected, { kind: 'instance.restore' })).toMatchObject({ ok: true });
   expect(edit(expected, { kind: 'key.upsert', boneId, sourceTimeMs: 500, loopIndex: 1, values: { 'transform.rotationDeg': 20 } })).toMatchObject({ ok: false });
 });

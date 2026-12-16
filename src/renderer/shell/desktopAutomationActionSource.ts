@@ -112,7 +112,9 @@ export function applyDesktopActionSource(project: Project, command: Write) {
       const sourceMapping = 'kind' in action ? resolveCharacterActionSourceMapping(event, action) : undefined;
       const projected = edit.loopIndex !== undefined && sourceMapping?.supported
         ? resolveShotTimeForCharacterActionSource(event, sourceMapping.mapping, sourceTimeMs, edit.loopIndex) : undefined;
-      if (edit.loopIndex !== undefined && !projected) throw new Error('The source frame is outside the specified loop.');
+      if (edit.loopIndex !== undefined && (!projected || (edit.kind === 'keys.move' && sourceMapping?.supported &&
+          edit.sourceTimesMs.some(time => !resolveShotTimeForCharacterActionSource(event, sourceMapping.mapping, time, edit.loopIndex)))))
+        throw new Error('A selected source frame is outside the specified loop.');
       const context = resolveCharacterActionInstanceEditForInput(project, {
         shotId, layerId, timeMs: projected ? Math.min(projected.shotTimeMs, event.endMs - 1) : event.startMs,
         actionEdit: { actionId: expectedActionId, eventId, sourceTimeMs, localTimeMs: sourceTimeMs, loopIndex: edit.loopIndex },

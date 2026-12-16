@@ -104,7 +104,10 @@ export function upsertCharacterActionEvent(
     event.startMs < values.endMs && values.startMs < event.endMs &&
     (!('kind' in action) || !character?.actions?.some(candidate => candidate.id === event.actionId && 'kind' in candidate)),
   );
-  if (conflict) throw new Error('整图动作不能重叠。请调整冲突的动作段。');
+  if (conflict?.type === 'character-action') {
+    const name = character?.actions?.find(candidate => candidate.id === conflict.actionId)?.name ?? '动作段';
+    throw new Error(`整图动作不能重叠：与“${name}”（${conflict.startMs}–${conflict.endMs}ms）冲突。`);
+  }
   if ((values.weight !== undefined || values.blend || values.amplitudeScale !== undefined || values.playbackRate !== undefined) && !('kind' in action)) throw new Error('整图动作不支持混合设置。');
   const blend = values.blend && CharacterActionBlendEditSchema.parse(values.blend);
   const sameAction = existing?.actionId === action.id;
