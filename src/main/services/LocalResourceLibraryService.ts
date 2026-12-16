@@ -276,7 +276,7 @@ export class LocalResourceLibraryService {
     if (!projectFile.isFile() || projectFile.isSymbolicLink()) throw new Error('不能打开被重定向的资源版本。');
     const snapshot = (await this.projectService.openReadOnly(projectRoot)).project;
     if (snapshot.id !== version.id ||
-      !buildProjectResourceImportCatalog(snapshot, snapshot, false, entry.kind === 'whole-shot')
+      !buildProjectResourceImportCatalog(snapshot, snapshot, entry.kind === 'character-action', entry.kind === 'whole-shot')
         .some(row => row.kind === entry.kind && row.id === entry.definitionId && row.supported))
       throw new Error('资源版本内容与目录不匹配。');
     return { projectRoot, characterId: entry.definitionId, entry, version };

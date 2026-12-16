@@ -68,7 +68,7 @@ export interface ProjectResourceImportSelection {
   templateMode?: 'instantiate' | 'retain';
   dialogueOverrides?: readonly { dialogueId: string; text: string; voice: 'keep' | 'clear' }[];
   actorOverrides?: readonly { layerId: string; characterId: string; voice: 'keep' | 'clear' }[];
-  actionTarget?: { characterId: string; partMap: Record<string, string> };
+  actionTarget?: { characterId: string; partMap: Record<string, string>; boneMap?: Record<string, string> };
 }
 
 export interface ProjectResourceImportCatalogItem {
@@ -83,6 +83,9 @@ export interface ProjectResourceImportCatalogItem {
   dependencyMotionPresetCount?: number;
   sourceCharacterId?: string;
   requiredPartIds?: string[];
+  requiredBoneIds?: string[];
+  sourcePartNames?: Record<string, string>;
+  sourceBoneNames?: Record<string, string>;
   requiredTargetBindingCount?: number;
   hasNameConflict: boolean;
   supported: boolean;
@@ -1055,7 +1058,13 @@ export function buildProjectResourceImportCatalog(
       if ('instanceScope' in action && action.instanceScope) continue;
       const closure = collect([{ kind: 'character-action', id: action.id }]);
       items.push({ kind: 'character-action', id: action.id, name: action.name, sourceCharacterId: owner.id,
-        requiredPartIds: actionParts(action), dependencyAssetCount: closure.assets.length,
+        requiredPartIds: actionParts(action), requiredBoneIds: actionBones(action),
+        ...(owner.mode === 'adaptive-parts' ? {
+          sourcePartNames: Object.fromEntries(owner.parts.filter(part => actionParts(action).includes(part.partId))
+            .map(part => [part.partId, part.displayName ?? part.source.sourceId])),
+          sourceBoneNames: Object.fromEntries((owner.bones ?? []).filter(bone => actionBones(action).includes(bone.id))
+            .map(bone => [bone.id, bone.name])),
+        } : {}), dependencyAssetCount: closure.assets.length,
         dependencyAnimationCount: closure.animations.length, hasNameConflict: false,
         supported: !closure.issues.length, ...(closure.issues.length ? { reason: closure.issues[0] } : {}) });
     }
@@ -1487,7 +1496,11 @@ function actionParts(action: CharacterAction) {
     ...(action.headAnchorPartId ? [action.headAnchorPartId] : [])])];
 }
 
-type ActionPlan = { sourceId: string; characterId: string; partMap: Record<string, string>; name: string };
+function actionBones(action: CharacterAction) {
+  return 'kind' in action ? [...new Set(action.boneTracks?.map(track => track.boneId) ?? [])] : [];
+}
+
+type ActionPlan = { sourceId: string; characterId: string; partMap: Record<string, string>; boneMap: Record<string, string>; name: string };
 
 function planActionImports(source: Project, target: Project, selections: readonly ProjectResourceImportSelection[]) {
   const plans: ActionPlan[] = [];
@@ -1510,6 +1523,15 @@ function planActionImports(source: Project, target: Project, selections: readonl
       issues.push(`动作“${action.name}”需要逐一映射到不同的目标身体部件。`);
       continue;
     }
+    const requiredBones = actionBones(action);
+    const boneMap = binding.boneMap ?? Object.fromEntries(requiredBones.map(id => [id, id]));
+    const targetBones = new Set(owner.mode === 'adaptive-parts' ? owner.bones?.map(bone => bone.id) : []);
+    const mappedBones = requiredBones.map(id => boneMap[id]);
+    if (Object.keys(boneMap).length !== requiredBones.length || new Set(mappedBones).size !== requiredBones.length ||
+        mappedBones.some(id => !id || !targetBones.has(id))) {
+      issues.push(`动作“${action.name}”需要逐一映射到不同的目标骨骼。`);
+      continue;
+    }
     const prior = plans.filter(plan => plan.characterId === owner.id);
     const names = [...(owner.actions ?? []), ...prior].map(item => normalizeResourceName(item.name));
     if (names.length >= 64) {
@@ -1517,7 +1539,7 @@ function planActionImports(source: Project, target: Project, selections: readonl
       continue;
     }
     const { name } = allocateUniqueResourceName(action.name, new Set(names));
-    plans.push({ sourceId: action.id, characterId: owner.id, partMap: binding.partMap, name });
+    plans.push({ sourceId: action.id, characterId: owner.id, partMap: binding.partMap, boneMap, name });
   }
   return { plans, issues };
 }
@@ -1788,6 +1810,7 @@ function remapCharacterActions(
   remapPartId: (sourceId: string) => string,
   allocateId: () => string,
   preallocatedActionIdMap?: ReadonlyMap<string, string>,
+  remapBoneId: (sourceId: string) => string = id => id,
 ): { actions?: CharacterAction[]; actionIdMap: Map<string, string> } {
   // The preallocated map covers every imported shared action, plus every
   // importable private copy as an alias of its imported shared origin.
@@ -1818,6 +1841,7 @@ function remapCharacterActions(
           ? {
               boneTracks: action.boneTracks.map((track) => ({
                 ...track,
+                boneId: remapBoneId(track.boneId),
                 keys: track.keys.map((key) => ({ ...key })),
               })),
             }
@@ -3099,7 +3123,7 @@ export function buildImportedProjectCandidate(options: {
   const targetCharacters = targetProject.characters.map(owner => {
     const additions = actionImports.plans.filter(plan => plan.characterId === owner.id).map(plan => {
       const source = sharedAction(sourceProject, plan.sourceId)!;
-      const mapped = remapCharacterActions([source], remapAnimation, id => plan.partMap[id]!, allocateId).actions![0]!;
+      const mapped = remapCharacterActions([source], remapAnimation, id => plan.partMap[id]!, allocateId, undefined, id => plan.boneMap[id]!).actions![0]!;
       importedActions.push({ sourceId: source.id, characterId: owner.id, actionId: mapped.id });
       return { ...mapped, name: plan.name };
     });

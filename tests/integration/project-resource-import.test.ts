@@ -318,12 +318,18 @@ describe('ProjectResourceImportService integration', () => {
     const sourcePart = owner.parts[0]!.partId;
     const targetPart = actor.parts[0]!.partId;
     expect(targetPart).not.toBe(sourcePart);
-    const actionId = randomUUID();
-    const action = (id: string, partId: string) => ({ id, kind: 'layered' as const, name: 'Wave',
+    const actionId = randomUUID(), sourceBone = randomUUID(), targetBone = randomUUID();
+    const bone = (id: string, partId: string) => ({ id, name: '腕骨', partId, parentBoneId: null,
+      restLocal: { x: 0, y: 0, rotationDeg: 0 }, length: 30 });
+    owner.bones = [bone(sourceBone, sourcePart)];
+    actor.bones = [bone(targetBone, targetPart)];
+    const action = (id: string, partId: string, boneId: string) => ({ id, kind: 'layered' as const, name: 'Wave',
       tracks: [{ partId, property: 'transform.rotationDeg' as const,
-        keys: [{ timeMs: 0, value: 0 }, { timeMs: 500, value: 20 }].map(key => ({ ...key, interpolationToNext: 'linear' as const })) }] });
-    owner.actions = [action(actionId, sourcePart)];
-    actor.actions = [action(randomUUID(), targetPart)];
+        keys: [{ timeMs: 0, value: 0 }, { timeMs: 500, value: 20 }].map(key => ({ ...key, interpolationToNext: 'linear' as const })) }],
+      boneTracks: [{ boneId, property: 'transform.rotationDeg' as const,
+        keys: [{ timeMs: 0, value: 0 }, { timeMs: 500, value: 25 }].map(key => ({ ...key, interpolationToNext: 'linear' as const })) }] });
+    owner.actions = [action(actionId, sourcePart, sourceBone), { ...action(randomUUID(), sourcePart, sourceBone), name: 'Other' }];
+    actor.actions = [action(randomUUID(), targetPart, targetBone)];
     for (const item of [source, target]) {
       await writeFile(path.join(item.sourceRoot, 'project.json'), JSON.stringify(ProjectSchema.parse(item.sourceProject)));
     }
@@ -333,20 +339,28 @@ describe('ProjectResourceImportService integration', () => {
     const importer = new ProjectResourceImportService({ projectService,
       getCurrentProjectSnapshot: () => ({ project, revision: 0, openInstanceId: 8 }) });
     const scope = { projectRoot, project, baseRevision: 0, openInstanceId: 8 };
-    const chosen = await importer.selectSourceProject(scope, source.sourceRoot, true);
-    if (!chosen.ok || chosen.status !== 'selected') throw new Error('Expected a source token');
-    expect(chosen.items).toContainEqual(expect.objectContaining({ kind: 'character-action', id: actionId, requiredPartIds: [sourcePart] }));
-    const request = (partMap: Record<string, string>) => ({ ...scope, sourceToken: chosen.sourceToken,
-      resources: [{ kind: 'character-action' as const, id: actionId, actionTarget: { characterId: actor.id, partMap } }] });
+    const catalog = await makeTempDir('panda-action-library-');
+    const library = new LocalResourceLibraryService(projectService);
+    const release = await library.publishResource({ libraryDirectory: catalog, sourceProjectRoot: source.sourceRoot,
+      resource: { kind: 'character-action', id: actionId } });
+    const selection = await runLibraryOperation({ library, resources: importer, readSnapshot: () => ({ ...scope, revision: 0 }) },
+      catalog, { kind: 'select', entryId: release.entry.id }, scope);
+    const chosen = selection.selection;
+    if (!chosen?.ok || chosen.status !== 'selected') throw new Error('Expected a source token');
+    expect(chosen.items).toHaveLength(1);
+    expect(chosen.items).toContainEqual(expect.objectContaining({ kind: 'character-action', id: actionId, requiredPartIds: [sourcePart], requiredBoneIds: [sourceBone] }));
+    const request = (partMap: Record<string, string>, boneMap?: Record<string, string>) => ({ ...scope, sourceToken: chosen.sourceToken,
+      resources: [{ kind: 'character-action' as const, id: actionId, actionTarget: { characterId: actor.id, partMap, boneMap } }] });
     expect(importer.previewImport(request({}))).toMatchObject({ issues: [expect.any(String)] });
-    const input = request({ [sourcePart]: targetPart });
+    expect(importer.previewImport(request({ [sourcePart]: targetPart }))).toMatchObject({ issues: [expect.stringContaining('骨骼')] });
+    const input = request({ [sourcePart]: targetPart }, { [sourceBone]: targetBone });
     expect(importer.previewImport(input)).toMatchObject({ issues: [], newFileCount: 0, actionPlans: [{ name: 'Wave (2)' }] });
     const result = await importer.importResources(input);
     const copied = result.importedActions![0]!;
     expect(copied.actionId).not.toBe(actionId);
     const reopened = (await projectService.openReadOnly(projectRoot)).project;
     expect(reopened.characters).toHaveLength(1);
-    expect(reopened.characters[0]!.actions![1]).toMatchObject({ ...action(copied.actionId, targetPart), name: 'Wave (2)' });
+    expect(reopened.characters[0]!.actions![1]).toMatchObject({ ...action(copied.actionId, targetPart, targetBone), name: 'Wave (2)' });
     expect(reopened.assets).toEqual(project.assets);
   });
 

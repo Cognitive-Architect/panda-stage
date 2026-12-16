@@ -29,6 +29,19 @@ export function packResourceLibraryCharacter(project: Project, characterId: stri
 export function packLibraryResource(project: Project, resource: { kind: ResourceLibraryResourceKind; id: string },
   versionId: string, timestamp: string): Project {
   if (resource.kind === 'character') return packResourceLibraryCharacter(project, resource.id, versionId, timestamp);
+  if (resource.kind === 'character-action') {
+    const actors = project.characters.flatMap(actor => (actor.actions ?? []).filter(action =>
+      action.id === resource.id && !('instanceScope' in action && action.instanceScope)).map(action => ({ actor, action })));
+    if (actors.length !== 1) throw new Error('找不到唯一的共享动作；不能发布镜头私有动作。');
+    const { actor, action } = actors[0]!;
+    // Keep the native rig needed to identify action tracks. Do not include other authored actions, poses, or wardrobes.
+    const portable = actor.mode === 'adaptive-parts'
+      ? { ...actor, actions: [action], bodyPoses: undefined, skins: undefined, defaultSkinId: undefined }
+      : actor.mode === 'single-image' ? { ...actor, actions: [action], skins: undefined, defaultSkinId: undefined } : { ...actor, actions: [action] };
+    const staging = { ...project, characters: [portable] } as Project;
+    const snapshot = packResourceLibraryCharacter(staging, actor.id, versionId, timestamp);
+    return ProjectSchema.parse({ ...snapshot, name: action.name });
+  }
   const item = buildProjectResourceImportCatalog(project, project, false, resource.kind === 'whole-shot')
     .find(row => row.kind === resource.kind && row.id === resource.id);
   if (!item || !item.supported) throw new Error(item?.reason ?? '找不到待发布的资源。');

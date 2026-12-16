@@ -13,7 +13,7 @@ type Catalog = { libraryToken: string; directoryName: string; entries: ResourceL
 const resourceNames: Record<ResourceLibraryResourceKind, string> = {
   character: '角色', image: '图片', audio: '声音', animation: 'Graphic / 动画', 'whole-shot': '完整镜头',
   'shot-template': '镜头模板', 'shared-scene': '共享布景', 'animation-segment': '动画片段', 'motion-preset': '运动预设',
-  'action-recipe': '表演配方', 'universal-motion': '通用动作',
+  'action-recipe': '表演配方', 'universal-motion': '通用动作', 'character-action': '角色动作',
 };
 type NamedResource = { id: string; name: string; kind: ResourceLibraryResourceKind };
 
@@ -53,6 +53,8 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
     ? [{ character, link: character.importProvenance.library }] : []);
   const { project } = snapshot;
   const typedSources: NamedResource[] = [
+    ...project.characters.flatMap(actor => (actor.actions ?? []).flatMap(action =>
+      'instanceScope' in action && action.instanceScope ? [] : [{ id: action.id, name: `${actor.name} · ${action.name}`, kind: 'character-action' as const }])),
     ...project.assets.filter(asset => asset.kind === 'audio' || asset.kind === 'image' &&
       !asset.flaGraphicFrame && (asset.usage === 'background' || asset.usage === 'prop'))
       .map(asset => ({ id: asset.id, name: asset.name, kind: asset.kind === 'audio' ? 'audio' as const : 'image' as const })),

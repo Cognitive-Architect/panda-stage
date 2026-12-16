@@ -41,7 +41,8 @@ export const ProjectResourceImportSelectionSchema = z
     actorOverrides: z.array(z.strictObject({
       layerId: IdSchema, characterId: IdSchema, voice: z.enum(['keep', 'clear']),
     })).min(1).max(8).refine(rows => new Set(rows.map(row => row.layerId)).size === rows.length).optional(),
-    actionTarget: z.strictObject({ characterId: IdSchema, partMap: z.record(IdSchema, IdSchema) }).optional(),
+    actionTarget: z.strictObject({ characterId: IdSchema, partMap: z.record(IdSchema, IdSchema),
+      boneMap: z.record(IdSchema, IdSchema).optional() }).optional(),
   })
   .strict().refine(item => item.templateMode === undefined || item.kind === 'shot-template',
     'templateMode applies only to Shot templates.')
@@ -67,6 +68,9 @@ export const ProjectResourceImportOptionSchema = z
     dependencyMotionPresetCount: NonNegativeIntSchema.optional(),
     sourceCharacterId: IdSchema.optional(),
     requiredPartIds: z.array(IdSchema).optional(),
+    requiredBoneIds: z.array(IdSchema).optional(),
+    sourcePartNames: z.record(IdSchema, z.string()).optional(),
+    sourceBoneNames: z.record(IdSchema, z.string()).optional(),
     requiredTargetBindingCount: NonNegativeIntSchema.optional(),
     hasNameConflict: z.boolean(),
     supported: z.boolean(),
@@ -242,7 +246,7 @@ export const ProjectResourceImportPreviewResponseSchema = z.union([
       motionPresetCount: NonNegativeIntSchema.optional(),
       actionRecipeCount: NonNegativeIntSchema.optional(),
       actionPlans: z.array(z.strictObject({ sourceId: IdSchema, characterId: IdSchema,
-        name: z.string(), partMap: z.record(IdSchema, IdSchema) })).optional(),
+        name: z.string(), partMap: z.record(IdSchema, IdSchema), boneMap: z.record(IdSchema, IdSchema).optional() })).optional(),
       retainedTemplateCount: NonNegativeIntSchema.optional(),
       instantiatedShotCount: NonNegativeIntSchema.optional(),
       retainedTemplates: z.array(z.strictObject({ sourceId: IdSchema,

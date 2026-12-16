@@ -4,7 +4,7 @@ import { ProjectResourceImportChooseRequestSchema, ProjectResourceImportChooseRe
 export const ResourceLibraryVersionSchema = z.strictObject({ id: z.uuid(), publishedAt: z.iso.datetime(), requestId: z.uuid().optional() });
 export const ResourceLibraryResourceKindSchema = z.enum([
   'character', 'image', 'audio', 'animation', 'shot-template', 'whole-shot', 'shared-scene',
-  'animation-segment', 'motion-preset', 'action-recipe', 'universal-motion',
+  'animation-segment', 'motion-preset', 'action-recipe', 'universal-motion', 'character-action',
 ]);
 export type ResourceLibraryResourceKind = z.infer<typeof ResourceLibraryResourceKindSchema>;
 export const ResourceLibraryEntrySchema = z.strictObject({
