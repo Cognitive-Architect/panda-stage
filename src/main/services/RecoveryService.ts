@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { ZodError } from 'zod';
 import {
@@ -228,18 +229,19 @@ export class RecoveryService {
   ): Promise<{ recoveryFilePath: string; checkpoint: RecoveryCheckpoint }> {
     const target = path.join(this.fileSystem.recoveryDirectory(projectRoot), fileName);
     if (previous) {
-      const delta = encodeRecoveryShotDelta(header, previous, project);
+      const nonce = randomUUID();
+      const delta = encodeRecoveryShotDelta(header, previous, project, nonce);
       if (delta) {
         const prior = path.join(path.dirname(target), previous.candidateName);
-        const source = previous.kind === 'linked' ? recoveryCheckpointPath(prior) : prior;
-        if (await this.fileSystem.linkRecoveryCheckpoint(projectRoot, source, target, previous.sha256)) {
+        const source = previous.kind === 'linked' ? recoveryCheckpointPath(prior, previous.nonce) : prior;
+        if (await this.fileSystem.linkRecoveryCheckpoint(projectRoot, source, target, nonce, previous.sha256)) {
           try {
             const recoveryFilePath = await this.fileSystem.writeRecoveryAtomically(projectRoot, fileName, delta, true);
-            return { recoveryFilePath, checkpoint: { ...previous, candidateName: fileName, kind: 'linked' } };
+            return { recoveryFilePath, checkpoint: { ...previous, candidateName: fileName, kind: 'linked', nonce } };
           } catch (error) {
             // This transaction owns only the companion until the atomic
             // manifest is committed. The prior candidate must stay usable.
-            await this.fileSystem.removeFile(recoveryCheckpointPath(target)).catch(() => undefined);
+            await this.fileSystem.removeFile(recoveryCheckpointPath(target, nonce)).catch(() => undefined);
             throw error;
           }
         }
@@ -424,9 +426,9 @@ export class RecoveryService {
       );
     }
     try {
-      await this.fileSystem.removeRecoveryCandidate(recoveryFilePath);
+      const companionName = await this.fileSystem.removeRecoveryCandidate(recoveryFilePath);
       const remaining = await this.fileSystem.listRecoveryFiles(projectRoot);
-      if (remaining.includes(fileName) || remaining.includes(path.basename(recoveryCheckpointPath(recoveryFilePath)))) {
+      if (remaining.includes(fileName) || (companionName && remaining.includes(companionName))) {
         throw new Error(`Recovery artifact remains: ${fileName}`);
       }
     } catch (error) {
@@ -808,7 +810,7 @@ export class RecoveryService {
         throw new Error('Recovery delta filename does not match its identity.');
       }
       const checkpointJson = await this.fileSystem.readRecoveryCheckpoint(
-        projectRoot, recoveryFilePath, delta.checkpointSha256,
+        projectRoot, recoveryFilePath, delta.checkpointNonce, delta.checkpointSha256,
       );
       const checkpoint = RecoveryDeltaCheckpointSchema.parse(JSON.parse(checkpointJson));
       // A checkpoint is a complete project, not another delta or a reference

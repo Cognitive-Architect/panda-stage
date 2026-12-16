@@ -4,7 +4,7 @@ import { IsoDateTimeSchema } from '../../domain/models/common';
 import { AUTOSAVE_MAX_SHOT_REPLACEMENTS, RecoveryEnvelopeHeaderSchema } from '../../shared/recovery-api';
 
 export const RECOVERY_SHOT_DELTA_VERSION = 2;
-const MAX_DELTA_BYTES = 2 * 1024 * 1024;
+export const MAX_RECOVERY_DELTA_BYTES = 2 * 1024 * 1024;
 
 // Keep raw checkpoint shapes until after reconstruction so their original
 // schema can migrate together instead of migrating a half-applied Shot.
@@ -21,6 +21,7 @@ export const RecoveryShotDeltaSchema = RecoveryEnvelopeHeaderSchema.omit({ schem
   schemaVersion: z.literal(RECOVERY_SHOT_DELTA_VERSION),
   projectSchemaVersion: z.number().int().positive(),
   checkpointSha256: z.string().regex(/^[a-f0-9]{64}$/u),
+  checkpointNonce: z.uuid().optional(),
   updatedAt: IsoDateTimeSchema,
   replacements: z.array(z.strictObject({ index: z.number().int().nonnegative(), shot: RawCheckpointShotSchema }))
     .max(AUTOSAVE_MAX_SHOT_REPLACEMENTS),
@@ -34,6 +35,7 @@ export interface RecoveryCheckpoint {
   readonly candidateName: string;
   readonly kind: 'full' | 'linked';
   readonly sha256: string;
+  readonly nonce?: string;
   readonly byteLength: number;
   readonly project: Project;
 }
@@ -43,6 +45,7 @@ export function encodeRecoveryShotDelta(
   header: RecoveryHeader,
   checkpoint: RecoveryCheckpoint,
   next: Project,
+  checkpointNonce: string,
 ): string | null {
   const before = checkpoint.project;
   if (before.id !== next.id || before.shots.length !== next.shots.length) return null;
@@ -66,12 +69,13 @@ export function encodeRecoveryShotDelta(
     schemaVersion: RECOVERY_SHOT_DELTA_VERSION,
     projectSchemaVersion: PROJECT_SCHEMA_VERSION,
     checkpointSha256: checkpoint.sha256,
+    checkpointNonce,
     updatedAt: next.updatedAt,
     replacements,
   } satisfies RecoveryShotDelta;
   const json = `${JSON.stringify(delta)}\n`;
   // A full checkpoint is cheaper when this change touches most of the file.
-  return Buffer.byteLength(json) <= Math.min(MAX_DELTA_BYTES, checkpoint.byteLength / 2) ? json : null;
+  return Buffer.byteLength(json) <= Math.min(MAX_RECOVERY_DELTA_BYTES, checkpoint.byteLength / 2) ? json : null;
 }
 
 export function materializeRecoveryShotDelta(

@@ -1,4 +1,4 @@
-import { appendFile, cp, mkdtemp, readFile, readdir, rm, stat } from 'node:fs/promises';
+import { appendFile, cp, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -81,7 +81,7 @@ describe('incremental session recovery', () => {
     expect(delta).toMatchObject({ schemaVersion: 2, replacements: [{ index: 17, shot: { name: 'Recovered delta only' } }] });
     expect(delta).not.toHaveProperty('project');
     const receiptStat = await stat(latest.recoveryFilePath);
-    const companionPath = recoveryCheckpointPath(latest.recoveryFilePath);
+    const companionPath = recoveryCheckpointPath(latest.recoveryFilePath, delta.checkpointNonce);
     const companionStat = await stat(companionPath);
     expect(receiptStat.size).toBeLessThan(baseStat.size / 4);
     expect(companionStat.ino).toBe(baseStat.ino);
@@ -96,6 +96,28 @@ describe('incremental session recovery', () => {
     const copiedPath = path.join(copy, 'recovery', path.basename(latest.recoveryFilePath));
     expect((await new RecoveryService().restore(copy, copiedPath, formal.id)).project).toEqual(latest.project);
 
+    // A different process' unpublished companion is not owned by a cleanup
+    // for this receipt, and a partial cleanup retries only this exact nonce.
+    const copiedCompanion = recoveryCheckpointPath(copiedPath, delta.checkpointNonce);
+    const unpublished = recoveryCheckpointPath(copiedPath, '60000000-0000-4000-8000-000000000088');
+    await writeFile(unpublished, 'another process owns this staging artifact');
+    let failCompanionCleanup = true;
+    const copiedRecovery = new RecoveryService({
+      fileSystem: new RecoveryFileSystemService({
+        beforeRemoveFile(file) {
+          if (file === copiedCompanion && failCompanionCleanup) {
+            failCompanionCleanup = false;
+            throw new Error('companion cleanup interrupted');
+          }
+        },
+      }),
+    });
+    await expect(copiedRecovery.discardCandidate(copy, copiedPath, formal.id)).rejects.toThrow('companion cleanup interrupted');
+    expect(await new RecoveryService().detectLatest(copy, formal)).toBeNull();
+    await copiedRecovery.discardCandidate(copy, copiedPath, formal.id);
+    await expect(stat(copiedCompanion)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(await readFile(unpublished, 'utf8')).toBe('another process owns this staging artifact');
+
     // A second delta still refers directly to the one original foundation.
     edit(2, 19, 'Newer localized change');
     now += 100;
@@ -109,7 +131,7 @@ describe('incremental session recovery', () => {
 
     // Missing integrity never creates a false restore; the next save recovers
     // by publishing a complete snapshot and removes only its owned files.
-    await appendFile(recoveryCheckpointPath(second.recoveryFilePath), 'changed bytes');
+    await appendFile(recoveryCheckpointPath(second.recoveryFilePath, secondDelta.checkpointNonce), 'changed bytes');
     await expect(fresh.restore(root, second.recoveryFilePath, formal.id)).rejects.toMatchObject({ code: 'RECOVERY_SCHEMA_INVALID' });
     edit(3, 20, 'Checkpoint repair');
     now += 100;

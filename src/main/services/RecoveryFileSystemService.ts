@@ -14,11 +14,13 @@ import {
 } from 'node:fs/promises';
 import path from 'node:path';
 import { PROJECT_FILE_NAME } from './ProjectFileSystemService';
+import { MAX_RECOVERY_DELTA_BYTES, RecoveryShotDeltaSchema } from './recovery-shot-delta';
 
 export const RECOVERY_DIRECTORY_NAME = 'recovery' as const;
 
-export function recoveryCheckpointPath(recoveryFilePath: string): string {
-  return path.join(path.dirname(recoveryFilePath), `.${path.basename(recoveryFilePath)}.checkpoint`);
+export function recoveryCheckpointPath(recoveryFilePath: string, nonce?: string): string {
+  const token = nonce === undefined ? '' : `.${nonce}`;
+  return path.join(path.dirname(recoveryFilePath), `.${path.basename(recoveryFilePath)}${token}.checkpoint`);
 }
 
 export function recoveryCheckpointDigest(bytes: string | Uint8Array): string {
@@ -40,6 +42,10 @@ export interface RecoveryFileSystemFaultInjector {
 }
 
 export class RecoveryFileSystemService {
+  // Only retain an exact manifest-owned companion if cleanup must retry after
+  // the visible manifest was already deleted in this process.
+  private readonly pendingCheckpointRemovals = new Map<string, string>();
+
   constructor(
     private readonly faults: RecoveryFileSystemFaultInjector = {},
   ) {}
@@ -75,24 +81,48 @@ export class RecoveryFileSystemService {
     await rm(filePath, { force: true });
   }
 
-  async removeRecoveryCandidate(filePath: string): Promise<void> {
-    // Never remove the companion while its visible receipt could still be used.
-    await this.removeFile(filePath);
-    const checkpointPath = recoveryCheckpointPath(filePath);
-    try {
-      await lstat(checkpointPath);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
-      throw error;
+  async removeRecoveryCandidate(filePath: string): Promise<string | undefined> {
+    const pending = this.pendingCheckpointRemovals.get(filePath);
+    if (pending) {
+      // A new manifest at this path can belong to another process. A retry
+      // after removing the original only owns the private companion.
+      await this.removeFile(pending);
+      this.pendingCheckpointRemovals.delete(filePath);
+      return path.basename(pending);
     }
-    await this.removeFile(checkpointPath);
+    const companion = await this.ownedCheckpointForRemoval(filePath);
+    // Never remove a companion before its exact visible manifest. Never guess
+    // ownership from a basename: a different process may still be publishing.
+    await this.removeFile(filePath);
+    if (!companion) return;
+    this.pendingCheckpointRemovals.set(filePath, companion);
+    await this.removeFile(companion);
+    this.pendingCheckpointRemovals.delete(filePath);
+    return path.basename(companion);
+  }
+
+  private async ownedCheckpointForRemoval(filePath: string): Promise<string | undefined> {
+    // Ordinary full recovery cleanup should not re-read a large Project.
+    const names = await this.listRecoveryFiles(path.dirname(path.dirname(filePath)));
+    const prefix = `.${path.basename(filePath)}.`;
+    if (!names.some(name => name.startsWith(prefix) && name.endsWith('.checkpoint'))) return;
+    try {
+      const entry = await lstat(filePath);
+      if (!entry.isFile() || entry.size > MAX_RECOVERY_DELTA_BYTES) return;
+      const result = RecoveryShotDeltaSchema.safeParse(JSON.parse(await this.readText(filePath)));
+      return result.success ? recoveryCheckpointPath(filePath, result.data.checkpointNonce) : undefined;
+    } catch {
+      // A pre-publication companion or an interrupted prior cleanup is not
+      // evidence to unlink private data another process could still need.
+      return undefined;
+    }
   }
 
   /** Keep a filesystem-owned link to the synced checkpoint; never copy its bytes on this path. */
   async linkRecoveryCheckpoint(
-    projectRoot: string, source: string, candidate: string, expectedDigest: string,
+    projectRoot: string, source: string, candidate: string, nonce: string, expectedDigest: string,
   ): Promise<boolean> {
-    const companion = recoveryCheckpointPath(candidate);
+    const companion = recoveryCheckpointPath(candidate, nonce);
     let linked = false;
     try {
       await this.assertUnredirectedRecoveryDirectory(projectRoot);
@@ -124,9 +154,11 @@ export class RecoveryFileSystemService {
     }
   }
 
-  async readRecoveryCheckpoint(projectRoot: string, candidate: string, expectedDigest: string): Promise<string> {
+  async readRecoveryCheckpoint(
+    projectRoot: string, candidate: string, nonce: string | undefined, expectedDigest: string,
+  ): Promise<string> {
     await this.assertUnredirectedRecoveryDirectory(projectRoot);
-    const companion = recoveryCheckpointPath(candidate);
+    const companion = recoveryCheckpointPath(candidate, nonce);
     const checkpoint = await this.openRegularCheckpoint(companion);
     try {
       const bytes = await checkpoint.readFile();
