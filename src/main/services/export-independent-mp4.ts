@@ -4,6 +4,7 @@ import { availableParallelism } from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { setImmediate } from 'node:timers/promises';
+import { writeEncoderFrame } from './export-encoder-write';
 import { evaluateAnimationTrackAtTime } from '../../domain/evaluate-animation-core';
 import { normalizeShotTimeMs } from '../../domain/evaluate-shot-at-time';
 import { approvedShotIds } from '../../domain/services/ShotFinalService';
@@ -379,9 +380,7 @@ export async function runIndependentMp4<T>(options: {
             ...(profile.raw && { rawVideo: { width: profile.width, height: profile.height } }),
           }, input, signal).catch(error => { encodeError = error; input.destroy(error instanceof Error ? error : new Error(String(error))); });
         }
-        await new Promise<void>((resolve, reject) => {
-          stream!.write(bytes, error => error ? reject(encodeError ?? error) : resolve());
-        });
+        await writeEncoderFrame(stream, bytes, signal);
         if (index + 1 !== chunk.from + chunk.count) return;
         stream.end();
         await running;

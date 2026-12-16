@@ -14,6 +14,7 @@ import { frozenVisualInputs, visualManifest } from './export-visual-inputs';
 import { ExportVisualCache, prepareFrozenVisualReuse } from './export-still-shot';
 import { encodedTrack, frameCheckpointIdentity, openExportFrameCheckpoint, type ExportFrameCheckpoint } from './export-frame-checkpoint';
 import { PassThrough, type Readable } from 'node:stream';
+import { writeEncoderFrame } from './export-encoder-write';
 import { randomUUID } from 'node:crypto';
 import { copyFile, link, lstat, mkdir, mkdtemp, open, opendir, rename, rm, rmdir, unlink, writeFile } from 'node:fs/promises';
 import { constants } from 'node:fs';
@@ -1791,9 +1792,7 @@ export class ExportService {
           write: (fileName, bytes, frameIndex) => {
             encoderInputFrames++;
             return segments ? segments.write(frameIndex, bytes) : pipe
-              ? new Promise<void>((resolve, reject) => {
-                pipe!.write(bytes, error => error ? reject(pipeError ?? error) : resolve());
-              })
+              ? writeEncoderFrame(pipe, bytes, signal)
               : this.fileSystem.writeFrame(renderDirectory, fileName, bytes);
           },
         },
