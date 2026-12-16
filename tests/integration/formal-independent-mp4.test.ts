@@ -51,8 +51,11 @@ it('joins verified independent GOPs, rerenders only the edited interval and reco
       durationMs: 200, metadata: { status: 'ready', warnings: [] },
     }] });
     const project = new AudioClipService().create(common, { shotId: shots[1]!.id, assetId: audioId, role: 'sfx', startMs: 70 });
-    const edited = ProjectSchema.parse({ ...project, shots: project.shots.map((shot, index) =>
-      index === 1 ? { ...shot, name: 'Changed visual' } : shot) });
+    // A shot rename is metadata. Move a visible layer to exercise a real
+    // mid-shot change, even when a complete prior delivery is available.
+    const edited = structuredClone(project);
+    const changedX = edited.shots[1]!.layers[1]!.x + 10;
+    edited.shots[1]!.layers[1]!.x = changedX;
     const audioPath = path.join(root, 'tone.wav');
     await run(ffmpegPath, ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'sine=frequency=520:duration=0.2', audioPath], { timeout: 5000 });
     const width = 16, height = 16, fps = 24;
@@ -85,7 +88,7 @@ it('joins verified independent GOPs, rerenders only the edited interval and reco
         const changedTexture = shot?.id === shots[1]!.id && loaded.media.some(item => item.assetId === exclusiveId &&
           !Buffer.from(item.bytes).equals(Buffer.from(keyImage)));
         return { ...request, width, height, pngBytes: pixelFrame(request.frameIndex,
-          shot?.name === 'Changed visual' && !changedTexture) };
+          shot?.id === shots[1]!.id && shot.layers[1]!.x === changedX && !changedTexture) };
       },
       cancelJob: () => true,
     };
@@ -126,6 +129,11 @@ it('joins verified independent GOPs, rerenders only the edited interval and reco
     const invalid = await readFile(corrupt);
     invalid[invalid.length >> 1] = invalid[invalid.length >> 1]! ^ 0xff;
     await writeFile(corrupt, invalid);
+    const intact = await deliver('intact-edition', edited);
+    expect(intact.result.exportStats).toMatchObject({ route: 'edition', renderedFrames: 0, encodedReuseFrames: 108 });
+    expect(await decoded(intact.outputPath)).toEqual(revisedPixels);
+    // Lose the higher-level copy as well to force verified segment recovery.
+    await writeFile(path.join(mediaRoot, 'edition', 'silent.track'), 'invalid mixed copy');
     const repaired = await deliver('repaired', edited);
     expect(repaired.captures).toEqual(Array.from({ length: 12 }, (_, index) => index + 96));
     expect(repaired.result.render).toMatchObject({ encodedSegmentsReused: 2, encodedFramesReused: 96 });
