@@ -4,7 +4,8 @@ import { createServer } from 'node:net';
 import { z } from 'zod';
 import { CopyNames, deliveryProject, type DeliveryCopy, type DeliveryOptions } from '../../shared/export-delivery';
 import { QueueSubmissionSchema, type QueueAction, type QueueIndex, type QueueItem, type QueueSubmission } from '../../shared/export-queue';
-import { assertFrozenOutputUnchanged, type FrozenExportInput, type TrackedProjectSnapshot } from './ExportPreparationService';
+import { deliveryMedia } from './delivery-media';
+import { readDeliveryIdentity, assertFrozenOutputUnchanged, type FrozenExportInput, type TrackedProjectSnapshot } from './ExportPreparationService';
 import { QueuePreparationError, type ExportQueueStore } from './ExportQueueStore';
 import type { ExportService } from './ExportService';
 
@@ -103,8 +104,9 @@ export class ExportQueue {
   private receipt(item: QueueItem) {
     const active = this.current?.id === item.jobId && this.current.nativeId;
     const live = active && this.exporter.getJob(active);
-    const { signature, ...result } = item;
+    const { signature, sourceIdentity, ...result } = item;
     void signature;
+    void sourceIdentity;
     return { ...result, ...(live && item.state === 'running' && { phase: live.phase,
       totalFrames: live.totalFrames, completedFrames: live.completedFrames }) };
   }
@@ -363,13 +365,18 @@ export class ExportQueue {
       const handle = input.candidate.pngSequence ? this.exporter.startPngSequenceExport(input, check) :
         this.exporter.startFormalExport(input, check);
       current.nativeId = handle.jobId;
-      const { outputPath } = await handle.completion;
+      const result: { outputPath: string; probe?: import('../../shared/ffmpeg-types').VideoProbeResult } = await handle.completion;
+      const { outputPath } = result;
+      const identity = result.probe ? await readDeliveryIdentity(outputPath).catch(() => null) : null;
+      const media = result.probe && deliveryMedia(result.probe);
       const record = this.exporter.getJob(handle.jobId);
       await this.change(index => {
         const entry = find(index, id)!;
         entry.state = 'completed';
         entry.attempts++;
         entry.outputPath = outputPath;
+        if (media) entry.media = media;
+        if (identity) entry.sourceIdentity = identity;
         entry.completedAt = new Date().toISOString();
         if (record) { entry.totalFrames = record.totalFrames; entry.completedFrames = record.completedFrames; }
         if (record?.exportStats) {

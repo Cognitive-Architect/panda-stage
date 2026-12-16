@@ -1,7 +1,8 @@
 import { z } from 'zod';
 import { DeliveryCopySchema, DeliveryOptionsSchema } from './export-delivery';
 import { ExportTargetSchema } from './desktop-export-target';
-import { ExportPreparationCameraModeSchema } from './export-preparation-types';
+import { DeliveryMediaSchema } from './export-review';
+import { ExportPreparationCameraModeSchema, ExportOutputTargetIdentitySchema } from './export-preparation-types';
 import { DesktopLocalProjectPathSchema } from './structured-script-input';
 
 export const QueueSubmissionSchema = z.strictObject({
@@ -31,13 +32,14 @@ export const QueueItemSchema = z.strictObject({
   capturedAt: z.string().datetime(), dirty: z.boolean(), outputPath: z.string(), format: z.string(),
   state: z.enum(['preparing', 'queued', 'paused', 'running', 'failed', 'completed', 'cancelled', 'attention']),
   released: z.boolean().optional(), attempts: z.number().int().nonnegative(), reason: z.string().max(500).optional(),
+  sourceIdentity: ExportOutputTargetIdentitySchema.optional(), media: DeliveryMediaSchema.optional(),
   completedAt: z.string().datetime().optional(), totalFrames: z.number().int().nonnegative().optional(),
   completedFrames: z.number().int().nonnegative().optional(),
   stats: z.strictObject({ elapsedMs: z.number(), renderedFrames: z.number(), encoderInputFrames: z.number(),
     encodedReuseFrames: z.number(), route: z.string() }).optional(),
 });
 export type QueueItem = z.infer<typeof QueueItemSchema>;
-export const QueueReceiptSchema = QueueItemSchema.omit({ signature: true }).extend({ phase: z.string().optional() });
+export const QueueReceiptSchema = QueueItemSchema.omit({ signature: true, sourceIdentity: true }).extend({ phase: z.string().optional() });
 export type QueueReceipt = z.infer<typeof QueueReceiptSchema>;
 export const QueuePageSchema = z.strictObject({
   paused: z.boolean(), resumeOnStartup: z.boolean(), storageError: z.boolean(),

@@ -1564,6 +1564,18 @@ async function captureTargetIdentity(
   }
   const parentDirectory = await realpath(path.dirname(absoluteTargetPath));
   await assertOutputDirectoryWritable(parentDirectory);
+  return inspectDeliveryTarget(absoluteTargetPath, parentDirectory, directoryTarget);
+}
+
+/** Reading an already published file must not require writing to its directory. */
+export async function readDeliveryIdentity(file: string) {
+  const absolute = path.resolve(file);
+  const parent = await realpath(path.dirname(absolute));
+  const { identity } = await inspectDeliveryTarget(absolute, parent, false);
+  return identity;
+}
+
+async function inspectDeliveryTarget(absoluteTargetPath: string, parentDirectory: string, directoryTarget: boolean): Promise<CapturedTarget> {
   const canonicalPath = path.join(parentDirectory, path.basename(absoluteTargetPath));
   let linkDetails;
   try {
@@ -1619,7 +1631,7 @@ function sameTarget(
   return sameTargetIdentity(selection.targetIdentity, current.identity);
 }
 
-function sameTargetIdentity(
+export function sameTargetIdentity(
   expected: ExportOutputTargetIdentity | null,
   current: ExportOutputTargetIdentity | null,
 ): boolean {

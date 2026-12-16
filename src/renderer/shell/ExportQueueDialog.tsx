@@ -103,6 +103,10 @@ export function ExportQueueDialog({ onClose }: { onClose: () => void }) {
           <div className="export-queue-output">
             <strong title={outputPath}>{outputPath.split(/[\\/]/u).pop()}</strong>
             <span title={item.projectName}>{item.projectName}{item.dirty ? ' · 草稿' : ''}</span>
+            {item.media && <span title={`${item.media.video} · ${item.media.audio ?? '无音轨'} · ${item.media.frames ?? '—'} 帧`}>
+              {item.media.width}×{item.media.height} · {Number(item.media.fps.toFixed(2))} fps · {item.media.durationMs / 1000} 秒
+            </span>}
+            {item.media?.warnings.length ? <span className="export-queue-reason">请复核音画起点和时长</span> : null}
             {item.reason && <span className="export-queue-reason">{!item.snapshotId && retry ? '请核对素材和位置后重新提交。' : queueProblem(item.reason)}</span>}
           </div>
           <div className="export-queue-progress">
