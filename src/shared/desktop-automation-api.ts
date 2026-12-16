@@ -1,3 +1,4 @@
+import { VectorSkinBrushStrokeSchema } from '../domain/models/vectorSkinBrush';
 import { NativeBitmapTraceOptionsSchema } from '../domain/models/nativeBitmapTrace';
 import { NativeGraphicBooleanOperationSchema } from '../domain/native-graphic-boolean';
 import { NativeGraphicDrawingSchema } from '../domain/models/nativeGraphicDrawing';
@@ -251,6 +252,7 @@ const QueryTargetSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('part-motion'), shotId: z.uuid(), layerId: z.uuid(), partId: z.uuid(), timeMs: TimeMsSchema }),
   z.strictObject({ kind: z.literal('face-motion'), shotId: z.uuid(), layerId: z.uuid(), timeMs: TimeMsSchema }),
   z.strictObject({ kind: z.literal('bone-motion'), shotId: z.uuid(), layerId: z.uuid(), boneId: z.uuid(), timeMs: TimeMsSchema }),
+  z.strictObject({ kind: z.literal('vector-skin-anchors'), characterId: z.uuid(), skinId: z.uuid(), ...QueryPage }),
   z.strictObject({ kind: z.literal('vector-skin-status'), shotId: z.uuid(), layerId: z.uuid(), timeMs: TimeMsSchema, ...QueryPage }),
   z.strictObject({ kind: z.literal('subtitle-styles'), ...QueryPage }),
   z.strictObject({ kind: z.literal('timeline-events'), shotId: z.uuid(), layerId: z.uuid().optional(), ...QueryPage, ...QueryWindow }),
@@ -680,6 +682,10 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('graphic.native.draw'), ...Scene, expectedRevision: TimeMsSchema,
     animationId: z.uuid(), frameOrdinal: TimeMsSchema, layerIndex: TimeMsSchema.optional(),
     nodePath: GraphicNodePathSchema.optional(), drawing: NativeGraphicDrawingSchema, geometryOnly: z.boolean().optional() }),
+  z.strictObject({ name: z.literal('character.vector-skin.create'), ...Scene, expectedRevision: TimeMsSchema,
+    characterId: z.uuid(), partId: z.uuid(), boneIds: z.array(z.uuid()).min(2).max(8) }),
+  z.strictObject({ name: z.literal('character.vector-skin.paint'), ...Scene, expectedRevision: TimeMsSchema,
+    characterId: z.uuid(), skinId: z.uuid(), stroke: VectorSkinBrushStrokeSchema }),
   z.strictObject({ name: z.literal('graphic.native.trace.plan'), ...Scene, expectedRevision: TimeMsSchema, assetId: z.uuid(),
     settings: NativeBitmapTraceOptionsSchema }),
   z.strictObject({ name: z.literal('graphic.native.trace.apply'), ...Scene, expectedRevision: TimeMsSchema, assetId: z.uuid(),

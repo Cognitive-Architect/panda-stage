@@ -387,6 +387,15 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
       }) : { contextMode: 'snapshot', sections }) });
     }
     case 'subtitle-styles': return ok(projectPage(project.subtitleStyles, target, style => style.name, style => style));
+    case 'vector-skin-anchors':
+      try {
+        const source = new CharacterVectorSkinService().brushSource(project, target.characterId, target.skinId);
+        return ok({ boneIds: source.skin.boneIds, ...projectPage(source.anchors, target, anchor => anchor.key, anchor => ({
+          ...anchor, influences: source.overrides.get(anchor.key) ?? source.overrides.get(anchor.legacyKey) ?? source.automatic(anchor.point),
+        })) });
+      } catch (error) {
+        return { ok: false, code: 'COMMAND_FAILED', message: error instanceof Error ? error.message : 'Skin anchors unavailable.' };
+      }
     case 'vector-skin-status':
       try {
         const rows = new CharacterVectorSkinService().describe(project, target);

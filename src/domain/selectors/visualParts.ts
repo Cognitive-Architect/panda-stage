@@ -214,7 +214,7 @@ export type VisualPartSource =
 /** Runtime status of one evaluated two-Bone vector skin (#1459); never persisted. */
 export interface LayerVisualPartVectorSkinStatus {
   readonly skinId: string;
-  readonly boneIds: readonly [string, string];
+  readonly boneIds: readonly string[];
   /** Anchors that received a non-empty binding. */
   readonly anchorCount: number;
   /** Every path point (anchors plus curve controls) inspected by the skin. */

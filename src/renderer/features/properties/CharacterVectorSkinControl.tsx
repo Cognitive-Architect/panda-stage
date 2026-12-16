@@ -1,3 +1,4 @@
+import { CharacterVectorSkinBrush } from './CharacterVectorSkinBrush';
 import { useEffect, useState } from 'react';
 import {
   CharacterVectorSkinService,
@@ -82,6 +83,7 @@ function CharacterVectorSkinForm(
   const [partId, setPartId] = useState<string>(eligibleParts[0]?.partId ?? '');
   const [firstBoneId, setFirstBoneId] = useState<string>(bones[0]?.id ?? '');
   const [secondBoneId, setSecondBoneId] = useState<string>(bones[1]?.id ?? '');
+  const [extraBones, setExtraBones] = useState<string[]>([]);
   const [error, setError] = useState('');
   const [rows, setRows] = useState<readonly CharacterVectorSkinStatusRow[]>([]);
   const editable = 'layer' in props ? !props.layer.locked : !props.suspended;
@@ -119,7 +121,7 @@ function CharacterVectorSkinForm(
           !activePartId || !activeFirstBoneId || !activeSecondBoneId) return;
       const next = vectorSkinService.create(state.project, character.id, {
         partId: activePartId,
-        boneIds: [activeFirstBoneId, activeSecondBoneId],
+        boneIds: [activeFirstBoneId, activeSecondBoneId, ...extraBones.filter(id => id !== activeFirstBoneId && id !== activeSecondBoneId && bones.some(bone => bone.id === id))],
       });
       mutate(next, '创建矢量蒙皮');
       setError('');
@@ -161,6 +163,11 @@ function CharacterVectorSkinForm(
           {bones.filter((bone) => bone.id !== activeFirstBoneId).map((bone) =>
             <option key={bone.id} value={bone.id}>{boneLabel(character, bone.id)}</option>)}
         </select></label>
+        {bones.filter(bone => bone.id !== activeFirstBoneId && bone.id !== activeSecondBoneId).map(bone => <label key={bone.id}>
+          <input type="checkbox" disabled={!editable || (extraBones.length >= 6 && !extraBones.includes(bone.id))}
+            checked={extraBones.includes(bone.id)} onChange={event => setExtraBones(event.target.checked
+              ? [...extraBones, bone.id] : extraBones.filter(id => id !== bone.id))} />{boneLabel(character, bone.id)}
+        </label>)}
         <Button disabled={!editable || !activePartId || !activeFirstBoneId || !activeSecondBoneId}
           onClick={createSkin}>创建蒙皮</Button>
       </div>
@@ -171,15 +178,16 @@ function CharacterVectorSkinForm(
           const row = rows.find((candidate) => candidate.skin.id === skin.id);
           return <li key={skin.id}>
             <strong>{row?.partName ?? partLabel(character, skin.partId)}</strong>
-            <span>{` · ${row?.boneNames[0] ?? boneLabel(character, skin.boneIds[0])} + ${row?.boneNames[1] ?? boneLabel(character, skin.boneIds[1])}`}</span>
+            <span>{` · ${(row?.boneNames ?? skin.boneIds.map(id => boneLabel(character, id))).join(' + ')}`}</span>
             {placed ? <span>{` · ${row ? statusText(row) : '等待求值'}`}</span> : null}
             <div className="animation-curve-fields">
               <Button variant="secondary" disabled={!editable} onClick={() => deleteSkin(skin)}>删除蒙皮</Button>
             </div>
+            <CharacterVectorSkinBrush snapshot={snapshot} character={character} skinId={skin.id} disabled={!editable} />
           </li>;
         })}
       </ul>
-      : <p>选择矢量部件与两根骨骼后创建。</p>}
+      : <p>选择矢量部件及两到八根骨骼后创建。</p>}
     {error ? <p role="alert">{error}</p> : null}
   </>;
   if (placed?.embedded) {

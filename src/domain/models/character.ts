@@ -1003,8 +1003,9 @@ function validateCharacterBoneTree(
 export const CHARACTER_VECTOR_SKIN_MAX_COUNT = 16 as const;
 /** Most hand-authored anchor weight overrides per skin. */
 export const CHARACTER_VECTOR_SKIN_MAX_ANCHOR_OVERRIDES = 512 as const;
-/** Max influences per anchor in the first LBS slice; the skin itself has exactly two Bones. */
-export const CHARACTER_VECTOR_SKIN_MAX_INFLUENCES = 2 as const;
+/** Multi-Bone bindings keep four positive influences per anchor. Legacy two-Bone bindings retain their existing result. */
+export const CHARACTER_VECTOR_SKIN_MAX_INFLUENCES = 4 as const;
+export const CHARACTER_VECTOR_SKIN_MAX_BONES = 8 as const;
 
 const CharacterVectorSkinWeightSchema = z
   .object({
@@ -1018,15 +1019,29 @@ const CharacterVectorSkinWeightSchema = z
  * (`regionIndex:contourIndex:anchorIndex`) so the persisted data never carries a
  * copy of the rest geometry.
  */
+export const CharacterVectorSkinAnchorAddressSchema = z.strictObject({
+  leafKey: z.string().min(1).max(32),
+  lane: z.string().min(1).max(256),
+  anchorIndex: z.number().int().nonnegative(),
+  laneCount: z.number().int().positive(),
+  rest: z.strictObject({ x: FiniteNumberSchema, y: FiniteNumberSchema }),
+});
+export type CharacterVectorSkinAnchorAddress = z.infer<typeof CharacterVectorSkinAnchorAddressSchema>;
+
 export const CharacterVectorSkinAnchorWeightsSchema = z
   .object({
     anchorKey: z.string().trim().min(1).max(160),
-    weights: z.array(CharacterVectorSkinWeightSchema).min(1).max(CHARACTER_VECTOR_SKIN_MAX_INFLUENCES),
+    weights: z.array(CharacterVectorSkinWeightSchema).max(CHARACTER_VECTOR_SKIN_MAX_INFLUENCES),
+    address: CharacterVectorSkinAnchorAddressSchema.optional(),
+    unbound: z.literal(true).optional(),
   })
   .strict()
   .refine(({ weights }) => new Set(weights.map(({ boneId }) => boneId)).size === weights.length,
     'Anchor overrides must not repeat a Bone.')
-  .refine(({ weights }) => {
+  .refine(({ weights, unbound, address }) => unbound === true ? weights.length === 0 && address !== undefined : weights.length > 0,
+    'Only a scoped, explicitly unbound anchor may have no influences.')
+  .refine(({ weights, unbound }) => {
+    if (unbound === true) return weights.length === 0;
     const sum = weights.reduce((total, entry) => total + entry.weight, 0);
     return Math.abs(sum - 1) <= 1e-6;
   }, 'Anchor override weights must sum to 1.');
@@ -1039,13 +1054,13 @@ export const CharacterVectorSkinSchema = z
   .object({
     id: IdSchema,
     partId: IdSchema,
-    boneIds: z.tuple([IdSchema, IdSchema]),
+    boneIds: z.array(IdSchema).min(2).max(CHARACTER_VECTOR_SKIN_MAX_BONES),
     anchorWeights: z.array(CharacterVectorSkinAnchorWeightsSchema)
       .max(CHARACTER_VECTOR_SKIN_MAX_ANCHOR_OVERRIDES)
       .optional(),
   })
   .strict()
-  .refine(({ boneIds }) => boneIds[0] !== boneIds[1], 'A vector skin requires two distinct Bones.');
+  .refine(({ boneIds }) => new Set(boneIds).size === boneIds.length, 'A vector skin requires at least two distinct Bones and no duplicate ids.');
 
 const CharacterVectorSkinsSchema = z
   .array(CharacterVectorSkinSchema)

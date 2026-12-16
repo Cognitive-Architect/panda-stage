@@ -1,3 +1,4 @@
+import { CharacterVectorSkinService } from '../../domain/services/CharacterVectorSkinService';
 import { exportNativeGraphicSvg, planEditableSvg } from '../../domain/native-graphic-svg';
 import { isNativeFlaGraphicDefinition } from '../../domain/models/animation';
 import { attachNativeGraphicPart, createBlankNativeGraphicDefinition, createNativeGraphicFromSvgPlan, nativeGraphicBoolean, setNativeGraphicDrawing } from '../../domain/services/NativeGraphicDefinitionService';
@@ -592,6 +593,19 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         const result = setNativeGraphicDrawing(project, command);
         return { project: result.project, value: { animationId: result.animationId, frameOrdinal: result.authoredFrameOrdinal, nodePath: result.nodePath } };
       }, '绘制原生轮廓');
+      return outcome(current.revision, { command: command.name, ...changed.value });
+    }
+    if (command.name === 'character.vector-skin.create' || command.name === 'character.vector-skin.paint') {
+      const service = new CharacterVectorSkinService();
+      const changed = editorProjectStore.editProjectWithResult(project => {
+        if (command.name === 'character.vector-skin.create') {
+          const next = service.create(project, command.characterId, command);
+          const skin = service.list(next, command.characterId).find(row => row.partId === command.partId);
+          return { project: next, value: { skinId: skin?.id, changedAnchors: 0 } };
+        }
+        const result = service.paint(project, command.characterId, command.skinId, command.stroke);
+        return { project: result.project, value: { skinId: command.skinId, changedAnchors: result.changedAnchors } };
+      }, '修改矢量蒙皮权重');
       return outcome(current.revision, { command: command.name, ...changed.value });
     }
     if (command.name === 'graphic.native.svg.inspect' || command.name === 'graphic.native.svg.import') {
