@@ -1337,14 +1337,22 @@ export class ExportService {
         resolvedOutputPath,
       );
       this.throwIfCancelled(active);
-      // The hidden-window handshake and creation of job-private staging do
-      // not depend on one another. Drain both before any cleanup or renderer
-      // release, even when one side fails or the request is cancelled.
+      // A fully encoded track can finish without a Chromium window. Only
+      // defer its launch when a local marker makes that path plausible; the
+      // normal fresh export preserves parallel renderer/staging startup.
+      const marker = this.visualIntermediate?.active && !this.renderer.directTargetOutput &&
+        process.env.PANDA_STAGE_O1_MEASURE_TRANSPORT !== '1' &&
+        input.candidate.dirtyAtCapture === false && 'audio' in settings && settings.audio &&
+        project.shots.some(shot => shot.audioClips.length > 0)
+        ? await lstat(path.join(this.visualIntermediate.checkpointDirectory, 'silent.json')).catch(() => undefined)
+        : undefined;
+      const deferRenderer = Boolean(marker?.isFile() && !marker.isSymbolicLink());
+      // Drain both startup operations before cleanup on failure or cancellation.
       const [hidden, staging] = await Promise.allSettled([
-        (async () => { await this.renderer.prepareJob?.('formal'); })(),
+        (async () => { if (!deferRenderer) await this.renderer.prepareJob?.('formal'); })(),
         (async () => this.fileSystem.createJobDirectory(active.jobId))(),
       ]);
-      rendererPrepared = hidden.status === 'fulfilled';
+      rendererPrepared = !deferRenderer && hidden.status === 'fulfilled';
       if (staging.status === 'fulfilled') {
         jobDirectory = staging.value;
         record.outputDirectory = jobDirectory;
@@ -1456,6 +1464,15 @@ export class ExportService {
         }
       }
       this.throwIfCancelled(active);
+      if (!restoredVideo && !rendererPrepared) {
+        await this.renderer.prepareJob?.('formal');
+        rendererPrepared = true;
+        this.throwIfCancelled(active);
+        if (checkpointPath !== this.renderer.visualCacheIdentity) {
+          checkpoint = await openCheckpoint();
+          visualReuse = createVisualReuse();
+        }
+      }
       if (!restoredVideo && (useRawVideo || (exportScope && !gif && adapter.encodePngStream))) {
         const inlet = new PassThrough({ highWaterMark: 64 * 1024 });
         pipe = inlet;
@@ -1610,7 +1627,7 @@ export class ExportService {
       // No remaining branch can restart capture. A short observation can
       // now lease the same renderer while the independent media work settles.
       const encodedToRetain = getEncodedCheckpoint();
-      this.renderer.releaseJob?.(active.jobId);
+      if (rendererPrepared) this.renderer.releaseJob?.(active.jobId);
       rendererPrepared = false;
       active.frameRendererReleased = true;
       this.notifyRendererAvailable();

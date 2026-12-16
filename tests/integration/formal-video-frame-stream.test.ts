@@ -204,8 +204,10 @@ it('resumes accepted pixels after a failed formal video, redraws a damaged entry
       outputIntent: { targetPath, overwriteApproved: false },
     } } as unknown as FrozenExportInput);
     let captures: number[] = [];
+    let windowStarts = 0;
     const makeService = (abortAt?: number, driver = 'driver-a', checkpoint = true) => {
       const renderer: FrameRenderer = {
+        prepareJob: async () => { windowStarts++; },
         loadProbe: async () => { throw new Error('Expected formal render'); },
         loadFormal: async ({ jobId }) => ({ jobId, acknowledged: true }),
         renderFrame: async request => {
@@ -257,10 +259,12 @@ it('resumes accepted pixels after a failed formal video, redraws a damaged entry
     await expect(readFile(muxFailed)).rejects.toMatchObject({ code: 'ENOENT' });
     adapter.muxAudioMix = originalMux;
     captures = [];
+    windowStarts = 0;
     const trackResume = path.join(root, 'track-resumed.mp4');
     const withTrack = await makeService(undefined, 'driver-c').startFormalExport(input(trackResume, 6), async () => {}).completion;
     expect(withTrack).toMatchObject({ render: { reusedEncodedVideo: true, totalBytes: 0 } });
     expect(captures).toEqual([]);
+    expect(windowStarts).toBe(0);
     expect(await decoded(trackResume)).toEqual(await decoded(baseline));
 
     const track = path.join(checkpointDirectory, 'silent.track');
