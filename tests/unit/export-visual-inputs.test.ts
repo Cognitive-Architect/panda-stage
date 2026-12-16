@@ -5,6 +5,8 @@ import path from 'node:path';
 import { expect, it } from 'vitest';
 import { ProjectSchema } from '../../src/domain';
 import type { FrozenExportInput } from '../../src/main/services/ExportPreparationService';
+import { cacheOwner } from '../../src/main/services/export-cache-budget';
+import { openEditionCheckpoint, soundtrackKey } from '../../src/main/services/export-edition-checkpoint';
 import { openExportFrameCheckpoint } from '../../src/main/services/export-frame-checkpoint';
 import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
 import { configureFormalOutput, DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../src/shared/export-output-profile';
@@ -36,9 +38,10 @@ it('isolates picture from music while tracking character art, speech, captions a
     const input = { media, candidate: { project, projectId: project.id, projectRoot: root, cameraMode: 'static',
       mediaManifest, dirtyAtCapture: false, renderSettings: configureFormalOutput(DEFAULT_EXPORT_OUTPUT_CONFIGURATION, 'mp4'),
     } } as unknown as FrozenExportInput;
-    const open = async (data = input, renderer = 'a') => (await openExportFrameCheckpoint(
+    const picture = (data = input, renderer = 'a') => openExportFrameCheckpoint(
       path.join(root, 'frames'), renderer, data, data.candidate.project.shots, 'rgba', true,
-    ))?.encodedVideo('software');
+    );
+    const open = async (data = input, renderer = 'a') => (await picture(data, renderer))?.encodedVideo('software');
     const signal = new AbortController().signal;
     const track = path.join(root, 'source');
     await writeFile(track, 'verified track');
@@ -63,6 +66,28 @@ it('isolates picture from music while tracking character art, speech, captions a
     expect(await (await open(nextEpisode))?.restore(miss(), signal)).toBe(true);
     nextEpisode.candidate.projectId = input.candidate.projectId;
     expect(await open(nextEpisode)).toBeUndefined();
+    // A new recording must never pick up either the old mix or a complete
+    // delivery. For the same timing and silence cues the silent track is valid.
+    const edition = async (data: FrozenExportInput) => {
+      const mix = soundtrackKey({ durationMs: 1000, clips: data.candidate.project.shots[0]!.audioClips.map(take => ({
+        clipId: take.id, assetId: take.assetId, role: take.role, sourcePath: take.name,
+        startMs: take.startMs, endMs: take.endMs, sourceOffsetMs: take.offsetMs, volume: take.volume,
+      })) }, data.candidate.mediaManifest, 'software');
+      expect(mix).toBeDefined();
+      return (await openEditionCheckpoint(root, (await picture(data))!.attemptIdentity, mix!, cacheOwner(root, project.id), true))!;
+    };
+    const master = await edition(input);
+    await master.retain(track, signal);
+    expect(await master.restore(miss(), signal)).toBe(true);
+    const redub = structuredClone(input);
+    const replacement = Buffer.from('new voice');
+    redub.media.find(item => item.assetId === voice)!.bytes = replacement;
+    redub.candidate.mediaManifest.find(item => item.assetId === voice)!.sha256 =
+      createHash('sha256').update(replacement).digest('hex');
+    const dubbed = await edition(redub);
+    expect(await dubbed.restore(miss(), signal)).toBe(false);
+    expect(await dubbed.restoreSoundtrack(miss(), signal)).toBe(false);
+    expect(await (await open(redub))?.restore(miss(), signal)).toBe(true);
     const changes: Array<(data: FrozenExportInput) => void> = [
       ({ candidate: c }) => { c.project.shots[0]!.dialogues[0]!.text = '改台词'; },
       ({ candidate: c }) => { c.project.subtitleStyles[0]!.fontSize++; },
@@ -70,7 +95,6 @@ it('isolates picture from music while tracking character art, speech, captions a
       ({ candidate: c }) => { c.project.shots[0]!.audioClips[0]!.offsetMs++; },
       ({ candidate: c }) => { c.project.characters[0]!.defaultScale = 1.2; },
       ({ candidate: c }) => { c.mediaManifest.find(item => item.assetId === IDS.assetChar)!.sha256 = 'c'.repeat(64); },
-      ({ candidate: c }) => { c.mediaManifest.find(item => item.assetId === voice)!.sha256 = 'd'.repeat(64); },
       ({ candidate: c }) => { c.dialogueSilence = { [voice]: { sha256: 'e'.repeat(64), intervals: [[0, 200]] } }; },
     ];
     for (const change of changes) {
