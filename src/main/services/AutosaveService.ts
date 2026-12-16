@@ -3,11 +3,13 @@ import path from 'node:path';
 import {
   ProjectSchema,
   reconcileFlaGraphicLayerOverrides,
+  tryParseProjectShotEdit,
   type Project,
 } from '../../domain';
 import {
   AUTOSAVE_INTERVAL_MS,
   type AutosaveTrackRequest,
+  type AutosaveShotUpdateRequest,
   type RecoveryCandidate,
   type RecoveryError,
 } from '../../shared/recovery-api';
@@ -46,6 +48,7 @@ interface AutosaveSession {
   savedProject: Project;
   openInstanceId: number | null;
   savedRevision: number;
+  updateToken: string;
   dirty: boolean;
   revision: number;
   lastSavedRevision: number;
@@ -102,6 +105,7 @@ export class AutosaveService {
       savedProject: request.project,
       openInstanceId: request.openInstanceId ?? null,
       savedRevision: request.revision,
+      updateToken: randomUUID(),
       dirty: request.dirty,
       revision: request.revision,
       lastSavedRevision: request.dirty
@@ -217,7 +221,7 @@ export class AutosaveService {
     }
   }
 
-  update(rawRequest: AutosaveTrackRequest): void {
+  update(rawRequest: AutosaveTrackRequest): string {
     const request = this.parseRequest(rawRequest);
     const projectRoot = path.resolve(request.projectRoot);
     const session = this.sessions.get(projectRoot);
@@ -225,6 +229,36 @@ export class AutosaveService {
       throw new Error(`Autosave session is not tracked: ${projectRoot}`);
     }
     this.applyUpdate(session, request);
+    return session.updateToken;
+  }
+
+  updateShots(request: AutosaveShotUpdateRequest): string {
+    const projectRoot = path.resolve(request.projectRoot);
+    const session = this.sessions.get(projectRoot);
+    const stale = () => new RecoveryServiceError(
+      'RECOVERY_CONTEXT_CHANGED', projectRoot, 'The autosave baseline changed; send the current full snapshot.',
+    );
+    if (!session || session.discarding || session.project.id !== request.projectId ||
+        session.openInstanceId !== request.openInstanceId ||
+        session.updateToken !== request.baseToken || session.revision !== request.baseRevision ||
+        request.revision <= request.baseRevision) {
+      throw stale();
+    }
+
+    const shots = [...session.project.shots];
+    const replaced = new Set<number>();
+    for (const { index, shot } of request.replacements) {
+      if (replaced.has(index) || shots[index]?.id !== shot.id) throw stale();
+      replaced.add(index);
+      shots[index] = shot;
+    }
+    const project = tryParseProjectShotEdit(session.project, {
+      ...session.project, shots, updatedAt: request.updatedAt,
+    });
+    if (!project) throw stale();
+
+    this.applyUpdate(session, { ...request, project });
+    return session.updateToken;
   }
 
   async tick(rawProjectRoot: string): Promise<void> {
@@ -240,8 +274,8 @@ export class AutosaveService {
         if (!current || !current.dirty || current.discarding) return;
         if (current.revision <= current.lastSavedRevision) return;
         const revision = current.revision;
-        // The session replaces the validated Project reference on each update;
-        // RecoveryService owns its parsed write copy before its first await.
+        // Main validates each update before replacing its immutable Project.
+        // A write retains this exact snapshot even while a newer edit arrives.
         const project = current.project;
         const previousSessionFiles = new Set(current.sessionWrittenFileNames);
         if (typeof this.recoveryService.writeSessionRecovery === 'function') {
@@ -475,6 +509,7 @@ export class AutosaveService {
       );
       return;
     }
+    session.updateToken = randomUUID();
     session.project = project;
     session.savedProject = project;
     session.savedRevision = revision;
@@ -496,6 +531,7 @@ export class AutosaveService {
         !projectsEqual(session.project, failedProject)) {
       throw new Error('The Project changed after the failed save; its autosave snapshot cannot be restored.');
     }
+    session.updateToken = randomUUID();
     session.project = request.project;
     session.revision = request.revision;
     session.dirty = request.dirty;
@@ -557,6 +593,7 @@ export class AutosaveService {
       this.tryConsumeRestoreReceipt(session, request);
     }
     const wasDirty = session.dirty;
+    session.updateToken = randomUUID();
     session.project = request.project;
     session.dirty = request.dirty;
     session.revision = request.revision;

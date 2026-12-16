@@ -62,6 +62,7 @@ export const IPC_CHANNELS = Object.freeze({
   RECENT_PROJECTS_RELOCATE: 'recent-projects:relocate',
   AUTOSAVE_TRACK: 'autosave:track',
   AUTOSAVE_UPDATE: 'autosave:update',
+  AUTOSAVE_UPDATE_SHOTS: 'autosave:update-shots',
   AUTOSAVE_STOP: 'autosave:stop',
   AUTOSAVE_ERROR: 'autosave:error',
   NATIVE_CLOSE_SYNC_REQUEST: 'native-close:sync-request',

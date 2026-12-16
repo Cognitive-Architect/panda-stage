@@ -175,6 +175,7 @@ const pandaStageApi = {
   autosave: {
     track: invokeContract(recoveryInvoke.autosaveTrack),
     update: invokeContract(recoveryInvoke.autosaveUpdate),
+    updateShots: invokeContract(recoveryInvoke.autosaveUpdateShots),
     stop: (projectRoot: string) => invokeContract(recoveryInvoke.autosaveStop)({ projectRoot }),
     onError: (callback: (error: RecoveryError) => void): Unsubscribe =>
       subscribeStrict(IPC_CHANNELS.AUTOSAVE_ERROR, AutosaveErrorEventSchema.parse, callback),

@@ -17,6 +17,7 @@ import {
   type RecoveryErrorCode,
 } from '../../shared/recovery-api';
 import { RecoveryFileSystemService } from './RecoveryFileSystemService';
+import { RecoverySnapshotEncoder } from './recovery-snapshot-encoder';
 
 const RECOVERY_FILE_PATTERN =
   /^(?<projectId>[0-9a-f-]{36})\.(?<savedAtMs>\d+)\.recovery\.json$/iu;
@@ -76,6 +77,7 @@ export class RecoveryServiceError extends Error {
 export class RecoveryService {
   private readonly fileSystem: RecoveryFileSystemService;
   private readonly nowMs: () => number;
+  private readonly sessionEncoder = new RecoverySnapshotEncoder();
 
   constructor(options: RecoveryServiceOptions = {}) {
     this.fileSystem = options.fileSystem ?? new RecoveryFileSystemService();
@@ -132,13 +134,14 @@ export class RecoveryService {
     }
   }
 
+  /** Internal writer for a validated immutable snapshot owned by Main's AutosaveService.
+   * Raw callers must use writeRecovery; recovery reads still fully validate. */
   async writeSessionRecovery(
     rawProjectRoot: string,
-    rawProject: Project,
+    project: Project,
     ownedFileNames: ReadonlySet<string>,
   ): Promise<SessionRecoveryWriteResult> {
     const projectRoot = path.resolve(rawProjectRoot);
-    const project = ProjectSchema.parse(rawProject);
     const savedAtMs = Math.trunc(this.nowMs());
     const fileName = this.fileName(project.id, savedAtMs);
 
@@ -146,20 +149,19 @@ export class RecoveryService {
     try {
       const baseFormalModifiedAtMs =
         await this.fileSystem.projectModifiedAtMs(projectRoot);
-      // The owned Project was parsed once before the first await. Headers
-      // are validated separately; the on-disk/read contracts are unchanged.
+      // Preserve the self-contained on-disk contract while encoding only
+      // changed JSON fragments of the validated immutable Project.
       const header = RecoveryEnvelopeHeaderSchema.parse({
         schemaVersion: RECOVERY_SCHEMA_VERSION,
         projectId: project.id,
         savedAtMs,
         baseFormalModifiedAtMs,
       });
-      const envelope = { ...header, project };
       const recoveryFilePath =
         await this.fileSystem.writeRecoveryAtomically(
           projectRoot,
           fileName,
-          `${JSON.stringify(envelope, null, 2)}\n`,
+          this.sessionEncoder.encode(header, project),
         );
       candidate = { ...RecoveryCandidateHeaderSchema.parse({
         projectRoot,

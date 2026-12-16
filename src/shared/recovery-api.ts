@@ -1,5 +1,6 @@
 import { z } from 'zod';
-import { ProjectSchema } from '../domain';
+import { ProjectSchema, ShotSchema } from '../domain';
+import { IsoDateTimeSchema } from '../domain/models/common';
 
 const FileSystemPathSchema = z.string().trim().min(1).max(32_767);
 const RevisionSchema = z.number().int().nonnegative();
@@ -67,6 +68,23 @@ export const AutosaveTrackRequestSchema = z
   .strict();
 
 export const AutosaveUpdateRequestSchema = AutosaveTrackRequestSchema;
+export const AUTOSAVE_MAX_SHOT_REPLACEMENTS = 32;
+export const AutosaveShotUpdateRequestSchema = z.strictObject({
+  projectRoot: FileSystemPathSchema,
+  projectId: z.uuid(),
+  openInstanceId: z.number().int().positive(),
+  // Main issues a new token on each accepted staging update, including full
+  // updates. The token distinguishes same-revision changes to save baselines.
+  baseToken: z.uuid(),
+  baseRevision: RevisionSchema,
+  revision: RevisionSchema,
+  dirty: z.boolean(),
+  updatedAt: IsoDateTimeSchema,
+  replacements: z.array(z.strictObject({
+    index: z.number().int().nonnegative(),
+    shot: ShotSchema,
+  })).max(AUTOSAVE_MAX_SHOT_REPLACEMENTS),
+});
 
 export const AutosaveStopRequestSchema = z
   .object({
@@ -95,6 +113,11 @@ export const RecoveryErrorSchema = z
 export const RecoveryAcknowledgeResponseSchema = z.discriminatedUnion('ok', [
   z.object({ ok: z.literal(true) }).strict(),
   z.object({ ok: z.literal(false), error: RecoveryErrorSchema }).strict(),
+]);
+
+export const AutosaveUpdateResponseSchema = z.discriminatedUnion('ok', [
+  z.strictObject({ ok: z.literal(true), updateToken: z.uuid().optional() }),
+  z.strictObject({ ok: z.literal(false), error: RecoveryErrorSchema }),
 ]);
 
 export const RecoveryDetectResponseSchema = z.discriminatedUnion('ok', [
@@ -148,6 +171,8 @@ export type AutosaveTrackRequest = z.infer<
 export type AutosaveUpdateRequest = z.infer<
   typeof AutosaveUpdateRequestSchema
 >;
+export type AutosaveShotUpdateRequest = z.infer<typeof AutosaveShotUpdateRequestSchema>;
+export type AutosaveUpdateResponse = z.infer<typeof AutosaveUpdateResponseSchema>;
 export type RecoveryError = z.infer<typeof RecoveryErrorSchema>;
 export type RecoveryAcknowledgeResponse = z.infer<
   typeof RecoveryAcknowledgeResponseSchema

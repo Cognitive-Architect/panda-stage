@@ -111,6 +111,7 @@ export interface PandaStageBridge {
   readonly autosave: {
     track(request: AutosaveTrackRequest): Promise<ContractResponse<typeof recoveryInvoke.autosaveTrack>>;
     update(request: AutosaveUpdateRequest): Promise<ContractResponse<typeof recoveryInvoke.autosaveUpdate>>;
+    updateShots: ContractInvoke<typeof recoveryInvoke.autosaveUpdateShots>;
     stop(projectRoot: string): Promise<ContractResponse<typeof recoveryInvoke.autosaveStop>>;
     onError(callback: (error: RecoveryError) => void): Unsubscribe;
   };
