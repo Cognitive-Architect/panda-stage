@@ -1623,8 +1623,8 @@ export class ExportService {
           adapter.inspectIndependentMp4 && adapter.joinIndependentMp4Segments) {
         const encoder = encoderIdentity ?? await adapter.getResumeEncoderIdentity().catch(() => undefined);
         const rendererPath = this.renderer.visualCacheIdentity;
-        const plan = encoder ? planIndependentMp4Segments(input, frameSchedule(), record.totalFrames,
-          JSON.stringify([this.visualIntermediate.rendererIdentity, rendererPath]), encoder, shotPayload) : undefined;
+        const plan = encoder ? await planIndependentMp4Segments(input, frameSchedule(), record.totalFrames,
+          JSON.stringify([this.visualIntermediate.rendererIdentity, rendererPath]), encoder, shotPayload, shots, signal) : undefined;
         if (plan) {
           const ordinaryAttempt = rgbaAttemptId;
           if (shotPayload !== 'rgba') rgbaAttemptId = undefined;

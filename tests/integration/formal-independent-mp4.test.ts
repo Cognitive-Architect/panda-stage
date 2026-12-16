@@ -138,8 +138,14 @@ it('joins verified independent GOPs, rerenders only the edited interval and reco
     expect(relinked.captures).toEqual(Array.from({ length: 48 }, (_, index) => index + 48));
     expect(await decoded(relinked.outputPath)).toEqual(firstPixels);
 
+    const undo = await deliver('undo-relink', edited);
+    expect(undo.captures).toEqual([]);
+    expect(await decoded(undo.outputPath)).toEqual(revisedPixels);
+
     rejectedJoin = true;
-    const fallback = await deliver('safe-fallback', edited);
+    const moved = structuredClone(edited);
+    moved.shots[1]!.layers[1]!.x += 20;
+    const fallback = await deliver('safe-fallback', moved);
     expect(fallback.result.render).not.toHaveProperty('encodedSegmentsReused');
     expect(fallback.result.exportStats).toMatchObject({ fallbacks: ['segments'], discardedCaptures: 48,
       encodedReuseFrames: 0, encoderInputFrames: 108 });

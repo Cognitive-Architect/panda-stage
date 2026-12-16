@@ -30,27 +30,44 @@ async function stageTrack(source: string, destination: string) {
 export class EncodedExportCheckpoint {
   constructor(private readonly directory: string, private readonly identity: string, private readonly byteLimit = limit) {}
 
-  async restore(destination: string, signal: AbortSignal): Promise<boolean> {
-    const video = path.join(this.directory, 'silent.track');
-    const marker = path.join(this.directory, 'silent.json');
-    let ownsDestination = false;
+  /** Read-only hint for planning. Never authorizes publishing a track. */
+  static async inspect(directory: string, byteLimit = limit) {
+    const video = path.join(directory, 'silent.track');
+    const marker = path.join(directory, 'silent.json');
     try {
+      const dir = await lstat(directory);
+      if (!dir.isDirectory() || dir.isSymbolicLink()) return;
       const record = await lstat(marker);
       if (!record.isFile() || record.isSymbolicLink() || record.size > 512 ||
-          Date.now() - record.mtimeMs > ttlMs) return false;
+          Date.now() - record.mtimeMs > ttlMs) return;
       const fd = await open(marker, 'r');
       let parsed: { key?: unknown; digest?: unknown; size?: unknown };
       try {
         const opened = await fd.stat();
-        if (!opened.isFile() || opened.dev !== record.dev || opened.ino !== record.ino || opened.size !== record.size) return false;
+        if (!opened.isFile() || opened.dev !== record.dev || opened.ino !== record.ino || opened.size !== record.size) return;
         const bytes = Buffer.alloc(record.size);
-        if ((await fd.read(bytes, 0, bytes.length, 0)).bytesRead !== bytes.length) return false;
+        if ((await fd.read(bytes, 0, bytes.length, 0)).bytesRead !== bytes.length) return;
         parsed = JSON.parse(bytes.toString('utf8'));
       } finally { await fd.close(); }
-      if (parsed.key !== this.identity || typeof parsed.digest !== 'string' || !validDigest.test(parsed.digest) ||
-          typeof parsed.size !== 'number' || parsed.size <= 0 || parsed.size > this.byteLimit) return false;
+      if (typeof parsed.key !== 'string' || typeof parsed.digest !== 'string' || !validDigest.test(parsed.digest) ||
+          typeof parsed.size !== 'number' || parsed.size <= 0 || parsed.size > byteLimit) return;
       const original = await lstat(video);
-      if (!original.isFile() || original.isSymbolicLink() || original.size !== parsed.size) return false;
+      if (!original.isFile() || original.isSymbolicLink() || original.size !== parsed.size) return;
+      return { key: parsed.key, digest: parsed.digest, size: parsed.size, original, modified: record.mtimeMs };
+    } catch { return; }
+  }
+
+  async available() {
+    return (await EncodedExportCheckpoint.inspect(this.directory, this.byteLimit))?.key === this.identity;
+  }
+
+  async restore(destination: string, signal: AbortSignal): Promise<boolean> {
+    const video = path.join(this.directory, 'silent.track');
+    let ownsDestination = false;
+    try {
+      const parsed = await EncodedExportCheckpoint.inspect(this.directory, this.byteLimit);
+      if (!parsed || parsed.key !== this.identity) return false;
+      const { original } = parsed;
       signal.throwIfAborted();
       const mode = await stageTrack(video, destination);
       ownsDestination = true;

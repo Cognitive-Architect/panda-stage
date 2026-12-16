@@ -13,6 +13,19 @@ const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(va
  * verified each media digest. A mixed soundtrack never bypasses that step. */
 export function frozenVisualInputs(input: FrozenExportInput, shots: Project['shots']) {
   const { candidate, media } = input;
+  const visual = visualManifest(candidate, shots);
+  if (visual.reason) return visual;
+  const images = media.filter(item => item.kind === 'image');
+  if (new Set(images.map(item => item.assetId)).size !== visual.images.size || media.some(item => item.kind === 'video') ||
+      images.some(item => visual.images.get(item.assetId)?.[0] !== item.mimeType || !isFrozenStill(item))) {
+    return { reason: 'unverified-still' } as const;
+  }
+  return visual;
+}
+
+/** Metadata alone suffices for an estimate. Formal restoration always goes
+ * through frozenVisualInputs and verifies the actual media and cached bytes. */
+export function visualManifest(candidate: FrozenExportInput['candidate'], shots: Project['shots']) {
   const { project } = candidate;
   if (candidate.dirtyAtCapture !== false || !candidate.projectRoot || candidate.projectId !== project.id ||
       !Array.isArray(candidate.mediaManifest) || !shots.length) return { reason: 'snapshot-ineligible' } as const;
@@ -23,27 +36,28 @@ export function frozenVisualInputs(input: FrozenExportInput, shots: Project['sho
 
   const manifest = new Map(candidate.mediaManifest.map(item => [item.assetId, item]));
   const images = new Map<string, [string, string]>();
-  for (const frozen of media) {
-    if (frozen.kind === 'audio') continue;
-    const item = manifest.get(frozen.assetId);
-    if (item?.kind !== 'image' || item.mimeType !== frozen.mimeType ||
-        !/^[0-9a-f]{64}$/u.test(item.sha256) || !isFrozenStill(frozen)) return { reason: 'unverified-still' } as const;
+  for (const item of manifest.values()) {
+    if (item.kind === 'audio') continue;
+    if (item.kind !== 'image' || !['image/png', 'image/jpeg'].includes(item.mimeType) ||
+        !/^[0-9a-f]{64}$/u.test(item.sha256)) return { reason: 'unverified-still' } as const;
     images.set(item.assetId, [item.mimeType, item.sha256]);
   }
   if (shots.some(shot => shot.layers.some(layer => layer.source.kind === 'asset' && !images.has(layer.source.assetId)))) {
     return { reason: 'unverified-still' } as const;
   }
 
-  const { shots: allShots, assets, ...catalog } = project;
+  const { assets, ...catalog } = project;
+  Reflect.deleteProperty(catalog, 'shots');
   Reflect.deleteProperty(catalog, 'updatedAt');
+  Reflect.deleteProperty(catalog, 'name');
   // Voice timing, silence analysis and the voice asset can affect lips,
   // head motion and subtitles. BGM and independent SFX only affect the mix.
   const voices = new Set<string>();
-  const visualShots = allShots.map(shot => {
+  const visualShots = shots.map(shot => {
     const referenced = new Set(shot.dialogues.map(line => line.audioClipId));
     const audioClips = shot.audioClips.filter(clip => clip.role === 'dialogue' || referenced.has(clip.id));
     for (const clip of audioClips) voices.add(clip.assetId);
-    return { ...shot, audioClips };
+    return { ...shot, name: '', layers: shot.layers.map(layer => ({ ...layer, name: '', locked: false })), audioClips };
   });
   const hasDialogue = shots.some(shot => shot.dialogues.length > 0);
   const common = digest([
@@ -53,6 +67,6 @@ export function frozenVisualInputs(input: FrozenExportInput, shots: Project['sho
     [...images].sort(([a], [b]) => a.localeCompare(b)),
     [...voices].sort().map(id => [id, manifest.get(id)?.sha256]),
   ]);
-  return { common, visualShots, complex: hasDialogue || shots.some(shot =>
+  return { common, visualShots, images, fontSession, complex: hasDialogue || shots.some(shot =>
     shot.layers.some(layer => layer.source.kind !== 'asset')) };
 }
