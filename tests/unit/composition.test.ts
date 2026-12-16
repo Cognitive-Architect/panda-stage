@@ -46,6 +46,30 @@ it('keeps the original draw order, keyframe time, sound and linked parent when s
   expect(composite.render.y + composite.parts[0]!.render.y).toBeCloseTo(staticAsset.render.y + staticAsset.parts[0]!.render.y);
 });
 
+it('restores inner markers and linked effects without widening the adjustment to the outside stage', async () => {
+  const { followEffectCues, setEffectMarker } = await import('../../src/domain/services/EffectCueService');
+  const { setAdjustmentLayer } = await import('../../src/domain/services/AdjustmentLayerService');
+  const raw = buildProject();
+  const fixture = sealComposition(raw, IDS.shot, { name: '封装效果', layerIds: [IDS.layerAsset] });
+  const insideId = fixture.definition.content.id;
+  const marker = { id: randomUUID(), name: '落点', timeMs: 250 };
+  const effect = saveCompositionContent(fixture.project, fixture.definition.id, { ...fixture.definition.content,
+    timelineMarkers: [marker], effectCues: [{ id: randomUUID(), name: '联动', driver: { kind: 'marker', id: marker.id },
+      lastDriverMs: 250, layerIds: [IDS.layerAsset], eventIds: [], audioClipIds: [] }] });
+  const adjusted = setAdjustmentLayer(effect, insideId, { adjustment: { enabled: true, scope: { kind: 'below' } } });
+  const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(adjusted.project)));
+  const flat = unwrapCompositionInstance(reopened, IDS.shot, fixture.instance.id).project;
+  expect(flat.shots[0]?.timelineMarkers).toEqual([marker]);
+  expect(flat.shots[0]?.effectCues?.[0]).toMatchObject({ driver: { kind: 'marker', id: marker.id },
+    layerIds: [IDS.layerAsset] });
+  expect(flat.shots[0]?.layers.find(layer => layer.id === adjusted.layer.id)?.adjustment?.scope)
+    .toEqual({ kind: 'below', layerIds: [IDS.layerAsset] });
+  const moved = setEffectMarker(flat, IDS.shot, { ...marker, timeMs: 500 });
+  expect(followEffectCues(flat, moved.project).shots[0]?.effectCues?.[0]?.lastDriverMs).toBe(500);
+  const conflicting = ProjectSchema.parse({ ...reopened, shots: reopened.shots.map(shot => ({ ...shot, timelineMarkers: [{ ...marker, timeMs: 400 }] })) });
+  expect(planCompositionUnwrap(conflicting, IDS.shot, fixture.instance.id).blockers).toEqual([expect.stringContaining('不同修改')]);
+});
+
 it('starts with a transparent separate stage, edits the same definition through a projected Shot and undoes a seal in one step', () => {
   const base = buildProject();
   const blank = createBlankComposition(base, { name: 'Inset', width: 320, height: 240, durationMs: 1200 });

@@ -272,6 +272,26 @@ it('ships the effects graph as a native library preset and nudges one nested rev
   expect(sourceAt(editor.getSnapshot()!.project, two.layer.id).startMs).toBe(secondMs + 83);
 });
 
+it('preserves rounded Timeline endpoints in an editable delivery', () => {
+  const project = buildProject();
+  const deliver = (startMs: number, endMs: number) => copyCompositionPerformanceRange(project, IDS.shot, {
+    name: '短段', layerIds: [IDS.layerAsset], startMs, endMs,
+  });
+  for (const [start, end, first, endExclusive, durationMs] of [[42, 542, 1, 14, 542], [958, 1500, 23, 37, 583]] as const) {
+    const result = deliver(start, end);
+    expect(result).toMatchObject({ firstFrame: first, endFrameExclusive: endExclusive, durationMs });
+    const restored = ProjectSchema.parse(JSON.parse(JSON.stringify(result.project)));
+    const outer = restored.compositions?.find(item => item.id === result.compositionId);
+    const inner = restored.compositions?.find(item => item.id === result.sourceCompositionId);
+    if (!outer || !inner) throw new Error('Delivery compositions missing after reopen');
+    const timing = outer.content.layers[0]?.compositionTiming;
+    expect(sampleCompositionSource(inner.content.durationMs, project.fps, 0, timing)?.frameIndex).toBe(first);
+    const lastTime = (endExclusive - first - 1) * 1000 / project.fps;
+    expect(sampleCompositionSource(inner.content.durationMs, project.fps, lastTime, timing)?.frameIndex).toBe(endExclusive - 1);
+  }
+  expect(() => deliver(42, 83)).toThrow(/至少需要 500ms/);
+});
+
 it('keeps the source shot independent while packaging an editable baked performance time window for the next episode', () => {
   const raw = buildProject();
   const controllerId = randomUUID();

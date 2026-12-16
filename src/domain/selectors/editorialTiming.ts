@@ -34,7 +34,7 @@ export interface EditorialTimeSpan {
 export function editorialSourceTime(span: EditorialTimeSpan, timeMs: number): number {
   const elapsed = Math.max(0, Math.min(span.endMs - span.startMs, timeMs - span.startMs));
   if (span.reverse) return Math.max(span.sourceInMs, Math.min(span.sourceOutMs - 1, span.sourceOutMs - 1 - Math.round(elapsed * span.rate)));
-  return Math.max(span.sourceInMs, Math.min(span.sourceOutMs, span.sourceInMs + Math.round(elapsed * span.rate)));
+  return Math.max(span.sourceInMs, Math.min(span.sourceOutMs - 1, span.sourceInMs + Math.round(elapsed * span.rate)));
 }
 
 export function editorialTimeForSource(span: EditorialTimeSpan, sourceMs: number): number {

@@ -1,4 +1,4 @@
-import { frameTimeMs } from '../timeline/frame-grid';
+import { frameIndexForTimeMs, frameTimeMs } from '../timeline/frame-grid';
 import { CompositionPlaybackSchema, type CompositionPlayback } from '../models/compositionPlayback';
 import { sampleCompositionSource } from '../composition-source-time';
 import { multiplyAffineMatrices } from '../../shared/affine-matrix';
@@ -6,7 +6,7 @@ import { evaluateShotAtTime } from '../evaluate-shot-at-time';
 import { layerPoseMatrix } from '../layer-parent-space';
 import { resolveCharacterActionRenderTransform } from '../selectors/visualParts';
 import { effectiveCompositionContent } from './CompositionParameterService';
-import { LAYER_ANCHOR } from '../constants';
+import { LAYER_ANCHOR, SHOT_MIN_DURATION_MS } from '../constants';
 import { CompositionDefinitionSchema, type CompositionCrop } from '../models/composition';
 import { LayerSchema, type Layer } from '../models/layer';
 import { ProjectSchema, type Project } from '../models/project';
@@ -191,7 +191,8 @@ export function sealComposition(project: Project, shotId: string, selection: Sea
     dialogueAnchors: shot.dialogueAnchors?.filter(anchor => dialogues.has(anchor.dialogueId)),
     ...(shot.timelineMarkers?.length ? { timelineMarkers: shot.timelineMarkers } : {}),
     ...(insideEffectCueIds.size ? { effectCues: shot.effectCues?.filter(cue => insideEffectCueIds.has(cue.id)).map(cue =>
-      cue.sourceLayerId && !inside(cue.sourceLayerId) ? { ...cue, sourceLayerId: undefined } : cue) } : {}),
+      ({ ...cue, sourceLayerId: cue.sourceLayerId && inside(cue.sourceLayerId) ? cue.sourceLayerId : undefined,
+        anchorLayerId: cue.anchorLayerId && inside(cue.anchorLayerId) ? cue.anchorLayerId : undefined })) } : {}),
     recurringRules: shot.recurringRules?.filter(rule => inside(rule.layerId)),
     retainedBeyondDuration: retainedFor(shot.retainedBeyondDuration, inside, containsSound, false),
   });
@@ -247,11 +248,16 @@ export function copyCompositionPerformanceRange(project: Project, shotId: string
   const source = project.shots.find(item => item.id === shotId);
   if (!source || !Number.isSafeInteger(input.startMs) || !Number.isSafeInteger(input.endMs) || input.startMs < 0 ||
     input.endMs <= input.startMs || input.endMs > source.durationMs) throw new Error('请选择镜头内的交付片段。');
-  const firstFrame = Math.ceil(input.startMs * project.fps / 1_000 - 1e-9);
-  const endFrameExclusive = Math.min(Math.ceil(source.durationMs * project.fps / 1000),
-    Math.floor(input.endMs * project.fps / 1_000 + 1e-9) + 1);
+  const exactGridIndex = (timeMs: number) => {
+    const index = frameIndexForTimeMs(timeMs, project.fps);
+    return frameTimeMs(index, project.fps) === timeMs ? index : undefined;
+  };
+  const firstFrame = exactGridIndex(input.startMs) ?? Math.ceil(input.startMs * project.fps / 1_000);
+  const lastFrame = exactGridIndex(input.endMs) ?? Math.floor(input.endMs * project.fps / 1_000);
+  const endFrameExclusive = Math.min(Math.ceil(source.durationMs * project.fps / 1000), lastFrame + 1);
   if (endFrameExclusive <= firstFrame) throw new Error('交付片段至少需要一个可取样的画格。');
   const durationMs = Math.max(1, frameTimeMs(endFrameExclusive - firstFrame, project.fps));
+  if (durationMs < SHOT_MIN_DURATION_MS) throw new Error(`可编辑交付片段目前至少需要 ${SHOT_MIN_DURATION_MS}ms，请扩大选区。`);
   const copied = sealComposition(project, shotId, { ...input, name: `${input.name} · 可改来源`.slice(0, 120) }, dependencies, true);
   const wrapper = createBlankComposition(copied.project, { name: input.name, durationMs, width: copied.definition.width,
     height: copied.definition.height }, dependencies);
@@ -325,6 +331,13 @@ export function planCompositionUnwrap(project: Project, shotId: string, layerId:
     collides(shot.dialogueAnchors ?? [], source.dialogueAnchors ?? []) ||
     collides(shot.recurringRules ?? [], source.recurringRules ?? []))
     blockers.add('已有同一来源的层、事件或对白身份；现有结构不会被覆盖。');
+  if (collides(shot.effectCues ?? [], source.effectCues ?? []))
+    blockers.add('内外已有同一特效关联，不能在不改变其归属的情况下展开。');
+  const outsideMarkers = new Map(shot.timelineMarkers?.map(row => [row.id, row]));
+  if (source.timelineMarkers?.some(row => {
+    const external = outsideMarkers.get(row.id);
+    return external && (external.name !== row.name || external.timeMs !== row.timeMs);
+  })) blockers.add('同一时间标记在内外已有不同修改，请保留合成或先统一标记。');
   return { parent, shot, layer, definition, source, restoredBindings, blockers: [...blockers] };
 }
 
@@ -342,7 +355,14 @@ export function unwrapCompositionInstance(project: Project, shotId: string, laye
     parentKeys: [...shot.retainedBeyondDuration?.parentKeys ?? [], ...source.retainedBeyondDuration?.parentKeys ?? []],
     controllerKeys: [...shot.retainedBeyondDuration?.controllerKeys ?? [], ...source.retainedBeyondDuration?.controllerKeys ?? []],
   } : undefined;
-  const inside = [...source.layers].sort((a, b) => a.zIndex - b.zIndex);
+  const inside = [...source.layers].sort((a, b) => a.zIndex - b.zIndex).map(item => {
+    const scope = item.adjustment?.scope;
+    if (!item.adjustment || !scope || scope.kind === 'objects' || scope.layerIds) return item;
+    const ids = source.layers.filter(layer => layer.zIndex < item.zIndex && layer.source.kind !== 'control').map(layer => layer.id);
+    return { ...item, adjustment: { ...item.adjustment,
+      enabled: item.adjustment.enabled && ids.length > 0, scope: { ...scope, ...(ids.length ? { layerIds: ids } : {}) } } };
+  });
+  const outerMarkerIds = new Set(shot.timelineMarkers?.map(row => row.id));
   const updated = ShotSchema.parse({ ...shot,
     layers: [...shot.layers].sort((a, b) => a.zIndex - b.zIndex).flatMap(item => item.id === layerId ? inside : [item])
       .map((item, zIndex) => {
@@ -353,6 +373,9 @@ export function unwrapCompositionInstance(project: Project, shotId: string, laye
       }),
     timelineEvents: [...shot.timelineEvents, ...source.timelineEvents], audioClips: [...shot.audioClips, ...source.audioClips],
     dialogues: [...shot.dialogues, ...source.dialogues],
+    ...(shot.timelineMarkers || source.timelineMarkers ? { timelineMarkers: [...shot.timelineMarkers ?? [],
+      ...(source.timelineMarkers ?? []).filter(row => !outerMarkerIds.has(row.id))] } : {}),
+    ...(shot.effectCues || source.effectCues ? { effectCues: [...shot.effectCues ?? [], ...source.effectCues ?? []] } : {}),
     ...(shot.dialogueAnchors || source.dialogueAnchors ? { dialogueAnchors: [...shot.dialogueAnchors ?? [], ...source.dialogueAnchors ?? []] } : {}),
     ...(shot.recurringRules || source.recurringRules ? { recurringRules: [...shot.recurringRules ?? [], ...source.recurringRules ?? []] } : {}),
     ...(rawTail ? { retainedBeyondDuration: rawTail } : {}),

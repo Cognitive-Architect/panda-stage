@@ -1,3 +1,4 @@
+import { editorialSourceTime } from '../../src/domain/selectors/editorialTiming';
 import { editorialAudioForSpan } from '../../src/domain/selectors/editorialAudio';
 import { editorialClock } from '../../src/domain/selectors/editorialClock';
 import { describe, expect, it } from 'vitest';
@@ -81,4 +82,10 @@ describe('editorial occurrence clock', () => {
       rebindEditorialOccurrence(value, sequenceId!, occurrenceId!, other), original);
     expect(shots.remove(changed, IDS.shot).shots.map(row => row.id)).toEqual([other]);
   });
+});
+
+it('keeps the last slow-playback sample inside the exclusive source out point', () => {
+  const span = { startMs: 0, endMs: 8504, sourceInMs: 0, sourceOutMs: 1063, rate: 0.125, reverse: false };
+  expect(editorialSourceTime(span, 8500)).toBe(1062);
+  expect(editorialSourceTime(span, 8500)).toBeLessThan(span.sourceOutMs);
 });
