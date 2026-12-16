@@ -140,7 +140,7 @@ function performanceIntent(plan: ScriptPerformancePlan, row: PlannedPerformanceR
   if (!parsed && row.directiveId.startsWith('director:')) {
     const shot = plan.candidateProject?.shots.find(item => item.id === row.shotId);
     return snapshot([dialogueId, row.action, row.property, shot?.direction?.style, row.startMs,
-      row.endMs, ...(shot?.timelineEvents.filter(event => row.eventIds.includes(event.id)).map(({ id: _id, layerId: _layer, ...event }) => event) ?? [])]);
+      row.endMs, ...(shot?.timelineEvents.filter(event => row.eventIds.includes(event.id)).map(event => Object.fromEntries(Object.entries(event).filter(([key]) => key !== 'id' && key !== 'layerId'))) ?? [])]);
   }
   const overrides = plan.overrides.recipeBindingsByDirectiveId?.[row.directiveId];
   const bindings = parsed?.recipeBindings ? { ...overrides, ...parsed.recipeBindings } : overrides;

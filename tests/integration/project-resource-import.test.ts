@@ -2563,7 +2563,8 @@ it('publishes the same ensemble recipe operation only once and transfers effect 
   if (!selected.selection?.ok || selected.selection.status !== 'selected') throw new Error('No selected ensemble package.');
   await resources.importResources({ ...scope, sourceToken: selected.selection.sourceToken, resources: [operation.resource] });
   const reopened = (await projects.openReadOnly(destination.projectRoot)).project;
-  const imported = reopened.actionRecipes?.find(row => row.name === definition.name)!;
+  const imported = reopened.actionRecipes?.find(row => row.name === definition.name);
+  if (!imported) throw new Error('No imported ensemble recipe.');
   const effect = imported.ensemble?.steps[0];
   if (effect?.kind !== 'effect') throw new Error('No imported ensemble effect.');
   expect(effect.templateAssetId).not.toBe(source.propAssetId);

@@ -18,7 +18,11 @@ export function editorialAudioForSpan(project: Project, span: EditorialSpan) {
     if (localEnd <= localStart) return [];
     const rate = (clip.playbackRate ?? 1) * span.rate;
     const reverse = !!clip.reverse !== span.reverse;
-    const { playbackRate: _oldRate, reverse: _oldDirection, sourceEndMs, ...direct } = clip;
+    const { sourceEndMs } = clip;
+    const direct = { ...clip };
+    delete direct.playbackRate;
+    delete direct.reverse;
+    delete direct.sourceEndMs;
     return [{ ...direct, id: occurrenceId(editorialId, [], clip.id), startMs: localStart, endMs: localEnd,
       ...(rate !== 1 || reverse ? { playbackRate: rate } : {}), ...(reverse ? { reverse: true as const } : {}),
       ...(rate !== 1 || reverse || sourceEndMs !== undefined ? { sourceEndMs: sourceEndMs ??

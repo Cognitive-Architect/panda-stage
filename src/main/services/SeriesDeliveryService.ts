@@ -12,7 +12,7 @@ import type { ProjectService } from './ProjectService';
 
 const digest = (raw: string | Uint8Array) => createHash('sha256').update(raw).digest('hex');
 const windowsReserved = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/iu;
-const sanitize = (label: string) => label.normalize('NFKC').replace(/[<>:"/\\|?*\u0000-\u001f]/gu, '_').trim().replace(/[. ]+$/u, '').slice(0, 74) || '未命名';
+const sanitize = (label: string) => Array.from(label.normalize('NFKC'), character => character.charCodeAt(0) < 32 ? '_' : character).join('').replace(/[<>:"/\\|?*]/gu, '_').trim().replace(/[. ]+$/u, '').slice(0, 74) || '未命名';
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error)).slice(0, 500);
 
 export class SeriesDeliveryService {

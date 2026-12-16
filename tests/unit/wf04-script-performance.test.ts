@@ -1275,7 +1275,8 @@ it('rehearses the same voiced dialogue with contrasting real framing, blocking a
   const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(chosen.project)));
   expect(reopened.shots.filter(row => row.direction?.style.id === 'exaggerated')).toHaveLength(1);
   expect(reopened.shots.some(row => row.direction?.style.id === 'restrained')).toBe(false);
-  const takes = reopened.shotTakes?.find(row => row.shotId === broadShot.id)!;
+  const takes = reopened.shotTakes?.find(row => row.shotId === broadShot.id);
+  if (!takes) throw new Error('No saved alternate take.');
   const quietTake = takes.takes.find(row => row.name === '克制')!;
   const switched = editShotTake(reopened, broadShot.id, { kind: 'switch', takeId: quietTake.id });
   expect(switched.shots.find(row => row.id === broadShot.id)?.direction?.style.id).toBe('restrained');

@@ -21,7 +21,7 @@ const list = (value: unknown): unknown[] => Array.isArray(value) ? value : [];
 const label = (value: unknown, fallback: string) => typeof value === 'string' && value.trim() ? value.trim().slice(0, 160) : fallback;
 const schema = (node: Json) => typeof node.OTIO_SCHEMA === 'string' ? node.OTIO_SCHEMA.split('.')[0] : '';
 const meta = (node: Json) => object(object(node.metadata).PandaStage);
-const cleanCode = (value: unknown) => String(value ?? '').replace(/[\u0000-\u001f]/gu, '').slice(0, 4096);
+const cleanCode = (value: unknown) => Array.from(String(value ?? '')).filter(character => character.charCodeAt(0) >= 32).join('').slice(0, 4096);
 const rational = (timeMs: number, rate: number): Json => ({ OTIO_SCHEMA: 'RationalTime.1', rate, value: timeMs * rate / 1000 });
 const timeRange = (start: number, duration: number, rate: number): Json =>
   ({ OTIO_SCHEMA: 'TimeRange.1', start_time: rational(start, rate), duration: rational(duration, rate) });
