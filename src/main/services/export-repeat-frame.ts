@@ -9,7 +9,7 @@ import type { FrozenExportInput } from './ExportPreparationService';
  * before dropping the clocks that chose those parts. Asset IDs stand in for
  * that job's immutable image URLs. */
 export function prepareRepeatFrame(candidate: FrozenExportInput['candidate'], shot: Shot,
-  images: Readonly<Record<string, string>>) {
+  images: Readonly<Record<string, string>>, fontEnvironment?: string) {
   const { project } = candidate;
   if (shot.sharedSceneLink || shot.layers.some(layer => {
     if (layer.pinWarp || layer.visualEffects) return true;
@@ -35,7 +35,9 @@ export function prepareRepeatFrame(candidate: FrozenExportInput['candidate'], sh
     const layers = model.layers.map(layer => ({
       ...layer, animationTimeMs: undefined, talkingAnimationElapsedMs: undefined,
     }));
-    const key = 'local:pose:' + createHash('sha256').update(JSON.stringify([shot.id, camera, layers, captions])).digest('hex');
+    const key = 'local:pose:' + createHash('sha256').update(JSON.stringify([
+      shot.id, camera, layers, captions, captions.length ? fontEnvironment : null,
+    ])).digest('hex');
     last = { time, key };
     return key;
   };

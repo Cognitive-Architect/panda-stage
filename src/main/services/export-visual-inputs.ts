@@ -3,17 +3,15 @@ import type { Project } from '../../domain/models';
 import type { FrozenExportInput } from './ExportPreparationService';
 import { isFrozenStill } from './export-still-shot';
 
-// Subtitle rasterization depends on locally installed fonts. Keep these
-// entries within this app run. A Windows font change also advances the
-// renderer's visual generation (including during a capture).
-const fontSession = randomUUID();
+// Without a verified font environment, only trust subtitles in this process.
+const localFontSession = randomUUID();
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
 /** Shared visual dependencies for a frozen video. Preparation already
  * verified each media digest. A mixed soundtrack never bypasses that step. */
-export function frozenVisualInputs(input: FrozenExportInput, shots: Project['shots']) {
+export function frozenVisualInputs(input: FrozenExportInput, shots: Project['shots'], fontEnvironment?: string) {
   const { candidate, media } = input;
-  const visual = visualManifest(candidate, shots);
+  const visual = visualManifest(candidate, shots, fontEnvironment);
   if (visual.reason) return visual;
   const images = media.filter(item => item.kind === 'image');
   if (new Set(images.map(item => item.assetId)).size !== visual.images.size || media.some(item => item.kind === 'video') ||
@@ -25,7 +23,7 @@ export function frozenVisualInputs(input: FrozenExportInput, shots: Project['sho
 
 /** Metadata alone suffices for an estimate. Formal restoration always goes
  * through frozenVisualInputs and verifies the actual media and cached bytes. */
-export function visualManifest(candidate: FrozenExportInput['candidate'], shots: Project['shots']) {
+export function visualManifest(candidate: FrozenExportInput['candidate'], shots: Project['shots'], fontSession: string = localFontSession) {
   const { project } = candidate;
   if (candidate.dirtyAtCapture !== false || !candidate.projectRoot || candidate.projectId !== project.id ||
       !Array.isArray(candidate.mediaManifest) || !shots.length) return { reason: 'snapshot-ineligible' } as const;

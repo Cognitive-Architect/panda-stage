@@ -18,6 +18,7 @@ import { startDesktopAutomation } from './ipc/desktop-automation';
 import { registerExportPreparationIpcHandlers } from './ipc/register-export-preparation-ipc-handlers';
 import { ExportService, type FullProbeExportResult } from './services/ExportService';
 import { ExportVisualIntermediate, fingerprintPackagedVisualRenderer } from './services/export-visual-intermediate';
+import { windowsSubtitleEnvironment } from './services/export-subtitle-environment';
 import { FileSystemService } from './services/FileSystemService';
 import { FormalOutputNameSeriesService } from './services/FormalOutputNameSeriesService';
 import { FFmpegAdapter } from './services/FFmpegAdapter';
@@ -335,7 +336,7 @@ async function initialize(): Promise<void> {
         path.join(__dirname, '../../dist/renderer/hidden.html'), gpu, app.getGPUFeatureStatus(),
         switches.flatMap(flag => app.commandLine.hasSwitch(flag) ? [flag + '=' + app.commandLine.getSwitchValue(flag)] : []),
       );
-      if (identity) visualIntermediate.initializeIdentity(identity);
+      if (identity) visualIntermediate.initializeIdentity(identity, await windowsSubtitleEnvironment(app.getLocale()));
     })().catch(() => {});
   }
   app.on('child-process-gone', (_event, details) => {

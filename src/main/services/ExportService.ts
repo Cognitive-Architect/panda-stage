@@ -296,7 +296,7 @@ export class ExportService {
     }
     const scope = candidate.scope ?? { kind: 'project' as const };
     const { shots, durationMs } = resolveExportScope(project, scope);
-    const visual = visualManifest(candidate, shots);
+    const visual = visualManifest(candidate, shots, storage.subtitleEnvironment);
     if (visual.reason) return { status: 'unavailable', reason: visual.reason };
     const encoder = await adapter.getResumeEncoderIdentity?.();
     if (!encoder) return { status: 'unavailable', reason: 'encoder-identity' };
@@ -1529,7 +1529,7 @@ export class ExportService {
         return openExportFrameCheckpoint(this.visualIntermediate.checkpointDirectory,
           JSON.stringify([this.visualIntermediate.rendererIdentity, checkpointPath]),
           input, range?.shots ?? project.shots, rgbaAttemptId ? 'rgba' : 'png', solidClear,
-          reason => { checkpointStatus = reason; });
+          reason => { checkpointStatus = reason; }, this.visualIntermediate.subtitleEnvironment);
       };
       let checkpoint = await openCheckpoint();
       let renderPathStable = true;
@@ -1690,7 +1690,8 @@ export class ExportService {
         const encoder = encoderIdentity ?? await adapter.getResumeEncoderIdentity().catch(() => undefined);
         const rendererPath = this.renderer.visualCacheIdentity;
         const plan = encoder ? await planIndependentMp4Segments(input, frameSchedule(), record.totalFrames,
-          JSON.stringify([this.visualIntermediate.rendererIdentity, rendererPath]), encoder, shotPayload, shots, signal) : undefined;
+          JSON.stringify([this.visualIntermediate.rendererIdentity, rendererPath]), encoder, shotPayload, shots, signal,
+          this.visualIntermediate.subtitleEnvironment) : undefined;
         if (plan) {
           const ordinaryAttempt = rgbaAttemptId;
           if (shotPayload !== 'rgba') rgbaAttemptId = undefined;

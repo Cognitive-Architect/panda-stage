@@ -46,10 +46,11 @@ export async function openExportFrameCheckpoint(
   type: FrameType,
   solidClear: boolean,
   unavailable?: (reason: string) => void,
+  fontEnvironment?: string,
 ): Promise<ExportFrameCheckpoint | undefined> {
   const { candidate } = input;
   const miss = (reason: string) => { unavailable?.(reason); return undefined; };
-  const visual = frozenVisualInputs(input, shots);
+  const visual = frozenVisualInputs(input, shots, fontEnvironment);
   if (visual.reason) return miss(visual.reason);
   // The formal preparation store has already verified these exact frozen bytes.
   // A retry must establish that again. Output pathname, approval and attempt

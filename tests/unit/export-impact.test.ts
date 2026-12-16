@@ -24,14 +24,14 @@ function sample() {
     layers: first.layers.map(layer => layer.id === IDS.layerChar ? { ...layer, visible: false } : layer) }] });
 }
 
-async function plan(project: Project, changeAsset?: string) {
+async function plan(project: Project, changeAsset?: string, fonts = 'original') {
   const candidate = { project, projectId: project.id, projectRoot: 'test-root', dirtyAtCapture: false,
     cameraMode: 'static', renderSettings: configureFormalOutput(DEFAULT_EXPORT_OUTPUT_CONFIGURATION, 'mp4'),
     mediaManifest: project.assets.map(asset => ({ assetId: asset.id, kind: asset.kind,
       mimeType: asset.mimeType, sha256: (changeAsset === asset.id ? 'b' : 'a').repeat(64) })),
   } as FrozenExportInput['candidate'];
   const frames = [...iterateFormalProjectFrameSchedule(project, candidate.renderSettings.fps)];
-  const result = await planShotSegments(candidate, visualManifest(candidate, project.shots), frames, frames.length, 'gpu', 'encoder', true);
+  const result = await planShotSegments(candidate, visualManifest(candidate, project.shots, fonts), frames, frames.length, 'gpu', 'encoder', true);
   expect(result).toHaveLength(4);
   return result!;
 }
@@ -51,6 +51,8 @@ it('localizes captions and changed source images, ignoring invisible edits and d
   expect(await diff(edited)).toEqual([0]);
   expect(await diff(source, IDS.assetChar)).toEqual([0, 1]);
   expect(await diff(source, IDS.assetBg)).toEqual([0, 1, 2, 3]);
+  const fontChange = await plan(source, undefined, 'new-fonts');
+  expect(fontChange.flatMap((entry, i) => entry.cacheKey === original[i]!.cacheKey ? [] : [i])).toEqual([0]);
 });
 
 it('reserves later cache hits first when a new shot displaces an older one', async () => {

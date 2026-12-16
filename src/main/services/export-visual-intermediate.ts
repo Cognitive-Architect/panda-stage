@@ -55,13 +55,19 @@ export class ExportVisualIntermediate {
   private reads: Promise<Map<string, Uint8Array>> | undefined;
   private tail = Promise.resolve();
   private unusable = false;
+  private fontIdentity?: string;
 
   constructor(private readonly directory: string, private identity?: string) { }
 
   get rendererIdentity(): string { return this.identity ?? ''; }
   get active(): boolean { return Boolean(this.identity) && !this.unusable; }
 
-  initializeIdentity(identity: string): void { this.identity ??= identity; }
+  get subtitleEnvironment(): string | undefined { return this.fontIdentity; }
+
+  initializeIdentity(identity: string, fonts?: string): void {
+    this.identity ??= identity;
+    this.fontIdentity ??= fonts;
+  }
 
   disable(): void {
     this.unusable = true;

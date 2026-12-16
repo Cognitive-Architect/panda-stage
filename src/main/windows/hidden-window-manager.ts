@@ -1,4 +1,5 @@
 import { BrowserWindow } from 'electron';
+import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import {
   ExportFrameFailedSchema,
@@ -55,7 +56,7 @@ export class HiddenWindowManager {
   readonly supportsRawRgba = true;
   readonly directTargetOutput = process.env.PANDA_STAGE_EXPORT_DIRECT_TARGET === '1';
   private rawFrameBase: Extract<ExportFrameReady, { rgbaBytes: Uint8Array }> | undefined;
-  private visualCacheGeneration = 0;
+  private visualCacheGeneration = '0';
   private readonly dirtyRects = process.env.PANDA_STAGE_EXPORT_DIRTY_RECTS === '1';
   private readonly frameTiming: boolean;
   private nextFormalDrawMode: ExportDrawMode;
@@ -85,7 +86,7 @@ export class HiddenWindowManager {
   private formalReuseScopes = 0;
   private formalReuseIdle: NodeJS.Timeout | null = null;
   private canRetainLoadedWindow = false;
-  private formalLoadVisualGeneration = 0;
+  private formalLoadVisualGeneration = '0';
   private retiredWindowJobId: string | null = null;
   private readonly cancelledJobIds = new Set<string>();
 
@@ -131,7 +132,9 @@ export class HiddenWindowManager {
 
   invalidateVisualCache(): void {
     this.rawFrameBase = undefined;
-    this.visualCacheGeneration += 1;
+    // A runtime font or GPU change invalidates the startup fingerprint.
+    // Different processes must not collide after the same number of events.
+    this.visualCacheGeneration = randomUUID();
     this.canRetainLoadedWindow = false;
     this.previousFormalMedia = undefined;
     if (!this.jobModeLock && this.formalReuseIdle) this.close();

@@ -77,7 +77,7 @@ export async function planShotSegments(candidate: FrozenExportInput['candidate']
     catch { drawingAt = undefined; }
     // Complex content retains the conservative authored-input signature.
     const cacheKey = drawings?.every(Boolean)
-      ? hash([projection, current.dialogues.length ? visual.fontSession : null, times, drawings])
+      ? hash([projection, times, drawings])
       : hash([common, keyFor(times)]);
     layout.push({ from: index - times.length, count: times.length, cacheKey, shotId: current.id,
       name: 'segment-' + String(layout.length).padStart(3, '0') + '.mp4' });
@@ -92,7 +92,7 @@ export async function planShotSegments(candidate: FrozenExportInput['candidate']
       await flush();
       current = shot;
       keyFor = shotSegmentInputs(shot);
-      try { drawingAt = prepareRepeatFrame(candidate, originals.get(shot.id)!, images); }
+      try { drawingAt = prepareRepeatFrame(candidate, originals.get(shot.id)!, images, visual.fontSession); }
       catch { drawingAt = undefined; }
     }
     if (layout.length >= maximumSegments) return undefined;
@@ -114,12 +114,12 @@ export function supportsIndependentMp4(candidate: FrozenExportInput['candidate']
 
 export async function planIndependentMp4Segments(input: FrozenExportInput, frames: Iterable<ProjectFrameScheduleEntry>,
   frameCount: number, route: string, encoder: string, shotPayload?: 'rgba' | 'png',
-  scopedShots = input.candidate.project.shots, signal?: AbortSignal): Promise<Layout[] | undefined> {
+  scopedShots = input.candidate.project.shots, signal?: AbortSignal, fontEnvironment?: string): Promise<Layout[] | undefined> {
   const { candidate } = input;
   const { project, renderSettings: settings } = candidate;
   const size = settings.fps * 2;
   if (!supportsIndependentMp4(candidate, frameCount)) return undefined;
-  if (shotPayload) return planShotSegments(candidate, frozenVisualInputs(input, scopedShots), frames,
+  if (shotPayload) return planShotSegments(candidate, frozenVisualInputs(input, scopedShots, fontEnvironment), frames,
     frameCount, route, encoder, shotPayload === 'rgba', signal);
   if (frameCount <= size) return undefined;
   const manifest = new Map(candidate.mediaManifest.filter(item => item.kind === 'image').map(item => [item.assetId, item]));
