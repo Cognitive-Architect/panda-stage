@@ -26,7 +26,7 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, initial, p
   autoCameraEnabled: boolean;
   onCancel: () => void;
   onOpenCompletion?: () => void;
-  onExport: (preferences: ExportPreferences, png: PngSequenceOptions | undefined, scope: ExportScope, output: ExportOutputConfiguration, enqueue?: EditorDelivery) => void;
+  onExport: (preferences: ExportPreferences, png: PngSequenceOptions | undefined, scope: ExportScope, output: ExportOutputConfiguration, enqueue?: EditorDelivery, checkProduction?: boolean) => void;
 }): React.JSX.Element {
   const dialog = useRef<HTMLDialogElement>(null);
   const [preferences, setPreferences] = useState<ExportPreferences>(initial);
@@ -190,11 +190,12 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, initial, p
     cut !== 'unvoiced' || output.audio);
   const requested = preferences.format === 'mp4' ? copies.filter(cut => availableCuts.includes(cut)) : [];
   const batch = requested.length > 0 || Boolean(edition);
-  function begin(enqueue = false): void {
+  function begin(enqueue = false, checkProduction = false): void {
     if (!validation.values || codecProblem || codecPending) return;
     const { config, sequence } = validation.values;
     exportOutputPreference.write({ ...output, transparent: webmAlpha });
     if (enqueue || batch) onExport(preferences, sequence, scope, config, { edition, copies: requested });
+    else if (checkProduction) onExport(preferences, sequence, scope, config, undefined, true);
     else onExport(preferences, sequence, scope, config);
   }
 
@@ -351,6 +352,8 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, initial, p
       </div>
       <div className="export-options-actions">
         <Button type="button" onClick={onCancel} variant="secondary">取消</Button>
+        {!batch && <Button type="button" variant="secondary" disabled={!validation.values || !!codecProblem || codecPending}
+          onClick={() => begin(false, true)}>先检查…</Button>}
         {!batch && <Button type="button" variant="secondary" disabled={!validation.values || !!codecProblem || codecPending}
           onClick={() => begin(true)}>加入队列…</Button>}
         <Button type="submit" disabled={!validation.values || !!codecProblem || codecPending}>

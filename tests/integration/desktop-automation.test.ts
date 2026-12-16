@@ -250,8 +250,8 @@ it('routes formal export jobs only after authenticating the live project, and po
     await expect(run('export.prepare', params)).rejects.toMatchObject({ stdout: expect.stringContaining('PAUSED') });
     paused = false;
     expect(formalRequest).not.toHaveBeenCalled();
-    expect(await run('export.prepare', params)).toMatchObject({ ok: true, data: { status: 'running' } });
-    expect(formalRequest).toHaveBeenCalledWith({ name: 'export.prepare', ...params }, dir);
+    expect(await run('export.prepare', { ...params, checkProduction: true })).toMatchObject({ ok: true, data: { status: 'running' } });
+    expect(formalRequest).toHaveBeenCalledWith({ name: 'export.prepare', ...params, checkProduction: true }, dir);
     const action = { kind: 'inspect' };
     await expect(run('export.cache', { session: { ...session, instanceId: 2 }, action }))
       .rejects.toMatchObject({ stdout: expect.stringContaining('STALE_SESSION') });
