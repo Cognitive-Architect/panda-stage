@@ -100,6 +100,7 @@ export interface UniversalMotionRetargetPlan {
   readonly ambiguousSlots: readonly CharacterSemanticSlot[];
   readonly maskedBoneIds: readonly string[];
   readonly boneTracks: readonly CharacterBoneActionTrack[];
+  readonly translationBakeSlots: readonly CharacterSemanticSlot[];
   readonly warnings: readonly string[];
 }
 
@@ -323,6 +324,7 @@ export function planUniversalMotionRetarget(
   universalMotionId: string,
   targetCharacterId: string,
   options: UniversalMotionRetargetOptions = {},
+  translationSamples: readonly number[] = [],
 ): UniversalMotionRetargetPlan {
   const allMotions = listAllUniversalMotions(project.universalMotions);
   const motion = allMotions.find((m) => m.id === universalMotionId || m.builtInKey === universalMotionId);
@@ -436,6 +438,7 @@ export function planUniversalMotionRetarget(
   // Convert semantic channels into target Bone tracks in parent-local rest space!
   const boneTracks: CharacterBoneActionTrack[] = [];
   const maskedBoneIds: string[] = [];
+  const translationBakeSlots: CharacterSemanticSlot[] = [];
   const channelByAddr = new Map(motion.channels.map((c) => [`${c.slot}:${c.property}`, c] as const));
 
   for (const rule of rules) {
@@ -460,29 +463,52 @@ export function planUniversalMotionRetarget(
     // 1. Translation channels converted via `inv(R_targetParentRest) * R_sourceParentRest`
     if ((offsetXTrack || offsetYTrack) && !(isRootSlot && rootMotionMode === 'in-place')) {
       const basis = characterBoneOffsetBasis(refParentWorld, targetParentRest, rule.mirror);
-      const times = [...new Set([
-        ...(offsetXTrack?.keys ?? []).map((k) => k.timeMs),
-        ...(offsetYTrack?.keys ?? []).map((k) => k.timeMs),
-      ])].sort((a, b) => a - b);
-
-      const xKeys: AnimationKey[] = [];
-      const yKeys: AnimationKey[] = [];
-      for (const t of times) {
-        const sx = offsetXTrack ? evaluateAnimationTrackAtTime(offsetXTrack, t) * amp : 0;
-        const sy = offsetYTrack ? evaluateAnimationTrackAtTime(offsetYTrack, t) * amp : 0;
-        const tx = (basis.x.x * sx + basis.y.x * sy) * proportion;
-        const ty = (basis.x.y * sx + basis.y.y * sy) * proportion;
-        const ease = offsetXTrack?.keys.find((k) => k.timeMs === t)?.interpolationToNext
-          ?? offsetYTrack?.keys.find((k) => k.timeMs === t)?.interpolationToNext
-          ?? 'ease-in-out';
-        xKeys.push({ timeMs: t, value: tx, interpolationToNext: ease });
-        yKeys.push({ timeMs: t, value: ty, interpolationToNext: ease });
+      let requiresMixedAxisBake = false;
+      for (const [property, x, y] of [
+        ['transform.offsetX', basis.x.x, basis.y.x],
+        ['transform.offsetY', basis.x.y, basis.y.y],
+      ] as const) {
+        const terms = [
+          { channel: offsetXTrack, factor: x * amp * proportion },
+          { channel: offsetYTrack, factor: y * amp * proportion },
+        ].filter((term): term is { channel: UniversalMotionChannel; factor: number } =>
+          term.channel !== undefined && Math.abs(term.factor) > 1e-9);
+        const direct = terms[0];
+        if (!direct) continue;
+        const other = terms[1];
+        const shareEase = !other || (direct.channel.keys.length === other.channel.keys.length &&
+          direct.channel.keys.every((key, i) => {
+            const next = other.channel.keys[i]!;
+            return key.timeMs === next.timeMs &&
+              key.interpolationToNext === next.interpolationToNext &&
+              JSON.stringify(key.curveToNext) === JSON.stringify(next.curveToNext);
+          }));
+        let keys: AnimationKey[];
+        if (shareEase) {
+          keys = direct.channel.keys.map((key, i) => ({
+            ...key, value: key.value * direct.factor + (other ? other.channel.keys[i]!.value * other.factor : 0),
+          }));
+        } else {
+          requiresMixedAxisBake = true;
+          const authoredTimes = terms.flatMap(({ channel }) => channel.keys.map(key => key.timeMs));
+          const sourceEnd = Math.max(...authoredTimes);
+          // On explicit bake, include the mapped source samples for the chosen Shot interval.
+          const times = [...new Set([...authoredTimes, ...translationSamples.filter(time => time <= sourceEnd)])]
+            .sort((a, b) => a - b);
+          keys = times.map(timeMs => ({
+            timeMs, value: terms.reduce((sum, { channel, factor }) =>
+              sum + evaluateAnimationTrackAtTime(channel, timeMs) * factor, 0),
+            interpolationToNext: translationSamples.length ? 'linear' :
+              direct.channel.keys.find(key => key.timeMs === timeMs)?.interpolationToNext ?? 'linear',
+          }));
+        }
+        if (keys.length >= 2 && keys.some(key => Math.abs(key.value) > 1e-6)) {
+          boneTracks.push({ boneId: rule.targetBoneId, property, keys });
+        }
       }
-      if (xKeys.length >= 2 && xKeys.some((k) => Math.abs(k.value) > 1e-6)) {
-        boneTracks.push({ boneId: rule.targetBoneId, property: 'transform.offsetX', keys: xKeys });
-      }
-      if (yKeys.length >= 2 && yKeys.some((k) => Math.abs(k.value) > 1e-6)) {
-        boneTracks.push({ boneId: rule.targetBoneId, property: 'transform.offsetY', keys: yKeys });
+      if (requiresMixedAxisBake) {
+        translationBakeSlots.push(rule.sourceSlot);
+        warnings.push(`「${targetBone.name ?? targetBone.id}」的位移轴换算后混合了不同缓动；可将所选区间逐帧烘焙。`);
       }
     }
 
@@ -531,6 +557,7 @@ export function planUniversalMotionRetarget(
     ambiguousSlots,
     maskedBoneIds,
     boneTracks,
+    translationBakeSlots,
     warnings,
   };
 }
@@ -586,7 +613,7 @@ export function applyUniversalMotionRetarget(
     const nextTracks = [...clip.tracks];
     let bakedCount = 0;
 
-    const tempAction: LayeredCharacterAction = {
+    let tempAction: LayeredCharacterAction = {
       id: createId(),
       name: plan.universalMotionName,
       kind: 'layered',
@@ -622,10 +649,16 @@ export function applyUniversalMotionRetarget(
       }
     }
     if (sampleTimes.length === 0) sampleTimes.push(options.startMs);
+    if (plan.translationBakeSlots.length) {
+      const translationSamples = [...new Set(sampleTimes.map(t =>
+        resolveCharacterActionSourceSample(tempEvent, tempAction, t)?.continuousSourceTimeMs ?? Math.max(0, t - options.startMs)))];
+      const sampledPlan = planUniversalMotionRetarget(project, universalMotionId, targetCharacterId, options, translationSamples);
+      tempAction = { ...tempAction, boneTracks: [...sampledPlan.boneTracks] };
+    }
 
     // Sample mixed bone values across the exact bounded range
     const sampledByTrack = new Map<string, { boneId: string; property: TransformAnimationProperty; keys: AnimationKey[] }>();
-    for (const bTrack of plan.boneTracks) {
+    for (const bTrack of tempAction.boneTracks ?? []) {
       sampledByTrack.set(`${bTrack.boneId}:${bTrack.property}`, {
         boneId: bTrack.boneId,
         property: bTrack.property,
