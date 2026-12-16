@@ -1,4 +1,6 @@
 import type { Project, Shot } from '../models';
+import { editorialSourceTime } from './editorialTiming';
+import type { EditorialTransition } from '../models/editorialSequence';
 import { editorialClock } from './editorialClock';
 
 /**
@@ -13,6 +15,8 @@ export interface ProjectTimePosition {
   shot: Shot | null;
   shotIndex: number | null;
   occurrenceId?: string;
+  transition?: { kind: EditorialTransition['kind']; direction?: EditorialTransition['direction']; progress: number;
+    outgoingShot: Shot; outgoingTimeMs: number; outgoingOccurrenceId?: string };
   shotStartMs: number;
   shotLocalTimeMs: number;
   totalDurationMs: number;
@@ -38,9 +42,21 @@ export function mapProjectTime(
 ): ProjectTimePosition {
   const { spans, durationMs: totalDurationMs } = editorialClock(project);
   const projectTimeMs = clampProjectTime(requestedTimeMs, totalDurationMs);
-  const span = spans.find(row => projectTimeMs < row.endMs) ?? spans.at(-1);
+  let lower = 0, higher = spans.length;
+  while (lower < higher) {
+    const middle = (lower + higher) >>> 1;
+    if (spans[middle]!.startMs <= projectTimeMs) lower = middle + 1;
+    else higher = middle;
+  }
+  const span = spans[Math.max(0, lower - 1)];
   if (!span) return { projectTimeMs, shot: null, shotIndex: null, shotStartMs: 0, shotLocalTimeMs: 0, totalDurationMs };
+  const outgoing = spans[span.index - 1];
+  const authored = span.occurrence?.transitionIn;
+  const transition = authored && outgoing && span.transitionMs > 0 && projectTimeMs < span.startMs + span.transitionMs
+    ? { kind: authored.kind, direction: authored.direction, progress: (projectTimeMs - span.startMs) / span.transitionMs,
+      outgoingShot: outgoing.shot, outgoingTimeMs: editorialSourceTime(outgoing, projectTimeMs),
+      outgoingOccurrenceId: outgoing.occurrence?.id } : undefined;
   return { projectTimeMs, shot: span.shot, shotIndex: span.index, shotStartMs: span.startMs,
     ...(span.occurrence ? { occurrenceId: span.occurrence.id } : {}),
-    shotLocalTimeMs: Math.max(span.sourceInMs, Math.min(span.sourceOutMs, span.sourceInMs + projectTimeMs - span.startMs)), totalDurationMs };
+    shotLocalTimeMs: editorialSourceTime(span, projectTimeMs), ...(transition ? { transition } : {}), totalDurationMs };
 }

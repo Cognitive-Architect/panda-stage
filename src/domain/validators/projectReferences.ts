@@ -1,3 +1,4 @@
+import { placeEditorialOccurrences } from '../selectors/editorialTiming';
 import { compositionParameterKind, compositionTargetExists } from '../models/compositionParameters';
 import { resolveEffectiveRig } from '../selectors/layerCharacterAppearance';
 import { parkedRigVisualSources } from '../selectors/parkedRigResources';
@@ -525,17 +526,15 @@ export function validateProjectReferences(
       const path = ['editorialSequences', index] as const;
       validateUniqueIds(sequence.occurrences, [...path, 'occurrences'], context);
       validateUniqueIds(sequence.markers ?? [], [...path, 'markers'], context);
-      const spanByOccurrence = new Map<string, { start: number; end: number }>();
-      let length = 0;
+      const placements = placeEditorialOccurrences(sequence.occurrences);
+      const spanByOccurrence = new Map(placements.map(row => [row.occurrence.id, { start: row.startMs, end: row.endMs }]));
+      const length = placements.at(-1)?.endMs ?? 0;
       sequence.occurrences.forEach((row, occurrence) => {
         const shot = sourceShots.get(row.shotId);
         if (shot && (row.sourceOutMs > shot.durationMs ||
           row.takeId && !project.shotTakes?.some(set => set.shotId === row.shotId && set.takes.some(take => take.id === row.takeId))))
           addIssue(context, [...path, 'occurrences', occurrence], '引用超出源镜头或演法不存在。');
         if (!shot && validateCatalogs) addIssue(context, [...path, 'occurrences', occurrence], '引用的源镜头不存在。');
-        const start = length;
-        length += row.sourceOutMs - row.sourceInMs;
-        spanByOccurrence.set(row.id, { start, end: length });
       });
       if (sequence.range && sequence.range.endMs > length) addIssue(context, [...path, 'range'], '作品选区超出序列。');
       sequence.markers?.forEach((marker, i) => {

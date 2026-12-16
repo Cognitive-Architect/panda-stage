@@ -1,3 +1,4 @@
+import { compositeEditorialCanvases } from '../../src/export-renderer/editorial-transition-canvas';
 import { addPinWarpHandle, createPinWarp, evaluatePinWarpAtTime, pinWarpRectForGraphic, setPinWarpPinAtTime } from '../../src/domain/pin-warp';
 import { createStructuredWarpTexture, drawPinWarpImage } from '../../src/renderer/stage/pinWarpCanvas';
 import { traceBitmapToNativeGraphic } from '../../src/domain/native-bitmap-trace';
@@ -210,7 +211,18 @@ async function verify() {
     Math.floor(x - tracedVisual.anchor.x - tracedVisual.canvas.width / 2 - tracedRaster.rect.x),
     Math.floor(y - tracedVisual.anchor.y - tracedVisual.canvas.height / 2 - tracedRaster.rect.y), 1, 1).data];
   const nativeTrace = { left: tracedPixel(8, 15), right: tracedPixel(38, 15), hole: tracedPixel(15, 15), elements: bitmapTrace.shapes.length };
-  output.textContent = JSON.stringify({ ...alpha, effects, trail, adjusted, nativeArt, nativeBoolean, nativeSvg, nativeTrace, nativeWarp, particles: { same: throughPlayback.encoded === throughSeek.encoded,
+  const solid = (color: string) => {
+    const surface = document.createElement('canvas'); surface.width = 8; surface.height = 4;
+    const context = surface.getContext('2d')!; context.fillStyle = color; context.fillRect(0, 0, 8, 4);
+    return surface;
+  };
+  const previous = solid('red'), incoming = solid('blue');
+  const dissolve = compositeEditorialCanvases(previous, incoming, { kind: 'dissolve', progress: 0.5 });
+  const wipe = compositeEditorialCanvases(previous, incoming, { kind: 'wipe', progress: 0.5 });
+  const flash = compositeEditorialCanvases(previous, incoming, { kind: 'flash', progress: 0.5 });
+  const get = (surface: HTMLCanvasElement, x: number) => [...surface.getContext('2d')!.getImageData(x, 0, 1, 1).data];
+  const transitions = { dissolve: get(dissolve, 2), wipeLeft: get(wipe, 1), wipeRight: get(wipe, 7), flash: get(flash, 1) };
+  output.textContent = JSON.stringify({ ...alpha, transitions, effects, trail, adjusted, nativeArt, nativeBoolean, nativeSvg, nativeTrace, nativeWarp, particles: { same: throughPlayback.encoded === throughSeek.encoded,
     differs: throughSeek.encoded !== captureParticles(2500, 89).encoded, translucent: throughSeek.translucent, corner: throughSeek.corner } });
   tree.unmount();
 }

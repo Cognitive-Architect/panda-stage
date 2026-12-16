@@ -74,6 +74,12 @@ it.skipIf(process.env.PANDA_STAGE_REAL_ALPHA !== '1')('flattens a real rendered 
     const report = await canvasReport(pathToFileURL(page).href, dir);
     expect(report).toMatch(/^\{/);
     const pixels = JSON.parse(report!) as { bottom: number[]; overlap: number[]; top: number[]; blank: number[]; png: string; nativeWarp: { moved: number[]; vacated: number[] }; nativeTrace: { left: number[]; right: number[]; hole: number[]; elements: number }; nativeSvg: { outer: number[]; hole: number[]; warnings: number; size: number[] }; nativeBoolean: { kept: number[]; removed: number[]; curves: boolean }; nativeArt: { mid: number[]; corner: number[]; noRasterSource: boolean }; adjusted: { halo: number[]; croppedHalo: number[]; inside: number[]; outside: number[] }; trail: { absent: number[]; historic: number[]; backwards: number[] }; effects: { declared: number[]; swapped: number[]; swapsBlends: number[] }; particles: { same: boolean; differs: boolean; translucent: boolean; corner: number[] } };
+    const { transitions } = JSON.parse(report!) as { transitions: Record<string, number[]> };
+    expect(transitions.dissolve?.[0]).toBeGreaterThan(120);
+    expect(transitions.dissolve?.[2]).toBeGreaterThan(120);
+    expect(transitions.wipeLeft).toEqual([0, 0, 255, 255]);
+    expect(transitions.wipeRight).toEqual([255, 0, 0, 255]);
+    expect(transitions.flash).toEqual([255, 255, 255, 255]);
     expect(pixels.nativeWarp).toEqual({ moved: [37, 187, 238, 255], vacated: [0, 0, 0, 0] });
     expect(pixels.nativeTrace).toEqual({ left: [255, 0, 0, 255], right: [0, 0, 255, 255], hole: [0, 0, 0, 0], elements: 2 });
     expect(pixels.nativeSvg).toEqual({ outer: [22, 136, 204, 255], hole: [0, 0, 0, 0], warnings: 1, size: [64, 48] });

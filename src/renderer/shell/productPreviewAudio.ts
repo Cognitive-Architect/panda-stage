@@ -1,3 +1,4 @@
+import { editorialTimeForSource } from '../../domain/selectors/editorialTiming';
 import { editorialClock } from '../../domain/selectors/editorialClock';
 import { mapProjectTime } from '../../domain/selectors/projectTime';
 import { editorialAudioForSpan } from '../../domain/selectors/editorialAudio';
@@ -2150,7 +2151,7 @@ export class ProductPreviewAudioTransport {
 
 function projectPositionFromShot(project: Project, shotId: string | null, shotLocalTimeMs: number): number {
   const span = editorialClock(project).spans.find(row => row.shot.id === shotId && shotLocalTimeMs >= row.sourceInMs && shotLocalTimeMs <= row.sourceOutMs);
-  return span ? span.startMs + shotLocalTimeMs - span.sourceInMs : shotLocalTimeMs;
+  return span ? editorialTimeForSource(span, shotLocalTimeMs) : shotLocalTimeMs;
 }
 
 export interface ProductPreviewAudioController {

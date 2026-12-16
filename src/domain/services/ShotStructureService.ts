@@ -141,6 +141,9 @@ export function planShotSplit(project: Project, shotId: string, cutMs: number, o
   if (source.sharedSceneLink || project.shotTakes?.some(row => row.shotId === source.id) ||
     project.shotSplitReceipts?.some(row => row.leftId === source.id || row.rightId === source.id))
     issues.push('先解除共享场景、将演法整理为单一正式镜头，或合并现有拆分。');
+  if (project.editorialSequences?.some(sequence => sequence.occurrences.some(row => row.shotId === shotId &&
+    (row.rate !== undefined && row.rate !== 1 || row.reverse || row.transitionIn?.durationMs && row.transitionIn.kind !== 'cut'))))
+    issues.push('源镜头已有变速、倒放或过渡。请复制一版并暂用硬切，再拆合以免重叠范围发生误移。');
   if (source.retainedBeyondDuration || source.recurringRules?.length || source.effectCues?.length ||
     source.camera?.overrides?.length || source.camera?.autoFraming || source.layers.some(layer =>
       layer.parentKeys?.length || layer.depthKeys?.length || layer.source.kind === 'video' || layer.source.kind === 'composition' ||

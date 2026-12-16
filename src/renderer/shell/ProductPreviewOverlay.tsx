@@ -1,3 +1,5 @@
+import { editorialClock } from '../../domain/selectors/editorialClock';
+import { editorialTransitionWeights } from '../../domain/selectors/editorialTiming';
 import { resolveCompositionDialogues } from '../../domain/composition-playback';
 import { PRODUCT_PREVIEW_DIRTY_RECTS_QUERY } from '../../shared/preview/dirty-rects';
 import { evaluateExportShotAtTime, selectExportDrawingLayers } from '../../export-renderer/evaluateExportShotAtTime';
@@ -226,18 +228,28 @@ export function ProductPreviewOverlay({
       : shot
         ? project.shots.findIndex((candidate) => candidate.id === shot.id)
         : null;
+  const transition = range === 'project' && !outputLayerId ? projectPosition.transition : undefined;
+  const outgoingShot = transition?.outgoingShot;
+  const transitionWeights = transition ? editorialTransitionWeights(transition.kind, transition.progress) : undefined;
   const assetIds = useMemo(
-    () => (shot ? listProductPreviewAssetIds(project, shot) : []),
-    [project, shot],
+    () => [...new Set([...(shot ? listProductPreviewAssetIds(project, shot) : []),
+      ...(outgoingShot ? listProductPreviewAssetIds(project, outgoingShot) : [])])],
+    [project, shot, outgoingShot],
   );
-  const nextShot =
-    range === 'project' && activeShotIndex !== null
-      ? project.shots[activeShotIndex + 1] ?? null
-      : null;
+  const nextShot = range === 'project' && activeShotIndex !== null ? editorialClock(project).spans[activeShotIndex + 1]?.shot ?? null : null;
   const nextAssetIds = useMemo(
     () => (nextShot ? listProductPreviewAssetIds(project, nextShot) : []),
     [nextShot, project],
   );
+  const outgoing = useMemo(() => {
+    if (!transition) return null;
+    const { outgoingShot: model, outgoingTimeMs: time } = transition;
+    const captionOwner = { ...model, dialogues: resolveCompositionDialogues(project, model) };
+    const cues = buildProductPreviewCues(captionOwner);
+    const evaluated = evaluatePreparedShotAtTime(prepareShotCached(project, model), time);
+    return { evaluated, camera: prepareShotCamera(project, model, autoCameraEnabled ? 'speaker-focus' : 'static')(time),
+      captions: resolveActiveSubtitleCaptions(project.subtitleStyles, cues, time, captionOwner, project.characters) };
+  }, [transition, project, autoCameraEnabled]);
   const captionShot = useMemo(() => shot ? { ...shot, dialogues: resolveCompositionDialogues(project, shot) } : null, [shot, project]);
   const cues = useMemo(() => captionShot ? buildProductPreviewCues(captionShot) : [], [captionShot]);
 
@@ -1112,7 +1124,7 @@ export function ProductPreviewOverlay({
                 className="product-preview-stage"
                 data-preview-image-source="bounded-original"
                 data-preview-stage-fit="contain"
-                style={displayGeometry}
+                style={transition ? { ...displayGeometry, position: 'relative' } : displayGeometry}
                 data-output-fit={previewGeometry?.fit}
                 data-output-transparent={previewGeometry?.transparent}
                 data-manual-camera={shot?.camera?.mode === 'manual' || shot?.camera?.mode === 'hybrid' ? 'true' : undefined}
@@ -1140,6 +1152,17 @@ export function ProductPreviewOverlay({
                   )
                 ) : assets.status === 'ready' && renderedShot && !previewDegraded ? (
                   <>
+                    {outgoing && transitionWeights && <div style={{ position: 'absolute', inset: 0,
+                      background: transitionWeights.fill ?? 'transparent', pointerEvents: 'none' }}>
+                      <div style={{ position: 'absolute', inset: 0, opacity: transitionWeights.from }}>
+                        <CanvasStage assetUrls={assets.urls} evaluatedShot={outgoing.evaluated} camera={outgoing.camera}
+                          captions={outgoing.captions} project={project} onError={handleInitialStageError} />
+                      </div>
+                    </div>}
+                    <div style={transitionWeights ? { position: 'absolute', inset: 0, opacity: transitionWeights.to,
+                      clipPath: transitionWeights.wipe === null ? undefined : transition?.direction === 'right'
+                        ? `inset(0 0 0 ${100 - transitionWeights.wipe * 100}%)`
+                        : `inset(0 ${100 - transitionWeights.wipe * 100}% 0 0)` } : { display: 'contents' }}>
                     <CanvasStage
                       layerEffectPreview={layerEffectPreview}
                       assetUrls={assets.urls}
@@ -1163,6 +1186,7 @@ export function ProductPreviewOverlay({
                       project={project}
                       previewDirtyRectScope={incrementalPreview && previewSurfaceActive ? project.id + ':' + renderedShot.shotId : undefined}
                     />
+                    </div>
                     {(assets.optionalFailedAssetIds?.length ?? 0) > 0 ? (
                       <div
                         className="product-preview-message product-preview-warning"

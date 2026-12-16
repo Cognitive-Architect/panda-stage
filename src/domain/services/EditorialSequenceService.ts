@@ -1,3 +1,4 @@
+import { editorialSourceTime, editorialTimeForSource } from '../selectors/editorialTiming';
 import type { EditorialOccurrence, EditorialSequence } from '../models/editorialSequence';
 import { ProjectSchema, type Project } from '../models/project';
 import { assertShotEditable } from '../models/shotFinal';
@@ -41,8 +42,8 @@ export function replaceEditorialOccurrences(project: Project, sequenceId: string
     const before = old.spans.find(span => span.occurrence?.id === marker.occurrenceId);
     const after = next.spans.find(span => span.occurrence?.id === marker.occurrenceId);
     if (!before || !after) return [];
-    const sourceTime = before.sourceInMs + marker.timeMs - before.startMs;
-    return [{ ...marker, timeMs: Math.max(after.startMs, Math.min(after.endMs - 1, after.startMs + sourceTime - after.sourceInMs)) }];
+    const sourceTime = editorialSourceTime(before, marker.timeMs);
+    return [{ ...marker, timeMs: Math.max(after.startMs, Math.min(after.endMs - 1, editorialTimeForSource(after, sourceTime))) }];
   });
   const range = sequence.range && sequence.range.startMs < next.durationMs ? { ...sequence.range,
     endMs: Math.min(sequence.range.endMs, next.durationMs) } : undefined;

@@ -1,3 +1,4 @@
+import { editorialSourceLimits } from '../../domain/selectors/editorialTiming';
 import { editorialView } from '../../domain/selectors/editorialClock';
 import { projectCompositionExport } from '../../shared/composition-export';
 import { createHash, randomUUID } from 'node:crypto';
@@ -688,9 +689,8 @@ export class ExportPreparationService {
       const visibleAudioShots = new Set(selectedShots.map(shot => shot.id));
       const imagesOnly = Boolean(pngSequence) || selection.videoFormat === 'gif' || output?.audio === false;
       const shots = scope && !imagesOnly ? scope.spans.map(span => {
-        const sourceStart = span.sourceInMs + Math.max(0, scope.startMs - span.startMs);
-        const sourceEnd = span.sourceOutMs - Math.max(0, span.endMs - scope.endMs);
-        return { ...span.shot, audioClips: span.shot.audioClips.filter(clip => clip.endMs > sourceStart && clip.startMs < sourceEnd) };
+        const { sourceInMs, sourceOutMs } = editorialSourceLimits(span, scope.startMs, scope.endMs);
+        return { ...span.shot, audioClips: span.shot.audioClips.filter(clip => clip.endMs > sourceInMs && clip.startMs < sourceOutMs) };
       }) : selectedShots;
       const visualProject = { ...project, shots };
       const outputProject = sequence?.selectedLayer ? { ...project, shots: [sequence.outputShot] } : visualProject;
@@ -700,6 +700,12 @@ export class ExportPreparationService {
       const media = collectExportPreparationMedia(visualProject, sequence?.selectedLayer?.id, request.checkProduction
         ? notice => { advisory.set([notice.kind, notice.shotId, notice.location].join('/'), notice); } : undefined)
         .filter(({ asset }) => !imagesOnly || asset.kind === 'image' || asset.kind === 'video');
+      const overlapShots = scope?.spans.flatMap((span, index, all) => span.transitionMs > 0
+        ? [span.shot, ...(all[index - 1] ? [all[index - 1]!.shot] : [])] : []) ?? [];
+      if (overlapShots.length && collectExportPreparationMedia({ ...project, shots: overlapShots }).some(({ asset }) => asset.kind === 'video'))
+        return this.block(request.attemptId, [{ code: 'INVALID_PROJECT', location: '作品过渡',
+          problem: '当前过渡叠加了视频源，无法同时验证两个视频取帧。',
+          nextStep: '仅将这一处过渡改为硬切，或先渲染该视频组合，再重新准备。' }], 'video in overlapping editorial transition');
       const mediaSizes = new Map<string, number>();
       const budgetEntries: Array<{ byteLength: number; location: string; kind: Asset['kind'] }> = [];
 

@@ -334,7 +334,7 @@ export class ExportService {
     const totalFrames = formalFrameCount(durationMs, settings.fps);
     const skip = (reason: string): IdleRenderResult => ({ status: 'skipped', reason, totalFrames, elapsedMs: 0,
       renderedFrames: 0, encoderInputFrames: 0, encodedReuseFrames: 0 });
-    if (candidate.stageSize || !this.visualIntermediate?.active || !this.mediaAdapter || !this.renderer.loadFormal ||
+    if (project.activeEditorialSequenceId || candidate.stageSize || !this.visualIntermediate?.active || !this.mediaAdapter || !this.renderer.loadFormal ||
         this.renderer.directTargetOutput || !('format' in settings) || settings.format !== 'mp4' ||
         process.env.PANDA_STAGE_O1_MEASURE_TRANSPORT === '1') return skip('unsupported-route');
     const frozen = { ...input, allowFrozenDraftReuse: true as const };
@@ -377,7 +377,7 @@ export class ExportService {
     const { project, renderSettings: settings } = candidate;
     const storage = this.visualIntermediate;
     const adapter = this.mediaAdapter;
-    if (candidate.stageSize || !storage?.active || !adapter || this.renderer.directTargetOutput ||
+    if (project.activeEditorialSequenceId || candidate.stageSize || !storage?.active || !adapter || this.renderer.directTargetOutput ||
         process.env.PANDA_STAGE_O1_MEASURE_TRANSPORT === '1' || !('format' in settings) ||
         settings.format !== 'mp4' || ('videoBitrateKbps' in settings && settings.videoBitrateKbps !== undefined)) {
       return { status: 'unavailable', reason: 'unsupported-profile' };
@@ -1611,7 +1611,7 @@ export class ExportService {
       const renderDirectory = jobDirectory;
       const solidClear = 'transparent' in settings && !settings.transparent && !settings.background;
       // A direct-target rollout changes the sampling path; don't reuse author-raster output.
-      const createVisualReuse = () => input.candidate.stageSize || this.renderer.directTargetOutput || process.env.PANDA_STAGE_O1_MEASURE_TRANSPORT === '1' ? undefined : prepareFrozenVisualReuse(
+      const createVisualReuse = () => project.activeEditorialSequenceId || input.candidate.stageSize || this.renderer.directTargetOutput || process.env.PANDA_STAGE_O1_MEASURE_TRANSPORT === '1' ? undefined : prepareFrozenVisualReuse(
         input, range?.shots ?? project.shots, rgbaAttemptId ? 'rgba' : 'png', solidClear, this.publishedVisuals, this.visualIntermediate,
         () => this.renderer.visualCacheIdentity, cachePlan,
       );
@@ -1620,9 +1620,9 @@ export class ExportService {
       let checkpointStatus = 'inactive';
       const openCheckpoint = () => {
         checkpointPath = this.renderer.visualCacheIdentity;
-        if (input.candidate.stageSize || !this.visualIntermediate?.active || videoSupply || this.renderer.directTargetOutput ||
+        if (project.activeEditorialSequenceId || input.candidate.stageSize || !this.visualIntermediate?.active || videoSupply || this.renderer.directTargetOutput ||
             process.env.PANDA_STAGE_O1_MEASURE_TRANSPORT === '1') {
-          checkpointStatus = input.candidate.stageSize ? 'native-composition-stage' : !this.visualIntermediate?.active ? 'inactive' : videoSupply ? 'video-supply' :
+          checkpointStatus = project.activeEditorialSequenceId ? 'editorial-sequence' : input.candidate.stageSize ? 'native-composition-stage' : !this.visualIntermediate?.active ? 'inactive' : videoSupply ? 'video-supply' :
             this.renderer.directTargetOutput ? 'direct-target' : 'transport-measurement';
           return undefined;
         }

@@ -636,9 +636,11 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       if (action.kind === 'play' || action.kind === 'locate') {
         const view = editorialView(project, action.sequenceId);
         if (action.kind === 'locate') {
-          const { shot, ...position } = mapProjectTime(view, action.timeMs);
+          const { shot, transition, ...position } = mapProjectTime(view, action.timeMs);
           if (action.jump && shot) { shotStore.select(shot.id); timelineUiStore.seek(position.shotLocalTimeMs, shot.durationMs); }
-          return outcome(current.revision, { ...position, shotId: shot?.id });
+          return outcome(current.revision, { ...position, shotId: shot?.id, ...(transition ? { transition: {
+            kind: transition.kind, progress: transition.progress, outgoingShotId: transition.outgoingShot.id,
+            outgoingTimeMs: transition.outgoingTimeMs, outgoingOccurrenceId: transition.outgoingOccurrenceId } } : {}) });
         }
         const first = editorialClock(view).spans[0];
         return outcome(current.revision, { previewed: !!first && previewDraft(view, first.shot.id, 'project') });

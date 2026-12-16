@@ -1,3 +1,4 @@
+import { placeEditorialOccurrences, type EditorialPlacement } from './editorialTiming';
 import type { EditorialOccurrence, EditorialSequence } from '../models/editorialSequence';
 import type { Project } from '../models/project';
 import type { Shot } from '../models/shot';
@@ -11,6 +12,9 @@ export interface EditorialSpan {
   readonly endMs: number;
   readonly sourceInMs: number;
   readonly sourceOutMs: number;
+  readonly rate: number;
+  readonly reverse: boolean;
+  readonly transitionMs: number;
 }
 const cache = new WeakMap<Project, { spans: readonly EditorialSpan[]; durationMs: number }>();
 
@@ -25,21 +29,25 @@ export function editorialClock(project: Project) {
   const sequence = editorialSequence(project);
   const source = new Map(project.shots.map(shot => [shot.id, shot]));
   const spans: EditorialSpan[] = [];
-  function push(shot: Shot, occurrence?: EditorialOccurrence) {
+  function push(shot: Shot, placement?: EditorialPlacement) {
+    const occurrence = placement?.occurrence;
     const sourceInMs = occurrence?.sourceInMs ?? 0;
     const sourceOutMs = occurrence?.sourceOutMs ?? shot.durationMs;
-    const endMs = durationMs + sourceOutMs - sourceInMs;
+    const startMs = placement?.startMs ?? durationMs;
+    const endMs = placement?.endMs ?? startMs + sourceOutMs - sourceInMs;
     spans.push({ shot, ...(occurrence ? { occurrence } : {}), index: spans.length,
-      startMs: durationMs, endMs, sourceInMs, sourceOutMs });
+      startMs, endMs, sourceInMs, sourceOutMs, rate: placement?.rate ?? 1, reverse: placement?.reverse ?? false,
+      transitionMs: placement?.transitionMs ?? 0 });
     durationMs = endMs;
   }
   if (!sequence) project.shots.forEach(shot => push(shot));
-  else for (const occurrence of sequence.occurrences) {
+  else for (const placement of placeEditorialOccurrences(sequence.occurrences)) {
+    const { occurrence } = placement;
     const shot = source.get(occurrence.shotId);
     if (!shot) continue;
     const set = occurrence.takeId ? project.shotTakes?.find(row => row.shotId === shot.id) : undefined;
     const take = set?.takes.find(row => row.id === occurrence.takeId && row.id !== set.activeId);
-    push(take ? readShotTake(shot, take.overrides) : shot, occurrence);
+    push(take ? readShotTake(shot, take.overrides) : shot, placement);
   }
   const clock = { spans, durationMs };
   cache.set(project, clock);

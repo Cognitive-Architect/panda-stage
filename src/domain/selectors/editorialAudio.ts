@@ -12,6 +12,16 @@ export function editorialAudioForSpan(project: Project, span: EditorialSpan) {
     const start = Math.max(source.startMs, span.sourceInMs), end = Math.min(source.endMs, span.sourceOutMs);
     if (end <= start) return [];
     const clip = trimCompositionAudioOccurrence(source, start, end);
-    return [{ ...clip, id: occurrenceId(editorialId, [], clip.id), startMs: clip.startMs - span.sourceInMs, endMs: clip.endMs - span.sourceInMs }];
+    const localStart = Math.round((span.reverse ? span.sourceOutMs - end : start - span.sourceInMs) / span.rate);
+    const localEnd = Math.min(span.endMs - span.startMs,
+      Math.round((span.reverse ? span.sourceOutMs - start : end - span.sourceInMs) / span.rate));
+    if (localEnd <= localStart) return [];
+    const rate = (clip.playbackRate ?? 1) * span.rate;
+    const reverse = !!clip.reverse !== span.reverse;
+    const { playbackRate: _oldRate, reverse: _oldDirection, sourceEndMs, ...direct } = clip;
+    return [{ ...direct, id: occurrenceId(editorialId, [], clip.id), startMs: localStart, endMs: localEnd,
+      ...(rate !== 1 || reverse ? { playbackRate: rate } : {}), ...(reverse ? { reverse: true as const } : {}),
+      ...(rate !== 1 || reverse || sourceEndMs !== undefined ? { sourceEndMs: sourceEndMs ??
+        clip.offsetMs + Math.round((end - start) * (clip.playbackRate ?? 1)) } : {}) }];
   });
 }

@@ -4,9 +4,18 @@ import { IdSchema, NameSchema } from './common';
 const Time = z.number().int().nonnegative().safe();
 export const EditorialRangeSchema = z.strictObject({ startMs: Time, endMs: Time })
   .refine(range => range.endMs > range.startMs, '作品范围需要正时长。');
+export const EditorialTransitionSchema = z.strictObject({
+  kind: z.enum(['cut', 'fade', 'dissolve', 'flash', 'wipe']),
+  durationMs: Time.max(30_000),
+  direction: z.enum(['left', 'right']).optional(),
+});
+export type EditorialTransition = z.infer<typeof EditorialTransitionSchema>;
+
 export const EditorialOccurrenceSchema = z.strictObject({
   id: IdSchema, shotId: IdSchema, takeId: IdSchema.optional(),
   sourceInMs: Time, sourceOutMs: Time,
+  rate: z.number().finite().min(0.125).max(8).optional(), reverse: z.literal(true).optional(),
+  transitionIn: EditorialTransitionSchema.optional(),
 }).refine(row => row.sourceOutMs > row.sourceInMs, '引用需要正时长。');
 export const EditorialMarkerSchema = z.strictObject({ id: IdSchema, timeMs: Time, label: NameSchema,
   occurrenceId: IdSchema.optional(),

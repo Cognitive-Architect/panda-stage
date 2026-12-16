@@ -69,6 +69,24 @@ export function EditorialSequencePanel({ snapshot, disabled }: { snapshot: Edito
               onBlur={event => { if (Number(event.target.value) !== row.sourceInMs) change({ sourceInMs: Number(event.target.value) }); }} /></label>
             <label>源出点<input key={row.sourceOutMs} type="number" defaultValue={row.sourceOutMs} max={shot?.durationMs}
               onBlur={event => { if (Number(event.target.value) !== row.sourceOutMs) change({ sourceOutMs: Number(event.target.value) }); }} /></label>
+            <label>速率<input type="number" min={0.125} max={8} step={0.125} key={row.rate ?? 1} defaultValue={row.rate ?? 1}
+              onBlur={event => { const rate = Number(event.target.value); if (rate !== (row.rate ?? 1)) change({ rate }); }} /></label>
+            <label><input type="checkbox" checked={!!row.reverse} onChange={event => change({ reverse: event.target.checked ? true : undefined })} />倒放</label>
+            <label>入场过渡<select value={row.transitionIn?.kind ?? 'cut'} disabled={index === 0} onChange={event => {
+              const kind = event.target.value as NonNullable<typeof row.transitionIn>['kind'];
+              change({ transitionIn: { kind, durationMs: kind === 'cut' ? 0 : row.transitionIn?.durationMs || 1000 } });
+            }}><option value="cut">硬切</option><option value="dissolve">叠化</option><option value="fade">淡出淡入</option>
+              <option value="flash">闪白</option><option value="wipe">擦除</option></select></label>
+            {row.transitionIn && row.transitionIn.kind !== 'cut' && <>
+              <label>过渡时长<input key={row.transitionIn.durationMs} type="number" min={0} max={30000}
+                defaultValue={row.transitionIn.durationMs} onBlur={event => change({ transitionIn: { ...row.transitionIn!,
+                  durationMs: Number(event.target.value) } })} /></label>
+              {clock.spans[index]?.transitionMs !== row.transitionIn.durationMs && <span>素材允许重叠 {clock.spans[index]?.transitionMs ?? 0}ms</span>}
+              {row.transitionIn.kind === 'wipe' && <label>擦除方向<select value={row.transitionIn.direction ?? 'left'}
+                onChange={event => change({ transitionIn: { ...row.transitionIn!, direction: event.target.value === 'right' ? 'right' : 'left' } })}>
+                <option value="left">从左到右</option><option value="right">从右到左</option>
+              </select></label>}
+            </>}
             <label>演法<select value={row.takeId ?? ''} onChange={event => change({ takeId: event.target.value || undefined })}>
               <option value="">镜头当前演法</option>
               {project.shotTakes?.find(set => set.shotId === row.shotId)?.takes.map(take => <option value={take.id} key={take.id}>{take.name}</option>)}
