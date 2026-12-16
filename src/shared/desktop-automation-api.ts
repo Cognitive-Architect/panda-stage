@@ -712,6 +712,8 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   ShotCreateSchema.extend({ ...Scene, expectedRevision: TimeMsSchema }),
   ShotRenameSchema.extend({ ...Scene, expectedRevision: TimeMsSchema }),
   z.strictObject({ name: z.literal('shot.edit'), ...GuardedScene, edit: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('finalize') }),
+    z.strictObject({ kind: z.literal('unlock') }),
     z.strictObject({ kind: z.literal('take'), action: ShotTakeActionSchema }),
     z.strictObject({ kind: z.literal('duration'), durationMs: TimeMsSchema.min(SHOT_MIN_DURATION_MS) }),
     z.strictObject({ kind: z.literal('move'), index: TimeMsSchema }),

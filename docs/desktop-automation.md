@@ -69,6 +69,7 @@
 
 - `character.create` 用已有项目图片 `assetId` 和 `title` 创建整图角色，返回角色和默认表情 ID。`character.bone.create` 对已有分件骨骼角色按 `characterId` 创建骨骼，`bone` 中显式指定父骨骼（根为 null）；两者共享原有领域校验、会话版本与撤销历史。
 
+- 定稿或解除用 `shot.edit` 携带 `shotId` 和 `edit: {"kind":"finalize"}` 或 `edit: {"kind":"unlock"}`。`state`、`query` 中相应镜头的 `approval.status` 为 `approved` 或 `review`，未定稿时省略。定稿后可复制，直接改动或删除需先单独解除。依赖变化后仍保护该镜，常规编辑回执的 `reviewShots` 和查询中的 `approval.changed` 告知受影响的镜头及来源（`shot`、`assets`、`cast`、`dialogue`、`scene`）。复看后明确再次 `finalize`。记录基于工程中引用的完整定义，包括角色尚未出镜的动作。外部文件可用性仍由导出时核对。
 - 用 `state` 或 `production-context` 的 `shots` 查询每镜的 `takes`。有方案时列出 `id / name / active`。在 `shot.edit` 中传 `shotId` 和 `edit: {"kind":"take","action":{"kind":"fork","name":"后跳"}}`，第一次会保留「原版」并进入新方案。照常做动作、对白或运镜，更改会跟着当前演法保留。
 - 切换用 `action: {"kind":"switch","takeId":"…"}`。可按 ID `rename` 并传新 `name`，或 `delete` 未启用的方案并传 `confirm: true`。与普通编辑共用修订号和撤销重做。切换后重新读取当前对象和时间范围。方案随工程保存，清空渲染缓存不丢方案。删除镜头会一并移除其方案。共享场景请先独立，引用失效或涉及已锁定图层时按提示处理。
 - `shot.from-template` 从工程已有模板建镜头；`shot.edit` 支持时长、顺序、复制（完整或只复制结构）。`edit: {kind: "delete", confirm: true}` 显式删除已指定镜头，素材和角色保留；删除当前镜头时走正式的相邻镜头选择。
