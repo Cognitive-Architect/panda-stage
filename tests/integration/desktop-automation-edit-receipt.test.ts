@@ -1,0 +1,94 @@
+import { randomUUID } from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import { createConnection } from 'node:net';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { createInterface } from 'node:readline';
+import type { BrowserWindow, IpcMain } from 'electron';
+import { expect, it, vi } from 'vitest';
+import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
+import { executeDesktopAutomationEdit, readDesktopAutomationEditReceipt } from '../../src/renderer/shell/desktopAutomationEditReceipt';
+import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { DESKTOP_AUTOMATION_PROTOCOL, DESKTOP_AUTOMATION_TIMEOUT_MS, DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
+import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
+import { buildProject, IDS } from '../unit/domain/testProject';
+
+it('recovers a missing renderer ACK from the real atomic edit, without replaying or claiming a save', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-edit-reconcile-'));
+  const project = buildProject();
+  editorProjectStore.open(path.join(dir, 'episode.pandastage'), project);
+  const revision = editorProjectStore.getSnapshot()!.revision;
+  const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+  const senderFrame = { routingId: 3 };
+  let dispatches = 0, recoveries = 0;
+  const sender = { id: 7, mainFrame: senderFrame, isLoadingMainFrame: () => false, send: (_channel: string, raw: unknown) => {
+    const request = DesktopAutomationRendererRequestSchema.parse(raw);
+    if (request.command.name === 'batch' && ++dispatches === 1) {
+      // Commit against the real formal command/store and drop only the renderer ACK.
+      expect(executeDesktopAutomationEdit(request, () => false)).toMatchObject({ ok: true });
+      return;
+    }
+    if (request.command.name === 'production.reconcile') recoveries++;
+    const result = request.command.name === 'production.reconcile' ? readDesktopAutomationEditReceipt(request)
+      : executeDesktopAutomationEdit(request, () => false);
+    setImmediate(() => ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, { requestId: request.requestId, result }));
+  } };
+  const stop = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, userData: dir,
+    cliFile: path.resolve('scripts/panda-live.cjs'), appVersion: 'test',
+    getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow });
+  const realTimeout = setTimeout;
+  const timer = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((handler, ms, ...args) =>
+    realTimeout(handler, ms === DESKTOP_AUTOMATION_TIMEOUT_MS ? 50 : ms, ...args)) as typeof setTimeout);
+  try {
+    const descriptor = (await readdir(dir)).find(file => file.startsWith('desktop-automation-'))!;
+    const { port, credential } = JSON.parse(await readFile(path.join(dir, descriptor), 'utf8'));
+    const session = { sessionId: descriptor.slice('desktop-automation-'.length, -'.json'.length),
+      projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+    async function send(command: object) {
+      const socket = createConnection({ host: '127.0.0.1', port });
+      const lines = createInterface({ input: socket })[Symbol.asyncIterator]();
+      try {
+        socket.write(JSON.stringify({ protocol: DESKTOP_AUTOMATION_PROTOCOL, credential, stream: { id: randomUUID() }, command }) + '\n');
+        return JSON.parse((await lines.next()).value).result;
+      } finally { socket.destroy(); }
+    }
+
+    const operationId = randomUUID();
+    const submit = { name: 'edit.submit', session, operationId, expectedRevision: revision,
+      operations: [{ name: 'shot.rename', shotId: IDS.shot, title: '新镜头' }] };
+    const status = { name: 'production.status', session, operationId };
+    const reconcile = { ...status, name: 'production.reconcile' };
+    expect(await send(submit)).toMatchObject({ ok: true, data: { status: 'running', operationId } });
+    await vi.waitFor(async () => expect(await send(status)).toMatchObject({
+      ok: true, data: { status: 'unknown', result: { outcomeUnknown: true }, recoveryTarget: { kind: 'batch' } },
+    }));
+    expect(editorProjectStore.getSnapshot()!.project.shots[0]!.name).toBe('新镜头');
+    expect(await send({ ...reconcile, session: { ...session, instanceId: session.instanceId + 1 } }))
+      .toMatchObject({ ok: false, code: 'NOT_FOUND' });
+    expect(await send(submit)).toMatchObject({ ok: true, data: { status: 'unknown' } });
+    expect(await send({ ...submit, operations: [{ ...submit.operations[0], title: '另一镜头' }] }))
+      .toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+    const settled = await send(reconcile);
+    expect(settled).toMatchObject({ ok: true, data: { status: 'completed', operationId, result: { ok: true, data: {
+      command: 'batch', changed: true, dirty: true, revision: revision + 1,
+    } } } });
+    expect(await send(reconcile)).toEqual(settled);
+    expect(await send(submit)).toEqual(settled);
+    expect(recoveries).toBe(1);
+    expect(dispatches).toBe(1);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+
+    const stale = { ...submit, operationId: randomUUID() };
+    await send(stale);
+    expect(await send({ ...status, operationId: stale.operationId }))
+      .toMatchObject({ ok: true, data: { status: 'failed', result: { ok: false, code: 'REVISION_CONFLICT' } } });
+    expect(editorProjectStore.getSnapshot()!.revision).toBe(revision + 1);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+  } finally {
+    timer.mockRestore();
+    stop();
+    editorProjectStore.clear();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
