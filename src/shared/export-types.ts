@@ -127,6 +127,7 @@ export const ExportRenderFrameRequestSchema = z
     shotId: z.uuid().optional(),
     shotLocalTimeMs: FrameTimeSchema.optional(),
     rgbaAttemptId: JobIdSchema.optional(),
+    rgbaBaseFrameIndex: FrameIndexSchema.optional(),
     videoFrames: z.array(ExportVideoFrameMediaSchema).max(EXPORT_VIDEO_FRAME_CACHE_LIMIT).optional(),
     videoFrameCacheTouches: z.array(ExportVideoFrameKeySchema).max(EXPORT_VIDEO_FRAME_CACHE_LIMIT).optional(),
   })
@@ -137,6 +138,10 @@ export const ExportRenderFrameRequestSchema = z
         code: 'custom',
         message: 'Shot identity and Shot-local time must be supplied together.',
       });
+    }
+    if (frame.rgbaBaseFrameIndex !== undefined &&
+        (!frame.rgbaAttemptId || !frame.shotId || frame.rgbaBaseFrameIndex >= frame.frameIndex)) {
+      context.addIssue({ code: 'custom', message: 'Invalid RGBA patch base.' });
     }
     const keys = [...(frame.videoFrameCacheTouches ?? []), ...(frame.videoFrames ?? []).map(({ assetId }) => assetId)];
     if ((keys.length > 0 && frame.shotId === undefined) || keys.length > EXPORT_VIDEO_FRAME_CACHE_LIMIT ||
@@ -185,6 +190,26 @@ export const ExportFrameReadySchema = z.union([
       });
     }
   });
+
+const ExportFramePatchSchema = z.object({
+  ...frameReadyShape, shotId: z.uuid(), shotLocalTimeMs: FrameTimeSchema,
+  rgbaAttemptId: JobIdSchema, rgbaBaseFrameIndex: FrameIndexSchema,
+  rgbaPatch: z.object({
+    x: z.number().int().nonnegative(), y: z.number().int().nonnegative(),
+    width: z.number().int().positive(), height: z.number().int().positive(),
+    bytes: z.instanceof(Uint8Array),
+  }).strict().nullable(),
+}).strict().superRefine((frame, context) => {
+  const patch = frame.rgbaPatch;
+  if (frame.rgbaBaseFrameIndex >= frame.frameIndex || frame.width * frame.height * 4 > MAX_RAW_EXPORT_FRAME_BYTES ||
+      (patch && (patch.x + patch.width > frame.width || patch.y + patch.height > frame.height ||
+        patch.width * patch.height * 4 !== patch.bytes.byteLength || patch.width * patch.height > frame.width * frame.height / 3))) {
+    context.addIssue({ code: 'custom', message: 'Invalid bounded RGBA raster patch.' });
+  }
+});
+
+/** Only the hidden IPC transport uses patches; the formal encoder still consumes full CFR slots. */
+export const ExportFrameTransportReadySchema = z.union([ExportFrameReadySchema, ExportFramePatchSchema]);
 
 export const ExportFrameFailedSchema = z
   .object({
@@ -315,6 +340,7 @@ export type ExportRenderFrameRequest = z.infer<
   typeof ExportRenderFrameRequestSchema
 >;
 export type ExportFrameReady = z.infer<typeof ExportFrameReadySchema>;
+export type ExportFrameTransportReady = z.infer<typeof ExportFrameTransportReadySchema>;
 export type ExportFrameFailed = z.infer<typeof ExportFrameFailedSchema>;
 export type ExportJobStatus = z.infer<typeof ExportJobStatusSchema>;
 export type ExportJobPhase = z.infer<typeof ExportJobPhaseSchema>;

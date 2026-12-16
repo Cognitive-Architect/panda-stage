@@ -2,7 +2,7 @@ import { BrowserWindow } from 'electron';
 import path from 'node:path';
 import {
   ExportFrameFailedSchema,
-  ExportFrameReadySchema,
+  ExportFrameTransportReadySchema,
   ExportLoadProbeRequestSchema,
   ExportLoadFormalRequestSchema,
   ExportFormalLoadedSchema,
@@ -10,6 +10,7 @@ import {
   ExportRenderFrameRequestSchema,
   type ExportFrameFailed,
   type ExportFrameReady,
+  type ExportFrameTransportReady,
   type ExportLoadProbeRequest,
   type ExportLoadFormalRequest,
   type ExportFormalLoaded,
@@ -46,6 +47,7 @@ interface PendingRequest<TRequest, TResponse> {
 export class HiddenWindowManager {
   readonly supportsRawRgba = true;
   readonly directTargetOutput = process.env.PANDA_STAGE_EXPORT_DIRECT_TARGET === '1';
+  private rawFrameBase: Extract<ExportFrameReady, { rgbaBytes: Uint8Array }> | undefined;
   private visualCacheGeneration = 0;
   private readonly dirtyRects = process.env.PANDA_STAGE_EXPORT_DIRTY_RECTS === '1';
   private readonly frameTiming: boolean;
@@ -123,6 +125,7 @@ export class HiddenWindowManager {
   }
 
   invalidateVisualCache(): void {
+    this.rawFrameBase = undefined;
     this.visualCacheGeneration += 1;
     this.canRetainLoadedWindow = false;
     if (!this.jobModeLock && this.formalReuseIdle) this.close();
@@ -170,6 +173,7 @@ export class HiddenWindowManager {
   releaseJob(jobId?: string): void {
     const ownedJobId = this.loadedJobId ?? this.pendingFormalLoad?.request.jobId ?? this.pendingLoad?.request.jobId;
     if (jobId && ownedJobId && jobId !== ownedJobId) return;
+    this.rawFrameBase = undefined;
     const lock = this.jobModeLock;
     this.jobModeLock = null;
     const window = this.getWindow();
@@ -387,6 +391,15 @@ export class HiddenWindowManager {
     rawRequest: ExportRenderFrameRequest,
   ): Promise<ExportFrameReady> {
     const request = ExportRenderFrameRequestSchema.parse(rawRequest);
+    const base = this.rawFrameBase;
+    const offerBase = this.dirtyRects && this.windowDrawMode === 'explicit-sync' && !this.directTargetOutput &&
+      request.rgbaAttemptId && base?.rgbaAttemptId === request.rgbaAttemptId &&
+      base.jobId === request.jobId && base.frameIndex < request.frameIndex;
+    if (offerBase) request.rgbaBaseFrameIndex = base.frameIndex;
+    else {
+      delete request.rgbaBaseFrameIndex;
+      this.rawFrameBase = undefined;
+    }
     const window = this.requireWindow();
     if (this.loadedJobId !== request.jobId) {
       throw new Error(`Hidden window has not loaded Job ${request.jobId}.`);
@@ -453,9 +466,9 @@ export class HiddenWindowManager {
     pending.resolve(payload);
   }
 
-  markFrameReady(senderId: number, rawPayload: ExportFrameReady): void {
+  markFrameReady(senderId: number, rawPayload: ExportFrameTransportReady): void {
     this.assertSender(senderId);
-    const payload = ExportFrameReadySchema.parse(rawPayload);
+    const payload = ExportFrameTransportReadySchema.parse(rawPayload);
     if (this.cancelledJobIds.has(payload.jobId)) return;
     const pending = this.pendingFrame;
     if (
@@ -479,6 +492,33 @@ export class HiddenWindowManager {
       pending.reject(new Error('Frame payload did not match the active export transport.'));
       return;
     }
+    if ('rgbaPatch' in payload) {
+      const base = this.rawFrameBase;
+      if (!base || payload.rgbaBaseFrameIndex !== pending.request.rgbaBaseFrameIndex || payload.rgbaBaseFrameIndex !== base.frameIndex ||
+          payload.jobId !== base.jobId || payload.rgbaAttemptId !== base.rgbaAttemptId ||
+          payload.width !== base.width || payload.height !== base.height) {
+        this.rawFrameBase = undefined;
+        this.canRetainLoadedWindow = false;
+        pending.reject(new Error('Hidden RGBA patch does not match the accepted base frame.'));
+        return;
+      }
+      const { rgbaPatch, ...identity } = payload;
+      const { jobId, frameIndex, timeMs, shotId, shotLocalTimeMs, width, height, rgbaAttemptId } = identity;
+      // The encoder or a frame checkpoint can still hold the old immutable
+      // bytes. Only allocate a new full buffer if pixels actually changed.
+      const rgbaBytes = rgbaPatch ? Uint8Array.from(base.rgbaBytes) : base.rgbaBytes;
+      if (rgbaPatch) for (let row = 0; row < rgbaPatch.height; row++) {
+        const rowBytes = rgbaPatch.width * 4;
+        rgbaBytes.set(rgbaPatch.bytes.subarray(row * rowBytes, (row + 1) * rowBytes),
+          ((rgbaPatch.y + row) * identity.width + rgbaPatch.x) * 4);
+      }
+      const complete = { jobId, frameIndex, timeMs, shotId, shotLocalTimeMs, width, height, rgbaAttemptId, rgbaBytes };
+      this.rawFrameBase = complete;
+      pending.resolve(complete);
+      return;
+    }
+    this.rawFrameBase = this.dirtyRects && !this.directTargetOutput && this.windowDrawMode === 'explicit-sync' &&
+      'rgbaBytes' in payload ? payload : undefined;
     pending.resolve(payload);
   }
 
@@ -550,6 +590,7 @@ export class HiddenWindowManager {
   }
 
   close(): void {
+    this.rawFrameBase = undefined;
     this.clearFormalReuseIdle();
     this.canRetainLoadedWindow = false;
     const cleanupError = new Error('Hidden window closed during cleanup.');

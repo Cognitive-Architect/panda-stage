@@ -159,13 +159,18 @@ function drawClipped(layer: Konva.Layer, context: CanvasRenderingContext2D, rect
  * Instances belong to a single hidden, explicit-sync renderer. */
 export class StageDirtyRectPainter {
   private previous: Scene | null = null;
+  private patchBounds: Rect | null | undefined;
 
-  reset(): void { this.previous = null; }
+  /** Null is an exact no-change draw; undefined needs full readback. */
+  rasterPatch(): Rect | null | undefined { return this.patchBounds; }
+
+  reset(): void { this.previous = null; this.patchBounds = undefined; }
 
   draw(layers: readonly Konva.Layer[], scope?: string): StageDirtyDraw {
     const layer = layers.length === 1 ? layers[0] : undefined;
     const previous = this.previous;
     this.previous = null;
+    this.patchBounds = undefined;
     if (!layer || !scope) {
       for (const current of layers) current.draw();
       return { mode: 'full', pixelUpperBound: null };
@@ -174,12 +179,18 @@ export class StageDirtyRectPainter {
     if (next && sameSurface(next, previous)) {
       const dirty = planDirtyRegions(previous, next);
       if (dirty?.length === 0) {
+        this.patchBounds = null;
         this.previous = next;
         return { mode: 'reused', pixelUpperBound: 0 };
       }
       const context = dirty && next.canvas.getContext('2d');
       if (context && dirty) {
         drawClipped(layer, context, dirty);
+        const x = Math.min(...dirty.map(rect => rect.x));
+        const y = Math.min(...dirty.map(rect => rect.y));
+        const width = Math.max(...dirty.map(rect => rect.x + rect.width)) - x;
+        const height = Math.max(...dirty.map(rect => rect.y + rect.height)) - y;
+        if (width * height <= next.width * next.height / 3) this.patchBounds = { x, y, width, height };
         this.previous = next;
         return { mode: 'partial', pixelUpperBound: dirty.reduce((sum, rect) => sum + rect.width * rect.height, 0) };
       }

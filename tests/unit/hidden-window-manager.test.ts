@@ -546,3 +546,49 @@ describe('HiddenWindowManager frame failure correlation', () => {
     manager.releaseJob();
   });
 });
+
+it('offers only the accepted raw baseline, reconstructs bounded patches and rejects stale patch lineage', async () => {
+  vi.stubEnv('PANDA_STAGE_EXPORT_DIRTY_RECTS', '1');
+  vi.stubEnv('PANDA_STAGE_EXPORT_DIRECT_TARGET', '0');
+  const manager = new HiddenWindowManager({ formalDrawMode: 'explicit-sync', formalPngMode: 'legacy-blob' });
+  try {
+    const startup = manager.prepareJob('formal');
+    manager.markReady(42);
+    await startup;
+    const jobId = randomUUID(), shotId = randomUUID(), rgbaAttemptId = randomUUID();
+    const loading = manager.loadFormal({ jobId, project: {} as unknown as Project, cameraMode: 'static', media: [], rgbaAttemptId,
+      renderSettings: { width: 4, height: 4, fps: 24, fit: 'fit', quality: 'standard', audio: false, transparent: false,
+        format: 'mp4', videoCodec: 'h264', audioCodec: 'aac' } });
+    manager.markFormalLoaded(42, { jobId, acknowledged: true });
+    await loading;
+    const request = (frameIndex: number) => ({ jobId, shotId, rgbaAttemptId, frameIndex, timeMs: frameIndex * 42, shotLocalTimeMs: frameIndex * 42 });
+    const frame = (index: number) => ({ ...request(index), width: 4, height: 4 });
+    const full = Uint8Array.from({ length: 64 }, (_, i) => i);
+    const first = manager.renderFrame(request(0));
+    manager.markFrameReady(42, { ...frame(0), rgbaBytes: full });
+    await expect(first).resolves.toMatchObject({ rgbaBytes: full });
+
+    const second = manager.renderFrame(request(1));
+    expect(FakeBrowserWindow.instances.at(-1)!.webContents.send.mock.calls.at(-1)?.[1])
+      .toMatchObject({ rgbaBaseFrameIndex: 0 });
+    manager.markFrameReady(42, { ...frame(1), rgbaBaseFrameIndex: 0,
+      rgbaPatch: { x: 1, y: 1, width: 1, height: 2, bytes: Uint8Array.from([90, 91, 92, 93, 94, 95, 96, 97]) },
+    });
+    const next = await second;
+    expect('rgbaBytes' in next && [...next.rgbaBytes.subarray(20, 24)]).toEqual([90, 91, 92, 93]);
+    expect('rgbaBytes' in next && [...next.rgbaBytes.subarray(36, 40)]).toEqual([94, 95, 96, 97]);
+    expect([...full.subarray(20, 24)]).toEqual([20, 21, 22, 23]);
+
+    const third = manager.renderFrame(request(2));
+    manager.markFrameReady(42, { ...frame(2), rgbaBaseFrameIndex: 1, rgbaPatch: null });
+    const reused = await third;
+    expect('rgbaBytes' in reused && reused.rgbaBytes).toBe('rgbaBytes' in next && next.rgbaBytes);
+
+    const fourth = manager.renderFrame(request(3));
+    manager.markFrameReady(42, { ...frame(3), rgbaBaseFrameIndex: 0, rgbaPatch: null });
+    await expect(fourth).rejects.toThrow(/accepted base frame/u);
+  } finally {
+    manager.close();
+    vi.unstubAllEnvs();
+  }
+});

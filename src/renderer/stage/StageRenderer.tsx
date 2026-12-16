@@ -776,10 +776,14 @@ export function StageRenderer({
             context.imageSmoothingQuality = 'high';
           }
         }
+        stageRenderer.dataset.stagePreviousDrawnRenderToken = stageRenderer.dataset.stageDrawnRenderToken ?? '';
+        stageRenderer.dataset.stageRasterPatch = '';
         let drawnLayerCount: number;
         if (dirtyScope && sceneLayers.length === 1) {
           const painter = dirtyRectPainter.current ?? (dirtyRectPainter.current = new StageDirtyRectPainter());
           const paint = painter.draw(sceneLayers, dirtyScope);
+          const patch = painter.rasterPatch();
+          if (patch !== undefined) stageRenderer.dataset.stageRasterPatch = JSON.stringify(patch);
           stageRenderer.dataset.stageDirtyPaintMode = paint.mode;
           stageRenderer.dataset.stageDirtyPixelUpperBound = paint.pixelUpperBound == null ? '' : String(paint.pixelUpperBound);
           drawnLayerCount = sceneLayers.length;

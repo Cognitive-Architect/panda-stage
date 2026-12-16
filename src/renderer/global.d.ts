@@ -5,7 +5,7 @@ import type {
   ExportCancelRenderRequest,
   ExportFormalLoaded,
   ExportFrameFailed,
-  ExportFrameReady,
+  ExportFrameTransportReady,
   ExportLoadFormalRequest,
   ExportLoadProbeRequest,
   ExportProbeLoaded,
@@ -69,7 +69,7 @@ declare global {
       onCancelExport: (
         callback: (request: ExportCancelRenderRequest) => void,
       ) => () => void;
-      frameReady: (payload: ExportFrameReady) => void;
+      frameReady: (payload: ExportFrameTransportReady) => void;
       frameFailed: (payload: ExportFrameFailed) => void;
     };
   }

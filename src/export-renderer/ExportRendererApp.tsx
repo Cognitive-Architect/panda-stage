@@ -38,6 +38,7 @@ import { evaluateFormalExportFrame } from './evaluateExportShotAtTime';
 import { resolveProductPreviewSubtitleStyle } from '../renderer/shell/productPreviewModel';
 import {
   isExactExportFrameDrawn,
+  exportFrameRenderToken,
   isExactExportFrameReady,
   readExportStageReadiness,
 } from './export-frame-readiness';
@@ -571,6 +572,17 @@ export function ExportRendererApp(): React.JSX.Element {
           const readStartedAt = performance.now();
           const context = outputCanvas.getContext('2d');
           if (!context) throw new Error('Cannot read the composed video frame.');
+          const rgbaBaseFrameIndex = activeFrame.rgbaBaseFrameIndex;
+          if (canvas === outputCanvas && rgbaBaseFrameIndex !== undefined && stage.dataset.stageRasterPatch &&
+              stage.dataset.stagePreviousDrawnRenderToken === exportFrameRenderToken({
+                jobId: activeFrame.jobId, frameIndex: rgbaBaseFrameIndex,
+              })) {
+            const bounds = JSON.parse(stage.dataset.stageRasterPatch) as { x: number; y: number; width: number; height: number } | null;
+            const patch = bounds ? context.getImageData(bounds.x, bounds.y, bounds.width, bounds.height).data : null;
+            return { payload: { rgbaAttemptId, rgbaBaseFrameIndex, rgbaPatch: bounds && patch
+              ? { ...bounds, bytes: new Uint8Array(patch.buffer, patch.byteOffset, patch.byteLength) } : null },
+              timing: null, readbackMs: performance.now() - readStartedAt };
+          }
           // ImageData is unpremultiplied sRGB RGBA8, in top-to-bottom row order.
           const pixels = context.getImageData(0, 0, outputCanvas.width, outputCanvas.height).data;
           return { payload: { rgbaAttemptId, rgbaBytes: new Uint8Array(pixels.buffer, pixels.byteOffset, pixels.byteLength) },
@@ -612,7 +624,9 @@ export function ExportRendererApp(): React.JSX.Element {
                 sourceRasterWidth: canvas.width,
                 sourceRasterHeight: canvas.height,
                 pngMode: activePngMode,
-                framePayload: rgbaAttemptId ? 'rgba8' : 'png',
+                framePayload: 'rgbaPatch' in payload ? 'rgba8-patch' : rgbaAttemptId ? 'rgba8' : 'png',
+                transportBytes: 'rgbaPatch' in payload ? payload.rgbaPatch?.bytes.byteLength ?? 0 :
+                  'rgbaBytes' in payload ? payload.rgbaBytes.byteLength : payload.pngBytes.byteLength,
                 pixelReadbackMs: readbackMs,
                 requestToPayloadMs: activeFrameStartedAtRef.current === null ? null
                   : performance.now() - activeFrameStartedAtRef.current,

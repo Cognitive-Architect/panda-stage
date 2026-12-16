@@ -2,7 +2,7 @@ import { contextBridge } from 'electron';
 import { ProjectSchema } from '../domain';
 import {
   ExportFrameFailedSchema,
-  ExportFrameReadySchema,
+  ExportFrameTransportReadySchema,
   ExportCancelRenderRequestSchema,
   ExportLoadProbeRequestSchema,
   ExportLoadFormalRequestSchema,
@@ -11,7 +11,7 @@ import {
   ExportRenderFrameRequestSchema,
   type ExportFormalLoaded,
   type ExportFrameFailed,
-  type ExportFrameReady,
+  type ExportFrameTransportReady,
   type ExportProbeLoaded,
   type ExportLoadProbeRequest,
   type ExportLoadFormalRequest,
@@ -64,8 +64,8 @@ const hiddenApi = Object.freeze({
       (payload) => ExportCancelRenderRequestSchema.parse(payload),
       callback,
     ),
-  frameReady: (rawPayload: ExportFrameReady) => {
-    sendValidated(IPC_CHANNELS.EXPORT_FRAME_READY, ExportFrameReadySchema, rawPayload);
+  frameReady: (rawPayload: ExportFrameTransportReady) => {
+    sendValidated(IPC_CHANNELS.EXPORT_FRAME_READY, ExportFrameTransportReadySchema, rawPayload);
   },
   frameFailed: (rawPayload: ExportFrameFailed) => {
     sendValidated(IPC_CHANNELS.EXPORT_FRAME_FAILED, ExportFrameFailedSchema, rawPayload);
