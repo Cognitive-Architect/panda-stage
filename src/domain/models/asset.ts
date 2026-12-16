@@ -112,11 +112,23 @@ const ImageAssetV16Shape = {
       .optional(),
 };
 
+const ImageDerivedSourceSchema = z
+  .object({
+    sourceAssetId: IdSchema.optional(),
+    originalFormat: z.enum(['png', 'jpeg', 'webp', 'svg']).optional(),
+    origin: z.enum(['format-conversion', 'autorig-split', 'autorig-inpaint', 'autorig-extract']),
+    originalBasename: z.string().trim().min(1).max(260).optional(),
+    partSlot: z.string().trim().min(1).max(64).optional(),
+  })
+  .strict();
+
 const ImageAssetV22Schema = z
   .object({
     ...ImageAssetV16Shape,
     /** Internal vector frame owned by a reusable FLA Graphic Definition. */
     flaGraphicFrame: FlaGraphicFrameSchema.optional(),
+    /** Non-destructive provenance for converted (WebP/SVG) or AutoRig split/inpainted PNGs. */
+    derivedSource: ImageDerivedSourceSchema.optional(),
   })
   .strict()
   .superRefine((asset, context) => {

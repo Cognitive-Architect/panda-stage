@@ -1,19 +1,25 @@
 import { readId3AudioOffset, readMpegAudioHeader } from './mp3-header';
-import { open, stat } from 'node:fs/promises';
+import { open, readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 import {
   declaredMimeTypeForAssetPath,
   type AssetImportResultCode,
 } from '../../shared/asset-import-api';
+import {
+  inspectWebpDimensions,
+  sanitizeAndValidateSvg,
+} from './SafeImageConversionService';
 
 export type SupportedMediaKind = 'image' | 'audio';
 
 export interface InspectedMedia {
-  extension: '.png' | '.jpg' | '.jpeg' | '.mp3' | '.wav';
-  mimeType: 'image/png' | 'image/jpeg' | 'audio/mpeg' | 'audio/wav';
+  extension: '.png' | '.jpg' | '.jpeg' | '.webp' | '.svg' | '.mp3' | '.wav';
+  mimeType: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/svg+xml' | 'audio/mpeg' | 'audio/wav';
   kind: SupportedMediaKind;
   width?: number;
   height?: number;
+  /** True when the image must be safely converted to a derived internal PNG on import. */
+  requiresDerivedPngConversion?: boolean;
 }
 
 interface MediaDefinition {
@@ -40,6 +46,18 @@ const DEFINITIONS: Readonly<Record<string, MediaDefinition>> = {
     extension: '.jpeg',
     mimeType: 'image/jpeg',
     acceptedDeclaredMimeTypes: ['image/jpeg', 'image/jpg'],
+    kind: 'image',
+  },
+  '.webp': {
+    extension: '.webp',
+    mimeType: 'image/webp',
+    acceptedDeclaredMimeTypes: ['image/webp'],
+    kind: 'image',
+  },
+  '.svg': {
+    extension: '.svg',
+    mimeType: 'image/svg+xml',
+    acceptedDeclaredMimeTypes: ['image/svg+xml'],
     kind: 'image',
   },
   '.mp3': {
@@ -132,6 +150,24 @@ export class MediaInspectionService {
         return {
           ...definition,
           ...(await this.inspectJpeg(sourcePath, size)),
+        };
+      }
+      if (extension === '.webp') {
+        const buffer = await this.readRange(sourcePath, 0, Math.min(size, 64));
+        return {
+          ...definition,
+          ...inspectWebpDimensions(buffer),
+          requiresDerivedPngConversion: true,
+        };
+      }
+      if (extension === '.svg') {
+        const rawSvg = await readFile(sourcePath, 'utf8');
+        const validated = sanitizeAndValidateSvg(rawSvg);
+        return {
+          ...definition,
+          width: validated.width,
+          height: validated.height,
+          requiresDerivedPngConversion: true,
         };
       }
       if (extension === '.wav') {

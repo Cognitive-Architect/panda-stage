@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { CHARACTER_ACTION_SOURCE_MAX_RATE, CHARACTER_ACTION_SOURCE_MIN_RATE } from '../constants';
+import { AnimationPropertySchema } from './animationKeys';
 import { CharacterPartInstanceVisualSchema } from './character';
 import { FiniteNumberSchema, IdSchema, MillisecondsSchema, NameSchema } from './common';
 
@@ -9,6 +10,16 @@ const TimelineEventBaseShape = {
   startMs: MillisecondsSchema,
   endMs: MillisecondsSchema,
 };
+
+export const CharacterActionBlendModeSchema = z.enum(['override', 'additive']);
+export type CharacterActionBlendMode = z.infer<typeof CharacterActionBlendModeSchema>;
+
+export const CharacterActionChannelMaskSchema = z.strictObject({
+  partIds: z.array(IdSchema).max(128).optional(),
+  boneIds: z.array(IdSchema).max(64).optional(),
+  properties: z.array(AnimationPropertySchema).max(AnimationPropertySchema.options.length).optional(),
+});
+export type CharacterActionChannelMask = z.infer<typeof CharacterActionChannelMaskSchema>;
 
 export const CharacterActionEventSchema = z.object({
   ...TimelineEventBaseShape,
@@ -37,6 +48,18 @@ export const CharacterActionEventSchema = z.object({
   amplitudeScale: FiniteNumberSchema.min(0).max(5).optional(),
   /** Q63: Optional instance-level direction sign (+1 forward, -1 mirrored/reversed). */
   directionSign: z.union([z.literal(1), z.literal(-1)]).optional(),
+  /** V5 / #1522 NLA stacking priority (ascending order applied; higher wins). */
+  priority: z.number().int().min(-1_000).max(1_000).optional(),
+  /** V5 / #1522 NLA blend weight in [0, 1]. */
+  weight: FiniteNumberSchema.min(0).max(1).optional(),
+  /** V5 / #1522 NLA blend mode (`override` or `additive`). */
+  blendMode: CharacterActionBlendModeSchema.optional(),
+  /** Optional transition fade-in duration inside this event range (ms). */
+  fadeInMs: MillisecondsSchema.optional(),
+  /** Optional transition fade-out duration inside this event range (ms). */
+  fadeOutMs: MillisecondsSchema.optional(),
+  /** V5.03 / #1522 Body-part / Bone channel mask (e.g. upper-body wave + lower-body walk). */
+  mask: CharacterActionChannelMaskSchema.optional(),
 }).strict().superRefine((event, context) => {
   if (event.endMs <= event.startMs) {
     context.addIssue({ code: 'custom', path: ['endMs'], message: 'Character action ranges must have positive duration.' });
@@ -50,6 +73,21 @@ export const CharacterActionEventSchema = z.object({
         message: 'Character action source ranges must have positive duration.',
       });
     }
+  }
+});
+
+/**
+ * V4.05 (Q62–Q63): Discrete point event changing one Adaptive Part's runtime
+ * drawOrder at `startMs` (`drawOrder: null` restores definition order).
+ */
+export const CharacterPartOrderEventSchema = z.strictObject({
+  ...TimelineEventBaseShape,
+  type: z.literal('character-part-order'),
+  partId: IdSchema,
+  drawOrder: z.number().int().min(-10_000).max(10_000).nullable(),
+}).superRefine((event, context) => {
+  if (event.startMs !== event.endMs) {
+    context.addIssue({ code: 'custom', path: ['endMs'], message: 'Character Part draw-order switches are point events.' });
   }
 });
 

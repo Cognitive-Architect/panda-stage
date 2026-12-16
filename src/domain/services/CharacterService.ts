@@ -611,12 +611,18 @@ export class CharacterService {
       partIds: nextPartIds,
       boneIds: new Set((character.bones ?? []).map((bone) => bone.id)),
     });
+    const nextBitmapSkins = character.bitmapSkins?.filter((skin) => nextPartIds.has(skin.partId));
+    const bitmapSkinsChanged =
+      (nextBitmapSkins?.length ?? 0) !== (character.bitmapSkins?.length ?? 0);
     const draftCandidate: AdaptivePartsCharacter = {
       ...character,
       sourceRootTransform: definition.sourceRootTransform,
       parts: [...definition.parts],
       ...(prunedVectorSkins.changed
         ? { vectorSkins: prunedVectorSkins.skins.length > 0 ? prunedVectorSkins.skins : undefined }
+        : {}),
+      ...(bitmapSkinsChanged
+        ? { bitmapSkins: nextBitmapSkins && nextBitmapSkins.length > 0 ? nextBitmapSkins : undefined }
         : {}),
       // Removing a Part locally drops only its Bone binding; the Bone stays.
       ...(missingBonePartIds.size > 0
@@ -649,6 +655,7 @@ export class CharacterService {
         faceBinding: character.faceBinding ?? null,
         headMotionBinding: character.headMotionBinding ?? null,
         vectorSkins: character.vectorSkins ?? null,
+        bitmapSkins: character.bitmapSkins ?? null,
       }) ===
       JSON.stringify({
         sourceRootTransform: next.sourceRootTransform,
@@ -656,6 +663,7 @@ export class CharacterService {
         faceBinding: next.faceBinding ?? null,
         headMotionBinding: next.headMotionBinding ?? null,
         vectorSkins: next.vectorSkins ?? null,
+        bitmapSkins: next.bitmapSkins ?? null,
       })
     ) {
       return project;
@@ -686,7 +694,7 @@ export class CharacterService {
       const ownedLayerIds = new Set(content.layers.flatMap((layer) =>
         layer.source.kind === 'character' && layer.source.characterId === character.id ? [layer.id] : []));
       const remaining = content.timelineEvents.filter((event) =>
-        event.type !== 'character-part-attachment' ||
+        (event.type !== 'character-part-attachment' && event.type !== 'character-part-order') ||
         !ownedLayerIds.has(event.layerId) ||
         !removedPartIds.has(event.partId));
       return remaining.length === content.timelineEvents.length ? content.timelineEvents : remaining;

@@ -119,7 +119,9 @@ function maximumContentEndMs(
     ...(content.creativeIntents?.map(intent => intent.endMs) ?? []),
     ...content.dialogues.map((dialogue) => Math.max(dialogue.endMs, dialogue.subtitleWindow?.endMs ?? 0)),
     ...content.timelineEvents.map((event) =>
-      event.type === 'character-part-attachment' ? event.startMs + 1 : event.endMs),
+      event.type === 'character-part-attachment' || event.type === 'character-part-order'
+        ? event.startMs + 1
+        : event.endMs),
     ...content.layers.flatMap((layer) => layer.shotMotion?.tracks.map((track) => track.keys.at(-1)?.timeMs ?? 0) ?? []),
     ...content.layers.map((layer) => layer.depthKeys?.at(-1)?.timeMs ?? 0),
     ...content.layers.map((layer) => layer.parentKeys?.at(-1)?.timeMs ?? 0),
@@ -636,6 +638,12 @@ export function buildShotFromTemplateSnapshot(
           : attachment,
       };
     }
+    if (event.type === 'character-part-order' && characterSourceId) {
+      return {
+        ...event,
+        partId: remap.partId?.(characterSourceId, event.partId) ?? event.partId,
+      };
+    }
     if (event.type === 'expression' && remap.expressionId && characterSourceId) {
       return {
         ...event,
@@ -646,6 +654,14 @@ export function buildShotFromTemplateSnapshot(
       return {
         ...event,
         actionId: remap.actionId(characterSourceId, event.actionId),
+        ...(event.mask?.partIds && remap.partId
+          ? {
+              mask: {
+                ...event.mask,
+                partIds: event.mask.partIds.map((pid) => remap.partId!(characterSourceId, pid)),
+              },
+            }
+          : {}),
       };
     }
     if (
