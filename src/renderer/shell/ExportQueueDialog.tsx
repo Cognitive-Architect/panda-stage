@@ -198,7 +198,8 @@ export function ExportQueueDialog({ onClose }: { onClose: () => void }) {
               {state === 'completed' && item.format !== 'audit' && item.review?.excerpts?.length !== 0 && button('显示文件', FolderOpen, { kind: 'reveal', jobId })}
               {finished ? button('移除记录', Trash2, { kind: 'dismiss', jobId }) : button('取消任务', X, () => setDiscard(jobId))}
             </>}
-          </div>
+            <SeriesDeliveryPanel />
+      </div>
           {expanded === jobId && item.review && <ReviewDetails report={item.review} />}
           {expanded === jobId && item.canReview && <ReviewTools item={item} previous={previous}
             choose={setPrevious} run={run} pending={pending} />}

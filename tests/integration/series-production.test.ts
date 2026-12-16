@@ -77,7 +77,7 @@ it('creates five real projects, durably retains an incomplete third, and resumes
     expect((await projects.openReadOnly(three!.projectRoot!)).project).toEqual(modified);
     expect((await readdir(parent)).filter(name => name.startsWith('分集 ') && name.endsWith('.pandastage'))).toHaveLength(5);
     const preparedQueue = new ExportQueueStore(path.join(parent, 'export-queue'), {
-      encryptStringAsync: async (value: string) => Buffer.from(value), decryptStringAsync: async (bytes: Buffer) => ({ result: bytes.toString() }),
+      encryptStringAsync: async (value: string) => Buffer.from(value), decryptStringAsync: async (bytes: Buffer) => ({ result: bytes.toString(), shouldReEncrypt: false }),
     }, { getCurrentProjectSnapshot: () => null });
     const neverRender = vi.fn(() => { throw new Error('paused jobs must not start'); });
     const queue = new ExportQueue(preparedQueue, { getActiveJobId: () => null, getJob: () => null, startFormalExport: neverRender,

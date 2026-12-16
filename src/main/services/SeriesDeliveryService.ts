@@ -44,7 +44,7 @@ export class SeriesDeliveryService {
     for (const [sourceIndex, source] of batch.sources.entries()) {
       const expectedJobs = source.presets.map(preset => occurrenceId(batch.batchId, [], [source.projectId, source.sequenceId, preset.id].join('/')));
       if (action.kind === 'submit' && expectedJobs.every(job => existingById.has(job))) {
-        result.push(...expectedJobs.map(job => ({ jobId: job, existing: true, ...existingById.get(job) })));
+        result.push(...expectedJobs.map(job => ({ existing: true, ...existingById.get(job)! })));
         continue;
       }
       try {
