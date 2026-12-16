@@ -72,6 +72,7 @@ export class ExportFrameCheckpoint {
   private readonly files = new Map<string, CheckpointFile>();
   private bytes = 0;
   private writesDisabled = false;
+  private writeTail = Promise.resolve();
 
   private constructor(
     private readonly directory: string,
@@ -153,7 +154,13 @@ export class ExportFrameCheckpoint {
     finally { await file.close().catch(() => {}); }
   }
 
-  async retain(index: number, bytes: Uint8Array): Promise<void> {
+  retain(index: number, bytes: Uint8Array): Promise<void> {
+    const write = this.writeTail.then(() => this.retainOne(index, bytes));
+    this.writeTail = write;
+    return write;
+  }
+
+  private async retainOne(index: number, bytes: Uint8Array): Promise<void> {
     const name = this.name(index);
     if (!name || this.writesDisabled || !bytes.byteLength || bytes.byteLength > MAX_RAW_EXPORT_FRAME_BYTES) return;
     const pending = path.join(this.directory, name + '.' + randomUUID() + '.pending');
@@ -177,7 +184,8 @@ export class ExportFrameCheckpoint {
       }
       const handle = await open(pending, 'wx', 0o600);
       try {
-        await handle.writeFile(Buffer.concat([frameDigest(name, payload), payload], size));
+        await handle.writeFile(frameDigest(name, payload));
+        await handle.writeFile(payload);
       } finally { await handle.close(); }
       // Once renamed, an interrupted Electron process can reuse the entry.
       // OS/power-loss tearing is detected by length and checksum instead.

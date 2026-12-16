@@ -2052,6 +2052,7 @@ export class ExportService {
           ...videoUpdate,
         };
         let frameBytes: Uint8Array;
+        let checkpointWrite: Promise<void> | undefined;
         const heldKey = request.shotId && request.shotLocalTimeMs !== undefined
           ? schedule?.visualReuse?.keyFor(request.shotId, request.shotLocalTimeMs)
           : undefined;
@@ -2125,17 +2126,21 @@ export class ExportService {
             previousStill = { key: heldKey, bytes: frameBytes };
             schedule?.visualReuse?.retain(heldKey, frameBytes);
           } else if (frameCheckpoint && frameCheckpoint === schedule?.checkpoint?.()) {
-            // Record accepted source pixels, not the result of a sink write.
-            // Keep this single bounded writer off the encoder's ownership.
-            await frameCheckpoint.retain(frame.frameIndex, frameBytes);
-            this.throwIfCancelled(active);
+            // Journal and encode the same accepted bytes concurrently within
+            // the existing pending-frame limit. Neither owns the other's state.
+            checkpointWrite = frameCheckpoint.retain(frame.frameIndex, frameBytes);
           }
         }
 
         totalBytes += frameBytes.byteLength;
-        const writeTask = (schedule ? schedule.write(frame.fileName, frameBytes)
-          : this.fileSystem.writeFrame(jobDirectory, frame.fileName, frameBytes))
-          .then(
+        const sinkWrite = schedule ? schedule.write(frame.fileName, frameBytes)
+          : this.fileSystem.writeFrame(jobDirectory, frame.fileName, frameBytes);
+        // Wait for both even on encoder failure so the accepted journal
+        // finishes before any software fallback or subsequent export opens it.
+        const settled = checkpointWrite ? Promise.allSettled([sinkWrite, checkpointWrite]).then(([sink]) => {
+          if (sink.status === 'rejected') throw sink.reason;
+        }) : sinkWrite;
+        const writeTask = settled.then(
             () => {
               record.completedFrames += 1;
               frameUpdate(record.completedFrames === 1 || record.completedFrames === record.totalFrames);
