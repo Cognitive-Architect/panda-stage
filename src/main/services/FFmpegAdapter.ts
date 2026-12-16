@@ -769,14 +769,14 @@ export class FFmpegAdapter {
     }
 
     const temporaryOutputPath = createTemporaryOutputPath(outputPath);
-    const args = this.buildMuxAudioMixArguments({
+    const args = [...this.buildMuxAudioMixArguments({
       videoPath,
       audioInputs,
       durationMs: request.audioMixPlan.durationMs,
       preserveSilentTail: request.audioMixPlan.preserveSilentTail === true,
       outputPath: temporaryOutputPath,
       overwrite: request.overwrite,
-    });
+    })];
     const filterIndex = args.indexOf('-filter_complex');
     const expandedFilters = args[filterIndex + 1];
     const filterScript = filterIndex >= 0 && expandedFilters && expandedFilters.length > 12_000

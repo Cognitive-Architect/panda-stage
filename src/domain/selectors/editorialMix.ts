@@ -45,7 +45,7 @@ function modelGains(mix: EditorialAudioMix, voice: Voice, speech: ReturnType<typ
   const { startMs, endMs } = voice.clip, fade = voice.fade;
   const relevant = voice.bus === 'music' && duck?.enabled
     ? speech.filter(span => span.endMs + duck.releaseMs > startMs && span.startMs - duck.attackMs < endMs) : [];
-  const shifted = relevant.flatMap(span => duck ? [span.startMs - duck.attackMs, span.startMs, span.endMs, span.endMs + duck.releaseMs] : []);
+  const shifted = relevant.flatMap(span => duck ? [span.startMs - Math.max(1, duck.attackMs), span.startMs, span.endMs - (duck.releaseMs === 0 ? 1 : 0), span.endMs, span.endMs + duck.releaseMs] : []);
   const boundaries = new Set([startMs, endMs, ...shifted, ...(channel?.keys ?? []).map(key => key.timeMs),
     ...(master?.keys ?? []).map(key => key.timeMs), ...(fade ? [startMs + fade.inMs, endMs - fade.outMs] : [])]);
   const points = [...boundaries].filter(time => time >= startMs && time <= endMs).sort((a, b) => a - b);
