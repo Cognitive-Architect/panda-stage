@@ -88,6 +88,7 @@
 
 .export-options-preview .product-preview-stage[data-output-fit='crop'] .stage-viewport {
   flex: none;
+  translate: var(--preview-crop-x) var(--preview-crop-y);
   width: var(--preview-crop-width);
   height: var(--preview-crop-height);
 }

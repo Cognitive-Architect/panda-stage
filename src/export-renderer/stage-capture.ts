@@ -30,17 +30,17 @@ export class ExportOutputSurfaces {
   private resized?: HTMLCanvasElement;
   private cropped?: HTMLCanvasElement;
 
-  resize(source: HTMLCanvasElement, width: number, height: number, fit?: 'fit' | 'crop', transparent = true, background?: string) {
-    const result = resizeExportOutputCanvas(source, width, height, fit, transparent, background, this.resized);
+  resize(source: HTMLCanvasElement, width: number, height: number, fit?: 'fit' | 'crop', transparent = true, background?: string, cropPosition?: number) {
+    const result = resizeExportOutputCanvas(source, width, height, fit, transparent, background, this.resized, cropPosition);
     if (result !== source) this.resized = result;
     return result;
   }
 
   composeAlignedRegion(source: HTMLCanvasElement, width: number, height: number,
-    region: ExportObservationRegion, fit: 'fit' | 'crop', transparent: boolean, background?: string) {
+    region: ExportObservationRegion, fit: 'fit' | 'crop', transparent: boolean, background?: string, cropPosition?: number) {
     if (!observationRegionFits(region, width, height) || (source.width === width && source.height === height) ||
         (region.width === width && region.height === height)) return undefined;
-    const output = fitExportRectangle(source.width, source.height, width, height, fit);
+    const output = fitExportRectangle(source.width, source.height, width, height, fit, cropPosition);
     // Translation by whole output pixels keeps the original source sampling
     // grid. Fractional destinations can filter differently at clipped edges
     // and must retain resize-then-crop.
@@ -91,17 +91,17 @@ export function composeCapturedExportOutput(
   const height = settings?.height ?? authorHeight;
   if (observationRegion && config.localizedObservationComposite && settings && 'fit' in settings) {
     const local = surfaces.composeAlignedRegion(source, width, height, observationRegion, settings.fit,
-      settings.transparent, settings.background);
+      settings.transparent, settings.background, settings.cropPosition);
     if (local) return local;
   }
   const output = settings && 'fit' in settings
-    ? surfaces.resize(source, width, height, settings.fit, settings.transparent, settings.background)
+    ? surfaces.resize(source, width, height, settings.fit, settings.transparent, settings.background, settings.cropPosition)
     : surfaces.resize(source, width, height);
   return observationRegion ? surfaces.crop(output, observationRegion) : output;
 }
 
 /** Rasterize the already-composed project canvas at the frozen output size. */
-export function resizeExportOutputCanvas(source: HTMLCanvasElement, width: number, height: number, fit?: 'fit' | 'crop', transparent = true, background?: string, reusable?: HTMLCanvasElement): HTMLCanvasElement {
+export function resizeExportOutputCanvas(source: HTMLCanvasElement, width: number, height: number, fit?: 'fit' | 'crop', transparent = true, background?: string, reusable?: HTMLCanvasElement, cropPosition?: number): HTMLCanvasElement {
   if (source.width === width && source.height === height && (!background || transparent)) return source;
   const { target, reused } = captureTarget(width, height, reusable === source ? undefined : reusable);
   const context = target.getContext('2d');
@@ -112,7 +112,7 @@ export function resizeExportOutputCanvas(source: HTMLCanvasElement, width: numbe
     context.fillStyle = background ?? '#000';
     context.fillRect(0, 0, width, height);
   }
-  const output = fit ? fitExportRectangle(source.width, source.height, width, height, fit)
+  const output = fit ? fitExportRectangle(source.width, source.height, width, height, fit, cropPosition)
     : { x: 0, y: 0, width, height };
   context.drawImage(source, output.x, output.y, output.width, output.height);
   return target;

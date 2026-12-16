@@ -119,7 +119,8 @@ export function prepareFrozenVisualReuse(
     const inputs = [
       payload, renderPath, candidate.projectRoot, candidate.projectId,
       project.width, project.height, settings.width, settings.height,
-      'fit' in settings ? [settings.fit, settings.transparent, settings.background] : null, solidClear,
+      'fit' in settings ? [settings.fit, settings.transparent, settings.background,
+        ...(settings.fit === 'crop' && settings.cropPosition !== undefined ? [settings.cropPosition] : [])] : null, solidClear,
       shot.id, shot.backgroundLayerId, shot.layers, sources,
     ];
     const identity = canShare ? digest([candidate.openInstanceId, inputs]) : 'local:' + shot.id;

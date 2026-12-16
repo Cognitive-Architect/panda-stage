@@ -247,6 +247,11 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, initial, p
       <label>画面适配<select value={output.fit} onChange={event => setOutput(value => ({ ...value, fit: event.target.value === 'crop' ? 'crop' : 'fit' }))}>
         <option value="fit">完整适配</option><option value="crop">填充裁切</option>
       </select></label>
+      {output.fit === 'crop' && output.width * project.height !== output.height * project.width && <label>
+        {output.width * project.height < output.height * project.width ? '左右取景' : '上下取景'}
+        <input type="range" min={0} max={100} value={Math.round(100 * (output.cropPosition ?? 0.5))}
+          onChange={event => setOutput(value => ({ ...value, cropPosition: Number(event.target.value) / 100 }))} />
+      </label>}
       {png ? <>
         {spriteSheet ? <>
           {scopeMode === 'shot' && exportableLayers.length > 0 ? <label>导出对象<select value={targetLayerId} onChange={event => {

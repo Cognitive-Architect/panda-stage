@@ -114,7 +114,7 @@ export interface ProductPreviewOverlayProps {
   embedded?: boolean;
   previewClip?: { startMs: number; endMs: number };
   outputLayerId?: string;
-  previewGeometry?: { width: number; height: number; fit: 'fit' | 'crop'; transparent: boolean; background?: string };
+  previewGeometry?: { width: number; height: number; fit: 'fit' | 'crop'; transparent: boolean; background?: string; cropPosition?: number };
   onPosition?(timeMs: number): void;
 }
 
@@ -977,9 +977,12 @@ export function ProductPreviewOverlay({
   const atEnd = durationMs > 0 && displayedTimeMs >= durationMs;
   const sourceRatio = project.width / project.height;
   const frameRatio = previewGeometry ? previewGeometry.width / previewGeometry.height : sourceRatio;
+  const pan = 0.5 - (previewGeometry?.cropPosition ?? 0.5);
   const displayGeometry = actualSize
     ? { width: project.width, height: project.height, maxWidth: 'none', maxHeight: 'none', flex: 'none' }
     : { aspectRatio: frameRatio, width: `min(100cqw, calc(100cqh * ${frameRatio}))`,
+        '--preview-crop-x': `${pan * (1 - Math.min(1, frameRatio / sourceRatio)) * 100}%`,
+        '--preview-crop-y': `${pan * (1 - Math.min(1, sourceRatio / frameRatio)) * 100}%`,
         '--preview-matte': previewGeometry?.background ?? '#000',
         '--preview-crop-width': `${Math.max(1, sourceRatio / frameRatio) * 100}%`,
         '--preview-crop-height': `${Math.max(1, frameRatio / sourceRatio) * 100}%` } as CSSProperties;

@@ -73,6 +73,23 @@ describe('cropExportObservationCanvas', () => {
   });
 });
 
+it('keeps the chosen side of a portrait crop and centers fitted output', () => {
+  const source = makeCanvas();
+  const context = { drawImage: vi.fn(), clearRect: vi.fn() };
+  vi.stubGlobal('document', { createElement: () => ({ getContext: () => context }) });
+  try {
+    const capture = new ExportOutputSurfaces();
+    capture.resize(source, 608, 1080, 'crop', true, undefined, 0);
+    expect(context.drawImage).toHaveBeenLastCalledWith(source, -0, 0, 1920, 1080);
+    capture.resize(source, 608, 1080, 'crop', true, undefined, 1);
+    expect(context.drawImage).toHaveBeenLastCalledWith(source, -1312, 0, 1920, 1080);
+    capture.resize(source, 1920, 800, 'crop', true, undefined, 0.25);
+    expect(context.drawImage).toHaveBeenLastCalledWith(source, 0, -70, 1920, 1080);
+    capture.resize(source, 1920, 2160, 'fit', true, undefined, 1);
+    expect(context.drawImage).toHaveBeenLastCalledWith(source, 0, 540, 1920, 1080);
+  } finally { vi.unstubAllGlobals(); }
+});
+
 it('reuses separate output and crop surfaces, clearing stale alpha on both', () => {
   const source = makeCanvas();
   const resizeContext = { drawImage: vi.fn(), clearRect: vi.fn(), fillRect: vi.fn() };
