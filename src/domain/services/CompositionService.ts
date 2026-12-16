@@ -107,7 +107,7 @@ export function planCompositionSeal(project: Project, shotId: string, selection:
         blockers.add(`“${layer.name}”的网格蒙皮暂不能无损封装。`);
     }
     if (inside && layer.source.kind === 'video') blockers.add(`视频层“${layer.name}”暂不能无损封装。`);
-    if (inside && (layer.visualEffects || layer.cameraSpace === 'screen' || layer.depth ||
+    if (inside && (layer.visualEffects || layer.effectStack?.length || layer.cameraSpace === 'screen' || layer.depth ||
       layer.depthKeys?.length || layer.endEffectorLocks?.some(lock => lock.space === 'stage')))
       blockers.add(`“${layer.name}”包含暂不能等效封装的效果或舞台空间设置。`);
   }
@@ -234,7 +234,7 @@ export function planCompositionUnwrap(project: Project, shotId: string, layerId:
   if (definition.width !== width || definition.height !== height || definition.crop || source.durationMs !== shot.durationMs ||
     layer.x !== width / 2 || layer.y !== height / 2 || layer.scaleX !== 1 || layer.scaleY !== 1 ||
     layer.rotationDeg !== 0 || layer.opacity !== 1 || layer.flipX || !layer.visible || layer.shotMotion || layer.compositionTiming || layer.compositionVolume !== undefined || layer.parentLayerId ||
-    layer.parentKeys?.length || layer.maskTargets || layer.visualEffects || layer.depth || layer.depthKeys?.length || layer.cameraSpace === 'screen') {
+    layer.parentKeys?.length || layer.maskTargets || layer.visualEffects || layer.effectStack?.length || layer.depth || layer.depthKeys?.length || layer.cameraSpace === 'screen') {
     blockers.add('实例有独立变形、时间范围、裁剪画幅或效果，当前不能无损展开；可保留合成。');
   }
   if (source.camera || source.backgroundLayerId) blockers.add('合成有独立机位或背景规则，当前不能无损展开。');

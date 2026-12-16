@@ -1,3 +1,5 @@
+import { editLayerEffectStack } from '../../domain/services/LayerEffectStackService';
+import { evaluateLayerEffectStack } from '../../domain/layer-effect-stack';
 import { evaluateShotAtTime } from '../../domain/evaluate-shot-at-time';
 import { sampleAttachedParticles } from '../../domain/particle-attachment';
 import { setParticleEmitter } from '../../domain/services/ParticleEmitterService';
@@ -901,6 +903,19 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       }, '桌面自动化批量编辑');
       return outcome(current.revision, { command: command.name, steps,
         ...(references.size > 0 ? { references: Object.fromEntries(references) } : {}) });
+    }
+    if (command.name === 'effects.stack.edit') {
+      const edited = editorProjectStore.editProject(project =>
+        editLayerEffectStack(project, command.shotId, command.layerIds, command.edit), '编辑有序图层效果');
+      const layers = edited.shots.find(shot => shot.id === command.shotId)?.layers.filter(layer => command.layerIds.includes(layer.id));
+      return outcome(current.revision, { command: command.name,
+        layers: layers?.map(layer => ({ layerId: layer.id, effectStack: layer.effectStack ?? [] })) ?? [] });
+    }
+    if (command.name === 'effects.stack.inspect') {
+      const layer = current.project.shots.find(shot => shot.id === command.shotId)?.layers.find(row => row.id === command.layerId);
+      if (!layer) return fail('NOT_FOUND', '找不到该效果图层。');
+      return outcome(current.revision, { command: command.name, layerId: layer.id, legacy: layer.visualEffects,
+        effects: layer.effectStack ?? [], evaluated: evaluateLayerEffectStack(layer.effectStack, command.timeMs ?? 0) ?? [] });
     }
     if (command.name === 'effects.emitter.set') {
       const result = editorProjectStore.editProjectWithResult(project => {

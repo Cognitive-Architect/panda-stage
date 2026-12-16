@@ -1,3 +1,4 @@
+import type { EvaluatedLayerEffect } from '../../domain/models/layerEffectStack';
 import { ParticleSprites } from './ParticleSprites';
 import type { ActiveSubtitleCaption } from '../../shared/preview/dialogue-subtitle';
 import {
@@ -250,6 +251,7 @@ function buildStagePrewarmSources(
 interface StagePartImagesProps {
   ownerLayerId: string;
   effects?: LayerVisualEffects;
+  effectStack?: readonly EvaluatedLayerEffect[];
   parts: readonly StageRenderPart[];
   images: ReadonlyMap<string, HTMLImageElement>;
   composite: boolean;
@@ -267,6 +269,7 @@ interface StagePartImagesProps {
 export function StagePartImages({
   ownerLayerId,
   effects,
+  effectStack,
   parts,
   images,
   composite,
@@ -330,7 +333,8 @@ export function StagePartImages({
   );
   const cacheEligible = composite && complete && orderedParts.length >= 2 &&
     visualBounds.width > 0 && visualBounds.height > 0;
-  const cacheInputSignature = (cacheEligible || (effects && (structuredCanvas || complete)))
+  const withEffects = Boolean(effects || effectStack?.length);
+  const cacheInputSignature = (cacheEligible || (withEffects && (structuredCanvas || complete)))
     ? createStageCompositeCacheSignature({
       ownerLayerId,
       composite,
@@ -339,7 +343,7 @@ export function StagePartImages({
       headGroup,
       orderedParts,
       images,
-      layerEffects: effects ? { effects, structuredVisual, resources } : undefined,
+      layerEffects: withEffects ? { effects, stack: effectStack, structuredVisual, resources } : undefined,
       pinWarp: evaluatedPinWarp,
     }) : null;
   const appliedEffects = useRef<{ signature: string; sources: (HTMLImageElement | undefined)[] } | null>(null);
@@ -347,12 +351,12 @@ export function StagePartImages({
   useLayoutEffect(() => {
     const visual = visualRef.current;
     if (!visual) return;
-    if (effects && cacheInputSignature !== null && (structuredCanvas || complete)) {
+    if (withEffects && cacheInputSignature !== null && (structuredCanvas || complete)) {
       const sources = [...orderedParts, ...resources].map(({ id }) => images.get(id));
       const previous = appliedEffects.current;
       if (!forceCompositeCacheRebuild && visual.isCached() && previous?.signature === cacheInputSignature &&
         sources.length === previous.sources.length && sources.every((image, index) => image === previous.sources[index])) return;
-      cacheLayerVisualEffects(visual, structuredCanvas?.rect ?? visualBounds, effects);
+      cacheLayerVisualEffects(visual, structuredCanvas?.rect ?? visualBounds, effects, effectStack);
       cachedVisualSignatureRef.current = null;
       appliedEffects.current = { signature: cacheInputSignature, sources };
       if (scheduleLayerDraw) visual.getLayer()?.batchDraw();
@@ -414,6 +418,7 @@ export function StagePartImages({
     complete,
     effects,
     forceCompositeCacheRebuild,
+    effectStack, withEffects,
     headGroup,
     images,
     orderedParts,
@@ -536,7 +541,7 @@ export function StagePartImages({
 }
 
 const PersistentStageParts = memo(StagePartImages, (before, after) => {
-  if (shouldForceCompositeCacheRebuild() || before.effects || after.effects ||
+  if (shouldForceCompositeCacheRebuild() || before.effects || after.effects || before.effectStack || after.effectStack ||
       before.pinWarp || after.pinWarp || before.evaluatedPinWarp || after.evaluatedPinWarp) return false;
   return canRetainStagePartNodes(before, after);
 });
@@ -748,7 +753,7 @@ export function StageRenderer({
 
   const dirtyEligible = (dirtyRectScope !== undefined || previewDirtyRectScope !== undefined) && !directOutput && !displayCaption && !displayCaptions?.length &&
     !layerEffectPreview && !coverageMaskClips.clips.size && !displayModel?.layers.some(layer =>
-      layer.visualEffects || layer.pinWarp?.status === 'valid');
+      layer.visualEffects || layer.effectStack?.length || layer.pinWarp?.status === 'valid');
   const dirtyScope = dirtyEligible && !showStageLabel ? dirtyRectScope : undefined;
   useLayoutEffect(() => {
     currentPreviewDirtyScope.current = ready && dirtyEligible && !shouldForceCompositeCacheRebuild()
@@ -1054,6 +1059,7 @@ export function StageRenderer({
                   }
                   effects={layerEffectPreview?.shotId === displayModel!.shotId &&
                     layerEffectPreview.layerId === layer.id ? layerEffectPreview.effects : layer.visualEffects}
+                  effectStack={layer.effectStack}
                   evaluatedPinWarp={layer.pinWarp ?? null}
                   headGroup={layer.visual.headGroup}
                   images={imageState.images}

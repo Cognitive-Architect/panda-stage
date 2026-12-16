@@ -1,3 +1,4 @@
+import type { EvaluatedLayerEffect } from '../../../domain/models/layerEffectStack';
 import { ParticleSprites } from '../../stage/ParticleSprites';
 import { wrapCompositionPartClips } from '../../stage/coverageMaskClip';
 import { readCanvasControlColor } from './canvasControlColors';
@@ -103,6 +104,7 @@ export interface SelectionClickModifiers {
 export interface SelectableLayerProps {
   characterMotion?: CharacterMotionCanvas;
   effects?: LayerVisualEffects;
+  effectStack?: readonly EvaluatedLayerEffect[];
   characterView?: CharacterView | null;
   selectedCharacterNodeId?: CharacterNodeId | null;
   /** Compatibility primary image for ordinary/legacy callers. */
@@ -249,6 +251,7 @@ export function InteractiveSelectableLayer(props: SelectableLayerProps): React.J
 export function SelectableLayer({
   characterMotion,
   effects,
+  effectStack,
   characterView,
   selectedCharacterNodeId,
   image,
@@ -853,17 +856,21 @@ export function SelectableLayer({
             <Line points={[0, -36, 0, 36]} stroke={selected ? selectionStroke : guideStroke} strokeWidth={4} />
           </Group>
         ) : visual?.compositionCrop ? (
-          <Group ref={cacheCompositeVisual} clipX={visual.compositionCrop.x} clipY={visual.compositionCrop.y}
-            clipWidth={visual.compositionCrop.width} clipHeight={visual.compositionCrop.height}>
-            <Rect {...visual.compositionCrop} fill="transparent" />
-            {visiblePartImages.map(entry => wrapCompositionPartClips(renderMotionPart(entry), entry.part.compositionClips, entry.part.partId))}
+          <Group ref={effects || effectStack?.length ? node => {
+            if (node) cacheLayerVisualEffects(node, visual.compositionCrop!, effects, effectStack);
+          } : cacheCompositeVisual}>
+            <Group clipX={visual.compositionCrop.x} clipY={visual.compositionCrop.y}
+              clipWidth={visual.compositionCrop.width} clipHeight={visual.compositionCrop.height}>
+              <Rect {...visual.compositionCrop} fill="transparent" />
+              {visiblePartImages.map(entry => wrapCompositionPartClips(renderMotionPart(entry), entry.part.compositionClips, entry.part.partId))}
+            </Group>
           </Group>
         ) : flaGraphicEditProjection && !flaGraphicEditPartId ? (
           <FlaGraphicStructureProjection {...flaGraphicEditProjection} />
-        ) : effects && !pinWarpOwnsEffects && (structuredVisual || completeVisualReady) ? (
+        ) : (effects && !pinWarpOwnsEffects || effectStack?.length) && (structuredVisual || completeVisualReady) ? (
           <Group name="selectable-layer-effects" ref={(node) => {
             if (!node) return;
-            cacheLayerVisualEffects(node, effectBounds, effects);
+            cacheLayerVisualEffects(node, effectBounds, pinWarpOwnsEffects ? undefined : effects, effectStack);
             node.getLayer()?.batchDraw();
           }}>
             {structuredVisual ?? renderedParts}

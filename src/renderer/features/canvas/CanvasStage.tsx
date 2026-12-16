@@ -3612,6 +3612,7 @@ export function CanvasStage({
                                  ? temporalCanvasModel?.positionAuthoringShakeOffset
                                  : null
                              }
+                            effectStack={stageLayer.evaluated.effectStack}
                             effects={activeEffects?.layerId === layer.id ? activeEffects.effects : layer.visualEffects}
                             pinWarp={pinWarp}
                             pinWarpEditing={pinWarpEditing}

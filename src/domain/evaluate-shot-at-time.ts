@@ -1,3 +1,4 @@
+import { evaluateLayerEffectStack } from './layer-effect-stack';
 import { resolveActiveSkinIdAtTime, resolveEffectiveRig, resolveLayerCharacter } from './selectors/layerCharacterAppearance';
 import { applyLayerParenting, resolveActiveLayerParentScope, resolvePreparedConstraintGroups, resolvePreparedParentScope } from './layer-parent-space';
 import { resolveLayerAnimationTimeLink } from './animation-time-link';
@@ -100,6 +101,7 @@ import { evaluateLayerPinWarp, type EvaluatedPinWarp } from './pin-warp';
  */
 export interface EvaluatedLayer {
   visualEffects?: import('./models/layerVisualEffects').LayerVisualEffects;
+  effectStack?: import('./models/layerEffectStack').EvaluatedLayerEffect[];
   /**
    * Resolved author-level coverage mask relation for this exact frame (#1454).
    * A `mask-layer` Layer supplies coverage and must not be drawn as ordinary
@@ -1397,7 +1399,9 @@ function evaluatePreparedShot(
         ? resolveAuthoredMouthOpenOverride(project, layer)
         : null;
 
+    const effectStack = evaluateLayerEffectStack(layer.effectStack, timeMs);
     const pose: EvaluatedLayer = {
+      ...(effectStack ? { effectStack } : {}),
       id: layer.id,
       ...(pinWarp ? { pinWarp } : {}),
       ...(animationValues ? { animationValues, animationTimeMs: timeMs } : {}),

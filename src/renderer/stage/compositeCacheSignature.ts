@@ -1,3 +1,4 @@
+import type { EvaluatedLayerEffect } from '../../domain/models/layerEffectStack';
 import type {
   EvaluatedFlaGraphicVisual,
   EvaluatedPinWarp,
@@ -17,7 +18,8 @@ export interface StageCompositeCacheSignatureInput {
   orderedParts: readonly StageRenderPart[];
   images: ReadonlyMap<string, unknown>;
   layerEffects?: {
-    effects: LayerVisualEffects;
+    effects?: LayerVisualEffects;
+    stack?: readonly EvaluatedLayerEffect[];
     structuredVisual?: EvaluatedFlaGraphicVisual;
     resources: readonly StageRenderResource[];
   };
@@ -120,6 +122,7 @@ export function createStageCompositeCacheSignature({
     complete,
     visualBounds,
     effects: layerEffects?.effects,
+    ...(layerEffects?.stack ? { effectStack: layerEffects.stack } : {}),
     graphic: layerEffects && graphicCacheInput(layerEffects.structuredVisual),
     resources: layerEffects?.resources.map(({ id, sourceUrl, asset }) =>
       [id, sourceUrl, asset.sha256, asset.width, asset.height, images.has(id)]),

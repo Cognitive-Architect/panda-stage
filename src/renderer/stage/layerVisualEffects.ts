@@ -1,5 +1,7 @@
 import type Konva from 'konva';
-import type { LayerVisualEffects } from '../../domain/models/layerVisualEffects';
+import type { EvaluatedLayerEffect, LayerEffectSettings } from '../../domain/models/layerEffectStack';
+import { createSeededRng } from '../../domain/geometry/radialBurst';
+import { defaultLayerVisualEffects, type LayerVisualEffects } from '../../domain/models/layerVisualEffects';
 
 type Rect = { x: number; y: number; width: number; height: number };
 
@@ -92,9 +94,97 @@ function applySpatialEffects(image: ImageData, effects: LayerVisualEffects, boun
   image.data.set(composition.getImageData(0, 0, width, height).data);
 }
 
+const stackBlend = { ...blendModes, overlay: 'overlay' as const };
+function nextSpatialPass(image: ImageData, settings: LayerEffectSettings, bounds: Rect): void {
+  if (settings.kind === 'glow' || settings.kind === 'outline') {
+    applySpatialEffects(image, { ...defaultLayerVisualEffects, [settings.kind]: { radius: Math.round(settings.radius), color: settings.color } }, bounds);
+    return;
+  }
+  if (settings.kind === 'blur' || settings.kind === 'feather') {
+    applySpatialEffects(image, { ...defaultLayerVisualEffects, [settings.kind]: settings.radius }, bounds);
+    return;
+  }
+  if (settings.kind === 'silhouette') {
+    applySpatialEffects(image, { ...defaultLayerVisualEffects, silhouette: settings.color }, bounds);
+    return;
+  }
+  const { width, height } = image;
+  const source = localCanvas(width, height);
+  source.putImageData(image, 0, 0);
+  const out = localCanvas(width, height);
+  switch (settings.kind) {
+    case 'grade':
+      out.filter = `hue-rotate(${settings.hue}deg) saturate(${settings.saturation}) brightness(${settings.brightness}) contrast(${settings.contrast})`;
+      out.drawImage(source.canvas, 0, 0);
+      break;
+    case 'shadow': {
+      const shadow = localCanvas(width, height);
+      shadow.filter = `blur(${settings.radius}px)`;
+      shadow.drawImage(source.canvas, settings.x, settings.y);
+      shadow.filter = 'none';
+      tint(shadow, settings.color);
+      out.globalAlpha = settings.strength;
+      out.drawImage(shadow.canvas, 0, 0);
+      out.globalAlpha = 1;
+      out.drawImage(source.canvas, 0, 0);
+      break;
+    }
+    case 'directional-blur': {
+      const heading = settings.angle * Math.PI / 180;
+      const samples = Math.min(24, Math.max(1, Math.ceil(settings.radius)));
+      out.globalCompositeOperation = 'lighter';
+      out.globalAlpha = 1 / samples;
+      for (let i = 0; i < samples; i++) {
+        const offset = samples === 1 ? 0 : settings.radius * ((i / (samples - 1)) - 0.5);
+        out.drawImage(source.canvas, Math.cos(heading) * offset, Math.sin(heading) * offset);
+      }
+      break;
+    }
+    case 'ripple': case 'jitter': case 'distort': {
+      const radians = settings.phase * Math.PI / 180;
+      const random = createSeededRng(settings.kind === 'jitter' ? settings.seed ^ Math.round(settings.phase * 255) : 0);
+      for (let y = 0; y < height; y++) {
+        const dx = settings.kind === 'ripple' ? Math.sin(2 * Math.PI * y / settings.period + radians) * settings.amplitude
+          : settings.kind === 'jitter' ? (random() * 2 - 1) * settings.amplitude
+          : Math.sin(Math.PI * y / Math.max(1, height - 1) + radians) * settings.x;
+        const dy = settings.kind === 'distort' ? Math.sin(2 * Math.PI * y / Math.max(1, height - 1) + radians) * settings.y : 0;
+        out.drawImage(source.canvas, 0, y, width, 1, dx, y + dy, width, 1);
+      }
+      break;
+    }
+    case 'blend': {
+      // Blend this pass into the incoming Layer image. The last blend also
+      // chooses compositing against the real Stage below the completed Layer.
+      out.drawImage(source.canvas, 0, 0);
+      out.globalCompositeOperation = stackBlend[settings.mode];
+      out.globalAlpha = settings.strength;
+      out.drawImage(source.canvas, 0, 0);
+      // Self-blending only changes color, never the source coverage/alpha.
+      const result = out.getImageData(0, 0, width, height);
+      for (let i = 3; i < result.data.length; i += 4) result.data[i] = image.data[i]!;
+      image.data.set(result.data);
+      return;
+    }
+  }
+  image.data.set(out.getImageData(0, 0, width, height).data);
+}
+
+export function processOrderedLayerEffects(image: ImageData, stack: readonly EvaluatedLayerEffect[], bounds: Rect) {
+  for (const entry of stack) nextSpatialPass(image, entry.settings, bounds);
+}
+
+function effectPadding(stack: readonly EvaluatedLayerEffect[]): number {
+  return stack.reduce((total, { settings }) => total + (
+    settings.kind === 'shadow' ? settings.radius * 3 + Math.max(Math.abs(settings.x), Math.abs(settings.y))
+    : 'radius' in settings ? settings.radius * 3
+    : 'amplitude' in settings ? settings.amplitude
+    : settings.kind === 'distort' ? Math.max(Math.abs(settings.x), Math.abs(settings.y)) : 0), 0);
+}
+
 /** Cache the flattened owner visual, then blend this single draw into the real Stage. */
-export function cacheLayerVisualEffects(node: Konva.Group, bounds: Rect, effects: LayerVisualEffects): void {
-  const padding = Math.ceil(Math.max(effects.blur * 3, effects.glow.radius * 3, effects.outline.radius));
+export function cacheLayerVisualEffects(node: Konva.Group, bounds: Rect, effects: LayerVisualEffects = defaultLayerVisualEffects,
+  ordered: readonly EvaluatedLayerEffect[] = []): void {
+  const padding = Math.ceil(Math.max(effects.blur * 3, effects.glow.radius * 3, effects.outline.radius) + effectPadding(ordered));
   const x = Math.floor(bounds.x - padding);
   const y = Math.floor(bounds.y - padding);
   const width = Math.ceil(bounds.x + bounds.width + padding) - x;
@@ -106,8 +196,11 @@ export function cacheLayerVisualEffects(node: Konva.Group, bounds: Rect, effects
   node.clearCache();
   node.globalCompositeOperation('source-over');
   node.cache({ x, y, width, height, pixelRatio: 1 });
-  node.filters(spatial ? [function filter(image: ImageData) {
-    applySpatialEffects(image, effects, { ...bounds, x: bounds.x - x, y: bounds.y - y });
+  node.filters(spatial || ordered.length ? [function filter(image: ImageData) {
+    const localBounds = { ...bounds, x: bounds.x - x, y: bounds.y - y };
+    if (spatial) applySpatialEffects(image, effects, localBounds);
+    processOrderedLayerEffects(image, ordered, localBounds);
   }] : []);
-  node.globalCompositeOperation(blendModes[effects.blend]);
+  const lastBlend = [...ordered].reverse().map(entry => entry.settings).find(settings => settings.kind === 'blend' && settings.strength > 0);
+  node.globalCompositeOperation(lastBlend?.kind === 'blend' ? stackBlend[lastBlend.mode] : blendModes[effects.blend]);
 }

@@ -73,7 +73,9 @@ it.skipIf(process.env.PANDA_STAGE_REAL_ALPHA !== '1')('flattens a real rendered 
     await writeFile(page, `<!doctype html><div id="mount"></div><pre>pending</pre><script>globalThis.process={env:{NODE_ENV:'development'}};</script><script>${chunk.code.replace(/<\/script/gi, '<\\/script')}</script>`);
     const report = await canvasReport(pathToFileURL(page).href, dir);
     expect(report).toMatch(/^\{/);
-    const pixels = JSON.parse(report!) as { bottom: number[]; overlap: number[]; top: number[]; blank: number[]; png: string; particles: { same: boolean; differs: boolean; translucent: boolean; corner: number[] } };
+    const pixels = JSON.parse(report!) as { bottom: number[]; overlap: number[]; top: number[]; blank: number[]; png: string; effects: { declared: number[]; swapped: number[]; swapsBlends: number[] }; particles: { same: boolean; differs: boolean; translucent: boolean; corner: number[] } };
+    expect(pixels.effects.declared).not.toEqual(pixels.effects.swapped);
+    expect(pixels.effects.declared).not.toEqual(pixels.effects.swapsBlends);
     expect(pixels.particles).toEqual({ same: true, differs: true, translucent: true, corner: [0, 0, 0, 0] });
     expect(pixels.bottom?.[3]).toBe(128);
     expect(pixels.overlap?.[3]).toBe(128);

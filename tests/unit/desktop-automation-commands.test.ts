@@ -359,3 +359,22 @@ it('places and seeks a single native emitter through Animator', async () => {
   expect(a).toMatchObject({ ok: true, data: { particles: expect.arrayContaining([expect.objectContaining({ ageMs: expect.any(Number) })]) } });
   expect(editorProjectStore.getSnapshot()!.project.shots[0]?.layers.filter(layer => layer.particleEmitter)).toHaveLength(1);
 });
+
+it('creates duplicate ordered glows atomically on two layers and queries a keyed effect identity', () => {
+  editorProjectStore.open('C:/tmp/cli-effect-stack.pandastage', buildProject());
+  shotStore.select(IDS.shot);
+  const state = command({ name: 'state' });
+  if (!state.ok) throw new Error(state.message);
+  const context = { session: state.data.session, shotId: IDS.shot };
+  const sendEdit = (edit: unknown, layerIds: string[]) => command({ ...context, name: 'effects.stack.edit',
+    expectedRevision: editorProjectStore.getSnapshot()!.revision, edit, layerIds });
+  for (const radius of [5, 10]) expect(sendEdit({ kind: 'add', settings: { kind: 'glow', radius, color: '#ffffee' } },
+    [IDS.layerAsset, IDS.layerChar])).toMatchObject({ ok: true });
+  const stack = editorProjectStore.getSnapshot()!.project.shots[0]!.layers.find(layer => layer.id === IDS.layerAsset)!.effectStack!;
+  expect(stack).toHaveLength(2);
+  expect(sendEdit({ kind: 'key.set', effectId: stack[1]!.id, key: { property: 'enabled', timeMs: 600, value: false } }, [IDS.layerAsset]))
+    .toMatchObject({ ok: true });
+  expect(command({ ...context, name: 'effects.stack.inspect', layerId: IDS.layerAsset, timeMs: 600 })).toMatchObject({
+    ok: true, data: { evaluated: [{ id: stack[0]!.id }] },
+  });
+});

@@ -1,3 +1,4 @@
+import { LayerEffectStackSchema } from './layerEffectStack';
 import { ParticleEmitterSchema } from './particleEmitter';
 import { CompositionPlaybackSchema } from './compositionPlayback';
 import { CompositionParameterOverridesSchema } from './compositionParameters';
@@ -446,6 +447,7 @@ export const LayerSchema = z
     parentKeys: z.array(LayerParentKeySchema).optional(),
     animationTimeLink: LayerAnimationTimeLinkSchema.optional(),
     visualEffects: LayerVisualEffectsSchema.optional(),
+    effectStack: LayerEffectStackSchema.optional(),
     particleEmitter: ParticleEmitterSchema.optional(),
     /**
      * Author-level coverage mask targets (#1454). Present (possibly empty) means

@@ -1,3 +1,5 @@
+import { processOrderedLayerEffects } from '../../src/renderer/stage/layerVisualEffects';
+import type { EvaluatedLayerEffect } from '../../src/domain/models/layerEffectStack';
 import { DEFAULT_PARTICLE_EMITTER } from '../../src/domain/models/particleEmitter';
 import { sampleParticleEmitter } from '../../src/domain/particle-emitter';
 import { createRoot } from 'react-dom/client';
@@ -57,7 +59,24 @@ async function verify() {
   const throughPlayback = captureParticles(2500);
   captureParticles(30);
   const throughSeek = captureParticles(2500);
-  output.textContent = JSON.stringify({ ...alpha, particles: { same: throughPlayback.encoded === throughSeek.encoded,
+  const source = canvas.getContext('2d')!;
+  const before = source.getImageData(0, 0, 48, 27);
+  const effectOrder: EvaluatedLayerEffect[] = [
+    { id: 'warm', settings: { kind: 'glow', radius: 4, color: '#e83d24' } },
+    { id: 'grade', settings: { kind: 'grade', hue: 95, saturation: 1.15, brightness: 0.8, contrast: 1.2 } },
+    { id: 'cold', settings: { kind: 'glow', radius: 3, color: '#4584ff' } },
+    { id: 'multiply', settings: { kind: 'blend', mode: 'multiply', strength: 0.8 } },
+    { id: 'screen', settings: { kind: 'blend', mode: 'screen', strength: 0.7 } },
+    { id: 'overlay', settings: { kind: 'blend', mode: 'overlay', strength: 0.8 } },
+  ];
+  const renderEffectOrder = (order: EvaluatedLayerEffect[]) => {
+    const pixels = new ImageData(new Uint8ClampedArray(before.data), before.width, before.height);
+    processOrderedLayerEffects(pixels, order, { x: 0, y: 0, width: 48, height: 27 });
+    return [...pixels.data.slice((8 * 48 + 16) * 4, (8 * 48 + 16) * 4 + 4)];
+  };
+  const effects = { declared: renderEffectOrder(effectOrder), swapped: renderEffectOrder([effectOrder[2]!, effectOrder[1]!, effectOrder[0]!, ...effectOrder.slice(3)]),
+    swapsBlends: renderEffectOrder([...effectOrder.slice(0, 3), ...effectOrder.slice(3).reverse()]) };
+  output.textContent = JSON.stringify({ ...alpha, effects, particles: { same: throughPlayback.encoded === throughSeek.encoded,
     differs: throughSeek.encoded !== captureParticles(2500, 89).encoded, translucent: throughSeek.translucent, corner: throughSeek.corner } });
   tree.unmount();
 }

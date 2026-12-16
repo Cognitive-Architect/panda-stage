@@ -1,3 +1,4 @@
+import { LayerEffectStackControl } from '../features/properties/LayerEffectStackControl';
 import { GenesisVisualControls } from '../features/properties/GenesisVisualControls';
 import { characterPartInstanceBaseVisualSource } from '../../domain/services/CharacterPartInstanceService';
 import { hasAdaptiveBasis } from '../../domain/models/animationCore';
@@ -819,8 +820,10 @@ export function RightInspector({
   );
 
   const effectsControl = snapshot && currentShot && selection.layer && selection.layer.id !== currentShot.backgroundLayerId ?
-        <LayerEffectsPreviewControl key={String(editorProjectStore.getProjectInstanceId()) + currentShot.id + selection.layer.id}
-          snapshot={snapshot} shotId={currentShot.id} layer={selection.layer} /> : null;
+        <div key={String(editorProjectStore.getProjectInstanceId()) + currentShot.id + selection.layer.id}>
+          <LayerEffectsPreviewControl snapshot={snapshot} shotId={currentShot.id} layer={selection.layer} />
+          {selection.layer.source.kind !== 'control' && <LayerEffectStackControl shotId={currentShot.id} layer={selection.layer} />}
+        </div> : null;
   const parentControl = snapshot && currentShot && selection.layer ? (
     <div id="layer-parent-control-anchor">
       <LayerParentControl

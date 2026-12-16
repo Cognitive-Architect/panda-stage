@@ -100,7 +100,7 @@ export function prepareFrozenVisualReuse(
       if (layer.source.kind !== 'asset' || layer.startTimeMs || layer.shotMotion || layer.pinWarp ||
           layer.parentAttachment || layer.parentKeys?.some(key => key.parentAttachment) ||
           layer.depthKeys?.length || layer.endEffectorLocks?.length ||
-          layer.visualEffects || layer.particleEmitter) return null;
+          layer.visualEffects || layer.effectStack?.length || layer.particleEmitter) return null;
       const { assetId } = layer.source;
       let still = checked.get(assetId);
       if (still === undefined) {

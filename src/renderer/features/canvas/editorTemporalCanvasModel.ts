@@ -83,6 +83,7 @@ function buildBaseEditorShot(project: Project, shot: Shot, formalAtZero: Evaluat
         // The 0:00 editor base view overrides the editable transform fields
         // only; the formal evaluation still owns the pin-warp mesh (#1460).
         ...(evaluatedLayer?.pinWarp ? { pinWarp: evaluatedLayer.pinWarp } : {}),
+        ...(evaluatedLayer?.effectStack ? { effectStack: evaluatedLayer.effectStack } : {}),
         ...(layer.source.kind === 'control' ? { control: true } : {}),
         ...(evaluatedLayer?.effectiveDepth !== undefined ? { effectiveDepth: evaluatedLayer.effectiveDepth } : {}),
         ...(evaluatedLayer?.effectiveCameraSpace ? { effectiveCameraSpace: evaluatedLayer.effectiveCameraSpace } : {}),
