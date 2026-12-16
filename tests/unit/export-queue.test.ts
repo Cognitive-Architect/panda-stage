@@ -17,6 +17,7 @@ function queueHarness() {
   const inputs = new Map<string, FrozenExportInput>();
   const errors = new Map<string, Error>();
   const store = {
+    batchReader: () => ({ read: vi.fn(), getByteLength: vi.fn() }),
     retain: vi.fn(async () => undefined),
     load: async () => QueueIndexSchema.parse(disk),
     save: async (index: QueueIndex) => { disk = QueueIndexSchema.parse(index); },
@@ -52,6 +53,7 @@ function queueHarness() {
   let queue = make();
   return { store, started, errors, snapshot, setBusy: (value: boolean) => { busy = value; },
     finishing: () => { canCancel = false; }, finish: () => process!.done(),
+    submitMany: (r: QueueSubmission[]) => queue.submitMany('D:/episodes', snapshot, r),
     submit: (r: QueueSubmission) => queue.submit('D:/episodes', snapshot, r),
     action: (a: Parameters<ExportQueue['command']>[0]) => queue.command(a),
     page: async () => QueuePageSchema.parse(await queue.command({ kind: 'list' })),
@@ -67,6 +69,22 @@ it('reserves only one production worker for the Windows profile', async () => {
   finally { release(); }
   const next = await claimQueueProfile(profile);
   next();
+});
+
+it('submits independent deliveries of one revision, sharing one reader and reporting conflicts individually', async () => {
+  const q = queueHarness();
+  const a = order(), b = order();
+  const { deliveries } = await q.submitMany([a, { ...a, outputPath: b.outputPath }, { ...b, edition: { hideSubtitles: true } }]);
+  expect(deliveries.map(i => i.ok)).toEqual([true, false, true]);
+  expect(deliveries[1]).toMatchObject({ reason: 'JOB_ID_CONFLICT' });
+  await tick();
+  expect(q.store.freeze).toHaveBeenCalledTimes(2);
+  expect(q.store.freeze.mock.calls[1]!.at(-1)).toBe(q.store.freeze.mock.calls[0]!.at(-1));
+  q.finish();
+  await tick();
+  q.finish();
+  await tick();
+  expect((await q.page()).counts).toEqual({ completed: 2 });
 });
 
 it('deduplicates an exact submission, guards the ticket and gives one worker the new order', async () => {

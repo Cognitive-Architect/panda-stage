@@ -56,7 +56,9 @@ export function visualManifest(candidate: FrozenExportInput['candidate'], shots:
     const referenced = new Set(shot.dialogues.map(line => line.audioClipId));
     const audioClips = shot.audioClips.filter(clip => clip.role === 'dialogue' || referenced.has(clip.id));
     for (const clip of audioClips) voices.add(clip.assetId);
-    return { ...shot, name: '', layers: shot.layers.map(layer => ({ ...layer, name: '', locked: false })), audioClips };
+    // Volume is applied by the mixer. Mouth timing uses source silence, not gain.
+    return { ...shot, name: '', layers: shot.layers.map(layer => ({ ...layer, name: '', locked: false })),
+      audioClips: audioClips.map(clip => ({ ...clip, volume: 1 })) };
   });
   const hasDialogue = shots.some(shot => shot.dialogues.length > 0);
   const common = digest([

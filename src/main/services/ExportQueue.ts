@@ -1,12 +1,13 @@
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:net';
 import { z } from 'zod';
-import type { QueueAction, QueueIndex, QueueItem, QueueSubmission } from '../../shared/export-queue';
+import { deliveryProject, type DeliveryOptions } from '../../shared/export-delivery';
+import { QueueSubmissionSchema, type QueueAction, type QueueIndex, type QueueItem, type QueueSubmission } from '../../shared/export-queue';
 import { assertFrozenOutputUnchanged, type FrozenExportInput, type TrackedProjectSnapshot } from './ExportPreparationService';
 import { QueuePreparationError, type ExportQueueStore } from './ExportQueueStore';
 import type { ExportService } from './ExportService';
 
-type Store = Pick<ExportQueueStore, 'load' | 'save' | 'freeze' | 'retain' | 'acquire' | 'release'>;
+type Store = Pick<ExportQueueStore, 'load' | 'save' | 'batchReader' | 'freeze' | 'retain' | 'acquire' | 'release'>;
 type Exporter = Pick<ExportService, 'getJob' | 'getActiveJobId' | 'startFormalExport' | 'startPngSequenceExport' |
   'interruptIdle' | 'cancelJob'>;
 type Current = { id: string; nativeId?: string; stop?: boolean };
@@ -32,6 +33,7 @@ function failure(error: unknown) {
   if (error instanceof QueuePreparationError) return { reason: error.message, attention: true };
   for (let e = error; e instanceof Error; e = e.cause) {
     if (/OUTPUT_TARGET_CHANGED|output target already exists/u.test(e.message)) return { reason: 'OUTPUT_TARGET_CHANGED', attention: true };
+    if (e.message === 'DELIVERY_LAYER_CHANGED') return { reason: e.message, attention: true };
     if (/FROZEN_MEDIA_|QUEUE_.*MISMATCH/u.test(e.message)) return { reason: 'FROZEN_INPUT_UNAVAILABLE', attention: true };
     const code = (e as NodeJS.ErrnoException).code;
     if (code === 'ENOSPC') return { reason: 'DISK_FULL', attention: true };
@@ -104,7 +106,9 @@ export class ExportQueue {
       totalFrames: live.totalFrames, completedFrames: live.completedFrames }) };
   }
 
-  async accept(input: FrozenExportInput) {
+  async accept(source: FrozenExportInput, edition?: DeliveryOptions) {
+    const input = edition ? { ...source, candidate: { ...source.candidate,
+      project: deliveryProject(source.candidate.project, edition) } } : source;
     if (this.stopped) throw new QueueCommandError('QUEUE_STOPPED');
     const { snapshotId, attemptId: jobId, outputIntent, renderSettings, pngSequence, revision, capturedAt,
       project, dirtyAtCapture: dirty } = input.candidate;
@@ -128,13 +132,29 @@ export class ExportQueue {
     }
   }
 
+  async submitMany(root: string, snapshot: TrackedProjectSnapshot, requests: QueueSubmission[]) {
+    const deliveries = [];
+    const batch = { media: this.store.batchReader(), pending: Promise.resolve() };
+    for (const request of requests) {
+      try {
+        const data = await this.submit(root, snapshot, request, batch);
+        deliveries.push({ ok: true as const, jobId: request.jobId, data });
+      } catch (error) {
+        deliveries.push({ ok: false as const, jobId: request.jobId,
+          reason: error instanceof QueueCommandError ? error.message : 'QUEUE_STORAGE_UNAVAILABLE' });
+      }
+    }
+    return { deliveries };
+  }
+
   /** Capturing a snapshot does not reserve the renderer. A preparing receipt
    * is never proof of a durable, runnable task. */
-  async submit(root: string, snapshot: TrackedProjectSnapshot, request: QueueSubmission) {
+  async submit(root: string, snapshot: TrackedProjectSnapshot, request: QueueSubmission,
+    batch?: { media: ReturnType<Store['batchReader']>; pending: Promise<void> }) {
     if (this.stopped) throw new QueueCommandError('QUEUE_STOPPED');
     const { jobId, target } = request;
     const signature = createHash('sha256').update(JSON.stringify([root, snapshot.project.id, snapshot.openInstanceId,
-      snapshot.revision, request])).digest('hex');
+      snapshot.revision, QueueSubmissionSchema.parse(request)])).digest('hex');
     const controller = new AbortController();
     const { item, created } = await this.change(draft => {
       const previous = find(draft, jobId);
@@ -150,15 +170,20 @@ export class ExportQueue {
     });
     if (created) {
       this.freezing.set(jobId, controller);
-      void this.prepare(root, snapshot, request, controller).catch(() => { this.storageError = true; });
+      // Sequence copying inside one batch, without blocking the next command or renderer.
+      const task = (batch?.pending ?? Promise.resolve()).then(() =>
+        this.prepare(root, snapshot, request, controller, batch?.media)).catch(() => { this.storageError = true; });
+      if (batch) batch.pending = task;
     }
     return this.receipt(item);
   }
 
-  private async prepare(root: string, snapshot: TrackedProjectSnapshot, request: QueueSubmission, controller: AbortController) {
+  private async prepare(root: string, snapshot: TrackedProjectSnapshot, request: QueueSubmission, controller: AbortController,
+    media?: ReturnType<Store['batchReader']>) {
     const id = request.jobId;
     try {
-      const candidate = await this.store.freeze(root, snapshot, request, controller.signal);
+      controller.signal.throwIfAborted();
+      const candidate = await this.store.freeze(root, snapshot, request, controller.signal, media);
       const retained = await this.change(index => {
         const item = find(index, id);
         if (!item || item.state === 'cancelled') return false;

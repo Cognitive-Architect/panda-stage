@@ -1,3 +1,4 @@
+import { deliveryProject } from '../../src/shared/export-delivery';
 import { ExportQueueStore } from '../../src/main/services/ExportQueueStore';
 import { asExpressionCharacter } from '../helpers/characterAssertions';
 import { createHash, randomUUID } from 'node:crypto';
@@ -372,6 +373,40 @@ it('keeps submitted bytes for a closed project and refuses a changed destination
     await reopened.release(snapshot.snapshotId, jobId);
     expect(await readFile(other, 'utf8')).toBe('keep me');
     expect(await readdir(directory)).toEqual(['media']);
+  } finally { await fixture.service.dispose(); }
+});
+
+it('keeps the master untouched while alternative cuts use one set of source bytes', async () => {
+  const fixture = await harness();
+  const source = fixture.getCurrent();
+  const first = source.project.shots[0]!;
+  const original = structuredClone(source.project);
+  const edition = { hideSubtitles: true, hideLayers: [{ shotId: first.id, layerId: IDS.layerChar }] };
+  const variant = deliveryProject(source.project, edition);
+  expect(variant.shots[0]!.dialogues[0]!.subtitleHidden).toBe(true);
+  expect(variant.shots[0]!.layers.find(layer => layer.id === IDS.layerChar)?.visible).toBe(false);
+  expect(() => deliveryProject(source.project, { hideLayers: [{ shotId: first.id, layerId: randomUUID() }] })).toThrow('DELIVERY_LAYER_CHANGED');
+  const reader = mediaReader(fixture.media);
+  const read = vi.spyOn(reader, 'read');
+  const storage = new ExportQueueStore(path.join(fixture.root, 'editions'), {
+    encryptStringAsync: async content => Buffer.from(content),
+    decryptStringAsync: async bytes => ({ result: bytes.toString(), shouldReEncrypt: false }),
+  }, { getCurrentProjectSnapshot: () => null, mediaReader: reader });
+  const shared = storage.batchReader();
+  const make = (name: string) => storage.freeze(fixture.projectRoot, source, { jobId: randomUUID(),
+    outputPath: path.join(fixture.outputDirectory, name + '.mp4'), target: { format: 'mp4', scope: { kind: 'project' } },
+    edition: name === 'clean' ? edition : undefined }, new AbortController().signal, shared);
+  try {
+    const master = await make('master');
+    const reads = read.mock.calls.length;
+    const clean = await make('clean');
+    expect(reads).toBeGreaterThan(0);
+    expect(read).toHaveBeenCalledTimes(reads);
+    expect(clean.project.shots[0]!.dialogues[0]!.subtitleHidden).toBe(true);
+    expect(master.project).toEqual(original);
+    expect(source.project).toEqual(original);
+    await storage.release(master.snapshotId, master.attemptId);
+    await storage.release(clean.snapshotId, clean.attemptId);
   } finally { await fixture.service.dispose(); }
 });
 

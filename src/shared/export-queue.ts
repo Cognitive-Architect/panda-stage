@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { DeliveryOptionsSchema } from './export-delivery';
 import { ExportTargetSchema } from './desktop-export-target';
 import { ExportPreparationCameraModeSchema } from './export-preparation-types';
 import { DesktopLocalProjectPathSchema } from './structured-script-input';
@@ -6,6 +7,7 @@ import { DesktopLocalProjectPathSchema } from './structured-script-input';
 export const QueueSubmissionSchema = z.strictObject({
   jobId: z.uuid(), outputPath: DesktopLocalProjectPathSchema, target: ExportTargetSchema,
   cameraMode: ExportPreparationCameraModeSchema.optional(), startPaused: z.boolean().optional(),
+  edition: DeliveryOptionsSchema.optional(),
 });
 export type QueueSubmission = z.infer<typeof QueueSubmissionSchema>;
 
@@ -44,7 +46,7 @@ export const QueuePageSchema = z.strictObject({
 });
 export type QueuePage = z.infer<typeof QueuePageSchema>;
 export const QueueControlSchema = z.union([QueueActionSchema,
-  z.strictObject({ kind: z.literal('accept'), snapshotId: z.uuid() }),
+  z.strictObject({ kind: z.literal('accept'), snapshotId: z.uuid(), edition: DeliveryOptionsSchema.optional() }),
   z.strictObject({ kind: z.literal('reveal'), jobId: z.uuid() }),
 ]);
 export const QueueResponseSchema = z.discriminatedUnion('ok', [

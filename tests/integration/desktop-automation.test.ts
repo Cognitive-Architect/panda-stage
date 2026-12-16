@@ -228,7 +228,7 @@ it('routes formal export jobs only after authenticating the live project, and po
   const formalRequest = vi.fn(() => ({ ok: true as const, data: { status: 'running' } }));
   const inspect = vi.fn(() => ({ ok: true as const, data: { status: 'pending' } }));
   const cache = vi.fn(async () => ({ ok: true as const, data: { projectBytes: 200 } }));
-  const worker = { command: vi.fn(), submit: vi.fn() };
+  const worker = { command: vi.fn(), submit: vi.fn(), submitMany: vi.fn() };
   const snapshot = vi.fn().mockReturnValue({ openInstanceId: 3, project: { id: projectId }, revision: 7 });
   worker.submit.mockResolvedValue({ state: 'preparing' });
   worker.command.mockResolvedValue({ items: [] });
@@ -263,6 +263,11 @@ it('routes formal export jobs only after authenticating the live project, and po
     expect(worker.submit).not.toHaveBeenCalled();
     expect(await run('export.enqueue', params)).toMatchObject({ ok: true, data: { state: 'preparing' } });
     expect(worker.submit).toHaveBeenCalledWith(dir, expect.objectContaining({ revision: 7 }), expect.objectContaining({ jobId }));
+    worker.submitMany.mockResolvedValue({ deliveries: [{ ok: true, jobId }] });
+    const items = [{ jobId, outputPath: params.outputPath, target: params.target, edition: { hideSubtitles: true } }];
+    expect(await run('export.deliver', { session, expectedRevision: 7, items }))
+      .toMatchObject({ ok: true, data: { deliveries: [{ ok: true, jobId }] } });
+    expect(worker.submitMany).toHaveBeenCalledWith(dir, expect.objectContaining({ revision: 7 }), items);
     const dispatches = sender.send.mock.calls.length;
     expect(await run('job.status', { jobId })).toMatchObject({ ok: true, data: { status: 'pending' } });
     expect(inspect).toHaveBeenCalledWith({ name: 'job.status', jobId });

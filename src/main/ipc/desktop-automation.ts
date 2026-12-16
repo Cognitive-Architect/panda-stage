@@ -119,7 +119,7 @@ function queueFailure(error: unknown) {
 }
 const discoveryNames = new Set<string>(['session.info', 'capabilities', 'help']);
 const desktopExportNames = new Set<string>([...DesktopExportCommandSchema.options.map(schema => schema.shape.name.value),
-  DesktopFrameObservationCommandSchema.shape.name.value, 'export.cache', 'export.idle', 'export.enqueue', 'export.queue']);
+  DesktopFrameObservationCommandSchema.shape.name.value, 'export.cache', 'export.idle', 'export.enqueue', 'export.deliver', 'export.queue']);
 const isJobControl = (name: string) => name === 'job.status' || name === 'job.cancel';
 const isLibraryCommand = (name: string) => name.startsWith('library.');
 const isFlaInspectionCommand = (name: string) => name.startsWith('fla.inspect.');
@@ -261,7 +261,7 @@ export async function startDesktopAutomation(options: {
   frameObservation?: Omit<ReturnType<typeof createDesktopFrameObservationJobs>, 'hasActiveCapture' | 'cancelActiveCapture' | 'requestRehearsal'>
     & Partial<Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestRehearsal'>>;
   exportJobs?: ReturnType<typeof createDesktopExportJobs>;
-  exportQueue?: { worker: Pick<ExportQueue, 'command' | 'submit'>;
+  exportQueue?: { worker: Pick<ExportQueue, 'command' | 'submit' | 'submitMany'>;
     snapshot: import('../services/ExportPreparationService').ExportPreparationServiceOptions['getCurrentProjectSnapshot'] };
   idleRenderer?: import('../services/IdleRenderService').IdleRenderService;
   cliLauncherFile?: string;
@@ -1384,7 +1384,7 @@ export async function startDesktopAutomation(options: {
         return;
       }
       if (command.name === 'capabilities' || command.name === 'help') {
-        const available = (name: string) => name === 'export.enqueue' || name === 'export.queue'
+        const available = (name: string) => name === 'export.enqueue' || name === 'export.deliver' || name === 'export.queue'
           ? Boolean(options.exportQueue) : Boolean(options.exportJobs);
         const availabilityScope = 'command-entry'; // Inputs, targets and revision are still checked at execution.
         let describe: (context: EditorAvailability) => DesktopAutomationResult;
@@ -1432,7 +1432,7 @@ export async function startDesktopAutomation(options: {
         reply(failure('UNAVAILABLE', 'The desktop editor window is unavailable.'));
         return;
       }
-      if (command.name === 'export.enqueue') {
+      if (command.name === 'export.enqueue' || command.name === 'export.deliver') {
         const queue = options.exportQueue;
         if (!queue) reply(failure('UNAVAILABLE', 'The local export queue is unavailable.'));
         else authorizeProject(readyWindow, command.session, command.expectedRevision, async root => {
@@ -1441,9 +1441,12 @@ export async function startDesktopAutomation(options: {
             return failure('STALE_SESSION', 'The active Project instance changed.');
           }
           if (snapshot.revision !== command.expectedRevision) return failure('REVISION_CONFLICT', 'Query the current Project revision.');
-          const { jobId, target, outputPath, cameraMode, startPaused } = command;
           try {
-            const data = await queue.worker.submit(root, snapshot, { jobId, target, outputPath, cameraMode, startPaused });
+            if (command.name === 'export.deliver') {
+              return { ok: true, data: await queue.worker.submitMany(root, snapshot, command.items) };
+            }
+            const { jobId, target, outputPath, cameraMode, startPaused, edition } = command;
+            const data = await queue.worker.submit(root, snapshot, { jobId, target, outputPath, cameraMode, startPaused, edition });
             return { ok: true, data };
           } catch (error) { return queueFailure(error); }
         });

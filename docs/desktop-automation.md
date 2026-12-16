@@ -141,6 +141,8 @@
 ## 本机交付队列
 
 - 用 `export.enqueue` 提交当前工程。沿用 `export.prepare` 的 `session`、`expectedRevision`、`jobId`、绝对 `outputPath`、`target` 和可选 `cameraMode`，可加 `startPaused:true`。相同请求和任务编号可以重发。若回执丢失，先查该编号。`preparing` 表示正在复制，等到 `queued`、`paused` 或 `running` 才具备脱离原工程的条件。
+- 用 `export.deliver` 一次捕获当前工程。传 `session`、`expectedRevision` 和非空 `items`，每项填写单份任务的 `jobId`、`outputPath`、`target` 及可选参数。按输入顺序返回 `deliveries`，分别检查 `ok` 和后续任务状态，保留已接受的任务。重新提交时沿用原编号；同一编号更改规格会收到 `JOB_ID_CONFLICT`。同批次可共享已读取的素材，磁盘副本由各任务独立释放。
+- 可以给每份任务加 `edition`，例如 `{"hideSubtitles":true,"mutedRoles":["dialogue"]}`。支持 `subtitleAnchorY`（0 到 1）、`hideLayers`（每项含 `shotId` 与 `layerId`）和静音 `dialogue`、`bgm` 或 `sfx`。只改交付副本。输出 `target.output.fit` 为 `crop` 时，可用 `cropPosition` 从 0 到 1 调整取景，0 取左边或上边，默认 0.5 居中。
 - 用 `export.queue` 传本次 `session.info` 的 `sessionId` 和 `action`，可在关闭工程后操作。例如 `{"kind":"list","offset":0,"limit":20}` 或 `{"kind":"status","jobId":"…"}`。列表返回总数、各状态数量、队列暂停状态、本机启动偏好及当前页，单页最多 100 条。结果包含工程名、版本、是否含未保存改动、输出位置和可用的帧进度。
 - `pause` / `resume` 省略 `jobId` 时控制整个队列，附加编号时控制指定任务。`move` 另传 `before` 指定插入位置，传 null 移到末尾。`cancel` 放弃该任务，`dismiss` 移除已结束的记录，保留交付文件。`retry` 沿用原快照，`SUBMIT_AGAIN` 需回到工程以新编号提交。目标被改动时保留现场，请核实文件或改用新路径。
 - 默认重开后恢复记录，手动恢复队列才继续。用 `{"kind":"preferences","resumeOnStartup":true}` 允许以后自动接续。主动暂停仍有效。中断的工作会重新核对目标及素材，兼容的片段可以复用。临时占用等错误最多尝试三次，独立任务继续。队列保存在本机应用数据目录，关闭应用后不会在后台继续。

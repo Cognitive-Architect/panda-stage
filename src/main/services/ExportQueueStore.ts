@@ -4,12 +4,13 @@ import path from 'node:path';
 import { z } from 'zod';
 import { ProjectSchema } from '../../domain';
 import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../shared/export-output-profile';
-import { ExportPreparationCandidateSchema, type ExportPreparationCandidate } from '../../shared/export-preparation-types';
+import { deliveryProject } from '../../shared/export-delivery';
+import { EXPORT_PREPARATION_MAX_SINGLE_ASSET_BYTES, ExportPreparationCandidateSchema, type ExportPreparationCandidate } from '../../shared/export-preparation-types';
 import { QueueIndexSchema, type QueueIndex, type QueueSubmission } from '../../shared/export-queue';
 import { readBoundedJsonFile, writeDurableJsonFile } from './fla-commit-primitives';
 import { NodeExportPreparationFileStore, frozenAssetPath, readFrozenAssetFile } from './ExportPreparationFileStore';
 import {
-  ExportPreparationService, assertFrozenOutputUnchanged, readFrozenMediaBytes, readVerifiedExportMedia,
+  ExportPreparationService, MainProjectAssetReader, type ExportPreparationMediaReader, assertFrozenOutputUnchanged, readFrozenMediaBytes, readVerifiedExportMedia,
   type ExportPreparationServiceOptions, type FrozenExportInput, type TrackedProjectSnapshot,
 } from './ExportPreparationService';
 
@@ -77,13 +78,36 @@ export class ExportQueueStore {
     await this.write(path.join(this.root, 'queue.json'), QueueIndexSchema.parse(index), indexLimit);
   }
 
-  async freeze(root: string, snapshot: TrackedProjectSnapshot, request: QueueSubmission, signal: AbortSignal) {
+  /** Bounded reuse for a single bulk submission. All the requests have the
+   * same authorized root and source revision. Nothing survives the batch. */
+  batchReader(): ExportPreparationMediaReader {
+    const source = this.preparation.mediaReader ?? new MainProjectAssetReader();
+    const cache = new Map<string, Awaited<ReturnType<ExportPreparationMediaReader['read']>>>();
+    let bytes = 0;
+    return {
+      getByteLength: async (root, asset) => cache.get(asset.id)?.bytes.byteLength ?? source.getByteLength(root, asset),
+      read: async (root, project, asset) => {
+        const prior = cache.get(asset.id);
+        if (prior) return prior;
+        const data = await source.read(root, project, asset);
+        if (bytes + data.bytes.byteLength <= EXPORT_PREPARATION_MAX_SINGLE_ASSET_BYTES) {
+          cache.set(asset.id, data);
+          bytes += data.bytes.byteLength;
+        }
+        return data;
+      },
+    };
+  }
+
+  async freeze(root: string, original: TrackedProjectSnapshot, request: QueueSubmission, signal: AbortSignal,
+    mediaReader = this.preparation.mediaReader) {
+    const snapshot = { ...original, project: deliveryProject(original.project, request.edition) };
     await this.ensureRoot();
     if (snapshot.openInstanceId === null) throw new QueuePreparationError('PROJECT_SESSION_CHANGED');
     const files = new NodeExportPreparationFileStore(this.root);
     // The live instance has been authorized before submission. Subsequent
     // edits may proceed against the editor without changing this snapshot.
-    const service = new ExportPreparationService({ ...this.preparation, fileStore: files,
+    const service = new ExportPreparationService({ ...this.preparation, mediaReader, fileStore: files,
       getCurrentProjectSnapshot: () => snapshot });
     const cancel = () => service.cancel(request.jobId);
     signal.addEventListener('abort', cancel, { once: true });
