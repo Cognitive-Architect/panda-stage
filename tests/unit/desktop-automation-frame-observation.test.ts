@@ -455,3 +455,28 @@ describe('formal desktop frame observation', () => {
     });
   });
 });
+
+it('cancels a queued rehearsal batch without capturing its remaining candidates', async () => {
+  let waiting!: () => void;
+  const queued = new Promise<void>(resolve => { waiting = resolve; });
+  await fixture(async ({ observation, request, root, result, renders }) => {
+    const ids = [
+      '10000000-0000-4000-8000-000000000140',
+      '10000000-0000-4000-8000-000000000141',
+    ];
+    const action = { kind: 'observe' as const, setId: secondJobId, shotId: request.shotId, jobId,
+      candidateIds: ids, expectedRevision: request.expectedRevision, samples: request.samples, output: request.output };
+    const start = data(observation.requestRehearsal(action, request.session, root,
+      ids.map((id, i) => ({ id, label: 'candidate ' + i, version: 1, changes: [] }))));
+    expect(start.status).toBe('running');
+    await queued;
+    expect(data(observation.inspect({ name: 'job.cancel', jobId }))).toMatchObject({ accepted: true });
+    expect(await result()).toMatchObject({ status: 'cancelled', completedCandidates: 0,
+      candidates: [{ id: ids[0], status: 'cancelled' }, { id: ids[1], status: 'cancelled' }] });
+    expect(renders).toEqual([]);
+    expect(observation.hasActiveCapture()).toBe(false);
+  }, false, false, () => false, signal => new Promise((_resolve, reject) => {
+    signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    waiting();
+  }));
+});

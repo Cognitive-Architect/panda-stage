@@ -39,6 +39,8 @@
 
 `rehearsal` 要求当前工程 `session`，具体动作放在 `action`。用 `start` 声明目标、基准版本、明确的镜头列表和命名变体（复用 help 中列出的原生编辑）。用 `derive` 从现有候选继续编辑，用 `compare` 查看正式身份定位的实际差异，`combine` 只拾取已返回的差异路径。重叠冲突不提交。画面用已有草稿预览入口：先选择目标镜头，关闭已有预览，再用 `preview`。确认时传当前版本，候选会在实时工程上重新核对；正式确认产生一笔正常历史，净零不写。用 `release` 主动释放。用 `extract-motion` 可从未采用候选的明确镜头/图层/时间段提取正式根动作预设与配方，只写资源，不把候选表演写上时间轴。候选默认是会话临时数据。用 `retain` 显式保留单个候选的变更；建议预先传一个调用方 UUID `draftId`，回执丢失时可凭它 `resume`，同 ID 同内容只保留一份、不同内容拒绝覆盖。在同一本机原生工程重开，用 `resume` 核对当前版本后恢复为新的临时候选，不直接写时间轴。有真实冲突时不会恢复到错误对象；用 `discard-draft` 删除已保存的草稿。仍不支持候选修改共享定义、关联共享布景的镜头或导入素材。
 
+用 `rehearsal / observe` 对当前版本的一至五个候选作正式画格对照，不需要逐个开启草稿预览或确认：传 `setId`、有序 `candidateIds`、`shotId`、`expectedRevision`、调用方 UUID `jobId` 和常规观察 `samples`（例如 `{kind:"sequence",startFrame:0,count:12}`），可指定 `output`、`region` 和 `cameraMode`。所有候选按基准镜头统一取样，越界或过期候选只标记自身失败，不换帧也不写正式 Project/历史。用 `job.status` 按父 jobId 取顺序固定的候选及临时 PNG 路径，`job.cancel` 停止后续候选并取消当前取帧；已完成的可继续读到保留期结束。小图片的已验证源字节在单批预算内共享，未命中仍走正式媒体冻结，且不跨批沿用；不等同于跨候选复用浏览器解码或音频混合。
+
 ## 系列场记
 
 `series.continuity` 按显式 `seriesId` 工作，使用 help 查看各 `action` 的字段。依次用 `link-episode` 关联合法路径及可核对的原生工程 ID，用 `bind` 明确跨集角色、道具、场景身份。制作顺序和剧情时间独立；同名不合并。用 `capture` 从输入镜头/图层/画格实际求值，用 `record` 记录有出处的声明或推测；`query` 按角色、剧情时点和主题获取来源、冲突与失效状态。支持撤回声明、显式记录并撤回导演认可。场记只保存在此安装的应用数据，不修改历史工程；无法访问或原作变动不会用其他值顶替。开镜时用 `query` 的 `episodeId` 和 `openingShotId` 定向对照上一镜；`locate-evidence` 给出在来源工程打开后可用的正式观察坐标，`locate-resource` 给出已有跨工程导入入口，不自动写旧作。历史工程未打开时，可显式使用 `series.continuity / observe-history` 的 `episodeId / shotId / timeMs / jobId`，或 `observe-evidence` 的 `factId / jobId`。两者只读已保存的已关联来源，并通过正式帧观察返回 PNG；用原 jobId 查询进度。

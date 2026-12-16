@@ -1,6 +1,6 @@
 import { DesktopDirectorCommandSchema, DirectorReceiptSchema } from './desktop-automation-director-api';
 import { DesktopSeriesCommandSchema } from './desktop-automation-series-api';
-import { ExportObservationRegionSchema, MAX_OBSERVATION_SAMPLES } from './desktop-frame-observation';
+import { ExportObservationRegionSchema, ObservationOutputSchema, ObservationSamplesSchema } from './desktop-frame-observation';
 import { makeDesktopRehearsalSchema, RehearsalDraftSchema } from './desktop-automation-rehearsal-api';
 import { ActionRecipeStepSchema } from '../domain/models/actionRecipe';
 import { FlaShapeTweenEasingSchema, FlaShapeTweenHintLocationSchema } from '../domain/models/flaShapeTween';
@@ -313,19 +313,9 @@ const IntentBindingShape = {
   source: CreativeIntentSourceSchema,
 };
 
-const ObservationPixels = z.number().int().min(2).max(8192);
-const ObservationSamplesSchema = z.discriminatedUnion('kind', [
-  z.strictObject({ kind: z.literal('milestones'), limit: z.number().int().min(2).max(MAX_OBSERVATION_SAMPLES).optional() }),
-  z.strictObject({ kind: z.literal('times'), timesMs: z.array(TimeMsSchema).min(1).max(MAX_OBSERVATION_SAMPLES) }),
-  z.strictObject({ kind: z.literal('frames'), frameIndexes: z.array(TimeMsSchema).min(1).max(MAX_OBSERVATION_SAMPLES) }),
-  z.strictObject({ kind: z.literal('sequence'), startFrame: TimeMsSchema, count: z.number().int().min(1).max(MAX_OBSERVATION_SAMPLES),
-    step: z.number().int().min(1).optional() }),
-]);
 export const DesktopFrameObservationCommandSchema = z.strictObject({
   name: z.literal('observe.frames'), ...GuardedScene, jobId: z.uuid(), samples: ObservationSamplesSchema,
-  output: z.strictObject({ width: ObservationPixels, height: ObservationPixels, fit: z.enum(['fit', 'crop']).optional(),
-    transparent: z.boolean().optional() }).refine(({ width, height }) => width * height <= 32 * 1024 * 1024,
-    'Observation output exceeds the pixel budget.').optional(),
+  output: ObservationOutputSchema.optional(),
   region: ExportObservationRegionSchema.optional(), compareToJobId: z.uuid().optional(),
   delivery: z.enum(['png', 'geometry']).optional(),
   cameraMode: z.enum(['static', 'speaker-focus']).optional(),

@@ -1,4 +1,4 @@
-import { RehearsalDraftSchema, type RehearsalDraft } from '../../shared/desktop-automation-rehearsal-api';
+import { RehearsalDraftSchema, RehearsalObservationSourceSchema, type RehearsalDraft } from '../../shared/desktop-automation-rehearsal-api';
 import { createRehearsalDraftStore } from './desktop-automation-rehearsal-drafts';
 import { DirectorReceiptSchema, type DirectorReceipt } from '../../shared/desktop-automation-director-api';
 import { createDirectorReviewStore } from './desktop-automation-director';
@@ -251,7 +251,8 @@ export async function startDesktopAutomation(options: {
   userData: string;
   appVersion: string;
   cliFile: string;
-  frameObservation?: Omit<ReturnType<typeof createDesktopFrameObservationJobs>, 'hasActiveCapture' | 'cancelActiveCapture'>;
+  frameObservation?: Omit<ReturnType<typeof createDesktopFrameObservationJobs>, 'hasActiveCapture' | 'cancelActiveCapture' | 'requestRehearsal'>
+    & Partial<Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestRehearsal'>>;
   exportJobs?: ReturnType<typeof createDesktopExportJobs>;
   cliLauncherFile?: string;
   thumbnailGenerator?: ThumbnailGenerator;
@@ -1539,6 +1540,33 @@ export async function startDesktopAutomation(options: {
             if (action.includeRetainedStill) void directorReviews.readStill(command.session.projectId, scope.root, receipt).then(answer);
             else answer();
           }, () => reply(failure('NOT_FOUND', 'No readable review receipt belongs to this Project and root.')));
+        });
+        return;
+      }
+      if (command.name === 'rehearsal' && command.action.kind === 'observe') {
+        const action = command.action;
+        const requestRehearsal = options.frameObservation?.requestRehearsal;
+        if (!requestRehearsal) { reply(failure('UNAVAILABLE', 'Formal rehearsal observation is unavailable.')); return; }
+        if (command.session.sessionId !== sessionId) {
+          reply(failure('STALE_SESSION', 'The requested desktop session is no longer active.'));
+          return;
+        }
+        readObservationScope(readyWindow, command.session, action.expectedRevision, scope => {
+          if (!scope.ok) { reply(scope); return; }
+          if (socket.destroyed) return;
+          if (options.exportJobs?.has(action.jobId)) {
+            reply(failure('INVALID_REQUEST', 'This jobId belongs to another command.'));
+            return;
+          }
+          dispatch(readyWindow, command, DESKTOP_AUTOMATION_TIMEOUT_MS, result => {
+            if (!result.ok) return result;
+            const parsed = RehearsalObservationSourceSchema.safeParse(result.data);
+            if (!parsed.success || parsed.data.setId !== action.setId || parsed.data.shotId !== action.shotId ||
+                parsed.data.revision !== action.expectedRevision) {
+              return failure('COMMAND_FAILED', 'The Editor did not return a verified rehearsal observation scope.');
+            }
+            return requestRehearsal(action, command.session, scope.root, parsed.data.variants);
+          });
         });
         return;
       }
