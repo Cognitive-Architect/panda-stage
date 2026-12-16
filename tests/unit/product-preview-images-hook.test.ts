@@ -1,9 +1,9 @@
 // @vitest-environment happy-dom
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 import { ProjectSchema, type Project } from '../../src/domain';
-import type { AssetCanvasImageReadResponse, AssetCanvasImageSourceChanges } from '../../src/shared/asset-canvas-image-api';
+import type { AssetCanvasImageReadRequest, AssetCanvasImageReadResponse, AssetCanvasImageSourceChanges } from '../../src/shared/asset-canvas-image-api';
 import {
   useProductPreviewImages,
   type ProductPreviewAssetLoadState,
@@ -41,7 +41,7 @@ let container: HTMLDivElement;
 let root: Root;
 let state: ProductPreviewAssetLoadState | undefined;
 let project: Project;
-let readAsset: ReturnType<typeof vi.fn>;
+let readAsset: Mock<(request: AssetCanvasImageReadRequest) => Promise<AssetCanvasImageReadResponse>>;
 let createdUrls: string[];
 let revokedUrls: string[];
 let priorPandaStageDescriptor: PropertyDescriptor | undefined;
@@ -75,7 +75,7 @@ describe('useProductPreviewImages retention scope updates', () => {
     sourceChanges = undefined;
     createdUrls = [];
     revokedUrls = [];
-    readAsset = vi.fn(async ({ assetId }: { assetId: string }) =>
+    readAsset = vi.fn(async ({ assetId }: AssetCanvasImageReadRequest) =>
       readyImage(assetId),
     );
     priorPandaStageDescriptor = Object.getOwnPropertyDescriptor(
