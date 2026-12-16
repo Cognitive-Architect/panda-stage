@@ -1,3 +1,4 @@
+import { attachNativeGraphicPart, createBlankNativeGraphicDefinition, setNativeGraphicDrawing } from '../../domain/services/NativeGraphicDefinitionService';
 import { nudgeCompositionAudio } from '../../domain/services/CompositionParameterService';
 import { setAdjustmentLayer } from '../../domain/services/AdjustmentLayerService';
 import { editLayerEffectStack } from '../../domain/services/LayerEffectStackService';
@@ -574,6 +575,27 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
     if (command.name === 'graphic.node.author') {
       const change = editorProjectStore.editProjectWithResult(project => applyDesktopGraphicNodeAuthoring(project, command), '编辑元件内部节点');
       return outcome(current.revision, { command: command.name, ...change.value });
+    }
+    if (command.name === 'graphic.native.create') {
+      const changed = editorProjectStore.editProjectWithResult(project => {
+        const result = createBlankNativeGraphicDefinition(project, { name: command.title, width: command.width, height: command.height });
+        return { project: result.project, value: { animationId: result.animationId, name: result.name } };
+      }, '创建空白原生图形');
+      return outcome(current.revision, { command: command.name, ...changed.value });
+    }
+    if (command.name === 'graphic.native.draw') {
+      const changed = editorProjectStore.editProjectWithResult(project => {
+        const result = setNativeGraphicDrawing(project, command);
+        return { project: result.project, value: { animationId: result.animationId, frameOrdinal: result.authoredFrameOrdinal, nodePath: result.nodePath } };
+      }, '绘制原生轮廓');
+      return outcome(current.revision, { command: command.name, ...changed.value });
+    }
+    if (command.name === 'graphic.native.attach') {
+      const changed = editorProjectStore.editProjectWithResult(project => {
+        const result = attachNativeGraphicPart(project, { ...command, partName: command.title });
+        return { project: result.project, value: { partId: result.partId, animationId: command.animationId, characterId: command.characterId } };
+      }, '装配原生矢量部件');
+      return outcome(current.revision, { command: command.name, ...changed.value });
     }
     if (command.name === 'graphic.create' || command.name === 'graphic.edit' || command.name === 'graphic.instance.detach') {
       const change = editorProjectStore.editProjectWithResult(project => applyDesktopGraphicEdit(project, command));

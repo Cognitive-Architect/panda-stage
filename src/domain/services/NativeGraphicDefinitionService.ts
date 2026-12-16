@@ -1,3 +1,6 @@
+import { NativeGraphicDrawingSchema, type NativeGraphicDrawing } from '../models/nativeGraphicDrawing';
+import { nativeGraphicContours } from '../native-graphic-drawing';
+import { CharacterService } from './CharacterService';
 import { mapProjectShotLayers } from './mapProjectShotLayers';
 import type { AffineMatrix2D } from '../../shared/affine-matrix';
 import { invertAffineMatrix, multiplyAffineMatrices } from '../../shared/affine-matrix';
@@ -10,6 +13,7 @@ import {
 } from '../evaluate-fla-graphic';
 import {
   cloneFlaEditableShapeRegion,
+  computeFlaShapeRegionBounds,
   unionFlaShapeRegionBounds,
   type FlaEditableShapeRegion,
   type FlaEditableStroke,
@@ -883,6 +887,96 @@ function replaceSiblingsInStructure(
 
 function reindexDrawOrder(nodes: readonly FlaGraphicStructureNode[]): FlaGraphicStructureNode[] {
   return nodes.map((node, index) => (node.drawOrder === index ? node : { ...node, drawOrder: index }));
+}
+
+/** A true authoring canvas: no external FLA, bitmap, or synthetic file. */
+export function createBlankNativeGraphicDefinition(project: Project, input: {
+  name?: string; width: number; height: number; createId?: () => string;
+}): CreateNativeGraphicResult {
+  const createId = input.createId ?? (() => crypto.randomUUID());
+  const name = uniqueDefinitionName(project, input.name?.trim() || NATIVE_GRAPHIC_DEFAULT_NAME);
+  const { width, height } = input;
+  if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width < 1 || height < 1 || width > 8192 || height > 8192)
+    throw new Error('画布宽高须为 1–8192 的整数。');
+  const canvas = { width, height };
+  const durationMs = 1000 / NATIVE_GRAPHIC_SOURCE_FPS;
+  const definition = FlaGraphicDefinitionSchema.parse({
+    id: createId(), kind: 'fla-graphic', name, durationMs,
+    source: { origin: 'native', targetKind: 'graphic-symbol', targetName: name,
+      startFrameIndex: 0, endFrameIndex: 0, sourceFps: NATIVE_GRAPHIC_SOURCE_FPS,
+      canvas, anchor: { x: 0, y: 0 }, documentCanvas: canvas },
+    frames: [{ ordinal: 0, sourceFrameIndex: 0, sourceViewport: { x: 0, y: 0, ...canvas },
+      offset: { x: 0, y: 0 }, startMs: 0, durationMs, createdBySequenceImport: false }],
+    structure: { version: 1, frames: [{ ordinal: 0, layers: [{ name: NATIVE_GRAPHIC_LAYER_NAME, nodes: [] }] }] },
+  });
+  return { animationId: definition.id, name, project: ProjectSchema.parse({ ...project, animations: [...project.animations, definition] }) };
+}
+
+export function setNativeGraphicDrawing(project: Project, input: { animationId: string; frameOrdinal: number; layerIndex?: number;
+  nodePath?: readonly string[]; drawing: NativeGraphicDrawing; createId?: () => string }) {
+  const { definition } = resolveNativeEditableDefinition(project, input.animationId);
+  const { frame, authoredOrdinal } = requireNativeAuthoredFrame(definition, input.frameOrdinal);
+  const structure = definition.structure!;
+  const layerIndex = input.layerIndex ?? 0;
+  const drawing = NativeGraphicDrawingSchema.parse(input.drawing);
+  const contours = nativeGraphicContours(drawing.geometry);
+  const shapeId = input.nodePath?.at(-1) ?? newNativeNodeId(input.createId ?? (() => crypto.randomUUID()));
+  const previous = input.nodePath && locateNodeInFrame(structure, authoredOrdinal, input.nodePath);
+  if (input.nodePath && (!previous || previous.siblings[previous.index]?.type !== 'opaque'))
+    throw new Error('所选作者帧的形状已不存在。');
+  const original = previous ? previous.siblings[previous.index] : undefined;
+  const existing = definition.flaGraphicSharedShapeOverrides?.[String(authoredOrdinal)]?.[JSON.stringify(input.nodePath)];
+  if (previous && (!existing || existing.regions.length !== 1 || existing.extractedRegions.length))
+    throw new Error('此节点不是可直接重画的原生轮廓，请用现有的区域钢笔和顶点工具。');
+  if (!previous && !frame.layers[layerIndex]) throw new Error('找不到当前作者帧的图形图层。');
+  const region: FlaEditableShapeRegion = {
+    regionRef: existing?.regions[0]?.regionRef ?? 'native-outline',
+    fill: { kind: 'solid', color: drawing.fill ?? '#000000', opacity: drawing.fill ? drawing.opacity : 0, fillRule: 'nonzero' },
+    contours,
+    strokes: drawing.stroke ? contours.map(contour => ({ color: drawing.stroke!.color, lineWidth: drawing.stroke!.width,
+      opacity: drawing.opacity, lineCap: 'round', lineJoin: 'round', miterLimit: 4, closed: contour.closed, commands: contour.commands })) : [],
+    bounds: { x: 0, y: 0, width: 1, height: 1 },
+  };
+  const calculated = computeFlaShapeRegionBounds(region);
+  region.bounds = calculated ? { ...calculated, width: Math.max(1, calculated.width), height: Math.max(1, calculated.height) } : region.bounds;
+  const nodePath = input.nodePath ?? [shapeId];
+  const built = buildNativeNodeFromLeaf({ kind: 'vector', label: '原生轮廓', worldTransform: IDENTITY_MATRIX,
+    baseViewBox: region.bounds, regions: [region], residueStrokes: [], clipPaths: [] },
+    shapeId, original?.drawOrder ?? frame.layers[layerIndex]!.nodes.length, original?.localTransform ?? IDENTITY_MATRIX, IDENTITY_MATRIX);
+  const nextStructure = previous ? replaceSiblingsInStructure(structure, authoredOrdinal, previous,
+    previous.siblings.map((row, i) => i === previous.index ? { ...built.node, ...(row.clipPaths ? { clipPaths: row.clipPaths } : {}) } : row))
+    : FlaGraphicStructureSchema.parse({ ...structure, frames: structure.frames.map(row => row.ordinal === authoredOrdinal ? {
+      ...row, layers: row.layers.map((layer, i) => i === layerIndex ? { ...layer, nodes: [...layer.nodes, built.node] } : layer),
+    } : row) });
+  const overrides = insertShapeOverride(definition.flaGraphicSharedShapeOverrides ?? {}, authoredOrdinal, nodePath, built.shapeOverride!);
+  return { animationId: definition.id, authoredFrameOrdinal: authoredOrdinal, nodePath, project: commitNativeStructure(project, definition.id, nextStructure, overrides) };
+}
+
+export function attachNativeGraphicPart(project: Project, input: { animationId: string; characterId: string; partName: string;
+  x: number; y: number; partId?: string; createId?: () => string }) {
+  const { definition } = resolveNativeEditableDefinition(project, input.animationId);
+  const actor = project.characters.find(row => row.id === input.characterId);
+  if (actor?.mode !== 'adaptive-parts') throw new Error('请选择已装配的分件角色。');
+  if (!definition.structure?.frames.some(frame => frame.layers.some(layer => layer.nodes.length))) {
+    throw new Error('请至少画好一个可装配的图形。');
+  }
+  const service = new CharacterService();
+  const authored = service.getAdaptivePartsDefinition(project, actor.id);
+  const existing = input.partId ? authored.parts.find(row => row.partId === input.partId) : undefined;
+  if (input.partId && !existing) throw new Error('该装配槽不属于所选演员。');
+  const id = existing?.partId ?? (input.createId ?? (() => crypto.randomUUID()))();
+  const transform = { ...IDENTITY_MATRIX, tx: input.x, ty: input.y };
+  const part = {
+    ...existing, partId: id, assetId: undefined, imageMapping: undefined,
+    source: existing?.source ?? { kind: 'manual' as const, sourceId: 'native-graphic:' + id },
+    displayName: input.partName, visualSource: { kind: 'fla-graphic' as const, animationId: definition.id },
+    restTransform: existing?.restTransform ?? transform, sourceRestTransform: existing?.sourceRestTransform ?? transform,
+    drawOrder: existing?.drawOrder ?? Math.max(-1, ...authored.parts.map(row => row.drawOrder)) + 1,
+    visible: existing?.visible ?? true,
+  };
+  return { partId: id, project: service.applyAdaptivePartsDefinition(project, actor.id, {
+    ...authored, parts: existing ? authored.parts.map(row => row.partId === id ? part : row) : [...authored.parts, part],
+  }) };
 }
 
 /**

@@ -1,3 +1,4 @@
+import { NativeGraphicDrawingSchema } from '../domain/models/nativeGraphicDrawing';
 import { LayerAdjustmentSchema } from '../domain/models/layerAdjustment';
 import { LayerEffectStackSchema } from '../domain/models/layerEffectStack';
 import { LayerEffectStackEditSchema } from '../domain/services/LayerEffectStackService';
@@ -669,6 +670,14 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   assetEditStep.extend({ ...Scene, expectedRevision: TimeMsSchema }),
   z.strictObject({ name: z.literal('asset.delete'), ...Scene, expectedRevision: TimeMsSchema, assetId: z.uuid(),
     confirmPermanent: z.literal(true) }),
+  z.strictObject({ name: z.literal('graphic.native.create'), ...Scene, expectedRevision: TimeMsSchema,
+    title: NameSchema.optional(), width: z.number().int().min(1).max(8192), height: z.number().int().min(1).max(8192) }),
+  z.strictObject({ name: z.literal('graphic.native.draw'), ...Scene, expectedRevision: TimeMsSchema,
+    animationId: z.uuid(), frameOrdinal: TimeMsSchema, layerIndex: TimeMsSchema.optional(),
+    nodePath: GraphicNodePathSchema.optional(), drawing: NativeGraphicDrawingSchema }),
+  z.strictObject({ name: z.literal('graphic.native.attach'), ...Scene, expectedRevision: TimeMsSchema,
+    animationId: z.uuid(), characterId: z.uuid(), partId: z.uuid().optional(), title: NameSchema,
+    x: z.number().finite(), y: z.number().finite() }),
   z.strictObject({ name: z.literal('effects.adjustment.set'), ...GuardedScene, layerId: z.uuid().optional(),
     title: NameSchema.optional(), adjustment: LayerAdjustmentSchema, zIndex: z.number().int().nonnegative().safe().optional(),
     effectStack: LayerEffectStackSchema.optional() }),

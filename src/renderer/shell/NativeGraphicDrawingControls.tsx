@@ -1,0 +1,239 @@
+import { useRef, useState, useSyncExternalStore, type PointerEvent } from 'react';
+import { commandsToSvgPathD, type FlaVectorPathCommand } from '../../domain/fla-shape-vector';
+import { isNativeFlaGraphicDefinition, type FlaGraphicDefinition } from '../../domain/models/animation';
+import type { FlaGraphicStructureNode } from '../../domain/models/flaGraphicStructure';
+import type { NativeGraphicDrawing, NativeGraphicGeometry } from '../../domain/models/nativeGraphicDrawing';
+import { nativeGraphicContours } from '../../domain/native-graphic-drawing';
+import {
+  addNativeGraphicBlankKeyframe, attachNativeGraphicPart, createBlankNativeGraphicDefinition, extendNativeGraphicExposure, setNativeGraphicDrawing, groupNativeGraphicNodes,
+} from '../../domain/services/NativeGraphicDefinitionService';
+import { resolveFlaGraphicStructureFrame } from '../../domain/models/flaGraphicStructure';
+import { editorProjectStore } from '../stores/EditorProjectStore';
+import { Button } from '../ui';
+
+type Point = { x: number; y: number };
+type Draft = { geometry: NativeGraphicGeometry; path?: string[]; transform?: string };
+type Drag = { kind: 'new'; from: Point } | { kind: 'pen'; from: Point }
+  | { kind: 'handle'; contour: number; command: number; x: string; y: string };
+
+function symbolTransform(node: FlaGraphicStructureNode) {
+  const { a, b, c, d, tx, ty } = node.localTransform;
+  return `matrix(${a} ${b} ${c} ${d} ${tx} ${ty})`;
+}
+const defaults = { fill: '#ffdd77', stroke: { color: '#241a31', width: 2 }, opacity: 1 };
+function orderedPen(from: Point, to: Point, start: Point, previous: FlaVectorPathCommand[]): FlaVectorPathCommand[] {
+  if (previous.length === 0) return [{ type: 'M', ...from }];
+  if (Math.hypot(from.x - to.x, from.y - to.y) < 2) return [...previous, { type: 'L', ...from }];
+  return [...previous, { type: 'C', c1x: start.x, c1y: start.y, c2x: 2 * from.x - to.x, c2y: 2 * from.y - to.y, ...from }];
+}
+
+function DrawingBoard({ definition, disabled }: { definition: FlaGraphicDefinition; disabled: boolean }) {
+  const [frameOrdinal, setFrame] = useState(0);
+  const [tool, setTool] = useState<'rectangle' | 'ellipse' | 'pen'>('rectangle');
+  const [draft, setDraft] = useState<Draft>();
+  const [style, setStyle] = useState<Pick<NativeGraphicDrawing, 'fill' | 'stroke' | 'opacity'>>(defaults);
+  const [error, setError] = useState('');
+  const [marked, setMarked] = useState<string[]>([]);
+  const [actorId, setActor] = useState('');
+  const [partTitle, setPartTitle] = useState(definition.name);
+  const [position, setPosition] = useState({ x: definition.source.canvas.width / 2, y: definition.source.canvas.height / 2 });
+  const svg = useRef<SVGSVGElement>(null), drawingLayer = useRef<SVGGElement>(null);
+  const drag = useRef<Drag | null>(null), pen = useRef<FlaVectorPathCommand[]>([]);
+  const penControl = useRef<Point | undefined>(undefined);
+  const frame = definition.structure && resolveFlaGraphicStructureFrame(definition.structure, frameOrdinal);
+  const author = frame?.authoredOrdinal ?? 0;
+  const regions = definition.flaGraphicSharedShapeOverrides?.[String(author)];
+  const run = (body: () => void) => {
+    try { body(); setError(''); } catch (cause) { setError(cause instanceof Error ? cause.message : '无法保存图形。'); }
+  };
+  const reset = () => { drag.current = null; pen.current = []; penControl.current = undefined; setDraft(undefined); };
+  const point = (event: PointerEvent<SVGElement>) => {
+    const matrix = (drawingLayer.current ?? svg.current)?.getScreenCTM();
+    if (!matrix) return { x: 0, y: 0 };
+    const point = new DOMPoint(event.clientX, event.clientY).matrixTransform(matrix.inverse());
+    return { x: Math.round(point.x * 100) / 100, y: Math.round(point.y * 100) / 100 };
+  };
+  const penGeometry = (commands: FlaVectorPathCommand[], closed = false): NativeGraphicGeometry =>
+    ({ kind: 'pen', contours: [{ commands, closed }] });
+  const box = (from: Point, to: Point): NativeGraphicGeometry => ({
+    kind: tool === 'ellipse' ? 'ellipse' : 'rectangle',
+    x: Math.min(from.x, to.x), y: Math.min(from.y, to.y), width: Math.max(0.01, Math.abs(to.x - from.x)), height: Math.max(0.01, Math.abs(to.y - from.y)),
+  });
+  const onMove = (event: PointerEvent<SVGSVGElement>) => {
+    const active = drag.current;
+    if (!active || disabled) return;
+    const p = point(event);
+    if (active.kind === 'new') setDraft({ geometry: box(active.from, p) });
+    else if (active.kind === 'pen') {
+      const start = penControl.current ?? active.from;
+      setDraft({ geometry: penGeometry(orderedPen(active.from, p, start, pen.current)) });
+    } else setDraft(previous => {
+      if (!previous || previous.geometry.kind !== 'pen') return previous;
+      const contours = previous.geometry.contours.map((contour, i) => i !== active.contour ? contour : {
+        ...contour, commands: contour.commands.map((cmd, index) => index !== active.command ? cmd :
+          { ...cmd, [active.x]: p.x, [active.y]: p.y }),
+      });
+      return { ...previous, geometry: { kind: 'pen', contours } };
+    });
+  };
+  const onUp = (event: PointerEvent<SVGSVGElement>) => {
+    const active = drag.current;
+    if (!active) return;
+    if (active.kind === 'pen') {
+      const p = point(event), start = penControl.current ?? active.from;
+      pen.current = orderedPen(active.from, p, start, pen.current);
+      penControl.current = Math.hypot(active.from.x - p.x, active.from.y - p.y) > 2 ? p : active.from;
+      setDraft({ geometry: penGeometry(pen.current) });
+    }
+    drag.current = null;
+  };
+  const closePen = () => {
+    if (pen.current.length < 2) return;
+    setDraft({ geometry: penGeometry([...pen.current, { type: 'Z' }], true) });
+    pen.current = [];
+  };
+  const display = (nodes: readonly FlaGraphicStructureNode[], path: string[] = []): React.ReactNode =>
+    nodes.map(node => {
+      const next = [...path, node.id];
+      const current = regions?.[JSON.stringify(next)]?.regions[0];
+      if (JSON.stringify(draft?.path) === JSON.stringify(next)) return null;
+      return <g key={node.id} transform={symbolTransform(node)}>
+        {node.type === 'group' ? display(node.children, next) : current && <path
+          d={current.contours.map(row => commandsToSvgPathD(row.commands)).join(' ')}
+          fill={current.fill.opacity > 0 ? current.fill.color ?? '#222222' : 'none'} fillOpacity={current.fill.opacity}
+          stroke={current.strokes[0]?.color ?? 'none'} strokeWidth={current.strokes[0]?.lineWidth ?? 0}
+          onPointerDown={event => {
+            event.stopPropagation();
+            if (disabled) return;
+            if (event.shiftKey && next.length === 1) { setMarked(marked.includes(node.id) ? marked.filter(id => id !== node.id) : [...marked, node.id]); return; }
+            reset();
+            const parentScreen = (event.currentTarget.parentElement as unknown as SVGGElement).getScreenCTM();
+            const rootScreen = svg.current?.getScreenCTM();
+            const transform = rootScreen && parentScreen ? rootScreen.inverse().multiply(parentScreen) : undefined;
+            setDraft({ geometry: { kind: 'pen', contours: structuredClone(current.contours) }, path: next,
+              transform: transform ? `matrix(${transform.a} ${transform.b} ${transform.c} ${transform.d} ${transform.e} ${transform.f})` : undefined });
+            setStyle({ fill: current.fill.opacity > 0 ? current.fill.color ?? '#222222' : null,
+              stroke: current.strokes[0] ? { color: current.strokes[0].color, width: current.strokes[0].lineWidth } : null,
+              opacity: Math.max(current.fill.opacity, current.strokes[0]?.opacity ?? 0) });
+          }} aria-label="选择轮廓" role="img" />}
+      </g>;
+    });
+  const actors = editorProjectStore.getSnapshot()?.project.characters.filter(row => row.mode === 'adaptive-parts') ?? [];
+  return <>
+    <div className="animation-curve-fields">
+      <label>画笔<select value={tool} onChange={event => { reset(); setTool(event.target.value as typeof tool); }}>
+        <option value="rectangle">矩形</option><option value="ellipse">椭圆</option><option value="pen">钢笔（按下并拖出曲线手柄）</option>
+      </select></label>
+      <label>帧<select value={frameOrdinal} onChange={event => { reset(); setFrame(Number(event.target.value)); }}>
+        {definition.frames.map(row => <option value={row.ordinal} key={row.ordinal}>{row.ordinal + 1}</option>)}
+      </select></label>
+      <label><input type="checkbox" checked={style.fill !== null} onChange={event => setStyle({ ...style, fill: event.target.checked ? '#ffdd77' : null })} />填充</label>
+      {style.fill && <input type="color" aria-label="填充颜色" value={style.fill} onChange={event => setStyle({ ...style, fill: event.target.value })} />}
+      <label><input type="checkbox" checked={style.stroke !== null} onChange={event => setStyle({ ...style, stroke: event.target.checked ? defaults.stroke : null })} />描边</label>
+      {style.stroke && <><input type="color" aria-label="描边颜色" value={style.stroke.color} onChange={event =>
+        setStyle({ ...style, stroke: { ...style.stroke!, color: event.target.value } })} />
+        <label>描边宽度<input type="number" min="0.1" max="128" value={style.stroke.width}
+          onChange={event => setStyle({ ...style, stroke: { ...style.stroke!, width: Number(event.target.value) } })} /></label></>}
+    </div>
+    <svg aria-label="原生矢量画布" ref={svg} tabIndex={0} style={{ width: '100%', maxHeight: 300, background: '#263143', touchAction: 'none' }}
+      viewBox={`0 0 ${definition.source.canvas.width} ${definition.source.canvas.height}`}
+      onPointerDown={event => {
+        if (disabled || event.button !== 0 || draft?.path) return;
+        svg.current?.focus();
+        svg.current?.setPointerCapture(event.pointerId);
+        const from = point(event);
+        drag.current = tool === 'pen' ? { kind: 'pen', from } : { kind: 'new', from };
+      }}
+      onPointerMove={onMove} onPointerUp={onUp} onPointerCancel={() => { drag.current = null; }}
+      onKeyDown={event => { if (event.key === 'Escape') reset(); }}>
+      {frame?.frame.layers.map((row, i) => <g key={i}>{display(row.nodes)}</g>)}
+      <g ref={drawingLayer} transform={draft?.transform}>
+        {draft && nativeGraphicContours(draft.geometry).map((contour, index) => <path key={index}
+          d={commandsToSvgPathD(contour.commands)} fill={style.fill ?? 'none'} stroke={style.stroke?.color ?? 'none'}
+          opacity={style.opacity} strokeWidth={style.stroke?.width ?? 0} pointerEvents="none" />)}
+        {draft?.geometry.kind === 'pen' && draft.geometry.contours.flatMap((contour, contourIndex) => contour.commands.flatMap((cmd, commandIndex) => {
+          const points = cmd.type === 'Z' ? [] : [['x', 'y', cmd.x, cmd.y], ...(cmd.type === 'C'
+            ? [['c1x', 'c1y', cmd.c1x, cmd.c1y], ['c2x', 'c2y', cmd.c2x, cmd.c2y]]
+            : cmd.type === 'Q' ? [['cx', 'cy', cmd.cx, cmd.cy]] : [])];
+          return points.map(([x, y, px, py]) => <circle key={`${contourIndex}:${commandIndex}:${x}`}
+            cx={px} cy={py} r={Math.max(3, definition.source.canvas.width / 90)}
+            fill={x === 'x' ? '#27dafa' : '#ff82c8'} stroke="#152326" strokeWidth={1}
+            onPointerDown={event => {
+              event.stopPropagation();
+              if (disabled) return;
+              svg.current?.setPointerCapture(event.pointerId);
+              drag.current = { kind: 'handle', contour: contourIndex, command: commandIndex, x: String(x), y: String(y) };
+            }} />);
+        }))}
+      </g>
+    </svg>
+    <div className="animation-curve-fields">
+      {tool === 'pen' && pen.current.length > 1 && <Button type="button" variant="secondary" onClick={closePen}>闭合轮廓</Button>}
+      <Button type="button" variant="secondary" disabled={disabled || !draft} onClick={() => {
+        if (!draft) return;
+        run(() => {
+          editorProjectStore.editProject(project => setNativeGraphicDrawing(project, { animationId: definition.id,
+            frameOrdinal, nodePath: draft.path, drawing: { ...style, geometry: draft.geometry } }).project, '提交原生轮廓');
+          reset();
+        });
+      }}>提交轮廓</Button>
+      <Button type="button" variant="secondary" disabled={!draft} onClick={reset}>取消未提交笔画</Button>
+      <Button type="button" variant="secondary" disabled={disabled || frameOrdinal === 0 || frame?.authoredOrdinal === frameOrdinal}
+        onClick={() => run(() => editorProjectStore.editProject(project => addNativeGraphicBlankKeyframe(project, {
+          animationId: definition.id, frameOrdinal,
+        }).project, '插入空白作者帧'))}>插入空白作者帧</Button>
+      <Button type="button" variant="secondary" disabled={disabled} onClick={() => run(() => editorProjectStore.editProject(project =>
+        extendNativeGraphicExposure(project, { animationId: definition.id, count: 12 }).project, '延长原生图形曝光'))}>延长曝光 12 帧</Button>
+      <Button type="button" variant="secondary" disabled={disabled || marked.length < 2} onClick={() => run(() => {
+        editorProjectStore.editProject(project => groupNativeGraphicNodes(project, { animationId: definition.id, frameOrdinal,
+          nodePaths: marked.map(id => [id]) }).project, '组合原生形状');
+        setMarked([]);
+      })}>组合 Shift 选中的图形</Button>
+    </div>
+    {actors.length ? <div className="animation-curve-fields">
+      <label>部件名称<input value={partTitle} onChange={event => setPartTitle(event.target.value)} /></label>
+      <label>装配角色<select value={actorId} onChange={event => setActor(event.target.value)}><option value="">选择分件角色</option>
+        {actors.map(actor => <option key={actor.id} value={actor.id}>{actor.name}</option>)}</select></label>
+      <label>横坐标<input type="number" value={position.x} onChange={event => setPosition({ ...position, x: Number(event.target.value) })} /></label>
+      <label>纵坐标<input type="number" value={position.y} onChange={event => setPosition({ ...position, y: Number(event.target.value) })} /></label>
+      <Button type="button" disabled={disabled || !actorId || !partTitle.trim()} variant="secondary" onClick={() => run(() =>
+        editorProjectStore.editProject(project => attachNativeGraphicPart(project, { animationId: definition.id, characterId: actorId,
+          partName: partTitle.trim(), ...position }).project, '装配原生矢量部件'))}>装到角色</Button>
+    </div> : null}
+    {error && <p role="alert">{error}</p>}
+  </>;
+}
+
+export function NativeGraphicDrawingControls({ disabled = false }: { disabled?: boolean }) {
+  const snapshot = useSyncExternalStore(editorProjectStore.subscribe, editorProjectStore.getSnapshot);
+  const [selectedId, setSelected] = useState('');
+  const [name, setName] = useState('');
+  const [size, setSize] = useState({ width: 360, height: 320 });
+  const [error, setError] = useState('');
+  if (!snapshot) return null;
+  const graphics = snapshot.project.animations.filter(isNativeFlaGraphicDefinition);
+  const current = graphics.find(row => row.id === selectedId);
+  return <details className="animation-key-selection">
+    <summary>原生矢量绘制</summary>
+    <form className="animation-curve-fields" onSubmit={event => {
+      event.preventDefault();
+      try {
+        const change = editorProjectStore.editProjectWithResult(project => {
+          const created = createBlankNativeGraphicDefinition(project, { name, ...size });
+          return { project: created.project, value: created.animationId };
+        }, '新建空白原生图形');
+        setSelected(change.value); setError('');
+      } catch (cause) { setError(cause instanceof Error ? cause.message : '无法创建空白图形。'); }
+    }}>
+      <label>名称<input value={name} onChange={event => setName(event.target.value)} /></label>
+      <label>宽<input type="number" min={1} max={8192} value={size.width} onChange={event => setSize({ ...size, width: Number(event.target.value) })} /></label>
+      <label>高<input type="number" min={1} max={8192} value={size.height} onChange={event => setSize({ ...size, height: Number(event.target.value) })} /></label>
+      <Button disabled={disabled} type="submit" variant="secondary">新建空白图形</Button>
+    </form>
+    {graphics.length > 0 && <label>原生定义<select value={selectedId} onChange={event => setSelected(event.target.value)}>
+      <option value="">选择要编辑的定义</option>{graphics.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}
+    </select></label>}
+    {current && <DrawingBoard key={current.id} definition={current} disabled={disabled} />}
+    {error && <p role="alert">{error}</p>}
+  </details>;
+}

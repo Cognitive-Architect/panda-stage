@@ -404,3 +404,19 @@ it('refuses a stale instance-only landing correction after the editor changes th
   expect(command({ ...request, expectedRevision: editorProjectStore.getSnapshot()!.revision }))
     .toMatchObject({ ok: true, data: { milliseconds: 108, deltaMs: 83 } });
 });
+
+it('creates a blank native graphic and commits the first editable vector contour through Animator', () => {
+  editorProjectStore.open('C:/tmp/graphic-native.pandastage', buildProject());
+  const state = command({ name: 'state' });
+  if (!state.ok) throw new Error(state.message);
+  const session = state.data.session;
+  const made = command({ name: 'graphic.native.create', session, expectedRevision: editorProjectStore.getSnapshot()!.revision,
+    title: 'An eye', width: 160, height: 120 });
+  if (!made.ok) throw new Error(made.message);
+  expect(made.data.animationId).toBeTruthy();
+  const draw = command({ name: 'graphic.native.draw', session, expectedRevision: editorProjectStore.getSnapshot()!.revision,
+    animationId: made.data.animationId, frameOrdinal: 0, drawing: { geometry: { kind: 'ellipse', x: 10, y: 10, width: 80, height: 40 },
+      fill: '#2255ff', stroke: { color: '#000000', width: 3 } } });
+  expect(draw).toMatchObject({ ok: true, data: { frameOrdinal: 0, nodePath: [expect.stringMatching(/^native-/)] } });
+  expect(editorProjectStore.getSnapshot()!.project.assets).toEqual(buildProject().assets);
+});

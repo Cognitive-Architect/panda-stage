@@ -73,7 +73,8 @@ it.skipIf(process.env.PANDA_STAGE_REAL_ALPHA !== '1')('flattens a real rendered 
     await writeFile(page, `<!doctype html><div id="mount"></div><pre>pending</pre><script>globalThis.process={env:{NODE_ENV:'development'}};</script><script>${chunk.code.replace(/<\/script/gi, '<\\/script')}</script>`);
     const report = await canvasReport(pathToFileURL(page).href, dir);
     expect(report).toMatch(/^\{/);
-    const pixels = JSON.parse(report!) as { bottom: number[]; overlap: number[]; top: number[]; blank: number[]; png: string; adjusted: { halo: number[]; croppedHalo: number[]; inside: number[]; outside: number[] }; trail: { absent: number[]; historic: number[]; backwards: number[] }; effects: { declared: number[]; swapped: number[]; swapsBlends: number[] }; particles: { same: boolean; differs: boolean; translucent: boolean; corner: number[] } };
+    const pixels = JSON.parse(report!) as { bottom: number[]; overlap: number[]; top: number[]; blank: number[]; png: string; nativeArt: { mid: number[]; corner: number[]; noRasterSource: boolean }; adjusted: { halo: number[]; croppedHalo: number[]; inside: number[]; outside: number[] }; trail: { absent: number[]; historic: number[]; backwards: number[] }; effects: { declared: number[]; swapped: number[]; swapsBlends: number[] }; particles: { same: boolean; differs: boolean; translucent: boolean; corner: number[] } };
+    expect(pixels.nativeArt).toEqual({ mid: [37, 187, 238, 255], corner: [0, 0, 0, 0], noRasterSource: true });
     expect(pixels.adjusted.halo[3]).toBeGreaterThan(0);
     expect(pixels.adjusted.halo[0]).toBeGreaterThan(245);
     expect(pixels.adjusted.croppedHalo).toEqual([0, 0, 0, 0]);

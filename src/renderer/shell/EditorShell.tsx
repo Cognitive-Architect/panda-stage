@@ -1,3 +1,4 @@
+import { NativeGraphicDrawingControls } from './NativeGraphicDrawingControls';
 import { AdjustmentLayerControls } from './AdjustmentLayerControls';
 import { ParticleEmitterControls } from './ParticleEmitterControls';
 import type { CompositionExportSelection } from '../../shared/composition-export';
@@ -4098,6 +4099,7 @@ export function EditorShell(): React.JSX.Element {
                         <CompositionWorkspaceControls disabled={productPreviewOpen || editorPlaybackActive || assemblyActive} />
                         <ParticleEmitterControls disabled={productPreviewOpen || editorPlaybackActive || assemblyActive} />
                         <AdjustmentLayerControls disabled={productPreviewOpen || editorPlaybackActive || assemblyActive} />
+                        <NativeGraphicDrawingControls disabled={productPreviewOpen || editorPlaybackActive || assemblyActive} />
                         <CanvasWorkspace showHeading={false} dialogueSilence={dialogueSilence}
                           objectToolbarSuspended={productPreviewOpen || editorPlaybackActive || assemblyActive || Boolean(characterFloatMode)}
                           playbackActive={editorPlaybackActive}

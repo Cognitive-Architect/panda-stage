@@ -1,3 +1,8 @@
+import { createBlankNativeGraphicDefinition, setNativeGraphicDrawing } from '../../src/domain/services/NativeGraphicDefinitionService';
+import { evaluateFlaGraphicVisual } from '../../src/domain/evaluate-fla-graphic';
+import { renderFlaGraphicCanvas } from '../../src/renderer/features/canvas/flaGraphicCanvasRenderer';
+import { buildProject } from '../unit/domain/testProject';
+import { isNativeFlaGraphicDefinition } from '../../src/domain/models/animation';
 import { processOrderedLayerEffects } from '../../src/renderer/stage/layerVisualEffects';
 import type { EvaluatedLayerEffect } from '../../src/domain/models/layerEffectStack';
 import { DEFAULT_PARTICLE_EMITTER } from '../../src/domain/models/particleEmitter';
@@ -120,7 +125,19 @@ async function verify() {
     { x: 0, y: 0, width: 48, height: 27 });
   const maskSample = (x: number) => [...maskedCanvas.data.slice((8 * 48 + x) * 4, (8 * 48 + x) * 4 + 4)];
   const adjusted = { halo, croppedHalo, inside: maskSample(6), outside: maskSample(29) };
-  output.textContent = JSON.stringify({ ...alpha, effects, trail, adjusted, particles: { same: throughPlayback.encoded === throughSeek.encoded,
+  const native = createBlankNativeGraphicDefinition(buildProject(), { name: 'Eye', width: 60, height: 45 });
+  const painted = setNativeGraphicDrawing(native.project, { animationId: native.animationId, frameOrdinal: 0, drawing: {
+    geometry: { kind: 'ellipse', x: 10, y: 10, width: 40, height: 25 }, fill: '#25bbee', stroke: null, opacity: 1,
+  } });
+  const authored = painted.project.animations.find(item => item.id === native.animationId);
+  if (!authored || !isNativeFlaGraphicDefinition(authored)) throw new Error('No native source.');
+  const visual = evaluateFlaGraphicVisual({ definition: authored, frameOrdinal: 0, mode: 'definition' });
+  const result = visual && renderFlaGraphicCanvas(visual, new Map());
+  if (!result) throw new Error('Native outline did not draw.');
+  const ctx = result.canvas.getContext('2d')!;
+  const nativeArt = { mid: [...ctx.getImageData(Math.floor(result.canvas.width / 2), Math.floor(result.canvas.height / 2), 1, 1).data],
+    corner: [...ctx.getImageData(0, 0, 1, 1).data], noRasterSource: authored.frames[0]?.assetId === undefined };
+  output.textContent = JSON.stringify({ ...alpha, effects, trail, adjusted, nativeArt, particles: { same: throughPlayback.encoded === throughSeek.encoded,
     differs: throughSeek.encoded !== captureParticles(2500, 89).encoded, translucent: throughSeek.translucent, corner: throughSeek.corner } });
   tree.unmount();
 }
