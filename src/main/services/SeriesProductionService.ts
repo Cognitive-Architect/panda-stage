@@ -240,6 +240,7 @@ export class SeriesProductionService {
         direction: input.direction, audioByOrdinal: input.audioByOrdinal, update: input.update });
       if (!planned.ok) throw new Error(planned.message);
       row.notices = [...(planned.update?.rows.flatMap(item => item.details ?? []) ?? []),
+        ...planned.plan.dialogues.flatMap(item => item.issueCode && item.issueMessage ? [item.issueMessage] : []),
         ...planned.plan.performances.flatMap(item => item.issueMessage ? [item.issueMessage] : []),
         ...planned.plan.parsed.sceneParseIssues.map(item => item.message)].slice(0, 32).map(value => value.slice(0, 1000));
       row.plannedComplete = !(planned.update?.hasIssues ?? planned.plan.hasIssues);

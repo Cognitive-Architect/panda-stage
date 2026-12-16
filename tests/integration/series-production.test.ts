@@ -11,7 +11,7 @@ import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../src/shared/export-out
 import { mkdtemp, readdir, rm, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { it, expect, vi } from 'vitest';
 import { ProjectSchema } from '../../src/domain/models/project';
 import { GenesisScriptService } from '../../src/main/services/GenesisScriptService';
@@ -82,12 +82,23 @@ it('creates five real projects, durably retains an incomplete third, and resumes
     const original = third.shots[0]!;
     const camera = { mode: 'manual' as const, keys: [{ timeMs: 0, centerX: 600, centerY: 550, zoom: 1.4,
       rotationDeg: 0, interpolationToNext: 'linear' as const }] };
+    const replacementAudio = randomUUID();
+    const pcm = Buffer.alloc(8000 * 2 / 2 + 44);
+    pcm.write('RIFF', 0); pcm.writeUInt32LE(pcm.length - 8, 4); pcm.write('WAVEfmt ', 8);
+    pcm.writeUInt32LE(16, 16); pcm.writeUInt16LE(1, 20); pcm.writeUInt16LE(1, 22);
+    pcm.writeUInt32LE(8000, 24); pcm.writeUInt32LE(16000, 28); pcm.writeUInt16LE(2, 32); pcm.writeUInt16LE(16, 34);
+    pcm.write('data', 36); pcm.writeUInt32LE(pcm.length - 44, 40);
+    for (let n = 0; n < 4000; n++) pcm.writeInt16LE(Math.round(3000 * Math.sin(n * Math.PI / 10)), 44 + n * 2);
+    const pathToVoice = 'assets/episode-three-pickup.wav';
+    await writeFile(path.join(three!.projectRoot!, pathToVoice), pcm);
     const edited = await projects.save(three!.projectRoot!, ProjectSchema.parse({ ...third,
+      assets: [...third.assets, { id: replacementAudio, kind: 'audio', name: '第三集补录', relativePath: pathToVoice,
+        mimeType: 'audio/wav', durationMs: 500, sha256: createHash('sha256').update(pcm).digest('hex') }],
       shots: third.shots.map(row => row.id === original.id ? { ...row, camera } : row) }));
     const recovery = new SeriesProductionService(journalDirectory, projects);
     const operationId = randomUUID();
     const continuation = { batchId, episodeId: three!.episodeId, operationId, expectedProjectUpdatedAt: edited.project.updatedAt,
-      input: { script: script(3, false, true), allowPartial: true, update: { sourceId: three!.sourceId!,
+      input: { script: script(3, false, true), allowPartial: true, audioByOrdinal: { '1': { audioAssetId: replacementAudio } }, update: { sourceId: three!.sourceId!,
         blocks: { '1': original.id }, dialogues: { '1': original.dialogues[0]!.id },
         scope: { shotIds: [original.id], dialogueIds: [original.dialogues[0]!.id], properties: ['dialogue'], operationId } } } };
     await recovery.command({ kind: 'continue', value: continuation });
@@ -97,7 +108,12 @@ it('creates five real projects, durably retains an incomplete third, and resumes
     expect(completed.episodes[2]?.projectId).toBe(three!.projectId);
     const modified = (await projects.openReadOnly(three!.projectRoot!)).project;
     expect(modified.shots).toHaveLength(1);
-    expect(modified.shots[0]).toMatchObject({ id: original.id, camera, dialogues: [{ id: original.dialogues[0]!.id, text: '已修正这句对白。' }] });
+    expect(modified.shots[0]).toMatchObject({ id: original.id, camera, dialogues: [{ id: original.dialogues[0]!.id,
+      startMs: original.dialogues[0]!.startMs, endMs: original.dialogues[0]!.endMs, text: '已修正这句对白。' }] });
+    expect(original.dialogues[0]?.audioClipId).toBeUndefined();
+    const bound = modified.shots[0]?.audioClips.find(clip => clip.id === modified.shots[0]?.dialogues[0]?.audioClipId);
+    expect(bound).toMatchObject({ assetId: replacementAudio, role: 'dialogue', startMs: original.dialogues[0]!.startMs });
+    expect(await readFile(path.join(three!.projectRoot!, pathToVoice))).toEqual(pcm);
     for (const [index, row] of rest.entries()) {
       const actual = await projects.openReadOnly(row.projectRoot!);
       expect(actual.project).toEqual(otherSaved[index]!.project);

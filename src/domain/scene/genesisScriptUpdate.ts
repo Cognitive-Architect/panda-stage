@@ -631,14 +631,22 @@ export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerforman
         continue;
       }
       const currentShot = shotAt(next, found)!;
+      const requestedAudio = fresh.overrides.audioByDraftRowId?.[draft.draftRowId]?.audioAssetId;
+      const scheduledAudio = temporary.audioClips.find(item => item.id === desired.audioClipId);
       if (lineId === null) {
-        if (scope || selected && !selected.has(rowKey)) {
+        const explicitRecording = requestedAudio && scheduledAudio?.assetId === requestedAudio;
+        if ((scope && (!explicitRecording || !scope.shotIds?.includes(found) || scope.dialogueIds ||
+            !includesProperty('dialogue') || !within(desired.startMs, Math.max(desired.endMs, scheduledAudio!.endMs)))) ||
+            (selected && !selected.has(rowKey))) {
           rows.push({ key: rowKey, kind: 'dialogue', label: lineLabel, status: 'retained', shotId: found, targetId: null });
           continue;
         }
         try {
           const desiredSpeaker = sourceSpeaker(temporary, currentShot, shotSource, desired);
-          const audio = temporary.audioClips.find(item => item.id === desired.audioClipId);
+          if (scope && (!inList(scope.layerIds, desiredSpeaker.speakerLayerId) ||
+              currentShot.layers.some(item => item.id === desiredSpeaker.speakerLayerId && item.locked)))
+            throw new Error('录音对应的角色不在返工范围内或已锁定。');
+          const audio = scheduledAudio;
           const added = dialogues.createManyTimed(next, { shotId: found, lines: [{
             ...timing(desired), text: desired.text, characterId: desiredSpeaker.characterId ?? undefined,
             speakerType: desiredSpeaker.speakerType, speakerLayerId: desiredSpeaker.speakerLayerId,
@@ -721,6 +729,31 @@ export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerforman
           if (statuses[0] === 'update') baseline.text = desired.text;
           if (mapped) Object.assign(baseline, mapped);
           applied = true;
+        } catch (error) { issues.push(errorText(error)); }
+      }
+      if (allowed && requestedAudio && (!scope || includesProperty('dialogue'))) {
+        try {
+          if (!scheduledAudio || scheduledAudio.assetId !== requestedAudio)
+            throw new Error(draft.issueMessage ?? '所选补录音频未就绪，未写入。');
+          const latestShot = shotAt(next, found)!;
+          const line = latestShot.dialogues.find(item => item.id === lineId)!;
+          const bound = latestShot.audioClips.find(item => item.id === line.audioClipId);
+          const recordedLength = scheduledAudio.endMs - scheduledAudio.startMs;
+          if (bound) {
+            if (bound.assetId !== requestedAudio || bound.offsetMs !== scheduledAudio.offsetMs ||
+                bound.endMs - bound.startMs !== recordedLength)
+              throw new Error('本句已有正式录音，未覆盖；请用对白工具明确替换。');
+          } else {
+            if (line.preparedAudio) throw new Error('本句已有待用录音，未覆盖。');
+            if (line.endMs <= line.startMs || !within(line.startMs, line.startMs + recordedLength))
+              throw new Error('录音超出授权时段或对白未定时；请先单独安排对白。');
+            // Bind through the ordinary dialogue service; this scoped operation
+            // must not move subtitles or shift anchored performance keys.
+            const timed = dialogues.update(next, { shotId: found, dialogueId: line.id, audioDurationMode: 'manual' });
+            next = dialogues.bindAudio(timed, { shotId: found, dialogueId: line.id, assetId: requestedAudio,
+              sourceStartMs: scheduledAudio.offsetMs, sourceEndMs: scheduledAudio.offsetMs + recordedLength });
+            applied = true;
+          }
         } catch (error) { issues.push(errorText(error)); }
       }
       if (scope && statuses[1] === 'update') issues.push('局部返工不移动对白时段或其关联轨道；请单独确认对白重定时。');
