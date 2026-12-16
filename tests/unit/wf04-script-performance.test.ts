@@ -1,3 +1,6 @@
+import { editShotTake } from '../../src/domain/services/ShotTakeService';
+import { saveDirectorStyle, BUILTIN_DIRECTOR_STYLES } from '../../src/domain/scene/director-style-pass';
+import { prepareShotCamera } from '../../src/domain/shot-camera';
 import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExportShotAtTime';
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { captureGenesisScriptSource, planGenesisScriptUpdate } from '../../src/domain/scene/genesisScriptUpdate';
@@ -1237,4 +1240,54 @@ describe('WF-04 shared script & performance planner and applier', () => {
       issueCode: 'PARSE_ISSUE',
     });
   });
+});
+
+it('rehearses the same voiced dialogue with contrasting real framing, blocking and timed reactions before applying one style', () => {
+  const project = buildWf04Project();
+  const originalJson = JSON.stringify(project);
+  const script = [
+    '镜头：门口交接', '时长：6000ms', '背景：背景', '出场：师兄、小师妹', '站位：双人对话',
+    '对白：', '师兄：你怎么把包裹送来了？', '小师妹：你自己刚才签收了。', '表演：', '1｜抖动｜时长=300ms',
+  ].join('\n');
+  const quiet = planScriptPerformance(project, script, { direction: { styleId: 'restrained' }, bindSpeakerInstances: true });
+  const broad = planScriptPerformance(project, script, { direction: { styleId: 'exaggerated', alternateStyleId: 'restrained', keepTake: true, beats: [
+    { ordinal: 1, kind: 'pause', pauseMs: 460 }, { ordinal: 2, kind: 'punchline', importance: 1.5 },
+  ] }, bindSpeakerInstances: true });
+  const quietShot = quiet.candidateProject!.shots.find(row => row.id === quiet.createdShotIds[0])!;
+  const broadShot = broad.candidateProject!.shots.find(row => row.id === broad.createdShotIds[0])!;
+  expect(quietShot.direction?.style.name).toBe('克制');
+  expect(broadShot.direction?.style.name).toBe('夸张');
+  expect(quietShot.audioClips.map(row => row.assetId)).toEqual(broadShot.audioClips.map(row => row.assetId));
+  expect(quietShot.audioClips.length).toBe(2);
+  expect(broadShot.dialogues[1]!.startMs).toBeGreaterThan(quietShot.dialogues[1]!.startMs + 200);
+  const quietZoom = prepareShotCamera(quiet.candidateProject!, quietShot, 'static')(3_000)?.zoom;
+  const broadZoom = prepareShotCamera(broad.candidateProject!, broadShot, 'static')(3_000)?.zoom;
+  expect(broadZoom).toBeGreaterThan(quietZoom ?? 0);
+  const castX = (shot: typeof quietShot) => shot.layers.filter(layer => layer.source.kind === 'character').map(layer => layer.x);
+  expect(castX(quietShot)).not.toEqual(castX(broadShot));
+  expect(quiet.performances.some(row => row.directiveId.startsWith('director:') && row.status === 'ready')).toBe(true);
+  expect(broad.performances.find(row => row.directiveId === 'director:1:reaction')?.startMs).not
+    .toBe(quiet.performances.find(row => row.directiveId === 'director:1:reaction')?.startMs);
+  expect(JSON.stringify(project)).toBe(originalJson);
+  const chosen = applyScriptPerformancePlan(project, broad);
+  if (!chosen.ok) throw new Error(chosen.message);
+  const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(chosen.project)));
+  expect(reopened.shots.filter(row => row.direction?.style.id === 'exaggerated')).toHaveLength(1);
+  expect(reopened.shots.some(row => row.direction?.style.id === 'restrained')).toBe(false);
+  const takes = reopened.shotTakes?.find(row => row.shotId === broadShot.id)!;
+  const quietTake = takes.takes.find(row => row.name === '克制')!;
+  const switched = editShotTake(reopened, broadShot.id, { kind: 'switch', takeId: quietTake.id });
+  expect(switched.shots.find(row => row.id === broadShot.id)?.direction?.style.id).toBe('restrained');
+  expect(reopened.shots.find(row => row.id === broadShot.id)?.direction?.style.id).toBe('exaggerated');
+});
+
+it('saves a reusable directing rule without replacing the built-in profiles or the legacy script path', () => {
+  const project = buildWf04Project();
+  const style = { ...BUILTIN_DIRECTOR_STYLES[0]!, id: 'local-quiet-comedy', name: '慢热喜剧', reactionMs: 310 };
+  const saved = saveDirectorStyle(project, style);
+  const script = '镜头：单人\n出场：师兄\n对白：\n师兄：先等一会。';
+  expect(planScriptPerformance(saved, script).direction).toBeUndefined();
+  expect(planScriptPerformance(saved, script, { direction: { styleId: style.id } }).candidateProject?.shots.at(-1)?.direction?.style)
+    .toEqual(style);
+  expect(project.directorStyles).toBeUndefined();
 });

@@ -1,3 +1,4 @@
+import { BUILTIN_DIRECTOR_STYLES, saveDirectorStyle } from '../../domain/scene/director-style-pass';
 import { extractEnsembleRecipe, planEnsembleExtraction } from '../../domain/actions/extract-ensemble-recipe';
 import { applyEnsembleRecipe } from '../../domain/actions/ensemble-recipe';
 import { copyCompositionPerformanceRange } from '../../domain/services/CompositionService';
@@ -237,6 +238,7 @@ function buildScriptPlanFromCommand(
   command: Extract<DesktopAutomationRendererRequest['command'], { name: 'script.plan' | 'script.apply' }>,
 ): ScriptPerformancePlan {
   const baseOptions = {
+    direction: command.direction,
     ...(command.defaultDurationMs !== undefined ? { defaultDurationMs: command.defaultDurationMs } : {}),
     ...(command.speechPace !== undefined ? { speechPace: command.speechPace } : {}),
     ...(command.extendShotForPerformance !== undefined ? { extendShotForPerformance: command.extendShotForPerformance } : {}),
@@ -300,6 +302,11 @@ export function summarizeScriptPlan(plan: ScriptPerformancePlan, bindingBase?: P
   });
 
   return {
+    ...(plan.direction ? { direction: plan.direction, directedShots: plan.candidateProject?.shots.filter(shot => plan.createdShotIds.includes(shot.id))
+      .map(shot => ({ shotId: shot.id, style: shot.direction?.style.name, continuityWarnings: shot.direction?.continuityWarnings ?? [],
+        cameraKeyCount: shot.camera?.keys.length ?? 0,
+        framing: shot.camera?.keys.map(({ timeMs, zoom, centerX, centerY }) => ({ timeMs, zoom, centerX, centerY })),
+      })) } : {}),
     applicableBlockCount: plan.applicableBlockCount,
     scheduledDialogueCount: plan.scheduledDialogueCount,
     unreadyDialogueCount: plan.unreadyDialogueCount,
@@ -598,6 +605,12 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       }, '绘制原生轮廓');
       return outcome(current.revision, { command: command.name, ...changed.value });
     }
+    if (command.name === 'script.style.list')
+      return outcome(current.revision, { styles: [...BUILTIN_DIRECTOR_STYLES, ...(current.project.directorStyles ?? [])] });
+    if (command.name === 'script.style.save') {
+      editorProjectStore.editProject(project => saveDirectorStyle(project, command.style), '保存导演规则');
+      return outcome(current.revision, { styleId: command.style.id });
+    }
     if (command.name === 'character.vector-skin.create' || command.name === 'character.vector-skin.paint') {
       const service = new CharacterVectorSkinService();
       const changed = editorProjectStore.editProjectWithResult(project => {
@@ -882,7 +895,9 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
     }
     if (command.name === 'script.plan') {
       const plan = buildScriptPlanFromCommand(current.project, command);
-      return outcome(current.revision, { command: command.name, ...summarizeScriptPlan(plan, command.includeBindings ? current.project : undefined) });
+      const first = plan.createdShotIds[0];
+      const previewed = !!(command.previewCandidate && plan.candidateProject && first && previewDraft(plan.candidateProject, first));
+      return outcome(current.revision, { command: command.name, previewed, ...summarizeScriptPlan(plan, command.includeBindings ? current.project : undefined) });
     }
     if (command.name === 'script.apply') {
       type ScriptApplyOutcome =

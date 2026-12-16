@@ -1,3 +1,4 @@
+import { ScriptDirectionSchema } from './directorStyle';
 import { z } from 'zod';
 import { IdSchema } from './common';
 
@@ -50,6 +51,7 @@ export const GenesisScriptSourceSchema = z.object({
   id: IdSchema,
   name: z.string(),
   lastOperationId: IdSchema.optional(),
+  direction: ScriptDirectionSchema.optional(),
   speechPace: z.number().min(0.5).max(2).optional(),
   shots: z.array(ScriptShotBaselineSchema),
 }).strict();

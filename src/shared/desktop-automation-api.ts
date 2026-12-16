@@ -1,3 +1,4 @@
+import { DirectorStyleSchema, ScriptDirectionSchema } from '../domain/models/directorStyle';
 import { EnsembleRecipeRunSchema, EnsembleRecipeSchema } from '../domain/models/actionRecipe';
 import { LayerProceduralControllersSchema, ProceduralBakeKeySchema } from '../domain/models/layerProceduralMotion';
 import { VectorSkinBrushStrokeSchema } from '../domain/models/vectorSkinBrush';
@@ -130,6 +131,8 @@ const ShotRenameSchema = z.strictObject({ name: z.literal('shot.rename'), title:
 const ScriptCommandShape = {
   script: DesktopScriptInputSchema,
   includeBindings: z.boolean().optional(),
+  direction: ScriptDirectionSchema.optional(),
+  previewCandidate: z.boolean().optional(),
   expectedRevision: TimeMsSchema.optional(),
   extendShotForPerformance: z.boolean().optional(),
   speechPace: z.number().min(0.5).max(2).optional(),
@@ -1129,6 +1132,8 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     expectedRevision: TimeMsSchema, allowPartial: z.boolean().optional(), acceptActionChanges: z.boolean().optional() }),
   z.strictObject({ name: z.literal('visual.plan'), edit: GenesisVisualEditSchema, ...Scene }),
   z.strictObject({ name: z.literal('visual.apply'), planToken: z.uuid(), expectedRevision: TimeMsSchema, ...Scene }),
+  z.strictObject({ name: z.literal('script.style.save'), ...Scene, expectedRevision: TimeMsSchema, style: DirectorStyleSchema }),
+  z.strictObject({ name: z.literal('script.style.list'), ...Scene }),
   z.object({ name: z.literal('script.plan'), ...ScriptCommandShape, ...Scene }).strict(),
   z.object({ name: z.literal('script.apply'), ...ScriptCommandShape, planToken: z.uuid().optional(), allowPartialConfirm: z.boolean().optional(), ...Scene }).strict(),
   z.object({ name: z.literal('batch'), ...Scene, expectedRevision: TimeMsSchema.optional(), operations: z.array(BatchEditSchema).min(1).max(32) }).strict(),

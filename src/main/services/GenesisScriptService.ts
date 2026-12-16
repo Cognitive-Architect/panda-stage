@@ -150,6 +150,7 @@ export class GenesisScriptService {
         previousDialogueRowsAreMapped: request.previousDialogueRowsAreMapped,
         defaultDurationMs: request.defaultDurationMs,
         speechPace: request.speechPace ?? scriptSource?.speechPace,
+        direction: request.direction ?? scriptSource?.direction,
         extendShotForPerformance: request.extendShotForPerformance,
         bindSpeakerInstances: true,
         createDraftRowId: updateDraftPrefix

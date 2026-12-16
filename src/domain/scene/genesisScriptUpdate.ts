@@ -212,7 +212,7 @@ export function captureGenesisScriptSource(plan: ScriptPerformancePlan, sourceId
     return shot ? [shotBaseline(plan, block, shot, undefined, revisionKey)] : [];
   });
   if (!captured.length) return project;
-  const source: GenesisScriptSource = { id: sourceId, name: captured[0]!.scriptName, speechPace: plan.speechPace, shots: captured };
+  const source: GenesisScriptSource = { id: sourceId, name: captured[0]!.scriptName, speechPace: plan.speechPace, ...(plan.direction ? { direction: plan.direction } : {}), shots: captured };
   return { ...project, genesisScriptSources: [...project.genesisScriptSources ?? [], source] };
 }
 

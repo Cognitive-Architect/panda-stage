@@ -1,3 +1,6 @@
+import { shotTakeOverrides } from '../services/RehearsalChanges';
+import type { ScriptDirection } from '../models/directorStyle';
+import { applyDirectorStylePass, resolveDirectorStyle } from './director-style-pass';
 import { evaluateShotAtTime } from '../evaluate-shot-at-time';
 import { PROJECT_WIDTH, PROJECT_HEIGHT } from '../constants';
 import { captureScriptDialogueAnchors, type ScriptAnchorCoverage } from '../services/DialogueAnchorService';
@@ -113,6 +116,7 @@ export interface PlanScriptPerformanceOptions extends PlanAutoScenesOptions {
    */
   readonly extendShotForPerformance?: boolean;
   readonly speechPace?: number;
+  readonly direction?: ScriptDirection;
   readonly defaultDurationMs?: number;
   readonly createDraftRowId?: () => string;
   /** Pin audition and offstage dialogue to the staged occurrences. */
@@ -251,6 +255,7 @@ export interface ScriptPerformancePlan {
   readonly overrides: ScriptPerformanceOverrides;
   readonly extendShotForPerformance: boolean;
   readonly speechPace: number;
+  readonly direction?: ScriptDirection;
   readonly staleToken: ScriptPerformanceStaleCheckToken;
 }
 
@@ -431,6 +436,14 @@ export function isScriptPerformancePlanStale(
     }
   }
 
+  if (plan.direction) {
+    const snapshot = plan.candidateProject?.shots.find(row => plan.createdShotIds.includes(row.id))?.direction?.style;
+    try {
+      if (snapshot && JSON.stringify(snapshot) !== JSON.stringify(resolveDirectorStyle(currentProject, plan.direction.styleId)))
+        return { stale: true, reason: '原导演规则已变更，请重新排练。' };
+    } catch { return { stale: true, reason: '原导演规则已移除，请重新排练。' }; }
+  }
+
   const recipesById = new Map(
     (currentProject.actionRecipes ?? []).map((recipe) => [recipe.id, recipe]),
   );
@@ -483,6 +496,9 @@ export function planScriptPerformance(
   const overrides = options.overrides ?? {};
   const extendShotForPerformance = options.extendShotForPerformance ?? false;
   const speechPace = options.speechPace ?? 1;
+  const directionStyle = options.direction && resolveDirectorStyle(project, options.direction.styleId);
+  const effectiveSpeechPace = directionStyle ? Math.max(0.5, Math.min(2, speechPace * directionStyle.pace)) : speechPace;
+  const beatByOrdinal = new Map((options.direction?.beats ?? []).map(row => [row.ordinal, row]));
   const createId = options.createId ?? (() => crypto.randomUUID());
 
   const parsedScenes = parseScriptSceneInput(rawInput, {
@@ -799,13 +815,15 @@ export function planScriptPerformance(
             ...(match.sourceEndMs !== null ? { sourceEndMs: match.sourceEndMs } : {}),
           } : {}),
           durationMs: overrides.dialogueDurationByDraftRowId?.[draftRowId],
+          pauseAfterMs: beatByOrdinal.get(line.ordinal)?.pauseMs ?? (beatByOrdinal.get(line.ordinal)?.kind === 'pause' ? 300 : undefined),
         };
       });
 
       const schedulePlan = autoSubtitleAudio.plan(candidate, {
         shotId,
         startMs: 0,
-        speechPace,
+        speechPace: effectiveSpeechPace,
+        gapMs: directionStyle ? Math.round(directionStyle.reactionMs / 3) : undefined,
         rows: scheduleRows,
       });
 
@@ -813,7 +831,8 @@ export function planScriptPerformance(
         const applied = autoSubtitleAudio.apply(candidate, {
           shotId,
           startMs: 0,
-          speechPace,
+          speechPace: effectiveSpeechPace,
+        gapMs: directionStyle ? Math.round(directionStyle.reactionMs / 3) : undefined,
           rows: scheduleRows,
           ...(schedulePlan.needsShotExtension && schedulePlan.extensionToMs !== null
             ? { extendShotToMs: schedulePlan.extensionToMs }
@@ -1674,6 +1693,46 @@ export function planScriptPerformance(
 
   const anchors = new Map(parsed.performances.map(row => [row.directiveId, row.anchor]));
   const anchorCoverage = new Map<string, ScriptAnchorCoverage>();
+  if (candidate && options.direction && directionStyle) {
+    const plain = candidate;
+    const staged = applyDirectorStylePass(plain, scenePlan.createdShotIds, rawInput, options.direction, directionStyle, plannedDialogues, createId);
+    candidate = staged.project;
+    if (options.direction.keepTake) {
+      const otherId = options.direction.alternateStyleId;
+      const other = otherId && otherId !== directionStyle.id ? resolveDirectorStyle(plain, otherId) : undefined;
+      const alternate = other ? applyDirectorStylePass(plain, scenePlan.createdShotIds, rawInput,
+        { ...options.direction, styleId: other.id, keepTake: false }, other, plannedDialogues, createId).project : plain;
+      const newTakes = scenePlan.createdShotIds.flatMap(shotId => {
+        const current = staged.project.shots.find(row => row.id === shotId);
+        const comparison = alternate.shots.find(row => row.id === shotId);
+        if (!current || !comparison || current.sharedSceneLink) return [];
+        const activeId = createId();
+        return [{ shotId, activeId, takes: [{ id: activeId, name: directionStyle.name, overrides: [] },
+          { id: createId(), name: other ? (other.name === directionStyle.name ? `${other.name} B` : other.name) : '无风格基准',
+            overrides: shotTakeOverrides(current, comparison) }] }];
+      });
+      if (newTakes.length) candidate = ProjectSchema.parse({ ...staged.project, shotTakes: [...(staged.project.shotTakes ?? []), ...newTakes] });
+    }
+    for (const reaction of staged.reactions) {
+      const dialogue = plannedDialogues.find(row => row.dialogueId === reaction.dialogueId);
+      const shot = candidate.shots.find(row => row.id === reaction.shotId);
+      const layer = shot?.layers.find(row => row.id === reaction.layerId);
+      const directiveId = `director:${reaction.ordinal}:${reaction.phase}`;
+      if ((overrides.excludedDirectiveIds ?? []).includes(directiveId)) {
+        candidate = { ...candidate, shots: candidate.shots.map(scene => scene.id === reaction.shotId ? { ...scene,
+          timelineEvents: scene.timelineEvents.filter(row => row.id !== reaction.eventId) } : scene) };
+        continue;
+      }
+      anchors.set(directiveId, 'end');
+      plannedPerformances.push({ directiveId, blockIndex: dialogue?.blockIndex ?? 1, sourceLineNumber: dialogue?.sourceLineNumber ?? 0,
+        raw: reaction.label, dialogueOrdinal: reaction.ordinal, draftRowId: dialogue?.draftRowId ?? null, dialogueId: reaction.dialogueId,
+        shotId: reaction.shotId, shotName: shot?.name ?? null, layerId: reaction.layerId,
+        characterId: layer?.source.kind === 'character' ? layer.source.characterId : null,
+        speakerName: dialogue?.speakerName ?? null, action: 'scale', actionLabel: reaction.label, property: 'scale',
+        startMs: reaction.startMs, endMs: reaction.endMs, requiredShotDurationMs: null,
+        status: 'ready', eventIds: [reaction.eventId], issueCode: null, issueMessage: null });
+    }
+  }
   const finalCandidate =
     candidate && scenePlan.applicableCount > 0
       ? ProjectSchema.parse(captureScriptDialogueAnchors(candidate, plannedPerformances.map(row => ({
@@ -1786,6 +1845,7 @@ export function planScriptPerformance(
     overrides,
     extendShotForPerformance,
     speechPace,
+    ...(options.direction ? { direction: options.direction } : {}),
     staleToken,
   };
 }
@@ -1863,6 +1923,7 @@ export function applyScriptPerformancePlan(
     overrides: plan.overrides,
     extendShotForPerformance: plan.extendShotForPerformance,
     speechPace: plan.speechPace,
+    direction: plan.direction,
   });
 
   if (

@@ -1,3 +1,4 @@
+import { DirectorStyleSchema } from './directorStyle';
 import { z } from 'zod';
 import { NativeResourceLibraryInstallationSchema } from './importProvenance';
 import { CompositionDefinitionSchema } from './composition';
@@ -64,6 +65,7 @@ const ProjectDataSchema = z
       uniqueIds,
       'Action recipe IDs must be unique.',
     ).optional(),
+    directorStyles: z.array(DirectorStyleSchema).max(24).refine(uniqueIds, 'Director style IDs must be unique.').optional(),
     genesisScriptSources: z.array(GenesisScriptSourceSchema).refine(uniqueIds, 'Script source IDs must be unique.').optional(),
     exportPreferences: ExportPreferencesSchema.optional(),
     shotTemplates: z.array(ShotTemplateSchema).refine(

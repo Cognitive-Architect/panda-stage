@@ -74,7 +74,7 @@ async function executeGenesisScript(
     const existing = command.name === 'script.apply' ? command.planToken : undefined;
     const planned = existing ? undefined : await actions.plan({
       ...capture, script: command.script, scene: command.scene, defaultDurationMs: command.defaultDurationMs,
-      speechPace: command.speechPace, extendShotForPerformance: command.extendShotForPerformance,
+      speechPace: command.speechPace, direction: command.direction, extendShotForPerformance: command.extendShotForPerformance,
       audioByOrdinal: command.audioByOrdinal, dialogueDurationByOrdinal: command.dialogueDurationByOrdinal,
       excludedDirectiveIds: command.excludedDirectiveIds, update: command.update, sharedBackground: command.sharedBackground,
     });
@@ -88,7 +88,10 @@ async function executeGenesisScript(
     }
     if (planned && !planned.ok) return fail('COMMAND_FAILED', planned.message);
     if (command.name === 'script.plan' && planned?.ok) {
-      return { ok: true, data: { command: command.name, planToken: planned.token,
+      const candidate = planned.plan.candidateProject;
+      const first = planned.plan.createdShotIds[0];
+      const previewed = command.previewCandidate && candidate && first ? actions.preview(candidate, first) : false;
+      return { ok: true, data: { command: command.name, planToken: planned.token, previewed,
         ...(planned.sharedBackground ? { sharedBackground: planned.sharedBackground } : {}),
         ...(planned.update ? { update: planned.update } : summarizeScriptPlan(planned.plan, command.includeBindings ? before.project : undefined)), changed: false, revision: before.revision, dirty: before.dirty } };
     }
