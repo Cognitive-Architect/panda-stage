@@ -55,6 +55,11 @@ function failure(error: unknown) {
 
 /** A single worker owns the formal renderer. Only small state changes are
  * serialized. Media preparation and encoding never hold the control lock. */
+function mediaFingerprint(manifest: FrozenExportInput['candidate']['mediaManifest']) {
+  return createHash('sha256').update(JSON.stringify(manifest.map(row => [row.assetId, row.sha256])
+    .sort((a, b) => a[0]!.localeCompare(b[0]!)))).digest('hex');
+}
+
 export class ExportQueue {
   private index: QueueIndex = { version: 1, resumeOnStartup: false, paused: false, items: [] };
   private current?: Current;
@@ -268,8 +273,7 @@ export class ExportQueue {
         item.snapshotId = candidate.snapshotId;
         item.capturedAt = candidate.capturedAt;
         item.outputPath = candidate.outputIntent.targetPath;
-        if (item.series) item.series.mediaFingerprint = createHash('sha256').update(JSON.stringify(candidate.mediaManifest
-          .map(row => [row.assetId, row.sha256]).sort((a, b) => a[0]!.localeCompare(b[0]!)))).digest('hex');
+        if (item.series) item.series.mediaFingerprint = mediaFingerprint(candidate.mediaManifest);
         return true;
       }).catch(async error => {
         await this.store.release(candidate.snapshotId, id).catch(() => undefined);
@@ -335,7 +339,7 @@ export class ExportQueue {
         current.capturedAt = prepared!.capturedAt;
         current.dirty = prepared!.dirtyAtCapture;
         if (renewed?.submission.series) current.series = { ...renewed.submission.series,
-          mediaFingerprint: createHash('sha256').update(JSON.stringify(prepared!.mediaManifest.map(row => [row.assetId, row.sha256]))).digest('hex') };
+          mediaFingerprint: mediaFingerprint(prepared!.mediaManifest) };
         current.state = 'queued';
         delete current.reason;
         return current;

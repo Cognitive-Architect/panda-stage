@@ -24,6 +24,7 @@ export const SeriesDeliveryBatchSchema = z.strictObject({
 export const SeriesDeliveryTagSchema = z.strictObject({
   batchId: Id, requestFingerprint: z.string().regex(/^[a-f0-9]{64}$/u),
   projectRoot: Path, sourceUpdatedAt: z.string(), sourceSignature: z.string().regex(/^[a-f0-9]{64}$/u),
+  bake: z.strictObject({ kind: z.literal('otio-occurrence'), occurrenceId: Id }).optional(),
   sequenceId: Id.optional(), sequenceName: z.string(), profileId: Id.optional(), selectedRange: z.boolean().optional(), presetId: Id, presetName: z.string(),
   productionOrder: z.number().int().nonnegative(), priority: z.number().int().nonnegative(),
   output: ExportOutputConfigurationSchema,

@@ -151,6 +151,7 @@ export function ExportQueueDialog({ onClose }: { onClose: () => void }) {
       <span title={previous.outputPath}>旧版 · {previous.outputPath.split(/[\\/]/u).pop()}</span>
       <IconButton variant="secondary" title="取消选定" aria-label="取消选定" icon={<X size={14} />} onClick={() => setPrevious(undefined)} />
     </div>}
+    <SeriesDeliveryPanel />
     <ol aria-label="导出任务">
       {page?.total === 0 && <li className="export-queue-empty">暂无导出任务</li>}
       {page?.items.slice(start, start + size).map((item, i) => {
@@ -198,7 +199,6 @@ export function ExportQueueDialog({ onClose }: { onClose: () => void }) {
               {state === 'completed' && item.format !== 'audit' && item.review?.excerpts?.length !== 0 && button('显示文件', FolderOpen, { kind: 'reveal', jobId })}
               {finished ? button('移除记录', Trash2, { kind: 'dismiss', jobId }) : button('取消任务', X, () => setDiscard(jobId))}
             </>}
-            <SeriesDeliveryPanel />
       </div>
           {expanded === jobId && item.review && <ReviewDetails report={item.review} />}
           {expanded === jobId && item.canReview && <ReviewTools item={item} previous={previous}

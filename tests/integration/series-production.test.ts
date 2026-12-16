@@ -17,6 +17,9 @@ import { ProjectSchema } from '../../src/domain/models/project';
 import { GenesisScriptService } from '../../src/main/services/GenesisScriptService';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { SeriesProductionService } from '../../src/main/services/SeriesProductionService';
+import { saveEditorialSequence } from '../../src/domain/services/EditorialSequenceService';
+import type { TrackedProjectSnapshot } from '../../src/main/services/ExportPreparationService';
+import type { QueueSubmission } from '../../src/shared/export-queue';
 import { resolveExportScope } from '../../src/shared/export-types';
 
 function script(index: number, partial = false, revised = false) {
@@ -148,6 +151,36 @@ it('creates five real projects, durably retains an incomplete third, and resumes
       const oldThird = page.items.find(row => row.projectId === modified.id)!;
       expect((await preparedQueue.candidate(oldThird.snapshotId!, oldThird.jobId)).project.name).toBe(modified.name);
       expect(neverRender).not.toHaveBeenCalled();
+      const sequenceId = randomUUID(), occurrenceId = randomUUID(), bakeId = randomUUID();
+      const bakeSource = (await projects.save(three!.projectRoot!, saveEditorialSequence(modified, {
+        id: sequenceId, name: '同镜头两次出现',
+        occurrences: [{ id: randomUUID(), shotId: original.id, sourceInMs: 0, sourceOutMs: 1400 },
+          { id: occurrenceId, shotId: original.id, sourceInMs: 1000, sourceOutMs: 1800 }],
+      }))).project;
+      let submittedBake: QueueSubmission | undefined;
+      const submitMany = vi.fn(async (_root: string, snapshot: TrackedProjectSnapshot, [submission]: readonly QueueSubmission[]) => {
+        if (!submission || !('scope' in submission.target)) throw new Error('Missing video bake submission');
+        submittedBake = submission;
+        expect(resolveExportScope(snapshot.project, submission.target.scope).durationMs).toBe(800);
+        return { deliveries: [{ ok: false as const, jobId: submission.jobId, reason: 'QUEUE_STORAGE_UNAVAILABLE' }] };
+      });
+      const retarget = vi.fn<typeof queue.retarget>().mockResolvedValue(page.items[0]!);
+      const bakeWorker = new SeriesDeliveryService(projects, { submitMany, retarget,
+        command: vi.fn(async () => ({ ...page.items[0]!, jobId: bakeId, projectId: bakeSource.id, format: 'mp4',
+          series: submittedBake?.series })) });
+      const bake = { kind: 'otio.bake' as const, jobId: bakeId, projectRoot: three!.projectRoot!,
+        projectId: bakeSource.id, expectedSavedAt: bakeSource.updatedAt, sequenceId, occurrenceId,
+        outputPath: path.join(parent, 'bake-only.mp4'), output: DEFAULT_EXPORT_OUTPUT_CONFIGURATION };
+      await expect(bakeWorker.command(bake)).rejects.toThrow(/未入队.*QUEUE_STORAGE_UNAVAILABLE/);
+      expect(submittedBake?.series?.bake).toEqual({ kind: 'otio-occurrence', occurrenceId });
+      await bakeWorker.command({ kind: 'retarget', request: { mode: 'reprepare', jobId: bakeId,
+        expectedSavedAt: bakeSource.updatedAt, operationId: randomUUID(), outputPath: path.join(parent, 'bake-only-moved.mp4') } });
+      const renewed = retarget.mock.calls[0]?.[1];
+      if (!renewed || !('scope' in renewed.submission.target) || !submittedBake || !('scope' in submittedBake.target))
+        throw new Error('Expected video scope for both bake submissions');
+      expect(resolveExportScope(renewed.snapshot.project, renewed.submission.target.scope).durationMs).toBe(800);
+      expect(renewed.submission.target.scope).toEqual(submittedBake.target.scope);
+      expect((await projects.openReadOnly(three!.projectRoot!)).project.editorialSequences?.find(row => row.id === sequenceId)?.occurrences).toHaveLength(2);
       if (process.env.PANDA_STAGE_REAL_SERIES === '1') {
         queue.close();
         let loaded: ExportLoadFormalRequest;

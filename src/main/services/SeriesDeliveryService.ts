@@ -1,3 +1,4 @@
+import type { Project } from '../../domain/models/project';
 import { editorialSequence, editorialView } from '../../domain/selectors/editorialClock';
 import { createHash } from 'node:crypto';
 import { lstat, readFile, realpath, stat } from 'node:fs/promises';
@@ -15,6 +16,19 @@ const windowsReserved = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/iu;
 const sanitize = (label: string) => Array.from(label.normalize('NFKC'), character => character.charCodeAt(0) < 32 ? '_' : character).join('').replace(/[<>:"/\\|?*]/gu, '_').trim().replace(/[. ]+$/u, '').slice(0, 74) || '未命名';
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error)).slice(0, 500);
 
+function isolateOtioOccurrence(project: Project, sequenceId: string, occurrenceIdToBake: string, jobId: string) {
+  const original = editorialSequence(project, sequenceId);
+  const occurrence = original?.occurrences.find(row => row.id === occurrenceIdToBake);
+  if (!original || !occurrence || occurrence.exchange?.gap) throw new Error('找不到要烘焙的可见引用，请重新选择这一段。');
+  const id = occurrenceId(jobId, [], 'otio-isolated-bake');
+  const view = editorialView({ ...project, editorialSequences: [
+    ...(project.editorialSequences ?? []).filter(row => row.id !== id),
+    { id, name: 'OTIO 单段烘焙 ' + id.slice(0, 8),
+      occurrences: [{ ...occurrence, transitionIn: undefined, dialogueOffsetMs: undefined }], subtitleCues: [] },
+  ] }, id);
+  return { project: view, sequenceName: original.name, scope: { kind: 'sequence' as const, sequenceId: id } };
+}
+
 export class SeriesDeliveryService {
   constructor(private readonly projects: ProjectService, private readonly queue: Pick<ExportQueue, 'command' | 'submitMany' | 'retarget'>) {}
 
@@ -27,24 +41,19 @@ export class SeriesDeliveryService {
       const { project } = await this.projects.openReadOnly(root);
       if (project.id !== action.projectId || project.updatedAt !== action.expectedSavedAt || sourceSignature !== digest(await readFile(file)))
         throw new Error('请先保存该剪辑并重新读取版本，再请求烘焙。');
-      const original = editorialSequence(project, action.sequenceId);
-      const occurrence = original?.occurrences.find(row => row.id === action.occurrenceId);
-      if (!occurrence || occurrence.exchange?.gap) throw new Error('找不到要烘焙的可见引用。');
-      const id = occurrenceId(action.jobId, [], 'otio-isolated-bake');
-      const baked = editorialView({ ...project, editorialSequences: [...(project.editorialSequences ?? []), {
-        id, name: 'OTIO 单段烘焙 ' + id.slice(0, 8),
-        occurrences: [{ ...occurrence, transitionIn: undefined, dialogueOffsetMs: undefined }],
-        subtitleCues: [],
-      }] }, id);
+      const baked = isolateOtioOccurrence(project, action.sequenceId, action.occurrenceId, action.jobId);
       const output = { ...action.output, audio: false, transparent: false };
       const request = QueueSubmissionSchema.parse({ jobId: action.jobId, outputPath: action.outputPath,
-        target: { format: 'mp4', output, scope: { kind: 'sequence', sequenceId: id } },
+        target: { format: 'mp4', output, scope: baked.scope },
         series: { batchId: action.jobId, requestFingerprint: digest(JSON.stringify(action)), projectRoot: root,
-          sourceUpdatedAt: project.updatedAt, sourceSignature, sequenceId: action.sequenceId, sequenceName: original?.name ?? '',
+          sourceUpdatedAt: project.updatedAt, sourceSignature, sequenceId: action.sequenceId, sequenceName: baked.sequenceName,
+          bake: { kind: 'otio-occurrence', occurrenceId: action.occurrenceId },
           presetName: 'OTIO 烘焙', presetId: action.jobId, output, libraryVersions: [], productionOrder: 0, priority: 0 } });
-      const submitted = await this.queue.submitMany(root, { project: baked, dirty: false, openInstanceId: 1,
+      const submitted = await this.queue.submitMany(root, { project: baked.project, dirty: false, openInstanceId: 1,
         revision: Number.parseInt(sourceSignature.slice(0, 12), 16) }, [request]);
-      return { jobId: action.jobId, results: submitted.deliveries, originalOccurrenceId: occurrence.id };
+      const row = submitted.deliveries.find(item => item.jobId === action.jobId);
+      if (!row?.ok) throw new Error(`单段烘焙未入队：${row?.reason ?? '没有收到队列回执。'}`);
+      return { jobId: action.jobId, results: [row], originalOccurrenceId: action.occurrenceId };
     }
     if (action.kind === 'retarget') {
       const request = action.request;
@@ -63,18 +72,23 @@ export class SeriesDeliveryService {
       if (row.format !== 'mp4' && row.format !== 'webm' && row.format !== 'gif') throw new Error('重新准备需要正式视频交付规格。');
       if (!path.isAbsolute(request.outputPath) || path.extname(request.outputPath).toLowerCase() !== '.' + row.format)
         throw new Error('新目标须使用同一种视频扩展名。');
+      if (!original.bake && original.batchId === row.jobId && original.presetId === row.jobId && original.presetName === 'OTIO 烘焙')
+        throw new Error('旧的单段烘焙记录没有原引用；请沿用冻结稿或重新选择一段烘焙。');
+      if (original.bake && !original.sequenceId) throw new Error('单段烘焙缺少原序列，请重新选择这一段。');
+      const isolated = original.bake && original.sequenceId
+        ? isolateOtioOccurrence(project, original.sequenceId, original.bake.occurrenceId, row.jobId) : undefined;
       const sequence = original.sequenceId ? project.editorialSequences?.find(item => item.id === original.sequenceId) : undefined;
       if (original.sequenceId && !sequence) throw new Error('新的已保存工程没有原序列。');
       const profile = original.profileId ? sequence?.presentations?.find(item => item.id === original.profileId) : undefined;
       if (original.profileId && !profile) throw new Error('新的已保存工程没有原交付包装规格。');
       const output = profile ? { ...original.output, width: profile.width, height: profile.height,
         fit: profile.fit === 'cover' ? 'crop' as const : 'fit' as const } : original.output;
-      const snapshot = { project: sequence ? project : { ...project, activeEditorialSequenceId: undefined },
+      const snapshot = { project: isolated?.project ?? (sequence ? project : { ...project, activeEditorialSequenceId: undefined }),
         dirty: false, openInstanceId: 1, revision: Number.parseInt(sourceSignature.slice(0, 12), 16) };
       const series = { ...original, sourceUpdatedAt: project.updatedAt, sourceSignature, output,
         libraryVersions: [...new Set((project.libraryInstallations ?? []).map(item => item.versionId))].slice(0, 256) };
-      const scope = sequence ? { kind: 'sequence' as const, sequenceId: sequence.id, profileId: profile?.id,
-        selectedRange: original.selectedRange } : { kind: 'project' as const };
+      const scope = isolated?.scope ?? (sequence ? { kind: 'sequence' as const, sequenceId: sequence.id, profileId: profile?.id,
+        selectedRange: original.selectedRange } : { kind: 'project' as const });
       resolveExportScope(snapshot.project, scope);
       const submission = QueueSubmissionSchema.parse({ jobId: row.jobId, outputPath: request.outputPath, series,
         target: { format: row.format, output, scope } });
@@ -162,12 +176,12 @@ export class SeriesDeliveryService {
       } catch (error) { result.push(...expectedJobs.map(jobId => ({ jobId, projectRoot: source.projectRoot, error: errorText(error) }))); }
     }
     if (action.kind === 'preview') return { batchId: batch.batchId, results: result };
-    const submitted = new Map<string, unknown>();
+    const submitted = new Map<string, { queue: unknown; error?: string }>();
     for (const { root, snapshot, assignments } of ready) {
       const rows = await this.queue.submitMany(root, snapshot, assignments);
-      for (const row of rows.deliveries) submitted.set(row.jobId, row.ok ? QueueReceiptSchema.parse(row.data) : row);
+      for (const row of rows.deliveries) submitted.set(row.jobId, row.ok ? { queue: QueueReceiptSchema.parse(row.data) } : { queue: row, error: row.reason });
     }
     return { batchId: batch.batchId, results: result.map(row => submitted.has(String(row.jobId))
-      ? { ...row, queue: submitted.get(String(row.jobId)) } : row) };
+      ? { ...row, ...submitted.get(String(row.jobId)) } : row) };
   }
 }
