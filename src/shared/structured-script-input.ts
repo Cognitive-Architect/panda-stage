@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { DirectorUnitRevisionSchema } from './desktop-automation-revision-api';
 import { SHOT_MIN_DURATION_MS } from '../domain/constants';
 import { ActionRecipePresetParametersSchema } from '../domain/models/actionRecipe';
 import { ProjectNameSchema } from './project-api';
@@ -221,6 +222,7 @@ const ProductionUnit = z.union([
     ...productionUnitIdentity,
     saveCopy: z.strictObject({ parentDirectory: DesktopLocalProjectPathSchema, projectName: ProjectNameSchema }),
   }),
+  z.strictObject({ ...productionUnitIdentity, revise: DirectorUnitRevisionSchema }),
   z.strictObject({
     ...productionUnitIdentity,
     observe: z.strictObject({ unitId: key, shotAlias: key,

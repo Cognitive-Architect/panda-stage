@@ -11,7 +11,7 @@ import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { randomUUID } from 'node:crypto';
-import { copyFile, mkdtemp, mkdir, readdir, readFile, rm, unlink } from 'node:fs/promises';
+import { copyFile, mkdtemp, mkdir, readdir, readFile, rm, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, it } from 'vitest';
@@ -35,6 +35,7 @@ it('reads a durable review after reopening and reverses only its unchanged field
     await writer.save(project.id, root, review);
     const reopenedReader = createDirectorReviewStore(folder);
     await expect(reopenedReader.get(project.id, copy, review.id)).rejects.toThrow();
+    expect(await reopenedReader.list(project.id, copy)).toEqual({ reviews: [], nextReviewId: null });
     await expect(reopenedReader.get(randomUUID(), root, review.id)).rejects.toThrow();
     const stored = await reopenedReader.get(project.id, root, review.id);
     const later = { ...changed, name: 'Owner 精修后的项目名' };
@@ -122,8 +123,8 @@ it('uses an authenticated receipt to reverse one of three units after a native P
       return (await run('rehearsal', { session: state.session, action: { kind: 'confirm', setId: start.setId,
         candidateId: start.candidates[0].id, expectedRevision: state.revision, directorNote: '意见 ' + i } })).data;
     }
-    await commitUnit(0);
-    await commitUnit(1);
+    const firstUnit = await commitUnit(0);
+    const secondUnit = await commitUnit(1);
     const chosen = await commitUnit(2);
     expect(chosen).toMatchObject({ changed: true, directorReviewStatus: 'recorded', directorReviewId: expect.any(String) });
     expect(chosen).not.toHaveProperty('directorReceipt');
@@ -143,11 +144,29 @@ it('uses an authenticated receipt to reverse one of three units after a native P
     await projects.save(root, editorProjectStore.getSnapshot()!.project);
     editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
     const state = await getState();
+    const list = async (afterReviewId?: string) => (await run('director.review', { session: state.session, expectedRevision: state.revision,
+      action: { kind: 'list', limit: 2, ...(afterReviewId ? { afterReviewId } : {}) } })).data;
+    const left = await list();
+    expect(left.reviews).toHaveLength(2);
+    expect(left.nextReviewId).toBe(left.reviews[1].reviewId);
+    const right = await list(left.nextReviewId);
+    expect(right.nextReviewId).toBeNull();
+    expect([...left.reviews, ...right.reviews]).toEqual(expect.arrayContaining([
+      expect.objectContaining({ status: 'recorded', reviewId: firstUnit.directorReviewId, title: '意见 0' }),
+      expect.objectContaining({ status: 'recorded', reviewId: secondUnit.directorReviewId, title: '意见 1' }),
+      expect.objectContaining({ status: 'recorded', reviewId: chosen.directorReviewId, title: '意见 2' }),
+    ]));
     const details = (await run('director.review', { session: state.session, expectedRevision: state.revision,
       action: { kind: 'detail', reviewId: chosen.directorReviewId } })).data;
     expect(details).toMatchObject({ receipt: { shotIds: [third.id], title: '意见 2',
       capture: { sessionId: state.session.sessionId, beforeRevision: expect.any(Number), afterRevision: chosen.revision },
     }, observationStatus: 'not-retained' });
+    const mark = details.locators.find((locator: { layerId?: string; timeMs?: number }) => locator.layerId === layer.id && locator.timeMs === 500);
+    expect(mark).toMatchObject({ shotId: third.id, layerId: layer.id, timeMs: 500, tracks: expect.any(Array) });
+    const { name: name_, ...navigation } = mark.navigation;
+    expect(name_).toBe('navigate');
+    const jump = (await run('navigate', navigation)).data;
+    expect(jump).toMatchObject({ shotId: third.id, layerId: layer.id, timeMs: 500, revision: state.revision, changed: false });
     const withoutComparison = (await run('director.review', { session: state.session, expectedRevision: state.revision,
       action: { kind: 'detail', reviewId: chosen.directorReviewId, comparisonJobId: randomUUID() } })).data;
     expect(withoutComparison).toMatchObject({ observationStatus: 'unavailable' });
@@ -155,7 +174,17 @@ it('uses an authenticated receipt to reverse one of three units after a native P
       action: { kind: 'detail', reviewId: chosen.directorReviewId, includeRetainedStill: true } })).data;
     expect(durableStill).toMatchObject({ observationStatus: 'retained-still', retainedStill: {
       shotId: third.id, shotTimeMs: 500, beforePng: beforeBytes.toString('base64'), afterPng: afterBytes.toString('base64'),
+      evidence: { comparisonJobId, receiptDigest: expect.stringMatching(/^[0-9a-f]{64}$/u) },
     } });
+    const reviewRoot = path.join(dir, 'director-review');
+    const retainedFile = path.join(reviewRoot, (await readdir(reviewRoot))[0]!, chosen.directorReviewId + '.json.still');
+    const substituted = JSON.parse(await readFile(retainedFile, 'utf8'));
+    substituted.beforePng = afterBytes.toString('base64');
+    await writeFile(retainedFile, JSON.stringify(substituted));
+    const missingStill = (await run('director.review', { session: state.session, expectedRevision: state.revision,
+      action: { kind: 'detail', reviewId: chosen.directorReviewId, includeRetainedStill: true } })).data;
+    expect(missingStill).toMatchObject({ observationStatus: 'unavailable' });
+    expect(missingStill).not.toHaveProperty('retainedStill');
     expect(trackValue()).toBe(400);
     const reversed = (await run('director.review', { session: state.session, expectedRevision: state.revision,
       action: { kind: 'reverse', reviewId: chosen.directorReviewId } })).data;

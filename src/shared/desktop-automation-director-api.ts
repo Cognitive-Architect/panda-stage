@@ -7,6 +7,7 @@ export const DirectorReceiptSchema = z.strictObject({
   title: z.string().trim().min(1).max(160),
   shotIds: z.array(z.uuid()).min(1).max(32),
   changes: z.array(RehearsalChangeSchema).min(1).max(512),
+  exactFrame: z.strictObject({ shotId: z.uuid(), layerId: z.uuid(), timeMs: z.number().int().nonnegative().safe() }).optional(),
   capture: z.strictObject({
     sessionId: z.uuid(),
     instanceId: z.number().int().nonnegative(),
@@ -16,16 +17,27 @@ export const DirectorReceiptSchema = z.strictObject({
 }).refine(receipt => receipt.changes.every(change => {
   const shot = change.path[1];
   return shot && 'id' in shot && receipt.shotIds.includes(shot.id);
-}), 'Changes must match the reviewed Shot scope.');
+}), 'Changes must match the reviewed Shot scope.').refine(({ exactFrame, changes }) => !exactFrame || changes.some(change => {
+  const [, shot, collection, layer] = change.path;
+  return shot && 'id' in shot && shot.id === exactFrame.shotId &&
+    collection && 'field' in collection && collection.field === 'layers' &&
+    layer && 'id' in layer && layer.id === exactFrame.layerId;
+}), 'The exact observation frame must identify a changed layer.');
 export type DirectorReceipt = z.infer<typeof DirectorReceiptSchema>;
 const session = z.strictObject({ sessionId: z.uuid(), projectId: z.uuid(), instanceId: z.number().int().nonnegative() });
+const DirectorReverseGroupSchema = z.strictObject({ shotId: z.uuid(), kind: z.enum(['title', 'content']) });
+export type DirectorReverseGroup = z.infer<typeof DirectorReverseGroupSchema>;
 export const DesktopDirectorCommandSchema = z.strictObject({
   name: z.literal('director.review'), session, expectedRevision: z.number().int().nonnegative(),
   action: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('list'), afterReviewId: z.uuid().optional(), limit: z.number().int().min(1).max(20).optional() }),
     z.strictObject({ kind: z.literal('detail'), reviewId: z.uuid(), comparisonJobId: z.uuid().optional(),
       includeRetainedStill: z.boolean().optional() }),
     z.strictObject({ kind: z.literal('retain-still'), reviewId: z.uuid(), comparisonJobId: z.uuid(),
       shotTimeMs: z.number().int().nonnegative() }),
-    z.strictObject({ kind: z.literal('reverse'), reviewId: z.uuid() }),
+    z.strictObject({ kind: z.literal('reverse'), reviewId: z.uuid(), preview: z.boolean().optional(),
+      groups: z.array(DirectorReverseGroupSchema).min(1).max(64)
+        .refine(groups => new Set(groups.map(({ shotId, kind }) => `${shotId}:${kind}`)).size === groups.length,
+          'Reverse groups must be unique.').optional() }),
   ]),
 });
