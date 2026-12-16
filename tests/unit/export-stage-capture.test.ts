@@ -97,3 +97,23 @@ it('reuses separate output and crop surfaces, clearing stale alpha on both', () 
     vi.unstubAllGlobals();
   }
 });
+
+it('composes aligned regions directly into their delivery surface, but keeps fractional sampling on the old path', () => {
+  const source = makeCanvas();
+  const context = { drawImage: vi.fn(), clearRect: vi.fn(), fillRect: vi.fn() };
+  const createElement = vi.fn(() => ({ getContext: () => context }));
+  vi.stubGlobal('document', { createElement });
+  try {
+    const surface = new ExportOutputSurfaces();
+    const region = { x: 21, y: 18, width: 256, height: 239 };
+    const first = surface.composeAlignedRegion(source, 576, 360, region, 'fit', false, '#ff00ff');
+    expect(first).toMatchObject({ width: 256, height: 239 });
+    expect(context.fillRect).toHaveBeenCalledExactlyOnceWith(0, 0, 256, 239);
+    expect(context.drawImage).toHaveBeenLastCalledWith(source, -21, 0, 576, 324);
+    expect(surface.composeAlignedRegion(source, 576, 360, region, 'fit', true)).toBe(first);
+    expect(context.clearRect).toHaveBeenCalledExactlyOnceWith(0, 0, 256, 239);
+    expect(surface.composeAlignedRegion(source, 240, 402, { x: 95, y: 225, width: 115, height: 104 }, 'crop', true))
+      .toBeUndefined();
+    expect(createElement).toHaveBeenCalledTimes(1);
+  } finally { vi.unstubAllGlobals(); }
+});

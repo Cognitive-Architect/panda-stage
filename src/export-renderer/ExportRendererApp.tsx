@@ -547,6 +547,7 @@ export function ExportRendererApp(): React.JSX.Element {
         authorHeight: project.height,
         settings: formalRequest?.renderSettings,
         observationRegion: formalRequest?.observationRegion,
+        localizedObservationComposite: exportDirtyRects,
         directOutput,
       });
     } catch (error) {

@@ -36,6 +36,30 @@ export class ExportOutputSurfaces {
     return result;
   }
 
+  composeAlignedRegion(source: HTMLCanvasElement, width: number, height: number,
+    region: ExportObservationRegion, fit: 'fit' | 'crop', transparent: boolean, background?: string) {
+    if (!observationRegionFits(region, width, height) || (source.width === width && source.height === height) ||
+        (region.width === width && region.height === height)) return undefined;
+    const output = fitExportRectangle(source.width, source.height, width, height, fit);
+    // Translation by whole output pixels keeps the original source sampling
+    // grid. Fractional destinations can filter differently at clipped edges
+    // and must retain resize-then-crop.
+    if (![output.x, output.y, output.width, output.height].every(Number.isInteger)) return undefined;
+    const { target, reused } = captureTarget(region.width, region.height, this.cropped);
+    const context = target.getContext('2d');
+    if (!context) throw new Error('Cannot prepare the observation output canvas.');
+    context.imageSmoothingQuality = 'high';
+    if (transparent) {
+      if (reused) context.clearRect(0, 0, region.width, region.height);
+    } else {
+      context.fillStyle = background ?? '#000';
+      context.fillRect(0, 0, region.width, region.height);
+    }
+    context.drawImage(source, output.x - region.x, output.y - region.y, output.width, output.height);
+    this.cropped = target;
+    return target;
+  }
+
   crop(source: HTMLCanvasElement, region: ExportObservationRegion) {
     const result = cropExportObservationCanvas(source, region, this.cropped);
     if (result !== source) this.cropped = result;
@@ -53,6 +77,7 @@ export function composeCapturedExportOutput(
     settings?: ExportRenderSettings;
     observationRegion?: ExportObservationRegion;
     directOutput?: DirectExportViewport;
+    localizedObservationComposite?: boolean;
   },
 ): HTMLCanvasElement {
   const { authorWidth, authorHeight, settings, observationRegion, directOutput } = config;
@@ -64,6 +89,11 @@ export function composeCapturedExportOutput(
   if (directOutput) return source;
   const width = settings?.width ?? authorWidth;
   const height = settings?.height ?? authorHeight;
+  if (observationRegion && config.localizedObservationComposite && settings && 'fit' in settings) {
+    const local = surfaces.composeAlignedRegion(source, width, height, observationRegion, settings.fit,
+      settings.transparent, settings.background);
+    if (local) return local;
+  }
   const output = settings && 'fit' in settings
     ? surfaces.resize(source, width, height, settings.fit, settings.transparent, settings.background)
     : surfaces.resize(source, width, height);
