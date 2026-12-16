@@ -97,6 +97,11 @@ it.skipIf(process.env.PANDA_STAGE_REAL_ALPHA !== '1')('flattens a real rendered 
     expect(pixels.effects.declared).not.toEqual(pixels.effects.swapped);
     expect(pixels.effects.declared).not.toEqual(pixels.effects.swapsBlends);
     expect(pixels.particles).toEqual({ same: true, differs: true, translucent: true, corner: [0, 0, 0, 0] });
+    const { nestedAlpha } = JSON.parse(report!) as { nestedAlpha: Record<string, number[]> };
+    expect(nestedAlpha.single?.[3]).toBe(128);
+    expect(nestedAlpha.overlap?.[3]).toBe(128);
+    expect(nestedAlpha.overlap).toEqual(nestedAlpha.top);
+    expect(nestedAlpha.outsideCrop).toEqual([0, 0, 0, 0]);
     expect(pixels.bottom?.[3]).toBe(128);
     expect(pixels.overlap?.[3]).toBe(128);
     expect(pixels.top?.[3]).toBe(128);

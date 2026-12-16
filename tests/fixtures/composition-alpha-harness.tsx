@@ -1,3 +1,9 @@
+import { ProjectSchema } from '../../src/domain/models/project';
+import { LayerSchema } from '../../src/domain/models/layer';
+import { addCompositionInstance, createBlankComposition, saveCompositionContent, setCompositionCrop } from '../../src/domain/services/CompositionService';
+import { evaluateShotAtTime } from '../../src/domain/evaluate-shot-at-time';
+import { resolveLayerVisualParts } from '../../src/domain/selectors/visualParts';
+import { buildStageNestedGroup } from '../../src/shared/stage/render-model';
 import { compositeEditorialCanvases } from '../../src/export-renderer/editorial-transition-canvas';
 import { addPinWarpHandle, createPinWarp, evaluatePinWarpAtTime, pinWarpRectForGraphic, setPinWarpPinAtTime } from '../../src/domain/pin-warp';
 import { createStructuredWarpTexture, drawPinWarpImage } from '../../src/renderer/stage/pinWarpCanvas';
@@ -51,6 +57,40 @@ async function verify() {
   const pixels = canvas.getContext('2d')!;
   const at = (x: number, y: number) => [...pixels.getImageData(x, y, 1, 1).data];
   const alpha = { bottom: at(6, 8), overlap: at(16, 8), top: at(29, 8), blank: at(47, 26), png: canvas.toDataURL('image/png') };
+  // Real reusable definitions rather than a hand-assembled Konva group.
+  const fixture = buildProject();
+  const mediaIds = [crypto.randomUUID(), crypto.randomUUID()];
+  const media = mediaIds.map((id, index) => ({ id, kind: 'image', name: index ? 'Top tile' : 'Bottom tile',
+    relativePath: `tile-${index}.png`, mimeType: 'image/png', width: 24, height: 20, usage: 'prop', keywords: [] }));
+  const base = ProjectSchema.parse({ ...fixture, assets: [...fixture.assets, ...media],
+    shots: fixture.shots.map(shot => ({ ...shot, layers: [], backgroundLayerId: null })) });
+  const shotId = base.shots[0]!.id, durationMs = base.shots[0]!.durationMs;
+  const blankInner = createBlankComposition(base, { name: 'Inner tile overlap', durationMs, width: 48, height: 27 });
+  const populated = saveCompositionContent(blankInner.project, blankInner.definition.id, {
+    ...blankInner.definition.content, layers: mediaIds.map((assetId, index) => LayerSchema.parse({
+      id: crypto.randomUUID(), name: 'Tile', source: { kind: 'asset', assetId }, anchor: 'center',
+      x: 14 + index * 12, y: 12, zIndex: index, locked: false, flipX: false,
+    })),
+  });
+  const cropped = setCompositionCrop(populated, blankInner.definition.id, { x: 0, y: 0, width: 32, height: 27 });
+  const blankOuter = createBlankComposition(cropped, { name: 'Outer comp', durationMs, width: 48, height: 27 });
+  const innerPlaced = addCompositionInstance(blankOuter.project, blankOuter.definition.content.id, blankInner.definition.id);
+  const outerSource = innerPlaced.project.compositions!.find(definition => definition.id === blankOuter.definition.id)!;
+  const translucent = saveCompositionContent(innerPlaced.project, outerSource.id, {
+    ...outerSource.content, layers: outerSource.content.layers.map(layer => ({ ...layer, opacity: 0.5 })),
+  });
+  const showing = addCompositionInstance(translucent, shotId, outerSource.id);
+  const owner = evaluateShotAtTime(showing.project.shots[0]!, 0, showing.project).layers.find(layer => layer.id === showing.layer.id)!;
+  const outputVisual = resolveLayerVisualParts(showing.project, showing.project.shots[0]!, owner, 0);
+  const nestedImages = new Map([[mediaIds[0]!, images.get('bottom')!], [mediaIds[1]!, images.get('top')!]]);
+  const group = buildStageNestedGroup(showing.project, { id: 'nested-alpha-evidence', visual: outputVisual,
+    matrix: { a: 1, b: 0, c: 0, d: 1, tx: 24, ty: 13.5 }, sourceMs: 0, opacity: 1, prefix: [] });
+  flushSync(() => tree.render(<Stage width={48} height={27} ref={node => { stage = node; }}>
+    <Layer><StageHistoryImages groups={[group]} images={nestedImages} /></Layer>
+  </Stage>));
+  const nestedOutput = (stage as Konva.Stage | null)!.toCanvas({ pixelRatio: 1 }).getContext('2d')!;
+  const nestedAt = (x: number, y: number) => [...nestedOutput.getImageData(x, y, 1, 1).data];
+  const nestedAlpha = { single: nestedAt(6, 8), overlap: nestedAt(16, 8), top: nestedAt(29, 8), outsideCrop: nestedAt(34, 8) };
   const emitter = { ...DEFAULT_PARTICLE_EMITTER, mode: 'continuous' as const, durationMs: 3800,
     count: 2, frequency: 3, speed: 16, size: 0.27, lifetimeMs: 900 };
   const captureParticles = (timeMs: number, seed = emitter.seed) => {
@@ -222,7 +262,7 @@ async function verify() {
   const flash = compositeEditorialCanvases(previous, incoming, { kind: 'flash', progress: 0.5 });
   const get = (surface: HTMLCanvasElement, x: number) => [...surface.getContext('2d')!.getImageData(x, 0, 1, 1).data];
   const transitions = { dissolve: get(dissolve, 2), wipeLeft: get(wipe, 1), wipeRight: get(wipe, 7), flash: get(flash, 1) };
-  output.textContent = JSON.stringify({ ...alpha, transitions, effects, trail, adjusted, nativeArt, nativeBoolean, nativeSvg, nativeTrace, nativeWarp, particles: { same: throughPlayback.encoded === throughSeek.encoded,
+  output.textContent = JSON.stringify({ ...alpha, nestedAlpha, transitions, effects, trail, adjusted, nativeArt, nativeBoolean, nativeSvg, nativeTrace, nativeWarp, particles: { same: throughPlayback.encoded === throughSeek.encoded,
     differs: throughSeek.encoded !== captureParticles(2500, 89).encoded, translucent: throughSeek.translucent, corner: throughSeek.corner } });
   tree.unmount();
 }

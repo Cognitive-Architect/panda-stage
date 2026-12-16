@@ -1,7 +1,7 @@
 import type { CompositionDefinition } from '../models/composition';
 import type { Layer } from '../models/layer';
 import type { Shot } from '../models/shot';
-import { parentTimeForCompositionSample, sampleCompositionSource } from '../composition-source-time';
+import { compositionClockBounds, sampleCompositionSource } from '../composition-source-time';
 import type { Project } from '../models/project';
 import { effectiveCompositionContent } from './CompositionParameterService';
 
@@ -41,16 +41,31 @@ export function locateCompositionSourceFrame(project: Project, shotId: string, p
   const steps = compositionPath(project, shotId, path);
   if (steps.length !== passes.length || !Number.isInteger(frameIndex) || frameIndex < 0)
     throw new Error('请为路径上的每次出现指定轮次和有效帧号。');
-  // Invert the center of the requested terminal frame so no half-open seam can round into the wrong pass.
-  let time = (frameIndex + 0.5) * 1000 / project.fps;
-  const terminal = steps.at(-1)!;
-  if (frameIndex * 1000 / project.fps < terminal.content.durationMs) time = Math.min(time, terminal.content.durationMs - 0.0000001);
+  // Carry the whole terminal frame window back through the affine clocks.
+  // A legal frame may only be partially visible, with its midpoint outside
+  // the parent Shot or an ancestor's trim.
+  let from = frameIndex * 1000 / project.fps;
+  let to = (frameIndex + 1) * 1000 / project.fps;
+  const unavailable = () => new Error('所选帧或轮次没有出现在这条合成路径中。未更改任何内容。');
   for (let i = steps.length - 1; i >= 0; i--) {
     const { layer, content, parentDurationMs } = steps[i]!;
-    const parent = parentTimeForCompositionSample(content.durationMs, project.fps, time, passes[i]!, layer.compositionTiming);
-    if (parent === undefined || parent < 0 || parent >= parentDurationMs)
-      throw new Error('所选帧或轮次没有出现在这条合成路径中。未更改任何内容。');
-    time = parent;
+    const timing = layer.compositionTiming, pass = passes[i]!;
+    const range = compositionClockBounds(content.durationMs, project.fps, timing);
+    if (!range || !Number.isInteger(pass) || pass < 0 || (!timing?.loop && pass !== 0) ||
+        (timing?.passes !== undefined && pass >= timing.passes)) throw unavailable();
+    from = Math.max(from, range.start);
+    to = Math.min(to, range.end);
+    if (to <= from) throw unavailable();
+    const rate = timing?.rate ?? 1;
+    const passStart = (timing?.startMs ?? 0) + pass * range.span / rate;
+    const invert = (time: number) => passStart + (timing?.reverse ? range.end - time : time - range.start) / rate;
+    const a = invert(from), b = invert(to);
+    from = Math.max(0, Math.min(a, b));
+    to = Math.min(parentDurationMs, Math.max(a, b));
+    if (to <= from) throw unavailable();
   }
-  return observeCompositionPath(project, shotId, time, path);
+  const result = observeCompositionPath(project, shotId, from + (to - from) / 2, path);
+  if (result.samples.at(-1)?.frameIndex !== frameIndex || result.samples.some((row, i) => row.pass !== passes[i] || row.holding))
+    throw unavailable();
+  return result;
 }

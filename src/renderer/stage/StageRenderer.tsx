@@ -581,9 +581,9 @@ export function StageHistoryImages({ groups, images }: {
     const crop = sample.visual.explicitCompositionCrop ? sample.visual.compositionCrop : undefined;
     return <Group key={sample.id} {...transform} opacity={sample.opacity} listening={false}>
       <Group {...(crop ? { clipX: crop.x, clipY: crop.y, clipWidth: crop.width, clipHeight: crop.height } : {})} listening={false}>
-        {histories?.length ? <StageHistoryImages groups={histories} images={images} /> : null}
         <StagePartImages ownerLayerId={`${sample.visual.ownerLayerId}:history:${sample.id}`} parts={parts} resources={resources} images={localImages}
-          effects={sample.legacy} effectStack={sample.prefix} sourceClip={sample.visual.compositionCrop} composite={parts.length > 1} scheduleLayerDraw={false}
+          effects={sample.legacy} effectStack={sample.prefix} sourceClip={sample.visual.compositionCrop}
+          historyGroups={histories} composite={parts.length > 1 || !!histories?.length} scheduleLayerDraw={false}
           headGroup={sample.visual.headGroup} visualBounds={sample.visual.combinedLocalBounds} structuredVisual={sample.visual.flaGraphic} />
       </Group>
     </Group>;

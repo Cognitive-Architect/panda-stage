@@ -70,3 +70,16 @@ it('follows the concrete nested instance path, exposes distinct concurrent frame
   expect(JSON.stringify(reopened)).toBe(original);
   expect(() => addCompositionInstance(reopened, first.definition.content.id, second.definition.id)).toThrow(/acyclic/);
 });
+
+it('locates a partially visible source frame at the end of a parent shot', () => {
+  const base = buildProject();
+  const root = { ...base, shots: base.shots.map(shot => ({ ...shot, durationMs: 1000 })) };
+  const blank = createBlankComposition(root, { name: 'Only the first fraction', durationMs: 1000 });
+  const placed = addCompositionInstance(blank.project, IDS.shot, blank.definition.id);
+  const timed = setCompositionTiming(placed.project, IDS.shot, placed.layer.id, {
+    startMs: 990, firstFrame: 0, endFrameExclusive: 24, rate: 1, reverse: false, loop: false, endBehavior: 'release',
+  });
+  const read = locateCompositionSourceFrame(timed, IDS.shot, [placed.layer.id], 0, [0]);
+  expect(read.samples[0]).toMatchObject({ parentTimeMs: 995, frameIndex: 0, pass: 0, holding: false });
+  expect(() => locateCompositionSourceFrame(timed, IDS.shot, [placed.layer.id], 1, [0])).toThrow(/没有出现/);
+});

@@ -1721,7 +1721,8 @@ function resolveCompositionLayer(project: Project, layer: Layer, evaluated: Eval
     for (const key of ['required', 'candidates', 'fallback'] as const) resources[key].push(...inner.resources[key]);
     const ordered = (inner.adjustedEffects ?? child.effectStack ?? []).filter(entry => !isTemporalLayerEffect(entry.settings));
     const primary = inner.parts[0];
-    if (primary && (ordered.length || child.visualEffects)) {
+    if (primary && (ordered.length || child.visualEffects ||
+        inner.compositionCrop && (inner.explicitCompositionCrop || child.opacity !== 1))) {
       const clips: VisualCompositionClip[] = mask ? [{ clip: mask, matrix: origin }] : [];
       parts.push({ ...primary, partId: `${evaluated.id}:${child.id}:scoped-effects`, ownerLayerId: evaluated.id,
         ownerZIndex: evaluated.zIndex, drawOrder: parts.length, compositionClips: clips, visible: true, opacity: 1,
