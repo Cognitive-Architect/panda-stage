@@ -379,7 +379,7 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, editingCom
             onChange={event => setPreferences(value => ({ ...value, transparent: event.target.checked }))} />透明底</label>
         </>}
       </> : <>
-        {!chosen && preferences.format === 'mp4' && <p>MP4 不保留透明度；如需透明素材，请选 PNG 序列、图集或透明 WebM。</p>}
+        {preferences.format === 'mp4' && <p>MP4 不保留透明度；如需透明素材，请选 PNG 序列、图集或透明 WebM。</p>}
         <label>画质<select value={output.quality} onChange={event => setOutput(value => ({ ...value, quality: event.target.value as ExportOutputConfiguration['quality'] }))}>
           <option value="standard">标准</option><option value="high">高质量</option><option value="compact">较小体积</option>
         </select></label>

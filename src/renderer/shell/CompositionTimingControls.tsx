@@ -1,13 +1,26 @@
 import { useState, useSyncExternalStore, type FormEvent } from 'react';
-import { collectCompositionAudioOccurrences } from '../../domain/composition-audio-occurrences';
+import { collectCompositionAudioOccurrences, type CompositionAudioOccurrence } from '../../domain/composition-audio-occurrences';
 import { sampleCompositionSource } from '../../domain/composition-source-time';
 import type { CompositionDefinition } from '../../domain/models/composition';
 import type { CompositionPlayback } from '../../domain/models/compositionPlayback';
 import type { Layer } from '../../domain/models/layer';
+import type { Project } from '../../domain/models/project';
+import type { Shot } from '../../domain/models/shot';
 import { setCompositionTiming, setCompositionVolume } from '../../domain/services/CompositionService';
 import { timelineUiStore } from '../features/timeline/timelineUiStore';
 import { editorProjectStore } from '../stores/EditorProjectStore';
 import { Button } from '../ui';
+
+function describeAudioPath(project: Project, shot: Shot, path: CompositionAudioOccurrence['instancePath']) {
+  let content: Shot | undefined = shot;
+  return path?.map(({ layerId, pass }) => {
+    const owner: Layer | undefined = content?.layers.find(item => item.id === layerId);
+    const source = owner?.source;
+    content = source?.kind === 'composition'
+      ? project.compositions?.find(row => row.id === source.compositionId)?.content : undefined;
+    return `${owner?.name ?? '实例'} [${layerId.slice(0, 8)}] · 第 ${pass + 1} 轮`;
+  }).join(' → ');
+}
 
 export function CompositionTimingControls({ definition, layer, shotId, fps, disabled }: {
   definition: CompositionDefinition; layer: Layer; shotId: string; fps: number; disabled?: boolean;
@@ -66,9 +79,12 @@ export function CompositionTimingControls({ definition, layer, shotId, fps, disa
       <label>实例音量<input name="volume" type="number" min="0" max="2" step="0.05" defaultValue={layer.compositionVolume ?? 1} /></label>
       <Button type="submit" disabled={disabled}>应用音量</Button>
     </form>
-    {audible.length > 0 && <details>
+    {audible.length > 0 && shot && snapshot && <details>
       <summary>音频出现（{audible.length}）</summary>
-      <ul>{audible.map(clip => <li key={clip.id}>{clip.name} · {clip.startMs}–{clip.endMs} 毫秒 · {clip.reverse ? '倒放' : '正放'}</li>)}</ul>
+      <ul>{audible.map(clip => <li key={clip.id} title={clip.instancePath?.map(step => step.layerId).join(' → ')}>
+        {clip.name} · {clip.startMs}–{clip.endMs} 毫秒 · {clip.reverse ? '倒放' : '正放'}
+        <br />{describeAudioPath(snapshot.project, shot, clip.instancePath)}
+      </li>)}</ul>
     </details>}
     {error && <p role="alert">{error}</p>}
   </details>;

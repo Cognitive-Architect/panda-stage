@@ -3,12 +3,18 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { promisify } from 'node:util';
 import path from 'node:path';
 import os from 'node:os';
-import { expect, it } from 'vitest';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { expect, it, vi } from 'vitest';
 import { collectCompositionAudioOccurrences, trimCompositionAudioOccurrence } from '../../src/domain/composition-audio-occurrences';
 import { buildFormalExportAudioMixPlan } from '../../src/domain/export-audio-mix-plan';
 import { ProjectSchema } from '../../src/domain';
 import { addCompositionInstance, createBlankComposition, saveCompositionContent, setCompositionTiming, setCompositionVolume } from '../../src/domain/services/CompositionService';
 import { reversePreviewPcm } from '../../src/renderer/shell/productPreviewAudio';
+import { CompositionTimingControls } from '../../src/renderer/shell/CompositionTimingControls';
+import { ExportOptionsDialog } from '../../src/renderer/shell/ExportOptionsDialog';
+import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { DEFAULT_EXPORT_PREFERENCES } from '../../src/domain/models/exportPreferences';
 import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
 import { buildProject, IDS } from './domain/testProject';
 
@@ -59,6 +65,33 @@ it('makes two nested reversals cancel and retains stable occurrence identity aft
     instancePath: [{ layerId: outer.layer.id, pass: 0 }, { layerId: child.layer.id, pass: 0 }] }]);
   expect(clips[0]?.reverse).toBeUndefined();
   expect(collectCompositionAudioOccurrences(parent, parent.shots[0]!)).toEqual(clips);
+});
+
+it('disambiguates simultaneous nested audio in the inspector and warns that composition MP4 loses alpha', () => {
+  const story = audioStory();
+  const wrapper = createBlankComposition(story.project, { name: 'Two beats', durationMs: 1000 });
+  const a = addCompositionInstance(wrapper.project, wrapper.definition.content.id, story.definitionId);
+  const b = addCompositionInstance(a.project, wrapper.definition.content.id, story.definitionId);
+  const parent = addCompositionInstance(b.project, IDS.shot, wrapper.definition.id);
+  editorProjectStore.open('/virtual/panda', parent.project);
+  const definition = parent.project.compositions!.find(row => row.id === wrapper.definition.id)!;
+  const inspector = renderToStaticMarkup(createElement(CompositionTimingControls, {
+    definition, layer: parent.layer, shotId: IDS.shot, fps: 24,
+  }));
+  expect(inspector).toContain('音频出现（2）');
+  for (const child of [a.layer, b.layer]) {
+    expect(inspector).toContain(`${parent.layer.id} → ${child.id}`);
+    expect(inspector).toContain(`[${child.id.slice(0, 8)}] · 第 1 轮`);
+  }
+  vi.stubGlobal('window', { location: { search: '' } });
+  try {
+    const markup = renderToStaticMarkup(createElement(ExportOptionsDialog, {
+      project: parent.project, shot: parent.project.shots[0], editingCompositionId: wrapper.definition.id,
+      initial: DEFAULT_EXPORT_PREFERENCES, playheadMs: 0, projectRoot: '/virtual/panda',
+      initialPreviewRange: 'shot', autoCameraEnabled: false, onExport: () => {}, onCancel: () => {},
+    }));
+    expect(markup).toContain('MP4 不保留透明度；如需透明素材，请选 PNG 序列、图集或透明 WebM。');
+  } finally { vi.unstubAllGlobals(); }
 });
 
 it('reverses only the selected PCM window without modifying the original buffer', () => {
