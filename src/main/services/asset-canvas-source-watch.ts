@@ -1,10 +1,9 @@
 import { watch, type FSWatcher } from 'node:fs';
 import path from 'node:path';
-import type { AssetCanvasImageReadRequest } from '../../shared/asset-canvas-image-api';
+import { ASSET_CANVAS_IMAGE_CHANGE_BATCH_LIMIT, type AssetCanvasImageReadRequest } from '../../shared/asset-canvas-image-api';
 
 const MAX_DIRECTORIES = 16;
 const MAX_SOURCES_PER_DIRECTORY = 512;
-const CHANGE_BATCH_LIMIT = 128;
 const CHANGE_DELAY_MS = 60;
 const sourceName = (name: string) => process.platform === 'win32' ? name.toLowerCase() : name;
 
@@ -30,8 +29,8 @@ export function createAssetCanvasSourceWatch(
     timer = undefined;
     const changes = [...changed.values()];
     changed.clear();
-    for (let index = 0; index < changes.length; index += CHANGE_BATCH_LIMIT) {
-      notify(changes.slice(index, index + CHANGE_BATCH_LIMIT));
+    for (let index = 0; index < changes.length; index += ASSET_CANVAS_IMAGE_CHANGE_BATCH_LIMIT) {
+      notify(changes.slice(index, index + ASSET_CANVAS_IMAGE_CHANGE_BATCH_LIMIT));
     }
   };
 
@@ -47,7 +46,7 @@ export function createAssetCanvasSourceWatch(
     }
   };
 
-  /** Called after Main has checked the tracked Project, type, hash and containment. */
+  /** Called after Main has checked the tracked Project, type, pinned hash and path containment. */
   function track(sourcePath: string, request: AssetCanvasImageReadRequest): void {
     const parent = path.dirname(sourcePath);
     let directory = directories.get(parent);
@@ -77,6 +76,9 @@ export function createAssetCanvasSourceWatch(
       directories.delete(oldest);
     }
     const key = canvasImageRequestKey(request);
+    for (const other of directories.values()) {
+      if (other !== directory) other.sources.delete(key);
+    }
     directory.sources.delete(key);
     directory.sources.set(key, { name: sourceName(path.basename(sourcePath)), request });
     if (directory.sources.size > MAX_SOURCES_PER_DIRECTORY) {

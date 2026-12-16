@@ -40,7 +40,8 @@ export const AssetCanvasImageReadRequestSchema = z
   .strict();
 
 /** A hint to re-check only these exact previously requested source versions. */
-export const AssetCanvasImageSourceChangesSchema = z.array(AssetCanvasImageReadRequestSchema).min(1).max(128);
+export const ASSET_CANVAS_IMAGE_CHANGE_BATCH_LIMIT = 128;
+export const AssetCanvasImageSourceChangesSchema = z.array(AssetCanvasImageReadRequestSchema).min(1).max(ASSET_CANVAS_IMAGE_CHANGE_BATCH_LIMIT);
 export type AssetCanvasImageSourceChanges = z.infer<typeof AssetCanvasImageSourceChangesSchema>;
 
 const AssetCanvasImageReadyResponseSchema = z

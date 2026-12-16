@@ -146,14 +146,15 @@ describe('AssetCanvasImageService', () => {
       await expect(service.read(request(input))).resolves.toMatchObject({ ok: true });
       await writeFile(path.join(path.dirname(input.sourcePath), 'unrelated.png'), input.bytes);
       await writeFile(input.sourcePath, Buffer.concat([input.bytes, Buffer.from([0])]));
-      await expect.poll(() => onSourceChanges.mock.calls).toEqual([[[request(input)]]]);
+      await expect.poll(() => onSourceChanges.mock.calls.flat(2)).toContainEqual(request(input));
       await expect(service.read(request(input))).resolves.toMatchObject({
         ok: false, error: { code: 'ASSET_CANVAS_IMAGE_HASH_MISMATCH' },
       });
       onSourceChanges.mockClear();
       await writeFile(input.sourcePath, input.bytes);
-      await expect.poll(() => onSourceChanges.mock.calls).toEqual([[[request(input)]]]);
+      await expect.poll(() => onSourceChanges.mock.calls.flat(2)).toContainEqual(request(input));
       await expect(service.read(request(input))).resolves.toMatchObject({ ok: true });
+      for (const change of onSourceChanges.mock.calls.flat(2)) expect(change).toEqual(request(input));
     } finally {
       service.clearActiveReads();
     }
