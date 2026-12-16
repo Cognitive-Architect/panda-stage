@@ -463,3 +463,47 @@ it('evaluates the active parent closure for a timed object query without evaluat
     ?.layer.parentSpace?.tx).toBe(730);
   expect(evaluatePreparedShotObjectAtTime(prepared, target.id, 500)?.layer.parentSpace?.tx).toBe(330);
 });
+
+it('retains solved parent worlds within a held interval and invalidates active keys and authored events', () => {
+  const project = buildProjectWithAnimation();
+  const original = project.shots[0]!;
+  const target = original.layers.find(layer => layer.id === IDS.layerAsset)!;
+  let depthReads = 0;
+  const parent = {
+    ...target, id: randomUUID(), zIndex: 4, x: 100, y: 20,
+    get depth() { depthReads++; return 20; },
+  };
+  const child = {
+    ...target, parentLayerId: parent.id,
+    parentKeys: [{
+      timeMs: 500, parentLayerId: parent.id, depthMode: 'inherit' as const,
+      parentSpaceOffset: { a: 1, b: 0, c: 0, d: 1, tx: 15, ty: 0 },
+    }],
+  };
+  const visibility = {
+    id: randomUUID(), type: 'visibility' as const, layerId: child.id,
+    startMs: 120, endMs: 350, visible: false,
+  };
+  const shot = { ...original, layers: [child, parent], timelineEvents: [visibility] };
+  const at = (source: Project, time: number, candidate = shot) =>
+    evaluatePreparedShotAtTime(prepareShotCached(source, candidate), time)
+      .layers.find(row => row.id === child.id)!;
+
+  expect(at(project, 130)).toMatchObject({ visible: false, parentSpace: { tx: 100 } });
+  expect(depthReads).toBeGreaterThan(0);
+  depthReads = 0;
+  expect(at({ ...project, assets: [...project.assets] }, 245)).toMatchObject({
+    visible: false, parentSpace: { tx: 100 },
+  });
+  expect(depthReads).toBe(0);
+
+  expect(at(project, 500)).toMatchObject({ visible: false, parentSpace: { tx: 115 } });
+  expect(depthReads).toBeGreaterThan(0);
+  expect(at(project, 499)).toMatchObject({ visible: false, parentSpace: { tx: 100 } });
+  expect(at(project, 499, { ...shot, timelineEvents: [{ ...visibility, visible: true }] }))
+    .toMatchObject({ visible: true, parentSpace: { tx: 100 } });
+  for (const time of [0, 119, 120, 199, 499, 500, 700, 140]) {
+    expect(evaluatePreparedShotAtTime(prepareShotCached(project, shot), time))
+      .toEqual(evaluateShotAtTime(shot, time, project));
+  }
+});

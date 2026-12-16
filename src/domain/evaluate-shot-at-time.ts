@@ -12,6 +12,7 @@ import type {
   BakedCharacterAction,
   LayeredCharacterAction,
   Layer,
+  LayerParentKey,
   MouthPose,
   MoveEvent,
   Project,
@@ -997,10 +998,17 @@ interface ConstraintFrameSample {
   readonly graphicTimeMs: number | undefined;
   readonly shake: boolean;
   readonly worldSpace: boolean;
-  readonly assets: Project['assets'];
-  readonly animations: Project['animations'];
-  readonly characters: Project['characters'];
-  readonly inputs: readonly { readonly layer: Layer; readonly events: PreparedLayerEvents }[];
+  readonly catalog?: {
+    readonly assets: Project['assets'];
+    readonly animations: Project['animations'];
+    readonly characters: Project['characters'];
+  };
+  readonly inputs: readonly {
+    readonly layer: Layer;
+    readonly events: PreparedLayerEvents;
+    readonly holdBoundary?: number;
+    readonly bindingKey?: LayerParentKey;
+  }[];
   readonly rows: readonly EvaluatedLayer[];
 }
 
@@ -1344,29 +1352,50 @@ function evaluatePreparedShot(
     const byId = new Map<string, EvaluatedLayer>();
     for (const { scope: group, members } of program.reusable) {
       const layer = members[0]!;
-      const heldAcrossTime = members.every(member => !member.endEffectorLocks?.length &&
-        !member.parentKeys?.length && !member.depthKeys?.length &&
-        prepared.localActivityByLayerId.get(member.id)?.boundaries.length === 0);
+      const inputs = members.map(member => {
+        const activity = prepared.localActivityByLayerId.get(member.id);
+        const boundary = activity && !member.endEffectorLocks?.length && !member.depthKeys?.length &&
+          Number.isFinite(timeMs) ? localPoseBoundary(activity.boundaries, timeMs) : undefined;
+        return {
+          layer: member,
+          events: preparedLayerEvents(prepared, member.id),
+          holdBoundary: boundary !== undefined && !activity!.continuous[boundary] ? boundary : undefined,
+          bindingKey: group.bindings.get(member.id)?.key,
+        };
+      });
+      const heldAcrossTime = inputs.every(input => input.holdBoundary !== undefined);
       const clock = heldAcrossTime ? null : timeMs;
       const graphicClock = heldAcrossTime ? undefined : options?.graphicFrameTimeMs;
+      // Simple image/control poses and ordinary parent edges never read the
+      // catalog. Do not drop their solved worlds for an unrelated media edit.
+      // Rich sources, attachment targets and pin-warps keep the conservative
+      // catalog identity; the mask projection below always runs on the frame.
+      const usesCatalog = members.some(member =>
+        (member.source.kind !== 'asset' && member.source.kind !== 'control') ||
+        member.pinWarp || group.bindings.get(member.id)?.parentAttachment);
       const previous = constraintFrameByLeader.get(layer);
       let rows: readonly EvaluatedLayer[];
       if (previous && previous.projectId === project.id && previous.shotId === shot.id &&
           previous.durationMs === prepared.durationMs && previous.timeMs === clock &&
           previous.graphicTimeMs === graphicClock && previous.shake === includeShake &&
           previous.worldSpace === prepared.hasLayerWorldSpace &&
-          previous.assets === project.assets && previous.animations === project.animations &&
-          previous.characters === project.characters && previous.inputs.length === members.length &&
-          previous.inputs.every((input, index) => input.layer === members[index] &&
-            input.events === preparedLayerEvents(prepared, input.layer.id))) {
+          (usesCatalog
+            ? previous.catalog?.assets === project.assets && previous.catalog.animations === project.animations &&
+              previous.catalog.characters === project.characters
+            : !previous.catalog) &&
+          previous.inputs.length === inputs.length && previous.inputs.every((saved, index) => {
+            const input = inputs[index]!;
+            return saved.layer === input.layer && saved.events === input.events &&
+              saved.holdBoundary === input.holdBoundary && saved.bindingKey === input.bindingKey;
+          })) {
         rows = previous.rows;
       } else {
         rows = solve(members, group);
         constraintFrameByLeader.set(layer, {
           projectId: project.id, shotId: shot.id, durationMs: prepared.durationMs,
           timeMs: clock, graphicTimeMs: graphicClock, shake: includeShake, worldSpace: prepared.hasLayerWorldSpace,
-          assets: project.assets, animations: project.animations, characters: project.characters,
-          inputs: members.map(member => ({ layer: member, events: preparedLayerEvents(prepared, member.id) })),
+          catalog: usesCatalog ? { assets: project.assets, animations: project.animations, characters: project.characters } : undefined,
+          inputs,
           rows,
         });
       }
