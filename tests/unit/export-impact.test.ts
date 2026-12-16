@@ -6,6 +6,7 @@ import { expect, it } from 'vitest';
 import { DialogueService, ProjectSchema, type Project } from '../../src/domain';
 import type { FrozenExportInput } from '../../src/main/services/ExportPreparationService';
 import { EncodedExportCheckpoint } from '../../src/main/services/export-encoded-checkpoint';
+import { frameCheckpointIdentity } from '../../src/main/services/export-frame-checkpoint';
 import { editShotApproval } from '../../src/domain/services/ShotFinalService';
 import { matchSegmentSlots, planShotSegments, segmentSchedule } from '../../src/main/services/export-independent-mp4';
 import { visualManifest } from '../../src/main/services/export-visual-inputs';
@@ -36,6 +37,35 @@ async function plan(project: Project, changeAsset?: string, fonts = 'original', 
   expect(result).toHaveLength(4);
   return result!;
 }
+
+it('shares pictures with a muted copy without ignoring speech timing, captions or output size', async () => {
+  const project = sample();
+  const shot = project.shots[0]!;
+  const assetId = randomUUID();
+  const clip = { id: randomUUID(), assetId, role: 'dialogue' as const, startMs: 0, endMs: 1200, offsetMs: 0, volume: 1 };
+  shot.audioClips = [clip];
+  shot.dialogues[0]!.audioClipId = clip.id;
+  const candidate = (audio: boolean, width = 1920) => ({
+    project, projectId: project.id, projectRoot: 'test', dirtyAtCapture: false, cameraMode: 'static',
+    renderSettings: configureFormalOutput({ ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width, audio }, 'mp4'),
+    mediaManifest: [...project.assets.map(asset => ({ assetId: asset.id, kind: asset.kind, mimeType: asset.mimeType,
+      sha256: 'c'.repeat(64) })), ...(audio ? [{ assetId, kind: 'audio', sha256: 'e'.repeat(64) }] : [])],
+  } as FrozenExportInput['candidate']);
+  async function keys(input: FrozenExportInput['candidate']) {
+    const visual = visualManifest(input, project.shots, 'fonts');
+    if (visual.reason) throw new Error(visual.reason);
+    const frames = [...iterateFormalProjectFrameSchedule(project, input.renderSettings.fps)];
+    const layout = await planShotSegments(input, visual, frames, frames.length, 'gpu', 'encoder', true);
+    return [frameCheckpointIdentity(input, visual, 'gpu', 'rgba', true), ...layout!.map(c => c.cacheKey)];
+  }
+  const baseline = await keys(candidate(true));
+  expect(await keys(candidate(false))).toEqual(baseline);
+  const silence = { [assetId]: { sha256: 'e'.repeat(64), intervals: [[0, 1200] as [number, number]] } };
+  expect((await keys({ ...candidate(false), dialogueSilence: silence }))[0]).not.toBe(baseline[0]);
+  expect((await keys(candidate(false, 1280)))[0]).not.toBe(baseline[0]);
+  shot.dialogues[0]!.text = '改字幕';
+  expect((await keys(candidate(false)))[0]).not.toBe(baseline[0]);
+});
 
 it('renders approved shots first in the background, retaining authored clocks, layout and reuse keys', async () => {
   const base = sample();

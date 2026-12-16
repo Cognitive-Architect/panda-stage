@@ -380,7 +380,7 @@ export class ExportService {
     const root = path.dirname(directory);
     const parent = await lstat(root).catch(() => undefined);
     if (parent && (!parent.isDirectory() || parent.isSymbolicLink())) return { status: 'unavailable', reason: 'checkpoint-storage' };
-    if ('audio' in settings && settings.audio && shots.some(shot => shot.audioClips.length)) {
+    if ('audio' in settings && shots.some(shot => shot.audioClips.length)) {
       const solidClear = 'transparent' in settings && !settings.transparent && !settings.background;
       const key = frameCheckpointIdentity(candidate, visual, renderer, raw ? 'rgba' : 'png', solidClear);
       if (await encodedTrack(directory, key, encoder).available()) {
@@ -1616,8 +1616,9 @@ export class ExportService {
       };
       let checkpoint = await openCheckpoint();
       let renderPathStable = true;
-      const warmTrack = idle && 'audio' in settings && settings.audio &&
-        (range?.shots ?? project.shots).some(shot => shot.audioClips.length);
+      const warmTrack = 'format' in settings && settings.format === 'mp4' && 'audio' in settings &&
+        (idle || !settings.audio) && (range?.shots ?? project.shots).some(shot => shot.audioClips.length);
+      const publishesPicture = silentVideoPath === finalOutputStagingPath;
       const encoderIdentity = (warmTrack || audioMixPlan) && checkpoint && !h264Encoder && !webmAlpha
         ? await adapter.getResumeEncoderIdentity?.().catch(() => undefined)
         : undefined;
@@ -1626,7 +1627,8 @@ export class ExportService {
         ? checkpoint?.encodedVideo(encoderIdentity, owner) : undefined;
       const signal = active.controller.signal;
       let restoredVideo = false;
-      if (await getEncodedCheckpoint()?.restore(silentVideoPath, signal)) {
+      let restoredProbe: VideoProbeResult | undefined;
+      if (await getEncodedCheckpoint()?.restore(silentVideoPath, signal, publishesPicture)) {
         try {
           const silentProbe = await adapter.probeVideo(silentVideoPath, signal);
           this.assertFormalProbeMatches(silentProbe, settings, record.totalFrames, null);
@@ -1634,8 +1636,9 @@ export class ExportService {
             throw new Error('The raster environment changed while checking the retained track.');
           }
           restoredVideo = true;
+          if (publishesPicture) restoredProbe = silentProbe;
           record.completedFrames = record.totalFrames;
-          record.diagnostics = [...(record.diagnostics ?? []), '已验证并复用独立成片画轨；按当前冻结音频重新混音。'];
+          record.diagnostics = [...(record.diagnostics ?? []), audioMixPlan ? '已复用画轨，按本次音频重新混音。' : '已复用画轨。'];
           mark('restoreEncodedVideoMs');
         } catch {
           await this.fileSystem.cleanupFinalOutputStaging(silentVideoPath);
@@ -1920,7 +1923,9 @@ export class ExportService {
 
       if (!restoredVideo) {
         if (!segmented) mark(pipe ? 'encoderTailMs' : 'encodeMs');
-        if (this.visualIntermediate?.active && cachePlan?.writable !== false) await encodedToRetain?.retain(silentVideoPath, signal);
+        if (!publishesPicture && this.visualIntermediate?.active && cachePlan?.writable !== false) {
+          await encodedToRetain?.retain(silentVideoPath, signal);
+        }
         this.throwIfCancelled(active);
       }
       if (idle) {
@@ -1953,7 +1958,7 @@ export class ExportService {
       if (audioMixPlan) mark('muxMs');
       record.phase = 'probing';
       this.emit(record);
-      const probe = (!audioMixPlan ? silentHardwareProbe : undefined) ?? await adapter.probeVideo(
+      const probe = restoredProbe ?? (!audioMixPlan ? silentHardwareProbe : undefined) ?? await adapter.probeVideo(
         finalOutputStagingPath,
         active.controller.signal,
       );
@@ -1966,6 +1971,9 @@ export class ExportService {
       );
       mark('probeMs');
       this.throwIfCancelled(active);
+      if (publishesPicture && !restoredVideo && this.visualIntermediate?.active && cachePlan?.writable !== false) {
+        await encodedToRetain?.retain(silentVideoPath, signal, true);
+      }
 
       await this.cleanupDirectory(record, jobDirectory);
       jobDirectory = null;

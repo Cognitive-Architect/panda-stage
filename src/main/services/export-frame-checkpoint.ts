@@ -6,7 +6,7 @@ import { deflateRaw, inflateRaw } from 'node:zlib';
 import type { Project } from '../../domain/models';
 import { MAX_RAW_EXPORT_FRAME_BYTES } from '../../shared/export-types';
 import type { FrozenExportInput } from './ExportPreparationService';
-import { frozenVisualInputs, type visualManifest } from './export-visual-inputs';
+import { frozenVisualInputs, pictureSettings, type visualManifest } from './export-visual-inputs';
 import { EncodedExportCheckpoint } from './export-encoded-checkpoint';
 
 const digest = (bytes: Uint8Array | string) => createHash('sha256').update(bytes).digest();
@@ -28,7 +28,7 @@ export function frameCheckpointIdentity(candidate: FrozenExportInput['candidate'
   type: FrameType, solidClear: boolean) {
   return digest(JSON.stringify([
     'export-frame-checkpoint-2', rendererIdentity, visual.common, visual.visualShots,
-    candidate.scope, candidate.renderSettings, type, solidClear,
+    candidate.scope, pictureSettings(candidate.renderSettings), type, solidClear,
   ])).toString('hex');
 }
 

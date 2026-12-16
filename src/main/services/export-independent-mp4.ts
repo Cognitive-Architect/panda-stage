@@ -18,7 +18,7 @@ import {
   existingCacheFolder, MAX_EXPORT_SEGMENTS as maximumSegments, readSegmentSlots, SEGMENT_CACHE_BYTES as segmentCacheBytes,
 } from './export-cache-budget';
 import { isFrozenStill } from './export-still-shot';
-import { frozenVisualInputs, visualManifest } from './export-visual-inputs';
+import { frozenVisualInputs, pictureSettings, visualManifest } from './export-visual-inputs';
 import { prepareRepeatFrame } from './export-repeat-frame';
 
 type Adapter = Pick<FFmpegAdapter, 'encodeIndependentMp4Segment' | 'inspectIndependentMp4' | 'joinIndependentMp4Segments'>;
@@ -59,7 +59,8 @@ function shotSegmentInputs(shot: Shot) {
 export async function planShotSegments(candidate: FrozenExportInput['candidate'], visual: ReturnType<typeof visualManifest>,
   frames: Iterable<ProjectFrameScheduleEntry>, frameCount: number, route: string, encoder: string,
   raw: boolean, signal?: AbortSignal): Promise<Layout[] | undefined> {
-  const { project, renderSettings } = candidate;
+  const { project } = candidate;
+  const renderSettings = pictureSettings(candidate.renderSettings);
   if (visual.reason) return undefined;
   const common = hash(['shot-segments-v2', visual.common, route, encoder, renderSettings, raw]);
   const projection = hash(['drawings-v2', route, encoder, renderSettings, raw,
@@ -121,7 +122,8 @@ export async function planIndependentMp4Segments(input: FrozenExportInput, frame
   frameCount: number, route: string, encoder: string, shotPayload?: 'rgba' | 'png',
   scopedShots = input.candidate.project.shots, signal?: AbortSignal, fontEnvironment?: string): Promise<Layout[] | undefined> {
   const { candidate } = input;
-  const { project, renderSettings: settings } = candidate;
+  const { project } = candidate;
+  const settings = pictureSettings(candidate.renderSettings);
   const size = settings.fps * 2;
   if (!supportsIndependentMp4(candidate, frameCount, input.allowFrozenDraftReuse)) return undefined;
   if (shotPayload) return planShotSegments(candidate, frozenVisualInputs(input, scopedShots, fontEnvironment), frames,

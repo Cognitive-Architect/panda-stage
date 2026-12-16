@@ -15,7 +15,13 @@ async function digestFile(file: string, signal: AbortSignal) {
 
 // Both paths are private staging files. Only a volume boundary justifies a
 // bounded copy. In particular, never retry EEXIST by replacing a destination.
-async function stageTrack(source: string, destination: string) {
+async function stageTrack(source: string, destination: string, independent: boolean) {
+  // A file that may become a user's editable deliverable must not share its
+  // filesystem identity with a private checkpoint, even on the same volume.
+  if (independent) {
+    await copyFile(source, destination, constants.COPYFILE_EXCL);
+    return 'copy';
+  }
   try {
     await link(source, destination);
     return 'link';
@@ -63,7 +69,7 @@ export class EncodedExportCheckpoint {
     return (await EncodedExportCheckpoint.inspect(this.directory, this.byteLimit))?.key === this.identity;
   }
 
-  async restore(destination: string, signal: AbortSignal): Promise<boolean> {
+  async restore(destination: string, signal: AbortSignal, independent = false): Promise<boolean> {
     const video = path.join(this.directory, 'silent.track');
     let ownsDestination = false;
     try {
@@ -71,7 +77,7 @@ export class EncodedExportCheckpoint {
       if (!parsed || parsed.key !== this.identity) return false;
       const { original } = parsed;
       signal.throwIfAborted();
-      const mode = await stageTrack(video, destination);
+      const mode = await stageTrack(video, destination, independent);
       ownsDestination = true;
       const staged = await lstat(destination);
       if (!staged.isFile() || staged.isSymbolicLink() ||
@@ -125,7 +131,7 @@ export class EncodedExportCheckpoint {
     await unlink(pending).catch(() => {});
   }
 
-  async retain(source: string, signal: AbortSignal): Promise<void> {
+  async retain(source: string, signal: AbortSignal, independent = false): Promise<void> {
     const video = path.join(this.directory, 'silent.track');
     const marker = path.join(this.directory, 'silent.json');
     // Fixed, exclusive names ensure two attempts cannot replace each other's
@@ -142,7 +148,7 @@ export class EncodedExportCheckpoint {
         if (old?.isFile() && !old.isSymbolicLink() && Date.now() - old.mtimeMs > ttlMs) await unlink(pending);
       }
       signal.throwIfAborted();
-      const mode = await stageTrack(source, temporary);
+      const mode = await stageTrack(source, temporary, independent);
       ownsTemporary = true;
       const staged = await lstat(temporary);
       if (!staged.isFile() || staged.isSymbolicLink() ||

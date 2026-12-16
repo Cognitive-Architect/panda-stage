@@ -67,6 +67,24 @@ it('keeps a recent high-numbered slot after shrinking and persists a zero segmen
   expect(await recent.available()).toBe(false);
 });
 
+it('keeps published files independent of private cache bytes in both directions', async () => {
+  const { dir, source, root } = await fixture();
+  await mkdir(root);
+  const entry = new EncodedExportCheckpoint(root, 'delivered');
+  const { signal } = new AbortController();
+  await entry.retain(source, signal, true);
+  await writeFile(source, 'edited original');
+  const copy = path.join(dir, 'copy.mp4');
+  expect(await entry.restore(copy, signal, true)).toBe(true);
+  expect(await readFile(copy, 'utf8')).toBe('film');
+  await writeFile(copy, 'edited copy');
+  const last = path.join(dir, 'last.mp4');
+  expect(await entry.restore(last, signal, true)).toBe(true);
+  expect(await readFile(last, 'utf8')).toBe('film');
+  expect(await entry.restore(copy, signal, true)).toBe(false);
+  expect(await readFile(copy, 'utf8')).toBe('edited copy');
+});
+
 it('keeps an older approved segment before ordinary ones after a verified hit, still honoring explicit cleanup', async () => {
   const { root, retain, dir, cache } = await fixture();
   const owner = cacheOwner(root, 'test');

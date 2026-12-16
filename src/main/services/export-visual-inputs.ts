@@ -7,6 +7,13 @@ import { isFrozenStill } from './export-still-shot';
 const localFontSession = randomUUID();
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
+/** The MP4 mix switch never reaches the painter. Keep the normal profile's
+ * shape so the same encoded pictures can also supply a muted edition. */
+export function pictureSettings(settings: FrozenExportInput['candidate']['renderSettings']) {
+  return 'format' in settings && settings.format === 'mp4' && 'audio' in settings && !settings.audio
+    ? { ...settings, audio: true } : settings;
+}
+
 /** Shared visual dependencies for a frozen video. Preparation already
  * verified each media digest. A mixed soundtrack never bypasses that step. */
 export function frozenVisualInputs(input: FrozenExportInput, shots: Project['shots'], fontEnvironment?: string) {
@@ -68,11 +75,13 @@ export function visualManifest(candidate: FrozenExportInput['candidate'], shots:
   });
   const hasDialogue = shots.some(shot => shot.dialogues.length > 0);
   const common = digest([
-    'visual-inputs-v3', catalog, candidate.cameraMode, candidate.dialogueSilence,
+    'visual-inputs-v4', catalog, candidate.cameraMode, candidate.dialogueSilence,
     hasDialogue ? fontSession : null,
     assets.filter(asset => asset.kind !== 'audio' || voices.has(asset.id)),
     [...images].sort(([a], [b]) => a.localeCompare(b)),
-    [...voices].sort().map(id => [id, manifest.get(id)?.sha256]),
+    // The frozen mouth, head and caption evaluator consumes the authored
+    // voice metadata and dialogueSilence above, never mux input bytes. Those
+    // bytes are absent for muted editions. They remain part of the mix key.
   ]);
   return { common, visualShots, images, fontSession, complex: hasDialogue || shots.some(shot =>
     shot.layers.some(layer => layer.source.kind !== 'asset')) };
