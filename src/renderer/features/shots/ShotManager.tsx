@@ -19,6 +19,7 @@ import {
   isMenuOrModalKeyboardTarget,
 } from '../../ui/keyboard';
 import { useConfirmDialog } from '../../ui';
+import { editShotApproval, shotApproval } from '../../../domain/services/ShotFinalService';
 import { editShotTake } from '../../../domain/services/ShotTakeService';
 import { ShotTakesDialog } from './ShotTakesDialog';
 import { AutoScenePanel } from './AutoScenePanel';
@@ -381,6 +382,10 @@ export function ShotManager({
       setStatus('该镜头已不在当前项目中。');
       return;
     }
+    if (project && shotApproval(project, shotId)) {
+      setStatus('如需移除该镜头，请先解除定稿。');
+      return;
+    }
     const targetRoot = snapshot?.projectRoot;
     const targetProjectId = project?.id;
     const targetInstance = editorProjectStore.getProjectInstanceId();
@@ -589,6 +594,10 @@ export function ShotManager({
     );
     if (!liveSnapshot || liveInstanceId === null || !targetShot) {
       setStatus('该镜头已不在当前项目中。');
+      return false;
+    }
+    if (shotApproval(liveSnapshot.project, shotId)) {
+      setStatus('如需编辑该镜头，请先解除定稿。');
       return false;
     }
     const formalValue = formalFieldValueFor(targetShot, kind);
@@ -819,6 +828,19 @@ export function ShotManager({
           { mode: 'structure-only', includeNonDialogueAudio },
           'preserve-current',
         ),
+      approval: project ? shotApproval(project, shot.id)?.status : undefined,
+      onApproval: kind => {
+        if (!snapshot || !active || !panelVisible || playbackActive) return false;
+        const stale = validateShotSessionCommit(editorProjectStore, { projectInstanceId, shotId: shot.id });
+        if (stale || snapshot.revision !== editorProjectStore.getSnapshot()?.revision) {
+          setStatus(stale ?? '工程已变化，请重新确认镜头。');
+          return false;
+        }
+        return Boolean(mutate(() => editorProjectStore.editProject(
+          live => editShotApproval(live, shot.id, kind),
+          kind === 'finalize' ? '定稿镜头' : '解除定稿',
+        )));
+      },
       onTakes: () => {
         if (!snapshot || projectInstanceId === null || !active || !panelVisible || playbackActive) return false;
         setTakeRequest({ shotId: shot.id, projectInstanceId, revision: snapshot.revision });

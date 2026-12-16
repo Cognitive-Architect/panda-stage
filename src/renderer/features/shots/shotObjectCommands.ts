@@ -4,6 +4,8 @@ import {
   Copy,
   Clock3,
   Layers3,
+  LockKeyhole,
+  LockKeyholeOpen,
   LayoutTemplate,
   Music2,
   Pencil,
@@ -32,6 +34,8 @@ export interface ShotObjectCommandHandlers {
   onEdit: (kind: ShotObjectEditorKind) => boolean;
   onDuplicate: () => void;
   onDuplicateStructure: (includeNonDialogueAudio: boolean) => void;
+  approval?: 'approved' | 'review';
+  onApproval?: (kind: 'finalize' | 'unlock') => boolean;
   onTakes?: () => boolean;
   onSaveTemplate: () => void;
   onRemove: () => void;
@@ -52,7 +56,7 @@ export function buildShotObjectCommands(
   shot: Pick<Shot, 'audioClips'>,
   handlers: ShotObjectCommandHandlers,
 ): readonly ShotObjectCommand[] {
-  return [
+  const commands: ShotObjectCommand[] = [
     {
       id: 'rename',
       label: '重命名',
@@ -69,6 +73,20 @@ export function buildShotObjectCommands(
       transfersFocus: true,
       run: () => handlers.onEdit('duration'),
     },
+    ...(handlers.onApproval && handlers.approval !== 'approved' ? [{
+      id: 'finalize',
+      label: handlers.approval === 'review' ? '重新定稿' : '定稿镜头',
+      icon: LockKeyhole,
+      group: 'edit' as const,
+      run: () => handlers.onApproval?.('finalize'),
+    }] : []),
+    ...(handlers.onApproval && handlers.approval ? [{
+      id: 'unlock',
+      label: '解除定稿',
+      icon: LockKeyholeOpen,
+      group: 'edit' as const,
+      run: () => handlers.onApproval?.('unlock'),
+    }] : []),
     {
       id: 'duplicate',
       label: '复制镜头',
@@ -118,4 +136,7 @@ export function buildShotObjectCommands(
       run: handlers.onRemove,
     },
   ];
+  return handlers.approval
+    ? commands.filter(command => !['rename', 'duration', 'takes', 'delete'].includes(command.id))
+    : commands;
 }
