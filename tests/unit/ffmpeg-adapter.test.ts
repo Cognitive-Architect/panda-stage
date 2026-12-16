@@ -114,6 +114,21 @@ describe('FFmpegAdapter', () => {
     ]);
   });
 
+  it.each([
+    ['duplicate presentation slot', [0, 2, 2, 3, 5, 4], -2],
+    ['cross-cut reorder', [0, 4, 1, 3, 5, 2], -2],
+    ['wrong decode delay', [0, 2, 1, 3, 5, 4], -1],
+  ] as const)('rejects an independent track with %s', async (_name, slots, delay) => {
+    const stream = { codec_type: 'video', codec_name: 'h264', codec_tag_string: 'avc1', pix_fmt: 'yuv420p',
+      width: 16, height: 16, time_base: '1/24000', start_pts: 0, duration_ts: 6000, extradata_hash: 'SHA256:' + 'a'.repeat(64) };
+    const csv = slots.map((pts, i) => [pts * 1000, (i + delay) * 1000, 1000, i % 3 ? '___' : 'K__'].join(',')).join('\n');
+    const runner = new FakeRunner([JSON.stringify({ streams: [stream] }), csv].map(stdout =>
+      ({ stdout, stderr: '', code: 0, signal: null })));
+    await expect(new FFmpegAdapter({ runner }).inspectIndependentMp4('joined.mp4', {
+      fps: 24, width: 16, height: 16, frameCount: 6, keyFrames: [0, 3], reordered: true,
+    }, new AbortController().signal)).rejects.toThrow('packet clock');
+  });
+
   it('reads the FFmpeg version and requires libx264', async () => {
     const runner = new FakeRunner([VERSION_RESULT, ENCODERS_RESULT]);
     const adapter = new FFmpegAdapter({
@@ -759,6 +774,7 @@ describe('FFmpegAdapter', () => {
     ]);
     const adapter = new FFmpegAdapter({ runner });
     const probe = await adapter.probeVideo(path.join(temporaryRoot, 'out.mp4'));
+    expect(runner.calls[0]?.args.join(' ')).toMatch(/-threads:v [1-4] -count_frames/u);
 
     expect(probe).toMatchObject({
       codecName: 'h264',

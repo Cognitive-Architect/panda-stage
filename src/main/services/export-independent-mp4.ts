@@ -56,7 +56,7 @@ function planShotSegments(input: FrozenExportInput, frames: Iterable<ProjectFram
   const { project, renderSettings } = input.candidate;
   const visual = frozenVisualInputs(input, project.shots);
   if (visual.reason) return undefined;
-  const common = hash(['shot-segments-v1', visual.common, route, encoder, renderSettings, raw]);
+  const common = hash(['shot-segments-v2', visual.common, route, encoder, renderSettings, raw]);
   const sources = new Map(visual.visualShots.map(shot => [shot.id, shot]));
   const layout: Layout[] = [];
   let index = 0;
@@ -176,6 +176,9 @@ export async function runIndependentMp4<T>(options: {
   }) => Promise<T>;
 }) {
   const { layout, directory, cacheRoot, outputPath, profile, adapter, fs, signal, verifyRoute, render } = options;
+  // x264 emits a different decoding delay for a 1–2 frame tail. Pick one
+  // clock for the entire track, including every retained segment.
+  const reordered = Boolean(profile.raw && layout.every(chunk => chunk.count >= 3));
   const privateCache = await ownedFolder(cacheRoot) && await ownedFolder(path.join(cacheRoot, 'segments'))
     ? path.join(cacheRoot, 'segments') : undefined;
   let stage: FailureStage = '分段渲染与编码';
@@ -191,7 +194,7 @@ export async function runIndependentMp4<T>(options: {
 
   const assertRoute = () => { signal.throwIfAborted(); if (!verifyRoute()) throw new Error('Raster route changed before segment commit.'); };
   async function validate(segmentPath: string, chunk: Layout) {
-    return adapter.inspectIndependentMp4(segmentPath, { ...profile, frameCount: chunk.count, keyFrames: [0] }, signal);
+    return adapter.inspectIndependentMp4(segmentPath, { ...profile, reordered, frameCount: chunk.count, keyFrames: [0] }, signal);
   }
   try {
     const renderResult = await render({
@@ -202,7 +205,8 @@ export async function runIndependentMp4<T>(options: {
           restored = false;
           const slot = privateCache && path.join(privateCache, String(currentIndex));
           const usableSlot = slot && await ownedFolder(slot) ? slot : undefined;
-          cache = usableSlot ? new EncodedExportCheckpoint(usableSlot, chunk.cacheKey, segmentCacheBytes) : undefined;
+          const key = reordered ? hash(['closed-b3', chunk.cacheKey]) : chunk.cacheKey;
+          cache = usableSlot ? new EncodedExportCheckpoint(usableSlot, key, segmentCacheBytes) : undefined;
           const file = path.join(directory, chunk.name);
           const currentHit = await cache?.restore(file, signal);
           const priorHit = !currentHit && usableSlot && chunk.legacyKey
@@ -237,7 +241,7 @@ export async function runIndependentMp4<T>(options: {
           stream = input;
           encodeError = undefined;
           running = adapter.encodeIndependentMp4Segment({
-            outputPath: file, fps: profile.fps, frameCount: chunk.count, quality: profile.quality,
+            outputPath: file, fps: profile.fps, frameCount: chunk.count, quality: profile.quality, reordered,
             ...(profile.raw && { rawVideo: { width: profile.width, height: profile.height } }),
           }, input, signal).catch(error => { encodeError = error; input.destroy(error instanceof Error ? error : new Error(String(error))); });
         }
@@ -266,7 +270,7 @@ export async function runIndependentMp4<T>(options: {
     await adapter.joinIndependentMp4Segments({ directory, outputPath, names: layout.map(chunk => chunk.name),
       frameCounts: layout.map(chunk => chunk.count), fps: profile.fps }, signal);
     stage = '成轨校验';
-    const assembled = await adapter.inspectIndependentMp4(outputPath, { ...profile,
+    const assembled = await adapter.inspectIndependentMp4(outputPath, { ...profile, reordered,
       frameCount: layout.reduce((n, chunk) => n + chunk.count, 0), keyFrames: layout.map(chunk => chunk.from),
     }, signal);
     if (assembled !== signature) throw new Error('Joined track changed the verified decoder configuration.');
