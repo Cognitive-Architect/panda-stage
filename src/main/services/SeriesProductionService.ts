@@ -14,6 +14,7 @@ import { AssetImportService, type AssetImportRevisionSnapshot } from './AssetImp
 import { GenesisScriptService } from './GenesisScriptService';
 import { PROJECT_FILE_NAME } from './ProjectFileSystemService';
 import { ProjectService } from './ProjectService';
+import type { ProjectOperationCoordinator } from './ProjectOperationCoordinator';
 import { readBoundedJsonFile, writeDurableJsonFile } from './fla-commit-primitives';
 
 const MAX_RECORD = 4_000_000;
@@ -22,13 +23,13 @@ const Work = z.strictObject({ operationId: z.uuid(), fingerprint: z.string(), in
   expectedProjectUpdatedAt: Clock.optional() });
 const Receipt = z.strictObject({
   ...SeriesEpisodeProductionInputSchema.shape,
-  state: z.enum(['pending', 'running', 'partial', 'completed', 'failed']),
+  state: z.enum(['pending', 'running', 'uncertain', 'partial', 'completed', 'failed']),
   attempt: Work,
   pastOperations: z.array(z.strictObject({ id: z.uuid(), fingerprint: z.string() })).max(32),
   projectRoot: z.string().optional(), projectId: z.uuid().optional(), projectUpdatedAt: Clock.optional(),
   priorSignature: z.string().optional(), pendingToken: z.uuid().optional(),
   sourceId: z.uuid().optional(), resultingShotIds: z.array(z.uuid()).max(1000).optional(),
-  notices: z.array(z.string().max(1000)).max(32).optional(), plannedComplete: z.boolean().optional(),
+  notices: z.array(z.string().max(1000)).max(32).optional(), uncertainty: z.string().max(1000).optional(), plannedComplete: z.boolean().optional(),
 });
 const Journal = z.strictObject({ batchId: z.uuid(), fingerprint: z.string(), parentDirectory: z.string(),
   templateRoot: z.string(), templateVersionId: z.uuid(), templateSignature: z.string(), episodes: z.array(Receipt).min(1).max(12) });
@@ -40,7 +41,7 @@ const message = (error: unknown) => (error instanceof Error ? error.message : St
 const publicReceipt = ({ batchId, templateVersionId, episodes }: Journal) => ({ batchId, templateVersionId, episodes: episodes.map(row => ({
   name: row.name, episodeId: row.episode.episodeId, productionOrder: row.episode.productionOrder, storyStart: row.episode.storyStart,
   storyEnd: row.episode.storyEnd, operationId: row.attempt.operationId, state: row.state, projectRoot: row.projectRoot, projectId: row.projectId,
-  projectUpdatedAt: row.projectUpdatedAt, sourceId: row.sourceId, resultingShotIds: row.resultingShotIds, notices: row.notices,
+  projectUpdatedAt: row.projectUpdatedAt, sourceId: row.sourceId, resultingShotIds: row.resultingShotIds, notices: row.uncertainty ? [...row.notices ?? [], row.uncertainty] : row.notices,
 })) });
 
 /** Runs the existing two-phase Genesis planner on each independent native Project. The active editor is never switched. */
@@ -48,7 +49,8 @@ export class SeriesProductionService {
   private readonly fileLocks = new Map<string, Promise<unknown>>();
   private readonly workers = new Map<string, Promise<void>>();
   constructor(private readonly directory: string, private readonly projects: ProjectService,
-    private readonly editorOwns: (root: string) => boolean = () => false) {}
+    private readonly editorOwns: (root: string) => boolean = () => false,
+    private readonly coordinator?: ProjectOperationCoordinator) {}
 
   private file(batchId: string) { return path.join(this.directory, validId.parse(batchId).toLowerCase() + '.json'); }
   private read(batchId: string) { return readBoundedJsonFile(this.file(batchId), MAX_RECORD, Journal, 'Series production journal'); }
@@ -78,6 +80,9 @@ export class SeriesProductionService {
         }
         const template = await this.projects.readSeriesTemplate(request.templateRoot);
         const templateVersionId = template.seriesTemplate!.spec.versionId;
+        if (request.episodes.some(row => row.episode.templateVersionId && row.episode.templateVersionId !== templateVersionId)) {
+          throw new Error('系列模板版本已变化，请重新预览后提交。');
+        }
         const episodes: Receipt[] = request.episodes.map(row => ({ ...row, state: 'pending', pastOperations: [],
           attempt: { operationId: row.episode.operationId, input: row.input, fingerprint: digest(row.input) } }));
         const record: Journal = { batchId: request.batchId, fingerprint, parentDirectory: request.parentDirectory,
@@ -101,6 +106,7 @@ export class SeriesProductionService {
           if ((previous?.fingerprint ?? row.attempt.fingerprint) !== fingerprint) throw new Error('此操作 ID 的请求内容不同。');
           return journal;
         }
+        if (row.state === 'uncertain') throw new Error('上次保存结果待核对，请先恢复待运行分集。');
         if (row.pastOperations.length >= 32) throw new Error('此分集续作记录已达上限。');
         if (this.editorOwns(row.projectRoot)) throw new Error('请先保存并关闭这一集的编辑器，再续作同一份工程。');
         const project = (await this.projects.openReadOnly(row.projectRoot)).project;
@@ -111,6 +117,7 @@ export class SeriesProductionService {
         row.attempt = { operationId: value.operationId, input: value.input, fingerprint, expectedProjectUpdatedAt: value.expectedProjectUpdatedAt };
         row.state = 'pending';
         row.pendingToken = undefined;
+        row.uncertainty = undefined;
         row.plannedComplete = undefined;
         row.priorSignature = undefined;
         await this.write(journal);
@@ -137,7 +144,7 @@ export class SeriesProductionService {
     const job = this.lock(batchId, async () => {
       const journal = await this.require(batchId);
       for (const row of journal.episodes) {
-        if (row.state !== 'pending' && row.state !== 'running') continue;
+        if (row.state !== 'pending' && row.state !== 'running' && row.state !== 'uncertain') continue;
         await this.perform(journal, row);
       }
     });
@@ -165,6 +172,7 @@ export class SeriesProductionService {
   }
 
   private async perform(journal: Journal, row: Receipt) {
+    let needsProof = row.state === 'uncertain';
     try {
       const root = row.projectRoot ?? path.join(journal.parentDirectory, row.name.trim() + PROJECT_ROOT_EXTENSION);
       if (this.editorOwns(root)) throw new Error('该分集工程在编辑器打开，不能从后台覆盖。');
@@ -181,7 +189,7 @@ export class SeriesProductionService {
       } else {
         const template = await this.projects.readSeriesTemplate(journal.templateRoot);
         if (digest(template) !== journal.templateSignature) throw new Error('模板内容已变化，不能自动替换冻结的模板输入。');
-        const pinned = { ...row.episode, templateVersionId: journal.templateVersionId };
+        const pinned = { ...row.episode, templateVersionId: row.episode.templateVersionId ?? journal.templateVersionId };
         const preview = planSeriesEpisode(template, pinned);
         if (!preview.project) throw new Error([...preview.issues, ...preview.missing.map(item => `缺少“${item.label}”`)].join('；'));
         project = (await this.projects.createAt(journal.parentDirectory, row.name, { name: row.name }, journal.templateRoot, pinned)).project;
@@ -189,17 +197,24 @@ export class SeriesProductionService {
       row.projectRoot = root;
       row.projectId = project.id;
       row.projectUpdatedAt = project.updatedAt;
-      row.state = 'running';
+      if (!needsProof) row.state = 'running';
       await this.write(journal);
 
       // A formal Genesis receipt survives a crash between its Project commit and the batch journal write.
       const previous = row.pendingToken && project.genesisScriptSources?.find(source => source.lastOperationId === row.pendingToken || source.id === row.pendingToken);
       if (previous) {
+        needsProof = true;
         row.sourceId = previous.id; row.resultingShotIds = previous.shots.map(item => item.shotId);
         project = await this.seedEditorialCut(root, project, row.resultingShotIds);
         row.projectUpdatedAt = project.updatedAt;
         row.state = row.plannedComplete ? 'completed' : 'partial';
+        row.uncertainty = undefined;
         await this.write(journal); return;
+      }
+      if (needsProof) {
+        row.uncertainty = '上次保存结果仍待核对，未找到该次写入的正式回执；没有重新写入。';
+        await this.write(journal);
+        return;
       }
       if (row.priorSignature && row.priorSignature !== digest(project))
         throw new Error('上次运行后工程已修改，未覆盖；请以新修订发起局部续作。');
@@ -212,7 +227,7 @@ export class SeriesProductionService {
       let active: AssetImportRevisionSnapshot = { project, revision: 0, openInstanceId: 1 };
       const snapshot = (candidate: string) => candidate === root && !this.editorOwns(root) &&
         (active.revision > 0 || readFileSync(projectFile).equals(originalBytes)) ? active : null;
-      const local = new ProjectService({ onProjectSaved: (_root, saved, revision) => {
+      const local = new ProjectService({ coordinator: this.coordinator, onProjectSaved: (_root, saved, revision) => {
         formal = saved; active = { ...active, project: saved, revision: revision ?? active.revision + 1 };
       } });
       const importer = new AssetImportService({ projectService: local, getCurrentProjectSnapshot: snapshot });
@@ -231,10 +246,13 @@ export class SeriesProductionService {
       row.pendingToken = planned.token;
       row.priorSignature = digest(project);
       await this.write(journal);
-      if (!row.plannedComplete && !input.allowPartial) { row.state = 'partial'; await this.write(journal); return; }
+      if (!row.plannedComplete && !input.allowPartial) {
+        row.pendingToken = undefined; row.state = 'partial'; await this.write(journal); return;
+      }
+      needsProof = true;
       const result = await scripts.commit({ ...capture, token: planned.token, allowPartialConfirm: input.allowPartial,
         updateSourceId: input.update?.sourceId });
-      if (!result.ok) throw new Error(result.message);
+      if (!result.ok) { needsProof = result.uncertain === true; throw new Error(result.message); }
       project = (await this.projects.openReadOnly(root)).project;
       const formalSource = project.genesisScriptSources?.find(source => source.lastOperationId === planned.token || source.id === planned.token ||
         source.id === result.updateSourceId);
@@ -245,8 +263,12 @@ export class SeriesProductionService {
       row.state = row.plannedComplete ? 'completed' : 'partial';
       await this.write(journal);
     } catch (error) {
-      row.state = row.sourceId ? 'partial' : 'failed';
-      row.notices = [message(error)];
+      row.state = needsProof ? 'uncertain' : row.sourceId ? 'partial' : 'failed';
+      if (needsProof) row.uncertainty = message(error);
+      else {
+        row.pendingToken = undefined;
+        row.notices = [message(error)];
+      }
       await this.write(journal);
     }
   }

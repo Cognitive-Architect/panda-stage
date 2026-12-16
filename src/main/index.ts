@@ -552,7 +552,7 @@ async function initialize(): Promise<void> {
     },
   });
   const seriesProduction = new SeriesProductionService(path.join(app.getPath('userData'), 'series-production'), projectService,
-    root => !!autosaveService?.getProjectSnapshot(root));
+    root => !!autosaveService?.getProjectSnapshot(root), projectOperationCoordinator);
   removeProjectIpcHandlers = registerProjectIpcHandlers({
     seriesProduction,
     getMainWindow: () => mainWindow,

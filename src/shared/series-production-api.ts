@@ -37,7 +37,7 @@ export type SeriesBatchAction = z.infer<typeof SeriesBatchActionSchema>;
 
 const EpisodeResult = z.strictObject({
   name: z.string(), episodeId: z.uuid(), productionOrder: z.number().int(), storyStart: z.number().int(), storyEnd: z.number().int(),
-  operationId: z.uuid(), state: z.enum(['pending', 'running', 'partial', 'completed', 'failed']),
+  operationId: z.uuid(), state: z.enum(['pending', 'running', 'uncertain', 'partial', 'completed', 'failed']),
   projectRoot: z.string().optional(), projectId: z.uuid().optional(), projectUpdatedAt: z.string().optional(),
   sourceId: z.uuid().optional(), resultingShotIds: z.array(z.uuid()).optional(), notices: z.array(z.string()).optional(),
 });

@@ -64,16 +64,19 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen }: {
             value === row ? { ...value, end: Number(event.target.value) } : value))} /></label>
         </fieldset>)}
         <button type="button" disabled={!directory || rows.some(row => !row.name.trim() || !row.script.trim())} onClick={request}>提交五集</button>
+      </fieldset>
+      <fieldset disabled={busy}>
+        <legend>查询与恢复</legend>
         <label>批次 ID<input value={batchId} onChange={event => setBatchId(event.target.value)} /></label>
         <button type="button" onClick={() => void invoke({ kind: 'status', batchId })}>查询批次</button>
         <button type="button" onClick={() => void invoke({ kind: 'recover', batchId })}>恢复待运行分集</button>
       </fieldset>
       {receipt && <ul>{receipt.episodes.map(row => <li key={row.episodeId}>{row.name} · {({
-        pending: '待开始', running: '正在生产', partial: '部分完成', completed: '完成', failed: '有缺项',
+        pending: '待开始', running: '正在生产', uncertain: '保存待核对', partial: '部分完成', completed: '完成', failed: '有缺项',
       })[row.state]}
         {row.notices?.length ? <span> · {row.notices.join('；')}</span> : null}
         {row.projectRoot && <button type="button" onClick={() => onOpen(row.projectRoot!)}>打开此集</button>}
-        {row.projectUpdatedAt && <button type="button" onClick={() => {
+        {row.projectUpdatedAt && row.state !== 'uncertain' && <button type="button" onClick={() => {
           setSelected(row.episodeId); setReflection(row.projectUpdatedAt!);
           setUpdate(row.sourceId ? JSON.stringify({ sourceId: row.sourceId, scope: { shotIds: row.resultingShotIds?.slice(0, 1) } }, null, 2) : '');
         }}>局部续作</button>}

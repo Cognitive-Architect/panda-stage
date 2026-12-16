@@ -14,6 +14,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { it, expect, vi } from 'vitest';
 import { ProjectSchema } from '../../src/domain/models/project';
+import { GenesisScriptService } from '../../src/main/services/GenesisScriptService';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { SeriesProductionService } from '../../src/main/services/SeriesProductionService';
 import { resolveExportScope } from '../../src/shared/export-types';
@@ -39,8 +40,32 @@ it('creates five real projects, durably retains an incomplete third, and resumes
         productionOrder: i + 1, storyStart: i, storyEnd: i + 1, resourceMode: 'frozen' as const },
       input: { script: script(i + 1, i === 2), allowPartial: true },
     })) };
-    await worker.command({ kind: 'submit', value });
-    await worker.settled(batchId);
+    const wrongVersion = randomUUID(), wrongBatchId = randomUUID();
+    await expect(worker.command({ kind: 'submit', value: { ...value, batchId: wrongBatchId, episodes: [{
+      ...value.episodes[0]!, episode: { ...value.episodes[0]!.episode, templateVersionId: wrongVersion },
+    }] } })).rejects.toThrow(/版本已变化/);
+    await expect(worker.command({ kind: 'status', batchId: wrongBatchId })).rejects.toThrow(/找不到系列批次/);
+    const commit = GenesisScriptService.prototype.commit;
+    const interrupted = vi.spyOn(GenesisScriptService.prototype, 'commit').mockImplementation(async function (
+      this: GenesisScriptService, request,
+    ) {
+      const actual = await commit.call(this, request);
+      return actual.ok && request.projectRoot.endsWith('分集 1.pandastage')
+        ? { ok: false, uncertain: true, message: '模拟丢失正式回执' } : actual;
+    });
+    try {
+      await worker.command({ kind: 'submit', value });
+      await worker.settled(batchId);
+    } finally { interrupted.mockRestore(); }
+    const unconfirmed = await worker.command({ kind: 'status', batchId });
+    const first = unconfirmed.episodes[0]!;
+    expect(first.state).toBe('uncertain');
+    await expect(worker.command({ kind: 'continue', value: { batchId, episodeId: first.episodeId,
+      operationId: randomUUID(), expectedProjectUpdatedAt: first.projectUpdatedAt!, input: { script: script(1), allowPartial: true },
+    } })).rejects.toThrow(/待核对/);
+    const restarted = new SeriesProductionService(journalDirectory, projects);
+    await restarted.command({ kind: 'recover', batchId });
+    await restarted.settled(batchId);
     const result = await worker.command({ kind: 'status', batchId });
     expect(result.episodes.map(row => [row.state, row.notices])).toEqual([
       ['completed', []], ['completed', []], ['partial', expect.arrayContaining([expect.stringContaining('动作')])],
