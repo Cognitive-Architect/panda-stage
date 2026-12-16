@@ -37,6 +37,30 @@ export async function resolveProjectAssetPath(
   }
 }
 
+/**
+ * Resolve only the directory for observing a missing project's asset. The
+ * resulting leaf is a watch name, never permission to read its contents.
+ */
+export async function resolveMissingProjectAssetWatchPath(
+  projectRoot: string,
+  relativePath: string,
+): Promise<string | null> {
+  const assetsRoot = path.resolve(projectRoot, 'assets');
+  const assetPath = path.resolve(projectRoot, relativePath);
+  if (!isInsideDirectory(assetsRoot, assetPath)) return null;
+  try {
+    const [realAssetsRoot, realParent] = await Promise.all([
+      realpath(assetsRoot),
+      realpath(path.dirname(assetPath)),
+    ]);
+    const realWatchPath = path.join(realParent, path.basename(assetPath));
+    return isInsideDirectory(realAssetsRoot, realWatchPath) ? realWatchPath : null;
+  } catch {
+    // No existing contained parent to observe. Normal reads are unaffected.
+    return null;
+  }
+}
+
 function isInsideDirectory(directory: string, candidate: string): boolean {
   const relative = path.relative(directory, candidate);
   return (

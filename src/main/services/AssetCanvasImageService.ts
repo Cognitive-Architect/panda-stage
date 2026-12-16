@@ -14,7 +14,7 @@ import {
 } from '../../shared/asset-canvas-image-api';
 import { MediaInspectionService } from './MediaInspectionService';
 import { filesystemPermissionErrorCode } from './filesystem-permission-error';
-import { resolveProjectAssetPath } from './project-asset-path';
+import { resolveMissingProjectAssetWatchPath, resolveProjectAssetPath } from './project-asset-path';
 import { parseFlaVideoFrameAssetKey } from '../../shared/fla-video-clock';
 import type { FlaEmbeddedVideoService } from './FlaEmbeddedVideoService';
 import { canvasImageRequestKey, createAssetCanvasSourceWatch } from './asset-canvas-source-watch';
@@ -264,11 +264,7 @@ export class AssetCanvasImageService {
 
     let sourcePath: string | null;
     try {
-      sourcePath = await this.resolveAssetPath(
-        request.projectRoot,
-        asset.relativePath,
-        generatedFlaSvg,
-      );
+      sourcePath = await this.resolveAssetPath(request, asset.relativePath, generatedFlaSvg, watchEpoch);
     } catch (error) {
       const permissionCode = filesystemPermissionErrorCode(error);
       return this.failure(
@@ -369,14 +365,33 @@ export class AssetCanvasImageService {
   }
 
   private async resolveAssetPath(
-    projectRoot: string,
+    request: AssetCanvasImageReadRequest,
     relativePath: string,
     generatedFlaSvg: boolean,
+    watchEpoch: number | undefined,
   ): Promise<string | null> {
-    return resolveProjectAssetPath(projectRoot, relativePath, {
+    const sourceWatch = watchEpoch === this.watchEpoch ? this.sourceWatch : undefined;
+    const options = {
       preservePermissionErrors: true,
-      preserveMissingErrors: generatedFlaSvg,
-    });
+      preserveMissingErrors: generatedFlaSvg || Boolean(sourceWatch),
+    };
+    try {
+      return await resolveProjectAssetPath(request.projectRoot, relativePath, options);
+    } catch (error) {
+      if (!sourceWatch || !isMissingPathError(error)) throw error;
+      const watchPath = await resolveMissingProjectAssetWatchPath(request.projectRoot, relativePath);
+      if (watchPath && watchEpoch === this.watchEpoch) {
+        sourceWatch.track(watchPath, request);
+        // Close the gap between the failed realpath and attaching the watch.
+        // Even if the file has just appeared, only the normal resolver may read it.
+        return resolveProjectAssetPath(request.projectRoot, relativePath, {
+          ...options,
+          preserveMissingErrors: generatedFlaSvg,
+        });
+      }
+      if (generatedFlaSvg) throw error;
+      return null;
+    }
   }
 
   private requestAssetId(rawRequest: unknown): string {
