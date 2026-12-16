@@ -1,5 +1,6 @@
 import { applyResourceLibraryCharacterSync, previewResourceLibraryCharacterSync, type ResourceLibrarySyncContext } from '../../domain/services/ResourceLibraryCharacterSync';
 import { remapBorrowedRigAssets, resolveEffectiveRig } from '../../domain/selectors/layerCharacterAppearance';
+import type { ResourceLibraryResourceKind } from '../../shared/resource-library-api';
 import type { BorrowedRig } from '../../domain/models/character';
 import type { ExternalAppearanceApplyRequest, ExternalAppearanceApplyResponse, ExternalAppearanceImageRequest,
   ExternalAppearancePlanRequest, ExternalAppearancePlanResponse } from '../../shared/character-appearance-api';
@@ -144,7 +145,7 @@ interface SelectionSession {
   options: ProjectResourceImportOption[];
   appearanceImages?: ReadonlyMap<string, { preview: ImageAsset; original: ImageAsset }>;
   appearanceRigs?: ReadonlyMap<string, BorrowedRig>;
-  library?: { entryId: string; versionId: string; characterId: string; sync?: { installedCharacterId: string; previous: Project; context?: ResourceLibrarySyncContext } };
+  library?: { entryId: string; versionId: string; characterId: string; resource?: { kind: ResourceLibraryResourceKind; id: string }; sync?: { installedCharacterId: string; previous: Project; context?: ResourceLibrarySyncContext } };
 }
 
 interface PreflightSourceAsset {
@@ -264,7 +265,8 @@ export class ProjectResourceImportService {
 
     const options = buildProjectResourceImportCatalog(
       sourceProject, target.project, includeActions, includeWholeShots,
-    ).filter(item => !library?.sync || item.kind === 'character' && item.id === library.characterId);
+    ).filter(item => library?.resource ? item.kind === library.resource.kind && item.id === library.resource.id
+      : !library?.sync || item.kind === 'character' && item.id === library.characterId);
     this.pruneSelections();
     while (this.selections.size >= MAX_ACTIVE_SELECTIONS) {
       const oldest = this.selections.keys().next().value;
@@ -380,7 +382,7 @@ export class ProjectResourceImportService {
     session: SelectionSession,
     operation: ProjectResourceImportOperation,
   ): Promise<ProjectResourceImportContinuation | undefined> {
-    if (session.appearanceImages || session.library?.sync || this.now().getTime() - session.createdAt > SELECTION_TTL_MS) return;
+    if (session.appearanceImages || session.library?.sync || session.library?.resource || this.now().getTime() - session.createdAt > SELECTION_TTL_MS) return;
     const source = (await this.projectService.openReadOnly(session.sourceRoot)).project;
     if (!projectsEqual(source, session.sourceProject)) return;
     const tracked = this.getCurrentProjectSnapshot(operation.projectRoot);

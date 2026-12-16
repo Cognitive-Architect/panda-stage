@@ -18,6 +18,7 @@ export const ProjectResourceImportItemKindSchema = z.enum([
   'character',
   'animation',
   'image',
+  'audio',
   'shot-template',
   'whole-shot',
   'animation-segment',

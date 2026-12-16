@@ -3,8 +3,9 @@ import { randomUUID } from 'node:crypto';
 import { lstat, mkdir, realpath, rename } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
-import { ResourceLibraryEntrySchema as EntrySchema, ResourceLibraryVersionSchema as VersionSchema, type ResourceLibraryPurgePlanSchema } from '../../shared/resource-library-api';
-import { packResourceLibraryCharacter } from '../../domain/services/ResourceLibraryCharacterPackage';
+import { ResourceLibraryEntrySchema as EntrySchema, ResourceLibraryVersionSchema as VersionSchema, type ResourceLibraryPurgePlanSchema, type ResourceLibraryResourceKind } from '../../shared/resource-library-api';
+import { buildProjectResourceImportCatalog } from '../../domain/services/ProjectResourceImportPlanner';
+import { packLibraryResource } from '../../domain/services/ResourceLibraryCharacterPackage';
 import { ProjectFileNotFoundError, ProjectFileSystemService } from './ProjectFileSystemService';
 import { ProjectOperationCoordinator } from './ProjectOperationCoordinator';
 import type { ProjectService } from './ProjectService';
@@ -122,7 +123,12 @@ export class LocalResourceLibraryService {
   }
 
   async publishCharacter(input: { libraryDirectory: string; sourceProjectRoot: string; characterId: string;
-    entryId?: string; category?: string; tags?: readonly string[]; expectedProject?: Project }) {
+    entryId?: string; category?: string; tags?: readonly string[]; requestId?: string; expectedProject?: Project }) {
+    return this.publishResource({ ...input, resource: { kind: 'character', id: input.characterId } });
+  }
+
+  async publishResource(input: { libraryDirectory: string; sourceProjectRoot: string; resource: { kind: ResourceLibraryResourceKind; id: string };
+    entryId?: string; category?: string; tags?: readonly string[]; requestId?: string; expectedProject?: Project }) {
     const sourceRoot = await realpath(input.sourceProjectRoot);
     const parent = await realpath(input.libraryDirectory);
     if (isWithin(sourceRoot, parent)) throw new Error('资源库不能放在正在发布的项目目录内。');
@@ -130,22 +136,29 @@ export class LocalResourceLibraryService {
     return this.operations.runExclusive(root, () => this.projectService.withSavedSnapshot(sourceRoot, async document => {
       const project = document.project;
       if (input.expectedProject && JSON.stringify(project) !== JSON.stringify({ ...input.expectedProject, updatedAt: project.updatedAt })) {
-        throw new Error('请先保存当前工程，再发布角色。');
+        throw new Error('请先保存当前工程，再发布资源。');
       }
       const catalog = await this.read(root);
       const requested = input.entryId ? catalog.entries.find(entry => entry.id === input.entryId) :
-        catalog.entries.find(entry => entry.sourceProjectId === project.id && entry.definitionId === input.characterId);
+        catalog.entries.find(entry => entry.sourceProjectId === project.id && entry.definitionId === input.resource.id && entry.kind === input.resource.kind);
       if ((input.entryId && !requested) || (requested &&
-        (requested.sourceProjectId !== project.id || requested.definitionId !== input.characterId))) {
-        throw new Error('所选版本条目不属于当前项目中的角色。');
+        (requested.sourceProjectId !== project.id || requested.definitionId !== input.resource.id || requested.kind !== input.resource.kind))) {
+        throw new Error('所选版本条目不属于当前项目中的资源。');
+      }
+      if (input.requestId) {
+        const issued = catalog.entries.find(entry => entry.versions.some(version => version.requestId === input.requestId));
+        if (issued) {
+          if (issued.id !== requested?.id) throw new Error('发布请求编号已被其他资源使用。');
+          return { entry: issued, version: issued.versions.find(version => version.requestId === input.requestId)! };
+        }
       }
       if (requested?.retired) throw new Error('请先恢复已退役的条目，再发布新版本。');
-      const version = VersionSchema.parse({ id: this.createId(), publishedAt: this.now().toISOString() });
-      const snapshot = packResourceLibraryCharacter(project, input.characterId, version.id, version.publishedAt);
-      const entry = EntrySchema.parse({ id: requested?.id ?? this.createId(), kind: 'character',
-        name: requested?.name ?? snapshot.name, category: input.category ?? requested?.category ?? '角色',
+      const version = VersionSchema.parse({ id: this.createId(), publishedAt: this.now().toISOString(), ...(input.requestId ? { requestId: input.requestId } : {}) });
+      const snapshot = packLibraryResource(project, input.resource, version.id, version.publishedAt);
+      const entry = EntrySchema.parse({ id: requested?.id ?? this.createId(), kind: input.resource.kind,
+        name: requested?.name ?? snapshot.name, category: input.category ?? requested?.category ?? (input.resource.kind === 'character' ? '角色' : ''),
         tags: input.tags ?? requested?.tags ?? [], favorite: requested?.favorite ?? false,
-        sourceProjectId: project.id, definitionId: input.characterId, versions: [...requested?.versions ?? [], version],
+        sourceProjectId: project.id, definitionId: input.resource.id, versions: [...requested?.versions ?? [], version],
       });
       await this.rememberProject(entry.id, sourceRoot);
       const packages = path.join(root, PACKAGES_DIRECTORY);
@@ -262,7 +275,9 @@ export class LocalResourceLibraryService {
     const projectFile = await lstat(this.fileSystem.projectFilePath(projectRoot));
     if (!projectFile.isFile() || projectFile.isSymbolicLink()) throw new Error('不能打开被重定向的资源版本。');
     const snapshot = (await this.projectService.openReadOnly(projectRoot)).project;
-    if (snapshot.id !== version.id || !snapshot.characters.some(row => row.id === entry.definitionId))
+    if (snapshot.id !== version.id ||
+      !buildProjectResourceImportCatalog(snapshot, snapshot, false, entry.kind === 'whole-shot')
+        .some(row => row.kind === entry.kind && row.id === entry.definitionId && row.supported))
       throw new Error('资源版本内容与目录不匹配。');
     return { projectRoot, characterId: entry.definitionId, entry, version };
   }

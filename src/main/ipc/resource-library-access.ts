@@ -32,6 +32,11 @@ export async function runLibraryOperation(access: ResourceLibraryAccess, directo
       sourceProjectRoot: snapshot.projectRoot, expectedProject: snapshot.project });
     return { entry: published.entry };
   }
+  if (operation.kind === 'publish-resource') {
+    const published = await access.library.publishResource({ ...operation, libraryDirectory: directory,
+      sourceProjectRoot: snapshot.projectRoot, expectedProject: snapshot.project });
+    return { entry: published.entry };
+  }
   if (operation.kind === 'sync') {
     const character = snapshot.project.characters.find(item => item.id === operation.characterId);
     const link = character?.importProvenance?.library;
@@ -67,6 +72,7 @@ export async function runLibraryOperation(access: ResourceLibraryAccess, directo
   if (entry.retired) throw new Error('此条目已经退役，现有工程保留原版本。');
   const selection = await access.resources.selectSourceProject(
     { projectRoot: snapshot.projectRoot, project: snapshot.project, baseRevision: snapshot.revision, openInstanceId: scope.openInstanceId },
-    projectRoot, false, false, { entryId: entry.id, versionId: version.id, characterId });
+    projectRoot, false, entry.kind === 'whole-shot', { entryId: entry.id, versionId: version.id,
+      characterId, resource: { kind: entry.kind, id: entry.definitionId } });
   return { selection };
 }

@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { createPortal } from 'react-dom';
-import { AlertCircle, Film, Grid2X2, Image, List, SquarePlay, UserRound, X } from 'lucide-react';
+import { AlertCircle, Film, Grid2X2, Image, List, Music2, SquarePlay, UserRound, X } from 'lucide-react';
 import type {
   ProjectResourceImportOption,
   ProjectResourceImportPreviewResponse,
@@ -92,6 +92,9 @@ function optionTypeLabel(option: ProjectResourceImportOption): string {
     if (option.mode === 'composite') return '组合角色';
     return '单图角色';
   }
+  if (option.kind === 'whole-shot') return '完整镜头';
+  if (option.kind === 'universal-motion') return '通用动作';
+  if (option.kind === 'audio') return '声音';
   if (option.kind === 'animation-segment') return '动画片段';
   if (option.kind === 'motion-preset') return '运动预设';
   if (option.kind === 'action-recipe') return '表演配方';
@@ -126,7 +129,7 @@ function dependencyLabel(option: ProjectResourceImportOption): string {
 
 const resourceCategories = [
   ['all', '全部'], ['character', '角色'], ['animation', '元件与动画'],
-  ['performance', '预设与配方'], ['background', '背景'], ['prop', '道具'], ['shot-template', '镜头模板'],
+  ['performance', '预设与配方'], ['background', '背景'], ['prop', '道具'], ['audio', '声音'], ['shot-template', '镜头模板'],
 ] as const;
 type ResourceCategory = (typeof resourceCategories)[number][0];
 function inCategory(item: ProjectResourceImportOption, category: ResourceCategory): boolean {
@@ -134,17 +137,20 @@ function inCategory(item: ProjectResourceImportOption, category: ResourceCategor
   if (category === 'background' || category === 'prop') {
     return item.kind === 'image' && (category === 'background' ? item.usage === 'background' : item.usage !== 'background');
   }
-  if (category === 'performance') return item.kind === 'motion-preset' || item.kind === 'action-recipe';
+  if (category === 'performance') return item.kind === 'motion-preset' || item.kind === 'action-recipe' || item.kind === 'universal-motion';
   return item.kind === category || (category === 'animation' && item.kind === 'animation-segment');
 }
 
 function resourceIcon(item: ProjectResourceImportOption) {
   switch (item.kind) {
     case 'character': return UserRound;
+    case 'audio': return Music2;
     case 'animation':
     case 'animation-segment': return Film;
     case 'motion-preset':
     case 'action-recipe':
+    case 'universal-motion':
+    case 'whole-shot':
     case 'shot-template': return SquarePlay;
     default: return Image;
   }

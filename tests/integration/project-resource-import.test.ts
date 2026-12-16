@@ -433,6 +433,61 @@ describe('ProjectResourceImportService integration', () => {
     for (const id of images) await expect(readFile(path.join(copy.projectRoot, reopened.assets.find(asset => asset.id === id)!.relativePath))).resolves.toBeInstanceOf(Buffer);
   });
 
+  it('publishes native sound, artwork and Graphic resources through a shared catalog and deduplicates a retried publication', async () => {
+    const dir = await makeTempDir('panda-library-types-');
+    const { sourceRoot, sourceProject, graphicId, bgAssetId, propAssetId } = await createSourceFixture(dir);
+    const libraryDirectory = path.join(dir, 'catalog');
+    await mkdir(libraryDirectory);
+    const bytes = Buffer.alloc(44 + 8000 * 2);
+    bytes.write('RIFF', 0); bytes.writeUInt32LE(bytes.length - 8, 4); bytes.write('WAVEfmt ', 8);
+    bytes.writeUInt32LE(16, 16); bytes.writeUInt16LE(1, 20); bytes.writeUInt16LE(1, 22);
+    bytes.writeUInt32LE(8000, 24); bytes.writeUInt32LE(16000, 28); bytes.writeUInt16LE(2, 32);
+    bytes.writeUInt16LE(16, 34); bytes.write('data', 36); bytes.writeUInt32LE(bytes.length - 44, 40);
+    const audioId = randomUUID();
+    await writeFile(path.join(sourceRoot, 'assets', 'cue.wav'), bytes);
+    const source = ProjectSchema.parse({ ...sourceProject, assets: [...sourceProject.assets.map(asset =>
+      asset.id === bgAssetId || asset.id === propAssetId ? { ...asset, name: '同名图' } : asset), {
+      id: audioId, name: '提示音', kind: 'audio', durationMs: 1000, relativePath: 'assets/cue.wav',
+      mimeType: 'audio/wav', sha256: sha256(bytes),
+    }] });
+    const sourceFile = path.join(sourceRoot, 'project.json');
+    const original = JSON.stringify(source);
+    await writeFile(sourceFile, original);
+    const projects = new ProjectService();
+    const library = new LocalResourceLibraryService(projects);
+    const input = { libraryDirectory, sourceProjectRoot: sourceRoot };
+    const requestId = randomUUID();
+    const [sound, retry] = await Promise.all([1, 2].map(() => library.publishResource({
+      ...input, resource: { kind: 'audio', id: audioId }, requestId,
+    })));
+    expect(sound!.version.id).toBe(retry!.version.id);
+    expect(retry!.entry.versions).toHaveLength(1);
+    const graphic = await library.publishResource({ ...input, resource: { kind: 'animation', id: graphicId } });
+    const firstImage = await library.publishResource({ ...input, resource: { kind: 'image', id: bgAssetId } });
+    const secondImage = await library.publishResource({ ...input, resource: { kind: 'image', id: propAssetId } });
+    expect(firstImage.entry.id).not.toBe(secondImage.entry.id);
+    expect((await library.list(libraryDirectory)).map(entry => entry.kind)).toEqual(['audio', 'animation', 'image', 'image']);
+    const doc = await projects.createAt(dir, 'target', { name: '目标' });
+    let scope = { projectRoot: doc.projectRoot, project: doc.project, baseRevision: 0, openInstanceId: 44 };
+    const readSnapshot = () => ({ ...scope, revision: scope.baseRevision });
+    const importer = new ProjectResourceImportService({ projectService: projects, getCurrentProjectSnapshot: readSnapshot });
+    for (const { entry } of [sound!, graphic, firstImage, secondImage]) {
+      const result = await runLibraryOperation({ library, resources: importer, readSnapshot },
+        libraryDirectory, { kind: 'select', entryId: entry.id }, scope);
+      if (!result.selection?.ok || result.selection.status !== 'selected') throw new Error('No selected package.');
+      expect(result.selection.items).toMatchObject([{ id: entry.definitionId, kind: entry.kind }]);
+      expect(result.selection.items).toHaveLength(1);
+      const receipt = await importer.importResources({ ...scope, sourceToken: result.selection.sourceToken,
+        resources: [{ kind: entry.kind, id: entry.definitionId }] });
+      scope = { ...scope, project: receipt.project, baseRevision: receipt.savedRevision };
+    }
+    const opened = (await projects.openReadOnly(doc.projectRoot)).project;
+    expect(opened.assets.find(asset => asset.kind === 'audio')?.sha256).toBe(sha256(bytes));
+    expect(opened.assets.filter(asset => asset.name.startsWith('同名图'))).toHaveLength(2);
+    expect(opened.animations[0]).toMatchObject({ kind: 'fla-graphic', name: 'HeroGraphic' });
+    expect(await readFile(sourceFile, 'utf8')).toBe(original);
+  });
+
   it('syncs a following actor in place and keeps frozen and independent projects offline-safe', async () => {
     const dir = await makeTempDir('panda-library-follow-');
     const { sourceRoot, sourceProject, characterId, bgAssetId, propAssetId } = await createSourceFixture(dir);
@@ -1165,8 +1220,15 @@ describe('ProjectResourceImportService integration', () => {
     const scope = { projectRoot: targetRoot, project, baseRevision: 0, openInstanceId: 8 };
     const importer = new ProjectResourceImportService({ projectService,
       getCurrentProjectSnapshot: () => ({ project, revision: 0, openInstanceId: 8 }) });
-    const choice = await importer.selectSourceProject(scope, sourceRoot, true, true);
-    if (!choice.ok || choice.status !== 'selected') throw new Error('No formal source.');
+    const library = new LocalResourceLibraryService(projectService);
+    const catalog = path.join(dir, 'scene-library');
+    await mkdir(catalog);
+    const published = await library.publishResource({ libraryDirectory: catalog, sourceProjectRoot: sourceRoot,
+      resource: { kind: 'whole-shot', id: shotId } });
+    const selected = await runLibraryOperation({ library, resources: importer,
+      readSnapshot: () => ({ ...scope, revision: 0 }) }, catalog, { kind: 'select', entryId: published.entry.id }, scope);
+    const choice = selected.selection;
+    if (!choice?.ok || choice.status !== 'selected') throw new Error('No formal library source.');
     const input = { ...scope, sourceToken: choice.sourceToken, resources: [{ kind: 'whole-shot' as const, id: shotId }] };
     expect(importer.previewImport(input)).toMatchObject({ ok: true, wholeShotCount: 1, issues: [] });
     const receipt = await importer.importResources(input);

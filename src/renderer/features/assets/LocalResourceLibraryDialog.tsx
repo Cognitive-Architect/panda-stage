@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
 import { createPortal } from 'react-dom';
-import type { ResourceLibraryEntry, ResourceLibraryNativeRequest, ResourceLibraryNativeResponse } from '../../../shared/resource-library-api';
+import type { ResourceLibraryEntry, ResourceLibraryNativeRequest, ResourceLibraryNativeResponse, ResourceLibraryResourceKind } from '../../../shared/resource-library-api';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { setResourceLibraryCharacterMode } from '../../../domain/services/ResourceLibraryCharacterSync';
 import type { ResourceLibraryMode } from '../../../domain/models/importProvenance';
@@ -9,6 +9,13 @@ import { trapDialogTabKey } from '../../ui/dialogFocus';
 import type { ProjectResourceImportSessionState } from './ProjectResourceImportDialog';
 
 type Catalog = { libraryToken: string; directoryName: string; entries: ResourceLibraryEntry[] };
+
+const resourceNames: Record<ResourceLibraryResourceKind, string> = {
+  character: '角色', image: '图片', audio: '声音', animation: 'Graphic / 动画', 'whole-shot': '完整镜头',
+  'shot-template': '镜头模板', 'animation-segment': '动画片段', 'motion-preset': '运动预设',
+  'action-recipe': '表演配方', 'universal-motion': '通用动作',
+};
+type NamedResource = { id: string; name: string; kind: ResourceLibraryResourceKind };
 
 export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
   snapshot: EditorProjectSnapshot;
@@ -26,6 +33,8 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
   const [notice, setNotice] = useState('');
   const [favoriteOnly, setFavoriteOnly] = useState(false);
   const [characterId, setCharacterId] = useState(snapshot.project.characters[0]?.id ?? '');
+  const [resourceChoice, setResourceChoice] = useState('');
+  const [typeFilter, setTypeFilter] = useState('');
   const [publishTags, setPublishTags] = useState('');
   const [publishCategory, setPublishCategory] = useState('角色');
   const [editName, setEditName] = useState('');
@@ -34,6 +43,7 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
   const [syncResult, setSyncResult] = useState<Extract<ResourceLibraryNativeResponse, { status: 'sync-plan' }>['sync']>();
   const [syncSelection, setSyncSelection] = useState<ProjectResourceImportSessionState>();
   const [partChoices, setPartChoices] = useState<Record<string, string>>({});
+  const pendingPublication = useRef<{ key: string; id: string } | null>(null);
   const currentInstance = useRef(editorProjectStore.getProjectInstanceId()).current;
   const alive = useRef(false);
   const dialog = useRef<HTMLDivElement>(null);
@@ -41,9 +51,20 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
   const entry = catalog?.entries.find(item => item.id === selected);
   const installed = snapshot.project.characters.flatMap(character => character.importProvenance?.library
     ? [{ character, link: character.importProvenance.library }] : []);
+  const { project } = snapshot;
+  const typedSources: NamedResource[] = [
+    ...project.assets.filter(asset => asset.kind === 'audio' || asset.kind === 'image' &&
+      !asset.flaGraphicFrame && (asset.usage === 'background' || asset.usage === 'prop'))
+      .map(asset => ({ id: asset.id, name: asset.name, kind: asset.kind === 'audio' ? 'audio' as const : 'image' as const })),
+    ...([
+      ['animation', project.animations], ['whole-shot', project.shots], ['shot-template', project.shotTemplates],
+      ['animation-segment', project.animationSegments], ['motion-preset', project.userMotionPresets],
+      ['action-recipe', project.actionRecipes], ['universal-motion', project.universalMotions],
+    ] as const).flatMap(([kind, rows]) => (rows ?? []).map(({ id, name }) => ({ id, name, kind }))),
+  ];
   const query = search.normalize('NFKC').trim().toLowerCase();
   const entries = catalog?.entries.filter(item =>
-    (showRetired || !item.retired) && (!query || [item.name, item.category, ...item.tags].some(value => value.normalize('NFKC').toLowerCase().includes(query))) &&
+    (!typeFilter || item.kind === typeFilter) && (showRetired || !item.retired) && (!query || [item.name, item.category, ...item.tags].some(value => value.normalize('NFKC').toLowerCase().includes(query))) &&
     (!category || item.category === category) && (!tag || item.tags.includes(tag)) && (!favoriteOnly || item.favorite)) ?? [];
   const isCurrent = () => alive.current && editorProjectStore.getProjectInstanceId() === currentInstance &&
     editorProjectStore.getSnapshot()?.project.id === snapshot.project.id;
@@ -78,7 +99,8 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
     setSyncSelection(undefined);
     setError('');
     try {
-      const response = await api(build());
+      const request = build();
+      const response = await api(request);
       if (!isCurrent()) return;
       if (response.status === 'error') setError(response.message);
       if (response.status === 'catalog') {
@@ -89,6 +111,7 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
         setTag('');
       }
       if (response.status === 'entry') {
+        if (request.kind === 'publish-resource' || request.kind === 'publish') pendingPublication.current = null;
         const updated = response.entry;
         setCatalog(previous => previous ? {
           ...previous,
@@ -132,8 +155,31 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
   const publish = (event: FormEvent) => {
     event.preventDefault();
     if (!catalog || !characterId) return;
-    void operate(() => ({ kind: 'publish', libraryToken: catalog.libraryToken, scope: scope(), characterId,
-      category: publishCategory, tags: [...new Set(publishTags.split(/[、,，]/u).map(value => value.trim()).filter(Boolean))] }));
+    void operate(() => {
+      const context = scope();
+      const requestId = publicationId([catalog.libraryToken, context.baseRevision, characterId, publishCategory, publishTags]);
+      return { kind: 'publish', libraryToken: catalog.libraryToken, scope: context, characterId, requestId,
+        category: publishCategory, tags: [...new Set(publishTags.split(/[、,，]/u).map(value => value.trim()).filter(Boolean))] };
+    });
+  };
+
+  function publicationId(parts: Array<string | number>) {
+    const key = JSON.stringify(parts);
+    if (pendingPublication.current?.key !== key) pendingPublication.current = { key, id: crypto.randomUUID() };
+    return pendingPublication.current.id;
+  }
+
+  const publishResource = (event: FormEvent) => {
+    event.preventDefault();
+    if (!catalog) return;
+    const current = typedSources.find(item => `${item.kind}:${item.id}` === resourceChoice);
+    if (!current) return;
+    void operate(() => {
+      const context = scope();
+      const requestId = publicationId([catalog.libraryToken, context.baseRevision, current.kind, current.id]);
+      return { kind: 'publish-resource', libraryToken: catalog.libraryToken, scope: context,
+        resource: { kind: current.kind, id: current.id }, category: resourceNames[current.kind], requestId };
+    });
   };
 
   const changeMode = (characterId: string, entryId: string, versionId: string, mode: ResourceLibraryMode) => {
@@ -166,6 +212,11 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
           <Button disabled={busy} variant="secondary" onClick={choose}>{catalog ? '重新定位目录' : '选择资源库目录'}</Button>
           {catalog && <>
             <label>搜索<input type="search" value={search} onChange={event => setSearch(event.target.value)} /></label>
+            <label>类型<select value={typeFilter} onChange={event => setTypeFilter(event.target.value)}>
+              <option value="">全部类型</option>
+              {(Object.entries(resourceNames) as Array<[ResourceLibraryResourceKind, string]>).map(([kind, name]) =>
+                <option key={kind} value={kind}>{name}</option>)}
+            </select></label>
             <label>分类<select value={category} onChange={event => setCategory(event.target.value)}>
               <option value="">全部分类</option>
               {[...new Set(catalog.entries.map(item => item.category).filter(Boolean))].map(value => <option key={value}>{value}</option>)}
@@ -191,7 +242,7 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
                 setVersionId('');
                 setEditName(item.name);
               }}>{item.name}{item.retired ? '（已退役）' : ''}{item.favorite ? '（已收藏）' : ''}</Button>
-              {item.category ? <span> {item.category}</span> : null}
+              <span> {resourceNames[item.kind]}{item.category && item.category !== resourceNames[item.kind] ? ` · ${item.category}` : ''}</span>
             </li>)}
           </ul>
           {entries.length === 0 && <p>没有匹配的资源。</p>}
@@ -238,6 +289,18 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
               {snapshot.dirty && <p>请先保存当前工程，再发布角色。</p>}
             </form>
           </details>
+          {typedSources.length > 0 && <details className="animation-key-selection">
+            <summary>发布当前工程的其他资源</summary>
+            <form className="animation-curve-fields" onSubmit={publishResource}>
+              <label>源资源<select value={resourceChoice} disabled={busy} onChange={event => setResourceChoice(event.target.value)}>
+                <option value="">选择类型和资源</option>
+                {typedSources.map(item => <option key={`${item.kind}:${item.id}`} value={`${item.kind}:${item.id}`}>
+                  {resourceNames[item.kind]} · {item.name}
+                </option>)}
+              </select></label>
+              <Button type="submit" disabled={busy || !resourceChoice || snapshot.dirty}>发布所选资源</Button>
+            </form>
+          </details>}
         </>}
         {installed.length > 0 && <details className="animation-key-selection">
           <summary>已安装角色</summary>

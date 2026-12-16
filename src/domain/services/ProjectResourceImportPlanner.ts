@@ -52,7 +52,7 @@ import { buildShotFromTemplateSnapshot, rebindShotContentCharacterActions, remap
 export type ProjectResourceImportItemKind =
   | 'character'
   | 'animation'
-  | 'image'
+  | 'image' | 'audio'
   | 'shot-template'
   | 'whole-shot'
   | 'animation-segment'
@@ -904,6 +904,8 @@ function collectResourceClosure(
       collectAnimation(selection.id, '所选素材');
     } else if (selection.kind === 'image') {
       collectAsset(selection.id, 'image', '所选图片');
+    } else if (selection.kind === 'audio') {
+      collectAsset(selection.id, 'audio', '所选声音');
     } else if (selection.kind === 'shot-template') {
       collectShotTemplate(selection.id);
     } else if (selection.kind === 'whole-shot') {
@@ -1088,16 +1090,15 @@ export function buildProjectResourceImportCatalog(
   }
 
   for (const asset of sourceProject.assets) {
-    if (asset.kind !== 'image') continue;
-    // Internal FLA Graphic frame SVGs belong to their FlaGraphicDefinition, not standalone selection.
-    if (asset.flaGraphicFrame) continue;
-    if (asset.usage !== 'background' && asset.usage !== 'prop') continue;
+    if (asset.kind !== 'image' && asset.kind !== 'audio') continue;
+    // Internal FLA Graphic frames and other structured images stay with their owner.
+    if (asset.kind === 'image' && (asset.flaGraphicFrame || asset.usage !== 'background' && asset.usage !== 'prop')) continue;
     const unsupported = isAssetSupportedForCrossProjectImport(asset);
     items.push({
       id: asset.id,
-      kind: 'image',
+      kind: asset.kind,
       name: asset.name,
-      usage: asset.usage,
+      ...(asset.kind === 'image' ? { usage: asset.usage } : {}),
       dependencyAssetCount: 1,
       dependencyAnimationCount: 0,
       hasNameConflict: false,
@@ -1403,7 +1404,7 @@ export function collectEffectiveImportScope(
 
   const neededAssetIds = new Set<string>();
   for (const selection of selections) {
-    if (selection.kind === 'image') {
+    if (selection.kind === 'image' || selection.kind === 'audio') {
       neededAssetIds.add(selection.id);
     }
   }

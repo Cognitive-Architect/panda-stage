@@ -1,5 +1,6 @@
 import { ProjectSchema, type Project } from '../models/project';
-import { collectProjectResourceClosure } from './ProjectResourceImportPlanner';
+import type { ResourceLibraryResourceKind } from '../../shared/resource-library-api';
+import { buildProjectResourceImportCatalog, collectProjectResourceClosure } from './ProjectResourceImportPlanner';
 
 /** A version is a portable Project that the existing importer can consume offline. */
 export function packResourceLibraryCharacter(project: Project, characterId: string, versionId: string, timestamp: string): Project {
@@ -19,6 +20,34 @@ export function packResourceLibraryCharacter(project: Project, characterId: stri
     assets: closure.assets, animations: closure.animations, characters: [character],
     voiceProfiles: closure.voiceProfiles, subtitleStyles: [project.subtitleStyles[0]!], shots: [],
     ...(motions?.length ? { universalMotions: motions } : {}),
+    createdAt: timestamp, updatedAt: timestamp,
+  });
+}
+
+
+/** Existing editable cross-project closure, stored as a portable Project rather than flattened media. */
+export function packLibraryResource(project: Project, resource: { kind: ResourceLibraryResourceKind; id: string },
+  versionId: string, timestamp: string): Project {
+  if (resource.kind === 'character') return packResourceLibraryCharacter(project, resource.id, versionId, timestamp);
+  const item = buildProjectResourceImportCatalog(project, project, false, resource.kind === 'whole-shot')
+    .find(row => row.kind === resource.kind && row.id === resource.id);
+  if (!item || !item.supported) throw new Error(item?.reason ?? '找不到待发布的资源。');
+  const closure = collectProjectResourceClosure(project, [resource]);
+  if (closure.issues.length) throw new Error(closure.issues[0]);
+  const shots = project.shots.filter(shot => closure.wholeShotIds?.includes(shot.id));
+  const linkedScenes = new Set(shots.flatMap(shot => shot.sharedSceneLink ? [shot.sharedSceneLink.sharedSceneId] : []));
+  const subtitleStyles = [...new Map([project.subtitleStyles[0]!, ...closure.subtitleStyles].map(style => [style.id, style])).values()];
+  return ProjectSchema.parse({
+    schemaVersion: project.schemaVersion, id: versionId, name: item.name,
+    width: project.width, height: project.height, fps: project.fps, shots, subtitleStyles,
+    assets: closure.assets, animations: closure.animations, characters: closure.characters, voiceProfiles: closure.voiceProfiles,
+    shotTakes: project.shotTakes?.filter(row => closure.wholeShotIds?.includes(row.shotId)),
+    sharedScenes: project.sharedScenes?.filter(row => linkedScenes.has(row.id)),
+    shotTemplates: project.shotTemplates?.filter(row => closure.shotTemplateIds.includes(row.id)),
+    animationSegments: project.animationSegments?.filter(row => closure.animationSegmentIds?.includes(row.id)),
+    userMotionPresets: project.userMotionPresets?.filter(row => closure.motionPresetIds?.includes(row.id)),
+    actionRecipes: project.actionRecipes?.filter(row => closure.actionRecipeIds?.includes(row.id)),
+    universalMotions: project.universalMotions?.filter(row => closure.universalMotionIds?.includes(row.id)),
     createdAt: timestamp, updatedAt: timestamp,
   });
 }
