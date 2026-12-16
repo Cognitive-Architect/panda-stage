@@ -12,6 +12,7 @@ import { assertChannelTrustedSender } from './trusted-sender';
 import { createIpcRegistrar } from './registration';
 
 interface ProjectIpcHandlerDependencies {
+  seriesProduction?: import('../services/SeriesProductionService').SeriesProductionService;
   getMainWindow: () => BrowserWindow | null;
   projectService: ProjectService;
   selectProjectDirectory?: (
@@ -225,6 +226,21 @@ export function registerProjectIpcHandlers(
         return projectInvoke.saveCopy.response.parse({ ok: true, value });
       } catch (error) {
         return failure(error, request.parentDirectory, 'CREATE_FAILED');
+      }
+    },
+  );
+
+  ipc.handle(
+    projectInvoke.seriesProduction,
+    async (event, rawRequest: unknown) => {
+      assertChannelTrustedSender(event, dependencies.getMainWindow(), projectInvoke.seriesProduction.channel);
+      const action = SeriesBatchActionSchema.parse(rawRequest);
+      try {
+        if (!dependencies.seriesProduction) throw new Error('当前设备没有系列批量生产服务。');
+        return projectInvoke.seriesProduction.response.parse({ ok: true, value: await dependencies.seriesProduction.command(action) });
+      } catch (error) {
+        return projectInvoke.seriesProduction.response.parse({ ok: false,
+          message: (error instanceof Error ? error.message : String(error)).slice(0, 1200) });
       }
     },
   );

@@ -1,3 +1,4 @@
+import { SeriesBatchPanel } from './SeriesBatchPanel';
 import type { SeriesEpisodeOptions, SeriesTemplateOptions } from '../../domain/models/seriesTemplate';
 import { planSeriesTemplate } from '../../domain/services/SeriesTemplateService';
 import { NativeGraphicDrawingControls } from './NativeGraphicDrawingControls';
@@ -4321,7 +4322,7 @@ export function EditorShell(): React.JSX.Element {
               {seriesPlanMessage && <p role="status">{seriesPlanMessage}</p>}
             </>}
           </fieldset> : projectTemplateMode?.kind === 'from-template' && projectTemplateMode.summary.series?.kind === 'template'
-          ? <fieldset disabled={busy}>
+          ? <><fieldset disabled={busy}>
             <legend>从系列模板 v{projectTemplateMode.summary.series.spec.version} 创建新集</legend>
             {([['productionOrder', '制作顺序'], ['storyStart', '剧情起点'], ['storyEnd', '剧情终点']] as const).map(([key, label]) =>
               <label key={key}>{label}<input type="number" min={0} value={episodeInput[key]} onChange={event =>
@@ -4341,7 +4342,9 @@ export function EditorShell(): React.JSX.Element {
                 {projectTemplateMode.summary.seriesChoices?.find(row => row.slotId === slot.id)?.values.map(row =>
                   <option key={row.id} value={row.id}>{row.name}</option>)}
               </select></label>)}
-          </fieldset> : undefined}
+          </fieldset>
+          <SeriesBatchPanel template={projectTemplateMode.summary} directory={newProjectParentDirectory} defaults={episodeInput}
+            onOpen={root => { cancelNewProject(); void switchToProject(root); }} /></> : undefined}
         />
       ) : null}
       {exportQueueOpen && <ExportQueueDialog onClose={() => setExportQueueOpen(false)} />}

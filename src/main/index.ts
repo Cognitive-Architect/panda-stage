@@ -1,3 +1,4 @@
+import { SeriesProductionService } from './services/SeriesProductionService';
 import {
   app,
   dialog,
@@ -549,7 +550,10 @@ async function initialize(): Promise<void> {
       console.error('Post-save recovery coordination failed.', error);
     },
   });
+  const seriesProduction = new SeriesProductionService(path.join(app.getPath('userData'), 'series-production'), projectService,
+    root => !!autosaveService?.getProjectSnapshot(root));
   removeProjectIpcHandlers = registerProjectIpcHandlers({
+    seriesProduction,
     getMainWindow: () => mainWindow,
     projectService,
     selectProjectDirectory: (window) =>
@@ -1164,6 +1168,7 @@ async function initialize(): Promise<void> {
       thumbnailGenerator,
       libraryAudioProbe: ffmpegAdapter,
       seriesTemplates: { projects: projectService, snapshot: preparationOptions.getCurrentProjectSnapshot },
+      seriesProduction,
       readLiveSeriesSnapshot: projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null,
       flaInspection: createDesktopFlaInspectionJobs(flaImportService, flaSnapshotSession, flaPartPreviewService,
         flaFrameSequenceService ? {

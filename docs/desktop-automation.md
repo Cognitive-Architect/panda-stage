@@ -397,3 +397,7 @@ Use `recipe.ensemble.save` for a reusable role-slot recipe and `recipe.ensemble.
 ### 系列模板
 
 `series.template` 用 `preview` 核对保留内容、依赖和待绑定槽位，用 `save` 写入新的带版本模板文件夹；不会写回试播集。同一系列各版本沿用 `seriesId` / `templateId`，每次新版本使用新的 `versionId`。`inspect` 列出模板来源、版本和该版本的槽位选项。先用 `episode.preview` 检查绑定，再用 `episode.create` 创建独立工程。制作顺序独立于剧情起止；分集保存剧情依据、上集身份及跟随／冻结／独立使用策略。旧项目和无版本旧模板沿用原流程。
+
+### 批量分集生产
+
+`series.production` 的 `submit` 一次提交模板所在目录、输出父目录、批次 UUID 及独立分集脚本。每集指定自己的 `episodeId`、`operationId`、模板版本、制作顺序、剧情范围和槽位绑定。其余分集不因某一集有缺项而停止。 `status` 可再打开已有工程；`recover` 只重查没有结算的分集。已生成分集的 `continue` 按已保存版本和原剧本来源，传精确 `update.scope` 与新的操作 UUID；已保存的人工镜头编辑不被重建。这些是 Panda Stage 自己可重开、可单独出片的真实工程，不是复制到同一工程的五组镜头。

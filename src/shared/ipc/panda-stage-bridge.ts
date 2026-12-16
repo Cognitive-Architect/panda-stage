@@ -65,6 +65,7 @@ export interface PandaStageBridge {
     saveTemplate: ContractInvoke<typeof projectInvoke.saveTemplate>;
     saveCopy: ContractInvoke<typeof projectInvoke.saveCopy>;
     inspectTemplate: ContractInvoke<typeof projectInvoke.inspectTemplate>;
+    seriesProduction: ContractInvoke<typeof projectInvoke.seriesProduction>;
   };
   readonly assets: {
     createGenesisActor: ContractInvoke<typeof assetsInvoke.createGenesisActor>;

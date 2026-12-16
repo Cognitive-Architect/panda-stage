@@ -303,6 +303,7 @@ export async function startDesktopAutomation(options: {
   idleRenderer?: import('../services/IdleRenderService').IdleRenderService;
   cliLauncherFile?: string;
   thumbnailGenerator?: ThumbnailGenerator;
+  seriesProduction?: import('../services/SeriesProductionService').SeriesProductionService;
   seriesTemplates?: { projects: import('../services/ProjectService').ProjectService;
     snapshot: import('../services/ExportPreparationService').ExportPreparationServiceOptions['getCurrentProjectSnapshot'] };
   libraryAudioProbe?: AudioMetadataProbe;
@@ -1639,6 +1640,16 @@ export async function startDesktopAutomation(options: {
         if (!frames) reply(failure('UNAVAILABLE', 'Formal frame observation is unavailable.'));
         else authorizeProject(readyWindow, command.session, command.expectedRevision, root =>
           options.exportJobs?.has(command.jobId) ? failure('INVALID_REQUEST', 'This jobId belongs to another command.') : frames.request(command, root));
+        return;
+      }
+      if (command.name === 'series.production') {
+        if (!options.seriesProduction) { reply(failure('UNAVAILABLE', 'Series production is unavailable.')); return; }
+        if (command.sessionId !== sessionId) { reply(failure('STALE_SESSION', 'Read the current desktop session.')); return; }
+        void options.seriesProduction.command(command.action).then(data => {
+          if (!socket.destroyed) reply({ ok: true, data });
+        }, error => {
+          if (!socket.destroyed) reply(failure('COMMAND_FAILED', (error instanceof Error ? error.message : String(error)).slice(0, 1200)));
+        });
         return;
       }
       if (command.name === 'series.template') {

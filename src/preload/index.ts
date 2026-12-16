@@ -101,6 +101,7 @@ const pandaStageApi = {
     confirmSwitch: invokeContract(projectInvoke.confirmSwitch),
     create: invokeContract(projectInvoke.create),
     createAt: invokeContract(projectInvoke.createAt),
+    seriesProduction: invokeContract(projectInvoke.seriesProduction),
     open: invokeContract(projectInvoke.open),
     save: invokeContract(projectInvoke.save),
     saveTracked: invokeContract(projectInvoke.save),

@@ -55,6 +55,7 @@ const AudioOverride = z.object({
   sourceEndMs: Ms.optional(),
   speakerKey: z.string().max(300).optional(),
 }).strict();
+export const AudioOverrideForSeriesSchema = z.record(RowIndex, AudioOverride);
 const DraftRow = z.object({
   sourceLineNumber: z.number().int().positive(),
   logicalOrdinal: z.number().int().positive().optional(),
