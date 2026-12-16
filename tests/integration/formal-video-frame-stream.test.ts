@@ -189,7 +189,11 @@ it('resumes accepted pixels after a failed formal video, redraws a damaged entry
       sha256: createHash('sha256').update(item.bytes!).digest('hex'),
     }));
     const cache = path.join(root, 'private');
-    const adapter = new FFmpegAdapter({ ffmpegPath, ffprobePath });
+    const adapter = new FFmpegAdapter({
+      ffmpegPath: path.isAbsolute(ffmpegPath) ? ffmpegPath :
+        (await run('which', [ffmpegPath], { timeout: 5000 })).stdout.trim(),
+      ffprobePath,
+    });
     const fs = new FileSystemService(path.join(root, 'work'), {
       inspectWindowsVolume: async () => ({ driveType: 'Fixed', fileSystem: 'NTFS' }),
     });
@@ -241,6 +245,32 @@ it('resumes accepted pixels after a failed formal video, redraws a damaged entry
       await run(ffmpegPath, ['-v', 'error', '-i', file, '-map', '0:v:0', '-map', '0:a:0', '-f', 'framemd5', '-'], { timeout: 5000 })
     ).stdout;
     expect(await decoded(resumed)).toEqual(await decoded(baseline));
+
+    // Real software encoder succeeds, but no user output is published when
+    // the mux fails. The next service restores the independently encoded track
+    // and mixes normally, rather than trusting a partial container.
+    const originalMux = adapter.muxAudioMix.bind(adapter);
+    adapter.muxAudioMix = async () => { throw new Error('Simulated mux interruption'); };
+    const muxFailed = path.join(root, 'mux-failed.mp4');
+    await expect(makeService(undefined, 'driver-c').startFormalExport(input(muxFailed, 5), async () => {}).completion)
+      .rejects.toThrow('Simulated mux interruption');
+    await expect(readFile(muxFailed)).rejects.toMatchObject({ code: 'ENOENT' });
+    adapter.muxAudioMix = originalMux;
+    captures = [];
+    const trackResume = path.join(root, 'track-resumed.mp4');
+    const withTrack = await makeService(undefined, 'driver-c').startFormalExport(input(trackResume, 6), async () => {}).completion;
+    expect(withTrack).toMatchObject({ render: { reusedEncodedVideo: true, totalBytes: 0 } });
+    expect(captures).toEqual([]);
+    expect(await decoded(trackResume)).toEqual(await decoded(baseline));
+
+    const track = path.join(checkpointDirectory, 'silent.track');
+    const trackBytes = await readFile(track);
+    trackBytes[trackBytes.length >> 1] = trackBytes[trackBytes.length >> 1]! ^ 0xff;
+    await writeFile(track, trackBytes);
+    const afterDamage = path.join(root, 'after-damage.mp4');
+    const recovered = await makeService(undefined, 'driver-c').startFormalExport(input(afterDamage, 7), async () => {}).completion;
+    expect(recovered.render).not.toHaveProperty('reusedEncodedVideo');
+    expect(await decoded(afterDamage)).toEqual(await decoded(baseline));
   } finally {
     await rm(root, { recursive: true, force: true });
   }

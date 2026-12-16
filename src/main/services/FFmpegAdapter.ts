@@ -314,6 +314,16 @@ export class FFmpegAdapter {
     };
   }
 
+  async getResumeEncoderIdentity(): Promise<string | undefined> {
+    // Limit disk reuse to a concrete installed executable, never an
+    // ambiguous PATH lookup. File replacement selects a fresh checkpoint.
+    if (!path.isAbsolute(this.ffmpegPath)) return undefined;
+    const executable = await stat(this.ffmpegPath, { bigint: true }).catch(() => undefined);
+    if (!executable?.isFile()) return undefined;
+    return JSON.stringify(['software-encoder-v1', this.ffmpegPath, executable.dev.toString(),
+      executable.ino.toString(), executable.size.toString(), executable.mtimeNs.toString(), executable.ctimeNs.toString()]);
+  }
+
   async getVersion(signal?: AbortSignal): Promise<string> {
     const args = ['-version'];
     const result = await this.runProcess(this.ffmpegPath, args, { signal });

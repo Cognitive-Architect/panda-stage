@@ -7,6 +7,7 @@ import type { Project } from '../../domain/models';
 import { MAX_RAW_EXPORT_FRAME_BYTES } from '../../shared/export-types';
 import type { FrozenExportInput } from './ExportPreparationService';
 import { isFrozenStill } from './export-still-shot';
+import { EncodedExportCheckpoint } from './export-encoded-checkpoint';
 
 const digest = (bytes: Uint8Array | string) => createHash('sha256').update(bytes).digest();
 const compress = promisify(deflateRaw);
@@ -116,6 +117,11 @@ export class ExportFrameCheckpoint {
       checkpoint.bytes += info.size;
     }
     return checkpoint;
+  }
+
+  encodedVideo(encoderIdentity: string): EncodedExportCheckpoint {
+    const identity = digest(JSON.stringify(['silent-track-1', this.attemptIdentity, encoderIdentity])).toString('hex');
+    return new EncodedExportCheckpoint(this.directory, identity);
   }
 
   private name(index: number): string | undefined {

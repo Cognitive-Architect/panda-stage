@@ -102,6 +102,7 @@ export interface FullProbeMediaAdapter {
     outputPath: string; fps: number; frameCount: number; quality?: 'standard' | 'high' | 'compact'; webmAlpha?: true; videoBitrateKbps?: number;
   }, input: Readable, signal?: AbortSignal): Promise<void>;
   encodeRawVideoStream?: FFmpegAdapter['encodeRawVideoStream'];
+  getResumeEncoderIdentity?: FFmpegAdapter['getResumeEncoderIdentity'];
   probeRawH264Encoder?: FFmpegAdapter['probeRawH264Encoder'];
   ensureWebmAlpha?(workDirectory: string, signal?: AbortSignal): Promise<void>;
   verifyWebmAlphaDecode?(filePath: string, signal?: AbortSignal): Promise<string>;
@@ -149,6 +150,7 @@ interface FrameExportMetrics {
   peakPendingWrites: number;
   reusedVisualFrames?: number;
   resumedFrames?: number;
+  reusedEncodedVideo?: boolean;
   timing?: {
     loadMs: number; mediaSupplyMs: number; renderRoundTripMs: number;
     sinkBackpressureMs: number; finalDrainMs: number;
@@ -1408,24 +1410,7 @@ export class ExportService {
       if (h264Encoder) record.diagnostics = [...(record.diagnostics ?? []), '本次已通过设备试编码：' + h264Encoder];
       if (hardwarePreference && useRawVideo && 'format' in settings && settings.format === 'mp4') mark('hardwarePreflightMs');
       this.throwIfCancelled(active);
-      if (useRawVideo || (exportScope && !gif && adapter.encodePngStream)) {
-        const inlet = new PassThrough({ highWaterMark: 64 * 1024 });
-        pipe = inlet;
-        inlet.on('error', () => {});
-        const encodeRequest = {
-          outputPath: silentVideoPath, fps: settings.fps, frameCount: record.totalFrames,
-          quality, videoBitrateKbps,
-        };
-        if (useRawVideo) rgbaAttemptId = randomUUID();
-        const encoding = useRawVideo
-          ? adapter.encodeRawVideoStream!({ ...encodeRequest, width: settings.width, height: settings.height,
-              ...(h264Encoder ? { h264Encoder } : {}) }, inlet, active.controller.signal)
-          : adapter.encodePngStream!({ ...encodeRequest, ...(webmAlpha ? { webmAlpha: true } : {}) }, inlet, active.controller.signal);
-        pipeCompletion = encoding.catch(error => {
-          pipeError = error;
-          inlet.destroy(error instanceof Error ? error : new Error(String(error)));
-        });
-      }
+      if (useRawVideo) rgbaAttemptId = randomUUID();
 
       const renderDirectory = jobDirectory;
       const solidClear = 'transparent' in settings && !settings.transparent && !settings.background;
@@ -1446,6 +1431,45 @@ export class ExportService {
           : undefined;
       };
       let checkpoint = await openCheckpoint();
+      let renderPathStable = true;
+      const encoderIdentity = audioMixPlan && checkpoint && !h264Encoder && !webmAlpha
+        ? await adapter.getResumeEncoderIdentity?.().catch(() => undefined)
+        : undefined;
+      const getEncodedCheckpoint = () => encoderIdentity && renderPathStable
+        ? checkpoint?.encodedVideo(encoderIdentity) : undefined;
+      const signal = active.controller.signal;
+      let restoredVideo = false;
+      if (await getEncodedCheckpoint()?.restore(silentVideoPath, signal)) {
+        try {
+          const silentProbe = await adapter.probeVideo(silentVideoPath, signal);
+          this.assertFormalProbeMatches(silentProbe, settings, record.totalFrames, null);
+          restoredVideo = true;
+          record.completedFrames = record.totalFrames;
+          record.diagnostics = [...(record.diagnostics ?? []), '已验证并复用独立成片画轨；按当前冻结音频重新混音。'];
+          mark('restoreEncodedVideoMs');
+        } catch {
+          await this.fileSystem.cleanupFinalOutputStaging(silentVideoPath);
+        }
+      }
+      this.throwIfCancelled(active);
+      if (!restoredVideo && (useRawVideo || (exportScope && !gif && adapter.encodePngStream))) {
+        const inlet = new PassThrough({ highWaterMark: 64 * 1024 });
+        pipe = inlet;
+        inlet.on('error', () => {});
+        const encodeRequest = {
+          outputPath: silentVideoPath, fps: settings.fps, frameCount: record.totalFrames,
+          quality, videoBitrateKbps,
+        };
+        const encoding = useRawVideo
+          ? adapter.encodeRawVideoStream!({ ...encodeRequest, width: settings.width, height: settings.height,
+              ...(h264Encoder ? { h264Encoder } : {}) }, inlet, active.controller.signal)
+          : adapter.encodePngStream!({ ...encodeRequest, ...(webmAlpha ? { webmAlpha: true } : {}) }, inlet, active.controller.signal);
+        pipeCompletion = encoding.catch(error => {
+          pipeError = error;
+          inlet.destroy(error instanceof Error ? error : new Error(String(error)));
+        });
+      }
+
 
       // Only yield between completed frame requests, never while Chromium
       // owns an in-flight readback. Give the resumed export a bounded share of
@@ -1467,6 +1491,7 @@ export class ExportService {
           delete active.frameRendererReleased;
           await this.renderer.prepareJob?.('formal');
           rendererPrepared = true;
+          renderPathStable &&= checkpointPath === this.renderer.visualCacheIdentity;
           this.throwIfCancelled(active);
           framesInTurn = 0;
           lastTurnStarted = performance.now();
@@ -1517,56 +1542,65 @@ export class ExportService {
       );
       let render: FrameExportMetrics;
       let silentHardwareProbe: VideoProbeResult | undefined;
-      try {
-        render = await renderAttempt();
-        mark('renderAndStreamMs');
-        this.throwIfCancelled(active);
-        record.phase = 'encoding';
-        this.emit(record);
-        if (pipe) {
-          pipe.end();
-          await pipeCompletion;
-          if (pipeError) throw pipeError;
-          if (h264Encoder) {
-            const hardwareProbe = await adapter.probeVideo(silentVideoPath, active.controller.signal);
-            this.assertFormalProbeMatches(hardwareProbe, settings, record.totalFrames, null);
-            silentHardwareProbe = hardwareProbe;
-            mark('hardwareVerificationMs');
-          }
-        }
-      } catch (error) {
-        if ((!rgbaAttemptId && !pipeError) || videoSupply || active.controller.signal.aborted) throw error;
-        // Never mix frame representations. No formal output has been committed.
-        // Stop the encoder and discard its staging before retrying frozen content.
-        pipe?.destroy(error instanceof Error ? error : new Error(String(error)));
-        await pipeCompletion;
-        await this.fileSystem.cleanupFinalOutputStaging(silentVideoPath);
-        await assertOutputTargetUnchanged();
-        this.throwIfCancelled(active);
-        const rawFailed = rgbaAttemptId !== undefined;
-        if (rawFailed) {
-          // Old renderer replies cannot be accepted under the next attempt.
-          this.renderer.releaseJob?.(active.jobId);
-          rendererPrepared = false;
-          await this.renderer.prepareJob?.('formal');
-          rendererPrepared = true;
+      if (restoredVideo) {
+        const memory = process.memoryUsage();
+        render = { reusedEncodedVideo: true, peakPendingWrites: 0, totalBytes: 0, elapsedMs: 0, memory: {
+          heapUsedStart: memory.heapUsed, heapUsedPeak: memory.heapUsed, heapUsedEnd: memory.heapUsed,
+          rssStart: memory.rss, rssPeak: memory.rss, rssEnd: memory.rss,
+        } };
+      } else {
+        try {
+          render = await renderAttempt();
+          mark('renderAndStreamMs');
           this.throwIfCancelled(active);
+          record.phase = 'encoding';
+          this.emit(record);
+          if (pipe) {
+            pipe.end();
+            await pipeCompletion;
+            if (pipeError) throw pipeError;
+            if (h264Encoder) {
+              const hardwareProbe = await adapter.probeVideo(silentVideoPath, active.controller.signal);
+              this.assertFormalProbeMatches(hardwareProbe, settings, record.totalFrames, null);
+              silentHardwareProbe = hardwareProbe;
+              mark('hardwareVerificationMs');
+            }
+          }
+        } catch (error) {
+          if ((!rgbaAttemptId && !pipeError) || videoSupply || active.controller.signal.aborted) throw error;
+          // Never mix frame representations. No formal output has been committed.
+          // Stop the encoder and discard its staging before retrying frozen content.
+          pipe?.destroy(error instanceof Error ? error : new Error(String(error)));
+          await pipeCompletion;
+          await this.fileSystem.cleanupFinalOutputStaging(silentVideoPath);
+          await assertOutputTargetUnchanged();
+          this.throwIfCancelled(active);
+          const rawFailed = rgbaAttemptId !== undefined;
+          if (rawFailed) {
+            // Old renderer replies cannot be accepted under the next attempt.
+            this.renderer.releaseJob?.(active.jobId);
+            rendererPrepared = false;
+            await this.renderer.prepareJob?.('formal');
+            rendererPrepared = true;
+            this.throwIfCancelled(active);
+          }
+          rgbaAttemptId = undefined;
+          visualReuse = createVisualReuse();
+          checkpoint = await openCheckpoint();
+          renderPathStable = true;
+          pipe = undefined;
+          pipeCompletion = undefined;
+          record.completedFrames = 0;
+          mark('rejectedAttemptAndCleanupMs');
+          record.deliveryWarnings = [...(record.deliveryWarnings ?? []), h264Encoder
+            ? '硬件 H.264 尝试失败，已按同一冻结输入重新用软件编码。' : rawFailed
+            ? 'RGBA 视频流不可用，已重新用兼容 PNG 帧序列输出。'
+            : '流式编码不可用，已重新用兼容帧序列输出。'];
+          render = await renderAttempt();
+          mark('renderAndStreamMs');
+          record.phase = 'encoding';
+          this.emit(record);
         }
-        rgbaAttemptId = undefined;
-        visualReuse = createVisualReuse();
-        checkpoint = await openCheckpoint();
-        pipe = undefined;
-        pipeCompletion = undefined;
-        record.completedFrames = 0;
-        mark('rejectedAttemptAndCleanupMs');
-        record.deliveryWarnings = [...(record.deliveryWarnings ?? []), h264Encoder
-          ? '硬件 H.264 尝试失败，已按同一冻结输入重新用软件编码。' : rawFailed
-          ? 'RGBA 视频流不可用，已重新用兼容 PNG 帧序列输出。'
-          : '流式编码不可用，已重新用兼容帧序列输出。'];
-        render = await renderAttempt();
-        mark('renderAndStreamMs');
-        record.phase = 'encoding';
-        this.emit(record);
       }
       // No remaining branch can restart capture. A short observation can
       // now lease the same renderer while the independent media work settles.
@@ -1574,7 +1608,7 @@ export class ExportService {
       rendererPrepared = false;
       active.frameRendererReleased = true;
       this.notifyRendererAvailable();
-      if (!pipe) {
+      if (!restoredVideo && !pipe) {
         await adapter.encodePngSequence(
           { framesDirectory: jobDirectory, outputPath: silentVideoPath, fps: settings.fps,
             ...(gif ? { gifLoop: gif.loop } : {}),
@@ -1585,7 +1619,11 @@ export class ExportService {
       }
       this.throwIfCancelled(active);
 
-      mark(pipe ? 'encoderTailMs' : 'encodeMs');
+      if (!restoredVideo) {
+        mark(pipe ? 'encoderTailMs' : 'encodeMs');
+        await getEncodedCheckpoint()?.retain(silentVideoPath, signal);
+        this.throwIfCancelled(active);
+      }
       if (audioMixPlan) {
         record.phase = 'muxing';
         this.emit(record);
