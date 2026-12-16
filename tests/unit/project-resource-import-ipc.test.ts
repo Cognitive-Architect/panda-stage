@@ -33,7 +33,7 @@ describe('registerProjectResourceImportIpcHandlers security', () => {
       projectResourceImportService: service,
       selectSourceProjectDirectory: vi.fn(),
       resourceLibrary: {
-        library: { list: browse } as never, resources: service, readSnapshot: vi.fn(),
+        library: { list: browse, rememberDirectory: vi.fn().mockResolvedValue(undefined), knownDirectory: vi.fn().mockResolvedValue(null) } as never, resources: service, readSnapshot: vi.fn(),
         chooseDirectory: vi.fn().mockResolvedValue('/native-selected-assets'),
       },
     });

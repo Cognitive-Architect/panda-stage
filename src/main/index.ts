@@ -745,8 +745,9 @@ async function initialize(): Promise<void> {
     pathService,
   });
   const resourceLibrary: ResourceLibraryAccess = {
-    library: new LocalResourceLibraryService(projectService),
+    library: new LocalResourceLibraryService(projectService, undefined, undefined, undefined, app.getPath('userData')),
     resources: projectResourceImportService,
+    readLibraryProject: async root => (await assetProjectService.openReadOnly(root)).project,
     readSnapshot: root => autosaveService?.getProjectSnapshot(root) ?? null,
   };
   removeProjectResourceImportIpcHandlers =

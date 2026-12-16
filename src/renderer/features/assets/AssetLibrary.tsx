@@ -331,6 +331,25 @@ export function AssetLibrary({
   const [flaInspection, setFlaInspection] =
     useState<FlaInspectionOperation | null>(null);
   const [localLibraryOpen, setLocalLibraryOpen] = useState(false);
+  const [libraryUpdates, setLibraryUpdates] = useState<number>(0);
+  useEffect(() => {
+    let alive = true;
+    const current = editorProjectStore.getSnapshot();
+    const api = window.pandaStage?.projectResourceImport?.library;
+    const followers = current?.project.characters.flatMap(character => {
+      const link = character.importProvenance?.library;
+      return link?.mode === 'follow' ? [link] : [];
+    }) ?? [];
+    setLibraryUpdates(0);
+    if (api && followers.length) void api({ kind: 'resume' }).then(result => {
+      if (!alive || result.status !== 'catalog') return;
+      setLibraryUpdates(followers.filter(link => {
+        const entry = result.entries.find(item => item.id === link.entryId);
+        return entry && !entry.retired && entry.versions.some(version => version.id === link.versionId) && entry.versions.at(-1)?.id !== link.versionId;
+      }).length);
+    }).catch(() => undefined);
+    return () => { alive = false; };
+  }, [liveSnapshot?.project.id, liveSnapshot?.projectRoot]);
   const lastLocalLibraryRequest = useRef(localResourceLibraryRequestToken ?? 0);
   useEffect(() => {
     if (localResourceLibraryRequestToken === undefined || localResourceLibraryRequestToken === lastLocalLibraryRequest.current) return;
@@ -1856,6 +1875,8 @@ export function AssetLibrary({
           }}
         />
       ) : null}
+      {snapshot && !localLibraryOpen && view === 'browser' && libraryUpdates > 0 && <Button variant="secondary"
+        onClick={() => setLocalLibraryOpen(true)}>资源库：{libraryUpdates} 个角色有新版</Button>}
       {snapshot && localLibraryOpen ? <LocalResourceLibraryDialog key={snapshot.project.id} snapshot={snapshot}
         onClose={() => setLocalLibraryOpen(false)}
         onSelect={(session) => { setLocalLibraryOpen(false); setCrossProjectImportSession(session); }}

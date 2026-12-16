@@ -17,6 +17,7 @@ it('chooses a directory, publishes explicitly, and hands the selected version to
     favorite: false, sourceProjectId: IDS.project, definitionId: IDS.character,
     versions: [{ id: version, publishedAt: '2026-12-16T15:15:00.000Z' }] };
   const submit = vi.fn<(request: ResourceLibraryNativeRequest) => Promise<ResourceLibraryNativeResponse>>(async request => {
+    if (request.kind === 'resume') return { status: 'cancelled' };
     if (request.kind === 'choose') return { status: 'catalog', directoryName: 'Library', libraryToken: token, entries: [] };
     if (request.kind === 'publish') return { status: 'entry', entry };
     if (request.kind === 'select') return { status: 'source', selection: { ok: true, status: 'selected',
@@ -33,7 +34,8 @@ it('chooses a directory, publishes explicitly, and hands the selected version to
   try {
     await act(async () => root.render(createElement(LocalResourceLibraryDialog, { snapshot, onClose: vi.fn(), onSelect })));
     await act(async () => button('选择资源库目录').click());
-    expect(submit).toHaveBeenCalledExactlyOnceWith({ kind: 'choose' });
+    expect(submit).toHaveBeenNthCalledWith(1, { kind: 'resume' });
+    expect(submit).toHaveBeenNthCalledWith(2, { kind: 'choose' });
     expect(editorProjectStore.getSnapshot()).toBe(snapshot);
     await act(async () => button('发布新版本').click());
     expect(submit).toHaveBeenLastCalledWith(expect.objectContaining({ kind: 'publish', libraryToken: token,

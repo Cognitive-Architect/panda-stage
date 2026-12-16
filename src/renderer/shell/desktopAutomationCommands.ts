@@ -1,3 +1,4 @@
+import { setResourceLibraryCharacterMode } from '../../domain/services/ResourceLibraryCharacterSync';
 import { shotApproval } from '../../domain/services/ShotFinalService';
 import { listShotTakes } from '../../domain/services/ShotTakeService';
 import { DirectorUnitBudgetError, planDesktopDirectorUnit } from './desktopAutomationDirectorUnit';
@@ -887,6 +888,13 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       }, '桌面自动化批量编辑');
       return outcome(current.revision, { command: command.name, steps,
         ...(references.size > 0 ? { references: Object.fromEntries(references) } : {}) });
+    }
+    if (command.name === 'character.library.mode') {
+      const change = editorProjectStore.editProjectWithResult(project => ({
+        project: setResourceLibraryCharacterMode(project, command.characterId, command.entryId, command.expectedVersionId, command.mode),
+        value: { characterId: command.characterId, mode: command.mode },
+      }), '设置角色与资源库的关联');
+      return outcome(current.revision, { command: command.name, ...change.value });
     }
     if (command.name === 'recipe.preview') {
       const change = editProject(current.project, { ...command, name: 'recipe.apply' });

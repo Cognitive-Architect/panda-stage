@@ -1,9 +1,9 @@
 import type { Project } from '../../domain/models/project';
 import { randomUUID } from 'node:crypto';
-import { lstat, mkdir, realpath } from 'node:fs/promises';
+import { lstat, mkdir, realpath, rename } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
-import { ResourceLibraryEntrySchema as EntrySchema, ResourceLibraryVersionSchema as VersionSchema } from '../../shared/resource-library-api';
+import { ResourceLibraryEntrySchema as EntrySchema, ResourceLibraryVersionSchema as VersionSchema, type ResourceLibraryPurgePlanSchema } from '../../shared/resource-library-api';
 import { packResourceLibraryCharacter } from '../../domain/services/ResourceLibraryCharacterPackage';
 import { ProjectFileNotFoundError, ProjectFileSystemService } from './ProjectFileSystemService';
 import { ProjectOperationCoordinator } from './ProjectOperationCoordinator';
@@ -14,6 +14,8 @@ const CatalogSchema = z.strictObject({ format: z.literal('panda-resource-library
     new Set(catalog.entries.flatMap(entry => entry.versions.map(version => version.id))).size ===
     catalog.entries.reduce((sum, entry) => sum + entry.versions.length, 0));
 type Entry = z.infer<typeof EntrySchema>;
+type PurgePlan = z.infer<typeof ResourceLibraryPurgePlanSchema>;
+const KnownProjectsSchema = z.array(z.string().refine(value => path.isAbsolute(value)));
 
 const LOCK_DIRECTORY = '.panda-resources';
 const PACKAGES_DIRECTORY = 'versions';
@@ -42,7 +44,57 @@ export class LocalResourceLibraryService {
   constructor(private readonly projectService: ProjectService,
     private readonly fileSystem: ProjectFileSystemService = new ProjectFileSystemService(),
     private readonly createId: () => string = randomUUID,
-    private readonly now: () => Date = () => new Date()) {}
+    private readonly now: () => Date = () => new Date(),
+    private readonly preferencesRoot?: string) {}
+
+  async rememberDirectory(directory: string) {
+    if (!this.preferencesRoot) return;
+    const root = path.join(this.preferencesRoot, 'resource-library-location-v1');
+    await assertRealDirectory(root, this.preferencesRoot, true);
+    await this.fileSystem.writeProjectFileAtomically(root, JSON.stringify({ directory: await realpath(directory) }));
+  }
+
+  async knownDirectory(): Promise<string | null> {
+    if (!this.preferencesRoot) return null;
+    const root = path.join(this.preferencesRoot, 'resource-library-location-v1');
+    try {
+      await assertRealDirectory(root, this.preferencesRoot, false);
+      const info = await lstat(this.fileSystem.projectFilePath(root));
+      if (!info.isFile() || info.isSymbolicLink()) return null;
+      const parsed = z.strictObject({ directory: z.string().min(1) }).parse(JSON.parse(await this.fileSystem.readProjectFile(root)));
+      return parsed.directory === path.resolve(parsed.directory) ? parsed.directory : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private async projectRegistry(entryId: string, create: boolean) {
+    if (!this.preferencesRoot) return null;
+    const registry = path.join(this.preferencesRoot, 'resource-library-projects-v1');
+    await assertRealDirectory(registry, this.preferencesRoot, create);
+    const root = path.join(registry, z.uuid().parse(entryId));
+    await assertRealDirectory(root, registry, create);
+    return root;
+  }
+
+  private async registryRead(root: string) {
+    const info = await lstat(this.fileSystem.projectFilePath(root));
+    if (!info.isFile() || info.isSymbolicLink()) throw new Error('无法读取已登记的工程。');
+    return KnownProjectsSchema.parse(JSON.parse(await this.fileSystem.readProjectFile(root)));
+  }
+
+  async rememberProject(entryId: string, projectRoot: string) {
+    const root = await this.projectRegistry(entryId, true);
+    if (!root) return;
+    const project = await realpath(projectRoot);
+    await this.operations.runExclusive(root, async () => {
+      const previous = await this.registryRead(root).catch((error): string[] => {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+        throw error;
+      });
+      if (!previous.includes(project)) await this.fileSystem.writeProjectFileAtomically(root, JSON.stringify([...previous, project]));
+    });
+  }
 
   private async root(parent: string, create = false) {
     const canonical = await realpath(parent);
@@ -87,6 +139,7 @@ export class LocalResourceLibraryService {
         (requested.sourceProjectId !== project.id || requested.definitionId !== input.characterId))) {
         throw new Error('所选版本条目不属于当前项目中的角色。');
       }
+      if (requested?.retired) throw new Error('请先恢复已退役的条目，再发布新版本。');
       const version = VersionSchema.parse({ id: this.createId(), publishedAt: this.now().toISOString() });
       const snapshot = packResourceLibraryCharacter(project, input.characterId, version.id, version.publishedAt);
       const entry = EntrySchema.parse({ id: requested?.id ?? this.createId(), kind: 'character',
@@ -94,6 +147,7 @@ export class LocalResourceLibraryService {
         tags: input.tags ?? requested?.tags ?? [], favorite: requested?.favorite ?? false,
         sourceProjectId: project.id, definitionId: input.characterId, versions: [...requested?.versions ?? [], version],
       });
+      await this.rememberProject(entry.id, sourceRoot);
       const packages = path.join(root, PACKAGES_DIRECTORY);
       await assertRealDirectory(packages, root, true);
       const versionRoot = path.join(packages, `${version.id}.pandastage`);
@@ -110,7 +164,7 @@ export class LocalResourceLibraryService {
     }));
   }
 
-  async list(directory: string, filters: { search?: string; category?: string; tag?: string; favoriteOnly?: boolean } = {}) {
+  async list(directory: string, filters: { search?: string; category?: string; tag?: string; favoriteOnly?: boolean; includeRetired?: boolean } = {}) {
     const canonical = await realpath(directory);
     const root = await this.root(canonical).catch(error => {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
@@ -119,13 +173,14 @@ export class LocalResourceLibraryService {
     if (!root) return [];
     const query = filters.search?.normalize('NFKC').trim().toLowerCase();
     return (await this.read(root)).entries.filter(entry =>
+      (filters.includeRetired || !entry.retired) &&
       (!query || [entry.name, entry.category, ...entry.tags].some(value => value.normalize('NFKC').toLowerCase().includes(query))) &&
       (!filters.category || entry.category === filters.category) &&
       (!filters.tag || entry.tags.includes(filters.tag)) && (!filters.favoriteOnly || entry.favorite));
   }
 
   async editEntry(directory: string, entryId: string,
-    patch: Partial<Pick<Entry, 'name' | 'category' | 'tags' | 'favorite'>>) {
+    patch: Partial<Pick<Entry, 'name' | 'category' | 'tags' | 'favorite' | 'retired'>>) {
     const root = await this.root(directory);
     return this.operations.runExclusive(root, async () => {
       const catalog = await this.read(root);
@@ -134,6 +189,63 @@ export class LocalResourceLibraryService {
       const updated = EntrySchema.parse({ ...previous, ...patch });
       await this.write(root, catalog.entries.map(entry => entry === previous ? updated : entry));
       return updated;
+    });
+  }
+
+  private async inspectPurge(entry: Entry, versionId: string, isInUse = () => false): Promise<PurgePlan> {
+    if (!entry.versions.some(version => version.id === versionId)) throw new Error('找不到指定的资源版本。');
+    const projects = await this.projectRegistry(entry.id, false).then(root => root ? this.registryRead(root) : null).catch(() => null);
+    const references: PurgePlan['references'] = [];
+    let unavailableProjectCount = 0;
+    for (const root of projects ?? []) {
+      try {
+        if (await realpath(root) !== root) throw new Error('工程位置已变更。');
+        const info = await lstat(this.fileSystem.projectFilePath(root));
+        if (!info.isFile() || info.isSymbolicLink()) throw new Error('工程文件不可用。');
+        const { project } = await this.projectService.openReadOnly(root);
+        for (const character of project.characters) {
+          const link = character.importProvenance?.library;
+          if (link && link.entryId === entry.id && link.mode !== 'independent' &&
+            (link.versionId === versionId || Object.values(link.pendingSlots ?? {}).includes(versionId))) {
+            references.push({ projectName: project.name, characterName: character.name, mode: link.mode });
+          }
+        }
+      } catch { unavailableProjectCount++; }
+    }
+    const activeSelection = isInUse();
+    return { entryId: entry.id, versionId, retired: !!entry.retired, activeSelection,
+      knownProjectCount: projects?.length ?? 0, registryAvailable: projects !== null,
+      unavailableProjectCount, references,
+      canPurge: !!entry.retired && projects !== null && !references.length && !unavailableProjectCount && !activeSelection };
+  }
+
+  async planPurge(directory: string, entryId: string, versionId: string, isInUse?: () => boolean) {
+    const root = await this.root(directory);
+    const entry = (await this.read(root)).entries.find(candidate => candidate.id === entryId);
+    if (!entry) throw new Error('资源库条目已不存在。');
+    return this.inspectPurge(entry, versionId, isInUse);
+  }
+
+  async purgeVersion(directory: string, entryId: string, versionId: string, isInUse?: () => boolean) {
+    const root = await this.root(directory);
+    return this.operations.runExclusive(root, async () => {
+      const catalog = await this.read(root);
+      const { projectRoot, entry } = await this.resolveVersion(directory, entryId, versionId);
+      const plan = await this.inspectPurge(entry, versionId, isInUse);
+      if (!plan.canPurge) throw new Error('条目仍在使用、工程无法核对或尚未退役，未永久清理。');
+      const versions = entry.versions.filter(version => version.id !== versionId);
+      const updated = versions.length ? { ...entry, versions } : null;
+      const staging = path.join(path.dirname(projectRoot), `.purging-${randomUUID()}`);
+      await rename(projectRoot, staging);
+      try {
+        await this.write(root, catalog.entries.flatMap(item => item.id === entry.id ? updated ? [updated] : [] : [item]));
+      } catch (error) {
+        await rename(staging, projectRoot);
+        throw error;
+      }
+      let residual = false;
+      try { await this.fileSystem.removeNewProjectRoot(staging); } catch { residual = true; }
+      return { entryId, entry: updated, residual };
     });
   }
 

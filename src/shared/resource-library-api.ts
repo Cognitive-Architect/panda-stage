@@ -5,16 +5,16 @@ export const ResourceLibraryVersionSchema = z.strictObject({ id: z.uuid(), publi
 export const ResourceLibraryEntrySchema = z.strictObject({
   id: z.uuid(), kind: z.literal('character'), name: z.string().trim().min(1).max(200),
   category: z.string().trim().max(80), tags: z.array(z.string().trim().min(1).max(60)).max(24),
-  favorite: z.boolean(), sourceProjectId: z.uuid(), definitionId: z.uuid(),
+  favorite: z.boolean(), retired: z.boolean().optional(), sourceProjectId: z.uuid(), definitionId: z.uuid(),
   versions: z.array(ResourceLibraryVersionSchema).min(1),
 });
 export type ResourceLibraryEntry = z.infer<typeof ResourceLibraryEntrySchema>;
 export const ResourceLibraryFiltersSchema = z.strictObject({
   search: z.string().trim().max(200).optional(), category: z.string().trim().max(80).optional(),
-  tag: z.string().trim().max(60).optional(), favoriteOnly: z.boolean().optional(),
+  tag: z.string().trim().max(60).optional(), favoriteOnly: z.boolean().optional(), includeRetired: z.boolean().optional(),
 });
 export const ResourceLibraryPatchSchema = ResourceLibraryEntrySchema.pick({
-  name: true, category: true, tags: true, favorite: true,
+  name: true, category: true, tags: true, favorite: true, retired: true,
 }).partial();
 const Browse = z.strictObject({ kind: z.literal('browse'), filters: ResourceLibraryFiltersSchema.optional() });
 const Publish = z.strictObject({ kind: z.literal('publish'),
@@ -22,14 +22,36 @@ const Publish = z.strictObject({ kind: z.literal('publish'),
   tags: ResourceLibraryEntrySchema.shape.tags.optional() });
 const Edit = z.strictObject({ kind: z.literal('edit'), entryId: z.uuid(), patch: ResourceLibraryPatchSchema });
 const Select = z.strictObject({ kind: z.literal('select'), entryId: z.uuid(), versionId: z.uuid().optional() });
-export const ResourceLibraryOperationSchema = z.discriminatedUnion('kind', [Browse, Publish, Edit, Select]);
+const Sync = z.strictObject({ kind: z.literal('sync'), characterId: z.uuid(), versionId: z.uuid().optional(), partMap: z.record(z.uuid(), z.uuid()).optional(),
+  resetSlots: z.array(z.strictObject({ sourcePartId: z.uuid(), skinId: z.uuid().optional() })).max(200).optional(),
+});
+export const ResourceLibrarySyncPreviewSchema = z.strictObject({
+  characterId: z.uuid(), entryId: z.uuid(), installedVersionId: z.uuid(), availableVersionId: z.uuid(),
+  mode: z.enum(['follow', 'frozen', 'independent']),
+  structuralChange: z.boolean(), bonesBaselineId: z.uuid().optional(), changes: z.array(z.strictObject({
+    sourcePartId: z.uuid(), localPartId: z.uuid().nullable(), skinId: z.uuid().optional(), name: z.string(), baselineVersionId: z.uuid(),
+    status: z.enum(['unchanged', 'update', 'local-override', 'conflict']), reason: z.string().optional(),
+  })),
+});
+const PurgePlan = z.strictObject({ kind: z.literal('purge-plan'), entryId: z.uuid(), versionId: z.uuid() });
+const Purge = PurgePlan.extend({ kind: z.literal('purge'), confirmPermanent: z.literal(true) });
+export const ResourceLibraryPurgePlanSchema = z.strictObject({
+  entryId: z.uuid(), versionId: z.uuid(), retired: z.boolean(), knownProjectCount: z.number().int().nonnegative(),
+  registryAvailable: z.boolean(), activeSelection: z.boolean(), unavailableProjectCount: z.number().int().nonnegative(), canPurge: z.boolean(),
+  references: z.array(z.strictObject({ projectName: z.string(), characterName: z.string(), mode: z.enum(['follow', 'frozen']) })),
+});
+export const ResourceLibraryOperationSchema = z.discriminatedUnion('kind', [Browse, Publish, Edit, Select, Sync, PurgePlan, Purge]);
 const NativeScope = { libraryToken: z.uuid() };
 export const ResourceLibraryNativeRequestSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('choose') }),
+  z.strictObject({ kind: z.literal('resume') }),
   Browse.extend(NativeScope),
   Publish.extend({ ...NativeScope, scope: ProjectResourceImportChooseRequestSchema }),
   Edit.extend(NativeScope),
+  PurgePlan.extend(NativeScope),
+  Purge.extend(NativeScope),
   Select.extend({ ...NativeScope, scope: ProjectResourceImportChooseRequestSchema }),
+  Sync.extend({ ...NativeScope, scope: ProjectResourceImportChooseRequestSchema }),
 ]);
 export type ResourceLibraryOperation = z.infer<typeof ResourceLibraryOperationSchema>;
 export const ResourceLibraryNativeResponseSchema = z.discriminatedUnion('status', [
@@ -38,7 +60,10 @@ export const ResourceLibraryNativeResponseSchema = z.discriminatedUnion('status'
   z.strictObject({ status: z.literal('catalog'), libraryToken: z.uuid(), directoryName: z.string(),
     entries: z.array(ResourceLibraryEntrySchema) }),
   z.strictObject({ status: z.literal('entry'), entry: ResourceLibraryEntrySchema }),
-  z.strictObject({ status: z.literal('source'), selection: ProjectResourceImportChooseResponseSchema }),
+  z.strictObject({ status: z.literal('source'), selection: ProjectResourceImportChooseResponseSchema, sync: ResourceLibrarySyncPreviewSchema.optional() }),
+  z.strictObject({ status: z.literal('sync-plan'), sync: ResourceLibrarySyncPreviewSchema, retired: z.boolean().optional() }),
+  z.strictObject({ status: z.literal('purge-plan'), plan: ResourceLibraryPurgePlanSchema }),
+  z.strictObject({ status: z.literal('purged'), entryId: z.uuid(), entry: ResourceLibraryEntrySchema.nullable(), residual: z.boolean() }),
 ]);
 export type ResourceLibraryNativeRequest = z.infer<typeof ResourceLibraryNativeRequestSchema>;
 export type ResourceLibraryNativeResponse = z.infer<typeof ResourceLibraryNativeResponseSchema>;

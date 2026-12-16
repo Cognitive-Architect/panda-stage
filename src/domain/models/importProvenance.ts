@@ -1,6 +1,14 @@
 import { z } from 'zod';
 
 const IdSchema = z.string().uuid();
+export const ResourceLibraryModeSchema = z.enum(['follow', 'frozen', 'independent']);
+export const ResourceLibraryBindingSchema = z.strictObject({
+  entryId: IdSchema, versionId: IdSchema, mode: ResourceLibraryModeSchema,
+  /** Only slots that could not advance retain their older comparison baseline. */
+  pendingSlots: z.record(z.string().trim().min(1).max(160), IdSchema).optional(),
+});
+export type ResourceLibraryMode = z.infer<typeof ResourceLibraryModeSchema>;
+export type ResourceLibraryBinding = z.infer<typeof ResourceLibraryBindingSchema>;
 
 /**
  * Minimal cross-project import provenance stored optionally on imported
@@ -23,6 +31,6 @@ export const ResourceImportProvenanceSchema = z
     /** Source -> target actionId correspondence captured for characters with actions. */
     actionIdMap: z.record(IdSchema, IdSchema).optional(),
     /** An installed portable release; its local asset copies never require the library to be mounted. */
-    library: z.strictObject({ entryId: IdSchema, versionId: IdSchema, mode: z.enum(['follow', 'frozen', 'independent']) }).optional(),
+    library: ResourceLibraryBindingSchema.optional(),
   })
   .strict();

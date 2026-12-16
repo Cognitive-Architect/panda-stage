@@ -1,3 +1,6 @@
+import { setResourceLibraryCharacterMode } from '../../src/domain/services/ResourceLibraryCharacterSync';
+import { ExportQueueStore } from '../../src/main/services/ExportQueueStore';
+import { readFrozenMediaBytes } from '../../src/main/services/ExportPreparationService';
 import { runLibraryOperation } from '../../src/main/ipc/resource-library-access';
 import { createHash, randomUUID } from 'node:crypto';
 import {
@@ -428,6 +431,211 @@ describe('ProjectResourceImportService integration', () => {
     expect(assetAt(0)).toBe(images[0]);
     expect(assetAt(1000)).toBe(images[1]);
     for (const id of images) await expect(readFile(path.join(copy.projectRoot, reopened.assets.find(asset => asset.id === id)!.relativePath))).resolves.toBeInstanceOf(Buffer);
+  });
+
+  it('syncs a following actor in place and keeps frozen and independent projects offline-safe', async () => {
+    const dir = await makeTempDir('panda-library-follow-');
+    const { sourceRoot, sourceProject, characterId, bgAssetId, propAssetId } = await createSourceFixture(dir);
+    const catalog = path.join(dir, 'library');
+    await mkdir(catalog);
+    const base = sourceProject.characters.find(row => row.id === characterId)!;
+    if (base.mode !== 'adaptive-parts') throw new Error('Missing actor');
+    const first = base.parts[0]!, second = randomUUID();
+    const imageMapping = { sourceWidth: 1, sourceHeight: 1, crop: { x: 0, y: 0, width: 1, height: 1 }, exportScale: 1 };
+    const part = (id: string, name: string, assetId: string) => ({ ...first, partId: id, displayName: name,
+      drawOrder: id === second ? 1 : 0, source: { ...first.source, sourceId: id },
+      visualSource: { kind: 'image' as const, assetId, imageMapping } });
+    const sourceAt = (hat: string, coat: string) => ProjectSchema.parse({ ...sourceProject, characters: [
+      { ...base, parts: [part(first.partId, '帽子', hat), part(second, '外套', coat)] },
+    ] });
+    const projects = new ProjectService();
+    const preferences = path.join(dir, 'preferences');
+    await mkdir(preferences);
+    const library = new LocalResourceLibraryService(projects, undefined, undefined, undefined, preferences);
+    const old = sourceAt(bgAssetId, propAssetId);
+    await writeFile(path.join(sourceRoot, 'project.json'), JSON.stringify(old));
+    const issued = await library.publishCharacter({ libraryDirectory: catalog, sourceProjectRoot: sourceRoot, characterId });
+
+    const openTarget = async (name: string) => {
+      const doc = await projects.createAt(dir, name, { name });
+      let scope = { projectRoot: doc.projectRoot, project: doc.project, baseRevision: 0, openInstanceId: 41 };
+      const read = () => ({ ...scope, revision: scope.baseRevision });
+      const importer = new ProjectResourceImportService({ projectService: projects, getCurrentProjectSnapshot: read });
+      const access = { library, resources: importer, readSnapshot: read,
+        readLibraryProject: async (root: string) => (await projects.openReadOnly(root)).project };
+      const loaded = await runLibraryOperation(access, catalog, { kind: 'select', entryId: issued.entry.id }, scope);
+      if (!loaded.selection?.ok || loaded.selection.status !== 'selected') throw new Error('No selected version.');
+      const receipt = await importer.importResources({ ...scope, sourceToken: loaded.selection.sourceToken,
+        resources: [{ kind: 'character', id: characterId }] });
+      const installed = receipt.project.characters[0]!;
+      if (installed.mode !== 'adaptive-parts') throw new Error('Not adaptive parts.');
+      scope = { ...scope, project: receipt.project, baseRevision: receipt.savedRevision };
+      const replace = async (project: Project) => {
+        const revision = scope.baseRevision + 1;
+        const saved = await projects.save(doc.projectRoot, project, revision);
+        scope = { ...scope, project: saved.project, baseRevision: revision };
+      };
+      return { doc, installed, importer, access, scope: () => scope, replace };
+    };
+    const follower = await openTarget('跟随');
+    const frozen = await openTarget('冻结');
+    const independent = await openTarget('独立');
+    await frozen.replace(setResourceLibraryCharacterMode(frozen.scope().project, frozen.installed.id, issued.entry.id, issued.version.id, 'frozen'));
+    await independent.replace(setResourceLibraryCharacterMode(independent.scope().project, independent.installed.id, issued.entry.id, issued.version.id, 'independent'));
+    const known = follower.scope().project;
+    const hatId = follower.installed.parts[0]!.partId, coatId = follower.installed.parts[1]!.partId;
+    const originalHat = follower.installed.parts[0]!.visualSource;
+    const localClothAsset = known.assets.find(asset => asset.name === 'HeroFrame0')!;
+    const localCloth = { kind: 'image' as const, assetId: localClothAsset.id, imageMapping: {
+      sourceWidth: 100, sourceHeight: 100, crop: { x: 0, y: 0, width: 100, height: 100 }, exportScale: 1,
+    } };
+    const shotService = new ShotService();
+    const scene = shotService.create(known, { name: '主演', durationMs: 2000 });
+    const shotId = scene.shots[0]!.id;
+    const staged = new LayerService().createFromAdaptiveCharacter(scene, shotId, follower.installed.id, { x: 400, y: 300 });
+    const animated = new CharacterMotionService().apply(staged.project, { shotId, layerId: staged.layer.id,
+      partId: hatId, timeMs: 500, autoKey: true }, { 'transform.rotationDeg': 20 });
+    const handmade = ProjectSchema.parse({ ...animated, characters: animated.characters.map(row => row.mode !== 'adaptive-parts' ? row : {
+      ...row, parts: row.parts.map(part => part.partId === coatId ? { ...part, visualSource: localCloth } : part),
+    }) });
+    const finalized = editShotApproval(handmade, shotId, 'finalize');
+    await follower.replace(finalized);
+    expect(shotApproval(follower.scope().project, shotId)?.status).toBe('approved');
+    const queueStorage = () => new ExportQueueStore(path.join(dir, 'queue'), {
+      encryptStringAsync: async content => Buffer.from(content),
+      decryptStringAsync: async bytes => ({ result: bytes.toString(), shouldReEncrypt: false }),
+    }, { getCurrentProjectSnapshot: () => null });
+    const jobId = randomUUID();
+    const exportTicket = await queueStorage().freeze(follower.doc.projectRoot, {
+      project: follower.scope().project, revision: follower.scope().baseRevision, dirty: false, openInstanceId: follower.scope().openInstanceId,
+    }, { jobId, outputPath: path.join(dir, 'old-costume.mp4'), target: { format: 'mp4', scope: { kind: 'project' } } },
+    new AbortController().signal);
+
+
+    const newer = sourceAt(propAssetId, bgAssetId);
+    await writeFile(path.join(sourceRoot, 'project.json'), JSON.stringify(newer));
+    const published = await library.publishCharacter({ libraryDirectory: catalog, sourceProjectRoot: sourceRoot, characterId });
+    const frozenPreview = await runLibraryOperation(frozen.access, catalog, { kind: 'sync', characterId: frozen.installed.id }, frozen.scope());
+    expect(frozenPreview).toMatchObject({ sync: { mode: 'frozen', availableVersionId: published.version.id } });
+    expect(frozenPreview.selection).toBeUndefined();
+    await expect(runLibraryOperation(independent.access, catalog, { kind: 'sync', characterId: independent.installed.id }, independent.scope()))
+      .rejects.toThrow(/独立/);
+    const requested = await runLibraryOperation(follower.access, catalog,
+      { kind: 'sync', characterId: follower.installed.id }, follower.scope());
+    expect(requested.sync?.changes).toMatchObject([
+      { localPartId: hatId, status: 'update' }, { localPartId: coatId, status: 'local-override' },
+    ]);
+    if (!requested.selection?.ok || requested.selection.status !== 'selected') throw new Error('No sync source');
+    const scope = { ...follower.scope(), sourceToken: requested.selection.sourceToken, resources: [{ kind: 'character' as const, id: characterId }] };
+    const result = await follower.importer.importResources(scope);
+    expect(result.project.shots).toEqual(follower.scope().project.shots);
+    const reopened = (await projects.openReadOnly(follower.doc.projectRoot)).project;
+    expect(reopened.characters).toHaveLength(1);
+    const current = reopened.characters[0]!;
+    if (current.mode !== 'adaptive-parts') throw new Error('Missing following actor.');
+    expect(current.id).toBe(follower.installed.id);
+    expect(current.parts.find(row => row.partId === hatId)?.visualSource).not.toEqual(originalHat);
+    expect(current.parts.find(row => row.partId === coatId)?.visualSource).toEqual(localCloth);
+    expect(current.importProvenance?.library?.versionId).toBe(published.version.id);
+    const shot = reopened.shots[0]!;
+    const layer = evaluateShotAtTime(shot, 500, reopened).layers.find(item => item.id === staged.layer.id)!;
+    expect(resolveLayerVisualParts(reopened, shot, layer, 500).parts.find(item => item.partId.endsWith(hatId))?.assetId)
+      .toBe(current.parts.find(row => row.partId === hatId)?.assetId);
+    expect(shotApproval(reopened, shotId)?.status).toBe('review');
+    expect((await projects.openReadOnly(frozen.doc.projectRoot)).project.characters[0])
+      .toMatchObject({ importProvenance: { library: { versionId: issued.version.id, mode: 'frozen' } } });
+    expect((await projects.openReadOnly(independent.doc.projectRoot)).project.characters[0])
+      .toMatchObject({ importProvenance: { library: { versionId: issued.version.id, mode: 'independent' } } });
+    await follower.replace(reopened);
+    const reset = await runLibraryOperation(follower.access, catalog, {
+      kind: 'sync', characterId: follower.installed.id, resetSlots: [{ sourcePartId: second }],
+    }, follower.scope());
+    expect(reset.sync?.changes).toMatchObject([
+      { localPartId: hatId, status: 'unchanged' }, { localPartId: coatId, status: 'update' },
+    ]);
+    if (!reset.selection?.ok || reset.selection.status !== 'selected') throw new Error('No override reset source.');
+    const resetResult = await follower.importer.importResources({ ...follower.scope(),
+      sourceToken: reset.selection.sourceToken, resources: [{ kind: 'character', id: characterId }] });
+    const resetActor = resetResult.project.characters[0]!;
+    if (resetActor.mode !== 'adaptive-parts') throw new Error('Missing reset actor.');
+    expect(resetActor.parts.find(row => row.partId === coatId)?.visualSource).not.toEqual(localCloth);
+    await follower.replace(resetResult.project);
+
+    // Upstream replaces a part identity. Other changes still proceed, and the old baseline remains available to remap.
+    const replacementId = randomUUID();
+    const reordered = sourceAt(bgAssetId, propAssetId);
+    const sourceActor = reordered.characters.find(row => row.id === characterId)!;
+    if (sourceActor.mode !== 'adaptive-parts') throw new Error('Missing source actor.');
+    const replaced = ProjectSchema.parse({ ...reordered, characters: [{ ...sourceActor, parts: [
+      sourceActor.parts[0], { ...part(replacementId, '新外套', propAssetId), drawOrder: 1 },
+    ] }] });
+    await writeFile(path.join(sourceRoot, 'project.json'), JSON.stringify(replaced));
+    const replacedRelease = await library.publishCharacter({ libraryDirectory: catalog, sourceProjectRoot: sourceRoot, characterId });
+    const partial = await runLibraryOperation(follower.access, catalog, { kind: 'sync', characterId: follower.installed.id }, follower.scope());
+    expect(partial.sync?.changes).toMatchObject([
+      { sourcePartId: first.partId, status: 'update' }, { sourcePartId: second, status: 'conflict' },
+      { sourcePartId: replacementId, status: 'conflict' },
+    ]);
+    if (!partial.selection?.ok || partial.selection.status !== 'selected') throw new Error('No partial source.');
+    const savedPartial = await follower.importer.importResources({ ...follower.scope(),
+      sourceToken: partial.selection.sourceToken, resources: [{ kind: 'character', id: characterId }] });
+    await follower.replace(savedPartial.project);
+    expect(savedPartial.project.characters[0]?.importProvenance?.library?.pendingSlots?.[second]).toBe(published.version.id);
+
+    const remap = await runLibraryOperation(follower.access, catalog, { kind: 'sync', characterId: follower.installed.id,
+      partMap: { [replacementId]: coatId } }, follower.scope());
+    expect(remap.sync?.changes).toMatchObject([
+      { sourcePartId: first.partId, status: 'unchanged' }, { sourcePartId: replacementId, status: 'update', localPartId: coatId },
+    ]);
+    if (!remap.selection?.ok || remap.selection.status !== 'selected') throw new Error('No remapped source.');
+    const savedRemap = await follower.importer.importResources({ ...follower.scope(),
+      sourceToken: remap.selection.sourceToken, resources: [{ kind: 'character', id: characterId }] });
+    await follower.replace(savedRemap.project);
+    expect(savedRemap.project.characters[0]?.importProvenance?.partIdMap?.[replacementId]).toBe(coatId);
+    expect(savedRemap.project.characters[0]?.importProvenance?.library?.pendingSlots).toBeUndefined();
+
+    const spare = await library.publishCharacter({ libraryDirectory: catalog, sourceProjectRoot: sourceRoot, characterId });
+    const beforeRetireFrozen = await readFile(path.join(frozen.doc.projectRoot, 'project.json'));
+    await library.editEntry(catalog, issued.entry.id, { retired: true });
+    expect(await library.list(catalog)).toEqual([]);
+    expect(await library.list(catalog, { includeRetired: true })).toMatchObject([{ retired: true }]);
+    await expect(runLibraryOperation(follower.access, catalog, { kind: 'select', entryId: issued.entry.id }, follower.scope()))
+      .rejects.toThrow(/退役/);
+    const retired = await runLibraryOperation(follower.access, catalog, { kind: 'sync', characterId: follower.installed.id }, follower.scope());
+    expect(retired).toMatchObject({ retired: true, sync: { availableVersionId: spare.version.id } });
+    expect(retired.selection).toBeUndefined();
+    const frozenPlan = await runLibraryOperation(follower.access, catalog, {
+      kind: 'purge-plan', entryId: issued.entry.id, versionId: issued.version.id,
+    }, follower.scope());
+    expect(frozenPlan.plan).toMatchObject({ canPurge: false, knownProjectCount: 4,
+      references: [{ projectName: '冻结', mode: 'frozen' }] });
+    const followingPlan = await library.planPurge(catalog, issued.entry.id, replacedRelease.version.id);
+    expect(followingPlan).toMatchObject({ canPurge: false, references: [{ projectName: '跟随', mode: 'follow' }] });
+    await expect(library.purgeVersion(catalog, issued.entry.id, issued.version.id)).rejects.toThrow(/未永久清理/);
+    const unavailablePath = `${independent.doc.projectRoot}.offline`;
+    await rename(independent.doc.projectRoot, unavailablePath);
+    expect(await library.planPurge(catalog, issued.entry.id, spare.version.id)).toMatchObject({
+      canPurge: false, unavailableProjectCount: 1,
+    });
+    await rename(unavailablePath, independent.doc.projectRoot);
+    expect(await library.planPurge(catalog, issued.entry.id, spare.version.id)).toMatchObject({ canPurge: true, references: [] });
+    const removed = await runLibraryOperation(follower.access, catalog, {
+      kind: 'purge', entryId: issued.entry.id, versionId: spare.version.id, confirmPermanent: true,
+    }, follower.scope());
+    expect(removed.purged).toMatchObject({ entryId: issued.entry.id, residual: false });
+    await expect(library.resolveVersion(catalog, issued.entry.id, spare.version.id)).rejects.toThrow(/找不到/);
+    expect(await readFile(path.join(frozen.doc.projectRoot, 'project.json'))).toEqual(beforeRetireFrozen);
+    const oldExport = await queueStorage().acquire(exportTicket.snapshotId, jobId);
+    const oldShot = oldExport.candidate.project.shots[0]!;
+    const oldLayer = evaluateShotAtTime(oldShot, 500, oldExport.candidate.project).layers.find(item => item.id === staged.layer.id)!;
+    const oldHatId = resolveLayerVisualParts(oldExport.candidate.project, oldShot, oldLayer, 500).parts
+      .find(item => item.partId.endsWith(hatId))?.assetId;
+    expect(oldHatId).not.toBe(current.parts.find(row => row.partId === hatId)?.assetId);
+    const oldHatMedia = oldExport.media.find(item => item.assetId === oldHatId);
+    expect(oldHatMedia).toBeDefined();
+    expect(sha256(Buffer.from(await readFrozenMediaBytes(oldHatMedia!)))).toBe(sha256(TINY_PNG_B));
+
+
   });
 
   it('imports a mixed ordered template batch and preserves audio referenced only by hidden tails', async () => {

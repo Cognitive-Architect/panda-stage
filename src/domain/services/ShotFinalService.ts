@@ -21,7 +21,12 @@ function sign(project: Project, shot: Shot) {
     shotId: shot.id,
     shot: digest(shot),
     assets: digest(assets),
-    cast: digest([dependencies.characters, dependencies.animations]),
+    cast: digest([dependencies.characters.map(character => {
+      if (!character.importProvenance?.library) return character;
+      const { library, ...provenance } = character.importProvenance;
+      void library;
+      return { ...character, importProvenance: provenance };
+    }), dependencies.animations]),
     dialogue: digest([dependencies.voiceProfiles, dependencies.subtitleStyles]),
     scene: digest(scene ? project.sharedScenes?.find(s => s.id === scene)?.members ?? null : null),
   };

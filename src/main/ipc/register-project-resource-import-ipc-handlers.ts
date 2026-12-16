@@ -66,17 +66,23 @@ export function registerProjectResourceImportIpcHandlers(
       const window = assertChannelTrustedSender(event, dependencies.getMainWindow(), contract.channel);
       const request = contract.request.parse(raw);
       try {
-        if (request.kind === 'choose') {
-          const directory = await libraryAccess.chooseDirectory(window);
+        if (request.kind === 'choose' || request.kind === 'resume') {
+          const directory = request.kind === 'choose' ? await libraryAccess.chooseDirectory(window) : await libraryAccess.library.knownDirectory();
           if (!directory) return contract.response.parse({ status: 'cancelled' });
-          const entries = await libraryAccess.library.list(directory);
-          chosen = { senderId: event.sender.id, directory, token: randomUUID() };
+          const entries = await libraryAccess.library.list(directory, { includeRetired: true });
+          if (request.kind === 'choose') await libraryAccess.library.rememberDirectory(directory).catch(() => undefined);
+          if (chosen?.senderId !== event.sender.id || chosen.directory !== directory) {
+            chosen = { senderId: event.sender.id, directory, token: randomUUID() };
+          }
           return contract.response.parse({ status: 'catalog', libraryToken: chosen.token, directoryName: path.basename(directory), entries });
         }
         if (chosen?.senderId !== event.sender.id || chosen.token !== request.libraryToken)
           throw new Error('资源库窗口已变化，请重新选取目录。');
         const result = await runLibraryOperation(libraryAccess, chosen.directory, request, 'scope' in request ? request.scope : undefined);
-        if ('selection' in result) return contract.response.parse({ status: 'source', selection: result.selection });
+        if ('selection' in result && result.selection) return contract.response.parse({ status: 'source', selection: result.selection, sync: result.sync });
+        if ('sync' in result && result.sync) return contract.response.parse({ status: 'sync-plan', sync: result.sync, retired: result.retired });
+        if ('plan' in result && result.plan) return contract.response.parse({ status: 'purge-plan', plan: result.plan });
+        if ('purged' in result && result.purged) return contract.response.parse({ status: 'purged', ...result.purged });
         if ('entries' in result) return contract.response.parse({ status: 'catalog', libraryToken: chosen.token, ...result });
         return contract.response.parse({ status: 'entry', entry: result.entry });
       } catch (error) {

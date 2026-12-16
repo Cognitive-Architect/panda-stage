@@ -1954,7 +1954,7 @@ export function resolveLayerVisualParts(
       const resolvedParts = new Map(character.parts.map(part => [part.partId, part]));
       for (const basis of authoredClip.adaptiveBasis.parts) {
         const partId = basis.target.partId;
-        if ((!skin?.partImages?.[partId] && !layer.characterAppearance?.partImages?.[partId]) ||
+        if ((!character.importProvenance?.library && !skin?.partImages?.[partId] && !layer.characterAppearance?.partImages?.[partId]) ||
             replacements.has(partId) || basis.visualSource.kind !== 'image') continue;
         const part = resolvedParts.get(partId);
         const source = part && resolveCharacterPartVisualSource(part);

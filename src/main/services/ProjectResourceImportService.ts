@@ -1,3 +1,4 @@
+import { applyResourceLibraryCharacterSync, previewResourceLibraryCharacterSync, type ResourceLibrarySyncContext } from '../../domain/services/ResourceLibraryCharacterSync';
 import { remapBorrowedRigAssets, resolveEffectiveRig } from '../../domain/selectors/layerCharacterAppearance';
 import type { BorrowedRig } from '../../domain/models/character';
 import type { ExternalAppearanceApplyRequest, ExternalAppearanceApplyResponse, ExternalAppearanceImageRequest,
@@ -143,7 +144,7 @@ interface SelectionSession {
   options: ProjectResourceImportOption[];
   appearanceImages?: ReadonlyMap<string, { preview: ImageAsset; original: ImageAsset }>;
   appearanceRigs?: ReadonlyMap<string, BorrowedRig>;
-  library?: { entryId: string; versionId: string; characterId: string };
+  library?: { entryId: string; versionId: string; characterId: string; sync?: { installedCharacterId: string; previous: Project; context?: ResourceLibrarySyncContext } };
 }
 
 interface PreflightSourceAsset {
@@ -262,11 +263,8 @@ export class ProjectResourceImportService {
     }
 
     const options = buildProjectResourceImportCatalog(
-      sourceProject,
-      target.project,
-      includeActions,
-      includeWholeShots,
-    );
+      sourceProject, target.project, includeActions, includeWholeShots,
+    ).filter(item => !library?.sync || item.kind === 'character' && item.id === library.characterId);
     this.pruneSelections();
     while (this.selections.size >= MAX_ACTIVE_SELECTIONS) {
       const oldest = this.selections.keys().next().value;
@@ -382,7 +380,7 @@ export class ProjectResourceImportService {
     session: SelectionSession,
     operation: ProjectResourceImportOperation,
   ): Promise<ProjectResourceImportContinuation | undefined> {
-    if (session.appearanceImages || this.now().getTime() - session.createdAt > SELECTION_TTL_MS) return;
+    if (session.appearanceImages || session.library?.sync || this.now().getTime() - session.createdAt > SELECTION_TTL_MS) return;
     const source = (await this.projectService.openReadOnly(session.sourceRoot)).project;
     if (!projectsEqual(source, session.sourceProject)) return;
     const tracked = this.getCurrentProjectSnapshot(operation.projectRoot);
@@ -567,6 +565,11 @@ export class ProjectResourceImportService {
       request.baseRevision,
       request.openInstanceId ?? session.targetOpenInstanceId ?? undefined,
     );
+    if (session.library?.sync) {
+      const preview = previewResourceLibraryCharacterSync(target.project, session.library.sync.installedCharacterId,
+        session.library.sync.previous, session.sourceProject, session.library.sync.context);
+      if (preview.mode !== 'follow') throw this.error('PROJECT_RESOURCE_SELECTION_UNSUPPORTED', targetRoot, '只有跟随来源的角色可以同步。');
+    }
     const plan = buildProjectResourceImportPreview(
       session.sourceProject,
       target.project,
@@ -644,6 +647,10 @@ export class ProjectResourceImportService {
     }
 
     const selected = this.resolveSelection(session, request.resources);
+    if (session.library?.sync && (selected.length !== 1 || selected[0]?.kind !== 'character' ||
+        selected[0]?.id !== session.library.characterId || request.reuseDefinitions?.length)) {
+      throw this.error('PROJECT_RESOURCE_SELECTION_UNSUPPORTED', targetRoot, '同步只能使用已选定的角色和版本，不复用其他角色定义。');
+    }
     const closure = collectProjectResourceClosure(session.sourceProject, selected);
     if (closure.issues.length > 0) {
       throw this.error(
@@ -862,7 +869,22 @@ export class ProjectResourceImportService {
             selections: selected,
           });
 
-          if (session.library && candidate.importedCharacters.length) {
+          let syncFiles: Set<string> | undefined;
+          if (session.library?.sync) {
+            const stagedCharacter = candidate.importedCharacters[0];
+            if (!stagedCharacter) throw this.error('PROJECT_RESOURCE_SELECTION_UNSUPPORTED', targetRoot, '同步版本没有可用角色。');
+            const updated = applyResourceLibraryCharacterSync(current.project, session.library.sync.previous, session.sourceProject,
+              candidate.project, session.library.sync.installedCharacterId, stagedCharacter, session.library.sync.context);
+            candidate.project = updated.project;
+            const existing = new Set(current.project.assets.map(item => item.id));
+            candidate.importedAssets = updated.project.assets.filter(asset => !existing.has(asset.id));
+            syncFiles = new Set(candidate.importedAssets.map(asset => path.basename(asset.relativePath)));
+            candidate.importedCharacters = [];
+            candidate.importedAnimations = [];
+            candidate.importedVoiceProfiles = [];
+            candidate.reusedAssetIds = [];
+            candidate.nameConflicts = [];
+          } else if (session.library && candidate.importedCharacters.length) {
             const { entryId, versionId, characterId } = session.library;
             const installed = candidate.importedCharacters.map(character => character.importProvenance?.sourceDefinitionId === characterId
               ? { ...character, importProvenance: { ...character.importProvenance, library: { entryId, versionId, mode: 'follow' as const } } }
@@ -906,6 +928,7 @@ export class ProjectResourceImportService {
           }
 
           for (const file of filesToCopy) {
+            if (syncFiles && !syncFiles.has(file.fileName)) continue;
             const targetPath = await this.fileSystem.copyIntoAssetsAtomically(
               transaction.projectRoot,
               file.sourcePath,
@@ -1307,6 +1330,13 @@ export class ProjectResourceImportService {
       revision: snapshot.revision,
       openInstanceId: snapshot.openInstanceId,
     };
+  }
+
+  hasActiveLibrarySelection(entryId: string, versionId: string) {
+    this.pruneSelections();
+    return [...this.selections.values()].some(({ library }) =>
+      library?.entryId === entryId && (library.versionId === versionId ||
+        library.sync?.previous.id === versionId || library.sync?.context?.earlierVersions?.has(versionId)));
   }
 
   private getSelection(sourceToken: string): SelectionSession | null {
