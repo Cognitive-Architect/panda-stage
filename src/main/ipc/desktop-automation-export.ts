@@ -67,6 +67,7 @@ export function createDesktopExportJobs(
         diagnostics: native.diagnostics, deliveryWarnings: native.deliveryWarnings, recoveryPath: native.recoveryPath,
         incomplete: native.incomplete,
         ...(native.status === 'completed' && { outputPath: exporter.getCompletedOutputPath(native.jobId) ?? native.outputPath ?? native.outputDirectory,
+          ...(native.exportStats && { exportStats: native.exportStats }),
           ...(job.media && { media: job.media }) }) }),
     };
   };

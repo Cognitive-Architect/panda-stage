@@ -33,12 +33,15 @@ export async function openExportFrameCheckpoint(
   shots: Project['shots'],
   type: FrameType,
   solidClear: boolean,
+  unavailable?: (reason: string) => void,
 ): Promise<ExportFrameCheckpoint | undefined> {
   const { candidate, media } = input;
+  const miss = (reason: string) => { unavailable?.(reason); return undefined; };
   if (candidate.dirtyAtCapture !== false || !candidate.projectRoot || candidate.projectId !== candidate.project.id ||
-      !Array.isArray(candidate.mediaManifest) || shots.length === 0 ||
-      shots.some(shot => shot.sharedSceneLink || shot.dialogues.length ||
-        shot.layers.some(layer => layer.source.kind !== 'asset'))) return undefined;
+      !Array.isArray(candidate.mediaManifest) || shots.length === 0) return miss('snapshot-ineligible');
+  if (shots.some(shot => shot.sharedSceneLink)) return miss('shared-scene');
+  if (shots.some(shot => shot.dialogues.length)) return miss('dialogue');
+  if (shots.some(shot => shot.layers.some(layer => layer.source.kind !== 'asset'))) return miss('non-image-layer');
 
   const manifest = new Map(candidate.mediaManifest.filter(entry => entry.kind === 'image').map(entry => [entry.assetId, entry]));
   const images = new Map(media.filter(item => item.kind === 'image').map(item => [item.assetId, item]));
@@ -48,7 +51,7 @@ export async function openExportFrameCheckpoint(
     const item = manifest.get(id);
     const frozen = images.get(id);
     if (!item || !frozen || item.mimeType !== frozen.mimeType || !/^[0-9a-f]{64}$/u.test(item.sha256) ||
-        !isFrozenStill(frozen)) return undefined;
+        !isFrozenStill(frozen)) return miss('unverified-still');
     mediaIdentity.push([id, item.mimeType, item.sha256]);
   }
   // The formal preparation store has already verified these exact frozen bytes.
@@ -61,8 +64,8 @@ export async function openExportFrameCheckpoint(
   ])).toString('hex');
   const { width, height } = candidate.renderSettings;
   try {
-    return await ExportFrameCheckpoint.open(directory, identity, type, width * height * 4);
-  } catch { return undefined; }
+    return await ExportFrameCheckpoint.open(directory, identity, type, width * height * 4) ?? miss('checkpoint-storage');
+  } catch { return miss('checkpoint-storage'); }
 }
 
 /** A bounded prefix of valid frames survives an encoder failure, abort, or

@@ -149,6 +149,21 @@ export interface ExportJobRecord {
   diagnostics?: string[];
   deliveryWarnings?: string[];
   recoveryPath?: string;
+  exportStats?: {
+    elapsedMs: number;
+    intervals: Record<string, number>;
+    renderedFrames: number;
+    renderedByShot?: Record<string, number>;
+    discardedCaptures: number;
+    visualReuseFrames: number;
+    checkpointFrames: number;
+    encodedReuseFrames: number;
+    encoderInputFrames: number;
+    encoderInputBytes: number;
+    route: 'track' | 'segments' | 'pipe' | 'sequence';
+    checkpoint: string;
+    fallbacks: string[];
+  };
 }
 
 interface FrameExportMetrics {
@@ -1326,7 +1341,6 @@ export class ExportService {
     let lastMark = startedAt;
     const intervals: Record<string, number> = {};
     const mark = (name: string) => {
-      if (!trace) return;
       const now = performance.now();
       intervals[name] = Math.round(now - lastMark);
       lastMark = now;
@@ -1436,14 +1450,20 @@ export class ExportService {
       );
       let visualReuse = createVisualReuse();
       let checkpointPath = this.renderer.visualCacheIdentity;
+      let checkpointStatus = 'inactive';
       const openCheckpoint = () => {
         checkpointPath = this.renderer.visualCacheIdentity;
-        return this.visualIntermediate?.active && !videoSupply && !this.renderer.directTargetOutput &&
-          process.env.PANDA_STAGE_O1_MEASURE_TRANSPORT !== '1'
-          ? openExportFrameCheckpoint(this.visualIntermediate.checkpointDirectory,
-            JSON.stringify([this.visualIntermediate.rendererIdentity, checkpointPath]),
-            input, range?.shots ?? project.shots, rgbaAttemptId ? 'rgba' : 'png', solidClear)
-          : undefined;
+        if (!this.visualIntermediate?.active || videoSupply || this.renderer.directTargetOutput ||
+            process.env.PANDA_STAGE_O1_MEASURE_TRANSPORT === '1') {
+          checkpointStatus = !this.visualIntermediate?.active ? 'inactive' : videoSupply ? 'video-supply' :
+            this.renderer.directTargetOutput ? 'direct-target' : 'transport-measurement';
+          return undefined;
+        }
+        checkpointStatus = 'available';
+        return openExportFrameCheckpoint(this.visualIntermediate.checkpointDirectory,
+          JSON.stringify([this.visualIntermediate.rendererIdentity, checkpointPath]),
+          input, range?.shots ?? project.shots, rgbaAttemptId ? 'rgba' : 'png', solidClear,
+          reason => { checkpointStatus = reason; });
       };
       let checkpoint = await openCheckpoint();
       let renderPathStable = true;
@@ -1521,6 +1541,20 @@ export class ExportService {
       };
       const frameSchedule = () => exportScope ? iterateScopedExportFrames(project, exportScope, settings.fps)
         : iterateFormalProjectFrameSchedule(project, settings.fps);
+      const shots = range?.shots ?? project.shots;
+      // Keep receipts bounded even for long productions. Missing detail is
+      // distinct from a measured zero (including a completely reused track).
+      const renderedByShot = shots.length <= 64 ? new Map(shots.map(shot => [shot.id, 0])) : undefined;
+      let renderedFrames = 0;
+      let discardedCaptures = 0;
+      let encoderInputFrames = 0;
+      const fallbacks: string[] = [];
+      const discardAttempt = (reason: string) => {
+        fallbacks.push(reason);
+        discardedCaptures += renderedFrames;
+        renderedFrames = encoderInputFrames = 0;
+        renderedByShot?.forEach((_, id) => renderedByShot.set(id, 0));
+      };
       const renderAttempt = (segments?: {
         skip: (index: number) => Promise<boolean>;
         write: (index: number, bytes: Uint8Array) => Promise<void>;
@@ -1555,16 +1589,23 @@ export class ExportService {
           rgbaAttemptId,
           coalesceFrameUpdates: true,
           beforeCapture: yieldToObservation,
-          captureCompleted: () => { framesInTurn++; },
+          captureCompleted: shotId => {
+            framesInTurn++;
+            renderedFrames++;
+            if (shotId && renderedByShot) renderedByShot.set(shotId, (renderedByShot.get(shotId) ?? 0) + 1);
+          },
           visualReuse: segments ? undefined : visualReuse,
           checkpoint: () => !segments && this.visualIntermediate?.active &&
             checkpointPath === this.renderer.visualCacheIdentity ? checkpoint : undefined,
           trace,
-          write: (fileName, bytes, frameIndex) => segments ? segments.write(frameIndex, bytes) : pipe
-            ? new Promise<void>((resolve, reject) => {
-              pipe!.write(bytes, error => error ? reject(pipeError ?? error) : resolve());
-            })
-            : this.fileSystem.writeFrame(renderDirectory, fileName, bytes),
+          write: (fileName, bytes, frameIndex) => {
+            encoderInputFrames++;
+            return segments ? segments.write(frameIndex, bytes) : pipe
+              ? new Promise<void>((resolve, reject) => {
+                pipe!.write(bytes, error => error ? reject(pipeError ?? error) : resolve());
+              })
+              : this.fileSystem.writeFrame(renderDirectory, fileName, bytes);
+          },
         },
         videoSupply,
       );
@@ -1603,6 +1644,8 @@ export class ExportService {
             await assertOutputTargetUnchanged();
             this.throwIfCancelled(active);
             record.completedFrames = 0;
+            discardAttempt('segments');
+            mark('rejectedSegmentsMs');
             rgbaAttemptId = ordinaryAttempt;
             visualReuse = createVisualReuse();
             checkpoint = await openCheckpoint();
@@ -1686,6 +1729,7 @@ export class ExportService {
           pipe = undefined;
           pipeCompletion = undefined;
           record.completedFrames = 0;
+          discardAttempt(h264Encoder ? 'hardware' : rawFailed ? 'rgba' : 'png-stream');
           mark('rejectedAttemptAndCleanupMs');
           record.deliveryWarnings = [...(record.deliveryWarnings ?? []), h264Encoder
             ? '硬件 H.264 尝试失败，已按同一冻结输入重新用软件编码。' : rawFailed
@@ -1770,12 +1814,21 @@ export class ExportService {
       finalOutputStagingPath = null;
       mark('cleanupAndPublishMs');
       await visualReuse?.publish();
+      const elapsedMs = Math.round(performance.now() - startedAt);
+      const route = restoredVideo ? 'track' : segmented ? 'segments' : pipe ? 'pipe' : 'sequence';
+      record.exportStats = {
+        elapsedMs, intervals, route, checkpoint: checkpointStatus, fallbacks,
+        renderedFrames, discardedCaptures, encoderInputFrames, encoderInputBytes: render.totalBytes,
+        ...(renderedByShot && { renderedByShot: Object.fromEntries(renderedByShot) }),
+        visualReuseFrames: render.reusedVisualFrames ?? 0, checkpointFrames: render.resumedFrames ?? 0,
+        encodedReuseFrames: restoredVideo ? record.totalFrames : render.encodedFramesReused ?? 0,
+      };
       if (trace) console.info('PANDA_STAGE_O1_EXPORT ' + JSON.stringify({
         jobId: active.jobId, attemptId: record.attemptId, snapshotId: record.snapshotId,
         framePayload: rgbaAttemptId ? 'rgba8' : 'png', hardwareEncoder: rgbaAttemptId ? h264Encoder : undefined,
-        sink: pipe ? 'pipe' : 'sequence', width: settings.width, height: settings.height, fps: settings.fps,
+        sink: route, width: settings.width, height: settings.height, fps: settings.fps,
         frameCount: record.totalFrames, payloadBytes: render.totalBytes,
-        elapsedMs: Math.round(performance.now() - startedAt), intervals, render,
+        elapsedMs, intervals, render, exportStats: record.exportStats,
       }));
       this.completedOutputPaths.set(active.jobId, resolvedOutputPath);
       record.status = 'completed';
@@ -2028,7 +2081,7 @@ export class ExportService {
       rgbaAttemptId?: string;
       coalesceFrameUpdates?: boolean;
       beforeCapture?: () => Promise<void> | undefined;
-      captureCompleted?: () => void;
+      captureCompleted?: (shotId?: string) => void;
       visualReuse?: ReturnType<typeof prepareFrozenVisualReuse>;
       checkpoint?: () => ExportFrameCheckpoint | undefined;
       trace?: boolean;
@@ -2204,7 +2257,7 @@ export class ExportService {
             );
           }
           const rendered = await capturing;
-          schedule?.captureCompleted?.();
+          schedule?.captureCompleted?.(request.shotId);
           if (timing) timing.renderRoundTripMs += performance.now() - before;
           this.throwIfCancelled(active);
           if (

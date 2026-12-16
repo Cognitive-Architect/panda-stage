@@ -263,6 +263,8 @@ it('resumes accepted pixels after a failed formal video, redraws a damaged entry
     const trackResume = path.join(root, 'track-resumed.mp4');
     const withTrack = await makeService(undefined, 'driver-c').startFormalExport(input(trackResume, 6), async () => {}).completion;
     expect(withTrack).toMatchObject({ render: { reusedEncodedVideo: true, totalBytes: 0 } });
+    expect(withTrack.exportStats).toMatchObject({ renderedFrames: 0, encodedReuseFrames: 12,
+      encoderInputFrames: 0, encoderInputBytes: 0, route: 'track', renderedByShot: { [shot.id]: 0 } });
     expect(captures).toEqual([]);
     expect(windowStarts).toBe(0);
     expect(await decoded(trackResume)).toEqual(await decoded(baseline));

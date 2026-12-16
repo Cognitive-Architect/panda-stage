@@ -111,6 +111,8 @@ it('joins verified independent GOPs, rerenders only the edited interval and reco
     expect(revised.result).toMatchObject({ render: { encodedSegmentsReused: 2, encodedFramesReused: 60 },
       probe: { hasAudio: true, frameCount: 108, fps } });
     expect(revised.captures).toEqual(Array.from({ length: 48 }, (_, index) => index + 48));
+    expect(revised.result.exportStats).toMatchObject({ route: 'segments', renderedFrames: 48,
+      encoderInputFrames: 48, encodedReuseFrames: 60, renderedByShot: { [shots[0]!.id]: 0, [shots[1]!.id]: 48 } });
     const decoded = async (file: string) =>
       (await run(ffmpegPath, ['-v', 'error', '-i', file, '-map', '0:v:0', '-map', '0:a:0', '-f', 'framemd5', '-'],
         { timeout: 6000 })).stdout;
@@ -138,6 +140,8 @@ it('joins verified independent GOPs, rerenders only the edited interval and reco
     rejectedJoin = true;
     const fallback = await deliver('safe-fallback', edited);
     expect(fallback.result.render).not.toHaveProperty('encodedSegmentsReused');
+    expect(fallback.result.exportStats).toMatchObject({ fallbacks: ['segments'], discardedCaptures: 48,
+      encodedReuseFrames: 0, encoderInputFrames: 108 });
     expect(fallback.result.deliveryWarnings?.join(' ')).toContain('按原方式导出');
     expect(fallback.result.diagnostics).toContain('独立 MP4：片段拼接失败。');
     expect(fallback.result.probe).toMatchObject({ hasAudio: true, frameCount: 108, fps });
