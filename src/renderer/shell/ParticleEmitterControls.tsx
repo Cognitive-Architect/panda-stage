@@ -1,5 +1,6 @@
+import { ParticleAdvancedControls } from './ParticleAdvancedControls';
 import { useState, useSyncExternalStore } from 'react';
-import type { Layer, Project } from '../../domain';
+import type { Layer, Project, Shot } from '../../domain';
 import { DEFAULT_PARTICLE_EMITTER, type ParticleEmitter } from '../../domain/models/particleEmitter';
 import { setParticleEmitter } from '../../domain/services/ParticleEmitterService';
 import { editorProjectStore } from '../stores/EditorProjectStore';
@@ -18,8 +19,8 @@ const numberFields = [
   ['sizeVariation', '大小随机比例', 0, 0.95, 0.01], ['seed', '随机种子', 0, 0xffff_ffff, 1],
 ] as const;
 
-function EmitterForm({ project, selected, shotId, timeMs, disabled }: {
-  project: Project; selected?: Layer; shotId: string; timeMs: number; disabled: boolean;
+function EmitterForm({ project, selected, shot, timeMs, disabled }: {
+  project: Project; selected?: Layer; shot: Shot; timeMs: number; disabled: boolean;
 }) {
   const [draft, setDraft] = useState<ParticleEmitter>(() => selected?.particleEmitter ??
     { ...DEFAULT_PARTICLE_EMITTER, startMs: timeMs });
@@ -31,7 +32,7 @@ function EmitterForm({ project, selected, shotId, timeMs, disabled }: {
     if (disabled) return;
     try {
       const result = editorProjectStore.editProjectWithResult(project => {
-        const changed = setParticleEmitter(project, shotId, { layerId: selected?.id, assetId, emitter: draft });
+        const changed = setParticleEmitter(project, shot.id, { layerId: selected?.id, assetId, emitter: draft });
         return { project: changed.project, value: changed.layer.id };
       }, selected ? '编辑粒子发射器' : '放置粒子发射器');
       selectionStore.setSelectedLayerIds([result.value], result.value);
@@ -53,9 +54,10 @@ function EmitterForm({ project, selected, shotId, timeMs, disabled }: {
         <option value="drain">剩余粒子自然消散</option><option value="cut">结束时立即隐藏</option>
       </select></label>
     </div>
+    <ParticleAdvancedControls project={project} shot={shot} selected={selected} draft={draft} setDraft={setDraft} timeMs={timeMs} />
     <Button type="submit" variant="secondary" disabled={disabled || !assetId}>{selected ? '保存发射器设置' : '在画布放置发射器'}</Button>
     {selected && <Button type="button" variant="secondary" disabled={disabled}
-      onClick={() => editorProjectStore.editProject(project => setParticleEmitter(project, shotId, { layerId: selected.id, emitter: null }).project,
+      onClick={() => editorProjectStore.editProject(project => setParticleEmitter(project, shot.id, { layerId: selected.id, emitter: null }).project,
         '移除发射器设置')}>恢复为普通图层</Button>}
     {images.length === 0 && <p>先将一张粒子图片导入项目，透明 PNG 可保留柔边。</p>}
     {error && <p role="alert">{error}</p>}
@@ -73,6 +75,6 @@ export function ParticleEmitterControls({ disabled = false }: { disabled?: boole
   return <details className="animation-key-selection">
     <summary>{selected ? `粒子发射器 · ${selected.name}` : '粒子发射器'}</summary>
     <EmitterForm key={`${shot.id}:${selected?.id ?? 'new'}:${JSON.stringify(selected?.particleEmitter ?? '')}`}
-      project={snapshot.project} selected={selected} shotId={shot.id} timeMs={currentTimeMs} disabled={disabled} />
+      project={snapshot.project} selected={selected} shot={shot} timeMs={currentTimeMs} disabled={disabled} />
   </details>;
 }

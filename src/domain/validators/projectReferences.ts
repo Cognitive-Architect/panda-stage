@@ -583,6 +583,13 @@ export function validateProjectReferences(
       shot.audioClips.map((clip) => [clip.id, clip]),
     );
     shot.layers.forEach((layer, layerIndex) => {
+      const appearance = layer.particleEmitter?.appearance;
+      const emitterPath = [...pathPrefix, 'layers', layerIndex, 'particleEmitter', 'appearance'];
+      if (appearance?.kind === 'sequence' && appearance.assetIds.some(id => assets.get(id)?.kind !== 'image'))
+        addIssue(context, emitterPath, 'Particle sequence references an unknown or non-image asset.');
+      if (appearance?.kind === 'graphic' && !(project.animations ?? []).some(row => row.id === appearance.animationId))
+        addIssue(context, emitterPath, 'Particle Graphic source does not exist.');
+
       if (layer.source.kind === 'asset') {
         const asset = assets.get(layer.source.assetId);
         if (!asset || asset.kind !== 'image') {

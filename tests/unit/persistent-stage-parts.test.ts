@@ -52,3 +52,11 @@ describe('persistent formal Stage local visual nodes', () => {
     expect(canRetainStagePartNodes(before, decodedAgain)).toBe(false);
   });
 });
+
+it('invalidates native Stage nodes on a particle seek even when local bounds and brush stay the same', () => {
+  const baseline = stageParts();
+  const at = (frameKey: string) => ({ ...baseline, parts: baseline.parts.map(part =>
+    ({ ...part, particleBatch: { frameKey, sprites: [] } })) });
+  expect(canRetainStagePartNodes(at('2500'), at('2500'))).toBe(true);
+  expect(canRetainStagePartNodes(at('2500'), at('2542'))).toBe(false);
+});

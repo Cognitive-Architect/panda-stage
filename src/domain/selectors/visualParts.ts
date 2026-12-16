@@ -1,3 +1,5 @@
+import { applyParticleTextures, particleTextures, sampleAttachedParticles } from '../particle-attachment';
+import type { Shot } from '../models/shot';
 import { sampleParticleEmitter, type ParticleBatch } from '../particle-emitter';
 import { buildStageLayerRenderInstruction } from '../../shared/stage/layer-render-contract';
 import { buildCoverageMaskClips, type CoverageMaskClip, type CoverageMaskGeometryIssue } from './coverageMaskGeometry';
@@ -1772,22 +1774,33 @@ export function resolveLayerVisualParts(
     const asset = imageAsset(project, evaluated.assetId || source.assetId, layer.id);
     if (layer.particleEmitter) {
       const localTime = timeMs;
-      const sprites = sampleParticleEmitter(layer.particleEmitter, localTime);
+      const sampled = 'durationMs' in shot && 'timelineEvents' in shot
+        ? sampleAttachedParticles(project, shot as Shot, layer, evaluated, localTime)
+        : sampleParticleEmitter(layer.particleEmitter, localTime);
+      const appearance = layer.particleEmitter.appearance;
+      const textures = particleTextures(project, layer.particleEmitter);
+      const textureIds = [...new Set(textures.map(row => row.assetId))];
+      const sprites = applyParticleTextures(sampled, textures, Boolean(appearance && 'playback' in appearance && appearance.playback === 'loop'));
       const width = asset.width, height = asset.height;
       let left = -width / 2, right = width / 2, top = -height / 2, bottom = height / 2;
       for (const sprite of sprites) {
-        left = Math.min(left, sprite.x - width * sprite.scale / 2);
-        right = Math.max(right, sprite.x + width * sprite.scale / 2);
-        top = Math.min(top, sprite.y - height * sprite.scale / 2);
-        bottom = Math.max(bottom, sprite.y + height * sprite.scale / 2);
+        const scale = sprite.affine ? Math.max(Math.hypot(sprite.affine.a, sprite.affine.b), Math.hypot(sprite.affine.c, sprite.affine.d)) : 1;
+        const radius = Math.hypot(width, height) * sprite.scale * scale / 2;
+        left = Math.min(left, sprite.x - radius);
+        right = Math.max(right, sprite.x + radius);
+        top = Math.min(top, sprite.y - radius);
+        bottom = Math.max(bottom, sprite.y + radius);
       }
       const part: LayerVisualPart = { partId: `${layer.id}:particle-batch`, ownerLayerId: layer.id, slot: 'single',
         source: { kind: 'asset', assetId: asset.id }, assetId: asset.id, localRect: centeredRect(asset),
         rotationDeg: 0, flipX: false, drawOrder: 0, ownerZIndex: evaluated.zIndex,
-        particleBatch: { frameKey: `${localTime}:${JSON.stringify(layer.particleEmitter)}`, sprites },
+        particleBatch: { frameKey: `${localTime}:${JSON.stringify(layer.particleEmitter)}${JSON.stringify(textures)}${layer.particleEmitter.anchor || layer.particleEmitter.driver ||
+          layer.particleEmitter.space === 'world' ? ':' + JSON.stringify(sprites) : ''}`, sprites,
+          appearance, blend: layer.particleEmitter.blend, textureIds },
       };
       return { ...baseResult(evaluated, 'particle-emitter', null, [part], null, {
-        required: [{ assetId: asset.id, reason: 'current-layer' }], candidates: [], fallback: [],
+        required: [...new Set([asset.id, ...textureIds])].map(assetId => ({ assetId, reason: 'current-layer' })),
+        candidates: [], fallback: [],
       }), combinedLocalBounds: { x: left, y: top, width: right - left, height: bottom - top } };
     }
     const previous = ordinaryBitmapLocal.get(layer);

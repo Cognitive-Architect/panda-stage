@@ -847,6 +847,9 @@ function collectResourceClosure(
     ]) {
       for (const layer of snapshot.layers) {
         collectShotLayerSource(layer.source, label);
+        const particle = layer.particleEmitter?.appearance;
+        if (particle?.kind === 'sequence') for (const id of particle.assetIds) collectAsset(id, 'image', label);
+        if (particle?.kind === 'graphic') collectAnimation(particle.animationId, label);
         for (const value of Object.values(layer.compositionOverrides ?? {})) if (value.kind === 'actor') {
           collectedTemplateCharacterIds.add(value.characterId);
           collectCharacter(value.characterId);
@@ -1395,6 +1398,9 @@ function collectTemplateDirectDependencyIds(
       if (link) for (const member of scenes.get(link.sharedSceneId)?.members ?? []) collectSource(member.source);
       for (const layer of content.layers) {
         collectSource(layer.source);
+        const particle = layer.particleEmitter?.appearance;
+        if (particle?.kind === 'sequence') for (const id of particle.assetIds) assetIds.add(id);
+        if (particle?.kind === 'graphic') animationIds.add(particle.animationId);
         for (const assetId of layerAppearanceAssetIds(layer.characterAppearance)) assetIds.add(assetId);
         for (const record of parkedRigRecords(layer)) {
           for (const id of Object.values(record.registeredPartImages ?? {})) assetIds.add(id);

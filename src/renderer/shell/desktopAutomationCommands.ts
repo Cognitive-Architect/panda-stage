@@ -1,4 +1,5 @@
-import { sampleParticleEmitter } from '../../domain/particle-emitter';
+import { evaluateShotAtTime } from '../../domain/evaluate-shot-at-time';
+import { sampleAttachedParticles } from '../../domain/particle-attachment';
 import { setParticleEmitter } from '../../domain/services/ParticleEmitterService';
 import { bindEffectCue, effectDrivers, generateLinkedBurst, setEffectMarker, unbindEffectCue } from '../../domain/services/EffectCueService';
 import { collectCompositionAudioOccurrences } from '../../domain/composition-audio-occurrences';
@@ -913,7 +914,9 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       const shot = current.project.shots.find(row => row.id === command.shotId);
       const layer = shot?.layers.find(row => row.id === command.layerId);
       if (!shot || !layer?.particleEmitter) return fail('NOT_FOUND', '找不到粒子发射器。');
-      const particles = sampleParticleEmitter(layer.particleEmitter, Math.min(command.timeMs, shot.durationMs));
+      const time = Math.min(command.timeMs, shot.durationMs);
+      const evaluated = evaluateShotAtTime(shot, time, current.project).layers.find(row => row.id === layer.id);
+      const particles = evaluated ? sampleAttachedParticles(current.project, shot, layer, evaluated, time) : [];
       return outcome(current.revision, { command: command.name, layerId: layer.id, timeMs: command.timeMs, particles });
     }
     if (command.name === 'effects.inspect') {

@@ -320,6 +320,9 @@ function visitAssetReferences(project: Project, register: RegisterReference, onl
   const scanPartInstance = (
     layer: Project['shots'][number]['layers'][number], layerPath: string, label: string,
   ): void => {
+    if (layer.particleEmitter?.appearance?.kind === 'sequence') add(layer.particleEmitter.appearance.assetIds, {
+      kind: 'shot-layer', path: `${layerPath}.particleEmitter.appearance.assetIds`, label: `${label}的粒子发射器“${layer.name}”`,
+    });
     if (layer.parkedRigPerformance || layer.parkedRigBacklog?.length) {
       add([
         ...[...parkedRigVisualSources(layer)].flatMap(source => source.kind === 'image' ? [source.assetId] : []),
@@ -625,6 +628,10 @@ export function scanAnimationDefinitionReferences(
     label: string,
   ): void => {
     content.layers.forEach((layer, layerIndex) => {
+      if (layer.particleEmitter?.appearance?.kind === 'graphic' && layer.particleEmitter.appearance.animationId === animationId) {
+        references.push({ kind: 'shot-layer', path: `${path}.layers[${layerIndex}].particleEmitter.appearance.animationId`,
+          label: `${label}的粒子发射器“${layer.name}”` });
+      }
       if (layer.source.kind === 'animation' && layer.source.animationId === animationId) {
         const isBackground = content.backgroundLayerId === layer.id;
         references.push({

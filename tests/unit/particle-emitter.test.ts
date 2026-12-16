@@ -61,3 +61,93 @@ it('expires each particle at its exact lifetime; burst, continuous drain and imm
   expect(sampleParticleEmitter(continuous, 550)).toEqual([]);
   expect(ParticleEmitterSchema.safeParse({ ...continuous, durationMs: 9000, count: 256, frequency: 60 }).success).toBe(false);
 });
+
+it('leaves world particles at the moving target birth point and lets local particles follow the current target', async () => {
+  const { sampleAttachedParticles } = await import('../../src/domain/particle-attachment');
+  const { setEffectMarker } = await import('../../src/domain/services/EffectCueService');
+  const raw = buildProject();
+  const shot = raw.shots[0]!;
+  const moving = ProjectSchema.parse({ ...raw, shots: [{ ...shot, layers: shot.layers.map(layer => layer.id === IDS.layerChar ? { ...layer, x: 500, y: 600 } : layer),
+    timelineEvents: [{ id: '11111111-1111-4111-8111-111111111123', type: 'move', layerId: IDS.layerChar, startMs: 0, endMs: 1600,
+      from: { x: 500, y: 600 }, to: { x: 900, y: 600 }, easing: 'linear' }],
+  }] });
+  const marked = setEffectMarker(moving, IDS.shot, { name: 'At wrist', timeMs: 400 });
+  const base = { ...DEFAULT_PARTICLE_EMITTER, lifetimeMs: 1800, lifetimeVariation: 0, speed: 0, count: 1,
+    driver: { kind: 'marker' as const, id: marked.marker.id }, anchor: { layerId: IDS.layerChar, target: { kind: 'object' as const }, offset: { x: 20, y: 0 } },
+  };
+  const placed = setParticleEmitter(marked.project, IDS.shot, { assetId: IDS.assetBg, emitter: { ...base, space: 'world' } });
+  const reference = placed.layer;
+  const firstShot = placed.project.shots[0]!;
+  const time = 1000;
+  const sample = (project: typeof raw) => {
+    const shot = project.shots[0]!;
+    const evaluated = evaluateShotAtTime(shot, time, project).layers.find(row => row.id === reference.id)!;
+    const layer = shot.layers.find(row => row.id === reference.id)!;
+    return sampleAttachedParticles(project, shot, layer, evaluated, time)[0];
+  };
+  const before = sample(placed.project)!;
+  expect(before.ageMs).toBe(600);
+  expect(before.x + reference.x).toBeCloseTo(610);
+  const local = setParticleEmitter(placed.project, IDS.shot, { layerId: reference.id, emitter: { ...base, space: 'local' } });
+  expect(sample(local.project)!.x + reference.x).toBeCloseTo(760);
+  expect(sample(ProjectSchema.parse(JSON.parse(JSON.stringify(placed.project))))).toEqual(before);
+  expect(firstShot.layers.filter(layer => layer.particleEmitter)).toHaveLength(1);
+});
+
+it('integrates frequency keys and applies shapes, rotation, fade, and texture progress without needing previous frames', async () => {
+  const { applyParticleTextures, particleTextures } = await import('../../src/domain/particle-attachment');
+  const emitter = ParticleEmitterSchema.parse({ ...DEFAULT_PARTICLE_EMITTER, mode: 'continuous', count: 2,
+    durationMs: 1400, lifetimeMs: 800, lifetimeVariation: 0, gravity: 100, acceleration: 90, drag: 0.8,
+    frequencyKeys: [{ time: 0, value: 0, interpolation: 'step' }, { time: 400, value: 10, interpolation: 'linear' }],
+    shape: { kind: 'line', from: { x: -40, y: 0 }, to: { x: 40, y: 0 } },
+    spin: 45, opacityKeys: [{ time: 0, value: 1 }, { time: 1, value: 0 }],
+    colorKeys: [{ time: 0, color: '#ffffff' }, { time: 1, color: '#ff0000' }],
+    appearance: { kind: 'sequence', assetIds: [IDS.assetBg, IDS.assetChar2], fps: 10, playback: 'loop' },
+  });
+  expect(sampleParticleEmitter(emitter, 480)).toEqual([]);
+  expect(sampleParticleEmitter(emitter, 550).map(row => row.birthMs)).toEqual([expect.closeTo(500, 4), expect.closeTo(500, 4)]);
+  const direct = sampleParticleEmitter(emitter, 1000);
+  for (const time of [4, 20, 60, 500, 550, 999, 1500]) sampleParticleEmitter(emitter, time);
+  expect(sampleParticleEmitter(emitter, 1000)).toEqual(direct);
+  expect(direct[0]).toMatchObject({ opacity: expect.any(Number), rotationDeg: expect.any(Number), color: expect.stringMatching(/^#ff/) });
+  const selected = applyParticleTextures(direct, particleTextures(buildProject(), emitter), true);
+  expect(new Set(selected.map(row => row.assetId))).toEqual(new Set([IDS.assetBg, IDS.assetChar2]));
+});
+
+it('follows an actual authored wrist bone in local space and leaves world smoke at the original wrist pose', async () => {
+  const { buildBoneFixture, withBones } = await import('../helpers/boneTreeFixtures');
+  const { CharacterBoneService } = await import('../../src/domain/services/CharacterBoneService');
+  const { sampleAttachedParticles } = await import('../../src/domain/particle-attachment');
+  const { captureCharacterPartAnimationBasis } = await import('../../src/domain/character-part-animation');
+  const fixture = buildBoneFixture(3);
+  const shoulder = 'c1230000-1111-4111-8111-111111111100', wrist = 'c1230000-1111-4111-8111-111111111101';
+  const rigged = withBones(fixture.project, fixture.characterId, [
+    { id: shoulder, parentBoneId: null, restLocal: { x: 320, y: 320, rotationDeg: 0 }, partId: fixture.partIds[0] },
+    { id: wrist, parentBoneId: shoulder, restLocal: { x: 95, y: 0, rotationDeg: 0 }, partId: fixture.partIds[1] },
+  ]);
+  const edited = new CharacterBoneService().applyBonePose(rigged,
+    { shotId: fixture.shotId, layerId: fixture.layerId, boneId: shoulder, timeMs: 1000, autoKey: true },
+    { 'transform.rotationDeg': 70, 'transform.offsetY': 25 });
+  const emitter = { ...DEFAULT_PARTICLE_EMITTER, startMs: 0, count: 1, speed: 0, lifetimeMs: 2200, lifetimeVariation: 0,
+    anchor: { layerId: fixture.layerId, target: { kind: 'bone' as const, boneId: wrist } } };
+  const local = setParticleEmitter(edited, fixture.shotId, { assetId: IDS.assetBg, emitter: { ...emitter, space: 'local' } });
+  const world = setParticleEmitter(local.project, fixture.shotId, { layerId: local.layer.id, emitter: { ...emitter, space: 'world' } });
+  const get = (project: typeof edited, when: number, formal: boolean) => {
+    const shot = project.shots[0]!;
+    const view = formal ? evaluateExportShotAtTime(project, shot, when) : evaluateShotAtTime(shot, when, project);
+    const source = shot.layers.find(row => row.id === local.layer.id)!;
+    const evaluated = view.layers.find(row => row.id === source.id)!;
+    return sampleAttachedParticles(project, shot, source, evaluated, when)[0]!;
+  };
+  const atBirth = get(world.project, 0, false);
+  const worldAtUse = get(world.project, 1000, true);
+  const localAtUse = get(local.project, 1000, true);
+  expect(worldAtUse.x).toBeCloseTo(atBirth.x);
+  expect(worldAtUse.y).toBeCloseTo(atBirth.y);
+  expect(Math.hypot(localAtUse.x - atBirth.x, localAtUse.y - atBirth.y)).toBeGreaterThan(30);
+  expect(get(ProjectSchema.parse(JSON.parse(JSON.stringify(local.project))), 1000, false)).toEqual(localAtUse);
+  const actor = edited.characters.find(row => row.id === fixture.characterId);
+  if (actor?.mode !== 'adaptive-parts') throw new Error('missing rig');
+  const fixed = captureCharacterPartAnimationBasis(edited, actor, fixture.layerId).adaptiveBasis.fixedCharacterCenter;
+  expect(Number.isFinite(fixed.x)).toBe(true);
+});

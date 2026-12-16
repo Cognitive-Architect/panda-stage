@@ -332,6 +332,16 @@ function cloneShotContent(
         if (sourceLayerId && eventId) cloned.parkedRigActionLink = { ...link, sourceLayerId, eventId };
         else delete cloned.parkedRigActionLink;
       }
+      if (cloned.particleEmitter) {
+        const emitter = cloned.particleEmitter;
+        const anchorId = emitter.anchor && layerIds.get(emitter.anchor.layerId);
+        const remapDriver = { event: eventIds, audio: audioClipIds, dialogue: dialogueIds, 'dialogue-anchor': anchorIds, marker: markerIds };
+        const driverId = emitter.driver && remapDriver[emitter.driver.kind].get(emitter.driver.id);
+        cloned.particleEmitter = { ...emitter,
+          ...(emitter.anchor ? { anchor: anchorId ? { ...emitter.anchor, layerId: anchorId } : undefined } : {}),
+          ...(emitter.driver && driverId ? { driver: { ...emitter.driver, id: driverId } } : {}),
+        };
+      }
       if (cloned.maskTargets) {
         cloned.maskTargets = cloned.maskTargets
           .map((id) => layerIds.get(id))
@@ -808,9 +818,21 @@ export function buildShotFromTemplateSnapshot(
         };
       };
       const [parkedRigPerformance, ...parkedRigBacklog] = parkedRigRecords(layer).map(mapParked);
+      const emitter = layer.particleEmitter;
+      const appearance = emitter?.appearance;
+      const anchor = emitter?.anchor;
+      const actor = anchor && layerCharacterSource.get(anchor.layerId);
+      const particleEmitter = emitter ? { ...emitter,
+        ...(appearance?.kind === 'sequence' && remap.assetId ? { appearance: { ...appearance, assetIds: appearance.assetIds.map(remap.assetId) } } : {}),
+        ...(appearance?.kind === 'graphic' && remap.animationId ? { appearance: { ...appearance, animationId: remap.animationId(appearance.animationId) } } : {}),
+        ...(actor && anchor?.target.kind === 'part' && remap.partId ? { anchor: { ...anchor,
+          target: { ...anchor.target, partId: remap.partId(actor, anchor.target.partId) },
+        } } : {}),
+      } : undefined;
       return {
         ...layer,
         source: remapShotLayerSourceDefinition(layer.source, remap),
+        ...(particleEmitter ? { particleEmitter } : {}),
         ...(layer.compositionOverrides && remap.characterId ? { compositionOverrides: Object.fromEntries(
           Object.entries(layer.compositionOverrides).map(([id, value]) => [id, value.kind === 'actor'
             ? { ...value, characterId: remap.characterId!(value.characterId) } : value])) } : {}),

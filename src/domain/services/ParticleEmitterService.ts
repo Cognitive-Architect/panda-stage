@@ -1,3 +1,4 @@
+import { effectDriverTime } from '../models/effectCue';
 import type { Layer, Project } from '../models';
 import { ProjectSchema } from '../models/project';
 import { ParticleEmitterSchema, type ParticleEmitter } from '../models/particleEmitter';
@@ -15,6 +16,15 @@ export function setParticleEmitter(project: Project, shotId: string, input: {
   if (!shot) throw new Error('找不到放置发射器的镜头。');
   const emitter = input.emitter === null ? undefined : ParticleEmitterSchema.parse(input.emitter);
   if (emitter && emitter.startMs >= shot.durationMs) throw new Error('发射器起点须在镜头内。');
+  if (emitter?.anchor && (emitter.anchor.layerId === input.layerId || !shot.layers.some(row => row.id === emitter.anchor?.layerId))) {
+    throw new Error('发射锚点须是同一镜头中的另一个对象。');
+  }
+  if (emitter?.driver && effectDriverTime(shot, emitter.driver) === undefined) throw new Error('找不到发射器的时间驱动。');
+  const appearance = emitter?.appearance;
+  if (appearance?.kind === 'sequence' && appearance.assetIds.some(id => !project.assets.some(row => row.id === id && row.kind === 'image')))
+    throw new Error('序列包含找不到的图片。');
+  if (appearance?.kind === 'graphic' && !project.animations.some(row => row.id === appearance.animationId && row.frames.length && row.frames.every(frame => frame.assetId)))
+    throw new Error('找不到可取帧的 Graphic 或动画。');
   let layerId = input.layerId;
   if (!layerId) {
     if (!input.assetId || !emitter) throw new Error('请为新发射器选择一张图片。');

@@ -461,7 +461,7 @@ export function StagePartImages({
       x={render.x} y={render.y} offsetX={render.offsetX} offsetY={render.offsetY}
       scaleX={render.scaleX} scaleY={render.scaleY} rotation={render.rotationDeg}
       skewX={render.skewX ?? 0} skewY={render.skewY ?? 0}>
-      <ParticleSprites image={image} batch={part.particleBatch} width={render.width} height={render.height} />
+      <ParticleSprites image={image} batch={part.particleBatch} textures={structuredImages} width={render.width} height={render.height} />
     </Group>;
     if (pinWarp && orderedParts.length === 1) {
       // #1460: one shared evaluated mesh, painted as clipped affine triangles

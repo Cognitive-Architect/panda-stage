@@ -408,7 +408,9 @@ function buildFormalStageRenderModel(
                 ),
             )
         : [];
-    const resources: StageRenderResource[] = resourceAssetIds.map((assetId) => {
+    const completeResourceIds = [...new Set([...resourceAssetIds, ...visual.parts.flatMap(part => part.particleBatch?.textureIds ?? [])])]
+      .filter(id => !parts.some(part => part.asset.id === id));
+    const resources: StageRenderResource[] = completeResourceIds.map((assetId) => {
       const asset = imageAsset(project, assetId, layer.id);
       return {
         id: layer.id + ':fla-graphic-resource:' + asset.id,
