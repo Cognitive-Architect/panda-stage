@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { link, mkdir, unlink } from 'node:fs/promises';
+import { availableParallelism } from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { setImmediate } from 'node:timers/promises';
@@ -249,6 +250,35 @@ export async function runIndependentMp4<T>(options: {
   async function validate(segmentPath: string, chunk: Layout) {
     return adapter.inspectIndependentMp4(segmentPath, { ...profile, reordered, frameCount: chunk.count, keyFrames: [0] }, signal);
   }
+  // Every hit still has to pass the digest, decoder, IDR and clock checks.
+  // Probe a handful together, but accept their signatures in timeline order.
+  const batchSize = Math.max(1, Math.min(4, Math.floor(availableParallelism() / 2)));
+  const hits = matches.flatMap(({ hit, slot }, index) => hit && slot >= 0 ? [index] : []);
+  const checked = new Map<number, Awaited<ReturnType<typeof probe>>>();
+  async function probe(index: number) {
+    if (!privateCache) return;
+    const { slot, key } = matches[index]!;
+    const folder = path.join(privateCache, String(slot));
+    if (!await existingCacheFolder(folder)) return;
+    const chunk = layout[index]!;
+    const file = path.join(directory, chunk.name);
+    const cache = new EncodedExportCheckpoint(folder, key, segmentCacheBytes, options.cacheOwner);
+    const current = await cache.restore(file, signal);
+    const legacy = !current && chunk.legacyKey
+      ? await new EncodedExportCheckpoint(folder, chunk.legacyKey, segmentCacheBytes).restore(file, signal) : false;
+    const staged = current || legacy;
+    const found = staged ? await validate(file, chunk).catch(() => undefined) : undefined;
+    return { cache, staged, legacy, found };
+  }
+  async function readChecked(index: number) {
+    if (!checked.size) {
+      await Promise.all(hits.splice(0, batchSize).map(async i => checked.set(i, await probe(i))));
+      assertRoute();
+    }
+    const result = checked.get(index);
+    checked.delete(index);
+    return result;
+  }
   try {
     const renderResult = await render({
       skip: async index => {
@@ -269,26 +299,21 @@ export async function runIndependentMp4<T>(options: {
               encodedFramesReused += chunk.count;
             } catch { /* A filesystem without links can render this occurrence. */ }
           }
-          const slot = privateCache && (hit || writes > 0) && slotIndex >= 0 && path.join(privateCache, String(slotIndex));
-          const usableSlot = slot && await ownedFolder(slot) ? slot : undefined;
-          cache = usableSlot ? new EncodedExportCheckpoint(usableSlot, key, segmentCacheBytes, options.cacheOwner) : undefined;
-          const currentHit = hit && await cache?.restore(file, signal);
-          const priorHit = hit && !currentHit && usableSlot && chunk.legacyKey
-            ? await new EncodedExportCheckpoint(usableSlot, chunk.legacyKey, segmentCacheBytes).restore(file, signal)
-            : false;
-          if (currentHit || priorHit) {
-            try {
-              const found = await validate(file, chunk);
-              restored = !signature || signature === found;
-              if (restored) {
-                signature ??= found;
-                assertRoute();
-                if (priorHit && writes > 0 && cache) { writes--; await cache.retain(file, signal); }
-                encodedSegmentsReused++;
-                encodedFramesReused += chunk.count;
-              }
-            } catch { /* Rebuild the invalid or incompatible segment. */ }
-            if (!restored) await unlink(file);
+          const checked = hit && slotIndex >= 0 ? await readChecked(currentIndex) : undefined;
+          cache = checked?.cache;
+          if (checked?.staged) {
+            restored = Boolean(checked.found && (!signature || signature === checked.found));
+            if (restored) {
+              signature ??= checked.found;
+              assertRoute();
+              if (checked.legacy && writes > 0 && cache) { writes--; await cache.retain(file, signal); }
+              encodedSegmentsReused++;
+              encodedFramesReused += chunk.count;
+            } else await unlink(file);
+          }
+          if (!restored && !cache && privateCache && writes > 0 && slotIndex >= 0) {
+            const slot = path.join(privateCache, String(slotIndex));
+            if (await ownedFolder(slot)) cache = new EncodedExportCheckpoint(slot, key, segmentCacheBytes, options.cacheOwner);
           }
           assertRoute();
         }
