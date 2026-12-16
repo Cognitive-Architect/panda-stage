@@ -1504,6 +1504,27 @@ describe('ProjectResourceImportService integration', () => {
       memberOverrides: { [targetMember.memberId]: ['source', 'transform'] } });
     const updated = updateSharedSceneMember(reopened, targetScene.id, targetMember.memberId, { x: 540 });
     expect(updated.project.shots.map(shot => shot.layers[0]!.x)).toEqual([540, 810]);
+    const library = new LocalResourceLibraryService(projectService);
+    const catalog = path.join(dir, 'library');
+    await mkdir(catalog);
+    const published = await library.publishResource({ libraryDirectory: catalog, sourceProjectRoot: sourceRoot,
+      resource: { kind: 'shared-scene', id: scene.id } });
+    const standalone = await projectService.createAt(dir, 'standalone', { name: '独立片场' });
+    const libraryScope = { projectRoot: standalone.projectRoot, project: standalone.project, baseRevision: 0, openInstanceId: 9 };
+    const readSnapshot = () => ({ ...libraryScope, revision: 0 });
+    const libraryImporter = new ProjectResourceImportService({ projectService, getCurrentProjectSnapshot: readSnapshot });
+    const picked = await runLibraryOperation({ library, resources: libraryImporter, readSnapshot }, catalog,
+      { kind: 'select', entryId: published.entry.id }, libraryScope);
+    if (!picked.selection?.ok || picked.selection.status !== 'selected') throw new Error('No standalone scene.');
+    const sceneInput = { ...libraryScope, sourceToken: picked.selection.sourceToken, resources: [{ kind: 'shared-scene' as const, id: scene.id }] };
+    expect(libraryImporter.previewImport(sceneInput)).toMatchObject({ ok: true, assetCount: 1 });
+    await libraryImporter.importResources(sceneInput);
+    const standaloneScene = (await projectService.openReadOnly(standalone.projectRoot)).project;
+    expect(standaloneScene.shots).toEqual([]);
+    const standaloneArt = standaloneScene.assets[0]!;
+    expect(standaloneArt.name).toBe('MountainBg');
+    expect(standaloneScene.sharedScenes?.[0]?.members[0]?.source).toMatchObject({ kind: 'asset', assetId: standaloneArt.id });
+    expect(standaloneScene.sharedScenes?.[0]?.id).not.toBe(scene.id);
     expect(await readFile(path.join(sourceRoot, 'project.json'), 'utf8')).toBe(original);
   });
 

@@ -35,7 +35,7 @@ export function packLibraryResource(project: Project, resource: { kind: Resource
   const closure = collectProjectResourceClosure(project, [resource]);
   if (closure.issues.length) throw new Error(closure.issues[0]);
   const shots = project.shots.filter(shot => closure.wholeShotIds?.includes(shot.id));
-  const linkedScenes = new Set(shots.flatMap(shot => shot.sharedSceneLink ? [shot.sharedSceneLink.sharedSceneId] : []));
+  const linkedScenes = new Set(closure.sharedSceneIds);
   const subtitleStyles = [...new Map([project.subtitleStyles[0]!, ...closure.subtitleStyles].map(style => [style.id, style])).values()];
   return ProjectSchema.parse({
     schemaVersion: project.schemaVersion, id: versionId, name: item.name,

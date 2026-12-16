@@ -92,6 +92,7 @@ function optionTypeLabel(option: ProjectResourceImportOption): string {
     if (option.mode === 'composite') return '组合角色';
     return '单图角色';
   }
+  if (option.kind === 'shared-scene') return '共享布景';
   if (option.kind === 'whole-shot') return '完整镜头';
   if (option.kind === 'universal-motion') return '通用动作';
   if (option.kind === 'audio') return '声音';
@@ -129,7 +130,7 @@ function dependencyLabel(option: ProjectResourceImportOption): string {
 
 const resourceCategories = [
   ['all', '全部'], ['character', '角色'], ['animation', '元件与动画'],
-  ['performance', '预设与配方'], ['background', '背景'], ['prop', '道具'], ['audio', '声音'], ['shot-template', '镜头模板'],
+  ['performance', '预设与配方'], ['background', '背景'], ['prop', '道具'], ['audio', '声音'], ['shot-template', '镜头模板'], ['shared-scene', '共享布景'],
 ] as const;
 type ResourceCategory = (typeof resourceCategories)[number][0];
 function inCategory(item: ProjectResourceImportOption, category: ResourceCategory): boolean {
@@ -150,6 +151,7 @@ function resourceIcon(item: ProjectResourceImportOption) {
     case 'motion-preset':
     case 'action-recipe':
     case 'universal-motion':
+    case 'shared-scene':
     case 'whole-shot':
     case 'shot-template': return SquarePlay;
     default: return Image;

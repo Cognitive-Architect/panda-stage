@@ -55,6 +55,7 @@ export type ProjectResourceImportItemKind =
   | 'image' | 'audio'
   | 'shot-template'
   | 'whole-shot'
+  | 'shared-scene'
   | 'animation-segment'
   | 'motion-preset'
   | 'character-action'
@@ -103,6 +104,7 @@ export interface ProjectResourceImportClosure {
   /** Source template IDs whose dependencies are needed for either import mode. */
   shotTemplateIds: string[];
   wholeShotIds?: string[];
+  sharedSceneIds?: string[];
   animationSegmentIds?: string[];
   motionPresetIds?: string[];
   actionRecipeIds?: string[];
@@ -583,6 +585,7 @@ function collectResourceClosure(
   const collectedSubtitleStyles = new Map<string, SubtitleStyle>();
   const collectedShotTemplateIds: string[] = [];
   const collectedWholeShotIds: string[] = [];
+  const collectedSharedSceneIds = new Set<string>();
   const collectedSegmentIds = new Set<string>();
   const collectedPresetIds = new Set<string>();
   const collectedRecipeIds = new Set<string>();
@@ -767,6 +770,14 @@ function collectResourceClosure(
     }
   };
 
+  const collectScene = (id: string) => {
+    if (collectedSharedSceneIds.has(id)) return;
+    const scene = scenesById.get(id);
+    if (!scene) { issues.push('所选共享布景在来源工程中不存在。'); return; }
+    collectedSharedSceneIds.add(id);
+    for (const member of scene.members) collectShotLayerSource(member.source, `共享布景“${scene.name}”`);
+  };
+
   const collectShotTemplate = (templateId: string, whole = false,
     edits?: WholeShotOverrides): void => {
     const key = `${whole ? 'whole-shot' : 'shot-template'}:${templateId}`;
@@ -804,7 +815,7 @@ function collectResourceClosure(
         issues.push(`${templateLabel}引用的共享布景或实例关系已失效。`);
         return;
       }
-      for (const member of scene.members) collectShotLayerSource(member.source, `共享布景“${scene.name}”`);
+      collectScene(scene.id);
     }
     for (const { snapshot, label } of [
       { snapshot: template.snapshot, label: templateLabel },
@@ -910,6 +921,8 @@ function collectResourceClosure(
       collectShotTemplate(selection.id);
     } else if (selection.kind === 'whole-shot') {
       collectShotTemplate(selection.id, true, selection);
+    } else if (selection.kind === 'shared-scene') {
+      collectScene(selection.id);
     } else if (selection.kind === 'character-action') {
       const action = sharedAction(sourceProject, selection.id);
       if (!action) issues.push('所选共享角色动作不存在或身份不唯一');
@@ -953,6 +966,7 @@ function collectResourceClosure(
     subtitleStyles: [...collectedSubtitleStyles.values()],
     shotTemplateIds: collectedShotTemplateIds,
     ...(collectedWholeShotIds.length ? { wholeShotIds: collectedWholeShotIds } : {}),
+    ...(collectedSharedSceneIds.size ? { sharedSceneIds: [...collectedSharedSceneIds] } : {}),
     ...(collectedSegmentIds.size ? { animationSegmentIds: [...collectedSegmentIds] } : {}),
     ...(collectedPresetIds.size ? { motionPresetIds: [...collectedPresetIds] } : {}),
     ...(collectedRecipeIds.size ? { actionRecipeIds: [...collectedRecipeIds] } : {}),
@@ -1105,6 +1119,15 @@ export function buildProjectResourceImportCatalog(
       supported: unsupported === null,
       ...(unsupported ? { reason: unsupported } : {}),
     });
+  }
+
+  const targetSceneNames = new Set((targetProject.sharedScenes ?? []).map(scene => normalizeResourceName(scene.name)));
+  for (const scene of sourceProject.sharedScenes ?? []) {
+    const closure = collect([{ kind: 'shared-scene', id: scene.id }]);
+    const reason = closure.issues[0];
+    items.push({ id: scene.id, kind: 'shared-scene', name: scene.name, dependencyAssetCount: closure.assets.length,
+      dependencyAnimationCount: closure.animations.length, hasNameConflict: targetSceneNames.has(normalizeResourceName(scene.name)),
+      supported: reason === undefined, ...(reason ? { reason } : {}) });
   }
 
   const presetNames = new Set((targetProject.userMotionPresets ?? []).map(item => normalizeResourceName(item.name)));
@@ -1297,6 +1320,9 @@ function collectTemplateDirectDependencyIds(
     if (source.kind === 'animation') animationIds.add(source.animationId);
   };
   const scenes = new Map(sourceProject.sharedScenes?.map(scene => [scene.id, scene]));
+  for (const selection of selections) if (selection.kind === 'shared-scene') {
+    for (const member of scenes.get(selection.id)?.members ?? []) collectSource(member.source);
+  }
   const edited = new Map(selections.filter(item => item.kind === 'whole-shot').map(item => [item.id, item]));
   for (const template of shotSources(sourceProject, templateIds, wholeShotIds)) {
     const snapshot = template.authored
@@ -2926,6 +2952,7 @@ export function buildImportedProjectCandidate(options: {
     importedScenes.set(id, mapped);
     return mapped;
   };
+  for (const selection of selections ?? []) if (selection.kind === 'shared-scene') importScene(selection.id);
   const processedShots = new Set<string>();
   const importedTakeSets: NonNullable<Project['shotTakes']> = [];
   for (const selection of selectedOrder) {
@@ -3078,7 +3105,7 @@ export function buildImportedProjectCandidate(options: {
     });
     return additions.length ? { ...owner, actions: [...(owner.actions ?? []), ...additions] } : owner;
   });
-  const hasChanges = importedActions.length > 0 ||
+  const hasChanges = importedScenes.size > 0 || importedActions.length > 0 ||
     importedAssets.length > 0 ||
     importedAnimations.length > 0 ||
     cleanedCharacters.length > 0 ||
