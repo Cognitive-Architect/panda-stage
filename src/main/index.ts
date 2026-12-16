@@ -9,6 +9,7 @@ import {
 } from 'electron';
 import { lstat, mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { registerIpcHandlers } from './ipc/register-ipc-handlers';
 import type { ExportStartFormalRequest, ExportStartResponse } from '../shared/export-types';
 import { createDesktopFrameObservationJobs } from './ipc/desktop-automation-frame-observation';
@@ -16,6 +17,7 @@ import { createDesktopExportJobs } from './ipc/desktop-automation-export';
 import { startDesktopAutomation } from './ipc/desktop-automation';
 import { registerExportPreparationIpcHandlers } from './ipc/register-export-preparation-ipc-handlers';
 import { ExportService, type FullProbeExportResult } from './services/ExportService';
+import { ExportVisualIntermediate, fingerprintPackagedVisualRenderer } from './services/export-visual-intermediate';
 import { FileSystemService } from './services/FileSystemService';
 import { FormalOutputNameSeriesService } from './services/FormalOutputNameSeriesService';
 import { FFmpegAdapter } from './services/FFmpegAdapter';
@@ -93,6 +95,7 @@ import { createFlaStaticSnapshotBitmapMediaLookup } from './services/fla-static-
 let mainWindow: BrowserWindow | null = null;
 const hiddenWindowManager = new HiddenWindowManager();
 let exportService: ExportService | null = null;
+let frameObservationJobs: ReturnType<typeof createDesktopFrameObservationJobs> | null = null;
 let exportPreparationService: ExportPreparationService | null = null;
 let exportFileSystem: FileSystemService | null = null;
 const formalOutputNameSeries = new FormalOutputNameSeriesService();
@@ -310,10 +313,41 @@ async function initialize(): Promise<void> {
     ffprobePath: mediaTools.ffprobePath,
   });
   exportFileSystem = new FileSystemService();
-  exportService = new ExportService(
-    hiddenWindowManager,
-    exportFileSystem,
-    ffmpegAdapter,
+  const visualIntermediate = app.isPackaged && !process.env.VITE_DEV_SERVER_URL ? new ExportVisualIntermediate(
+    path.join(app.getPath('userData'), 'export-visual-intermediate'),
+  ) : undefined;
+  if (visualIntermediate) {
+    // The cache is disposable. Don't block the Editor or bundled CLI's
+    // cold launch while Chromium discovers its actual raster backend.
+    void (async () => {
+      const gpu = await Promise.race([
+        app.getGPUInfo('complete').catch(() => undefined),
+        delay(800, undefined, { ref: false }),
+      ]);
+      if (!gpu) return;
+      const switches = ['disable-gpu', 'disable-gpu-compositing', 'use-gl', 'use-angle', 'use-vulkan',
+        'force-color-profile', 'enable-features', 'disable-features'];
+      const identity = await fingerprintPackagedVisualRenderer(
+        path.join(__dirname, '../../dist/renderer/hidden.html'), gpu, app.getGPUFeatureStatus(),
+        switches.flatMap(flag => app.commandLine.hasSwitch(flag) ? [flag + '=' + app.commandLine.getSwitchValue(flag)] : []),
+      );
+      if (identity) visualIntermediate.initializeIdentity(identity);
+    })().catch(() => {});
+  }
+  app.on('child-process-gone', (_event, details) => {
+    if (details.type !== 'GPU') return;
+    // Chromium may change raster backends for the rest of this process.
+    hiddenWindowManager.invalidateVisualCache();
+    visualIntermediate?.disable();
+  });
+  exportService = new ExportService(hiddenWindowManager, exportFileSystem, ffmpegAdapter, visualIntermediate);
+  frameObservationJobs = createDesktopFrameObservationJobs(
+    new ExportService(hiddenWindowManager, exportFileSystem, ffmpegAdapter),
+    projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null,
+    app.getPath('temp'),
+    () => !exportService?.reservesFrameRenderer(),
+    signal => exportService!.acquireForegroundRenderer(signal),
+    () => hiddenWindowManager!.beginBoundedFormalReuse(),
   );
   exportService.subscribe((update) => {
     const window = mainWindow;
@@ -333,6 +367,9 @@ async function initialize(): Promise<void> {
     );
     let handle;
     try {
+      if (frameObservationJobs?.hasActiveCapture()) {
+        throw new Error('正式取帧正在使用渲染器，请在取帧结束后再导出。');
+      }
       const assertTarget = () => preparation.assertOutputTargetUnchanged(request.snapshotId);
       handle = input.candidate.pngSequence ? exportService.startPngSequenceExport(input, assertTarget)
         : exportService.startFormalExport(input, assertTarget);
@@ -437,6 +474,8 @@ async function initialize(): Promise<void> {
     pathService,
     getCurrentProjectSnapshot: (projectRoot) =>
       autosaveService?.getProjectSnapshot(projectRoot) ?? null,
+    borrowTrackedProjectForSave: (request) =>
+      autosaveService?.borrowTrackedProjectForSave(request) ?? null,
     onProjectOpened: async (projectRoot, project) => {
       await flaAssetCommitService?.recoverProjectArtifacts(projectRoot, project);
       await flaCharacterCreateService?.recoverProjectArtifacts(projectRoot, project);
@@ -713,6 +752,13 @@ async function initialize(): Promise<void> {
       thumbnailService,
     }),
     assetCanvasImageService: (assetCanvasImageService = new AssetCanvasImageService({
+      onSourceChanges: changes => {
+        const window = mainWindow;
+        if (window && !window.isDestroyed() && !window.webContents.isDestroyed()) {
+          try { window.webContents.send(IPC_CHANNELS.ASSET_CANVAS_IMAGE_SOURCE_CHANGES, changes); }
+          catch { /* A window reload/close has no retained Canvas resources to invalidate. */ }
+        }
+      },
       getCurrentProjectSnapshot: (projectRoot) =>
         autosaveService?.getProjectSnapshot(projectRoot) ?? null,
       embeddedVideoService: (flaEmbeddedVideoService = new FlaEmbeddedVideoService({
@@ -1031,8 +1077,7 @@ async function initialize(): Promise<void> {
           store: flaFrameSequenceService,
           render: renderFlaFrameSequence.bind(null, { sequenceService: flaFrameSequenceService, sourceLookup: flaSessionSourceLookup }),
         } : undefined, flaEmbeddedVideoService ?? undefined),
-      frameObservation: createDesktopFrameObservationJobs(exportService,
-        projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null, app.getPath('temp')),
+      frameObservation: frameObservationJobs ?? undefined,
       exportJobs: createDesktopExportJobs(exportPreparationService, exportService, startFormalExport,
         projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null, projectService),
       selectResourceSource: createDesktopAutomationResourceSource(projectResourceImportService,
@@ -1091,6 +1136,8 @@ app.on('before-quit', (event) => {
 app.on('will-quit', () => {
   stopDesktopAutomation?.();
   stopDesktopAutomation = null;
+  frameObservationJobs?.cancelActiveCapture();
+  frameObservationJobs = null;
   exportService?.cancelActiveJob();
   for (const failure of exportPreparationService?.disposeSync() ?? []) {
     console.error(

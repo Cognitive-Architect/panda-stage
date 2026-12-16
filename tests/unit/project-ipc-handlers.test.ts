@@ -51,6 +51,7 @@ function projectService(): ProjectService {
     inspectTemplate: vi.fn(),
     open: vi.fn(),
     save: vi.fn(),
+    saveTracked: vi.fn(),
   } as unknown as ProjectService;
 }
 
@@ -101,6 +102,30 @@ describe('project IPC handlers', () => {
     }
 
     remove();
+  });
+
+  it('routes the exact revision proof and full legacy snapshot through the same trusted save channel', async () => {
+    const service = projectService();
+    const project = migrateProject(exampleProject);
+    const projectRoot = 'D:/Projects/Tracked.pandastage';
+    const document = { project, projectRoot, projectFilePath: `${projectRoot}/project.json`, migrated: false, sourceVersion: PROJECT_SCHEMA_VERSION };
+    vi.mocked(service.save).mockResolvedValue(document);
+    vi.mocked(service.saveTracked).mockResolvedValue(document);
+    registerProjectIpcHandlers({ getMainWindow: () => mainWindow(), projectService: service });
+    const handler = electronMocks.handlers.get(IPC_CHANNELS.PROJECT_SAVE)!;
+    const proof = {
+      projectRoot, projectId: project.id, revision: 4, openInstanceId: 7,
+      updateToken: '60000000-0000-4000-8000-000000000001',
+    };
+    await expect(handler(event(41), proof)).rejects.toThrow('untrusted sender');
+    await expect(handler(event(), { ...proof, updateToken: 'invalid' })).rejects.toThrow();
+    await expect(handler(event(), { ...proof, project })).rejects.toThrow();
+    expect(service.saveTracked).not.toHaveBeenCalled();
+    await expect(handler(event(), proof)).resolves.toEqual({ ok: true, value: document });
+    expect(service.saveTracked).toHaveBeenCalledWith(proof);
+    expect(service.save).not.toHaveBeenCalled();
+    await expect(handler(event(), { projectRoot, project, revision: 4 })).resolves.toEqual({ ok: true, value: document });
+    expect(service.save).toHaveBeenCalledWith(projectRoot, project, 4);
   });
 
   it('validates template saves and leaves the active project context alone', async () => {

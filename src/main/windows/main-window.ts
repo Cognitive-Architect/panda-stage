@@ -1,5 +1,6 @@
 import { BrowserWindow, screen } from 'electron';
 import path from 'node:path';
+import { PRODUCT_PREVIEW_DIRTY_RECTS_QUERY } from '../../shared/preview/dirty-rects';
 
 export interface MainWindowOptions {
   gateA?: boolean;
@@ -29,10 +30,12 @@ export async function createMainWindow(
     window.once('ready-to-show', () => window.show());
   }
 
+  const previewDirtyRects = process.env.PANDA_STAGE_PREVIEW_DIRTY_RECTS === '1';
   const developmentUrl = process.env.VITE_DEV_SERVER_URL;
   if (developmentUrl) {
     const url = new URL(developmentUrl);
     if (options.gateA) url.searchParams.set('gateA', '1');
+    if (previewDirtyRects) url.searchParams.set(PRODUCT_PREVIEW_DIRTY_RECTS_QUERY, '1');
     if (options.issue816Acceptance) {
       url.searchParams.set('issue816Acceptance', '1');
     }
@@ -40,6 +43,7 @@ export async function createMainWindow(
   } else {
     const query = {
       ...(options.gateA ? { gateA: '1' } : {}),
+      ...(previewDirtyRects ? { [PRODUCT_PREVIEW_DIRTY_RECTS_QUERY]: '1' } : {}),
       ...(options.issue816Acceptance ? { issue816Acceptance: '1' } : {}),
     };
     await window.loadFile(

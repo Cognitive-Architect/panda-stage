@@ -8,7 +8,8 @@ import {
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ProjectSchema, type Project } from '../../src/domain';
+import { ProjectSchema, migrateProject, type Project } from '../../src/domain';
+import exampleProject from '../../demo-project/project-v1.example.json';
 import {
   ProjectFileSystemService,
 } from '../../src/main/services/ProjectFileSystemService';
@@ -20,10 +21,13 @@ import { ProjectOperationCoordinator } from '../../src/main/services/ProjectOper
 import { AutosaveService } from '../../src/main/services/AutosaveService';
 import { RecoveryService } from '../../src/main/services/RecoveryService';
 import { saveCurrentProject } from '../../src/renderer/features/recovery/saveCurrentProject';
+import { EditorShellSession } from '../../src/renderer/shell/EditorShell';
+import type { AutosaveShotUpdateRequest } from '../../src/shared/recovery-api';
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import type {
   ProjectOperationResponse,
   ProjectSaveRequest,
+  ProjectTrackedSaveRequest,
 } from '../../src/shared/project-api';
 
 const temporaryParents: string[] = [];
@@ -256,5 +260,126 @@ describe('generic project save Main-side CAS', () => {
     expect(
       (await readdir(root)).filter((name) => name.endsWith('.tmp')),
     ).toEqual([]);
+  });
+});
+
+
+describe('formal tracked Project save', () => {
+  it('borrows the exact Main snapshot, reuses untouched serialization, and rejects a new same-revision authority before replace', async () => {
+    const root = await createRoot();
+    const bootstrap = new ProjectService();
+    const { project: created } = await bootstrap.create(root, { name: 'Tracked save' });
+    const seed = migrateProject(exampleProject);
+    const { project: initial } = await bootstrap.save(root, {
+      ...seed, id: created.id,
+      shots: [seed.shots[0]!, { ...seed.shots[0]!, id: '50000000-0000-4000-8000-000000000099', name: 'Untouched 图层' }],
+    }, 0);
+    const store = new EditorProjectStore();
+    store.open(root, initial);
+    const openInstanceId = store.getProjectInstanceId()!;
+    const recovery = new RecoveryService();
+    const coordinator = new ProjectOperationCoordinator();
+    const autosave = new AutosaveService({ recoveryService: recovery, coordinator, clock: quietClock() });
+    autosave.track({ ...store.getSnapshot()!, openInstanceId });
+    const enteredCommit = deferred();
+    const releaseCommit = deferred();
+    let pauseCommit = false;
+    let echoIdenticalSaveSnapshot = false;
+    let immutableUntouchedShot: Project['shots'][number] | undefined;
+    const savedCallback = vi.fn((projectRoot: string, project: Project, savedRevision?: number) => {
+      autosave.markFormalSaved(projectRoot, project, savedRevision!);
+    });
+    const service = new ProjectService({
+      coordinator,
+      getCurrentProjectSnapshot: projectRoot => autosave.getProjectSnapshot(projectRoot),
+      borrowTrackedProjectForSave: request => {
+        const borrowed = autosave.borrowTrackedProjectForSave(request);
+        if (borrowed && !immutableUntouchedShot) immutableUntouchedShot = borrowed.shots[1];
+        return borrowed;
+      },
+      onProjectSaved: savedCallback,
+      fileSystem: new ProjectFileSystemService({
+        async beforeAtomicReplace() {
+          if (echoIdenticalSaveSnapshot) autosave.update(autosave.getProjectSnapshot(root)!);
+          if (!pauseCommit) return;
+          enteredCommit.resolve();
+          await releaseCommit.promise;
+        },
+      }),
+    });
+    const update = vi.fn(async (request: Parameters<typeof autosave.update>[0]) =>
+      ({ ok: true as const, updateToken: autosave.update(request) }));
+    const updateShots = vi.fn(async (request: AutosaveShotUpdateRequest) =>
+      ({ ok: true as const, updateToken: autosave.updateShots(request) }));
+    const legacySave = vi.fn(responseApi(service).save);
+    const saveTracked = vi.fn(async (request: ProjectTrackedSaveRequest): Promise<ProjectOperationResponse> => {
+      try {
+        return { ok: true, value: await service.saveTracked(request) };
+      } catch (error) {
+        if (!(error instanceof ProjectServiceError)) throw error;
+        return { ok: false, error: {
+          code: error.code, message: error.message, projectRoot: error.projectRoot,
+          currentProject: error.currentProject, currentRevision: error.currentRevision,
+        }};
+      }
+    });
+    const shell = new EditorShellSession({
+      store,
+      sessionApi: { open: vi.fn(), openRecent: vi.fn(), track: vi.fn(), stop: vi.fn(), detect: vi.fn(), confirmSwitch: vi.fn() },
+      autosaveApi: { update, updateShots, onError: vi.fn(() => vi.fn()) },
+      recoveryApi: { restore: vi.fn(), ignore: vi.fn() },
+      projectSaveApi: { save: legacySave, saveTracked },
+      createController: () => ({
+        getSnapshot: () => ({ trackedProjectRoot: root, recoveryCandidate: null }),
+        switchProject: vi.fn(), switchRecentProject: vi.fn(), closeProject: vi.fn(),
+        clearRecoveryCandidate: vi.fn(), dispose: vi.fn(),
+      }),
+    });
+    const editFirst = (name: string) => store.editProject(project => ({
+      ...project, shots: [{ ...project.shots[0]!, name }, project.shots[1]!],
+    }));
+    await shell.syncAutosave(store.getSnapshot());
+    editFirst('First edited 镜头');
+    echoIdenticalSaveSnapshot = true;
+    expect(await shell.saveCurrentProject()).toMatchObject({ ok: true, savedRevision: 1 });
+    echoIdenticalSaveSnapshot = false;
+    expect(saveTracked.mock.calls[0]![0]).not.toHaveProperty('project');
+    expect(immutableUntouchedShot).toBeDefined();
+    expect(legacySave).not.toHaveBeenCalled();
+    await shell.syncAutosave(store.getSnapshot());
+
+    editFirst('Second edited 🎬');
+    const stringify = vi.spyOn(JSON, 'stringify');
+    try {
+      expect(await shell.saveCurrentProject()).toMatchObject({ ok: true, savedRevision: 2 });
+      expect(stringify.mock.calls.some(call => call[0] === immutableUntouchedShot)).toBe(false);
+    } finally {
+      stringify.mockRestore();
+    }
+    expect(updateShots).toHaveBeenCalledTimes(2);
+    expect(await readFile(path.join(root, 'project.json'), 'utf8')).toBe(`${JSON.stringify(store.getSnapshot()!.project, null, 2)}
+`);
+    expect(savedCallback).toHaveBeenCalledTimes(2);
+    const beforeFailedCommit = await readFile(path.join(root, 'project.json'), 'utf8');
+
+    await shell.syncAutosave(store.getSnapshot());
+    const third = editFirst('Must not publish');
+    pauseCommit = true;
+    const writing = shell.saveCurrentProject();
+    await enteredCommit.promise;
+    autosave.update({
+      projectRoot: root, openInstanceId, revision: 3, dirty: true,
+      project: { ...third, name: 'Changed authority at the same revision' },
+    });
+    releaseCommit.resolve();
+    expect(await writing).toMatchObject({
+      ok: false, savedRevision: 3,
+      error: { code: 'PROJECT_SAVE_STALE_REVISION', currentRevision: 3 },
+    });
+    expect(await readFile(path.join(root, 'project.json'), 'utf8')).toBe(beforeFailedCommit);
+    expect((await readdir(root)).filter(name => name.endsWith('.tmp'))).toEqual([]);
+    expect(savedCallback).toHaveBeenCalledTimes(2);
+    expect(legacySave).not.toHaveBeenCalled();
+    await autosave.stopAll();
   });
 });

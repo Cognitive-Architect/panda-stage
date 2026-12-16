@@ -618,6 +618,51 @@ describe('Product Preview bounded-original image session — Phase 2 gate C', ()
     expect(revoked).toEqual(['blob:original-image']);
   });
 
+  it('re-reads only an invalidated live key without reusing a late response or its slot', async () => {
+    const project = compositePreviewProject();
+    const oldBackground = deferred<AssetCanvasImageReadResponse>();
+    const scope = [IDS.assetBg, IDS.assetChar];
+    const requests: string[] = [];
+    const urls: string[] = [];
+    const revoked: string[] = [];
+    const session = new ProductPreviewImageSession({
+      readCanvasImage: async ({ assetId }) => {
+        requests.push(assetId);
+        if (assetId === IDS.assetBg && requests.filter(id => id === IDS.assetBg).length === 1) {
+          return oldBackground.promise;
+        }
+        return readyImage(assetId);
+      },
+      createObjectUrl: () => {
+        const url = `blob:preview-${urls.length + 1}`;
+        urls.push(url);
+        return url;
+      },
+      revokeObjectUrl: url => revoked.push(url),
+    });
+    const first = session.load(PROJECT_ROOT, project, scope);
+    await Promise.resolve();
+    const event = { projectRoot: PROJECT_ROOT, assetId: IDS.assetBg, sha256: HASH };
+    expect(session.invalidateSourceChanges([{ ...event, projectRoot: 'another-project' }])).toBe(false);
+    expect(session.invalidateSourceChanges([{ ...event, sha256: 'f'.repeat(64) }])).toBe(false);
+    expect(session.invalidateSourceChanges([event])).toBe(true);
+    const second = session.load(PROJECT_ROOT, project, scope);
+    await Promise.resolve();
+    expect(requests).toEqual(scope);
+    oldBackground.resolve(readyImage());
+    const snapshot = await second;
+    await first;
+    expect(requests).toEqual([...scope, IDS.assetBg]);
+    expect(snapshot).toMatchObject({ status: 'ready', urls: {
+      [IDS.assetChar]: 'blob:preview-1', [IDS.assetBg]: 'blob:preview-2',
+    } });
+    expect(urls).toHaveLength(2);
+    expect(session.invalidateSourceChanges([event])).toBe(true);
+    expect(revoked).toEqual(['blob:preview-2']);
+    session.dispose();
+    expect(revoked).toEqual(['blob:preview-2', 'blob:preview-1']);
+  });
+
   it('ignores a late image response after dispose without URL or stale state', async () => {
     const project = imageProject();
     const read = deferred<AssetCanvasImageReadResponse>();

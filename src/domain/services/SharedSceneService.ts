@@ -374,7 +374,7 @@ export function reconcileSharedSceneLocalOverrides(
     const link = nextShot.sharedSceneLink;
     if (!link) return nextShot;
     const prevShot = prevShotsById.get(nextShot.id);
-    if (!prevShot?.sharedSceneLink) return nextShot;
+    if (prevShot === nextShot || !prevShot?.sharedSceneLink) return nextShot;
     // If this shot's sharedSceneLink was explicitly mutated (Pull, Link, Detach, explicit record), skip.
     if (
       prevShot.sharedSceneLink !== link &&

@@ -3,11 +3,13 @@ import path from 'node:path';
 import {
   ProjectSchema,
   reconcileFlaGraphicLayerOverrides,
+  tryParseProjectShotEdit,
   type Project,
 } from '../../domain';
 import {
   AUTOSAVE_INTERVAL_MS,
   type AutosaveTrackRequest,
+  type AutosaveShotUpdateRequest,
   type RecoveryCandidate,
   type RecoveryError,
 } from '../../shared/recovery-api';
@@ -18,6 +20,8 @@ import {
 import { RECOVERY_DIRECTORY_NAME } from './RecoveryFileSystemService';
 import { ProjectOperationCoordinator } from './ProjectOperationCoordinator';
 import type { ProjectSaveSource } from './ProjectService';
+import type { ProjectTrackedSaveRequest } from '../../shared/project-api';
+import type { RecoveryCheckpoint } from './recovery-shot-delta';
 
 const RECOVERY_FILE_PATTERN =
   /^(?<projectId>[0-9a-f-]{36})\.(?<savedAtMs>\d+)\.recovery\.json$/iu;
@@ -46,6 +50,7 @@ interface AutosaveSession {
   savedProject: Project;
   openInstanceId: number | null;
   savedRevision: number;
+  updateToken: string;
   dirty: boolean;
   revision: number;
   lastSavedRevision: number;
@@ -54,6 +59,7 @@ interface AutosaveSession {
   recoveryCleanup: Promise<void> | null;
   discarding: boolean;
   sessionWrittenFileNames: Set<string>;
+  recoveryCheckpoint?: RecoveryCheckpoint;
   adoptedRecoveryFileNames: Set<string>;
   knownPendingHistoricalFileNames: Set<string>;
   issuedRestoreReceipts: Map<string, IssuedRestoreReceipt>;
@@ -102,6 +108,7 @@ export class AutosaveService {
       savedProject: request.project,
       openInstanceId: request.openInstanceId ?? null,
       savedRevision: request.revision,
+      updateToken: randomUUID(),
       dirty: request.dirty,
       revision: request.revision,
       lastSavedRevision: request.dirty
@@ -212,12 +219,13 @@ export class AutosaveService {
     if (!session) return;
     for (const fileName of settledFileNames) {
       session.sessionWrittenFileNames.delete(fileName);
+      if (session.recoveryCheckpoint?.candidateName === fileName) session.recoveryCheckpoint = undefined;
       session.adoptedRecoveryFileNames.delete(fileName);
       session.knownPendingHistoricalFileNames.delete(fileName);
     }
   }
 
-  update(rawRequest: AutosaveTrackRequest): void {
+  update(rawRequest: AutosaveTrackRequest): string {
     const request = this.parseRequest(rawRequest);
     const projectRoot = path.resolve(request.projectRoot);
     const session = this.sessions.get(projectRoot);
@@ -225,6 +233,36 @@ export class AutosaveService {
       throw new Error(`Autosave session is not tracked: ${projectRoot}`);
     }
     this.applyUpdate(session, request);
+    return session.updateToken;
+  }
+
+  updateShots(request: AutosaveShotUpdateRequest): string {
+    const projectRoot = path.resolve(request.projectRoot);
+    const session = this.sessions.get(projectRoot);
+    const stale = () => new RecoveryServiceError(
+      'RECOVERY_CONTEXT_CHANGED', projectRoot, 'The autosave baseline changed; send the current full snapshot.',
+    );
+    if (!session || session.discarding || session.project.id !== request.projectId ||
+        session.openInstanceId !== request.openInstanceId ||
+        session.updateToken !== request.baseToken || session.revision !== request.baseRevision ||
+        request.revision <= request.baseRevision) {
+      throw stale();
+    }
+
+    const shots = [...session.project.shots];
+    const replaced = new Set<number>();
+    for (const { index, shot } of request.replacements) {
+      if (replaced.has(index) || shots[index]?.id !== shot.id) throw stale();
+      replaced.add(index);
+      shots[index] = shot;
+    }
+    const project = tryParseProjectShotEdit(session.project, {
+      ...session.project, shots, updatedAt: request.updatedAt,
+    });
+    if (!project) throw stale();
+
+    this.applyUpdate(session, { ...request, project });
+    return session.updateToken;
   }
 
   async tick(rawProjectRoot: string): Promise<void> {
@@ -240,13 +278,16 @@ export class AutosaveService {
         if (!current || !current.dirty || current.discarding) return;
         if (current.revision <= current.lastSavedRevision) return;
         const revision = current.revision;
-        const project = structuredClone(current.project);
+        // Main validates each update before replacing its immutable Project.
+        // A write retains this exact snapshot even while a newer edit arrives.
+        const project = current.project;
         const previousSessionFiles = new Set(current.sessionWrittenFileNames);
         if (typeof this.recoveryService.writeSessionRecovery === 'function') {
           const result = await this.recoveryService.writeSessionRecovery(
             projectRoot,
             project,
             previousSessionFiles,
+            ...(current.recoveryCheckpoint ? [current.recoveryCheckpoint] as const : []),
           );
           const latest = this.sessions.get(projectRoot);
           if (!latest) return;
@@ -261,6 +302,7 @@ export class AutosaveService {
           if (writtenFileName) {
             latest.sessionWrittenFileNames.add(writtenFileName);
           }
+          latest.recoveryCheckpoint = result.checkpoint;
           latest.lastSavedRevision = Math.max(
             latest.lastSavedRevision,
             revision,
@@ -420,6 +462,15 @@ export class AutosaveService {
     };
   }
 
+  /** Main-only immutable borrow to save the identical already validated payload. */
+  borrowTrackedProjectForSave(request: ProjectTrackedSaveRequest): Project | null {
+    const session = this.sessions.get(path.resolve(request.projectRoot));
+    if (!session || session.discarding || session.project.id !== request.projectId ||
+        session.openInstanceId !== request.openInstanceId || session.revision !== request.revision ||
+        session.updateToken !== request.updateToken) return null;
+    return session.project;
+  }
+
   /** The last authoritative disk baseline, never the unsaved edit buffer. */
   getSavedProjectForRoot(rawProjectRoot: string): Project | null {
     const session = this.sessions.get(path.resolve(rawProjectRoot));
@@ -448,7 +499,7 @@ export class AutosaveService {
     const projectRoot = path.resolve(rawProjectRoot);
     const session = this.sessions.get(projectRoot);
     if (!session) return;
-    const project = ProjectSchema.parse(rawProject);
+    const project = session.project === rawProject ? session.project : ProjectSchema.parse(rawProject);
     if (session.project.id !== project.id) {
       throw new Error(
         `Formal save project identity mismatch at ${projectRoot}.`,
@@ -473,6 +524,7 @@ export class AutosaveService {
       );
       return;
     }
+    session.updateToken = randomUUID();
     session.project = project;
     session.savedProject = project;
     session.savedRevision = revision;
@@ -494,6 +546,7 @@ export class AutosaveService {
         !projectsEqual(session.project, failedProject)) {
       throw new Error('The Project changed after the failed save; its autosave snapshot cannot be restored.');
     }
+    session.updateToken = randomUUID();
     session.project = request.project;
     session.revision = request.revision;
     session.dirty = request.dirty;
@@ -542,6 +595,7 @@ export class AutosaveService {
         `Autosave open Project instance mismatch at ${session.projectRoot}.`,
       );
     }
+    const previousInstanceId = session.openInstanceId;
     if (
       session.openInstanceId === null &&
       request.openInstanceId !== undefined
@@ -555,7 +609,9 @@ export class AutosaveService {
       this.tryConsumeRestoreReceipt(session, request);
     }
     const wasDirty = session.dirty;
-    session.project = request.project;
+    const sameContent = request.revision === session.revision && projectsEqual(session.project, request.project);
+    if (!sameContent || session.openInstanceId !== previousInstanceId) session.updateToken = randomUUID();
+    if (!sameContent) session.project = request.project;
     session.dirty = request.dirty;
     session.revision = request.revision;
     for (const [token, receipt] of session.issuedRestoreReceipts) {
@@ -633,6 +689,7 @@ export class AutosaveService {
         );
         for (const fileName of sessionOwned) {
           session.sessionWrittenFileNames.delete(fileName);
+          if (session.recoveryCheckpoint?.candidateName === fileName) session.recoveryCheckpoint = undefined;
         }
       }),
     );

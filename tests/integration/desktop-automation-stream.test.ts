@@ -2,7 +2,7 @@ import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
-import { createServer } from 'node:net';
+import { createConnection, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
@@ -12,8 +12,43 @@ import { buildProject, IDS } from '../unit/domain/testProject';
 import type { BrowserWindow, IpcMain } from 'electron';
 import { expect, it, vi } from 'vitest';
 import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
-import { DesktopAutomationRendererRequestSchema, type DesktopAutomationRendererRequest, type DesktopAutomationResult } from '../../src/shared/desktop-automation-api';
+import { DESKTOP_AUTOMATION_PROTOCOL, DesktopAutomationRendererRequestSchema, type DesktopAutomationRendererRequest, type DesktopAutomationResult } from '../../src/shared/desktop-automation-api';
 import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
+
+it('reads a fragmented UTF-8 command, then a complete command on the same connection', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-stream-fragments-'));
+  const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+  const stop = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, getWindow: () => null,
+    userData: dir, cliFile: path.resolve('scripts/panda-live.cjs'), appVersion: 'stream-fragments' });
+  try {
+    const name = (await readdir(dir)).find(entry => entry.startsWith('desktop-automation-'))!;
+    const { port, credential } = JSON.parse(await readFile(path.join(dir, name), 'utf8'));
+    const socket = createConnection({ host: '127.0.0.1', port });
+    const lines = createInterface({ input: socket })[Symbol.asyncIterator]();
+    const id = randomUUID();
+    const nextId = randomUUID();
+    const frame = (requestId: string, command: object) => Buffer.from(JSON.stringify({
+      protocol: DESKTOP_AUTOMATION_PROTOCOL, credential, stream: { id: requestId }, command,
+    }) + '\n');
+    try {
+      const packet = frame(id, { name: 'library.search', roots: [dir], search: '中文' });
+      const split = packet.indexOf(Buffer.from('中文')) + 1;
+      socket.write(packet.subarray(0, split));
+      await new Promise(resolve => setTimeout(resolve, 15));
+      socket.write(packet.subarray(split, -1));
+      await new Promise(resolve => setTimeout(resolve, 15));
+      socket.write(packet.subarray(-1));
+      expect(JSON.parse((await lines.next()).value)).toMatchObject({ id, result: { ok: true } });
+      socket.write(frame(nextId, { name: 'session.info' }));
+      expect(JSON.parse((await lines.next()).value)).toMatchObject({ id: nextId, result: { ok: true } });
+    } finally {
+      socket.destroy();
+    }
+  } finally {
+    stop();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 it('keeps a correlated CLI connection, refreshes bound revisions and refuses to follow a changed Project', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-stream-'));
@@ -377,6 +412,100 @@ it('reports a settled formal production receipt issued once by Main without re-s
   } finally {
     client.stop();
     wire.stop();
+    await rm(dir, { force: true, recursive: true });
+  }
+});
+
+it('ACKs only an actually captured projection, reports versioned updates and stops on an instance switch', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-stream-projection-'));
+  const project = buildProject();
+  editorProjectStore.open(path.join(dir, 'first.pandastage'), project);
+  const wire = await openWire(dir, request => executeDesktopAutomation(request, () => false));
+  const client = startClient(wire.file);
+  try {
+    const session = { sessionId: wire.sessionId, projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+    const revision = editorProjectStore.getSnapshot()!.revision;
+    const query = { name: 'query', target: { kind: 'production-context', sections: { shots: { limit: 1 }, characters: { limit: 1 } } } };
+    const pinned = { ...query, snapshot: { ...session, revision } };
+    expect((await client.send({ ...pinned, snapshot: { ...session, sessionId: randomUUID(), revision } })).result)
+      .toMatchObject({ ok: false, code: 'STALE_SESSION' });
+    const mismatch = await client.send({ name: 'watch', projection: { ...pinned, snapshot: { ...session, revision: revision + 1 } },
+      intervalMs: 250, timeoutMs: 1500 });
+    expect(mismatch.result).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    expect((await client.send({ name: 'unwatch', watchId: mismatch.id })).result.data).toEqual({ released: false });
+    expect((await client.send({ name: 'bind', projectId: session.projectId, instanceId: session.instanceId })).result.ok).toBe(true);
+    expect((await client.send(query, true)).result).toMatchObject({ ok: true, data: { session, revision,
+      sections: { shots: { items: [expect.objectContaining({ id: IDS.shot })] }, characters: { items: expect.any(Array) } },
+    } });
+    const subscription = await client.send({ name: 'watch', projection: query, intervalMs: 250, timeoutMs: 2000 }, true);
+    expect(subscription).toMatchObject({ result: { ok: true, data: { kind: 'projection',
+      initial: { session, revision, contextMode: 'snapshot', sections: { shots: { items: expect.any(Array) } } } } } });
+
+    editorProjectStore.editProject(value => ({ ...value, shots: value.shots.map(shot =>
+      shot.id === IDS.shot ? { ...shot, name: '修订后的镜头' } : shot) }), 'author change');
+    expect(await client.event()).toMatchObject({ id: subscription.id, event: 'projection', state: 'updated', result: {
+      ok: true, data: { session, revision: revision + 1, sections: { shots: { items: [expect.objectContaining({ name: '修订后的镜头' })] } } },
+    } });
+    expect((await client.send(pinned)).result).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+
+    editorProjectStore.open(path.join(dir, 'second.pandastage'), project);
+    expect(await client.event()).toMatchObject({ id: subscription.id, event: 'projection', state: 'unavailable',
+      result: { ok: false, code: 'STALE_SESSION' } });
+    expect((await client.send({ name: 'unwatch', watchId: subscription.id })).result.data).toEqual({ released: false });
+  } finally {
+    client.stop();
+    wire.stop();
+    await rm(dir, { force: true, recursive: true });
+  }
+}, 10_000);
+
+it('streams opt-in scoped projection deltas and safely reseeds when the base was evicted', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-stream-delta-'));
+  const project = buildProject();
+  editorProjectStore.open(path.join(dir, 'episode.pandastage'), project);
+  const wire = await openWire(dir, request => executeDesktopAutomation(request, () => false));
+  const client = startClient(wire.file);
+  try {
+    const identity = { sessionId: wire.sessionId, projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+    const revision = editorProjectStore.getSnapshot()!.revision;
+    const projection = { name: 'query', snapshot: { ...identity, revision },
+      target: { kind: 'production-context', sections: { shots: { limit: 1 }, characters: { limit: 1 } } } };
+    const { id, result } = await client.send({ name: 'watch', projection, delivery: 'delta', intervalMs: 500, timeoutMs: 4000 });
+    expect(result).toMatchObject({ ok: true, data: { initial: { revision, contextMode: 'snapshot', contextToken: expect.any(String),
+      sections: { shots: expect.any(Object), characters: expect.any(Object) } } } });
+    const base = result.data.initial.contextToken;
+    // An unchanged read neither advances the chain nor evicts its own live base.
+    expect((await client.send({ ...projection, target: { ...projection.target, incremental: { since: base } } })).result.data)
+      .toMatchObject({ contextMode: 'delta', contextToken: base, baseContextToken: base, baseRevision: revision, sections: {} });
+    const rename = (name: string) => editorProjectStore.editProject(value => ({ ...value,
+      shots: value.shots.map(shot => shot.id === IDS.shot ? { ...shot, name } : shot),
+    }), 'Rename');
+    rename('Delta 1');
+    const update = await client.event() as { result: { data: { sections: Record<string, unknown> } } };
+    expect(update).toMatchObject({ id, event: 'projection', state: 'updated', result: { data: {
+      revision: revision + 1, contextMode: 'delta', contextToken: expect.any(String), baseContextToken: base, baseRevision: revision,
+      sections: { shots: { items: [expect.objectContaining({ name: 'Delta 1' })] } },
+    } } });
+    expect(Object.keys(update.result.data.sections)).toEqual(['shots']);
+
+    for (let offset = 0; offset < 8; offset++) {
+      expect((await client.send({ name: 'query', snapshot: identity, target: { kind: 'production-context',
+        sections: { shots: { offset, limit: 2 } }, incremental: {} } })).result.ok).toBe(true);
+    }
+    rename('After eviction');
+    const reset = await client.event() as { result: { data: { contextToken: string } } };
+    expect(reset).toMatchObject({ id, event: 'projection', state: 'updated', result: { data: {
+      revision: revision + 2, contextMode: 'snapshot', contextToken: expect.any(String),
+      sections: { shots: { items: [expect.objectContaining({ name: 'After eviction' })] }, characters: expect.any(Object) },
+    } } });
+    rename('Delta 2');
+    expect(await client.event()).toMatchObject({ id, state: 'updated', result: { data: {
+      revision: revision + 3, contextMode: 'delta', baseContextToken: reset.result.data.contextToken,
+    } } });
+  } finally {
+    client.stop();
+    wire.stop();
+    editorProjectStore.clear();
     await rm(dir, { force: true, recursive: true });
   }
 });

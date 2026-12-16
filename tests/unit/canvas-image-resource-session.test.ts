@@ -120,6 +120,46 @@ function reconcile(
 }
 
 describe('Canvas image resource lifecycle — Issue #450', () => {
+  it('invalidates only the relevant exact image and ignores a superseded read', async () => {
+    const otherId = '10000000-0000-4000-8000-000000000002';
+    const superseded = deferred<AssetCanvasImageReadResponse>();
+    let requestCount = 0;
+    const harness = createHarness(async input => {
+      requestCount++;
+      if (requestCount === 3) return superseded.promise;
+      if (requestCount === 4) return failedImage();
+      return readyImage(input.assetId);
+    });
+    reconcile(harness, [{ id: ASSET_ID, sha256: HASH_A }, { id: otherId, sha256: HASH_B }]);
+    await flushMicrotasks();
+    harness.images[0]?.succeed();
+    harness.images[1]?.succeed();
+    const otherImage = harness.session.getSnapshot().images.get(otherId);
+    const changed = { projectRoot: PROJECT_ROOT, assetId: ASSET_ID, sha256: HASH_A };
+    harness.session.invalidateSourceChanges([{ ...changed, projectRoot: 'another-project' },
+      { ...changed, sha256: HASH_B }]);
+    await flushMicrotasks();
+    expect(requestCount).toBe(2);
+
+    harness.session.invalidateSourceChanges([changed]);
+    await flushMicrotasks();
+    harness.session.invalidateSourceChanges([changed]);
+    await flushMicrotasks();
+    superseded.resolve(readyImage());
+    await flushMicrotasks();
+    expect(harness.session.getSnapshot().missing.has(ASSET_ID)).toBe(true);
+    expect(harness.session.getSnapshot().images.get(otherId)).toBe(otherImage);
+    expect(harness.images).toHaveLength(2);
+    expect(harness.revoked).toEqual(['blob:canvas-1']);
+
+    harness.session.invalidateSourceChanges([changed]);
+    await flushMicrotasks();
+    harness.images[2]?.succeed();
+    expect(harness.session.getSnapshot().missing.has(ASSET_ID)).toBe(false);
+    expect(harness.session.getSnapshot().images.get(ASSET_ID)).toBe(harness.images[2]);
+    expect(harness.session.getSnapshot().images.get(otherId)).toBe(otherImage);
+  });
+
   it('does not re-read or re-decode unchanged sources across move, scale, and rotation commits', async () => {
     const harness = createHarness();
 

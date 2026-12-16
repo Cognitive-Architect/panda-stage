@@ -19,6 +19,8 @@ import {
   useSyncExternalStore,
 } from 'react';
 import type {
+  AutosaveShotUpdateRequest,
+  AutosaveUpdateResponse,
   RecoveryAcknowledgeResponse,
   RecoveryCandidate,
   RecoveryDetectResponse,
@@ -48,6 +50,10 @@ import {
   type ProjectSessionSnapshot,
 } from '../features/recovery/ProjectSessionController';
 import type { RecentProjectOpenResult } from '../features/welcome/RecentProjectsPanel';
+import {
+  buildAutosaveShotUpdate,
+  type AutosaveAcknowledgedBaseline,
+} from '../features/recovery/buildAutosaveShotUpdate';
 import {
   formatRecoveryError,
   type FormattedRecoveryError,
@@ -206,7 +212,8 @@ interface AutosaveShellApi {
       adoptedRecoveryFilePath?: string;
       adoptedRecoveryToken?: string;
     },
-  ): Promise<RecoveryAcknowledgeResponse>;
+  ): Promise<AutosaveUpdateResponse>;
+  updateShots?(request: AutosaveShotUpdateRequest): Promise<AutosaveUpdateResponse>;
   onError(callback: (error: RecoveryError) => void): () => void;
 }
 
@@ -327,6 +334,7 @@ export class EditorShellSession {
   private readonly projectSaveApi: ProjectSaveApi;
   private autosaveErrorUnsubscribe: (() => void) | null = null;
   private lastAutosaveSnapshot: EditorProjectSnapshot | null = null;
+  private lastAutosaveBaseline: AutosaveAcknowledgedBaseline | null = null;
   private lastQueuedAutosaveSnapshot: EditorProjectSnapshot | null = null;
   private pendingAdoptedRecovery: {
     snapshot: EditorProjectSnapshot;
@@ -424,9 +432,24 @@ export class EditorShellSession {
           }
         : {}),
     };
-    const update = this.autosaveUpdateQueue.then(() =>
-      this.autosaveApi.update(request),
-    );
+    const update = this.autosaveUpdateQueue.then(async () => {
+      // Resolve the baseline after queued acknowledgements, not when the
+      // edit is enqueued. Recovery adoption keeps its verified full request.
+      if (!adoptedRecovery && openInstanceId !== null && this.lastAutosaveBaseline &&
+          this.autosaveApi.updateShots) {
+        const patch = buildAutosaveShotUpdate(this.lastAutosaveBaseline, snapshot, openInstanceId);
+        if (patch) {
+          try {
+            const response = await this.autosaveApi.updateShots(patch);
+            if (response.ok) return response;
+          } catch {
+            // An absent method or a lost acknowledgement is safe to
+            // reconcile with the same value/revision via the existing path.
+          }
+        }
+      }
+      return this.autosaveApi.update(request);
+    });
     this.autosaveUpdateQueue = update.then(
       (response) => {
         if (this.lastQueuedAutosaveSnapshot === snapshot) {
@@ -434,6 +457,8 @@ export class EditorShellSession {
         }
         if (response.ok) {
           this.lastAutosaveSnapshot = snapshot;
+          this.lastAutosaveBaseline = openInstanceId !== null && response.updateToken
+            ? { snapshot, instanceId: openInstanceId, token: response.updateToken } : null;
           if (
             adoptedRecovery &&
             this.pendingAdoptedRecovery === adoptedRecovery
@@ -735,12 +760,13 @@ export class EditorShellSession {
 
   async saveCurrentProject(): Promise<EditorProjectSaveResult> {
     this.store.assertProjectOperationIdle();
-    if (this.pendingAdoptedRecovery) {
-      await this.syncAutosave(this.store.getSnapshot());
+    const snapshot = this.store.getSnapshot();
+    if (this.pendingAdoptedRecovery || (snapshot?.dirty && this.projectSaveApi.saveTracked)) {
+      await this.syncAutosave(snapshot);
     }
     await this.flushAutosave();
     this.store.assertProjectOperationIdle();
-    return saveCurrentProject(this.projectSaveApi, this.store);
+    return saveCurrentProject(this.projectSaveApi, this.store, this.lastAutosaveBaseline);
   }
 
   assertNoControllerTransition(): void {

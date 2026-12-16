@@ -332,6 +332,18 @@ describe('evaluateFlaGraphicVisual', () => {
     expect(firstInstanceEvaluation).not.toBe(firstDefinitionEvaluation);
   });
 
+  it('shares still Graphic pixels across samples in one exposure, without merging distinct cells', () => {
+    const graphic = definition();
+    const sameCell = (internalTimeMs: number) =>
+      evaluateFlaGraphicVisual({ definition: graphic, frameOrdinal: 0, mode: 'instance', internalTimeMs });
+    const at0 = sameCell(0);
+    expect(at0).not.toBeNull();
+    expect(sameCell(12.5)).toBe(at0);
+    expect(sameCell(37.3)).toBe(at0);
+    expect(evaluateFlaGraphicVisual({ definition: graphic, frameOrdinal: 1, mode: 'instance', internalTimeMs: 12.5 }))
+      .not.toBe(at0);
+  });
+
   it('keeps override evaluations isolated by immutable Layer override objects', () => {
     const source = definition();
     const overrideA = { '0': { '["group","bitmap"]': matrix(40) } };

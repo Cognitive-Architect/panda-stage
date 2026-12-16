@@ -5,8 +5,8 @@ import type {
   ExportCancelRenderRequest,
   ExportFormalLoaded,
   ExportFrameFailed,
-  ExportFrameReady,
-  ExportLoadFormalRequest,
+  ExportFrameTransportReady,
+  HiddenExportLoadFormalRequest,
   ExportLoadProbeRequest,
   ExportProbeLoaded,
   ExportRenderFrameRequest,
@@ -59,7 +59,7 @@ declare global {
         callback: (request: ExportLoadProbeRequest) => void,
       ) => () => void;
       onLoadFormal: (
-        callback: (request: ExportLoadFormalRequest) => void,
+        callback: (request: HiddenExportLoadFormalRequest) => void,
       ) => () => void;
       probeLoaded: (payload: ExportProbeLoaded) => void;
       formalLoaded: (payload: ExportFormalLoaded) => void;
@@ -69,7 +69,7 @@ declare global {
       onCancelExport: (
         callback: (request: ExportCancelRenderRequest) => void,
       ) => () => void;
-      frameReady: (payload: ExportFrameReady) => void;
+      frameReady: (payload: ExportFrameTransportReady) => void;
       frameFailed: (payload: ExportFrameFailed) => void;
     };
   }

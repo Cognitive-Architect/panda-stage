@@ -3,7 +3,9 @@ import {
   reconcileFlaGraphicLayerOverrides,
   reconcileSharedSceneLocalOverrides,
   scanAssetReferences,
+  tryParseProjectShotEdit,
   type Asset,
+  type Layer,
   type Project,
 } from '../../domain';
 import type {
@@ -12,6 +14,55 @@ import type {
 } from '../../history/HistoryCommand';
 import { HistoryStore } from '../../history/HistoryStore';
 import { ProjectCommand } from '../../history/commands/ProjectCommand';
+import { describeProjectChangeSet, type EditorProjectChangeSet } from './editorProjectChangeSet';
+
+function reuseUnchangedArray<T>(previous: T[], next: T[]): T[] {
+  return previous.length === next.length && next.every((value, index) => value === previous[index])
+    ? previous : next;
+}
+
+function preservesMotionOwnership(previous: Layer, parsed: Layer): boolean {
+  // Shot's cross-field normalization can strip a key's dialogue owner when
+  // another field changes. Ask the parsed result, rather than reconstructing
+  // dialogue/retained-key rules or sharing the raw Layer behind its back.
+  const input = previous.shotMotion?.tracks;
+  const canonical = parsed.shotMotion?.tracks;
+  if (!input || !canonical) return input === canonical;
+  return input.length === canonical.length && input.every((track, i) => {
+    const keys = canonical[i]?.keys;
+    return keys?.length === track.keys.length &&
+      track.keys.every((key, j) => key.dialogueAnchorId === keys[j]?.dialogueAnchorId);
+  });
+}
+
+// Full Project validation still owns cross-object constraints. Recover only
+// exact references already accepted by the previous transaction, after parsing.
+function shareValidatedShotInputs(previous: Project, proposed: Project, parsed: Project): Project['shots'] {
+  if (proposed.shots === previous.shots) return previous.shots;
+  const oldShots = new Map(previous.shots.map(shot => [shot.id, shot]));
+  const shots = parsed.shots.map((shot, i) => {
+    const candidate = proposed.shots[i];
+    const prior = oldShots.get(shot.id);
+    if (!prior || candidate?.id !== shot.id) return shot;
+    if (prior === candidate) return prior;
+    const oldLayers = new Set(prior.layers);
+    const layers = shot.layers.map((layer, j) => {
+      const input = candidate.layers[j];
+      return input && layer.id === input.id && oldLayers.has(input) && preservesMotionOwnership(input, layer)
+        ? input : layer;
+    });
+    let timelineEvents = prior.timelineEvents;
+    if (candidate.timelineEvents !== prior.timelineEvents) {
+      const oldEvents = new Set(prior.timelineEvents);
+      timelineEvents = reuseUnchangedArray(prior.timelineEvents, shot.timelineEvents.map((event, j) => {
+        const input = candidate.timelineEvents?.[j];
+        return input && event.id === input.id && oldEvents.has(input) ? input : event;
+      }));
+    }
+    return { ...shot, layers: reuseUnchangedArray(prior.layers, layers), timelineEvents };
+  });
+  return reuseUnchangedArray(previous.shots, shots);
+}
 
 export interface EditorProjectSnapshot {
   projectRoot: string;
@@ -70,6 +121,7 @@ interface ActiveEditorProjectOperation {
 }
 
 type Listener = () => void;
+type ChangeListener = (change: EditorProjectChangeSet) => void;
 
 export class EditorProjectStore {
   private snapshot: EditorProjectSnapshot | null = null;
@@ -83,6 +135,9 @@ export class EditorProjectStore {
   private pendingCommitJson: { readonly project: Project; readonly json: string } | null = null;
   private assetDeletion: { readonly assetIds: ReadonlySet<string>; readonly primaryId: string } | null = null;
   private readonly listeners = new Set<Listener>();
+  private readonly changeListeners = new Set<ChangeListener>();
+  private publishedSnapshot: EditorProjectSnapshot | null = null;
+  private publishedInstanceId: number | null = null;
 
   constructor(readonly history = new HistoryStore()) {}
 
@@ -116,6 +171,12 @@ export class EditorProjectStore {
   readonly subscribe = (listener: Listener): (() => void) => {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
+  };
+
+  /** Scoped consumers can ignore unaffected Project edits without another store. */
+  readonly subscribeChanges = (listener: ChangeListener): (() => void) => {
+    this.changeListeners.add(listener);
+    return () => this.changeListeners.delete(listener);
   };
 
   open(projectRoot: string, rawProject: Project): void {
@@ -230,11 +291,22 @@ export class EditorProjectStore {
     if (rawProject === current.project) {
       return { project: current.project, changed: false };
     }
-    const parsedProject = ProjectSchema.parse(rawProject);
+    const parsedProject = tryParseProjectShotEdit(current.project, rawProject) ?? ProjectSchema.parse(rawProject);
     this.assertSameProject(current.project, parsedProject);
+    // Validated immutable catalogs that the domain transform did not replace
+    // keep their original identity across motion-only commits and History.
+    // Changed catalogs and all untrusted data keep the parsed canonical form.
+    const previous = current.project;
+    const canonical = {
+      ...parsedProject,
+      shots: shareValidatedShotInputs(previous, rawProject, parsedProject),
+      assets: rawProject.assets === previous.assets ? previous.assets : parsedProject.assets,
+      animations: rawProject.animations === previous.animations ? previous.animations : parsedProject.animations,
+      characters: rawProject.characters === previous.characters ? previous.characters : parsedProject.characters,
+    };
     const project = reconcileSharedSceneLocalOverrides(
-      current.project,
-      reconcileFlaGraphicLayerOverrides(current.project, parsedProject),
+      previous,
+      reconcileFlaGraphicLayerOverrides(previous, canonical),
     );
     const nextJson = JSON.stringify(project);
     if (nextJson === (beforeJson ?? JSON.stringify(current.project))) {
@@ -363,12 +435,15 @@ export class EditorProjectStore {
       current.projectRoot !== lease.projectRoot ||
       current.revision !== lease.revision ||
       this.activeProjectInstanceId !== lease.openInstanceId ||
-      savedRevision !== lease.revision + 1 ||
-      JSON.stringify(project) === JSON.stringify(current.project)
+      savedRevision !== lease.revision + 1
     ) {
       throw new Error('The saved character result no longer matches the leased Project revision.');
     }
-    this.savedProjectJson = JSON.stringify(project);
+    const savedProjectJson = JSON.stringify(project);
+    if (savedProjectJson === JSON.stringify(current.project)) {
+      throw new Error('The saved character result no longer matches the leased Project revision.');
+    }
+    this.savedProjectJson = savedProjectJson;
     this.snapshot = {
       ...current,
       project,
@@ -619,12 +694,15 @@ export class EditorProjectStore {
       this.emit();
       return 'stale';
     }
+    const savedJson = JSON.stringify(project);
     this.snapshot = {
       ...current,
-      project,
+      // An acknowledgement still creates a new snapshot wrapper for stale
+      // guards, but identical canonical data need not discard runtime inputs.
+      project: savedJson === JSON.stringify(current.project) ? current.project : project,
       dirty: false,
     };
-    this.savedProjectJson = JSON.stringify(project);
+    this.savedProjectJson = savedJson;
     this.emit();
     return 'current';
   }
@@ -691,6 +769,16 @@ export class EditorProjectStore {
   }
 
   private emit(): void {
+    const before = this.publishedSnapshot;
+    const beforeInstanceId = this.publishedInstanceId;
+    this.publishedSnapshot = this.snapshot;
+    this.publishedInstanceId = this.activeProjectInstanceId;
+    if (this.changeListeners.size) {
+      const change = describeProjectChangeSet(
+        before, beforeInstanceId, this.snapshot, this.activeProjectInstanceId,
+      );
+      for (const listener of this.changeListeners) listener(change);
+    }
     for (const listener of this.listeners) listener();
   }
 }

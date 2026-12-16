@@ -4,6 +4,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import exampleProject from '../../demo-project/project-v1.example.json';
 import { migrateProject } from '../../src/domain';
+import type { AutosaveShotUpdateRequest } from '../../src/shared/recovery-api';
 import { AutosaveService } from '../../src/main/services/AutosaveService';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { RecoveryService } from '../../src/main/services/RecoveryService';
@@ -162,6 +163,78 @@ describe('autosave/native close boundary', () => {
     expect(reportRendererSyncFailure).not.toHaveBeenCalled();
     expect(closeWindow).not.toHaveBeenCalled();
     await mainAutosave.stopAll();
+  });
+
+  it('stages Shot deltas, resynchronizes a lost acknowledgement and restores the exact result from disk', async () => {
+    const parent = await mkdtemp(path.join(process.env.RUNNER_TEMP ?? os.tmpdir(), 'panda-shot-autosave-'));
+    temporaryDirectories.push(parent);
+    const root = path.join(parent, 'shot-update.pandastage');
+    const projects = new ProjectService({
+      createId: () => 'c2000000-0000-4000-8000-000000000001',
+    });
+    const created = await projects.create(root, { name: 'Project to resume' });
+    const imported = { ...migrateProject(exampleProject), id: created.project.id };
+    const { project } = await projects.save(root, imported, 0);
+    const formalBefore = await readFile(path.join(root, 'project.json'), 'utf8');
+    const recoveryNow = () => 4_102_444_800_200;
+    const main = new AutosaveService({ recoveryService: new RecoveryService({ nowMs: recoveryNow }), clock: inertClock });
+    const store = new EditorProjectStore();
+    store.open(root, project);
+    const openInstanceId = store.getProjectInstanceId()!;
+    main.track({ ...store.getSnapshot()!, openInstanceId });
+    const update = vi.fn(async (snapshot: EditorProjectSnapshot & { openInstanceId?: number }) =>
+      ({ ok: true as const, updateToken: main.update(snapshot) }));
+    let loseAck = false;
+    const updateShots = vi.fn(async (snapshot: AutosaveShotUpdateRequest) => {
+      const updateToken = main.updateShots(snapshot);
+      if (loseAck) {
+        loseAck = false;
+        throw new Error('Injected lost acknowledgement after Main accepted the Shot edit.');
+      }
+      return { ok: true as const, updateToken };
+    });
+    const session = new EditorShellSession({
+      store,
+      sessionApi: { open: vi.fn(), openRecent: vi.fn(), track: vi.fn(), stop: vi.fn(), detect: vi.fn(), confirmSwitch: vi.fn() },
+      autosaveApi: { update, updateShots, onError: vi.fn(() => vi.fn()) },
+      recoveryApi: { restore: vi.fn(), ignore: vi.fn() },
+      projectSaveApi: { save: vi.fn() },
+      createController: () => ({
+        getSnapshot: () => ({ trackedProjectRoot: root, recoveryCandidate: null }),
+        switchProject: vi.fn(), switchRecentProject: vi.fn(), closeProject: vi.fn(),
+        clearRecoveryCandidate: vi.fn(), dispose: vi.fn(),
+      }),
+    });
+
+    await session.syncAutosave(store.getSnapshot());
+    const editFirstShot = (name: string) => store.editProject(before => ({
+      ...before, shots: [{ ...before.shots[0]!, name }, ...before.shots.slice(1)],
+    }));
+    editFirstShot('Only this Shot traveled');
+    await session.syncAutosave(store.getSnapshot());
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(updateShots).toHaveBeenCalledOnce();
+    const firstPatch = updateShots.mock.calls[0]![0];
+    expect(firstPatch).toMatchObject({ baseRevision: 0, revision: 1, replacements: [{ index: 0, shot: { name: 'Only this Shot traveled' } }] });
+    expect(firstPatch).not.toHaveProperty('project');
+    expect(() => main.updateShots(firstPatch)).toThrow('baseline changed');
+
+    loseAck = true;
+    editFirstShot('Recovered even after lost ACK');
+    await session.syncAutosave(store.getSnapshot());
+    expect(update).toHaveBeenCalledTimes(2);
+    expect(updateShots).toHaveBeenCalledTimes(2);
+    expect(main.getProjectSnapshot(root)?.project).toEqual(store.getSnapshot()?.project);
+
+    // The production recovery reader in a fresh service needs no IPC state.
+    await main.tick(root);
+    await main.stopAll();
+    const fresh = new RecoveryService({ nowMs: recoveryNow });
+    const candidate = await fresh.detectLatest(root, project);
+    expect(candidate?.project).toEqual(store.getSnapshot()?.project);
+    const restored = await fresh.restore(root, candidate!.recoveryFilePath, project.id);
+    expect(restored.project.shots[0]?.name).toBe('Recovered even after lost ACK');
+    expect(await readFile(path.join(root, 'project.json'), 'utf8')).toBe(formalBefore);
   });
 
   it('allows explicit force quit on Renderer sync timeout without deleting existing recovery or formal files', async () => {

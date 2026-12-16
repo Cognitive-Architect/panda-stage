@@ -14,6 +14,8 @@ import type {
 } from '../shared/export-types';
 import {
   EXPORT_DRAW_MODE_QUERY_PARAM,
+  EXPORT_DIRTY_RECTS_QUERY_PARAM,
+  EXPORT_DIRECT_TARGET_QUERY_PARAM,
   EXPORT_FRAME_TIMING_QUERY_PARAM,
   parseExportDrawMode,
 } from '../shared/export-draw-mode';
@@ -36,16 +38,22 @@ import { evaluateFormalExportFrame } from './evaluateExportShotAtTime';
 import { resolveProductPreviewSubtitleStyle } from '../renderer/shell/productPreviewModel';
 import {
   isExactExportFrameDrawn,
+  exportFrameRenderToken,
   isExactExportFrameReady,
   readExportStageReadiness,
 } from './export-frame-readiness';
-import { captureExportStageCanvas, cropExportObservationCanvas, resizeExportOutputCanvas } from './stage-capture';
+import { captureExportStageCanvas, composeCapturedExportOutput, ExportOutputSurfaces } from './stage-capture';
+import { resolveDirectExportViewport } from '../shared/stage/direct-export-viewport';
+import { FormalImageUrls } from './formal-image-urls';
 import { WorkerPngEncoder } from './worker-png-encoder';
 import { storeExportVideoFrame, touchExportVideoFrame } from '../shared/export-video-frame-cache';
 
 const exportStageDrawMode = parseExportDrawMode(
   new URLSearchParams(window.location.search).get(EXPORT_DRAW_MODE_QUERY_PARAM),
 ) ?? 'legacy-raf';
+// Compare on the formal path without making unverified installed Windows
+// behavior the default.
+const exportDirtyRects = new URLSearchParams(window.location.search).get(EXPORT_DIRTY_RECTS_QUERY_PARAM) === 'true';
 const exportFrameTimingEnabled =
   new URLSearchParams(window.location.search).get(
     EXPORT_FRAME_TIMING_QUERY_PARAM,
@@ -121,10 +129,9 @@ export function ExportRendererApp(): React.JSX.Element {
     assetUrls: Readonly<Record<string, string>>;
   } | null>(null);
   const formalRequest = formalLoad?.request ?? null;
-  const formalAssetUrlsRef = useRef<Readonly<Record<string, string>>>({});
+  const formalImagesRef = useRef<FormalImageUrls | null>(null);
   const clearFormalAssetUrls = useCallback(() => {
-    Object.values(formalAssetUrlsRef.current).forEach(url => URL.revokeObjectURL(url));
-    formalAssetUrlsRef.current = {};
+    formalImagesRef.current?.clear();
   }, []);
   const [videoFrameUrls, setVideoFrameUrls] = useState<
     Readonly<Record<string, string>>
@@ -161,6 +168,8 @@ export function ExportRendererApp(): React.JSX.Element {
   const activeFrameRef = useRef<ExportRenderFrameRequest | null>(null);
   const activeFrameStartedAtRef = useRef<number | null>(null);
   const captureInFlightRef = useRef(false);
+  const surfacesRef = useRef<ExportOutputSurfaces | null>(null);
+  const loadedRgbaAttemptRef = useRef<string | undefined>(undefined);
   const cancelledJobIdsRef = useRef(new Set<string>());
   const workerPngEncoderRef = useRef<WorkerPngEncoder | null>(null);
 
@@ -169,6 +178,11 @@ export function ExportRendererApp(): React.JSX.Element {
       ? projectShot
       : { ...projectShot, durationMs: probeDurationMs },
     [formalRequest, probeDurationMs, projectShot],
+  );
+  const directOutput = useMemo(
+    () => new URLSearchParams(window.location.search).get(EXPORT_DIRECT_TARGET_QUERY_PARAM) === '1'
+      ? resolveDirectExportViewport(formalRequest, shot, exportStageDrawMode) : undefined,
+    [formalRequest, shot],
   );
   const shotLocalTimeMs = formalRequest
     ? formalPosition?.shotLocalTimeMs ?? 0
@@ -192,9 +206,10 @@ export function ExportRendererApp(): React.JSX.Element {
     () => formalRequest ? buildDialogueSubtitleCues(shot.dialogues) : PROBE_SUBTITLE_CUES,
     [formalRequest, shot.dialogues],
   );
-  const { subtitle, evaluatedShot } = useMemo(() => {
+  const { subtitle, evaluatedShot, evaluateMs } = useMemo(() => {
+    const startedAt = exportFrameTimingEnabled ? performance.now() : null;
     if (formalRequest) {
-      return evaluateFormalExportFrame(
+      const evaluation = evaluateFormalExportFrame(
         project,
         shot,
         shotLocalTimeMs,
@@ -202,11 +217,13 @@ export function ExportRendererApp(): React.JSX.Element {
         formalRequest.dialogueSilence,
         formalRequest.outputLayerId,
       );
+      return { ...evaluation, evaluateMs: startedAt === null ? null : performance.now() - startedAt };
     }
     const evaluatedBaseShot = evaluateShotAtTime(shot, shotLocalTimeMs, project);
     return {
       subtitle: evaluateSubtitleAtTime(subtitleCues, evaluatedBaseShot.timeMs),
       evaluatedShot: evaluatedBaseShot,
+      evaluateMs: startedAt === null ? null : performance.now() - startedAt,
     };
   }, [
     formalRequest,
@@ -240,6 +257,7 @@ export function ExportRendererApp(): React.JSX.Element {
   }, []);
 
   const acknowledgeFormalLoad = useCallback((request: ExportLoadFormalRequest) => {
+    formalImagesRef.current?.acknowledge(request.jobId);
     window.pandaStageHidden.formalLoaded({
       jobId: request.jobId,
       acknowledged: true,
@@ -270,6 +288,8 @@ export function ExportRendererApp(): React.JSX.Element {
   useEffect(() => {
     const removeLoadListener = window.pandaStageHidden.onLoadProbe((request) => {
       clearVideoFrameUrls();
+      surfacesRef.current = null;
+      loadedRgbaAttemptRef.current = undefined;
       workerPngEncoderRef.current?.close('PNG encoder released for probe export.');
       workerPngEncoderRef.current = null;
       cancelledJobIdsRef.current.delete(request.jobId);
@@ -286,11 +306,21 @@ export function ExportRendererApp(): React.JSX.Element {
       }
     });
     const removeFormalLoadListener = window.pandaStageHidden.onLoadFormal(
-      (request) => {
+      ({ retainedMedia, ...wire }) => {
+        const formalImages = formalImagesRef.current ?? (formalImagesRef.current = new FormalImageUrls());
+        const media = formalImages.expand(wire.project.id, wire.media, retainedMedia);
+        if (!media) {
+          window.pandaStageHidden.formalLoaded({ jobId: wire.jobId, acknowledged: false, reason: 'INHERITED_MEDIA_UNAVAILABLE' });
+          return;
+        }
+        // The Stage and direct-target guards see the entire proven manifest.
+        const request: ExportLoadFormalRequest = { ...wire, media };
         clearVideoFrameUrls();
+        surfacesRef.current = null;
+        loadedRgbaAttemptRef.current = request.rgbaAttemptId;
         workerPngEncoderRef.current?.close('PNG encoder replaced for formal export.');
         workerPngEncoderRef.current =
-          exportPngMode === 'worker-png'
+          !request.rgbaAttemptId && exportPngMode === 'worker-png'
             ? new WorkerPngEncoder({ jobId: request.jobId })
             : null;
         console.info(
@@ -298,7 +328,8 @@ export function ExportRendererApp(): React.JSX.Element {
             JSON.stringify({
               jobId: request.jobId,
               drawMode: exportStageDrawMode,
-              pngMode: exportPngMode,
+              framePayload: request.rgbaAttemptId ? 'rgba8' : 'png',
+              pngMode: request.rgbaAttemptId ? null : exportPngMode,
             }),
         );
         cancelledJobIdsRef.current.delete(request.jobId);
@@ -307,13 +338,13 @@ export function ExportRendererApp(): React.JSX.Element {
         pendingLoadRef.current = null;
         pendingFormalLoadRef.current = request;
         stageReadyRef.current = false;
+        activeFrameRef.current = null;
+        activeFrameStartedAtRef.current = null;
+        captureInFlightRef.current = false;
         setFrameRequest(null);
         // CanvasStage resolves assets during its first commit. Publish this
         // frozen project and its URLs together, not in a later React effect.
-        clearFormalAssetUrls();
-        const assetUrls = Object.fromEntries(request.media.map(entry => [entry.assetId,
-          URL.createObjectURL(new Blob([entry.bytes], { type: entry.mimeType }))]));
-        formalAssetUrlsRef.current = assetUrls;
+        const assetUrls = formalImages.replace(request.project.id, request.media, request.jobId);
         setFormalLoad({ request, assetUrls });
       },
     );
@@ -365,6 +396,10 @@ export function ExportRendererApp(): React.JSX.Element {
           });
           return;
         }
+        if (request.rgbaAttemptId !== loadedRgbaAttemptRef.current) {
+          failFrame(request, new Error('Frame transport did not match the loaded export attempt.'));
+          return;
+        }
         const cache = videoFrameUrlsRef.current;
         for (const key of request.videoFrameCacheTouches ?? []) touchExportVideoFrame(cache, key);
         if (request.videoFrames?.length) {
@@ -392,6 +427,7 @@ export function ExportRendererApp(): React.JSX.Element {
             `Export Job ${jobId}: PNG encoding cancelled.`,
           );
           workerPngEncoderRef.current = null;
+          surfacesRef.current = null;
           loadedFormalProjectRef.current = null;
           clearFormalAssetUrls();
           setFormalLoad(null);
@@ -470,7 +506,11 @@ export function ExportRendererApp(): React.JSX.Element {
       acknowledgeLoad(pendingLoad);
     }
     const pendingFormalLoad = pendingFormalLoadRef.current;
+    const stage = document.querySelector<HTMLElement>('[data-testid="stage-renderer"]');
     if (pendingFormalLoad) {
+      const token = `${pendingFormalLoad.jobId}:initial`;
+      if (!stage || stage.dataset.stageRenderToken !== token ||
+        (exportStageDrawMode === 'explicit-sync' && stage.dataset.stageDrawnRenderToken !== token)) return;
       pendingFormalLoadRef.current = null;
       acknowledgeFormalLoad(pendingFormalLoad);
     }
@@ -481,9 +521,6 @@ export function ExportRendererApp(): React.JSX.Element {
     }
     captureInFlightRef.current = true;
 
-    const stage = document.querySelector<HTMLElement>(
-      '[data-testid="stage-renderer"]',
-    );
     if (!stage) {
       failFrame(activeFrame, new Error('Hidden stage element not found.'));
       return;
@@ -512,46 +549,58 @@ export function ExportRendererApp(): React.JSX.Element {
       failFrame(activeFrame, new Error('隐藏舞台 Canvas 不存在。'));
       return;
     }
-    if (canvas.width !== 1_920 || canvas.height !== 1_080) {
-      failFrame(
-        activeFrame,
-        new Error(`隐藏舞台尺寸错误：${canvas.width}x${canvas.height}。`),
-      );
-      return;
-    }
-
-    const settings = formalRequest?.renderSettings;
-    const outputWidth = settings?.width ?? 1920;
-    const outputHeight = formalRequest?.renderSettings?.height ?? 1080;
     let outputCanvas: HTMLCanvasElement;
+    const outputCompositionStartedAt = performance.now();
     try {
-      outputCanvas = settings && 'fit' in settings
-        ? resizeExportOutputCanvas(canvas, outputWidth, outputHeight, settings.fit, settings.transparent, settings.background)
-        : resizeExportOutputCanvas(canvas, outputWidth, outputHeight);
-      if (formalRequest?.observationRegion) outputCanvas = cropExportObservationCanvas(outputCanvas, formalRequest.observationRegion);
+      const surfaces = surfacesRef.current ?? (surfacesRef.current = new ExportOutputSurfaces());
+      outputCanvas = composeCapturedExportOutput(canvas, surfaces, {
+        authorWidth: project.width,
+        authorHeight: project.height,
+        settings: formalRequest?.renderSettings,
+        observationRegion: formalRequest?.observationRegion,
+        localizedObservationComposite: exportDirtyRects,
+        directOutput,
+      });
     } catch (error) {
       failFrame(activeFrame, error);
       return;
     }
     const pngEncodingStartedAt = performance.now();
-    const activePngMode = formalRequest ? exportPngMode : 'legacy-blob';
+    const outputCompositionMs = pngEncodingStartedAt - outputCompositionStartedAt;
+    const activePngMode = activeFrame.rgbaAttemptId ? null : formalRequest ? exportPngMode : 'legacy-blob';
     const pngEncoder =
       activePngMode === 'worker-png' ? workerPngEncoderRef.current : null;
     if (activePngMode === 'worker-png' && !pngEncoder) {
       failFrame(activeFrame, new Error('PNG Worker encoder was not initialized for this formal Job.'));
       return;
     }
-    const encoding = pngEncoder
-      ? pngEncoder.encode(outputCanvas, activeFrame).then((result) => ({
-          pngBytes: result.pngBytes,
-          timing: result.timing,
-        }))
-      : canvasToPngBytes(outputCanvas).then((pngBytes) => ({
-          pngBytes,
-          timing: null,
-        }));
+    const rgbaAttemptId = activeFrame.rgbaAttemptId;
+    const encoding = rgbaAttemptId
+      ? Promise.resolve().then(() => {
+          const readStartedAt = performance.now();
+          const context = outputCanvas.getContext('2d');
+          if (!context) throw new Error('Cannot read the composed video frame.');
+          const rgbaBaseFrameIndex = activeFrame.rgbaBaseFrameIndex;
+          if (canvas === outputCanvas && rgbaBaseFrameIndex !== undefined && stage.dataset.stageRasterPatch &&
+              stage.dataset.stagePreviousDrawnRenderToken === exportFrameRenderToken({
+                jobId: activeFrame.jobId, frameIndex: rgbaBaseFrameIndex,
+              })) {
+            const bounds = JSON.parse(stage.dataset.stageRasterPatch) as { x: number; y: number; width: number; height: number } | null;
+            const patch = bounds ? context.getImageData(bounds.x, bounds.y, bounds.width, bounds.height).data : null;
+            return { payload: { rgbaAttemptId, rgbaBaseFrameIndex, rgbaPatch: bounds && patch
+              ? { ...bounds, bytes: new Uint8Array(patch.buffer, patch.byteOffset, patch.byteLength) } : null },
+              timing: null, readbackMs: performance.now() - readStartedAt };
+          }
+          // ImageData is unpremultiplied sRGB RGBA8, in top-to-bottom row order.
+          const pixels = context.getImageData(0, 0, outputCanvas.width, outputCanvas.height).data;
+          return { payload: { rgbaAttemptId, rgbaBytes: new Uint8Array(pixels.buffer, pixels.byteOffset, pixels.byteLength) },
+            timing: null, readbackMs: performance.now() - readStartedAt };
+        })
+      : pngEncoder
+        ? pngEncoder.encode(outputCanvas, activeFrame).then((result) => ({ payload: { pngBytes: result.pngBytes }, timing: result.timing, readbackMs: null }))
+        : canvasToPngBytes(outputCanvas).then((pngBytes) => ({ payload: { pngBytes }, timing: null, readbackMs: null }));
     void encoding
-      .then(({ pngBytes, timing }) => {
+      .then(({ payload, timing, readbackMs }) => {
         if (
           cancelledJobIdsRef.current.has(activeFrame.jobId) ||
           activeFrameRef.current !== activeFrame
@@ -572,13 +621,24 @@ export function ExportRendererApp(): React.JSX.Element {
                 shotId: activeFrame.shotId ?? null,
                 shotLocalTimeMs: activeFrame.shotLocalTimeMs ?? null,
                 drawMode: exportStageDrawMode,
+                evaluateMs,
                 readyGateMs: stageDuration('stageReadyWaitMs'),
                 fontWaitMs: stageDuration('stageFontWaitMs'),
                 synchronousDrawMs: stageDuration('stageDrawDurationMs'),
                 stageCaptureMs,
+                outputCompositionMs,
                 captureStrategy: stageCapture.strategy,
+                outputRasterMode: directOutput ? 'target' : 'author',
+                sourceRasterWidth: canvas.width,
+                sourceRasterHeight: canvas.height,
                 pngMode: activePngMode,
-                pngEncodeMs: timing?.workerEncodeMs ?? performance.now() - pngEncodingStartedAt,
+                framePayload: 'rgbaPatch' in payload ? 'rgba8-patch' : rgbaAttemptId ? 'rgba8' : 'png',
+                transportBytes: 'rgbaPatch' in payload ? payload.rgbaPatch?.bytes.byteLength ?? 0 :
+                  'rgbaBytes' in payload ? payload.rgbaBytes.byteLength : payload.pngBytes.byteLength,
+                pixelReadbackMs: readbackMs,
+                requestToPayloadMs: activeFrameStartedAtRef.current === null ? null
+                  : performance.now() - activeFrameStartedAtRef.current,
+                pngEncodeMs: rgbaAttemptId ? null : timing?.workerEncodeMs ?? performance.now() - pngEncodingStartedAt,
                 pngSnapshotMs: timing?.snapshotMs ?? null,
                 pngTransferDispatchMs: timing?.transferDispatchMs ?? null,
                 workerDrawMs: timing?.workerDrawMs ?? null,
@@ -588,7 +648,7 @@ export function ExportRendererApp(): React.JSX.Element {
                 workerReturnMs: timing?.workerReturnMs ?? null,
                 workerRoundTripMs: timing?.workerRoundTripMs ?? null,
                 requestToPngMs:
-                  activeFrameStartedAtRef.current === null
+                  rgbaAttemptId || activeFrameStartedAtRef.current === null
                     ? null
                     : performance.now() - activeFrameStartedAtRef.current,
               }),
@@ -606,7 +666,7 @@ export function ExportRendererApp(): React.JSX.Element {
               }),
           width: outputCanvas.width,
           height: outputCanvas.height,
-          pngBytes,
+          ...payload,
         });
         activeFrameRef.current = null;
         activeFrameStartedAtRef.current = null;
@@ -615,7 +675,7 @@ export function ExportRendererApp(): React.JSX.Element {
       .catch((error: unknown) => {
         if (activeFrameRef.current === activeFrame) failFrame(activeFrame, error);
       });
-  }, [acknowledgeFormalLoad, acknowledgeLoad, failFrame, formalRequest]);
+  }, [acknowledgeFormalLoad, acknowledgeLoad, directOutput, evaluateMs, failFrame, formalRequest, project.height, project.width]);
 
   return (
     <main className="hidden-stage-shell">
@@ -629,13 +689,15 @@ export function ExportRendererApp(): React.JSX.Element {
         showStageLabel={false}
         solidClear={formalRequest?.solidClear}
         drawMode={exportStageDrawMode}
+        directOutput={directOutput}
+        dirtyRectScope={exportDirtyRects && exportStageDrawMode === 'explicit-sync' ? formalRequest?.jobId : undefined}
         onError={handleStageError}
         onReady={handleStageReady}
         project={project}
         renderToken={
           frameRequest
             ? `${frameRequest.jobId}:${frameRequest.frameIndex}`
-            : 'initial'
+            : formalRequest ? `${formalRequest.jobId}:initial` : 'initial'
         }
       />
     </main>

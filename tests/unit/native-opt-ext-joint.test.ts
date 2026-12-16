@@ -4,6 +4,8 @@ import {
   addShotCameraOverride,
   cameraLayerTransform,
   evaluateShotAtTime,
+  evaluatePreparedShotAtTime,
+  prepareShotCached,
   evaluatedLayerWorldMatrix,
   inspectAnimationCurve,
   isFlaGraphicDefinition,
@@ -29,6 +31,8 @@ import * as characterPartAnimationModule from '../../src/domain/character-part-a
 import * as evaluateFlaGraphicModule from '../../src/domain/evaluate-fla-graphic';
 import * as evaluateShotModule from '../../src/domain/evaluate-shot-at-time';
 import { evaluateFormalExportFrame } from '../../src/export-renderer/evaluateExportShotAtTime';
+import { evaluateEditorCanvasShot } from '../../src/renderer/features/canvas/editorTemporalCanvasModel';
+import { projectProductPreviewDialogue } from '../../src/renderer/shell/productPreviewModel';
 import { buildParentChainViewModel } from '../../src/renderer/features/properties/parentChainModel';
 import { previewCameraOverrideDrag } from '../../src/renderer/features/timeline/cameraOverrideGesture';
 import { DepthPreviewStore } from '../../src/renderer/stores/depthPreviewStore';
@@ -39,7 +43,7 @@ import { resolveSelectedCameraOverride, ShotStore } from '../../src/renderer/sto
 import { buildDialogueSubtitleCues } from '../../src/shared/preview/dialogue-subtitle';
 import { characterActionGraphicFixture } from '../helpers/characterActionGraphicFixture';
 import { addTestAnimation, characterPartAnimationFixture } from '../helpers/characterPartAnimationFixture';
-import { IDS } from './domain/testProject';
+import { buildProject, IDS } from './domain/testProject';
 
 function buildJointFixture() {
   const base = characterActionGraphicFixture(false);
@@ -351,10 +355,12 @@ describe('Native Opt & Ext (#1393-#1403) joint regression', () => {
     });
 
     // 8. OPT-01B (#1394): Single-pass formal export evaluation
-    const evalSpy = vi.spyOn(evaluateShotModule, 'evaluateShotAtTime');
+    const evalSpy = vi.spyOn(evaluateShotModule, 'evaluatePreparedShotAtTime');
     const cues = buildDialogueSubtitleCues(currentShot().dialogues);
     const exportFrame = evaluateFormalExportFrame(currentProject(), currentShot(), 250, cues);
     expect(evalSpy).toHaveBeenCalledTimes(1);
+    expect(evalSpy.mock.calls[0]?.[0].project).toBe(currentProject());
+    expect(evalSpy.mock.calls[0]?.[1]).toBe(250);
     expect(exportFrame.subtitle?.id).toBe(fixture.dialogueId);
     evalSpy.mockRestore();
 
@@ -473,4 +479,46 @@ describe('Native Opt & Ext (#1393-#1403) joint regression', () => {
     const headWorld = evaluatedLayerWorldMatrix(withHeadMotion.layers.find((l) => l.id === IDS.layerAsset)!);
     expect(Math.hypot(headWorld.tx - baseWorld.tx, headWorld.ty - baseWorld.ty)).toBeGreaterThan(0.1);
   });
+});
+
+
+it('shares the prepared parent interval across editor, preview and export without holding a moving pose', () => {
+  const base = buildProject();
+  const original = base.shots[0]!;
+  const target = original.layers.find(layer => layer.id === IDS.layerAsset)!;
+  const first = randomUUID(), second = randomUUID();
+  const readKey = vi.fn();
+  const keys = new Proxy([{ timeMs: 500.5, parentLayerId: second }], {
+    get(rows, key, receiver) {
+      if (key === '0') readKey();
+      return Reflect.get(rows, key, receiver);
+    },
+  });
+  const shot: Project['shots'][number] = {
+    ...original,
+    layers: [
+      ...original.layers.filter(layer => layer.id !== target.id),
+      { ...target, parentLayerId: first, parentKeys: keys },
+      { ...target, id: first, zIndex: 4, x: 0 },
+      { ...target, id: second, zIndex: 5, x: 900 },
+    ],
+    timelineEvents: [
+      { id: randomUUID(), type: 'move', layerId: first, startMs: 0, endMs: 1000,
+        from: { x: 0, y: 0 }, to: { x: 1000, y: 0 }, easing: 'linear' },
+    ],
+  };
+  const project = { ...base, shots: [shot] };
+  const prepared = prepareShotCached(project, shot);
+  const stageX = (frame: ReturnType<typeof evaluatePreparedShotAtTime>) =>
+    frame.layers.find(layer => layer.id === target.id)?.parentSpace?.tx;
+  expect(stageX(evaluateEditorCanvasShot(project, shot, 100))).toBe(100);
+  expect(readKey).toHaveBeenCalledTimes(1);
+  expect(stageX(projectProductPreviewDialogue(project, shot, evaluatePreparedShotAtTime(prepared, 200)))).toBe(200);
+  expect(stageX(evaluateFormalExportFrame(project, shot, 500.49, []).evaluatedShot)).toBe(500);
+  expect(readKey).toHaveBeenCalledTimes(1);
+  expect(stageX(evaluateEditorCanvasShot(project, shot, 500.5))).toBe(900);
+  expect(stageX(evaluateFormalExportFrame(project, shot, 600, []).evaluatedShot)).toBe(900);
+  expect(readKey).toHaveBeenCalledTimes(2);
+  expect(stageX(projectProductPreviewDialogue(project, shot, evaluatePreparedShotAtTime(prepared, 500)))).toBe(500);
+  expect(readKey).toHaveBeenCalledTimes(3);
 });

@@ -267,6 +267,13 @@ function buildLegacyStageRenderModel(
   };
 }
 
+const bitmapSceneParts = new WeakMap<LayerVisualPart, {
+  readonly asset: RenderModelAsset;
+  readonly visible: boolean;
+  readonly url: string;
+  readonly parts: StageRenderPart[];
+}>();
+
 function buildFormalStageRenderModel(
   project: FormalProject,
   evaluatedShot: EvaluatedShot,
@@ -327,7 +334,7 @@ function buildFormalStageRenderModel(
       evaluatedShot.backgroundLayerId === layer.id,
     );
 
-    const parts: StageRenderPart[] = visual.parts.map((part): StageRenderPart => {
+    const buildParts = () => visual.parts.map((part): StageRenderPart => {
       const isBackground =
         evaluatedShot.backgroundLayerId === layer.id &&
         part.slot === 'single' &&
@@ -369,6 +376,17 @@ function buildFormalStageRenderModel(
         render: partRender,
       };
     });
+    const bitmap = visual.kind === 'ordinary-image' && evaluatedShot.backgroundLayerId !== layer.id &&
+      visual.parts.length === 1 && !visual.flaGraphic && !primaryPart.flaGraphic &&
+      primaryPart.assetId && !parseFlaVideoFrameAssetKey(primaryPart.assetId);
+    const previous = bitmap ? bitmapSceneParts.get(primaryPart) : undefined;
+    const url = assetUrls[primaryAsset.id];
+    const visible = visual.ownerTransform.visible;
+    const parts = previous && previous.asset === primaryAsset && previous.url === url && previous.visible === visible
+      ? previous.parts : buildParts();
+    if (bitmap && url && parts !== previous?.parts) {
+      bitmapSceneParts.set(primaryPart, { asset: primaryAsset, url, visible, parts });
+    }
     const hasPartGraphic = visual.parts.some((part) => Boolean(part.flaGraphic));
     const resourceAssetIds =
       visual.flaGraphic || hasPartGraphic
@@ -397,7 +415,7 @@ function buildFormalStageRenderModel(
       render,
       parts,
       visual,
-      resources,
+      ...(resources.length > 0 ? { resources } : {}),
     };
   });
 

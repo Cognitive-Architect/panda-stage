@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useState } from 'react';
 import type { Project } from '../../domain';
-import type { AssetCanvasImageReadResponse } from '../../shared/asset-canvas-image-api';
+import type { AssetCanvasImageReadResponse, AssetCanvasImageSourceChanges } from '../../shared/asset-canvas-image-api';
 import { parseFlaVideoFrameAssetKey } from '../../shared/fla-video-clock';
 import type { StageAssetUrlMap } from '../../shared/stage/render-model';
 
@@ -110,6 +110,7 @@ interface PreviewImageEntry {
   lastUsed: number;
   startedAsOptional: boolean;
   discardResult: boolean;
+  sourceInvalidated?: true;
   byteLength: number;
   url?: string;
 }
@@ -196,6 +197,10 @@ function defaultReadCanvasImage(request: {
   return window.pandaStage.assets.readCanvasImage(request);
 }
 
+function previewImageSourceKey(projectRoot: string, assetId: string, sha256: string): string {
+  return `${projectRoot}\u0000${assetId}\u0000${sha256}`;
+}
+
 function describeImages(
   projectRoot: string,
   project: Project,
@@ -219,7 +224,7 @@ function describeImages(
       }
       descriptors.push({
         assetId,
-        key: `${projectRoot}\u0000${assetId}\u0000${videoAsset.sha256}`,
+        key: previewImageSourceKey(projectRoot, assetId, videoAsset.sha256),
         sha256: videoAsset.sha256,
       });
       continue;
@@ -231,7 +236,7 @@ function describeImages(
     }
     descriptors.push({
       assetId,
-      key: `${projectRoot}\u0000${assetId}\u0000${asset.sha256}`,
+      key: previewImageSourceKey(projectRoot, assetId, asset.sha256),
       sha256: asset.sha256,
     });
   }
@@ -304,8 +309,8 @@ export class ProductPreviewImageSession {
     descriptor: PreviewImageDescriptor,
     priority: PreviewImagePriority,
   ): PreviewImageEntry | null {
-    const existing =
-      this.entries.get(descriptor.key) ?? this.inFlight.get(descriptor.key);
+    const inFlight = this.inFlight.get(descriptor.key);
+    const existing = this.entries.get(descriptor.key) ?? (inFlight?.sourceInvalidated ? undefined : inFlight);
     if (existing) {
       const retryOptionalFailureAsRequired =
         priority === 0 &&
@@ -457,7 +462,7 @@ export class ProductPreviewImageSession {
     if (this.disposed) return;
     while (this.inFlight.size < MAX_CONCURRENT_PREVIEW_IMAGE_READS) {
       const next = [...this.entries.values()]
-        .filter((entry) => entry.status === 'queued')
+        .filter((entry) => entry.status === 'queued' && !this.inFlight.has(entry.descriptor.key))
         .sort(
           (left, right) =>
             left.priority - right.priority || left.sequence - right.sequence,
@@ -889,6 +894,25 @@ export class ProductPreviewImageSession {
     return this.prepare(projectRoot, project, scope);
   }
 
+  invalidateSourceChanges(changes: AssetCanvasImageSourceChanges): boolean {
+    if (this.disposed) return false;
+    let invalidated = false;
+    for (const { projectRoot, assetId, sha256 } of changes) {
+      const key = previewImageSourceKey(projectRoot, assetId, sha256);
+      const entry = this.entries.get(key);
+      if (!entry) continue;
+      entry.sourceInvalidated = true;
+      this.entries.delete(key);
+      if (entry.url) this.revokeObjectUrl(entry.url);
+      entry.url = undefined;
+      entry.resolve();
+      invalidated = true;
+      // An old read still occupies its slot until it actually settles. Its
+      // result cannot rejoin the cache or displace a fresh read of this key.
+    }
+    return invalidated;
+  }
+
   clearFailedExpressions(
     projectRoot: string,
     project: Project,
@@ -993,13 +1017,20 @@ export function useProductPreviewImages(
     const retryExpressions = () => {
       if (session.clearFailedExpressions(projectRoot, project, scope)) prepare();
     };
+    const unsubscribe = readCanvasImage === undefined
+      ? window.pandaStage?.assets?.onCanvasImageSourceChanges?.(changes => {
+        if (!session.invalidateSourceChanges(changes)) return;
+        setRevision(current => current + 1);
+        prepare();
+      }) : undefined;
     prepare();
     window.addEventListener('focus', retryExpressions);
     return () => {
       active = false;
+      unsubscribe?.();
       window.removeEventListener('focus', retryExpressions);
     };
-  }, [assetKey, nextAssetKey, project, projectRoot, session]);
+  }, [assetKey, nextAssetKey, project, projectRoot, readCanvasImage, session]);
 
   const state =
     session?.snapshot(projectRoot, project, scope) ??

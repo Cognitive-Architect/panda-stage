@@ -1,0 +1,148 @@
+import { execFile } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import { expect, it, vi } from 'vitest';
+import { AudioClipService, ProjectSchema } from '../../src/domain';
+import { ExportService, type FrameRenderer } from '../../src/main/services/ExportService';
+import type { FrozenExportInput } from '../../src/main/services/ExportPreparationService';
+import { ExportVisualIntermediate } from '../../src/main/services/export-visual-intermediate';
+import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
+import { FileSystemService } from '../../src/main/services/FileSystemService';
+import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
+import { configureFormalOutput, DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../src/shared/export-output-profile';
+import type { ExportLoadFormalRequest } from '../../src/shared/export-types';
+import { buildProject } from '../unit/domain/testProject';
+
+const run = promisify(execFile);
+const onWindows = process.platform === 'win32';
+
+it('joins verified independent GOPs, rerenders only the edited interval and reconstructs rejected assembly', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'panda-closed-gop-'));
+  vi.stubEnv('PANDA_STAGE_EXPORT_INDEPENDENT_MP4', '1');
+  try {
+    const defaultFfmpeg = onWindows ? path.resolve('node_modules/@ffmpeg-installer/win32-x64/ffmpeg.exe') : 'ffmpeg';
+    const locator = process.env.PANDA_STAGE_FFMPEG_PATH ?? defaultFfmpeg;
+    const ffmpegPath = path.isAbsolute(locator) ? locator : (await run('which', [locator], { timeout: 5000 })).stdout.trim();
+    const ffprobePath = process.env.PANDA_STAGE_FFPROBE_PATH ?? (onWindows
+      ? path.resolve('node_modules/@ffprobe-installer/win32-x64/ffprobe.exe') : 'ffprobe');
+    const adapter = new FFmpegAdapter({ ffmpegPath, ffprobePath });
+    const mediaRoot = path.join(root, 'owned-cache');
+    const fs = new FileSystemService(path.join(root, 'work'), {
+      inspectWindowsVolume: async () => ({ driveType: 'Fixed', fileSystem: 'NTFS' }),
+    });
+    const saved = buildProject();
+    const { shots: [original] } = saved;
+    const audioId = randomUUID();
+    const exclusiveId = randomUUID();
+    const exclusive = saved.assets.find(asset => asset.kind === 'image')!;
+    const shots = [2000, 2000, 500].map((durationMs, index) => ({
+      ...original!, id: randomUUID(), name: 'Shot ' + index, durationMs,
+      layers: original!.layers.filter(layer => layer.source.kind === 'asset').map((layer, layerIndex) =>
+        index === 1 && layerIndex === 1 ? { ...layer, source: { kind: 'asset', assetId: exclusiveId } } : layer),
+      dialogues: [], audioClips: [], timelineEvents: [],
+    }));
+    const common = ProjectSchema.parse({ ...saved, shots, assets: [...saved.assets,
+      { ...exclusive, id: exclusiveId, name: 'Exclusive mid-shot still', relativePath: 'assets/exclusive.png' }, {
+      id: audioId, kind: 'audio', name: 'Tone', relativePath: 'assets/tone.wav', mimeType: 'audio/wav',
+      durationMs: 200, metadata: { status: 'ready', warnings: [] },
+    }] });
+    const project = new AudioClipService().create(common, { shotId: shots[1]!.id, assetId: audioId, role: 'sfx', startMs: 70 });
+    const edited = ProjectSchema.parse({ ...project, shots: project.shots.map((shot, index) =>
+      index === 1 ? { ...shot, name: 'Changed visual' } : shot) });
+    const audioPath = path.join(root, 'tone.wav');
+    await run(ffmpegPath, ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'sine=frequency=520:duration=0.2', audioPath], { timeout: 5000 });
+    const width = 16, height = 16, fps = 24;
+    const pixelFrame = (frameIndex: number, alternate: boolean) => Uint8Array.from(encodeRgbaPng({
+      width, height, data: Uint8Array.from({ length: width * height * 4 },
+        (_, i) => [(frameIndex * 11 + i + (alternate ? 63 : 0)) % 255, 110, 44, 255][i % 4]!),
+    }));
+    const keyImage = pixelFrame(0, false);
+    const media: FrozenExportInput['media'] = [
+      ...shots[0]!.layers.flatMap(layer => layer.source.kind === 'asset' ? [{
+        kind: 'image' as const, assetId: layer.source.assetId, mimeType: 'image/png' as const, bytes: keyImage,
+      }] : []),
+      { kind: 'image', assetId: exclusiveId, mimeType: 'image/png', bytes: keyImage },
+      { kind: 'audio', assetId: audioId, mimeType: 'audio/wav', bytes: Uint8Array.from(await readFile(audioPath)) },
+    ];
+    let captures: number[] = [];
+    let loaded: ExportLoadFormalRequest;
+    let rejectedJoin = false;
+    const join = adapter.joinIndependentMp4Segments.bind(adapter);
+    adapter.joinIndependentMp4Segments = async (...args) => {
+      if (rejectedJoin) throw new Error('Refused mock join');
+      return join(...args);
+    };
+    const renderer: FrameRenderer = {
+      loadProbe: async () => { throw new Error('Expected formal renderer.'); },
+      loadFormal: async request => { loaded = request; return { jobId: request.jobId, acknowledged: true }; },
+      renderFrame: async request => {
+        captures.push(request.frameIndex);
+        const shot = loaded.project.shots.find(shot => shot.id === request.shotId);
+        const changedTexture = shot?.id === shots[1]!.id && loaded.media.some(item => item.assetId === exclusiveId &&
+          !Buffer.from(item.bytes).equals(Buffer.from(keyImage)));
+        return { ...request, width, height, pngBytes: pixelFrame(request.frameIndex,
+          shot?.name === 'Changed visual' && !changedTexture) };
+      },
+      cancelJob: () => true,
+    };
+    const deliver = async (name: string, doc: typeof project, replaceTexture = false) => {
+      const outputPath = path.join(root, name + '.mp4');
+      const service = new ExportService(renderer, fs, adapter, new ExportVisualIntermediate(mediaRoot, 'raster-a'));
+      captures = [];
+      const frozen = replaceTexture ? media.map(item => item.assetId === exclusiveId
+        ? { ...item, bytes: pixelFrame(1, true) } : item) : media;
+      const mediaManifest = frozen.map(item => ({ assetId: item.assetId, kind: item.kind, mimeType: item.mimeType,
+        sha256: createHash('sha256').update(item.bytes!).digest('hex') }));
+      const result = await service.startFormalExport({ media: frozen, candidate: {
+        project: doc, projectId: doc.id, openInstanceId: 1, projectRoot: root, dirtyAtCapture: false,
+        cameraMode: 'static', mediaManifest, outputIntent: { targetPath: outputPath, overwriteApproved: false },
+        renderSettings: configureFormalOutput({ ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width, height, fps }, 'mp4'),
+      } } as unknown as FrozenExportInput, async () => {}).completion;
+      return { result, outputPath, captures: [...captures] };
+    };
+    const initial = await deliver('first', project);
+    expect(initial.result.deliveryWarnings ?? [], initial.result.diagnostics?.join('；')).toEqual([]);
+    expect(initial.result.render).toMatchObject({ encodedSegmentsReused: 0, encodedFramesReused: 0 });
+    expect(initial.captures).toHaveLength(108);
+    const revised = await deliver('revised', edited);
+    expect(revised.result).toMatchObject({ render: { encodedSegmentsReused: 2, encodedFramesReused: 60 },
+      probe: { hasAudio: true, frameCount: 108, fps } });
+    expect(revised.captures).toEqual(Array.from({ length: 48 }, (_, index) => index + 48));
+    const decoded = async (file: string) =>
+      (await run(ffmpegPath, ['-v', 'error', '-i', file, '-map', '0:v:0', '-map', '0:a:0', '-f', 'framemd5', '-'],
+        { timeout: 6000 })).stdout;
+    const revisedPixels = await decoded(revised.outputPath);
+    const firstPixels = await decoded(initial.outputPath);
+    expect(revisedPixels).not.toEqual(firstPixels);
+    // Partial retry accepts intact first and replaced segment but redraws a
+    // damaged 12-frame tail, preserving the exact decoded audio and video.
+    const corrupt = path.join(mediaRoot, 'segments', '2', 'silent.track');
+    const invalid = await readFile(corrupt);
+    invalid[invalid.length >> 1] = invalid[invalid.length >> 1]! ^ 0xff;
+    await writeFile(corrupt, invalid);
+    const repaired = await deliver('repaired', edited);
+    expect(repaired.captures).toEqual(Array.from({ length: 12 }, (_, index) => index + 96));
+    expect(repaired.result.render).toMatchObject({ encodedSegmentsReused: 2, encodedFramesReused: 96 });
+    expect(await decoded(repaired.outputPath)).toEqual(revisedPixels);
+
+    // The middle Shot's exclusive frozen image changes without editing the
+    // original Project snapshot. Outer plain bitmap scopes remain provably valid.
+    const relinked = await deliver('relinked-mid-shot', edited, true);
+    expect(relinked.result.render).toMatchObject({ encodedSegmentsReused: 2, encodedFramesReused: 60 });
+    expect(relinked.captures).toEqual(Array.from({ length: 48 }, (_, index) => index + 48));
+    expect(await decoded(relinked.outputPath)).toEqual(firstPixels);
+
+    rejectedJoin = true;
+    const fallback = await deliver('safe-fallback', edited);
+    expect(fallback.result.render).not.toHaveProperty('encodedSegmentsReused');
+    expect(fallback.result.deliveryWarnings?.join(' ')).toContain('按原方式导出');
+    expect(fallback.result.diagnostics).toContain('独立 MP4：片段拼接失败。');
+    expect(fallback.result.probe).toMatchObject({ hasAudio: true, frameCount: 108, fps });
+  } finally {
+    vi.unstubAllEnvs();
+    await rm(root, { recursive: true, force: true });
+  }
+}, 45_000);

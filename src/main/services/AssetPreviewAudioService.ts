@@ -305,6 +305,19 @@ export class AssetPreviewAudioService {
     return read;
   }
 
+  /** Main-only reuse of an exact, already validated preparation snapshot. */
+  readFromValidatedProject(project: Project, rawRequest: unknown): Promise<AssetPreviewAudioReadResponse> {
+    let request: AssetPreviewAudioReadRequest;
+    try {
+      request = AssetPreviewAudioReadRequestSchema.parse(rawRequest);
+    } catch {
+      return Promise.resolve(this.failure(
+        'ASSET_PREVIEW_AUDIO_INVALID_REQUEST', this.requestAssetId(rawRequest), 'Audio preview request is invalid.',
+      ));
+    }
+    return this.readProjectAudio(project, request);
+  }
+
   private async readValidated(
     request: AssetPreviewAudioReadRequest,
   ): Promise<AssetPreviewAudioReadResponse> {
@@ -337,6 +350,12 @@ export class AssetPreviewAudioService {
       );
     }
 
+    return this.readProjectAudio(project, request);
+  }
+
+  private async readProjectAudio(
+    project: Project, request: AssetPreviewAudioReadRequest,
+  ): Promise<AssetPreviewAudioReadResponse> {
     const asset = project.assets.find(
       (candidate) => candidate.id === request.assetId,
     );
