@@ -13,7 +13,7 @@ import type { ProjectResourceImportSessionState } from './ProjectResourceImportD
 type Catalog = { libraryToken: string; directoryName: string; entries: ResourceLibraryEntry[] };
 
 const resourceNames: Record<ResourceLibraryResourceKind, string> = {
-  character: '角色', image: '图片', audio: '声音', animation: 'Graphic / 动画', 'whole-shot': '完整镜头',
+  character: '角色', image: '图片', audio: '声音', animation: 'Graphic / 动画', 'whole-shot': '完整镜头', composition: '可编辑合成',
   'shot-template': '镜头模板', 'shared-scene': '共享布景', 'animation-segment': '动画片段', 'motion-preset': '运动预设',
   'action-recipe': '表演配方', 'universal-motion': '通用动作', 'character-action': '角色动作', 'character-pose': '身体姿态', 'character-skin': '角色皮肤',
 };
@@ -64,7 +64,7 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
       !asset.flaGraphicFrame && (asset.usage === 'background' || asset.usage === 'prop'))
       .map(asset => ({ id: asset.id, name: asset.name, kind: asset.kind === 'audio' ? 'audio' as const : 'image' as const })),
     ...([
-      ['animation', project.animations], ['whole-shot', project.shots], ['shot-template', project.shotTemplates], ['shared-scene', project.sharedScenes],
+      ['animation', project.animations], ['whole-shot', project.shots], ['composition', project.compositions], ['shot-template', project.shotTemplates], ['shared-scene', project.sharedScenes],
       ['animation-segment', project.animationSegments], ['motion-preset', project.userMotionPresets],
       ['action-recipe', project.actionRecipes], ['universal-motion', project.universalMotions],
     ] as const).flatMap(([kind, rows]) => (rows ?? []).map(({ id, name }) => ({ id, name, kind }))),

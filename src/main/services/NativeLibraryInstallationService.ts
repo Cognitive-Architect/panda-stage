@@ -11,7 +11,11 @@ export function libraryDefinitionDigest(project: Project, kind: NativeResourceLi
   const closure = collectProjectResourceClosure(project, [{ kind, id: definition.id }]);
   const media = closure.assets.map(asset => [asset.id, asset.sha256, asset.relativePath]);
   const takes = kind === 'whole-shot' ? project.shotTakes?.find(set => set.shotId === definition.id) : undefined;
-  const signature = [definition, media, takes, closure.issues];
+  const compositionDependencies = kind === 'composition' ? [
+    project.compositions?.filter(row => row.id !== definition.id && closure.compositionIds?.includes(row.id)),
+    closure.characters, closure.animations, closure.voiceProfiles, closure.subtitleStyles,
+  ] : undefined;
+  const signature = [definition, media, takes, closure.issues, ...(compositionDependencies ? [compositionDependencies] : [])];
   return createHash('sha256').update(JSON.stringify(signature)).digest('hex');
 }
 
@@ -21,7 +25,8 @@ function transferTarget(before: Project, candidate: BuiltProjectResourceImportCa
   const prior = new Set(nativeLibraryDefinitions(before, kind, actorId).map(row => row.id));
   const definitions = nativeLibraryDefinitions(candidate.project, kind, actorId);
   const exactId = kind === 'image' || kind === 'audio' ? candidate.assetIdMap.get(selection.id)
-    : kind === 'animation' ? candidate.animationIdMap.get(selection.id) : undefined;
+    : kind === 'animation' ? candidate.animationIdMap.get(selection.id)
+    : kind === 'composition' ? candidate.compositionResults?.find(row => row.sourceId === selection.id)?.targetId : undefined;
   const added = definitions.filter(row => !prior.has(row.id));
   const target = exactId ? definitions.find(row => row.id === exactId) : added.length === 1 ? added[0] : undefined;
   if (!target) throw new Error('不能确认此资源在目标工程中的唯一位置；未保存本次导入。');
@@ -118,6 +123,35 @@ export function upgradeNativeLibraryDefinition(before: Project, candidate: Built
     project = { ...staged, sharedScenes: staged.sharedScenes!.flatMap(row => row.id === targetId ? [scene] : row.id === next.id ? [] : [row]),
       shots: staged.shots.map(shot => materializeSharedSceneIntoShot(shot, scene)) };
     sourceMemberIds = source.members.map(member => member.memberId);
+  }
+  else if (kind === 'composition') {
+    const current = before.compositions?.find(row => row.id === targetId);
+    const incoming = staged.compositions?.find(row => row.id === next.id);
+    if (!current || !incoming) throw new Error('无法定位已安装的原生合成。');
+    const stringify = (value: unknown) => JSON.stringify(value);
+    const oldTargets = (current.parameters ?? []).map(parameter => [parameter.id, parameter.target] as const);
+    const newTargets = new Map(incoming.parameters?.map(parameter => [parameter.id, parameter.target]));
+    const incomingLayers = new Map(incoming.content.layers.map(layer => [layer.id, layer]));
+    if (current.content.layers.some(layer => incomingLayers.get(layer.id)?.source.kind !== layer.source.kind) ||
+        oldTargets.some(([id, target]) => stringify(newTargets.get(id)) !== stringify(target))) {
+      throw new Error('新版改变了子图层身份或公开参数；为保护现有实例，请独立导入。');
+    }
+    for (const shot of [...before.shots, ...(before.compositions ?? []).map(row => row.content)]) {
+      const placements = new Set(shot.layers.filter(layer => layer.source.kind === 'composition' &&
+        layer.source.compositionId === targetId).map(layer => layer.id));
+      const hasExternalPartBinding = shot.layers.some(layer => {
+        const usesPart = (parentId: string | null | undefined, attachment: typeof layer.parentAttachment) =>
+          !!parentId && placements.has(parentId) && attachment?.target.kind === 'composition-child'
+          && attachment.target.inner?.kind === 'character-part';
+        return usesPart(layer.parentLayerId, layer.parentAttachment)
+          || layer.parentKeys?.some(key => usesPart(key.parentLayerId, key.parentAttachment));
+      });
+      if (hasExternalPartBinding) throw new Error(`“${shot.name}”有连接到合成内部角色部件的外部挂接；保留本地版本，可独立导入新版。`);
+    }
+    project = { ...staged, compositions: staged.compositions!.flatMap(row =>
+      row.id === targetId ? [{ ...incoming, id: targetId, name: current.name, createdAt: current.createdAt, content: { ...incoming.content, id: current.content.id } }]
+        : row.id === next.id ? [] : [row]) };
+    candidate.compositionResults = candidate.compositionResults?.map(row => row.targetId === next.id ? { ...row, targetId } : row);
   }
   else if (kind === 'shot-template') project = { ...staged, shotTemplates: replace(staged.shotTemplates) };
   else if (kind === 'motion-preset') project = { ...staged, userMotionPresets: replace(staged.userMotionPresets) };

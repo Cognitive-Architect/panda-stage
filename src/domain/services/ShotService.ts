@@ -451,6 +451,8 @@ export function rebindShotContentCharacterActions<T extends Pick<Shot, 'layers' 
 export interface ShotTemplateDefinitionRemap {
   assetId: (sourceId: string) => string;
   animationId: (sourceId: string) => string;
+  compositionId: (sourceId: string) => string;
+  compositionChildCharacterId: (compositionId: string, layerId: string) => string | undefined;
   characterId: (sourceId: string) => string;
   expressionId: (characterSourceId: string, expressionSourceId: string) => string;
   actionId: (characterSourceId: string, actionSourceId: string) => string;
@@ -555,7 +557,7 @@ export function remapShotLayerSourceDefinition(
 ): Shot['layers'][number]['source'] {
   switch (source.kind) {
     case 'composition':
-      return source;
+      return remap.compositionId ? { ...source, compositionId: remap.compositionId(source.compositionId) } : source;
     case 'asset':
       return remap.assetId
         ? { ...source, assetId: remap.assetId(source.assetId) }
@@ -633,6 +635,14 @@ export function buildShotFromTemplateSnapshot(
       ? parent.source.characterId
       : undefined;
   };
+  const remapParentTarget = (target: ParentAttachmentTarget, parentId: string | null | undefined) => {
+    if (target.kind === 'composition-child' && target.inner?.kind === 'character-part' && parentId) {
+      const source = snapshotLayerById.get(parentId)?.source;
+      const actor = source?.kind === 'composition' && remap.compositionChildCharacterId?.(source.compositionId, target.layerId);
+      if (actor && remap.partId) return { ...target, inner: { ...target.inner, partId: remap.partId(actor, target.inner.partId) } };
+    }
+    return remapAttachmentTargetDefinition(target, parentCharacterSourceId(parentId), remap);
+  };
   const remapEvent = (event: TimelineEvent): TimelineEvent => {
     const characterSourceId = layerCharacterSource.get(event.layerId);
     if (event.type === 'character-part-attachment' && characterSourceId) {
@@ -688,9 +698,7 @@ export function buildShotFromTemplateSnapshot(
   const remapAudio = (clip: Shot['audioClips'][number]) =>
     remap.assetId ? { ...clip, assetId: remap.assetId(clip.assetId) } : clip;
   const remapParentDefinition = (key: ParentKey): ParentKey => key.parentAttachment ? {
-    ...key, parentAttachment: { ...key.parentAttachment, target: remapAttachmentTargetDefinition(
-      key.parentAttachment.target, parentCharacterSourceId(key.parentLayerId), remap,
-    ) },
+    ...key, parentAttachment: { ...key.parentAttachment, target: remapParentTarget(key.parentAttachment.target, key.parentLayerId) },
   } : key;
   const content: ShotContent = {
     durationMs: options.durationMs ?? snapshot.durationMs,
@@ -705,11 +713,7 @@ export function buildShotFromTemplateSnapshot(
       const parentAttachment = layer.parentAttachment
         ? {
             ...layer.parentAttachment,
-            target: remapAttachmentTargetDefinition(
-              layer.parentAttachment.target,
-              parentCharacterSourceId(layer.parentLayerId),
-              remap,
-            ),
+            target: remapParentTarget(layer.parentAttachment.target, layer.parentLayerId),
           }
         : undefined;
       const parentKeys = layer.parentKeys?.map(remapParentDefinition);
@@ -789,6 +793,9 @@ export function buildShotFromTemplateSnapshot(
       return {
         ...layer,
         source: remapShotLayerSourceDefinition(layer.source, remap),
+        ...(layer.compositionOverrides && remap.characterId ? { compositionOverrides: Object.fromEntries(
+          Object.entries(layer.compositionOverrides).map(([id, value]) => [id, value.kind === 'actor'
+            ? { ...value, characterId: remap.characterId!(value.characterId) } : value])) } : {}),
         ...(parkedRigPerformance ? { parkedRigPerformance } : {}),
         ...(parkedRigBacklog.length ? { parkedRigBacklog } : {}),
         ...(layer.parkedRigParents ? { parkedRigParents: layer.parkedRigParents.map(entry => ({

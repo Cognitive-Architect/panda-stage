@@ -121,6 +121,7 @@ export interface ProjectResourceImportOperation {
   createdShotIds: string[];
   shotTemplateResults?: Array<{ sourceId: string; targetId: string; mode: 'instantiate' | 'retain' }>;
   importedShotTemplateIds?: string[];
+  compositionResults?: { sourceId: string; targetId: string }[];
   wholeShotResults?: { sourceId: string; targetId: string }[];
   importedAnimationSegmentIds?: string[];
   importedActions?: { sourceId: string; characterId: string; actionId: string }[];
@@ -926,7 +927,8 @@ export class ProjectResourceImportService {
               importedVoiceProfiles: candidate.importedVoiceProfiles,
               createdShotIds: candidate.createdShotIds,
               ...(candidate.shotTemplateResults.length ? { shotTemplateResults: candidate.shotTemplateResults } : {}),
-              ...(candidate.wholeShotResults?.length ? { wholeShotResults: candidate.wholeShotResults } : {}),
+              ...(candidate.compositionResults?.length ? { compositionResults: candidate.compositionResults } : {}),
+            ...(candidate.wholeShotResults?.length ? { wholeShotResults: candidate.wholeShotResults } : {}),
               ...(candidate.importedAnimationSegmentIds?.length ? { importedAnimationSegmentIds: candidate.importedAnimationSegmentIds } : {}),
               ...(candidate.importedActions?.length ? { importedActions: candidate.importedActions } : {}),
               ...(candidate.importedMotionPresetIds?.length ? { importedMotionPresetIds: candidate.importedMotionPresetIds } : {}),
@@ -989,6 +991,7 @@ export class ProjectResourceImportService {
             importedVoiceProfiles: candidate.importedVoiceProfiles,
             createdShotIds: candidate.createdShotIds,
             ...(candidate.shotTemplateResults.length ? { shotTemplateResults: candidate.shotTemplateResults } : {}),
+            ...(candidate.compositionResults?.length ? { compositionResults: candidate.compositionResults } : {}),
             ...(candidate.wholeShotResults?.length ? { wholeShotResults: candidate.wholeShotResults } : {}),
             ...(candidate.importedAnimationSegmentIds?.length ? { importedAnimationSegmentIds: candidate.importedAnimationSegmentIds } : {}),
             ...(candidate.importedActions?.length ? { importedActions: candidate.importedActions } : {}),

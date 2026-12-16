@@ -65,6 +65,7 @@ export function packLibraryResource(project: Project, resource: { kind: Resource
     schemaVersion: project.schemaVersion, id: versionId, name: item.name,
     width: project.width, height: project.height, fps: project.fps, shots, subtitleStyles,
     assets: closure.assets, animations: closure.animations, characters: closure.characters, voiceProfiles: closure.voiceProfiles,
+    compositions: project.compositions?.filter(row => closure.compositionIds?.includes(row.id)),
     shotTakes: project.shotTakes?.filter(row => closure.wholeShotIds?.includes(row.shotId)),
     sharedScenes: project.sharedScenes?.filter(row => linkedScenes.has(row.id)),
     shotTemplates: project.shotTemplates?.filter(row => closure.shotTemplateIds.includes(row.id)),

@@ -11,7 +11,7 @@ export type ResourceLibraryMode = z.infer<typeof ResourceLibraryModeSchema>;
 export type ResourceLibraryBinding = z.infer<typeof ResourceLibraryBindingSchema>;
 
 export const ResourceLibraryResourceKindSchema = z.enum([
-  'character', 'image', 'audio', 'animation', 'shot-template', 'whole-shot', 'shared-scene',
+  'character', 'image', 'audio', 'animation', 'shot-template', 'whole-shot', 'shared-scene', 'composition',
   'animation-segment', 'motion-preset', 'action-recipe', 'universal-motion', 'character-action', 'character-pose', 'character-skin',
 ]);
 export type ResourceLibraryResourceKind = z.infer<typeof ResourceLibraryResourceKindSchema>;

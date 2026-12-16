@@ -9,6 +9,7 @@ export function nativeLibraryDefinitions(project: Project, kind: NativeResourceL
     case 'animation': return project.animations;
     case 'animation-segment': return project.animationSegments ?? [];
     case 'shot-template': return project.shotTemplates ?? [];
+    case 'composition': return project.compositions ?? [];
     case 'whole-shot': return project.shots;
     case 'shared-scene': return project.sharedScenes ?? [];
     case 'motion-preset': return project.userMotionPresets ?? [];
