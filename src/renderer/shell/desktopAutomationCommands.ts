@@ -1,3 +1,4 @@
+import { editStoryboard, planStoryboardDurations, storyboardPlayback } from '../../domain/services/StoryboardService';
 import { withdrawScriptRework } from '../../domain/scene/scriptReworkWithdrawal';
 import { BUILTIN_DIRECTOR_STYLES, saveDirectorStyle } from '../../domain/scene/director-style-pass';
 import { extractEnsembleRecipe, planEnsembleExtraction } from '../../domain/actions/extract-ensemble-recipe';
@@ -377,7 +378,7 @@ export function summarizeScriptPlan(plan: ScriptPerformancePlan, bindingBase?: P
 }
 
 export function executeDesktopAutomation(request: DesktopAutomationRendererRequest,
-  previewDraft: (project: Project, shotId: string) => boolean, verifiedIntentMedia?: string | ReadonlySet<string>, graphicSourceSvg?: string): DesktopAutomationResult {
+  previewDraft: (project: Project, shotId: string, range?: 'project' | 'shot') => boolean, verifiedIntentMedia?: string | ReadonlySet<string>, graphicSourceSvg?: string): DesktopAutomationResult {
   if (Date.now() >= request.deadlineMs) return fail('TIMEOUT', 'The desktop command expired.');
   const command = request.command;
   if (command.name === 'state') return readState(request);
@@ -605,6 +606,27 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         return { project: result.project, value: { animationId: result.animationId, frameOrdinal: result.authoredFrameOrdinal, nodePath: result.nodePath } };
       }, '绘制原生轮廓');
       return outcome(current.revision, { command: command.name, ...changed.value });
+    }
+    if (command.name === 'storyboard') {
+      const { action } = command;
+      if ('expectedRevision' in action && action.expectedRevision !== current.revision)
+        return fail('REVISION_CONFLICT', 'Project changed. Read its revision again.');
+      if (action.kind === 'inspect') return outcome(current.revision, { shots: current.project.shots
+        .filter(shot => !action.shotId || shot.id === action.shotId).slice(0, 128).map(shot => ({
+          shotId: shot.id, title: shot.name, notes: shot.storyboard, durationMs: shot.durationMs,
+          dialogue: shot.dialogues.map(line => ({ id: line.id, text: line.text, startMs: line.startMs, endMs: line.endMs, voiced: !!line.audioClipId })),
+        })) });
+      if (action.kind === 'play') {
+        const first = current.project.shots[0];
+        return outcome(current.revision, { previewed: !!first && previewDraft(storyboardPlayback(current.project), first.id, 'project') });
+      }
+      if (action.kind === 'edit') {
+        editorProjectStore.editProject(project => editStoryboard(project, action.shotId, action.notes), '编辑分镜');
+        return outcome(current.revision, { shotId: action.shotId });
+      }
+      const batch = planStoryboardDurations(current.project, action.updates);
+      if (action.commit && batch.project !== current.project) editorProjectStore.editProject(() => batch.project, '批量调整分镜时长');
+      return outcome(current.revision, { rows: batch.rows, committed: action.commit && batch.project !== current.project });
     }
     if (command.name === 'script.rework.list') {
       const source = current.project.genesisScriptSources?.find(row => row.id === command.sourceId);

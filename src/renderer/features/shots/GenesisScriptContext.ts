@@ -19,7 +19,7 @@ export interface GenesisScriptActions {
   restoreAsset?(request: GenesisRestoreRequest): Promise<GenesisRestoreResponse>;
   planVisual?(request: GenesisVisualPlanRequest): Promise<GenesisVisualPlanResponse>;
   commitVisual?(request: GenesisVisualCommitRequest): Promise<GenesisVisualCommitResponse>;
-  preview(project: Project, shotId: string): boolean;
+  preview(project: Project, shotId: string, range?: 'project' | 'shot'): boolean;
 }
 
 export const GenesisScriptContext = createContext<GenesisScriptActions | null>(null);

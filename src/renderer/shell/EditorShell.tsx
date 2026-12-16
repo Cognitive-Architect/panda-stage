@@ -1077,6 +1077,7 @@ export function EditorShell(): React.JSX.Element {
   const [productPreviewDraft, setProductPreviewDraft] = useState<Project | null>(null);
   const genesisPreviewShotRef = useRef<string | null>(null);
   const draftPreviewTime = useRef(0);
+  const draftPreviewRange = useRef<'project' | 'shot'>('shot');
   const actionDraftSerial = useRef(0);
   const [dynamicToolGuide, setDynamicToolGuide] = useState<DynamicToolGuide>();
   const [creativeTool, setCreativeTool] = useState<CreativeToolSession | null>(null);
@@ -2562,12 +2563,13 @@ export function EditorShell(): React.JSX.Element {
     const activeShot = draft.shots.find((shot) => shot.id === shotStore.getCurrentShotId());
     if (!activeShot) return;
     draftPreviewTime.current = startMs;
+    draftPreviewRange.current = 'shot';
     setProductPreviewDraft({ ...draft, shots: [activeShot] });
     openProductPreview();
   };
 
   const openGenesisPreview = useRef<GenesisScriptActions['preview']>(() => false);
-  openGenesisPreview.current = (draft, shotId) => {
+  openGenesisPreview.current = (draft, shotId, range = 'shot') => {
     const switching = productPreviewOpenRef.current;
     if (switching && !genesisPreviewShotRef.current || !draft.shots.some(shot => shot.id === shotId)) return false;
     if (switching) {
@@ -2576,6 +2578,7 @@ export function EditorShell(): React.JSX.Element {
       setProductPreviewSurfaceActive(false);
     }
     draftPreviewTime.current = 0;
+    draftPreviewRange.current = range;
     genesisPreviewShotRef.current = shotId;
     setProductPreviewDraft(draft);
     openProductPreview();
@@ -2635,7 +2638,7 @@ export function EditorShell(): React.JSX.Element {
           session.assertNoControllerTransition();
         }, payload => window.pandaStage.assets.commitGenesisVisual(payload));
       },
-      preview: (draft, shotId) => openGenesisPreview.current(draft, shotId),
+      preview: (draft, shotId, range) => openGenesisPreview.current(draft, shotId, range),
     } : null, [genesisCreate, session]);
   const closeCreativeDraft = () => {
     clearCreativeStagePick();
@@ -3861,7 +3864,8 @@ export function EditorShell(): React.JSX.Element {
         return finishCloseProject(choice === 'save' ? 'save-and-close' : 'close-without-saving', before?.dirty ?? false, check);
       },
     },
-    previewDraft: (project, shotId) => {
+    previewDraft: (project, shotId, range) => {
+      if (range === 'project') return openGenesisPreview.current(project, shotId, range);
       if (productPreviewOpenRef.current || shotId !== shotStore.getCurrentShotId()) return false;
       openDraftPreview(project);
       return true;
@@ -4175,7 +4179,7 @@ export function EditorShell(): React.JSX.Element {
               key={productPreviewSessionRef.current}
               autoPlay={productPreviewDraft !== null}
               autoCameraEnabled={autoCameraEnabled}
-              initialRange="shot"
+              initialRange={productPreviewDraft ? draftPreviewRange.current : "shot"}
               initialTimeMs={productPreviewDraft ? draftPreviewTime.current : 0}
               dialogueSilence={dialogueSilence}
               onAutoCameraChange={setAutoCameraEnabled}

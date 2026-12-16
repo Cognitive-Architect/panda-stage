@@ -1188,6 +1188,15 @@ export function validateProjectReferences(
   };
 
   project.shots.forEach((shot, shotIndex) => {
+    if (shot.storyboard) {
+      for (const [index, id] of (shot.storyboard.referenceAssetIds ?? []).entries()) {
+        if (assets.get(id)?.kind !== 'image') addIssue(context, ['shots', shotIndex, 'storyboard', 'referenceAssetIds', index],
+          'Storyboard reference must use an existing image.');
+      }
+      const sketch = shot.storyboard.sketchAssetId;
+      if (sketch && assets.get(sketch)?.kind !== 'image')
+        addIssue(context, ['shots', shotIndex, 'storyboard', 'sketchAssetId'], 'Storyboard sketch must use an existing image.');
+    }
     validateShotContent(shot, ['shots', shotIndex]);
   });
 

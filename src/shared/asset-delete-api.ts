@@ -18,6 +18,7 @@ export const AssetReferenceSchema = z
       'shot-background',
       'shot-layer',
       'shot-clip-visual',
+      'shot-storyboard',
       'shot-template-background',
       'shot-template-layer',
       'shot-template-clip-visual',

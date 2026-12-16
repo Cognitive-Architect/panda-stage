@@ -1,3 +1,4 @@
+import { ShotStoryboardSchema } from './shotStoryboard';
 import { ShotDirectionSchema } from './directorStyle';
 import { EffectCueSchema, TimelineMarkerSchema, normalizeEffectCues } from './effectCue';
 import { CreativeIntentSchema, validateCreativeIntents } from './creativeIntent';
@@ -111,6 +112,7 @@ const ShotDataSchema = z
     name: NameSchema,
     durationMs: z.number().int().min(SHOT_MIN_DURATION_MS),
     direction: ShotDirectionSchema.optional(),
+    storyboard: ShotStoryboardSchema.optional(),
     defaultSubtitleStyleId: IdSchema,
     dialogues: z.array(DialogueSchema),
     dialogueAnchors: z.array(DialogueAnchorSchema).optional(),

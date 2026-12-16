@@ -377,3 +377,7 @@ Use `recipe.ensemble.save` for a reusable role-slot recipe and `recipe.ensemble.
 - `script.plan` 的 `direction.intent` 接收叙事重点 `focus`、`mood`、`rhythm`、可选镜头块和对白序号、角色规则 `roles` 以及 `preserve` / `simplify`。角色规则按正式名称或 ID 绑定；`accent` 加强反应，`lean` 限制探身幅度，`retain` 不改该演员。它是本地规则，不调用生成模型。
 - 同时指定两种 `styleId` / `alternateStyleId` 并设 `keepTake: true`。`directorPreview: {variant:"alternate", sampleTimesMs:[300,1100]}` 在桌面的正式试播界面播放候选画面与绑定的录音，且返回求值姿态、关键帧、声音时间和缺项。只看备选不会改变确认指向；确定要用备选时再用 `choose:true` 取得明确指向它的新 token，然后用 `script.apply` 确认同一 token 和 revision。未保存候选不会交给正式出片。
 - 已生成的作品用 `update.scope` 圈定 `shotIds`、`layerIds`、`dialogueIds`、`properties` 和 `window:{startMs,endMs}`。重复请求使用同一 `operationId`，丢失回执可用 `script.rework.list` 核对。先用 `script.rework.withdraw.preview` 查可撤回项，再以当前 revision 确认 `script.rework.withdraw`。定稿、锁定及更新后的手工冲突保留。
+
+### 动态分镜
+
+`storyboard` 接受 `action.kind` 为 `inspect`、`edit`、`play`、`duration`。分镜文字、意图、草图、参考和角色／动作计划保存在原镜头；对白与声音继续用正式轨道。草稿的草图只替换连续试播里的背景，不覆盖正式画面。选为 `formal` 保留笔记和镜头（包括有效对白锚点）。排序、复制沿用 `shot.edit`。批量时长先传 `commit:false` 观察越界事件与受保护的对白，再以同一 revision 传 `commit:true`；缩短后延长可恢复移出范围的事件。

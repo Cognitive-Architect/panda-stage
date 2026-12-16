@@ -1,3 +1,4 @@
+import { ShotStoryboardSchema } from '../domain/models/shotStoryboard';
 import { DirectorStyleSchema, ScriptDirectionSchema } from '../domain/models/directorStyle';
 import { EnsembleRecipeRunSchema, EnsembleRecipeSchema } from '../domain/models/actionRecipe';
 import { LayerProceduralControllersSchema, ProceduralBakeKeySchema } from '../domain/models/layerProceduralMotion';
@@ -882,6 +883,13 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     z.strictObject({ kind: z.literal('move'), index: TimeMsSchema }),
     z.strictObject({ kind: z.literal('delete'), confirm: z.literal(true) }),
     z.strictObject({ kind: z.literal('duplicate'), mode: z.enum(['full', 'structure-only']).optional(), includeNonDialogueAudio: z.boolean().optional() }),
+  ]) }),
+  z.strictObject({ name: z.literal('storyboard'), ...Scene, action: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('inspect'), shotId: z.uuid().optional() }),
+    z.strictObject({ kind: z.literal('edit'), expectedRevision: TimeMsSchema, shotId: z.uuid(), notes: ShotStoryboardSchema }),
+    z.strictObject({ kind: z.literal('play'), expectedRevision: TimeMsSchema }),
+    z.strictObject({ kind: z.literal('duration'), expectedRevision: TimeMsSchema, commit: z.boolean().default(false),
+      updates: z.array(z.strictObject({ shotId: z.uuid(), durationMs: TimeMsSchema.min(SHOT_MIN_DURATION_MS) })).min(1).max(32) }),
   ]) }),
   z.strictObject({ name: z.literal('recipe.save'), ...Scene, expectedRevision: TimeMsSchema,
     recipe: z.strictObject({ name: NameSchema, steps: z.array(ActionRecipeStepSchema).min(1).max(32) }),

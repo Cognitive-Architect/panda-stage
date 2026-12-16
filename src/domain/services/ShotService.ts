@@ -979,6 +979,8 @@ export class ShotService {
       id: this.nextUniqueId(usedIds),
       name: this.copyName(project, source.name, mode),
       ...content,
+      ...(source.storyboard ? { storyboard: structuredClone(source.storyboard) } : {}),
+      ...(source.direction ? { direction: structuredClone(source.direction) } : {}),
       ...(sharedSceneLink ? { sharedSceneLink } : {}),
     };
     const shots = [...project.shots];

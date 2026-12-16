@@ -1,3 +1,4 @@
+import { StoryboardPanel } from './StoryboardPanel';
 import { useEffect, useRef, useState, useSyncExternalStore, type KeyboardEvent } from 'react';
 import {
   projectDurationMs,
@@ -942,6 +943,8 @@ export function ShotManager({
       </div>
       {view === 'auto-scene' ? null : (
         <div className="shot-workspace">
+          {snapshot && effectiveSelectedId && <StoryboardPanel key={`${projectInstanceId}:${effectiveSelectedId}`}
+            snapshot={snapshot} shot={snapshot.project.shots.find(row => row.id === effectiveSelectedId)!} disabled={playbackActive} />}
           <ShotList
             disabled={!snapshot}
             inlineCreateSlot={

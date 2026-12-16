@@ -19,6 +19,7 @@ export type AssetReferenceKind =
   | 'character-mouth'
   | 'shot-background'
   | 'shot-layer'
+  | 'shot-storyboard'
   | 'shot-clip-visual'
   | 'shot-template-background'
   | 'shot-template-layer'
@@ -360,6 +361,12 @@ function visitAssetReferences(project: Project, register: RegisterReference, onl
   };
 
   const scanShot = (shot: Project['shots'][number], shotPath: string) => {
+    if (shot.storyboard?.sketchAssetId) add(shot.storyboard.sketchAssetId, {
+      kind: 'shot-storyboard', path: `${shotPath}.storyboard.sketchAssetId`, label: `镜头“${shot.name}”的分镜草图`,
+    });
+    shot.storyboard?.referenceAssetIds?.forEach((id, index) => add(id, {
+      kind: 'shot-storyboard', path: `${shotPath}.storyboard.referenceAssetIds[${index}]`, label: `镜头“${shot.name}”的分镜参考`,
+    }));
     scanPartAttachments(shot.timelineEvents, `${shotPath}`, `镜头“${shot.name}”`);
     if (shot.retainedBeyondDuration?.timelineEvents.length) {
       scanPartAttachments(
