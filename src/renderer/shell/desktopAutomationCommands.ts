@@ -1,3 +1,5 @@
+import { editorialSubtitles, inspectSrt, projectEditorialPresentation, saveSequencePresentation,
+  saveSequenceSubtitles, writeSrt } from '../../domain/services/EditorialPresentationService';
 import { editorialMixClips, gainEnvelopeAt } from '../../domain/selectors/editorialMix';
 import { planShotMerge, planShotSplit } from '../../domain/services/ShotStructureService';
 import { editorialClock, editorialSequence, editorialView } from '../../domain/selectors/editorialClock';
@@ -384,7 +386,7 @@ export function summarizeScriptPlan(plan: ScriptPerformancePlan, bindingBase?: P
 }
 
 export function executeDesktopAutomation(request: DesktopAutomationRendererRequest,
-  previewDraft: (project: Project, shotId: string, range?: 'project' | 'shot') => boolean, verifiedIntentMedia?: string | ReadonlySet<string>, graphicSourceSvg?: string): DesktopAutomationResult {
+  previewDraft: (project: Project, shotId: string, range?: 'project' | 'shot', geometry?: { width: number; height: number; fit: 'contain' | 'cover' }) => boolean, verifiedIntentMedia?: string | ReadonlySet<string>, graphicSourceSvg?: string): DesktopAutomationResult {
   if (Date.now() >= request.deadlineMs) return fail('TIMEOUT', 'The desktop command expired.');
   const command = request.command;
   if (command.name === 'state') return readState(request);
@@ -624,6 +626,31 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       const committed = action.commit && project !== current.project;
       if (committed) editorProjectStore.editProject(() => project, action.kind === 'split' ? '拆分镜头与剪辑引用' : '合并镜头与剪辑引用');
       return outcome(current.revision, { ...result, committed });
+    }
+    if (command.name === 'editorial.presentation') {
+      const { action } = command, project = current.project;
+      const sequence = editorialSequence(project, action.sequenceId);
+      if (!sequence) return fail('INVALID_REQUEST', '找不到要包装的作品序列。');
+      if ('expectedRevision' in action && action.expectedRevision !== current.revision)
+        return fail('REVISION_CONFLICT', 'Project changed. Read its revision again.');
+      if (action.kind === 'list') return outcome(current.revision, { presentations: sequence.presentations ?? [],
+        subtitles: sequence.subtitleCues ?? [], isImported: sequence.subtitleCues !== undefined });
+      if (action.kind === 'srt.inspect') return outcome(current.revision, inspectSrt(action.text,
+        editorialClock(editorialView(project, sequence.id)).durationMs, action.styleId));
+      if (action.kind === 'srt.export') {
+        const view = action.profileId ? projectEditorialPresentation(project, sequence.id, action.profileId).project : project;
+        return outcome(current.revision, writeSrt(editorialSubtitles(view, sequence.id)));
+      }
+      if (action.kind === 'play') {
+        const presentation = projectEditorialPresentation(project, sequence.id, action.profileId);
+        const sample = editorialClock(presentation.project);
+        return outcome(current.revision, { profile: presentation.profile, prependedMs: presentation.prependedMs, durationMs: sample.durationMs,
+          previewed: !!sample.spans[0] && previewDraft(presentation.project, sample.spans[0].shot.id, 'project',
+            { width: presentation.profile.width, height: presentation.profile.height, fit: presentation.profile.fit }) });
+      }
+      if (action.kind === 'subtitle.save') editorProjectStore.editProject(() => saveSequenceSubtitles(project, sequence.id, action.cues), '保存作品字幕');
+      else editorProjectStore.editProject(() => saveSequencePresentation(project, sequence.id, action.profile), '保存交付包装');
+      return outcome(current.revision, { sequenceId: sequence.id });
     }
     if (command.name === 'editorial.mix') {
       const { action } = command, project = current.project;

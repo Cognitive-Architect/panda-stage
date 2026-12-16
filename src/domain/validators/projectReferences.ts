@@ -536,6 +536,20 @@ export function validateProjectReferences(
           addIssue(context, [...path, 'occurrences', occurrence], '引用超出源镜头或演法不存在。');
         if (!shot && validateCatalogs) addIssue(context, [...path, 'occurrences', occurrence], '引用的源镜头不存在。');
       });
+      validateUniqueIds(sequence.subtitleCues ?? [], [...path, 'subtitleCues'], context);
+      sequence.subtitleCues?.forEach((cue, i) => {
+        if (cue.endMs > length || cue.styleId && !subtitleStyles.has(cue.styleId))
+          addIssue(context, [...path, 'subtitleCues', i], '字幕超出序列范围或引用的样式不存在。');
+      });
+      validateUniqueIds(sequence.presentations ?? [], [...path, 'presentations'], context);
+      validateUniqueNames(sequence.presentations ?? [], [...path, 'presentations'], context);
+      sequence.presentations?.forEach((profile, i) => {
+        if (validateCatalogs && (profile.introShotId && !sourceShots.has(profile.introShotId) ||
+          profile.outroShotId && !sourceShots.has(profile.outroShotId)))
+          addIssue(context, [...path, 'presentations', i], '包装引用的片头或片尾镜头不存在。');
+        if (profile.watermark && assets.get(profile.watermark.assetId)?.kind !== 'image')
+          addIssue(context, [...path, 'presentations', i, 'watermark'], '水印必须引用一份有效的图片。');
+      });
       validateUniqueIds(sequence.audioMix?.clips ?? [], [...path, 'audioMix', 'clips'], context);
       sequence.audioMix?.clips?.forEach((clip, i) => {
         const asset = assets.get(clip.assetId);

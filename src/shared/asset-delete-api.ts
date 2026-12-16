@@ -20,6 +20,7 @@ export const AssetReferenceSchema = z
       'shot-clip-visual',
       'shot-storyboard',
       'editorial-audio',
+      'editorial-watermark',
       'shot-template-background',
       'shot-template-layer',
       'shot-template-clip-visual',

@@ -3299,3 +3299,28 @@ it('freezes a chosen repeated sequence on its own clock without replacing the sa
   expect(f.getCurrent().project.activeEditorialSequenceId).toBeUndefined();
   expect(result.candidate.scope).toEqual({ kind: 'sequence', sequenceId, selectedRange: true });
 });
+
+it('freezes portrait packaging and shifted captions without writing into the original cut', async () => {
+  const media = new Map<string, Uint8Array>();
+  const original = projectWithMedia(media);
+  const sequenceId = randomUUID(), profileId = randomUUID(), headId = randomUUID();
+  const project = ProjectSchema.parse({ ...original,
+    shots: [...original.shots, { ...original.shots[0], id: headId, name: '片头', durationMs: 500, dialogues: [] }],
+    editorialSequences: [{ id: sequenceId, name: '正片',
+      occurrences: [{ id: randomUUID(), shotId: IDS.shot, sourceInMs: 0, sourceOutMs: 2400 }],
+      subtitleCues: [{ id: randomUUID(), startMs: 200, endMs: 900, text: '旧交付字幕。' }],
+      presentations: [{ id: profileId, name: '竖版', width: 360, height: 640, fit: 'cover', introShotId: headId,
+        watermark: { assetId: IDS.assetBg, opacity: 0.5, scale: 0.12 } }],
+    }] });
+  const f = await harness({ media, project });
+  const chosen = await selectOutput(f);
+  const result = await f.service.prepare({ ...requestFor(f, chosen.selectionId), scope: { kind: 'sequence', sequenceId, profileId } });
+  if (result.status !== 'PREPARATION_READY') throw new Error(JSON.stringify(result));
+  expect(result.candidate.renderSettings).toMatchObject({ width: 360, height: 640, fit: 'crop' });
+  expect(result.candidate.project.editorialSequences?.[0]?.subtitleCues?.[0]).toMatchObject({
+    startMs: 700, endMs: 1400, text: '旧交付字幕。',
+  });
+  expect(result.candidate.project.shots[0]?.layers.some(row => row.name === '交付水印')).toBe(true);
+  expect(f.getCurrent().project.shots[0]?.layers.some(row => row.name === '交付水印')).toBe(false);
+  expect(f.getCurrent().project.editorialSequences?.[0]?.subtitleCues?.[0]?.startMs).toBe(200);
+});

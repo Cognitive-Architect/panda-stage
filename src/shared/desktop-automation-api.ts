@@ -1,3 +1,4 @@
+import { EditorialPresentationSchema, EditorialSubtitleSchema } from '../domain/models/editorialPresentation';
 import { EditorialAudioMixSchema } from '../domain/models/editorialAudioMix';
 import { EditorialOccurrenceSchema, EditorialSequenceSchema } from '../domain/models/editorialSequence';
 import { ShotStoryboardSchema } from '../domain/models/shotStoryboard';
@@ -891,6 +892,15 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
       operationId: z.uuid(), commit: z.boolean().default(false) }),
     z.strictObject({ kind: z.literal('merge'), expectedRevision: TimeMsSchema, operationId: z.uuid(), commit: z.boolean().default(false) }),
     z.strictObject({ kind: z.literal('list') }),
+  ]) }),
+  z.strictObject({ name: z.literal('editorial.presentation'), ...Scene, action: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('list'), sequenceId: z.uuid() }),
+    z.strictObject({ kind: z.literal('save'), sequenceId: z.uuid(), expectedRevision: TimeMsSchema, profile: EditorialPresentationSchema }),
+    z.strictObject({ kind: z.literal('play'), sequenceId: z.uuid(), profileId: z.uuid(), expectedRevision: TimeMsSchema }),
+    z.strictObject({ kind: z.literal('srt.export'), sequenceId: z.uuid(), profileId: z.uuid().optional() }),
+    z.strictObject({ kind: z.literal('srt.inspect'), sequenceId: z.uuid(), text: z.string().max(2_000_000), styleId: z.uuid().optional() }),
+    z.strictObject({ kind: z.literal('subtitle.save'), sequenceId: z.uuid(), expectedRevision: TimeMsSchema,
+      cues: z.array(EditorialSubtitleSchema).max(4096) }),
   ]) }),
   z.strictObject({ name: z.literal('editorial.mix'), ...Scene, action: z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('inspect'), sequenceId: z.uuid(), atMs: TimeMsSchema.optional() }),

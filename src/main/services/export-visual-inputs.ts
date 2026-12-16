@@ -64,7 +64,7 @@ export function visualManifest(candidate: FrozenExportInput['candidate'], shots:
   Reflect.deleteProperty(catalog, 'shotSplitReceipts');
   Reflect.deleteProperty(catalog, 'editorialSequences');
   const sequence = editorialSequence(project);
-  const visualSequence = sequence ? { id: sequence.id, occurrences: sequence.occurrences.map(row => ({
+  const visualSequence = sequence ? { id: sequence.id, subtitleCues: sequence.subtitleCues, occurrences: sequence.occurrences.map(row => ({
     id: row.id, shotId: row.shotId, takeId: row.takeId, sourceInMs: row.sourceInMs, sourceOutMs: row.sourceOutMs,
     rate: row.rate, reverse: row.reverse, transitionIn: row.transitionIn,
   })), range: candidate.scope?.kind === 'sequence' && candidate.scope.selectedRange ? sequence.range : undefined } : undefined;
@@ -81,7 +81,7 @@ export function visualManifest(candidate: FrozenExportInput['candidate'], shots:
     return { ...shot, name: '', layers: shot.layers.map(layer => ({ ...layer, name: '', locked: false })),
       audioClips: audioClips.map(clip => ({ ...clip, volume: 1 })) };
   });
-  const hasDialogue = shots.some(shot => shot.dialogues.length > 0);
+  const hasDialogue = !!sequence?.subtitleCues?.length || shots.some(shot => shot.dialogues.length > 0);
   const common = digest([
     'visual-inputs-v5', catalog, visualSequence, candidate.cameraMode, candidate.dialogueSilence,
     hasDialogue ? fontSession : null,

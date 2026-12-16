@@ -1,3 +1,4 @@
+import { projectEditorialPresentation } from '../../domain/services/EditorialPresentationService';
 import { editorialView } from '../../domain/selectors/editorialClock';
 import { projectCompositionExport, type CompositionExportSelection } from '../../shared/composition-export';
 import { CopyNames, deliveryProject, type DeliveryCopy, type EditorDelivery } from '../../shared/export-delivery';
@@ -56,11 +57,12 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, editingCom
   const [scopeMode, setScopeMode] = useState<ExportScope['kind']>(shot ? initialPreviewRange : 'project');
   const [sequenceId, setSequenceId] = useState(project.activeEditorialSequenceId ?? project.editorialSequences?.[0]?.id ?? '');
   const [selectedSequenceRange, setSelectedSequenceRange] = useState(false);
+  const [profileId, setProfileId] = useState('');
   const previewProject = useMemo(() => {
     const view = deliveryProject(project, edition);
-    return scopeMode === 'sequence' && sequenceId ? editorialView(view, sequenceId)
+    return scopeMode === 'sequence' && sequenceId ? profileId ? projectEditorialPresentation(view, sequenceId, profileId).project : editorialView(view, sequenceId)
       : scopeMode === 'shot' ? editorialView(view) : view;
-  }, [project, edition, scopeMode, sequenceId]);
+  }, [project, edition, scopeMode, sequenceId, profileId]);
   const projectDuration = projectDurationMs(project);
   const projectShotStart = (() => {
     let start = 0;
@@ -108,8 +110,8 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, editingCom
   const scope = useMemo<ExportScope>(() => scopeMode === 'shot' && shotId
     ? { kind: 'shot', shotId }
     : scopeMode === 'range' ? { kind: 'range', startMs, endMs } : scopeMode === 'sequence' && sequenceId
-      ? { kind: 'sequence', sequenceId, selectedRange: selectedSequenceRange } : { kind: 'project' },
-    [endMs, scopeMode, shotId, startMs, sequenceId, selectedSequenceRange]);
+      ? { kind: 'sequence', sequenceId, selectedRange: selectedSequenceRange, profileId: profileId || undefined } : { kind: 'project' },
+    [endMs, scopeMode, shotId, startMs, sequenceId, selectedSequenceRange, profileId]);
   const resolved = useMemo(() => {
     try { return resolveExportScope(projected?.project ?? project, projected?.scope ?? scope); }
     catch { return null; }
@@ -242,7 +244,7 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, editingCom
         {chosen ? <p>{resolved ? `输出 ${(resolved.durationMs / 1000).toFixed(2)} 秒` : '无可输出区间'}。
           {projected?.stageSize ? ` 原合成画幅 ${projected.stageSize.width} × ${projected.stageSize.height}，按源时间输出。`
             : '按实例的实际变速、方向和镜头画幅输出。'}</p> : <ProductPreviewOverlay
-          key={scope.kind === 'shot' ? `shot:${shotId}:${layerId ?? ''}` : scope.kind === 'sequence' ? `sequence:${sequenceId}:${selectedSequenceRange}` : 'project'}
+          key={scope.kind === 'shot' ? `shot:${shotId}:${layerId ?? ''}` : scope.kind === 'sequence' ? `sequence:${sequenceId}:${selectedSequenceRange}:${profileId}` : 'project'}
           outputLayerId={layerId}
           project={previewProject} projectRoot={projectRoot} shotId={shotId ?? null}
           embedded surfaceActive initialRange={scope.kind === 'shot' ? 'shot' : 'project'}
@@ -293,8 +295,17 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, editingCom
         {project.editorialSequences?.length ? <option value="sequence">指定作品序列</option> : null}
       </select></label>}
       {!chosen && scope.kind === 'sequence' && <>
-        <label>作品序列<select value={sequenceId} onChange={event => { setSequenceId(event.target.value); setSelectedSequenceRange(false); }}>
+        <label>作品序列<select value={sequenceId} onChange={event => { setSequenceId(event.target.value); setSelectedSequenceRange(false); setProfileId(''); }}>
           {project.editorialSequences?.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+        </select></label>
+        <label>包装规格<select value={profileId} onChange={event => {
+          const id = event.target.value; setProfileId(id);
+          const profile = project.editorialSequences?.find(item => item.id === sequenceId)?.presentations?.find(item => item.id === id);
+          if (profile) setOutput(state => ({ ...state, width: profile.width, height: profile.height, fit: profile.fit === 'cover' ? 'crop' : 'fit' }));
+        }}>
+          <option value="">无额外包装</option>
+          {project.editorialSequences?.find(item => item.id === sequenceId)?.presentations?.map(item =>
+            <option key={item.id} value={item.id}>{item.name} · {item.width}×{item.height}</option>)}
         </select></label>
         {project.editorialSequences?.find(item => item.id === sequenceId)?.range && <label><input type="checkbox"
           checked={selectedSequenceRange} onChange={event => setSelectedSequenceRange(event.target.checked)} />只导出已保存选区</label>}

@@ -1,3 +1,5 @@
+import { EditorialPresentationPanel } from './EditorialPresentationPanel';
+import { saveSequencePresentation, saveSequenceSubtitles } from '../../../domain/services/EditorialPresentationService';
 import { EditorialMixerPanel } from './EditorialMixerPanel';
 import { useContext, useState } from 'react';
 import { mapProjectTime } from '../../../domain/selectors/projectTime';
@@ -103,6 +105,9 @@ export function EditorialSequencePanel({ snapshot, disabled }: { snapshot: Edito
               active.occurrences.filter(item => item.id !== row.id)), '移除引用')}>移除引用</button>
           </li>;
         })}</ol>
+        <EditorialPresentationPanel key={`delivery:${active.id}`} project={project} sequence={active} durationMs={clock.durationMs}
+          saveCaptions={cues => catchEdit(model => saveSequenceSubtitles(model, active.id, cues), '保存作品字幕')}
+          saveProfile={profile => catchEdit(model => saveSequencePresentation(model, active.id, profile), '保存交付包装')} />
         <EditorialMixerPanel key={active.id} project={project} sequence={active} durationMs={clock.durationMs}
           save={audioMix => catchEdit(model => saveEditorialSequence(model, { ...active, audioMix }), '编辑作品混音')} />
         <p>作品时长 {clock.durationMs}ms{active.range && ` · 选区 ${active.range.startMs}–${active.range.endMs}ms`}</p>

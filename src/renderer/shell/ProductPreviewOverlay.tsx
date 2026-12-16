@@ -1,3 +1,4 @@
+import { sequenceSubtitleCaptions } from '../../domain/services/EditorialPresentationService';
 import { editorialClock } from '../../domain/selectors/editorialClock';
 import { editorialTransitionWeights } from '../../domain/selectors/editorialTiming';
 import { resolveCompositionDialogues } from '../../domain/composition-playback';
@@ -675,7 +676,8 @@ export function ProductPreviewOverlay({
     },
     [dialogueSilence, evaluatedShot, outputLayerId, project, shot],
   );
-  const caption = activeCue?.text ?? null;
+  const editorialCaptions = range === 'project' && !outputLayerId ? sequenceSubtitleCaptions(project, displayedTimeMs) : undefined;
+  const caption = editorialCaptions !== undefined ? null : activeCue?.text ?? null;
   const captionStyle = resolveProductPreviewSubtitleStyle(project, activeCue);
   const captions = useMemo(() => !outputLayerId && evaluatedShot ? resolveActiveSubtitleCaptions(
     project.subtitleStyles, cues, evaluatedShot.timeMs, captionShot ?? undefined, project.characters,
@@ -1156,7 +1158,7 @@ export function ProductPreviewOverlay({
                       background: transitionWeights.fill ?? 'transparent', pointerEvents: 'none' }}>
                       <div style={{ position: 'absolute', inset: 0, opacity: transitionWeights.from }}>
                         <CanvasStage assetUrls={assets.urls} evaluatedShot={outgoing.evaluated} camera={outgoing.camera} caption={null}
-                          captions={outgoing.captions} project={project} onError={handleInitialStageError} />
+                          captions={editorialCaptions !== undefined ? [] : outgoing.captions} project={project} onError={handleInitialStageError} />
                       </div>
                     </div>}
                     <div style={transitionWeights ? { position: 'absolute', inset: 0, opacity: transitionWeights.to,
@@ -1169,7 +1171,7 @@ export function ProductPreviewOverlay({
                       camera={camera}
                       caption={caption}
                       captionStyle={captionStyle}
-                      captions={captions}
+                      captions={editorialCaptions ?? captions}
                       evaluatedShot={renderedShot}
                       onDisplayReady={
                         initialReadiness === 'preparing'
@@ -1205,7 +1207,7 @@ export function ProductPreviewOverlay({
                       camera={camera}
                       caption={caption}
                       captionStyle={captionStyle}
-                      captions={captions}
+                      captions={editorialCaptions ?? captions}
                       degraded
                       evaluatedShot={displayedShot}
                       onDisplayReady={
@@ -1269,7 +1271,7 @@ export function ProductPreviewOverlay({
                     camera={camera}
                     caption={caption}
                     captionStyle={captionStyle}
-                      captions={captions}
+                      captions={editorialCaptions ?? captions}
                     degraded={previewDegraded}
                     evaluatedShot={displayedShot}
                     project={project}

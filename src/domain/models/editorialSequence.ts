@@ -1,3 +1,4 @@
+import { EditorialPresentationSchema, EditorialSubtitleSchema } from './editorialPresentation';
 import { EditorialAudioMixSchema } from './editorialAudioMix';
 import { z } from 'zod';
 import { IdSchema, NameSchema } from './common';
@@ -28,6 +29,8 @@ export const EditorialSequenceSchema = z.strictObject({
   markers: z.array(EditorialMarkerSchema).max(512).optional(),
   range: EditorialRangeSchema.optional(),
   audioMix: EditorialAudioMixSchema.optional(),
+  subtitleCues: z.array(EditorialSubtitleSchema).max(4096).optional(),
+  presentations: z.array(EditorialPresentationSchema).max(12).optional(),
 });
 export type EditorialSequence = z.infer<typeof EditorialSequenceSchema>;
 export type EditorialOccurrence = z.infer<typeof EditorialOccurrenceSchema>;

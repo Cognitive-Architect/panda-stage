@@ -21,6 +21,7 @@ export type AssetReferenceKind =
   | 'shot-layer'
   | 'shot-storyboard'
   | 'editorial-audio'
+  | 'editorial-watermark'
   | 'shot-clip-visual'
   | 'shot-template-background'
   | 'shot-template-layer'
@@ -487,6 +488,10 @@ function visitAssetReferences(project: Project, register: RegisterReference, onl
     for (const [ids, reference] of cached.edges) register(ids, reference);
   });
 
+  project.editorialSequences?.forEach((sequence, i) => sequence.presentations?.forEach((profile, j) => {
+    if (profile.watermark) add(profile.watermark.assetId, { kind: 'editorial-watermark',
+      path: `editorialSequences[${i}].presentations[${j}].watermark.assetId`, label: `序列“${sequence.name}”的“${profile.name}”水印` });
+  }));
   project.editorialSequences?.forEach((sequence, i) => sequence.audioMix?.clips?.forEach((clip, j) => {
     add(clip.assetId, { kind: 'editorial-audio', path: `editorialSequences[${i}].audioMix.clips[${j}].assetId`,
       label: `序列“${sequence.name}”的跨镜头音轨“${clip.name}”` });

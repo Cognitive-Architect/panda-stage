@@ -1,3 +1,4 @@
+import { projectEditorialPresentation } from '../../domain/services/EditorialPresentationService';
 import { editorialMixClips } from '../../domain/selectors/editorialMix';
 import { editorialSourceLimits } from '../../domain/selectors/editorialTiming';
 import { editorialView } from '../../domain/selectors/editorialClock';
@@ -660,15 +661,21 @@ export class ExportPreparationService {
 
     try {
       const projection = request.composition ? projectCompositionExport(sourceProject, request.composition) : undefined;
-      const requestedScope = projection?.scope ?? request.scope;
-      const project = projection?.project ?? (requestedScope?.kind === 'sequence'
+      const wanted = projection?.scope ?? request.scope;
+      const presentation = wanted?.kind === 'sequence' && wanted.profileId
+        ? projectEditorialPresentation(sourceProject, wanted.sequenceId, wanted.profileId) : undefined;
+      const requestedScope = wanted?.kind === 'sequence' && presentation
+        ? { ...wanted, profileId: undefined } : wanted;
+      const project = presentation?.project ?? projection?.project ?? (requestedScope?.kind === 'sequence'
         ? editorialView(sourceProject, requestedScope.sequenceId)
         : requestedScope?.kind === 'shot' || selection.pngSequence ? editorialView(sourceProject) : sourceProject);
       if (selection.pngSequence && requestedScope?.kind === 'sequence') throw new Error('请先选择视频格式以导出作品序列。');
       const pngSequence = selection.pngSequence && projection
         ? { ...selection.pngSequence, shotId: projection.shotId, layerId: undefined, range: undefined }
         : selection.pngSequence;
-      const output = request.output ?? (projection ? {
+      const output = presentation ? { ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, ...request.output,
+        width: presentation.profile.width, height: presentation.profile.height, fit: presentation.profile.fit === 'cover' ? 'crop' as const : 'fit' as const }
+        : request.output ?? (projection ? {
         ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION,
         width: projection.stageSize ? Math.max(2, Math.ceil(projection.stageSize.width / 2) * 2) : sourceProject.width,
         height: projection.stageSize ? Math.max(2, Math.ceil(projection.stageSize.height / 2) * 2) : sourceProject.height,

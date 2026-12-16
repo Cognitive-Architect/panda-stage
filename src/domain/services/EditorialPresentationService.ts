@@ -1,0 +1,162 @@
+import { readShotTake, shotTakeOverrides } from './RehearsalChanges';
+import { occurrenceId } from '../composition-audio-occurrences';
+import { EditorialPresentationSchema, EditorialSubtitleSchema, type EditorialPresentation, type EditorialSubtitle } from '../models/editorialPresentation';
+import type { EditorialSequence } from '../models/editorialSequence';
+import { LayerSchema } from '../models/layer';
+import type { Project } from '../models/project';
+import type { Shot } from '../models/shot';
+import { editorialClock, editorialSequence, editorialView } from '../selectors/editorialClock';
+import { saveEditorialSequence } from './EditorialSequenceService';
+import { resolveCompositionDialogues } from '../composition-playback';
+
+const parseStamp = (text: string) => {
+  const match = /^(\d{2,}):([0-5]\d):([0-5]\d)[,.](\d{3})$/u.exec(text.trim());
+  if (!match) return undefined;
+  const [, h, m, s, f] = match;
+  const ms = Number(h) * 3_600_000 + Number(m) * 60_000 + Number(s) * 1000 + Number(f);
+  return Number.isSafeInteger(ms) ? ms : undefined;
+};
+const formatStamp = (time: number) => [Math.floor(time / 3_600_000), Math.floor(time / 60_000) % 60, Math.floor(time / 1000) % 60]
+  .map(value => String(value).padStart(2, '0')).join(':') + ',' + String(time % 1000).padStart(3, '0');
+
+export function inspectSrt(input: string, durationMs: number, styleId?: string) {
+  if (input.length > 2_000_000) throw new Error('字幕文件过大，单次最多处理 2 MB 文本。');
+  const issues: { block: number; message: string }[] = [];
+  const cues: EditorialSubtitle[] = [];
+  const sections = input.replace(/^\uFEFF/u, '').replace(/\r\n?/gu, '\n').trim().split(/\n[ \t]*\n/u);
+  if (sections.length > 4096) throw new Error('字幕超过 4096 条，请拆分文件。');
+  sections.forEach((section, index) => {
+    const lines = section.split('\n');
+    if (/^\d+$/u.test(lines[0]?.trim() ?? '')) lines.shift();
+    const [head, ...rest] = lines;
+    const [left, right] = head?.split(/\s*-->\s*/u) ?? [];
+    const startMs = left && parseStamp(left);
+    const endMs = right && parseStamp(right.split(/\s+/u)[0] ?? '');
+    const text = rest.join('\n').trim();
+    if (typeof startMs !== 'number' || typeof endMs !== 'number' || endMs <= startMs || endMs > durationMs || !text || text.length > 6000) {
+      if (section) issues.push({ block: index + 1, message: '字幕文字或时间无效，或超出所选作品。' });
+      return;
+    }
+    if (right?.trim().includes(' ') || /<\/?[bui]|<font/iu.test(text))
+      issues.push({ block: index + 1, message: 'SRT 的内联样式或位置不能与作品样式无损交换，按纯文本导入。' });
+    const plain = text.replace(/<\/?(?:b|u|i|s|font)(?:\s+[^>]+)?>/giu, '').trim();
+    if (plain) cues.push(EditorialSubtitleSchema.parse({ id: crypto.randomUUID(), text: plain, startMs, endMs, styleId }));
+  });
+  return { cues: cues.sort((a, b) => a.startMs - b.startMs), issues };
+}
+
+export function editorialSubtitles(project: Project, sequenceId: string): EditorialSubtitle[] {
+  const view = editorialView(project, sequenceId), sequence = editorialSequence(view)!;
+  if (sequence.subtitleCues) return [...sequence.subtitleCues];
+  return editorialClock(view).spans.flatMap(span => resolveCompositionDialogues(view, span.shot).flatMap(line => {
+    if (line.subtitleHidden) return [];
+    const a = Math.max(span.sourceInMs, line.subtitleWindow?.startMs ?? line.startMs);
+    const b = Math.min(span.sourceOutMs, line.subtitleWindow?.endMs ?? line.endMs);
+    if (b <= a) return [];
+    const startMs = span.startMs + Math.round((span.reverse ? span.sourceOutMs - b : a - span.sourceInMs) / span.rate);
+    const endMs = Math.min(span.endMs, span.startMs + Math.round((span.reverse ? span.sourceOutMs - a : b - span.sourceInMs) / span.rate));
+    return endMs > startMs ? [{ id: occurrenceId(span.occurrence?.id ?? span.shot.id, [], line.id), text: line.text,
+      startMs, endMs, styleId: line.subtitleStyleId, anchorY: line.subtitleAnchorY }] : [];
+  })).sort((a, b) => a.startMs - b.startMs);
+}
+
+export function writeSrt(cues: readonly EditorialSubtitle[]) {
+  return { text: [...cues].sort((a, b) => a.startMs - b.startMs).map((cue, index) =>
+    `${index + 1}\n${formatStamp(cue.startMs)} --> ${formatStamp(cue.endMs)}\n${cue.text}`).join('\n\n') + (cues.length ? '\n' : ''),
+    omittedStyleCount: cues.filter(cue => cue.styleId || cue.anchorY !== undefined).length };
+}
+
+export function sequenceSubtitleCaptions(project: Project, timeMs: number) {
+  return editorialSequence(project)?.subtitleCues?.filter(cue => cue.startMs <= timeMs && timeMs < cue.endMs).map(cue => ({
+    id: cue.id, text: cue.text, anchorY: cue.anchorY, style: project.subtitleStyles.find(style => style.id === cue.styleId) ?? project.subtitleStyles[0],
+  }));
+}
+
+export function saveSequenceSubtitles(project: Project, sequenceId: string, value: EditorialSubtitle[]) {
+  const sequence = editorialSequence(project, sequenceId);
+  if (!sequence) throw new Error('找不到字幕所属的作品序列。');
+  return saveEditorialSequence(project, { ...sequence, subtitleCues: value });
+}
+
+export function saveSequencePresentation(project: Project, sequenceId: string, profile: EditorialPresentation) {
+  const sequence = editorialSequence(project, sequenceId);
+  if (!sequence) throw new Error('找不到包装所属的作品序列。');
+  return saveEditorialSequence(project, { ...sequence, presentations: [
+    ...(sequence.presentations ?? []).filter(row => row.id !== profile.id), EditorialPresentationSchema.parse(profile),
+  ] });
+}
+
+export function projectEditorialPresentation(project: Project, sequenceId: string, profileId: string) {
+  const view = editorialView(project, sequenceId), sequence = editorialSequence(view)!;
+  const profile = sequence.presentations?.find(row => row.id === profileId);
+  if (!profile) throw new Error('找不到该包装规格。');
+  const intro = project.shots.find(shot => shot.id === profile.introShotId);
+  const outro = project.shots.find(shot => shot.id === profile.outroShotId);
+  const shift = intro?.durationMs ?? 0;
+  const occurrence = (shot: Shot, key: string) =>
+    ({ id: occurrenceId(profile.id, [], key), shotId: shot.id, sourceInMs: 0, sourceOutMs: shot.durationMs });
+  const occurrences = [...(intro ? [occurrence(intro, 'intro')] : []), ...sequence.occurrences,
+    ...(outro ? [occurrence(outro, 'outro')] : [])];
+  const shifted = (n: number) => n + shift;
+  const contentCues = sequence.subtitleCues ?? (profile.subtitleAnchorY !== undefined ? editorialSubtitles(view, sequenceId) : undefined);
+  const subtitleCues = contentCues?.map(row => ({ ...row, startMs: shifted(row.startMs), endMs: shifted(row.endMs),
+    anchorY: profile.subtitleAnchorY ?? row.anchorY }));
+  if (subtitleCues) {
+    const creditCues = (shot: Shot, offset: number, label: string) => resolveCompositionDialogues(view, shot).filter(line => !line.subtitleHidden)
+      .map(line => ({ id: occurrenceId(profile.id, [], label + line.id), text: line.text, styleId: line.subtitleStyleId,
+        startMs: offset + (line.subtitleWindow?.startMs ?? line.startMs), endMs: offset + (line.subtitleWindow?.endMs ?? line.endMs),
+        anchorY: profile.subtitleAnchorY ?? line.subtitleAnchorY }));
+    if (intro) subtitleCues.unshift(...creditCues(intro, 0, 'intro-'));
+    if (outro) subtitleCues.push(...creditCues(outro, shift + editorialClock(view).durationMs, 'outro-'));
+  }
+  const nextSequence: EditorialSequence = { ...sequence, occurrences, ...(subtitleCues ? { subtitleCues } : {}),
+    range: sequence.range ? { startMs: shifted(sequence.range.startMs), endMs: shifted(sequence.range.endMs) } : undefined,
+    markers: sequence.markers?.map(marker => ({ ...marker, timeMs: shifted(marker.timeMs) })),
+    audioMix: sequence.audioMix ? { ...sequence.audioMix, clips: sequence.audioMix.clips?.map(row => ({ ...row,
+      startMs: shifted(row.startMs), endMs: shifted(row.endMs) })),
+      buses: sequence.audioMix.buses ? Object.fromEntries(Object.entries(sequence.audioMix.buses).map(([id, bus]) => [id, { ...bus,
+        keys: bus.keys?.map(key => ({ ...key, timeMs: shifted(key.timeMs) })) }])) : undefined } : undefined,
+  };
+  const ids = new Set(occurrences.map(row => row.shotId));
+  const watermark = profile.watermark && project.assets.find(item => item.id === profile.watermark?.assetId && item.kind === 'image');
+  const coverageWidth = profile.fit === 'cover' ? Math.min(project.width, project.height * profile.width / profile.height) : project.width;
+  const coverageHeight = profile.fit === 'cover' ? Math.min(project.height, project.width * profile.height / profile.width) : project.height;
+  const paint = (shot: Shot): Shot => {
+    if (!ids.has(shot.id)) return shot;
+    const z = Math.max(0, ...shot.layers.map(layer => layer.zIndex));
+    const additions: Shot['layers'] = [];
+    if (profile.grade) additions.push(LayerSchema.parse({
+      id: occurrenceId(profile.id, [], shot.id + ':grade'), name: '交付统一调色', source: { kind: 'control' }, anchor: 'center',
+      x: project.width / 2, y: project.height / 2, zIndex: z + 1, visible: false, locked: true, flipX: false,
+      adjustment: { enabled: true, scope: { kind: 'below' } },
+      effectStack: [{ id: occurrenceId(profile.id, [], shot.id + ':effect'), enabled: true,
+        settings: { kind: 'grade', hue: 0, ...profile.grade } }],
+    }));
+    if (profile.watermark && watermark?.kind === 'image') {
+      const goalWidth = coverageWidth * profile.watermark.scale;
+      const scale = Math.min(goalWidth / watermark.width, coverageHeight * 0.18 / watermark.height);
+      additions.push(LayerSchema.parse({ id: occurrenceId(profile.id, [], shot.id + ':mark'), name: '交付水印',
+        source: { kind: 'asset', assetId: watermark.id }, anchor: 'center', x: (project.width + coverageWidth) / 2 - coverageWidth * 0.06 - watermark.width * scale / 2,
+        y: (project.height + coverageHeight) / 2 - coverageHeight * 0.06 - watermark.height * scale / 2, scaleX: scale, scaleY: scale,
+        opacity: profile.watermark.opacity, zIndex: z + 2, locked: true, flipX: false, cameraSpace: 'screen',
+      }));
+    }
+    const camera = profile.centerX !== undefined || profile.centerY !== undefined
+      ? { mode: 'manual' as const, keys: (shot.camera?.keys.length ? shot.camera.keys : [{ timeMs: 0, centerX: project.width / 2,
+        centerY: project.height / 2, zoom: 1, rotationDeg: 0, interpolationToNext: 'linear' as const }]).map(key => ({
+        ...key, centerX: profile.centerX === undefined ? key.centerX : project.width * profile.centerX,
+        centerY: profile.centerY === undefined ? key.centerY : project.height * profile.centerY,
+      })) } : shot.camera;
+    return { ...shot, layers: [...shot.layers, ...additions], camera };
+  };
+  const packaged = view.shots.map(paint);
+  const shotTakes = view.shotTakes?.map(set => {
+    if (!ids.has(set.shotId)) return set;
+    const formal = view.shots.find(row => row.id === set.shotId)!;
+    const dressed = packaged.find(row => row.id === formal.id)!;
+    return { ...set, takes: set.takes.map(take => take.id === set.activeId ? take : { ...take,
+      overrides: shotTakeOverrides(dressed, paint(readShotTake(formal, take.overrides))) }) };
+  });
+  return { project: { ...view, shots: packaged, shotTakes,
+    editorialSequences: view.editorialSequences!.map(row => row.id === sequenceId ? nextSequence : row) }, profile, prependedMs: shift };
+}

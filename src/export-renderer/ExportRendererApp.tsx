@@ -1,3 +1,4 @@
+import { sequenceSubtitleCaptions } from '../domain/services/EditorialPresentationService';
 import { compositeEditorialCanvases } from './editorial-transition-canvas';
 import { resolveCompositionDialogues } from '../domain/composition-playback';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -262,6 +263,8 @@ export function ExportRendererApp(): React.JSX.Element {
   const captionStyle = formalRequest
     ? resolveProductPreviewSubtitleStyle(project, subtitle)
     : undefined;
+  const editorialCaptions = formalRequest && !formalRequest.outputLayerId
+    ? sequenceSubtitleCaptions(project, requestedTimeMs) : undefined;
   const captions = useMemo(() => !formalRequest || formalRequest.outputLayerId ? undefined :
     resolveActiveSubtitleCaptions(project.subtitleStyles, subtitleCues, evaluatedShot.timeMs, captionShot, project.characters),
   [formalRequest, project.subtitleStyles, project.characters, subtitleCues, evaluatedShot.timeMs, captionShot]);
@@ -709,11 +712,11 @@ export function ExportRendererApp(): React.JSX.Element {
       <div data-editorial-primary style={{ display: 'contents' }}>
       <CanvasStage
         assetUrls={exportAssetUrls}
-        caption={formalRequest?.outputLayerId ? null : subtitle?.text ?? null}
+        caption={formalRequest?.outputLayerId || editorialCaptions !== undefined ? null : subtitle?.text ?? null}
         evaluatedShot={evaluatedShot}
         camera={camera}
         captionStyle={captionStyle}
-        captions={captions}
+        captions={editorialCaptions ?? captions}
         showStageLabel={false}
         solidClear={formalRequest?.solidClear}
         stageSize={formalRequest?.stageSize}
@@ -731,8 +734,8 @@ export function ExportRendererApp(): React.JSX.Element {
       />
       </div>
       {transition && outgoing && <div data-editorial-outgoing style={{ position: 'absolute', inset: 0, opacity: 0, pointerEvents: 'none' }}>
-        <CanvasStage assetUrls={exportAssetUrls} caption={outgoing.subtitle?.text ?? null} evaluatedShot={outgoing.evaluatedShot}
-          camera={outgoing.camera} captionStyle={resolveProductPreviewSubtitleStyle(project, outgoing.subtitle)} captions={outgoing.captions}
+        <CanvasStage assetUrls={exportAssetUrls} caption={editorialCaptions !== undefined ? null : outgoing.subtitle?.text ?? null} evaluatedShot={outgoing.evaluatedShot}
+          camera={outgoing.camera} captionStyle={resolveProductPreviewSubtitleStyle(project, outgoing.subtitle)} captions={editorialCaptions !== undefined ? [] : outgoing.captions}
           showStageLabel={false} solidClear={formalRequest?.solidClear} stageSize={formalRequest?.stageSize}
           drawMode={exportStageDrawMode} directOutput={directOutput} onError={handleStageError}
           onReady={stage => { outgoingStage.current = stage; if (primaryStage.current) handleStageReady(primaryStage.current); }}

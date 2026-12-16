@@ -391,3 +391,5 @@ Use `recipe.ensemble.save` for a reusable role-slot recipe and `recipe.ensemble.
 单次引用还可以设 `rate`、`reverse:true`、`transitionIn:{kind,durationMs,direction?}`。相邻引用按作品钟重叠，输入 4 秒加 4 秒、叠化 1 秒只输出 7 秒。过渡观察返回前一镜的源时刻；实际能重叠的长度取两边可用素材，当前过渡单独缩短。视频层参与重叠时正式输出会指出限制，改该处硬切或先渲染组合；普通视频引用无需改动。
 
 `editorial.mix` 的 `inspect` 会返回作品时钟上的真实音频出现和可选时点响度，`save` 保存混音总线、跨镜头片段、关键帧、淡入淡出及自动压低配乐设置。给引用设负的 `dialogueOffsetMs` 可前置下一镜对白，正值可让前镜尾音后移；画面位置不变。同一文件的明确重复引用仍各有声音身份。只改配乐的版本可复用画面签名仍相同的已验证帧或画轨，当前未保存稿不能借用该身份。
+
+`editorial.presentation` 支持 `srt.inspect`、`subtitle.save`、`srt.export`、包装 `save`／`list` 和 `play`。SRT 交换保留文字、顺序和合法的时点，不交换样式与屏幕位置；每个问题明确到条目。包装使用独立宽高、横竖裁切、字幕锚点、片头尾、水印和统一调色。正式导出把包装 ID 放进 `{kind:"sequence",sequenceId,profileId}`。片头加长会向后移字幕、标记和跨镜音轨；源镜头、原序列和已冻结候选不改。

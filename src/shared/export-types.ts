@@ -1,3 +1,4 @@
+import { projectEditorialPresentation } from '../domain/services/EditorialPresentationService';
 import { editorialClock, editorialSequence, editorialView } from '../domain/selectors/editorialClock';
 import { mapProjectTime } from '../domain/selectors/projectTime';
 import { CompositionExportStageSizeSchema } from './composition-export';
@@ -481,7 +482,7 @@ export function* iterateFormalProjectFrameSchedule(
 
 /** Resolve a requested export range on the same clock used by Preview. */
 export function resolveExportScope(project: Project, scope: ExportScope) {
-  const view = scope.kind === 'sequence' ? editorialView(project, scope.sequenceId)
+  const view = scope.kind === 'sequence' ? scope.profileId ? projectEditorialPresentation(project, scope.sequenceId, scope.profileId).project : editorialView(project, scope.sequenceId)
     : scope.kind === 'shot' ? editorialView(project) : project;
   const clock = editorialClock(view), projectEnd = clock.durationMs;
   let startMs = 0;
@@ -506,7 +507,7 @@ export function resolveExportScope(project: Project, scope: ExportScope) {
 
 export function* iterateScopedExportFrames(project: Project, scope: ExportScope, fps: number): Generator<ProjectFrameScheduleEntry> {
   const { startMs, durationMs } = resolveExportScope(project, scope);
-  const clock = scope.kind === 'sequence' ? editorialView(project, scope.sequenceId)
+  const clock = scope.kind === 'sequence' ? scope.profileId ? projectEditorialPresentation(project, scope.sequenceId, scope.profileId).project : editorialView(project, scope.sequenceId)
     : scope.kind === 'shot' ? editorialView(project) : project;
   const count = formalFrameCount(durationMs, fps);
   for (let frameIndex = 0; frameIndex < count; frameIndex += 1) {
