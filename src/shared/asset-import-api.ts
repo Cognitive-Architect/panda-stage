@@ -16,6 +16,8 @@ export function declaredMimeTypeForAssetPath(
   ) {
     return 'image/jpeg';
   }
+  if (normalized.endsWith('.webp')) return 'image/webp';
+  if (normalized.endsWith('.svg')) return 'image/svg+xml';
   if (normalized.endsWith('.mp3')) return 'audio/mpeg';
   if (normalized.endsWith('.wav')) return 'audio/wav';
   return null;

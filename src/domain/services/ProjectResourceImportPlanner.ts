@@ -1,4 +1,5 @@
 import type { UserMotionPreset } from '../models/userMotionPreset';
+import { BUILTIN_UNIVERSAL_MOTIONS } from '../universal-motion-library';
 import { characterFaceAndMouthPartIds } from '../character-part-animation';
 import { DialogueService } from './DialogueService';
 import type { ActionRecipe } from '../models/actionRecipe';
@@ -55,7 +56,8 @@ export type ProjectResourceImportItemKind =
   | 'animation-segment'
   | 'motion-preset'
   | 'character-action'
-  | 'action-recipe';
+  | 'action-recipe'
+  | 'universal-motion';
 
 export interface ProjectResourceImportSelection {
   kind: ProjectResourceImportItemKind;
@@ -102,6 +104,7 @@ export interface ProjectResourceImportClosure {
   animationSegmentIds?: string[];
   motionPresetIds?: string[];
   actionRecipeIds?: string[];
+  universalMotionIds?: string[];
   /**
    * Source character IDs directly referenced by selected templates. These
    * characters are copied (never reused) because template clips and attachments
@@ -570,6 +573,7 @@ function collectResourceClosure(
   const collectedSegmentIds = new Set<string>();
   const collectedPresetIds = new Set<string>();
   const collectedRecipeIds = new Set<string>();
+  const collectedUniversalMotionIds = new Set<string>();
   const collectMotionPreset = (id: string, owner: string) => {
     if (!motionPresets.has(id)) {
       issues.push(`${owner}引用的运动预设不存在：${id}`);
@@ -669,6 +673,11 @@ function collectResourceClosure(
         const visualSource = resolveCharacterPartVisualSource(part);
         if (visualSource.kind === 'image') {
           collectAsset(visualSource.assetId, 'image', charLabel);
+          // A missing legacy original must not block importing the current image.
+          const originalId = part.autoRigBaseline?.originalAssetId;
+          if (originalId && assetsById.get(originalId)?.kind === 'image') {
+            collectAsset(originalId, 'image', charLabel);
+          }
         } else {
           collectAnimation(visualSource.animationId, charLabel);
         }
@@ -683,6 +692,18 @@ function collectResourceClosure(
       for (const part of character.borrowedRig?.parts ?? []) {
         const visual = resolveCharacterPartVisualSource(part);
         if (visual.kind === 'image') collectAsset(visual.assetId, 'image', charLabel);
+      }
+      // R010: Collect any project-level UniversalMotionAsset referenced by this Character's
+      // universalMotionMappings so cross-project import preserves independent universal motions!
+      for (const mapping of character.universalMotionMappings ?? []) {
+        const isBuiltin = BUILTIN_UNIVERSAL_MOTIONS.some(
+          (b) => b.id === mapping.universalMotionId || b.builtInKey === mapping.universalMotionId,
+        );
+        if (!isBuiltin) {
+          if (sourceProject.universalMotions?.some((m) => m.id === mapping.universalMotionId)) {
+            collectedUniversalMotionIds.add(mapping.universalMotionId);
+          }
+        }
       }
       if (character.mode === 'adaptive-parts' && character.riglessAppearance) collectAsset(character.riglessAppearance.assetId, 'image', charLabel);
       if (character.mouthOpenAssetId) {
@@ -889,6 +910,13 @@ function collectResourceClosure(
       }
       collectedSegmentIds.add(segment.id);
       collectAnimation(source.id, `片段“${segment.name}”`);
+    } else if (selection.kind === 'universal-motion') {
+      const motion = sourceProject.universalMotions?.find((m) => m.id === selection.id);
+      if (!motion) {
+        issues.push(`所选通用动作不存在：${selection.id}`);
+        continue;
+      }
+      collectedUniversalMotionIds.add(motion.id);
     }
   }
 
@@ -903,6 +931,7 @@ function collectResourceClosure(
     ...(collectedSegmentIds.size ? { animationSegmentIds: [...collectedSegmentIds] } : {}),
     ...(collectedPresetIds.size ? { motionPresetIds: [...collectedPresetIds] } : {}),
     ...(collectedRecipeIds.size ? { actionRecipeIds: [...collectedRecipeIds] } : {}),
+    ...(collectedUniversalMotionIds.size ? { universalMotionIds: [...collectedUniversalMotionIds] } : {}),
     templateCharacterIds: [...collectedTemplateCharacterIds],
     assetIds: [...collectedAssets.keys()],
     animationIds: [...collectedAnimations.keys()],
@@ -1070,6 +1099,21 @@ export function buildProjectResourceImportCatalog(
       hasNameConflict: recipeNames.has(normalizeResourceName(recipe.name)), supported: !missing,
       ...(missing ? { reason: `引用的运动预设不存在：${missing}` } : {}) });
   }
+  const targetUniversalMotionNames = new Set(
+    (targetProject.universalMotions ?? []).map((item) => normalizeResourceName(item.name)),
+  );
+  for (const motion of sourceProject.universalMotions ?? []) {
+    items.push({
+      id: motion.id,
+      kind: 'universal-motion',
+      name: motion.name,
+      dependencyAssetCount: 0,
+      dependencyAnimationCount: 0,
+      durationMs: motion.durationMs,
+      hasNameConflict: targetUniversalMotionNames.has(normalizeResourceName(motion.name)),
+      supported: true,
+    });
+  }
 
   const segmentNames = new Set((targetProject.animationSegments ?? []).map(item => normalizeResourceName(item.name)));
   for (const segment of sourceProject.animationSegments ?? []) {
@@ -1134,7 +1178,10 @@ function collectCharacterDirectAssetIds(
   if (character.mode === 'adaptive-parts') {
     for (const part of character.parts) {
       const vs = resolveCharacterPartVisualSource(part);
-      if (vs.kind === 'image') out.add(vs.assetId);
+      if (vs.kind === 'image') {
+        out.add(vs.assetId);
+        if (part.autoRigBaseline?.originalAssetId) out.add(part.autoRigBaseline.originalAssetId);
+      }
     }
     for (const expression of character.expressions ?? []) {
       if (!expression.visualSource && expression.assetId) {
@@ -1711,6 +1758,14 @@ function remapCharacterActions(
           partId: remapPartId(track.partId),
           keys: track.keys.map((key) => ({ ...key })),
         })),
+        ...(action.boneTracks
+          ? {
+              boneTracks: action.boneTracks.map((track) => ({
+                ...track,
+                keys: track.keys.map((key) => ({ ...key })),
+              })),
+            }
+          : {}),
         ...(action.headAnchorPartId
           ? { headAnchorPartId: remapPartId(action.headAnchorPartId) }
           : {}),
@@ -2180,6 +2235,29 @@ export function buildImportedProjectCandidate(options: {
     });
 
   const borrowedOnlyPartIdMaps = new Map<string, Map<string, string>>();
+  // R010: Pre-allocate IDs & unique names for imported project-level UniversalMotionAssets
+  // so Character `universalMotionMappings` can remap cleanly onto them!
+  const importedUniversalMotions: NonNullable<Project['universalMotions']> = [];
+  const universalMotionIdMap = new Map<string, string>();
+  const occupiedUniversalMotionNames = new Set(
+    (targetProject.universalMotions ?? []).map((item) => normalizeResourceName(item.name)),
+  );
+  for (const motionId of closure.universalMotionIds ?? []) {
+    const sourceMotion = sourceProject.universalMotions?.find((item) => item.id === motionId);
+    if (!sourceMotion) continue;
+    const nextId = allocateId();
+    universalMotionIdMap.set(sourceMotion.id, nextId);
+    const allocatedName = allocateUniqueResourceName(sourceMotion.name, occupiedUniversalMotionNames).name;
+    const mappedSourceCharId = sourceMotion.sourceCharacterId
+      ? characterIdMap.get(sourceMotion.sourceCharacterId)
+      : undefined;
+    importedUniversalMotions.push({
+      ...structuredClone(sourceMotion),
+      id: nextId,
+      name: allocatedName,
+      ...(mappedSourceCharId ? { sourceCharacterId: mappedSourceCharId } : { sourceCharacterId: undefined }),
+    });
+  }
   const allShotSources = shotSources(sourceProject, closure.shotTemplateIds, closure.wholeShotIds);
   const retainedOwners = new Set(allShotSources.flatMap(template => [...retainedTemplateDefinitionOwners(template.snapshot)]));
   const remapRetainedSkins = (character: Exclude<Character, { mode: 'composite' }>,
@@ -2220,11 +2298,24 @@ export function buildImportedProjectCandidate(options: {
                 animationId: remapAnimation(part.visualSource.animationId),
               }
           : undefined;
+        const remappedBaseline = part.autoRigBaseline
+          ? (() => {
+              const { originalAssetId, sourceAssetId, ...restBaseline } = part.autoRigBaseline;
+              const nextOriginalAssetId = originalAssetId ? assetIdMap.get(originalAssetId) : undefined;
+              const nextSourceAssetId = sourceAssetId ? assetIdMap.get(sourceAssetId) : undefined;
+              return {
+                ...restBaseline,
+                ...(nextOriginalAssetId ? { originalAssetId: nextOriginalAssetId } : {}),
+                ...(nextSourceAssetId ? { sourceAssetId: nextSourceAssetId } : {}),
+              };
+            })()
+          : undefined;
         return {
           ...part,
           partId: nextPartId,
           ...(part.assetId ? { assetId: remapAsset(part.assetId) } : {}),
           ...(visualSource ? { visualSource } : {}),
+          ...(remappedBaseline ? { autoRigBaseline: remappedBaseline } : {}),
         };
       });
       const remapPartId = (sourcePartId: string): string => {
@@ -2319,6 +2410,30 @@ export function buildImportedProjectCandidate(options: {
         ...skin,
         partId: remapPartId(skin.partId),
       }));
+      // #1712 V3: a bitmap skin's Bone ids are Character-local like `parentBoneId`,
+      // while its Part identity must reuse the same Part remap as the Parts.
+      const bitmapSkins = character.bitmapSkins?.map((skin) => ({
+        ...skin,
+        id: allocateId(),
+        partId: remapPartId(skin.partId),
+        vertices: skin.vertices.map((vertex) => ({ ...vertex })),
+        triangles: [...skin.triangles],
+        bindBones: skin.bindBones.map((entry) => ({
+          ...entry,
+          restWorld: { ...entry.restWorld },
+        })),
+        weights: skin.weights.map((entry) => ({
+          ...entry,
+          influences: entry.influences.map((inf) => ({ ...inf })),
+        })),
+        ...(skin.manualVertexIndices ? { manualVertexIndices: [...skin.manualVertexIndices] } : {}),
+        ...(skin.seamOverlap !== undefined ? { seamOverlap: skin.seamOverlap } : {}),
+      }));
+      const bindPose = character.bindPose
+        ? Object.fromEntries(
+            Object.entries(character.bindPose).map(([boneId, pose]) => [boneId, { ...pose }]),
+          )
+        : undefined;
       // Preserve motionMappings only when the referenced source character, its
       // source action, every rule's sourcePartId, the generatedActionId, and
       // every defined targetPartId are all completely remapped in this batch.
@@ -2407,6 +2522,31 @@ export function buildImportedProjectCandidate(options: {
       };
       if (borrowedIds.size) borrowedOnlyPartIdMaps.set(character.id, borrowedIds);
 
+      // R010: Preserve & remap Character universalMotionMappings (both builtin:* and imported
+      // project-level UniversalMotionAssets, plus remapped generatedActionId and local bone rules).
+      const universalMotionMappings = character.universalMotionMappings?.flatMap((mapping) => {
+        const isBuiltin = BUILTIN_UNIVERSAL_MOTIONS.some(
+          (b) => b.id === mapping.universalMotionId || b.builtInKey === mapping.universalMotionId,
+        );
+        const mappedMotionId = isBuiltin
+          ? mapping.universalMotionId
+          : universalMotionIdMap.get(mapping.universalMotionId) ??
+            (targetProject.universalMotions?.some((m) => m.id === mapping.universalMotionId)
+              ? mapping.universalMotionId
+              : undefined);
+        if (!mappedMotionId) return [];
+        const mappedGenActionId = mapping.generatedActionId
+          ? actionIdMap.get(mapping.generatedActionId)
+          : undefined;
+        if (!mappedGenActionId) return [];
+        return [{
+          ...mapping,
+          universalMotionId: mappedMotionId,
+          generatedActionId: mappedGenActionId,
+          rules: mapping.rules.map((rule) => ({ ...rule })),
+        }];
+      });
+
       return {
         ...character,
         id: targetCharacterId,
@@ -2460,7 +2600,12 @@ export function buildImportedProjectCandidate(options: {
         ...(armChain ? { armChain } : {}),
         ...(armChains ? { armChains } : {}),
         ...(bones ? { bones } : {}),
+        ...(bindPose ? { bindPose } : {}),
         ...(vectorSkins ? { vectorSkins } : {}),
+        ...(bitmapSkins ? { bitmapSkins } : {}),
+        ...(universalMotionMappings && universalMotionMappings.length > 0
+          ? { universalMotionMappings }
+          : { universalMotionMappings: undefined }),
         ...(retainedOwners.has(character.id) ? {
           ...(character.skins ? { skins: remapRetainedSkins(character, remapPartId,
             id => characterExpressionIdMaps.get(character.id)?.get(id) ?? id,
@@ -2817,23 +2962,13 @@ export function buildImportedProjectCandidate(options: {
 
   // Strip undefined optional fields cleanly before strict Zod parse.
   const cleanedCharacters = importedCharacters.map((character) => {
-    if (
-      character.mode === 'adaptive-parts' &&
-      character.motionMappings === undefined
-    ) {
-      const rest = { ...character };
-      delete rest.motionMappings;
-      // #1469 F2: a source Character whose whole action library was private
-      // must not keep its promoted copies through the spread above.
-      if (character.actions === undefined) delete rest.actions;
-      return rest;
+    const rest = { ...character };
+    if (rest.mode === 'adaptive-parts') {
+      if (rest.motionMappings === undefined) delete rest.motionMappings;
+      if (rest.universalMotionMappings === undefined) delete rest.universalMotionMappings;
     }
-    if (character.actions === undefined) {
-      const rest = { ...character };
-      delete rest.actions;
-      return rest;
-    }
-    return character;
+    if (rest.actions === undefined) delete rest.actions;
+    return rest;
   });
 
   const occupiedSegmentNames = new Set((targetProject.animationSegments ?? []).map(item => normalizeResourceName(item.name)));
@@ -2893,7 +3028,8 @@ export function buildImportedProjectCandidate(options: {
     importedVoiceProfiles.length > 0 ||
     importedSubtitleStyles.length > 0 ||
     createdShots.length > 0 || retainedTemplates.length > 0 || importedSegments.length > 0 ||
-    importedMotionPresets.length > 0 || importedActionRecipes.length > 0;
+    importedMotionPresets.length > 0 || importedActionRecipes.length > 0 ||
+    importedUniversalMotions.length > 0;
 
   const candidate = hasChanges
     ? ProjectSchema.parse({
@@ -2917,6 +3053,18 @@ export function buildImportedProjectCandidate(options: {
         ...(importedActionRecipes.length ? { actionRecipes: [...targetProject.actionRecipes ?? [], ...importedActionRecipes] } : {}),
         ...(importedSegments.length ? { animationSegments: [...targetProject.animationSegments ?? [], ...importedSegments] } : {}),
         ...(retainedTemplates.length ? { shotTemplates: [...targetProject.shotTemplates ?? [], ...retainedTemplates] } : {}),
+        ...(importedUniversalMotions.length
+          ? {
+              universalMotions: [
+                ...(targetProject.universalMotions ?? []),
+                ...importedUniversalMotions.map((m) => {
+                  const copy = { ...m };
+                  if (copy.sourceCharacterId === undefined) delete copy.sourceCharacterId;
+                  return copy;
+                }),
+              ],
+            }
+          : {}),
         updatedAt: updatedAtIso,
       })
     : targetProject;

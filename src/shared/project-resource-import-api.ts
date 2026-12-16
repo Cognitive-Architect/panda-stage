@@ -24,6 +24,7 @@ export const ProjectResourceImportItemKindSchema = z.enum([
   'motion-preset',
   'action-recipe',
   'character-action',
+  'universal-motion',
 ]);
 
 export const ProjectResourceImportSelectionSchema = z

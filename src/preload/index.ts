@@ -51,6 +51,7 @@ import { flaInvoke } from '../shared/ipc/invoke/fla';
 import { recoveryInvoke } from '../shared/ipc/invoke/recovery';
 import { recentProjectsInvoke } from '../shared/ipc/invoke/recent-projects';
 import { projectResourceImportInvoke } from '../shared/ipc/invoke/project-resource-import';
+import { autorigInvoke } from '../shared/ipc/invoke/autorig';
 import type { PandaStageBridge, Unsubscribe } from '../shared/ipc/panda-stage-bridge';
 import { invokeContract, sendValidated, subscribeStrict, subscribeValidated } from './invoke';
 
@@ -283,6 +284,19 @@ const pandaStageApi = {
         FlaFrameSequenceProgressSchema.parse,
         callback,
       ),
+  },
+  autorig: {
+    runtimeStatus: () => invokeContract(autorigInvoke.runtimeStatus)({}),
+    prepareImage: invokeContract(autorigInvoke.prepareImage),
+    startImageJob: invokeContract(autorigInvoke.startImageJob),
+    retryJob: invokeContract(autorigInvoke.retryJob),
+    editDraft: invokeContract(autorigInvoke.editDraft),
+    inspectDraft: invokeContract(autorigInvoke.inspectDraft),
+    applyImage: invokeContract(autorigInvoke.applyImage),
+    materializeSplit: invokeContract(autorigInvoke.materializeSplit),
+    replaceSplitPart: invokeContract(autorigInvoke.replaceSplitPart),
+    generateBitmapSkin: invokeContract(autorigInvoke.generateBitmapSkin),
+    cancelJob: invokeContract(autorigInvoke.cancelJob),
   },
 } satisfies PandaStageBridge;
 

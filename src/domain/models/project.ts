@@ -25,6 +25,7 @@ import { ActionRecipeSchema } from './actionRecipe';
 import { GenesisScriptSourceSchema } from './genesisScriptSource';
 import { ProjectDefaultsSchema, ProjectRuleSchema } from './projectRules';
 import { SharedSceneDefinitionSchema } from './sharedScene';
+import { UniversalMotionAssetSchema } from './universalMotion';
 
 const uniqueIds = (entries: readonly { id: string }[]): boolean =>
   new Set(entries.map(({ id }) => id)).size === entries.length;
@@ -75,6 +76,10 @@ const ProjectDataSchema = z
     sharedScenes: z.array(SharedSceneDefinitionSchema).refine(
       uniqueIds,
       'Shared scene IDs must be unique.',
+    ).optional(),
+    universalMotions: z.array(UniversalMotionAssetSchema).refine(
+      uniqueIds,
+      'Universal motion IDs must be unique.',
     ).optional(),
   })
   .strict();

@@ -123,15 +123,27 @@ export function resolveLayeredCharacterPartTransforms(
   clip: AdaptiveShotMotion,
   character: AdaptivePartsCharacter,
   baseValues: readonly EvaluatedAnimationValue[],
-  layered: { action: LayeredCharacterAction; localTimeMs: number },
+  layered: {
+    action: LayeredCharacterAction;
+    localTimeMs: number;
+    mixedPartValues?: readonly EvaluatedAnimationValue[];
+  },
 ): ReadonlyMap<string, CharacterPartTransform> {
   const layerId = clip.adaptiveBasis.parts[0]?.target.layerId;
   if (!layerId) return new Map();
   const protectedParts = characterFaceAndMouthPartIds(character);
-  const actionValues: EvaluatedAnimationValue[] = layered.action.tracks
-    .filter(({ partId, property }) => !protectedParts.has(partId) && property.startsWith('transform.'))
-    .map((track) => ({ target: { kind: 'character-part', layerId, partId: track.partId },
-      property: track.property, value: evaluateAnimationTrackAtTime(track, layered.localTimeMs) }));
+  const actionValues: EvaluatedAnimationValue[] = layered.mixedPartValues
+    ? layered.mixedPartValues.filter(
+        (entry) =>
+          entry.target.kind === 'character-part' &&
+          entry.target.layerId === layerId &&
+          !protectedParts.has(entry.target.partId) &&
+          entry.property.startsWith('transform.'),
+      )
+    : layered.action.tracks
+        .filter(({ partId, property }) => !protectedParts.has(partId) && property.startsWith('transform.'))
+        .map((track) => ({ target: { kind: 'character-part', layerId, partId: track.partId },
+          property: track.property, value: evaluateAnimationTrackAtTime(track, layered.localTimeMs) }));
   const values = [...baseValues, ...actionValues];
   function calibratedBasis(basis: CharacterPartTargetBasis): CharacterPartTargetBasis {
     return resolveCharacterActionPartBasis(basis, layered.action, protectedParts);
