@@ -1,3 +1,4 @@
+import { EnsembleRecipeControls } from './EnsembleRecipeControls';
 import { CreativeIntentEditor } from '../timeline/CreativeIntentEditor';
 import { useTimelineUi } from '../timeline/timelineUiStore';
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type Ref, type UIEventHandler } from 'react';
@@ -397,6 +398,9 @@ export function ActionPresetPanel({ onPreview, compact = false, query = '', name
           key={JSON.stringify([instanceId, shot.id, catalogSelectionId])}
           project={project} shot={shot} layer={layer} onPreview={onPreview} embedded={compact}
           catalogSelectionId={compact ? catalogSelectionId : undefined} /> : null}
+        {(!compact || resourceKind === 'recipe') && project && shot ? <EnsembleRecipeControls
+          key={JSON.stringify([instanceId, shot.id, catalogSelectionId])} project={project} shot={shot}
+          onPreview={onPreview} initialRecipeId={catalogSelectionId} /> : null}
         {!compact && project && shot && layer && isSupportedLayerMotionLayer(project, shot, layer) &&
           shot.audioClips.length ? (
             <AudioMotionControls key={JSON.stringify([editorProjectStore.getProjectInstanceId(), shot.id, layer.id])}

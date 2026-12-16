@@ -70,7 +70,7 @@ export function upsertCharacterActionEvent(
   project: Project,
   shotId: string,
   layerId: string,
-  values: { actionId: string; startMs: number; endMs: number; eventId?: string; name?: string; weight?: number; blend?: CharacterActionBlendEdit },
+  values: { actionId: string; startMs: number; endMs: number; eventId?: string; name?: string; weight?: number; blend?: CharacterActionBlendEdit; amplitudeScale?: number; playbackRate?: number },
   createId: () => string = () => crypto.randomUUID(),
 ): Project {
   const { shot, characterId } = selectedCharacterShot(project, shotId, layerId);
@@ -105,7 +105,7 @@ export function upsertCharacterActionEvent(
     (!('kind' in action) || !character?.actions?.some(candidate => candidate.id === event.actionId && 'kind' in candidate)),
   );
   if (conflict) throw new Error('整图动作不能重叠。请调整冲突的动作段。');
-  if ((values.weight !== undefined || values.blend) && !('kind' in action)) throw new Error('整图动作不支持混合设置。');
+  if ((values.weight !== undefined || values.blend || values.amplitudeScale !== undefined || values.playbackRate !== undefined) && !('kind' in action)) throw new Error('整图动作不支持混合设置。');
   const blend = values.blend && CharacterActionBlendEditSchema.parse(values.blend);
   const sameAction = existing?.actionId === action.id;
   const fadeInMs = blend?.fadeInMs ?? existing?.fadeInMs;
@@ -129,6 +129,8 @@ export function upsertCharacterActionEvent(
       existing.startMs === values.startMs && existing.endMs === values.endMs &&
       (values.name === undefined || values.name === existing.name) &&
       (values.weight === undefined || values.weight === (existing.weight ?? 1)) &&
+      (values.amplitudeScale === undefined || values.amplitudeScale === (existing.amplitudeScale ?? 1)) &&
+      (values.playbackRate === undefined || values.playbackRate === (existing.playbackRate ?? 1)) &&
       priority === existing.priority && blendMode === existing.blendMode &&
       referenceTimeMs === existing.referenceTimeMs && fadeInMs === existing.fadeInMs && fadeOutMs === existing.fadeOutMs &&
       JSON.stringify(fadeInCurve) === JSON.stringify(existing.fadeInCurve) &&
@@ -149,6 +151,8 @@ export function upsertCharacterActionEvent(
     fadeInMs: undefined, fadeOutMs: undefined, fadeInCurve: undefined, fadeOutCurve: undefined,
     weight: undefined, priority: undefined, blendMode: undefined, mask: undefined, referenceTimeMs: undefined,
     ...('kind' in action ? {
+      ...(values.amplitudeScale !== undefined ? { amplitudeScale: values.amplitudeScale } : {}),
+      ...(values.playbackRate !== undefined ? { playbackRate: values.playbackRate } : {}),
       ...(priority !== undefined ? { priority } : {}),
       ...(fadeInMs !== undefined ? { fadeInMs } : {}),
       ...(fadeOutMs !== undefined ? { fadeOutMs } : {}),

@@ -259,7 +259,8 @@ it('keeps the source shot independent while packaging an editable baked performa
   const root = installed.compositions!.find(row => row.id === installed.libraryInstallations![0]!.targetId)!;
   const instance = root.content.layers[0]!;
   if (instance.source.kind !== 'composition') throw new Error('Missing copied source composition.');
-  const editable = installed.compositions!.find(row => row.id === instance.source.compositionId)!;
+  const editableId = instance.source.compositionId;
+  const editable = installed.compositions!.find(row => row.id === editableId)!;
   expect(sampleCompositionSource(editable.content.durationMs, installed.fps, 0, instance.compositionTiming)?.sourceTimeMs).toBeCloseTo(500);
   const layer = editable.content.layers.find(row => row.id === IDS.layerChar)!;
   const range = layer.proceduralMotion![0]!.bakedRanges![0]!;

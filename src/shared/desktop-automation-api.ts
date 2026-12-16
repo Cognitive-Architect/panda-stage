@@ -1,3 +1,4 @@
+import { EnsembleRecipeRunSchema, EnsembleRecipeSchema } from '../domain/models/actionRecipe';
 import { LayerProceduralControllersSchema, ProceduralBakeKeySchema } from '../domain/models/layerProceduralMotion';
 import { VectorSkinBrushStrokeSchema } from '../domain/models/vectorSkinBrush';
 import { NativeBitmapTraceOptionsSchema } from '../domain/models/nativeBitmapTrace';
@@ -1044,6 +1045,10 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     ]) }),
   layerKeyframeStep.extend({ ...Scene, expectedRevision: TimeMsSchema }),
   DialogueEditSchema.extend(CompatEditScene), DialogueAnchorEditSchema.extend(CompatEditScene), DialogueTimingEditSchema.extend(CompatEditScene), PresetEditSchema.extend(CompatEditScene), RecipeEditSchema.extend(CompatEditScene), UndoSchema.extend(CompatEditScene),
+  z.strictObject({ name: z.literal('recipe.ensemble.save'), ...Scene, expectedRevision: TimeMsSchema,
+    title: NameSchema, recipeId: z.uuid().optional(), ensemble: EnsembleRecipeSchema }),
+  z.strictObject({ name: z.literal('recipe.ensemble.preview'), ...Scene, expectedRevision: TimeMsSchema, run: EnsembleRecipeRunSchema }),
+  z.strictObject({ name: z.literal('recipe.ensemble.apply'), ...Scene, expectedRevision: TimeMsSchema, run: EnsembleRecipeRunSchema }),
   z.object({ name: z.literal('recipe.preview'), ...RecipeShape, ...Scene }).strict(),
   z.strictObject({ name: z.literal('arrangement.edit'), ...Scene, shotId: z.uuid(), expectedRevision: TimeMsSchema, edit: IntentEditSchema }),
   z.strictObject({ name: z.literal('arrangement.plan'), ...Scene, ...IntentBindingShape }),

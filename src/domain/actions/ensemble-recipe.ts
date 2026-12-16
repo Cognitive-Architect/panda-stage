@@ -1,0 +1,236 @@
+import { actionRecipeBindingOptions, applyActionRecipe } from './action-recipe';
+import { ACTION_PRESET_BY_ID } from './ActionPreset';
+import { applyPresetEvents } from './applyPresetEvents';
+import { createPresetEvents } from './createPresetEvents';
+import { EnsembleRecipeRunSchema, type EnsembleRecipeRun, type EnsembleRecipeStep } from '../models/actionRecipe';
+import type { EffectDriver } from '../models/effectCue';
+import type { Project } from '../models/project';
+import { evaluateShotAtTime } from '../evaluate-shot-at-time';
+import { evaluatedLayerWorldMatrix } from '../layer-parent-space';
+import { applyCameraMotionPreset } from '../camera-motion-presets';
+import { setShotCameraMode } from '../shot-camera';
+import { AudioClipService } from '../services/AudioClipService';
+import { upsertCharacterActionEvent } from '../services/CharacterActionEventService';
+import { DialogueService } from '../services/DialogueService';
+import { bindEffectCue, generateLinkedBurst, setEffectMarker } from '../services/EffectCueService';
+import { LayerService } from '../services/LayerService';
+import { upsertMouthCueEventAtTime } from '../services/MouthCueEventService';
+import { frameIndexForTimeMs, frameTimeMs } from '../timeline/frame-grid';
+import { validatePresetApplication } from '../validators';
+
+type Receipt = { stepId: string; slot: string; kind: EnsembleRecipeStep['kind']; timeMs: number; status: 'applied' | 'skipped';
+  eventIds?: string[]; audioClipIds?: string[]; layerIds?: string[]; dialogueIds?: string[]; reason?: string };
+const shots = (p: Project, id: string) => p.shots.find(row => row.id === id)!;
+
+function orderSteps(steps: readonly EnsembleRecipeStep[], timeFor: (step: EnsembleRecipeStep) => number) {
+  const remaining = [...steps].sort((a, b) => timeFor(a) - timeFor(b));
+  const seen = new Set<string>();
+  const result: EnsembleRecipeStep[] = [];
+  while (remaining.length) {
+    const next = remaining.findIndex(step => (step.requires ?? []).every(id => seen.has(id)));
+    if (next < 0) return { ordered: result, cyclic: remaining };
+    const item = remaining.splice(next, 1)[0]!;
+    seen.add(item.id);
+    result.push(item);
+  }
+  return { ordered: result, cyclic: [] };
+}
+
+function seedText(text: string) {
+  let state = 2166136261;
+  for (const letter of text) state = Math.imul(state ^ letter.charCodeAt(0), 16777619);
+  return state >>> 0;
+}
+
+export function applyEnsembleRecipe(project: Project, raw: EnsembleRecipeRun) {
+  const options = EnsembleRecipeRunSchema.parse(raw);
+  const { shotId, startMs, tempo, strength, spacing } = options;
+  const shot = shots(project, shotId);
+  const recipe = project.actionRecipes?.find(row => row.id === options.recipeId);
+  if (!shot || !recipe?.ensemble || startMs >= shot.durationMs) throw new Error('请选择镜头内的多人配方和起点。');
+  const ensemble = recipe.ensemble;
+  const slots = ensemble.roles.map(role => {
+    const layer = shot.layers.find(row => row.id === options.slotBindings[role.id] && row.id !== shot.backgroundLayerId && !row.locked);
+    const resolved = layer && (role.kind === 'actor' ? layer.source.kind === 'character' : layer.source.kind !== 'character' && layer.source.kind !== 'control')
+      ? layer : undefined;
+    return { ...role, layerId: resolved?.id, layerName: resolved?.name };
+  });
+  const occupied = slots.flatMap(row => row.layerId ? [row.layerId] : []);
+  if (new Set(occupied).size !== occupied.length) throw new Error('同一图层只能占一个角色槽；相同角色定义可使用不同图层实例。');
+  const assigned = new Map(slots.map(row => [row.id, row]));
+  const clock = (offset: number) => frameTimeMs(frameIndexForTimeMs(Math.max(0, startMs + offset / tempo), project.fps), project.fps);
+  const markerTime = new Map(ensemble.markers.map(row => [row.id, row.offsetMs]));
+  const timeFor = (step: EnsembleRecipeStep) => clock((step.syncId ? markerTime.get(step.syncId) ?? 0 : 0) + step.offsetMs);
+  const { ordered, cyclic } = orderSteps(ensemble.steps, timeFor);
+  let draft = project;
+  const markers = new Map<string, { id: string; label: string }>();
+  for (const marker of ensemble.markers) {
+    const timeMs = clock(marker.offsetMs);
+    if (timeMs > shot.durationMs) continue;
+    const added = setEffectMarker(draft, shotId, { name: `${recipe.name} · ${marker.label}`.slice(0, 120), timeMs });
+    draft = added.project;
+    markers.set(marker.id, { id: added.marker.id, label: marker.label });
+  }
+  const receipts = new Map<string, Receipt>();
+  const cameraKeysByStep = new Map<string, number[]>();
+  const parentKeysByStep = new Map<string, Array<{ layerId: string; timeMs: number }>>();
+  const originLayerId = slots.find(row => row.kind === 'actor' && row.layerId)?.layerId;
+  const originating = evaluateShotAtTime(shot, startMs, project).layers.find(row => row.id === originLayerId);
+  const origin = originating ? evaluatedLayerWorldMatrix(originating) : { tx: project.width / 2, ty: project.height / 2 };
+  const layers = new LayerService();
+  const audio = new AudioClipService();
+  const dialogue = new DialogueService();
+
+  for (const step of ordered) {
+    const timeMs = timeFor(step), slot = assigned.get(step.slot);
+    const base = { stepId: step.id, slot: step.slot, kind: step.kind, timeMs };
+    const skip = (reason: string) => receipts.set(step.id, { ...base, status: 'skipped', reason });
+    if (!slot?.layerId) { skip(`${slot?.label ?? step.slot} 缺少兼容图层。`); continue; }
+    if (step.requires?.some(id => receipts.get(id)?.status !== 'applied')) { skip('显式前置步骤未完成。'); continue; }
+    if (options.stepBindings?.[step.id] === null) { skip('本次明确跳过。'); continue; }
+    const endMs = 'durationMs' in step ? frameTimeMs(Math.max(frameIndexForTimeMs(timeMs, project.fps) + 1,
+      frameIndexForTimeMs(timeMs + step.durationMs / tempo, project.fps)), project.fps) : timeMs;
+    if (endMs > shot.durationMs || startMs + ((step.syncId ? markerTime.get(step.syncId) ?? 0 : 0) + step.offsetMs) / tempo < 0)
+      { skip('此步会超出镜头时间窗。'); continue; }
+    const target = { shotId, layerId: slot.layerId, startMs: timeMs };
+    const before = shots(draft, shotId);
+    let next = draft;
+    let alreadyLinked = false;
+    try {
+      switch (step.kind) {
+        case 'preset': {
+          const parameters = { ...step.parameters };
+          if (step.relativeTarget && step.presetId === 'move-to') {
+            parameters.targetX = origin.tx + ((slot.offset?.x ?? 0) + step.relativeTarget.x) * spacing;
+            parameters.targetY = origin.ty + ((slot.offset?.y ?? 0) + step.relativeTarget.y) * spacing;
+          }
+          if (parameters.amplitudeX !== undefined) parameters.amplitudeX *= strength;
+          if (parameters.amplitudeY !== undefined) parameters.amplitudeY *= strength;
+          if (parameters.scaleFactor !== undefined) parameters.scaleFactor = Math.max(0.05, 1 + (parameters.scaleFactor - 1) * strength);
+          const events = createPresetEvents(draft, shotId, slot.layerId, step.presetId, { ...parameters, startMs: timeMs, durationMs: endMs - timeMs });
+          const valid = validatePresetApplication(draft, shotId, slot.layerId, events);
+          if (!valid.ok) throw new Error(valid.errors.join('；'));
+          next = applyPresetEvents(draft, shotId, events);
+          break;
+        }
+        case 'action':
+        case 'expression': {
+          const legacy = { id: step.id, offsetMs: 0, durationMs: endMs - timeMs, kind: step.kind, preferredName: step.preferredName };
+          const available = actionRecipeBindingOptions(draft, target, legacy);
+          const requested = options.stepBindings?.[step.id];
+          const match = requested ? available.find(row => row.id === requested) :
+            available.find(row => row.name.trim().toLocaleLowerCase() === step.preferredName.trim().toLocaleLowerCase());
+          if (!match && step.kind === 'action' && step.fallback) {
+            const fallback = { ...legacy, kind: 'preset' as const, presetId: step.fallback };
+            if (!ACTION_PRESET_BY_ID[fallback.presetId]) throw new Error('找不到该角色的备用动作。');
+            const temporary = { ...recipe, ensemble: undefined, steps: [fallback] };
+            next = applyActionRecipe({ ...draft, actionRecipes: draft.actionRecipes?.map(row => row.id === recipe.id ? temporary : row) },
+              recipe.id, target, {});
+            next = { ...next, actionRecipes: draft.actionRecipes };
+            break;
+          }
+          if (!match) throw new Error(`当前演员没有“${step.preferredName}”；可为此槽单独补配。`);
+          if (step.kind === 'action') {
+            next = upsertCharacterActionEvent(draft, shotId, slot.layerId, { actionId: match.id, startMs: timeMs, endMs,
+              ...('kind' in match ? { amplitudeScale: strength, playbackRate: tempo } : {}) });
+          } else {
+            const temporary = { ...recipe, ensemble: undefined, steps: [legacy] };
+            next = applyActionRecipe({ ...draft, actionRecipes: draft.actionRecipes?.map(row => row.id === recipe.id ? temporary : row) },
+              recipe.id, target, { [step.id]: match.id });
+            next = { ...next, actionRecipes: draft.actionRecipes };
+          }
+          break;
+        }
+        case 'mouth':
+          if (before.timelineEvents.some(row => row.layerId === slot.layerId && row.type === 'mouth-cue' && row.startMs === timeMs))
+            throw new Error('当前演员在此帧已有独立嘴型键。');
+          next = upsertMouthCueEventAtTime(draft, shotId, slot.layerId, step.state, timeMs);
+          break;
+        case 'dialogue': {
+          const actor = before.layers.find(row => row.id === slot.layerId);
+          if (actor?.source.kind !== 'character') throw new Error('对白需要演员槽。');
+          next = dialogue.createManyTimed(draft, { shotId, lines: [{ speakerLayerId: slot.layerId, characterId: actor.source.characterId,
+            text: step.text, startMs: timeMs, endMs, durationMode: 'manual', audioAssetId: step.audioAssetId }] }).project;
+          break;
+        }
+        case 'sound':
+          next = audio.create(draft, { shotId, assetId: step.assetId, role: 'sfx', startMs: timeMs, endMs,
+            offsetMs: step.sourceOffsetMs, volume: Math.min(2, (step.volume ?? 1) * strength) });
+          break;
+        case 'effect': {
+          const marker = step.syncId && markers.get(step.syncId);
+          let driver: EffectDriver;
+          if (marker) driver = { kind: 'marker', id: marker.id };
+          else {
+            const hit = setEffectMarker(next, shotId, { name: `${recipe.name} · ${step.style}`.slice(0, 120), timeMs });
+            next = hit.project;
+            driver = { kind: 'marker', id: hit.marker.id };
+          }
+          const template = step.templateSlot ? assigned.get(step.templateSlot)?.layerId : slots.find(row => row.kind === 'prop' && row.layerId)?.layerId;
+          if (!template) throw new Error('请选择可作为特效模板的道具图层。');
+          const source = shots(next, shotId).layers.find(row => row.id === template);
+          if (!source) throw new Error('特效模板已不存在。');
+          // The effect samples a reusable source, not the prop's ownership track.
+          // Work on an unparented template view, then restore the exact prop.
+          const unparented = source.parentLayerId || source.parentKeys?.length || source.parentSpaceOffset;
+          const replaceTemplate = (p: Project, actual: typeof source) => ({ ...p, shots: p.shots.map(scene => scene.id !== shotId
+            ? scene : { ...scene, layers: scene.layers.map(layer => layer.id === template ? actual : layer) }) });
+          const view = unparented ? replaceTemplate(next, { ...source, parentLayerId: undefined, parentKeys: undefined,
+            parentSpaceOffset: undefined, parentAttachment: undefined }) : next;
+          next = generateLinkedBurst(view, { shotId, sourceLayerId: template, anchorLayerId: slot.layerId, driver, startFrame: frameIndexForTimeMs(timeMs, project.fps),
+            radius: Math.max(1, step.radius * strength), seed: seedText(step.id), durationFrames: Math.max(1, frameIndexForTimeMs(endMs - timeMs, project.fps)),
+            count: step.count, style: step.style }).project;
+          if (unparented) next = replaceTemplate(next, source);
+          alreadyLinked = true;
+          break;
+        }
+        case 'prop': {
+          const prop = assigned.get(step.propSlot);
+          if (!prop?.layerId) throw new Error('道具槽未绑定。');
+          if (before.layers.find(row => row.id === prop.layerId)?.parentKeys?.some(key => key.timeMs === timeMs))
+            throw new Error('该道具在交接帧已有独立父子切换。');
+          next = layers.setParentKey(draft, shotId, prop.layerId, timeMs, slot.layerId);
+          break;
+        }
+        case 'camera': {
+          if (!before.camera || before.camera.mode === 'static') next = setShotCameraMode(next, shotId, 'manual');
+          next = applyCameraMotionPreset(next, shotId, { preset: step.preset, startTimeMs: timeMs, durationMs: endMs - timeMs,
+            amplitude: step.amplitude, targetLayerId: slot.layerId, startTargetLayerId: step.fromSlot ? assigned.get(step.fromSlot)?.layerId : undefined });
+          break;
+        }
+      }
+      draft = next;
+      const after = shots(draft, shotId);
+      const created = <T extends { id: string }>(a: readonly T[], b: readonly T[]) => a.filter(row => !b.some(old => old.id === row.id)).map(row => row.id);
+      if (step.kind === 'prop') {
+        const prop = assigned.get(step.propSlot);
+        const key = after.layers.find(row => row.id === prop?.layerId)?.parentKeys?.find(row => row.timeMs === timeMs && row.parentLayerId === slot.layerId);
+        if (prop?.layerId && key) parentKeysByStep.set(step.id, [{ layerId: prop.layerId, timeMs: key.timeMs }]);
+      }
+      const beforeCamera = new Set(before.camera?.keys.map(row => row.timeMs) ?? []);
+      if (step.kind === 'camera') cameraKeysByStep.set(step.id, after.camera?.keys.filter(row => row.timeMs > 0 && !beforeCamera.has(row.timeMs)).map(row => row.timeMs) ?? []);
+      receipts.set(step.id, { ...base, status: 'applied',
+        eventIds: alreadyLinked ? [] : created(after.timelineEvents, before.timelineEvents),
+        audioClipIds: step.kind === 'dialogue' ? [] : created(after.audioClips, before.audioClips),
+        dialogueIds: created(after.dialogues, before.dialogues), layerIds: created(after.layers, before.layers),
+      });
+    } catch (cause) { skip(cause instanceof Error ? cause.message : '无法生成本步。'); }
+  }
+  for (const step of cyclic) receipts.set(step.id, { stepId: step.id, slot: step.slot, kind: step.kind, timeMs: timeFor(step),
+    status: 'skipped', reason: '依赖关系成环。' });
+  const applied = [...receipts.values()].filter(row => row.status === 'applied');
+  const warnings: string[] = [];
+  for (const [markerId, marker] of markers) {
+    const group = ensemble.steps.filter(step => step.syncId === markerId && receipts.get(step.id)?.status === 'applied');
+    const eventIds = group.flatMap(row => receipts.get(row.id)?.eventIds ?? []);
+    const audioClipIds = group.flatMap(row => receipts.get(row.id)?.audioClipIds ?? []);
+    const dialogueIds = group.flatMap(row => receipts.get(row.id)?.dialogueIds ?? []);
+    const cameraKeyTimes = [...new Set(group.flatMap(row => cameraKeysByStep.get(row.id) ?? []))];
+    const parentKeys = group.flatMap(row => parentKeysByStep.get(row.id) ?? []);
+    if (!eventIds.length && !audioClipIds.length && !dialogueIds.length && !cameraKeyTimes.length && !parentKeys.length) continue;
+    try { draft = bindEffectCue(draft, shotId, { name: marker.label, driver: { kind: 'marker', id: marker.id }, layerIds: [],
+      eventIds, audioClipIds, dialogueIds, cameraKeyTimes, parentKeys }).project; }
+    catch (error) { warnings.push(`${marker.label}：${error instanceof Error ? error.message : '未绑定联动。'}`); }
+  }
+  return { project: applied.length ? draft : project, slots, steps: ensemble.steps.flatMap(row => receipts.get(row.id) ?? []), warnings, applied: applied.length };
+}

@@ -36,16 +36,22 @@ export function bindEffectCue(project: Project, shotId: string, input: Omit<Effe
   const shot = findShot(project, shotId);
   const start = effectDriverTime(shot, input.driver);
   if (start === undefined) throw new Error('找不到特效要跟随的动作、时间标记、对白或音频。');
-  if ([...input.layerIds, ...input.eventIds, ...input.audioClipIds].length === 0) throw new Error('请先选中生成对象或音效。');
+  if ([...input.layerIds, ...input.eventIds, ...input.audioClipIds, ...(input.dialogueIds ?? []), ...(input.parentKeys ?? []), ...(input.cameraKeyTimes ?? [])].length === 0) throw new Error('请先选中生成对象或音效。');
   const cues = shot.effectCues ?? [];
   const layerIds = new Set(cues.flatMap(cue => cue.layerIds));
   const eventIds = new Set(cues.flatMap(cue => cue.eventIds));
   const audioIds = new Set(cues.flatMap(cue => cue.audioClipIds));
+  const dialogueIds = new Set(cues.flatMap(cue => cue.dialogueIds ?? []));
+  const parentKeys = new Set(cues.flatMap(cue => (cue.parentKeys ?? []).map(ref => `${ref.layerId}/${ref.timeMs}`)));
   const drivingEvent = driverEventId(shot, input.driver);
   const existingDriverEvents = new Set(cues.flatMap(cue => driverEventId(shot, cue.driver) ?? []));
   if (input.layerIds.some(id => layerIds.has(id) || !shot.layers.some(row => row.id === id)) ||
     input.eventIds.some(id => eventIds.has(id) || !shot.timelineEvents.some(row => row.id === id)) ||
     input.audioClipIds.some(id => audioIds.has(id) || !shot.audioClips.some(row => row.id === id && row.role !== 'dialogue')) ||
+    input.dialogueIds?.some(id => dialogueIds.has(id) || !shot.dialogues.some(row => row.id === id) ||
+      input.driver.kind === 'dialogue' && input.driver.id === id) ||
+    input.parentKeys?.some(ref => parentKeys.has(`${ref.layerId}/${ref.timeMs}`) ||
+      !shot.layers.some(layer => layer.id === ref.layerId && layer.parentKeys?.some(key => key.timeMs === ref.timeMs))) ||
     drivingEvent && (eventIds.has(drivingEvent) || input.eventIds.includes(drivingEvent)) ||
     input.driver.kind === 'audio' && (audioIds.has(input.driver.id) || input.audioClipIds.includes(input.driver.id)) ||
     input.eventIds.some(id => existingDriverEvents.has(id)) ||
@@ -105,7 +111,15 @@ export function followEffectCues(previous: Project, edited: Project): Project {
       const keep = (value: number, oldValue?: number) =>
         shift(value, oldValue, frameTimeMs(frameIndexForTimeMs(value)) === value);
       const layerIds = new Set(cue.layerIds), eventIds = new Set(cue.eventIds), audioIds = new Set(cue.audioClipIds);
-      shot = { ...shot, layers: shot.layers.map(layer => {
+      const dialogueIds = new Set(cue.dialogueIds ?? []);
+      for (const line of shot.dialogues) if (dialogueIds.has(line.id) && line.audioClipId) audioIds.add(line.audioClipId);
+      const updatedParents = cue.parentKeys?.map(ref => ({ ...ref, timeMs: keep(ref.timeMs) }));
+      shot = { ...shot, layers: shot.layers.map(original => {
+        const refs = cue.parentKeys?.filter(ref => ref.layerId === original.id) ?? [];
+        const keys = refs.length ? original.parentKeys?.map(key => refs.some(ref => ref.timeMs === key.timeMs)
+          ? { ...key, timeMs: keep(key.timeMs) } : key).sort((a, b) => a.timeMs - b.timeMs) : undefined;
+        if (keys && new Set(keys.map(key => key.timeMs)).size !== keys.length) throw new Error('道具交接与现有父子切换关键帧冲突。');
+        const layer = keys ? { ...original, parentKeys: keys } : original;
         if (!layerIds.has(layer.id)) return layer;
         const oldLayer = old.layers.find(row => row.id === layer.id);
         const launch = old.timelineEvents.find(row => eventIds.has(row.id) && row.layerId === layer.id &&
@@ -125,6 +139,10 @@ export function followEffectCues(previous: Project, edited: Project): Project {
         if (!eventIds.has(event.id)) return event;
         const oldEvent = old.timelineEvents.find(row => row.id === event.id);
         return { ...event, startMs: keep(event.startMs, oldEvent?.startMs), endMs: keep(event.endMs, oldEvent?.endMs) };
+      }), dialogues: shot.dialogues.map(line => {
+        if (!dialogueIds.has(line.id)) return line;
+        const before = old.dialogues.find(row => row.id === line.id);
+        return { ...line, startMs: shift(line.startMs, before?.startMs), endMs: shift(line.endMs, before?.endMs) };
       }), audioClips: shot.audioClips.map(clip => {
         if (!audioIds.has(clip.id)) return clip;
         const oldClip = old.audioClips.find(row => row.id === clip.id);
@@ -143,7 +161,7 @@ export function followEffectCues(previous: Project, edited: Project): Project {
         cameraKeyTimes = cameraKeyTimes.map(time => keep(time));
         shot = { ...shot, camera: { ...shot.camera, keys: nextKeys } };
       }
-      return { ...cue, lastDriverMs: now, ...(cameraKeyTimes?.length ? { cameraKeyTimes } : {}) };
+      return { ...cue, lastDriverMs: now, ...(updatedParents?.length ? { parentKeys: updatedParents } : {}), ...(cameraKeyTimes?.length ? { cameraKeyTimes } : {}) };
     });
     if (shot === raw && cues.every((cue, i) => cue === raw.effectCues?.[i])) return raw;
     changed = true;

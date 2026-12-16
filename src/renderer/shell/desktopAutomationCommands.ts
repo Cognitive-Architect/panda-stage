@@ -1,3 +1,4 @@
+import { applyEnsembleRecipe } from '../../domain/actions/ensemble-recipe';
 import { copyCompositionPerformanceRange } from '../../domain/services/CompositionService';
 import { CharacterVectorSkinService } from '../../domain/services/CharacterVectorSkinService';
 import { exportNativeGraphicSvg, planEditableSvg } from '../../domain/native-graphic-svg';
@@ -54,7 +55,7 @@ import { applyDesktopLayerKeyframe } from './desktopAutomationLayerKeyframe';
 import { queryDesktopProject } from './desktopAutomationQuery';
 import { editDialogueAnchor, removeDialogueAnchor } from '../../domain/services/DialogueAnchorService';
 import {
-  ACTION_PRESETS, DialogueService, ShotService, applyActionRecipe,
+  ACTION_PRESETS, DialogueService, ShotService, applyActionRecipe, saveActionRecipe,
   applyCreativeIntentBinding, editCreativeIntent, planCreativeIntentBinding, summarizeCreativeActionBinding,
   applyScriptPerformancePlan, planScriptPerformance,
   type Project, type ScriptDialogueAudioOverride, type ScriptPerformancePlan,
@@ -1174,6 +1175,23 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         value: { characterId: command.characterId, mode: command.mode },
       }), '设置角色与资源库的关联');
       return outcome(current.revision, { command: command.name, ...change.value });
+    }
+    if (command.name === 'recipe.ensemble.save') {
+      const changed = editorProjectStore.editProjectWithResult(project => {
+        const next = saveActionRecipe(project, { name: command.title, steps: [], ensemble: command.ensemble }, command.recipeId);
+        return { project: next, value: command.recipeId ?? next.actionRecipes?.at(-1)?.id };
+      }, '保存多人表演配方');
+      return outcome(current.revision, { command: command.name, recipeId: changed.value });
+    }
+    if (command.name === 'recipe.ensemble.preview' || command.name === 'recipe.ensemble.apply') {
+      const draft = applyEnsembleRecipe(current.project, command.run);
+      const { project: next, ...report } = draft;
+      if (command.name === 'recipe.ensemble.preview') {
+        const previewed = report.applied > 0 && previewDraft(next, command.run.shotId);
+        return outcome(current.revision, { command: command.name, ...report, previewed });
+      }
+      if (report.applied > 0) editorProjectStore.editProject(() => next, '应用多人表演配方');
+      return outcome(current.revision, { command: command.name, ...report });
     }
     if (command.name === 'recipe.preview') {
       const change = editProject(current.project, { ...command, name: 'recipe.apply' });

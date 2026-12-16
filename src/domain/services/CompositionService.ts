@@ -154,7 +154,8 @@ export function planCompositionSeal(project: Project, shotId: string, selection:
   }
   for (const cue of shot.effectCues ?? []) {
     const sides = new Set([...cue.layerIds.map(id => picked.has(id)), ...cue.eventIds.map(id => picked.has(eventLayers.get(id) ?? '')),
-      ...cue.audioClipIds.map(id => sounds.has(id))]);
+      ...cue.audioClipIds.map(id => sounds.has(id)), ...(cue.dialogueIds ?? []).map(id => dialogues.has(id)),
+      ...(cue.parentKeys ?? []).map(ref => picked.has(ref.layerId))]);
     const driver = sourceSide(cue.driver);
     if (driver !== undefined) sides.add(driver);
     if (sides.size > 1) blockers.add(`“${cue.name}”的效果和时间驱动必须在选区同一侧。`);

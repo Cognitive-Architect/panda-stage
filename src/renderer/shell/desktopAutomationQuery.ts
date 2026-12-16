@@ -429,7 +429,9 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
         return { ok: false, code: 'NOT_FOUND', message: 'The selected recipe target is not in this Shot.' };
       }
       const result = projectPage(project.actionRecipes ?? [], target, item => item.name, item => {
-        const summary = { id: item.id, name: item.name, stepCount: item.steps.length };
+        const summary = { id: item.id, name: item.name, stepCount: item.ensemble?.steps.length ?? item.steps.length,
+          ...(item.ensemble ? { roles: item.ensemble.roles } : {}) };
+        if (item.ensemble) return { ...summary, ...(address ? { candidate: { status: 'ensemble-slots-required' } } : {}) };
         if (!address) return summary;
         const info = readDesktopActionRecipe(project, { kind: 'action-recipe', recipeId: item.id, target: address });
         const missingMotion = info.motionDependencies.filter(entry => entry.name === null).map(entry => entry.id);

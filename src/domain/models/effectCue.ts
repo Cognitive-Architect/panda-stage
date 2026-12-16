@@ -23,6 +23,8 @@ export const EffectCueSchema = z.strictObject({
   layerIds: z.array(IdSchema).max(128),
   eventIds: z.array(IdSchema).max(2048),
   audioClipIds: z.array(IdSchema).max(128),
+  dialogueIds: z.array(IdSchema).max(128).optional(),
+  parentKeys: z.array(z.strictObject({ layerId: IdSchema, timeMs: ms })).max(128).optional(),
   cameraKeyTimes: z.array(ms).max(128).optional(),
 });
 export type EffectCue = z.infer<typeof EffectCueSchema>;
@@ -43,15 +45,18 @@ export function normalizeEffectCues(shot: Shot): Shot {
   const layers = new Set(shot.layers.map(row => row.id));
   const events = new Set(shot.timelineEvents.map(row => row.id));
   const clips = new Set(shot.audioClips.map(row => row.id));
+  const dialogues = new Set(shot.dialogues.map(row => row.id));
   const cues = shot.effectCues.flatMap(cue => {
     if (effectDriverTime(shot, cue.driver) === undefined) return [];
     const layerIds = cue.layerIds.filter(id => layers.has(id));
     const eventIds = cue.eventIds.filter(id => events.has(id));
     const audioClipIds = cue.audioClipIds.filter(id => clips.has(id));
+    const dialogueIds = cue.dialogueIds?.filter(id => dialogues.has(id));
+    const parentKeys = cue.parentKeys?.filter(ref => shot.layers.some(layer => layer.id === ref.layerId && layer.parentKeys?.some(key => key.timeMs === ref.timeMs)));
     const cameraKeyTimes = cue.cameraKeyTimes?.filter(time => shot.camera?.keys.some(key => key.timeMs === time));
-    if (!layerIds.length && !eventIds.length && !audioClipIds.length && !cameraKeyTimes?.length) return [];
-    if (layerIds.length === cue.layerIds.length && eventIds.length === cue.eventIds.length && audioClipIds.length === cue.audioClipIds.length && cameraKeyTimes?.length === cue.cameraKeyTimes?.length) return [cue];
-    return [{ ...cue, layerIds, eventIds, audioClipIds, ...(cameraKeyTimes?.length ? { cameraKeyTimes } : {}) }];
+    if (!layerIds.length && !eventIds.length && !audioClipIds.length && !dialogueIds?.length && !parentKeys?.length && !cameraKeyTimes?.length) return [];
+    if (layerIds.length === cue.layerIds.length && eventIds.length === cue.eventIds.length && audioClipIds.length === cue.audioClipIds.length && dialogueIds?.length === cue.dialogueIds?.length && parentKeys?.length === cue.parentKeys?.length && cameraKeyTimes?.length === cue.cameraKeyTimes?.length) return [cue];
+    return [{ ...cue, layerIds, eventIds, audioClipIds, ...(dialogueIds?.length ? { dialogueIds } : { dialogueIds: undefined }), ...(parentKeys?.length ? { parentKeys } : { parentKeys: undefined }), ...(cameraKeyTimes?.length ? { cameraKeyTimes } : {}) }];
   });
   if (!cues.length) { const rest = { ...shot }; delete rest.effectCues; return rest; }
   return cues.length === shot.effectCues.length && cues.every((cue, i) => cue === shot.effectCues?.[i])

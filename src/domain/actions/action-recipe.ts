@@ -148,6 +148,7 @@ export function applyActionRecipe(
   const shot = project.shots.find(({ id }) => id === target.shotId);
   const layer = shot?.layers.find(({ id }) => id === target.layerId);
   if (!recipe) throw new Error('找不到选择的操作配方。');
+  if (recipe.ensemble && !recipe.steps.length) throw new Error('此多人配方需要通过角色槽预演和应用。');
   if (!shot || !layer || shot.backgroundLayerId === layer.id || layer.locked) throw new Error('请选择可编辑的非背景图层。');
   if (!Number.isSafeInteger(target.startMs) || target.startMs < 0 || target.startMs > shot.durationMs) {
     throw new Error('配方起点必须在当前镜头内。');
