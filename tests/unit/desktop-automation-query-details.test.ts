@@ -190,6 +190,48 @@ it('returns task-scoped context from one snapshot, independently paging and repo
 });
 
 
+it('groups exact asset dependency pages in one revision and returns only changed sections', () => {
+  editorProjectStore.open('C:/private/dependency-context.pandastage', buildProject());
+  const missing = fixtureId(932);
+  const requested = { shots: { limit: 1 }, assetReferences: { assetIds: [IDS.assetBg, IDS.assetChar, missing], limit: 1 } };
+  const scopedRead = (since?: string) => query({ kind: 'production-context',
+    sections: requested, incremental: since ? { since } : {},
+  });
+  const before = editorProjectStore.getSnapshot()!;
+  const first = scopedRead();
+  expect(first).toMatchObject({ ok: true, data: { revision: before.revision, contextMode: 'snapshot',
+    sections: { assetReferences: { ok: true, items: [
+      { ok: true, assetId: IDS.assetBg, referenceCount: 2, nextOffset: 1,
+        items: [{ path: 'shots[0].layers[0].source.assetId', kind: 'shot-background' }] },
+      { ok: true, assetId: IDS.assetChar, referenceCount: 2, nextOffset: 1,
+        items: [{ path: 'characters[0].baseAssetId', kind: 'character-base' }] },
+      { ok: false, assetId: missing, code: 'NOT_FOUND' },
+    ] } },
+  } });
+  expect(JSON.stringify(first)).not.toContain('dependency-context.pandastage');
+  expect(editorProjectStore.getSnapshot()).toBe(before);
+  if (!first.ok) throw new Error(first.message);
+  const token = first.data.contextToken as string;
+  expect(scopedRead(token)).toMatchObject({ ok: true, data: { contextMode: 'delta', sections: {} } });
+  editorProjectStore.editProject(current => ({
+    ...current,
+    shots: current.shots.map(shot => ({ ...shot, layers: shot.layers.map(layer =>
+      layer.id === IDS.layerAsset ? { ...layer, source: { kind: 'asset', assetId: IDS.assetChar } } : layer) })),
+  }));
+  const after = editorProjectStore.getSnapshot()!;
+  const delta = scopedRead(token);
+  expect(delta).toMatchObject({ ok: true, data: { contextMode: 'delta', revision: after.revision,
+    sections: { assetReferences: { items: [
+      { assetId: IDS.assetBg, referenceCount: 1, nextOffset: null },
+      { assetId: IDS.assetChar, referenceCount: 3 },
+      { assetId: missing, code: 'NOT_FOUND' },
+    ] } },
+  } });
+  if (!delta.ok) throw new Error(delta.message);
+  expect(delta.data.sections).not.toHaveProperty('shots');
+  expect(() => parseQuery({ kind: 'production-context', sections: { assetReferences: { assetIds: [IDS.assetBg, IDS.assetBg] } } })).toThrow();
+});
+
 it('returns only changed context pages against an exact scope and falls back on reopen', () => {
   const project = buildProject(), root = 'C:/example/context-delta.pandastage';
   editorProjectStore.open(root, project);

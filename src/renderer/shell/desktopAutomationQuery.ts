@@ -16,7 +16,7 @@ import { evaluatePreparedShotObjectAtTime } from '../../domain/evaluate-shot-at-
 import { prepareShotCached } from '../../domain/prepared-shot';
 import { resolveCharacterArmChains, resolveCharacterPartVisualSource, resolveExpressionVisualSource, type Character } from '../../domain/models/character';
 import type { Asset } from '../../domain/models/asset';
-import { scanAssetReferences, scanCharacterReferences } from '../../domain/validators/referenceScanner';
+import { indexProjectAssetReferences, scanAssetReferences, scanCharacterReferences } from '../../domain/validators/referenceScanner';
 import { sameAnimationTarget } from '../../domain/models/animationCore';
 import { DEFAULT_EXPORT_PREFERENCES } from '../../domain/models/exportPreferences';
 import { createProductionCastingSearch } from '../../domain/scene/productionCastingCandidates';
@@ -312,7 +312,7 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
           ? { ...need, casting: casting(need) } : need) });
     }
     case 'production-context': {
-      const { shots, characters, assets, layers, dialogues, events } = target.sections ?? { shots: {} };
+      const { shots, characters, assets, assetReferences, layers, dialogues, events } = target.sections ?? { shots: {} };
       const reads = [
         ...(shots ? [{ key: 'shots', target: { limit: 10, ...shots, kind: 'shots' as const } }] : []),
         ...(characters ? [{ key: 'characters', target: { limit: 10, ...characters, kind: 'characters' as const } }] : []),
@@ -321,7 +321,7 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
         ...(dialogues ? [{ key: 'dialogues', target: { limit: 10, ...dialogues, kind: 'dialogues' as const } }] : []),
         ...(events ? [{ key: 'events', target: { limit: 10, ...events, kind: 'timeline-events' as const } }] : []),
       ];
-      const sections = Object.fromEntries(reads.map(({ key, target: part }) => {
+      const sections: Record<string, unknown> = Object.fromEntries(reads.map(({ key, target: part }) => {
         const result = readSnapshot(sessionId, snapshot, instanceId, part);
         if (!result.ok) return [key, result];
         const { items, offset, total, nextOffset, shotId, timeDomain } = result.data;
@@ -329,10 +329,29 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
           ...(shotId === undefined ? {} : { shotId }), ...(timeDomain === undefined ? {} : { timeDomain }),
         }];
       }));
+      if (assetReferences) {
+        const assetIds = new Set(project.assets.map(({ id }) => id));
+        const requested = assetReferences.assetIds;
+        const indexed = requested.filter(id => assetIds.has(id)).length > 1
+          ? indexProjectAssetReferences(project) : undefined;
+        sections.assetReferences = {
+          ok: true,
+          items: requested.map(assetId => {
+            if (!assetIds.has(assetId)) {
+              return { ok: false, assetId, code: 'NOT_FOUND', message: 'Asset not found in this Project.' };
+            }
+            const references = indexed ? indexed.get(assetId) ?? [] : scanAssetReferences(project, assetId);
+            return { ok: true, assetId, referenced: references.length > 0, referenceCount: references.length,
+              ...projectPage(references, { limit: 5, ...assetReferences },
+                ref => `${ref.kind} ${ref.label} ${ref.path}`, ref => ref),
+            };
+          }),
+        };
+      }
       return ok({ project: { id: project.id, name: project.name, fps: project.fps, width: project.width, height: project.height,
         shotCount: project.shots.length, assetCount: project.assets.length, characterCount: project.characters.length },
       ...(target.incremental ? incrementalProductionContext({
-        scope: JSON.stringify({ ...identity.session, reads }), revision, since: target.incremental.since, sections,
+        scope: JSON.stringify({ ...identity.session, reads, assetReferences }), revision, since: target.incremental.since, sections,
       }) : { contextMode: 'snapshot', sections }) });
     }
     case 'subtitle-styles': return ok(projectPage(project.subtitleStyles, target, style => style.name, style => style));
