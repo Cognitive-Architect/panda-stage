@@ -9,6 +9,7 @@ import { EnsembleRecipeSchema } from '../../src/domain/models/actionRecipe';
 import { applyEnsembleRecipe } from '../../src/domain/actions/ensemble-recipe';
 import { saveActionRecipe } from '../../src/domain/actions/action-recipe';
 import { followEffectCues, setEffectMarker } from '../../src/domain/services/EffectCueService';
+import { ShotService } from '../../src/domain/services/ShotService';
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { buildProjectWithAnimation, IDS } from './domain/testProject';
 
@@ -45,7 +46,7 @@ function setup() {
       { id: id(23), kind: 'prop', slot: 'receiver', propSlot: 'parcel', syncId: 'handoff', requires: [id(20), id(21)] },
       { id: id(24), kind: 'dialogue', slot: 'receiver', text: 'Thanks!', syncId: 'handoff', durationMs: 300 },
       { id: id(25), kind: 'sound', slot: 'receiver', assetId: wav, syncId: 'handoff', durationMs: 200 },
-      { id: id(26), kind: 'effect', slot: 'receiver', style: 'flash', radius: 18, count: 3, syncId: 'handoff', durationMs: 250 },
+      { id: id(26), kind: 'effect', slot: 'receiver', style: 'flash', radius: 18, count: 3, syncId: 'handoff', offsetMs: 83, durationMs: 250 },
     ],
   });
   const registered = saveActionRecipe(project, { name: 'Handoff', steps: [], ensemble });
@@ -79,6 +80,14 @@ it('rebinds the receiver, keeps sibling steps when a face is missing, and moves 
   expect(synced.audioClips[0]!.startMs).toBe(500);
   expect(synced.dialogues[0]!.startMs).toBe(500);
   expect(synced.layers.find(row => row.id === prop)?.parentKeys?.find(row => row.parentLayerId === actors[1]!.layerId)?.timeMs).toBe(500);
+  const duplicated = new ShotService().duplicate(result.project, IDS.shot);
+  const copy = duplicated.shots[1]!;
+  const copyMarker = copy.timelineMarkers![0]!;
+  const copyMoved = followEffectCues(duplicated, setEffectMarker(duplicated, copy.id, { ...copyMarker, timeMs: 500 }).project);
+  expect(copyMoved.shots[1]?.dialogues[0]?.startMs).toBe(500);
+  expect(copyMoved.shots[1]?.layers.find(layer => layer.name === 'Parcel')?.parentKeys?.some(key => key.timeMs === 500)).toBe(true);
+  expect(copyMoved.shots[1]?.audioClips[0]?.startMs).toBe(500);
+  expect(copyMoved.shots[0]?.dialogues[0]?.startMs).toBe(250);
   const editor = new EditorProjectStore();
   editor.open('/tmp/ensemble.pandastage', registered);
   editor.editProject(() => result.project, 'Apply ensemble once');
@@ -98,6 +107,9 @@ it('extracts and packages a performed handoff without copying actor IDs, then bi
   const props = preview.ensemble.steps.filter(row => row.kind === 'prop');
   expect(props).toHaveLength(1);
   expect(preview.ensemble.markers).toHaveLength(1);
+  expect(preview.ensemble.steps.find(row => row.kind === 'effect')).toMatchObject({
+    slot: 'actor-2', offsetMs: 83, templateSlot: 'prop-1',
+  });
   expect(preview.ensemble.steps.map(row => row.kind)).toEqual(expect.arrayContaining(['action', 'dialogue', 'sound', 'effect', 'prop']));
   expect(preview.dependencies).toHaveLength(2);
   expect(JSON.stringify(performed)).toBe(before);

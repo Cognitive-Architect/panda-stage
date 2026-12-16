@@ -45,7 +45,7 @@ export function bindEffectCue(project: Project, shotId: string, input: Omit<Effe
   const parentKeys = new Set(cues.flatMap(cue => (cue.parentKeys ?? []).map(ref => `${ref.layerId}/${ref.timeMs}`)));
   const drivingEvent = driverEventId(shot, input.driver);
   const existingDriverEvents = new Set(cues.flatMap(cue => driverEventId(shot, cue.driver) ?? []));
-  if (input.layerIds.some(id => layerIds.has(id) || !shot.layers.some(row => row.id === id)) ||
+  if (input.anchorLayerId && !shot.layers.some(row => row.id === input.anchorLayerId) || input.layerIds.some(id => layerIds.has(id) || !shot.layers.some(row => row.id === id)) ||
     input.eventIds.some(id => eventIds.has(id) || !shot.timelineEvents.some(row => row.id === id)) ||
     input.audioClipIds.some(id => audioIds.has(id) || !shot.audioClips.some(row => row.id === id && row.role !== 'dialogue')) ||
     input.dialogueIds?.some(id => dialogueIds.has(id) || !shot.dialogues.some(row => row.id === id) ||
@@ -190,11 +190,11 @@ export function generateLinkedBurst(project: Project, input: { shotId: string; s
   if (!actor) throw new Error('找不到特效落点图层。');
   const request: RadialBurstInput = { count: input.count ?? 8, center: input.center ?? { x: actor.x, y: actor.y }, radius: input.radius,
     startAngleDeg: 0, maxRotationDeg: 52, startFrame, durationFrames: input.durationFrames, staggerFrames: 0, seed: input.seed, fadeOut: true };
-  return generateLinkedRadialBurst(project, input.shotId, input.sourceLayerId, request, input.driver, input.audioClipIds, input.style, input.shakeStrength);
+  return generateLinkedRadialBurst(project, input.shotId, input.sourceLayerId, request, input.driver, input.audioClipIds, input.style, input.shakeStrength, input.anchorLayerId);
 }
 
 export function generateLinkedRadialBurst(project: Project, shotId: string, sourceLayerId: string, request: RadialBurstInput,
-  driver: EffectDriver, audioClipIds: string[] = [], style: LinkedEffectKind = 'burst', shakeStrength = 0) {
+  driver: EffectDriver, audioClipIds: string[] = [], style: LinkedEffectKind = 'burst', shakeStrength = 0, anchorLayerId?: string) {
   const name = linkedEffectNames[style];
   const result = new LayerService().generateRadialBurst(project, shotId, sourceLayerId,
     style === 'flash' ? { ...request, count: 1, radius: 1, maxRotationDeg: 0, staggerFrames: 0, fadeOut: true } : request);
@@ -233,7 +233,7 @@ export function generateLinkedRadialBurst(project: Project, shotId: string, sour
   }
   const generated = findShot(next, shotId);
   const events = generated.timelineEvents.filter(row => ids.has(row.layerId));
-  const bound = bindEffectCue(next, shotId, { name, driver, sourceLayerId,
+  const bound = bindEffectCue(next, shotId, { name, driver, sourceLayerId, ...(anchorLayerId ? { anchorLayerId } : {}),
     layerIds: [...ids], eventIds: events.map(row => row.id), audioClipIds, ...(cameraKeyTimes ? { cameraKeyTimes } : {}) });
   return { ...bound, layers: generated.layers.filter(row => ids.has(row.id)) };
 }

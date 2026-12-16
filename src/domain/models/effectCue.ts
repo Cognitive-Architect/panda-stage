@@ -20,6 +20,7 @@ export const EffectCueSchema = z.strictObject({
   driver: EffectDriverSchema,
   lastDriverMs: ms,
   sourceLayerId: IdSchema.optional(),
+  anchorLayerId: IdSchema.optional(),
   layerIds: z.array(IdSchema).max(128),
   eventIds: z.array(IdSchema).max(2048),
   audioClipIds: z.array(IdSchema).max(128),

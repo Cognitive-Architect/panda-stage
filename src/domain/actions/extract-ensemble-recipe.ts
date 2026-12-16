@@ -50,7 +50,7 @@ export function planEnsembleExtraction(project: Project, input: ExtractEnsembleI
   const cues = (shot.effectCues ?? []).flatMap(cue => {
     const clock = effectDriverTime(shot, cue.driver);
     if (clock === undefined || !within(clock)) return [];
-    const related = actors.some(layer => cue.sourceLayerId === layer.id || cue.eventIds.some(id =>
+    const related = actors.some(layer => cue.sourceLayerId === layer.id || cue.anchorLayerId === layer.id || cue.eventIds.some(id =>
       shot.timelineEvents.some(event => event.id === id && event.layerId === layer.id))) ||
       (cue.dialogueIds ?? []).some(id => shot.dialogues.some(line => line.id === id && !!line.speakerLayerId && actorSlot.has(line.speakerLayerId))) ||
       cue.audioClipIds.some(id => input.audioClipIds?.includes(id)) ||
@@ -153,14 +153,22 @@ export function planEnsembleExtraction(project: Project, input: ExtractEnsembleI
     const assetId = effect?.source.kind === 'asset' ? effect.source.assetId : undefined;
     if (!assetId) { warnings.push(`${cue.cue.name}：特效不是可携带的位图模板，未自动提取。`); continue; }
     const templateSlot = cue.cue.sourceLayerId ? propSlot.get(cue.cue.sourceLayerId) : undefined;
-    const actor = cue.cue.sourceLayerId && actorSlot.get(cue.cue.sourceLayerId) || actorSlot.get(actors[0]!.id)!;
+    const anchor = cue.cue.anchorLayerId ?? cue.cue.sourceLayerId;
+    const actor = (anchor && actorSlot.get(anchor)) || (actors.length === 1 ? actorSlot.get(actors[0]!.id) : undefined);
+    if (!actor) { warnings.push(`${cue.cue.name}：无法确认原落点演员，未替换为其他演员。`); continue; }
     const style = cue.cue.name.includes('闪') ? 'flash' : cue.cue.name.includes('速度线') ? 'speed-lines' : 'burst';
     const moves = shot.timelineEvents.filter(row => cue.cue.eventIds.includes(row.id) && row.type === 'move');
     const radius = moves.reduce((max, row) => row.type === 'move' ? Math.max(max, Math.hypot(row.to.x - row.from.x, row.to.y - row.from.y)) : max, 1);
-    const dur = shot.timelineEvents.filter(row => cue.cue.eventIds.includes(row.id)).reduce((max, row) => Math.max(max, row.endMs - cue.clock), 42);
+    const effectEvents = shot.timelineEvents.filter(row => cue.cue.eventIds.includes(row.id));
+    const onsets = effectEvents.filter(row => row.type === 'visibility' && row.visible).map(row => row.startMs);
+    const onset = Math.min(...(onsets.length ? onsets : effectEvents.map(row => row.startMs)));
+    if (!Number.isFinite(onset) || !within(onset) || onset >= input.endMs) {
+      warnings.push(`${cue.cue.name}：特效起点不在提取区间内，未静默移到标记帧。`); continue;
+    }
+    const dur = effectEvents.reduce((max, row) => Math.max(max, row.endMs - onset), 42);
     templateAssets.add(assetId);
-    captured.push({ ...timeArgs(actor, cue.clock, cue), kind: 'effect', style, radius: Math.min(radius, 2048),
-      count: Math.max(1, Math.min(32, cue.cue.layerIds.length)), durationMs: Math.min(dur, input.endMs - cue.clock), templateSlot, templateAssetId: assetId });
+    captured.push({ ...timeArgs(actor, onset, cue), kind: 'effect', style, radius: Math.min(radius, 2048),
+      count: Math.max(1, Math.min(32, cue.cue.layerIds.length)), durationMs: Math.min(dur, input.endMs - onset), templateSlot, templateAssetId: assetId });
     if (cue.cue.cameraKeyTimes?.length) warnings.push(`${cue.cue.name}：独立运镜键留在来源工程，可在目标配方增加运镜步骤。`);
   }
   if (captured.length > 48) warnings.push('选段超出配方步骤上限，只保留最早的 48 步；可分段另提取。');

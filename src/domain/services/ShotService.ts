@@ -412,6 +412,12 @@ function cloneShotContent(
       return [{ ...cue, id: instanceId('effect', cue.id), driver: { ...cue.driver, id },
         layerIds: remap(cue.layerIds, layerIds), eventIds: remap(cue.eventIds, eventIds), audioClipIds: remap(cue.audioClipIds, audioClipIds),
         ...(cue.sourceLayerId ? { sourceLayerId: layerIds.get(cue.sourceLayerId) } : {}),
+        ...(cue.anchorLayerId ? { anchorLayerId: layerIds.get(cue.anchorLayerId) } : {}),
+        ...(cue.dialogueIds ? { dialogueIds: remap(cue.dialogueIds, dialogueIds) } : {}),
+        ...(cue.parentKeys ? { parentKeys: cue.parentKeys.flatMap(ref => {
+          const layerId = layerIds.get(ref.layerId);
+          return layerId ? [{ ...ref, layerId }] : [];
+        }) } : {}),
       }];
     }) } : {}),
     timelineEvents: content.timelineEvents.map(cloneEvent),
