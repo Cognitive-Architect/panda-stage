@@ -1,10 +1,17 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../shared/export-output-profile';
 import type { SeriesDeliveryAction } from '../../shared/series-delivery-api';
 
-type Offer = { id: string; name: string; presentations?: { id: string; name: string; width: number; height: number }[] };
-type Source = { root: string; projectId: string; name: string; updatedAt: string; sequences: Offer[] };
-type Target = { root: Source; sequenceId: string; landscapeId: string; portraitId: string; portraitProfile?: string; landscapeProfile?: string };
+import type { SeriesDeliveryResultRow, SeriesDeliverySourceInfo } from '../../shared/series-delivery-response';
+
+type Target = { root: SeriesDeliverySourceInfo; sequenceId: string; landscapeId: string; portraitId: string;
+  portraitProfile?: string; landscapeProfile?: string; selectedRange?: boolean };
+function makeTarget(root: SeriesDeliverySourceInfo, sequenceId: string): Target {
+  const sequence = root.sequences.find(row => row.id === sequenceId);
+  return { root, sequenceId, landscapeId: crypto.randomUUID(), portraitId: crypto.randomUUID(),
+    landscapeProfile: sequence?.presentations?.find(row => row.width > row.height)?.id,
+    portraitProfile: sequence?.presentations?.find(row => row.height > row.width)?.id };
+}
 const starter = (paths: string[]) => paths.join('\n');
 
 export function SeriesDeliveryPanel({ roots = [] }: { roots?: string[] }) {
@@ -16,7 +23,7 @@ export function SeriesDeliveryPanel({ roots = [] }: { roots?: string[] }) {
   const [fps, setFps] = useState<24 | 25 | 30 | 50 | 60>(24);
   const [format, setFormat] = useState<'mp4' | 'webm'>('mp4');
   const [startPaused, setPaused] = useState(false);
-  const [results, setResults] = useState<Record<string, unknown>[]>([]);
+  const [results, setResults] = useState<SeriesDeliveryResultRow[]>([]);
   const [busy, setBusy] = useState(false);
   const [issue, setIssue] = useState('');
   const [previewed, setPreviewed] = useState(false);
@@ -24,6 +31,10 @@ export function SeriesDeliveryPanel({ roots = [] }: { roots?: string[] }) {
   const [nextPath, setNextPath] = useState('');
   const [retryMode, setRetryMode] = useState<'frozen' | 'reprepare'>('frozen');
   const [expectedSavedAt, setExpectedSavedAt] = useState('');
+  const retargetAttempt = useRef<{ key: string; operationId: string } | null>(null);
+  function changePaths(next: string) {
+    setPaths(next); setTargets([]); setResults([]); setPreviewed(false);
+  }
   async function run(action: SeriesDeliveryAction) {
     const response = await window.pandaStage.exportPreparation.seriesDelivery(action);
     if (!response.ok) throw new Error(response.message);
@@ -38,7 +49,7 @@ export function SeriesDeliveryPanel({ roots = [] }: { roots?: string[] }) {
   function targetFor(kind: 'preview' | 'submit'): SeriesDeliveryAction {
     return { kind, batch: { batchId, directory, pattern, startPaused, sources: targets.map(target => ({
       projectRoot: target.root.root, projectId: target.root.projectId, expectedUpdatedAt: target.root.updatedAt,
-      sequenceId: target.sequenceId || undefined,
+      sequenceId: target.sequenceId || undefined, selectedRange: target.selectedRange || undefined,
       presets: [
         { id: target.landscapeId, label: '横版', format, profileId: target.landscapeProfile,
           output: { ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width: 1920, height: 1080, fit: 'fit', fps } },
@@ -50,29 +61,40 @@ export function SeriesDeliveryPanel({ roots = [] }: { roots?: string[] }) {
   return <details>
     <summary>跨工程批量交付横版和竖版</summary>
     <fieldset disabled={busy}>
-      <label>已保存工程路径，每行一个<textarea value={paths} rows={3} onChange={event => { setPaths(event.target.value); setPreviewed(false); }} /></label>
-      {roots.length > 0 && <button type="button" onClick={() => { setPaths(starter(roots)); setPreviewed(false); }}>载入本批分集</button>}
+      <label>已保存工程路径，每行一个<textarea value={paths} rows={3} onChange={event => { changePaths(event.target.value); }} /></label>
+      {roots.length > 0 && <button type="button" onClick={() => { changePaths(starter(roots)); }}>载入本批分集</button>}
       <button type="button" disabled={!paths.trim()} onClick={() => void operate(async () => {
         const loaded: Target[] = [];
         for (const root of [...new Set(paths.split('\n').map(line => line.trim()).filter(Boolean))].slice(0, 30)) {
-          const model = await run({ kind: 'list-source', root }) as unknown as Source;
-          const sequence = model.sequences[0];
-          loaded.push({ root: model, sequenceId: sequence?.id ?? '', landscapeId: crypto.randomUUID(), portraitId: crypto.randomUUID(),
-            landscapeProfile: sequence?.presentations?.find(row => row.width > row.height)?.id,
-            portraitProfile: sequence?.presentations?.find(row => row.height > row.width)?.id });
+          const model = await run({ kind: 'list-source', root });
+          if (!('sequences' in model)) throw new Error('没有收到工程与剪法清单。');
+          if (!loaded.some(target => target.root.projectId === model.projectId))
+            loaded.push(makeTarget(model, model.sequences[0]?.id ?? ''));
         }
         setTargets(loaded); setPreviewed(false);
       })}>读取已保存工程与序列</button>
       {targets.map((target, index) => {
-        const options = target.root.sequences;
-        const profileOptions = options.find(row => row.id === target.sequenceId)?.presentations ?? [];
+        const used = new Set(targets.filter(item => item !== target && item.root.projectId === target.root.projectId).map(item => item.sequenceId));
+        const options = target.root.sequences.filter(row => !used.has(row.id));
+        const selected = options.find(row => row.id === target.sequenceId);
+        const profileOptions = selected?.presentations ?? [];
+        const alternative = options.find(row => row.id !== target.sequenceId);
+        const canAdd = !!alternative || !!target.sequenceId && !used.has('');
         const patch = (change: Partial<Target>) => { setTargets(targets.map((row, i) => i === index ? { ...row, ...change } : row)); setPreviewed(false); };
-        return <fieldset key={target.root.root}><legend>{target.root.name}</legend>
+        return <fieldset key={target.landscapeId}><legend>{target.root.name}</legend>
           <label>交付剪法<select value={target.sequenceId} onChange={event => patch({
-            sequenceId: event.target.value, portraitProfile: undefined, landscapeProfile: undefined,
-          })}><option value="">原镜头顺序</option>
+            sequenceId: event.target.value, portraitProfile: undefined, landscapeProfile: undefined, selectedRange: false,
+          })}>{!used.has('') && <option value="">原镜头顺序</option>}
             {options.map(seq => <option key={seq.id} value={seq.id}>{seq.name}</option>)}
           </select></label>
+          {selected?.selectedRange && <label><input type="checkbox" checked={target.selectedRange ?? false}
+            onChange={event => patch({ selectedRange: event.target.checked })} />只交付保存的选区（{selected.selectedRange.startMs / 1000}–{selected.selectedRange.endMs / 1000} 秒）</label>}
+          {canAdd && <button type="button" disabled={targets.length >= 30} onClick={() => {
+            setTargets([...targets, makeTarget(target.root, alternative?.id ?? '')]); setPreviewed(false);
+          }}>再交付本工程另一剪法</button>}
+          {used.size > 0 && <button type="button" onClick={() => {
+            setTargets(targets.filter(row => row !== target)); setPreviewed(false);
+          }}>移除这份剪法</button>}
           {([['landscapeProfile', '横版规格'], ['portraitProfile', '竖版规格']] as const).map(([key, label]) =>
             <label key={key}>{label}<select value={target[key] ?? ''} onChange={event => patch({ [key]: event.target.value || undefined })}>
               <option value="">默认画幅和取景</option>
@@ -88,28 +110,36 @@ export function SeriesDeliveryPanel({ roots = [] }: { roots?: string[] }) {
         {[24, 25, 30, 50, 60].map(option => <option key={option} value={option}>{option}</option>)}</select></label>
       <label><input type="checkbox" checked={startPaused} onChange={event => { setPaused(event.target.checked); setPreviewed(false); }} />入队后先暂停</label>
       <button type="button" disabled={!directory || !targets.length} onClick={() => void operate(async () => {
-        const { results: list } = await run(targetFor('preview'));
-        setResults(list as Record<string, unknown>[]); setPreviewed(true);
+        const value = await run(targetFor('preview'));
+        if (!('batchId' in value) || !('results' in value)) throw new Error('没有收到交付预览。');
+        setResults(value.results); setPreviewed(true);
       })}>预览输出路径和冲突</button>
       <button type="button" disabled={!previewed} onClick={() => void operate(async () => {
-        const { results: list } = await run(targetFor('submit'));
-        setResults(list as Record<string, unknown>[]);
+        const value = await run(targetFor('submit'));
+        if (!('batchId' in value) || !('results' in value)) throw new Error('没有收到交付回执。');
+        setResults(value.results);
       })}>冻结并提交</button>
       <label>交付批次 ID<input value={batchId} onChange={event => { setBatchId(event.target.value); setPreviewed(false); }} /></label>
       <button type="button" onClick={() => void operate(async () => {
-        const { items } = await run({ kind: 'status', batchId });
-        setResults(items as Record<string, unknown>[]);
+        const value = await run({ kind: 'status', batchId });
+        if (!('items' in value)) throw new Error('没有收到队列状态。');
+        setResults(value.items);
       })}>查看批次</button>
     </fieldset>
-    {!!results.length && <ol>{results.map((row, index) => <li key={String(row.jobId ?? index)}>
-      {String(row.projectName ?? '')} · {String(row.outputPath ?? '')} · {String(row.state ?? ((row.queue as { state?: string })?.state) ?? '')}
-      {row.conflict ? ' · 目标已存在，不覆盖' : ''}{row.reason ? ` · ${String(row.reason)}` : ''}
-      {row.error ? ` · ${String(row.error)}` : ''}
-      {['attention', 'failed', 'paused'].includes(String(row.state)) && <button type="button" onClick={() => {
-        setRetargetJob(String(row.jobId)); setNextPath(''); setRetryMode('frozen');
-        setExpectedSavedAt(String((row.series as { sourceUpdatedAt?: string } | undefined)?.sourceUpdatedAt ?? ''));
-      }}>仅给这份换目标</button>}
-    </li>)}</ol>}
+    {!!results.length && <ol>{results.map(row => {
+      const queue = 'queue' in row ? row.queue : undefined;
+      const receipt = 'state' in row ? row : queue && 'state' in queue ? queue : undefined;
+      const error = 'error' in row ? row.error : undefined;
+      return <li key={row.jobId}>
+        {'projectName' in row && row.projectName} · {'outputPath' in row && row.outputPath} · {receipt?.state ?? ''}
+        {'conflict' in row && row.conflict ? ' · 目标已存在，不覆盖' : ''}{receipt?.reason ? ` · ${receipt.reason}` : ''}
+        {error ? ` · ${error}` : ''}
+        {receipt?.series && ['attention', 'failed', 'paused'].includes(receipt.state) && <button type="button" onClick={() => {
+          setRetargetJob(receipt.jobId); setNextPath(''); setRetryMode('frozen');
+          setExpectedSavedAt(receipt.series?.sourceUpdatedAt ?? '');
+        }}>仅给这份换目标</button>}
+      </li>;
+    })}</ol>}
     {retargetJob && <fieldset disabled={busy}>
       <legend>更换这一份的输出目标</legend>
       <label>新路径<input value={nextPath} onChange={event => setNextPath(event.target.value)} /></label>
@@ -117,10 +147,20 @@ export function SeriesDeliveryPanel({ roots = [] }: { roots?: string[] }) {
         <option value="frozen">沿用冻结稿</option><option value="reprepare">重新准备我指定的保存版本</option></select></label>
       {retryMode === 'reprepare' && <label>已保存版本<input value={expectedSavedAt} onChange={event => setExpectedSavedAt(event.target.value)} /></label>}
       <button type="button" disabled={!nextPath.trim() || retryMode === 'reprepare' && !expectedSavedAt} onClick={() => void operate(async () => {
-        const row = await run({ kind: 'retarget', request: { jobId: retargetJob, operationId: crypto.randomUUID(), outputPath: nextPath,
-          mode: retryMode, expectedSavedAt: retryMode === 'reprepare' ? expectedSavedAt : undefined } });
+        const request = { jobId: retargetJob, outputPath: nextPath.trim(),
+          mode: retryMode, expectedSavedAt: retryMode === 'reprepare' ? expectedSavedAt : undefined };
+        const key = JSON.stringify(request);
+        if (retargetAttempt.current?.key !== key) retargetAttempt.current = { key, operationId: crypto.randomUUID() };
+        const attempt = retargetAttempt.current;
+        const row = await run({ kind: 'retarget', request: { ...request, operationId: attempt.operationId } });
+        if (!('state' in row) || row.jobId !== retargetJob) throw new Error('没有收到这份任务的换目标回执。');
         setResults(results.map(item => item.jobId === retargetJob ? row : item));
-        setRetargetJob('');
+        const log = row.retargets?.find(item => item.operationId === attempt.operationId);
+        if (log?.state === 'applied') { setRetargetJob(''); retargetAttempt.current = null; }
+        else if (log?.state === 'failed') {
+          retargetAttempt.current = null;
+          throw new Error(log.message ?? '换目标失败，没有覆盖原文件。');
+        } else throw new Error('换目标仍在结算，再次确认会查询同一次操作。');
       })}>确认安全目标并重试</button>
       <button type="button" onClick={() => setRetargetJob('')}>取消</button>
     </fieldset>}

@@ -42,6 +42,7 @@ export function EditorialOtioPanel({ snapshot, sequenceId }: { snapshot: EditorP
         projectRoot: snapshot.projectRoot, projectId: snapshot.project.id, expectedSavedAt: snapshot.project.updatedAt,
         sequenceId, occurrenceId: bakeOccurrence, outputPath: bakePath, output: DEFAULT_EXPORT_OUTPUT_CONFIGURATION });
       if (!response.ok) throw new Error(response.message);
+      if (!('originalOccurrenceId' in response.value)) throw new Error('没有收到单段烘焙回执。');
       setIssue(`已请求单段烘焙，请到队列查看状态。完成后导入这份 MP4，再绑定到原引用。任务 ${String(response.value.jobId)}`);
     } catch (error) { setIssue(error instanceof Error ? error.message : String(error)); }
     finally { setBusy(false); }

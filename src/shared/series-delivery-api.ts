@@ -47,8 +47,3 @@ export const SeriesDeliveryActionSchema = z.discriminatedUnion('kind', [
     expectedSavedAt: z.string(), sequenceId: Id, occurrenceId: Id, outputPath: Path, output: ExportOutputConfigurationSchema }),
 ]);
 export type SeriesDeliveryAction = z.infer<typeof SeriesDeliveryActionSchema>;
-
-export const SeriesDeliveryResponseSchema = z.discriminatedUnion('ok', [
-  z.strictObject({ ok: z.literal(true), value: z.record(z.string(), z.unknown()) }),
-  z.strictObject({ ok: z.literal(false), message: z.string() }),
-]);

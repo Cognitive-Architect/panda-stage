@@ -20,6 +20,7 @@ import { SeriesProductionService } from '../../src/main/services/SeriesProductio
 import { saveEditorialSequence } from '../../src/domain/services/EditorialSequenceService';
 import type { TrackedProjectSnapshot } from '../../src/main/services/ExportPreparationService';
 import type { QueueSubmission } from '../../src/shared/export-queue';
+import { SeriesDeliveryResponseSchema } from '../../src/shared/series-delivery-response';
 import { resolveExportScope } from '../../src/shared/export-types';
 
 function script(index: number, partial = false, revised = false) {
@@ -152,8 +153,10 @@ it('creates five real projects, durably retains an incomplete third, and resumes
         })),
       };
       const preview = await delivery.command({ kind: 'preview', batch });
+      expect(SeriesDeliveryResponseSchema.safeParse({ ok: true, value: preview }).success).toBe(true);
       expect(preview).toMatchObject({ results: Array.from({ length: 10 }, () => expect.objectContaining({ conflict: false, durationMs: 3000 })) });
-      await delivery.command({ kind: 'submit', batch });
+      const submitted = await delivery.command({ kind: 'submit', batch });
+      expect(SeriesDeliveryResponseSchema.safeParse({ ok: true, value: submitted }).success).toBe(true);
       const get = async () => QueuePageSchema.parse(await delivery.command({ kind: 'status', batchId: deliveryBatchId }));
       await vi.waitFor(async () => expect((await get()).counts).toEqual({ paused: 10 }), { timeout: 4000 });
       const page = await get();

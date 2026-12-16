@@ -1,4 +1,5 @@
-import { SeriesDeliveryActionSchema, SeriesDeliveryResponseSchema } from '../../series-delivery-api';
+import { SeriesDeliveryActionSchema } from '../../series-delivery-api';
+import { SeriesDeliveryResponseSchema } from '../../series-delivery-response';
 import { ExportResourceRequestSchema, ExportResourceResponseSchema } from '../../export-resources';
 import { QueueControlSchema, QueueResponseSchema } from '../../export-queue';
 import { IPC_CHANNELS } from '../channels';
