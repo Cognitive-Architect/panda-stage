@@ -1,3 +1,9 @@
+import { isTemporalLayerEffect } from '../layer-effect-stack';
+import { sampleTemporalLayerEffects } from '../temporal-layer-effects';
+import { layerPoseMatrix } from '../layer-parent-space';
+import { invertAffineMatrix, multiplyAffineMatrices, type AffineMatrix2D } from '../../shared/affine-matrix';
+import type { EvaluatedLayerEffect } from '../models/layerEffectStack';
+import type { LayerVisualEffects } from '../models/layerVisualEffects';
 import { applyParticleTextures, particleTextures, sampleAttachedParticles } from '../particle-attachment';
 import type { Shot } from '../models/shot';
 import { sampleParticleEmitter, type ParticleBatch } from '../particle-emitter';
@@ -67,7 +73,6 @@ import {
   vectorSkinClipDeltas,
   type CharacterVectorSkinFallbackCode,
 } from '../character-vector-skin';
-import { multiplyAffineMatrices } from '../../shared/affine-matrix';
 import {
   characterPartInstanceAlignment, characterPartInstanceBase, characterPartInstanceSourceBounds,
   resolveCharacterPartInstanceBaseSource, withCharacterPartInstanceAdjustment,
@@ -309,7 +314,17 @@ export interface LayerVisualResources {
   fallback: VisualResourceReference[];
 }
 
+export interface LayerHistoryVisual {
+  id: string;
+  sourceMs: number;
+  matrix: AffineMatrix2D;
+  opacity: number;
+  visual: LayerVisualParts;
+  prefix: readonly EvaluatedLayerEffect[];
+  legacy?: LayerVisualEffects;
+}
 export interface LayerVisualParts {
+  history?: readonly LayerHistoryVisual[];
   ownerLayerId: string;
   kind: LayerVisualKind;
   ownerTransform: VisualOwnerTransform;
@@ -1657,7 +1672,7 @@ function compositionPartSourceMatrix(part: LayerVisualPart) {
 }
 
 function resolveCompositionLayer(project: Project, layer: Layer, evaluated: EvaluatedLayer, compositionId: string, timeMs: number,
-  unavailable: ((id: string) => boolean) | undefined, options?: { collectCandidates?: boolean; quantizeComposition?: boolean }): LayerVisualParts {
+  unavailable: ((id: string) => boolean) | undefined, options?: LayerVisualOptions): LayerVisualParts {
   const definition = project.compositions?.find(item => item.id === compositionId);
   if (!definition) throw new Error('找不到合成定义。');
   const { content } = effectiveCompositionContent(project, definition, layer);
@@ -1674,6 +1689,7 @@ function resolveCompositionLayer(project: Project, layer: Layer, evaluated: Eval
   const clocked = new Map(nestedTime?.layers.map(item => [item.id, item]));
   const nestedIds = new Set(content.layers.flatMap(item => item.source.kind === 'composition' ? [item.id] : []));
   const parts: LayerVisualPart[] = [];
+  const history: LayerHistoryVisual[] = [];
   const resources: LayerVisualResources = { required: [], candidates: [], fallback: [] };
   const origin = groupAffine(-definition.width / 2, -definition.height / 2, 1, 1, 0);
   const evaluatedChildren = frame?.layers.map(child => nestedIds.has(child.id) ? clocked.get(child.id) ?? child : child) ?? [];
@@ -1700,6 +1716,9 @@ function resolveCompositionLayer(project: Project, layer: Layer, evaluated: Eval
     const direct = groupAffine(x, y, flipX ? -scaleX : scaleX, scaleY, rotationDeg);
     const position = composeAffine(origin, child.parentSpace ? composeAffine(child.parentSpace, direct) : direct);
     for (const key of ['required', 'candidates', 'fallback'] as const) resources[key].push(...inner.resources[key]);
+    if (!mask) for (const ghost of inner.history ?? []) history.push({ ...ghost,
+      id: `${child.id}:${ghost.id}`, matrix: multiplyAffineMatrices(position, ghost.matrix), opacity: child.opacity * ghost.opacity,
+    });
     for (const part of inner.parts) {
       if (part.visible === false || part.opacity === 0) continue;
       if (part.bitmapSkin) throw new Error('此合成含暂不支持嵌套的网格蒙皮。');
@@ -1726,17 +1745,48 @@ function resolveCompositionLayer(project: Project, layer: Layer, evaluated: Eval
   const crop = definition.crop ?? { x: 0, y: 0, width: definition.width, height: definition.height };
   const bounds = { ...crop, x: crop.x - definition.width / 2, y: crop.y - definition.height / 2 };
   return { ...baseResult(evaluated, 'composition', null, parts, null, resources),
-    combinedLocalBounds: bounds, compositionCrop: bounds, ...(maskIssues.length ? { compositionMaskIssues: maskIssues } : {}), compositionSize: { width: definition.width, height: definition.height },
+    ...(history.length ? { history } : {}), combinedLocalBounds: bounds, compositionCrop: bounds, ...(maskIssues.length ? { compositionMaskIssues: maskIssues } : {}), compositionSize: { width: definition.width, height: definition.height },
   };
 }
 
+type LayerVisualOptions = { collectCandidates?: boolean; quantizeComposition?: boolean; omitTemporalEffects?: boolean };
+
 export function resolveLayerVisualParts(
+  project: Project, shot: { layers: readonly Layer[] }, evaluated: EvaluatedLayer, timeMs = 0,
+  unavailable?: (assetId: string) => boolean, options?: LayerVisualOptions,
+): LayerVisualParts {
+  const visual = resolveLayerVisualPartsBase(project, shot, evaluated, timeMs, unavailable, options);
+  if (options?.omitTemporalEffects || !evaluated.effectStack?.some(effect => isTemporalLayerEffect(effect.settings)) ||
+      !('durationMs' in shot) || !('timelineEvents' in shot)) return visual;
+  const layer = shot.layers.find(row => row.id === evaluated.id);
+  if (!layer) return visual;
+  const world = (pose: EvaluatedLayer, rendered: LayerVisualParts) => {
+    const local = layerPoseMatrix({ ...pose, ...rendered.ownerTransform });
+    return pose.parentSpace ? multiplyAffineMatrices(pose.parentSpace, local) : local;
+  };
+  const inverse = invertAffineMatrix(world(evaluated, visual));
+  if (!inverse) return visual;
+  const resources: LayerVisualResources = { required: [...visual.resources.required],
+    candidates: [...visual.resources.candidates], fallback: [...visual.resources.fallback] };
+  const history = sampleTemporalLayerEffects(project, shot as Shot, layer, evaluated, timeMs).flatMap(sample => {
+    const historic = resolveLayerVisualPartsBase(project, shot, sample.layer, sample.sourceMs, unavailable,
+      { ...options, omitTemporalEffects: true });
+    if (!historic.parts.length) return [];
+    for (const key of ['required', 'candidates', 'fallback'] as const) resources[key].push(...historic.resources[key]);
+    return [{ id: sample.id, matrix: multiplyAffineMatrices(inverse, world(sample.layer, historic)),
+      sourceMs: sample.sourceMs, opacity: Math.min(1, sample.opacity / Math.max(1e-6, evaluated.opacity)), visual: historic,
+      prefix: sample.prefix, legacy: sample.layer.visualEffects }];
+  });
+  return history.length ? { ...visual, history: [...history, ...(visual.history ?? [])], resources } : visual;
+}
+
+function resolveLayerVisualPartsBase(
   project: Project,
   shot: { layers: readonly Layer[] },
   evaluated: EvaluatedLayer,
   timeMs = 0,
   isImageUnavailable?: (assetId: string) => boolean,
-  options?: { collectCandidates?: boolean; quantizeComposition?: boolean },
+  options?: LayerVisualOptions,
 ): LayerVisualParts {
   const layer = shot.layers.find((candidate) => candidate.id === evaluated.id);
   if (!layer) {
@@ -1753,7 +1803,7 @@ export function resolveLayerVisualParts(
       ...resolveCharacterActionRenderTransform(evaluated),
       characterAction: undefined,
     };
-    return resolveLayerVisualParts(
+    return resolveLayerVisualPartsBase(
       project,
       { layers: shot.layers.map((candidate) => candidate.id === layer.id ? actionLayer : candidate) },
       actionEvaluated,

@@ -3613,6 +3613,7 @@ export function CanvasStage({
                                  : null
                              }
                             effectStack={stageLayer.evaluated.effectStack}
+                            historyAssets={snapshot?.project.assets}
                             effects={activeEffects?.layerId === layer.id ? activeEffects.effects : layer.visualEffects}
                             pinWarp={pinWarp}
                             pinWarpEditing={pinWarpEditing}

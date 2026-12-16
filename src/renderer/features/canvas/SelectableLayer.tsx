@@ -1,3 +1,5 @@
+import { StageHistoryImages } from '../../stage/StageRenderer';
+import { buildStageHistoryGroups, type RenderModelAsset } from '../../../shared/stage/render-model';
 import type { EvaluatedLayerEffect } from '../../../domain/models/layerEffectStack';
 import { ParticleSprites } from '../../stage/ParticleSprites';
 import { wrapCompositionPartClips } from '../../stage/coverageMaskClip';
@@ -105,6 +107,7 @@ export interface SelectableLayerProps {
   characterMotion?: CharacterMotionCanvas;
   effects?: LayerVisualEffects;
   effectStack?: readonly EvaluatedLayerEffect[];
+  historyAssets?: readonly RenderModelAsset[];
   characterView?: CharacterView | null;
   selectedCharacterNodeId?: CharacterNodeId | null;
   /** Compatibility primary image for ordinary/legacy callers. */
@@ -252,6 +255,7 @@ export function SelectableLayer({
   characterMotion,
   effects,
   effectStack,
+  historyAssets,
   characterView,
   selectedCharacterNodeId,
   image,
@@ -849,6 +853,8 @@ export function SelectableLayer({
       x={render.x}
       y={render.y}
       >
+        {!visual?.compositionCrop && visual?.history?.length && historyAssets && images
+          ? <StageHistoryImages groups={buildStageHistoryGroups({ assets: historyAssets }, visual)} images={images} /> : null}
         {layer.source.kind === 'control' ? (
           <Group name="canvas-control-marker">
             <Rect x={-36} y={-36} width={72} height={72} fill="transparent" />
@@ -862,6 +868,8 @@ export function SelectableLayer({
             <Group clipX={visual.compositionCrop.x} clipY={visual.compositionCrop.y}
               clipWidth={visual.compositionCrop.width} clipHeight={visual.compositionCrop.height}>
               <Rect {...visual.compositionCrop} fill="transparent" />
+              {visual.history?.length && historyAssets && images
+                ? <StageHistoryImages groups={buildStageHistoryGroups({ assets: historyAssets }, visual)} images={images} /> : null}
               {visiblePartImages.map(entry => wrapCompositionPartClips(renderMotionPart(entry), entry.part.compositionClips, entry.part.partId))}
             </Group>
           </Group>

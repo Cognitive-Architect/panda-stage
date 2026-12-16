@@ -10,6 +10,7 @@ import type { LayerVisualEffects } from '../../domain/models/layerVisualEffects'
 import type { StageRenderPart, StageRenderResource } from '../../shared/stage/render-model';
 
 export interface StageCompositeCacheSignatureInput {
+  historical?: unknown;
   ownerLayerId: string;
   composite: boolean;
   complete: boolean;
@@ -107,6 +108,7 @@ function pinWarpCacheInput(
 
 export function createStageCompositeCacheSignature({
   ownerLayerId,
+  historical,
   composite,
   complete,
   visualBounds,
@@ -118,6 +120,7 @@ export function createStageCompositeCacheSignature({
 }: StageCompositeCacheSignatureInput): string {
   return JSON.stringify({
     ownerLayerId,
+    ...(historical ? { historical } : {}),
     composite,
     complete,
     visualBounds,

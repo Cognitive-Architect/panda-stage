@@ -152,6 +152,7 @@ function nextSpatialPass(image: ImageData, settings: LayerEffectSettings, bounds
       }
       break;
     }
+    case 'afterimage': case 'trail': case 'motion-blur': return;
     case 'blend': {
       // Blend this pass into the incoming Layer image. The last blend also
       // chooses compositing against the real Stage below the completed Layer.

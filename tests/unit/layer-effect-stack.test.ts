@@ -19,7 +19,7 @@ it('keeps repeated effects, reorder/copy independence, private eased keys and th
     { kind: 'grade', hue: 40, saturation: 1.2, brightness: 1, contrast: 1 },
     { kind: 'glow', radius: 10, color: '#55aaff' },
   ] as const) current = editor.editProject(project => editLayerEffectStack(project, IDS.shot, [IDS.layerAsset], { kind: 'add', settings }));
-  const stack = (project: typeof current, id = IDS.layerAsset) =>
+  const stack = (project: typeof current, id: string = IDS.layerAsset) =>
     project.shots[0]!.layers.find(layer => layer.id === id)!.effectStack!;
   const [first, grade, second] = stack(current);
   const keyed = editor.editProject(project => editLayerEffectStack(project, IDS.shot, [IDS.layerAsset], {

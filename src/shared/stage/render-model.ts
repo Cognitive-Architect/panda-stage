@@ -1,3 +1,4 @@
+import type { LayerHistoryVisual } from '../../domain/selectors/visualParts';
 import {
   resolveLayerVisualParts,
   compareCameraDrawingLayers,
@@ -72,7 +73,14 @@ export interface StageRenderResource {
   readonly sourceUrl: string;
 }
 
+export interface StageHistoryGroup {
+  readonly sample: LayerHistoryVisual;
+  readonly parts: readonly StageRenderPart[];
+  readonly resources: readonly StageRenderResource[];
+}
+
 export interface StageRenderLayer extends EvaluatedLayer {
+  historyGroups?: readonly StageHistoryGroup[];
   asset: RenderModelAsset;
   sourceUrl: string;
   render: StageLayerRenderInstruction;
@@ -180,6 +188,32 @@ function localPartRender(
     zIndex: part.ownerZIndex,
     coverScale: null,
   };
+}
+
+export function buildStageHistoryGroups(
+  project: Pick<RenderModelProject, 'assets'>, visual: LayerVisualParts, assetUrls: StageAssetUrlMap = {},
+): StageHistoryGroup[] {
+  return (visual.history ?? []).map(sample => {
+    const owner = `${visual.ownerLayerId}:history:${sample.id}`;
+    const parts = sample.visual.parts.map((part): StageRenderPart => {
+      const asset = part.assetId ? project.assets.find(row => row.id === part.assetId) : undefined;
+      const id = `${owner}:${part.partId}`;
+      return { id, slot: part.slot, drawOrder: part.drawOrder,
+        asset: asset ?? { id: part.partId, kind: 'image', name: part.partId, relativePath: '', mimeType: 'image/png',
+          width: part.localRect.width, height: part.localRect.height },
+        sourceUrl: asset ? assetUrls[asset.id] ?? '' : '',
+        render: localPartRender(part, part.visible !== false),
+        flaGraphic: part.flaGraphic, bitmapSkin: part.bitmapSkin, compositionClips: part.compositionClips, particleBatch: part.particleBatch,
+      };
+    });
+    const ids = new Set(sample.visual.resources.required.map(row => row.assetId));
+    const resources = [...ids].flatMap(assetId => {
+      const asset = project.assets.find(row => row.id === assetId);
+      return asset && !parts.some(part => !part.flaGraphic && part.asset.id === assetId)
+        ? [{ id: `${owner}:resource:${assetId}`, asset, sourceUrl: assetUrls[assetId] ?? '' }] : [];
+    });
+    return { sample, parts, resources };
+  });
 }
 
 function isFormalCompositeProject(
@@ -427,6 +461,7 @@ function buildFormalStageRenderModel(
       render,
       parts,
       visual,
+      ...(visual.history?.length ? { historyGroups: buildStageHistoryGroups(project, visual, assetUrls) } : {}),
       ...(resources.length > 0 ? { resources } : {}),
     };
   });

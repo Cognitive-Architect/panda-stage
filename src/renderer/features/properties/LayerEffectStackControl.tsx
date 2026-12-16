@@ -10,12 +10,13 @@ import { Button } from '../../ui';
 
 const titles: Record<LayerEffectSettings['kind'], string> = {
   glow: '发光', outline: '描边', blur: '高斯模糊', feather: '羽化', silhouette: '剪影',
-  shadow: '阴影', 'directional-blur': '方向模糊', grade: '调色', ripple: '波纹', jitter: '抖动', distort: '扭曲', blend: '混合',
+  shadow: '阴影', 'directional-blur': '方向模糊', grade: '调色', ripple: '波纹', jitter: '抖动', distort: '扭曲', blend: '混合', afterimage: '实时残影', trail: '时间拖尾', 'motion-blur': '运动模糊',
 };
 const properties: Record<string, string> = {
   radius: '半径', color: '颜色', x: '水平', y: '垂直', strength: '强度', angle: '角度', hue: '色调',
   saturation: '饱和度', brightness: '亮度', contrast: '对比度', amplitude: '幅度', period: '周期',
-  phase: '相位', seed: '种子', mode: '混合模式', enabled: '启用',
+  phase: '相位', seed: '种子', mode: '混合模式', enabled: '启用', count: '样本数', tint: '着色',
+  offsetMs: '回采偏移（ms）', intervalMs: '采样间隔（ms）', decay: '衰减',
 };
 const modes = { normal: '正常', multiply: '正片叠底', screen: '滤色', overlay: '叠加', add: '相加' };
 
@@ -54,6 +55,7 @@ export function LayerEffectStackControl({ shotId, layer }: { shotId: string; lay
     </select></label>
     {stack.map((effect, index) => <details key={effect.id}>
       <summary>{index + 1}. {titles[effect.settings.kind]}{effect.enabled ? '' : '（禁用）'}{effect.keys?.length ? ` · ${effect.keys.length} 个键` : ''}</summary>
+      {'count' in effect.settings && <p>回采此效果前的画面，不把旧拖尾再次当作素材。预览与出片使用相同的采样。</p>}
       <label><input type="checkbox" checked={selected.includes(effect.id)} onChange={event =>
         setChecked(event.target.checked ? [...checked, effect.id] : checked.filter(id => id !== effect.id))} />选中此效果</label>
       <label><input type="checkbox" checked={effect.enabled} disabled={layer.locked}
@@ -70,9 +72,10 @@ export function LayerEffectStackControl({ shotId, layer }: { shotId: string; lay
         const update = (value: LayerEffectKey['value']) => setDrafts({ ...drafts, [key]: value });
         return <div className="layer-effect-property" key={key}>
           <label>{properties[property] ?? property}
-            {property === 'mode' ? <select value={String(current)} onChange={event => update(event.target.value as LayerEffectKey['value'])}>
+            {typeof current === 'boolean' ? <input type="checkbox" checked={current} onChange={event => update(event.target.checked)} />
+              : property === 'mode' ? <select value={String(current)} onChange={event => update(event.target.value as LayerEffectKey['value'])}>
               {Object.entries(modes).map(([mode, label]) => <option key={mode} value={mode}>{label}</option>)}</select>
-              : <input type={property === 'color' ? 'color' : 'number'} step={property === 'seed' ? 1 : 0.1}
+              : <input type={property === 'color' ? 'color' : 'number'} step={(property === 'seed' || property === 'count') ? 1 : 0.1}
                 value={String(current)} onChange={event => update(property === 'color' ? event.target.value : Number(event.target.value))} />}
           </label>
           <Button type="button" variant="secondary" disabled={layer.locked || current === base} onClick={() => {
@@ -82,7 +85,7 @@ export function LayerEffectStackControl({ shotId, layer }: { shotId: string; lay
           }}>应用基值</Button>
           <Button type="button" variant="secondary" disabled={layer.locked} onClick={() => run({
             kind: 'key.set', effectId: effect.id, key: { property, timeMs: currentTimeMs,
-              value: current, interpolation: typeof current === 'number' && property !== 'seed' ? interpolation : 'step' },
+              value: current, interpolation: typeof current === 'number' && property !== 'seed' && property !== 'count' ? interpolation : 'step' },
           })}>在播放头设键</Button>
         </div>;
       })}

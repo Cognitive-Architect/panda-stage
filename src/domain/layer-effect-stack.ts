@@ -14,7 +14,7 @@ export function evaluateLayerEffectStack(stack: readonly LayerEffectEntry[] | un
       const previous = upcoming < 0 ? keys.at(-1)! : keys[upcoming - 1]!;
       const next = upcoming > 0 ? keys[upcoming] : undefined;
       interpolated[property] = next && typeof previous.value === 'number' && typeof next.value === 'number'
-        && property !== 'seed'
+        && property !== 'seed' && property !== 'count'
         ? previous.value + (next.value - previous.value) * evaluateAnimationEase(
           (timeMs - previous.timeMs) / (next.timeMs - previous.timeMs), previous.interpolation, previous.curve)
         : previous.value;
@@ -29,4 +29,8 @@ export function effectEnabledAt(row: LayerEffectEntry, timeMs: number): boolean 
   const state = row.keys?.filter(key => key.property === 'enabled' && key.timeMs <= timeMs)
     .sort((a, b) => b.timeMs - a.timeMs)[0]?.value;
   return typeof state === 'boolean' ? state : row.enabled;
+}
+
+export function isTemporalLayerEffect(settings: LayerEffectSettings): settings is Extract<LayerEffectSettings, { kind: 'afterimage' | 'trail' | 'motion-blur' }> {
+  return settings.kind === 'afterimage' || settings.kind === 'trail' || settings.kind === 'motion-blur';
 }

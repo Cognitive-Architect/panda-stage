@@ -6,7 +6,7 @@ import { createRoot } from 'react-dom/client';
 import { flushSync } from 'react-dom';
 import { Group, Layer, Stage } from 'react-konva';
 import type Konva from 'konva';
-import { StagePartImages } from '../../src/renderer/stage/StageRenderer';
+import { StageHistoryImages, StagePartImages } from '../../src/renderer/stage/StageRenderer';
 import type { StageRenderPart } from '../../src/shared/stage/render-model';
 
 const output = document.querySelector('pre')!;
@@ -76,7 +76,31 @@ async function verify() {
   };
   const effects = { declared: renderEffectOrder(effectOrder), swapped: renderEffectOrder([effectOrder[2]!, effectOrder[1]!, effectOrder[0]!, ...effectOrder.slice(3)]),
     swapsBlends: renderEffectOrder([...effectOrder.slice(0, 3), ...effectOrder.slice(3).reverse()]) };
-  output.textContent = JSON.stringify({ ...alpha, effects, particles: { same: throughPlayback.encoded === throughSeek.encoded,
+  const historyVisual = { ownerLayerId: 'bottom', kind: 'ordinary-image' as const,
+    ownerTransform: { anchor: 'center' as const, x: 0, y: 0, scaleX: 1, scaleY: 1, flipX: false,
+      rotationDeg: 0, opacity: 1, visible: true, zIndex: 0 },
+    combinedLocalBounds: { x: 0, y: 0, width: 26, height: 24 }, headGroup: null,
+    parts: [], facePlacement: null, activeFace: null, resources: { required: [], candidates: [], fallback: [] },
+  };
+  const captureTrail = (sourceMs: number) => {
+    const history = sourceMs < 0 ? [] : [{
+      sample: { id: 'history', sourceMs, visual: historyVisual, opacity: 0.5, prefix: [
+        { id: 'tint', settings: { kind: 'silhouette' as const, color: '#1166ff' } },
+      ], matrix: { a: 1, b: 0, c: 0, d: 1, tx: sourceMs / 40, ty: 0 } },
+      parts: [parts[0]!], resources: [],
+    }];
+    flushSync(() => tree.render(<Stage width={48} height={27} ref={node => { stage = node; }}>
+      <Layer><StageHistoryImages groups={history} images={images} /></Layer>
+    </Stage>));
+    const ctx = (stage as Konva.Stage | null)!.toCanvas({ pixelRatio: 1 }).getContext('2d')!;
+    return [...ctx.getImageData(20, 8, 1, 1).data];
+  };
+  const absent = captureTrail(-1);
+  const historic = captureTrail(400);
+  captureTrail(700);
+  const backwards = captureTrail(400);
+  const trail = { absent, historic, backwards };
+  output.textContent = JSON.stringify({ ...alpha, effects, trail, particles: { same: throughPlayback.encoded === throughSeek.encoded,
     differs: throughSeek.encoded !== captureParticles(2500, 89).encoded, translucent: throughSeek.translucent, corner: throughSeek.corner } });
   tree.unmount();
 }

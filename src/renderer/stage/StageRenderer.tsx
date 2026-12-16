@@ -1,3 +1,4 @@
+import type { StageHistoryGroup } from '../../shared/stage/render-model';
 import type { EvaluatedLayerEffect } from '../../domain/models/layerEffectStack';
 import { ParticleSprites } from './ParticleSprites';
 import type { ActiveSubtitleCaption } from '../../shared/preview/dialogue-subtitle';
@@ -10,7 +11,7 @@ import {
   useRef,
   useState,
 } from 'react';
-import type Konva from 'konva';
+import Konva from 'konva';
 import { Group, Image as KonvaImage, Layer, Rect, Stage, Text } from 'react-konva';
 import type { CameraView, EvaluatedPinWarp, EvaluatedPinWarpMesh, EvaluatedShot, Project } from '../../domain';
 import { resolveLayerCameraTransform } from '../../domain/shot-camera';
@@ -209,6 +210,10 @@ function buildStagePartSources(
         sha256: asset.sha256,
         sourceUrl,
       })),
+    ...(layer.historyGroups ?? []).flatMap(group => [...group.parts, ...group.resources]
+      .filter(row => row.sourceUrl).map(({ id, asset, sourceUrl }) => ({
+        id, assetId: asset.id, projectId, sha256: asset.sha256, sourceUrl,
+      }))),
     ...(layer.resources ?? []).map(({ id, asset, sourceUrl }) => ({
       id,
       assetId: asset.id,
@@ -252,6 +257,7 @@ interface StagePartImagesProps {
   ownerLayerId: string;
   effects?: LayerVisualEffects;
   effectStack?: readonly EvaluatedLayerEffect[];
+  historyGroups?: readonly StageHistoryGroup[];
   parts: readonly StageRenderPart[];
   images: ReadonlyMap<string, HTMLImageElement>;
   composite: boolean;
@@ -270,6 +276,7 @@ export function StagePartImages({
   ownerLayerId,
   effects,
   effectStack,
+  historyGroups,
   parts,
   images,
   composite,
@@ -331,7 +338,7 @@ export function StagePartImages({
       : null,
     [structuredImages, structuredVisual],
   );
-  const cacheEligible = composite && complete && orderedParts.length >= 2 &&
+  const cacheEligible = composite && complete && orderedParts.length + (historyGroups?.length ?? 0) >= 2 &&
     visualBounds.width > 0 && visualBounds.height > 0;
   const withEffects = Boolean(effects || effectStack?.length);
   const cacheInputSignature = (cacheEligible || (withEffects && (structuredCanvas || complete)))
@@ -345,6 +352,7 @@ export function StagePartImages({
       images,
       layerEffects: withEffects ? { effects, stack: effectStack, structuredVisual, resources } : undefined,
       pinWarp: evaluatedPinWarp,
+      historical: historyGroups?.map(group => ({ sample: group.sample, parts: group.parts.map(({ id, asset }) => [id, asset.sha256]) })),
     }) : null;
   const appliedEffects = useRef<{ signature: string; sources: (HTMLImageElement | undefined)[] } | null>(null);
   const forceCompositeCacheRebuild = shouldForceCompositeCacheRebuild();
@@ -418,7 +426,7 @@ export function StagePartImages({
     complete,
     effects,
     forceCompositeCacheRebuild,
-    effectStack, withEffects,
+    effectStack, withEffects, historyGroups,
     headGroup,
     images,
     orderedParts,
@@ -507,6 +515,7 @@ export function StagePartImages({
 
   return (
     <Group listening={false} ref={visualRef}>
+      {historyGroups?.length ? <StageHistoryImages groups={historyGroups} images={images} /> : null}
       {structuredCanvas && structuredVisual
         ? (
             <KonvaImage
@@ -540,8 +549,31 @@ export function StagePartImages({
   );
 }
 
+export function StageHistoryImages({ groups, images }: {
+  groups: readonly StageHistoryGroup[];
+  images: ReadonlyMap<string, HTMLImageElement>;
+}) {
+  return <>{groups.map(({ sample, parts, resources }) => {
+    const { a, b, c, d, tx, ty } = sample.matrix;
+    const transform = new Konva.Transform([a, b, c, d, tx, ty]).decompose();
+    const localImages = new Map<string, HTMLImageElement>();
+    for (const part of [...parts, ...resources]) {
+      const image = images.get(part.id) ?? images.get(part.asset.id);
+      if (image) localImages.set(part.id, image);
+    }
+    const crop = sample.visual.compositionCrop;
+    return <Group key={sample.id} {...transform} opacity={sample.opacity} listening={false}>
+      <Group {...(crop ? { clipX: crop.x, clipY: crop.y, clipWidth: crop.width, clipHeight: crop.height } : {})} listening={false}>
+        <StagePartImages ownerLayerId={`${sample.visual.ownerLayerId}:history:${sample.id}`} parts={parts} resources={resources} images={localImages}
+          effects={sample.legacy} effectStack={sample.prefix} composite={parts.length > 1} scheduleLayerDraw={false}
+          headGroup={sample.visual.headGroup} visualBounds={sample.visual.combinedLocalBounds} structuredVisual={sample.visual.flaGraphic} />
+      </Group>
+    </Group>;
+  })}</>;
+}
+
 const PersistentStageParts = memo(StagePartImages, (before, after) => {
-  if (shouldForceCompositeCacheRebuild() || before.effects || after.effects || before.effectStack || after.effectStack ||
+  if (shouldForceCompositeCacheRebuild() || before.effects || after.effects || before.effectStack || after.effectStack || before.historyGroups || after.historyGroups ||
       before.pinWarp || after.pinWarp || before.evaluatedPinWarp || after.evaluatedPinWarp) return false;
   return canRetainStagePartNodes(before, after);
 });
@@ -1051,6 +1083,7 @@ export function StageRenderer({
                 x={render.x}
                 y={render.y}
               >
+                {layer.visual.kind !== 'composition' && layer.historyGroups?.length ? <StageHistoryImages groups={layer.historyGroups} images={imageState.images} /> : null}
                 <PersistentStageParts
                   composite={
                     layer.visual.kind === 'composite-character' ||
@@ -1060,6 +1093,7 @@ export function StageRenderer({
                   effects={layerEffectPreview?.shotId === displayModel!.shotId &&
                     layerEffectPreview.layerId === layer.id ? layerEffectPreview.effects : layer.visualEffects}
                   effectStack={layer.effectStack}
+                  historyGroups={layer.visual.kind === 'composition' ? layer.historyGroups : undefined}
                   evaluatedPinWarp={layer.pinWarp ?? null}
                   headGroup={layer.visual.headGroup}
                   images={imageState.images}
