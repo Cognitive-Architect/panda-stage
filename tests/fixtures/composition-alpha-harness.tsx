@@ -1,4 +1,4 @@
-import { createBlankNativeGraphicDefinition, setNativeGraphicDrawing } from '../../src/domain/services/NativeGraphicDefinitionService';
+import { createBlankNativeGraphicDefinition, nativeGraphicBoolean, setNativeGraphicDrawing } from '../../src/domain/services/NativeGraphicDefinitionService';
 import { evaluateFlaGraphicVisual } from '../../src/domain/evaluate-fla-graphic';
 import { renderFlaGraphicCanvas } from '../../src/renderer/features/canvas/flaGraphicCanvasRenderer';
 import { buildProject } from '../unit/domain/testProject';
@@ -137,7 +137,23 @@ async function verify() {
   const ctx = result.canvas.getContext('2d')!;
   const nativeArt = { mid: [...ctx.getImageData(Math.floor(result.canvas.width / 2), Math.floor(result.canvas.height / 2), 1, 1).data],
     corner: [...ctx.getImageData(0, 0, 1, 1).data], noRasterSource: authored.frames[0]?.assetId === undefined };
-  output.textContent = JSON.stringify({ ...alpha, effects, trail, adjusted, nativeArt, particles: { same: throughPlayback.encoded === throughSeek.encoded,
+  const cutter = setNativeGraphicDrawing(painted.project, { animationId: native.animationId, frameOrdinal: 0, drawing: {
+    geometry: { kind: 'rectangle', x: 30, y: 0, width: 30, height: 45 }, fill: '#ffffff', stroke: null, opacity: 1,
+  } });
+  const cut = nativeGraphicBoolean(cutter.project, { animationId: native.animationId, frameOrdinal: 0,
+    leftPath: painted.nodePath, rightPath: cutter.nodePath, operation: 'difference', apply: true });
+  const cutDef = cut.project.animations.find(item => item.id === native.animationId);
+  if (!cutDef || !isNativeFlaGraphicDefinition(cutDef)) throw new Error('No saved Boolean curve.');
+  const cutVisual = evaluateFlaGraphicVisual({ definition: cutDef, frameOrdinal: 0, mode: 'definition' });
+  const cutRaster = cutVisual && renderFlaGraphicCanvas(cutVisual, new Map());
+  if (!cutVisual || !cutRaster) throw new Error('Boolean path did not rasterize.');
+  const cutCtx = cutRaster.canvas.getContext('2d')!;
+  const cutPixel = (x: number, y: number) => [...cutCtx.getImageData(
+    Math.floor(x - cutVisual.anchor.x - cutVisual.canvas.width / 2 - cutRaster.rect.x),
+    Math.floor(y - cutVisual.anchor.y - cutVisual.canvas.height / 2 - cutRaster.rect.y), 1, 1).data];
+  const nativeBoolean = { kept: cutPixel(18, 22), removed: cutPixel(42, 22),
+    curves: cut.regions[0]?.contours.some(row => row.commands.some(command => command.type === 'C')) };
+  output.textContent = JSON.stringify({ ...alpha, effects, trail, adjusted, nativeArt, nativeBoolean, particles: { same: throughPlayback.encoded === throughSeek.encoded,
     differs: throughSeek.encoded !== captureParticles(2500, 89).encoded, translucent: throughSeek.translucent, corner: throughSeek.corner } });
   tree.unmount();
 }

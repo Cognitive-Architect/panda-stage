@@ -1,3 +1,4 @@
+import { computeNativeGraphicBoolean, type NativeGraphicBooleanOperation } from '../native-graphic-boolean';
 import { NativeGraphicDrawingSchema, type NativeGraphicDrawing } from '../models/nativeGraphicDrawing';
 import { nativeGraphicContours } from '../native-graphic-drawing';
 import { CharacterService } from './CharacterService';
@@ -14,6 +15,7 @@ import {
 import {
   cloneFlaEditableShapeRegion,
   computeFlaShapeRegionBounds,
+  transformCommands,
   unionFlaShapeRegionBounds,
   type FlaEditableShapeRegion,
   type FlaEditableStroke,
@@ -950,6 +952,71 @@ export function setNativeGraphicDrawing(project: Project, input: { animationId: 
     } : row) });
   const overrides = insertShapeOverride(definition.flaGraphicSharedShapeOverrides ?? {}, authoredOrdinal, nodePath, built.shapeOverride!);
   return { animationId: definition.id, authoredFrameOrdinal: authoredOrdinal, nodePath, project: commitNativeStructure(project, definition.id, nextStructure, overrides) };
+}
+
+export function nativeGraphicBoolean(project: Project, input: { animationId: string; frameOrdinal: number;
+  leftPath: readonly string[]; rightPath: readonly string[]; operation: NativeGraphicBooleanOperation; apply?: boolean }) {
+  const { definition } = resolveNativeEditableDefinition(project, input.animationId);
+  const { authoredOrdinal } = requireNativeAuthoredFrame(definition, input.frameOrdinal);
+  const structure = definition.structure!;
+  if (doFlaGraphicNodePathsOverlap(input.leftPath, input.rightPath)) throw new Error('请选择两条不同的轮廓，不要选择存在包含关系的节点。');
+  const operand = (nodePath: readonly string[]) => {
+    const location = locateNodeInFrame(structure, authoredOrdinal, nodePath);
+    const node = location?.siblings[location.index];
+    const shape = definition.flaGraphicSharedShapeOverrides?.[String(authoredOrdinal)]?.[JSON.stringify(nodePath)];
+    if (!location || node?.type !== 'opaque' || node.opaqueKind !== 'shape' || !shape?.regions.length ||
+      node.clipPaths?.length || shape.extractedRegions.length || shape.excludedRegionRefs.length || shape.residueStrokes?.length) {
+      throw new Error('布尔运算只接受同一作者帧内没有遮罩或提取区域的可编辑闭合形状。');
+    }
+    const world = multiplyAffineMatrices(authoredParentWorld(structure, authoredOrdinal, location.parentPath), node.localTransform);
+    return { location, node, shape, world };
+  };
+  const a = operand(input.leftPath), b = operand(input.rightPath);
+  const inverse = invertAffineMatrix(a.world);
+  if (!inverse || !invertAffineMatrix(b.world)) throw new Error('所选轮廓的变换不可反算，请使用非零缩放。');
+  const inLeft = multiplyAffineMatrices(inverse, b.world);
+  const right = b.shape.regions.map(region => {
+    const contours = region.contours.map(contour => ({ ...contour, commands: transformCommands(contour.commands, inLeft) }));
+    const strokes = region.strokes.map(stroke => ({ ...stroke, commands: transformCommands(stroke.commands, inLeft) }));
+    return { ...region, contours, strokes, bounds: computeFlaShapeRegionBounds({ contours, strokes }) };
+  });
+  const result = computeNativeGraphicBoolean(a.shape.regions, right, input.operation);
+  const bounds = result.length ? unionFlaShapeRegionBounds(result) : undefined;
+  const changesLeft = JSON.stringify(result) !== JSON.stringify(a.shape.regions);
+  const track = (path: readonly string[]) => resolveFlaGraphicTimelineTarget(structure, authoredOrdinal, path);
+  const first = track(input.leftPath), second = track(input.rightPath);
+  const invalidated = (structure.shapeTweenTracks ?? []).filter(row => {
+    if ((resolveFlaGraphicStructureFrame(structure, row.target.sourceFrameOrdinal)?.authoredOrdinal ??
+      row.target.sourceFrameOrdinal) !== authoredOrdinal) return false;
+    const matches = (target: typeof first) => target?.trackId === row.target.nodeTrackId &&
+      target?.ownerKind === row.target.ownerKind && (target.ownerSymbolDefId ?? undefined) === (row.target.ownerSymbolDefId ?? undefined);
+    if (matches(second)) return true;
+    if (!matches(first) || !changesLeft) return false;
+    const previous = a.shape.regions.find(region => region.regionRef === row.target.regionRef);
+    const after = result.find(region => region.regionRef === row.target.regionRef);
+    return JSON.stringify(previous?.contours) !== JSON.stringify(after?.contours);
+  }).map(row => row.id);
+  const report = { authoredFrameOrdinal: authoredOrdinal, leftPath: [...input.leftPath], rightPath: [...input.rightPath],
+    regions: result, invalidatedTweenIds: invalidated, empty: result.length === 0 };
+  if (!input.apply || !bounds || !result.length) return { ...report, project };
+  const nextNode = { ...a.node, fallbackViewBox: bounds };
+  let nextStructure = replaceSiblingsInStructure(structure, authoredOrdinal, a.location,
+    a.location.siblings.map((node, i) => i === a.location.index ? nextNode : node));
+  const nextRight = locateNodeInFrame(nextStructure, authoredOrdinal, input.rightPath);
+  if (!nextRight) throw new Error('第二条路径在预演后失效；原图未改。');
+  nextStructure = replaceSiblingsInStructure(nextStructure, authoredOrdinal, nextRight,
+    reindexDrawOrder(nextRight.siblings.filter((_, i) => i !== nextRight.index)));
+  if (invalidated.length && nextStructure.shapeTweenTracks) {
+    nextStructure = { ...nextStructure, shapeTweenTracks: nextStructure.shapeTweenTracks.filter(row => !invalidated.includes(row.id)) };
+  }
+  const previous = definition.flaGraphicSharedShapeOverrides ?? {};
+  const withoutRight = removeShapeOverridePathsInFrame(previous, authoredOrdinal, input.rightPath);
+  const overrides = insertShapeOverride(withoutRight, authoredOrdinal, input.leftPath, {
+    ...a.shape, baseViewBox: bounds, regions: result,
+  });
+  let clean = pruneReplacedPathInstanceOverrides(project, definition.id, authoredOrdinal, input.rightPath);
+  if (changesLeft) clean = pruneReplacedPathInstanceOverrides(clean, definition.id, authoredOrdinal, input.leftPath);
+  return { ...report, project: commitNativeStructure(clean, definition.id, nextStructure, overrides) };
 }
 
 export function attachNativeGraphicPart(project: Project, input: { animationId: string; characterId: string; partName: string;

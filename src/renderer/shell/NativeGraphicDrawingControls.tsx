@@ -1,3 +1,4 @@
+import type { NativeGraphicBooleanOperation } from '../../domain/native-graphic-boolean';
 import { useRef, useState, useSyncExternalStore, type PointerEvent } from 'react';
 import { commandsToSvgPathD, type FlaVectorPathCommand } from '../../domain/fla-shape-vector';
 import { isNativeFlaGraphicDefinition, type FlaGraphicDefinition } from '../../domain/models/animation';
@@ -5,7 +6,7 @@ import type { FlaGraphicStructureNode } from '../../domain/models/flaGraphicStru
 import type { NativeGraphicDrawing, NativeGraphicGeometry } from '../../domain/models/nativeGraphicDrawing';
 import { nativeGraphicContours } from '../../domain/native-graphic-drawing';
 import {
-  addNativeGraphicBlankKeyframe, attachNativeGraphicPart, createBlankNativeGraphicDefinition, extendNativeGraphicExposure, setNativeGraphicDrawing, groupNativeGraphicNodes,
+  addNativeGraphicBlankKeyframe, attachNativeGraphicPart, createBlankNativeGraphicDefinition, extendNativeGraphicExposure, setNativeGraphicDrawing, groupNativeGraphicNodes, nativeGraphicBoolean,
 } from '../../domain/services/NativeGraphicDefinitionService';
 import { resolveFlaGraphicStructureFrame } from '../../domain/models/flaGraphicStructure';
 import { editorProjectStore } from '../stores/EditorProjectStore';
@@ -34,6 +35,9 @@ function DrawingBoard({ definition, disabled }: { definition: FlaGraphicDefiniti
   const [style, setStyle] = useState<Pick<NativeGraphicDrawing, 'fill' | 'stroke' | 'opacity'>>(defaults);
   const [error, setError] = useState('');
   const [marked, setMarked] = useState<string[]>([]);
+  const [booleanOp, chooseBooleanOp] = useState<NativeGraphicBooleanOperation>('union');
+  const [booleanDraft, setBooleanDraft] = useState<{ revision: number; operation: NativeGraphicBooleanOperation;
+    args: { leftPath: string[]; rightPath: string[] }; data: ReturnType<typeof nativeGraphicBoolean> }>();
   const [actorId, setActor] = useState('');
   const [partTitle, setPartTitle] = useState(definition.name);
   const [position, setPosition] = useState({ x: definition.source.canvas.width / 2, y: definition.source.canvas.height / 2 });
@@ -105,7 +109,7 @@ function DrawingBoard({ definition, disabled }: { definition: FlaGraphicDefiniti
           onPointerDown={event => {
             event.stopPropagation();
             if (disabled) return;
-            if (event.shiftKey && next.length === 1) { setMarked(marked.includes(node.id) ? marked.filter(id => id !== node.id) : [...marked, node.id]); return; }
+            if (event.shiftKey && next.length === 1) { setBooleanDraft(undefined); setMarked(marked.includes(node.id) ? marked.filter(id => id !== node.id) : [...marked, node.id]); return; }
             reset();
             const parentScreen = (event.currentTarget.parentElement as unknown as SVGGElement).getScreenCTM();
             const rootScreen = svg.current?.getScreenCTM();
@@ -124,7 +128,7 @@ function DrawingBoard({ definition, disabled }: { definition: FlaGraphicDefiniti
       <label>画笔<select value={tool} onChange={event => { reset(); setTool(event.target.value as typeof tool); }}>
         <option value="rectangle">矩形</option><option value="ellipse">椭圆</option><option value="pen">钢笔（按下并拖出曲线手柄）</option>
       </select></label>
-      <label>帧<select value={frameOrdinal} onChange={event => { reset(); setFrame(Number(event.target.value)); }}>
+      <label>帧<select value={frameOrdinal} onChange={event => { reset(); setBooleanDraft(undefined); setMarked([]); setFrame(Number(event.target.value)); }}>
         {definition.frames.map(row => <option value={row.ordinal} key={row.ordinal}>{row.ordinal + 1}</option>)}
       </select></label>
       <label><input type="checkbox" checked={style.fill !== null} onChange={event => setStyle({ ...style, fill: event.target.checked ? '#ffdd77' : null })} />填充</label>
@@ -147,6 +151,12 @@ function DrawingBoard({ definition, disabled }: { definition: FlaGraphicDefiniti
       onPointerMove={onMove} onPointerUp={onUp} onPointerCancel={() => { drag.current = null; }}
       onKeyDown={event => { if (event.key === 'Escape') reset(); }}>
       {frame?.frame.layers.map((row, i) => <g key={i}>{display(row.nodes)}</g>)}
+      {booleanDraft && !booleanDraft.data.empty && <g pointerEvents="none"
+        transform={frame?.frame.layers.flatMap(row => row.nodes).find(row => row.id === booleanDraft.args.leftPath[0])
+          ? symbolTransform(frame.frame.layers.flatMap(row => row.nodes).find(row => row.id === booleanDraft.args.leftPath[0])!) : undefined}>
+        {booleanDraft.data.regions.map(region => <path key={region.regionRef} d={region.contours.map(row => commandsToSvgPathD(row.commands)).join(' ')}
+          fill="#24e0c3" opacity={0.6} fillRule={region.fill.fillRule} stroke="#f1fff9" strokeWidth={1.5} />)}
+      </g>}
       <g ref={drawingLayer} transform={draft?.transform}>
         {draft && nativeGraphicContours(draft.geometry).map((contour, index) => <path key={index}
           d={commandsToSvgPathD(contour.commands)} fill={style.fill ?? 'none'} stroke={style.stroke?.color ?? 'none'}
@@ -189,6 +199,33 @@ function DrawingBoard({ definition, disabled }: { definition: FlaGraphicDefiniti
           nodePaths: marked.map(id => [id]) }).project, '组合原生形状');
         setMarked([]);
       })}>组合 Shift 选中的图形</Button>
+    </div>
+    <div className="animation-curve-fields">
+      <label>布尔运算<select value={booleanOp} onChange={event => {
+        setBooleanDraft(undefined);
+        chooseBooleanOp(event.target.value as NativeGraphicBooleanOperation);
+      }}>
+        <option value="union">联合</option><option value="difference">相减（第一条减第二条）</option>
+        <option value="intersect">相交</option><option value="exclude">排除重叠</option>
+      </select></label>
+      <Button type="button" variant="secondary" disabled={disabled || marked.length !== 2} onClick={() => run(() => {
+        const snapshot = editorProjectStore.getSnapshot();
+        if (!snapshot) return;
+        const args = { leftPath: [marked[0]!], rightPath: [marked[1]!] };
+        const data = nativeGraphicBoolean(snapshot.project, { animationId: definition.id, frameOrdinal, operation: booleanOp, ...args });
+        setBooleanDraft({ revision: snapshot.revision, operation: booleanOp, args, data });
+      })}>预览两条轮廓</Button>
+      {booleanDraft && <><span role="status">{booleanDraft.data.empty ? '结果为空，原轮廓未改。'
+        : `可编辑结果：${booleanDraft.data.regions.length} 个样式区。`}</span>
+        {booleanDraft.data.invalidatedTweenIds.length > 0 && <small>失效形状补间：{booleanDraft.data.invalidatedTweenIds.join('、')}</small>}
+        <Button type="button" variant="secondary" onClick={() => setBooleanDraft(undefined)}>取消预览</Button>
+        <Button type="button" disabled={disabled || booleanDraft.data.empty} onClick={() => run(() => {
+          if (editorProjectStore.getSnapshot()?.revision !== booleanDraft.revision) throw new Error('源轮廓已变化，请重新预览。');
+          editorProjectStore.editProject(project => nativeGraphicBoolean(project, { animationId: definition.id, frameOrdinal,
+            operation: booleanDraft.operation, ...booleanDraft.args, apply: true }).project, '提交矢量布尔结果');
+          setBooleanDraft(undefined); setMarked([]); reset();
+        })}>提交布尔结果</Button>
+      </>}
     </div>
     {actors.length ? <div className="animation-curve-fields">
       <label>部件名称<input value={partTitle} onChange={event => setPartTitle(event.target.value)} /></label>

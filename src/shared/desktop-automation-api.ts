@@ -1,3 +1,4 @@
+import { NativeGraphicBooleanOperationSchema } from '../domain/native-graphic-boolean';
 import { NativeGraphicDrawingSchema } from '../domain/models/nativeGraphicDrawing';
 import { LayerAdjustmentSchema } from '../domain/models/layerAdjustment';
 import { LayerEffectStackSchema } from '../domain/models/layerEffectStack';
@@ -675,6 +676,9 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('graphic.native.draw'), ...Scene, expectedRevision: TimeMsSchema,
     animationId: z.uuid(), frameOrdinal: TimeMsSchema, layerIndex: TimeMsSchema.optional(),
     nodePath: GraphicNodePathSchema.optional(), drawing: NativeGraphicDrawingSchema }),
+  z.strictObject({ name: z.literal('graphic.native.boolean'), ...Scene, expectedRevision: TimeMsSchema,
+    animationId: z.uuid(), frameOrdinal: TimeMsSchema, leftPath: GraphicNodePathSchema, rightPath: GraphicNodePathSchema,
+    operation: NativeGraphicBooleanOperationSchema, apply: z.boolean().default(false) }),
   z.strictObject({ name: z.literal('graphic.native.attach'), ...Scene, expectedRevision: TimeMsSchema,
     animationId: z.uuid(), characterId: z.uuid(), partId: z.uuid().optional(), title: NameSchema,
     x: z.number().finite(), y: z.number().finite() }),

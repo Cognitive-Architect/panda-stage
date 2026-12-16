@@ -1,4 +1,4 @@
-import { attachNativeGraphicPart, createBlankNativeGraphicDefinition, setNativeGraphicDrawing } from '../../domain/services/NativeGraphicDefinitionService';
+import { attachNativeGraphicPart, createBlankNativeGraphicDefinition, nativeGraphicBoolean, setNativeGraphicDrawing } from '../../domain/services/NativeGraphicDefinitionService';
 import { nudgeCompositionAudio } from '../../domain/services/CompositionParameterService';
 import { setAdjustmentLayer } from '../../domain/services/AdjustmentLayerService';
 import { editLayerEffectStack } from '../../domain/services/LayerEffectStackService';
@@ -589,6 +589,19 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         return { project: result.project, value: { animationId: result.animationId, frameOrdinal: result.authoredFrameOrdinal, nodePath: result.nodePath } };
       }, '绘制原生轮廓');
       return outcome(current.revision, { command: command.name, ...changed.value });
+    }
+    if (command.name === 'graphic.native.boolean') {
+      if (!command.apply) {
+        const report = nativeGraphicBoolean(current.project, command);
+        return outcome(current.revision, { command: command.name, empty: report.empty, authoredFrameOrdinal: report.authoredFrameOrdinal,
+          regions: report.regions, invalidatedTweenIds: report.invalidatedTweenIds, leftPath: report.leftPath, rightPath: report.rightPath });
+      }
+      const result = editorProjectStore.editProjectWithResult(project => {
+        const edited = nativeGraphicBoolean(project, command);
+        return { project: edited.project, value: { authoredFrameOrdinal: edited.authoredFrameOrdinal, regions: edited.regions,
+          invalidatedTweenIds: edited.invalidatedTweenIds, empty: edited.empty } };
+      }, '提交矢量布尔结果');
+      return outcome(current.revision, { command: command.name, ...result.value });
     }
     if (command.name === 'graphic.native.attach') {
       const changed = editorProjectStore.editProjectWithResult(project => {
