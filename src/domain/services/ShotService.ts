@@ -186,29 +186,32 @@ function retainShotContent(
  * time links are remapped to the new IDs; unknown internal references degrade to
  * their safe form instead of leaking the old identity.
  */
+type ShotContentIdentity = 'layer' | 'event' | 'audio' | 'dialogue' | 'anchor' | 'camera' | 'intent' | 'rule';
+
 function cloneShotContent(
   content: ShotContent,
   allocateId: () => string,
   onLayerIds?: (ids: ReadonlyMap<string, string>) => void,
+  instanceId: (kind: ShotContentIdentity, sourceId: string) => string = allocateId,
 ): ShotContent {
   const layerIds = new Map(
-    content.layers.map((layer) => [layer.id, allocateId()]),
+    content.layers.map((layer) => [layer.id, instanceId('layer', layer.id)]),
   );
   onLayerIds?.(layerIds);
   const hidden = content.retainedBeyondDuration;
   const retainedEvents = (hidden?.timelineEvents ?? []).filter(event => layerIds.has(event.layerId));
   const allEvents = [...content.timelineEvents, ...retainedEvents];
-  const instanceIds = (items: readonly { id: string }[]) => new Map(
-    [...new Set(items.map(item => item.id))].map(id => [id, allocateId()]),
+  const instanceIds = (kind: ShotContentIdentity, items: readonly { id: string }[]) => new Map(
+    [...new Set(items.map(item => item.id))].map(id => [id, instanceId(kind, id)]),
   );
-  const audioClipIds = instanceIds([...content.audioClips, ...(hidden?.audioClips ?? [])]);
-  const dialogueIds = instanceIds(content.dialogues);
-  const eventIds = instanceIds([...allEvents, ...content.layers.flatMap(layer => parkedRigRecords(layer)
+  const audioClipIds = instanceIds('audio', [...content.audioClips, ...(hidden?.audioClips ?? [])]);
+  const dialogueIds = instanceIds('dialogue', content.dialogues);
+  const eventIds = instanceIds('event', [...allEvents, ...content.layers.flatMap(layer => parkedRigRecords(layer)
     .flatMap(record => [...record.events, ...(record.expressionEvents ?? []), ...(record.skinEvents ?? [])]))]);
   const cameraOverrideIds = new Map(
     (content.camera?.overrides ?? []).map((override) => [
       override.id,
-      allocateId(),
+      instanceId('camera', override.id),
     ]),
   );
 
@@ -224,7 +227,7 @@ function cloneShotContent(
     }
   }
 
-  const anchorIds = new Map((content.dialogueAnchors ?? []).map(anchor => [anchor.id, allocateId()]));
+  const anchorIds = new Map((content.dialogueAnchors ?? []).map(anchor => [anchor.id, instanceId('anchor', anchor.id)]));
   const remapAnchorKey = <K extends { dialogueAnchorId?: string }>(key: K): K => {
     const id = key.dialogueAnchorId && anchorIds.get(key.dialogueAnchorId);
     return id ? { ...key, dialogueAnchorId: id } : withoutDialogueAnchorKey(key);
@@ -354,12 +357,12 @@ function cloneShotContent(
         : (layerIds.get(content.backgroundLayerId) ?? null),
     audioClips: content.audioClips.map(cloneAudio),
     ...(content.creativeIntents?.length ? { creativeIntents: content.creativeIntents.map(intent => ({
-      ...intent, id: allocateId(), ...(intent.kind === 'action' ? { layerId: layerIds.get(intent.layerId)! } : {}),
+      ...intent, id: instanceId('intent', intent.id), ...(intent.kind === 'action' ? { layerId: layerIds.get(intent.layerId)! } : {}),
     })) } : {}),
     ...(content.recurringRules?.length ? { recurringRules: content.recurringRules.map(rule => {
       const layerId = layerIds.get(rule.layerId);
       if (!layerId) throw new Error(`周期表演规则“${rule.name}”的目标图层不存在。`);
-      return { ...rule, id: allocateId(), layerId };
+      return { ...rule, id: instanceId('rule', rule.id), layerId };
     }) } : {}),
     ...(dialogueAnchors.length ? { dialogueAnchors } : {}),
     dialogues: content.dialogues.map((dialogue) => ({
@@ -605,6 +608,8 @@ export function buildShotFromTemplateSnapshot(
     /** Complete Shot import only; stored templates never own recurring rules. */
     recurringRules?: Shot['recurringRules'];
     onLayerIds?: (ids: ReadonlyMap<string, string>) => void;
+    /** Preserve shared instance identity when cloning multiple takes of the same Shot. */
+    instanceId?: (kind: ShotContentIdentity, sourceId: string) => string;
   },
 ): Shot {
   const remap = options.remap ?? {};
@@ -833,7 +838,7 @@ export function buildShotFromTemplateSnapshot(
     } } : {}),
     ...(snapshot.camera !== undefined ? { camera: snapshot.camera } : {}),
   };
-  const cloned = cloneShotContent(content, options.allocateId, options.onLayerIds);
+  const cloned = cloneShotContent(content, options.allocateId, options.onLayerIds, options.instanceId);
   return {
     id: options.allocateId(),
     name: options.name,

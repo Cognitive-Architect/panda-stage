@@ -35,6 +35,12 @@ import {
 } from '../../src/domain';
 import { extractSharedSceneFromShot, updateSharedSceneMember } from '../../src/domain/services/SharedSceneService';
 import { applyRecurringPerformanceRule } from '../../src/domain/services/TimelineIntelligenceService';
+import { BUILTIN_UNIVERSAL_MOTIONS } from '../../src/domain/universal-motion-library';
+import { applyUniversalMotionRetarget } from '../../src/domain/services/UniversalMotionService';
+import { editShotTake, preserveShotTakes } from '../../src/domain/services/ShotTakeService';
+import { editShotApproval, shotApproval } from '../../src/domain/services/ShotFinalService';
+import { scanAssetReferences } from '../../src/domain/validators/referenceScanner';
+import { readDesktopActionSource } from '../../src/renderer/shell/desktopAutomationActionSource';
 import { evaluateFormalExportFrame } from '../../src/export-renderer/evaluateExportShotAtTime';
 import { ProjectResourceImportApplyResponseSchema } from '../../src/shared/project-resource-import-api';
 import { buildStageRenderModel } from '../../src/shared/stage/render-model';
@@ -802,6 +808,100 @@ describe('ProjectResourceImportService integration', () => {
     expect(edited.dialogueAnchors![0]).toMatchObject({ dialogueId: edited.dialogues[0]!.id });
     expect(edited.camera!.keys[0]!.dialogueAnchorId).toBe(edited.dialogueAnchors![0]!.id);
     expect(await readFile(path.join(sourceRoot, 'project.json'), 'utf8')).toBe(document);
+  });
+
+  it('round-trips both v63 writers and imports editable takes with their own assets and universal motions', async () => {
+    const dir = await makeTempDir('panda-whole-shot-takes-');
+    const { sourceRoot, sourceProject, characterId, bgAssetId } = await createSourceFixture(dir);
+    const projectService = new ProjectService();
+    const shotService = new ShotService();
+    const layers = new LayerService();
+    const actor = sourceProject.characters[0]!;
+    if (actor.mode !== 'adaptive-parts') throw new Error('Rig fixture is missing.');
+    const boneId = randomUUID();
+    const rigged = ProjectSchema.parse({ ...sourceProject, characters: [{ ...actor,
+      bones: [{ id: boneId, name: 'Torso', partId: actor.parts[0]!.partId, parentBoneId: null,
+        semanticSlot: 'torso', restLocal: { x: 0, y: 0, rotationDeg: 0 }, length: 76 }],
+      bindPose: { [boneId]: { x: 0, y: 0, rotationDeg: 0 } },
+    }] });
+    const original = shotService.create(rigged, { name: '同一场戏', durationMs: 3000 });
+    const shotId = original.shots[0]!.id;
+    const lead = layers.createFromAdaptiveCharacter(original, shotId, characterId, { x: 300, y: 300 });
+    const { builtInKey: _builtin, ...idle } = BUILTIN_UNIVERSAL_MOTIONS[0]!;
+    const motion = { ...idle, id: randomUUID(), name: '自定义呼吸', channels: idle.channels.filter(channel => channel.slot === 'torso') };
+    const primary = applyUniversalMotionRetarget({ ...lead.project, universalMotions: [motion] }, motion.id,
+      { shotId, layerId: lead.layer.id, startMs: 0, rules: [{ sourceSlot: 'torso', targetBoneId: boneId, mirror: false, translationScale: 1, translationScaleMode: 'auto-proportion', amplitudeScale: 1 }] }).project;
+    const fork = editShotTake(primary, shotId, { kind: 'fork', name: '换背景的演法' });
+    const forkId = fork.shotTakes![0]!.activeId;
+    const originalId = fork.shotTakes![0]!.takes.find(take => take.id !== forkId)!.id;
+    const withAsset = layers.createFromAsset(fork, shotId, { version: 2, type: 'asset-image', assetId: bgAssetId,
+      position: { x: 240, y: 240 } }).project;
+    const acted = applyUniversalMotionRetarget(withAsset, motion.id,
+      { shotId, layerId: lead.layer.id, startMs: 1000, weight: 0.5 }).project;
+    const alternate = preserveShotTakes(fork, acted);
+    const mixed = editShotTake(alternate, shotId, { kind: 'switch', takeId: originalId });
+    const locked = editShotApproval(mixed, shotId, 'finalize');
+    const fixtures = [
+      { ...lead.project, schemaVersion: 62 },
+      { ...primary, schemaVersion: 63 },
+      { ...fork, characters: lead.project.characters, shots: lead.project.shots, universalMotions: undefined, schemaVersion: 63 },
+      { ...editShotApproval(lead.project, shotId, 'finalize'), schemaVersion: 64 },
+    ];
+    for (const fixture of fixtures) {
+      const bytes = JSON.stringify(fixture);
+      await writeFile(path.join(sourceRoot, 'project.json'), bytes);
+      const migrated = (await projectService.openReadOnly(sourceRoot)).project;
+      expect(migrated.schemaVersion).toBe(PROJECT_SCHEMA_VERSION);
+      expect(migrated.universalMotions).toEqual(fixture.universalMotions);
+      expect(migrated.shotTakes).toEqual('shotTakes' in fixture ? fixture.shotTakes : undefined);
+      expect(migrated.shotFinals).toEqual(fixture.shotFinals);
+      expect(await readFile(path.join(sourceRoot, 'project.json'), 'utf8')).toBe(bytes);
+    }
+
+    const sourceBytes = JSON.stringify(locked);
+    await writeFile(path.join(sourceRoot, 'project.json'), sourceBytes);
+    const reloaded = (await projectService.openReadOnly(sourceRoot)).project;
+    expect(shotApproval(reloaded, shotId)?.status).toBe('approved');
+    expect(() => editShotTake(reloaded, shotId, { kind: 'switch', takeId: forkId })).toThrow(/解除定稿/);
+    const targetRoot = path.join(dir, 'target.pandastage');
+    const { project } = await projectService.create(targetRoot, { name: '异项目演法' });
+    const scope = { projectRoot: targetRoot, project, baseRevision: 0, openInstanceId: 8 };
+    const importer = new ProjectResourceImportService({ projectService,
+      getCurrentProjectSnapshot: () => ({ project, revision: 0, openInstanceId: 8 }) });
+    const choice = await importer.selectSourceProject(scope, sourceRoot, true, true);
+    if (!choice.ok || choice.status !== 'selected') throw new Error('No formal source.');
+    const input = { ...scope, sourceToken: choice.sourceToken, resources: [{ kind: 'whole-shot' as const, id: shotId }] };
+    expect(importer.previewImport(input)).toMatchObject({ ok: true, wholeShotCount: 1, issues: [] });
+    const receipt = await importer.importResources(input);
+    const reopened = (await projectService.openReadOnly(targetRoot)).project;
+    const copied = reopened.shots[0]!;
+    const copySet = reopened.shotTakes![0]!;
+    const copyAlternate = copySet.takes.find(take => take.id !== copySet.activeId)!;
+    expect(copyAlternate.name).toBe('换背景的演法');
+    expect(copyAlternate.id).not.toBe(forkId);
+    expect(copied.id).not.toBe(shotId);
+    expect(copied.layers).toHaveLength(1);
+    const outActor = reopened.characters[0]!;
+    const outMotion = reopened.universalMotions![0]!;
+    expect(outActor.id).not.toBe(characterId);
+    expect(outMotion.id).not.toBe(motion.id);
+    expect(outActor).toMatchObject({ bones: [{ id: boneId, semanticSlot: 'torso' }],
+      bindPose: { [boneId]: { x: 0, y: 0, rotationDeg: 0 } },
+      universalMotionMappings: [{ universalMotionId: outMotion.id }] });
+    const switched = editShotTake(reopened, copied.id, { kind: 'switch', takeId: copyAlternate.id });
+    const changed = switched.shots[0]!;
+    const importedBg = receipt.importedAssets.find(asset => asset.name === 'MountainBg')!;
+    expect(importedBg.id).not.toBe(bgAssetId);
+    expect(scanAssetReferences(reopened, importedBg.id)).toEqual([expect.objectContaining({ path: expect.stringContaining('shotTakes') })]);
+    expect(changed.layers).toMatchObject([copied.layers[0], { source: { kind: 'asset', assetId: importedBg.id } }]);
+    expect(changed.timelineEvents[0]?.id).toBe(copied.timelineEvents[0]?.id);
+    const evt = changed.timelineEvents.find(event => event.startMs === 1000)!;
+    expect(readDesktopActionSource(switched, { shotId: changed.id, layerId: changed.layers[0]!.id, eventId: evt.id }))
+      .toMatchObject({ characterId: outActor.id, editable: true, shotRange: { startMs: 1000 } });
+    await projectService.save(targetRoot, switched);
+    const saved = (await projectService.openReadOnly(targetRoot)).project;
+    expect(editShotTake(saved, copied.id, { kind: 'switch', takeId: copySet.activeId }).shots[0]).toEqual(copied);
+    expect(await readFile(path.join(sourceRoot, 'project.json'), 'utf8')).toBe(sourceBytes);
   });
 
   it('copies editable recurring expression and action rules to disk with independent complete Shot identities', async () => {
