@@ -193,7 +193,7 @@ it('keeps fractional shot cuts and reuses unaffected RGBA segments around an int
     const media = base.assets.map(asset => ({ assetId: asset.id, kind: 'image', mimeType: 'image/png', bytes: png }));
     const mediaManifest = media.map(({ bytes, ...entry }) =>
       ({ ...entry, sha256: createHash('sha256').update(bytes).digest('hex') }));
-    const deliver = async (name: string, value: number, cache: string) => {
+    const deliver = async (name: string, value: number, cache: string, idle = false) => {
       const project = make(value);
       const captures: number[] = [];
       const renderer: FrameRenderer = {
@@ -218,6 +218,20 @@ it('keeps fractional shot cuts and reuses unaffected RGBA segments around an int
         cameraMode: 'static', mediaManifest, outputIntent: { targetPath, overwriteApproved: false },
         renderSettings: configureFormalOutput({ ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width, height, fps, audio: false }, 'mp4'),
       } } as unknown as FrozenExportInput;
+      if (idle) {
+        const events = vi.fn();
+        const unsubscribe = service.subscribe(events);
+        const progress = vi.fn();
+        const warm = await service.renderIdle({ ...input, candidate: { ...input.candidate, dirtyAtCapture: true } },
+          new AbortController().signal, progress);
+        unsubscribe();
+        expect(warm).toMatchObject({ totalFrames: 127, encoderInputFrames: 127, renderedFrames: 127 });
+        expect(progress).toHaveBeenCalledWith(127, 127);
+        expect(events).not.toHaveBeenCalled();
+        expect(service.getActiveJobId()).toBeNull();
+        await expect(readFile(targetPath)).rejects.toMatchObject({ code: 'ENOENT' });
+        captures.length = 0;
+      }
       const estimate = await service.estimateReuse(input.candidate);
       expect(captures).toEqual([]);
       const result = await service.startFormalExport(input, async () => {}).completion;
@@ -237,6 +251,10 @@ it('keeps fractional shot cuts and reuses unaffected RGBA segments around an int
     expect(fresh.captures).toHaveLength(127);
     expect(changed.decoded).toEqual(fresh.decoded);
     expect(changed.decoded).not.toEqual(cold.decoded);
+    const warmed = await deliver('after-save', 90, 'idle', true);
+    expect(warmed.estimate).toMatchObject({ status: 'estimated', encoderInputFrames: 0 });
+    expect(warmed.captures).toEqual([]);
+    expect(warmed.decoded).toEqual(fresh.decoded);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

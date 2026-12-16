@@ -7,7 +7,7 @@ import {
   IndependentMp4Error, matchSegmentSlots, planIndependentMp4Segments, planShotSegments,
   runIndependentMp4, supportsIndependentMp4,
 } from './export-independent-mp4';
-import { visualManifest } from './export-visual-inputs';
+import { frozenVisualInputs, visualManifest } from './export-visual-inputs';
 import { ExportVisualCache, prepareFrozenVisualReuse } from './export-still-shot';
 import { encodedTrack, frameCheckpointIdentity, openExportFrameCheckpoint, type ExportFrameCheckpoint } from './export-frame-checkpoint';
 import { PassThrough, type Readable } from 'node:stream';
@@ -226,7 +226,20 @@ export interface FullProbeExportHandle {
   completion: Promise<FullProbeExportResult>;
 }
 
+export interface IdleRenderResult {
+  status: 'ready' | 'partial' | 'skipped';
+  reason?: string;
+  totalFrames: number;
+  renderedFrames: number;
+  encoderInputFrames: number;
+  encodedReuseFrames: number;
+  elapsedMs: number;
+}
+
+type IdleProgress = (completed: number, total: number) => void;
+
 interface ActiveJob {
+  idleProgress?: IdleProgress;
   jobId: string;
   controller: AbortController;
   acceptsCancellation: boolean;
@@ -298,7 +311,45 @@ export class ExportService {
   }
 
   getActiveJobId(): string | null {
-    return this.activeJob?.jobId ?? null;
+    return this.activeJob?.idleProgress ? null : this.activeJob?.jobId ?? null;
+  }
+
+  /** Private work never claims an output or presents a formal export progress dialog. */
+  async renderIdle(input: FrozenExportInput, signal: AbortSignal, progress: IdleProgress): Promise<IdleRenderResult> {
+    const { candidate } = input;
+    const { project, scope, renderSettings: settings } = candidate;
+    const { shots, durationMs } = scope ? resolveExportScope(project, scope) :
+      { shots: project.shots, durationMs: projectDurationMs(project) };
+    const totalFrames = formalFrameCount(durationMs, settings.fps);
+    const skip = (reason: string): IdleRenderResult => ({ status: 'skipped', reason, totalFrames, elapsedMs: 0,
+      renderedFrames: 0, encoderInputFrames: 0, encodedReuseFrames: 0 });
+    if (!this.visualIntermediate?.active || !this.mediaAdapter || !this.renderer.loadFormal ||
+        this.renderer.directTargetOutput || !('format' in settings) || settings.format !== 'mp4' ||
+        process.env.PANDA_STAGE_O1_MEASURE_TRANSPORT === '1') return skip('unsupported-route');
+    const frozen = { ...input, idleRender: true as const };
+    const visual = frozenVisualInputs(frozen, shots, this.visualIntermediate.subtitleEnvironment);
+    if (visual.reason) return skip(visual.reason);
+    if (!(await this.cacheBudget?.plan())?.writable) return skip('low-space');
+    signal.throwIfAborted();
+    if (this.activeJob || this.foregroundOwnsRenderer || this.foregroundRequest || this.cacheChange) return skip('busy');
+    const active = this.createJob({ durationMs, fps: settings.fps, idleProgress: progress });
+    const abort = () => this.cancelJob(active.jobId);
+    signal.addEventListener('abort', abort, { once: true });
+    try {
+      const completion = this.executeFormalExport(active, frozen, async () => signal.throwIfAborted(), this.mediaAdapter, true);
+      active.completion = completion;
+      return await completion;
+    } finally {
+      signal.removeEventListener('abort', abort);
+      this.jobs.delete(active.jobId);
+    }
+  }
+
+  async interruptIdle() {
+    const active = this.activeJob;
+    if (!active?.idleProgress) return;
+    this.cancelJob(active.jobId);
+    await this.waitForJob(active.jobId);
   }
 
   private supportsRawFrames(settings: { width: number; height: number }) {
@@ -379,6 +430,8 @@ export class ExportService {
    * settles, including cancellation or publication failure.
    */
   async acquireForegroundRenderer(signal: AbortSignal): Promise<() => void> {
+    signal.throwIfAborted();
+    if (this.activeJob?.idleProgress) await this.interruptIdle();
     signal.throwIfAborted();
     if (this.foregroundRequest || this.foregroundOwnsRenderer) {
       throw new Error('A foreground renderer turn is already requested.');
@@ -475,7 +528,7 @@ export class ExportService {
   }
 
   cancelActiveJob(): boolean {
-    const jobId = this.getActiveJobId();
+    const jobId = this.activeJob?.jobId;
     return jobId ? this.cancelJob(jobId) : false;
   }
 
@@ -1408,12 +1461,17 @@ export class ExportService {
     }
   }
 
+  private executeFormalExport(active: ActiveJob, input: FrozenExportInput, check: () => Promise<void>,
+    adapter: FullProbeMediaAdapter): Promise<FullProbeExportResult>;
+  private executeFormalExport(active: ActiveJob, input: FrozenExportInput, check: () => Promise<void>,
+    adapter: FullProbeMediaAdapter, idle: true): Promise<IdleRenderResult>;
   private async executeFormalExport(
     active: ActiveJob,
     input: FrozenExportInput,
     assertOutputTargetUnchanged: () => Promise<void>,
     adapter: FullProbeMediaAdapter,
-  ): Promise<FullProbeExportResult> {
+    idle = false,
+  ): Promise<FullProbeExportResult | IdleRenderResult> {
     const record = this.requireJob(active.jobId);
     const startedAt = performance.now();
     const project = input.candidate.project;
@@ -1500,7 +1558,7 @@ export class ExportService {
       };
       const mediaDirectory = jobDirectory;
       const [audioPreparation, videoPreparation] = await Promise.allSettled([
-        prepareMedium(() => gif || ('audio' in settings && !settings.audio) ? Promise.resolve(null) :
+        prepareMedium(() => idle || gif || ('audio' in settings && !settings.audio) ? Promise.resolve(null) :
           this.prepareFormalAudioMixPlan(input, mediaDirectory, adapter, preparationSignal)),
         prepareMedium(() => this.prepareVideoFrameSupply(
           range ? { ...project, shots: range.shots } : project,
@@ -1514,7 +1572,7 @@ export class ExportService {
       const videoSupply = videoPreparation.value;
 
       mark('mediaPreparationMs');
-      const silentVideoPath = audioMixPlan
+      const silentVideoPath = idle || audioMixPlan
         ? path.join(jobDirectory, 'formal-silent.' + ('format' in settings ? settings.format : 'mp4'))
         : finalOutputStagingPath;
       const quality = 'quality' in settings ? settings.quality : undefined;
@@ -1561,7 +1619,9 @@ export class ExportService {
       };
       let checkpoint = await openCheckpoint();
       let renderPathStable = true;
-      const encoderIdentity = audioMixPlan && checkpoint && !h264Encoder && !webmAlpha
+      const warmTrack = idle && 'audio' in settings && settings.audio &&
+        (range?.shots ?? project.shots).some(shot => shot.audioClips.length);
+      const encoderIdentity = (warmTrack || audioMixPlan) && checkpoint && !h264Encoder && !webmAlpha
         ? await adapter.getResumeEncoderIdentity?.().catch(() => undefined)
         : undefined;
       const getEncodedCheckpoint = () => encoderIdentity && renderPathStable && this.visualIntermediate?.active &&
@@ -1864,6 +1924,18 @@ export class ExportService {
         if (!segmented) mark(pipe ? 'encoderTailMs' : 'encodeMs');
         if (this.visualIntermediate?.active && cachePlan?.writable !== false) await encodedToRetain?.retain(silentVideoPath, signal);
         this.throwIfCancelled(active);
+      }
+      if (idle) {
+        // Only derived files under Main's cache survive. No audio mux, publish,
+        // approval token consumption, or claim that a deliverable was created.
+        const ready = restoredVideo || await encodedToRetain?.available();
+        await this.cleanupDirectory(record, jobDirectory);
+        jobDirectory = null;
+        this.throwIfCancelled(active);
+        await visualReuse?.publish();
+        return { status: ready ? 'ready' : 'partial', totalFrames: record.totalFrames, renderedFrames, encoderInputFrames,
+          encodedReuseFrames: restoredVideo ? record.totalFrames : render.encodedFramesReused ?? 0,
+          elapsedMs: Math.round(performance.now() - startedAt) };
       }
       if (audioMixPlan) {
         record.phase = 'muxing';
@@ -2469,6 +2541,7 @@ export class ExportService {
   }
 
   private createJob(config: {
+    idleProgress?: IdleProgress;
     durationMs: number;
     fps: ExportOutputFps;
     attemptId?: string;
@@ -2501,6 +2574,7 @@ export class ExportService {
       jobId,
       controller: new AbortController(),
       acceptsCancellation: true,
+      idleProgress: config.idleProgress,
     };
     this.jobs.set(jobId, record);
     this.activeJob = active;
@@ -2605,6 +2679,10 @@ export class ExportService {
   }
 
   private emit(record: ExportJobRecord): void {
+    if (this.activeJob?.idleProgress && this.activeJob.jobId === record.jobId) {
+      this.activeJob.idleProgress(record.completedFrames, record.totalFrames);
+      return;
+    }
     const update: ExportJobUpdate = {
       jobId: record.jobId,
       ...(record.attemptId ? { attemptId: record.attemptId } : {}),

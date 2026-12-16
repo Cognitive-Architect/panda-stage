@@ -11,7 +11,7 @@ const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(va
  * verified each media digest. A mixed soundtrack never bypasses that step. */
 export function frozenVisualInputs(input: FrozenExportInput, shots: Project['shots'], fontEnvironment?: string) {
   const { candidate, media } = input;
-  const visual = visualManifest(candidate, shots, fontEnvironment);
+  const visual = visualManifest(candidate, shots, fontEnvironment, input.idleRender);
   if (visual.reason) return visual;
   const images = media.filter(item => item.kind === 'image');
   if (new Set(images.map(item => item.assetId)).size !== visual.images.size || media.some(item => item.kind === 'video') ||
@@ -23,9 +23,10 @@ export function frozenVisualInputs(input: FrozenExportInput, shots: Project['sho
 
 /** Metadata alone suffices for an estimate. Formal restoration always goes
  * through frozenVisualInputs and verifies the actual media and cached bytes. */
-export function visualManifest(candidate: FrozenExportInput['candidate'], shots: Project['shots'], fontSession: string = localFontSession) {
+export function visualManifest(candidate: FrozenExportInput['candidate'], shots: Project['shots'], fontSession: string = localFontSession,
+  idleRender = false) {
   const { project } = candidate;
-  if (candidate.dirtyAtCapture !== false || !candidate.projectRoot || candidate.projectId !== project.id ||
+  if ((candidate.dirtyAtCapture !== false && !idleRender) || !candidate.projectRoot || candidate.projectId !== project.id ||
       !Array.isArray(candidate.mediaManifest) || !shots.length) return { reason: 'snapshot-ineligible' } as const;
   if (shots.some(shot => shot.sharedSceneLink)) return { reason: 'shared-scene' } as const;
   if (shots.some(shot => shot.layers.some(layer =>

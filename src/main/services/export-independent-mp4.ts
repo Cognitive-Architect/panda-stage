@@ -106,9 +106,9 @@ export async function planShotSegments(candidate: FrozenExportInput['candidate']
   return index === frameCount && layout.length > 1 ? layout : undefined;
 }
 
-export function supportsIndependentMp4(candidate: FrozenExportInput['candidate'], frameCount: number) {
+export function supportsIndependentMp4(candidate: FrozenExportInput['candidate'], frameCount: number, idleRender = false) {
   const { project, renderSettings: settings } = candidate;
-  return candidate.projectRoot && project.id === candidate.projectId && candidate.dirtyAtCapture === false &&
+  return candidate.projectRoot && project.id === candidate.projectId && (candidate.dirtyAtCapture === false || idleRender) &&
     'format' in settings && settings.format === 'mp4' && !('videoBitrateKbps' in settings && settings.videoBitrateKbps !== undefined) &&
     candidate.cameraMode === 'static' && !(settings.width % 2 || settings.height % 2) &&
     frameCount <= settings.fps * 2 * maximumSegments;
@@ -120,7 +120,7 @@ export async function planIndependentMp4Segments(input: FrozenExportInput, frame
   const { candidate } = input;
   const { project, renderSettings: settings } = candidate;
   const size = settings.fps * 2;
-  if (!supportsIndependentMp4(candidate, frameCount)) return undefined;
+  if (!supportsIndependentMp4(candidate, frameCount, input.idleRender)) return undefined;
   if (shotPayload) return planShotSegments(candidate, frozenVisualInputs(input, scopedShots, fontEnvironment), frames,
     frameCount, route, encoder, shotPayload === 'rgba', signal);
   if (frameCount <= size) return undefined;
