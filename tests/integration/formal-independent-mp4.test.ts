@@ -36,12 +36,16 @@ it('joins verified independent GOPs, rerenders only the edited interval and reco
     const saved = buildProject();
     const { shots: [original] } = saved;
     const audioId = randomUUID();
+    const exclusiveId = randomUUID();
+    const exclusive = saved.assets.find(asset => asset.kind === 'image')!;
     const shots = [2000, 2000, 500].map((durationMs, index) => ({
       ...original!, id: randomUUID(), name: 'Shot ' + index, durationMs,
-      layers: original!.layers.filter(layer => layer.source.kind === 'asset'),
+      layers: original!.layers.filter(layer => layer.source.kind === 'asset').map((layer, layerIndex) =>
+        index === 1 && layerIndex === 1 ? { ...layer, source: { kind: 'asset', assetId: exclusiveId } } : layer),
       dialogues: [], audioClips: [], timelineEvents: [],
     }));
-    const common = ProjectSchema.parse({ ...saved, shots, assets: [...saved.assets, {
+    const common = ProjectSchema.parse({ ...saved, shots, assets: [...saved.assets,
+      { ...exclusive, id: exclusiveId, name: 'Exclusive mid-shot still', relativePath: 'assets/exclusive.png' }, {
       id: audioId, kind: 'audio', name: 'Tone', relativePath: 'assets/tone.wav', mimeType: 'audio/wav',
       durationMs: 200, metadata: { status: 'ready', warnings: [] },
     }] });
@@ -60,10 +64,9 @@ it('joins verified independent GOPs, rerenders only the edited interval and reco
       ...shots[0]!.layers.flatMap(layer => layer.source.kind === 'asset' ? [{
         kind: 'image' as const, assetId: layer.source.assetId, mimeType: 'image/png' as const, bytes: keyImage,
       }] : []),
+      { kind: 'image', assetId: exclusiveId, mimeType: 'image/png', bytes: keyImage },
       { kind: 'audio', assetId: audioId, mimeType: 'audio/wav', bytes: Uint8Array.from(await readFile(audioPath)) },
     ];
-    const mediaManifest = media.map(item => ({ assetId: item.assetId, kind: item.kind, mimeType: item.mimeType,
-      sha256: createHash('sha256').update(item.bytes!).digest('hex') }));
     let captures: number[] = [];
     let loaded: ExportLoadFormalRequest;
     let rejectedJoin = false;
@@ -77,16 +80,23 @@ it('joins verified independent GOPs, rerenders only the edited interval and reco
       loadFormal: async request => { loaded = request; return { jobId: request.jobId, acknowledged: true }; },
       renderFrame: async request => {
         captures.push(request.frameIndex);
+        const shot = loaded.project.shots.find(shot => shot.id === request.shotId);
+        const changedTexture = shot?.id === shots[1]!.id && loaded.media.some(item => item.assetId === exclusiveId &&
+          !Buffer.from(item.bytes).equals(Buffer.from(keyImage)));
         return { ...request, width, height, pngBytes: pixelFrame(request.frameIndex,
-          loaded.project.shots.find(shot => shot.id === request.shotId)?.name === 'Changed visual') };
+          shot?.name === 'Changed visual' && !changedTexture) };
       },
       cancelJob: () => true,
     };
-    const deliver = async (name: string, doc: typeof project, identity = 'raster-a') => {
+    const deliver = async (name: string, doc: typeof project, replaceTexture = false) => {
       const outputPath = path.join(root, name + '.mp4');
-      const service = new ExportService(renderer, fs, adapter, new ExportVisualIntermediate(mediaRoot, identity));
+      const service = new ExportService(renderer, fs, adapter, new ExportVisualIntermediate(mediaRoot, 'raster-a'));
       captures = [];
-      const result = await service.startFormalExport({ media, candidate: {
+      const frozen = replaceTexture ? media.map(item => item.assetId === exclusiveId
+        ? { ...item, bytes: pixelFrame(1, true) } : item) : media;
+      const mediaManifest = frozen.map(item => ({ assetId: item.assetId, kind: item.kind, mimeType: item.mimeType,
+        sha256: createHash('sha256').update(item.bytes!).digest('hex') }));
+      const result = await service.startFormalExport({ media: frozen, candidate: {
         project: doc, projectId: doc.id, openInstanceId: 1, projectRoot: root, dirtyAtCapture: false,
         cameraMode: 'static', mediaManifest, outputIntent: { targetPath: outputPath, overwriteApproved: false },
         renderSettings: configureFormalOutput({ ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width, height, fps }, 'mp4'),
@@ -117,6 +127,13 @@ it('joins verified independent GOPs, rerenders only the edited interval and reco
     expect(repaired.captures).toEqual(Array.from({ length: 12 }, (_, index) => index + 96));
     expect(repaired.result.render).toMatchObject({ encodedSegmentsReused: 2, encodedFramesReused: 96 });
     expect(await decoded(repaired.outputPath)).toEqual(revisedPixels);
+
+    // The middle Shot's exclusive frozen image changes without editing the
+    // original Project snapshot. Outer plain bitmap scopes remain provably valid.
+    const relinked = await deliver('relinked-mid-shot', edited, true);
+    expect(relinked.result.render).toMatchObject({ encodedSegmentsReused: 2, encodedFramesReused: 60 });
+    expect(relinked.captures).toEqual(Array.from({ length: 48 }, (_, index) => index + 48));
+    expect(await decoded(relinked.outputPath)).toEqual(firstPixels);
 
     rejectedJoin = true;
     const fallback = await deliver('safe-fallback', edited);

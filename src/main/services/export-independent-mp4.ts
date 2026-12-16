@@ -11,7 +11,7 @@ import { EncodedExportCheckpoint } from './export-encoded-checkpoint';
 import { isFrozenStill } from './export-still-shot';
 
 type Adapter = Pick<FFmpegAdapter, 'encodeIndependentMp4Segment' | 'inspectIndependentMp4' | 'joinIndependentMp4Segments'>;
-type Layout = { from: number; count: number; cacheKey: string; name: string };
+type Layout = { from: number; count: number; cacheKey: string; legacyKey?: string; name: string };
 type Profile = { width: number; height: number; fps: ExportOutputFps; quality?: 'standard' | 'high' | 'compact' };
 const maximumSegments = 48;
 const segmentCacheBytes = 2 * 1024 * 1024;
@@ -38,29 +38,53 @@ export function planIndependentMp4Segments(input: FrozenExportInput, frames: Ite
   const { shots, ...catalog } = project;
   Reflect.deleteProperty(catalog, 'updatedAt');
   const identity = hash(['closed-h264-cfr-v1', route, encoder, candidate.projectRoot, catalog, settings, sources]);
+  const preciseIdentity = hash(['closed-h264-cfr-v2', route, encoder, candidate.projectRoot, project.id,
+    project.schemaVersion, project.width, project.height, project.fps, settings]);
+  const sourceById = new Map(sources.map(row => [row[0], row]));
+  const projectAssets = new Map(project.assets.map(asset => [asset.id, asset]));
   const known = new Map(shots.map(shot => [shot.id, shot]));
-  const shotIdentities = new Map<string, string>();
+  const shotIdentities = new Map<string, { legacy: string; fallback: string; exact?: string }>();
   const chunks: Layout[] = [];
   let pending: Array<[string, number, number]> = [];
+  let legacy: Array<[string, number, number]> = [];
+  let hasExactScope = false;
   let index = 0;
   for (const frame of frames) {
     const shot = known.get(frame.shotId);
     if (!shot || shot.dialogues.length || frame.frameIndex !== index) return undefined;
     let shotKey = shotIdentities.get(shot.id);
     if (!shotKey) {
-      // Stable visual scopes survive an audio-only edit. All catalogs and
-      // frozen visual bytes are still conservative cross-Shot dependencies.
+      // Preserve the old conservative key for complex layers and in-place
+      // upgrades. Plain image shots cannot depend on other catalog entries.
       const visual = { ...shot };
       Reflect.deleteProperty(visual, 'audioClips');
-      shotKey = hash(visual);
+      const legacyShot = hash(visual);
+      shotKey = { legacy: legacyShot, fallback: hash([identity, legacyShot]) };
+      if (!shot.sharedSceneLink && !shot.retainedBeyondDuration && shot.timelineEvents.every(event =>
+        event.type === 'visibility' || event.type === 'flip' || event.type === 'move') &&
+        shot.layers.every(layer => layer.source.kind === 'asset' && !layer.visualPlaceholder && !layer.pinWarp &&
+          !layer.visualEffects && !layer.maskTargets && !layer.parentAttachment &&
+          !layer.parentKeys?.some(key => key.parentAttachment) && !layer.shotMotion &&
+          sourceById.has(layer.source.assetId) && projectAssets.get(layer.source.assetId)?.kind === 'image')) {
+        const assets = [...new Set(shot.layers.flatMap(layer => layer.source.kind === 'asset' ? [layer.source.assetId] : []))].sort();
+        shotKey.exact = hash([visual, assets.map(id => [projectAssets.get(id), sourceById.get(id)])]);
+      }
       shotIdentities.set(shot.id, shotKey);
     }
-    pending.push([shotKey, frame.shotLocalTimeMs, frame.sourceTimeMs ?? frame.timeMs]);
+    hasExactScope ||= Boolean(shotKey.exact);
+    const sourceTime = frame.sourceTimeMs ?? frame.timeMs;
+    pending.push([shotKey.exact ?? shotKey.fallback, frame.shotLocalTimeMs, sourceTime]);
+    legacy.push([shotKey.legacy, frame.shotLocalTimeMs, sourceTime]);
     index++;
     if (pending.length === size || index === frameCount) {
-      chunks.push({ from: index - pending.length, count: pending.length, cacheKey: hash([identity, pending]),
+      const previous = hash([identity, legacy]);
+      chunks.push({ from: index - pending.length, count: pending.length,
+        cacheKey: hasExactScope ? hash([preciseIdentity, pending]) : previous,
+        ...(hasExactScope ? { legacyKey: previous } : {}),
         name: 'segment-' + String(chunks.length).padStart(3, '0') + '.mp4' });
       pending = [];
+      legacy = [];
+      hasExactScope = false;
     }
   }
   return index === frameCount && pending.length === 0 ? chunks : undefined;
@@ -105,13 +129,24 @@ export async function runIndependentMp4<T>(options: {
         if (index === chunk.from) {
           restored = false;
           const slot = privateCache && path.join(privateCache, String(currentIndex));
-          cache = slot && await ownedFolder(slot) ? new EncodedExportCheckpoint(slot, chunk.cacheKey, segmentCacheBytes) : undefined;
+          const usableSlot = slot && await ownedFolder(slot) ? slot : undefined;
+          cache = usableSlot ? new EncodedExportCheckpoint(usableSlot, chunk.cacheKey, segmentCacheBytes) : undefined;
           const file = path.join(directory, chunk.name);
-          if (await cache?.restore(file, signal)) {
+          const currentHit = await cache?.restore(file, signal);
+          const priorHit = !currentHit && usableSlot && chunk.legacyKey
+            ? await new EncodedExportCheckpoint(usableSlot, chunk.legacyKey, segmentCacheBytes).restore(file, signal)
+            : false;
+          if (currentHit || priorHit) {
             try {
               const found = await validate(file, chunk);
               restored = !signature || signature === found;
-              if (restored) { signature ??= found; encodedSegmentsReused++; encodedFramesReused += chunk.count; }
+              if (restored) {
+                signature ??= found;
+                assertRoute();
+                if (priorHit) await cache?.retain(file, signal);
+                encodedSegmentsReused++;
+                encodedFramesReused += chunk.count;
+              }
             } catch { /* Rebuild the invalid or incompatible segment. */ }
             if (!restored) await unlink(file);
           }
