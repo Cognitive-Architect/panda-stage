@@ -3,7 +3,7 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ProjectSchema, type Project } from '../../src/domain';
-import type { AssetCanvasImageReadResponse } from '../../src/shared/asset-canvas-image-api';
+import type { AssetCanvasImageReadResponse, AssetCanvasImageSourceChanges } from '../../src/shared/asset-canvas-image-api';
 import {
   useProductPreviewImages,
   type ProductPreviewAssetLoadState,
@@ -45,19 +45,22 @@ let readAsset: ReturnType<typeof vi.fn>;
 let createdUrls: string[];
 let revokedUrls: string[];
 let priorPandaStageDescriptor: PropertyDescriptor | undefined;
+let sourceChanges: ((changes: AssetCanvasImageSourceChanges) => void) | undefined;
 
 function PreviewImageHookHarness({
   scope,
+  frozen = false,
 }: {
   scope: ProductPreviewImageScopeInput;
+  frozen?: boolean;
 }) {
-  state = useProductPreviewImages(PROJECT_ROOT, project, scope);
+  state = useProductPreviewImages(PROJECT_ROOT, project, scope, [], frozen ? readAsset : undefined);
   return createElement('output', { 'data-status': state.status });
 }
 
-async function renderScope(scope: ProductPreviewImageScopeInput): Promise<void> {
+async function renderScope(scope: ProductPreviewImageScopeInput, frozen = false): Promise<void> {
   await act(async () => {
-    root.render(createElement(PreviewImageHookHarness, { scope }));
+    root.render(createElement(PreviewImageHookHarness, { scope, frozen }));
     await new Promise((resolve) => setTimeout(resolve, 0));
   });
 }
@@ -69,6 +72,7 @@ describe('useProductPreviewImages retention scope updates', () => {
       .IS_REACT_ACT_ENVIRONMENT = true;
     project = previewProject();
     state = undefined;
+    sourceChanges = undefined;
     createdUrls = [];
     revokedUrls = [];
     readAsset = vi.fn(async ({ assetId }: { assetId: string }) =>
@@ -80,7 +84,13 @@ describe('useProductPreviewImages retention scope updates', () => {
     );
     Object.defineProperty(window, 'pandaStage', {
       configurable: true,
-      value: { assets: { readCanvasImage: readAsset } },
+      value: { assets: {
+        readCanvasImage: readAsset,
+        onCanvasImageSourceChanges: (listener: typeof sourceChanges) => {
+          sourceChanges = listener;
+          return () => { if (sourceChanges === listener) sourceChanges = undefined; };
+        },
+      } },
     });
     vi.spyOn(URL, 'createObjectURL').mockImplementation(() => {
       const url = `blob:preview-hook-${createdUrls.length + 1}`;
@@ -104,6 +114,26 @@ describe('useProductPreviewImages retention scope updates', () => {
       Reflect.deleteProperty(window, 'pandaStage');
     }
     vi.restoreAllMocks();
+  });
+
+  it('listens for exact live-source invalidation but leaves injected frozen readers alone', async () => {
+    const scope = { requiredAssetIds: [IDS.assetBg, IDS.assetChar] };
+    await renderScope(scope);
+    expect(sourceChanges).toBeTypeOf('function');
+    const previous = state!.urls;
+    await act(async () => {
+      sourceChanges?.([{ projectRoot: PROJECT_ROOT, assetId: IDS.assetBg, sha256: HASH }]);
+      await new Promise(resolve => setTimeout(resolve, 0));
+    });
+    expect(state?.status).toBe('ready');
+    expect(state?.urls[IDS.assetBg]).not.toBe(previous[IDS.assetBg]);
+    expect(state?.urls[IDS.assetChar]).toBe(previous[IDS.assetChar]);
+    expect(readAsset).toHaveBeenCalledTimes(3);
+
+    await renderScope(scope, true);
+    expect(state?.status).toBe('ready');
+    expect(sourceChanges).toBeUndefined();
+    expect(readAsset).toHaveBeenCalledTimes(5);
   });
 
   it('commits a retention-only transition and revokes a no-longer-retained URL', async () => {
