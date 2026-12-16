@@ -47,8 +47,9 @@ function plate() {
   function paint(out: Uint8Array, regions?: readonly Row[]) {
     for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
       if (regions && !regions.some(area => contains(area, x, y))) continue;
-      const top = world.children.findLast(node => node.isVisible() && contains(node.area, x, y));
-      out[y * width + x] = top?.shade ?? 0;
+      let shade = 0;
+      for (const node of world.children) if (node.isVisible() && contains(node.area, x, y)) shade = node.shade;
+      out[y * width + x] = shade;
     }
   }
   const drawFull = vi.fn(() => paint(pixels));
