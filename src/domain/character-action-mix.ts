@@ -1,7 +1,7 @@
-import { evaluateAnimationTrackAtTime, type EvaluatedAnimationValue } from './evaluate-animation-core';
+import { evaluateAnimationEase, evaluateAnimationTrackAtTime, type EvaluatedAnimationValue } from './evaluate-animation-core';
 import type { AnimationProperty } from './models/animationCore';
 import type { AdaptivePartsCharacter, LayeredCharacterAction } from './models/character';
-import type { CharacterActionBlendMode, CharacterActionChannelMask } from './models/timeline-event';
+import type { CharacterActionEvent, CharacterActionBlendMode, CharacterActionChannelMask } from './models/timeline-event';
 
 /**
  * Deterministic NLA mixer for overlapping Character action segments (adapted
@@ -67,7 +67,7 @@ export function compareCharacterActionMixSegments(
 
 /** Compute effective NLA weight at `shotTimeMs`, incorporating optional fade-in / fade-out transitions. */
 export function resolveActionEventEffectiveWeight(
-  event: { readonly startMs: number; readonly endMs: number; readonly weight?: number; readonly fadeInMs?: number; readonly fadeOutMs?: number },
+  event: Pick<CharacterActionEvent, 'startMs' | 'endMs' | 'weight' | 'fadeInMs' | 'fadeOutMs' | 'fadeInCurve' | 'fadeOutCurve'>,
   shotTimeMs: number,
 ): number {
   const baseWeight = event.weight ?? 1;
@@ -76,13 +76,13 @@ export function resolveActionEventEffectiveWeight(
   if (event.fadeInMs && event.fadeInMs > 0) {
     const elapsed = shotTimeMs - event.startMs;
     if (elapsed < event.fadeInMs) {
-      factor = Math.min(factor, Math.max(0, elapsed / event.fadeInMs));
+      factor = Math.min(factor, evaluateAnimationEase(Math.max(0, elapsed / event.fadeInMs), event.fadeInCurve?.interpolation ?? 'linear', event.fadeInCurve?.curve));
     }
   }
   if (event.fadeOutMs && event.fadeOutMs > 0) {
     const remaining = event.endMs - shotTimeMs;
     if (remaining < event.fadeOutMs) {
-      factor = Math.min(factor, Math.max(0, remaining / event.fadeOutMs));
+      factor = Math.min(factor, evaluateAnimationEase(Math.max(0, remaining / event.fadeOutMs), event.fadeOutCurve?.interpolation ?? 'linear', event.fadeOutCurve?.curve));
     }
   }
   return Math.max(0, Math.min(1, baseWeight * factor));

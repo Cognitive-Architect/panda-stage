@@ -27,6 +27,7 @@ import {
   CharacterBoneService,
   CharacterMotionService,
   characterMotionValues,
+  characterActionInstanceTargetValues,
   pasteCharacterActionInstancePose,
   characterNodeCompositeKeyEasing,
   characterNodeCompositeKeyTimes,
@@ -441,8 +442,19 @@ const ADAPTERS: Record<MotionLaneKind, MotionTargetAdapter> = {
       selectionStore.getSelectedBoneId() === boneIdFromTargetKey(targetId),
     select: (targetId) =>
       selectionStore.selectBone(boneIdFromTargetKey(targetId)),
+    instanceKeyRefs: (edit, id) => characterActionInstanceKeyRefs(edit, sourceTarget(id)),
+    instanceHasOutgoingInterval: (edit, id, t) => characterActionInstanceHasOutgoingIntervalAtShotTime(edit, sourceTarget(id), t),
+    instanceEasing: (edit, id, t) => characterActionInstanceCompositeKeyEasingAtShotTime(edit, sourceTarget(id), t),
+    instanceDeleteKey: (project, edit, id, t) => deleteCharacterActionInstanceKeyAtSourceFrame(project, edit, sourceTarget(id), t),
+    instanceRetimeKeys: (project, edit, id, times, delta) => retimeCharacterActionInstanceSourceKeys(project, edit, sourceTarget(id), times, delta),
+    instanceSetEasing: (project, edit, id, t, easing) => setCharacterActionInstanceKeyEasingAtSourceFrame(project, edit, sourceTarget(id), t, easing),
+
   },
 };
+
+function sourceTarget(targetId: string) {
+  return targetId.startsWith(BONE_TARGET_PREFIX) ? { boneId: boneIdFromTargetKey(targetId) } : targetId;
+}
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : '动作关键帧操作失败，请重试。';
@@ -832,10 +844,12 @@ export function CharacterMotionLane({
    * #1506 F7: the lane marker identity. Shot times are only the display
    * projection of an event/action/source-frame (+ displayed loop cycle).
    */
-  const instanceKeyRefsFor = (targetId: string): CharacterActionInstanceKeyRef[] | null =>
-    laneMode === 'v1' && instanceEdit && adapter.instanceKeyRefs
-      ? adapter.instanceKeyRefs(instanceEdit, targetId)
-      : null;
+  const instanceKeyRefsFor = (targetId: string): CharacterActionInstanceKeyRef[] | null => {
+    if (laneMode !== 'v1' || !instanceEdit) return null;
+    const refs = (targetId.startsWith(BONE_TARGET_PREFIX) ? ADAPTERS.bone : adapter).instanceKeyRefs?.(instanceEdit, targetId);
+    return refs && (!targetId.startsWith(BONE_TARGET_PREFIX) || instanceEdit.action.boneTracks?.some(track =>
+      track.boneId === boneIdFromTargetKey(targetId))) ? refs : null;
+  };
   const instanceKeyTimesFor = (targetId: string): number[] | null => {
     const refs = instanceKeyRefsFor(targetId);
     return refs
@@ -878,26 +892,19 @@ export function CharacterMotionLane({
       instanceEdit.loopIndex,
     );
   };
-  /**
-   * #1490/#1492 composition: Part rows use the lane adapter (which can report
-   * the active instance copy's source keys), while Bone rows route through the
-   * bone adapter. The instance-copy mapping is only valid for the lane adapter,
-   * so a namespaced `bone:` target never asks the action-copy resolver about a
-   * bone id.
-   */
   const keyTimesFor = (
     targetId: string,
     targetAdapter: MotionTargetAdapter = adapter,
   ): number[] =>
-    (targetAdapter === adapter ? instanceKeyTimesFor(targetId) : null) ??
+    instanceKeyTimesFor(targetId) ??
     targetAdapter.keyTimes(layer, targetId);
   const hasOutgoingIntervalFor = (
     targetId: string,
     shotTimeMs: number,
     targetAdapter: MotionTargetAdapter = adapter,
   ): boolean => {
-    if (targetAdapter === adapter && instanceEdit && adapter.instanceHasOutgoingInterval) {
-      return adapter.instanceHasOutgoingInterval(instanceEdit, targetId, shotTimeMs);
+    if (instanceKeyTimesFor(targetId) && instanceEdit && targetAdapter.instanceHasOutgoingInterval) {
+      return targetAdapter.instanceHasOutgoingInterval(instanceEdit, targetId, shotTimeMs);
     }
     return targetAdapter.hasOutgoingInterval(layer, targetId, shotTimeMs);
   };
@@ -906,17 +913,14 @@ export function CharacterMotionLane({
     shotTimeMs: number,
     targetAdapter: MotionTargetAdapter = adapter,
   ): AnimationInterpolation | null => {
-    if (targetAdapter === adapter && instanceEdit && adapter.instanceEasing) {
-      return adapter.instanceEasing(instanceEdit, targetId, shotTimeMs);
+    if (instanceKeyTimesFor(targetId) && instanceEdit && targetAdapter.instanceEasing) {
+      return targetAdapter.instanceEasing(instanceEdit, targetId, shotTimeMs);
     }
     return targetAdapter.easing(layer, targetId, shotTimeMs);
   };
   /** Instance-copy source keys are Shot times, so they validate late writes too. */
-  const instanceKeyTimesForTarget = (
-    targetId: string,
-    targetAdapter: MotionTargetAdapter,
-  ): readonly number[] | undefined =>
-    targetAdapter === adapter ? instanceKeyTimesFor(targetId) ?? undefined : undefined;
+  const instanceKeyTimesForTarget = (targetId: string): readonly number[] | undefined =>
+    instanceKeyTimesFor(targetId) ?? undefined;
   const authoredPartIds =
     laneMode === 'v1'
       ? new Set(
@@ -985,7 +989,7 @@ export function CharacterMotionLane({
    * selected source key still exists on that copy's track.
    */
   const selectedInstanceSelection =
-    activeTarget && activeTargetAdapter === adapter && selectedKey?.targetId === activeTarget
+    activeTarget && selectedKey?.targetId === activeTarget
       ? selectedKey.instance
       : undefined;
   const selectionMatchesDisplayedInstance = Boolean(
@@ -1044,7 +1048,7 @@ export function CharacterMotionLane({
   const canDeleteSelectedKey = instanceSelectionActive
     ? singleSelectedSourceFrameTimeMs !== null && singleSelectedSourceFrameTimeMs !== 0
     : singleSelectedKeyTime !== null && singleSelectedKeyTime !== 0;
-  const sourceClipboardEdit = activeTarget?.startsWith(BONE_TARGET_PREFIX) ? undefined : instanceEdit;
+  const sourceClipboardEdit = activeTarget && instanceKeyRefsFor(activeTarget) ? instanceEdit : undefined;
   const clipboardScope = JSON.stringify([scopeKey, sourceClipboardEdit?.event.id, sourceClipboardEdit?.actionId]);
   const clipboardMatches = clipboard?.scope === clipboardScope;
   const validPasteTime = canPasteMotionKeyAt(currentTimeMs, shot.durationMs);
@@ -1067,9 +1071,7 @@ export function CharacterMotionLane({
     selectTarget(targetKey);
     // A Bone/Part/SOURCE key is not selection of its containing action segment.
     selectionStore.selectCharacterAction(null);
-    const instanceRef = targetKey.startsWith(BONE_TARGET_PREFIX)
-      ? undefined
-      : resolveInstanceRefAt(targetKey, timeMs);
+    const instanceRef = resolveInstanceRefAt(targetKey, timeMs);
     if (instanceRef) {
       // #1507 G1: capture the complete source identity, not just a part + time.
       const identity = {
@@ -1149,7 +1151,9 @@ export function CharacterMotionLane({
     try {
       setError(null);
       const sourceEdit = instanceSelectionActive ? resolveSelectionInstanceEdit(project) : undefined;
-      const pose = sourceEdit ? characterMotionValues(project, {
+      const pose = sourceEdit && activeTarget.startsWith(BONE_TARGET_PREFIX)
+        ? characterActionInstanceTargetValues(sourceEdit, sourceTarget(activeTarget))
+        : sourceEdit ? characterMotionValues(project, {
         shotId: shot.id, layerId: layer.id, partId: activeTarget, timeMs: currentTimeMs,
         autoKey: true, actionEdit: sourceEdit,
       }) : activeTargetAdapter.readPose(project, shot.id, layer.id, activeTarget, singleSelectedKeyTime);
@@ -1186,7 +1190,7 @@ export function CharacterMotionLane({
         instanceId,
         activeTargetAdapter.undoLabels.paste,
         (project) => sourceClipboardEdit
-          ? pasteCharacterActionInstancePose(project, sourceClipboardEdit, activeTarget, clipboard.pose)
+          ? pasteCharacterActionInstancePose(project, sourceClipboardEdit, sourceTarget(activeTarget), clipboard.pose)
           : activeTargetAdapter.pastePose(project, {
           shotId: shot.id,
           layerId: layer.id,
@@ -1277,7 +1281,7 @@ export function CharacterMotionLane({
         ...(instanceSelectionActive
           ? {}
           : { keyTimeMs: singleSelectedKeyTime ?? undefined }),
-        instanceKeyTimes: instanceKeyTimesForTarget(activeTarget, activeTargetAdapter),
+        instanceKeyTimes: instanceKeyTimesForTarget(activeTarget),
       })
     ) {
       reportStale();
@@ -1337,7 +1341,7 @@ export function CharacterMotionLane({
         ...(instanceSelectionActive
           ? {}
           : { keyTimeMs: singleSelectedKeyTime }),
-        instanceKeyTimes: instanceKeyTimesForTarget(activeTarget, activeTargetAdapter),
+        instanceKeyTimes: instanceKeyTimesForTarget(activeTarget),
       })
     ) {
       reportStale();
@@ -1389,7 +1393,7 @@ export function CharacterMotionLane({
     lockSegments?: readonly MotionKeyLockSegment[],
   ) => {
     const times = keyTimesFor(targetKey, targetAdapter).filter((time) => time <= shot.durationMs);
-    const instanceRefs = targetAdapter === adapter ? instanceKeyRefsFor(targetKey) : null;
+    const instanceRefs = instanceKeyRefsFor(targetKey);
     const instanceRow = Boolean(instanceRefs?.length && instanceEdit?.mapping);
     const markerData = (timeMs: number): Record<string, string | undefined> => {
       const base = { 'data-part-id': targetKey, ...extraMarkerAttributes };
@@ -1487,7 +1491,7 @@ export function CharacterMotionLane({
             targetId: targetKey,
             requireSelectedTarget: false,
             keyTimesMs: requiredTimesMs,
-            instanceKeyTimes: instanceKeyTimesForTarget(targetKey, targetAdapter),
+            instanceKeyTimes: instanceKeyTimesForTarget(targetKey),
           })) {
             return false;
           }
@@ -1565,7 +1569,7 @@ export function CharacterMotionLane({
                 targetId: targetKey,
                 requireSelectedTarget: false,
                 keyTimesMs: fromTimesMs,
-                instanceKeyTimes: instanceKeyTimesForTarget(targetKey, targetAdapter),
+                instanceKeyTimes: instanceKeyTimesForTarget(targetKey),
               })) {
                 reportStale();
                 return;

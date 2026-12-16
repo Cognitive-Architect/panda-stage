@@ -5,11 +5,15 @@ import {
   evaluateTargetMotionValues,
   hasTargetOutgoingInterval,
   planTargetKeysRetime,
+  readTargetAuthoredKeyValues,
   setTargetKeyEasing,
   targetCompositeKeyEasing,
   type TargetRetimePolicy,
   type AnimationMotionValues,
 } from '../animation-track-ops';
+import { characterBoneTargetRef } from '../character-bone-pose';
+import { TransformAnimationPropertySchema } from '../models/animationKeys';
+import { resolveEffectiveRig } from '../selectors/layerCharacterAppearance';
 import { characterFaceAndMouthPartIds } from '../character-part-animation';
 import {
   CHARACTER_ACTION_SOURCE_MAX_RATE,
@@ -26,6 +30,7 @@ import {
   resolveCharacterActionSourceSample,
   type CharacterActionSourceKeyIdentity,
   type CharacterActionSourceMapping,
+  type CharacterActionSourceTarget,
 } from '../character-action-source-time';
 import {
   type AnimationKey,
@@ -458,7 +463,7 @@ function upsertInstanceActionTrack(
     const track = tracks[index]!;
     const existing = track.keys.find((key) => key.timeMs === sourceTimeMs);
     const nextKey: AnimationKey = {
-      timeMs: sourceTimeMs,
+      ...existing, timeMs: sourceTimeMs,
       value,
       interpolationToNext: existing?.interpolationToNext ?? interpolation,
     };
@@ -497,7 +502,7 @@ function upsertInstanceActionTrack(
 export function writeCharacterActionInstanceValues(
   project: Project,
   edit: ResolvedCharacterActionInstanceEdit,
-  partId: string,
+  partId: CharacterActionSourceTarget,
   changes: Partial<Record<AnimationProperty, number>>,
 ): Project {
   if (edit.sourceMappingError) {
@@ -511,6 +516,29 @@ export function writeCharacterActionInstanceValues(
     action: currentAction,
     mapping,
   } = currentInstanceEditContext(project, edit);
+  if (typeof partId !== 'string') {
+    const target = characterBoneTargetRef(layer.id, partId.boneId);
+    const bone = resolveEffectiveRig(character, layer).bones?.find(item => item.id === partId.boneId);
+    if (!bone) throw new Error('当前角色中没有此骨骼。');
+    const sourceIndex = actionSourceFrameIndex(edit.sourceFrameTimeMs);
+    if (!isCharacterActionSourceFrameEditable(mapping, sourceIndex)) throw new Error('源关键帧不在可编辑的源时间范围内。');
+    const seedTime = Math.max(0, Math.min(shot.durationMs,
+      Math.round(event.startMs - mapping.sourceStartMs / mapping.playbackRate)));
+    const seeds = evaluateTargetMotionValues(layer.shotMotion?.tracks ?? [], target, seedTime);
+    if (!Object.values(changes).some(value => value !== undefined)) return project;
+    const before = (currentAction.boneTracks ?? []).filter(track => track.boneId === partId.boneId);
+    let tracks: LayeredCharacterAction['tracks'] = before.map(({ boneId, ...track }) => ({ ...track, partId: boneId }));
+    for (const [key, value] of Object.entries(changes)) {
+      if (value === undefined) continue;
+      const property = TransformAnimationPropertySchema.parse(key);
+      const bounded = property === 'transform.rotationDeg'
+        ? Math.max(bone.minDeg ?? -Infinity, Math.min(bone.maxDeg ?? Infinity, value)) : value;
+      const neutral = property === 'transform.scaleX' || property === 'transform.scaleY' ? 1 : 0;
+      tracks = upsertInstanceActionTrack(tracks, partId.boneId, property, frameTimeMs(sourceIndex),
+        bounded, seeds[property] ?? neutral, characterActionSourceExtentMs(currentAction));
+    }
+    return storeActionPartTracks(project, edit, partId, tracks.map(({ property, keys }) => ({ target, property, keys })));
+  }
   const protectedPartIds = characterFaceAndMouthPartIds(character);
   if (protectedPartIds.has(partId)) {
     throw new Error('脸部和嘴型部件由表情系统控制，不能写入动作副本。');
@@ -633,7 +661,8 @@ function currentInstanceEditContext(
   if (!action || !('kind' in action) || !isCharacterActionInstanceCopyForLayer(action, layer.id)) {
     throw new Error('当前动作段已不是独立副本，请重新选择。');
   }
-  if (JSON.stringify(action.tracks) !== JSON.stringify(edit.action.tracks)) {
+  if (JSON.stringify(action.tracks) !== JSON.stringify(edit.action.tracks) ||
+      JSON.stringify(action.boneTracks) !== JSON.stringify(edit.action.boneTracks)) {
     throw new Error('动作关键帧已变化，请重新选择后再操作。');
   }
   const mappingResult = resolveCharacterActionSourceMapping(event, action);
@@ -925,23 +954,39 @@ const SOURCE_RETIME_POLICY: TargetRetimePolicy = {
   },
 };
 
-function actionPartTargetRef(layerId: string, partId: string) {
-  return { kind: 'character-part' as const, layerId, partId };
+function actionPartTargetRef(layerId: string, partId: CharacterActionSourceTarget) {
+  return typeof partId === 'string' ? { kind: 'character-part' as const, layerId, partId } : characterBoneTargetRef(layerId, partId.boneId);
 }
 
 /** Thin adapter: action source tracks -> the shared AnimationCore track shape. */
 function actionPartTracksAsAnimationTracks(
   action: LayeredCharacterAction,
   layerId: string,
-  partId: string,
+  partId: CharacterActionSourceTarget,
 ): AnimationTrack[] {
-  return action.tracks
-    .filter((track) => track.partId === partId)
+  return (typeof partId === 'string' ? action.tracks.filter(track => track.partId === partId)
+    : (action.boneTracks ?? []).filter(track => track.boneId === partId.boneId))
     .map((track) => ({
       target: actionPartTargetRef(layerId, partId),
       property: track.property,
       keys: track.keys,
     }));
+}
+
+export function characterActionInstanceTargetValues(
+  edit: ResolvedCharacterActionInstanceEdit,
+  target: CharacterActionSourceTarget,
+  timeMs = edit.sourceFrameTimeMs,
+): AnimationMotionValues {
+  return evaluateTargetMotionValues(actionPartTracksAsAnimationTracks(edit.action, edit.layerId, target),
+    actionPartTargetRef(edit.layerId, target), timeMs);
+}
+
+export function characterActionInstanceTargetKeyValues(
+  edit: ResolvedCharacterActionInstanceEdit, target: CharacterActionSourceTarget, timeMs: number,
+): Partial<AnimationMotionValues> {
+  return readTargetAuthoredKeyValues(actionPartTracksAsAnimationTracks(edit.action, edit.layerId, target),
+    actionPartTargetRef(edit.layerId, target), timeMs) ?? {};
 }
 
 /** Thin adapter back to the layered-action source tracks, preserving order. */
@@ -994,7 +1039,7 @@ function sourceFrameAtShotTimeMs(
   return { sourceFrameIndex: sample.sourceFrameIndex, sourceFrameTimeMs: sample.sourceFrameTimeMs };
 }
 
-function actionSourceCompositeTimes(edit: ResolvedCharacterActionInstanceEdit, partId: string): number[] {
+function actionSourceCompositeTimes(edit: ResolvedCharacterActionInstanceEdit, partId: CharacterActionSourceTarget): number[] {
   return compositeKeyTimesForTarget(
     actionPartTracksAsAnimationTracks(edit.action, edit.layerId, partId),
     actionPartTargetRef(edit.layerId, partId),
@@ -1003,7 +1048,7 @@ function actionSourceCompositeTimes(edit: ResolvedCharacterActionInstanceEdit, p
 
 export function characterActionInstanceHasOutgoingInterval(
   edit: ResolvedCharacterActionInstanceEdit,
-  partId: string,
+  partId: CharacterActionSourceTarget,
   sourceFrameTimeMs: number,
 ): boolean {
   return hasTargetOutgoingInterval(
@@ -1015,7 +1060,7 @@ export function characterActionInstanceHasOutgoingInterval(
 
 export function characterActionInstanceCompositeKeyEasing(
   edit: ResolvedCharacterActionInstanceEdit,
-  partId: string,
+  partId: CharacterActionSourceTarget,
   sourceFrameTimeMs: number,
 ) {
   return targetCompositeKeyEasing(
@@ -1028,7 +1073,7 @@ export function characterActionInstanceCompositeKeyEasing(
 function storeActionPartTracks(
   project: Project,
   edit: ResolvedCharacterActionInstanceEdit,
-  partId: string,
+  partId: CharacterActionSourceTarget,
   nextTracks: readonly AnimationTrack[],
 ): Project {
   // Re-validate the event/action reference and the source snapshot before the
@@ -1036,7 +1081,13 @@ function storeActionPartTracks(
   const { character, action: current } = currentInstanceEditContext(project, edit);
   const nextAction = LayeredCharacterActionSchema.parse({
     ...current,
-    tracks: replaceActionPartTracks(current, partId, nextTracks),
+    ...(typeof partId === 'string' ? { tracks: replaceActionPartTracks(current, partId, nextTracks) } : {
+      boneTracks: [
+        ...(current.boneTracks ?? []).filter(track => track.boneId !== partId.boneId),
+        ...nextTracks.map(track => ({ boneId: partId.boneId, property: TransformAnimationPropertySchema.parse(track.property),
+          keys: track.keys })),
+      ],
+    }),
   });
   return replaceCharacterActions(
     project,
@@ -1061,7 +1112,7 @@ export interface CharacterActionInstanceKeyRef extends CharacterActionSourceKeyI
  */
 export function characterActionInstanceKeyRefs(
   edit: ResolvedCharacterActionInstanceEdit,
-  partId: string,
+  partId: CharacterActionSourceTarget,
 ): CharacterActionInstanceKeyRef[] {
   const mapping = requireSupportedMapping(edit);
   const refs: CharacterActionInstanceKeyRef[] = [];
@@ -1083,7 +1134,7 @@ export function characterActionInstanceKeyRefs(
     refs.push({
       eventId: edit.event.id,
       actionId: edit.action.id,
-      partId,
+      partId: typeof partId === 'string' ? partId : partId.boneId,
       layerId: edit.layerId,
       sourceFrameIndex,
       sourceFrameTimeMs,
@@ -1104,7 +1155,7 @@ export function characterActionInstanceKeyRefs(
 export function deleteCharacterActionInstanceKeyAtSourceFrame(
   project: Project,
   edit: ResolvedCharacterActionInstanceEdit,
-  partId: string,
+  partId: CharacterActionSourceTarget,
   sourceFrameTimeMs: number,
 ): Project {
   const context = currentInstanceEditContext(project, edit);
@@ -1148,7 +1199,7 @@ export function deleteCharacterActionInstanceKeyAtSourceFrame(
 export function deleteCharacterActionInstanceKey(
   project: Project,
   edit: ResolvedCharacterActionInstanceEdit,
-  partId: string,
+  partId: CharacterActionSourceTarget,
 ): Project {
   return deleteCharacterActionInstanceKeyAtSourceFrame(
     project,
@@ -1187,7 +1238,7 @@ function editableSourceFrameTimes(
 export function retimeCharacterActionInstanceSourceKeys(
   project: Project,
   edit: ResolvedCharacterActionInstanceEdit,
-  partId: string,
+  partId: CharacterActionSourceTarget,
   fromSourceFrameTimesMs: readonly number[],
   sourceDeltaFrames: number,
 ): Project {
@@ -1218,7 +1269,7 @@ export function retimeCharacterActionInstanceSourceKeys(
 /** Plan the source-frame batch without mutating the project. */
 export function planCharacterActionInstanceSourceKeysRetime(
   edit: ResolvedCharacterActionInstanceEdit,
-  partId: string,
+  partId: CharacterActionSourceTarget,
   fromSourceFrameTimesMs: readonly number[],
   sourceDeltaFrames: number,
 ): { changed: boolean; moves: readonly { fromTimeMs: number; toTimeMs: number }[] } {
@@ -1250,14 +1301,14 @@ export function planCharacterActionInstanceSourceKeysRetime(
 export function retimeCharacterActionInstanceKeys(
   project: Project,
   edit: ResolvedCharacterActionInstanceEdit,
-  partId: string,
+  partId: CharacterActionSourceTarget,
   fromShotTimesMs: readonly number[],
   deltaFrames: number,
   sourceDeltaFrames?: number,
 ): Project {
   const mapping = requireSupportedMapping(edit);
   const fromTimesMs = fromShotTimesMs.map((timeMs) => sourceFrameAtShotTimeMs(edit, timeMs).sourceFrameTimeMs);
-  const resolvedSourceDelta = sourceDeltaFrames ?? Math.round(deltaFrames * mapping.playbackRate);
+  const resolvedSourceDelta = sourceDeltaFrames ?? Math.round(deltaFrames * mapping.playbackRate * (mapping.reverse ? -1 : 1));
   return retimeCharacterActionInstanceSourceKeys(
     project,
     edit,
@@ -1270,7 +1321,7 @@ export function retimeCharacterActionInstanceKeys(
 /** Plan an atomic source-key shift for the lane without mutating the project. */
 export function planCharacterActionInstanceKeysRetime(
   edit: ResolvedCharacterActionInstanceEdit,
-  partId: string,
+  partId: CharacterActionSourceTarget,
   fromShotTimesMs: readonly number[],
   deltaFrames: number,
   sourceDeltaFrames?: number,
@@ -1281,7 +1332,7 @@ export function planCharacterActionInstanceKeysRetime(
     edit,
     partId,
     fromTimesMs,
-    sourceDeltaFrames ?? Math.round(deltaFrames * mapping.playbackRate),
+    sourceDeltaFrames ?? Math.round(deltaFrames * mapping.playbackRate * (mapping.reverse ? -1 : 1)),
   );
 }
 
@@ -1289,7 +1340,7 @@ export function planCharacterActionInstanceKeysRetime(
 export function pasteCharacterActionInstancePose(
   project: Project,
   edit: ResolvedCharacterActionInstanceEdit,
-  partId: string,
+  partId: CharacterActionSourceTarget,
   pose: AnimationMotionValues,
 ): Project {
   return writeCharacterActionInstanceValues(project, edit, partId, pose);
@@ -1299,7 +1350,7 @@ export function pasteCharacterActionInstancePose(
 export function setCharacterActionInstanceKeyEasingAtSourceFrame(
   project: Project,
   edit: ResolvedCharacterActionInstanceEdit,
-  partId: string,
+  partId: CharacterActionSourceTarget,
   sourceFrameTimeMs: number,
   interpolationToNext: LayeredCharacterAction['tracks'][number]['keys'][number]['interpolationToNext'],
 ): Project {
@@ -1325,7 +1376,7 @@ export function setCharacterActionInstanceKeyEasingAtSourceFrame(
 export function setCharacterActionInstanceKeyEasing(
   project: Project,
   edit: ResolvedCharacterActionInstanceEdit,
-  partId: string,
+  partId: CharacterActionSourceTarget,
   interpolationToNext: LayeredCharacterAction['tracks'][number]['keys'][number]['interpolationToNext'],
 ): Project {
   return setCharacterActionInstanceKeyEasingAtSourceFrame(
@@ -1340,7 +1391,7 @@ export function setCharacterActionInstanceKeyEasing(
 /** Lane outgoing-interval probe for a marker displayed at `shotTimeMs`. */
 export function characterActionInstanceHasOutgoingIntervalAtShotTime(
   edit: ResolvedCharacterActionInstanceEdit,
-  partId: string,
+  partId: CharacterActionSourceTarget,
   shotTimeMs: number,
 ): boolean {
   const ref = characterActionInstanceKeyRefs(edit, partId)
@@ -1354,7 +1405,7 @@ export function characterActionInstanceHasOutgoingIntervalAtShotTime(
 /** Lane easing probe for a marker displayed at `shotTimeMs`. */
 export function characterActionInstanceCompositeKeyEasingAtShotTime(
   edit: ResolvedCharacterActionInstanceEdit,
-  partId: string,
+  partId: CharacterActionSourceTarget,
   shotTimeMs: number,
 ) {
   const ref = characterActionInstanceKeyRefs(edit, partId)

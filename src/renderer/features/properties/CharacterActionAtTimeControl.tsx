@@ -15,7 +15,7 @@ import {
 import { characterActionMaskBoneIds, characterActionMaskPartIds } from '../../../domain/character-action-mix';
 import { BODY_MASK_PRESETS, resolveCharacterSemanticBoneSlots, resolveCharacterSemanticPartSlots, type BodyMaskPreset } from '../../../domain/character-semantic-slots';
 import type { CharacterActionBlendEdit } from '../../../domain/models/character-performance-event';
-import { AnimationPropertySchema } from '../../../domain/models/animationKeys';
+import { AnimationInterpolationSchema, AnimationPropertySchema } from '../../../domain/models/animationKeys';
 import { isFlaGraphicDefinition, type ProjectAnimationDefinition } from '../../../domain/models/animation';
 import { resolveFlaGraphicPreviewTimeline } from '../../../domain/selectors/animationSourceTimeline';
 import { formatTimecode } from '../timeline/timeGeometry';
@@ -419,6 +419,28 @@ export function CharacterActionAtTimeControl({
                   value={(blend?.referenceTimeMs !== undefined ? blend.referenceTimeMs : existingBlend?.referenceTimeMs) ?? ''}
                   onChange={event => patchBlend({ referenceTimeMs: event.currentTarget.value === '' ? null : event.currentTarget.valueAsNumber })} />
               </label>}
+              <details><summary>交叉淡化</summary>
+                {([
+                  ['淡入', 'fadeInMs', 'fadeInCurve'],
+                  ['淡出', 'fadeOutMs', 'fadeOutCurve'],
+                ] as const).map(([label, timeKey, curveKey]) => {
+                  const timing = blend?.[timeKey] ?? existingBlend?.[timeKey] ?? 0;
+                  const configured = blend?.[curveKey] !== undefined ? blend[curveKey] : existingBlend?.[curveKey];
+                  return <div key={timeKey}>
+                    <label>{label}（毫秒） <input type="number" min={0} max={shot.durationMs} step={1}
+                      value={timing} onChange={event => patchBlend({ [timeKey]: event.currentTarget.valueAsNumber || 0 })} /></label>
+                    {timing > 0 && <label>{label}曲线 <select value={configured?.curve ? 'custom' : configured?.interpolation ?? 'linear'}
+                      onChange={event => {
+                        const easing = AnimationInterpolationSchema.safeParse(event.currentTarget.value);
+                        if (easing.success) patchBlend({ [curveKey]: easing.data === 'linear' ? null : { interpolation: easing.data } });
+                      }}>
+                      <option value="linear">线性</option><option value="ease-in">缓入</option>
+                      <option value="ease-out">缓出</option><option value="ease-in-out">缓入缓出</option>
+                      <option value="step">阶跃</option>{configured?.curve && <option value="custom">自定曲线</option>}
+                    </select></label>}
+                  </div>;
+                })}
+              </details>
               <label>身体区域 <select aria-label="动作身体区域" value=""
                 onChange={event => {
                   const preset = event.currentTarget.value as BodyMaskPreset;

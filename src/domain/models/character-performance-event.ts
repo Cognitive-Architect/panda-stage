@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { CHARACTER_ACTION_SOURCE_MAX_RATE, CHARACTER_ACTION_SOURCE_MIN_RATE } from '../constants';
-import { AnimationPropertySchema } from './animationKeys';
+import { AnimationCurveSchema, AnimationInterpolationSchema, AnimationPropertySchema } from './animationKeys';
 import { CharacterPartInstanceVisualSchema } from './character';
 import { FiniteNumberSchema, IdSchema, MillisecondsSchema, NameSchema } from './common';
 
@@ -21,6 +21,11 @@ export const CharacterActionChannelMaskSchema = z.strictObject({
   properties: z.array(AnimationPropertySchema).max(AnimationPropertySchema.options.length).optional(),
 });
 export type CharacterActionChannelMask = z.infer<typeof CharacterActionChannelMaskSchema>;
+
+export const CharacterActionFadeCurveSchema = z.strictObject({
+  interpolation: AnimationInterpolationSchema,
+  curve: AnimationCurveSchema.optional(),
+});
 
 export const CharacterActionEventSchema = z.object({
   ...TimelineEventBaseShape,
@@ -64,6 +69,8 @@ export const CharacterActionEventSchema = z.object({
   fadeInMs: MillisecondsSchema.optional(),
   /** Optional transition fade-out duration inside this event range (ms). */
   fadeOutMs: MillisecondsSchema.optional(),
+  fadeInCurve: CharacterActionFadeCurveSchema.optional(),
+  fadeOutCurve: CharacterActionFadeCurveSchema.optional(),
   /** V5.03 / #1522 Body-part / Bone channel mask (e.g. upper-body wave + lower-body walk). */
   mask: CharacterActionChannelMaskSchema.optional(),
 }).strict().superRefine((event, context) => {
@@ -120,5 +127,9 @@ export const CharacterActionBlendEditSchema = z.strictObject({
   blendMode: CharacterActionEventSchema.shape.blendMode,
   mask: CharacterActionChannelMaskSchema.nullable().optional(),
   referenceTimeMs: MillisecondsSchema.nullable().optional(),
+  fadeInMs: CharacterActionEventSchema.shape.fadeInMs,
+  fadeOutMs: CharacterActionEventSchema.shape.fadeOutMs,
+  fadeInCurve: CharacterActionFadeCurveSchema.nullable().optional(),
+  fadeOutCurve: CharacterActionFadeCurveSchema.nullable().optional(),
 });
 export type CharacterActionBlendEdit = z.infer<typeof CharacterActionBlendEditSchema>;

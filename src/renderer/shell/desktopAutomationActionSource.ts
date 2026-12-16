@@ -1,11 +1,11 @@
 import type { Project } from '../../domain';
 import { characterMotionValues } from '../../domain/services/CharacterMotionService';
 import { deleteCharacterActionEvent, saveLayeredCharacterAction, upsertCharacterActionEvent } from '../../domain/services/CharacterActionEventService';
-import { characterActionSourceExtentMs, characterActionSourceKeyFrameTimes, resolveCharacterActionSourceMapping } from '../../domain/character-action-source-time';
+import { characterActionSourceExtentMs, characterActionSourceKeyFrameTimes, resolveCharacterActionSourceMapping, resolveShotTimeForCharacterActionSource } from '../../domain/character-action-source-time';
 import {
   applyCharacterActionEventSourceMapping, duplicateCharacterActionForInstance,
   resetCharacterActionEventSourceMapping, revertCharacterActionForInstance,
-  resolveCharacterActionInstanceEditForInput, writeCharacterActionInstanceValues,
+  characterActionInstanceTargetKeyValues, resolveCharacterActionInstanceEditForInput, writeCharacterActionInstanceValues,
   deleteCharacterActionInstanceKeyAtSourceFrame, setCharacterActionInstanceKeyEasingAtSourceFrame,
   retimeCharacterActionInstanceSourceKeys, pasteCharacterActionInstancePose,
 } from '../../domain/services/CharacterActionCopyService';
@@ -67,9 +67,12 @@ export function readDesktopActionSource(project: Project, address: Address) {
     shotRange: { startMs: event.startMs, endMs: event.endMs },
     editable: !layer.locked && layered && (!action.instanceScope || action.instanceScope.layerId === layer.id),
     blend: layered ? { weight: event.weight ?? 1, priority: event.priority ?? 0, blendMode: event.blendMode ?? 'override',
-      mask: event.mask ?? null, referenceTimeMs: event.referenceTimeMs ?? null } : null,
+      mask: event.mask ?? null, referenceTimeMs: event.referenceTimeMs ?? null,
+      fadeInMs: event.fadeInMs ?? 0, fadeOutMs: event.fadeOutMs ?? 0,
+      fadeInCurve: event.fadeInCurve ?? null, fadeOutCurve: event.fadeOutCurve ?? null } : null,
     source: layered ? {
       tracks: action.tracks,
+      boneTracks: action.boneTracks ?? [],
       extentMs: characterActionSourceExtentMs(action),
       authored: { sourceStartMs: event.sourceStartMs ?? null, sourceEndMs: event.sourceEndMs ?? null,
         playbackRate: event.playbackRate ?? null, loop: event.loop ?? null, reverse: event.reverse ?? false,
@@ -102,31 +105,42 @@ export function applyDesktopActionSource(project: Project, command: Write) {
     case 'key.delete':
     case 'key.easing':
     case 'keys.move': {
-      const { event, layer } = sourceAt(project, address);
+      const { event, layer, action } = sourceAt(project, address);
       const sourceTimeMs = edit.kind === 'keys.move' ? edit.sourceTimesMs[0]! : edit.sourceTimeMs;
+      if (Boolean(edit.partId) === Boolean(edit.boneId)) throw new Error('Choose exactly one Part or Bone.');
+      const target = edit.boneId ? { boneId: edit.boneId } : edit.partId!;
+      const sourceMapping = 'kind' in action ? resolveCharacterActionSourceMapping(event, action) : undefined;
+      const projected = edit.loopIndex !== undefined && sourceMapping?.supported
+        ? resolveShotTimeForCharacterActionSource(event, sourceMapping.mapping, sourceTimeMs, edit.loopIndex) : undefined;
+      if (edit.loopIndex !== undefined && !projected) throw new Error('The source frame is outside the specified loop.');
       const context = resolveCharacterActionInstanceEditForInput(project, {
-        shotId, layerId, timeMs: event.startMs,
-        actionEdit: { actionId: expectedActionId, eventId, sourceTimeMs, localTimeMs: sourceTimeMs },
+        shotId, layerId, timeMs: projected ? Math.min(projected.shotTimeMs, event.endMs - 1) : event.startMs,
+        actionEdit: { actionId: expectedActionId, eventId, sourceTimeMs, localTimeMs: sourceTimeMs, loopIndex: edit.loopIndex },
       });
       if (!context || layer.locked) throw new Error('Choose an unlocked instance copy for source key edits.');
       if (edit.kind === 'key.copy') {
         if (!context.mapping) throw new Error('Check source mapping before copying a key.');
-        const times = characterActionSourceKeyFrameTimes(context.action, edit.partId, context.mapping);
+        const times = characterActionSourceKeyFrameTimes(context.action, target, context.mapping);
         if (!times.includes(edit.fromSourceTimeMs)) throw new Error('Select an authored source key.');
         if (context.sourceFrameTimeMs !== sourceTimeMs) throw new Error('Choose a source frame on the frame grid.');
         if (edit.conflictPolicy !== 'replace' && times.includes(sourceTimeMs)) {
           throw new Error('Destination already has a source key.');
         }
-        const pose = characterMotionValues(project, { shotId, layerId, partId: edit.partId, timeMs: event.startMs,
+        if (typeof target !== 'string') {
+          updated = writeCharacterActionInstanceValues(project, context, target,
+            characterActionInstanceTargetKeyValues(context, target, edit.fromSourceTimeMs));
+          break;
+        }
+        const pose = characterMotionValues(project, { shotId, layerId, partId: target, timeMs: event.startMs,
           autoKey: true, actionEdit: { actionId: expectedActionId, eventId,
             sourceTimeMs: edit.fromSourceTimeMs, localTimeMs: edit.fromSourceTimeMs } });
-        updated = pasteCharacterActionInstancePose(project, context, edit.partId, pose);
+        updated = pasteCharacterActionInstancePose(project, context, target, pose);
       } else if (edit.kind === 'keys.move') updated = retimeCharacterActionInstanceSourceKeys(
-        project, context, edit.partId, edit.sourceTimesMs, edit.deltaFrames);
-      else if (edit.kind === 'key.delete') updated = deleteCharacterActionInstanceKeyAtSourceFrame(project, context, edit.partId, sourceTimeMs);
+        project, context, target, edit.sourceTimesMs, edit.deltaFrames);
+      else if (edit.kind === 'key.delete') updated = deleteCharacterActionInstanceKeyAtSourceFrame(project, context, target, sourceTimeMs);
       else if (edit.kind === 'key.easing') updated = setCharacterActionInstanceKeyEasingAtSourceFrame(
-        project, context, edit.partId, sourceTimeMs, edit.easing);
-      else updated = writeCharacterActionInstanceValues(project, context, edit.partId, edit.values);
+        project, context, target, sourceTimeMs, edit.easing);
+      else updated = writeCharacterActionInstanceValues(project, context, target, edit.values);
       break;
     }
   }

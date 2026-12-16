@@ -307,15 +307,17 @@ export function resolveShotTimeForCharacterActionSource(
 }
 
 /** Sorted distinct source frame times that carry a key for `partId` inside `mapping`. */
+export type CharacterActionSourceTarget = string | { readonly boneId: string };
+
 export function characterActionSourceKeyFrameTimes(
   action: LayeredCharacterAction,
-  partId: string,
+  partId: CharacterActionSourceTarget,
   mapping: CharacterActionSourceMapping,
 ): number[] {
   return [
     ...new Set(
-      action.tracks
-        .filter((track) => track.partId === partId)
+      (typeof partId === 'string' ? action.tracks.filter(track => track.partId === partId)
+        : (action.boneTracks ?? []).filter(track => track.boneId === partId.boneId))
         .flatMap((track) => track.keys.map((key) => key.timeMs))
         .filter((timeMs) =>
           timeMs >= mapping.sourceStartMs &&

@@ -488,3 +488,54 @@ it('authors a shot-local part transform and copies a pose without addressing an 
     ok: true, data: { clock: 'shot', timesMs: expect.arrayContaining([500, 1000]), values: { 'transform.offsetX': 34 } },
   });
 });
+
+it('addresses private Bone keys in the selected overlapping reverse loop and preserves the shared action', () => {
+  const fixture = buildBoneFixture(2);
+  const { shotId, layerId, characterId } = fixture;
+  const boneId = '13900000-0000-4000-8000-000000000061';
+  const actionId = '13900000-0000-4000-8000-000000000062';
+  const rig = withBones(fixture.project, characterId, [{ id: boneId, name: 'Head', parentBoneId: null,
+    partId: fixture.partIds[0], restLocal: { x: 0, y: 0, rotationDeg: 0 } }]);
+  const shared = { id: actionId, kind: 'layered' as const, name: 'Nod', tracks: [],
+    boneTracks: [{ boneId, property: 'transform.rotationDeg' as const, keys: [
+      { timeMs: 0, value: 0, interpolationToNext: 'linear' as const },
+      { timeMs: 500, value: 15, interpolationToNext: 'linear' as const },
+      { timeMs: 1000, value: 25, interpolationToNext: 'linear' as const },
+    ] }] };
+  const project = { ...rig, characters: rig.characters.map(character => character.id === characterId
+    ? { ...character, actions: [shared] } : character) };
+  const session = open(project);
+  const current = () => editorProjectStore.getSnapshot()!;
+  const place = { name: 'action.edit', session, shotId, layerId };
+  for (let index = 0; index < 2; index += 1) {
+    expect(run({ ...place, expectedRevision: current().revision,
+      edit: { kind: 'place', actionId, startMs: 0, endMs: 2500 } })).toMatchObject({ ok: true });
+  }
+  const events = current().project.shots[0]!.timelineEvents.filter(event => event.type === 'character-action' && event.layerId === layerId);
+  const [first, second] = events;
+  const edit = (expectedActionId: string, edit: object) => run({ name: 'action.source.edit', session, shotId, layerId,
+    eventId: second!.id, expectedActionId, expectedRevision: current().revision, edit });
+  const copied = edit(actionId, { kind: 'instance.copy' });
+  if (!copied.ok) throw new Error(copied.message);
+  const privateId = current().project.shots[0]!.timelineEvents.find(event => event.id === second!.id && event.type === 'character-action')!;
+  if (privateId.type !== 'character-action') throw new Error('Missing private action.');
+  const expected = privateId.actionId;
+  expect(edit(expected, { kind: 'mapping.set', sourceStartMs: 0, sourceEndMs: 1000, reverse: true, loop: true, loopCount: 2 })).toMatchObject({ ok: true });
+  expect(edit(expected, { kind: 'key.upsert', boneId, sourceTimeMs: 500, loopIndex: 1, values: { 'transform.rotationDeg': 42 } })).toMatchObject({ ok: true });
+  expect(edit(expected, { kind: 'key.easing', boneId, sourceTimeMs: 500, loopIndex: 1, easing: 'ease-in' })).toMatchObject({ ok: true });
+  expect(edit(expected, { kind: 'key.copy', boneId, fromSourceTimeMs: 500, sourceTimeMs: 750, loopIndex: 1 })).toMatchObject({ ok: true });
+  expect(edit(expected, { kind: 'keys.move', boneId, sourceTimesMs: [500, 750], deltaFrames: 1, loopIndex: 1 })).toMatchObject({ ok: true });
+  expect(edit(expected, { kind: 'key.delete', boneId, sourceTimeMs: 792, loopIndex: 1 })).toMatchObject({ ok: true });
+  const beforeStale = current();
+  expect(edit(expected, { kind: 'key.delete', boneId, sourceTimeMs: 542, loopIndex: 3 })).toMatchObject({ ok: false });
+  expect(current()).toBe(beforeStale);
+  const actions = adaptiveCharacterOf(current().project, characterId).actions!;
+  expect(actions.find(action => action.id === actionId)).toEqual(shared);
+  expect(actions.find(action => action.id === expected)).toMatchObject({ boneTracks: [{ boneId, keys: expect.arrayContaining([
+    expect.objectContaining({ timeMs: 542, value: 42, interpolationToNext: 'ease-in' }),
+  ]) }] });
+  expect(current().project.shots[0]!.timelineEvents.find(event => event.id === first!.id)).toEqual(first);
+  expect(current().project.shots[0]!.layers).toEqual(rig.shots[0]!.layers);
+  expect(edit(expected, { kind: 'instance.restore' })).toMatchObject({ ok: true });
+  expect(edit(expected, { kind: 'key.upsert', boneId, sourceTimeMs: 500, loopIndex: 1, values: { 'transform.rotationDeg': 20 } })).toMatchObject({ ok: false });
+});

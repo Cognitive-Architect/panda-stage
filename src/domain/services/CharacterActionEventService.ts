@@ -108,6 +108,10 @@ export function upsertCharacterActionEvent(
   if ((values.weight !== undefined || values.blend) && !('kind' in action)) throw new Error('整图动作不支持混合设置。');
   const blend = values.blend && CharacterActionBlendEditSchema.parse(values.blend);
   const sameAction = existing?.actionId === action.id;
+  const fadeInMs = blend?.fadeInMs ?? existing?.fadeInMs;
+  const fadeOutMs = blend?.fadeOutMs ?? existing?.fadeOutMs;
+  const fadeInCurve = blend?.fadeInCurve === null ? undefined : blend?.fadeInCurve ?? existing?.fadeInCurve;
+  const fadeOutCurve = blend?.fadeOutCurve === null ? undefined : blend?.fadeOutCurve ?? existing?.fadeOutCurve;
   const priority = blend?.priority ?? existing?.priority;
   const blendMode = blend?.blendMode ?? existing?.blendMode;
   const mask = blend?.mask === null ? undefined : blend?.mask ?? (sameAction ? existing?.mask : undefined);
@@ -126,7 +130,9 @@ export function upsertCharacterActionEvent(
       (values.name === undefined || values.name === existing.name) &&
       (values.weight === undefined || values.weight === (existing.weight ?? 1)) &&
       priority === existing.priority && blendMode === existing.blendMode &&
-      referenceTimeMs === existing.referenceTimeMs &&
+      referenceTimeMs === existing.referenceTimeMs && fadeInMs === existing.fadeInMs && fadeOutMs === existing.fadeOutMs &&
+      JSON.stringify(fadeInCurve) === JSON.stringify(existing.fadeInCurve) &&
+      JSON.stringify(fadeOutCurve) === JSON.stringify(existing.fadeOutCurve) &&
       JSON.stringify(mask) === JSON.stringify(existing.mask)) return project;
 
   const name = values.name ?? existing?.name;
@@ -140,9 +146,14 @@ export function upsertCharacterActionEvent(
     actionId: values.actionId,
     ...(name !== undefined ? { name } : {}),
     // Segment edits preserve unmodified playback parameters.
+    fadeInMs: undefined, fadeOutMs: undefined, fadeInCurve: undefined, fadeOutCurve: undefined,
     weight: undefined, priority: undefined, blendMode: undefined, mask: undefined, referenceTimeMs: undefined,
     ...('kind' in action ? {
       ...(priority !== undefined ? { priority } : {}),
+      ...(fadeInMs !== undefined ? { fadeInMs } : {}),
+      ...(fadeOutMs !== undefined ? { fadeOutMs } : {}),
+      ...(fadeInCurve ? { fadeInCurve } : {}),
+      ...(fadeOutCurve ? { fadeOutCurve } : {}),
       ...(blendMode !== undefined ? { blendMode } : {}),
       ...(mask ? { mask } : {}),
       ...(referenceTimeMs !== undefined ? { referenceTimeMs } : {}),

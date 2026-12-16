@@ -9,10 +9,12 @@ import {
   characterBoneCompositeKeyTimes,
   characterBonePoseValues,
   evaluateShotAtTime,
+  duplicateCharacterActionForInstance, ProjectSchema, upsertCharacterActionEvent,
   type CharacterBone,
   type Project,
 } from '../../src/domain';
 import { PendingDialoguePlacementProvider } from '../../src/renderer/features/timeline/PendingDialoguePlacement';
+import { AnimationCurvePanel, hasAnimationCurveTracks } from '../../src/renderer/features/timeline/AnimationCurvePanel';
 import { TimelineDock } from '../../src/renderer/features/timeline/TimelineDock';
 import { timelineUiStore } from '../../src/renderer/features/timeline/timelineUiStore';
 import { RightInspector } from '../../src/renderer/shell/RightInspector';
@@ -169,6 +171,95 @@ describe('Character Motion Lane — character-bone track (#1490)', () => {
       await act(async () => partRow
         .querySelector<HTMLButtonElement>('.character-motion-part-select')!.click());
       expect(selectionStore.getSelectedBoneId()).toBeNull();
+    } finally {
+      await act(async () => root.unmount());
+    }
+  });
+
+  it('projects a selected private Bone source, edits it and undoes without writing the shot clip', async () => {
+    const fixture = boneTimelineFixture();
+    const actor = fixture.project.shots[0]!.layers.find(layer => layer.id === fixture.layerId)!.source;
+    if (actor.kind !== 'character') throw new Error('Missing actor');
+    const actionId = '23000000-0000-4000-8000-000000000021';
+    const firstId = '23000000-0000-4000-8000-000000000022';
+    const secondId = '23000000-0000-4000-8000-000000000023';
+    const copyId = '23000000-0000-4000-8000-000000000024';
+    const shared = { id: actionId, name: 'Nod', kind: 'layered', tracks: [], boneTracks: [{
+      boneId: BONE_ROOT, property: 'transform.rotationDeg', keys: [
+        { timeMs: 0, value: 0, interpolationToNext: 'linear' },
+        { timeMs: 500, value: 25, interpolationToNext: 'linear' },
+        { timeMs: 1000, value: 50, interpolationToNext: 'linear' },
+      ],
+    }] };
+    const authored = ProjectSchema.parse({ ...fixture.project, characters: fixture.project.characters.map(character =>
+      character.id === actor.characterId ? { ...character, actions: [shared] } : character) });
+    const add = (project: Project, eventId: string) => upsertCharacterActionEvent(project, IDS.shot, fixture.layerId,
+      { actionId, startMs: 0, endMs: 2000 }, () => eventId);
+    const privateProject = duplicateCharacterActionForInstance(add(add(authored, firstId), secondId),
+      { shotId: IDS.shot, layerId: fixture.layerId, eventId: secondId }, () => copyId).project;
+    openFixture({ ...fixture, project: privateProject });
+    selectionStore.selectBone(BONE_ROOT);
+    selectionStore.selectCharacterAction(secondId);
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = createRoot(host);
+    try {
+      await act(async () => root.render(createElement(EditorBoneTimelineHarness)));
+      expect(boneKey(host, BONE_ROOT, 500).dataset.eventId).toBe(secondId);
+      await act(async () => boneKey(host, BONE_ROOT, 500).click());
+      const easing = host.querySelector<HTMLSelectElement>('[data-testid="character-motion-easing"]')!;
+      await act(async () => { easing.value = 'ease-in'; easing.dispatchEvent(new Event('change', { bubbles: true })); });
+      const read = () => editorProjectStore.getSnapshot()!.project;
+      expect(read().shots[0]!.layers).toEqual(privateProject.shots[0]!.layers);
+      const actions = () => read().characters.find(character => character.id === actor.characterId)!.actions!;
+      expect(actions().find(action => action.id === actionId)).toEqual(shared);
+      expect(actions().find(action => action.id === copyId)).toMatchObject({ boneTracks: [
+        { keys: expect.arrayContaining([expect.objectContaining({ timeMs: 500, interpolationToNext: 'ease-in' })]) },
+      ] });
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+      await act(async () => { editorProjectStore.undo(); });
+      expect(read()).toEqual(privateProject);
+    } finally {
+      await act(async () => root.unmount());
+    }
+  });
+
+  it('edits the fade-out in the existing Bézier panel without changing the fade-in or keyframes', async () => {
+    const fixture = boneTimelineFixture();
+    const actor = fixture.project.shots[0]!.layers.find(layer => layer.id === fixture.layerId)!.source;
+    if (actor.kind !== 'character') throw new Error('Missing actor');
+    const actionId = '23000000-0000-4000-8000-000000000031';
+    const eventId = '23000000-0000-4000-8000-000000000032';
+    const prepared = ProjectSchema.parse({ ...fixture.project, characters: fixture.project.characters.map(character =>
+      character.id !== actor.characterId ? character : { ...character, actions: [{ id: actionId, name: 'Nod', kind: 'layered', tracks: [],
+        boneTracks: [{ boneId: BONE_ROOT, property: 'transform.rotationDeg', keys: [
+          { timeMs: 0, value: 0, interpolationToNext: 'linear' }, { timeMs: 500, value: 30, interpolationToNext: 'linear' },
+        ] }],
+      }] }) });
+    const project = upsertCharacterActionEvent(prepared, IDS.shot, fixture.layerId, {
+      actionId, startMs: 0, endMs: 1200, blend: { fadeInMs: 400, fadeOutMs: 500, fadeInCurve: { interpolation: 'ease-out' } },
+    }, () => eventId);
+    openFixture({ ...fixture, project });
+    const snapshot = editorProjectStore.getSnapshot()!;
+    const shot = snapshot.project.shots[0]!;
+    const layer = shot.layers.find(layer => layer.id === fixture.layerId)!;
+    expect(hasAnimationCurveTracks(shot, layer)).toBe(true);
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = createRoot(host);
+    try {
+      await act(async () => root.render(createElement(AnimationCurvePanel, { snapshot, shot, layer })));
+      const select = host.querySelector<HTMLSelectElement>('select')!;
+      await act(async () => { select.value = `${eventId}:fadeOutCurve`; select.dispatchEvent(new Event('change', { bubbles: true })); });
+      const preset = host.querySelector<HTMLButtonElement>('[data-testid="easing-mini-preset-ease-in"]')!;
+      await act(async () => preset.click());
+      const actual = editorProjectStore.getSnapshot()!.project;
+      expect(actual.shots[0]!.timelineEvents.find(row => row.id === eventId)).toMatchObject({
+        fadeInMs: 400, fadeOutMs: 500, fadeInCurve: { interpolation: 'ease-out' },
+        fadeOutCurve: { interpolation: 'ease-in', curve: { bezier: expect.any(Object) } },
+      });
+      expect(actual.shots[0]!.layers).toEqual(shot.layers);
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
     } finally {
       await act(async () => root.unmount());
     }

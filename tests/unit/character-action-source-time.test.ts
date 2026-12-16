@@ -867,6 +867,35 @@ it('does not give a masked action the head anchor or expose a false channel driv
   expect(state.evaluated?.actionChannels).toEqual([]);
 });
 
+it('uses independent crossfade curves in the formal frame and retains them through a move and reopen', () => {
+  const rig = sourceRig();
+  const wave = layeredAction(rig.project, rig.characterId, ACTION_ID);
+  const base = ProjectSchema.parse({ ...rig.project, characters: rig.project.characters.map(character =>
+    character.id !== rig.characterId ? character : { ...character, actions: [
+      { ...wave, tracks: wave.tracks.map(track => ({ ...track, keys: track.keys.map(key => ({ ...key, value: 20 })) })) },
+      { ...wave, id: COPY_ID, name: 'Second', tracks: wave.tracks.map(track => ({ ...track,
+        keys: track.keys.map(key => ({ ...key, value: 80 })) })) },
+    ] }) });
+  const first = upsertCharacterActionEvent(base, IDS.shot, rig.layerA, { actionId: ACTION_ID, startMs: 0, endMs: 1500,
+    blend: { fadeOutMs: 1000, fadeOutCurve: { interpolation: 'linear' } } }, () => EVENT_A);
+  const place = (interpolation: 'linear' | 'ease-in') => upsertCharacterActionEvent(first, IDS.shot, rig.layerA, {
+    actionId: COPY_ID, startMs: 500, endMs: 2000, weight: 0.8,
+    blend: { fadeInMs: 1000, fadeInCurve: { interpolation }, fadeOutMs: 200, fadeOutCurve: { interpolation: 'ease-out' } },
+  }, () => EVENT_A2);
+  const angle = (project: Project, timeMs: number) => {
+    const transform = partVisual(project, rig.layerA, rig.armId, timeMs).imageTransform!;
+    return Math.atan2(transform.b, transform.a) * 180 / Math.PI;
+  };
+  const eased = place('ease-in');
+  expect(angle(place('linear'), 1000)).toBeCloseTo(42);
+  expect(angle(eased, 1000)).toBeLessThan(42);
+  const moved = upsertCharacterActionEvent(eased, IDS.shot, rig.layerA,
+    { eventId: EVENT_A2, actionId: COPY_ID, startMs: 750, endMs: 2250 });
+  const saved = ProjectSchema.parse(JSON.parse(JSON.stringify(moved)));
+  expect(actionEvent(saved, EVENT_A2)).toMatchObject({ fadeInMs: 1000, fadeOutMs: 200, weight: 0.8,
+    fadeInCurve: { interpolation: 'ease-in' }, fadeOutCurve: { interpolation: 'ease-out' } });
+});
+
 describe('Expansion #1775 finite and reverse source clock', () => {
   it('keeps forward numeric samples, reverses from the last included frame and projects to the selected pass', () => {
     const rig = sourceRig();
