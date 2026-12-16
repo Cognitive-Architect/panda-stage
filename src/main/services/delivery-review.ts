@@ -12,7 +12,9 @@ const encode = ['-v', 'error', '-nostdin', '-n', '-xerror'];
 const maxSignals = 200;
 // blackdetect reports the timestamp of the last sample at EOF. A single
 // cloned sample makes the end exclusive without hiding a changed final frame.
-const detectBlack = 'tpad=stop=1:stop_mode=clone,blackdetect=d=0';
+// Append to the source streams: blend can omit the frame duration on
+// its output, leaving a clone at the same timestamp as the final frame.
+const extend = 'tpad=stop=1:stop_mode=clone';
 
 export function mergeIntervals(list: ReviewInterval[], length: number, padding = 0) {
   const spans: ReviewInterval[] = [];
@@ -81,7 +83,8 @@ async function differences(run: Runner, before: Master, after: Master): Promise<
   const audio = Boolean(a.audio && b.audio);
   // Detect where the decoded difference is near black / near silent. The
   // complement is the footage worth showing, not a claim of bit equality.
-  const filters = ['[0:v][1:v]blend=all_mode=difference:shortest=1,' + detectBlack + ':pic_th=0.999:pix_th=0[v]'];
+  const filters = ['[0:v]' + extend + '[old]', '[1:v]' + extend + '[new]',
+    '[old][new]blend=all_mode=difference:shortest=1,blackdetect=d=0:pic_th=0.999:pix_th=0[v]'];
   if (audio) filters.push('[0:a]aformat=sample_rates=48000:channel_layouts=stereo[l]',
     '[1:a]aformat=sample_rates=48000:channel_layouts=stereo[r]',
     '[l][r]amerge=inputs=2,pan=stereo|c0=c0-c2|c1=c1-c3,silencedetect=n=-40dB:d=0.03[a]');
@@ -96,12 +99,12 @@ async function differences(run: Runner, before: Master, after: Master): Promise<
 
 function previewArguments(before: Master, after: Master, clips: ReviewInterval[], output: string) {
   const fps = after.media.fps;
-  const from = Math.floor(clips[0]!.startMs * fps / 1000);
-  const to = Math.ceil(clips.at(-1)!.endMs * fps / 1000);
+  const from = Math.round(clips[0]!.startMs * fps / 1000);
+  const to = Math.round(clips.at(-1)!.endMs * fps / 1000);
   const duration = (to - from) / fps;
   const seek = ['-ss', (from / fps).toFixed(6), '-t', duration.toFixed(6)];
-  const select = clips.map(c => 'gte(n,' + (Math.floor(c.startMs * fps / 1000) - from) + ')*lt(n,' +
-    (Math.ceil(c.endMs * fps / 1000) - from) + ')').join('+');
+  const select = clips.map(c => 'gte(n,' + (Math.round(c.startMs * fps / 1000) - from) + ')*lt(n,' +
+    (Math.round(c.endMs * fps / 1000) - from) + ')').join('+');
   const box = after.media.width >= after.media.height ? '640:360' : '360:640';
   const fit = 'scale=' + box + ':force_original_aspect_ratio=decrease,pad=' + box + ':(ow-iw)/2:(oh-ih)/2,setsar=1';
   const trim = 'fps=' + fps + ",select='" + select + "',setpts=N/FRAME_RATE/TB";
@@ -128,7 +131,7 @@ export async function processDelivery(run: Runner, work: ReviewWork, output: str
   const { master, previous, target } = work;
   const { durationMs, fps, audio } = master.media;
   if (target.kind === 'audit') {
-    const filters = detectBlack + ":pic_th=0.99:pix_th=0.04,select='gt(abs(t-prev_t-1/" + fps + "),0.5/" + fps + ")',showinfo";
+    const filters = extend + ",blackdetect=d=0:pic_th=0.99:pix_th=0.04,select='gt(abs(t-prev_t-1/" + fps + "),0.5/" + fps + ")',showinfo";
     const log = await check(run, [...capture, ...input(master), '-vf', filters,
       ...(audio ? ['-af', 'silencedetect=n=-50dB:d=1'] : []), ...sink]);
     return parseSignals(log, durationMs);
@@ -151,7 +154,13 @@ export async function processDelivery(run: Runner, work: ReviewWork, output: str
   const changes: ReviewResult = target.ranges ? {} : await differences(run, previous, master);
   const requested = target.ranges ?? [...(changes.visual ?? []), ...(changes.sound ?? [])];
   if (target.ranges?.some(clip => clip.endMs > matched)) throw new DeliveryError('TIME_OUTSIDE_OUTPUT');
-  const excerpts = mergeIntervals(requested, matched, target.contextMs ?? 1500);
+  // Report the exact spans selected by the encoder. An arbitrary audio
+  // boundary can fall between picture frames, or join two adjacent clips.
+  const spans = mergeIntervals(requested, matched, target.contextMs ?? 1500);
+  const excerpts = mergeIntervals(spans.map(clip => ({
+    startMs: Math.round(Math.floor(clip.startMs * fps / 1000) * 1000 / fps),
+    endMs: Math.round(Math.ceil(clip.endMs * fps / 1000) * 1000 / fps),
+  })), matched);
   if (durationMs !== previous.media.durationMs) changes.truncated = true;
   if (!excerpts.length) return { ...changes, excerpts, noChanges: !requested.length };
   // Long lists of separate cuts can exceed the Windows command line limit.

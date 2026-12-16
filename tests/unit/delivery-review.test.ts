@@ -78,15 +78,21 @@ it('compares selected cuts, publishes atomically, and protects an intervening ed
       stderr: 'black_start:0 black_end:10\nsilence_start: 0\nsilence_end: 10.001' }));
     expect(await processDelivery(same, compare, output)).toMatchObject({ noChanges: true, excerpts: [] });
     expect(same).toHaveBeenCalledTimes(1);
-    expect(same).toHaveBeenCalledWith(expect.arrayContaining([expect.stringContaining('tpad=stop=1:stop_mode=clone')]));
+    expect(same).toHaveBeenCalledWith(expect.arrayContaining([expect.stringContaining('[0:v]tpad=stop=1:stop_mode=clone')]));
     const lastOnly = vi.fn(async () => ({ code: 0, signal: null, stdout: '',
       stderr: 'black_start:0 black_end:9.95833\nsilence_start: 0\nsilence_end: 10.001' }));
     expect(await processDelivery(lastOnly, compare, output)).toMatchObject({
-      visual: [{ startMs: 9958, endMs: 10000 }], excerpts: [{ startMs: 8458, endMs: 10000 }],
+      visual: [{ startMs: 9958, endMs: 10000 }], excerpts: [{ startMs: 8417, endMs: 10000 }],
     });
-    const ranges = Array.from({ length: 220 }, (_, index) => ({ startMs: index * 44, endMs: index * 44 + 40 }));
-    expect(await processDelivery(same, { ...compare, target: { ...compare.target, ranges, contextMs: 0 } }, output))
-      .toMatchObject({ truncated: true, excerpts: [{ startMs: 0, endMs: 9676 }] });
+    const audioEdit = { ...compare.target, contextMs: 0, ranges: [
+      { startMs: 123, endMs: 464 }, { startMs: 466, endMs: 522 },
+    ] };
+    expect(await processDelivery(same, { ...compare, target: audioEdit }, output))
+      .toMatchObject({ excerpts: [{ startMs: 83, endMs: 542 }] });
+    const ranges = Array.from({ length: 220 }, (_, index) => ({ startMs: index * 200, endMs: index * 200 + 40 }));
+    const long = { ...master, media: { ...master.media, durationMs: 50000 } };
+    expect(await processDelivery(same, { master: long, previous: long, target: { ...compare.target, ranges, contextMs: 0 } }, output))
+      .toMatchObject({ truncated: true, excerpts: [{ startMs: 0, endMs: 43875 }] });
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 it('detects a replaced master even when the path still exists', async () => {
