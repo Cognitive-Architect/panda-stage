@@ -385,3 +385,5 @@ Use `recipe.ensemble.save` for a reusable role-slot recipe and `recipe.ensemble.
 ### 作品剪辑引用
 
 `editorial.sequence` 可保存和选择多条作品序列，一个源镜头可以出现多次。每次引用都有独立 ID、源入点、出点和可选演法。用 `action.kind:"occurrences"` 替换有序引用时，标记按各自的引用和源时刻重新定位。用 `locate` 返回作品时间对应的引用 ID、源镜头及局部时间，`jump:true` 可定位原镜头。删除源镜头前用 `references` 查引用并使用 `rebind` 改绑。选择原镜头顺序时不改变素材或序列。正式交付范围可用 `{kind:"sequence",sequenceId,selectedRange:true}`，其中 `selectedRange` 省略时输出全序列。
+
+`shot.structure` 用 `split` 和 `merge` 先预览再确认。同一拆分的预览与确认传相同的 `operationId` 与 `expectedRevision`，只有 `commit:true` 写入并产生一笔撤销记录。回执列出每一版受影响的源范围；切点时刻只属于右段。两段未被重新编辑且仍相邻时可按记录合并；有手工改动、定稿、复杂跨点动作或无法无损重定位的轨道时，返回原因和处理建议，不覆盖原作。

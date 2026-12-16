@@ -1,3 +1,4 @@
+import { planShotMerge, planShotSplit } from '../../domain/services/ShotStructureService';
 import { editorialClock, editorialSequence, editorialView } from '../../domain/selectors/editorialClock';
 import { mapProjectTime } from '../../domain/selectors/projectTime';
 import { rebindEditorialOccurrence, replaceEditorialOccurrences, saveEditorialSequence,
@@ -610,6 +611,18 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         return { project: result.project, value: { animationId: result.animationId, frameOrdinal: result.authoredFrameOrdinal, nodePath: result.nodePath } };
       }, '绘制原生轮廓');
       return outcome(current.revision, { command: command.name, ...changed.value });
+    }
+    if (command.name === 'shot.structure') {
+      const { action } = command;
+      if (action.kind === 'list') return outcome(current.revision, { cuts: (current.project.shotSplitReceipts ?? [])
+        .map(({ id, leftId, rightId, cutMs }) => ({ operationId: id, leftId, rightId, cutMs })) });
+      if (action.expectedRevision !== current.revision) return fail('REVISION_CONFLICT', 'Project changed. Read its revision again.');
+      const { project, ...result } = action.kind === 'split'
+        ? planShotSplit(current.project, action.shotId, action.cutMs, action.operationId)
+        : planShotMerge(current.project, action.operationId);
+      const committed = action.commit && project !== current.project;
+      if (committed) editorProjectStore.editProject(() => project, action.kind === 'split' ? '拆分镜头与剪辑引用' : '合并镜头与剪辑引用');
+      return outcome(current.revision, { ...result, committed });
     }
     if (command.name === 'editorial.sequence') {
       const { action } = command, project = current.project;

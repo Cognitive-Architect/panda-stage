@@ -541,8 +541,9 @@ export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerforman
       continue;
     }
     const live = shotAt(next, found)!;
-    if (next.shotFinals?.some(final => final.shotId === found) || scope && live.sharedSceneLink) {
-      rows.push({ key, kind: 'shot', label, status: 'conflict', shotId: found, targetId: found, details: ['镜头已定稿或关联共享布景，保持现状。'] });
+    if (next.shotFinals?.some(final => final.shotId === found) || scope && live.sharedSceneLink ||
+      next.shotSplitReceipts?.some(record => record.leftId === found || record.rightId === found)) {
+      rows.push({ key, kind: 'shot', label, status: 'conflict', shotId: found, targetId: found, details: ['镜头已定稿、关联共享布景或正在拆分编辑，保持现状。'] });
       continue;
     }
     const cleanShot = shotSource.snapshot === snapshot(live);

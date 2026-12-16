@@ -1144,6 +1144,8 @@ export class ShotService {
 
   remove(project: Project, shotId: string): Project {
     assertShotEditable(project, shotId);
+    if (project.shotSplitReceipts?.some(row => row.leftId === shotId || row.rightId === shotId))
+      throw new Error('镜头是可恢复拆分的一段。请先处理该拆分记录。');
     const references = sequencesReferencingShot(project, shotId);
     if (references.length) throw new Error(`镜头仍被下列序列引用：${references.map(row => `${row.name}（${row.occurrenceIds.length} 次）`).join('、')}。请先改绑或移除引用。`);
     const index = this.shotIndex(project, shotId);

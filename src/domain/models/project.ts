@@ -1,3 +1,4 @@
+import { ShotSplitReceiptSchema } from './shotStructure';
 import { EditorialSequenceSchema } from './editorialSequence';
 import { DirectorStyleSchema } from './directorStyle';
 import { z } from 'zod';
@@ -50,6 +51,7 @@ const ProjectDataSchema = z
     shots: z.array(ShotSchema),
     editorialSequences: z.array(EditorialSequenceSchema).max(64).optional(),
     activeEditorialSequenceId: z.uuid().optional(),
+    shotSplitReceipts: z.array(ShotSplitReceiptSchema).max(24).optional(),
     shotFinals: z.array(ShotFinalSchema).refine(items => new Set(items.map(s => s.shotId)).size === items.length,
       'Each Shot has at most one approval.').optional(),
     shotTakes: z.array(ShotTakeSetSchema).refine(sets => new Set(sets.map(s => s.shotId)).size === sets.length,

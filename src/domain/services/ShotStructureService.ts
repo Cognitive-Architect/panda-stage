@@ -1,0 +1,234 @@
+import { sha256 } from '@noble/hashes/sha256';
+import { bytesToHex } from '@noble/hashes/utils';
+import { SHOT_MIN_DURATION_MS } from '../constants';
+import { occurrenceId, trimCompositionAudioOccurrence } from '../composition-audio-occurrences';
+import { evaluateAnimationEase, insertAnimationTrackSample, sliceAnimationCurve } from '../evaluate-animation-core';
+import type { EditorialOccurrence } from '../models/editorialSequence';
+import { ProjectSchema, type Project } from '../models/project';
+import { ShotSchema, type Shot } from '../models/shot';
+import { assertShotEditable } from '../models/shotFinal';
+import type { ShotCameraKey } from '../models/shotCamera';
+import type { TimelineEvent } from '../models/timeline-event';
+import { evaluateManualCamera } from '../shot-camera';
+import { ShotService } from './ShotService';
+import { sequencesReferencingShot } from './EditorialSequenceService';
+
+const stable = (value: unknown) => JSON.stringify(value, (_key, entry: unknown) =>
+  entry !== null && typeof entry === 'object' && !Array.isArray(entry)
+    ? Object.fromEntries(Object.entries(entry).sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0))
+    : entry);
+const signature = (shot: Shot) => bytesToHex(sha256(stable(shot)));
+const persistent = new Set<TimelineEvent['type']>(['move', 'scale', 'opacity', 'expression', 'flip', 'visibility',
+  'graphic-frame', 'character-part-attachment', 'character-part-order', 'character-skin']);
+const crossingSupported = new Set<TimelineEvent['type']>(['move', 'scale', 'opacity', 'expression', 'flip', 'visibility', 'mouth-pose']);
+
+function trimEvent(event: TimelineEvent, start: number, end: number, terminal: boolean): TimelineEvent | undefined {
+  if (event.startMs === event.endMs) {
+    if (event.startMs >= start && (event.startMs < end || terminal && event.startMs === end)) return { ...event, startMs: event.startMs - start, endMs: event.endMs - start };
+    return undefined;
+  }
+  const from = Math.max(start, event.startMs), to = Math.min(end, event.endMs);
+  if (to <= from) return undefined;
+  const times = { startMs: from - start, endMs: to - start };
+  if (from === event.startMs && to === event.endMs) return { ...event, ...times };
+  const pct = (time: number) => (time - event.startMs) / (event.endMs - event.startMs);
+  const lerp = (a: number, b: number, value: number) => a + (b - a) * value;
+  if (event.type === 'move' || event.type === 'scale') {
+    const value = (time: number) => ({ x: lerp(event.from.x, event.to.x, pct(time)), y: lerp(event.from.y, event.to.y, pct(time)) });
+    return { ...event, ...times, from: value(from), to: value(to) };
+  }
+  if (event.type === 'opacity') {
+    const value = (time: number) => lerp(event.from, event.to, evaluateAnimationEase(pct(time), event.easing, event.curveToNext));
+    return { ...event, ...times, from: value(from), to: value(to),
+      ...(event.easing !== 'linear' || event.curveToNext ? { curveToNext: sliceAnimationCurve(event.curveToNext, pct(from), pct(to)) } : {}) };
+  }
+  return { ...event, ...times };
+}
+
+function insertCameraBoundary(shot: Shot, keys: ShotCameraKey[], at: number): ShotCameraKey[] {
+  if (!keys.length || keys.some(key => key.timeMs === at)) return keys;
+  const laterIndex = keys.findIndex(key => key.timeMs > at);
+  const index = laterIndex < 0 ? keys.length : laterIndex;
+  const from = keys[index - 1], to = keys[index];
+  const result = [...keys];
+  const inserted: ShotCameraKey = { timeMs: at, ...evaluateManualCamera(shot, at), interpolationToNext: from?.interpolationToNext ?? 'step' };
+  if (from && to && (from.curveToNext || from.interpolationToNext !== 'linear' && from.interpolationToNext !== 'step')) {
+    const portion = (at - from.timeMs) / (to.timeMs - from.timeMs);
+    result[index - 1] = { ...from, curveToNext: sliceAnimationCurve(from.curveToNext, 0, portion) };
+    inserted.curveToNext = sliceAnimationCurve(from.curveToNext, portion, 1);
+  }
+  result.splice(index, 0, inserted);
+  return result;
+}
+
+function sliceShot(shot: Shot, start: number, end: number, allocate: () => string): Shot {
+  const saved = new Map<string, TimelineEvent>();
+  if (start > 0) for (const event of [...shot.timelineEvents].sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs || a.id.localeCompare(b.id))) {
+    if (!persistent.has(event.type) || event.startMs >= start) continue;
+    const key = `${event.layerId}/${event.type}`;
+    if (event.endMs > start) { saved.delete(key); continue; }
+    saved.set(key, event);
+  }
+  const coveredAtStart = new Set(shot.timelineEvents.filter(event => event.startMs === start).map(event => `${event.layerId}/${event.type}`));
+  const carry = [...saved.entries()].filter(([key]) => !coveredAtStart.has(key)).map(([, event]): TimelineEvent => {
+    const base = { ...event, id: allocate(), startMs: 0, endMs: 0 };
+    return base.type === 'scale' || base.type === 'opacity' || base.type === 'move' ? { ...base, from: base.to } as TimelineEvent : base;
+  });
+  const audioClips = shot.audioClips.flatMap(clip => {
+    const a = Math.max(clip.startMs, start), b = Math.min(clip.endMs, end);
+    return b > a ? [{ ...trimCompositionAudioOccurrence(clip, a, b), startMs: a - start, endMs: b - start }] : [];
+  });
+  const audioIds = new Set(audioClips.map(clip => clip.id));
+  const dialogues = shot.dialogues.flatMap(line => {
+    const a = Math.max(line.startMs, start), b = Math.min(line.endMs, end);
+    if (b < a || b === a && (line.startMs !== line.endMs || line.startMs < start || line.startMs >= end)) return [];
+    const sa = line.subtitleWindow && Math.max(line.subtitleWindow.startMs, start);
+    const sb = line.subtitleWindow && Math.min(line.subtitleWindow.endMs, end);
+    return [{ ...line, startMs: a - start, endMs: b - start, audioClipId: line.audioClipId && audioIds.has(line.audioClipId) ? line.audioClipId : undefined,
+      subtitleWindow: sa !== undefined && sb !== undefined && sb > sa ? { startMs: sa - start, endMs: sb - start } : undefined }];
+  });
+  const dialogueIds = new Set(dialogues.map(row => row.id));
+  const timelineEvents = [...carry, ...shot.timelineEvents.flatMap(event => {
+    if (event.type === 'mouth-pose' && event.dialogueId && !dialogueIds.has(event.dialogueId)) return [];
+    return trimEvent(event, start, end, end === shot.durationMs) ?? [];
+  })];
+  const layers = shot.layers.map(layer => {
+    if (!layer.shotMotion) return layer;
+    const tracks = layer.shotMotion.tracks.map(track => {
+      let keys = track.keys;
+      if (keys.length && keys[0]!.timeMs > start) keys = [{ ...keys[0]!, timeMs: start, interpolationToNext: 'step', dialogueAnchorId: undefined }, ...keys];
+      if (keys.length) keys = insertAnimationTrackSample(insertAnimationTrackSample(keys, start), end);
+      return { ...track, keys: keys.filter(key => key.timeMs >= start && key.timeMs <= end)
+        .map(key => ({ ...key, timeMs: key.timeMs - start })) };
+    });
+    return { ...layer, shotMotion: { ...layer.shotMotion, tracks } };
+  });
+  const camera = shot.camera ? { ...shot.camera, keys: insertCameraBoundary(shot, insertCameraBoundary(shot, shot.camera.keys, start), end)
+    .filter(key => key.timeMs >= start && key.timeMs <= end).map(key => ({ ...key, timeMs: key.timeMs - start })) } : undefined;
+  const eventIds = new Set(timelineEvents.map(event => event.id));
+  const dialogueAnchors = shot.dialogueAnchors?.flatMap(anchor => {
+    if (!dialogueIds.has(anchor.dialogueId)) return [];
+    const target = anchor.target;
+    if (target.kind === 'event') return eventIds.has(target.eventId) ? [anchor] : [];
+    const keys = target.kind === 'camera' ? camera?.keys ?? [] : layers.find(layer => layer.id === target.layerId)?.shotMotion?.tracks
+      .filter(track => track.target.kind === 'layer').flatMap(track => track.keys) ?? [];
+    const keyCount = keys.filter(key => key.dialogueAnchorId === anchor.id).length;
+    return keyCount ? [{ ...anchor, target: { ...target, keyCount } }] : [];
+  });
+  return ShotSchema.parse({ ...shot, durationMs: end - start, dialogues, audioClips, timelineEvents, layers, camera, dialogueAnchors,
+    timelineMarkers: shot.timelineMarkers?.filter(marker => marker.timeMs >= start && (marker.timeMs < end || end === shot.durationMs && marker.timeMs === end))
+      .map(marker => ({ ...marker, timeMs: marker.timeMs - start })),
+    creativeIntents: shot.creativeIntents?.flatMap(intent => {
+      const a = Math.max(start, intent.startMs), b = Math.min(end, intent.endMs);
+      return b > a ? [{ ...intent, startMs: a - start, endMs: b - start }] : [];
+    }),
+  });
+}
+
+export function planShotSplit(project: Project, shotId: string, cutMs: number, operationId: string) {
+  const source = project.shots.find(shot => shot.id === shotId);
+  if (!source) throw new Error('找不到源镜头。');
+  const references = sequencesReferencingShot(project, shotId);
+  const impacts = (project.editorialSequences ?? []).flatMap(sequence => sequence.occurrences.filter(row => row.shotId === shotId)
+    .map(row => ({ sequenceId: sequence.id, title: sequence.name, occurrenceId: row.id, sourceInMs: row.sourceInMs,
+      sourceOutMs: row.sourceOutMs, result: row.sourceOutMs <= cutMs ? 'left' : row.sourceInMs >= cutMs ? 'right' : 'both' })));
+  const issues: string[] = [];
+  if (project.shotSplitReceipts?.some(row => row.id === operationId)) issues.push('该拆分操作已经有记录。');
+  if ((project.shotSplitReceipts?.length ?? 0) >= 24) issues.push('请先合并一个已有拆分，释放可恢复记录空间。');
+  if (project.shotFinals?.some(record => record.shotId === shotId)) issues.push('镜头已定稿，请先解除定稿。');
+  if (!Number.isSafeInteger(cutMs) || cutMs < SHOT_MIN_DURATION_MS || source.durationMs - cutMs < SHOT_MIN_DURATION_MS)
+    issues.push(`切点两侧都需要至少 ${SHOT_MIN_DURATION_MS}ms。`);
+  if (source.sharedSceneLink || project.shotTakes?.some(row => row.shotId === source.id) ||
+    project.shotSplitReceipts?.some(row => row.leftId === source.id || row.rightId === source.id))
+    issues.push('先解除共享场景、将演法整理为单一正式镜头，或合并现有拆分。');
+  if (source.retainedBeyondDuration || source.recurringRules?.length || source.effectCues?.length ||
+    source.camera?.overrides?.length || source.camera?.autoFraming || source.layers.some(layer =>
+      layer.parentKeys?.length || layer.depthKeys?.length || layer.source.kind === 'video' || layer.source.kind === 'composition' ||
+      layer.proceduralMotion))
+    issues.push('含锁定范围以外的运动、多段相机、视频、合成或效果。请先在副本处理这些轨道，避免丢失。');
+  const crossing = source.timelineEvents.filter(event => event.startMs < cutMs && event.endMs > cutMs);
+  for (const event of crossing) if (!crossingSupported.has(event.type) ||
+    (event.type === 'move' || event.type === 'scale') && event.easing !== 'linear')
+    issues.push(`切点穿过 ${event.type}（${event.startMs}–${event.endMs}ms）；移动切点以保留原曲线或动作。`);
+  if (source.dialogues.some(line => line.subtitleWindow && ((line.startMs < cutMs && line.endMs > cutMs &&
+    (line.subtitleWindow.startMs >= cutMs || line.subtitleWindow.endMs <= cutMs)) ||
+    (line.startMs >= cutMs || line.endMs <= cutMs) && line.subtitleWindow.startMs < cutMs && line.subtitleWindow.endMs > cutMs)))
+    issues.push('切点穿过独立字幕窗，只会保留一侧；请先移动切点或统一字幕窗口。');
+  if (issues.length) return { project, issues, references, impacts, operationId };
+  assertShotEditable(project, shotId);
+  let counter = 0;
+  const allocate = () => occurrenceId(operationId, [], String(++counter));
+  const made = new ShotService({ createId: allocate }).duplicate(project, shotId);
+  const index = project.shots.indexOf(source);
+  const left = sliceShot(source, 0, cutMs, allocate);
+  const right = sliceShot(made.shots[index + 1]!, cutMs, source.durationMs, allocate);
+  const splitPairs: NonNullable<Project['shotSplitReceipts']>[number]['splitPairs'] = [];
+  const sequences = project.editorialSequences?.map(sequence => {
+    const identities = new Map<string, string>();
+    const occurrences = sequence.occurrences.flatMap(row => {
+      if (row.shotId !== shotId || row.sourceOutMs <= cutMs) return [row];
+      const rebind = { ...row, shotId: right.id, sourceInMs: Math.max(cutMs, row.sourceInMs) - cutMs, sourceOutMs: row.sourceOutMs - cutMs };
+      if (row.sourceInMs >= cutMs) return [rebind];
+      const rightId = allocate();
+      identities.set(row.id, rightId);
+      splitPairs.push({ sequenceId: sequence.id, leftReferenceId: row.id, rightReferenceId: rightId });
+      return [{ ...row, sourceOutMs: cutMs }, { ...rebind, id: rightId }];
+    });
+    let cursor = 0;
+    const crossingAt = new Map<string, number>();
+    for (const row of sequence.occurrences) {
+      if (identities.has(row.id)) crossingAt.set(row.id, cursor + cutMs - row.sourceInMs);
+      cursor += row.sourceOutMs - row.sourceInMs;
+    }
+    return { ...sequence, occurrences, markers: sequence.markers?.map(marker => {
+      const id = marker.occurrenceId;
+      return id && marker.timeMs >= (crossingAt.get(id) ?? Infinity) ? { ...marker, occurrenceId: identities.get(id) } : marker;
+    }) };
+  });
+  const receipt = { id: operationId, leftId: shotId, rightId: right.id, cutMs, original: source,
+    leftSignature: signature(left), rightSignature: signature(right), splitPairs };
+  if (new TextEncoder().encode(stable(receipt)).byteLength > 4_000_000)
+    return { project, issues: ['镜头内容超过可恢复拆分的容量。请先另存并整理复杂轨道。'], references, impacts, operationId };
+  const next = ProjectSchema.parse({ ...project, updatedAt: new Date().toISOString(),
+    shots: [...project.shots.slice(0, index), left, right, ...project.shots.slice(index + 1)],
+    editorialSequences: sequences, shotSplitReceipts: [...(project.shotSplitReceipts ?? []), receipt] });
+  return { project: next, issues, references, impacts, operationId, leftId: shotId, rightId: right.id };
+}
+
+export function planShotMerge(project: Project, operationId: string) {
+  const receipt = project.shotSplitReceipts?.find(item => item.id === operationId);
+  if (!receipt) throw new Error('找不到可合并的原拆分记录。');
+  const leftIndex = project.shots.findIndex(row => row.id === receipt.leftId);
+  const left = project.shots[leftIndex], right = project.shots[leftIndex + 1];
+  const references = [...sequencesReferencingShot(project, receipt.leftId), ...sequencesReferencingShot(project, receipt.rightId)];
+  const impacts: ReturnType<typeof planShotSplit>['impacts'] = [];
+  const issues: string[] = [];
+  if (!left || right?.id !== receipt.rightId) issues.push('原拆分段已不相邻或有缺失，请把它们重新排在一起。');
+  else if (signature(left) !== receipt.leftSignature || signature(right) !== receipt.rightSignature)
+    issues.push('拆分后的镜头含手工修改。保留两段，或先另存修改再合并；不会覆盖。');
+  if (project.shotFinals?.some(row => row.shotId === receipt.leftId || row.shotId === receipt.rightId))
+    issues.push('至少一段已定稿，请先解除定稿。');
+  if (project.shotTakes?.some(row => row.shotId === receipt.leftId || row.shotId === receipt.rightId))
+    issues.push('拆分后新增了独立演法，合并会丢失其归属。');
+  if (issues.length) return { project, references, impacts, issues, operationId };
+  const sequences = project.editorialSequences?.map(sequence => {
+    const remap = new Map<string, string>();
+    const occurrences: EditorialOccurrence[] = [];
+    for (const entry of sequence.occurrences) {
+      const row = entry.shotId !== receipt.rightId ? entry : { ...entry, shotId: receipt.leftId,
+        sourceInMs: entry.sourceInMs + receipt.cutMs, sourceOutMs: entry.sourceOutMs + receipt.cutMs };
+      const previous = occurrences.at(-1);
+      if (previous && receipt.splitPairs.some(link => link.sequenceId === sequence.id && link.leftReferenceId === previous.id &&
+        link.rightReferenceId === row.id) && previous.sourceOutMs === row.sourceInMs) {
+        occurrences[occurrences.length - 1] = { ...previous, sourceOutMs: row.sourceOutMs };
+        remap.set(row.id, previous.id);
+      } else occurrences.push(row);
+    }
+    return { ...sequence, occurrences, markers: sequence.markers?.map(marker => marker.occurrenceId && remap.has(marker.occurrenceId)
+      ? { ...marker, occurrenceId: remap.get(marker.occurrenceId) } : marker) };
+  });
+  return { project: ProjectSchema.parse({ ...project, updatedAt: new Date().toISOString(),
+    shots: [...project.shots.slice(0, leftIndex), receipt.original, ...project.shots.slice(leftIndex + 2)],
+    editorialSequences: sequences, shotSplitReceipts: project.shotSplitReceipts!.filter(row => row.id !== receipt.id) }),
+    references, impacts, issues, operationId, leftId: receipt.leftId, rightId: receipt.rightId };
+}
