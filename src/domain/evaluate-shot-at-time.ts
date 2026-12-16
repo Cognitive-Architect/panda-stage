@@ -267,7 +267,7 @@ function resolveLayerVisualState(
       currentExpressionId: null,
     };
   }
-  if (layer.source.kind === 'animation' || layer.source.kind === 'control') {
+  if (layer.source.kind === 'animation' || layer.source.kind === 'control' || layer.source.kind === 'composition') {
     return { assetId: null, currentExpressionId: null };
   }
   const expressionId = layer.source.expressionId;

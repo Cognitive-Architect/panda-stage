@@ -282,12 +282,12 @@ export class LayerSelectionStore {
 
   private characterInstanceHasArmChain(): boolean {
     const id = this.characterInstanceEditScope?.characterId;
-    const character = this.editorStore.getSnapshot()?.project.characters.find((entry) => entry.id === id);
+    const character = this.editorStore.getEditingSnapshot()?.project.characters.find((entry) => entry.id === id);
     return character?.mode === 'adaptive-parts' && resolveCharacterArmChains(character).length > 0;
   }
 
   private characterInstanceItemIds(kind: CharacterInstanceItemSelection['kind']): string[] {
-    const project = this.editorStore.getSnapshot()?.project;
+    const project = this.editorStore.getEditingSnapshot()?.project;
     const scope = this.characterInstanceEditScope;
     const layer = this.currentShotValue()?.layers.find((entry) => entry.id === scope?.layerId);
     if (!project || !scope || !layer) return [];
@@ -307,7 +307,7 @@ export class LayerSelectionStore {
         layer.locked || !layer.visible || layer.id === context.shot.backgroundLayerId ||
         layer.source.kind !== 'character') return false;
     const characterId = layer.source.characterId;
-    const project = this.editorStore.getSnapshot()?.project;
+    const project = this.editorStore.getEditingSnapshot()?.project;
     const character = project?.characters.find(({ id }) => id === characterId);
     if (character?.mode !== 'adaptive-parts' || !project ||
         !resolveCharacterView(project, layer)?.nodes.some(({ role }) => role === 'part')) return false;
@@ -1004,13 +1004,13 @@ export class LayerSelectionStore {
   }
 
   private characterNodeExists(nodeId: CharacterNodeId): boolean {
-    const project = this.editorStore.getSnapshot()?.project;
+    const project = this.editorStore.getEditingSnapshot()?.project;
     const layer = this.currentShotValue()?.layers.find((entry) => entry.id === this.selectedLayerId);
     return Boolean(project && resolveCharacterView(project, layer)?.nodes.some((node) => node.id === nodeId));
   }
 
   private characterBoneExists(boneId: string): boolean {
-    const project = this.editorStore.getSnapshot()?.project;
+    const project = this.editorStore.getEditingSnapshot()?.project;
     const layer = this.currentShotValue()?.layers.find((entry) => entry.id === this.selectedLayerId);
     if (!project || layer?.source.kind !== 'character') return false;
     const characterId = layer.source.characterId;
@@ -1023,7 +1023,7 @@ export class LayerSelectionStore {
   }
 
   private currentContext(): (SelectionContext & { shot: Shot }) | null {
-    const snapshot = this.editorStore.getSnapshot();
+    const snapshot = this.editorStore.getEditingSnapshot();
     const shotId = this.currentShot.getCurrentShotId();
     const shot = snapshot?.project.shots.find(
       (candidate) => candidate.id === shotId,
@@ -1082,7 +1082,7 @@ export class LayerSelectionStore {
     const instanceScope = this.characterInstanceEditScope;
     if (instanceScope) {
       const layer = context.shot.layers.find(({ id }) => id === instanceScope.layerId);
-      const project = this.editorStore.getSnapshot()?.project;
+      const project = this.editorStore.getEditingSnapshot()?.project;
       if (layer?.source.kind !== 'character' || layer.locked || !layer.visible ||
           layer.source.characterId !== instanceScope.characterId ||
           !project || !resolveCharacterView(project, layer)?.nodes.some(({ role }) => role === 'part')) {

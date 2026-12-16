@@ -844,6 +844,13 @@ export function SelectableLayer({
             <Line points={[-36, 0, 36, 0]} stroke={selected ? selectionStroke : guideStroke} strokeWidth={4} />
             <Line points={[0, -36, 0, 36]} stroke={selected ? selectionStroke : guideStroke} strokeWidth={4} />
           </Group>
+        ) : visual?.compositionSize ? (
+          <Group clipX={-visual.compositionSize.width / 2} clipY={-visual.compositionSize.height / 2}
+            clipWidth={visual.compositionSize.width} clipHeight={visual.compositionSize.height}>
+            <Rect x={-visual.compositionSize.width / 2} y={-visual.compositionSize.height / 2}
+              width={visual.compositionSize.width} height={visual.compositionSize.height} fill="transparent" />
+            {renderedParts}
+          </Group>
         ) : flaGraphicEditProjection && !flaGraphicEditPartId ? (
           <FlaGraphicStructureProjection {...flaGraphicEditProjection} />
         ) : effects && !pinWarpOwnsEffects && (structuredVisual || completeVisualReady) ? (

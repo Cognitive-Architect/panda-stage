@@ -1,7 +1,9 @@
+import { projectShotDialogueVisual } from './temporalRender';
 import { resolveLayerCharacter } from './layerCharacterAppearance';
 import { hasAdaptiveBasis } from '../models/animationCore';
 import {
   hasFlaGraphicTemporalPlayback,
+  evaluateShotAtTime,
   resolveAnimationPlaybackFrameState,
   type EvaluatedHeadGroupTransform,
   type EvaluatedLayer,
@@ -112,6 +114,7 @@ export type LayerVisualKind =
   | 'composite-character'
   | 'adaptive-parts-character'
   | 'fla-graphic'
+  | 'composition'
   | 'unsupported-character';
 
 export type VisualPartSlot =
@@ -304,6 +307,7 @@ export interface LayerVisualParts {
   combinedLocalBounds: VisualLocalRect;
   activeFace: ActiveCharacterFace | null;
   resources: LayerVisualResources;
+  compositionSize?: { width: number; height: number };
   /** Exact per-frame Definition/Instance result for structured FLA Graphics. */
   flaGraphic?: EvaluatedFlaGraphicVisual;
 }
@@ -1621,6 +1625,62 @@ function heldCharacterVisual(visual: LayerVisualParts, evaluated: EvaluatedLayer
   return updated;
 }
 
+function groupAffine(x: number, y: number, scaleX: number, scaleY: number, rotation: number,
+  offsetX = 0, offsetY = 0): CharacterPartTransform {
+  const radians = rotation * Math.PI / 180;
+  const cos = Math.cos(radians), sin = Math.sin(radians);
+  const a = cos * scaleX, b = sin * scaleX, c = -sin * scaleY, d = cos * scaleY;
+  return { a, b, c, d, tx: x - a * offsetX - c * offsetY, ty: y - b * offsetX - d * offsetY };
+}
+
+function compositionPartSourceMatrix(part: LayerVisualPart) {
+  if (part.imageTransform) return part.imageTransform;
+  const t = visualPartRenderTransform(part);
+  return groupAffine(t.x, t.y, t.scaleX, t.scaleY, t.rotation, t.offsetX, t.offsetY);
+}
+
+function resolveCompositionLayer(project: Project, evaluated: EvaluatedLayer, compositionId: string, timeMs: number,
+  unavailable: ((id: string) => boolean) | undefined, options?: { collectCandidates?: boolean }): LayerVisualParts {
+  const definition = project.compositions?.find(item => item.id === compositionId);
+  if (!definition) throw new Error('找不到合成定义。');
+  const content = definition.content;
+  const localTime = Math.min(Math.max(0, timeMs), Math.max(0, content.durationMs - 1e-6));
+  const frame = evaluateShotAtTime(content, localTime, project);
+  const internal = content.dialogues.length ? projectShotDialogueVisual(project, content, frame) : frame;
+  const parts: LayerVisualPart[] = [];
+  const resources: LayerVisualResources = { required: [], candidates: [], fallback: [] };
+  const origin = groupAffine(-definition.width / 2, -definition.height / 2, 1, 1, 0);
+  for (const child of [...internal.layers].sort((a, b) => a.zIndex - b.zIndex)) {
+    if (child.control || !child.visible || child.opacity === 0) continue;
+    const inner = resolveLayerVisualParts(project, content, child, localTime, unavailable, options);
+    const { x, y, scaleX, scaleY, flipX, rotationDeg } = inner.ownerTransform;
+    const direct = groupAffine(x, y, flipX ? -scaleX : scaleX, scaleY, rotationDeg);
+    const position = composeAffine(origin, child.parentSpace ? composeAffine(child.parentSpace, direct) : direct);
+    for (const key of ['required', 'candidates', 'fallback'] as const) resources[key].push(...inner.resources[key]);
+    for (const part of inner.parts) {
+      if (part.visible === false || part.opacity === 0) continue;
+      if (part.bitmapSkin) throw new Error('此合成含暂不支持嵌套的网格蒙皮。');
+      let transform = position;
+      if (inner.headGroup?.partIds.includes(part.partId)) {
+        const group = visualHeadGroupRenderTransform(inner.headGroup);
+        transform = composeAffine(transform, groupAffine(group.x, group.y, group.scaleX, group.scaleY,
+          group.rotation, group.offsetX, group.offsetY));
+      }
+      transform = composeAffine(transform, compositionPartSourceMatrix(part));
+      const graphic = part.flaGraphic ?? inner.flaGraphic;
+      parts.push({ ...part, partId: `${evaluated.id}:${part.partId}`, ownerLayerId: evaluated.id, ownerZIndex: evaluated.zIndex,
+        drawOrder: parts.length, rotationDeg: 0, flipX: false, imageTransform: transform, opacity: (part.opacity ?? 1) * child.opacity,
+        ...(graphic ? { flaGraphic: graphic, assetId: undefined } : {}),
+        localRect: { ...part.localRect, x: 0, y: 0 },
+      });
+    }
+  }
+  return { ...baseResult(evaluated, 'composition', null, parts, null, resources),
+    combinedLocalBounds: { x: -definition.width / 2, y: -definition.height / 2, width: definition.width, height: definition.height },
+    compositionSize: { width: definition.width, height: definition.height },
+  };
+}
+
 export function resolveLayerVisualParts(
   project: Project,
   shot: { layers: readonly Layer[] },
@@ -1654,6 +1714,7 @@ export function resolveLayerVisualParts(
   }
 
   const source = layer.source;
+  if (source.kind === 'composition') return resolveCompositionLayer(project, evaluated, source.compositionId, timeMs, isImageUnavailable, options);
   if (source.kind === 'control') {
     return {
       ...baseResult(evaluated, 'ordinary-image', null, [], null, { required: [], candidates: [], fallback: [] }),

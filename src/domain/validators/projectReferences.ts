@@ -92,6 +92,7 @@ export function validateProjectReferences(
     validateUniqueIds(project.shots, ['shots'], context);
   }
 
+  const compositions = new Map((project.compositions ?? []).map(item => [item.id, item]));
   const assets = new Map(project.assets.map((asset) => [asset.id, asset]));
   const animations = new Map(
     project.animations.map((animation) => [animation.id, animation]),
@@ -645,6 +646,11 @@ export function validateProjectReferences(
         return;
       }
       if (layer.source.kind === 'control') return;
+      if (layer.source.kind === 'composition') {
+        if (!compositions.has(layer.source.compositionId)) addIssue(context,
+          [...pathPrefix, 'layers', layerIndex, 'source', 'compositionId'], 'Unknown composition definition.');
+        return;
+      }
       const characterSource = layer.source;
       const character = characters.get(characterSource.characterId);
       if (!character) {
@@ -1165,6 +1171,35 @@ export function validateProjectReferences(
   project.shots.forEach((shot, shotIndex) => {
     validateShotContent(shot, ['shots', shotIndex]);
   });
+
+  if (validateCatalogs && compositions.size) {
+    const contentIds = new Set(project.shots.map(shot => shot.id));
+    const definitions = project.compositions ?? [];
+    const dependencies = new Map<string, Set<string>>();
+    const reverse = new Map<string, Set<string>>();
+    for (const [index, definition] of definitions.entries()) {
+      const prefix = ['compositions', index, 'content'];
+      if (contentIds.has(definition.content.id)) addIssue(context, [...prefix, 'id'], 'Composition content identity must be unique.');
+      contentIds.add(definition.content.id);
+      if (definition.content.sharedSceneLink) addIssue(context, [...prefix, 'sharedSceneLink'], 'A composition does not directly link a Shot shared scene.');
+      validateShotContent(definition.content, prefix);
+      const edges = new Set(definition.content.layers.flatMap(layer => layer.source.kind === 'composition' && compositions.has(layer.source.compositionId)
+        ? [layer.source.compositionId] : []));
+      dependencies.set(definition.id, edges);
+      for (const child of edges) {
+        const parents = reverse.get(child) ?? new Set<string>();
+        parents.add(definition.id);
+        reverse.set(child, parents);
+      }
+    }
+    const ready = [...dependencies.entries()].filter(([, edges]) => !edges.size).map(([id]) => id);
+    for (let i = 0; i < ready.length; i++) for (const parent of reverse.get(ready[i]!) ?? []) {
+      const edges = dependencies.get(parent)!;
+      edges.delete(ready[i]!);
+      if (!edges.size) ready.push(parent);
+    }
+    if (ready.length !== definitions.length) addIssue(context, ['compositions'], 'Composition references must be acyclic.');
+  }
 
   if (validateCatalogs) project.shotTemplates?.forEach((template, templateIndex) => {
     const snapshot = template.snapshot;

@@ -335,7 +335,7 @@ export function AssetLibrary({
   useEffect(() => {
     let alive = true;
     const current = editorProjectStore.getSnapshot();
-    const api = window.pandaStage?.projectResourceImport?.library;
+    const api = globalThis.window?.pandaStage?.projectResourceImport?.library;
     const followers = [
       ...(current?.project.characters.flatMap(character => {
         const link = character.importProvenance?.library;
@@ -1793,7 +1793,7 @@ export function AssetLibrary({
         importRequestToken={importRequestToken}
         onImportFla={openFlaReview}
         onImportFromProject={() => void openCrossProjectImport()}
-        onOpenLocalLibrary={window.pandaStage?.projectResourceImport?.library ? () => setLocalLibraryOpen(true) : undefined}
+        onOpenLocalLibrary={globalThis.window?.pandaStage?.projectResourceImport?.library ? () => setLocalLibraryOpen(true) : undefined}
         onImportedAudioAssets={refreshAudioMetadataBatch}
         snapshot={snapshot}
       />

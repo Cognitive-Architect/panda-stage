@@ -153,6 +153,7 @@ export function getRightInspectorLayerSummary(
   }
 
   const source = layer.source;
+  if (source.kind === 'composition') return { asset: null, typeLabel: '合成' };
   if (source.kind === 'control') return { asset: null, typeLabel: '控制层' };
   if (source.kind === 'asset') {
     const asset =
@@ -352,7 +353,7 @@ export function RightInspector({
 }: RightInspectorProps): React.JSX.Element {
   const snapshot = useSyncExternalStore(
     editorProjectStore.subscribe,
-    editorProjectStore.getSnapshot,
+    editorProjectStore.getEditingSnapshot,
   );
   const currentShotId = useSyncExternalStore(
     shotStore.subscribe,

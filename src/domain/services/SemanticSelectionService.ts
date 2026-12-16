@@ -155,6 +155,8 @@ export function layerSourceIdentityKey(layer: Pick<Layer, 'source'>): string {
       return `animation:${layer.source.animationId}`;
     case 'video':
       return `video:${layer.source.assetId}`;
+    case 'composition':
+      return `composition:${layer.source.compositionId}`;
     case 'control':
       return 'control';
   }

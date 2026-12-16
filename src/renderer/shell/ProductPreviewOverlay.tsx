@@ -1,3 +1,4 @@
+import { resolveCompositionDialogues } from '../../domain/composition-playback';
 import { PRODUCT_PREVIEW_DIRTY_RECTS_QUERY } from '../../shared/preview/dirty-rects';
 import { evaluateExportShotAtTime, selectExportDrawingLayers } from '../../export-renderer/evaluateExportShotAtTime';
 import { scopeShotForLayerExport } from '../../shared/export-types';
@@ -237,10 +238,8 @@ export function ProductPreviewOverlay({
     () => (nextShot ? listProductPreviewAssetIds(project, nextShot) : []),
     [nextShot, project],
   );
-  const cues = useMemo(
-    () => (shot ? buildProductPreviewCues(shot) : []),
-    [shot],
-  );
+  const captionShot = useMemo(() => shot ? { ...shot, dialogues: resolveCompositionDialogues(project, shot) } : null, [shot, project]);
+  const cues = useMemo(() => captionShot ? buildProductPreviewCues(captionShot) : [], [captionShot]);
 
   useLayoutEffect(() => {
     timeMsRef.current = timeMs;
@@ -667,8 +666,8 @@ export function ProductPreviewOverlay({
   const caption = activeCue?.text ?? null;
   const captionStyle = resolveProductPreviewSubtitleStyle(project, activeCue);
   const captions = useMemo(() => !outputLayerId && evaluatedShot ? resolveActiveSubtitleCaptions(
-    project.subtitleStyles, cues, evaluatedShot.timeMs, shot ?? undefined, project.characters,
-  ) : [], [project.subtitleStyles, project.characters, cues, evaluatedShot, outputLayerId, shot]);
+    project.subtitleStyles, cues, evaluatedShot.timeMs, captionShot ?? undefined, project.characters,
+  ) : [], [project.subtitleStyles, project.characters, cues, evaluatedShot, outputLayerId, captionShot]);
   const imagePlan = useMemo<ReturnType<typeof buildProductPreviewImagePlan>>(
     () => {
       if (!shot || !renderedShot) {

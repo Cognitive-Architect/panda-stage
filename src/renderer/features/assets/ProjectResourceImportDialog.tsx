@@ -687,7 +687,7 @@ export function ProjectResourceImportDialog({
               </ul></details> : null}
             </div>
           ) : selectedResources.length === 0 ? (
-            <div>{selectedOptions.some(item => usesActorBinding(item.kind)) ? '请为已选资源指定目标角色与对应关系。' : '选择资源以预览依赖。'}</div>
+            <div>{selectedOptions.some(item => usesActorBinding(item.kind)) ? '请为已选资源指定目标角色与对应关系。' : '勾选需要复用的资源以预览依赖。'}</div>
           ) : previewPending ? (
             <div
               data-testid="project-resource-import-preview-pending"

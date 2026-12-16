@@ -1,3 +1,4 @@
+import { reachableCompositionShots, resolveCompositionAudioClips } from './composition-playback';
 import { resolveLayerCharacter } from './selectors/layerCharacterAppearance';
 import type { Project } from './models/project';
 import type { Asset } from './models/asset';
@@ -579,14 +580,16 @@ export function collectExportPreparationMedia(
     return references;
   };
 
-  project.shots.forEach((shot, shotIndex) => {
+  const descendants = reachableCompositionShots(project, project.shots, outputLayerId);
+  [...project.shots, ...descendants].forEach((shot, shotIndex) => {
+    const isolatedLayer = shotIndex < project.shots.length ? outputLayerId : undefined;
     addShotVisualAssets(
       entries,
       project,
       shot,
       shotIndex,
       getAssetReferences,
-      outputLayerId,
+      isolatedLayer,
     );
     addShotAnimationMedia(
       entries,
@@ -594,12 +597,12 @@ export function collectExportPreparationMedia(
       shot,
       shotIndex,
       getAssetReferences,
-      outputLayerId,
+      isolatedLayer,
       onAdvisory,
     );
 
     shot.layers.forEach((layer) => {
-      if (outputLayerId && layer.id !== outputLayerId) return;
+      if (isolatedLayer && layer.id !== isolatedLayer) return;
       if (layer.source.kind !== 'video') return;
       const videoAssetId = layer.source.assetId;
       const asset = project.assets.find(
@@ -729,7 +732,7 @@ export function evaluateExportPreparationSupport(
       }
     }
     if (options?.imagesOnly) return;
-    shot.audioClips.forEach((clip) => {
+    resolveCompositionAudioClips(project, shot).forEach((clip) => {
       const clipLocation =
         '镜头“' + shot.name + '”的音频片段“' + clip.name + '”';
       const asset = project.assets.find(

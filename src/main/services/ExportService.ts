@@ -1,3 +1,4 @@
+import { resolveCompositionAudioClips } from '../../domain/composition-playback';
 import type { IdleShotHints } from '../../shared/export-idle';
 import type { ExportReuseEstimate } from '../../shared/export-production-check';
 import { ExportReplacementRecoveryError } from './FileSystemService';
@@ -391,7 +392,7 @@ export class ExportService {
     const root = path.dirname(directory);
     const parent = await lstat(root).catch(() => undefined);
     if (parent && (!parent.isDirectory() || parent.isSymbolicLink())) return { status: 'unavailable', reason: 'checkpoint-storage' };
-    if ('audio' in settings && shots.some(shot => shot.audioClips.length)) {
+    if ('audio' in settings && shots.some(shot => resolveCompositionAudioClips(project, shot).length)) {
       const solidClear = 'transparent' in settings && !settings.transparent && !settings.background;
       const key = frameCheckpointIdentity(candidate, visual, renderer, raw ? 'rgba' : 'png', solidClear);
       if (await encodedTrack(directory, key, encoder).available()) {
@@ -639,7 +640,7 @@ export class ExportService {
     if (
       (!('format' in settings) || settings.format !== 'gif') &&
       (!('audio' in settings) || settings.audio) &&
-      project.shots.some((shot) => shot.audioClips.length > 0) &&
+      project.shots.some((shot) => resolveCompositionAudioClips(project, shot).length > 0) &&
       (!this.mediaAdapter.probeAudioFile || !this.mediaAdapter.muxAudioMix)
     ) {
       throw new Error('Formal export requires audio preflight and mixing.');
@@ -1527,7 +1528,7 @@ export class ExportService {
       const marker = this.visualIntermediate?.active && !this.renderer.directTargetOutput &&
         process.env.PANDA_STAGE_O1_MEASURE_TRANSPORT !== '1' &&
         (input.candidate.dirtyAtCapture === false || input.allowFrozenDraftReuse) && 'audio' in settings &&
-        project.shots.some(shot => shot.audioClips.length > 0)
+        project.shots.some(shot => resolveCompositionAudioClips(project, shot).length > 0)
         ? await lstat(path.join(this.visualIntermediate.checkpointDirectory, 'silent.json')).catch(() => undefined)
         : undefined;
       const deferRenderer = Boolean(marker?.isFile() && !marker.isSymbolicLink());
@@ -1628,7 +1629,7 @@ export class ExportService {
       let checkpoint = await openCheckpoint();
       let renderPathStable = true;
       const warmTrack = 'format' in settings && settings.format === 'mp4' && 'audio' in settings &&
-        (idle || !settings.audio) && (range?.shots ?? project.shots).some(shot => shot.audioClips.length);
+        (idle || !settings.audio) && (range?.shots ?? project.shots).some(shot => resolveCompositionAudioClips(project, shot).length);
       const publishesPicture = silentVideoPath === finalOutputStagingPath;
       const encoderIdentity = (warmTrack || audioMixPlan) && checkpoint && !h264Encoder && !webmAlpha
         ? await adapter.getResumeEncoderIdentity?.().catch(() => undefined)
@@ -2183,7 +2184,7 @@ export class ExportService {
     const durationMs = range?.durationMs ?? projectDurationMs(project);
     const selectionStart = range?.startMs ?? 0;
     const selectionEnd = range?.endMs ?? durationMs;
-    if (!project.shots.some((shot) => shot.audioClips.length > 0)) return null;
+    if (!project.shots.some((shot) => resolveCompositionAudioClips(project, shot).length > 0)) return null;
     if (!adapter.probeAudioFile || !adapter.muxAudioMix) {
       throw new Error('Formal export requires audio preflight and mixing.');
     }
@@ -2204,7 +2205,7 @@ export class ExportService {
       if (!Number.isSafeInteger(shotStartMs + shot.durationMs)) {
         throw new Error('Formal export Project duration exceeds the safe range.');
       }
-      for (const inputClip of shot.audioClips) {
+      for (const inputClip of resolveCompositionAudioClips(project, shot)) {
         signal.throwIfAborted();
         const startMs = Math.max(inputClip.startMs, selectionStart - shotStartMs);
         const endMs = Math.min(inputClip.endMs, selectionEnd - shotStartMs);

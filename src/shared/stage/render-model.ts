@@ -307,6 +307,7 @@ function buildFormalStageRenderModel(
       options,
     );
     const primaryPart = visual.parts[0];
+    if (!primaryPart && visual.kind === 'composition') return null;
     if (!primaryPart) {
       throw new StageAssetError(
         'UNKNOWN_ASSET',
@@ -428,7 +429,7 @@ function buildFormalStageRenderModel(
     height: project.height,
     shotId: evaluatedShot.shotId,
     timeMs: evaluatedShot.timeMs,
-    layers,
+    layers: layers.filter(layer => layer !== null),
   };
 }
 

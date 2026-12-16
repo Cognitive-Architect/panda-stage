@@ -1,3 +1,5 @@
+import { addCompositionInstance, createBlankComposition, planCompositionSeal, sealComposition } from '../../domain/services/CompositionService';
+import { enterCompositionEditor, exitCompositionEditor } from './compositionEditorContext';
 import { editNativeLibraryMode } from '../../domain/services/NativeResourceLibraryInstallation';
 import { setResourceLibraryCharacterMode } from '../../domain/services/ResourceLibraryCharacterSync';
 import { shotApproval } from '../../domain/services/ShotFinalService';
@@ -375,7 +377,10 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
   if (command.name === 'character.appearance.plan' || command.name === 'character.appearance.apply' || command.name === 'character.appearance.source') {
     return fail('UNAVAILABLE', 'Character appearance commands require the guarded desktop dispatch.');
   }
-  const current = editorProjectStore.getSnapshot();
+  const canonical = editorProjectStore.getSnapshot();
+  const view = editorProjectStore.getEditingSnapshot();
+  const current = 'shotId' in command && view?.project.shots.some(shot => shot.id === command.shotId)
+    ? view : canonical;
   if (!current || command.session.sessionId !== request.sessionId || command.session.projectId !== current.project.id ||
     command.session.instanceId !== editorProjectStore.getProjectInstanceId()) {
     return fail('STALE_SESSION', 'The original desktop Project session is no longer active. Read state again.');
@@ -889,6 +894,37 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       }, '桌面自动化批量编辑');
       return outcome(current.revision, { command: command.name, steps,
         ...(references.size > 0 ? { references: Object.fromEntries(references) } : {}) });
+    }
+    if (command.name === 'composition.list') return outcome(current.revision, {
+      command: command.name, compositions: (current.project.compositions ?? []).map(item =>
+        ({ id: item.id, name: item.name, contentId: item.content.id, width: item.width, height: item.height, durationMs: item.content.durationMs })),
+    });
+    if (command.name === 'composition.enter') return outcome(current.revision, {
+      command: command.name, ...enterCompositionEditor(command.compositionId, command.layerId),
+    });
+    if (command.name === 'composition.exit') return outcome(current.revision, { command: command.name, ...exitCompositionEditor() });
+    if (command.name === 'composition.plan-seal') {
+      const view = editorProjectStore.getEditingSnapshot()!.project;
+      const planned = planCompositionSeal(view, command.shotId, command);
+      return outcome(current.revision, { command: command.name, blockers: planned.blockers });
+    }
+    if (command.name === 'composition.create' || command.name === 'composition.place' || command.name === 'composition.seal') {
+      if (command.name === 'composition.place') {
+        const placed = editorProjectStore.editProjectWithResult(project => {
+          const change = addCompositionInstance(project, command.shotId, command.compositionId, command);
+          return { project: change.project, value: { layerId: change.layer.id, compositionId: command.compositionId } };
+        }, '放置合成实例');
+        return outcome(current.revision, { command: command.name, ...placed.value });
+      }
+      const authored = editorProjectStore.editProjectWithResult(project => {
+        if (command.name === 'composition.create') {
+          const change = createBlankComposition(project, { ...command, name: command.title });
+          return { project: change.project, value: { definitionId: change.definition.id, contentId: change.definition.content.id, layerId: null as string | null } };
+        }
+        const sealed = sealComposition(project, command.shotId, { ...command, name: command.title });
+        return { project: sealed.project, value: { definitionId: sealed.definition.id, contentId: sealed.definition.content.id, layerId: sealed.instance.id } };
+      }, command.name === 'composition.create' ? '新建合成' : '封装选区为合成');
+      return outcome(current.revision, { command: command.name, ...authored.value });
     }
     if (command.name === 'resource.library.installation.mode') {
       const change = editorProjectStore.editProjectWithResult(project => ({

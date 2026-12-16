@@ -1027,6 +1027,9 @@ export function StageRenderer({
               <StageLayerSpace key={layer.id} space={layer.parentSpace} projection={projection}>
               <Group
                 listening={render.listening}
+                {...(layer.visual.compositionSize ? { clipX: -layer.visual.compositionSize.width / 2,
+                  clipY: -layer.visual.compositionSize.height / 2, clipWidth: layer.visual.compositionSize.width,
+                  clipHeight: layer.visual.compositionSize.height } : {})}
                 opacity={render.opacity}
                 rotation={render.rotationDeg}
                 scaleX={render.scaleX}

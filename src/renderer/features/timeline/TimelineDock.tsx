@@ -185,7 +185,7 @@ export function TimelineDock({
   );
   const snapshot = useSyncExternalStore(
     editorProjectStore.subscribe,
-    editorProjectStore.getSnapshot,
+    editorProjectStore.getEditingSnapshot,
   );
   const selectedLayerId = useSyncExternalStore(
     selectionStore.subscribe,

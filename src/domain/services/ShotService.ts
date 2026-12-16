@@ -554,6 +554,8 @@ export function remapShotLayerSourceDefinition(
   remap: Partial<ShotTemplateDefinitionRemap>,
 ): Shot['layers'][number]['source'] {
   switch (source.kind) {
+    case 'composition':
+      return source;
     case 'asset':
       return remap.assetId
         ? { ...source, assetId: remap.assetId(source.assetId) }

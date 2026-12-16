@@ -1,3 +1,4 @@
+import { resolveCompositionDialogues } from '../../domain/composition-playback';
 import { createHash } from 'node:crypto';
 import { prepareShotCamera, resolveExportFrameAuthoringTime, resolveLayerCameraTransform,
   visualHeadGroupRenderTransform, type Shot } from '../../domain';
@@ -20,7 +21,8 @@ export function prepareRepeatFrame(candidate: FrozenExportInput['candidate'], sh
     const character = project.characters.find(item => item.id === source.characterId);
     return !character || character.mode === 'adaptive-parts';
   })) return;
-  const cues = buildDialogueSubtitleCues(shot.dialogues);
+  const captionShot = { ...shot, dialogues: resolveCompositionDialogues(project, shot) };
+  const cues = buildDialogueSubtitleCues(captionShot.dialogues);
   const cameraAt = prepareShotCamera(project, shot, candidate.cameraMode);
   const authoringClock = shot.camera?.mode === 'manual' || shot.camera?.mode === 'hybrid';
   let last: { time: number; key: string } | undefined;
@@ -30,7 +32,7 @@ export function prepareRepeatFrame(candidate: FrozenExportInput['candidate'], sh
     if (evaluatedShot.layers.some(layer => layer.characterAction || layer.layeredCharacterAction || layer.animationFrame)) return;
     const { timeMs } = evaluatedShot;
     const camera = cameraAt(authoringClock ? resolveExportFrameAuthoringTime(timeMs, shot.durationMs) : timeMs);
-    const captions = resolveActiveSubtitleCaptions(project.subtitleStyles, cues, timeMs, shot, project.characters);
+    const captions = resolveActiveSubtitleCaptions(project.subtitleStyles, cues, timeMs, captionShot, project.characters);
     const model = buildStageRenderModel(project, evaluatedShot, images, undefined, { camera });
     if (model.layers.some(layer => layer.visual?.flaGraphic || layer.parts.some(part => part.flaGraphic))) return;
     const layers = model.layers.map(layer => {

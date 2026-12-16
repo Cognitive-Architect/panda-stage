@@ -771,6 +771,7 @@ function collectResourceClosure(
       collectAsset(source.assetId, 'video', owner);
       if (source.audioAssetId) collectAsset(source.audioAssetId, 'audio', owner);
     } else if (source.kind === 'animation') collectAnimation(source.animationId, owner);
+    else if (source.kind === 'composition') issues.push(`${owner}引用了本地合成；当前不能跨工程打包完整的合成结构。`);
     else if (source.kind === 'character') {
       collectedTemplateCharacterIds.add(source.characterId);
       collectCharacter(source.characterId);

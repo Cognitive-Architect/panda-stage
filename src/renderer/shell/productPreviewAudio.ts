@@ -1,3 +1,4 @@
+import { resolveCompositionAudioClips } from '../../domain/composition-playback';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { audioClipGain, audioClipSourceTimeMs, isAudioClipActiveAtTime } from '../../domain';
 import type { AudioAsset, AudioClip, Dialogue, Project, Shot } from '../../domain';
@@ -41,7 +42,7 @@ export function resolveProductPreviewAudio(project: Project, shot: Shot, activeD
 
 /** All roles use the same half-open Shot-local window, independently of active speaker. */
 export function resolveProductPreviewAudios(project: Project, shot: Shot, timeMs: number): ProductPreviewAudioSelection[] {
-  return shot.audioClips.flatMap((clip) => {
+  return resolveCompositionAudioClips(project, shot).flatMap((clip) => {
     if (!isAudioClipActiveAtTime(clip, timeMs)) return [];
     const selection = selectionFor(project, clip);
     return selection ? [selection] : [];
@@ -1791,7 +1792,7 @@ export class ProductPreviewAudioTransport {
     if (input.range === 'shot') {
       const shot = input.shot;
       if (!shot) return plan;
-      for (const clip of shot.audioClips) {
+      for (const clip of resolveCompositionAudioClips(input.project, shot)) {
         if (clip.endMs <= position || clip.startMs >= horizon) continue;
         const selection = selectionFor(input.project, clip);
         if (!selection) continue;
@@ -1805,7 +1806,7 @@ export class ProductPreviewAudioTransport {
 
     let shotStartMs = 0;
     for (const shot of input.project.shots) {
-      for (const clip of shot.audioClips) {
+      for (const clip of resolveCompositionAudioClips(input.project, shot)) {
         const clipStartMasterMs = shotStartMs + clip.startMs;
         const clipEndMasterMs = shotStartMs + clip.endMs;
         if (clipEndMasterMs <= position || clipStartMasterMs >= horizon) continue;

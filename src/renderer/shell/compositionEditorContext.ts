@@ -1,0 +1,38 @@
+import { editorProjectStore } from '../stores/EditorProjectStore';
+import { selectionStore } from '../stores/selectionStore';
+import { shotStore } from '../stores/shotStore';
+import { timelineUiStore } from '../features/timeline/timelineUiStore';
+
+const parentContexts: Array<{ instanceId: number | null; shotId: string | null; layers: readonly string[]; timeMs: number }> = [];
+
+export function enterCompositionEditor(definitionId: string, layerId?: string) {
+  const instanceId = editorProjectStore.getProjectInstanceId();
+  if (parentContexts[0]?.instanceId !== instanceId) parentContexts.length = 0;
+  const shotId = shotStore.getCurrentShotId();
+  const view = editorProjectStore.getEditingSnapshot();
+  if (layerId && !view?.project.shots.find(shot => shot.id === shotId)?.layers.some(layer =>
+    layer.id === layerId && layer.source.kind === 'composition' && layer.source.compositionId === definitionId))
+    throw new Error('此合成实例已变化。');
+  const parent = { shotId, instanceId, layers: layerId ? [layerId] : selectionStore.getSelectedLayerIds(),
+    timeMs: timelineUiStore.getSnapshot().currentTimeMs };
+  const editShotId = editorProjectStore.enterComposition(definitionId);
+  parentContexts.push(parent);
+  shotStore.select(editShotId);
+  selectionStore.setSelectedLayerIds([]);
+  const composition = editorProjectStore.getCompositionDefinition()!;
+  timelineUiStore.seek(layerId ? Math.min(parent.timeMs, composition.content.durationMs) : 0, composition.content.durationMs);
+  return { editShotId, definitionId, contentId: composition.content.id };
+}
+
+export function exitCompositionEditor() {
+  const parent = parentContexts.pop();
+  editorProjectStore.exitComposition();
+  const snapshot = editorProjectStore.getEditingSnapshot();
+  const target = snapshot?.project.shots.find(shot => shot.id === parent?.shotId) ?? snapshot?.project.shots[0];
+  if (parent && parent.instanceId === editorProjectStore.getProjectInstanceId() && target) {
+    shotStore.select(target.id);
+    selectionStore.setSelectedLayerIds(parent.layers.filter(id => target.layers.some(layer => layer.id === id)));
+    timelineUiStore.seek(parent.timeMs, target.durationMs);
+  }
+  return { shotId: target?.id ?? null };
+}

@@ -1,3 +1,4 @@
+import { resolveCompositionDialogues } from '../domain/composition-playback';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Konva from 'konva';
 import {
@@ -202,9 +203,10 @@ export function ExportRendererApp(): React.JSX.Element {
       [PROBE_CHARACTER_ASSET_ID]: `${characterUrl}?issue573-frame=${frame}`,
     };
   }, [formalLoad, issue573ExactFrameProbe, requestedTimeMs, videoFrameUrls]);
+  const captionShot = useMemo(() => ({ ...shot, dialogues: resolveCompositionDialogues(project, shot) }), [project, shot]);
   const subtitleCues = useMemo(
-    () => formalRequest ? buildDialogueSubtitleCues(shot.dialogues) : PROBE_SUBTITLE_CUES,
-    [formalRequest, shot.dialogues],
+    () => formalRequest ? buildDialogueSubtitleCues(captionShot.dialogues) : PROBE_SUBTITLE_CUES,
+    [formalRequest, captionShot.dialogues],
   );
   const { subtitle, evaluatedShot, evaluateMs } = useMemo(() => {
     const startedAt = exportFrameTimingEnabled ? performance.now() : null;
@@ -246,8 +248,8 @@ export function ExportRendererApp(): React.JSX.Element {
     ? resolveProductPreviewSubtitleStyle(project, subtitle)
     : undefined;
   const captions = useMemo(() => !formalRequest || formalRequest.outputLayerId ? undefined :
-    resolveActiveSubtitleCaptions(project.subtitleStyles, subtitleCues, evaluatedShot.timeMs, shot, project.characters),
-  [formalRequest, project.subtitleStyles, project.characters, subtitleCues, evaluatedShot.timeMs, shot]);
+    resolveActiveSubtitleCaptions(project.subtitleStyles, subtitleCues, evaluatedShot.timeMs, captionShot, project.characters),
+  [formalRequest, project.subtitleStyles, project.characters, subtitleCues, evaluatedShot.timeMs, captionShot]);
 
   const acknowledgeLoad = useCallback((request: ExportLoadProbeRequest) => {
     window.pandaStageHidden.probeLoaded({

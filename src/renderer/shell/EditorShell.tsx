@@ -1,3 +1,4 @@
+import { CompositionWorkspaceControls } from './CompositionWorkspaceControls';
 import { exportFormatPreference } from './exportWorkbenchPreferences';
 import type { DynamicToolGuide } from '../features/canvas/DynamicToolStageGuide';
 import { CreativeToolsWorkspace, type CreativeToolSession } from '../features/tools/CreativeToolsWorkspace';
@@ -403,6 +404,7 @@ export class EditorShellSession {
   async syncAutosave(
     snapshot: EditorProjectSnapshot | null,
   ): Promise<RecoveryAcknowledgeResponse | null> {
+    if (snapshot && snapshot === this.store.getEditingSnapshot()) snapshot = this.store.getSnapshot();
     if (
       !snapshot ||
       this.controllerTransitionDepth > 0 ||
@@ -890,7 +892,7 @@ export function EditorShell(): React.JSX.Element {
   }, [clearCreativeStagePick]);
   const projectSnapshot = useSyncExternalStore(
     editorProjectStore.subscribe,
-    editorProjectStore.getSnapshot,
+    editorProjectStore.getEditingSnapshot,
   );
   const openInstanceId = editorProjectStore.getProjectInstanceId();
   const { dialogueSilence, captureForExport: captureDialogueSilence } =
@@ -4089,6 +4091,7 @@ export function EditorShell(): React.JSX.Element {
                         aria-hidden={Boolean(characterFloatMode) || assemblyActive}
                         data-character-assembly-inactive={assemblyActive ? 'true' : 'false'}
                         inert={Boolean(characterFloatMode) || assemblyActive || undefined}>
+                        <CompositionWorkspaceControls disabled={productPreviewOpen || editorPlaybackActive || assemblyActive} />
                         <CanvasWorkspace showHeading={false} dialogueSilence={dialogueSilence}
                           objectToolbarSuspended={productPreviewOpen || editorPlaybackActive || assemblyActive || Boolean(characterFloatMode)}
                           playbackActive={editorPlaybackActive}

@@ -77,6 +77,7 @@ export const LayerSourceSchema = z.discriminatedUnion('kind', [
   CharacterLayerSourceWithOptionalExpressionSchema,
   AnimationLayerSourceSchema,
   VideoLayerSourceSchema,
+  z.strictObject({ kind: z.literal('composition'), compositionId: IdSchema }),
   z.object({ kind: z.literal('control') }).strict(),
 ]);
 

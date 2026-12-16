@@ -416,7 +416,7 @@ export function ResourceActivityDock({
                 <Menu.Content className="workbench-menu" align="end" sideOffset={4}>
                   <Menu.Item data-testid="resource-asset-import-fla" onSelect={() => startImport('fla')}>导入 FLA / XFL</Menu.Item>
                   <Menu.Item data-testid="resource-asset-import-project" onSelect={() => startImport('project')}>从其他工程导入</Menu.Item>
-                  {snapshot && window.pandaStage?.projectResourceImport?.library &&
+                  {snapshot && globalThis.window?.pandaStage?.projectResourceImport?.library &&
                     <Menu.Item onSelect={() => setLocalResourceLibraryRequest(value => value + 1)}>本地资源库…</Menu.Item>}
                 </Menu.Content>
               </Menu.Portal>

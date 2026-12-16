@@ -70,6 +70,7 @@ export interface CharacterActionReference {
  * ordinary Shot list, its playback clocks, or its positional edge cache. */
 function visitReferenceShots(project: Project, visit: (shot: Project['shots'][number], path: string, index?: number) => void) {
   project.shots.forEach((shot, index) => visit(shot, 'shots[' + index + ']', index));
+  project.compositions?.forEach((composition, index) => visit(composition.content, 'compositions[' + index + '].content'));
   project.shotTakes?.forEach(({ shotId, activeId, takes }, setIndex) => {
     const shot = project.shots.find(s => s.id === shotId);
     if (!shot) return;
