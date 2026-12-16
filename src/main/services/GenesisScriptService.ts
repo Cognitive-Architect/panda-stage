@@ -333,7 +333,7 @@ export class GenesisScriptService {
           const materialized = new Map(createdShots.map(shot => [shot.id, remapStagedImageReferences(shot, assetIds)]));
           const savedShots = update ? authored.shots.map(shot => materialized.get(shot.id) ?? shot)
             : [...project.shots, ...materialized.values()];
-          const savedShotIds = new Set(savedShots.map(shot => shot.id));
+          const savedShotIds = new Set((update ? authored.shots : [...project.shots, ...createdShots]).map(shot => shot.id));
           const candidateTakes = (authored.shotTakes ?? []).filter(set => savedShotIds.has(set.shotId) && shotIds.has(set.shotId));
           const stagedTakeIds = new Set(candidateTakes.map(set => set.shotId));
           const shotTakes = [...(project.shotTakes ?? []).filter(set => savedShotIds.has(set.shotId) && !stagedTakeIds.has(set.shotId)),

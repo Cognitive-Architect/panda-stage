@@ -130,7 +130,7 @@ it('extracts and packages a performed handoff without copying actor IDs, then bi
     slotBindings: { 'actor-1': IDS.layerChar, 'actor-2': actors[1]!.layerId, 'prop-1': prop } });
   expect(replay.steps.some(row => row.kind === 'effect' && row.status === 'applied')).toBe(true);
   expect(replay.steps.some(row => row.kind === 'sound' && row.status === 'applied')).toBe(true);
-  expect(replay.project.shots[0].layers.find(row => row.id === prop)?.parentKeys?.find(row => row.parentLayerId === actors[1]!.layerId)?.timeMs).toBe(417);
+  expect(replay.project.shots[0]!.layers.find(row => row.id === prop)?.parentKeys?.find(row => row.parentLayerId === actors[1]!.layerId)?.timeMs).toBe(417);
   expect(JSON.stringify(performed)).toBe(before);
   expect(packed.shots).toHaveLength(0);
 });

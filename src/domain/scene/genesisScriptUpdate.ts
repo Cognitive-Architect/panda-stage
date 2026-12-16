@@ -844,8 +844,8 @@ export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerforman
           const layer = current.layers.find(item => item.id === targetLayer)!;
           if (!currentLine) throw new Error('配方关键帧精修需要已确认的关键帧归属。');
           if (scope && (!row.motionKeys.every(key => within(key.timeMs + delta, key.timeMs + delta) &&
-            key.properties.every(includesProperty)) || !within(row.startMs === undefined ? undefined : row.startMs + delta,
-              row.endMs === undefined ? undefined : row.endMs + delta)))
+            key.properties.every(includesProperty)) || !within(row.startMs == null ? undefined : row.startMs + delta,
+              row.endMs == null ? undefined : row.endMs + delta)))
             throw new Error('生成关键帧会越出指定时段或属性，保留现状。');
           const changed = applyScriptMotion(next, current, original, fresh, row, baseRow, layer, currentLine, edge);
           const entry = performanceBaseline(fresh, shotAt(changed.project, found)!, changed.row, baseRow.id, baseRow.creationReceipt);
