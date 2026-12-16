@@ -228,6 +228,8 @@ export class ProjectResourceImportService {
           '当前项目不能作为导入来源。',
         );
       }
+      // Pin the same canonical directory as series provenance, even through a Windows alias.
+      sourceRoot = realSourceRoot;
     } catch (error) {
       if (error instanceof ProjectResourceImportServiceError) throw error;
       throw this.error(

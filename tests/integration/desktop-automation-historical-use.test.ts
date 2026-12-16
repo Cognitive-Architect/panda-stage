@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { cp, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { cp, mkdtemp, readFile, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, it } from 'vitest';
@@ -182,9 +182,12 @@ it('maps a saved role action to explicitly different Part IDs and evaluates the 
     store.open(next.doc.projectRoot, target.project);
     const importer = new ProjectResourceImportService({ projectService: projects,
       getCurrentProjectSnapshot: () => ({ ...store.getSnapshot()!, openInstanceId: store.getProjectInstanceId() }) });
+    // A Windows short path or a directory alias can differ from the series' canonical path.
+    const alias = path.join(directory, '旧集入口.pandastage');
+    await symlink(old.doc.projectRoot, alias, 'junction');
     const selected = await importer.selectSourceProject({
       projectRoot: next.doc.projectRoot, project: target.project, baseRevision: 0, openInstanceId: store.getProjectInstanceId()!,
-    }, old.doc.projectRoot, true);
+    }, alias, true);
     if (!selected.ok || selected.status !== 'selected') throw new Error('Missing formal donor token.');
     const series = createDesktopAutomationSeries({ userData: directory, projectService: projects });
     const sourceSeries = async (command: Record<string, unknown>) => {
