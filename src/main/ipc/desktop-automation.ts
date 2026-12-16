@@ -114,7 +114,7 @@ type FailureCode = Extract<DesktopAutomationResult, { ok: false }>['code'];
 const AVAILABILITY_PROBE_TIMEOUT_MS = 750;
 const discoveryNames = new Set<string>(['session.info', 'capabilities', 'help']);
 const desktopExportNames = new Set<string>([...DesktopExportCommandSchema.options.map(schema => schema.shape.name.value),
-  DesktopFrameObservationCommandSchema.shape.name.value, 'export.cache']);
+  DesktopFrameObservationCommandSchema.shape.name.value, 'export.cache', 'export.idle']);
 const isJobControl = (name: string) => name === 'job.status' || name === 'job.cancel';
 const isLibraryCommand = (name: string) => name.startsWith('library.');
 const isFlaInspectionCommand = (name: string) => name.startsWith('fla.inspect.');
@@ -255,6 +255,7 @@ export async function startDesktopAutomation(options: {
   frameObservation?: Omit<ReturnType<typeof createDesktopFrameObservationJobs>, 'hasActiveCapture' | 'cancelActiveCapture' | 'requestRehearsal'>
     & Partial<Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestRehearsal'>>;
   exportJobs?: ReturnType<typeof createDesktopExportJobs>;
+  idleRenderer?: import('../services/IdleRenderService').IdleRenderService;
   cliLauncherFile?: string;
   thumbnailGenerator?: ThumbnailGenerator;
   libraryAudioProbe?: AudioMetadataProbe;
@@ -1413,6 +1414,17 @@ export async function startDesktopAutomation(options: {
       if (!readyWindow) {
         reply(failure('UNAVAILABLE', 'The desktop editor window is unavailable.'));
         return;
+      }
+      if (command.name === 'export.idle') {
+        const idle = options.idleRenderer;
+        if (!idle) reply(failure('UNAVAILABLE', 'Idle render is unavailable.'));
+        else authorizeProject(readyWindow, command.session, command.expectedRevision,
+          root => ({ ok: true, data: idle.command({ root, projectId: command.session.projectId,
+            instanceId: command.session.instanceId, revision: command.expectedRevision }, command.action) }));
+        return;
+      }
+      if (command.name === 'observe.frames' || command.name === 'export.prepare' || command.name === 'observe.clip') {
+        options.idleRenderer?.activity();
       }
       if (command.name === 'observe.frames') {
         const frames = options.frameObservation;

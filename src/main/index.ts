@@ -3,6 +3,7 @@ import {
   dialog,
   ipcMain,
   Menu,
+  powerMonitor,
   shell,
   type BrowserWindow,
   type IpcMainEvent,
@@ -89,7 +90,8 @@ import { FlaFrameSequenceCommitService } from './services/FlaFrameSequenceCommit
 import { registerFlaFrameSequenceIpcHandlers, renderFlaFrameSequence } from './ipc/register-fla-frame-sequence-ipc-handlers';
 import { FlaGraphicInstanceCommitService } from './services/FlaGraphicInstanceCommitService';
 import { registerFlaGraphicInstanceIpcHandlers } from './ipc/register-fla-graphic-instance-ipc-handlers';
-import { ExportPreparationService } from './services/ExportPreparationService';
+import { ExportPreparationService, type ExportPreparationServiceOptions } from './services/ExportPreparationService';
+import { idleRenderer, IdleRenderService } from './services/IdleRenderService';
 import { buildRenderableTargetCatalog } from './services/fla-static-snapshot-svg-builder';
 import { createFlaStaticSnapshotBitmapMediaLookup } from './services/fla-static-snapshot-media-resolver';
 
@@ -98,6 +100,7 @@ const hiddenWindowManager = new HiddenWindowManager();
 let exportService: ExportService | null = null;
 let frameObservationJobs: ReturnType<typeof createDesktopFrameObservationJobs> | null = null;
 let exportPreparationService: ExportPreparationService | null = null;
+let idleRendering: IdleRenderService | undefined;
 let exportFileSystem: FileSystemService | null = null;
 const formalOutputNameSeries = new FormalOutputNameSeriesService();
 let removeIpcHandlers: (() => void) | null = null;
@@ -219,6 +222,11 @@ async function createApplicationWindows(): Promise<void> {
       !app.isPackaged && process.env.PANDA_STAGE_ISSUE816_ACCEPTANCE === '1',
   });
   mainWindow = window;
+  window.webContents.on('before-input-event', () => idleRendering?.activity());
+  window.webContents.on('before-mouse-event', (_event, input) => {
+    if (input.type !== 'mouseMove') idleRendering?.activity();
+  });
+  window.webContents.on('media-started-playing', () => idleRendering?.activity());
   if (process.platform === 'win32') {
     // WM_FONTCHANGE invalidates cached subtitle rasters, including fallback glyphs.
     window.hookWindowMessage(0x001d, () => hiddenWindowManager.invalidateVisualCache());
@@ -275,6 +283,7 @@ async function createApplicationWindows(): Promise<void> {
   window.once('closed', () => {
     if (mainWindow === window) {
       mainWindow = null;
+      idleRendering?.stop();
       disposeProjectVideoResources();
     }
     if (unsavedCloseGuard) unsavedCloseGuard = null;
@@ -366,6 +375,7 @@ async function initialize(): Promise<void> {
     if (!preparation || !exportService) {
       throw new Error('Formal export is unavailable.');
     }
+    idleRendering?.activity();
     const input = await preparation.acquireCandidateForExport(
       request.snapshotId,
       request.reuseSnapshot,
@@ -375,6 +385,8 @@ async function initialize(): Promise<void> {
       if (frameObservationJobs?.hasActiveCapture()) {
         throw new Error('正式取帧正在使用渲染器，请在取帧结束后再导出。');
       }
+      idleRendering?.activity();
+      await exportService.interruptIdle();
       const assertTarget = () => preparation.assertOutputTargetUnchanged(request.snapshotId);
       handle = input.candidate.pngSequence ? exportService.startPngSequenceExport(input, assertTarget)
         : exportService.startFormalExport(input, assertTarget);
@@ -466,6 +478,8 @@ async function initialize(): Promise<void> {
   const projectOperationCoordinator = new ProjectOperationCoordinator();
   autosaveService = new AutosaveService({
     recoveryService,
+    onSnapshotChange: (root, projectId, instanceId, revision) =>
+      idleRendering?.changed(root, projectId, instanceId, revision),
     coordinator: projectOperationCoordinator,
     onError: (error) => {
       const window = mainWindow;
@@ -543,11 +557,12 @@ async function initialize(): Promise<void> {
       console.error('Recent project update failed.', error);
     },
     onProjectContextChanged: () => {
+      idleRendering?.stop();
       flaPartPreviewService?.invalidateAll();
       disposeProjectVideoResources();
     },
   });
-  exportPreparationService = new ExportPreparationService({
+  const preparationOptions: ExportPreparationServiceOptions = {
     getCurrentProjectSnapshot: (projectRoot) => {
       const snapshot = autosaveService?.getProjectSnapshot(projectRoot);
       return snapshot
@@ -566,7 +581,14 @@ async function initialize(): Promise<void> {
       }
       return exportFileSystem.assertFormalOutputLocation(outputPath);
     },
-  });
+  };
+  exportPreparationService = new ExportPreparationService(preparationOptions);
+  if (visualIntermediate) {
+    idleRendering = new IdleRenderService(idleRenderer(preparationOptions, exportService), mode =>
+      Boolean(mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isCurrentlyAudible() &&
+        !frameObservationJobs?.hasActiveCapture() && !exportService?.getActiveJobId() &&
+        (mode !== 'quiet' || !powerMonitor.isOnBatteryPower())));
+  }
   removeExportPreparationIpcHandlers =
     registerExportPreparationIpcHandlers({
       getMainWindow: () => mainWindow,
@@ -647,6 +669,7 @@ async function initialize(): Promise<void> {
     autosaveService,
     coordinator: projectOperationCoordinator,
     onProjectContextChanged: () => {
+      idleRendering?.stop();
       flaPartPreviewService?.invalidateAll();
       disposeProjectVideoResources();
     },
@@ -1083,6 +1106,7 @@ async function initialize(): Promise<void> {
           render: renderFlaFrameSequence.bind(null, { sequenceService: flaFrameSequenceService, sourceLookup: flaSessionSourceLookup }),
         } : undefined, flaEmbeddedVideoService ?? undefined),
       frameObservation: frameObservationJobs ?? undefined,
+      idleRenderer: idleRendering,
       exportJobs: createDesktopExportJobs(exportPreparationService, exportService, startFormalExport,
         projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null, projectService),
       selectResourceSource: createDesktopAutomationResourceSource(projectResourceImportService,
@@ -1139,6 +1163,8 @@ app.on('before-quit', (event) => {
 });
 
 app.on('will-quit', () => {
+  idleRendering?.stop();
+  idleRendering = undefined;
   stopDesktopAutomation?.();
   stopDesktopAutomation = null;
   frameObservationJobs?.cancelActiveCapture();
