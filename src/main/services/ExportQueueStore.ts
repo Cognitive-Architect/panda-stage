@@ -202,6 +202,18 @@ export class ExportQueueStore {
     return { ...saved, project };
   }
 
+  async retarget(id: string, jobId: string, outputPath: string) {
+    const candidate = await this.candidate(id, jobId);
+    const service = new ExportPreparationService({ ...this.preparation, getCurrentProjectSnapshot: root =>
+      path.resolve(root) === path.resolve(candidate.projectRoot) ? { project: candidate.project, revision: candidate.revision,
+        dirty: candidate.dirtyAtCapture, openInstanceId: candidate.openInstanceId } : null });
+    try {
+      const updated = await service.retargetFrozen(candidate, outputPath);
+      await this.write(path.join(this.snapshot(id), 'selection.json'), updated, manifestLimit);
+      return updated;
+    } finally { await service.dispose(); }
+  }
+
   async acquire(id: string, jobId: string): Promise<FrozenExportInput> {
     const candidate = await this.candidate(id, jobId);
     await assertFrozenOutputUnchanged(candidate);

@@ -1,9 +1,14 @@
+import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
+import { ExportService, type FrameRenderer } from '../../src/main/services/ExportService';
+import { FileSystemService } from '../../src/main/services/FileSystemService';
+import { decodeRgbaPng, encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
+import type { ExportLoadFormalRequest } from '../../src/shared/export-types';
 import { ExportQueue } from '../../src/main/services/ExportQueue';
 import { ExportQueueStore } from '../../src/main/services/ExportQueueStore';
 import { SeriesDeliveryService } from '../../src/main/services/SeriesDeliveryService';
 import { QueuePageSchema } from '../../src/shared/export-queue';
 import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../src/shared/export-output-profile';
-import { mkdtemp, readdir, rm } from 'node:fs/promises';
+import { mkdtemp, readdir, rm, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -118,9 +123,69 @@ it('creates five real projects, durably retains an incomplete third, and resumes
       const oldThird = page.items.find(row => row.projectId === modified.id)!;
       expect((await preparedQueue.candidate(oldThird.snapshotId!, oldThird.jobId)).project.name).toBe(modified.name);
       expect(neverRender).not.toHaveBeenCalled();
+      if (process.env.PANDA_STAGE_REAL_SERIES === '1') {
+        queue.close();
+        let loaded: ExportLoadFormalRequest;
+        const started: string[] = [];
+        const renderer: FrameRenderer = {
+          loadProbe: async () => { throw new Error('Unexpected nonformal render'); },
+          loadFormal: async request => {
+            loaded = request; started.push(request.jobId);
+            return { jobId: request.jobId, acknowledged: true };
+          },
+          renderFrame: async request => {
+            const width = loaded.renderSettings?.width ?? 64, height = loaded.renderSettings?.height ?? 36;
+            let sample = [15, 21, 34, 255];
+            const first = loaded.media.find(row => row.mimeType === 'image/png');
+            if (first) {
+              const image = decodeRgbaPng(Buffer.from(first.bytes));
+              sample = [...image.data.subarray((Math.floor(image.height / 2) * image.width + Math.floor(image.width / 2)) * 4).slice(0, 4)];
+              sample[3] = 255;
+            }
+            const raw = Uint8Array.from({ length: width * height * 4 }, (_, i) => sample[i % 4]!);
+            return { ...request, width, height, pngBytes: Uint8Array.from(encodeRgbaPng({ width, height, data: raw })) };
+          },
+          cancelJob: () => true,
+        };
+        const adapter = new FFmpegAdapter({ ffmpegPath: process.env.PANDA_STAGE_FFMPEG_PATH ?? 'ffmpeg',
+          ffprobePath: process.env.PANDA_STAGE_FFPROBE_PATH ?? 'ffprobe' });
+        const exporter = new ExportService(renderer, new FileSystemService(path.join(parent, 'render'), {
+          inspectWindowsVolume: async () => ({ driveType: 'Fixed', fileSystem: 'NTFS' }),
+        }), adapter);
+        let activeQueue = new ExportQueue(preparedQueue, exporter);
+        await activeQueue.open();
+        const target = page.items.find(row => row.projectId === modified.id && row.series?.presetName === '竖版')!;
+        await writeFile(target.outputPath, 'preserve this existing file');
+        try {
+          for (const row of page.items) await activeQueue.command({ kind: 'resume', jobId: row.jobId });
+          let worker = new SeriesDeliveryService(projects, activeQueue);
+          const view = async () => QueuePageSchema.parse(await worker.command({ kind: 'status', batchId: deliveryBatchId }));
+          await vi.waitFor(async () => expect((await view()).counts).toEqual({ attention: 1, completed: 9 }), { timeout: 30000, interval: 90 });
+          expect(started).toHaveLength(9);
+          const originalDone = (await view()).items.filter(row => row.state === 'completed').map(row => ({ id: row.jobId, path: row.outputPath, media: row.media }));
+          expect(originalDone.every(row => row.media && row.media.width > 0)).toBe(true);
+          activeQueue.close();
+          activeQueue = new ExportQueue(preparedQueue, exporter);
+          await activeQueue.open();
+          worker = new SeriesDeliveryService(projects, activeQueue);
+          const request = { jobId: target.jobId, operationId: randomUUID(), mode: 'frozen' as const,
+            outputPath: path.join(parent, '分集3-竖版-安全目标.mp4') };
+          expect(await worker.command({ kind: 'retarget', request })).toMatchObject({ retargets: [expect.objectContaining({ state: 'applied' })] });
+          await vi.waitFor(async () => expect((await view()).counts).toEqual({ completed: 10 }), { timeout: 30000, interval: 90 });
+          expect(await worker.command({ kind: 'retarget', request })).toMatchObject({ retargets: [expect.objectContaining({ state: 'applied' })] });
+          expect(started).toHaveLength(10);
+          expect((await readFile(target.outputPath, 'utf8'))).toBe('preserve this existing file');
+          const repaired = (await view()).items.find(row => row.jobId === target.jobId)!;
+          expect(repaired).toMatchObject({ outputPath: request.outputPath, media: { width: 36, height: 64 },
+            series: { sourceUpdatedAt: target.series!.sourceUpdatedAt } });
+          expect((await view()).items.filter(row => row.jobId !== target.jobId).map(row => ({ id: row.jobId, path: row.outputPath, media: row.media })))
+            .toEqual(originalDone);
+        } finally { activeQueue.close(); }
+      }
+
     } finally {
       queue.close();
     }
 
-  } finally { await rm(parent, { recursive: true, force: true }); }
-}, 30000);
+  } finally { await rm(parent, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 }); }
+}, 100000);

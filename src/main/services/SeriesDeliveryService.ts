@@ -15,9 +15,43 @@ const sanitize = (label: string) => label.normalize('NFKC').replace(/[<>:"/\\|?*
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error)).slice(0, 500);
 
 export class SeriesDeliveryService {
-  constructor(private readonly projects: ProjectService, private readonly queue: Pick<ExportQueue, 'command' | 'submitMany'>) {}
+  constructor(private readonly projects: ProjectService, private readonly queue: Pick<ExportQueue, 'command' | 'submitMany' | 'retarget'>) {}
 
   async command(action: SeriesDeliveryAction) {
+    if (action.kind === 'retarget') {
+      const request = action.request;
+      const row = QueueReceiptSchema.parse(await this.queue.command({ kind: 'status', jobId: request.jobId }));
+      const original = row.series;
+      if (!original) throw new Error('该任务不是系列交付。');
+      if (request.mode === 'frozen' || row.retargets?.some(log => log.operationId === request.operationId))
+        return this.queue.retarget(request);
+      if (!request.expectedSavedAt) throw new Error('重新准备需要明确选择已保存的源版本。');
+      const root = await realpath(original.projectRoot);
+      const file = path.join(root, PROJECT_FILE_NAME);
+      const sourceSignature = digest(await readFile(file));
+      const { project } = await this.projects.openReadOnly(root);
+      if (sourceSignature !== digest(await readFile(file)) || project.id !== row.projectId || project.updatedAt !== request.expectedSavedAt)
+        throw new Error('所指定的保存版本已变化。');
+      if (row.format !== 'mp4' && row.format !== 'webm' && row.format !== 'gif') throw new Error('重新准备需要正式视频交付规格。');
+      if (!path.isAbsolute(request.outputPath) || path.extname(request.outputPath).toLowerCase() !== '.' + row.format)
+        throw new Error('新目标须使用同一种视频扩展名。');
+      const sequence = original.sequenceId ? project.editorialSequences?.find(item => item.id === original.sequenceId) : undefined;
+      if (original.sequenceId && !sequence) throw new Error('新的已保存工程没有原序列。');
+      const profile = original.profileId ? sequence?.presentations?.find(item => item.id === original.profileId) : undefined;
+      if (original.profileId && !profile) throw new Error('新的已保存工程没有原交付包装规格。');
+      const output = profile ? { ...original.output, width: profile.width, height: profile.height,
+        fit: profile.fit === 'cover' ? 'crop' as const : 'fit' as const } : original.output;
+      const snapshot = { project: sequence ? project : { ...project, activeEditorialSequenceId: undefined },
+        dirty: false, openInstanceId: 1, revision: Number.parseInt(sourceSignature.slice(0, 12), 16) };
+      const series = { ...original, sourceUpdatedAt: project.updatedAt, sourceSignature, output,
+        libraryVersions: [...new Set((project.libraryInstallations ?? []).map(item => item.versionId))].slice(0, 256) };
+      const scope = sequence ? { kind: 'sequence' as const, sequenceId: sequence.id, profileId: profile?.id,
+        selectedRange: original.selectedRange } : { kind: 'project' as const };
+      resolveExportScope(snapshot.project, scope);
+      const submission = QueueSubmissionSchema.parse({ jobId: row.jobId, outputPath: request.outputPath, series,
+        target: { format: row.format, output, scope } });
+      return this.queue.retarget(request, { root, snapshot, submission });
+    }
     if (action.kind === 'status') return QueuePageSchema.parse(await this.queue.command({ kind: 'list', batchId: action.batchId, limit: 100 }));
     if (action.kind === 'list-source') {
       if (!path.isAbsolute(action.root)) throw new Error('请选择已保存工程的绝对路径。');
@@ -86,7 +120,7 @@ export class SeriesDeliveryService {
             destinations.add(key);
             const series = { batchId: batch.batchId, requestFingerprint: fingerprint, projectRoot: root,
               sourceUpdatedAt: source.expectedUpdatedAt, sourceSignature, sequenceId: sequence?.id, sequenceName: sequence?.name ?? '源镜头',
-              profileId: profile?.id, presetId: preset.id, presetName: preset.label, libraryVersions, output,
+              profileId: profile?.id, selectedRange: source.selectedRange, presetId: preset.id, presetName: preset.label, libraryVersions, output,
               productionOrder: episode?.productionOrder ?? sourceIndex + 1, priority: sourceIndex * 8 + presetIndex };
             const request = QueueSubmissionSchema.parse({ jobId, outputPath, series, target: { format: preset.format, output, scope },
               startPaused: batch.startPaused });

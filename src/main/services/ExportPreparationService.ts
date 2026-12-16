@@ -492,6 +492,27 @@ export class ExportPreparationService {
     }
   }
 
+  /** Re-authorize only the destination; leave the verified picture, audio and source revision untouched. */
+  async retargetFrozen(candidate: ExportPreparationCandidate, targetPath: string): Promise<ExportPreparationCandidate> {
+    const chosen = await this.selectOutput({
+      projectRoot: candidate.projectRoot, projectId: candidate.projectId, projectName: candidate.projectName,
+      openInstanceId: candidate.openInstanceId,
+      ...(candidate.pngSequence ? { pngSequence: candidate.pngSequence } :
+        { videoFormat: 'format' in candidate.renderSettings ? candidate.renderSettings.format as ExportVideoFormat : 'mp4' }),
+    }, targetPath, undefined, true);
+    const selection = this.selection;
+    this.selection = null;
+    if (chosen.status !== 'selected' || !selection || selection.selectionId !== chosen.selectionId)
+      throw new Error(chosen.status === 'blocked' ? chosen.issue.code : 'SELECTION_CANCELLED');
+    if (await outputConflictsWithProject(selection, candidate.project)) throw new Error('OUTPUT_TARGET_CHANGED');
+    const next = ExportPreparationCandidateSchema.parse({ ...candidate, outputIntent: {
+      selectionId: selection.selectionId, targetPath: selection.targetPath, fileName: selection.fileName,
+      overwriteApproved: false, targetIdentity: selection.targetIdentity,
+    } }) as ExportPreparationCandidate;
+    await assertFrozenOutputUnchanged(next);
+    return next;
+  }
+
   async prepare(
     rawRequest: unknown,
   ): Promise<ExportPreparationResponse> {

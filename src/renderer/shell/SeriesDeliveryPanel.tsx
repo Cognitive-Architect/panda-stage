@@ -20,6 +20,10 @@ export function SeriesDeliveryPanel({ roots = [] }: { roots?: string[] }) {
   const [busy, setBusy] = useState(false);
   const [issue, setIssue] = useState('');
   const [previewed, setPreviewed] = useState(false);
+  const [retargetJob, setRetargetJob] = useState('');
+  const [nextPath, setNextPath] = useState('');
+  const [retryMode, setRetryMode] = useState<'frozen' | 'reprepare'>('frozen');
+  const [expectedSavedAt, setExpectedSavedAt] = useState('');
   async function run(action: SeriesDeliveryAction) {
     const response = await window.pandaStage.exportPreparation.seriesDelivery(action);
     if (!response.ok) throw new Error(response.message);
@@ -101,7 +105,25 @@ export function SeriesDeliveryPanel({ roots = [] }: { roots?: string[] }) {
       {String(row.projectName ?? '')} · {String(row.outputPath ?? '')} · {String(row.state ?? ((row.queue as { state?: string })?.state) ?? '')}
       {row.conflict ? ' · 目标已存在，不覆盖' : ''}{row.reason ? ` · ${String(row.reason)}` : ''}
       {row.error ? ` · ${String(row.error)}` : ''}
+      {['attention', 'failed', 'paused'].includes(String(row.state)) && <button type="button" onClick={() => {
+        setRetargetJob(String(row.jobId)); setNextPath(''); setRetryMode('frozen');
+        setExpectedSavedAt(String((row.series as { sourceUpdatedAt?: string } | undefined)?.sourceUpdatedAt ?? ''));
+      }}>仅给这份换目标</button>}
     </li>)}</ol>}
+    {retargetJob && <fieldset disabled={busy}>
+      <legend>更换这一份的输出目标</legend>
+      <label>新路径<input value={nextPath} onChange={event => setNextPath(event.target.value)} /></label>
+      <label>使用源版本<select value={retryMode} onChange={event => setRetryMode(event.target.value === 'reprepare' ? 'reprepare' : 'frozen')}>
+        <option value="frozen">沿用冻结稿</option><option value="reprepare">重新准备我指定的保存版本</option></select></label>
+      {retryMode === 'reprepare' && <label>已保存版本<input value={expectedSavedAt} onChange={event => setExpectedSavedAt(event.target.value)} /></label>}
+      <button type="button" disabled={!nextPath.trim() || retryMode === 'reprepare' && !expectedSavedAt} onClick={() => void operate(async () => {
+        const row = await run({ kind: 'retarget', request: { jobId: retargetJob, operationId: crypto.randomUUID(), outputPath: nextPath,
+          mode: retryMode, expectedSavedAt: retryMode === 'reprepare' ? expectedSavedAt : undefined } });
+        setResults(results.map(item => item.jobId === retargetJob ? row : item));
+        setRetargetJob('');
+      })}>确认安全目标并重试</button>
+      <button type="button" onClick={() => setRetargetJob('')}>取消</button>
+    </fieldset>}
     {issue && <p role="alert">{issue}</p>}
   </details>;
 }

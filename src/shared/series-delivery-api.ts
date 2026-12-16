@@ -24,17 +24,25 @@ export const SeriesDeliveryBatchSchema = z.strictObject({
 export const SeriesDeliveryTagSchema = z.strictObject({
   batchId: Id, requestFingerprint: z.string().regex(/^[a-f0-9]{64}$/u),
   projectRoot: Path, sourceUpdatedAt: z.string(), sourceSignature: z.string().regex(/^[a-f0-9]{64}$/u),
-  sequenceId: Id.optional(), sequenceName: z.string(), profileId: Id.optional(), presetId: Id, presetName: z.string(),
+  sequenceId: Id.optional(), sequenceName: z.string(), profileId: Id.optional(), selectedRange: z.boolean().optional(), presetId: Id, presetName: z.string(),
   productionOrder: z.number().int().nonnegative(), priority: z.number().int().nonnegative(),
   output: ExportOutputConfigurationSchema,
   libraryVersions: z.array(Id).max(256),
   mediaFingerprint: z.string().regex(/^[a-f0-9]{64}$/u).optional(),
 });
+export const SeriesRetargetSchema = z.strictObject({
+  jobId: Id, operationId: Id, outputPath: Path,
+  mode: z.enum(['frozen', 'reprepare']),
+  expectedSavedAt: z.string().min(1).max(80).optional(),
+});
+export type SeriesRetarget = z.infer<typeof SeriesRetargetSchema>;
 export const SeriesDeliveryActionSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('list-source'), root: Path }),
   z.strictObject({ kind: z.literal('preview'), batch: SeriesDeliveryBatchSchema }),
   z.strictObject({ kind: z.literal('submit'), batch: SeriesDeliveryBatchSchema }),
   z.strictObject({ kind: z.literal('status'), batchId: Id }),
+  z.strictObject({ kind: z.literal('retarget'), request: SeriesRetargetSchema }),
+
 ]);
 export type SeriesDeliveryAction = z.infer<typeof SeriesDeliveryActionSchema>;
 

@@ -1,3 +1,4 @@
+import type { SeriesRetarget } from '../../shared/series-delivery-api';
 import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { createServer } from 'node:net';
@@ -12,7 +13,8 @@ import { readDeliveryIdentity, assertFrozenOutputUnchanged, type FrozenExportInp
 import { QueuePreparationError, type ExportQueueStore } from './ExportQueueStore';
 import type { ExportService } from './ExportService';
 
-type Store = Pick<ExportQueueStore, 'load' | 'save' | 'batchReader' | 'freeze' | 'retain' | 'acquire' | 'release'>;
+type Store = Pick<ExportQueueStore, 'load' | 'save' | 'batchReader' | 'freeze' | 'retain' | 'acquire' | 'release'>
+  & Partial<Pick<ExportQueueStore, 'retarget' | 'candidate'>>;
 type Exporter = Pick<ExportService, 'getJob' | 'getActiveJobId' | 'startFormalExport' | 'startPngSequenceExport' |
   'interruptIdle' | 'cancelJob'>;
 type Batch = { media: ReturnType<Store['batchReader']>; pending: Promise<void>;
@@ -72,6 +74,15 @@ export class ExportQueue {
     const index = await this.store.load();
     let changed = false;
     for (const item of index.items) {
+      const unfinished = item.retargets?.find(row => row.state === 'applying');
+      if (unfinished) {
+        const restored = item.snapshotId && unfinished.sourceMode === 'frozen' && this.store.candidate
+          ? await this.store.candidate(item.snapshotId, item.jobId).catch(() => undefined) : undefined;
+        if (restored && path.normalize(restored.outputIntent.targetPath) === path.normalize(unfinished.requestedPath)) {
+          unfinished.state = 'applied'; item.outputPath = restored.outputIntent.targetPath; item.state = 'queued'; delete item.reason;
+        } else { unfinished.state = 'failed'; unfinished.message = 'RETARGET_INTERRUPTED'; item.state = 'attention'; item.reason = 'RETARGET_INTERRUPTED'; }
+        changed = true;
+      }
       if (item.state === 'running') {
         item.state = 'queued';
         item.reason = 'INTERRUPTED';
@@ -277,6 +288,73 @@ export class ExportQueue {
     } finally {
       this.freezing.delete(id);
       this.wake();
+    }
+  }
+
+  async retarget(request: SeriesRetarget, renewed?: { root: string; snapshot: TrackedProjectSnapshot; submission: QueueSubmission }) {
+    if (this.stopped || !path.isAbsolute(request.outputPath)) throw new QueueCommandError('INVALID_OUTPUT');
+    const { jobId, operationId } = request, fingerprint = createHash('sha256').update(JSON.stringify(request)).digest('hex');
+    const { item, start } = await this.change(index => {
+      const item = find(index, jobId);
+      if (!item || !item.series) throw new QueueCommandError('UNKNOWN_SERIES_JOB');
+      const prior = item.retargets?.find(row => row.operationId === operationId);
+      if (prior) {
+        if (prior.fingerprint !== fingerprint) throw new QueueCommandError('RETARGET_ID_CONFLICT');
+        return { item, start: false };
+      }
+      if (item.retargets?.some(row => row.state === 'applying') || this.freezing.has(jobId) || this.current?.id === jobId ||
+        !['attention', 'failed', 'paused'].includes(item.state)) throw new QueueCommandError('NOT_READY_TO_RETARGET');
+      if (index.items.some(other => other.jobId !== jobId && other.state !== 'cancelled' &&
+        path.normalize(other.outputPath).toLocaleLowerCase() === path.normalize(request.outputPath).toLocaleLowerCase()))
+        throw new QueueCommandError('OUTPUT_TARGET_ALREADY_QUEUED');
+      if (request.mode === 'frozen' && (!item.snapshotId || !this.store.retarget))
+        throw new QueueCommandError('FROZEN_INPUT_UNAVAILABLE_REPREPARE');
+      if (request.mode === 'reprepare' && !renewed) throw new QueueCommandError('EXPLICIT_SOURCE_VERSION_REQUIRED');
+      if ((item.retargets?.length ?? 0) >= 32) throw new QueueCommandError('RETARGET_LIMIT');
+      const log = { operationId, fingerprint, requestedPath: request.outputPath, sourceMode: request.mode, state: 'applying' as const,
+        sourceUpdatedAt: renewed?.submission.series?.sourceUpdatedAt ?? item.series.sourceUpdatedAt };
+      item.retargets = [...(item.retargets ?? []), log];
+      item.state = 'attention';
+      return { item, start: true };
+    });
+    if (!start) return this.receipt(item);
+    let prepared: Awaited<ReturnType<ExportQueueStore['retarget']>> | undefined;
+    try {
+      prepared = renewed ? await this.store.freeze(renewed.root, renewed.snapshot, renewed.submission, new AbortController().signal) :
+        await this.store.retarget!(item.snapshotId!, jobId, request.outputPath);
+      const next = await this.change(index => {
+        const current = find(index, jobId)!;
+        const log = current.retargets!.find(row => row.operationId === operationId)!;
+        if (current.state === 'cancelled') { log.state = 'failed'; log.message = 'CANCELLED'; return current; }
+        log.state = 'applied';
+        current.outputPath = prepared!.outputIntent.targetPath;
+        current.snapshotId = prepared!.snapshotId;
+        current.attempts = 0;
+        current.revision = prepared!.revision;
+        current.projectName = prepared!.projectName;
+        current.capturedAt = prepared!.capturedAt;
+        current.dirty = prepared!.dirtyAtCapture;
+        if (renewed?.submission.series) current.series = { ...renewed.submission.series,
+          mediaFingerprint: createHash('sha256').update(JSON.stringify(prepared!.mediaManifest.map(row => [row.assetId, row.sha256]))).digest('hex') };
+        current.state = 'queued';
+        delete current.reason;
+        return current;
+      });
+      if (next.state === 'cancelled') await this.store.release(prepared.snapshotId, jobId);
+      if (item.snapshotId && item.snapshotId !== prepared.snapshotId) await this.store.release(item.snapshotId, jobId).catch(() => undefined);
+      this.wake();
+      return this.receipt(next);
+    } catch (error) {
+      if (renewed && prepared && prepared.snapshotId !== item.snapshotId) await this.store.release(prepared.snapshotId, jobId).catch(() => undefined);
+      const why = failure(error).reason;
+      const next = await this.change(index => {
+        const current = find(index, jobId)!;
+        const log = current.retargets!.find(row => row.operationId === operationId)!;
+        log.state = 'failed'; log.message = error instanceof Error ? error.message.slice(0, 500) : why;
+        if (current.state !== 'cancelled') { current.state = 'attention'; current.reason = why; }
+        return current;
+      });
+      return this.receipt(next);
     }
   }
 
