@@ -15,6 +15,7 @@ import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
 import { configureFormalOutput, DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../src/shared/export-output-profile';
 import type { ExportLoadFormalRequest } from '../../src/shared/export-types';
 import { buildProject } from '../unit/domain/testProject';
+import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExportShotAtTime';
 
 const run = promisify(execFile);
 const onWindows = process.platform === 'win32';
@@ -147,6 +148,78 @@ it('joins verified independent GOPs, rerenders only the edited interval and reco
     expect(fallback.result.probe).toMatchObject({ hasAudio: true, frameCount: 108, fps });
   } finally {
     vi.unstubAllEnvs();
+    await rm(root, { recursive: true, force: true });
+  }
+}, 45_000);
+
+it('keeps fractional shot cuts and reuses unaffected RGBA segments around an interpolated character key', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'panda-shot-segments-'));
+  try {
+    const executable = process.env.PANDA_STAGE_FFMPEG_PATH ?? (onWindows
+      ? path.resolve('node_modules/@ffmpeg-installer/win32-x64/ffmpeg.exe') : 'ffmpeg');
+    const adapter = new FFmpegAdapter({
+      ffmpegPath: path.isAbsolute(executable) ? executable : (await run('which', [executable])).stdout.trim(),
+      ffprobePath: process.env.PANDA_STAGE_FFPROBE_PATH ?? (onWindows
+        ? path.resolve('node_modules/@ffprobe-installer/win32-x64/ffprobe.exe') : 'ffprobe'),
+    });
+    const fs = new FileSystemService(path.join(root, 'work'), {
+      inspectWindowsVolume: async () => ({ driveType: 'Fixed', fileSystem: 'NTFS' }),
+    });
+    const base = buildProject();
+    const first = { ...base.shots[0]!, durationMs: 1041 };
+    const secondId = randomUUID();
+    const character = first.layers.find(layer => layer.source.kind === 'character')!;
+    const make = (value: number) => ProjectSchema.parse({ ...base, shots: [first, {
+      ...first, id: secondId, durationMs: 4250, layers: first.layers.map(layer => layer !== character ? layer : {
+        ...layer, shotMotion: { tracks: [{ target: { kind: 'layer', layerId: layer.id }, property: 'transform.offsetX',
+          keys: [{ timeMs: 0, value: 0 }, { timeMs: 4000, value: 0 }, { timeMs: 4125, value }]
+            .map(key => ({ ...key, interpolationToNext: 'linear' })) }] },
+      }),
+    }] });
+    const width = 16, height = 16, fps = 24;
+    const png = encodeRgbaPng({ width, height, data: new Uint8Array(width * height * 4) });
+    const media = base.assets.map(asset => ({ assetId: asset.id, kind: 'image', mimeType: 'image/png', bytes: png }));
+    const mediaManifest = media.map(({ bytes, ...entry }) =>
+      ({ ...entry, sha256: createHash('sha256').update(bytes).digest('hex') }));
+    const deliver = async (name: string, value: number, cache: string) => {
+      const project = make(value);
+      const captures: number[] = [];
+      const renderer: FrameRenderer = {
+        supportsRawRgba: true,
+        loadProbe: async () => { throw new Error('Expected formal renderer.'); },
+        loadFormal: async request => ({ jobId: request.jobId, acknowledged: true }),
+        renderFrame: async request => {
+          captures.push(request.frameIndex);
+          const shot = project.shots.find(item => item.id === request.shotId)!;
+          const pose = evaluateExportShotAtTime(project, shot, request.shotLocalTimeMs!);
+          const x = pose.layers.find(layer => layer.id === character.id)!.x;
+          return { ...request, rgbaAttemptId: request.rgbaAttemptId!, width, height,
+            rgbaBytes: Uint8Array.from({ length: width * height * 4 }, (_, i) =>
+              [Math.round(x) % 256, request.frameIndex, 127, 255][i % 4]!) };
+        },
+        cancelJob: () => true,
+      };
+      const service = new ExportService(renderer, fs, adapter, new ExportVisualIntermediate(path.join(root, cache), 'gpu'));
+      const targetPath = path.join(root, name + '.mp4');
+      const result = await service.startFormalExport({ media, candidate: {
+        project, projectId: project.id, openInstanceId: 1, projectRoot: root, dirtyAtCapture: false,
+        cameraMode: 'static', mediaManifest, outputIntent: { targetPath, overwriteApproved: false },
+        renderSettings: configureFormalOutput({ ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width, height, fps, audio: false }, 'mp4'),
+      } } as unknown as FrozenExportInput, async () => {}).completion;
+      const decoded = (await run(executable, ['-v', 'error', '-i', targetPath, '-f', 'framemd5', '-'])).stdout;
+      return { captures, result, decoded };
+    };
+    const cold = await deliver('cold', 0, 'reuse');
+    expect(cold.result.exportStats, cold.result.diagnostics?.join(' ')).toMatchObject({ route: 'segments', renderedFrames: 127 });
+    const changed = await deliver('changed', 90, 'reuse');
+    expect(changed.captures).toEqual([121, 122, 123, 124, 125, 126]);
+    expect(changed.result.exportStats).toMatchObject({ renderedByShot: { [first.id]: 0, [secondId]: 6 },
+      encodedReuseFrames: 121, encoderInputFrames: 6, fallbacks: [] });
+    const fresh = await deliver('fresh', 90, 'fresh');
+    expect(fresh.captures).toHaveLength(127);
+    expect(changed.decoded).toEqual(fresh.decoded);
+    expect(changed.decoded).not.toEqual(cold.decoded);
+  } finally {
     await rm(root, { recursive: true, force: true });
   }
 }, 45_000);

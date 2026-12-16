@@ -1514,12 +1514,17 @@ export class FFmpegAdapter {
 
   async encodeIndependentMp4Segment(request: {
     outputPath: string; fps: number; frameCount: number; quality?: 'standard' | 'high' | 'compact';
+    rawVideo?: { width: number; height: number };
   }, input: Readable, signal: AbortSignal): Promise<void> {
     if (![8, 12, 15, 24, 25, 30, 48, 50, 60].includes(request.fps) || request.frameCount < 1 || request.frameCount > request.fps * 2 ||
         !/^segment-[0-9]{3}\.mp4$/u.test(path.basename(request.outputPath))) {
       throw new Error('Invalid independent video segment.');
     }
-    await this.encodeVideoStream({ ...request, independent: true }, input, signal);
+    const { rawVideo, ...encoding } = request;
+    const segment = { ...encoding, independent: true as const };
+    return rawVideo
+      ? this.encodeRawVideoStream({ ...segment, ...rawVideo }, input, signal)
+      : this.encodeVideoStream(segment, input, signal);
   }
 
   async inspectIndependentMp4(file: string, expected: {
@@ -1570,9 +1575,11 @@ export class FFmpegAdapter {
   }
 
   async joinIndependentMp4Segments(request: {
-    directory: string; outputPath: string; names: readonly string[]; fps: number;
+    directory: string; outputPath: string; names: readonly string[]; frameCounts: readonly number[]; fps: number;
   }, signal: AbortSignal): Promise<void> {
     if (request.names.length < 2 || request.names.length > 48 ||
+        request.frameCounts.length !== request.names.length ||
+        request.frameCounts.some(n => !Number.isSafeInteger(n) || n <= 0 || n > request.fps * 2) ||
         request.names.some((name, index) => name !== 'segment-' + String(index).padStart(3, '0') + '.mp4')) {
       throw new Error('Invalid closed segment order.');
     }
@@ -1580,9 +1587,19 @@ export class FFmpegAdapter {
     const outputPath = path.resolve(request.outputPath);
     const listName = 'segments.ffconcat';
     const list = path.join(directory, listName);
-    await writeFile(list, ['ffconcat version 1.0',
-      ...request.names.flatMap((name, index) => index < request.names.length - 1
-        ? [`file '${name}'`, 'duration 2.000000'] : [`file '${name}'`]), ''].join('\n'), { flag: 'wx' });
+    // Round the cumulative CFR clock, not each shot independently. The
+    // concat demuxer uses microseconds, including at fractional shot cuts.
+    let frames = 0;
+    let previousUs = 0;
+    const lines = ['ffconcat version 1.0'];
+    request.names.forEach((name, index) => {
+      lines.push(`file '${name}'`);
+      frames += request.frameCounts[index]!;
+      const endUs = Math.round(frames * 1_000_000 / request.fps);
+      if (index + 1 < request.names.length) lines.push('duration ' + ((endUs - previousUs) / 1_000_000).toFixed(6));
+      previousUs = endUs;
+    });
+    await writeFile(list, lines.join('\n') + '\n', { flag: 'wx' });
     signal.throwIfAborted();
     await this.assertOverwriteAllowed(outputPath, false);
     // The bundled legacy concat demuxer resolves entries using only '/', so

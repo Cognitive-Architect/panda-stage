@@ -1610,23 +1610,27 @@ export class ExportService {
         videoSupply,
       );
       let segmented: FrameExportMetrics | undefined;
+      const segmentPreference = process.env.PANDA_STAGE_EXPORT_INDEPENDENT_MP4;
+      const shotPayload = checkpoint?.trackOnly && segmentPreference !== '0'
+        ? rgbaAttemptId ? 'rgba' : segmentPreference === '1' ? 'png' : undefined
+        : undefined;
       if (!restoredVideo && !videoSupply && !h264Encoder && !this.renderer.directTargetOutput &&
-          this.visualIntermediate?.active && process.env.PANDA_STAGE_EXPORT_INDEPENDENT_MP4 === '1' &&
+          this.visualIntermediate?.active && (shotPayload || segmentPreference === '1') &&
           process.env.PANDA_STAGE_O1_MEASURE_TRANSPORT !== '1' &&
           adapter.getResumeEncoderIdentity && adapter.encodeIndependentMp4Segment &&
           adapter.inspectIndependentMp4 && adapter.joinIndependentMp4Segments) {
-        const encoder = await adapter.getResumeEncoderIdentity().catch(() => undefined);
+        const encoder = encoderIdentity ?? await adapter.getResumeEncoderIdentity().catch(() => undefined);
         const rendererPath = this.renderer.visualCacheIdentity;
         const plan = encoder ? planIndependentMp4Segments(input, frameSchedule(), record.totalFrames,
-          JSON.stringify([this.visualIntermediate.rendererIdentity, rendererPath]), encoder) : undefined;
+          JSON.stringify([this.visualIntermediate.rendererIdentity, rendererPath]), encoder, shotPayload) : undefined;
         if (plan) {
           const ordinaryAttempt = rgbaAttemptId;
-          rgbaAttemptId = undefined;
+          if (shotPayload !== 'rgba') rgbaAttemptId = undefined;
           try {
             const result = await runIndependentMp4({
               layout: plan, directory: jobDirectory, outputPath: silentVideoPath,
               cacheRoot: path.dirname(this.visualIntermediate.checkpointDirectory),
-              profile: { width: settings.width, height: settings.height, fps: settings.fps, quality },
+              profile: { width: settings.width, height: settings.height, fps: settings.fps, quality, raw: shotPayload === 'rgba' },
               adapter: {
                 encodeIndependentMp4Segment: adapter.encodeIndependentMp4Segment.bind(adapter),
                 inspectIndependentMp4: adapter.inspectIndependentMp4.bind(adapter),
@@ -1646,7 +1650,7 @@ export class ExportService {
             record.completedFrames = 0;
             discardAttempt('segments');
             mark('rejectedSegmentsMs');
-            rgbaAttemptId = ordinaryAttempt;
+            rgbaAttemptId = ordinaryAttempt ? randomUUID() : undefined;
             visualReuse = createVisualReuse();
             checkpoint = await openCheckpoint();
             renderPathStable = true;
@@ -1743,7 +1747,7 @@ export class ExportService {
       }
       // No remaining branch can restart capture. A short observation can
       // now lease the same renderer while the independent media work settles.
-      const encodedToRetain = segmented ? undefined : getEncodedCheckpoint();
+      const encodedToRetain = segmented && !shotPayload ? undefined : getEncodedCheckpoint();
       if (rendererPrepared) this.renderer.releaseJob?.(active.jobId);
       rendererPrepared = false;
       active.frameRendererReleased = true;
@@ -1759,8 +1763,8 @@ export class ExportService {
       }
       this.throwIfCancelled(active);
 
-      if (!restoredVideo && !segmented) {
-        mark(pipe ? 'encoderTailMs' : 'encodeMs');
+      if (!restoredVideo) {
+        if (!segmented) mark(pipe ? 'encoderTailMs' : 'encodeMs');
         if (this.visualIntermediate?.active) await encodedToRetain?.retain(silentVideoPath, signal);
         this.throwIfCancelled(active);
       }

@@ -97,10 +97,13 @@ describe('FFmpegAdapter', () => {
     const adapter = new FFmpegAdapter({ runner });
     const { signal } = new AbortController();
     await adapter.joinIndependentMp4Segments({
-      directory, outputPath, names: ['segment-000.mp4', 'segment-001.mp4'], fps: 24,
+      directory, outputPath, names: ['segment-000.mp4', 'segment-001.mp4', 'segment-002.mp4', 'segment-003.mp4'],
+      frameCounts: [48, 25, 25, 12], fps: 24,
     }, signal);
     expect(await readFile(path.join(directory, 'segments.ffconcat'), 'utf8')).toBe([
-      'ffconcat version 1.0', "file 'segment-000.mp4'", 'duration 2.000000', "file 'segment-001.mp4'", '',
+      'ffconcat version 1.0', "file 'segment-000.mp4'", 'duration 2.000000',
+      "file 'segment-001.mp4'", 'duration 1.041667', "file 'segment-002.mp4'", 'duration 1.041666',
+      "file 'segment-003.mp4'", '',
     ].join('\n'));
     expect(runner.calls).toHaveLength(1);
     expect(runner.calls[0]).toMatchObject({ options: { cwd: directory, signal } });

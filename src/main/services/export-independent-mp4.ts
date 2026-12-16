@@ -2,6 +2,9 @@ import { createHash } from 'node:crypto';
 import { lstat, mkdir, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
+import { evaluateAnimationTrackAtTime } from '../../domain/evaluate-animation-core';
+import { normalizeShotTimeMs } from '../../domain/evaluate-shot-at-time';
+import type { Shot } from '../../domain/models';
 import type { ProjectFrameScheduleEntry } from '../../shared/export-types';
 import type { ExportOutputFps } from '../../shared/export-output-profile';
 import type { FrameFileSystem } from './FileSystemService';
@@ -9,10 +12,11 @@ import type { FFmpegAdapter } from './FFmpegAdapter';
 import type { FrozenExportInput } from './ExportPreparationService';
 import { EncodedExportCheckpoint } from './export-encoded-checkpoint';
 import { isFrozenStill } from './export-still-shot';
+import { frozenVisualInputs } from './export-visual-inputs';
 
 type Adapter = Pick<FFmpegAdapter, 'encodeIndependentMp4Segment' | 'inspectIndependentMp4' | 'joinIndependentMp4Segments'>;
 type Layout = { from: number; count: number; cacheKey: string; legacyKey?: string; name: string };
-type Profile = { width: number; height: number; fps: ExportOutputFps; quality?: 'standard' | 'high' | 'compact' };
+type Profile = { width: number; height: number; fps: ExportOutputFps; quality?: 'standard' | 'high' | 'compact'; raw?: boolean };
 type FailureStage = '分段渲染与编码' | '片段校验' | '片段拼接' | '成轨校验';
 export class IndependentMp4Error extends Error {
   constructor(readonly stage: FailureStage, cause: unknown) {
@@ -24,15 +28,75 @@ const maximumSegments = 48;
 const segmentCacheBytes = 2 * 1024 * 1024;
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
+/** A root key can affect both adjacent intervals. Compare the actual values
+ * on the formal shot clock. Keep all authored keys for cameras and bindings
+ * that may sample motion outside this interval. */
+function shotSegmentInputs(shot: Shot) {
+  const canSample = (!shot.camera || shot.camera.mode === 'static' || shot.camera.mode === 'manual') &&
+    !shot.retainedBeyondDuration && !shot.layers.some(layer =>
+      layer.endEffectorLocks?.length || layer.parentKeys?.length || layer.parentAttachment);
+  const samples: Array<Parameters<typeof evaluateAnimationTrackAtTime>[0]> = [];
+  const layers = shot.layers.map(layer => {
+    const motion = layer.shotMotion;
+    if (!canSample || !motion || motion.graphicBasis || motion.adaptiveBasis || motion.nodeBases) return layer;
+    const tracks = motion.tracks.map(track => {
+      if (track.target.kind !== 'layer' || !track.property.startsWith('transform.')) return track;
+      samples.push(track);
+      return { ...track, keys: [] };
+    });
+    return { ...layer, shotMotion: { ...motion, tracks } };
+  });
+  const fixed = hash({ ...shot, layers });
+  return (times: number[]) => hash([fixed, times, samples.map(track =>
+    times.map(t => evaluateAnimationTrackAtTime(track, normalizeShotTimeMs(t, shot.durationMs))))]);
+}
+
+function planShotSegments(input: FrozenExportInput, frames: Iterable<ProjectFrameScheduleEntry>,
+  frameCount: number, route: string, encoder: string, raw: boolean): Layout[] | undefined {
+  const { project, renderSettings } = input.candidate;
+  const visual = frozenVisualInputs(input, project.shots);
+  if (visual.reason) return undefined;
+  const common = hash(['shot-segments-v1', visual.common, route, encoder, renderSettings, raw]);
+  const sources = new Map(visual.visualShots.map(shot => [shot.id, shot]));
+  const layout: Layout[] = [];
+  let index = 0;
+  let current: Shot | undefined;
+  let keyFor: ReturnType<typeof shotSegmentInputs> | undefined;
+  let times: number[] = [];
+  function flush() {
+    if (!times.length || !keyFor) return;
+    layout.push({ from: index - times.length, count: times.length, cacheKey: hash([common, keyFor(times)]),
+      name: 'segment-' + String(layout.length).padStart(3, '0') + '.mp4' });
+    times = [];
+  }
+  for (const frame of frames) {
+    const shot = sources.get(frame.shotId);
+    if (!shot || index !== frame.frameIndex) return undefined;
+    if (shot !== current) {
+      flush();
+      current = shot;
+      keyFor = shotSegmentInputs(shot);
+    }
+    if (layout.length >= maximumSegments) return undefined;
+    times.push(frame.shotLocalTimeMs);
+    index++;
+    if (times.length === renderSettings.fps * 2) flush();
+  }
+  flush();
+  return index === frameCount && layout.length > 1 ? layout : undefined;
+}
+
 export function planIndependentMp4Segments(input: FrozenExportInput, frames: Iterable<ProjectFrameScheduleEntry>,
-  frameCount: number, route: string, encoder: string): Layout[] | undefined {
+  frameCount: number, route: string, encoder: string, shotPayload?: 'rgba' | 'png'): Layout[] | undefined {
   const { candidate } = input;
   const { project, renderSettings: settings } = candidate;
   const size = settings.fps * 2;
   if (!candidate.projectRoot || project.id !== candidate.projectId || candidate.dirtyAtCapture !== false ||
       !('format' in settings) || settings.format !== 'mp4' || ('videoBitrateKbps' in settings && settings.videoBitrateKbps !== undefined) ||
       candidate.cameraMode !== 'static' || settings.width % 2 || settings.height % 2 ||
-      frameCount <= size || frameCount > size * maximumSegments) return undefined;
+      frameCount > size * maximumSegments) return undefined;
+  if (shotPayload) return planShotSegments(input, frames, frameCount, route, encoder, shotPayload === 'rgba');
+  if (frameCount <= size) return undefined;
   const manifest = new Map(candidate.mediaManifest.filter(item => item.kind === 'image').map(item => [item.assetId, item]));
   const sources: Array<[string, string, string]> = [];
   for (const image of input.media.filter(item => item.kind === 'image')) {
@@ -174,6 +238,7 @@ export async function runIndependentMp4<T>(options: {
           encodeError = undefined;
           running = adapter.encodeIndependentMp4Segment({
             outputPath: file, fps: profile.fps, frameCount: chunk.count, quality: profile.quality,
+            ...(profile.raw && { rawVideo: { width: profile.width, height: profile.height } }),
           }, input, signal).catch(error => { encodeError = error; input.destroy(error instanceof Error ? error : new Error(String(error))); });
         }
         await new Promise<void>((resolve, reject) => {
@@ -198,7 +263,8 @@ export async function runIndependentMp4<T>(options: {
     if (currentIndex !== layout.length) throw new Error('Independent MP4 segment count mismatch.');
     assertRoute();
     stage = '片段拼接';
-    await adapter.joinIndependentMp4Segments({ directory, outputPath, names: layout.map(chunk => chunk.name), fps: profile.fps }, signal);
+    await adapter.joinIndependentMp4Segments({ directory, outputPath, names: layout.map(chunk => chunk.name),
+      frameCounts: layout.map(chunk => chunk.count), fps: profile.fps }, signal);
     stage = '成轨校验';
     const assembled = await adapter.inspectIndependentMp4(outputPath, { ...profile,
       frameCount: layout.reduce((n, chunk) => n + chunk.count, 0), keyFrames: layout.map(chunk => chunk.from),
