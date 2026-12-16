@@ -51,6 +51,7 @@ export function visualManifest(candidate: FrozenExportInput['candidate'], shots:
   Reflect.deleteProperty(catalog, 'id');
   Reflect.deleteProperty(catalog, 'createdAt');
   Reflect.deleteProperty(catalog, 'shots');
+  Reflect.deleteProperty(catalog, 'shotTakes');
   Reflect.deleteProperty(catalog, 'updatedAt');
   Reflect.deleteProperty(catalog, 'name');
   // Voice timing, silence analysis and the voice asset can affect lips,

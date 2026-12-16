@@ -1,3 +1,5 @@
+import { ShotSchema } from '../models/shot';
+import { readShotTake } from '../services/RehearsalChanges';
 import { parkedRigRecords, parkedRigVisualSources } from '../selectors/parkedRigResources';
 import { layerAppearanceAssetIds } from '../selectors/layerCharacterAppearance';
 import { resolveCharacterPartVisualSource } from '../models/character';
@@ -62,6 +64,24 @@ export interface CharacterActionReference {
   kind: 'timeline-character-action-event' | 'shot-template-character-action-event' | 'character-action-origin';
   path: string;
   label: string;
+}
+
+/** Inactive performances still own their sources. They do not enter the
+ * ordinary Shot list, its playback clocks, or its positional edge cache. */
+function visitReferenceShots(project: Project, visit: (shot: Project['shots'][number], path: string, index?: number) => void) {
+  project.shots.forEach((shot, index) => visit(shot, 'shots[' + index + ']', index));
+  project.shotTakes?.forEach(({ shotId, activeId, takes }, setIndex) => {
+    const shot = project.shots.find(s => s.id === shotId);
+    if (!shot) return;
+    takes.forEach((take, index) => {
+      if (take.id === activeId || !take.overrides.length) return;
+      let alternate;
+      try { alternate = ShotSchema.safeParse(readShotTake(shot, take.overrides)); }
+      catch { return; }
+      if (alternate.success) visit({ ...alternate.data, name: shot.name + ' · 方案 ' + take.name },
+        'shotTakes[' + setIndex + '].takes[' + index + ']');
+    });
+  });
 }
 
 function dialoguePreview(text: string): string {
@@ -327,33 +347,33 @@ function visitAssetReferences(project: Project, register: RegisterReference, onl
     });
   };
 
-  const scanShot = (shot: Project['shots'][number], shotIndex: number) => {
-    scanPartAttachments(shot.timelineEvents, `shots[${shotIndex}]`, `镜头“${shot.name}”`);
+  const scanShot = (shot: Project['shots'][number], shotPath: string) => {
+    scanPartAttachments(shot.timelineEvents, `${shotPath}`, `镜头“${shot.name}”`);
     if (shot.retainedBeyondDuration?.timelineEvents.length) {
       scanPartAttachments(
         shot.retainedBeyondDuration.timelineEvents,
-        `shots[${shotIndex}].retainedBeyondDuration`,
+        `${shotPath}.retainedBeyondDuration`,
         `镜头“${shot.name}”保留区`,
       );
     }
     shot.retainedBeyondDuration?.audioClips.forEach((clip, clipIndex) => {
       add(clip.assetId, {
         kind: 'audio-clip',
-        path: `shots[${shotIndex}].retainedBeyondDuration.audioClips[${clipIndex}].assetId`,
+        path: `${shotPath}.retainedBeyondDuration.audioClips[${clipIndex}].assetId`,
         label: `镜头“${shot.name}”保留区音频“${clip.name}”`,
       });
     });
     shot.layers.forEach((layer, layerIndex) => {
-      scanPartInstance(layer, `shots[${shotIndex}].layers[${layerIndex}]`, `镜头“${shot.name}”`);
+      scanPartInstance(layer, `${shotPath}.layers[${layerIndex}]`, `镜头“${shot.name}”`);
       if (layer.source.kind === 'video') {
         add(layer.source.assetId, {
           kind: 'shot-layer',
-          path: `shots[${shotIndex}].layers[${layerIndex}].source.assetId`,
+          path: `${shotPath}.layers[${layerIndex}].source.assetId`,
           label: `镜头“${shot.name}”的视频图层“${layer.name}”`,
         });
         add(layer.source.audioAssetId, {
           kind: 'shot-layer',
-          path: `shots[${shotIndex}].layers[${layerIndex}].source.audioAssetId`,
+          path: `${shotPath}.layers[${layerIndex}].source.audioAssetId`,
           label: `镜头“${shot.name}”的视频音轨“${layer.name}”`,
         });
         return;
@@ -363,7 +383,7 @@ function visitAssetReferences(project: Project, register: RegisterReference, onl
       add(layer.source.assetId, {
         kind: background ? 'shot-background' : 'shot-layer',
         path:
-          `shots[${shotIndex}].layers[${layerIndex}]` +
+          `${shotPath}.layers[${layerIndex}]` +
           '.source.assetId',
         label: `镜头“${shot.name}”的${background ? '背景' : '图层'}“${layer.name}”`,
       });
@@ -380,14 +400,14 @@ function visitAssetReferences(project: Project, register: RegisterReference, onl
       if (preparedAssetId === undefined || (only !== undefined && preparedAssetId !== only)) return;
       add(preparedAssetId, {
         kind: 'dialogue-audio',
-        path: `shots[${shotIndex}].dialogues[${dialogueIndex}].preparedAudio.assetId`,
+        path: `${shotPath}.dialogues[${dialogueIndex}].preparedAudio.assetId`,
         label: `镜头“${shot.name}”的待安排对白“${dialoguePreview(dialogue.text)}”`,
       });
     });
     shot.audioClips.forEach((clip, clipIndex) => {
       add(clip.assetId, {
         kind: 'audio-clip',
-        path: `shots[${shotIndex}].audioClips[${clipIndex}].assetId`,
+        path: `${shotPath}.audioClips[${clipIndex}].assetId`,
         label: `镜头“${shot.name}”的音频片段“${clip.name}”`,
       });
       if (only !== undefined && clip.assetId !== only) return;
@@ -396,7 +416,7 @@ function visitAssetReferences(project: Project, register: RegisterReference, onl
         add(clip.assetId, {
           kind: 'dialogue-audio',
           path:
-            `shots[${shotIndex}].dialogues[${dialogueIndex}]` +
+            `${shotPath}.dialogues[${dialogueIndex}]` +
             '.audioClipId',
           label:
             `镜头“${shot.name}”的对白` +
@@ -410,7 +430,7 @@ function visitAssetReferences(project: Project, register: RegisterReference, onl
           add(basis.visualSource.assetId, {
             kind: 'shot-clip-visual',
             path:
-              `shots[${shotIndex}].layers[${layerIndex}].shotMotion` +
+              `${shotPath}.layers[${layerIndex}].shotMotion` +
               `.adaptiveBasis.parts[${basisIndex}].visualSource.assetId`,
             label: `镜头“${shot.name}”的冻结动画视觉“${layer.name}”`,
           });
@@ -419,9 +439,9 @@ function visitAssetReferences(project: Project, register: RegisterReference, onl
     });
   };
 
-  project.shots.forEach((shot, shotIndex) => {
-    if (only !== undefined) {
-      scanShot(shot, shotIndex);
+  visitReferenceShots(project, (shot, shotPath, shotIndex) => {
+    if (only !== undefined || shotIndex === undefined) {
+      scanShot(shot, shotPath);
       return;
     }
     let cached = immutableShotAssetEdges.get(shot);
@@ -437,7 +457,7 @@ function visitAssetReferences(project: Project, register: RegisterReference, onl
         }
       };
       try {
-        scanShot(shot, shotIndex);
+        scanShot(shot, shotPath);
       } finally {
         sink = register;
       }
@@ -662,7 +682,7 @@ export function scanAnimationDefinitionReferences(
     if (content.retainedBeyondDuration) scanEvents(content.retainedBeyondDuration.timelineEvents, `${path}.retainedBeyondDuration`);
 
   };
-  project.shots.forEach((shot, index) => scanShot(shot, `shots[${index}]`, `镜头“${shot.name}”`));
+  visitReferenceShots(project, (shot, path) => scanShot(shot, path, `镜头“${shot.name}”`));
   project.shotTemplates?.forEach((template, index) => {
     scanShot(template.snapshot, `shotTemplates[${index}].snapshot`, `镜头模板“${template.name}”`);
   });
@@ -759,10 +779,10 @@ export function scanCharacterReferences(
   characterId: string,
 ): CharacterReference[] {
   const references: CharacterReference[] = [];
-  project.shots.forEach((shot, shotIndex) => {
+  visitReferenceShots(project, (shot, shotPath) => {
     shot.layers.forEach((layer, layerIndex) => {
       if (parkedRigRecords(layer).some(record => record.sourceCharacterId === characterId)) {
-        references.push({ kind: 'shot-layer-character', path: `shots[${shotIndex}].layers[${layerIndex}].parkedRigPerformance`,
+        references.push({ kind: 'shot-layer-character', path: `${shotPath}.layers[${layerIndex}].parkedRigPerformance`,
           label: `镜头“${shot.name}”中的待恢复角色表演` });
       }
 
@@ -775,7 +795,7 @@ export function scanCharacterReferences(
       references.push({
         kind: 'shot-layer-character',
         path:
-          `shots[${shotIndex}].layers[${layerIndex}]` +
+          `${shotPath}.layers[${layerIndex}]` +
           '.source.characterId',
         label: `镜头“${shot.name}”的角色图层“${layer.name}”`,
       });
@@ -784,7 +804,7 @@ export function scanCharacterReferences(
       if (dialogue.characterId !== characterId) return;
       references.push({
         kind: 'dialogue-character',
-        path: `shots[${shotIndex}].dialogues[${dialogueIndex}].characterId`,
+        path: `${shotPath}.dialogues[${dialogueIndex}].characterId`,
         label:
           `镜头“${shot.name}”的对白` +
           `“${dialoguePreview(dialogue.text)}”`,
@@ -842,13 +862,13 @@ export function scanExpressionReferences(
   expressionId: string,
 ): ExpressionReference[] {
   const references: ExpressionReference[] = [];
-  project.shots.forEach((shot, shotIndex) => {
+  visitReferenceShots(project, (shot, shotPath) => {
     const characterLayerIds = new Set<string>();
     shot.layers.forEach((layer, layerIndex) => {
       if (parkedRigRecords(layer).some(record =>
         (record.sourceCharacterId ?? (layer.source.kind === 'character' ? layer.source.characterId : undefined)) === characterId &&
         record.expressionEvents?.some(event => event.expressionId === expressionId))) {
-        references.push({ kind: 'timeline-expression-event', path: `shots[${shotIndex}].layers[${layerIndex}].parkedRigPerformance`,
+        references.push({ kind: 'timeline-expression-event', path: `${shotPath}.layers[${layerIndex}].parkedRigPerformance`,
           label: `镜头“${shot.name}”中的待恢复表情` });
       }
 
@@ -863,7 +883,7 @@ export function scanExpressionReferences(
       references.push({
         kind: 'shot-layer-expression',
         path:
-          `shots[${shotIndex}].layers[${layerIndex}]` +
+          `${shotPath}.layers[${layerIndex}]` +
           '.source.expressionId',
         label: `镜头“${shot.name}”的角色图层“${layer.name}”`,
       });
@@ -879,7 +899,7 @@ export function scanExpressionReferences(
       references.push({
         kind: 'timeline-expression-event',
         path:
-          `shots[${shotIndex}].timelineEvents[${eventIndex}]` +
+          `${shotPath}.timelineEvents[${eventIndex}]` +
           '.expressionId',
         label: `镜头“${shot.name}”的表情切换事件`,
       });
@@ -894,7 +914,7 @@ export function scanExpressionReferences(
       }
       references.push({
         kind: 'timeline-expression-event',
-        path: `shots[${shotIndex}].retainedBeyondDuration.timelineEvents[${eventIndex}].expressionId`,
+        path: `${shotPath}.retainedBeyondDuration.timelineEvents[${eventIndex}].expressionId`,
         label: `镜头“${shot.name}”保留区的表情切换事件`,
       });
     });
@@ -949,12 +969,12 @@ export function scanCharacterActionReferences(
   actionId: string,
 ): CharacterActionReference[] {
   const references: CharacterActionReference[] = [];
-  project.shots.forEach((shot, shotIndex) => {
+  visitReferenceShots(project, (shot, shotPath) => {
     for (const [layerIndex, layer] of shot.layers.entries()) {
       if (parkedRigRecords(layer).some(record =>
         (record.sourceCharacterId ?? (layer.source.kind === 'character' ? layer.source.characterId : undefined)) === characterId &&
         record.events.some(event => event.type === 'character-action' && event.actionId === actionId))) {
-        references.push({ kind: 'timeline-character-action-event', path: `shots[${shotIndex}].layers[${layerIndex}].parkedRigPerformance`,
+        references.push({ kind: 'timeline-character-action-event', path: `${shotPath}.layers[${layerIndex}].parkedRigPerformance`,
           label: `镜头“${shot.name}”中的待恢复动作` });
       }
     }
@@ -973,7 +993,7 @@ export function scanCharacterActionReferences(
       }
       references.push({
         kind: 'timeline-character-action-event',
-        path: `shots[${shotIndex}].timelineEvents[${eventIndex}].actionId`,
+        path: `${shotPath}.timelineEvents[${eventIndex}].actionId`,
         label: `镜头“${shot.name}”中的角色动作段`,
       });
     });
@@ -987,7 +1007,7 @@ export function scanCharacterActionReferences(
       }
       references.push({
         kind: 'timeline-character-action-event',
-        path: `shots[${shotIndex}].retainedBeyondDuration.timelineEvents[${eventIndex}].actionId`,
+        path: `${shotPath}.retainedBeyondDuration.timelineEvents[${eventIndex}].actionId`,
         label: `镜头“${shot.name}”保留区的角色动作段`,
       });
     });

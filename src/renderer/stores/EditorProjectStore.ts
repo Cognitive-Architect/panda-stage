@@ -1,3 +1,4 @@
+import { preserveShotTakes } from '../../domain/services/ShotTakeService';
 import {
   ProjectSchema,
   reconcileFlaGraphicLayerOverrides,
@@ -304,10 +305,10 @@ export class EditorProjectStore {
       animations: rawProject.animations === previous.animations ? previous.animations : parsedProject.animations,
       characters: rawProject.characters === previous.characters ? previous.characters : parsedProject.characters,
     };
-    const project = reconcileSharedSceneLocalOverrides(
+    const project = preserveShotTakes(previous, reconcileSharedSceneLocalOverrides(
       previous,
       reconcileFlaGraphicLayerOverrides(previous, canonical),
-    );
+    ));
     const nextJson = JSON.stringify(project);
     if (nextJson === (beforeJson ?? JSON.stringify(current.project))) {
       return { project: current.project, changed: false };

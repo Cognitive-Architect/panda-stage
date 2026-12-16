@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { ShotTakeSetSchema } from './shotTake';
 import { ExportPreferencesSchema } from './exportPreferences';
 import {
   PROJECT_FPS,
@@ -41,6 +42,8 @@ const ProjectDataSchema = z
     voiceProfiles: z.array(VoiceProfileSchema),
     subtitleStyles: z.array(SubtitleStyleSchema).min(1),
     shots: z.array(ShotSchema),
+    shotTakes: z.array(ShotTakeSetSchema).refine(sets => new Set(sets.map(s => s.shotId)).size === sets.length,
+      'Each Shot has at most one take set.').optional(),
     createdAt: IsoDateTimeSchema,
     updatedAt: IsoDateTimeSchema,
     userMotionPresets: z.array(UserMotionPresetSchema).refine(

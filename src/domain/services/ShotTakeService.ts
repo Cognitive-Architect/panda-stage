@@ -1,0 +1,78 @@
+import { ProjectSchema, type Project } from '../models/project';
+import { ShotSchema, type Shot } from '../models/shot';
+import { ShotTakeActionSchema, ShotTakeSetSchema, type ShotTakeAction, type ShotTakeSet } from '../models/shotTake';
+import { readShotTake, shotTakeOverrides } from './RehearsalChanges';
+
+export function listShotTakes(project: Project, shotId: string) {
+  const set = project.shotTakes?.find(item => item.shotId === shotId);
+  return set?.takes.map(({ id, name }) => ({ id, name, active: set.activeId === id }));
+}
+
+/** Keep one live Shot. Rebase the saved differences in the same transaction
+ * that changed it so undo and a file round-trip always agree. */
+function rebase(set: ShotTakeSet, before: Shot, next: Shot, activeId: string) {
+  return ShotTakeSetSchema.parse({ ...set, activeId, takes: set.takes.map(take => ({
+    ...take, overrides: take.id === activeId ? [] :
+      shotTakeOverrides(next, readShotTake(before, take.overrides)),
+  })) });
+}
+
+export function preserveShotTakes(previous: Project, next: Project): Project {
+  if (!previous.shotTakes?.length || !next.shotTakes?.length) return next;
+  let changed = false;
+  const sets = next.shotTakes.flatMap(set => {
+    const shot = next.shots.find(s => s.id === set.shotId);
+    if (!shot) { changed = true; return []; }
+    const before = previous.shots.find(s => s.id === set.shotId);
+    const prior = previous.shotTakes?.find(s => s.shotId === set.shotId);
+    if (!before || before === shot || prior?.activeId !== set.activeId) return [set];
+    changed = true;
+    return [rebase(set, before, shot, set.activeId)];
+  });
+  return changed ? { ...next, shotTakes: sets } : next;
+}
+
+export function editShotTake(project: Project, shotId: string, input: ShotTakeAction,
+  createId: () => string = () => crypto.randomUUID()): Project {
+  const action = ShotTakeActionSchema.parse(input);
+  const shot = project.shots.find(s => s.id === shotId);
+  if (!shot) throw new Error('找不到目标镜头。');
+  const sets = project.shotTakes ?? [];
+  const stored = sets.find(item => item.shotId === shotId);
+  let next = shot;
+  let set: ShotTakeSet;
+  if (action.kind === 'fork') {
+    if (shot.sharedSceneLink) throw new Error('请先将共享场景转为独立镜头。');
+    const activeId = createId();
+    const takes = stored?.takes ?? [{ id: createId(), name: action.name === '原版' ? '原版 1' : '原版', overrides: [] }];
+    if (takes.some(item => item.name === action.name)) throw new Error('已有同名方案，请换一个名称。');
+    set = { shotId, activeId, takes: [...takes, { id: activeId, name: action.name, overrides: [] }] };
+  } else {
+    const target = stored?.takes.find(item => item.id === action.takeId);
+    if (!stored || !target) throw new Error('方案已不存在，请刷新镜头。');
+    if (action.kind === 'rename') {
+      if (target.name === action.name) return project;
+      if (stored.takes.some(item => item.name === action.name)) throw new Error('已有同名方案，请换一个名称。');
+      set = { ...stored, takes: stored.takes.map(t => t === target ? { ...t, name: action.name } : t) };
+    } else if (action.kind === 'delete') {
+      if (target.id === stored.activeId) throw new Error('请先切换到要保留的方案。');
+      set = { ...stored, takes: stored.takes.filter(t => t !== target) };
+    } else {
+      if (stored.activeId === target.id) return project;
+      if (shot.sharedSceneLink) throw new Error('请先将共享场景转为独立镜头。');
+      try {
+        next = ShotSchema.parse(readShotTake(shot, target.overrides));
+        set = rebase(stored, shot, next, target.id);
+      } catch { throw new Error('此方案的镜头内容已失效，请核对引用。'); }
+      for (const layer of shot.layers) {
+        if (layer.locked && JSON.stringify(next.layers.find(l => l.id === layer.id)) !== JSON.stringify(layer)) {
+          throw new Error('方案会改变已锁定的图层“' + layer.name + '”，请先解除图层锁定。');
+        }
+      }
+    }
+  }
+  const result = ProjectSchema.safeParse({ ...project, shots: project.shots.map(s => s === shot ? next : s),
+    shotTakes: stored ? sets.map(s => s === stored ? set : s) : [...sets, set] });
+  if (!result.success) throw new Error('方案中的素材、角色或动作已变化，请核对引用。');
+  return result.data;
+}
