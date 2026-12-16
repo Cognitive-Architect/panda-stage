@@ -257,6 +257,7 @@ export function ExportRendererApp(): React.JSX.Element {
   }, []);
 
   const acknowledgeFormalLoad = useCallback((request: ExportLoadFormalRequest) => {
+    formalImagesRef.current?.acknowledge(request.jobId);
     window.pandaStageHidden.formalLoaded({
       jobId: request.jobId,
       acknowledged: true,
@@ -305,7 +306,15 @@ export function ExportRendererApp(): React.JSX.Element {
       }
     });
     const removeFormalLoadListener = window.pandaStageHidden.onLoadFormal(
-      (request) => {
+      ({ retainedMedia, ...wire }) => {
+        const formalImages = formalImagesRef.current ?? (formalImagesRef.current = new FormalImageUrls());
+        const media = formalImages.expand(wire.project.id, wire.media, retainedMedia);
+        if (!media) {
+          window.pandaStageHidden.formalLoaded({ jobId: wire.jobId, acknowledged: false, reason: 'INHERITED_MEDIA_UNAVAILABLE' });
+          return;
+        }
+        // The Stage and direct-target guards see the entire proven manifest.
+        const request: ExportLoadFormalRequest = { ...wire, media };
         clearVideoFrameUrls();
         surfacesRef.current = null;
         loadedRgbaAttemptRef.current = request.rgbaAttemptId;
@@ -335,8 +344,7 @@ export function ExportRendererApp(): React.JSX.Element {
         setFrameRequest(null);
         // CanvasStage resolves assets during its first commit. Publish this
         // frozen project and its URLs together, not in a later React effect.
-        const formalImages = formalImagesRef.current ?? (formalImagesRef.current = new FormalImageUrls());
-        const assetUrls = formalImages.replace(request.project.id, request.media);
+        const assetUrls = formalImages.replace(request.project.id, request.media, request.jobId);
         setFormalLoad({ request, assetUrls });
       },
     );

@@ -1,4 +1,4 @@
-import type { ExportLoadFormalRequest } from '../shared/export-types';
+import type { ExportLoadFormalRequest, RetainedFormalMedia } from '../shared/export-types';
 
 type Media = ExportLoadFormalRequest['media'][number];
 type Entry = { media: Media; url: string };
@@ -14,11 +14,12 @@ function sameImage(a: Media, b: Media): boolean {
   return true;
 }
 
-/** Retains only the current formal media generation. Main supplies the
- * complete frozen bytes on every load: project/asset identity alone is not
- * enough to keep a decoded resource after a handoff. */
+/** Retains one formal media generation. Only the previous acknowledged
+ * Job/Project can supply an omitted image, and only as explicitly named. */
 export class FormalImageUrls {
   private projectId: string | undefined;
+  private jobId: string | undefined;
+  private acknowledgedJobId: string | undefined;
   private entries = new Map<string, Entry>();
 
   constructor(
@@ -27,7 +28,26 @@ export class FormalImageUrls {
     private readonly revoke = (url: string) => URL.revokeObjectURL(url),
   ) {}
 
-  replace(projectId: string, media: readonly Media[]): Readonly<Record<string, string>> {
+  expand(projectId: string, media: Media[], retained?: RetainedFormalMedia): Media[] | null {
+    if (!retained) return media;
+    if (this.projectId !== projectId || retained.projectId !== projectId ||
+      this.acknowledgedJobId !== retained.fromJobId) return null;
+    const full = [...media];
+    const ids = new Set(media.map(item => item.assetId));
+    for (const item of retained.assets) {
+      const old = this.entries.get(item.assetId)?.media;
+      if (!old || ids.has(item.assetId) || old.mimeType !== item.mimeType || old.bytes.byteLength !== item.byteLength) return null;
+      ids.add(item.assetId);
+      full.push(old);
+    }
+    return full;
+  }
+
+  acknowledge(jobId: string): void {
+    if (this.jobId === jobId) this.acknowledgedJobId = jobId;
+  }
+
+  replace(projectId: string, media: readonly Media[], jobId?: string): Readonly<Record<string, string>> {
     const previous = this.entries;
     const sameProject = this.projectId === projectId;
     const next = new Map<string, Entry>();
@@ -51,6 +71,8 @@ export class FormalImageUrls {
     }
     this.entries = next;
     this.projectId = projectId;
+    this.jobId = jobId;
+    this.acknowledgedJobId = undefined;
     return Object.fromEntries([...next].map(([assetId, entry]) => [assetId, entry.url]));
   }
 
@@ -58,5 +80,7 @@ export class FormalImageUrls {
     for (const entry of this.entries.values()) this.revoke(entry.url);
     this.entries.clear();
     this.projectId = undefined;
+    this.jobId = undefined;
+    this.acknowledgedJobId = undefined;
   }
 }

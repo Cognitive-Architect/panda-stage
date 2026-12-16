@@ -5,7 +5,7 @@ import {
   ExportFrameTransportReadySchema,
   ExportCancelRenderRequestSchema,
   ExportLoadProbeRequestSchema,
-  ExportLoadFormalRequestSchema,
+  HiddenExportLoadFormalRequestSchema,
   ExportFormalLoadedSchema,
   ExportProbeLoadedSchema,
   ExportRenderFrameRequestSchema,
@@ -14,7 +14,7 @@ import {
   type ExportFrameTransportReady,
   type ExportProbeLoaded,
   type ExportLoadProbeRequest,
-  type ExportLoadFormalRequest,
+  type HiddenExportLoadFormalRequest,
   type ExportRenderFrameRequest,
   type ExportCancelRenderRequest,
 } from '../shared/export-types';
@@ -32,15 +32,15 @@ const hiddenApi = Object.freeze({
       (payload) => ExportLoadProbeRequestSchema.parse(payload),
       callback,
     ),
-  onLoadFormal: (callback: (request: ExportLoadFormalRequest) => void) =>
+  onLoadFormal: (callback: (request: HiddenExportLoadFormalRequest) => void) =>
     subscribeStrict(
       IPC_CHANNELS.EXPORT_LOAD_FORMAL,
       (payload) => {
-        const parsed = ExportLoadFormalRequestSchema.parse(payload);
+        const parsed = HiddenExportLoadFormalRequestSchema.parse(payload);
         return {
           ...parsed,
           project: ProjectSchema.parse(parsed.project),
-        } as ExportLoadFormalRequest;
+        } as HiddenExportLoadFormalRequest;
       },
       callback,
     ),

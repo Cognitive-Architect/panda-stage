@@ -6,7 +6,7 @@ import type {
   ExportFormalLoaded,
   ExportFrameFailed,
   ExportFrameTransportReady,
-  ExportLoadFormalRequest,
+  HiddenExportLoadFormalRequest,
   ExportLoadProbeRequest,
   ExportProbeLoaded,
   ExportRenderFrameRequest,
@@ -59,7 +59,7 @@ declare global {
         callback: (request: ExportLoadProbeRequest) => void,
       ) => () => void;
       onLoadFormal: (
-        callback: (request: ExportLoadFormalRequest) => void,
+        callback: (request: HiddenExportLoadFormalRequest) => void,
       ) => () => void;
       probeLoaded: (payload: ExportProbeLoaded) => void;
       formalLoaded: (payload: ExportFormalLoaded) => void;

@@ -147,6 +147,43 @@ describe('HiddenWindowManager frame failure correlation', () => {
     expect(manager.getDiagnostics().windowOpen).toBe(false);
   });
 
+  it('sends only changed warm media, then retries one cold full load when the renderer has lost the lineage', async () => {
+    const manager = new HiddenWindowManager();
+    const finishBatch = manager.beginBoundedFormalReuse();
+    const first = manager.prepareJob('formal');
+    manager.markReady(42);
+    await first;
+    const project = { id: randomUUID() } as Project;
+    const reused = { assetId: randomUUID(), mimeType: 'image/png' as const, bytes: Uint8Array.of(1, 2, 3, 4) };
+    const changed = { ...reused, assetId: randomUUID(), bytes: Uint8Array.of(9, 10) };
+    const request = { jobId: randomUUID(), cameraMode: 'static' as const, project, media: [reused, changed] };
+    const loadFirst = manager.loadFormal(request);
+    expect(FakeBrowserWindow.instances[0]?.webContents.send).toHaveBeenLastCalledWith('export:load-formal', request);
+    manager.markFormalLoaded(42, { jobId: request.jobId, acknowledged: true });
+    await loadFirst;
+    manager.releaseJob(request.jobId);
+
+    await manager.prepareJob('formal');
+    const changedAtSameSize = { ...changed, bytes: Uint8Array.of(9, 0) };
+    const step = { ...request, jobId: randomUUID(), media: [{ ...reused, bytes: Uint8Array.from(reused.bytes) }, changedAtSameSize] };
+    const retrying = manager.loadFormal(step);
+    expect(FakeBrowserWindow.instances[0]?.webContents.send).toHaveBeenLastCalledWith('export:load-formal', {
+      ...step, media: [changedAtSameSize], retainedMedia: { fromJobId: request.jobId, projectId: project.id,
+        assets: [{ assetId: reused.assetId, mimeType: reused.mimeType, byteLength: 4 }] },
+    });
+    manager.markFormalLoaded(42, { jobId: step.jobId, acknowledged: false, reason: 'INHERITED_MEDIA_UNAVAILABLE' });
+    await Promise.resolve();
+    expect(FakeBrowserWindow.instances).toHaveLength(2);
+    expect(manager.getDiagnostics().loadedJobId).toBeNull();
+    manager.markReady(42);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(FakeBrowserWindow.instances[1]?.webContents.send).toHaveBeenLastCalledWith('export:load-formal', step);
+    manager.markFormalLoaded(42, { jobId: step.jobId, acknowledged: true });
+    await expect(retrying).resolves.toEqual({ jobId: step.jobId, acknowledged: true });
+    manager.releaseJob(step.jobId);
+    finishBatch();
+  });
+
   it('rotates webContents on same-ID fallback even during a warm batch', async () => {
     const manager = new HiddenWindowManager();
     const finishBatch = manager.beginBoundedFormalReuse();

@@ -108,9 +108,37 @@ export const ExportLoadFormalRequestSchema = z
     }
   });
 
-export const ExportFormalLoadedSchema = z
-  .object({ jobId: JobIdSchema, acknowledged: z.literal(true) })
-  .strict();
+// Hidden preload only. Formal callers always submit a full frozen payload;
+// Main may elide identical assets in a proven acknowledged render lineage.
+export const MAX_RETAINED_FORMAL_MEDIA_BYTES = 4 * 1024 * 1024;
+export const MAX_RETAINED_FORMAL_MEDIA_ENTRIES = 128;
+const RetainedFormalMediaSchema = z.strictObject({
+  fromJobId: JobIdSchema,
+  projectId: z.uuid(),
+  assets: z.array(z.strictObject({
+    assetId: z.uuid(), mimeType: ExportLoadFormalMediaSchema.shape.mimeType,
+    byteLength: z.int().positive().max(MAX_RETAINED_FORMAL_MEDIA_BYTES),
+  })).min(1).max(MAX_RETAINED_FORMAL_MEDIA_ENTRIES),
+}).refine(({ assets }) => assets.reduce((total, asset) => total + asset.byteLength, 0) <= MAX_RETAINED_FORMAL_MEDIA_BYTES,
+  'Retained formal media exceeds its byte budget.');
+
+export const HiddenExportLoadFormalRequestSchema = ExportLoadFormalRequestSchema.safeExtend({
+  retainedMedia: RetainedFormalMediaSchema.optional(),
+}).superRefine((request, context) => {
+  const retained = request.retainedMedia;
+  if (!retained) return;
+  const ids = [...request.media.map(asset => asset.assetId), ...retained.assets.map(asset => asset.assetId)];
+  const bytes = request.media.reduce((total, asset) => total + asset.bytes.byteLength, 0) +
+    retained.assets.reduce((total, asset) => total + asset.byteLength, 0);
+  if (retained.fromJobId === request.jobId || new Set(ids).size !== ids.length || ids.length > 2_048 || bytes > 256 * 1024 * 1024) {
+    context.addIssue({ code: 'custom', message: 'Invalid inherited formal media set.', path: ['retainedMedia'] });
+  }
+});
+
+export const ExportFormalLoadedSchema = z.discriminatedUnion('acknowledged', [
+  z.strictObject({ jobId: JobIdSchema, acknowledged: z.literal(true) }),
+  z.strictObject({ jobId: JobIdSchema, acknowledged: z.literal(false), reason: z.literal('INHERITED_MEDIA_UNAVAILABLE') }),
+]);
 
 export const ExportProbeLoadedSchema = z
   .object({
@@ -334,6 +362,8 @@ export type ExportLoadFormalRequest = Omit<
   z.infer<typeof ExportLoadFormalRequestSchema>,
   'project'
 > & { project: Project };
+export type RetainedFormalMedia = z.infer<typeof RetainedFormalMediaSchema>;
+export type HiddenExportLoadFormalRequest = ExportLoadFormalRequest & { retainedMedia?: RetainedFormalMedia };
 export type ExportFormalLoaded = z.infer<typeof ExportFormalLoadedSchema>;
 export type ExportProbeLoaded = z.infer<typeof ExportProbeLoadedSchema>;
 export type ExportRenderFrameRequest = z.infer<

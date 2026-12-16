@@ -13,6 +13,7 @@ import {
   type ExportFrameTransportReady,
   type ExportLoadProbeRequest,
   type ExportLoadFormalRequest,
+  type HiddenExportLoadFormalRequest,
   type ExportFormalLoaded,
   type ExportProbeLoaded,
   type ExportRenderFrameRequest,
@@ -31,6 +32,7 @@ import {
   type ExportPngMode,
 } from '../../shared/export-png-mode';
 import { IPC_CHANNELS } from '../../shared/ipc/channels';
+import { planFormalMediaTransport, type FormalMediaLineage } from './formal-media-transport';
 
 const READY_TIMEOUT_MS = 10_000;
 const LOAD_TIMEOUT_MS = 10_000;
@@ -43,6 +45,11 @@ interface PendingRequest<TRequest, TResponse> {
   reject: (error: Error) => void;
   timeout: NodeJS.Timeout;
 }
+
+type FormalLoadAck = Extract<ExportFormalLoaded, { acknowledged: true }>;
+type PendingFormalLoad = PendingRequest<HiddenExportLoadFormalRequest, ExportFormalLoaded> & {
+  nextMediaLineage?: FormalMediaLineage;
+};
 
 export class HiddenWindowManager {
   readonly supportsRawRgba = true;
@@ -69,10 +76,8 @@ export class HiddenWindowManager {
     ExportLoadProbeRequest,
     ExportProbeLoaded
   > | null = null;
-  private pendingFormalLoad: PendingRequest<
-    ExportLoadFormalRequest,
-    ExportFormalLoaded
-  > | null = null;
+  private pendingFormalLoad: PendingFormalLoad | null = null;
+  private previousFormalMedia: FormalMediaLineage | undefined;
   private pendingFrame: PendingRequest<
     ExportRenderFrameRequest,
     ExportFrameReady
@@ -128,6 +133,7 @@ export class HiddenWindowManager {
     this.rawFrameBase = undefined;
     this.visualCacheGeneration += 1;
     this.canRetainLoadedWindow = false;
+    this.previousFormalMedia = undefined;
     if (!this.jobModeLock && this.formalReuseIdle) this.close();
   }
 
@@ -253,6 +259,7 @@ export class HiddenWindowManager {
       this.loadedJobId = null;
       this.retiredWindowJobId = null;
       this.canRetainLoadedWindow = false;
+      this.previousFormalMedia = undefined;
       this.clearFormalReuseIdle();
       this.rejectReady(new Error('Hidden window closed before ready.'));
       this.rejectPendingRequests(
@@ -311,6 +318,7 @@ export class HiddenWindowManager {
     }
 
     this.canRetainLoadedWindow = false;
+    this.previousFormalMedia = undefined;
     this.loadedJobId = null;
 
     const promise = new Promise<ExportProbeLoaded>((resolve, reject) => {
@@ -332,7 +340,7 @@ export class HiddenWindowManager {
 
   async loadFormal(
     rawRequest: ExportLoadFormalRequest,
-  ): Promise<ExportFormalLoaded> {
+  ): Promise<FormalLoadAck> {
     const request = ExportLoadFormalRequestSchema.parse(rawRequest) as ExportLoadFormalRequest;
     console.info('Hidden formal export draw mode selected.', {
       jobId: request.jobId,
@@ -355,27 +363,53 @@ export class HiddenWindowManager {
     // Fallback encoders can retry the same Job and frame numbers. A fresh
     // webContents is the generation fence for a same-ID retry, not just the
     // on-wire job or attempt fields. G handoffs to a different ID stay warm.
-    if (this.retiredWindowJobId === request.jobId) {
-      const lock = this.jobModeLock;
-      if (!lock) throw new Error('A formal retry requires an active render lease.');
-      this.close();
-      await this.create(lock.drawMode, lock.pngMode);
-      if (this.jobModeLock !== lock || this.cancelledJobIds.has(request.jobId)) {
-        throw new Error('The formal retry lost its render lease.');
-      }
+    if (this.retiredWindowJobId === request.jobId) await this.reopenForFormalLoad(request.jobId);
+
+    const initialWindow = this.requireWindow();
+    const lock = this.jobModeLock;
+    const plan: ReturnType<typeof planFormalMediaTransport> = this.formalReuseScopes > 0 && lock?.kind === 'formal'
+      ? planFormalMediaTransport(request, this.previousFormalMedia) : { request, next: undefined };
+    const ack = await this.sendFormalLoad(initialWindow, plan.request, plan.next);
+    if (ack.acknowledged) return ack;
+
+    // A previous generation may have been dropped (e.g. reload). Main still
+    // owns the complete frozen payload. Repair once with a fresh sender and
+    // full bytes before any frame is accepted; never discard asset identities.
+    if (!plan.request.retainedMedia || !lock || this.jobModeLock !== lock ||
+      this.getWindow() !== initialWindow || this.cancelledJobIds.has(request.jobId)) {
+      throw new Error('The inherited formal media load lost its render lease.');
     }
-    const window = this.requireWindow();
+    await this.reopenForFormalLoad(request.jobId);
+    const fallbackPlan = this.formalReuseScopes > 0 ? planFormalMediaTransport(request, undefined) : { request, next: undefined };
+    const fallback = await this.sendFormalLoad(this.requireWindow(), fallbackPlan.request, fallbackPlan.next);
+    if (!fallback.acknowledged) throw new Error('The renderer rejected a full formal media load.');
+    return fallback;
+  }
+
+  private async reopenForFormalLoad(jobId: string): Promise<void> {
+    const lock = this.jobModeLock;
+    if (!lock) throw new Error('A formal retry requires an active render lease.');
+    this.close();
+    await this.create(lock.drawMode, lock.pngMode);
+    if (this.jobModeLock !== lock || this.cancelledJobIds.has(jobId)) {
+      throw new Error('The formal retry lost its render lease.');
+    }
+  }
+
+  private sendFormalLoad(window: BrowserWindow, request: HiddenExportLoadFormalRequest, nextMediaLineage?: FormalMediaLineage): Promise<ExportFormalLoaded> {
     this.retiredWindowJobId = null;
     this.canRetainLoadedWindow = false;
+    this.previousFormalMedia = undefined;
     this.loadedJobId = null;
     this.formalLoadVisualGeneration = this.visualCacheGeneration;
-
     const promise = new Promise<ExportFormalLoaded>((resolve, reject) => {
       this.pendingFormalLoad = {
         request,
+        nextMediaLineage,
         resolve,
         reject,
         timeout: setTimeout(() => {
+          if (this.pendingFormalLoad?.request !== request) return;
           this.pendingFormalLoad = null;
           reject(
             new Error(`Job ${request.jobId} formal-load handshake timed out.`),
@@ -383,7 +417,15 @@ export class HiddenWindowManager {
         }, LOAD_TIMEOUT_MS),
       };
     });
-    window.webContents.send(IPC_CHANNELS.EXPORT_LOAD_FORMAL, request);
+    try { window.webContents.send(IPC_CHANNELS.EXPORT_LOAD_FORMAL, request); }
+    catch (error) {
+      const pending = this.pendingFormalLoad;
+      if (pending?.request === request) {
+        clearTimeout(pending.timeout);
+        this.pendingFormalLoad = null;
+        pending.reject(error instanceof Error ? error : new Error('The formal media load could not be sent.'));
+      }
+    }
     return promise;
   }
 
@@ -461,8 +503,14 @@ export class HiddenWindowManager {
     }
     clearTimeout(pending.timeout);
     this.pendingFormalLoad = null;
+    if (!payload.acknowledged) {
+      if (!pending.request.retainedMedia) pending.reject(new Error('The renderer rejected a full formal media load.'));
+      else pending.resolve(payload);
+      return;
+    }
     this.loadedJobId = payload.jobId;
     this.canRetainLoadedWindow = this.formalLoadVisualGeneration === this.visualCacheGeneration;
+    if (this.canRetainLoadedWindow && this.formalReuseScopes > 0) this.previousFormalMedia = pending.nextMediaLineage;
     pending.resolve(payload);
   }
 
@@ -557,7 +605,10 @@ export class HiddenWindowManager {
       this.pendingLoad?.request.jobId === jobId ||
       this.pendingFormalLoad?.request.jobId === jobId ||
       this.pendingFrame?.request.jobId === jobId;
-    if (ownsJob) this.canRetainLoadedWindow = false;
+    if (ownsJob) {
+      this.canRetainLoadedWindow = false;
+      this.previousFormalMedia = undefined;
+    }
     this.cancelledJobIds.add(jobId);
 
     const window = this.getWindow();
@@ -593,6 +644,7 @@ export class HiddenWindowManager {
     this.rawFrameBase = undefined;
     this.clearFormalReuseIdle();
     this.canRetainLoadedWindow = false;
+    this.previousFormalMedia = undefined;
     const cleanupError = new Error('Hidden window closed during cleanup.');
     this.rejectReady(cleanupError);
     this.rejectPendingRequests(cleanupError);

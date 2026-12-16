@@ -32,3 +32,25 @@ it('revokes new provisional URLs if a formal load cannot finish building its med
   expect(revoke.mock.calls).toEqual([['blob:2']]);
   expect(session.replace('project', [image('a')])).toEqual({ a: 'blob:1' });
 });
+
+it('reconstructs omitted bytes only from its current acknowledged previous formal generation', () => {
+  const prior = { assetId: 'a', mimeType: 'image/png' as const, bytes: Uint8Array.of(3, 8) };
+  const session = new FormalImageUrls(() => 'blob:retained', vi.fn());
+  const reuse = { fromJobId: 'old', projectId: 'project', assets: [{ assetId: 'a', mimeType: 'image/png' as const, byteLength: 2 }] };
+  session.replace('project', [prior], 'old');
+  expect(session.expand('project', [], reuse)).toBeNull();
+  session.acknowledge('wrong');
+  expect(session.expand('project', [], reuse)).toBeNull();
+  session.acknowledge('old');
+  expect(session.expand('project', [], reuse)).toEqual([prior]);
+  expect(session.expand('other', [], reuse)).toBeNull();
+  expect(session.expand('project', [], { ...reuse, fromJobId: 'new' })).toBeNull();
+  expect(session.expand('project', [prior], reuse)).toBeNull();
+  expect(session.expand('project', [], { ...reuse, assets: [{ ...reuse.assets[0]!, byteLength: 3 }] })).toBeNull();
+  expect(session.replace('project', session.expand('project', [], reuse)!, 'new')).toEqual({ a: 'blob:retained' });
+  expect(session.expand('project', [], reuse)).toBeNull();
+  session.acknowledge('new');
+  expect(session.expand('project', [], { ...reuse, fromJobId: 'new' })).toEqual([prior]);
+  session.clear();
+  expect(session.expand('project', [], { ...reuse, fromJobId: 'new' })).toBeNull();
+});
