@@ -1,4 +1,6 @@
-import { attachNativeGraphicPart, createBlankNativeGraphicDefinition, nativeGraphicBoolean, setNativeGraphicDrawing } from '../../domain/services/NativeGraphicDefinitionService';
+import { exportNativeGraphicSvg, planEditableSvg } from '../../domain/native-graphic-svg';
+import { isNativeFlaGraphicDefinition } from '../../domain/models/animation';
+import { attachNativeGraphicPart, createBlankNativeGraphicDefinition, createNativeGraphicFromSvgPlan, nativeGraphicBoolean, setNativeGraphicDrawing } from '../../domain/services/NativeGraphicDefinitionService';
 import { nudgeCompositionAudio } from '../../domain/services/CompositionParameterService';
 import { setAdjustmentLayer } from '../../domain/services/AdjustmentLayerService';
 import { editLayerEffectStack } from '../../domain/services/LayerEffectStackService';
@@ -589,6 +591,22 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         return { project: result.project, value: { animationId: result.animationId, frameOrdinal: result.authoredFrameOrdinal, nodePath: result.nodePath } };
       }, '绘制原生轮廓');
       return outcome(current.revision, { command: command.name, ...changed.value });
+    }
+    if (command.name === 'graphic.native.svg.inspect' || command.name === 'graphic.native.svg.import') {
+      const plan = planEditableSvg(command.svg);
+      const report = { width: plan.width, height: plan.height, elements: plan.shapes.length, warnings: plan.warnings };
+      if (command.name === 'graphic.native.svg.inspect') return outcome(current.revision, { command: command.name, ...report });
+      const imported = editorProjectStore.editProjectWithResult(project => {
+        const result = createNativeGraphicFromSvgPlan(project, plan, { name: command.title });
+        return { project: result.project, value: result.animationId };
+      }, '导入可编辑 SVG');
+      return outcome(current.revision, { command: command.name, animationId: imported.value, ...report });
+    }
+    if (command.name === 'graphic.native.svg.export') {
+      const definition = current.project.animations.find(row => row.id === command.animationId);
+      if (!definition || !isNativeFlaGraphicDefinition(definition)) throw new Error('请选择原生图形定义。');
+      const report = exportNativeGraphicSvg(definition, command.frameOrdinal);
+      return outcome(current.revision, { command: command.name, ...report });
     }
     if (command.name === 'graphic.native.boolean') {
       if (!command.apply) {

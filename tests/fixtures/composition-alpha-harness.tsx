@@ -1,4 +1,5 @@
-import { createBlankNativeGraphicDefinition, nativeGraphicBoolean, setNativeGraphicDrawing } from '../../src/domain/services/NativeGraphicDefinitionService';
+import { exportNativeGraphicSvg, planEditableSvg } from '../../src/domain/native-graphic-svg';
+import { createBlankNativeGraphicDefinition, createNativeGraphicFromSvgPlan, nativeGraphicBoolean, setNativeGraphicDrawing } from '../../src/domain/services/NativeGraphicDefinitionService';
 import { evaluateFlaGraphicVisual } from '../../src/domain/evaluate-fla-graphic';
 import { renderFlaGraphicCanvas } from '../../src/renderer/features/canvas/flaGraphicCanvasRenderer';
 import { buildProject } from '../unit/domain/testProject';
@@ -153,7 +154,25 @@ async function verify() {
     Math.floor(y - cutVisual.anchor.y - cutVisual.canvas.height / 2 - cutRaster.rect.y), 1, 1).data];
   const nativeBoolean = { kept: cutPixel(18, 22), removed: cutPixel(42, 22),
     curves: cut.regions[0]?.contours.some(row => row.commands.some(command => command.type === 'C')) };
-  output.textContent = JSON.stringify({ ...alpha, effects, trail, adjusted, nativeArt, nativeBoolean, particles: { same: throughPlayback.encoded === throughSeek.encoded,
+  const sourceSvg = '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="48"><script>void 0</script>' +
+    '<path transform="translate(4 0)" fill="#1688cc" fill-rule="evenodd" d="M6 6H50V42H6Z M22 16H38V32H22Z"/></svg>';
+  const svgPlan = planEditableSvg(sourceSvg);
+  const svgArt = createNativeGraphicFromSvgPlan(native.project, svgPlan);
+  const svgArtDef = svgArt.project.animations.find(item => item.id === svgArt.animationId);
+  if (!svgArtDef || !isNativeFlaGraphicDefinition(svgArtDef)) throw new Error('Missing SVG author definition.');
+  const reread = createNativeGraphicFromSvgPlan(native.project, planEditableSvg(exportNativeGraphicSvg(svgArtDef, 0).svg));
+  const rereadDef = reread.project.animations.find(item => item.id === reread.animationId);
+  if (!rereadDef || !isNativeFlaGraphicDefinition(rereadDef)) throw new Error('Missing round-trip SVG author definition.');
+  const svgVisual = evaluateFlaGraphicVisual({ definition: rereadDef, frameOrdinal: 0, mode: 'definition' });
+  const svgPixels = svgVisual && renderFlaGraphicCanvas(svgVisual, new Map());
+  if (!svgVisual || !svgPixels) throw new Error('Round-trip SVG did not render.');
+  const svgContext = svgPixels.canvas.getContext('2d')!;
+  const svgPixel = (x: number, y: number) => [...svgContext.getImageData(
+    Math.floor(x - svgVisual.anchor.x - svgVisual.canvas.width / 2 - svgPixels.rect.x),
+    Math.floor(y - svgVisual.anchor.y - svgVisual.canvas.height / 2 - svgPixels.rect.y), 1, 1).data];
+  const nativeSvg = { outer: svgPixel(15, 24), hole: svgPixel(30, 24),
+    warnings: svgPlan.warnings.length, size: [rereadDef.source.canvas.width, rereadDef.source.canvas.height] };
+  output.textContent = JSON.stringify({ ...alpha, effects, trail, adjusted, nativeArt, nativeBoolean, nativeSvg, particles: { same: throughPlayback.encoded === throughSeek.encoded,
     differs: throughSeek.encoded !== captureParticles(2500, 89).encoded, translucent: throughSeek.translucent, corner: throughSeek.corner } });
   tree.unmount();
 }

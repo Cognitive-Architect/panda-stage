@@ -1,3 +1,4 @@
+import type { NativeSvgPlan } from '../native-graphic-svg';
 import { computeNativeGraphicBoolean, type NativeGraphicBooleanOperation } from '../native-graphic-boolean';
 import { NativeGraphicDrawingSchema, type NativeGraphicDrawing } from '../models/nativeGraphicDrawing';
 import { nativeGraphicContours } from '../native-graphic-drawing';
@@ -914,8 +915,32 @@ export function createBlankNativeGraphicDefinition(project: Project, input: {
   return { animationId: definition.id, name, project: ProjectSchema.parse({ ...project, animations: [...project.animations, definition] }) };
 }
 
+/** Install a checked SVG plan as one native authoring change. The source file is never retained. */
+export function createNativeGraphicFromSvgPlan(project: Project, plan: NativeSvgPlan, input: {
+  name?: string; createId?: () => string;
+} = {}): CreateNativeGraphicResult {
+  if (!plan.shapes.length) throw new Error('没有兼容的 SVG 几何，工程未更改。');
+  const created = createBlankNativeGraphicDefinition(project, { ...input, width: plan.width, height: plan.height });
+  const { definition } = resolveNativeEditableDefinition(created.project, created.animationId);
+  const createId = input.createId ?? (() => crypto.randomUUID());
+  const structure = definition.structure!;
+  const frame = structure.frames[0]!;
+  const byPath: Record<string, FlaGraphicShapeNodeOverride> = {};
+  const nodes = plan.shapes.map((shape, drawOrder) => {
+    const id = newNativeNodeId(createId);
+    const region = shape.region;
+    const baseViewBox = { ...region.bounds, width: Math.max(1, region.bounds.width), height: Math.max(1, region.bounds.height) };
+    const built = buildNativeNodeFromLeaf({ kind: 'vector', label: shape.label, worldTransform: shape.matrix,
+      baseViewBox, regions: [region], residueStrokes: [], clipPaths: [] }, id, drawOrder, shape.matrix, IDENTITY_MATRIX);
+    byPath[JSON.stringify([id])] = built.shapeOverride!;
+    return built.node;
+  });
+  const next = FlaGraphicStructureSchema.parse({ ...structure, frames: [{ ...frame, layers: [{ ...frame.layers[0], nodes }] }] });
+  return { ...created, project: commitNativeStructure(created.project, created.animationId, next, { '0': byPath }) };
+}
+
 export function setNativeGraphicDrawing(project: Project, input: { animationId: string; frameOrdinal: number; layerIndex?: number;
-  nodePath?: readonly string[]; drawing: NativeGraphicDrawing; createId?: () => string }) {
+  nodePath?: readonly string[]; drawing: NativeGraphicDrawing; geometryOnly?: boolean; createId?: () => string }) {
   const { definition } = resolveNativeEditableDefinition(project, input.animationId);
   const { frame, authoredOrdinal } = requireNativeAuthoredFrame(definition, input.frameOrdinal);
   const structure = definition.structure!;
@@ -939,6 +964,15 @@ export function setNativeGraphicDrawing(project: Project, input: { animationId: 
       opacity: drawing.opacity, lineCap: 'round', lineJoin: 'round', miterLimit: 4, closed: contour.closed, commands: contour.commands })) : [],
     bounds: { x: 0, y: 0, width: 1, height: 1 },
   };
+  if (input.geometryOnly) {
+    const authored = existing?.regions[0];
+    if (!authored || authored.contours.length !== contours.length) throw new Error('仅移动点时必须保持原轮廓数量。');
+    region.fill = structuredClone(authored.fill);
+    region.strokes = authored.strokes.map(stroke => {
+      const index = authored.contours.findIndex(contour => JSON.stringify(contour.commands) === JSON.stringify(stroke.commands));
+      return index < 0 ? structuredClone(stroke) : { ...stroke, ...contours[index]! };
+    });
+  }
   const calculated = computeFlaShapeRegionBounds(region);
   region.bounds = calculated ? { ...calculated, width: Math.max(1, calculated.width), height: Math.max(1, calculated.height) } : region.bounds;
   const nodePath = input.nodePath ?? [shapeId];
@@ -995,7 +1029,7 @@ export function nativeGraphicBoolean(project: Project, input: { animationId: str
     const previous = a.shape.regions.find(region => region.regionRef === row.target.regionRef);
     const after = result.find(region => region.regionRef === row.target.regionRef);
     return JSON.stringify(previous?.contours) !== JSON.stringify(after?.contours);
-  }).map(row => row.id);
+  }).map(row => row.tweenId);
   const report = { authoredFrameOrdinal: authoredOrdinal, leftPath: [...input.leftPath], rightPath: [...input.rightPath],
     regions: result, invalidatedTweenIds: invalidated, empty: result.length === 0 };
   if (!input.apply || !bounds || !result.length) return { ...report, project };
@@ -1007,7 +1041,7 @@ export function nativeGraphicBoolean(project: Project, input: { animationId: str
   nextStructure = replaceSiblingsInStructure(nextStructure, authoredOrdinal, nextRight,
     reindexDrawOrder(nextRight.siblings.filter((_, i) => i !== nextRight.index)));
   if (invalidated.length && nextStructure.shapeTweenTracks) {
-    nextStructure = { ...nextStructure, shapeTweenTracks: nextStructure.shapeTweenTracks.filter(row => !invalidated.includes(row.id)) };
+    nextStructure = { ...nextStructure, shapeTweenTracks: nextStructure.shapeTweenTracks.filter(row => !invalidated.includes(row.tweenId)) };
   }
   const previous = definition.flaGraphicSharedShapeOverrides ?? {};
   const withoutRight = removeShapeOverridePathsInFrame(previous, authoredOrdinal, input.rightPath);

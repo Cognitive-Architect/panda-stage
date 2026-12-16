@@ -1,4 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
+import { Window } from 'happy-dom';
 import { DialogueService, saveActionRecipe, type Project } from '../../src/domain';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
@@ -419,4 +420,29 @@ it('creates a blank native graphic and commits the first editable vector contour
       fill: '#2255ff', stroke: { color: '#000000', width: 3 } } });
   expect(draw).toMatchObject({ ok: true, data: { frameOrdinal: 0, nodePath: [expect.stringMatching(/^native-/)] } });
   expect(editorProjectStore.getSnapshot()!.project.assets).toEqual(buildProject().assets);
+});
+
+it('inspects, imports once and exports editable SVG through Animator with live revision checks', () => {
+  vi.stubGlobal('DOMParser', new Window().DOMParser);
+  try {
+    editorProjectStore.open('C:/tmp/graphic-svg.pandastage', buildProject());
+    const state = command({ name: 'state' });
+    if (!state.ok) throw new Error(state.message);
+    const revision = editorProjectStore.getSnapshot()!.revision;
+    const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="80" height="40"><rect width="30" height="20" fill="#2288ee"/><image/></svg>';
+    const args = { session: state.data.session, expectedRevision: revision, svg };
+    expect(command({ name: 'graphic.native.svg.inspect', ...args })).toMatchObject({
+      ok: true, data: { width: 80, height: 40, elements: 1, warnings: [expect.objectContaining({ reason: expect.any(String) })] },
+    });
+    expect(editorProjectStore.getSnapshot()!.revision).toBe(revision);
+    const imported = command({ name: 'graphic.native.svg.import', ...args });
+    if (!imported.ok) throw new Error(imported.message);
+    expect(command({ name: 'graphic.native.svg.import', ...args })).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    expect(command({ name: 'graphic.native.svg.export', session: args.session, expectedRevision: editorProjectStore.getSnapshot()!.revision,
+      animationId: imported.data.animationId, frameOrdinal: 0 })).toMatchObject({
+      ok: true, data: { elements: 1, svg: expect.stringContaining('fill="#2288ee"'), warnings: [] },
+    });
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });

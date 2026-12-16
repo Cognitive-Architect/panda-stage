@@ -347,3 +347,9 @@ For visual reads listed in `capabilities.cliImageOutput`, put `--image-dir <exis
 - `c02.timeline` 的 `stretch`、`fill-pattern`、`create-loop`、`expand-loop` 分别处理指定范围、可编辑副本、规则循环和显式展开；使用当前会话和修订。缩短镜头只输出当前范围，保留区仍可恢复，主动删掉的可见段不复活。
 - `c02.controller` 的 `upsert-definition` 和 `c02.skin` 的 `upsert` 使用正式定义与 ID；实例参数、换肤和局部 Bake 继续沿用已有操作。仅由 Bake 写入的轨记录驱动来源，原全域手工轨优先权不变。
 - 跨镜头图层换源用 `c02.batch.plan` 预览 replace-layer-source，图片、视频、动画（含 Graphic）按同类目标替换。核对依赖、源范围、覆盖变化和 skipped，再用 c02.batch 提交。也支持批量变换、属性和 SHOT/SOURCE 键值。
+
+### Editable native SVG exchange
+
+`graphic.native.svg.inspect` previews an SVG string and reports the editable count, viewport, and unsupported elements without changing the Project. `graphic.native.svg.import` commits the compatible objects as one new native Graphic. `graphic.native.draw` with `geometryOnly: true` moves their path points without replacing the existing fill or stroke. `graphic.native.svg.export` returns the supported editable paths from the selected author frame as an SVG string plus warnings. These commands use the current Project/session/revision, and never need a source path.
+
+The native drawing panel supports the same operations. The editable subset includes common basic shapes, Bézier paths (elliptical arcs become cubic curves), groups with affine transforms, and solid fills and simple solid strokes. Scripts, external references, CSS classes/stylesheets, gradients, images, masks, filters, and dashed strokes are not loaded as editable geometry. Unsupported objects are listed separately; flatten them to a separate image if the original appearance must be retained. Never replace the original file with a partial export without reviewing those warnings.

@@ -45,7 +45,7 @@ export function computeNativeGraphicBoolean(
     const union = (items: readonly FlaEditableShapeRegion[]) => items.slice(1).reduce((result, region) =>
       result.unite(make(region), { insert: false }), make(items[0]!));
     const filled = (item: paper.PathItem, template: FlaEditableShapeRegion, ref: string) => {
-      if (item.isEmpty() || !item.pathData || Math.abs(item.area) < 1e-7) return [];
+      if (item.isEmpty() || !item.pathData || ((item instanceof scope.Path || item instanceof scope.CompoundPath) && Math.abs(item.area) < 1e-7)) return [];
       const contours = closedContours(item.pathData);
       if (!contours.length) return [];
       const stroke = template.strokes[0];

@@ -1,3 +1,4 @@
+import { exportNativeGraphicSvg, planEditableSvg, type NativeSvgPlan, type NativeSvgWarning } from '../../domain/native-graphic-svg';
 import type { NativeGraphicBooleanOperation } from '../../domain/native-graphic-boolean';
 import { useRef, useState, useSyncExternalStore, type PointerEvent } from 'react';
 import { commandsToSvgPathD, type FlaVectorPathCommand } from '../../domain/fla-shape-vector';
@@ -6,14 +7,14 @@ import type { FlaGraphicStructureNode } from '../../domain/models/flaGraphicStru
 import type { NativeGraphicDrawing, NativeGraphicGeometry } from '../../domain/models/nativeGraphicDrawing';
 import { nativeGraphicContours } from '../../domain/native-graphic-drawing';
 import {
-  addNativeGraphicBlankKeyframe, attachNativeGraphicPart, createBlankNativeGraphicDefinition, extendNativeGraphicExposure, setNativeGraphicDrawing, groupNativeGraphicNodes, nativeGraphicBoolean,
+  addNativeGraphicBlankKeyframe, attachNativeGraphicPart, createBlankNativeGraphicDefinition, createNativeGraphicFromSvgPlan, extendNativeGraphicExposure, setNativeGraphicDrawing, groupNativeGraphicNodes, nativeGraphicBoolean,
 } from '../../domain/services/NativeGraphicDefinitionService';
 import { resolveFlaGraphicStructureFrame } from '../../domain/models/flaGraphicStructure';
 import { editorProjectStore } from '../stores/EditorProjectStore';
 import { Button } from '../ui';
 
 type Point = { x: number; y: number };
-type Draft = { geometry: NativeGraphicGeometry; path?: string[]; transform?: string };
+type Draft = { geometry: NativeGraphicGeometry; path?: string[]; transform?: string; geometryOnly?: boolean };
 type Drag = { kind: 'new'; from: Point } | { kind: 'pen'; from: Point }
   | { kind: 'handle'; contour: number; command: number; x: string; y: string };
 
@@ -34,6 +35,7 @@ function DrawingBoard({ definition, disabled }: { definition: FlaGraphicDefiniti
   const [draft, setDraft] = useState<Draft>();
   const [style, setStyle] = useState<Pick<NativeGraphicDrawing, 'fill' | 'stroke' | 'opacity'>>(defaults);
   const [error, setError] = useState('');
+  const [exportWarnings, setExportWarnings] = useState<NativeSvgWarning[]>([]);
   const [marked, setMarked] = useState<string[]>([]);
   const [booleanOp, chooseBooleanOp] = useState<NativeGraphicBooleanOperation>('union');
   const [booleanDraft, setBooleanDraft] = useState<{ revision: number; operation: NativeGraphicBooleanOperation;
@@ -49,6 +51,10 @@ function DrawingBoard({ definition, disabled }: { definition: FlaGraphicDefiniti
   const regions = definition.flaGraphicSharedShapeOverrides?.[String(author)];
   const run = (body: () => void) => {
     try { body(); setError(''); } catch (cause) { setError(cause instanceof Error ? cause.message : '无法保存图形。'); }
+  };
+  const changePaint = (next: typeof style) => {
+    setStyle(next);
+    if (draft?.geometryOnly) setDraft({ ...draft, geometryOnly: false });
   };
   const reset = () => { drag.current = null; pen.current = []; penControl.current = undefined; setDraft(undefined); };
   const point = (event: PointerEvent<SVGElement>) => {
@@ -104,7 +110,8 @@ function DrawingBoard({ definition, disabled }: { definition: FlaGraphicDefiniti
       return <g key={node.id} transform={symbolTransform(node)}>
         {node.type === 'group' ? display(node.children, next) : current && <path
           d={current.contours.map(row => commandsToSvgPathD(row.commands)).join(' ')}
-          fill={current.fill.opacity > 0 ? current.fill.color ?? '#222222' : 'none'} fillOpacity={current.fill.opacity}
+          fill={current.fill.opacity > 0 ? current.fill.color ?? '#222222' : 'none'} fillOpacity={current.fill.opacity} fillRule={current.fill.fillRule}
+          strokeOpacity={current.strokes[0]?.opacity} strokeLinecap={current.strokes[0]?.lineCap} strokeLinejoin={current.strokes[0]?.lineJoin}
           stroke={current.strokes[0]?.color ?? 'none'} strokeWidth={current.strokes[0]?.lineWidth ?? 0}
           onPointerDown={event => {
             event.stopPropagation();
@@ -114,7 +121,7 @@ function DrawingBoard({ definition, disabled }: { definition: FlaGraphicDefiniti
             const parentScreen = (event.currentTarget.parentElement as unknown as SVGGElement).getScreenCTM();
             const rootScreen = svg.current?.getScreenCTM();
             const transform = rootScreen && parentScreen ? rootScreen.inverse().multiply(parentScreen) : undefined;
-            setDraft({ geometry: { kind: 'pen', contours: structuredClone(current.contours) }, path: next,
+            setDraft({ geometry: { kind: 'pen', contours: structuredClone(current.contours) }, path: next, geometryOnly: true,
               transform: transform ? `matrix(${transform.a} ${transform.b} ${transform.c} ${transform.d} ${transform.e} ${transform.f})` : undefined });
             setStyle({ fill: current.fill.opacity > 0 ? current.fill.color ?? '#222222' : null,
               stroke: current.strokes[0] ? { color: current.strokes[0].color, width: current.strokes[0].lineWidth } : null,
@@ -131,13 +138,13 @@ function DrawingBoard({ definition, disabled }: { definition: FlaGraphicDefiniti
       <label>帧<select value={frameOrdinal} onChange={event => { reset(); setBooleanDraft(undefined); setMarked([]); setFrame(Number(event.target.value)); }}>
         {definition.frames.map(row => <option value={row.ordinal} key={row.ordinal}>{row.ordinal + 1}</option>)}
       </select></label>
-      <label><input type="checkbox" checked={style.fill !== null} onChange={event => setStyle({ ...style, fill: event.target.checked ? '#ffdd77' : null })} />填充</label>
-      {style.fill && <input type="color" aria-label="填充颜色" value={style.fill} onChange={event => setStyle({ ...style, fill: event.target.value })} />}
-      <label><input type="checkbox" checked={style.stroke !== null} onChange={event => setStyle({ ...style, stroke: event.target.checked ? defaults.stroke : null })} />描边</label>
+      <label><input type="checkbox" checked={style.fill !== null} onChange={event => changePaint({ ...style, fill: event.target.checked ? '#ffdd77' : null })} />填充</label>
+      {style.fill && <input type="color" aria-label="填充颜色" value={style.fill} onChange={event => changePaint({ ...style, fill: event.target.value })} />}
+      <label><input type="checkbox" checked={style.stroke !== null} onChange={event => changePaint({ ...style, stroke: event.target.checked ? defaults.stroke : null })} />描边</label>
       {style.stroke && <><input type="color" aria-label="描边颜色" value={style.stroke.color} onChange={event =>
         setStyle({ ...style, stroke: { ...style.stroke!, color: event.target.value } })} />
         <label>描边宽度<input type="number" min="0.1" max="128" value={style.stroke.width}
-          onChange={event => setStyle({ ...style, stroke: { ...style.stroke!, width: Number(event.target.value) } })} /></label></>}
+          onChange={event => changePaint({ ...style, stroke: { ...style.stroke!, width: Number(event.target.value) } })} /></label></>}
     </div>
     <svg aria-label="原生矢量画布" ref={svg} tabIndex={0} style={{ width: '100%', maxHeight: 300, background: '#263143', touchAction: 'none' }}
       viewBox={`0 0 ${definition.source.canvas.width} ${definition.source.canvas.height}`}
@@ -183,7 +190,7 @@ function DrawingBoard({ definition, disabled }: { definition: FlaGraphicDefiniti
         if (!draft) return;
         run(() => {
           editorProjectStore.editProject(project => setNativeGraphicDrawing(project, { animationId: definition.id,
-            frameOrdinal, nodePath: draft.path, drawing: { ...style, geometry: draft.geometry } }).project, '提交原生轮廓');
+            frameOrdinal, nodePath: draft.path, geometryOnly: draft.geometryOnly, drawing: { ...style, geometry: draft.geometry } }).project, '提交原生轮廓');
           reset();
         });
       }}>提交轮廓</Button>
@@ -227,6 +234,18 @@ function DrawingBoard({ definition, disabled }: { definition: FlaGraphicDefiniti
         })}>提交布尔结果</Button>
       </>}
     </div>
+    <Button type="button" variant="secondary" onClick={() => run(() => {
+      const result = exportNativeGraphicSvg(definition, frameOrdinal);
+      setExportWarnings(result.warnings);
+      if (!result.elements) throw new Error('此作者帧没有可导出的实色 SVG 几何。');
+      const url = URL.createObjectURL(new Blob([result.svg], { type: 'image/svg+xml' }));
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = (definition.name.replace(/[^\p{L}\p{N}_. -]+/gu, '_') || 'graphic') + '.svg';
+      link.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1_000);
+    })}>导出当前帧 SVG</Button>
+    <SvgWarnings warnings={exportWarnings} />
     {actors.length ? <div className="animation-curve-fields">
       <label>部件名称<input value={partTitle} onChange={event => setPartTitle(event.target.value)} /></label>
       <label>装配角色<select value={actorId} onChange={event => setActor(event.target.value)}><option value="">选择分件角色</option>
@@ -241,12 +260,20 @@ function DrawingBoard({ definition, disabled }: { definition: FlaGraphicDefiniti
   </>;
 }
 
+function SvgWarnings({ warnings }: { warnings: NativeSvgWarning[] }) {
+  return warnings.length ? <details open><summary>未保真项（{warnings.length}）</summary>
+    <ul>{warnings.map((warning, index) => <li key={index}>{warning.element}：{warning.reason}</li>)}</ul>
+  </details> : null;
+}
+
 export function NativeGraphicDrawingControls({ disabled = false }: { disabled?: boolean }) {
   const snapshot = useSyncExternalStore(editorProjectStore.subscribe, editorProjectStore.getSnapshot);
   const [selectedId, setSelected] = useState('');
   const [name, setName] = useState('');
   const [size, setSize] = useState({ width: 360, height: 320 });
   const [error, setError] = useState('');
+  const [svgDraft, setSvgDraft] = useState<{ plan: NativeSvgPlan; revision: number; name: string }>();
+  const svgRequest = useRef(0);
   if (!snapshot) return null;
   const graphics = snapshot.project.animations.filter(isNativeFlaGraphicDefinition);
   const current = graphics.find(row => row.id === selectedId);
@@ -267,6 +294,49 @@ export function NativeGraphicDrawingControls({ disabled = false }: { disabled?: 
       <label>高<input type="number" min={1} max={8192} value={size.height} onChange={event => setSize({ ...size, height: Number(event.target.value) })} /></label>
       <Button disabled={disabled} type="submit" variant="secondary">新建空白图形</Button>
     </form>
+    <label>导入可编辑 SVG（先预览）
+      <input type="file" disabled={disabled} accept=".svg,image/svg+xml" onChange={event => {
+        const file = event.currentTarget.files?.[0];
+        event.currentTarget.value = '';
+        if (!file) return;
+        const request = ++svgRequest.current;
+        const revision = snapshot.revision;
+        setSvgDraft(undefined);
+        setError('');
+        if (file.size > 1_000_000) { setError('SVG 超过 1 MB；请先拆分绘图。'); return; }
+        void file.text().then(source => {
+          if (request !== svgRequest.current) return;
+          setSvgDraft({ plan: planEditableSvg(source), revision, name: file.name.replace(/\.svg$/iu, '') });
+        }).catch(cause => {
+          if (request === svgRequest.current) setError(cause instanceof Error ? cause.message : '无法读取 SVG。');
+        });
+      }} />
+    </label>
+    {svgDraft && <>
+      <span role="status">可编辑几何：{svgDraft.plan.shapes.length} 项 · {svgDraft.plan.width} × {svgDraft.plan.height}</span>
+      <svg aria-label="安全 SVG 几何预览" viewBox={`0 0 ${svgDraft.plan.width} ${svgDraft.plan.height}`}
+        style={{ width: '100%', maxHeight: 220 }}>
+        {svgDraft.plan.shapes.map(({ matrix: m, region }, index) => <g key={index} transform={`matrix(${m.a} ${m.b} ${m.c} ${m.d} ${m.tx} ${m.ty})`}>
+          <path d={region.contours.map(row => commandsToSvgPathD(row.commands)).join(' ')}
+            fill={region.fill.color ?? 'none'} fillOpacity={region.fill.opacity} fillRule={region.fill.fillRule} />
+          {region.strokes.map((stroke, i) => <path key={i} d={commandsToSvgPathD(stroke.commands)} fill="none"
+            stroke={stroke.color} strokeWidth={stroke.lineWidth} strokeOpacity={stroke.opacity}
+            strokeLinecap={stroke.lineCap} strokeLinejoin={stroke.lineJoin} strokeMiterlimit={stroke.miterLimit} />)}
+        </g>)}
+      </svg>
+      <SvgWarnings warnings={svgDraft.plan.warnings} />
+      <Button type="button" variant="secondary" onClick={() => { svgRequest.current++; setSvgDraft(undefined); }}>取消 SVG 预览</Button>
+      <Button type="button" disabled={disabled || !svgDraft.plan.shapes.length} onClick={() => {
+        try {
+          if (editorProjectStore.getSnapshot()?.revision !== svgDraft.revision) throw new Error('工程已更改，请重新预览 SVG。');
+          const change = editorProjectStore.editProjectWithResult(project => {
+            const result = createNativeGraphicFromSvgPlan(project, svgDraft.plan, { name: svgDraft.name });
+            return { project: result.project, value: result.animationId };
+          }, '导入可编辑 SVG');
+          setSelected(change.value); setSvgDraft(undefined); setError('');
+        } catch (cause) { setError(cause instanceof Error ? cause.message : '无法导入 SVG。'); }
+      }}>导入为原生图形</Button>
+    </>}
     {graphics.length > 0 && <label>原生定义<select value={selectedId} onChange={event => setSelected(event.target.value)}>
       <option value="">选择要编辑的定义</option>{graphics.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}
     </select></label>}
