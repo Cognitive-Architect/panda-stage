@@ -74,6 +74,7 @@ import type { LayerVisualEffects } from '../../domain/models/layerVisualEffects'
 import type { LayerEffectPreview } from './LayerEffectPreview';
 import { cacheLayerVisualEffects } from './layerVisualEffects';
 import { drawStageLayersSynchronously } from './stage-draw-completion';
+import { StageDirtyRectPainter } from './stage-dirty-rects';
 import { PinWarpImage } from './PinWarpImage';
 import {
   pinWarpMeshDrawBounds,
@@ -83,6 +84,7 @@ import {
 interface StageRendererProps {
   solidClear?: boolean;
   directOutput?: DirectExportViewport;
+  dirtyRectScope?: string;
   layerEffectPreview?: LayerEffectPreview;
   project: Project;
   evaluatedShot: EvaluatedShot;
@@ -539,6 +541,7 @@ export function StageRenderer({
   drawMode = 'legacy-raf',
   solidClear = false,
   directOutput,
+  dirtyRectScope,
   layerEffectPreview,
 }: StageRendererProps): React.JSX.Element {
   const renderStartedAt = previewDiagnosticNow();
@@ -546,6 +549,7 @@ export function StageRenderer({
     () => new Map(),
   );
   const stageRef = useRef<Konva.Stage | null>(null);
+  const dirtyRectPainter = useRef<StageDirtyRectPainter | null>(null);
   const stageRendererRef = useRef<HTMLDivElement | null>(null);
   const instrumentedLayers = useRef(new WeakSet<Konva.Layer>());
   const configurePreviewLayer = useCallback((layer: Konva.Layer | null) => {
@@ -709,6 +713,10 @@ export function StageRenderer({
     [displayCamera, displayModel, imageSizes],
   );
 
+  const dirtyScope = dirtyRectScope && !directOutput && !showStageLabel && !displayCaption && !displayCaptions?.length &&
+    !layerEffectPreview && !coverageMaskClips.clips.size && !displayModel?.layers.some(layer =>
+      layer.visualEffects || layer.pinWarp?.status === 'valid') ? dirtyRectScope : undefined;
+
   useEffect(() => {
     if (modelResult.error) {
       onError?.(modelResult.error);
@@ -768,7 +776,19 @@ export function StageRenderer({
             context.imageSmoothingQuality = 'high';
           }
         }
-        const drawnLayerCount = drawStageLayersSynchronously(sceneLayers);
+        let drawnLayerCount: number;
+        if (dirtyScope && sceneLayers.length === 1) {
+          const painter = dirtyRectPainter.current ?? (dirtyRectPainter.current = new StageDirtyRectPainter());
+          const paint = painter.draw(sceneLayers, dirtyScope);
+          stageRenderer.dataset.stageDirtyPaintMode = paint.mode;
+          stageRenderer.dataset.stageDirtyPixelUpperBound = paint.pixelUpperBound == null ? '' : String(paint.pixelUpperBound);
+          drawnLayerCount = sceneLayers.length;
+        } else {
+          dirtyRectPainter.current?.reset();
+          drawnLayerCount = drawStageLayersSynchronously(sceneLayers);
+          stageRenderer.dataset.stageDirtyPaintMode = 'full';
+          stageRenderer.dataset.stageDirtyPixelUpperBound = '';
+        }
         const drawDurationMs = performance.now() - drawStartedAt;
         stageRenderer.dataset.stageReadyWaitMs = String(
           performance.now() - readyEffectStartedAt,
@@ -797,6 +817,7 @@ export function StageRenderer({
     displayCaptionStyle,
     displayCaptions,
     directOutput,
+    dirtyScope,
     drawMode,
     imageState.error,
     imageState.failures,

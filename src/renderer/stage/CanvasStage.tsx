@@ -33,6 +33,7 @@ interface CanvasStageProps {
   drawMode?: ExportDrawMode;
   solidClear?: boolean;
   directOutput?: DirectExportViewport;
+  dirtyRectScope?: string;
   layerEffectPreview?: LayerEffectPreview;
 }
 

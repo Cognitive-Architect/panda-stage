@@ -48,6 +48,9 @@ import { storeExportVideoFrame, touchExportVideoFrame } from '../shared/export-v
 const exportStageDrawMode = parseExportDrawMode(
   new URLSearchParams(window.location.search).get(EXPORT_DRAW_MODE_QUERY_PARAM),
 ) ?? 'legacy-raf';
+// This renderer seam is intentionally opt-in until real Chrome/Windows
+// visual parity is measured. Production launch does not set this parameter.
+const exportDirtyRects = new URLSearchParams(window.location.search).get('pandaStageDirtyRects') === 'true';
 const exportFrameTimingEnabled =
   new URLSearchParams(window.location.search).get(
     EXPORT_FRAME_TIMING_QUERY_PARAM,
@@ -661,6 +664,7 @@ export function ExportRendererApp(): React.JSX.Element {
         solidClear={formalRequest?.solidClear}
         drawMode={exportStageDrawMode}
         directOutput={directOutput}
+        dirtyRectScope={exportDirtyRects && exportStageDrawMode === 'explicit-sync' ? formalRequest?.jobId : undefined}
         onError={handleStageError}
         onReady={handleStageReady}
         project={project}
