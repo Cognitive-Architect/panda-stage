@@ -119,7 +119,8 @@ function queueFailure(error: unknown) {
 }
 const discoveryNames = new Set<string>(['session.info', 'capabilities', 'help']);
 const desktopExportNames = new Set<string>([...DesktopExportCommandSchema.options.map(schema => schema.shape.name.value),
-  DesktopFrameObservationCommandSchema.shape.name.value, 'export.cache', 'export.idle', 'export.enqueue', 'export.deliver', 'export.queue']);
+  DesktopFrameObservationCommandSchema.shape.name.value, 'export.cache', 'export.idle', 'export.enqueue', 'export.deliver', 'export.queue', 'export.derive']);
+const sessionExport = (name: string) => name === 'export.queue' || name === 'export.derive';
 const isJobControl = (name: string) => name === 'job.status' || name === 'job.cancel';
 const isLibraryCommand = (name: string) => name.startsWith('library.');
 const isFlaInspectionCommand = (name: string) => name.startsWith('fla.inspect.');
@@ -140,7 +141,7 @@ function commandAvailability(name: string, context: EditorAvailability, flaAvail
     ? { status: 'conditional', reason: 'FLA_SOURCE_OR_JOB_REQUIRED' }
     : { status: 'blocked', reason: 'FLA_INSPECTION_UNAVAILABLE' };
   if (desktopExportNames.has(name) && !exportAvailable) return { status: 'blocked', reason: 'EXPORT_UNAVAILABLE' };
-  if (name === 'export.queue') return { status: 'conditional', reason: 'DESKTOP_SESSION_REQUIRED' };
+  if (sessionExport(name)) return { status: 'conditional', reason: 'DESKTOP_SESSION_REQUIRED' };
   if (isJobControl(name)) return { status: 'conditional', reason: 'EXPORT_JOB_REQUIRED' };
   if (name === 'fla.video.import.status') return flaAvailable
     ? { status: 'conditional', reason: 'FLA_VIDEO_OPERATION_REQUIRED' }
@@ -210,8 +211,8 @@ function describeCommand(name: string, context: EditorAvailability, flaAvailable
     : name === 'batch' || name === 'sequence' || name === 'edit.submit' ? 'group'
     : name === 'recipe.preview' || name === 'character.appearance.source' ? 'interactive'
     : name.endsWith('.plan') ? 'plan' : 'edit';
-  return { name, category, requiresProject: name === 'project.save' || name === 'project.save-as' || (!discovery && !isFlaInspectionCommand(name) && !isLibraryCommand(name) && name !== 'export.queue' && !isJobControl(name) && name !== 'fla.video.import.status' && name !== 'query' && name !== 'production.status' && name !== 'production.cancel' && name !== 'production.archive' && name !== 'production.stage' && !projectLifecycleNames.has(name)),
-    requiresEditor: !discovery && name !== 'production.status' && name !== 'production.cancel' && name !== 'production.archive' && name !== 'production.stage' && !isFlaInspectionCommand(name) && !isLibraryCommand(name) && name !== 'export.queue' && !isJobControl(name) && name !== 'fla.video.import.status', registered: true,
+  return { name, category, requiresProject: name === 'project.save' || name === 'project.save-as' || (!discovery && !isFlaInspectionCommand(name) && !isLibraryCommand(name) && !sessionExport(name) && !isJobControl(name) && name !== 'fla.video.import.status' && name !== 'query' && name !== 'production.status' && name !== 'production.cancel' && name !== 'production.archive' && name !== 'production.stage' && !projectLifecycleNames.has(name)),
+    requiresEditor: !discovery && name !== 'production.status' && name !== 'production.cancel' && name !== 'production.archive' && name !== 'production.stage' && !isFlaInspectionCommand(name) && !isLibraryCommand(name) && !sessionExport(name) && !isJobControl(name) && name !== 'fla.video.import.status', registered: true,
     availability: commandAvailability(name, context, flaAvailable, exportAvailable) };
 }
 
@@ -261,7 +262,7 @@ export async function startDesktopAutomation(options: {
   frameObservation?: Omit<ReturnType<typeof createDesktopFrameObservationJobs>, 'hasActiveCapture' | 'cancelActiveCapture' | 'requestRehearsal'>
     & Partial<Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestRehearsal'>>;
   exportJobs?: ReturnType<typeof createDesktopExportJobs>;
-  exportQueue?: { worker: Pick<ExportQueue, 'command' | 'submit' | 'submitMany'>;
+  exportQueue?: { worker: Pick<ExportQueue, 'command' | 'submit' | 'submitMany' | 'derive'>;
     snapshot: import('../services/ExportPreparationService').ExportPreparationServiceOptions['getCurrentProjectSnapshot'] };
   idleRenderer?: import('../services/IdleRenderService').IdleRenderService;
   cliLauncherFile?: string;
@@ -1039,10 +1040,14 @@ export async function startDesktopAutomation(options: {
         reply({ ok: true, data: { ...identity, ...(stream ? { stream: true } : {}) } });
         return;
       }
-      if (command.name === 'export.queue') {
+      if (command.name === 'export.queue' || command.name === 'export.derive') {
         if (command.sessionId !== sessionId) reply(failure('STALE_SESSION', 'The selected desktop session is no longer active.'));
         else if (!options.exportQueue) reply(failure('UNAVAILABLE', 'The local export queue is unavailable.'));
-        else void options.exportQueue.worker.command(command.action).then(data => reply({ ok: true, data }),
+        else if (command.name === 'export.derive') {
+          const { jobId, sourceJobId, target, outputPath } = command;
+          void options.exportQueue.worker.derive({ jobId, sourceJobId, target, outputPath }).then(data => reply({ ok: true, data }),
+            error => reply(queueFailure(error)));
+        } else void options.exportQueue.worker.command(command.action).then(data => reply({ ok: true, data }),
           error => reply(queueFailure(error)));
         return;
       }
@@ -1384,7 +1389,7 @@ export async function startDesktopAutomation(options: {
         return;
       }
       if (command.name === 'capabilities' || command.name === 'help') {
-        const available = (name: string) => name === 'export.enqueue' || name === 'export.deliver' || name === 'export.queue'
+        const available = (name: string) => name === 'export.enqueue' || name === 'export.deliver' || sessionExport(name)
           ? Boolean(options.exportQueue) : Boolean(options.exportJobs);
         const availabilityScope = 'command-entry'; // Inputs, targets and revision are still checked at execution.
         let describe: (context: EditorAvailability) => DesktopAutomationResult;

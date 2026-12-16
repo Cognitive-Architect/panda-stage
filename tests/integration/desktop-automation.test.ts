@@ -228,7 +228,7 @@ it('routes formal export jobs only after authenticating the live project, and po
   const formalRequest = vi.fn(() => ({ ok: true as const, data: { status: 'running' } }));
   const inspect = vi.fn(() => ({ ok: true as const, data: { status: 'pending' } }));
   const cache = vi.fn(async () => ({ ok: true as const, data: { projectBytes: 200 } }));
-  const worker = { command: vi.fn(), submit: vi.fn(), submitMany: vi.fn() };
+  const worker = { command: vi.fn(), submit: vi.fn(), submitMany: vi.fn(), derive: vi.fn() };
   const snapshot = vi.fn().mockReturnValue({ openInstanceId: 3, project: { id: projectId }, revision: 7 });
   worker.submit.mockResolvedValue({ state: 'preparing' });
   worker.command.mockResolvedValue({ items: [] });
@@ -274,6 +274,10 @@ it('routes formal export jobs only after authenticating the live project, and po
     await expect(run('export.queue', { sessionId: randomUUID(), action: { kind: 'list' } }))
       .rejects.toMatchObject({ stdout: expect.stringContaining('STALE_SESSION') });
     expect(worker.command).not.toHaveBeenCalled();
+    const derived = { jobId: randomUUID(), sourceJobId: jobId, target: { kind: 'audit' } };
+    worker.derive.mockResolvedValue({ state: 'queued' });
+    expect(await run('export.derive', { sessionId: session.sessionId, ...derived })).toMatchObject({ ok: true, data: { state: 'queued' } });
+    expect(worker.derive).toHaveBeenCalledWith(derived);
     expect(await run('export.queue', { sessionId: session.sessionId, action: { kind: 'list' } }))
       .toMatchObject({ ok: true, data: { items: [] } });
     expect(sender.send).toHaveBeenCalledTimes(dispatches);

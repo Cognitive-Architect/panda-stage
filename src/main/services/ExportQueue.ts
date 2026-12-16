@@ -4,6 +4,9 @@ import { createServer } from 'node:net';
 import { z } from 'zod';
 import { CopyNames, deliveryProject, type DeliveryCopy, type DeliveryOptions } from '../../shared/export-delivery';
 import { QueueSubmissionSchema, type QueueAction, type QueueIndex, type QueueItem, type QueueSubmission } from '../../shared/export-queue';
+import { type DeliveryProcessor, derivativeExtension } from './delivery-processor';
+import { DeliveryError } from './delivery-review';
+import type { Derivative, Master } from '../../shared/export-review';
 import { deliveryMedia } from './delivery-media';
 import { readDeliveryIdentity, assertFrozenOutputUnchanged, type FrozenExportInput, type TrackedProjectSnapshot } from './ExportPreparationService';
 import { QueuePreparationError, type ExportQueueStore } from './ExportQueueStore';
@@ -14,7 +17,7 @@ type Exporter = Pick<ExportService, 'getJob' | 'getActiveJobId' | 'startFormalEx
   'interruptIdle' | 'cancelJob'>;
 type Batch = { media: ReturnType<Store['batchReader']>; pending: Promise<void>;
   dialogueSilence?: FrozenExportInput['candidate']['dialogueSilence'] };
-type Current = { id: string; nativeId?: string; stop?: boolean };
+type Current = { id: string; nativeId?: string; stop?: boolean; work?: AbortController; publishing?: boolean };
 const find = (index: QueueIndex, id: string) => index.items.find(i => i.jobId === id);
 const finished = (item: QueueItem) => item.state === 'completed' || item.state === 'cancelled';
 
@@ -34,6 +37,7 @@ export async function claimQueueProfile(profile: string) {
 export class QueueCommandError extends Error {}
 
 function failure(error: unknown) {
+  if (error instanceof DeliveryError) return { reason: error.message, attention: true };
   if (error instanceof QueuePreparationError) return { reason: error.message, attention: true };
   for (let e = error; e instanceof Error; e = e.cause) {
     if (/OUTPUT_TARGET_CHANGED|output target already exists/u.test(e.message)) return { reason: 'OUTPUT_TARGET_CHANGED', attention: true };
@@ -61,7 +65,8 @@ export class ExportQueue {
   constructor(private readonly store: Store, private readonly exporter: Exporter,
     private readonly foregroundBusy: () => boolean = () => false,
     private readonly onCompleted?: (output: string) => void,
-    private readonly onPriority?: () => void) {}
+    private readonly onPriority?: () => void,
+    private readonly processDelivery?: DeliveryProcessor) {}
 
   async open() {
     const index = await this.store.load();
@@ -104,11 +109,44 @@ export class ExportQueue {
   private receipt(item: QueueItem) {
     const active = this.current?.id === item.jobId && this.current.nativeId;
     const live = active && this.exporter.getJob(active);
-    const { signature, sourceIdentity, ...result } = item;
+    const { signature, sourceIdentity, work, ...result } = item;
+    void work;
     void signature;
     void sourceIdentity;
     return { ...result, ...(live && item.state === 'running' && { phase: live.phase,
       totalFrames: live.totalFrames, completedFrames: live.completedFrames }) };
+  }
+
+  async derive(request: Derivative) {
+    if (!this.processDelivery || this.stopped) throw new QueueCommandError('QUEUE_UNAVAILABLE');
+    const { sourceJobId, jobId, target, outputPath } = request;
+    const ext = derivativeExtension(target);
+    if (ext ? !outputPath || !path.isAbsolute(outputPath) || path.extname(outputPath).toLowerCase() !== ext : outputPath !== undefined) {
+      throw new QueueCommandError('INVALID_OUTPUT');
+    }
+    const signature = createHash('sha256').update(JSON.stringify(request)).digest('hex');
+    const result = await this.change(index => {
+      const existing = find(index, jobId);
+      if (existing) {
+        if (existing.signature !== signature) throw new QueueCommandError('JOB_ID_CONFLICT');
+        return existing;
+      }
+      const master = (id: string): Master => {
+        const source = find(index, id);
+        if (source?.state !== 'completed' || !source.media || !source.sourceIdentity) throw new QueueCommandError('MASTER_REQUIRED');
+        return { jobId: source.jobId, media: source.media, identity: source.sourceIdentity };
+      };
+      const source = master(sourceJobId);
+      const previous = target.kind === 'compare' ? master(target.previousJobId) : undefined;
+      const { projectId, projectName, revision, dirty } = find(index, sourceJobId)!;
+      const entry: QueueItem = { jobId, signature, projectId, projectName, revision, dirty, sourceJobId, attempts: 0,
+        capturedAt: new Date().toISOString(), state: 'queued', format: target.kind,
+        work: { master: source, previous, target }, outputPath: outputPath ?? source.identity.canonicalPath };
+      index.items.push(entry);
+      return entry;
+    });
+    this.wake();
+    return this.receipt(result);
   }
 
   async accept(source: FrozenExportInput, edition?: DeliveryOptions, copies?: DeliveryCopy[]) {
@@ -290,7 +328,7 @@ export class ExportQueue {
       } else if (action.kind === 'resume' && item.state === 'paused') {
         item.state = 'queued';
       } else if (action.kind === 'retry' && ['failed', 'attention'].includes(item.state)) {
-        if (!item.snapshotId) throw new QueueCommandError('SUBMIT_AGAIN');
+        if (!item.snapshotId && !item.work) throw new QueueCommandError('SUBMIT_AGAIN');
         item.attempts = 0;
         item.state = 'queued';
         delete item.reason;
@@ -305,6 +343,8 @@ export class ExportQueue {
     this.freezing.get(id)?.abort();
     const current = this.current;
     if (!current || current.id !== id || current.stop) return;
+    if (current.publishing) throw new QueueCommandError('FINISHING');
+    current.work?.abort();
     if (current.nativeId && !this.exporter.cancelJob(current.nativeId)) throw new QueueCommandError('FINISHING');
     current.stop = true;
   }
@@ -338,7 +378,7 @@ export class ExportQueue {
     if (this.stopped || this.current || this.index.paused || this.storageError) return;
     if (this.foregroundBusy() || this.exporter.getActiveJobId()) { this.wake(500); return; }
     const item = this.index.items.find(i => i.state === 'queued' || i.state === 'preparing');
-    if (!item?.snapshotId || item.state !== 'queued') return;
+    if (item?.state !== 'queued') return;
     const id = item.jobId;
     const current: Current = { id };
     this.current = current;
@@ -352,6 +392,26 @@ export class ExportQueue {
         return true;
       });
       if (!started || this.stopped || current.stop) return;
+      if (item.work) {
+        if (!this.processDelivery) throw new DeliveryError('QUEUE_UNAVAILABLE');
+        current.work = new AbortController();
+        const result = await this.processDelivery(id, item.work, item.outputPath, current.work.signal,
+          () => { current.publishing = true; });
+        if (current.stop || this.stopped) return;
+        await this.change(index => {
+          const entry = find(index, id)!;
+          if (entry.state !== 'running') return;
+          entry.state = 'completed';
+          entry.attempts++;
+          entry.completedAt = new Date().toISOString();
+          entry.review = result.review;
+          if (result.media) entry.media = result.media;
+          if (!result.published) entry.outputPath = item.work!.master.identity.canonicalPath;
+          delete entry.work;
+        });
+        return;
+      }
+      if (!item.snapshotId) throw new DeliveryError('SUBMIT_AGAIN');
       const input = await this.store.acquire(item.snapshotId, id);
       this.onPriority?.();
       await this.exporter.interruptIdle();
@@ -410,6 +470,7 @@ export class ExportQueue {
     this.stopped = true;
     clearTimeout(this.timer);
     for (const controller of this.freezing.values()) controller.abort();
+    this.current?.work?.abort();
     if (this.current?.nativeId) this.exporter.cancelJob(this.current.nativeId);
   }
 }

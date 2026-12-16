@@ -1,3 +1,5 @@
+import type { ReviewWork } from '../../shared/export-review';
+import { processDelivery } from './delivery-review';
 import { availableParallelism, tmpdir } from 'node:os';
 import { configureFormalOutput, type ExportOutputConfiguration, type ExportVideoFormat } from '../../shared/export-output-profile';
 import { Readable } from 'node:stream';
@@ -285,6 +287,10 @@ function createTemporaryOutputPath(outputPath: string): string {
 }
 
 export class FFmpegAdapter {
+  processDelivery(work: ReviewWork, output: string, signal: AbortSignal) {
+    return processDelivery(args => this.runProcess(this.ffmpegPath, args, { signal }), work, output);
+  }
+
   readonly ffmpegPath: string;
   readonly ffprobePath: string;
   private readonly runner: ProcessRunner;

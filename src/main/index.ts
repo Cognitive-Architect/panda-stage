@@ -92,6 +92,7 @@ import { registerFlaFrameSequenceIpcHandlers, renderFlaFrameSequence } from './i
 import { FlaGraphicInstanceCommitService } from './services/FlaGraphicInstanceCommitService';
 import { registerFlaGraphicInstanceIpcHandlers } from './ipc/register-fla-graphic-instance-ipc-handlers';
 import { ExportPreparationService, type ExportPreparationServiceOptions } from './services/ExportPreparationService';
+import { deliveryProcessor, derivativeExtension } from './services/delivery-processor';
 import { claimQueueProfile, ExportQueue } from './services/ExportQueue';
 import { ExportQueueStore } from './services/ExportQueueStore';
 import { idleRenderer, IdleRenderService } from './services/IdleRenderService';
@@ -600,7 +601,8 @@ async function initialize(): Promise<void> {
     const store = new ExportQueueStore(path.join(profile, 'production-queue'), safeStorage, preparationOptions);
     const queue = new ExportQueue(store, exportService,
       () => !mainWindow || mainWindow.isDestroyed() || Boolean(frameObservationJobs?.hasActiveCapture()),
-      output => formalOutputNameSeries.recordCompletedOutput(output), () => idleRendering?.activity());
+      output => formalOutputNameSeries.recordCompletedOutput(output), () => idleRendering?.activity(),
+      deliveryProcessor(exportFileSystem, ffmpegAdapter));
     await queue.open();
     productionQueue = queue;
   } catch {
@@ -614,6 +616,16 @@ async function initialize(): Promise<void> {
       service: exportPreparationService,
       queue: productionQueue,
       reveal: output => shell.showItemInFolder(output),
+      chooseSideOutput: async (window, source, target) => {
+        const ext = derivativeExtension(target);
+        const { dir, name } = path.parse(source);
+        const suffix = target.kind === 'still' ? '画格-' + target.timeMs : target.kind === 'audio' ? '音轨' : '改动对照';
+        const choice = await dialog.showSaveDialog(window, {
+          defaultPath: path.join(dir, name + '-' + suffix + ext),
+          filters: [{ name: suffix, extensions: [ext.slice(1)] }],
+        });
+        return choice.canceled ? undefined : choice.filePath;
+      },
       probeOutput: request => ffmpegAdapter.validateWorkbenchOutput(request.format, request.output),
       confirmReplaceOutput: async (window, canonicalPath) => {
         const result = await dialog.showMessageBox(window, {

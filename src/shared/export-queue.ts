@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { DeliveryCopySchema, DeliveryOptionsSchema } from './export-delivery';
 import { ExportTargetSchema } from './desktop-export-target';
-import { DeliveryMediaSchema } from './export-review';
+import { DeliveryMediaSchema, ReviewResultSchema, ReviewTargetSchema, ReviewWorkSchema } from './export-review';
 import { ExportPreparationCameraModeSchema, ExportOutputTargetIdentitySchema } from './export-preparation-types';
 import { DesktopLocalProjectPathSchema } from './structured-script-input';
 
@@ -32,6 +32,7 @@ export const QueueItemSchema = z.strictObject({
   capturedAt: z.string().datetime(), dirty: z.boolean(), outputPath: z.string(), format: z.string(),
   state: z.enum(['preparing', 'queued', 'paused', 'running', 'failed', 'completed', 'cancelled', 'attention']),
   released: z.boolean().optional(), attempts: z.number().int().nonnegative(), reason: z.string().max(500).optional(),
+  work: ReviewWorkSchema.optional(), sourceJobId: z.uuid().optional(), review: ReviewResultSchema.optional(),
   sourceIdentity: ExportOutputTargetIdentitySchema.optional(), media: DeliveryMediaSchema.optional(),
   completedAt: z.string().datetime().optional(), totalFrames: z.number().int().nonnegative().optional(),
   completedFrames: z.number().int().nonnegative().optional(),
@@ -39,7 +40,7 @@ export const QueueItemSchema = z.strictObject({
     encodedReuseFrames: z.number(), route: z.string() }).optional(),
 });
 export type QueueItem = z.infer<typeof QueueItemSchema>;
-export const QueueReceiptSchema = QueueItemSchema.omit({ signature: true, sourceIdentity: true }).extend({ phase: z.string().optional() });
+export const QueueReceiptSchema = QueueItemSchema.omit({ signature: true, sourceIdentity: true, work: true }).extend({ phase: z.string().optional() });
 export type QueueReceipt = z.infer<typeof QueueReceiptSchema>;
 export const QueuePageSchema = z.strictObject({
   paused: z.boolean(), resumeOnStartup: z.boolean(), storageError: z.boolean(),
@@ -48,6 +49,7 @@ export const QueuePageSchema = z.strictObject({
 });
 export type QueuePage = z.infer<typeof QueuePageSchema>;
 export const QueueControlSchema = z.union([QueueActionSchema,
+  z.strictObject({ kind: z.literal('derive'), sourceJobId: z.uuid(), target: ReviewTargetSchema }),
   z.strictObject({ kind: z.literal('accept'), snapshotId: z.uuid(), edition: DeliveryOptionsSchema.optional(),
     copies: z.array(DeliveryCopySchema).optional() }),
   z.strictObject({ kind: z.literal('reveal'), jobId: z.uuid() }),

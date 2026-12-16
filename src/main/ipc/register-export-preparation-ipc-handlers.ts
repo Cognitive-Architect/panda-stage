@@ -1,6 +1,6 @@
-import {
-  type BrowserWindow,
-} from 'electron';
+import { randomUUID } from 'node:crypto';
+import type { BrowserWindow } from 'electron';
+import type { ReviewTarget } from '../../shared/export-review';
 import {
   type ExportPreparationSelectOutputRequest,
   type ExportWorkbenchProbeRequestSchema,
@@ -14,7 +14,8 @@ import { createIpcRegistrar } from './registration';
 interface ExportPreparationIpcDependencies {
   getMainWindow: () => BrowserWindow | null;
   service: ExportPreparationService;
-  queue?: Pick<ExportQueue, 'command' | 'accept'>;
+  queue?: Pick<ExportQueue, 'command' | 'accept' | 'derive'>;
+  chooseSideOutput?: (window: BrowserWindow, source: string, target: ReviewTarget) => Promise<string | undefined>;
   reveal?: (output: string) => void;
   probeOutput?: (request: ReturnType<typeof ExportWorkbenchProbeRequestSchema.parse>) => Promise<void>;
   confirmReplaceOutput?: (window: BrowserWindow, canonicalPath: string) => Promise<boolean>;
@@ -31,10 +32,19 @@ export function registerExportPreparationIpcHandlers(
   ipc.handle(exportPreparationInvoke.queue, async (event, raw: unknown) => {
     const { queue, service } = dependencies;
     const contract = exportPreparationInvoke.queue;
-    assertChannelTrustedSender(event, dependencies.getMainWindow(), contract.channel);
+    const window = assertChannelTrustedSender(event, dependencies.getMainWindow(), contract.channel);
     const action = contract.request.parse(raw);
     if (!queue) return contract.response.parse({ ok: false, problem: 'QUEUE_UNAVAILABLE' });
     try {
+      if (action.kind === 'derive') {
+        const { sourceJobId, target } = action;
+        const source = await queue.command({ kind: 'status', jobId: sourceJobId });
+        if (!('state' in source) || source.state !== 'completed' || !source.media) throw new QueueCommandError('MASTER_REQUIRED');
+        const outputPath = target.kind === 'audit' ? undefined : await dependencies.chooseSideOutput?.(window, source.outputPath, target);
+        if (!outputPath && target.kind !== 'audit') return contract.response.parse({ ok: false, problem: 'CANCELLED' });
+        const data = await queue.derive({ jobId: randomUUID(), sourceJobId, target, outputPath });
+        return contract.response.parse({ ok: true, data });
+      }
       if (action.kind === 'accept') {
         const { snapshotId } = action;
         const input = await service.acquireCandidateForExport(snapshotId);
