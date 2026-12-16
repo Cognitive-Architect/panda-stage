@@ -1,3 +1,8 @@
+import { resolveCharacterSemanticBoneSlots, resolveCharacterSemanticPartSlots } from '../character-semantic-slots';
+import { planUniversalMotionRetarget } from './UniversalMotionService';
+import { CharacterUniversalMotionMappingSchema, type CharacterUniversalMotionMapping } from '../models/universalMotion';
+import { LayeredCharacterActionSchema } from '../models/character';
+import type { CharacterReplacementMappingOverrides } from '../models/characterSkin';
 import { sameAnimationTarget } from '../models/animationCore';
 import {
   CharacterSkinEventSchema,
@@ -12,6 +17,7 @@ import {
   type CharacterSkinEvent,
   type CharacterStructureMapping,
   type Layer,
+  type LayeredCharacterAction,
   type Project,
   type Shot,
 } from '../models';
@@ -375,6 +381,16 @@ export function suggestStructuralMapping(
     }
   }
 
+  const sourcePartSlots = resolveCharacterSemanticPartSlots(source);
+  const targetPartSlots = [...resolveCharacterSemanticPartSlots(target).values()];
+  for (const { partId, slot } of sourcePartSlots.values()) {
+    if (partMap[partId] || [...sourcePartSlots.values()].filter(entry => entry.slot === slot).length !== 1) continue;
+    const choices = targetPartSlots.filter(entry => entry.slot === slot);
+    if (choices.length !== 1 || usedTargetParts.has(choices[0]!.partId)) continue;
+    partMap[partId] = choices[0]!.partId;
+    usedTargetParts.add(choices[0]!.partId);
+  }
+
   // Bone mapping: exact boneId first, then unique normalized bone name
   const boneMap: Record<string, string> = {};
   const usedTargetBones = new Set<string>();
@@ -386,15 +402,24 @@ export function suggestStructuralMapping(
       usedTargetBones.add(srcBone.id);
     }
   }
+  const sourceBoneSlots = resolveCharacterSemanticBoneSlots(source);
+  const targetBoneSlots = [...resolveCharacterSemanticBoneSlots(target).values()];
+  for (const { boneId, slot } of sourceBoneSlots.values()) {
+    if (boneMap[boneId] || [...sourceBoneSlots.values()].filter(entry => entry.slot === slot).length !== 1) continue;
+    const choices = targetBoneSlots.filter(entry => entry.slot === slot);
+    if (choices.length !== 1 || usedTargetBones.has(choices[0]!.boneId)) continue;
+    boneMap[boneId] = choices[0]!.boneId;
+    usedTargetBones.add(choices[0]!.boneId);
+  }
   const norm = (s: string | undefined) => (s ?? '').trim().normalize('NFKC').toLowerCase();
   for (const srcBone of source.bones ?? []) {
     if (boneMap[srcBone.id]) continue;
     const srcName = norm(srcBone.name);
-    if (!srcName) continue;
-    const matches = targetBones.filter(
-      (b) => !usedTargetBones.has(b.id) && norm(b.name) === srcName,
-    );
-    if (matches.length === 1) {
+    if (!srcName || (source.bones ?? []).filter(bone => norm(bone.name) === srcName).length > 1) continue;
+    const slot = sourceBoneSlots.get(srcBone.id)?.slot;
+    if (slot && targetBoneSlots.filter(entry => entry.slot === slot).length > 1) continue;
+    const matches = targetBones.filter(bone => norm(bone.name) === srcName);
+    if (matches.length === 1 && !usedTargetBones.has(matches[0]!.id)) {
       boneMap[srcBone.id] = matches[0]!.id;
       usedTargetBones.add(matches[0]!.id);
     }
@@ -440,6 +465,7 @@ export function suggestStructuralMapping(
 export function classifyCharacterCompatibility(
   source: Character,
   target: Character,
+  mappingUsed?: CharacterStructureMapping,
 ): CharacterCompatibilityReport {
   if (source.mode !== target.mode) {
     return {
@@ -462,8 +488,7 @@ export function classifyCharacterCompatibility(
     };
   }
 
-  const saved = target.structureMappings?.find((m) => m.sourceCharacterId === source.id);
-  const mapping = saved ?? suggestStructuralMapping(source, target);
+  const mapping = mappingUsed ?? replacementStructureMapping(source, target);
   const unmatchedPartIds = source.parts
     .map((p) => p.partId)
     .filter((id) => !mapping.partMap[id]);
@@ -549,6 +574,79 @@ export function validateStructureMapping(
     staleSourceBoneIds,
     staleTargetBoneIds,
   };
+}
+
+function replacementStructureMapping(
+  source: AdaptivePartsCharacter, target: AdaptivePartsCharacter, overrides?: CharacterReplacementMappingOverrides,
+): CharacterStructureMapping {
+  const suggested = suggestStructuralMapping(source, target);
+  const saved = target.structureMappings?.find(item => item.sourceCharacterId === source.id);
+  function merge(automatic: Record<string, string>, previous: Readonly<Record<string, string>> | undefined,
+    manual: Readonly<Record<string, string | null>> | undefined, skipped: readonly string[] | undefined,
+    sourceIds: Set<string>, targetIds: Set<string>) {
+    const available = new Set(targetIds);
+    const assigned: Record<string, string> = {};
+    const muted = new Set((skipped ?? []).filter(id => sourceIds.has(id)));
+    for (const [sourceId, targetId] of Object.entries(manual ?? {})) {
+      if (!sourceIds.has(sourceId) || (targetId !== null && !available.has(targetId))) {
+        throw new Error('对应关系已失效或同一个目标被重复选择。请更新预览后重试。');
+      }
+      if (targetId === null) muted.add(sourceId);
+      else { muted.delete(sourceId); assigned[sourceId] = targetId; available.delete(targetId); }
+    }
+    for (const layer of [previous ?? {}, automatic]) {
+      for (const [sourceId, targetId] of Object.entries(layer)) {
+        if (!sourceIds.has(sourceId) || !available.has(targetId) || muted.has(sourceId) || assigned[sourceId]) continue;
+        assigned[sourceId] = targetId;
+        available.delete(targetId);
+      }
+    }
+    return { matched: assigned, skipped: [...muted] };
+  }
+  const partResult = merge(suggested.partMap, saved?.partMap, overrides?.partMap, saved?.skippedPartIds,
+    new Set(source.parts.map(row => row.partId)), new Set(target.parts.map(row => row.partId)));
+  const boneResult = merge(suggested.boneMap, saved?.boneMap, overrides?.boneMap, saved?.skippedBoneIds,
+    new Set(source.bones?.map(row => row.id)), new Set(target.bones?.map(row => row.id)));
+  const partMap = partResult.matched, boneMap = boneResult.matched;
+  const restRotationOffsets: Record<string, number> = {};
+  for (const [a, b] of Object.entries(boneMap)) {
+    const src = source.bones?.find(bone => bone.id === a);
+    const dst = target.bones?.find(bone => bone.id === b);
+    if (src && dst && src.restLocal.rotationDeg !== dst.restLocal.rotationDeg) restRotationOffsets[b] = dst.restLocal.rotationDeg - src.restLocal.rotationDeg;
+  }
+  return CharacterStructureMappingSchema.parse({ ...suggested, partMap, boneMap, restRotationOffsets,
+    ...(partResult.skipped.length ? { skippedPartIds: partResult.skipped } : {}),
+    ...(boneResult.skipped.length ? { skippedBoneIds: boneResult.skipped } : {}),
+    scaleRatio: saved?.scaleRatio ?? suggested.scaleRatio });
+}
+
+export function previewCharacterDefinitionReplacement(source: Character, target: Character,
+  overrides?: CharacterReplacementMappingOverrides) {
+  const mapping = source.mode === 'adaptive-parts' && target.mode === 'adaptive-parts'
+    ? replacementStructureMapping(source, target, overrides) : undefined;
+  const report = classifyCharacterCompatibility(source, target, mapping);
+  const rows = <T extends { id: string; name: string; slot?: string }>(from: T[], to: T[], matched: Readonly<Record<string, string>>) =>
+    from.map(row => {
+      const chosen = matched[row.id];
+      const semanticCandidates = to.filter(item => row.slot && item.slot === row.slot);
+      const candidates = semanticCandidates.length ? semanticCandidates : to.filter(item => item.name.trim().toLowerCase() === row.name.trim().toLowerCase());
+      return { sourceId: row.id, sourceName: row.name, targetId: chosen ?? null,
+        status: chosen ? 'matched' as const : candidates.length > 1 ? 'ambiguous' as const : 'missing' as const, candidates };
+    });
+  const parts = (character: Character) => {
+    if (character.mode !== 'adaptive-parts') return [];
+    const slots = resolveCharacterSemanticPartSlots(character);
+    return character.parts.map((item, index) => ({ id: item.partId, name: item.displayName ?? `部件 ${index + 1}`, slot: slots.get(item.partId)?.slot }));
+  };
+  const bones = (character: Character) => {
+    if (character.mode !== 'adaptive-parts') return [];
+    const slots = resolveCharacterSemanticBoneSlots(character);
+    return (character.bones ?? []).map(item => ({ id: item.id, name: item.name ?? '未命名骨骼', slot: slots.get(item.id)?.slot }));
+  };
+  const targetParts = parts(target), targetBones = bones(target);
+  return { ...report, mapping, targetParts, targetBones,
+    parts: rows(parts(source), targetParts, report.matchedPartIds),
+    bones: rows(bones(source), targetBones, report.matchedBoneIds) };
 }
 
 function retargetTrackKeys(track: AnimationTrack, mapping: CharacterStructureMapping, targetBoneId?: string, endMs = Infinity) {
@@ -724,6 +822,7 @@ export interface ReplaceCharacterDefinitionInput {
   /** Explicit opt-in: migrate shot dialogues whose speakerLayerId === layerId to targetCharacterId (never silent!). */
   readonly migrateDialogues?: boolean;
   readonly mappingOverride?: Partial<CharacterStructureMapping>;
+  readonly targetOverrides?: CharacterReplacementMappingOverrides;
 }
 
 export interface ReplaceCharacterDefinitionResult {
@@ -758,22 +857,27 @@ export function replaceCharacterDefinitionInPlace(
   const targetChar = project.characters.find((c) => c.id === input.targetCharacterId);
   if (!sourceChar || !targetChar) throw new Error('源角色或目标角色定义不存在。');
 
-  const compatibility = classifyCharacterCompatibility(sourceChar, targetChar);
+  const replacement = previewCharacterDefinitionReplacement(sourceChar, targetChar, input.targetOverrides);
+  const compatibility = replacement;
   const migratedTracks = [];
   const incompatibleTracks = [];
 
   const partMap: Record<string, string> = {};
   const boneMap: Record<string, string> = {};
   const ctrlMap = new Map<string, string>();
+  let replacementMapping = replacement.mapping;
 
   if (sourceChar.mode === 'adaptive-parts' && targetChar.mode === 'adaptive-parts') {
     const mapping = CharacterStructureMappingSchema.parse({
-      ...suggestStructuralMapping(sourceChar, targetChar),
+      ...replacement.mapping,
       ...(input.mappingOverride ?? {}),
       sourceCharacterId: sourceChar.id,
       sourceStructureSignature: computeCharacterStructureSignature(sourceChar),
       targetStructureSignature: computeCharacterStructureSignature(targetChar),
     });
+    replacementMapping = mapping;
+    const validity = validateStructureMapping(sourceChar, targetChar, mapping);
+    if (!validity.valid) throw new Error('角色对应关系已发生变化，请刷新预览。');
     Object.assign(partMap, mapping.partMap);
     Object.assign(boneMap, mapping.boneMap);
 
@@ -924,12 +1028,48 @@ export function replaceCharacterDefinitionInPlace(
   const srcActions = sourceChar.mode === 'adaptive-parts' ? (sourceChar.actions ?? []) : [];
   const dstActions = targetChar.mode === 'adaptive-parts' ? (targetChar.actions ?? []) : [];
   const srcActionById = new Map(srcActions.map((a) => [a.id, a]));
+  const generatedActions: LayeredCharacterAction[] = [];
+  const generatedMappings: CharacterUniversalMotionMapping[] = [];
+  const generatedByMotion = new Map<string, string>();
   const resolveActionId = (srcActionId: string): string | null => {
-    const byId = dstActions.find((a) => a.id === srcActionId);
+    const byId = dstActions.find(a => a.id === srcActionId && (!('kind' in a) || !a.instanceScope));
     if (byId) return byId.id;
-    const srcName = srcActionById.get(srcActionId)?.name.trim().toLowerCase();
-    if (!srcName) return null;
-    return dstActions.find((a) => a.name.trim().toLowerCase() === srcName)?.id ?? null;
+    const source = srcActionById.get(srcActionId);
+    const sourceMotion = sourceChar.mode === 'adaptive-parts' && source && 'kind' in source && !source.instanceScope
+      ? sourceChar.universalMotionMappings?.find(item => item.generatedActionId === source.id) : undefined;
+    if (sourceMotion && targetChar.mode === 'adaptive-parts' && targetChar.bones?.length) {
+      const matching = targetChar.universalMotionMappings?.find(item => item.universalMotionId === sourceMotion.universalMotionId);
+      const existing = matching && dstActions.find(a => a.id === matching.generatedActionId && 'kind' in a && !a.instanceScope);
+      if (existing && !Object.keys(input.targetOverrides?.boneMap ?? {}).length) return existing.id;
+      const generated = generatedByMotion.get(sourceMotion.universalMotionId);
+      if (generated) return generated;
+      if (dstActions.length + generatedActions.length >= 64) return null;
+      const sourceRules = new Map(sourceMotion.rules.map(rule => [rule.sourceSlot, rule]));
+      let plan: ReturnType<typeof planUniversalMotionRetarget>;
+      try {
+        const rules = [...sourceRules.values()].map(rule =>
+          ({ ...rule, targetBoneId: rule.targetBoneId ? boneMap[rule.targetBoneId] : undefined }));
+        plan = planUniversalMotionRetarget(project, sourceMotion.universalMotionId, targetChar.id,
+          { rules, rootMotionMode: sourceMotion.rootMotionMode, allowExaggeration: sourceMotion.allowExaggeration });
+      } catch { return null; }
+      if (!plan.boneTracks.length || plan.translationBakeSlots.length) return null;
+      const names = new Set([...dstActions, ...generatedActions].map(item => item.name.toLowerCase()));
+      const baseName = plan.universalMotionName.slice(0, 52);
+      let name = baseName;
+      for (let i = 2; names.has(name.toLowerCase()); i += 1) name = `${baseName} (${i})`;
+      const action = LayeredCharacterActionSchema.parse({
+        id: crypto.randomUUID(), name, kind: 'layered', tracks: [], boneTracks: plan.boneTracks,
+      });
+      generatedActions.push(action);
+      generatedMappings.push(CharacterUniversalMotionMappingSchema.parse({ ...sourceMotion, generatedActionId: action.id, rules: plan.rules }));
+      generatedByMotion.set(sourceMotion.universalMotionId, action.id);
+      return action.id;
+    }
+    const srcName = source?.name.trim().toLowerCase();
+    if (!srcName || source && 'kind' in source && source.instanceScope) return null;
+    const named = dstActions.filter(a => a.name.trim().toLowerCase() === srcName &&
+      ('kind' in a) === Boolean(source && 'kind' in source) && (!('kind' in a) || !a.instanceScope));
+    return named.length === 1 ? named[0]!.id : null;
   };
 
   const srcSkins = sourceChar.mode !== 'composite' ? (sourceChar.skins ?? []) : [];
@@ -959,7 +1099,10 @@ export function replaceCharacterDefinitionInPlace(
       else parkedExpressionEvents.push(ev);
     } else if (ev.type === 'character-action') {
       const mapped = resolveActionId(ev.actionId);
-      if (mapped) nextEvents.push({ ...ev, actionId: mapped });
+      if (mapped) nextEvents.push({ ...ev, actionId: mapped, ...(ev.mask ? { mask: { ...ev.mask,
+        ...(ev.mask.boneIds ? { boneIds: ev.mask.boneIds.flatMap(id => boneMap[id] ? [boneMap[id]!] : []) } : {}),
+        ...(ev.mask.partIds ? { partIds: ev.mask.partIds.flatMap(id => partMap[id] ? [partMap[id]!] : []) } : {}),
+      } } : {}) });
       else parkedActionAndAttachEvents.push(ev);
     } else if (ev.type === 'character-part-attachment') {
       const mappedPart = partMap[ev.partId];
@@ -1158,9 +1301,22 @@ export function replaceCharacterDefinitionInPlace(
     dialogues: nextDialogues,
   };
 
+  const nextCharacters = project.characters.map(character => {
+    if (character.id !== targetChar.id || character.mode !== 'adaptive-parts') return character;
+    const mappings = character.structureMappings?.filter(item => item.sourceCharacterId !== sourceChar.id) ?? [];
+    return { ...character,
+      ...(generatedActions.length ? { actions: [...(character.actions ?? []), ...generatedActions] } : {}),
+      ...(generatedMappings.length ? { universalMotionMappings: [
+        ...(character.universalMotionMappings ?? []).filter(item => !generatedByMotion.has(item.universalMotionId)),
+        ...generatedMappings,
+      ] } : {}),
+      ...(replacementMapping && input.targetOverrides ? { structureMappings: [...mappings, replacementMapping] } : {}),
+    };
+  });
   return {
     project: ProjectSchema.parse({
       ...project,
+      characters: nextCharacters,
       shots: project.shots.map((s) => (s.id === shot.id ? nextShot : s)),
       updatedAt: now().toISOString(),
     }),

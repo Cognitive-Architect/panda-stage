@@ -52,11 +52,19 @@ export const CharacterStructureMappingSchema = z.strictObject({
   sourceCharacterId: IdSchema,
   partMap: z.record(IdSchema, IdSchema).default({}),
   boneMap: z.record(IdSchema, IdSchema).default({}),
+  skippedPartIds: z.array(IdSchema).optional(),
+  skippedBoneIds: z.array(IdSchema).optional(),
   controllerMap: z.record(IdSchema, IdSchema).default({}),
   scaleRatio: FiniteNumberSchema.positive().default(1),
   restRotationOffsets: z.record(IdSchema, FiniteNumberSchema).default({}),
   sourceStructureSignature: z.string().min(1).max(2000),
   targetStructureSignature: z.string().min(1).max(2000),
 });
+
+export const CharacterReplacementMappingOverridesSchema = z.strictObject({
+  partMap: z.record(IdSchema, IdSchema.nullable()).optional(),
+  boneMap: z.record(IdSchema, IdSchema.nullable()).optional(),
+});
+export type CharacterReplacementMappingOverrides = z.infer<typeof CharacterReplacementMappingOverridesSchema>;
 
 export type CharacterStructureMapping = z.infer<typeof CharacterStructureMappingSchema>;

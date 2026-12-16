@@ -329,6 +329,7 @@ For visual reads listed in `capabilities.cliImageOutput`, put `--image-dir <exis
 - 跨工程 character-action 用 actionTarget 指定 characterId 和 partMap，逐一匹配独立身体部件，烘焙动画用空映射。核对 resource.preview 的 actionPlans 和问题，再读 resource.apply 的 importedActions 与 continuation。私有副本留在原图层。
 - 矢量蒙皮定义查 character 的 vector-skins，镜头实例查 `vector-skin-status`，传 shotId、layerId 和帧格上的 timeMs，核对 requiresAnimationClip、status.deformed 和 fallback。
 - 私有动作源键可指定一个 partId 或 boneId，按需带 loopIndex（从 0 起算）；key.copy 的 fromSourceTimeMs 和目标 sourceTimeMs 都是动作源时间，已有键默认保留。action.edit 的 blend 可独立设置 fadeInMs / fadeOutMs 及对应 fadeInCurve / fadeOutCurve（interpolation，可选 curve）。淡入淡出共同限制设定的 weight；移动动作段保留这些设置。
+- 整镜换演员先用 `query character-swap` 读取已匹配、缺失及歧义的骨骼和部件；`c02.skin` 的 replace-character 可带 `targetOverrides.partMap` 和 `targetOverrides.boneMap`（源 ID → 目标 ID，null 先保留不迁移）。两类手工配对独立保存。可安全重定位的通用动作保持可编辑；未能原样迁移的内容留在该图层的待恢复记录中。
 - 运动预设先用 `motion-preset.plan` 核对目标图层的实际键、结束与还原时间，冲突时改选空闲时段，同修订调用 motion-preset.apply。
 - 用 layer-tracks 和 track-keys 取得镜头内分件、骨骼或节点的精确地址。`layer.keyframe` 的 easing 可传 trackTarget 编辑该属性的后续贝塞尔曲线或预设，省略时针对图层根。
 - 独立音乐和音效用 `audio.edit` 的 rename、reset-trim。audio.batch.plan/apply 支持分项 rename、move，检查 clampedCount 后再决定是否允许截限。

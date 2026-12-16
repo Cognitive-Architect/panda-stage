@@ -1,3 +1,4 @@
+import { previewCharacterDefinitionReplacement } from '../../domain/services/CharacterSkinAndMigrationService';
 import { shotApproval } from '../../domain/services/ShotFinalService';
 import { listShotTakes } from '../../domain/services/ShotTakeService';
 import { DialogueService } from '../../domain/services/DialogueService';
@@ -515,6 +516,15 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
       const references = scanAssetReferences(project, target.assetId);
       return ok({ assetId: target.assetId, referenced: references.length > 0, referenceCount: references.length,
         ...projectPage(references, target, ref => `${ref.kind} ${ref.label} ${ref.path}`, ref => ref) });
+    }
+    case 'character-swap': {
+      const shot = project.shots.find(row => row.id === target.shotId);
+      const layer = shot?.layers.find(row => row.id === target.layerId);
+      const sourceId = layer?.source.kind === 'character' ? layer.source.characterId : undefined;
+      const source = project.characters.find(row => row.id === sourceId);
+      const next = project.characters.find(row => row.id === target.targetCharacterId);
+      if (!source || !next) throw new Error('Choose a Character Layer and a replacement Character.');
+      return ok(previewCharacterDefinitionReplacement(source, next, target.targetOverrides));
     }
     case 'character-references': {
       if (!project.characters.some(({ id }) => id === target.characterId)) {

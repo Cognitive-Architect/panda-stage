@@ -1,3 +1,4 @@
+import { CharacterReplacementMappingOverridesSchema } from '../domain/models/characterSkin';
 import { DirectorUnitRevisionSchema } from './desktop-automation-revision-api';
 import { ExportCacheActionSchema } from './export-cache';
 import { DerivativeSchema } from './export-review';
@@ -224,6 +225,8 @@ const QueryTargetSchema = z.discriminatedUnion('kind', [
     section: z.enum(['expressions', 'parts', 'assembly', 'bones', 'actions', 'mouth', 'body-poses', 'arm-chains', 'vector-skins', 'bitmap-skins']).optional(), ...QueryPage }),
   z.strictObject({ kind: z.literal('universal-motions'), ...QueryPage }),
   z.strictObject({ kind: z.literal('bitmap-skin-status'), shotId: z.uuid(), layerId: z.uuid(), timeMs: TimeMsSchema }),
+  z.strictObject({ kind: z.literal('character-swap'), shotId: z.uuid(), layerId: z.uuid(), targetCharacterId: z.uuid(),
+    targetOverrides: CharacterReplacementMappingOverridesSchema.optional() }),
   z.strictObject({ kind: z.literal('character-references'), characterId: z.uuid(), ...QueryPage }),
   z.strictObject({ kind: z.literal('dialogues'), shotId: z.uuid(), ...QueryPage, ...QueryWindow }),
   z.strictObject({ kind: z.literal('audio-clips'), shotId: z.uuid(), ...QueryPage, ...QueryWindow }),

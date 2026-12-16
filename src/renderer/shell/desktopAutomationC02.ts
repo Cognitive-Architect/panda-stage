@@ -383,6 +383,7 @@ export function applyDesktopC02Command(
       layerId: op.layerId,
       targetCharacterId: op.targetCharacterId,
       migrateDialogues: op.migrateDialogues,
+      targetOverrides: op.targetOverrides,
     });
     return {
       project: res.project,

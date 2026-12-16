@@ -1,7 +1,8 @@
 import { useState } from 'react';
 import {
   assignCharacterSkinToTargets,
-  classifyCharacterCompatibility,
+  computeCharacterStructureSignature,
+  previewCharacterDefinitionReplacement,
   replaceCharacterDefinitionInPlace,
   restoreParkedRigDataOnCharacter,
   setCharacterDefaultSkin,
@@ -13,6 +14,7 @@ import {
   type Project,
   type Shot,
 } from '../../../domain';
+import type { CharacterReplacementMappingOverrides } from '../../../domain/models/characterSkin';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { Button } from '../../ui';
 
@@ -38,6 +40,7 @@ export function CharacterSkinInspectorSection({
 }: CharacterSkinInspectorSectionProps): React.JSX.Element | null {
   const [selectedSwapTargetId, setSelectedSwapTargetId] = useState('');
   const [skinName, setSkinName] = useState('');
+  const [swapDraft, setSwapDraft] = useState<{ scope: string; overrides: CharacterReplacementMappingOverrides }>();
   const [status, setStatus] = useState('');
 
   const layer = layerId ? shot.layers.find((candidate) => candidate.id === layerId) : undefined;
@@ -54,7 +57,11 @@ export function CharacterSkinInspectorSection({
     ? selectedSwapTargetId
     : (otherCharacters[0]?.id ?? '');
   const swapTarget = otherCharacters.find((c) => c.id === effectiveSwapTargetId);
-  const compatibility = swapTarget ? classifyCharacterCompatibility(character, swapTarget) : null;
+  const scope = JSON.stringify([project.id, shot.id, layer.id, character.id, swapTarget?.id,
+    character.mode === 'adaptive-parts' ? computeCharacterStructureSignature(character) : character.mode,
+    swapTarget?.mode === 'adaptive-parts' ? computeCharacterStructureSignature(swapTarget) : swapTarget?.mode]);
+  const targetOverrides = swapDraft?.scope === scope ? swapDraft.overrides : undefined;
+  const compatibility = swapTarget ? previewCharacterDefinitionReplacement(character, swapTarget, targetOverrides) : null;
   const hasParked = Boolean(layer.parkedRigPerformance || layer.parkedRigBacklog?.length);
   const activeSkinId =
     typeof layer.characterAppearance?.skinId === 'string' ? layer.characterAppearance.skinId : '';
@@ -215,6 +222,35 @@ export function CharacterSkinInspectorSection({
               兼容性：{compatibility.grade}
             </span>
           ) : null}
+          {compatibility && (compatibility.parts.length > 0 || compatibility.bones.length > 0) && <details>
+            <summary>查看并调整对应部位</summary>
+            {([
+              ['partMap', '部件', compatibility.parts, compatibility.targetParts],
+              ['boneMap', '骨骼', compatibility.bones, compatibility.targetBones],
+            ] as const).map(([key, label, rows, choices]) => rows.length > 0 && <div key={key}>
+              <strong>{label}</strong>
+              {rows.map(row => {
+                const mappedToOthers = new Set(rows.filter(other => other.sourceId !== row.sourceId).map(other => other.targetId));
+                const manual = targetOverrides?.[key]?.[row.sourceId];
+                return <label key={row.sourceId}>{row.sourceName}
+                  <select aria-label={`${label}对应：${row.sourceName}`} disabled={locked}
+                    value={manual === null ? 'skip' : manual ?? 'auto'} onChange={event => {
+                      const value = event.currentTarget.value;
+                      const next = { ...targetOverrides?.[key] };
+                      if (value === 'auto') delete next[row.sourceId];
+                      else next[row.sourceId] = value === 'skip' ? null : value;
+                      setSwapDraft({ scope, overrides: { ...targetOverrides, [key]: next } });
+                    }}>
+                    <option value="auto">{row.status === 'matched' ? `已匹配：${choices.find(item => item.id === row.targetId)?.name}`
+                      : row.status === 'ambiguous' ? '有多个候选，请选择' : '未匹配'}</option>
+                    <option value="skip">保留原轨，不迁移</option>
+                    {choices.filter(item => !mappedToOthers.has(item.id) || item.id === manual).map(item =>
+                      <option key={item.id} value={item.id}>{item.name}{item.slot ? `（${item.slot}）` : ''}</option>)}
+                  </select>
+                </label>;
+              })}
+            </div>)}
+          </details>}
           <Button
             type="button"
             variant="secondary"
@@ -226,6 +262,7 @@ export function CharacterSkinInspectorSection({
                   shotId: shot.id,
                   layerId: layer.id,
                   targetCharacterId: effectiveSwapTargetId,
+                  targetOverrides,
                 });
                 return {
                   project: res.project,

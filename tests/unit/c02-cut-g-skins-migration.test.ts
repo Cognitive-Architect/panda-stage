@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import {
   ProjectSchema,
   assignCharacterSkinToTargets,
+  applyUniversalMotionRetarget,
+  previewCharacterDefinitionReplacement,
   classifyCharacterCompatibility,
   createCharacterPartAnimationClip,
   evaluateShotAtTime,
@@ -16,6 +18,10 @@ import {
   validateStructureMapping,
 } from '../../src/domain';
 import { buildBoneFixture, withBones } from '../helpers/boneTreeFixtures';
+
+import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
+import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
+import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 
 const SKIN_SUMMER_ID = '00000000-0000-4000-8000-000000000g01'.replace('g', 'a');
 const SKIN_WINTER_ID = '00000000-0000-4000-8000-000000000a02';
@@ -199,6 +205,75 @@ describe('C02 Cut G: Skins, Timeline Skin Switch, In-Place Character Swap & Moti
     project = setCharacterDefaultSkin(project, charAId, null);
     const explicitLayer = project.shots[0]!.layers.find((l) => l.id === layerAId)!;
     expect(explicitLayer.characterAppearance?.skinId).toBe(SKIN_WINTER_ID);
+  });
+
+  it('previews ambiguity, replaces a placed actor with an editable universal action, and keeps both maps after reopening', () => {
+    const { project, shotId, charAId, charBId, layerAId, layerBId, partA0 } = buildCutGProject();
+    const alternateArm = '00000000-0000-4000-8000-000000000a24';
+    const motionId = '00000000-0000-4000-8000-000000000a25';
+    const left = project.characters.find(item => item.id === charAId)!;
+    const right = project.characters.find(item => item.id === charBId)!;
+    if (left.mode !== 'adaptive-parts' || right.mode !== 'adaptive-parts') throw new Error('Missing actors');
+    const [arm, tail] = left.bones!;
+    const [targetArm] = right.bones!;
+    const authored = ProjectSchema.parse({ ...project, characters: project.characters.map(item =>
+      item.id === charAId ? { ...left, bones: [
+        { ...arm, semanticSlot: 'upperArm.R', length: 40 },
+        { ...tail, semanticSlot: 'tail', length: 30 },
+      ] } : item.id === charBId ? { ...right, bones: [
+        { ...targetArm, semanticSlot: 'upperArm.R', length: 20 },
+        { ...targetArm, id: alternateArm, parentBoneId: targetArm!.id, inheritRotation: false, semanticSlot: 'upperArm.R', length: 20 },
+      ] } : item), universalMotions: [{
+        id: motionId, name: '递件', category: 'custom', durationMs: 1000,
+        referenceSkeleton: [
+          { slot: 'upperArm.R', parentSlot: null, length: 40, restLocal: { x: 0, y: 0, rotationDeg: 10 } },
+          { slot: 'tail', parentSlot: 'upperArm.R', length: 30, restLocal: { x: 0, y: 0, rotationDeg: 0 } },
+        ], rootMotion: { hasTranslation: false, defaultMode: 'preserve' },
+        channels: [
+          { slot: 'upperArm.R', property: 'transform.offsetX', keys: [
+            { timeMs: 0, value: 0, interpolationToNext: 'step' }, { timeMs: 1000, value: 10, interpolationToNext: 'linear' }] },
+          { slot: 'upperArm.R', property: 'transform.offsetY', keys: [
+            { timeMs: 0, value: 0, interpolationToNext: 'linear' }, { timeMs: 1000, value: 10, interpolationToNext: 'linear' }] },
+          { slot: 'tail', property: 'transform.rotationDeg', keys: [
+            { timeMs: 0, value: 0, interpolationToNext: 'linear' }, { timeMs: 1000, value: 25, interpolationToNext: 'linear' }] },
+        ],
+      }] });
+    const placed = applyUniversalMotionRetarget(authored, motionId, { shotId, layerId: layerAId, startMs: 0, endMs: 1500 });
+    const sessionId = '00000000-0000-4000-8000-000000000a26';
+    const requestId = '00000000-0000-4000-8000-000000000a27';
+    const run = (command: unknown) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+      requestId, sessionId, appVersion: '0.1.0', deadlineMs: Date.now() + 5000, command,
+    }), () => false);
+    editorProjectStore.open('D:/manual-actor-swap', placed.project);
+    try {
+      const current = run({ name: 'state' });
+      if (!current.ok) throw new Error(current.message);
+      expect(run({ name: 'query', target: { kind: 'character-swap', shotId, layerId: layerAId, targetCharacterId: charBId } }))
+        .toMatchObject({ ok: true, data: { bones: expect.arrayContaining([
+          expect.objectContaining({ sourceId: BONE_A_ARM, status: 'ambiguous', targetId: null }),
+          expect.objectContaining({ sourceId: BONE_A_TAIL, status: 'missing' }),
+        ]) } });
+      const targets = { boneMap: { [BONE_A_ARM]: alternateArm }, partMap: { [partA0.partId]: PART_B_BODY } };
+      expect(run({ name: 'c02.skin', session: current.data.session, expectedRevision: editorProjectStore.getSnapshot()!.revision,
+        operation: { kind: 'replace-character', shotId, layerId: layerAId, targetCharacterId: charBId, targetOverrides: targets },
+      })).toMatchObject({ ok: true });
+      const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(editorProjectStore.getSnapshot()!.project)));
+      const live = reopened.shots[0]!;
+      expect(live.layers.find(layer => layer.id === layerAId)?.source).toMatchObject({ characterId: charBId });
+      expect(live.layers.find(layer => layer.id === layerBId)).toEqual(placed.project.shots[0]!.layers.find(layer => layer.id === layerBId));
+      const source = reopened.characters.find(item => item.id === charAId)!;
+      const destination = reopened.characters.find(item => item.id === charBId)!;
+      const preview = previewCharacterDefinitionReplacement(source, destination);
+      expect(preview.matchedBoneIds[BONE_A_ARM]).toBe(alternateArm);
+      expect(preview.matchedPartIds[partA0.partId]).toBe(PART_B_BODY);
+      const event = live.timelineEvents.find(item => item.id === placed.eventId)!;
+      if (event.type !== 'character-action') throw new Error('Missing re-targeted action');
+      expect(event.actionId).not.toBe(placed.actionId);
+      expect(destination).toMatchObject({ universalMotionMappings: [{ universalMotionId: motionId, generatedActionId: event.actionId }] });
+      const pose = evaluateShotAtTime(live, 500, reopened).layers.find(item => item.id === layerAId)?.characterBonePose;
+      expect(pose?.find(item => item.boneId === alternateArm)?.values).toMatchObject({ offsetX: 0, offsetY: 2.5 });
+      expect(pose?.find(item => item.boneId === BONE_B_ARM)?.values).toMatchObject({ offsetX: 0, offsetY: 0 });
+    } finally { editorProjectStore.clear(); }
   });
 
   it('U17/Q71/Q72/Q74: replaces Character definition in-place preserving layerId, migrating compatible tracks & parking incompatible tracks', () => {
