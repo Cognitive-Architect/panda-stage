@@ -1,3 +1,4 @@
+import type { CompositionAudioOccurrence } from '../../domain/composition-audio-occurrences';
 import { resolveCompositionAudioClips } from '../../domain/composition-playback';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { audioClipGain, audioClipSourceTimeMs, isAudioClipActiveAtTime } from '../../domain';
@@ -10,7 +11,7 @@ import {
 } from '../../shared/asset-preview-audio-api';
 
 export interface ProductPreviewAudioSelection {
-  clip: AudioClip;
+  clip: CompositionAudioOccurrence;
   asset: AudioAsset;
   dialogue?: Dialogue;
 }
@@ -24,7 +25,7 @@ export interface EditorAudioClipSamples {
   stop(): void;
 }
 
-function selectionFor(project: Project, clip: AudioClip): ProductPreviewAudioSelection | null {
+function selectionFor(project: Project, clip: CompositionAudioOccurrence): ProductPreviewAudioSelection | null {
   const asset = project.assets.find((candidate) => candidate.id === clip.assetId);
   if (!asset || asset.kind !== 'audio' || asset.durationMs === undefined || !asset.sha256 ||
       (asset.mimeType !== 'audio/mpeg' && asset.mimeType !== 'audio/wav')) return null;
@@ -49,13 +50,28 @@ export function resolveProductPreviewAudios(project: Project, shot: Shot, timeMs
   });
 }
 
-export function productPreviewSourceTimeMs(timeMs: number, clip: AudioClip, asset: AudioAsset): number {
-  return Math.min(asset.durationMs ?? 0, Math.max(0,
-    audioClipSourceTimeMs(clip, Number.isFinite(timeMs) ? timeMs : clip.startMs)));
+export function productPreviewSourceTimeMs(timeMs: number, clip: CompositionAudioOccurrence, asset: AudioAsset): number {
+  const resolved = Number.isFinite(timeMs) ? timeMs : clip.startMs;
+  const scaled = (resolved - clip.startMs) * (clip.playbackRate ?? 1);
+  const source = clip.reverse ? (clip.sourceEndMs ?? clip.offsetMs) - scaled
+    : clip.playbackRate ? clip.offsetMs + scaled : audioClipSourceTimeMs(clip, resolved);
+  return Math.min(asset.durationMs ?? 0, Math.max(0, source));
+}
+
+export function reversePreviewPcm(buffer: AudioBuffer, firstFrame: number, lastExclusiveFrame: number,
+  create: (channels: number, length: number, sampleRate: number) => AudioBuffer) {
+  const frames = lastExclusiveFrame - firstFrame;
+  const result = create(buffer.numberOfChannels, frames, buffer.sampleRate);
+  for (let channel = 0; channel < buffer.numberOfChannels; channel++) {
+    const input = buffer.getChannelData(channel), output = result.getChannelData(channel);
+    for (let i = 0; i < frames; i++) output[i] = input[lastExclusiveFrame - 1 - i] ?? 0;
+  }
+  return result;
 }
 
 export type ProductPreviewAudioContext = Pick<AudioContext,
-  'currentTime' | 'state' | 'sampleRate' | 'destination' | 'createBufferSource' | 'createGain' | 'decodeAudioData' | 'resume' | 'close'>;
+  'currentTime' | 'state' | 'sampleRate' | 'destination' | 'createBufferSource' | 'createGain' | 'decodeAudioData' | 'resume' | 'close'> &
+  Partial<Pick<AudioContext, 'createBuffer'>>;
 
 export interface ProductPreviewAudioTransportOptions {
   createContext?: () => ProductPreviewAudioContext;
@@ -129,6 +145,7 @@ interface PlannedVoice {
 }
 
 interface Voice extends PlannedVoice {
+  reversePcmBytes?: number;
   key: string;
   consumerId: string;
   state: 'waiting' | 'loading' | 'scheduled' | 'started' | 'ended' | 'failed';
@@ -775,16 +792,30 @@ export class ProductPreviewAudioTransport {
       const deltaMs = voice.clipStartMasterMs - position;
       const playbackRate = snapshot.playbackRate ?? 1;
       const scheduledAt = audioNow + Math.max(0, deltaMs) / (1_000 * playbackRate);
-      const sourceTimeMs = deltaMs > 0
-        ? voice.selection.clip.offsetMs
-        : productPreviewSourceTimeMs(shotLocalTime, voice.selection.clip, voice.selection.asset);
-      const offsetMs = Math.max(0, sourceTimeMs - record.sourceStartMs);
-      const activeFromMs = Math.max(shotLocalTime, voice.selection.clip.startMs);
+      const clip = voice.selection.clip;
+      const clipRate = clip.playbackRate ?? 1;
+      const activeFromMs = Math.max(shotLocalTime, clip.startMs);
+      let buffer = record.buffer;
+      let offsetMs: number;
+      if (clip.reverse) {
+        if (!context.createBuffer || clip.sourceEndMs === undefined) throw new Error('Reverse audio is unavailable.');
+        const first = Math.max(0, Math.round((clip.offsetMs - record.sourceStartMs) * buffer.sampleRate / 1000));
+        const last = Math.min(buffer.length, Math.round((clip.sourceEndMs - record.sourceStartMs) * buffer.sampleRate / 1000));
+        const reverseBytes = (last - first) * buffer.numberOfChannels * 4;
+        if (last <= first || this.estimatedWorkingSetBytes() + reverseBytes > PRODUCT_PREVIEW_AUDIO_WORKING_SET_BYTES)
+          throw new AudioWorkingSetCapacityError();
+        buffer = reversePreviewPcm(buffer, first, last, (channels, frames, rate) => context.createBuffer!(channels, frames, rate));
+        voice.reversePcmBytes = reverseBytes;
+        offsetMs = (activeFromMs - clip.startMs) * clipRate;
+      } else {
+        const sourceTimeMs = deltaMs > 0 ? clip.offsetMs : productPreviewSourceTimeMs(shotLocalTime, clip, voice.selection.asset);
+        offsetMs = Math.max(0, sourceTimeMs - record.sourceStartMs);
+      }
       const durationMs = Math.min(
-        voice.selection.clip.endMs - activeFromMs,
-        record.buffer.duration * 1_000 - offsetMs,
+        (clip.endMs - activeFromMs) * clipRate,
+        buffer.duration * 1_000 - offsetMs,
       );
-      if (durationMs <= 0) { voice.state = 'ended'; return; }
+      if (durationMs <= 0) { voice.reversePcmBytes = undefined; voice.state = 'ended'; return; }
 
       const source = context.createBufferSource();
       voice.source = source;
@@ -797,8 +828,8 @@ export class ProductPreviewAudioTransport {
         voice.waveSourceLeaseKey = record.waveSourceKey;
       }
       this.removeIdleRecord(record);
-      source.buffer = record.buffer;
-      if (playbackRate !== 1) source.playbackRate.value = playbackRate;
+      source.buffer = buffer;
+      if (playbackRate * clipRate !== 1) source.playbackRate.value = playbackRate * clipRate;
       gain.gain.value = audioClipGain(voice.selection.clip.volume) * (snapshot.volume ?? 1);
       source.connect(gain);
       gain.connect(context.destination);
@@ -814,9 +845,10 @@ export class ProductPreviewAudioTransport {
       voice.state = scheduledAt > audioNow ? 'scheduled' : 'started';
       this.startupWarning = false;
       this.publishWarning();
-    } catch {
+    } catch (error) {
       this.releaseVoice(voice, false);
       if (!this.isCurrentOwner(key, voice)) return;
+      voice.capacityFailed = error instanceof AudioWorkingSetCapacityError;
       voice.state = 'failed';
       this.publishWarning();
     }
@@ -1632,7 +1664,7 @@ export class ProductPreviewAudioTransport {
     input: ProjectAudioAssetContext,
   ): WaveProxyRange | null {
     const { asset, clip } = selection;
-    const durationMs = clip.endMs - clip.startMs;
+    const durationMs = clip.sourceEndMs === undefined ? clip.endMs - clip.startMs : clip.sourceEndMs - clip.offsetMs;
     const sourceStartMs = clip.offsetMs;
     if (asset.mimeType !== 'audio/wav' ||
         (asset.durationMs ?? 0) < PRODUCT_PREVIEW_AUDIO_WAV_PROXY_MIN_SOURCE_MS ||
@@ -1689,7 +1721,8 @@ export class ProductPreviewAudioTransport {
 
   private estimatedWorkingSetBytes(): number {
     return this.retainedPcmBytes() + this.decodeReservationsBytes() + this.inFlightSourceReadBytes() +
-      this.decodeInputCopyBytes() + this.waveSourceBytes() + this.sourceReadReservationsBytes();
+      this.decodeInputCopyBytes() + this.waveSourceBytes() + this.sourceReadReservationsBytes() +
+      [...this.voices.values()].reduce((sum, voice) => sum + (voice.reversePcmBytes ?? 0), 0);
   }
 
   private reclaimableIdlePcmBytes(protectedKeys: ReadonlySet<string> = new Set()): number {
@@ -1834,7 +1867,7 @@ export class ProductPreviewAudioTransport {
       const { asset, clip } = item.selection;
       const assetKey = this.assetKey(item.selection, input);
       if (item.priority === CURRENT_PLAYBACK_PRIORITY) currentAssets.set(assetKey, item.selection);
-      if ((item.priority === CURRENT_PLAYBACK_PRIORITY || this.hasAudioInfoProvider) &&
+      if (!clip.playbackRate && (item.priority === CURRENT_PLAYBACK_PRIORITY || this.hasAudioInfoProvider) &&
           asset.mimeType === 'audio/wav' && (asset.durationMs ?? 0) >= PRODUCT_PREVIEW_AUDIO_WAV_PROXY_MIN_SOURCE_MS &&
           clip.endMs - clip.startMs > PRODUCT_PREVIEW_AUDIO_WAV_STREAM_CHUNK_MS) {
         const candidate = streamCandidates.get(assetKey) ?? { selection: item.selection, items: [] };
@@ -1926,7 +1959,7 @@ export class ProductPreviewAudioTransport {
     for (const item of plan) {
       const { asset, clip } = item.selection;
       const clipDurationMs = clip.endMs - clip.startMs;
-      if (!splitAssets.has(this.assetKey(item.selection, input)) ||
+      if (item.selection.clip.playbackRate || !splitAssets.has(this.assetKey(item.selection, input)) ||
           asset.mimeType !== 'audio/wav' || clipDurationMs <= PRODUCT_PREVIEW_AUDIO_WAV_STREAM_CHUNK_MS) {
         segmented.push(item);
         continue;
@@ -2034,7 +2067,7 @@ export class ProductPreviewAudioTransport {
   private voiceKey(item: PlannedVoice, range: 'project' | 'shot'): string {
     const { clip } = item.selection;
     return [range, item.shot.id, clip.id, item.selection.asset.id, item.selection.asset.sha256,
-      clip.startMs, clip.endMs, clip.offsetMs, clip.volume].join('\u0000');
+      clip.startMs, clip.endMs, clip.offsetMs, clip.volume, clip.playbackRate, clip.reverse, clip.sourceEndMs].join('\u0000');
   }
 
   private assetKey(selection: ProductPreviewAudioSelection, input: ProjectAudioAssetContext): string {
@@ -2054,6 +2087,7 @@ export class ProductPreviewAudioTransport {
   }
 
   private releaseVoice(voice: Voice, pumpReads = true): void {
+    voice.reversePcmBytes = undefined;
     if (pumpReads) this.detachConsumer(voice.consumerId);
     else this.detachConsumersWithoutPump([voice.consumerId]);
     if (voice.source) {

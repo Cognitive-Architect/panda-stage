@@ -1,6 +1,7 @@
+import { collectCompositionAudioOccurrences } from '../../domain/composition-audio-occurrences';
 import { locateCompositionSourceFrame, observeCompositionPath } from '../../domain/services/CompositionPathService';
 import { exposeCompositionParameter, setCompositionParameterOverride } from '../../domain/services/CompositionParameterService';
-import { addCompositionInstance, createBlankComposition, forkCompositionInstance, planCompositionSeal, planCompositionUnwrap, sealComposition, setCompositionTiming, unwrapCompositionInstance } from '../../domain/services/CompositionService';
+import { addCompositionInstance, createBlankComposition, forkCompositionInstance, planCompositionSeal, planCompositionUnwrap, sealComposition, setCompositionTiming, setCompositionVolume, unwrapCompositionInstance } from '../../domain/services/CompositionService';
 import { enterCompositionEditor, exitCompositionEditor } from './compositionEditorContext';
 import { editNativeLibraryMode } from '../../domain/services/NativeResourceLibraryInstallation';
 import { setResourceLibraryCharacterMode } from '../../domain/services/ResourceLibraryCharacterSync';
@@ -933,6 +934,19 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
     if (command.name === 'composition.timing') {
       editorProjectStore.editProject(project => setCompositionTiming(project, command.shotId, command.layerId, command.timing), '设置合成实例播放');
       return outcome(current.revision, { command: command.name, layerId: command.layerId });
+    }
+    if (command.name === 'composition.audio.volume') {
+      editorProjectStore.editProject(project => setCompositionVolume(project, command.shotId, command.layerId, command.volume), '设置合成实例音量');
+      return outcome(current.revision, { command: command.name, layerId: command.layerId, volume: command.volume });
+    }
+    if (command.name === 'composition.audio.inspect') {
+      const shot = current.project.shots.find(shot => shot.id === command.shotId);
+      if (!shot) return fail('COMMAND_FAILED', '找不到目标镜头，未更改工程。');
+      const time = command.timeMs;
+      const clips = collectCompositionAudioOccurrences(current.project, shot).filter(clip => clip.instancePath?.length &&
+        (!command.layerId || clip.instancePath[0]?.layerId === command.layerId) &&
+        (time === undefined || clip.startMs <= time && time < clip.endMs));
+      return outcome(current.revision, { command: command.name, shotId: shot.id, clips });
     }
     if (command.name === 'composition.path.trace') return outcome(current.revision, { command: command.name,
       ...observeCompositionPath(current.project, command.shotId, command.timeMs, command.path),

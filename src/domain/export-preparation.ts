@@ -756,7 +756,7 @@ export function evaluateExportPreparationSupport(
         });
       }
       const requestedSourceEndMs =
-        clip.offsetMs + (clip.endMs - clip.startMs);
+        clip.sourceEndMs ?? clip.offsetMs + (clip.endMs - clip.startMs);
       if (
         !Number.isSafeInteger(clip.offsetMs) ||
         !Number.isSafeInteger(clip.startMs) ||

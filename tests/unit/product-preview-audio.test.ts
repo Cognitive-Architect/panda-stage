@@ -1,3 +1,4 @@
+import { addCompositionInstance, createBlankComposition, saveCompositionContent, setCompositionTiming } from '../../src/domain/services/CompositionService';
 import { readFileSync } from 'node:fs';
 import { describe, expect, it, vi } from 'vitest';
 import {
@@ -107,7 +108,7 @@ class FakeContext {
   resume = vi.fn(async () => { this.state = 'running'; });
   close = vi.fn(async () => { this.state = 'closed'; });
   private source() {
-    return { buffer: null as AudioBuffer | null, onended: null as (() => void) | null,
+    return { playbackRate: { value: 1 }, buffer: null as AudioBuffer | null, onended: null as (() => void) | null,
       connect: vi.fn(), disconnect: vi.fn(), start: vi.fn(), stop: vi.fn() };
   }
   private gain() {
@@ -1410,4 +1411,40 @@ describe('AU-02 bounded future audio preparation', () => {
     expect(context.sources).toHaveLength(0);
     transport.dispose();
   });
+});
+
+
+it('seeks into a reversed composition voice using the same source and rate as playback from its start', async () => {
+  const donor = buildAudioProject();
+  const clip = { ...donor.shots[0]!.audioClips[0]!, startMs: 100, endMs: 400, offsetMs: 0 };
+  const take = ProjectSchema.parse({ ...donor, shots: donor.shots.map(shot => ({ ...shot, audioClips: [], dialogues: [] })) });
+  const blank = createBlankComposition(take, { name: 'Reverse sound', durationMs: 1000 });
+  const withClip = saveCompositionContent(blank.project, blank.definition.id,
+    { ...blank.definition.content, audioClips: [clip] });
+  const shotId = withClip.shots[0]!.id;
+  const placed = addCompositionInstance(withClip, shotId, blank.definition.id);
+  const project = setCompositionTiming(placed.project, shotId, placed.layer.id, { startMs: 0,
+    firstFrame: 0, endFrameExclusive: 24, loop: false, reverse: true, rate: 2, endBehavior: 'hold' });
+  function pcm(data: Float32Array): AudioBuffer {
+    return { duration: data.length / 1000, length: data.length, numberOfChannels: 1, sampleRate: 1000,
+      getChannelData: () => data } as AudioBuffer;
+  }
+  const context = new FakeContext();
+  context.decodeAudioData.mockResolvedValue(pcm(Float32Array.from({ length: 3000 }, (_, idx) => idx / 3000)));
+  const create = () => Object.assign(context.api(), {
+    createBuffer: (_channels: number, length: number) => pcm(new Float32Array(length)),
+  });
+  const transport = new ProductPreviewAudioTransport({ createContext: create,
+    readAudio: async request => readyResponse(request) });
+  try {
+    transport.sync(syncInput(project, { timeMs: 350, seekRevision: 1 }));
+    await flush();
+    const voice = context.sources[0]!;
+    expect(voice.playbackRate.value).toBe(2);
+    expect(voice.start).toHaveBeenCalledWith(10, 0.1, 0.2);
+    expect(voice.buffer?.getChannelData(0)[0]).toBeCloseTo(299 / 3000);
+    transport.sync(syncInput(project, { timeMs: 300, seekRevision: 2 }));
+    await flush();
+    expect(context.sources.at(-1)?.start).toHaveBeenCalledWith(10, 0, 0.3);
+  } finally { transport.dispose(); }
 });

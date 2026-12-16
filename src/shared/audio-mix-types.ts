@@ -17,9 +17,15 @@ export const ExportAudioClipInputSchema = z
     endMs: MillisecondsSchema,
     offsetMs: MillisecondsSchema,
     volume: GainSchema,
+    playbackRate: z.number().finite().positive().optional(),
+    reverse: z.literal(true).optional(),
+    sourceEndMs: MillisecondsSchema.optional(),
   })
   .strict()
   .superRefine((clip, context) => {
+    if (clip.sourceEndMs !== undefined && clip.sourceEndMs <= clip.offsetMs) context.addIssue({
+      code: 'custom', message: 'Audio source range must be positive.', path: ['sourceEndMs'],
+    });
     if (clip.endMs < clip.startMs) {
       context.addIssue({
         code: 'custom',
@@ -39,9 +45,15 @@ export const ExportAudioMixPlanClipSchema = z
     endMs: MillisecondsSchema,
     sourceOffsetMs: MillisecondsSchema,
     volume: GainSchema,
+    playbackRate: z.number().finite().positive().optional(),
+    reverse: z.literal(true).optional(),
+    sourceEndMs: MillisecondsSchema.optional(),
   })
   .strict()
   .superRefine((clip, context) => {
+    if (clip.sourceEndMs !== undefined && clip.sourceEndMs <= clip.sourceOffsetMs) context.addIssue({
+      code: 'custom', message: 'Audio source range must be positive.', path: ['sourceEndMs'],
+    });
     if (clip.endMs <= clip.startMs) {
       context.addIssue({
         code: 'custom',

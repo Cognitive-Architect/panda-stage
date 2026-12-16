@@ -739,7 +739,7 @@ export class FFmpegAdapter {
         throw this.cancelledError(this.ffmpegPath, [], null, 'SIGTERM');
       }
       const requestedSourceEndMs =
-        clip.sourceOffsetMs + (clip.endMs - clip.startMs);
+        clip.sourceEndMs ?? clip.sourceOffsetMs + (clip.endMs - clip.startMs);
       if (
         !Number.isFinite(probe.durationSeconds) ||
         probe.durationSeconds <= 0 ||
@@ -1853,6 +1853,17 @@ export class FFmpegAdapter {
         { length: channels },
         () => clip.startMs,
       ).join('|');
+      if (clip.sourceEndMs !== undefined || clip.reverse || clip.playbackRate) {
+        const rate = clip.playbackRate ?? 1;
+        const sampleRate = Math.round(rate * 48000);
+        if (sampleRate < 1 || sampleRate > 2_147_483_647) throw new Error('Composition audio rate exceeds the device range.');
+        const rateFilter = rate === 1 ? '' : `,aresample=48000,asetrate=${sampleRate},aresample=48000`;
+        const duration = clip.sourceEndMs === undefined ? clipDurationMs * (clip.playbackRate ?? 1)
+          : clip.sourceEndMs - clip.sourceOffsetMs;
+        return `[${inputIndex}:a:0]atrim=start=${this.seconds(clip.sourceOffsetMs)}:duration=${this.seconds(duration)},asetpts=PTS-STARTPTS`
+          + (clip.reverse ? ',areverse,asetpts=PTS-STARTPTS' : '') + rateFilter
+          + `,atrim=duration=${this.seconds(clipDurationMs)},volume=${clip.volume},aresample=48000,adelay=${channelDelays},apad=whole_len=${durationSamples}[clip_${index}]`;
+      }
       return `[${inputIndex}:a:0]atrim=start=${this.seconds(clip.sourceOffsetMs)}:duration=${this.seconds(clipDurationMs)},asetpts=PTS-STARTPTS,volume=${clip.volume},aresample=48000,adelay=${channelDelays},apad=whole_len=${durationSamples}[clip_${index}]`;
     });
     const mixedInputs = request.audioInputs

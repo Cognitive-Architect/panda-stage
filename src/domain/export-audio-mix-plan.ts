@@ -59,6 +59,9 @@ export function buildFormalExportAudioMixPlan(
     endMs: clip.endMs,
     sourceOffsetMs: audioClipSourceTimeMs(clip, clip.startMs),
     volume: audioClipGain(clip.volume),
+    ...(clip.playbackRate ? { playbackRate: clip.playbackRate } : {}),
+    ...(clip.reverse ? { reverse: clip.reverse } : {}),
+    ...(clip.sourceEndMs !== undefined ? { sourceEndMs: clip.sourceEndMs } : {}),
   }));
 
   return ExportAudioMixPlanSchema.parse({

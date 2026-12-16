@@ -93,24 +93,6 @@ export function validateProjectReferences(
   }
 
   const compositions = new Map((project.compositions ?? []).map(item => [item.id, item]));
-  const timedAudio = new Map<string, boolean>();
-  const compositionUsesAudio = (id: string) => {
-    const known = timedAudio.get(id);
-    if (known !== undefined) return known;
-    const seen = new Set<string>(), stack = [id];
-    let found = false;
-    while (stack.length) {
-      const next = stack.pop()!;
-      if (seen.has(next)) continue;
-      seen.add(next);
-      const content = compositions.get(next)?.content;
-      if (!content) continue;
-      if (content.audioClips.length || content.dialogues.length) { found = true; break; }
-      for (const layer of content.layers) if (layer.source.kind === 'composition') stack.push(layer.source.compositionId);
-    }
-    timedAudio.set(id, found);
-    return found;
-  };
   const assets = new Map(project.assets.map((asset) => [asset.id, asset]));
   const animations = new Map(
     project.animations.map((animation) => [animation.id, animation]),
@@ -672,8 +654,6 @@ export function validateProjectReferences(
           Math.ceil(definition.content.durationMs * project.fps / 1000) || layer.compositionTiming.startMs >= shot.durationMs)) {
           addIssue(context, [...pathPrefix, 'layers', layerIndex, 'compositionTiming'], 'The composition source range or placement is outside its stage duration.');
         }
-        if (definition && layer.compositionTiming && compositionUsesAudio(definition.id)) addIssue(context,
-          [...pathPrefix, 'layers', layerIndex, 'compositionTiming'], '包含声音或对白的合成暂不能改用独立播放时钟。请先以普通速率保留声音。');
         for (const [id, value] of Object.entries(layer.compositionOverrides ?? {})) {
           const parameter = definition?.parameters?.find(item => item.id === id);
           if (!parameter || parameter.target.kind !== value.kind || (value.kind === 'actor' && !characters.has(value.characterId))) {

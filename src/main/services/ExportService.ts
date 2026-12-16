@@ -1,3 +1,4 @@
+import { trimCompositionAudioOccurrence, type CompositionAudioOccurrence } from '../../domain/composition-audio-occurrences';
 import { resolveCompositionAudioClips } from '../../domain/composition-playback';
 import type { IdleShotHints } from '../../shared/export-idle';
 import type { ExportReuseEstimate } from '../../shared/export-production-check';
@@ -2198,7 +2199,7 @@ export class ExportService {
     const sourceDurations = new Map<string, number>();
     const mappedClips: Array<{
       shotStartMs: number;
-      clip: (typeof project.shots)[number]['audioClips'][number];
+      clip: CompositionAudioOccurrence;
     }> = [];
     let shotStartMs = 0;
     for (const shot of project.shots) {
@@ -2210,7 +2211,7 @@ export class ExportService {
         const startMs = Math.max(inputClip.startMs, selectionStart - shotStartMs);
         const endMs = Math.min(inputClip.endMs, selectionEnd - shotStartMs);
         if (endMs <= startMs) continue;
-        const clip = { ...inputClip, startMs, endMs, offsetMs: inputClip.offsetMs + (startMs - inputClip.startMs) };
+        const clip = trimCompositionAudioOccurrence(inputClip, startMs, endMs);
         if (
           !Number.isSafeInteger(clip.startMs) ||
           !Number.isSafeInteger(clip.endMs) ||
@@ -2262,7 +2263,7 @@ export class ExportService {
           sourceDurations.set(clip.assetId, probe.durationSeconds * 1_000);
         }
         const requestedSourceEndMs =
-          clip.offsetMs + (clip.endMs - clip.startMs);
+          clip.sourceEndMs ?? clip.offsetMs + (clip.endMs - clip.startMs);
         if (
           !Number.isSafeInteger(requestedSourceEndMs) ||
           requestedSourceEndMs > (sourceDurations.get(clip.assetId) ?? 0)
@@ -2295,6 +2296,9 @@ export class ExportService {
           endMs,
           offsetMs: clip.offsetMs,
           volume: clip.volume,
+          ...(clip.playbackRate ? { playbackRate: clip.playbackRate } : {}),
+          ...(clip.reverse ? { reverse: clip.reverse } : {}),
+          ...(clip.sourceEndMs !== undefined ? { sourceEndMs: clip.sourceEndMs } : {}),
         };
       }),
     );

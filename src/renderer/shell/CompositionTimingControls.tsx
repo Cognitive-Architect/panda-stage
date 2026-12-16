@@ -1,9 +1,10 @@
 import { useState, useSyncExternalStore, type FormEvent } from 'react';
+import { collectCompositionAudioOccurrences } from '../../domain/composition-audio-occurrences';
 import { sampleCompositionSource } from '../../domain/composition-source-time';
 import type { CompositionDefinition } from '../../domain/models/composition';
 import type { CompositionPlayback } from '../../domain/models/compositionPlayback';
 import type { Layer } from '../../domain/models/layer';
-import { setCompositionTiming } from '../../domain/services/CompositionService';
+import { setCompositionTiming, setCompositionVolume } from '../../domain/services/CompositionService';
 import { timelineUiStore } from '../features/timeline/timelineUiStore';
 import { editorProjectStore } from '../stores/EditorProjectStore';
 import { Button } from '../ui';
@@ -14,6 +15,10 @@ export function CompositionTimingControls({ definition, layer, shotId, fps, disa
   const time = useSyncExternalStore(timelineUiStore.subscribe, timelineUiStore.getSnapshot, timelineUiStore.getSnapshot).currentTimeMs;
   const [error, setError] = useState('');
   const timing = layer.compositionTiming;
+  const snapshot = editorProjectStore.getEditingSnapshot();
+  const shot = snapshot?.project.shots.find(item => item.id === shotId);
+  const audible = shot && snapshot ? collectCompositionAudioOccurrences(snapshot.project, shot)
+    .filter(clip => clip.instancePath?.[0]?.layerId === layer.id) : [];
   const total = Math.ceil(definition.content.durationMs * fps / 1000);
   const sample = sampleCompositionSource(definition.content.durationMs, fps, time, timing);
   function save(value: CompositionPlayback | null) {
@@ -50,6 +55,21 @@ export function CompositionTimingControls({ definition, layer, shotId, fps, disa
       <Button type="submit" disabled={disabled}>应用播放设置</Button>
       {timing && <Button type="button" variant="secondary" disabled={disabled} onClick={() => save(null)}>恢复普通播放</Button>}
     </form>
+    <form className="animation-curve-fields" key={layer.id + ':' + layer.compositionVolume} onSubmit={event => {
+      event.preventDefault();
+      try {
+        const value = Number(new FormData(event.currentTarget).get('volume'));
+        editorProjectStore.editProject(project => setCompositionVolume(project, shotId, layer.id, value), '设置合成实例音量');
+        setError('');
+      } catch (error) { setError(error instanceof Error ? error.message : String(error)); }
+    }}>
+      <label>实例音量<input name="volume" type="number" min="0" max="2" step="0.05" defaultValue={layer.compositionVolume ?? 1} /></label>
+      <Button type="submit" disabled={disabled}>应用音量</Button>
+    </form>
+    {audible.length > 0 && <details>
+      <summary>音频出现（{audible.length}）</summary>
+      <ul>{audible.map(clip => <li key={clip.id}>{clip.name} · {clip.startMs}–{clip.endMs} 毫秒 · {clip.reverse ? '倒放' : '正放'}</li>)}</ul>
+    </details>}
     {error && <p role="alert">{error}</p>}
   </details>;
 }
