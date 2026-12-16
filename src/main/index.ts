@@ -1150,6 +1150,7 @@ async function initialize(): Promise<void> {
         projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null),
       thumbnailGenerator,
       libraryAudioProbe: ffmpegAdapter,
+      readLiveSeriesSnapshot: projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null,
       flaInspection: createDesktopFlaInspectionJobs(flaImportService, flaSnapshotSession, flaPartPreviewService,
         flaFrameSequenceService ? {
           store: flaFrameSequenceService,

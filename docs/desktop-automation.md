@@ -47,6 +47,8 @@
 
 `series.continuity` 按显式 `seriesId` 工作，使用 help 查看各 `action` 的字段。依次用 `link-episode` 关联合法路径及可核对的原生工程 ID，用 `bind` 明确跨集角色、道具、场景身份。制作顺序和剧情时间独立；同名不合并。用 `capture` 从输入镜头/图层/画格实际求值，用 `record` 记录有出处的声明或推测；`query` 按角色、剧情时点和主题获取来源、冲突与失效状态。支持撤回声明、显式记录并撤回导演认可。场记只保存在此安装的应用数据，不修改历史工程；无法访问或原作变动不会用其他值顶替。开镜时用 `query` 的 `episodeId` 和 `openingShotId` 定向对照上一镜；`locate-evidence` 给出在来源工程打开后可用的正式观察坐标，`locate-resource` 给出已有跨工程导入入口，不自动写旧作。历史工程未打开时，可显式使用 `series.continuity / observe-history` 的 `episodeId / shotId / timeMs / jobId`，或 `observe-evidence` 的 `factId / jobId`。两者只读已保存的已关联来源，并通过正式帧观察返回 PNG；用原 jobId 查询进度。
 
+下列动作独立结算来源、真实使用和认可：`save-resource` 核实原生资源并记录其来源版本，选填 `sourceLocation: {shotId,timeMs}` 用于定位（操作者提供的位置，不表示系统推断其创作来源）。`record-resource-use` 当前核实已保存的角色动作实例：给出 `resourceRecordId` 及 `use: {episodeId,shotId,layerId,eventId}`，精确检查动作与本作或已有正式跨工程动作 ID 映射；没有映射的使用不自动认领。`approve-resource` 独立记录导演和系列/单作/风格范围，`withdraw-approval` 可撤回而保留使用。旧 `status: "used"` 声明与正式记录有不同的 `useStatus`。已关联来源离线、改版或迁移时，查询保留原记录并重新核对所请求的位置/版本，不写原作。
+
 已关联但未打开的旧作可用 `series.continuity / asset-references`，传 `episodeId / assetIds`（最多 12 个不同的正式 ID）和可选 `offset / limit`。只读已保存版本，按素材返回引用类型、工程内逻辑位置和分页；不返回源路径、对白文字及未保存草稿。索引是应用数据中的可重建提示：工件缺失、坏损或工程引用输入变化走实时扫描，不授权导入、修改或删除。
 
 ## 导演审阅与独立撤回
@@ -56,6 +58,8 @@
 要查相机、图层和可用骨骼原点的轨迹，可用 `observe.frames` 的 `delivery:"geometry"`，不占用 PNG 渲染器，也不接受区域裁剪或像素比较。真实画格仍用默认 PNG 模式。
 
 确认独立返工的排练时，可在 `rehearsal / confirm` 传 `directorNote`。成功回执含 `directorReviewId`，把它和镜头信息保留给导演；这是实际提交差异，不是整工程快照。用 `director.review` 对同工程和实时版本的该 ID 执行 `action:{kind:"detail",reviewId}` 查看差异。在正式保存重开后，仍可用 `kind:"reverse"` 选择性撤回；后续同属性变化或被锁/共享镜头会返回冲突，不会覆盖，成功的逆向操作可正常 Undo。若编辑已完成、回执记录失败，返回 `directorReviewStatus:"unavailable"`，不要重做该编辑。此回执绑定本机实际工程路径，不自动携带到副本或其他机器；前后像素仍走正式观察：修改前创建观察，修改后以相同设置用 `compareToJobId` 生成对照；读取导演回执时可附 `comparisonJobId`。只有镜头、桌面会话、工程实例和前后修改版本都匹配，才返回仍可读的画格。默认不保存图片。两侧正式画格仍可读时，可用 `director.review / retain-still` 显式保存一对指定 `shotTimeMs` 的图（需 `comparisonJobId`，每张 PNG 至多 1 MiB，每条回执一对）；在同一原生工程重开后对 `detail` 请求 `includeRetainedStill:true`，读取 Base64 PNG 和原始镜头时间。未保留、失效或缺图时仍可查真实编辑差异，不显示伪造的前后图。
+
+同一回执内若有内容冲突，用 `action: {kind:"reverse", reviewId, preview:true}` 只读核对各组。返回的 `groups` 按真实镜头分组：`title` 是独立标题，`content` 保留该镜头其余编辑的依赖范围，不允许任意选字段拆开锚点、变换或配音。只撤回其中几组时，在当前 `expectedRevision` 下传 `groups: [{shotId, kind}]`，省略 `preview`。选中的组一起重新校验；有冲突就全部不写，成功只记一次撤销。省略 `groups` 保持原来的整条回执撤回。
 
 ## 导入本地文件和查询细节
 
@@ -232,6 +236,8 @@ $read = node $PandaCli --session-file $PandaSessionFile state | ConvertFrom-Json
 - 用 `query {"target":{"kind":"production-context","sections":{"shots":{"limit":10},"assets":{"search":"雨声","assetKind":"audio","limit":5}}}}` 可在同一工程版本下组合读取所需页。还可选 `characters`，以及带 `shotId` 的 `layers`、`dialogues` 和 `events`；后两者可限定镜头本地时间窗。单节查不到会返回该节错误，不妨碍其他节；不改选区、不暴露工程路径。这是范围快照，不是历史增量。
 - 要让需要回执的原子编辑可以找回，可使用 `edit.submit {session, expectedRevision, operationId, generation?, operations}`。它接受与 `batch` 相同的 1–32 项正式编辑，拥有同一事务与 Undo；普通 `batch` 行为不变。为此操作只生成一次 UUID，并保存原 session 和可选 generation。提交响应中的 `status` 是正式运行回执，不等于已提交编辑；用原身份调用 `production.status` 查询最终结果，或在 `unknown` 时调用 `production.reconcile`，只核对原 renderer 事务的确认，不重放操作、也不从当前镜头内容猜测。相同输入和 operationId 只读原回执，改动输入会被拒绝。已完成回执中的 `result.data.revision` 和 `dirty` 说明的是编辑器状态，并非磁盘保存；桌面重启或原证明不可取得时，仍需检查正式工程，不换 ID 盲目重试。
 - 剧本可用 `production.submit` 传 `session`、`expectedRevision`、自行生成且本次操作固定的 UUID `operationId` 与同一 `script`，一次提交后可断开客户端。用 `production.status` 携带原 session 和 operationId 查询 `running / completed / partial / failed / unknown`，以结果中的正式镜头和 revision 为准。相同输入和 ID 只返回同一回执，不重复写；变更输入须另开操作。结果未知先用 `production.reconcile {session, operationId, generation?}` 查询原派发的正式保存/导入回执或另存/导出的原 Job，勿换 ID 重试。未知回执的 `recoveryTarget` 标明原单元、修订和 Job 或请求。Genesis 原保存一旦证实，回执仍提供正式 Shot/角色/道具别名；未执行段不自动重放。结算只查询、不重放写入；确认后先重读 revision 与各段结果，明确只重规划未执行部分。仍未知则不得重复，关闭重开后通过实际工程核对，不恢复旧的运行时任务。运行时回执仅在同一桌面会话可查询，不跨桌面重启恢复；不强行取消已在进行的原子保存；CLI 用 `--params-file` 或 stdin 接收较长计划；超出短包预算时将 `script` 分块提交（输入上限 256 KiB，实际编译脚本仍不超过 32,000 字符）。分段按同一 operationId 与工程实例接收，收齐、完整性核验、严格解析及版本校验后才可能写工程；缺段、错序或过期不能执行。没有更换工程后的自动恢复，也未把旧短包限制放宽。
+- 仅用本次任务证据草拟反馈时，查询 `production.status` 并传 `view:"feedback"`（不要同时传 `unit`）。结果列明已成功单元、具体阻塞或结果未知、可查的原回执与实测声音证据；耗时和作品质量未记录就标明未知。此读操作不重放、发布反馈或创建 Issue。
+- 导出和原生副本的制作回执只接受原 Job、原 revision 与原目标目录。正式导出单元的详情包含 `media-export`：冻结快照、镜头/时间范围与计划时长在正式 Job 提供时保留；实际媒体探测可另外报告声轨、编码、画面大小、帧数和时长。只完成正式文件写入而没有媒体探测时明确标 `formal-job-only`，不推断有声或可播放；计划声音与实测声轨分开。Owner 仍需确认实际作品声画和可编辑副本。
 - 多段制作可把 `script` 写为 `{"units":[{"id":"opening","script":"镜头：开场"},{"id":"finale","dependsOn":["opening"],"script":"镜头：尾声"}]}`，最多 32 个 Genesis 单元。id 仅在任务内有效；重复、未知依赖或循环在写入前拒绝。已完成的正式保存保留，失败只阻塞依赖它的单元；暂停、工程变更或未知写入停止继续。整体 `partial` 不是全成功，查 `steps` 的状态、镜头 ID 和 revision。用 `production.status` 的 `unit: {id, offset?, limit?}` 分页读取该段已提交的正式 ID、行状态和待处理原因，不返回工程或整份剧本。多段可用 `production.cancel` 停止后续单元，已派发事务结算再停，不中断落盘。单元独立保存与撤销，不是整片原子事务。
 - 一个后台制作任务可为剧本单元声明 `shotAliases: {hero: 1}`（源片段内镜头区块编号从 1 数），另一个有明确依赖的单元传 `observe: {unitId: "build", shotAlias: "hero", frameIndexes: [0, 12]}` 并把 `"build"` 放进 `dependsOn`。可以先声明观察段、后声明制作段；未声明的别名不会启动任务。只解析已经实际保存的镜头 ID，缺口不会按同名猜。有合法成果的部分成功段，若该别名已落盘，仍可观察这一镜；其余依赖不变。用回执中的 `observationJobId` 查正式图像，取帧不会产生工程修改。
 - 长期连续生产可先用 `production.archive {session}` 取得当前 `generation`，在同次任务的提交、查状态与取消中都带上它（CLI 分段自动透传）。保存所需回执后，显式用 `production.archive {session, expectedGeneration}` 关闭并释放本桌面本代的已结算回执，返回下一代。运行中、未完成上传或结果未知时不会释放，也不会重放旧代请求。未带 generation 的旧接口仍在独立有界队列中运行，该队列回执不被归档清除；达到旧队列上限后可启用新代继续。
@@ -246,6 +252,12 @@ $read = node $PandaCli --session-file $PandaSessionFile state | ConvertFrom-Json
 - 排查素材或角色歧义时可用 `includeBindings: true`，预览会返回各镜头的正式槽位索引、候选图层 ID 和最多 8 个同名候选；在原 `scene` 覆盖里传候选的真实 ID 即可重规划。标注 `provisional: true` 的是待素材事务落盘的候选 ID，不能当成最终素材 ID。默认不附带这份明细。
 - 空工程可在 `出场` 指定角色（默认分件替身，`李四[整图]` 选轻量替身）；仅在对白里出现的人名不会新建角色。可直接使用背景 `排练室`、`草地`、`夜色` 和道具 `圆凳`、`方箱`。正式预览不写文件；确认时只保存有效镜头用到的内置素材。
 - 调用返回一行 JSON。`changed`、`revision` 和 `dirty` 反映当前桌面工程状态，`undo` 返回实际撤销的标签。会话凭据文件位于本机应用数据目录，由当前窗口的工具面板提供调用路径。
+
+### 制作任务的局部导演返工
+
+`production.submit` 的 `script: {units: [...]}` 可包含 `{id, dependsOn?, revise: {goal, shotId, target, candidates, select, budget}}`。由外部 Agent 把导演意见拆成真实目标；Panda Stage 不在本地猜导演意图。目标使用当前工程稳定 ID，支持 `{kind:"shot-title"}`、`{kind:"dialogue-text",dialogueId}`、`{kind:"root-key",layerId,timeMs,property}`。每个候选是 `{id,value}`，`select` 明确选择，预算用 `{maxCandidates,maxPlanningMs}`。候选在同一个正式快照上求值；只有所选候选进入正式 History，出错或超预算不写入。根键可能影响插值区间，按整镜头范围披露影响，证据为同一时点正式姿态，不是渲染画面。共享镜头、带已绑/待绑录音或锚点的对白、影响父子关系或关联锚点的根键留给现有专业流程。
+
+使用 `production.status` 查单元结果、提交 revision 和 `directorReviewId`；带 `unit:{id}` 读取候选和前后求值、规划/提交用时。审阅凭证未保留时，已生效的编辑仍按实际结算，不可重放。预算超限标为 `BUDGET_EXHAUSTED`，不清除已完成单元，也不阻止无依赖的合法单元。未知写入可用原 operationId、会话及适用 generation 调 `production.reconcile`；只认同一被授权 Renderer 的原始迟到回执，不重放写入、不自动启动被阻塞单元。没有原始回执时仍标未知。现阶段不把此路径当成跨共享定义的修改、历史画格对照或重启后自动恢复。
 
 ## 角色兼容换源
 

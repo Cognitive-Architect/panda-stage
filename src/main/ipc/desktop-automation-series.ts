@@ -15,6 +15,7 @@ import { readBoundedJsonFile, writeDurableJsonFile } from '../services/fla-commi
 import { PathService } from '../services/PathService';
 import { ProjectService } from '../services/ProjectService';
 import { createSavedProjectAssetGraph } from '../services/saved-project-asset-graph';
+import { openingShotFacts, suggestOpeningEdits, type LiveSeriesSnapshot } from './desktop-automation-series-opening';
 import type { createDesktopFrameObservationJobs } from './desktop-automation-frame-observation';
 
 const ProjectionSchema = z.strictObject({
@@ -177,9 +178,48 @@ function withFact(series: Series, fact: Fact): void {
 }
 
 function findResource(project: Project, record: Series['resources'][number]) {
-  const items = record.kind === 'recipe' ? project.actionRecipes :
-    record.kind === 'animation-segment' ? project.animationSegments : project.shotTemplates;
-  return items?.find(item => item.id === record.resourceId);
+  const items = record.kind === 'recipe' ? project.actionRecipes : record.kind === 'animation-segment' ? project.animationSegments
+    : record.kind === 'motion-preset' ? project.userMotionPresets : record.kind === 'whole-shot' ? project.shots
+      : record.kind === 'character-action' ? project.characters.flatMap(character =>
+        (character.actions ?? []).filter(action => !('instanceScope' in action && action.instanceScope))) : project.shotTemplates;
+  const matches = items?.filter(item => item.id === record.resourceId);
+  return matches?.length === 1 ? matches[0] : undefined;
+}
+
+type Resource = Series['resources'][number];
+const fingerprint = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+function resourceEvidence(project: Project, resource: Resource) {
+  const found = findResource(project, resource);
+  if (!found) return { status: 'stale' as const };
+  const shot = resource.sourcePin?.location && project.shots.find(item => item.id === resource.sourcePin?.location?.shotId);
+  if (resource.sourcePin && (resource.sourcePin.projectId !== project.id || resource.sourcePin.definitionHash !== fingerprint(found) ||
+    (resource.sourcePin.location && (!shot || resource.sourcePin.location.timeMs >= shot.durationMs)))) return { status: 'stale' as const };
+  return { status: 'verified' as const, resource: found };
+}
+function savedActionUse(project: Project, source: Pick<Project, 'id' | 'characters'>, resource: Resource,
+  target: Extract<DesktopSeriesCommand, { action: 'record-resource-use' }>['use']) {
+  if (resource.kind !== 'character-action') return undefined;
+  const sourceOwners = source.characters.filter(character => character.actions?.some(action => action.id === resource.resourceId));
+  if (sourceOwners.length !== 1) return undefined;
+  const shot = project.shots.find(item => item.id === target.shotId);
+  const layer = shot?.layers.find(item => item.id === target.layerId);
+  if (layer?.source.kind !== 'character') return undefined;
+  const characterId = layer.source.characterId;
+  const actor = project.characters.find(item => item.id === characterId);
+  const event = shot?.timelineEvents.find(item => item.id === target.eventId);
+  if (!actor || event?.type !== 'character-action' || event.layerId !== layer.id) return undefined;
+  const provenance = actor.importProvenance;
+  const expectedActionId = source.id === project.id ? actor.id === sourceOwners[0]!.id ? resource.resourceId : undefined :
+    provenance?.sourceProjectId === source.id && provenance.sourceDefinitionId === sourceOwners[0]!.id
+      ? provenance.actionIdMap?.[resource.resourceId] : undefined;
+  const action = actor.actions?.find(item => item.id === event.actionId);
+  if (!action || !expectedActionId || event.actionId !== expectedActionId) return undefined;
+  return { ...target, projectId: project.id, actionId: event.actionId, startMs: event.startMs, endMs: event.endMs,
+    definitionHash: fingerprint({ action, event }) };
+}
+function statusOf(resource: Resource): Resource['status'] {
+  return resource.approval || resource.status === 'director-approved' ? 'director-approved' :
+    resource.actualUses?.length || resource.status === 'used' ? 'used' : 'unused-candidate';
 }
 
 /** App-local continuity metadata; native projects are opened only through the read-only service. */
@@ -187,6 +227,7 @@ export function createDesktopAutomationSeries(options: {
   userData: string; projectService?: Pick<ProjectService, 'openReadOnly'>;
   frameObservation?: Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestSaved'>;
   exportUsesJobId?: (jobId: string) => boolean;
+  readLiveOpeningSnapshot?: (projectRoot: string) => LiveSeriesSnapshot | null;
 }): (command: DesktopSeriesCommand) => Promise<DesktopAutomationResult> {
   const projectService = options.projectService ?? new ProjectService();
   const assetGraph = createSavedProjectAssetGraph(options.userData);
@@ -333,10 +374,15 @@ export function createDesktopAutomationSeries(options: {
       const episode = series.episodes.find(item => item.episodeId === resource.episodeId)!;
       const verified = await verify(episode);
       if (verified.status !== 'verified') return ok({ evidenceStatus: verified.status });
-      if (!findResource(verified.project, resource)) return ok({ evidenceStatus: 'stale' });
+      if (resourceEvidence(verified.project, resource).status !== 'verified') return ok({ evidenceStatus: 'stale' });
       return ok({ evidenceStatus: 'verified', projectId: episode.projectId,
         source: { name: 'resource.source', sourceRoot: verified.root },
         resources: [{ kind: resource.kind === 'recipe' ? 'action-recipe' : resource.kind, id: resource.resourceId }],
+        historicalUseSource: { seriesId: command.seriesId, sourceProjectId: episode.projectId, sourceRoot: verified.root,
+          sourceProjectUpdatedAt: verified.project.updatedAt, resourceRecordId: resource.id, episodeId: episode.episodeId,
+          ...(resource.kind === 'character-action' ? { requiresExplicitActionTarget: true } : {}) },
+        ...(resource.sourcePin?.location ? { sourceLocation: resource.sourcePin.location } : {}),
+        ...(resource.sourcePin ? { sourceVersion: resource.sourcePin.projectUpdatedAt } : {}),
         next: ['resource.source', 'resource.preview', 'resource.apply'],
       });
     }
@@ -345,19 +391,74 @@ export function createDesktopAutomationSeries(options: {
       const episode = series.episodes.find(item => item.episodeId === resource.episodeId);
       if (!episode) return reject('The resource must come from a linked episode.');
       const verified = await verify(episode);
-      if (verified.status !== 'verified' || !findResource(verified.project, resource)) {
+      const formal = verified.status === 'verified' && findResource(verified.project, resource);
+      if (verified.status !== 'verified' || !formal) {
         return reject('No formal saved resource matches the chosen episode, kind and resource ID.');
       }
       const prior = series.resources.find(item => item.id === resource.id);
       if (prior && (prior.resourceId !== resource.resourceId || prior.episodeId !== resource.episodeId || prior.kind !== resource.kind)) {
         return reject('A provenance record keeps its original resource and episode.');
       }
+      const location = command.sourceLocation ?? prior?.sourcePin?.location;
+      const shot = location && verified.project.shots.find(item => item.id === location.shotId);
+      if (location && (!shot || location.timeMs >= shot.durationMs)) return reject('The source location is not inside the saved Shot.');
+      // Existing clients keep their explicit status declaration. Caller-supplied
+      // evidence/approval fields are never used to promote a record.
+      const { sourcePin: _givenPin, actualUses: _givenUses, approval: _givenApproval, ...declaration } = resource;
+      void _givenPin; void _givenUses; void _givenApproval;
       series.resources = series.resources.filter(item => item !== prior);
-      series.resources.push(resource);
+      series.resources.push({ ...declaration, approval: prior?.approval, actualUses: prior?.actualUses,
+        sourcePin: { projectId: episode.projectId, projectUpdatedAt: verified.project.updatedAt,
+          definitionHash: fingerprint(formal), ...(location ? { location } : {}) } });
       await save(store);
       return ok({ resourceRecordId: resource.id });
     }
+    if (command.action === 'record-resource-use' || command.action === 'approve-resource' || command.action === 'withdraw-approval') {
+      const resource = series.resources.find(item => item.id === command.resourceRecordId);
+      if (!resource) return reject('The selected resource provenance record was not found.');
+      if (command.action === 'withdraw-approval') {
+        const withdrawn = !!resource.approval || resource.status === 'director-approved';
+        delete resource.approval;
+        if (resource.status === 'director-approved') resource.status = resource.actualUses?.length ? 'used' : 'unused-candidate';
+        if (withdrawn) await save(store);
+        return ok({ resourceRecordId: resource.id, withdrawn, actualUseCount: resource.actualUses?.length ?? 0 });
+      }
+      if (command.action === 'approve-resource') {
+        const { scope } = command.approval;
+        if (scope.kind === 'work' && !series.episodes.some(item => item.episodeId === scope.episodeId)) return reject('Approval scope must identify a linked work.');
+        resource.approval = command.approval;
+        await save(store);
+        return ok({ resourceRecordId: resource.id, approval: resource.approval, actualUseCount: resource.actualUses?.length ?? 0 });
+      }
+      const sourceEpisode = series.episodes.find(item => item.episodeId === resource.episodeId);
+      const targetEpisode = series.episodes.find(item => item.episodeId === command.use.episodeId);
+      if (!sourceEpisode || !targetEpisode) return reject('Resource usage must identify linked works.');
+      const source = await verify(sourceEpisode);
+      if (source.status !== 'verified' || resourceEvidence(source.project, resource).status !== 'verified') return reject('The saved source resource could not be verified.');
+      const target = sourceEpisode === targetEpisode ? source : await verify(targetEpisode);
+      const use = target.status === 'verified' && savedActionUse(target.project, source.project, resource, command.use);
+      if (!use) return reject('No exact formal saved Action event matches this resource and use.');
+      const uses = resource.actualUses ?? [];
+      const prior = uses.find(item => item.episodeId === use.episodeId && item.shotId === use.shotId && item.eventId === use.eventId);
+      if (prior) return prior.projectId === use.projectId && prior.layerId === use.layerId && prior.definitionHash === use.definitionHash
+        ? ok({ resourceRecordId: resource.id, use: prior, status: 'already-recorded' })
+        : reject('This use was recorded at a different version; the original observation is preserved.');
+      if (uses.length >= 64) return reject('This resource has reached its usage receipt budget.');
+      resource.actualUses = [...uses, use];
+      await save(store);
+      return ok({ resourceRecordId: resource.id, use, status: 'recorded' });
+    }
     if (command.action === 'withdraw-resource') {
+      const existing = series.resources.find(item => item.id === command.resourceRecordId);
+      if (existing && (existing.approval || existing.actualUses?.length)) {
+        const withdrawn = !!existing.approval || existing.status === 'director-approved';
+        if (withdrawn) {
+          delete existing.approval;
+          if (existing.status === 'director-approved') existing.status = existing.actualUses?.length ? 'used' : 'unused-candidate';
+          await save(store);
+        }
+        return ok({ resourceRecordId: existing.id, withdrawn, actualUseCount: existing.actualUses?.length ?? 0 });
+      }
       const previousCount = series.resources.length;
       series.resources = series.resources.filter(item => item.id !== command.resourceRecordId);
       if (series.resources.length !== previousCount) await save(store);
@@ -421,17 +522,25 @@ export function createDesktopAutomationSeries(options: {
   async function query(series: Series, command: Extract<DesktopSeriesCommand, {action: 'query'}>) {
     const current = series.episodes.find(item => item.episodeId === command.episodeId);
     if ((command.episodeId || command.openingShotId) && !current) return reject('The requested episode is not linked.');
-    const previous = current ? series.episodes.filter(item => item.episodeId !== current.episodeId && item.story.end <= current.story.start)
+    const previous = current ? series.episodes.filter(item => item.episodeId !== current.episodeId && item.story.end <= (command.storyTime ?? current.story.start))
       .sort((a, b) => b.story.end - a.story.end)[0] : undefined;
     const identities = new Set(command.identityIds ?? (current ?
       series.bindings.filter(item => item.episodeId === current.episodeId).map(item => item.identityId) : []));
+    const openingResult = current && command.openingShotId ?
+      await openingContext(current, previous, command.openingShotId, identities, series, command) : undefined;
+    // Without a manually declared identity list, only inject facts for the
+    // cast/props/scenes actually bound to this opening, never the whole episode.
+    if (command.openingShotId && !command.identityIds && openingResult) {
+      const relevantIds = new Set(openingResult.presentIdentityIds);
+      for (const identityId of identities) if (!relevantIds.has(identityId)) identities.delete(identityId);
+    }
     const byEpisode = new Map(series.episodes.map(item => [item.episodeId, item]));
     const topic = command.topic && canonicalTopic(command.topic);
+    const storyTime = command.storyTime ?? (command.openingShotId ? current?.story.start : undefined);
     const relevant = series.facts.filter(({ context }) =>
       ((!current && !command.identityIds) || identities.has(context.identityId)) &&
       (!topic || canonicalTopic(context.topic) === topic) &&
-      (!command.openingShotId || !current || command.storyTime !== undefined || context.story.start <= current.story.start) &&
-      (command.storyTime === undefined || (context.story.start <= command.storyTime && command.storyTime < context.story.end))
+      (storyTime === undefined || (context.story.start <= storyTime && storyTime < context.story.end))
     ).sort((a, b) => b.context.story.start - a.context.story.start || a.id.localeCompare(b.id));
     const offset = command.offset ?? 0;
     const page = relevant.slice(offset, offset + (command.limit ?? 12));
@@ -500,7 +609,7 @@ export function createDesktopAutomationSeries(options: {
     const resources = [];
     let resourceNextOffset: number | null = null;
     if (command.resourceStatus) {
-      const relevantResources = series.resources.filter(item => item.status === command.resourceStatus);
+      const relevantResources = series.resources.filter(item => statusOf(item) === command.resourceStatus);
       const pageResources = relevantResources.slice(offset, offset + (command.limit ?? 12));
       if (offset + pageResources.length < relevantResources.length) resourceNextOffset = offset + pageResources.length;
       for (const resource of pageResources) {
@@ -508,13 +617,26 @@ export function createDesktopAutomationSeries(options: {
         let check = examined.get(episode.episodeId);
         if (!check) examined.set(episode.episodeId, check = verify(episode));
         const verified = await check;
-        const formal = verified.status === 'verified' && findResource(verified.project, resource);
-        const evidenceStatus = verified.status === 'verified' && !formal ? 'stale' : verified.status;
-        resources.push({ ...resource, statusSource: 'explicit-record', projectId: episode.projectId, evidenceStatus, name: formal ? formal.name : null });
+        const source = verified.status === 'verified' && resourceEvidence(verified.project, resource);
+        const evidenceStatus = source ? source.status : verified.status;
+        const actualUses = [];
+        for (const use of resource.actualUses ?? []) {
+          const targetEpisode = byEpisode.get(use.episodeId);
+          if (!targetEpisode) { actualUses.push({ ...use, evidenceStatus: 'unavailable' }); continue; }
+          let targetCheck = examined.get(use.episodeId);
+          if (!targetCheck && examined.size < 24) examined.set(use.episodeId, targetCheck = verify(targetEpisode));
+          const target = await targetCheck;
+          const actual = verified.status === 'verified' && target?.status === 'verified' &&
+            savedActionUse(target.project, verified.project, resource, { episodeId: use.episodeId, shotId: use.shotId, layerId: use.layerId, eventId: use.eventId });
+          actualUses.push({ ...use, evidenceStatus: target?.status !== 'verified' ? target?.status ?? 'unavailable' :
+            verified.status !== 'verified' ? verified.status : actual && actual.definitionHash === use.definitionHash ? 'verified' : 'stale' });
+        }
+        resources.push({ ...resource, status: statusOf(resource), statusSource: 'explicit-record', projectId: episode.projectId,
+          evidenceStatus, name: source && source.status === 'verified' ? source.resource.name : null, actualUses,
+          useStatus: actualUses.length ? 'recorded-from-native' : resource.status === 'used' ? 'declared-only' : 'not-recorded' });
       }
     }
-    const opening = current && command.openingShotId ?
-      await openingContext(current, previous, command.openingShotId, identities, series) : undefined;
+    const opening = openingResult?.report;
     const describe = (item: Episode) => ({
       episodeId: item.episodeId, projectId: item.projectId, label: item.label,
       productionOrder: item.productionOrder, story: item.story,
@@ -526,51 +648,101 @@ export function createDesktopAutomationSeries(options: {
     });
   }
 
-  async function openingContext(current: Episode, previous: Episode | undefined, shotId: string, identities: Set<string>, series: Series) {
-    const target = await verify(current);
-    if (target.status !== 'verified') return { status: target.status };
-    const index = target.project.shots.findIndex(item => item.id === shotId);
-    if (index < 0) return { status: 'shot-unavailable' };
-    const shot = target.project.shots[index]!;
+  async function openingContext(current: Episode, previous: Episode | undefined, shotId: string, identities: Set<string>, series: Series,
+    command: Extract<DesktopSeriesCommand, { action: 'query' }>) {
+    const wrap = (report: Record<string, unknown>, presentIdentityIds: string[] = []) => ({ report, presentIdentityIds });
+    const saved = await verify(current);
+    if (saved.status !== 'verified') return wrap({ status: saved.status });
+    const live = command.openingSession;
+    const currentSnapshot = live ? options.readLiveOpeningSnapshot?.(saved.root) : undefined;
+    if (live && (!currentSnapshot || live.projectId !== current.projectId || currentSnapshot.project.id !== live.projectId ||
+      currentSnapshot.openInstanceId !== live.instanceId || currentSnapshot.revision !== live.expectedRevision)) {
+      return wrap({ status: 'stale-live-context' });
+    }
+    const targetProject = currentSnapshot?.project ?? saved.project;
+    const currentSource = currentSnapshot ? { kind: 'live' as const, projectId: targetProject.id, revision: currentSnapshot.revision,
+      instanceId: currentSnapshot.openInstanceId, dirty: currentSnapshot.dirty } :
+      { kind: 'saved' as const, projectId: targetProject.id, updatedAt: targetProject.updatedAt };
+    const index = targetProject.shots.findIndex(item => item.id === shotId);
+    if (index < 0) return wrap({ status: 'shot-unavailable', currentSource });
+    const shot = targetProject.shots[index]!;
+    const boundLayer = (episode: Episode, project: Project, input: typeof shot, identityId: string) => {
+      const binding = series.bindings.find(item => item.episodeId === episode.episodeId && item.identityId === identityId);
+      const layers = binding ? input.layers.filter(layer => matchesLayer(project, binding, input, layer)) : [];
+      return binding && layers.length === 1 ? { binding, layerId: layers[0]!.id } : undefined;
+    };
+    const present = new Map([...identities].slice(0, 24).flatMap(identityId => {
+      const target = boundLayer(current, targetProject, shot, identityId);
+      return target ? [[identityId, target] as const] : [];
+    }));
+    const presentIdentityIds = [...present.keys()];
     const previousEpisode = index > 0 ? current : previous;
-    if (!previousEpisode) return { status: 'no-previous-shot', shotId };
-    const prior = previousEpisode === current ? target : await verify(previousEpisode);
-    if (prior.status !== 'verified') return { status: prior.status, episodeId: previousEpisode.episodeId };
+    const reportBase = { shotId, currentSource, storyTime: command.storyTime ?? current.story.start,
+      ...(command.openingGoal ? { goal: command.openingGoal } : {}), intent: command.continuityIntent ?? 'review' };
+    if (!previousEpisode) return wrap({ ...reportBase, status: 'no-previous-shot' }, presentIdentityIds);
+    const prior = previousEpisode === current ? { status: 'verified' as const, project: targetProject } : await verify(previousEpisode);
+    if (prior.status !== 'verified') return wrap({ ...reportBase, status: prior.status, episodeId: previousEpisode.episodeId }, presentIdentityIds);
     const previousShot = previousEpisode === current ? prior.project.shots[index - 1] : prior.project.shots.at(-1);
-    if (!previousShot) return { status: 'no-previous-shot', shotId };
+    if (!previousShot) return wrap({ ...reportBase, status: 'no-previous-shot' }, presentIdentityIds);
     const previousTimeMs = lastValidFrameTime(previousShot.durationMs - 1);
     const priorFrame = evaluateShotAtTime(previousShot, previousTimeMs, prior.project);
-    const currentFrame = evaluateShotAtTime(shot, 0, target.project);
+    const currentFrame = evaluateShotAtTime(shot, 0, targetProject);
+    const previousLayers = new Set<string>(), currentLayers = new Set<string>();
     const observations = [];
     for (const identityId of [...identities].slice(0, 24)) {
-      const extract = (episode: Episode, project: Project, input: typeof shot, timeMs: number, frame: EvaluatedShot) => {
-        const binding = series.bindings.find(item => item.episodeId === episode.episodeId && item.identityId === identityId);
-        const layers = binding ? input.layers.filter(layer => matchesLayer(project, binding, input, layer)) : [];
-        if (!binding || layers.length !== 1) return null;
-        const evidence = { shotId: input.id, layerId: layers[0]!.id, timeMs };
-        const projection = sample(project, binding, evidence, frame);
+      const extract = (episode: Episode, project: Project, input: typeof shot, timeMs: number, frame: EvaluatedShot, isOpening = false) => {
+        const target = isOpening ? present.get(identityId) : boundLayer(episode, project, input, identityId);
+        if (!target) return null;
+        (isOpening ? currentLayers : previousLayers).add(target.layerId);
+        const evidence = { shotId: input.id, layerId: target.layerId, timeMs };
+        const projection = sample(project, target.binding, evidence, frame);
         return projection ? { project, evidence, projection, context: {
           episodeId: episode.episodeId, identityId, topic: 'pose', story: episode.story,
         } } : null;
       };
       const before = extract(previousEpisode, prior.project, previousShot, previousTimeMs, priorFrame);
-      const after = extract(current, target.project, shot, 0, currentFrame);
+      const after = extract(current, targetProject, shot, 0, currentFrame, true);
       if (!before || !after) {
         observations.push({ identityId, status: 'missing-or-ambiguous-appearance-in-shot' });
         continue;
       }
       const comparison = compareProjections(series, before, after);
+      const appearance = compareProjections(series, { ...before, context: { ...before.context, topic: 'appearance' } },
+        { ...after, context: { ...after.context, topic: 'appearance' } });
+      const suggestedEdits = live && command.continuityIntent !== 'intentional-change' ? suggestOpeningEdits({
+        current: targetProject, shot, layerId: after.evidence.layerId, session: live,
+        previous: before.projection, live: after.projection, changes: comparison.changes,
+      }) : [];
       observations.push({
         identityId, status: 'compared',
         previous: { projectId: before.project.id, evidence: before.evidence, projection: before.projection },
         current: { projectId: after.project.id, evidence: after.evidence, projection: after.projection },
-        ...comparison,
-        // A cut can intentionally stage a new pose. Return a suggestion, never apply it.
-        suggestion: comparison.changes.length ? 'Review the cut; keep the current staging if intentional or match the prior framing/pose.' : undefined,
+        ...comparison, appearance, suggestedEdits,
+        ...(comparison.changes.length && command.continuityIntent !== 'intentional-change' ?
+          { suggestion: 'Review the cut; intentional changes are allowed. Only apply a selected native edit.' } : {}),
       });
     }
-    return { status: 'compared', shotId, previousEpisodeId: previousEpisode.episodeId,
-      previousShotId: previousShot.id, previousTimeMs, observations };
+    // A supplied live context is authoritative only while revision and open
+    // instance still match after reading prior episodes.
+    if (live) {
+      const checked = options.readLiveOpeningSnapshot?.(saved.root);
+      if (!checked || checked.openInstanceId !== live.instanceId || checked.revision !== live.expectedRevision ||
+        checked.project.id !== targetProject.id) return wrap({ status: 'stale-live-context' });
+    }
+    const historySource = previousEpisode === current ? currentSource :
+      { kind: 'saved' as const, projectId: prior.project.id, updatedAt: prior.project.updatedAt };
+    const sceneIdentities = (episode: Episode, project: Project, input: typeof shot) => series.bindings
+      .filter(binding => binding.kind === 'scene' && binding.episodeId === episode.episodeId &&
+        input.layers.some(layer => matchesLayer(project, binding, input, layer)))
+      .map(binding => binding.identityId);
+    const previousSceneIds = sceneIdentities(previousEpisode, prior.project, previousShot);
+    const currentSceneIds = sceneIdentities(current, targetProject, shot);
+    const sceneContinuity = previousSceneIds.length !== 1 || currentSceneIds.length !== 1 ? 'unverified'
+      : previousSceneIds[0] === currentSceneIds[0] ? 'same-bound-scene' : 'different-bound-scene';
+    return wrap({ ...reportBase, status: 'compared', previousEpisodeId: previousEpisode.episodeId,
+      previousShotId: previousShot.id, previousTimeMs, historySource, sceneContinuity,
+      previousFacts: openingShotFacts(prior.project, previousShot, previousTimeMs, previousLayers, priorFrame),
+      currentFacts: openingShotFacts(targetProject, shot, 0, currentLayers, currentFrame), observations }, presentIdentityIds);
   }
 
   async function save(store: Store): Promise<void> {

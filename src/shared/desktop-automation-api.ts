@@ -1,3 +1,4 @@
+import { DirectorUnitRevisionSchema } from './desktop-automation-revision-api';
 import { ExportCacheActionSchema } from './export-cache';
 import { DerivativeSchema } from './export-review';
 import { QueueActionSchema, QueueSubmissionSchema } from './export-queue';
@@ -33,7 +34,7 @@ import { FlaRenderTargetIdSchema, FlaRenderableTargetDirectoryQuerySchema, FlaSt
 import { FlaSoundImportRequestSchema } from './fla-sound-api';
 import { AssetImportErrorSchema, SelectedSourceVersionSchema } from './asset-import-api';
 import { ProjectNameSchema } from './project-api';
-import { SHOT_MIN_DURATION_MS } from '../domain/constants';
+import { CHARACTER_ACTION_SOURCE_MAX_RATE, CHARACTER_ACTION_SOURCE_MIN_RATE, SHOT_MIN_DURATION_MS } from '../domain/constants';
 import { BodyPlacementSchema, CharacterArmChainKindSchema, CharacterArmChainSchema, FacePlacementSchema, CharacterBoneSchema, CharacterFaceGraphicSourceSchema, CharacterPartSchema, CharacterPartTransformSchema, CharacterPartVisualSourceSchema, MouthPoseSetSchema } from '../domain/models/character';
 import { NameSchema } from '../domain/models/common';
 import { AssetKeywordsSchema, AudioAssetUsageSchema, ImageAssetUsageSchema } from '../domain/models/asset';
@@ -649,7 +650,20 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('resource.source'), ...Scene, expectedRevision: TimeMsSchema, sourceRoot: ProjectPathSchema,
     includeWholeShots: z.boolean().optional() }),
   z.strictObject({ name: z.literal('resource.preview'), ...ResourceSelection }),
-  z.strictObject({ name: z.literal('resource.apply'), ...ResourceSelection }),
+  z.strictObject({ name: z.literal('resource.apply'), ...ResourceSelection,
+    historicalUse: z.strictObject({ seriesId: z.string().min(1).max(128), resourceRecordId: z.string().min(1).max(128),
+      sourceProjectId: z.uuid(), sourceRoot: ProjectPathSchema, sourceProjectUpdatedAt: z.string().datetime(),
+      placement: z.discriminatedUnion('kind', [
+        z.strictObject({ kind: z.literal('new-shot') }),
+        z.strictObject({ kind: z.literal('segment'), shotId: z.uuid(), startMs: TimeMsSchema }),
+        z.strictObject({ kind: z.literal('motion-preset'), shotId: z.uuid(), layerId: z.uuid(), timeMs: TimeMsSchema }),
+        z.strictObject({ kind: z.literal('recipe'), shotId: z.uuid(), layerId: z.uuid(), startMs: TimeMsSchema,
+          bindings: RecipeShape.bindings }),
+        z.strictObject({ kind: z.literal('character-action'), shotId: z.uuid(), layerId: z.uuid(), startMs: TimeMsSchema,
+          endMs: TimeMsSchema, playbackRate: z.number().min(CHARACTER_ACTION_SOURCE_MIN_RATE).max(CHARACTER_ACTION_SOURCE_MAX_RATE).optional() }).refine(input => input.startMs < input.endMs, 'Choose a positive action interval.'),
+      ]),
+    }).optional(),
+  }).refine(input => !input.historicalUse || input.resources.length === 1, 'Historical application requires exactly one explicit resource.'),
   FormalFlaRasterSelectionSchema.extend({ name: z.literal('fla.raster.import'), ...Scene, expectedRevision: TimeMsSchema }),
   z.strictObject({ name: z.literal('fla.video.import'), ...Scene, expectedRevision: TimeMsSchema,
     jobId: z.uuid(), operationId: z.uuid(), videoName: FlaVideoImportRequestSchema.shape.videoName,
@@ -897,7 +911,8 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     z.strictObject({ kind: z.literal('capture'), name: NameSchema, startMs: TimeMsSchema, endMs: TimeMsSchema,
       partIds: z.array(z.uuid()).min(1), headAnchorPartId: z.uuid().optional() }),
     z.strictObject({ kind: z.literal('place'), actionId: z.uuid(), eventId: z.uuid().optional(), name: NameSchema.optional(),
-      startMs: TimeMsSchema, endMs: TimeMsSchema, weight: z.number().min(0).max(1).optional() }),
+      startMs: TimeMsSchema, endMs: TimeMsSchema, weight: z.number().min(0).max(1).optional(),
+      playbackRate: z.number().min(CHARACTER_ACTION_SOURCE_MIN_RATE).max(CHARACTER_ACTION_SOURCE_MAX_RATE).optional() }),
     z.strictObject({ kind: z.literal('remove'), eventId: z.uuid() }),
   ]) }),
   z.strictObject({ name: z.literal('action.source.edit'), ...GuardedScene, layerId: z.uuid(), eventId: z.uuid(), expectedActionId: z.uuid(),
@@ -1071,6 +1086,7 @@ export const DesktopAutomationSocketCommandSchema = z.discriminatedUnion('name',
     script: z.union([ProductionScriptSchema, z.strictObject({ staged: z.string().regex(/^[a-f0-9]{64}$/u) })]),
     expectedRevision: TimeMsSchema, operationId: z.uuid(), generation: z.uuid().optional(), allowPartialConfirm: z.boolean().optional() }),
   z.strictObject({ name: z.literal('production.status'), ...Scene, operationId: z.uuid(), generation: z.uuid().optional(),
+    view: z.literal('feedback').optional(),
     unit: z.strictObject({ id: z.string().regex(/^[a-zA-Z][\w-]{0,63}$/u),
       offset: TimeMsSchema.max(10_000).optional(), limit: z.number().int().min(1).max(50).optional() }).optional() }),
   z.strictObject({ name: z.literal('production.cancel'), ...Scene, operationId: z.uuid(), generation: z.uuid().optional() }),
@@ -1126,7 +1142,8 @@ export const DesktopAutomationRendererRequestSchema = z.object({
   sessionId: z.uuid(),
   appVersion: z.string(),
   deadlineMs: z.number().int().positive(),
-  command: DesktopAutomationCommandSchema,
+  command: z.discriminatedUnion('name', [...DesktopAutomationCommandSchema.options,
+    z.strictObject({ name: z.literal('director.unit.apply'), ...Scene, expectedRevision: TimeMsSchema, revision: DirectorUnitRevisionSchema })]),
   flaSequence: DesktopFlaSequenceManifestSchema.optional(),
   flaVideoSessionId: z.uuid().optional(),
   productionOperationId: z.uuid().optional(),
@@ -1141,7 +1158,7 @@ export const DesktopAutomationRendererRequestSchema = z.object({
 export const DesktopAutomationResultSchema = z.discriminatedUnion('ok', [
   z.object({ ok: z.literal(true), data: z.record(z.string(), z.unknown()) }).strict(),
   z.object({ ok: z.literal(false), code: z.enum([
-    'INVALID_REQUEST', 'UNAUTHORIZED', 'UNAVAILABLE', 'TIMEOUT', 'NO_PROJECT', 'STALE_SESSION', 'NOT_FOUND', 'REVISION_CONFLICT', 'PAUSED', 'UNSAVED_CHANGES', 'COMMAND_FAILED',
+    'INVALID_REQUEST', 'UNAUTHORIZED', 'UNAVAILABLE', 'TIMEOUT', 'NO_PROJECT', 'STALE_SESSION', 'NOT_FOUND', 'REVISION_CONFLICT', 'PAUSED', 'UNSAVED_CHANGES', 'COMMAND_FAILED', 'BUDGET_EXHAUSTED',
   ]), message: z.string(), recovery: ProjectResourceImportRecoverySchema.extend({
     residualPaths: z.union([ProjectResourceImportRecoverySchema.shape.residualPaths, AssetImportErrorSchema.shape.residualPaths]),
   }).optional(), outcomeUnknown: z.boolean().optional(),
