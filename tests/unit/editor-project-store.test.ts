@@ -472,3 +472,95 @@ it('shares validated motion layers and ordered arrays across an event-only edit,
   expect(current()).toBe(detached);
   expect(owner(current())).toBeUndefined();
 });
+
+it('publishes canonical, revision-scoped ChangeSets on the existing edit and history path', () => {
+  const store = new EditorProjectStore();
+  const project = buildProject();
+  const otherShot = { ...project.shots[0]!, id: '50000000-0000-4000-8000-000000000008', name: 'Elsewhere' };
+  const changes = vi.fn();
+  const release = store.subscribeChanges(changes);
+  store.open('D:/project.pandastage', { ...project, shots: [project.shots[0]!, otherShot] });
+  expect(changes).toHaveBeenLastCalledWith(expect.objectContaining({
+    instanceChanged: true, previousRevision: null, revision: 0, shotListChanged: true,
+  }));
+
+  const initial = store.getSnapshot()!.project;
+  const editSecond = store.editProject(current => ({
+    ...current, shots: [current.shots[0]!, { ...current.shots[1]!, name: '  Revised  ' }],
+  }));
+  expect(editSecond.shots[1]?.name).toBe('Revised');
+  expect(editSecond.shots[0]).toBe(initial.shots[0]);
+  expect(changes).toHaveBeenLastCalledWith({
+    instanceId: store.getProjectInstanceId(), instanceChanged: false,
+    previousRevision: 0, revision: 1, dirtyChanged: true,
+    changedFields: ['shots'], shotListChanged: false, changedShotIds: [otherShot.id],
+  });
+
+  const beforeNoOp = changes.mock.calls.length;
+  store.editProject(current => ({
+    ...current, shots: [current.shots[0]!, { ...current.shots[1]!, name: ' Revised ' }],
+  }));
+  expect(changes).toHaveBeenCalledTimes(beforeNoOp);
+  expect(store.history.getSnapshot().undoCount).toBe(1);
+  expect(store.undo()).toBe(true);
+  expect(changes).toHaveBeenLastCalledWith(expect.objectContaining({
+    previousRevision: 1, revision: 2, changedFields: ['shots'], changedShotIds: [otherShot.id],
+  }));
+  expect(store.redo()).toBe(true);
+  store.markSaved(store.getSnapshot()!.project, 3);
+  expect(changes).toHaveBeenLastCalledWith(expect.objectContaining({
+    previousRevision: 3, revision: 3, changedFields: [], changedShotIds: [],
+    dirtyChanged: true, shotListChanged: false,
+  }));
+
+  store.editProject(current => ({ ...current, shots: [...current.shots].reverse() }));
+  expect(changes).toHaveBeenLastCalledWith(expect.objectContaining({
+    changedShotIds: [], changedFields: ['shots'], shotListChanged: true,
+  }));
+  store.clear();
+  expect(changes).toHaveBeenLastCalledWith(expect.objectContaining({
+    revision: null, instanceChanged: true, shotListChanged: true,
+    changedShotIds: [otherShot.id, IDS.shot],
+  }));
+  release();
+});
+
+it('validates changed Shots locally and falls back to full guards on reference or topology changes', () => {
+  const store = new EditorProjectStore();
+  const project = buildProject();
+  const otherShot = { ...project.shots[0]!, id: '50000000-0000-4000-8000-000000000008' };
+  store.open('D:/project.pandastage', { ...project, shots: [project.shots[0]!, otherShot] });
+  const fullParse = vi.spyOn(ProjectSchema, 'parse');
+  try {
+    const changed = store.editProject(current => ({
+      ...current,
+      shots: [current.shots[0]!, { ...current.shots[1]!, name: 'Edited locally' }],
+    }));
+    expect(fullParse).not.toHaveBeenCalled();
+    expect(changed.shots[1]?.name).toBe('Edited locally');
+
+    const beforeFailure = store.getSnapshot();
+    expect(() => store.editProject(current => ({
+      ...current,
+      shots: [current.shots[0]!, {
+        ...current.shots[1]!,
+        defaultSubtitleStyleId: '40000000-0000-4000-8000-000000000099',
+      }],
+    }))).toThrow('unknown subtitle style');
+    expect(store.getSnapshot()).toBe(beforeFailure);
+
+    // Changing a shared catalog must revalidate even an unchanged reference
+    // in a different Shot, with the original full-project issue paths.
+    expect(() => store.editProject(current => ({
+      ...current, assets: current.assets.filter(asset => asset.id !== IDS.assetBg),
+    }))).toThrow('unknown or non-image asset');
+    expect(() => store.editProject(current => ({
+      ...current, shots: [current.shots[0]!, { ...current.shots[1]!, id: IDS.shot }],
+    }))).toThrow('Duplicate id');
+    expect(fullParse).toHaveBeenCalledTimes(3);
+    expect(store.getSnapshot()).toBe(beforeFailure);
+    expect(store.history.getSnapshot().undoCount).toBe(1);
+  } finally {
+    fullParse.mockRestore();
+  }
+});

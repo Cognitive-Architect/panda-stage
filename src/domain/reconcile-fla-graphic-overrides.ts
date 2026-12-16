@@ -17,28 +17,27 @@ export function reconcileFlaGraphicLayerOverrides(
   previous: Project,
   next: Project,
 ): Project {
-  // Index only when this edit actually has overrides to reconcile. Ordinary
-  // bitmap/timeline edits should not build lookup tables for unused overrides.
-  const indexLayers = () => new Map(
-    previous.shots.flatMap((shot) =>
-      shot.layers.map((layer) => [layer.id, layer] as const),
-    ),
-  );
+  const previousShots = new Map(previous.shots.map(shot => [shot.id, shot]));
+  const sameAnimations = previous.animations === next.animations;
   const indexAnimations = (project: Project) => new Map(
     project.animations.map((animation) => [animation.id, animation]),
   );
-  let previousLayers: ReturnType<typeof indexLayers> | undefined;
   let nextAnimations: ReturnType<typeof indexAnimations> | undefined;
   let previousAnimations: ReturnType<typeof indexAnimations> | undefined;
   const sameGraphicDependencies = new Map<string, boolean>();
   let projectChanged = false;
   const shots = next.shots.map((shot) => {
+    const previousShot = previousShots.get(shot.id);
+    if (previousShot === shot && sameAnimations) return shot;
+    let previousLayers: Map<string, Project['shots'][number]['layers'][number]> | undefined;
     let shotChanged = false;
     const layers = shot.layers.map((layer) => {
       const overrides = layer.flaGraphicInstanceTransformOverrides;
       const shapeOverrides = layer.flaGraphicInstanceShapeOverrides;
       if (!overrides && !shapeOverrides) return layer;
-      previousLayers ??= indexLayers();
+      // Layer IDs are only unique within their Shot. Never compare sources
+      // against a second occurrence in a different Shot.
+      previousLayers ??= new Map(previousShot?.layers.map(prior => [prior.id, prior]));
       const prior = previousLayers.get(layer.id);
       if (
         prior &&

@@ -73,15 +73,23 @@ type ShotLike = Pick<
 export function validateProjectReferences(
   project: Omit<ProjectData, 'schemaVersion'>,
   context: z.RefinementCtx,
+  scope: 'whole-project' | 'changed-shots' = 'whole-project',
 ): void {
-  validateUniqueIds(project.assets, ['assets'], context);
-  validateUniqueIds(project.animations, ['animations'], context);
-  validateUniqueNames(project.animations, ['animations'], context);
-  validateUniqueIds(project.characters, ['characters'], context);
-  validateUniqueNames(project.characters, ['characters'], context);
-  validateUniqueIds(project.voiceProfiles, ['voiceProfiles'], context);
-  validateUniqueIds(project.subtitleStyles, ['subtitleStyles'], context);
-  validateUniqueIds(project.shots, ['shots'], context);
+  // Local parsing is private to edits whose catalog references and ordered
+  // Shot IDs match a previously validated Project. Cross-Shot constraints
+  // must stay in the full branch; everything below the Shot checks is
+  // exercised by both the local and full paths.
+  const validateCatalogs = scope === 'whole-project';
+  if (validateCatalogs) {
+    validateUniqueIds(project.assets, ['assets'], context);
+    validateUniqueIds(project.animations, ['animations'], context);
+    validateUniqueNames(project.animations, ['animations'], context);
+    validateUniqueIds(project.characters, ['characters'], context);
+    validateUniqueNames(project.characters, ['characters'], context);
+    validateUniqueIds(project.voiceProfiles, ['voiceProfiles'], context);
+    validateUniqueIds(project.subtitleStyles, ['subtitleStyles'], context);
+    validateUniqueIds(project.shots, ['shots'], context);
+  }
 
   const assets = new Map(project.assets.map((asset) => [asset.id, asset]));
   const animations = new Map(
@@ -105,7 +113,7 @@ export function validateProjectReferences(
     project.subtitleStyles.map((style) => style.id),
   );
 
-  project.animations.forEach((animation, animationIndex) => {
+  if (validateCatalogs) project.animations.forEach((animation, animationIndex) => {
     const isFlaGraphic = 'kind' in animation && animation.kind === 'fla-graphic';
     const structure = isFlaGraphic ? animation.structure : undefined;
     const validatedNestedDefinitions = new Set<string>();
@@ -208,7 +216,7 @@ export function validateProjectReferences(
     });
   });
 
-  project.characters.forEach((character, characterIndex) => {
+  if (validateCatalogs) project.characters.forEach((character, characterIndex) => {
     for (const [poseIndex, pose] of (character.mouthPoseSet?.poses ?? []).entries()) {
       const path = ['characters', characterIndex, 'mouthPoseSet', 'poses', poseIndex];
       if (pose.source.kind === 'fla-graphic') {
@@ -493,7 +501,7 @@ export function validateProjectReferences(
     }
   });
 
-  project.voiceProfiles.forEach((profile, profileIndex) => {
+  if (validateCatalogs) project.voiceProfiles.forEach((profile, profileIndex) => {
     if (!characters.has(profile.characterId)) {
       addIssue(
         context,
@@ -503,7 +511,7 @@ export function validateProjectReferences(
     }
   });
 
-  if (project.shotTemplates) {
+  if (validateCatalogs && project.shotTemplates) {
     validateUniqueIds(project.shotTemplates, ['shotTemplates'], context);
     validateUniqueNames(project.shotTemplates, ['shotTemplates'], context);
   }
@@ -1111,7 +1119,7 @@ export function validateProjectReferences(
     validateShotContent(shot, ['shots', shotIndex]);
   });
 
-  project.shotTemplates?.forEach((template, templateIndex) => {
+  if (validateCatalogs) project.shotTemplates?.forEach((template, templateIndex) => {
     const snapshot = template.snapshot;
     validateShotContent(
       {
@@ -1132,7 +1140,7 @@ export function validateProjectReferences(
   const sharedScenesById = new Map(
     (project.sharedScenes ?? []).map((scene) => [scene.id, scene]),
   );
-  (project.sharedScenes ?? []).forEach((scene, sceneIndex) => {
+  if (validateCatalogs) (project.sharedScenes ?? []).forEach((scene, sceneIndex) => {
     scene.members.forEach((member, memberIndex) => {
       const sourcePath = ['sharedScenes', sceneIndex, 'members', memberIndex, 'source'];
       if (member.source.kind === 'asset') {

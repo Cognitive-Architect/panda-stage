@@ -3,6 +3,7 @@ import {
   reconcileFlaGraphicLayerOverrides,
   reconcileSharedSceneLocalOverrides,
   scanAssetReferences,
+  tryParseProjectShotEdit,
   type Asset,
   type Layer,
   type Project,
@@ -13,6 +14,7 @@ import type {
 } from '../../history/HistoryCommand';
 import { HistoryStore } from '../../history/HistoryStore';
 import { ProjectCommand } from '../../history/commands/ProjectCommand';
+import { describeProjectChangeSet, type EditorProjectChangeSet } from './editorProjectChangeSet';
 
 function reuseUnchangedArray<T>(previous: T[], next: T[]): T[] {
   return previous.length === next.length && next.every((value, index) => value === previous[index])
@@ -119,6 +121,7 @@ interface ActiveEditorProjectOperation {
 }
 
 type Listener = () => void;
+type ChangeListener = (change: EditorProjectChangeSet) => void;
 
 export class EditorProjectStore {
   private snapshot: EditorProjectSnapshot | null = null;
@@ -132,6 +135,9 @@ export class EditorProjectStore {
   private pendingCommitJson: { readonly project: Project; readonly json: string } | null = null;
   private assetDeletion: { readonly assetIds: ReadonlySet<string>; readonly primaryId: string } | null = null;
   private readonly listeners = new Set<Listener>();
+  private readonly changeListeners = new Set<ChangeListener>();
+  private publishedSnapshot: EditorProjectSnapshot | null = null;
+  private publishedInstanceId: number | null = null;
 
   constructor(readonly history = new HistoryStore()) {}
 
@@ -165,6 +171,12 @@ export class EditorProjectStore {
   readonly subscribe = (listener: Listener): (() => void) => {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
+  };
+
+  /** Scoped consumers can ignore unaffected Project edits without another store. */
+  readonly subscribeChanges = (listener: ChangeListener): (() => void) => {
+    this.changeListeners.add(listener);
+    return () => this.changeListeners.delete(listener);
   };
 
   open(projectRoot: string, rawProject: Project): void {
@@ -279,7 +291,7 @@ export class EditorProjectStore {
     if (rawProject === current.project) {
       return { project: current.project, changed: false };
     }
-    const parsedProject = ProjectSchema.parse(rawProject);
+    const parsedProject = tryParseProjectShotEdit(current.project, rawProject) ?? ProjectSchema.parse(rawProject);
     this.assertSameProject(current.project, parsedProject);
     // Validated immutable catalogs that the domain transform did not replace
     // keep their original identity across motion-only commits and History.
@@ -754,6 +766,16 @@ export class EditorProjectStore {
   }
 
   private emit(): void {
+    const before = this.publishedSnapshot;
+    const beforeInstanceId = this.publishedInstanceId;
+    this.publishedSnapshot = this.snapshot;
+    this.publishedInstanceId = this.activeProjectInstanceId;
+    if (this.changeListeners.size) {
+      const change = describeProjectChangeSet(
+        before, beforeInstanceId, this.snapshot, this.activeProjectInstanceId,
+      );
+      for (const listener of this.changeListeners) listener(change);
+    }
     for (const listener of this.listeners) listener();
   }
 }
