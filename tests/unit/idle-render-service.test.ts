@@ -11,6 +11,23 @@ const status = (service: IdleRenderService) => service.command(target, { kind: '
 
 afterEach(() => { vi.useRealTimers(); });
 
+it('updates focus only for a following plan, preserving a pause and manual shot priorities', () => {
+  vi.useFakeTimers();
+  const service = new IdleRenderService(async () => ready, () => true);
+  const first = '10000000-0000-4000-8000-000000000001';
+  const other = '10000000-0000-4000-8000-000000000002';
+  const move = { kind: 'focus' as const, focus: { shotId: other, timeMs: 3000 } };
+  service.command(target, schedule);
+  expect(service.command(target, move)).not.toHaveProperty('hints');
+  const hints = { first: [first], later: [other], followEditor: true };
+  service.command(target, IdleRenderActionSchema.parse({ ...schedule, hints }));
+  service.command(target, { kind: 'pause' });
+  expect(service.command({ ...target, instanceId: 99 }, move)).toEqual({ phase: 'inactive' });
+  expect(service.command(target, move)).toMatchObject({ phase: 'paused', hints: { ...hints, focus: move.focus } });
+  expect(service.command(target, { kind: 'resume' })).toMatchObject({ phase: 'waiting', hints: { ...hints, focus: move.focus } });
+  service.stop();
+});
+
 it('coalesces edits, drains the interrupted renderer and ignores late progress and completion', async () => {
   vi.useFakeTimers();
   let settle!: () => void;

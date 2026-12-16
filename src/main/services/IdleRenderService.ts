@@ -42,6 +42,10 @@ export class IdleRenderService {
       this.stop();
       return { phase: 'cancelled' };
     }
+    if (action.kind === 'focus' && task.plan.hints?.followEditor) {
+      task.plan = { ...task.plan, hints: { ...task.plan.hints, focus: action.focus } };
+      if (task.phase === 'preparing' || task.phase === 'rendering') this.activity();
+    }
     if (action.kind === 'pause') {
       task.phase = 'paused';
       this.interrupt();
@@ -51,6 +55,7 @@ export class IdleRenderService {
       this.arm();
     }
     return { phase: task.phase, revision: task.revision, mode: task.plan.mode ?? 'balanced', scope: task.plan.scope,
+      ...(task.plan.hints && { hints: task.plan.hints }),
       completedFrames: task.completedFrames, totalFrames: task.totalFrames, interruptions: task.interruptions,
       ...(task.result && { result: task.result }), ...(task.reason && { reason: task.reason }) };
   }
@@ -166,7 +171,7 @@ export function idleRenderer(options: ExportPreparationServiceOptions, service: 
       const input = await preparation.acquireCandidateForExport(id);
       try {
         signal.throwIfAborted();
-        return await service.renderIdle(input, signal, progress);
+        return await service.renderIdle(input, signal, progress, plan.hints);
       } finally { await preparation.finalizeCandidateExport(id); }
     } finally {
       signal.removeEventListener('abort', cancel);

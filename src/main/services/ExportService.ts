@@ -1,3 +1,4 @@
+import type { IdleShotHints } from '../../shared/export-idle';
 import type { ExportReuseEstimate } from '../../shared/export-production-check';
 import { ExportReplacementRecoveryError } from './FileSystemService';
 import { readFrozenMediaBytes } from './ExportPreparationService';
@@ -227,6 +228,7 @@ export interface FullProbeExportHandle {
 }
 
 export interface IdleRenderResult {
+  firstSegment?: { shotId: string; timeMs: number };
   status: 'ready' | 'partial' | 'skipped';
   reason?: string;
   totalFrames: number;
@@ -239,6 +241,7 @@ export interface IdleRenderResult {
 type IdleProgress = (completed: number, total: number) => void;
 
 interface ActiveJob {
+  idleHints?: IdleShotHints;
   idleProgress?: IdleProgress;
   jobId: string;
   controller: AbortController;
@@ -315,7 +318,8 @@ export class ExportService {
   }
 
   /** Private work never claims an output or presents a formal export progress dialog. */
-  async renderIdle(input: FrozenExportInput, signal: AbortSignal, progress: IdleProgress): Promise<IdleRenderResult> {
+  async renderIdle(input: FrozenExportInput, signal: AbortSignal, progress: IdleProgress,
+    hints?: IdleShotHints): Promise<IdleRenderResult> {
     const { candidate } = input;
     const { project, scope, renderSettings: settings } = candidate;
     const { shots, durationMs } = scope ? resolveExportScope(project, scope) :
@@ -333,6 +337,7 @@ export class ExportService {
     signal.throwIfAborted();
     if (this.activeJob || this.foregroundOwnsRenderer || this.foregroundRequest || this.cacheChange) return skip('busy');
     const active = this.createJob({ durationMs, fps: settings.fps, idleProgress: progress });
+    active.idleHints = hints;
     const abort = () => this.cancelJob(active.jobId);
     signal.addEventListener('abort', abort, { once: true });
     try {
@@ -1793,6 +1798,7 @@ export class ExportService {
         videoSupply,
       );
       let segmented: FrameExportMetrics | undefined;
+      let firstSegment: IdleRenderResult['firstSegment'];
       const segmentPreference = process.env.PANDA_STAGE_EXPORT_INDEPENDENT_MP4;
       const shotPayload = checkpoint?.trackOnly && segmentPreference !== '0'
         ? rgbaAttemptId ? 'rgba' : segmentPreference === '1' ? 'png' : undefined
@@ -1811,7 +1817,7 @@ export class ExportService {
           const ordinaryAttempt = rgbaAttemptId;
           if (shotPayload !== 'rgba') rgbaAttemptId = undefined;
           try {
-            const schedule = segmentSchedule(plan, frameSchedule, idle);
+            const schedule = segmentSchedule(plan, frameSchedule, idle, active.idleHints);
             const result = await runIndependentMp4({
               layout: schedule.layout, directory: jobDirectory, outputPath: silentVideoPath,
               cacheRoot: path.dirname(this.visualIntermediate.checkpointDirectory), cacheOwner: owner, cachePlan,
@@ -1824,6 +1830,8 @@ export class ExportService {
               fs: this.fileSystem, signal, render: io => renderAttempt(io, schedule.frames),
               verifyRoute: () => Boolean(this.visualIntermediate?.active) && rendererPath === this.renderer.visualCacheIdentity,
             });
+            const first = schedule.layout[0];
+            if (idle && first?.shotId) firstSegment = { shotId: first.shotId, timeMs: first.localStartMs ?? 0 };
             segmented = { ...result.renderResult, encodedSegmentsReused: result.encodedSegmentsReused,
               encodedFramesReused: result.encodedFramesReused, repeatedSegmentFrames: result.repeatedSegmentFrames };
             record.diagnostics = [...(record.diagnostics ?? []), `独立 MP4 画轨：复用 ${result.encodedSegmentsReused} 段 / ${result.encodedFramesReused} 帧。`];
@@ -1963,7 +1971,8 @@ export class ExportService {
         jobDirectory = null;
         this.throwIfCancelled(active);
         await visualReuse?.publish();
-        return { status: ready ? 'ready' : 'partial', totalFrames: record.totalFrames, renderedFrames, encoderInputFrames,
+        return { status: ready ? 'ready' : 'partial', ...(firstSegment && { firstSegment }),
+          totalFrames: record.totalFrames, renderedFrames, encoderInputFrames,
           encodedReuseFrames: restoredVideo ? record.totalFrames : render.encodedFramesReused ?? 0,
           elapsedMs: Math.round(performance.now() - startedAt) };
       }

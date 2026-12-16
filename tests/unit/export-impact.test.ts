@@ -82,6 +82,14 @@ it('renders approved shots first in the background, retaining authored clocks, l
   expect(background.layout.map(chunk => chunk.shotId)).toEqual([final.id, final.id, IDS.shot, IDS.shot]);
   expect(rendered[0]?.shotId).toBe(final.id);
   expect(rendered.sort((a, b) => a.frameIndex - b.frameIndex)).toEqual(original);
+  const hints = { first: [IDS.shot], later: [final.id], focus: { shotId: final.id, timeMs: 2300 } };
+  const manual = segmentSchedule(current, frames, true, hints);
+  expect(manual.layout.map(chunk => chunk.shotId)).toEqual([IDS.shot, IDS.shot, final.id, final.id]);
+  const focus = segmentSchedule(current, frames, true, { focus: hints.focus });
+  expect(focus.layout[0]).toEqual(current[3]);
+  expect([...focus.frames()][0]).toEqual(original[current[3]!.from]);
+  expect([...focus.frames()].sort((a, b) => a.frameIndex - b.frameIndex)).toEqual(original);
+  expect(segmentSchedule(current, frames, false, hints).layout).toBe(current);
   const foreground = segmentSchedule(current, frames, false);
   expect(foreground.layout).toEqual(previous.map((chunk, i) => i < 2 ? chunk : { ...chunk, priority: true }));
   expect([...foreground.frames()]).toEqual(original);

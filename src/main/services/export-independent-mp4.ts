@@ -8,6 +8,7 @@ import { evaluateAnimationTrackAtTime } from '../../domain/evaluate-animation-co
 import { normalizeShotTimeMs } from '../../domain/evaluate-shot-at-time';
 import { approvedShotIds } from '../../domain/services/ShotFinalService';
 import type { Shot } from '../../domain/models';
+import type { IdleShotHints } from '../../shared/export-idle';
 import type { ProjectFrameScheduleEntry } from '../../shared/export-types';
 import type { ExportOutputFps } from '../../shared/export-output-profile';
 import type { FrameFileSystem } from './FileSystemService';
@@ -22,7 +23,7 @@ import { frozenVisualInputs, pictureSettings, visualManifest } from './export-vi
 import { prepareRepeatFrame } from './export-repeat-frame';
 
 type Adapter = Pick<FFmpegAdapter, 'encodeIndependentMp4Segment' | 'inspectIndependentMp4' | 'joinIndependentMp4Segments'>;
-type Layout = { from: number; count: number; cacheKey: string; legacyKey?: string; name: string; shotId?: string; priority?: boolean };
+type Layout = { from: number; count: number; cacheKey: string; legacyKey?: string; name: string; shotId?: string; localStartMs?: number; priority?: boolean };
 type Profile = { width: number; height: number; fps: ExportOutputFps; quality?: 'standard' | 'high' | 'compact'; raw?: boolean };
 type FailureStage = '分段渲染与编码' | '片段校验' | '片段拼接' | '成轨校验';
 export class IndependentMp4Error extends Error {
@@ -84,7 +85,7 @@ export async function planShotSegments(candidate: FrozenExportInput['candidate']
     const cacheKey = drawings?.every(Boolean)
       ? hash([projection, drawings])
       : hash([common, keyFor(times)]);
-    layout.push({ from: index - times.length, count: times.length, cacheKey, shotId: current.id,
+    layout.push({ from: index - times.length, count: times.length, cacheKey, shotId: current.id, localStartMs: times[0],
       ...(approved.has(current.id) && { priority: true }),
       name: 'segment-' + String(layout.length).padStart(3, '0') + '.mp4' });
     times = [];
@@ -200,16 +201,32 @@ async function ownedFolder(directory: string): Promise<boolean> {
 
 /** Background rendering can visit approved scenes first, with the original
  * frame numbers and source times. The muxer always receives timeline order. */
-export function segmentSchedule(plan: Layout[], frames: () => Iterable<ProjectFrameScheduleEntry>, idle: boolean) {
-  if (!idle || !plan.some(chunk => chunk.priority) || plan.every(chunk => chunk.priority)) {
-    return { layout: plan, frames };
-  }
-  const approved = new Set(plan.filter(chunk => chunk.priority).map(chunk => chunk.shotId));
+export function segmentSchedule(plan: Layout[], frames: () => Iterable<ProjectFrameScheduleEntry>, idle: boolean,
+  hints?: IdleShotHints) {
+  if (!idle || (!hints && !plan.some(chunk => chunk.priority))) return { layout: plan, frames };
+  const first = new Map([...new Set(hints?.first)].map((id, index) => [id, index]));
+  const later = new Set(hints?.later);
+  const focus = hints?.focus;
+  const near = focus && [...plan].reverse().find(chunk => chunk.shotId === focus.shotId &&
+    (chunk.localStartMs ?? 0) <= focus.timeMs);
+  const rank = (chunk: Layout) => {
+    const id = chunk.shotId;
+    if (id && first.has(id)) return first.get(id)!;
+    if (id && later.has(id)) return first.size + 4;
+    if (chunk === near) return first.size;
+    if (chunk.priority) return first.size + 1;
+    if (id && id === focus?.shotId) return first.size + 2;
+    return first.size + 3;
+  };
+  const layout = [...plan].sort((a, b) => rank(a) - rank(b));
+  if (layout.every((chunk, index) => chunk === plan[index])) return { layout: plan, frames };
   return {
-    layout: [...plan].sort((a, b) => Number(Boolean(b.priority)) - Number(Boolean(a.priority))),
+    layout,
     frames: function* () {
-      for (const preferred of [true, false]) {
-        for (const frame of frames()) if (approved.has(frame.shotId) === preferred) yield frame;
+      // Bounded by maximumSegments. Keep only frame descriptors, not pixels.
+      const timeline = [...frames()];
+      for (const chunk of layout) {
+        for (let i = chunk.from; i < chunk.from + chunk.count; i++) yield timeline[i]!;
       }
     },
   };
