@@ -58,14 +58,6 @@ import type { AutoRigWorkerTask } from './AutoRigComputeWorker';
 import type { AssetImportCompletion, AssetImportService } from '../AssetImportService';
 import { inspectGenesisAsset } from '../genesis-asset-health';
 
-function sameCropRect(
-  a: SplitPartCropRect | undefined,
-  b: SplitPartCropRect | undefined,
-): boolean {
-  if (!a || !b) return false;
-  return a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
-}
-
 function isImageMappingValidForAsset(
   mapping: {
     readonly crop: { readonly width: number; readonly height: number };
@@ -1429,25 +1421,17 @@ export class AutoRigJobService {
           );
         }
 
-        const persistedOrigMapping = targetPart.autoRigBaseline.originalImageMapping;
-        const restoredImageMapping =
-          persistedOrigMapping && isImageMappingValidForAsset(persistedOrigMapping, origAsset)
-            ? { ...persistedOrigMapping }
-            : {
-                sourceWidth: origAsset.width,
-                sourceHeight: origAsset.height,
-                crop: { x: 0, y: 0, width: origAsset.width, height: origAsset.height },
-                exportScale: 1,
-              };
-        const restoredCrop: SplitPartCropRect =
-          targetPart.autoRigBaseline.originalCrop ?? {
-            x: 0,
-            y: 0,
-            width: origAsset.width,
-            height: origAsset.height,
-          };
-        const restoredRestTransform =
-          targetPart.autoRigBaseline.originalRestTransform ?? targetPart.restTransform;
+        const {
+          originalImageMapping: restoredImageMapping,
+          originalCrop: restoredCrop,
+          originalRestTransform: restoredRestTransform,
+        } = targetPart.autoRigBaseline;
+        if (!restoredCrop || !restoredRestTransform || !restoredImageMapping ||
+            !isImageMappingValidForAsset(restoredImageMapping, origAsset)) {
+          throw new Error(
+            '无法精确恢复原始分件：原始裁剪、装配或图片映射缺失或不匹配。当前部件保持不变，仍可重新生成。',
+          );
+        }
         const restoredSlot = targetPart.autoRigBaseline.slot ?? input.slot;
 
         const restoreCompletion: AssetImportCompletion = {
@@ -1615,6 +1599,12 @@ export class AutoRigJobService {
         return restoreReceipt;
       }
 
+      if (input.restoreOriginal) {
+        throw new Error(
+          '无法精确恢复原始分件：缺少可靠的原始分件引用。当前部件保持不变，仍可重新生成。',
+        );
+      }
+
       const replaceMaskOps: AutoSplitMaskOperation[] = [
         ...(draft.lastSplitOptions?.maskOperations ?? []),
       ];
@@ -1639,40 +1629,19 @@ export class AutoRigJobService {
         ...(replaceMaskOps.length > 0 ? { maskOperations: replaceMaskOps } : { maskOperations: undefined }),
       };
 
-      let partDraft: AutoSplitPartResult | null = null;
-      if (input.restoreOriginal) {
-        // R031: Legacy part without persisted `originalAssetId`: only restore from the SAME draft
-        // that actually materialized this character (and whose crop matches any persisted originalCrop).
-        // Never pretend an approximate regeneration from a brand-new draft is an exact restore!
-        const sameDraftOrig =
-          draft.committedCharacterId === input.characterId
-            ? draft.originalSplitParts?.get(input.slot)
-            : undefined;
-        const sameDraftMatchesOriginal =
-          sameDraftOrig &&
-          (!targetPart.autoRigBaseline?.originalCrop ||
-            sameCropRect(sameDraftOrig.crop, targetPart.autoRigBaseline.originalCrop));
-        if (!sameDraftMatchesOriginal) {
-          throw new Error(
-            '无法精确恢复原始分件：当前部件缺少持久化的原始分件引用，无法从新草稿精确还原；当前部件保持不变，如需重新生成请直接执行部件重生成。',
-          );
-        }
-        partDraft = sameDraftOrig;
-      } else {
-        const baseSplit = draft.splitResult ?? splitCharacterImageIntoParts(
-          draft.sourceRgba!,
-          draft.imageRecognition!.personMask,
-          draft.plannedBones,
-          mergedOpts,
-        );
-        partDraft = regenerateSingleSplitPart(
-          draft.sourceRgba!,
-          baseSplit,
-          draft.plannedBones,
-          input.slot,
-          { ...mergedOpts, personMask: draft.imageRecognition!.personMask },
-        );
-      }
+      const baseSplit = draft.splitResult ?? splitCharacterImageIntoParts(
+        draft.sourceRgba!,
+        draft.imageRecognition!.personMask,
+        draft.plannedBones,
+        mergedOpts,
+      );
+      const partDraft = regenerateSingleSplitPart(
+        draft.sourceRgba!,
+        baseSplit,
+        draft.plannedBones,
+        input.slot,
+        { ...mergedOpts, personMask: draft.imageRecognition!.personMask },
+      );
       if (!partDraft) {
         throw new Error(`未能生成部位“${input.slot}”的替换图片，请检查蒙版区域。`);
       }
@@ -1715,8 +1684,8 @@ export class AutoRigJobService {
                 usage: 'character' as const,
                 derivedSource: {
                   ...(draft.sourceAssetId ? { sourceAssetId: draft.sourceAssetId } : {}),
-                  origin: partDraft!.inpaintedPixelCount > 0 ? 'autorig-inpaint' as const : 'autorig-split' as const,
-                  partSlot: partDraft!.slot,
+                  origin: partDraft.inpaintedPixelCount > 0 ? 'autorig-inpaint' as const : 'autorig-split' as const,
+                  partSlot: partDraft.slot,
                 },
               };
             });
@@ -1756,7 +1725,7 @@ export class AutoRigJobService {
                 const preservedRestTransform = invBaseRest
                   ? multiplyAffineMatrices(
                       multiplyAffineMatrices(p.restTransform, invBaseRest),
-                      partDraft!.restTransform,
+                      partDraft.restTransform,
                     )
                   : p.restTransform;
 
@@ -1765,8 +1734,8 @@ export class AutoRigJobService {
                 // a partial crop from prevImgMap whose sourceWidth/sourceHeight happened to match).
                 // Restoring an existing original asset uses the dedicated R031 restore branch above and
                 // preserves that asset's authentic originalImageMapping.
-                const nextAssetWidth = imported.kind === 'image' ? imported.width : partDraft!.crop.width;
-                const nextAssetHeight = imported.kind === 'image' ? imported.height : partDraft!.crop.height;
+                const nextAssetWidth = imported.kind === 'image' ? imported.width : partDraft.crop.width;
+                const nextAssetHeight = imported.kind === 'image' ? imported.height : partDraft.crop.height;
                 const nextImageMapping = {
                   sourceWidth: nextAssetWidth,
                   sourceHeight: nextAssetHeight,
@@ -1776,39 +1745,27 @@ export class AutoRigJobService {
 
                 oldCropForSkin = currentBaseline?.crop ?? null;
 
-                const isUntouchedLegacyPart =
-                  !p.autoRigBaseline ||
-                  (!p.autoRigBaseline.originalAssetId &&
-                    sameCropRect(p.autoRigBaseline.crop, p.autoRigBaseline.originalCrop));
-                const preservedOriginalAssetId =
-                  p.autoRigBaseline?.originalAssetId ??
-                  (isUntouchedLegacyPart && !input.restoreOriginal
-                    ? previousAssetId
-                    : input.restoreOriginal
-                      ? imported.id
-                      : undefined);
-                const preservedOriginalImageMapping =
-                  p.autoRigBaseline?.originalImageMapping ??
-                  (isUntouchedLegacyPart && !input.restoreOriginal
-                    ? prevImgMap
-                    : input.restoreOriginal
-                      ? nextImageMapping
-                      : undefined);
-
+                // Only capture the current image on first adoption. Identical crop bounds
+                // do not prove identity, and a later split cannot repair missing original geometry.
+                const original = p.autoRigBaseline ?? {
+                  originalAssetId: previousAssetId,
+                  originalImageMapping: prevImgMap,
+                  originalCrop: currentBaseline?.crop ?? partDraft.crop,
+                  originalRestTransform: currentBaseline?.restTransform ?? partDraft.restTransform,
+                };
                 const nextAutoRigBaseline = {
-                  crop: partDraft!.crop,
-                  restTransform: partDraft!.restTransform,
-                  originalCrop: p.autoRigBaseline?.originalCrop ?? currentBaseline?.crop ?? partDraft!.crop,
-                  originalRestTransform:
-                    p.autoRigBaseline?.originalRestTransform ?? currentBaseline?.restTransform ?? partDraft!.restTransform,
-                  ...(preservedOriginalAssetId ? { originalAssetId: preservedOriginalAssetId } : {}),
-                  ...(preservedOriginalImageMapping ? { originalImageMapping: preservedOriginalImageMapping } : {}),
+                  crop: partDraft.crop,
+                  restTransform: partDraft.restTransform,
+                  ...(original.originalCrop ? { originalCrop: original.originalCrop } : {}),
+                  ...(original.originalRestTransform ? { originalRestTransform: original.originalRestTransform } : {}),
+                  ...(original.originalAssetId ? { originalAssetId: original.originalAssetId } : {}),
+                  ...(original.originalImageMapping ? { originalImageMapping: original.originalImageMapping } : {}),
                   ...(p.autoRigBaseline?.sourceAssetId
                     ? { sourceAssetId: p.autoRigBaseline.sourceAssetId }
                     : draft.sourceAssetId
                       ? { sourceAssetId: draft.sourceAssetId }
                       : {}),
-                  slot: p.autoRigBaseline?.slot ?? partDraft!.slot,
+                  slot: p.autoRigBaseline?.slot ?? partDraft.slot,
                 };
 
                 if (p.visualSource?.kind === 'image') {
@@ -1843,7 +1800,7 @@ export class AutoRigJobService {
                   ? c.bitmapSkins.map((skin) => {
                       if (skin.partId !== input.partId) return skin;
                       const oldC = oldCropForSkin!;
-                      const newC = partDraft!.crop;
+                      const newC = partDraft.crop;
                       if (
                         oldC.x === newC.x &&
                         oldC.y === newC.y &&

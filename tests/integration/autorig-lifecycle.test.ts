@@ -1220,6 +1220,31 @@ describe('Project AutoRig Full Disk Lifecycle Integration (V1–V5 + Save/Reopen
     expect(armAfter2.autoRigBaseline?.originalCrop).toEqual(origCrop);
     expect(armAfter2.autoRigBaseline?.originalRestTransform).toEqual(origRest);
 
+    // R035: An asset ID alone cannot prove the original mapping or geometry.
+    for (const field of ['originalRestTransform', 'originalCrop', 'originalImageMapping', 'wrongSize'] as const) {
+      const incomplete = structuredClone(currentProj);
+      const role = incomplete.characters.find((c) => c.id === splitChar.id) as AdaptivePartsCharacter;
+      const baseline = role.parts.find((p) => p.partId === origArmPart.partId)!.autoRigBaseline!;
+      if (field === 'wrongSize') {
+        baseline.originalImageMapping!.exportScale = 2;
+      } else {
+        delete baseline[field];
+      }
+      await expect(jobService2.regenerateAndReplaceSplitPart({
+        draftId: draft2.draftId,
+        project: ProjectSchema.parse(incomplete),
+        projectRoot: created.projectRoot,
+        baseRevision: currentRev,
+        assetImportService: importer,
+        characterId: splitChar.id,
+        partId: origArmPart.partId,
+        slot: armSlot,
+        restoreOriginal: true,
+        operationId: `op-r035-incomplete-${field}`,
+      })).rejects.toThrow(/无法精确恢复原始分件/u);
+    }
+    expect((await projectService.open(created.projectRoot)).project.characters).toEqual(currentProj.characters);
+
     // 4. Stale-revision atomic rollback check on restoreOriginal -> fails cleanly, leaves project untouched!
     await expect(
       jobService2.regenerateAndReplaceSplitPart({
@@ -1310,6 +1335,28 @@ describe('Project AutoRig Full Disk Lifecycle Integration (V1–V5 + Save/Reopen
         operationId: 'op-r031-missing-ref',
       }),
     ).rejects.toThrow(/无法精确恢复原始分件/u);
+
+    // R033: Identical crop bounds cannot establish the identity of a legacy image.
+    const legacyRequest = {
+      draftId: draft2.draftId,
+      projectRoot: created.projectRoot,
+      assetImportService: importer,
+      characterId: splitChar.id,
+      partId: origArmPart.partId,
+      slot: armSlot,
+    };
+    const regenerated = await jobService2.regenerateAndReplaceSplitPart({
+      ...legacyRequest, project: currentProj, baseRevision: currentRev, operationId: 'op-r033-regenerate',
+    });
+    currentProj = regenerated.project;
+    currentRev = regenerated.savedRevision;
+    const legacyRole = currentProj.characters.find((c) => c.id === splitChar.id) as AdaptivePartsCharacter;
+    expect(legacyRole.parts.find((p) => p.partId === origArmPart.partId)!.autoRigBaseline?.originalAssetId)
+      .toBeUndefined();
+    await expect(jobService2.regenerateAndReplaceSplitPart({
+      ...legacyRequest, project: currentProj, baseRevision: currentRev,
+      restoreOriginal: true, operationId: 'op-r033-restore',
+    })).rejects.toThrow(/无法精确恢复原始分件/u);
 
     // 7. Negative path B: Missing/deleted original asset file on disk MUST reject restore honestly,
     //    leave current part untouched, AND NOT block normal non-restore regeneration!

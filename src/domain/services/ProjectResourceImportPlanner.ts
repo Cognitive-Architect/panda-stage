@@ -678,6 +678,11 @@ export function collectProjectResourceClosure(
         const visualSource = resolveCharacterPartVisualSource(part);
         if (visualSource.kind === 'image') {
           collectAsset(visualSource.assetId, 'image', charLabel);
+          // A missing legacy original must not block importing the current image.
+          const originalId = part.autoRigBaseline?.originalAssetId;
+          if (originalId && assetsById.get(originalId)?.kind === 'image') {
+            collectAsset(originalId, 'image', charLabel);
+          }
         } else {
           collectAnimation(visualSource.animationId, charLabel);
         }
@@ -1135,7 +1140,10 @@ function collectCharacterDirectAssetIds(
   if (character.mode === 'adaptive-parts') {
     for (const part of character.parts) {
       const vs = resolveCharacterPartVisualSource(part);
-      if (vs.kind === 'image') out.add(vs.assetId);
+      if (vs.kind === 'image') {
+        out.add(vs.assetId);
+        if (part.autoRigBaseline?.originalAssetId) out.add(part.autoRigBaseline.originalAssetId);
+      }
     }
     for (const expression of character.expressions ?? []) {
       if (!expression.visualSource && expression.assetId) {
