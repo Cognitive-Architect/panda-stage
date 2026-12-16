@@ -1427,7 +1427,7 @@ it('seeks into a reversed composition voice using the same source and rate as pl
     firstFrame: 0, endFrameExclusive: 24, loop: false, reverse: true, rate: 2, endBehavior: 'hold' });
   function pcm(data: Float32Array): AudioBuffer {
     return { duration: data.length / 1000, length: data.length, numberOfChannels: 1, sampleRate: 1000,
-      getChannelData: () => data } as AudioBuffer;
+      getChannelData: () => data } as unknown as AudioBuffer;
   }
   const context = new FakeContext();
   context.decodeAudioData.mockResolvedValue(pcm(Float32Array.from({ length: 3000 }, (_, idx) => idx / 3000)));

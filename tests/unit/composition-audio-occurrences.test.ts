@@ -63,7 +63,7 @@ it('makes two nested reversals cancel and retains stable occurrence identity aft
 
 it('reverses only the selected PCM window without modifying the original buffer', () => {
   const samples = Float32Array.from([1, 2, 3, 4, 5]);
-  const make = (data: Float32Array) => ({ numberOfChannels: 1, sampleRate: 48000, length: data.length, getChannelData: () => data }) as AudioBuffer;
+  const make = (data: Float32Array) => ({ numberOfChannels: 1, sampleRate: 48000, length: data.length, getChannelData: () => data }) as unknown as AudioBuffer;
   const result = reversePreviewPcm(make(samples), 1, 4, (_channels, length) => make(new Float32Array(length)));
   expect([...result.getChannelData(0)]).toEqual([4, 3, 2]);
   expect([...samples]).toEqual([1, 2, 3, 4, 5]);
