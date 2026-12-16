@@ -3,6 +3,7 @@ import { ExportReplacementRecoveryError } from './FileSystemService';
 import { readFrozenMediaBytes } from './ExportPreparationService';
 import type { ExportVisualIntermediate } from './export-visual-intermediate';
 import type { ExportCacheAction } from '../../shared/export-cache';
+import { openEditionCheckpoint, soundtrackKey } from './export-edition-checkpoint';
 import { cacheOwner, ExportCacheBudget } from './export-cache-budget';
 import {
   IndependentMp4Error, matchSegmentSlots, planIndependentMp4Segments, planShotSegments,
@@ -132,6 +133,7 @@ export interface FullProbeMediaAdapter {
     audioPath: string,
     signal?: AbortSignal,
   ): Promise<AudioProbeResult>;
+  attachVerifiedSoundtrack?(video: string, source: string, output: string, signal: AbortSignal): Promise<void>;
   muxAudioMix?(
     request: MuxAudioMixRequest,
     signal?: AbortSignal,
@@ -170,7 +172,8 @@ export interface ExportJobRecord {
     repeatedSegmentFrames: number;
     encoderInputFrames: number;
     encoderInputBytes: number;
-    route: 'track' | 'segments' | 'pipe' | 'sequence';
+    route: 'edition' | 'track' | 'segments' | 'pipe' | 'sequence';
+    soundtrack?: 'reused' | 'mixed';
     checkpoint: string;
     fallbacks: string[];
   };
@@ -1515,7 +1518,7 @@ export class ExportService {
       // normal fresh export preserves parallel renderer/staging startup.
       const marker = this.visualIntermediate?.active && !this.renderer.directTargetOutput &&
         process.env.PANDA_STAGE_O1_MEASURE_TRANSPORT !== '1' &&
-        (input.candidate.dirtyAtCapture === false || input.allowFrozenDraftReuse) && 'audio' in settings && settings.audio &&
+        (input.candidate.dirtyAtCapture === false || input.allowFrozenDraftReuse) && 'audio' in settings &&
         project.shots.some(shot => shot.audioClips.length > 0)
         ? await lstat(path.join(this.visualIntermediate.checkpointDirectory, 'silent.json')).catch(() => undefined)
         : undefined;
@@ -1628,7 +1631,31 @@ export class ExportService {
       const signal = active.controller.signal;
       let restoredVideo = false;
       let restoredProbe: VideoProbeResult | undefined;
-      if (await getEncodedCheckpoint()?.restore(silentVideoPath, signal, publishesPicture)) {
+      const picture = checkpoint;
+      const mix = picture && audioMixPlan && encoderIdentity && 'format' in settings && settings.format === 'mp4'
+        ? soundtrackKey(audioMixPlan, input.candidate.mediaManifest, encoderIdentity) : undefined;
+      const edition = mix && this.visualIntermediate && picture
+        ? await openEditionCheckpoint(path.dirname(this.visualIntermediate.checkpointDirectory),
+          picture.attemptIdentity, mix, owner, cachePlan?.writable === true) : undefined;
+      const currentEdition = () => picture === checkpoint && getEncodedCheckpoint() ? edition : undefined;
+      let restoredEdition = false;
+      let reusedSoundtrack = false;
+      if (audioMixPlan && await currentEdition()?.restore(finalOutputStagingPath, signal)) {
+        try {
+          const probe = await adapter.probeVideo(finalOutputStagingPath, signal);
+          this.assertFormalProbeMatches(probe, settings, record.totalFrames, audioMixPlan);
+          if (!currentEdition()) throw new Error('Picture environment changed during restore.');
+          restoredProbe = probe;
+          restoredVideo = restoredEdition = reusedSoundtrack = true;
+          record.completedFrames = record.totalFrames;
+          record.diagnostics = [...(record.diagnostics ?? []), '已验证并复用同版成片。'];
+          mark('restoreEditionMs');
+        } catch {
+          await this.fileSystem.cleanupFinalOutputStaging(finalOutputStagingPath);
+          this.throwIfCancelled(active);
+        }
+      }
+      if (!restoredVideo && await getEncodedCheckpoint()?.restore(silentVideoPath, signal, publishesPicture)) {
         try {
           const silentProbe = await adapter.probeVideo(silentVideoPath, signal);
           this.assertFormalProbeMatches(silentProbe, settings, record.totalFrames, null);
@@ -1940,22 +1967,32 @@ export class ExportService {
           encodedReuseFrames: restoredVideo ? record.totalFrames : render.encodedFramesReused ?? 0,
           elapsedMs: Math.round(performance.now() - startedAt) };
       }
-      if (audioMixPlan) {
+      if (audioMixPlan && !restoredEdition) {
         record.phase = 'muxing';
         this.emit(record);
-        await adapter.muxAudioMix!(
-          {
-            videoPath: silentVideoPath,
-            audioMixPlan,
-            outputPath: finalOutputStagingPath,
-            overwrite: false,
-          },
-          active.controller.signal,
-        );
+        const source = path.join(jobDirectory, 'verified-soundtrack.mp4');
+        if (adapter.attachVerifiedSoundtrack && await currentEdition()?.restoreSoundtrack(source, signal)) {
+          try {
+            await adapter.attachVerifiedSoundtrack(silentVideoPath, source, finalOutputStagingPath, signal);
+            mark('attachSoundtrackMs');
+            const result = await adapter.probeVideo(finalOutputStagingPath, signal);
+            this.assertFormalProbeMatches(result, settings, record.totalFrames, audioMixPlan);
+            restoredProbe = result;
+            reusedSoundtrack = true;
+          } catch {
+            this.throwIfCancelled(active);
+            await this.fileSystem.cleanupFinalOutputStaging(finalOutputStagingPath);
+            fallbacks.push('soundtrack');
+          }
+        }
+        if (!reusedSoundtrack) {
+          await adapter.muxAudioMix!({
+            videoPath: silentVideoPath, audioMixPlan, outputPath: finalOutputStagingPath, overwrite: false,
+          }, signal);
+          mark('muxMs');
+        }
         this.throwIfCancelled(active);
       }
-
-      if (audioMixPlan) mark('muxMs');
       record.phase = 'probing';
       this.emit(record);
       const probe = restoredProbe ?? (!audioMixPlan ? silentHardwareProbe : undefined) ?? await adapter.probeVideo(
@@ -1971,6 +2008,10 @@ export class ExportService {
       );
       mark('probeMs');
       this.throwIfCancelled(active);
+      if (!restoredEdition && currentEdition()) {
+        await edition?.retain(finalOutputStagingPath, signal);
+        mark('retainEditionMs');
+      }
       if (publishesPicture && !restoredVideo && this.visualIntermediate?.active && cachePlan?.writable !== false) {
         await encodedToRetain?.retain(silentVideoPath, signal, true);
       }
@@ -1994,8 +2035,9 @@ export class ExportService {
       mark('cleanupAndPublishMs');
       await visualReuse?.publish();
       const elapsedMs = Math.round(performance.now() - startedAt);
-      const route = restoredVideo ? 'track' : segmented ? 'segments' : pipe ? 'pipe' : 'sequence';
+      const route = restoredEdition ? 'edition' : restoredVideo ? 'track' : segmented ? 'segments' : pipe ? 'pipe' : 'sequence';
       record.exportStats = {
+        ...(audioMixPlan && { soundtrack: reusedSoundtrack ? 'reused' as const : 'mixed' as const }),
         elapsedMs, intervals, route, checkpoint: checkpoint?.trackOnly ? 'track-only' : checkpointStatus, fallbacks,
         renderedFrames, discardedCaptures, encoderInputFrames, encoderInputBytes: render.totalBytes,
         ...(renderedByShot && { renderedByShot: Object.fromEntries(renderedByShot) }),

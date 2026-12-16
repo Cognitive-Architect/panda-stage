@@ -73,7 +73,7 @@ export class ExportFrameCheckpoint {
 
   private constructor(
     private readonly directory: string,
-    private readonly attemptIdentity: string,
+    readonly attemptIdentity: string,
     private readonly type: FrameType,
     private readonly rgbaSize: number,
     readonly trackOnly: boolean,

@@ -695,6 +695,18 @@ export class FFmpegAdapter {
     };
   }
 
+  /** Both inputs have been verified and belong to the current private job. */
+  async attachVerifiedSoundtrack(video: string, source: string, output: string, signal: AbortSignal): Promise<void> {
+    signal.throwIfAborted();
+    await this.assertOverwriteAllowed(output, false);
+    const args = ['-v', 'error', '-xerror', '-n', '-protocol_whitelist', 'file', '-i', video,
+      '-protocol_whitelist', 'file', '-i', source, '-map', '0:v:0', '-map', '1:a:0', '-c', 'copy',
+      '-movflags', '+faststart', output];
+    const result = await this.runProcess(this.ffmpegPath, args, { signal });
+    signal.throwIfAborted();
+    if (result.code !== 0 || result.stderr.trim()) throw new Error('Could not attach the retained MP4 soundtrack.');
+  }
+
   async muxAudioMix(
     rawRequest: MuxAudioMixRequest,
     signal?: AbortSignal,

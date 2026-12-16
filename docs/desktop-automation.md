@@ -142,6 +142,7 @@
 - 确认范围后，用 `{"kind":"clear","scope":"project","confirm":true}` 清理当前工程名下的已编码画轨和片段。把 `scope` 改为 `all` 才会清理其他工程及可识别的共享帧和像素。返回 `removedBytes` 与 `failed`。正式导出中只查询，工程及用户成片始终保留。
 - 同一台电脑、同一个应用用户目录下，`project.save-as` 保存的下一集可以沿用已核实的相同画面。普通位图和角色片段还按实际绘制结果匹配，部分 ID 或镜头位置改变也能复用。字幕字体、相机、有效图像、渲染环境和编码设置都参与核对。每个工程重新确认素材、混音和输出位置，缓存清理由原写入工程归属决定。复杂效果或不匹配的内容按正常流程计算。
 - 在 `export.prepare` 顶层加 `estimateReuse: true`，预检完成后读 `job.status.reuseEstimate`。支持的 MP4 返回 `status: "estimated"`、预计沿用的 `encodedReuseFrames`、仍需送入编码器的 `encoderInputFrames` 和相应 `ranges`。每段包含 `shotId`、从本次输出第 0 帧算起的 `fromFrame` 和不含末帧的 `endFrameExclusive`。仅查本机缓存清单，发现损坏时正式导出会重算。同一姿势可以少绘制多次，实际重画量看完成回执。`status: "unavailable"` 附原因，仍可正常启动导出。
+- 在支持画轨复用的 MP4 路径，`route: "edition"` 表示直接复用了已核对的完整音画版本。带混音的任务可查 `soundtrack: "reused" | "mixed"`。声音不变时可沿用已编码音轨，关闭声音可单独复用画面。所有交付仍需正式探测并核准输出位置。应用在本机另留最多一份 64 MiB 以内的混合版本，沿用 24 小时保留期，计入 `export.cache` 的 `encodedBytes`，可按工程或全局清理。已交付文件与临时副本相互独立。
 - 正式视频完成后，`job.status` 的 `exportStats` 记录成功路径。新绘 `renderedFrames`、画面复用 `visualReuseFrames`、帧检查点 `checkpointFrames`、已编码复用 `encodedReuseFrames` 合计为总帧数。前三项仍需送入编码器，见 `encoderInputFrames / encoderInputBytes`。最多 64 镜时另列 `renderedByShot`。缺失表示未采集，0 表示实测为零。回退原因及废弃尝试收到的画面单列为 `fallbacks / discardedCaptures`。另可查看输出方式 `route`、帧检查点可用性 `checkpoint`、正式导出内部耗时 `elapsedMs` 和阶段耗时 `intervals`，耗时均为毫秒，不含提交前的预检。
 - `project.save-as`：传 `session / expectedRevision / jobId / parentDirectory / projectName`，以当前版本生成独立的 `.pandastage` 工程和引用的素材。它不覆盖同名工程、不切换当前窗口、不把原工程标成已保存；缺失或非法素材会阻止复制成功。完成后用 `job.status` 里的 `copy.projectRoot` 打开副本。
 
