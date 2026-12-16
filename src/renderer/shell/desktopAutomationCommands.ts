@@ -606,7 +606,7 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
     }
     if (command.name === 'character.body-pose.save' || command.name === 'character.body-pose.apply' ||
         command.name === 'character.body-pose.delete' || command.name === 'character.body-pose.action') {
-      const change = editorProjectStore.editProjectWithResult(project => applyDesktopBodyPose(project, command),
+      const change = editorProjectStore.editProjectWithResult<ReturnType<typeof applyDesktopBodyPose>["value"]>(project => applyDesktopBodyPose(project, command),
         command.name === 'character.body-pose.save' ? '保存身体姿势' : command.name === 'character.body-pose.delete' ? '删除身体姿势' : command.name === 'character.body-pose.action' ? '另存姿势动作' : '应用身体姿势');
       return outcome(current.revision, { command: command.name, ...change.value });
     }
