@@ -164,6 +164,7 @@ const pandaStageApi = {
     getAudioInfo: invokeContract(assetsInvoke.getAudioInfo),
   },
   projectResourceImport: {
+    library: invokeContract(projectResourceImportInvoke.library),
     chooseSource: invokeContract(projectResourceImportInvoke.chooseSource),
     readVisual: invokeContract(projectResourceImportInvoke.readVisual),
     preview: invokeContract(projectResourceImportInvoke.preview),

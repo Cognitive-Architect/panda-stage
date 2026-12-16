@@ -336,7 +336,11 @@ For visual reads listed in `capabilities.cliImageOutput`, put `--image-dir <exis
 - 独立音乐和音效用 `audio.edit` 的 rename、reset-trim。audio.batch.plan/apply 支持分项 rename、move，检查 clampedCount 后再决定是否允许截限。
 - 查 assembly 后用 character.definition.edit 调整 default.transform、复合角色的 body.placement 和 head.set（null 解除），绑定头部后用 head.intensity。单换头图选 character-head，保留枢轴。
 
-### C02 创作批次与局部作者数据
+### 本地角色资源库
+
+`resource.library` 使用当前会话及修订、明确的绝对本地 `libraryDirectory` 和 `operation`。 `browse` 可按搜索词、分类、标签及收藏筛选；`publish` 指定已保存工程中的 `characterId`、分类及标签，返回稳定条目和新版本；`edit` 可改名称、类别、标签和收藏。 `select` 用条目 ID 和可选的版本 ID 返回普通导入来源令牌，继续使用 `resource.preview` 和 `resource.apply`。导入保留来源版本并复制本地依赖，不依赖库目录持续存在。桌面从素材库导入菜单选择目录、发布和预览；改名或移动后重新选择目录即可访问相同版本。
+
+## C02 创作批次与局部作者数据
 
 - `c02.shared-scene` 的 `link` 可传 `memberMapping`（共享成员 ID → 当前镜头图层 ID）。已匹配层保留现有身份及与共享定义不同的属性组，不重复创建图层；相机精修不自动变成继承。
 - `c02.batch` 的 `group-transform` 传明确的镜头和变换选区，`key-values` 区分 SHOT 与 SOURCE 键地址。成功的整体变换、适用属性和预设可用 `repeat.last` 在新选区重复，净零不记录。

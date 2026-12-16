@@ -1,3 +1,4 @@
+import { runLibraryOperation } from '../../src/main/ipc/resource-library-access';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   mkdir,
@@ -13,6 +14,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   CharacterService,
+  CharacterMotionService,
   DialogueService,
   LayerService,
   ShotService,
@@ -387,8 +389,12 @@ describe('ProjectResourceImportService integration', () => {
     const scope = { projectRoot: targetRoot, project, baseRevision: 0, openInstanceId: 6 };
     const importer = new ProjectResourceImportService({ projectService,
       getCurrentProjectSnapshot: () => ({ project, revision: 0, openInstanceId: 6 }) });
-    const sourceChoice = await importer.selectSourceProject(scope, packaged.projectRoot);
-    if (!sourceChoice.ok || sourceChoice.status !== 'selected') throw new Error('No actor source.');
+    const service = { library, resources: importer, readSnapshot: () => ({
+      projectRoot: targetRoot, project, revision: 0, openInstanceId: 6,
+    }) };
+    const response = await runLibraryOperation(service, movedLibrary, { kind: 'select', entryId: a.entry.id }, scope);
+    const sourceChoice = response.selection;
+    if (!sourceChoice?.ok || sourceChoice.status !== 'selected') throw new Error('No actor source.');
     await importer.importResources({ ...scope, sourceToken: sourceChoice.sourceToken,
       resources: [{ kind: 'character', id: packaged.characterId }] });
     await rename(movedLibrary, path.join(dir, 'library-now-offline'));
@@ -397,7 +403,8 @@ describe('ProjectResourceImportService integration', () => {
     if (definition.mode !== 'adaptive-parts') throw new Error('Missing imported actor.');
     const partId = definition.parts[0]!.partId;
     expect(partId).not.toBe(part.partId);
-    expect(definition).toMatchObject({ defaultSkinId: summer, semanticSlotRoles: { [partId]: 'body' } });
+    expect(definition).toMatchObject({ defaultSkinId: summer, semanticSlotRoles: { [partId]: 'body' },
+      importProvenance: { library: { entryId: a.entry.id, versionId: b.version.id, mode: 'follow' } } });
     expect(definition.skins?.map(skin => skin.name)).toEqual(['夏装', '冬装']);
     const images = definition.skins!.map(skin => skin.partImages![partId]!.assetId);
     expect(images).not.toContain(bgAssetId);
@@ -406,7 +413,9 @@ describe('ProjectResourceImportService integration', () => {
     const withShot = new ShotService().create(imported, { name: '换装镜头', durationMs: 2000 });
     const shotId = withShot.shots[0]!.id;
     const staged = new LayerService().createFromAdaptiveCharacter(withShot, shotId, definition.id, { x: 400, y: 300 });
-    const withSwitch = upsertCharacterSkinEvent(staged.project, shotId, staged.layer.id, 1000, winter).project;
+    const animated = new CharacterMotionService().apply(staged.project, { shotId, layerId: staged.layer.id,
+      partId, timeMs: 500, autoKey: true }, { 'transform.rotationDeg': 20 });
+    const withSwitch = upsertCharacterSkinEvent(animated, shotId, staged.layer.id, 1000, winter).project;
     await projectService.save(targetRoot, withSwitch);
     const copy = await projectService.saveAsCopy({ projectRoot: targetRoot, parentDirectory: dir, projectName: '离线归档',
       project: withSwitch, revision: 0, openInstanceId: 6 }, () => undefined);

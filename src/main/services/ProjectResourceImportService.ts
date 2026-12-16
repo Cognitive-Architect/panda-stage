@@ -143,6 +143,7 @@ interface SelectionSession {
   options: ProjectResourceImportOption[];
   appearanceImages?: ReadonlyMap<string, { preview: ImageAsset; original: ImageAsset }>;
   appearanceRigs?: ReadonlyMap<string, BorrowedRig>;
+  library?: { entryId: string; versionId: string; characterId: string };
 }
 
 interface PreflightSourceAsset {
@@ -211,6 +212,7 @@ export class ProjectResourceImportService {
     rawSourceRoot: string,
     includeActions = false,
     includeWholeShots = false,
+    library?: SelectionSession['library'],
   ): Promise<ProjectResourceImportChooseResponse> {
     const request = ProjectResourceImportChooseRequestSchema.parse(rawRequest);
     const targetRoot = this.pathService.resolve(request.projectRoot);
@@ -306,6 +308,7 @@ export class ProjectResourceImportService {
       sourceRoot,
       sourceProject,
       sourceProjectName: sourceProject.name,
+      ...(library ? { library } : {}),
       options,
       ...(request.forAppearance ? { appearanceImages, appearanceRigs } : {}),
     };
@@ -858,6 +861,16 @@ export class ProjectResourceImportService {
             reusedCharacters: reusePlan.reusedCharacters,
             selections: selected,
           });
+
+          if (session.library && candidate.importedCharacters.length) {
+            const { entryId, versionId, characterId } = session.library;
+            const installed = candidate.importedCharacters.map(character => character.importProvenance?.sourceDefinitionId === characterId
+              ? { ...character, importProvenance: { ...character.importProvenance, library: { entryId, versionId, mode: 'follow' as const } } }
+              : character);
+            candidate.importedCharacters = installed;
+            candidate.project = ProjectSchema.parse({ ...candidate.project, characters: candidate.project.characters.map(character =>
+              installed.find(row => row.id === character.id) ?? character) });
+          }
 
           // If every selected definition was reused with zero new assets or
           // definitions, avoid writing a no-op project revision to disk.

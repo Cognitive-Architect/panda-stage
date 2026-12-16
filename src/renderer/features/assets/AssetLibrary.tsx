@@ -1,3 +1,4 @@
+import { LocalResourceLibraryDialog } from './LocalResourceLibraryDialog';
 import { GenesisCompletionPanel } from './GenesisCompletionPanel';
 import { GenesisVisualControls } from '../properties/GenesisVisualControls';
 import { PROJECT_HEIGHT, PROJECT_WIDTH } from '../../../domain';
@@ -170,6 +171,7 @@ export interface AssetLibraryProps {
   importRequestToken?: number;
   flaReviewRequestToken?: number;
   crossProjectImportRequestToken?: number;
+  localResourceLibraryRequestToken?: number;
   browserRequestToken?: number;
   closeRequestToken?: number;
   onPreviewDraft?: (project: EditorProjectSnapshot['project'], startMs?: number) => void;
@@ -192,6 +194,7 @@ export function AssetLibrary({
   importRequestToken,
   flaReviewRequestToken,
   crossProjectImportRequestToken,
+  localResourceLibraryRequestToken,
   browserRequestToken,
   closeRequestToken,
   onPreviewDraft,
@@ -327,6 +330,13 @@ export function AssetLibrary({
   const [flaReviewOpen, setFlaReviewOpen] = useState(false);
   const [flaInspection, setFlaInspection] =
     useState<FlaInspectionOperation | null>(null);
+  const [localLibraryOpen, setLocalLibraryOpen] = useState(false);
+  const lastLocalLibraryRequest = useRef(localResourceLibraryRequestToken ?? 0);
+  useEffect(() => {
+    if (localResourceLibraryRequestToken === undefined || localResourceLibraryRequestToken === lastLocalLibraryRequest.current) return;
+    lastLocalLibraryRequest.current = localResourceLibraryRequestToken;
+    setLocalLibraryOpen(true);
+  }, [localResourceLibraryRequestToken]);
   const [crossProjectImportSession, setCrossProjectImportSession] =
     useState<ProjectResourceImportSessionState | null>(null);
   const lastCrossProjectImportRequest = useRef(
@@ -1761,6 +1771,7 @@ export function AssetLibrary({
         importRequestToken={importRequestToken}
         onImportFla={openFlaReview}
         onImportFromProject={() => void openCrossProjectImport()}
+        onOpenLocalLibrary={window.pandaStage?.projectResourceImport?.library ? () => setLocalLibraryOpen(true) : undefined}
         onImportedAudioAssets={refreshAudioMetadataBatch}
         snapshot={snapshot}
       />
@@ -1845,6 +1856,10 @@ export function AssetLibrary({
           }}
         />
       ) : null}
+      {snapshot && localLibraryOpen ? <LocalResourceLibraryDialog key={snapshot.project.id} snapshot={snapshot}
+        onClose={() => setLocalLibraryOpen(false)}
+        onSelect={(session) => { setLocalLibraryOpen(false); setCrossProjectImportSession(session); }}
+      /> : null}
       {snapshot && crossProjectImportSession ? (
         <ProjectResourceImportDialog
           onClose={() => setCrossProjectImportSession(null)}

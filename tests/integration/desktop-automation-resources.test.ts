@@ -1,11 +1,14 @@
 import { execFile } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import type { BrowserWindow, IpcMain } from 'electron';
 import { expect, it } from 'vitest';
+import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
+import { runLibraryOperation } from '../../src/main/ipc/resource-library-access';
+import { LocalResourceLibraryService } from '../../src/main/services/LocalResourceLibraryService';
 import { CharacterService } from '../../src/domain';
 import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
 import { createDesktopAutomationResourceSource } from '../../src/main/ipc/desktop-automation-resource-source';
@@ -60,6 +63,15 @@ it('imports cross-project assets through the real CLI and preserves distinct fai
     send: (_channel: string, raw: unknown) => {
       const request = DesktopAutomationRendererRequestSchema.parse(raw);
       const cmd = request.command;
+      if (cmd.name === 'query') {
+        const queried = executeDesktopAutomation(request, () => false);
+        const result = queried.ok ? { ok: true, data: { ...queried.data, desktopAvailability: {
+          hasProject: true, dirty: Boolean(store.getSnapshot()?.dirty), paused: false, busy: false,
+          navigationBlocked: false, lifecycleAvailable: true, visualAvailable: true,
+        } } } : queried;
+        ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, { requestId: request.requestId, result });
+        return;
+      }
       if (cmd.name !== 'resource.source' && cmd.name !== 'resource.preview' && cmd.name !== 'resource.apply') throw new Error('Unexpected command');
       void executeDesktopResourceCommand(request, cmd, {
         selectResourceSource: async value => ProjectResourceImportChooseResponseSchema.parse(
@@ -85,9 +97,20 @@ it('imports cross-project assets through the real CLI and preserves distinct fai
     },
   };
   const cli = path.resolve('scripts/panda-live.cjs');
+  const library = new LocalResourceLibraryService(projectService);
+  const folder = path.join(directory, 'library');
+  await mkdir(folder);
   const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, userData: directory, cliFile: cli, appVersion: '0.1.0',
     getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow,
-    selectResourceSource: createDesktopAutomationResourceSource(service, read) });
+    selectResourceSource: createDesktopAutomationResourceSource(service, read),
+    resourceLibrary: async (root, command) => {
+      const tracked = read(root)!;
+      return { ok: true, data: await runLibraryOperation({ library, resources: service, readSnapshot: read },
+        command.libraryDirectory, command.operation, {
+          projectRoot: tracked.projectRoot, project: tracked.project, baseRevision: tracked.revision, openInstanceId: command.session.instanceId,
+        }) };
+    },
+  });
   try {
     const name = (await readdir(directory)).find(file => file.startsWith('desktop-automation-'))!;
     const file = path.join(directory, name);
@@ -95,6 +118,21 @@ it('imports cross-project assets through the real CLI and preserves distinct fai
     const session = { sessionId: info.data.sessionId, projectId: target.project.id, instanceId: store.getProjectInstanceId() };
     const run = async (command: string, params: Record<string, unknown>) => JSON.parse((await exec(process.execPath,
       [cli, '--session-file', file, command, JSON.stringify({ session, ...params })])).stdout);
+    const publication = await library.publishCharacter({
+      libraryDirectory: folder, sourceProjectRoot: source.projectRoot, characterId: prepared.characters[0]!.id,
+    });
+    expect(await run('resource.library', { libraryDirectory: folder, operation: { kind: 'browse' }, expectedRevision: 0 }))
+      .toMatchObject({ ok: true, data: { entries: [{ id: publication.entry.id }] } });
+    const librarySource = await run('resource.library', {
+      libraryDirectory: folder, operation: { kind: 'select', entryId: publication.entry.id }, expectedRevision: 0,
+    });
+    expect(librarySource).toMatchObject({ ok: true, data: { selection: {
+      ok: true, status: 'selected', items: expect.arrayContaining([expect.objectContaining({ kind: 'character', id: publication.entry.definitionId })]),
+    } } });
+    expect(await run('resource.preview', { sourceToken: librarySource.data.selection.sourceToken,
+      resources: [{ kind: 'character', id: publication.entry.definitionId }], expectedRevision: 0 }))
+      .toMatchObject({ ok: true, data: { changed: false, newFileCount: 1 } });
+    expect(store.getSnapshot()?.revision).toBe(0);
     const chosen = await run('resource.source', { sourceRoot: source.projectRoot, expectedRevision: 0 });
     expect(chosen).toMatchObject({ ok: true, data: { sourceProjectName: '来源 素材', changed: false, items: [{ kind: 'character', dependencyAssetCount: 1 }, { kind: 'image' }, { kind: 'image' }] } });
     const [first, , next] = chosen.data.items as { kind: 'character' | 'image'; id: string }[];

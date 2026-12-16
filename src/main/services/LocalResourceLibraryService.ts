@@ -1,18 +1,14 @@
+import type { Project } from '../../domain/models/project';
 import { randomUUID } from 'node:crypto';
 import { lstat, mkdir, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
+import { ResourceLibraryEntrySchema as EntrySchema, ResourceLibraryVersionSchema as VersionSchema } from '../../shared/resource-library-api';
 import { packResourceLibraryCharacter } from '../../domain/services/ResourceLibraryCharacterPackage';
 import { ProjectFileNotFoundError, ProjectFileSystemService } from './ProjectFileSystemService';
 import { ProjectOperationCoordinator } from './ProjectOperationCoordinator';
 import type { ProjectService } from './ProjectService';
 
-const VersionSchema = z.strictObject({ id: z.uuid(), publishedAt: z.iso.datetime() });
-const EntrySchema = z.strictObject({
-  id: z.uuid(), kind: z.literal('character'), name: z.string().trim().min(1).max(200),
-  category: z.string().trim().max(80), tags: z.array(z.string().trim().min(1).max(60)).max(24),
-  favorite: z.boolean(), sourceProjectId: z.uuid(), definitionId: z.uuid(), versions: z.array(VersionSchema).min(1),
-});
 const CatalogSchema = z.strictObject({ format: z.literal('panda-resource-library-v1'), entries: z.array(EntrySchema) })
   .refine(catalog => new Set(catalog.entries.map(entry => entry.id)).size === catalog.entries.length &&
     new Set(catalog.entries.flatMap(entry => entry.versions.map(version => version.id))).size ===
@@ -74,13 +70,16 @@ export class LocalResourceLibraryService {
   }
 
   async publishCharacter(input: { libraryDirectory: string; sourceProjectRoot: string; characterId: string;
-    entryId?: string; category?: string; tags?: readonly string[] }) {
+    entryId?: string; category?: string; tags?: readonly string[]; expectedProject?: Project }) {
     const sourceRoot = await realpath(input.sourceProjectRoot);
     const parent = await realpath(input.libraryDirectory);
     if (isWithin(sourceRoot, parent)) throw new Error('资源库不能放在正在发布的项目目录内。');
     const root = await this.root(parent, true);
     return this.operations.runExclusive(root, () => this.projectService.withSavedSnapshot(sourceRoot, async document => {
       const project = document.project;
+      if (input.expectedProject && JSON.stringify(project) !== JSON.stringify({ ...input.expectedProject, updatedAt: project.updatedAt })) {
+        throw new Error('请先保存当前工程，再发布角色。');
+      }
       const catalog = await this.read(root);
       const requested = input.entryId ? catalog.entries.find(entry => entry.id === input.entryId) :
         catalog.entries.find(entry => entry.sourceProjectId === project.id && entry.definitionId === input.characterId);
@@ -112,7 +111,12 @@ export class LocalResourceLibraryService {
   }
 
   async list(directory: string, filters: { search?: string; category?: string; tag?: string; favoriteOnly?: boolean } = {}) {
-    const root = await this.root(directory);
+    const canonical = await realpath(directory);
+    const root = await this.root(canonical).catch(error => {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+      throw error;
+    });
+    if (!root) return [];
     const query = filters.search?.normalize('NFKC').trim().toLowerCase();
     return (await this.read(root)).entries.filter(entry =>
       (!query || [entry.name, entry.category, ...entry.tags].some(value => value.normalize('NFKC').toLowerCase().includes(query))) &&

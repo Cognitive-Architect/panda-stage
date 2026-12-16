@@ -22,5 +22,7 @@ export const ResourceImportProvenanceSchema = z
     partIdMap: z.record(IdSchema, IdSchema).optional(),
     /** Source -> target actionId correspondence captured for characters with actions. */
     actionIdMap: z.record(IdSchema, IdSchema).optional(),
+    /** An installed portable release; its local asset copies never require the library to be mounted. */
+    library: z.strictObject({ entryId: IdSchema, versionId: IdSchema, mode: z.enum(['follow', 'frozen', 'independent']) }).optional(),
   })
   .strict();

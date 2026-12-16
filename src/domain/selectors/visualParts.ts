@@ -60,7 +60,8 @@ import {
 } from '../character-vector-skin';
 import { multiplyAffineMatrices } from '../../shared/affine-matrix';
 import {
-  characterPartInstanceBase, resolveCharacterPartInstanceBaseSource, withCharacterPartInstanceAdjustment,
+  characterPartInstanceAlignment, characterPartInstanceBase, characterPartInstanceSourceBounds,
+  resolveCharacterPartInstanceBaseSource, withCharacterPartInstanceAdjustment,
   withCharacterPartInstanceBasisAdjustments,
 } from '../character-part-instance';
 import { resolveCharacterPartInstanceVisualSelection } from '../character-part-instance-deformation';
@@ -1943,6 +1944,28 @@ export function resolveLayerVisualParts(
         }
         const original = resolveCharacterPartInstanceBaseSource(layer, character, partId);
         if (original?.kind === 'image') originalBitmapFallbackIds.add(original.assetId);
+      }
+    }
+    // A clip freezes geometry, not the actor's explicitly selected wardrobe.
+    // Keep the original pose/registration while allowing named and instance
+    // skins to present the current bitmap. Explicit visual attachments win.
+    if (authoredClip) {
+      const skin = character.skins?.find(item => item.id === evaluated.activeSkinId);
+      const resolvedParts = new Map(character.parts.map(part => [part.partId, part]));
+      for (const basis of authoredClip.adaptiveBasis.parts) {
+        const partId = basis.target.partId;
+        if ((!skin?.partImages?.[partId] && !layer.characterAppearance?.partImages?.[partId]) ||
+            replacements.has(partId) || basis.visualSource.kind !== 'image') continue;
+        const part = resolvedParts.get(partId);
+        const source = part && resolveCharacterPartVisualSource(part);
+        if (source?.kind !== 'image' || isImageUnavailable?.(source.assetId) ||
+            JSON.stringify(source) === JSON.stringify(basis.visualSource)) continue;
+        const originalBounds = characterPartInstanceSourceBounds(project, partId, basis.visualSource);
+        const replacementBounds = characterPartInstanceSourceBounds(project, partId, source);
+        if (!originalBounds || !replacementBounds) continue;
+        replacements.set(partId, { source, alignment: characterPartInstanceAlignment({
+          originalBounds, replacementBounds, sizeMode: 'original',
+        }) });
       }
     }
     let parts: LayerVisualPart[];

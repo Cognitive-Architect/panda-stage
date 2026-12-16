@@ -1,3 +1,4 @@
+import { ResourceLibraryNativeRequestSchema, ResourceLibraryNativeResponseSchema } from '../../resource-library-api';
 import {
   ExternalAppearanceApplyRequestSchema, ExternalAppearanceApplyResponseSchema,
   ExternalAppearanceImageRequestSchema, ExternalAppearancePlanRequestSchema, ExternalAppearancePlanResponseSchema,
@@ -21,6 +22,8 @@ import type { InvokeContract } from '../invoke-contract';
  * stays a real transaction; only the transport association is shared.
  */
 export const projectResourceImportInvoke = {
+  library: { channel: IPC_CHANNELS.RESOURCE_LIBRARY_NATIVE, request: ResourceLibraryNativeRequestSchema,
+    response: ResourceLibraryNativeResponseSchema },
   chooseSource: {
     channel: IPC_CHANNELS.PROJECT_RESOURCE_IMPORT_CHOOSE,
     request: ProjectResourceImportChooseRequestSchema,

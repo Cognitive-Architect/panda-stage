@@ -99,6 +99,7 @@ export interface PandaStageBridge {
     getAudioInfo: ContractInvoke<typeof assetsInvoke.getAudioInfo>;
   };
   readonly projectResourceImport: {
+    library?: ContractInvoke<typeof projectResourceImportInvoke.library>;
     chooseSource: ContractInvoke<typeof projectResourceImportInvoke.chooseSource>;
     readVisual: ContractInvoke<typeof projectResourceImportInvoke.readVisual>;
     preview: ContractInvoke<typeof projectResourceImportInvoke.preview>;

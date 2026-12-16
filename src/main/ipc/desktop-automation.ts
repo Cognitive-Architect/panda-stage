@@ -143,6 +143,7 @@ type StagedProduction = {
 };
 
 type AssetImportCommand = Extract<DesktopAutomationRendererRequest['command'], { name: 'asset.import' }>;
+type ResourceLibraryCommand = Extract<DesktopAutomationRendererRequest['command'], { name: 'resource.library' }>;
 type ResourceSourceCommand = Extract<DesktopAutomationRendererRequest['command'], { name: 'resource.source' }>;
 type ScopedFileCommand = AssetImportCommand | ResourceSourceCommand;
 type FailureCode = Extract<DesktopAutomationResult, { ok: false }>['code'];
@@ -305,6 +306,7 @@ export async function startDesktopAutomation(options: {
   readLiveSeriesSnapshot?: Parameters<typeof createDesktopAutomationSeries>[0]['readLiveOpeningSnapshot'];
   flaInspection?: ReturnType<typeof createDesktopFlaInspectionJobs>;
   importAssets?: (projectRoot: string, command: AssetImportCommand) => Promise<AssetImportResponse>;
+  resourceLibrary?: (projectRoot: string, command: ResourceLibraryCommand) => Promise<DesktopAutomationResult>;
   selectResourceSource?: (projectRoot: string, command: ResourceSourceCommand) => Promise<ProjectResourceImportChooseResponse>;
 }): Promise<() => void> {
   const secret = randomBytes(32);
@@ -1665,6 +1667,12 @@ export async function startDesktopAutomation(options: {
           if (!accepted) reply(failure('REVISION_CONFLICT', 'The series resource or saved source changed. Locate the exact resource again.'));
           else dispatch(readyWindow, command);
         }, () => reply(failure('COMMAND_FAILED', 'Unable to verify the series resource. No import started.')));
+        return;
+      }
+      if (command.name === 'resource.library') {
+        const run = options.resourceLibrary;
+        if (!run) reply(failure('UNAVAILABLE', 'The local resource library is unavailable.'));
+        else authorizeProject(readyWindow, command.session, command.expectedRevision, root => run(root, command));
         return;
       }
       if (command.name === 'resource.source' && !options.selectResourceSource) {

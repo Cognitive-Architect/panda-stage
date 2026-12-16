@@ -49,6 +49,8 @@ import {
 import { confirmPendingExportWork } from './windows/export-close-confirmation';
 import { AssetImportService } from './services/AssetImportService';
 import { createDesktopFlaInspectionJobs } from './ipc/desktop-automation-fla';
+import { LocalResourceLibraryService } from './services/LocalResourceLibraryService';
+import { runLibraryOperation, type ResourceLibraryAccess } from './ipc/resource-library-access';
 import { createDesktopAutomationResourceSource } from './ipc/desktop-automation-resource-source';
 import { createDesktopAutomationAssetImporter } from './ipc/desktop-automation-asset-import';
 import { GenesisCompletionService } from './services/GenesisCompletionService';
@@ -742,10 +744,20 @@ async function initialize(): Promise<void> {
       autosaveService?.getProjectSnapshot(projectRoot) ?? null,
     pathService,
   });
+  const resourceLibrary: ResourceLibraryAccess = {
+    library: new LocalResourceLibraryService(projectService),
+    resources: projectResourceImportService,
+    readSnapshot: root => autosaveService?.getProjectSnapshot(root) ?? null,
+  };
   removeProjectResourceImportIpcHandlers =
     registerProjectResourceImportIpcHandlers({
       getMainWindow: () => mainWindow,
       projectResourceImportService,
+      resourceLibrary: { ...resourceLibrary, chooseDirectory: async window => {
+        const picked = await dialog.showOpenDialog(window, { title: '选择本地资源库目录',
+          buttonLabel: '使用此目录', properties: ['openDirectory', 'createDirectory'] });
+        return picked.canceled ? null : picked.filePaths[0] ?? null;
+      } },
       selectSourceProjectDirectory: (window) =>
         selectProjectDirectory(window, '选择来源 Panda Stage 项目文件夹'),
     });
@@ -1161,6 +1173,18 @@ async function initialize(): Promise<void> {
       exportQueue: productionQueue ? { worker: productionQueue, snapshot: preparationOptions.getCurrentProjectSnapshot } : undefined,
       exportJobs: createDesktopExportJobs(exportPreparationService, exportService, startFormalExport,
         projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null, projectService),
+      resourceLibrary: async (root, command) => {
+        const target = resourceLibrary.readSnapshot(root);
+        if (!target || target.project.id !== command.session.projectId || target.openInstanceId !== command.session.instanceId ||
+            target.revision !== command.expectedRevision) return { ok: false, code: 'REVISION_CONFLICT', message: '请重新读取当前工程。' };
+        try {
+          return { ok: true, data: await runLibraryOperation(resourceLibrary, command.libraryDirectory, command.operation, {
+            projectRoot: target.projectRoot, project: target.project, baseRevision: target.revision, openInstanceId: command.session.instanceId,
+          }) };
+        } catch (error) {
+          return { ok: false, code: 'COMMAND_FAILED', message: (error instanceof Error ? error.message : String(error)).slice(0, 1000) };
+        }
+      },
       selectResourceSource: createDesktopAutomationResourceSource(projectResourceImportService,
         projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null),
       cliFile: app.isPackaged ? path.join(process.resourcesPath, 'automation', 'panda-live.cjs')

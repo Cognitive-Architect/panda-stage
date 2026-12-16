@@ -1,3 +1,4 @@
+import { ResourceLibraryOperationSchema } from './resource-library-api';
 import { CharacterReplacementMappingOverridesSchema } from '../domain/models/characterSkin';
 import { DirectorUnitRevisionSchema } from './desktop-automation-revision-api';
 import { ExportCacheActionSchema } from './export-cache';
@@ -659,6 +660,8 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   assetEditStep.extend({ ...Scene, expectedRevision: TimeMsSchema }),
   z.strictObject({ name: z.literal('asset.delete'), ...Scene, expectedRevision: TimeMsSchema, assetId: z.uuid(),
     confirmPermanent: z.literal(true) }),
+  z.strictObject({ name: z.literal('resource.library'), ...Scene, expectedRevision: TimeMsSchema,
+    libraryDirectory: DesktopLocalProjectPathSchema, operation: ResourceLibraryOperationSchema }),
   z.strictObject({ name: z.literal('resource.source'), ...Scene, expectedRevision: TimeMsSchema, sourceRoot: ProjectPathSchema,
     includeWholeShots: z.boolean().optional() }),
   z.strictObject({ name: z.literal('resource.preview'), ...ResourceSelection }),
