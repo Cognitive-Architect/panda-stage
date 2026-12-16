@@ -1,6 +1,6 @@
 import { CompositionTimingControls } from './CompositionTimingControls';
 import { useState, useSyncExternalStore } from 'react';
-import { addCompositionInstance, createBlankComposition, forkCompositionInstance, sealComposition, unwrapCompositionInstance } from '../../domain/services/CompositionService';
+import { addCompositionInstance, createBlankComposition, forkCompositionInstance, sealComposition, setCompositionCrop, unwrapCompositionInstance } from '../../domain/services/CompositionService';
 import { editorProjectStore } from '../stores/EditorProjectStore';
 import { selectionStore } from '../stores/selectionStore';
 import { shotStore } from '../stores/shotStore';
@@ -89,6 +89,24 @@ export function CompositionWorkspaceControls({ disabled = false }: { disabled?: 
           selectionStore.setSelectedLayerIds(expanded.value);
         })}>原位展开</Button>
       </>}
+      {current && <details>
+        <summary>裁剪合成画幅</summary>
+        <form key={current.id + JSON.stringify(current.crop)} onSubmit={event => {
+          event.preventDefault();
+          const form = new FormData(event.currentTarget);
+          run(() => editorProjectStore.editProject(project => setCompositionCrop(project, current.id, {
+            x: Number(form.get('x')), y: Number(form.get('y')), width: Number(form.get('w')), height: Number(form.get('h')),
+          }), '设置合成裁剪'));
+        }}>
+          <label>左<input name="x" type="number" min="0" defaultValue={current.crop?.x ?? 0} required /></label>
+          <label>上<input name="y" type="number" min="0" defaultValue={current.crop?.y ?? 0} required /></label>
+          <label>宽<input name="w" type="number" min="1" defaultValue={current.crop?.width ?? current.width} required /></label>
+          <label>高<input name="h" type="number" min="1" defaultValue={current.crop?.height ?? current.height} required /></label>
+          <Button type="submit" disabled={disabled}>应用裁剪</Button>
+          <Button type="button" variant="secondary" disabled={disabled || !current.crop} onClick={() => run(() =>
+            editorProjectStore.editProject(project => setCompositionCrop(project, current.id, null), '恢复合成完整画幅'))}>恢复完整画幅</Button>
+        </form>
+      </details>}
       {instance && shotId && timingDefinition && <CompositionTimingControls disabled={disabled} definition={timingDefinition}
         shotId={shotId} layer={instance} fps={snapshot.project.fps} />}
       <CompositionParameterControls disabled={disabled} editing={current} instance={instance} shotId={shotId} project={snapshot.project} />

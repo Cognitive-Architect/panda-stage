@@ -21,7 +21,9 @@ function sign(project: Project, shot: Shot) {
   const nestedInputs = nested.map(content => {
     const inner = collectProjectResourceClosure({ ...project, shots: [...project.shots, content] },
       [{ kind: 'whole-shot', id: content.id }], asset => assets.push(asset));
-    return [content, inner.characters, inner.animations, inner.voiceProfiles, inner.subtitleStyles];
+    const definition = project.compositions?.find(item => item.content.id === content.id);
+    return [content, definition?.width, definition?.height, definition?.crop,
+      inner.characters, inner.animations, inner.voiceProfiles, inner.subtitleStyles];
   });
   const scene = shot.sharedSceneLink?.sharedSceneId;
   return {

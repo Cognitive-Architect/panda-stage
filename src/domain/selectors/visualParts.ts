@@ -1,3 +1,5 @@
+import { buildStageLayerRenderInstruction } from '../../shared/stage/layer-render-contract';
+import { buildCoverageMaskClips, type CoverageMaskClip, type CoverageMaskGeometryIssue } from './coverageMaskGeometry';
 import { sampleCompositionSource } from '../composition-source-time';
 import { effectiveCompositionContent } from '../services/CompositionParameterService';
 import { projectShotDialogueVisual } from './temporalRender';
@@ -223,7 +225,13 @@ export interface LayerVisualPartBitmapSkinStatus {
   readonly fallback?: string;
 }
 
+export interface VisualCompositionClip {
+  clip: CoverageMaskClip;
+  matrix: CharacterPartTransform;
+}
+
 export interface LayerVisualPart {
+  compositionClips?: readonly VisualCompositionClip[];
   /** Stable runtime identity; never persisted as a Project Layer. */
   partId: string;
   ownerLayerId: string;
@@ -310,6 +318,8 @@ export interface LayerVisualParts {
   activeFace: ActiveCharacterFace | null;
   resources: LayerVisualResources;
   compositionSize?: { width: number; height: number };
+  compositionCrop?: VisualLocalRect;
+  compositionMaskIssues?: readonly CoverageMaskGeometryIssue[];
   /** Exact per-frame Definition/Instance result for structured FLA Graphics. */
   flaGraphic?: EvaluatedFlaGraphicVisual;
 }
@@ -1662,11 +1672,26 @@ function resolveCompositionLayer(project: Project, layer: Layer, evaluated: Eval
   const resources: LayerVisualResources = { required: [], candidates: [], fallback: [] };
   const origin = groupAffine(-definition.width / 2, -definition.height / 2, 1, 1, 0);
   const evaluatedChildren = frame?.layers.map(child => nestedIds.has(child.id) ? clocked.get(child.id) ?? child : child) ?? [];
+  const masks = evaluatedChildren.filter(item => item.coverageMask?.role === 'mask-layer');
+  const maskIssues: CoverageMaskGeometryIssue[] = [];
+  const stage = { width: definition.width, height: definition.height };
+  const maskResult = masks.length ? buildCoverageMaskClips({ ...stage, layers: masks.map(mask => {
+    const visual = resolveLayerVisualParts(project, content, mask, frameTime, unavailable, options);
+    for (const key of ['required', 'candidates', 'fallback'] as const) resources[key].push(...visual.resources[key]);
+    return { evaluated: mask, visual, render: buildStageLayerRenderInstruction({ ...visual.ownerTransform, id: mask.id,
+      assetId: visual.parts[0]?.assetId ?? mask.id, assetWidth: Math.max(1, visual.combinedLocalBounds.width),
+      assetHeight: Math.max(1, visual.combinedLocalBounds.height),
+    }, stage, false) };
+  }) }, undefined, new Map(project.assets.flatMap(asset => asset.kind === 'image' ? [[asset.id, asset] as const] : []))) : null;
+  maskIssues.push(...(maskResult?.issues ?? []));
   for (const child of evaluatedChildren.sort((a, b) => a.zIndex - b.zIndex)) {
-    if (child.control || !child.visible || child.opacity === 0) continue;
+    if (child.control || !child.visible || child.opacity === 0 || child.coverageMask?.role === 'mask-layer') continue;
+    const mask = maskResult?.clips.get(child.id);
+    if (mask?.empty) continue;
     const inner = resolveLayerVisualParts(project, content, child, nestedIds.has(child.id) ? localTime : frameTime, unavailable,
       quantize ? { ...options, quantizeComposition: true } : options);
     const { x, y, scaleX, scaleY, flipX, rotationDeg } = inner.ownerTransform;
+    maskIssues.push(...(inner.compositionMaskIssues ?? []));
     const direct = groupAffine(x, y, flipX ? -scaleX : scaleX, scaleY, rotationDeg);
     const position = composeAffine(origin, child.parentSpace ? composeAffine(child.parentSpace, direct) : direct);
     for (const key of ['required', 'candidates', 'fallback'] as const) resources[key].push(...inner.resources[key]);
@@ -1681,16 +1706,22 @@ function resolveCompositionLayer(project: Project, layer: Layer, evaluated: Eval
       }
       transform = composeAffine(transform, compositionPartSourceMatrix(part));
       const graphic = part.flaGraphic ?? inner.flaGraphic;
+      const compositionClips: VisualCompositionClip[] = [
+        ...(mask ? [{ clip: mask, matrix: origin }] : []),
+        ...(part.compositionClips ?? []).map(nested => ({ clip: nested.clip, matrix: composeAffine(position, nested.matrix) })),
+      ];
       parts.push({ ...part, partId: `${evaluated.id}:${part.partId}`, ownerLayerId: evaluated.id, ownerZIndex: evaluated.zIndex,
         drawOrder: parts.length, rotationDeg: 0, flipX: false, imageTransform: transform, opacity: (part.opacity ?? 1) * child.opacity,
         ...(graphic ? { flaGraphic: graphic, assetId: undefined } : {}),
         localRect: { ...part.localRect, x: 0, y: 0 },
+        ...(compositionClips.length ? { compositionClips } : {}),
       });
     }
   }
+  const crop = definition.crop ?? { x: 0, y: 0, width: definition.width, height: definition.height };
+  const bounds = { ...crop, x: crop.x - definition.width / 2, y: crop.y - definition.height / 2 };
   return { ...baseResult(evaluated, 'composition', null, parts, null, resources),
-    combinedLocalBounds: { x: -definition.width / 2, y: -definition.height / 2, width: definition.width, height: definition.height },
-    compositionSize: { width: definition.width, height: definition.height },
+    combinedLocalBounds: bounds, compositionCrop: bounds, ...(maskIssues.length ? { compositionMaskIssues: maskIssues } : {}), compositionSize: { width: definition.width, height: definition.height },
   };
 }
 

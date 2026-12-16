@@ -59,6 +59,7 @@ export interface StageRenderPart {
   readonly flaGraphic?: EvaluatedFlaGraphicVisual;
   /** Deformed multi-bone bitmap skin mesh (V3); drawn via shared PinWarpImage triangle painter. */
   readonly bitmapSkin?: EvaluatedPinWarpMesh;
+  readonly compositionClips?: LayerVisualPart['compositionClips'];
   /** Local geometry; the owning logical Layer owns the root transform. */
   readonly render: StageLayerRenderInstruction;
 }
@@ -357,6 +358,7 @@ function buildFormalStageRenderModel(
           asset: syntheticGraphicAsset(part),
           sourceUrl: '',
           flaGraphic: part.flaGraphic,
+          ...(part.compositionClips ? { compositionClips: part.compositionClips } : {}),
           render: partRender,
         };
       }
@@ -378,6 +380,7 @@ function buildFormalStageRenderModel(
         sourceUrl,
         ...(part.flaGraphic ? { flaGraphic: part.flaGraphic } : {}),
         ...(part.bitmapSkin ? { bitmapSkin: part.bitmapSkin } : {}),
+        ...(part.compositionClips ? { compositionClips: part.compositionClips } : {}),
         render: partRender,
       };
     });

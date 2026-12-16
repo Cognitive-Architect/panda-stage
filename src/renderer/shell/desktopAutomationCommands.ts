@@ -1,7 +1,7 @@
 import { collectCompositionAudioOccurrences } from '../../domain/composition-audio-occurrences';
 import { locateCompositionSourceFrame, observeCompositionPath } from '../../domain/services/CompositionPathService';
 import { exposeCompositionParameter, setCompositionParameterOverride } from '../../domain/services/CompositionParameterService';
-import { addCompositionInstance, createBlankComposition, forkCompositionInstance, planCompositionSeal, planCompositionUnwrap, sealComposition, setCompositionTiming, setCompositionVolume, unwrapCompositionInstance } from '../../domain/services/CompositionService';
+import { addCompositionInstance, createBlankComposition, forkCompositionInstance, planCompositionSeal, planCompositionUnwrap, sealComposition, setCompositionCrop, setCompositionTiming, setCompositionVolume, unwrapCompositionInstance } from '../../domain/services/CompositionService';
 import { enterCompositionEditor, exitCompositionEditor } from './compositionEditorContext';
 import { editNativeLibraryMode } from '../../domain/services/NativeResourceLibraryInstallation';
 import { setResourceLibraryCharacterMode } from '../../domain/services/ResourceLibraryCharacterSync';
@@ -930,6 +930,10 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       editorProjectStore.editProject(project =>
         setCompositionParameterOverride(project, command.shotId, command.layerId, command.parameterId, command.value), '覆盖合成实例');
       return outcome(current.revision, { command: command.name, parameterId: command.parameterId, layerId: command.layerId });
+    }
+    if (command.name === 'composition.crop') {
+      editorProjectStore.editProject(project => setCompositionCrop(project, command.compositionId, command.crop), '设置合成裁剪');
+      return outcome(current.revision, { command: command.name, definitionId: command.compositionId, crop: command.crop });
     }
     if (command.name === 'composition.timing') {
       editorProjectStore.editProject(project => setCompositionTiming(project, command.shotId, command.layerId, command.timing), '设置合成实例播放');

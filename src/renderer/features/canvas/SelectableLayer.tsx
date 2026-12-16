@@ -1,3 +1,4 @@
+import { wrapCompositionPartClips } from '../../stage/coverageMaskClip';
 import { readCanvasControlColor } from './canvasControlColors';
 import { Fragment, useLayoutEffect, useRef } from 'react';
 import Konva from 'konva';
@@ -371,7 +372,8 @@ export function SelectableLayer({
   );
   const compositeVisual =
     visual?.kind === 'composite-character' ||
-    visual?.kind === 'adaptive-parts-character';
+    visual?.kind === 'adaptive-parts-character' ||
+    visual?.kind === 'composition';
   const compositeNodeSelection = visual?.kind === 'composite-character' && Boolean(characterView);
   const animationVisual = visual?.parts.some(
     (part) => part.source.kind === 'animation-frame',
@@ -844,12 +846,11 @@ export function SelectableLayer({
             <Line points={[-36, 0, 36, 0]} stroke={selected ? selectionStroke : guideStroke} strokeWidth={4} />
             <Line points={[0, -36, 0, 36]} stroke={selected ? selectionStroke : guideStroke} strokeWidth={4} />
           </Group>
-        ) : visual?.compositionSize ? (
-          <Group clipX={-visual.compositionSize.width / 2} clipY={-visual.compositionSize.height / 2}
-            clipWidth={visual.compositionSize.width} clipHeight={visual.compositionSize.height}>
-            <Rect x={-visual.compositionSize.width / 2} y={-visual.compositionSize.height / 2}
-              width={visual.compositionSize.width} height={visual.compositionSize.height} fill="transparent" />
-            {renderedParts}
+        ) : visual?.compositionCrop ? (
+          <Group ref={cacheCompositeVisual} clipX={visual.compositionCrop.x} clipY={visual.compositionCrop.y}
+            clipWidth={visual.compositionCrop.width} clipHeight={visual.compositionCrop.height}>
+            <Rect {...visual.compositionCrop} fill="transparent" />
+            {visiblePartImages.map(entry => wrapCompositionPartClips(renderMotionPart(entry), entry.part.compositionClips, entry.part.partId))}
           </Group>
         ) : flaGraphicEditProjection && !flaGraphicEditPartId ? (
           <FlaGraphicStructureProjection {...flaGraphicEditProjection} />

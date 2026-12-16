@@ -6,7 +6,7 @@ import { layerPoseMatrix } from '../layer-parent-space';
 import { resolveCharacterActionRenderTransform } from '../selectors/visualParts';
 import { effectiveCompositionContent } from './CompositionParameterService';
 import { LAYER_ANCHOR } from '../constants';
-import { CompositionDefinitionSchema } from '../models/composition';
+import { CompositionDefinitionSchema, type CompositionCrop } from '../models/composition';
 import { LayerSchema, type Layer } from '../models/layer';
 import { ProjectSchema, type Project } from '../models/project';
 import { ShotSchema, type Shot } from '../models/shot';
@@ -107,9 +107,9 @@ export function planCompositionSeal(project: Project, shotId: string, selection:
         blockers.add(`“${layer.name}”的网格蒙皮暂不能无损封装。`);
     }
     if (inside && layer.source.kind === 'video') blockers.add(`视频层“${layer.name}”暂不能无损封装。`);
-    if (inside && (layer.maskTargets || layer.visualEffects || layer.cameraSpace === 'screen' || layer.depth ||
+    if (inside && (layer.visualEffects || layer.cameraSpace === 'screen' || layer.depth ||
       layer.depthKeys?.length || layer.endEffectorLocks?.some(lock => lock.space === 'stage')))
-      blockers.add(`“${layer.name}”包含暂不能等效封装的遮罩、效果或舞台空间设置。`);
+      blockers.add(`“${layer.name}”包含暂不能等效封装的效果或舞台空间设置。`);
   }
   if (shot.creativeIntents?.some(intent => intent.kind === 'action' && picked.has(intent.layerId))) {
     blockers.add('选中图层还有外层创作意图；请先将其明确应用或移除。');
@@ -212,7 +212,7 @@ export function forkCompositionInstance(project: Project, shotId: string, layerI
   const resolved = effectiveCompositionContent(project, definition, layer);
   if (resolved.warnings.length) throw new Error(resolved.warnings.join('；'));
   const clone = { ...makeComposition(project, { name, width: definition.width, height: definition.height, durationMs: definition.content.durationMs },
-    dependencies, { ...structuredClone(resolved.content), id: id(), name }), parameters: structuredClone(definition.parameters) };
+    dependencies, { ...structuredClone(resolved.content), id: id(), name }), parameters: structuredClone(definition.parameters), crop: structuredClone(definition.crop) };
   const instance = { ...layer, compositionOverrides: undefined, source: { kind: 'composition' as const, compositionId: clone.id } };
   const updated = { ...shot, layers: shot.layers.map(item => item.id === layerId ? instance : item) };
   return { instance, definition: clone, project: ProjectSchema.parse({ ...project, updatedAt: clone.updatedAt,
@@ -231,7 +231,7 @@ export function planCompositionUnwrap(project: Project, shotId: string, layerId:
   if (shotApproval(project, shotId)?.status === 'approved') blockers.add('请先解除镜头定稿。');
   if (project.shotTakes?.some(item => item.shotId === shotId && item.takes.length > 1))
     blockers.add('此镜头含备用演法；展开会影响方案中的稳定身份，请先独立复制镜头。');
-  if (definition.width !== width || definition.height !== height || source.durationMs !== shot.durationMs ||
+  if (definition.width !== width || definition.height !== height || definition.crop || source.durationMs !== shot.durationMs ||
     layer.x !== width / 2 || layer.y !== height / 2 || layer.scaleX !== 1 || layer.scaleY !== 1 ||
     layer.rotationDeg !== 0 || layer.opacity !== 1 || layer.flipX || !layer.visible || layer.shotMotion || layer.compositionTiming || layer.compositionVolume !== undefined || layer.parentLayerId ||
     layer.parentKeys?.length || layer.maskTargets || layer.visualEffects || layer.depth || layer.depthKeys?.length || layer.cameraSpace === 'screen') {
@@ -322,4 +322,13 @@ export function setCompositionVolume(project: Project, shotId: string, layerId: 
   return parent ? saveCompositionContent(project, parent.id, updated) : ProjectSchema.parse({
     ...project, updatedAt: at, shots: project.shots.map(item => item.id === shotId ? updated : item),
   });
+}
+
+
+export function setCompositionCrop(project: Project, definitionId: string, crop: CompositionCrop | null, dependencies: CompositionDependencies = {}) {
+  const definition = project.compositions?.find(item => item.id === definitionId);
+  if (!definition) throw new Error('找不到要裁剪的合成定义。');
+  const at = (dependencies.now ?? (() => new Date()))().toISOString();
+  const updated = CompositionDefinitionSchema.parse({ ...definition, crop: crop ?? undefined, updatedAt: at });
+  return ProjectSchema.parse({ ...project, updatedAt: at, compositions: project.compositions!.map(item => item.id === definitionId ? updated : item) });
 }

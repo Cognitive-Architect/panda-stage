@@ -7,7 +7,7 @@ import type { Shot } from './models/shot';
 export function reachableCompositionShots(project: Project, roots: readonly Shot[], outputLayerId?: string) {
   const definitions = new Map((project.compositions ?? []).map(item => [item.id, item.content]));
   const seen = new Set<string>();
-  const pending = roots.flatMap(shot => shot.layers.flatMap(layer => layer.source.kind === 'composition' &&
+  const pending = roots.flatMap(shot => (shot.layers ?? []).flatMap(layer => layer.source.kind === 'composition' &&
     (!outputLayerId || outputLayerId === layer.id) ? [layer.source.compositionId] : []));
   const shots: Shot[] = [];
   for (let i = 0; i < pending.length; i++) {
@@ -25,7 +25,7 @@ export function reachableCompositionShots(project: Project, roots: readonly Shot
 export const resolveCompositionAudioClips = collectCompositionAudioOccurrences;
 
 export function resolveCompositionDialogues(project: Project, shot: Shot): Dialogue[] {
-  if (!shot.layers.some(layer => layer.source.kind === 'composition')) return shot.dialogues;
+  if (!shot.layers?.some(layer => layer.source.kind === 'composition')) return shot.dialogues ?? [];
   const lines = [...shot.dialogues];
   visitCompositionPlaybackWindows(project, shot, ({ content, clock, start, end, path }) => {
     for (const line of content.dialogues) {

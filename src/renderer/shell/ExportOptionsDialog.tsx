@@ -78,7 +78,7 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, initial, p
   const gif = preferences.format === 'gif';
   const png = preferences.format === 'png-sequence' || spriteSheet;
   const ranged = scopeMode === 'range';
-  const layerId = spriteSheet && scopeMode === 'shot' && exportableLayers.some(layer => layer.id === targetLayerId) ? targetLayerId : undefined;
+  const layerId = png && scopeMode === 'shot' && exportableLayers.some(layer => layer.id === targetLayerId) ? targetLayerId : undefined;
   const shotId = shot?.id;
   const scope = useMemo<ExportScope>(() => scopeMode === 'shot' && shotId
     ? { kind: 'shot', shotId }
@@ -89,7 +89,7 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, initial, p
   }, [project, scope]);
   const previewClip = useMemo(() => scope.kind === 'range' && resolved
     ? { startMs: resolved.startMs, endMs: resolved.endMs } : undefined, [resolved, scope.kind]);
-  const alpha = spriteSheet || ((png || gif) && preferences.transparent) || (preferences.format === 'webm' && webmAlpha);
+  const alpha = Boolean(layerId) || spriteSheet || ((png || gif) && preferences.transparent) || (preferences.format === 'webm' && webmAlpha);
   const scopeKey = JSON.stringify([preferences.format, scope, layerId, output.audio, project.updatedAt]);
   const shotIds = useMemo(() => new Set(resolved?.shots.map(shot => shot.id) ?? []), [resolved]);
   const genesis = useMemo(() => genesisExportSummary(project, shotIds, {
@@ -267,7 +267,6 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, initial, p
           onChange={event => setOutput(value => ({ ...value, cropPosition: Number(event.target.value) / 100 }))} />
       </label>}
       {png ? <>
-        {spriteSheet ? <>
           {scopeMode === 'shot' && exportableLayers.length > 0 ? <label>导出对象<select value={targetLayerId} onChange={event => {
             setTargetLayerId(event.target.value); setError('');
           }}>
@@ -280,6 +279,8 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, initial, p
               .map((layer) => <option key={layer.id} value={layer.id}>仅对象：{layer.name}</option>)}
           </select></label> : null}
           {layerId ? <p>仅导出选中对象的透明帧，不含背景及其他图层。</p> : null}
+          <p>PNG 素材和图集不包含音轨；带声成片请选 MP4 或 WebM。</p>
+        {spriteSheet ? <>
           <label>排布<select value={columns === undefined ? 'auto' : 'grid'} onChange={event => setColumns(event.target.value === 'grid' ? 2 : undefined)}>
             <option value="auto">自动紧凑</option><option value="grid">固定列数</option>
           </select></label>
@@ -303,10 +304,11 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, initial, p
             onChange={event => setTrimAlpha(event.target.checked)} />透明裁边（2px 留白 / 1px 边缘扩展）</label>
         </> : <>
           <label>文件名前缀<input value={filePrefix} maxLength={60} onChange={event => setFilePrefix(event.target.value)} /></label>
-          <label className="export-options-alpha"><input type="checkbox" checked={preferences.transparent}
+          <label className="export-options-alpha"><input type="checkbox" checked={Boolean(layerId) || preferences.transparent} disabled={Boolean(layerId)}
             onChange={event => setPreferences(value => ({ ...value, transparent: event.target.checked }))} />透明底</label>
         </>}
       </> : <>
+        {preferences.format === 'mp4' && <p>MP4 不保留透明度；如需透明素材，请选 PNG 序列、图集或透明 WebM。</p>}
         <label>画质<select value={output.quality} onChange={event => setOutput(value => ({ ...value, quality: event.target.value as ExportOutputConfiguration['quality'] }))}>
           <option value="standard">标准</option><option value="high">高质量</option><option value="compact">较小体积</option>
         </select></label>

@@ -32,7 +32,7 @@ import {
   buildCoverageMaskClips,
   isDrawableStageLayer,
 } from '../../domain/selectors/coverageMaskGeometry';
-import { CoverageMaskClipGroup } from './coverageMaskClip';
+import { CoverageMaskClipGroup, wrapCompositionPartClips } from './coverageMaskClip';
 import { renderFlaGraphicCanvas } from '../features/canvas/flaGraphicCanvasRenderer';
 import { canRetainStagePartNodes } from './persistent-stage-parts';
 import {
@@ -521,7 +521,7 @@ export function StagePartImages({
                 </Group>
               </>
             )
-          : orderedParts.map(renderPart)
+          : orderedParts.map(part => wrapCompositionPartClips(renderPart(part), part.compositionClips, part.id))
         : null}
     </Group>
   );
@@ -1027,9 +1027,9 @@ export function StageRenderer({
               <StageLayerSpace key={layer.id} space={layer.parentSpace} projection={projection}>
               <Group
                 listening={render.listening}
-                {...(layer.visual.compositionSize ? { clipX: -layer.visual.compositionSize.width / 2,
-                  clipY: -layer.visual.compositionSize.height / 2, clipWidth: layer.visual.compositionSize.width,
-                  clipHeight: layer.visual.compositionSize.height } : {})}
+                {...(layer.visual.compositionCrop ? { clipX: layer.visual.compositionCrop.x,
+                  clipY: layer.visual.compositionCrop.y, clipWidth: layer.visual.compositionCrop.width,
+                  clipHeight: layer.visual.compositionCrop.height } : {})}
                 opacity={render.opacity}
                 rotation={render.rotationDeg}
                 scaleX={render.scaleX}
@@ -1040,7 +1040,8 @@ export function StageRenderer({
                 <PersistentStageParts
                   composite={
                     layer.visual.kind === 'composite-character' ||
-                    layer.visual.kind === 'adaptive-parts-character'
+                    layer.visual.kind === 'adaptive-parts-character' ||
+                    layer.visual.kind === 'composition'
                   }
                   effects={layerEffectPreview?.shotId === displayModel!.shotId &&
                     layerEffectPreview.layerId === layer.id ? layerEffectPreview.effects : layer.visualEffects}

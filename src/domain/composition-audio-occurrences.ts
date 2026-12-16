@@ -58,7 +58,7 @@ export interface CompositionPlaybackWindow {
 }
 
 export function visitCompositionPlaybackWindows(project: Project, root: Shot, visit: (window: CompositionPlaybackWindow) => void) {
-  if (!root.layers.some(layer => layer.source.kind === 'composition')) return;
+  if (!root.layers?.some(layer => layer.source.kind === 'composition')) return;
   const definitions = new Map((project.compositions ?? []).map(item => [item.id, item]));
   const walk = (shot: Shot, clock: AffineClock, rootStart: number, rootEnd: number,
     path: NonNullable<CompositionAudioOccurrence['instancePath']>, inheritedVolume: number, ancestors: ReadonlySet<string>) => {
@@ -89,7 +89,7 @@ export function visitCompositionPlaybackWindows(project: Project, root: Shot, vi
 /** Build one audible half-open interval per concrete occurrence, not per definition.
  * Ancestor clocks compose continuously; rounding is deferred to the root output boundary. */
 export function collectCompositionAudioOccurrences(project: Project, root: Shot): readonly CompositionAudioOccurrence[] {
-  if (!root.layers.some(layer => layer.source.kind === 'composition')) return root.audioClips;
+  if (!root.layers?.some(layer => layer.source.kind === 'composition')) return root.audioClips ?? [];
   const assetDurations = new Map(project.assets.filter(item => item.kind === 'audio').map(item => [item.id, item.durationMs]));
   const clips: CompositionAudioOccurrence[] = [...root.audioClips];
   visitCompositionPlaybackWindows(project, root, ({ content, clock, start, end, path, volume }) => {

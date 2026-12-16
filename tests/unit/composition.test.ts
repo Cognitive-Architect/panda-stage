@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { expect, it } from 'vitest';
 import { collectExportPreparationMedia } from '../../src/domain/export-preparation';
 import { evaluateShotAtTime, ProjectSchema, scanAssetReferences } from '../../src/domain';
-import { addCompositionInstance, createBlankComposition, forkCompositionInstance, planCompositionSeal, planCompositionUnwrap, saveCompositionContent, sealComposition, unwrapCompositionInstance } from '../../src/domain/services/CompositionService';
+import { addCompositionInstance, createBlankComposition, forkCompositionInstance, planCompositionSeal, planCompositionUnwrap, saveCompositionContent, sealComposition, setCompositionCrop, unwrapCompositionInstance } from '../../src/domain/services/CompositionService';
 import { resolveCompositionAudioClips } from '../../src/domain/composition-playback';
 import { buildStageRenderModel } from '../../src/shared/stage/render-model';
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
@@ -217,4 +217,69 @@ it('reports an unsupported cross-boundary mask without modifying any original la
   expect(planCompositionSeal(project, IDS.shot, selection).blockers.join(' ')).toContain('遮罩');
   expect(() => sealComposition(project, IDS.shot, selection)).toThrow(/遮罩/);
   expect(JSON.stringify(project)).toBe(original);
+});
+
+it('clips a composition in its own stage and keeps the outer opacity separate from its two render parts', () => {
+  const base = buildProject();
+  const authored = sealComposition(base, IDS.shot, { name: 'RGBA work', layerIds: [IDS.layerAsset, IDS.layerChar] });
+  const cropped = setCompositionCrop(authored.project, authored.definition.id, { x: 27, y: 43, width: 240, height: 180 });
+  const half = ProjectSchema.parse({ ...cropped, shots: cropped.shots.map(shot => ({
+    ...shot, layers: shot.layers.map(layer => layer.id === authored.instance.id ? { ...layer, opacity: 0.5 } : layer),
+  })) });
+  const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(half)));
+  const urls = Object.fromEntries(base.assets.map(asset => [asset.id, asset.relativePath]));
+  const show = () => buildStageRenderModel(reopened, evaluateShotAtTime(reopened.shots[0]!, 500, reopened), urls)
+    .layers.find(layer => layer.id === authored.instance.id)!;
+  expect(show().visual?.compositionCrop).toEqual({ x: -933, y: -497, width: 240, height: 180 });
+  expect(show().render.opacity).toBe(0.5);
+  expect(show().parts.map(part => part.render.opacity)).toEqual([1, 1]);
+  expect(() => setCompositionCrop(half, authored.definition.id, { x: 1900, y: 0, width: 50, height: 1 })).toThrow(/crop/);
+});
+
+it('keeps an internal mask as composited coverage, and invalidates the cache when the mask moves', async () => {
+  const { createStageCompositeCacheSignature } = await import('../../src/renderer/stage/compositeCacheSignature');
+  const raw = buildProject();
+  const source = ProjectSchema.parse({ ...raw, shots: raw.shots.map(shot => ({
+    ...shot, layers: shot.layers.map(layer => layer.id === IDS.layerAsset ? { ...layer, maskTargets: [IDS.layerChar] } : layer),
+    timelineEvents: [{ id: randomUUID(), type: 'move', layerId: IDS.layerAsset, startMs: 0, endMs: 1000,
+      from: { x: 250, y: 390 }, to: { x: 550, y: 410 }, easing: 'linear' }],
+  })) });
+  const sealed = sealComposition(source, IDS.shot, { name: 'Mask group', layerIds: [IDS.layerAsset, IDS.layerChar] });
+  const urls = Object.fromEntries(source.assets.map(asset => [asset.id, asset.relativePath]));
+  const show = (time: number) => buildStageRenderModel(sealed.project, evaluateShotAtTime(sealed.project.shots[0]!, time, sealed.project), urls)
+    .layers.find(item => item.id === sealed.instance.id)!;
+  const first = show(0), end = show(999);
+  expect(first.parts).toHaveLength(1);
+  expect(first.parts[0]?.compositionClips?.[0]?.clip.maskLayerId).toBe(IDS.layerAsset);
+  expect(first.parts[0]?.compositionClips?.[0]?.clip.paths).not.toEqual(end.parts[0]?.compositionClips?.[0]?.clip.paths);
+  const signature = (layer: typeof first) => createStageCompositeCacheSignature({
+    ownerLayerId: layer.id, composite: true, complete: true, orderedParts: layer.parts,
+    visualBounds: layer.visual!.combinedLocalBounds, headGroup: null, images: new Map(),
+  });
+  expect(signature(first)).not.toBe(signature(end));
+  const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(sealed.project)));
+  expect(buildStageRenderModel(reopened, evaluateShotAtTime(reopened.shots[0]!, 0, reopened), urls)
+    .layers.find(item => item.id === sealed.instance.id)?.parts[0]?.compositionClips).toEqual(first.parts[0]?.compositionClips);
+});
+
+it('accepts Animator transparent PNG and atlas targets through the same isolated composition output plan', async () => {
+  const { ExportTargetSchema } = await import('../../src/shared/desktop-export-target');
+  const { planPngSequenceFrames, scopeShotForLayerExport } = await import('../../src/shared/export-types');
+  const base = buildProject();
+  const raw = ProjectSchema.parse({ ...base, shots: base.shots.map(shot => ({ ...shot,
+    layers: shot.layers.map(layer => layer.id === IDS.layerAsset ? { ...layer, source: { kind: 'asset', assetId: IDS.assetChar2 } } : layer),
+  })) });
+  const authored = sealComposition(raw, IDS.shot, { name: 'Transparent sequence', layerIds: [IDS.layerAsset, IDS.layerChar] });
+  const shot = authored.project.shots[0]!;
+  const options = { shotId: shot.id, layerId: authored.instance.id, transparent: true, range: { startMs: 100, endMs: 200 } };
+  const png = ExportTargetSchema.parse({ format: 'png-sequence', options });
+  const atlas = ExportTargetSchema.parse({ format: 'sprite-sheet', options });
+  expect(png.format).toBe('png-sequence');
+  expect(atlas.format).toBe('sprite-sheet');
+  expect(ExportTargetSchema.safeParse({ format: 'png-sequence', options: { ...options, transparent: false } }).success).toBe(false);
+  expect(scopeShotForLayerExport(shot, authored.instance.id).shot.layers.map(layer => layer.id)).toEqual([authored.instance.id]);
+  const sourceIds = collectExportPreparationMedia(authored.project, authored.instance.id).map(row => row.asset.id);
+  expect(sourceIds).toContain(IDS.assetChar);
+  expect(sourceIds).not.toContain(IDS.assetBg);
+  expect(planPngSequenceFrames(authored.project, options).totalFrames).toBeGreaterThan(0);
 });
