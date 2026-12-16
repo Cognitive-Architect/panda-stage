@@ -72,7 +72,7 @@ export async function runLibraryOperation(access: ResourceLibraryAccess, directo
   if (entry.retired) throw new Error('此条目已经退役，现有工程保留原版本。');
   const selection = await access.resources.selectSourceProject(
     { projectRoot: snapshot.projectRoot, project: snapshot.project, baseRevision: snapshot.revision, openInstanceId: scope.openInstanceId },
-    projectRoot, entry.kind === 'character-action', entry.kind === 'whole-shot', { entryId: entry.id, versionId: version.id,
+    projectRoot, ['character-action', 'character-pose', 'character-skin'].includes(entry.kind), entry.kind === 'whole-shot', { entryId: entry.id, versionId: version.id,
       characterId, resource: { kind: entry.kind, id: entry.definitionId } });
   return { selection };
 }

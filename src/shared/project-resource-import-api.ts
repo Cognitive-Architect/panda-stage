@@ -26,6 +26,8 @@ export const ProjectResourceImportItemKindSchema = z.enum([
   'motion-preset',
   'action-recipe',
   'character-action',
+  'character-pose',
+  'character-skin',
   'universal-motion',
 ]);
 
@@ -50,7 +52,7 @@ export const ProjectResourceImportSelectionSchema = z
     'dialogueOverrides applies only to complete Shots.')
   .refine(item => item.actorOverrides === undefined || item.kind === 'whole-shot',
     'actorOverrides applies only to complete Shots.')
-  .refine(item => (item.kind === 'character-action') === Boolean(item.actionTarget), 'Specify a target only for Character actions.');
+  .refine(item => (['character-action', 'character-pose', 'character-skin'].includes(item.kind)) === Boolean(item.actionTarget), 'Specify a Character target for an action, pose or skin.');
 export type ProjectResourceImportSelection = z.infer<
   typeof ProjectResourceImportSelectionSchema
 >;

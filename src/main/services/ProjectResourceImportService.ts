@@ -391,7 +391,7 @@ export class ProjectResourceImportService {
         (tracked.revision !== operation.savedRevision && tracked.revision !== operation.baseRevision)) return;
     const sourceToken = this.createUniqueId(new Set([...this.selections.keys(), session.sourceToken]));
     const items = buildProjectResourceImportCatalog(source, operation.project,
-      session.options.some(item => item.kind === 'character-action'),
+      session.options.some(item => ['character-action', 'character-pose', 'character-skin'].includes(item.kind)),
       session.options.some(item => item.kind === 'whole-shot'));
     const continuation = ProjectResourceImportContinuationSchema.parse({ sourceToken, items, sourceProjectName: session.sourceProjectName });
     this.pruneSelections();

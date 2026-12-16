@@ -1,3 +1,4 @@
+import { planCharacterBodyPose } from '../../src/domain/services/CharacterBodyPoseService';
 import { setResourceLibraryCharacterMode } from '../../src/domain/services/ResourceLibraryCharacterSync';
 import { ExportQueueStore } from '../../src/main/services/ExportQueueStore';
 import { readFrozenMediaBytes } from '../../src/main/services/ExportPreparationService';
@@ -362,6 +363,68 @@ describe('ProjectResourceImportService integration', () => {
     expect(reopened.characters).toHaveLength(1);
     expect(reopened.characters[0]!.actions![1]).toMatchObject({ ...action(copied.actionId, targetPart, targetBone), name: 'Wave (2)' });
     expect(reopened.assets).toEqual(project.assets);
+  });
+
+  it('publishes native body poses and skins and attaches each to a corresponding part on the target rig', async () => {
+    const source = await createSourceFixture(await makeTempDir('panda-pose-skin-source-'));
+    const target = await createSourceFixture(await makeTempDir('panda-pose-skin-target-'));
+    const sourceActor = source.sourceProject.characters[0]!, targetActor = target.sourceProject.characters[0]!;
+    if (sourceActor.mode !== 'adaptive-parts' || targetActor.mode !== 'adaptive-parts') throw new Error('Expected adaptive actors.');
+    const sourcePart = sourceActor.parts[0]!.partId, targetPart = targetActor.parts[0]!.partId;
+    const poseId = randomUUID(), skinId = randomUUID();
+    sourceActor.bodyPoses = [{ id: poseId, name: 'Tilt', parts: [{ partId: sourcePart, properties: { 'transform.rotationDeg': 15 } }] }];
+    sourceActor.skins = [{ id: skinId, name: 'Blue', partImages: { [sourcePart]: { kind: 'image', assetId: source.bgAssetId,
+      imageMapping: { sourceWidth: 1, sourceHeight: 1, crop: { x: 0, y: 0, width: 1, height: 1 }, exportScale: 1 } } } }];
+    sourceActor.defaultSkinId = skinId;
+    const sourceFile = path.join(source.sourceRoot, 'project.json');
+    const original = JSON.stringify(ProjectSchema.parse(source.sourceProject));
+    await writeFile(sourceFile, original);
+    const projects = new ProjectService(), library = new LocalResourceLibraryService(projects);
+    const catalog = await makeTempDir('panda-pose-skin-library-');
+    let scope = { projectRoot: target.sourceRoot, project: (await projects.openReadOnly(target.sourceRoot)).project,
+      baseRevision: 0, openInstanceId: 8 };
+    const readSnapshot = () => ({ ...scope, revision: scope.baseRevision });
+    const importer = new ProjectResourceImportService({ projectService: projects, getCurrentProjectSnapshot: readSnapshot });
+    for (const resource of [{ id: poseId, kind: 'character-pose' }, { id: skinId, kind: 'character-skin' }] as const) {
+      const { entry } = await library.publishResource({ libraryDirectory: catalog, sourceProjectRoot: source.sourceRoot, resource });
+      const picked = await runLibraryOperation({ library, resources: importer, readSnapshot }, catalog,
+        { kind: 'select', entryId: entry.id }, scope);
+      if (!picked.selection?.ok || picked.selection.status !== 'selected') throw new Error('Expected native resource.');
+      expect(picked.selection.items).toMatchObject([{ ...resource, requiredPartIds: [sourcePart] }]);
+      expect(picked.selection.items).toHaveLength(1);
+      const request = { ...scope, sourceToken: picked.selection.sourceToken, resources: [{ ...resource,
+        actionTarget: { characterId: targetActor.id, partMap: { [sourcePart]: targetPart } } }] };
+      expect(importer.previewImport(request)).toMatchObject({ ok: true, issues: [] });
+      const result = await importer.importResources(request);
+      scope = { ...scope, project: result.project, baseRevision: result.savedRevision };
+    }
+    const reopened = (await projects.openReadOnly(target.sourceRoot)).project;
+    const actor = reopened.characters[0]!;
+    if (actor.mode !== 'adaptive-parts') throw new Error('Expected adaptive actor.');
+    expect(actor.bodyPoses?.[0]).toMatchObject({ name: 'Tilt', parts: [{ partId: targetPart }] });
+    const appliedSkin = actor.skins?.[0];
+    expect(appliedSkin?.id).not.toBe(skinId);
+    expect(appliedSkin?.partImages?.[sourcePart]).toBeUndefined();
+    const skinAsset = reopened.assets.find(asset => asset.id === appliedSkin?.partImages?.[targetPart]?.assetId)!;
+    expect(await readFile(path.join(target.sourceRoot, skinAsset.relativePath))).toEqual(TINY_PNG_B);
+    const shotProject = new ShotService().create(reopened, { name: 'Pose output', durationMs: 2000 });
+    const shotId = shotProject.shots[0]!.id;
+    const scene = new LayerService().createFromAdaptiveCharacter(shotProject, shotId, actor.id, { x: 400, y: 300 });
+    const applied = planCharacterBodyPose(scene.project, { shotId, layerId: scene.layer.id, timeMs: 500, autoKey: false }, actor.bodyPoses![0]!.id);
+    expect(applied.targetPartIds).toEqual([targetPart]);
+    expect(applied.project.shots).not.toEqual(scene.project.shots);
+    const saved = await projects.save(target.sourceRoot, applied.project);
+    const exportDirectory = await makeTempDir('panda-pose-skin-output-');
+    const storage = new ExportQueueStore(path.join(exportDirectory, 'queue'), {
+      encryptStringAsync: async value => Buffer.from(value),
+      decryptStringAsync: async value => ({ result: value.toString(), shouldReEncrypt: false }),
+    }, { getCurrentProjectSnapshot: () => null });
+    const jobId = randomUUID();
+    const candidate = await storage.freeze(target.sourceRoot, { project: saved.project, revision: 2,
+      openInstanceId: 8, dirty: false }, { jobId, outputPath: path.join(exportDirectory, 'result.mp4'),
+      target: { format: 'mp4', scope: { kind: 'project' } } }, new AbortController().signal);
+    expect((await storage.acquire(candidate.snapshotId, jobId)).candidate.project.shots).toEqual(saved.project.shots);
+    expect(await readFile(sourceFile, 'utf8')).toBe(original);
   });
 
   it('publishes, versions, and imports both named wardrobes of an actor for offline editing', async () => {

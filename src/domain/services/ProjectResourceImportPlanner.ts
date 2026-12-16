@@ -1,3 +1,5 @@
+import { actorResourceRequiredSlots, findActorResource, nativeActorResources, planActorResource, remapActorResource,
+  type ActorResource } from './ProjectActorResourceTransfer';
 import type { UserMotionPreset } from '../models/userMotionPreset';
 import { BUILTIN_UNIVERSAL_MOTIONS } from '../universal-motion-library';
 import { characterFaceAndMouthPartIds } from '../character-part-animation';
@@ -59,6 +61,8 @@ export type ProjectResourceImportItemKind =
   | 'animation-segment'
   | 'motion-preset'
   | 'character-action'
+  | 'character-pose'
+  | 'character-skin'
   | 'action-recipe'
   | 'universal-motion';
 
@@ -926,6 +930,11 @@ function collectResourceClosure(
       collectShotTemplate(selection.id, true, selection);
     } else if (selection.kind === 'shared-scene') {
       collectScene(selection.id);
+    } else if (selection.kind === 'character-pose' || selection.kind === 'character-skin') {
+      const resource = findActorResource(sourceProject, selection.kind, selection.id);
+      if (!resource) issues.push('找不到唯一的来源姿态或皮肤。');
+      else if (resource.kind === 'character-skin') for (const id of layerAppearanceAssetIds(resource.definition))
+        collectAsset(id, 'image', resource.definition.name);
     } else if (selection.kind === 'character-action') {
       const action = sharedAction(sourceProject, selection.id);
       if (!action) issues.push('所选共享角色动作不存在或身份不唯一');
@@ -1063,11 +1072,20 @@ export function buildProjectResourceImportCatalog(
           sourcePartNames: Object.fromEntries(owner.parts.filter(part => actionParts(action).includes(part.partId))
             .map(part => [part.partId, part.displayName ?? part.source.sourceId])),
           sourceBoneNames: Object.fromEntries((owner.bones ?? []).filter(bone => actionBones(action).includes(bone.id))
-            .map(bone => [bone.id, bone.name])),
+            .map(bone => [bone.id, bone.name ?? bone.id])),
         } : {}), dependencyAssetCount: closure.assets.length,
         dependencyAnimationCount: closure.animations.length, hasNameConflict: false,
         supported: !closure.issues.length, ...(closure.issues.length ? { reason: closure.issues[0] } : {}) });
     }
+  }
+
+  if (includeActions) for (const item of nativeActorResources(sourceProject)) {
+    const { id, name } = item.definition;
+    const closure = collect([{ kind: item.kind, id }]);
+    const reason = closure.issues[0];
+    items.push({ kind: item.kind, id, name, sourceCharacterId: item.actor.id, mode: item.actor.mode,
+      ...actorResourceRequiredSlots(item), dependencyAssetCount: closure.assets.length, dependencyAnimationCount: 0,
+      hasNameConflict: false, supported: reason === undefined, ...(reason ? { reason } : {}) });
   }
 
   for (const character of sourceProject.characters) {
@@ -1441,6 +1459,9 @@ export function collectEffectiveImportScope(
   for (const selection of selections) {
     if (selection.kind === 'image' || selection.kind === 'audio') {
       neededAssetIds.add(selection.id);
+    } else if (selection.kind === 'character-skin') {
+      const item = findActorResource(sourceProject, selection.kind, selection.id);
+      if (item?.kind === 'character-skin') for (const id of layerAppearanceAssetIds(item.definition)) neededAssetIds.add(id);
     }
   }
   for (const character of charactersToCreate) {
@@ -1544,6 +1565,28 @@ function planActionImports(source: Project, target: Project, selections: readonl
   return { plans, issues };
 }
 
+function planActorPoseAndSkinImports(source: Project, target: Project, selections: readonly ProjectResourceImportSelection[]) {
+  const plans: Array<{ resource: ActorResource; binding: ReturnType<typeof planActorResource>; name: string }> = [];
+  const issues: string[] = [];
+  for (const selection of selections) {
+    if (selection.kind !== 'character-pose' && selection.kind !== 'character-skin') continue;
+    const resource = findActorResource(source, selection.kind, selection.id);
+    const targetActor = target.characters.find(actor => actor.id === selection.actionTarget?.characterId);
+    try {
+      if (!resource || !targetActor) throw new Error('请选择唯一的资源和目标角色。');
+      const binding = planActorResource(resource, targetActor, selection.actionTarget);
+      const definitions = selection.kind === 'character-pose'
+        ? targetActor.mode === 'adaptive-parts' ? targetActor.bodyPoses : undefined
+        : targetActor.mode !== 'composite' ? targetActor.skins : undefined;
+      const reserved = [...(definitions ?? []), ...plans.filter(plan => plan.resource.kind === resource.kind &&
+        plan.binding.characterId === binding.characterId)].map(item => normalizeResourceName(item.name));
+      if (reserved.length >= 64) throw new Error('目标角色已达此类资源的数量上限。');
+      plans.push({ resource, binding, name: allocateUniqueResourceName(resource.definition.name, new Set(reserved)).name });
+    } catch (error) { issues.push(error instanceof Error ? error.message : String(error)); }
+  }
+  return { plans, issues };
+}
+
 export function buildProjectResourceImportPreview(
   sourceProject: Project,
   targetProject: Project,
@@ -1553,6 +1596,7 @@ export function buildProjectResourceImportPreview(
 ): ProjectResourceImportPreviewPlan {
   const closure = collectProjectResourceClosure(sourceProject, selections);
   const actions = planActionImports(sourceProject, targetProject, selections);
+  const actorResources = planActorPoseAndSkinImports(sourceProject, targetProject, selections);
   const reuseAnalysis = analyzeProjectResourceReuse({
     sourceProject,
     targetProject,
@@ -1703,7 +1747,7 @@ export function buildProjectResourceImportPreview(
     ),
     nameConflicts,
     ...(actions.plans.length ? { actionPlans: actions.plans } : {}),
-    issues: [...closure.issues, ...actions.issues],
+    issues: [...closure.issues, ...actions.issues, ...actorResources.issues],
   };
 }
 
@@ -3118,7 +3162,9 @@ export function buildImportedProjectCandidate(options: {
   }
 
   const actionImports = planActionImports(sourceProject, targetProject, selections ?? []);
-  if (actionImports.issues.length) throw new Error(actionImports.issues.join('；'));
+  const actorResources = planActorPoseAndSkinImports(sourceProject, targetProject, selections ?? []);
+  const actorIssues = [...actionImports.issues, ...actorResources.issues];
+  if (actorIssues.length) throw new Error(actorIssues.join('；'));
   const importedActions: NonNullable<BuiltProjectResourceImportCandidate['importedActions']> = [];
   const targetCharacters = targetProject.characters.map(owner => {
     const additions = actionImports.plans.filter(plan => plan.characterId === owner.id).map(plan => {
@@ -3127,9 +3173,15 @@ export function buildImportedProjectCandidate(options: {
       importedActions.push({ sourceId: source.id, characterId: owner.id, actionId: mapped.id });
       return { ...mapped, name: plan.name };
     });
-    return additions.length ? { ...owner, actions: [...(owner.actions ?? []), ...additions] } : owner;
+    const resources = actorResources.plans.filter(plan => plan.binding.characterId === owner.id).map(plan =>
+      remapActorResource(plan.resource, plan.binding, allocateId(), plan.name, remapAsset));
+    const poses = resources.flatMap(item => item.kind === 'character-pose' ? [item.definition] : []);
+    const skins = resources.flatMap(item => item.kind === 'character-skin' ? [item.definition] : []);
+    return { ...owner, ...(additions.length ? { actions: [...(owner.actions ?? []), ...additions] } : {}),
+      ...(owner.mode === 'adaptive-parts' && poses.length ? { bodyPoses: [...(owner.bodyPoses ?? []), ...poses] } : {}),
+      ...(owner.mode !== 'composite' && skins.length ? { skins: [...(owner.skins ?? []), ...skins] } : {}) };
   });
-  const hasChanges = importedScenes.size > 0 || importedActions.length > 0 ||
+  const hasChanges = actorResources.plans.length > 0 || importedScenes.size > 0 || importedActions.length > 0 ||
     importedAssets.length > 0 ||
     importedAnimations.length > 0 ||
     cleanedCharacters.length > 0 ||

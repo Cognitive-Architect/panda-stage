@@ -1,3 +1,4 @@
+import { findActorResource } from './ProjectActorResourceTransfer';
 import { ProjectSchema, type Project } from '../models/project';
 import type { ResourceLibraryResourceKind } from '../../shared/resource-library-api';
 import { buildProjectResourceImportCatalog, collectProjectResourceClosure } from './ProjectResourceImportPlanner';
@@ -41,6 +42,16 @@ export function packLibraryResource(project: Project, resource: { kind: Resource
     const staging = { ...project, characters: [portable] } as Project;
     const snapshot = packResourceLibraryCharacter(staging, actor.id, versionId, timestamp);
     return ProjectSchema.parse({ ...snapshot, name: action.name });
+  }
+  if (resource.kind === 'character-pose' || resource.kind === 'character-skin') {
+    const source = findActorResource(project, resource.kind, resource.id);
+    if (!source) throw new Error('找不到唯一的来源姿态或皮肤。');
+    const { actor, definition } = source;
+    const portable = source.kind === 'character-pose'
+      ? { ...actor, actions: undefined, bodyPoses: [source.definition], skins: undefined, defaultSkinId: undefined }
+      : { ...actor, actions: undefined, bodyPoses: undefined, skins: [source.definition], defaultSkinId: undefined };
+    const snapshot = packResourceLibraryCharacter({ ...project, characters: [portable] } as Project, actor.id, versionId, timestamp);
+    return ProjectSchema.parse({ ...snapshot, name: definition.name });
   }
   const item = buildProjectResourceImportCatalog(project, project, false, resource.kind === 'whole-shot')
     .find(row => row.kind === resource.kind && row.id === resource.id);
