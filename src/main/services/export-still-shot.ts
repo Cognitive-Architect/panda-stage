@@ -1,0 +1,166 @@
+import { createHash } from 'node:crypto';
+import { evaluatePreparedShotAtTime, prepareShotCached } from '../../domain';
+import type { Project } from '../../domain/models';
+import { MAX_RAW_EXPORT_FRAME_BYTES } from '../../shared/export-types';
+import type { ExportVisualIntermediate } from './export-visual-intermediate';
+import type { FrozenExportInput, FrozenExportMedia } from './ExportPreparationService';
+
+export function isFrozenStill(media: FrozenExportMedia | undefined): boolean {
+  if (media?.kind !== 'image') return false;
+  const { bytes } = media;
+  if (media.mimeType === 'image/jpeg') return bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+  if (media.mimeType !== 'image/png' || bytes.length < 33 ||
+      ![137, 80, 78, 71, 13, 10, 26, 10].every((value, index) => bytes[index] === value)) return false;
+  // APNG's acTL precedes IDAT. Inspect bounded chunk headers, never the pixels.
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let offset = 8;
+  for (let i = 0; i < 64 && offset <= bytes.length - 12; i++) {
+    const length = view.getUint32(offset);
+    const type = view.getUint32(offset + 4);
+    if (length > bytes.length - offset - 12) return false;
+    if (type === 0x6163544c) return false; // acTL
+    if (type === 0x49444154) return true; // IDAT
+    offset += 12 + length;
+  }
+  return false;
+}
+
+const MAX_DISCRETE_EVENTS = 64;
+const MAX_ENTRIES = 24;
+const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+
+/** Derived rasters only. The cache never owns source files or output paths. */
+export class ExportVisualCache {
+  private readonly rasters = new Map<string, Uint8Array>();
+  private bytes = 0;
+
+  get(key: string): Uint8Array | undefined {
+    const hit = this.rasters.get(key);
+    if (hit) {
+      this.rasters.delete(key);
+      this.rasters.set(key, hit);
+    }
+    return hit;
+  }
+
+  retain(key: string, bytes: Uint8Array): void {
+    if (bytes.byteLength > MAX_RAW_EXPORT_FRAME_BYTES) return;
+    const previous = this.rasters.get(key);
+    if (previous) this.bytes -= previous.byteLength;
+    this.rasters.delete(key);
+    while (this.bytes + bytes.byteLength > MAX_RAW_EXPORT_FRAME_BYTES || this.rasters.size >= MAX_ENTRIES) {
+      const oldest = this.rasters.keys().next().value!;
+      this.bytes -= this.rasters.get(oldest)!.byteLength;
+      this.rasters.delete(oldest);
+    }
+    this.rasters.set(key, bytes);
+    this.bytes += bytes.byteLength;
+  }
+
+  publishTo(target: ExportVisualCache): void {
+    for (const [key, bytes] of this.rasters) target.retain(key, bytes);
+  }
+}
+
+export function prepareFrozenVisualReuse(
+  input: FrozenExportInput,
+  shots: Project['shots'],
+  payload: 'rgba' | 'png',
+  solidClear: boolean,
+  published: ExportVisualCache,
+  intermediate?: ExportVisualIntermediate,
+  readRenderPath: () => string | undefined = () => undefined,
+) {
+  const renderPath = readRenderPath();
+  const { candidate, media } = input;
+  const { project, renderSettings: settings } = candidate;
+  const pending = new ExportVisualCache();
+  const durableKeys = new Map<string, string>();
+  const scopes = new Map<string, readonly { startMs: number; key: string }[]>();
+  const byId = new Map(media.map(item => [item.assetId, item] as const));
+  const manifest = new Map(candidate.mediaManifest?.filter(item => item.kind === 'image').map(item => [item.assetId, item]));
+  const assets = new Map((project.assets ?? []).map(item => [item.id, item]));
+  const checked = new Map<string, boolean>();
+  const shared = Boolean(candidate.mediaManifest && candidate.projectRoot &&
+    project.id === candidate.projectId && Number.isSafeInteger(candidate.openInstanceId));
+  if (candidate.cameraMode === 'static') for (const shot of shots) {
+    if (!shot.layers?.length || shot.camera || shot.sharedSceneLink || shot.retainedBeyondDuration ||
+        shot.dialogues?.length !== 0 || !shot.timelineEvents || shot.timelineEvents.length > MAX_DISCRETE_EVENTS ||
+        shot.timelineEvents.some(event => event.type !== 'visibility' && event.type !== 'flip')) continue;
+    const sources = shot.layers.map(layer => {
+      if (layer.source.kind !== 'asset' || layer.startTimeMs || layer.shotMotion || layer.pinWarp ||
+          layer.parentAttachment || layer.parentKeys?.some(key => key.parentAttachment) ||
+          layer.depthKeys?.length || layer.endEffectorLocks?.length ||
+          layer.visualEffects) return null;
+      const { assetId } = layer.source;
+      let still = checked.get(assetId);
+      if (still === undefined) {
+        still = isFrozenStill(byId.get(assetId));
+        checked.set(assetId, still);
+      }
+      const asset = assets.get(assetId);
+      if (!still || asset?.kind !== 'image') return null;
+      const item = manifest.get(assetId);
+      return { asset, digest: item?.sha256, mimeType: item?.mimeType };
+    });
+    if (sources.some(source => source === null)) continue;
+    const canShare = shared && sources.every(source => source?.digest);
+    // Encoder quality/container, FPS and audio do not affect a proven held
+    // bitmap. Composition, transparent pixels and representation do.
+    const inputs = [
+      payload, renderPath, candidate.projectRoot, candidate.projectId,
+      project.width, project.height, settings.width, settings.height,
+      'fit' in settings ? [settings.fit, settings.transparent, settings.background] : null, solidClear,
+      shot.id, shot.backgroundLayerId, shot.layers, sources,
+    ];
+    const identity = canShare ? digest([candidate.openInstanceId, inputs]) : 'local:' + shot.id;
+    const durableIdentity = intermediate?.active && canShare && candidate.dirtyAtCapture === false &&
+      sources.every(source => /^[0-9a-f]{64}$/u.test(source?.digest ?? ''))
+      ? digest([intermediate.rendererIdentity, inputs]) : undefined;
+    const parentTimes = shot.layers.flatMap(layer => (layer.parentKeys ?? []).map(key => key.timeMs));
+    const times = [...new Set([0, ...shot.timelineEvents.map(event => Math.ceil(event.startMs)), ...parentTimes.map(Math.ceil)])].sort((a, b) => a - b);
+    if (times.length > MAX_DISCRETE_EVENTS + 1) continue;
+    const prepared = prepareShotCached(project, shot);
+    scopes.set(shot.id, times.map(startMs => {
+      const state = digest(evaluatePreparedShotAtTime(prepared, startMs).layers.map(layer => [
+        layer.visible, layer.flipX, layer.effectiveDepth, layer.effectiveCameraSpace, layer.parentSpace,
+      ]));
+      const key = identity + ':' + state;
+      if (durableIdentity) durableKeys.set(key, digest([durableIdentity, state]));
+      return { startMs, key };
+    }));
+  }
+  return {
+    keyFor(shotId: string, timeMs: number): string | undefined {
+      const ranges = scopes.get(shotId);
+      if (!ranges || !Number.isFinite(timeMs) || readRenderPath() !== renderPath) return undefined;
+      const t = Math.max(0, Math.round(timeMs));
+      let lo = 0;
+      let hi = ranges.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (ranges[mid]!.startMs <= t) lo = mid + 1;
+        else hi = mid;
+      }
+      return ranges[lo - 1]?.key;
+    },
+    read: (key: string) => pending.get(key) ?? (key.startsWith('local:') ? undefined : published.get(key)),
+    readIntermediate: (key: string): Promise<Uint8Array | undefined> | undefined => {
+      const durableKey = durableKeys.get(key);
+      return durableKey ? intermediate?.get(durableKey) : undefined;
+    },
+    retain: (key: string, bytes: Uint8Array) => {
+      if (!key.startsWith('local:') && readRenderPath() === renderPath) pending.retain(key, bytes);
+    },
+    publish: async () => {
+      pending.publishTo(published);
+      if (!intermediate || !durableKeys.size) return;
+      const additions = new Map<string, Uint8Array>();
+      for (const [key, durableKey] of durableKeys) {
+        const bytes = pending.get(key);
+        if (bytes) additions.set(durableKey, bytes);
+      }
+      await intermediate.publish(additions);
+    },
+  };
+}

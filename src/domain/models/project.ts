@@ -123,3 +123,50 @@ export const ProjectSchema = ProjectDataSchema.superRefine(validateProjectRefere
 
 export type ProjectData = z.infer<typeof ProjectDataSchema>;
 export type Project = z.infer<typeof ProjectSchema>;
+
+
+// The edit seam reuses exactly the same Shot shape, transforms and reference
+// checks as a full open. It is not a wire or persistence validation contract.
+const ProjectShotEditData = ProjectDataSchema.pick({ shots: true, updatedAt: true });
+const ProjectShotEditReferences = z.custom<Project>().superRefine((project, context) => {
+  validateProjectReferences(project, context, 'changed-shots');
+  validateMotionBasisReferences(project, context);
+});
+
+const projectFields = Object.keys(ProjectDataSchema.shape) as (keyof Project)[];
+
+/**
+ * Parse only replace-in-place Shots on a trusted immutable editor snapshot.
+ * Catalog edits, reordered/new/deleted Shots, invalid or unfamiliar input
+ * return null; the caller then uses the full schema with its original errors.
+ */
+export function tryParseProjectShotEdit(previous: Project, proposed: Project): Project | null {
+  if (!proposed || Object.getPrototypeOf(proposed) !== Object.prototype ||
+      !Array.isArray(proposed.shots) || previous.shots.length !== proposed.shots.length ||
+      Object.keys(proposed).some(key => !Object.hasOwn(ProjectDataSchema.shape, key)) ||
+      projectFields.some(key => key !== 'shots' && key !== 'updatedAt' &&
+        (proposed[key] !== previous[key] || Object.hasOwn(proposed, key) !== Object.hasOwn(previous, key)))) {
+    return null;
+  }
+  const dirty: Array<{ index: number; shot: Project['shots'][number] }> = [];
+  for (let index = 0; index < previous.shots.length; index++) {
+    const before = previous.shots[index]!;
+    const after = proposed.shots[index];
+    if (before === after) continue;
+    if (!after || before.id !== after.id) return null;
+    dirty.push({ index, shot: after });
+  }
+
+  const parsed = ProjectShotEditData.safeParse({
+    shots: dirty.map(entry => entry.shot),
+    updatedAt: proposed.updatedAt,
+  });
+  if (!parsed.success || !ProjectShotEditReferences.safeParse({
+    ...previous, shots: parsed.data.shots, shotTemplates: undefined,
+  }).success) return null;
+
+  if (dirty.length === 0 && parsed.data.updatedAt === previous.updatedAt) return previous;
+  const shots = dirty.length ? [...previous.shots] : previous.shots;
+  dirty.forEach(({ index }, offset) => { shots[index] = parsed.data.shots[offset]!; });
+  return { ...previous, shots, updatedAt: parsed.data.updatedAt };
+}

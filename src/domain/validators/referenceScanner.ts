@@ -71,37 +71,68 @@ function dialoguePreview(text: string): string {
     : `${normalized.slice(0, 159)}…`;
 }
 
-function structureUsesAsset(
-  structure: NonNullable<Extract<ProjectAnimationDefinition, { kind: 'fla-graphic' }>['structure']>,
-  assetId: string,
-): boolean {
-  return structure.frames.some((frame) =>
-    reconstructFlaGraphicStructure(structure, frame.ordinal).some(
-      ({ node }) =>
-        (node.type === 'bitmap' && node.assetId === assetId) ||
-        (node.type === 'opaque' && node.fallbackAssetId === assetId),
-    ),
-  );
+type FlaStructure = NonNullable<Extract<ProjectAnimationDefinition, { kind: 'fla-graphic' }>['structure']>;
+const preparedStructureReferences = new WeakMap<FlaStructure, { ids: Set<string>; nextFrame: number }>();
+
+function structureAssetIds(structure: FlaStructure, until?: string): ReadonlySet<string> {
+  let prepared = preparedStructureReferences.get(structure);
+  if (!prepared) {
+    prepared = { ids: new Set(), nextFrame: 0 };
+    preparedStructureReferences.set(structure, prepared);
+  }
+  if (until !== undefined && prepared.ids.has(until)) return prepared.ids;
+  // Keep the canonical reconstructed-frame meaning. Only walk far enough to
+  // answer this lookup and never reconstruct the same prefix for the next
+  // asset deletion check. A replaced definition naturally gets a new index.
+  while (prepared.nextFrame < structure.frames.length) {
+    const frame = structure.frames[prepared.nextFrame]!;
+    for (const { node } of reconstructFlaGraphicStructure(structure, frame.ordinal)) {
+      if (node.type === 'bitmap' && node.assetId !== undefined) prepared.ids.add(node.assetId);
+      if (node.type === 'opaque' && node.fallbackAssetId !== undefined) prepared.ids.add(node.fallbackAssetId);
+    }
+    prepared.nextFrame++;
+    if (until !== undefined && prepared.ids.has(until)) return prepared.ids;
+  }
+  return prepared.ids;
 }
 
-export function scanAssetReferences(
-  project: Project,
-  assetId: string,
-): AssetReference[] {
-  const references: AssetReference[] = [];
+type ReferenceIds = string | Iterable<string | undefined> | undefined;
+type RegisterReference = (ids: ReferenceIds, reference: AssetReference) => void;
+type IndexedAssetEdge = readonly [ids: string | readonly string[], reference: AssetReference];
+const immutableShotAssetEdges = new WeakMap<Project['shots'][number], {
+  readonly index: number;
+  readonly edges: readonly IndexedAssetEdge[];
+}>();
+
+/** One canonical walker for exact deletion guards and snapshot-wide queries. */
+function visitAssetReferences(project: Project, register: RegisterReference, only?: string): void {
+  let sink = register;
+  const add: RegisterReference = (ids, reference) => {
+    if (only === undefined) sink(ids, reference);
+    else if (typeof ids === 'string') {
+      if (ids === only) register(only, reference);
+    } else if (ids instanceof Set) {
+      if (ids.has(only)) register(only, reference);
+    } else if (ids) {
+      for (const id of ids) {
+        if (id !== only) continue;
+        register(only, reference);
+        break;
+      }
+    }
+  };
 
   project.animations.forEach((animation, animationIndex) => {
-    if ('kind' in animation && animation.kind === 'fla-graphic' && animation.structure &&
-        structureUsesAsset(animation.structure, assetId)) {
-      references.push({
+    if ('kind' in animation && animation.kind === 'fla-graphic' && animation.structure) {
+      add(structureAssetIds(animation.structure, only), {
         kind: 'animation-structure',
         path: `animations[${animationIndex}].structure`,
         label: `动画“${animation.name}”的元件内容`,
       });
     }
     animation.frames.forEach((frame, frameIndex) => {
-      if (frame.assetId !== assetId) return;
-      references.push({
+      if (frame.assetId === undefined || (only !== undefined && frame.assetId !== only)) return;
+      add(frame.assetId, {
         kind: 'animation-frame',
         path: `animations[${animationIndex}].frames[${frameIndex}].assetId`,
         label: `Animation “${animation.name}” frame ${frame.ordinal + 1}`,
@@ -112,14 +143,14 @@ export function scanAssetReferences(
   project.characters.forEach((character, characterIndex) => {
     for (const [poseIndex, pose] of (character.mouthPoseSet?.poses ?? []).entries()) {
       const resolved = resolveCharacterFaceSourceOrNull(project, pose.source);
-      if (resolved?.assetId === assetId || resolved?.flaGraphic?.resourceAssetIds.includes(assetId)) {
-        references.push({ kind: 'character-mouth', path: `characters[${characterIndex}].mouthPoseSet.poses[${poseIndex}].source`,
+      if (resolved) {
+        add([resolved.assetId, ...(resolved.flaGraphic?.resourceAssetIds ?? [])], { kind: 'character-mouth', path: `characters[${characterIndex}].mouthPoseSet.poses[${poseIndex}].source`,
           label: `角色“${character.name}”的口型“${pose.name}”` });
       }
     }
     const talking = findTalkingAnimation(project, character.talkingAnimationId);
-    if (talking && listTalkingAnimationImageIds(talking).has(assetId)) {
-      references.push({
+    if (talking) {
+      add(listTalkingAnimationImageIds(talking), {
         kind: 'character-mouth',
         path: `characters[${characterIndex}].talkingAnimationId`,
         label: `角色“${character.name}”的说话动画`,
@@ -127,98 +158,86 @@ export function scanAssetReferences(
     }
     for (const [expressionId, source] of Object.entries(character.expressionTalkingSources ?? {})) {
       const animation = findTalkingAnimation(project, source.animationId);
-      if (!animation || !listTalkingAnimationImageIds(animation).has(assetId)) continue;
+      if (!animation) continue;
       const expression = (character.expressions ?? []).find((entry) => entry.id === expressionId);
-      references.push({
+      add(listTalkingAnimationImageIds(animation), {
         kind: 'character-mouth',
         path: `characters[${characterIndex}].expressionTalkingSources.${expressionId}`,
         label: `角色“${character.name}”的表情“${expression?.name ?? ''}”专属说话动画`,
       });
     }
     if (character.mode === 'adaptive-parts') {
-      if (character.borrowedRig?.parts.some(part => {
+      if (character.borrowedRig) add(character.borrowedRig.parts.map(part => {
         const visual = resolveCharacterPartVisualSource(part);
-        return visual.kind === 'image' && visual.assetId === assetId;
-      })) references.push({ kind: 'character-base', path: `characters[${characterIndex}].borrowedRig`,
+        return visual.kind === 'image' ? visual.assetId : undefined;
+      }), { kind: 'character-base', path: `characters[${characterIndex}].borrowedRig`,
         label: `角色“${character.name}”的借用骨骼外观` });
-      if (character.riglessAppearance?.assetId === assetId) references.push({
+      add(character.riglessAppearance?.assetId, {
         kind: 'character-base', path: `characters[${characterIndex}].riglessAppearance.assetId`, label: `角色“${character.name}”的替换整图`,
       });
     }
     if (character.mode !== 'composite') {
       (character.skins ?? []).forEach((skin, skinIndex) => {
-        if (skin.whole?.assetId === assetId) {
-          references.push({
-            kind: 'character-base',
-            path: `characters[${characterIndex}].skins[${skinIndex}].whole.assetId`,
-            label: `角色“${character.name}”的皮肤“${skin.name}”`,
-          });
-        }
-        if (skin.mouthOpenAssetId === assetId) {
-          references.push({
-            kind: 'character-mouth',
-            path: `characters[${characterIndex}].skins[${skinIndex}].mouthOpenAssetId`,
-            label: `角色“${character.name}”皮肤“${skin.name}”的张嘴图`,
-          });
-        }
+        add(skin.whole?.assetId, {
+          kind: 'character-base',
+          path: `characters[${characterIndex}].skins[${skinIndex}].whole.assetId`,
+          label: `角色“${character.name}”的皮肤“${skin.name}”`,
+        });
+        add(skin.mouthOpenAssetId, {
+          kind: 'character-mouth',
+          path: `characters[${characterIndex}].skins[${skinIndex}].mouthOpenAssetId`,
+          label: `角色“${character.name}”皮肤“${skin.name}”的张嘴图`,
+        });
         for (const [partId, img] of Object.entries(skin.partImages ?? {})) {
-          if (img.assetId === assetId) {
-            references.push({
-              kind: 'character-part',
-              path: `characters[${characterIndex}].skins[${skinIndex}].partImages.${partId}.assetId`,
-              label: `角色“${character.name}”皮肤“${skin.name}”的部件图`,
-            });
-          }
+          add(img.assetId, {
+            kind: 'character-part',
+            path: `characters[${characterIndex}].skins[${skinIndex}].partImages.${partId}.assetId`,
+            label: `角色“${character.name}”皮肤“${skin.name}”的部件图`,
+          });
         }
         for (const [exprId, exprAssetId] of Object.entries(skin.expressionImages ?? {})) {
-          if (exprAssetId === assetId) {
-            references.push({
-              kind: 'character-expression',
-              path: `characters[${characterIndex}].skins[${skinIndex}].expressionImages.${exprId}`,
-              label: `角色“${character.name}”皮肤“${skin.name}”的表情图`,
-            });
-          }
+          add(exprAssetId, {
+            kind: 'character-expression',
+            path: `characters[${characterIndex}].skins[${skinIndex}].expressionImages.${exprId}`,
+            label: `角色“${character.name}”皮肤“${skin.name}”的表情图`,
+          });
         }
         for (const [poseId, poseAssetId] of Object.entries(skin.poseImages ?? {})) {
-          if (poseAssetId === assetId) {
-            references.push({
-              kind: 'character-mouth',
-              path: `characters[${characterIndex}].skins[${skinIndex}].poseImages.${poseId}`,
-              label: `角色“${character.name}”皮肤“${skin.name}”的口型图`,
-            });
-          }
+          add(poseAssetId, {
+            kind: 'character-mouth',
+            path: `characters[${characterIndex}].skins[${skinIndex}].poseImages.${poseId}`,
+            label: `角色“${character.name}”皮肤“${skin.name}”的口型图`,
+          });
         }
       });
     }
     if (character.mode === 'adaptive-parts') {
       character.parts.forEach((part, partIndex) => {
         const visualSource = resolveCharacterPartVisualSource(part);
-        const matchesCurrentVisual = visualSource.kind === 'image' && visualSource.assetId === assetId;
-        if (matchesCurrentVisual) {
-          references.push({
-            kind: 'character-part',
-            path: `characters[${characterIndex}].parts[${partIndex}].${part.visualSource ? 'visualSource.assetId' : 'assetId'}`,
-            label:
-              `Character "${character.name}" Part ` +
-              `${part.displayName ?? part.partId}`,
-          });
-        }
-        if (part.autoRigBaseline?.originalAssetId === assetId && !matchesCurrentVisual) {
-          references.push({
+        const originalId = part.autoRigBaseline?.originalAssetId;
+        if (originalId && (visualSource.kind !== 'image' || originalId !== visualSource.assetId)) {
+          add(originalId, {
             kind: 'character-part',
             path: `characters[${characterIndex}].parts[${partIndex}].autoRigBaseline.originalAssetId`,
-            label:
-              `Character "${character.name}" Part ` +
-              `${part.displayName ?? part.partId} (original split asset)`,
+            label: `Character "${character.name}" Part ${part.displayName ?? part.partId} (original split asset)`,
           });
         }
+        if (visualSource.kind !== 'image') {
+          return;
+        }
+        add(visualSource.assetId, {
+          kind: 'character-part',
+          path: `characters[${characterIndex}].parts[${partIndex}].${part.visualSource ? 'visualSource.assetId' : 'assetId'}`,
+          label:
+            `Character "${character.name}" Part ` +
+            `${part.displayName ?? part.partId}`,
+        });
       });
       (character.expressions ?? []).forEach((expression, expressionIndex) => {
-        if (expression.visualSource && resolveCharacterFaceSource(project, expression.visualSource).flaGraphic?.resourceAssetIds.includes(assetId)) {
-          references.push({ kind: 'character-expression', path: `characters[${characterIndex}].expressions[${expressionIndex}].visualSource`, label: `角色“${character.name}”的表情“${expression.name}”` });
+        if (expression.visualSource) {
+          add(resolveCharacterFaceSource(project, expression.visualSource).flaGraphic?.resourceAssetIds, { kind: 'character-expression', path: `characters[${characterIndex}].expressions[${expressionIndex}].visualSource`, label: `角色“${character.name}”的表情“${expression.name}”` });
         }
-        if (expression.assetId !== assetId) return;
-        references.push({
+        add(expression.assetId, {
           kind: 'character-expression',
           path:
             `characters[${characterIndex}].expressions` +
@@ -226,45 +245,40 @@ export function scanAssetReferences(
           label: `角色“${character.name}”的表情“${expression.name}”`,
         });
       });
-      if (character.mouthOpenAssetId === assetId) {
-        references.push({
-          kind: 'character-mouth',
-          path: `characters[${characterIndex}].mouthOpenAssetId`,
-          label: `角色“${character.name}”的张嘴图片`,
-        });
-      }
-      if (character.mouthOpenVisualSource && resolveCharacterFaceSource(project, character.mouthOpenVisualSource).flaGraphic?.resourceAssetIds.includes(assetId)) {
-        references.push({ kind: 'character-mouth', path: `characters[${characterIndex}].mouthOpenVisualSource`, label: `角色“${character.name}”的张嘴状态` });
+      add(character.mouthOpenAssetId, {
+        kind: 'character-mouth',
+        path: `characters[${characterIndex}].mouthOpenAssetId`,
+        label: `角色“${character.name}”的张嘴图片`,
+      });
+      if (character.mouthOpenVisualSource) {
+        add(resolveCharacterFaceSource(project, character.mouthOpenVisualSource).flaGraphic?.resourceAssetIds, { kind: 'character-mouth', path: `characters[${characterIndex}].mouthOpenVisualSource`, label: `角色“${character.name}”的张嘴状态` });
       }
       return;
     }
-    if (character.baseAssetId === assetId) {
-      references.push({
-        kind: 'character-base',
-        path: `characters[${characterIndex}].baseAssetId`,
-        label: `角色“${character.name}”的基础图片`,
-      });
-    }
-    if (character.mode === 'composite' && character.bodyAssetId === assetId) {
-      references.push({
+    add(character.baseAssetId, {
+      kind: 'character-base',
+      path: `characters[${characterIndex}].baseAssetId`,
+      label: `角色“${character.name}”的基础图片`,
+    });
+    if (character.mode === 'composite') {
+      add(character.bodyAssetId, {
         kind: 'character-body',
         path: `characters[${characterIndex}].bodyAssetId`,
         label: `角色“${character.name}”的身体图片`,
       });
     }
-    if (character.mode === 'composite' && character.head?.assetId === assetId) {
-      references.push({
+    if (character.mode === 'composite') {
+      add(character.head?.assetId, {
         kind: 'character-head',
         path: `characters[${characterIndex}].head.assetId`,
         label: `Character “${character.name}” Head image`,
       });
     }
     character.expressions.forEach((expression, expressionIndex) => {
-      if (expression.visualSource && resolveCharacterFaceSource(project, expression.visualSource).flaGraphic?.resourceAssetIds.includes(assetId)) {
-        references.push({ kind: 'character-expression', path: `characters[${characterIndex}].expressions[${expressionIndex}].visualSource`, label: `角色“${character.name}”的表情“${expression.name}”` });
+      if (expression.visualSource) {
+        add(resolveCharacterFaceSource(project, expression.visualSource).flaGraphic?.resourceAssetIds, { kind: 'character-expression', path: `characters[${characterIndex}].expressions[${expressionIndex}].visualSource`, label: `角色“${character.name}”的表情“${expression.name}”` });
       }
-      if (expression.assetId !== assetId) return;
-      references.push({
+      add(expression.assetId, {
         kind: 'character-expression',
         path:
           `characters[${characterIndex}].expressions` +
@@ -272,32 +286,32 @@ export function scanAssetReferences(
         label: `角色“${character.name}”的表情“${expression.name}”`,
       });
     });
-    if (character.mouthOpenAssetId === assetId) {
-      references.push({
-        kind: 'character-mouth',
-        path: `characters[${characterIndex}].mouthOpenAssetId`,
-        label: `角色“${character.name}”的张嘴图片`,
-      });
-    }
-    if (character.mouthOpenVisualSource && resolveCharacterFaceSource(project, character.mouthOpenVisualSource).flaGraphic?.resourceAssetIds.includes(assetId)) {
-      references.push({ kind: 'character-mouth', path: `characters[${characterIndex}].mouthOpenVisualSource`, label: `角色“${character.name}”的张嘴状态` });
+    add(character.mouthOpenAssetId, {
+      kind: 'character-mouth',
+      path: `characters[${characterIndex}].mouthOpenAssetId`,
+      label: `角色“${character.name}”的张嘴图片`,
+    });
+    if (character.mouthOpenVisualSource) {
+      add(resolveCharacterFaceSource(project, character.mouthOpenVisualSource).flaGraphic?.resourceAssetIds, { kind: 'character-mouth', path: `characters[${characterIndex}].mouthOpenVisualSource`, label: `角色“${character.name}”的张嘴状态` });
     }
   });
 
   const scanPartInstance = (
     layer: Project['shots'][number]['layers'][number], layerPath: string, label: string,
   ): void => {
-    if ([...parkedRigVisualSources(layer)].some(source => source.kind === 'image' && source.assetId === assetId) ||
-        parkedRigRecords(layer).some(record => Object.values(record.registeredPartImages ?? {}).includes(assetId))) {
-      references.push({ kind: 'character-part-instance', path: `${layerPath}.parkedRigPerformance`, label: `${label}的待恢复部件素材` });
+    if (layer.parkedRigPerformance || layer.parkedRigBacklog?.length) {
+      add([
+        ...[...parkedRigVisualSources(layer)].flatMap(source => source.kind === 'image' ? [source.assetId] : []),
+        ...parkedRigRecords(layer).flatMap(record => Object.values(record.registeredPartImages ?? {})),
+      ], { kind: 'character-part-instance', path: `${layerPath}.parkedRigPerformance`, label: `${label}的待恢复部件素材` });
     }
-    if ([...layerAppearanceAssetIds(layer.characterAppearance)].includes(assetId)) {
-      references.push({ kind: 'character-part-instance', path: `${layerPath}.characterAppearance`,
+    if (layer.characterAppearance) {
+      add(layerAppearanceAssetIds(layer.characterAppearance), { kind: 'character-part-instance', path: `${layerPath}.characterAppearance`,
         label: `${label}的角色实例“${layer.name}”外观` });
     }
     for (const [partId, { visual }] of Object.entries(layer.characterPartOverrides ?? {})) {
-      if (visual?.source.kind === 'image' && visual.source.assetId === assetId) {
-        references.push({
+      if (visual?.source.kind === 'image') {
+        add(visual.source.assetId, {
           kind: 'character-part-instance',
           path: `${layerPath}.characterPartOverrides.${partId}.visual.source.assetId`,
           label: `${label}的角色实例“${layer.name}”部件素材`,
@@ -312,8 +326,8 @@ export function scanAssetReferences(
     events.forEach((event, eventIndex) => {
       if (event.type !== 'character-part-attachment' || event.attachment.kind !== 'source') return;
       const { source } = event.attachment.visual;
-      if (source.kind !== 'image' || source.assetId !== assetId) return;
-      references.push({
+      if (source.kind !== 'image') return;
+      add(source.assetId, {
         kind: 'character-part-attachment',
         path: `${path}.timelineEvents[${eventIndex}].attachment.visual.source.assetId`,
         label: `${label}的角色部件切换关键帧`,
@@ -321,7 +335,7 @@ export function scanAssetReferences(
     });
   };
 
-  project.shots.forEach((shot, shotIndex) => {
+  const scanShot = (shot: Project['shots'][number], shotIndex: number) => {
     scanPartAttachments(shot.timelineEvents, `shots[${shotIndex}]`, `镜头“${shot.name}”`);
     if (shot.retainedBeyondDuration?.timelineEvents.length) {
       scanPartAttachments(
@@ -331,8 +345,7 @@ export function scanAssetReferences(
       );
     }
     shot.retainedBeyondDuration?.audioClips.forEach((clip, clipIndex) => {
-      if (clip.assetId !== assetId) return;
-      references.push({
+      add(clip.assetId, {
         kind: 'audio-clip',
         path: `shots[${shotIndex}].retainedBeyondDuration.audioClips[${clipIndex}].assetId`,
         label: `镜头“${shot.name}”保留区音频“${clip.name}”`,
@@ -341,30 +354,21 @@ export function scanAssetReferences(
     shot.layers.forEach((layer, layerIndex) => {
       scanPartInstance(layer, `shots[${shotIndex}].layers[${layerIndex}]`, `镜头“${shot.name}”`);
       if (layer.source.kind === 'video') {
-        if (layer.source.assetId === assetId) {
-          references.push({
-            kind: 'shot-layer',
-            path: `shots[${shotIndex}].layers[${layerIndex}].source.assetId`,
-            label: `镜头“${shot.name}”的视频图层“${layer.name}”`,
-          });
-        }
-        if (layer.source.audioAssetId === assetId) {
-          references.push({
-            kind: 'shot-layer',
-            path: `shots[${shotIndex}].layers[${layerIndex}].source.audioAssetId`,
-            label: `镜头“${shot.name}”的视频音轨“${layer.name}”`,
-          });
-        }
+        add(layer.source.assetId, {
+          kind: 'shot-layer',
+          path: `shots[${shotIndex}].layers[${layerIndex}].source.assetId`,
+          label: `镜头“${shot.name}”的视频图层“${layer.name}”`,
+        });
+        add(layer.source.audioAssetId, {
+          kind: 'shot-layer',
+          path: `shots[${shotIndex}].layers[${layerIndex}].source.audioAssetId`,
+          label: `镜头“${shot.name}”的视频音轨“${layer.name}”`,
+        });
         return;
       }
-      if (
-        layer.source.kind !== 'asset' ||
-        layer.source.assetId !== assetId
-      ) {
-        return;
-      }
+      if (layer.source.kind !== 'asset') return;
       const background = shot.backgroundLayerId === layer.id;
-      references.push({
+      add(layer.source.assetId, {
         kind: background ? 'shot-background' : 'shot-layer',
         path:
           `shots[${shotIndex}].layers[${layerIndex}]` +
@@ -373,24 +377,31 @@ export function scanAssetReferences(
       });
     });
 
+    const dialoguesByClip = new Map<string, number[]>();
     shot.dialogues.forEach((dialogue, dialogueIndex) => {
-      if (dialogue.preparedAudio?.assetId !== assetId) return;
-      references.push({
+      if (dialogue.audioClipId != null) {
+        const bound = dialoguesByClip.get(dialogue.audioClipId);
+        if (bound) bound.push(dialogueIndex);
+        else dialoguesByClip.set(dialogue.audioClipId, [dialogueIndex]);
+      }
+      const preparedAssetId = dialogue.preparedAudio?.assetId;
+      if (preparedAssetId === undefined || (only !== undefined && preparedAssetId !== only)) return;
+      add(preparedAssetId, {
         kind: 'dialogue-audio',
         path: `shots[${shotIndex}].dialogues[${dialogueIndex}].preparedAudio.assetId`,
         label: `镜头“${shot.name}”的待安排对白“${dialoguePreview(dialogue.text)}”`,
       });
     });
     shot.audioClips.forEach((clip, clipIndex) => {
-      if (clip.assetId !== assetId) return;
-      references.push({
+      add(clip.assetId, {
         kind: 'audio-clip',
         path: `shots[${shotIndex}].audioClips[${clipIndex}].assetId`,
         label: `镜头“${shot.name}”的音频片段“${clip.name}”`,
       });
-      shot.dialogues.forEach((dialogue, dialogueIndex) => {
-        if (dialogue.audioClipId !== clip.id) return;
-        references.push({
+      if (only !== undefined && clip.assetId !== only) return;
+      for (const dialogueIndex of dialoguesByClip.get(clip.id) ?? []) {
+        const dialogue = shot.dialogues[dialogueIndex]!;
+        add(clip.assetId, {
           kind: 'dialogue-audio',
           path:
             `shots[${shotIndex}].dialogues[${dialogueIndex}]` +
@@ -399,15 +410,12 @@ export function scanAssetReferences(
             `镜头“${shot.name}”的对白` +
             `“${dialoguePreview(dialogue.text)}”`,
         });
-      });
+      }
     });
     shot.layers.forEach((layer, layerIndex) => {
       layer.shotMotion?.adaptiveBasis?.parts.forEach((basis, basisIndex) => {
-        if (
-          basis.visualSource.kind === 'image' &&
-          basis.visualSource.assetId === assetId
-        ) {
-          references.push({
+        if (basis.visualSource.kind === 'image') {
+          add(basis.visualSource.assetId, {
             kind: 'shot-clip-visual',
             path:
               `shots[${shotIndex}].layers[${layerIndex}].shotMotion` +
@@ -417,6 +425,34 @@ export function scanAssetReferences(
         }
       });
     });
+  };
+
+  project.shots.forEach((shot, shotIndex) => {
+    if (only !== undefined) {
+      scanShot(shot, shotIndex);
+      return;
+    }
+    let cached = immutableShotAssetEdges.get(shot);
+    // Exact paths are positional; moving an unchanged Shot re-emits its
+    // paths, but changes to other Shots do not revisit this one's content.
+    if (cached?.index !== shotIndex) {
+      const edges: IndexedAssetEdge[] = [];
+      sink = (ids, reference) => {
+        if (typeof ids === 'string') edges.push([ids, reference]);
+        else if (ids) {
+          const idsForEdge = [...new Set(ids)].filter((id): id is string => id !== undefined);
+          if (idsForEdge.length) edges.push([idsForEdge, reference]);
+        }
+      };
+      try {
+        scanShot(shot, shotIndex);
+      } finally {
+        sink = register;
+      }
+      cached = { index: shotIndex, edges };
+      immutableShotAssetEdges.set(shot, cached);
+    }
+    for (const [ids, reference] of cached.edges) register(ids, reference);
   });
 
   project.shotTemplates?.forEach((template, templateIndex) => {
@@ -427,7 +463,7 @@ export function scanAssetReferences(
       const path = `shotTemplates[${templateIndex}].snapshot.retainedBeyondDuration`;
       scanPartAttachments(retained.timelineEvents, path, `镜头模板“${template.name}”保留区`);
       retained.audioClips.forEach((clip, index) => {
-        if (clip.assetId === assetId) references.push({ kind: 'shot-template-audio',
+        add(clip.assetId, { kind: 'shot-template-audio',
           path: `${path}.audioClips[${index}].assetId`, label: `镜头模板“${template.name}”保留区音频“${clip.name}”` });
       });
     }
@@ -435,33 +471,28 @@ export function scanAssetReferences(
     snapshot.layers.forEach((layer, layerIndex) => {
       scanPartInstance(layer, `shotTemplates[${templateIndex}].snapshot.layers[${layerIndex}]`, `镜头模板“${template.name}”`);
       if (layer.source.kind === 'video') {
-        if (layer.source.assetId === assetId) {
-          references.push({
-            kind: 'shot-template-layer',
-            path: `shotTemplates[${templateIndex}].snapshot.layers[${layerIndex}].source.assetId`,
-            label: `镜头模板“${template.name}”的视频图层“${layer.name}”`,
-          });
-        }
-        if (layer.source.audioAssetId === assetId) {
-          references.push({
-            kind: 'shot-template-layer',
-            path: `shotTemplates[${templateIndex}].snapshot.layers[${layerIndex}].source.audioAssetId`,
-            label: `镜头模板“${template.name}”的视频音轨“${layer.name}”`,
-          });
-        }
+        add(layer.source.assetId, {
+          kind: 'shot-template-layer',
+          path: `shotTemplates[${templateIndex}].snapshot.layers[${layerIndex}].source.assetId`,
+          label: `镜头模板“${template.name}”的视频图层“${layer.name}”`,
+        });
+        add(layer.source.audioAssetId, {
+          kind: 'shot-template-layer',
+          path: `shotTemplates[${templateIndex}].snapshot.layers[${layerIndex}].source.audioAssetId`,
+          label: `镜头模板“${template.name}”的视频音轨“${layer.name}”`,
+        });
         return;
       }
-      if (layer.source.kind !== 'asset' || layer.source.assetId !== assetId) return;
+      if (layer.source.kind !== 'asset') return;
       const background = snapshot.backgroundLayerId === layer.id;
-      references.push({
+      add(layer.source.assetId, {
         kind: background ? 'shot-template-background' : 'shot-template-layer',
         path: `shotTemplates[${templateIndex}].snapshot.layers[${layerIndex}].source.assetId`,
         label: `镜头模板“${template.name}”的${background ? '背景' : '图层'}“${layer.name}”`,
       });
     });
     snapshot.audioClips.forEach((clip, clipIndex) => {
-      if (clip.assetId !== assetId) return;
-      references.push({
+      add(clip.assetId, {
         kind: 'shot-template-audio',
         path: `shotTemplates[${templateIndex}].snapshot.audioClips[${clipIndex}].assetId`,
         label: `镜头模板“${template.name}”的音频片段“${clip.name}”`,
@@ -469,11 +500,8 @@ export function scanAssetReferences(
     });
     snapshot.layers.forEach((layer, layerIndex) => {
       layer.shotMotion?.adaptiveBasis?.parts.forEach((basis, basisIndex) => {
-        if (
-          basis.visualSource.kind === 'image' &&
-          basis.visualSource.assetId === assetId
-        ) {
-          references.push({
+        if (basis.visualSource.kind === 'image') {
+          add(basis.visualSource.assetId, {
             kind: 'shot-template-clip-visual',
             path:
               `shotTemplates[${templateIndex}].snapshot.layers[${layerIndex}]` +
@@ -487,17 +515,14 @@ export function scanAssetReferences(
 
   (project.sharedScenes ?? []).forEach((scene, sceneIndex) => {
     scene.members.forEach((member, memberIndex) => {
-      if (member.source.kind === 'asset' && member.source.assetId === assetId) {
-        references.push({
+      if (member.source.kind === 'asset') {
+        add(member.source.assetId, {
           kind: 'shared-scene-member',
           path: `sharedScenes[${sceneIndex}].members[${memberIndex}].source.assetId`,
           label: `共享布景“${scene.name}”的成员“${member.name}”`,
         });
-      } else if (
-        member.source.kind === 'video' &&
-        (member.source.assetId === assetId || member.source.audioAssetId === assetId)
-      ) {
-        references.push({
+      } else if (member.source.kind === 'video') {
+        add([member.source.assetId, member.source.audioAssetId], {
           kind: 'shared-scene-member',
           path: `sharedScenes[${sceneIndex}].members[${memberIndex}].source.assetId`,
           label: `共享布景“${scene.name}”的视频成员“${member.name}”`,
@@ -506,7 +531,38 @@ export function scanAssetReferences(
     });
   });
 
+}
+
+export function scanAssetReferences(project: Project, assetId: string): AssetReference[] {
+  const references: AssetReference[] = [];
+  visitAssetReferences(project, (_, reference) => references.push(reference), assetId);
   return references;
+}
+
+const projectAssetReferences = new WeakMap<Project, ReadonlyMap<string, readonly AssetReference[]>>();
+
+/**
+ * Exact reverse asset edges of an immutable published snapshot. Build once
+ * for bulk/detail consumers, without a whole-project traversal per AssetId.
+ */
+export function indexProjectAssetReferences(project: Project): ReadonlyMap<string, readonly AssetReference[]> {
+  const previous = projectAssetReferences.get(project);
+  if (previous) return previous;
+  const byId = new Map<string, AssetReference[]>();
+  visitAssetReferences(project, (ids, reference) => {
+    if (ids === undefined) return;
+    const append = (id: string) => {
+      const edges = byId.get(id);
+      if (edges) edges.push(reference);
+      else byId.set(id, [reference]);
+    };
+    if (typeof ids === 'string') append(ids);
+    else for (const id of new Set(ids)) {
+      if (id !== undefined) append(id);
+    }
+  });
+  projectAssetReferences.set(project, byId);
+  return byId;
 }
 
 export type AnimationDefinitionReferenceKind =

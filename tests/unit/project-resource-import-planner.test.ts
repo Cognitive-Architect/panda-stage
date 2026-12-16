@@ -695,6 +695,30 @@ describe('ProjectResourceImportPlanner', () => {
     expect(preview.newFileCount).toBe(0);
   });
 
+  it('walks shared Graphic frames once for both the Character and Graphic catalog entries', () => {
+    const src = createGraphicSourceProject();
+    const animation = src.project.animations.find(item => item.id === src.graphicId)!;
+    if (!isFlaGraphicDefinition(animation) || !animation.structure) throw new Error('Fixture requires structured Graphic');
+    const authored = animation.structure;
+    let structureReads = 0;
+    const source = {
+      ...src.project,
+      animations: src.project.animations.map(item => item === animation ? {
+        ...animation,
+        structure: { ...authored, get frames() { structureReads++; return authored.frames; } },
+      } : item),
+    };
+    const target = makeBaseProject();
+    const expected = buildProjectResourceImportCatalog(src.project, target);
+    const catalog = buildProjectResourceImportCatalog(source, target);
+    expect(catalog).toEqual(expected);
+    expect(catalog.filter(row => [src.characterId, src.graphicId].includes(row.id))).toEqual([
+      expect.objectContaining({ kind: 'character', dependencyAssetCount: 4 }),
+      expect.objectContaining({ kind: 'animation', dependencyAssetCount: 3 }),
+    ]);
+    expect(structureReads).toBe(1);
+  });
+
   it('isolates unsupported items in catalog without blocking valid selectable items', () => {
     const src = createGraphicSourceProject();
     // Corrupt one extra character by omitting its voiceProfile (simulate partial unsupported item)

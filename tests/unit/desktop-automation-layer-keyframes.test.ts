@@ -1,5 +1,5 @@
 import { afterEach, expect, it } from 'vitest';
-import { DialogueService, evaluateShotAtTime, LayerService, ProjectSchema, ShotService, type Project } from '../../src/domain';
+import { DialogueService, evaluateShotAtTime, frameTimeMs, LayerService, ProjectSchema, ShotService, type Project } from '../../src/domain';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { shotStore } from '../../src/renderer/stores/shotStore';
@@ -306,4 +306,28 @@ it('plans and scales only addressed property keys, retaining unselected keys, va
   expect(editorProjectStore.history.getSnapshot().undoCount).toBe(4);
   expect(editorProjectStore.undo()).toBe(true);
   expect(view.snapshot().project).toEqual(before.project);
+});
+
+it('edits 100 keys in one native Undo, keeps net zero, and refuses the entire invalid batch', () => {
+  const base = buildProject();
+  const large = { ...base, shots: base.shots.map(shot => ({ ...shot, durationMs: 5000 })) };
+  const placed = new LayerService().createControl(large, IDS.shot);
+  const view = workspace(placed.project, { shotId: IDS.shot, layerId: placed.layer.id });
+  const before = view.snapshot();
+  const keys = Array.from({ length: 100 }, (_, i) => ({ timeMs: frameTimeMs(i + 1), values: { 'transform.offsetX': i + 1 } }));
+  expect(view.keyframe({ kind: 'upsert-many', keys: [keys[0], { ...keys[1], timeMs: 41 }] }))
+    .toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+  expect(view.snapshot()).toBe(before);
+  expect(view.keyframe({ kind: 'upsert-many', keys })).toMatchObject({
+    ok: true, data: { action: 'upsert-many', requestedKeyCount: 100, changed: true, revision: before.revision + 1 },
+  });
+  expect(view.layer().shotMotion?.tracks[0]?.keys.slice(1).map(key => key.value)).toEqual(keys.map(key => key.values['transform.offsetX']));
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+  const after = view.snapshot();
+  expect(view.keyframe({ kind: 'upsert-many', keys })).toMatchObject({ ok: true, data: { changed: false } });
+  expect(view.snapshot()).toBe(after);
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(view.snapshot().project).toEqual(before.project);
+  expect(editorProjectStore.redo()).toBe(true);
+  expect(view.snapshot().project).toEqual(after.project);
 });

@@ -8,8 +8,10 @@ import type { recoveryInvoke } from './invoke/recovery';
 import type { recentProjectsInvoke } from './invoke/recent-projects';
 import type { projectResourceImportInvoke } from './invoke/project-resource-import';
 import type { autorigInvoke } from './invoke/autorig';
+import type { AssetCanvasImageSourceChanges } from '../asset-canvas-image-api';
 import type { AssetImportProjectRequest, AssetImportResponse } from '../asset-import-api';
 import type { AutosaveTrackRequest, AutosaveUpdateRequest, RecoveryError } from '../recovery-api';
+import type { ProjectTrackedSaveRequest } from '../project-api';
 import type { ExportJobUpdate } from '../export-types';
 import type {
   ExportPreparationDiscardRequest,
@@ -59,6 +61,7 @@ export interface PandaStageBridge {
     createAt: ContractInvoke<typeof projectInvoke.createAt>;
     open: ContractInvoke<typeof projectInvoke.open>;
     save: ContractInvoke<typeof projectInvoke.save>;
+    saveTracked(request: ProjectTrackedSaveRequest): Promise<ContractResponse<typeof projectInvoke.save>>;
     saveTemplate: ContractInvoke<typeof projectInvoke.saveTemplate>;
     saveCopy: ContractInvoke<typeof projectInvoke.saveCopy>;
     inspectTemplate: ContractInvoke<typeof projectInvoke.inspectTemplate>;
@@ -87,6 +90,7 @@ export interface PandaStageBridge {
     deleteBatch?: ContractInvoke<typeof assetsInvoke.removeBatch>;
     readThumbnail: ContractInvoke<typeof assetsInvoke.readThumbnail>;
     readCanvasImage: ContractInvoke<typeof assetsInvoke.readCanvasImage>;
+    onCanvasImageSourceChanges?(callback: (changes: AssetCanvasImageSourceChanges) => void): Unsubscribe;
     readAudio: ContractInvoke<typeof assetsInvoke.readAudio>;
     analyzeMouthPoses: ContractInvoke<typeof assetsInvoke.analyzeMouthPoses>;
     /** Fire-and-forget: the channel answers with nothing. */
@@ -112,6 +116,7 @@ export interface PandaStageBridge {
   readonly autosave: {
     track(request: AutosaveTrackRequest): Promise<ContractResponse<typeof recoveryInvoke.autosaveTrack>>;
     update(request: AutosaveUpdateRequest): Promise<ContractResponse<typeof recoveryInvoke.autosaveUpdate>>;
+    updateShots: ContractInvoke<typeof recoveryInvoke.autosaveUpdateShots>;
     stop(projectRoot: string): Promise<ContractResponse<typeof recoveryInvoke.autosaveStop>>;
     onError(callback: (error: RecoveryError) => void): Unsubscribe;
   };

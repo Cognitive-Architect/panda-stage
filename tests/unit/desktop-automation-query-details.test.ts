@@ -1,4 +1,5 @@
 import { extractSharedSceneFromShot, updateSharedSceneMember } from '../../src/domain/services/SharedSceneService';
+import { projectShotAssetClosure } from '../../src/domain/services/ProjectResourceImportPlanner';
 import { inspectProductionCheck } from '../../src/domain/scene/productionCheck';
 import { afterEach, expect, it } from 'vitest';
 import { CharacterBoneService, CharacterService, DialogueService, ProjectSchema, ShotService } from '../../src/domain';
@@ -189,6 +190,101 @@ it('returns task-scoped context from one snapshot, independently paging and repo
   expect(shotStore.getCurrentShotId()).toBe(navigation);
 });
 
+
+it('groups exact asset dependency pages in one revision and returns only changed sections', () => {
+  editorProjectStore.open('C:/private/dependency-context.pandastage', buildProject());
+  const missing = fixtureId(932);
+  const requested = { shots: { limit: 1 }, assetReferences: { assetIds: [IDS.assetBg, IDS.assetChar, missing], limit: 1 } };
+  const scopedRead = (since?: string) => query({ kind: 'production-context',
+    sections: requested, incremental: since ? { since } : {},
+  });
+  const before = editorProjectStore.getSnapshot()!;
+  const first = scopedRead();
+  expect(first).toMatchObject({ ok: true, data: { revision: before.revision, contextMode: 'snapshot',
+    sections: { assetReferences: { ok: true, items: [
+      { ok: true, assetId: IDS.assetBg, referenceCount: 2, nextOffset: 1,
+        items: [{ path: 'shots[0].layers[0].source.assetId', kind: 'shot-background' }] },
+      { ok: true, assetId: IDS.assetChar, referenceCount: 2, nextOffset: 1,
+        items: [{ path: 'characters[0].baseAssetId', kind: 'character-base' }] },
+      { ok: false, assetId: missing, code: 'NOT_FOUND' },
+    ] } },
+  } });
+  expect(JSON.stringify(first)).not.toContain('dependency-context.pandastage');
+  expect(editorProjectStore.getSnapshot()).toBe(before);
+  if (!first.ok) throw new Error(first.message);
+  const token = first.data.contextToken as string;
+  expect(scopedRead(token)).toMatchObject({ ok: true, data: { contextMode: 'delta', sections: {} } });
+  editorProjectStore.editProject(current => ({
+    ...current,
+    shots: current.shots.map(shot => ({ ...shot, layers: shot.layers.map(layer =>
+      layer.id === IDS.layerAsset ? { ...layer, source: { kind: 'asset', assetId: IDS.assetChar } } : layer) })),
+  }));
+  const after = editorProjectStore.getSnapshot()!;
+  const delta = scopedRead(token);
+  expect(delta).toMatchObject({ ok: true, data: { contextMode: 'delta', revision: after.revision,
+    sections: { assetReferences: { items: [
+      { assetId: IDS.assetBg, referenceCount: 1, nextOffset: null },
+      { assetId: IDS.assetChar, referenceCount: 3 },
+      { assetId: missing, code: 'NOT_FOUND' },
+    ] } },
+  } });
+  if (!delta.ok) throw new Error(delta.message);
+  expect(delta.data.sections).not.toHaveProperty('shots');
+  expect(() => parseQuery({ kind: 'production-context', sections: { assetReferences: { assetIds: [IDS.assetBg, IDS.assetBg] } } })).toThrow();
+});
+
+it('projects transitive live Shot resource impact and invalidates it when the exact animation dependency changes', () => {
+  const source = buildProjectWithAnimation();
+  const frameId = fixtureId(955);
+  const missingShot = fixtureId(956);
+  const sourceFrame = source.assets.find(asset => asset.id === IDS.assetChar)!;
+  const project = ProjectSchema.parse({
+    ...source,
+    assets: [...source.assets, { ...sourceFrame, id: frameId, relativePath: 'assets/private-frame.png' }],
+    animations: source.animations.map(animation => ({
+      ...animation, frames: animation.frames.map(frame => ({ ...frame, assetId: frameId })),
+    })),
+    characters: source.characters.map(character => ({
+      ...character, actions: [...character.actions ?? [], { id: fixtureId(957), name: 'Transitive', animationId: IDS.animation,
+        placement: { offsetX: 0, offsetY: 0, scale: 1 } }],
+    })),
+  });
+  const beforeClosure = projectShotAssetClosure(project, IDS.shot);
+  expect(beforeClosure?.assetIds.has(frameId)).toBe(true);
+  expect(projectShotAssetClosure({ ...project, name: 'A different title' }, IDS.shot)).toBe(beforeClosure);
+  editorProjectStore.open('C:/private/live-impact.pandastage', project);
+  const before = editorProjectStore.getSnapshot()!;
+  const read = (since?: string) => query({
+    kind: 'production-context', incremental: since ? { since } : {},
+    sections: { assetReferences: { assetIds: [frameId], impactShotIds: [IDS.shot, missingShot], limit: 1 } },
+  });
+  const first = read();
+  expect(first).toMatchObject({ ok: true, data: { revision: before.revision, sections: {
+    assetReferences: { impactScope: 'whole-shot-resource-closure', mediaFilesChecked: false, visualFramesChecked: false,
+      items: [{ assetId: frameId, items: [{ kind: 'animation-frame' }] }],
+      impacts: [
+        { ok: true, shotId: IDS.shot, assetIds: [frameId], complete: true, issueCount: 0 },
+        { ok: false, shotId: missingShot, code: 'NOT_FOUND' },
+      ] },
+  } } });
+  expect(JSON.stringify(first)).not.toContain('private-frame.png');
+  if (!first.ok) throw new Error(first.message);
+  const token = first.data.contextToken as string;
+  expect(read(token)).toMatchObject({ ok: true, data: { contextMode: 'delta', sections: {} } });
+  editorProjectStore.editProject(current => ProjectSchema.parse({
+    ...current,
+    animations: current.animations.map(animation => ({
+      ...animation, frames: animation.frames.map(frame => ({ ...frame, assetId: IDS.assetChar })),
+    })),
+  }));
+  expect(read(token)).toMatchObject({ ok: true, data: { contextMode: 'delta', sections: { assetReferences: {
+    items: [{ assetId: frameId, referenceCount: 0 }], impacts: [
+      { ok: true, shotId: IDS.shot, assetIds: [], complete: true },
+      { ok: false, shotId: missingShot, code: 'NOT_FOUND' },
+    ],
+  } } } });
+  expect(projectShotAssetClosure(project, IDS.shot)).toBe(beforeClosure);
+});
 
 it('returns only changed context pages against an exact scope and falls back on reopen', () => {
   const project = buildProject(), root = 'C:/example/context-delta.pandastage';
@@ -385,4 +481,47 @@ it('previews the exact bound-voice timing fit and returns a revision-guarded sin
   expect(execute(planned.data.apply)).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
   expect(editorProjectStore.undo()).toBe(true);
   expect(editorProjectStore.getSnapshot()?.project.shots).toEqual(project.shots);
+});
+
+it('ranks project casting references by explicit binding and authored evidence without changing production choices', () => {
+  const project = buildProject();
+  const base = project.characters[0]!;
+  const card = { id: fixtureId(53), kind: 'image' as const, name: '道具001',
+    relativePath: 'assets/prop.png', mimeType: 'image/png', width: 100, height: 100, keywords: [] };
+  editorProjectStore.open('C:/example/casting.pandastage', ProjectSchema.parse({
+    ...project,
+    characters: [...project.characters, { ...base, id: fixtureId(51), name: '熊猫替角',
+      defaultVoiceProfileId: fixtureId(56), defaultExpressionId: fixtureId(52), expressions: [{ id: fixtureId(52), assetId: IDS.assetChar, name: '受惊' }] }],
+    voiceProfiles: [...project.voiceProfiles, { ...project.voiceProfiles[0], id: fixtureId(56), characterId: fixtureId(51) }],
+    assets: [...project.assets,
+      { ...card, usage: 'prop', keywords: ['旧木箱'] },
+      { ...card, id: fixtureId(54), name: '道具002', relativePath: 'assets/prop2.png', usage: 'prop' },
+      { ...card, id: fixtureId(55), name: '背景001', relativePath: 'assets/new-bg.png', usage: 'background' }],
+  }));
+  const before = editorProjectStore.getSnapshot();
+  const input = { kind: 'production-needs', script: '镜头：测试\n出场：熊猫@受惊\n道具：旧木箱' };
+  const plain = query(input);
+  const result = query({ ...input, includeCastingCandidates: true });
+  expect(result).toMatchObject({ ok: true, data: { items: [
+    {
+      kind: 'cast', selected: { characterId: IDS.character },
+      casting: { scope: 'current-project', mode: 'read-only', mediaFilesChecked: false, candidateCount: 2, candidates: [
+        { ref: { characterId: IDS.character }, evidence: ['existing-binding', 'exact-name'], compatibility: 'unverified',
+          capabilities: { scenePlacement: 'supported', articulatedParts: { status: 'unsupported' },
+            expressionFallback: expect.stringContaining('受惊') } },
+        { ref: { characterId: fixtureId(51), expressionId: fixtureId(52) }, evidence: ['partial-name'], compatibility: 'supported' },
+      ] },
+    },
+    {
+      kind: 'prop', status: 'missing', selected: null, externalSearch: { search: '旧木箱' },
+      casting: { candidateCount: 2, candidates: [
+        { ref: { assetId: fixtureId(53) }, evidence: ['authored-usage', 'authored-keyword'] },
+        { ref: { assetId: fixtureId(54) }, evidence: ['authored-usage'] },
+      ] },
+    },
+  ] } });
+  if (!plain.ok || !result.ok) throw new Error('Expected read-only casting results');
+  const enriched = result.data.items as Array<Record<string, unknown>>;
+  expect(enriched.map(({ casting, ...need }) => { expect(casting).toBeDefined(); return need; })).toEqual(plain.data.items);
+  expect(editorProjectStore.getSnapshot()).toBe(before);
 });

@@ -30,13 +30,29 @@ export interface ActiveLayerParentBinding {
   readonly cameraSpace: 'world' | 'screen' | undefined;
 }
 
+interface ParentBindingInterval {
+  fromMs: number;
+  beforeMs: number;
+}
+
 export function resolveLayerParentBindingAtTime(layer: Layer, timeMs: number): ActiveLayerParentBinding {
+  return resolveActiveBinding(layer, timeMs);
+}
+
+function resolveActiveBinding(
+  layer: Layer, timeMs: number, interval?: ParentBindingInterval,
+): ActiveLayerParentBinding {
   const keys = layer.parentKeys;
   if (keys?.length) {
     let active: LayerParentKey | undefined;
     for (const key of keys) {
-      if (key.timeMs <= timeMs) active = key;
-      else break;
+      if (key.timeMs <= timeMs) {
+        active = key;
+        if (interval) interval.fromMs = Math.max(interval.fromMs, key.timeMs);
+      } else {
+        if (interval) interval.beforeMs = Math.min(interval.beforeMs, key.timeMs);
+        break;
+      }
     }
     if (active) {
       return {
@@ -161,17 +177,131 @@ export function validBatchLayerParentTargets(
   );
 }
 
-export function applyLayerParenting(project: Project, shot: Shot, layers: EvaluatedLayer[], timeMs: number): EvaluatedLayer[] {
-  if (!shot.layers.some((layer) =>
+export function hasLayerWorldSpace(shot: Shot): boolean {
+  return shot.layers.some(layer =>
     layer.parentLayerId || layer.parentSpaceOffset || layer.parentKeys?.length ||
     layer.depth !== undefined || layer.depthKeys || layer.cameraSpace,
-  )) return layers;
+  );
+}
+
+interface ActiveLayerParentScope {
+  readonly authored: ReadonlyMap<string, Layer>;
+  readonly bindings: ReadonlyMap<string, ActiveLayerParentBinding>;
+}
+
+/**
+ * Resolve the currently active ancestor closure for a read-only object query.
+ * An unknown parent or cycle falls back to the full scene's existing recovery
+ * semantics. Membership follows this exact Shot revision and authoring time.
+ */
+export function resolveActiveLayerParentScope(
+  layersById: ReadonlyMap<string, Layer>, root: Layer, timeMs: number,
+): ActiveLayerParentScope | undefined {
+  const authored = new Map<string, Layer>();
+  const bindings = new Map<string, ActiveLayerParentBinding>();
+  let layer = root;
+  for (;;) {
+    if (authored.has(layer.id)) return undefined;
+    const binding = resolveLayerParentBindingAtTime(layer, timeMs);
+    authored.set(layer.id, layer);
+    bindings.set(layer.id, binding);
+    if (!binding.parentLayerId) return { authored, bindings };
+    const parent = layersById.get(binding.parentLayerId);
+    if (!parent) return undefined;
+    layer = parent;
+  }
+}
+
+const preparedParentScopes = new WeakMap<ReadonlyMap<string, Layer>, {
+  readonly interval: ParentBindingInterval;
+  readonly scope: ActiveLayerParentScope;
+}>();
+
+/**
+ * Reuse active binding topology between parent keys on an immutable
+ * PreparedShot layer index. Local poses, attachment targets, continuously
+ * keyed depths and lock results still evaluate at the current author time.
+ * Live/mutable non-prepared callers continue to resolve bindings on demand.
+ */
+export function resolvePreparedParentScope(
+  authored: ReadonlyMap<string, Layer>, timeMs: number,
+): ActiveLayerParentScope | undefined {
+  if (!Number.isFinite(timeMs)) return undefined;
+  const previous = preparedParentScopes.get(authored);
+  if (previous && timeMs >= previous.interval.fromMs && timeMs < previous.interval.beforeMs) {
+    return previous.scope;
+  }
+  const interval = { fromMs: -Infinity, beforeMs: Infinity };
+  const bindings = new Map<string, ActiveLayerParentBinding>();
+  for (const layer of authored.values()) bindings.set(layer.id, resolveActiveBinding(layer, timeMs, interval));
+  const scope = { authored, bindings };
+  preparedParentScopes.set(authored, { interval, scope });
+  return scope;
+}
+
+// An exact active key interval owns the partition; it never owns solved poses.
+const constraintGroupsByScope = new WeakMap<ActiveLayerParentScope, ReadonlyMap<string, ActiveLayerParentScope> | null>();
+
+export function resolvePreparedConstraintGroups(
+  authored: ReadonlyMap<string, Layer>, timeMs: number,
+): ReadonlyMap<string, ActiveLayerParentScope> | undefined {
+  const scope = resolvePreparedParentScope(authored, timeMs);
+  if (!scope) return undefined;
+  const previous = constraintGroupsByScope.get(scope);
+  if (previous !== undefined) return previous ?? undefined;
+  const roots = new Map<string, string>();
+  const sizes = new Map<string, number>();
+  const find = (id: string): string => {
+    let root = id;
+    while (roots.has(root)) root = roots.get(root)!;
+    while (id !== root) {
+      const parent = roots.get(id)!;
+      roots.set(id, root);
+      id = parent;
+    }
+    return root;
+  };
+  for (const [id, binding] of scope.bindings) {
+    const parent = binding.parentLayerId;
+    if (!parent) continue;
+    let a = find(id), b = find(parent);
+    if (!authored.has(parent) || a === b) {
+      constraintGroupsByScope.set(scope, null);
+      return undefined;
+    }
+    const size = (sizes.get(a) ?? 1) + (sizes.get(b) ?? 1);
+    if ((sizes.get(a) ?? 1) > (sizes.get(b) ?? 1)) [a, b] = [b, a];
+    roots.set(a, b);
+    sizes.set(b, size);
+  }
+  const byRoot = new Map<string, { authored: Map<string, Layer>; bindings: Map<string, ActiveLayerParentBinding> }>();
+  const result = new Map<string, ActiveLayerParentScope>();
+  for (const [id, layer] of authored) {
+    const root = find(id);
+    let group = byRoot.get(root);
+    if (!group) {
+      group = { authored: new Map(), bindings: new Map() };
+      byRoot.set(root, group);
+    }
+    group.authored.set(id, layer);
+    group.bindings.set(id, scope.bindings.get(id)!);
+    result.set(id, group);
+  }
+  constraintGroupsByScope.set(scope, result);
+  return result;
+}
+
+export function applyLayerParenting(
+  project: Project, shot: Shot, layers: EvaluatedLayer[], timeMs: number,
+  scope?: ActiveLayerParentScope,
+): EvaluatedLayer[] {
+  if (!scope && !hasLayerWorldSpace(shot)) return layers;
   const evaluated = new Map(layers.map((layer) => [layer.id, layer]));
   const usingAttachmentFallback = new Set<string>();
   // Per-invocation, per-owner-Layer-instance attachment lookup (no cross-frame cache).
   const attachmentLookups = new Map<string, LayerAttachmentTargetLookup>();
-  const authored = new Map(shot.layers.map((layer) => [layer.id, layer]));
-  const bindings = new Map(shot.layers.map((layer) => [layer.id, resolveLayerParentBindingAtTime(layer, timeMs)]));
+  const authored = scope?.authored ?? new Map(shot.layers.map((layer) => [layer.id, layer]));
+  const bindings = scope?.bindings ?? new Map(shot.layers.map((layer) => [layer.id, resolveLayerParentBindingAtTime(layer, timeMs)]));
   const local = new Map(layers.map((layer) => [layer.id, layerPoseMatrix(layer)]));
   const depths = new Map<string, number>();
   const cameraSpaces = new Map<string, 'world' | 'screen'>();

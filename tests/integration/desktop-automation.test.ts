@@ -421,6 +421,16 @@ it('packages a multi-shot storyboard only from formal receipts at the requested 
   const sender = { id: 21, mainFrame: senderFrame, isLoadingMainFrame: () => false,
     send: (_channel: string, raw: unknown) => {
       const request = DesktopAutomationRendererRequestSchema.parse(raw);
+      const query = request.command;
+      if (query.name === 'query' && query.target.kind === 'shots') {
+        const { offset = 0, limit = 4 } = query.target;
+        const items = shotIds.map((id, index) => ({ id, name: '镜头 <' + (index + 1) + '>', index })).slice(offset, offset + limit);
+        ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, {
+          requestId: request.requestId, result: { ok: true, data: { session: { sessionId: request.sessionId, projectId, instanceId: 3 },
+            revision: 10, offset, items, total: shotIds.length, nextOffset: offset + limit < shotIds.length ? offset + limit : null } },
+        });
+        return;
+      }
       expect(request.command).toMatchObject({ name: 'query', target: { kind: 'project' } });
       ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, {
         requestId: request.requestId, result: { ok: true, data: {
@@ -432,6 +442,9 @@ it('packages a multi-shot storyboard only from formal receipts at the requested 
     },
   };
   const frameObservation = {
+    reviewComparison: () => undefined,
+    readReviewStill: async () => undefined,
+    requestSaved: vi.fn(),
     has: () => false, inspect: vi.fn(), whenSettled: () => undefined,
     request: vi.fn((request: import('../../src/shared/desktop-automation-api').DesktopFrameObservationCommand) => ({
       ok: true as const, data: { status: 'completed', jobId: request.jobId, shotId: request.shotId, snapshotId: 'frozen',
@@ -483,5 +496,24 @@ it('packages a multi-shot storyboard only from formal receipts at the requested 
     expect(frameObservation.request).toHaveBeenCalledTimes(4);
     expect(JSON.parse(await readFile(stale.data.manifestPath, 'utf8')).shots)
       .toMatchObject([{ status: 'failed', code: 'REVISION_CONFLICT' }, { status: 'not-started' }]);
+    const pageRun = (offset: number, expectedRevision = 10) => run('--image-dir', dir, 'observe.storyboard', JSON.stringify({
+      session, expectedRevision, projectPage: { offset, limit: 1 },
+    })).catch(error => JSON.parse(error.stdout));
+    const firstPage = await pageRun(0);
+    expect(firstPage).toMatchObject({ ok: true, data: { frameCount: 1, allSucceeded: true,
+      page: { offset: 0, total: 2, nextOffset: 1 } } });
+    const secondPage = await pageRun(firstPage.data.page.nextOffset);
+    expect(secondPage).toMatchObject({ ok: true, data: { frameCount: 1,
+      page: { offset: 1, total: 2, nextOffset: null } } });
+    expect(frameObservation.request.mock.calls.slice(-2).map(([request]) => [request.shotId, request.samples]))
+      .toEqual(shotIds.map(shotId => [shotId, { kind: 'milestones', limit: 2 }]));
+    expect(JSON.parse(await readFile(secondPage.data.manifestPath, 'utf8')).shots)
+      .toMatchObject([{ shotId: shotIds[1], name: '镜头 <2>', index: 1, status: 'completed' }]);
+    expect(await readFile(secondPage.data.indexPath, 'utf8')).toContain('Shot 2 · 镜头 &lt;2&gt;');
+    expect(await readFile(path.join(path.dirname(secondPage.data.indexPath), 'frame-1.png'))).toEqual(await readFile(pngPath));
+    const oldPage = await pageRun(1, 9);
+    expect(oldPage).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    expect(frameObservation.request).toHaveBeenCalledTimes(6);
+
   } finally { close(); await rm(dir, { recursive: true, force: true }); }
 });

@@ -1,0 +1,57 @@
+import { describe, expect, it, vi } from 'vitest';
+import { composeCapturedExportOutput, ExportOutputSurfaces } from '../../src/export-renderer/stage-capture';
+import { configureFormalOutput, DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../src/shared/export-output-profile';
+import type { ExportLoadFormalRequest } from '../../src/shared/export-types';
+import { resolveDirectExportViewport } from '../../src/shared/stage/direct-export-viewport';
+import { buildProject, IDS } from './domain/testProject';
+
+const project = buildProject();
+const fixture = project.shots[0]!;
+const shot = { ...fixture, layers: fixture.layers.filter(({ source }) => source.kind === 'asset') };
+const setup = (width: number, height: number, overrides: { fit?: 'fit' | 'crop'; transparent?: boolean; background?: string } = {}): ExportLoadFormalRequest => ({
+  jobId: '00000000-0000-4000-8000-000000000001',
+  project: { ...project, shots: [shot] },
+  cameraMode: 'static',
+  renderSettings: configureFormalOutput({ ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width, height, ...overrides }, 'images'),
+  media: [IDS.assetBg, IDS.assetChar].map(assetId => ({ assetId, mimeType: 'image/png', bytes: new Uint8Array([0]) })),
+});
+
+describe('formal direct output viewport', () => {
+  it('keeps author placement and letterbox/crop geometry in exact target pixels', () => {
+    expect(resolveDirectExportViewport(setup(1280, 720), shot, 'explicit-sync')).toEqual({
+      width: 1280, height: 720, x: 0, y: 0, scale: 2 / 3, fill: 'black',
+    });
+    expect(resolveDirectExportViewport(setup(768, 720, { transparent: true }), shot, 'explicit-sync')).toEqual({
+      width: 768, height: 720, x: 0, y: 144, scale: 2 / 5, fill: null,
+    });
+    expect(resolveDirectExportViewport(setup(720, 720, { fit: 'crop', background: '#ff00ff' }), shot, 'explicit-sync')).toEqual({
+      width: 720, height: 720, x: -280, y: 0, scale: 2 / 3, fill: '#ff00ff',
+    });
+  });
+
+  it('uses the compatibility path for complex art, observations and uncertain output edges', () => {
+    const input = setup(1280, 720);
+    expect(resolveDirectExportViewport(input, fixture, 'explicit-sync')).toBeUndefined();
+    expect(resolveDirectExportViewport(input, shot, 'legacy-raf')).toBeUndefined();
+    expect(resolveDirectExportViewport({ ...input, outputLayerId: IDS.layerBg }, shot, 'explicit-sync')).toBeUndefined();
+    expect(resolveDirectExportViewport({ ...input, observationRegion: { x: 0, y: 0, width: 2, height: 2 } }, shot, 'explicit-sync')).toBeUndefined();
+    expect(resolveDirectExportViewport(setup(1279, 720), shot, 'explicit-sync')).toBeUndefined();
+    expect(resolveDirectExportViewport(setup(3840, 2160), shot, 'explicit-sync')).toBeUndefined();
+  });
+
+  it('hands the native target canvas to the encoder without allocating or resizing another surface', () => {
+    const request = setup(1280, 720);
+    const directOutput = resolveDirectExportViewport(request, shot, 'explicit-sync');
+    expect(directOutput).toBeDefined();
+    const surfaces = new ExportOutputSurfaces();
+    const resize = vi.spyOn(surfaces, 'resize');
+    const canvas = { width: 1280, height: 720 } as HTMLCanvasElement;
+    expect(composeCapturedExportOutput(canvas, surfaces, {
+      authorWidth: 1920, authorHeight: 1080, settings: request.renderSettings, directOutput,
+    })).toBe(canvas);
+    expect(resize).not.toHaveBeenCalled();
+    expect(() => composeCapturedExportOutput({ width: 1920, height: 1080 } as HTMLCanvasElement, surfaces, {
+      authorWidth: 1920, authorHeight: 1080, settings: request.renderSettings, directOutput,
+    })).toThrow(/1280x720/);
+  });
+});

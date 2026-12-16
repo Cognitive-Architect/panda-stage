@@ -50,6 +50,8 @@ import {
 import { buildStageRenderModel } from '../../src/shared/stage/render-model';
 import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExportShotAtTime';
 import { planPngSequenceFrames } from '../../src/shared/export-types';
+import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
+import * as assetReferences from '../../src/domain/validators/referenceScanner';
 import {
   buildProject,
   buildProjectWithAnimation,
@@ -458,6 +460,100 @@ it('prepares export with a missing Adaptive Parts expression file and includes i
   await writeFile(path.join(fixture.projectRoot, 'assets/expression.png'), png);
   expect(await prepare('repaired.mp4')).toBe(expressionId);
   await fixture.service.dispose();
+});
+
+it('shares Main validation within each candidate but rechecks source bytes across candidates', async () => {
+  const png = encodeRgbaPng({ width: 16, height: 16, data: new Uint8Array(16 * 16 * 4).fill(255) });
+  const original = buildProject();
+  const project = ProjectSchema.parse({
+    ...original,
+    assets: original.assets.map(asset => ({
+      ...asset, width: 16, height: 16, sha256: hash(png), relativePath: 'assets/' + asset.id + '.png',
+    })),
+  });
+  const fixture = await harness({ project, reader: new MainProjectAssetReader() });
+  for (const asset of project.assets) await writeFile(path.join(fixture.projectRoot, asset.relativePath), png);
+  const first = await selectOutput(fixture, 'first-candidate.mp4');
+  const parse = vi.spyOn(ProjectSchema, 'parse');
+  try {
+    expect(await fixture.service.prepare(requestFor(fixture, first.selectionId))).toMatchObject({
+      status: 'PREPARATION_READY',
+      candidate: { mediaManifest: expect.arrayContaining([
+        expect.objectContaining({ assetId: IDS.assetBg, sha256: hash(png) }),
+        expect.objectContaining({ assetId: IDS.assetChar, sha256: hash(png) }),
+      ]) },
+    });
+    // prepare safe-parses the exact Project once, without a second Project
+    // parse in the real image reader for each of its frozen assets.
+    expect(parse).not.toHaveBeenCalled();
+  } finally {
+    parse.mockRestore();
+  }
+
+  const changed = Uint8Array.from(png);
+  changed[changed.byteLength - 1] = 0;
+  expect(hash(changed)).not.toBe(hash(png));
+  await writeFile(path.join(fixture.projectRoot, project.assets[0]!.relativePath), changed);
+  const second = await selectOutput(fixture, 'second-candidate.mp4');
+  expect(await fixture.service.prepare(requestFor(fixture, second.selectionId))).toMatchObject({
+    status: 'BLOCK', issues: expect.arrayContaining([expect.objectContaining({ code: 'REQUIRED_MEDIA_UNAVAILABLE' })]),
+  });
+  await fixture.service.dispose();
+});
+
+it('keeps bounded observation staging isolated and falls back to the owned disk store', async () => {
+  const fixture = await harness();
+  const store = new NodeExportPreparationFileStore(path.join(fixture.root, 'observation-staging'), 4);
+  const first = randomUUID(), second = randomUUID(), third = randomUUID(), handle = randomUUID();
+  const source = Uint8Array.from([1, 2, 3, 4]);
+  await store.create(first);
+  const relative = await store.writeAsset(first, handle, 'image/png', source);
+  await expect(readFile(path.join(store.getOwnedPath(first)!, relative))).rejects.toMatchObject({ code: 'ENOENT' });
+  source.fill(7);
+  const acquired = await store.readAsset(first, handle, 'image/png');
+  expect(acquired).toEqual(Uint8Array.from([1, 2, 3, 4]));
+  acquired.fill(8);
+  expect(await store.readAsset(first, handle, 'image/png')).toEqual(Uint8Array.from([1, 2, 3, 4]));
+
+  await store.create(second);
+  await expect(store.readAsset(second, handle, 'image/png')).rejects.toMatchObject({ code: 'ENOENT' });
+  const spilled = await store.writeAsset(second, handle, 'image/png', source);
+  expect(await readFile(path.join(store.getOwnedPath(second)!, spilled))).toEqual(Buffer.from(source));
+  await store.delete(first);
+  await expect(store.readAsset(first, handle, 'image/png')).rejects.toThrow('not owned');
+
+  await store.create(third);
+  const residentAgain = await store.writeAsset(third, handle, 'image/png', Uint8Array.from([5]));
+  await expect(readFile(path.join(store.getOwnedPath(third)!, residentAgain))).rejects.toMatchObject({ code: 'ENOENT' });
+  expect(await store.readAsset(second, handle, 'image/png')).toEqual(source);
+  expect(await store.readAsset(third, handle, 'image/png')).toEqual(Uint8Array.from([5]));
+  expect(store.disposeSync()).toEqual([]);
+  expect(await readdir(store.rootDirectory)).toEqual([]);
+  await fixture.service.dispose();
+});
+
+it('does not scan reference labels for unrelated assets in scoped visual preparation', () => {
+  const project = projectWithMedia();
+  const expected = collectExportPreparationMedia(project, IDS.layerChar);
+  const unused = Array.from({ length: 100 }, (_, index) => ({
+    ...project.assets[0]!, id: randomUUID(), name: 'Unused ' + index, relativePath: 'assets/unused-' + index + '.png',
+  }));
+  const scan = vi.spyOn(assetReferences, 'scanAssetReferences');
+  try {
+    const shots = project.shots.map(shot => ({ ...shot, layers: shot.layers.map(layer =>
+      layer.id === IDS.layerAsset
+        ? { ...layer, visible: false, source: { kind: 'asset' as const, assetId: unused[0]!.id } }
+        : layer,
+    ) }));
+    const actual = collectExportPreparationMedia({ ...project, shots, assets: [...project.assets, ...unused] }, IDS.layerChar);
+    expect(actual).toEqual(expected);
+    expect(scan.mock.calls.length).toBeGreaterThan(0);
+    const scanned = scan.mock.calls.map(([, id]) => id);
+    expect(scanned).toEqual([...new Set(scanned)]);
+    expect(scanned.every(id => actual.some(({ asset }) => asset.id === id))).toBe(true);
+  } finally {
+    scan.mockRestore();
+  }
 });
 
 describe('DL-01 export preparation domain rules', () => {

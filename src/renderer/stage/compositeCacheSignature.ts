@@ -35,6 +35,7 @@ function graphicCacheInput(graphic: EvaluatedFlaGraphicVisual | undefined) {
     mode: graphic.mode,
     frameOrdinal: graphic.frameOrdinal,
     frameAssetId: graphic.frameAssetId,
+    instanceColor: graphic.instanceColor,
     frameOffset: graphic.frameOffset,
     frameViewport: graphic.frameViewport,
     canvas: graphic.canvas,
@@ -150,7 +151,7 @@ export function createStageCompositeCacheSignature({
 export interface StageCompositeCacheReuseInput {
   forceRebuild: boolean;
   previousSignature: string | null;
-  inputSignature: string;
+  inputSignature: string | null;
   cacheEligible: boolean;
   previouslyCached: boolean;
 }

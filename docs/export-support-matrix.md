@@ -40,3 +40,16 @@ Statuses describe repository code and recorded automated evidence. They do not c
 These are code protection limits, not measured performance promises. The matrix lists the narrow capability evidence for each content path; it does not imply that every Project within a limit will complete on every device.
 
 To check that this file matches its source, run `node scripts/generate-export-support-matrix.cjs --check`. The [R3 measurement plan and report](https://github.com/Cognitive-Architect/panda-stage/blob/9ae1a883ecd45c73aa78a0f6d57c7e71425c1c15/docs/evidence/issue-836-dl06-measurement.md) records the Windows device, build, project provenance, and unmeasured fields separately.
+
+### Windows 硬件 H.264（按需启用）
+
+MP4 设定明确的视频码率且使用 RGBA 流时，可在启动前设置
+`PANDA_STAGE_EXPORT_H264_ENCODER=auto`（依次尝试 NVENC、QSV、AMF），也可指定
+`h264_nvenc`、`h264_qsv` 或 `h264_amf`。未设置时沿用软件编码，包括原有质量预设。
+只有随包 FFmpeg 能在当前设备和输出规格上实际编码并通过解码探测时才采用；
+设备或编码失败时从同一冻结输入重新走软件路径，不混用失败产物。
+支持性和速度取决于随包媒体工具、驱动和设备，不能从编码器名称推断。
+
+### 目标尺寸直接绘制的实机对照
+
+设置 `PANDA_STAGE_EXPORT_DIRECT_TARGET=1` 可让支持的静态相机纯位图镜头在正式导出时直接绘制到目标画布。作者坐标、fit/crop 和画幅边界保持；字幕、遮罩、复杂 Graphic、隔离图层及不确定裁剪继续走原作者画布。这个开关默认关闭，现行重采样和缓存策略不变。对照模式不复用历史栅格，避免把旧采样路径混入结果；开启 `PANDA_STAGE_EXPORT_FRAME_TIMING=1` 时记录实际画布尺寸和 raster mode。先在同机同规格比较画面、透明边缘和耗时，再决定默认启用范围。

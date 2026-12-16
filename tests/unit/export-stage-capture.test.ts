@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   captureExportStageCanvas,
+  cropExportObservationCanvas,
+  ExportOutputSurfaces,
   type ExportSceneStageCanvas,
 } from '../../src/export-renderer/stage-capture';
 
@@ -51,4 +53,67 @@ describe('captureExportStageCanvas', () => {
 
     expect(() => captureExportStageCanvas(stage)).toThrow(/no output scene layers/);
   });
+});
+
+describe('cropExportObservationCanvas', () => {
+  it('copies output pixels from the already composed scene one-for-one before encoding', () => {
+    const source = makeCanvas();
+    const drawImage = vi.fn();
+    const target = { getContext: vi.fn(() => ({ drawImage })) };
+    const saved = vi.stubGlobal('document', { createElement: vi.fn(() => target) });
+    try {
+      const cropped = cropExportObservationCanvas(source, { x: 73, y: 115, width: 82, height: 43 });
+      expect(cropped).toMatchObject({ width: 82, height: 43 });
+      expect(drawImage).toHaveBeenCalledExactlyOnceWith(source, 73, 115, 82, 43, 0, 0, 82, 43);
+      expect(() => cropExportObservationCanvas(source, { x: 1910, y: 0, width: 20, height: 20 }))
+        .toThrow(/outside the composed frame/);
+    } finally {
+      saved.unstubAllGlobals();
+    }
+  });
+});
+
+it('reuses separate output and crop surfaces, clearing stale alpha on both', () => {
+  const source = makeCanvas();
+  const resizeContext = { drawImage: vi.fn(), clearRect: vi.fn(), fillRect: vi.fn() };
+  const cropContext = { drawImage: vi.fn(), clearRect: vi.fn() };
+  const resized = { getContext: () => resizeContext };
+  const cropped = { getContext: () => cropContext };
+  const createElement = vi.fn().mockReturnValueOnce(resized).mockReturnValueOnce(cropped);
+  vi.stubGlobal('document', { createElement });
+  try {
+    const capture = new ExportOutputSurfaces();
+    const region = { x: 10, y: 20, width: 64, height: 36 };
+    const first = capture.resize(source, 1280, 720, 'fit', false, '#ff00ff');
+    const firstCrop = capture.crop(first, region);
+    expect(capture.resize(source, 1280, 720, 'fit', true)).toBe(first);
+    expect(capture.crop(first, region)).toBe(firstCrop);
+    expect(createElement).toHaveBeenCalledTimes(2);
+    expect(resizeContext.fillRect).toHaveBeenCalledExactlyOnceWith(0, 0, 1280, 720);
+    expect(resizeContext.clearRect).toHaveBeenCalledExactlyOnceWith(0, 0, 1280, 720);
+    expect(cropContext.clearRect).toHaveBeenCalledExactlyOnceWith(0, 0, 64, 36);
+    expect(cropContext.drawImage).toHaveBeenLastCalledWith(first, 10, 20, 64, 36, 0, 0, 64, 36);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it('composes aligned regions directly into their delivery surface, but keeps fractional sampling on the old path', () => {
+  const source = makeCanvas();
+  const context = { drawImage: vi.fn(), clearRect: vi.fn(), fillRect: vi.fn() };
+  const createElement = vi.fn(() => ({ getContext: () => context }));
+  vi.stubGlobal('document', { createElement });
+  try {
+    const surface = new ExportOutputSurfaces();
+    const region = { x: 21, y: 18, width: 256, height: 239 };
+    const first = surface.composeAlignedRegion(source, 576, 360, region, 'fit', false, '#ff00ff');
+    expect(first).toMatchObject({ width: 256, height: 239 });
+    expect(context.fillRect).toHaveBeenCalledExactlyOnceWith(0, 0, 256, 239);
+    expect(context.drawImage).toHaveBeenLastCalledWith(source, -21, 0, 576, 324);
+    expect(surface.composeAlignedRegion(source, 576, 360, region, 'fit', true)).toBe(first);
+    expect(context.clearRect).toHaveBeenCalledExactlyOnceWith(0, 0, 256, 239);
+    expect(surface.composeAlignedRegion(source, 240, 402, { x: 95, y: 225, width: 115, height: 104 }, 'crop', true))
+      .toBeUndefined();
+    expect(createElement).toHaveBeenCalledTimes(1);
+  } finally { vi.unstubAllGlobals(); }
 });

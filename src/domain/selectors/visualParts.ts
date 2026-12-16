@@ -1583,6 +1583,14 @@ export function resolveCharacterActionRootPatch(
  * uses its Character-local placement, while Head and Face use their existing
  * Character-local placements. Head and Face share one internal Head Group.
  */
+// Bitmap-local geometry depends on the immutable author Layer and ImageAsset,
+// not the owner's animated transform. Keep only the last material per Layer.
+const ordinaryBitmapLocal = new WeakMap<Layer, {
+  readonly asset: ImageAsset;
+  readonly zIndex: number;
+  readonly visual: LayerVisualParts;
+}>();
+
 export function resolveLayerVisualParts(
   project: Project,
   shot: { layers: readonly Layer[] },
@@ -1624,6 +1632,10 @@ export function resolveLayerVisualParts(
   }
   if (source.kind === 'asset') {
     const asset = imageAsset(project, evaluated.assetId || source.assetId, layer.id);
+    const previous = ordinaryBitmapLocal.get(layer);
+    if (previous?.asset === asset && previous.zIndex === evaluated.zIndex) {
+      return { ...previous.visual, ownerTransform: ownerTransform(evaluated) };
+    }
     const part: LayerVisualPart = {
       partId: `${layer.id}:single`,
       ownerLayerId: layer.id,
@@ -1636,7 +1648,7 @@ export function resolveLayerVisualParts(
       drawOrder: 0,
       ownerZIndex: evaluated.zIndex,
     };
-    return baseResult(
+    const visual = baseResult(
       evaluated,
       'ordinary-image',
       null,
@@ -1648,6 +1660,8 @@ export function resolveLayerVisualParts(
         fallback: [],
       },
     );
+    ordinaryBitmapLocal.set(layer, { asset, zIndex: evaluated.zIndex, visual });
+    return visual;
   }
 
   if (source.kind === 'video') {

@@ -131,7 +131,7 @@ export class FlaImportService {
     this.parserWindowManager = parserWindowManager;
   }
 
-  async inspectSource(sourcePath: string, requestId: string): Promise<FlaInspectionResponse> {
+  async inspectSource(sourcePath: string, requestId: string, expectedSourceVersion?: string): Promise<FlaInspectionResponse> {
     if (this.active) {
       return errorResponse('PARSER_CRASH', 'Another FLA inspection is already in progress');
     }
@@ -143,7 +143,7 @@ export class FlaImportService {
     this.active = active;
     try {
       const sourceReadStartedAt = startIssue762Profile();
-      const source = await readFlaSourceBytes(sourcePath, abortController.signal);
+      const source = await readFlaSourceBytes(sourcePath, abortController.signal, expectedSourceVersion);
       finishIssue762Profile('fla.source.file-read', sourceReadStartedAt, {
         requestId,
         byteLength: source.bytes.byteLength,

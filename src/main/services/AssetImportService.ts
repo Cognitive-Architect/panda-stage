@@ -27,6 +27,7 @@ import {
   type AssetCopyFileIdentity,
 } from './AssetImportFileSystemService';
 import { HashService } from './HashService';
+import { matchesSelectedSource, SelectedSourceChangedError } from './selected-source-version';
 import {
   MediaInspectionError,
   MediaInspectionService,
@@ -292,6 +293,16 @@ export class AssetImportService {
             let audioProbeSignal: AbortSignal | undefined;
             for (const candidate of request.candidates) {
               const sourceName = this.sourceName(candidate.sourcePath);
+              const version = candidate.expectedSourceVersion;
+              const matchesSelection = () => !version || matchesSelectedSource(candidate.sourcePath, version);
+              const sourceChanged = (): AssetImportResult => ({
+                sourceName, status: 'failed', sha256: null, asset: null, duplicateOfAssetId: null,
+                code: 'ASSET_IMPORT_SOURCE_CHANGED', message: `“${sourceName}”已变化，请重新选中素材后导入。`,
+              });
+              if (!(await matchesSelection())) {
+                results.push(sourceChanged());
+                continue;
+              }
               let inspected: InspectedMedia;
               try {
                 inspected = await this.inspectionService.inspect(
@@ -299,7 +310,7 @@ export class AssetImportService {
                   candidate.declaredMimeType,
                 );
               } catch (error) {
-                results.push(this.inspectionFailure(sourceName, error));
+                results.push(await matchesSelection() ? this.inspectionFailure(sourceName, error) : sourceChanged());
                 continue;
               }
 
@@ -325,7 +336,7 @@ export class AssetImportService {
                   };
                 } catch (error) {
                   await unlink(tempDerivedPngPath).catch(() => undefined);
-                  results.push(this.inspectionFailure(sourceName, error));
+                  results.push(await matchesSelection() ? this.inspectionFailure(sourceName, error) : sourceChanged());
                   continue;
                 }
               }
@@ -333,10 +344,16 @@ export class AssetImportService {
               let sha256: string;
               try {
                 sha256 = (
-                  await this.hashService.hashFile(effectiveSourcePath)
+                  await (version && !tempDerivedPngPath
+                    ? this.hashService.hashFile(effectiveSourcePath, undefined, version)
+                    : this.hashService.hashFile(effectiveSourcePath))
                 ).hex;
-              } catch {
+              } catch (error) {
                 if (tempDerivedPngPath) await unlink(tempDerivedPngPath).catch(() => undefined);
+                if (error instanceof SelectedSourceChangedError || !(await matchesSelection())) {
+                  results.push(sourceChanged());
+                  continue;
+                }
                 results.push({
                   sourceName,
                   status: 'failed',
@@ -349,6 +366,14 @@ export class AssetImportService {
                 continue;
               }
 
+              // The existing copy verification compares its bytes to this captured
+              // hash. Check before duplicate reuse too; no transaction should
+              // resolve a selected file to an unrelated existing asset.
+              if (!(await matchesSelection())) {
+                if (tempDerivedPngPath) await unlink(tempDerivedPngPath).catch(() => undefined);
+                results.push(sourceChanged());
+                continue;
+              }
               const restoreTarget = completion?.restoreAssetId
                 ? baseProject.assets.find(asset => asset.id === completion.restoreAssetId) : undefined;
               if (completion?.restoreAssetId && (!restoreTarget || restoreTarget.sha256 !== sha256 ||
@@ -437,16 +462,20 @@ export class AssetImportService {
                 const copiedHash =
                   await this.hashService.hashFile(targetPath);
                 if (copiedHash.hex !== sha256) {
-                  throw new Error(
-                    'Source content changed while the import copy was in progress.',
-                  );
+                  throw version
+                    ? new SelectedSourceChangedError()
+                    : new Error('Source content changed while the import copy was in progress.');
                 }
-              } catch {
+              } catch (error) {
                 // The atomic Genesis operation must verify ownership and clear
                 // all its files together, including a failed post-copy check.
-                if (completion) throw new Error('替身图片复制后校验失败。');
+                if (completion) throw new Error('替身图片复制后校验失败。', { cause: error });
                 await this.fileSystem.rollbackImportedFile(targetPath);
                 removePendingFile(pendingFiles, targetPath);
+                if (error instanceof SelectedSourceChangedError || !(await matchesSelection())) {
+                  results.push(sourceChanged());
+                  continue;
+                }
                 results.push({
                   sourceName,
                   status: 'failed',

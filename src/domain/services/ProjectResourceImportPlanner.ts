@@ -480,26 +480,86 @@ function applyWholeShotOverrides(project: Project, source: Shot, options?: Whole
 const matchesWholeShotStage = (source: Project, target: Project) =>
   source.fps === target.fps && source.width === target.width && source.height === target.height;
 
+function createResourceClosureCatalogs(project: Project) {
+  const byId = <T extends { id: string }>(rows: readonly T[] | undefined) =>
+    new Map((rows ?? []).map(row => [row.id, row] as const));
+  return {
+    assetsById: byId(project.assets),
+    animationsById: byId(project.animations),
+    charactersById: byId(project.characters),
+    voiceProfilesById: byId(project.voiceProfiles),
+    subtitleStylesById: byId(project.subtitleStyles),
+    shotTemplatesById: byId(project.shotTemplates),
+    shotsById: byId(project.shots),
+    scenesById: byId(project.sharedScenes),
+    motionPresets: byId(project.userMotionPresets),
+    actionRecipes: byId(project.actionRecipes),
+    animationAssetIds: new Map<ProjectAnimationDefinition, readonly string[]>(),
+  };
+}
+
+type ResourceClosureCatalogs = ReturnType<typeof createResourceClosureCatalogs>;
+
+function animationDependencyIds(animation: ProjectAnimationDefinition, catalogs: ResourceClosureCatalogs): readonly string[] {
+  const cached = catalogs.animationAssetIds.get(animation);
+  if (cached) return cached;
+  const ids = new Set<string>();
+  const structure = isFlaGraphicDefinition(animation) ? animation.structure : undefined;
+  const structuredOrdinals = new Set<number>();
+  if (structure) {
+    const visitedDefs = new Set<string>();
+    const walk = (nodes: readonly FlaGraphicStructureNode[]): void => {
+      for (const node of nodes) {
+        if (node.type === 'bitmap' && node.assetId) ids.add(node.assetId);
+        else if (node.type === 'opaque' && node.fallbackAssetId && node.fallbackScope && node.fallbackViewBox) {
+          ids.add(node.fallbackAssetId);
+        } else if (node.type === 'group') walk(node.children);
+        else if (node.type === 'symbol') {
+          if (node.nestedDefinitionId) {
+            if (visitedDefs.has(node.nestedDefinitionId)) continue;
+            visitedDefs.add(node.nestedDefinitionId);
+            const nested = structure.symbolDefinitions?.[node.nestedDefinitionId];
+            if (nested) walk(nested.children);
+          } else if (node.children) walk(node.children);
+        }
+      }
+    };
+    for (const frame of structure.frames) {
+      structuredOrdinals.add(frame.ordinal);
+      for (const layer of frame.layers) walk(layer.nodes);
+    }
+    for (const [defId, definition] of Object.entries(structure.symbolDefinitions ?? {})) {
+      if (visitedDefs.has(defId)) continue;
+      visitedDefs.add(defId);
+      walk(definition.children);
+    }
+  }
+  for (const frame of animation.frames) {
+    if (frame.assetId && (!structuredOrdinals.has(frame.ordinal) || catalogs.assetsById.has(frame.assetId))) {
+      // Structured frames may have an optional rendered fallback asset.
+      ids.add(frame.assetId);
+    }
+  }
+  const compiled = [...ids];
+  catalogs.animationAssetIds.set(animation, compiled);
+  return compiled;
+}
+
 export function collectProjectResourceClosure(
   sourceProject: Project,
   selections: readonly ProjectResourceImportSelection[],
 ): ProjectResourceImportClosure {
-  const assetsById = new Map(sourceProject.assets.map((asset) => [asset.id, asset]));
-  const animationsById = new Map(
-    sourceProject.animations.map((animation) => [animation.id, animation]),
-  );
-  const charactersById = new Map(
-    sourceProject.characters.map((character) => [character.id, character]),
-  );
-  const voiceProfilesById = new Map(
-    sourceProject.voiceProfiles.map((profile) => [profile.id, profile]),
-  );
-  const subtitleStylesById = new Map(
-    sourceProject.subtitleStyles.map((style) => [style.id, style]),
-  );
-  const shotTemplatesById = new Map(
-    (sourceProject.shotTemplates ?? []).map((template) => [template.id, template]),
-  );
+  return collectResourceClosure(sourceProject, selections, createResourceClosureCatalogs(sourceProject));
+}
+
+function collectResourceClosure(
+  sourceProject: Project,
+  selections: readonly ProjectResourceImportSelection[],
+  catalogs: ResourceClosureCatalogs,
+  observeAsset?: (asset: Asset) => void,
+): ProjectResourceImportClosure {
+  const { assetsById, animationsById, charactersById, voiceProfilesById, subtitleStylesById, shotTemplatesById,
+    shotsById, scenesById, motionPresets, actionRecipes } = catalogs;
 
   const visited = new Set<string>();
   const collectedCharacters = new Map<string, Character>();
@@ -513,8 +573,6 @@ export function collectProjectResourceClosure(
   const collectedPresetIds = new Set<string>();
   const collectedRecipeIds = new Set<string>();
   const collectedUniversalMotionIds = new Set<string>();
-  const motionPresets = new Map((sourceProject.userMotionPresets ?? []).map(item => [item.id, item]));
-  const actionRecipes = new Map((sourceProject.actionRecipes ?? []).map(item => [item.id, item]));
   const collectMotionPreset = (id: string, owner: string) => {
     if (!motionPresets.has(id)) {
       issues.push(`${owner}引用的运动预设不存在：${id}`);
@@ -543,46 +601,13 @@ export function collectProjectResourceClosure(
       issues.push(`${ownerLabel}引用的素材“${asset.name}”类型不匹配`);
       return;
     }
+    observeAsset?.(asset);
     const unsupported = isAssetSupportedForCrossProjectImport(asset);
     if (unsupported) {
       issues.push(`${ownerLabel}依赖的“${asset.name}”：${unsupported}`);
       return;
     }
     collectedAssets.set(asset.id, asset);
-  };
-
-  const walkStructureNodes = (
-    nodes: readonly FlaGraphicStructureNode[],
-    structure: FlaGraphicStructure,
-    visitedDefs: Set<string>,
-    ownerLabel: string,
-  ): void => {
-    for (const node of nodes) {
-      if (node.type === 'bitmap' && node.assetId) {
-        collectAsset(node.assetId, 'image', ownerLabel);
-      } else if (
-        node.type === 'opaque' &&
-        node.fallbackAssetId &&
-        node.fallbackScope &&
-        node.fallbackViewBox
-      ) {
-        collectAsset(node.fallbackAssetId, 'image', ownerLabel);
-      } else if (node.type === 'group') {
-        walkStructureNodes(node.children, structure, visitedDefs, ownerLabel);
-      } else if (node.type === 'symbol') {
-        if (node.nestedDefinitionId) {
-          if (!visitedDefs.has(node.nestedDefinitionId)) {
-            visitedDefs.add(node.nestedDefinitionId);
-            const nested = structure.symbolDefinitions?.[node.nestedDefinitionId];
-            if (nested) {
-              walkStructureNodes(nested.children, structure, visitedDefs, ownerLabel);
-            }
-          }
-        } else if (node.children) {
-          walkStructureNodes(node.children, structure, visitedDefs, ownerLabel);
-        }
-      }
-    }
   };
 
   const collectAnimation = (animationId: string, ownerLabel: string): void => {
@@ -598,38 +623,7 @@ export function collectProjectResourceClosure(
     collectedAnimations.set(animation.id, animation);
     const animLabel = `Graphic/动画“${animation.name}”`;
 
-    const isFlaGraphic = isFlaGraphicDefinition(animation);
-    const structure = isFlaGraphic ? animation.structure : undefined;
-    const visitedDefs = new Set<string>();
-
-    if (structure) {
-      // Walk all structure frames and shared symbolDefinitions so non-current frames are never missed.
-      for (const frame of structure.frames) {
-        for (const layer of frame.layers) {
-          walkStructureNodes(layer.nodes, structure, visitedDefs, animLabel);
-        }
-      }
-      for (const [defId, def] of Object.entries(structure.symbolDefinitions ?? {})) {
-        if (!visitedDefs.has(defId)) {
-          visitedDefs.add(defId);
-          walkStructureNodes(def.children, structure, visitedDefs, animLabel);
-        }
-      }
-    }
-
-    for (const frame of animation.frames) {
-      const hasStructureFrame = Boolean(
-        structure?.frames.some((candidate) => candidate.ordinal === frame.ordinal),
-      );
-      if (hasStructureFrame) {
-        // Optional display/fallback SVG frame asset if present in source project.
-        if (frame.assetId && assetsById.has(frame.assetId)) {
-          collectAsset(frame.assetId, 'image', animLabel);
-        }
-      } else if (frame.assetId) {
-        collectAsset(frame.assetId, 'image', animLabel);
-      }
-    }
+    for (const assetId of animationDependencyIds(animation, catalogs)) collectAsset(assetId, 'image', animLabel);
   };
 
   const collectCharacter = (characterId: string): void => {
@@ -761,7 +755,7 @@ export function collectProjectResourceClosure(
     if (visited.has(key)) return;
     visited.add(key);
 
-    const authored = whole ? sourceProject.shots.find(shot => shot.id === templateId) : undefined;
+    const authored = whole ? shotsById.get(templateId) : undefined;
     if (whole && !authored) {
       issues.push('所选完整镜头在来源项目中不存在。');
       return;
@@ -783,7 +777,7 @@ export function collectProjectResourceClosure(
     const { snapshot } = template;
     if (authored?.sharedSceneLink) {
       const link = authored.sharedSceneLink;
-      const scene = sourceProject.sharedScenes?.find(item => item.id === link.sharedSceneId);
+      const scene = scenesById.get(link.sharedSceneId);
       const memberIds = new Set(scene?.members.map(member => member.memberId));
       const layerIds = new Set(authored.layers.map(layer => layer.id));
       if (!scene || Object.entries(link.memberLayerIds).some(([id, layer]) => !memberIds.has(id) || !layerIds.has(layer))
@@ -947,6 +941,46 @@ export function collectProjectResourceClosure(
   };
 }
 
+type ShotAssetClosure = { readonly assetIds: ReadonlySet<string>; readonly issueCount: number };
+const shotDependencyCatalogs = new WeakMap<Project, ResourceClosureCatalogs>();
+const latestShotAssets = new WeakMap<Shot, {
+  projectId: string;
+  inputs: readonly (WeakRef<object> | undefined)[];
+  closure: ShotAssetClosure;
+}>();
+
+/**
+ * Structural whole-Shot dependencies of an immutable editor snapshot. Known
+ * but not transferable assets still impact the Shot; unresolved branches are
+ * disclosed as issues. This is not evidence of visible pixels.
+ */
+export function projectShotAssetClosure(project: Project, shotId: string): ShotAssetClosure | undefined {
+  let catalogs = shotDependencyCatalogs.get(project);
+  if (!catalogs) {
+    catalogs = createResourceClosureCatalogs(project);
+    shotDependencyCatalogs.set(project, catalogs);
+  }
+  const shot = catalogs.shotsById.get(shotId);
+  if (!shot) return undefined;
+  const sources: (object | undefined)[] = [project.assets, project.animations, project.characters,
+    project.voiceProfiles, project.subtitleStyles, project.sharedScenes];
+  const previous = latestShotAssets.get(shot);
+  if (previous?.projectId === project.id && previous.inputs.every((ref, index) =>
+    ref ? sources[index] !== undefined && ref.deref() === sources[index] : sources[index] === undefined)) {
+    return previous.closure;
+  }
+  const assetIds = new Set<string>();
+  const result = collectResourceClosure(project, [{ kind: 'whole-shot', id: shotId }], catalogs,
+    asset => assetIds.add(asset.id));
+  const closure = { assetIds, issueCount: result.issues.length };
+  latestShotAssets.set(shot, {
+    projectId: project.id,
+    inputs: sources.map(source => source ? new WeakRef(source) : undefined),
+    closure,
+  });
+  return closure;
+}
+
 /**
  * Builds the selectable catalog from a read-only source project, evaluating each
  * item independently so partial unsupported items are reported without blocking
@@ -973,10 +1007,13 @@ export function buildProjectResourceImportCatalog(
   );
 
   const items: ProjectResourceImportCatalogItem[] = [];
+  let catalogs: ResourceClosureCatalogs | undefined;
+  const collect = (selections: ProjectResourceImportSelection[]) =>
+    collectResourceClosure(sourceProject, selections, catalogs ??= createResourceClosureCatalogs(sourceProject));
   if (includeActions) for (const owner of sourceProject.characters) {
     for (const action of owner.actions ?? []) {
       if ('instanceScope' in action && action.instanceScope) continue;
-      const closure = collectProjectResourceClosure(sourceProject, [{ kind: 'character-action', id: action.id }]);
+      const closure = collect([{ kind: 'character-action', id: action.id }]);
       items.push({ kind: 'character-action', id: action.id, name: action.name, sourceCharacterId: owner.id,
         requiredPartIds: actionParts(action), dependencyAssetCount: closure.assets.length,
         dependencyAnimationCount: closure.animations.length, hasNameConflict: false,
@@ -985,7 +1022,7 @@ export function buildProjectResourceImportCatalog(
   }
 
   for (const character of sourceProject.characters) {
-    const closure = collectProjectResourceClosure(sourceProject, [
+    const closure = collect([
       { kind: 'character', id: character.id },
     ]);
     const reason = closure.issues[0];
@@ -1005,7 +1042,7 @@ export function buildProjectResourceImportCatalog(
   }
 
   for (const animation of sourceProject.animations) {
-    const closure = collectProjectResourceClosure(sourceProject, [
+    const closure = collect([
       { kind: 'animation', id: animation.id },
     ]);
     const reason = closure.issues[0];
@@ -1079,7 +1116,7 @@ export function buildProjectResourceImportCatalog(
 
   const segmentNames = new Set((targetProject.animationSegments ?? []).map(item => normalizeResourceName(item.name)));
   for (const segment of sourceProject.animationSegments ?? []) {
-    const closure = collectProjectResourceClosure(sourceProject, [{ kind: 'animation-segment', id: segment.id }]);
+    const closure = collect([{ kind: 'animation-segment', id: segment.id }]);
     const reason = closure.issues[0];
     items.push({
       id: segment.id, kind: 'animation-segment', name: segment.name, dependencyAssetCount: closure.assets.length,
@@ -1089,7 +1126,7 @@ export function buildProjectResourceImportCatalog(
   }
 
   if (includeWholeShots) for (const shot of sourceProject.shots) {
-    const closure = collectProjectResourceClosure(sourceProject, [{ kind: 'whole-shot', id: shot.id }]);
+    const closure = collect([{ kind: 'whole-shot', id: shot.id }]);
     const reason = closure.issues[0] ?? (matchesWholeShotStage(sourceProject, targetProject) ? undefined : '完整镜头要求相同舞台尺寸和帧率。');
     items.push({ kind: 'whole-shot', id: shot.id, name: shot.name, supported: !reason,
       dependencyAssetCount: closure.assets.length, dependencyAnimationCount: closure.animations.length,
@@ -1098,7 +1135,7 @@ export function buildProjectResourceImportCatalog(
   }
 
   for (const template of sourceProject.shotTemplates ?? []) {
-    const closure = collectProjectResourceClosure(sourceProject, [
+    const closure = collect([
       { kind: 'shot-template', id: template.id },
     ]);
     const reason = closure.issues[0];

@@ -11,7 +11,8 @@ import {
 } from './models/flaGraphicStructure';
 import { evaluateFlaGraphicVisual } from './evaluate-fla-graphic';
 import { selectFlaGraphicSubtreeVisual } from './fla-graphic-subtree';
-import { evaluateShotAtTime } from './evaluate-shot-at-time';
+import { evaluatePreparedShotAtTime } from './evaluate-shot-at-time';
+import { prepareShotCached } from './prepared-shot';
 import { resolveLayerAnimationTimeLink } from './animation-time-link';
 import { listCharacterActionVisualAssetIds, MOUTH_FLAP_PERIOD_MS, MOUTH_OPEN_MS, projectShotMouth } from './selectors/temporalRender';
 import { resolveDialogueSpeakerLayer } from './selectors/dialogue-speaker';
@@ -231,7 +232,7 @@ function characterVisibleDuringMouthOpen(
     const segmentStartMs = stateChangeTimes[index]!;
     const segmentEndMs = stateChangeTimes[index + 1] ?? activeEndMs;
     if (segmentStartMs >= segmentEndMs) continue;
-    const visible = evaluateShotAtTime(shot, segmentStartMs, project).layers.some(
+    const visible = evaluatePreparedShotAtTime(prepareShotCached(project, shot), segmentStartMs).layers.some(
       (layer) => layer.id === speakerLayerId && layer.visible,
     );
     if (!visible) continue;
@@ -251,7 +252,7 @@ function addShotVisualAssets(
   project: Project,
   shot: Project['shots'][number],
   shotIndex: number,
-  referencesByAssetId: ReadonlyMap<string, readonly AssetReference[]>,
+  getAssetReferences: (assetId: string) => readonly AssetReference[],
   outputLayerId?: string,
 ): void {
   const fallbackUsage = ['镜头“' + shot.name + '”的图像素材'];
@@ -272,7 +273,7 @@ function addShotVisualAssets(
     visualTimes.add((voice ?? dialogue).endMs);
   }
   for (const timeMs of visualTimes) {
-    const evaluatedShot = evaluateShotAtTime(shot, timeMs, project);
+    const evaluatedShot = evaluatePreparedShotAtTime(prepareShotCached(project, shot), timeMs);
     const projected = projectShotMouth(project, shot, evaluatedShot);
     for (const [layerIndex, baseLayer] of evaluatedShot.layers.entries()) {
       const poseLayer = projected.layers[layerIndex];
@@ -310,7 +311,7 @@ function addShotVisualAssets(
         );
         if (asset?.kind !== 'image') continue;
         const labels = referenceLabelsForShot(
-          referencesByAssetId.get(asset.id) ?? [],
+          getAssetReferences(asset.id),
           project,
           shotIndex,
         );
@@ -368,7 +369,7 @@ function addShotVisualAssets(
     );
     if (!mouthAsset || mouthAsset.kind !== 'image') continue;
     const labels = referenceLabelsForShot(
-      referencesByAssetId.get(mouthAsset.id) ?? [],
+      getAssetReferences(mouthAsset.id),
       project,
       shotIndex,
     );
@@ -386,7 +387,7 @@ function addShotAnimationMedia(
   project: Project,
   shot: Project['shots'][number],
   shotIndex: number,
-  referencesByAssetId: ReadonlyMap<string, readonly AssetReference[]>,
+  getAssetReferences: (assetId: string) => readonly AssetReference[],
   outputLayerId?: string,
 ): void {
   const sampleTimes = new Set(shotVisualSampleTimes(shot));
@@ -413,7 +414,7 @@ function addShotAnimationMedia(
     return bucket;
   };
   for (const timeMs of [...sampleTimes].sort((left, right) => left - right)) {
-    const evaluatedShot = evaluateShotAtTime(shot, timeMs, project);
+    const evaluatedShot = evaluatePreparedShotAtTime(prepareShotCached(project, shot), timeMs);
     for (const evaluatedLayer of evaluatedShot.layers) {
       if (!evaluatedLayer.visible || (outputLayerId && evaluatedLayer.id !== outputLayerId)) continue;
       const layer = shot.layers.find((candidate) => candidate.id === evaluatedLayer.id);
@@ -537,7 +538,7 @@ function addShotAnimationMedia(
       );
       if (!asset || asset.kind !== 'image') continue;
       const labels = referenceLabelsForShot(
-        referencesByAssetId.get(asset.id) ?? [],
+        getAssetReferences(asset.id),
         project,
         shotIndex,
       );
@@ -557,12 +558,17 @@ export function collectExportPreparationMedia(
   outputLayerId?: string,
 ): ExportPreparationMediaSource[] {
   const entries = new Map<string, ExportPreparationMediaSource>();
-  const referencesByAssetId = new Map(
-    project.assets.map((asset) => [
-      asset.id,
-      scanAssetReferences(project, asset.id),
-    ]),
-  );
+  // Usage labels are needed only for actual Character/FLA dependencies.
+  // Do not traverse the selected Shot and the rest of the definitions for
+  // every unrelated asset in the Project catalog on a single-frame capture.
+  const labelsByAssetId = new Map<string, readonly AssetReference[]>();
+  const getAssetReferences = (assetId: string): readonly AssetReference[] => {
+    const cached = labelsByAssetId.get(assetId);
+    if (cached) return cached;
+    const references = scanAssetReferences(project, assetId);
+    labelsByAssetId.set(assetId, references);
+    return references;
+  };
 
   project.shots.forEach((shot, shotIndex) => {
     addShotVisualAssets(
@@ -570,7 +576,7 @@ export function collectExportPreparationMedia(
       project,
       shot,
       shotIndex,
-      referencesByAssetId,
+      getAssetReferences,
       outputLayerId,
     );
     addShotAnimationMedia(
@@ -578,7 +584,7 @@ export function collectExportPreparationMedia(
       project,
       shot,
       shotIndex,
-      referencesByAssetId,
+      getAssetReferences,
       outputLayerId,
     );
 

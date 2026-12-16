@@ -4,6 +4,7 @@ export type { ValidationResult } from './timelineEventValidator';
 export {
   scanAnimationDefinitionReferences,
   scanAssetReferences,
+  indexProjectAssetReferences,
   scanCharacterReferences,
   scanCharacterActionReferences,
   scanExpressionReferences,

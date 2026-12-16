@@ -1,3 +1,4 @@
+import { PRODUCT_PREVIEW_DIRTY_RECTS_QUERY } from '../../shared/preview/dirty-rects';
 import { evaluateExportShotAtTime, selectExportDrawingLayers } from '../../export-renderer/evaluateExportShotAtTime';
 import { scopeShotForLayerExport } from '../../shared/export-types';
 import { resolveActiveSubtitleCaptions } from '../../shared/preview/dialogue-subtitle';
@@ -29,7 +30,8 @@ import {
   useState,
 } from 'react';
 import {
-  evaluateShotAtTime,
+  evaluatePreparedShotAtTime,
+  prepareShotCached,
   mapProjectTime,
   prepareShotCamera,
   projectDurationMs,
@@ -141,6 +143,9 @@ export function ProductPreviewOverlay({
   onPosition,
 }: ProductPreviewOverlayProps): React.JSX.Element {
   const project = draftProject ?? formalProject;
+  const [previewDirtyRectsEnabled] = useState(() => typeof window !== 'undefined' &&
+    new URLSearchParams(window.location.search).get(PRODUCT_PREVIEW_DIRTY_RECTS_QUERY) === '1');
+  const incrementalPreview = previewDirtyRectsEnabled && !draftProject && !embedded && !outputLayerId && !previewClip;
   const renderStartedAt = previewDiagnosticNow();
   const currentShot = useMemo(
     () => resolveProductPreviewShot(project, shotId),
@@ -624,7 +629,7 @@ export function ProductPreviewOverlay({
       const startedAt = previewDiagnosticNow();
       const evaluated = outputLayerId
         ? selectExportDrawingLayers(evaluateExportShotAtTime(project, shot, activeShotTimeMs, undefined, dialogueSilence, outputLayerId))
-        : evaluateShotAtTime(shot, activeShotTimeMs, project);
+        : evaluatePreparedShotAtTime(prepareShotCached(project, shot), activeShotTimeMs);
       recordPreviewDuration('evaluate-shot', startedAt, {
         timeMs: activeShotTimeMs,
         layerCount: evaluated.layers.length,
@@ -1154,6 +1159,7 @@ export function ProductPreviewOverlay({
                           : undefined
                       }
                       project={project}
+                      previewDirtyRectScope={incrementalPreview && previewSurfaceActive ? project.id + ':' + renderedShot.shotId : undefined}
                     />
                     {(assets.optionalFailedAssetIds?.length ?? 0) > 0 ? (
                       <div

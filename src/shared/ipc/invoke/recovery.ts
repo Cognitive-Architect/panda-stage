@@ -1,8 +1,10 @@
 import { IPC_CHANNELS } from '../channels';
 import {
   AutosaveStopRequestSchema,
+  AutosaveShotUpdateRequestSchema,
   AutosaveTrackRequestSchema,
   AutosaveUpdateRequestSchema,
+  AutosaveUpdateResponseSchema,
   RecoveryAcknowledgeResponseSchema,
   RecoveryDetectRequestSchema,
   RecoveryDetectResponseSchema,
@@ -29,7 +31,12 @@ export const recoveryInvoke = {
   autosaveUpdate: {
     channel: IPC_CHANNELS.AUTOSAVE_UPDATE,
     request: AutosaveUpdateRequestSchema,
-    response: RecoveryAcknowledgeResponseSchema,
+    response: AutosaveUpdateResponseSchema,
+  },
+  autosaveUpdateShots: {
+    channel: IPC_CHANNELS.AUTOSAVE_UPDATE_SHOTS,
+    request: AutosaveShotUpdateRequestSchema,
+    response: AutosaveUpdateResponseSchema,
   },
   autosaveStop: {
     channel: IPC_CHANNELS.AUTOSAVE_STOP,

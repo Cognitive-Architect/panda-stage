@@ -14,6 +14,7 @@ const { FakeBrowserWindow } = vi.hoisted(() => {
     };
 
     private destroyed = false;
+    deferCloseEvent = false;
     private readonly listeners = new Map<string, () => void>();
 
     constructor() {
@@ -38,6 +39,10 @@ const { FakeBrowserWindow } = vi.hoisted(() => {
 
     destroy(): void {
       this.destroyed = true;
+      if (!this.deferCloseEvent) this.emitClosed();
+    }
+
+    emitClosed(): void {
       this.listeners.get('closed')?.();
     }
   }
@@ -108,6 +113,139 @@ describe('HiddenWindowManager frame failure correlation', () => {
     });
     manager.releaseJob();
     vi.useRealTimers();
+  });
+
+  it('retains one quiet formal Window between authorized batch turns but releases the previous frame owner', async () => {
+    const manager = new HiddenWindowManager();
+    const finishBatch = manager.beginBoundedFormalReuse();
+    const first = manager.prepareJob('formal');
+    manager.markReady(42);
+    await first;
+    const jobA = randomUUID();
+    const loadA = manager.loadFormal({ jobId: jobA, cameraMode: 'static', project: {} as Project, media: [] });
+    manager.markFormalLoaded(42, { jobId: jobA, acknowledged: true });
+    await loadA;
+    manager.releaseJob();
+    expect(manager.getDiagnostics()).toMatchObject({ windowOpen: true, loadedJobId: null });
+    await expect(manager.renderFrame({ jobId: jobA, frameIndex: 0, timeMs: 0 })).rejects.toThrow(/has not loaded/);
+
+    await manager.prepareJob('formal');
+    const jobB = randomUUID();
+    const loadB = manager.loadFormal({ jobId: jobB, cameraMode: 'static', project: {} as Project, media: [] });
+    expect(() => manager.markFormalLoaded(42, { jobId: jobA, acknowledged: true })).toThrow(/Unexpected formal-loaded response/);
+    manager.markFormalLoaded(42, { jobId: jobB, acknowledged: true });
+    await loadB;
+    expect(FakeBrowserWindow.instances).toHaveLength(1);
+    manager.releaseJob(jobA);
+    expect(manager.getDiagnostics().loadedJobId).toBe(jobB);
+    // Finishing the foreground batch while a formal background tab has
+    // reacquired the Window must not close that new owner.
+    finishBatch();
+    finishBatch();
+    expect(manager.getDiagnostics()).toMatchObject({ windowOpen: true, loadedJobId: jobB });
+    manager.releaseJob();
+    expect(manager.getDiagnostics().windowOpen).toBe(false);
+  });
+
+  it('sends only changed warm media, then retries one cold full load when the renderer has lost the lineage', async () => {
+    const manager = new HiddenWindowManager();
+    const finishBatch = manager.beginBoundedFormalReuse();
+    const first = manager.prepareJob('formal');
+    manager.markReady(42);
+    await first;
+    const project = { id: randomUUID() } as Project;
+    const reused = { assetId: randomUUID(), mimeType: 'image/png' as const, bytes: Uint8Array.of(1, 2, 3, 4) };
+    const changed = { ...reused, assetId: randomUUID(), bytes: Uint8Array.of(9, 10) };
+    const request = { jobId: randomUUID(), cameraMode: 'static' as const, project, media: [reused, changed] };
+    const loadFirst = manager.loadFormal(request);
+    expect(FakeBrowserWindow.instances[0]?.webContents.send).toHaveBeenLastCalledWith('export:load-formal', request);
+    manager.markFormalLoaded(42, { jobId: request.jobId, acknowledged: true });
+    await loadFirst;
+    manager.releaseJob(request.jobId);
+
+    await manager.prepareJob('formal');
+    const changedAtSameSize = { ...changed, bytes: Uint8Array.of(9, 0) };
+    const step = { ...request, jobId: randomUUID(), media: [{ ...reused, bytes: Uint8Array.from(reused.bytes) }, changedAtSameSize] };
+    const retrying = manager.loadFormal(step);
+    expect(FakeBrowserWindow.instances[0]?.webContents.send).toHaveBeenLastCalledWith('export:load-formal', {
+      ...step, media: [changedAtSameSize], retainedMedia: { fromJobId: request.jobId, projectId: project.id,
+        assets: [{ assetId: reused.assetId, mimeType: reused.mimeType, byteLength: 4 }] },
+    });
+    manager.markFormalLoaded(42, { jobId: step.jobId, acknowledged: false, reason: 'INHERITED_MEDIA_UNAVAILABLE' });
+    await Promise.resolve();
+    expect(FakeBrowserWindow.instances).toHaveLength(2);
+    expect(manager.getDiagnostics().loadedJobId).toBeNull();
+    manager.markReady(42);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(FakeBrowserWindow.instances[1]?.webContents.send).toHaveBeenLastCalledWith('export:load-formal', step);
+    manager.markFormalLoaded(42, { jobId: step.jobId, acknowledged: true });
+    await expect(retrying).resolves.toEqual({ jobId: step.jobId, acknowledged: true });
+    manager.releaseJob(step.jobId);
+    finishBatch();
+  });
+
+  it('rotates webContents on same-ID fallback even during a warm batch', async () => {
+    const manager = new HiddenWindowManager();
+    const finishBatch = manager.beginBoundedFormalReuse();
+    const first = manager.prepareJob('formal');
+    manager.markReady(42);
+    await first;
+    const jobId = randomUUID();
+    const request = { jobId, cameraMode: 'static' as const, project: {} as Project, media: [] };
+    const loading = manager.loadFormal(request);
+    manager.markFormalLoaded(42, { jobId, acknowledged: true });
+    await loading;
+    manager.releaseJob(jobId);
+    await manager.prepareJob('formal');
+    const retry = manager.loadFormal(request);
+    manager.markReady(42);
+    // loadFormal waits for the cold window handshake before it can send LOAD.
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(FakeBrowserWindow.instances).toHaveLength(2);
+    manager.markFormalLoaded(42, { jobId, acknowledged: true });
+    await retry;
+    manager.releaseJob(jobId);
+    finishBatch();
+  });
+
+  it.each(['idle', 'generation', 'cancel'] as const)('uses a cold formal Window after a %s boundary', async boundary => {
+    vi.useFakeTimers();
+    const manager = new HiddenWindowManager();
+    const finishBatch = manager.beginBoundedFormalReuse();
+    const first = manager.prepareJob('formal');
+    manager.markReady(42);
+    await first;
+    const job = randomUUID();
+    const loading = manager.loadFormal({ jobId: job, cameraMode: 'static', project: {} as Project, media: [] });
+    manager.markFormalLoaded(42, { jobId: job, acknowledged: true });
+    await loading;
+    if (boundary === 'cancel') expect(manager.cancelJob(job)).toBe(true);
+    manager.releaseJob();
+    if (boundary === 'idle') await vi.advanceTimersByTimeAsync(2_001);
+    if (boundary === 'generation') manager.invalidateVisualCache();
+    expect(manager.getDiagnostics().windowOpen).toBe(false);
+    const next = manager.prepareJob('formal');
+    manager.markReady(42);
+    await next;
+    expect(FakeBrowserWindow.instances).toHaveLength(2);
+    manager.releaseJob();
+    finishBatch();
+  });
+
+  it('does not reject the next observation handshake when an earlier window closes late', async () => {
+    const manager = new HiddenWindowManager();
+    const exporting = manager.prepareJob('formal');
+    manager.markReady(42);
+    await exporting;
+    const oldWindow = FakeBrowserWindow.instances[0]!;
+    oldWindow.deferCloseEvent = true;
+    manager.releaseJob();
+
+    const observing = manager.prepareJob('formal');
+    oldWindow.emitClosed();
+    manager.markReady(42);
+    await expect(observing).resolves.toBeUndefined();
+    manager.releaseJob();
   });
 
   it('does not treat ordinary cancellation as a draw or PNG timeout', async () => {
@@ -444,4 +582,50 @@ describe('HiddenWindowManager frame failure correlation', () => {
     });
     manager.releaseJob();
   });
+});
+
+it('offers only the accepted raw baseline, reconstructs bounded patches and rejects stale patch lineage', async () => {
+  vi.stubEnv('PANDA_STAGE_EXPORT_DIRTY_RECTS', '1');
+  vi.stubEnv('PANDA_STAGE_EXPORT_DIRECT_TARGET', '0');
+  const manager = new HiddenWindowManager({ formalDrawMode: 'explicit-sync', formalPngMode: 'legacy-blob' });
+  try {
+    const startup = manager.prepareJob('formal');
+    manager.markReady(42);
+    await startup;
+    const jobId = randomUUID(), shotId = randomUUID(), rgbaAttemptId = randomUUID();
+    const loading = manager.loadFormal({ jobId, project: {} as unknown as Project, cameraMode: 'static', media: [], rgbaAttemptId,
+      renderSettings: { width: 4, height: 4, fps: 24, fit: 'fit', quality: 'standard', audio: false, transparent: false,
+        format: 'mp4', videoCodec: 'h264', audioCodec: 'aac' } });
+    manager.markFormalLoaded(42, { jobId, acknowledged: true });
+    await loading;
+    const request = (frameIndex: number) => ({ jobId, shotId, rgbaAttemptId, frameIndex, timeMs: frameIndex * 42, shotLocalTimeMs: frameIndex * 42 });
+    const frame = (index: number) => ({ ...request(index), width: 4, height: 4 });
+    const full = Uint8Array.from({ length: 64 }, (_, i) => i);
+    const first = manager.renderFrame(request(0));
+    manager.markFrameReady(42, { ...frame(0), rgbaBytes: full });
+    await expect(first).resolves.toMatchObject({ rgbaBytes: full });
+
+    const second = manager.renderFrame(request(1));
+    expect(FakeBrowserWindow.instances.at(-1)!.webContents.send.mock.calls.at(-1)?.[1])
+      .toMatchObject({ rgbaBaseFrameIndex: 0 });
+    manager.markFrameReady(42, { ...frame(1), rgbaBaseFrameIndex: 0,
+      rgbaPatch: { x: 1, y: 1, width: 1, height: 2, bytes: Uint8Array.from([90, 91, 92, 93, 94, 95, 96, 97]) },
+    });
+    const next = await second;
+    expect('rgbaBytes' in next && [...next.rgbaBytes.subarray(20, 24)]).toEqual([90, 91, 92, 93]);
+    expect('rgbaBytes' in next && [...next.rgbaBytes.subarray(36, 40)]).toEqual([94, 95, 96, 97]);
+    expect([...full.subarray(20, 24)]).toEqual([20, 21, 22, 23]);
+
+    const third = manager.renderFrame(request(2));
+    manager.markFrameReady(42, { ...frame(2), rgbaBaseFrameIndex: 1, rgbaPatch: null });
+    const reused = await third;
+    expect('rgbaBytes' in reused && reused.rgbaBytes).toBe('rgbaBytes' in next && next.rgbaBytes);
+
+    const fourth = manager.renderFrame(request(3));
+    manager.markFrameReady(42, { ...frame(3), rgbaBaseFrameIndex: 0, rgbaPatch: null });
+    await expect(fourth).rejects.toThrow(/accepted base frame/u);
+  } finally {
+    manager.close();
+    vi.unstubAllEnvs();
+  }
 });

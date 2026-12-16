@@ -1,7 +1,24 @@
 import {
   pruneFlaGraphicInstanceTransformOverrides,
   type Project,
+  type Shot,
 } from './models';
+
+function equalSnapshotValue(previous: unknown, next: unknown): boolean {
+  return previous === next || JSON.stringify(previous) === JSON.stringify(next);
+}
+
+const hasGraphicOverridesByShot = new WeakMap<Shot, boolean>();
+
+function hasGraphicOverrides(shot: Shot): boolean {
+  const prior = hasGraphicOverridesByShot.get(shot);
+  if (prior !== undefined) return prior;
+  const result = shot.layers.some(layer => Boolean(
+    layer.flaGraphicInstanceTransformOverrides || layer.flaGraphicInstanceShapeOverrides,
+  ));
+  hasGraphicOverridesByShot.set(shot, result);
+  return result;
+}
 
 /**
  * Reconciles per-Layer FLA Graphic instance overrides when transitioning from a
@@ -13,28 +30,33 @@ export function reconcileFlaGraphicLayerOverrides(
   previous: Project,
   next: Project,
 ): Project {
-  const previousLayers = new Map(
-    previous.shots.flatMap((shot) =>
-      shot.layers.map((layer) => [layer.id, layer] as const),
-    ),
+  const previousShots = new Map(previous.shots.map(shot => [shot.id, shot]));
+  const indexAnimations = (project: Project) => new Map(
+    project.animations.map((animation) => [animation.id, animation]),
   );
-  const nextAnimations = new Map(
-    next.animations.map((animation) => [animation.id, animation]),
-  );
-  const previousAnimations = new Map(
-    previous.animations.map((animation) => [animation.id, animation]),
-  );
+  let nextAnimations: ReturnType<typeof indexAnimations> | undefined;
+  let previousAnimations: ReturnType<typeof indexAnimations> | undefined;
+  const sameGraphicDependencies = new Map<string, boolean>();
   let projectChanged = false;
   const shots = next.shots.map((shot) => {
+    const previousShot = previousShots.get(shot.id);
+    // A legal older document can carry stale Graphic fields on a non-FLA
+    // animation. Keep the established reconciliation for those Shots; only
+    // skip an unmodified Shot known to contain no instance overrides at all.
+    if (previousShot === shot && !hasGraphicOverrides(shot)) return shot;
+    let previousLayers: Map<string, Project['shots'][number]['layers'][number]> | undefined;
     let shotChanged = false;
     const layers = shot.layers.map((layer) => {
       const overrides = layer.flaGraphicInstanceTransformOverrides;
       const shapeOverrides = layer.flaGraphicInstanceShapeOverrides;
       if (!overrides && !shapeOverrides) return layer;
+      // Layer IDs are only unique within their Shot. Never compare sources
+      // against a second occurrence in a different Shot.
+      previousLayers ??= new Map(previousShot?.layers.map(prior => [prior.id, prior]));
       const prior = previousLayers.get(layer.id);
       if (
         prior &&
-        JSON.stringify(prior.source) !== JSON.stringify(layer.source)
+        !equalSnapshotValue(prior.source, layer.source)
       ) {
         projectChanged = true;
         shotChanged = true;
@@ -44,6 +66,7 @@ export function reconcileFlaGraphicLayerOverrides(
         return withoutOverrides;
       }
       if (layer.source.kind !== 'animation') return layer;
+      nextAnimations ??= indexAnimations(next);
       const definition = nextAnimations.get(layer.source.animationId);
       if (
         !definition ||
@@ -59,23 +82,20 @@ export function reconcileFlaGraphicLayerOverrides(
         return withoutOverrides;
       }
       if (!overrides) return layer;
-      const previousDefinition = previousAnimations.get(
-        layer.source.animationId,
-      );
-      if (
-        JSON.stringify(
-          previousDefinition && 'kind' in previousDefinition
-            ? previousDefinition.structure
-            : undefined,
-        ) === JSON.stringify(definition.structure) &&
-        JSON.stringify(
-          previousDefinition && 'kind' in previousDefinition
-            ? previousDefinition.flaGraphicSharedShapeOverrides
-            : undefined,
-        ) === JSON.stringify(definition.flaGraphicSharedShapeOverrides) &&
-        JSON.stringify(prior?.flaGraphicInstanceShapeOverrides) ===
-          JSON.stringify(shapeOverrides)
-      ) {
+      let sameDependencies = sameGraphicDependencies.get(definition.id);
+      if (sameDependencies === undefined) {
+        previousAnimations ??= previous.animations === next.animations
+          ? nextAnimations : indexAnimations(previous);
+        const oldDefinition = previousAnimations.get(definition.id);
+        const priorGraphic = oldDefinition && 'kind' in oldDefinition
+          ? oldDefinition : undefined;
+        // Check a shared definition at most once per transaction, even when
+        // many shots have distinct instance overrides for the same Graphic.
+        sameDependencies = equalSnapshotValue(priorGraphic?.structure, definition.structure) &&
+          equalSnapshotValue(priorGraphic?.flaGraphicSharedShapeOverrides, definition.flaGraphicSharedShapeOverrides);
+        sameGraphicDependencies.set(definition.id, sameDependencies);
+      }
+      if (sameDependencies && equalSnapshotValue(prior?.flaGraphicInstanceShapeOverrides, shapeOverrides)) {
         return layer;
       }
       const pruned = pruneFlaGraphicInstanceTransformOverrides(

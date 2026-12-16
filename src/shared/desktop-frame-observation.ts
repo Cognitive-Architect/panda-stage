@@ -1,0 +1,30 @@
+import { z } from 'zod';
+
+export const MAX_OBSERVATION_SAMPLES = 12;
+
+export const ExportObservationRegionSchema = z.strictObject({
+  x: z.number().int().min(0).max(8190),
+  y: z.number().int().min(0).max(8190),
+  width: z.number().int().min(2).max(8192),
+  height: z.number().int().min(2).max(8192),
+});
+export type ExportObservationRegion = z.infer<typeof ExportObservationRegionSchema>;
+
+/** Coordinates are physical output pixels after the normal camera and output fit. */
+export function observationRegionFits(region: ExportObservationRegion, width: number, height: number): boolean {
+  return region.x + region.width <= width && region.y + region.height <= height;
+}
+
+
+const ObservationPixels = z.number().int().min(2).max(8192);
+const ObservationTime = z.number().int().nonnegative();
+export const ObservationSamplesSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('milestones'), limit: z.number().int().min(2).max(MAX_OBSERVATION_SAMPLES).optional() }),
+  z.strictObject({ kind: z.literal('times'), timesMs: z.array(ObservationTime).min(1).max(MAX_OBSERVATION_SAMPLES) }),
+  z.strictObject({ kind: z.literal('frames'), frameIndexes: z.array(ObservationTime).min(1).max(MAX_OBSERVATION_SAMPLES) }),
+  z.strictObject({ kind: z.literal('sequence'), startFrame: ObservationTime, count: z.number().int().min(1).max(MAX_OBSERVATION_SAMPLES),
+    step: z.number().int().min(1).optional() }),
+]);
+export const ObservationOutputSchema = z.strictObject({
+  width: ObservationPixels, height: ObservationPixels, fit: z.enum(['fit', 'crop']).optional(), transparent: z.boolean().optional(),
+}).refine(({ width, height }) => width * height <= 32 * 1024 * 1024, 'Observation output exceeds the pixel budget.');

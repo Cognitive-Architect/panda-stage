@@ -1,3 +1,5 @@
+import { reverseDirectorReview } from './desktopAutomationDirector';
+import { executeDesktopRehearsal } from './desktopAutomationRehearsal';
 import { applyDesktopAction, applyDesktopActionSource } from './desktopAutomationActionSource';
 import { isAutoRigDesktopCommand } from './desktopAutomationAutoRig';
 import { prepareDialogueSchedule } from './desktopAutomationSchedule';
@@ -22,6 +24,7 @@ import { applyDesktopC02Command } from './desktopAutomationC02';
 import { applyDesktopGraphicEdit } from './desktopAutomationGraphic';
 import { applyDesktopSoundEdit, prepareDesktopAudioBatch } from './desktopAutomationAudio';
 import { applyDesktopCharacterEdit } from './desktopAutomationCharacter';
+import { applyDesktopCasting } from './desktopAutomationCasting';
 import { applyDesktopAssetEdit } from './desktopAutomationAssetEdit';
 import { applyDesktopStagingEdit } from './desktopAutomationStaging';
 import { applyDesktopLayerKeyframe } from './desktopAutomationLayerKeyframe';
@@ -346,7 +349,7 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
   }
   if (command.name === 'asset.image.read' || command.name === 'animation.frame.read' || command.name === 'character.appearance.read') return fail('UNAVAILABLE', 'Image observation requires the official desktop dispatch.');
   if (command.name === 'asset.delete') return fail('UNAVAILABLE', 'Asset deletion requires the guarded desktop dispatch.');
-  if (command.name === 'query') return queryDesktopProject(request.sessionId, command.target);
+  if (command.name === 'query') return queryDesktopProject(request.sessionId, command.target, command.snapshot);
   if (command.name === 'project.create' || command.name === 'project.open' || command.name === 'project.close' || command.name === 'project.save') {
     return fail('UNAVAILABLE', 'Project lifecycle commands require the official desktop dispatch.');
   }
@@ -374,6 +377,38 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
   }
   try {
     editorProjectStore.assertProjectOperationIdle();
+    if (command.name === 'director.review') {
+      const saved = request.directorReceipt;
+      if (command.action.kind !== 'reverse' || !saved || saved.id !== command.action.reviewId) {
+        return fail('INVALID_REQUEST', 'This review has not been verified by the desktop editor.');
+      }
+      const reversed = reverseDirectorReview(current.project, saved);
+      if (reversed.conflicts.length) return { ok: true, data: { status: 'conflict', reviewId: saved.id,
+        conflicts: reversed.conflicts, revision: current.revision } };
+      if (reversed.project !== current.project) editorProjectStore.editProject(() => ({
+        ...reversed.project, updatedAt: new Date().toISOString(),
+      }), '撤回指定返工');
+      return outcome(current.revision, { status: 'reversed', reviewId: saved.id });
+    }
+    if (command.name === 'rehearsal') return executeDesktopRehearsal(command, {
+      current, verifiedDraft: request.rehearsalDraft,
+      edit: (project, operation) => {
+        const scope = { session: command.session, expectedRevision: current.revision };
+        if (operation.name === 'camera.edit') {
+          if (operation.edit.kind === 'preset.plan') throw new Error('Use camera preset.apply to rehearse the result.');
+          return applyDesktopCameraEdit(project, { ...scope, ...operation }).project;
+        }
+        if (operation.name === 'audio.place' || operation.name === 'audio.edit') {
+          return applyDesktopSoundEdit(project, { ...scope, ...operation }, id => editorProjectStore.assertAssetNotDeleting(id)).project;
+        }
+        return editProject(project, operation).project;
+      },
+      preview: previewDraft,
+      commit: project => {
+        editorProjectStore.editProject(() => ({ ...project, updatedAt: new Date().toISOString() }), '确认排练候选');
+        return editorProjectStore.getSnapshot()!.revision;
+      },
+    });
     if (command.name === 'motion.template.plan' || command.name === 'motion.template.apply') {
       const { shotId, layerId, edit } = command;
       const project = edit.kind === 'expression'
@@ -666,6 +701,11 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         command.name === 'recipe.save' || command.name === 'recipe.capture-motion' ||
         command.name === 'recipe.rename' || command.name === 'recipe.delete') {
       const change = editorProjectStore.editProjectWithResult<ReturnType<typeof applyDesktopReusableResource>['value']>(project => applyDesktopReusableResource(project, command), '编辑复用资源');
+      return outcome(current.revision, { command: command.name, ...change.value });
+    }
+    if (command.name === 'casting.apply') {
+      const change = editorProjectStore.editProjectWithResult(project => applyDesktopCasting(project, command,
+        assetId => editorProjectStore.assertAssetNotDeleting(assetId)));
       return outcome(current.revision, { command: command.name, ...change.value });
     }
     if (command.name === 'layer.place' || command.name === 'layer.edit' || command.name === 'layer.controller.create-and-bind' || command.name === 'shot.edit' || command.name === 'shot.from-template') {

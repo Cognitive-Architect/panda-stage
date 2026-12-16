@@ -2,6 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   evaluateShotAtTime,
+  evaluatePreparedShotObjectAtTime,
+  prepareShotCached,
   evaluatedLayerWorldMatrix,
   isFlaGraphicDefinition,
   layerAttachmentWorldMatrix,
@@ -279,6 +281,16 @@ describe('OPT-01 (#1393): same-owner attachment target single-eval memo', () => 
       evaluatedLayerWorldMatrix(evalAt500.layers.find(({ id }) => id === IDS.layerAsset)!).tx,
       2,
     );
+    const prepared = prepareShotCached(project, shot);
+    // The time-scoped object query follows the same animated Graphic target
+    // through disappearance, fallback, and a reverse seek to the earlier pose.
+    for (const wholeFrame of [evalAt750, evalAt500, evaluatedAt250]) {
+      expect(evaluatePreparedShotObjectAtTime(prepared, IDS.layerAsset, wholeFrame.timeMs)).toStrictEqual({
+        timeMs: wholeFrame.timeMs,
+        layer: wholeFrame.layers.find(({ id }) => id === IDS.layerAsset),
+      });
+    }
+
   });
 
   it('keeps distinct owner Layer instances of the same Graphic asset completely isolated (1 eval per owner instance)', () => {

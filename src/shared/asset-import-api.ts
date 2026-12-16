@@ -3,6 +3,7 @@ import { AssetSchema, ProjectSchema } from '../domain';
 
 const FileSystemPathSchema = z.string().trim().min(1).max(32_767);
 const RevisionSchema = z.number().int().nonnegative();
+export const SelectedSourceVersionSchema = z.string().min(1).max(256);
 
 export function declaredMimeTypeForAssetPath(
   filePath: string,
@@ -26,6 +27,7 @@ export const AssetImportCandidateSchema = z
   .object({
     sourcePath: FileSystemPathSchema,
     declaredMimeType: z.string().trim().min(1).max(200),
+    expectedSourceVersion: SelectedSourceVersionSchema.optional(),
   })
   .strict();
 
@@ -54,6 +56,7 @@ export const AssetImportResultCodeSchema = z.enum([
   'ASSET_IMPORT_DECLARED_TYPE_MISMATCH',
   'ASSET_IMPORT_INVALID_CONTENT',
   'ASSET_IMPORT_SOURCE_UNREADABLE',
+  'ASSET_IMPORT_SOURCE_CHANGED',
   'ASSET_IMPORT_COPY_FAILED',
   'ASSET_IMPORT_SAVE_FAILED',
 ]);

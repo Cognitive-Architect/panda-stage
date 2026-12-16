@@ -46,6 +46,7 @@ import {
   isFlaGraphicEditableSubtreeShapeNode,
   isFlaGraphicNodeTransformable,
   ProjectSchema,
+  tryParseProjectShotEdit,
   type AnimationPlayback,
   type FlaGraphicDefinition,
   type FlaGraphicStructure,
@@ -379,6 +380,8 @@ export type CreateLayerInput = AssetDropPayload & {
 export interface LayerServiceOptions {
   createId?: () => string;
   now?: () => Date;
+  /** Exact canonical, immutable snapshot owned by the caller. Unknown inputs still parse fully. */
+  ownsValidatedSnapshot?: (project: Project) => boolean;
 }
 
 export const GRID_ARRAY_DEFAULT_ROWS = 3;
@@ -590,12 +593,15 @@ export class LayerService {
   private readonly createId: () => string;
   private readonly now: () => Date;
   private readonly positionProjectService: PositionProjectService;
+  private readonly ownsValidatedSnapshot?: (project: Project) => boolean;
 
   constructor(options: LayerServiceOptions = {}) {
     this.createId = options.createId ?? (() => crypto.randomUUID());
     this.now = options.now ?? (() => new Date());
+    this.ownsValidatedSnapshot = options.ownsValidatedSnapshot;
     this.positionProjectService = new PositionProjectService({
       now: this.now,
+      ownsValidatedSnapshot: this.ownsValidatedSnapshot,
     });
   }
 
@@ -5745,14 +5751,15 @@ export class LayerService {
   }
 
   private replaceShot(project: Project, shot: Shot): Project {
-    const next = ProjectSchema.parse({
+    const proposed = {
       ...project,
       shots: project.shots.map((candidate) =>
         candidate.id === shot.id ? shot : candidate,
       ),
       updatedAt: this.now().toISOString(),
-    });
-    return reconcileSharedSceneLocalOverrides(project, next);
+    };
+    const local = this.ownsValidatedSnapshot?.(project) ? tryParseProjectShotEdit(project, proposed) : null;
+    return reconcileSharedSceneLocalOverrides(project, local ?? ProjectSchema.parse(proposed));
   }
 
   private appendLayer(

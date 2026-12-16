@@ -1,4 +1,4 @@
-import type { AssetCanvasImageReadResponse } from '../../../shared/asset-canvas-image-api';
+import type { AssetCanvasImageReadResponse, AssetCanvasImageSourceChanges } from '../../../shared/asset-canvas-image-api';
 
 export interface CanvasImageAssetSource {
   id: string;
@@ -118,6 +118,7 @@ export class CanvasImageResourceSession {
   private desiredSources = new Map<string, CanvasImageAssetSource>();
   private currentSources = new Map<string, string | null>();
   private contextKey: string | null = null;
+  private projectRoot: string | null = null;
   private listener: ((state: CanvasImageState) => void) | null = null;
   private nextToken = 0;
   private disposed = false;
@@ -137,6 +138,7 @@ export class CanvasImageResourceSession {
   ): void {
     if (this.disposed) return;
     this.listener = listener;
+    this.projectRoot = input.projectRoot;
 
     let stateChanged = false;
     if (input.contextKey !== this.contextKey) {
@@ -246,6 +248,29 @@ export class CanvasImageResourceSession {
     }
 
     stateChanged = currentSourceChanged || stateChanged;
+    if (stateChanged) this.emit();
+  }
+
+  /** Discard only exact stale decoded keys; the retry still checks the Project hash. */
+  invalidateSourceChanges(changes: AssetCanvasImageSourceChanges): void {
+    if (this.disposed || !this.contextKey || !this.projectRoot) return;
+    let stateChanged = false;
+    for (const { projectRoot, assetId, sha256 } of changes) {
+      if (this.projectRoot !== projectRoot) continue;
+      const key = canvasImageResourceKey(assetId, sha256);
+      if (!this.desiredSources.has(key)) continue;
+      const discardedSvg = cachedSvgTextByResourceKey.get(key);
+      cachedSvgTextByResourceKey.delete(key);
+      if (discardedSvg !== undefined && cachedSvgTextByAssetId.get(assetId) === discardedSvg) {
+        cachedSvgTextByAssetId.delete(assetId);
+      }
+      stateChanged = this.cancelPending(key) || stateChanged;
+      stateChanged = this.releaseActive(key) || stateChanged;
+      if (this.currentSources.get(assetId) === sha256) {
+        stateChanged = this.missing.delete(assetId) || stateChanged;
+      }
+      stateChanged = this.ensureResource(projectRoot, assetId, sha256) || stateChanged;
+    }
     if (stateChanged) this.emit();
   }
 

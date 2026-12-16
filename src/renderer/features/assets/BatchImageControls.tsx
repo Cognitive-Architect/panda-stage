@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef, useState } from 'react';
 import { X } from 'lucide-react';
-import { scanAssetReferences, updateImageAssetsAuthorMetadata, type ImageAsset, type ImageAssetAuthorMetadata } from '../../../domain';
+import { indexProjectAssetReferences, updateImageAssetsAuthorMetadata, type ImageAsset, type ImageAssetAuthorMetadata } from '../../../domain';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { BatchRenameFields } from '../properties/BatchRenameFields';
 import { IMAGE_ASSET_USAGE_OPTIONS } from './assetUsage';
@@ -61,8 +61,8 @@ export function BatchImageControls({ snapshot, images, onClose }: {
     </fieldset> : null}
     {!onClose && <button type="button" onClick={() => {
       try {
-        const candidates = snapshot.project.assets
-          .filter(({ id }) => !scanAssetReferences(snapshot.project, id).length);
+        const references = indexProjectAssetReferences(snapshot.project);
+        const candidates = snapshot.project.assets.filter(({ id }) => !references.has(id));
         setUnusedIds(candidates.map(({ id }) => id));
         setScannedSnapshot(snapshot);
         setError('');
