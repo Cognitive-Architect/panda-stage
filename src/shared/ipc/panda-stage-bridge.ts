@@ -10,6 +10,7 @@ import type { projectResourceImportInvoke } from './invoke/project-resource-impo
 import type { AssetCanvasImageSourceChanges } from '../asset-canvas-image-api';
 import type { AssetImportProjectRequest, AssetImportResponse } from '../asset-import-api';
 import type { AutosaveTrackRequest, AutosaveUpdateRequest, RecoveryError } from '../recovery-api';
+import type { ProjectTrackedSaveRequest } from '../project-api';
 import type { ExportJobUpdate } from '../export-types';
 import type {
   ExportPreparationDiscardRequest,
@@ -59,6 +60,7 @@ export interface PandaStageBridge {
     createAt: ContractInvoke<typeof projectInvoke.createAt>;
     open: ContractInvoke<typeof projectInvoke.open>;
     save: ContractInvoke<typeof projectInvoke.save>;
+    saveTracked(request: ProjectTrackedSaveRequest): Promise<ContractResponse<typeof projectInvoke.save>>;
     saveTemplate: ContractInvoke<typeof projectInvoke.saveTemplate>;
     saveCopy: ContractInvoke<typeof projectInvoke.saveCopy>;
     inspectTemplate: ContractInvoke<typeof projectInvoke.inspectTemplate>;

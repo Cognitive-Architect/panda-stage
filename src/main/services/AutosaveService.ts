@@ -20,6 +20,7 @@ import {
 import { RECOVERY_DIRECTORY_NAME } from './RecoveryFileSystemService';
 import { ProjectOperationCoordinator } from './ProjectOperationCoordinator';
 import type { ProjectSaveSource } from './ProjectService';
+import type { ProjectTrackedSaveRequest } from '../../shared/project-api';
 import type { RecoveryCheckpoint } from './recovery-shot-delta';
 
 const RECOVERY_FILE_PATTERN =
@@ -461,6 +462,15 @@ export class AutosaveService {
     };
   }
 
+  /** Main-only immutable borrow to save the identical already validated payload. */
+  borrowTrackedProjectForSave(request: ProjectTrackedSaveRequest): Project | null {
+    const session = this.sessions.get(path.resolve(request.projectRoot));
+    if (!session || session.discarding || session.project.id !== request.projectId ||
+        session.openInstanceId !== request.openInstanceId || session.revision !== request.revision ||
+        session.updateToken !== request.updateToken) return null;
+    return session.project;
+  }
+
   /** The last authoritative disk baseline, never the unsaved edit buffer. */
   getSavedProjectForRoot(rawProjectRoot: string): Project | null {
     const session = this.sessions.get(path.resolve(rawProjectRoot));
@@ -489,7 +499,7 @@ export class AutosaveService {
     const projectRoot = path.resolve(rawProjectRoot);
     const session = this.sessions.get(projectRoot);
     if (!session) return;
-    const project = ProjectSchema.parse(rawProject);
+    const project = session.project === rawProject ? session.project : ProjectSchema.parse(rawProject);
     if (session.project.id !== project.id) {
       throw new Error(
         `Formal save project identity mismatch at ${projectRoot}.`,
@@ -599,7 +609,8 @@ export class AutosaveService {
     }
     const wasDirty = session.dirty;
     session.updateToken = randomUUID();
-    session.project = request.project;
+    session.project = request.revision === session.revision && projectsEqual(session.project, request.project)
+      ? session.project : request.project;
     session.dirty = request.dirty;
     session.revision = request.revision;
     for (const [token, receipt] of session.issuedRestoreReceipts) {

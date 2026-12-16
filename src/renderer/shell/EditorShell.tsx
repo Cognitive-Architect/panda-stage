@@ -760,12 +760,13 @@ export class EditorShellSession {
 
   async saveCurrentProject(): Promise<EditorProjectSaveResult> {
     this.store.assertProjectOperationIdle();
-    if (this.pendingAdoptedRecovery) {
-      await this.syncAutosave(this.store.getSnapshot());
+    const snapshot = this.store.getSnapshot();
+    if (this.pendingAdoptedRecovery || (snapshot?.dirty && this.projectSaveApi.saveTracked)) {
+      await this.syncAutosave(snapshot);
     }
     await this.flushAutosave();
     this.store.assertProjectOperationIdle();
-    return saveCurrentProject(this.projectSaveApi, this.store);
+    return saveCurrentProject(this.projectSaveApi, this.store, this.lastAutosaveBaseline);
   }
 
   assertNoControllerTransition(): void {

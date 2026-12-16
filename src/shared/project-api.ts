@@ -193,6 +193,17 @@ export const ProjectSaveRequestSchema = z
   })
   .strict();
 
+/** Select only an already acknowledged Main snapshot; no Project payload or patch. */
+export const ProjectTrackedSaveRequestSchema = z.strictObject({
+  projectRoot: FileSystemPathSchema,
+  projectId: z.uuid(),
+  openInstanceId: z.number().int().positive(),
+  revision: z.number().int().nonnegative(),
+  updateToken: z.uuid(),
+});
+
+export const ProjectSaveInvokeRequestSchema = z.union([ProjectSaveRequestSchema, ProjectTrackedSaveRequestSchema]);
+
 export const ProjectSaveTemplateRequestSchema = ProjectSaveRequestSchema.extend({
   parentDirectory: FileSystemPathSchema,
   templateName: ProjectNameSchema,
@@ -275,6 +286,7 @@ export type ProjectCreateMetadata = z.infer<
   typeof ProjectCreateMetadataSchema
 >;
 export type ProjectSaveRequest = z.infer<typeof ProjectSaveRequestSchema>;
+export type ProjectTrackedSaveRequest = z.infer<typeof ProjectTrackedSaveRequestSchema>;
 export type ProjectSaveTemplateRequest = z.infer<typeof ProjectSaveTemplateRequestSchema>;
 export type ProjectDocument = z.infer<typeof ProjectDocumentSchema>;
 export type ProjectOperationResponse = z.infer<

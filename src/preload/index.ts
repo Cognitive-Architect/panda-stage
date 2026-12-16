@@ -102,6 +102,7 @@ const pandaStageApi = {
     createAt: invokeContract(projectInvoke.createAt),
     open: invokeContract(projectInvoke.open),
     save: invokeContract(projectInvoke.save),
+    saveTracked: invokeContract(projectInvoke.save),
     saveTemplate: invokeContract(projectInvoke.saveTemplate),
     saveCopy: invokeContract(projectInvoke.saveCopy),
     inspectTemplate: invokeContract(projectInvoke.inspectTemplate),

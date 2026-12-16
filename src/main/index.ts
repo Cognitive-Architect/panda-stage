@@ -474,6 +474,8 @@ async function initialize(): Promise<void> {
     pathService,
     getCurrentProjectSnapshot: (projectRoot) =>
       autosaveService?.getProjectSnapshot(projectRoot) ?? null,
+    borrowTrackedProjectForSave: (request) =>
+      autosaveService?.borrowTrackedProjectForSave(request) ?? null,
     onProjectOpened: async (projectRoot, project) => {
       await flaAssetCommitService?.recoverProjectArtifacts(projectRoot, project);
       await flaCharacterCreateService?.recoverProjectArtifacts(projectRoot, project);

@@ -118,6 +118,13 @@ The coordinator waits for an in-flight recovery write before replacing
 `project.json`, then keeps recovery cleanup and autosave session reconciliation
 inside the same critical section. It does not serialize unrelated project
 roots. A failed formal write never runs cleanup or marks the live session clean.
+When an ordinary Save exactly matches an acknowledged autosave snapshot,
+the same formal save channel sends its Project ID, open instance, revision and
+acknowledgement token instead of sending the full Project again. Main borrows
+its validated snapshot and verifies the proof again at the atomic replace
+boundary. It can reuse unchanged Shot/catalog JSON fragments while still writing
+the same complete formatted `project.json`. The full-snapshot request remains
+valid; a stale proof is rejected rather than replayed after an uncertain write.
 Renderer save acknowledgement is revision-aware as well. The save workflow
 captures the request revision before awaiting Main. A matching response may
 refresh the saved project and mark the store clean; a response older than the

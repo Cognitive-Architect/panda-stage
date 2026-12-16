@@ -40,13 +40,14 @@ Job 状态为 `running → cancelling → cancelled`，或从 `running` 进入 `
 export const projectInvoke = {
   save: {
     channel: IPC_CHANNELS.PROJECT_SAVE,
-    request: ProjectSaveRequestSchema,
+    request: ProjectSaveInvokeRequestSchema,
     response: ProjectOperationResponseSchema,
   },
 } as const satisfies Record<string, InvokeContract>;
 ```
 
 - 契约只把已存在的 schema 与已存在的 channel 关联起来，不复制、不包装、不放宽任何 schema。
+- `project:save` 保留完整工程请求，也支持不携带工程正文的快照回执请求。`saveTracked` 是同一白名单通道的桥接方法，不是新的保存实现；Main 在原子替换前重新验证回执、实例与修订号，不在结果未知时自动重放保存。
 - Preload 只用 `invokeContract(contract)` 绑定：请求校验一次 → 调用固定 channel → 响应校验一次。renderer 拿不到 channel 参数，也拿不到 `ipcRenderer`。
 - `window.pandaStage` 的类型由 `src/shared/ipc/panda-stage-bridge.ts` 从这些契约推导；该文件是纯类型模块，renderer 只做 `import type`，不会把 Electron 或 preload 打进 bundle。
 - Main 与 Preload 消费同一份契约。`createIpcRegistrar().handle(contract, handler)` 用契约的 channel 注册，handler 内用 `contract.request.parse` / `contract.response.parse`，sender 检查用 `contract.channel`。**解析位置不变**：请求解析仍在 handler 自己的 try/catch 里，业务校验仍在 service 里，契约不提供统一错误 envelope，也不改变原有结构化失败。

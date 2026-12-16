@@ -694,12 +694,15 @@ export class EditorProjectStore {
       this.emit();
       return 'stale';
     }
+    const savedJson = JSON.stringify(project);
     this.snapshot = {
       ...current,
-      project,
+      // An acknowledgement still creates a new snapshot wrapper for stale
+      // guards, but identical canonical data need not discard runtime inputs.
+      project: savedJson === JSON.stringify(current.project) ? current.project : project,
       dirty: false,
     };
-    this.savedProjectJson = JSON.stringify(project);
+    this.savedProjectJson = savedJson;
     this.emit();
     return 'current';
   }
