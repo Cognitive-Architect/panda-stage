@@ -1,6 +1,7 @@
 import { ExportReplacementRecoveryError } from './FileSystemService';
 import { readFrozenMediaBytes } from './ExportPreparationService';
 import type { ExportVisualIntermediate } from './export-visual-intermediate';
+import { planIndependentMp4Segments, runIndependentMp4 } from './export-independent-mp4';
 import { ExportVisualCache, prepareFrozenVisualReuse } from './export-still-shot';
 import { openExportFrameCheckpoint, type ExportFrameCheckpoint } from './export-frame-checkpoint';
 import { PassThrough, type Readable } from 'node:stream';
@@ -103,6 +104,9 @@ export interface FullProbeMediaAdapter {
   }, input: Readable, signal?: AbortSignal): Promise<void>;
   encodeRawVideoStream?: FFmpegAdapter['encodeRawVideoStream'];
   getResumeEncoderIdentity?: FFmpegAdapter['getResumeEncoderIdentity'];
+  encodeIndependentMp4Segment?: FFmpegAdapter['encodeIndependentMp4Segment'];
+  joinIndependentMp4Segments?: FFmpegAdapter['joinIndependentMp4Segments'];
+  inspectIndependentMp4?: FFmpegAdapter['inspectIndependentMp4'];
   probeRawH264Encoder?: FFmpegAdapter['probeRawH264Encoder'];
   ensureWebmAlpha?(workDirectory: string, signal?: AbortSignal): Promise<void>;
   verifyWebmAlphaDecode?(filePath: string, signal?: AbortSignal): Promise<string>;
@@ -151,6 +155,8 @@ interface FrameExportMetrics {
   reusedVisualFrames?: number;
   resumedFrames?: number;
   reusedEncodedVideo?: boolean;
+  encodedSegmentsReused?: number;
+  encodedFramesReused?: number;
   timing?: {
     loadMs: number; mediaSupplyMs: number; renderRoundTripMs: number;
     sinkBackpressureMs: number; finalDrainMs: number;
@@ -1473,23 +1479,7 @@ export class ExportService {
           visualReuse = createVisualReuse();
         }
       }
-      if (!restoredVideo && (useRawVideo || (exportScope && !gif && adapter.encodePngStream))) {
-        const inlet = new PassThrough({ highWaterMark: 64 * 1024 });
-        pipe = inlet;
-        inlet.on('error', () => {});
-        const encodeRequest = {
-          outputPath: silentVideoPath, fps: settings.fps, frameCount: record.totalFrames,
-          quality, videoBitrateKbps,
-        };
-        const encoding = useRawVideo
-          ? adapter.encodeRawVideoStream!({ ...encodeRequest, width: settings.width, height: settings.height,
-              ...(h264Encoder ? { h264Encoder } : {}) }, inlet, active.controller.signal)
-          : adapter.encodePngStream!({ ...encodeRequest, ...(webmAlpha ? { webmAlpha: true } : {}) }, inlet, active.controller.signal);
-        pipeCompletion = encoding.catch(error => {
-          pipeError = error;
-          inlet.destroy(error instanceof Error ? error : new Error(String(error)));
-        });
-      }
+
 
 
       // Only yield between completed frame requests, never while Chromium
@@ -1518,7 +1508,12 @@ export class ExportService {
           lastTurnStarted = performance.now();
         })();
       };
-      const renderAttempt = () => this.renderFrames(
+      const frameSchedule = () => exportScope ? iterateScopedExportFrames(project, exportScope, settings.fps)
+        : iterateFormalProjectFrameSchedule(project, settings.fps);
+      const renderAttempt = (segments?: {
+        skip: (index: number) => Promise<boolean>;
+        write: (index: number, bytes: Uint8Array) => Promise<void>;
+      }) => this.renderFrames(
         active,
         record,
         {
@@ -1540,21 +1535,21 @@ export class ExportService {
           }),
         project,
         {
-          frames: exportScope ? iterateScopedExportFrames(project, exportScope, settings.fps)
-            : iterateFormalProjectFrameSchedule(project, settings.fps),
+          frames: frameSchedule(),
+          skipFrame: segments?.skip,
           totalFrames: record.totalFrames,
           // A small second frame can render while the sink consumes the
           // first. Never queue more raw payload than the single-HD-frame budget.
-          maxPendingWrites: pipe ? (rgbaAttemptId && rgbaFrameBytes * 2 <= MAX_RAW_EXPORT_FRAME_BYTES ? 2 : 1) : MAX_PENDING_FRAMES,
+          maxPendingWrites: segments ? 1 : pipe ? (rgbaAttemptId && rgbaFrameBytes * 2 <= MAX_RAW_EXPORT_FRAME_BYTES ? 2 : 1) : MAX_PENDING_FRAMES,
           rgbaAttemptId,
           coalesceFrameUpdates: true,
           beforeCapture: yieldToObservation,
           captureCompleted: () => { framesInTurn++; },
-          visualReuse,
-          checkpoint: () => this.visualIntermediate?.active &&
+          visualReuse: segments ? undefined : visualReuse,
+          checkpoint: () => !segments && this.visualIntermediate?.active &&
             checkpointPath === this.renderer.visualCacheIdentity ? checkpoint : undefined,
           trace,
-          write: (fileName, bytes) => pipe
+          write: (fileName, bytes, frameIndex) => segments ? segments.write(frameIndex, bytes) : pipe
             ? new Promise<void>((resolve, reject) => {
               pipe!.write(bytes, error => error ? reject(pipeError ?? error) : resolve());
             })
@@ -1562,9 +1557,73 @@ export class ExportService {
         },
         videoSupply,
       );
+      let segmented: FrameExportMetrics | undefined;
+      if (!restoredVideo && !videoSupply && !h264Encoder && !this.renderer.directTargetOutput &&
+          this.visualIntermediate?.active && process.env.PANDA_STAGE_EXPORT_INDEPENDENT_MP4 === '1' &&
+          process.env.PANDA_STAGE_O1_MEASURE_TRANSPORT !== '1' &&
+          adapter.getResumeEncoderIdentity && adapter.encodeIndependentMp4Segment &&
+          adapter.inspectIndependentMp4 && adapter.joinIndependentMp4Segments) {
+        const encoder = await adapter.getResumeEncoderIdentity().catch(() => undefined);
+        const rendererPath = this.renderer.visualCacheIdentity;
+        const plan = encoder ? planIndependentMp4Segments(input, frameSchedule(), record.totalFrames,
+          JSON.stringify([this.visualIntermediate.rendererIdentity, rendererPath]), encoder) : undefined;
+        if (plan) {
+          const ordinaryAttempt = rgbaAttemptId;
+          rgbaAttemptId = undefined;
+          try {
+            const result = await runIndependentMp4({
+              layout: plan, directory: jobDirectory, outputPath: silentVideoPath,
+              cacheRoot: path.dirname(this.visualIntermediate.checkpointDirectory),
+              profile: { width: settings.width, height: settings.height, fps: settings.fps, quality },
+              adapter: {
+                encodeIndependentMp4Segment: adapter.encodeIndependentMp4Segment.bind(adapter),
+                inspectIndependentMp4: adapter.inspectIndependentMp4.bind(adapter),
+                joinIndependentMp4Segments: adapter.joinIndependentMp4Segments.bind(adapter),
+              },
+              fs: this.fileSystem, signal, render: renderAttempt,
+              verifyRoute: () => Boolean(this.visualIntermediate?.active) && rendererPath === this.renderer.visualCacheIdentity,
+            });
+            segmented = { ...result.renderResult, encodedSegmentsReused: result.encodedSegmentsReused,
+              encodedFramesReused: result.encodedFramesReused };
+            record.diagnostics = [...(record.diagnostics ?? []), `独立 MP4 画轨：复用 ${result.encodedSegmentsReused} 段 / ${result.encodedFramesReused} 帧。`];
+            mark('independentSegmentsMs');
+          } catch {
+            this.throwIfCancelled(active);
+            await assertOutputTargetUnchanged();
+            this.throwIfCancelled(active);
+            record.completedFrames = 0;
+            rgbaAttemptId = ordinaryAttempt;
+            visualReuse = createVisualReuse();
+            checkpoint = await openCheckpoint();
+            renderPathStable = true;
+            record.deliveryWarnings = [...(record.deliveryWarnings ?? []), '独立片段输出不可用，已用同一冻结工程按原方式导出。'];
+          }
+        }
+      }
+      if (!restoredVideo && !segmented && (useRawVideo || (exportScope && !gif && adapter.encodePngStream))) {
+        const inlet = new PassThrough({ highWaterMark: 64 * 1024 });
+        pipe = inlet;
+        inlet.on('error', () => {});
+        const encodeRequest = {
+          outputPath: silentVideoPath, fps: settings.fps, frameCount: record.totalFrames,
+          quality, videoBitrateKbps,
+        };
+        const encoding = useRawVideo
+          ? adapter.encodeRawVideoStream!({ ...encodeRequest, width: settings.width, height: settings.height,
+              ...(h264Encoder ? { h264Encoder } : {}) }, inlet, active.controller.signal)
+          : adapter.encodePngStream!({ ...encodeRequest, ...(webmAlpha ? { webmAlpha: true } : {}) }, inlet, active.controller.signal);
+        pipeCompletion = encoding.catch(error => {
+          pipeError = error;
+          inlet.destroy(error instanceof Error ? error : new Error(String(error)));
+        });
+      }
+
+
       let render: FrameExportMetrics;
       let silentHardwareProbe: VideoProbeResult | undefined;
-      if (restoredVideo) {
+      if (segmented) {
+        render = segmented;
+      } else if (restoredVideo) {
         const memory = process.memoryUsage();
         render = { reusedEncodedVideo: true, peakPendingWrites: 0, totalBytes: 0, elapsedMs: 0, memory: {
           heapUsedStart: memory.heapUsed, heapUsedPeak: memory.heapUsed, heapUsedEnd: memory.heapUsed,
@@ -1626,12 +1685,12 @@ export class ExportService {
       }
       // No remaining branch can restart capture. A short observation can
       // now lease the same renderer while the independent media work settles.
-      const encodedToRetain = getEncodedCheckpoint();
+      const encodedToRetain = segmented ? undefined : getEncodedCheckpoint();
       if (rendererPrepared) this.renderer.releaseJob?.(active.jobId);
       rendererPrepared = false;
       active.frameRendererReleased = true;
       this.notifyRendererAvailable();
-      if (!restoredVideo && !pipe) {
+      if (!restoredVideo && !segmented && !pipe) {
         await adapter.encodePngSequence(
           { framesDirectory: jobDirectory, outputPath: silentVideoPath, fps: settings.fps,
             ...(gif ? { gifLoop: gif.loop } : {}),
@@ -1642,7 +1701,7 @@ export class ExportService {
       }
       this.throwIfCancelled(active);
 
-      if (!restoredVideo) {
+      if (!restoredVideo && !segmented) {
         mark(pipe ? 'encoderTailMs' : 'encodeMs');
         if (this.visualIntermediate?.active) await encodedToRetain?.retain(silentVideoPath, signal);
         this.throwIfCancelled(active);
@@ -1959,7 +2018,8 @@ export class ExportService {
       visualReuse?: ReturnType<typeof prepareFrozenVisualReuse>;
       checkpoint?: () => ExportFrameCheckpoint | undefined;
       trace?: boolean;
-      write: (fileName: string, bytes: Uint8Array) => Promise<void> },
+      skipFrame?: (frameIndex: number) => Promise<boolean>;
+      write: (fileName: string, bytes: Uint8Array, frameIndex: number) => Promise<void> },
     formalVideoSupply?: ExportVideoFrameSupply,
   ): Promise<FrameExportMetrics> {
     const activeVideoSupply = schedule?.videoSupply ?? formalVideoSupply;
@@ -2028,7 +2088,7 @@ export class ExportService {
     try {
       // A cache-only job must still write every frame and publish normally,
       // but it does not need to send the frozen snapshot and media to Chromium.
-      if (!rendererLoaded && ((!schedule?.visualReuse && !schedule?.checkpoint?.()) || activeVideoSupply)) await ensureRendererLoaded();
+      if (!rendererLoaded && ((!schedule?.skipFrame && !schedule?.visualReuse && !schedule?.checkpoint?.()) || activeVideoSupply)) await ensureRendererLoaded();
 
       const frames = schedule?.frames ?? (project
         ? iterateFormalProjectFrameSchedule(project, config.fps)
@@ -2037,6 +2097,11 @@ export class ExportService {
         await waitForWriteSlot();
         record.phase = 'rendering';
         frameUpdate();
+        if (schedule?.skipFrame && await schedule.skipFrame(frame.frameIndex)) {
+          record.completedFrames++;
+          frameUpdate(record.completedFrames === 1 || record.completedFrames === record.totalFrames);
+          continue;
+        }
         const videoUpdate: Pick<ExportRenderFrameRequest, 'videoFrames' | 'videoFrameCacheTouches'> = {};
         if (project && activeVideoSupply) {
           const turn = schedule?.beforeCapture?.();
@@ -2158,7 +2223,7 @@ export class ExportService {
         }
 
         totalBytes += frameBytes.byteLength;
-        const sinkWrite = schedule ? schedule.write(frame.fileName, frameBytes)
+        const sinkWrite = schedule ? schedule.write(frame.fileName, frameBytes, frame.frameIndex)
           : this.fileSystem.writeFrame(jobDirectory, frame.fileName, frameBytes);
         // Wait for both even on encoder failure so the accepted journal
         // finishes before any software fallback or subsequent export opens it.

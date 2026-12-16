@@ -6,7 +6,7 @@ import { MAX_RAW_EXPORT_FRAME_BYTES } from '../../shared/export-types';
 import { encodeRgbaPng } from './sprite-sheet-atlas';
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { access, mkdtemp, readdir, rename, rm, stat } from 'node:fs/promises';
+import { access, mkdtemp, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -1512,8 +1512,86 @@ export class FFmpegAdapter {
     return this.encodeVideoStream(request, input, signal);
   }
 
+  async encodeIndependentMp4Segment(request: {
+    outputPath: string; fps: number; frameCount: number; quality?: 'standard' | 'high' | 'compact';
+  }, input: Readable, signal: AbortSignal): Promise<void> {
+    if (![24, 30, 60].includes(request.fps) || request.frameCount < 1 || request.frameCount > request.fps * 2 ||
+        !/^segment-[0-9]{3}\.mp4$/u.test(path.basename(request.outputPath))) {
+      throw new Error('Invalid independent video segment.');
+    }
+    await this.encodeVideoStream({ ...request, independent: true }, input, signal);
+  }
+
+  async inspectIndependentMp4(file: string, expected: {
+    fps: number; width: number; height: number; frameCount: number; keyFrames: readonly number[];
+  }, signal: AbortSignal): Promise<string> {
+    const input = ['-v', 'error', '-protocol_whitelist', 'file', '-enable_drefs', '0', '-f', 'mov'];
+    const stream = await this.runProcess(this.ffprobePath, [...input, '-show_data_hash', 'sha256',
+      '-show_entries', 'stream=codec_type,codec_name,codec_tag_string,profile,level,pix_fmt,width,height,time_base,start_pts,duration_ts,extradata_hash,field_order,color_space,color_transfer,color_primaries,color_range',
+      '-of', 'json', file], { signal });
+    signal.throwIfAborted();
+    if (stream.code !== 0 || stream.stderr.trim()) throw new Error('Cannot inspect independent MP4 track.');
+    const parsed = JSON.parse(stream.stdout) as { streams?: Array<Record<string, string | number>> };
+    const row = parsed.streams?.[0];
+    if (parsed.streams?.length !== 1 || !row || row.codec_type !== 'video' || row.codec_name !== 'h264' ||
+        row.codec_tag_string !== 'avc1' || row.pix_fmt !== 'yuv420p' || row.width !== expected.width ||
+        row.height !== expected.height || row.time_base !== '1/' + expected.fps * 1000 || row.start_pts !== 0 ||
+        row.duration_ts !== expected.frameCount * 1000 || typeof row.extradata_hash !== 'string' ||
+        !/^SHA256:[\da-f]{64}$/iu.test(row.extradata_hash)) {
+      throw new Error('Independent MP4 stream configuration or duration did not match.');
+    }
+    const packetProbe = await this.runProcess(this.ffprobePath, [...input, '-select_streams', 'v:0',
+      '-show_entries', 'packet=pts,dts,duration,flags', '-of', 'csv=p=0', file], { signal });
+    signal.throwIfAborted();
+    const packets = packetProbe.stdout.trim().split(/\r?\n/u);
+    const keys = new Set(expected.keyFrames);
+    if (packetProbe.code !== 0 || packetProbe.stderr.trim() || packets.length !== expected.frameCount ||
+        packets.some((line, index) => {
+          const [pts, dts, duration, flags] = line.split(',');
+          return pts !== String(index * 1000) || dts !== pts || duration !== '1000' ||
+            (keys.has(index) && !flags?.startsWith('K'));
+        })) throw new Error('Independent MP4 packet clock or key boundaries did not match.');
+    if (expected.keyFrames.length === 1) {
+      const first = await this.runProcess(this.ffmpegPath, ['-hide_banner', '-loglevel', 'info', '-xerror',
+        '-protocol_whitelist', 'file', '-enable_drefs', '0', '-f', 'mov', '-i', file,
+        '-map', '0:v:0', '-frames:v', '1', '-an', '-c:v', 'copy', '-bsf:v', 'trace_headers', '-f', 'null', '-'], { signal });
+      signal.throwIfAborted();
+      // A generic key flag is not evidence of an H.264 IDR. Check the
+      // bitstream parser's reports for the first VCL packet (NAL type 5).
+      const packet = first.stderr.slice(first.stderr.indexOf('Packet:'));
+      const vcl = [...packet.matchAll(/\bnal_unit_type\s+[01]+\s*=\s*([1-5])\s*$/gmu)];
+      if (first.code !== 0 || !packet.startsWith('Packet:') || !vcl.length || vcl.some(match => match[1] !== '5')) {
+        throw new Error('Independent video segment did not begin with a verified H.264 IDR.');
+      }
+    }
+    const signature = { ...row };
+    delete signature.duration_ts;
+    return JSON.stringify(Object.entries(signature).sort(([left], [right]) => left.localeCompare(right)));
+  }
+
+  async joinIndependentMp4Segments(request: {
+    directory: string; outputPath: string; names: readonly string[]; fps: number;
+  }, signal: AbortSignal): Promise<void> {
+    if (request.names.length < 2 || request.names.length > 48 ||
+        request.names.some((name, index) => name !== 'segment-' + String(index).padStart(3, '0') + '.mp4')) {
+      throw new Error('Invalid closed segment order.');
+    }
+    const list = path.join(request.directory, 'segments.ffconcat');
+    await writeFile(list, ['ffconcat version 1.0',
+      ...request.names.flatMap((name, index) => index < request.names.length - 1
+        ? [`file '${name}'`, 'duration 2.000000'] : [`file '${name}'`]), ''].join('\n'), { flag: 'wx' });
+    signal.throwIfAborted();
+    await this.assertOverwriteAllowed(request.outputPath, false);
+    const args = ['-v', 'error', '-xerror', '-n', '-protocol_whitelist', 'file', '-f', 'concat', '-safe', '1',
+      '-auto_convert', '0', '-i', list, '-map', '0:v:0', '-an', '-c:v', 'copy',
+      '-video_track_timescale', String(request.fps * 1000), '-movflags', '+faststart', request.outputPath];
+    const result = await this.runProcess(this.ffmpegPath, args, { signal });
+    signal.throwIfAborted();
+    if (result.code !== 0 || result.stderr.trim()) throw new Error('Could not join independent MP4 segments.');
+  }
+
   private async encodeVideoStream(request: {
-    outputPath: string; fps: number; frameCount: number; quality?: 'standard' | 'high' | 'compact'; webmAlpha?: true; h264Encoder?: HardwareH264Encoder; videoBitrateKbps?: number;
+    outputPath: string; fps: number; frameCount: number; quality?: 'standard' | 'high' | 'compact'; webmAlpha?: true; h264Encoder?: HardwareH264Encoder; videoBitrateKbps?: number; independent?: true;
   }, input: Readable, signal?: AbortSignal, rawVideo?: { width: number; height: number }): Promise<void> {
     const outputPath = path.resolve(request.outputPath);
     const extension = path.extname(outputPath).toLowerCase();
@@ -1550,6 +1628,7 @@ export class FFmpegAdapter {
     webmAlpha?: true;
     h264Encoder?: HardwareH264Encoder;
     quality?: 'standard' | 'high' | 'compact';
+    independent?: true;
   }, palettePath?: string): readonly string[] {
     const webm = path.extname(request.outputPath).toLowerCase() === '.webm';
     const input = [
@@ -1596,6 +1675,8 @@ export class FFmpegAdapter {
       ...(request.webmAlpha ? ['-auto-alt-ref', '0'] : []),
       '-r',
       String(request.fps),
+      ...(request.independent ? ['-g', String(request.fps * 2), '-bf', '0',
+        '-x264-params', 'open-gop=0:scenecut=0', '-video_track_timescale', String(request.fps * 1000)] : []),
       ...(webm ? [] : ['-movflags', '+faststart']),
       request.outputPath,
     ];
@@ -1672,7 +1753,9 @@ export class FFmpegAdapter {
         '-c:v',
         'copy',
         '-an',
-        ...(webm ? [] : ['-movflags', '+faststart']),
+        ...(request.independent ? ['-g', String(request.fps * 2), '-bf', '0',
+        '-x264-params', 'open-gop=0:scenecut=0', '-video_track_timescale', String(request.fps * 1000)] : []),
+      ...(webm ? [] : ['-movflags', '+faststart']),
         request.outputPath,
       );
       return args;
@@ -1718,6 +1801,8 @@ export class FFmpegAdapter {
       webm ? 'libopus' : 'aac',
       '-b:a',
       '192k',
+      ...(request.independent ? ['-g', String(request.fps * 2), '-bf', '0',
+        '-x264-params', 'open-gop=0:scenecut=0', '-video_track_timescale', String(request.fps * 1000)] : []),
       ...(webm ? [] : ['-movflags', '+faststart']),
       request.outputPath,
     );

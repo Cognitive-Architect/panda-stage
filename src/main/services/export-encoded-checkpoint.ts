@@ -17,7 +17,7 @@ async function digestFile(file: string, signal: AbortSignal) {
  * user output. Links require local same-volume storage; other volumes simply
  * render/encode normally. No unbounded copy or media staging is introduced. */
 export class EncodedExportCheckpoint {
-  constructor(private readonly directory: string, private readonly identity: string) {}
+  constructor(private readonly directory: string, private readonly identity: string, private readonly byteLimit = limit) {}
 
   async restore(destination: string, signal: AbortSignal): Promise<boolean> {
     const video = path.join(this.directory, 'silent.track');
@@ -37,7 +37,7 @@ export class EncodedExportCheckpoint {
         parsed = JSON.parse(bytes.toString('utf8'));
       } finally { await fd.close(); }
       if (parsed.key !== this.identity || typeof parsed.digest !== 'string' || !validDigest.test(parsed.digest) ||
-          typeof parsed.size !== 'number' || parsed.size <= 0 || parsed.size > limit) return false;
+          typeof parsed.size !== 'number' || parsed.size <= 0 || parsed.size > this.byteLimit) return false;
       const original = await lstat(video);
       if (!original.isFile() || original.isSymbolicLink() || original.size !== parsed.size) return false;
       signal.throwIfAborted();
@@ -65,7 +65,7 @@ export class EncodedExportCheckpoint {
     let ownsMarker = false;
     try {
       const original = await lstat(source);
-      if (!original.isFile() || original.isSymbolicLink() || original.size <= 0 || original.size > limit) return;
+      if (!original.isFile() || original.isSymbolicLink() || original.size <= 0 || original.size > this.byteLimit) return;
       for (const pending of [temporary, pendingMarker]) {
         const old = await lstat(pending).catch(() => undefined);
         if (old?.isFile() && !old.isSymbolicLink() && Date.now() - old.mtimeMs > ttlMs) await unlink(pending);
