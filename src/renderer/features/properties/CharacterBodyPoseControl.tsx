@@ -17,6 +17,12 @@ import { characterBoneDisplayName } from '../characters/characterView';
 import { SetCanvasPropertyPreviewContext, type CanvasPropertyPreview } from './CanvasPropertyPreview';
 import { CharacterBodyPoseGallery } from './CharacterBodyPoseGallery';
 
+const POSE_AXES = [
+  ['transform.offsetX', '水平位移'], ['transform.offsetY', '垂直位移'], ['transform.rotationDeg', '旋转'],
+  ['transform.scaleX', '水平缩放'], ['transform.scaleY', '垂直缩放'],
+] as const;
+type PoseAxis = (typeof POSE_AXES)[number][0];
+
 interface CharacterBodyPoseControlProps {
   snapshot: EditorProjectSnapshot;
   shot: Shot;
@@ -54,6 +60,7 @@ function BodyPoseForm({ snapshot, shot, layer, character, taskActive = true, emb
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [mirrorX, setMirrorX] = useState(false);
+  const [axes, setAxes] = useState<PoseAxis[]>(() => POSE_AXES.map(([id]) => id));
   const [onlySelection, setOnlySelection] = useState(false);
   const [destination, setDestination] = useState<'current' | 'base' | 'key' | 'private'>('current');
   const [actionMode, setActionMode] = useState<'pose' | 'range' | 'bake'>('pose');
@@ -71,7 +78,7 @@ function BodyPoseForm({ snapshot, shot, layer, character, taskActive = true, emb
   const endTime = resolveTimelineFrameTime(actionEndDraft ?? (actionMode === 'pose' ? 1000 : Math.min(shot.durationMs, timeMs + 1000)),
     shot.durationMs);
   const placement: CharacterBodyPosePlacement = {
-    mirrorX,
+    mirrorX, properties: axes,
     ...(onlySelection ? {
       partIds: selectedItems?.kind === 'part' ? selectedItems.ids : selectedParts,
       boneIds: selectedItems?.kind === 'bone' ? selectedItems.ids : selectedBones,
@@ -80,7 +87,7 @@ function BodyPoseForm({ snapshot, shot, layer, character, taskActive = true, emb
       eventId: privateEvent.id, expectedActionId: privateEvent.actionId,
     } } : {}),
   };
-  const canPreview = scope ? Boolean(setCanvasDraft) : Boolean(onDraft);
+  const canPreview = axes.length > 0 && (scope ? Boolean(setCanvasDraft) : Boolean(onDraft));
   const assemblingArm = Boolean(useCharacterArmTool({ ...address, projectInstanceId: instance }).assembly);
   const pose = character.bodyPoses?.find(({ id }) => id === activePoseId) ?? character.bodyPoses?.[0];
   const protectedParts = characterFaceAndMouthPartIds(character);
@@ -118,7 +125,7 @@ function BodyPoseForm({ snapshot, shot, layer, character, taskActive = true, emb
       draftActive.current = false;
     };
   }, [assemblingArm, characterMotionAutoKey, currentLayerId, instance, layer.id, onDraft, scope, selectedItems, setCanvasDraft,
-    shot.id, snapshot.revision, timeMs, taskActive, mirrorX, onlySelection, destination, selectedEventId, selectedParts, selectedBones]);
+    shot.id, snapshot.revision, timeMs, taskActive, mirrorX, axes, onlySelection, destination, selectedEventId, selectedParts, selectedBones]);
 
   function cancelPreview(): void {
     const prior = ownedCanvasDraft.current;
@@ -253,6 +260,14 @@ function BodyPoseForm({ snapshot, shot, layer, character, taskActive = true, emb
         </select></label>
         <label><input type="checkbox" checked={mirrorX} onChange={event => setMirrorX(event.currentTarget.checked)} />左右镜像</label>
         <label><input type="checkbox" checked={onlySelection} onChange={event => setOnlySelection(event.currentTarget.checked)} />仅当前选区</label>
+        <fieldset><legend>要写入的变换轴</legend>
+          {POSE_AXES.map(([id, title]) => <label key={id}>
+            <input type="checkbox" disabled={layer.locked} checked={axes.includes(id)} onChange={event => {
+              const checked = event.currentTarget.checked;
+              setAxes(values => checked ? [...values, id] : values.filter(value => value !== id));
+            }} />{title}
+          </label>)}
+        </fieldset>
         <Button variant="secondary" disabled={!canPreview || layer.locked} onClick={() => previewPose(pose)}>预览</Button>
       </details>
       <div className="animation-curve-fields">
@@ -303,7 +318,7 @@ function BodyPoseForm({ snapshot, shot, layer, character, taskActive = true, emb
             onChange={event => setActionEndDraft(event.currentTarget.valueAsNumber || 0)} /></label>
         <label>动作名称 <input value={actionName} maxLength={64} onChange={event => setActionName(event.currentTarget.value)} /></label>
         <Button disabled={layer.locked || !taskActive || !actionName.trim() ||
-          (actionMode === 'pose' ? !pose || endTime === 0 : endTime <= timeMs || captureParts.length + captureBones.length === 0)}
+          (actionMode === 'pose' ? !pose || endTime === 0 || !axes.length : endTime <= timeMs || captureParts.length + captureBones.length === 0)}
           onClick={saveAction}>另存动作</Button>
       </div>
     </details>}

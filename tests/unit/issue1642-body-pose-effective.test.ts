@@ -71,6 +71,18 @@ describe('#1642 Body Pose effective Part and Bone application', () => {
     const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(result)));
     expect(layerOf(reopened, f.layerId).layer.characterBonePose?.find(bone => bone.boneId === right)?.values)
       .toMatchObject({ offsetX: -10, offsetY: 20 });
+    const priorRight = planCharacterBodyPose(copy, address, poseId, placement).project;
+    const selective = planCharacterBodyPose(priorRight, address, poseId, { ...placement, properties: [P.x] }).project;
+    const actionSelective = saveCharacterBodyPoseAsAction(saved, address, {
+      kind: 'pose', poseId, durationMs: 1000, placement: { mirrorX: true, boneIds: [left], properties: [P.x] },
+    }, 'Only horizontal');
+    const latest = adaptiveCharacterOf(actionSelective, f.characterId).actions?.at(-1);
+    expect(latest && 'kind' in latest && latest.boneTracks?.map(track => track.property)).toEqual([P.x]);
+    expect(adaptiveCharacterOf(selective, f.characterId).actions).toEqual(adaptiveCharacterOf(priorRight, f.characterId).actions);
+    const rightAuthored = new CharacterBoneService().applyBonePose(saved, { ...address, boneId: right }, { [P.x]: 0, [P.y]: 35, [P.angle]: 8 });
+    const rightOnlyX = planCharacterBodyPose(rightAuthored, address, poseId, { mirrorX: true, boneIds: [left], properties: [P.x] }).project;
+    expect(layerOf(rightOnlyX, f.layerId).layer.characterBonePose?.find(bone => bone.boneId === right)?.values)
+      .toMatchObject({ offsetX: -10, offsetY: 35, rotationDeg: 8 });
     expect(() => planCharacterBodyPose(copy, address, poseId, { ...placement, privateAction: { eventId, expectedActionId: actionId } }))
       .toThrow(/已变化/);
   });

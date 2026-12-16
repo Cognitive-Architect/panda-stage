@@ -12,7 +12,7 @@ export function planDesktopBodyPose(project: Project, command: PosePlan) {
     shotId: command.shotId, layerId: command.layerId, timeMs: command.timeMs,
     autoKey: command.editMode === 'keyframe',
   }, command.poseId, { mirrorX: command.mirrorX, partIds: command.partIds, boneIds: command.boneIds,
-    partMap: command.partMap, boneMap: command.boneMap, privateAction: command.privateAction });
+    partMap: command.partMap, boneMap: command.boneMap, properties: command.properties, privateAction: command.privateAction });
 }
 
 export function applyDesktopBodyPose(project: Project, command: PoseEdit) {

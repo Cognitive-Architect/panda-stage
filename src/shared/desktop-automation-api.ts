@@ -507,6 +507,7 @@ const BodyPoseShape = { ...GuardedScene, layerId: z.uuid(), timeMs: TimeMsSchema
 const BodyPoseTargetIds = z.array(z.uuid()).max(100).optional();
 const BodyPosePlacementFields = {
   mirrorX: z.boolean().optional(), partIds: BodyPoseTargetIds, boneIds: BodyPoseTargetIds,
+  properties: z.array(TransformAnimationPropertySchema).min(1).max(5).refine(rows => new Set(rows).size === rows.length).optional(),
   partMap: z.record(z.uuid(), z.uuid()).optional(), boneMap: z.record(z.uuid(), z.uuid()).optional(),
 };
 const BodyPosePlacementShape = { ...BodyPoseShape, poseId: z.uuid(),

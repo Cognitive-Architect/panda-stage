@@ -70,11 +70,18 @@ interface BodyPoseAddress {
 
 export interface CharacterBodyPosePlacement {
   readonly mirrorX?: boolean;
+  readonly properties?: readonly (keyof PartPoseProperties)[];
   readonly partIds?: readonly string[];
   readonly boneIds?: readonly string[];
   readonly partMap?: Readonly<Record<string, string>>;
   readonly boneMap?: Readonly<Record<string, string>>;
   readonly privateAction?: { readonly eventId: string; readonly expectedActionId: string };
+}
+
+function selectedPoseProperties(values: PartPoseProperties, placement: CharacterBodyPosePlacement): PartPoseProperties {
+  if (!placement.properties) return values;
+  const included = new Set<string>(placement.properties);
+  return Object.fromEntries(Object.entries(values).filter(([key]) => included.has(key)));
 }
 
 function projectedBodyPose(character: ReturnType<typeof resolveBodyPoseTarget>['character'],
@@ -243,11 +250,12 @@ export function planCharacterBodyPose(project: Project, address: BodyPoseAddress
     resolve(project);
     for (const part of pose.parts) {
       if (!availableParts.has(part.partId)) { missingPartIds.push(part.partId); continue; }
-      next = writeCharacterActionInstanceValues(next, resolve(next), part.partId,
-        resolveBodyPosePartProperties(part, clip));
+      const values = selectedPoseProperties(resolveBodyPosePartProperties(part, clip), placement);
+      if (Object.keys(values).length) next = writeCharacterActionInstanceValues(next, resolve(next), part.partId, values);
     }
     for (const { boneId, pose: bone } of pose.bones ?? []) {
-      next = writeCharacterActionInstanceValues(next, resolve(next), { boneId }, characterBonePoseTrackValues(bone));
+      const values = selectedPoseProperties(characterBonePoseTrackValues(bone), placement);
+      if (Object.keys(values).length) next = writeCharacterActionInstanceValues(next, resolve(next), { boneId }, values);
     }
     return { project: next, missingPartIds, missingBoneIds, actionPartIds, unrepresentablePartIds, targetPartIds, targetBoneIds };
   }
@@ -263,7 +271,8 @@ export function planCharacterBodyPose(project: Project, address: BodyPoseAddress
     }
     // A pose edit cannot pick an implicit owner among overlapping source tracks.
     if (layered?.mixedPartValues?.some(value =>
-      value.target.kind === 'character-part' && value.target.partId === partId && value.property.startsWith('transform.'))) {
+      value.target.kind === 'character-part' && value.target.partId === partId && value.property.startsWith('transform.') &&
+      (!placement.properties || placement.properties.some(key => key === value.property)))) {
       actionPartIds.push(partId);
       continue;
     }
@@ -294,6 +303,8 @@ export function planCharacterBodyPose(project: Project, address: BodyPoseAddress
       }
       if (writable) writable = stabilizePartPose(writable, characterMotionValues(project, input), keyed);
     }
+    if (writable) writable = selectedPoseProperties(writable, placement);
+    if (writable && !Object.keys(writable).length) continue;
     if (!writable || (!keyed && !isLegalPartBase(writable, characterMotionValues(project, input)))) {
       unrepresentablePartIds.push(partId);
       continue;
@@ -302,7 +313,7 @@ export function planCharacterBodyPose(project: Project, address: BodyPoseAddress
       track.partId === partId && track.property !== 'appearance.opacity' && track.property !== 'appearance.visible') : [];
     if (coveredProperties.some(({ property }) => Object.hasOwn(writable, property))) actionPartIds.push(partId);
     for (const { property } of coveredProperties) delete writable[property as keyof PartPoseProperties];
-    next = service.apply(next, input, writable);
+    if (Object.keys(writable).length) next = service.apply(next, input, writable);
   }
   const boneService = new CharacterBoneService();
   for (const entry of pose.bones ?? []) {
@@ -319,8 +330,9 @@ export function planCharacterBodyPose(project: Project, address: BodyPoseAddress
       scaleX: entry.pose.scaleX / complement['transform.scaleX'],
       scaleY: entry.pose.scaleY / complement['transform.scaleY'],
     };
-    next = boneService.applyBonePose(next, input,
-      stabilizePartPose(characterBonePoseTrackValues(writable), characterBonePoseValues(project, input), false));
+    const values = selectedPoseProperties(
+      stabilizePartPose(characterBonePoseTrackValues(writable), characterBonePoseValues(project, input), false), placement);
+    if (Object.keys(values).length) next = boneService.applyBonePose(next, input, values);
   }
   return { project: next, missingPartIds, missingBoneIds, actionPartIds, unrepresentablePartIds, targetPartIds, targetBoneIds };
 }
@@ -347,12 +359,12 @@ export function saveCharacterBodyPoseAsAction(project: Project, address: BodyPos
     const keys = (value: number) => [0, input.durationMs].map(timeMs => ({ timeMs, value, interpolationToNext: 'linear' as const }));
     const clip = pose.parts.length ? createCharacterPartAnimationClip(project, shot.id, layer.id) : undefined;
     for (const part of pose.parts) if (availableParts.has(part.partId)) {
-      for (const [property, value] of Object.entries(resolveBodyPosePartProperties(part, clip))) {
+      for (const [property, value] of Object.entries(selectedPoseProperties(resolveBodyPosePartProperties(part, clip), input.placement ?? {}))) {
         tracks.push({ partId: part.partId, property: TransformAnimationPropertySchema.parse(property), keys: keys(value) });
       }
     }
     for (const entry of pose.bones ?? []) {
-      for (const [property, value] of Object.entries(characterBonePoseTrackValues(entry.pose))) {
+      for (const [property, value] of Object.entries(selectedPoseProperties(characterBonePoseTrackValues(entry.pose), input.placement ?? {}))) {
         boneTracks.push({ boneId: entry.boneId, property: TransformAnimationPropertySchema.parse(property), keys: keys(value) });
       }
     }
