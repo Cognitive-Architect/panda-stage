@@ -3320,6 +3320,19 @@ export function CanvasStage({
                                 onSelectRegion: selectionStore.setSelectedStructuredNodeSelection,
                                 onSelectVertex: selectionStore.setSelectedFlaShapeVertex,
                                 onMoveVertex: handleMoveFlaShapeVertex,
+                                showShapeTweenGuides: flaShapeTweenHintEditActive && !selectedFlaGraphicTarget.partOccurrence,
+                                shapeTweenGuideRevision: snapshot?.revision,
+                                onMoveShapeTweenTrajectory: (tweenId: string, startRevision: number, trajectory: import('../../../domain/models/flaShapeTween').FlaShapeTweenTrajectory) => {
+                                  if (!flaShapeTweenHintEditActive || editorProjectStore.getSnapshot()?.revision !== startRevision) return false;
+                                  try {
+                                    layerStore.updateFlaGraphicShapeTween({ layerId: layer.id, tweenId, trajectory });
+                                    setInteractionStatus('形状补间轨迹已更新。');
+                                    return true;
+                                  } catch (error) {
+                                    setInteractionStatus(error instanceof Error ? error.message : '未能更新形状补间轨迹。');
+                                    return false;
+                                  }
+                                },
                                 shapeTweenHintEdit: flaShapeTweenHintAuthoring,
                                 shapeTweenHintDraft: flaShapeTweenHintDraft,
                                 shapeTweenHintGestureIdentity: flaShapeTweenHintGestureKey,

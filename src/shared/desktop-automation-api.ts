@@ -22,7 +22,7 @@ import { DesktopSeriesCommandSchema } from './desktop-automation-series-api';
 import { ExportObservationRegionSchema, ObservationOutputSchema, ObservationSamplesSchema } from './desktop-frame-observation';
 import { makeDesktopRehearsalSchema, RehearsalDraftSchema } from './desktop-automation-rehearsal-api';
 import { ActionRecipeStepSchema } from '../domain/models/actionRecipe';
-import { FlaShapeTweenEasingSchema, FlaShapeTweenHintLocationSchema } from '../domain/models/flaShapeTween';
+import { FlaShapeTweenEasingSchema, FlaShapeTweenHintLocationSchema, FlaShapeTweenTrajectorySchema } from '../domain/models/flaShapeTween';
 import { FlaGraphicTransformEasingSchema } from '../domain/models/flaGraphicTimelineSchema';
 import { FlaGraphicTextValueSchema } from '../domain/models/flaGraphicInstanceText';
 import { LayerCoverageMaskTargetsSchema } from '../domain/models/layerCoverageMask';
@@ -154,11 +154,14 @@ const GraphicShapeTweenEditSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('tween.create'), scope: z.literal('definition'), regionRef: GraphicShapeRegion.regionRef,
     startTimeMs: TimeMsSchema, durationMs: TimeMsSchema.positive(), easing: FlaShapeTweenEasingSchema.optional() }),
   z.strictObject({ kind: z.literal('tween.update'), scope: z.literal('definition'), tweenId: GraphicShapeTweenId,
-    startTimeMs: TimeMsSchema.optional(), endTimeMs: TimeMsSchema.optional(), easing: FlaShapeTweenEasingSchema.optional() })
-    .refine(edit => edit.startTimeMs !== undefined || edit.endTimeMs !== undefined || edit.easing !== undefined, 'Provide a tween timing or easing change.'),
+    startTimeMs: TimeMsSchema.optional(), endTimeMs: TimeMsSchema.optional(), easing: FlaShapeTweenEasingSchema.optional(), trajectory: FlaShapeTweenTrajectorySchema.nullable().optional() })
+    .refine(edit => edit.startTimeMs !== undefined || edit.endTimeMs !== undefined || edit.easing !== undefined || edit.trajectory !== undefined, 'Provide a tween timing, easing or trajectory change.'),
   z.strictObject({ kind: z.literal('tween.remove'), scope: z.literal('definition'), tweenId: GraphicShapeTweenId }),
   z.strictObject({ kind: z.literal('tween.hint.add'), scope: z.literal('definition'), tweenId: GraphicShapeTweenId,
     from: FlaShapeTweenHintLocationSchema, to: FlaShapeTweenHintLocationSchema }),
+  z.strictObject({ kind: z.literal('tween.hint.move'), scope: z.literal('definition'), tweenId: GraphicShapeTweenId,
+    hintId: GraphicShapeTweenId, from: FlaShapeTweenHintLocationSchema.optional(), to: FlaShapeTweenHintLocationSchema.optional() })
+    .refine(value => value.from !== undefined || value.to !== undefined, 'Choose an endpoint to move.'),
   z.strictObject({ kind: z.literal('tween.hint.remove'), scope: z.literal('definition'), tweenId: GraphicShapeTweenId, hintId: GraphicShapeTweenId }),
 ]);
 const GraphicNodeSourceSchema = z.discriminatedUnion('kind', [
@@ -229,7 +232,7 @@ const QueryTargetSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('asset-references'), assetId: z.uuid(), ...QueryPage }),
   z.strictObject({ kind: z.literal('graphics'), ...QueryPage }),
   z.strictObject({ kind: z.literal('graphic-shape-state'), shotId: z.uuid(), layerId: z.uuid(), animationId: z.uuid(),
-    ...GraphicNodeTargetShape, scope: GraphicShapeScope, fromSource: z.boolean().optional(), ...QueryPage }),
+    ...GraphicNodeTargetShape, scope: GraphicShapeScope, fromSource: z.boolean().optional(), tweenId: GraphicShapeTweenId.optional(), sampleTimeMs: TimeMsSchema.optional(), ...QueryPage }),
   z.strictObject({ kind: z.literal('graphic-node-state'), shotId: z.uuid(), layerId: z.uuid(), animationId: z.uuid(),
     ...GraphicNodeTargetShape, keyOffset: TimeMsSchema.optional(), keyLimit: z.number().int().min(1).max(100).optional() }),
   z.strictObject({ kind: z.literal('graphic-nodes'), animationId: z.uuid(), frameOrdinal: TimeMsSchema,

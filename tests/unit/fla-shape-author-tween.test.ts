@@ -1,3 +1,4 @@
+import { applyDesktopGraphicShape, readDesktopGraphicShape } from '../../src/renderer/shell/desktopAutomationGraphicShape';
 import { randomUUID } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import {
@@ -1271,4 +1272,61 @@ describe('native author Shape Tween (#1457 F02)', () => {
     expect(hole.length).toBeGreaterThan(0);
     expect(hole.every((point) => pointInRing(point, outer) !== 0)).toBe(true);
   });
+});
+
+it('prioritizes an explicit whole-contour hint over the default area match, then fills remaining pairs', () => {
+  const square = (x: number, width: number) => closedPolygon([
+    { x, y: 0 }, { x: x + width, y: 0 }, { x: x + width, y: width }, { x, y: width },
+  ]);
+  const from = { contours: [square(0, 12), square(40, 6)] };
+  const to = { contours: [square(20, 6), square(80, 12)] };
+  const ordinary = prepareShapeMorphPair(from, to, { allowMultipleContours: true });
+  const hinted = prepareShapeMorphPair(from, to, { allowMultipleContours: true,
+    hints: [{ from: { contourIndex: 0, segmentIndex: 0, t: 0 }, to: { contourIndex: 0, segmentIndex: 0, t: 0 } }],
+  });
+  if (!ordinary.ok || !hinted.ok) throw new Error('Expected both contour pairings.');
+  expect(ordinary.pair.to[0]!.start.x).toBeGreaterThanOrEqual(80);
+  expect(hinted.pair.to[0]!.start.x).toBe(20);
+  expect(hinted.pair.to[1]!.start.x).toBeGreaterThanOrEqual(80);
+});
+
+it('commits a trajectory that moves true in-between geometry and preserves both endpoints through reopen', () => {
+  const fixture = buildTweenProject();
+  const { project, tweenId } = withAuthoredSecondPose(fixture);
+  const editor = new EditorProjectStore();
+  editor.open('tween-trajectory.pandastage', project);
+  const service = new LayerService();
+  const changed = editor.editProject(current => service.updateFlaGraphicShapeTween(current, {
+    shotId: fixture.shotId, layerId: fixture.layerId, tweenId, trajectory: { first: { x: 0, y: 40 }, second: { x: 0, y: 40 } },
+  }), 'Drag trajectory handle');
+  expect(evaluateRegion(changed, 0)).toEqual(evaluateRegion(project, 0));
+  expect(evaluateRegion(changed, 1_000)).toEqual(evaluateRegion(project, 1_000));
+  expect(evaluateRegion(changed, 500)!.bounds.y).toBeCloseTo(evaluateRegion(project, 500)!.bounds.y + 30);
+  const reloaded = ProjectSchema.parse(JSON.parse(JSON.stringify(changed)));
+  expect(evaluateRegion(reloaded, 500)).toEqual(evaluateRegion(changed, 500));
+  expect(editor.undo()).toBe(true);
+  expect(evaluateRegion(editor.getSnapshot()!.project, 500)).toEqual(evaluateRegion(project, 500));
+  expect(editor.redo()).toBe(true);
+  expect(evaluateRegion(editor.getSnapshot()!.project, 500)).toEqual(evaluateRegion(changed, 500));
+});
+
+it('reports exact tween endpoints, moves a stable hint, and samples its new halfway pose through Animator', () => {
+  const fixture = buildTweenProject();
+  const authored = withAuthoredSecondPose(fixture);
+  const address = { shotId: fixture.shotId, layerId: fixture.layerId, animationId: GRAPHIC_ID, frameOrdinal: 0, nodePath: [...SHAPE_PATH] };
+  const tweenId = authored.tweenId, first = { contourIndex: 0, segmentIndex: 0, t: 0 };
+  const added = new LayerService().addFlaGraphicShapeTweenHint(authored.project, {
+    ...address, tweenId, from: first, to: first,
+  });
+  const query = { ...address, kind: 'graphic-shape-state' as const, scope: 'definition' as const, tweenId, sampleTimeMs: 500 };
+  const before = readDesktopGraphicShape(added, query);
+  const hintId = before.tweens[0]!.hints[0]!.hintId;
+  expect(before.tweens[0]!.endpoints.from.anchors.length).toBeGreaterThan(2);
+  const edited = applyDesktopGraphicShape(added, { ...address, name: 'graphic.shape.edit', expectedRevision: 0,
+    session: { sessionId: GRAPHIC_ID, projectId: added.id, instanceId: 1 },
+    edit: { kind: 'tween.hint.move', scope: 'definition', tweenId, hintId, to: { ...first, segmentIndex: 1 } },
+  }).project;
+  const after = readDesktopGraphicShape(edited, query);
+  expect(after.tweens[0]!.hints).toMatchObject([{ hintId, to: { segmentIndex: 1 } }]);
+  expect(after.tweens[0]!.sample).not.toEqual(before.tweens[0]!.sample);
 });

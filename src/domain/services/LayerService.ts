@@ -134,6 +134,9 @@ import {
   flaShapeTweenTargetKey,
   prepareFlaShapeTweenTrack,
   resolveFlaShapeTweenPoseEdit,
+  retainValidFlaShapeTweenHints,
+  FlaShapeTweenTrajectorySchema,
+  type FlaShapeTweenTrajectory,
   stableFlaShapeTweenHintId,
   toFlaShapeTweenHintLocation,
   withFlaShapeTweenHintLocations,
@@ -1997,7 +2000,7 @@ export class LayerService {
       const from = input.mutator(track.from);
       const to = input.mutator(track.to);
       if (!from || !to) return noChange();
-      return { ...track, from, to };
+      return retainValidFlaShapeTweenHints({ ...track, from, to });
     }
     const internalTimeMs =
       input.internalTimeMs ??
@@ -2014,7 +2017,7 @@ export class LayerService {
     }
     const updatedPose = input.mutator(track[pose]);
     if (!updatedPose) return noChange();
-    return { ...track, [pose]: updatedPose };
+    return retainValidFlaShapeTweenHints({ ...track, [pose]: updatedPose });
   }
 
   private resolveShapeTweenForShapeNode(
@@ -2312,6 +2315,7 @@ export class LayerService {
       readonly startTimeMs?: number;
       readonly endTimeMs?: number;
       readonly easing?: FlaShapeTweenEasing;
+      readonly trajectory?: FlaShapeTweenTrajectory | null;
     },
   ): Project {
     const context = this.resolveEditableFlaGraphicContext(
@@ -2337,7 +2341,7 @@ export class LayerService {
       );
     }
     if (!input.pose && !input.region && input.startTimeMs === undefined &&
-        input.endTimeMs === undefined && input.easing === undefined) {
+        input.endTimeMs === undefined && input.easing === undefined && input.trajectory === undefined) {
       return project;
     }
     let nextTrack: FlaShapeTweenTrack = { ...track };
@@ -2353,9 +2357,8 @@ export class LayerService {
       this.assertFlaShapeTweenGeometrySupported(
         nextRegion,
         input.pose === 'from' ? track.to : track.from,
-        track.hints,
       );
-      nextTrack = { ...nextTrack, [input.pose]: nextRegion };
+      nextTrack = retainValidFlaShapeTweenHints({ ...nextTrack, [input.pose]: nextRegion });
     }
     const startTimeMs =
       input.startTimeMs !== undefined
@@ -2377,6 +2380,8 @@ export class LayerService {
       endTimeMs,
       ...(input.easing !== undefined ? { easing: input.easing } : {}),
     };
+    if (input.trajectory === null) delete nextTrack.trajectory;
+    else if (input.trajectory !== undefined) nextTrack.trajectory = FlaShapeTweenTrajectorySchema.parse(input.trajectory);
     const next = this.commitFlaGraphicShapeTweenTrack(
       project,
       context.animationIndex,

@@ -600,6 +600,7 @@ export class LayerStore {
     readonly startTimeMs?: number;
     readonly endTimeMs?: number;
     readonly easing?: FlaShapeTweenEasing;
+    readonly trajectory?: import('../../domain/models/flaShapeTween').FlaShapeTweenTrajectory | null;
   }): Project {
     return this.editShot((project, shotId) => this.service.updateFlaGraphicShapeTween(project, { shotId, ...input }), '修改形状补间');
   }

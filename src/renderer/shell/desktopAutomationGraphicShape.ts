@@ -1,9 +1,10 @@
-import { decomposeSvgToEditableShapeRegions } from '../../domain/fla-shape-vector';
+import { evaluateFlaShapeTweenTrack, listFlaShapeTweenHintAnchors, resolveFlaShapeTweenTrajectoryGuide } from '../../domain/models/flaShapeTween';
+import { commandsToSvgPathD, decomposeSvgToEditableShapeRegions } from '../../domain/fla-shape-vector';
 import type { PandaStageBridge } from '../../shared/ipc/panda-stage-bridge';
 import { editorProjectStore } from '../stores/EditorProjectStore';
 import { LayerService, type Project } from '../../domain';
 import { flaGraphicInstanceNodePathKey } from '../../domain/models/flaGraphicInstanceOverrides';
-import { isFlaGraphicEditableSubtreeShapeNode } from '../../domain/models/flaGraphicStructure';
+import { isFlaGraphicEditableSubtreeShapeNode, resolveFlaGraphicStructureFrame } from '../../domain/models/flaGraphicStructure';
 import { resolveFlaGraphicTimelineTarget } from '../../domain/models/flaGraphicTimeline';
 import type { DesktopAutomationRendererRequest, DesktopAutomationResult } from '../../shared/desktop-automation-api';
 import { resolveDesktopGraphicNode } from './desktopAutomationGraphicNodeAuthoring';
@@ -15,7 +16,7 @@ type Read = Extract<Extract<Command, { name: 'query' }>['target'], { kind: 'grap
 function shapeAt(project: Project, input: Pick<Read, 'shotId' | 'layerId' | 'animationId' | 'frameOrdinal' | 'nodePath' | 'scope'>) {
   const { layer, definition, node, structure } = resolveDesktopGraphicNode(project, input);
   if (!isFlaGraphicEditableSubtreeShapeNode(node)) throw new Error('This node is not an editable Graphic Shape.');
-  const frame = String(input.frameOrdinal);
+  const frame = String(resolveFlaGraphicStructureFrame(structure, input.frameOrdinal)?.authoredOrdinal ?? input.frameOrdinal);
   const key = flaGraphicInstanceNodePathKey(input.nodePath);
   const shared = definition.flaGraphicSharedShapeOverrides?.[frame]?.[key];
   const geometry = input.scope === 'instance' ? layer.flaGraphicInstanceShapeOverrides?.[frame]?.[key] ?? shared : shared;
@@ -29,8 +30,10 @@ function sourceRegions(node: ReturnType<typeof shapeAt>['node'], svgText: string
   return decomposeSvgToEditableShapeRegions(svgText, { sourceShapeRef: node.sourceRef, baseViewBox: node.fallbackViewBox });
 }
 
-export function readDesktopGraphicShape(project: Project, { offset = 0, limit = 25, search, fromSource, ...input }: Read, svgText?: string) {
+export function readDesktopGraphicShape(project: Project, { offset = 0, limit = 25, search, fromSource, tweenId, sampleTimeMs, ...input }: Read, svgText?: string) {
   const { layer, geometry, tweens, node } = shapeAt(project, input);
+  const visibleTweens = tweenId ? tweens.filter(track => track.tweenId === tweenId) : tweens;
+  if (tweenId && !visibleTweens.length) throw new Error('The selected Shape has no tween with that identity.');
   const source = !geometry && fromSource && svgText ? sourceRegions(node, svgText) : undefined;
   const term = search?.toLowerCase();
   const regions = (geometry?.regions ?? source?.regions)?.filter(region => !term || region.regionRef.toLowerCase().includes(term)) ?? [];
@@ -42,9 +45,20 @@ export function readDesktopGraphicShape(project: Project, { offset = 0, limit = 
       contourCount: region.contours.length, strokeCount: region.strokes.length,
     })),
     offset, total: regions.length, nextOffset: offset + limit < regions.length ? offset + limit : null,
-    totalTweens: tweens.length,
-    tweens: tweens.slice(offset, offset + limit).map(track => ({ tweenId: track.tweenId, regionRef: track.target.regionRef,
-      startTimeMs: track.startTimeMs, endTimeMs: track.endTimeMs, easing: track.easing, hints: track.hints ?? [] })),
+    totalTweens: visibleTweens.length,
+    tweens: visibleTweens.slice(offset, offset + limit).map(track => {
+      const sample = sampleTimeMs !== undefined ? evaluateFlaShapeTweenTrack(track, sampleTimeMs) : undefined;
+      return { tweenId: track.tweenId, regionRef: track.target.regionRef, startTimeMs: track.startTimeMs, endTimeMs: track.endTimeMs,
+        easing: track.easing, hints: track.hints ?? [], invalidatedHintIds: track.invalidatedHintIds ?? [],
+        trajectory: track.trajectory ?? null, guide: resolveFlaShapeTweenTrajectoryGuide(track),
+        endpoints: { from: { bounds: track.from.bounds, anchors: listFlaShapeTweenHintAnchors(track.from).slice(0, 96) },
+          to: { bounds: track.to.bounds, anchors: listFlaShapeTweenHintAnchors(track.to).slice(0, 96) } },
+        ...(sample ? { sample: sample.ok ? { progress: sample.progress, fill: sample.style?.fill,
+          contours: sample.contours.slice(0, 32).map(contour => commandsToSvgPathD(contour.commands.slice(0, 512))),
+          truncated: sample.contours.length > 32 || sample.contours.some(contour => contour.commands.length > 512),
+        } : sample } : {}),
+      };
+    }),
   };
 }
 
@@ -78,6 +92,7 @@ export function applyDesktopGraphicShape(project: Project, command: Write, svgTe
     case 'tween.update': updated = service.updateFlaGraphicShapeTween(project, { ...edit, shotId, layerId }); break;
     case 'tween.remove': updated = service.deleteFlaGraphicShapeTween(project, { ...edit, shotId, layerId }); break;
     case 'tween.hint.add': updated = service.addFlaGraphicShapeTweenHint(project, { ...edit, shotId, layerId }); break;
+    case 'tween.hint.move': updated = service.updateFlaGraphicShapeTweenHint(project, { ...edit, shotId, layerId }); break;
     case 'tween.hint.remove': updated = service.removeFlaGraphicShapeTweenHint(project, { ...edit, shotId, layerId }); break;
   }
   const state = readDesktopGraphicShape(updated, { ...address, kind: 'graphic-shape-state' });

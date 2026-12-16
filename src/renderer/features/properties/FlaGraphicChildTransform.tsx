@@ -660,7 +660,10 @@ export function FlaGraphicChildTransform(): React.JSX.Element | null {
                 >
                   删除补间
                 </button>
-                <span className="fla-subtree-note">拖到补间起点或终点可直接编辑对应姿态</span>
+                {!!shapeTween.invalidatedHintIds?.length && <output data-testid="fla-invalidated-hints">
+                  这些提示点已失效：{shapeTween.invalidatedHintIds.join('、')}。其余提示点保留。
+                </output>}
+                <span className="fla-subtree-note">拖到起点或终点可编辑姿态；提示点模式显示相邻作者帧和可拖动的轨迹控制柄。</span>
                 <div
                   className="fla-shape-vector-row"
                   data-testid="fla-shape-tween-style-row"

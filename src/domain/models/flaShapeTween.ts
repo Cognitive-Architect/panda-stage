@@ -6,6 +6,7 @@ import {
   type FlaEditableShapeRegion,
   type FlaEditableStroke,
   type FlaVectorContour,
+  type FlaVectorPathCommand,
 } from '../fla-shape-vector';
 import {
   interpolateShapeMorphPair,
@@ -86,6 +87,10 @@ export const FlaShapeTweenHintSchema = z
 
 export type FlaShapeTweenHint = z.infer<typeof FlaShapeTweenHintSchema>;
 
+const trajectoryOffset = z.strictObject({ x: z.number().finite().min(-8192).max(8192), y: z.number().finite().min(-8192).max(8192) });
+export const FlaShapeTweenTrajectorySchema = z.strictObject({ first: trajectoryOffset, second: trajectoryOffset });
+export type FlaShapeTweenTrajectory = z.infer<typeof FlaShapeTweenTrajectorySchema>;
+
 const FlaShapeTweenOwnerPathSegmentSchema = z.string().trim().min(1).max(1_000);
 
 /**
@@ -143,6 +148,8 @@ const FlaShapeTweenTrackV1Schema = z
      * an empty array, so unhinted tweens stay byte-identical.
      */
     hints: z.array(FlaShapeTweenHintSchema).max(FLA_SHAPE_TWEEN_MAX_HINTS).optional(),
+    trajectory: FlaShapeTweenTrajectorySchema.optional(),
+    invalidatedHintIds: z.array(z.string().trim().min(1).max(128)).max(FLA_SHAPE_TWEEN_MAX_HINTS).optional(),
   })
   .strict()
   .superRefine((track, context) => {
@@ -662,6 +669,40 @@ export function withFlaShapeTweenHints(
   return { ...track, hints: hints.map((hint) => ({ ...hint })) };
 }
 
+/** Keep usable hint correspondences when an author changes a pose. Never flag unaffected hints. */
+export function retainValidFlaShapeTweenHints(track: FlaShapeTweenTrack): FlaShapeTweenTrack {
+  if (!track.hints?.length || prepareFlaShapeTweenTrack(track).ok) return track;
+  const accepted: FlaShapeTweenHint[] = [], removed: string[] = [];
+  if (!prepareFlaShapeTweenTrack(withFlaShapeTweenHints(track, [])).ok) return track;
+  for (const hint of track.hints) {
+    if (prepareFlaShapeTweenTrack(withFlaShapeTweenHints(track, [...accepted, hint])).ok) accepted.push(hint);
+    else removed.push(hint.hintId);
+  }
+  return { ...withFlaShapeTweenHints(track, accepted), invalidatedHintIds: removed };
+}
+
+type TrajectoryPoint = { x: number; y: number };
+const blendPoint = (a: TrajectoryPoint, b: TrajectoryPoint, t: number): TrajectoryPoint =>
+  ({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t });
+const centre = (region: FlaEditableShapeRegion): TrajectoryPoint =>
+  ({ x: region.bounds.x + region.bounds.width / 2, y: region.bounds.y + region.bounds.height / 2 });
+
+export function resolveFlaShapeTweenTrajectoryGuide(track: FlaShapeTweenTrack) {
+  const start = centre(track.from), end = centre(track.to);
+  const baseFirst = blendPoint(start, end, 1 / 3), baseSecond = blendPoint(start, end, 2 / 3);
+  const offset = (base: TrajectoryPoint, by?: TrajectoryPoint) => ({ x: base.x + (by?.x ?? 0), y: base.y + (by?.y ?? 0) });
+  return { start, end, baseFirst, baseSecond, first: offset(baseFirst, track.trajectory?.first), second: offset(baseSecond, track.trajectory?.second) };
+}
+
+function moveTrajectoryCommand(command: FlaVectorPathCommand, dx: number, dy: number): FlaVectorPathCommand {
+  if (command.type === 'Z') return command;
+  const { x, y } = command;
+  if (command.type === 'C') return { ...command, x: x + dx, y: y + dy,
+    c1x: command.c1x + dx, c1y: command.c1y + dy, c2x: command.c2x + dx, c2y: command.c2y + dy };
+  if (command.type === 'Q') return { ...command, x: x + dx, y: y + dy, cx: command.cx + dx, cy: command.cy + dy };
+  return { ...command, x: x + dx, y: y + dy };
+}
+
 /** Stable, deterministic hint id derived from the authored correspondence. */
 export function stableFlaShapeTweenHintId(
   hint: Pick<FlaShapeTweenHint, 'from' | 'to'>,
@@ -744,12 +785,15 @@ export function evaluateFlaShapeTweenTrack(
   if (!interpolated) {
     return { ok: false, code: 'non-finite', message: 'Shape tween interpolation failed.' };
   }
-  return {
-    ok: true,
-    progress,
-    contours: interpolated.contours,
-    style: interpolateFlaShapeTweenStyle(track.from, track.to, progress),
-  };
+  const style = interpolateFlaShapeTweenStyle(track.from, track.to, progress);
+  if (!track.trajectory) return { ok: true, progress, contours: interpolated.contours, style };
+  const t = progress, inverse = 1 - t;
+  const first = 3 * inverse * inverse * t, second = 3 * inverse * t * t;
+  const dx = first * track.trajectory.first.x + second * track.trajectory.second.x;
+  const dy = first * track.trajectory.first.y + second * track.trajectory.second.y;
+  const offset = (commands: FlaVectorPathCommand[]) => commands.map(command => moveTrajectoryCommand(command, dx, dy));
+  return { ok: true, progress, contours: interpolated.contours.map(contour => ({ ...contour, commands: offset(contour.commands) })),
+    style: style ? { ...style, strokes: style.strokes.map(stroke => ({ ...stroke, commands: offset(stroke.commands) })) } : null };
 }
 
 /** Rebuilds a tween region's geometry while keeping the rendered style/bounds owned by the caller. */

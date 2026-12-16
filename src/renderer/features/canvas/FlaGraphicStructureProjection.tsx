@@ -1,3 +1,6 @@
+import { resolveFlaGraphicOnionFrames } from '../../../domain/models/flaGraphicStructure';
+import { resolveFlaGraphicTimelineTarget } from '../../../domain/models/flaGraphicTimeline';
+import { resolveFlaShapeTweenTrajectoryGuide, type FlaShapeTweenTrajectory } from '../../../domain/models/flaShapeTween';
 import { readCanvasControlColor } from './canvasControlColors';
 import type { FlaInstanceColor } from '../../../shared/fla-instance-color';
 import { layoutFlaStaticText } from '../../../shared/fla-static-text';
@@ -9,6 +12,7 @@ import {
   Group,
   Image as KonvaImage,
   Rect,
+  Path,
   Shape,
   Text,
 } from 'react-konva';
@@ -370,6 +374,9 @@ export interface FlaGraphicStructureProjectionProps {
     readonly nodePath: readonly string[];
   } | null;
   /** Transient one-sided hint selection; never persisted until both sides exist. */
+  readonly showShapeTweenGuides?: boolean;
+  readonly shapeTweenGuideRevision?: number;
+  readonly onMoveShapeTweenTrajectory?: (tweenId: string, startRevision: number, trajectory: FlaShapeTweenTrajectory) => boolean;
   readonly shapeTweenHintDraft?: FlaShapeTweenHintDraft | null;
   /**
    * Stable identity of the current hint-authoring candidate (tween, endpoint,
@@ -615,6 +622,9 @@ export function FlaGraphicStructureProjection({
   vertexEditActive = false,
   selectedVertexTarget = null,
   shapeTweenHintEdit = null,
+  showShapeTweenGuides = false,
+  shapeTweenGuideRevision,
+  onMoveShapeTweenTrajectory,
   shapeTweenHintDraft = null,
   shapeTweenHintGestureIdentity = null,
   onPickShapeTweenHint,
@@ -734,6 +744,16 @@ export function FlaGraphicStructureProjection({
   const renderedCanvas = evaluatedVisual
     ? renderFlaGraphicCanvas(evaluatedVisual, images)
     : null;
+  const onionFrames = showShapeTweenGuides && editMode === 'definition' && definition.structure
+    ? resolveFlaGraphicOnionFrames(definition.structure, exposureFrameOrdinal ?? frame.ordinal)
+    : undefined;
+  const onionCanvases = [onionFrames?.previous, onionFrames?.next].flatMap((ordinal, side) => {
+    if (ordinal === undefined) return [];
+    const full = evaluateFlaGraphicVisual({ definition, frameOrdinal: ordinal, mode: 'definition' });
+    const ghost = full && occurrenceRootPath?.length ? selectFlaGraphicSubtreeVisual(full, occurrenceRootPath) : full;
+    const raster = ghost && renderFlaGraphicCanvas(ghost, images);
+    return raster ? [{ side, ordinal, raster }] : [];
+  });
   const animationFrame = definition.frames.find(
     (candidate) => candidate.ordinal === frame.ordinal,
   ) ?? definition.frames[0];
@@ -1215,6 +1235,43 @@ export function FlaGraphicStructureProjection({
           })()
         : null;
 
+    const trajectoryOwner = showShapeTweenGuides && selected && !layerLocked && baseViewBoxForShape && definition.structure
+      ? resolveFlaGraphicTimelineTarget(definition.structure, frame.ordinal, path) : null;
+    const trajectoryTrack = trajectoryOwner?.trackId && definition.structure?.shapeTweenTracks?.find(track =>
+      track.target.nodeTrackId === trajectoryOwner.trackId && track.target.ownerKind === trajectoryOwner.ownerKind &&
+      (track.target.ownerSymbolDefId ?? null) === trajectoryOwner.ownerSymbolDefId &&
+      (!selectedRegionRef || track.target.regionRef === selectedRegionRef));
+    const trajectoryOverlay = trajectoryTrack && baseViewBoxForShape ? (() => {
+      const { x, y } = baseViewBoxForShape;
+      const guide = resolveFlaShapeTweenTrajectoryGuide(trajectoryTrack);
+      const local = (point: { x: number; y: number }) => `${point.x - x} ${point.y - y}`;
+      return <Group name="fla-shape-tween-trajectory-overlay">
+        {!onionCanvases.length && [trajectoryTrack.from, trajectoryTrack.to].map((pose, index) => <Path key={index}
+          data={pose.contours.map(contour => commandsToSvgPathD(contour.commands)).join(' ')} listening={false}
+          x={-x} y={-y} opacity={0.45} stroke={index === 0 ? '#57b8ff' : '#ffb74d'} strokeWidth={1.5} />)}
+        <Path name="fla-shape-tween-trajectory" listening={false} stroke="#c6f9e5" strokeWidth={1.5} dash={[5, 3]}
+          data={`M ${local(guide.start)} C ${local(guide.first)} ${local(guide.second)} ${local(guide.end)}`} />
+        {(['first', 'second'] as const).map(side => {
+          const control = guide[side], base = side === 'first' ? guide.baseFirst : guide.baseSecond;
+          return <Circle key={side} x={control.x - x} y={control.y - y} radius={5}
+            name={`fla-shape-tween-trajectory-${side}`} fill="#95eed1" stroke="#23485a" strokeWidth={1.5}
+            draggable={onMoveShapeTweenTrajectory !== undefined}
+            onDragStart={event => { event.cancelBubble = true; (event.target as Konva.Circle).setAttr('trajectoryRevision', shapeTweenGuideRevision); }}
+            onDragEnd={event => {
+              event.cancelBubble = true;
+              const point = event.target as Konva.Circle;
+              const revision = point.getAttr('trajectoryRevision');
+              point.setAttr('trajectoryRevision', undefined);
+              const limit = (v: number) => Math.max(-8192, Math.min(8192, v));
+              const next = { ...(trajectoryTrack.trajectory ?? { first: { x: 0, y: 0 }, second: { x: 0, y: 0 } }),
+                [side]: { x: limit(point.x() + x - base.x), y: limit(point.y() + y - base.y) } };
+              if (event.evt.type.endsWith('cancel') || typeof revision !== 'number' || !onMoveShapeTweenTrajectory?.(trajectoryTrack.tweenId, revision, next))
+                point.position({ x: control.x - x, y: control.y - y });
+            }} />;
+        })}
+      </Group>;
+    })() : null;
+
     const shapeTweenHintOverlay =
       hintEditHere && baseViewBoxForShape && content
         ? (() => {
@@ -1478,6 +1535,7 @@ export function FlaGraphicStructureProjection({
         ) : null}
         {vertexEditOverlay}
         {shapeTweenHintOverlay}
+        {trajectoryOverlay}
       </Group>
     );
   };
@@ -1496,6 +1554,8 @@ export function FlaGraphicStructureProjection({
   const roots = evaluatedVisual.layers?.flatMap((layer) => layer.nodes) ?? [];
   return (
     <>
+      {onionCanvases.map(({ raster, side, ordinal }) => <KonvaImage key={ordinal} {...raster.rect} image={raster.canvas}
+        opacity={0.24} listening={false} name={side === 0 ? 'fla-onion-previous-author-frame' : 'fla-onion-next-author-frame'} />)}
       {renderedCanvas ? (
         <KonvaImage
           {...renderedCanvas.rect}
