@@ -115,6 +115,8 @@ export interface EvaluatedLayer {
   effectiveCameraSpace?: 'world' | 'screen';
   /** Transient Animation Core values at the same absolute Shot time. */
   animationValues?: EvaluatedAnimationValue[];
+  /** Unconstrained Bone channels from action mixing, separate from the Clip contract. */
+  actionBoneValues?: readonly EvaluatedAnimationValue[];
   /** Absolute Shot timestamp used for both outer motion and Graphic internal playback. */
   animationTimeMs?: number;
   /** Formal Part source choices at this absolute Shot time, distinct from continuous keys. */
@@ -1350,11 +1352,6 @@ function evaluatePreparedShot(
         })()
       : (animationValues ?? []);
 
-    // The post-parenting IK/foot-lock pass consumes these unconstrained
-    // values. Passing the earlier clip values would erase mixed bone actions.
-    const preConstraintValues = actionMixedBoneValues
-      ? [...(animationValues ?? []).filter(value => value.target.kind !== 'character-bone'), ...boneEvalValues]
-      : animationValues;
     const characterBonePose =
       (clip?.adaptiveBasis || layer.characterBoneBasePose || hasControllerDrivenBone || Boolean(actionMixedBoneValues?.length)) &&
       character?.mode === 'adaptive-parts' &&
@@ -1403,7 +1400,8 @@ function evaluatePreparedShot(
     const pose: EvaluatedLayer = {
       id: layer.id,
       ...(pinWarp ? { pinWarp } : {}),
-      ...(preConstraintValues ? { animationValues: preConstraintValues, animationTimeMs: timeMs } : {}),
+      ...(animationValues ? { animationValues, animationTimeMs: timeMs } : {}),
+      ...(actionMixedBoneValues && layer.endEffectorLocks?.length ? { actionBoneValues: boneEvalValues } : {}),
       ...(characterPartAttachments?.length ? { characterPartAttachments } : {}),
       ...(activeSkinId !== undefined ? { activeSkinId } : {}),
       ...(faceTransform ? { faceTransform } : {}),
@@ -1484,7 +1482,7 @@ function evaluatePreparedShot(
       (prepared.hasLayerWorldSpace || prepared.hasEndEffectorLocks) &&
       prepared.layersById.size === prepared.layers.length
     ? resolvePreparedConstraintGroups(prepared.layersById, timeMs) : undefined;
-  const program = groups && constraintProgram(groups, scopedLayers);
+  const program = !options?.observeActionMix && groups ? constraintProgram(groups, scopedLayers) : undefined;
   let lockedLayers: EvaluatedLayer[];
   if (program?.reusable.length) {
     const byId = new Map<string, EvaluatedLayer>();
@@ -1621,7 +1619,9 @@ function applyEndEffectorLocks(
       );
       const applied = applyCharacterEndEffectorLocksToValues({
         character: candidate.character,
-        values: baseValues,
+        values: baseLayer.actionBoneValues
+          ? [...baseValues.filter(value => value.target.kind !== 'character-bone'), ...baseLayer.actionBoneValues]
+          : baseValues,
         layerId: layer.id,
         locks: candidate.locks,
         localToStage,
@@ -1648,9 +1648,17 @@ function applyEndEffectorLocks(
         values: applied.values,
         layerId: layer.id,
       });
+      // The visual evaluator expects authored Clip slots plus complete
+      // all-channel replacements for solver-owned Bones. Other mixed Bone
+      // channels remain represented by the authoritative FK pose.
+      const solvedBones = new Set(applied.solvedBoneIds);
+      const baseBoneSlots = new Set(baseValues.flatMap(value => value.target.kind === 'character-bone'
+        ? [`${value.target.boneId}:${value.property}`] : []));
       return {
         ...layer,
-        animationValues: applied.values,
+        animationValues: baseLayer.actionBoneValues ? applied.values.filter(value =>
+          value.target.kind !== 'character-bone' || solvedBones.has(value.target.boneId) ||
+          baseBoneSlots.has(`${value.target.boneId}:${value.property}`)) : applied.values,
         characterBonePose: evaluatedCharacterBonePoseList(poses),
       };
     });
