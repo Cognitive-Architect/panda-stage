@@ -618,7 +618,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
 
     // A batch cannot retain more output pixels than the existing maximum
     // single observation; ordinary-size five-by-twelve samples fit easily.
-    if (renderSettings.width * renderSettings.height * times.length * variants.length > 32 * 1024 * 1024 * MAX_OBSERVATION_SAMPLES) {
+    const delivery = action.region ?? renderSettings;
+    if (delivery.width * delivery.height * times.length * variants.length > 32 * 1024 * 1024 * MAX_OBSERVATION_SAMPLES) {
       return fail('INVALID_REQUEST', 'The batch exceeds the observation pixel budget; reduce output size or samples.');
     }
     const budget = OBSERVATION_IMAGE_BUDGET / 2;
@@ -643,8 +644,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
               row.error = 'The Project revision changed before this candidate could freeze.';
               continue;
             }
-            const changes = variant.changes.map(change => ({ ...change, before: change.before, after: change.after }));
-            const candidate = applyRehearsalChanges(frozenBaseline.project, changes);
+            const candidate = applyRehearsalChanges(frozenBaseline.project, variant.changes);
             if (candidate.conflicts.length) throw new Error('The rehearsal changes no longer apply to the baseline.');
             // Recheck authoritative identities and read-only Shot scope after
             // applying the normal rehearsal change contract in Main.
