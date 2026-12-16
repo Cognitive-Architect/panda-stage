@@ -59,6 +59,9 @@ it('reserves later cache hits first when a new shot displaces an older one', asy
   const root = await mkdtemp(path.join(tmpdir(), 'panda-reorder-'));
   try {
     const project = sample();
+    const prop = project.shots[1]!.layers[1]!;
+    prop.shotMotion = { tracks: [{ target: { kind: 'layer', layerId: prop.id }, property: 'transform.offsetX',
+      keys: [0, 2000].map(timeMs => ({ timeMs, value: timeMs / 30, interpolationToNext: 'step' })) }] };
     const original = await plan(project);
     const { matches } = await matchSegmentSlots(root, original, true);
     const file = path.join(root, 'source');
@@ -76,6 +79,18 @@ it('reserves later cache hits first when a new shot displaces an older one', asy
     const moved = await matchSegmentSlots(root, reordered, true);
     expect(moved.matches.map(m => m.hit && m.slot)).toEqual([false, 3, 0, 1]);
     expect(moved.matches[0]!.slot).not.toBe(0);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it('reuses an earlier identical segment even if there is no disk allowance', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'panda-repeat-'));
+  try {
+    const { matches } = await matchSegmentSlots(root, await plan(sample()), true, 0);
+    expect(matches.map(item => item.hit)).toEqual([false, false, false, true]);
+    expect(matches.every(item => item.slot === -1)).toBe(true);
+    expect(matches[3]!.repeatOf).toBe(2);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

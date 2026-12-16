@@ -35,6 +35,7 @@ import {
 } from './fla-native-video-probe';
 
 import { MAX_MOUTH_POSE_ANALYSIS_MS, MOUTH_POSE_SAMPLE_RATE } from '../../shared/mouth-pose-analysis-api';
+import { MAX_EXPORT_SEGMENTS } from './export-cache-budget';
 
 const FRAME_FILE_PATTERN = /^frame_(\d{6,})\.png$/;
 const MAX_CAPTURED_OUTPUT_CHARS = 256_000;
@@ -66,6 +67,7 @@ export interface ProcessRunOptions {
   cwd?: string;
   signal?: AbortSignal;
   input?: Readable;
+  packetTable?: boolean;
 }
 
 export interface ProcessRunner {
@@ -153,11 +155,11 @@ export interface FFmpegAdapterOptions {
   runner?: ProcessRunner;
 }
 
-function appendBounded(current: string, chunk: Buffer | string): string {
+function appendBounded(current: string, chunk: Buffer | string, limit = MAX_CAPTURED_OUTPUT_CHARS): string {
   const combined = `${current}${chunk.toString()}`;
-  return combined.length <= MAX_CAPTURED_OUTPUT_CHARS
+  return combined.length <= limit
     ? combined
-    : combined.slice(-MAX_CAPTURED_OUTPUT_CHARS);
+    : combined.slice(-limit);
 }
 
 export class NodeProcessRunner implements ProcessRunner {
@@ -228,7 +230,8 @@ export class NodeProcessRunner implements ProcessRunner {
         });
       }
       child.stdout!.on('data', (chunk: Buffer) => {
-        stdout = appendBounded(stdout, chunk);
+        // Only the joined-track CSV needs up to 46,080 short rows.
+        stdout = appendBounded(stdout, chunk, options.packetTable ? 2 * 1024 * 1024 : MAX_CAPTURED_OUTPUT_CHARS);
       });
       child.stderr!.on('data', (chunk: Buffer) => {
         stderr = appendBounded(stderr, chunk);
@@ -1560,7 +1563,7 @@ export class FFmpegAdapter {
     let packets = parsed.packets;
     if (!single) {
       const packetProbe = await this.runProcess(this.ffprobePath, [...input, '-select_streams', 'v:0',
-        '-show_entries', 'packet=pts,dts,duration,flags', '-of', 'csv=p=0', file], { signal });
+        '-show_entries', 'packet=pts,dts,duration,flags', '-of', 'csv=p=0', file], { signal, packetTable: true });
       signal.throwIfAborted();
       if (packetProbe.code !== 0 || packetProbe.stderr.trim()) throw new Error('Cannot inspect joined MP4 packets.');
       packets = packetProbe.stdout.trim().split(/\r?\n/u).map(line => {
@@ -1605,7 +1608,7 @@ export class FFmpegAdapter {
   async joinIndependentMp4Segments(request: {
     directory: string; outputPath: string; names: readonly string[]; frameCounts: readonly number[]; fps: number;
   }, signal: AbortSignal): Promise<void> {
-    if (request.names.length < 2 || request.names.length > 48 ||
+    if (request.names.length < 2 || request.names.length > MAX_EXPORT_SEGMENTS ||
         request.frameCounts.length !== request.names.length ||
         request.frameCounts.some(n => !Number.isSafeInteger(n) || n <= 0 || n > request.fps * 2) ||
         request.names.some((name, index) => name !== 'segment-' + String(index).padStart(3, '0') + '.mp4')) {

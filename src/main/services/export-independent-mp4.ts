@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { lstat, mkdir, unlink } from 'node:fs/promises';
+import { link, lstat, mkdir, readdir, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { setImmediate } from 'node:timers/promises';
@@ -12,6 +12,7 @@ import type { FrameFileSystem } from './FileSystemService';
 import type { FFmpegAdapter } from './FFmpegAdapter';
 import type { FrozenExportInput } from './ExportPreparationService';
 import { EncodedExportCheckpoint } from './export-encoded-checkpoint';
+import { MAX_EXPORT_SEGMENTS as maximumSegments, SEGMENT_CACHE_BYTES as segmentCacheBytes } from './export-cache-budget';
 import { isFrozenStill } from './export-still-shot';
 import { frozenVisualInputs, visualManifest } from './export-visual-inputs';
 import { prepareRepeatFrame } from './export-repeat-frame';
@@ -26,8 +27,6 @@ export class IndependentMp4Error extends Error {
   }
 }
 
-const maximumSegments = 48;
-const segmentCacheBytes = 2 * 1024 * 1024;
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
 /** A root key can affect both adjacent intervals. Compare the actual values
@@ -77,7 +76,7 @@ export async function planShotSegments(candidate: FrozenExportInput['candidate']
     catch { drawingAt = undefined; }
     // Complex content retains the conservative authored-input signature.
     const cacheKey = drawings?.every(Boolean)
-      ? hash([projection, times, drawings])
+      ? hash([projection, drawings])
       : hash([common, keyFor(times)]);
     layout.push({ from: index - times.length, count: times.length, cacheKey, shotId: current.id,
       name: 'segment-' + String(layout.length).padStart(3, '0') + '.mp4' });
@@ -198,15 +197,20 @@ async function existingFolder(directory: string): Promise<boolean> {
 
 /** Reserve all hits before choosing slots for misses. Moving a shot must
  * never overwrite a later shot's still usable segment. */
-export async function matchSegmentSlots(cacheRoot: string, layout: Layout[], raw: boolean) {
+export async function matchSegmentSlots(cacheRoot: string, layout: Layout[], raw: boolean, slotLimit = 192) {
   const reordered = raw && layout.every(chunk => chunk.count >= 3);
   const directory = path.join(cacheRoot, 'segments');
   const readable = await existingFolder(cacheRoot) && await existingFolder(directory);
-  const records = await Promise.all(Array.from({ length: maximumSegments }, (_, i) =>
-    readable ? EncodedExportCheckpoint.inspect(path.join(directory, String(i)), segmentCacheBytes) : undefined));
+  const occupied = new Set(readable ? await readdir(directory).catch(() => []) : []);
+  const records = await Promise.all(Array.from({ length: slotLimit }, (_, i) =>
+    occupied.has(String(i)) ? EncodedExportCheckpoint.inspect(path.join(directory, String(i)), segmentCacheBytes) : undefined));
   const free = new Set(records.map((_, i) => i));
-  const matches = layout.map(chunk => {
+  const seen = new Map<string, number>();
+  const matches = layout.map((chunk, index) => {
     const key = reordered ? hash(['closed-b3', chunk.cacheKey]) : chunk.cacheKey;
+    const repeatOf = chunk.shotId ? seen.get(key) : undefined;
+    if (repeatOf !== undefined) return { key, hit: true, slot: -1, repeatOf };
+    seen.set(key, index);
     const slot = records.findIndex((record, index) => free.has(index) && record &&
       (record.key === key || record.key === chunk.legacyKey));
     free.delete(slot);
@@ -214,7 +218,7 @@ export async function matchSegmentSlots(cacheRoot: string, layout: Layout[], raw
   });
   // Retain previous versions when space permits, evict oldest entries first.
   const unused = [...free].sort((a, b) => (records[a]?.modified ?? 0) - (records[b]?.modified ?? 0));
-  for (const match of matches) if (!match.hit) match.slot = unused.shift()!;
+  for (const match of matches) if (!match.hit) match.slot = unused.shift() ?? -1;
   return { reordered, matches };
 }
 
@@ -242,6 +246,7 @@ export async function runIndependentMp4<T>(options: {
   let signature: string | undefined;
   let encodedSegmentsReused = 0;
   let encodedFramesReused = 0;
+  let repeatedSegmentFrames = 0;
 
   const assertRoute = () => { signal.throwIfAborted(); if (!verifyRoute()) throw new Error('Raster route changed before segment commit.'); };
   async function validate(segmentPath: string, chunk: Layout) {
@@ -254,11 +259,22 @@ export async function runIndependentMp4<T>(options: {
         const chunk = layout[currentIndex]!;
         if (index === chunk.from) {
           restored = false;
-          const { key, slot: slotIndex } = matches[currentIndex]!;
-          const slot = privateCache && path.join(privateCache, String(slotIndex));
+          const { key, slot: slotIndex, repeatOf } = matches[currentIndex]!;
+          const file = path.join(directory, chunk.name);
+          if (repeatOf !== undefined) {
+            // Identical closed GOP, already validated inside this private job.
+            // Keep a separate concat entry, so its new clock remains explicit.
+            try {
+              await link(path.join(directory, layout[repeatOf]!.name), file);
+              restored = true;
+              repeatedSegmentFrames += chunk.count;
+              encodedSegmentsReused++;
+              encodedFramesReused += chunk.count;
+            } catch { /* A filesystem without links can render this occurrence. */ }
+          }
+          const slot = privateCache && slotIndex >= 0 && path.join(privateCache, String(slotIndex));
           const usableSlot = slot && await ownedFolder(slot) ? slot : undefined;
           cache = usableSlot ? new EncodedExportCheckpoint(usableSlot, key, segmentCacheBytes) : undefined;
-          const file = path.join(directory, chunk.name);
           const currentHit = await cache?.restore(file, signal);
           const priorHit = !currentHit && usableSlot && chunk.legacyKey
             ? await new EncodedExportCheckpoint(usableSlot, chunk.legacyKey, segmentCacheBytes).restore(file, signal)
@@ -326,7 +342,7 @@ export async function runIndependentMp4<T>(options: {
     }, signal);
     if (assembled !== signature) throw new Error('Joined track changed the verified decoder configuration.');
     assertRoute();
-    return { renderResult, encodedSegmentsReused, encodedFramesReused };
+    return { renderResult, encodedSegmentsReused, encodedFramesReused, repeatedSegmentFrames };
   } catch (error) {
     await fs.cleanupFinalOutputStaging(outputPath);
     throw new IndependentMp4Error(stage, error);

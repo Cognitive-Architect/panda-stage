@@ -168,6 +168,7 @@ export interface ExportJobRecord {
     visualReuseFrames: number;
     checkpointFrames: number;
     encodedReuseFrames: number;
+    repeatedSegmentFrames: number;
     encoderInputFrames: number;
     encoderInputBytes: number;
     route: 'track' | 'segments' | 'pipe' | 'sequence';
@@ -183,6 +184,7 @@ interface FrameExportMetrics {
   reusedEncodedVideo?: boolean;
   encodedSegmentsReused?: number;
   encodedFramesReused?: number;
+  repeatedSegmentFrames?: number;
   timing?: {
     loadMs: number; mediaSupplyMs: number; renderRoundTripMs: number;
     sinkBackpressureMs: number; finalDrainMs: number;
@@ -1709,7 +1711,7 @@ export class ExportService {
               verifyRoute: () => Boolean(this.visualIntermediate?.active) && rendererPath === this.renderer.visualCacheIdentity,
             });
             segmented = { ...result.renderResult, encodedSegmentsReused: result.encodedSegmentsReused,
-              encodedFramesReused: result.encodedFramesReused };
+              encodedFramesReused: result.encodedFramesReused, repeatedSegmentFrames: result.repeatedSegmentFrames };
             record.diagnostics = [...(record.diagnostics ?? []), `独立 MP4 画轨：复用 ${result.encodedSegmentsReused} 段 / ${result.encodedFramesReused} 帧。`];
             mark('independentSegmentsMs');
           } catch (error) {
@@ -1895,6 +1897,7 @@ export class ExportService {
         ...(renderedByShot && { renderedByShot: Object.fromEntries(renderedByShot) }),
         visualReuseFrames: render.reusedVisualFrames ?? 0, checkpointFrames: render.resumedFrames ?? 0,
         encodedReuseFrames: restoredVideo ? record.totalFrames : render.encodedFramesReused ?? 0,
+        repeatedSegmentFrames: render.repeatedSegmentFrames ?? 0,
       };
       if (trace) console.info('PANDA_STAGE_O1_EXPORT ' + JSON.stringify({
         jobId: active.jobId, attemptId: record.attemptId, snapshotId: record.snapshotId,
