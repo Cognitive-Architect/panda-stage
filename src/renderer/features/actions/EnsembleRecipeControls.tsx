@@ -1,3 +1,4 @@
+import { extractEnsembleRecipe, planEnsembleExtraction } from '../../../domain/actions/extract-ensemble-recipe';
 import { useState } from 'react';
 import { actionRecipeBindingOptions, saveActionRecipe } from '../../../domain/actions/action-recipe';
 import { applyEnsembleRecipe } from '../../../domain/actions/ensemble-recipe';
@@ -21,6 +22,69 @@ function parcelTemplate(): EnsembleRecipe {
       { id: crypto.randomUUID(), slot: 'receiver', kind: 'prop', propSlot: 'parcel', syncId: 'handoff', requires: [give, receive] },
       { id: crypto.randomUUID(), slot: 'witness', kind: 'expression', preferredName: '惊讶', durationMs: 500, syncId: 'handoff' }],
   });
+}
+
+function EnsembleExtractPanel({ project, shot, onSaved }: { project: Project; shot: Shot; onSaved: (id: string) => void }) {
+  const { currentTimeMs } = useTimelineUi();
+  const [picked, setPicked] = useState<string[]>([]);
+  const [sounds, setSounds] = useState<string[]>([]);
+  const [name, setName] = useState('可复用多人表演');
+  const [start, setStart] = useState(Math.min(shot.durationMs - 1, Math.max(0, Math.round(currentTimeMs))));
+  const [end, setEnd] = useState(shot.durationMs);
+  const [report, setReport] = useState<ReturnType<typeof planEnsembleExtraction>>();
+  const [error, setError] = useState('');
+  const [status, setStatus] = useState('');
+  const input = { shotId: shot.id, name, layerIds: picked, audioClipIds: sounds, startMs: start, endMs: end };
+  const action = (save: boolean) => {
+    try {
+      const live = editorProjectStore.getEditingSnapshot();
+      if (!live || live.project !== project) throw new Error('此工程已变更，请重新预览。');
+      if (!save) setReport(planEnsembleExtraction(project, input));
+      else {
+        const change = editorProjectStore.editProjectWithResult(current => {
+          const { project: next, ...result } = extractEnsembleRecipe(current, input);
+          return { project: next, value: result };
+        }, '提取可带到下一集的多人配方');
+        setReport(change.value);
+        onSaved(change.value.recipeId);
+        setStatus('配方已存入工程；可在全局资源库选择「表演配方」发布。原表演未更改。');
+      }
+      setError('');
+    } catch (cause) { setError(cause instanceof Error ? cause.message : '无法提取表演。'); }
+  };
+  return <details>
+    <summary>从现有多人表演提取</summary>
+    <form className="animation-curve-fields" onSubmit={event => { event.preventDefault(); action(false); }}>
+      <label>提取名称<input value={name} onChange={event => { setName(event.target.value); setReport(undefined); }} /></label>
+      <label>起点 ms<input type="number" min={0} max={shot.durationMs} value={start}
+        onChange={event => { setStart(Number(event.target.value)); setReport(undefined); }} /></label>
+      <label>终点 ms<input type="number" min={0} max={shot.durationMs} value={end}
+        onChange={event => { setEnd(Number(event.target.value)); setReport(undefined); }} /></label>
+      {shot.layers.filter(layer => layer.id !== shot.backgroundLayerId && layer.source.kind !== 'control').map(layer => <label key={layer.id}>
+        <input type="checkbox" checked={picked.includes(layer.id)} onChange={event => {
+          setPicked(event.target.checked ? [...picked, layer.id] : picked.filter(id => id !== layer.id)); setReport(undefined);
+        }} />{layer.name}</label>)}
+      {shot.audioClips.filter(clip => clip.role !== 'dialogue').map(clip => <label key={clip.id}>
+        <input type="checkbox" checked={sounds.includes(clip.id)} onChange={event => {
+          setSounds(event.target.checked ? [...sounds, clip.id] : sounds.filter(id => id !== clip.id)); setReport(undefined);
+        }} />声音：{clip.name}</label>)}
+      <Button type="submit" disabled={picked.length < 2 || !name.trim()}>预览提取</Button>
+      {report && <>
+        <Button variant="secondary" type="button" onClick={() => { setReport(undefined); setStatus(''); }}>取消预览</Button>
+        <Button type="button" onClick={() => action(true)}>保存为可发布配方</Button>
+      </>}
+    </form>
+    {report && <>
+      <ul>{report.ensemble.roles.map(role => <li key={role.id}>{role.label} · {role.kind}
+        {role.offset ? ` · 相对站位 ${Math.round(role.offset.x)}, ${Math.round(role.offset.y)}` : ''}</li>)}</ul>
+      <ul>{report.ensemble.steps.map(step => <li key={step.id}>{step.slot} · {step.kind} · {step.offsetMs} ms
+        {step.syncId ? ` · 同步点 ${step.syncId}` : ''}</li>)}</ul>
+      {report.dependencies.length > 0 && <small>素材依赖：{report.dependencies.map(asset => asset.name ?? asset.assetId).join('、')}</small>}
+      {report.warnings.map(warning => <p key={warning}>{warning}</p>)}
+    </>}
+    {status && <p role="status">{status}</p>}
+    {error && <p role="alert">{error}</p>}
+  </details>;
 }
 
 export function EnsembleRecipeControls({ project, shot, onPreview, initialRecipeId }: {
@@ -54,6 +118,7 @@ export function EnsembleRecipeControls({ project, shot, onPreview, initialRecipe
   };
   return <details className="animation-key-selection">
     <summary>多人配方与角色槽</summary>
+    <EnsembleExtractPanel project={project} shot={shot} onSaved={id => { setChoice(id); setSlots({}); setActions({}); setReport(undefined); }} />
     <div className="animation-curve-fields">
       <label>多人配方<select value={choice} onChange={event => {
         setChoice(event.target.value); setSlots({}); setActions({}); setReport(undefined); setDraft('');

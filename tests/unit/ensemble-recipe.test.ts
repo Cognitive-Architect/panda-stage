@@ -1,3 +1,8 @@
+import { randomUUID } from 'node:crypto';
+import { planEnsembleExtraction, extractEnsembleRecipe } from '../../src/domain/actions/extract-ensemble-recipe';
+import { packLibraryResource } from '../../src/domain/services/ResourceLibraryCharacterPackage';
+import { collectProjectResourceClosure, collectEffectiveImportScope, buildImportedProjectCandidate } from '../../src/domain/services/ProjectResourceImportPlanner';
+import { installNativeLibraryDefinition } from '../../src/main/services/NativeLibraryInstallationService';
 import { expect, it } from 'vitest';
 import { ProjectSchema } from '../../src/domain/models/project';
 import { EnsembleRecipeSchema } from '../../src/domain/models/actionRecipe';
@@ -81,4 +86,51 @@ it('rebinds the receiver, keeps sibling steps when a face is missing, and moves 
   expect(editor.undo()).toBe(true);
   expect(editor.getSnapshot()!.project.shots).toEqual(registered.shots);
   expect(ProjectSchema.parse(JSON.parse(JSON.stringify(result.project))).shots[0]?.effectCues).toEqual(out.effectCues);
+});
+
+it('extracts and packages a performed handoff without copying actor IDs, then binds different actors after import', () => {
+  const { registered, run, actors, prop } = setup();
+  const performed = applyEnsembleRecipe(registered, run).project;
+  const before = JSON.stringify(performed);
+  const input = { name: 'Reusable handoff', shotId: IDS.shot, layerIds: [IDS.layerChar, actors[0]!.layerId], startMs: 0, endMs: 1_100 };
+  const preview = planEnsembleExtraction(performed, input);
+  expect(preview.ensemble.roles.map(row => row.kind)).toEqual(['actor', 'actor', 'prop']);
+  const props = preview.ensemble.steps.filter(row => row.kind === 'prop');
+  expect(props).toHaveLength(1);
+  expect(preview.ensemble.markers).toHaveLength(1);
+  expect(preview.ensemble.steps.map(row => row.kind)).toEqual(expect.arrayContaining(['action', 'dialogue', 'sound', 'effect', 'prop']));
+  expect(preview.dependencies).toHaveLength(2);
+  expect(JSON.stringify(performed)).toBe(before);
+  const saved = extractEnsembleRecipe(performed, input);
+  expect(saved.project.shots).toEqual(performed.shots);
+  const when = '2026-12-16T18:50:00.000Z';
+  const item = { kind: 'action-recipe' as const, id: saved.recipeId };
+  const packed = packLibraryResource(saved.project, item, randomUUID(), when);
+  expect(packed.shots).toHaveLength(0);
+  expect(packed.characters).toHaveLength(0);
+  expect(packed.assets).toHaveLength(2);
+  expect(packed.actionRecipes![0]?.ensemble?.roles).toEqual(preview.ensemble.roles);
+  const destination = { ...registered, id: randomUUID() };
+  const selections = [item];
+  const closure = collectProjectResourceClosure(packed, selections);
+  expect(closure.issues).toEqual([]);
+  const scope = collectEffectiveImportScope(packed, selections, closure);
+  const result = buildImportedProjectCandidate({ sourceProject: packed, targetProject: destination, closure, selections,
+    plannedAssets: scope.assetsToTransfer.map(sourceAsset => ({ sourceAsset, targetId: randomUUID(), reused: false,
+      sha256: sourceAsset.sha256, targetRelativePath: `assets/${sourceAsset.id}.${sourceAsset.kind === 'audio' ? 'wav' : 'png'}` })),
+    createId: randomUUID, updatedAtIso: when });
+  const installed = installNativeLibraryDefinition(destination, result, item.kind, item,
+    { entryId: randomUUID(), versionId: randomUUID(), mode: 'independent' }, packed);
+  const recipeId = installed.libraryInstallations![0]!.targetId;
+  const importedRecipe = installed.actionRecipes?.find(row => row.id === recipeId)?.ensemble;
+  const sound = importedRecipe?.steps.find(step => step.kind === 'sound');
+  expect(sound && sound.kind === 'sound' && sound.assetId).not.toBe(id(9));
+  const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(installed)));
+  const replay = applyEnsembleRecipe(reopened, { ...run, recipeId, tempo: 1.25, strength: 0.75,
+    slotBindings: { 'actor-1': IDS.layerChar, 'actor-2': actors[1]!.layerId, 'prop-1': prop } });
+  expect(replay.steps.some(row => row.kind === 'effect' && row.status === 'applied')).toBe(true);
+  expect(replay.steps.some(row => row.kind === 'sound' && row.status === 'applied')).toBe(true);
+  expect(replay.project.shots[0].layers.find(row => row.id === prop)?.parentKeys?.find(row => row.parentLayerId === actors[1]!.layerId)?.timeMs).toBe(417);
+  expect(JSON.stringify(performed)).toBe(before);
+  expect(packed.shots).toHaveLength(0);
 });

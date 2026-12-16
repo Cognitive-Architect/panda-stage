@@ -1,3 +1,6 @@
+import { CHARACTER_ACTION_SOURCE_MAX_RATE, CHARACTER_ACTION_SOURCE_MIN_RATE, LAYER_ANCHOR } from '../constants';
+import { applyCharacterActionEventSourceMapping } from '../services/CharacterActionCopyService';
+import { LayerSchema } from '../models/layer';
 import { actionRecipeBindingOptions, applyActionRecipe } from './action-recipe';
 import { ACTION_PRESET_BY_ID } from './ActionPreset';
 import { applyPresetEvents } from './applyPresetEvents';
@@ -131,8 +134,15 @@ export function applyEnsembleRecipe(project: Project, raw: EnsembleRecipeRun) {
           }
           if (!match) throw new Error(`当前演员没有“${step.preferredName}”；可为此槽单独补配。`);
           if (step.kind === 'action') {
+            const eventId = crypto.randomUUID();
             next = upsertCharacterActionEvent(draft, shotId, slot.layerId, { actionId: match.id, startMs: timeMs, endMs,
-              ...('kind' in match ? { amplitudeScale: strength, playbackRate: tempo } : {}) });
+              ...('kind' in match ? { amplitudeScale: strength, playbackRate: Math.max(CHARACTER_ACTION_SOURCE_MIN_RATE, Math.min(CHARACTER_ACTION_SOURCE_MAX_RATE, tempo * (step.sourceRate ?? 1))) } : {}) },
+              () => eventId);
+            if ('kind' in match && (step.sourceStartMs !== undefined || step.sourceEndMs !== undefined || step.reverse || step.loop)) {
+              next = applyCharacterActionEventSourceMapping(next, { shotId, layerId: slot.layerId, eventId }, {
+                sourceStartMs: step.sourceStartMs, sourceEndMs: step.sourceEndMs, reverse: step.reverse, loop: step.loop,
+              });
+            }
           } else {
             const temporary = { ...recipe, ensemble: undefined, steps: [legacy] };
             next = applyActionRecipe({ ...draft, actionRecipes: draft.actionRecipes?.map(row => row.id === recipe.id ? temporary : row) },
@@ -150,7 +160,7 @@ export function applyEnsembleRecipe(project: Project, raw: EnsembleRecipeRun) {
           const actor = before.layers.find(row => row.id === slot.layerId);
           if (actor?.source.kind !== 'character') throw new Error('对白需要演员槽。');
           next = dialogue.createManyTimed(draft, { shotId, lines: [{ speakerLayerId: slot.layerId, characterId: actor.source.characterId,
-            text: step.text, startMs: timeMs, endMs, durationMode: 'manual', audioAssetId: step.audioAssetId }] }).project;
+            text: step.text, startMs: timeMs, endMs, durationMode: 'manual', audioAssetId: step.audioAssetId, offsetMs: step.sourceOffsetMs }] }).project;
           break;
         }
         case 'sound':
@@ -166,8 +176,17 @@ export function applyEnsembleRecipe(project: Project, raw: EnsembleRecipeRun) {
             next = hit.project;
             driver = { kind: 'marker', id: hit.marker.id };
           }
-          const template = step.templateSlot ? assigned.get(step.templateSlot)?.layerId : slots.find(row => row.kind === 'prop' && row.layerId)?.layerId;
-          if (!template) throw new Error('请选择可作为特效模板的道具图层。');
+          let template = step.templateSlot ? assigned.get(step.templateSlot)?.layerId : undefined;
+          if (!template && !step.templateAssetId) template = slots.find(row => row.kind === 'prop' && row.layerId)?.layerId;
+          const asset = !template && step.templateAssetId ? next.assets.find(row => row.id === step.templateAssetId && row.kind === 'image') : undefined;
+          const transient = !template && asset ? LayerSchema.parse({ id: crypto.randomUUID(), name: asset.name, x: project.width / 2, y: project.height / 2,
+            anchor: LAYER_ANCHOR, zIndex: Math.max(0, ...shots(next, shotId).layers.map(row => row.zIndex)) + 1,
+            locked: false, flipX: false, source: { kind: 'asset', assetId: asset.id } }) : undefined;
+          if (transient) {
+            template = transient.id;
+            next = { ...next, shots: next.shots.map(scene => scene.id === shotId ? { ...scene, layers: [...scene.layers, transient] } : scene) };
+          }
+          if (!template) throw new Error('请选择可作为特效模板的道具或图片素材。');
           const source = shots(next, shotId).layers.find(row => row.id === template);
           if (!source) throw new Error('特效模板已不存在。');
           // The effect samples a reusable source, not the prop's ownership track.
@@ -181,6 +200,10 @@ export function applyEnsembleRecipe(project: Project, raw: EnsembleRecipeRun) {
             radius: Math.max(1, step.radius * strength), seed: seedText(step.id), durationFrames: Math.max(1, frameIndexForTimeMs(endMs - timeMs, project.fps)),
             count: step.count, style: step.style }).project;
           if (unparented) next = replaceTemplate(next, source);
+          if (transient) next = { ...next, shots: next.shots.map(scene => scene.id !== shotId ? scene : {
+            ...scene, layers: scene.layers.filter(layer => layer.id !== transient.id),
+            effectCues: scene.effectCues?.map(cue => cue.sourceLayerId === transient.id ? { ...cue, sourceLayerId: slot.layerId } : cue),
+          }) };
           alreadyLinked = true;
           break;
         }

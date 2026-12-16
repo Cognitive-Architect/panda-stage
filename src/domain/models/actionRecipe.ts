@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { FiniteNumberSchema, IdSchema, NameSchema } from './common';
+import { CHARACTER_ACTION_SOURCE_MIN_RATE, CHARACTER_ACTION_SOURCE_MAX_RATE } from '../constants';
 
 const StepBase = { id: IdSchema, offsetMs: z.number().int().nonnegative() };
 const Duration = { durationMs: z.number().int().positive() };
@@ -38,17 +39,19 @@ const EnsembleStepBase = { id: IdSchema, slot: EnsembleRoleId,
   syncId: EnsembleRoleId.optional(), requires: z.array(IdSchema).max(20).optional() };
 export const EnsembleRecipeStepSchema = z.discriminatedUnion('kind', [
   z.strictObject({ ...EnsembleStepBase, ...Duration, kind: z.literal('action'), preferredName: NameSchema,
-    fallback: BuiltinPresetSchema.optional() }),
+    fallback: BuiltinPresetSchema.optional(), sourceStartMs: z.number().int().nonnegative().optional(),
+    sourceEndMs: z.number().int().positive().optional(), sourceRate: z.number().finite().min(CHARACTER_ACTION_SOURCE_MIN_RATE).max(CHARACTER_ACTION_SOURCE_MAX_RATE).optional(),
+    reverse: z.boolean().optional(), loop: z.boolean().optional() }),
   z.strictObject({ ...EnsembleStepBase, ...Duration, kind: z.literal('expression'), preferredName: NameSchema }),
   z.strictObject({ ...EnsembleStepBase, ...Duration, kind: z.literal('preset'), presetId: BuiltinPresetSchema,
     parameters: ActionRecipePresetParametersSchema.optional(), relativeTarget: EnsembleOffset.optional() }),
   z.strictObject({ ...EnsembleStepBase, kind: z.literal('mouth'), state: z.enum(['open', 'rest']) }),
   z.strictObject({ ...EnsembleStepBase, ...Duration, kind: z.literal('dialogue'), text: z.string().trim().min(1).max(8_000),
-    audioAssetId: IdSchema.optional() }),
+    audioAssetId: IdSchema.optional(), sourceOffsetMs: z.number().int().nonnegative().optional() }),
   z.strictObject({ ...EnsembleStepBase, ...Duration, kind: z.literal('sound'), assetId: IdSchema, sourceOffsetMs: z.number().int().nonnegative().optional(),
     volume: z.number().finite().min(0).max(2).optional() }),
   z.strictObject({ ...EnsembleStepBase, ...Duration, kind: z.literal('effect'), style: z.enum(['burst', 'speed-lines', 'flash']),
-    radius: z.number().positive().max(2048), count: z.number().int().min(1).max(32).optional(), templateSlot: EnsembleRoleId.optional() }),
+    radius: z.number().positive().max(2048), count: z.number().int().min(1).max(32).optional(), templateSlot: EnsembleRoleId.optional(), templateAssetId: IdSchema.optional() }),
   z.strictObject({ ...EnsembleStepBase, kind: z.literal('prop'), propSlot: EnsembleRoleId }),
   z.strictObject({ ...EnsembleStepBase, ...Duration, kind: z.literal('camera'),
     preset: z.enum(['push-in', 'pull-out', 'pan-horizontal', 'pan-vertical', 'a-to-b', 'return-to-full-stage']),
@@ -82,6 +85,15 @@ export const EnsembleRecipeRunSchema = z.strictObject({
   spacing: z.number().finite().min(0.1).max(4).default(1),
 });
 export type EnsembleRecipeRun = z.infer<typeof EnsembleRecipeRunSchema>;
+
+export function ensembleRecipeAssetDependencies(ensemble: EnsembleRecipe | undefined) {
+  return [...new Map((ensemble?.steps ?? []).flatMap((step): Array<[string, { id: string; kind: 'image' | 'audio' }]> => {
+    if (step.kind === 'sound') return [[step.assetId, { id: step.assetId, kind: 'audio' }]];
+    if (step.kind === 'dialogue' && step.audioAssetId) return [[step.audioAssetId, { id: step.audioAssetId, kind: 'audio' }]];
+    if (step.kind === 'effect' && step.templateAssetId) return [[step.templateAssetId, { id: step.templateAssetId, kind: 'image' }]];
+    return [];
+  })).values()];
+}
 
 export const ActionRecipeSchema = z.object({
   id: IdSchema,

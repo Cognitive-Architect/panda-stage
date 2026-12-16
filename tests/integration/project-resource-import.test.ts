@@ -2530,3 +2530,43 @@ it('publishes a real reusable composition package once even when retry arrives a
   const media = reopened.assets.find(row => row.name === source.sourceProject.assets.find(asset => asset.id === source.propAssetId)?.name)!;
   expect(await readFile(path.join(destination.projectRoot, media.relativePath))).toEqual(TINY_PNG_A);
 });
+
+it('publishes the same ensemble recipe operation only once and transfers effect media independently', async () => {
+  const { saveActionRecipe } = await import('../../src/domain/actions/action-recipe');
+  const { EnsembleRecipeSchema } = await import('../../src/domain/models/actionRecipe');
+  const dir = await makeTempDir('panda-publish-ensemble-');
+  const source = await createSourceFixture(dir);
+  const folder = path.join(dir, 'library');
+  await mkdir(folder);
+  const ensemble = EnsembleRecipeSchema.parse({
+    roles: [{ id: 'first', label: '递出者', kind: 'actor' }, { id: 'second', label: '接收者', kind: 'actor' }],
+    markers: [{ id: 'hit', label: '交接', offsetMs: 500 }],
+    steps: [{ id: randomUUID(), slot: 'second', kind: 'effect', style: 'flash', templateAssetId: source.propAssetId,
+      durationMs: 250, radius: 22, syncId: 'hit' }],
+  });
+  const snapshot = saveActionRecipe(source.sourceProject, { name: 'Portable ensemble', steps: [], ensemble });
+  const definition = snapshot.actionRecipes!.at(-1)!;
+  await writeFile(path.join(source.sourceRoot, 'project.json'), JSON.stringify(snapshot));
+  const projects = new ProjectService(), library = new LocalResourceLibraryService(projects);
+  const operation = { libraryDirectory: folder, sourceProjectRoot: source.sourceRoot,
+    resource: { kind: 'action-recipe' as const, id: definition.id }, requestId: randomUUID(), expectedProject: snapshot };
+  const published = await library.publishResource(operation);
+  const retry = await library.publishResource(operation);
+  expect(retry.version.id).toBe(published.version.id);
+  expect(retry.entry.versions).toHaveLength(1);
+  const destination = await projects.create(path.join(dir, 'next-ensemble.pandastage'), { name: 'Next ensemble' });
+  const scope = { projectRoot: destination.projectRoot, project: destination.project, baseRevision: 0, openInstanceId: 45 };
+  const readSnapshot = () => ({ ...scope, revision: scope.baseRevision });
+  const resources = new ProjectResourceImportService({ projectService: projects, getCurrentProjectSnapshot: readSnapshot });
+  const selected = await runLibraryOperation({ library, resources, readSnapshot }, folder,
+    { kind: 'select', entryId: published.entry.id, mode: 'independent' }, scope);
+  if (!selected.selection?.ok || selected.selection.status !== 'selected') throw new Error('No selected ensemble package.');
+  await resources.importResources({ ...scope, sourceToken: selected.selection.sourceToken, resources: [operation.resource] });
+  const reopened = (await projects.openReadOnly(destination.projectRoot)).project;
+  const imported = reopened.actionRecipes?.find(row => row.name === definition.name)!;
+  const effect = imported.ensemble?.steps[0];
+  if (effect?.kind !== 'effect') throw new Error('No imported ensemble effect.');
+  expect(effect.templateAssetId).not.toBe(source.propAssetId);
+  const media = reopened.assets.find(row => row.id === effect.templateAssetId)!;
+  expect(await readFile(path.join(destination.projectRoot, media.relativePath))).toEqual(TINY_PNG_A);
+});

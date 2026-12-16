@@ -1,3 +1,4 @@
+import { ensembleRecipeAssetDependencies } from '../models/actionRecipe';
 import type { CompositionDefinition } from '../models/composition';
 import { actorResourceRequiredSlots, findActorResource, nativeActorResources, planActorResource, remapActorResource,
   type ActorResource } from './ProjectActorResourceTransfer';
@@ -977,6 +978,8 @@ function collectResourceClosure(
       for (const step of recipe.steps) {
         if (step.kind === 'motion') collectMotionPreset(step.presetId, `表演配方“${recipe.name}”`);
       }
+      for (const asset of ensembleRecipeAssetDependencies(recipe.ensemble))
+        collectAsset(asset.id, asset.kind, `多人表演配方“${recipe.name}”`);
     } else if (selection.kind === 'animation-segment') {
       const segment = sourceProject.animationSegments?.find(item => item.id === selection.id);
       const source = segment && animationsById.get(segment.animationId);
@@ -1194,11 +1197,13 @@ export function buildProjectResourceImportCatalog(
   for (const recipe of sourceProject.actionRecipes ?? []) {
     const dependencies = new Set(recipe.steps.flatMap(step => step.kind === 'motion' ? [step.presetId] : []));
     const missing = [...dependencies].find(id => !sourcePresetIds.has(id));
-    const requiredTargetBindingCount = recipe.steps.filter(step => step.kind === 'expression' || step.kind === 'action').length;
-    items.push({ id: recipe.id, kind: 'action-recipe', name: recipe.name, dependencyAssetCount: 0,
+    const assetDependencies = ensembleRecipeAssetDependencies(recipe.ensemble);
+    const missingAsset = assetDependencies.find(dep => !sourceProject.assets.some(asset => asset.id === dep.id && asset.kind === dep.kind));
+    const requiredTargetBindingCount = recipe.ensemble?.roles.length ?? recipe.steps.filter(step => step.kind === 'expression' || step.kind === 'action').length;
+    items.push({ id: recipe.id, kind: 'action-recipe', name: recipe.name, dependencyAssetCount: assetDependencies.length,
       dependencyAnimationCount: 0, dependencyMotionPresetCount: dependencies.size, requiredTargetBindingCount,
-      hasNameConflict: recipeNames.has(normalizeResourceName(recipe.name)), supported: !missing,
-      ...(missing ? { reason: `引用的运动预设不存在：${missing}` } : {}) });
+      hasNameConflict: recipeNames.has(normalizeResourceName(recipe.name)), supported: !missing && !missingAsset,
+      ...(missing ? { reason: `引用的运动预设不存在：${missing}` } : missingAsset ? { reason: `引用的表演素材不存在：${missingAsset.id}` } : {}) });
   }
   const targetUniversalMotionNames = new Set(
     (targetProject.universalMotions ?? []).map((item) => normalizeResourceName(item.name)),
@@ -1505,6 +1510,11 @@ export function collectEffectiveImportScope(
       const item = findActorResource(sourceProject, selection.kind, selection.id);
       if (item?.kind === 'character-skin') for (const id of layerAppearanceAssetIds(item.definition)) neededAssetIds.add(id);
     }
+  }
+  const importedRecipeIds = new Set(closure.actionRecipeIds ?? []);
+  for (const recipe of sourceProject.actionRecipes ?? []) {
+    if (!importedRecipeIds.has(recipe.id)) continue;
+    for (const dependency of ensembleRecipeAssetDependencies(recipe.ensemble)) neededAssetIds.add(dependency.id);
   }
   for (const character of charactersToCreate) {
     collectCharacterDirectAssetIds(character, neededAssetIds);
@@ -3231,7 +3241,17 @@ export function buildImportedProjectCandidate(options: {
       if (!presetId) throw new Error(`Missing the motion dependency in action recipe “${source.name}”.`);
       return { ...step, id: allocateId(), presetId };
     });
-    importedActionRecipes.push({ id: allocateId(), name: allocateUniqueResourceName(source.name, occupiedRecipeNames).name, steps });
+    const ensemble = source.ensemble;
+    const ids = ensemble && new Map(ensemble.steps.map(step => [step.id, allocateId()]));
+    importedActionRecipes.push({ id: allocateId(), name: allocateUniqueResourceName(source.name, occupiedRecipeNames).name, steps,
+      ...(ensemble && ids ? { ensemble: { ...ensemble, steps: ensemble.steps.map(step => ({
+        ...step, id: ids.get(step.id)!,
+        ...(step.requires ? { requires: step.requires.map(id => ids.get(id)!) } : {}),
+        ...(step.kind === 'sound' ? { assetId: remapAsset(step.assetId) } : {}),
+        ...(step.kind === 'dialogue' && step.audioAssetId ? { audioAssetId: remapAsset(step.audioAssetId) } : {}),
+        ...(step.kind === 'effect' && step.templateAssetId ? { templateAssetId: remapAsset(step.templateAssetId) } : {}),
+      })) } } : {}),
+    });
   }
 
   const actionImports = planActionImports(sourceProject, targetProject, selections ?? []);

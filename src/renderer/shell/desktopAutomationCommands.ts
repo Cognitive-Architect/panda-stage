@@ -1,3 +1,4 @@
+import { extractEnsembleRecipe, planEnsembleExtraction } from '../../domain/actions/extract-ensemble-recipe';
 import { applyEnsembleRecipe } from '../../domain/actions/ensemble-recipe';
 import { copyCompositionPerformanceRange } from '../../domain/services/CompositionService';
 import { CharacterVectorSkinService } from '../../domain/services/CharacterVectorSkinService';
@@ -1175,6 +1176,17 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         value: { characterId: command.characterId, mode: command.mode },
       }), '设置角色与资源库的关联');
       return outcome(current.revision, { command: command.name, ...change.value });
+    }
+    if (command.name === 'recipe.ensemble.extract.plan' || command.name === 'recipe.ensemble.extract.apply') {
+      const input = { ...command, name: command.title };
+      if (command.name === 'recipe.ensemble.extract.plan') {
+        return outcome(current.revision, { command: command.name, ...planEnsembleExtraction(current.project, input) });
+      }
+      const result = editorProjectStore.editProjectWithResult(project => {
+        const { project: next, ...report } = extractEnsembleRecipe(project, input);
+        return { project: next, value: report };
+      }, '提取可复用多人表演');
+      return outcome(current.revision, { command: command.name, ...result.value });
     }
     if (command.name === 'recipe.ensemble.save') {
       const changed = editorProjectStore.editProjectWithResult(project => {
