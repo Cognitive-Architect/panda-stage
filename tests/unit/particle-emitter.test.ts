@@ -62,6 +62,19 @@ it('expires each particle at its exact lifetime; burst, continuous drain and imm
   expect(ParticleEmitterSchema.safeParse({ ...continuous, durationMs: 9000, count: 256, frequency: 60 }).success).toBe(false);
 });
 
+it('emits the exact integral crossing before a zero-frequency gap without a duplicate on restart', () => {
+  const stopped = ParticleEmitterSchema.parse({ ...DEFAULT_PARTICLE_EMITTER, mode: 'continuous', startMs: 0, delayMs: 0,
+    count: 1, durationMs: 1500, lifetimeMs: 1800, lifetimeVariation: 0,
+    frequencyKeys: [{ time: 0, value: 10, interpolation: 'step' }, { time: 100, value: 0, interpolation: 'step' }] });
+  expect(sampleParticleEmitter(stopped, 99)).toEqual([]);
+  expect(sampleParticleEmitter(stopped, 500).map(row => row.birthMs)).toEqual([expect.closeTo(100, 6)]);
+  const resumed = ParticleEmitterSchema.parse({ ...stopped, frequencyKeys: [
+    ...stopped.frequencyKeys!, { time: 1000, value: 10, interpolation: 'step' },
+  ] });
+  expect(sampleParticleEmitter(resumed, 1100).map(row => row.birthMs)).toEqual([expect.closeTo(100, 6), expect.closeTo(1100, 6)]);
+  expect(sampleParticleEmitter(resumed, 1500).some(row => row.birthMs >= 1499.99)).toBe(false);
+});
+
 it('leaves world particles at the moving target birth point and lets local particles follow the current target', async () => {
   const { sampleAttachedParticles } = await import('../../src/domain/particle-attachment');
   const { setEffectMarker } = await import('../../src/domain/services/EffectCueService');

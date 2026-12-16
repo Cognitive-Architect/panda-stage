@@ -56,7 +56,7 @@ export function normalizeEffectCues(shot: Shot): Shot {
     const cameraKeyTimes = cue.cameraKeyTimes?.filter(time => shot.camera?.keys.some(key => key.timeMs === time));
     if (!layerIds.length && !eventIds.length && !audioClipIds.length && !dialogueIds?.length && !parentKeys?.length && !cameraKeyTimes?.length) return [];
     if (layerIds.length === cue.layerIds.length && eventIds.length === cue.eventIds.length && audioClipIds.length === cue.audioClipIds.length && dialogueIds?.length === cue.dialogueIds?.length && parentKeys?.length === cue.parentKeys?.length && cameraKeyTimes?.length === cue.cameraKeyTimes?.length) return [cue];
-    return [{ ...cue, layerIds, eventIds, audioClipIds, ...(dialogueIds?.length ? { dialogueIds } : { dialogueIds: undefined }), ...(parentKeys?.length ? { parentKeys } : { parentKeys: undefined }), ...(cameraKeyTimes?.length ? { cameraKeyTimes } : {}) }];
+    return [{ ...cue, layerIds, eventIds, audioClipIds, ...(dialogueIds?.length ? { dialogueIds } : { dialogueIds: undefined }), ...(parentKeys?.length ? { parentKeys } : { parentKeys: undefined }), cameraKeyTimes: cameraKeyTimes?.length ? cameraKeyTimes : undefined }];
   });
   if (!cues.length) { const rest = { ...shot }; delete rest.effectCues; return rest; }
   return cues.length === shot.effectCues.length && cues.every((cue, i) => cue === shot.effectCues?.[i])

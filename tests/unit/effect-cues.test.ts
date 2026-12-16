@@ -66,6 +66,26 @@ it('moves native burst events, motion tracks and impact sound with a two-frame a
   expect(editor.getSnapshot()!.project.shots[0]!.audioClips[0]?.startMs).toBe(fixture.at);
 });
 
+it('does not attach newly authored camera keys to deleted shake bindings', () => {
+  const fixture = makeFixture();
+  const linked = generateLinkedBurst(fixture.project, { shotId: IDS.shot, sourceLayerId: IDS.layerAsset, anchorLayerId: IDS.layerChar,
+    driver: { kind: 'event', id: fixture.actorMotion, edge: 'start' }, radius: 70, durationFrames: 6,
+    seed: 22, count: 4, shakeStrength: 12, audioClipIds: [fixture.sound] });
+  const editor = new EditorProjectStore();
+  editor.open('effect-shake-test', linked.project);
+  editor.editProject(project => ({ ...project, shots: project.shots.map(shot => ({ ...shot, camera: undefined })) }));
+  expect(editor.getSnapshot()?.project.shots[0]?.effectCues?.[0]?.cameraKeyTimes).toBeUndefined();
+  const manual = { mode: 'manual' as const, keys: [{ timeMs: fixture.at, centerX: 123, centerY: 456, zoom: 1,
+    rotationDeg: 0, interpolationToNext: 'linear' as const }] };
+  editor.editProject(project => ({ ...project, shots: project.shots.map(shot => ({ ...shot, camera: manual })) }));
+  const shifted = frameTimeMs(14);
+  editor.editProject(project => new TimelineEventBatchService().apply(project, { shotId: IDS.shot, eventIds: [fixture.actorMotion],
+    edit: { action: 'shift', deltaMs: shifted - fixture.at } }));
+  const shot = editor.getSnapshot()!.project.shots[0]!;
+  expect(shot.camera).toEqual(manual);
+  expect(shot.audioClips[0]?.startMs).toBe(shifted);
+});
+
 it('retimes a manually editable flash with a saved marker and refuses a recursive audio driver', () => {
   const fixture = makeFixture();
   const initial = setEffectMarker(fixture.project, IDS.shot, { name: 'Landing', timeMs: 100 });

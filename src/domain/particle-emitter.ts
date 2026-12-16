@@ -74,11 +74,12 @@ function birthSchedule(emitter: ParticleEmitter) {
       const end = curveAt(emitter.frequencyKeys, Math.max(a, b - 1e-7), emitter.frequency);
       const duration = (b - a) / 1000;
       const weight = (start + end) * duration / 2;
-      while (weight > 0 && next < accumulated + weight - 1e-10) {
+      while (weight > 0 && next <= accumulated + weight + 1e-10) {
         const area = Math.max(0, (next - accumulated) / duration);
         const discriminant = Math.max(0, start * start + 2 * (end - start) * area);
         const denominator = start + Math.sqrt(discriminant);
-        times.push(a + (b - a) * (denominator > 0 ? 2 * area / denominator : 0));
+        const birth = Math.min(b, a + (b - a) * (denominator > 0 ? 2 * area / denominator : 0));
+        if (birth < emitter.durationMs - 1e-7) times.push(birth);
         next++;
       }
       accumulated += weight;
