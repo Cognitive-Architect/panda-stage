@@ -506,9 +506,20 @@ describe('ProjectResourceImportPlanner', () => {
     const copied = imported.parts.find((p) => p.source.sourceId === part.source.sourceId);
     expect(copied?.autoRigBaseline).toEqual({ ...part.autoRigBaseline, originalAssetId: copies[0]!.targetId });
     expect(copied?.assetId).not.toBe(copies[0]!.targetId);
-    const missing = collectProjectResourceClosure({ ...sourceProject, assets: project.assets }, selections);
+    const withoutOriginal = { ...sourceProject, assets: project.assets };
+    const missing = collectProjectResourceClosure(withoutOriginal, selections);
     expect(missing.issues).toEqual([]);
     expect(missing.assetIds).not.toContain(original.id);
+    const degraded = buildImportedProjectCandidate({
+      sourceProject: withoutOriginal, targetProject: makeBaseProject(), closure: missing,
+      plannedAssets: plannedAssets.filter((a) => a.sourceAsset.id !== original.id), selections,
+      createId: randomUUID, updatedAtIso: '2026-11-27T01:00:00.000Z',
+    });
+    const retained = ProjectSchema.parse(degraded.project).characters[0]!;
+    if (retained.mode !== 'adaptive-parts') throw new Error('Expected imported parts');
+    const current = retained.parts.find((p) => p.source.sourceId === part.source.sourceId);
+    expect(current?.assetId).toBe(degraded.assetIdMap.get(bitmapAssetId));
+    expect(current?.autoRigBaseline?.originalAssetId).toBeUndefined();
   });
 
   it('performs two-phase project-level ID remapping while preserving local node/source identities and conflict-safe naming', () => {

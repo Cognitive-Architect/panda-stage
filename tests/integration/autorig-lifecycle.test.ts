@@ -1313,6 +1313,7 @@ describe('Project AutoRig Full Disk Lifecycle Integration (V1–V5 + Save/Reopen
                 if (p.partId !== origArmPart.partId || !p.autoRigBaseline) return p;
                 const legacyBaseline = { ...p.autoRigBaseline };
                 delete legacyBaseline.originalAssetId;
+                delete legacyBaseline.originalRestTransform;
                 return { ...p, autoRigBaseline: legacyBaseline };
               }),
             },
@@ -1345,14 +1346,19 @@ describe('Project AutoRig Full Disk Lifecycle Integration (V1–V5 + Save/Reopen
       partId: origArmPart.partId,
       slot: armSlot,
     };
-    const regenerated = await jobService2.regenerateAndReplaceSplitPart({
-      ...legacyRequest, project: currentProj, baseRevision: currentRev, operationId: 'op-r033-regenerate',
-    });
+    // A simultaneous restore without an operation ID cannot reuse the regeneration receipt.
+    const request = { ...legacyRequest, project: currentProj, baseRevision: currentRev };
+    const [regenerated] = await Promise.all([
+      jobService2.regenerateAndReplaceSplitPart(request),
+      expect(jobService2.regenerateAndReplaceSplitPart({ ...request, restoreOriginal: true }))
+        .rejects.toThrow(/无法精确恢复原始分件/u),
+    ]);
     currentProj = regenerated.project;
     currentRev = regenerated.savedRevision;
     const legacyRole = currentProj.characters.find((c) => c.id === splitChar.id) as AdaptivePartsCharacter;
-    expect(legacyRole.parts.find((p) => p.partId === origArmPart.partId)!.autoRigBaseline?.originalAssetId)
-      .toBeUndefined();
+    const afterRegen = legacyRole.parts.find((p) => p.partId === origArmPart.partId)!.autoRigBaseline!;
+    expect(afterRegen.originalAssetId).toBeUndefined();
+    expect(afterRegen.originalRestTransform).toBeUndefined();
     await expect(jobService2.regenerateAndReplaceSplitPart({
       ...legacyRequest, project: currentProj, baseRevision: currentRev,
       restoreOriginal: true, operationId: 'op-r033-restore',

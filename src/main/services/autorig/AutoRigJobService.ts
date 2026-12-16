@@ -1369,7 +1369,8 @@ export class AutoRigJobService {
       throw new Error('草稿缺少源图识别数据，无法单件重生成。');
     }
 
-    const opKey = `${draft.draftId}:part-replace:${input.characterId}:${input.partId}:${input.operationId ?? 'default'}`;
+    const opKind = input.restoreOriginal ? 'part-restore' : 'part-replace';
+    const opKey = `${draft.draftId}:${opKind}:${input.characterId}:${input.partId}:${input.operationId ?? 'default'}`;
     const inflight = this.inFlightCommits.get(opKey) as Promise<AutoRigReplaceSplitPartResult> | undefined;
     if (inflight) return inflight;
     const prev = this.committedReceipts.get(opKey) as AutoRigReplaceSplitPartResult | undefined;
@@ -1426,8 +1427,12 @@ export class AutoRigJobService {
           originalCrop: restoredCrop,
           originalRestTransform: restoredRestTransform,
         } = targetPart.autoRigBaseline;
-        if (!restoredCrop || !restoredRestTransform || !restoredImageMapping ||
-            !isImageMappingValidForAsset(restoredImageMapping, origAsset)) {
+        if (
+          !restoredCrop ||
+          !restoredRestTransform ||
+          !restoredImageMapping ||
+          !isImageMappingValidForAsset(restoredImageMapping, origAsset)
+        ) {
           throw new Error(
             '无法精确恢复原始分件：原始裁剪、装配或图片映射缺失或不匹配。当前部件保持不变，仍可重新生成。',
           );
@@ -1747,6 +1752,8 @@ export class AutoRigJobService {
 
                 // Only capture the current image on first adoption. Identical crop bounds
                 // do not prove identity, and a later split cannot repair missing original geometry.
+                // For a first-time manual part with no prior split coordinates, use the same
+                // neutral anchor on both sides so the round trip preserves its transform and UVs.
                 const original = p.autoRigBaseline ?? {
                   originalAssetId: previousAssetId,
                   originalImageMapping: prevImgMap,
