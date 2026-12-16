@@ -101,6 +101,10 @@ export function characterActionSourceExtentMs(action: LayeredCharacterAction): n
     const last = track.keys.at(-1);
     if (last && last.timeMs > extent) extent = last.timeMs;
   }
+  for (const track of action.boneTracks ?? []) {
+    const last = track.keys.at(-1);
+    if (last && last.timeMs > extent) extent = last.timeMs;
+  }
   return extent;
 }
 

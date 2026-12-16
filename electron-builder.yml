@@ -8,6 +8,13 @@ files:
   - dist-electron/**/*
   - package.json
   - scripts/panda-stage-bootstrap.cjs
+  - '!node_modules/onnxruntime-node/bin/napi-v6/darwin/**/*'
+  - '!node_modules/onnxruntime-node/bin/napi-v6/linux/**/*'
+  - '!node_modules/onnxruntime-node/bin/napi-v6/win32/arm64/**/*'
+  - '!node_modules/onnxruntime-node/bin/napi-v6/win32/x64/DirectML.dll'
+  - '!node_modules/onnxruntime-node/bin/napi-v6/win32/x64/dxcompiler.dll'
+asarUnpack:
+  - node_modules/onnxruntime-node/**/*
 extraResources:
   - from: node_modules/@ffmpeg-installer/win32-x64/ffmpeg.exe
     to: media/ffmpeg.exe
@@ -17,6 +24,8 @@ extraResources:
     to: probe/preview-tone.wav
   - from: resources/licenses
     to: licenses
+  - from: resources/models
+    to: models
   - from: scripts/panda-live.cjs
     to: automation/panda-live.cjs
   - from: resources/automation/panda-live.cmd

@@ -43,9 +43,12 @@ import {
   CHARACTER_BONE_MAX_COUNT,
   CharacterBoneSchema,
   type AdaptivePartsCharacter,
+  type CharacterBitmapSkin,
   type CharacterBone,
   type CharacterBoneRestLocal,
+  type CharacterBoneRigMeta,
 } from '../models/character';
+import type { CharacterSemanticSlot } from '../character-semantic-slots';
 import { CharacterBonePoseValuesSchema, type CharacterBonePoseValues } from '../models/characterBonePose';
 import { ProjectSchema, type Project } from '../models/project';
 import { isValidFrameTime } from '../timeline/frame-grid';
@@ -69,6 +72,8 @@ export interface CharacterBoneCreateInput {
   readonly minDeg?: number;
   readonly maxDeg?: number;
   readonly inheritRotation?: boolean;
+  readonly semanticSlot?: CharacterSemanticSlot;
+  readonly rigMeta?: CharacterBoneRigMeta;
 }
 
 export interface CharacterBoneUpdateInput {
@@ -78,6 +83,8 @@ export interface CharacterBoneUpdateInput {
   readonly minDeg?: number | null;
   readonly maxDeg?: number | null;
   readonly inheritRotation?: boolean | null;
+  readonly semanticSlot?: CharacterSemanticSlot | null;
+  readonly rigMeta?: CharacterBoneRigMeta | null;
 }
 
 export interface CharacterBonePoseInput {
@@ -408,6 +415,8 @@ export class CharacterBoneService {
       ...(input.minDeg !== undefined ? { minDeg: input.minDeg } : {}),
       ...(input.maxDeg !== undefined ? { maxDeg: input.maxDeg } : {}),
       ...(input.inheritRotation !== undefined ? { inheritRotation: input.inheritRotation } : {}),
+      ...(input.semanticSlot !== undefined ? { semanticSlot: input.semanticSlot } : {}),
+      ...(input.rigMeta !== undefined ? { rigMeta: input.rigMeta } : {}),
     });
     return replaceAdaptiveCharacter(project, character, {
       ...character,
@@ -441,6 +450,12 @@ export class CharacterBoneService {
         ...(patch.inheritRotation === null
           ? { inheritRotation: undefined }
           : patch.inheritRotation !== undefined ? { inheritRotation: patch.inheritRotation } : {}),
+        ...(patch.semanticSlot === null
+          ? { semanticSlot: undefined }
+          : patch.semanticSlot !== undefined ? { semanticSlot: patch.semanticSlot } : {}),
+        ...(patch.rigMeta === null
+          ? { rigMeta: undefined }
+          : patch.rigMeta !== undefined ? { rigMeta: patch.rigMeta } : {}),
       });
     });
     const current = character.bones ?? [];
@@ -531,6 +546,35 @@ export class CharacterBoneService {
       partIds: new Set(character.parts.map((part) => part.partId)),
       boneIds: remainingBoneIds,
     });
+    const prunedBitmapSkins = (character.bitmapSkins ?? []).flatMap((skin): CharacterBitmapSkin[] => {
+      const nextBindBones = skin.bindBones.filter((entry) => remainingBoneIds.has(entry.boneId));
+      if (nextBindBones.length === 0) return [];
+      const fallbackBoneId = nextBindBones[0]!.boneId;
+      const nextWeights = skin.weights.map((vw) => {
+        const kept = vw.influences.filter((inf) => remainingBoneIds.has(inf.boneId) && inf.weight > 0);
+        if (kept.length === 0) {
+          return { vertexIndex: vw.vertexIndex, influences: [{ boneId: fallbackBoneId, weight: 1 }] };
+        }
+        const total = kept.reduce((sum, inf) => sum + inf.weight, 0);
+        return {
+          vertexIndex: vw.vertexIndex,
+          influences: kept.map((inf) => ({ boneId: inf.boneId, weight: inf.weight / total })),
+        };
+      });
+      return [{ ...skin, bindBones: nextBindBones, weights: nextWeights }];
+    });
+    const nextBindPose = character.bindPose
+      ? Object.fromEntries(Object.entries(character.bindPose).filter(([id]) => remainingBoneIds.has(id)))
+      : undefined;
+    const nextActions = character.actions?.flatMap((action) => {
+      if (!('kind' in action) || !action.boneTracks?.length) return [action];
+      const remainingBoneTracks = action.boneTracks.filter((track) => remainingBoneIds.has(track.boneId));
+      if (remainingBoneTracks.length === 0 && action.tracks.length === 0) return [];
+      return [{
+        ...action,
+        ...(remainingBoneTracks.length > 0 ? { boneTracks: remainingBoneTracks } : { boneTracks: undefined }),
+      }];
+    });
     const bodyPoses = character.bodyPoses?.flatMap(pose => {
       if (!pose.bones?.some(entry => descendants.has(entry.boneId))) return [pose];
       const remaining = pose.bones.filter(entry => !descendants.has(entry.boneId));
@@ -541,6 +585,9 @@ export class CharacterBoneService {
       ...character,
       ...(bones.length === 0 ? { bones: undefined } : { bones }),
       ...(character.bodyPoses ? { bodyPoses } : {}),
+      ...(character.actions ? { actions: nextActions?.length ? nextActions : undefined } : {}),
+      ...(nextBindPose ? { bindPose: Object.keys(nextBindPose).length ? nextBindPose : undefined } : {}),
+      ...(character.bitmapSkins ? { bitmapSkins: prunedBitmapSkins.length > 0 ? prunedBitmapSkins : undefined } : {}),
       ...(prunedSkins.changed
         ? { vectorSkins: prunedSkins.skins.length > 0 ? prunedSkins.skins : undefined }
         : {}),

@@ -3,6 +3,7 @@ import { listShotTakes } from '../../domain/services/ShotTakeService';
 import { reverseDirectorReview } from './desktopAutomationDirector';
 import { executeDesktopRehearsal } from './desktopAutomationRehearsal';
 import { applyDesktopAction, applyDesktopActionSource } from './desktopAutomationActionSource';
+import { isAutoRigDesktopCommand } from './desktopAutomationAutoRig';
 import { prepareDialogueSchedule } from './desktopAutomationSchedule';
 import { editFaceMotion, editPartMotion, prepareMotionMapping } from './desktopAutomationPartMotion';
 import { SubtitleStyleService } from '../../domain/services/SubtitleStyleService';
@@ -723,7 +724,10 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       return outcome(current.revision, { command: command.name, ...change.value });
     }
     if (command.name === 'shot.create' || command.name === 'shot.rename') {
-      return commitOne(command);
+      if (isAutoRigDesktopCommand(command)) {
+      return fail('COMMAND_FAILED', 'AutoRig commands must execute through the async automation pipeline.');
+    }
+    return commitOne(command);
     }
     if (command.name === 'arrangement.edit') {
       if (command.expectedRevision !== current.revision) return fail('COMMAND_FAILED', '工程已变化，请重新读取。');
@@ -856,6 +860,9 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       const change = editProject(current.project, { ...command, name: 'recipe.apply' });
       if (!previewDraft(change.project, command.shotId)) return fail('COMMAND_FAILED', 'Select the requested shot and close any existing preview first.');
       return outcome(current.revision, { command: command.name, ...change.target });
+    }
+    if (isAutoRigDesktopCommand(command)) {
+      return fail('COMMAND_FAILED', 'AutoRig commands must execute through the async automation pipeline.');
     }
     return commitOne(command);
   } catch (error) {

@@ -234,6 +234,14 @@ function visitAssetReferences(project: Project, register: RegisterReference, onl
     if (character.mode === 'adaptive-parts') {
       character.parts.forEach((part, partIndex) => {
         const visualSource = resolveCharacterPartVisualSource(part);
+        const originalId = part.autoRigBaseline?.originalAssetId;
+        if (originalId && (visualSource.kind !== 'image' || originalId !== visualSource.assetId)) {
+          add(originalId, {
+            kind: 'character-part',
+            path: `characters[${characterIndex}].parts[${partIndex}].autoRigBaseline.originalAssetId`,
+            label: `Character "${character.name}" Part ${part.displayName ?? part.partId} (original split asset)`,
+          });
+        }
         if (visualSource.kind !== 'image') {
           return;
         }

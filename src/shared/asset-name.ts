@@ -7,6 +7,7 @@
 export type AssetFileExtension =
   | '.png'
   | '.svg'
+  | '.webp'
   | '.jpg'
   | '.jpeg'
   | '.mp3'

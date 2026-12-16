@@ -83,6 +83,11 @@ import {
   resolveCharacterActionSourceSample,
   type CharacterActionSourceMapping,
 } from './character-action-source-time';
+import {
+  mixCharacterActionSegments,
+  resolveActionEventEffectiveWeight,
+  type CharacterActionMixSegment,
+} from './character-action-mix';
 import { evaluateLayerPinWarp, type EvaluatedPinWarp } from './pin-warp';
 
 /**
@@ -155,13 +160,15 @@ export interface EvaluatedLayer {
     /** Export can floor the continuous sample below the authored on-frame visibility switch. */
     visibilityTimeMs?: number;
     /** Present for overlaps or partial-weight playback; each source keeps its own clock. */
-    mix?: readonly import('./character-part-animation').LayeredPartActionSample[];
+    mix?: readonly CharacterActionMixSegment[];
     action: LayeredCharacterAction;
     localTimeMs: number;
     sourceFrameTimeMs: number;
     loopIndex: number;
     holding: boolean;
     mapping: CharacterActionSourceMapping;
+    /** R006: Full NLA-mixed Part values across overlapping/masked/blended layered action segments. */
+    mixedPartValues?: EvaluatedAnimationValue[];
   };
   talkingAnimationElapsedMs?: number | 'rest';
   /** Transient source-canvas projection for a formal animation instance. */
@@ -1073,7 +1080,7 @@ function evaluatePreparedShot(
     const activeActions = layer.source.kind === 'character'
       ? preparedEvents.characterActions?.filter((event) =>
           event.startMs <= timeMs &&
-          timeMs < event.endMs,
+          timeMs < event.endMs && resolveActionEventEffectiveWeight(event, timeMs) > 0,
         )
       : undefined;
     const actionEvent = activeActions?.[0];
@@ -1152,24 +1159,6 @@ function evaluatePreparedShot(
           };
         })()
       : undefined;
-    const mixedSamples = primaryLayeredAction && activeActions &&
-      (activeActions.length > 1 || (actionEvent?.weight ?? 1) !== 1)
-      ? [...activeActions].sort((a, b) => a.id.localeCompare(b.id)).flatMap(event => {
-          const action = resolveCharacterActionForLayer(character, event.actionId, layer.id);
-          if (!action || !('kind' in action) || event.weight === 0) return [];
-          return [{
-            eventId: event.id, action, weight: event.weight ?? 1,
-            localTimeMs: resolveCharacterActionSourceSample(event, action, timeMs)?.continuousSourceTimeMs
-              ?? timeMs - event.startMs,
-            visibilityTimeMs: options?.graphicFrameTimeMs === undefined ? undefined
-              : resolveCharacterActionSourceSample(event, action, options.graphicFrameTimeMs)?.continuousSourceTimeMs
-                ?? options.graphicFrameTimeMs - event.startMs,
-          }];
-        })
-      : undefined;
-    const layeredCharacterAction = mixedSamples === undefined
-      ? primaryLayeredAction
-      : mixedSamples.length && primaryLayeredAction ? { ...primaryLayeredAction, mix: mixedSamples } : undefined;
     const layerEvents = preparedEvents.authored;
     const characterPartAttachments = character?.mode === 'adaptive-parts' &&
       layerEvents.some(event => event.type === 'character-part-attachment')
@@ -1247,14 +1236,94 @@ function evaluatePreparedShot(
     const hasControllerDrivenBone = Boolean(
       controllerComposition?.values.some((entry) => entry.target.kind === 'character-bone'),
     );
+    // V5 / R006: Evaluate overlapping/blended NLA layered character action segments
+    // across BOTH Part tracks AND Bone tracks (even for pure-Part characters without bones!).
+    let actionMixedBoneValues: EvaluatedAnimationValue[] | undefined;
+    let actionMixedPartValues: EvaluatedAnimationValue[] | undefined;
+    const activeLayeredSegments: CharacterActionMixSegment[] = [];
+    if (character?.mode === 'adaptive-parts') {
+      for (const ev of preparedEvents.characterActions ?? []) {
+        if (timeMs < ev.startMs || timeMs > ev.endMs) continue;
+        // Half-open unless at exact shot end matching event end
+        if (timeMs === ev.endMs && timeMs < shot.durationMs) continue;
+        const act = resolveCharacterActionForLayer(character, ev.actionId, layer.id);
+        if (!act || !('kind' in act)) continue;
+        const sample = resolveCharacterActionSourceSample(ev, act, timeMs);
+        const localTimeMs = sample ? sample.continuousSourceTimeMs : Math.max(0, timeMs - ev.startMs);
+        const effectiveWeight = resolveActionEventEffectiveWeight(ev, timeMs);
+        if (effectiveWeight <= 0) continue;
+        activeLayeredSegments.push({
+          eventId: ev.id,
+          eventStartMs: ev.startMs,
+          priority: ev.priority ?? 0,
+          weight: effectiveWeight,
+          blendMode: ev.blendMode ?? 'override',
+          ...(ev.mask ? { mask: ev.mask } : {}),
+          action: act,
+          localTimeMs,
+          ...(options?.graphicFrameTimeMs !== undefined ? {
+            visibilityTimeMs: resolveCharacterActionSourceSample(ev, act, options.graphicFrameTimeMs)?.continuousSourceTimeMs ?? localTimeMs,
+          } : {}),
+          ...(ev.amplitudeScale !== undefined ? { amplitudeScale: ev.amplitudeScale } : {}),
+          ...(ev.directionSign !== undefined ? { directionSign: ev.directionSign } : {}),
+        });
+      }
+      const hasBoneActionTracks = activeLayeredSegments.some((seg) => (seg.action.boneTracks?.length ?? 0) > 0);
+      const hasPartActionTracks = activeLayeredSegments.some((seg) => seg.action.tracks.length > 0);
+      const requiresNlaPartMix =
+        hasPartActionTracks &&
+        (activeLayeredSegments.length > 1 ||
+          activeLayeredSegments.some(
+            (seg) =>
+              seg.weight < 1 ||
+              seg.blendMode === 'additive' ||
+              seg.mask !== undefined ||
+              seg.amplitudeScale !== undefined ||
+              seg.directionSign !== undefined,
+          ));
+      if ((hasBoneActionTracks && (character.bones?.length ?? 0) > 0) || requiresNlaPartMix) {
+        const mixed = mixCharacterActionSegments({
+          layerId: layer.id,
+          character,
+          segments: activeLayeredSegments,
+          baseValues: animationValues ?? [],
+        });
+        if (hasBoneActionTracks && (character.bones?.length ?? 0) > 0) {
+          const boneOnly = mixed.values.filter((v) => v.target.kind === 'character-bone');
+          if (boneOnly.length > 0) actionMixedBoneValues = boneOnly;
+        }
+        if (requiresNlaPartMix) {
+          const partOnly = mixed.values.filter((v) => v.target.kind === 'character-part');
+          actionMixedPartValues = partOnly;
+        }
+      }
+    }
+
+    const boneEvalValues = actionMixedBoneValues
+      ? (() => {
+          const byKey = new Map<string, EvaluatedAnimationValue>();
+          for (const entry of animationValues ?? []) {
+            if (entry.target.kind === 'character-bone') {
+              byKey.set(`${entry.target.boneId}:${entry.property}`, entry);
+            }
+          }
+          for (const entry of actionMixedBoneValues) {
+            if (entry.target.kind === 'character-bone') {
+              byKey.set(`${entry.target.boneId}:${entry.property}`, entry);
+            }
+          }
+          return [...byKey.values()];
+        })()
+      : (animationValues ?? []);
+
     const characterBonePose =
-      (clip?.adaptiveBasis || layer.characterBoneBasePose || hasControllerDrivenBone) &&
+      (clip?.adaptiveBasis || layer.characterBoneBasePose || hasControllerDrivenBone || Boolean(actionMixedBoneValues?.length)) &&
       character?.mode === 'adaptive-parts' &&
       (character.bones?.length ?? 0) > 0
         ? evaluatedCharacterBonePoseList(
             evaluateCharacterBonePose({
               character,
-              values: animationValues ?? [],
+              values: boneEvalValues,
               layerId: layer.id,
             }),
           )
@@ -1306,7 +1375,14 @@ function evaluatePreparedShot(
           ? preTrack.currentExpressionId
           : controllerComposition?.expressionId ?? preTrack.currentExpressionId,
       ...(activeCharacterAction ? { characterAction: activeCharacterAction } : {}),
-      ...(layeredCharacterAction ? { layeredCharacterAction } : {}),
+      ...(primaryLayeredAction ? {
+        layeredCharacterAction: {
+          ...primaryLayeredAction,
+          ...(actionMixedPartValues ? { mixedPartValues: actionMixedPartValues } : {}),
+          ...(activeLayeredSegments.length > 1 || activeLayeredSegments.some(segment => segment.weight < 1)
+            ? { mix: activeLayeredSegments } : {}),
+        },
+      } : {}),
       mouthOverrideAssetId: mouthOpenOverride?.mouthOverrideAssetId ?? null,
       ...(mouthOpenOverride?.mouthOpen ? { mouthOpen: true } : {}),
       ...(actionFrame && actionAnimation

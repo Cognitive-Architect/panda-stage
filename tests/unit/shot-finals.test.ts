@@ -15,6 +15,13 @@ function open(project: Project = buildProject()) {
 }
 
 describe('approved shots', () => {
+  it('preserves a V64 approval when upgrading to the combined project format', () => {
+    const { read } = open();
+    const restored = migrateProject({ ...read(), schemaVersion: 64 });
+    expect(restored.shotFinals).toEqual(read().shotFinals);
+    expect(shotApproval(restored, IDS.shot)?.status).toBe('approved');
+  });
+
   it('protects edits, takes and removal without freezing other shots or adding history for a failed edit', () => {
     const { current, store, read } = open();
     expect(shotApproval(read(), IDS.shot)).toEqual({ status: 'approved', changed: [] });

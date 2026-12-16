@@ -27,6 +27,7 @@ import {
 } from '../../../domain';
 import type { StageLayerRenderInstruction } from '../../../shared/stage/layer-render-contract';
 import { PinWarpEditorLayer } from './PinWarpEditorLayer';
+import { PinWarpImage } from '../../stage/PinWarpImage';
 import type { PinWarpEditSessionDescriptor } from './pinWarpEditorFrame';
 import type {
   PositionAuthoringCommitResult,
@@ -486,6 +487,19 @@ export function SelectableLayer({
           pinWarp={pinWarp}
           plainBounds={plainVisualBounds}
         />
+      );
+    }
+    if (part.bitmapSkin && partImage) {
+      return (
+        <Group
+          key={part.partId}
+          listening={listening}
+          opacity={part.opacity ?? 1}
+          onClick={select}
+          onTap={select}
+        >
+          <PinWarpImage image={partImage} mesh={part.bitmapSkin} />
+        </Group>
       );
     }
     return (

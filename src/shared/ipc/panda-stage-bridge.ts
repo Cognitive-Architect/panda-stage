@@ -7,6 +7,7 @@ import type { flaInvoke } from './invoke/fla';
 import type { recoveryInvoke } from './invoke/recovery';
 import type { recentProjectsInvoke } from './invoke/recent-projects';
 import type { projectResourceImportInvoke } from './invoke/project-resource-import';
+import type { autorigInvoke } from './invoke/autorig';
 import type { AssetCanvasImageSourceChanges } from '../asset-canvas-image-api';
 import type { AssetImportProjectRequest, AssetImportResponse } from '../asset-import-api';
 import type { AutosaveTrackRequest, AutosaveUpdateRequest, RecoveryError } from '../recovery-api';
@@ -180,5 +181,18 @@ export interface PandaStageBridge {
     frameSequenceCommit: ContractInvoke<typeof flaInvoke.frameSequenceCommit>;
     commitGraphicInstance: ContractInvoke<typeof flaInvoke.commitGraphicInstance>;
     frameSequenceProgressSubscribe(callback: (progress: FlaFrameSequenceProgress) => void): Unsubscribe;
+  };
+  readonly autorig: {
+    runtimeStatus(): Promise<ContractResponse<typeof autorigInvoke.runtimeStatus>>;
+    prepareImage: ContractInvoke<typeof autorigInvoke.prepareImage>;
+    startImageJob: ContractInvoke<typeof autorigInvoke.startImageJob>;
+    retryJob: ContractInvoke<typeof autorigInvoke.retryJob>;
+    editDraft: ContractInvoke<typeof autorigInvoke.editDraft>;
+    inspectDraft: ContractInvoke<typeof autorigInvoke.inspectDraft>;
+    applyImage: ContractInvoke<typeof autorigInvoke.applyImage>;
+    materializeSplit: ContractInvoke<typeof autorigInvoke.materializeSplit>;
+    replaceSplitPart: ContractInvoke<typeof autorigInvoke.replaceSplitPart>;
+    generateBitmapSkin: ContractInvoke<typeof autorigInvoke.generateBitmapSkin>;
+    cancelJob: ContractInvoke<typeof autorigInvoke.cancelJob>;
   };
 }
