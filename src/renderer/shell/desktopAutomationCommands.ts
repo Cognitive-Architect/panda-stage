@@ -1,3 +1,4 @@
+import { listShotTakes } from '../../domain/services/ShotTakeService';
 import { reverseDirectorReview } from './desktopAutomationDirector';
 import { executeDesktopRehearsal } from './desktopAutomationRehearsal';
 import { applyDesktopAction, applyDesktopActionSource } from './desktopAutomationActionSource';
@@ -66,7 +67,8 @@ function readState(request: DesktopAutomationRendererRequest): DesktopAutomation
     appVersion: request.appVersion,
     session: { sessionId: request.sessionId, projectId: project.id, instanceId },
     project: { id: project.id, name: project.name, schemaVersion: project.schemaVersion, revision, dirty },
-    shots: project.shots.map(({ id, name, durationMs }) => ({ id, name, durationMs })),
+    shots: project.shots.map(({ id, name, durationMs }) => ({ id, name, durationMs,
+      ...(project.shotTakes && { takes: listShotTakes(project, id) }) })),
     shot: shot ? { id: shot.id, name: shot.name, durationMs: shot.durationMs,
       playheadMs: timelineUiStore.getSnapshot().currentTimeMs,
       ...(shot.creativeIntents?.length ? { arrangements: shot.creativeIntents } : {}),

@@ -69,6 +69,8 @@
 
 - `character.create` 用已有项目图片 `assetId` 和 `title` 创建整图角色，返回角色和默认表情 ID。`character.bone.create` 对已有分件骨骼角色按 `characterId` 创建骨骼，`bone` 中显式指定父骨骼（根为 null）；两者共享原有领域校验、会话版本与撤销历史。
 
+- 用 `state` 或 `production-context` 的 `shots` 查询每镜的 `takes`。有方案时列出 `id / name / active`。在 `shot.edit` 中传 `shotId` 和 `edit: {"kind":"take","action":{"kind":"fork","name":"后跳"}}`，第一次会保留「原版」并进入新方案。照常做动作、对白或运镜，更改会跟着当前演法保留。
+- 切换用 `action: {"kind":"switch","takeId":"…"}`。可按 ID `rename` 并传新 `name`，或 `delete` 未启用的方案并传 `confirm: true`。与普通编辑共用修订号和撤销重做。切换后重新读取当前对象和时间范围。方案随工程保存，清空渲染缓存不丢方案。删除镜头会一并移除其方案。共享场景请先独立，引用失效或涉及已锁定图层时按提示处理。
 - `shot.from-template` 从工程已有模板建镜头；`shot.edit` 支持时长、顺序、复制（完整或只复制结构）。`edit: {kind: "delete", confirm: true}` 显式删除已指定镜头，素材和角色保留；删除当前镜头时走正式的相邻镜头选择。
 - `layer.place` 传正式 `shotId`，用 `source.kind` 选择已有图片、角色、动画或控制层。图片可以在同次提交中设为背景；动画需传镜头局部 `startTimeMs`。角色可指定已存在的表情。成功返回正式镜头、图层 ID，不跳转当前视图。
 - `layer.edit` 提供重命名、锁定、调整层序、安全删除；删除需要明确 `timeMs` 以计算依附物的有效位置，受保护的背景或锁定层不能直接删。以上写入需要当前 `session` 和 `expectedRevision`。`layer.edit` 的 `edit: {kind: "transform", scope: "base", mode: "relative", transform: {x: 30}}` 在原有坐标基础上加 30 像素。也可用 `absolute` 指定基值；旋转用度、缩放用倍率、透明度用 0–1，不把现有关键帧改成基础值。
