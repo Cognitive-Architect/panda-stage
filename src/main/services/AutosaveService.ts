@@ -595,6 +595,7 @@ export class AutosaveService {
         `Autosave open Project instance mismatch at ${session.projectRoot}.`,
       );
     }
+    const previousInstanceId = session.openInstanceId;
     if (
       session.openInstanceId === null &&
       request.openInstanceId !== undefined
@@ -608,9 +609,9 @@ export class AutosaveService {
       this.tryConsumeRestoreReceipt(session, request);
     }
     const wasDirty = session.dirty;
-    session.updateToken = randomUUID();
-    session.project = request.revision === session.revision && projectsEqual(session.project, request.project)
-      ? session.project : request.project;
+    const sameContent = request.revision === session.revision && projectsEqual(session.project, request.project);
+    if (!sameContent || session.openInstanceId !== previousInstanceId) session.updateToken = randomUUID();
+    if (!sameContent) session.project = request.project;
     session.dirty = request.dirty;
     session.revision = request.revision;
     for (const [token, receipt] of session.issuedRestoreReceipts) {

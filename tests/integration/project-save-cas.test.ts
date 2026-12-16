@@ -284,6 +284,7 @@ describe('formal tracked Project save', () => {
     const enteredCommit = deferred();
     const releaseCommit = deferred();
     let pauseCommit = false;
+    let echoIdenticalSaveSnapshot = false;
     let immutableUntouchedShot: Project['shots'][number] | undefined;
     const savedCallback = vi.fn((projectRoot: string, project: Project, savedRevision?: number) => {
       autosave.markFormalSaved(projectRoot, project, savedRevision!);
@@ -299,6 +300,7 @@ describe('formal tracked Project save', () => {
       onProjectSaved: savedCallback,
       fileSystem: new ProjectFileSystemService({
         async beforeAtomicReplace() {
+          if (echoIdenticalSaveSnapshot) autosave.update(autosave.getProjectSnapshot(root)!);
           if (!pauseCommit) return;
           enteredCommit.resolve();
           await releaseCommit.promise;
@@ -338,7 +340,9 @@ describe('formal tracked Project save', () => {
     }));
     await shell.syncAutosave(store.getSnapshot());
     editFirst('First edited 镜头');
+    echoIdenticalSaveSnapshot = true;
     expect(await shell.saveCurrentProject()).toMatchObject({ ok: true, savedRevision: 1 });
+    echoIdenticalSaveSnapshot = false;
     expect(saveTracked.mock.calls[0]![0]).not.toHaveProperty('project');
     expect(immutableUntouchedShot).toBeDefined();
     expect(legacySave).not.toHaveBeenCalled();
