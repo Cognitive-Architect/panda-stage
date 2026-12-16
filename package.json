@@ -91,6 +91,7 @@
     "verify:preview-long-audio": "pnpm build && cross-env PANDA_R06_AUDIO_CASE=long-wav electron scripts/verify-r06-preview-audio.cjs"
   },
   "dependencies": {
+    "@noble/hashes": "1.4.0",
     "@radix-ui/react-context-menu": "2.2.16",
     "@radix-ui/react-dropdown-menu": "2.1.16",
     "dockview-react": "8.10.0",

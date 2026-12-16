@@ -1,3 +1,4 @@
+import { assertShotEditable } from '../models/shotFinal';
 import { ProjectSchema, type Project } from '../models/project';
 import { ShotSchema, type Shot } from '../models/shot';
 import { ShotTakeActionSchema, ShotTakeSetSchema, type ShotTakeAction, type ShotTakeSet } from '../models/shotTake';
@@ -34,6 +35,7 @@ export function preserveShotTakes(previous: Project, next: Project): Project {
 
 export function editShotTake(project: Project, shotId: string, input: ShotTakeAction,
   createId: () => string = () => crypto.randomUUID()): Project {
+  assertShotEditable(project, shotId);
   const action = ShotTakeActionSchema.parse(input);
   const shot = project.shots.find(s => s.id === shotId);
   if (!shot) throw new Error('找不到目标镜头。');

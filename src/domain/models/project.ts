@@ -15,6 +15,7 @@ import { validateProjectReferences } from '../validators/projectReferences';
 import { AssetSchema } from './asset';
 import { CharacterSchema, VoiceProfileSchema } from './character';
 import { IdSchema, IsoDateTimeSchema, NameSchema } from './common';
+import { ShotFinalSchema } from './shotFinal';
 import { ShotSchema } from './shot';
 import { SubtitleStyleSchema } from './subtitle';
 import { ShotTemplateSchema } from './shotTemplate';
@@ -42,6 +43,8 @@ const ProjectDataSchema = z
     voiceProfiles: z.array(VoiceProfileSchema),
     subtitleStyles: z.array(SubtitleStyleSchema).min(1),
     shots: z.array(ShotSchema),
+    shotFinals: z.array(ShotFinalSchema).refine(items => new Set(items.map(s => s.shotId)).size === items.length,
+      'Each Shot has at most one approval.').optional(),
     shotTakes: z.array(ShotTakeSetSchema).refine(sets => new Set(sets.map(s => s.shotId)).size === sets.length,
       'Each Shot has at most one take set.').optional(),
     createdAt: IsoDateTimeSchema,
@@ -117,7 +120,9 @@ function validateMotionBasisReferences(
 
 /** The single formal project schema; unsupported versions are rejected by `migrateProject`. */
 export const ProjectSchema = ProjectDataSchema.superRefine(validateProjectReferences)
-  .superRefine(validateMotionBasisReferences);
+  .superRefine(validateMotionBasisReferences)
+  .refine(project => !project.shotFinals?.some(item => !project.shots.some(s => s.id === item.shotId)),
+    '请先解除镜头定稿再移除镜头。');
 
 export type ProjectData = z.infer<typeof ProjectDataSchema>;
 export type Project = z.infer<typeof ProjectSchema>;

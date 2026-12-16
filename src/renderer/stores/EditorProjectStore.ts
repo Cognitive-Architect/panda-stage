@@ -1,3 +1,4 @@
+import { guardFinalShots } from '../../domain/services/ShotFinalService';
 import { preserveShotTakes } from '../../domain/services/ShotTakeService';
 import {
   ProjectSchema,
@@ -309,6 +310,7 @@ export class EditorProjectStore {
       previous,
       reconcileFlaGraphicLayerOverrides(previous, canonical),
     ));
+    guardFinalShots(previous, project);
     const nextJson = JSON.stringify(project);
     if (nextJson === (beforeJson ?? JSON.stringify(current.project))) {
       return { project: current.project, changed: false };
