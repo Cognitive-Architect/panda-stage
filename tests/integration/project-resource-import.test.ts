@@ -827,7 +827,8 @@ describe('ProjectResourceImportService integration', () => {
     const original = shotService.create(rigged, { name: '同一场戏', durationMs: 3000 });
     const shotId = original.shots[0]!.id;
     const lead = layers.createFromAdaptiveCharacter(original, shotId, characterId, { x: 300, y: 300 });
-    const { builtInKey: _builtin, ...idle } = BUILTIN_UNIVERSAL_MOTIONS[0]!;
+    const { builtInKey, ...idle } = BUILTIN_UNIVERSAL_MOTIONS[0]!;
+    expect(builtInKey).toBe('builtin:idle');
     const motion = { ...idle, id: randomUUID(), name: '自定义呼吸', channels: idle.channels.filter(channel => channel.slot === 'torso') };
     const primary = applyUniversalMotionRetarget({ ...lead.project, universalMotions: [motion] }, motion.id,
       { shotId, layerId: lead.layer.id, startMs: 0, rules: [{ sourceSlot: 'torso', targetBoneId: boneId, mirror: false, translationScale: 1, translationScaleMode: 'auto-proportion', amplitudeScale: 1 }] }).project;
