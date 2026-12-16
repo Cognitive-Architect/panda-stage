@@ -1646,6 +1646,7 @@ export function buildProjectResourceImportPreview(
   selections: readonly ProjectResourceImportSelection[],
   reuseIdenticalAssets = false,
   reuseDefinitions: readonly ProjectResourceReuseSelection[] = [],
+  canReuseAsset: (source: Asset, target: Asset) => boolean = () => true,
 ): ProjectResourceImportPreviewPlan {
   const closure = collectProjectResourceClosure(sourceProject, selections);
   const actions = planActionImports(sourceProject, targetProject, selections);
@@ -1710,7 +1711,7 @@ export function buildProjectResourceImportPreview(
 
   let reusableAssetCount = 0;
   for (const asset of effectiveScope.assetsToTransfer) {
-    if (findProvablyReusableTargetAsset(targetProject, asset)) {
+    if (findProvablyReusableTargetAssets(targetProject, asset).some(target => canReuseAsset(asset, target))) {
       reusableAssetCount += 1;
     }
   }

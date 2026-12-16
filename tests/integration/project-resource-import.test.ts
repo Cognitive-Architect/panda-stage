@@ -522,13 +522,15 @@ describe('ProjectResourceImportService integration', () => {
     bytes.writeUInt32LE(16, 16); bytes.writeUInt16LE(1, 20); bytes.writeUInt16LE(1, 22);
     bytes.writeUInt32LE(8000, 24); bytes.writeUInt32LE(16000, 28); bytes.writeUInt16LE(2, 32);
     bytes.writeUInt16LE(16, 34); bytes.write('data', 36); bytes.writeUInt32LE(bytes.length - 44, 40);
-    const audioId = randomUUID();
+    const audioId = randomUUID(), alternateSoundId = randomUUID();
     await writeFile(path.join(sourceRoot, 'assets', 'cue.wav'), bytes);
+    await writeFile(path.join(sourceRoot, 'assets', 'cue-other.wav'), bytes);
     const source = ProjectSchema.parse({ ...sourceProject, assets: [...sourceProject.assets.map(asset =>
       asset.id === bgAssetId || asset.id === propAssetId ? { ...asset, name: '同名图' } : asset), {
       id: audioId, name: '提示音', kind: 'audio', durationMs: 1000, relativePath: 'assets/cue.wav',
       mimeType: 'audio/wav', sha256: sha256(bytes),
-    }] });
+    }, { id: alternateSoundId, name: '提示音', kind: 'audio', durationMs: 1000,
+      relativePath: 'assets/cue-other.wav', mimeType: 'audio/wav', sha256: sha256(bytes) }] });
     const sourceFile = path.join(sourceRoot, 'project.json');
     const original = JSON.stringify(source);
     await writeFile(sourceFile, original);
@@ -541,18 +543,19 @@ describe('ProjectResourceImportService integration', () => {
     })));
     expect(sound!.version.id).toBe(retry!.version.id);
     expect(retry!.entry.versions).toHaveLength(1);
+    const frozenSound = await library.publishResource({ ...input, resource: { kind: 'audio', id: alternateSoundId } });
     const graphic = await library.publishResource({ ...input, resource: { kind: 'animation', id: graphicId } });
     const firstImage = await library.publishResource({ ...input, resource: { kind: 'image', id: bgAssetId } });
     const secondImage = await library.publishResource({ ...input, resource: { kind: 'image', id: propAssetId } });
     expect(firstImage.entry.id).not.toBe(secondImage.entry.id);
-    expect((await library.list(libraryDirectory)).map(entry => entry.kind)).toEqual(['audio', 'animation', 'image', 'image']);
+    expect((await library.list(libraryDirectory)).map(entry => entry.kind)).toEqual(['audio', 'audio', 'animation', 'image', 'image']);
     const doc = await projects.createAt(dir, 'target', { name: '目标' });
     let scope = { projectRoot: doc.projectRoot, project: doc.project, baseRevision: 0, openInstanceId: 44 };
     const readSnapshot = () => ({ ...scope, revision: scope.baseRevision });
     const importer = new ProjectResourceImportService({ projectService: projects, getCurrentProjectSnapshot: readSnapshot });
-    for (const { entry } of [sound!, graphic, firstImage, secondImage]) {
+    for (const { entry } of [sound!, frozenSound, graphic, firstImage, secondImage]) {
       const result = await runLibraryOperation({ library, resources: importer, readSnapshot },
-        libraryDirectory, { kind: 'select', entryId: entry.id, mode: entry.kind === 'audio' ? 'follow' : entry.kind === 'image' ? 'frozen' : 'independent' }, scope);
+        libraryDirectory, { kind: 'select', entryId: entry.id, mode: entry.id === sound!.entry.id ? 'follow' : entry.kind === 'audio' || entry.kind === 'image' ? 'frozen' : 'independent' }, scope);
       if (!result.selection?.ok || result.selection.status !== 'selected') throw new Error('No selected package.');
       expect(result.selection.items).toMatchObject([{ id: entry.definitionId, kind: entry.kind }]);
       expect(result.selection.items).toHaveLength(1);
@@ -566,9 +569,12 @@ describe('ProjectResourceImportService integration', () => {
     expect(images).toHaveLength(2);
     expect(images.map(row => opened.assets.find(asset => asset.id === row.targetId)?.sha256)).toEqual([sha256(TINY_PNG_B), sha256(TINY_PNG_A)]);
     expect(opened.animations[0]).toMatchObject({ kind: 'fla-graphic', name: 'HeroGraphic' });
-    const soundBinding = opened.libraryInstallations?.find(row => row.kind === 'audio');
+    const soundBinding = opened.libraryInstallations?.find(row => row.entryId === sound!.entry.id);
+    const frozenBinding = opened.libraryInstallations?.find(row => row.entryId === frozenSound.entry.id);
+    expect(frozenBinding).toMatchObject({ mode: 'frozen', versionId: frozenSound.version.id });
+    expect(frozenBinding?.targetId).not.toBe(soundBinding?.targetId);
     expect(soundBinding).toMatchObject({ targetId: opened.assets.find(asset => asset.kind === 'audio')?.id, mode: 'follow' });
-    expect(opened.libraryInstallations?.map(row => row.mode)).toEqual(['follow', 'independent', 'frozen', 'frozen']);
+    expect(opened.libraryInstallations?.map(row => row.mode)).toEqual(['follow', 'frozen', 'independent', 'frozen', 'frozen']);
     const updatedAudio = Buffer.from(bytes);
     updatedAudio.writeInt16LE(1400, 44);
     await writeFile(path.join(sourceRoot, 'assets', 'cue.wav'), updatedAudio);
@@ -589,7 +595,11 @@ describe('ProjectResourceImportService integration', () => {
       resources: [requested.selection.recommendedResource] });
     expect(following.project.assets.filter(item => item.kind === 'audio')).toMatchObject([
       { id: soundBinding!.targetId, sha256: sha256(updatedAudio) },
+      { id: frozenBinding!.targetId, sha256: sha256(bytes) },
     ]);
+    const frozenAsset = following.project.assets.find(asset => asset.id === frozenBinding!.targetId)!;
+    expect(await readFile(path.join(doc.projectRoot, frozenAsset.relativePath))).toEqual(bytes);
+    expect(following.project.libraryInstallations?.find(row => row.id === frozenBinding!.id)).toEqual(frozenBinding);
     expect(following.project.libraryInstallations?.find(row => row.id === soundBinding!.id)?.versionId).toBe(nextSound.version.id);
     scope = { ...scope, project: following.project, baseRevision: following.savedRevision };
 

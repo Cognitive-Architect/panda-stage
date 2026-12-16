@@ -41,7 +41,12 @@ export function installNativeLibraryDefinition(before: Project, candidate: Built
   const target = transferTarget(before, candidate, kind, selection);
   const rows = before.libraryInstallations ?? [];
   const previous = rows.find(row => row.kind === kind && row.targetId === target.id && row.actorId === actorId);
-  if (previous) return candidate.project;
+  if (previous) {
+    if (previous.entryId !== publication.entryId || previous.versionId !== publication.versionId ||
+        previous.sourceId !== selection.id || previous.mode !== (publication.mode ?? 'independent'))
+      throw new Error('该资源身份已绑定不同来源、版本或关系；请作为独立目标导入。');
+    return candidate.project;
+  }
   const sourceMemberIds = kind === 'shared-scene'
     ? source.sharedScenes?.find(scene => scene.id === selection.id)?.members.map(member => member.memberId)
     : undefined;

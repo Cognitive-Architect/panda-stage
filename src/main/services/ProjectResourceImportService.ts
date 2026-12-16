@@ -150,6 +150,17 @@ interface SelectionSession {
   library?: { entryId: string; versionId: string; characterId: string; mode?: ResourceLibraryMode; nativeUpgrade?: { installationId: string; recommendation: ProjectResourceImportSelection }; resource?: { kind: ResourceLibraryResourceKind; id: string }; sync?: { installedCharacterId: string; previous: Project; context?: ResourceLibrarySyncContext } };
 }
 
+function canShareAssetIdentity(project: Project, publication: SelectionSession['library'], source: Asset, target: Asset) {
+  const installed = project.libraryInstallations?.find(row => row.targetId === target.id && row.kind === target.kind);
+  const direct = publication?.resource?.id === source.id &&
+    (publication.resource.kind === 'audio' || publication.resource.kind === 'image');
+  if (!direct) return !installed;
+  // Identical bytes only qualify for the same installed relationship. In
+  // particular, a following A and a frozen B must not share an editable asset ID.
+  return installed?.entryId === publication.entryId && installed.versionId === publication.versionId &&
+    installed.sourceId === source.id && installed.mode === (publication.mode ?? 'independent');
+}
+
 interface PreflightSourceAsset {
   sourceAsset: Asset;
   sourcePath: string;
@@ -582,6 +593,7 @@ export class ProjectResourceImportService {
       request.resources,
       request.reuseIdenticalAssets ?? Boolean(session.library?.resource && session.library.resource.kind !== 'character'),
       request.reuseDefinitions ?? [],
+      (source, candidate) => canShareAssetIdentity(target.project, session.library, source, candidate),
     );
     return ProjectResourceImportPreviewResponseSchema.parse({
       ok: true,
@@ -809,6 +821,7 @@ export class ProjectResourceImportService {
                 item.sha256,
               );
               for (const candidateAsset of candidates) {
+                if (!canShareAssetIdentity(current.project, session.library, item.sourceAsset, candidateAsset)) continue;
                 const verified = await this.verifyReusableTargetAsset(
                   transaction.projectRoot,
                   candidateAsset,
