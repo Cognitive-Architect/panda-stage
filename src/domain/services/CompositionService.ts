@@ -1,3 +1,5 @@
+import { CompositionPlaybackSchema, type CompositionPlayback } from '../models/compositionPlayback';
+import { sampleCompositionSource } from '../composition-source-time';
 import { multiplyAffineMatrices } from '../../shared/affine-matrix';
 import { evaluateShotAtTime } from '../evaluate-shot-at-time';
 import { layerPoseMatrix } from '../layer-parent-space';
@@ -231,7 +233,7 @@ export function planCompositionUnwrap(project: Project, shotId: string, layerId:
     blockers.add('此镜头含备用演法；展开会影响方案中的稳定身份，请先独立复制镜头。');
   if (definition.width !== width || definition.height !== height || source.durationMs !== shot.durationMs ||
     layer.x !== width / 2 || layer.y !== height / 2 || layer.scaleX !== 1 || layer.scaleY !== 1 ||
-    layer.rotationDeg !== 0 || layer.opacity !== 1 || layer.flipX || !layer.visible || layer.shotMotion || layer.parentLayerId ||
+    layer.rotationDeg !== 0 || layer.opacity !== 1 || layer.flipX || !layer.visible || layer.shotMotion || layer.compositionTiming || layer.parentLayerId ||
     layer.parentKeys?.length || layer.maskTargets || layer.visualEffects || layer.depth || layer.depthKeys?.length || layer.cameraSpace === 'screen') {
     blockers.add('实例有独立变形、时间范围、裁剪画幅或效果，当前不能无损展开；可保留合成。');
   }
@@ -291,4 +293,22 @@ export function unwrapCompositionInstance(project: Project, shotId: string, laye
     shots: parent ? project.shots : project.shots.map(item => item.id === shotId ? updated : item),
     compositions: project.compositions?.map(item => item.id === parent?.id ? { ...item, content: updated, updatedAt: at } : item),
   }) };
+}
+
+
+export function setCompositionTiming(project: Project, shotId: string, layerId: string, raw: CompositionPlayback | null,
+  dependencies: CompositionDependencies = {}) {
+  const { shot, parent, layer, definition } = compositionInstance(project, shotId, layerId);
+  if (shotApproval(project, shotId)?.status === 'approved') throw new Error('请先解除镜头定稿。');
+  const requested = raw ? CompositionPlaybackSchema.parse(raw) : undefined;
+  const timing = requested && (requested.startMs !== 0 || requested.firstFrame !== 0 ||
+    requested.endFrameExclusive !== Math.ceil(definition.content.durationMs * project.fps / 1000) ||
+    requested.rate !== 1 || requested.reverse || requested.loop || requested.endBehavior !== 'hold') ? requested : undefined;
+  if (timing && (timing.startMs >= shot.durationMs ||
+      !sampleCompositionSource(definition.content.durationMs, project.fps, timing.startMs, timing)))
+    throw new Error('合成的入出点或起始时间超出当前画幅的时长。');
+  const at = (dependencies.now ?? (() => new Date()))().toISOString();
+  const updated = { ...shot, layers: shot.layers.map(item => item.id === layer.id ? { ...item, compositionTiming: timing } : item) };
+  if (parent) return saveCompositionContent(project, parent.id, updated, dependencies);
+  return ProjectSchema.parse({ ...project, updatedAt: at, shots: project.shots.map(item => item.id === shotId ? updated : item) });
 }

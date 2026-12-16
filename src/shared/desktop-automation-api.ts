@@ -1,3 +1,4 @@
+import { CompositionPlaybackSchema } from '../domain/models/compositionPlayback';
 import { CompositionParameterTargetSchema, CompositionParameterValueSchema } from '../domain/models/compositionParameters';
 import { ResourceLibraryModeSchema } from '../domain/models/importProvenance';
 import { ResourceLibraryOperationSchema } from './resource-library-api';
@@ -682,6 +683,13 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     compositionId: z.uuid(), title: z.string().trim().min(1).max(200), target: CompositionParameterTargetSchema }),
   z.strictObject({ name: z.literal('composition.parameter.set'), ...Scene, expectedRevision: TimeMsSchema,
     shotId: z.uuid(), layerId: z.uuid(), parameterId: z.uuid(), value: CompositionParameterValueSchema.nullable() }),
+  z.strictObject({ name: z.literal('composition.timing'), ...Scene, expectedRevision: TimeMsSchema,
+    shotId: z.uuid(), layerId: z.uuid(), timing: CompositionPlaybackSchema.nullable() }),
+  z.strictObject({ name: z.literal('composition.path.trace'), ...Scene, expectedRevision: TimeMsSchema,
+    shotId: z.uuid(), path: z.array(z.uuid()).min(1), timeMs: z.number().finite().nonnegative() }),
+  z.strictObject({ name: z.literal('composition.path.locate'), ...Scene, expectedRevision: TimeMsSchema,
+    shotId: z.uuid(), path: z.array(z.uuid()).min(1), passes: z.array(z.number().int().nonnegative()),
+    frameIndex: z.number().int().nonnegative(), movePlayhead: z.boolean().optional() }),
   z.strictObject({ name: z.literal('composition.enter'), ...Scene, expectedRevision: TimeMsSchema,
     compositionId: z.uuid(), layerId: z.uuid().optional() }),
   z.strictObject({ name: z.literal('composition.exit'), ...Scene, expectedRevision: TimeMsSchema }),

@@ -1,3 +1,4 @@
+import { CompositionTimingControls } from './CompositionTimingControls';
 import { useState, useSyncExternalStore } from 'react';
 import { addCompositionInstance, createBlankComposition, forkCompositionInstance, sealComposition, unwrapCompositionInstance } from '../../domain/services/CompositionService';
 import { editorProjectStore } from '../stores/EditorProjectStore';
@@ -23,6 +24,9 @@ export function CompositionWorkspaceControls({ disabled = false }: { disabled?: 
   };
   const compositionId = selected || snapshot.project.compositions?.[0]?.id;
   const instance = snapshot.project.shots.find(shot => shot.id === shotId)?.layers.find(layer => layer.id === layerId && layer.source.kind === 'composition');
+  const timingDefinitionId = instance?.source.kind === 'composition' ? instance.source.compositionId : undefined;
+  const timingDefinition = snapshot.project.compositions?.find(item => item.id === timingDefinitionId);
+
   return <details className="animation-key-selection">
     <summary>{current ? `正在编辑合成 · ${current.name}` : '合成'}</summary>
     <div className="animation-curve-fields">
@@ -85,6 +89,8 @@ export function CompositionWorkspaceControls({ disabled = false }: { disabled?: 
           selectionStore.setSelectedLayerIds(expanded.value);
         })}>原位展开</Button>
       </>}
+      {instance && shotId && timingDefinition && <CompositionTimingControls disabled={disabled} definition={timingDefinition}
+        shotId={shotId} layer={instance} fps={snapshot.project.fps} />}
       <CompositionParameterControls disabled={disabled} editing={current} instance={instance} shotId={shotId} project={snapshot.project} />
       {error && <p role="alert">{error}</p>}
     </div>

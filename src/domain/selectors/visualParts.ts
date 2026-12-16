@@ -1,3 +1,4 @@
+import { sampleCompositionSource } from '../composition-source-time';
 import { effectiveCompositionContent } from '../services/CompositionParameterService';
 import { projectShotDialogueVisual } from './temporalRender';
 import { resolveLayerCharacter } from './layerCharacterAppearance';
@@ -1641,19 +1642,30 @@ function compositionPartSourceMatrix(part: LayerVisualPart) {
 }
 
 function resolveCompositionLayer(project: Project, layer: Layer, evaluated: EvaluatedLayer, compositionId: string, timeMs: number,
-  unavailable: ((id: string) => boolean) | undefined, options?: { collectCandidates?: boolean }): LayerVisualParts {
+  unavailable: ((id: string) => boolean) | undefined, options?: { collectCandidates?: boolean; quantizeComposition?: boolean }): LayerVisualParts {
   const definition = project.compositions?.find(item => item.id === compositionId);
   if (!definition) throw new Error('找不到合成定义。');
   const { content } = effectiveCompositionContent(project, definition, layer);
-  const localTime = Math.min(Math.max(0, timeMs), Math.max(0, content.durationMs - 1e-6));
-  const frame = evaluateShotAtTime(content, localTime, project);
-  const internal = content.dialogues.length ? projectShotDialogueVisual(project, content, frame) : frame;
+  const sample = sampleCompositionSource(content.durationMs, project.fps, timeMs, layer.compositionTiming);
+  const quantize = !!layer.compositionTiming || !!options?.quantizeComposition;
+  const localTime = sample?.sourceTimeMs ?? 0;
+  const frameTime = quantize ? sample?.frameStartMs ?? 0 : localTime;
+  const at = (time: number) => {
+    const frame = evaluateShotAtTime(content, time, project);
+    return content.dialogues.length ? projectShotDialogueVisual(project, content, frame) : frame;
+  };
+  const frame = sample ? at(frameTime) : undefined;
+  const nestedTime = frameTime !== localTime && content.layers.some(layer => layer.source.kind === 'composition') ? at(localTime) : frame;
+  const clocked = new Map(nestedTime?.layers.map(item => [item.id, item]));
+  const nestedIds = new Set(content.layers.flatMap(item => item.source.kind === 'composition' ? [item.id] : []));
   const parts: LayerVisualPart[] = [];
   const resources: LayerVisualResources = { required: [], candidates: [], fallback: [] };
   const origin = groupAffine(-definition.width / 2, -definition.height / 2, 1, 1, 0);
-  for (const child of [...internal.layers].sort((a, b) => a.zIndex - b.zIndex)) {
+  const evaluatedChildren = frame?.layers.map(child => nestedIds.has(child.id) ? clocked.get(child.id) ?? child : child) ?? [];
+  for (const child of evaluatedChildren.sort((a, b) => a.zIndex - b.zIndex)) {
     if (child.control || !child.visible || child.opacity === 0) continue;
-    const inner = resolveLayerVisualParts(project, content, child, localTime, unavailable, options);
+    const inner = resolveLayerVisualParts(project, content, child, nestedIds.has(child.id) ? localTime : frameTime, unavailable,
+      quantize ? { ...options, quantizeComposition: true } : options);
     const { x, y, scaleX, scaleY, flipX, rotationDeg } = inner.ownerTransform;
     const direct = groupAffine(x, y, flipX ? -scaleX : scaleX, scaleY, rotationDeg);
     const position = composeAffine(origin, child.parentSpace ? composeAffine(child.parentSpace, direct) : direct);
@@ -1688,7 +1700,7 @@ export function resolveLayerVisualParts(
   evaluated: EvaluatedLayer,
   timeMs = 0,
   isImageUnavailable?: (assetId: string) => boolean,
-  options?: { collectCandidates?: boolean },
+  options?: { collectCandidates?: boolean; quantizeComposition?: boolean },
 ): LayerVisualParts {
   const layer = shot.layers.find((candidate) => candidate.id === evaluated.id);
   if (!layer) {

@@ -1,3 +1,4 @@
+import { sampleCompositionSource } from './composition-source-time';
 import { resolveLayerCharacter } from './selectors/layerCharacterAppearance';
 import { hasAdaptiveBasis } from './models/animationCore';
 import { invertAffineMatrix, multiplyAffineMatrices, type AffineMatrix2D } from '../shared/affine-matrix';
@@ -259,8 +260,9 @@ function compositionAttachmentFrame(project: Project, owner: Layer, evaluated: E
   const definition = project.compositions?.find(item => item.id === id);
   if (!definition) return undefined;
   const { content } = effectiveCompositionContent(project, definition, owner);
-  const time = Math.min(evaluated.animationTimeMs ?? 0, Math.max(0, content.durationMs - 1e-6));
-  const frame = evaluateShotAtTime(content, time, project);
+  const sample = sampleCompositionSource(content.durationMs, project.fps, evaluated.animationTimeMs ?? 0, owner.compositionTiming);
+  if (!sample) return undefined;
+  const frame = evaluateShotAtTime(content, owner.compositionTiming ? sample.frameStartMs : sample.sourceTimeMs, project);
   const center = { a: 1, b: 0, c: 0, d: 1, tx: -definition.width / 2, ty: -definition.height / 2 };
   function locate(id: string) {
     const inner = content.layers.find(layer => layer.id === id);

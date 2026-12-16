@@ -1,5 +1,6 @@
+import { locateCompositionSourceFrame, observeCompositionPath } from '../../domain/services/CompositionPathService';
 import { exposeCompositionParameter, setCompositionParameterOverride } from '../../domain/services/CompositionParameterService';
-import { addCompositionInstance, createBlankComposition, forkCompositionInstance, planCompositionSeal, planCompositionUnwrap, sealComposition, unwrapCompositionInstance } from '../../domain/services/CompositionService';
+import { addCompositionInstance, createBlankComposition, forkCompositionInstance, planCompositionSeal, planCompositionUnwrap, sealComposition, setCompositionTiming, unwrapCompositionInstance } from '../../domain/services/CompositionService';
 import { enterCompositionEditor, exitCompositionEditor } from './compositionEditorContext';
 import { editNativeLibraryMode } from '../../domain/services/NativeResourceLibraryInstallation';
 import { setResourceLibraryCharacterMode } from '../../domain/services/ResourceLibraryCharacterSync';
@@ -928,6 +929,24 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       editorProjectStore.editProject(project =>
         setCompositionParameterOverride(project, command.shotId, command.layerId, command.parameterId, command.value), '覆盖合成实例');
       return outcome(current.revision, { command: command.name, parameterId: command.parameterId, layerId: command.layerId });
+    }
+    if (command.name === 'composition.timing') {
+      editorProjectStore.editProject(project => setCompositionTiming(project, command.shotId, command.layerId, command.timing), '设置合成实例播放');
+      return outcome(current.revision, { command: command.name, layerId: command.layerId });
+    }
+    if (command.name === 'composition.path.trace') return outcome(current.revision, { command: command.name,
+      ...observeCompositionPath(current.project, command.shotId, command.timeMs, command.path),
+    });
+    if (command.name === 'composition.path.locate') {
+      const result = locateCompositionSourceFrame(current.project, command.shotId, command.path, command.frameIndex, command.passes);
+      if (command.movePlayhead) {
+        const shot = current.project.shots.find(item => item.id === command.shotId);
+        const time = result.samples[0]?.parentTimeMs;
+        if (!shot || time == null) return fail('COMMAND_FAILED', '合成路径已变化；未移动播放头。');
+        shotStore.select(shot.id);
+        timelineUiStore.seek(time, shot.durationMs);
+      }
+      return outcome(current.revision, { command: command.name, ...result });
     }
     if (command.name === 'composition.enter') return outcome(current.revision, {
       command: command.name, ...enterCompositionEditor(command.compositionId, command.layerId),

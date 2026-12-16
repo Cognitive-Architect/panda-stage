@@ -1,3 +1,4 @@
+import { sampleCompositionSource } from '../../domain/composition-source-time';
 import { canvasViewportStore, type CanvasViewportSnapshot } from '../stores/canvasViewportStore';
 import { editorProjectStore } from '../stores/EditorProjectStore';
 import { selectionStore } from '../stores/selectionStore';
@@ -23,7 +24,9 @@ export function enterCompositionEditor(definitionId: string, layerId?: string) {
   selectionStore.setSelectedLayerIds([]);
   canvasViewportStore.reset();
   const composition = editorProjectStore.getCompositionDefinition()!;
-  timelineUiStore.seek(layerId ? Math.min(parent.timeMs, composition.content.durationMs) : 0, composition.content.durationMs);
+  const instance = view?.project.shots.find(shot => shot.id === shotId)?.layers.find(layer => layer.id === layerId);
+  const sourceTime = instance ? sampleCompositionSource(composition.content.durationMs, view!.project.fps, parent.timeMs, instance.compositionTiming)?.sourceTimeMs : undefined;
+  timelineUiStore.seek(sourceTime ?? 0, composition.content.durationMs);
   return { editShotId, definitionId, contentId: composition.content.id };
 }
 

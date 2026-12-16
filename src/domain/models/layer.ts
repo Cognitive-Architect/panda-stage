@@ -1,3 +1,4 @@
+import { CompositionPlaybackSchema } from './compositionPlayback';
 import { CompositionParameterOverridesSchema } from './compositionParameters';
 import { CreativeActionBindingSchema } from './creativeActionBinding';
 import { CharacterBonePoseValuesSchema } from './characterBonePose';
@@ -391,6 +392,7 @@ export const LayerSchema = z
     name: NameSchema,
     source: LayerSourceSchema,
     compositionOverrides: CompositionParameterOverridesSchema.optional(),
+    compositionTiming: CompositionPlaybackSchema.optional(),
     /** Explicit unfinished visual, independent of file availability. */
     visualPlaceholder: z.literal(true).optional(),
     /** x/y are always the visual center of the layer on the 1920×1080 canvas. */
@@ -504,6 +506,9 @@ export const LayerSchema = z
     }
     if (layer.compositionOverrides && layer.source.kind !== 'composition') {
       context.addIssue({ code: 'custom', path: ['compositionOverrides'], message: 'Only a composition instance can override public parameters.' });
+    }
+    if (layer.compositionTiming && layer.source.kind !== 'composition') {
+      context.addIssue({ code: 'custom', path: ['compositionTiming'], message: 'Only a composition instance provides independent playback.' });
     }
     if (layer.animationTimeLink && layer.source.kind !== 'animation') {
       context.addIssue({
