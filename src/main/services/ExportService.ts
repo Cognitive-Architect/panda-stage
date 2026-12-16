@@ -1444,6 +1444,9 @@ export class ExportService {
         try {
           const silentProbe = await adapter.probeVideo(silentVideoPath, signal);
           this.assertFormalProbeMatches(silentProbe, settings, record.totalFrames, null);
+          if (!this.visualIntermediate?.active || checkpointPath !== this.renderer.visualCacheIdentity) {
+            throw new Error('The raster environment changed while checking the retained track.');
+          }
           restoredVideo = true;
           record.completedFrames = record.totalFrames;
           record.diagnostics = [...(record.diagnostics ?? []), '已验证并复用独立成片画轨；按当前冻结音频重新混音。'];

@@ -29,7 +29,7 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
   const project = ProjectSchema.parse({
     ...source,
     characters: [{ ...source.characters[0], baseAssetId: IDS.assetBg,
-      expressions: [{ ...source.characters[0]!.expressions[0], assetId: IDS.assetBg }] }],
+      expressions: [{ ...source.characters[0]!.expressions?.[0], assetId: IDS.assetBg }] }],
     assets: [{ ...source.assets[0], relativePath: 'assets/prop.png',
       width: 2, height: 2, sha256: createHash('sha256').update(png).digest('hex') }],
     shots: [{ ...source.shots[0], backgroundLayerId: null, layers: [{ ...source.shots[0]!.layers[2], depth: 0 }] }],
@@ -68,7 +68,7 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
       const row = evaluateExportShotAtTime(draft, draft.shots[0]!, request.shotLocalTimeMs!);
       const x = row.layers[0]!.x;
       const frame = new Uint8Array([x % 255, request.frameIndex, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-      return { ...request, width: 2, height: 2, pngBytes: encodeRgbaPng({ width: 2, height: 2, data: frame }) };
+      return { ...request, width: 2, height: 2, pngBytes: Uint8Array.from(encodeRgbaPng({ width: 2, height: 2, data: frame })) };
     },
     cancelJob: () => true,
   };
