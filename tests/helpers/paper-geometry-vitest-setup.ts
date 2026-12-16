@@ -10,3 +10,5 @@ if (originalSelf?.configurable && typeof document !== 'undefined') {
     Object.defineProperty(globalThis, 'self', originalSelf);
   }
 }
+
+export {};
