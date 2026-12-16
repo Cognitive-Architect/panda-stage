@@ -28,13 +28,21 @@ export const QueueItemSchema = z.strictObject({
   projectId: z.uuid(), projectName: z.string(), revision: z.number().int().nonnegative(),
   capturedAt: z.string().datetime(), dirty: z.boolean(), outputPath: z.string(), format: z.string(),
   state: z.enum(['preparing', 'queued', 'paused', 'running', 'failed', 'completed', 'cancelled', 'attention']),
-  attempts: z.number().int().nonnegative(), reason: z.string().max(500).optional(),
+  released: z.boolean().optional(), attempts: z.number().int().nonnegative(), reason: z.string().max(500).optional(),
   completedAt: z.string().datetime().optional(), totalFrames: z.number().int().nonnegative().optional(),
   completedFrames: z.number().int().nonnegative().optional(),
   stats: z.strictObject({ elapsedMs: z.number(), renderedFrames: z.number(), encoderInputFrames: z.number(),
     encodedReuseFrames: z.number(), route: z.string() }).optional(),
 });
 export type QueueItem = z.infer<typeof QueueItemSchema>;
+export const QueueReceiptSchema = QueueItemSchema.omit({ signature: true }).extend({ phase: z.string().optional() });
+export type QueueReceipt = z.infer<typeof QueueReceiptSchema>;
+export const QueuePageSchema = z.strictObject({
+  paused: z.boolean(), resumeOnStartup: z.boolean(), storageError: z.boolean(),
+  counts: z.record(z.string(), z.number().int().nonnegative()), total: z.number().int().nonnegative(),
+  offset: z.number().int().nonnegative(), items: z.array(QueueReceiptSchema),
+});
+export type QueuePage = z.infer<typeof QueuePageSchema>;
 export const QueueIndexSchema = z.strictObject({
   version: z.literal(1), resumeOnStartup: z.boolean(), paused: z.boolean(), items: z.array(QueueItemSchema),
 });

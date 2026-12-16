@@ -360,6 +360,7 @@ it('keeps submitted bytes for a closed project and refuses a changed destination
     const other = path.join(directory, 'media', 'private.txt');
     await writeFile(other, 'keep me');
     await reopened.release(snapshot.snapshotId, jobId);
+    await reopened.release(snapshot.snapshotId, jobId);
     expect(await readFile(other, 'utf8')).toBe('keep me');
     expect(await readdir(directory)).toEqual(['media']);
   } finally { await fixture.service.dispose(); }

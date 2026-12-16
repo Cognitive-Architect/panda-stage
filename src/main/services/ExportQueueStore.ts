@@ -24,10 +24,14 @@ async function directory(folder: string) {
   if (!info.isDirectory() || info.isSymbolicLink()) throw new Error('QUEUE_STORAGE_UNAVAILABLE');
 }
 
-async function checkFile(file: string) {
-  const info = await lstat(file).catch(error => {
+async function inspect(file: string) {
+  return lstat(file).catch(error => {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
   });
+}
+
+async function checkFile(file: string) {
+  const info = await inspect(file);
   if (info && (!info.isFile() || info.isSymbolicLink())) throw new Error('QUEUE_STORAGE_UNAVAILABLE');
   return Boolean(info);
 }
@@ -145,10 +149,15 @@ export class ExportQueueStore {
 
   /** An abandoned or foreign file must not be swept up with our media. */
   async release(id: string, jobId: string) {
-    const candidate = await this.candidate(id, jobId);
+    await directory(this.root);
     const folder = this.snapshot(id);
+    // Shutdown may have landed between removing the ticket and saving its receipt.
+    if (!await inspect(folder)) return;
+    await directory(folder);
+    if (!await checkFile(path.join(folder, 'selection.json'))) return;
+    const candidate = await this.candidate(id, jobId);
     const media = path.join(folder, 'media');
-    if (candidate.mediaManifest.length) {
+    if (candidate.mediaManifest.length && await inspect(media)) {
       await directory(media);
       for (const entry of candidate.mediaManifest) {
         const file = frozenAssetPath(folder, entry.contentHandleId, entry.mimeType);
