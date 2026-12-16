@@ -61,8 +61,8 @@ export async function planShotSegments(candidate: FrozenExportInput['candidate']
   const { project, renderSettings } = candidate;
   if (visual.reason) return undefined;
   const common = hash(['shot-segments-v2', visual.common, route, encoder, renderSettings, raw]);
-  const projection = hash(['drawings-v1', route, encoder, renderSettings, raw, candidate.projectRoot,
-    project.id, project.schemaVersion, project.width, project.height, project.fps]);
+  const projection = hash(['drawings-v2', route, encoder, renderSettings, raw,
+    project.schemaVersion, project.width, project.height, project.fps]);
   const images = Object.fromEntries([...visual.images].map(([id, value]) => [id, value.join(':')]));
   const sources = new Map(visual.visualShots.map(shot => [shot.id, shot]));
   const originals = new Map(project.shots.map(shot => [shot.id, shot]));
@@ -136,7 +136,7 @@ export async function planIndependentMp4Segments(input: FrozenExportInput, frame
   const { shots, ...catalog } = project;
   Reflect.deleteProperty(catalog, 'updatedAt');
   const identity = hash(['closed-h264-cfr-v1', route, encoder, candidate.projectRoot, catalog, settings, sources]);
-  const preciseIdentity = hash(['closed-h264-cfr-v2', route, encoder, candidate.projectRoot, project.id,
+  const preciseIdentity = hash(['closed-h264-cfr-v3', route, encoder,
     project.schemaVersion, project.width, project.height, project.fps, settings]);
   const sourceById = new Map(sources.map(row => [row[0], row]));
   const projectAssets = new Map(project.assets.map(asset => [asset.id, asset]));

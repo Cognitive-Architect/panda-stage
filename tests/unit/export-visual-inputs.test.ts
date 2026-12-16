@@ -56,6 +56,13 @@ it('isolates picture from music while tracking character art, speech, captions a
     expect(await readFile(restored, 'utf8')).toBe('verified track');
     const miss = () => path.join(root, randomUUID());
     expect(await (await open(input, 'changed-fonts'))?.restore(miss(), signal)).toBe(false);
+    const nextEpisode = structuredClone(input);
+    const newId = randomUUID();
+    Object.assign(nextEpisode.candidate, { projectRoot: path.join(root, 'second'), projectId: newId });
+    Object.assign(nextEpisode.candidate.project, { id: newId, name: '第二集', createdAt: new Date().toISOString() });
+    expect(await (await open(nextEpisode))?.restore(miss(), signal)).toBe(true);
+    nextEpisode.candidate.projectId = input.candidate.projectId;
+    expect(await open(nextEpisode)).toBeUndefined();
     const changes: Array<(data: FrozenExportInput) => void> = [
       ({ candidate: c }) => { c.project.shots[0]!.dialogues[0]!.text = '改台词'; },
       ({ candidate: c }) => { c.project.subtitleStyles[0]!.fontSize++; },

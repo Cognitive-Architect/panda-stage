@@ -1,18 +1,19 @@
 import { createHash } from 'node:crypto';
-import { prepareShotCamera, resolveExportFrameAuthoringTime, type Shot } from '../../domain';
+import { prepareShotCamera, resolveExportFrameAuthoringTime, resolveLayerCameraTransform,
+  visualHeadGroupRenderTransform, type Shot } from '../../domain';
 import { evaluateFormalExportFrame } from '../../export-renderer/evaluateExportShotAtTime';
 import { buildDialogueSubtitleCues, resolveActiveSubtitleCaptions } from '../../shared/preview/dialogue-subtitle';
 import { buildStageRenderModel } from '../../shared/stage/render-model';
 import type { FrozenExportInput } from './ExportPreparationService';
 
-/** Same frozen job only. Follow the export renderer through part selection
- * before dropping the clocks that chose those parts. Asset IDs stand in for
- * that job's immutable image URLs. */
+/** Use the formal bitmap draw instructions after resolving the camera,
+ * speech, head groups, and part order. A cross-job caller must provide
+ * verified content digests as source URLs. A local job can use its own IDs. */
 export function prepareRepeatFrame(candidate: FrozenExportInput['candidate'], shot: Shot,
   images: Readonly<Record<string, string>>, fontEnvironment?: string) {
   const { project } = candidate;
   if (shot.sharedSceneLink || shot.layers.some(layer => {
-    if (layer.pinWarp || layer.visualEffects) return true;
+    if (layer.pinWarp || layer.visualEffects || layer.maskTargets?.length) return true;
     const { source } = layer;
     if (source.kind === 'asset') return !images[source.assetId];
     if (source.kind !== 'character') return source.kind !== 'control';
@@ -32,11 +33,25 @@ export function prepareRepeatFrame(candidate: FrozenExportInput['candidate'], sh
     const captions = resolveActiveSubtitleCaptions(project.subtitleStyles, cues, timeMs, shot, project.characters);
     const model = buildStageRenderModel(project, evaluatedShot, images, undefined, { camera });
     if (model.layers.some(layer => layer.visual?.flaGraphic || layer.parts.some(part => part.flaGraphic))) return;
-    const layers = model.layers.map(layer => ({
-      ...layer, animationTimeMs: undefined, talkingAnimationElapsedMs: undefined,
+    const layers = model.layers.map(layer => {
+      const head = layer.visual?.headGroup;
+      return {
+        space: layer.parentSpace,
+        projection: resolveLayerCameraTransform(layer, camera, model.width, model.height),
+        render: { ...layer.render, id: undefined, assetId: undefined },
+        kind: layer.visual?.kind, bounds: layer.visual?.combinedLocalBounds,
+        head: head && visualHeadGroupRenderTransform(head),
+        parts: layer.parts.map(part => ({
+          source: part.sourceUrl, order: part.drawOrder, head: head?.partIds.includes(part.id),
+          render: { ...part.render, id: undefined, assetId: undefined },
+        })),
+      };
+    });
+    const text = captions.map(({ text, anchorY, style }) => ({
+      text, anchorY, style: style && { ...style, name: undefined, id: undefined },
     }));
     const key = 'local:pose:' + createHash('sha256').update(JSON.stringify([
-      shot.id, camera, layers, captions, captions.length ? fontEnvironment : null,
+      camera, layers, text, captions.length ? fontEnvironment : null,
     ])).digest('hex');
     last = { time, key };
     return key;

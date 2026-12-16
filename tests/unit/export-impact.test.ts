@@ -24,8 +24,8 @@ function sample() {
     layers: first.layers.map(layer => layer.id === IDS.layerChar ? { ...layer, visible: false } : layer) }] });
 }
 
-async function plan(project: Project, changeAsset?: string, fonts = 'original') {
-  const candidate = { project, projectId: project.id, projectRoot: 'test-root', dirtyAtCapture: false,
+async function plan(project: Project, changeAsset?: string, fonts = 'original', projectRoot = 'test-root') {
+  const candidate = { project, projectId: project.id, projectRoot, dirtyAtCapture: false,
     cameraMode: 'static', renderSettings: configureFormalOutput(DEFAULT_EXPORT_OUTPUT_CONFIGURATION, 'mp4'),
     mediaManifest: project.assets.map(asset => ({ assetId: asset.id, kind: asset.kind,
       mimeType: asset.mimeType, sha256: (changeAsset === asset.id ? 'b' : 'a').repeat(64) })),
@@ -53,6 +53,26 @@ it('localizes captions and changed source images, ignoring invisible edits and d
   expect(await diff(source, IDS.assetBg)).toEqual([0, 1, 2, 3]);
   const fontChange = await plan(source, undefined, 'new-fonts');
   expect(fontChange.flatMap((entry, i) => entry.cacheKey === original[i]!.cacheKey ? [] : [i])).toEqual([0]);
+});
+
+it('reuses actual drawings across episodes without treating source identifiers as proof of content', async () => {
+  const first = sample();
+  const original = (await plan(first)).map(item => item.cacheKey);
+  const identities = new Map<string, string>();
+  const second = ProjectSchema.parse(JSON.parse(JSON.stringify(first, (_, value) => {
+    if (typeof value !== 'string' || !/^[0-9a-f]{8}-[0-9a-f-]{27}$/iu.test(value)) return value;
+    if (!identities.has(value)) identities.set(value, randomUUID());
+    return identities.get(value);
+  })));
+  expect(second.id).not.toBe(first.id);
+  expect(second.shots[0]!.id).not.toBe(first.shots[0]!.id);
+  const keys = async (asset?: string) => (await plan(second, asset, 'original', 'new-root')).map(item => item.cacheKey);
+  expect(await keys()).toEqual(original);
+  const other = second.shots[0]!.layers[0]!.source;
+  if (other.kind !== 'asset') throw new Error('Expected image');
+  expect(await keys(other.assetId)).not.toEqual(original);
+  second.shots[0]!.dialogues[0]!.subtitleAnchorY = 0.25;
+  expect((await keys()).map((key, i) => key === original[i])).toEqual([false, true, true, true]);
 });
 
 it('reserves later cache hits first when a new shot displaces an older one', async () => {

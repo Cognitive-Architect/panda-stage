@@ -46,6 +46,10 @@ export function visualManifest(candidate: FrozenExportInput['candidate'], shots:
   }
 
   const { assets, ...catalog } = project;
+  // Session and cache ownership are verified separately. A local copy of
+  // an episode can have a new root, project identity and creation time.
+  Reflect.deleteProperty(catalog, 'id');
+  Reflect.deleteProperty(catalog, 'createdAt');
   Reflect.deleteProperty(catalog, 'shots');
   Reflect.deleteProperty(catalog, 'updatedAt');
   Reflect.deleteProperty(catalog, 'name');
@@ -62,7 +66,7 @@ export function visualManifest(candidate: FrozenExportInput['candidate'], shots:
   });
   const hasDialogue = shots.some(shot => shot.dialogues.length > 0);
   const common = digest([
-    'visual-inputs-v2', candidate.projectRoot, catalog, candidate.cameraMode, candidate.dialogueSilence,
+    'visual-inputs-v3', catalog, candidate.cameraMode, candidate.dialogueSilence,
     hasDialogue ? fontSession : null,
     assets.filter(asset => asset.kind !== 'audio' || voices.has(asset.id)),
     [...images].sort(([a], [b]) => a.localeCompare(b)),

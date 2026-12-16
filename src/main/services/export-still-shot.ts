@@ -117,13 +117,13 @@ export function prepareFrozenVisualReuse(
     // Encoder quality/container, FPS and audio do not affect a proven held
     // bitmap. Composition, transparent pixels and representation do.
     const inputs = [
-      payload, renderPath, candidate.projectRoot, candidate.projectId,
+      payload, renderPath, project.schemaVersion,
       project.width, project.height, settings.width, settings.height,
       'fit' in settings ? [settings.fit, settings.transparent, settings.background,
         ...(settings.fit === 'crop' && settings.cropPosition !== undefined ? [settings.cropPosition] : [])] : null, solidClear,
       shot.id, shot.backgroundLayerId, shot.layers, sources,
     ];
-    const identity = canShare ? digest([candidate.openInstanceId, inputs]) : 'local:' + shot.id;
+    const identity = canShare ? digest([candidate.projectRoot, candidate.projectId, candidate.openInstanceId, inputs]) : 'local:' + shot.id;
     const durableIdentity = intermediate?.active && canShare && candidate.dirtyAtCapture === false &&
       sources.every(source => /^[0-9a-f]{64}$/u.test(source?.digest ?? ''))
       ? digest([intermediate.rendererIdentity, inputs]) : undefined;
