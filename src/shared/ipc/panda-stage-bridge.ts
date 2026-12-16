@@ -136,6 +136,7 @@ export interface PandaStageBridge {
     onUpdate(callback: (update: ExportJobUpdate) => void): Unsubscribe;
   };
   readonly exportPreparation: {
+    resources: ContractInvoke<typeof exportPreparationInvoke.resources>;
     queue: ContractInvoke<typeof exportPreparationInvoke.queue>;
     probe: ContractInvoke<typeof exportPreparationInvoke.probe>;
     selectOutput: ContractInvoke<typeof exportPreparationInvoke.selectOutput>;

@@ -37,10 +37,10 @@ export class IdleRenderService {
       this.arm();
     }
     const task = this.task;
-    if (!task || !same(task, target)) return { phase: 'inactive' };
+    if (!task || !same(task, target)) return { phase: 'inactive' as const };
     if (action.kind === 'cancel') {
       this.stop();
-      return { phase: 'cancelled' };
+      return { phase: 'cancelled' as const };
     }
     if (action.kind === 'focus' && task.plan.hints?.followEditor) {
       task.plan = { ...task.plan, hints: { ...task.plan.hints, focus: action.focus } };
@@ -78,6 +78,11 @@ export class IdleRenderService {
     task.phase = 'waiting';
     this.interrupt();
     this.arm();
+  }
+
+  clearing(root: string, projectId: string, all: boolean) {
+    const task = this.task;
+    if (task && (all || (task.root === root && task.projectId === projectId))) this.stop();
   }
 
   stop() {
@@ -163,7 +168,7 @@ export function idleRenderer(options: ExportPreparationServiceOptions, service: 
       if (selected.status !== 'selected') return skip('selection-unavailable');
       signal.throwIfAborted();
       const prepared = await preparation.prepare({ ...context, project, dirty, revision, attemptId,
-        selectionId: selected.selectionId, scope: plan.scope, cameraMode: plan.cameraMode ?? 'static',
+        selectionId: selected.selectionId, scope: plan.scope, dialogueSilence: plan.dialogueSilence, cameraMode: plan.cameraMode ?? 'static',
         output: plan.output ?? DEFAULT_EXPORT_OUTPUT_CONFIGURATION });
       if (prepared.status !== 'PREPARATION_READY') return skip('preflight-unavailable');
       signal.throwIfAborted();

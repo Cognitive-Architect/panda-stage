@@ -7,13 +7,20 @@ import {
 } from '../../shared/export-preparation-types';
 import { exportPreparationInvoke } from '../../shared/ipc/invoke/export';
 import { type ExportQueue, QueueCommandError } from '../services/ExportQueue';
-import { ExportPreparationService } from '../services/ExportPreparationService';
+import type { ExportService } from '../services/ExportService';
+import type { IdleRenderService } from '../services/IdleRenderService';
+import { ExportPreparationService, type ExportPreparationServiceOptions } from '../services/ExportPreparationService';
 import { assertChannelTrustedSender } from './trusted-sender';
 import { createIpcRegistrar } from './registration';
 
 interface ExportPreparationIpcDependencies {
   getMainWindow: () => BrowserWindow | null;
   service: ExportPreparationService;
+  resources?: {
+    getCurrentProjectSnapshot: ExportPreparationServiceOptions['getCurrentProjectSnapshot'];
+    idle: Pick<IdleRenderService, 'command'>;
+    exporter: Pick<ExportService, 'manageExportCache'>;
+  };
   queue?: Pick<ExportQueue, 'command' | 'accept' | 'derive'>;
   chooseSideOutput?: (window: BrowserWindow, source: string, target: ReviewTarget) => Promise<string | undefined>;
   reveal?: (output: string) => void;
@@ -29,6 +36,26 @@ export function registerExportPreparationIpcHandlers(
   dependencies: ExportPreparationIpcDependencies,
 ): () => void {
   const ipc = createIpcRegistrar();
+  ipc.handle(exportPreparationInvoke.resources, async (event, raw: unknown) => {
+    const { resources } = dependencies;
+    const contract = exportPreparationInvoke.resources;
+    assertChannelTrustedSender(event, dependencies.getMainWindow(), contract.channel);
+    const request = contract.request.parse(raw);
+    const { projectRoot: root, projectId, openInstanceId: instanceId, revision } = request.context;
+    const error = (problem: 'STALE' | 'BUSY' | 'UNAVAILABLE') => contract.response.parse({ kind: 'error', problem });
+    if (!resources) return error('UNAVAILABLE');
+    try {
+      const current = resources.getCurrentProjectSnapshot(root);
+      if (!current || current.project.id !== projectId || current.openInstanceId !== instanceId ||
+          current.revision !== revision) return error('STALE');
+      if (request.operation === 'idle') {
+        const data = resources.idle.command({ root, projectId, instanceId, revision }, request.action);
+        return contract.response.parse({ kind: 'idle', data });
+      }
+      const data = await resources.exporter.manageExportCache(request.action, root, projectId);
+      return data ? contract.response.parse({ kind: 'cache', data }) : error('BUSY');
+    } catch { return error('UNAVAILABLE'); }
+  });
   ipc.handle(exportPreparationInvoke.queue, async (event, raw: unknown) => {
     const { queue, service } = dependencies;
     const contract = exportPreparationInvoke.queue;

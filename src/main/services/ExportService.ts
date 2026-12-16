@@ -292,6 +292,7 @@ export class ExportService {
     private readonly fileSystem: FrameFileSystem,
     private readonly mediaAdapter?: FullProbeMediaAdapter,
     private readonly visualIntermediate?: ExportVisualIntermediate,
+    private readonly onCacheClear?: (root: string, projectId: string, all: boolean) => void,
   ) {
     if (visualIntermediate) this.cacheBudget = new ExportCacheBudget(path.dirname(visualIntermediate.checkpointDirectory));
   }
@@ -301,6 +302,7 @@ export class ExportService {
     const storage = this.visualIntermediate;
     if (!budget || !storage || this.cacheChange || (action.kind !== 'inspect' && this.activeJob)) return;
     const clear = action.kind === 'clear' && action.scope === 'all';
+    if (action.kind === 'clear') this.onCacheClear?.(root, projectId, clear);
     const run = async () => {
       const result = await budget.manage(action, cacheOwner(root, projectId));
       if (clear) this.publishedVisuals.clear();

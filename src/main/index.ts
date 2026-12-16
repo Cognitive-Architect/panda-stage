@@ -360,7 +360,8 @@ async function initialize(): Promise<void> {
     hiddenWindowManager.invalidateVisualCache();
     visualIntermediate?.disable();
   });
-  exportService = new ExportService(hiddenWindowManager, exportFileSystem, ffmpegAdapter, visualIntermediate);
+  exportService = new ExportService(hiddenWindowManager, exportFileSystem, ffmpegAdapter, visualIntermediate,
+    (root, projectId, all) => idleRendering?.clearing(root, projectId, all));
   frameObservationJobs = createDesktopFrameObservationJobs(
     new ExportService(hiddenWindowManager, exportFileSystem, ffmpegAdapter),
     projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null,
@@ -616,6 +617,10 @@ async function initialize(): Promise<void> {
       getMainWindow: () => mainWindow,
       service: exportPreparationService,
       queue: productionQueue,
+      resources: idleRendering ? {
+        getCurrentProjectSnapshot: preparationOptions.getCurrentProjectSnapshot,
+        idle: idleRendering, exporter: exportService,
+      } : undefined,
       reveal: output => shell.showItemInFolder(output),
       chooseSideOutput: async (window, source, target) => {
         const ext = derivativeExtension(target);
