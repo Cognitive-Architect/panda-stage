@@ -160,6 +160,29 @@ it('uses the native frame and clock for a definition and the sound and playback 
   expect(timed.shots[0]?.audioClips.map(row => row.id)).toEqual([otherClipId]);
 });
 
+it('keeps a sibling composition’s private media out of an isolated export preflight', async () => {
+  const { projectCompositionExport } = await import('../../src/shared/composition-export');
+  const { collectExportPreparationMedia } = await import('../../src/domain/export-preparation');
+  const raw = buildProject();
+  const assetLayer = raw.shots[0]!.layers.find(layer => layer.id === IDS.layerAsset)!;
+  if (assetLayer.source.kind !== 'asset') throw new Error('Expected a prop');
+  const sourceAssetId = assetLayer.source.assetId;
+  const media = raw.assets.find(asset => asset.id === sourceAssetId)!;
+  const unique = { ...media, id: randomUUID(), relativePath: 'offline-sibling.png' };
+  const duplicate = { ...assetLayer, id: randomUUID(), source: { ...assetLayer.source, assetId: unique.id },
+    zIndex: Math.max(...raw.shots[0]!.layers.map(layer => layer.zIndex)) + 1 };
+  const shot = { ...raw.shots[0]!, layers: [...raw.shots[0]!.layers, duplicate] };
+  const first = sealComposition({ ...raw, assets: [...raw.assets, unique], shots: [shot] }, IDS.shot,
+    { name: 'Isolated A', layerIds: [assetLayer.id] });
+  const both = sealComposition(first.project, IDS.shot, { name: 'Offline B', layerIds: [duplicate.id] });
+  const a = projectCompositionExport(both.project, { kind: 'instance', shotId: IDS.shot, layerId: first.instance.id });
+  const b = projectCompositionExport(both.project, { kind: 'instance', shotId: IDS.shot, layerId: both.instance.id });
+  const deps = (project: Project) => collectExportPreparationMedia(project, undefined, undefined, true).map(row => row.asset.id);
+  expect(deps(a.project)).toContain(media.id);
+  expect(deps(a.project)).not.toContain(unique.id);
+  expect(deps(b.project)).toContain(unique.id);
+});
+
 it('ships the effects graph as a native library preset and nudges one nested reversed occurrence without changing its sibling', async () => {
   const { nudgeCompositionAudio } = await import('../../src/domain/services/CompositionParameterService');
   const { setParticleEmitter } = await import('../../src/domain/services/ParticleEmitterService');

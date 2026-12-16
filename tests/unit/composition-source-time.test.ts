@@ -21,6 +21,12 @@ it('samples the 24–72 exclusive window at 2x and restarts exactly once at a lo
   expect(parentTimeForCompositionSample(4000, 24, 1500, 2, firstPass)).toBeUndefined();
 });
 
+it('samples every frame once across a reversed window on the exact frame grid', () => {
+  const timing = { ...firstPass, firstFrame: 0, endFrameExclusive: 24, rate: 1, reverse: true, loop: false, passes: undefined };
+  const frames = Array.from({ length: 24 }, (_, frame) => sampleCompositionSource(1000, 24, frame * 1000 / 24, timing)?.frameIndex);
+  expect(frames).toEqual(Array.from({ length: 24 }, (_, frame) => 23 - frame));
+});
+
 it('does not round a nested source between two reversals', () => {
   const reverse = { ...firstPass, firstFrame: 0, endFrameExclusive: 96, rate: 1, reverse: true, loop: false, passes: undefined };
   const outer = sampleCompositionSource(4000, 24, 613.33, reverse)!;

@@ -32,7 +32,10 @@ export function sampleCompositionSource(durationMs: number, fps: number, parentT
   const progress = held ? range.span : elapsed - pass * range.span;
   const raw = timing?.reverse ? range.end - progress : range.start + progress;
   const sourceTimeMs = Math.max(range.start, Math.min(range.end - BOUNDARY_EPSILON_MS, raw));
-  const frameIndex = Math.max(range.first, Math.min(range.last - 1, Math.floor(sourceTimeMs * fps / 1000 + 1e-10)));
+  // Reverse [in, out) owns the frame just below each boundary. Keep the
+  // continuous value for child clocks so a double reversal stays exact.
+  const frameTimeMs = timing?.reverse ? Math.max(range.start, raw - BOUNDARY_EPSILON_MS) : sourceTimeMs;
+  const frameIndex = Math.max(range.first, Math.min(range.last - 1, Math.floor(frameTimeMs * fps / 1000 + 1e-10)));
   return { sourceTimeMs, frameIndex, frameStartMs: frameIndex * 1000 / fps, pass, holding: held };
 }
 

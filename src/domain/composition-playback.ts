@@ -4,11 +4,11 @@ import type { Project } from './models/project';
 import type { Shot } from './models/shot';
 
 /** Optional layer isolation is only applied at the outermost selection. */
-export function reachableCompositionShots(project: Project, roots: readonly Shot[], outputLayerId?: string) {
+export function reachableCompositionShots(project: Project, roots: readonly Shot[], outputLayerId?: string, visibleRootsOnly = false) {
   const definitions = new Map((project.compositions ?? []).map(item => [item.id, item.content]));
   const seen = new Set<string>();
   const pending = roots.flatMap(shot => (shot.layers ?? []).flatMap(layer => layer.source.kind === 'composition' &&
-    (!outputLayerId || outputLayerId === layer.id) ? [layer.source.compositionId] : []));
+    (!outputLayerId || outputLayerId === layer.id) && (!visibleRootsOnly || layer.visible) ? [layer.source.compositionId] : []));
   const shots: Shot[] = [];
   for (let i = 0; i < pending.length; i++) {
     const id = pending[i]!;

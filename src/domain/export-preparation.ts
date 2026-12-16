@@ -566,6 +566,7 @@ export function collectExportPreparationMedia(
   project: Project,
   outputLayerId?: string,
   onAdvisory?: (issue: ExportMediaAdvisory) => void,
+  compositionProjection = false,
 ): ExportPreparationMediaSource[] {
   const entries = new Map<string, ExportPreparationMediaSource>();
   // Usage labels are needed only for actual Character/FLA dependencies.
@@ -580,7 +581,7 @@ export function collectExportPreparationMedia(
     return references;
   };
 
-  const descendants = reachableCompositionShots(project, project.shots, outputLayerId);
+  const descendants = reachableCompositionShots(project, project.shots, outputLayerId, compositionProjection);
   [...project.shots, ...descendants].forEach((shot, shotIndex) => {
     const isolatedLayer = shotIndex < project.shots.length ? outputLayerId : undefined;
     addShotVisualAssets(

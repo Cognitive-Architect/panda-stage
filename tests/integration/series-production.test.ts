@@ -164,9 +164,10 @@ it('creates five real projects, durably retains an incomplete third, and resumes
         expect(resolveExportScope(snapshot.project, submission.target.scope).durationMs).toBe(800);
         return { deliveries: [{ ok: false as const, jobId: submission.jobId, reason: 'QUEUE_STORAGE_UNAVAILABLE' }] };
       });
-      const retarget = vi.fn<typeof queue.retarget>().mockResolvedValue(page.items[0]!);
+      const seedReceipt = { ...page.items[0]!, phase: undefined };
+      const retarget = vi.fn<typeof queue.retarget>().mockResolvedValue(seedReceipt);
       const bakeWorker = new SeriesDeliveryService(projects, { submitMany, retarget,
-        command: vi.fn(async () => ({ ...page.items[0]!, jobId: bakeId, projectId: bakeSource.id, format: 'mp4',
+        command: vi.fn(async () => ({ ...seedReceipt, jobId: bakeId, projectId: bakeSource.id, format: 'mp4',
           series: submittedBake?.series })) });
       const bake = { kind: 'otio.bake' as const, jobId: bakeId, projectRoot: three!.projectRoot!,
         projectId: bakeSource.id, expectedSavedAt: bakeSource.updatedAt, sequenceId, occurrenceId,
