@@ -1155,7 +1155,7 @@ export function ProductPreviewOverlay({
                     {outgoing && transitionWeights && <div style={{ position: 'absolute', inset: 0,
                       background: transitionWeights.fill ?? 'transparent', pointerEvents: 'none' }}>
                       <div style={{ position: 'absolute', inset: 0, opacity: transitionWeights.from }}>
-                        <CanvasStage assetUrls={assets.urls} evaluatedShot={outgoing.evaluated} camera={outgoing.camera}
+                        <CanvasStage assetUrls={assets.urls} evaluatedShot={outgoing.evaluated} camera={outgoing.camera} caption={null}
                           captions={outgoing.captions} project={project} onError={handleInitialStageError} />
                       </div>
                     </div>}
