@@ -1,5 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { expect, it } from 'vitest';
+import { copyCompositionPerformanceRange } from '../../src/domain/services/CompositionService';
+import { bakeLayerMotionRange } from '../../src/domain/services/ProceduralMotionBakeService';
+import { LayerService } from '../../src/domain/services/LayerService';
+import { sampleCompositionSource } from '../../src/domain/composition-source-time';
 import { ProjectSchema, type Project } from '../../src/domain/models/project';
 import { addCompositionInstance, saveCompositionContent, sealComposition } from '../../src/domain/services/CompositionService';
 import { effectiveCompositionContent, exposeCompositionParameter, setCompositionParameterOverride } from '../../src/domain/services/CompositionParameterService';
@@ -232,4 +236,42 @@ it('ships the effects graph as a native library preset and nudges one nested rev
   expect(sourceAt(editor.getSnapshot()!.project, two.layer.id).startMs).toBe(secondMs);
   expect(editor.redo()).toBe(true);
   expect(sourceAt(editor.getSnapshot()!.project, two.layer.id).startMs).toBe(secondMs + 83);
+});
+
+it('keeps the source shot independent while packaging an editable baked performance time window for the next episode', () => {
+  const raw = buildProject();
+  const controllerId = randomUUID();
+  const source = new LayerService().setProceduralMotion(raw, IDS.shot, IDS.layerChar, [
+    { kind: 'spring', id: controllerId, enabled: true, strength: 1, startMs: 400, endMs: 1_300,
+      displacement: { x: 22, y: -80 }, cycles: 1.25, decay: 1.5 },
+  ]);
+  const baked = bakeLayerMotionRange(source, { shotId: IDS.shot, layerId: IDS.layerChar, startMs: 500, endMs: 1_000, proceduralIds: [controllerId] });
+  const delivery = copyCompositionPerformanceRange(baked.project, IDS.shot, { name: 'Landing handoff',
+    layerIds: [IDS.layerChar], startMs: 500, endMs: 1_000 });
+  expect(delivery.project.shots).toEqual(baked.project.shots);
+  expect(delivery.durationMs).toBeLessThan(raw.shots[0]!.durationMs);
+  const packed = packLibraryResource(delivery.project, { kind: 'composition', id: delivery.compositionId }, randomUUID(), when);
+  expect(packed.compositions).toHaveLength(2);
+  const target = { ...buildProject(), id: randomUUID() };
+  const { candidate, selection } = prepareImport(packed, target, delivery.compositionId);
+  const installed = installNativeLibraryDefinition(target, candidate, 'composition', selection,
+    { entryId: randomUUID(), versionId: randomUUID(), mode: 'independent' }, packed);
+  const root = installed.compositions!.find(row => row.id === installed.libraryInstallations![0]!.targetId)!;
+  const instance = root.content.layers[0]!;
+  if (instance.source.kind !== 'composition') throw new Error('Missing copied source composition.');
+  const editable = installed.compositions!.find(row => row.id === instance.source.compositionId)!;
+  expect(sampleCompositionSource(editable.content.durationMs, installed.fps, 0, instance.compositionTiming)?.sourceTimeMs).toBeCloseTo(500);
+  const layer = editable.content.layers.find(row => row.id === IDS.layerChar)!;
+  const range = layer.proceduralMotion![0]!.bakedRanges![0]!;
+  expect(range.keys[0]?.timeMs).toBe(500);
+  const original = packed.compositions!.find(row => row.id === delivery.sourceCompositionId)!;
+  const changed = saveCompositionContent(installed, editable.id, {
+    ...editable.content, layers: editable.content.layers.map(row => row.id !== layer.id ? row : { ...row,
+      proceduralMotion: [{ ...layer.proceduralMotion![0]!, bakedRanges: [{ ...range, keys: range.keys.map((key, index) =>
+        index === 0 ? { ...key, x: key.x + 4 } : key) }] }],
+    }),
+  });
+  expect(ProjectSchema.parse(JSON.parse(JSON.stringify(changed))).compositions!.find(row => row.id === editable.id)?.content.layers[0]
+    ?.proceduralMotion?.[0]?.bakedRanges?.[0]?.keys[0]?.x).toBeCloseTo(range.keys[0]!.x + 4);
+  expect(original.content.layers[0]!.proceduralMotion![0]!.bakedRanges![0]!.keys[0]!.x).toBe(range.keys[0]!.x);
 });

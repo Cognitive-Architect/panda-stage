@@ -653,7 +653,8 @@ export function bakeControllerRangeToKeyframes(
   const baseMotion = createCharacterPartAnimationClip(project, shot.id, layer.id);
 
   const nextUnboundRanges = [
-    ...(layer.controllerUnboundRanges ?? []),
+    ...(layer.controllerUnboundRanges ?? []).filter(range =>
+      range.controllerId !== controllerId || range.startMs !== startMs || range.endMs !== endMs),
     { controllerId, startMs, endMs },
   ];
 

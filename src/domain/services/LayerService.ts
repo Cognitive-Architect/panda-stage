@@ -3180,7 +3180,8 @@ export class LayerService {
     this.assertEditable(shot, layer);
     if (layer.source.kind === 'control') throw new Error('请为实际绘制图层添加动作控制器。');
     const parsed = LayerProceduralControllersSchema.parse(controllers);
-    if (parsed.some(row => row.endMs > shot.durationMs)) throw new Error('控制器区间超出镜头。');
+    if (parsed.some(row => row.endMs > shot.durationMs || row.bakedRanges?.some(range => range.endMs > shot.durationMs)))
+      throw new Error('控制器或烘焙片段区间超出镜头。');
     if (JSON.stringify(layer.proceduralMotion ?? []) === JSON.stringify(parsed)) return project;
     const { proceduralMotion: _old, ...base } = layer;
     void _old;

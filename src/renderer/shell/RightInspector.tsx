@@ -1,3 +1,4 @@
+import { PerformanceRangeBakeControl } from '../features/properties/PerformanceRangeBakeControl';
 import { LayerProceduralMotionControl } from '../features/properties/LayerProceduralMotionControl';
 import { LayerEffectStackControl } from '../features/properties/LayerEffectStackControl';
 import { GenesisVisualControls } from '../features/properties/GenesisVisualControls';
@@ -912,6 +913,7 @@ export function RightInspector({
         shot={currentShot}
       />
       <LayerProceduralMotionControl key={`procedural:${projectInstance}:${currentShot.id}:${selection.layer.id}`} layer={selection.layer} shot={currentShot} />
+      <PerformanceRangeBakeControl key={`range-bake:${projectInstance}:${currentShot.id}:${selection.layer.id}`} layer={selection.layer} shot={currentShot} />
       <PinWarpControl
         key={`pin-warp:${projectInstance}:${currentShot.id}:${selection.layer.id}`}
         layer={selection.layer}

@@ -1,4 +1,4 @@
-import { LayerProceduralControllersSchema } from '../domain/models/layerProceduralMotion';
+import { LayerProceduralControllersSchema, ProceduralBakeKeySchema } from '../domain/models/layerProceduralMotion';
 import { VectorSkinBrushStrokeSchema } from '../domain/models/vectorSkinBrush';
 import { NativeBitmapTraceOptionsSchema } from '../domain/models/nativeBitmapTrace';
 import { NativeGraphicBooleanOperationSchema } from '../domain/native-graphic-boolean';
@@ -736,6 +736,9 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     shotId: z.uuid(), compositionId: z.uuid(), x: z.number().finite().optional(), y: z.number().finite().optional() }),
   z.strictObject({ name: z.literal('composition.plan-seal'), ...Scene, expectedRevision: TimeMsSchema,
     shotId: z.uuid(), layerIds: z.array(z.uuid()).min(1).max(400), audioClipIds: z.array(z.uuid()).max(400).optional() }),
+  z.strictObject({ name: z.literal('composition.performance.copy'), ...Scene, expectedRevision: TimeMsSchema, shotId: z.uuid(),
+    layerIds: z.array(z.uuid()).min(1).max(32), audioClipIds: z.array(z.uuid()).max(32).optional(),
+    title: NameSchema, startMs: TimeMsSchema, endMs: TimeMsSchema }),
   z.strictObject({ name: z.literal('composition.seal'), ...Scene, expectedRevision: TimeMsSchema,
     shotId: z.uuid(), title: z.string().trim().min(1).max(200), layerIds: z.array(z.uuid()).min(1).max(400),
     audioClipIds: z.array(z.uuid()).max(400).optional() }),
@@ -1017,6 +1020,10 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
       z.strictObject({ kind: z.literal('warp.pin.add'), rest: PinWarpPointSchema }),
       z.strictObject({ kind: z.literal('warp.pin.remove'), pinId: PinWarpIdSchema }),
       z.strictObject({ kind: z.literal('warp.density'), density: PinWarpMeshDensitySchema }),
+      z.strictObject({ kind: z.literal('motion.bake'), startMs: TimeMsSchema, endMs: TimeMsSchema,
+        proceduralIds: z.array(z.uuid()).max(12), characterControllerIds: z.array(z.uuid()).max(12).optional() }),
+      z.strictObject({ kind: z.literal('motion.bake.key'), controllerId: z.uuid(), startMs: TimeMsSchema, key: ProceduralBakeKeySchema }),
+      z.strictObject({ kind: z.literal('motion.bake.restore'), controllerId: z.uuid(), startMs: TimeMsSchema }),
       z.strictObject({ kind: z.literal('motion.controllers'), controllers: LayerProceduralControllersSchema }),
       z.strictObject({ kind: z.literal('warp.clear') }),
     ]) }),

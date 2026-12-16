@@ -1,3 +1,4 @@
+import { frameTimeMs } from '../timeline/frame-grid';
 import { CompositionPlaybackSchema, type CompositionPlayback } from '../models/compositionPlayback';
 import { sampleCompositionSource } from '../composition-source-time';
 import { multiplyAffineMatrices } from '../../shared/affine-matrix';
@@ -68,7 +69,7 @@ export function saveCompositionContent(project: Project, definitionId: string, c
 }
 
 type SealSelection = { layerIds: readonly string[]; audioClipIds?: readonly string[] };
-export function planCompositionSeal(project: Project, shotId: string, selection: SealSelection) {
+export function planCompositionSeal(project: Project, shotId: string, selection: SealSelection, copyOnly = false) {
   const shot = project.shots.find(item => item.id === shotId) ?? project.compositions?.find(item => item.content.id === shotId)?.content;
   if (!shot) return { blockers: ['找不到选区所在镜头。'] };
   const picked = new Set(selection.layerIds);
@@ -80,10 +81,10 @@ export function planCompositionSeal(project: Project, shotId: string, selection:
   const clipIds = new Set([...shot.audioClips, ...(shot.retainedBeyondDuration?.audioClips ?? [])].map(clip => clip.id));
   if (!indexes.length || indexes.length !== picked.size || [...sounds].some(id => !clipIds.has(id)))
     blockers.add('请选择当前镜头上存在的图层与声音。');
-  if (indexes.length && indexes.at(-1)! - indexes[0]! + 1 !== indexes.length)
+  if (!copyOnly && indexes.length && indexes.at(-1)! - indexes[0]! + 1 !== indexes.length)
     blockers.add('选中图层之间还有未选图层；请调整选区以保留原叠放顺序。');
-  if (shotApproval(project, shotId)?.status === 'approved') blockers.add('请先解除镜头定稿。');
-  if (project.shotTakes?.some(item => item.shotId === shotId && item.takes.length > 1))
+  if (!copyOnly && shotApproval(project, shotId)?.status === 'approved') blockers.add('请先解除镜头定稿。');
+  if (!copyOnly && project.shotTakes?.some(item => item.shotId === shotId && item.takes.length > 1))
     blockers.add('此镜头有备用演法；请保留原镜头，先在独立副本中封装。');
   if (shot.backgroundLayerId && picked.has(shot.backgroundLayerId)) blockers.add('背景铺满规则属于外层镜头；请将背景保留在外层。');
   if (shot.camera && (shot.camera.keys?.length || shot.camera.mode !== 'static')) blockers.add('此镜头有活动机位；请先以静态机位验证可无损封装。');
@@ -99,7 +100,7 @@ export function planCompositionSeal(project: Project, shotId: string, selection:
       ...((layer.parkedRigParents ?? []).map(key => key.parentId))].filter((id): id is string => !!id);
     const targetIds = [...parentIds, ...(layer.maskTargets ?? []), layer.animationTimeLink?.sourceLayerId,
       layer.parkedRigActionLink?.sourceLayerId].filter((id): id is string => !!id);
-    if (targetIds.some(id => picked.has(id) !== inside)) blockers.add(`“${layer.name}”存在跨选区的父子、遮罩或时间链接；请连同另一端选择。`);
+    if ((!copyOnly || inside) && targetIds.some(id => picked.has(id) !== inside)) blockers.add(`“${layer.name}”存在跨选区的父子、遮罩或时间链接；请连同另一端选择。`);
     if (inside && layer.source.kind === 'character') {
       const characterId = layer.source.characterId;
       const definition = project.characters.find(actor => actor.id === characterId);
@@ -108,7 +109,7 @@ export function planCompositionSeal(project: Project, shotId: string, selection:
     }
     if (inside && layer.source.kind === 'video') blockers.add(`视频层“${layer.name}”暂不能无损封装。`);
     if (inside && (layer.cameraSpace === 'screen' || layer.depth ||
-      layer.depthKeys?.length || layer.endEffectorLocks?.some(lock => lock.space === 'stage')))
+      layer.depthKeys?.length || (!copyOnly && layer.endEffectorLocks?.some(lock => lock.space === 'stage'))))
       blockers.add(`“${layer.name}”包含暂不能等效封装的效果或舞台空间设置。`);
     if (inside && (layer.visualEffects && layer.visualEffects.blend !== 'normal' ||
       layer.effectStack?.some(row => row.settings.kind === 'blend' && row.settings.mode !== 'normal')))
@@ -173,8 +174,8 @@ function retainedFor(value: ShotRetainedBeyondDuration | undefined, inside: (lay
 }
 
 export function sealComposition(project: Project, shotId: string, selection: SealSelection & { name: string },
-  dependencies: CompositionDependencies = {}) {
-  const plan = planCompositionSeal(project, shotId, selection);
+  dependencies: CompositionDependencies = {}, copyOnly = false) {
+  const plan = planCompositionSeal(project, shotId, selection, copyOnly);
   if (!plan.shot || plan.blockers.length) throw new Error(plan.blockers.join('；'));
   const { shot, picked, sounds, dialogues, indexes, forwarded, insideEffectCueIds } = plan;
   const parent = project.compositions?.find(item => item.content.id === shotId);
@@ -197,6 +198,10 @@ export function sealComposition(project: Project, shotId: string, selection: Sea
   const instance = LayerSchema.parse({ id: createId(), name: definition.name, source: { kind: 'composition', compositionId: definition.id },
     anchor: LAYER_ANCHOR, x: width / 2, y: height / 2, locked: false, flipX: false, zIndex: indexes[0]!,
   });
+  if (copyOnly) {
+    const copied = ProjectSchema.parse({ ...project, updatedAt: definition.updatedAt, compositions: [...(project.compositions ?? []), definition] });
+    return { project: copied, definition: copied.compositions!.find(item => item.id === definition.id)!, instance };
+  }
   const ordered = [...shot.layers].sort((a, b) => a.zIndex - b.zIndex);
   const frame = forwarded.size ? evaluateShotAtTime(shot, 0, project) : undefined;
   const centered = { a: 1, b: 0, c: 0, d: 1, tx: -width / 2, ty: -height / 2 };
@@ -228,6 +233,33 @@ export function sealComposition(project: Project, shotId: string, selection: Sea
     compositions: [...(project.compositions ?? []).map(item => item.id === parent?.id ? { ...item, content: outer, updatedAt: definition.updatedAt } : item), definition],
   });
   return { project: result, definition: result.compositions!.find(item => item.id === definition.id)!, instance };
+}
+
+/**
+ * Make a portable editable timing wrapper over a copied performance. The
+ * underlying author clock is unchanged, so dialogue, actions and baked keys
+ * remain editable and precise; the parent only exposes the selected range.
+ */
+export function copyCompositionPerformanceRange(project: Project, shotId: string, input: SealSelection & {
+  name: string; startMs: number; endMs: number;
+}, dependencies: CompositionDependencies = {}) {
+  const source = project.shots.find(item => item.id === shotId);
+  if (!source || !Number.isSafeInteger(input.startMs) || !Number.isSafeInteger(input.endMs) || input.startMs < 0 ||
+    input.endMs <= input.startMs || input.endMs > source.durationMs) throw new Error('请选择镜头内的交付片段。');
+  const firstFrame = Math.ceil(input.startMs * project.fps / 1_000 - 1e-9);
+  const endFrameExclusive = Math.min(Math.ceil(source.durationMs * project.fps / 1000),
+    Math.floor(input.endMs * project.fps / 1_000 + 1e-9) + 1);
+  if (endFrameExclusive <= firstFrame) throw new Error('交付片段至少需要一个可取样的画格。');
+  const durationMs = Math.max(1, frameTimeMs(endFrameExclusive - firstFrame, project.fps));
+  const copied = sealComposition(project, shotId, { ...input, name: `${input.name} · 可改来源`.slice(0, 120) }, dependencies, true);
+  const wrapper = createBlankComposition(copied.project, { name: input.name, durationMs, width: copied.definition.width,
+    height: copied.definition.height }, dependencies);
+  const placed = addCompositionInstance(wrapper.project, wrapper.definition.content.id, copied.definition.id, {}, dependencies);
+  const completed = setCompositionTiming(placed.project, wrapper.definition.content.id, placed.layer.id, {
+    startMs: 0, firstFrame, endFrameExclusive, rate: 1, reverse: false, loop: false, endBehavior: 'release',
+  }, dependencies);
+  return { project: completed, compositionId: wrapper.definition.id, sourceCompositionId: copied.definition.id,
+    layerId: placed.layer.id, firstFrame, endFrameExclusive, durationMs };
 }
 
 function compositionInstance(project: Project, shotId: string, layerId: string) {

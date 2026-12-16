@@ -1,3 +1,4 @@
+import { copyCompositionPerformanceRange } from '../../domain/services/CompositionService';
 import { CharacterVectorSkinService } from '../../domain/services/CharacterVectorSkinService';
 import { exportNativeGraphicSvg, planEditableSvg } from '../../domain/native-graphic-svg';
 import { isNativeFlaGraphicDefinition } from '../../domain/models/animation';
@@ -1134,6 +1135,13 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       const view = editorProjectStore.getEditingSnapshot()!.project;
       const planned = planCompositionSeal(view, command.shotId, command);
       return outcome(current.revision, { command: command.name, blockers: planned.blockers });
+    }
+    if (command.name === 'composition.performance.copy') {
+      const changed = editorProjectStore.editProjectWithResult(project => {
+        const { project: next, ...value } = copyCompositionPerformanceRange(project, command.shotId, { ...command, name: command.title });
+        return { project: next, value };
+      }, '复制可再编辑的表演片段');
+      return outcome(current.revision, { command: command.name, ...changed.value });
     }
     if (command.name === 'composition.create' || command.name === 'composition.place' || command.name === 'composition.seal') {
       if (command.name === 'composition.place') {

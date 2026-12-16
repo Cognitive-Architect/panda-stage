@@ -1,3 +1,4 @@
+import { bakeLayerMotionRange, editLayerMotionBake } from '../../domain/services/ProceduralMotionBakeService';
 import { LayerService, evaluateShotAtTime, type Layer, type Project, type Shot } from '../../domain';
 import { removeLayerDepthKey, setLayerDepth, setLayerDepthKey } from '../../domain/layer-depth';
 import { listPinWarpHandles, readPinWarpTopology, resolvePinWarpAuthoringTimeMs } from '../../domain/pin-warp';
@@ -39,6 +40,7 @@ export function applyDesktopLayerVisual(project: Project, { shotId, layerId, edi
   const service = new LayerService();
   let updated: Project;
   let timeMs: number | undefined;
+  let bakeReport: { keyCount: number; ranges: unknown } | undefined;
   switch (edit.kind) {
     case 'coverage-mask':
       updated = service.setMaskTargets(project, shotId, layerId, edit.targetLayerIds);
@@ -59,6 +61,18 @@ export function applyDesktopLayerVisual(project: Project, { shotId, layerId, edi
     case 'depth.remove-key':
       timeMs = edit.timeMs;
       updated = removeLayerDepthKey(project, shotId, layerId, timeMs);
+      break;
+    case 'motion.bake': {
+      const baked = bakeLayerMotionRange(project, { ...edit, shotId, layerId });
+      updated = baked.project;
+      timeMs = edit.startMs;
+      bakeReport = { keyCount: baked.keyCount, ranges: baked.ranges };
+      break;
+    }
+    case 'motion.bake.key':
+    case 'motion.bake.restore':
+      updated = editLayerMotionBake(project, { ...edit, shotId, layerId });
+      timeMs = edit.kind === 'motion.bake.key' ? edit.key.timeMs : edit.startMs;
       break;
     case 'motion.controllers':
       updated = service.setProceduralMotion(project, shotId, layerId, edit.controllers);
@@ -108,5 +122,5 @@ export function applyDesktopLayerVisual(project: Project, { shotId, layerId, edi
   }
   const resultShot = updated.shots.find(item => item.id === shotId)!;
   const resultLayer = resultShot.layers.find(item => item.id === layerId)!;
-  return { project: updated, value: { editKind: edit.kind, ...summarizeDesktopLayerVisual(updated, resultShot, resultLayer, timeMs) } };
+  return { project: updated, value: { editKind: edit.kind, ...(bakeReport ? { bake: bakeReport } : {}), ...summarizeDesktopLayerVisual(updated, resultShot, resultLayer, timeMs) } };
 }

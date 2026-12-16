@@ -1,4 +1,4 @@
-import { sampleLayerProceduralRoot, sampleLayerProceduralSurface } from './layer-procedural-motion';
+import { sampleLayerProceduralController, sampleLayerProceduralRoot, sampleLayerProceduralSurface } from './layer-procedural-motion';
 import { layerAdjustmentPasses, type LayerAdjustmentPass } from './adjustment-layer-effects';
 import { evaluateLayerEffectStack } from './layer-effect-stack';
 import { resolveActiveSkinIdAtTime, resolveEffectiveRig, resolveLayerCharacter } from './selectors/layerCharacterAppearance';
@@ -1564,8 +1564,8 @@ function evaluatePreparedShot(
     layers: applyResolvedCoverageMasks(lockedLayers.map(row => {
       const authored = prepared.layersById.get(row.id);
       const controllers = authored?.proceduralMotion;
-      if (!controllers?.some(controller => controller.kind === 'squash' && controller.enabled &&
-        controller.strength > 0 && timeMs > controller.startMs && timeMs < controller.endMs)) return row;
+      if (!controllers?.some(controller => controller.kind === 'squash' &&
+        Boolean(sampleLayerProceduralController(controller, timeMs)?.amount))) return row;
       const center = authored?.shotMotion?.adaptiveBasis?.fixedCharacterCenter;
       const lockedIds = new Set(authored?.endEffectorLocks?.filter(lock => characterEndEffectorLockActiveAt(lock, timeMs)).map(lock => lock.boneId));
       const locks = center ? row.characterBonePose?.filter(pose => lockedIds.has(pose.boneId)) ?? [] : [];
