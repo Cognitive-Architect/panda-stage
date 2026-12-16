@@ -1721,6 +1721,7 @@ export async function startDesktopAutomation(options: {
     production.clear();
     stagedProduction.clear();
     options.flaInspection?.close();
+    libraryDirectoryIndex.close();
     for (const socket of sockets) socket.destroy();
     server.close();
     try { unlinkSync(sessionFile); } catch { /* A stopped listener never accepts the orphaned credential. */ }

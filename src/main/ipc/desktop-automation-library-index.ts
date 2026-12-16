@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { constants } from 'node:fs';
+import { constants, watch, type FSWatcher } from 'node:fs';
 import { lstat, open, readdir, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
@@ -8,6 +8,7 @@ import { writeDurableJsonFile } from '../services/fla-commit-primitives';
 import { selectedSourceVersion } from '../services/selected-source-version';
 
 const MAX_SHARED_LISTINGS = 16;
+const MAX_WATCHED_DIRECTORIES = 32;
 const MAX_INDEX_DIRECTORIES = 256;
 const MAX_INDEX_DIRECTORY_ENTRIES = 2_000;
 const MAX_INDEX_BYTES = 512 * 1024;
@@ -61,6 +62,9 @@ export function createDesktopLibraryDirectoryIndex(userData?: string) {
   const targetPath = userData && path.join(userData, INDEX_NAME);
   const listings = new Map<string, Listing>();
   const pending = new Map<string, Promise<readonly Row[]>>();
+  const watched = new Map<string, { watcher: FSWatcher; generation: number }>();
+  let nextGeneration = 0;
+  let stopped = false;
   let loaded: Promise<void> | undefined;
   let writing: Promise<void> | undefined;
   let changed = false;
@@ -69,6 +73,49 @@ export function createDesktopLibraryDirectoryIndex(userData?: string) {
     listings.delete(listing.key);
     listings.set(listing.key, listing);
     if (listings.size > MAX_INDEX_DIRECTORIES) listings.delete(listings.keys().next().value!);
+  };
+
+  // Only live, authorized, recently read directories receive a watch. A
+  // notification invalidates a hint, never supplies a candidate or a grant.
+  const ensureWatch = (key: string, directory: string) => {
+    if (!targetPath || stopped) return;
+    const previous = watched.get(key);
+    if (previous) {
+      watched.delete(key);
+      watched.set(key, previous);
+      return previous;
+    }
+    try {
+      const watcher = watch(directory, { persistent: false });
+      const record = { watcher, generation: ++nextGeneration };
+      const invalidate = () => {
+        if (watched.get(key) !== record) return;
+        record.generation = ++nextGeneration;
+        if (listings.delete(key)) changed = true;
+      };
+      watcher.on('change', (event, name) => {
+        // Known in-place writes keep the name index valid; result metadata
+        // always comes from the current contained candidate, not the hint.
+        if (event === 'rename' || name === null) invalidate();
+      });
+      watcher.on('error', () => {
+        invalidate();
+        if (watched.get(key) === record) watched.delete(key);
+        watcher.close();
+      });
+      watched.set(key, record);
+      if (watched.size > MAX_WATCHED_DIRECTORIES) {
+        const oldest = watched.keys().next().value!;
+        watched.get(oldest)!.watcher.close();
+        watched.delete(oldest);
+        if (listings.delete(oldest)) changed = true;
+      }
+      return record;
+    } catch {
+      // Unsupported volume or watch resource limit: metadata and TTL still
+      // validate every read, including all candidate containment checks.
+      return;
+    }
   };
 
   async function load() {
@@ -111,13 +158,15 @@ export function createDesktopLibraryDirectoryIndex(userData?: string) {
     }
     const key = createHash('sha256').update(JSON.stringify([root, directory])).digest('hex');
     const version = selectedSourceVersion(before);
+    const watchRecord = ensureWatch(key, directory);
+    const generation = watchRecord?.generation;
     const cached = listings.get(key);
     if (cached?.version === version && isFresh(cached)) {
       keep(cached);
       return cached.rows;
     }
     if (listings.delete(key)) changed = true;
-    const pendingKey = key + ':' + version;
+    const pendingKey = key + ':' + version + ':' + (generation ?? 0);
     const previous = pending.get(pendingKey);
     if (previous) return previous;
     const listing = readLive();
@@ -134,7 +183,8 @@ export function createDesktopLibraryDirectoryIndex(userData?: string) {
       rows.sort((a, b) => compare(a.name, b.name));
       if (entries.length <= MAX_INDEX_DIRECTORY_ENTRIES &&
           rows.every(row => row.name.length <= 1024 && isContainedName(row.name)) &&
-          selectedSourceVersion(await lstat(directory, { bigint: true })) === version) {
+          selectedSourceVersion(await lstat(directory, { bigint: true })) === version && !stopped &&
+          (!watchRecord || (watched.get(key) === watchRecord && watchRecord.generation === generation))) {
         keep({ key, version, indexedAtMs: Date.now(), rows });
         changed = true;
       }
@@ -167,5 +217,10 @@ export function createDesktopLibraryDirectoryIndex(userData?: string) {
     try { await writing; }
     finally { writing = undefined; }
   }
-  return { read, flush };
+  function close(): void {
+    stopped = true;
+    for (const { watcher } of watched.values()) watcher.close();
+    watched.clear();
+  }
+  return { read, flush, close };
 }
