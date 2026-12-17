@@ -95,6 +95,14 @@ export function validateProjectReferences(
   }
 
   const compositions = new Map((project.compositions ?? []).map(item => [item.id, item]));
+  const projected = new Set<string>();
+  project.shots.forEach((shot, index) => {
+    const id = shot.projectedCompositionId;
+    if (!id) return;
+    if (!compositions.has(id) || projected.has(id))
+      addIssue(context, ['shots', index, 'projectedCompositionId'], 'Each transient Shot must project one existing composition.');
+    projected.add(id);
+  });
   const assets = new Map(project.assets.map((asset) => [asset.id, asset]));
   const animations = new Map(
     project.animations.map((animation) => [animation.id, animation]),

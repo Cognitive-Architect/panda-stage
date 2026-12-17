@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { IdSchema, IsoDateTimeSchema, NameSchema } from './common';
 import { CompositionParameterSchema } from './compositionParameters';
-import { ShotSchema } from './shot';
+import { CompositionContentSchema } from './shot';
 
 import { CompositionCropSchema } from './compositionCrop';
 export { CompositionCropSchema, type CompositionCrop } from './compositionCrop';
@@ -12,7 +12,7 @@ export const CompositionDefinitionSchema = z.strictObject({
   name: NameSchema,
   width: z.number().int().min(1).max(8192),
   height: z.number().int().min(1).max(8192),
-  content: ShotSchema,
+  content: CompositionContentSchema,
   crop: CompositionCropSchema.optional(),
   parameters: z.array(CompositionParameterSchema).max(64).refine(entries =>
     new Set(entries.map(entry => entry.id)).size === entries.length &&

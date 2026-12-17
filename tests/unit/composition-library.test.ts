@@ -277,7 +277,7 @@ it('preserves rounded Timeline endpoints in an editable delivery', () => {
   const deliver = (startMs: number, endMs: number) => copyCompositionPerformanceRange(project, IDS.shot, {
     name: '短段', layerIds: [IDS.layerAsset], startMs, endMs,
   });
-  for (const [start, end, first, endExclusive, durationMs] of [[42, 542, 1, 14, 542], [958, 1500, 23, 37, 583]] as const) {
+  for (const [start, end, first, endExclusive, durationMs] of [[42, 542, 1, 14, 541], [958, 1500, 23, 37, 583], [42, 83, 1, 3, 83]] as const) {
     const result = deliver(start, end);
     expect(result).toMatchObject({ firstFrame: first, endFrameExclusive: endExclusive, durationMs });
     const restored = ProjectSchema.parse(JSON.parse(JSON.stringify(result.project)));
@@ -289,7 +289,6 @@ it('preserves rounded Timeline endpoints in an editable delivery', () => {
     const lastTime = (endExclusive - first - 1) * 1000 / project.fps;
     expect(sampleCompositionSource(inner.content.durationMs, project.fps, lastTime, timing)?.frameIndex).toBe(endExclusive - 1);
   }
-  expect(() => deliver(42, 83)).toThrow(/至少需要 500ms/);
 });
 
 it('keeps the source shot independent while packaging an editable baked performance time window for the next episode', () => {

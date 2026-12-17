@@ -176,7 +176,7 @@ export function tryParseProjectShotEdit(previous: Project, proposed: Project): P
     const before = previous.shots[index]!;
     const after = proposed.shots[index];
     if (before === after) continue;
-    if (!after || before.id !== after.id) return null;
+    if (!after || before.id !== after.id || before.projectedCompositionId !== after.projectedCompositionId) return null;
     dirty.push({ index, shot: after });
   }
 

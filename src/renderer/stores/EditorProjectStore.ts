@@ -1,3 +1,4 @@
+import { projectCompositionShot } from '../../domain/models/shot';
 import { followEffectCues } from '../../domain/services/EffectCueService';
 import { guardFinalShots } from '../../domain/services/ShotFinalService';
 import { preserveShotTakes } from '../../domain/services/ShotTakeService';
@@ -162,7 +163,7 @@ export class EditorProjectStore {
     const cached = this.compositionViewCache;
     if (cached?.snapshot === snapshot && cached.scope === scope) return cached.view;
     const view = { ...snapshot, project: { ...snapshot.project,
-      shots: [...snapshot.project.shots, { ...definition.content, id: scope.editShotId }],
+      shots: [...snapshot.project.shots, projectCompositionShot(definition.content, scope.editShotId, definition.id)],
     } };
     this.compositionViewCache = { snapshot, scope, view };
     return view;
@@ -191,6 +192,7 @@ export class EditorProjectStore {
     const formal = view.compositions?.find(item => item.id === definition.id);
     const unwrapped = { ...view, shots: view.shots.filter(shot => shot.id !== scope.editShotId) };
     const edited = { ...content, id: definition.content.id };
+    delete edited.projectedCompositionId;
     const serialized = JSON.stringify(edited);
     // A formal command can modify the definition while the temporary editor
     // shot is still present. An unchanged projection must never replace it.

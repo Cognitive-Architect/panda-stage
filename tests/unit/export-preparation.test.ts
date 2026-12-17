@@ -54,7 +54,7 @@ import {
 } from '../../src/shared/export-preparation-types';
 import { buildStageRenderModel } from '../../src/shared/stage/render-model';
 import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExportShotAtTime';
-import { planPngSequenceFrames } from '../../src/shared/export-types';
+import { formalFrameCount, planPngSequenceFrames, resolveExportScope } from '../../src/shared/export-types';
 import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
 import * as assetReferences from '../../src/domain/validators/referenceScanner';
 import {
@@ -1970,6 +1970,35 @@ describe('DL-01 export preparation domain rules', () => {
 });
 
 describe('ExportPreparationService', () => {
+  it('freezes reopened one-, two-, and four-frame editable compositions without padding the formal output', async () => {
+    const { copyCompositionPerformanceRange } = await import('../../src/domain/services/CompositionService');
+    const media = new Map<string, Uint8Array>();
+    let project = projectWithMedia(media);
+    const definitions = ([60, 83, 167] as const).map((endMs, index) => {
+      const edited = copyCompositionPerformanceRange(project, IDS.shot, {
+        name: `Delivery ${index + 1}`, layerIds: [IDS.layerAsset], startMs: 42, endMs,
+      });
+      project = edited.project;
+      return edited.compositionId;
+    });
+    const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(project)));
+    const fixture = await harness({ project: reopened, media });
+    for (const [index, compositionId] of definitions.entries()) {
+      const selection = await selectOutput(fixture, `short-${index}.mp4`);
+      const prepared = await fixture.service.prepare({ ...requestFor(fixture, selection.selectionId),
+        composition: { kind: 'definition', compositionId } });
+      expect(prepared.status === 'BLOCK' ? prepared.issues : prepared.status).toEqual('PREPARATION_READY');
+      if (prepared.status !== 'PREPARATION_READY') throw new Error('Short definition could not be frozen');
+      const frozen = await fixture.service.acquireCandidateForExport(prepared.candidate.snapshotId);
+      expect(frozen.candidate.project.shots[0]?.projectedCompositionId).toBe(compositionId);
+      const scope = resolveExportScope(frozen.candidate.project, frozen.candidate.scope);
+      expect(formalFrameCount(scope.durationMs, 24)).toBe([1, 2, 4][index]);
+      fixture.service.releaseCandidateExport(prepared.candidate.snapshotId);
+    }
+    expect(fixture.getCurrent().project.shots[0]?.id).toBe(IDS.shot);
+    expect(fixture.getCurrent().project.shots[0]?.projectedCompositionId).toBeUndefined();
+  });
+
   it('freezes the original dirty snapshot but gives the formal export an isolated native stage and media', async () => {
     const { sealComposition, setCompositionCrop } = await import('../../src/domain/services/CompositionService');
     const media = new Map<string, Uint8Array>();

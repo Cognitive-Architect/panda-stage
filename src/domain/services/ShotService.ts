@@ -1123,11 +1123,11 @@ export class ShotService {
     options?: { readonly nonDestructive?: boolean },
   ): Project {
     const index = this.shotIndex(project, shotId);
-    const durationMs = this.validDuration(rawDurationMs);
+    const shot = project.shots[index]!;
+    const durationMs = this.validDuration(rawDurationMs, shot.projectedCompositionId ? 1 : SHOT_MIN_DURATION_MS);
     if (options?.nonDestructive) {
       return resizeShotDurationNonDestructive(project, shotId, durationMs, this.now).project;
     }
-    const shot = project.shots[index]!;
     const contentEndMs = maximumContentEndMs(shot);
     if (durationMs < contentEndMs) {
       throw new ShotServiceError(
@@ -1239,15 +1239,15 @@ export class ShotService {
     return name;
   }
 
-  private validDuration(rawDurationMs: number): number {
+  private validDuration(rawDurationMs: number, minimumMs: number = SHOT_MIN_DURATION_MS): number {
     if (
       !Number.isFinite(rawDurationMs) ||
       !Number.isInteger(rawDurationMs) ||
-      rawDurationMs < SHOT_MIN_DURATION_MS
+      rawDurationMs < minimumMs
     ) {
       throw new ShotServiceError(
         'INVALID_SHOT_DURATION',
-        `镜头时长必须是整数且不少于 ${SHOT_MIN_DURATION_MS}ms。`,
+        `${minimumMs === SHOT_MIN_DURATION_MS ? '镜头' : '合成'}时长必须是整数且不少于 ${minimumMs}ms。`,
       );
     }
     return rawDurationMs;

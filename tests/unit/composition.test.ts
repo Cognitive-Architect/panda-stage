@@ -2,11 +2,76 @@ import { randomUUID } from 'node:crypto';
 import { expect, it } from 'vitest';
 import { collectExportPreparationMedia } from '../../src/domain/export-preparation';
 import { DialogueService, evaluateShotAtTime, ProjectSchema, scanAssetReferences } from '../../src/domain';
-import { addCompositionInstance, createBlankComposition, forkCompositionInstance, planCompositionSeal, planCompositionUnwrap, saveCompositionContent, sealComposition, setCompositionCrop, setCompositionInstanceCrop, unwrapCompositionInstance } from '../../src/domain/services/CompositionService';
+import { addCompositionInstance, copyCompositionPerformanceRange, createBlankComposition, forkCompositionInstance, planCompositionSeal, planCompositionUnwrap, saveCompositionContent, sealComposition, setCompositionCrop, setCompositionInstanceCrop, unwrapCompositionInstance } from '../../src/domain/services/CompositionService';
 import { resolveCompositionAudioClips } from '../../src/domain/composition-playback';
+import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExportShotAtTime';
+import { sampleCompositionSource } from '../../src/domain/composition-source-time';
+import { exportFrameTimeMs, frameTimeMs } from '../../src/domain/timeline/frame-grid';
+import { ShotSchema } from '../../src/domain/models/shot';
+import { projectCompositionExport } from '../../src/shared/composition-export';
+import { formalFrameCount, resolveExportScope } from '../../src/shared/export-types';
 import { buildStageRenderModel } from '../../src/shared/stage/render-model';
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { buildProject, IDS } from './domain/testProject';
+
+it.each([[1, 60, 41], [2, 83, 83], [4, 167, 166]])(
+  'reopens and formally exports a short editable %i-frame composition without relaxing the Shot minimum',
+  (frames, lastMs, durationMs) => {
+    const raw = buildProject();
+    const base = ProjectSchema.parse({ ...raw, shots: raw.shots.map(shot => ({ ...shot, timelineEvents: [{
+      id: randomUUID(), layerId: IDS.layerAsset, type: 'move', startMs: 0, endMs: 1000,
+      from: { x: 400, y: 480 }, to: { x: 800, y: 480 }, easing: 'linear',
+    }] })) });
+    expect(ShotSchema.safeParse({ ...base.shots[0]!, durationMs }).success).toBe(false);
+    const created = copyCompositionPerformanceRange(base, IDS.shot,
+      { layerIds: [IDS.layerAsset], name: '精确短段', startMs: 42, endMs: lastMs });
+    expect(created).toMatchObject({ firstFrame: 1, endFrameExclusive: 1 + frames, durationMs });
+    const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(created.project)));
+    const definition = reopened.compositions!.find(row => row.id === created.compositionId)!;
+    expect(definition.content).toMatchObject({ durationMs });
+    expect(definition.content.projectedCompositionId).toBeUndefined();
+    expect(reopened.shots).toEqual(base.shots);
+    const original = reopened.compositions!.find(row => row.id === created.sourceCompositionId)!;
+    const timing = definition.content.layers[0]!.compositionTiming;
+    for (let index = 0; index < frames; index++) {
+      expect(sampleCompositionSource(original.content.durationMs, base.fps, exportFrameTimeMs(index), timing)?.frameIndex).toBe(1 + index);
+      expect(sampleCompositionSource(original.content.durationMs, base.fps, frameTimeMs(index), timing)?.frameIndex).toBe(1 + index);
+    }
+    const verifyExport = (snapshot: ReturnType<typeof projectCompositionExport>) => {
+      const scope = resolveExportScope(snapshot.project, snapshot.scope);
+      expect(scope.durationMs).toBe(durationMs);
+      expect(formalFrameCount(scope.durationMs, snapshot.project.fps)).toBe(frames);
+    };
+    const projection = projectCompositionExport(reopened, { kind: 'definition', compositionId: definition.id });
+    verifyExport(projection);
+    const urls = Object.fromEntries(base.assets.map(asset => [asset.id, asset.relativePath]));
+    let placementOffset = 0;
+    for (let index = 0; index < frames; index++) {
+      const evaluated = evaluateExportShotAtTime(projection.project, projection.project.shots[0]!, exportFrameTimeMs(index));
+      const row = buildStageRenderModel(projection.project, evaluated, urls).layers[0]!;
+      const expected = evaluateShotAtTime(base.shots[0]!, (1 + index) * 1000 / base.fps, base).layers.find(layer => layer.id === IDS.layerAsset)!;
+      const sampled = row.render.x + row.parts[0]!.render.x;
+      if (index === 0) placementOffset = sampled - expected.x;
+      expect(sampled - placementOffset).toBeCloseTo(expected.x);
+    }
+    const used = addCompositionInstance(reopened, IDS.shot, definition.id);
+    verifyExport(projectCompositionExport(used.project, { kind: 'instance', shotId: IDS.shot, layerId: used.layer.id }));
+    const store = new EditorProjectStore();
+    store.open('/short-composition', reopened);
+    const projected = store.enterComposition(definition.id);
+    expect(store.getEditingSnapshot()!.project.shots.find(shot => shot.id === projected))
+      .toMatchObject({ durationMs, projectedCompositionId: definition.id });
+    store.editProject(view => ProjectSchema.parse({ ...view, shots: view.shots.map(shot => shot.id === projected ?
+      { ...shot, layers: shot.layers.map(layer => ({ ...layer, x: layer.x + 13 })) } : shot) }));
+    const saved = ProjectSchema.parse(JSON.parse(JSON.stringify(store.getSnapshot()!.project)));
+    const edited = saved.compositions!.find(row => row.id === definition.id)!;
+    expect(edited.content.durationMs).toBe(durationMs);
+    expect(edited.content.layers[0]?.x).toBe(definition.content.layers[0]!.x + 13);
+    expect(edited.content.projectedCompositionId).toBeUndefined();
+    expect(saved.shots).toEqual(base.shots);
+    verifyExport(projectCompositionExport(saved, { kind: 'definition', compositionId: definition.id }));
+  },
+);
 
 it('keeps the original draw order, keyframe time, sound and linked parent when sealing a contiguous selection', () => {
   const raw = buildProject();

@@ -8,6 +8,8 @@ export const CompositionPlaybackSchema = z.strictObject({
   rate: z.number().finite().min(CHARACTER_ACTION_SOURCE_MIN_RATE).max(CHARACTER_ACTION_SOURCE_MAX_RATE),
   reverse: z.boolean(),
   loop: z.boolean(),
+  /** Editable frame windows preserve exact frame boundaries on either integer export/authoring grid. */
+  frameWindow: z.literal(true).optional(),
   passes: z.number().int().min(1).max(10000).optional(),
   endBehavior: z.enum(['hold', 'release']),
 }).superRefine((input, context) => {

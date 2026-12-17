@@ -1,4 +1,4 @@
-import { frameIndexForTimeMs, frameTimeMs } from '../timeline/frame-grid';
+import { exportFrameTimeMs, frameIndexForTimeMs, frameTimeMs } from '../timeline/frame-grid';
 import { CompositionPlaybackSchema, type CompositionPlayback } from '../models/compositionPlayback';
 import { sampleCompositionSource } from '../composition-source-time';
 import { multiplyAffineMatrices } from '../../shared/affine-matrix';
@@ -6,11 +6,11 @@ import { evaluateShotAtTime } from '../evaluate-shot-at-time';
 import { layerPoseMatrix } from '../layer-parent-space';
 import { resolveCharacterActionRenderTransform } from '../selectors/visualParts';
 import { effectiveCompositionContent } from './CompositionParameterService';
-import { LAYER_ANCHOR, SHOT_MIN_DURATION_MS } from '../constants';
+import { LAYER_ANCHOR } from '../constants';
 import { CompositionCropSchema, CompositionDefinitionSchema, type CompositionCrop } from '../models/composition';
 import { LayerSchema, type Layer } from '../models/layer';
 import { ProjectSchema, type Project } from '../models/project';
-import { ShotSchema, type Shot } from '../models/shot';
+import { CompositionContentSchema, ShotSchema, type Shot } from '../models/shot';
 import type { ShotRetainedBeyondDuration } from '../models/timelineIntelligence';
 import { shotApproval } from './ShotFinalService';
 
@@ -195,7 +195,7 @@ export function sealComposition(project: Project, shotId: string, selection: Sea
   const createId = dependencies.createId ?? (() => crypto.randomUUID());
   const inside = (id: string) => picked.has(id);
   const containsSound = (id: string) => sounds.has(id);
-  const content = ShotSchema.parse({ id: createId(), name: selection.name, durationMs: shot.durationMs,
+  const content = CompositionContentSchema.parse({ id: createId(), name: selection.name, durationMs: shot.durationMs,
     defaultSubtitleStyleId: shot.defaultSubtitleStyleId, backgroundLayerId: null,
     layers: shot.layers.filter(layer => inside(layer.id)), timelineEvents: shot.timelineEvents.filter(event => inside(event.layerId)),
     audioClips: shot.audioClips.filter(clip => containsSound(clip.id)), dialogues: shot.dialogues.filter(line => dialogues.has(line.id)),
@@ -267,14 +267,15 @@ export function copyCompositionPerformanceRange(project: Project, shotId: string
   const lastFrame = exactGridIndex(input.endMs) ?? Math.floor(input.endMs * project.fps / 1_000);
   const endFrameExclusive = Math.min(Math.ceil(source.durationMs * project.fps / 1000), lastFrame + 1);
   if (endFrameExclusive <= firstFrame) throw new Error('交付片段至少需要一个可取样的画格。');
-  const durationMs = Math.max(1, frameTimeMs(endFrameExclusive - firstFrame, project.fps));
-  if (durationMs < SHOT_MIN_DURATION_MS) throw new Error(`可编辑交付片段目前至少需要 ${SHOT_MIN_DURATION_MS}ms，请扩大选区。`);
+  // The exposed interval is half-open and formal export counts frames with
+  // ceil. Rounding 1 or 4 frames upward would expose an extra blank frame.
+  const durationMs = Math.max(1, exportFrameTimeMs(endFrameExclusive - firstFrame, project.fps));
   const copied = sealComposition(project, shotId, { ...input, name: `${input.name} · 可改来源`.slice(0, 120) }, dependencies, true);
   const wrapper = createBlankComposition(copied.project, { name: input.name, durationMs, width: copied.definition.width,
     height: copied.definition.height }, dependencies);
   const placed = addCompositionInstance(wrapper.project, wrapper.definition.content.id, copied.definition.id, {}, dependencies);
   const completed = setCompositionTiming(placed.project, wrapper.definition.content.id, placed.layer.id, {
-    startMs: 0, firstFrame, endFrameExclusive, rate: 1, reverse: false, loop: false, endBehavior: 'release',
+    startMs: 0, firstFrame, endFrameExclusive, rate: 1, reverse: false, loop: false, endBehavior: 'release', frameWindow: true,
   }, dependencies);
   return { project: completed, compositionId: wrapper.definition.id, sourceCompositionId: copied.definition.id,
     layerId: placed.layer.id, firstFrame, endFrameExclusive, durationMs };
@@ -374,7 +375,7 @@ export function unwrapCompositionInstance(project: Project, shotId: string, laye
       enabled: item.adjustment.enabled && ids.length > 0, scope: { ...scope, ...(ids.length ? { layerIds: ids } : {}) } } };
   });
   const outerMarkerIds = new Set(shot.timelineMarkers?.map(row => row.id));
-  const updated = ShotSchema.parse({ ...shot,
+  const updated = (parent ? CompositionContentSchema : ShotSchema).parse({ ...shot,
     layers: [...shot.layers].sort((a, b) => a.zIndex - b.zIndex).flatMap(item => item.id === layerId ? inside : [item])
       .map((item, zIndex) => {
         const target = item.parentAttachment?.target;

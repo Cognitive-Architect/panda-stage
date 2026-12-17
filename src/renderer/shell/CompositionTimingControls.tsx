@@ -48,7 +48,8 @@ export function CompositionTimingControls({ definition, layer, shotId, fps, disa
     const loop = fields.has('loop'), passes = String(fields.get('passes') ?? '');
     save({ startMs: Number(fields.get('start')), firstFrame: Number(fields.get('first')),
       endFrameExclusive: Number(fields.get('last')), rate: Number(fields.get('rate')),
-      reverse: fields.has('reverse'), loop, ...(loop && passes ? { passes: Number(passes) } : {}),
+      reverse: fields.has('reverse'), loop, ...(timing?.frameWindow ? { frameWindow: true as const } : {}),
+      ...(loop && passes ? { passes: Number(passes) } : {}),
       endBehavior: fields.get('end') === 'release' ? 'release' : 'hold' });
   }
   return <details>

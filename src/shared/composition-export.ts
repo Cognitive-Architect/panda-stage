@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { compositionClockBounds } from '../domain/composition-source-time';
 import { LayerSchema } from '../domain/models/layer';
 import { ProjectSchema, type Project } from '../domain/models/project';
-import type { Shot } from '../domain/models/shot';
+import { projectCompositionShot, type Shot } from '../domain/models/shot';
 import type { ExportScope } from './export-preparation-types';
 
 export const CompositionExportSelectionSchema = z.discriminatedUnion('kind', [
@@ -29,9 +29,9 @@ export function projectCompositionExport(project: Project, choice: CompositionEx
       x: definition.width / 2 - crop.x, y: definition.height / 2 - crop.y,
       zIndex: 0, anchor: 'center', locked: false, flipX: false,
     });
-    shot = { id: definition.id, name: definition.name, durationMs: definition.content.durationMs,
+    shot = projectCompositionShot({ id: definition.id, name: definition.name, durationMs: definition.content.durationMs,
       layers: [layer], dialogues: [], audioClips: [], timelineEvents: [], backgroundLayerId: null,
-      defaultSubtitleStyleId: definition.content.defaultSubtitleStyleId };
+      defaultSubtitleStyleId: definition.content.defaultSubtitleStyleId }, definition.id, definition.id);
     scope = { kind: 'shot', shotId: shot.id };
   } else {
     const parent = project.shots.find(row => row.id === choice.shotId);

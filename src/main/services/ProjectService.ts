@@ -416,7 +416,9 @@ export class ProjectService {
 
     try {
       const sourceVersion = detectSchemaVersion(input);
-      return this.document(projectRoot, migrateProject(input), sourceVersion);
+      const project = migrateProject(input);
+      this.assertNoCompositionProjection(projectRoot, project);
+      return this.document(projectRoot, project, sourceVersion);
     } catch (error) {
       throw this.mapError('open', projectRoot, error);
     }
@@ -559,6 +561,7 @@ export class ProjectService {
     tracked = false,
   ): Promise<ProjectDocument> {
     try {
+      this.assertNoCompositionProjection(projectRoot, project);
       await this.fileSystem.writeProjectFileAtomically(
         projectRoot,
         tracked ? this.trackedSaveEncoder.encode(project) : this.serialize(project),
@@ -579,6 +582,12 @@ export class ProjectService {
         throw error;
       }
       throw this.mapError('save', projectRoot, error);
+    }
+  }
+
+  private assertNoCompositionProjection(projectRoot: string, project: Project): void {
+    if (project.shots.some(shot => shot.projectedCompositionId)) {
+      throw new ProjectServiceError('INVALID_PROJECT', projectRoot, '临时合成投影视图不能保存为项目镜头。');
     }
   }
 

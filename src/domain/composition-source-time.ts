@@ -1,4 +1,5 @@
 import type { CompositionPlayback } from './models/compositionPlayback';
+import { exportFrameTimeMs, frameIndexForTimeMs, frameTimeMs } from './timeline/frame-grid';
 
 const BOUNDARY_EPSILON_MS = 0.0000001;
 export interface CompositionSample {
@@ -24,7 +25,11 @@ export function sampleCompositionSource(durationMs: number, fps: number, parentT
   const range = compositionClockBounds(durationMs, fps, timing);
   const startMs = timing?.startMs ?? 0;
   if (!range || !Number.isFinite(parentTimeMs) || parentTimeMs < startMs) return undefined;
-  const elapsed = (parentTimeMs - startMs) * (timing?.rate ?? 1);
+  const delta = parentTimeMs - startMs;
+  const gridIndex = timing?.frameWindow && Number.isInteger(delta) ? frameIndexForTimeMs(delta, fps) : undefined;
+  const continuous = gridIndex !== undefined && (delta === exportFrameTimeMs(gridIndex, fps) || delta === frameTimeMs(gridIndex, fps))
+    ? gridIndex * 1000 / fps : delta;
+  const elapsed = continuous * (timing?.rate ?? 1);
   const plays = timing?.loop ? timing.passes ?? Infinity : 1;
   const held = elapsed >= range.span * plays;
   if (held && timing?.endBehavior === 'release') return undefined;
@@ -34,8 +39,8 @@ export function sampleCompositionSource(durationMs: number, fps: number, parentT
   const sourceTimeMs = Math.max(range.start, Math.min(range.end - BOUNDARY_EPSILON_MS, raw));
   // Reverse [in, out) owns the frame just below each boundary. Keep the
   // continuous value for child clocks so a double reversal stays exact.
-  const frameTimeMs = timing?.reverse ? Math.max(range.start, raw - BOUNDARY_EPSILON_MS) : sourceTimeMs;
-  const frameIndex = Math.max(range.first, Math.min(range.last - 1, Math.floor(frameTimeMs * fps / 1000 + 1e-10)));
+  const frameEvaluationMs = timing?.reverse ? Math.max(range.start, raw - BOUNDARY_EPSILON_MS) : sourceTimeMs;
+  const frameIndex = Math.max(range.first, Math.min(range.last - 1, Math.floor(frameEvaluationMs * fps / 1000 + 1e-10)));
   return { sourceTimeMs, frameIndex, frameStartMs: frameIndex * 1000 / fps, pass, holding: held };
 }
 

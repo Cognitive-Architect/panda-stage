@@ -110,7 +110,9 @@ const ShotDataSchema = z
   .strictObject({
     id: IdSchema,
     name: NameSchema,
-    durationMs: z.number().int().min(SHOT_MIN_DURATION_MS),
+    durationMs: z.number().int().min(1),
+    /** Transient ordinary-render/editor adapter, never a saved project Shot. */
+    projectedCompositionId: IdSchema.optional(),
     direction: ShotDirectionSchema.optional(),
     storyboard: ShotStoryboardSchema.optional(),
     defaultSubtitleStyleId: IdSchema,
@@ -137,4 +139,12 @@ const ShotDataSchema = z
   .superRefine(validateCreativeIntents);
 
 export type Shot = z.infer<typeof ShotDataSchema>;
-export const ShotSchema = ShotDataSchema.transform(shot => normalizeEffectCues(normalizeDialogueAnchors(shot)));
+const normalizeShot = (shot: Shot) => normalizeEffectCues(normalizeDialogueAnchors(shot));
+export const ShotSchema = ShotDataSchema.refine(shot => shot.durationMs >= SHOT_MIN_DURATION_MS || shot.projectedCompositionId !== undefined,
+  { path: ['durationMs'], message: `Ordinary Shots must be at least ${SHOT_MIN_DURATION_MS} ms.` }).transform(normalizeShot);
+export const CompositionContentSchema = ShotDataSchema.refine(shot => shot.projectedCompositionId === undefined,
+  { path: ['projectedCompositionId'], message: 'Composition content cannot be a projection.' }).transform(normalizeShot);
+
+export function projectCompositionShot(content: Shot, id: string, compositionId: string): Shot {
+  return { ...content, id, ...(content.durationMs < SHOT_MIN_DURATION_MS ? { projectedCompositionId: compositionId } : {}) };
+}
