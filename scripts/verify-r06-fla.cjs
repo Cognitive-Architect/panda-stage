@@ -211,6 +211,15 @@ async function run() {
   assert.equal(review.multiSelect, true, 'the review keeps batch/multi selection');
   assert(review.candidates > 0, 'the real fixture yields review candidates');
 
+  const retainedSelection = await js(() => {
+    const card = document.querySelector('[data-testid="fla-c03-candidate-grid"] [data-candidate-kind="snapshot"][data-selectable="true"]');
+    const checkbox = card?.querySelector('input[type="checkbox"]');
+    if (!checkbox || checkbox.disabled) return null;
+    if (!checkbox.checked) checkbox.click();
+    return card.dataset.candidateIdentity;
+  });
+  assert(retainedSelection, 'a real candidate can be checked before filtering');
+
   // Catalog search filters the real candidate list and restores it when cleared.
   const searched = await js(() => {
     const input = document.querySelector('[data-testid="fla-c03-search"]');
@@ -244,6 +253,9 @@ async function run() {
   const restored = await js(() => [...document.querySelectorAll('[data-testid^="fla-snapshot-candidate-"]')]
     .filter(node => !node.dataset.testid.startsWith('fla-snapshot-candidate-group-')).length);
   assert.equal(restored, review.candidates, 'clearing the search restores the real candidate list');
+  assert(await win.webContents.executeJavaScript(`[...document.querySelectorAll('[data-testid="fla-c03-candidate-grid"] [data-candidate-identity]')]
+    .some(card => card.dataset.candidateIdentity === ${JSON.stringify(retainedSelection)} &&
+      card.querySelector('input[type="checkbox"]')?.checked)`), 'selection survives a search with no results');
 
   const selected = await js(() => {
     const candidate = [...document.querySelectorAll('[data-testid^="fla-snapshot-candidate-"]')]

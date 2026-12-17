@@ -16,6 +16,7 @@ const { execFileSync } = require('node:child_process');
 const { createHash } = require('node:crypto');
 const { deflateSync } = require('node:zlib');
 const {
+  copyFileSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -568,6 +569,38 @@ async function main() {
     zeroRasterHandoff.screenshot = await capture(mainWindow, join(evidenceDir, 'stage-a-zero-raster-handoff.png'));
     await closeReadyReview(mainWindow);
 
+    // Run the former raster header coverage through the current unified dialog.
+    const windowSize = mainWindow.getSize();
+    const narrowSourceHashes = new Map();
+    const narrowHeaders = [];
+    try {
+      mainWindow.setSize(800, 600);
+      for (const name of [
+        '短名.fla',
+        '用于检查素材导入工作台窄窗口文件名和退出按钮的长中文名称'.repeat(3) + '.fla',
+        'long-animation-source-file-name-for-unified-workbench-'.repeat(3) + '.fla',
+      ]) {
+        const source = join(fixtureRoot, name);
+        copyFileSync(rasterSource, source);
+        narrowSourceHashes.set(source, sha256(source));
+        process.env.PANDA_STAGE_FLA_ACCEPTANCE_SOURCE = source;
+        await openFlaReview(mainWindow);
+        await waitForSelector(mainWindow, candidate('raster'), 60_000);
+        narrowHeaders.push(await evaluate(mainWindow, `(() => {
+          const header = document.querySelector('[data-testid="fla-review-header"]');
+          const heading = header?.querySelector('h1');
+          const close = header?.querySelector('[data-testid="fla-review-cancel"]');
+          const right = header?.getBoundingClientRect().right ?? 0;
+          return heading?.title === ${JSON.stringify(name)} && heading.textContent === heading.title &&
+            header.scrollWidth <= header.clientWidth + 1 && Boolean(close?.checkVisibility()) &&
+            !close.disabled && close.getBoundingClientRect().right <= right + 1;
+        })()`));
+        await closeReadyReview(mainWindow);
+      }
+    } finally {
+      mainWindow.setSize(...windowSize);
+    }
+
     process.env.PANDA_STAGE_FLA_ACCEPTANCE_SOURCE = failureSource;
     await openFlaReview(mainWindow, { waitForStageA: false });
     await waitForSelector(mainWindow, '[data-testid="fla-stage-f3-blocked"]', 60_000);
@@ -645,6 +678,8 @@ async function main() {
         initialProject.assetCount === projectAfter.assetCount,
       sourceFlaUnchanged: Object.keys(sourceBefore).length === Object.keys(sourceAfter).length &&
         Object.keys(sourceBefore).every((key) => sourceBefore[key] === sourceAfter[key]),
+      narrowHeaderAndCancel: narrowHeaders.length === 3 && narrowHeaders.every(Boolean) &&
+        [...narrowSourceHashes].every(([source, hash]) => sha256(source) === hash),
       finalLibraryAvailable: finalUi.assetLibraryAvailable && finalUi.projectAssetCount,
       syncPreflightCancelLatencyObserved: cancelLatencyMs >= 0,
     };
@@ -733,7 +768,6 @@ async function main() {
         architectureChanged: false,
       },
       regressions: {
-        stageB: 'covered by verify:issue403-raster-containment',
         stageD: 'covered by verify:issue396-stage-d',
         stageE: 'covered by verify:issue399-stage-e',
         stageG: 'covered by verify:issue405-stage-g',

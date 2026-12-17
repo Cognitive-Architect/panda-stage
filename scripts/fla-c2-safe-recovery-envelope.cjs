@@ -28,7 +28,7 @@ const {
   findEocdCandidates,
   normalizeRecoveryCandidate,
   sha256,
-} = require('./fla-c2-recovery-classifier.cjs');
+} = require('../src/main/services/fla-recovery-classifier.js');
 
 const C1_REPORT_DEFAULT = resolve(__dirname, '../docs/research/fla-v1.5-c1-recovery-evidence.json');
 
