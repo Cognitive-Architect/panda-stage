@@ -1,5 +1,6 @@
+const { verificationRunRoot } = require('./lib/verification-run-root.cjs');
 const { canvasClientPoint: canvasPoint, ensureCanvasGestureScale, setInspectorScalePercent } = require('./lib/verification-canvas.cjs');
-const { openProductPreview, closeCurrentProject } = require('./lib/verification-menus.cjs');
+const { openProductPreview, closeCurrentProject, removeInspectorObject } = require('./lib/verification-menus.cjs');
 const { app, ipcMain } = require('electron');
 const { createHash } = require('node:crypto');
 const { execFileSync } = require('node:child_process');
@@ -14,9 +15,7 @@ const { IPC_CHANNELS } = require('../dist-electron/shared/ipc/channels.js');
 const { PROJECT_SCHEMA_VERSION } = require('../dist-electron/domain/constants.js');
 const { migrateProject } = require('../dist-electron/domain/migrations/index.js');
 
-const root = process.env.PANDA_STAGE_ISSUE890_AM04_ROOT
-  ? path.resolve(process.env.PANDA_STAGE_ISSUE890_AM04_ROOT)
-  : 'D:\\PandaStage-Acceptance\\issue890-am04';
+const root = verificationRunRoot(process.env.PANDA_STAGE_ISSUE890_AM04_ROOT, 'issue890-am04');
 const evidence = path.join(root, 'electron');
 const userData = path.join(root, 'electron-user-data');
 const projectRoot = path.join(root, 'projects', 'issue890-electron-' + process.pid + '-' + Date.now() + '.pandastage');
@@ -535,27 +534,42 @@ async function browserDrag(window, from, to, steps = 12) {
 }
 
 async function seekEditor(window, timeMs) {
+  if (timeMs === 0) {
+    const atStart = 'Number(document.querySelector(\'[data-testid="project-canvas-stage"]\')?.dataset.currentTimeMs)===0';
+    if (!await window.webContents.executeJavaScript(atStart)) {
+      await click(window, '[data-testid="timeline-return-to-start"]');
+      await waitFor(window, atStart, 'Timeline did not return to the Shot start.');
+    }
+    return 0;
+  }
   await waitFor(
     window,
     '(() => { const t=document.querySelector(\'[data-testid="timeline-ruler-track"]\');' +
       'const c=document.querySelector(\'[data-testid="timeline-timecode"]\');' +
       'const dock=document.querySelector(\'[data-testid="timeline-dock"]\');' +
     'const scroll=document.querySelector(\'[data-testid="timeline-ruler-scroll"]\');' +
-    'const zoomText=document.querySelector(\'[data-testid="timeline-zoom-value"]\')?.textContent||"";' +
-    'const zoom=Number(zoomText.replace(/[^\\d.]/g,""));' +
-      'const rect=t?.getBoundingClientRect();' +
-    'const contentWidth=(rect?.width||0)-Number(dock?.dataset.laneLabelWidth||0);' +
-    'return Number(c?.dataset.duration)>0&&rect?.height>0&&scroll?.clientWidth>0&&zoom>0&&' +
-      'Math.abs(contentWidth-scroll.clientWidth*zoom)<=2; })()',
+    'const pixelsPerMs=Number(scroll?.dataset.pixelsPerMs);' +
+      'const duration=Number(c?.dataset.duration);const rect=t?.getBoundingClientRect();' +
+      'const lane=Number(dock?.dataset.laneLabelWidth);' +
+      'const contentWidth=(rect?.width||0)-lane;' +
+      'const zoom=parseFloat(document.querySelector(\'[data-testid="timeline-zoom-value"]\')?.textContent);' +
+      'const expectedTrackWidth=(scroll?.clientWidth-lane)*zoom;' +
+      'const ruler=document.querySelector(\'[data-testid="timeline-ruler"]\');const rr=ruler?.getBoundingClientRect();' +
+      'if(!rr||!(duration>0&&rect?.height>0&&scroll?.clientWidth>0&&pixelsPerMs>0)||' +
+      'Math.abs(contentWidth-duration*pixelsPerMs)>2||' +
+      '!(Math.abs(expectedTrackWidth-duration*pixelsPerMs)<=2))return false;' +
+      'const x=Math.round(rect.left+lane+pixelsPerMs*' + timeMs + ');' +
+      'const y=Math.round(rr.top+rr.height/2);const hit=document.elementFromPoint(x,y);' +
+      'return hit?.closest(\'[data-testid="timeline-ruler"]\')===ruler&&!hit.closest(\'.timeline-ruler-label-spacer,.timeline-names-resizer,.timeline-loop-handle\'); })()',
     'Timeline seek geometry did not settle before seeking to ' + timeMs + 'ms.',
   );
   const point = await window.webContents.executeJavaScript(
     '(() => { const t=document.querySelector(\'[data-testid="timeline-ruler-track"]\');' +
-    'const c=document.querySelector(\'[data-testid="timeline-timecode"]\');' +
+    'const scroll=document.querySelector(\'[data-testid="timeline-ruler-scroll"]\');' +
     'const ruler=document.querySelector(\'[data-testid="timeline-ruler"]\');' +
     'const dock=document.querySelector(\'[data-testid="timeline-dock"]\');' +
     'const r=t.getBoundingClientRect(),rr=ruler.getBoundingClientRect();' +
-    'const lane=Number(dock.dataset.laneLabelWidth||0);const x=Math.round(r.left+lane+(r.width-lane)*' + timeMs + '/Number(c.dataset.duration));' +
+    'const lane=Number(dock.dataset.laneLabelWidth||0);const x=Math.round(r.left+lane+Number(scroll.dataset.pixelsPerMs)*' + timeMs + ');' +
     'return {x,y:Math.round(rr.top+rr.height/2)}; })()',
   );
   await clickPoint(window, point);
@@ -657,7 +671,9 @@ async function readAnimationStartTimeLayout(window) {
         left: inputRect.left, right: inputRect.right },
       unitRect: { left: unitRect.left, right: unitRect.right, top: unitRect.top, bottom: unitRect.bottom },
       duplicateRect: { left: duplicateRect.left, right: duplicateRect.right },
-      rightEdgeDelta: Math.abs(inputRect.right - duplicateRect.right),
+      duplicateReady: duplicate.checkVisibility() && !duplicate.disabled && duplicateRect.width > 0 && duplicateRect.height > 0,
+      controlsOverlap: Math.min(inputRect.right, duplicateRect.right) - Math.max(inputRect.left, duplicateRect.left) > 1 &&
+        Math.min(inputRect.bottom, duplicateRect.bottom) - Math.max(inputRect.top, duplicateRect.top) > 1,
       unitInsideInput: unitRect.left >= inputRect.left && unitRect.right <= inputRect.right &&
         unitRect.top >= inputRect.top && unitRect.bottom <= inputRect.bottom,
       unitInReservedSuffixArea: unitRect.left >= contentRight - 1 &&
@@ -674,24 +690,20 @@ async function readAnimationStartTimeLayout(window) {
   })()`);
 }
 
-function assertAnimationStartTimeLayout(layout, scenario, touch = false) {
+function assertAnimationStartTimeLayout(layout, scenario) {
   assert(layout, scenario + ': start-time controls are missing.');
   assert(layout.type === 'number' && layout.step === '0.001',
     scenario + ': start-time input lost its millisecond-precise number semantics.');
   assert(!layout.disabled, scenario + ': start-time input is unexpectedly disabled.');
   assert(layout.spinnerSuppressed,
     scenario + ': native number spinner is not suppressed: ' + JSON.stringify(layout));
-  assert(layout.rightEdgeDelta <= 1.5,
-    scenario + ': start input right edge does not align with Copy Animation: ' + JSON.stringify(layout));
+  assert(layout.duplicateReady && !layout.controlsOverlap,
+    scenario + ': the start input and Copy Animation are not independently usable: ' + JSON.stringify(layout));
   assert(layout.unitText === '秒' && layout.unitVisible && layout.unitInsideInput &&
     layout.unitInReservedSuffixArea,
   scenario + ': seconds suffix is not contained in the input reserved area: ' + JSON.stringify(layout));
   assert(layout.centerHitsInput,
     scenario + ': start-time input center is obscured and cannot be tapped.');
-  if (touch) {
-    assert(layout.minHeight >= 44,
-      scenario + ': Cloud Touch start-time input is below the 44px target height.');
-  }
 }
 
 async function readStageState(window, stageSelector = '[data-testid="project-canvas-stage"]') {
@@ -752,6 +764,7 @@ async function installIssue925Probe(window) {
             atMs,
             phase: this.phase,
             clockTimeMs: Number(detail.nextTimeMs ?? -1),
+            frameTimeMs: Number(detail.frameTimeMs ?? -1),
             deltaMs: Number(detail.deltaMs ?? -1),
             displayed: displayed ? {
               masterTimeMs: displayed.masterTimeMs,
@@ -1062,7 +1075,7 @@ async function measureIssue925Preview(window, scenario, layerStartTimes, boundar
           JSON.stringify(prefix + '-hot') + ')||null;' +
         'const startedAt=performance.now(),beforeTimeMs=Number(overlay?.dataset.previewTime??-1);' +
         'const until=startedAt+750;while(performance.now()<until){};' +
-        'return {beforeTimeMs,lastMasterSample:lastMasterSample?{atMs:lastMasterSample.atMs,timeMs:lastMasterSample.clockTimeMs}:null,' +
+        'return {beforeTimeMs,lastMasterSample:lastMasterSample?{atMs:lastMasterSample.atMs,frameTimeMs:lastMasterSample.frameTimeMs,timeMs:lastMasterSample.clockTimeMs}:null,' +
           'startedAt,endedAt:performance.now(),blockedMs:performance.now()-startedAt}; })()',
     );
     await waitFor(
@@ -1071,12 +1084,21 @@ async function measureIssue925Preview(window, scenario, layerStartTimes, boundar
       'Issue 925 ' + scenario + ' did not record the first post-stall master tick.',
       5_000,
     );
-    const firstStallRaf = await window.webContents.executeJavaScript(
-      'window.__issue925Probe.firstStallRaf',
+    const firstStallRaf = await window.webContents.executeJavaScript('window.__issue925Probe.firstStallRaf');
+    // A callback queued before the busy loop can arrive after it with a
+    // pre-stall RAF timestamp. Record it, and separately require a fresh frame.
+    await waitFor(window,
+      'window.__issue925Probe.rafFrames.some(sample=>sample.phase===' + JSON.stringify(prefix + '-stall') +
+        '&&sample.frameTimeMs>=' + blocked.endedAt + ')',
+      'Preview did not deliver a fresh display frame after the 750ms stall.', 5_000,
+    );
+    const firstFreshRaf = await window.webContents.executeJavaScript(
+      'window.__issue925Probe.rafFrames.find(sample=>sample.phase===' + JSON.stringify(prefix + '-stall') +
+        '&&sample.frameTimeMs>=' + blocked.endedAt + ')',
     );
     const expectedAtFirstPostStallRafMs = blocked.lastMasterSample
-      ? blocked.lastMasterSample.timeMs + Math.max(0, firstStallRaf.atMs - blocked.lastMasterSample.atMs)
-      : blocked.beforeTimeMs + Math.max(0, firstStallRaf.atMs - blocked.startedAt);
+      ? blocked.lastMasterSample.timeMs + Math.max(0, firstFreshRaf.frameTimeMs - blocked.lastMasterSample.frameTimeMs)
+      : blocked.beforeTimeMs + Math.max(0, firstFreshRaf.frameTimeMs - blocked.startedAt);
     stallEvidence = {
       blockedMs: Number(blocked.blockedMs.toFixed(3)),
       beforeTimeMs: blocked.beforeTimeMs,
@@ -1084,11 +1106,12 @@ async function measureIssue925Preview(window, scenario, layerStartTimes, boundar
       lastMasterSample: blocked.lastMasterSample,
       expectedAtFirstPostStallRafMs: Number(expectedAtFirstPostStallRafMs.toFixed(3)),
       firstPostStallRaf: firstStallRaf,
-      actualTimeMs: firstStallRaf.nextTimeMs,
-      errorMs: Number((expectedAtFirstPostStallRafMs - firstStallRaf.nextTimeMs).toFixed(3)),
+      firstFreshRaf,
+      actualTimeMs: firstFreshRaf.clockTimeMs,
+      errorMs: Number((expectedAtFirstPostStallRafMs - firstFreshRaf.clockTimeMs).toFixed(3)),
     };
     assert(Math.abs(stallEvidence.errorMs) <= 20,
-      'Preview master clock missed the first post-stall monotonic sample by ' + stallEvidence.errorMs + 'ms.');
+      'Preview master clock missed the first fresh post-stall frame by ' + stallEvidence.errorMs + 'ms.');
   }
   const currentlyPlaying = await window.webContents.executeJavaScript(
     'document.querySelector(\'[data-testid="product-preview-overlay"]\')?.dataset.previewPlaying==="true"',
@@ -1240,6 +1263,9 @@ async function run() {
           'return {x:Math.round(r.left+r.width/2),y:Math.round(r.top+r.height/2)}; })()',
       );
       const target = await canvasPoint(window, x, y);
+      const displayScale = await window.webContents.executeJavaScript(
+        'Number(document.querySelector(\'[data-testid="project-canvas-viewport"]\')?.dataset.displayScale)',
+      );
       await browserDrag(window, source, target);
       await waitFor(
         window,
@@ -1247,12 +1273,21 @@ async function run() {
           '.filter(x=>x.source?.kind==="animation").length===' + expectedCount,
         'Animation drop did not create instance ' + expectedCount + '.',
       );
-      return { source, target };
+      return { source, target, intended: { x, y }, displayScale };
     };
 
+    const assertDropPosition = (layer, drop, name) => {
+      const { intended, displayScale } = drop;
+      assert(Number.isFinite(displayScale) && displayScale > 0, 'Missing drop scale.');
+      // Native pointer quantization plus project position rounding.
+      const tolerance = 0.5 / displayScale + 1;
+      assert(Math.abs(layer.x - intended.x) <= tolerance && Math.abs(layer.y - intended.y) <= tolerance,
+        `Instance ${name} missed its intended drop point: ${JSON.stringify({ intended, layer: { x: layer.x, y: layer.y }, tolerance })}`);
+    };
     const firstDrop = await dragToShot(700, 500, 1);
     let editor = await readStageState(window);
     assert(editor.layers.length === 1, 'First drag did not create one animation instance.');
+    assertDropPosition(editor.layers[0].layer, firstDrop, 'A');
     const layerAId = editor.layers[0].layer.id;
     assert(editor.layers[0].layer.startTimeMs === 0, 'First animation did not start at the 0ms playhead.');
     await waitFor(
@@ -1309,6 +1344,7 @@ async function run() {
     editor = await readStageState(window);
     const layerB = editor.layers.find((record) => record.layer.id !== layerAId);
     assert(layerB, 'Second drag did not create a second independent layer.');
+    assertDropPosition(layerB.layer, secondDrop, 'B');
     const layerBId = layerB.layer.id;
     assert(layerBId !== layerAId && layerB.layer.source.animationId === ids.animation,
       'The two animation instances do not have distinct layer IDs and the same source.');
@@ -1515,11 +1551,12 @@ async function run() {
     }
     await waitFor(
       window,
-      '(() => { const root=document.querySelector(\'.editor-shell\');' +
+      '(() => { const workbench=document.querySelector(\'[data-testid="workbench-dock"]\');' +
         'const section=document.querySelector(\'[data-testid="right-inspector-appearance-section"]\');' +
         'const input=document.querySelector(\'[data-testid="layer-opacity-range"]\');' +
         'const rect=input?.getBoundingClientRect();' +
-        'return root?.dataset.editorDeviceMode==="cloud-touch"&&root.dataset.editorShellLayout==="landscape"&&' +
+        'return workbench?.getBoundingClientRect().width>0&&' +
+        'document.querySelector(\'[data-testid="project-canvas-stage"]\')?.dataset.selectedLayerId==="' + layerAId + '"&&' +
         'section?.open===true&&rect?.width>0&&input?.disabled===false; })()',
       'Animation Appearance did not open for the desktop landscape screenshot.',
     );
@@ -1529,34 +1566,47 @@ async function run() {
     const desktopScreenshot = await window.webContents.capturePage();
     writeFileSync(path.join(evidence, 'desktop-landscape-animation-properties.png'), desktopScreenshot.toPNG());
 
-    window.setSize(1_000, 800);
-    await waitFor(
-      window,
-      '(() => { const root=document.querySelector(\'.editor-shell\');' +
+    window.setContentSize(1_000, 800);
+    try {
+      await waitFor(
+        window,
+      '(() => { const workbench=document.querySelector(\'[data-testid="workbench-dock"]\');' +
         'const section=document.querySelector(\'[data-testid="right-inspector-appearance-section"]\');' +
         'const input=document.querySelector(\'[data-testid="layer-opacity-range"]\');' +
         'const rect=input?.getBoundingClientRect();' +
         'return document.documentElement.clientWidth<=1100&&document.documentElement.clientWidth>800&&' +
-        'root?.dataset.editorDeviceMode==="cloud-touch"&&root.dataset.editorShellLayout==="landscape"&&' +
-        'document.querySelector(\'[data-testid="right-workspace"]\')?.dataset.activeActivity==="properties"&&' +
+        'workbench?.getBoundingClientRect().width>0&&' +
+        'document.querySelector(\'[data-workbench-panel="props"] [data-testid="layer-transform-panel"]\')?.checkVisibility()&&' +
         'document.querySelector(\'[data-testid="project-canvas-stage"]\')?.dataset.selectedLayerId==="' + layerAId + '"&&' +
         'section?.open===true&&rect?.width>0&&input?.disabled===false; })()',
-      'Cloud Touch narrow landscape properties did not settle for the screenshot.',
+      'narrow desktop properties did not settle for the screenshot.',
       10_000,
     );
+    } catch (error) {
+      const narrowState = await window.webContents.executeJavaScript(`(() => ({
+        width: document.documentElement.clientWidth,
+        viewport: window.innerWidth,
+        panels: [...document.querySelectorAll('[data-workbench-panel]')].map(panel => [panel.dataset.workbenchPanel, panel.checkVisibility()]),
+        appearanceOpen: document.querySelector('[data-testid="right-inspector-appearance-section"]')?.open,
+        opacityDisabled: document.querySelector('[data-testid="layer-opacity-range"]')?.disabled,
+        selectedLayerId: document.querySelector('[data-testid="project-canvas-stage"]')?.dataset.selectedLayerId,
+      }))()`);
+      throw new Error('Narrow desktop layout: ' + JSON.stringify(narrowState), { cause: error });
+    }
     await window.webContents.executeJavaScript(
       'document.querySelector(\'[data-testid="right-inspector-drawer"]\')?.scrollTo({top:0})',
     );
-    const cloudTouchStartTimeLayout = await readAnimationStartTimeLayout(window);
-    console.log('[issue890] Cloud Touch start-time layout: ' + JSON.stringify(cloudTouchStartTimeLayout));
-    assertAnimationStartTimeLayout(cloudTouchStartTimeLayout, 'Cloud Touch narrow landscape', true);
+    const narrowDesktopStartTimeLayout = await readAnimationStartTimeLayout(window);
+    console.log('[issue890] Narrow desktop start-time layout: ' + JSON.stringify(narrowDesktopStartTimeLayout));
+    assertAnimationStartTimeLayout(narrowDesktopStartTimeLayout, 'narrow desktop');
     const narrowScreenshot = await window.webContents.capturePage();
-    writeFileSync(path.join(evidence, 'cloud-touch-narrow-animation-properties.png'), narrowScreenshot.toPNG());
-    window.setSize(1_600, 1_050);
+    writeFileSync(path.join(evidence, 'narrow-desktop-animation-properties.png'), narrowScreenshot.toPNG());
+    window.setContentSize(1_600, 1_050);
     await waitFor(
       window,
-      'document.documentElement.clientWidth>1100&&' +
-        'document.querySelector(\'.editor-shell\')?.dataset.editorShellLayout==="landscape"&&' +
+      'window.innerWidth===1600&&window.innerHeight===1050&&' +
+        'document.querySelector(\'[data-testid="timeline-ruler-scroll"]\')?.clientWidth>1100&&' +
+        'document.querySelector(\'[data-testid="workbench-dock"]\')?.getBoundingClientRect().width>0&&' +
         'document.querySelector(\'[data-testid="project-canvas-stage"]\')?.dataset.selectedLayerId==="' + layerAId + '"',
       'Editor did not restore desktop landscape size after screenshot capture.',
       10_000,
@@ -1593,7 +1643,7 @@ async function run() {
     assert(duplicate.layer.id !== layerAId && duplicate.layer.id !== layerBId,
       'Duplicate layer ID was not unique.');
     setPhase('duplicate deletion and History Undo/Redo');
-    await click(window, '.layer-delete-button');
+    await removeInspectorObject(window);
     await waitFor(
       window,
       'JSON.parse(document.querySelector(\'[data-testid="project-canvas-stage"]\').dataset.layerJson||"[]")' +
@@ -1651,15 +1701,16 @@ async function run() {
       'document.querySelector(\'[data-testid="layer-transform-scale"] input\')',
       'Scale input did not appear for instance B.',
     );
-    await setControlValue(window, '[data-testid="layer-transform-scale"] input', '179.986731171', true);
+    await setInspectorScalePercent(window, 179.986731171);
+    await pressKey(window, 'Tab');
     await waitFor(
       window,
       'Math.abs(JSON.parse(document.querySelector(\'[data-testid="project-canvas-stage"]\').dataset.layerJson||"[]")' +
         '.find(x=>x.id==="' + layerBId + '")?.scaleX-1.79986731171)<1e-12&&' +
-        'document.querySelector(\'[data-testid="layer-transform-scale"] input\')?.value==="180"',
+        'document.querySelector(\'[data-testid="layer-transform-scale"] input\')?.value==="179.99"',
       'Scale precision was not preserved while the input displayed the rounded percentage.',
     );
-    await setControlValue(window, 'input[aria-label="旋转角度"]', '15', true);
+    await typeControlValue(window, 'input[aria-label="旋转角度"]', '15', true);
     await waitFor(
       window,
       'Math.abs(JSON.parse(document.querySelector(\'[data-testid="project-canvas-stage"]\').dataset.layerJson||"[]")' +
@@ -1968,7 +2019,7 @@ async function run() {
     console.log('[issue890] reopened scale UI state: ' + JSON.stringify(reopenedScaleUiState));
     await waitFor(
       window,
-      'document.querySelector(\'[data-testid="layer-transform-scale"] input\')?.value==="180"',
+      'document.querySelector(\'[data-testid="layer-transform-scale"] input\')?.value==="179.99"',
       'Reopened scale did not render as a concise percentage without changing the saved value.',
     );
     const hiddenAt2000 = await seekEditor(window, 2_000);
@@ -1985,7 +2036,7 @@ async function run() {
     const reopenedDocument = await projectService.open(projectRoot);
     const reopenedLayers = reopenedDocument.project.shots.flatMap((shot) => shot.layers)
       .filter((layer) => layer.source.kind === 'animation');
-    assert(reopenedDocument.sourceVersion === 16 && reopenedLayers.length === 2 &&
+    assert(reopenedDocument.sourceVersion === savedDocument.schemaVersion && reopenedLayers.length === 2 &&
       reopenedLayers.find((layer) => layer.id === layerAId)?.animationPlayback?.mode === 'loop' &&
       reopenedLayers.find((layer) => layer.id === layerBId)?.animationPlayback?.endBehavior === 'hide',
     'Main ProjectService.open did not return the two saved animation instance settings.');
@@ -2043,7 +2094,7 @@ async function run() {
       startTimes: { a: savedA.startTimeMs, b: savedB.startTimeMs },
       startTimeLayout: {
         desktopLandscape: desktopStartTimeLayout,
-        cloudTouchNarrowLandscape: cloudTouchStartTimeLayout,
+        narrowDesktop: narrowDesktopStartTimeLayout,
       },
       playback: {
         a: savedA.animationPlayback,

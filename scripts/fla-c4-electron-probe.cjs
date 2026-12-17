@@ -11,9 +11,10 @@
 
 const { app, BrowserWindow } = require('electron');
 const { createHash } = require('node:crypto');
-const { existsSync, mkdirSync, readFileSync } = require('node:fs');
+const { existsSync, mkdirSync, mkdtempSync, readFileSync } = require('node:fs');
 const { join, resolve } = require('node:path');
 const { openEmptyFlaProject } = require('./lib/verification-fla-fixture.cjs');
+const { tmpdir } = require('node:os');
 const { openFlaImport } = require('./lib/verification-menus.cjs');
 const { unifiedReview, readUnifiedFlaHandoff } = require('./lib/verification-fla-handoff.cjs');
 const { FlaImportService } = require('../dist-electron/main/services/FlaImportService.js');
@@ -147,7 +148,7 @@ async function main() {
   if (!args.source) throw new Error('--source is required');
   const sourcePath = resolve(args.source);
   if (!existsSync(sourcePath)) throw new Error(`FLA source is missing: ${sourcePath}`);
-  const userData = resolve(args.userData || `${sourcePath}.c4-electron-user-data`);
+  const userData = args.userData ? resolve(args.userData) : mkdtempSync(join(tmpdir(), 'panda-c4-profile-'));
   mkdirSync(userData, { recursive: true });
   app.setPath('userData', userData);
   process.env.VITE_DEV_SERVER_URL = '';

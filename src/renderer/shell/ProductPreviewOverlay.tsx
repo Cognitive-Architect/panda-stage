@@ -492,6 +492,7 @@ export function ProductPreviewOverlay({
         previewClip?.endMs ?? durationMs,
       );
       recordPreviewDiagnostic('raf', {
+        frameTimeMs: now,
         deltaMs: delta,
         elapsedMs: Math.max(0, now - activeAnchor.startedAtMs),
         requestedTimeMs: activeAnchor.startTimeMs + Math.max(0, now - activeAnchor.startedAtMs),

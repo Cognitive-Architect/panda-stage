@@ -43,6 +43,9 @@ const closeCurrentProject = windowHandle => openMenu(
 );
 const openFlaImport = windowHandle =>
   windowHandle.webContents.executeJavaScript(`${openFlaImportInRenderer}()`);
+const removeInspectorObject = windowHandle => openMenu(
+  windowHandle, '[data-testid="right-inspector-object-menu-trigger"]', '[role="menu"][data-state="open"] [role="menuitem"][data-danger="true"]',
+);
 const openProductPreview = windowHandle => openMenu(
   windowHandle, '[data-testid="workbench-command-bar"] button',
   '[role="menuitem"][data-testid="quick-action-preview"]', '视图',
@@ -54,4 +57,4 @@ const selectProductPreviewProjectRange = windowHandle =>
     if (!tab) throw new Error('Entire Project preview range is unavailable.');
     if (tab.getAttribute('aria-selected') !== 'true') tab.click();
   })()`);
-module.exports = { openProjectCenter, closeCurrentProject, openFlaImport, openProductPreview, selectProductPreviewProjectRange, openFlaImportInRenderer };
+module.exports = { openProjectCenter, closeCurrentProject, removeInspectorObject, openFlaImport, openProductPreview, selectProductPreviewProjectRange, openFlaImportInRenderer };
