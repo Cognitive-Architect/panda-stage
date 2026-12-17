@@ -1,5 +1,7 @@
 import { buildProject, IDS } from './domain/testProject';
 import { ProjectSchema, evaluateShotAtTime } from '../../src/domain';
+import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExportShotAtTime';
+import { iterateScopedExportFrames } from '../../src/shared/export-types';
 import { buildStageRenderModel } from '../../src/shared/stage/render-model';
 import { addCompositionInstance, createBlankComposition, saveCompositionContent, setCompositionTiming } from '../../src/domain/services/CompositionService';
 import { observeCompositionPath, locateCompositionSourceFrame } from '../../src/domain/services/CompositionPathService';
@@ -125,6 +127,34 @@ it.each([true, false])('uses the accumulated direction at every nested frame bou
   expect(new Set(renderedPositions).size).toBe(24);
   const direction = innerReverse ? 1 : -1;
   renderedPositions.slice(1).forEach((x, index) => expect(direction * (x! - renderedPositions[index]!)).toBeGreaterThan(0));
+
+  const heldOuter = setCompositionTiming(decoded, IDS.shot, outside.layer.id, { ...timing, endBehavior: 'hold' });
+  const held = setCompositionTiming(heldOuter, wrapper.definition.content.id, inside.layer.id, {
+    ...timing, reverse: innerReverse, endBehavior: 'hold',
+  });
+  const urls = Object.fromEntries(held.assets.map(asset => [asset.id, asset.relativePath]));
+  for (const time of [1000, 1042, 1250, 1500]) {
+    expect(observeCompositionPath(held, IDS.shot, time, path).samples.at(-1)?.frameIndex).toBe(innerReverse ? 23 : 0);
+    expect(buildStageRenderModel(held, evaluateShotAtTime(held.shots[0]!, time, held), urls)
+      .layers.find(row => row.id === outside.layer.id)?.parts[0]?.render.x).toBe(renderedPositions.at(-1));
+    expect(observeCompositionPath(decoded, IDS.shot, time, path).visible).toBe(false);
+  }
+});
+
+it.each([[1, 1], [4, 1], [4, 6]])('exports every released instance frame at authored start %s with %s source frames', (startFrame, count) => {
+  const project = buildProject();
+  const source = createBlankComposition(project, { name: 'Formal parity', durationMs: 1000 });
+  const image = { ...project.shots[0]!.layers.find(layer => layer.id === IDS.layerAsset)!, id: randomUUID() };
+  const painted = saveCompositionContent(source.project, source.definition.id, { ...source.definition.content, layers: [image] });
+  const placed = addCompositionInstance(painted, IDS.shot, source.definition.id);
+  const timed = setCompositionTiming(placed.project, IDS.shot, placed.layer.id, { startMs: frameTimeMs(startFrame, 24),
+    firstFrame: 0, endFrameExclusive: count, rate: 1, reverse: false, loop: false, endBehavior: 'release' });
+  const shot = timed.shots[0]!;
+  const urls = Object.fromEntries(timed.assets.map(asset => [asset.id, asset.relativePath]));
+  const frames = [...iterateScopedExportFrames(timed, { kind: 'shot', shotId: shot.id }, 24)];
+  expect(frames.flatMap(row => buildStageRenderModel(timed, evaluateExportShotAtTime(timed, shot, row.shotLocalTimeMs), urls)
+    .layers.find(layer => layer.id === placed.layer.id)?.parts.length ? [row.frameIndex] : []))
+    .toEqual(Array.from({ length: count }, (_, i) => startFrame + i));
 });
 
 it('starts the next trimmed pass on its exact sixth frame boundary', () => {
