@@ -335,7 +335,7 @@ describe('S07 composite assembly preview', () => {
     expect(markup).toContain('data-testid="character-assembly-expression-preview-toggle"');
     expect(markup).not.toContain('data-testid="character-assembly-expression-preview-options"');
     const workbenchStyles = readFileSync(
-      'src/renderer/styles/features/characters/assembly/s17-01--character-assembly-workbench.css',
+      'src/renderer/styles/features/characters/assembly/character-assembly-workbench.css',
       'utf8',
     );
     expect(workbenchStyles).toMatch(
@@ -559,7 +559,7 @@ describe('S07 composite assembly preview', () => {
       'utf8',
     );
     const workbenchStyles = readFileSync(
-      'src/renderer/styles/features/characters/assembly/s17-01--character-assembly-workbench.css',
+      'src/renderer/styles/features/characters/assembly/character-assembly-workbench.css',
       'utf8',
     );
     expect(pickerSource).toContain('const visibleCandidateIds = useMemo(');

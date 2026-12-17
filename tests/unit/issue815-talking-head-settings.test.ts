@@ -182,7 +182,7 @@ describe('Issue #815 talking-head settings', () => {
     ).toMatchObject({ translateX: 4, translateY: 4, rotationDeg: 0, scaleX: 1, scaleY: 1 });
 
     const styles = readFileSync(
-      'src/renderer/styles/features/characters/assembly/s17-01--character-assembly-workbench.css',
+      'src/renderer/styles/features/characters/assembly/character-assembly-workbench.css',
       'utf8',
     );
     expect(styles).toMatch(
@@ -195,7 +195,7 @@ describe('Issue #815 talking-head settings', () => {
 
   it('uses the shared 48px touch target for talking-head actions and slider', () => {
     const styles = readFileSync(
-      'src/renderer/styles/features/characters/settings/s16-01--character-settings-and-expression-523.css',
+      'src/renderer/styles/features/characters/settings/character-settings-expression-layout.css',
       'utf8',
     );
     expect(styles).toContain(".editor-shell[data-editor-device-mode='cloud-touch']");

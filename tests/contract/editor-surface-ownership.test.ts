@@ -8,8 +8,8 @@ const root = fileURLToPath(new URL('../..', import.meta.url));
 describe('Active editor surface ownership', () => {
   it('keeps selected audio trim handles visible and draggable', () => {
     const timelineStore = readFileSync(resolve(root, 'src/renderer/features/timeline/timelineUiStore.ts'), 'utf8');
-    const audioCss = readFileSync(resolve(root, 'src/renderer/styles/features/timeline/s14-04--audio-trim-447.css'), 'utf8');
-    const audioPolishCss = readFileSync(resolve(root, 'src/renderer/styles/features/timeline/s14-09--audio-trim-448b.css'), 'utf8');
+    const audioCss = readFileSync(resolve(root, 'src/renderer/styles/features/timeline/audio-trim-grips.css'), 'utf8');
+    const audioPolishCss = readFileSync(resolve(root, 'src/renderer/styles/features/timeline/audio-trim-selected-handles.css'), 'utf8');
 
     expect(timelineStore).toContain('setExpanded(');
     expect(timelineStore).not.toContain('setHeightMax');
@@ -21,7 +21,7 @@ describe('Active editor surface ownership', () => {
 
   it('keeps the current Inspector host', () => {
     const rightWorkspace = readFileSync(
-      resolve(root, 'src/renderer/styles/shell/right-workspace/s02-03--right-workspace.css'),
+      resolve(root, 'src/renderer/styles/shell/right-workspace/right-workspace.css'),
       'utf8',
     );
     expect(rightWorkspace).toContain('.right-workspace');

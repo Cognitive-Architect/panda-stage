@@ -6,8 +6,8 @@ import { commitStageVisualFrame, selectStageVisualFrame } from '../../src/render
 const overlay = readFileSync('src/renderer/shell/ProductPreviewOverlay.tsx', 'utf8');
 const renderer = readFileSync('src/renderer/stage/StageRenderer.tsx', 'utf8');
 const shell = readFileSync('src/renderer/shell/EditorShell.tsx', 'utf8');
-const previewLayout = readFileSync('src/renderer/styles/shell/product-preview/s17-01--whole-project-preview.css', 'utf8');
-const previewFrameLayout = readFileSync('src/renderer/styles/shell/product-preview/s06-09--product-preview.css', 'utf8');
+const previewLayout = readFileSync('src/renderer/styles/shell/product-preview/whole-project-preview.css', 'utf8');
+const previewFrameLayout = readFileSync('src/renderer/styles/shell/product-preview/product-preview.css', 'utf8');
 
 function parseTsx(source: string): ts.SourceFile {
   return ts.createSourceFile('contract.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);

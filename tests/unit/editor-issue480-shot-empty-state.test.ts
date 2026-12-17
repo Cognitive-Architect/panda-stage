@@ -57,7 +57,7 @@ describe('Docked Shot empty state and errors', () => {
     expect(manager).not.toContain('镜头顺序已写回项目');
     expect(manager).not.toContain('最后一个镜头已移除，请创建新镜头。');
     expect(styles).toContain(
-      "@import './styles/features/shots/s18-01--compact-shot-list.css';",
+      "@import './styles/features/shots/compact-shot-list.css';",
     );
   });
 });

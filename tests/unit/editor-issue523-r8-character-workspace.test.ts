@@ -342,7 +342,7 @@ describe('Issue #523 R8 unified Character workspace', () => {
     expect(markup).not.toContain('data-testid="character-assembly-edit-face"');
 
     const assemblyStyles = source(
-      'src/renderer/styles/features/characters/assembly/s17-01--character-assembly-workbench.css',
+      'src/renderer/styles/features/characters/assembly/character-assembly-workbench.css',
     );
     const actionRule = assemblyStyles.match(
       /\.character-assembly-drawer-panel\s+\.image-asset-picker-selected-row--surface\s+>\s+\.character-assembly-selected-action-button\s*\{([^}]*)\}/u,

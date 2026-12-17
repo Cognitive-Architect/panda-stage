@@ -217,7 +217,7 @@ describe('Issue #1031 F04 – switching away leaves no draft behind', () => {
 describe('Issue #1031 F02 – the left Create form is never hidden by kind=create', () => {
   it('scopes the assembly surface takeover to the adaptive-parts workbench', () => {
     const assemblySurface = readFileSync(
-      'src/renderer/styles/shell/layout/s17-02--character-assembly-surface.css',
+      'src/renderer/styles/shell/layout/character-assembly-surface.css',
       'utf8',
     ).replaceAll('\r\n', '\n');
     const shell = readFileSync(
