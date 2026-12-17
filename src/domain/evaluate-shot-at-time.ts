@@ -1,3 +1,4 @@
+import type { CompositionClockDirection } from './composition-source-time';
 import { sampleLayerProceduralController, sampleLayerProceduralRoot, sampleLayerProceduralSurface } from './layer-procedural-motion';
 import { layerAdjustmentPasses, type LayerAdjustmentPass } from './adjustment-layer-effects';
 import { evaluateLayerEffectStack } from './layer-effect-stack';
@@ -110,6 +111,7 @@ function activeExpressionBake(event: Extract<TimelineEvent, { type: 'expression'
 export interface EvaluatedLayer {
   /** The owning composition has already converted the parent sample to a continuous clock. */
   continuousCompositionClock?: true;
+  compositionClockDirection?: CompositionClockDirection;
   visualEffects?: import('./models/layerVisualEffects').LayerVisualEffects;
   effectStack?: import('./models/layerEffectStack').EvaluatedLayerEffect[];
   adjustments?: LayerAdjustmentPass[];
@@ -628,6 +630,7 @@ function localPoseBoundary(boundaries: readonly number[], timeMs: number): numbe
 export interface ShotEvaluationOptions {
   readonly observeActionMix?: boolean;
   readonly continuousCompositionClock?: true;
+  readonly compositionClockDirection?: CompositionClockDirection;
   graphicFrameTimeMs?: number;
   includeShake?: boolean;
 }
@@ -1423,8 +1426,11 @@ function evaluatePreparedShot(
       id: layer.id,
       ...(pinWarp ? { pinWarp } : {}),
       ...(animationValues ? { animationValues, animationTimeMs: timeMs } : {}),
-      ...(layer.source.kind === 'composition' ? { animationTimeMs: timeMs,
-        ...(options?.continuousCompositionClock ? { continuousCompositionClock: true as const } : {}) } : {}),
+      ...(layer.source.kind === 'composition' ? {
+        animationTimeMs: options?.continuousCompositionClock ? Math.max(0, Math.min(requestedTimeMs, prepared.durationMs)) : timeMs,
+        ...(options?.continuousCompositionClock ? { continuousCompositionClock: true as const,
+          compositionClockDirection: options.compositionClockDirection } : {}),
+      } : {}),
       ...(actionMixedBoneValues && layer.endEffectorLocks?.length ? { actionBoneValues: boneEvalValues } : {}),
       ...(characterPartAttachments?.length ? { characterPartAttachments } : {}),
       ...(activeSkinId !== undefined ? { activeSkinId } : {}),

@@ -1687,7 +1687,7 @@ function resolveCompositionLayer(project: Project, layer: Layer, evaluated: Eval
   const quantize = !!layer.compositionTiming || !!options?.quantizeComposition;
   const continuous = !!options?.nestedCompositionClock || !!evaluated.continuousCompositionClock;
   const sample = sampleCompositionSource(content.durationMs, project.fps, timeMs, layer.compositionTiming,
-    continuous || !quantize ? 'continuous' : 'frame-sample');
+    continuous || !quantize ? 'continuous' : 'frame-sample', evaluated.compositionClockDirection);
   // An untimed wrapper forwards the parent sample unchanged. Only a timing
   // transform (or an already continuous clock) consumes the outer frame grid.
   const childContinuity = continuous || !!layer.compositionTiming;
@@ -1695,7 +1695,7 @@ function resolveCompositionLayer(project: Project, layer: Layer, evaluated: Eval
   const localTime = sample?.sourceTimeMs ?? 0;
   const frameTime = quantize ? sample?.frameStartMs ?? 0 : localTime;
   const at = (time: number) => {
-    const frame = evaluateShotAtTime(content, time, project, childContinuity ? { continuousCompositionClock: true } : undefined);
+    const frame = evaluateShotAtTime(content, time, project, childContinuity ? { continuousCompositionClock: true, compositionClockDirection: sample?.direction } : undefined);
     return content.dialogues.length ? projectShotDialogueVisual(project, content, frame) : frame;
   };
   const frame = sample ? at(frameTime) : undefined;

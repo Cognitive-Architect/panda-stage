@@ -95,3 +95,40 @@ it('locates a partially visible source frame at the end of a parent shot', () =>
   expect(read.samples[0]).toMatchObject({ parentTimeMs: 995, frameIndex: 0, pass: 0, holding: false });
   expect(() => locateCompositionSourceFrame(timed, IDS.shot, [placed.layer.id], 1, [0])).toThrow(/没有出现/);
 });
+
+it.each([true, false])('uses the accumulated direction at every nested frame boundary (inner reverse %s)', innerReverse => {
+  const root = buildProject();
+  const leaf = createBlankComposition(root, { name: 'Frame signatures', durationMs: 1000 });
+  const prop = { ...root.shots[0]!.layers.find(layer => layer.id === IDS.layerAsset)!, id: randomUUID() };
+  const painted = saveCompositionContent(leaf.project, leaf.definition.id, { ...leaf.definition.content, layers: [prop],
+    timelineEvents: [{ id: randomUUID(), layerId: prop.id, type: 'move', startMs: 0, endMs: 1000,
+      easing: 'linear', from: { x: 100, y: 200 }, to: { x: 700, y: 200 } }],
+  });
+  const wrapper = createBlankComposition(painted, { name: 'Direction holder', durationMs: 1000 });
+  const inside = addCompositionInstance(wrapper.project, wrapper.definition.content.id, leaf.definition.id);
+  const timing = { startMs: 0, firstFrame: 0, endFrameExclusive: 24, rate: 1, reverse: true,
+    loop: false, endBehavior: 'release' as const };
+  const armed = setCompositionTiming(inside.project, wrapper.definition.content.id, inside.layer.id, { ...timing, reverse: innerReverse });
+  const outside = addCompositionInstance(armed, IDS.shot, wrapper.definition.id);
+  const project = setCompositionTiming(outside.project, IDS.shot, outside.layer.id, timing);
+  const decoded = ProjectSchema.parse(JSON.parse(JSON.stringify(project)));
+  const shot = decoded.shots[0]!, path = [outside.layer.id, inside.layer.id];
+  const pathFrames = [], renderedPositions = [];
+  for (let i = 0; i < 24; i++) {
+    const time = frameTimeMs(i, 24);
+    pathFrames.push(observeCompositionPath(decoded, IDS.shot, time, path).samples.at(-1)?.frameIndex);
+    const model = buildStageRenderModel(decoded, evaluateShotAtTime(shot, time, decoded),
+      Object.fromEntries(decoded.assets.map(asset => [asset.id, asset.relativePath])));
+    renderedPositions.push(model.layers.find(row => row.id === outside.layer.id)?.parts[0]?.render.x);
+  }
+  expect(pathFrames).toEqual(Array.from({ length: 24 }, (_, i) => innerReverse ? i : 23 - i));
+  expect(new Set(renderedPositions).size).toBe(24);
+  const direction = innerReverse ? 1 : -1;
+  renderedPositions.slice(1).forEach((x, index) => expect(direction * (x! - renderedPositions[index]!)).toBeGreaterThan(0));
+});
+
+it('starts the next trimmed pass on its exact sixth frame boundary', () => {
+  const timing = { ...firstPass, firstFrame: 1, endFrameExclusive: 7, rate: 1 };
+  expect(sampleCompositionSource(1000, 24, 250, timing)).toMatchObject({ frameIndex: 1, pass: 1 });
+  expect(sampleCompositionSource(1000, 24, 250, { ...timing, loop: false, endBehavior: 'release' })).toBeUndefined();
+});

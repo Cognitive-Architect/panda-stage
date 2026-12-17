@@ -1,7 +1,7 @@
 import type { CompositionDefinition } from '../models/composition';
 import type { Layer } from '../models/layer';
 import type { Shot } from '../models/shot';
-import { compositionClockBounds, sampleCompositionSource } from '../composition-source-time';
+import { compositionClockBounds, sampleCompositionSource, type CompositionClockDirection } from '../composition-source-time';
 import type { Project } from '../models/project';
 import { effectiveCompositionContent } from './CompositionParameterService';
 
@@ -27,9 +27,11 @@ export function observeCompositionPath(project: Project, shotId: string, timeMs:
   const steps = compositionPath(project, shotId, path);
   let time = timeMs;
   let continuous = false;
+  let direction: CompositionClockDirection = 1;
   const samples = steps.map(({ layer, definition, content, parentDurationMs }) => {
     const sample = time >= 0 && time < parentDurationMs ? sampleCompositionSource(content.durationMs, project.fps, time, layer.compositionTiming,
-      !continuous && layer.compositionTiming ? 'frame-sample' : 'continuous') : undefined;
+      !continuous && layer.compositionTiming ? 'frame-sample' : 'continuous', direction) : undefined;
+    if (sample) direction = sample.direction;
     continuous ||= Boolean(layer.compositionTiming);
     const entry = { layerId: layer.id, definitionId: definition.id, contentId: content.id, parentTimeMs: Number.isFinite(time) ? time : null,
       sourceTimeMs: sample?.sourceTimeMs ?? null, frameIndex: sample?.frameIndex ?? null, pass: sample?.pass ?? null, holding: sample?.holding ?? false };
