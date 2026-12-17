@@ -1647,10 +1647,10 @@ export class ExportService {
       };
       let checkpoint = await openCheckpoint();
       let renderPathStable = true;
-      const warmTrack = 'format' in settings && settings.format === 'mp4' && 'audio' in settings &&
-        (idle || !settings.audio) && hasAuthoredExportAudio(project, range?.shots ?? project.shots);
       const publishesPicture = silentVideoPath === finalOutputStagingPath;
-      const encoderIdentity = (warmTrack || audioMixPlan) && checkpoint && !h264Encoder && !webmAlpha
+      const encoderIdentity = checkpoint && !h264Encoder && !webmAlpha &&
+        (audioMixPlan || ('format' in settings && settings.format === 'mp4' && 'audio' in settings &&
+          (idle || !settings.audio) && hasAuthoredExportAudio(project, range?.shots ?? project.shots)))
         ? await adapter.getResumeEncoderIdentity?.().catch(() => undefined)
         : undefined;
       const getEncodedCheckpoint = () => encoderIdentity && renderPathStable && this.visualIntermediate?.active &&
