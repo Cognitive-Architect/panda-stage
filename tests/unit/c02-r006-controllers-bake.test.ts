@@ -64,7 +64,7 @@ it('reopens, restores one character bake, then regenerates from the changed live
   const insideManual = crypto.randomUUID();
   const armOnly = crypto.randomUUID();
   const withArm = upsertCharacterController(changed, characterId, {
-    id: armOnly, name: 'Only the arm', dimension: '1d', xRange: { min: 0, max: 1, defaultValue: 0 }, samples: [
+    id: armOnly, name: 'Only the arm', dimension: '1d', priority: 1, xRange: { min: 0, max: 1, defaultValue: 0 }, samples: [
       { id: crypto.randomUUID(), x: 0, bones: { [BONE_ARM_ID]: { rotationDeg: 0 } } },
       { id: crypto.randomUUID(), x: 1, bones: { [BONE_ARM_ID]: { rotationDeg: 15 } } },
     ],
