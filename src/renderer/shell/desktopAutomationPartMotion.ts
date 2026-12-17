@@ -79,11 +79,12 @@ export function prepareMotionMapping(project: Project, command: Extract<Command,
   const target = project.characters.find(item => item.id === id);
   if (source?.mode !== 'adaptive-parts' || target?.mode !== 'adaptive-parts' || !action || !('kind' in action) ||
       ('instanceScope' in action && action.instanceScope)) throw new Error('Choose a shared layered action and target character.');
-  const rules = command.rules ?? suggestCharacterMotionMapping(source, action, target);
-  // Legacy callers that explicitly send only Part rules still request a Part-only placement.
-  const boneRules = command.boneRules ?? (command.rules ? [] : undefined);
+  const saved = target.motionMappings?.find(row => row.sourceCharacterId === source.id && row.sourceActionId === action.id);
+  const rules = command.rules ?? saved?.rules ?? suggestCharacterMotionMapping(source, action, target);
+  // Legacy Part-only placement omits this side from application, not persistence.
+  const applyBones = command.rules === undefined || command.boneRules !== undefined;
   const { project: next, ...plan } = planMappedCharacterMotion(project, shotId, layerId, startMs,
-    { sourceCharacterId, sourceActionId, rules, boneRules });
+    { sourceCharacterId, sourceActionId, rules, boneRules: command.boneRules, applyBones });
   const event = next.shots.find(item => item.id === shotId)?.timelineEvents.at(-1);
   if (event?.type !== 'character-action') throw new Error('Mapped action was not placed.');
   return { project: next, receipt: { ...plan, rules }, actionId: event.actionId, eventId: event.id };

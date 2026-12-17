@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest';
 import {
-  CharacterService, LayerService, ProjectSchema, evaluateShotAtTime, planMappedCharacterMotion,
+  CharacterService, LayerService, ProjectSchema, evaluateAnimationTrackAtTime, evaluateShotAtTime, planMappedCharacterMotion,
   suggestCharacterBoneMotionMapping, suggestCharacterMotionMapping, type LayeredCharacterAction,
 } from '../../src/domain';
 import { adaptivePartsFixture } from '../helpers/adaptivePartsFixtures';
@@ -90,4 +90,34 @@ it('retargets the hand and hat in one editable action, skipping an unmatched bon
   expect(adaptiveCharacterOf(partsOnly.project, targetId).actions![0]).not.toHaveProperty('boneTracks');
   const boneOnly = planMappedCharacterMotion(project, f.shotId, layer.id, 0, { ...input, rules: [], boneRules });
   expect(adaptiveCharacterOf(boneOnly.project, targetId).actions![0]).toMatchObject({ tracks: [], boneTracks: [{ boneId: targetHand }] });
+
+  const legacy = DesktopAutomationCommandSchema.parse({ ...command, startMs: 1500, rules });
+  if (legacy.name !== 'motion.mapping.apply') throw new Error('Unexpected motion command');
+  const legacyPlaced = prepareMotionMapping(reopened, legacy);
+  const legacyTarget = adaptiveCharacterOf(legacyPlaced.project, targetId);
+  expect(legacyTarget.motionMappings?.[0]?.boneRules).toEqual(boneRules);
+  expect(legacyTarget.actions?.find(action => action.id === legacyPlaced.actionId)).not.toHaveProperty('boneTracks');
+
+  const mixed = ProjectSchema.parse({ ...project, characters: project.characters.map(row => row.id !== source.id ? row : {
+    ...source, bones: source.bones?.map(bone => bone.id === sourceRoot ? {
+      ...bone, restLocal: { ...bone.restLocal, rotationDeg: 45 },
+    } : bone), actions: [{ ...sourceAction, boneTracks: (['transform.offsetX', 'transform.offsetY'] as const).map(property => ({
+      boneId: sourceHand, property, keys: [
+        { timeMs: 0, value: 0, interpolationToNext: property === 'transform.offsetX' ? 'step' : 'linear' },
+        { timeMs: 1000, value: 10, interpolationToNext: 'linear' },
+      ],
+    })) }],
+  }) });
+  const mixedPlan = planMappedCharacterMotion(mixed, f.shotId, layer.id, 0, { ...input, boneRules: [
+    { ...boneRules[0]!, translationScale: 1, translationScaleMode: 'explicit',
+      properties: ['transform.offsetX', 'transform.offsetY'] },
+  ] });
+  const savedMixed = ProjectSchema.parse(JSON.parse(JSON.stringify(mixedPlan.project)));
+  const mixedAction = adaptiveCharacterOf(savedMixed, targetId).actions![0]!;
+  if (!('kind' in mixedAction)) throw new Error('Expected native layered action');
+  for (const [property, sign] of [['transform.offsetX', -1], ['transform.offsetY', 1]] as const) {
+    const track = mixedAction.boneTracks!.find(row => row.property === property)!;
+    expect(track.keys.some(key => key.timeMs === 500)).toBe(true);
+    expect(evaluateAnimationTrackAtTime(track, 500)).toBeCloseTo(sign * 5 / Math.sqrt(2), 5);
+  }
 });

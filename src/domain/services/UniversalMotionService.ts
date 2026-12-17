@@ -390,7 +390,9 @@ export function retargetCharacterBoneChannels(input: {
       }
     }
     if (requiresMixedAxisBake) {
-      warnings.push(`「${targetBone.name ?? targetBone.id}」的位移轴换算后混合了不同缓动；可将所选区间逐帧烘焙。`);
+      warnings.push(translationSamples.length
+        ? `「${targetBone.name ?? targetBone.id}」的混合位移轴已逐帧采样。`
+        : `「${targetBone.name ?? targetBone.id}」的位移轴换算后混合了不同缓动；可将所选区间逐帧烘焙。`);
     }
   }
 

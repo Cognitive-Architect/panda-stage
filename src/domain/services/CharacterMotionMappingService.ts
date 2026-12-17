@@ -16,6 +16,8 @@ type MappingInput = {
   sourceActionId: string;
   rules: readonly CharacterMotionMappingRule[];
   boneRules?: readonly CharacterBoneMotionMappingRule[];
+  /** Older Part-only callers omit the Bone side without erasing saved pairs. */
+  applyBones?: boolean;
 };
 
 function usableParts(character: AdaptivePartsCharacter) {
@@ -65,7 +67,7 @@ export function suggestCharacterBoneMotionMapping(source: AdaptivePartsCharacter
 
 /** Map the native bone IDs using the same parent-space conversion as universal motions. */
 function mapBoneTracks(source: AdaptivePartsCharacter, action: LayeredCharacterAction, target: AdaptivePartsCharacter,
-  rules: readonly CharacterBoneMotionMappingRule[]) {
+  rules: readonly CharacterBoneMotionMappingRule[], fps: number) {
   const sourceTree = resolveCharacterBoneTree(source);
   const targetTree = resolveCharacterBoneTree(target);
   const authored = action.boneTracks ?? [];
@@ -81,7 +83,7 @@ function mapBoneTracks(source: AdaptivePartsCharacter, action: LayeredCharacterA
     if (!sourceBone || !targetBone) continue;
     const allowed = authored.filter(track => track.boneId === sourceBone.id && rule.properties.includes(track.property));
     if (!allowed.length) continue;
-    const mapped = retargetCharacterBoneChannels({
+    const input = {
       channels: new Map(allowed.map(track => [track.property, track])),
       targetBone,
       refParentWorld: characterBoneParentRestFrame(sourceWorlds, sourceBone),
@@ -89,7 +91,18 @@ function mapBoneTracks(source: AdaptivePartsCharacter, action: LayeredCharacterA
       proportion: rule.translationScaleMode !== 'explicit' && sourceBone.length && targetBone.length
         ? targetBone.length / sourceBone.length : rule.translationScale,
       mirror: rule.mirror, preserveNeutralOffsets: true,
-    });
+    };
+    let mapped = retargetCharacterBoneChannels(input);
+    if (mapped.mixedTranslationProperties.length) {
+      const authoredTimes = allowed.filter(track => track.property === 'transform.offsetX' || track.property === 'transform.offsetY')
+        .flatMap(track => track.keys.map(key => key.timeMs));
+      const endMs = Math.max(...authoredTimes);
+      const frames = Math.ceil(endMs * fps / 1000);
+      if (frames >= 1200) throw new Error('混合位移轴需要逐帧采样，请先缩短源动作。');
+      const samples = [...new Set([...authoredTimes, ...Array.from({ length: frames }, (_, i) => frameTimeMs(i, fps))])];
+      if (samples.length > 1200) throw new Error('混合位移轴需要逐帧采样，请先缩短源动作。');
+      mapped = retargetCharacterBoneChannels({ ...input, translationSamples: samples });
+    }
     if (mapped.boneTracks.length) missingSourceBoneIds.delete(rule.sourceBoneId);
     boneTracks.push(...mapped.boneTracks);
     warnings.push(...mapped.warnings);
@@ -111,8 +124,11 @@ export function planMappedCharacterMotion(project: Project, shotId: string, laye
   if (!isValidFrameTime(startMs) || startMs >= shot.durationMs) throw new Error('请在镜头结束前选择一个有效帧。');
   const records = target.motionMappings ?? [];
   const previous = records.find(entry => entry.sourceCharacterId === source.id && entry.sourceActionId === sourceAction.id);
-  const boneRules = input.boneRules ?? previous?.boneRules ?? suggestCharacterBoneMotionMapping(source, sourceAction, target);
-  const checked = CharacterMotionMappingSchema.safeParse({ ...input, ...((sourceAction.boneTracks?.length || boneRules.length) ? { boneRules } : {}),
+  const boneRules = input.boneRules ?? previous?.boneRules ??
+    (input.applyBones === false ? [] : suggestCharacterBoneMotionMapping(source, sourceAction, target));
+  const checked = CharacterMotionMappingSchema.safeParse({ sourceCharacterId: input.sourceCharacterId,
+    sourceActionId: input.sourceActionId, rules: input.rules,
+    ...((sourceAction.boneTracks?.length || boneRules.length) ? { boneRules } : {}),
     generatedActionId: previous?.generatedActionId ?? createId() });
   if (!checked.success) throw new Error('请检查重复部件、位移比例和支点校准。');
   if (!previous && records.length >= 64) throw new Error('一个角色最多可保存 64 组动作映射。');
@@ -138,7 +154,8 @@ export function planMappedCharacterMotion(project: Project, shotId: string, laye
     const multiplier = (translation ? rule.translationScale : 1) * (flip ? -1 : 1);
     tracks.push({ ...track, partId: rule.targetPartId, keys: track.keys.map(key => ({ ...key, value: key.value * multiplier })) });
   }
-  const bones = mapBoneTracks(source, sourceAction, target, checked.data.boneRules ?? []);
+  const bones = input.applyBones === false ? { boneTracks: [], missingSourceBoneIds: [], warnings: [] }
+    : mapBoneTracks(source, sourceAction, target, checked.data.boneRules ?? [], project.fps);
   if (!tracks.length && !bones.boneTracks.length) throw new Error('没有可应用的身体部件或骨骼属性。');
   const mappedAnchor = sourceAction.headAnchorPartId ? bySource.get(sourceAction.headAnchorPartId)?.targetPartId : undefined;
   const headAnchorPartId = tracks.some(track => track.partId === mappedAnchor) ? mappedAnchor : undefined;
