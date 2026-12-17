@@ -16,6 +16,18 @@ const windowsReserved = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/iu;
 const sanitize = (label: string) => Array.from(label.normalize('NFKC'), character => character.charCodeAt(0) < 32 ? '_' : character).join('').replace(/[<>:"/\\|?*]/gu, '_').trim().replace(/[. ]+$/u, '').slice(0, 74) || '未命名';
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error)).slice(0, 500);
 
+// Translate failures at the I/O boundary. Keep the original error available to
+// diagnostics without putting its syscall, internal code or file path in a delivery row.
+async function deliveryFile<T>(read: () => Promise<T>, recovery: string): Promise<T> {
+  try { return await read(); }
+  catch (cause) { throw new Error(recovery, { cause }); }
+}
+const readSourceRoot = (root: string) => deliveryFile(() => realpath(root),
+  '无法访问工程目录，请重新选择工程，或接回存放工程的磁盘后再试。');
+const readSourceSignature = (file: string) => deliveryFile(async () => digest(await readFile(file)),
+  '无法读取已保存的工程文件，请检查读取权限；如果文件缺失，请从备份恢复后重新预览。');
+const outputDirectoryRecovery = '无法使用输出目录，请重新选择可写文件夹后再试。';
+
 function isolateOtioOccurrence(project: Project, sequenceId: string, occurrenceIdToBake: string, jobId: string) {
   const original = editorialSequence(project, sequenceId);
   const occurrence = original?.occurrences.find(row => row.id === occurrenceIdToBake);
@@ -32,14 +44,19 @@ function isolateOtioOccurrence(project: Project, sequenceId: string, occurrenceI
 export class SeriesDeliveryService {
   constructor(private readonly projects: ProjectService, private readonly queue: Pick<ExportQueue, 'command' | 'submitMany' | 'retarget'>) {}
 
+  private openDeliveryProject(root: string) {
+    return deliveryFile(() => this.projects.openReadOnly(root),
+      '无法打开此工程，请在编辑器中确认后重新保存；如果文件损坏，请从备份恢复后重新预览。');
+  }
+
   async command(action: SeriesDeliveryAction) {
     if (action.kind === 'otio.bake') {
       if (!path.isAbsolute(action.projectRoot) || !path.isAbsolute(action.outputPath) ||
           path.extname(action.outputPath).toLowerCase() !== '.mp4') throw new Error('请选择绝对工程路径和 MP4 烘焙目标。');
-      const root = await realpath(action.projectRoot), file = path.join(root, PROJECT_FILE_NAME);
-      const sourceSignature = digest(await readFile(file));
-      const { project } = await this.projects.openReadOnly(root);
-      if (project.id !== action.projectId || project.updatedAt !== action.expectedSavedAt || sourceSignature !== digest(await readFile(file)))
+      const root = await readSourceRoot(action.projectRoot), file = path.join(root, PROJECT_FILE_NAME);
+      const sourceSignature = await readSourceSignature(file);
+      const { project } = await this.openDeliveryProject(root);
+      if (project.id !== action.projectId || project.updatedAt !== action.expectedSavedAt || sourceSignature !== await readSourceSignature(file))
         throw new Error('请先保存该剪辑并重新读取版本，再请求烘焙。');
       const baked = isolateOtioOccurrence(project, action.sequenceId, action.occurrenceId, action.jobId);
       const output = { ...action.output, audio: false, transparent: false };
@@ -63,11 +80,11 @@ export class SeriesDeliveryService {
       if (request.mode === 'frozen' || row.retargets?.some(log => log.operationId === request.operationId))
         return this.queue.retarget(request);
       if (!request.expectedSavedAt) throw new Error('重新准备需要明确选择已保存的源版本。');
-      const root = await realpath(original.projectRoot);
+      const root = await readSourceRoot(original.projectRoot);
       const file = path.join(root, PROJECT_FILE_NAME);
-      const sourceSignature = digest(await readFile(file));
-      const { project } = await this.projects.openReadOnly(root);
-      if (sourceSignature !== digest(await readFile(file)) || project.id !== row.projectId || project.updatedAt !== request.expectedSavedAt)
+      const sourceSignature = await readSourceSignature(file);
+      const { project } = await this.openDeliveryProject(root);
+      if (sourceSignature !== await readSourceSignature(file) || project.id !== row.projectId || project.updatedAt !== request.expectedSavedAt)
         throw new Error('所指定的保存版本已变化。');
       if (row.format !== 'mp4' && row.format !== 'webm' && row.format !== 'gif') throw new Error('重新准备需要正式视频交付规格。');
       if (!path.isAbsolute(request.outputPath) || path.extname(request.outputPath).toLowerCase() !== '.' + row.format)
@@ -97,7 +114,7 @@ export class SeriesDeliveryService {
     if (action.kind === 'status') return QueuePageSchema.parse(await this.queue.command({ kind: 'list', batchId: action.batchId, limit: 100 }));
     if (action.kind === 'list-source') {
       if (!path.isAbsolute(action.root)) throw new Error('请选择已保存工程的绝对路径。');
-      const document = await this.projects.openReadOnly(await realpath(action.root));
+      const document = await this.openDeliveryProject(await readSourceRoot(action.root));
       const project = document.project;
       return { root: document.projectRoot, projectId: project.id, name: project.name, updatedAt: project.updatedAt,
         productionOrder: project.seriesTemplate?.episode?.productionOrder, sequences: project.editorialSequences?.map(row => ({
@@ -107,8 +124,9 @@ export class SeriesDeliveryService {
     const batch = SeriesDeliveryBatchSchema.parse(action.batch);
     const fingerprint = digest(JSON.stringify(batch));
     if (!path.isAbsolute(batch.directory)) throw new Error('请选择输出目录的绝对路径。');
-    const directory = await realpath(batch.directory);
-    if (!(await stat(directory)).isDirectory()) throw new Error('交付目标不是文件夹。');
+    const directory = await deliveryFile(() => realpath(batch.directory), outputDirectoryRecovery);
+    if (!(await deliveryFile(() => stat(directory), outputDirectoryRecovery)).isDirectory())
+      throw new Error('交付目标不是文件夹，请重新选择可写文件夹。');
     if (/[<>:"/\\|?*]/u.test(batch.pattern) || /\{(?!episode\}|sequence\}|preset\}|order\})/u.test(batch.pattern))
       throw new Error('文件名规则只能使用 {episode}、{sequence}、{preset}、{order}；不能包含路径符号。');
     const existing = QueuePageSchema.parse(await this.queue.command({ kind: 'list', batchId: batch.batchId, limit: 100 })).items;
@@ -141,21 +159,21 @@ export class SeriesDeliveryService {
       }
       try {
         if (!path.isAbsolute(source.projectRoot)) throw new Error('工程目录必须是绝对路径。');
-        const root = await realpath(source.projectRoot);
+        const root = await readSourceRoot(source.projectRoot);
         const scopeKey = JSON.stringify([process.platform === 'win32' ? root.toLowerCase() : root, source.sequenceId]);
         if (sources.has(scopeKey)) throw new Error('这个目录中的同一剪法已经在本批次，请移除重复来源。');
         sources.add(scopeKey);
         const file = path.join(root, PROJECT_FILE_NAME);
-        const sourceSignature = digest(await readFile(file));
-        const document = await this.projects.openReadOnly(root);
+        const sourceSignature = await readSourceSignature(file);
+        const document = await this.openDeliveryProject(root);
         const project = document.project;
         projectName = project.name;
         const episode = project.seriesTemplate?.episode;
         const sequence = project.editorialSequences?.find(row => row.id === source.sequenceId);
         sequenceName = sequence?.name ?? sequenceName;
-        if (sourceSignature !== digest(await readFile(file)) || project.id !== source.projectId ||
+        if (sourceSignature !== await readSourceSignature(file) || project.id !== source.projectId ||
           project.updatedAt !== source.expectedUpdatedAt) throw new Error('已保存工程版本已变化，请重新预览。');
-        if (source.sequenceId && !sequence) throw new Error('找不到交付要求的作品序列。');
+        if (source.sequenceId && !sequence) throw new Error('找不到交付要求的作品序列，请重新读取工程并选择剪法。');
         const sourceView = !sequence ? { ...project, activeEditorialSequenceId: undefined } : project;
         const libraryVersions = [...new Set((project.libraryInstallations ?? []).map(row => row.versionId))].slice(0, 256);
         const assignments: QueueSubmission[] = [];
@@ -165,7 +183,7 @@ export class SeriesDeliveryService {
             const previous = existingById.get(jobId);
             if (previous) { result.push({ existing: true, ...previous }); continue; }
             const profile = preset.profileId ? sequence?.presentations?.find(row => row.id === preset.profileId) : undefined;
-            if (preset.profileId && !profile) throw new Error('该序列不存在选定的横竖包装。');
+            if (preset.profileId && !profile) throw new Error('该序列不存在选定的横竖包装，请重选规格后再预览。');
             const output = profile ? { ...preset.output, width: profile.width, height: profile.height,
               fit: profile.fit === 'cover' ? 'crop' as const : 'fit' as const } : preset.output;
             const scope = sequence ? { kind: 'sequence' as const, sequenceId: sequence.id,
@@ -177,7 +195,10 @@ export class SeriesDeliveryService {
             if (windowsReserved.test(filename)) throw new Error('文件名是系统保留名。');
             const outputPath = path.join(directory, `${filename}.${preset.format}`);
             const key = outputPath.normalize('NFKC').toLocaleLowerCase();
-            const exists = await lstat(outputPath).then(() => true, error => { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false; throw error; });
+            const exists = await deliveryFile(() => lstat(outputPath).then(() => true, (error: NodeJS.ErrnoException) => {
+              if (error.code === 'ENOENT') return false;
+              throw error;
+            }), '无法检查输出文件，请关闭占用它的程序，或选择另一处可写位置后再预览。');
             if (destinations.has(key) || existing.some(item => item.outputPath.toLocaleLowerCase() === key))
               throw new Error('同一批次有重复目标，请让文件名规则包含分集与规格。');
             destinations.add(key);
@@ -190,7 +211,7 @@ export class SeriesDeliveryService {
             result.push({ jobId, projectId: project.id, projectName: project.name, durationMs, outputPath,
               conflict: exists, series });
             assignments.push(request);
-          } catch (error) { result.push(failure(presetIndex, root, error)); }
+          } catch (error) { result.push(failure(presetIndex, source.projectRoot, error)); }
         }
         if (assignments.length) ready.push({ root, snapshot: { project: sourceView, dirty: false, openInstanceId: 1,
           revision: Number.parseInt(sourceSignature.slice(0, 12), 16) }, assignments });

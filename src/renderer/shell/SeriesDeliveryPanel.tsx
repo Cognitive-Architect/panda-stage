@@ -149,11 +149,12 @@ export function SeriesDeliveryPanel({ roots = [] }: { roots?: string[] }) {
       const failedSource = 'projectRoot' in row ? targets.find(target => target.root.root === row.projectRoot &&
         ('sequenceId' in row ? row.sequenceId ?? '' : '') === target.sequenceId) : undefined;
       const sequenceName = series?.sequenceName ?? ('sequenceName' in row ? row.sequenceName : undefined) ??
-        failedSource?.root.sequences.find(sequence => sequence.id === failedSource.sequenceId)?.name;
+        failedSource?.root.sequences.find(sequence => sequence.id === failedSource.sequenceId)?.name ??
+        ('sequenceId' in row && row.sequenceId ? '所选剪法（未能读取名称）' : undefined);
       const presetName = series?.presetName ?? ('presetName' in row ? row.presetName : undefined);
       const status = error && (/^[A-Z][A-Z_]+$/u.test(error) ? queueProblem(error) : error);
       return <li key={row.jobId}>
-        {[('projectName' in row && row.projectName) || failedSource?.root.name, sequenceName, presetName,
+        {[failedSource?.root.name ?? ('projectName' in row ? row.projectName : undefined), sequenceName, presetName,
           'format' in row && row.format?.toUpperCase(), 'outputPath' in row && row.outputPath,
           receipt && queueStateLabels[receipt.state]].filter(Boolean).join(' · ')}
         {'conflict' in row && row.conflict ? ' · 目标已存在，不覆盖。请换一个文件名。' : ''}

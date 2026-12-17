@@ -8,7 +8,7 @@ import { ExportQueueStore } from '../../src/main/services/ExportQueueStore';
 import { SeriesDeliveryService } from '../../src/main/services/SeriesDeliveryService';
 import { QueuePageSchema } from '../../src/shared/export-queue';
 import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../src/shared/export-output-profile';
-import { cp, mkdtemp, readdir, realpath, rename, rm, readFile, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readdir, realpath, rename, rm, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
@@ -22,6 +22,7 @@ import type { TrackedProjectSnapshot } from '../../src/main/services/ExportPrepa
 import type { QueueSubmission } from '../../src/shared/export-queue';
 import { SeriesDeliveryResponseSchema } from '../../src/shared/series-delivery-response';
 import { resolveExportScope } from '../../src/shared/export-types';
+import { ShotService } from '../../src/domain/services/ShotService';
 import { saveActionRecipe } from '../../src/domain/actions/action-recipe';
 
 function script(index: number, partial = false, revised = false) {
@@ -93,6 +94,46 @@ it('reopens episodes using their actual selected recording, recipe and director,
     expect(second!.timelineEvents.some(row => row.type === 'shake')).toBe(true);
     expect(override!.timelineEvents).toContainEqual(expect.objectContaining({ type: 'opacity' }));
     expect(opened[1]!.project.seriesTemplate?.resolved?.[voice]).toBe(voices[1]!.id);
+  } finally { await rm(parent, { recursive: true, force: true }); }
+});
+
+it('offers actionable recovery for missing or unreadable delivery files without discarding valid rows', async () => {
+  const parent = await mkdtemp(path.join(tmpdir(), 'series-delivery-recovery-'));
+  try {
+    const projects = new ProjectService();
+    const empty = await projects.createAt(parent, '正常分集', { name: '正常分集' });
+    const valid = await projects.save(empty.projectRoot, new ShotService().create(empty.project, { name: '开场', durationMs: 3000 }));
+    const missingRoot = path.join(parent, '离线分集.pandastage');
+    const emptyRoot = path.join(parent, '缺文件分集.pandastage');
+    const brokenRoot = path.join(parent, '损坏分集.pandastage');
+    await Promise.all([mkdir(emptyRoot), mkdir(brokenRoot)]);
+    await writeFile(path.join(brokenRoot, 'project.json'), 'not valid JSON');
+    const submitMany = vi.fn<ExportQueue['submitMany']>();
+    const delivery = new SeriesDeliveryService(projects, { submitMany, retarget: vi.fn<ExportQueue['retarget']>(),
+      command: vi.fn<ExportQueue['command']>().mockResolvedValue({ items: [], counts: {}, paused: false, resumeOnStartup: false, storageError: false, total: 0, offset: 0 }) });
+    const input = { projectRoot: valid.projectRoot, projectId: valid.project.id, expectedUpdatedAt: valid.project.updatedAt,
+      presets: [{ id: randomUUID(), label: '横版', format: 'mp4' as const, output: DEFAULT_EXPORT_OUTPUT_CONFIGURATION }] };
+    const batch = { batchId: randomUUID(), directory: parent, pattern: '{episode}-{preset}', startPaused: true,
+      sources: [input, ...[missingRoot, emptyRoot, brokenRoot].map(projectRoot => ({
+        ...input, projectRoot, projectId: randomUUID(), sequenceId: randomUUID(),
+      }))] };
+    const preview = await delivery.command({ kind: 'preview', batch });
+    expect(SeriesDeliveryResponseSchema.safeParse({ ok: true, value: preview }).success).toBe(true);
+    expect(preview).toMatchObject({ results: [
+      { projectName: valid.project.name, conflict: false },
+      { projectName: path.basename(missingRoot), sequenceId: batch.sources[1]!.sequenceId,
+        presetName: '横版', format: 'mp4', error: expect.stringContaining('重新选择工程') },
+      { projectName: path.basename(emptyRoot), sequenceId: batch.sources[2]!.sequenceId,
+        presetName: '横版', format: 'mp4', error: expect.stringContaining('从备份恢复') },
+      { projectName: path.basename(brokenRoot), sequenceId: batch.sources[3]!.sequenceId,
+        presetName: '横版', format: 'mp4', error: expect.stringContaining('从备份恢复') },
+    ] });
+    if (!('results' in preview)) throw new Error('Missing delivery preview');
+    for (const row of preview.results!) if ('error' in row && row.error) expect(row.error).not.toMatch(/ENOENT|INVALID_JSON|project\.json|series-delivery-recovery-/u);
+    await expect(delivery.command({ kind: 'preview', batch: { ...batch, directory: path.join(parent, '不存在的输出目录') } }))
+      .rejects.toThrow(/^无法使用输出目录，请重新选择可写文件夹/);
+    await expect(delivery.command({ kind: 'list-source', root: missingRoot })).rejects.toThrow(/重新选择工程/);
+    expect(submitMany).not.toHaveBeenCalled();
   } finally { await rm(parent, { recursive: true, force: true }); }
 });
 
