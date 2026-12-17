@@ -1685,13 +1685,17 @@ function resolveCompositionLayer(project: Project, layer: Layer, evaluated: Eval
   if (!definition) throw new Error('找不到合成定义。');
   const { content } = effectiveCompositionContent(project, definition, layer);
   const quantize = !!layer.compositionTiming || !!options?.quantizeComposition;
+  const continuous = !!options?.nestedCompositionClock || !!evaluated.continuousCompositionClock;
   const sample = sampleCompositionSource(content.durationMs, project.fps, timeMs, layer.compositionTiming,
-    options?.nestedCompositionClock || !quantize ? 'continuous' : 'frame-sample');
-  const childOptions = { ...options, nestedCompositionClock: true, ...(quantize ? { quantizeComposition: true } : {}) };
+    continuous || !quantize ? 'continuous' : 'frame-sample');
+  // An untimed wrapper forwards the parent sample unchanged. Only a timing
+  // transform (or an already continuous clock) consumes the outer frame grid.
+  const childContinuity = continuous || !!layer.compositionTiming;
+  const childOptions = { ...options, nestedCompositionClock: childContinuity, ...(quantize ? { quantizeComposition: true } : {}) };
   const localTime = sample?.sourceTimeMs ?? 0;
   const frameTime = quantize ? sample?.frameStartMs ?? 0 : localTime;
   const at = (time: number) => {
-    const frame = evaluateShotAtTime(content, time, project, { continuousCompositionClock: true });
+    const frame = evaluateShotAtTime(content, time, project, childContinuity ? { continuousCompositionClock: true } : undefined);
     return content.dialogues.length ? projectShotDialogueVisual(project, content, frame) : frame;
   };
   const frame = sample ? at(frameTime) : undefined;

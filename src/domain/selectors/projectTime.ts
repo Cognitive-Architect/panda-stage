@@ -58,5 +58,8 @@ export function mapProjectTime(
       outgoingOccurrenceId: outgoing.occurrence?.id } : undefined;
   return { projectTimeMs, shot: span.shot, shotIndex: span.index, shotStartMs: span.startMs,
     ...(span.occurrence ? { occurrenceId: span.occurrence.id } : {}),
-    shotLocalTimeMs: editorialSourceTime(span, projectTimeMs), ...(transition ? { transition } : {}), totalDurationMs };
+    // Ordinary Shots retain their terminal sample; edited occurrences stay
+    // half-open even at the last project sample.
+    shotLocalTimeMs: span.occurrence ? editorialSourceTime(span, projectTimeMs) : projectTimeMs - span.startMs,
+    ...(transition ? { transition } : {}), totalDurationMs };
 }

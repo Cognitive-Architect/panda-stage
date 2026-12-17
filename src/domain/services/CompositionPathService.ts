@@ -26,9 +26,11 @@ function compositionPath(project: Project, shotId: string, path: readonly string
 export function observeCompositionPath(project: Project, shotId: string, timeMs: number, path: readonly string[]) {
   const steps = compositionPath(project, shotId, path);
   let time = timeMs;
-  const samples = steps.map(({ layer, definition, content, parentDurationMs }, index) => {
+  let continuous = false;
+  const samples = steps.map(({ layer, definition, content, parentDurationMs }) => {
     const sample = time >= 0 && time < parentDurationMs ? sampleCompositionSource(content.durationMs, project.fps, time, layer.compositionTiming,
-      index === 0 && layer.compositionTiming ? 'frame-sample' : 'continuous') : undefined;
+      !continuous && layer.compositionTiming ? 'frame-sample' : 'continuous') : undefined;
+    continuous ||= Boolean(layer.compositionTiming);
     const entry = { layerId: layer.id, definitionId: definition.id, contentId: content.id, parentTimeMs: Number.isFinite(time) ? time : null,
       sourceTimeMs: sample?.sourceTimeMs ?? null, frameIndex: sample?.frameIndex ?? null, pass: sample?.pass ?? null, holding: sample?.holding ?? false };
     time = sample?.sourceTimeMs ?? NaN;

@@ -220,7 +220,8 @@ export function resolveVectorSkinWeights(input: {
     // automatic-weight faint-share threshold to an intentional typed value.
     if (sanitized.length === override.length && sanitized.length <= (input.limit ?? 2) &&
       new Set(sanitized.map(weight => weight.boneId)).size === sanitized.length &&
-      Math.abs(1 - sanitized.reduce((sum, weight) => sum + weight.weight, 0)) <= 1e-6) return sanitized;
+      Math.abs(1 - sanitized.reduce((sum, weight) => sum + weight.weight, 0)) <= 1e-6)
+      return sanitized.sort((a, b) => b.weight - a.weight);
     const normalized = normalizeVectorSkinInfluences(
       sanitized.map(({ boneId, weight }) => ({ boneId, weight })), input.limit,
     );

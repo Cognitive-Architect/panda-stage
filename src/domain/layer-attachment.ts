@@ -264,7 +264,7 @@ function compositionAttachmentFrame(project: Project, owner: Layer, evaluated: E
     !owner.compositionTiming || evaluated.continuousCompositionClock ? 'continuous' : 'frame-sample');
   if (!sample) return undefined;
   const frame = evaluateShotAtTime(content, owner.compositionTiming ? sample.frameStartMs : sample.sourceTimeMs, project,
-    { continuousCompositionClock: true });
+    owner.compositionTiming || evaluated.continuousCompositionClock ? { continuousCompositionClock: true } : undefined);
   const center = { a: 1, b: 0, c: 0, d: 1, tx: -definition.width / 2, ty: -definition.height / 2 };
   function locate(id: string) {
     const inner = content.layers.find(layer => layer.id === id);

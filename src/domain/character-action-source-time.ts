@@ -293,8 +293,8 @@ export function resolveShotTimeForCharacterActionSource(
   if (!Number.isFinite(sourceTimeMs) || !Number.isInteger(loopIndex) || loopIndex < 0) return null;
   if (sourceTimeMs < mapping.sourceStartMs || (!mapping.loop && loopIndex !== 0) ||
       (mapping.loopCount !== undefined && loopIndex >= mapping.loopCount)) return null;
-  // A non-loop event exposes its terminal hold at the exclusive end; a
-  // half-open loop never owns the end boundary (it belongs to the next cycle).
+  // A non-loop may display its terminal source pose during a hold, but
+  // neither a loop nor an event owns its exclusive Shot end boundary.
   if (mapping.loop ? sourceTimeMs >= mapping.sourceEndMs : sourceTimeMs > mapping.sourceEndMs) {
     return null;
   }
@@ -303,6 +303,9 @@ export function resolveShotTimeForCharacterActionSource(
   const exact = passStart + (mapping.reverse
     ? (mapping.loop ? frameTimeMs(mapping.lastEditableFrameIndex) : mapping.sourceEndMs) - sourceTimeMs
     : sourceTimeMs - mapping.sourceStartMs) / mapping.playbackRate;
+  // Correct rounding within a real occurrence, never pull a trimmed or
+  // terminal source key back into the visible span just because it shares a frame.
+  if (exact < passStart || exact >= passEnd) return null;
   const first = Math.ceil(passStart), last = Math.ceil(passEnd) - 1;
   if (last < first) return null;
   const frame = sourceFrameIndexForMs(sourceTimeMs);
