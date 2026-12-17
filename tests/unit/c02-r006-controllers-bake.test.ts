@@ -11,6 +11,7 @@ import {
 } from '../../src/domain';
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { buildBoneFixture, withBones } from '../helpers/boneTreeFixtures';
+import { legacyCharacterBakeExpressions } from '../../src/domain/services/CharacterControllerService';
 import { bakeLayerMotionRange, editLayerMotionBake } from '../../src/domain/services/ProceduralMotionBakeService';
 import { IDS } from './domain/testProject';
 
@@ -60,6 +61,26 @@ it('reopens, restores one character bake, then regenerates from the changed live
   expect(restored.shots[0]!.layers.find(row => row.id === layerId)?.controllerUnboundRanges).toEqual([
     { controllerId: CTRL_B, startMs: 500, endMs: 833 },
   ]);
+  const insideManual = crypto.randomUUID();
+  const legacy = ProjectSchema.parse({ ...changed, shots: changed.shots.map(item => item.id !== shotId ? item : {
+    ...item, timelineEvents: [...item.timelineEvents.map(event =>
+      event.type === 'expression' && event.localControllerBakeId === CTRL_B && event.startMs >= 1000
+        ? { ...event, localControllerBakeId: undefined } : event),
+    { id: insideManual, type: 'expression', layerId, startMs: 1200, endMs: 1350, expressionId: plain }],
+  }) });
+  const legacyShot = legacy.shots.find(row => row.id === shotId)!;
+  const legacyLayer = legacyShot.layers.find(row => row.id === layerId)!;
+  const candidates = legacyCharacterBakeExpressions(legacy, legacyShot, legacyLayer, CTRL_B, 1000);
+  expect(candidates.map(event => event.id)).toContain(insideManual);
+  expect(candidates.map(event => event.id)).not.toContain(manualId);
+  const request = { shotId, layerId, controllerId: CTRL_B, startMs: 1000 };
+  expect(() => editLayerMotionBake(legacy, request)).toThrow(/旧.*表情/);
+  expect(() => editLayerMotionBake(legacy, { ...request, legacyExpressionIds: [manualId] })).toThrow();
+  const speech = editLayerMotionBake(legacy, { ...request, legacyExpressionIds: candidates
+    .filter(event => event.id !== insideManual).map(event => event.id) });
+  expect(speech.shots.find(row => row.id === shotId)?.timelineEvents.some(event => event.id === insideManual)).toBe(true);
+  expect(formal(speech, 2500)).toEqual(formal(liveChanged, 2500));
+
   const regenerated = bake(restored, 1000, 2000).project;
   expect(formal(regenerated, 1500)).toEqual(formal(liveChanged, 1500));
   // Replacing the exact same bake samples the live value, not its old keys.

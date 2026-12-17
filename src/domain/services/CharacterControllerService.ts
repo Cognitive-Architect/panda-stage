@@ -502,8 +502,24 @@ export interface BakeControllerRangeResult {
   readonly rangeEndMs: number;
 }
 
+/** Older bakes recorded no expression ownership. Never infer which candidates to delete. */
+export function legacyCharacterBakeExpressions(project: Project, shot: Shot, layer: Layer,
+  controllerId: string, startMs: number) {
+  const ranges = layer.controllerUnboundRanges ?? [];
+  const target = ranges.find(row => row.controllerId === controllerId && row.startMs === startMs);
+  const characterId = layer.source.kind === 'character' ? layer.source.characterId : undefined;
+  const character = project.characters.find(row => row.id === characterId);
+  const controller = character?.mode === 'adaptive-parts' ? character.controllers?.find(row => row.id === controllerId) : undefined;
+  if (!target || !controller) return [];
+  const expressions = shot.timelineEvents.filter(event => event.type === 'expression').filter(event =>
+    event.layerId === layer.id && event.startMs >= target.startMs && event.startMs <= target.endMs);
+  if (expressions.some(event => event.localControllerBakeId === controllerId)) return [];
+  return expressions.filter(event => !event.localControllerBakeId && event.endMs <= Math.max(target.endMs, event.startMs + 1) &&
+    !ranges.some(row => row !== target && event.startMs >= row.startMs && event.startMs <= row.endMs));
+}
+
 export function restoreCharacterControllerRange(project: Project, shotId: string, layerId: string, controllerId: string, startMs: number,
-  now: () => Date = () => new Date()): Project {
+  now: () => Date = () => new Date(), legacyExpressionIds?: readonly string[]): Project {
   const shot = project.shots.find(row => row.id === shotId);
   const layer = shot?.layers.find(row => row.id === layerId);
   const characterId = layer?.source.kind === 'character' ? layer.source.characterId : undefined;
@@ -514,6 +530,12 @@ export function restoreCharacterControllerRange(project: Project, shotId: string
   const targets = ranges.filter(row => row.controllerId === controllerId && row.startMs === startMs);
   if (targets.length !== 1) throw new Error('找不到唯一的角色控制器烘焙片段。');
   const target = targets[0]!;
+  const candidates = legacyCharacterBakeExpressions(project, shot, layer, controllerId, startMs);
+  if (candidates.length && legacyExpressionIds === undefined)
+    throw new Error('旧版区间的表情没有归属，请明确选择要移除的表情（不移除可提交空列表）。');
+  const selected = new Set(legacyExpressionIds);
+  if ([...selected].some(id => !candidates.some(event => event.id === id)))
+    throw new Error('所选表情已变化或不属于这段旧版区间，请重新检查。');
   const remaining = ranges.filter(row => row !== target);
   const others = remaining.filter(row => row.controllerId === controllerId);
   const belongsToOther = (time: number) => others.some(row => time >= row.startMs && time <= row.endMs);
@@ -527,8 +549,8 @@ export function restoreCharacterControllerRange(project: Project, shotId: string
   const restored = { ...layer, controllerUnboundRanges: remaining.length ? remaining : undefined,
     shotMotion: motion && tracks ? { ...motion, tracks } : motion };
   const nextShot = { ...shot, layers: shot.layers.map(row => row === layer ? restored : row),
-    timelineEvents: shot.timelineEvents.filter(event => event.type !== 'expression' ||
-      event.layerId !== layer.id || event.localControllerBakeId !== controllerId || !dropped(event.startMs)) };
+    timelineEvents: shot.timelineEvents.filter(event => !selected.has(event.id) && (event.type !== 'expression' ||
+      event.layerId !== layer.id || event.localControllerBakeId !== controllerId || !dropped(event.startMs))) };
   return ProjectSchema.parse({ ...project, shots: project.shots.map(row => row === shot ? nextShot : row), updatedAt: now().toISOString() });
 }
 

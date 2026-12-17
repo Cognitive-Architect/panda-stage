@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import type { Layer, Shot } from '../../../domain';
+import { legacyCharacterBakeExpressions } from '../../../domain/services/CharacterControllerService';
 import { copyCompositionPerformanceRange } from '../../../domain/services/CompositionService';
 import { bakeLayerMotionRange, editLayerMotionBake } from '../../../domain/services/ProceduralMotionBakeService';
 import type { LayerProceduralController, ProceduralBakeKey } from '../../../domain/models/layerProceduralMotion';
@@ -54,7 +55,9 @@ export function PerformanceRangeBakeControl({ layer, shot }: { layer: Layer; sho
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
   const characterId = layer.source.kind === 'character' ? layer.source.characterId : null;
-  const character = editorProjectStore.getSnapshot()?.project.characters.find(row => row.id === characterId);
+  const project = editorProjectStore.getSnapshot()?.project;
+  const character = project?.characters.find(row => row.id === characterId);
+  const [legacySelected, setLegacySelected] = useState<Record<string, string[]>>({});
   const characterControllers = character?.mode === 'adaptive-parts' ? character.controllers ?? [] : [];
   const controllers = layer.proceduralMotion ?? [];
   if (!controllers.length && !characterControllers.length) return null;
@@ -89,13 +92,25 @@ export function PerformanceRangeBakeControl({ layer, shot }: { layer: Layer; sho
       <BakeRangeEditor key={`${controller.id}:${clip.startMs}`} controller={controller} startMs={clip.startMs} layer={layer} shot={shot} />))}
     {(layer.controllerUnboundRanges ?? []).map(clip => {
       const controller = characterControllers.find(row => row.id === clip.controllerId);
-      if (!controller) return null;
-      return <details key={`${clip.controllerId}:${clip.startMs}:${clip.endMs}`}>
+      if (!controller || !project) return null;
+      const rangeId = `${clip.controllerId}:${clip.startMs}:${clip.endMs}`;
+      const candidates = legacyCharacterBakeExpressions(project, shot, layer, clip.controllerId, clip.startMs);
+      const chosen = legacySelected[rangeId] ?? [];
+      return <details key={rangeId}>
         <summary>{controller.name} · {clip.startMs}–{clip.endMs} ms · 角色控制器</summary>
         <small>可在时间轴编辑这段关键帧。还原会移除该段烘焙，重新使用原驱动。</small>
+        {candidates.length > 0 && <fieldset disabled={layer.locked}>
+          <legend>旧表情没有归属，只勾选要移除的项（未勾选的会保留）</legend>
+          {candidates.map(event => <label key={event.id}><input type="checkbox" checked={chosen.includes(event.id)}
+            onChange={e => setLegacySelected({ ...legacySelected, [rangeId]: e.target.checked
+              ? [...chosen, event.id] : chosen.filter(id => id !== event.id) })} />
+            {character?.expressions?.find(expr => expr.id === event.expressionId)?.name ?? event.expressionId}
+            {' · '}{event.startMs}–{event.endMs} ms</label>)}
+        </fieldset>}
         <Button type="button" variant="secondary" disabled={layer.locked} onClick={() => run(() => {
           editorProjectStore.editProject(project => editLayerMotionBake(project, {
             shotId: shot.id, layerId: layer.id, controllerId: clip.controllerId, startMs: clip.startMs,
+            ...(candidates.length ? { legacyExpressionIds: chosen } : {}),
           }), '还原此段角色控制器驱动');
           return '已还原此段，其他烘焙区间不变。';
         })}>还原区间驱动</Button>

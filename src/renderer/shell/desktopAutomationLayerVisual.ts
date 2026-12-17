@@ -1,3 +1,4 @@
+import { legacyCharacterBakeExpressions } from '../../domain/services/CharacterControllerService';
 import { bakeLayerMotionRange, editLayerMotionBake } from '../../domain/services/ProceduralMotionBakeService';
 import { LayerService, evaluateShotAtTime, type Layer, type Project, type Shot } from '../../domain';
 import { removeLayerDepthKey, setLayerDepth, setLayerDepthKey } from '../../domain/layer-depth';
@@ -15,6 +16,9 @@ export function summarizeDesktopLayerVisual(project: Project, shot: Shot, layer:
     shotId: shot.id, layerId: layer.id,
     authored: { maskTargets: layer.maskTargets ?? null, effects: layer.visualEffects ?? null,
       proceduralMotion: layer.proceduralMotion ?? [],
+      characterBakeRanges: (layer.controllerUnboundRanges ?? []).map(range => ({ ...range,
+        legacyExpressions: legacyCharacterBakeExpressions(project, shot, layer, range.controllerId, range.startMs),
+      })),
       depth: layer.depth ?? null, cameraSpace: layer.cameraSpace ?? null, depthKeys: layer.depthKeys ?? [],
       warp: layer.pinWarp ? { density: layer.pinWarp.mesh, restPins: listPinWarpHandles(layer.pinWarp).map(handle => handle.rest),
         topologyVersion: readPinWarpTopology(layer.pinWarp).version, handles: listPinWarpHandles(layer.pinWarp).map((handle, index) => ({ ...handle, index })),

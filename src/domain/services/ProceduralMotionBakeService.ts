@@ -60,14 +60,14 @@ export function bakeLayerMotionRange(project: Project, input: {
 }
 
 export function editLayerMotionBake(project: Project, input: {
-  shotId: string; layerId: string; controllerId: string; startMs: number; key?: ProceduralBakeKey;
+  shotId: string; layerId: string; controllerId: string; startMs: number; key?: ProceduralBakeKey; legacyExpressionIds?: readonly string[];
 }) {
   const { layer } = sourceLayer(project, input.shotId, input.layerId);
   const target = layer.proceduralMotion?.find(row => row.id === input.controllerId);
   const range = target?.bakedRanges?.find(row => row.startMs === input.startMs);
   if (!range && !input.key && layer.controllerUnboundRanges?.some(row =>
     row.controllerId === input.controllerId && row.startMs === input.startMs))
-    return restoreCharacterControllerRange(project, input.shotId, input.layerId, input.controllerId, input.startMs);
+    return restoreCharacterControllerRange(project, input.shotId, input.layerId, input.controllerId, input.startMs, undefined, input.legacyExpressionIds);
   if (!target || !range) throw new Error('找不到指定的烘焙片段。');
   const key = input.key && ProceduralBakeKeySchema.parse(input.key);
   if (key && !range.keys.some(row => row.timeMs === key.timeMs)) throw new Error('只能更新此烘焙片段中已存在的关键帧。');
