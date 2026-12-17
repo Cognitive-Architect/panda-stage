@@ -1,3 +1,4 @@
+import { multiplyAffineMatrices } from '../../shared/affine-matrix';
 /**
  * FLA V2-R1 SVG Builder.
  *
@@ -3715,17 +3716,6 @@ export function planStaticScale9Placement(
   ) ? placements : null;
 }
 
-function composeMatrix2D(outer: Matrix2D, inner: Matrix2D): Matrix2D {
-  return {
-    a: outer.a * inner.a + outer.c * inner.b,
-    b: outer.b * inner.a + outer.d * inner.b,
-    c: outer.a * inner.c + outer.c * inner.d,
-    d: outer.b * inner.c + outer.d * inner.d,
-    tx: outer.a * inner.tx + outer.c * inner.ty + outer.tx,
-    ty: outer.b * inner.tx + outer.d * inner.ty + outer.ty,
-  };
-}
-
 function transformSvgPathD(pathD: string, matrix: Matrix2D): string {
   const tokens = pathD.match(/[MLQCZmlqcz]|[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?/gu);
   if (!tokens) return pathD;
@@ -4601,9 +4591,9 @@ export function buildSvgForResolvedDisplayList(input: BuildComposedSvgInput): Bu
             tx: targetMinX - sourceMinX,
             ty: targetMinY - sourceMinY,
           };
-          const stageGradientMatrix = composeMatrix2D(
+          const stageGradientMatrix = multiplyAffineMatrices(
             overallOffset,
-            composeMatrix2D(node.worldTransform, paint.gradientMatrix),
+            multiplyAffineMatrices(node.worldTransform, paint.gradientMatrix),
           );
           const stageGradientTransform = matrixToSvgTransform(stageGradientMatrix);
           const stageGradientHash = crypto.createHash('sha256')
@@ -4636,7 +4626,7 @@ export function buildSvgForResolvedDisplayList(input: BuildComposedSvgInput): Bu
               tx: target.left - source.left * sx,
               ty: target.top - source.top * sy,
             };
-            const sliceToStage = composeMatrix2D(sliceAffine, node.worldTransform);
+            const sliceToStage = multiplyAffineMatrices(sliceAffine, node.worldTransform);
             const transformedD = transformSvgPathD(fill.pathD, sliceToStage);
             const rectMarkup = `<rect x="${formatSvgNumber(target.left)}" y="${formatSvgNumber(target.top)}" width="${formatSvgNumber(width)}" height="${formatSvgNumber(height)}"/>`;
             const sliceClipId = `fla-s9-clip-${crypto.createHash('sha256').update(rectMarkup, 'utf8').digest('hex').slice(0, 20)}`;
