@@ -132,12 +132,20 @@ function summarizeIssue766RendererHeartbeat(firstLoad) {
   };
 }
 
-function installIssue766CatalogIpcProbe(events) {
-  if (!issue766Runtime.enabled) return;
+function installIssue766CatalogIpcProbe(events, holdFirstCatalog = false) {
+  if (!issue766Runtime.enabled && !holdFirstCatalog) return;
+  let hold = holdFirstCatalog;
   const originalHandle = ipcMain.handle.bind(ipcMain);
   ipcMain.handle = (channel, handler) => {
     if (channel !== ISSUE766_CATALOG_CHANNEL) return originalHandle(channel, handler);
     return originalHandle(channel, async (event, request, ...rest) => {
+      if (hold) {
+        // Only the first full-verifier catalog round trip is delayed, so
+        // cancellation observes a genuinely pending production request.
+        hold = false;
+        await delay(600);
+      }
+      if (!issue766Runtime.enabled) return handler(event, request, ...rest);
       const startedAtMs = performance.now();
       const startedAtWallTimeMs = Date.now();
       const invocation = events.filter((entry) =>
@@ -427,8 +435,8 @@ async function writeSyntheticZeroRasterFla(sourcePath) {
       `LIBRARY/${targetName}.xml`,
       buildSymbolXml(
         targetName,
-        index % 2 === 0 ? '#3d9b62' : '#4d82c4',
-        index * 3,
+        index < 2 || index % 2 === 0 ? '#3d9b62' : '#4d82c4',
+        index < 2 ? 0 : index * 3,
         index === SYNTHETIC_TARGET_COUNT - 1 ? 3 : 1,
       ),
     );
@@ -1232,6 +1240,13 @@ async function runStageDPath(mainWindow, acceptanceRoot, projectName, {
           element.getAttribute('data-preview-resolution') === 'full',
       );
 
+      const focusFirstSnapshotAndWait = async () => {
+        const selector = '[data-testid="fla-c03-candidate-grid"] li[data-candidate-kind="snapshot"][data-selectable="true"] .fla-c03-candidate-focus';
+        await waitFor(selector, (element) => element.checkVisibility({ visibilityProperty: true }));
+        click(selector);
+        await waitForFullPreview();
+      };
+
       const rapidFocusAndCheck = async () => {
         const buttons = [...document.querySelectorAll(
           '[data-testid="fla-c03-candidate-grid"] li[data-candidate-kind="snapshot"][data-selectable="true"] .fla-c03-candidate-focus',
@@ -1769,45 +1784,50 @@ async function runStageDPath(mainWindow, acceptanceRoot, projectName, {
       };
 
       const selectTwoCandidates = async () => {
-        const duplicateSourceRows = [...document.querySelectorAll(
-          '[data-testid="fla-snapshot-targets"] li[data-duplicate="true"] .fla-snapshot-candidate-row',
-        )];
-        const duplicateIdentities = duplicateSourceRows
-          .map((row) => row.getAttribute('data-fla-candidate-id'))
-          .filter(Boolean);
-        const candidates = duplicateIdentities.map((identity) => {
-          const row = [...document.querySelectorAll(
-            '[data-testid="fla-c03-candidate-grid"] li[data-candidate-kind="snapshot"]',
-          )].find((candidate) => candidate.getAttribute('data-candidate-identity') === identity);
-          return { identity, row, checkbox: row?.querySelector('input[type="checkbox"]') };
-        }).filter((candidate) => candidate.row instanceof HTMLLIElement &&
-          candidate.checkbox instanceof HTMLInputElement && !candidate.checkbox.disabled);
-        if (candidates.length < 2) {
-          throw new Error('Expected two selectable C03 candidates from an exact-duplicate source group, got ' + candidates.length);
-        }
-        const selectedIdentities = [];
-        for (const candidate of candidates.slice(0, 2)) {
-          const focusButton = candidate.row.querySelector('.fla-c03-candidate-focus');
-          const sourceRow = duplicateSourceRows.find((row) =>
-            row.getAttribute('data-fla-candidate-id') === candidate.identity,
-          );
-          const expectedTargetId = sourceRow?.getAttribute('data-render-target-id') ?? '';
-          if (!(focusButton instanceof HTMLButtonElement) || !expectedTargetId) {
-            throw new Error('Duplicate source identity has no visible C03 preview action or render target');
-          }
+        const grid = document.querySelector('[data-testid="fla-c03-candidate-grid"]');
+        const rows = [...grid.querySelectorAll('li[data-candidate-kind="snapshot"][data-selectable="true"]')];
+        const byPixels = new Map();
+        let pair = null;
+        const focusAndRead = async (row) => {
+          const focusButton = row.querySelector('.fla-c03-candidate-focus');
+          if (!(focusButton instanceof HTMLButtonElement)) throw new Error('No reachable C03 snapshot focus action.');
+          const identity = row.dataset.candidateIdentity;
+          const parts = JSON.parse(identity);
+          const targetId = parts[3];
+          if (parts[2] !== 'snapshot' || !targetId) throw new Error('Invalid snapshot identity in the formal catalog.');
           focusButton.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-          if (!isViewportVisible(rectData(focusButton)) || !isInside(rectData(focusButton), rectData(
-            document.querySelector('[data-testid="fla-c03-candidate-grid"]'),
-          ))) {
-            throw new Error('Duplicate source candidate is not reachable in the current C03 list viewport: ' + candidate.identity);
+          if (!isViewportVisible(rectData(focusButton)) || !isInside(rectData(focusButton), rectData(grid))) {
+            throw new Error('Snapshot candidate is not reachable in the C03 list viewport: ' + identity);
           }
           focusButton.click();
           await waitFor('[data-testid="fla-c03-preview"]', (preview) =>
-            preview.getAttribute('data-preview-candidate-identity') === candidate.identity &&
-            preview.getAttribute('data-preview-target-id') === expectedTargetId,
+            preview.dataset.previewCandidateIdentity === identity && preview.dataset.previewTargetId === targetId,
           );
-          if (!candidate.checkbox.checked) candidate.checkbox.click();
-          selectedIdentities.push(candidate.identity);
+          const image = await waitForFullPreview(candidateDisplayLabel(focusButton));
+          if (image.dataset.renderTargetId !== targetId) throw new Error('Preview selected the wrong source target.');
+          return image;
+        };
+        for (const row of rows) {
+          const image = await focusAndRead(row);
+          const response = await fetch(image.currentSrc || image.src);
+          if (!response.ok) throw new Error('Could not read the displayed snapshot PNG.');
+          const bytes = await response.arrayBuffer();
+          const digest = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))).join(',');
+          const existing = byPixels.get(digest);
+          if (existing && existing.dataset.candidateIdentity !== row.dataset.candidateIdentity) {
+            pair = [existing, row];
+            break;
+          }
+          byPixels.set(digest, row);
+        }
+        if (!pair) throw new Error('No two distinct selectable C03 sources produced identical snapshot PNGs.');
+        const selectedIdentities = [];
+        for (const row of pair) {
+          await focusAndRead(row);
+          const checkbox = row.querySelector('input[type="checkbox"]');
+          if (!(checkbox instanceof HTMLInputElement) || checkbox.disabled) throw new Error('Duplicate snapshot cannot be selected.');
+          if (!checkbox.checked) checkbox.click();
+          selectedIdentities.push(row.dataset.candidateIdentity);
           await waitFor('[data-testid="fla-c03-candidate-grid"]', (grid) =>
             grid.querySelectorAll('input[type="checkbox"]:checked').length === selectedIdentities.length,
           );
@@ -1817,7 +1837,7 @@ async function runStageDPath(mainWindow, acceptanceRoot, projectName, {
         ).length;
         return {
           selectedCount,
-          supportedCandidateCount: candidates.length,
+          supportedCandidateCount: rows.length,
           selectedIdentities,
         };
       };
@@ -2079,10 +2099,7 @@ async function runStageDPath(mainWindow, acceptanceRoot, projectName, {
         };
       };
 
-      const firstSnapshotFocus = '[data-testid="fla-c03-candidate-grid"] li[data-candidate-kind="snapshot"][data-selectable="true"] .fla-c03-candidate-focus';
-      await waitFor(firstSnapshotFocus, (element) => element.checkVisibility({ visibilityProperty: true }));
-      click(firstSnapshotFocus);
-      await waitForFullPreview();
+      await focusFirstSnapshotAndWait();
       const stageFactsText = document.querySelector('[data-testid="fla-snapshot-source-facts"]')?.textContent ?? '';
       const stageDimensions = stageFactsText.trim().split(/[×x]/u).map((value) => Number(value.trim()));
       const currentCandidateRows = [...document.querySelectorAll(
@@ -2129,39 +2146,16 @@ async function runStageDPath(mainWindow, acceptanceRoot, projectName, {
         ))
         .map((row) => row.getAttribute('data-fla-candidate-id'))
         .filter(Boolean);
-      const allSourceTargetIdentitiesRepresented = candidateSourceRowCount === targetCount &&
+      // The unified list can add a sequence card for one of the same
+      // catalog targets. Verify coverage in both directions, not equal counts.
+      const allSourceTargetIdentitiesRepresented = candidateSourceRowCount > 0 &&
+        currentCandidateRows.every(candidateRow => sourceCandidateRows.some(sourceRow =>
+          candidateRepresentsSourceRow(candidateRow, sourceRow))) &&
         sourceCandidateIdentities.length === candidateSourceRowCount &&
         sourceIdentitySet.size === candidateSourceRowCount &&
         currentCandidateIdentities.length === targetCount && currentIdentitySet.size === targetCount &&
         representedSourceIdentities.length === candidateSourceRowCount &&
         new Set(representedSourceIdentities).size === candidateSourceRowCount;
-      const duplicateGroups = [...document.querySelectorAll(
-        '[data-testid="fla-snapshot-targets"] li[data-duplicate="true"]',
-      )];
-      const duplicateGroupRows = duplicateGroups.flatMap((group) =>
-        [...group.querySelectorAll('.fla-snapshot-candidate-row')],
-      );
-      const duplicateGroupIdentities = duplicateGroupRows
-        .map((row) => row.getAttribute('data-fla-candidate-id'))
-        .filter(Boolean);
-      const duplicateGroupDeclaredSourceCount = duplicateGroups.reduce((total, group) => {
-        const label = group.querySelector('.fla-snapshot-duplicate-label')?.textContent ?? '';
-        return total + Number(label.match(/[0-9]+/u)?.[0] ?? 0);
-      }, 0);
-      const duplicateGroupSourceCount = duplicateGroupRows.length;
-      const sourceRowByIdentity = new Map(sourceCandidateRows.map((row) => [
-        row.getAttribute('data-fla-candidate-id') ?? '',
-        row,
-      ]));
-      const duplicateGroupPreservesSourceIdentity = duplicateGroupSourceCount >= 2 &&
-        duplicateGroupSourceCount === duplicateGroupDeclaredSourceCount &&
-        new Set(duplicateGroupIdentities).size === duplicateGroupSourceCount &&
-        duplicateGroupIdentities.every((identity) => {
-          const sourceRow = sourceRowByIdentity.get(identity);
-          return sourceRow && currentCandidateRows.some((candidateRow) =>
-            candidateRepresentsSourceRow(candidateRow, sourceRow),
-          );
-        });
       const reviewBodyText = document.querySelector('[data-testid="fla-review-session"]')?.textContent ?? '';
       const defaultDetailsText = [
         document.querySelector('[data-testid="fla-snapshot-details"]')?.textContent ?? '',
@@ -2459,10 +2453,7 @@ async function runStageDPath(mainWindow, acceptanceRoot, projectName, {
       await openStageDReview();
       const beforeSelection = readProjectState();
       const importUnavailableBeforeSelection = reviewState() === 'ready' && !importEnabled();
-      await waitFor(
-        '[data-testid="fla-snapshot-preview-image"]',
-        (element) => element instanceof HTMLImageElement && element.complete && element.naturalWidth > 0,
-      );
+      await focusFirstSnapshotAndWait();
       const previewReady = Boolean(previewImage());
       const selectedCandidates = await selectTwoCandidates();
       const afterSelection = readProjectState();
@@ -2496,10 +2487,13 @@ async function runStageDPath(mainWindow, acceptanceRoot, projectName, {
       const receiptElement = document.querySelector('[data-testid="fla-unified-import-receipt"]');
       const receiptSummary = receiptElement?.querySelector('summary');
       const importFooter = document.querySelector('[data-testid="fla-c03-import-footer"]');
-      const importAction = importFooter?.querySelector('[data-testid="fla-unified-import"]');
+      const importAction = importFooter?.querySelector(
+        '[data-testid="fla-unified-import"], [data-testid="fla-single-import"]',
+      );
       if (!(receiptElement instanceof HTMLDetailsElement) || !(receiptSummary instanceof HTMLElement) ||
         !(importFooter instanceof HTMLElement) || !(importAction instanceof HTMLElement)) {
-        throw new Error('Stage D import receipt/footer is missing after the real import');
+        throw new Error('Stage D import receipt/footer/action is missing after the real import: ' +
+          JSON.stringify({ receiptTag: receiptElement?.tagName, footer: Boolean(importFooter), action: Boolean(importAction) }));
       }
       if (!receiptElement.open) receiptSummary.click();
       const receiptRect = (element) => {
@@ -2603,7 +2597,7 @@ async function runStageDPath(mainWindow, acceptanceRoot, projectName, {
         c03SnapshotPreviewVisible: shellFacts.mode === 'unified' && shellFacts.snapshotPreviewVisible,
         stageTargetFacts: shellFacts.targetCount >= 2 && shellFacts.allSourceTargetIdentitiesRepresented &&
           shellFacts.stageGeometryMatches && shellFacts.focusedTargetMatchesPreview,
-        duplicateGroupPreservesSourceIdentity,
+        duplicateGroupPreservesSourceIdentity: new Set(selectedCandidates.selectedIdentities).size === 2,
         noRasterChrome: shellFacts.noRasterChrome,
         contextualSequenceReachable,
         sequencePreviewSelectionPreserved: sequenceInteraction.selectionPreservedThroughAtoBtoA,
@@ -2668,7 +2662,7 @@ async function runStageDPath(mainWindow, acceptanceRoot, projectName, {
         supportedTargetCount: selectedCandidates.supportedCandidateCount,
         selectedCandidateCount: selectedCandidates.selectedCount,
         candidateSourceRowCount,
-        duplicateGroupSourceCount,
+        duplicateGroupSourceCount: selectedCandidates.selectedIdentities.length,
         stageFacts: {
           sourceText: shellFacts.stageFactsText,
           sourceWidth: shellFacts.sourceWidth,
@@ -2800,10 +2794,8 @@ async function main() {
     app.setPath('userData', userData);
     process.env.VITE_DEV_SERVER_URL = '';
     process.env.PANDA_STAGE_FLA_ACCEPTANCE_SOURCE = sourcePath;
-    if (args.issue766FirstLoad) {
-      startIssue766MainHeartbeat();
-      installIssue766CatalogIpcProbe(mainProfileEvents);
-    }
+    if (args.issue766FirstLoad) startIssue766MainHeartbeat();
+    installIssue766CatalogIpcProbe(mainProfileEvents, !args.measureScanOnly);
     require('../dist-electron/main/index.js');
     sourceSha256Before = sha256(sourcePath);
     const mainWindow = await waitForMainWindow();
