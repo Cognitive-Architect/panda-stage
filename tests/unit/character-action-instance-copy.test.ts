@@ -522,6 +522,35 @@ describe('instance-scoped editable action copy (#1449)', () => {
     expect(partVisual(plan.project, rig.layerB, rig.armId, 500)).toEqual(partVisual(project, rig.layerB, rig.armId, 500));
   });
 
+  it('actually reaches the solved wrist position while writing a half-speed source channel', () => {
+    const rig = instanceRig();
+    const address = { shotId: IDS.shot, layerId: rig.layerA, timeMs: 42 };
+    const chain = {
+      segments: [
+        { partId: rig.armId, joint: { x: 0, y: 0 }, minDeg: -180, maxDeg: 180 },
+        { partId: rig.foreArmId, joint: { x: 65, y: 0 }, minDeg: 0, maxDeg: 145 },
+      ],
+      tip: { x: 120, y: 0 },
+    };
+    const copied = copyForA(rig, saveCharacterArmChain(rig.project, address, chain)).project;
+    const half = ProjectSchema.parse({ ...copied, shots: copied.shots.map(shot => ({
+      ...shot, timelineEvents: shot.timelineEvents.map(event => event.id !== EVENT_A ? event : {
+        ...event, playbackRate: 0.5, sourceEndMs: 1000,
+        mask: { partIds: [rig.armId], properties: ['transform.rotationDeg'] },
+      }),
+    })) });
+    const from = characterArmTipOnStage(half, address);
+    const goal = { x: from.x - 45, y: from.y + 30 };
+    const plan = planCharacterArmIk(half, address, goal);
+    const displayed = evaluateShotAtTime(plan.project.shots[0]!, address.timeMs, plan.project).layers.find(row => row.id === rig.layerA)!;
+    const rotation = displayed.layeredCharacterAction?.mixedPartValues?.find(row =>
+      row.target.kind === 'character-part' && row.target.partId === rig.armId && row.property === 'transform.rotationDeg');
+    expect(rotation?.value).toBeCloseTo(plan.jointAnglesDeg[0]!, 6);
+    const actual = characterArmTipOnStage(plan.project, address);
+    expect(Math.hypot(actual.x - plan.tip.x, actual.y - plan.tip.y)).toBeLessThan(0.01);
+    expect(Math.hypot(actual.x - goal.x, actual.y - goal.y)).toBeLessThan(0.5);
+  });
+
   it('opens the existing arm IK tools only inside the instance copy', () => {
     const rig = instanceRig();
     const armChain = {

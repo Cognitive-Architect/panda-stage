@@ -598,7 +598,7 @@ export function CharacterMotionLane({
   useEffect(() => {
     setSelectedKey((current) => {
       const identity = current?.instance;
-      if (!identity || !instanceEdit) return current?.instance ? null : current;
+      if (!identity || !instanceEdit?.mapping) return current?.instance ? null : current;
       if (identity.layerId !== instanceEdit.layerId ||
           identity.eventId !== instanceEdit.event.id ||
           identity.actionId !== instanceEdit.actionId) {
@@ -1007,7 +1007,7 @@ export function CharacterMotionLane({
       : undefined;
   const selectionMatchesDisplayedInstance = Boolean(
     selectedInstanceSelection &&
-    instanceEdit &&
+    instanceEdit?.mapping &&
     selectedInstanceSelection.layerId === instanceEdit.layerId &&
     selectedInstanceSelection.eventId === instanceEdit.event.id &&
     selectedInstanceSelection.actionId === instanceEdit.actionId,
@@ -1028,7 +1028,7 @@ export function CharacterMotionLane({
         .map((sourceFrameTimeMs) => instanceProjectSourceFrame(sourceFrameTimeMs))
         .filter((time): time is number => time !== null && time <= shot.durationMs)
         .sort((left, right) => left - right)
-    : activeTarget && selectedKey?.targetId === activeTarget
+    : !explicitActionUnavailable && activeTarget && selectedKey?.targetId === activeTarget && !selectedKey.instance
       ? selectedKey.timesMs
           .filter((time) => activeTimes.includes(time))
           .sort((left, right) => left - right)
@@ -1250,13 +1250,13 @@ export function CharacterMotionLane({
   ): ResolvedCharacterActionInstanceEdit => {
     const identity = selectionMatchesDisplayedInstance ? selectedInstanceSelection : undefined;
     const sourceFrameTimeMs = selectedInstanceSourceFrames[0];
-    if (!identity || sourceFrameTimeMs === undefined) {
+    if (!identity || sourceFrameTimeMs === undefined || actionSelection() !== selectedTarget) {
       throw new Error('动作关键帧或工程状态已变化，请重新选择后再操作。');
     }
     const resolved = resolveCharacterActionInstanceEditForInput(targetProject, {
       shotId: shot.id,
       layerId: layer.id,
-      timeMs: currentTimeMs,
+      timeMs: timelineUiStore.getSnapshot().currentTimeMs,
       actionEdit: {
         eventId: identity.eventId,
         actionId: identity.actionId,
@@ -1265,7 +1265,7 @@ export function CharacterMotionLane({
         sourceTimeMs: sourceFrameTimeMs,
       },
     });
-    if (resolved) return resolved;
+    if (resolved?.mapping) return resolved;
     // Keep the precise stale-reference reason (the event was re-pointed or the
     // copy disappeared) instead of a generic message; nothing is written either way.
     const selectedShot = targetProject.shots.find((candidate) => candidate.id === shot.id);

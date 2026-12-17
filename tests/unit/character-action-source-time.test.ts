@@ -9,6 +9,7 @@ import {
   LayerService,
   ProjectSchema,
   STALE_CHARACTER_ACTION_EDIT_MESSAGE,
+  applyCharacterActionEventSourceMapping,
   calibrateCharacterActionInstancePivot,
   characterActionSourceExtentMs,
   characterMotionValues,
@@ -907,6 +908,33 @@ it('uses independent crossfade curves in the formal frame and retains them throu
   const saved = ProjectSchema.parse(JSON.parse(JSON.stringify(moved)));
   expect(actionEvent(saved, EVENT_A2)).toMatchObject({ fadeInMs: 1000, fadeOutMs: 200, weight: 0.8,
     fadeInCurve: { interpolation: 'ease-in' }, fadeOutCurve: { interpolation: 'ease-out' } });
+});
+
+it('lands a reversed two-speed staircase on the same authored frame for inspector and render', () => {
+  const rig = sourceRig();
+  const base = placeEvents(rig.project, rig, { startMs: 0, endMs: 2000 });
+  const staged = ProjectSchema.parse({ ...base, characters: base.characters.map(row => row.id !== rig.characterId ? row : {
+    ...row, actions: [{ ...layeredAction(base, rig.characterId, ACTION_ID), tracks: [{
+      partId: rig.armId, property: 'transform.rotationDeg', keys: [
+        { timeMs: 0, value: 0, interpolationToNext: 'step' },
+        { timeMs: frameTimeMs(63), value: 10, interpolationToNext: 'step' },
+        { timeMs: 3000, value: 10, interpolationToNext: 'step' },
+      ],
+    }] }],
+  }) });
+  const reversed = applyCharacterActionEventSourceMapping(staged, { shotId: IDS.shot, layerId: rig.layerA, eventId: EVENT_A },
+    { sourceStartMs: 1000, sourceEndMs: 3000, playbackRate: 2, reverse: true });
+  const project = duplicateCharacterActionForInstance(reversed, { shotId: IDS.shot, layerId: rig.layerA, eventId: EVENT_A }, () => COPY_ID).project;
+  const angle = (timeMs: number) => {
+    const frame = evaluateShotAtTime(shot(project), timeMs, project).layers.find(row => row.id === rig.layerA)!;
+    const part = resolveLayerVisualParts(project, shot(project), frame, timeMs).parts
+      .find(row => row.partId === `${rig.layerA}:${rig.armId}`)!;
+    return Math.atan2(part.imageTransform!.b, part.imageTransform!.a) * 180 / Math.PI;
+  };
+  const timeMs = frameTimeMs(4);
+  expect(characterMotionValues(project, { shotId: IDS.shot, layerId: rig.layerA, partId: rig.armId, timeMs, autoKey: true })['transform.rotationDeg']).toBe(10);
+  expect(angle(timeMs)).toBeCloseTo(10, 8);
+  expect(angle(timeMs + 1)).toBe(0);
 });
 
 describe('Expansion #1775 finite and reverse source clock', () => {

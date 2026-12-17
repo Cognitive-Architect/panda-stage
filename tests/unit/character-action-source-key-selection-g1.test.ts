@@ -603,3 +603,30 @@ it('resolves an explicit selection identity through its own event, never a share
   expect(own?.actionId).toBe(COPY_A);
   expect(own?.sourceFrameTimeMs).toBe(42);
 });
+
+it('does not let a stale toolbar delete a selected source key after the explicitly chosen segment releases', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const rig = twoCopyRig();
+  const project = applyCharacterActionEventSourceMapping(rig.project, { shotId: IDS.shot, layerId: rig.layerId, eventId: EVENT_B },
+    { sourceEndBehavior: 'release' });
+  openRig({ ...rig, project }, 'D:/g1-release-toolbar');
+  selectionStore.selectCharacterAction(EVENT_B);
+  timelineUiStore.seek(1600, 3000);
+  const lane = await renderLane({ ...rig, project });
+  try {
+    await act(async () => lane.marker(1521)!.click());
+    const remove = lane.button('[data-testid="character-motion-delete-key"]');
+    expect(remove.disabled).toBe(false);
+    await act(async () => {
+      timelineUiStore.seek(2125, 3000);
+      // Exercise an old toolbar event before the parent can render the newly released segment.
+      remove.click();
+    });
+    expect(rotationKeys(editorProjectStore.getSnapshot()!.project, COPY_B)).toEqual([0, 42, 250, 1000]);
+    await lane.seek(2125);
+    expect(lane.button('[data-testid="character-motion-delete-key"]').disabled).toBe(true);
+    expect(lane.selectedMarkers()).toEqual([]);
+  } finally {
+    await lane.cleanup();
+  }
+});

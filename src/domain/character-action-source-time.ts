@@ -257,19 +257,34 @@ export function resolveCharacterActionSourceSample(
 }
 
 function sampleActionMapping(mapping: CharacterActionSourceMapping, eventStartMs: number, shotTimeMs: number): CharacterActionSourceSample {
-  const elapsedMs = Math.max(0, shotTimeMs - eventStartMs);
-  const passDurationMs = mapping.passDurationMs;
-  const passes = mapping.loop ? mapping.loopCount ?? Number.POSITIVE_INFINITY : 1;
-  const holding = elapsedMs >= passes * passDurationMs;
-  const loopIndex = mapping.loop ? Math.min(Math.floor(elapsedMs / passDurationMs), passes - 1) : 0;
-  const passElapsedMs = holding ? passDurationMs : elapsedMs - loopIndex * passDurationMs;
+  // A persisted grid position is integer milliseconds, not the actual
+  // frame boundary. Do clock math in exact frames when both Shot inputs are
+  // on-grid, then canonicalize exact source boundaries back to authored keys.
+  const onGrid = mapping.usesAuthoredSource && isValidFrameTime(eventStartMs) && isValidFrameTime(shotTimeMs);
+  const elapsedMs = Math.max(0, onGrid
+    ? (sourceFrameIndexForMs(shotTimeMs) - sourceFrameIndexForMs(eventStartMs)) * 1000 / TIMELINE_FPS
+    : shotTimeMs - eventStartMs);
   const startFrame = mapping.sourceStartFrameIndex;
-  const reverseOrigin = reverseSourceOrigin(mapping);
-  const continuousSourceTimeMs = mapping.reverse
-    ? Math.max(mapping.sourceStartMs, reverseOrigin - passElapsedMs * mapping.playbackRate)
-    : Math.min(mapping.loop ? holding ? frameTimeMs(mapping.lastEditableFrameIndex) : mapping.sourceEndMs - 1e-6 : mapping.sourceEndMs,
-        mapping.sourceStartMs + passElapsedMs * mapping.playbackRate);
-  let sourceFrameIndex = Math.min(sourceFrameIndexForMs(continuousSourceTimeMs), mapping.lastEditableFrameIndex);
+  const start = onGrid ? startFrame * 1000 / TIMELINE_FPS : mapping.sourceStartMs;
+  const end = onGrid ? mapping.sourceEndFrameIndex * 1000 / TIMELINE_FPS : mapping.sourceEndMs;
+  const passDurationMs = onGrid ? (mapping.sourceEndFrameIndex - startFrame) * 1000 / TIMELINE_FPS / mapping.playbackRate
+    : mapping.passDurationMs;
+  const passes = mapping.loop ? mapping.loopCount ?? Number.POSITIVE_INFINITY : 1;
+  const progressed = elapsedMs / passDurationMs;
+  const holding = progressed + 1e-10 >= passes;
+  const loopIndex = mapping.loop ? Math.min(Math.floor(progressed + 1e-10), passes - 1) : 0;
+  const passElapsedMs = holding ? passDurationMs : Math.max(0, elapsedMs - loopIndex * passDurationMs);
+  const reverseOrigin = onGrid ? mapping.lastEditableFrameIndex * 1000 / TIMELINE_FPS : reverseSourceOrigin(mapping);
+  const rawSourceTimeMs = mapping.reverse
+    ? Math.max(start, reverseOrigin - passElapsedMs * mapping.playbackRate)
+    : Math.min(mapping.loop ? holding
+      ? onGrid ? mapping.lastEditableFrameIndex * 1000 / TIMELINE_FPS : frameTimeMs(mapping.lastEditableFrameIndex)
+      : end - 1e-6 : end, start + passElapsedMs * mapping.playbackRate);
+  const sourcePosition = rawSourceTimeMs * TIMELINE_FPS / 1000;
+  const nearestFrame = Math.round(sourcePosition + 1e-10);
+  const continuousSourceTimeMs = onGrid && Math.abs(sourcePosition - nearestFrame) <= 1e-10
+    ? frameTimeMs(nearestFrame) : rawSourceTimeMs;
+  let sourceFrameIndex = Math.min(nearestFrame, mapping.lastEditableFrameIndex);
   sourceFrameIndex = Math.max(startFrame, sourceFrameIndex);
   return {
     mapping,

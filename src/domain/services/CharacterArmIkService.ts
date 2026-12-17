@@ -19,7 +19,8 @@ import { isValidFrameTime } from '../timeline/frame-grid';
 import { CHARACTER_MOTION_PROPERTIES, CharacterMotionService, type CharacterMotionValues } from './CharacterMotionService';
 import {
   resolveCharacterActionInstanceEditForInput,
-  type CharacterActionInstanceEdit,
+  writeCharacterActionInstanceValues,
+  type ResolvedCharacterActionInstanceEdit,
 } from './CharacterActionCopyService';
 
 export interface CharacterArmIkAddress {
@@ -99,7 +100,7 @@ const IK_PROPERTIES = ['transform.rotationDeg', 'transform.offsetX', 'transform.
 type IkProperty = (typeof IK_PROPERTIES)[number];
 
 function channelWriteTarget(project: Project, address: CharacterArmIkAddress,
-  instance: ReturnType<typeof resolveArmInstance>, partId: string, property: IkProperty): CharacterActionInstanceEdit | null {
+  instance: ReturnType<typeof resolveArmInstance>, partId: string, property: IkProperty): ResolvedCharacterActionInstanceEdit | null {
   const layered = instance.evaluated.layeredCharacterAction;
   const channels = layered?.channelMix?.filter(({ target }) => target.kind === 'character-part' && target.partId === partId) ?? [];
   const channel = channels.find(entry => entry.property === property);
@@ -270,6 +271,27 @@ export function characterArmTipOnStage(project: Project, address: CharacterArmIk
   return transformPoint(instance.localToStage, currentTip);
 }
 
+/** For a sole unit override, interpolation is affine in the edited key's
+ * value. Invert it at the actual playback sample, not the nearest key frame. */
+function writeInBetweenIkValue(project: Project, target: ResolvedCharacterActionInstanceEdit, characterId: string,
+  partId: string, property: IkProperty, value: number) {
+  const unsupported = () => new Error('这一帧位于动作源关键帧之间，无法安全反求骨链。请移到可编辑源帧再试。');
+  const write = (raw: number) => writeCharacterActionInstanceValues(project, target, partId, { [property]: raw });
+  const sample = (candidate: Project) => {
+    const action = candidate.characters.find(row => row.id === characterId)?.actions?.find(row => row.id === target.actionId);
+    const track = action && 'kind' in action && action.tracks.find(row => row.partId === partId && row.property === property);
+    if (!track) throw unsupported();
+    return evaluateAnimationTrackAtTime(track, target.sourceTimeMs);
+  };
+  const first = write(value), current = sample(first);
+  if (Math.abs(current - value) <= 1e-6) return first;
+  const slope = sample(write(value + 1)) - current;
+  if (!Number.isFinite(slope) || Math.abs(slope) <= 1e-6) throw unsupported();
+  const result = write(value + (value - current) / slope);
+  if (Math.abs(sample(result) - value) > 1e-5) throw unsupported();
+  return result;
+}
+
 export function planCharacterArmIk(
   project: Project,
   address: CharacterArmIkAddress,
@@ -288,7 +310,7 @@ export function planCharacterArmIk(
     (segments[index - 1]?.values['transform.rotationDeg'] ?? 0));
   const solved = solveRigidArm(rest, transformPoint(inverse, stagePoint), limits, localSeed);
   const service = new CharacterMotionService();
-  let next = project;
+  let next = project, inverted = false;
   segments.forEach(({ segment, basis, values }, index) => {
     const rotation = solved.rotationsDeg[index]!;
     const target = basis.target;
@@ -301,9 +323,19 @@ export function planCharacterArmIk(
     const plannedJoint = solved.joints[index]!;
     const planned = [rotation, plannedJoint.x - originalJoint.x, plannedJoint.y - originalJoint.y];
     for (const [i, property] of IK_PROPERTIES.entries()) {
-      next = service.apply(next, { ...address, partId: segment.partId, autoKey: true, actionEdit: targets[index]![i] ?? null },
+      const edit = targets[index]![i];
+      if (edit && Math.abs(edit.sourceTimeMs - edit.sourceFrameTimeMs) > 1e-8) {
+        next = writeInBetweenIkValue(next, edit, instance.character.id, segment.partId, property, planned[i]!);
+        inverted = true;
+      } else next = service.apply(next, { ...address, partId: segment.partId, autoKey: true, actionEdit: edit ?? null },
         { [property]: planned[i]! });
     }
   });
-  return { project: next, tip: transformPoint(instance.localToStage, solved.joints.at(-1)!), jointAnglesDeg: solved.jointAnglesDeg };
+  const tip = transformPoint(instance.localToStage, solved.joints.at(-1)!);
+  if (inverted) {
+    const actual = characterArmTipOnStage(next, address, chainId);
+    if (Math.hypot(actual.x - tip.x, actual.y - tip.y) > 0.01)
+      throw new Error('当前源帧的实际腕点与解算不一致，已取消写入。请移到相邻源关键帧再试。');
+  }
+  return { project: next, tip, jointAnglesDeg: solved.jointAnglesDeg };
 }
