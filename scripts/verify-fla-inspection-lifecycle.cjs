@@ -814,7 +814,7 @@ async function main() {
       regressions: {
         stageD: 'covered by verify:issue396-stage-d',
         stageE: 'covered by verify:issue399-stage-e',
-        stageG: 'covered by verify:issue405-stage-g',
+        stageG: 'covered by verify:fla:unified-import',
       },
       response,
     };

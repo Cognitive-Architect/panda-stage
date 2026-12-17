@@ -50,7 +50,7 @@
     "verify:fla-compatibility": "pnpm build && electron scripts/verify-fla-compatibility.cjs",
     "verify:issue396-stage-d": "pnpm build && electron scripts/verify-issue396-stage-d.cjs",
     "verify:issue399-stage-e": "pnpm build && electron scripts/verify-issue399-stage-e.cjs",
-    "verify:issue405-stage-g": "pnpm build && electron scripts/verify-issue405-stage-g.cjs",
+    "verify:fla:unified-import": "pnpm build && electron scripts/verify-fla-unified-import.cjs",
     "verify:fla:inspection-lifecycle": "pnpm build && electron scripts/verify-fla-inspection-lifecycle.cjs",
     "verify:project-center": "pnpm build && electron scripts/verify-project-center.cjs",
     "verify:workbench": "pnpm build && electron scripts/verify-workbench.cjs",

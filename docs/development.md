@@ -263,6 +263,13 @@ pnpm exec electron scripts/verify-recovery.cjs ignore
 pnpm exec electron scripts/verify-recovery.cjs error
 ```
 
+For a synthetic FLA import check against that same build, run
+`pnpm exec electron scripts/verify-fla-unified-import.cjs --acceptance-root <scratch-directory>`.
+It opens the production import menu and covers bitmaps, single snapshots and
+frame sequences, including reuse and stale-preview rejection. It also checks
+that both generated sources are unchanged. This is not the external
+compatibility corpus or the installed Windows creator acceptance.
+
 ## FLA parser compatibility
 
 Before changing the parser pin or runtime, run the real-sample compatibility verifier with the original, authorized 158-bitmap FLA fixture (156 placements, 2 library-only images). The fixture is external to Git. Its identity is pinned by SHA-256 in the [corpus manifest](research/fla-corpus-manifest.json) as `fla-84682edcd49b8fcc`. On Windows PowerShell:
