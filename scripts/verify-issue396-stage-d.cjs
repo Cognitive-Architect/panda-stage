@@ -19,6 +19,8 @@ const os = require('node:os');
 const { join, resolve } = require('node:path');
 const JSZip = require('jszip');
 
+const { openEmptyFlaProject } = require('./lib/verification-fla-fixture.cjs');
+const { openFlaImportInRenderer } = require('./lib/verification-menus.cjs');
 const DEFAULT_ACCEPTANCE_ROOT = 'D:\\PandaStage-Acceptance\\issue398-stage-d';
 const SYNTHETIC_TARGET_COUNT = 25;
 const MAX_SEQUENCE_NARROW_TOUCH_SCROLLS = 6;
@@ -747,6 +749,13 @@ async function runStageDPath(mainWindow, acceptanceRoot, projectName, {
   captureSequencePreviewBeforeRender = false,
   profileScanTimeoutMs = 300_000,
 } = {}) {
+  const { projectRoot } = await openEmptyFlaProject(mainWindow, acceptanceRoot, projectName, async (window, selector) => {
+    for (let attempt = 0; attempt < 200; attempt += 1) {
+      if (await window.webContents.executeJavaScript(`Boolean(document.querySelector(${JSON.stringify(selector)}))`)) return;
+      await delay(50);
+    }
+    throw new Error('Timed out waiting for ' + selector);
+  });
   return mainWindow.webContents.executeJavaScript(`
     const issue762Profile = ${JSON.stringify(issue762Profile)};
     const issue766FirstLoad = ${JSON.stringify(issue766FirstLoad)};
@@ -763,7 +772,7 @@ async function runStageDPath(mainWindow, acceptanceRoot, projectName, {
       if (issue762Profile) issue762RunState.issue766FirstLoad = issue766Probe;
     };
     (async () => {
-      const acceptanceRoot = ${JSON.stringify(acceptanceRoot)};
+      const projectRoot = ${JSON.stringify(projectRoot)};
       const projectName = ${JSON.stringify(projectName)};
       const measureScanOnly = ${JSON.stringify(measureScanOnly)};
       const profileCommit = ${JSON.stringify(profileCommit)};
@@ -1103,45 +1112,12 @@ async function runStageDPath(mainWindow, acceptanceRoot, projectName, {
         throw error;
       };
 
-      const createProjectThroughUi = async () => {
-        await waitFor('[data-testid="new-project-button"]');
-        click('[data-testid="new-project-button"]');
-        await waitFor('[data-testid="new-project-dialog"]');
-        setControlledInput('[data-testid="new-project-parent-directory"]', acceptanceRoot);
-        setControlledInput('[data-testid="new-project-name"]', projectName);
-        await waitFor('[data-testid="new-project-confirm"]', (element) => !element.disabled);
-        click('[data-testid="new-project-confirm"]');
-        await waitFor('[data-testid="editor-layout"]');
-        await waitFor('[data-activity="assets"]');
-        click('[data-activity="assets"]');
-        await waitFor('[data-testid="asset-library"]');
-        await waitFor('[data-testid="asset-browser-view"]');
-      };
-
       const clickStageDAction = async (timeoutMs = 60_000) => {
-        await waitFor(
-          '[data-testid="asset-import-fla"], [data-testid="resource-asset-import-fla"]',
-          (element) => {
-            const directAction = document.querySelector('[data-testid="asset-import-fla"]');
-            const resourceAction = document.querySelector('[data-testid="resource-asset-import-fla"]');
-            return Boolean(
-              (directAction instanceof HTMLButtonElement && !directAction.disabled) ||
-              (resourceAction instanceof HTMLButtonElement && !resourceAction.disabled),
-            );
-          },
-          timeoutMs,
-        );
-        const directAction = document.querySelector('[data-testid="asset-import-fla"]');
-        const resourceAction = document.querySelector('[data-testid="resource-asset-import-fla"]');
-        const action = directAction instanceof HTMLButtonElement && !directAction.disabled
-          ? directAction
-          : resourceAction;
-        if (!(action instanceof HTMLButtonElement) || action.disabled) {
-          throw new Error('No enabled FLA import action is available');
-        }
-        const sourceOpenStartedAt = performance.now();
-        recordIssue766Mark('workbench-open-action-click');
-        action.click();
+        let sourceOpenStartedAt;
+        await ${openFlaImportInRenderer}(() => {
+          sourceOpenStartedAt = performance.now();
+          recordIssue766Mark('workbench-open-action-click');
+        });
         await waitFor('[data-testid="fla-c03-workbench"]', () => true, timeoutMs);
         recordIssue762Profile('ui.source.open-action-to-review', performance.now() - sourceOpenStartedAt, {
           sourceSelection: 'PANDA_STAGE_FLA_ACCEPTANCE_SOURCE',
@@ -1853,7 +1829,6 @@ async function runStageDPath(mainWindow, acceptanceRoot, projectName, {
       };
       const previewImage = () => document.querySelector('[data-testid="fla-snapshot-preview-image"]');
 
-      await createProjectThroughUi();
       const initial = readProjectState();
       if (issue762Profile) issue762RunState.projectStateBeforeScan = initial;
       if (measureScanOnly) {
@@ -2001,7 +1976,7 @@ async function runStageDPath(mainWindow, acceptanceRoot, projectName, {
             highResolutionVerified && (!profileCommit || Boolean(
               commitMeasurement?.librarySynced && commitMeasurement.revisionAdvanced,
             )),
-          projectRoot: acceptanceRoot + '\\\\' + projectName + '.pandastage',
+          projectRoot,
           scanMeasurement,
           previewMeasurements,
           uiResponsiveness,
@@ -2317,7 +2292,7 @@ async function runStageDPath(mainWindow, acceptanceRoot, projectName, {
         return {
           ok: true,
           projectName,
-          projectRoot: acceptanceRoot + '\\\\' + projectName + '.pandastage',
+          projectRoot,
           route: 'v2r-target-discovery',
           targetCount: shellFacts.targetCount,
           candidateGridCount,
@@ -2405,7 +2380,7 @@ async function runStageDPath(mainWindow, acceptanceRoot, projectName, {
         return {
           ok: true,
           projectName,
-          projectRoot: acceptanceRoot + '\\\\' + projectName + '.pandastage',
+          projectRoot,
           route: 'v2r-target-discovery',
           targetCount: shellFacts.targetCount,
           candidateGridCount,
@@ -2683,7 +2658,7 @@ async function runStageDPath(mainWindow, acceptanceRoot, projectName, {
       return {
         ok: Object.values(checks).every(Boolean),
         projectName,
-        projectRoot: acceptanceRoot + '\\\\' + projectName + '.pandastage',
+        projectRoot,
         route: 'v2r-target-discovery',
         targetCount: shellFacts.targetCount,
         supportedTargetCount: selectedCandidates.supportedCandidateCount,
