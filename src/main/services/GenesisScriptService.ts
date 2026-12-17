@@ -5,6 +5,8 @@ import path from 'node:path';
 import { ProjectSchema, planScriptPerformance, scanAssetReferences, type Project, type ScriptPerformancePlan } from '../../domain';
 import { collectExportPreparationMedia } from '../../domain/export-preparation';
 import { resolveProjectAssetPath } from './project-asset-path';
+import type { Shot } from '../../domain/models/shot';
+import { readShotTake } from '../../domain/services/RehearsalChanges';
 import type { ImageAsset } from '../../domain/models/asset';
 import { normalizeSceneResourceName } from '../../domain/scene/sceneResolver';
 import { captureGenesisScriptSource, planGenesisScriptUpdate, settleGenesisScriptMaterialization,
@@ -46,6 +48,46 @@ function roleId(request: GenesisScriptPlanRequest, name: string): string {
 
 function snapshotsEqual(left: Project, right: Project): boolean {
   return JSON.stringify(left) === JSON.stringify(right);
+}
+
+/** Persist only new generated actions actually referenced by the authored
+ * shots or takes. Existing actors, actions and preferred mappings stay owned
+ * by the current Project, not by the scratch planner. */
+function retainGenesisActionDependencies(project: Project, authored: Project, shots: readonly Shot[]) {
+  const needs = new Map<string, Set<string>>();
+  for (const shot of shots) {
+    const takes = authored.shotTakes?.find(set => set.shotId === shot.id)?.takes ?? [];
+    for (const entry of [shot, ...takes.filter(take => take.overrides.length).map(take => readShotTake(shot, take.overrides))]) {
+      const owners = new Map(entry.layers.flatMap(layer => layer.source.kind === 'character'
+        ? [[layer.id, layer.source.characterId] as const] : []));
+      for (const event of entry.timelineEvents) {
+        if (event.type !== 'character-action') continue;
+        const actor = owners.get(event.layerId);
+        if (!actor) continue;
+        const ids = needs.get(actor) ?? new Set<string>();
+        ids.add(event.actionId);
+        needs.set(actor, ids);
+      }
+    }
+  }
+  return project.characters.map(actor => {
+    const required = needs.get(actor.id);
+    if (!required || actor.mode !== 'adaptive-parts') return actor;
+    const candidate = authored.characters.find(row => row.id === actor.id);
+    if (candidate?.mode !== 'adaptive-parts') return actor;
+    const existingActionIds = new Set(actor.actions?.map(action => action.id));
+    const missing = (candidate.actions ?? []).filter(action => required.has(action.id) && !existingActionIds.has(action.id));
+    if (!missing.length) return actor;
+    const newIds = new Set(missing.map(action => action.id));
+    const actionSources = (candidate.universalMotionActionSources ?? []).filter(row => newIds.has(row.generatedActionId));
+    const knownMotions = new Set(actor.universalMotionMappings?.map(row => row.universalMotionId));
+    const newMappings = (candidate.universalMotionMappings ?? []).filter(row => newIds.has(row.generatedActionId) &&
+      !knownMotions.has(row.universalMotionId));
+    return { ...actor, actions: [...actor.actions ?? [], ...missing],
+      ...(actionSources.length ? { universalMotionActionSources: [...actor.universalMotionActionSources ?? [], ...actionSources] } : {}),
+      ...(newMappings.length ? { universalMotionMappings: [...actor.universalMotionMappings ?? [], ...newMappings] } : {}),
+    };
+  });
 }
 
 // This bounded remap applies only to the new, server-built shots and Genesis
@@ -351,7 +393,8 @@ export class GenesisScriptService {
           let next = ProjectSchema.parse({ ...project,
             ...(shotTakes.length || project.shotTakes ? { shotTakes } : {}),
             assets: project.assets.map(asset => newAssets.get(asset.id) ?? asset),
-            characters: [...project.characters, ...newActors.map(actor => remapStagedImageReferences(actor, assetIds))],
+            characters: [...retainGenesisActionDependencies(project, authored, createdShots),
+              ...newActors.map(actor => remapStagedImageReferences(actor, assetIds))],
             shots: savedShots,
             voiceProfiles: [...project.voiceProfiles, ...additions.voiceProfiles],
             ...(update ? { genesisScriptSources: authored.genesisScriptSources?.map(item =>

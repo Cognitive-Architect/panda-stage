@@ -14,6 +14,8 @@ import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, expect, it, vi } from 'vitest';
 import { collectGenesisSceneNeeds, evaluateShotAtTime, ProjectSchema, scanAssetReferences, ShotService, type Project } from '../../src/domain';
+import { saveActionRecipe } from '../../src/domain/actions/action-recipe';
+import { directorPreviewProject } from '../../src/domain/scene/director-intent-report';
 import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExportShotAtTime';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { AssetImportService } from '../../src/main/services/AssetImportService';
@@ -80,6 +82,63 @@ async function harness(fileSystem?: ProjectFileSystemService, keep = false, edit
     capture: () => ({ projectRoot: root, project: editor.getSnapshot()!.project,
       baseRevision: editor.getSnapshot()!.revision, openInstanceId: sessionId }) };
 }
+
+it('commits and reopens new retargeted recipe actions on an existing actor in both director takes', async () => {
+  const { root, editor, projects, scripts, sync, capture } = await harness();
+  const controller = new GenesisActorCreationController(editor);
+  const initial = capture();
+  const seed = scripts.plan({ ...initial, script: '镜头：演员存档\n时长：2s\n出场：张三、李四[整图]' });
+  if (!seed.ok) throw new Error(seed.message);
+  const created = await controller.startScript({ ...initial, token: seed.token, allowPartialConfirm: true },
+    sync, request => scripts.commit(request), '已有演员', () => true);
+  if (!created.ok) throw new Error(created.message);
+  const actor = created.project.characters.find(row => row.name === '张三');
+  if (actor?.mode !== 'adaptive-parts') throw new Error('Missing existing actor');
+  const bone = actor.bones?.find(row => row.name === '躯干');
+  if (!bone) throw new Error('Missing torso');
+  const motionId = randomUUID();
+  const configured = ProjectSchema.parse({ ...created.project, universalMotions: [{
+    id: motionId, name: '正式骨骼递件', category: 'custom', durationMs: 1000,
+    referenceSkeleton: [{ slot: 'torso', parentSlot: null, length: bone.length ?? 20,
+      restLocal: { x: 0, y: 0, rotationDeg: 0 } }],
+    rootMotion: { hasTranslation: true, defaultMode: 'preserve' },
+    channels: [{ slot: 'torso', property: 'transform.offsetY', keys: [
+      { timeMs: 0, value: 0, interpolationToNext: 'linear' }, { timeMs: 1000, value: 10, interpolationToNext: 'linear' },
+    ] }],
+  }] });
+  editor.updateProject(saveActionRecipe(configured, { name: '首次正式递件', steps: [], ensemble: {
+    roles: [{ id: 'sender', label: '演员', kind: 'actor' }, { id: 'receiver', label: '对手', kind: 'actor' }],
+    markers: [{ id: 'hand-off', label: '交接', offsetMs: 0 }],
+    steps: [0, 1000, 2000].map(offsetMs => ({ id: randomUUID(), kind: 'action' as const,
+      slot: 'sender', preferredName: '正式骨骼递件', offsetMs, syncId: 'hand-off', durationMs: 1000 })),
+  } }), '添加正式动作配方');
+  await sync();
+  const input = capture();
+  const plan = scripts.plan({ ...input, script: '镜头：正式应用递件\n时长：4s\n出场：张三、李四\n表演：镜头时间=0ms｜配方｜首次正式递件｜槽=sender:角色1｜槽=receiver:角色2',
+    direction: { styleId: 'restrained', alternateStyleId: 'exaggerated', keepTake: true } });
+  if (!plan.ok) throw new Error(plan.message);
+  expect(plan.plan.performances.find(row => row.property === 'ensemble-recipe')).toMatchObject({ status: 'ready' });
+  const saved = await controller.startScript({ ...input, token: plan.token, allowPartialConfirm: true },
+    sync, request => scripts.commit(request), '保存两版正式递件', () => true);
+  if (!saved.ok) throw new Error(saved.message);
+  const reopened = (await projects.openReadOnly(root)).project;
+  const target = reopened.characters.find(row => row.id === actor.id);
+  if (target?.mode !== 'adaptive-parts') throw new Error('Missing saved actor');
+  const sources = target.universalMotionActionSources?.filter(row => row.universalMotionId === motionId);
+  expect(sources).toHaveLength(1);
+  expect(target.actions?.slice(0, actor.actions?.length)).toEqual(actor.actions);
+  const show = saved.createdShotIds[0]!;
+  expect(reopened.shotTakes?.find(row => row.shotId === show)?.takes).toHaveLength(2);
+  const positions = [reopened, directorPreviewProject(reopened, show, 'alternate')!].map(project => {
+    const shot = project.shots.find(row => row.id === show)!;
+    const events = shot.timelineEvents.filter(row => row.type === 'character-action');
+    expect(events.map(row => row.actionId)).toEqual(Array(3).fill(sources![0]!.generatedActionId));
+    return evaluateShotAtTime(shot, 500, project).layers.find(row => row.id === events[0]!.layerId)
+      ?.characterBonePose?.find(row => row.boneId === bone.id)?.values.offsetY ?? 0;
+  });
+  expect(positions[0]).toBeGreaterThan(0);
+  expect(positions[1]).toBeGreaterThan(positions[0]!);
+});
 
 it('plans from an empty project without writes, then creates two editable shots and one History entry', async () => {
   const keep = Boolean(process.env.GENESIS_SCRIPT_FIXTURE);
