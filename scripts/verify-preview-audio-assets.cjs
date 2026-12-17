@@ -3,7 +3,7 @@
 // PANDA_R06_AUDIO_CASE=long-wav instead exercises two overlapping long WAV
 // sources, bounded native decode, pause/seek, and same-project Shot handoff.
 // Run after `pnpm build`:
-//   electron scripts/verify-r06-preview-audio.cjs
+//   electron scripts/verify-preview-audio-assets.cjs
 /* global document, window, AudioContext, HTMLInputElement */
 'use strict';
 

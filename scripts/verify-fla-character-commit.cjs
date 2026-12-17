@@ -134,7 +134,7 @@ function closeOnce(window) {
 const args = parseArgs(process.argv.slice(2));
 if (args.help) {
   process.stdout.write([
-    'Usage: electron scripts/fla-f1-03-electron-acceptance.cjs [--source <sample-a-copy.fla>] [--output-dir <new-directory>]',
+    'Usage: electron scripts/verify-fla-character-commit.cjs [--source <sample-a-copy.fla>] [--output-dir <new-directory>]',
     'Uses only the previously accepted Sample A source and writes all artifacts under a new D:\\PandaStage-Acceptance directory.',
   ].join('\n') + '\n');
   process.exit(0);

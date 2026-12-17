@@ -158,6 +158,7 @@ The follow-up copies the previous run's saved layout storage and leaves that run
   the project lifecycle integration suite independently covers relocation, identity and recovery.
 - `pnpm verify:docked-shots` exercises the real resource panel, normal/narrow pane, Shot
   commands and saved project. Both verifiers create disposable run folders.
+- `pnpm verify:audio:preview` checks that Preview keeps showing pictures and surfaces a warning if a source is missing.
 - `pnpm verify:preview-long-audio` checks two long WAV assets, bounded native decode,
   pause and cross-shot timing in formal Preview. It does not certify speaker quality or
   pressure limits on the Owner's machine. Gate A, FLA original-sample acceptance and

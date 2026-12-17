@@ -122,7 +122,7 @@ function closeOnce(window) {
 const args = parseArgs(process.argv.slice(2));
 if (args.help) {
   process.stdout.write([
-    'Usage: electron scripts/fla-f1-02-electron-acceptance.cjs [--source <readonly-copy.fla>] [--reference <animate-frame.png>] [--output-dir <new-directory>]',
+    'Usage: electron scripts/verify-fla-part-reassembly.cjs [--source <readonly-copy.fla>] [--reference <animate-frame.png>] [--output-dir <new-directory>]',
     'Defaults use only the previously authorized sample A and its private Animate 2023 frame export.',
   ].join('\n') + '\n');
   process.exit(0);
