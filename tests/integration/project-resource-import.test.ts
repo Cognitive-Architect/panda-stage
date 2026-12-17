@@ -710,8 +710,11 @@ describe('ProjectResourceImportService integration', () => {
     const handmade = ProjectSchema.parse({ ...animated, characters: animated.characters.map(row => row.mode !== 'adaptive-parts' ? row : {
       ...row, parts: row.parts.map(part => part.partId === coatId ? { ...part, visualSource: localCloth } : part),
     }) });
-    const finalized = editShotApproval(handmade, shotId, 'finalize');
+    const bothShots = shotService.create(handmade, { name: '无关镜头', durationMs: 1000 });
+    const unrelatedShot = bothShots.shots.find(row => !handmade.shots.some(earlier => earlier.id === row.id))!;
+    const finalized = editShotApproval(editShotApproval(bothShots, shotId, 'finalize'), unrelatedShot.id, 'finalize');
     await follower.replace(finalized);
+    expect(shotApproval(follower.scope().project, unrelatedShot.id)?.status).toBe('approved');
     expect(shotApproval(follower.scope().project, shotId)?.status).toBe('approved');
     const queueStorage = () => new ExportQueueStore(path.join(dir, 'queue'), {
       encryptStringAsync: async content => Buffer.from(content),
@@ -755,6 +758,7 @@ describe('ProjectResourceImportService integration', () => {
     expect(resolveLayerVisualParts(reopened, shot, layer, 500).parts.find(item => item.partId.endsWith(hatId))?.assetId)
       .toBe(current.parts.find(row => row.partId === hatId)?.assetId);
     expect(shotApproval(reopened, shotId)?.status).toBe('review');
+    expect(shotApproval(reopened, unrelatedShot.id)?.status).toBe('approved');
     expect((await projects.openReadOnly(frozen.doc.projectRoot)).project.characters[0])
       .toMatchObject({ importProvenance: { library: { versionId: issued.version.id, mode: 'frozen' } } });
     expect((await projects.openReadOnly(independent.doc.projectRoot)).project.characters[0])

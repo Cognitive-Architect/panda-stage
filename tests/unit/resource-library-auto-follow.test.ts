@@ -57,15 +57,16 @@ it('does not commit a local conflict or commit into a dirty Project which change
   expect(stale.store.getSnapshot()!.dirty).toBe(true);
 });
 
-it('does not check or save a dirty or finalized project during an open or publish event', async () => {
+it('does not check or save a dirty project, but delegates approved-shot decisions to the formal import', async () => {
   const fixture = setup();
   fixture.store.editProject(project => ({ ...project, name: 'Unrelated edit' }));
   expect(await autoFollowLibrary({ ...fixture, stillOpen: () => true })).toEqual({ updated: 0, uncertain: false });
-  fixture.store.open('/locked', ProjectSchema.parse({ ...fixture.raw, shotFinals: [{ shotId: IDS.shot,
-    shot: 'f'.repeat(64), assets: 'f'.repeat(64), cast: 'f'.repeat(64), dialogue: 'f'.repeat(64), scene: 'f'.repeat(64) }] }));
-  expect(await autoFollowLibrary({ ...fixture, stillOpen: () => true })).toEqual({ updated: 0, uncertain: false });
   expect(fixture.library).not.toHaveBeenCalled();
   expect(fixture.commit).not.toHaveBeenCalled();
+  fixture.store.open('/locked', ProjectSchema.parse({ ...fixture.raw, shotFinals: [{ shotId: IDS.shot,
+    shot: 'f'.repeat(64), assets: 'f'.repeat(64), cast: 'f'.repeat(64), dialogue: 'f'.repeat(64), scene: 'f'.repeat(64) }] }));
+  expect(await autoFollowLibrary({ ...fixture, stillOpen: () => true })).toEqual({ updated: 1, uncertain: false });
+  expect(fixture.commit).toHaveBeenCalledOnce();
 });
 
 it('sends compatible character changes through formal slot sync even when another slot conflicts', async () => {

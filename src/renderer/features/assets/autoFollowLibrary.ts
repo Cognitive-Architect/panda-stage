@@ -31,7 +31,9 @@ export async function autoFollowLibrary({
 }): Promise<{ updated: number; uncertain: boolean }> {
   const result = { updated: 0, uncertain: false };
   const initial = store.getSnapshot(), instance = store.getProjectInstanceId();
-  const canWrite = (snapshot: EditorProjectSnapshot) => !snapshot.dirty && !snapshot.project.shotFinals?.length;
+  // The formal import preserves final-shot structures and signs only the
+  // dependencies of each shot. An unrelated approval is not a project lock.
+  const canWrite = (snapshot: EditorProjectSnapshot) => !snapshot.dirty;
   if (!initial || !canWrite(initial) || instance === null || blockedInstances.get(store) === instance ||
     !followed(initial.project).length || !stillOpen()) return result;
   const catalog = await library({ kind: 'resume' });
