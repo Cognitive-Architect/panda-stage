@@ -236,7 +236,11 @@ it('discovers the real FLA render target, polls its preview and commits only the
         .catch((error: { stdout: string }) => ({ stdout: error.stdout }));
       return JSON.parse(result.stdout);
     };
-    const { data: { jobId } } = await run('fla.inspect.start', { sourcePath: file });
+    const search = await run('library.search', { roots: [dir], extensions: ['fla'] });
+    const expectedSource = search.data.candidates[0].sourceVersion;
+    const card = { root: dir, relativePath: path.basename(file), expectedSource };
+    const selected = await run('library.preview', { mode: 'select', candidates: [card] });
+    const { data: { jobId } } = await run('fla.inspect.start', selected.data.results[0].nextCommand.params);
     const done = await vi.waitFor(async () => {
       const status = await run('fla.inspect.status', { jobId });
       expect(status).toMatchObject({ ok: true, data: { status: 'completed' } });
@@ -313,6 +317,17 @@ it('discovers the real FLA render target, polls its preview and commits only the
       expect(status).toMatchObject({ ok: true, data: { status: 'completed', capability: 'EDITABLE_PARTS_READY' } });
       return status.data;
     });
+    const verified = await run('library.preview', { candidates: [{ ...card, flaJobId: jobId }] });
+    expect(verified).toMatchObject({ ok: true, data: { results: [{
+      status: 'ready', flaSummary: { selectedContentVerified: false,
+        partTarget: { renderTargetId: scene.target.renderTargetId, selectedFrameIndex: 0 } },
+      capability: { flaContents: 'supported', image: 'unsupported', audio: 'unverified',
+        editableParts: 'supported', independentRig: 'unverified', motionAndAssembly: 'unverified', directImport: 'supported' },
+    }] } });
+    await writeFile(path.join(dir, '另选档.fla'), source);
+    expect(await run('library.preview', { candidates: [{ root: dir, relativePath: '另选档.fla', flaJobId: jobId }] }))
+      .toMatchObject({ ok: true, data: { results: [{ status: 'unavailable', reason: 'FLA_INSPECTION_REQUIRED',
+        capability: { flaContents: 'unverified', editableParts: 'unverified' } }] } });
     const create = new FlaCharacterCreateService({ projectService: projects, partPreviewService: parts,
       getCurrentProjectSnapshot: () => ({ ...store.getSnapshot()!, openInstanceId: store.getProjectInstanceId() }) });
     const api = { createCharacterFromParts: async (value: Parameters<FlaCharacterCreateService['commit']>[0]) =>

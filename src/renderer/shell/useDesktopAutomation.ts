@@ -85,7 +85,19 @@ export function useDesktopAutomation(state: EditorState): void {
           continue;
         }
         const name = request.command.name;
-        const asynchronous = request.command.name === 'asset.import' && syncAssetImport
+        // Main freezes the committed revision for observeAfter. Publish the editor
+        // snapshot before replying, without turning a sync failure into a failed edit.
+        const asynchronous = request.command.name === 'rehearsal' && request.command.action.kind === 'confirm'
+            && request.command.action.observeAfter && syncAssetImport
+          ? (async () => {
+              const result = executeDesktopAutomationEdit(request, latest.current.previewDraft);
+              const snapshot = editorProjectStore.getSnapshot();
+              if (result.ok && result.data.status === 'confirmed' && snapshot && snapshot.revision === result.data.revision) {
+                try { await syncAssetImport(snapshot); } catch { /* Main still verifies the revision before capture. */ }
+              }
+              return result;
+            })()
+          : request.command.name === 'asset.import' && syncAssetImport
           ? executeDesktopAssetImport(request, request.command, bridge!, syncAssetImport, canCommit)
           : request.command.name === 'graphic.native.trace.plan' || request.command.name === 'graphic.native.trace.apply'
           ? runDesktopNativeBitmapTrace(request, request.command, window.pandaStage.assets, canCommit)

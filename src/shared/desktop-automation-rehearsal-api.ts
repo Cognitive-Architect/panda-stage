@@ -74,9 +74,19 @@ const scope = { session: z.strictObject({ sessionId: z.uuid(), projectId: z.uuid
 const ObserveRehearsalActionSchema = z.strictObject({
   kind: z.literal('observe'), setId: z.uuid(), shotId: z.uuid(), jobId: z.uuid(), expectedRevision: z.int().nonnegative(),
   candidateIds: z.array(z.uuid()).min(1).max(5).refine(ids => new Set(ids).size === ids.length),
-  samples: ObservationSamplesSchema, output: ObservationOutputSchema.optional(), region: ExportObservationRegionSchema.optional(),
+  samples: ObservationSamplesSchema.optional(),
+  perCandidateSamples: z.array(z.strictObject({
+    candidateId: z.uuid(), samples: ObservationSamplesSchema,
+    beatLabels: z.array(z.string().trim().min(1).max(64)).max(MAX_OBSERVATION_SAMPLES).optional(),
+  })).min(1).max(5).optional(),
+  delivery: z.enum(['png', 'geometry']).optional(), includeContactSheet: z.boolean().optional(),
+  layerIds: z.array(z.uuid()).min(1).max(24).optional(), includeTrajectory: z.boolean().optional(),
+  output: ObservationOutputSchema.optional(), region: ExportObservationRegionSchema.optional(),
   cameraMode: z.enum(['static', 'speaker-focus']).optional(),
-});
+}).refine(({ candidateIds, samples, perCandidateSamples: per }) =>
+  per ? !samples && per.length === candidateIds.length && candidateIds.every(id => per.some(row => row.candidateId === id)) : !!samples,
+'Choose common samples or one sample plan for each candidate.')
+  .refine(a => a.delivery !== 'geometry' || !(a.includeContactSheet || a.region || a.output), 'Geometry has no image output.');
 export type ObserveRehearsalAction = z.infer<typeof ObserveRehearsalActionSchema>;
 
 /** Renderer-to-Main only; never included in a socket job receipt. */
@@ -104,7 +114,13 @@ export function makeDesktopRehearsalSchema<T extends z.ZodType>(operation: T) {
     z.strictObject({ kind: z.literal('preview'), setId: z.uuid(), candidateId: z.uuid(), shotId: z.uuid() }),
     z.strictObject({ kind: z.literal('confirm'), setId: z.uuid(), candidateId: z.uuid(), expectedRevision: z.number().int().nonnegative(),
       directorNote: z.string().trim().min(1).max(160).optional(),
-      authorizeSharedImpact: z.boolean().optional() }),
+      authorizeSharedImpact: z.boolean().optional(),
+      observeAfter: z.strictObject({
+        shotId: z.uuid(), jobId: z.uuid(), samples: ObservationSamplesSchema,
+        output: ObservationOutputSchema.optional(), region: ExportObservationRegionSchema.optional(),
+        cameraMode: z.enum(['static', 'speaker-focus']).optional(), compareToJobId: z.uuid().optional(),
+        delivery: z.enum(['png', 'geometry']).optional(),
+      }).optional() }),
     z.strictObject({ kind: z.literal('extract-motion'), setId: z.uuid(), candidateId: z.uuid(),
       expectedRevision: z.number().int().nonnegative(), shotId: z.uuid(), layerId: z.uuid(),
       title: z.string().trim().min(1).max(120), startMs: z.number().int().nonnegative(), endMs: z.number().int().positive() }),

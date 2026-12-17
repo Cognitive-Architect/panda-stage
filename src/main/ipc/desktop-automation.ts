@@ -1192,7 +1192,7 @@ export async function startDesktopAutomation(options: {
         const timeout = setTimeout(cancel, DESKTOP_AUTOMATION_TIMEOUT_MS);
         socket.once('close', cancel);
         const result = command.name === 'library.search' ? searchDesktopLibrary(command, controller.signal, libraryDirectoryIndex)
-          : previewDesktopLibrary(command, options.thumbnailGenerator, controller.signal, options.libraryAudioProbe);
+          : previewDesktopLibrary(command, options.thumbnailGenerator, controller.signal, options.libraryAudioProbe, options.flaInspection);
         void result.then(value => {
           if (!socket.destroyed) reply(value);
         }, () => {
@@ -1960,7 +1960,9 @@ export async function startDesktopAutomation(options: {
         });
         return;
       }
-      if (command.name === 'rehearsal' && command.action.kind === 'confirm' && command.action.directorNote) {
+      if (command.name === 'rehearsal' && command.action.kind === 'confirm' &&
+          (command.action.directorNote || command.action.observeAfter)) {
+        const { directorNote, observeAfter } = command.action;
         if (command.session.sessionId !== sessionId) {
           reply(failure('STALE_SESSION', 'The requested desktop session is no longer active.'));
           return;
@@ -1972,7 +1974,20 @@ export async function startDesktopAutomation(options: {
           dispatch(readyWindow, command, DESKTOP_AUTOMATION_TIMEOUT_MS, async result => {
             if (!result.ok) return result;
             const { directorReceipt, ...data } = result.data;
-            if (data.status !== 'confirmed' || !data.changed) return { ok: true, data };
+            if (data.status !== 'confirmed') return { ok: true, data };
+            // The edit is already committed. Neither observation nor receipt storage may trigger a replay.
+            if (observeAfter && typeof data.revision === 'number') {
+              try {
+                const job = options.exportJobs?.has(observeAfter.jobId) ? undefined :
+                  options.frameObservation?.request({ ...observeAfter, name: 'observe.frames',
+                    session: command.session, expectedRevision: data.revision }, scope.root);
+                data.observation = job?.ok ? job.data : { status: 'unavailable', jobId: observeAfter.jobId,
+                  message: job?.message ?? 'Frame observation is unavailable or the job ID is in use.' };
+              } catch {
+                data.observation = { status: 'unavailable', jobId: observeAfter.jobId };
+              }
+            }
+            if (!directorNote || !data.changed) return { ok: true, data };
             const verified = DirectorReceiptSchema.safeParse(directorReceipt);
             if (verified.success) {
               try {

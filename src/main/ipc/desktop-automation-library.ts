@@ -8,11 +8,15 @@ import { HashService } from '../services/HashService';
 import { matchesSelectedSource, selectedSourceVersion, withSelectedSourceDigest } from '../services/selected-source-version';
 import type { ThumbnailGenerator } from '../services/ThumbnailService';
 import { createDesktopLibraryDirectoryIndex, identifyLibrarySource, isLibraryDescendant } from './desktop-automation-library-index';
+import type { FlaCastingEvidence } from './desktop-automation-fla';
 
 type Search = Extract<DesktopLibraryCommand, { name: 'library.search' }>;
 type LibraryPreview = Extract<DesktopLibraryCommand, { name: 'library.preview' }>;
 type Preview = LibraryPreview & { mode?: 'preview' | 'select';
-  candidates: Array<LibraryPreview['candidates'][number] & { expectedSource?: string }> };
+  candidates: Array<LibraryPreview['candidates'][number] & { expectedSource?: string; flaJobId?: string }> };
+type FlaInspectionLookup = {
+  castingEvidence(jobId: string, sourcePath: string, sourceVersion: string): FlaCastingEvidence | null;
+};
 type Diagnostic = { root: string; relativePath?: string; code: 'ROOT_UNAVAILABLE' | 'ENTRY_UNAVAILABLE' };
 const fold = (value: string) => value.normalize('NFC').toLowerCase();
 const inMemoryDirectoryIndex = createDesktopLibraryDirectoryIndex();
@@ -140,7 +144,7 @@ export async function searchDesktopLibrary(
 }
 
 export async function previewDesktopLibrary(command: Preview, generator: ThumbnailGenerator | undefined,
-  signal: AbortSignal, audioProbe?: AudioMetadataProbe): Promise<DesktopAutomationResult> {
+  signal: AbortSignal, audioProbe?: AudioMetadataProbe, flaInspection?: FlaInspectionLookup): Promise<DesktopAutomationResult> {
   const inspection = new MediaInspectionService();
   const hashes = new HashService();
   const results = [];
@@ -190,8 +194,34 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
         };
         if (kind === 'fla') {
           await assertSameSource();
-          results.push({ ...candidate, sourceVersion, status: command.mode === 'select' ? 'selected' : 'unavailable',
-            reason: 'FLA_INSPECTION_REQUIRED', capability: { flaContents: 'unverified' }, nextCommand });
+          const inspected = candidate.flaJobId ? flaInspection?.castingEvidence(candidate.flaJobId, source, selectedVersion) : null;
+          const presence = (count: number | null | undefined) => count == null ? 'unverified'
+            : count > 0 ? 'supported' : 'unsupported';
+          const inspectedSummary = inspected ? {
+            flaJobId: candidate.flaJobId, ...inspected,
+            evidenceScope: 'retained-inspection',
+            selectedContentVerified: command.mode === 'select',
+          } : undefined;
+          const capability = {
+            image: presence(inspected?.bitmapCount),
+            audio: presence(inspected?.soundCount),
+            flaContents: inspected ? 'supported' : 'unverified',
+            symbolContents: presence(inspected?.symbolCount),
+            editableParts: inspected?.editableParts ?? 'unverified',
+            authoredTweens: inspected?.authoredTweens ?? 'unverified',
+            renderedFrameSequence: inspected?.renderedFrameSequence ?? 'unverified',
+            // A valid part plan proves assembly of visual units, not bones or
+            // preservation of a target's motion. Never infer either from counts.
+            independentRig: 'unverified',
+            motionAndAssembly: 'unverified',
+            directImport: inspected?.editableParts === 'supported' ? 'supported' : 'unverified',
+          };
+          results.push({
+            ...candidate, sourceVersion,
+            status: command.mode === 'select' ? 'selected' : inspectedSummary ? 'ready' : 'unavailable',
+            ...(inspectedSummary ? { flaSummary: inspectedSummary } : { reason: 'FLA_INSPECTION_REQUIRED' }),
+            capability, nextCommand,
+          });
           continue;
         }
         if (!mime) throw new Error('Missing media kind.');
@@ -230,7 +260,9 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
           await assertSameSource();
           results.push({ ...candidate, sourceVersion, status: audioBase64 ? 'ready' : 'metadata-only', mimeType: mime,
             durationMs, audioBase64, ...(audioBase64 ? {} : { reason: 'AUDIO_PREVIEW_SIZE_LIMIT' }),
-            capability: { mediaSignature: 'verified', projectCompatibility: 'unverified' } });
+            capability: { image: 'unsupported', audio: 'supported', flaContents: 'unsupported',
+              independentRig: 'unsupported', motionAndAssembly: 'unsupported', directImport: 'supported',
+              mediaSignature: 'verified', projectCompatibility: 'unverified' }, nextCommand });
           continue;
         }
         if (!width || !height || width * height > MAX_IMAGE_PIXELS) {
@@ -247,8 +279,9 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
         const png = await readFile(output);
         await assertSameSource();
         results.push({ ...candidate, sourceVersion, status: 'ready', width, height, mimeType: 'image/png',
-          pngBase64: png.toString('base64'), capability: { image: 'supported', independentRig: 'unsupported',
-            motionAndAssembly: 'unverified' } });
+          pngBase64: png.toString('base64'), capability: { image: 'supported', audio: 'unsupported',
+            flaContents: 'unsupported', independentRig: 'unsupported', motionAndAssembly: 'unverified',
+            directImport: 'supported' }, nextCommand });
       } catch {
         signal.throwIfAborted();
         results.push({ ...candidate, status: 'unavailable', reason: 'SOURCE_OR_PREVIEW_UNAVAILABLE' });

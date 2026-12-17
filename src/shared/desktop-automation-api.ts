@@ -1372,6 +1372,7 @@ export const DesktopLibraryCommandSchema = z.discriminatedUnion('name', [
     })).min(1).max(16).optional(),
   }),
   z.strictObject({ name: z.literal('library.preview'), mode: z.enum(['preview', 'select']).optional(), candidates: z.array(z.strictObject({
+    flaJobId: z.uuid().optional(),
     root: ProjectPathSchema, relativePath: z.string().min(1).max(32_767), expectedSource: z.string().min(1).max(256).optional(),
   })).min(1).max(6) }),
 ]);
