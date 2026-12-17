@@ -1,3 +1,4 @@
+const { verificationRunRoot } = require('./lib/verification-run-root.cjs');
 const { app, ipcMain } = require('electron');
 const { mkdirSync, readFileSync, writeFileSync } = require('node:fs');
 const path = require('node:path');
@@ -8,7 +9,7 @@ const { IPC_CHANNELS } = require('../dist-electron/shared/ipc/channels.js');
 const { migrateProject } = require('../dist-electron/domain/migrations/index.js');
 
 // Isolated actual Windows Electron renderer / sandboxed Preload, not human acceptance.
-const root = 'D:\\PandaStage-Acceptance\\issue658-inline-audio-controls';
+const root = verificationRunRoot(process.env.PANDA_STAGE_ISSUE658_ROOT, 'issue658-inline-audio-controls');
 mkdirSync(root, { recursive: true });
 app.setPath('userData', path.join(root, 'user-data'));
 process.env.VITE_DEV_SERVER_URL = '';
@@ -60,11 +61,11 @@ async function click(selector) { await js(`document.querySelector(${JSON.stringi
 async function state() {
   return js(`(() => {
     const q = s => document.querySelector(s), r = el => el.getBoundingClientRect().toJSON();
-    const media = q('.timeline-media-lanes');
+    const media = q('[data-testid="timeline-ruler-scroll"]');
     return { revision: Number(q('[data-testid="project-canvas-stage"]').dataset.projectRevision),
       undo: Number(q('[data-testid="history-controls"]').dataset.undoCount),
-      order: [...q('[data-testid="timeline-lanes"]').querySelectorAll('.timeline-lane')].map(el => el.dataset.trackKind ?? 'position'),
-      bottom: r(q('[data-testid="bottom-workspace"]')), canvas: r(q('[data-testid="project-canvas-viewport"]')),
+      order: [...q('[data-testid="timeline-lanes"]').querySelectorAll('[data-track-kind], [data-testid="position-lane"], .character-motion-lane')].map(el => el.dataset.trackKind ?? 'position'),
+      bottom: r(q('[data-workbench-panel="timeline"]')), canvas: r(q('[data-testid="project-canvas-viewport"]')),
       scrollHeight: media.scrollHeight, clientHeight: media.clientHeight, overflow: getComputedStyle(media).overflowY,
       selected: q('[data-testid="standalone-audio-clip"][data-selected="true"]')?.dataset.audioClipId,
       rulers: document.querySelectorAll('[data-testid="timeline-ruler"]').length,
@@ -104,31 +105,78 @@ async function commitVolume() {
   await pause(180);
 }
 async function drop(role, time) {
-  await js(`(() => {
+  const expected = await js(`(() => {
     const content = document.querySelector('[data-testid="timeline-${role}-track"] .timeline-lane-content');
     const rect = content.getBoundingClientRect();
+    const pixelsPerMs = Number(document.querySelector('[data-testid="timeline-ruler-scroll"]').dataset.pixelsPerMs);
+    if (!(pixelsPerMs > 0)) throw new Error('Timeline scale is not ready.');
     const transfer = new DataTransfer(); transfer.setData('application/x-panda-stage-asset', ${JSON.stringify(JSON.stringify({ version: 2, type: 'audio', assetId: audioAsset.id }))});
-    content.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: transfer, clientX: rect.left + ${time} * rect.width / ${shot.durationMs} }));
+    const clientX = Math.round(rect.left + ${time} * pixelsPerMs);
+    // Quantize the test's pointer just as a native mouse does. Alt disables
+    // nearby clip snapping so this assertion measures the shared time scale.
+    content.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: transfer, clientX, altKey: true }));
+    return Math.round((clientX - rect.left) / pixelsPerMs);
   })()`);
   await pause(180);
+  return expected;
 }
 async function point(selector) {
   return js(`(() => {
-    const el = document.querySelector(${JSON.stringify(selector)}); el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-    const r = el.getBoundingClientRect(); return { x: Math.round(r.left+r.width/2), y: Math.round(r.top+r.height/2) };
+    const el = document.querySelector(${JSON.stringify(selector)});
+    const scroll = el?.closest('[data-testid="timeline-ruler-scroll"]');
+    if (!scroll) throw new Error('Clip gesture target or Timeline viewport missing.');
+    const before = el.getBoundingClientRect(), viewport = scroll.getBoundingClientRect();
+    scroll.scrollTop += before.top + before.height / 2 - (viewport.top + viewport.height * 0.7);
+    const r = el.getBoundingClientRect();
+    const x = Math.round(r.left + r.width / 2);
+    const y = Math.round(r.top + r.height / 2);
+    const hit = document.elementFromPoint(x, y);
+    if (!el.contains(hit)) throw new Error('Clip gesture target is obscured: ' + JSON.stringify({
+      x, y, hit: hit?.getAttribute('data-testid'), target: el.getAttribute('data-testid'),
+    }));
+    return { x, y };
   })()`);
 }
 async function gesture(selector, dx, end = 'mouseUp') {
   const start = await point(selector);
-  win.webContents.sendInputEvent({ type: 'mouseMove', ...start }); await pause(50);
-  win.webContents.sendInputEvent({ type: 'mouseDown', ...start, button: 'left', clickCount: 1 });
-  await pause(50);
-  win.webContents.sendInputEvent({ type: 'mouseMove', x: start.x + dx, y: start.y }); await pause(80);
-  const draft = await state();
-  if (end === 'escape') { win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' }); await pause(50); }
-  win.webContents.sendInputEvent({ type: 'mouseUp', x: start.x + dx, y: start.y, button: 'left', clickCount: 1 });
-  await pause(140);
-  return draft;
+  await js(`(() => {
+    window.__audioGestureTrace?.controller.abort();
+    const controller = new AbortController();
+    const events = [];
+    window.__audioGestureTrace = { controller, events };
+    for (const type of ['pointerdown','pointermove','gotpointercapture','lostpointercapture','pointercancel','pointerup']) {
+      document.addEventListener(type, e => {
+        events.push({ type, buttons: e.buttons, pointerId: e.pointerId, x: e.clientX,
+          target: e.target?.closest?.('[data-testid]')?.getAttribute('data-testid') });
+      }, { capture: true, signal: controller.signal });
+    }
+  })()`);
+  const input = win.webContents.debugger;
+  const attachedHere = !input.isAttached();
+  if (attachedHere) input.attach('1.3');
+  const send = (type, x, buttons) => input.sendCommand('Input.dispatchMouseEvent', {
+    type, x, y: start.y, button: type === 'mouseMoved' ? 'none' : 'left', buttons,
+    ...(type === 'mouseMoved' ? {} : { clickCount: 1 }),
+  });
+  try {
+    await send('mouseMoved', start.x, 0);
+    await send('mousePressed', start.x, 1);
+    for (let step = 1; step <= 5; step += 1) {
+      await send('mouseMoved', start.x + dx * step / 5, 1);
+      await pause(35);
+    }
+    const draft = await state();
+    if (end === 'escape') {
+      win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
+      win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' });
+      await pause(50);
+    }
+    await send('mouseReleased', start.x + dx, 0);
+    await pause(140);
+    return draft;
+  } finally {
+    if (attachedHere && input.isAttached()) input.detach();
+  }
 }
 async function run() {
   await app.whenReady();
@@ -146,23 +194,26 @@ async function run() {
     win.webContents.sendInputEvent({ type: 'mouseMove', ...layerPoint });
     win.webContents.sendInputEvent({ type: 'mouseDown', ...layerPoint, button: 'left', clickCount: 1 });
     win.webContents.sendInputEvent({ type: 'mouseUp', ...layerPoint, button: 'left', clickCount: 1 });
-    await wait(`document.querySelector('[data-testid="position-lane"]')`);
+    await wait(`document.querySelector('[data-testid="position-lane"], .character-motion-lane')`);
     result.states.position = await state();
     assert(result.states.position.order.join(',') === 'position,subtitle,audio,sfx,bgm', 'Incorrect Position lane order');
     await capture('position-media-stack');
     await drop('audio', 1000);
     assert((await state()).revision === 0, 'Dialogue lane accepted generic audio drop');
-    await drop('sfx', 1000);
+    const expectedSfxStart = await drop('sfx', 1000);
     result.states.sfx = await state();
     result.states.sfxToolbar = await toolbarState();
     assert(result.states.sfxToolbar.inline && result.states.sfxToolbar.identity.startsWith('音效 · '), 'SFX identity / controls not inside Timeline Header');
     assert(result.states.sfx.revision === 1 && result.states.sfx.undo === 1 && result.states.sfx.selected, 'Drop did not select / commit once');
     let clip = authored.shots[0].audioClips.find(candidate => candidate.role === 'sfx');
-    assert(Math.abs(clip.startMs - 1000) <= 1, 'Drop time disagrees with existing Timeline geometry');
+    assert(clip.startMs === expectedSfxStart, 'Drop time disagrees with the quantized Timeline pointer');
     const selected = '[data-testid="standalone-audio-clip"][data-selected="true"]';
     const movedDraft = await gesture(selected, 60);
     assert(movedDraft.revision === 1 && movedDraft.undo === 1, 'Pointer draft created Project/History writes');
-    assert((await state()).revision === 2 && (await state()).undo === 2, 'Move did not commit once');
+    result.states.moveDraft = movedDraft;
+    result.states.moved = await state();
+    assert(result.states.moved.revision === 2 && result.states.moved.undo === 2,
+      'Move did not commit once: ' + JSON.stringify(await js('window.__audioGestureTrace.events')));
     const beforeCancel = JSON.stringify(authored);
     await gesture(selected, -30, 'escape');
     assert(JSON.stringify(authored) === beforeCancel && (await state()).revision === 2, 'Escape did not discard draft');
@@ -217,9 +268,17 @@ async function run() {
     assert(bar.controls.top >= initial.canvas.bottom && bar.controls.bottom <= bar.ruler.top, 'Audio controls overlap Canvas or ruler');
     assert(authored.shots[0].audioClips.some(candidate => candidate.role === 'bgm'), 'BGM drop missing');
     assert(result.states.bgm.bottom.height === initial.bottom.height && result.states.bgm.canvas.height === initial.canvas.height, 'New lanes / controls grew Timeline budget');
-    await js(`document.querySelector('.timeline-media-lanes').scrollTop = 999`); await pause(100); await capture('bgm-vertical-access');
+    await js(`document.querySelector('[data-testid="timeline-ruler-scroll"]').scrollTop = 999`); await pause(100); await capture('bgm-vertical-access');
     await capture('selected-bgm-inline-header');
-    const access = await js(`(() => { const q = s => document.querySelector(s), m = q('.timeline-media-lanes').getBoundingClientRect(), b = q('[data-testid="timeline-bgm-track"]').getBoundingClientRect(); return b.bottom <= m.bottom+1 && b.top >= m.top; })()`);
+    const access = await js(`(() => { const q = s => document.querySelector(s), viewport = q('[data-testid="timeline-ruler-scroll"]');
+      const lane = q('[data-testid="timeline-bgm-track"]');
+      const m = viewport.getBoundingClientRect(), b = lane.getBoundingClientRect();
+      const ruler = q('[data-testid="timeline-ruler"]').getBoundingClientRect();
+      const visibleTop = Math.max(m.top, ruler.bottom, b.top);
+      const visibleBottom = Math.min(m.top + viewport.clientHeight, b.bottom);
+      const y = (visibleTop + visibleBottom) / 2;
+      const hit = document.elementFromPoint(m.left + Math.min(12, viewport.clientWidth / 2), y);
+      return b.bottom <= m.bottom + 1 && b.top >= m.top - 1 && visibleBottom > visibleTop && lane.contains(hit); })()`);
     assert(access, 'BGM lane is not vertically reachable');
     await click('[data-testid="timeline-zoom-in"]');
     await js(`(() => { const s = document.querySelector('[data-testid="timeline-ruler-scroll"]'); s.scrollLeft = 300; s.dispatchEvent(new Event('scroll', { bubbles: true })); })()`); await pause(180);
