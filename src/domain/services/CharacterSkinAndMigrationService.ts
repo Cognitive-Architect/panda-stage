@@ -1103,6 +1103,7 @@ export function replaceCharacterDefinitionInPlace(
   const generatedActions: LayeredCharacterAction[] = [];
   const generatedMappings: CharacterUniversalMotionMapping[] = [];
   const generatedByAction = new Map<string, string>();
+  const boneMasksByAction = new Map<string, Map<string, string[]>>();
   const nextPreferredMappings = new Map<string, CharacterUniversalMotionMapping>();
   const mixedActions = new Map<string, { slots: readonly string[]; canBake: boolean; baked: boolean }>();
   const resolveActionId = (srcActionId: string): string | null => {
@@ -1141,6 +1142,17 @@ export function replaceCharacterDefinitionInPlace(
       const tracks = mixedActions.get(srcActionId)?.baked ? plan.boneTracks : plan.boneTracks.filter(track =>
         !plan.translationBakeChannels.some(channel => channel.boneId === track.boneId && channel.property === track.property));
       if (!tracks.length) return null;
+      // Masks are authored against this source action's output bones. Resolve
+      // each through the same slot mapping as its regenerated destination.
+      const maskBones = new Map<string, string[]>();
+      for (const rule of sourceMotion.rules) {
+        if (!rule.targetBoneId) continue;
+        const targets = maskBones.get(rule.targetBoneId) ?? [];
+        const bone = plan.rules.find(item => item.sourceSlot === rule.sourceSlot)?.targetBoneId;
+        if (bone && !targets.includes(bone)) targets.push(bone);
+        maskBones.set(rule.targetBoneId, targets);
+      }
+      boneMasksByAction.set(srcActionId, maskBones);
       const matchingMapping = [...targetChar.universalMotionActionSources ?? [], ...targetChar.universalMotionMappings ?? [],
         ...generatedMappings].find(item => item.universalMotionId === sourceMotion.universalMotionId &&
           item.rootMotionMode === plan.rootMotionMode && item.allowExaggeration === sourceMotion.allowExaggeration &&
@@ -1206,8 +1218,10 @@ export function replaceCharacterDefinitionInPlace(
       const mapped = resolveActionId(ev.actionId);
       const mixed = mixedActions.get(ev.actionId);
       if (mixed) mixedAxisSegments.push({ kind: 'action', actionId: ev.actionId, startMs: ev.startMs, endMs: ev.endMs, ...mixed });
+      const maskBones = boneMasksByAction.get(ev.actionId);
       if (mapped) nextEvents.push({ ...ev, actionId: mapped, ...(ev.mask ? { mask: { ...ev.mask,
-        ...(ev.mask.boneIds ? { boneIds: ev.mask.boneIds.flatMap(id => boneMap[id] ? [boneMap[id]!] : []) } : {}),
+        ...(ev.mask.boneIds ? { boneIds: [...new Set(ev.mask.boneIds.flatMap(id =>
+          maskBones?.get(id) ?? (boneMap[id] ? [boneMap[id]!] : [])))] } : {}),
         ...(ev.mask.partIds ? { partIds: ev.mask.partIds.flatMap(id => partMap[id] ? [partMap[id]!] : []) } : {}),
       } } : {}) });
       else parkedActionAndAttachEvents.push(ev);

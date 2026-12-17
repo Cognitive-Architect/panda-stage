@@ -139,6 +139,31 @@ function copyForA(rig: InstanceRig, project = rig.project) {
 }
 
 describe('instance-scoped editable action copy (#1449)', () => {
+  it('routes a released private action back to the ordinary clip and rejects stale explicit source edits', () => {
+    const rig = instanceRig();
+    const staged = (mode: 'hold' | 'release') => copyForA(rig, ProjectSchema.parse({
+      ...rig.project, shots: rig.project.shots.map(shot => ({ ...shot, timelineEvents: shot.timelineEvents.map(event =>
+        event.id === EVENT_A ? { ...event, endMs: 1500, sourceStartMs: 0, sourceEndMs: 1000, sourceEndBehavior: mode } : event) })),
+    })).project;
+    const release = staged('release');
+    const input = { shotId: IDS.shot, layerId: rig.layerA, partId: rig.armId, timeMs: 1250, autoKey: true };
+    const service = new CharacterMotionService();
+    const untouched = layeredActions(release, rig.characterId).find(row => row.id === COPY_ID);
+    expect(resolveCharacterActionInstanceEditForInput(release, input)).toBeUndefined();
+    const applied = service.apply(release, input, { 'transform.rotationDeg': 90 });
+    expect(layeredActions(applied, rig.characterId).find(row => row.id === COPY_ID)).toEqual(untouched);
+    expect(applied.shots[0]?.layers.find(layer => layer.id === rig.layerA)?.shotMotion?.tracks)
+      .toContainEqual(expect.objectContaining({ property: 'transform.rotationDeg', keys: expect.arrayContaining([
+        expect.objectContaining({ timeMs: 1250, value: 90 }),
+      ]) }));
+    expect(() => service.apply(release, { ...input, actionEdit: { eventId: EVENT_A, actionId: COPY_ID, localTimeMs: 1000 } },
+      { 'transform.rotationDeg': 90 })).toThrow(/编辑目标已失效/);
+    const hold = staged('hold');
+    expect(resolveCharacterActionInstanceEditForInput(hold, input)).toMatchObject({ actionId: COPY_ID, holding: true });
+    expect(layeredActions(service.apply(hold, input, { 'transform.rotationDeg': 90 }), rig.characterId)
+      .find(row => row.id === COPY_ID)?.tracks[0]?.keys.at(-1)).toMatchObject({ timeMs: 1000, value: 90 });
+  });
+
   it('rebinds private segments when saving and instantiating a named template', () => {
     const rig = instanceRig();
     const original = copyForA(rig).project;

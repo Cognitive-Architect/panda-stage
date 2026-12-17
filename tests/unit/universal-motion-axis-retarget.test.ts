@@ -183,7 +183,10 @@ describe('Expansion #1777 axis retargeting', () => {
     const both = applyUniversalMotionRetarget(first, motionId, { shotId, layerId, startMs: 1000, endMs: 2000, weight: 0.6,
       rules: [{ sourceSlot: 'torso', targetBoneId: torso, mirror: false, amplitudeScale: 0.5, translationScale: 1,
         translationScaleMode: 'auto-proportion' }] }).project;
-    const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(both)));
+    const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify({ ...both, shots: both.shots.map(shot => ({
+      ...shot, timelineEvents: shot.timelineEvents.map(event => event.type === 'character-action' && event.layerId === layerId
+        ? { ...event, mask: { boneIds: [torso] } } : event),
+    })) })));
     const result = replaceCharacterDefinitionInPlace(reopened, { shotId, layerId, targetCharacterId: targetId }).project;
     const placed = result.shots[0]!.timelineEvents.filter(row => row.type === 'character-action');
     expect(placed.map(event => [event.startMs, event.endMs, event.weight])).toEqual([[0, 1000, 0.8], [1000, 2000, 0.6]]);
@@ -196,6 +199,17 @@ describe('Expansion #1777 axis retargeting', () => {
       return y && evaluateAnimationTrackAtTime(y, 500);
     });
     expect(finalTrackValues).toEqual([5, 2.5]);
+    const mappedBone = poolSize ? manualBone : boneIds.get(torso);
+    expect(placed.map(event => event.mask?.boneIds)).toEqual([[mappedBone], [mappedBone]]);
+    const savedMasked = ProjectSchema.parse(JSON.parse(JSON.stringify(result)));
+    for (const [index, timeMs] of [500, 1500].entries()) {
+      const active = evaluateShotAtTime(savedMasked.shots[0]!, timeMs, savedMasked, { observeActionMix: true })
+        .layers.find(layer => layer.id === layerId)!;
+      expect(active.layeredCharacterAction?.channelMix).toContainEqual(expect.objectContaining({
+        target: expect.objectContaining({ kind: 'character-bone', boneId: mappedBone }), property: 'transform.offsetY',
+        contributors: [expect.objectContaining({ eventId: placed[index]!.id })],
+      }));
+    }
     expect(actor.universalMotionActionSources).toHaveLength(2);
     if (poolSize) {
       expect(actor.actions).toHaveLength(64);

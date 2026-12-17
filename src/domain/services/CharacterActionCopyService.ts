@@ -365,15 +365,18 @@ export function resolveCharacterActionInstanceEditForInput(
   );
   if (character?.mode !== 'adaptive-parts') return undefined;
   const wantedEventId = input.actionEdit?.eventId ?? input.eventId;
-  const event = shot.timelineEvents.find(
-    (candidate): candidate is CharacterActionEvent =>
-      candidate.type === 'character-action' &&
-      candidate.layerId === layer.id &&
-      (wantedEventId === undefined || candidate.id === wantedEventId) &&
-      (wantedEventId !== undefined || input.actionEdit?.actionId === undefined || candidate.actionId === input.actionEdit.actionId) &&
-      candidate.startMs <= input.timeMs &&
-      input.timeMs < candidate.endMs,
-  );
+  const event = shot.timelineEvents.find((candidate): candidate is CharacterActionEvent => {
+    if (candidate.type !== 'character-action' || candidate.layerId !== layer.id ||
+      (wantedEventId !== undefined && candidate.id !== wantedEventId) ||
+      (wantedEventId === undefined && input.actionEdit?.actionId !== undefined && candidate.actionId !== input.actionEdit.actionId) ||
+      input.timeMs < candidate.startMs || input.timeMs >= candidate.endMs) return false;
+    const candidateAction = character.actions?.find(action => action.id === candidate.actionId);
+    // A released source no longer owns this Shot time. An automatic edit can
+    // use another live segment or the ordinary clip, but an explicit stale
+    // source edit must fail instead of falling through to a different target.
+    return isCharacterActionInstanceCopyForLayer(candidateAction, layer.id) &&
+      !resolveCharacterActionSourceSample(candidate, candidateAction, input.timeMs)?.released;
+  });
   if (!event) return undefined;
   const action = character.actions?.find((candidate) => candidate.id === event.actionId);
   if (!isCharacterActionInstanceCopyForLayer(action, layer.id)) return undefined;
