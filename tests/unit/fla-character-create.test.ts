@@ -1,5 +1,5 @@
 import { deflateSync } from 'node:zlib';
-import { copyFile, mkdtemp, readdir, rm } from 'node:fs/promises';
+import { copyFile, mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -473,27 +473,40 @@ describe('F1-03 FLA Part Character commit', () => {
     expect(unsupported.current.revision).toBe(0);
   });
 
-  it('rejects expired plans and tampered held identity before writing any Project Assets', async () => {
+  it('rejects an expired plan before writing any Project Assets', async () => {
     const expired = await harness();
     const expiredPlan = { ...plan(2), expiresAt: '2026-10-31T23:59:00.000Z' } as FlaPartPlan;
     const expiredBatch = preparedBatch(expiredPlan, [png(1), png(2)]);
     const expiredService = expired.createService({ plan: expiredPlan, batch: expiredBatch });
     await expect(expiredService.commit(expired.request())).rejects.toMatchObject({ code: 'PLAN_EXPIRED' });
     expect(await readdir(path.join(expired.projectRoot, 'assets'))).toEqual([]);
+  });
 
-    const tampered = await harness();
+  it.each([
+    ['source bytes', (identity: FlaPreparedPartBatch['identity']) => ({
+      ...identity, rawSourceSha256: 'd'.repeat(64),
+    })],
+    ['normalized source bytes', (identity: FlaPreparedPartBatch['identity']) => ({
+      ...identity, normalizedSourceSha256: 'd'.repeat(64),
+    })],
+    ['render target', (identity: FlaPreparedPartBatch['identity']) => ({
+      ...identity, target: { ...identity.target, renderTargetId: `fla-render-target-${'d'.repeat(64)}` },
+    })],
+    ['source object', (identity: FlaPreparedPartBatch['identity']) => ({
+      ...identity, target: { ...identity.target, sceneIndex: (identity.target.sceneIndex ?? 0) + 1 },
+    })],
+    ['held preview frame', (identity: FlaPreparedPartBatch['identity']) => ({
+      ...identity, target: { ...identity.target, selectedFrameIndex: identity.target.selectedFrameIndex + 1 },
+    })],
+  ] as const)('rejects a Main-held batch with mismatched %s before making a character', async (_label, changeIdentity) => {
+    const h = await harness();
     const held = preparedBatch(plan(2), [png(1), png(2)]);
-    const tamperedBatch = {
-      ...held,
-      identity: {
-        ...held.identity,
-        rawSourceSha256: 'd'.repeat(64),
-        target: { ...held.identity.target, sceneIndex: (held.identity.target.sceneIndex ?? 0) + 1 },
-      },
-    } as FlaPreparedPartBatch;
-    const tamperedService = tampered.createService({ batch: tamperedBatch });
-    await expect(tamperedService.commit(tampered.request())).rejects.toMatchObject({ code: 'PLAN_EXPIRED' });
-    expect(await readdir(path.join(tampered.projectRoot, 'assets'))).toEqual([]);
+    const service = h.createService({ batch: { ...held, identity: changeIdentity(held.identity) } });
+    const baseline = await readFile(path.join(h.projectRoot, 'project.json'));
+    await expect(service.commit(h.request())).rejects.toMatchObject({ code: 'PLAN_EXPIRED' });
+    expect(await readdir(path.join(h.projectRoot, 'assets'))).toEqual([]);
+    expect(await readFile(path.join(h.projectRoot, 'project.json'))).toEqual(baseline);
+    expect(h.current.revision).toBe(0);
   });
 
   it('uses one asset file but distinct occurrence Parts across two operation IDs', async () => {
