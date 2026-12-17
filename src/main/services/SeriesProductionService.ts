@@ -195,6 +195,7 @@ export class SeriesProductionService {
   }
 
   private async perform(journal: Journal, row: Receipt) {
+    const priorPickups = row.voicePickups;
     let needsProof = needsSaveProof(row);
     try {
       const root = row.projectRoot ?? path.join(journal.parentDirectory, row.name.trim() + PROJECT_ROOT_EXTENSION);
@@ -286,11 +287,21 @@ export class SeriesProductionService {
       const scripted = new Set(planned.plan.dialogues.map(row => String(row.ordinal)));
       const missingVoiceRows = Object.keys(slotInputs.audioByOrdinal).filter(ordinal => !scripted.has(ordinal));
       if (missingVoiceRows.length) throw new Error(`本集剧本没有配音槽所需的对白序号：${missingVoiceRows.join('、')}。`);
-      const voicePickups = input.update ? row.voicePickups ?? [] : unboundSlots.map(slot => {
+      const projected = planned.plan.candidateProject;
+      const voicePickups = input.update ? (priorPickups ?? []).map(pickup => {
+        if (pickup.shotId && pickup.dialogueId) return pickup;
+        // The initial draft omitted this line. Bind its new formal identity
+        // only through the selected, applied dialogue-add row in this plan.
+        const draft = planned.plan.dialogues.find(line => line.ordinal === pickup.ordinal);
+        const addition = draft && planned.update?.rows.find(item => item.kind === 'dialogue' && item.status === 'add' &&
+          item.key === 'dialogue:' + draft.draftRowId);
+        if (!addition?.shotId || !addition.targetId ||
+          !projected?.shots.find(shot => shot.id === addition.shotId)?.dialogues.some(line => line.id === addition.targetId)) return pickup;
+        return { ...pickup, shotId: addition.shotId, dialogueId: addition.targetId };
+      }) : unboundSlots.map(slot => {
         const pending = planned.plan.dialogues.find(line => line.ordinal === slot.ordinal);
         return { ...slot, shotId: pending?.shotId ?? undefined, dialogueId: pending?.dialogueId ?? undefined };
       });
-      const projected = planned.plan.candidateProject;
       const missingPickups = voicePickups.flatMap(pickup => {
         const shot = projected?.shots.find(item => item.id === pickup.shotId);
         const line = shot?.dialogues.find(item => item.id === pickup.dialogueId);
@@ -303,12 +314,13 @@ export class SeriesProductionService {
         ...planned.plan.performances.flatMap(item => item.issueMessage ? [item.issueMessage] : []),
         ...planned.plan.parsed.sceneParseIssues.map(item => item.message)].slice(0, 32).map(value => value.slice(0, 1000));
       row.plannedComplete = !missingPickups.length && !(planned.update?.hasIssues ?? planned.plan.hasIssues);
+      if (!row.plannedComplete && !input.allowPartial) {
+        if (input.update) row.voicePickups = priorPickups;
+        row.pendingToken = undefined; row.state = 'partial'; await this.write(journal); return;
+      }
       row.pendingToken = planned.token;
       row.priorSignature = digest(project);
       await this.write(journal);
-      if (!row.plannedComplete && !input.allowPartial) {
-        row.pendingToken = undefined; row.state = 'partial'; await this.write(journal); return;
-      }
       needsProof = true;
       const result = await scripts.commit({ ...capture, token: planned.token, allowPartialConfirm: input.allowPartial,
         updateSourceId: input.update?.sourceId });
@@ -326,6 +338,7 @@ export class SeriesProductionService {
       row.state = needsProof ? 'uncertain' : row.sourceId ? 'partial' : 'failed';
       if (needsProof) row.uncertainty = message(error);
       else {
+        if (row.attempt.input.update) row.voicePickups = priorPickups;
         row.pendingToken = undefined;
         row.notices = [message(error)];
       }

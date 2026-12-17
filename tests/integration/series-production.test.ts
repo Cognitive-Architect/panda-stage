@@ -336,6 +336,36 @@ it('creates five real projects, durably retains an incomplete third, and resumes
     await recovery.settled(batchId);
     expect((await projects.openReadOnly(three!.projectRoot!)).project).toEqual(modified);
     expect((await readdir(parent)).filter(name => name.startsWith('分集 ') && name.endsWith('.pandastage'))).toHaveLength(5);
+    const secondVoiceTemplate = await projects.saveAsTemplate({ projectRoot: source.projectRoot, project: templateInput, revision: 0,
+      parentDirectory: parent, templateName: '缺第二句模板', series: { ...series, seriesId: randomUUID(), templateId: randomUUID(),
+        versionId: randomUUID(), slots: [{ ...series.slots[0]!, dialogueOrdinal: 2 }] } });
+    const missingBatch = randomUUID(), missingEpisode = randomUUID();
+    const missingScript = script(1);
+    await recovery.command({ kind: 'submit', value: { batchId: missingBatch, parentDirectory: parent,
+      templateRoot: secondVoiceTemplate.projectRoot, episodes: [{ name: '另一册缺句', episode: { episodeId: missingEpisode,
+        operationId: randomUUID(), productionOrder: 1, storyStart: 0, storyEnd: 1, resourceMode: 'frozen' },
+      input: { script: missingScript, allowPartial: true } }] } });
+    await recovery.settled(missingBatch);
+    const missing = (await recovery.command({ kind: 'status', batchId: missingBatch })).episodes[0]!;
+    expect(missing).toMatchObject({ state: 'partial', notices: [expect.stringContaining('第 2 句')] });
+    const beforePickup = (await projects.openReadOnly(missing.projectRoot!)).project;
+    const targetShot = beforePickup.shots[0]!;
+    const pickedSound = beforePickup.assets.find(asset => asset.name === '其他集开场')!.id;
+    const missingOp = randomUUID(), missingInput = { batchId: missingBatch, episodeId: missingEpisode, operationId: missingOp,
+      expectedProjectUpdatedAt: beforePickup.updatedAt, input: { script: missingScript + '\n张三：补上原来缺失的第二句。',
+        audioByOrdinal: { '2': { audioAssetId: pickedSound } }, update: {
+          sourceId: missing.sourceId!, blocks: { '1': targetShot.id }, dialogues: { '1': targetShot.dialogues[0]!.id, '2': null },
+          scope: { shotIds: [targetShot.id], properties: ['dialogue'], operationId: missingOp },
+        } } };
+    await recovery.command({ kind: 'continue', value: missingInput });
+    await recovery.settled(missingBatch);
+    const afterPickup = (await projects.openReadOnly(missing.projectRoot!)).project;
+    expect((await recovery.command({ kind: 'status', batchId: missingBatch })).episodes[0])
+      .toMatchObject({ state: 'completed', projectId: beforePickup.id, notices: [] });
+    expect(afterPickup.shots[0]?.dialogues[0]).toEqual(targetShot.dialogues[0]);
+    expect(afterPickup.shots[0]?.audioClips.find(clip => clip.id === afterPickup.shots[0]?.dialogues[1]?.audioClipId)?.assetId)
+      .toBe(pickedSound);
+
     const preparedQueue = new ExportQueueStore(path.join(parent, 'export-queue'), {
       encryptStringAsync: async (value: string) => Buffer.from(value), decryptStringAsync: async (bytes: Buffer) => ({ result: bytes.toString(), shouldReEncrypt: false }),
     }, { getCurrentProjectSnapshot: () => null });
