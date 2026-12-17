@@ -656,8 +656,9 @@ describe('ProjectResourceImportService integration', () => {
     const part = (id: string, name: string, assetId: string) => ({ ...first, partId: id, displayName: name,
       drawOrder: id === second ? 1 : 0, source: { ...first.source, sourceId: id },
       visualSource: { kind: 'image' as const, assetId, imageMapping } });
-    const sourceAt = (hat: string, coat: string) => ProjectSchema.parse({ ...sourceProject, characters: [
-      { ...base, parts: [part(first.partId, '帽子', hat), part(second, '外套', coat)] },
+    const sourceAt = (hat: string, coat: string, coatMapping = imageMapping) => ProjectSchema.parse({ ...sourceProject, characters: [
+      { ...base, parts: [part(first.partId, '帽子', hat), { ...part(second, '外套', coat),
+        visualSource: { kind: 'image', assetId: coat, imageMapping: coatMapping } }] },
     ] });
     const projects = new ProjectService();
     const preferences = path.join(dir, 'preferences');
@@ -723,7 +724,8 @@ describe('ProjectResourceImportService integration', () => {
     new AbortController().signal);
 
 
-    const newer = sourceAt(propAssetId, bgAssetId);
+    const equalCoat = sourceProject.assets.find(asset => asset.name === localClothAsset.name)!;
+    const newer = sourceAt(propAssetId, equalCoat.id, localCloth.imageMapping);
     await writeFile(path.join(sourceRoot, 'project.json'), JSON.stringify(newer));
     const published = await library.publishCharacter({ libraryDirectory: catalog, sourceProjectRoot: sourceRoot, characterId });
     const frozenPreview = await runLibraryOperation(frozen.access, catalog, { kind: 'sync', characterId: frozen.installed.id }, frozen.scope());
@@ -758,6 +760,26 @@ describe('ProjectResourceImportService integration', () => {
     expect((await projects.openReadOnly(independent.doc.projectRoot)).project.characters[0])
       .toMatchObject({ importProvenance: { library: { versionId: issued.version.id, mode: 'independent' } } });
     await follower.replace(reopened);
+
+    // The second release happened to match the local coat exactly; this must not
+    // turn the local choice into an ordinary follow slot when a third release arrives.
+    await writeFile(path.join(sourceRoot, 'project.json'), JSON.stringify(sourceAt(bgAssetId, propAssetId)));
+    const thirdRelease = await library.publishCharacter({ libraryDirectory: catalog, sourceProjectRoot: sourceRoot, characterId });
+    const thirdSync = await runLibraryOperation(follower.access, catalog,
+      { kind: 'sync', characterId: follower.installed.id }, follower.scope());
+    expect(thirdSync.sync?.changes).toMatchObject([
+      { localPartId: hatId, status: 'update' }, { localPartId: coatId, status: 'local-override' },
+    ]);
+    if (!thirdSync.selection?.ok || thirdSync.selection.status !== 'selected') throw new Error('No third sync source.');
+    await follower.importer.importResources({ ...follower.scope(), sourceToken: thirdSync.selection.sourceToken,
+      resources: [{ kind: 'character', id: characterId }] });
+    const afterThird = (await projects.openReadOnly(follower.doc.projectRoot)).project;
+    const afterThirdActor = afterThird.characters[0]!;
+    if (afterThirdActor.mode !== 'adaptive-parts') throw new Error('Missing following actor.');
+    expect(afterThirdActor.parts.find(row => row.partId === coatId)?.visualSource).toEqual(localCloth);
+    expect(afterThirdActor.importProvenance?.library?.versionId).toBe(thirdRelease.version.id);
+    await follower.replace(afterThird);
+
     const reset = await runLibraryOperation(follower.access, catalog, {
       kind: 'sync', characterId: follower.installed.id, resetSlots: [{ sourcePartId: second }],
     }, follower.scope());
@@ -774,11 +796,11 @@ describe('ProjectResourceImportService integration', () => {
 
     // Upstream replaces a part identity. Other changes still proceed, and the old baseline remains available to remap.
     const replacementId = randomUUID();
-    const reordered = sourceAt(bgAssetId, propAssetId);
+    const reordered = sourceAt(propAssetId, bgAssetId);
     const sourceActor = reordered.characters.find(row => row.id === characterId)!;
     if (sourceActor.mode !== 'adaptive-parts') throw new Error('Missing source actor.');
     const replaced = ProjectSchema.parse({ ...reordered, characters: [{ ...sourceActor, parts: [
-      sourceActor.parts[0], { ...part(replacementId, '新外套', propAssetId), drawOrder: 1 },
+      sourceActor.parts[0], { ...part(replacementId, '新外套', bgAssetId), drawOrder: 1 },
     ] }] });
     await writeFile(path.join(sourceRoot, 'project.json'), JSON.stringify(replaced));
     const replacedRelease = await library.publishCharacter({ libraryDirectory: catalog, sourceProjectRoot: sourceRoot, characterId });
@@ -791,7 +813,7 @@ describe('ProjectResourceImportService integration', () => {
     const savedPartial = await follower.importer.importResources({ ...follower.scope(),
       sourceToken: partial.selection.sourceToken, resources: [{ kind: 'character', id: characterId }] });
     await follower.replace(savedPartial.project);
-    expect(savedPartial.project.characters[0]?.importProvenance?.library?.pendingSlots?.[second]).toBe(published.version.id);
+    expect(savedPartial.project.characters[0]?.importProvenance?.library?.pendingSlots?.[second]).toBe(thirdRelease.version.id);
 
     const remap = await runLibraryOperation(follower.access, catalog, { kind: 'sync', characterId: follower.installed.id,
       partMap: { [replacementId]: coatId } }, follower.scope());

@@ -5,6 +5,8 @@ export const ResourceLibraryModeSchema = z.enum(['follow', 'frozen', 'independen
 export const DEFAULT_RESOURCE_LIBRARY_MODE = 'follow' as const;
 export const ResourceLibraryBindingSchema = z.strictObject({
   entryId: IdSchema, versionId: IdSchema, mode: ResourceLibraryModeSchema,
+  /** Local appearance choices survive even if a release temporarily matches them. */
+  localOverrideSlots: z.array(z.string().trim().min(1).max(160)).optional(),
   /** Only slots that could not advance retain their older comparison baseline. */
   pendingSlots: z.record(z.string().trim().min(1).max(160), IdSchema).optional(),
 });
@@ -18,7 +20,7 @@ export const ResourceLibraryResourceKindSchema = z.enum([
 export type ResourceLibraryResourceKind = z.infer<typeof ResourceLibraryResourceKindSchema>;
 export const NativeResourceLibraryKindSchema = ResourceLibraryResourceKindSchema.exclude(['character']);
 export type NativeResourceLibraryKind = z.infer<typeof NativeResourceLibraryKindSchema>;
-export const NativeResourceLibraryInstallationSchema = ResourceLibraryBindingSchema.omit({ pendingSlots: true }).extend({
+export const NativeResourceLibraryInstallationSchema = ResourceLibraryBindingSchema.omit({ pendingSlots: true, localOverrideSlots: true }).extend({
   id: IdSchema, kind: NativeResourceLibraryKindSchema, sourceId: IdSchema, targetId: IdSchema, actorId: IdSchema.optional(),
   sourceMemberIds: z.array(IdSchema).optional(),
   installedSignature: z.string().regex(/^[a-f0-9]{64}$/),

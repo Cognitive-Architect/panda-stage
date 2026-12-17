@@ -39,10 +39,12 @@ function bitmapKey(project: Project, source: Bitmap) {
   return asset?.kind === 'image' && asset.sha256 ? JSON.stringify([asset.sha256, source.imageMapping]) : null;
 }
 
-function inferThreeWayStatus(current: string | null, baseline: string | null, next: string | null, reset: boolean): LibraryPartChange['status'] {
+function inferThreeWayStatus(current: string | null, baseline: string | null, next: string | null,
+  reset: boolean, keptOverride: boolean): LibraryPartChange['status'] {
   if (current === null || baseline === null || next === null) return 'conflict';
-  if (current === next) return 'unchanged';
-  return reset || current === baseline ? 'update' : 'local-override';
+  const overridden = keptOverride || current !== baseline;
+  if (overridden) return reset ? 'update' : 'local-override';
+  return current === next ? 'unchanged' : 'update';
 }
 
 export interface ResourceLibrarySyncContext {
@@ -101,6 +103,7 @@ export function previewResourceLibraryCharacterSync(target: Project, characterId
   }
   const { mapping: sourceToLocal, aliases } = resolvePartCorrespondence(local, after, previous, context);
   const displaced = new Set(aliases.values());
+  const localOverrides = new Set(tracked.localOverrideSlots);
   const oldSource = (slot: string) => sourceBaseline(local, previous, context, slot);
   const sourcePartIds = new Set([...before.parts, ...after.parts].map(part => part.partId));
   for (const key of Object.keys(tracked.pendingSlots ?? {})) if (!key.includes(':') && key !== 'rig') sourcePartIds.add(key);
@@ -124,7 +127,8 @@ export function previewResourceLibraryCharacterSync(target: Project, characterId
       changes.push({ sourcePartId, localPartId, name, baselineVersionId: origin.versionId,
         status: 'conflict', reason: '部件结构或对应关系已变化；保留本地内容。' });
     } else if (oldVisual && newVisual && localVisual) {
-      const status = inferThreeWayStatus(bitmapKey(target, localVisual), origin.project ? bitmapKey(origin.project, oldVisual) : null, bitmapKey(next, newVisual), context.resetSlots?.has(sourcePartId) ?? false);
+      const status = inferThreeWayStatus(bitmapKey(target, localVisual), origin.project ? bitmapKey(origin.project, oldVisual) : null, bitmapKey(next, newVisual), context.resetSlots?.has(sourcePartId) ?? false,
+        localOverrides.has(previousPartId));
       changes.push({ sourcePartId, localPartId, name, status, baselineVersionId: origin.versionId,
         ...(status === 'conflict' ? { reason: '贴图缺少可验证的版本；保留本地内容。' } : {}) });
     } else if (JSON.stringify(beforeVisual) !== JSON.stringify(afterVisual)) {
@@ -150,7 +154,8 @@ export function previewResourceLibraryCharacterSync(target: Project, characterId
       const localImage = localPartId ? localSkin?.partImages?.[localPartId] : undefined;
       const name = `${nextSkin?.name ?? priorSkin?.name ?? '皮肤'} · ${(localPartId && localParts.get(localPartId)?.displayName) || '部件'}`;
       if (oldImage && newImage && localImage) {
-        const status = inferThreeWayStatus(bitmapKey(target, localImage), origin.project ? bitmapKey(origin.project, oldImage) : null, bitmapKey(next, newImage), context.resetSlots?.has(librarySlotKey(sourcePartId, skinId)) ?? false);
+        const status = inferThreeWayStatus(bitmapKey(target, localImage), origin.project ? bitmapKey(origin.project, oldImage) : null, bitmapKey(next, newImage), context.resetSlots?.has(librarySlotKey(sourcePartId, skinId)) ?? false,
+          localOverrides.has(librarySlotKey(previousPartId, skinId)));
         changes.push({ sourcePartId, localPartId, skinId, name, status, baselineVersionId: origin.versionId,
           ...(status === 'conflict' ? { reason: '皮肤贴图缺少可验证版本，保留本地。' } : {}) });
       } else if (!origin.project || JSON.stringify(oldImage) !== JSON.stringify(newImage)) {
@@ -197,10 +202,27 @@ export function applyResourceLibraryCharacterSync(target: Project, previous: Pro
     .map(item => [librarySlotKey(item.sourcePartId, item.skinId), item.baselineVersionId]));
   if (preview.bonesBaselineId) pendingSlots.rig = preview.bonesBaselineId;
   const versionId = next.id;
-  const nextBinding = { ...binding, versionId, pendingSlots: Object.keys(pendingSlots).length ? pendingSlots : undefined };
   const newActor = next.characters.find(item => item.id === existing.importProvenance?.sourceDefinitionId);
-  const partIdMap = newActor?.mode === 'adaptive-parts'
-    ? resolvePartCorrespondence(existing, newActor, previous, context).mapping : existing.importProvenance.partIdMap;
+  const correspondence = newActor?.mode === 'adaptive-parts' ? resolvePartCorrespondence(existing, newActor, previous, context) : undefined;
+  const partIdMap = correspondence?.mapping ?? existing.importProvenance.partIdMap;
+  const localOverrides = new Set(binding.localOverrideSlots);
+  for (const [sourceId, previousId] of correspondence?.aliases ?? []) {
+    for (const slot of localOverrides) {
+      const [, skinId, partId] = slot.startsWith('skin:') ? slot.split(':') : [undefined, undefined, slot];
+      if (partId === previousId) {
+        localOverrides.delete(slot);
+        localOverrides.add(librarySlotKey(sourceId, skinId));
+      }
+    }
+  }
+  for (const item of preview.changes) {
+    const slot = librarySlotKey(item.sourcePartId, item.skinId);
+    if (item.status === 'local-override') localOverrides.add(slot);
+    else if (context.resetSlots?.has(slot) && item.localPartId && (item.skinId
+      ? changedSkinParts.get(item.skinId)?.has(item.localPartId) : changedParts.has(item.localPartId))) localOverrides.delete(slot);
+  }
+  const nextBinding = { ...binding, versionId, localOverrideSlots: localOverrides.size ? [...localOverrides].sort() : undefined,
+    pendingSlots: Object.keys(pendingSlots).length ? pendingSlots : undefined };
   const actor = { ...existing, parts: existing.parts.map(part => {
     const image = changedParts.get(part.partId);
     return image ? { ...part, assetId: image.assetId, imageMapping: image.imageMapping, visualSource: image } : part;
