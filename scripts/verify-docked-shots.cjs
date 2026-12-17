@@ -1,4 +1,4 @@
-// Run after pnpm build: pnpm exec electron scripts/verify-issue1554-docked-shots.cjs
+// Run after pnpm build: pnpm exec electron scripts/verify-docked-shots.cjs
 // Real production Main/preload/EditorShell/Dockview. Native pointer/key input,
 // real asset reads, formal Shot commands, History and saved project assertions.
 // Only thumbnail error is deliberately fault-injected (canvas encoder failure).
