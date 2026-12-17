@@ -392,7 +392,7 @@ function buildFormalStageRenderModel(
             part,
             visual.ownerTransform.visible && part.visible !== false,
           );
-      if (part.flaGraphic && !part.assetId) {
+      if (!part.assetId && (part.flaGraphic || part.particleBatch)) {
         return {
           id: part.partId,
           slot: part.slot,
@@ -400,6 +400,7 @@ function buildFormalStageRenderModel(
           asset: syntheticGraphicAsset(part),
           sourceUrl: '',
           flaGraphic: part.flaGraphic,
+          ...(part.particleBatch ? { particleBatch: part.particleBatch } : {}),
           ...(part.nestedGroup ? { nestedGroup: buildStageNestedGroup(project, part.nestedGroup, assetUrls, part.partId) } : {}),
           ...(part.compositionClips ? { compositionClips: part.compositionClips } : {}),
           render: partRender,

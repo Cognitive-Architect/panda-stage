@@ -159,6 +159,8 @@ export function layerSourceIdentityKey(layer: Pick<Layer, 'source'>): string {
       return `composition:${layer.source.compositionId}`;
     case 'control':
       return 'control';
+    case 'particle':
+      return 'particle';
   }
 }
 

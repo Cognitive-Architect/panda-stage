@@ -8,6 +8,7 @@ import { frameTimeMs } from '../../src/domain/timeline/frame-grid';
 import { evaluateShotAtTime } from '../../src/domain/evaluate-shot-at-time';
 import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExportShotAtTime';
 import { buildStageRenderModel } from '../../src/shared/stage/render-model';
+import { collectExportPreparationMedia } from '../../src/domain/export-preparation';
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { buildProject, IDS } from './domain/testProject';
 
@@ -40,6 +41,24 @@ it('eases launch speed, keys direction and gravity at birth, and switches draw b
   expect(final.sprites[2]!.x).toBeCloseTo(0);
   expect(final.sprites[2]!.y).toBeCloseTo(31);
   expect(final).toEqual(draw(output.project, 700, false));
+});
+
+it('places a geometric emitter into a truly empty project without an image or an export media dependency', () => {
+  const raw = buildProject();
+  const project = ProjectSchema.parse({ ...raw, assets: [], animations: [], characters: [], voiceProfiles: [],
+    shots: raw.shots.map(shot => ({ ...shot, layers: [], backgroundLayerId: null, timelineEvents: [] })) });
+  const placed = setParticleEmitter(project, IDS.shot, { position: { x: 90, y: 140 },
+    emitter: { ...DEFAULT_PARTICLE_EMITTER, appearance: { kind: 'disc', color: '#ee7744' } } });
+  const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(placed.project)));
+  expect(reopened.assets).toHaveLength(0);
+  expect(reopened.shots[0]?.layers).toMatchObject([{ id: placed.layer.id, source: { kind: 'particle' }, x: 90, y: 140 }]);
+  const frame = evaluateExportShotAtTime(reopened, reopened.shots[0]!, 83);
+  const row = buildStageRenderModel(reopened, frame, {}).layers[0]!;
+  expect(row.render).toMatchObject({ visible: true, x: 90, y: 140 });
+  expect(row.parts[0]).toMatchObject({ sourceUrl: '', particleBatch: { appearance: { kind: 'disc', color: '#ee7744' } } });
+  expect(row.parts[0]!.particleBatch?.sprites).toHaveLength(DEFAULT_PARTICLE_EMITTER.count);
+  expect(collectExportPreparationMedia(reopened)).toEqual([]);
+  expect(() => setParticleEmitter(project, IDS.shot, { emitter: DEFAULT_PARTICLE_EMITTER })).toThrow(/纹理外观须选择图片/);
 });
 
 it('uses one editable layer and gives finished playback, direct seek, reopened preview and formal capture the same frame', () => {

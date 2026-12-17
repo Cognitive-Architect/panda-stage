@@ -3,6 +3,7 @@ import { LayerSchema } from '../../src/domain/models/layer';
 import { addCompositionInstance, createBlankComposition, saveCompositionContent, setCompositionCrop } from '../../src/domain/services/CompositionService';
 import { evaluateShotAtTime } from '../../src/domain/evaluate-shot-at-time';
 import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExportShotAtTime';
+import { setParticleEmitter } from '../../src/domain/services/ParticleEmitterService';
 import { resolveLayerVisualParts } from '../../src/domain/selectors/visualParts';
 import { buildStageNestedGroup } from '../../src/shared/stage/render-model';
 import { compositeEditorialCanvases } from '../../src/export-renderer/editorial-transition-canvas';
@@ -142,6 +143,22 @@ async function verify() {
   };
   const temporalOrder = { bare: renderTemporal('bare'), before: renderTemporal('before'), after: renderTemporal('after'),
     formal: renderTemporal('after', true), mask: renderTemporal('nested-mask'), adjustment: renderTemporal('adjustment') };
+  const empty = ProjectSchema.parse({ ...base, assets: [], animations: [], characters: [], voiceProfiles: [] });
+  const geometric = setParticleEmitter(empty, shotId, { position: { x: 18, y: 13 }, emitter: {
+    ...DEFAULT_PARTICLE_EMITTER, count: 1, size: 0.3, sizeVariation: 0, speed: 0, speedVariation: 0,
+    appearance: { kind: 'disc', color: '#ee7744' },
+  } });
+  const geometricShot = geometric.project.shots[0]!;
+  const evaluatedShape = evaluateExportShotAtTime(geometric.project, geometricShot, 0).layers[0]!;
+  const shapeVisual = resolveLayerVisualParts(geometric.project, geometricShot, evaluatedShape, 0);
+  const shapeGroup = buildStageNestedGroup(geometric.project, { id: 'assetless-emitter', visual: shapeVisual,
+    matrix: { a: 1, b: 0, c: 0, d: 1, tx: evaluatedShape.x, ty: evaluatedShape.y }, opacity: 1, sourceMs: 0, prefix: [] });
+  flushSync(() => tree.render(<Stage width={48} height={27} ref={node => { stage = node; }}>
+    <Layer><StageHistoryImages groups={[shapeGroup]} images={new Map()} /></Layer>
+  </Stage>));
+  const geometryCanvas = (stage as Konva.Stage | null)!.toCanvas({ pixelRatio: 1 }).getContext('2d')!;
+  const geometricParticle = { fill: [...geometryCanvas.getImageData(18, 13, 1, 1).data],
+    blank: [...geometryCanvas.getImageData(2, 2, 1, 1).data], media: geometric.project.assets.length };
   const emitter = { ...DEFAULT_PARTICLE_EMITTER, mode: 'continuous' as const, durationMs: 3800,
     count: 2, frequency: 3, speed: 16, size: 0.27, lifetimeMs: 900 };
   const captureParticles = (timeMs: number, seed = emitter.seed) => {
@@ -343,7 +360,7 @@ async function verify() {
   const flash = compositeEditorialCanvases(previous, incoming, { kind: 'flash', progress: 0.5 });
   const get = (surface: HTMLCanvasElement, x: number) => [...surface.getContext('2d')!.getImageData(x, 0, 1, 1).data];
   const transitions = { dissolve: get(dissolve, 2), wipeLeft: get(wipe, 1), wipeRight: get(wipe, 7), flash: get(flash, 1) };
-  output.textContent = JSON.stringify({ ...alpha, nestedAlpha, temporalOrder, transitions, effects, backdropBlend, trail, adjusted, nativeArt, nativeBoolean, nativeSvg, nativeTrace, nativeWarp, particles: { same: throughPlayback.encoded === throughSeek.encoded,
+  output.textContent = JSON.stringify({ ...alpha, nestedAlpha, temporalOrder, geometricParticle, transitions, effects, backdropBlend, trail, adjusted, nativeArt, nativeBoolean, nativeSvg, nativeTrace, nativeWarp, particles: { same: throughPlayback.encoded === throughSeek.encoded,
     differs: throughSeek.encoded !== captureParticles(2500, 89).encoded, translucent: throughSeek.translucent, corner: throughSeek.corner } });
   tree.unmount();
 }

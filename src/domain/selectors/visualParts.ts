@@ -8,6 +8,7 @@ import { applyParticleTextures, particleTextures, sampleAttachedParticles } from
 import type { Shot } from '../models/shot';
 import { sampleParticleBlend, sampleParticleEmitter, type ParticleBatch } from '../particle-emitter';
 import { effectDriverTime } from '../models/effectCue';
+import { GEOMETRIC_PARTICLE_SIZE } from '../models/particleEmitter';
 import { buildStageLayerRenderInstruction } from '../../shared/stage/layer-render-contract';
 import { buildCoverageMaskClips, resolveCoverageMaskGeometry, type CoverageMaskClip, type CoverageMaskGeometryIssue } from './coverageMaskGeometry';
 import { sampleCompositionSource } from '../composition-source-time';
@@ -198,6 +199,7 @@ export interface VisualPartRenderTransform {
 }
 
 export type VisualPartSource =
+  | { kind: 'particle' }
   | { kind: 'character-face-fla-graphic'; animationId: string; firstFrame: number }
   | { kind: 'asset'; assetId: string }
   | { kind: 'animation-frame'; animationId: string; assetId?: string }
@@ -1872,42 +1874,45 @@ function resolveLayerVisualPartsBase(
       combinedLocalBounds: { x: -36, y: -36, width: 72, height: 72 },
     };
   }
+  if (layer.particleEmitter && (source.kind === 'asset' || source.kind === 'particle')) {
+    const asset = source.kind === 'asset' ? imageAsset(project, evaluated.assetId || source.assetId, layer.id) : undefined;
+    const localTime = timeMs;
+    const fullShot = 'durationMs' in shot && 'timelineEvents' in shot ? shot as Shot : undefined;
+    const driver = layer.particleEmitter.driver;
+    const sampled = fullShot
+      ? sampleAttachedParticles(project, fullShot, layer, evaluated, localTime)
+      : sampleParticleEmitter(layer.particleEmitter, localTime);
+    const appearance = layer.particleEmitter.appearance;
+    const textures = particleTextures(project, layer.particleEmitter);
+    const textureIds = [...new Set(textures.map(row => row.assetId))];
+    const sprites = applyParticleTextures(sampled, textures, Boolean(appearance && 'playback' in appearance && appearance.playback === 'loop'));
+    const width = asset?.width ?? GEOMETRIC_PARTICLE_SIZE, height = asset?.height ?? GEOMETRIC_PARTICLE_SIZE;
+    let left = -width / 2, right = width / 2, top = -height / 2, bottom = height / 2;
+    for (const sprite of sprites) {
+      const scale = sprite.affine ? Math.max(Math.hypot(sprite.affine.a, sprite.affine.b), Math.hypot(sprite.affine.c, sprite.affine.d)) : 1;
+      const radius = Math.hypot(width, height) * sprite.scale * scale / 2;
+      left = Math.min(left, sprite.x - radius);
+      right = Math.max(right, sprite.x + radius);
+      top = Math.min(top, sprite.y - radius);
+      bottom = Math.max(bottom, sprite.y + radius);
+    }
+    const part: LayerVisualPart = { partId: `${layer.id}:particle-batch`, ownerLayerId: layer.id, slot: 'single',
+      source: asset ? { kind: 'asset', assetId: asset.id } : { kind: 'particle' },
+      ...(asset ? { assetId: asset.id } : {}), localRect: centeredRect({ width, height }),
+      rotationDeg: 0, flipX: false, drawOrder: 0, ownerZIndex: evaluated.zIndex,
+      particleBatch: { frameKey: `${localTime}:${JSON.stringify(layer.particleEmitter)}${JSON.stringify(textures)}${layer.particleEmitter.anchor || layer.particleEmitter.driver ||
+        layer.particleEmitter.space === 'world' ? ':' + JSON.stringify(sprites) : ''}`, sprites,
+        appearance, blend: sampleParticleBlend(layer.particleEmitter, localTime,
+          driver && fullShot ? effectDriverTime(fullShot, driver) : undefined), textureIds },
+    };
+    return { ...baseResult(evaluated, 'particle-emitter', null, [part], null, {
+      required: [...new Set([...(asset ? [asset.id] : []), ...textureIds])].map(assetId => ({ assetId, reason: 'current-layer' })),
+      candidates: [], fallback: [],
+    }), combinedLocalBounds: { x: left, y: top, width: right - left, height: bottom - top } };
+  }
+  if (source.kind === 'particle') throw new Error('几何发射器缺少外观设置。');
   if (source.kind === 'asset') {
     const asset = imageAsset(project, evaluated.assetId || source.assetId, layer.id);
-    if (layer.particleEmitter) {
-      const localTime = timeMs;
-      const fullShot = 'durationMs' in shot && 'timelineEvents' in shot ? shot as Shot : undefined;
-      const driver = layer.particleEmitter.driver;
-      const sampled = fullShot
-        ? sampleAttachedParticles(project, fullShot, layer, evaluated, localTime)
-        : sampleParticleEmitter(layer.particleEmitter, localTime);
-      const appearance = layer.particleEmitter.appearance;
-      const textures = particleTextures(project, layer.particleEmitter);
-      const textureIds = [...new Set(textures.map(row => row.assetId))];
-      const sprites = applyParticleTextures(sampled, textures, Boolean(appearance && 'playback' in appearance && appearance.playback === 'loop'));
-      const width = asset.width, height = asset.height;
-      let left = -width / 2, right = width / 2, top = -height / 2, bottom = height / 2;
-      for (const sprite of sprites) {
-        const scale = sprite.affine ? Math.max(Math.hypot(sprite.affine.a, sprite.affine.b), Math.hypot(sprite.affine.c, sprite.affine.d)) : 1;
-        const radius = Math.hypot(width, height) * sprite.scale * scale / 2;
-        left = Math.min(left, sprite.x - radius);
-        right = Math.max(right, sprite.x + radius);
-        top = Math.min(top, sprite.y - radius);
-        bottom = Math.max(bottom, sprite.y + radius);
-      }
-      const part: LayerVisualPart = { partId: `${layer.id}:particle-batch`, ownerLayerId: layer.id, slot: 'single',
-        source: { kind: 'asset', assetId: asset.id }, assetId: asset.id, localRect: centeredRect(asset),
-        rotationDeg: 0, flipX: false, drawOrder: 0, ownerZIndex: evaluated.zIndex,
-        particleBatch: { frameKey: `${localTime}:${JSON.stringify(layer.particleEmitter)}${JSON.stringify(textures)}${layer.particleEmitter.anchor || layer.particleEmitter.driver ||
-          layer.particleEmitter.space === 'world' ? ':' + JSON.stringify(sprites) : ''}`, sprites,
-          appearance, blend: sampleParticleBlend(layer.particleEmitter, localTime,
-            driver && fullShot ? effectDriverTime(fullShot, driver) : undefined), textureIds },
-      };
-      return { ...baseResult(evaluated, 'particle-emitter', null, [part], null, {
-        required: [...new Set([asset.id, ...textureIds])].map(assetId => ({ assetId, reason: 'current-layer' })),
-        candidates: [], fallback: [],
-      }), combinedLocalBounds: { x: left, y: top, width: right - left, height: bottom - top } };
-    }
     const previous = ordinaryBitmapLocal.get(layer);
     if (previous?.asset === asset && previous.zIndex === evaluated.zIndex) {
       return { ...previous.visual, ownerTransform: ownerTransform(evaluated) };

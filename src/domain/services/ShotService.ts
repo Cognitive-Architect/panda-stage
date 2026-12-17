@@ -638,6 +638,7 @@ export function remapShotLayerSourceDefinition(
       };
     }
     case 'control':
+    case 'particle':
       return source;
   }
 }

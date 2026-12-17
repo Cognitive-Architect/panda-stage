@@ -96,6 +96,10 @@ export const ParticleEmitterSchema = z.strictObject({
   }
 });
 export type ParticleEmitter = z.infer<typeof ParticleEmitterSchema>;
+export const GEOMETRIC_PARTICLE_SIZE = 48;
+export function isGeometricParticleAppearance(appearance: ParticleEmitter['appearance']) {
+  return appearance?.kind === 'disc' || appearance?.kind === 'square' || appearance?.kind === 'streak';
+}
 export const DEFAULT_PARTICLE_EMITTER: Readonly<ParticleEmitter> = Object.freeze({
   mode: 'burst', count: 12, frequency: 4, directionDeg: -90, spreadDeg: 135, speed: 220,
   speedVariation: 0.35, startMs: 0, delayMs: 0, durationMs: 1800, lifetimeMs: 900, lifetimeVariation: 0.2,

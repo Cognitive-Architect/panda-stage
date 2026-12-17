@@ -1,3 +1,4 @@
+import { isGeometricParticleAppearance } from '../../../domain/models/particleEmitter';
 import { createStructuredWarpTexture } from '../../stage/pinWarpCanvas';
 import { StageHistoryImages, StageTemporalVisual } from '../../stage/StageRenderer';
 import { buildStageHistoryGroups, buildStageNestedGroup, type RenderModelAsset } from '../../../shared/stage/render-model';
@@ -375,7 +376,7 @@ export function SelectableLayer({
           part.flaGraphic.resourceAssetIds.every(
             (assetId) => !visual?.resources.required.some((r) => r.assetId === assetId) || images?.has(assetId),
           )
-        : Boolean(partImage),
+        : Boolean(partImage) || isGeometricParticleAppearance(part.particleBatch?.appearance),
   );
   // The pin-warp editor child renders its own draft-aware effect cache, so the
   // generic effects wrapper below must not cache the live bitmap a second time.
@@ -505,7 +506,7 @@ export function SelectableLayer({
         />
       );
     }
-    if (part.particleBatch && partImage) return <Group key={part.partId} listening={listening}
+    if (part.particleBatch && (partImage || isGeometricParticleAppearance(part.particleBatch.appearance))) return <Group key={part.partId} listening={listening}
       opacity={part.opacity ?? 1} {...visualPartRenderTransform(part)} onClick={select} onTap={select}>
       <Rect width={part.localRect.width} height={part.localRect.height} fill="transparent" />
       <ParticleSprites image={partImage} batch={part.particleBatch} textures={images} width={part.localRect.width} height={part.localRect.height} />

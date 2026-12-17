@@ -1,3 +1,4 @@
+import { isGeometricParticleAppearance } from '../../domain/models/particleEmitter';
 import type { StageHistoryGroup } from '../../shared/stage/render-model';
 import type { EvaluatedLayerEffect } from '../../domain/models/layerEffectStack';
 import { ParticleSprites } from './ParticleSprites';
@@ -344,6 +345,7 @@ function StagePartImagesBody({
   }, [orderedParts, structuredImages]);
   const complete = orderedParts.every((part) => {
     if (part.nestedGroup) return true;
+    if (part.particleBatch && isGeometricParticleAppearance(part.particleBatch.appearance)) return true;
     if (!part.flaGraphic) {
       return images.has(part.id);
     }
@@ -492,13 +494,13 @@ function StagePartImagesBody({
       );
     }
     const image = images.get(part.id);
-    if (!image) return null;
-    if (part.particleBatch) return <Group key={part.id} listening={false} opacity={render.opacity}
+    if (part.particleBatch && (image || isGeometricParticleAppearance(part.particleBatch.appearance))) return <Group key={part.id} listening={false} opacity={render.opacity}
       x={render.x} y={render.y} offsetX={render.offsetX} offsetY={render.offsetY}
       scaleX={render.scaleX} scaleY={render.scaleY} rotation={render.rotationDeg}
       skewX={render.skewX ?? 0} skewY={render.skewY ?? 0}>
       <ParticleSprites image={image} batch={part.particleBatch} textures={structuredImages} width={render.width} height={render.height} />
     </Group>;
+    if (!image) return null;
     if (pinWarp && orderedParts.length === 1) {
       // #1460: one shared evaluated mesh, painted as clipped affine triangles
       // on Canvas 2D. Mesh vertices already live in Layer-local coordinates.

@@ -1,7 +1,7 @@
 import { ParticleAdvancedControls } from './ParticleAdvancedControls';
 import { useState, useSyncExternalStore } from 'react';
 import type { Layer, Project, Shot } from '../../domain';
-import { DEFAULT_PARTICLE_EMITTER, type ParticleEmitter } from '../../domain/models/particleEmitter';
+import { DEFAULT_PARTICLE_EMITTER, isGeometricParticleAppearance, type ParticleEmitter } from '../../domain/models/particleEmitter';
 import { setParticleEmitter } from '../../domain/services/ParticleEmitterService';
 import { editorProjectStore } from '../stores/EditorProjectStore';
 import { selectionStore } from '../stores/selectionStore';
@@ -22,9 +22,10 @@ const numberFields = [
 function EmitterForm({ project, selected, shot, timeMs, disabled }: {
   project: Project; selected?: Layer; shot: Shot; timeMs: number; disabled: boolean;
 }) {
-  const [draft, setDraft] = useState<ParticleEmitter>(() => selected?.particleEmitter ??
-    { ...DEFAULT_PARTICLE_EMITTER, startMs: timeMs });
   const images = project.assets.filter(row => row.kind === 'image' && !row.flaGraphicFrame);
+  const [draft, setDraft] = useState<ParticleEmitter>(() => selected?.particleEmitter ??
+    { ...DEFAULT_PARTICLE_EMITTER, startMs: timeMs, ...(!images.length ? { appearance: { kind: 'disc' as const, color: '#ffb75a' } } : {}) });
+  const geometric = isGeometricParticleAppearance(draft.appearance);
   const [assetId, setAssetId] = useState(selected?.source.kind === 'asset' ? selected.source.assetId : '');
   const [error, setError] = useState('');
   return <form onSubmit={event => {
@@ -32,7 +33,7 @@ function EmitterForm({ project, selected, shot, timeMs, disabled }: {
     if (disabled) return;
     try {
       const result = editorProjectStore.editProjectWithResult(project => {
-        const changed = setParticleEmitter(project, shot.id, { layerId: selected?.id, assetId, emitter: draft });
+        const changed = setParticleEmitter(project, shot.id, { layerId: selected?.id, assetId: assetId || (geometric ? null : undefined), emitter: draft });
         return { project: changed.project, value: changed.layer.id };
       }, selected ? '编辑粒子发射器' : '放置粒子发射器');
       selectionStore.setSelectedLayerIds([result.value], result.value);
@@ -40,8 +41,8 @@ function EmitterForm({ project, selected, shot, timeMs, disabled }: {
     } catch (cause) { setError(cause instanceof Error ? cause.message : '未保存发射器。'); }
   }}>
     <div className="animation-curve-fields">
-      <label>粒子图片<select value={assetId} onChange={event => setAssetId(event.target.value)} required>
-        <option value="">请选择项目图片</option>
+      <label>粒子图片<select value={assetId} onChange={event => setAssetId(event.target.value)} required={!geometric}>
+        <option value="">{geometric ? '内置几何尺寸，不使用图片' : '请选择项目图片'}</option>
         {images.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}
       </select></label>
       <label>发射类型<select value={draft.mode} onChange={event => setDraft({ ...draft, mode: event.target.value as ParticleEmitter['mode'] })}>
@@ -55,11 +56,11 @@ function EmitterForm({ project, selected, shot, timeMs, disabled }: {
       </select></label>
     </div>
     <ParticleAdvancedControls project={project} shot={shot} selected={selected} draft={draft} setDraft={setDraft} timeMs={timeMs} />
-    <Button type="submit" variant="secondary" disabled={disabled || !assetId}>{selected ? '保存发射器设置' : '在画布放置发射器'}</Button>
-    {selected && <Button type="button" variant="secondary" disabled={disabled}
-      onClick={() => editorProjectStore.editProject(project => setParticleEmitter(project, shot.id, { layerId: selected.id, emitter: null }).project,
+    <Button type="submit" variant="secondary" disabled={disabled || !geometric && !assetId}>{selected ? '保存发射器设置' : '在画布放置发射器'}</Button>
+    {selected && (selected.source.kind === 'asset' || assetId) && <Button type="button" variant="secondary" disabled={disabled}
+      onClick={() => editorProjectStore.editProject(project => setParticleEmitter(project, shot.id, { layerId: selected.id, assetId: assetId || undefined, emitter: null }).project,
         '移除发射器设置')}>恢复为普通图层</Button>}
-    {images.length === 0 && <p>先将一张粒子图片导入项目，透明 PNG 可保留柔边。</p>}
+    {images.length === 0 && !geometric && <p>纹理需要图片。也可以直接选择内置几何外观。</p>}
     {error && <p role="alert">{error}</p>}
   </form>;
 }

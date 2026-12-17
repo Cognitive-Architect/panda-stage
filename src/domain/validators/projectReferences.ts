@@ -713,7 +713,7 @@ export function validateProjectReferences(
         }
         return;
       }
-      if (layer.source.kind === 'control') return;
+      if (layer.source.kind === 'control' || layer.source.kind === 'particle') return;
       if (layer.source.kind === 'composition') {
         const definition = compositions.get(layer.source.compositionId);
         if (!definition) addIssue(context,

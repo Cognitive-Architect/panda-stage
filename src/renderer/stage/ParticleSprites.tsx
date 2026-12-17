@@ -27,7 +27,7 @@ function tint(image: CanvasImageSource, color: string, width: number, height: nu
 
 /** One existing Konva canvas draw pass; every particle is a small plain drawing operation. */
 export function ParticleSprites({ image, batch, width, height, textures }: {
-  image: CanvasImageSource;
+  image?: CanvasImageSource;
   batch: ParticleBatch;
   width: number;
   height: number;
@@ -50,7 +50,7 @@ export function ParticleSprites({ image, batch, width, height, textures }: {
       const appearance = batch.appearance;
       if (!appearance || appearance.kind === 'texture' || appearance.kind === 'graphic' || appearance.kind === 'sequence') {
         const texture = sprite.assetId ? textures?.get(sprite.assetId) ?? image : image;
-        canvas.drawImage(sprite.color ? tint(texture, sprite.color, width, height) : texture, -w / 2, -h / 2, w, h);
+        if (texture) canvas.drawImage(sprite.color ? tint(texture, sprite.color, width, height) : texture, -w / 2, -h / 2, w, h);
       } else {
         canvas.fillStyle = sprite.color ?? appearance.color;
         if (appearance.kind === 'disc') {

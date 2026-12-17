@@ -2,7 +2,7 @@ import { CompositionCropSchema } from './compositionCrop';
 import { LayerProceduralControllersSchema } from './layerProceduralMotion';
 import { LayerAdjustmentSchema } from './layerAdjustment';
 import { LayerEffectStackSchema } from './layerEffectStack';
-import { ParticleEmitterSchema } from './particleEmitter';
+import { ParticleEmitterSchema, isGeometricParticleAppearance } from './particleEmitter';
 import { CompositionPlaybackSchema } from './compositionPlayback';
 import { CompositionParameterOverridesSchema } from './compositionParameters';
 import { CreativeActionBindingSchema } from './creativeActionBinding';
@@ -85,6 +85,7 @@ export const LayerSourceSchema = z.discriminatedUnion('kind', [
   AnimationLayerSourceSchema,
   VideoLayerSourceSchema,
   z.strictObject({ kind: z.literal('composition'), compositionId: IdSchema }),
+  z.strictObject({ kind: z.literal('particle') }),
   z.object({ kind: z.literal('control') }).strict(),
 ]);
 
@@ -479,8 +480,11 @@ export const LayerSchema = z
     pinWarp: PinWarpSchema.optional(),
   })
   .superRefine((layer, context) => {
-    if (layer.particleEmitter && (layer.source.kind !== 'asset' || layer.pinWarp || layer.maskTargets?.length)) {
-      context.addIssue({ code: 'custom', path: ['particleEmitter'], message: '粒子发射器须使用图片，且不能兼作网格蒙皮或遮罩来源。' });
+    if (layer.particleEmitter && ((layer.source.kind !== 'asset' && layer.source.kind !== 'particle') || layer.pinWarp || layer.maskTargets?.length)) {
+      context.addIssue({ code: 'custom', path: ['particleEmitter'], message: '粒子发射器不能兼作网格蒙皮或遮罩来源。' });
+    }
+    if (layer.source.kind === 'particle' && !isGeometricParticleAppearance(layer.particleEmitter?.appearance)) {
+      context.addIssue({ code: 'custom', path: ['particleEmitter'], message: '无图片发射器须使用几何外观。' });
     }
     if (layer.adjustment && layer.source.kind !== 'control') context.addIssue({
       code: 'custom', path: ['adjustment'], message: '调整层必须是不可见的控制图层。',
