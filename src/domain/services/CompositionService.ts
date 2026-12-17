@@ -1,3 +1,4 @@
+import { effectEnabledAt, isTemporalLayerEffect } from '../layer-effect-stack';
 import { exportFrameTimeMs, frameIndexForTimeMs, frameTimeMs } from '../timeline/frame-grid';
 import { CompositionPlaybackSchema, type CompositionPlayback } from '../models/compositionPlayback';
 import { sampleCompositionSource } from '../composition-source-time';
@@ -322,7 +323,8 @@ function flattenAdjustmentTargets(layer: Layer, layerIds: readonly string[]) {
   if (!layer.adjustment) return layer;
   // A scope which hit nothing before flattening must not pick up newly
   // separated layers after the stable sort is renumbered.
-  if (!layerIds.length) return { ...layer, adjustment: { enabled: false, scope: { kind: 'below' as const } } };
+  if (layer.adjustment.scope.kind === 'objects' && (!layerIds.length || layerIds.length > 64))
+    return { ...layer, adjustment: { ...layer.adjustment, scope: { kind: 'below', layerIds: [...layerIds] } } };
   return { ...layer, adjustment: { ...layer.adjustment, scope: { ...layer.adjustment.scope, layerIds: [...layerIds] } } };
 }
 
@@ -331,6 +333,7 @@ export function planCompositionUnwrap(project: Project, shotId: string, layerId:
   const effective = effectiveCompositionContent(project, definition, layer);
   const source = effective.content;
   const blockers = new Set<string>(effective.warnings);
+  const notices: string[] = [];
   const width = parent?.width ?? project.width, height = parent?.height ?? project.height;
   if (shotApproval(project, shotId)?.status === 'approved') blockers.add('请先解除镜头定稿。');
   if (project.shotTakes?.some(item => item.shotId === shotId && item.takes.length > 1))
@@ -360,7 +363,7 @@ export function planCompositionUnwrap(project: Project, shotId: string, layerId:
     blockers.add('外层仍有事件、层级、时间链接或遮罩指向此实例；请处理这些关系后再展开。');
   const single = source.layers.length === 1 ? source.layers[0] : undefined;
   const redirectGrade = single && (single.source.kind === 'character' || single.source.kind === 'asset') ? single.id : undefined;
-  const outsideAdjustmentTargets = new Map<string, readonly string[]>();
+  const adjustmentTargets = new Map<string, readonly string[]>();
   let keepParticleOrigin = false;
   for (const outside of shot.layers) {
     if (outside.id === layerId) continue;
@@ -376,26 +379,46 @@ export function planCompositionUnwrap(project: Project, shotId: string, layerId:
       continue;
     }
     const targetIds = inheritedAdjustmentTargets(shot, outside);
+    let replacementIds: string[] = [];
     if (targetIds.includes(layerId)) {
-      if (!redirectGrade) {
+      const renderable = outside.effectStack?.filter(effect => !isTemporalLayerEffect(effect.settings)) ?? [];
+      const active = outside.adjustment?.enabled && outside.visible ? renderable.filter(effect =>
+        effect.enabled && (effectEnabledAt(effect, 0) ||
+          effect.keys?.some(key => key.property === 'enabled' && key.value === true && key.timeMs < shot.durationMs))) : [];
+      const spatial = (effect: (typeof renderable)[number]) => effect.settings.kind !== 'grade' && effect.settings.kind !== 'silhouette';
+      if (!redirectGrade && active.length) {
         blockers.add(`调整层「${outside.name}」作用于整个合成，展开后不能保留整体效果。`);
         continue;
       }
-      if (outside.effectStack?.some(effect => effect.settings.kind !== 'grade' && effect.settings.kind !== 'silhouette')) {
+      if (active.some(spatial)) {
         blockers.add(`调整层「${outside.name}」的空间效果使用合成坐标；请保留合成，避免展开后改变方向或范围。`);
         continue;
       }
+      if (renderable.some(spatial) || !redirectGrade && renderable.length)
+        notices.push(`已保留调整层「${outside.name}」的设置；以后启用未生效的空间或整体效果时，请检查作用方向与范围。`);
+      replacementIds = redirectGrade ? [redirectGrade] : source.layers.filter(row => row.source.kind !== 'control').map(row => row.id);
     }
-    if (targetIds.length > MAX_FLATTENED_ADJUSTMENT_TARGETS) {
-      blockers.add(`调整层「${outside.name}」作用范围过大，请保留合成或分组后再展开。`);
-      continue;
-    }
-    outsideAdjustmentTargets.set(outside.id, targetIds.map(id => id === layerId ? redirectGrade! : id));
+    adjustmentTargets.set(outside.id, targetIds.flatMap(id => id === layerId ? replacementIds : [id]));
   }
   for (const row of source.layers) {
-    const scope = row.adjustment?.scope;
-    if (scope && !scope.layerIds && inheritedAdjustmentTargets(source, row).length > MAX_FLATTENED_ADJUSTMENT_TARGETS)
-      blockers.add(`内层调整「${row.name}」作用范围过大，请保留合成或分组后再展开。`);
+    if (row.adjustment) adjustmentTargets.set(row.id, inheritedAdjustmentTargets(source, row));
+  }
+  // Only freeze scopes whose actual eligibility changes at the new z-order.
+  // An empty result for a mask is a legitimate enabled mask, not a disabled grade.
+  const orderedLayers = [...shot.layers].sort((a, b) => a.zIndex - b.zIndex).flatMap(row =>
+    row.id === layerId ? [...source.layers].sort((a, b) => a.zIndex - b.zIndex) : [row],
+  ).map((row, zIndex) => ({ ...row, zIndex }));
+  const plannedShot = { ...shot, layers: orderedLayers };
+  for (const row of orderedLayers) {
+    const expected = adjustmentTargets.get(row.id);
+    if (!expected || !row.adjustment) continue;
+    const actual = new Set(inheritedAdjustmentTargets(plannedShot, row));
+    if (!row.adjustment.scope.layerIds?.includes(layerId) && expected.length === actual.size && expected.every(id => actual.has(id))) {
+      adjustmentTargets.delete(row.id);
+      continue;
+    }
+    if (expected.length > MAX_FLATTENED_ADJUSTMENT_TARGETS)
+      blockers.add(`调整层「${row.name}」作用范围过大，请保留合成或分组后再展开。`);
   }
   const collides = (a: readonly { id: string }[], b: readonly { id: string }[]) => {
     const ids = new Set(a.map(item => item.id));
@@ -413,14 +436,14 @@ export function planCompositionUnwrap(project: Project, shotId: string, layerId:
     const external = outsideMarkers.get(row.id);
     return external && (external.name !== row.name || external.timeMs !== row.timeMs);
   })) blockers.add('同一时间标记在内外已有不同修改，请保留合成或先统一标记。');
-  return { parent, shot, layer, definition, source, restoredBindings, outsideAdjustmentTargets,
+  return { parent, shot, layer, definition, source, restoredBindings, adjustmentTargets, notices,
     residual: hasResidual ? residual : undefined, keepParticleOrigin, blockers: [...blockers] };
 }
 
 export function unwrapCompositionInstance(project: Project, shotId: string, layerId: string, dependencies: CompositionDependencies = {}) {
   const planned = planCompositionUnwrap(project, shotId, layerId);
   if (planned.blockers.length) throw new Error(planned.blockers.join('；'));
-  const { shot, parent, source, restoredBindings, outsideAdjustmentTargets, residual, keepParticleOrigin } = planned;
+  const { shot, parent, source, restoredBindings, adjustmentTargets, residual, keepParticleOrigin, notices } = planned;
   const at = (dependencies.now ?? (() => new Date()))().toISOString();
   const rawTail = (shot.retainedBeyondDuration || source.retainedBeyondDuration) ? {
     timelineEvents: [...shot.retainedBeyondDuration?.timelineEvents ?? [], ...source.retainedBeyondDuration?.timelineEvents ?? []],
@@ -434,16 +457,17 @@ export function unwrapCompositionInstance(project: Project, shotId: string, laye
   const inside = [...source.layers].sort((a, b) => a.zIndex - b.zIndex).map(item => {
     const rooted = residual && !item.parentLayerId ? { ...item, parentSpaceOffset: item.parentSpaceOffset
       ? multiplyAffineMatrices(residual, item.parentSpaceOffset) : residual } : item;
-    return item.adjustment ? flattenAdjustmentTargets(rooted, inheritedAdjustmentTargets(source, item)) : rooted;
+    const targetIds = adjustmentTargets.get(item.id);
+    return targetIds ? flattenAdjustmentTargets(rooted, targetIds) : rooted;
   });
-  const origin = keepParticleOrigin ? LayerSchema.parse({ id: planned.layer.id, name: `${planned.layer.name} · 粒子锚点`,
+  const origin = keepParticleOrigin ? LayerSchema.parse({ id: planned.layer.id, name: planned.layer.name,
     source: { kind: 'control' }, anchor: planned.layer.anchor, x: planned.layer.x, y: planned.layer.y,
     parentSpaceOffset: residual, zIndex: planned.layer.zIndex, visible: true, locked: planned.layer.locked, flipX: false }) : undefined;
   const outerMarkerIds = new Set(shot.timelineMarkers?.map(row => row.id));
   const updated = (parent ? CompositionContentSchema : ShotSchema).parse({ ...shot,
     layers: [...shot.layers].sort((a, b) => a.zIndex - b.zIndex).flatMap(item => {
       if (item.id === layerId) return origin ? [...inside, origin] : inside;
-      const targetIds = outsideAdjustmentTargets.get(item.id);
+      const targetIds = adjustmentTargets.get(item.id);
       return [targetIds ? flattenAdjustmentTargets(item, targetIds) : item];
     }).map((item, zIndex) => {
         const target = item.parentAttachment?.target;
@@ -460,7 +484,7 @@ export function unwrapCompositionInstance(project: Project, shotId: string, laye
     ...(shot.recurringRules || source.recurringRules ? { recurringRules: [...shot.recurringRules ?? [], ...source.recurringRules ?? []] } : {}),
     ...(rawTail ? { retainedBeyondDuration: rawTail } : {}),
   });
-  return { layerIds: inside.map(item => item.id), project: ProjectSchema.parse({ ...project, updatedAt: at,
+  return { layerIds: inside.map(item => item.id), notices, project: ProjectSchema.parse({ ...project, updatedAt: at,
     shots: parent ? project.shots : project.shots.map(item => item.id === shotId ? updated : item),
     compositions: project.compositions?.map(item => item.id === parent?.id ? { ...item, content: updated, updatedAt: at } : item),
   }) };

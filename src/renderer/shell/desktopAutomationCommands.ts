@@ -1213,9 +1213,10 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       command: command.name, compositions: (current.project.compositions ?? []).map(item =>
         ({ id: item.id, name: item.name, contentId: item.content.id, width: item.width, height: item.height, durationMs: item.content.durationMs })),
     });
-    if (command.name === 'composition.plan-unwrap') return outcome(current.revision, { command: command.name,
-      blockers: planCompositionUnwrap(editorProjectStore.getEditingSnapshot()!.project, command.shotId, command.layerId).blockers,
-    });
+    if (command.name === 'composition.plan-unwrap') {
+      const { blockers, notices } = planCompositionUnwrap(editorProjectStore.getEditingSnapshot()!.project, command.shotId, command.layerId);
+      return outcome(current.revision, { command: command.name, blockers, notices });
+    }
     if (command.name === 'composition.independent') {
       const changed = editorProjectStore.editProjectWithResult(project => {
         const result = forkCompositionInstance(project, command.shotId, command.layerId, command.title);
@@ -1226,7 +1227,7 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
     if (command.name === 'composition.unwrap') {
       const changed = editorProjectStore.editProjectWithResult(project => {
         const result = unwrapCompositionInstance(project, command.shotId, command.layerId);
-        return { project: result.project, value: { layerIds: result.layerIds } };
+        return { project: result.project, value: { layerIds: result.layerIds, notices: result.notices } };
       }, '展开合成实例');
       return outcome(current.revision, { command: command.name, ...changed.value });
     }

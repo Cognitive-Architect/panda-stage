@@ -23,6 +23,7 @@ export function CompositionWorkspaceControls({ disabled = false }: { disabled?: 
   const [width, setWidth] = useState('1920'), [height, setHeight] = useState('1080'), [duration, setDuration] = useState('2');
   const [selected, setSelected] = useState('');
   const [error, setError] = useState('');
+  const [unwrapNotice, setUnwrapNotice] = useState('');
   const [sealPreview, setSealPreview] = useState<{
     shotId: string; name: string; layers: string[]; audio: string[]; revision: number; instanceId: number | null;
     blockers: string[]; media: CompositionSealMedia;
@@ -30,7 +31,7 @@ export function CompositionWorkspaceControls({ disabled = false }: { disabled?: 
   const current = editorProjectStore.getCompositionDefinition();
   if (!snapshot) return null;
   const run = (fn: () => void) => {
-    try { fn(); setError(''); }
+    try { setUnwrapNotice(''); fn(); setError(''); }
     catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); }
   };
   const compositionId = selected || snapshot.project.compositions?.[0]?.id;
@@ -117,9 +118,10 @@ export function CompositionWorkspaceControls({ disabled = false }: { disabled?: 
         <Button disabled={disabled} variant="secondary" onClick={() => run(() => {
           const expanded = editorProjectStore.editProjectWithResult(project => {
             const result = unwrapCompositionInstance(project, shotId, instance.id);
-            return { project: result.project, value: result.layerIds };
+            return { project: result.project, value: { layerIds: result.layerIds, notices: result.notices } };
           }, '展开合成实例');
-          selectionStore.setSelectedLayerIds(expanded.value);
+          selectionStore.setSelectedLayerIds(expanded.value.layerIds);
+          setUnwrapNotice(expanded.value.notices.join('；'));
         })}>原位展开</Button>
       </>}
       {current && <details>
@@ -165,6 +167,7 @@ export function CompositionWorkspaceControls({ disabled = false }: { disabled?: 
       </>}
       <CompositionParameterControls disabled={disabled} editing={current} instance={instance} shotId={shotId} project={snapshot.project} />
       {error && <p role="alert">{error}</p>}
+      {unwrapNotice && <p role="status">{unwrapNotice}</p>}
     </div>
   </details>;
 }

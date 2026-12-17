@@ -483,8 +483,9 @@ it('preserves detached particle position and keeps a same-z grade off the unwrap
   } });
   const grade = setAdjustmentLayer(emitter.project, IDS.shot, { adjustment: { enabled: true, scope: { kind: 'below' } },
     effectStack: [{ id: randomUUID(), enabled: true, settings: { kind: 'grade', hue: 0, saturation: 1, brightness: 1.5, contrast: 1 } }] });
+  const longName = '锚'.repeat(200);
   const detached = ProjectSchema.parse({ ...grade.project, shots: grade.project.shots.map(shot => ({ ...shot,
-    layers: shot.layers.map(layer => layer.id === sealed.instance.id ? { ...layer, zIndex: 1,
+    layers: shot.layers.map(layer => layer.id === sealed.instance.id ? { ...layer, name: longName, zIndex: 1,
       parentSpaceOffset: { a: 1, b: 0, c: 0, d: 1, tx: 40, ty: 0 } } : layer.id === grade.layer.id ? { ...layer, zIndex: 1 }
       : layer.id === IDS.layerBg ? { ...layer, zIndex: 0 } : { ...layer, zIndex: 3 }),
   })) });
@@ -503,6 +504,7 @@ it('preserves detached particle position and keeps a same-z grade off the unwrap
   const flat = unwrapCompositionInstance(detached, IDS.shot, sealed.instance.id).project;
   expect(sample(detached).length).toBeGreaterThan(0);
   expect(sample(flat)).toEqual(sample(detached));
+  expect(flat.shots[0]?.layers.find(row => row.id === sealed.instance.id)?.name).toBe(longName);
   expect(flat.shots[0]?.layers.find(row => row.id === IDS.layerChar)?.parentSpaceOffset).toMatchObject({ tx: 40 });
   expect(passes(flat, IDS.layerChar)).toEqual([]);
   expect(passes(flat, IDS.layerBg)).toEqual([grade.layer.id]);
@@ -521,6 +523,45 @@ it('rejects moving an outside spatial shadow from composition space into a rotat
   expect(planCompositionUnwrap(effect.project, IDS.shot, sealed.instance.id).blockers)
     .toContainEqual(expect.stringContaining('右侧红影'));
   expect(() => unwrapCompositionInstance(effect.project, IDS.shot, sealed.instance.id)).toThrow(/合成坐标/);
+});
+
+it('keeps a valid no-target mask scope and enabled state after expanding an unrelated instance', async () => {
+  const { setAdjustmentLayer } = await import('../../src/domain/services/AdjustmentLayerService');
+  const sealed = sealComposition(buildProject(), IDS.shot, { name: '无关合成', layerIds: [IDS.layerChar] });
+  const mask = { kind: 'mask' as const, maskLayerId: IDS.layerBg };
+  const effect = setAdjustmentLayer(sealed.project, IDS.shot, { zIndex: 1,
+    adjustment: { enabled: true, scope: mask },
+    effectStack: [{ id: randomUUID(), enabled: true, settings: { kind: 'grade', hue: 0, saturation: 1, brightness: 1.5, contrast: 1 } }],
+  });
+  const arranged = ProjectSchema.parse({ ...effect.project, shots: effect.project.shots.map(shot => ({ ...shot,
+    layers: shot.layers.map(layer => ({ ...layer, zIndex: layer.id === IDS.layerBg ? 0 :
+      layer.id === effect.layer.id ? 1 : layer.id === sealed.instance.id ? 2 : 3 })),
+  })) });
+  const unwrapped = unwrapCompositionInstance(arranged, IDS.shot, sealed.instance.id).project;
+  expect(unwrapped.shots[0]?.layers.find(layer => layer.id === effect.layer.id)?.adjustment)
+    .toEqual({ enabled: true, scope: mask });
+});
+
+it('allows disabled shadows and filtered temporal effects to remain configured after a safe unwrap', async () => {
+  const { setAdjustmentLayer } = await import('../../src/domain/services/AdjustmentLayerService');
+  const sealed = sealComposition(buildProject(), IDS.shot, { name: '单个图块', layerIds: [IDS.layerAsset] });
+  const stack = [
+    { id: randomUUID(), enabled: true, settings: { kind: 'grade' as const, hue: 0, saturation: 1, brightness: 1.5, contrast: 1 } },
+    { id: randomUUID(), enabled: false, settings: { kind: 'shadow' as const, radius: 0, color: '#ff0000', x: 8, y: 0, strength: 1 } },
+  ];
+  const effect = setAdjustmentLayer(sealed.project, IDS.shot, { title: '带备用阴影',
+    adjustment: { enabled: true, scope: { kind: 'objects', layerIds: [sealed.instance.id] } }, effectStack: stack,
+  });
+  const plan = planCompositionUnwrap(effect.project, IDS.shot, sealed.instance.id);
+  expect(plan.blockers).toEqual([]);
+  const result = unwrapCompositionInstance(effect.project, IDS.shot, sealed.instance.id);
+  expect(result.notices).toEqual([expect.stringContaining('带备用阴影')]);
+  expect(result.project.shots[0]?.layers.find(layer => layer.id === effect.layer.id)?.effectStack).toEqual(stack);
+  const temporal = setAdjustmentLayer(sealed.project, IDS.shot, { title: '仅过滤的运动模糊',
+    adjustment: { enabled: true, scope: { kind: 'objects', layerIds: [sealed.instance.id] } },
+    effectStack: [{ id: randomUUID(), enabled: true, settings: { kind: 'motion-blur', count: 5, offsetMs: 8, intervalMs: 8, strength: 0.27, decay: 0.82, tint: false, color: '#ffffff' } }],
+  });
+  expect(planCompositionUnwrap(temporal.project, IDS.shot, sealed.instance.id).blockers).toEqual([]);
 });
 
 it.each([64, 65])('preserves a below adjustment on %i flattened internal layers without leaking to the outside', async count => {
