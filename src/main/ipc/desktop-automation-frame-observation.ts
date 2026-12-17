@@ -187,7 +187,29 @@ type Job = {
   renderSettings: ExportOutputConfiguration; region?: ExportObservationRegion; error?: string; owned?: OwnedFrames; parent?: string; parentIdentity?: BigIntStats; expiry?: ReturnType<typeof setTimeout>;
 };
 
+type Sample = ReturnType<typeof evaluateSample>;
+function compareLayers(before: Pick<Sample, 'state'>, after: Pick<Sample, 'state'>) {
+  const baseline = new Map(before.state.layers.map(layer => [layer.layerId, layer]));
+  const observed = new Map(after.state.layers.map(layer => [layer.layerId, layer]));
+  const layerIds = new Set([...baseline.keys(), ...observed.keys()]);
+  const truncated = before.state.truncated || after.state.truncated;
+  const sampledLayerIds = [...layerIds].filter(id => {
+    const left = baseline.get(id), right = observed.get(id);
+    return (!truncated || Boolean(left && right)) && JSON.stringify(left) !== JSON.stringify(right);
+  });
+  return { sampledLayerIds, truncated };
+}
+
+function mediaWarnings(job: Job) {
+  const missing = job.issues?.filter(issue => issue.code === 'REQUIRED_MEDIA_UNAVAILABLE');
+  return missing?.length ? { anomalies: missing.slice(0, 24).map(issue => ({
+    code: 'missing-asset', severity: 'warning', layerIds: [], location: issue.location, message: issue.problem,
+  })) } : {};
+}
+
+type UnpairedSample = { shotTimeMs: number; beatLabel?: string };
 type Difference = {
+  unmatchedFirst: UnpairedSample[]; unmatchedCandidate: UnpairedSample[]; truncated: boolean;
   pairs: { firstTimeMs: number; candidateTimeMs: number; beatLabel?: string }[];
   changedLayerIds: string[]; cameraChanged: boolean; comparedFiles?: number; differingFiles?: number;
 };
@@ -295,7 +317,7 @@ function checkedFramePaths(job: Job) {
 }
 
 /** App-managed temporary frames. Never follow or delete replacements in the returned folder. */
-async function clearObservation(job: Job): Promise<void> {
+async function clearObservation(job: Job, partial?: ReadonlySet<string>): Promise<void> {
   if (!job.parent || !job.parentIdentity ||
       !sameDirectoryIdentity(await lstat(job.parent, { bigint: true }).catch(() => null), job.parentIdentity)) return;
   const owned = job.owned;
@@ -303,11 +325,13 @@ async function clearObservation(job: Job): Promise<void> {
     const dir = await lstat(owned.directory, { bigint: true }).catch(() => null);
     if (path.dirname(owned.directory) !== job.parent || !sameDirectoryIdentity(dir, owned.identity)) return;
     for (const [file, original] of owned.files) {
+      if (partial && !partial.has(file)) continue;
       const current = await lstat(file, { bigint: true }).catch(() => null);
       if (path.dirname(file) === owned.directory && sameFileIdentity(current, original)) {
         await unlink(file).catch(() => undefined);
       }
     }
+    if (partial) return;
     await rmdir(owned.directory).catch(() => undefined);
   }
   if (job.parent) await rmdir(job.parent).catch(() => undefined);
@@ -357,7 +381,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         : { revision: job.revision, instanceId: job.instanceId }),
       shotId: job.shotId, snapshotId: job.snapshotId,
       nativeJobId: job.nativeJobId, totalFrames: job.count, completedFrames: native?.completedFrames ?? (job.status === 'completed' ? job.count : 0),
-      ...(!job.geometry && { renderSettings: job.renderSettings }), issues: job.issues, error: job.error,
+      ...(!job.geometry && { renderSettings: job.renderSettings }), issues: job.issues, error: job.error, ...mediaWarnings(job),
       ...(job.region ? { captureRegion: { space: 'output-pixels', ...job.region } } : {}),
       ...(job.milestones ? { milestones: job.milestones } : {}),
       diagnostics: native?.diagnostics, deliveryWarnings: native?.deliveryWarnings,
@@ -390,7 +414,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           ...(job.frames && { frames: job.frames.map(({ path, width, height, shotTimeMs, anomalies }, i) =>
             ({ path: read(path), width, height, shotTimeMs, beatLabel: job.beatLabels?.[i], ...(anomalies.length && { anomalies }) })) }),
         }),
-        ...(job.error && { error: job.error }), ...(job.issues && { issues: job.issues }),
+        ...(job.error && { error: job.error }), ...(job.issues && { issues: job.issues }), ...mediaWarnings(job),
       };
     }),
   });
@@ -506,14 +530,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       if (job.frames && prior?.frames && prior.snapshotId && cmd.compareToJobId) {
         const pairs = job.frames.map((after, index): PairedFrame => {
           const before = prior.frames![index]!;
-          const baseline = new Map(before.state.layers.map(layer => [layer.layerId, layer]));
-          const observed = new Map(after.state.layers.map(layer => [layer.layerId, layer]));
-          const layerIds = new Set([...baseline.keys(), ...observed.keys()]);
-          const truncated = before.state.truncated || after.state.truncated;
-          const sampledLayerIds = [...layerIds].filter(id => {
-            const left = baseline.get(id), right = observed.get(id);
-            return (!truncated || Boolean(left && right)) && JSON.stringify(left) !== JSON.stringify(right);
-          });
+          const { sampledLayerIds, truncated } = compareLayers(before, after);
           return { shotTimeMs: after.shotTimeMs, beforePath: before.path,
             afterPath: after.path, stateChanges: { camera: JSON.stringify(before.state.camera) !== JSON.stringify(after.state.camera),
               sampledLayerIds, truncated } };
@@ -688,7 +705,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
             const plan = per.get(variant.id);
             const times = common ?? (plan && resolveTimes(plan.samples, target));
             if (!times || (plan?.beatLabels && plan.beatLabels.length !== times.length)) throw new Error('Select one label per sample.');
-            if (!geometryOnly && (remainingPixels -= delivery.width * delivery.height * times.length) < 0) {
+            const cost = delivery.width * delivery.height * times.length;
+            if (!geometryOnly && cost > remainingPixels) {
               throw new Error('This candidate exceeds the observation pixel budget.');
             }
             if (times.some(time => time >= target.durationMs)) throw new Error('The common sample times are outside this candidate.');
@@ -711,6 +729,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
               row.job = job;
               continue;
             }
+            remainingPixels -= cost;
             row.job = job;
             active = job;
             job.completion = run(job, projectRoot, { ...frozenBaseline, project: preview }, cmd, times, undefined, workspace);
@@ -747,7 +766,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         const samples = current?.frames ?? current?.samples;
         if (!samples || current?.status !== 'completed') continue;
         const used = new Set<number>(), changed = new Set<string>();
-        const diff: Difference = { pairs: [], changedLayerIds: [], cameraChanged: false,
+        const diff: Difference = { unmatchedFirst: [], unmatchedCandidate: [], truncated: false, pairs: [], changedLayerIds: [], cameraChanged: false,
           ...(current.frames && { comparedFiles: 0, differingFiles: 0 }) };
         for (const [i, left] of first.entries()) {
           if (batch.cancelling) return;
@@ -755,16 +774,17 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           const j = samples.findIndex((frame, index) => !used.has(index) && (batch.mode === 'same-time'
             ? frame.shotTimeMs === left.shotTimeMs : reference.beatLabels || current.beatLabels
               ? !!beat && current.beatLabels?.[index] === beat : index === i));
-          if (j < 0) continue;
+          if (j < 0) {
+            diff.unmatchedFirst.push({ shotTimeMs: left.shotTimeMs, beatLabel: beat });
+            continue;
+          }
           used.add(j);
           const right = samples[j]!;
           diff.pairs.push({ firstTimeMs: left.shotTimeMs, candidateTimeMs: right.shotTimeMs, beatLabel: beat });
           if (JSON.stringify(left.state.camera) !== JSON.stringify(right.state.camera)) diff.cameraChanged = true;
-          const a = new Map(left.state.layers.map(layer => [layer.layerId, layer]));
-          const b = new Map(right.state.layers.map(layer => [layer.layerId, layer]));
-          for (const id of new Set([...a.keys(), ...b.keys()])) {
-            if (JSON.stringify(a.get(id)) !== JSON.stringify(b.get(id))) changed.add(id);
-          }
+          const layers = compareLayers(left, right);
+          diff.truncated ||= layers.truncated;
+          for (const id of layers.sampledLayerIds) changed.add(id);
           if (reference.frames && current.frames) {
             const before = await readCapturedFrame(reference, reference.frames[i]!.path, batch);
             const after = await readCapturedFrame(current, current.frames[j]!.path, batch);
@@ -774,6 +794,9 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
             }
           }
         }
+        samples.forEach((sample, index) => {
+          if (!used.has(index)) diff.unmatchedCandidate.push({ shotTimeMs: sample.shotTimeMs, beatLabel: current.beatLabels?.[index] });
+        });
         diff.changedLayerIds = [...changed];
         row.diffFromFirst = diff;
       }
@@ -782,16 +805,21 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     const owner = batch.assessment.find(row => row.job?.status === 'completed')?.job;
     const owned = owner?.owned;
     if (!owner || !owned || !verifiedFrameReader(owner)(owner.frames?.[0]?.path ?? null)) return;
-    const paths = await writeRehearsalContactSheet(owned.directory, {
-      jobId: batch.id, setId: action.setId, goal: '排练对照', projectId, revision: batch.revision, shotId: action.shotId, mode: batch.mode,
-    }, batch.assessment.map(({ id, label, version, job, diffFromFirst, error }, index) => {
-      const read = verifiedFrameReader(job);
-      return { id, label, version, changed: variants[index]!.changes.length, error: error ?? job?.error, diffFromFirst,
-        frames: job?.frames?.map(({ path, frameIndex, shotTimeMs, width, height, anomalies }, i) => ({
-          path: read(path), frameIndex, shotTimeMs, width, height, anomalies, beatLabel: job.beatLabels?.[i],
-        })) ?? [] };
-    }), (file, identity) => owned.files.set(file, identity));
-    if (!batch.cancelling) batch.sheet = { owner, ...paths };
+    const partial = new Set<string>();
+    try {
+      const paths = await writeRehearsalContactSheet(owned.directory, {
+        jobId: batch.id, setId: action.setId, goal: '排练对照', projectId, revision: batch.revision, shotId: action.shotId, mode: batch.mode,
+      }, batch.assessment.map(({ id, label, version, job, diffFromFirst, error }, index) => {
+        const read = verifiedFrameReader(job);
+        return { id, label, version, changed: variants[index]!.changes.length, error: error ?? job?.error, diffFromFirst,
+          frames: job?.frames?.map(({ path, frameIndex, shotTimeMs, width, height, anomalies }, i) => ({
+            path: read(path), frameIndex, shotTimeMs, width, height, anomalies, beatLabel: job.beatLabels?.[i],
+          })) ?? [] };
+      }), (file, identity) => { owned.files.set(file, identity); partial.add(file); });
+      if (!batch.cancelling) batch.sheet = { owner, ...paths };
+    } finally {
+      if (!batch.sheet && partial.size) await clearObservation(owner, partial);
+    }
   }
 
   function cancelCapture() {

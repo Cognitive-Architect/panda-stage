@@ -7,6 +7,8 @@ export const DirectorReceiptSchema = z.strictObject({
   title: z.string().trim().min(1).max(160),
   shotIds: z.array(z.uuid()).min(1).max(32),
   sharedScope: z.literal(true).optional(),
+  sharedShotIds: z.array(z.uuid()).optional(),
+  coupledSceneShotIds: z.array(z.uuid()).optional(),
   changes: z.array(RehearsalChangeSchema).min(1).max(512),
   exactFrame: z.strictObject({ shotId: z.uuid(), layerId: z.uuid(), timeMs: z.number().int().nonnegative().safe() }).optional(),
   capture: z.strictObject({
@@ -27,7 +29,7 @@ export const DirectorReceiptSchema = z.strictObject({
 }), 'The exact observation frame must identify a changed layer.');
 export type DirectorReceipt = z.infer<typeof DirectorReceiptSchema>;
 const session = z.strictObject({ sessionId: z.uuid(), projectId: z.uuid(), instanceId: z.number().int().nonnegative() });
-const DirectorReverseGroupSchema = z.strictObject({ shotId: z.uuid(), kind: z.enum(['title', 'content']) });
+const DirectorReverseGroupSchema = z.strictObject({ shotId: z.uuid(), kind: z.enum(['title', 'content', 'shared']) });
 export type DirectorReverseGroup = z.infer<typeof DirectorReverseGroupSchema>;
 export const DesktopDirectorCommandSchema = z.strictObject({
   name: z.literal('director.review'), session, expectedRevision: z.number().int().nonnegative(),

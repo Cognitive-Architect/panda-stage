@@ -30,6 +30,7 @@ async function fixture(run: (setup: {
   root: string;
   observation: ReturnType<typeof createDesktopFrameObservationJobs>;
   renders: ExportRenderFrameRequest[];
+  renderer: FrameRenderer;
   loads: ExportLoadFormalRequest[];
   releaseJob: ReturnType<typeof vi.fn<(id: string) => void>>;
   result(targetJobId?: string): Promise<Record<string, unknown>>;
@@ -104,7 +105,7 @@ async function fixture(run: (setup: {
     return current;
   };
   try {
-    await run({ request, root, observation, renders, loads, releaseJob, result, moveControl, readProject: () => project });
+    await run({ request, root, observation, renders, renderer, loads, releaseJob, result, moveControl, readProject: () => project });
   } finally {
     // Never compete with a renderer that still owns the fixture directory,
     // including when an assertion fails before polling the terminal receipt.
@@ -506,5 +507,18 @@ it('keeps the first capture when cancelling a second candidate before it acquire
   }, false, false, () => available(), async signal => {
     second();
     await new Promise<void>((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+  });
+});
+
+it('cleans an interrupted PNG sequence after the first frame and allows immediate retry', async () => {
+  await fixture(async ({ request, root, observation, result, renderer, renders }) => {
+    const render = renderer.renderFrame.bind(renderer);
+    vi.spyOn(renderer, 'renderFrame').mockImplementationOnce(render).mockRejectedValueOnce(new Error('Capture failed'));
+    expect(observation.request(request, root).ok).toBe(true);
+    expect(await result()).toMatchObject({ status: 'failed' });
+    expect(renders).toHaveLength(1);
+    expect((await readdir(root)).filter(name => name.startsWith('panda-observe-'))).toEqual([]);
+    expect(observation.request({ ...request, jobId: secondJobId }, root).ok).toBe(true);
+    expect(await result(secondJobId)).toMatchObject({ status: 'completed', completedFrames: 2 });
   });
 });

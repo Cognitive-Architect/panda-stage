@@ -1,6 +1,8 @@
 import type { Project } from '../models/project';
 import type { AnimationInterpolationSchema } from '../models/animationKeys';
 import type { z } from 'zod';
+import { DialogueService } from './DialogueService';
+import { BATCH_SHIFTABLE_POINT_EVENT_TYPES } from './TimelineEventBatchService';
 import { snapToFrame } from '../timeline/frame-grid';
 import { materializeSharedSceneIntoShot } from './SharedSceneService';
 import { rehearsalSemanticContext } from './rehearsal-semantic-guards';
@@ -69,7 +71,7 @@ function keyed(value: unknown[], key: 'id' | 'timeMs' | 'track') {
   return result;
 }
 
-const SHARED_DEFINITION_FIELDS = new Set(['characters', 'sharedScenes', 'subtitleStyles']);
+const SHARED_DEFINITION_FIELDS = new Set(['characters', 'voiceProfiles', 'sharedScenes', 'subtitleStyles']);
 const UNORDERED_ID_COLLECTIONS = new Set(['timelineEvents', 'audioClips', 'dialogues', 'dialogueAnchors']);
 
 function isSharedDefinitionPath(path: readonly RehearsalSelector[]): boolean {
@@ -124,6 +126,7 @@ export function rehearsalChanges(
     shots: before,
     updatedAt: baseUpdatedAt,
     characters: baseCharacters,
+    voiceProfiles: baseVoices,
     sharedScenes: baseSharedScenes,
     subtitleStyles: baseSubtitleStyles,
     ...baseLockedDefinitions
@@ -132,6 +135,7 @@ export function rehearsalChanges(
     shots: after,
     updatedAt: draftUpdatedAt,
     characters: draftCharacters,
+    voiceProfiles: draftVoices,
     sharedScenes: draftSharedScenes,
     subtitleStyles: draftSubtitleStyles,
     ...draftLockedDefinitions
@@ -142,7 +146,7 @@ export function rehearsalChanges(
     before.some((shot, index) => shot.id !== after[index]?.id)) {
     throw new Error('Rehearsal cannot change assets or the Shot list.');
   }
-  const sharedDefsChanged = !equal(baseCharacters, draftCharacters) ||
+  const sharedDefsChanged = !equal(baseVoices, draftVoices) || !equal(baseCharacters, draftCharacters) ||
     !equal(baseSharedScenes ?? [], draftSharedScenes ?? []) ||
     !equal(baseSubtitleStyles ?? [], draftSubtitleStyles ?? []);
   if (sharedDefsChanged && !options.allowSharedDefinitions) {
@@ -163,6 +167,7 @@ export function rehearsalChanges(
     diff(shot, changed, [{ field: 'shots' }, { id: shot.id }]);
   });
   if (sharedDefsChanged) {
+    if (!equal(baseVoices, draftVoices)) diff(baseVoices, draftVoices, [{ field: 'voiceProfiles' }]);
     if (!equal(baseCharacters, draftCharacters)) {
       diff(baseCharacters, draftCharacters, [{ field: 'characters' }]);
     }
@@ -194,6 +199,10 @@ function changedDefinitions<T extends { id: string }>(before: readonly T[] = [],
 
 export function analyzeRehearsalSharedImpact(before: Project, after: Project): RehearsalSharedImpact {
   const sharedCharacterIds = changedDefinitions(before.characters, after.characters);
+  const voices = changedDefinitions(before.voiceProfiles, after.voiceProfiles);
+  for (const voice of [...before.voiceProfiles, ...after.voiceProfiles]) {
+    if (voices.has(voice.id)) sharedCharacterIds.add(voice.characterId);
+  }
   const changedSceneIds = changedDefinitions(before.sharedScenes, after.sharedScenes);
   const sharedSceneIds = new Set(changedSceneIds);
   const subtitleStyleIds = changedDefinitions(before.subtitleStyles, after.subtitleStyles);
@@ -218,8 +227,9 @@ export function analyzeRehearsalSharedImpact(before: Project, after: Project): R
     if (sharedSceneShotIds.has(shotId) || [previous, current].some(shot => shot && (
       (shot.sharedSceneLink && changedSceneIds.has(shot.sharedSceneLink.sharedSceneId)) ||
       shot.layers.some(layer => layer.source.kind === 'character' && sharedCharacterIds.has(layer.source.characterId)) ||
-      (shot.dialogues.length > 0 && subtitleStyleIds.has(shot.defaultSubtitleStyleId)) ||
-      shot.dialogues.some(dialogue => subtitleStyleIds.has(dialogue.subtitleStyleId))
+      subtitleStyleIds.has(shot.defaultSubtitleStyleId) ||
+      shot.dialogues.some(dialogue => subtitleStyleIds.has(dialogue.subtitleStyleId) ||
+        (dialogue.characterId && sharedCharacterIds.has(dialogue.characterId)))
     ))) affectedShotIds.add(shotId);
   }
 
@@ -343,10 +353,26 @@ function remapTime(value: number, options: RehearsalRetimeOptions, grid: boolean
   return grid ? snapToFrame(raw) : Math.round(raw);
 }
 
+export function rehearsalEventsConflict(project: Project, shotId: string, a: unknown, b: unknown) {
+  if (!isRecord(a) || !isRecord(b) || a.id === b.id || a.layerId !== b.layerId || a.type !== b.type) return false;
+  if (BATCH_SHIFTABLE_POINT_EVENT_TYPES.some(type => type === a.type)) {
+    return a.startMs === b.startMs && (a.type !== 'character-part-attachment' || a.partId === b.partId);
+  }
+  if ((a.type !== 'graphic-playback' && a.type !== 'character-action') ||
+      !(Number(a.startMs) < Number(b.endMs) && Number(b.startMs) < Number(a.endMs))) return false;
+  if (a.type === 'graphic-playback') return true;
+  const source = project.shots.find(shot => shot.id === shotId)?.layers.find(layer => layer.id === a.layerId)?.source;
+  const actor = source?.kind === 'character' && project.characters.find(character => character.id === source.characterId);
+  return !actor || actor.mode !== 'adaptive-parts' || ![a, b].every(event =>
+    actor.actions?.some(action => action.id === event.actionId && 'kind' in action));
+}
+
 function timingAnchored(project: Project, path: RehearsalSelector[], record: Record<string, unknown>) {
   if (typeof record.dialogueAnchorId === 'string') return true;
   const shot = project.shots.find(row => row.id === idOf(path[1]));
   const collection = fieldOf(path[2]), member = idOf(path[3]);
+  if (collection === 'audioClips' && member && shot?.dialogues.some(line => line.audioClipId === member)) return true;
+  if (record.type === 'mouth-pose' && record.dialogueId) return true;
   return Boolean(shot?.dialogueAnchors?.some(anchor =>
     collection === 'timelineEvents' && anchor.target.kind === 'event' && anchor.target.eventId === member ||
     collection === 'dialogues' && anchor.dialogueId === member));
@@ -377,6 +403,7 @@ function remapContainer(value: unknown, options: RehearsalRetimeOptions, duratio
     next.startMs = startMs;
     if (endMs !== undefined) next.endMs = endMs;
   }
+  if (isRecord(value.subtitleWindow)) next.subtitleWindow = remapContainer(value.subtitleWindow, options, durationMs);
   if (typeof value.playbackStartMs === 'number') {
     const origin = remapTime(value.playbackStartMs, options, false);
     if (origin === undefined) throw new Error('The Graphic playback origin would cross the start of its Shot.');
@@ -406,7 +433,6 @@ export function retimeRehearsalChanges(
   sides: RehearsalSides,
 ): { changes: RehearsalChange[]; conflicts: RehearsalSelector[][] } {
   const timing = (options.offsetMs ?? 0) !== 0 || (options.scale ?? 1) !== 1;
-  if (!timing && !options.transitionEasing) return { changes: [...changes], conflicts: [] };
   const passthrough: RehearsalChange[] = [];
   const conflicts: RehearsalSelector[][] = [];
   const byOwner = new Map<string, { path: RehearsalSelector[]; changes: RehearsalChange[] }>();
@@ -428,7 +454,7 @@ export function retimeRehearsalChanges(
     delete value.timeMs;
     return value;
   }
-  if (timing) for (const { path } of byOwner.values()) {
+  for (const { path } of byOwner.values()) {
     const tail = path.at(-1);
     if (!tail || !('timeMs' in tail)) continue;
     const owner = path.slice(0, -1);
@@ -477,6 +503,7 @@ export function retimeRehearsalChanges(
     const key = JSON.stringify(path);
     if (handled.has(key)) continue;
     const move = movedTo.get(key);
+    if (!timing && !options.transitionEasing && !move) { passthrough.push(...group); continue; }
     const baseRecord = lookup(sides.base, path).value;
     const authored = lookup(sides.candidate, path).value;
     if (!isRecord(authored)) {
@@ -500,6 +527,27 @@ export function retimeRehearsalChanges(
       catch { conflicts.push(path, ...(move ? [move.from] : [])); continue; }
     }
     const collection = fieldOf(path[2]);
+    if (timing && collection === 'dialogues' && (value.audioClipId || (isRecord(baseRecord) && baseRecord.audioClipId) ||
+        shot.timelineEvents.some(event => event.type === 'mouth-pose' && event.dialogueId === value.id))) {
+      // Move bound media through the editor service. A shared voice clip must
+      // be copied for this line. Stretching recorded audio is a separate edit.
+      const line = shot.dialogues.find(item => item.id === value.id);
+      if (!line || line.audioClipId !== value.audioClipId || typeof value.startMs !== 'number' ||
+          typeof value.endMs !== 'number' || value.endMs - value.startMs !== line.endMs - line.startMs) {
+        conflicts.push(path);
+        continue;
+      }
+      try {
+        const moved = new DialogueService().move(sides.base, { shotId: shot.id, dialogueId: line.id,
+          deltaMs: value.startMs - line.startMs });
+        const updated = moved.shots.find(item => item.id === shot.id)!.dialogues.find(item => item.id === line.id)!;
+        if (updated.startMs !== value.startMs || updated.endMs !== value.endMs) throw new Error('Bound timing was clamped.');
+        const projected = writeAt(moved, path, { ...value, audioClipId: updated.audioClipId }) as Project;
+        const bundle = rehearsalChanges(sides.base, projected, [shot.id], { allowSharedScenes: true });
+        passthrough.push(...bundle.map(change => ({ ...change, retimeBundle: key })));
+      } catch { conflicts.push(path); }
+      continue;
+    }
     if (timing && collection === 'audioClips' && typeof value.startMs === 'number' && typeof value.endMs === 'number') {
       const asset = sides.base.assets.find(row => row.id === value.assetId);
       if (asset?.kind !== 'audio' || asset.durationMs === undefined ||
@@ -508,14 +556,10 @@ export function retimeRehearsalChanges(
         continue;
       }
     }
-    if (timing && collection === 'timelineEvents' && (value.type === 'character-action' || value.type === 'graphic-playback') &&
-      typeof value.startMs === 'number' && typeof value.endMs === 'number') {
-      const { startMs, endMs } = value;
-      if (shot.timelineEvents.some(event => event.id !== value.id && event.layerId === value.layerId && event.type === value.type &&
-        event.startMs < endMs && startMs < event.endMs)) {
-        conflicts.push(path);
-        continue;
-      }
+    if (timing && collection === 'timelineEvents' &&
+        shot.timelineEvents.some(event => rehearsalEventsConflict(sides.base, shot.id, value, event))) {
+      conflicts.push(path);
+      continue;
     }
     const destination = 'timeMs' in last && typeof value.timeMs === 'number'
       ? [...path.slice(0, -1), { timeMs: value.timeMs }] : path;
@@ -693,9 +737,13 @@ export function applyRehearsalChanges(current: Project, changes: readonly Rehear
     } else {
       const owner = change.path[1], layerCollection = change.path[2], layerIdentity = change.path[3];
       const shot = owner && 'id' in owner && project.shots.find(shot => shot.id === owner.id);
-      const layer = shot && layerCollection && 'field' in layerCollection && layerCollection.field === 'layers' &&
-        layerIdentity && 'id' in layerIdentity && shot.layers.find(layer => layer.id === layerIdentity.id);
-      if (!shot || (shot.sharedSceneLink && !options.allowSharedScenes) || (layer && layer.locked)) {
+      const collection = fieldOf(layerCollection), member = idOf(layerIdentity);
+      const event = shot && collection === 'timelineEvents' && shot.timelineEvents.find(item => item.id === member);
+      const layerId = collection === 'layers' ? member : event ? event.layerId :
+        collection === 'timelineEvents' && isRecord(change.after) ? change.after.layerId : undefined;
+      const layer = shot && shot.layers.find(item => item.id === layerId);
+      const unlock = collection === 'layers' && fieldOf(change.path[4]) === 'locked' && change.after === false;
+      if (!shot || (shot.sharedSceneLink && !options.allowSharedScenes) || (layer && layer.locked && !unlock)) {
         conflicts.push(change.path);
         continue;
       }
@@ -734,6 +782,14 @@ export function applyRehearsalChanges(current: Project, changes: readonly Rehear
   const semanticConflicts: RehearsalSelector[][] = [];
   if (!conflicts.length || options.skipConflicts) {
     for (const change of applied) {
+      if (fieldOf(change.path[2]) === 'timelineEvents') {
+        const shot = project.shots.find(row => row.id === idOf(change.path[1]));
+        const event = shot?.timelineEvents.find(row => row.id === idOf(change.path[3]));
+        if (event && shot?.timelineEvents.some(other => rehearsalEventsConflict(project, shot.id, event, other))) {
+          semanticConflicts.push(change.path);
+          continue;
+        }
+      }
       if (change.semantics && (rehearsalSemanticContext(project, change.path) ?? null) !== change.semantics.after) {
         semanticConflicts.push(change.path);
       }

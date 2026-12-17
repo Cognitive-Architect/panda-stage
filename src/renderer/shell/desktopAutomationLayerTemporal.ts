@@ -1,4 +1,4 @@
-import { LayerService, ProjectSchema, TimelineEventSchema, evaluateShotAtTime, type Project } from '../../domain';
+import { LayerService, evaluateShotAtTime, type Project } from '../../domain';
 import { deleteExpressionEvent, upsertExpressionEventAtTime } from '../../domain/services/ExpressionEventService';
 import { clearGraphicFrameAtTime, findGraphicFrameKey, setGraphicFrameAtTime, syncGraphicPlaybackForward } from '../../domain/services/GraphicFrameEventService';
 import { resolveTimelineFrameTime } from '../../domain/timeline/frame-grid';
@@ -27,26 +27,9 @@ export function applyDesktopLayerTemporal(project: Project, { shotId, layerId, e
     case 'expression.remove':
       updated = deleteExpressionEvent(project, shotId, layerId, edit.eventId);
       break;
-    case 'flip.set': {
-      const existing = shot.timelineEvents.find(item => item.type === 'flip' && item.layerId === layerId && item.startMs === timeMs!);
-      if (existing && existing.type === 'flip' && existing.flipped === edit.flipped) {
-        updated = project;
-      } else {
-        const event = TimelineEventSchema.parse({
-          id: existing?.id ?? crypto.randomUUID(), type: 'flip', layerId, startMs: timeMs!, endMs: timeMs!, axis: 'horizontal', flipped: edit.flipped,
-        });
-        updated = ProjectSchema.parse({
-          ...project,
-          shots: project.shots.map(candidate => candidate.id !== shotId ? candidate : {
-            ...candidate,
-            timelineEvents: existing
-              ? candidate.timelineEvents.map(item => item.id === existing.id ? event : item)
-              : [...candidate.timelineEvents, event],
-          }),
-        });
-      }
+    case 'flip.set':
+      updated = layers.setFlipAtTime(project, shotId, layerId, edit.timeMs, edit.flipped);
       break;
-    }
     case 'graphic-frame.set':
       updated = setGraphicFrameAtTime(project, shotId, layerId, edit.animationId, edit.sourceFrameIndex, edit.timeMs);
       break;

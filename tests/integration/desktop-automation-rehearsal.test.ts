@@ -1,3 +1,4 @@
+import { buildBoneFixture, withBones } from '../helpers/boneTreeFixtures';
 import { randomUUID } from 'node:crypto';
 import { expect, it } from 'vitest';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
@@ -212,6 +213,13 @@ it.each([false, true])('keeps a native 500→750 move atomic under +250 retime (
       { label: '无关改名', operations: [{ name: 'shot.rename', shotId: IDS.shot, title: '保留改名' }] },
     ] });
   const [move, other] = start.candidates as Array<{ id: string; paths: unknown }>;
+  const half = run({ kind: 'combine', setId: start.setId, label: '只选中原位置', conflictPolicy: 'skip-conflicts',
+    picks: [
+      { candidateId: move!.id, scope: { timeRange: { startMs: 450, endMs: 650 } } },
+      { candidateId: other!.id, paths: other!.paths },
+    ] });
+  expect(half.appliedCount).toBe(1);
+  expect(half.skippedConflicts).toHaveLength(2);
   const merged = run({ kind: 'combine', setId: start.setId, label: '移动与改名', conflictPolicy: 'skip-conflicts',
     picks: [
       { candidateId: move!.id, paths: move!.paths, retime: { offsetMs: 250 } },
@@ -265,4 +273,53 @@ it('reports different Graphic event IDs whose remapped intervals collide, and sk
   const candidate = merged.candidate as { id: string };
   expect(run({ kind: 'confirm', setId: start.setId, candidateId: candidate.id, expectedRevision: initial.revision })).toMatchObject({ changed: true });
   expect(editorProjectStore.getSnapshot()!.project.shots[0]).toMatchObject({ name: '保留改名', timelineEvents: [] });
+});
+
+it('previews face, bone and dialogue in one of five native variants without touching the live scene', () => {
+  const fixture = buildBoneFixture();
+  const boneId = randomUUID(), shotId = fixture.shotId;
+  const rigged = withBones(fixture.project, fixture.characterId, [
+    { id: boneId, parentBoneId: null, restLocal: { x: 0, y: 0, rotationDeg: 0 } },
+  ]);
+  const project = ProjectSchema.parse({ ...rigged, characters: rigged.characters.map(actor => actor.id === IDS.character ? {
+    ...actor, mode: 'composite', bodyAssetId: IDS.assetChar2, bodyPlacement: { offsetX: 0, offsetY: 50, scale: 1 },
+    facePlacement: { offsetX: 10, offsetY: -10, scale: 1, rotationDeg: 0, flipX: false },
+  } : actor) });
+  editorProjectStore.open('double-act.pandastage', project);
+  const session = { sessionId: randomUUID(), projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+  const initial = editorProjectStore.getSnapshot()!;
+  let preview: Project | undefined;
+  const request = (action: unknown) => ({ sessionId: session.sessionId, requestId: randomUUID(), deadlineMs: Date.now() + 5000,
+    appVersion: 'test', command: { name: 'rehearsal', session, action } });
+  const run = (action: unknown) => {
+    const answer = executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse(request(action)),
+      draft => { preview = draft; return true; });
+    if (!answer.ok) throw new Error(answer.message);
+    return answer.data;
+  };
+  const face = { name: 'character.face.keyframe', shotId, layerId: IDS.layerChar,
+    edit: { kind: 'upsert', timeMs: 500, values: { 'transform.offsetX': 15 } } };
+  const bone = { name: 'character.bone.keyframe', shotId, layerId: fixture.layerId, boneId,
+    edit: { kind: 'upsert', timeMs: 500, values: { 'transform.rotationDeg': 20 } } };
+  const dialogue = { name: 'dialogue.create', shotId, pointTimeMs: 500, text: '你瞅啥？',
+    speaker: { kind: 'character', characterId: IDS.character } };
+  const start = run({ kind: 'start', expectedRevision: initial.revision, goal: '对戏', shotIds: [shotId],
+    variants: [[face, bone, dialogue], [face], [bone], [dialogue], [face, bone]].map((operations, i) => ({ label: String(i), operations })) });
+  const candidates = start.candidates as Array<{ id: string; paths: unknown[] }>;
+  const candidateId = candidates[0]!.id, setId = start.setId;
+  const combine = (pick: object) => request({ kind: 'combine', setId, label: '选段', picks: [{ candidateId, ...pick }] });
+  expect(DesktopAutomationRendererRequestSchema.safeParse(combine({ scope: { timeRange: { startMs: 500, endMs: 500 } } })).success).toBe(false);
+  expect(DesktopAutomationRendererRequestSchema.safeParse(combine({ paths: candidates[0]!.paths, scope: { shotIds: [shotId] } })).success).toBe(false);
+  run({ kind: 'preview', setId, candidateId, shotId });
+  const shot = preview!.shots[0]!;
+  expect(shot.dialogues[0]?.text).toBe('你瞅啥？');
+  // Face keys store an offset from the authored 10px rest placement.
+  for (const [layerId, value] of [[IDS.layerChar, 5], [fixture.layerId, 20]] as const) {
+    const motion = shot.layers.find(layer => layer.id === layerId)!.shotMotion;
+    expect(motion?.tracks.flatMap(track => track.keys)).toContainEqual(expect.objectContaining({ timeMs: 500, value }));
+  }
+  run({ kind: 'preview', setId, candidateId: candidates[1]!.id, shotId });
+  expect(preview!.shots[0]!.dialogues).toEqual([]);
+  expect(editorProjectStore.getSnapshot()).toBe(initial);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
 });

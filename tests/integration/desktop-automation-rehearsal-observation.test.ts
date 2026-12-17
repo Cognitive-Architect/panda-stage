@@ -114,7 +114,8 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
     // batch. Original asset is gone, so no candidate may claim success.
     await run('rehearsal', { session, action: { ...action, jobId: retryId, candidateIds: candidateIds.slice(0, 1) } });
     await observation.whenSettled(retryId);
-    expect((await run('job.status', { jobId: retryId })).data).toMatchObject({ status: 'failed', completedCandidates: 0, reusedFrozenImageReads: 0 });
+    expect((await run('job.status', { jobId: retryId })).data).toMatchObject({ status: 'failed', completedCandidates: 0, reusedFrozenImageReads: 0,
+      candidates: [{ anomalies: [{ code: 'missing-asset' }] }] });
     expect(loads).toHaveLength(5);
     await writeFile(assetFile, png);
     const beats = { ...action, jobId: randomUUID(), samples: undefined, includeContactSheet: true, includeTrajectory: true,
@@ -129,7 +130,9 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
     expect(sheet.candidates[2].diffFromFirst).toMatchObject({ pairs: [{
       firstTimeMs: frameTimeMs(10, project.fps), candidateTimeMs: frameTimeMs(25, project.fps), beatLabel: '落地',
     }], differingFiles: 1 });
-    expect(sheet.candidates[3].diffFromFirst.pairs).toEqual([]);
+    expect(sheet.candidates[3].diffFromFirst).toMatchObject({
+      pairs: [], unmatchedFirst: [{ beatLabel: '落地' }], unmatchedCandidate: [{ beatLabel: '起跳' }],
+    });
     expect(sheet.candidates[4].status).toBe('failed');
     expect(await readFile(sheet.contactSheetPath, 'utf8')).toContain('落地');
     expect(JSON.parse(await readFile(sheet.manifestPath, 'utf8')).candidates[2].id).toBe(candidateIds[2]);

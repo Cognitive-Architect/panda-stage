@@ -19,6 +19,8 @@ export interface ContactSheetCandidateInput {
   readonly changed: number;
   readonly durationMs?: number;
   readonly diffFromFirst?: {
+    readonly unmatchedFirst: readonly unknown[];
+    readonly unmatchedCandidate: readonly unknown[];
     readonly changedLayerIds: readonly string[];
     readonly cameraChanged: boolean;
     readonly differingFiles?: number;
@@ -73,8 +75,9 @@ export async function writeRehearsalContactSheet(
 
   const sections = candidates.map((candidate, idx) => {
     const diff = candidate.diffFromFirst;
+    const unmatched = diff && diff.unmatchedFirst.length + diff.unmatchedCandidate.length;
     const diffBadge = candidate.error ? '<span class="meta">' + escapeHtml(candidate.error) + '</span>'
-      : diff ? `<span class="meta">与首版相比，${diff.comparedFiles} 对画格中 ${diff.differingFiles} 对 PNG 文件不同</span>` : '';
+      : diff ? `<span class="meta">与首版相比，${diff.comparedFiles} 对画格中 ${diff.differingFiles} 对 PNG 文件不同${unmatched ? ' · 未配对 ' + unmatched : ''}</span>` : '';
     const cells = candidate.frames.map(frame => {
       const rel = frame.path ? path.relative(directory, frame.path).replaceAll('\\', '/') : '';
       const beat = frame.beatLabel ? ` · ${escapeHtml(frame.beatLabel)}` : '';

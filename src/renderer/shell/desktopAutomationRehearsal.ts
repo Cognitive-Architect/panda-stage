@@ -7,6 +7,7 @@ import {
   analyzeRehearsalSharedImpact,
   applyRehearsalChanges,
   matchesRehearsalChangeScope,
+  rehearsalEventsConflict,
   rehearsalChanges,
   rehearsalSharedSceneDependencyConflicts,
   retimeRehearsalChanges,
@@ -176,12 +177,10 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           } else {
             throw new Error('Each pick requires paths or a scope selector.');
           }
-          if (pick.retime) {
-            const retimed = retimeRehearsalChanges(matched, pick.retime, { base: set.base, candidate: parent.project });
-            matched = retimed.changes.map(change => change.retimeBundle ?
-              { ...change, retimeBundle: JSON.stringify([i, change.retimeBundle]) } : change);
-            retimeConflicts.push(...retimed.conflicts);
-          }
+          const retimed = retimeRehearsalChanges(matched, pick.retime ?? {}, { base: set.base, candidate: parent.project });
+          matched = retimed.changes.map(change => change.retimeBundle ?
+            { ...change, retimeBundle: JSON.stringify([i, change.retimeBundle]) } : change);
+          retimeConflicts.push(...retimed.conflicts);
           return { candidateId: parent.id, changes: matched };
         });
 
@@ -235,14 +234,9 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
             const last = entries.at(-1)!;
             resolvedChanges.push(last.change);
             resolvedConflicts.push({ path: last.change.path, winnerCandidateId: last.candidateId, policy });
-          } else if (policy === 'skip-conflicts') {
-            skippedConflicts.push(entries[0]!.change.path);
-            conflictDetails.push({
-              path: entries[0]!.change.path,
-              candidates: entries.map(item => ({ candidateId: item.candidateId, before: item.change.before, after: item.change.after })),
-            });
           } else {
-            overlapConflictPaths.push(entries[0]!.change.path);
+            const target = policy === 'skip-conflicts' ? skippedConflicts : overlapConflictPaths;
+            target.push(entries[0]!.change.path);
             conflictDetails.push({
               path: entries[0]!.change.path,
               candidates: entries.map(item => ({ candidateId: item.candidateId, before: item.change.before, after: item.change.after })),
@@ -256,11 +250,8 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         const interval = (change: RehearsalChange) => {
           const collection = change.path[2], shot = change.path[1], value = change.after;
           if (!collection || !('field' in collection) || collection.field !== 'timelineEvents' ||
-              !shot || !('id' in shot) || !value || typeof value !== 'object' ||
-              !('type' in value) || !('startMs' in value) || !('endMs' in value) || !('layerId' in value) ||
-              (value.type !== 'character-action' && value.type !== 'graphic-playback') ||
-              typeof value.startMs !== 'number' || typeof value.endMs !== 'number') return undefined;
-          return { shot: shot.id, type: value.type, layer: value.layerId, start: value.startMs, end: value.endMs };
+              !shot || !('id' in shot) || !value || typeof value !== 'object' || !('type' in value)) return undefined;
+          return { shot: shot.id, value };
         };
         const intervals = resolvedChanges.flatMap(change => {
           const span = interval(change);
@@ -270,7 +261,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           for (const right of intervals.slice(i + 1)) {
             if ((policy === 'prefer-first' || policy === 'prefer-last') && (blocked.has(left.change) || blocked.has(right.change))) continue;
             const { span: a } = left, { span: b } = right;
-            if (a.shot !== b.shot || a.layer !== b.layer || a.type !== b.type || a.end <= b.start || b.end <= a.start) continue;
+            if (a.shot !== b.shot || !rehearsalEventsConflict(set.base, a.shot, a.value, b.value)) continue;
             const candidates = [left.change, right.change].map(change => ({
               candidateId: byPath.get(JSON.stringify(change.path))?.find(entry => entry.change === change)?.candidateId ?? '',
               before: change.before, after: change.after,

@@ -1,6 +1,6 @@
 import type { Project } from '../../domain/models/project';
 import { ShotService } from '../../domain/services/ShotService';
-import { applyRehearsalChanges, rehearsalChanges, type RehearsalScopeOptions } from '../../domain/services/RehearsalChanges';
+import { analyzeRehearsalSharedImpact, rehearsalSharedSceneDependencyConflicts, applyRehearsalChanges, rehearsalChanges, type RehearsalScopeOptions } from '../../domain/services/RehearsalChanges';
 import { DirectorReceiptSchema, MAX_DIRECTOR_RECEIPT_BYTES, type DirectorReceipt, type DirectorReverseGroup } from '../../shared/desktop-automation-director-api';
 
 export function prepareDirectorReview(
@@ -16,8 +16,14 @@ export function prepareDirectorReview(
     return root && 'field' in root && (root.field !== 'shots' || (shot && 'id' in shot &&
       [before, after].some(project => project.shots.some(s => s.id === shot.id && s.sharedSceneLink))));
   });
+  const impact = sharedScope && analyzeRehearsalSharedImpact(before, after);
+  const coupledSceneShotIds = impact && impact.affectedShotIds.filter(id =>
+    impact.sharedSceneShotIds.includes(id) || [before, after].some(project => {
+      const link = project.shots.find(shot => shot.id === id)?.sharedSceneLink;
+      return link && impact.sharedSceneIds.includes(link.sharedSceneId);
+    }));
   const receipt = DirectorReceiptSchema.parse({
-    id: crypto.randomUUID(), title, shotIds, changes, ...(sharedScope && { sharedScope }),
+    id: crypto.randomUUID(), title, shotIds, changes, ...(impact && { sharedScope, sharedShotIds: impact.affectedShotIds, coupledSceneShotIds }),
   });
   if (new TextEncoder().encode(JSON.stringify(receipt)).byteLength > MAX_DIRECTOR_RECEIPT_BYTES) {
     throw new Error('The review unit is too large. Split the work into smaller meaningful units before committing.');
@@ -30,11 +36,14 @@ type Change = DirectorReceipt['changes'][number];
 
 // A shared definition and its materialized Shots must reverse together.
 function groupFor(change: Change, receipt: DirectorReceipt): DirectorReverseGroup {
-  if (receipt.sharedScope) return { shotId: receipt.shotIds[0]!, kind: 'content' };
+  const root = change.path[0];
+  const shared = { shotId: receipt.sharedShotIds?.[0] ?? receipt.shotIds[0]!, kind: 'shared' as const };
+  if (root && 'field' in root && root.field !== 'shots') return shared;
   const shot = change.path[1];
   if (!shot || !('id' in shot)) throw new Error('A Director review change has no stable Shot owner.');
   const field = change.path[2];
   const title = change.path.length === 3 && field && 'field' in field && field.field === 'name';
+  if (!title && receipt.coupledSceneShotIds?.includes(shot.id)) return shared;
   return { shotId: shot.id, kind: title ? 'title' : 'content' };
 }
 
@@ -58,6 +67,12 @@ export function reverseDirectorReview(current: Project, receipt: DirectorReceipt
     ...(change.semantics ? { semantics: { before: change.semantics.after, after: change.semantics.before } } : {}),
   })), { requireSemanticBaseline: true, allowSharedDefinitions: receipt.sharedScope, allowSharedScenes: receipt.sharedScope });
   if (result.conflicts.length || result.project === current) return result;
+  if (receipt.sharedShotIds && changes.some(change => groupFor(change, receipt).kind === 'shared')) {
+    const expanded = analyzeRehearsalSharedImpact(current, result.project).affectedShotIds.filter(id => !receipt.sharedShotIds!.includes(id));
+    const dependencies = rehearsalSharedSceneDependencyConflicts(current, current, result.project);
+    if (expanded.length || dependencies.length) return { project: current,
+      conflicts: [...dependencies, ...expanded.map(id => [{ field: 'shots' }, { id }])] };
+  }
   // The old name may have been legally reused since the receipt was made.
   // Check native naming rules against the complete planned inverse, not by
   // renaming one Shot at a time (which would reject legal simultaneous swaps).

@@ -483,6 +483,10 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         const scope = { session: command.session, expectedRevision: current.revision };
         const checkAsset = (id: string) => editorProjectStore.assertAssetNotDeleting(id);
         switch (operation.name) {
+          case 'subtitle.style.duplicate':
+            return new SubtitleStyleService().duplicate(project, operation.styleId, operation.title);
+          case 'subtitle.style.delete':
+            return new SubtitleStyleService().remove(project, operation.styleId);
           case 'subtitle.style.edit':
             return new SubtitleStyleService().update(project, operation.styleId, operation.patch);
           case 'camera.edit':

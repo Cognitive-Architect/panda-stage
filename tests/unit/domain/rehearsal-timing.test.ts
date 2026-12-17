@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { ProjectSchema, type Project } from '../../../src/domain';
+import { DialogueService, ProjectSchema, type Project } from '../../../src/domain';
 import {
   applyRehearsalChanges, matchesRehearsalChangeScope, rehearsalChanges, retimeRehearsalChanges,
 } from '../../../src/domain/services/RehearsalChanges';
@@ -80,4 +80,62 @@ it('places selected existing Event edits and Key samples at transformed times, r
   expect(collision.changes).toHaveLength(1);
   expect(applyRehearsalChanges(base, collision.changes).project.shots[0]!.timelineEvents.find(row => row.id === EVENT))
     .toMatchObject({ startMs: 900, endMs: 1300 });
+});
+
+it('checks the live owner lock and same-frame switches even for new Event IDs', () => {
+  const base = scene(), candidate = structuredClone(base);
+  const flip = { id: NEW_EVENT, layerId: IDS.layerChar, type: 'flip' as const, axis: 'horizontal' as const,
+    startMs: 500, endMs: 500, flipped: true };
+  candidate.shots[0]!.timelineEvents.push(flip);
+  const changes = rehearsalChanges(base, candidate, [IDS.shot]);
+  const layer = base.shots[0]!.layers.find(row => row.id === IDS.layerChar)!;
+  layer.locked = true;
+  expect(applyRehearsalChanges(base, changes).conflicts).toHaveLength(1);
+  const unlocked = structuredClone(base);
+  unlocked.shots[0]!.layers.find(row => row.id === IDS.layerChar)!.locked = false;
+  expect(applyRehearsalChanges(base, rehearsalChanges(base, unlocked, [IDS.shot])).project).toEqual(unlocked);
+  layer.locked = false;
+  base.shots[0]!.timelineEvents.push({ ...flip, id: crypto.randomUUID(), flipped: false });
+  expect(applyRehearsalChanges(base, changes).conflicts).toHaveLength(1);
+});
+
+it('keeps a separate subtitle window aligned and prevents orphaning bound audio', () => {
+  const base = scene();
+  base.shots[0]!.dialogues.push({ id: NEW_EVENT, characterId: IDS.character, voiceProfileId: IDS.voiceProfile,
+    startMs: 500, endMs: 1000, text: '试演', subtitleStyleId: IDS.subtitle, subtitleWindow: { startMs: 450, endMs: 1100 } });
+  const retime = () => {
+    const candidate = structuredClone(base);
+    candidate.shots[0]!.dialogues[0]!.text = '改词';
+    return retimeRehearsalChanges(rehearsalChanges(base, candidate, [IDS.shot]), { offsetMs: 250 }, { base, candidate });
+  };
+  expect(applyRehearsalChanges(base, retime().changes).project.shots[0]!.dialogues[0]).toMatchObject({
+    startMs: 750, endMs: 1250, subtitleWindow: { startMs: 700, endMs: 1350 },
+  });
+  base.shots[0]!.dialogues[0]!.audioClipId = crypto.randomUUID();
+  expect(retime().conflicts).toHaveLength(1);
+});
+
+it.each([true, false])('moves the selected dialogue with its voice (shared clip: %s)', shared => {
+  const initial = scene();
+  const service = new DialogueService();
+  initial.assets.push({ id: NEW_EVENT, kind: 'audio', name: '对白', relativePath: 'assets/对白.wav',
+    mimeType: 'audio/wav', sha256: 'a'.repeat(64), durationMs: 1000 });
+  const dialogueId = crypto.randomUUID();
+  initial.shots[0]!.dialogues.push({ id: dialogueId, characterId: IDS.character, voiceProfileId: IDS.voiceProfile,
+    startMs: 500, endMs: 1500, text: '试演', subtitleStyleId: IDS.subtitle });
+  const base = service.bindAudio(initial, { shotId: IDS.shot, dialogueId, assetId: NEW_EVENT });
+  const original = base.shots[0]!.dialogues[0]!;
+  if (shared) base.shots[0]!.dialogues.push({ ...original, id: crypto.randomUUID(), text: '借用' });
+  const candidate = structuredClone(base);
+  candidate.shots[0]!.dialogues[0]!.text = '新词';
+  const changes = rehearsalChanges(base, candidate, [IDS.shot]);
+  const result = retimeRehearsalChanges(changes, { offsetMs: 250 }, { base, candidate });
+  expect(result.conflicts).toEqual([]);
+  const applied = applyRehearsalChanges(base, result.changes);
+  expect(applied.conflicts).toEqual([]);
+  const shot = ProjectSchema.parse(applied.project).shots[0]!;
+  expect(shot.dialogues[0]).toMatchObject({ startMs: 750, text: '新词' });
+  expect(shot.audioClips.find(clip => clip.id === shot.dialogues[0]!.audioClipId)).toMatchObject({ startMs: 750, endMs: 1750 });
+  if (shared) expect(shot.audioClips.find(clip => clip.id === original.audioClipId)).toMatchObject({ startMs: 500 });
+  expect(retimeRehearsalChanges(changes, { scale: 1.2 }, { base, candidate }).conflicts).toHaveLength(1);
 });

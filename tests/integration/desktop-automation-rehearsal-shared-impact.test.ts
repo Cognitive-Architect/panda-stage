@@ -1,3 +1,4 @@
+import { directorReverseGroups, prepareDirectorReview, reverseDirectorReview } from '../../src/renderer/shell/desktopAutomationDirector';
 import { randomUUID } from 'node:crypto';
 import { expect, it } from 'vitest';
 import { ShotService } from '../../src/domain';
@@ -215,4 +216,59 @@ it('requires a new shared scope when an actor gets a new Shot between rehearsal 
     status: 'conflict', sharedImpact: { affectedShotIds: live.project.shots.map(s => s.id) },
   });
   expect(editorProjectStore.getSnapshot()).toBe(live);
+});
+
+it('rehearses creation and removal of a character with its voice and a new subtitle style', () => {
+  const project = buildProject();
+  editorProjectStore.open('definitions.pandastage', project);
+  const session = { sessionId: randomUUID(), projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+  const run = (action: unknown) => {
+    const answer = executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({ sessionId: session.sessionId,
+      requestId: randomUUID(), deadlineMs: Date.now() + 5000, appVersion: 'test', command: { name: 'rehearsal', session, action } }), () => false);
+    if (!answer.ok) throw new Error(answer.message);
+    return answer.data;
+  };
+  const commit = (operations: unknown[]) => {
+    const expectedRevision = editorProjectStore.getSnapshot()!.revision;
+    const start = run({ kind: 'start', goal: '新定义', shotIds: [IDS.shot], allowSharedDefinitions: true,
+      expectedRevision, variants: [{ label: '试演', operations }] });
+    const candidateId = (start.candidates as { id: string }[])[0]!.id;
+    const action = { kind: 'confirm', setId: start.setId, candidateId, expectedRevision };
+    expect(run(action)).toMatchObject({ status: 'authorization-required' });
+    expect(run({ ...action, authorizeSharedImpact: true })).toMatchObject({ changed: true });
+    return editorProjectStore.getSnapshot()!.project;
+  };
+  const next = commit([
+    { name: 'character.create', title: '新演员', assetId: IDS.assetChar2 },
+    { name: 'subtitle.style.duplicate', styleId: IDS.subtitle, title: '新字幕' },
+  ]);
+  const characterId = next.characters.find(actor => actor.name === '新演员')!.id;
+  expect(next.voiceProfiles.some(voice => voice.characterId === characterId)).toBe(true);
+  const restored = commit([
+    { name: 'character.definition.edit', characterId, edit: { kind: 'delete', confirm: true } },
+    { name: 'subtitle.style.delete', styleId: next.subtitleStyles.find(style => style.name === '新字幕')!.id, confirm: true },
+  ]);
+  expect(restored).toMatchObject({ characters: project.characters, voiceProfiles: project.voiceProfiles, subtitleStyles: project.subtitleStyles });
+});
+
+it('tracks off-screen speakers and separates shared reversal from titles and independent shots', () => {
+  const shots = new ShotService();
+  const before = shots.create(shots.create(buildProject(), { name: '画外音', durationMs: 3000 }), { name: '独立', durationMs: 3000 });
+  const [, offscreen, independent] = before.shots;
+  offscreen!.dialogues.push({ id: randomUUID(), characterId: IDS.character, voiceProfileId: IDS.voiceProfile, speakerLayerId: null,
+    text: '我在门外', startMs: 500, endMs: 1000, subtitleStyleId: IDS.subtitle });
+  const after = structuredClone(before);
+  after.characters[0]!.name = '新演员名';
+  after.shots[0]!.name = '保留标题';
+  after.shots[2]!.durationMs = 4000;
+  const receipt = prepareDirectorReview(before, after, [independent!.id, IDS.shot], '改名和换角', { allowSharedDefinitions: true });
+  expect(receipt.sharedShotIds).toEqual([IDS.shot, offscreen!.id]);
+  const groups = directorReverseGroups(receipt);
+  expect(groups).toContainEqual({ kind: 'title', shotId: IDS.shot });
+  expect(groups).toContainEqual({ kind: 'content', shotId: independent!.id });
+  const reversed = reverseDirectorReview(after, receipt, groups.filter(group => group.kind === 'shared'));
+  expect(reversed.project.characters).toEqual(before.characters);
+  expect(reversed.project.shots).toEqual(after.shots);
+  const expanded = shots.duplicate(after, IDS.shot);
+  expect(reverseDirectorReview(expanded, receipt).conflicts.length).toBeGreaterThan(0);
 });

@@ -5,7 +5,7 @@ import { MAX_OBSERVATION_SAMPLES, ExportObservationRegionSchema, ObservationOutp
 import { RehearsalSelectorSchema } from '../domain/models/shotTake';
 export { RehearsalSelectorSchema };
 const TimeMsSchema = z.number().int().nonnegative();
-const ALLOWED_ROOT_FIELDS = new Set(['shots', 'characters', 'sharedScenes', 'subtitleStyles']);
+const ALLOWED_ROOT_FIELDS = new Set(['shots', 'characters', 'voiceProfiles', 'sharedScenes', 'subtitleStyles']);
 export const RehearsalChangeSchema = z.strictObject({
   path: z.array(RehearsalSelectorSchema).min(1).max(32),
   before: z.json().optional(),
@@ -54,7 +54,7 @@ const RehearsalPickScopeSchema = z.strictObject({
   shotIds: z.array(z.uuid()).min(1).max(32).optional(),
   layerIds: z.array(z.uuid()).min(1).max(32).optional(),
   collections: z.array(z.enum(['layers', 'timelineEvents', 'camera', 'audioClips', 'dialogues', 'dialogueAnchors'])).min(1).max(6).optional(),
-  timeRange: z.strictObject({ startMs: TimeMsSchema, endMs: TimeMsSchema }).refine(r => r.startMs <= r.endMs, 'timeRange startMs must be <= endMs.').optional(),
+  timeRange: z.strictObject({ startMs: TimeMsSchema, endMs: TimeMsSchema }).refine(r => r.startMs < r.endMs, 'timeRange startMs must be < endMs.').optional(),
 }).refine(s => Boolean(s.shotIds || s.layerIds || s.collections || s.timeRange), 'Provide at least one scope selector.');
 
 const pick = z.strictObject({
@@ -62,7 +62,7 @@ const pick = z.strictObject({
   paths: z.array(z.array(RehearsalSelectorSchema).min(1).max(32)).min(1).max(256).optional(),
   scope: RehearsalPickScopeSchema.optional(),
   retime: RehearsalRetimeSchema.optional(),
-}).refine(item => Boolean(item.paths?.length || item.scope), 'Each pick requires paths or a scope selector.');
+}).refine(item => Boolean(item.paths) !== Boolean(item.scope), 'Choose exactly one of paths and scope.');
 
 const conflictResolution = z.strictObject({
   path: z.array(RehearsalSelectorSchema).min(2).max(32),
