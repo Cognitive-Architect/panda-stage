@@ -1,6 +1,6 @@
 import type { Project } from '../../domain/models/project';
 import { ShotService } from '../../domain/services/ShotService';
-import { applyRehearsalChanges, rehearsalChanges } from '../../domain/services/RehearsalChanges';
+import { applyRehearsalChanges, invertRehearsalChanges, rehearsalChanges } from '../../domain/services/RehearsalChanges';
 import { DirectorReceiptSchema, MAX_DIRECTOR_RECEIPT_BYTES, type DirectorReceipt, type DirectorReverseGroup } from '../../shared/desktop-automation-director-api';
 
 export function prepareDirectorReview(before: Project, after: Project, shotIds: string[], title: string): DirectorReceipt {
@@ -39,10 +39,7 @@ export function reverseDirectorReview(current: Project, receipt: DirectorReceipt
   // in one Shot stays together, including anchors, linked clips, and transforms.
   const selected = groups && new Set(groups.map(groupKey));
   const changes = selected ? receipt.changes.filter(change => selected.has(groupKey(groupFor(change)))) : receipt.changes;
-  const result = applyRehearsalChanges(current, [...changes].reverse().map(change => ({
-    path: change.path, before: change.after, after: change.before,
-    ...(change.semantics ? { semantics: { before: change.semantics.after, after: change.semantics.before } } : {}),
-  })), { requireSemanticBaseline: true });
+  const result = applyRehearsalChanges(current, invertRehearsalChanges(changes), { requireSemanticBaseline: true });
   if (result.conflicts.length || result.project === current) return result;
   // The old name may have been legally reused since the receipt was made.
   // Check native naming rules against the complete planned inverse, not by

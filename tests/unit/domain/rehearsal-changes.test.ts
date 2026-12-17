@@ -6,14 +6,26 @@ import { DialogueService } from '../../../src/domain/services/DialogueService';
 import { editDialogueAnchor } from '../../../src/domain/services/DialogueAnchorService';
 import { prepareDirectorReview, reverseDirectorReview } from '../../../src/renderer/shell/desktopAutomationDirector';
 import { DirectorReceiptSchema } from '../../../src/shared/desktop-automation-director-api';
-import { applyRehearsalChanges, rehearsalChanges } from '../../../src/domain/services/RehearsalChanges';
+import { applyRehearsalChanges, invertRehearsalChanges, rehearsalChanges } from '../../../src/domain/services/RehearsalChanges';
 import { buildProject, IDS } from './testProject';
+
+it('reverses patch order and swaps both value and semantic baselines without mutating the receipt', () => {
+  const first = { path: [{ field: 'first' }], before: 'old', after: 'new', semantics: { before: 'baseline', after: null } };
+  const second = { path: [{ field: 'second' }], before: undefined, after: 1 };
+  const forward = [first, second];
+  expect(invertRehearsalChanges(forward)).toEqual([
+    { path: [{ field: 'second' }], before: 1, after: undefined },
+    { path: [{ field: 'first' }], before: 'new', after: 'old', semantics: { before: null, after: 'baseline' } },
+  ]);
+  expect(forward).toEqual([first, second]);
+  expect(first.semantics).toEqual({ before: 'baseline', after: null });
+});
 
 it('reverses one scoped change while retaining later unrelated edits, but refuses an overlapping change', () => {
   const initial = buildProject();
   const draft = { ...initial, shots: initial.shots.map(shot => ({ ...shot, name: '修改' })) };
   const changes = rehearsalChanges(initial, draft, [IDS.shot]);
-  const inverse = [...changes].reverse().map(change => ({ ...change, before: change.after, after: change.before }));
+  const inverse = invertRehearsalChanges(changes);
   const current = { ...draft, name: '保留我后做的修改' };
   const reversed = applyRehearsalChanges(current, inverse);
   expect(reversed.conflicts).toEqual([]);

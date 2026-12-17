@@ -1,7 +1,7 @@
 import { stableReceiptJson as stable } from './stable-receipt-json';
 import { ScriptDialogueBaselineSchema, ScriptPerformanceBaselineSchema } from '../models/genesisScriptSource';
 import { ProjectSchema, type Project } from '../models/project';
-import { applyRehearsalChanges, type RehearsalSelector } from '../services/RehearsalChanges';
+import { applyRehearsalChanges, invertRehearsalChanges, type RehearsalSelector } from '../services/RehearsalChanges';
 
 
 export function withdrawScriptRework(project: Project, sourceId: string, receiptId: string) {
@@ -26,11 +26,7 @@ export function withdrawScriptRework(project: Project, sourceId: string, receipt
     groups.set(key, [...(groups.get(key) ?? []), index]);
   });
   for (const indexes of [...groups.values()].reverse()) {
-    const reversed = [...indexes].reverse().map(index => {
-      const change = receipt.changes[index]!;
-      return { path: change.path, before: change.after, after: change.before,
-        ...(change.semantics ? { semantics: { before: change.semantics.after, after: change.semantics.before } } : {}) };
-    });
+    const reversed = invertRehearsalChanges(indexes.map(index => receipt.changes[index]!));
     const [, owner] = reversed[0]!.path;
     const shot = owner && 'id' in owner ? next.shots.find(row => row.id === owner.id) : undefined;
     const touchesLockedLayer = reversed.some(({ path }) => {

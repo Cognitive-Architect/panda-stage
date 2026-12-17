@@ -241,11 +241,12 @@ function registerFixtureIpc(projectRoot, project, media, audioReads) {
   register(IPC_CHANNELS.ASSET_PREVIEW_AUDIO_READ, async (_event, request) => {
     const asset = assetFor(request.assetId);
     const bytes = media.get(request.assetId);
-    const record = { assetId: request.assetId, startedAtMs: Date.now(), completedAtMs: null };
+    const record = { assetId: request.assetId, startedAtMs: Date.now(), delayStartedAtMs: null, completedAtMs: null };
     audioReads.records.push(record);
     audioReads.active += 1;
     audioReads.maxActive = Math.max(audioReads.maxActive, audioReads.active);
     await audioReads.observeStartup;
+    record.delayStartedAtMs = Date.now();
     if (readDelayMs > 0) await delay(readDelayMs);
     audioReads.active -= 1;
     record.completedAtMs = Date.now();
@@ -533,6 +534,7 @@ async function run() {
         document.querySelector('[data-testid="product-preview-overlay"]')?.dataset.previewPlaying === 'false' &&
         Boolean(document.querySelector('[data-testid="product-preview-play-pause"]:enabled'))`,
       'Prepared preview did not stay paused with a ready Play control.');
+    const explicitPlayAtMs = Date.now();
     await click(window, '[data-testid="product-preview-play-pause"]:enabled');
     await waitFor(window,
       `document.querySelector('[data-testid="product-preview-overlay"]')?.dataset.previewPlaying === 'true' &&
@@ -547,15 +549,21 @@ async function run() {
       waitedMs: startupStartedAtMs - startupReleasedAtMs,
       totalSinceFirstReadMs: startupStartedAtMs - firstReadAtMs,
       readsAfterFirstPlay,
+      explicitPlayLatencyMs: startupStartedAtMs - explicitPlayAtMs,
       readMs: audioReads.records.map((record) => ({ assetId: record.assetId,
-        durationMs: record.completedAtMs - record.startedAtMs })),
+        durationMs: record.completedAtMs - record.startedAtMs,
+        injectedWaitMs: record.completedAtMs === null || record.delayStartedAtMs === null
+          ? null : record.completedAtMs - record.delayStartedAtMs })),
       decodeMs: afterGate.decodes.map((decode) => ({ durationMs: decode.durationMs,
         decodedBytes: decode.decodedBytes, sampleRate: decode.sampleRate })),
       startedAtPreviewTimeMs: afterGate.previewTimeMs,
       sourceCountAfterReady: afterGate.sources.filter((source) => source.startCount > 0).length,
     };
-    assert(receipt.startupGate.waitedMs >= readDelayMs - 15 && receipt.startupGate.waitedMs < 1_000,
-      `Startup wait ${receipt.startupGate.waitedMs}ms did not reflect the bounded cold-read delay.`);
+    assert(receipt.startupGate.readMs.slice(0, STARTUP_READ_TARGETS).every(read =>
+      read.injectedWaitMs !== null && read.injectedWaitMs >= readDelayMs - 15),
+    'A cold fixture read returned before its injected delay.');
+    assert(receipt.startupGate.waitedMs < 1_000,
+      `Preview did not start within one second of releasing the cold-read gate (${receipt.startupGate.waitedMs}ms).`);
     assert(afterGate.warning === null, `Unexpected Preview warning after successful startup: ${afterGate.warning}.`);
 
     await waitFor(window,

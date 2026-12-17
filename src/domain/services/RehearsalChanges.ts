@@ -12,6 +12,18 @@ export interface RehearsalChange {
   semantics?: { before: string | null; after: string | null };
 }
 
+type RehearsalReceiptChange = Omit<RehearsalChange, 'before' | 'after'> &
+  Partial<Pick<RehearsalChange, 'before' | 'after'>>;
+
+export function invertRehearsalChanges(changes: readonly RehearsalReceiptChange[]): RehearsalChange[] {
+  return [...changes].reverse().map(({ path, before, after, semantics }) => ({
+    path,
+    before: after,
+    after: before,
+    ...(semantics ? { semantics: { before: semantics.after, after: semantics.before } } : {}),
+  }));
+}
+
 const isRecord = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
 function equal(a: unknown, b: unknown): boolean {
   if (Object.is(a, b)) return true;
