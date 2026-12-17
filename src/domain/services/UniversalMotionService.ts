@@ -31,6 +31,7 @@ import {
   AdaptivePartsCharacterSchema,
   LayeredCharacterActionSchema,
   type AdaptivePartsCharacter,
+  type CharacterBone,
   type CharacterBoneActionTrack,
   type LayeredCharacterAction,
 } from '../models/character';
@@ -319,6 +320,115 @@ export function captureUniversalMotion(
   return { project: nextProject, motion };
 }
 
+/** Shared parent-rest-space remapping, used for both reusable motions and native character actions. */
+export function retargetCharacterBoneChannels(input: {
+  channels: ReadonlyMap<TransformAnimationProperty, Pick<UniversalMotionChannel, 'keys'>>;
+  targetBone: CharacterBone;
+  refParentWorld: AffineMatrix2D;
+  targetParentRest: AffineMatrix2D;
+  mirror: boolean;
+  proportion: number;
+  amp?: number;
+  stripTranslation?: boolean;
+  preserveNeutralOffsets?: boolean;
+  allowExaggeration?: boolean;
+  translationSamples?: readonly number[];
+}) {
+  const { channels, targetBone, refParentWorld, targetParentRest, mirror, proportion,
+    amp = 1, stripTranslation, preserveNeutralOffsets, allowExaggeration, translationSamples = [] } = input;
+  const boneTracks: CharacterBoneActionTrack[] = [];
+  const mixedTranslationProperties: Array<'transform.offsetX' | 'transform.offsetY'> = [];
+  const warnings: string[] = [];
+  const offsetXTrack = channels.get('transform.offsetX');
+  const offsetYTrack = channels.get('transform.offsetY');
+
+  // 1. Translation channels converted via `inv(R_targetParentRest) * R_sourceParentRest`
+  if ((offsetXTrack || offsetYTrack) && !stripTranslation) {
+    const basis = characterBoneOffsetBasis(refParentWorld, targetParentRest, mirror);
+    let requiresMixedAxisBake = false;
+    for (const [property, x, y] of [
+      ['transform.offsetX', basis.x.x, basis.y.x],
+      ['transform.offsetY', basis.x.y, basis.y.y],
+    ] as const) {
+      const terms = [
+        { channel: offsetXTrack, factor: x * amp * proportion },
+        { channel: offsetYTrack, factor: y * amp * proportion },
+      ].filter((term): term is { channel: Pick<UniversalMotionChannel, 'keys'>; factor: number } =>
+        term.channel !== undefined && Math.abs(term.factor) > 1e-9);
+      const direct = terms[0];
+      if (!direct) continue;
+      const other = terms[1];
+      const shareEase = !other || (direct.channel.keys.length === other.channel.keys.length &&
+        direct.channel.keys.every((key, i) => {
+          const next = other.channel.keys[i]!;
+          return key.timeMs === next.timeMs &&
+            key.interpolationToNext === next.interpolationToNext &&
+            JSON.stringify(key.curveToNext) === JSON.stringify(next.curveToNext);
+        }));
+      let keys: AnimationKey[];
+      if (shareEase) {
+        keys = direct.channel.keys.map((key, i) => ({
+          ...key, value: key.value * direct.factor + (other ? other.channel.keys[i]!.value * other.factor : 0),
+        }));
+      } else {
+        requiresMixedAxisBake = true;
+        mixedTranslationProperties.push(property);
+        const authoredTimes = terms.flatMap(({ channel }) => channel.keys.map(key => key.timeMs));
+        const sourceEnd = Math.max(...authoredTimes);
+        // On explicit bake, include the mapped source samples for the chosen Shot interval.
+        const times = [...new Set([...authoredTimes, ...translationSamples.filter(time => time <= sourceEnd)])]
+          .sort((a, b) => a - b);
+        keys = times.map(timeMs => ({
+          timeMs, value: terms.reduce((sum, { channel, factor }) =>
+            sum + evaluateAnimationTrackAtTime(channel, timeMs) * factor, 0),
+          interpolationToNext: translationSamples.length ? 'linear' :
+            direct.channel.keys.find(key => key.timeMs === timeMs)?.interpolationToNext ?? 'linear',
+        }));
+      }
+      if (keys.length >= 2 && (preserveNeutralOffsets || keys.some(key => Math.abs(key.value) > 1e-6))) {
+        boneTracks.push({ boneId: targetBone.id, property, keys });
+      }
+    }
+    if (requiresMixedAxisBake) {
+      warnings.push(`「${targetBone.name ?? targetBone.id}」的位移轴换算后混合了不同缓动；可将所选区间逐帧烘焙。`);
+    }
+  }
+
+  // 2. Rotation channel (mirrored -> negated, clamped to target minDeg/maxDeg unless allowExaggeration)
+  const rotTrack = channels.get('transform.rotationDeg');
+  if (rotTrack) {
+    const limited = !allowExaggeration && targetBone.minDeg !== undefined && targetBone.maxDeg !== undefined;
+    const minDeg = targetBone.minDeg ?? -Infinity;
+    const maxDeg = targetBone.maxDeg ?? Infinity;
+    let clamped = false;
+    const keys = rotTrack.keys.map((k) => {
+      const raw = (mirror ? -k.value : k.value) * amp;
+      const val = limited ? Math.min(maxDeg, Math.max(minDeg, raw)) : raw;
+      if (val !== raw) clamped = true;
+      return { ...k, value: val };
+    });
+    if (clamped) {
+      warnings.push(`骨骼「${targetBone.name ?? targetBone.id}」的旋转已按角色关节限制裁剪（可启用夸张模式解除）。`);
+    }
+    boneTracks.push({ boneId: targetBone.id, property: 'transform.rotationDeg', keys });
+  }
+
+  // 3. Scale channels (unitless)
+  for (const prop of ['transform.scaleX', 'transform.scaleY'] as const) {
+    const scaleTrack = channels.get(prop);
+    if (!scaleTrack) continue;
+    const keys = scaleTrack.keys.map((k) => {
+      const scaled = 1 + (k.value - 1) * amp;
+      return {
+        ...k,
+        value: Math.min(CHARACTER_PART_MAX_SCALE, Math.max(CHARACTER_PART_MIN_SCALE, scaled)),
+      };
+    });
+    boneTracks.push({ boneId: targetBone.id, property: prop, keys });
+  }
+  return { boneTracks, mixedTranslationProperties, warnings };
+}
+
 /**
  * Pure read-only retargeting planner (V5.01–V5.03): previews how a universal
  * motion maps onto a target character without mutating Project!
@@ -444,7 +554,12 @@ export function planUniversalMotionRetarget(
   const maskedBoneIds: string[] = [];
   const translationBakeSlots: CharacterSemanticSlot[] = [];
   const translationBakeChannels: Array<{ boneId: string; property: 'transform.offsetX' | 'transform.offsetY' }> = [];
-  const channelByAddr = new Map(motion.channels.map((c) => [`${c.slot}:${c.property}`, c] as const));
+  const channelsBySlot = new Map<CharacterSemanticSlot, Map<TransformAnimationProperty, UniversalMotionChannel>>();
+  for (const channel of motion.channels) {
+    const bucket = channelsBySlot.get(channel.slot) ?? new Map();
+    bucket.set(channel.property, channel);
+    channelsBySlot.set(channel.slot, bucket);
+  }
 
   for (const rule of rules) {
     if (!rule.targetBoneId) continue;
@@ -459,96 +574,20 @@ export function planUniversalMotionRetarget(
     const proportion = rule.translationScaleMode === 'auto-proportion' && refBone?.length && targetBone.length
       ? targetBone.length / refBone.length
       : rule.translationScale;
-    const amp = rule.amplitudeScale;
     const isRootSlot = rule.sourceSlot === 'root' || rule.sourceSlot === 'hips';
-
-    const offsetXTrack = channelByAddr.get(`${rule.sourceSlot}:transform.offsetX`);
-    const offsetYTrack = channelByAddr.get(`${rule.sourceSlot}:transform.offsetY`);
-
-    // 1. Translation channels converted via `inv(R_targetParentRest) * R_sourceParentRest`
-    if ((offsetXTrack || offsetYTrack) && !(isRootSlot && rootMotionMode === 'in-place')) {
-      const basis = characterBoneOffsetBasis(refParentWorld, targetParentRest, rule.mirror);
-      let requiresMixedAxisBake = false;
-      for (const [property, x, y] of [
-        ['transform.offsetX', basis.x.x, basis.y.x],
-        ['transform.offsetY', basis.x.y, basis.y.y],
-      ] as const) {
-        const terms = [
-          { channel: offsetXTrack, factor: x * amp * proportion },
-          { channel: offsetYTrack, factor: y * amp * proportion },
-        ].filter((term): term is { channel: UniversalMotionChannel; factor: number } =>
-          term.channel !== undefined && Math.abs(term.factor) > 1e-9);
-        const direct = terms[0];
-        if (!direct) continue;
-        const other = terms[1];
-        const shareEase = !other || (direct.channel.keys.length === other.channel.keys.length &&
-          direct.channel.keys.every((key, i) => {
-            const next = other.channel.keys[i]!;
-            return key.timeMs === next.timeMs &&
-              key.interpolationToNext === next.interpolationToNext &&
-              JSON.stringify(key.curveToNext) === JSON.stringify(next.curveToNext);
-          }));
-        let keys: AnimationKey[];
-        if (shareEase) {
-          keys = direct.channel.keys.map((key, i) => ({
-            ...key, value: key.value * direct.factor + (other ? other.channel.keys[i]!.value * other.factor : 0),
-          }));
-        } else {
-          requiresMixedAxisBake = true;
-          translationBakeChannels.push({ boneId: rule.targetBoneId, property });
-          const authoredTimes = terms.flatMap(({ channel }) => channel.keys.map(key => key.timeMs));
-          const sourceEnd = Math.max(...authoredTimes);
-          // On explicit bake, include the mapped source samples for the chosen Shot interval.
-          const times = [...new Set([...authoredTimes, ...translationSamples.filter(time => time <= sourceEnd)])]
-            .sort((a, b) => a - b);
-          keys = times.map(timeMs => ({
-            timeMs, value: terms.reduce((sum, { channel, factor }) =>
-              sum + evaluateAnimationTrackAtTime(channel, timeMs) * factor, 0),
-            interpolationToNext: translationSamples.length ? 'linear' :
-              direct.channel.keys.find(key => key.timeMs === timeMs)?.interpolationToNext ?? 'linear',
-          }));
-        }
-        if (keys.length >= 2 && keys.some(key => Math.abs(key.value) > 1e-6)) {
-          boneTracks.push({ boneId: rule.targetBoneId, property, keys });
-        }
+    const mapped = retargetCharacterBoneChannels({
+      channels: channelsBySlot.get(rule.sourceSlot) ?? new Map(),
+      targetBone, refParentWorld, targetParentRest, mirror: rule.mirror, proportion,
+      amp: rule.amplitudeScale, stripTranslation: isRootSlot && rootMotionMode === 'in-place',
+      allowExaggeration, translationSamples,
+    });
+    boneTracks.push(...mapped.boneTracks);
+    warnings.push(...mapped.warnings);
+    if (mapped.mixedTranslationProperties.length) {
+      translationBakeSlots.push(rule.sourceSlot);
+      for (const property of mapped.mixedTranslationProperties) {
+        translationBakeChannels.push({ boneId: targetBone.id, property });
       }
-      if (requiresMixedAxisBake) {
-        translationBakeSlots.push(rule.sourceSlot);
-        warnings.push(`「${targetBone.name ?? targetBone.id}」的位移轴换算后混合了不同缓动；可将所选区间逐帧烘焙。`);
-      }
-    }
-
-    // 2. Rotation channel (mirrored -> negated, clamped to target minDeg/maxDeg unless allowExaggeration)
-    const rotTrack = channelByAddr.get(`${rule.sourceSlot}:transform.rotationDeg`);
-    if (rotTrack) {
-      const limited = !allowExaggeration && targetBone.minDeg !== undefined && targetBone.maxDeg !== undefined;
-      const minDeg = targetBone.minDeg ?? -Infinity;
-      const maxDeg = targetBone.maxDeg ?? Infinity;
-      let clamped = false;
-      const keys = rotTrack.keys.map((k) => {
-        const raw = (rule.mirror ? -k.value : k.value) * amp;
-        const val = limited ? Math.min(maxDeg, Math.max(minDeg, raw)) : raw;
-        if (val !== raw) clamped = true;
-        return { ...k, value: val };
-      });
-      if (clamped) {
-        warnings.push(`骨骼「${targetBone.name ?? targetBone.id}」的旋转已按角色关节限制裁剪（可启用夸张模式解除）。`);
-      }
-      boneTracks.push({ boneId: rule.targetBoneId, property: 'transform.rotationDeg', keys });
-    }
-
-    // 3. Scale channels (unitless)
-    for (const prop of ['transform.scaleX', 'transform.scaleY'] as const) {
-      const scaleTrack = channelByAddr.get(`${rule.sourceSlot}:${prop}`);
-      if (!scaleTrack) continue;
-      const keys = scaleTrack.keys.map((k) => {
-        const scaled = 1 + (k.value - 1) * amp;
-        return {
-          ...k,
-          value: Math.min(CHARACTER_PART_MAX_SCALE, Math.max(CHARACTER_PART_MIN_SCALE, scaled)),
-        };
-      });
-      boneTracks.push({ boneId: rule.targetBoneId, property: prop, keys });
     }
   }
 

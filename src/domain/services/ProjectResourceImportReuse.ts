@@ -873,7 +873,8 @@ function compareMotionMappings(
     }
     usedTargetMappings.add(tm);
     const srcCharPartMap = targetCharById.get(tm.sourceCharacterId)?.importProvenance?.partIdMap;
-    if (sm.rules.length !== tm.rules.length) return false;
+    // Bone IDs are character-local, so import retains them instead of remapping like Part IDs.
+    if (!stableJsonEqual(sm.boneRules, tm.boneRules) || sm.rules.length !== tm.rules.length) return false;
     for (let r = 0; r < sm.rules.length; r += 1) {
       const sr = sm.rules[r]!;
       const tr = tm.rules[r]!;

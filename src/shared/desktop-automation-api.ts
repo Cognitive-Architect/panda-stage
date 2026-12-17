@@ -74,7 +74,7 @@ import { ExportPreferencesSchema } from '../domain/models/exportPreferences';
 import { AnimationPlaybackSchema, CharacterEndEffectorLockSchema, LayerDepthSchema, CharacterPartInstanceAdjustmentSchema, LayerAttachmentTargetSchema, LayerParentKeyDepthModeSchema } from '../domain/models/layer';
 import { FLA_GRAPHIC_STRUCTURE_MAX_DEPTH, FlaStructureMatrixV1Schema } from '../domain/models/flaGraphicStructure';
 import { SubtitleStyleOverrideSchema } from '../domain/models/subtitle';
-import { CharacterHeadSchema, CharacterMotionMappingRuleSchema, TalkingAnimationPlaybackSchema,
+import { CharacterBoneMotionMappingRuleSchema, CharacterHeadSchema, CharacterMotionMappingRuleSchema, TalkingAnimationPlaybackSchema,
   TalkingHeadMotionIntensityPercentSchema } from '../domain/models/character';
 import { MouthCueStateSchema } from '../domain/models/timeline-event';
 import {
@@ -300,7 +300,8 @@ const ResourceSelection = {
 };
 const GuardedScene = { ...Scene, expectedRevision: TimeMsSchema, shotId: z.uuid() };
 const MotionMapShape = { ...GuardedScene, layerId: z.uuid(), startMs: TimeMsSchema,
-  sourceCharacterId: z.uuid(), sourceActionId: z.uuid(), rules: z.array(CharacterMotionMappingRuleSchema).min(1).optional() };
+  sourceCharacterId: z.uuid(), sourceActionId: z.uuid(), rules: z.array(CharacterMotionMappingRuleSchema).optional(),
+  boneRules: z.array(CharacterBoneMotionMappingRuleSchema).optional() };
 const MotionTemplateShape = { ...GuardedScene, layerId: z.uuid(), edit: z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.enum(['teleport', 'shake', 'sway', 'nod', 'head-shake', 'look-up', 'look-down', 'smooth-head-shake']),
     templateName: NameSchema, startMs: TimeMsSchema, endMs: TimeMsSchema, cycles: z.int(), amplitude: z.number(),
@@ -860,8 +861,8 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('motion.mapping.plan'), ...MotionMapShape }),
   z.strictObject({ name: z.literal('motion.template.plan'), ...MotionTemplateShape }),
   z.strictObject({ name: z.literal('motion.template.apply'), ...MotionTemplateShape }),
-  z.strictObject({ name: z.literal('motion.mapping.apply'), ...MotionMapShape, rules: z.array(CharacterMotionMappingRuleSchema).min(1),
-    allowPartial: z.boolean().optional() }),
+  z.strictObject({ name: z.literal('motion.mapping.apply'), ...MotionMapShape, allowPartial: z.boolean().optional() })
+    .refine(command => Boolean(command.rules?.length || command.boneRules?.length), 'Choose a Part or Bone mapping before applying.'),
   z.strictObject({ name: z.literal('character.part.keyframe'), ...GuardedScene, layerId: z.uuid(), partId: z.uuid(),
     edit: z.discriminatedUnion('kind', [
       z.strictObject({ kind: z.literal('upsert'), timeMs: TimeMsSchema, values: z.partialRecord(TransformAnimationPropertySchema,

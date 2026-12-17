@@ -523,7 +523,10 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
     if (command.name === 'motion.mapping.plan' || command.name === 'motion.mapping.apply') {
       const { project, receipt, actionId, eventId } = prepareMotionMapping(current.project, command);
       if (command.name === 'motion.mapping.plan') return { ok: true, data: { revision: current.revision, ...receipt } };
-      if (receipt.missingSourcePartIds.length && !command.allowPartial) return fail('COMMAND_FAILED', 'Review unmapped parts before applying.');
+      if (!command.allowPartial && (receipt.missingSourcePartIds.length ||
+        (command.boneRules?.length && receipt.missingSourceBoneIds.length))) {
+        return fail('COMMAND_FAILED', 'Review unmapped parts and bones before applying.');
+      }
       editorProjectStore.editProject(() => project, '映射角色动作');
       return outcome(current.revision, { command: command.name, ...receipt, actionId, eventId });
     }
