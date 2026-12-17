@@ -142,7 +142,8 @@ describe('Expansion #1777 axis retargeting', () => {
     expect(saved.boneTracks.every(track => track.boneId === duplicate)).toBe(true);
   });
 
-  it.each([0, 63, 64])('preserves distinct placements and target mapping with %i stored actions', poolSize => {
+  it.each([[0, 'direct'], [63, 'direct'], [64, 'direct'], [63, 'subtree'], [63, 'no descendants']] as const)(
+    'preserves distinct placements and target mapping with %i stored actions (%s mask)', (poolSize, mode) => {
     const { project, characterId, shotId, layerId } = rig();
     const source = project.characters.find(item => item.id === characterId);
     if (source?.mode !== 'adaptive-parts') throw new Error('Missing source rig.');
@@ -161,8 +162,12 @@ describe('Expansion #1777 axis retargeting', () => {
     const target = withTarget.characters.find(row => row.id === targetId)!;
     if (target.mode !== 'adaptive-parts') throw new Error('Missing target rig.');
     const automaticBone = target.bones!.find(row => row.id === boneIds.get(torso))!;
-    const withManual = withBones(withTarget, targetId, [...target.bones!,
-      { ...automaticBone, id: manualBone, semanticSlot: undefined, partId: undefined, name: '备用对应骨' }]);
+    const branchRoot = crypto.randomUUID();
+    const withManual = withBones(withTarget, targetId, [
+      ...target.bones!.map(bone => mode === 'direct' || bone.parentBoneId ? bone : { ...bone, parentBoneId: branchRoot }),
+      ...(mode === 'direct' ? [] : [{ id: branchRoot, parentBoneId: null, name: '目标总根', restLocal: { x: 0, y: 0, rotationDeg: 0 } }]),
+      { ...automaticBone, id: manualBone, parentBoneId: mode === 'direct' ? automaticBone.parentBoneId : branchRoot,
+        semanticSlot: undefined, partId: undefined, name: '备用对应骨' }]);
     const targetRule = { sourceSlot: 'torso' as const, targetBoneId: manualBone, mirror: false,
       amplitudeScale: 1, translationScale: 1, translationScaleMode: 'auto-proportion' as const };
     const presetActions = [1, ...(poolSize === 64 ? [0.5] : [])].map(amplitudeScale => {
@@ -185,7 +190,7 @@ describe('Expansion #1777 axis retargeting', () => {
         translationScaleMode: 'auto-proportion' }] }).project;
     const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify({ ...both, shots: both.shots.map(shot => ({
       ...shot, timelineEvents: shot.timelineEvents.map(event => event.type === 'character-action' && event.layerId === layerId
-        ? { ...event, mask: { boneIds: [torso] } } : event),
+        ? { ...event, mask: { boneIds: [mode === 'direct' ? torso : pelvis], includeBoneDescendants: mode !== 'no descendants' } } : event),
     })) })));
     const result = replaceCharacterDefinitionInPlace(reopened, { shotId, layerId, targetCharacterId: targetId }).project;
     const placed = result.shots[0]!.timelineEvents.filter(row => row.type === 'character-action');
@@ -200,15 +205,19 @@ describe('Expansion #1777 axis retargeting', () => {
     });
     expect(finalTrackValues).toEqual([5, 2.5]);
     const mappedBone = poolSize ? manualBone : boneIds.get(torso);
-    expect(placed.map(event => event.mask?.boneIds)).toEqual([[mappedBone], [mappedBone]]);
+    const root = boneIds.get(pelvis);
+    const expectedMask = mode === 'subtree' ? [root, mappedBone] : mode === 'no descendants' ? [root] : [mappedBone];
+    expect(placed.map(event => event.mask?.boneIds)).toEqual([expectedMask, expectedMask]);
     const savedMasked = ProjectSchema.parse(JSON.parse(JSON.stringify(result)));
     for (const [index, timeMs] of [500, 1500].entries()) {
       const active = evaluateShotAtTime(savedMasked.shots[0]!, timeMs, savedMasked, { observeActionMix: true })
         .layers.find(layer => layer.id === layerId)!;
-      expect(active.layeredCharacterAction?.channelMix).toContainEqual(expect.objectContaining({
+      const contribution = expect.objectContaining({
         target: expect.objectContaining({ kind: 'character-bone', boneId: mappedBone }), property: 'transform.offsetY',
         contributors: [expect.objectContaining({ eventId: placed[index]!.id })],
-      }));
+      });
+      if (mode === 'no descendants') expect(active.layeredCharacterAction?.channelMix ?? []).not.toContainEqual(contribution);
+      else expect(active.layeredCharacterAction?.channelMix).toContainEqual(contribution);
     }
     expect(actor.universalMotionActionSources).toHaveLength(2);
     if (poolSize) {

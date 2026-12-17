@@ -93,6 +93,13 @@ it('retargets the hand and hat in one editable action, skipping an unmatched bon
 
   const legacy = DesktopAutomationCommandSchema.parse({ ...command, startMs: 1500, rules });
   if (legacy.name !== 'motion.mapping.apply') throw new Error('Unexpected motion command');
+  const firstLegacy = prepareMotionMapping(project, legacy);
+  const firstLegacyTarget = adaptiveCharacterOf(firstLegacy.project, targetId);
+  expect(firstLegacyTarget.motionMappings?.[0]?.boneRules).toBeUndefined();
+  const autoAfterLegacy = planMappedCharacterMotion(firstLegacy.project, f.shotId, layer.id, 0, input);
+  expect(autoAfterLegacy.boneRules.map(row => row.targetBoneId)).toEqual([targetHand, undefined]);
+  const cleared = planMappedCharacterMotion(reopened, f.shotId, layer.id, 750, { ...input, boneRules: [] });
+  expect(adaptiveCharacterOf(cleared.project, targetId).motionMappings?.[0]?.boneRules).toEqual([]);
   const legacyPlaced = prepareMotionMapping(reopened, legacy);
   const legacyTarget = adaptiveCharacterOf(legacyPlaced.project, targetId);
   expect(legacyTarget.motionMappings?.[0]?.boneRules).toEqual(boneRules);
@@ -120,4 +127,22 @@ it('retargets the hand and hat in one editable action, skipping an unmatched bon
     expect(track.keys.some(key => key.timeMs === 500)).toBe(true);
     expect(evaluateAnimationTrackAtTime(track, 500)).toBeCloseTo(sign * 5 / Math.sqrt(2), 5);
   }
+  const long = ProjectSchema.parse({ ...mixed, characters: mixed.characters.map(row => row.id !== source.id || row.mode !== 'adaptive-parts' ? row : {
+    ...row, actions: row.actions!.map(action => !('kind' in action) ? action : { ...action, boneTracks: [
+      ...action.boneTracks!.map(track => ({ ...track, keys: track.keys.map(key => ({ ...key, timeMs: key.timeMs ? 50_000 : 0 })) })),
+      { boneId: sourceHand, property: 'transform.rotationDeg', keys: [
+        { timeMs: 0, value: 0, interpolationToNext: 'linear' }, { timeMs: 500, value: 20, interpolationToNext: 'linear' },
+      ] },
+    ] }),
+  }) });
+  const partial = planMappedCharacterMotion(long, f.shotId, layer.id, 0, { ...input, boneRules: [
+    { ...boneRules[0]!, properties: ['transform.offsetX', 'transform.offsetY', 'transform.rotationDeg'] },
+  ] });
+  expect(adaptiveCharacterOf(partial.project, targetId).actions?.[0]).toMatchObject({
+    tracks: [{ partId: targetPartId, property: 'transform.offsetY' }],
+    boneTracks: [{ boneId: targetHand, property: 'transform.rotationDeg' }],
+  });
+  expect(partial.missingSourceBoneIds).toContain(sourceHand);
+  expect(partial.boneMappingWarnings).toEqual([expect.stringContaining('已跳过')]);
+
 });

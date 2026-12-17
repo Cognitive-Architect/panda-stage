@@ -98,9 +98,14 @@ function mapBoneTracks(source: AdaptivePartsCharacter, action: LayeredCharacterA
         .flatMap(track => track.keys.map(key => key.timeMs));
       const endMs = Math.max(...authoredTimes);
       const frames = Math.ceil(endMs * fps / 1000);
-      if (frames >= 1200) throw new Error('混合位移轴需要逐帧采样，请先缩短源动作。');
-      const samples = [...new Set([...authoredTimes, ...Array.from({ length: frames }, (_, i) => frameTimeMs(i, fps))])];
-      if (samples.length > 1200) throw new Error('混合位移轴需要逐帧采样，请先缩短源动作。');
+      const samples = frames >= 1200 ? undefined
+        : [...new Set([...authoredTimes, ...Array.from({ length: frames }, (_, i) => frameTimeMs(i, fps))])];
+      if (!samples || samples.length > 1200) {
+        const skipped = new Set<string>(mapped.mixedTranslationProperties);
+        boneTracks.push(...mapped.boneTracks.filter(track => !skipped.has(track.property)));
+        warnings.push(`「${targetBone.name ?? targetBone.id}」的混合位移轴超过逐帧采样上限，已跳过。缩短源动作后可重试；其他属性保留。`);
+        continue;
+      }
       mapped = retargetCharacterBoneChannels({ ...input, translationSamples: samples });
     }
     if (mapped.boneTracks.length) missingSourceBoneIds.delete(rule.sourceBoneId);
@@ -124,11 +129,13 @@ export function planMappedCharacterMotion(project: Project, shotId: string, laye
   if (!isValidFrameTime(startMs) || startMs >= shot.durationMs) throw new Error('请在镜头结束前选择一个有效帧。');
   const records = target.motionMappings ?? [];
   const previous = records.find(entry => entry.sourceCharacterId === source.id && entry.sourceActionId === sourceAction.id);
-  const boneRules = input.boneRules ?? previous?.boneRules ??
-    (input.applyBones === false ? [] : suggestCharacterBoneMotionMapping(source, sourceAction, target));
+  const savedBoneRules = input.boneRules ?? previous?.boneRules ??
+    (input.applyBones === false ? undefined : suggestCharacterBoneMotionMapping(source, sourceAction, target));
+  const boneRules = savedBoneRules ?? [];
   const checked = CharacterMotionMappingSchema.safeParse({ sourceCharacterId: input.sourceCharacterId,
     sourceActionId: input.sourceActionId, rules: input.rules,
-    ...((sourceAction.boneTracks?.length || boneRules.length) ? { boneRules } : {}),
+    ...(savedBoneRules !== undefined && (input.boneRules !== undefined || sourceAction.boneTracks?.length || boneRules.length)
+      ? { boneRules: savedBoneRules } : {}),
     generatedActionId: previous?.generatedActionId ?? createId() });
   if (!checked.success) throw new Error('请检查重复部件、位移比例和支点校准。');
   if (!previous && records.length >= 64) throw new Error('一个角色最多可保存 64 组动作映射。');

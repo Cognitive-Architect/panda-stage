@@ -1,3 +1,4 @@
+import { characterActionMaskBoneIds, characterActionMaskPartIds } from '../character-action-mix';
 import { characterBoneOffsetBasis, characterBoneParentRestFrame, characterBoneWorldRestTransforms } from '../character-bone-pose';
 import { resolveCharacterSemanticBoneSlots, resolveCharacterSemanticPartSlots } from '../character-semantic-slots';
 import { planUniversalMotionRetarget } from './UniversalMotionService';
@@ -1219,10 +1220,18 @@ export function replaceCharacterDefinitionInPlace(
       const mixed = mixedActions.get(ev.actionId);
       if (mixed) mixedAxisSegments.push({ kind: 'action', actionId: ev.actionId, startMs: ev.startMs, endMs: ev.endMs, ...mixed });
       const maskBones = boneMasksByAction.get(ev.actionId);
-      if (mapped) nextEvents.push({ ...ev, actionId: mapped, ...(ev.mask ? { mask: { ...ev.mask,
-        ...(ev.mask.boneIds ? { boneIds: [...new Set(ev.mask.boneIds.flatMap(id =>
+      const mask = ev.mask;
+      // Descendants belong to the original rig. A user-paired destination
+      // bone may live in another branch, and target-only descendants must not
+      // silently join this occurrence's mask.
+      const expandSource = !!maskBones && !!mask?.boneIds?.length && mask.includeBoneDescendants !== false && sourceChar.mode === 'adaptive-parts';
+      const selectedBones = expandSource ? [...characterActionMaskBoneIds(mask, sourceChar) ?? []] : mask?.boneIds;
+      const selectedParts = expandSource ? [...characterActionMaskPartIds(mask, sourceChar) ?? []] : mask?.partIds;
+      if (mapped) nextEvents.push({ ...ev, actionId: mapped, ...(mask ? { mask: { ...mask,
+        ...(selectedBones ? { boneIds: [...new Set(selectedBones.flatMap(id =>
           maskBones?.get(id) ?? (boneMap[id] ? [boneMap[id]!] : [])))] } : {}),
-        ...(ev.mask.partIds ? { partIds: ev.mask.partIds.flatMap(id => partMap[id] ? [partMap[id]!] : []) } : {}),
+        ...(selectedParts ? { partIds: [...new Set(selectedParts.flatMap(id => partMap[id] ? [partMap[id]!] : []))] } : {}),
+        ...(expandSource ? { includeBoneDescendants: false } : {}),
       } } : {}) });
       else parkedActionAndAttachEvents.push(ev);
     } else if (ev.type === 'character-part-attachment') {
