@@ -929,6 +929,35 @@ describe('Expansion #1775 finite and reverse source clock', () => {
     expect(resolveCharacterActionSourceSample(reverse, action, 2100)).toMatchObject({ sourceFrameIndex: 24, holding: true });
   });
 
+  it('uses the same exclusive out-point for one reverse pass, whether looping or not', () => {
+    const rig = sourceRig();
+    const base = layeredAction(rig.project, rig.characterId, ACTION_ID);
+    const action = { ...base, durationMs: 3000, tracks: base.tracks.map(track => ({ ...track, keys: [
+      track.keys[0]!, { timeMs: 3000, value: 72, interpolationToNext: 'linear' as const },
+    ] })) };
+    for (const loop of [false, true]) {
+      const event = { startMs: 0, endMs: 3000, sourceStartMs: 1000, sourceEndMs: 3000,
+        playbackRate: 2, loop, reverse: true };
+      const first = resolveCharacterActionSourceSample(event, action, 0)!;
+      expect(first.sourceFrameIndex).toBe(71);
+      expect(resolveCharacterActionSourceSample(event, action, 250)?.sourceFrameIndex).toBe(59);
+      expect(resolveShotTimeForCharacterActionSource(event, first.mapping, 3000)).toBeNull();
+      expect(resolveShotTimeForCharacterActionSource(event, first.mapping, frameTimeMs(71))).toEqual({ shotTimeMs: 0, loopIndex: 0 });
+    }
+  });
+
+  it('only projects the terminal forward source key while the segment holds the pose', () => {
+    const rig = sourceRig();
+    const action = layeredAction(rig.project, rig.characterId, ACTION_ID);
+    for (const sourceEndBehavior of ['hold', 'release'] as const) {
+      const event = { startMs: 0, endMs: 1500, sourceStartMs: 0, sourceEndMs: 1000,
+        playbackRate: 1, loop: false, sourceEndBehavior };
+      const terminal = resolveCharacterActionSourceSample(event, action, 1000)!;
+      expect(resolveShotTimeForCharacterActionSource(event, terminal.mapping, 1000))
+        .toEqual(sourceEndBehavior === 'hold' ? { shotTimeMs: 1000, loopIndex: 0 } : null);
+    }
+  });
+
   it('writes through Animator, preserves segment attributes on move and releases to the formal base', () => {
     const rig = sourceRig();
     const authored = placeEvents(rig.project, rig, { startMs: 0, endMs: 2000 });

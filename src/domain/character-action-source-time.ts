@@ -161,8 +161,8 @@ function withFrameBoundaries(
     ...base,
     sourceStartFrameIndex,
     sourceEndFrameIndex,
-    lastEditableFrameIndex: base.loop
-      ? Math.max(sourceStartFrameIndex, sourceEndFrameIndex - 1)
+    lastEditableFrameIndex: base.loop || base.reverse
+      ? Math.max(sourceStartFrameIndex, sourceEndFrameIndex - Number(frameTimeMs(sourceEndFrameIndex) >= base.sourceEndMs))
       : sourceEndFrameIndex,
   };
 }
@@ -264,7 +264,7 @@ function sampleActionMapping(mapping: CharacterActionSourceMapping, eventStartMs
   const loopIndex = mapping.loop ? Math.min(Math.floor(elapsedMs / passDurationMs), passes - 1) : 0;
   const passElapsedMs = holding ? passDurationMs : elapsedMs - loopIndex * passDurationMs;
   const startFrame = mapping.sourceStartFrameIndex;
-  const reverseOrigin = mapping.loop ? frameTimeMs(mapping.lastEditableFrameIndex) : mapping.sourceEndMs;
+  const reverseOrigin = reverseSourceOrigin(mapping);
   const continuousSourceTimeMs = mapping.reverse
     ? Math.max(mapping.sourceStartMs, reverseOrigin - passElapsedMs * mapping.playbackRate)
     : Math.min(mapping.loop ? holding ? frameTimeMs(mapping.lastEditableFrameIndex) : mapping.sourceEndMs - 1e-6 : mapping.sourceEndMs,
@@ -283,6 +283,14 @@ function sampleActionMapping(mapping: CharacterActionSourceMapping, eventStartMs
   };
 }
 
+function reverseSourceOrigin(mapping: CharacterActionSourceMapping) {
+  return Math.max(mapping.sourceStartMs, frameTimeMs(mapping.lastEditableFrameIndex));
+}
+
+function isPastSourceEnd(mapping: CharacterActionSourceMapping, timeMs: number) {
+  return mapping.loop || mapping.reverse ? timeMs >= mapping.sourceEndMs : timeMs > mapping.sourceEndMs;
+}
+
 /** Source -> Shot inverse for display markers and cross-cycle diagnostics. */
 export function resolveShotTimeForCharacterActionSource(
   event: Pick<CharacterActionEvent, 'startMs' | 'endMs'>,
@@ -295,13 +303,12 @@ export function resolveShotTimeForCharacterActionSource(
       (mapping.loopCount !== undefined && loopIndex >= mapping.loopCount)) return null;
   // A non-loop may display its terminal source pose during a hold, but
   // neither a loop nor an event owns its exclusive Shot end boundary.
-  if (mapping.loop ? sourceTimeMs >= mapping.sourceEndMs : sourceTimeMs > mapping.sourceEndMs) {
-    return null;
-  }
+  if (isPastSourceEnd(mapping, sourceTimeMs)) return null;
   const passStart = event.startMs + loopIndex * mapping.passDurationMs;
-  const passEnd = mapping.loop ? Math.min(event.endMs, passStart + mapping.passDurationMs) : event.endMs;
+  const passEnd = mapping.loop || mapping.sourceEndBehavior === 'release'
+    ? Math.min(event.endMs, passStart + mapping.passDurationMs) : event.endMs;
   const exact = passStart + (mapping.reverse
-    ? (mapping.loop ? frameTimeMs(mapping.lastEditableFrameIndex) : mapping.sourceEndMs) - sourceTimeMs
+    ? reverseSourceOrigin(mapping) - sourceTimeMs
     : sourceTimeMs - mapping.sourceStartMs) / mapping.playbackRate;
   // Correct rounding within a real occurrence, never pull a trimmed or
   // terminal source key back into the visible span just because it shares a frame.
@@ -334,7 +341,7 @@ export function characterActionSourceKeyFrameTimes(
         .flatMap((track) => track.keys.map((key) => key.timeMs))
         .filter((timeMs) =>
           timeMs >= mapping.sourceStartMs &&
-          (mapping.loop ? timeMs < mapping.sourceEndMs : timeMs <= mapping.sourceEndMs)),
+          !isPastSourceEnd(mapping, timeMs)),
     ),
   ].sort((left, right) => left - right);
 }
@@ -348,9 +355,6 @@ export function characterActionSourceFrameShotTime(
 ): number | null {
   if (!Number.isInteger(sourceFrameIndex)) return null;
   const frameTime = frameTimeMs(sourceFrameIndex);
-  if (mapping.loop ? frameTime >= mapping.sourceEndMs : frameTime > mapping.sourceEndMs) {
-    return null;
-  }
   return resolveShotTimeForCharacterActionSource(event, mapping, frameTime, loopIndex)?.shotTimeMs ?? null;
 }
 

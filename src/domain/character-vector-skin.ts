@@ -352,23 +352,23 @@ function resolveVectorSkinScopedAnchor(
 
 /** Claim exact and unchanged anchors before approximate remesh matches. Each
  * authored override can claim only one destination, even at coincident ends. */
-export function resolveVectorSkinAnchorKeys(skin: CharacterVectorSkin, anchors: readonly VectorSkinEditableAnchor[]) {
-  const lanes = indexVectorSkinAnchorLanes(anchors), used = new Set<string>(), keys = new Map<string, string>();
-  const firstChoices = (skin.anchorWeights ?? []).slice().reverse().flatMap(entry => {
+export function resolveVectorSkinAnchorMatches(skin: CharacterVectorSkin, anchors: readonly VectorSkinEditableAnchor[]) {
+  const lanes = indexVectorSkinAnchorLanes(anchors), used = new Set<string>(), matches = new Map<number, VectorSkinEditableAnchor>();
+  const firstChoices = (skin.anchorWeights ?? []).map((entry, index) => ({ entry, index })).reverse().flatMap(({ entry, index }) => {
     if (!entry.address) return [];
     const preferred = resolveVectorSkinScopedAnchor(lanes, entry.address, used);
     if (!preferred) return [];
     const { rest, laneCount } = preferred.address;
     const priority = laneCount === entry.address.laneCount ? -1 : Math.hypot(rest.x - entry.address.rest.x, rest.y - entry.address.rest.y);
-    return [{ key: entry.anchorKey, address: entry.address, priority }];
+    return [{ index, address: entry.address, priority }];
   }).sort((a, b) => a.priority - b.priority);
   for (const entry of firstChoices) {
     const anchor = resolveVectorSkinScopedAnchor(lanes, entry.address, used);
     if (!anchor) continue;
     used.add(anchor.key);
-    keys.set(entry.key, anchor.key);
+    matches.set(entry.index, anchor);
   }
-  return keys;
+  return matches;
 }
 
 /** Legacy raw keys still match as before. New scoped records survive local point edits. */
@@ -377,10 +377,10 @@ export function vectorSkinAnchorWeightsMap(
   visual?: EvaluatedFlaGraphicVisual,
 ): ReadonlyMap<string, readonly VectorSkinInfluence[]> {
   const map = new Map<string, readonly VectorSkinInfluence[]>();
-  const keys = visual && skin.anchorWeights?.some(entry => entry.address)
-    ? resolveVectorSkinAnchorKeys(skin, listVectorSkinEditableAnchors(visual)) : undefined;
-  for (const entry of skin.anchorWeights ?? []) {
-    const key = visual && entry.address ? keys?.get(entry.anchorKey) : entry.anchorKey;
+  const matches = visual && skin.anchorWeights?.some(entry => entry.address)
+    ? resolveVectorSkinAnchorMatches(skin, listVectorSkinEditableAnchors(visual)) : undefined;
+  for (const [index, entry] of (skin.anchorWeights ?? []).entries()) {
+    const key = visual && entry.address ? matches?.get(index)?.key : entry.anchorKey;
     if (key !== undefined) map.set(key, entry.weights.map(({ boneId, weight }) => ({ boneId, weight })));
   }
   return map;

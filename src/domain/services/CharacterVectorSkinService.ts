@@ -11,7 +11,7 @@ import {
   autoVectorSkinInfluences,
   listVectorSkinEditableAnchors,
   indexVectorSkinAnchorLanes,
-  resolveVectorSkinAnchorKeys,
+  resolveVectorSkinAnchorMatches,
   normalizeVectorSkinInfluences,
   vectorSkinAnchorWeightsMap,
   vectorSkinBoneRestSegments,
@@ -145,9 +145,12 @@ function partVectorVisual(
 function writeWeights(project: Project, character: AdaptivePartsCharacter, skin: CharacterVectorSkin, anchors: readonly VectorSkinEditableAnchor[],
   edits: readonly { anchor: VectorSkinEditableAnchor; weights: readonly VectorSkinInfluence[] }[]) {
   const touched = new Set(edits.map(row => row.anchor.key));
-  const remap = resolveVectorSkinAnchorKeys(skin, anchors);
-  const kept = (skin.anchorWeights ?? []).filter(previous => !previous.address ||
-    !touched.has(remap.get(previous.anchorKey) ?? previous.anchorKey));
+  const remap = resolveVectorSkinAnchorMatches(skin, anchors);
+  const kept = (skin.anchorWeights ?? []).flatMap((previous, index) => {
+    const mapped = remap.get(index);
+    if (!mapped) return [previous];
+    return touched.has(mapped.key) ? [] : [{ ...previous, anchorKey: mapped.key, address: mapped.address }];
+  });
   const next = edits.map(({ anchor, weights }) =>
     ({ anchorKey: anchor.key, address: anchor.address, weights: [...weights], ...(weights.length ? {} : { unbound: true as const }) }));
   if (kept.length + next.length > CHARACTER_VECTOR_SKIN_MAX_ANCHOR_OVERRIDES)

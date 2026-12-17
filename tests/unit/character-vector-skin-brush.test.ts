@@ -140,7 +140,13 @@ it('keeps both coincident ellipse endpoints assigned after reopening and remeshi
   expect(end.key).not.toBe(last.key);
   expect(remapped.overrides.get(start.key)).toEqual([{ boneId: THIRD, weight: 1 }]);
   expect(remapped.overrides.get(end.key)).toEqual([{ boneId: THIRD, weight: 1 }]);
-  const posed = new CharacterBoneService().applyBonePose(withVectorSkinClip(reopened, fixture), {
+  const current = remapped.anchors.find(anchor => anchor.address.anchorIndex === 4)!;
+  const secondEdit = service.setAnchorWeight(reopened, fixture.characterId, SKIN, { anchorKey: current.key, boneId: THIRD, weight: 0.25 });
+  const saved = ProjectSchema.parse(JSON.parse(JSON.stringify(secondEdit.project)));
+  const final = service.brushSource(saved, fixture.characterId, SKIN).overrides;
+  const thirdWeight = (key: string) => final.get(key)?.find(row => row.boneId === THIRD)?.weight;
+  expect([thirdWeight(start.key), thirdWeight(current.key), thirdWeight(end.key)]).toEqual([1, 0.25, 1]);
+  const posed = new CharacterBoneService().applyBonePose(withVectorSkinClip(saved, fixture), {
     shotId: fixture.shotId, layerId: fixture.layerId, boneId: THIRD, timeMs: 1_000,
   }, { 'transform.rotationDeg': 32 });
   const commands = evaluateVectorSkinVisual(posed, fixture, 1_000).sleeveRegion.contours[0]!.commands;
