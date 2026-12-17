@@ -3,7 +3,7 @@
 // owner while the legacy compatibility host is not mounted in landscape.
 // Run after `pnpm build`:
 //   electron scripts/verify-r06-tools.cjs
-/* global document */
+/* global document, HTMLElement */
 'use strict';
 
 const assert = require('node:assert/strict');
@@ -13,7 +13,9 @@ const { createHash } = require('node:crypto');
 const { app, BrowserWindow, dialog } = require('electron');
 
 const root = path.resolve(__dirname, '..');
-const acceptance = path.resolve(process.env.PANDA_R06_ACCEPTANCE_ROOT ?? 'D:/PandaStage-Acceptance/r06-tools');
+const acceptanceParent = path.resolve(process.env.PANDA_R06_ACCEPTANCE_ROOT ?? 'D:/PandaStage-Acceptance/r06-tools');
+fs.mkdirSync(acceptanceParent, { recursive: true });
+const acceptance = fs.mkdtempSync(path.join(acceptanceParent, 'project-tools-'));
 const projectRoot = path.join(acceptance, 'tools.pandastage');
 const profile = path.join(acceptance, 'profile');
 process.env.VITE_DEV_SERVER_URL = '';
@@ -87,7 +89,6 @@ const state = () => js(() => ({
 }));
 
 const TOOL_VIEWS = {
-  'action-presets': '[data-testid="action-preset-panel"]',
   'grid-array': '[data-testid="grid-array-rows"]',
   'curve-motion': '[data-testid="curve-motion-p1-x"]',
   afterimage: '[data-testid="afterimage-count"]',
@@ -96,6 +97,7 @@ const TOOL_VIEWS = {
   'orbit-flight': 'form[aria-label="环绕飞行"] input',
   'converging-flight': 'form[aria-label="万剑归宗"] input',
   'diffusion-ghost': 'form[aria-label="扩散虚影"] input',
+  'audio-motion': '[data-testid="audio-motion-controls"]',
 };
 
 async function run() {
@@ -119,49 +121,65 @@ async function run() {
   const initial = await js(() => ({
     legacyCompatibility: Boolean(document.querySelector('[data-testid="legacy-compatibility-activity"]')),
     actionPresetPanels: document.querySelectorAll('[data-testid="action-preset-panel"]').length,
-    toolsHome: Boolean(document.querySelector('[data-testid="project-tools-home"]')),
+    toolsHome: Boolean(document.querySelector('[data-testid="project-tools-drawer"]')),
   }));
   assert.equal(initial.legacyCompatibility, false,
     'the landscape workbench does not mount the legacy compatibility host');
   assert.equal(initial.actionPresetPanels, 0, 'no tool panel is mounted before opening the tools entry');
 
-  await js(() => { document.querySelector('[data-testid="right-activity-rail-tools"]')?.click(); return true; });
-  await waitFor(() => Boolean(document.querySelector('[data-testid="project-tools-home"]')), 'tools home');
-  const diagnostics = await waitFor(() => document.querySelector('[data-testid="desktop-automation-card"] [role="status"]')?.textContent,
-    'desktop automation status');
-  const tools = {};
-  const clickTool = id => js(value => document.querySelector('[data-testid="project-tools-' + value + '"]').click(), id);
-  const back = () => js(() => document.querySelector('[data-testid="project-tools-back"]').click());
-  for (const [id, selector] of Object.entries(TOOL_VIEWS)) {
-    await clickTool(id);
-    tools[id] = await waitFor(sel => Boolean(document.querySelector(sel)?.getClientRects().length), id + ' parameters', selector);
-    await back();
-  }
-
-  await js(() => { document.querySelector('[data-testid="project-tools-action-presets"]')?.click(); return true; });
-  await waitFor(() => Boolean(document.querySelector('[data-testid="action-preset-panel"]')), 'action preset panel');
-  const openCount = await js(() => document.querySelectorAll('[data-testid="action-preset-panel"]').length);
-  assert.equal(openCount, 1, 'ActionPresetPanel has exactly one owner while open');
-  fs.writeFileSync(path.join(acceptance, 'tools-open.png'), (await win.webContents.capturePage()).toPNG());
+  const click = selector => js(sel => {
+    const button = document.querySelector(sel);
+    if (!(button instanceof HTMLElement) || button.matches(':disabled')) throw new Error('Cannot activate ' + sel);
+    button.click();
+  }, selector);
   const clickButton = (selector, label) => js((sel, text) => {
     const button = [...document.querySelectorAll(sel)].find(node => node.textContent.trim() === text);
     if (!button || button.disabled) throw new Error('Cannot activate ' + text);
     button.click();
   }, selector, label);
-  await js(() => {
-    const details = document.querySelector('[data-testid="user-motion-preset"]');
-    details.open = true;
-    const select = [...details.querySelectorAll('select')].find(node => node.options[0].textContent === '选择预设');
-    select.value = select.options[1].value;
-    select.dispatchEvent(new Event('change', { bubbles: true }));
-  });
+  const openLauncher = async () => {
+    const open = await js(() => Boolean(document.querySelector('[data-testid="project-tools-drawer"]')));
+    if (!open) await click('[data-testid="right-activity-rail-tools"]');
+    await waitFor(() => Boolean(document.querySelector('[data-testid="project-tools-drawer"]')?.getClientRects().length), 'tools launcher');
+  };
+  const openTool = async id => {
+    await openLauncher();
+    await click('[data-testid="project-tools-' + id + '"]');
+    await waitFor(tool => document.querySelector('[data-testid="creative-tools-workspace"]')?.dataset.activeTool === tool,
+      id + ' mounted in the single creative workspace', id);
+    await waitFor(() => !document.querySelector('[data-testid="project-tools-drawer"]'), 'launcher closes on handoff');
+  };
+  const closeTool = async () => {
+    await clickButton('[data-testid="creative-tools-workspace"] header button', '退出工具');
+    await waitFor(() => !document.querySelector('[data-testid="creative-tools-workspace"]'), 'tool exits');
+  };
+
+  await openLauncher();
+  const diagnostics = await waitFor(() => document.querySelector('[data-testid="desktop-automation-card"] [role="status"]')?.textContent,
+    'desktop automation status');
+  const tools = {};
+  for (const [id, selector] of Object.entries(TOOL_VIEWS)) {
+    await openTool(id);
+    tools[id] = await waitFor(sel => Boolean(document.querySelector(sel)?.getClientRects().length), id + ' parameters', selector);
+    assert.deepEqual(await state(), before, 'opening a tool does not write the project');
+    await closeTool();
+  }
+
+  await openLauncher();
+  await click('[data-testid="project-tools-action-presets"]');
+  await waitFor(() => Boolean(document.querySelector('[data-testid="action-preset-panel"]')?.getClientRects().length), 'visible action library');
+  const openCount = await js(() => document.querySelectorAll('[data-testid="action-preset-panel"]').length);
+  assert.equal(openCount, 1, 'ActionPresetPanel has exactly one owner while open');
+  fs.writeFileSync(path.join(acceptance, 'tools-open.png'), (await win.webContents.capturePage()).toPNG());
+  await clickButton('[aria-label="动作资源"] button', '我的运动预设');
+  await clickButton('[aria-label="可复用动作"] button', 'Tool motion');
   await clickButton('[data-testid="user-motion-preset"] button', '预览运动');
   await waitFor(() => Boolean(document.querySelector('[data-testid="product-preview-close"]')), 'preset draft preview');
   assert.deepEqual(await state(), before, 'the preset preview does not write the formal project');
   await js(() => document.querySelector('[data-testid="product-preview-close"]').click());
   await waitFor(() => !document.querySelector('[data-testid="product-preview-overlay"]'), 'preset preview closed');
   assert.deepEqual(await state(), before, 'closing the preset preview does not write the formal project');
-  await clickButton('[data-testid="user-motion-preset"] button', '应用到播放头');
+  await clickButton('[data-testid="user-motion-preset"] button', '应用运动');
   const presetApplied = await state();
   assert.equal(Number(presetApplied.revision), Number(before.revision) + 1);
   assert.equal(Number(presetApplied.undo), Number(before.undo) + 1);
@@ -169,18 +187,22 @@ async function run() {
   await undo();
   assert.equal((await state()).undo, before.undo, 'Undo removes the motion preset edit');
 
-  await js(() => { document.querySelector('[data-testid="project-tools-back"]')?.click(); return true; });
-  await waitFor(() => Boolean(document.querySelector('[data-testid="project-tools-home"]')), 'tools home again');
-  assert.equal(await js(() => document.querySelectorAll('[data-testid="action-preset-panel"]').length), 0,
-    'leaving the preset tool unmounts its panel');
+  await clickButton('[aria-label="素材分类"] button', '全部');
+  await waitFor(() => !document.querySelector('[data-testid="action-preset-panel"]'), 'exiting the action library removes its panel');
 
   const after = await state();
-  await clickTool('grid-array');
+  await openTool('grid-array');
   await waitFor(() => Boolean(document.querySelector('[data-testid="grid-array-submit"]:enabled')), 'array can apply');
-  await js(() => document.querySelector('[data-testid="grid-array-cancel"]').click());
+  await clickButton('[data-testid="grid-array-panel"] button', '预览');
+  await waitFor(() => Boolean(document.querySelector('[data-testid="product-preview-close"]')), 'array draft preview');
+  assert.deepEqual(await state(), after, 'array preview is read-only');
+  await click('[data-testid="product-preview-close"]');
+  await waitFor(() => !document.querySelector('[data-testid="product-preview-overlay"]'), 'array preview closes');
+  await click('[data-testid="grid-array-cancel"]');
+  await waitFor(() => !document.querySelector('[data-testid="creative-tools-workspace"]'), 'array cancelled');
   assert.deepEqual(await state(), after, 'cancelling the array leaves the project alone');
-  await clickTool('grid-array');
-  await js(() => document.querySelector('[data-testid="grid-array-submit"]').click());
+  await openTool('grid-array');
+  await click('[data-testid="grid-array-submit"]');
   const applied = await state();
   assert.equal(Number(applied.revision), Number(after.revision) + 1, 'the array is one project edit');
   assert.equal(Number(applied.undo), Number(after.undo) + 1, 'the array is one History entry');
