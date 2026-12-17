@@ -20,25 +20,7 @@ import { editorProjectStore } from '../stores/EditorProjectStore';
 
 const bitmapSkinService = new CharacterBitmapSkinService();
 
-export type AutoRigDesktopCommand = Extract<
-  DesktopAutomationRendererRequest['command'],
-  {
-    name:
-      | 'character.autorig.prepare'
-      | 'character.autorig.inspect'
-      | 'character.autorig.edit'
-      | 'character.autorig.apply'
-      | 'character.skin.mesh.generate'
-      | 'motion.universal.list'
-      | 'motion.universal.capture'
-      | 'motion.universal.retarget.plan'
-      | 'motion.universal.retarget.apply'
-      | 'motion.universal.batch'
-      | 'motion.universal.delete';
-  }
->;
-
-const AUTORIG_COMMAND_NAMES = new Set<string>([
+const AUTORIG_COMMANDS = [
   'character.autorig.prepare',
   'character.autorig.inspect',
   'character.autorig.edit',
@@ -50,7 +32,13 @@ const AUTORIG_COMMAND_NAMES = new Set<string>([
   'motion.universal.retarget.apply',
   'motion.universal.batch',
   'motion.universal.delete',
-]);
+] as const satisfies readonly DesktopAutomationRendererRequest['command']['name'][];
+
+export type AutoRigDesktopCommand = Extract<
+  DesktopAutomationRendererRequest['command'], { name: (typeof AUTORIG_COMMANDS)[number] }
+>;
+
+const AUTORIG_COMMAND_NAMES: ReadonlySet<string> = new Set(AUTORIG_COMMANDS);
 
 export function isAutoRigDesktopCommand(
   command: DesktopAutomationRendererRequest['command'],

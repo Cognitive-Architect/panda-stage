@@ -1,5 +1,5 @@
 import type { BrowserWindow, IpcMainInvokeEvent } from 'electron';
-import type { Project } from '../../domain';
+import type { AutoRigPlannedBone, Project } from '../../domain';
 import { autorigInvoke, type AutoRigDraftSummary } from '../../shared/ipc/invoke/autorig';
 import type { AssetImportService } from '../services/AssetImportService';
 import type { AutoRigDraftRecord, AutoRigJobService } from '../services/autorig/AutoRigJobService';
@@ -51,6 +51,28 @@ function encodeSplitPartPreviewDataUrl(
   return dataUrl.length <= 524_288 ? dataUrl : undefined;
 }
 
+function summarizePlannedBone(b: AutoRigPlannedBone): AutoRigDraftSummary['bones'][number] {
+  return {
+    key: b.key,
+    name: b.name,
+    ...(b.semanticSlot ? { semanticSlot: b.semanticSlot } : {}),
+    parentKey: b.parentKey,
+    ...(b.partId ? { partId: b.partId } : {}),
+    ...(b.existingBoneId ? { existingBoneId: b.existingBoneId } : {}),
+    restLocal: b.restLocal,
+    worldHead: b.worldHead,
+    worldTail: b.worldTail,
+    length: b.length,
+    ...(b.minDeg !== undefined ? { minDeg: b.minDeg } : {}),
+    ...(b.maxDeg !== undefined ? { maxDeg: b.maxDeg } : {}),
+    ...(b.inheritRotation !== undefined ? { inheritRotation: b.inheritRotation } : {}),
+    status: b.status,
+    confidence: b.confidence,
+    preserved: b.preserved,
+    ...(b.skipped !== undefined ? { skipped: b.skipped } : {}),
+  };
+}
+
 function summarizeDraft(draft: AutoRigDraftRecord): AutoRigDraftSummary {
   return {
     draftId: draft.draftId,
@@ -73,25 +95,7 @@ function summarizeDraft(draft: AutoRigDraftRecord): AutoRigDraftSummary {
           selectedPersonIndex: draft.imageRecognition.selectedPersonIndex,
         }
       : {}),
-    bones: draft.plannedBones.map((b) => ({
-      key: b.key,
-      name: b.name,
-      ...(b.semanticSlot ? { semanticSlot: b.semanticSlot } : {}),
-      parentKey: b.parentKey,
-      ...(b.partId ? { partId: b.partId } : {}),
-      ...(b.existingBoneId ? { existingBoneId: b.existingBoneId } : {}),
-      restLocal: b.restLocal,
-      worldHead: b.worldHead,
-      worldTail: b.worldTail,
-      length: b.length,
-      ...(b.minDeg !== undefined ? { minDeg: b.minDeg } : {}),
-      ...(b.maxDeg !== undefined ? { maxDeg: b.maxDeg } : {}),
-      ...(b.inheritRotation !== undefined ? { inheritRotation: b.inheritRotation } : {}),
-      status: b.status,
-      confidence: b.confidence,
-      preserved: b.preserved,
-      ...(b.skipped !== undefined ? { skipped: b.skipped } : {}),
-    })),
+    bones: draft.plannedBones.map(summarizePlannedBone),
     ...(draft.splitResult
       ? {
           splitParts: draft.splitResult.parts.map((p) => {
@@ -221,25 +225,7 @@ export function registerAutoRigIpcHandlers(deps: AutoRigIpcDependencies): () => 
       primaryPartId: result.primaryPartId,
       ...(result.sourceAssetId ? { sourceAssetId: result.sourceAssetId } : {}),
       boneIds: [...result.boneIds],
-      plannedBones: result.plannedBones.map((b) => ({
-        key: b.key,
-        name: b.name,
-        ...(b.semanticSlot ? { semanticSlot: b.semanticSlot } : {}),
-        parentKey: b.parentKey,
-        ...(b.partId ? { partId: b.partId } : {}),
-        ...(b.existingBoneId ? { existingBoneId: b.existingBoneId } : {}),
-        restLocal: b.restLocal,
-        worldHead: b.worldHead,
-        worldTail: b.worldTail,
-        length: b.length,
-        ...(b.minDeg !== undefined ? { minDeg: b.minDeg } : {}),
-        ...(b.maxDeg !== undefined ? { maxDeg: b.maxDeg } : {}),
-        ...(b.inheritRotation !== undefined ? { inheritRotation: b.inheritRotation } : {}),
-        status: b.status,
-        confidence: b.confidence,
-        preserved: b.preserved,
-        ...(b.skipped !== undefined ? { skipped: b.skipped } : {}),
-      })),
+      plannedBones: result.plannedBones.map(summarizePlannedBone),
       mode: result.mode,
       ...(result.skinId ? { skinId: result.skinId } : {}),
       ...(result.generatedSkin ? { generatedSkin: result.generatedSkin } : {}),
