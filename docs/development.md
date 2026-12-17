@@ -226,6 +226,21 @@ thumbnail bounds and rebuilds, unwritable caches, corrupted media, and oversized
 images. The 512×300 PNG remains readable after cache rebuild fails and the
 project is reopened. Cache paths are not persisted in `project.json`.
 
+### SVG thumbnail boundaries
+
+Raster image cards use the project thumbnail cache. Character pickers route
+verified Panda-generated Graphic SVG assets through the existing Canvas Image
+reader and browser image decoder instead of the raster thumbnail generator.
+Main checks that the file belongs to the current project and matches its
+recorded hash, size, and allowed SVG content. An arbitrary SVG is not admitted
+just because its filename or MIME type says SVG.
+
+The Canvas Image session owns Blob URLs and releases them when the asset or
+project changes. Keep missing/read failures separate from browser decode
+failures. Use `tests/integration/graphic-svg-thumbnail.test.ts` to verify the
+production path. See the [historical investigation](research/thumbnail-pipeline-v2-svg-routing.md)
+for the original failure evidence, not current runtime behavior.
+
 ## Product Preview pixel comparison
 
 For an explicit installed or development comparison, set `PANDA_STAGE_PREVIEW_DIRTY_RECTS=1` before launching Panda Stage. This selects retained local redraw only in the active, read-only formal Product Preview; the interactive Editor canvas, drafts, isolated/embedded previews and export keep their existing settings. Complex blend effects, masks, pin warp, subtitle text, pending assets and unknown paint inputs use the full draw. Remove the environment variable to return to default Preview drawing. Compare the same Project, Shot and time with the same viewport; a partial repaint is not a playback-speed claim.

@@ -6,6 +6,8 @@
 >
 > 目的：在 #1115 真机诊断已经拿到真实失败证据后，重新检查 Panda 自己的现有能力，并补充 KDE / GNOME / Penpot / Excalidraw / draw.io / VS Code 等开源实现，修正旧报告里“READ_FAILED 后优先考虑 nativeImage”的泛化判断。
 
+> 这份记录保留原调查基线与对照证据；当前生产行为见[缩略图开发说明](../development.md#svg-thumbnail-boundaries)。
+
 ## 0. 结论先行
 
 这轮最大的结论不是“再找到一个 SVG decoder”，而是发现 **Panda 自己已经有一条可复用的安全 SVG 资源链**：
