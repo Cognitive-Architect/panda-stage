@@ -133,11 +133,16 @@ it.each([true, false])('uses the accumulated direction at every nested frame bou
     ...timing, reverse: innerReverse, endBehavior: 'hold',
   });
   const urls = Object.fromEntries(held.assets.map(asset => [asset.id, asset.relativePath]));
-  for (const time of [1000, 1042, 1250, 1500]) {
-    expect(observeCompositionPath(held, IDS.shot, time, path).samples.at(-1)?.frameIndex).toBe(innerReverse ? 23 : 0);
-    expect(buildStageRenderModel(held, evaluateShotAtTime(held.shots[0]!, time, held), urls)
-      .layers.find(row => row.id === outside.layer.id)?.parts[0]?.render.x).toBe(renderedPositions.at(-1));
-    expect(observeCompositionPath(decoded, IDS.shot, time, path).visible).toBe(false);
+  for (const rate of [1, 0.5, 0.25, 0.2, 0.125, 0.05]) {
+    const retimed = setCompositionTiming(held, wrapper.definition.content.id, inside.layer.id, {
+      ...timing, rate, reverse: innerReverse, endBehavior: 'hold',
+    });
+    for (const time of [958, 1000, 1042, 1250, 1500]) {
+      expect(observeCompositionPath(retimed, IDS.shot, time, path).samples.at(-1)?.frameIndex).toBe(innerReverse ? 23 : 0);
+      expect(buildStageRenderModel(retimed, evaluateShotAtTime(retimed.shots[0]!, time, retimed), urls)
+        .layers.find(row => row.id === outside.layer.id)?.parts[0]?.render.x).toBe(renderedPositions.at(-1));
+      if (time >= 1000) expect(observeCompositionPath(decoded, IDS.shot, time, path).visible).toBe(false);
+    }
   }
 });
 

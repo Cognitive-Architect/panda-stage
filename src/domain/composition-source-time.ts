@@ -4,7 +4,10 @@ import { exportFrameTimeMs, frameIndexForTimeMs, frameTimeMs } from './timeline/
 const BOUNDARY_EPSILON_MS = 0.0000001;
 export type CompositionClockDirection = 1 | -1;
 export interface CompositionSample {
+  /** Which side owns an exact boundary: +1 is above, -1 is below. */
   readonly direction: CompositionClockDirection;
+  /** Unclamped affine clock for child compositions; use with direction. */
+  readonly clockTimeMs: number;
   readonly sourceTimeMs: number;
   readonly frameIndex: number;
   readonly frameStartMs: number;
@@ -30,6 +33,12 @@ function exactGridTime(timeMs: number, fps: number): number | undefined {
   return timeMs === exportFrameTimeMs(index, fps) || timeMs === frameTimeMs(index, fps) ? index * 1000 / fps : undefined;
 }
 
+function halfOpenIndex(position: number, direction: CompositionClockDirection): number {
+  const nearest = Math.round(position);
+  return Math.abs(position - nearest) <= 1e-10
+    ? nearest - (direction < 0 ? 1 : 0) : Math.floor(position);
+}
+
 /** Convert one occurrence clock without quantizing any intermediate source time. */
 export function sampleCompositionSource(durationMs: number, fps: number, parentTimeMs: number, timing?: CompositionPlayback,
   parentClock?: 'frame-sample' | 'continuous', parentDirection: CompositionClockDirection = 1): CompositionSample | undefined {
@@ -44,28 +53,24 @@ export function sampleCompositionSource(durationMs: number, fps: number, parentT
   const continuous = exactParent !== undefined
     ? exactParent - (exactGridTime(startMs, fps) ?? startMs)
     : parentClock === undefined && timing?.frameWindow ? exactGridTime(delta, fps) ?? delta : delta;
-  if (continuous < 0) return undefined;
   const elapsed = continuous * (timing?.rate ?? 1);
   const plays = timing?.loop ? timing.passes ?? Infinity : 1;
-  // Choose the half-open interval approached by the output clock without
-  // shifting the underlying affine sample sent to the next nested instance.
-  const approached = elapsed + parentDirection * BOUNDARY_EPSILON_MS * 0.25;
-  if (approached < 0) return undefined;
-  const held = approached >= range.span * plays;
+  const currentPass = halfOpenIndex(elapsed / range.span, parentDirection);
+  if (currentPass < 0) return undefined;
+  const held = currentPass >= plays;
   if (held && timing?.endBehavior === 'release') return undefined;
-  const pass = held ? plays - 1 : Math.floor(approached / range.span);
-  // A hold is the last interior sample, not the next half-open interval.
-  // Keep a small inward margin even after rate changes further down the path.
-  const heldInset = Math.min(range.span / 2, BOUNDARY_EPSILON_MS);
-  const progress = held ? range.span - heldInset : Math.min(range.span, Math.max(0, elapsed - pass * range.span));
+  const pass = held ? plays - 1 : currentPass;
+  const progress = held ? range.span : Math.min(range.span, Math.max(0, elapsed - pass * range.span));
   const raw = timing?.reverse ? range.end - progress : range.start + progress;
-  const sourceTimeMs = Math.max(range.start, Math.min(range.end - BOUNDARY_EPSILON_MS, raw));
-  // Reverse [in, out) owns the frame just below each boundary. Keep the
-  // continuous value for child clocks so a double reversal stays exact.
-  const direction = timing?.reverse ? parentDirection === 1 ? -1 : 1 : parentDirection;
-  const frameEvaluationMs = direction < 0 ? Math.max(range.start, raw - BOUNDARY_EPSILON_MS) : sourceTimeMs;
-  const frameIndex = Math.max(range.first, Math.min(range.last - 1, Math.floor(frameEvaluationMs * fps / 1000 + 1e-10)));
-  return { sourceTimeMs, frameIndex, frameStartMs: frameIndex * 1000 / fps, pass, holding: held, direction };
+  const clockTimeMs = Math.max(range.start, Math.min(range.end, raw));
+  const sourceTimeMs = Math.max(range.start, Math.min(range.end - BOUNDARY_EPSILON_MS, clockTimeMs));
+  // Hold approaches the final endpoint from *inside* the source span even
+  // after a reversal. Pass this side of the boundary, not a time offset that
+  // could evaporate or change sign after another composition's rate transform.
+  const direction = held ? (timing?.reverse ? 1 : -1)
+    : timing?.reverse ? (parentDirection === 1 ? -1 : 1) : parentDirection;
+  const frameIndex = Math.max(range.first, Math.min(range.last - 1, halfOpenIndex(clockTimeMs * fps / 1000, direction)));
+  return { sourceTimeMs, clockTimeMs, frameIndex, frameStartMs: frameIndex * 1000 / fps, pass, holding: held, direction };
 }
 
 /** Source edits target a specific pass. Held frames have no unique parent position. */

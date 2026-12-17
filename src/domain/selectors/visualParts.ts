@@ -1693,8 +1693,8 @@ function resolveCompositionLayer(project: Project, layer: Layer, evaluated: Eval
   // transform (or an already continuous clock) consumes the outer frame grid.
   const childContinuity = continuous || !!layer.compositionTiming;
   const childOptions = { ...options, nestedCompositionClock: childContinuity, ...(quantize ? { quantizeComposition: true } : {}) };
-  const localTime = sample?.sourceTimeMs ?? 0;
-  const frameTime = quantize ? sample?.frameStartMs ?? 0 : localTime;
+  const localTime = sample?.clockTimeMs ?? 0;
+  const frameTime = quantize ? sample?.frameStartMs ?? 0 : sample?.sourceTimeMs ?? 0;
   const at = (time: number) => {
     const frame = evaluateShotAtTime(content, time, project, childContinuity ? { continuousCompositionClock: true, compositionClockDirection: sample?.direction } : undefined);
     return content.dialogues.length ? projectShotDialogueVisual(project, content, frame) : frame;

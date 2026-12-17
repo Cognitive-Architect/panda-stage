@@ -29,13 +29,13 @@ export function observeCompositionPath(project: Project, shotId: string, timeMs:
   let continuous = false;
   let direction: CompositionClockDirection = 1;
   const samples = steps.map(({ layer, definition, content, parentDurationMs }) => {
-    const sample = time >= 0 && time < parentDurationMs ? sampleCompositionSource(content.durationMs, project.fps, time, layer.compositionTiming,
+    const sample = time >= 0 && (time < parentDurationMs || (time === parentDurationMs && direction < 0)) ? sampleCompositionSource(content.durationMs, project.fps, time, layer.compositionTiming,
       !continuous && layer.compositionTiming ? 'frame-sample' : 'continuous', direction) : undefined;
     if (sample) direction = sample.direction;
     continuous ||= Boolean(layer.compositionTiming);
     const entry = { layerId: layer.id, definitionId: definition.id, contentId: content.id, parentTimeMs: Number.isFinite(time) ? time : null,
       sourceTimeMs: sample?.sourceTimeMs ?? null, frameIndex: sample?.frameIndex ?? null, pass: sample?.pass ?? null, holding: sample?.holding ?? false };
-    time = sample?.sourceTimeMs ?? NaN;
+    time = sample?.clockTimeMs ?? NaN;
     return entry;
   });
   return { shotId, path: [...path], visible: Number.isFinite(time), samples };
