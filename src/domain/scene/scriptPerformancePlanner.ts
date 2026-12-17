@@ -102,6 +102,8 @@ export interface ScriptPerformanceOverrides {
   readonly excludedDirectiveIds?: readonly string[];
   /** Optional explicit recipe step bindings keyed by directiveId. */
   readonly recipeBindingsByDirectiveId?: Readonly<Record<string, ActionRecipeBindings>>;
+  /** Episode input can bind a textual recipe slot to a concrete saved recipe. */
+  readonly recipeByName?: Readonly<Record<string, string>>;
 }
 
 export interface PlanScriptPerformanceOptions extends PlanAutoScenesOptions {
@@ -503,6 +505,7 @@ function planScriptPerformanceStyle(
   sharedStaging?: ReturnType<typeof planAutoScenes>,
 ): ScriptPerformancePlan {
   const overrides = options.overrides ?? {};
+  const recipeByName = new Map(Object.entries(overrides.recipeByName ?? {}).map(([name, id]) => [normalizeLookupName(name), id]));
   const extendShotForPerformance = options.extendShotForPerformance ?? false;
   const speechPace = options.speechPace ?? 1;
   const directionStyle = options.direction && resolveDirectorStyle(project, options.direction.styleId);
@@ -1351,7 +1354,9 @@ function planScriptPerformanceStyle(
 
     if (directive.action === 'action-recipe') {
       const recipes = candidate.actionRecipes ?? [];
-      const matchedRecipe = resolvePerformanceRef(recipes, directive.recipeName ?? '');
+      const requested = directive.recipeName ?? '';
+      const boundRecipe = recipeByName.get(normalizeLookupName(requested));
+      const matchedRecipe = boundRecipe ? recipes.find(recipe => recipe.id === boundRecipe) : resolvePerformanceRef(recipes, requested);
       if (!matchedRecipe) {
         pushIssue(
           'RECIPE_NOT_FOUND',

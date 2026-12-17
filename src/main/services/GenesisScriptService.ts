@@ -160,6 +160,7 @@ export class GenesisScriptService {
           : randomUUID,
         overrides: { scene: request.scene, pendingUnvoiced: request.pendingUnvoiced,
           retainInvalidHeaderDrafts: request.retainInvalidHeaderDrafts, audioByDraftRowId: request.audioByDraftRowId,
+          recipeByName: request.recipeByName,
           dialogueDurationByDraftRowId: request.dialogueDurationByDraftRowId, excludedDirectiveIds: request.excludedDirectiveIds },
       };
       // Both CLI ordinal options and UI stable row options feed the same planning seam.
@@ -195,7 +196,9 @@ export class GenesisScriptService {
       }
       const token = randomUUID();
       const update = request.update ? planGenesisScriptUpdate(request.project, plan, {
-        ...request.update, revisionKey: createHash('sha256').update(request.direction ? JSON.stringify([request.script, request.direction]) : request.script).digest('hex'),
+        ...request.update, revisionKey: createHash('sha256').update(request.recipeByName
+          ? JSON.stringify([request.script, request.direction, request.recipeByName])
+          : request.direction ? JSON.stringify([request.script, request.direction]) : request.script).digest('hex'),
       }) : undefined;
       this.plans.set(token, { request, plan, arts, update, sharedBackgroundShotIds });
       // Bound the ephemeral in-memory candidates; never evict a save being

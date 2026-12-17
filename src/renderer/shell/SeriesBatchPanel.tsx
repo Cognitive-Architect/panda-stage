@@ -13,6 +13,7 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen }: {
   const [batchId, setBatchId] = useState<string>(() => crypto.randomUUID());
   const [rows, setRows] = useState(() => Array.from({ length: 5 }, (_, i) => ({
     episodeId: crypto.randomUUID(), operationId: crypto.randomUUID(), name: `第 ${i + 1} 集`, script: '', start: i, end: i + 1,
+    bindings: {} as NonNullable<SeriesEpisodeOptions['bindings']>,
   })));
   const [receipt, setReceipt] = useState<SeriesBatchReceipt>();
   const [editing, setEditing] = useState<SeriesEpisodeEditing>();
@@ -53,6 +54,7 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen }: {
     void invoke({ kind: 'submit', value: { batchId, parentDirectory: directory, templateRoot: template.templateRoot,
       episodes: rows.map((row, order) => ({ name: row.name,
         episode: { ...defaults, episodeId: row.episodeId, operationId: row.operationId, templateVersionId: versionId,
+          bindings: { ...defaults.bindings, ...row.bindings },
           productionOrder: order + 1, storyStart: row.start, storyEnd: row.end },
         input: { script: row.script, allowPartial: true },
       })) } });
@@ -72,6 +74,22 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen }: {
             value === row ? { ...value, start: Number(event.target.value) } : value))} /></label>
           <label>剧情终点<input type="number" min={1} value={row.end} onChange={event => setRows(rows.map(value =>
             value === row ? { ...value, end: Number(event.target.value) } : value))} /></label>
+          {!!template.series?.spec.slots.length && <details>
+            <summary>只替换这一集的资源槽</summary>
+            {template.series.spec.slots.map(slot => <label key={slot.id}>{slot.label}
+              {slot.kind === 'voice' && slot.dialogueOrdinal ? ` · 第 ${slot.dialogueOrdinal} 句` : ''}
+              <select value={row.bindings[slot.id] ?? ''} onChange={event => {
+                const bindings = { ...row.bindings };
+                if (event.target.value) bindings[slot.id] = event.target.value;
+                else delete bindings[slot.id];
+                setRows(rows.map(value => value === row ? { ...value, bindings } : value));
+              }}>
+                <option value="">沿用批次或模板默认</option>
+                {template.seriesChoices?.find(choice => choice.slotId === slot.id)?.values.map(asset =>
+                  <option key={asset.id} value={asset.id}>{asset.name}</option>)}
+              </select>
+            </label>)}
+          </details>}
         </fieldset>)}
         <button type="button" disabled={!directory || rows.some(row => !row.name.trim() || !row.script.trim())} onClick={request}>提交五集</button>
       </fieldset>

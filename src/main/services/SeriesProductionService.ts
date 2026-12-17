@@ -6,7 +6,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
 import type { Project } from '../../domain/models/project';
-import { planSeriesEpisode } from '../../domain/services/SeriesTemplateService';
+import { planSeriesEpisode, seriesEpisodeScriptDefaults } from '../../domain/services/SeriesTemplateService';
 import { PROJECT_ROOT_EXTENSION } from '../../shared/project-api';
 import { SeriesBatchContinueSchema, SeriesBatchSubmissionSchema, SeriesEpisodeProductionInputSchema, SeriesScriptInputSchema,
   type SeriesBatchAction, type SeriesBatchReceipt } from '../../shared/series-production-api';
@@ -255,9 +255,22 @@ export class SeriesProductionService {
       });
       const input = row.attempt.input;
       const capture = { project, projectRoot: root, baseRevision: 0, openInstanceId: 1 };
+      const slotInputs = seriesEpisodeScriptDefaults(project, Boolean(input.update));
+      if (slotInputs.issues.length) throw new Error(slotInputs.issues.join('；'));
+      const priorDirection = input.update && project.genesisScriptSources?.find(source => source.id === input.update?.sourceId)?.direction;
+      const direction = input.direction ?? (priorDirection || (slotInputs.directorStyleId ? { styleId: slotInputs.directorStyleId } : undefined));
+      const defaultRecipes = new Map(Object.entries(slotInputs.recipeByName).map(([name, id]) => [name.trim().toLocaleLowerCase(), id]));
+      for (const [name, id] of Object.entries(input.recipeByName ?? {})) defaultRecipes.set(name.trim().toLocaleLowerCase(), id);
+      const audioByOrdinal: NonNullable<typeof input.audioByOrdinal> = { ...slotInputs.audioByOrdinal };
+      for (const [ordinal, override] of Object.entries(input.audioByOrdinal ?? {}))
+        audioByOrdinal[ordinal] = { ...audioByOrdinal[ordinal], ...override };
       const planned = scripts.plan({ ...capture, script: input.script, scene: input.scene,
-        direction: input.direction, audioByOrdinal: input.audioByOrdinal, update: input.update });
+        direction, audioByOrdinal: Object.keys(audioByOrdinal).length ? audioByOrdinal : undefined,
+        recipeByName: defaultRecipes.size ? Object.fromEntries(defaultRecipes) : undefined, update: input.update });
       if (!planned.ok) throw new Error(planned.message);
+      const scripted = new Set(planned.plan.dialogues.map(row => String(row.ordinal)));
+      const missingVoiceRows = Object.keys(slotInputs.audioByOrdinal).filter(ordinal => !scripted.has(ordinal));
+      if (missingVoiceRows.length) throw new Error(`本集剧本没有配音槽所需的对白序号：${missingVoiceRows.join('、')}。`);
       row.notices = [...(planned.update?.rows.flatMap(item => item.details ?? []) ?? []),
         ...planned.plan.dialogues.flatMap(item => item.issueCode && item.issueMessage ? [item.issueMessage] : []),
         ...planned.plan.performances.flatMap(item => item.issueMessage ? [item.issueMessage] : []),

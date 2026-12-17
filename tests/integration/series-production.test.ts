@@ -22,10 +22,79 @@ import type { TrackedProjectSnapshot } from '../../src/main/services/ExportPrepa
 import type { QueueSubmission } from '../../src/shared/export-queue';
 import { SeriesDeliveryResponseSchema } from '../../src/shared/series-delivery-response';
 import { resolveExportScope } from '../../src/shared/export-types';
+import { saveActionRecipe } from '../../src/domain/actions/action-recipe';
 
 function script(index: number, partial = false, revised = false) {
   return `镜头：第 ${index} 集的门口\n时长：3s\n出场：张三\n对白：\n张三：${revised ? '已修正这句对白。' : '第 ' + index + ' 集开场。'}${partial ? '\n表演：\n1｜角色动作｜不存在的动作' : ''}`;
 }
+
+it('reopens episodes using their actual selected recording, recipe and director, with explicit script input overriding template slots', async () => {
+  const parent = await mkdtemp(path.join(tmpdir(), 'series-slot-routing-'));
+  try {
+    const projects = new ProjectService();
+    const source = await projects.createAt(parent, 'Slot pilot', { name: 'Slot pilot' });
+    const voices = await Promise.all([600, 1200].map(async (durationMs, index) => {
+      const id = randomUUID(), name = `本集录音 ${index + 1}`, relativePath = `assets/slot-voice-${index}.wav`;
+      const count = durationMs * 8, bytes = Buffer.alloc(44 + count * 2);
+      bytes.write('RIFF', 0); bytes.writeUInt32LE(bytes.length - 8, 4); bytes.write('WAVEfmt ', 8);
+      bytes.writeUInt32LE(16, 16); bytes.writeUInt16LE(1, 20); bytes.writeUInt16LE(1, 22);
+      bytes.writeUInt32LE(8000, 24); bytes.writeUInt32LE(16000, 28); bytes.writeUInt16LE(2, 32);
+      bytes.writeUInt16LE(16, 34); bytes.write('data', 36); bytes.writeUInt32LE(count * 2, 40);
+      for (let n = 0; n < count; n++) bytes.writeInt16LE(Math.round(2500 * Math.sin(n * Math.PI / (index + 5))), 44 + n * 2);
+      await writeFile(path.join(source.projectRoot, relativePath), bytes);
+      return { id, name, relativePath, durationMs, kind: 'audio' as const, mimeType: 'audio/wav', sha256: createHash('sha256').update(bytes).digest('hex') };
+    }));
+    let authored = ProjectSchema.parse({ ...source.project, assets: [...source.project.assets, ...voices] });
+    authored = saveActionRecipe(authored, { name: '慢慢出现', steps: [
+      { id: randomUUID(), kind: 'preset', presetId: 'fade-in', offsetMs: 0, durationMs: 300 },
+    ] });
+    authored = saveActionRecipe(authored, { name: '受惊抖动', steps: [
+      { id: randomUUID(), kind: 'preset', presetId: 'shake', offsetMs: 0, durationMs: 300 },
+    ] });
+    const [calmRecipe, boldRecipe] = authored.actionRecipes!;
+    const saved = await projects.save(source.projectRoot, authored);
+    const [voice, recipe, director] = [randomUUID(), randomUUID(), randomUUID()];
+    const series = { seriesId: randomUUID(), templateId: randomUUID(), versionId: randomUUID(), version: 1,
+      retain: { actors: true, sets: true, recipes: true, director: true, subtitles: true, delivery: true },
+      slots: [
+        { id: voice, label: '开场录音', kind: 'voice' as const, required: true, dialogueOrdinal: 1, defaultId: voices[0]!.id },
+        { id: recipe, label: '本集出场', kind: 'recipe' as const, required: true, defaultId: calmRecipe!.id },
+        { id: director, label: '本集风格', kind: 'director' as const, required: true, defaultId: 'restrained' },
+      ] };
+    const template = await projects.saveAsTemplate({ projectRoot: source.projectRoot, project: saved.project, revision: 0,
+      parentDirectory: parent, templateName: 'Typed slot series', series });
+    const worker = new SeriesProductionService(path.join(parent, 'journal'), projects);
+    const batchId = randomUUID();
+    const raw = script(1).replace('出场：张三', '出场：张三、李四') + '\n表演：\n1｜配方｜本集出场';
+    const switched = { [voice]: voices[1]!.id, [recipe]: boldRecipe!.id, [director]: 'exaggerated' };
+    const input = { script: raw, allowPartial: true };
+    await worker.command({ kind: 'submit', value: { batchId, parentDirectory: parent, templateRoot: template.projectRoot,
+      episodes: [input, input, { ...input, direction: { styleId: 'quick' },
+        audioByOrdinal: { '1': { audioAssetId: voices[0]!.id, sourceEndMs: 500 } },
+        recipeByName: { 本集出场: calmRecipe!.id },
+      }].map((request, index) => ({ name: `Slot episode ${index + 1}`, episode: {
+        episodeId: randomUUID(), operationId: randomUUID(), templateVersionId: series.versionId, productionOrder: index + 1,
+        storyStart: index, storyEnd: index + 1, resourceMode: 'frozen' as const, ...(index ? { bindings: switched } : {}),
+      }, input: request })) } });
+    await worker.settled(batchId);
+    const checked = await worker.command({ kind: 'status', batchId });
+    expect(checked.episodes.map(row => [row.state, row.notices])).toEqual(Array(3).fill(['completed', []]));
+    const opened = await Promise.all(checked.episodes.map(row => projects.openReadOnly(row.projectRoot!)));
+    const [first, second, override] = opened.map(row => row.project.shots[0]!);
+    expect(first!.direction?.style.id).toBe('restrained');
+    expect(second!.direction?.style.id).toBe('exaggerated');
+    expect(override!.direction?.style.id).toBe('quick');
+    expect(first!.camera?.keys.map(key => key.zoom)).toContain(1.14);
+    expect(second!.camera?.keys.map(key => key.zoom)).toContain(1.7);
+    expect(first!.audioClips[0]).toMatchObject({ assetId: voices[0]!.id, endMs: 600 });
+    expect(second!.audioClips[0]).toMatchObject({ assetId: voices[1]!.id, endMs: 1200 });
+    expect(override!.audioClips[0]).toMatchObject({ assetId: voices[0]!.id, endMs: 500 });
+    expect(first!.timelineEvents).toContainEqual(expect.objectContaining({ type: 'opacity' }));
+    expect(second!.timelineEvents.some(row => row.type === 'shake')).toBe(true);
+    expect(override!.timelineEvents).toContainEqual(expect.objectContaining({ type: 'opacity' }));
+    expect(opened[1]!.project.seriesTemplate?.resolved?.[voice]).toBe(voices[1]!.id);
+  } finally { await rm(parent, { recursive: true, force: true }); }
+});
 
 it('creates five real projects, durably retains an incomplete third, and resumes only its selected dialogue after manual camera edits', async () => {
   const parent = await mkdtemp(path.join(tmpdir(), 'series-production-'));

@@ -9,8 +9,10 @@ export const SeriesTemplateSlotSchema = z.strictObject({
   label: NameSchema,
   kind: z.enum(['actor', 'background', 'prop', 'voice', 'recipe', 'director']),
   defaultId: z.string().trim().min(1).max(160).optional(),
+  /** A recording is put on a named script row, never guessed by slot order. */
+  dialogueOrdinal: z.number().int().min(1).max(4000).optional(),
   required: z.boolean().default(false),
-});
+}).refine(slot => slot.dialogueOrdinal === undefined || slot.kind === 'voice', '只有配音槽可以指定对白行。');
 
 export const SeriesTemplateOptionsSchema = z.strictObject({
   seriesId: IdSchema,

@@ -56,6 +56,8 @@ const AudioOverride = z.object({
   speakerKey: z.string().max(300).optional(),
 }).strict();
 export const AudioOverrideForSeriesSchema = z.record(RowIndex, AudioOverride);
+export const GenesisRecipeSelectionsSchema = z.record(z.string().trim().min(1).max(200), Id)
+  .refine(rows => Object.keys(rows).length <= 128, '操作配方绑定最多 128 项。');
 const DraftRow = z.object({
   sourceLineNumber: z.number().int().positive(),
   logicalOrdinal: z.number().int().positive().optional(),
@@ -86,6 +88,7 @@ export const GenesisScriptPlanRequestSchema = AssetImportProjectRequestSchema.ex
   audioByDraftRowId: z.record(RowId, AudioOverride).optional(),
   dialogueDurationByDraftRowId: z.record(RowId, Ms.min(1)).optional(),
   audioByOrdinal: z.record(RowIndex, AudioOverride).optional(),
+  recipeByName: GenesisRecipeSelectionsSchema.optional(),
   dialogueDurationByOrdinal: z.record(RowIndex, Ms.min(1)).optional(),
   excludedDirectiveIds: z.array(RowId).max(1024).optional(),
   previousDialogueRows: z.array(DraftRow).max(4000).optional(),

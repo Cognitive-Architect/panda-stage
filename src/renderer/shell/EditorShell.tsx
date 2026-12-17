@@ -1,4 +1,5 @@
 import { SeriesBatchPanel } from './SeriesBatchPanel';
+import { SeriesTemplateSlots } from './SeriesTemplateSlots';
 import type { SeriesEpisodeOptions, SeriesTemplateOptions } from '../../domain/models/seriesTemplate';
 import { planSeriesTemplate } from '../../domain/services/SeriesTemplateService';
 import { NativeGraphicDrawingControls } from './NativeGraphicDrawingControls';
@@ -4308,8 +4309,13 @@ export function EditorShell(): React.JSX.Element {
                 if (!project) return;
                 const newSlots = project.characters.slice(0, 16).map(actor => ({ id: crypto.randomUUID(), label: actor.name,
                   kind: 'actor' as const, defaultId: actor.id, required: true }));
-                setSeriesTemplateInput({ ...seriesTemplateInput, slots: newSlots });
+                setSeriesTemplateInput({ ...seriesTemplateInput, slots: [...newSlots, ...seriesTemplateInput.slots.filter(slot => slot.kind !== 'actor')] });
               }}>把现有演员设为本集可替换槽位</button>
+              {editorProjectStore.getSnapshot()?.project && <SeriesTemplateSlots project={editorProjectStore.getSnapshot()!.project}
+                slots={seriesTemplateInput.slots} onChange={slots => {
+                  setSeriesPlanMessage('');
+                  setSeriesTemplateInput({ ...seriesTemplateInput, slots });
+                }} />}
               <button type="button" onClick={() => {
                 const project = editorProjectStore.getSnapshot()?.project;
                 if (!project) return;

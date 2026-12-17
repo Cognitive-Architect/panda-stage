@@ -19,6 +19,8 @@ export function planSeriesTemplate(project: Project, raw: SeriesTemplateOptions)
   const { retain } = spec;
   const slots = new Set<string>(), labels = new Set<string>();
   const issue: string[] = [];
+  const voiceTargets = new Set<number>();
+  let hasDirectorSlot = false;
   const profileShots = new Set(retain.delivery ? project.editorialSequences?.flatMap(sequence => sequence.presentations?.flatMap(profile =>
     [profile.introShotId, profile.outroShotId].filter((id): id is string => !!id)) ?? []) ?? [] : []);
   // Keep reusable definitions and required opening/closing artwork, not the pilot's editorial working shots.
@@ -49,6 +51,17 @@ export function planSeriesTemplate(project: Project, raw: SeriesTemplateOptions)
     if (slots.has(slot.id) || labels.has(label)) issue.push(`槽位“${slot.label}”重复。`);
     if (slot.defaultId && !seriesSlotValues(draft, slot.kind).some(row => row.id === slot.defaultId))
       issue.push(`槽位“${slot.label}”选用的模板资源不在保留范围。`);
+    if (slot.kind === 'director') {
+      if (hasDirectorSlot) issue.push('一个系列模板只能指定一个默认导演槽。');
+      hasDirectorSlot = true;
+    }
+    if (slot.kind === 'voice') {
+      if (slot.dialogueOrdinal === undefined) issue.push(`配音槽“${slot.label}”需要指定对白序号。`);
+      else {
+        if (voiceTargets.has(slot.dialogueOrdinal)) issue.push(`第 ${slot.dialogueOrdinal} 句不能有两个配音槽。`);
+        voiceTargets.add(slot.dialogueOrdinal);
+      }
+    }
     slots.add(slot.id); labels.add(label);
   }
   const validated = ProjectSchema.safeParse(draft);
@@ -63,6 +76,39 @@ export function planSeriesTemplate(project: Project, raw: SeriesTemplateOptions)
   // Keep packaged assets available as alternate inputs even when their first use is in a later episode.
   return { project: issue.length ? null : all, issues: issue, dependencies, slots: spec.slots,
     missing: spec.slots.filter(row => row.required && !row.defaultId).map(row => ({ id: row.id, label: row.label, kind: row.kind })) };
+}
+
+/** Translate the episode's saved, resolved slot IDs into existing script inputs.
+ * Continuations keep recording identity by dialogue ID, not by old script ordinal.
+ */
+export function seriesEpisodeScriptDefaults(project: Project, continuation: boolean) {
+  const state = project.seriesTemplate;
+  const voices: [string, { audioAssetId: string }][] = [], recipes: [string, string][] = [];
+  const issues: string[] = [];
+  const ordinals = new Set<number>();
+  let directorStyleId: string | undefined;
+  if (state?.kind === 'episode') {
+    for (const slot of state.spec.slots) {
+      const id = state.resolved?.[slot.id];
+      if (!id || !['director', 'recipe', 'voice'].includes(slot.kind) || continuation && slot.kind === 'voice') continue;
+      if (!seriesSlotValues(project, slot.kind).some(row => row.id === id)) {
+        issues.push(`槽位“${slot.label}”绑定的资源在本集已不可用。`);
+      } else if (slot.kind === 'director') {
+        if (directorStyleId) issues.push('本集同时绑定了多个导演槽，请先修改模板。');
+        directorStyleId ??= id;
+      } else if (slot.kind === 'recipe') {
+        recipes.push([slot.label, id]);
+      } else if (slot.dialogueOrdinal === undefined) {
+        issues.push(`配音槽“${slot.label}”未指定对白序号，请先修改模板。`);
+      } else if (ordinals.has(slot.dialogueOrdinal)) {
+        issues.push(`第 ${slot.dialogueOrdinal} 句同时绑定了两个配音槽。`);
+      } else {
+        ordinals.add(slot.dialogueOrdinal);
+        voices.push([String(slot.dialogueOrdinal), { audioAssetId: id }]);
+      }
+    }
+  }
+  return { directorStyleId, audioByOrdinal: Object.fromEntries(voices), recipeByName: Object.fromEntries(recipes), issues };
 }
 
 export function planSeriesEpisode(template: Project, raw: SeriesEpisodeOptions) {
