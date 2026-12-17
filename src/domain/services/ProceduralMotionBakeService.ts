@@ -3,7 +3,7 @@ import { frameIndexForTimeMs, frameTimeMs } from '../timeline/frame-grid';
 import { ProceduralBakeKeySchema, ProceduralBakeRangeSchema, type ProceduralBakeKey } from '../models/layerProceduralMotion';
 import type { Project } from '../models/project';
 import { LayerService } from './LayerService';
-import { bakeControllerRangeToKeyframes } from './CharacterControllerService';
+import { bakeControllerRangeToKeyframes, restoreCharacterControllerRange } from './CharacterControllerService';
 
 function sourceLayer(project: Project, shotId: string, layerId: string) {
   const shot = project.shots.find(row => row.id === shotId);
@@ -53,6 +53,7 @@ export function bakeLayerMotionRange(project: Project, input: {
     const baked = bakeControllerRangeToKeyframes(next, input.shotId, input.layerId, controllerId, input.startMs, input.endMs);
     next = baked.project;
     keyCount += baked.bakedKeyCount;
+    ranges.push({ controllerId, startMs: baked.rangeStartMs, endMs: baked.rangeEndMs, keyCount: baked.bakedKeyCount });
   }
   if (next === project) throw new Error('所选区间内没有可烘焙的控制器。');
   return { project: next, keyCount, ranges };
@@ -64,6 +65,9 @@ export function editLayerMotionBake(project: Project, input: {
   const { layer } = sourceLayer(project, input.shotId, input.layerId);
   const target = layer.proceduralMotion?.find(row => row.id === input.controllerId);
   const range = target?.bakedRanges?.find(row => row.startMs === input.startMs);
+  if (!range && !input.key && layer.controllerUnboundRanges?.some(row =>
+    row.controllerId === input.controllerId && row.startMs === input.startMs))
+    return restoreCharacterControllerRange(project, input.shotId, input.layerId, input.controllerId, input.startMs);
   if (!target || !range) throw new Error('找不到指定的烘焙片段。');
   const key = input.key && ProceduralBakeKeySchema.parse(input.key);
   if (key && !range.keys.some(row => row.timeMs === key.timeMs)) throw new Error('只能更新此烘焙片段中已存在的关键帧。');

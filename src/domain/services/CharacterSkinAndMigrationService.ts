@@ -1152,7 +1152,9 @@ export function replaceCharacterDefinitionInPlace(
     }
     if (ev.type === 'expression') {
       const mapped = resolveExprId(ev.expressionId);
-      if (mapped) nextEvents.push({ ...ev, expressionId: mapped });
+      const bakeOwner = ev.localControllerBakeId && ctrlMap.get(ev.localControllerBakeId);
+      if (mapped && (!ev.localControllerBakeId || bakeOwner))
+        nextEvents.push({ ...ev, expressionId: mapped, ...(bakeOwner ? { localControllerBakeId: bakeOwner } : {}) });
       else parkedExpressionEvents.push(ev);
     } else if (ev.type === 'character-action') {
       const mapped = resolveActionId(ev.actionId);
@@ -1603,7 +1605,7 @@ export function restoreParkedRigDataOnCharacter(
     if (rem.expressionEvents) {
       const stillExpr = [];
       for (const ev of rem.expressionEvents) {
-        if (validExprIds.has(ev.expressionId) && canRestoreEvent(ev)) {
+        if (validExprIds.has(ev.expressionId) && (!ev.localControllerBakeId || validCtrlIds.has(ev.localControllerBakeId)) && canRestoreEvent(ev)) {
           nextEvents.push(ev);
           existingEventIds.add(ev.id);
           restoredCount += 1;

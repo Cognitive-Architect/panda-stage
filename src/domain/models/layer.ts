@@ -364,6 +364,7 @@ const ParkedExpressionEventSchema = z.strictObject({
   startMs: MillisecondsSchema,
   endMs: MillisecondsSchema,
   expressionId: IdSchema,
+  localControllerBakeId: IdSchema.optional(),
 });
 
 const ParkedRigPerformanceSchema = z.strictObject({

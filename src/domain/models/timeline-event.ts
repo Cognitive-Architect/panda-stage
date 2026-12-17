@@ -98,6 +98,7 @@ const ExpressionEventV22Schema = z
     ...TimelineEventBaseShape,
     type: z.literal('expression'),
     expressionId: IdSchema,
+    localControllerBakeId: IdSchema.optional(),
   })
   .strict();
 

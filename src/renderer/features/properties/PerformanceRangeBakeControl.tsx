@@ -87,6 +87,20 @@ export function PerformanceRangeBakeControl({ layer, shot }: { layer: Layer; sho
     </div>
     {controllers.flatMap(controller => (controller.bakedRanges ?? []).map(clip =>
       <BakeRangeEditor key={`${controller.id}:${clip.startMs}`} controller={controller} startMs={clip.startMs} layer={layer} shot={shot} />))}
+    {(layer.controllerUnboundRanges ?? []).map(clip => {
+      const controller = characterControllers.find(row => row.id === clip.controllerId);
+      if (!controller) return null;
+      return <details key={`${clip.controllerId}:${clip.startMs}:${clip.endMs}`}>
+        <summary>{controller.name} · {clip.startMs}–{clip.endMs} ms · 角色控制器</summary>
+        <small>可在时间轴编辑这段关键帧。还原会移除该段烘焙，重新使用原驱动。</small>
+        <Button type="button" variant="secondary" disabled={layer.locked} onClick={() => run(() => {
+          editorProjectStore.editProject(project => editLayerMotionBake(project, {
+            shotId: shot.id, layerId: layer.id, controllerId: clip.controllerId, startMs: clip.startMs,
+          }), '还原此段角色控制器驱动');
+          return '已还原此段，其他烘焙区间不变。';
+        })}>还原区间驱动</Button>
+      </details>;
+    })}
     <div className="animation-curve-fields">
       <label>交付合成名称<input value={name} onChange={event => setName(event.target.value)} /></label>
       <Button type="button" variant="secondary" disabled={!name.trim()} onClick={() => run(() => {

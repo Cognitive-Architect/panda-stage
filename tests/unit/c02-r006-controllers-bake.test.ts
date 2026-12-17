@@ -11,11 +11,61 @@ import {
 } from '../../src/domain';
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { buildBoneFixture, withBones } from '../helpers/boneTreeFixtures';
+import { bakeLayerMotionRange, editLayerMotionBake } from '../../src/domain/services/ProceduralMotionBakeService';
+import { IDS } from './domain/testProject';
 
 const BONE_ARM_ID = '40000000-0000-4000-8000-000000000001';
 const POSE_DOWN = '40000000-0000-4000-8000-000000000011';
 const POSE_UP = '40000000-0000-4000-8000-000000000012';
 const CTRL_B = '40000000-0000-4000-8000-000000000022';
+
+it('reopens, restores one character bake, then regenerates from the changed live controller without touching another range', () => {
+  const { project, shotId, layerId, characterId, part0 } = makeControllerProject();
+  const [plain, smile, manualId] = [crypto.randomUUID(), crypto.randomUUID(), crypto.randomUUID()];
+  const withFaces = ProjectSchema.parse({ ...project, characters: project.characters.map(row => row.id === characterId ? {
+    ...row, expressions: [{ id: plain, name: 'Rest', assetId: IDS.assetChar }, { id: smile, name: 'Smile', assetId: IDS.assetChar2 }],
+    faceBinding: { targetPartId: part0, replacePartIds: [], anchorRect: { x: 0, y: 0, width: 60, height: 60 },
+      placement: { offsetX: 0, offsetY: 0, scale: 1, rotationDeg: 0, flipX: false } }, defaultExpressionId: plain,
+  } : row), shots: project.shots.map(shot => ({ ...shot, timelineEvents: [...shot.timelineEvents,
+    { id: manualId, type: 'expression', layerId, startMs: 2750, endMs: 2900, expressionId: smile },
+  ] })) });
+  const configured = upsertCharacterController(withFaces, characterId, {
+    id: CTRL_B, name: 'Pose and face', dimension: '1d', xRange: { min: 0, max: 1, defaultValue: 0 }, samples: [
+      { id: crypto.randomUUID(), x: 0, parts: { [part0]: { rotationDeg: 0 } }, expressionId: plain },
+      { id: crypto.randomUUID(), x: 1, parts: { [part0]: { rotationDeg: 90 } }, expressionId: smile },
+    ],
+  });
+  const ctl = (p: typeof project, timeMs: number, value: number) => setLayerControllerKey(p, shotId, layerId, CTRL_B, 'x', timeMs, value);
+  const live = ctl(ctl(configured, 0, 0), 3000, 1);
+  const bake = (p: typeof project, startMs: number, endMs: number) =>
+    bakeLayerMotionRange(p, { shotId, layerId, startMs, endMs, proceduralIds: [], characterControllerIds: [CTRL_B] });
+  const formal = (p: typeof project, t: number) => {
+    const row = evaluateShotAtTime(p.shots[0]!, t, p).layers.find(l => l.id === layerId)!;
+    return { rot: row.animationValues?.find(value => value.target.kind === 'character-part' && value.target.partId === part0 &&
+      value.property === 'transform.rotationDeg')?.value, expressionId: row.currentExpressionId };
+  };
+  const other = bake(live, 500, 833);
+  const authored = bake(other.project, 1000, 2000);
+  expect(authored.ranges[0]).toMatchObject({ controllerId: CTRL_B, startMs: 1000, endMs: 2000 });
+  const reopen = ProjectSchema.parse(JSON.parse(JSON.stringify(authored.project)));
+  expect(reopen.shots[0]!.timelineEvents.some(event => event.type === 'expression' && event.localControllerBakeId === CTRL_B)).toBe(true);
+  const changed = ctl(reopen, 3000, 0.25);
+  const liveChanged = ctl(live, 3000, 0.25);
+  expect(formal(changed, 1500).rot).toBe(45);
+  expect(formal(changed, 2500)).toEqual(formal(liveChanged, 2500));
+  const restored = editLayerMotionBake(changed, { shotId, layerId, controllerId: CTRL_B, startMs: 1000 });
+  expect(formal(restored, 1500)).toEqual(formal(liveChanged, 1500));
+  expect(formal(restored, 667)).toEqual(formal(changed, 667));
+  expect(restored.shots[0]!.timelineEvents.some(event => event.id === manualId)).toBe(true);
+  expect(restored.shots[0]!.layers.find(row => row.id === layerId)?.controllerUnboundRanges).toEqual([
+    { controllerId: CTRL_B, startMs: 500, endMs: 833 },
+  ]);
+  const regenerated = bake(restored, 1000, 2000).project;
+  expect(formal(regenerated, 1500)).toEqual(formal(liveChanged, 1500));
+  // Replacing the exact same bake samples the live value, not its old keys.
+  const rebaked = bake(ctl(regenerated, 3000, 0.5), 1000, 2000).project;
+  expect(formal(rebaked, 1500)).toEqual(formal(ctl(live, 3000, 0.5), 1500));
+});
 
 function makeControllerProject() {
   const fixture = buildBoneFixture();

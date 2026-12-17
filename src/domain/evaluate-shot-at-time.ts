@@ -94,6 +94,12 @@ import {
 } from './character-action-mix';
 import { evaluateLayerPinWarp, pinWarpRectForGraphic, type EvaluatedPinWarp } from './pin-warp';
 
+function activeExpressionBake(event: Extract<TimelineEvent, { type: 'expression' }>, layer: Layer, timeMs: number) {
+  return !event.localControllerBakeId || (layer.controllerUnboundRanges ?? []).some(range =>
+    range.controllerId === event.localControllerBakeId && event.startMs >= range.startMs && event.startMs <= range.endMs &&
+      timeMs >= range.startMs && timeMs <= range.endMs);
+}
+
 /**
  * A single evaluated layer at one exact moment. Its formal fields remain
  * compatible with the legacy evaluator so `shared/stage/render-model.ts` can
@@ -768,7 +774,7 @@ export function evaluateLayerPreTrackState(
         break;
       }
       case 'expression': {
-        if (layer.source.kind === 'character') {
+        if (layer.source.kind === 'character' && activeExpressionBake(event, layer, graphicTimeMs)) {
           const resolved = resolveExpressionState(
             project,
             layer,
@@ -1422,7 +1428,7 @@ function evaluatePreparedShot(
       ...(characterBonePose?.length ? { characterBonePose } : {}),
       assetId: actionFrame?.frame.assetId ?? mouthOpenOverride?.assetId ?? preTrack.assetId ?? '',
       currentExpressionId:
-        layerEvents.some((event) => event.type === 'expression' && event.startMs <= timeMs)
+        layerEvents.some((event) => event.type === 'expression' && event.startMs <= timeMs && activeExpressionBake(event, layer, timeMs))
           ? preTrack.currentExpressionId
           : controllerComposition?.expressionId ?? preTrack.currentExpressionId,
       ...(activeCharacterAction ? { characterAction: activeCharacterAction } : {}),
