@@ -1,7 +1,7 @@
 import { expect, it, vi } from 'vitest';
 import { ProjectSchema } from '../../src/domain/models/project';
 import type { ResourceLibraryEntry, ResourceLibraryNativeRequest, ResourceLibraryNativeResponse } from '../../src/shared/resource-library-api';
-import { autoFollowLibrary } from '../../src/renderer/features/assets/autoFollowLibrary';
+import { autoFollowLibrary, watchAutoFollowLibrary } from '../../src/renderer/features/assets/autoFollowLibrary';
 import type { commitCrossProjectResourceImport } from '../../src/renderer/features/assets/projectResourceImportFlow';
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { buildProject, IDS } from './domain/testProject';
@@ -106,4 +106,36 @@ it('does not automatically retry a rollback with residual files until the projec
   fixture.store.open('/library-project', fixture.raw);
   expect(await poll()).toEqual({ updated: 1, uncertain: false });
   expect(fixture.commit).toHaveBeenCalledTimes(2);
+});
+
+it('defers an open or publication check until a user save, coalescing publications without polling', async () => {
+  vi.useFakeTimers();
+  let clean = false;
+  let changed = () => {};
+  let published = () => {};
+  const follow = vi.fn(async () => undefined);
+  const stop = watchAutoFollowLibrary({
+    canFollow: () => clean, follow,
+    onProjectChange: listener => { changed = listener; return () => { changed = () => {}; }; },
+    onPublication: listener => { published = listener; return () => { published = () => {}; }; },
+  });
+  try {
+    published(); published();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(follow).not.toHaveBeenCalled();
+    clean = true; changed();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(follow).toHaveBeenCalledOnce();
+    clean = false; changed(); published();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(follow).toHaveBeenCalledOnce();
+    clean = true; changed();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(follow).toHaveBeenCalledTimes(2);
+    changed();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(follow).toHaveBeenCalledTimes(2);
+  } finally {
+    stop(); vi.useRealTimers();
+  }
 });

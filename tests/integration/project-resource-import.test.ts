@@ -768,7 +768,14 @@ describe('ProjectResourceImportService integration', () => {
     // The second release happened to match the local coat exactly; this must not
     // turn the local choice into an ordinary follow slot when a third release arrives.
     await writeFile(path.join(sourceRoot, 'project.json'), JSON.stringify(sourceAt(bgAssetId, propAssetId)));
-    const thirdRelease = await library.publishCharacter({ libraryDirectory: catalog, sourceProjectRoot: sourceRoot, characterId });
+    const sourcePublished = (await projects.openReadOnly(sourceRoot)).project;
+    const onPublished = vi.fn();
+    const publicationScope = { projectRoot: sourceRoot, project: sourcePublished, baseRevision: 0, openInstanceId: 41 };
+    const publishedThird = await runLibraryOperation({ ...follower.access, onPublished,
+      readSnapshot: () => ({ ...publicationScope, revision: 0 }) }, catalog, { kind: 'publish', characterId }, publicationScope);
+    expect(onPublished).toHaveBeenCalledOnce();
+    if (!publishedThird.entry) throw new Error('Missing publication result.');
+    const thirdVersionId = publishedThird.entry.versions.at(-1)!.id;
     const thirdSync = await runLibraryOperation(follower.access, catalog,
       { kind: 'sync', characterId: follower.installed.id }, follower.scope());
     expect(thirdSync.sync?.changes).toMatchObject([
@@ -781,7 +788,7 @@ describe('ProjectResourceImportService integration', () => {
     const afterThirdActor = afterThird.characters[0]!;
     if (afterThirdActor.mode !== 'adaptive-parts') throw new Error('Missing following actor.');
     expect(afterThirdActor.parts.find(row => row.partId === coatId)?.visualSource).toEqual(localCloth);
-    expect(afterThirdActor.importProvenance?.library?.versionId).toBe(thirdRelease.version.id);
+    expect(afterThirdActor.importProvenance?.library?.versionId).toBe(thirdVersionId);
     await follower.replace(afterThird);
 
     const reset = await runLibraryOperation(follower.access, catalog, {
@@ -817,7 +824,7 @@ describe('ProjectResourceImportService integration', () => {
     const savedPartial = await follower.importer.importResources({ ...follower.scope(),
       sourceToken: partial.selection.sourceToken, resources: [{ kind: 'character', id: characterId }] });
     await follower.replace(savedPartial.project);
-    expect(savedPartial.project.characters[0]?.importProvenance?.library?.pendingSlots?.[second]).toBe(thirdRelease.version.id);
+    expect(savedPartial.project.characters[0]?.importProvenance?.library?.pendingSlots?.[second]).toBe(thirdVersionId);
 
     const remap = await runLibraryOperation(follower.access, catalog, { kind: 'sync', characterId: follower.installed.id,
       partMap: { [replacementId]: coatId } }, follower.scope());

@@ -5,7 +5,43 @@ import { commitCrossProjectResourceImport, type ProjectResourceImportApi } from 
 
 const blockedInstances = new WeakMap<EditorProjectStore, number>();
 
-export const LIBRARY_RELEASE_PUBLISHED = 'panda-stage:library-release-published';
+type FollowSubscription = (listener: () => void) => () => void;
+
+/** Coalesce releases into the next clean point. Do not save the user's edits
+ * or lose a notification just because a save is required first. */
+export function watchAutoFollowLibrary({ canFollow, follow, onProjectChange, onPublication }: {
+  canFollow: () => boolean;
+  follow: () => Promise<void>;
+  onProjectChange: FollowSubscription;
+  onPublication?: FollowSubscription;
+}) {
+  let active = true, running = false, pending = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const schedule = () => {
+    clearTimeout(timer);
+    if (!active || !pending || running || !canFollow()) return;
+    timer = setTimeout(() => {
+      if (!active || !canFollow()) return;
+      pending = false;
+      running = true;
+      void follow().catch(() => undefined).finally(() => { running = false; schedule(); });
+    }, 500);
+  };
+  const request = () => { pending = true; schedule(); };
+  const unsubscribeProject = onProjectChange(() => {
+    // A user's edit can invalidate an in-flight guarded import.
+    if (running && !canFollow()) pending = true;
+    if (pending) schedule();
+  });
+  const unsubscribePublication = onPublication?.(request);
+  request();
+  return () => {
+    active = false;
+    clearTimeout(timer);
+    unsubscribeProject();
+    unsubscribePublication?.();
+  };
+}
 
 function followed(project: Project) {
   return [

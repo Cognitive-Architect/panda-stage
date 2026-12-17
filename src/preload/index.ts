@@ -166,6 +166,11 @@ const pandaStageApi = {
   },
   projectResourceImport: {
     library: invokeContract(projectResourceImportInvoke.library),
+    onLibraryPublished: (callback: () => void) =>
+      subscribeStrict(IPC_CHANNELS.RESOURCE_LIBRARY_PUBLISHED, raw => {
+        if (raw !== null) throw new Error('Invalid resource library publication event.');
+        return null;
+      }, callback),
     chooseSource: invokeContract(projectResourceImportInvoke.chooseSource),
     readVisual: invokeContract(projectResourceImportInvoke.readVisual),
     preview: invokeContract(projectResourceImportInvoke.preview),

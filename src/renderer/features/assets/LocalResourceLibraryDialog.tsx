@@ -6,7 +6,6 @@ import { editNativeLibraryMode, nativeLibraryDefinitions } from '../../../domain
 import { nativeActorResources } from '../../../domain/services/ProjectActorResourceTransfer';
 import { setResourceLibraryCharacterMode } from '../../../domain/services/ResourceLibraryCharacterSync';
 import { DEFAULT_RESOURCE_LIBRARY_MODE, type ResourceLibraryMode } from '../../../domain/models/importProvenance';
-import { LIBRARY_RELEASE_PUBLISHED } from './autoFollowLibrary';
 import { Button, useConfirmDialog } from '../../ui';
 import { trapDialogTabKey } from '../../ui/dialogFocus';
 import type { ProjectResourceImportSessionState } from './ProjectResourceImportDialog';
@@ -142,10 +141,7 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
         setTag('');
       }
       if (response.status === 'entry') {
-        if (request.kind === 'publish-resource' || request.kind === 'publish') {
-          pendingPublication.current = null;
-          window.dispatchEvent(new Event(LIBRARY_RELEASE_PUBLISHED));
-        }
+        if (request.kind === 'publish-resource' || request.kind === 'publish') pendingPublication.current = null;
         const updated = response.entry;
         setCatalog(previous => previous ? {
           ...previous,

@@ -12,6 +12,7 @@ export interface ResourceLibraryAccess {
   library: LocalResourceLibraryService;
   resources: Pick<ProjectResourceImportService, 'selectSourceProject'> & Partial<Pick<ProjectResourceImportService, 'hasActiveLibrarySelection'>>;
   readLibraryProject?: (projectRoot: string) => Promise<AssetImportRevisionSnapshot['project']>;
+  onPublished?: () => void;
   readSnapshot: (projectRoot: string) => (AssetImportRevisionSnapshot & { projectRoot: string }) | null;
 }
 
@@ -61,11 +62,13 @@ export async function runLibraryOperation(access: ResourceLibraryAccess, directo
   if (operation.kind === 'publish') {
     const published = await access.library.publishCharacter({ ...operation, libraryDirectory: directory,
       sourceProjectRoot: snapshot.projectRoot, expectedProject: snapshot.project });
+    access.onPublished?.();
     return { entry: published.entry };
   }
   if (operation.kind === 'publish-resource') {
     const published = await access.library.publishResource({ ...operation, libraryDirectory: directory,
       sourceProjectRoot: snapshot.projectRoot, expectedProject: snapshot.project });
+    access.onPublished?.();
     return { entry: published.entry };
   }
   if (operation.kind === 'sync') {

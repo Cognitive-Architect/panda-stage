@@ -101,6 +101,7 @@ export interface PandaStageBridge {
   };
   readonly projectResourceImport: {
     library?: ContractInvoke<typeof projectResourceImportInvoke.library>;
+    onLibraryPublished?(callback: () => void): Unsubscribe;
     chooseSource: ContractInvoke<typeof projectResourceImportInvoke.chooseSource>;
     readVisual: ContractInvoke<typeof projectResourceImportInvoke.readVisual>;
     preview: ContractInvoke<typeof projectResourceImportInvoke.preview>;

@@ -754,6 +754,11 @@ async function initialize(): Promise<void> {
     library: new LocalResourceLibraryService(projectService, undefined, undefined, undefined, app.getPath('userData')),
     resources: projectResourceImportService,
     readLibraryProject: async root => (await assetProjectService.openReadOnly(root)).project,
+    onPublished: () => {
+      const target = mainWindow?.webContents;
+      try { if (target && !target.isDestroyed()) target.send(IPC_CHANNELS.RESOURCE_LIBRARY_PUBLISHED, null); }
+      catch { /* The publication is durable even if the window just closed. */ }
+    },
     readSnapshot: root => autosaveService?.getProjectSnapshot(root) ?? null,
   };
   removeProjectResourceImportIpcHandlers =
