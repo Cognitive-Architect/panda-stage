@@ -101,17 +101,32 @@ it('creates five real projects, durably retains an incomplete third, and resumes
   try {
     const projects = new ProjectService();
     const source = await projects.createAt(parent, '系列起始', { name: '系列起始' });
+    const voiceId = randomUUID(), voiceSlot = randomUUID();
+    const relativePath = 'assets/template-voice.wav';
+    const recording = Buffer.alloc(44 + 8000);
+    recording.write('RIFF', 0); recording.writeUInt32LE(recording.length - 8, 4); recording.write('WAVEfmt ', 8);
+    recording.writeUInt32LE(16, 16); recording.writeUInt16LE(1, 20); recording.writeUInt16LE(1, 22);
+    recording.writeUInt32LE(8000, 24); recording.writeUInt32LE(16000, 28); recording.writeUInt16LE(2, 32);
+    recording.writeUInt16LE(16, 34); recording.write('data', 36); recording.writeUInt32LE(recording.length - 44, 40);
+    for (let n = 0; n < 4000; n++) recording.writeInt16LE(Math.round(2000 * Math.sin(n * Math.PI / 13)), 44 + n * 2);
+    await writeFile(path.join(source.projectRoot, relativePath), recording);
+    const templateInput = (await projects.save(source.projectRoot, ProjectSchema.parse({ ...source.project,
+      assets: [...source.project.assets, { id: voiceId, kind: 'audio', name: '其他集开场', relativePath,
+        durationMs: 500, mimeType: 'audio/wav', sha256: createHash('sha256').update(recording).digest('hex') }],
+    }))).project;
     const series = { seriesId: randomUUID(), templateId: randomUUID(), versionId: randomUUID(), version: 1,
-      retain: { actors: true, sets: true, recipes: true, director: true, subtitles: true, delivery: true }, slots: [] };
-    const template = await projects.saveAsTemplate({ projectRoot: source.projectRoot, project: source.project, revision: 0,
+      retain: { actors: true, sets: true, recipes: true, director: true, subtitles: true, delivery: true },
+      slots: [{ id: voiceSlot, label: '必须的开场配音', kind: 'voice' as const, required: true, dialogueOrdinal: 1 }] };
+    const template = await projects.saveAsTemplate({ projectRoot: source.projectRoot, project: templateInput, revision: 0,
       parentDirectory: parent, templateName: '可续作的系列', series });
     const batchId = randomUUID();
     const journalDirectory = path.join(parent, 'journal');
     const worker = new SeriesProductionService(journalDirectory, projects);
     const value = { batchId, parentDirectory: parent, templateRoot: template.projectRoot, episodes: Array.from({ length: 5 }, (_, i) => ({
       name: `分集 ${i + 1}`, episode: { episodeId: randomUUID(), operationId: randomUUID(), templateVersionId: series.versionId,
-        productionOrder: i + 1, storyStart: i, storyEnd: i + 1, resourceMode: 'frozen' as const },
-      input: { script: script(i + 1, i === 2), allowPartial: true },
+        productionOrder: i + 1, storyStart: i, storyEnd: i + 1, resourceMode: 'frozen' as const,
+        ...(i === 2 ? {} : { bindings: { [voiceSlot]: voiceId } }) },
+      input: { script: script(i + 1), allowPartial: true },
     })) };
     const wrongVersion = randomUUID(), mixedVersionBatchId = randomUUID();
     const mismatch = await worker.command({ kind: 'submit', value: { ...value, batchId: mixedVersionBatchId, episodes: [{
@@ -159,7 +174,7 @@ it('creates five real projects, durably retains an incomplete third, and resumes
     await restarted.settled(batchId);
     const result = await worker.command({ kind: 'status', batchId });
     expect(result.episodes.map(row => [row.state, row.notices])).toEqual([
-      ['completed', []], ['completed', []], ['partial', expect.arrayContaining([expect.stringContaining('动作')])],
+      ['completed', []], ['completed', []], ['partial', expect.arrayContaining([expect.stringContaining('必须的开场配音')])],
       ['completed', []], ['completed', []],
     ]);
     expect(new Set(result.episodes.map(row => row.projectId)).size).toBe(5);
@@ -187,7 +202,7 @@ it('creates five real projects, durably retains an incomplete third, and resumes
     expect((await recovery.command({ kind: 'inspect-episode', batchId, episodeId: three!.episodeId })).editing)
       .toMatchObject({ savedAt: edited.project.updatedAt, sourceId: three!.sourceId,
         shots: [{ id: original.id, name: original.name, dialogues: [{ id: original.dialogues[0]!.id, hasRecording: false }] }],
-        recordings: [{ id: replacementAudio, name: '第三集补录' }] });
+        recordings: expect.arrayContaining([{ id: replacementAudio, name: '第三集补录' }]) });
     const operationId = randomUUID();
     const continuation = { batchId, episodeId: three!.episodeId, operationId, expectedProjectUpdatedAt: edited.project.updatedAt,
       input: { script: script(3, false, true), allowPartial: true, audioByOrdinal: { '1': { audioAssetId: replacementAudio } }, update: { sourceId: three!.sourceId!,

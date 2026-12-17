@@ -111,7 +111,8 @@ export function seriesEpisodeScriptDefaults(project: Project, continuation: bool
   return { directorStyleId, audioByOrdinal: Object.fromEntries(voices), recipeByName: Object.fromEntries(recipes), issues };
 }
 
-export function planSeriesEpisode(template: Project, raw: SeriesEpisodeOptions) {
+export function planSeriesEpisode(template: Project, raw: SeriesEpisodeOptions,
+  { deferUnboundVoice = false }: { deferUnboundVoice?: boolean } = {}) {
   const episode = SeriesEpisodeOptionsSchema.parse(raw), state = template.seriesTemplate;
   if (!state || state.kind !== 'template') throw new Error('来源不是带版本的系列模板。');
   if (episode.templateVersionId && episode.templateVersionId !== state.spec.versionId)
@@ -127,7 +128,8 @@ export function planSeriesEpisode(template: Project, raw: SeriesEpisodeOptions) 
     else if (selected) resolved[slot.id] = selected;
   }
   if (Object.keys(episode.bindings ?? {}).some(id => !state.spec.slots.some(row => row.id === id))) issues.push('请求含未知版本的槽位。');
-  if (missing.length || issues.length) return { project: null, missing, issues, resolved };
+  if (missing.some(slot => !deferUnboundVoice || slot.kind !== 'voice') || issues.length)
+    return { project: null, missing, issues, resolved };
   const aliases = new Map<string, string>();
   for (const slot of state.spec.slots) {
     const target = resolved[slot.id];

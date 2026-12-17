@@ -203,6 +203,7 @@ export class ProjectService {
     rawMetadata: ProjectCreateMetadata,
     templateRoot?: string,
     seriesEpisode?: SeriesEpisodeOptions,
+    episodePlanning?: Parameters<typeof planSeriesEpisode>[2],
   ): Promise<ProjectDocument> {
     const projectRoot = this.resolveNewProjectRoot(rawParentDirectory, rawProjectName);
     if (!templateRoot) {
@@ -222,7 +223,7 @@ export class ProjectService {
       }
       try {
         const { name } = ProjectCreateMetadataSchema.parse(rawMetadata);
-        const planned = seriesEpisode ? planSeriesEpisode(template, seriesEpisode) : undefined;
+        const planned = seriesEpisode ? planSeriesEpisode(template, seriesEpisode, episodePlanning) : undefined;
         if (planned && !planned.project) throw new ProjectServiceError('INVALID_TEMPLATE', source,
           [...planned.issues, ...planned.missing.map(slot => `未绑定“${slot.label}”`)].join('；'));
         if (template.seriesTemplate?.kind === 'template' && !planned)

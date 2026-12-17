@@ -28,6 +28,8 @@ const Receipt = z.strictObject({
   pastOperations: z.array(z.strictObject({ id: z.uuid(), fingerprint: z.string() })).max(32),
   projectRoot: z.string().optional(), projectId: z.uuid().optional(), projectUpdatedAt: Clock.optional(),
   priorSignature: z.string().optional(), pendingToken: z.uuid().optional(),
+  voicePickups: z.array(z.strictObject({ ordinal: z.number().int().min(1).max(4000), label: z.string().max(300),
+    shotId: z.uuid().optional(), dialogueId: z.uuid().optional() })).max(64).optional(),
   sourceId: z.uuid().optional(), resultingShotIds: z.array(z.uuid()).max(1000).optional(),
   notices: z.array(z.string().max(1000)).max(32).optional(), uncertainty: z.string().max(1000).optional(), plannedComplete: z.boolean().optional(),
 });
@@ -214,9 +216,10 @@ export class SeriesProductionService {
         const template = await this.projects.readSeriesTemplate(journal.templateRoot);
         if (digest(template) !== journal.templateSignature) throw new Error('模板内容已变化，不能自动替换冻结的模板输入。');
         const pinned = { ...row.episode, templateVersionId: row.episode.templateVersionId ?? journal.templateVersionId };
-        const preview = planSeriesEpisode(template, pinned);
+        const episodePlanning = { deferUnboundVoice: row.attempt.input.allowPartial };
+        const preview = planSeriesEpisode(template, pinned, episodePlanning);
         if (!preview.project) throw new Error([...preview.issues, ...preview.missing.map(item => `缺少“${item.label}”`)].join('；'));
-        project = (await this.projects.createAt(journal.parentDirectory, row.name, { name: row.name }, journal.templateRoot, pinned)).project;
+        project = (await this.projects.createAt(journal.parentDirectory, row.name, { name: row.name }, journal.templateRoot, pinned, episodePlanning)).project;
       }
       // A formal Genesis receipt survives a crash between its Project commit and the batch journal write.
       const previous = row.pendingToken && project.genesisScriptSources?.find(source => source.lastOperationId === row.pendingToken || source.id === row.pendingToken);
@@ -267,6 +270,11 @@ export class SeriesProductionService {
       const defaultRecipes = new Map(Object.entries(slotInputs.recipeByName).map(([name, id]) => [name.trim().toLocaleLowerCase(), id]));
       for (const [name, id] of Object.entries(input.recipeByName ?? {})) defaultRecipes.set(name.trim().toLocaleLowerCase(), id);
       const audioByOrdinal: NonNullable<typeof input.audioByOrdinal> = { ...slotInputs.audioByOrdinal };
+      const episode = project.seriesTemplate;
+      const unboundSlots = episode?.spec.slots.flatMap(slot =>
+        slot.kind === 'voice' && slot.required && slot.dialogueOrdinal !== undefined && !episode.resolved?.[slot.id]
+          ? [{ ordinal: slot.dialogueOrdinal, label: slot.label }] : []) ?? [];
+      if (!input.update) for (const { ordinal } of unboundSlots) audioByOrdinal[String(ordinal)] = { audioAssetId: null };
       for (const [ordinal, override] of Object.entries(input.audioByOrdinal ?? {}))
         audioByOrdinal[ordinal] = { ...audioByOrdinal[ordinal], ...override };
       const planned = scripts.plan({ ...capture, script: input.script, scene: input.scene,
@@ -276,11 +284,23 @@ export class SeriesProductionService {
       const scripted = new Set(planned.plan.dialogues.map(row => String(row.ordinal)));
       const missingVoiceRows = Object.keys(slotInputs.audioByOrdinal).filter(ordinal => !scripted.has(ordinal));
       if (missingVoiceRows.length) throw new Error(`本集剧本没有配音槽所需的对白序号：${missingVoiceRows.join('、')}。`);
-      row.notices = [...(planned.update?.rows.flatMap(item => item.details ?? []) ?? []),
+      const voicePickups = input.update ? row.voicePickups ?? [] : unboundSlots.map(slot => {
+        const pending = planned.plan.dialogues.find(line => line.ordinal === slot.ordinal);
+        return { ...slot, shotId: pending?.shotId ?? undefined, dialogueId: pending?.dialogueId ?? undefined };
+      });
+      const projected = planned.update?.project ?? planned.plan.candidateProject;
+      const missingPickups = voicePickups.flatMap(pickup => {
+        const shot = projected?.shots.find(item => item.id === pickup.shotId);
+        const line = shot?.dialogues.find(item => item.id === pickup.dialogueId);
+        return line?.preparedAudio || line?.audioClipId && shot?.audioClips.some(clip => clip.id === line.audioClipId)
+          ? [] : [`第 ${pickup.ordinal} 句缺少“${pickup.label}”配音，保留工程待补录。`];
+      });
+      row.voicePickups = voicePickups.length ? voicePickups : undefined;
+      row.notices = [...missingPickups, ...(planned.update?.rows.flatMap(item => item.details ?? []) ?? []),
         ...planned.plan.dialogues.flatMap(item => item.issueCode && item.issueMessage ? [item.issueMessage] : []),
         ...planned.plan.performances.flatMap(item => item.issueMessage ? [item.issueMessage] : []),
         ...planned.plan.parsed.sceneParseIssues.map(item => item.message)].slice(0, 32).map(value => value.slice(0, 1000));
-      row.plannedComplete = !(planned.update?.hasIssues ?? planned.plan.hasIssues);
+      row.plannedComplete = !missingPickups.length && !(planned.update?.hasIssues ?? planned.plan.hasIssues);
       row.pendingToken = planned.token;
       row.priorSignature = digest(project);
       await this.write(journal);
