@@ -176,14 +176,26 @@ it('imports cross-project assets through the real CLI and preserves distinct fai
     expect(store.getSnapshot()?.revision).toBe(targetRevision);
     expect((await projectService.open(target.projectRoot)).project.assets).toHaveLength(1);
 
-    // A separately validated request actually lands on disk; deliberately drop
-    // its response. The CLI must not claim or repeat an execution it cannot settle.
-    const refreshed = await run('resource.source', { sourceRoot: source.projectRoot, expectedRevision: targetRevision });
+    // The dirty rollback quarantines this open instance, including newly selected
+    // requests. Deliberately lose a response if any write slips past the guard.
+    const blockedSource = await run('resource.source', { sourceRoot: source.projectRoot, expectedRevision: targetRevision });
     fault = 'lost-receipt';
-    const unknown = await failedApply({ ...secondSelection, sourceToken: refreshed.data.sourceToken });
+    const blocked = await failedApply({ ...secondSelection, sourceToken: blockedSource.data.sourceToken });
+    expect(blocked).toMatchObject({ ok: false, code: 'COMMAND_FAILED', message: expect.stringContaining('重开') });
+    expect(blocked).not.toHaveProperty('outcomeUnknown');
+    const reopened = await projectService.openReadOnly(target.projectRoot);
+    expect(reopened.project.assets).toHaveLength(1);
+    store.open(target.projectRoot, reopened.project);
+    session.instanceId = store.getProjectInstanceId();
+    const reopenedRevision = store.getSnapshot()!.revision;
+
+    // A separately validated request in the reopened session actually lands
+    // on disk. Dropping its response must produce the distinct unknown receipt.
+    const refreshed = await run('resource.source', { sourceRoot: source.projectRoot, expectedRevision: reopenedRevision });
+    const unknown = await failedApply({ ...secondSelection, expectedRevision: reopenedRevision, sourceToken: refreshed.data.sourceToken });
     expect(unknown).toMatchObject({ ok: false, code: 'COMMAND_FAILED', outcomeUnknown: true, recovery: { reason: 'unknown' } });
     expect(unknown.recovery).not.toHaveProperty('residualPaths');
-    expect(store.getSnapshot()?.revision).toBe(targetRevision);
+    expect(store.getSnapshot()?.revision).toBe(reopenedRevision);
     expect((await projectService.open(target.projectRoot)).project.assets).toHaveLength(2);
     expect((await readFile(residue!)).byteLength).toBeGreaterThan(0);
     expect(await readFile(source.projectFilePath)).toEqual(sourceBytes);
