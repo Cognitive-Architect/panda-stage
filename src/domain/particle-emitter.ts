@@ -26,6 +26,22 @@ export interface ParticleBatch {
   textureIds?: readonly string[];
 }
 
+export function particleEmitterStart(emitter: ParticleEmitter, sourceTimeMs = 0) {
+  return sourceTimeMs + emitter.startMs + emitter.delayMs;
+}
+
+/** Blending is a discrete draw-time property. Birth motion properties are
+ * sampled independently so editing them never shifts an earlier trajectory. */
+export function sampleParticleBlend(emitter: ParticleEmitter, localMs: number, sourceTimeMs?: number): ParticleBlend | undefined {
+  const elapsed = localMs - particleEmitterStart(emitter, sourceTimeMs);
+  let blend = emitter.blend;
+  for (const key of emitter.blendKeys ?? []) {
+    if (key.time > elapsed) break;
+    blend = key.value;
+  }
+  return blend;
+}
+
 type CurveKeys = NonNullable<ParticleEmitter['frequencyKeys']>;
 function curveAt(keys: CurveKeys | undefined, time: number, fallback: number) {
   if (!keys?.length) return fallback;
@@ -121,7 +137,7 @@ function spawnPoint(shape: ParticleEmitter['shape'], random: () => number, direc
 
 /** Seek by authoring time with no simulation history, mutable particle buffers, or frame-by-frame replay. */
 export function sampleParticleEmitter(emitter: ParticleEmitter, localMs: number, sourceTimeMs?: number): ParticleSprite[] {
-  const start = (sourceTimeMs ?? 0) + emitter.startMs + emitter.delayMs;
+  const start = particleEmitterStart(emitter, sourceTimeMs);
   const elapsed = localMs - start;
   const schedule = birthSchedule(emitter);
   const endAt = Math.max(emitter.durationMs, (schedule.at(-1) ?? 0) + (emitter.schedule ? 1000 / 24 : 0));
@@ -135,22 +151,25 @@ export function sampleParticleEmitter(emitter: ParticleEmitter, localMs: number,
     const birth = schedule[emission]!;
     const ageMs = elapsed - birth;
     if (ageMs < -1e-7 || ageMs >= maxLife) continue;
+    const direction = curveAt(emitter.directionKeys, birth, emitter.directionDeg);
+    const launchSpeed = curveAt(emitter.speedKeys, birth, emitter.speed);
+    const gravity = curveAt(emitter.gravityKeys, birth, emitter.gravity ?? 0);
     for (let index = 0; index < emitter.count && samples.length < MAX_LIVE_PARTICLES; index++) {
       const id = emission * emitter.count + index;
       const random = createSeededRng(emitter.seed ^ Math.imul(id + 1, 0x9e3779b9));
       const variation = (spread: number) => 1 + (random() * 2 - 1) * spread;
-      const angle = (emitter.directionDeg + (random() - 0.5) * emitter.spreadDeg) * (Math.PI / 180);
-      const speed = emitter.speed * variation(emitter.speedVariation);
+      const angle = (direction + (random() - 0.5) * emitter.spreadDeg) * (Math.PI / 180);
+      const speed = launchSpeed * variation(emitter.speedVariation);
       const lifetimeMs = emitter.lifetimeMs * variation(emitter.lifetimeVariation) * curveAt(emitter.lifeKeys, birth, 1);
       const sizeMultiplier = variation(emitter.sizeVariation);
       if (ageMs >= lifetimeMs) continue;
-      const origin = spawnPoint(emitter.shape, random, emitter.directionDeg);
+      const origin = spawnPoint(emitter.shape, random, direction);
       const age = Math.max(0, ageMs);
       const fraction = age / lifetimeMs, seconds = age / 1000;
       const drag = emitter.drag ?? 0;
       const travel = drag > 1e-6 ? -Math.expm1(-drag * seconds) / drag : seconds;
       const force = drag > 1e-6 ? (seconds - travel) / drag : seconds * seconds / 2;
-      const ax = (emitter.acceleration ?? 0) * Math.cos(angle), ay = (emitter.acceleration ?? 0) * Math.sin(angle) + (emitter.gravity ?? 0);
+      const ax = (emitter.acceleration ?? 0) * Math.cos(angle), ay = (emitter.acceleration ?? 0) * Math.sin(angle) + gravity;
       const vx = speed * Math.cos(angle), vy = speed * Math.sin(angle);
       const rotation = (emitter.faceVelocity
         ? Math.atan2(vy * Math.exp(-drag * seconds) + ay * travel, vx * Math.exp(-drag * seconds) + ax * travel) * 180 / Math.PI : 0)

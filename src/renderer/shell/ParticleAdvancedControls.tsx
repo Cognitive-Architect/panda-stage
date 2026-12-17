@@ -3,13 +3,17 @@ import type { Layer, Project, Shot } from '../../domain';
 import { evaluateShotAtTime } from '../../domain/evaluate-shot-at-time';
 import { resolveLayerAttachmentTargets } from '../../domain/layer-attachment';
 import { effectDrivers } from '../../domain/services/EffectCueService';
-import type { ParticleEmitter } from '../../domain/models/particleEmitter';
+import { effectDriverTime } from '../../domain/models/effectCue';
+import { particleEmitterStart } from '../../domain/particle-emitter';
+import type { ParticleBlend, ParticleEmitter } from '../../domain/models/particleEmitter';
 import { Button } from '../ui';
 
 type Props = { project: Project; shot: Shot; selected?: Layer; draft: ParticleEmitter; setDraft: (value: ParticleEmitter) => void; timeMs: number };
-type NumericTrack = 'frequencyKeys' | 'lifeKeys' | 'sizeKeys' | 'opacityKeys' | 'rotationKeys';
+type NumericTrack = 'frequencyKeys' | 'lifeKeys' | 'speedKeys' | 'directionKeys' | 'gravityKeys' | 'sizeKeys' | 'opacityKeys' | 'rotationKeys';
 const curves = [
   ['frequencyKeys', '频率曲线（出生毫秒:每秒频率）'], ['lifeKeys', '寿命曲线（出生毫秒:倍率）'],
+  ['speedKeys', '速度曲线（出生毫秒:初速）'], ['directionKeys', '方向曲线（出生毫秒:角度）'],
+  ['gravityKeys', '重力曲线（出生毫秒:重力）'],
   ['sizeKeys', '尺寸曲线（寿命比例:倍率）'], ['opacityKeys', '透明度曲线（寿命比例:透明度）'],
   ['rotationKeys', '旋转曲线（寿命比例:角度）'],
 ] as const;
@@ -24,6 +28,7 @@ function keyRows(value: string): NonNullable<ParticleEmitter[NumericTrack]> {
 export function ParticleAdvancedControls({ project, shot, selected, draft, setDraft, timeMs }: Props) {
   const [error, setError] = useState('');
   const [curvesText, setCurvesText] = useState<Record<string, string>>({});
+  const [keyBlend, setKeyBlend] = useState<ParticleBlend>(draft.blend ?? 'source-over');
   const patch = (update: Partial<ParticleEmitter>) => setDraft({ ...draft, ...update });
   const driver = draft.driver ? JSON.stringify(draft.driver) : '';
   const targets = shot.layers.filter(row => row.id !== selected?.id);
@@ -40,6 +45,7 @@ export function ParticleAdvancedControls({ project, shot, selected, draft, setDr
   }
   const shape = draft.shape;
   const schedule = draft.schedule;
+  const localKeyTime = Math.round(timeMs - particleEmitterStart(draft, draft.driver ? effectDriverTime(shot, draft.driver) : undefined));
   return <details><summary>挂接、发射曲线与外观</summary>
     <div className="animation-curve-fields">
       <label>模拟空间<select value={draft.space ?? 'local'} onChange={event => patch({ space: event.target.value as ParticleEmitter['space'] })}>
@@ -108,6 +114,20 @@ export function ParticleAdvancedControls({ project, shot, selected, draft, setDr
       <label>混合<select value={draft.blend ?? 'source-over'} onChange={event => patch({ blend: event.target.value as ParticleEmitter['blend'] })}>
         <option value="source-over">正常</option><option value="lighter">相加</option><option value="screen">滤色</option><option value="multiply">正片叠底</option>
       </select></label>
+      <label>关键帧混合<select value={keyBlend} onChange={event => setKeyBlend(event.target.value as ParticleBlend)}>
+        <option value="source-over">正常</option><option value="lighter">相加</option>
+        <option value="screen">滤色</option><option value="multiply">正片叠底</option>
+      </select></label>
+      <Button type="button" variant="secondary" disabled={localKeyTime < 0 || localKeyTime > 120_000}
+        onClick={() => patch({ blendKeys: [...(draft.blendKeys ?? []).filter(row => row.time !== localKeyTime),
+          { time: localKeyTime, value: keyBlend }].sort((a, b) => a.time - b.time) })}>
+        在当前帧记录所选混合
+      </Button>
+      {draft.blendKeys?.length ? <ul>{draft.blendKeys.map(row => <li key={row.time}>{row.time} ms · {row.value}
+        <button type="button" onClick={() => {
+          const next = draft.blendKeys!.filter(key => key.time !== row.time);
+          patch({ blendKeys: next.length ? next : undefined });
+        }}>移除此切换</button></li>)}</ul> : null}
       <label>外观<select value={draft.appearance?.kind ?? 'texture'} onChange={event => {
         const kind = event.target.value as NonNullable<ParticleEmitter['appearance']>['kind'];
         const imageIds = project.assets.filter(row => row.kind === 'image').map(row => row.id);

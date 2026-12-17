@@ -3,12 +3,44 @@ import { ProjectSchema } from '../../src/domain/models/project';
 import { DEFAULT_PARTICLE_EMITTER, ParticleEmitterSchema } from '../../src/domain/models/particleEmitter';
 import { sampleParticleEmitter } from '../../src/domain/particle-emitter';
 import { setParticleEmitter } from '../../src/domain/services/ParticleEmitterService';
+import { setEffectMarker } from '../../src/domain/services/EffectCueService';
 import { frameTimeMs } from '../../src/domain/timeline/frame-grid';
 import { evaluateShotAtTime } from '../../src/domain/evaluate-shot-at-time';
 import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExportShotAtTime';
 import { buildStageRenderModel } from '../../src/shared/stage/render-model';
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { buildProject, IDS } from './domain/testProject';
+
+it('eases launch speed, keys direction and gravity at birth, and switches draw blending on the driver clock', () => {
+  const marked = setEffectMarker(buildProject(), IDS.shot, { name: '点火', timeMs: 100 });
+  const spec = ParticleEmitterSchema.parse({ ...DEFAULT_PARTICLE_EMITTER,
+    count: 1, lifetimeMs: 1400, lifetimeVariation: 0, speedVariation: 0, sizeVariation: 0, spreadDeg: 0, delayMs: 0, startMs: 0,
+    driver: { kind: 'marker', id: marked.marker.id }, schedule: { kind: 'specific', timesMs: [0, 250, 500] },
+    speedKeys: [{ time: 0, value: 100, interpolation: 'ease-in' }, { time: 500, value: 300 }],
+    directionKeys: [{ time: 0, value: 0, interpolation: 'step' }, { time: 500, value: 90 }],
+    gravityKeys: [{ time: 0, value: 0, interpolation: 'step' }, { time: 500, value: 200 }],
+    blend: 'source-over', blendKeys: [{ time: 500, value: 'screen' }],
+  });
+  const output = setParticleEmitter(marked.project, IDS.shot, { assetId: IDS.assetBg, emitter: spec });
+  const open = ProjectSchema.parse(JSON.parse(JSON.stringify(output.project)));
+  const urls = Object.fromEntries(open.assets.map(asset => [asset.id, asset.relativePath]));
+  const draw = (project: typeof open, time: number, formal: boolean) => {
+    const shot = project.shots[0]!;
+    const frame = formal ? evaluateExportShotAtTime(project, shot, time) : evaluateShotAtTime(shot, time, project);
+    return buildStageRenderModel(project, frame, urls).layers.find(layer => layer.id === output.layer.id)!.parts[0]!.particleBatch!;
+  };
+  expect(draw(open, 599, false).blend).toBe('source-over');
+  expect(draw(open, 600, true).blend).toBe('screen');
+  const final = draw(open, 700, true);
+  expect(final.sprites.map(sprite => sprite.birthMs)).toEqual([100, 350, 600]);
+  expect(final.sprites[0]!.x).toBeCloseTo(60);
+  expect(final.sprites[1]!.x).toBeGreaterThan(35);
+  expect(final.sprites[1]!.x).toBeLessThan(70);
+  expect(final.sprites[1]!.y).toBeCloseTo(0);
+  expect(final.sprites[2]!.x).toBeCloseTo(0);
+  expect(final.sprites[2]!.y).toBeCloseTo(31);
+  expect(final).toEqual(draw(output.project, 700, false));
+});
 
 it('uses one editable layer and gives finished playback, direct seek, reopened preview and formal capture the same frame', () => {
   const fixture = buildProject();

@@ -6,7 +6,8 @@ import type { EvaluatedLayerEffect } from '../models/layerEffectStack';
 import type { LayerVisualEffects } from '../models/layerVisualEffects';
 import { applyParticleTextures, particleTextures, sampleAttachedParticles } from '../particle-attachment';
 import type { Shot } from '../models/shot';
-import { sampleParticleEmitter, type ParticleBatch } from '../particle-emitter';
+import { sampleParticleBlend, sampleParticleEmitter, type ParticleBatch } from '../particle-emitter';
+import { effectDriverTime } from '../models/effectCue';
 import { buildStageLayerRenderInstruction } from '../../shared/stage/layer-render-contract';
 import { buildCoverageMaskClips, resolveCoverageMaskGeometry, type CoverageMaskClip, type CoverageMaskGeometryIssue } from './coverageMaskGeometry';
 import { sampleCompositionSource } from '../composition-source-time';
@@ -1875,8 +1876,10 @@ function resolveLayerVisualPartsBase(
     const asset = imageAsset(project, evaluated.assetId || source.assetId, layer.id);
     if (layer.particleEmitter) {
       const localTime = timeMs;
-      const sampled = 'durationMs' in shot && 'timelineEvents' in shot
-        ? sampleAttachedParticles(project, shot as Shot, layer, evaluated, localTime)
+      const fullShot = 'durationMs' in shot && 'timelineEvents' in shot ? shot as Shot : undefined;
+      const driver = layer.particleEmitter.driver;
+      const sampled = fullShot
+        ? sampleAttachedParticles(project, fullShot, layer, evaluated, localTime)
         : sampleParticleEmitter(layer.particleEmitter, localTime);
       const appearance = layer.particleEmitter.appearance;
       const textures = particleTextures(project, layer.particleEmitter);
@@ -1897,7 +1900,8 @@ function resolveLayerVisualPartsBase(
         rotationDeg: 0, flipX: false, drawOrder: 0, ownerZIndex: evaluated.zIndex,
         particleBatch: { frameKey: `${localTime}:${JSON.stringify(layer.particleEmitter)}${JSON.stringify(textures)}${layer.particleEmitter.anchor || layer.particleEmitter.driver ||
           layer.particleEmitter.space === 'world' ? ':' + JSON.stringify(sprites) : ''}`, sprites,
-          appearance, blend: layer.particleEmitter.blend, textureIds },
+          appearance, blend: sampleParticleBlend(layer.particleEmitter, localTime,
+            driver && fullShot ? effectDriverTime(fullShot, driver) : undefined), textureIds },
       };
       return { ...baseResult(evaluated, 'particle-emitter', null, [part], null, {
         required: [...new Set([asset.id, ...textureIds])].map(assetId => ({ assetId, reason: 'current-layer' })),

@@ -69,12 +69,18 @@ export const ParticleEmitterSchema = z.strictObject({
   ]).optional(),
   frequencyKeys: envelope(z.number().finite().min(0).max(60), ms).optional(),
   lifeKeys: envelope(z.number().finite().min(0.05).max(3), ms).optional(),
+  speedKeys: envelope(distance, ms).optional(),
+  directionKeys: envelope(z.number().finite().min(-360).max(360), ms).optional(),
+  gravityKeys: envelope(motion, ms).optional(),
   sizeKeys: envelope(z.number().finite().min(0).max(4), unit).optional(),
   opacityKeys: envelope(unit, unit).optional(),
   rotationKeys: envelope(z.number().finite().min(-720).max(720), unit).optional(),
   acceleration: motion.optional(), gravity: motion.optional(), drag: z.number().finite().min(0).max(20).optional(),
   spin: motion.optional(), faceVelocity: z.boolean().optional(),
   blend: ParticleBlendSchema.optional(), appearance: ParticleAppearanceSchema.optional(),
+  blendKeys: z.array(z.strictObject({ time: ms, value: ParticleBlendSchema })).min(1).max(64)
+    .refine(keys => keys.every((key, index) => index === 0 || keys[index - 1]!.time < key.time),
+      '混合关键点须按时间升序排列。').optional(),
   colorKeys: z.array(z.strictObject({ time: unit, color, interpolation: AnimationInterpolationSchema.default('linear') }))
     .min(1).max(64).refine(keys => keys.every((key, index) => !index || keys[index - 1]!.time < key.time)).optional(),
 }).superRefine((value, ctx) => {
