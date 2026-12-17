@@ -1,12 +1,19 @@
 import { CompositionTimingControls } from './CompositionTimingControls';
 import { useState, useSyncExternalStore } from 'react';
-import { addCompositionInstance, createBlankComposition, forkCompositionInstance, sealComposition, setCompositionCrop, setCompositionInstanceCrop, unwrapCompositionInstance } from '../../domain/services/CompositionService';
+import { addCompositionInstance, createBlankComposition, forkCompositionInstance, planCompositionSeal, sealComposition, setCompositionCrop, setCompositionInstanceCrop,
+  unwrapCompositionInstance, type CompositionSealMedia } from '../../domain/services/CompositionService';
 import { editorProjectStore } from '../stores/EditorProjectStore';
 import { selectionStore } from '../stores/selectionStore';
 import { shotStore } from '../stores/shotStore';
 import { CompositionParameterControls } from './CompositionParameterControls';
 import { Button } from '../ui';
 import { enterCompositionEditor, exitCompositionEditor } from './compositionEditorContext';
+
+function selectedAudioClips() {
+  return selectionStore.getSelectedClips()
+    .filter(item => item.clipKind === 'bgm' || item.clipKind === 'sfx' || item.clipKind === 'dialogue-audio')
+    .map(item => item.clipId);
+}
 
 export function CompositionWorkspaceControls({ disabled = false }: { disabled?: boolean }) {
   const snapshot = useSyncExternalStore(editorProjectStore.subscribe, editorProjectStore.getEditingSnapshot);
@@ -16,6 +23,10 @@ export function CompositionWorkspaceControls({ disabled = false }: { disabled?: 
   const [width, setWidth] = useState('1920'), [height, setHeight] = useState('1080'), [duration, setDuration] = useState('2');
   const [selected, setSelected] = useState('');
   const [error, setError] = useState('');
+  const [sealPreview, setSealPreview] = useState<{
+    shotId: string; name: string; layers: string[]; audio: string[]; revision: number; instanceId: number | null;
+    blockers: string[]; media: CompositionSealMedia;
+  }>();
   const current = editorProjectStore.getCompositionDefinition();
   if (!snapshot) return null;
   const run = (fn: () => void) => {
@@ -47,17 +58,38 @@ export function CompositionWorkspaceControls({ disabled = false }: { disabled?: 
       })}>新建空白合成</Button>
       <Button disabled={disabled || !shotId} variant="secondary" onClick={() => run(() => {
         if (!shotId) return;
-        const audioClipIds = selectionStore.getSelectedClips()
-          .filter(item => item.clipKind === 'bgm' || item.clipKind === 'sfx' || item.clipKind === 'dialogue-audio')
-          .map(item => item.clipId);
+        const audioClipIds = selectedAudioClips();
         const ids = [...selectionStore.getSelectedLayerIds()];
-        const result = editorProjectStore.editProjectWithResult(project => {
-          const sealed = sealComposition(project, shotId, { name: name.trim() || '合成', layerIds: ids, audioClipIds });
-          return { project: sealed.project, value: sealed };
-        }, '封装选区为合成');
-        setSelected(result.value.definition.id);
-        selectionStore.setSelectedLayerIds([result.value.instance.id], result.value.instance.id);
-      })}>封装所选图层和声音</Button>
+        const plan = planCompositionSeal(snapshot.project, shotId, { layerIds: ids, audioClipIds });
+        setSealPreview({ shotId, name: name.trim() || '合成', layers: ids, audio: audioClipIds, revision: snapshot.revision,
+          instanceId: editorProjectStore.getProjectInstanceId(), blockers: plan.blockers, media: plan.media });
+      })}>预览封装所选图层和声音</Button>
+      {sealPreview && <section aria-label="封装选区预览">
+        <p>「{sealPreview.name}」将包含 {sealPreview.layers.length} 个图层、{sealPreview.media.dialogues.length} 句对白和 {sealPreview.media.audio.length} 段声音。</p>
+        {sealPreview.media.dialogues.length > 0 && <ul>{sealPreview.media.dialogues.map(line =>
+          <li key={line.id}>对白：{line.text}</li>)}</ul>}
+        {sealPreview.media.audio.length > 0 && <ul>{sealPreview.media.audio.map(clip =>
+          <li key={clip.id}>{clip.linkedOnly ? '随对白带入：' : '已选声音：'}{clip.name}</li>)}</ul>}
+        {sealPreview.blockers.length > 0 && <ul>{sealPreview.blockers.map(reason => <li key={reason}>{reason}</li>)}</ul>}
+        <Button type="button" variant="secondary" onClick={() => setSealPreview(undefined)}>返回调整选区</Button>
+        <Button type="button" disabled={disabled || sealPreview.blockers.length > 0} onClick={() => run(() => {
+          if (shotStore.getCurrentShotId() !== sealPreview.shotId ||
+            editorProjectStore.getProjectInstanceId() !== sealPreview.instanceId ||
+            editorProjectStore.getEditingSnapshot()?.revision !== sealPreview.revision ||
+            JSON.stringify([...selectionStore.getSelectedLayerIds()].sort()) !== JSON.stringify([...sealPreview.layers].sort()) ||
+            JSON.stringify(selectedAudioClips().sort()) !== JSON.stringify([...sealPreview.audio].sort())) {
+            setSealPreview(undefined);
+            throw new Error('镜头、工程或选区已变动，请重新预览。');
+          }
+          const result = editorProjectStore.editProjectWithResult(project => {
+            const sealed = sealComposition(project, sealPreview.shotId, { name: sealPreview.name, layerIds: sealPreview.layers, audioClipIds: sealPreview.audio });
+            return { project: sealed.project, value: sealed };
+          }, '封装选区为合成');
+          setSealPreview(undefined);
+          setSelected(result.value.definition.id);
+          selectionStore.setSelectedLayerIds([result.value.instance.id], result.value.instance.id);
+        })}>确认封装此选区</Button>
+      </section>}
       {!!snapshot.project.compositions?.length && <>
         <label>定义<select value={compositionId ?? ''} onChange={event => setSelected(event.target.value)}>
           {snapshot.project.compositions.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}

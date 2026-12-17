@@ -69,11 +69,17 @@ export function saveCompositionContent(project: Project, definitionId: string, c
 }
 
 type SealSelection = { layerIds: readonly string[]; audioClipIds?: readonly string[] };
+export interface CompositionSealMedia {
+  dialogues: { id: string; text: string; speakerLayerId: string | undefined; audioClipId: string | undefined }[];
+  audio: { id: string; name: string; linkedOnly: boolean }[];
+}
 export function planCompositionSeal(project: Project, shotId: string, selection: SealSelection, copyOnly = false) {
   const shot = project.shots.find(item => item.id === shotId) ?? project.compositions?.find(item => item.content.id === shotId)?.content;
-  if (!shot) return { blockers: ['找不到选区所在镜头。'] };
+  const media: CompositionSealMedia = { dialogues: [], audio: [] };
+  if (!shot) return { blockers: ['找不到选区所在镜头。'], media };
   const picked = new Set(selection.layerIds);
-  const sounds = new Set(selection.audioClipIds ?? []);
+  const explicitSounds = new Set(selection.audioClipIds ?? []);
+  const sounds = new Set(explicitSounds);
   const blockers = new Set<string>();
   const forwarded = new Set<string>();
   const ordered = [...shot.layers].sort((a, b) => a.zIndex - b.zIndex);
@@ -130,11 +136,16 @@ export function planCompositionSeal(project: Project, shotId: string, selection:
   const eventLayers = new Map(events.map(event => [event.id, event.layerId]));
   const dialogues = new Set(shot.dialogues.filter(line => line.speakerLayerId && picked.has(line.speakerLayerId)).map(line => line.id));
   for (const line of shot.dialogues) {
-    if (line.audioClipId && dialogues.has(line.id)) sounds.add(line.audioClipId);
+    if (dialogues.has(line.id)) {
+      media.dialogues.push({ id: line.id, text: line.text, speakerLayerId: line.speakerLayerId ?? undefined, audioClipId: line.audioClipId ?? undefined });
+      if (line.audioClipId) sounds.add(line.audioClipId);
+    }
     if (line.audioClipId && sounds.has(line.audioClipId) && !dialogues.has(line.id)) {
       blockers.add('声音仍绑定在外层对白；请连同讲话图层选中，或取消选择该声音。');
     }
   }
+  media.audio = [...shot.audioClips, ...(shot.retainedBeyondDuration?.audioClips ?? [])]
+    .filter(clip => sounds.has(clip.id)).map(clip => ({ id: clip.id, name: clip.name, linkedOnly: !explicitSounds.has(clip.id) }));
   for (const anchor of shot.dialogueAnchors ?? []) {
     const layer = anchor.target.kind === 'event' ? eventLayers.get(anchor.target.eventId)
       : anchor.target.kind === 'motion' ? anchor.target.layerId : undefined;
@@ -161,7 +172,7 @@ export function planCompositionSeal(project: Project, shotId: string, selection:
     if (sides.size > 1) blockers.add(`“${cue.name}”的效果和时间驱动必须在选区同一侧。`);
     if (sides.has(true)) insideEffectCueIds.add(cue.id);
   }
-  return { shot, picked, sounds, dialogues, indexes, forwarded, insideEffectCueIds, blockers: [...blockers] };
+  return { shot, picked, sounds, dialogues, indexes, forwarded, insideEffectCueIds, blockers: [...blockers], media };
 }
 
 function retainedFor(value: ShotRetainedBeyondDuration | undefined, inside: (layerId: string) => boolean,

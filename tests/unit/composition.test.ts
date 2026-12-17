@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { expect, it } from 'vitest';
 import { collectExportPreparationMedia } from '../../src/domain/export-preparation';
-import { evaluateShotAtTime, ProjectSchema, scanAssetReferences } from '../../src/domain';
+import { DialogueService, evaluateShotAtTime, ProjectSchema, scanAssetReferences } from '../../src/domain';
 import { addCompositionInstance, createBlankComposition, forkCompositionInstance, planCompositionSeal, planCompositionUnwrap, saveCompositionContent, sealComposition, setCompositionCrop, setCompositionInstanceCrop, unwrapCompositionInstance } from '../../src/domain/services/CompositionService';
 import { resolveCompositionAudioClips } from '../../src/domain/composition-playback';
 import { buildStageRenderModel } from '../../src/shared/stage/render-model';
@@ -44,6 +44,29 @@ it('keeps the original draw order, keyframe time, sound and linked parent when s
   const staticAsset = original.layers.find(layer => layer.id === IDS.layerAsset)!;
   expect(composite.render.x + composite.parts[0]!.render.x).toBeCloseTo(staticAsset.render.x + staticAsset.parts[0]!.render.x);
   expect(composite.render.y + composite.parts[0]!.render.y).toBeCloseTo(staticAsset.render.y + staticAsset.parts[0]!.render.y);
+});
+
+it('previews the exact dialogue and automatically linked voice before sealing, and leaves unrelated audio outside', () => {
+  const raw = buildProject();
+  const audioId = randomUUID(), pinned = randomUUID();
+  const base = ProjectSchema.parse({ ...raw, assets: [...raw.assets, {
+    id: audioId, name: '对话录音', kind: 'audio', mimeType: 'audio/wav', durationMs: 1000, relativePath: 'line.wav',
+  }], shots: raw.shots.map(shot => ({ ...shot, audioClips: [{ id: pinned, assetId: audioId, name: '环境音', role: 'sfx',
+    startMs: 500, endMs: 900, offsetMs: 0, volume: 1 }] })) });
+  const voiced = new DialogueService().createManyTimed(base, { shotId: IDS.shot, lines: [{ text: '这一句要保留。', speakerType: 'character',
+    characterId: IDS.character, speakerLayerId: IDS.layerChar, audioAssetId: audioId, startMs: 1000, endMs: 2000, audioEndMs: 2000 }] }).project;
+  const line = voiced.shots[0]!.dialogues[0]!;
+  const snapshot = JSON.stringify(voiced);
+  const selection = { layerIds: [IDS.layerChar] };
+  const preview = planCompositionSeal(voiced, IDS.shot, selection);
+  expect(preview.blockers).toEqual([]);
+  expect(preview.media.dialogues).toEqual([{ id: line.id, text: line.text, speakerLayerId: IDS.layerChar, audioClipId: line.audioClipId }]);
+  expect(preview.media.audio).toEqual([{ id: line.audioClipId, name: expect.any(String), linkedOnly: true }]);
+  expect(planCompositionSeal(voiced, IDS.shot, { layerIds: [IDS.layerAsset] }).media).toEqual({ audio: [], dialogues: [] });
+  expect(JSON.stringify(voiced)).toBe(snapshot);
+  const next = sealComposition(voiced, IDS.shot, { ...selection, name: '对白与关联声音' });
+  expect(next.definition.content.audioClips.map(clip => clip.id)).toEqual(preview.media.audio.map(clip => clip.id));
+  expect(next.project.shots[0]!.audioClips.map(clip => clip.id)).toEqual([pinned]);
 });
 
 it('restores inner markers and linked effects without widening the adjustment to the outside stage', async () => {

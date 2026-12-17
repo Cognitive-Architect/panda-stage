@@ -1290,7 +1290,7 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
     if (command.name === 'composition.plan-seal') {
       const view = editorProjectStore.getEditingSnapshot()!.project;
       const planned = planCompositionSeal(view, command.shotId, command);
-      return outcome(current.revision, { command: command.name, blockers: planned.blockers });
+      return outcome(current.revision, { command: command.name, blockers: planned.blockers, media: planned.media });
     }
     if (command.name === 'composition.performance.copy') {
       const changed = editorProjectStore.editProjectWithResult(project => {
