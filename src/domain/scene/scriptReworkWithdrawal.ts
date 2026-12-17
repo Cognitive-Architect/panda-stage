@@ -1,11 +1,8 @@
+import { stableReceiptJson as stable } from './stable-receipt-json';
 import { ScriptDialogueBaselineSchema, ScriptPerformanceBaselineSchema } from '../models/genesisScriptSource';
 import { ProjectSchema, type Project } from '../models/project';
 import { applyRehearsalChanges, type RehearsalSelector } from '../services/RehearsalChanges';
 
-const stable = (value: unknown) => JSON.stringify(value, (_key, entry: unknown) =>
-  entry !== null && typeof entry === 'object' && !Array.isArray(entry)
-    ? Object.fromEntries(Object.entries(entry).sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0))
-    : entry);
 
 export function withdrawScriptRework(project: Project, sourceId: string, receiptId: string) {
   const source = project.genesisScriptSources?.find(row => row.id === sourceId);
