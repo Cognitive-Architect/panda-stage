@@ -12,6 +12,7 @@ import {
   type AnimationMotionValues,
 } from '../animation-track-ops';
 import { characterBoneTargetRef } from '../character-bone-pose';
+import { characterActionMaskPartIds, resolveActionEventEffectiveWeight } from '../character-action-mix';
 import { TransformAnimationPropertySchema } from '../models/animationKeys';
 import { resolveEffectiveRig } from '../selectors/layerCharacterAppearance';
 import { characterFaceAndMouthPartIds } from '../character-part-animation';
@@ -353,6 +354,8 @@ export function resolveCharacterActionInstanceEditForInput(
     layerId: string;
     timeMs: number;
     eventId?: string;
+    partId?: string;
+    property?: AnimationProperty;
     actionEdit?: CharacterActionInstanceEdit;
   },
 ): ResolvedCharacterActionInstanceEdit | undefined {
@@ -371,6 +374,11 @@ export function resolveCharacterActionInstanceEditForInput(
       (wantedEventId === undefined && input.actionEdit?.actionId !== undefined && candidate.actionId !== input.actionEdit.actionId) ||
       input.timeMs < candidate.startMs || input.timeMs >= candidate.endMs) return false;
     const candidateAction = character.actions?.find(action => action.id === candidate.actionId);
+    if (wantedEventId === undefined && input.actionEdit === undefined) {
+      if (resolveActionEventEffectiveWeight(candidate, input.timeMs) <= 0) return false;
+      if (input.partId && characterActionMaskPartIds(candidate.mask, character)?.has(input.partId) === false) return false;
+      if (input.property && candidate.mask?.properties?.includes(input.property) === false) return false;
+    }
     // A released source no longer owns this Shot time. An automatic edit can
     // use another live segment or the ordinary clip, but an explicit stale
     // source edit must fail instead of falling through to a different target.

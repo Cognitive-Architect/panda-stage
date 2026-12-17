@@ -164,6 +164,49 @@ describe('instance-scoped editable action copy (#1449)', () => {
       .find(row => row.id === COPY_ID)?.tracks[0]?.keys.at(-1)).toMatchObject({ timeMs: 1000, value: 90 });
   });
 
+  it.each(['weight', 'part mask', 'channel mask', 'fade', 'contributing'] as const)(
+    'auto-keys the live channel owner, not a silent overlapping copy (%s)',
+    (kind) => {
+      const rig = instanceRig();
+      const released = copyForA(rig, ProjectSchema.parse({
+        ...rig.project, shots: rig.project.shots.map(shot => ({ ...shot, timelineEvents: shot.timelineEvents.map(event =>
+          event.id === EVENT_A ? { ...event, endMs: 1500, sourceEndMs: 1000, sourceEndBehavior: 'release' } : event) })),
+      })).project;
+      const eventId = '71000000-0000-4000-8000-000000000051';
+      const secondId = '71000000-0000-4000-8000-000000000052';
+      const overlapped = upsertCharacterActionEvent(released, IDS.shot, rig.layerA, {
+        actionId: ACTION_ID, startMs: kind === 'fade' ? 1250 : 750, endMs: 1750,
+      }, () => eventId);
+      const copy = duplicateCharacterActionForInstance(overlapped, {
+        shotId: IDS.shot, layerId: rig.layerA, eventId,
+      }, () => secondId);
+      const project = ProjectSchema.parse({
+        ...copy.project, shots: copy.project.shots.map(shot => ({ ...shot, timelineEvents: shot.timelineEvents.map(event =>
+          event.id !== eventId ? event : {
+            ...event,
+            ...(kind === 'weight' ? { weight: 0 } : {}),
+            ...(kind === 'part mask' ? { mask: { partIds: [rig.foreArmId] } } : {}),
+            ...(kind === 'channel mask' ? { mask: { properties: ['transform.offsetY'] } } : {}),
+            ...(kind === 'fade' ? { fadeInMs: 250 } : {}),
+          }) })),
+      });
+      const input = { shotId: IDS.shot, layerId: rig.layerA, partId: rig.armId, timeMs: 1250, autoKey: true };
+      const before = layeredActions(project, rig.characterId);
+      const changed = new CharacterMotionService().apply(project, input, { 'transform.rotationDeg': 90 });
+      const after = layeredActions(changed, rig.characterId);
+      if (kind === 'contributing') {
+        expect(after.find(row => row.id === secondId)?.tracks[0]?.keys)
+          .toContainEqual(expect.objectContaining({ timeMs: 500, value: 90 }));
+      } else {
+        expect(after).toEqual(before);
+        expect(changed.shots[0]?.layers.find(layer => layer.id === rig.layerA)?.shotMotion?.tracks)
+          .toContainEqual(expect.objectContaining({ property: 'transform.rotationDeg', keys: expect.arrayContaining([
+            expect.objectContaining({ timeMs: 1250, value: 90 }),
+          ]) }));
+      }
+    },
+  );
+
   it('rebinds private segments when saving and instantiating a named template', () => {
     const rig = instanceRig();
     const original = copyForA(rig).project;
