@@ -6,6 +6,7 @@ import {
 import {
   animationTargetIdentity,
   discretePropertyKeyId,
+  isCharacterActionInstanceCopyForLayer,
   layerCompositeKeyTimes,
   resolveCharacterBoneTree,
   resolveCharacterArmChains,
@@ -411,9 +412,9 @@ export class LayerSelectionStore {
     const layer = shot?.layers.find(entry => entry.id === this.selectedLayerId);
     const event = shot?.timelineEvents.find(entry => entry.id === this.selectedCharacterActionId && entry.layerId === layer?.id);
     const characterId = layer?.source.kind === 'character' ? layer.source.characterId : undefined;
-    const action = event?.type === 'character-action' && this.editorStore.getEditingSnapshot()?.project.characters
-      .find(character => character.id === characterId)?.actions?.find(entry => entry.id === event.actionId);
-    return Boolean(action && 'kind' in action && action.instanceScope?.layerId === layer?.id);
+    const action = event?.type === 'character-action' ? this.editorStore.getEditingSnapshot()?.project.characters
+      .find(character => character.id === characterId)?.actions?.find(entry => entry.id === event.actionId) : undefined;
+    return Boolean(layer && isCharacterActionInstanceCopyForLayer(action, layer.id));
   }
 
   readonly selectCharacterAction = (eventId: string | null): void => {

@@ -55,7 +55,9 @@ export class CharacterMotionGesture {
     if (this.selectionAtStart === null && !isCharacterNodeMotionInput(input)) {
       input = { ...input, actionEdit: null };
     } else if (this.selectionAtStart && !isCharacterNodeMotionInput(input)) {
-      const actionEdit = resolveCharacterActionInstanceEditForInput(before.project, { ...input, eventId: this.selectionAtStart });
+      const actionEdit = resolveCharacterActionInstanceEditForInput(before.project, {
+        shotId: input.shotId, layerId: input.layerId, timeMs: input.timeMs, eventId: this.selectionAtStart,
+      });
       if (!actionEdit || !actionEdit.mapping || actionEdit.holding) throw new Error(STALE_CHARACTER_ACTION_EDIT_MESSAGE);
       input = { ...input, actionEdit };
     }

@@ -109,6 +109,7 @@ function BodyPoseForm({ snapshot, shot, layer, character, taskActive = true, emb
     : selectedBones.includes(id)).map(({ id }) => id);
   const isCurrent = () => taskActive && !assemblingArm && editorProjectStore.getSnapshot() === snapshot &&
     selectionStore.getSelectedLayerId() === currentLayerId &&
+    (destination !== 'private' || selectionStore.getSelectedCharacterActionId() === selectedEventId) &&
     editorProjectStore.getProjectInstanceId() === instance && shotStore.getCurrentShotId() === shot.id &&
     resolveTimelineFrameTime(timelineUiStore.getSnapshot().currentTimeMs, shot.durationMs) === timeMs &&
     (!scope || (selectionStore.getCharacterInstanceEditScope() === scope &&

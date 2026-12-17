@@ -7,6 +7,7 @@ import {
   CHARACTER_PART_MAX_SCALE,
   CHARACTER_PART_MIN_SCALE,
   NEUTRAL_CHARACTER_MOTION,
+  STALE_CHARACTER_ACTION_EDIT_MESSAGE,
   isValidFrameTime,
   type CharacterMotionValues,
   type CharacterNodeTransformCapabilities,
@@ -75,15 +76,15 @@ export function CharacterPartTransformPanel({
         resetValues: session.resetValues,
         error: '',
       };
-    } catch {
+    } catch (cause) {
       return {
         values: null,
         minScale: CHARACTER_PART_MIN_SCALE,
         maxScale: CHARACTER_PART_MAX_SCALE,
         resetValues: NEUTRAL_CHARACTER_MOTION,
-        error: isCharacterNodeMotionInput(input)
-          ? '无法读取当前节点变换。'
-          : '默认姿势中已没有此部件，请开启自动关键帧编辑已有动画。',
+        error: cause instanceof Error && cause.message === STALE_CHARACTER_ACTION_EDIT_MESSAGE ? cause.message
+          : isCharacterNodeMotionInput(input) ? '无法读取当前节点变换。'
+            : '默认姿势中已没有此部件，请开启自动关键帧编辑已有动画。',
       };
     }
   };

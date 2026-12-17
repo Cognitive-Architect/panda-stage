@@ -14,6 +14,7 @@ import {
   duplicateCharacterActionForInstance,
   evaluateShotAtTime,
   planCharacterArmIk,
+  resolveCharacterArmAssemblyParts,
   resolveLayerVisualParts,
   revertCharacterActionForInstance,
   saveCharacterArmChain,
@@ -374,13 +375,23 @@ describe('instance-scoped editable action copy (#1449)', () => {
     project = upsertCharacterActionEvent(project, IDS.shot, rig.layerA, {
       actionId: ACTION_ID, startMs: 0, endMs: 1000, blend: { mask: { partIds: [rig.facePartId] } },
     });
+    const withoutFade = characterArmTipOnStage(project, address);
+    const fadedAction = {
+      ...layeredActions(project, rig.characterId).find(action => action.id === ACTION_ID)!,
+      id: crypto.randomUUID(), name: 'Higher priority fade',
+      partPivotOffsets: [{ partId: rig.armId, offset: { x: 90, y: 20 } }],
+    };
+    project = ProjectSchema.parse({ ...project, characters: project.characters.map(character =>
+      character.id === rig.characterId ? { ...character, actions: [...character.actions!, fadedAction] } : character) });
     project = upsertCharacterActionEvent(project, IDS.shot, rig.layerA, {
-      actionId: ACTION_ID, startMs: 500, endMs: 1000, blend: { fadeInMs: 250 },
+      actionId: fadedAction.id, startMs: 500, endMs: 1000, blend: { fadeInMs: 250, priority: 10 },
     });
     const neutral = characterArmTipOnStage(project, address);
+    expect(neutral).toEqual(withoutFade);
     const goal = { x: neutral.x + 18, y: neutral.y + 22 };
     const plan = planCharacterArmIk(project, address, goal);
-    const actual = characterArmTipOnStage(plan.project, address);
+    const displayed = evaluateShotAtTime(plan.project.shots[0]!, address.timeMs, plan.project).layers.find(entry => entry.id === rig.layerA)!;
+    const actual = resolveCharacterArmAssemblyParts(plan.project, address, displayed).get(rig.foreArmId)!.toStage(chain.tip);
     expect(Math.hypot(actual.x - goal.x, actual.y - goal.y)).toBeLessThan(0.5);
     const edited = layeredActions(plan.project, rig.characterId);
     expect(edited.find(action => action.id === COPY_ID)?.tracks.map(({ partId, property }) => ({ partId, property })))
