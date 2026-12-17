@@ -113,19 +113,20 @@ it('offers actionable recovery for missing or unreadable delivery files without 
       command: vi.fn<ExportQueue['command']>().mockResolvedValue({ items: [], counts: {}, paused: false, resumeOnStartup: false, storageError: false, total: 0, offset: 0 }) });
     const input = { projectRoot: valid.projectRoot, projectId: valid.project.id, expectedUpdatedAt: valid.project.updatedAt,
       presets: [{ id: randomUUID(), label: '横版', format: 'mp4' as const, output: DEFAULT_EXPORT_OUTPUT_CONFIGURATION }] };
+    const unavailable = [missingRoot, emptyRoot, brokenRoot].map(projectRoot => ({
+      ...input, projectRoot, projectId: randomUUID(), sequenceId: randomUUID(),
+    }));
     const batch = { batchId: randomUUID(), directory: parent, pattern: '{episode}-{preset}', startPaused: true,
-      sources: [input, ...[missingRoot, emptyRoot, brokenRoot].map(projectRoot => ({
-        ...input, projectRoot, projectId: randomUUID(), sequenceId: randomUUID(),
-      }))] };
+      sources: [input, ...unavailable] };
     const preview = await delivery.command({ kind: 'preview', batch });
     expect(SeriesDeliveryResponseSchema.safeParse({ ok: true, value: preview }).success).toBe(true);
     expect(preview).toMatchObject({ results: [
       { projectName: valid.project.name, conflict: false },
-      { projectName: path.basename(missingRoot), sequenceId: batch.sources[1]!.sequenceId,
+      { projectName: path.basename(missingRoot), sequenceId: unavailable[0]!.sequenceId,
         presetName: '横版', format: 'mp4', error: expect.stringContaining('重新选择工程') },
-      { projectName: path.basename(emptyRoot), sequenceId: batch.sources[2]!.sequenceId,
+      { projectName: path.basename(emptyRoot), sequenceId: unavailable[1]!.sequenceId,
         presetName: '横版', format: 'mp4', error: expect.stringContaining('从备份恢复') },
-      { projectName: path.basename(brokenRoot), sequenceId: batch.sources[3]!.sequenceId,
+      { projectName: path.basename(brokenRoot), sequenceId: unavailable[2]!.sequenceId,
         presetName: '横版', format: 'mp4', error: expect.stringContaining('从备份恢复') },
     ] });
     if (!('results' in preview)) throw new Error('Missing delivery preview');
@@ -135,6 +136,42 @@ it('offers actionable recovery for missing or unreadable delivery files without 
     await expect(delivery.command({ kind: 'list-source', root: missingRoot })).rejects.toThrow(/重新选择工程/);
     expect(submitMany).not.toHaveBeenCalled();
   } finally { await rm(parent, { recursive: true, force: true }); }
+});
+
+it('does not enqueue an alias of the same physical cut on an identical retry', async () => {
+  const parent = await mkdtemp(path.join(tmpdir(), 'series-delivery-alias-'));
+  const projects = new ProjectService();
+  const store = new ExportQueueStore(path.join(parent, 'queue'), {
+    encryptStringAsync: async value => Buffer.from(value),
+    decryptStringAsync: async bytes => ({ result: bytes.toString(), shouldReEncrypt: false }),
+  }, { getCurrentProjectSnapshot: () => null });
+  const paused = () => { throw new Error('paused jobs must not start'); };
+  const queue = new ExportQueue(store, { getActiveJobId: () => null, getJob: () => null, startFormalExport: paused,
+    startPngSequenceExport: paused, cancelJob: () => false, interruptIdle: async () => undefined });
+  try {
+    await queue.open();
+    const created = await projects.createAt(parent, '归档分集', { name: '归档分集' });
+    const valid = await projects.save(created.projectRoot, new ShotService().create(created.project, { name: '开场', durationMs: 3000 }));
+    const input = { projectRoot: valid.projectRoot, projectId: valid.project.id, expectedUpdatedAt: valid.project.updatedAt,
+      presets: [{ id: randomUUID(), label: '横版', format: 'mp4' as const, output: DEFAULT_EXPORT_OUTPUT_CONFIGURATION }] };
+    const alias = path.dirname(input.projectRoot) + path.sep + '.' + path.sep + path.basename(input.projectRoot);
+    expect(await realpath(alias)).toBe(await realpath(input.projectRoot));
+    const batchId = randomUUID(), delivery = new SeriesDeliveryService(projects, queue);
+    const batch = { batchId, directory: parent, pattern: '{order}-{episode}-{preset}', startPaused: true,
+      sources: [input, { ...input, projectRoot: alias }] };
+    const call = () => delivery.command({ kind: 'submit', batch });
+    await call();
+    const status = async () => QueuePageSchema.parse(await delivery.command({ kind: 'status', batchId }));
+    const first = (await status()).items;
+    expect(first).toHaveLength(1);
+    expect(await call()).toMatchObject({ results: [
+      { existing: true, jobId: first[0]!.jobId }, { error: expect.stringContaining('重复来源') },
+    ] });
+    expect((await status()).items.map(row => row.jobId)).toEqual([first[0]!.jobId]);
+  } finally {
+    await queue.close();
+    await rm(parent, { recursive: true, force: true });
+  }
 });
 
 it('creates five real projects, durably retains an incomplete third, and resumes only its selected dialogue after manual camera edits', async () => {
@@ -202,6 +239,32 @@ it('creates five real projects, durably retains an incomplete third, and resumes
       operationId: randomUUID(), expectedProjectUpdatedAt: first.projectUpdatedAt!, input: { script: script(1), allowPartial: true },
     } })).rejects.toThrow(/待核对/);
     const restarted = new SeriesProductionService(journalDirectory, projects);
+    // Recreate the journal and on-disk state after a crash before the formal write.
+    const journalPath = path.join(journalDirectory, batchId + '.json');
+    const originalJournal = JSON.parse(await readFile(journalPath, 'utf8'));
+    const journalRow = originalJournal.episodes[0];
+    expect(journalRow.pendingToken).toEqual(expect.any(String));
+    journalRow.state = 'running';
+    delete journalRow.uncertainty;
+    await writeFile(journalPath, JSON.stringify(originalJournal));
+    const projectPath = path.join(first.projectRoot!, 'project.json');
+    const bytesAfterWrite = await readFile(projectPath);
+    const noReceiptProject = JSON.parse(bytesAfterWrite.toString());
+    delete noReceiptProject.genesisScriptSources;
+    await writeFile(projectPath, JSON.stringify(noReceiptProject));
+    const unsafeContinue = { batchId, episodeId: first.episodeId, operationId: randomUUID(),
+      expectedProjectUpdatedAt: noReceiptProject.updatedAt, input: { script: script(1), allowPartial: true } };
+    await expect(restarted.command({ kind: 'continue', value: unsafeContinue })).rejects.toThrow(/待核对/);
+    await restarted.command({ kind: 'recover', batchId });
+    await restarted.settled(batchId);
+    const waiting = (await restarted.command({ kind: 'status', batchId })).episodes;
+    expect(waiting[0]).toMatchObject({ state: 'uncertain', operationId: first.operationId });
+    expect(waiting[1]?.state).toBe('completed');
+    await expect(restarted.command({ kind: 'continue', value: unsafeContinue })).rejects.toThrow(/待核对/);
+    const confirmedJournal = JSON.parse(await readFile(journalPath, 'utf8'));
+    expect(confirmedJournal.episodes[0].pendingToken).toBe(journalRow.pendingToken);
+    expect(JSON.parse(await readFile(projectPath, 'utf8'))).toEqual(noReceiptProject);
+    await writeFile(projectPath, bytesAfterWrite);
     const displaced = path.join(parent, 'moved-episode');
     await rename(first.projectRoot!, displaced);
     await restarted.command({ kind: 'recover', batchId });

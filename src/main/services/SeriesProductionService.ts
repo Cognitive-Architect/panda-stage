@@ -38,6 +38,8 @@ const Journal = z.strictObject({ batchId: z.uuid(), fingerprint: z.string(), par
 type Journal = z.infer<typeof Journal>;
 type Receipt = z.infer<typeof Receipt>;
 const validId = z.uuid();
+// A running journal with an intent token can be the last durable write before a crash.
+const needsSaveProof = (row: Receipt) => row.state === 'uncertain' || (row.state === 'running' && !!row.pendingToken);
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error)).slice(0, 1000);
 const publicReceipt = ({ batchId, templateVersionId, episodes }: Journal) => ({ batchId, templateVersionId, episodes: episodes.map(row => ({
@@ -109,7 +111,7 @@ export class SeriesProductionService {
           if ((previous?.fingerprint ?? row.attempt.fingerprint) !== fingerprint) throw new Error('此操作 ID 的请求内容不同。');
           return journal;
         }
-        if (row.state === 'uncertain') throw new Error('上次保存结果待核对，请先恢复待运行分集。');
+        if (needsSaveProof(row)) throw new Error('上次保存结果待核对，请先恢复待运行分集。');
         if (row.pastOperations.length >= 32) throw new Error('此分集续作记录已达上限。');
         if (this.editorOwns(row.projectRoot)) throw new Error('请先保存并关闭这一集的编辑器，再续作同一份工程。');
         const project = (await this.projects.openReadOnly(row.projectRoot)).project;
@@ -133,7 +135,7 @@ export class SeriesProductionService {
     if (action.kind === 'recover') this.kick(action.batchId);
     if (action.kind === 'inspect-episode') {
       const row = journal.episodes.find(item => item.episode.episodeId === action.episodeId);
-      if (!row?.projectRoot || !row.projectId || row.state === 'uncertain') throw new Error('分集没有可续作的已确认版本。');
+      if (!row?.projectRoot || !row.projectId || needsSaveProof(row)) throw new Error('分集没有可续作的已确认版本。');
       const project = (await this.projects.openReadOnly(row.projectRoot)).project;
       if (project.id !== row.projectId) throw new Error('分集路径已指向其他工程，未读取内容。');
       const source = project.genesisScriptSources?.find(item => item.id === row.sourceId);
@@ -193,8 +195,7 @@ export class SeriesProductionService {
   }
 
   private async perform(journal: Journal, row: Receipt) {
-    // 'running' with a token can be the last journal write before a process crash.
-    let needsProof = row.state === 'uncertain' || (row.state === 'running' && !!row.pendingToken);
+    let needsProof = needsSaveProof(row);
     try {
       const root = row.projectRoot ?? path.join(journal.parentDirectory, row.name.trim() + PROJECT_ROOT_EXTENSION);
       if (needsProof && (!row.projectRoot || !row.projectId))
@@ -233,6 +234,7 @@ export class SeriesProductionService {
         await this.write(journal); return;
       }
       if (needsProof) {
+        row.state = 'uncertain';
         row.uncertainty = '上次保存结果仍待核对，未找到该次写入的正式回执；没有重新写入。';
         await this.write(journal);
         return;

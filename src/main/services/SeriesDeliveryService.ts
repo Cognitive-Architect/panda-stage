@@ -153,16 +153,24 @@ export class SeriesDeliveryService {
         return { jobId: expectedJobs[presetIndex], projectRoot, projectName, sequenceName, sequenceId: source.sequenceId,
           presetName: preset.label, format: preset.format, error: errorText(error) };
       };
-      if (action.kind === 'submit' && expectedJobs.every(job => existingById.has(job))) {
-        result.push(...expectedJobs.map(job => ({ existing: true, ...existingById.get(job)! })));
-        continue;
-      }
-      try {
-        if (!path.isAbsolute(source.projectRoot)) throw new Error('工程目录必须是绝对路径。');
-        const root = await readSourceRoot(source.projectRoot);
-        const scopeKey = JSON.stringify([process.platform === 'win32' ? root.toLowerCase() : root, source.sequenceId]);
+      const claimRoot = (root: string, sequenceId: string | undefined) => {
+        const scopeKey = JSON.stringify([process.platform === 'win32' ? root.toLowerCase() : root, sequenceId]);
         if (sources.has(scopeKey)) throw new Error('这个目录中的同一剪法已经在本批次，请移除重复来源。');
         sources.add(scopeKey);
+      };
+      try {
+        const receipts = expectedJobs.map(job => existingById.get(job));
+        const saved = receipts[0]?.series;
+        if (action.kind === 'submit' && saved && receipts.every(row => !!row)) {
+          // Retrying a frozen job doesn't need the live project, but its
+          // canonical root still claims the same cut within this batch.
+          claimRoot(saved.projectRoot, saved.sequenceId);
+          result.push(...receipts.map(row => ({ existing: true, ...row! })));
+          continue;
+        }
+        if (!path.isAbsolute(source.projectRoot)) throw new Error('工程目录必须是绝对路径。');
+        const root = await readSourceRoot(source.projectRoot);
+        claimRoot(root, source.sequenceId);
         const file = path.join(root, PROJECT_FILE_NAME);
         const sourceSignature = await readSourceSignature(file);
         const document = await this.openDeliveryProject(root);
