@@ -177,7 +177,7 @@ it('keeps a sibling composition’s private media out of an isolated export pref
   const both = sealComposition(first.project, IDS.shot, { name: 'Offline B', layerIds: [duplicate.id] });
   const a = projectCompositionExport(both.project, { kind: 'instance', shotId: IDS.shot, layerId: first.instance.id });
   const b = projectCompositionExport(both.project, { kind: 'instance', shotId: IDS.shot, layerId: both.instance.id });
-  const deps = (project: Project) => collectExportPreparationMedia(project, undefined, undefined, true).map(row => row.asset.id);
+  const deps = (project: Project) => collectExportPreparationMedia(project).map(row => row.asset.id);
   expect(deps(a.project)).toContain(media.id);
   expect(deps(a.project)).not.toContain(unique.id);
   expect(deps(b.project)).toContain(unique.id);

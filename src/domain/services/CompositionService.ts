@@ -414,10 +414,11 @@ export function unwrapCompositionInstance(project: Project, shotId: string, laye
   const updated = (parent ? CompositionContentSchema : ShotSchema).parse({ ...shot,
     layers: [...shot.layers].sort((a, b) => a.zIndex - b.zIndex).flatMap(item => {
       if (item.id === layerId) return origin ? [...inside, origin] : inside;
-      if (!adjustmentBindings.has(item.id) || !redirectGrade || !item.adjustment?.scope.layerIds) return [item];
+      const scopeIds = item.adjustment?.scope.layerIds;
+      if (!adjustmentBindings.has(item.id) || !redirectGrade || !scopeIds || !item.adjustment) return [item];
       const scope = item.adjustment.scope;
       return [{ ...item, adjustment: { ...item.adjustment, scope: { ...scope,
-        layerIds: scope.layerIds.map(id => id === layerId ? redirectGrade : id) } } }];
+        layerIds: scopeIds.map(id => id === layerId ? redirectGrade : id) } } }];
     }).map((item, zIndex) => {
         const target = item.parentAttachment?.target;
         if (!restoredBindings.has(item.id) || target?.kind !== 'composition-child') return { ...item, zIndex };

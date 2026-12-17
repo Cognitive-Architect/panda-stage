@@ -124,3 +124,53 @@ it('reports an explicit video bake for just one native occurrence and uses its a
     available_range: { duration: { value: 96, rate: 24 } } });
   expect(project.shots[0]?.layers).toHaveLength(3);
 });
+
+it('replaces only the video occurrence whose standard URL changed, even with stale private IDs', () => {
+  const root = editable();
+  const video = (id: string, name: string) => ({ id, kind: 'video' as const, name,
+    relativePath: 'assets/' + name + '.mp4', mimeType: 'video/mp4', width: 1920, height: 1080, durationMs: 4000,
+    videoTiming: { codec: 'h264', streamIndex: 0, timeBase: { numerator: 1, denominator: 1000 },
+      startTick: 0, endTick: 4000, presentationTicks: [0, 42, 83], hasAudio: false } });
+  const original = video(id('41'), 'scene'), replacement = video(id('42'), 'new');
+  const project = ProjectSchema.parse({ ...root, assets: [...root.assets, original, replacement],
+    shots: root.shots.map(row => row.id !== IDS.shot ? row : { ...row, backgroundLayerId: null,
+      layers: row.layers.map(layer => ({ ...layer, source: { kind: 'video', assetId: original.id } })) }) });
+  const parsed = JSON.parse(exportEditorialOtio(project, seq).text);
+  const changed = parsed.tracks.children[0].children.at(-1).media_references.DEFAULT_MEDIA;
+  changed.target_url = replacement.relativePath;
+  const result = importEditorialOtio(project, JSON.stringify(parsed));
+  const cut = editorialSequence(result.project, result.sequenceId)!;
+  expect(cut.occurrences[0]?.shotId).toBe(IDS.shot);
+  expect(cut.occurrences.at(-1)).toMatchObject({ id: repeat, sourceInMs: 100, sourceOutMs: 900 });
+  expect(result.project.shots.find(row => row.id === cut.occurrences.at(-1)?.shotId)?.layers[0]?.source)
+    .toEqual({ kind: 'video', assetId: replacement.id });
+  changed.target_url = 'assets/unavailable.mp4';
+  const missing = importEditorialOtio(project, JSON.stringify(parsed));
+  expect(missing.findings).toEqual(expect.arrayContaining([expect.objectContaining({ status: 'missing', occurrenceId: repeat })]));
+  expect(missing.project.shots.find(row => row.id === editorialSequence(missing.project)?.occurrences.at(-1)?.shotId)?.layers).toEqual([]);
+});
+
+it('preserves native dialogue silence on same-project round trips and flags private-tagless audio collisions', () => {
+  const root = editable(false), voice = id('51');
+  const project = ProjectSchema.parse({ ...root, assets: [...root.assets, { id: voice, kind: 'audio',
+    name: '对白', relativePath: 'assets/voice.wav', mimeType: 'audio/wav', durationMs: 4000 }],
+  shots: root.shots.map(shot => shot.id !== IDS.shot ? shot : { ...shot, audioClips: [{
+    id: id('52'), name: '对白', assetId: voice, role: 'dialogue', startMs: 0, endMs: 3000, volume: 1, offsetMs: 0,
+  }] }) });
+  const silent = saveEditorialSequence(project, { ...editorialSequence(project, seq)!,
+    audioMix: { buses: { dialogue: { gain: 1, mute: true } } } });
+  expect(editorialMixClips(editorialView(silent, seq))).toEqual([]);
+  const exportedSilent = exportEditorialOtio(silent, seq, { includeAudio: true });
+  const restoredSilent = importEditorialOtio(silent, exportedSilent.text);
+  expect(editorialMixClips(restoredSilent.project)).toEqual([]);
+  const parsed = JSON.parse(exportEditorialOtio(project, seq, { includeAudio: true }).text);
+  const audioTrack = parsed.tracks.children.find((row: { kind: string }) => row.kind === 'Audio');
+  const audioClip = audioTrack.children.find((row: { OTIO_SCHEMA: string }) => row.OTIO_SCHEMA === 'Clip.2');
+  audioClip.metadata = {};
+  const unconfirmed = importEditorialOtio(project, JSON.stringify(parsed));
+  expect(editorialMixClips(unconfirmed.project)).toMatchObject([{ assetId: voice, role: 'dialogue' }]);
+  const finding = unconfirmed.findings.find(row => row.status === 'unexchanged' && row.occurrenceId?.startsWith('audio:'));
+  expect(finding?.details).toContain('重连');
+  const optedIn = importEditorialOtio(project, JSON.stringify(parsed), { relink: { [finding!.occurrenceId!]: voice } });
+  expect(editorialMixClips(optedIn.project)?.map(row => row.assetId)).toEqual([voice, voice]);
+});

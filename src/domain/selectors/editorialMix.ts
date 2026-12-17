@@ -26,10 +26,10 @@ export function rangeGainEnvelope(points: AudioGainPoint[] | undefined, start: n
     { timeMs: end - origin, gain: gainEnvelopeAt(points, end) }];
 }
 
-const cache = new WeakMap<Project, readonly EditorialMixClip[]>();
+const cache = new WeakMap<Project, { clips: readonly EditorialMixClip[]; mutedNativeClipIds: readonly string[] }>();
 const buses: EditorialAudioBus[] = ['dialogue', 'music', 'effects', 'ambience'];
 
-type Voice = { clip: EditorialMixClip; bus: EditorialAudioBus; fade?: { inMs: number; outMs: number } };
+type Voice = { clip: EditorialMixClip; bus: EditorialAudioBus; native?: true; fade?: { inMs: number; outMs: number } };
 function mergeSpeech(voices: readonly Voice[]) {
   const intervals: { startMs: number; endMs: number }[] = [];
   for (const { clip } of voices.filter(item => item.bus === 'dialogue').sort((a, b) => a.clip.startMs - b.clip.startMs)) {
@@ -79,7 +79,7 @@ function modelGains(mix: EditorialAudioMix, voice: Voice, speech: ReturnType<typ
 }
 
 /** All mix clips use absolute sequence time. Shared by preview and frozen out-of-process export. */
-export function editorialMixClips(project: Project): readonly EditorialMixClip[] | undefined {
+export function resolveEditorialAudioMix(project: Project) {
   const sequence = editorialSequence(project);
   if (!sequence) return undefined;
   const found = cache.get(project);
@@ -90,7 +90,7 @@ export function editorialMixClips(project: Project): readonly EditorialMixClip[]
     const absolute = { ...clip, startMs: clip.startMs + shift, endMs: clip.endMs + shift };
     const start = Math.max(0, absolute.startMs), end = Math.min(clock.durationMs, absolute.endMs);
     if (end <= start) return [];
-    return [{ clip: trimCompositionAudioOccurrence(absolute, start, end),
+    return [{ native: true as const, clip: trimCompositionAudioOccurrence(absolute, start, end),
       bus: clip.role === 'dialogue' ? 'dialogue' as const : clip.role === 'bgm' ? 'music' as const : 'effects' as const }];
   }));
   for (const row of mix?.clips ?? []) {
@@ -99,13 +99,22 @@ export function editorialMixClips(project: Project): readonly EditorialMixClip[]
     voices.push({ clip, bus: row.bus, fade: { inMs: row.fadeInMs ?? 0, outMs: row.fadeOutMs ?? 0 } });
   }
   const solo = buses.some(bus => mix?.buses?.[bus]?.solo);
-  const filtered = voices.filter(row => !mix?.buses?.master?.mute && !mix?.buses?.[row.bus]?.mute &&
-    (!solo || !!mix?.buses?.[row.bus]?.solo) && row.clip.volume > 0);
+  const requestedMute = new Set(mix?.mutedNativeClipIds);
+  const mutedNativeClipIds = new Set<string>();
+  const filtered = voices.filter(row => {
+    const included = !mix?.buses?.master?.mute && !mix?.buses?.[row.bus]?.mute &&
+      (!solo || !!mix?.buses?.[row.bus]?.solo) && row.clip.volume > 0 && !(row.native && requestedMute.has(row.clip.id));
+    if (!included && row.native && row.clip.volume > 0) mutedNativeClipIds.add(row.clip.id);
+    return included;
+  });
   const speech = mergeSpeech(filtered);
   const result = filtered.flatMap(row => {
     if (!mix) return [row.clip];
     const gains = modelGains(mix, row, speech);
-    if (gains.every(key => key.gain === 0)) return [];
+    if (gains.every(key => key.gain === 0)) {
+      if (row.native) mutedNativeClipIds.add(row.clip.id);
+      return [];
+    }
     if (gains.every(key => key.gain === gains[0]?.gain)) return [{ ...row.clip, volume: gains[0]!.gain }];
     if (gains.length <= MAX_AUDIO_GAIN_POINTS) return [{ ...row.clip, volume: 1, gainEnvelope: gains }];
     // Adjacent half-open segments share a boundary for interpolation, not
@@ -119,6 +128,11 @@ export function editorialMixClips(project: Project): readonly EditorialMixClip[]
     }
     return portions;
   }).sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
-  cache.set(project, result);
-  return result;
+  const resolved = { clips: result, mutedNativeClipIds: [...mutedNativeClipIds] };
+  cache.set(project, resolved);
+  return resolved;
+}
+
+export function editorialMixClips(project: Project): readonly EditorialMixClip[] | undefined {
+  return resolveEditorialAudioMix(project)?.clips;
 }
