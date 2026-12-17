@@ -8,7 +8,7 @@ import { ExportQueueStore } from '../../src/main/services/ExportQueueStore';
 import { SeriesDeliveryService } from '../../src/main/services/SeriesDeliveryService';
 import { QueuePageSchema } from '../../src/shared/export-queue';
 import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../src/shared/export-output-profile';
-import { mkdtemp, readdir, rename, rm, readFile, writeFile } from 'node:fs/promises';
+import { cp, mkdtemp, readdir, rename, rm, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
@@ -239,6 +239,33 @@ it('creates five real projects, durably retains an incomplete third, and resumes
             ] };
         })),
       };
+      const originalDelivery = batch.sources[0]!;
+      const copiedRoot = path.join(parent, '分集副本.pandastage');
+      await cp(originalDelivery.projectRoot, copiedRoot, { recursive: true });
+      const copied = (await projects.openReadOnly(copiedRoot)).project;
+      expect(copied.id).toBe(originalDelivery.projectId);
+      const savedCopy = (await projects.save(copiedRoot, ProjectSchema.parse({ ...copied, name: '分集副本' }))).project;
+      const copyBatch = { ...batch, batchId: randomUUID(), sources: [
+        originalDelivery, { ...originalDelivery, projectRoot: copiedRoot, expectedUpdatedAt: savedCopy.updatedAt },
+      ] };
+      const copyPreview = await delivery.command({ kind: 'preview', batch: copyBatch });
+      expect(SeriesDeliveryResponseSchema.safeParse({ ok: true, value: copyPreview }).success).toBe(true);
+      expect(copyPreview).toMatchObject({ results: [
+        expect.objectContaining({ series: expect.objectContaining({ projectRoot: await projects.openReadOnly(originalDelivery.projectRoot).then(doc => doc.projectRoot) }) }),
+        expect.objectContaining({ conflict: false }),
+        expect.objectContaining({ projectName: '分集副本', conflict: false }),
+        expect.objectContaining({ projectName: '分集副本', conflict: false }),
+      ] });
+      if (!('results' in copyPreview)) throw new Error('Missing delivery preview');
+      expect(new Set(copyPreview.results.map(row => row.jobId)).size).toBe(4);
+      const badSelection = await delivery.command({ kind: 'preview', batch: { ...copyBatch, sources: [{
+        ...copyBatch.sources[1]!, presets: [{ ...originalDelivery.presets[0]!, profileId: randomUUID() }],
+      }] } });
+      expect(SeriesDeliveryResponseSchema.safeParse({ ok: true, value: badSelection }).success).toBe(true);
+      expect(badSelection).toMatchObject({ results: [{
+        projectName: '分集副本', sequenceName: '本集正片', presetName: '横版', format: 'mp4',
+        error: expect.stringContaining('不存在选定'),
+      }] });
       const preview = await delivery.command({ kind: 'preview', batch });
       expect(SeriesDeliveryResponseSchema.safeParse({ ok: true, value: preview }).success).toBe(true);
       expect(preview).toMatchObject({ results: Array.from({ length: 10 }, () => expect.objectContaining({ conflict: false, durationMs: 3000 })) });

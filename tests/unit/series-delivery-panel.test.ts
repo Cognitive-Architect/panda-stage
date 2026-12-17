@@ -21,7 +21,9 @@ it('keeps same-project cuts independent and invalidates previous sources when pa
         { id: main, name: '正片', selectedRange: { startMs: 1000, endMs: 2000 } }, { id: teaser, name: '预告' },
       ],
     } });
-    if (action.kind === 'preview') return SeriesDeliveryResponseSchema.parse({ ok: true, value: { batchId: action.batch.batchId, results: [] } });
+    if (action.kind === 'preview') return SeriesDeliveryResponseSchema.parse({ ok: true, value: { batchId: action.batch.batchId,
+      results: [{ jobId: crypto.randomUUID(), projectRoot: 'D:/Copy.pandastage', projectName: '一集副本', sequenceName: '正片',
+        presetName: '竖版', format: 'mp4', error: 'DISK_FULL' }] } });
     throw new Error('Unexpected operation');
   });
   vi.stubGlobal('pandaStage', { exportPreparation: { seriesDelivery: request } });
@@ -46,6 +48,17 @@ it('keeps same-project cuts independent and invalidates previous sources when pa
     expect(request).toHaveBeenLastCalledWith(expect.objectContaining({ kind: 'preview', batch: expect.objectContaining({
       sources: [expect.objectContaining({ projectId, sequenceId: main, selectedRange: true }),
         expect.objectContaining({ projectId, sequenceId: teaser, selectedRange: undefined })],
+    }) }));
+    expect(host.textContent).toContain('一集副本 · 正片 · 竖版 · MP4 · 磁盘空间不足');
+    expect(host.textContent).not.toContain('DISK_FULL');
+    await write(field('已保存工程路径，每行一个'), 'D:/One.pandastage\nD:/Copy.pandastage');
+    await act(async () => button('读取已保存工程与序列').click());
+    await act(async () => button('预览输出路径和冲突').click());
+    expect(request).toHaveBeenLastCalledWith(expect.objectContaining({ kind: 'preview', batch: expect.objectContaining({
+      sources: [
+        expect.objectContaining({ projectId, projectRoot: 'D:/One.pandastage', sequenceId: main }),
+        expect.objectContaining({ projectId, projectRoot: 'D:/Copy.pandastage', sequenceId: main }),
+      ],
     }) }));
     await write(field('已保存工程路径，每行一个'), 'D:/Changed.pandastage');
     expect(button('预览输出路径和冲突').disabled).toBe(true);

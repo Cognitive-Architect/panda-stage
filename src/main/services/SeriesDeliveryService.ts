@@ -97,7 +97,7 @@ export class SeriesDeliveryService {
     if (action.kind === 'status') return QueuePageSchema.parse(await this.queue.command({ kind: 'list', batchId: action.batchId, limit: 100 }));
     if (action.kind === 'list-source') {
       if (!path.isAbsolute(action.root)) throw new Error('请选择已保存工程的绝对路径。');
-      const document = await this.projects.openReadOnly(action.root);
+      const document = await this.projects.openReadOnly(await realpath(action.root));
       const project = document.project;
       return { root: document.projectRoot, projectId: project.id, name: project.name, updatedAt: project.updatedAt,
         productionOrder: project.seriesTemplate?.episode?.productionOrder, sequences: project.editorialSequences?.map(row => ({
@@ -115,10 +115,26 @@ export class SeriesDeliveryService {
     if (existing.some(item => item.series?.requestFingerprint !== fingerprint)) throw new Error('该批次 ID 已绑定另一份交付规则。');
     const existingById = new Map(existing.map(row => [row.jobId, row]));
     const destinations = new Set<string>();
+    const sources = new Set<string>();
+    const identity = (source: (typeof batch.sources)[number]) => JSON.stringify([source.projectId, source.sequenceId]);
+    const identities = new Map<string, number>();
+    for (const source of batch.sources) {
+      const key = identity(source);
+      identities.set(key, (identities.get(key) ?? 0) + 1);
+    }
     const ready = [];
     const result: Record<string, unknown>[] = [];
     for (const [sourceIndex, source] of batch.sources.entries()) {
-      const expectedJobs = source.presets.map(preset => occurrenceId(batch.batchId, [], [source.projectId, source.sequenceId, preset.id].join('/')));
+      const sameIds = (identities.get(identity(source)) ?? 0) > 1;
+      const expectedJobs = source.presets.map(preset => occurrenceId(batch.batchId, [], sameIds
+        ? JSON.stringify([source.projectRoot, source.projectId, source.sequenceId, preset.id])
+        : [source.projectId, source.sequenceId, preset.id].join('/')));
+      let projectName = path.basename(source.projectRoot), sequenceName = source.sequenceId ? undefined : '源镜头';
+      const failure = (presetIndex: number, projectRoot: string, error: unknown) => {
+        const preset = source.presets[presetIndex]!;
+        return { jobId: expectedJobs[presetIndex], projectRoot, projectName, sequenceName, sequenceId: source.sequenceId,
+          presetName: preset.label, format: preset.format, error: errorText(error) };
+      };
       if (action.kind === 'submit' && expectedJobs.every(job => existingById.has(job))) {
         result.push(...expectedJobs.map(job => ({ existing: true, ...existingById.get(job)! })));
         continue;
@@ -126,14 +142,19 @@ export class SeriesDeliveryService {
       try {
         if (!path.isAbsolute(source.projectRoot)) throw new Error('工程目录必须是绝对路径。');
         const root = await realpath(source.projectRoot);
+        const scopeKey = JSON.stringify([process.platform === 'win32' ? root.toLowerCase() : root, source.sequenceId]);
+        if (sources.has(scopeKey)) throw new Error('这个目录中的同一剪法已经在本批次，请移除重复来源。');
+        sources.add(scopeKey);
         const file = path.join(root, PROJECT_FILE_NAME);
         const sourceSignature = digest(await readFile(file));
         const document = await this.projects.openReadOnly(root);
-        if (sourceSignature !== digest(await readFile(file)) || document.project.id !== source.projectId ||
-          document.project.updatedAt !== source.expectedUpdatedAt) throw new Error('已保存工程版本已变化，请重新预览。');
         const project = document.project;
+        projectName = project.name;
         const episode = project.seriesTemplate?.episode;
         const sequence = project.editorialSequences?.find(row => row.id === source.sequenceId);
+        sequenceName = sequence?.name ?? sequenceName;
+        if (sourceSignature !== digest(await readFile(file)) || project.id !== source.projectId ||
+          project.updatedAt !== source.expectedUpdatedAt) throw new Error('已保存工程版本已变化，请重新预览。');
         if (source.sequenceId && !sequence) throw new Error('找不到交付要求的作品序列。');
         const sourceView = !sequence ? { ...project, activeEditorialSequenceId: undefined } : project;
         const libraryVersions = [...new Set((project.libraryInstallations ?? []).map(row => row.versionId))].slice(0, 256);
@@ -169,11 +190,11 @@ export class SeriesDeliveryService {
             result.push({ jobId, projectId: project.id, projectName: project.name, durationMs, outputPath,
               conflict: exists, series });
             assignments.push(request);
-          } catch (error) { result.push({ jobId: expectedJobs[presetIndex], projectRoot: root, error: errorText(error) }); }
+          } catch (error) { result.push(failure(presetIndex, root, error)); }
         }
         if (assignments.length) ready.push({ root, snapshot: { project: sourceView, dirty: false, openInstanceId: 1,
           revision: Number.parseInt(sourceSignature.slice(0, 12), 16) }, assignments });
-      } catch (error) { result.push(...expectedJobs.map(jobId => ({ jobId, projectRoot: source.projectRoot, error: errorText(error) }))); }
+      } catch (error) { result.push(...source.presets.map((_, index) => failure(index, source.projectRoot, error))); }
     }
     if (action.kind === 'preview') return { batchId: batch.batchId, results: result };
     const submitted = new Map<string, { queue: unknown; error?: string }>();

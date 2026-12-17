@@ -121,7 +121,7 @@ import { PendingDialoguePlacementProvider } from '../features/timeline/PendingDi
 import { GraphicFrameTargetProvider } from '../features/properties/GraphicFrameAtTimeControl';
 import { CloseConfirmDialog } from './CloseConfirmDialog';
 import type { EditorDelivery } from '../../shared/export-delivery';
-import { ExportQueueDialog, queueProblem } from './ExportQueueDialog';
+import { ExportQueueDialog } from './ExportQueueDialog';
 import { ExportOptionsDialog } from './ExportOptionsDialog';
 import {
   ExportTaskSurface,
@@ -129,6 +129,7 @@ import {
 } from './ExportTaskSurface';
 import {
   applyExportJobUpdate,
+  queueProblem,
   safeExportFailureMessage,
   shouldRestoreExportTask,
 } from './exportTaskState';

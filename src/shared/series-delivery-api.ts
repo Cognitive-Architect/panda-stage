@@ -18,7 +18,7 @@ export const SeriesDeliverySourceSchema = z.strictObject({
 export const SeriesDeliveryBatchSchema = z.strictObject({
   batchId: Id, directory: Path, pattern: z.string().trim().min(1).max(200).default('{episode}-{sequence}-{preset}'),
   sources: z.array(SeriesDeliverySourceSchema).min(1).max(30)
-    .refine(rows => new Set(rows.map(row => JSON.stringify([row.projectId, row.sequenceId]))).size === rows.length, '同一工程和剪法只需提交一次。'),
+    .refine(rows => new Set(rows.map(row => JSON.stringify([row.projectRoot, row.sequenceId]))).size === rows.length, '同一工程和剪法只需提交一次。'),
   startPaused: z.boolean().optional(),
 });
 export const SeriesDeliveryTagSchema = z.strictObject({

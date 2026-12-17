@@ -1,5 +1,44 @@
+import type { QueueReceipt } from '../../shared/export-queue';
 import type { ExportJobUpdate } from '../../shared/export-types';
 import type { ExportTaskState } from './ExportTaskSurface';
+
+export const queueStateLabels: Record<QueueReceipt['state'], string> = {
+  preparing: '准备中', queued: '等待中', paused: '已暂停', running: '导出中', failed: '失败',
+  cancelled: '已取消', attention: '待处理', completed: '已完成',
+};
+const reasons: Record<string, string> = {
+  NO_AUDIO: '原片没有音轨。',
+  MEDIA_PROCESSING_FAILED: '读取媒体失败，请检查原片或可用空间。',
+  MASTER_REQUIRED: '请重新交付，用新成片继续。',
+  SOURCE_FILE_CHANGED: '原片已替换或移走，请重新交付。',
+  INVALID_OUTPUT: '请核对输出文件名和格式。',
+  TIME_OUTSIDE_OUTPUT: '请选择成片以内的时间。',
+  OUTPUT_TARGET_EXISTS: '已有同名文件，请另选位置。',
+  COPIES_INCOMPLETE: '原片已加入队列，部分副本未提交。请从导出队列核对。',
+  DELIVERY_LAYER_CHANGED: '图层已变更，请确认要隐藏的图层。',
+  QUEUE_UNAVAILABLE: '队列暂不可用，请检查是否已在其他窗口打开。',
+  FINISHING: '正在提交文件，完成后可查看结果。',
+  QUEUE_STORAGE_UNAVAILABLE: '队列不可用，请核对队列或磁盘后重新提交。',
+  RETARGET_INTERRUPTED: '更换目标时中断，请核对文件后重新选择位置。',
+  PREPARATION_FAILED: '准备交付失败，请检查素材后重新提交。',
+  EXPORT_FAILED: '导出失败，请检查素材和输出位置后重试。',
+  NOT_SETTLED: '任务还在收尾，请稍后再试。',
+  INVALID_STATE: '任务状态已变化，请按最新进度操作。',
+  QUEUE_COMMAND_FAILED: '操作未确认，请查看队列和本机可用空间。',
+  OUTPUT_TARGET_CHANGED: '输出位置已变化，请核对文件或重新选择位置。',
+  PROJECT_SNAPSHOT_CHANGED: '工程已修改，请重新加入队列。',
+  PROJECT_SESSION_CHANGED: '工程已切换，请回到原工程再试。',
+  SUBMIT_AGAIN: '准备中断，请从工程重新提交。',
+  INTERRUPTED: '上次导出中断',
+  FROZEN_INPUT_UNAVAILABLE: '快照素材已变化，请从工程重新提交。',
+  SNAPSHOT_INCOMPATIBLE: '快照无法读取，请从工程重新提交。',
+  CLEANUP_PENDING: '临时文件待清理',
+  DISK_FULL: '磁盘空间不足，请腾出空间后重试。',
+  EBUSY: '文件被占用', EAGAIN: '资源暂不可用', EMFILE: '打开的文件过多', ETIMEDOUT: '等待超时',
+};
+export function queueProblem(code: string) {
+  return reasons[code] ?? '操作未完成，请检查素材和输出位置。';
+}
 
 const TERMINAL_STATUSES = new Set(['completed', 'failed', 'cancelled']);
 

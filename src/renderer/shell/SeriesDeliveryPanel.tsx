@@ -1,3 +1,4 @@
+import { queueProblem, queueStateLabels } from './exportTaskState';
 import { useRef, useState } from 'react';
 import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../shared/export-output-profile';
 import type { QueueReceipt } from '../../shared/export-queue';
@@ -80,20 +81,22 @@ export function SeriesDeliveryPanel({ roots = [] }: { roots?: string[] }) {
         for (const root of [...new Set(paths.split('\n').map(line => line.trim()).filter(Boolean))].slice(0, 30)) {
           const model = await run({ kind: 'list-source', root });
           if (!('sequences' in model)) throw new Error('没有收到工程与剪法清单。');
-          if (!loaded.some(target => target.root.projectId === model.projectId))
+          if (!loaded.some(target => target.root.root === model.root))
             loaded.push(makeTarget(model, model.sequences[0]?.id ?? ''));
         }
         setTargets(loaded); replaceResults([]); setPreviewed(false);
       })}>读取已保存工程与序列</button>
       {targets.map((target, index) => {
-        const used = new Set(targets.filter(item => item !== target && item.root.projectId === target.root.projectId).map(item => item.sequenceId));
+        const used = new Set(targets.filter(item => item !== target && item.root.root === target.root.root).map(item => item.sequenceId));
         const options = target.root.sequences.filter(row => !used.has(row.id));
         const selected = options.find(row => row.id === target.sequenceId);
         const profileOptions = selected?.presentations ?? [];
         const alternative = options.find(row => row.id !== target.sequenceId);
         const canAdd = !!alternative || !!target.sequenceId && !used.has('');
         const patch = (change: Partial<Target>) => { setTargets(targets.map((row, i) => i === index ? { ...row, ...change } : row)); setPreviewed(false); };
-        return <fieldset key={target.landscapeId}><legend>{target.root.name}</legend>
+        return <fieldset key={target.landscapeId}><legend>{target.root.name}
+          {targets.some(row => row.root.root !== target.root.root && row.root.name === target.root.name) &&
+            ` · ${target.root.root.split(/[\\/]/u).filter(Boolean).at(-1)}`}</legend>
           <label>交付剪法<select value={target.sequenceId} onChange={event => patch({
             sequenceId: event.target.value, portraitProfile: undefined, landscapeProfile: undefined, selectedRange: false,
           })}>{!used.has('') && <option value="">原镜头顺序</option>}
@@ -141,11 +144,20 @@ export function SeriesDeliveryPanel({ roots = [] }: { roots?: string[] }) {
     {!!results.length && <ol>{results.map(row => {
       const queue = 'queue' in row ? row.queue : undefined;
       const receipt = 'state' in row ? row : queue && 'state' in queue ? queue : undefined;
-      const error = 'error' in row ? row.error : undefined;
+      const error = receipt?.reason ?? ('error' in row ? row.error : undefined);
+      const series = 'series' in row ? row.series : receipt?.series;
+      const failedSource = 'projectRoot' in row ? targets.find(target => target.root.root === row.projectRoot &&
+        ('sequenceId' in row ? row.sequenceId ?? '' : '') === target.sequenceId) : undefined;
+      const sequenceName = series?.sequenceName ?? ('sequenceName' in row ? row.sequenceName : undefined) ??
+        failedSource?.root.sequences.find(sequence => sequence.id === failedSource.sequenceId)?.name;
+      const presetName = series?.presetName ?? ('presetName' in row ? row.presetName : undefined);
+      const status = error && (/^[A-Z][A-Z_]+$/u.test(error) ? queueProblem(error) : error);
       return <li key={row.jobId}>
-        {'projectName' in row && row.projectName} · {'outputPath' in row && row.outputPath} · {receipt?.state ?? ''}
-        {'conflict' in row && row.conflict ? ' · 目标已存在，不覆盖' : ''}{receipt?.reason ? ` · ${receipt.reason}` : ''}
-        {error ? ` · ${error}` : ''}
+        {[('projectName' in row && row.projectName) || failedSource?.root.name, sequenceName, presetName,
+          'format' in row && row.format?.toUpperCase(), 'outputPath' in row && row.outputPath,
+          receipt && queueStateLabels[receipt.state]].filter(Boolean).join(' · ')}
+        {'conflict' in row && row.conflict ? ' · 目标已存在，不覆盖。请换一个文件名。' : ''}
+        {status ? ` · ${status}` : ''}
         {receipt && retargetable(row, batchId) && <button type="button" disabled={busy} onClick={() => {
           clearRetarget();
           setRetargetJob(receipt.jobId); setExpectedSavedAt(receipt.series?.sourceUpdatedAt ?? '');
@@ -176,7 +188,7 @@ export function SeriesDeliveryPanel({ roots = [] }: { roots?: string[] }) {
         if (log?.state === 'applied') clearRetarget();
         else if (log?.state === 'failed') {
           retargetAttempt.current = null;
-          throw new Error(log.message ?? '换目标失败，没有覆盖原文件。');
+          throw new Error(log.message && /^[A-Z][A-Z_]+$/u.test(log.message) ? queueProblem(log.message) : log.message ?? '换目标失败，没有覆盖原文件。');
         } else throw new Error('换目标仍在结算，再次确认会查询同一次操作。');
       })}>确认安全目标并重试</button>
       <button type="button" onClick={clearRetarget}>取消</button>

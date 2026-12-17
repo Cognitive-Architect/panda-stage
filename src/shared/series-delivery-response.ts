@@ -16,7 +16,9 @@ const Source = z.strictObject({
 });
 const BatchRow = z.union([
   QueueReceiptSchema.extend({ existing: z.literal(true).optional() }),
-  z.strictObject({ jobId: Id, projectRoot: z.string(), error: z.string() }),
+  z.strictObject({ jobId: Id, projectRoot: z.string(), error: z.string(),
+    projectName: z.string().optional(), sequenceName: z.string().optional(), sequenceId: Id.optional(),
+    presetName: z.string().optional(), format: z.string().optional() }),
   z.strictObject({ jobId: Id, projectId: Id, projectName: z.string(), durationMs: z.number().nonnegative(),
     outputPath: z.string(), conflict: z.boolean(), series: SeriesDeliveryTagSchema,
     queue: z.union([QueueReceiptSchema, QueueFailure]).optional(), error: z.string().optional() }),
